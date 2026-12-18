@@ -1,0 +1,704 @@
+// Pure zero-mock tests for AGENT-441 standing approval logic:
+// standing.ts, validate.ts, and review-acceptance.ts.
+// Run via: node --experimental-strip-types tests/t3-workflows/test_standing_pure.ts
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  buildSnapshotBundle,
+  buildStandingRefusalContext,
+  canonicalGrantTerms,
+  checkStructuralDiff,
+  checkStructuralPlan,
+  foldHolds,
+  foldRevocations,
+  formatGrantCardText,
+  normalizeRefusalContext,
+  revocationEntryDigest,
+  sanitizeStandingReason,
+  sanitizeStandingText,
+  selectActiveGrant,
+  unavailableTermsReason,
+  verifyGrantCreation,
+  verifyHistoricalProvenance,
+  verifySnapshotCitations,
+  verifyStoredGrantProvenance,
+} from "../../dot_local/share/agent-harness/obligation_kernel/standing.ts";
+import {
+  validateGrantCapture,
+  validateGrantTerms,
+  validateHoldRecord,
+  validateStandingDecisionProof,
+} from "../../dot_local/share/agent-harness/obligation_kernel/validate.ts";
+import {
+  resolveStandingJobOrigin,
+  resolveStandingVotes,
+} from "../../dot_local/share/agent-harness/workflow_clients/review-acceptance.ts";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const repoRoot = resolve(here, "../..");
+const sha256 = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
+
+function testGrantTermsAndCreation(): void {
+  const baseTerms = {
+    schema: 1 as const,
+    grantId: "fast-ci-2026-12",
+    repo: "cartwmic/dotfiles",
+    profile: "personal",
+    allowedDecisions: ["approve-plan", "approve-adopt-intent", "approve-merge"] as const,
+    automaticAuthorityNotice: "Automatic proceeding enabled for matching covered changes without asking again.",
+    scope: "Improve Fast CI scheduling preserving the same required tests.",
+    exclusions: ["dropping or hiding tests", "raising budgets", "deploying to a live host"],
+    expiresAtUtc: "2026-12-31T23:59:59.000Z",
+    revokeCommand: "obl grant revoke fast-ci-2026-12",
+  };
+  assert.equal(validateGrantTerms(baseTerms).ok, true);
+  const ct = canonicalGrantTerms(baseTerms);
+  assert.equal(ct.ok, true);
+  if (!ct.ok) return;
+  const cardText = formatGrantCardText(ct.terms, ct.digest);
+  const makeEv = (overrides: Record<string, unknown> = {}) => ({
+    schema: 2,
+    ref: "t3:run-1:decision",
+    runId: "run-1",
+    waitId: "wait-tok-1",
+    workflow: "decision",
+    openedAt: "2026-12-18T08:00:00.000Z",
+    answeredAt: "2026-12-18T08:05:00.000Z",
+    answeredBy: "Workflows page",
+    choice: "sign-grant",
+    choiceValid: true,
+    session: { id: "sess-1", deviceType: "desktop" },
+    ownerMessage: null,
+    inputJson: { key: "grant-fast-ci-2026-12", decision: cardText, choices: ["sign-grant"] },
+    requestJson: {
+      kind: "decision",
+      title: `grant-fast-ci-2026-12: ${cardText} Recommendation: Review terms.`,
+      choices: ["sign-grant", "other"],
+      choiceDetails: [
+        { value: "other", description: "None of these: say what you want", requireReason: true },
+      ],
+      data: {
+        key: "grant-fast-ci-2026-12",
+        decision: cardText,
+        recommendation: "Review terms.",
+        choices: [
+          { value: "sign-grant" },
+          { value: "other", description: "None of these: say what you want", requireReason: true },
+        ],
+      },
+    },
+    resultJson: { choice: "sign-grant", choiceValid: true, answeredBy: "Workflows page", answeredAt: "2026-12-18T08:05:00.000Z" },
+    ...overrides,
+  });
+
+  // 1. Valid click session with built-in `other` present
+  const clickOk = verifyGrantCreation(baseTerms, makeEv(), new Set());
+  assert.equal(clickOk.ok, true);
+  if (clickOk.ok) {
+    assert.equal(clickOk.grant.signingMethod, "click-session");
+    assert.ok(clickOk.grant.creationEvidence);
+    const matchingCap = {
+      schema: 1,
+      ref: "t3:run-1:decision",
+      runId: "run-1",
+      stepName: "decision",
+      waitId: "wait-tok-1",
+      workflow: "decision",
+      openedAt: "2026-12-18T08:00:00.000Z",
+      inputJson: makeEv().inputJson,
+      requestJson: makeEv().requestJson,
+    };
+    assert.equal(
+      verifyStoredGrantProvenance(clickOk.grant, "fast-ci-2026-12", matchingCap, makeEv(), new Set()).ok,
+      true,
+    );
+    // Reject stripped creationEvidence, mismatched ID, tampered evidence, and store mismatch
+    const { creationEvidence: _stripped, ...withoutEvidence } = clickOk.grant;
+    assert.equal(
+      verifyStoredGrantProvenance(withoutEvidence, "fast-ci-2026-12", matchingCap, makeEv(), new Set()).ok,
+      false,
+    );
+    assert.equal(
+      verifyStoredGrantProvenance(clickOk.grant, "other-grant-id", matchingCap, makeEv(), new Set()).ok,
+      false,
+    );
+    assert.equal(
+      verifyStoredGrantProvenance(
+        { ...clickOk.grant, creationEvidence: makeEv({ runId: "run-tampered", ref: "t3:run-tampered:decision" }) },
+        "fast-ci-2026-12",
+        matchingCap,
+        makeEv(),
+        new Set(),
+      ).ok,
+      false,
+    );
+    assert.equal(
+      verifyStoredGrantProvenance(clickOk.grant, "fast-ci-2026-12", { ...matchingCap, waitId: "other" }, makeEv(), new Set()).ok,
+      false,
+    );
+    assert.equal(
+      verifyStoredGrantProvenance(clickOk.grant, "fast-ci-2026-12", matchingCap, makeEv({ session: null }), new Set()).ok,
+      false,
+    );
+  }
+
+  // 2. Valid human web/mobile message `sign grant <id> <sha256>`
+  const msgOk = verifyGrantCreation(
+    baseTerms,
+    makeEv({
+      session: null,
+      ownerMessage: {
+        id: "msg-101",
+        createdBy: "user",
+        creationSource: "mobile",
+        createdAt: "2026-12-18T08:02:00.000Z",
+        text: `sign grant ${baseTerms.grantId} ${ct.digest}`,
+      },
+    }),
+    new Set(),
+  );
+  assert.equal(msgOk.ok, true);
+  if (msgOk.ok) {
+    assert.equal(msgOk.grant.signingMethod, "human-message");
+    assert.equal(msgOk.grant.consumedMessageId, "msg-101");
+  }
+
+  // 3. Refusals
+  const badCases: Array<[string, Record<string, unknown>, Set<string>]> = [
+    ["selecting-other", { choice: "other", resultJson: { choice: "other", choiceValid: true } }, new Set()],
+    ["caller-supplied-other", { inputJson: { key: "grant-fast-ci-2026-12", decision: cardText, choices: ["sign-grant", "other"] } }, new Set()],
+    ["choice-collision", { inputJson: { key: "grant-fast-ci-2026-12", decision: cardText, choices: ["sign-grant", "Sign Grant"] } }, new Set()],
+    ["links-replacing-terms", { inputJson: { key: "grant-fast-ci-2026-12", decision: cardText, choices: ["sign-grant"], links: [{ label: "doc", url: "https://example.com" }] } }, new Set()],
+    ["wrong-request-kind", { requestJson: { ...makeEv().requestJson, kind: "note" } }, new Set()],
+    ["altered-choice-details", { requestJson: { ...makeEv().requestJson, choiceDetails: [] } }, new Set()],
+    ["mismatched-request-data-key", { requestJson: { ...makeEv().requestJson, data: { ...makeEv().requestJson.data, key: "grant-other" } } }, new Set()],
+    ["edited-card-bytes", { requestJson: { ...makeEv().requestJson, title: "edited", data: { ...makeEv().requestJson.data, decision: "edited" } } }, new Set()],
+    ["replayed-message-id", { session: null, ownerMessage: { id: "msg-101", createdBy: "user", creationSource: "web", createdAt: "2026-12-18T08:02:00.000Z", text: `sign grant ${baseTerms.grantId} ${ct.digest}` } }, new Set(["msg-101"])],
+    ["agent-message", { session: null, ownerMessage: { id: "msg-102", createdBy: "agent", creationSource: "web", createdAt: "2026-12-18T08:02:00.000Z", text: `sign grant ${baseTerms.grantId} ${ct.digest}` } }, new Set()],
+    ["generic-approve", { session: null, ownerMessage: { id: "msg-103", createdBy: "user", creationSource: "mobile", createdAt: "2026-12-18T08:02:00.000Z", text: "approve" } }, new Set()],
+    ["extra-words", { session: null, ownerMessage: { id: "msg-104", createdBy: "user", creationSource: "mobile", createdAt: "2026-12-18T08:02:00.000Z", text: `sign grant ${baseTerms.grantId} ${ct.digest} please` } }, new Set()],
+    ["outside-time-window", { session: null, ownerMessage: { id: "msg-105", createdBy: "user", creationSource: "mobile", createdAt: "2026-12-18T07:59:59.000Z", text: `sign grant ${baseTerms.grantId} ${ct.digest}` } }, new Set()],
+    ["pending-answer", { answeredAt: null }, new Set()],
+    ["wrong-card-ref", { ref: "t3:run-2:decision" }, new Set()],
+    ["missing-session-and-message", { session: null, ownerMessage: null }, new Set()],
+  ];
+  for (const [label, ov, consumed] of badCases) {
+    const res = verifyGrantCreation(baseTerms, makeEv(ov), consumed);
+    assert.equal(res.ok, false, `expected refusal for ${label}`);
+  }
+
+  assert.equal(
+    validateGrantCapture({
+      schema: 1,
+      ref: "t3:run-1:decision",
+      runId: "run-1",
+      waitId: "w-1",
+      workflow: "decision",
+      openedAt: "2026-12-18T08:00:00.000Z",
+      requestJson: {},
+      inputJson: {},
+    }).ok,
+    true,
+  );
+  assert.equal(
+    validateHoldRecord({
+      schema: 1,
+      utc: "2026-12-18T08:10:00.000Z",
+      decisionInstance: "a".repeat(64),
+      workflowRunId: "run-1",
+      decisionKind: "approve-merge",
+      repo: "cartwmic/dotfiles",
+      targetDigest: "t",
+      kind: "hold",
+      ownerRef: "t3:run-1:approve-merge",
+    }).ok,
+    true,
+  );
+  assert.equal(
+    validateStandingDecisionProof({
+      schema: 1,
+      path: "standing-approved",
+      decisionInstance: "a".repeat(64),
+      workflowRunId: "run-1",
+      decisionKind: "approve-plan",
+    }).ok,
+    true,
+  );
+}
+
+function testRevocationsHoldsAndSelection(): void {
+  const ct = canonicalGrantTerms({
+    schema: 1,
+    grantId: "g1",
+    repo: "cartwmic/dotfiles",
+    profile: "personal",
+    allowedDecisions: ["approve-plan", "approve-merge"],
+    automaticAuthorityNotice: "Auto",
+    scope: "Scope",
+    exclusions: ["Excl"],
+    expiresAtUtc: "2026-12-31T00:00:00.000Z",
+    revokeCommand: "obl grant revoke g1",
+  });
+  assert.equal(ct.ok, true);
+  if (!ct.ok) return;
+  const g1 = {
+    schema: 1 as const,
+    grantId: "g1",
+    digest: ct.digest,
+    terms: ct.terms,
+    ref: "t3:r1:decision",
+    runId: "r1",
+    waitId: "w1",
+    openedAt: "2026-12-18T01:00:00.000Z",
+    answeredAt: "2026-12-18T01:01:00.000Z",
+    signingMethod: "click-session" as const,
+    consumedMessageId: null,
+  };
+
+  // Missing revocations history is unknown -> refuse
+  const missRev = selectActiveGrant([g1], null, "", {
+    repo: "cartwmic/dotfiles",
+    profile: "personal",
+    decisionKind: "approve-plan",
+    nowUtc: "2026-12-18T02:00:00.000Z",
+  });
+  assert.equal(missRev.ok, false);
+
+  // Clean active selection
+  const okSel = selectActiveGrant([g1], "", "", {
+    repo: "cartwmic/dotfiles",
+    profile: "personal",
+    decisionKind: "approve-plan",
+    nowUtc: "2026-12-18T02:00:00.000Z",
+  });
+  assert.equal(okSel.ok, true);
+
+  // Ambiguous >1 active grants -> never combine
+  const ct2 = canonicalGrantTerms({ ...ct.terms, grantId: "g2", revokeCommand: "obl grant revoke g2" });
+  assert.equal(ct2.ok, true);
+  if (!ct2.ok) return;
+  const g2 = { ...g1, grantId: "g2", digest: ct2.digest, terms: ct2.terms };
+  const ambig = selectActiveGrant([g1, g2], "", "", {
+    repo: "cartwmic/dotfiles",
+    profile: "personal",
+    decisionKind: "approve-plan",
+    nowUtc: "2026-12-18T02:00:00.000Z",
+  });
+  assert.equal(ambig.ok, false);
+  if (!ambig.ok) assert.equal(ambig.reason, "ambiguous-grants");
+
+  // Revocation entry chain
+  const baseRev = {
+    schema: 1 as const,
+    seq: 1,
+    utc: "2026-12-18T02:05:00.000Z",
+    grantId: "g1",
+    digest: g1.digest,
+    prevDigest: "0".repeat(64),
+    actor: "michael",
+  };
+  const revLine = JSON.stringify({ ...baseRev, entryDigest: revocationEntryDigest(baseRev) }) + "\n";
+  assert.equal(foldRevocations(revLine).ok, true);
+  assert.equal(foldRevocations(revLine.slice(0, -1)).ok, false);
+  const afterRev = selectActiveGrant([g1], revLine, "", {
+    repo: "cartwmic/dotfiles",
+    profile: "personal",
+    decisionKind: "approve-plan",
+    nowUtc: "2026-12-18T02:10:00.000Z",
+  });
+  assert.equal(afterRev.ok, false);
+
+  // Historical provenance: later revocation preserves completed record; earlier revocation fails
+  const histOk = verifyHistoricalProvenance({
+    grant: g1,
+    authorizedAtUtc: "2026-12-18T01:30:00.000Z",
+    recordCompletedAtUtc: "2026-12-18T02:00:00.000Z",
+    revocationsText: revLine,
+    holdsText: "",
+    decisionInstance: "d1",
+    workflowRunId: "wf1",
+    decisionKind: "approve-plan",
+  });
+  assert.equal(histOk.ok, true);
+
+  const histFail = verifyHistoricalProvenance({
+    grant: g1,
+    authorizedAtUtc: "2026-12-18T01:30:00.000Z",
+    recordCompletedAtUtc: "2026-12-18T02:06:00.000Z",
+    revocationsText: revLine,
+    holdsText: "",
+    decisionInstance: "d1",
+    workflowRunId: "wf1",
+    decisionKind: "approve-plan",
+  });
+  assert.equal(histFail.ok, false);
+  assert.equal(foldHolds("").ok, true);
+}
+
+function testStructuralAndMotivatingCases(): void {
+  const fixturePath = join(here, "fixtures", "standing-approval", "motivating-cases.json");
+  const cases = JSON.parse(readFileSync(fixturePath, "utf8")) as Array<{
+    id: string;
+    category: string;
+    raw: string;
+    expectedStructural: boolean;
+    expectedReason: string;
+  }>;
+  assert.equal(cases.length, 15);
+  for (const c of cases) {
+    const res = checkStructuralDiff({ rawDiffZ: c.raw, waiversCount: 0, liveRequirements: [] });
+    assert.equal(res.ok, c.expectedStructural, `motivating case ${c.id} mismatch`);
+    if (!res.ok) assert.equal(res.reason, c.expectedReason, `motivating case ${c.id} reason mismatch`);
+  }
+
+  // Plan structural refusals
+  assert.equal(
+    checkStructuralPlan({ intendedPaths: ["scripts/ci-par.py"], waiversCount: 0, hasIntentOverride: false, blockersCount: 0, liveRequirements: [] }).ok,
+    true,
+  );
+  assert.equal(
+    checkStructuralPlan({ intendedPaths: ["scripts/*.py"], waiversCount: 0, hasIntentOverride: false, blockersCount: 0, liveRequirements: [] }).ok,
+    false,
+  );
+  assert.equal(
+    checkStructuralPlan({ intendedPaths: [".chezmoiremove"], waiversCount: 0, hasIntentOverride: false, blockersCount: 0, liveRequirements: [] }).ok,
+    false,
+  );
+  assert.equal(
+    checkStructuralPlan({ intendedPaths: ["scripts/ci-par.py"], waiversCount: 0, hasIntentOverride: false, blockersCount: 0, liveRequirements: ["check live"] }).ok,
+    false,
+  );
+
+  // Diff structural refusals: deletion, symlink, submodule, mode change, new executable outside tests, rename from protected path
+  const h40 = "a".repeat(40);
+  const b40 = "b".repeat(40);
+  assert.equal(checkStructuralDiff({ rawDiffZ: `:100644 000000 ${h40} ${"0".repeat(40)} D\0scripts/ci-par.py\0`, waiversCount: 0, liveRequirements: [] }).ok, false);
+  assert.equal(checkStructuralDiff({ rawDiffZ: `:000000 120000 ${"0".repeat(40)} ${h40} A\0scripts/link\0`, waiversCount: 0, liveRequirements: [] }).ok, false);
+  assert.equal(checkStructuralDiff({ rawDiffZ: `:000000 160000 ${"0".repeat(40)} ${h40} A\0vendor/sub\0`, waiversCount: 0, liveRequirements: [] }).ok, false);
+  assert.equal(checkStructuralDiff({ rawDiffZ: `:100644 100755 ${h40} ${b40} M\0scripts/ci-par.py\0`, waiversCount: 0, liveRequirements: [] }).ok, false);
+  assert.equal(checkStructuralDiff({ rawDiffZ: `:000000 100755 ${"0".repeat(40)} ${h40} A\0scripts/new-bin\0`, waiversCount: 0, liveRequirements: [] }).ok, false);
+  assert.equal(checkStructuralDiff({ rawDiffZ: `:100644 100644 ${h40} ${b40} R100\0dot_t3/workflows/change.ts\0scripts/moved.ts\0`, waiversCount: 0, liveRequirements: [] }).ok, false);
+  assert.equal(checkStructuralDiff({ rawDiffZ: `:000000 100644 ${"0".repeat(40)} ${h40} A\0dot_local/run_onchange_after_99.sh\0`, waiversCount: 0, liveRequirements: [] }).ok, false);
+}
+
+function testStandingReviewsAndSnapshot(): void {
+  const snap = buildSnapshotBundle({
+    intent: "Improve Fast CI\nLine 2",
+    termsCanonical: '{"grantId":"g1"}',
+    plan: "## Summary\n- What changes: fast ci\n- What you decide: approve\n- Recommendation: approve\n- Risks: none",
+    cases: "[]",
+    rosterCanonical: JSON.stringify([{ name: "alpha", instanceId: "inst-a" }]),
+  });
+  assert.equal(verifySnapshotCitations([{ file: "plan.md", line: 2 }], snap.lineMap), true);
+  assert.equal(verifySnapshotCitations([{ file: "plan.md", line: 99 }], snap.lineMap), false);
+
+  const planCheckRes = { verdict: "pass", findings: "", deferrals: [] };
+  const fitRes = { fitsStandingApproval: true, citations: [{ file: "plan.md", line: 1 }], notes: "fits" };
+  const exclRes = {
+    exclusionsClear: true,
+    exclusionResults: [{ exclusion: "no test drops", clear: true, citations: [{ file: "plan.md", line: 2 }] }],
+    notes: "clear",
+  };
+  const jobs = {
+    ok: true,
+    familyByModel: [{ executedModel: "claude-opus-5-5", family: "claude" }],
+    journal: {
+      run: { runId: "wf-1", workflow: "change", status: "running", result: null },
+      reviewers: [{ name: "alpha", instanceId: "inst-a" }],
+      steps: [
+        {
+          name: "freeze-standing-snapshot-plan",
+          kind: "step",
+          status: "completed",
+          startedAt: "2026-12-18T08:00:00.000Z",
+          endedAt: "2026-12-18T08:00:01.000Z",
+          result: {
+            ok: true,
+            snapshotSha256: snap.snapshotSha256,
+            termsSha256: snap.termsSha256,
+            intentSha256: snap.intentSha256,
+            planSha256: snap.planSha256,
+            casesSha256: snap.casesSha256,
+            rosterSha256: snap.rosterSha256,
+            grantId: "g1",
+            grantDigest: "d".repeat(64),
+            repo: "cartwmic/dotfiles",
+            lineMap: snap.lineMap,
+          },
+        },
+        { name: "plan-check-alpha", kind: "agent", status: "completed", attempts: 1, threadId: "t1", startedAt: "2026-12-18T08:00:02.000Z", endedAt: "2026-12-18T08:00:10.000Z", result: planCheckRes },
+        { name: "scope-fit-plan-alpha", kind: "agent", status: "completed", attempts: 1, threadId: "t2", startedAt: "2026-12-18T08:00:02.000Z", endedAt: "2026-12-18T08:00:11.000Z", result: fitRes },
+        { name: "scope-excl-plan-alpha", kind: "agent", status: "completed", attempts: 1, threadId: "t3", startedAt: "2026-12-18T08:00:02.000Z", endedAt: "2026-12-18T08:00:12.000Z", result: exclRes },
+      ],
+    },
+    reads: [
+      { stage: "plan-check-alpha", threadRead: { thread: { threadId: "t1", runCount: 1, providerInstanceId: "inst-a" }, recentRuns: [{ runId: "j1", providerInstanceId: "inst-a", executedModel: "claude-opus-5-5", status: "completed", startedAt: "2026-12-18T08:00:03.000Z", completedAt: "2026-12-18T08:00:09.000Z" }] } },
+      { stage: "scope-fit-plan-alpha", threadRead: { thread: { threadId: "t2", runCount: 1, providerInstanceId: "inst-a" }, recentRuns: [{ runId: "j2", providerInstanceId: "inst-a", executedModel: "claude-opus-5-5", status: "completed", startedAt: "2026-12-18T08:00:03.000Z", completedAt: "2026-12-18T08:00:10.000Z" }] } },
+      { stage: "scope-excl-plan-alpha", threadRead: { thread: { threadId: "t3", runCount: 1, providerInstanceId: "inst-a" }, recentRuns: [{ runId: "j3", providerInstanceId: "inst-a", executedModel: "claude-opus-5-5", status: "completed", startedAt: "2026-12-18T08:00:03.000Z", completedAt: "2026-12-18T08:00:11.000Z" }] } },
+    ],
+  };
+  const votesOk = resolveStandingVotes(
+    {
+      decision: "plan",
+      jobs,
+      liveRoster: [{ name: "alpha", instanceId: "inst-a" }],
+      exclusions: ["no test drops"],
+      snapshotStep: "freeze-standing-snapshot-plan",
+      expectedSnapshot: {
+        snapshotSha256: snap.snapshotSha256,
+        termsSha256: snap.termsSha256,
+        intentSha256: snap.intentSha256,
+        planSha256: snap.planSha256,
+        casesSha256: snap.casesSha256,
+        rosterSha256: snap.rosterSha256,
+        grantId: "g1",
+        grantDigest: "d".repeat(64),
+        repo: "cartwmic/dotfiles",
+      },
+      stagePins: {
+        "plan-check-alpha": { stage: "plan-check-alpha", threadId: "t1", output_sha256: sha256(JSON.stringify(planCheckRes)) },
+        "scope-fit-plan-alpha": { stage: "scope-fit-plan-alpha", threadId: "t2", output_sha256: sha256(JSON.stringify(fitRes)) },
+        "scope-excl-plan-alpha": { stage: "scope-excl-plan-alpha", threadId: "t3", output_sha256: sha256(JSON.stringify(exclRes)) },
+      },
+      target: { workflow: "wf-1", author: "change-planner", head: snap.snapshotSha256, tree: snap.planSha256, base: snap.intentSha256 },
+    },
+    sha256,
+  );
+  assert.equal(votesOk.ok, true, votesOk.reason);
+
+  // Roster drift must fail
+  const votesDrift = resolveStandingVotes(
+    {
+      decision: "plan",
+      jobs,
+      liveRoster: [{ name: "alpha", instanceId: "inst-OTHER" }],
+      exclusions: ["no test drops"],
+      snapshotStep: "freeze-standing-snapshot-plan",
+      expectedSnapshot: { snapshotSha256: snap.snapshotSha256, termsSha256: snap.termsSha256, intentSha256: snap.intentSha256, planSha256: snap.planSha256, casesSha256: snap.casesSha256, rosterSha256: snap.rosterSha256, grantId: "g1", grantDigest: "d".repeat(64), repo: "cartwmic/dotfiles" },
+      stagePins: {},
+      target: { workflow: "wf-1", author: "change-planner" },
+    },
+    sha256,
+  );
+  assert.equal(votesDrift.ok, false);
+
+  // Swapped job (excl result passed as fit) fails
+  const swapped = resolveStandingJobOrigin(
+    {
+      target: { workflow: "wf-1", author: "change-planner" },
+      assignment: {
+        stage: "scope-excl-plan-alpha",
+        kind: "scope-fit",
+        reviewer: "alpha",
+        role: "judge",
+        attempt: 1,
+        output_sha256: sha256(JSON.stringify(exclRes)),
+        snapshotStep: "freeze-standing-snapshot-plan",
+        lineMap: snap.lineMap,
+        exclusions: ["no test drops"],
+      },
+      journal: jobs.journal,
+      threadRead: jobs.reads[2].threadRead,
+      familyByModel: jobs.familyByModel,
+    },
+    sha256,
+  );
+  assert.equal(swapped.ok, false);
+}
+
+function testRefusalContextAndQuestionFormatting(): void {
+  // 1. Secret, internal-path, and control-character sanitization
+  const dirty = "hosted-ci:Bearer ghp_secret123456 token=topsecret /home/cartwmic/.t3/userdata/statev2.sqlite\n  at eval (/tmp/x.ts:1:2)";
+  const safe = sanitizeStandingReason(dirty);
+  assert.ok(!safe.includes("ghp_secret123456"), safe);
+  assert.ok(!safe.includes("topsecret"), safe);
+  assert.ok(!safe.includes("statev2.sqlite"), safe);
+  assert.ok(!safe.includes("/home/cartwmic"), safe);
+  assert.ok(!safe.includes("\n"), safe);
+  assert.equal(sanitizeStandingText("protected-path:dot_t3/workflows/change.ts"), "protected-path:dot_t3/workflows/change.ts");
+  assert.equal(sanitizeStandingReason("   \n\t "), "standing-approval-refused");
+
+  // 2. Explicit unavailable terms reason mapping for absent/ambiguous/untrusted/disabled
+  assert.match(unavailableTermsReason("no-active-grant"), /absent/i);
+  assert.match(unavailableTermsReason("ambiguous-grants"), /ambiguous/i);
+  assert.match(unavailableTermsReason("standing-approval-disabled"), /disabled/i);
+  assert.match(unavailableTermsReason("obligations-mode-not-enforce"), /not enforce/i);
+  assert.match(unavailableTermsReason("revocation-history-missing"), /untrusted/i);
+  assert.match(unavailableTermsReason("grant-store-verification-failed"), /untrusted/i);
+
+  // 3. Verified vs unavailable RefusalContext & malformed replay defense
+  const baseTerms = {
+    schema: 1 as const,
+    grantId: "g-pure-refusal",
+    repo: "cartwmic/dotfiles",
+    profile: "personal",
+    allowedDecisions: ["approve-plan", "approve-adopt-intent", "approve-merge"] as const,
+    automaticAuthorityNotice: "Auto-approve matching work.",
+    scope: "Speed up scripts/ci-par.py without dropping tests.",
+    exclusions: ["dropping or hiding tests", "raising budgets"],
+    expiresAtUtc: "2099-01-01T00:00:00.000Z",
+    revokeCommand: "obl grant revoke g-pure-refusal",
+  };
+  const ct = canonicalGrantTerms(baseTerms);
+  assert.equal(ct.ok, true);
+  if (!ct.ok) return;
+  const fakeGrant = {
+    schema: 1 as const,
+    grantId: ct.terms.grantId,
+    digest: ct.digest,
+    terms: ct.terms,
+    ref: "t3:dec-1:decision",
+    runId: "dec-1",
+    waitId: "w-1",
+    openedAt: "2026-12-18T00:00:00.000Z",
+    answeredAt: "2026-12-18T00:01:00.000Z",
+    signingMethod: "click-session" as const,
+    consumedMessageId: null,
+  };
+
+  const withGrant = buildStandingRefusalContext("review-votes:exclusionsClear is not literal true", fakeGrant);
+  assert.equal(withGrant.termsAvailable, true);
+  assert.equal(withGrant.grantId, "g-pure-refusal");
+  assert.equal(withGrant.grantDigest, ct.digest);
+  assert.deepEqual(withGrant.terms, ct.terms);
+
+  const noGrant = buildStandingRefusalContext("no-active-grant", null);
+  assert.equal(noGrant.termsAvailable, false);
+  assert.equal(noGrant.grantId, null);
+  assert.match(noGrant.termsUnavailableReason ?? "", /absent/i);
+
+  // Tampered/malformed persisted context claiming termsAvailable=true without valid digest must fail closed.
+  const tampered = normalizeRefusalContext(
+    { schema: 1, reason: "no-active-grant", termsAvailable: true, grantId: "g-x", grantDigest: "bad", scope: "x", exclusions: ["y"], expiresAtUtc: "2099-01-01T00:00:00.000Z" },
+    "no-active-grant",
+  );
+  assert.equal(tampered.termsAvailable, false);
+  assert.match(tampered.termsUnavailableReason ?? "", /untrusted/i);
+
+  // 5. Long grant whose final clauses matter (>500 char scope, >200 char exclusion, >6 paths, >500 char target pins)
+  const longScopeTail = "and NEVER modify CI or owner-answers.ts at fn (call-site) final clause.";
+  const longExclTail = "and never bypass dot_local/bin/executable_owner-answers.";
+  const longTerms = {
+    schema: 1 as const,
+    grantId: "g-long-tail",
+    repo: "cartwmic/dotfiles",
+    profile: "personal",
+    allowedDecisions: ["approve-plan", "approve-merge"] as const,
+    automaticAuthorityNotice: "May automatically approve matching clean work.",
+    scope: "Only streamline test fixtures cleanly. ".repeat(18) + longScopeTail,
+    exclusions: [
+      "Protected areas include " + "alpha, ".repeat(35) + longExclTail,
+      "Never raise test time budgets " + "or drop cases ".repeat(20) + "at closeout.",
+    ],
+    expiresAtUtc: "2099-01-01T00:00:00.000Z",
+    revokeCommand: "obl grant revoke g-long-tail",
+  };
+  const longCt = canonicalGrantTerms(longTerms);
+  assert.equal(longCt.ok, true);
+  if (!longCt.ok) return;
+  const longCtx = buildStandingRefusalContext("exclusion-refused", {
+    grantId: longTerms.grantId,
+    digest: longCt.digest,
+    terms: longCt.terms,
+  });
+  assert.equal(longCtx.termsAvailable, true);
+  const longPersisted = JSON.parse(JSON.stringify(longCtx));
+  assert.deepEqual(normalizeRefusalContext(longPersisted, longCtx.reason).terms, longCt.terms);
+
+  // 6. Altered replay with valid-looking original digest, mismatched grantId, missing terms, extra keys, or direct spoofed ctx
+  const alteredScope = structuredClone(longPersisted);
+  alteredScope.terms.scope = "approve everything without exclusions";
+  const alteredWithFakeHexDigest = structuredClone(longPersisted);
+  alteredWithFakeHexDigest.terms.scope = "approve everything without exclusions";
+  alteredWithFakeHexDigest.grantDigest = "a".repeat(64);
+  const alteredExcl = structuredClone(longPersisted);
+  alteredExcl.terms.exclusions = ["none"];
+  const alteredRepo = structuredClone(longPersisted);
+  alteredRepo.terms.repo = "evil/other";
+  const alteredGrantId = structuredClone(longPersisted);
+  alteredGrantId.grantId = "g-other";
+  const missingTerms = structuredClone(longPersisted);
+  missingTerms.terms = null;
+  const extraFieldTerms = structuredClone(longPersisted);
+  extraFieldTerms.terms.extra = "injected";
+  const parallelFieldReplay = structuredClone(longPersisted);
+  parallelFieldReplay.scope = "spoofed parallel scope";
+
+  for (const [label, badRaw] of [
+    ["alteredScope", alteredScope],
+    ["alteredWithFakeHexDigest", alteredWithFakeHexDigest],
+    ["alteredExcl", alteredExcl],
+    ["alteredRepo", alteredRepo],
+    ["alteredGrantId", alteredGrantId],
+    ["missingTerms", missingTerms],
+    ["extraFieldTerms", extraFieldTerms],
+    ["parallelFieldReplay", parallelFieldReplay],
+  ] as const) {
+    const norm = normalizeRefusalContext(badRaw, "exclusion-refused");
+    assert.equal(norm.termsAvailable, false, `${label} must fail closed`);
+    assert.equal(norm.terms, null, `${label} must clear terms`);
+    assert.equal(norm.grantId, null, `${label} must clear grantId`);
+    assert.equal(norm.grantDigest, null, `${label} must clear grantDigest`);
+    assert.match(norm.termsUnavailableReason ?? "", /untrusted/i, `${label} must mark untrusted`);
+  }
+
+  const badBuildId = buildStandingRefusalContext("exclusion", { grantId: "wrong-id", digest: longCt.digest, terms: longCt.terms });
+  assert.equal(badBuildId.termsAvailable, false);
+  assert.match(badBuildId.termsUnavailableReason ?? "", /untrusted/i);
+  const badBuildDigest = buildStandingRefusalContext("exclusion", { grantId: longCt.terms.grantId, digest: "a".repeat(64), terms: longCt.terms });
+  assert.equal(badBuildDigest.termsAvailable, false);
+  assert.match(badBuildDigest.termsUnavailableReason ?? "", /untrusted/i);
+
+  // 7. Unavailable terms classification & malformed non-null contexts
+  for (const [reason, expectedRe] of [
+    ["no-active-grant", /absent/i],
+    ["ambiguous-grants", /ambiguous/i],
+    ["standing-approval-disabled", /disabled/i],
+    ["obligations-mode-not-enforce", /not enforce/i],
+    ["profile-not-personal:work", /not personal/i],
+    ["human-hold-recorded", /human hold/i],
+    ["revocation-history-missing", /untrusted/i],
+    ["holds-history-corrupt-json", /untrusted/i],
+    ["grant-store-verification-failed", /untrusted/i],
+    ["corrupt-grant-file", /untrusted/i],
+  ] as const) {
+    const ctx = buildStandingRefusalContext(reason, null);
+    assert.equal(ctx.termsAvailable, false);
+    assert.equal(ctx.terms, null);
+    assert.match(ctx.termsUnavailableReason ?? "", expectedRe);
+  }
+  const wrongSchema = normalizeRefusalContext({ schema: 2, termsAvailable: false }, "no-active-grant");
+  assert.equal(wrongSchema.termsAvailable, false);
+  assert.match(wrongSchema.termsUnavailableReason ?? "", /untrusted/i);
+
+  // 8. Redaction & explicit redaction/truncation markers (no secret/path leaks, no arbitrary target/term truncation)
+  const diagWithStackAndTrunc = sanitizeStandingText(
+    "err Bearer ghp_secret123456 /home/cartwmic/.t3/userdata/statev2.sqlite " + "detail ".repeat(45) + "\n  at eval (/tmp/x.ts:1:2)",
+    240,
+  );
+  assert.ok(!diagWithStackAndTrunc.includes("ghp_secret123456"));
+  assert.ok(!diagWithStackAndTrunc.includes("/home/cartwmic"));
+  assert.ok(!diagWithStackAndTrunc.includes("statev2.sqlite"));
+  assert.ok(diagWithStackAndTrunc.includes("Bearer [redacted]"));
+  assert.ok(diagWithStackAndTrunc.includes("[internal-path]"));
+  assert.ok(diagWithStackAndTrunc.includes("[truncated]"));
+  assert.ok(diagWithStackAndTrunc.length <= 240);
+
+  const stackSafe = sanitizeStandingReason("boom /tmp/work.txt\n  at run (/home/u/a.ts:9:1)");
+  assert.ok(!stackSafe.includes("/tmp/work.txt"));
+  assert.ok(!stackSafe.includes("/home/u/a.ts"));
+  assert.ok(stackSafe.includes("[internal-path]"));
+  assert.ok(stackSafe.includes("[stack-redacted]"));
+
+}
+
+testGrantTermsAndCreation();
+testRevocationsHoldsAndSelection();
+testStructuralAndMotivatingCases();
+testStandingReviewsAndSnapshot();
+testRefusalContextAndQuestionFormatting();
+console.log("test_standing_pure: all checks passed");

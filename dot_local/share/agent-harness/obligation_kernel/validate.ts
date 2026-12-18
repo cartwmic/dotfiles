@@ -31,7 +31,8 @@ function proofOk(proof: unknown): boolean {
   if (!isObj(proof)) return false;
   const p = proof as Record<string, unknown>;
   const count = p.min_producers === undefined || Number.isInteger(p.min_producers);
-  return absentOrList(p.covers) && absentOrList(p.watched) && absentOrList(p.allowed_skips) && count;
+  const standing = p.standing_ok === undefined || typeof p.standing_ok === "boolean";
+  return absentOrList(p.covers) && absentOrList(p.watched) && absentOrList(p.allowed_skips) && count && standing;
 }
 
 export function validateContract(v: unknown): Check {
@@ -359,4 +360,61 @@ export function foldItems(records: unknown[]): StoreFold {
     if (!entry.closed) items.push(itemOf(id, entry));
   }
   return { ok: true, items };
+}
+
+export function validateGrantTerms(v: unknown): Check {
+  if (!isObj(v)) return bad("terms", "must be an object");
+  const r = v as Record<string, unknown>;
+  if (r.schema !== 1) return bad("schema", "must be 1");
+  for (const k of ["grantId", "repo", "profile", "automaticAuthorityNotice", "scope", "expiresAtUtc", "revokeCommand"]) {
+    if (!isText(r[k])) return bad(k, "must be a nonempty string");
+  }
+  if (!isUtc(r.expiresAtUtc)) return bad("expiresAtUtc", "must be a valid UTC timestamp");
+  if (!Array.isArray(r.allowedDecisions) || r.allowedDecisions.length === 0 || !r.allowedDecisions.every(isText)) {
+    return bad("allowedDecisions", "must be a nonempty array of strings");
+  }
+  if (!Array.isArray(r.exclusions) || r.exclusions.length === 0 || !r.exclusions.every(isText)) {
+    return bad("exclusions", "must be a nonempty array of strings");
+  }
+  return OK;
+}
+
+export function validateGrantCapture(v: unknown): Check {
+  if (!isObj(v)) return bad("capture", "must be an object");
+  const r = v as Record<string, unknown>;
+  if (r.schema !== 1) return bad("schema", "must be 1");
+  for (const k of ["ref", "runId", "waitId", "workflow", "openedAt", "requestJson", "inputJson"]) {
+    if (k === "requestJson" || k === "inputJson") {
+      if (!isObj(r[k])) return bad(k, "must be an object");
+    } else if (!isText(r[k])) {
+      return bad(k, "must be a nonempty string");
+    }
+  }
+  if (!isUtc(r.openedAt)) return bad("openedAt", "must be a valid UTC timestamp");
+  return OK;
+}
+
+export function validateHoldRecord(v: unknown): Check {
+  if (!isObj(v)) return bad("hold", "must be an object");
+  const r = v as Record<string, unknown>;
+  if (r.schema !== 1) return bad("schema", "must be 1");
+  if (!isUtc(r.utc)) return bad("utc", "must be a valid UTC timestamp");
+  if (r.kind !== "hold" && r.kind !== "stop") return bad("kind", "must be hold or stop");
+  for (const k of ["decisionInstance", "workflowRunId", "decisionKind", "repo", "targetDigest", "ownerRef"]) {
+    if (!isText(r[k])) return bad(k, "must be a nonempty string");
+  }
+  return OK;
+}
+
+export function validateStandingDecisionProof(v: unknown): Check {
+  if (!isObj(v)) return bad("decision", "must be an object");
+  const r = v as Record<string, unknown>;
+  if (r.schema !== 1) return bad("schema", "must be 1");
+  if (r.path !== "standing-approved" && r.path !== "human-only" && r.path !== "blocked" && r.path !== "revoked-after-commit") {
+    return bad("path", "invalid decision path");
+  }
+  if (!isText(r.decisionInstance) || !isText(r.workflowRunId) || !isText(r.decisionKind)) {
+    return bad("decisionInstance", "must name decisionInstance, workflowRunId and decisionKind");
+  }
+  return OK;
 }
