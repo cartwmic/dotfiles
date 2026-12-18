@@ -51,11 +51,12 @@ class FakeClassifier:
         self.calls = []
 
     def classify(self, model, question, text):
+        question = question.instructions
         self.calls.append((model, question, text))
         ans = self.answers[question]
         if isinstance(ans, Exception):
             raise ans
-        return DecisionVerdict(positive=ans, confidence=0.9, model=model, input_tokens=100, output_tokens=0, cost_usd=0.001)
+        return DecisionVerdict(positive=ans, confidence=0.9 if ans else 0.1, model=model, input_tokens=100, output_tokens=0, cost_usd=0.001)
 
     @property
     def questions(self):
@@ -66,10 +67,14 @@ class ChurnCliTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
+        routing_file = self.root / "system1-routing.json"
+        routing_file.write_text((REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_text(encoding="utf-8"), encoding="utf-8")
         env = {
             "AGENT_OPS_STATE_DIR": str(self.root / "state"),
             "AGENT_OPS_LOG": str(self.root / "state/agent-check.jsonl"),
             "AGENT_HARNESS_GUARD_LOG": str(self.root / "state/guard.jsonl"),
+            "AGENT_CHECK_ROUTING_FILE": str(routing_file),
+            "AGENT_CHECK_ALLOW_TEST_LOOPBACK": "1",
             "T3CODE_THREAD_ID": "thread-churn-1",
         }
         patcher = mock.patch.dict(os.environ, env)
@@ -130,7 +135,7 @@ class ChurnCliTests(unittest.TestCase):
         fake = FakeClassifier()
         _, _, _, built = self.churn(payload(rnd(1, ["a"]), rnd(2, ["b"])), fake, "--timeout", "3")
         self.assertEqual(built, [{"timeout_s": 3.0}])
-        self.assertEqual({m for m, _, _ in fake.calls}, {"liquid/d1.3-ultra"})
+        self.assertEqual({m for m, _, _ in fake.calls}, {"liquid/d1.3-ultra-20261130"})
 
     # --- step 0 --------------------------------------------------------------------------------------------------------------------------------------
 
@@ -244,7 +249,7 @@ class ChurnCliTests(unittest.TestCase):
         self.churn(payload(rnd(1, ["a"]), rnd(2, ["a"])), FakeClassifier())
         model_row, hash_row = self.rows()
         self.assertEqual((model_row["action"], model_row["rule"], model_row["outcome"], model_row["playbook_id"]), ("churn", "churn-judge", "progress", ""))
-        self.assertEqual((model_row["model"], model_row["input_tokens"], model_row["cost_usd"], model_row["session"]), ("liquid/d1.3-ultra", 300, 0.003, "thread-churn-1"))
+        self.assertEqual((model_row["model"], model_row["input_tokens"], model_row["cost_usd"], model_row["session"]), ("liquid/d1.3-ultra-20261130", 300, 0.003, "thread-churn-1"))
         self.assertEqual((hash_row["outcome"], hash_row["input_tokens"], hash_row["cost_usd"]), ("churn", 0, 0.0))
         raw = (self.root / "state/agent-check.jsonl").read_text()
         self.assertNotIn('"a"', raw)
@@ -357,12 +362,16 @@ class ChurnBinaryTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
+        routing_file = root / "system1-routing.json"
+        routing_file.write_text((REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_text(encoding="utf-8"), encoding="utf-8")
         self.env = {k: v for k, v in os.environ.items() if k != "OPENROUTER_API_KEY"}
         self.env.update(
             AGENT_OPS_STATE_DIR=str(root / "state"),
             AGENT_OPS_LOG=str(root / "state/agent-check.jsonl"),
             AGENT_HARNESS_GUARD_LOG=str(root / "state/guard.jsonl"),
             AGENT_CHECK_DISABLE_OP="1",
+            AGENT_CHECK_ALLOW_TEST_LOOPBACK="1",
+            AGENT_CHECK_ROUTING_FILE=str(routing_file),
             OPENROUTER_API_BASE="http://127.0.0.1:9/api/v1/systemone",
         )
 

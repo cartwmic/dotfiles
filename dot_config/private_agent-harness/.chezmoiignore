@@ -1,0 +1,3 @@
+{{ if ne .profile "personal" }}
+system1-routing.json
+{{ end }}

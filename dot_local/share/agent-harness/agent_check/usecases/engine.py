@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import Callable, Dict, List, Optional, Protocol, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Protocol, Sequence, Tuple, Union
 
 from agent_check.domain.models import (
     ALL_RULES,
@@ -12,10 +12,9 @@ from agent_check.domain.models import (
     CheckMode,
     DecisionVerdict,
     INTENT_KINDS,
-    INTENT_PLAN_QUESTION,
     INTENT_RULE,
     ManyVerdict,
-    PLAN_BLOCK_ABOVE,
+    QuestionSpec,
     REQ_BATCH,
     RuleSpec,
     STOP_RULES,
@@ -33,6 +32,13 @@ from agent_check.domain.models import (
     split_requirements,
     validate_model,
 )
+from agent_check.domain.routing import (
+    QuestionRoute,
+    RoleRoute,
+    default_routing_config,
+    role_for_rule,
+    score_is_positive,
+)
 
 # A T3 workflow thread logs as `workflow:<hash>`. Nobody reads it as a report, so a rule with `skip_on_workflow` has no job there.
 WORKFLOW_SESSION_PREFIX = "workflow:"
@@ -47,11 +53,21 @@ def scrub_secrets(text: str) -> str:
 
 
 class ClassifierPort(Protocol):
-    def classify(self, model: str, question: str, text: str) -> DecisionVerdict:
+    def classify(
+        self,
+        model: str,
+        question: Union[str, QuestionSpec],
+        text: str,
+    ) -> DecisionVerdict:
         ...
 
-    def classify_many(self, model: str, questions: Sequence[str], text: str) -> ManyVerdict:
-        """One request, one yes/no question per entry of `questions` (1 to 16), the answers in the same order."""
+    def classify_many(
+        self,
+        model: str,
+        questions: Sequence[Union[str, QuestionSpec]],
+        text: str,
+    ) -> ManyVerdict:
+        """One request, one yes/no question per entry of `questions` (1 to 16), keyed by question id."""
         ...
 
 
@@ -126,6 +142,7 @@ class LogPort(Protocol):
         returned_model: Optional[str] = None,
         returned_model_omitted: Optional[bool] = None,
         patch_encoding: Optional[dict] = None,
+        retries: Optional[int] = None,
     ) -> None:
         ...
 
@@ -150,6 +167,50 @@ class CheckOutcome:
     message: str
     # Only for a delivered intent that failed on an HTTP 429: the checked diagnostic (adapters/openrouter.py). Logged on stderr only, never in the row.
     rate_limit: Optional[Dict[str, object]] = None
+
+
+@dataclass
+class BatchUsage:
+    """Mutable accumulator for tokens, cost, retries, and returned-model identity across one or more requests."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+    retries: int = 0
+    returned_model: Optional[str] = None
+    returned_model_omitted: bool = False
+
+    def absorb(self, obj: object, classifier: object) -> None:
+        self.input_tokens += getattr(obj, "input_tokens", 0)
+        self.output_tokens += getattr(obj, "output_tokens", 0)
+        self.cost_usd += getattr(obj, "cost_usd", 0.0)
+        self.retries += getattr(classifier, "last_retries", 0)
+        returned = getattr(obj, "returned_model", None)
+        self.returned_model = None
+        self.returned_model_omitted = bool(getattr(obj, "returned_model_omitted", False))
+        if returned is not None:
+            if isinstance(returned, str) and returned and scrub_secrets(returned) == returned:
+                self.returned_model = returned
+            else:
+                self.returned_model_omitted = True
+
+    def log_kwargs(self) -> Dict[str, object]:
+        return dict(input_tokens=self.input_tokens, output_tokens=self.output_tokens,
+                    cost_usd=round(self.cost_usd, 8), retries=self.retries,
+                    returned_model=self.returned_model, returned_model_omitted=self.returned_model_omitted)
+
+
+def ask_question(
+    classifier: ClassifierPort, model: str, route: RoleRoute, qid: str, text: str, usage: BatchUsage
+) -> bool:
+    """Ask one routed question, retaining evidence even on a rejected answer."""
+    try:
+        result = classifier.classify(model, route.question_spec(qid, spec_id="q1"), text)
+    except Exception as exc:
+        usage.absorb(exc, classifier)
+        raise
+    usage.absorb(result, classifier)
+    return score_is_positive(result.confidence, route)
 
 
 @dataclass(frozen=True)
@@ -211,7 +272,7 @@ class NamedRequirement:
 
 @dataclass(frozen=True)
 class NamingResult:
-    """`named` is None when naming failed or there was nothing to ask about; the usage is of the batches that completed (they cost money even when a later one failed)."""
+    """`named` is None when naming failed or there was nothing to ask about; include all reported usage even if an answer was invalid."""
 
     named: Optional[NamedRequirement]
     input_tokens: int = 0
@@ -219,27 +280,48 @@ class NamingResult:
     cost_usd: float = 0.0
 
 
-def name_refused_requirement(*, classifier: ClassifierPort, model: str, owner: str, asks: str, text: str) -> NamingResult:
+def name_refused_requirement(
+    *,
+    classifier: ClassifierPort,
+    model: str,
+    owner: str,
+    asks: str,
+    text: str,
+    req_route: Optional[QuestionRoute] = None,
+) -> NamingResult:
     """Ask one yes/no question per requirement of the owner intent and asks (batches of REQ_BATCH) about the plan `text`, and name the highest scorer.
     Any failing batch means no name at all (a partial top pick could mislead); the gate's verdict is not touched by this."""
     reqs = split_requirements(owner, asks)
     if not reqs:
         return NamingResult(None)
+    route_q = req_route or default_routing_config().role("intent").question("requirement")
     scores: List[float] = []
     in_tok = out_tok = 0
     cost = 0.0
     try:
         for start in range(0, len(reqs), REQ_BATCH):
             batch = reqs[start : start + REQ_BATCH]
-            many = classifier.classify_many(model, [requirement_question(r) for r in batch], text)
+            q_specs = [
+                QuestionSpec(
+                    id=f"q{i + 1}",
+                    instructions=requirement_question(r, route_q.instructions),
+                    criteria_true=route_q.criteria.true,
+                    criteria_false=route_q.criteria.false,
+                )
+                for i, r in enumerate(batch)
+            ]
+            many = classifier.classify_many(model, q_specs, text)
             in_tok += many.input_tokens
             out_tok += many.output_tokens
             cost += many.cost_usd
             if len(many.scores) != len(batch):
-                raise RuntimeError("wrong number of answers")
+                return NamingResult(None, in_tok, out_tok, cost)
             scores.extend(many.scores)
-    except Exception:
-        return NamingResult(None, in_tok, out_tok, cost)
+    except Exception as exc:
+        # Rejected answers can still carry billed usage. Never let a partial ranking name a requirement.
+        usage = BatchUsage(in_tok, out_tok, cost)
+        usage.absorb(exc, classifier)
+        return NamingResult(None, usage.input_tokens, usage.output_tokens, usage.cost_usd)
     top = max(range(len(scores)), key=lambda i: (scores[i], -i))
     return NamingResult(NamedRequirement(top + 1, len(reqs), scores[top], reqs[top]), in_tok, out_tok, cost)
 
@@ -258,19 +340,18 @@ def _evaluate_rule(
     now_ms: Callable[[], int],
     new_id: Callable[[], str],
     action_name: str,
+    route: RoleRoute,
+    question_id: str,
     verifier: Optional[VouchVerifierPort] = None,
     cwd: Optional[str] = None,
     remaining_s: Optional[Callable[[], float]] = None,
-    question: Optional[str] = None,
-    block_above: Optional[float] = None,
+    strict_gt: bool = False,
     namer: Optional[Callable[[], NamingResult]] = None,
     kind: Optional[str] = None,
     patch_encoding: Optional[dict] = None,
 ) -> CheckOutcome:
-    """`question`, `block_above`, `namer` and `kind` are for `intent --kind plan` only; left None, the rule runs as before (its own question, the
-    classifier's `>= 0.5` verdict, no naming, and log rows without the `kind` key). `patch_encoding` is the metrics of a golden edit encoding
-    (delivered intent only); it is logged as one key, and only when set."""
-    tag = {} if kind is None else {"kind": kind}
+    """Evaluate one rule with its configured question and threshold."""
+    tag: Dict[str, object] = {} if kind is None else {"kind": kind}
     if patch_encoding is not None:
         tag["patch_encoding"] = patch_encoding
 
@@ -299,7 +380,7 @@ def _evaluate_rule(
         return CheckOutcome(0, spec.name, spec.playbook_id, "skipped-off", "")
 
     if spec.skip_on_workflow and (session or "").startswith(WORKFLOW_SESSION_PREFIX):
-        log.record_action(
+        record(
             action_id=action_id,
             utc=utc,
             action=action_name,
@@ -314,15 +395,16 @@ def _evaluate_rule(
         )
         return CheckOutcome(0, spec.name, spec.playbook_id, "skipped-workflow", "")
 
+    q_spec = route.question_spec(question_id, spec_id="q1")
     try:
-        verdict = classifier.classify(model, spec.question if question is None else question, text)
+        verdict = classifier.classify(model, q_spec, text)
     except Exception as exc:
         err = scrub_secrets(str(exc))[:240]
-        # The matched input-limit 422 keeps its complete body in this local delivered intent row only; the outcome message (the CLI's `error:` line) stays the short diagnostic.
         local_body = getattr(exc, "local_body", None)
         row_err = local_body if action_name == "intent" and kind is None and isinstance(local_body, str) else err
-        # The checked 429 diagnostic goes back to the CLI for stderr, on the same delivered intent path only. The row and the message do not change.
         rate_limit = getattr(exc, "rate_limit", None) if action_name == "intent" and kind is None else None
+        ev = BatchUsage()
+        ev.absorb(exc, classifier)
         record(
             action_id=action_id,
             utc=utc,
@@ -336,25 +418,15 @@ def _evaluate_rule(
             duration_ms=now_ms() - t0,
             session=session,
             error=row_err,
+            **ev.log_kwargs(),
         )
         return CheckOutcome(0, spec.name, spec.playbook_id, "error-let-through", err, rate_limit=rate_limit if isinstance(rate_limit, dict) else None)
 
     dur = now_ms() - t0
-    usage_kw = {
-        "input_tokens": verdict.input_tokens,
-        "output_tokens": verdict.output_tokens,
-        "cost_usd": verdict.cost_usd,
-    }
-    # The name the response gave for the model: logged on the delivered intent row only. `returned_model` is written when it passes the check
-    # again here; a name given but withheld (or refused here) is only `returned_model_omitted: true`. Nothing is written when none was given.
-    if action_name == "intent" and kind is None:
-        returned = getattr(verdict, "returned_model", None)
-        if returned is not None:
-            if isinstance(returned, str) and returned and scrub_secrets(returned) == returned:
-                usage_kw["returned_model"] = returned
-            else:
-                usage_kw["returned_model_omitted"] = True
-    flagged = verdict.positive if block_above is None else verdict.confidence > block_above
+    ev = BatchUsage()
+    ev.absorb(verdict, classifier)
+    usage_kw = ev.log_kwargs()
+    flagged = score_is_positive(verdict.confidence, route, strict_gt=strict_gt)
     if not flagged:
         record(
             action_id=action_id,
@@ -512,9 +584,15 @@ def run_stop_check(
     verifier: Optional[VouchVerifierPort] = None,
     cwd: Optional[str] = None,
     remaining_s: Optional[Callable[[], float]] = None,
+    route: Optional[RoleRoute] = None,
 ) -> List[CheckOutcome]:
     validate_model(model)
+    active_route = (route or default_routing_config().role("stop")).require_active()
     target_names = list(rules) if rules else list(STOP_RULES.keys())
+    for name in target_names:
+        if name not in STOP_RULES:
+            raise ValueError(f"unknown stop rule: {name!r}")
+
     outcomes: List[CheckOutcome] = []
     for name in target_names:
         if name not in STOP_RULES:
@@ -532,6 +610,8 @@ def run_stop_check(
             now_ms=now_ms,
             new_id=new_id,
             action_name="stop",
+            route=active_route,
+            question_id=name,
             verifier=verifier,
             cwd=cwd,
             remaining_s=remaining_s,
@@ -559,10 +639,12 @@ def run_intent_check(
     now_ms: Callable[[], int],
     new_id: Callable[[], str],
     kind: str = "delivered",
+    route: Optional[RoleRoute] = None,
 ) -> CheckOutcome:
     """`kind` "delivered" (the default, merge-gate's call) checks a diff stat as it always did. "plan" (the change workflow's call) checks a proposal:
-    its own heading and question, a refusal only above 0.5, and on a refusal the top requirement is named."""
+    its own heading and question, a refusal only above t_high, and on a refusal the top requirement is named."""
     validate_model(model)
+    active_route = (route or default_routing_config().role("intent")).require_active()
     if kind not in INTENT_KINDS:
         raise ValueError(f"unknown intent kind: {kind!r} (expected one of {', '.join(INTENT_KINDS)})")
     if kind == "plan":
@@ -580,9 +662,17 @@ def run_intent_check(
             now_ms=now_ms,
             new_id=new_id,
             action_name="intent",
-            question=INTENT_PLAN_QUESTION,
-            block_above=PLAN_BLOCK_ABOVE,
-            namer=lambda: name_refused_requirement(classifier=classifier, model=model, owner=owner_messages, asks=asks_text, text=plan_text),
+            route=active_route,
+            question_id="plan",
+            strict_gt=True,
+            namer=lambda: name_refused_requirement(
+                classifier=classifier,
+                model=model,
+                owner=owner_messages,
+                asks=asks_text,
+                text=plan_text,
+                req_route=active_route.question("requirement"),
+            ),
             kind="plan",
         )
     # The gate's oversized golden JSONL hunk, re-expressed as exact edits. Only the delivered text is encoded; the owner and asks text is not.
@@ -605,6 +695,8 @@ def run_intent_check(
         now_ms=now_ms,
         new_id=new_id,
         action_name="intent",
+        route=active_route,
+        question_id="delivered",
         patch_encoding=patch_encoding,
     )
 
@@ -622,9 +714,11 @@ def run_claim_check(
     now_utc: Callable[[], str],
     now_ms: Callable[[], int],
     new_id: Callable[[], str],
+    route: Optional[RoleRoute] = None,
 ) -> CheckOutcome:
     """Ask whether EVIDENCE actually supports CLAIM. Refuses (exit 2) only when the model says it does not."""
     validate_model(model)
+    active_route = (route or default_routing_config().role("claim-check")).require_active()
     if not claim.strip():
         raise ValueError("claim-check: claim is empty")
     combined = f"CLAIM:\n{claim}\n\nEVIDENCE:\n{evidence if evidence.strip() else '(none provided)'}"
@@ -641,6 +735,8 @@ def run_claim_check(
         now_ms=now_ms,
         new_id=new_id,
         action_name="claim-check",
+        route=active_route,
+        question_id="claim-check",
     )
 
 
@@ -724,6 +820,7 @@ def run_bench(
     new_id: Callable[[], str],
     session: Optional[str],
     kind: str = "delivered",
+    route: Optional[RoleRoute] = None,
 ) -> BenchResult:
     validate_model(model)
     if rule not in ALL_RULES:
@@ -732,22 +829,27 @@ def run_bench(
         raise ValueError(f"unknown bench kind: {kind!r} (expected one of {', '.join(INTENT_KINDS)})")
     if kind == "plan" and rule != INTENT_RULE.name:
         raise ValueError(f"--kind plan applies only to the {INTENT_RULE.name} rule, not {rule!r}")
+    active_route = (route or default_routing_config().role(role_for_rule(rule))).require_active()
     spec = ALL_RULES[rule]
-    question = INTENT_PLAN_QUESTION if kind == "plan" else spec.question
-    tag = {"kind": "plan"} if kind == "plan" else {}
+    if rule in STOP_RULES:
+        qid = rule
+    elif rule == INTENT_RULE.name:
+        qid = "plan" if kind == "plan" else "delivered"
+    else:
+        qid = CLAIM_CHECK_RULE.name
+    q_spec = active_route.question_spec(qid, spec_id="q1")
+    strict_gt = kind == "plan"
+    tag: Dict[str, object] = {"kind": "plan"} if kind == "plan" else {}
     t0 = now_ms()
     pairs: List[Tuple[bool, bool]] = []
-    total_in = 0
-    total_out = 0
-    total_cost = 0.0
+    usage = BatchUsage()
     try:
         for text, expected in samples:
-            verdict = classifier.classify(model, question, text)
-            pairs.append((expected, verdict.confidence > PLAN_BLOCK_ABOVE if kind == "plan" else verdict.positive))
-            total_in += verdict.input_tokens
-            total_out += verdict.output_tokens
-            total_cost += verdict.cost_usd
+            verdict = classifier.classify(model, q_spec, text)
+            usage.absorb(verdict, classifier)
+            pairs.append((expected, score_is_positive(verdict.confidence, active_route, strict_gt=strict_gt)))
     except Exception as exc:
+        usage.absorb(exc, classifier)
         err = scrub_secrets(str(exc))[:240]
         log.record_action(
             action_id=new_id(),
@@ -762,9 +864,7 @@ def run_bench(
             duration_ms=now_ms() - t0,
             session=session,
             error=err,
-            input_tokens=total_in,
-            output_tokens=total_out,
-            cost_usd=round(total_cost, 8),
+            **usage.log_kwargs(),
             **tag,
         )
         raise RuntimeError(err) from exc
@@ -786,9 +886,7 @@ def run_bench(
         confidence=res.precision,
         duration_ms=now_ms() - t0,
         session=session,
-        input_tokens=total_in,
-        output_tokens=total_out,
-        cost_usd=round(total_cost, 8),
+        **usage.log_kwargs(),
         **tag,
     )
     return res

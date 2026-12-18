@@ -52,10 +52,11 @@ class FakeClassifier:
         self.calls = []
 
     def classify(self, model, question, text):
+        question = question.instructions
         self.calls.append((model, question, text))
         if any(f"title: {t}\n" in text for t in self.fail_titles):
             raise RuntimeError("boom with a secret sk-or-v1-abcdefghijklmnop")
-        return DecisionVerdict(positive=self.answers[question], confidence=0.9, model=model, input_tokens=100, output_tokens=0, cost_usd=0.001)
+        return DecisionVerdict(positive=self.answers[question], confidence=0.9 if self.answers[question] else 0.1, model=model, input_tokens=100, output_tokens=0, cost_usd=0.001)
 
     @property
     def questions(self):
@@ -66,7 +67,16 @@ class QuietCliTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        env = {"AGENT_OPS_STATE_DIR": str(self.root / "state"), "AGENT_OPS_LOG": str(self.root / "state/agent-check.jsonl"), "AGENT_HARNESS_GUARD_LOG": str(self.root / "state/guard.jsonl"), "T3CODE_THREAD_ID": "thread-caller"}
+        routing_file = self.root / "system1-routing.json"
+        routing_file.write_text((REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_text(encoding="utf-8"), encoding="utf-8")
+        env = {
+            "AGENT_OPS_STATE_DIR": str(self.root / "state"),
+            "AGENT_OPS_LOG": str(self.root / "state/agent-check.jsonl"),
+            "AGENT_HARNESS_GUARD_LOG": str(self.root / "state/guard.jsonl"),
+            "AGENT_CHECK_ROUTING_FILE": str(routing_file),
+            "AGENT_CHECK_ALLOW_TEST_LOOPBACK": "1",
+            "T3CODE_THREAD_ID": "thread-caller",
+        }
         patcher = mock.patch.dict(os.environ, env)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -103,7 +113,7 @@ class QuietCliTests(unittest.TestCase):
         def boom():
             raise AssertionError("the classifier must not be built for an empty batch")
 
-        out = run_quiet(threads=(), model="liquid/d1.3-ultra", session=None, get_classifier=boom, log=mock.Mock(), now_utc=lambda: "t", now_ms=lambda: 0, new_id=lambda: "i")
+        out = run_quiet(threads=(), model="liquid/d1.3-ultra-20261130", session=None, get_classifier=boom, log=mock.Mock(), now_utc=lambda: "t", now_ms=lambda: 0, new_id=lambda: "i")
         self.assertEqual(out, ([], []))
 
     def test_truth_table_every_row(self):
@@ -258,9 +268,19 @@ class QuietBinaryTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
+        routing_file = root / "system1-routing.json"
+        routing_file.write_text((REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_text(encoding="utf-8"), encoding="utf-8")
         self.log = root / "state/agent-check.jsonl"
         self.env = {k: v for k, v in os.environ.items() if k != "OPENROUTER_API_KEY"}
-        self.env.update(AGENT_OPS_STATE_DIR=str(root / "state"), AGENT_OPS_LOG=str(self.log), AGENT_HARNESS_GUARD_LOG=str(root / "state/guard.jsonl"), AGENT_CHECK_DISABLE_OP="1", OPENROUTER_API_BASE="http://127.0.0.1:9/api/v1/systemone")
+        self.env.update(
+            AGENT_OPS_STATE_DIR=str(root / "state"),
+            AGENT_OPS_LOG=str(self.log),
+            AGENT_HARNESS_GUARD_LOG=str(root / "state/guard.jsonl"),
+            AGENT_CHECK_DISABLE_OP="1",
+            AGENT_CHECK_ALLOW_TEST_LOOPBACK="1",
+            AGENT_CHECK_ROUTING_FILE=str(routing_file),
+            OPENROUTER_API_BASE="http://127.0.0.1:9/api/v1/systemone",
+        )
 
     def test_no_key_two_threads_is_exit_0_empty_lists_and_exactly_one_error_row(self):
         r = subprocess.run([str(CLI), "quiet"], env=self.env, input=json.dumps({"threads": [thread(1), thread(2)]}), capture_output=True, text=True, timeout=20)
