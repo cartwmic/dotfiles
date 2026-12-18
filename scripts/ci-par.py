@@ -319,8 +319,65 @@ def counts(output):
 SHARD_DIR = "tests/t3-workflows"
 SHARD_CRASH_JOB = "tests/t3-workflows:test_t3_workflows_gate_and_watchdog.py#crash"
 CRASH_ID = "test_t3_workflows_gate_and_watchdog.T3WorkflowsTests.test_watchdog_is_crash_aware_logs_every_scan_first_and_triages_only_on_candidates"
-CRASH_SECONDS = 71.405
 SHARD_GROUPS = 4
+# Measured local job durations (seconds, rounded to 3 decimals) from 418-evidence/bench/diagnose-base/jobs{1,2}.json
+# across the 44 baseline sharded jobs on main (sum 292.117 s, mean 6.639 s). Checked in so sharding has no runtime
+# dependency on local evidence paths.
+SHARD_JOB_SECONDS = {
+    "test_ask_owner.py": 6.936,
+    "test_bars.py": 1.348,
+    "test_coordinator_clear.py": 6.498,
+    "test_decision.py": 7.007,
+    "test_decision_cli.py": 7.946,
+    "test_decision_measures.py": 0.392,
+    "test_finding_triage.py": 13.170,
+    "test_gate_park.py": 2.506,
+    "test_gate_tracking.py": 0.185,
+    "test_merge_gate_kit_run.py": 4.462,
+    "test_merge_gate_public_patch.py": 2.110,
+    "test_node_worker.py": 0.732,
+    "test_obligation_gate_journey.py#1": 22.053,
+    "test_obligation_gate_journey.py#2": 19.824,
+    "test_obligation_waiver_journey.py": 16.851,
+    "test_open_items.py": 4.399,
+    "test_plane_lifecycle.py": 4.907,
+    "test_review_acceptance.py": 2.396,
+    "test_roster_round_check.py": 0.387,
+    "test_schedule_approval.py": 0.442,
+    "test_t3_workflows.py#ChangeAdoptTests": 7.473,
+    "test_t3_workflows.py#ChangeDispatchProofTest": 3.142,
+    "test_t3_workflows.py#ChangeOwnerGapsTests": 3.118,
+    "test_t3_workflows.py#ChangeRepairNoteTests": 2.527,
+    "test_t3_workflows.py#SuiteReceiptTests": 1.572,
+    "test_t3_workflows.py#T3WorkflowsTests/1": 9.307,
+    "test_t3_workflows.py#T3WorkflowsTests/2": 7.634,
+    "test_t3_workflows.py#T3WorkflowsTests/3": 13.063,
+    "test_t3_workflows.py#T3WorkflowsTests/4": 15.592,
+    "test_t3_workflows_gate_and_watchdog.py#T3WorkflowsTests/1": 9.953,
+    "test_t3_workflows_gate_and_watchdog.py#T3WorkflowsTests/2": 2.609,
+    "test_t3_workflows_gate_and_watchdog.py#T3WorkflowsTests/3": 1.995,
+    "test_t3_workflows_gate_and_watchdog.py#T3WorkflowsTests/4": 2.478,
+    "test_t3_workflows_gate_and_watchdog.py#crash": 35.175,
+    "test_t3_workflows_stewards.py": 3.782,
+    "test_vouch_workflow.py#VouchConverges": 6.511,
+    "test_vouch_workflow.py#VouchFast": 13.550,
+    "test_vouch_workflow.py#VouchHarnessMatrixTest": 1.271,
+    "test_vouch_workflow.py#VouchProjectCheck": 0.507,
+    "test_vouch_workflow.py#VouchRecordedRepair": 1.986,
+    "test_vouch_workflow.py#VouchScopedRepair": 8.942,
+    "test_vouch_workflow.py#VouchSecondRead": 11.260,
+    "test_vouch_workflow.py#VouchWorkflow": 3.872,
+    "test_watchdog_open_items.py": 0.247,
+}
+# Discovery-only measured durations (from 418-evidence/bench/diagnose-first/jobs1.json), excluded from the 44-job
+# fallback mean and used only when discovery emits the corresponding job.
+SHARD_EXTRA_JOB_SECONDS = {
+    "test_obligation_context_journey.py": 36.501,
+}
+SHARD_OPPOSITE = {
+    f"{SHARD_DIR}:test_obligation_gate_journey.py#1": f"{SHARD_DIR}:test_obligation_gate_journey.py#2",
+    f"{SHARD_DIR}:test_obligation_gate_journey.py#2": f"{SHARD_DIR}:test_obligation_gate_journey.py#1",
+}
 POOL_LEG_3_SUITES = (
     "tests/seat-models",
     "tests/seat-policy",
@@ -390,51 +447,57 @@ def _load_artifacts(env):
 def shard_jobs(files):
     """{job name: (weight, [ids])} for every id of tests/t3-workflows, each id in exactly one job. The crash case is a job alone. The non-crash methods of
     the two T3WorkflowsTests classes split round-robin into SHARD_GROUPS jobs each (listing order); every other class is one job,
-    test_obligation_gate_journey.py alternates its discovery-ordered ids across up to two nonempty jobs (#1, #2) each weighted at the unlisted-file mean,
-    test_merge_gate_public_patch.py uses its sharded 2.790 s weight after that unlisted-file mean is computed, and every other file is one job."""
-    seconds = MEASURED_SECONDS[SHARD_DIR]
-    mean = sum(seconds.values()) / len(seconds)
-    shard_seconds = {**seconds, "test_merge_gate_public_patch.py": 2.790}
-    class_mean = sum(MEASURED_CLASS_SECONDS.values()) / len(MEASURED_CLASS_SECONDS)
-    jobs = {SHARD_CRASH_JOB: (CRASH_SECONDS, [CRASH_ID])}
+    test_obligation_gate_journey.py alternates its discovery-ordered ids across up to two nonempty jobs (#1, #2), and every other file is one job.
+    Each job weighs SHARD_JOB_SECONDS, falling back to SHARD_EXTRA_JOB_SECONDS and then the 44-job SHARD_JOB_SECONDS mean."""
+    shard_mean = sum(SHARD_JOB_SECONDS.values()) / len(SHARD_JOB_SECONDS)
+
+    def weight(suffix):
+        return SHARD_JOB_SECONDS.get(suffix, SHARD_EXTRA_JOB_SECONDS.get(suffix, shard_mean))
+
+    jobs = {SHARD_CRASH_JOB: (weight("test_t3_workflows_gate_and_watchdog.py#crash"), [CRASH_ID])}
     for f in sorted(files):
         ids = [t for t in files[f] if t != CRASH_ID]
         if f == "test_obligation_gate_journey.py":
             for k in range(2):
                 part = ids[k::2]
                 if part:
-                    jobs[f"{SHARD_DIR}:{f}#{k + 1}"] = (mean, part)
+                    suffix = f"{f}#{k + 1}"
+                    jobs[f"{SHARD_DIR}:{suffix}"] = (weight(suffix), part)
             continue
         classes = {}
         for t in ids:
             classes.setdefault(t.rsplit(".", 1)[0], []).append(t)
         split_file = f == "test_t3_workflows_gate_and_watchdog.py"
         if not split_file and f not in ("test_t3_workflows.py", "test_vouch_workflow.py"):
-            jobs[f"{SHARD_DIR}:{f}"] = (shard_seconds.get(f, mean), ids)
+            jobs[f"{SHARD_DIR}:{f}"] = (weight(f), ids)
             continue
-        per_method = (seconds[f] - CRASH_SECONDS) / len(ids) if split_file and ids else None   # the file's weight less the crash case, spread evenly
         for cls, members in classes.items():
             short = cls.split(".", 1)[1]
             if split_file or cls == "test_t3_workflows.T3WorkflowsTests":
-                w = per_method if split_file else MEASURED_CLASS_SECONDS[cls] / len(members)
                 for k in range(SHARD_GROUPS):
                     part = members[k::SHARD_GROUPS]
                     if part:
-                        jobs[f"{SHARD_DIR}:{f}#{short}/{k + 1}"] = (w * len(part), part)
+                        suffix = f"{f}#{short}/{k + 1}"
+                        jobs[f"{SHARD_DIR}:{suffix}"] = (weight(suffix), part)
             else:
-                jobs[f"{SHARD_DIR}:{f}#{short}"] = (MEASURED_CLASS_SECONDS.get(cls, class_mean), members)
+                suffix = f"{f}#{short}"
+                jobs[f"{SHARD_DIR}:{suffix}"] = (weight(suffix), members)
     return jobs
 
 
 def shard_assign(jobs):
     """({job name: shard 1 or 2}, {shard: [job names in launch order]}). The crash job is pinned to shard 2 and launches first there. The other jobs are
-    dealt longest first into the lighter shard, a tie going to shard 1. Each shard then launches its jobs by descending weight, ties by name."""
+    dealt longest first into the lighter shard, a tie going to shard 1, except SHARD_OPPOSITE partners take opposite shards. Each shard then launches its jobs by descending weight, ties by name."""
     where = {SHARD_CRASH_JOB: 2}
     load = {1: 0.0, 2: jobs[SHARD_CRASH_JOB][0]}
     for name in sorted(jobs, key=lambda n: (-jobs[n][0], n)):
         if name in where:
             continue
-        where[name] = 2 if load[2] < load[1] else 1
+        partner = SHARD_OPPOSITE.get(name)
+        if partner in where:
+            where[name] = 3 - where[partner]
+        else:
+            where[name] = 2 if load[2] < load[1] else 1
         load[where[name]] += jobs[name][0]
     order = {}
     for s in (1, 2):
