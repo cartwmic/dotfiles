@@ -1089,7 +1089,7 @@ def commit_once(repo):
     if key not in _COMMITTED:
         git(repo, "init", "-q")
         git(repo, "add", "-A")
-        git(repo, "commit", "-q", "-m", "init")
+        git(repo, "-c", "maintenance.auto=false", "commit", "-q", "-m", "init")
         _COMMITTED[key] = tempfile.mkdtemp(prefix="kt-git-")
         shutil.copytree(repo / ".git", _COMMITTED[key] + "/.git", symlinks=True)
     else:
