@@ -306,11 +306,25 @@ class Stage1CliTests(unittest.TestCase):
         result = self._run("stop", "--message-file", str(msg))
         self.assertEqual(result.returncode, 0, result.stderr)
         sent = [r["body"] for r in _Stage1StubHandler.requests_seen]
-        self.assertEqual(len(sent), 4)
+        self.assertEqual(len(sent), 1)
         self.assertEqual([r["rule"] for r in self._logs()], list(stop["questions"]))
-        for request, question in zip(sent, stop["questions"].values()):
+        self.assertEqual(sent[0]["model"], stop["model"])
+        self.assertEqual(
+            sent[0]["questions"],
+            {qid: {"type": "noul", **question} for qid, question in stop["questions"].items()},
+        )
+
+        # With batch_limit=1, the 4 rules run serially in exact order.
+        _Stage1StubHandler.requests_seen = []
+        stop["batch_limit"] = 1
+        self.routing_file.write_text(json.dumps(cfg))
+        r_serial = self._run("stop", "--message-file", str(msg))
+        self.assertEqual(r_serial.returncode, 0, r_serial.stderr)
+        sent_serial = [r["body"] for r in _Stage1StubHandler.requests_seen]
+        self.assertEqual(len(sent_serial), 4)
+        for request, (qid, question) in zip(sent_serial, stop["questions"].items()):
             self.assertEqual(request["model"], stop["model"])
-            self.assertEqual(request["questions"], {"q1": {"type": "noul", **question}})
+            self.assertEqual(request["questions"], {qid: {"type": "noul", **question}})
 
     def test_many_requires_matching_identity_and_complete_answers(self):
         adapter = OpenRouterDecisionAdapter(api_key="test-many", api_base=self.env["OPENROUTER_API_BASE"], allow_loopback=True)
@@ -386,7 +400,7 @@ class Stage1CliTests(unittest.TestCase):
         # Missing model, mismatched model, missing key, extra key, bad scores, duplicate JSON keys
         def reply(score=0.9, model=DEFAULT_MODEL, tokens=0, answers=None):
             if answers is None:
-                answers = {"q1": {"type": "noul", "noul": score}}
+                answers = {"unverified-assertion": {"type": "noul", "noul": score}}
             data = {"answers": answers, "usage": {"input_tokens": tokens}}
             if model is not None:
                 data["model"] = model
@@ -397,7 +411,7 @@ class Stage1CliTests(unittest.TestCase):
             ("mismatch_model", reply(model="nace-ai/drex-max-20261016", tokens=12)),
             ("unsafe_model", reply(model="acct-999/secret-model", tokens=13)),
             ("missing_answer", reply(answers={})),
-            ("extra_answer", reply(answers={"q1": {"noul": 0.9}, "private-extra": {"noul": 0.1}})),
+            ("extra_answer", reply(answers={"unverified-assertion": {"noul": 0.9}, "private-extra": {"noul": 0.1}})),
             ("bool_score", reply(True)),
             ("string_score", reply("0.9")),
             ("nan_score", reply(float("nan"))),
@@ -465,18 +479,20 @@ class Stage1CliTests(unittest.TestCase):
         self.assertFalse((self.root / "state/modes.json").exists())
 
     def test_retried_then_succeeded_stop_and_bench_log_retries_once(self):
-        # stop: 1 transient 503 then 200 OK -> 5 HTTP requests for 4 serial checks
+        # stop: 1 transient 503 then 200 OK -> 2 HTTP requests for 1 batched 4-rule call; carrier row records attempts/retries/tokens once.
         _Stage1StubHandler.mode = "http503_once"
         _Stage1StubHandler.requests_seen = []
         msg = self.root / "retry-stop.txt"
         msg.write_text("Clean verified message.")
         r_stop = self._run("stop", "--message-file", str(msg), "--turn-key", "tk-retry-ok")
         self.assertEqual(r_stop.returncode, 0, r_stop.stderr)
-        self.assertEqual(len(_Stage1StubHandler.requests_seen), 5)
+        self.assertEqual(len(_Stage1StubHandler.requests_seen), 2)
         stop_rows = [r for r in self._logs() if r["action"] == "stop"]
         self.assertEqual(len(stop_rows), 4)
+        self.assertEqual(len({r["invocation_id"] for r in stop_rows}), 1)
         self.assertEqual([r.get("retries") for r in stop_rows], [1, 0, 0, 0])
-        self.assertEqual([r["input_tokens"] for r in stop_rows], [120] * 4)
+        self.assertEqual([r.get("attempts") for r in stop_rows], [2, 0, 0, 0])
+        self.assertEqual([r["input_tokens"] for r in stop_rows], [120, 0, 0, 0])
 
         # bench: 1 transient 503 on first sample then all 80 succeed -> 81 HTTP requests, retries=1 on bench row
         _Stage1StubHandler.mode = "http503_once"

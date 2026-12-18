@@ -26,6 +26,7 @@ from agent_check.domain.models import (  # noqa: E402
     QUIET_Q_WAIT,
     QUIET_VERDICTS,
     DecisionVerdict,
+    ManyVerdict,
 )
 
 SENTINEL_AGENT = "AGENTTEXT-7f3a"
@@ -50,6 +51,7 @@ class FakeClassifier:
         self.answers = {QUIET_Q_DONE: done, QUIET_Q_WAIT: wait, QUIET_Q_HANDOFF: handoff}
         self.fail_titles = set(fail_titles)
         self.calls = []
+        self.batch_calls = []
 
     def classify(self, model, question, text):
         question = question.instructions
@@ -57,6 +59,26 @@ class FakeClassifier:
         if any(f"title: {t}\n" in text for t in self.fail_titles):
             raise RuntimeError("boom with a secret sk-or-v1-abcdefghijklmnop")
         return DecisionVerdict(positive=self.answers[question], confidence=0.9 if self.answers[question] else 0.1, model=model, input_tokens=100, output_tokens=0, cost_usd=0.001)
+
+    def classify_many(self, model, questions, text):
+        instrs = [q.instructions for q in questions]
+        self.batch_calls.append((model, instrs, text))
+        if any(f"title: {t}\n" in text for t in self.fail_titles):
+            raise RuntimeError("boom with a secret sk-or-v1-abcdefghijklmnop")
+        scored = []
+        for q in questions:
+            self.calls.append((model, q.instructions, text))
+            ans = self.answers[q.instructions]
+            scored.append((q.id, 0.9 if ans else 0.1))
+        return ManyVerdict(
+            scores=tuple(s for _, s in scored),
+            model=model,
+            input_tokens=100,
+            output_tokens=0,
+            cost_usd=0.001,
+            answers=tuple(scored),
+            returned_model=model,
+        )
 
     @property
     def questions(self):
@@ -127,21 +149,35 @@ class QuietCliTests(unittest.TestCase):
             (False, True, False, "waiting", 3),
         ]
         for done, wait, handoff, verdict, asked in table:
-            with self.subTest(done=done, wait=wait, handoff=handoff):
+            with self.subTest(mode="batched", done=done, wait=wait, handoff=handoff):
                 fake = FakeClassifier(done, wait, handoff)
                 code, out, _, _ = self.quiet([thread()], fake)
                 self.assertEqual(code, 0)
                 self.assertIn(verdict, QUIET_VERDICTS)
                 self.assertEqual(out["verdicts"], [{"threadId": "thread-1", "messageId": "msg%3A1", "step": 60, "verdict": verdict}])
                 self.assertEqual(out["errors"], [])
-                self.assertEqual(len(fake.calls), asked)
+                self.assertEqual(len(fake.batch_calls), 1)
+                self.assertEqual(fake.questions, [QUIET_Q_DONE, QUIET_Q_WAIT, QUIET_Q_HANDOFF])
+
+        routing_path = self.root / "system1-routing.json"
+        cfg = json.loads(routing_path.read_text(encoding="utf-8"))
+        cfg["roles"]["quiet"]["batch_limit"] = 1
+        routing_path.write_text(json.dumps(cfg), encoding="utf-8")
+        for done, wait, handoff, verdict, asked in table:
+            with self.subTest(mode="serial", done=done, wait=wait, handoff=handoff):
+                fake = FakeClassifier(done, wait, handoff)
+                code, out, _, _ = self.quiet([thread()], fake)
+                self.assertEqual(code, 0)
+                self.assertEqual(out["verdicts"], [{"threadId": "thread-1", "messageId": "msg%3A1", "step": 60, "verdict": verdict}])
+                self.assertEqual(len(fake.batch_calls), asked)
+                self.assertEqual(fake.questions, [QUIET_Q_DONE, QUIET_Q_WAIT, QUIET_Q_HANDOFF][:asked])
 
     def test_one_log_row_per_attempted_thread_with_no_text(self):
         fake = FakeClassifier(False, True, True)
         self.quiet([thread(1), thread(2)], fake)
         rows = self.rows()
         self.assertEqual([(r["action"], r["outcome"], r["session"]) for r in rows], [("quiet", "handoff", "thread-1"), ("quiet", "handoff", "thread-2")])
-        self.assertEqual(rows[0]["input_tokens"], 300)
+        self.assertEqual(rows[0]["input_tokens"], 100)
         blob = json.dumps(rows)
         for s in (SENTINEL_AGENT, SENTINEL_OWNER, "Title 1"):
             self.assertNotIn(s, blob)

@@ -27,6 +27,7 @@ from agent_check.domain.models import (
 
 SCHEMA_VERSION = 1
 REQUIRED_ROLES: Tuple[str, ...] = ("stop", "churn", "quiet", "triage", "intent", "claim-check")
+SERIAL_ROLLBACK_ROLES: Tuple[str, ...] = ("stop", "churn", "quiet", "triage")
 VALID_STATUSES: Tuple[str, ...] = ("active", "disabled")
 MAX_BATCH_LIMIT = 16
 
@@ -315,3 +316,44 @@ def score_is_positive(score: float, route: RoleRoute, *, strict_gt: bool = False
     if strict_gt:
         return calibrated > route.t_high
     return calibrated >= route.t_high
+
+
+def routing_config_to_dict(config: RoutingConfig) -> Dict[str, object]:
+    """Serialize a validated RoutingConfig back to canonical System One v1 JSON shape."""
+    return {
+        "schema_version": config.schema_version,
+        "roles": {
+            role_name: {
+                "model": route.model,
+                "status": route.status,
+                "batch_limit": route.batch_limit,
+                "max_latency_ms": route.max_latency_ms,
+                "calibrator": {"type": route.calibrator.type},
+                "t_low": route.t_low,
+                "t_high": route.t_high,
+                "questions": {
+                    qid: {
+                        "instructions": q.instructions,
+                        "criteria": {
+                            "true": q.criteria.true,
+                            "false": q.criteria.false,
+                        },
+                    }
+                    for qid, q in route.questions
+                },
+            }
+            for role_name, route in config.roles
+        },
+    }
+
+
+def with_serial_rollback_limits(config: RoutingConfig) -> RoutingConfig:
+    """Return a validated copy with only stop/churn/quiet/triage batch_limit set to 1."""
+    raw = routing_config_to_dict(config)
+    roles = raw["roles"]
+    assert isinstance(roles, dict)
+    for role_name in SERIAL_ROLLBACK_ROLES:
+        role_obj = roles[role_name]
+        assert isinstance(role_obj, dict)
+        role_obj["batch_limit"] = 1
+    return parse_routing_config(raw)

@@ -30,6 +30,7 @@ from agent_check.domain.models import (  # noqa: E402
     CHURN_VERDICTS,
     TOGGLEABLE_JUDGES,
     DecisionVerdict,
+    ManyVerdict,
 )
 
 OFF_LINE = '{"verdict":"uncertain","summary":"skipped-off","source":"off"}'
@@ -49,6 +50,7 @@ class FakeClassifier:
     def __init__(self, repeat=False, oscillate=False, fewer=False):
         self.answers = {CHURN_Q_REPEAT: repeat, CHURN_Q_OSCILLATE: oscillate, CHURN_Q_FEWER: fewer}
         self.calls = []
+        self.batch_calls = []
 
     def classify(self, model, question, text):
         question = question.instructions
@@ -57,6 +59,26 @@ class FakeClassifier:
         if isinstance(ans, Exception):
             raise ans
         return DecisionVerdict(positive=ans, confidence=0.9 if ans else 0.1, model=model, input_tokens=100, output_tokens=0, cost_usd=0.001)
+
+    def classify_many(self, model, questions, text):
+        instrs = [q.instructions for q in questions]
+        self.batch_calls.append((model, instrs, text))
+        scored = []
+        for q in questions:
+            self.calls.append((model, q.instructions, text))
+            ans = self.answers[q.instructions]
+            if isinstance(ans, Exception):
+                raise ans
+            scored.append((q.id, 0.9 if ans else 0.1))
+        return ManyVerdict(
+            scores=tuple(s for _, s in scored),
+            model=model,
+            input_tokens=100,
+            output_tokens=0,
+            cost_usd=0.001,
+            answers=tuple(scored),
+            returned_model=model,
+        )
 
     @property
     def questions(self):
@@ -119,15 +141,30 @@ class ChurnCliTests(unittest.TestCase):
             (False, False, True, "progress", 3),
             (False, False, False, "uncertain", 3),
         ]
+        # Default batch_limit=3 sends all 3 questions in 1 request; batch_limit=1 preserves serial short circuits.
         for repeat, osc, fewer, verdict, asked in table:
-            with self.subTest(repeat=repeat, oscillate=osc, fewer=fewer):
+            with self.subTest(mode="batched", repeat=repeat, oscillate=osc, fewer=fewer):
                 fake = FakeClassifier(repeat, osc, fewer)
                 code, out, _, built = self.churn(data, fake)
                 self.assertEqual(code, 0)
                 self.assertEqual((out["verdict"], out["source"]), (verdict, "model"))
                 self.assertIn(out["verdict"], CHURN_VERDICTS)
                 self.assertTrue(out["summary"])
-                self.assertEqual(len(fake.calls), asked)
+                self.assertEqual(len(fake.batch_calls), 1)
+                self.assertEqual(fake.questions, [CHURN_Q_REPEAT, CHURN_Q_OSCILLATE, CHURN_Q_FEWER])
+                self.assertEqual(len(built), 1)
+
+        routing_path = self.root / "system1-routing.json"
+        cfg = json.loads(routing_path.read_text(encoding="utf-8"))
+        cfg["roles"]["churn"]["batch_limit"] = 1
+        routing_path.write_text(json.dumps(cfg), encoding="utf-8")
+        for repeat, osc, fewer, verdict, asked in table:
+            with self.subTest(mode="serial", repeat=repeat, oscillate=osc, fewer=fewer):
+                fake = FakeClassifier(repeat, osc, fewer)
+                code, out, _, built = self.churn(data, fake)
+                self.assertEqual(code, 0)
+                self.assertEqual((out["verdict"], out["source"]), (verdict, "model"))
+                self.assertEqual(len(fake.batch_calls), asked)
                 self.assertEqual(fake.questions, [CHURN_Q_REPEAT, CHURN_Q_OSCILLATE, CHURN_Q_FEWER][:asked])
                 self.assertEqual(len(built), 1)
 
@@ -249,7 +286,7 @@ class ChurnCliTests(unittest.TestCase):
         self.churn(payload(rnd(1, ["a"]), rnd(2, ["a"])), FakeClassifier())
         model_row, hash_row = self.rows()
         self.assertEqual((model_row["action"], model_row["rule"], model_row["outcome"], model_row["playbook_id"]), ("churn", "churn-judge", "progress", ""))
-        self.assertEqual((model_row["model"], model_row["input_tokens"], model_row["cost_usd"], model_row["session"]), ("liquid/d1.3-ultra-20261130", 300, 0.003, "thread-churn-1"))
+        self.assertEqual((model_row["model"], model_row["input_tokens"], model_row["cost_usd"], model_row["session"]), ("liquid/d1.3-ultra-20261130", 100, 0.001, "thread-churn-1"))
         self.assertEqual((hash_row["outcome"], hash_row["input_tokens"], hash_row["cost_usd"]), ("churn", 0, 0.0))
         raw = (self.root / "state/agent-check.jsonl").read_text()
         self.assertNotIn('"a"', raw)

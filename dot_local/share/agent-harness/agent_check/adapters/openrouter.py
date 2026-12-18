@@ -16,7 +16,7 @@ import urllib.parse
 import urllib.request
 from datetime import timezone
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, TypeVar, Union
 
 from agent_check.domain.models import (
     DecisionVerdict,
@@ -326,6 +326,9 @@ def _safe_nonneg_int(val: object) -> int:
     return int(num)
 
 
+_T = TypeVar("_T")
+
+
 class OpenRouterDecisionAdapter:
     def __init__(
         self,
@@ -339,6 +342,7 @@ class OpenRouterDecisionAdapter:
         self.api_base = raw_base.rstrip("/")
         self._allow_loopback = allow_loopback
         self.timeout_s = timeout_s
+        self.last_attempts = 0
         if api_key is None:
             validated = validate_api_base(self.api_base, allow_loopback=self._allow_loopback)
             loopback = _is_loopback_url(validated)
@@ -357,6 +361,7 @@ class OpenRouterDecisionAdapter:
         timeout_s: Optional[float],
     ) -> Tuple[Dict[str, float], int, int, float, Optional[str]]:
         """One System One request with strict endpoint, credential, redirect, model identity, and score validation."""
+        self.last_attempts = 0
         validate_model(model)
         endpoint = validate_api_base(self.api_base, allow_loopback=self._allow_loopback)
         if not self.api_key:
@@ -392,6 +397,7 @@ class OpenRouterDecisionAdapter:
             method="POST",
         )
         opener = urllib.request.build_opener(_NoRedirectHandler())
+        self.last_attempts = 1
         try:
             with opener.open(req, timeout=self.timeout_s if timeout_s is None else timeout_s) as resp:
                 raw = resp.read().decode("utf-8")
@@ -494,6 +500,7 @@ class OpenRouterDecisionAdapter:
         timeout_s: Optional[float] = None,
     ) -> ManyVerdict:
         """One request carrying 1 to MAX_MANY_QUESTIONS yes/no questions about the same text; answers are keyed by question ID."""
+        self.last_attempts = 0
         if not 1 <= len(questions) <= MAX_MANY_QUESTIONS:
             raise ValueError(f"classify_many takes 1 to {MAX_MANY_QUESTIONS} questions (got {len(questions)})")
         keyed: Dict[str, QuestionSpec] = {}
@@ -540,18 +547,32 @@ class RetryingClassifier:
         self.started_at = started_at
         self.retries = retries
         self.clock = clock
+        self.last_attempts = 0
         self.last_retries = 0
 
-    def classify(self, model: str, question: Union[str, QuestionSpec], text: str) -> DecisionVerdict:
+    def _run_with_retry(self, call: Callable[[float], _T]) -> _T:
         end = (self.started_at if self.started_at is not None else self.clock()) + self.deadline_s
+        self.last_attempts = 0
         self.last_retries = 0
         while True:
             remaining = end - self.clock()
             if remaining <= ATTEMPT_MIN_REMAINING_S:
                 raise RuntimeError("deadline exhausted")
+            self.last_attempts += 1
             try:
-                return self.inner.classify(model, question, text, timeout_s=min(self.timeout_s, remaining))
+                return call(min(self.timeout_s, remaining))
             except TransientError:
                 if self.last_retries >= self.retries or end - self.clock() <= RETRY_MIN_REMAINING_S:
                     raise
                 self.last_retries += 1
+
+    def classify(self, model: str, question: Union[str, QuestionSpec], text: str) -> DecisionVerdict:
+        return self._run_with_retry(lambda timeout_s: self.inner.classify(model, question, text, timeout_s=timeout_s))
+
+    def classify_many(
+        self,
+        model: str,
+        questions: Sequence[Union[str, QuestionSpec]],
+        text: str,
+    ) -> ManyVerdict:
+        return self._run_with_retry(lambda timeout_s: self.inner.classify_many(model, questions, text, timeout_s=timeout_s))

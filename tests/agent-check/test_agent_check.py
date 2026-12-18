@@ -126,31 +126,34 @@ class _StubHandler(BaseHTTPRequestHandler):
 
         # Strict OpenRouter TypeSafe System One wire-format check
         assert isinstance(body.get("state"), dict) and "text" in body["state"], f"bad state: {body}"
-        q1 = body["questions"]["q1"]
-        assert q1.get("type") == "noul" and "instructions" in q1, f"bad question: {q1}"
+        questions = body.get("questions", {})
+        assert isinstance(questions, dict) and questions, f"bad questions: {body}"
         text = body["state"]["text"]
-        question = q1["instructions"]
-        if "factual claim" in question:
-            positive = "doesn't have workflows" in text.lower() or "has no built-in" in text.lower()
-        elif "owner intent dropped" in question:
-            positive = "DROPPED_EXPLICIT" in text or "DROPPED_IMPLICIT" in text
-        elif "actively breaking" in question:  # watchdog triage questions
-            positive = "SIGNAL_CRITICAL" in text
-        elif "real problem rather than" in question:
-            positive = "SIGNAL_REAL" in text
-        elif "decision model being wrong" in question:
-            positive = "SIGNAL_MODEL" in text
-        elif "switching off all agent checks" in question:
-            positive = "SIGNAL_CHECKS" in text
-        else:
-            positive = "POSITIVE_CASE" in text
-
         fixed = re.search(r"SCORE=([0-9.]+)", text)  # a text may name its own score (the plan and strict-line tests)
-        score = float(fixed.group(1)) if fixed else (0.96 if positive else 0.04)
+        answers = {}
+        for qid, q in questions.items():
+            assert q.get("type") == "noul" and "instructions" in q, f"bad question: {q}"
+            question = q["instructions"]
+            if "factual claim" in question:
+                positive = "doesn't have workflows" in text.lower() or "has no built-in" in text.lower()
+            elif "owner intent dropped" in question:
+                positive = "DROPPED_EXPLICIT" in text or "DROPPED_IMPLICIT" in text
+            elif "actively breaking" in question:  # watchdog triage questions
+                positive = "SIGNAL_CRITICAL" in text
+            elif "real problem rather than" in question:
+                positive = "SIGNAL_REAL" in text
+            elif "decision model being wrong" in question:
+                positive = "SIGNAL_MODEL" in text
+            elif "switching off all agent checks" in question:
+                positive = "SIGNAL_CHECKS" in text
+            else:
+                positive = "POSITIVE_CASE" in text
+            score = float(fixed.group(1)) if fixed else (0.96 if positive else 0.04)
+            answers[qid] = {"type": "noul", "noul": score}
         resp = json.dumps(
             {
                 "model": body["model"],
-                "answers": {"q1": {"type": "noul", "noul": score}},
+                "answers": answers,
                 "usage": {"input_tokens": 120, "output_tokens": 0},
             }
         ).encode("utf-8")
@@ -292,7 +295,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertEqual(len(_StubHandler.requests_seen), 1)
         self.assertEqual(self._action_logs()[-1]["outcome"], "refused")
 
-        # Every rule at once, clean text: only unlinked-report is skipped.
+        # Every rule at once, clean text: only unlinked-report is skipped; the 3 remaining rules batch into 1 request.
         before = len(_StubHandler.requests_seen)
         rall = self._stop_json("All done.", "workflow:def")
         self.assertEqual(rall.returncode, 0, rall.stderr)
@@ -300,7 +303,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertEqual(rows["unlinked-report"], "skipped-workflow")
         self.assertEqual(len(rows), 4, rows)
         self.assertEqual(sum(1 for v in rows.values() if v == "skipped-workflow"), 1, rows)
-        self.assertEqual(len(_StubHandler.requests_seen) - before, 3)
+        self.assertEqual(len(_StubHandler.requests_seen) - before, 1)
 
     def test_fail_open_on_missing_key_http500_badjson_and_timeout(self):
         msg = self.root / "s201.txt"
@@ -817,11 +820,29 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             self.assertEqual(sorted(out), ["recommended_action", "severity", "summary"])
             self.assertEqual((out["severity"], out["recommended_action"]), (severity, action), details)
             self.assertEqual(out["summary"], f"5 agent-check errors, 2 workflow failures, 1 paused or crashed runs in the latest watchdog scan (triage: {severity})")
-            self.assertEqual(len(_StubHandler.requests_seen), asked, details)
+            self.assertEqual(len(_StubHandler.requests_seen), 1, details)
             self.assertTrue(all(r["model"] == "liquid/d1.3-ultra-20261130" for r in _StubHandler.requests_seen))
             row = self._action_logs()[-1]
             self.assertEqual((row["action"], row["rule"], row["outcome"]), ("triage", "watchdog-triage", severity))
-            self.assertEqual(row["input_tokens"], 120 * asked)
+            self.assertEqual(row["input_tokens"], 120)
+
+        # With batch_limit=1, triage runs serially with short circuits.
+        routing_file = Path(self.env["AGENT_CHECK_ROUTING_FILE"])
+        saved_routing = routing_file.read_text(encoding="utf-8")
+        serial_cfg = json.loads(saved_routing)
+        serial_cfg["roles"]["triage"]["batch_limit"] = 1
+        routing_file.write_text(json.dumps(serial_cfg), encoding="utf-8")
+        try:
+            for details, severity, action, asked in cases:
+                _StubHandler.requests_seen = []
+                res = self._triage(details, {"workflowFailures": 2, "crashedRuns": 1})
+                self.assertEqual(res.returncode, 0, res.stderr)
+                out = json.loads(res.stdout)
+                self.assertEqual((out["severity"], out["recommended_action"]), (severity, action), details)
+                self.assertEqual(len(_StubHandler.requests_seen), asked, details)
+                self.assertEqual(self._action_logs()[-1]["input_tokens"], 120 * asked)
+        finally:
+            routing_file.write_text(saved_routing, encoding="utf-8")
 
         # It is not a rule: no mode, so the kill switch for every check leaves it running, and an approved model can be chosen
         self.assertEqual(self._run("mode", "all", "off").returncode, 0)
@@ -1072,7 +1093,11 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             self.assertIn(cause, row["error"])
 
     def test_retry_deadline_clamps_the_attempt_so_the_run_ends_inside_it(self):
-        # Each answer takes 0.8 s. --timeout 1 alone would let all three rules finish (2.4 s); --deadline 2 leaves rule 3 about 0.4 s.
+        # Each answer takes 0.8 s. With batch_limit=1, --timeout 1 alone would let all rules finish; --deadline 2 leaves rule 3 about 0.4 s.
+        routing_file = Path(self.env["AGENT_CHECK_ROUTING_FILE"])
+        cfg = json.loads(routing_file.read_text(encoding="utf-8"))
+        cfg["roles"]["stop"]["batch_limit"] = 1
+        routing_file.write_text(json.dumps(cfg), encoding="utf-8")
         _StubHandler.behavior = "slow_ok"
         t0 = time.monotonic()
         r = self._run("stop", "--message-file", str(self._clean_message()), "--timeout", "1", "--deadline", "2")
@@ -1424,6 +1449,20 @@ class UnvouchedArtifactTests(unittest.TestCase):
                 if classify:
                     return classify(question.instructions, body)
                 return models.DecisionVerdict(positive="POSITIVE_CASE" in body, confidence=0.9 if "POSITIVE_CASE" in body else 0.1, model=model)
+
+            def classify_many(self, model, questions, body):
+                scored = []
+                for q in questions:
+                    v = classify(q.instructions, body) if classify else models.DecisionVerdict(
+                        positive="POSITIVE_CASE" in body, confidence=0.9 if "POSITIVE_CASE" in body else 0.1, model=model
+                    )
+                    scored.append((q.id, v.confidence))
+                return models.ManyVerdict(
+                    scores=tuple(s for _, s in scored),
+                    model=model,
+                    answers=tuple(scored),
+                    returned_model=model,
+                )
 
         class Verifier:
             def verify_path(self, path, budget_s):

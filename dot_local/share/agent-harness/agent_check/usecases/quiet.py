@@ -19,7 +19,7 @@ from agent_check.usecases.engine import (
     BatchUsage,
     ClassifierPort,
     LogPort,
-    ask_question,
+    ask_bools,
     scrub_secrets,
 )
 
@@ -57,6 +57,14 @@ def _model_text(t: QuietThread) -> str:
     return "\n".join(parts)
 
 
+def _decide_quiet(done: bool, wait: bool, handoff: bool) -> str:
+    if done:
+        return "done"
+    if not wait:
+        return "unclear"
+    return "handoff" if handoff else "waiting"
+
+
 def run_quiet(
     *,
     threads: Tuple[QuietThread, ...],
@@ -78,8 +86,11 @@ def run_quiet(
     if not threads:
         return verdicts, errors
 
+    invocation_id = new_id()
+    limit = active_route.batch_limit
+
     def record(outcome: str, sess: Optional[str], t0: int, usage: BatchUsage, error: Optional[str] = None, *, with_usage: bool = True) -> None:
-        extra = usage.log_kwargs() if with_usage else {}
+        extra = usage.log_kwargs() if with_usage else {"attempts": 0, "retries": 0}
         log.record_action(
             action_id=new_id(),
             utc=now_utc(),
@@ -93,6 +104,7 @@ def run_quiet(
             duration_ms=now_ms() - t0,
             session=sess,
             error=error,
+            invocation_id=invocation_id,
             **extra,
         )
 
@@ -108,12 +120,24 @@ def run_quiet(
         usage = BatchUsage()
         text = _model_text(t)
         try:
-            if ask_question(classifier, model, active_route, "done", text, usage):
-                verdict = "done"
-            elif not ask_question(classifier, model, active_route, "wait", text, usage):
-                verdict = "unclear"
+            if limit >= 3:
+                ans = ask_bools(classifier, model, active_route, ("done", "wait", "handoff"), text, usage)
+                verdict = _decide_quiet(ans["done"], ans["wait"], ans["handoff"])
+            elif limit == 2:
+                ans1 = ask_bools(classifier, model, active_route, ("done", "wait"), text, usage)
+                if ans1["done"]:
+                    verdict = "done"
+                elif not ans1["wait"]:
+                    verdict = "unclear"
+                else:
+                    verdict = "handoff" if ask_bools(classifier, model, active_route, ("handoff",), text, usage)["handoff"] else "waiting"
             else:
-                verdict = "handoff" if ask_question(classifier, model, active_route, "handoff", text, usage) else "waiting"
+                if ask_bools(classifier, model, active_route, ("done",), text, usage)["done"]:
+                    verdict = "done"
+                elif not ask_bools(classifier, model, active_route, ("wait",), text, usage)["wait"]:
+                    verdict = "unclear"
+                else:
+                    verdict = "handoff" if ask_bools(classifier, model, active_route, ("handoff",), text, usage)["handoff"] else "waiting"
         except Exception as exc:
             record("error", t.thread_id, t0, usage, scrub_secrets(str(exc))[:240])
             errors.append(QuietError(t.thread_id, t.message_id, t.step))

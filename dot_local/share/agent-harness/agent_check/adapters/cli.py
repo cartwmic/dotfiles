@@ -24,6 +24,7 @@ from agent_check.adapters.storage import (
     FileStateAdapter,
     JsonlLogAdapter,
     load_routing_config,
+    prepare_serial_rollback,
 )
 from agent_check.adapters.vouch import VouchCliVerifier
 from agent_check.domain.models import (
@@ -122,7 +123,7 @@ def _load_gold_jsonl(path: Path) -> List[Tuple[str, bool]]:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="agent-check",
-        description="System One OpenRouter decision-model checks (stop, intent, claim-check, triage, churn, quiet, mode, bench).",
+        description="System One OpenRouter decision-model checks (stop, intent, claim-check, triage, churn, quiet, mode, bench, prepare-rollback).",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -182,6 +183,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--timeout", type=float, default=None, help=f"HTTP timeout seconds for one attempt (default {STOP_TIMEOUT_S:g} from routing); one transient failure is retried.")
     p_bench.add_argument("--kind", choices=INTENT_KINDS, default="delivered", help="plan: bench intent-preservation with the plan question and the strict > 0.5 line (the gold rows are plan-shaped).")
     p_bench.add_argument("--deadline", type=float, default=DEFAULT_DEADLINE_S, help=f"Wall-clock seconds for each question, retries included (default {DEFAULT_DEADLINE_S:g}).")
+
+    p_rollback = sub.add_parser(
+        "prepare-rollback",
+        help="Validate the current routing config and atomically write a serial (batch_limit=1) rollback copy beside it.",
+    )
+    p_rollback.add_argument(
+        "--routing-file",
+        type=Path,
+        default=None,
+        help="Routing config file to prepare rollback for (default: AGENT_CHECK_ROUTING_FILE or ~/.config/agent-harness/system1-routing.json).",
+    )
     return p
 
 
@@ -230,6 +242,43 @@ def main(argv: Optional[List[str]] = None) -> int:
                 session=session,
             )
             print(f"updated {', '.join(updated)} -> {args.value}")
+            return 0
+
+        if args.cmd == "prepare-rollback":
+            t0 = _ms_now()
+            try:
+                _, rollback_path = prepare_serial_rollback(args.routing_file)
+            except OSError as exc:
+                log.record_action(
+                    action_id=_new_id(),
+                    utc=_utc_now(),
+                    action="prepare-rollback",
+                    rule="",
+                    playbook_id="",
+                    model="",
+                    mode="",
+                    outcome="error",
+                    confidence=None,
+                    duration_ms=_ms_now() - t0,
+                    session=session,
+                    error=str(exc)[:240],
+                )
+                print(f"agent-check: {exc}", file=sys.stderr)
+                return 2
+            log.record_action(
+                action_id=_new_id(),
+                utc=_utc_now(),
+                action="prepare-rollback",
+                rule="",
+                playbook_id="",
+                model="",
+                mode="",
+                outcome="prepared",
+                confidence=None,
+                duration_ms=_ms_now() - t0,
+                session=session,
+            )
+            print(str(rollback_path))
             return 0
 
         if args.cmd != "pragmatism":
