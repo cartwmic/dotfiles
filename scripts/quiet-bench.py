@@ -130,6 +130,13 @@ def thread_payload(con, row):
     }
 
 
+def quiet_command(args):
+    cmd = [args.agent_check, "quiet"]
+    if args.model:
+        cmd.extend(["--model", args.model])
+    return cmd
+
+
 def cmd_gold(args):
     path = args.gold
     rows = read_jsonl(path)
@@ -149,13 +156,11 @@ def cmd_gold(args):
                 payloads.append((r, p))
     finally:
         con.close()
+    cmd = quiet_command(args)
     for i in range(0, len(payloads), BATCH):
         chunk = payloads[i:i + BATCH]
         batches += 1
         try:
-            cmd = [args.agent_check, "quiet"]
-            if args.model:
-                cmd.extend(["--model", args.model])
             out = subprocess.run(cmd, input=json.dumps({"threads": [p for _, p in chunk]}), capture_output=True, text=True, timeout=600)
             if out.returncode == 0:
                 for v in json.loads(out.stdout).get("verdicts", []):

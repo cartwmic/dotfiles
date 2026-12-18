@@ -6,13 +6,11 @@ import importlib.util
 import json
 import os
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
-from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -118,7 +116,7 @@ class _Stage1StubHandler(BaseHTTPRequestHandler):
 
 
 class PureRoutingAndBenchTests(unittest.TestCase):
-    """Pure zero-mock tests for domain/routing.py and domain/models.py."""
+    """Pure tests for routing, benchmark scoring and quiet command arguments."""
 
     def test_seed_file_round_trips_and_matches_default_config(self):
         raw = json.loads(SEED_ROUTING.read_text(encoding="utf-8"))
@@ -213,6 +211,18 @@ class PureRoutingAndBenchTests(unittest.TestCase):
         self.assertEqual(rb.role("stop").question("unverified-assertion").criteria.true, "custom true condition")
         self.assertTrue(score_is_positive(0.7, rb.role("stop"), strict_gt=False))
         self.assertFalse(score_is_positive(0.69, rb.role("stop"), strict_gt=False))
+
+    def test_quiet_bench_omits_stale_alias_by_default_and_forwards_explicit_model(self):
+        spec = importlib.util.spec_from_file_location("quiet_bench_stage1", str(REPO / "scripts/quiet-bench.py"))
+        qb = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(qb)
+
+        parser = qb.build_parser()
+        base = ["gold", "--agent-check", "/bin/agent-check"]
+        default = parser.parse_args(base)
+        explicit = parser.parse_args([*base, "--model", "liquid/d1.3-20261210"])
+        self.assertEqual(qb.quiet_command(default), ["/bin/agent-check", "quiet"])
+        self.assertEqual(qb.quiet_command(explicit), ["/bin/agent-check", "quiet", "--model", "liquid/d1.3-20261210"])
 
     def test_evaluate_bench_recall_boundaries(self):
         # 1 of 40 caught with 0 FP: 100% precision, 2.5% recall -> FAIL
@@ -574,39 +584,6 @@ class Stage1CliTests(unittest.TestCase):
         self.assertIn("ELIGIBLE", r36.stdout)
         self.assertIn("recall=0.900", r36.stdout)
         self.assertFalse((self.root / "state/modes.json").exists())
-
-    def test_quiet_bench_omits_stale_alias_by_default_and_forwards_explicit_model(self):
-        spec = importlib.util.spec_from_file_location("quiet_bench_stage1", str(REPO / "scripts/quiet-bench.py"))
-        qb = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(qb)
-
-        db = self.root / "qb.sqlite"
-        with closing(sqlite3.connect(db)) as con:
-            con.execute("CREATE TABLE orchestration_v2_projection_messages (thread_id TEXT, message_id TEXT, role TEXT, streaming INTEGER, created_at TEXT, payload_json TEXT)")
-            con.execute("INSERT INTO orchestration_v2_projection_messages VALUES ('t1', 'm1', 'assistant', 0, '2026-01-01T10:00:00.000Z', ?)", (json.dumps({"text": "done"}),))
-            con.commit()
-        gold = self.root / "qg.jsonl"
-        gold.write_text(json.dumps({"thread_id": "t1", "message_id": "m1", "title": "T", "verdict": "done", "held_out": True}) + "\n", encoding="utf-8")
-        calls_file = self.root / "qb-argv.txt"
-        fake_ac = self.root / "fake-ac"
-        fake_ac.write_text(
-            f"#!/usr/bin/env python3\nimport json, sys\nopen({str(calls_file)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
-            "d = json.load(sys.stdin)\n"
-            "print(json.dumps({'verdicts': [{'threadId': t['threadId'], 'messageId': t['messageId'], 'step': t['step'], 'verdict': 'done'} for t in d['threads']], 'errors': []}))\n",
-            encoding="utf-8",
-        )
-        fake_ac.chmod(0o755)
-
-        os.environ["QUIET_BENCH_LOG"] = str(self.root / "qb.jsonl")
-        try:
-            self.assertEqual(qb.main(["gold", "--gold", str(gold), "--db", str(db), "--agent-check", str(fake_ac)]), 0)
-            self.assertEqual(qb.main(["gold", "--gold", str(gold), "--db", str(db), "--agent-check", str(fake_ac), "--model", "liquid/d1.3-20261210"]), 0)
-        finally:
-            os.environ.pop("QUIET_BENCH_LOG", None)
-
-        invocations = [json.loads(line) for line in calls_file.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(invocations[0], ["quiet"])
-        self.assertEqual(invocations[1], ["quiet", "--model", "liquid/d1.3-20261210"])
 
     def test_retried_then_succeeded_stop_and_bench_log_retries_once(self):
         # stop: 1 transient 503 then 200 OK -> 2 HTTP requests, 4 stop rows, retries=1 on first eligible row only
