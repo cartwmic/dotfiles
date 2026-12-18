@@ -323,19 +323,6 @@ def group_stop_slots(
     return groups
 
 
-def ask_question(
-    classifier: ClassifierPort, model: str, route: RoleRoute, qid: str, text: str, usage: BatchUsage
-) -> bool:
-    """Ask one routed question, retaining evidence even on a rejected answer."""
-    try:
-        result = classifier.classify(model, route.question_spec(qid, spec_id="q1"), text)
-    except Exception as exc:
-        usage.absorb(exc, classifier)
-        raise
-    usage.absorb(result, classifier)
-    return score_is_positive(result.confidence, route)
-
-
 @dataclass(frozen=True)
 class _ArtifactVerdict:
     """What the post-classifier step of `unvouched-artifact` decided. kind: vouched (every reference passed or is a draft), error (the verifier failed: fail open), flag (refuse)."""

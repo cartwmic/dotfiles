@@ -765,6 +765,16 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         self.assertEqual((row_slow_key["outcome"], row_slow_key["attempts"], row_slow_key["retries"]), ("error-let-through", 0, 0))
         self.assertIn("deadline exhausted", row_slow_key["error"])
 
+        # 6b) Missing OPENROUTER_API_KEY fails before dispatch and logs attempts: 0 (0 HTTP requests).
+        self._reset_stub(mode="ok")
+        no_key_env = {**self.env, "OPENROUTER_API_KEY": "", "AGENT_CHECK_DISABLE_OP": "1"}
+        r_no_key = self._run("stop", "--message-file", str(msg), "--turn-key", "missing-key-0-attempts", env=no_key_env)
+        self.assertEqual(r_no_key.returncode, 0)
+        self.assertEqual(_Stage1bStubHandler.requests_seen, [])
+        row_no_key = self._logs("stop")[-1]
+        self.assertEqual((row_no_key["outcome"], row_no_key["attempts"], row_no_key["retries"]), ("error-let-through", 0, 0))
+        self.assertIn("missing OPENROUTER_API_KEY", row_no_key["error"])
+
         # 7) With batch_limit=2, Group 1 [0,1] succeeds (slot 0 refuses), Group 2 [2,3] fails HTTP 500 across retry (nth >= 2) ->
         # Group 1 outcomes and refusal state are kept; Group 2 logs ONE error-let-through on slot 2.
         self._write_limits(stop=2)

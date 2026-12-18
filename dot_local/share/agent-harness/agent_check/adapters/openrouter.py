@@ -558,13 +558,14 @@ class RetryingClassifier:
             remaining = end - self.clock()
             if remaining <= ATTEMPT_MIN_REMAINING_S:
                 raise RuntimeError("deadline exhausted")
-            self.last_attempts += 1
             try:
                 return call(min(self.timeout_s, remaining))
             except TransientError:
                 if self.last_retries >= self.retries or end - self.clock() <= RETRY_MIN_REMAINING_S:
                     raise
                 self.last_retries += 1
+            finally:
+                self.last_attempts += getattr(self.inner, "last_attempts", 1)
 
     def classify(self, model: str, question: Union[str, QuestionSpec], text: str) -> DecisionVerdict:
         return self._run_with_retry(lambda timeout_s: self.inner.classify(model, question, text, timeout_s=timeout_s))
