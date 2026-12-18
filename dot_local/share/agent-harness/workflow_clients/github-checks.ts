@@ -659,7 +659,14 @@ export function standingChecksAreClean(
       if (pageTotal === null) pageTotal = page.total_count;
       else if (page.total_count !== pageTotal) return fail("full-ci-jobs-pages-inconsistent-total-count");
       if (!Array.isArray(page.jobs)) return fail("full-ci-jobs-page-jobs-not-array");
-      flattenedCount += page.jobs.length;
+      // The caller flattens pages in API order. Check every field used for authorization.
+      for (const row of page.jobs) {
+        const job = fullRunEvidence.jobs[flattenedCount++];
+        if (!isRecord(row) || !isRecord(job) ||
+            ["id", "name", "run_id", "run_attempt", "head_sha", "status", "conclusion"].some((key) => row[key] !== job[key])) {
+          return fail("full-ci-jobs-page-mismatch");
+        }
+      }
     }
     if (flattenedCount !== pageTotal || fullRunEvidence.jobs.length !== pageTotal) {
       return fail("full-ci-jobs-total-count-mismatch");

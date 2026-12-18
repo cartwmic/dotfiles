@@ -924,6 +924,21 @@ function testHostedCiAndYaml(): void {
   const clean = standingChecksAreClean(rollup, pages, head, "cartwmic/dotfiles", makeFullEvidence(), parsed.fullJobs, parsed.prOnlyJobs, wfId);
   assert.equal(clean.ok, true, clean.detail);
 
+  const full = makeFullEvidence();
+  const paged = (first: Record<string, unknown>) => standingChecksAreClean(rollup, pages, head, "cartwmic/dotfiles", {
+    ...full,
+    jobsPages: [
+      { total_count: full.jobs.length, jobs: [first] },
+      { total_count: full.jobs.length, jobs: full.jobs.slice(1) },
+    ],
+  }, parsed.fullJobs, parsed.prOnlyJobs, wfId);
+  assert.equal(paged({ ...full.jobs[0] }).ok, true);
+  for (const key of ["id", "name", "run_id", "run_attempt", "head_sha", "status", "conclusion"]) {
+    const conflict = paged({ ...full.jobs[0], [key]: key === "conclusion" ? "failure" : "different" });
+    assert.equal(conflict.ok, false, key);
+    assert.equal(conflict.detail, "full-ci-jobs-page-mismatch");
+  }
+
   // Dual-run PR + workflow_dispatch shape (like PR #2029): fast & guard skipped in dispatch run, succeeded in independent PR run,
   // and PR-skipped full-CI jobs (including raw expression names) belong to that PR run.
   const prRunId = 50331668340;
