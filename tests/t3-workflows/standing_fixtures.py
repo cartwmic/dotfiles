@@ -85,7 +85,7 @@ def run_node_script(script: str, args: list[str], env: dict[str, str], cwd: Path
 
 
 def generate_ephemeral_tls_cert(cert_file: Path, key_file: Path) -> None:
-    """Generate a fast disposable self-signed EC P-256 cert/key for loopback TLS tests."""
+    """Generate a disposable prime256v1 key and self-signed certificate for loopback TLS tests."""
     subprocess.run(
         [
             "openssl", "req", "-x509", "-newkey", "ec",
