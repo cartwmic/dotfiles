@@ -34,18 +34,21 @@ def setUpModule() -> None:
 
 
 class StandingDecisionTests(StandingTestBase):
+    def _ci_commit(self, name: str = "dotfiles-sim", body: str = "def run():\n    return ['fast']\n") -> tuple[Path, str, str, str, str]:
+        repo, base = init_repo(self.tmp, name)
+        (repo / "scripts" / "ci-par.py").write_text(body, encoding="utf-8")
+        git(repo, "add", "scripts/ci-par.py")
+        git(repo, "commit", "-m", "clean ci-par")
+        head, tree = git(repo, "rev-parse", "HEAD"), git(repo, "rev-parse", "HEAD^{tree}")
+        raw_z = subprocess.check_output(["git", "-C", str(repo), "diff", "--raw", "-z", "--no-abbrev", "--no-renames", base, head]).decode("utf-8")
+        return repo, base, head, tree, raw_z
+
     # Journey 1: Real work fits — replay all 14+1 motivating cases & verify historical records stay inert
     def test_01_real_work_fits_and_historical_records_stay_inert(self) -> None:
         motivating = json.loads(MOTIVATING_JSON.read_text(encoding="utf-8"))
         self.assertGreaterEqual(len(motivating), 15)
         grant_info = create_verified_grant(self.tmp, self.base_env)
-        repo, base = init_repo(self.tmp)
-        (repo / "scripts" / "ci-par.py").write_text("def run():\n    return ['test_b', 'test_a']\n", encoding="utf-8")
-        git(repo, "add", "scripts/ci-par.py")
-        git(repo, "commit", "-m", "reorder ci-par cleanly")
-        head = git(repo, "rev-parse", "HEAD")
-        tree = git(repo, "rev-parse", "HEAD^{tree}")
-        raw_z = subprocess.check_output(["git", "-C", str(repo), "diff", "--raw", "-z", "--no-abbrev", "--no-renames", base, head]).decode("utf-8")
+        repo, base, head, tree, raw_z = self._ci_commit(body="def run():\n    return ['test_b', 'test_a']\n")
         ev = self.build_eval_input(repo, base, grant_info, decision_kind="approve-adopt-intent", raw_diff_z=raw_z, head=head, tree=tree, workflow_id="wf-mot-1")
         out = self.eval_via_adapter(ev, self.base_env)
         self.assertEqual(out["path"], "standing-approved", out)
@@ -161,26 +164,14 @@ class StandingDecisionTests(StandingTestBase):
         orig_holds = holds_path.read_text(encoding="utf-8")
         holds_path.unlink()
         self.assertNotEqual(subprocess.run(["node", "--experimental-strip-types", str(CLI), "grant", "show", "g-prov-1"], capture_output=True, env=self.base_env).returncode, 0)
-        repo_h, base_h = init_repo(self.tmp, "r-hold-miss")
-        (repo_h / "scripts" / "ci-par.py").write_text("def run():\n    return ['x']\n", encoding="utf-8")
-        git(repo_h, "add", "scripts/ci-par.py")
-        git(repo_h, "commit", "-m", "h")
-        head_h = git(repo_h, "rev-parse", "HEAD")
-        tree_h = git(repo_h, "rev-parse", "HEAD^{tree}")
-        raw_zh = subprocess.check_output(["git", "-C", str(repo_h), "diff", "--raw", "-z", "--no-abbrev", "--no-renames", base_h, head_h]).decode("utf-8")
+        repo_h, base_h, head_h, tree_h, raw_zh = self._ci_commit("r-hold-miss", "def run():\n    return ['x']\n")
         self.assertEqual(self.eval_via_adapter(self.build_eval_input(repo_h, base_h, grant_info, workflow_id="wf-noholds", raw_diff_z=raw_zh, head=head_h, tree=tree_h), self.base_env)["path"], "human-only")
         holds_path.write_text(orig_holds, encoding="utf-8")
 
     # Journey 3: One signature, multiple clean uses across plan, adopt, and merge
     def test_03_one_signature_multiple_clean_uses_and_zero_asks(self) -> None:
         grant_info = create_verified_grant(self.tmp, self.base_env)
-        repo, base = init_repo(self.tmp)
-        (repo / "scripts" / "ci-par.py").write_text("def run():\n    return ['test_a', 'test_b', 'test_c']\n", encoding="utf-8")
-        git(repo, "add", "scripts/ci-par.py")
-        git(repo, "commit", "-m", "clean ci-par")
-        head1 = git(repo, "rev-parse", "HEAD")
-        tree1 = git(repo, "rev-parse", "HEAD^{tree}")
-        raw_z1 = subprocess.check_output(["git", "-C", str(repo), "diff", "--raw", "-z", "--no-abbrev", "--no-renames", base, head1]).decode("utf-8")
+        repo, base, head1, tree1, raw_z1 = self._ci_commit(body="def run():\n    return ['test_a', 'test_b', 'test_c']\n")
 
         for wf, kind in [("wf-use-plan", "approve-plan"), ("wf-use-adopt", "approve-adopt-intent"), ("wf-use-merge", "approve-merge")]:
             out = self.eval_via_adapter(
@@ -197,13 +188,7 @@ class StandingDecisionTests(StandingTestBase):
     # Journeys 4, 5, 6: Forbidden outcomes, Router evidence failures, and Tampered/Stale evidence
     def test_04_05_06_forbidden_router_and_evidence_failures(self) -> None:
         grant_info = create_verified_grant(self.tmp, self.base_env)
-        repo, base = init_repo(self.tmp)
-        (repo / "scripts" / "ci-par.py").write_text("def run():\n    return ['fast']\n", encoding="utf-8")
-        git(repo, "add", "scripts/ci-par.py")
-        git(repo, "commit", "-m", "clean change")
-        head = git(repo, "rev-parse", "HEAD")
-        tree = git(repo, "rev-parse", "HEAD^{tree}")
-        raw_z = subprocess.check_output(["git", "-C", str(repo), "diff", "--raw", "-z", "--no-abbrev", "--no-renames", base, head]).decode("utf-8")
+        repo, base, head, tree, raw_z = self._ci_commit()
 
         cases = [
             ("protected-path-plan", dict(decision_kind="approve-plan", intended_paths=["dot_local/share/agent-harness/obligation_kernel/kernel.ts"])),
@@ -339,6 +324,94 @@ class StandingDecisionTests(StandingTestBase):
             self.assertEqual(snap_fn(), before, bad_input)
             self.assertNotEqual(self._adapter_call("recordStandingHold", bad_input, env=uninit_env).returncode, 0, bad_input)
             self.assertFalse((uninit_state / "agent-harness" / "obl-grants").exists(), bad_input)
+
+    def test_08_human_refusal_replay_revise_followup_and_merge_status_guards(self) -> None:
+        from standing_fixtures import STANDING_ADAPTER_TS, run_node_script
+        gi = create_verified_grant(self.tmp, self.base_env, grant_id="g-p3-guard")
+        repo, base, head, tree, raw_z = self._ci_commit("r-p3")
+        ev_m = {**self.build_eval_input(repo, base, gi, decision_kind="approve-merge", workflow_id="wf-mg-1", raw_diff_z=raw_z, head=head, tree=tree), "targetDigest": f"pr:squash:{base}:{head}:{tree}"}
+        ev_p = {**self.build_eval_input(repo, base, gi, decision_kind="approve-plan", workflow_id="wf-pl-1", raw_diff_z=raw_z, head=head, tree=tree), "targetDigest": "c" * 64}
+        node_head = f"""import assert from "node:assert/strict";
+import {{ existsSync, readFileSync, writeFileSync }} from "node:fs";
+import {{ join }} from "node:path";
+import * as ad from {json.dumps(str(STANDING_ADAPTER_TS))};
+const decDir = join(ad.grantsStateDir(), "decisions"), df = (id) => join(decDir, id + ".json"), rf = (f) => readFileSync(f, "utf8");
+"""
+        pre = node_head + """const [evM, evP] = JSON.parse(process.argv[1]);
+const chkReject = async (f, fn) => { const s = rf(f); await assert.rejects(fn); assert.equal(rf(f), s); };
+const repo = "cartwmic/dotfiles", td = "a".repeat(64), wf = "wf-ref-1", qk = "approve-plan-orig";
+const prep = await ad.prepareStandingDecision({ decisionKind: "approve-plan", workflowRunId: wf, round: 0, questionKey: qk, repo, targetDigest: td, intendedPaths: ["scripts/ci-par.py"], liveRequirements: [] });
+assert.equal(prep.path, "ready");
+const ref1 = await ad.recordHumanOnlyRefusal({ decisionKind: "approve-plan", workflowRunId: wf, round: 0, questionKey: qk, repo, targetDigest: td, reason: "plan-snap-fail", verifiedTerms: { grantId: prep.grantId, grantDigest: prep.grantDigest, terms: prep.terms } });
+assert.deepEqual([ref1.path, ref1.refusalContext.termsAvailable], ["human-only", true]);
+const pFile = df(ref1.decisionInstance), refSnap = rf(pFile);
+assert.equal((await ad.recordHumanOnlyRefusal({ decisionKind: "approve-plan", workflowRunId: wf, round: 0, questionKey: "other", repo, targetDigest: td, reason: "other" })).questionKey, qk);
+assert.equal(rf(pFile), refSnap);
+const rep0 = await ad.prepareStandingDecision({ decisionKind: "approve-plan", workflowRunId: wf, round: 0, questionKey: "replay", repo, targetDigest: td });
+assert.deepEqual([rep0.path, rep0.questionKey, rep0.refusalContext.termsAvailable], ["human-only", qk, true]);
+
+const b = { decisionInstance: ref1.decisionInstance, workflowRunId: wf, decisionKind: "approve-plan", questionKey: qk, repo, targetDigest: td };
+const rev = (o = {}) => ad.recordStandingRevise({ ...b, reviseReason: "tighten", reviewedSnapshotSha256: "e".repeat(64), ...o });
+const fu = (o = {}) => ad.recordInvalidAnswerFollowup({ ...b, followupKey: qk + "-followup-1", ...o });
+assert.equal((await fu()).refusalContext.grantId, prep.grantId);
+const fuSnap = rf(pFile); await fu(); assert.equal(rf(pFile), fuSnap);
+await chkReject(pFile, () => fu({ followupKey: qk + "-followup-2" }));
+await rev(); const revSnap = rf(pFile); await rev(); assert.equal(rf(pFile), revSnap);
+for (const o of [{ reviseReason: "other" }, { reviewedSnapshotSha256: "f".repeat(64) }]) await chkReject(pFile, () => rev(o));
+const rep1 = await ad.prepareStandingDecision({ decisionKind: "approve-plan", workflowRunId: wf, round: 0, questionKey: "other", repo, targetDigest: td });
+assert.deepEqual([rep1.questionKey, rep1.invalidAnswerConsumed, rep1.followupKey, rep1.reviseReason, rep1.reviewedSnapshotSha256, rep1.refusalContext.termsAvailable], [qk, true, qk + "-followup-1", "tighten", "e".repeat(64), true]);
+
+const hInst = ad.standingDecisionInstance("wf-held-g", "approve-plan", 0), hFile = df(hInst);
+await ad.recordStandingHold({ decisionInstance: hInst, workflowRunId: "wf-held-g", decisionKind: "approve-plan", repo, targetDigest: td, kind: "hold", ownerRef: "t3:wf-held-g:approve-plan" });
+const hSnap = rf(hFile), hb = { decisionInstance: hInst, workflowRunId: "wf-held-g", questionKey: "approve-plan" };
+await chkReject(hFile, () => rev(hb)); await chkReject(hFile, () => fu({ ...hb, followupKey: "approve-plan-followup-1" }));
+assert.equal((await ad.recordHumanOnlyRefusal({ decisionKind: "approve-plan", workflowRunId: "wf-held-g", round: 0, questionKey: "approve-plan", repo, targetDigest: td, reason: "x" })).path, "blocked");
+assert.equal(rf(hFile), hSnap);
+for (const o of [{ decisionInstance: "../escape" }, { decisionInstance: "" }, { workflowRunId: "other" }, { repo: "evil/r" }, { targetDigest: "b".repeat(64) }, { questionKey: "bad" }]) {
+  await chkReject(pFile, () => rev(o)); await chkReject(pFile, () => fu(o));
+}
+assert.equal(existsSync(join(decDir, "escape.json")), false);
+const corInst = ad.standingDecisionInstance("wf-cor-g", "approve-plan", 0), corFile = df(corInst), cb = { decisionInstance: corInst, workflowRunId: "wf-cor-g", questionKey: "approve-plan" };
+writeFileSync(corFile, "broken");
+await chkReject(corFile, () => rev(cb)); await chkReject(corFile, () => fu({ ...cb, followupKey: "approve-plan-followup-1" }));
+
+const okP = await ad.evaluateStandingDecision(evP), pStand = df(okP.decisionInstance);
+assert.equal(okP.path, "standing-approved");
+await chkReject(pStand, () => ad.recordStatusSuccessPosted(okP.decisionInstance, "st-plan"));
+const okM = await ad.evaluateStandingDecision(evM);
+assert.deepEqual([okM.path, okM.alreadyCommitted], ["standing-approved", false]);
+const lockArg = { decisionInstance: okM.decisionInstance, grantId: okM.grantId, grantDigest: okM.grantDigest, repo: evM.repo, workflowRunId: evM.workflowRunId, chainLedgerPath: evM.contractHistory.chainLedgerPath };
+assert.equal(ad.verifyStandingMergeLockSync(lockArg).ok, true);
+await ad.recordStatusSuccessPosted(okM.decisionInstance, "st-m-1");
+const mFile = df(okM.decisionInstance), mSnap = rf(mFile);
+await ad.recordStatusSuccessPosted(okM.decisionInstance, ""); await ad.recordStatusSuccessPosted(okM.decisionInstance, "st-m-1");
+assert.equal(rf(mFile), mSnap);
+await chkReject(mFile, () => ad.recordStatusSuccessPosted(okM.decisionInstance, "st-m-2"));
+await assert.rejects(() => ad.recordStatusSuccessPosted("d".repeat(64), "st-miss"));
+await assert.rejects(() => ad.recordStatusSuccessPosted("../evil", "st-path"));
+const mRef = await ad.recordHumanOnlyRefusal({ decisionKind: "approve-merge", workflowRunId: evM.workflowRunId, round: 0, questionKey: "approve-merge", repo, targetDigest: evM.targetDigest, reason: "late" });
+assert.deepEqual([mRef.path, mRef.reason, rf(mFile)], ["blocked", "standing-approval-already-committed", mSnap]);
+for (const ov of [{ grantId: "wrong" }, { grantDigest: "b".repeat(64) }, { repo: "evil/r" }, { workflowRunId: "other" }, { decisionInstance: "../evil" }]) assert.equal(ad.verifyStandingMergeLockSync({ ...lockArg, ...ov }).ok, false);
+writeFileSync(evM.contractHistory.chainLedgerPath, JSON.stringify({ amend: 1 }) + "\\n");
+assert.deepEqual(ad.verifyStandingMergeLockSync(lockArg), { ok: false, reason: "contract-ledger-amended" });
+writeFileSync(evM.contractHistory.chainLedgerPath, "");
+console.log(JSON.stringify(okM));"""
+        r1 = run_node_script(pre, [json.dumps([ev_m, ev_p])], self.base_env, self.tmp)
+        self.assertEqual(r1.returncode, 0, r1.stderr + r1.stdout)
+        ok_m = json.loads(r1.stdout.strip().splitlines()[-1])
+
+        self.assertEqual(subprocess.run(["node", "--experimental-strip-types", str(CLI), "grant", "revoke", "g-p3-guard"], capture_output=True, text=True, env=self.base_env, cwd=str(self.tmp)).returncode, 0)
+        post = node_head + """const [evM, okM] = JSON.parse(process.argv[1]);
+assert.equal(ad.verifyStandingMergeLockSync({ decisionInstance: okM.decisionInstance, grantId: okM.grantId, grantDigest: okM.grantDigest, repo: evM.repo, workflowRunId: evM.workflowRunId, chainLedgerPath: evM.contractHistory.chainLedgerPath }).ok, false);
+for (const res of [await ad.evaluateStandingDecision(evM), await ad.evaluateStandingDecision(evM), await ad.prepareStandingDecision({ decisionKind: "approve-merge", workflowRunId: evM.workflowRunId, round: 0, questionKey: "approve-merge", repo: evM.repo, targetDigest: evM.targetDigest })]) {
+  assert.deepEqual([res.path, res.statusPostedId], ["revoked-after-commit", "st-m-1"]);
+}
+const mFile = df(okM.decisionInstance), s2 = rf(mFile);
+await assert.rejects(() => ad.recordStatusSuccessPosted(okM.decisionInstance, "st-after-rev"));
+assert.equal(rf(mFile), s2);
+console.log("ok");"""
+        r2 = run_node_script(post, [json.dumps([ev_m, ok_m])], self.base_env, self.tmp)
+        self.assertEqual(r2.returncode, 0, r2.stderr + r2.stdout)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

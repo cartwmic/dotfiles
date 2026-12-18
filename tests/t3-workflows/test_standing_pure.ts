@@ -43,6 +43,7 @@ import {
   resolveStandingJobOrigin,
   resolveStandingVotes,
 } from "../../dot_local/share/agent-harness/workflow_clients/review-acceptance.ts";
+import { planReviewReads } from "../../dot_local/share/agent-harness/workflow_clients/review-jobs.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, "../..");
@@ -1226,6 +1227,52 @@ function testRefusalContextAndQuestionFormatting(): void {
 
 }
 
+function testPlanReviewReads(): void {
+  const reviewers = [{ name: "one-r1", instanceId: "i1" }, { name: "two-f2", instanceId: "i2" }];
+  const run = { runId: "wf-j1", status: "running", workflow: "change" };
+  const load = { kind: "step", name: "load-seat-models", status: "completed", result: { ok: true, json: JSON.stringify({ reviewers }) } };
+  const read = (steps: Array<Record<string, unknown>>, want: string[], wfId = run.runId, r = run) =>
+    planReviewReads(JSON.stringify({ run: r, steps }), wfId, want);
+
+  for (const decision of ["plan", "adopt", "merge"] as const) {
+    const [alt, badAlt] = decision === "plan" ? ["-r2", "-f2"] : ["-f2", "-r2"];
+    for (const suffix of ["", alt]) {
+      const snap = { kind: "step", name: `freeze-standing-snapshot-${decision}${suffix}`, status: "completed", result: { ok: true, snapshotSha256: "f".repeat(64) } };
+      const prefixes = [`scope-fit-${decision}-`, `scope-excl-${decision}-`, ...(decision === "plan" ? ["plan-check-"] : [])];
+      const allStages: string[] = [], allAgents: Array<Record<string, unknown>> = [];
+      for (const prefix of prefixes) {
+        const stages = reviewers.map((r) => `${prefix}${r.name}${suffix}`);
+        const agents = stages.map((name, i) => ({ kind: "agent", name, status: "completed", threadId: `th-${prefix}${i}`, result: { ok: true } }));
+        allStages.push(...stages); allAgents.push(...agents);
+        const ok = read([load, snap, ...agents], stages);
+        assert.equal(ok.ok, true, `${decision}${suffix} ${prefix}`);
+        if (ok.ok) {
+          assert.deepEqual(ok.threads.map((t) => t.instanceId), ["i1", "i2"]);
+          assert.deepEqual(ok.journal.steps[1].result, snap.result);
+        }
+        const bads: Array<[Array<Record<string, unknown>>, string[]]> = [
+          [[snap, ...agents], stages], [[load, load, snap, ...agents], stages],
+          [[{ ...load, environmentId: "foreign" }, snap, ...agents], stages],
+          [[load, { ...snap, environmentId: "foreign" }, ...agents], stages],
+          [[load, { ...snap, kind: "agent" }, ...agents], stages],
+          [[load, snap, agents[0], { ...agents[1], threadId: agents[0].threadId }], stages],
+          [[load, snap, agents[0], agents[0], agents[1]], stages],
+          [[load, snap, agents[0], { ...agents[1], environmentId: "foreign" }], stages],
+          [[load, snap, ...agents], stages.slice(0, 1)],
+          [[load, snap, agents[0], { ...agents[1], name: `${prefix}other${suffix}` }], [stages[0], `${prefix}other${suffix}`]],
+          [[load, snap, agents[0], { ...agents[1], name: `${prefix}${reviewers[1].name}${badAlt}` }], [stages[0], `${prefix}${reviewers[1].name}${badAlt}`]],
+          [[load, snap, agents[0], { ...agents[1], name: `${stages[1]}-f9` }], [stages[0], `${stages[1]}-f9`]],
+        ];
+        for (const [bs, w] of bads) assert.equal(read(bs, w).ok, false, `${decision}${suffix} ${prefix}`);
+      }
+      assert.equal(read([load, snap, ...allAgents], allStages).ok, true, `combined ${decision}${suffix}`);
+    }
+  }
+  assert.equal(planReviewReads(null, run.runId, ["plan-check-one-r1"]).ok, false);
+  assert.equal(read([load], ["plan-check-one-r1"], "other-wf").ok, false);
+  assert.equal(read([load], ["plan-check-one-r1"], run.runId, { ...run, workflow: "decision" }).ok, false);
+}
+
 testGrantTermsAndCreation();
 testRevocationsHoldsAndSelection();
 testStructuralAndMotivatingCases();
@@ -1233,4 +1280,5 @@ testKernelZeroWaiverAndWeakens();
 testStandingReviewsAndSnapshot();
 testHostedCiAndYaml();
 testRefusalContextAndQuestionFormatting();
+testPlanReviewReads();
 console.log("test_standing_pure: all checks passed");

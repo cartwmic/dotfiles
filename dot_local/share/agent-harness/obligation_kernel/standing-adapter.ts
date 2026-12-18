@@ -207,23 +207,20 @@ function loadGrantsFromDisk(dir: string): { ok: true; grants: VerifiedGrant[] } 
   return loadVerifiedGrantsFromDisk(dir, homedir());
 }
 
+function readRawOrNull(p: string): string | null {
+  try { return readFileSync(p, "utf8"); } catch { return null; }
+}
+
 function readRevocationsAndHolds(dir: string): { revText: string | null; holdsText: string | null } {
   // Missing revocations.jsonl or holds.jsonl MUST fail closed ("unknown").
-  const revPath = join(dir, "revocations.jsonl");
-  let revText: string | null = null;
-  try {
-    revText = readFileSync(revPath, "utf8");
-  } catch {
-    revText = null;
-  }
-  const holdsPath = join(dir, "holds.jsonl");
-  let holdsText: string | null = null;
-  try {
-    holdsText = readFileSync(holdsPath, "utf8");
-  } catch {
-    holdsText = null;
-  }
-  return { revText, holdsText };
+  return { revText: readRawOrNull(join(dir, "revocations.jsonl")), holdsText: readRawOrNull(join(dir, "holds.jsonl")) };
+}
+
+function checkStandingEnv(): { ok: true; profile: "personal" } | { ok: false; reason: string } {
+  if (!isStandingApprovalEnabled()) return { ok: false, reason: "standing-approval-disabled" };
+  if (readInstalledObligationsMode() !== "enforce") return { ok: false, reason: "obligations-mode-not-enforce" };
+  const profile = readInstalledProfile();
+  return profile === "personal" ? { ok: true, profile } : { ok: false, reason: `profile-not-personal:${profile}` };
 }
 
 /**
@@ -237,23 +234,23 @@ export function findActiveStandingGrant(query: {
   workflowRunId?: string;
   decisionInstance?: string;
   nowUtc?: string;
-}): { ok: true; grant: VerifiedGrant } | { ok: false; reason: string } {
-  if (!isStandingApprovalEnabled()) return { ok: false, reason: "standing-approval-disabled" };
-  if (readInstalledObligationsMode() !== "enforce") return { ok: false, reason: "obligations-mode-not-enforce" };
-  const profile = readInstalledProfile();
-  if (profile !== "personal") return { ok: false, reason: `profile-not-personal:${profile}` };
+  revAndHolds?: { revText: string | null; holdsText: string | null };
+}): { ok: true; grant: VerifiedGrant; profile: "personal" } | { ok: false; reason: string } {
+  const env = checkStandingEnv();
+  if (!env.ok) return env;
   const dir = grantsStateDir();
   const loaded = loadGrantsFromDisk(dir);
   if (!loaded.ok) return loaded;
-  const { revText, holdsText } = readRevocationsAndHolds(dir);
-  return selectActiveGrant(loaded.grants, revText, holdsText, {
+  const { revText, holdsText } = query.revAndHolds ?? readRevocationsAndHolds(dir);
+  const selected = selectActiveGrant(loaded.grants, revText, holdsText, {
     repo: query.repo,
-    profile,
+    profile: env.profile,
     decisionKind: query.decisionKind,
     nowUtc: query.nowUtc ?? new Date().toISOString(),
     decisionInstance: query.decisionInstance,
     workflowRunId: query.workflowRunId,
   });
+  return selected.ok ? { ok: true, grant: selected.grant, profile: env.profile } : selected;
 }
 
 function isPlainObj(v: unknown): v is Record<string, any> {
@@ -293,43 +290,180 @@ function verifyPersistedRefusalContext(raw: unknown, fallbackReason: string): St
   return buildStandingRefusalContext(ctx.reason, verified.grant);
 }
 
+const HEX64_RE = /^[0-9a-f]{64}$/;
+const HEX40_RE = /^[0-9a-f]{40}$/;
+
+function isExactStr(v: unknown): v is string {
+  return typeof v === "string" && v.trim() !== "" && v === v.trim() && !/[\x00-\x1f\x7f]/.test(v);
+}
+
+function isSafeDecisionId(v: unknown): v is string {
+  return isExactStr(v) && !v.includes("/") && !v.includes("\\") && !v.includes("..");
+}
+
+function assertSafeDecisionId(v: unknown, op: string): string {
+  if (!isSafeDecisionId(v)) throw new Error(`${op}-invalid-decision-instance`);
+  return v;
+}
+
+function isDecisionKind(v: unknown): v is StandingDecisionKind {
+  return v === "approve-plan" || v === "approve-adopt-intent" || v === "approve-merge";
+}
+
+function readJsonOrNull(p: string): Record<string, any> | null {
+  if (!existsSync(p)) return null;
+  try {
+    const v = JSON.parse(readFileSync(p, "utf8"));
+    return isPlainObj(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+function readCheckedDecisionDoc(
+  decFile: string,
+  decisionInstance: string,
+): { kind: "missing" } | { kind: "invalid" } | { kind: "ok"; doc: Record<string, any> } {
+  if (!existsSync(decFile)) return { kind: "missing" };
+  const parsed = readJsonOrNull(decFile);
+  return parsed && parsed.schema === 1 && parsed.decisionInstance === decisionInstance
+    ? { kind: "ok", doc: parsed }
+    : { kind: "invalid" };
+}
+
+function hasStandingMergeShape(doc: Record<string, any>, decisionInstance: string): boolean {
+  return (
+    doc.decisionKind === "approve-merge" &&
+    isExactStr(doc.workflowRunId) &&
+    typeof doc.round === "number" &&
+    Number.isInteger(doc.round) &&
+    doc.round >= 0 &&
+    standingDecisionInstance(doc.workflowRunId, "approve-merge", doc.round) === decisionInstance &&
+    isExactStr(doc.grantId) &&
+    typeof doc.grantDigest === "string" &&
+    HEX64_RE.test(doc.grantDigest) &&
+    isExactStr(doc.repo) &&
+    doc.profile === "personal" &&
+    typeof doc.head === "string" &&
+    HEX40_RE.test(doc.head) &&
+    typeof doc.tree === "string" &&
+    HEX40_RE.test(doc.tree) &&
+    typeof doc.base === "string" &&
+    HEX40_RE.test(doc.base) &&
+    parseUtcMs(doc.authorizedAtUtc) !== undefined
+  );
+}
+
+async function mutateHumanOnlyRecord(
+  op: "revise" | "followup",
+  input: {
+    decisionInstance: string;
+    workflowRunId: string;
+    decisionKind: StandingDecisionKind;
+    questionKey: string;
+    repo: string;
+    targetDigest: string;
+    utc?: string;
+  },
+  apply: (base: Record<string, any> | null, reason: string, refusalContext: StandingRefusalContext) => Record<string, any> | null,
+): Promise<StandingRefusalContext> {
+  const decisionInstance = assertSafeDecisionId(input.decisionInstance, op);
+  if (!isDecisionKind(input.decisionKind)) throw new Error(`${op}-invalid-decision-kind`);
+  if (!isExactStr(input.workflowRunId) || !isExactStr(input.questionKey) || !isExactStr(input.repo) || !isExactStr(input.targetDigest)) {
+    throw new Error(`${op}-invalid-binding`);
+  }
+  const utc = input.utc ?? new Date().toISOString();
+  if (parseUtcMs(utc) === undefined) throw new Error(`${op}-invalid-utc`);
+
+  const lockHandle = await acquireFdLockAsync(grantsLockPath(), true);
+  try {
+    const decFile = decisionFilePath(decisionInstance);
+    const read = readCheckedDecisionDoc(decFile, decisionInstance);
+    if (read.kind === "invalid") throw new Error(`${op}-corrupt-or-mismatched-record`);
+    let base: Record<string, any> | null = null;
+    if (read.kind === "ok") {
+      base = read.doc;
+      if (base.path !== "human-only") throw new Error(`${op}-disallowed-in-state:${String(base.path ?? "unknown")}`);
+      if (
+        base.decisionKind !== input.decisionKind ||
+        base.workflowRunId !== input.workflowRunId ||
+        base.repo !== input.repo ||
+        base.targetDigest !== input.targetDigest ||
+        base.questionKey !== input.questionKey ||
+        typeof base.round !== "number" ||
+        !Number.isInteger(base.round) ||
+        base.round < 0 ||
+        standingDecisionInstance(input.workflowRunId, input.decisionKind, base.round) !== decisionInstance
+      ) {
+        throw new Error(`${op}-binding-mismatch`);
+      }
+    } else if (standingDecisionInstance(input.workflowRunId, input.decisionKind, 0) !== decisionInstance) {
+      throw new Error(`${op}-unknown-decision-instance`);
+    }
+    const fallback = op === "revise" ? "human-revise-requested" : "invalid-answer-followup";
+    const reason = sanitizeStandingReason(base?.reason ?? fallback);
+    const refusalContext = base ? verifyPersistedRefusalContext(base.refusalContext, reason) : buildStandingRefusalContext(fallback, null);
+    const patch = apply(base, reason, refusalContext);
+    if (patch === null) return refusalContext;
+    writeAtomicSync(decFile, {
+      ...(base ?? {}),
+      schema: 1,
+      path: "human-only",
+      decisionInstance,
+      workflowRunId: input.workflowRunId,
+      decisionKind: input.decisionKind,
+      round: base ? base.round : 0,
+      repo: input.repo,
+      targetDigest: input.targetDigest,
+      questionKey: input.questionKey,
+      reason,
+      refusalContext,
+      utc,
+      ...patch,
+    });
+    return refusalContext;
+  } finally {
+    lockHandle.releaseOnce();
+  }
+}
+
+function humanOnlyResult(
+  rec: Record<string, any>,
+  decisionInstance: string,
+  defaultQuestionKey: string,
+  refusalContext: StandingRefusalContext,
+): Extract<StandingEvalResult, { path: "human-only" }> {
+  return {
+    path: "human-only",
+    reason: sanitizeStandingReason(rec.reason ?? "human-only-locked"),
+    decisionInstance,
+    questionKey: typeof rec.questionKey === "string" && rec.questionKey !== "" ? rec.questionKey : defaultQuestionKey,
+    invalidAnswerConsumed: rec.invalidAnswerConsumed === true,
+    followupKey: typeof rec.followupKey === "string" ? rec.followupKey : null,
+    reviseReason: typeof rec.reviseReason === "string" ? rec.reviseReason : null,
+    reviewedSnapshotSha256: typeof rec.reviewedSnapshotSha256 === "string" ? rec.reviewedSnapshotSha256 : null,
+    refusalContext,
+  };
+}
+
 function readExistingDecision(
   decFile: string,
   decisionInstance: string,
   defaultQuestionKey: string,
   verifyRefusalProvenance = true,
 ): ExistingDecisionRead {
-  if (!existsSync(decFile)) return { kind: "none" };
-  let existing: unknown;
-  try {
-    existing = JSON.parse(readFileSync(decFile, "utf8"));
-  } catch {
+  const read = readCheckedDecisionDoc(decFile, decisionInstance);
+  if (read.kind === "missing") return { kind: "none" };
+  if (read.kind === "invalid") {
     return { kind: "done", result: { path: "blocked", decisionInstance, reason: "corrupt-decision-record" } };
   }
-  if (!isPlainObj(existing) || existing.schema !== 1) {
-    return { kind: "done", result: { path: "blocked", decisionInstance, reason: "corrupt-decision-record" } };
-  }
-  if (typeof existing.decisionInstance === "string" && existing.decisionInstance !== decisionInstance) {
-    return { kind: "done", result: { path: "blocked", decisionInstance, reason: "corrupt-decision-record" } };
-  }
+  const existing = read.doc;
   if (existing.path === "human-only") {
     const reason = sanitizeStandingReason(existing.reason ?? "human-only-locked");
-    return {
-      kind: "done",
-      result: {
-        path: "human-only",
-        reason,
-        decisionInstance,
-        questionKey: typeof existing.questionKey === "string" && existing.questionKey !== "" ? existing.questionKey : defaultQuestionKey,
-        invalidAnswerConsumed: existing.invalidAnswerConsumed === true,
-        followupKey: typeof existing.followupKey === "string" ? existing.followupKey : null,
-        reviseReason: typeof existing.reviseReason === "string" ? existing.reviseReason : null,
-        reviewedSnapshotSha256: typeof existing.reviewedSnapshotSha256 === "string" ? existing.reviewedSnapshotSha256 : null,
-        refusalContext: verifyRefusalProvenance
-          ? verifyPersistedRefusalContext(existing.refusalContext, reason)
-          : normalizeRefusalContext(existing.refusalContext, reason),
-      },
-    };
+    const refusalContext = verifyRefusalProvenance
+      ? verifyPersistedRefusalContext(existing.refusalContext, reason)
+      : normalizeRefusalContext(existing.refusalContext, reason);
+    return { kind: "done", result: humanOnlyResult(existing, decisionInstance, defaultQuestionKey, refusalContext) };
   }
   if (existing.path === "revoked-after-commit") {
     return {
@@ -406,17 +540,7 @@ function persistHumanOnlyRecord(opts: {
       terms_available: refusalContext.termsAvailable,
     });
   }
-  return {
-    path: "human-only",
-    reason: refusalContext.reason,
-    decisionInstance: opts.decisionInstance,
-    questionKey: opts.questionKey,
-    invalidAnswerConsumed: false,
-    followupKey: null,
-    reviseReason: null,
-    reviewedSnapshotSha256: null,
-    refusalContext,
-  };
+  return humanOnlyResult(rec, opts.decisionInstance, opts.questionKey, refusalContext);
 }
 
 /**
@@ -501,28 +625,15 @@ export function prepareStandingDecision(input: {
           verifiedGrant,
         });
 
-      if (!isStandingApprovalEnabled()) return persistRefusal("standing-approval-disabled");
-      if (readInstalledObligationsMode() !== "enforce") return persistRefusal("obligations-mode-not-enforce");
-      const profile = readInstalledProfile();
-      if (profile !== "personal") return persistRefusal(`profile-not-personal:${profile}`);
-
-      const dir = grantsStateDir();
-      const loaded = loadGrantsFromDisk(dir);
-      if (!loaded.ok) {
-        if (input.decisionKind === "approve-plan" && round !== 0) return persistRefusal("only-round-0-plan-eligible");
-        return persistRefusal(loaded.reason);
-      }
-      const { revText, holdsText } = readRevocationsAndHolds(dir);
-      const selected = selectActiveGrant(loaded.grants, revText, holdsText, {
+      const selected = findActiveStandingGrant({
         repo: input.repo,
-        profile,
         decisionKind: input.decisionKind,
         nowUtc,
         decisionInstance,
         workflowRunId: input.workflowRunId,
       });
       if (!selected.ok) {
-        if (input.decisionKind === "approve-plan" && round !== 0 && selected.reason === "no-active-grant") {
+        if (input.decisionKind === "approve-plan" && round !== 0 && (selected.reason === "no-active-grant" || selected.reason.startsWith("grant-store") || selected.reason.startsWith("corrupt-"))) {
           return persistRefusal("only-round-0-plan-eligible");
         }
         return persistRefusal(selected.reason);
@@ -603,7 +714,20 @@ export function recordHumanOnlyRefusal(input: {
   nowUtc?: string;
 }): Promise<Exclude<StandingEvalResult, { path: "standing-approved" } | { path: "already-applied" }>> {
   return (async () => {
+    if (!isPlainObj(input)) return { path: "blocked", decisionInstance: "", reason: "invalid-refusal-input" };
     const round = input.round ?? 0;
+    if (
+      !isDecisionKind(input.decisionKind) ||
+      !isExactStr(input.workflowRunId) ||
+      !isExactStr(input.questionKey) ||
+      !isExactStr(input.repo) ||
+      !isExactStr(input.targetDigest) ||
+      !isExactStr(input.reason) ||
+      !Number.isInteger(round) ||
+      round < 0
+    ) {
+      return { path: "blocked", decisionInstance: "", reason: "invalid-refusal-input" };
+    }
     const decisionInstance = standingDecisionInstance(input.workflowRunId, input.decisionKind, round);
     const nowUtc = input.nowUtc ?? new Date().toISOString();
     const decFile = decisionFilePath(decisionInstance);
@@ -612,6 +736,9 @@ export function recordHumanOnlyRefusal(input: {
       lockHandle = await acquireFdLockAsync(grantsLockPath(), true);
       const prior = readExistingDecision(decFile, decisionInstance, input.questionKey);
       if (prior.kind === "done") return prior.result;
+      if (prior.kind === "standing-approved") {
+        return { path: "blocked", decisionInstance, reason: "standing-approval-already-committed" };
+      }
       let ctx: StandingRefusalContext;
       if (input.verifiedTerms) {
         const vt = input.verifiedTerms;
@@ -800,26 +927,21 @@ export function evaluateStandingDecision(input: {
       }
 
       // 2. Full evaluation (fresh or idempotent re-verification of all current prerequisites).
-      if (!isStandingApprovalEnabled()) return failStanding("standing-approval-disabled");
-      if (readInstalledObligationsMode() !== "enforce") return failStanding("obligations-mode-not-enforce");
-      const profile = readInstalledProfile();
-      if (profile !== "personal") return failStanding(`profile-not-personal:${profile}`);
+      const env = checkStandingEnv();
+      if (!env.ok) return failStanding(env.reason);
       if (input.decisionKind === "approve-plan" && round !== 0) {
         return failStanding("only-round-0-plan-eligible");
       }
-
-      const loaded = loadGrantsFromDisk(dir);
-      if (!loaded.ok) return failStanding(loaded.reason);
-      const selected = selectActiveGrant(loaded.grants, revText, holdsText, {
+      const selected = findActiveStandingGrant({
         repo: input.repo,
-        profile,
         decisionKind: input.decisionKind,
         nowUtc,
         decisionInstance,
         workflowRunId: input.workflowRunId,
+        revAndHolds: { revText, holdsText },
       });
       if (!selected.ok) return failStanding(selected.reason);
-      const grant = selected.grant;
+      const { grant, profile } = selected;
       verifiedGrant = grant;
       if (existingStanding && (grant.grantId !== existingStanding.grantId || grant.digest !== existingStanding.grantDigest)) {
         return failStanding("grant-changed");
@@ -1026,19 +1148,19 @@ export function evaluateStandingDecision(input: {
         return failStanding(`kernel-refused:${unmet.join(",")}`);
       }
 
+      const approvedResult = (alreadyCommitted: boolean): StandingEvalResult => ({
+        path: "standing-approved",
+        alreadyCommitted,
+        decisionInstance,
+        grantId: grant.grantId,
+        grantDigest: grant.digest,
+        exclusions: grant.terms.exclusions,
+        scope: grant.terms.scope,
+        ...(ciIdentity ? { ciIdentity } : {}),
+      });
+
       // 3. If an existing standing-approved decision was re-verified idempotently, preserve it without overwriting statusPosted fields.
-      if (existingStanding) {
-        return {
-          path: "standing-approved",
-          alreadyCommitted: true,
-          decisionInstance,
-          grantId: grant.grantId,
-          grantDigest: grant.digest,
-          exclusions: grant.terms.exclusions,
-          scope: grant.terms.scope,
-          ...(ciIdentity ? { ciIdentity } : {}),
-        };
-      }
+      if (existingStanding) return approvedResult(true);
 
       // 4. Commit durable standing-approved decision proof outside checkout.
       const sourceJobIds = votes.origins.map((o) => ({
@@ -1089,16 +1211,7 @@ export function evaluateStandingDecision(input: {
         ci_identity: ciIdentity ?? null,
         outcome: "standing-approved",
       });
-      return {
-        path: "standing-approved",
-        alreadyCommitted: false,
-        decisionInstance,
-        grantId: grant.grantId,
-        grantDigest: grant.digest,
-        exclusions: grant.terms.exclusions,
-        scope: grant.terms.scope,
-        ...(ciIdentity ? { ciIdentity } : {}),
-      };
+      return approvedResult(false);
     } catch {
       return { path: "blocked", decisionInstance, reason: "decision-state-unwritable" };
     } finally {
@@ -1119,24 +1232,8 @@ export function recordStandingHold(input: {
 }): Promise<void> {
   return (async () => {
     if (!isPlainObj(input)) throw new Error("hold-invalid-input");
-    if (
-      typeof input.decisionInstance !== "string" ||
-      input.decisionInstance.trim() === "" ||
-      input.decisionInstance !== input.decisionInstance.trim() ||
-      input.decisionInstance.includes("/") ||
-      input.decisionInstance.includes("\\") ||
-      input.decisionInstance.includes("..") ||
-      input.decisionInstance.includes("\0")
-    ) {
-      throw new Error("hold-invalid-decision-instance");
-    }
-    if (
-      input.decisionKind !== "approve-plan" &&
-      input.decisionKind !== "approve-adopt-intent" &&
-      input.decisionKind !== "approve-merge"
-    ) {
-      throw new Error("hold-invalid-decision-kind");
-    }
+    assertSafeDecisionId(input.decisionInstance, "hold");
+    if (!isDecisionKind(input.decisionKind)) throw new Error("hold-invalid-decision-kind");
     const utc = input.utc === undefined ? new Date().toISOString() : input.utc;
     const entry: HoldEntry = {
       schema: 1,
@@ -1162,15 +1259,7 @@ export function recordStandingHold(input: {
       if (!currentHolds.ok) throw new Error(currentHolds.reason);
       appendJsonlLocked(holdsFile, entry);
       const decFile = decisionFilePath(input.decisionInstance);
-      let base: Record<string, any> = {};
-      if (existsSync(decFile)) {
-        try {
-          const parsed = JSON.parse(readFileSync(decFile, "utf8"));
-          if (isPlainObj(parsed)) base = parsed;
-        } catch {
-          base = {};
-        }
-      }
+      const base = readJsonOrNull(decFile) ?? {};
       writeAtomicSync(decFile, {
         ...base,
         schema: 1,
@@ -1207,40 +1296,25 @@ export function recordStandingRevise(input: {
   utc?: string;
 }): Promise<void> {
   return (async () => {
-    const utc = input.utc ?? new Date().toISOString();
-    const lockHandle = await acquireFdLockAsync(grantsLockPath(), true);
-    try {
-      const decFile = decisionFilePath(input.decisionInstance);
-      let base: Record<string, any> = {};
-      if (existsSync(decFile)) {
-        try {
-          const parsed = JSON.parse(readFileSync(decFile, "utf8"));
-          if (isPlainObj(parsed)) base = parsed;
-        } catch {
-          base = {};
-        }
+    if (!isPlainObj(input)) throw new Error("revise-invalid-input");
+    if (typeof input.reviseReason !== "string" || input.reviseReason.trim() === "" || !HEX64_RE.test(input.reviewedSnapshotSha256)) {
+      throw new Error("revise-invalid-payload");
+    }
+    let wrote = false;
+    await mutateHumanOnlyRecord("revise", { ...input, decisionKind: "approve-plan" }, (base) => {
+      if (base && (base.reviseReason != null || base.reviewedSnapshotSha256 != null)) {
+        if (base.reviseReason === input.reviseReason && base.reviewedSnapshotSha256 === input.reviewedSnapshotSha256) return null;
+        throw new Error("revise-already-recorded");
       }
-      const refusalContext = isPlainObj(base.refusalContext)
-        ? verifyPersistedRefusalContext({ ...base.refusalContext, reason: "human-revise-requested" }, "human-revise-requested")
-        : buildStandingRefusalContext("human-revise-requested", null);
-      writeAtomicSync(decFile, {
-        ...base,
-        schema: 1,
-        path: "human-only",
-        decisionInstance: input.decisionInstance,
-        workflowRunId: input.workflowRunId,
-        decisionKind: "approve-plan",
-        repo: input.repo,
-        targetDigest: input.targetDigest,
-        questionKey: input.questionKey,
-        invalidAnswerConsumed: false,
-        followupKey: null,
+      wrote = true;
+      return {
+        invalidAnswerConsumed: base ? base.invalidAnswerConsumed === true : false,
+        followupKey: base && typeof base.followupKey === "string" ? base.followupKey : null,
         reviseReason: input.reviseReason,
         reviewedSnapshotSha256: input.reviewedSnapshotSha256,
-        reason: "human-revise-requested",
-        refusalContext,
-        utc,
-      });
+      };
+    });
+    if (wrote) {
       appendAuditRow({
         cmd: "standing-revise",
         decision: "approve-plan",
@@ -1249,8 +1323,6 @@ export function recordStandingRevise(input: {
         snapshot_sha256: input.reviewedSnapshotSha256,
         outcome: "human-only-locked",
       });
-    } finally {
-      lockHandle.releaseOnce();
     }
   })();
 }
@@ -1266,38 +1338,25 @@ export function recordInvalidAnswerFollowup(input: {
   utc?: string;
 }): Promise<{ refusalContext: StandingRefusalContext }> {
   return (async () => {
-    const utc = input.utc ?? new Date().toISOString();
-    const lockHandle = await acquireFdLockAsync(grantsLockPath(), true);
-    try {
-      const decFile = decisionFilePath(input.decisionInstance);
-      let base: Record<string, any> = {};
-      if (existsSync(decFile)) {
-        try {
-          base = JSON.parse(readFileSync(decFile, "utf8")) as Record<string, any>;
-        } catch {
-          base = {};
-        }
+    if (!isPlainObj(input)) throw new Error("followup-invalid-input");
+    if (!isExactStr(input.followupKey) || input.followupKey !== `${input.questionKey}-followup-1`) {
+      throw new Error("followup-invalid-key");
+    }
+    let wrote = false;
+    const refusalContext = await mutateHumanOnlyRecord("followup", input, (base) => {
+      if (base && (base.invalidAnswerConsumed === true || base.followupKey != null)) {
+        if (base.invalidAnswerConsumed === true && base.followupKey === input.followupKey) return null;
+        throw new Error("followup-already-consumed");
       }
-      const reason = sanitizeStandingReason(base.reason ?? "invalid-answer-followup");
-      const refusalContext = isPlainObj(base.refusalContext)
-        ? verifyPersistedRefusalContext(base.refusalContext, reason)
-        : buildStandingRefusalContext(reason, null);
-      writeAtomicSync(decFile, {
-        ...base,
-        schema: 1,
-        path: "human-only",
-        decisionInstance: input.decisionInstance,
-        workflowRunId: input.workflowRunId,
-        decisionKind: input.decisionKind,
-        repo: input.repo,
-        targetDigest: input.targetDigest,
-        questionKey: input.questionKey,
+      wrote = true;
+      return {
         invalidAnswerConsumed: true,
         followupKey: input.followupKey,
-        reason,
-        refusalContext,
-        utc,
-      });
+        reviseReason: base && typeof base.reviseReason === "string" ? base.reviseReason : null,
+        reviewedSnapshotSha256: base && typeof base.reviewedSnapshotSha256 === "string" ? base.reviewedSnapshotSha256 : null,
+      };
+    });
+    if (wrote) {
       appendAuditRow({
         cmd: "standing-followup",
         decision: input.decisionKind,
@@ -1306,25 +1365,40 @@ export function recordInvalidAnswerFollowup(input: {
         followup_key: input.followupKey,
         outcome: "opened",
       });
-      return { refusalContext };
-    } finally {
-      lockHandle.releaseOnce();
     }
+    return { refusalContext };
   })();
 }
 
 export function recordStatusSuccessPosted(decisionInstance: string, statusId: string): Promise<void> {
   return (async () => {
+    assertSafeDecisionId(decisionInstance, "status");
+    if (typeof statusId !== "string" || (statusId !== "" && !isExactStr(statusId))) throw new Error("status-invalid-id");
     const lockHandle = await acquireFdLockAsync(grantsLockPath(), true);
     try {
       const decFile = decisionFilePath(decisionInstance);
-      if (!existsSync(decFile)) return;
-      const cur = JSON.parse(readFileSync(decFile, "utf8")) as Record<string, any>;
+      const read = readCheckedDecisionDoc(decFile, decisionInstance);
+      if (read.kind === "missing") throw new Error("status-decision-record-missing");
+      if (read.kind === "invalid") throw new Error("status-decision-record-corrupt");
+      const cur = read.doc;
+      if (cur.path !== "standing-approved") throw new Error(`status-disallowed-in-state:${String(cur.path ?? "unknown")}`);
+      if (
+        !hasStandingMergeShape(cur, decisionInstance) ||
+        typeof cur.statusSuccessPosted !== "boolean" ||
+        (cur.statusPostedId !== null && cur.statusPostedId !== undefined && typeof cur.statusPostedId !== "string")
+      ) {
+        throw new Error("status-invalid-merge-decision-record");
+      }
+      const existingId = typeof cur.statusPostedId === "string" && cur.statusPostedId !== "" ? cur.statusPostedId : null;
+      if (cur.statusSuccessPosted === true) {
+        if (existingId !== null && statusId !== "" && statusId !== existingId) throw new Error("status-posted-id-conflict");
+        if (existingId !== null || statusId === "") return;
+      }
       writeAtomicSync(decFile, {
         ...cur,
         statusSuccessPosted: true,
-        statusPostedId: statusId || cur.statusPostedId || null,
-        statusPostedAtUtc: new Date().toISOString(),
+        statusPostedId: statusId !== "" ? statusId : existingId,
+        statusPostedAtUtc: typeof cur.statusPostedAtUtc === "string" ? cur.statusPostedAtUtc : new Date().toISOString(),
       });
     } finally {
       lockHandle.releaseOnce();
@@ -1345,28 +1419,25 @@ export function verifyStandingMergeLockSync(input: {
   nowUtc?: string;
   chainLedgerPath: string;
 }): { ok: true } | { ok: false; reason: string } {
-  if (!isStandingApprovalEnabled()) return { ok: false, reason: "standing-approval-disabled" };
-  if (readInstalledObligationsMode() !== "enforce") return { ok: false, reason: "obligations-mode-not-enforce" };
-  const profile = readInstalledProfile();
-  if (profile !== "personal") return { ok: false, reason: "profile-not-personal" };
-  const decFile = decisionFilePath(input.decisionInstance);
-  if (!existsSync(decFile)) return { ok: false, reason: "decision-record-missing" };
-  let dec: Record<string, any>;
-  try {
-    dec = JSON.parse(readFileSync(decFile, "utf8")) as Record<string, any>;
-  } catch {
-    return { ok: false, reason: "decision-record-corrupt" };
+  if (!isPlainObj(input) || !isSafeDecisionId(input.decisionInstance)) return { ok: false, reason: "invalid-decision-instance" };
+  if (!isExactStr(input.grantId) || typeof input.grantDigest !== "string" || !HEX64_RE.test(input.grantDigest)) {
+    return { ok: false, reason: "invalid-grant-binding" };
+  }
+  if (!isExactStr(input.repo) || !isExactStr(input.workflowRunId)) return { ok: false, reason: "invalid-run-binding" };
+  const env = checkStandingEnv();
+  if (!env.ok) return env;
+  const read = readCheckedDecisionDoc(decisionFilePath(input.decisionInstance), input.decisionInstance);
+  if (read.kind === "missing") return { ok: false, reason: "decision-record-missing" };
+  if (read.kind === "invalid") return { ok: false, reason: "decision-record-corrupt" };
+  const dec = read.doc;
+  if (!hasStandingMergeShape(dec, input.decisionInstance) || dec.workflowRunId !== input.workflowRunId || dec.repo !== input.repo) {
+    return { ok: false, reason: "decision-binding-mismatch" };
   }
   if (dec.path !== "standing-approved" || dec.grantId !== input.grantId || dec.grantDigest !== input.grantDigest) {
     return { ok: false, reason: `decision-not-standing:${String(dec.path ?? "unknown")}` };
   }
-  const dir = grantsStateDir();
-  const loaded = loadGrantsFromDisk(dir);
-  if (!loaded.ok) return loaded;
-  const { revText, holdsText } = readRevocationsAndHolds(dir);
-  const selected = selectActiveGrant(loaded.grants, revText, holdsText, {
+  const selected = findActiveStandingGrant({
     repo: input.repo,
-    profile,
     decisionKind: "approve-merge",
     nowUtc: input.nowUtc ?? new Date().toISOString(),
     decisionInstance: input.decisionInstance,
