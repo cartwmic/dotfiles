@@ -467,8 +467,7 @@ class SplitOrdinarySpecsAndHelpersTest(unittest.TestCase):
                 self.assertEqual(set(l2) & set(l3), set())
                 self.assertEqual(sorted(l1 + l2 + l3), sorted(specs))
 
-    def test_split_ordinary_specs_on_real_ci_linux_manifest(self):
-        mod = load_runner()
+    def _real_ci_linux_ordinary(self, mod):
         repo = Path(__file__).resolve().parents[2]
         spec = importlib.util.spec_from_file_location("runlist", repo / "dot_local" / "share" / "test-ledger" / "runlist.py")
         runlist = importlib.util.module_from_spec(spec)
@@ -489,8 +488,13 @@ class SplitOrdinarySpecsAndHelpersTest(unittest.TestCase):
                 i += 1
             else:
                 i += 1
+        return ordinary
+
+    def test_split_ordinary_specs_on_real_ci_linux_manifest(self):
+        mod = load_runner()
+        ordinary = self._real_ci_linux_ordinary(mod)
         l1, l2, l3 = mod.split_ordinary_specs(ordinary)
-        self.assertEqual((len(ordinary), len(l1), len(l2), len(l3)), (148, 71, 68, 9))
+        self.assertEqual((len(ordinary), len(l1), len(l2), len(l3)), (148, 71, 70, 7))
         self.assertEqual(set(l3), set(mod.POOL_LEG_3_SUITES))
         self.assertIn("tests/shx", l3)
         self.assertNotIn("tests/shx", l1)
@@ -498,6 +502,126 @@ class SplitOrdinarySpecsAndHelpersTest(unittest.TestCase):
         leg3_set = set(mod.POOL_LEG_3_SUITES)
         self.assertEqual(l1, [s for s in ordinary[0::2] if s not in leg3_set])
         self.assertEqual(l2, [s for s in ordinary[1::2] if s not in leg3_set])
+
+    def test_slice10_moved_suites_ownership_order_and_fault_rejection_pure(self):
+        mod = load_runner()
+        ordinary = self._real_ci_linux_ordinary(mod)
+        l1, l2, l3 = mod.split_ordinary_specs(ordinary)
+        expected_moved = ("tests/release-skills", "tests/run-and-wake")
+        expected_l3 = [
+            "tests/agent-desktop",
+            "tests/seat-policy",
+            "tests/seat-guard",
+            "tests/seat-models",
+            "tests/ci-par",
+            "tests/shx",
+            "tests/running-a-design-trial",
+        ]
+        expected_tools = ("tests/agent-desktop", "tests/shx")
+        expected_early = ("tests/ci-par", "tests/running-a-design-trial")
+        expected_l3_launch = [
+            "tests/ci-par",
+            "tests/running-a-design-trial",
+            "tests/agent-desktop",
+            "tests/seat-policy",
+            "tests/seat-guard",
+            "tests/seat-models",
+            "tests/shx",
+        ]
+        for suite in expected_moved:
+            self.assertEqual(ordinary.index(suite) % 2, 1, f"{suite} must sit at an odd manifest index")
+            self.assertIn(suite, l2)
+            self.assertNotIn(suite, l1)
+            self.assertNotIn(suite, l3)
+        self.assertEqual(l3, expected_l3)
+        self.assertEqual(mod.POOL_LEG_3_TOOL_SUITES, expected_tools)
+        for tool_suite in expected_tools:
+            self.assertIn(tool_suite, l3)
+            self.assertNotIn(tool_suite, l1)
+            self.assertNotIn(tool_suite, l2)
+        self.assertEqual(mod.POOL_LEG_3_EARLY_LAUNCH, expected_early)
+        self.assertEqual(mod.pool_launch_order(3, l3), expected_l3_launch)
+        self.assertEqual(mod.pool_launch_order(1, l1), l1)
+        self.assertEqual(mod.pool_launch_order(2, l2), l2)
+        self.assertEqual(set(l1) & set(l2), set())
+        self.assertEqual(set(l1) & set(l3), set())
+        self.assertEqual(set(l2) & set(l3), set())
+        self.assertEqual(len(l1) + len(l2) + len(l3), len(ordinary))
+        self.assertEqual(set(l1) | set(l2) | set(l3), set(ordinary))
+
+        for dup in expected_moved:
+            with self.subTest(duplicate_manifest=dup):
+                with self.assertRaises(mod.ShardFail):
+                    mod.split_ordinary_specs([*ordinary, dup])
+        for missing_l3 in expected_l3:
+            with self.subTest(missing_from_manifest=missing_l3):
+                with self.assertRaises(mod.ShardFail):
+                    mod.split_ordinary_specs([s for s in ordinary if s != missing_l3])
+        for tool_suite in expected_tools:
+            with self.subTest(misplaced_tool_owner=tool_suite):
+                with self.assertRaises(mod.ShardFail):
+                    mod.split_ordinary_specs(ordinary, leg3_suites=[s for s in expected_l3 if s != tool_suite])
+
+        def moved_pool_inputs():
+            env, pevs, workflow_evs = _sample_pool_inputs()
+            moved_ordinary = ["tests/a", "tests/release-skills", "tests/c", "tests/run-and-wake", *expected_l3]
+            for leg in pevs.values():
+                leg["manifest"]["ordinary"] = list(moved_ordinary)
+            pevs[2]["assigned_ordinary"] = list(expected_moved)
+            pevs[2]["launch_order"] = list(expected_moved)
+            pevs[2]["ordinary_results"] = [
+                {"suite": "tests/release-skills", "rc": 0, "ran": 8, "skipped": 0, "seconds": 4.0, "start_mono": 262.0, "end_mono": 266.0, "cpu": 3.2},
+                {"suite": "tests/run-and-wake", "rc": 0, "ran": 6, "skipped": 0, "seconds": 3.0, "start_mono": 267.0, "end_mono": 270.0, "cpu": 2.1},
+            ]
+            pevs[3]["assigned_ordinary"] = list(expected_l3)
+            pevs[3]["launch_order"] = list(expected_l3_launch)
+            return env, pevs, workflow_evs
+
+        env_ok, pevs_ok, wf_ok = moved_pool_inputs()
+        summary = mod._reconcile_pool(env_ok, [], pevs_ok, wf_ok, "42", "1", "abc123")
+        self.assertIn("pool 53 ran, 2 skipped", summary)
+
+        def assert_reconcile_rejects(label, mutator):
+            with self.subTest(reconcile_fault=label):
+                env, pevs, workflow_evs = moved_pool_inputs()
+                mutator(pevs)
+                with self.assertRaises(mod.ShardFail):
+                    mod._reconcile_pool(env, [], pevs, workflow_evs, "42", "1", "abc123")
+
+        for idx, suite in enumerate(expected_moved):
+            assert_reconcile_rejects(
+                f"duplicate {suite} on leg 1",
+                lambda p, s=suite: p[1]["ordinary_results"].append(
+                    {"suite": s, "rc": 0, "ran": 1, "skipped": 0, "seconds": 0.1, "start_mono": 153.0, "end_mono": 153.1, "cpu": 0.1}
+                ),
+            )
+            assert_reconcile_rejects(
+                f"duplicate {suite} on leg 3",
+                lambda p, s=suite: p[3]["ordinary_results"].append(
+                    {"suite": s, "rc": 0, "ran": 1, "skipped": 0, "seconds": 0.1, "start_mono": 311.0, "end_mono": 311.1, "cpu": 0.1}
+                ),
+            )
+            assert_reconcile_rejects(
+                f"duplicate {suite} within leg 2",
+                lambda p, i=idx: p[2]["ordinary_results"].append(dict(p[2]["ordinary_results"][i])),
+            )
+            assert_reconcile_rejects(
+                f"omitted {suite} on leg 2",
+                lambda p, i=idx: p[2]["ordinary_results"].pop(i),
+            )
+        for tool_suite in expected_tools:
+            assert_reconcile_rejects(
+                f"misplaced {tool_suite} on leg 1",
+                lambda p, s=tool_suite: p[1]["ordinary_results"].append(
+                    {"suite": s, "rc": 0, "ran": 1, "skipped": 0, "seconds": 0.1, "start_mono": 153.0, "end_mono": 153.1, "cpu": 0.1}
+                ),
+            )
+            assert_reconcile_rejects(
+                f"misplaced {tool_suite} on leg 2",
+                lambda p, s=tool_suite: p[2]["ordinary_results"].append(
+                    {"suite": s, "rc": 0, "ran": 1, "skipped": 0, "seconds": 0.1, "start_mono": 262.0, "end_mono": 262.1, "cpu": 0.1}
+                ),
+            )
 
     def test_pool_launch_order_and_misplaced_tool_owners_pure(self):
         mod = load_runner()
@@ -594,12 +718,12 @@ class ReconcilePoolPureTest(unittest.TestCase):
         env, pevs, workflow_evs = _sample_pool_inputs()
         report = []
         summary = mod._reconcile_pool(env, report, pevs, workflow_evs, "42", "1", "abc123")
-        self.assertIn("pool 57 ran, 4 skipped", summary)
+        self.assertIn("pool 53 ran, 4 skipped", summary)
         joined = "\n".join(report)
-        self.assertIn("pool manifest: 13 ordinary specs (leg 1: 2, leg 2: 2, leg 3: 9), 3 special groups (6 parts on leg 1)", joined)
+        self.assertIn("pool manifest: 11 ordinary specs (leg 1: 2, leg 2: 2, leg 3: 7), 3 special groups (6 parts on leg 1)", joined)
         self.assertIn("pool leg 1: slots 4, assigned 2 ordinary + 3 special groups, ran 25 (ok 23, skipped 2), setup 10.000s, workflow 40.000s, wait 2.000s, pool 30.000s, leg 82.000s, pool_start 152.000, pool_end 182.000, ordinary_cpu 4.000s, final_solo 2.000s (tests/c)", joined)
         self.assertIn("pool leg 2: slots 4, assigned 2 ordinary + 0 special groups, ran 14 (ok 12, skipped 2), setup 12.000s, workflow 48.000s, wait 1.000s, pool 40.000s, leg 101.000s, pool_start 261.000, pool_end 301.000, ordinary_cpu 5.300s, final_solo 3.000s (tests/d)", joined)
-        self.assertIn("pool leg 3: slots 4, assigned 9 ordinary + 0 special groups, ran 18 (ok 18, skipped 0), setup 10.000s, workflow 0.000s, wait 0.000s, pool 25.000s, leg 35.000s, pool_start 310.000, pool_end 335.000, ordinary_cpu 4.500s, final_solo 1.000s (tests/shx)", joined)
+        self.assertIn("pool leg 3: slots 4, assigned 7 ordinary + 0 special groups, ran 14 (ok 14, skipped 0), setup 10.000s, workflow 0.000s, wait 0.000s, pool 25.000s, leg 35.000s, pool_start 310.000, pool_end 335.000, ordinary_cpu 3.500s, final_solo 1.000s (tests/shx)", joined)
         self.assertIn("pool leg 1 ordinary specs: tests/a, tests/c", joined)
         self.assertIn("pool leg 2 ordinary specs: tests/b, tests/d", joined)
         self.assertIn(f"pool leg 3 launch order: {', '.join(mod.pool_launch_order(3, list(mod.POOL_LEG_3_SUITES)))}", joined)
@@ -703,7 +827,7 @@ class ReconcilePoolPureTest(unittest.TestCase):
                                                  rc=0, ran=1, skipped=1, seconds=0.2))
         first["special_results"].reverse()
         summary = mod._reconcile_pool(env, [], legs, workflow, "42", "1", "abc123")
-        self.assertIn("pool 51 ran, 5 skipped", summary)
+        self.assertIn("pool 47 ran, 5 skipped", summary)
 
     def test_matching_assignment_and_results_cannot_override_the_manifest(self):
         mod = load_runner()
@@ -819,7 +943,7 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         d.mkdir(parents=True, exist_ok=True)
         (d / filename).write_text(textwrap.dedent(body), encoding="utf-8")
 
-    def _build_fixture_repo(self, crash_fails=False, ord_fail=None, ord_empty=None, split_fail=False):
+    def _build_fixture_repo(self, crash_fails=False, ord_fail=None, ord_empty=None, split_fail=False, extra_ordinary=()):
         wf_body_crash = (
             "self.fail('crash-shard2-fail')" if crash_fails else "pass"
         )
@@ -852,7 +976,7 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
                 skips_code.append(f"    def {method}(self): pass")
         self._write_suite("tests/t3-workflows", "test_vouch_workflow.py", "\n".join(skips_code) + "\n")
         self._write_suite("tests/t3-workflows", "test_bars.py", "import unittest\nclass B(unittest.TestCase):\n    def test_b(self): pass\n")
-        for name in ("ord1", "ord2", "ord3", "ord4", *self.mod.POOL_LEG_3_SUITES):
+        for name in ("ord1", "ord2", "ord3", "ord4", *extra_ordinary, *self.mod.POOL_LEG_3_SUITES):
             test_file = f"test_{Path(name).name.replace('-', '_')}.py"
             if name == ord_empty:
                 self._write_suite(name, test_file, "import unittest\n")
@@ -925,9 +1049,10 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         r = subprocess.run([sys.executable, str(RUNNER), *args], cwd=self.root, env=env, capture_output=True, text=True, timeout=120)
         return r.returncode, r.stdout + r.stderr
 
-    def _run_three_legs(self, extra_leg2_created_offset=0, omit_leg_start=None, omit_leg3_suite=None):
+    def _run_three_legs(self, extra_leg2_created_offset=0, omit_leg_start=None, omit_leg3_suite=None, ordinary_specs=None):
         leg3_list = [s for s in self.mod.POOL_LEG_3_SUITES if s != omit_leg3_suite]
-        pool_args = ["--per-test", "sp_pt", "--split", "2", "sp_split", "--shards", "2", "sp_shards", "tests/t3-workflows", "ord1", "ord2", "ord3", "ord4", *leg3_list]
+        ordinary = list(ordinary_specs) if ordinary_specs is not None else ["ord1", "ord2", "ord3", "ord4", *leg3_list]
+        pool_args = ["--per-test", "sp_pt", "--split", "2", "sp_split", "--shards", "2", "sp_shards", "tests/t3-workflows", *ordinary]
         artifacts_lines = []
         leg_rcs = {}
         for n in (1, 2):
@@ -1223,6 +1348,87 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         ]))
         self.assertFalse((self.ev_dir / "pool-shard-1.json").exists())
         self.assertFalse((self.ev_dir / "pool-shard-3.json").exists())
+
+    def test_moved_release_skills_and_run_and_wake_run_once_on_leg2_with_canonical_leg3_order(self):
+        self.marks.unlink(missing_ok=True)
+        self._build_fixture_repo(extra_ordinary=("tests/release-skills", "tests/run-and-wake"))
+        ordinary_specs = [
+            "tests/agent-desktop",
+            "tests/release-skills",
+            "ord1",
+            "tests/run-and-wake",
+            "ord3",
+            "ord2",
+            "tests/seat-policy",
+            "tests/seat-guard",
+            "tests/seat-models",
+            "tests/ci-par",
+            "tests/shx",
+            "tests/running-a-design-trial",
+        ]
+        leg_rcs, art_file, jobs_file = self._run_three_legs(ordinary_specs=ordinary_specs)
+        for n in (1, 2):
+            self.assertEqual(leg_rcs[n][0], 0, leg_rcs[n][1])
+            self.assertEqual(leg_rcs[n][2], 0, leg_rcs[n][3])
+        self.assertEqual(leg_rcs[3][2], 0, leg_rcs[3][3])
+
+        marks = self.marks.read_text(encoding="utf-8").splitlines()
+        for moved in ("tests/release-skills", "tests/run-and-wake"):
+            self.assertEqual(marks.count(f"leg2:{moved}"), 1, marks)
+            self.assertFalse(any(m.endswith(f":{moved}") and not m.startswith("leg2:") for m in marks), marks)
+        self.assertEqual(sorted(m for m in marks if m.startswith("leg1:")), sorted([
+            "leg1:ord1", "leg1:ord3", "leg1:sp_pt_x", "leg1:sp_pt_y",
+            "leg1:sp_split_1", "leg1:sp_split_2", "leg1:sp_shards_a", "leg1:sp_shards_b", "leg1:sp_shards_c",
+        ]))
+        self.assertEqual(sorted(m for m in marks if m.startswith("leg2:")), [
+            "leg2:ord2", "leg2:tests/release-skills", "leg2:tests/run-and-wake",
+        ])
+
+        expected_l3 = [
+            "tests/agent-desktop",
+            "tests/seat-policy",
+            "tests/seat-guard",
+            "tests/seat-models",
+            "tests/ci-par",
+            "tests/shx",
+            "tests/running-a-design-trial",
+        ]
+        expected_l3_launch = [
+            "tests/ci-par",
+            "tests/running-a-design-trial",
+            "tests/agent-desktop",
+            "tests/seat-policy",
+            "tests/seat-guard",
+            "tests/seat-models",
+            "tests/shx",
+        ]
+        self.assertEqual(sorted(m for m in marks if m.startswith("leg3:")), sorted(f"leg3:{s}" for s in expected_l3))
+
+        ev2 = json.loads((self.ev_dir / "pool-shard-2.json").read_text(encoding="utf-8"))
+        self.assertEqual(ev2["assigned_ordinary"], ["tests/release-skills", "tests/run-and-wake", "ord2"])
+        self.assertEqual(ev2["launch_order"], ["tests/release-skills", "tests/run-and-wake", "ord2"])
+        by_suite_leg2 = {}
+        for rec in ev2["ordinary_results"]:
+            by_suite_leg2.setdefault(rec["suite"], []).append(rec)
+        for moved in ("tests/release-skills", "tests/run-and-wake"):
+            self.assertEqual(len(by_suite_leg2.get(moved, [])), 1, ev2["ordinary_results"])
+            rec = by_suite_leg2[moved][0]
+            self.assertEqual(rec["rc"], 0)
+            self.assertGreaterEqual(rec["ran"], 1)
+            self.assertTrue(ev2["pool_start_mono"] <= rec["start_mono"] <= rec["end_mono"] <= ev2["pool_end_mono"])
+            self.assertGreaterEqual(rec["cpu"], 0.0)
+
+        ev3 = json.loads((self.ev_dir / "pool-shard-3.json").read_text(encoding="utf-8"))
+        for moved in ("tests/release-skills", "tests/run-and-wake"):
+            self.assertNotIn(moved, ev3["assigned_ordinary"])
+            self.assertNotIn(moved, ev3["launch_order"])
+            self.assertNotIn(moved, [r["suite"] for r in ev3["ordinary_results"]])
+        self.assertEqual(ev3["assigned_ordinary"], expected_l3)
+        self.assertEqual(ev3["launch_order"], expected_l3_launch)
+
+        rc, out, _ = self._reconcile(art_file, jobs_file=jobs_file)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ci-time-budget: OK -", out)
 
 
 def _ci_linux_setup_header():

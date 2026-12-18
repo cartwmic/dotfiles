@@ -385,8 +385,6 @@ POOL_LEG_3_SUITES = (
     "tests/running-a-design-trial",
     "tests/ci-par",
     "tests/agent-desktop",
-    "tests/run-and-wake",
-    "tests/release-skills",
     "tests/shx",
 )
 POOL_LEG_3_TOOL_SUITES = ("tests/agent-desktop", "tests/shx")
