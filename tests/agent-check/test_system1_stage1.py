@@ -18,6 +18,7 @@ sys.path.insert(0, str(REPO / "tests/support"))
 sys.path.insert(0, str(REPO / "dot_local/share/agent-harness"))
 
 import inproc  # noqa: E402
+import source_tree  # noqa: E402
 from agent_check.adapters.openrouter import (  # noqa: E402
     DEFAULT_API_BASE,
     OpenRouterDecisionAdapter,
@@ -39,6 +40,39 @@ from agent_check.domain.routing import (  # noqa: E402
 
 CLI = REPO / "dot_local/bin/executable_agent-check"
 SEED_ROUTING = REPO / "dot_config/private_agent-harness/create_system1-routing.json"
+
+
+class RoutingSeedTests(unittest.TestCase):
+    target = ".config/agent-harness/system1-routing.json"
+
+    def apply_seed(self, scratch):
+        path = scratch.home / self.target
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return scratch.run("apply", "--exclude=scripts,externals", path, text=True)
+
+    def test_personal_seeds_once_and_preserves_a_routing_edit(self):
+        scratch = source_tree.ScratchChezmoi("personal")
+        path = scratch.home / self.target
+        first = self.apply_seed(scratch)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(path.read_bytes(), SEED_ROUTING.read_bytes())
+
+        config = json.loads(path.read_bytes())
+        config["roles"]["stop"]["max_latency_ms"] += 1
+        edited = (json.dumps(config, indent=2) + "\n").encode()
+        path.write_bytes(edited)
+        second = self.apply_seed(scratch)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(path.read_bytes(), edited)
+
+    def test_work_and_termux_leave_routing_unmanaged(self):
+        for profile in ("axon-work-computer", "termux"):
+            with self.subTest(profile=profile):
+                scratch = source_tree.ScratchChezmoi(profile)
+                result = self.apply_seed(scratch)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("not managed", result.stderr)
+                self.assertFalse((scratch.home / self.target).exists())
 
 
 class _Stage1StubHandler(BaseHTTPRequestHandler):

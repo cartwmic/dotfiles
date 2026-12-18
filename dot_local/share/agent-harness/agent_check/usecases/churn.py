@@ -16,7 +16,7 @@ from agent_check.domain.models import (
     CheckMode,
     validate_model,
 )
-from agent_check.domain.routing import RoleRoute, default_routing_config, score_is_positive
+from agent_check.domain.routing import RoleRoute, default_routing_config
 from agent_check.usecases.engine import (
     BatchUsage,
     ClassifierPort,
