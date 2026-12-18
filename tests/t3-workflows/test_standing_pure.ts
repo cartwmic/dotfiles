@@ -1,5 +1,5 @@
 // Pure zero-mock tests for AGENT-441 standing approval logic:
-// standing.ts, validate.ts, and review-acceptance.ts.
+// standing.ts, kernel.ts, validate.ts, and review-acceptance.ts.
 // Run via: node --experimental-strip-types tests/t3-workflows/test_standing_pure.ts
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -7,6 +7,8 @@ import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { amend, evaluate, ownerNone } from "../../dot_local/share/agent-harness/obligation_kernel/kernel.ts";
+import type { Contract, Evidence, StandingSource, Target } from "../../dot_local/share/agent-harness/obligation_kernel/kernel.ts";
 import {
   buildSnapshotBundle,
   buildStandingRefusalContext,
@@ -428,6 +430,48 @@ function testStructuralAndMotivatingCases(): void {
   assert.equal(checkStructuralDiff({ rawDiffZ: `:000000 100755 ${"0".repeat(40)} ${h40} A\0scripts/new-bin\0`, waiversCount: 0, liveRequirements: [] }).ok, false);
   assert.equal(checkStructuralDiff({ rawDiffZ: `:100644 100644 ${h40} ${b40} R100\0dot_t3/workflows/change.ts\0scripts/moved.ts\0`, waiversCount: 0, liveRequirements: [] }).ok, false);
   assert.equal(checkStructuralDiff({ rawDiffZ: `:000000 100644 ${"0".repeat(40)} ${h40} A\0dot_local/run_onchange_after_99.sh\0`, waiversCount: 0, liveRequirements: [] }).ok, false);
+}
+
+function testKernelZeroWaiverAndWeakens(): void {
+  const target: Target = { head: "a".repeat(40), tree: "b".repeat(40), base: "c".repeat(40), author: "builder" };
+  const contract: Contract = {
+    schema: 1,
+    not_rows: [],
+    rows: [
+      { id: "suite", text_sha256: sha256("s"), source: "test", scope: "standing", proof: { kind: "static" } },
+      { id: "owner-intent", text_sha256: sha256("o"), source: "test", scope: "owner", proof: { kind: "owner", standing_ok: true } },
+    ],
+    waivers: [
+      { row: "suite", head: "d".repeat(40), reason: "off-head", followup: "AGENT-1", owner_ref: "msg-1", author: "michael", utc: "2026-12-18T00:00:00Z" },
+    ],
+  };
+  const ev: Evidence[] = [
+    { row: "suite", kind: "static", producer: "ci", command: "test", head: target.head, tree: target.tree, base: target.base, status: "ok", exit: 0, skipped: 0 },
+    { row: "owner-intent", kind: "owner", producer: "standing-adapter", standing_ref: "dec-1" },
+  ];
+  const standing: StandingSource = { verify: () => "verified" };
+  // Zero-waiver enforcement: even an off-head waiver on an already-passing row refuses when standing_ref is used.
+  const res = evaluate(contract, ev, target, ownerNone(), standing);
+  assert.equal(res.verdict, "unproven");
+  assert.equal(res.rows[1].causes[0], "missing/standing-waiver-forbidden");
+
+  // Without waivers, standing holds
+  const clean = evaluate({ ...contract, waivers: [] }, ev, target, ownerNone(), standing);
+  assert.equal(clean.verdict, "holds");
+
+  // weakensProof prevents amendment enabling standing_ok
+  const humanContract: Contract = {
+    schema: 1,
+    not_rows: [],
+    rows: [{ id: "owner-intent", text_sha256: sha256("o"), source: "test", scope: "owner", proof: { kind: "owner" } }],
+  };
+  const am = amend(
+    humanContract,
+    { op: "edit", row: "owner-intent", author: "agent", proof: { kind: "owner", standing_ok: true } },
+    "agent",
+    ownerNone(),
+  );
+  assert.equal(am.ok, false);
 }
 
 function testStandingReviewsAndSnapshot(): void {
@@ -996,6 +1040,7 @@ function testRefusalContextAndQuestionFormatting(): void {
 testGrantTermsAndCreation();
 testRevocationsHoldsAndSelection();
 testStructuralAndMotivatingCases();
+testKernelZeroWaiverAndWeakens();
 testStandingReviewsAndSnapshot();
 testRefusalContextAndQuestionFormatting();
 console.log("test_standing_pure: all checks passed");

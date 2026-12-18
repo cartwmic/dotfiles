@@ -9,10 +9,21 @@ import { foldItems, parseStore, validateAmendRecord, validateContract, validateD
 import type { Check } from "./validate.ts";
 // R1 (rulings) imports: kept on their own lines so the parallel R2 change rebases cleanly.
 import { createHash, randomBytes } from "node:crypto";
-import { renameSync, unlinkSync } from "node:fs";
+import { linkSync, lstatSync, readdirSync, renameSync, unlinkSync } from "node:fs";
 import { basename, relative } from "node:path";
-import { addRuling, addWaiver } from "./kernel.ts";
-import type { AmendRecord, Ruling, Waiver } from "./kernel.ts";
+import { addRuling, addWaiver, standingNone } from "./kernel.ts";
+import type { AmendRecord, Ruling, StandingSource, Waiver } from "./kernel.ts";
+import { acquireFdLockSync } from "./flock.ts";
+import {
+  canonicalGrantTerms,
+  foldHolds,
+  foldRevocations,
+  formatGrantCardText,
+  revocationEntryDigest,
+  verifyGrantCreation,
+  verifyHistoricalProvenance,
+} from "./standing.ts";
+import type { HoldEntry, RevocationEntry, VerifiedGrant } from "./standing.ts";
 
 // The owner adapter, owner-answers.ts. cli.ts never imports it at the top: it is loaded only when a command is
 // given --owner-answers (attachOwnerAdapter). A failed load is "import-failed" and the command says so.
@@ -38,6 +49,11 @@ type Outcome = {
 // Inputs for one call. The command line fills this from the process. storeCall fills it per call.
 // Nothing in it is read from or written to process state, so a call cannot leak into another.
 type Env = Record<string, string | undefined>;
+type GrantVerifier = (
+  grantsDirPath: string,
+  grantId: string,
+  homeDir?: string,
+) => { ok: true; grant: VerifiedGrant } | { ok: false; reason: string };
 type Ctx = {
   argv: string[];
   env: Env;
@@ -46,6 +62,7 @@ type Ctx = {
   readStdin: () => Uint8Array;
   lock: { bin: string; ms: number } | null;
   ownerAdapter?: OwnerAdapter | "import-failed";
+  grantVerifier?: GrantVerifier | "import-failed";
 };
 
 function flags(rest: string[]): Flags {
@@ -103,7 +120,8 @@ function doEvaluate(ctx: Ctx, f: Flags): Outcome {
   must(validateContract(contract));
   must(validateEvidence(evidence));
   must(validateTarget(target));
-  const result = evaluate(contract as Contract, evidence as Evidence[], target as Target, ownerFrom(ctx, f));
+  const standing = standingFrom(ctx, f);
+  const result = evaluate(contract as Contract, evidence as Evidence[], target as Target, ownerFrom(ctx, f), standing);
   const lines = render(result);
   if (result.verdict === "holds") lines.push("VERDICT holds");
   const unmet: string[] = [];
@@ -253,8 +271,122 @@ function isInsideDir(targetPath: string, dirPath: string): boolean {
 
 function isProtectedStatePath(ctx: Ctx, targetPath: string): boolean {
   if (isInsideDir(targetPath, chainsDir(ctx))) return true;
+  if (isInsideDir(targetPath, grantsDir(ctx))) return true;
   if (sameRealPath(targetPath, itemsPath(ctx)) || sameRealPath(targetPath, markerPath(ctx))) return true;
   return sameRealPath(dirname(resolve(targetPath)), stateDir(ctx)) && basename(resolve(targetPath)).startsWith("obl-items.");
+}
+
+function grantsDir(ctx: Ctx): string {
+  return join(stateDir(ctx), "obl-grants");
+}
+
+function grantsLockFile(ctx: Ctx): string {
+  return join(grantsDir(ctx), "lock");
+}
+
+function standingFrom(ctx: Ctx, f: Flags): StandingSource {
+  const locatorPath = f["--standing-proof"];
+  if (locatorPath === undefined) return standingNone();
+  let loc: unknown;
+  try {
+    loc = JSON.parse(readFileSync(locatorPath, "utf8"));
+  } catch {
+    return { verify: () => "unavailable" };
+  }
+  if (!isPlainObject(loc)) return { verify: () => "unverified" };
+  const standingRef = typeof loc.standingRef === "string" ? loc.standingRef : "";
+  const workflowId = typeof loc.workflowId === "string" ? loc.workflowId : "";
+  const decisionInstance = typeof loc.decisionInstance === "string" ? loc.decisionInstance : "";
+  const decisionKind = loc.decisionKind;
+  const recordCompletedAt = typeof loc.recordCompletedAt === "string" ? loc.recordCompletedAt : "";
+  if (
+    !standingRef ||
+    !workflowId ||
+    !decisionInstance ||
+    decisionInstance.includes("/") ||
+    decisionInstance.includes("\\") ||
+    decisionInstance.includes("..") ||
+    (decisionKind !== "approve-plan" && decisionKind !== "approve-adopt-intent") ||
+    !recordCompletedAt
+  ) {
+    return { verify: () => "unverified" };
+  }
+  const gDir = grantsDir(ctx);
+  let outerLock: ReturnType<typeof acquireFdLockSync>;
+  try {
+    outerLock = acquireFdLockSync(grantsLockFile(ctx), false);
+  } catch {
+    return { verify: () => "unavailable" };
+  }
+  try {
+    const decPath = join(gDir, "decisions", `${decisionInstance}.json`);
+    if (!existsSync(decPath)) return { verify: () => "unverified" };
+    let dec: unknown;
+    try {
+      dec = JSON.parse(readFileSync(decPath, "utf8"));
+    } catch {
+      return { verify: () => "unverified" };
+    }
+    if (
+      !isPlainObject(dec) ||
+      dec.schema !== 1 ||
+      dec.path !== "standing-approved" ||
+      dec.decisionInstance !== decisionInstance ||
+      dec.workflowRunId !== workflowId ||
+      dec.decisionKind !== decisionKind ||
+      typeof dec.grantId !== "string" ||
+      !dec.grantId ||
+      typeof dec.grantDigest !== "string" ||
+      !dec.grantDigest ||
+      typeof dec.authorizedAtUtc !== "string" ||
+      !dec.authorizedAtUtc ||
+      !isExactToken(dec.repo) ||
+      !isExactToken(dec.profile) ||
+      !isExactToken(dec.head) ||
+      !isExactToken(dec.tree) ||
+      !isExactToken(dec.base)
+    ) {
+      return { verify: () => "unverified" };
+    }
+    if (typeof ctx.grantVerifier !== "function") return { verify: () => "unavailable" };
+    const verifiedOnDisk = ctx.grantVerifier(gDir, dec.grantId, ctx.home);
+    if (!verifiedOnDisk.ok) return { verify: () => "unverified" };
+    const grant = verifiedOnDisk.grant;
+    if (
+      grant.grantId !== dec.grantId ||
+      grant.digest !== dec.grantDigest ||
+      !grant.terms.allowedDecisions.includes(decisionKind) ||
+      grant.terms.repo.toLowerCase() !== dec.repo.toLowerCase() ||
+      grant.terms.profile !== dec.profile
+    ) {
+      return { verify: () => "unverified" };
+    }
+    const revText = readOptionalText(join(gDir, "revocations.jsonl"));
+    const holdsText = readOptionalText(join(gDir, "holds.jsonl"));
+    const prov = verifyHistoricalProvenance({
+      grant,
+      authorizedAtUtc: dec.authorizedAtUtc,
+      recordCompletedAtUtc: recordCompletedAt,
+      revocationsText: revText,
+      holdsText,
+      decisionInstance,
+      workflowRunId: workflowId,
+      decisionKind,
+    });
+    if (!prov.ok) return { verify: () => "unverified" };
+    const decHead = dec.head;
+    const decTree = dec.tree;
+    const decBase = dec.base;
+    return {
+      verify: (ref, binding) => {
+        if (ref !== standingRef || ref !== decisionInstance || binding.row !== "owner-intent") return "unverified";
+        if (binding.head !== decHead || binding.tree !== decTree || binding.base !== decBase) return "unverified";
+        return "verified";
+      },
+    };
+  } finally {
+    outerLock.releaseOnce();
+  }
 }
 
 function assertWritableOutputPath(ctx: Ctx, outPath: string, ...inputs: string[]): void {
@@ -435,6 +567,25 @@ function writeTempSynced(dest: string, text: string, failureName: string): strin
   return tmp;
 }
 
+function commitExclusiveFile(tmp: string, dest: string, failureName: string): void {
+  try {
+    linkSync(tmp, dest);
+    const dirFd = openSync(dirname(dest), constants.O_RDONLY);
+    try {
+      fsyncSync(dirFd);
+    } finally {
+      closeSync(dirFd);
+    }
+  } catch {
+    throw new StoreFailure(failureName);
+  }
+  try {
+    unlinkSync(tmp);
+  } catch {
+    // Non-fatal cleanup after atomic link+fsync commit.
+  }
+}
+
 type ChainAppendStep =
   | { ok: false; reason: string; extraMeta?: Record<string, unknown> }
   | {
@@ -496,14 +647,24 @@ function appendToChain(spec: ChainAppendSpec): Outcome {
 
   try {
     mkdirSync(chainsDir(ctx), { recursive: true, mode: 0o700 });
+    mkdirSync(grantsDir(ctx), { recursive: true, mode: 0o700 });
   } catch {
     throw new StoreFailure("chain-ledger-unwritable");
+  }
+  // Strict lock ordering: acquire outer `obl-grants/lock` FIRST before inner `obl-chains/<sha>.jsonl` lock
+  // so first-amendment chain writes serialize cleanly with standing merge dispatch.
+  let outerLock: ReturnType<typeof acquireFdLockSync>;
+  try {
+    outerLock = acquireFdLockSync(grantsLockFile(ctx), true);
+  } catch {
+    throw new StoreFailure("chain-lock");
   }
   const ledgerFile = chainLedgerPath(ctx, source, rootDigest);
   let fd: number;
   try {
     fd = openSync(ledgerFile, constants.O_RDWR | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
   } catch {
+    outerLock.releaseOnce();
     throw new StoreFailure("chain-ledger-unwritable");
   }
   try {
@@ -590,6 +751,7 @@ function appendToChain(spec: ChainAppendSpec): Outcome {
     };
   } finally {
     closeSync(fd);
+    outerLock.releaseOnce();
   }
 }
 
@@ -1437,6 +1599,500 @@ function resolveMode(ctx: Ctx): string | undefined {
   return raw === "enforce" || raw === "report" ? raw : undefined;
 }
 
+const GRANT_HISTORIES = ["revocations.jsonl", "holds.jsonl", "consumed-messages.jsonl"] as const;
+
+function isPreGrantDecisionDir(dirPath: string): boolean {
+  let names: string[];
+  try { names = readdirSync(dirPath); } catch { return false; }
+  if (names.length === 0) return false;
+  for (const name of names) {
+    const p = join(dirPath, name);
+    const st = name.endsWith(".json") ? lstatSync(p, { throwIfNoEntry: false }) : undefined;
+    if (!st || !st.isFile()) return false;
+    let doc: unknown;
+    try { doc = JSON.parse(readFileSync(p, "utf8")); } catch { return false; }
+    if (!isPlainObject(doc) || doc.schema !== 1 || (doc.path !== "human-only" && doc.path !== "blocked")) return false;
+    if (doc.grantId != null || doc.grantDigest != null || doc.authorizedAtUtc != null) return false;
+    const rc = doc.refusalContext;
+    if (rc !== undefined && (!isPlainObject(rc) || rc.termsAvailable !== false || rc.grantId !== null || rc.grantDigest !== null || rc.terms !== null)) return false;
+  }
+  return true;
+}
+
+function ensureGrantsStoreLocked(gDir: string, bootstrap: boolean): void {
+  const dirStat = lstatSync(gDir, { throwIfNoEntry: false });
+  if (dirStat !== undefined && !dirStat.isDirectory()) throw new StoreFailure("grant-store-corrupt");
+  const missing: string[] = [];
+  for (const name of GRANT_HISTORIES) {
+    const st = lstatSync(join(gDir, name), { throwIfNoEntry: false });
+    if (st === undefined) missing.push(name);
+    else if (!st.isFile()) throw new StoreFailure("grant-store-corrupt");
+  }
+  if (missing.length === 0) {
+    if (bootstrap) {
+      for (const sub of ["captures", "grants", "decisions"]) {
+        const subPath = join(gDir, sub);
+        const st = lstatSync(subPath, { throwIfNoEntry: false });
+        if (st !== undefined && !st.isDirectory()) throw new StoreFailure("grant-store-corrupt");
+        if (st === undefined) mkdirSync(subPath, { recursive: true, mode: 0o700 });
+      }
+    }
+    return;
+  }
+  if (missing.length < GRANT_HISTORIES.length) {
+    const r = missing[0] === "revocations.jsonl" ? "revocation-history-missing" : missing[0] === "holds.jsonl" ? "holds-history-missing" : "consumed-messages-missing";
+    throw new StoreFailure(missing.length === 1 ? r : "grant-history-missing");
+  }
+  if (dirStat !== undefined) {
+    for (const ent of readdirSync(gDir, { withFileTypes: true })) {
+      if (ent.name === "lock") { if (!ent.isFile()) throw new StoreFailure("grant-store-corrupt"); }
+      else if (!(ent.name === "decisions" && ent.isDirectory() && isPreGrantDecisionDir(join(gDir, "decisions")))) {
+        throw new StoreFailure("grant-history-missing");
+      }
+    }
+  }
+  if (!bootstrap) return;
+  mkdirSync(gDir, { recursive: true, mode: 0o700 });
+  for (const sub of ["captures", "grants", "decisions"]) mkdirSync(join(gDir, sub), { recursive: true, mode: 0o700 });
+  writeFileSync(join(gDir, "initialized"), "1\n", { flag: "wx", mode: 0o600 });
+  for (const name of GRANT_HISTORIES) writeFileSync(join(gDir, name), "", { flag: "wx", mode: 0o600 });
+}
+
+function initGrantsFilesLocked(gDir: string): void {
+  ensureGrantsStoreLocked(gDir, true);
+}
+
+function checkAllowedFlags(f: Flags, allowed: string[]): void {
+  for (const key of Object.keys(f)) {
+    if (!allowed.includes(key)) throw new BadInput("bad-args");
+  }
+}
+
+function readConsumedMessageIds(gDir: string): Set<string> {
+  const p = join(gDir, "consumed-messages.jsonl");
+  let text: string;
+  try {
+    text = readFileSync(p, "utf8");
+  } catch {
+    throw new StoreFailure("consumed-messages-missing");
+  }
+  if (text === "") return new Set();
+  if (!text.endsWith("\n")) throw new StoreFailure("consumed-messages-corrupt");
+  const ids = new Set<string>();
+  for (const line of text.slice(0, -1).split("\n")) {
+    if (line === "") throw new StoreFailure("consumed-messages-corrupt");
+    try {
+      const row = JSON.parse(line) as { messageId?: unknown; grantId?: unknown };
+      if (typeof row.messageId !== "string" || !row.messageId || typeof row.grantId !== "string" || !row.grantId) {
+        throw new StoreFailure("consumed-messages-corrupt");
+      }
+      ids.add(row.messageId);
+    } catch (e) {
+      if (e instanceof StoreFailure) throw e;
+      throw new StoreFailure("consumed-messages-corrupt");
+    }
+  }
+  return ids;
+}
+
+function trustedGrantPaths(ctx: Ctx): { t3: string; ownerAnswersBin: string; store: string } {
+  return {
+    t3: join(ctx.home, ".local", "bin", "t3"),
+    ownerAnswersBin: join(ctx.home, ".local", "bin", "owner-answers"),
+    store: join(ctx.home, ".t3", "userdata", "statev2.sqlite"),
+  };
+}
+
+function hasDuplicateGrantIdentity(
+  gDir: string,
+  grantId: string,
+  ref: string,
+  runId: string,
+  waitId: string,
+): boolean {
+  const grantsSubdir = join(gDir, "grants");
+  if (!existsSync(grantsSubdir)) return false;
+  for (const name of readdirSync(grantsSubdir)) {
+    if (!name.endsWith(".json")) continue;
+    const otherId = name.slice(0, -".json".length);
+    if (otherId === grantId) continue;
+    try {
+      const g = JSON.parse(readFileSync(join(grantsSubdir, name), "utf8")) as Partial<VerifiedGrant>;
+      if (g.ref === ref || g.runId === runId || g.waitId === waitId || g.grantId === grantId) {
+        return true;
+      }
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+function readOptionalText(path: string): string | null {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function appendJsonlLocked(path: string, entry: unknown): void {
+  const fd = openSync(path, constants.O_APPEND | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+  try {
+    writeFileSync(fd, JSON.stringify(entry) + "\n");
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function parseGrantIdFlags(args: string[], extra: string[] = []): { grantId: string; f: Flags } {
+  const f = args.length === 1 && !args[0].startsWith("--") ? { "--id": args[0] } : flags(args);
+  checkAllowedFlags(f, ["--id", ...extra]);
+  const grantId = need(f, "id");
+  if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(grantId)) throw new BadInput("field=id reason=bad-grant-id");
+  return { grantId, f };
+}
+
+function needNonBlank(f: Flags, name: string): string {
+  const v = need(f, name);
+  if (v.trim() === "") throw new BadInput(`field=${name} reason=empty`);
+  return v;
+}
+
+function captureGrantLocked(ctx: Ctx, gDir: string, grantId: string, ref: string): string {
+  initGrantsFilesLocked(gDir);
+  const capPath = join(gDir, "captures", `${grantId}.json`);
+  if (existsSync(capPath)) throw new StoreFailure("grant-capture-already-exists");
+  const { ownerAnswersBin, store } = trustedGrantPaths(ctx);
+  const cap = spawnSync(ownerAnswersBin, ["--capture-grant", "--ref", ref, "--key", `grant-${grantId}`, "--store", store, "--out", capPath], {
+    encoding: "utf8",
+    env: ctx.env,
+    cwd: ctx.cwd,
+    timeout: 30_000,
+  });
+  if (cap.status !== 0) throw new StoreFailure("grant-capture-failed");
+  return capPath;
+}
+
+function doGrant(ctx: Ctx, rest: string[]): Outcome {
+  const sub = rest[0] ?? "";
+  const gDir = grantsDir(ctx);
+  if (sub === "revoke") {
+    const { grantId, f } = parseGrantIdFlags(rest.slice(1), ["--digest"]);
+    const explicitDigest = f["--digest"] !== undefined ? parseDigestFlag(f, "digest") : "";
+    const outer = acquireFdLockSync(grantsLockFile(ctx), true);
+    try {
+      initGrantsFilesLocked(gDir);
+      const revPath = join(gDir, "revocations.jsonl");
+      const folded = foldRevocations(readFileSync(revPath, "utf8"));
+      if (!folded.ok) throw new StoreFailure(folded.reason);
+      const existing = folded.byGrantId.get(grantId);
+      if (existing) {
+        return {
+          code: 0,
+          lines: [JSON.stringify({ ok: true, grantId, state: "revoked", alreadyRevoked: true, seq: existing.seq, utc: existing.utc, entryDigest: existing.entryDigest })],
+          verdict: "revoked",
+          contractSha: existing.digest,
+          unmet: [],
+          meta: { grant_id: grantId, already_revoked: true },
+        };
+      }
+      let digest = explicitDigest;
+      if (!digest) {
+        try {
+          const g = JSON.parse(readFileSync(join(gDir, "grants", `${grantId}.json`), "utf8")) as unknown;
+          if (isPlainObject(g) && typeof g.digest === "string" && DIGEST_HEX.test(g.digest)) digest = g.digest;
+        } catch {
+          // Best-effort lookup: missing/truncated/corrupt grant JSON falls back to zero digest.
+        }
+        if (!digest) digest = "0".repeat(64);
+      }
+      const prevDigest = folded.entries.length === 0 ? "0".repeat(64) : folded.entries[folded.entries.length - 1].entryDigest;
+      const baseEntry = {
+        schema: 1 as const,
+        seq: folded.entries.length + 1,
+        utc: new Date().toISOString(),
+        grantId,
+        digest,
+        prevDigest,
+        actor: "michael",
+      };
+      const entry: RevocationEntry = { ...baseEntry, entryDigest: revocationEntryDigest(baseEntry) };
+      appendJsonlLocked(revPath, entry);
+      return {
+        code: 0,
+        lines: [JSON.stringify({ ok: true, grantId, state: "revoked", alreadyRevoked: false, seq: entry.seq, utc: entry.utc, entryDigest: entry.entryDigest })],
+        verdict: "revoked",
+        contractSha: digest,
+        unmet: [],
+        meta: { grant_id: grantId, seq: entry.seq },
+      };
+    } finally {
+      outer.releaseOnce();
+    }
+  }
+
+  if (sub === "show") {
+    const { grantId } = parseGrantIdFlags(rest.slice(1));
+    if (typeof ctx.grantVerifier !== "function") throw new StoreFailure("grant-verifier-load");
+    const outer = acquireFdLockSync(grantsLockFile(ctx), false);
+    try {
+      const grantPath = join(gDir, "grants", `${grantId}.json`);
+      if (!existsSync(grantPath)) return { code: 1, lines: [`REFUSED grant-missing id=${grantId}`], verdict: "refused", contractSha: "", unmet: [] };
+      const verified = ctx.grantVerifier(gDir, grantId, ctx.home);
+      if (!verified.ok) return { code: 1, lines: [`REFUSED ${verified.reason}`], verdict: "refused", contractSha: "", unmet: [] };
+      const rev = foldRevocations(readOptionalText(join(gDir, "revocations.jsonl")));
+      if (!rev.ok) throw new StoreFailure(rev.reason);
+      const holds = foldHolds(readOptionalText(join(gDir, "holds.jsonl")));
+      if (!holds.ok) throw new StoreFailure(holds.reason);
+      const revEntry = rev.byGrantId.get(grantId) ?? null;
+      return {
+        code: 0,
+        lines: [JSON.stringify({ grant: verified.grant, revoked: revEntry !== null, revocation: revEntry })],
+        verdict: "shown",
+        contractSha: verified.grant.digest,
+        unmet: [],
+      };
+    } finally {
+      outer.releaseOnce();
+    }
+  }
+
+  const f = flags(rest.slice(1));
+  if (sub === "hold") {
+    checkAllowedFlags(f, ["--kind", "--instance", "--run", "--decision", "--repo", "--target", "--owner-ref"]);
+    const kind = need(f, "kind");
+    if (kind !== "hold" && kind !== "stop") throw new BadInput("field=kind reason=must-be-hold-or-stop");
+    const entry: HoldEntry = {
+      schema: 1,
+      utc: new Date().toISOString(),
+      decisionInstance: needNonBlank(f, "instance"),
+      workflowRunId: needNonBlank(f, "run"),
+      decisionKind: needNonBlank(f, "decision"),
+      repo: needNonBlank(f, "repo"),
+      targetDigest: needNonBlank(f, "target"),
+      kind,
+      ownerRef: needNonBlank(f, "owner-ref"),
+    };
+    const outer = acquireFdLockSync(grantsLockFile(ctx), true);
+    try {
+      initGrantsFilesLocked(gDir);
+      const holdsPath = join(gDir, "holds.jsonl");
+      const currentHolds = foldHolds(readFileSync(holdsPath, "utf8"));
+      if (!currentHolds.ok) throw new StoreFailure(currentHolds.reason);
+      appendJsonlLocked(holdsPath, entry);
+      return { code: 0, lines: ["GRANT hold recorded"], verdict: "held", contractSha: "", unmet: [] };
+    } finally {
+      outer.releaseOnce();
+    }
+  }
+
+  if (sub === "open") {
+    checkAllowedFlags(f, ["--terms"]);
+    const termsRaw = load(need(f, "terms"));
+    const ct = canonicalGrantTerms(termsRaw);
+    if (!ct.ok) throw new BadInput(`field=terms reason=${ct.reason}`);
+    const { t3, ownerAnswersBin, store } = trustedGrantPaths(ctx);
+    const key = `grant-${ct.terms.grantId}`;
+    {
+      const preLock = acquireFdLockSync(grantsLockFile(ctx), false);
+      try {
+        ensureGrantsStoreLocked(gDir, false);
+        if (existsSync(join(gDir, "grants", `${ct.terms.grantId}.json`))) {
+          return { code: 1, lines: ["REFUSED grant-already-finalized"], verdict: "refused", contractSha: ct.digest, unmet: [] };
+        }
+        if (existsSync(join(gDir, "captures", `${ct.terms.grantId}.json`))) {
+          return { code: 1, lines: ["REFUSED grant-capture-already-exists"], verdict: "refused", contractSha: ct.digest, unmet: [] };
+        }
+      } finally {
+        preLock.releaseOnce();
+      }
+    }
+    const cardText = formatGrantCardText(ct.terms, ct.digest);
+    const payload = JSON.stringify({
+      key,
+      decision: cardText,
+      recommendation: `Verify scope, exclusions, UTC expiry (${ct.terms.expiresAtUtc}), and digest ${ct.digest} before signing.`,
+      choices: ["sign-grant"],
+    });
+    const started = spawnSync(t3, ["workflow", "start", "decision", "--key", key, "--json", "--input", payload], {
+      encoding: "utf8",
+      env: ctx.env,
+      cwd: ctx.cwd,
+      timeout: 30_000,
+    });
+    if (started.status !== 0) throw new StoreFailure("grant-open-t3-failed");
+    let runId = "";
+    try {
+      const parsed = JSON.parse(started.stdout) as { run?: unknown };
+      const runObj = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>).run
+        : null;
+      if (!runObj || typeof runObj !== "object" || Array.isArray(runObj)) {
+        throw new StoreFailure("grant-open-no-run-id");
+      }
+      const r = runObj as Record<string, unknown>;
+      const rawRunId = typeof r.runId === "string" ? r.runId : typeof r.id === "string" ? r.id : "";
+      if (!rawRunId || !/^[A-Za-z0-9._-]+$/.test(rawRunId)) {
+        throw new StoreFailure("grant-open-no-run-id");
+      }
+      if (r.workflow !== "decision") {
+        throw new StoreFailure("grant-open-wrong-workflow");
+      }
+      const status = typeof r.status === "string" ? r.status : "";
+      if (status !== "running" && status !== "waiting" && status !== "pending") {
+        throw new StoreFailure(`grant-open-non-open-status:${status || "missing"}`);
+      }
+      if (r.endedAt !== undefined && r.endedAt !== null) {
+        throw new StoreFailure("grant-open-already-ended");
+      }
+      if (r.idempotencyKey !== undefined && r.idempotencyKey !== null && r.idempotencyKey !== key) {
+        throw new StoreFailure("grant-open-idempotency-key-mismatch");
+      }
+      runId = rawRunId;
+    } catch (err) {
+      if (err instanceof StoreFailure) throw err;
+      throw new StoreFailure("grant-open-bad-t3-json");
+    }
+    const ref = `t3:${runId}:decision`;
+    // Bounded wait for workflow_waits row without holding obl-grants/lock.
+    const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+    const waitDeadline = Date.now() + 5_000;
+    while (true) {
+      const chk = spawnSync(
+        ownerAnswersBin,
+        ["--check-grant-open", "--ref", ref, "--key", key, "--store", store],
+        { encoding: "utf8", env: ctx.env, cwd: ctx.cwd, timeout: 10_000 },
+      );
+      if (chk.status === 0) break;
+      if (chk.status !== 2) throw new StoreFailure("grant-open-store-rejected");
+      if (Date.now() >= waitDeadline) throw new StoreFailure("grant-open-wait-timeout");
+      Atomics.wait(sleepBuf, 0, 0, 50);
+    }
+    const outer = acquireFdLockSync(grantsLockFile(ctx), true);
+    try {
+      const capPath = captureGrantLocked(ctx, gDir, ct.terms.grantId, ref);
+      return {
+        code: 0,
+        lines: [JSON.stringify({ ok: true, grantId: ct.terms.grantId, digest: ct.digest, ref, runId, capturePath: capPath })],
+        verdict: "opened",
+        contractSha: ct.digest,
+        unmet: [],
+        meta: { grant_id: ct.terms.grantId, ref },
+      };
+    } finally {
+      outer.releaseOnce();
+    }
+  }
+
+  if (sub === "capture") {
+    checkAllowedFlags(f, ["--id", "--ref"]);
+    const grantId = need(f, "id");
+    if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(grantId)) throw new BadInput("field=id reason=bad-grant-id");
+    const ref = need(f, "ref");
+    if (!/^t3:[A-Za-z0-9._-]+:decision$/.test(ref)) throw new BadInput("field=ref reason=bad-grant-ref");
+    const outer = acquireFdLockSync(grantsLockFile(ctx), true);
+    try {
+      const capPath = captureGrantLocked(ctx, gDir, grantId, ref);
+      return { code: 0, lines: [JSON.stringify({ ok: true, grantId, ref, capturePath: capPath })], verdict: "captured", contractSha: "", unmet: [] };
+    } finally {
+      outer.releaseOnce();
+    }
+  }
+
+  if (sub === "finalize") {
+    checkAllowedFlags(f, ["--id", "--ref", "--terms"]);
+    const grantId = need(f, "id");
+    if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(grantId)) throw new BadInput("field=id reason=bad-grant-id");
+    const ref = need(f, "ref");
+    if (!/^t3:[A-Za-z0-9._-]+:decision$/.test(ref)) throw new BadInput("field=ref reason=bad-grant-ref");
+    const termsRaw = load(need(f, "terms"));
+    const ctTerms = canonicalGrantTerms(termsRaw);
+    if (!ctTerms.ok) throw new BadInput(`field=terms reason=${ctTerms.reason}`);
+    if (ctTerms.terms.grantId !== grantId) {
+      return { code: 1, lines: ["REFUSED grant-id-terms-mismatch"], verdict: "refused", contractSha: ctTerms.digest, unmet: [] };
+    }
+    const { ownerAnswersBin, store } = trustedGrantPaths(ctx);
+    const key = `grant-${grantId}`;
+    const outer = acquireFdLockSync(grantsLockFile(ctx), true);
+    try {
+      initGrantsFilesLocked(gDir);
+      const grantPath = join(gDir, "grants", `${grantId}.json`);
+      if (existsSync(grantPath)) {
+        return { code: 1, lines: ["REFUSED grant-already-finalized"], verdict: "refused", contractSha: ctTerms.digest, unmet: [] };
+      }
+      const capPath = join(gDir, "captures", `${grantId}.json`);
+      if (!existsSync(capPath)) return { code: 1, lines: ["REFUSED missing-capture"], verdict: "refused", contractSha: "", unmet: [] };
+      const tmpEv = join(gDir, `finalize-${grantId}-${process.pid}.tmp.json`);
+      const fin = spawnSync(
+        ownerAnswersBin,
+        ["--grant-finalize", "--ref", ref, "--capture", capPath, "--store", store, "--key", key, "--out", tmpEv],
+        {
+          encoding: "utf8",
+          env: ctx.env,
+          cwd: ctx.cwd,
+          timeout: 30_000,
+        },
+      );
+      if (fin.status !== 0) {
+        try { unlinkSync(tmpEv); } catch { /* ignore */ }
+        return { code: 1, lines: ["REFUSED grant-finalize-store-failed"], verdict: "refused", contractSha: "", unmet: [] };
+      }
+      let evDoc: unknown;
+      try {
+        evDoc = JSON.parse(readFileSync(tmpEv, "utf8"));
+      } finally {
+        try { unlinkSync(tmpEv); } catch { /* ignore */ }
+      }
+      const consumed = readConsumedMessageIds(gDir);
+      const verified = verifyGrantCreation(termsRaw, evDoc, consumed);
+      if (!verified.ok) {
+        return { code: 1, lines: [`REFUSED ${verified.reason}`], verdict: "refused", contractSha: "", unmet: [] };
+      }
+      if (hasDuplicateGrantIdentity(gDir, grantId, verified.grant.ref, verified.grant.runId, verified.grant.waitId)) {
+        return { code: 1, lines: ["REFUSED duplicate-grant-provenance-identity"], verdict: "refused", contractSha: verified.grant.digest, unmet: [] };
+      }
+      const revCheck = foldRevocations(readFileSync(join(gDir, "revocations.jsonl"), "utf8"));
+      if (!revCheck.ok) throw new StoreFailure(revCheck.reason);
+      if (revCheck.byGrantId.has(grantId)) {
+        return { code: 1, lines: ["REFUSED grant-already-revoked"], verdict: "refused", contractSha: verified.grant.digest, unmet: [] };
+      }
+      const holdsCheck = foldHolds(readFileSync(join(gDir, "holds.jsonl"), "utf8"));
+      if (!holdsCheck.ok) throw new StoreFailure(holdsCheck.reason);
+      const tmpGrant = writeTempSynced(grantPath, JSON.stringify(verified.grant, null, 2) + "\n", "grant-write-failed");
+      try {
+        // Crash-safe ordering: durably consume message ID BEFORE publishing grant file.
+        if (verified.grant.consumedMessageId) {
+          appendJsonlLocked(join(gDir, "consumed-messages.jsonl"), {
+            messageId: verified.grant.consumedMessageId,
+            grantId,
+            ref: verified.grant.ref,
+            utc: new Date().toISOString(),
+          });
+        }
+        commitExclusiveFile(tmpGrant, grantPath, "grant-write-failed");
+      } finally {
+        if (existsSync(tmpGrant)) {
+          try { unlinkSync(tmpGrant); } catch { /* ignore */ }
+        }
+      }
+      return {
+        code: 0,
+        lines: [JSON.stringify({ ok: true, grantId, digest: verified.grant.digest, signingMethod: verified.grant.signingMethod })],
+        verdict: "finalized",
+        contractSha: verified.grant.digest,
+        unmet: [],
+        meta: { grant_id: grantId, signing_method: verified.grant.signingMethod },
+      };
+    } finally {
+      outer.releaseOnce();
+    }
+  }
+
+  throw new BadInput("unknown-grant-cmd");
+}
+
 function run(ctx: Ctx, cmd: string, rest: string[]): Outcome {
   if (cmd === "open") {
     if (rest.length !== 1 || rest[0] !== "--json") throw new BadInput("bad-args");
@@ -1447,6 +2103,7 @@ function run(ctx: Ctx, cmd: string, rest: string[]): Outcome {
     if (rest.length !== 1 || rest[0] !== "init") throw new BadInput("bad-args");
     return storeInit(ctx);
   }
+  if (cmd === "grant") return doGrant(ctx, rest);
   if (cmd === "ruling") return doRuling(ctx, rest);
   const f = flags(rest);
   if (cmd === "render-context") return doRenderContext(f);
@@ -1473,6 +2130,7 @@ function writeLog(ctx: Ctx, record: Record<string, unknown>): boolean {
     // A log override must never turn a read or refusal into a store append.
     if (ctx.env.OBL_LOG) {
       if (isInsideDir(path, chainsDir(ctx))) return false;
+      if (isInsideDir(path, grantsDir(ctx))) return false;
       for (const protectedPath of [itemsPath(ctx), markerPath(ctx)]) {
         if (resolve(path) === resolve(protectedPath)) return false;
         const dest = statSync(path, { throwIfNoEntry: false });
@@ -1595,6 +2253,15 @@ export function storeCall(i: StoreCall): StoreResult {
 async function attachOwnerAdapter(ctx: Ctx): Promise<void> {
   if (resolveMode(ctx) === undefined) return;
   const cmd = ctx.argv[0] ?? "";
+  if (cmd === "grant") {
+    try {
+      const mod = await import("./owner-answers.ts");
+      ctx.grantVerifier = mod.verifyGrantOnDiskWithStore;
+    } catch {
+      ctx.grantVerifier = "import-failed";
+    }
+    return;
+  }
   let rest: string[];
   if (cmd === "evaluate" || cmd === "amend" || cmd === "chain" || cmd === "waive") {
     rest = ctx.argv.slice(1);
@@ -1610,12 +2277,16 @@ async function attachOwnerAdapter(ctx: Ctx): Promise<void> {
     return; // bad args: execute reports them
   }
   if (cmd === "ruling" && f["--chain"] === undefined) return;
-  if (f["--owner-answers"] === undefined) return;
+  const needsOwner = f["--owner-answers"] !== undefined;
+  const needsStanding = cmd === "evaluate" && f["--standing-proof"] !== undefined;
+  if (!needsOwner && !needsStanding) return;
   try {
     const mod = await import("./owner-answers.ts");
-    ctx.ownerAdapter = mod.loadOwnerAnswers;
+    if (needsOwner) ctx.ownerAdapter = mod.loadOwnerAnswers;
+    if (needsStanding) ctx.grantVerifier = mod.verifyGrantOnDiskWithStore;
   } catch {
-    ctx.ownerAdapter = "import-failed";
+    if (needsOwner) ctx.ownerAdapter = "import-failed";
+    if (needsStanding) ctx.grantVerifier = "import-failed";
   }
 }
 
