@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -274,10 +275,37 @@ class SharedSourceTest(unittest.TestCase):
         text = (source_tree.REPO / "scripts/ci-linux.sh").read_text()
         self.assertLess(text.index("DOTFILES_TEST_SOURCE_DIR=$(mktemp -d"), text.index("python3 scripts/ci-par.py"))
         self.assertIn("export DOTFILES_TEST_SOURCE_DIR", text)
-        traps = [line for line in text.splitlines() if line.startswith(("trap ", "  trap "))]
-        self.assertGreaterEqual(len(traps), 1)
-        for line in traps:   # the second trap replaces the first, so each must name the folder
-            self.assertIn('"$DOTFILES_TEST_SOURCE_DIR"', line)
+        # Run the real setup up to the first shard. Give sh the script path as $0 for its cd.
+        setup = text[:text.index('if [ -n "$ci_shard" ]; then')]
+        probe = 'test -d "$DOTFILES_TEST_SOURCE_DIR"\nprintf "%s\\n" "$DOTFILES_TEST_SOURCE_DIR"\n'
+
+        def reset_signals():
+            # A shell cannot trap signals it inherited as ignored from a background runner.
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                signal.signal(sig, signal.SIG_DFL)
+
+        for finish, expected in (("exit 0", 0), ("exit 42", 42), ("kill -TERM $$", -signal.SIGTERM),
+                                 ("kill -INT $$", -signal.SIGINT), ("kill -HUP $$", -signal.SIGHUP),
+                                 ("trap - EXIT; exit 0", 0)):
+            with self.subTest(finish=finish), tempfile.TemporaryDirectory() as tmp:
+                caller = Path(tmp) / "caller"
+                caller.mkdir()
+                sentinel = caller / "keep"
+                sentinel.write_text("caller")
+                env = dict(PATH=os.environ["PATH"], HOME=tmp, TMPDIR=tmp, XDG_RUNTIME_DIR=tmp,
+                           DOTFILES_TEST_SOURCE_DIR=str(caller))
+                result = subprocess.run(["sh", "-c", setup + probe + finish, "scripts/ci-linux.sh"],
+                                        cwd=source_tree.REPO, env=env, preexec_fn=reset_signals,
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                owned = Path(result.stdout.splitlines()[-1])
+                self.assertEqual(owned.parent, Path(tmp))
+                self.assertNotEqual(owned, caller)
+                self.assertEqual(sentinel.read_text(), "caller")
+                if finish == "trap - EXIT; exit 0":  # Negative control: without cleanup the directory survives.
+                    self.assertTrue(owned.is_dir())
+                else:
+                    self.assertFalse(owned.exists())
 
 
 def slice_of_its_own(out):
