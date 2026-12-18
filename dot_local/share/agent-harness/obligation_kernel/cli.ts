@@ -120,7 +120,7 @@ function doEvaluate(ctx: Ctx, f: Flags): Outcome {
   must(validateContract(contract));
   must(validateEvidence(evidence));
   must(validateTarget(target));
-  const standing = standingFrom(ctx, f, target as Target);
+  const standing = standingFrom(ctx, f);
   const result = evaluate(contract as Contract, evidence as Evidence[], target as Target, ownerFrom(ctx, f), standing);
   const lines = render(result);
   if (result.verdict === "holds") lines.push("VERDICT holds");
@@ -284,7 +284,7 @@ function grantsLockFile(ctx: Ctx): string {
   return join(grantsDir(ctx), "lock");
 }
 
-function standingFrom(ctx: Ctx, f: Flags, t: Target): StandingSource {
+function standingFrom(ctx: Ctx, f: Flags): StandingSource {
   const locatorPath = f["--standing-proof"];
   if (locatorPath === undefined) return standingNone();
   let loc: unknown;
@@ -321,20 +321,30 @@ function standingFrom(ctx: Ctx, f: Flags, t: Target): StandingSource {
   try {
     const decPath = join(gDir, "decisions", `${decisionInstance}.json`);
     if (!existsSync(decPath)) return { verify: () => "unverified" };
-    let dec: Record<string, unknown>;
+    let dec: unknown;
     try {
-      dec = JSON.parse(readFileSync(decPath, "utf8")) as Record<string, unknown>;
+      dec = JSON.parse(readFileSync(decPath, "utf8"));
     } catch {
       return { verify: () => "unverified" };
     }
     if (
+      !isPlainObject(dec) ||
+      dec.schema !== 1 ||
       dec.path !== "standing-approved" ||
       dec.decisionInstance !== decisionInstance ||
       dec.workflowRunId !== workflowId ||
       dec.decisionKind !== decisionKind ||
       typeof dec.grantId !== "string" ||
+      !dec.grantId ||
       typeof dec.grantDigest !== "string" ||
-      typeof dec.authorizedAtUtc !== "string"
+      !dec.grantDigest ||
+      typeof dec.authorizedAtUtc !== "string" ||
+      !dec.authorizedAtUtc ||
+      !isExactToken(dec.repo) ||
+      !isExactToken(dec.profile) ||
+      !isExactToken(dec.head) ||
+      !isExactToken(dec.tree) ||
+      !isExactToken(dec.base)
     ) {
       return { verify: () => "unverified" };
     }
@@ -342,21 +352,17 @@ function standingFrom(ctx: Ctx, f: Flags, t: Target): StandingSource {
     const verifiedOnDisk = ctx.grantVerifier(gDir, dec.grantId, ctx.home);
     if (!verifiedOnDisk.ok) return { verify: () => "unverified" };
     const grant = verifiedOnDisk.grant;
-    if (grant.grantId !== dec.grantId || grant.digest !== dec.grantDigest) {
+    if (
+      grant.grantId !== dec.grantId ||
+      grant.digest !== dec.grantDigest ||
+      !grant.terms.allowedDecisions.includes(decisionKind) ||
+      grant.terms.repo.toLowerCase() !== dec.repo.toLowerCase() ||
+      grant.terms.profile !== dec.profile
+    ) {
       return { verify: () => "unverified" };
     }
-    let revText: string | null = null;
-    try {
-      revText = readFileSync(join(gDir, "revocations.jsonl"), "utf8");
-    } catch {
-      revText = null;
-    }
-    let holdsText: string | null = null;
-    try {
-      holdsText = readFileSync(join(gDir, "holds.jsonl"), "utf8");
-    } catch {
-      holdsText = null;
-    }
+    const revText = readOptionalText(join(gDir, "revocations.jsonl"));
+    const holdsText = readOptionalText(join(gDir, "holds.jsonl"));
     const prov = verifyHistoricalProvenance({
       grant,
       authorizedAtUtc: dec.authorizedAtUtc,
@@ -368,10 +374,13 @@ function standingFrom(ctx: Ctx, f: Flags, t: Target): StandingSource {
       decisionKind,
     });
     if (!prov.ok) return { verify: () => "unverified" };
+    const decHead = dec.head;
+    const decTree = dec.tree;
+    const decBase = dec.base;
     return {
       verify: (ref, binding) => {
         if (ref !== standingRef || ref !== decisionInstance || binding.row !== "owner-intent") return "unverified";
-        if (binding.head !== t.head || binding.tree !== t.tree || binding.base !== t.base) return "unverified";
+        if (binding.head !== decHead || binding.tree !== decTree || binding.base !== decBase) return "unverified";
         return "verified";
       },
     };
@@ -1719,28 +1728,64 @@ function hasDuplicateGrantIdentity(
   return false;
 }
 
+function readOptionalText(path: string): string | null {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function appendJsonlLocked(path: string, entry: unknown): void {
+  const fd = openSync(path, constants.O_APPEND | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+  try {
+    writeFileSync(fd, JSON.stringify(entry) + "\n");
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function parseGrantIdFlags(args: string[], extra: string[] = []): { grantId: string; f: Flags } {
+  const f = args.length === 1 && !args[0].startsWith("--") ? { "--id": args[0] } : flags(args);
+  checkAllowedFlags(f, ["--id", ...extra]);
+  const grantId = need(f, "id");
+  if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(grantId)) throw new BadInput("field=id reason=bad-grant-id");
+  return { grantId, f };
+}
+
+function needNonBlank(f: Flags, name: string): string {
+  const v = need(f, name);
+  if (v.trim() === "") throw new BadInput(`field=${name} reason=empty`);
+  return v;
+}
+
+function captureGrantLocked(ctx: Ctx, gDir: string, grantId: string, ref: string): string {
+  initGrantsFilesLocked(gDir);
+  const capPath = join(gDir, "captures", `${grantId}.json`);
+  if (existsSync(capPath)) throw new StoreFailure("grant-capture-already-exists");
+  const { ownerAnswersBin, store } = trustedGrantPaths(ctx);
+  const cap = spawnSync(ownerAnswersBin, ["--capture-grant", "--ref", ref, "--key", `grant-${grantId}`, "--store", store, "--out", capPath], {
+    encoding: "utf8",
+    env: ctx.env,
+    cwd: ctx.cwd,
+    timeout: 30_000,
+  });
+  if (cap.status !== 0) throw new StoreFailure("grant-capture-failed");
+  return capPath;
+}
+
 function doGrant(ctx: Ctx, rest: string[]): Outcome {
   const sub = rest[0] ?? "";
   const gDir = grantsDir(ctx);
   if (sub === "revoke") {
-    let grantId = "";
-    let explicitDigest = "";
-    const args = rest.slice(1);
-    if (args.length === 1 && !args[0].startsWith("--")) {
-      grantId = args[0];
-    } else {
-      const f = flags(args);
-      checkAllowedFlags(f, ["--id", "--digest"]);
-      grantId = need(f, "id");
-      if (f["--digest"] !== undefined) explicitDigest = f["--digest"];
-    }
-    if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(grantId)) throw new BadInput("field=id reason=bad-grant-id");
+    const { grantId, f } = parseGrantIdFlags(rest.slice(1), ["--digest"]);
+    const explicitDigest = f["--digest"] !== undefined ? parseDigestFlag(f, "digest") : "";
     const outer = acquireFdLockSync(grantsLockFile(ctx), true);
     try {
       initGrantsFilesLocked(gDir);
       const revPath = join(gDir, "revocations.jsonl");
-      const revText = readFileSync(revPath, "utf8");
-      const folded = foldRevocations(revText);
+      const folded = foldRevocations(readFileSync(revPath, "utf8"));
       if (!folded.ok) throw new StoreFailure(folded.reason);
       const existing = folded.byGrantId.get(grantId);
       if (existing) {
@@ -1754,12 +1799,15 @@ function doGrant(ctx: Ctx, rest: string[]): Outcome {
         };
       }
       let digest = explicitDigest;
-      const grantPath = join(gDir, "grants", `${grantId}.json`);
-      if (!digest && existsSync(grantPath)) {
-        const g = JSON.parse(readFileSync(grantPath, "utf8")) as VerifiedGrant;
-        digest = g.digest;
+      if (!digest) {
+        try {
+          const g = JSON.parse(readFileSync(join(gDir, "grants", `${grantId}.json`), "utf8")) as unknown;
+          if (isPlainObject(g) && typeof g.digest === "string" && DIGEST_HEX.test(g.digest)) digest = g.digest;
+        } catch {
+          // Best-effort lookup: missing/truncated/corrupt grant JSON falls back to zero digest.
+        }
+        if (!digest) digest = "0".repeat(64);
       }
-      if (!DIGEST_HEX.test(digest)) digest = "0".repeat(64);
       const prevDigest = folded.entries.length === 0 ? "0".repeat(64) : folded.entries[folded.entries.length - 1].entryDigest;
       const baseEntry = {
         schema: 1 as const,
@@ -1771,13 +1819,7 @@ function doGrant(ctx: Ctx, rest: string[]): Outcome {
         actor: "michael",
       };
       const entry: RevocationEntry = { ...baseEntry, entryDigest: revocationEntryDigest(baseEntry) };
-      const fd = openSync(revPath, constants.O_APPEND | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
-      try {
-        writeFileSync(fd, JSON.stringify(entry) + "\n");
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
+      appendJsonlLocked(revPath, entry);
       return {
         code: 0,
         lines: [JSON.stringify({ ok: true, grantId, state: "revoked", alreadyRevoked: false, seq: entry.seq, utc: entry.utc, entryDigest: entry.entryDigest })],
@@ -1792,16 +1834,7 @@ function doGrant(ctx: Ctx, rest: string[]): Outcome {
   }
 
   if (sub === "show") {
-    const args = rest.slice(1);
-    let grantId: string;
-    if (args.length === 1 && !args[0].startsWith("--")) {
-      grantId = args[0];
-    } else {
-      const sf = flags(args);
-      checkAllowedFlags(sf, ["--id"]);
-      grantId = need(sf, "id");
-    }
-    if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(grantId)) throw new BadInput("field=id reason=bad-grant-id");
+    const { grantId } = parseGrantIdFlags(rest.slice(1));
     if (typeof ctx.grantVerifier !== "function") throw new StoreFailure("grant-verifier-load");
     const outer = acquireFdLockSync(grantsLockFile(ctx), false);
     try {
@@ -1809,13 +1842,9 @@ function doGrant(ctx: Ctx, rest: string[]): Outcome {
       if (!existsSync(grantPath)) return { code: 1, lines: [`REFUSED grant-missing id=${grantId}`], verdict: "refused", contractSha: "", unmet: [] };
       const verified = ctx.grantVerifier(gDir, grantId, ctx.home);
       if (!verified.ok) return { code: 1, lines: [`REFUSED ${verified.reason}`], verdict: "refused", contractSha: "", unmet: [] };
-      let revText: string | null = null;
-      try { revText = readFileSync(join(gDir, "revocations.jsonl"), "utf8"); } catch { revText = null; }
-      const rev = foldRevocations(revText);
+      const rev = foldRevocations(readOptionalText(join(gDir, "revocations.jsonl")));
       if (!rev.ok) throw new StoreFailure(rev.reason);
-      let holdsText: string | null = null;
-      try { holdsText = readFileSync(join(gDir, "holds.jsonl"), "utf8"); } catch { holdsText = null; }
-      const holds = foldHolds(holdsText);
+      const holds = foldHolds(readOptionalText(join(gDir, "holds.jsonl")));
       if (!holds.ok) throw new StoreFailure(holds.reason);
       const revEntry = rev.byGrantId.get(grantId) ?? null;
       return {
@@ -1838,13 +1867,13 @@ function doGrant(ctx: Ctx, rest: string[]): Outcome {
     const entry: HoldEntry = {
       schema: 1,
       utc: new Date().toISOString(),
-      decisionInstance: need(f, "instance"),
-      workflowRunId: need(f, "run"),
-      decisionKind: need(f, "decision"),
-      repo: need(f, "repo"),
-      targetDigest: need(f, "target"),
+      decisionInstance: needNonBlank(f, "instance"),
+      workflowRunId: needNonBlank(f, "run"),
+      decisionKind: needNonBlank(f, "decision"),
+      repo: needNonBlank(f, "repo"),
+      targetDigest: needNonBlank(f, "target"),
       kind,
-      ownerRef: need(f, "owner-ref"),
+      ownerRef: needNonBlank(f, "owner-ref"),
     };
     const outer = acquireFdLockSync(grantsLockFile(ctx), true);
     try {
@@ -1852,13 +1881,7 @@ function doGrant(ctx: Ctx, rest: string[]): Outcome {
       const holdsPath = join(gDir, "holds.jsonl");
       const currentHolds = foldHolds(readFileSync(holdsPath, "utf8"));
       if (!currentHolds.ok) throw new StoreFailure(currentHolds.reason);
-      const fd = openSync(holdsPath, constants.O_APPEND | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
-      try {
-        writeFileSync(fd, JSON.stringify(entry) + "\n");
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
+      appendJsonlLocked(holdsPath, entry);
       return { code: 0, lines: ["GRANT hold recorded"], verdict: "held", contractSha: "", unmet: [] };
     } finally {
       outer.releaseOnce();
@@ -1949,16 +1972,7 @@ function doGrant(ctx: Ctx, rest: string[]): Outcome {
     }
     const outer = acquireFdLockSync(grantsLockFile(ctx), true);
     try {
-      initGrantsFilesLocked(gDir);
-      const capPath = join(gDir, "captures", `${ct.terms.grantId}.json`);
-      if (existsSync(capPath)) throw new StoreFailure("grant-capture-already-exists");
-      const cap = spawnSync(ownerAnswersBin, ["--capture-grant", "--ref", ref, "--key", key, "--store", store, "--out", capPath], {
-        encoding: "utf8",
-        env: ctx.env,
-        cwd: ctx.cwd,
-        timeout: 30_000,
-      });
-      if (cap.status !== 0) throw new StoreFailure("grant-capture-failed");
+      const capPath = captureGrantLocked(ctx, gDir, ct.terms.grantId, ref);
       return {
         code: 0,
         lines: [JSON.stringify({ ok: true, grantId: ct.terms.grantId, digest: ct.digest, ref, runId, capturePath: capPath })],
@@ -1978,20 +1992,9 @@ function doGrant(ctx: Ctx, rest: string[]): Outcome {
     if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(grantId)) throw new BadInput("field=id reason=bad-grant-id");
     const ref = need(f, "ref");
     if (!/^t3:[A-Za-z0-9._-]+:decision$/.test(ref)) throw new BadInput("field=ref reason=bad-grant-ref");
-    const { ownerAnswersBin, store } = trustedGrantPaths(ctx);
-    const key = `grant-${grantId}`;
     const outer = acquireFdLockSync(grantsLockFile(ctx), true);
     try {
-      initGrantsFilesLocked(gDir);
-      const capPath = join(gDir, "captures", `${grantId}.json`);
-      if (existsSync(capPath)) throw new StoreFailure("grant-capture-already-exists");
-      const cap = spawnSync(ownerAnswersBin, ["--capture-grant", "--ref", ref, "--key", key, "--store", store, "--out", capPath], {
-        encoding: "utf8",
-        env: ctx.env,
-        cwd: ctx.cwd,
-        timeout: 30_000,
-      });
-      if (cap.status !== 0) throw new StoreFailure("grant-capture-failed");
+      const capPath = captureGrantLocked(ctx, gDir, grantId, ref);
       return { code: 0, lines: [JSON.stringify({ ok: true, grantId, ref, capturePath: capPath })], verdict: "captured", contractSha: "", unmet: [] };
     } finally {
       outer.releaseOnce();
@@ -2061,17 +2064,12 @@ function doGrant(ctx: Ctx, rest: string[]): Outcome {
       try {
         // Crash-safe ordering: durably consume message ID BEFORE publishing grant file.
         if (verified.grant.consumedMessageId) {
-          const msgPath = join(gDir, "consumed-messages.jsonl");
-          const fd = openSync(msgPath, constants.O_APPEND | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
-          try {
-            writeFileSync(
-              fd,
-              JSON.stringify({ messageId: verified.grant.consumedMessageId, grantId, ref: verified.grant.ref, utc: new Date().toISOString() }) + "\n",
-            );
-            fsyncSync(fd);
-          } finally {
-            closeSync(fd);
-          }
+          appendJsonlLocked(join(gDir, "consumed-messages.jsonl"), {
+            messageId: verified.grant.consumedMessageId,
+            grantId,
+            ref: verified.grant.ref,
+            utc: new Date().toISOString(),
+          });
         }
         commitExclusiveFile(tmpGrant, grantPath, "grant-write-failed");
       } finally {
