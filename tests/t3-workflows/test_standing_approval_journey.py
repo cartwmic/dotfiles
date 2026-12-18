@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from datetime import datetime, timedelta
 import hashlib
 import json
 import sqlite3
@@ -321,6 +322,143 @@ if len(args) >= 3 and args[0] == 'workflow' and args[1] == 'show':
             capture_output=True, text=True, env=self.base_env, cwd=str(self.tmp),
         )
         self.assertEqual(res_show.returncode, 0, res_show.stdout + res_show.stderr)
+
+    def _cli(self, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["node", "--experimental-strip-types", str(CLI), *args], capture_output=True, text=True, env=env or self.base_env, cwd=str(self.tmp))
+
+    def _hold(self, inst: str, run: str, kind: str = "hold") -> tuple[str, ...]:
+        return ("grant", "hold", "--kind", kind, "--instance", inst, "--run", run, "--decision", "approve-plan", "--repo", "cartwmic/dotfiles", "--target", "t1", "--owner-ref", f"t3:{run}:approve-plan")
+
+    def _w(self, name: str, obj: object) -> Path:
+        p = self.tmp / name
+        p.write_text(json.dumps(obj), encoding="utf-8")
+        return p
+
+    def _cap_fin(self, gid: str, msg: tuple[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        info = terms_and_card_from_ts(make_grant_terms(grant_id=gid), self.base_env, self.tmp)
+        rid, key = f"dec-{gid}", f"grant-{gid}"
+        mrow = (msg[0], "2026-12-18T11:01:00.000Z", {"createdBy": "user", "creationSource": "mobile", "text": msg[1].format(digest=info["digest"])}) if msg else None
+        seed_disposable_store(self.store, run_id=rid, input_json={"key": key, "decision": info["cardText"], "choices": ["sign-grant"], "recommendation": "Ok."},
+                              request_json=make_decision_request_json(key, info["cardText"], "Ok."), opened_at="2026-12-18T11:00:00.000Z",
+                              session=None if msg else ("sess-mob-1", "mobile"), message=mrow, append=True)
+        self.assertEqual(self._cli("grant", "capture", "--id", gid, "--ref", f"t3:{rid}:decision").returncode, 0)
+        with sqlite3.connect(str(self.store)) as c:
+            c.execute("UPDATE workflow_steps SET status='completed', result_json=? WHERE run_id=?", (json.dumps({
+                "choice": "sign-grant", "rawChoice": "sign-grant", "choiceValid": True, "answeredAt": "2026-12-18T11:02:00.000Z",
+                "answeredBy": "Michael", "answeredBySession": None if msg else "sess-mob-1", "ownerMessage": msg[0] if msg else None,
+            }), rid))
+        return self._cli("grant", "finalize", "--id", gid, "--ref", f"t3:{rid}:decision", "--terms", str(self._w(f"t-{gid}.json", info["terms"])))
+
+    def _eval(self, dec_id: str, gid: str, digest: str, rec_at: str, *, ref: str | None = None, waivers: list[dict] | None = None) -> subprocess.CompletedProcess[str]:
+        dd = self.xdg_state / "agent-harness" / "obl-grants" / "decisions"
+        dd.mkdir(parents=True, exist_ok=True)
+        (dd / f"{dec_id}.json").write_text(json.dumps({"schema": 1, "path": "standing-approved", "decisionInstance": dec_id, "workflowRunId": f"wf-{dec_id}", "decisionKind": "approve-plan", "grantId": gid, "grantDigest": digest, "authorizedAtUtc": "2026-12-18T10:03:30.000Z"}), encoding="utf-8")
+        h = "a" * 40
+        cp = self._w("ev-c.json", {"schema": 1, "not_rows": [], "rows": [{"id": "suite", "text_sha256": sha256("s"), "source": "t", "scope": "standing", "proof": {"kind": "static"}}, {"id": "owner-intent", "text_sha256": sha256("o"), "source": "t", "scope": "owner", "proof": {"kind": "owner", "standing_ok": True}}], **({"waivers": waivers} if waivers else {})})
+        ep = self._w("ev-e.json", [{"row": "suite", "kind": "static", "producer": "ci", "command": "test", "head": h, "tree": h, "base": h, "status": "ok", "exit": 0, "skipped": 0}, {"row": "owner-intent", "kind": "owner", "producer": "standing-adapter", "standing_ref": ref or dec_id}])
+        tp = self._w("ev-t.json", {"head": h, "tree": h, "base": h, "author": "builder"})
+        lp = self._w("ev-l.json", {"standingRef": dec_id, "workflowId": f"wf-{dec_id}", "decisionInstance": dec_id, "decisionKind": "approve-plan", "recordCompletedAt": rec_at})
+        return self._cli("evaluate", "--contract", str(cp), "--evidence", str(ep), "--target", str(tp), "--standing-proof", str(lp))
+
+    def test_03_revoke_hold_and_no_resurrection(self) -> None:
+        g_dir = self.xdg_state / "agent-harness" / "obl-grants"
+        r_pre = self._cli("grant", "revoke", "--id", "g-prerev")
+        self.assertEqual(r_pre.returncode, 0, r_pre.stdout + r_pre.stderr)
+        self.assertFalse(json.loads(r_pre.stdout)["alreadyRevoked"])
+        r_fin = self._cap_fin("g-prerev")
+        self.assertEqual(r_fin.returncode, 1, r_fin.stdout)
+        self.assertIn("grant-already-revoked", r_fin.stdout)
+        self.assertFalse((g_dir / "grants" / "g-prerev.json").exists())
+
+        gi = create_verified_grant(self.tmp, self.base_env, grant_id="g-rev-1")
+        d1 = json.loads(self._cli("grant", "revoke", "g-rev-1").stdout)
+        d2 = json.loads(self._cli("grant", "revoke", "--id", "g-rev-1").stdout)
+        self.assertTrue(d2["alreadyRevoked"])
+        self.assertEqual((d1["seq"], d1["entryDigest"]), (d2["seq"], d2["entryDigest"]))
+        self.assertEqual(len((g_dir / "revocations.jsonl").read_text(encoding="utf-8").splitlines()), 2)
+        self.assertTrue(json.loads(self._cli("grant", "show", "g-rev-1").stdout)["revoked"])
+        tf = self._w("t-rev1.json", gi["grant"])
+        self.assertEqual(self._cli("grant", "finalize", "--id", "g-rev-1", "--ref", f"t3:{gi['run_id']}:decision", "--terms", str(tf)).returncode, 1)
+
+        self.assertEqual(self._cli(*self._hold("dec-h1", "wf-h1")).returncode, 0)
+        self.assertEqual(json.loads((g_dir / "holds.jsonl").read_text(encoding="utf-8").splitlines()[0])["decisionInstance"], "dec-h1")
+        self.assertEqual(self._cli(*self._hold("x", "x", "bad")).returncode, 2)
+
+    def test_04_missing_history_refusals_and_pre_grant_decisions(self) -> None:
+        ps = self.tmp / "pre-state"
+        pg = ps / "agent-harness" / "obl-grants"
+        (pg / "decisions").mkdir(parents=True)
+        (pg / "lock").write_text("", encoding="utf-8")
+        pre_dec = pg / "decisions" / "dec-pre.json"
+        pre_body = json.dumps({"schema": 1, "path": "human-only", "decisionInstance": "dec-pre", "workflowRunId": "wf-pre", "decisionKind": "approve-plan", "refusalContext": {"schema": 1, "reason": "no-active-grant", "termsAvailable": False, "grantId": None, "grantDigest": None, "terms": None}})
+        pre_dec.write_text(pre_body, encoding="utf-8")
+        pre_env = {**self.base_env, "XDG_STATE_HOME": str(ps), "OBL_LOG": str(ps / "agent-harness" / "obl.jsonl")}
+        self.assertEqual(self._cli("grant", "revoke", "g-boot", env=pre_env).returncode, 0)
+        self.assertEqual(pre_dec.read_text(encoding="utf-8"), pre_body)
+        histories = ("revocations.jsonl", "holds.jsonl", "consumed-messages.jsonl")
+        for f in histories:
+            (pg / f).unlink()
+        for sub in ("grants", "captures"):
+            (pg / sub).rmdir()
+        self.assertEqual(self._cli("grant", "revoke", "g-boot-2", env=pre_env).returncode, 3)
+
+        gi = create_verified_grant(self.tmp, self.base_env, grant_id="g-hist-1")
+        g_dir = self.xdg_state / "agent-harness" / "obl-grants"
+        self.assertEqual(self._cap_fin("g-hist-msg", ("m-hist-1", "sign grant g-hist-msg {digest}")).returncode, 0)
+        self.assertEqual(self._cli("grant", "revoke", "g-hist-1").returncode, 0)
+        (g_dir / "initialized").unlink()  # Retain valid pre-fix store (no marker).
+        self.assertEqual(self._cli(*self._hold("dec-keep", "wf-keep")).returncode, 0)
+
+        snap = {n: (g_dir / n).read_text(encoding="utf-8") for n in histories}
+        t3_probe = self.tmp / "t3-called"
+        (self.bin / "t3").write_text(f"#!/bin/sh\ntouch '{t3_probe}'\nexit 99\n", encoding="utf-8")
+        (self.bin / "t3").chmod(0o755)
+        otf = self._w("t-ob.json", make_grant_terms(grant_id="g-open-blk"))
+        t1f = self._w("t-h1.json", gi["grant"])
+        gd, hist, t0 = g_dir, histories, "2026-12-18T10:04:00.000Z"
+
+        for missing in [("revocations.jsonl",), ("holds.jsonl",), ("consumed-messages.jsonl",), ("revocations.jsonl", "holds.jsonl"), hist]:
+            with self.subTest(missing=missing):
+                for n in missing:
+                    (gd / n).unlink()
+                for cmd in (("grant", "revoke", "--id", "g-nr"), self._hold("dx", "wfx"), ("grant", "open", "--terms", str(otf)),
+                            ("grant", "capture", "--id", "g-cx", "--ref", "t3:rx:decision"), ("grant", "finalize", "--id", "g-hist-1", "--ref", f"t3:{gi['run_id']}:decision", "--terms", str(t1f))):
+                    self.assertEqual(self._cli(*cmd).returncode, 3, f"{cmd}")
+                    for n in hist:
+                        self.assertFalse((gd / n).exists()) if n in missing else self.assertEqual((gd / n).read_text(encoding="utf-8"), snap[n])
+                self.assertFalse(t3_probe.exists())
+                if "revocations.jsonl" in missing:
+                    self.assertEqual(self._cli("grant", "show", "g-hist-1").returncode, 1 if "consumed-messages.jsonl" in missing else 3)
+                    self.assertEqual(self._eval("dec-hist-eval", "g-hist-1", gi["digest"], t0).returncode, 1)
+                    self.assertFalse((gd / "revocations.jsonl").exists())
+                for n in missing:
+                    (gd / n).write_text(snap[n], encoding="utf-8")
+
+    def test_05_evaluate_standing_proof_positive_and_negative(self) -> None:
+        gi = create_verified_grant(self.tmp, self.base_env, grant_id="g-eval-1")
+        gd, t0 = self.xdg_state / "agent-harness" / "obl-grants", "2026-12-18T10:04:00.000Z"
+        r_ok = self._eval("dec-eval-ok", "g-eval-1", gi["digest"], t0)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        self.assertIn("VERDICT holds", r_ok.stdout)
+        self.assertIn("missing/standing-waiver-forbidden", self._eval("dec-eval-ok", "g-eval-1", gi["digest"], t0, waivers=[{"row": "suite", "head": "d" * 40, "reason": "x", "followup": "AGENT-1", "owner_ref": "m", "author": "michael", "utc": t0}]).stdout)
+        self.assertIn("missing/standing-unverified", self._eval("dec-eval-ok", "g-eval-1", gi["digest"], t0, ref="bad").stdout)
+
+        hp = gd / "holds.jsonl"
+        h_bak = hp.read_text(encoding="utf-8")
+        hp.unlink()
+        self.assertEqual(self._eval("dec-eval-ok", "g-eval-1", gi["digest"], t0).returncode, 1)
+        self.assertFalse(hp.exists())
+        hp.write_text(h_bak, encoding="utf-8")
+
+        self.assertEqual(self._cli(*self._hold("dec-eval-ok", "wf-dec-eval-ok")).returncode, 0)
+        add10 = lambda u: (datetime.fromisoformat(u.replace("Z", "+00:00")) + timedelta(seconds=10)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        h_utc = json.loads(hp.read_text(encoding="utf-8").splitlines()[-1])["utc"]
+        self.assertIn("missing/standing-unverified", self._eval("dec-eval-ok", "g-eval-1", gi["digest"], add10(h_utc)).stdout)
+
+        rev_utc = json.loads(self._cli("grant", "revoke", "g-eval-1").stdout)["utc"]
+        self.assertGreater(rev_utc, t0)
+        self.assertEqual(self._eval("dec-eval-rev", "g-eval-1", gi["digest"], t0).returncode, 0)
+        self.assertIn("missing/standing-unverified", self._eval("dec-eval-rev", "g-eval-1", gi["digest"], add10(rev_utc)).stdout)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

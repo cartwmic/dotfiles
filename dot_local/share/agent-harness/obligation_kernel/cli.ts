@@ -9,7 +9,7 @@ import { foldItems, parseStore, validateAmendRecord, validateContract, validateD
 import type { Check } from "./validate.ts";
 // R1 (rulings) imports: kept on their own lines so the parallel R2 change rebases cleanly.
 import { createHash, randomBytes } from "node:crypto";
-import { linkSync, readdirSync, renameSync, unlinkSync } from "node:fs";
+import { linkSync, lstatSync, readdirSync, renameSync, unlinkSync } from "node:fs";
 import { basename, relative } from "node:path";
 import { addRuling, addWaiver, standingNone } from "./kernel.ts";
 import type { AmendRecord, Ruling, StandingSource, Waiver } from "./kernel.ts";
@@ -303,6 +303,9 @@ function standingFrom(ctx: Ctx, f: Flags, t: Target): StandingSource {
     !standingRef ||
     !workflowId ||
     !decisionInstance ||
+    decisionInstance.includes("/") ||
+    decisionInstance.includes("\\") ||
+    decisionInstance.includes("..") ||
     (decisionKind !== "approve-plan" && decisionKind !== "approve-adopt-intent") ||
     !recordCompletedAt
   ) {
@@ -1587,14 +1590,67 @@ function resolveMode(ctx: Ctx): string | undefined {
   return raw === "enforce" || raw === "report" ? raw : undefined;
 }
 
+const GRANT_HISTORIES = ["revocations.jsonl", "holds.jsonl", "consumed-messages.jsonl"] as const;
+
+function isPreGrantDecisionDir(dirPath: string): boolean {
+  let names: string[];
+  try { names = readdirSync(dirPath); } catch { return false; }
+  if (names.length === 0) return false;
+  for (const name of names) {
+    const p = join(dirPath, name);
+    const st = name.endsWith(".json") ? lstatSync(p, { throwIfNoEntry: false }) : undefined;
+    if (!st || !st.isFile()) return false;
+    let doc: unknown;
+    try { doc = JSON.parse(readFileSync(p, "utf8")); } catch { return false; }
+    if (!isPlainObject(doc) || doc.schema !== 1 || (doc.path !== "human-only" && doc.path !== "blocked")) return false;
+    if (doc.grantId != null || doc.grantDigest != null || doc.authorizedAtUtc != null) return false;
+    const rc = doc.refusalContext;
+    if (rc !== undefined && (!isPlainObject(rc) || rc.termsAvailable !== false || rc.grantId !== null || rc.grantDigest !== null || rc.terms !== null)) return false;
+  }
+  return true;
+}
+
+function ensureGrantsStoreLocked(gDir: string, bootstrap: boolean): void {
+  const dirStat = lstatSync(gDir, { throwIfNoEntry: false });
+  if (dirStat !== undefined && !dirStat.isDirectory()) throw new StoreFailure("grant-store-corrupt");
+  const missing: string[] = [];
+  for (const name of GRANT_HISTORIES) {
+    const st = lstatSync(join(gDir, name), { throwIfNoEntry: false });
+    if (st === undefined) missing.push(name);
+    else if (!st.isFile()) throw new StoreFailure("grant-store-corrupt");
+  }
+  if (missing.length === 0) {
+    if (bootstrap) {
+      for (const sub of ["captures", "grants", "decisions"]) {
+        const subPath = join(gDir, sub);
+        const st = lstatSync(subPath, { throwIfNoEntry: false });
+        if (st !== undefined && !st.isDirectory()) throw new StoreFailure("grant-store-corrupt");
+        if (st === undefined) mkdirSync(subPath, { recursive: true, mode: 0o700 });
+      }
+    }
+    return;
+  }
+  if (missing.length < GRANT_HISTORIES.length) {
+    const r = missing[0] === "revocations.jsonl" ? "revocation-history-missing" : missing[0] === "holds.jsonl" ? "holds-history-missing" : "consumed-messages-missing";
+    throw new StoreFailure(missing.length === 1 ? r : "grant-history-missing");
+  }
+  if (dirStat !== undefined) {
+    for (const ent of readdirSync(gDir, { withFileTypes: true })) {
+      if (ent.name === "lock") { if (!ent.isFile()) throw new StoreFailure("grant-store-corrupt"); }
+      else if (!(ent.name === "decisions" && ent.isDirectory() && isPreGrantDecisionDir(join(gDir, "decisions")))) {
+        throw new StoreFailure("grant-history-missing");
+      }
+    }
+  }
+  if (!bootstrap) return;
+  mkdirSync(gDir, { recursive: true, mode: 0o700 });
+  for (const sub of ["captures", "grants", "decisions"]) mkdirSync(join(gDir, sub), { recursive: true, mode: 0o700 });
+  writeFileSync(join(gDir, "initialized"), "1\n", { flag: "wx", mode: 0o600 });
+  for (const name of GRANT_HISTORIES) writeFileSync(join(gDir, name), "", { flag: "wx", mode: 0o600 });
+}
+
 function initGrantsFilesLocked(gDir: string): void {
-  for (const sub of ["captures", "grants", "decisions"]) {
-    mkdirSync(join(gDir, sub), { recursive: true, mode: 0o700 });
-  }
-  for (const name of ["revocations.jsonl", "holds.jsonl", "consumed-messages.jsonl"]) {
-    const p = join(gDir, name);
-    if (!existsSync(p)) writeFileSync(p, "", { flag: "wx", mode: 0o600 });
-  }
+  ensureGrantsStoreLocked(gDir, true);
 }
 
 function checkAllowedFlags(f: Flags, allowed: string[]): void {
@@ -1819,6 +1875,7 @@ function doGrant(ctx: Ctx, rest: string[]): Outcome {
     {
       const preLock = acquireFdLockSync(grantsLockFile(ctx), false);
       try {
+        ensureGrantsStoreLocked(gDir, false);
         if (existsSync(join(gDir, "grants", `${ct.terms.grantId}.json`))) {
           return { code: 1, lines: ["REFUSED grant-already-finalized"], verdict: "refused", contractSha: ct.digest, unmet: [] };
         }
