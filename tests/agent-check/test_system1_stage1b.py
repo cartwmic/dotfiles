@@ -155,12 +155,14 @@ class _Stage1bStubHandler(BaseHTTPRequestHandler):
             self.send_header("Location", "https://evil.example/api/v1/systemone")
             self.end_headers()
             return
-        if mode == "http503_once" and nth == 1:
+        if mode == "http503" or (mode == "http503_once" and nth == 1):
             self.send_response(503)
             self.end_headers()
             self.wfile.write(b"unavailable")
             return
-        if mode == "http500" or (mode == "http500_on_nth" and nth == type(self).fail_on_nth):
+        if mode == "http500" or (
+            mode == "http500_from_nth" and type(self).fail_on_nth is not None and nth >= type(self).fail_on_nth
+        ):
             self.send_response(500)
             self.end_headers()
             self.wfile.write(b"internal error")
@@ -217,15 +219,7 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         cls.server.server_close()
 
     def setUp(self):
-        _Stage1bStubHandler.requests_seen = []
-        _Stage1bStubHandler.mode = "ok"
-        _Stage1bStubHandler.fail_on_nth = None
-        _Stage1bStubHandler.score_map = {}
-        _Stage1bStubHandler.reverse_answers = False
-        _Stage1bStubHandler.override_model = None
-        _Stage1bStubHandler.override_answers = None
-        _Stage1bStubHandler.raw_body = None
-        _Stage1bStubHandler.delay_s = 0.0
+        self._reset_stub()
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -242,6 +236,28 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
             "OPENROUTER_API_KEY": "sk-or-v1-test-stage1b-0001",
             "T3CODE_THREAD_ID": "thread-normal-1b",
         }
+
+    def _reset_stub(
+        self,
+        *,
+        mode: str = "ok",
+        fail_on_nth: int | None = None,
+        score_map: dict[str, float] | None = None,
+        reverse_answers: bool = False,
+        override_model: str | None = None,
+        override_answers: dict[str, object] | None = None,
+        raw_body: bytes | None = None,
+        delay_s: float = 0.0,
+    ) -> None:
+        _Stage1bStubHandler.requests_seen = []
+        _Stage1bStubHandler.mode = mode
+        _Stage1bStubHandler.fail_on_nth = fail_on_nth
+        _Stage1bStubHandler.score_map = dict(score_map or {})
+        _Stage1bStubHandler.reverse_answers = reverse_answers
+        _Stage1bStubHandler.override_model = override_model
+        _Stage1bStubHandler.override_answers = override_answers
+        _Stage1bStubHandler.raw_body = raw_body
+        _Stage1bStubHandler.delay_s = delay_s
 
     def _run(self, *args, env=None, stdin_text=None):
         return inproc.run(CLI, *args, env=env or self.env, input=stdin_text, timeout=15, isolated=False)
@@ -498,53 +514,157 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         ])
 
     def test_invalid_extra_score_and_malformed_replies_discard_whole_batch_never_split(self):
-        # Invalid extra score on a later question invalidates the entire batch even if serial would stop earlier.
-        _Stage1bStubHandler.mode = "raw_body"
-        _Stage1bStubHandler.raw_body = json.dumps({
-            "model": DEFAULT_MODEL,
-            "answers": {
-                "repeat": {"type": "noul", "noul": 0.1},
-                "oscillate": {"type": "noul", "noul": 0.95},
-                "fewer": {"type": "noul", "noul": 1.2},  # invalid score on 3rd question
+        msg = self.root / "bad-stop.txt"
+        msg.write_text("Claim")
+
+        # 1) Wrong model identity on multi-question Stop batch (missing, mismatched, unsafe with returned_model_omitted).
+        high_scores = {
+            "unverified-assertion": 0.95,
+            "quantitative-show-work": 0.1,
+            "unlinked-report": 0.1,
+            "unvouched-artifact": 0.1,
+        }
+        self._reset_stub(mode="ok", score_map=high_scores, override_model="__OMIT__")
+        r_missing_model = self._run("stop", "--message-file", str(msg), "--turn-key", "bad-missing-model")
+        self.assertEqual(r_missing_model.returncode, 0)
+        self.assertEqual(len(_Stage1bStubHandler.requests_seen), 1)
+        row_missing_model = self._logs("stop")[-1]
+        self.assertEqual(row_missing_model["outcome"], "error-let-through")
+        self.assertEqual((row_missing_model["attempts"], row_missing_model["retries"]), (1, 0))
+        self.assertNotIn("returned_model", row_missing_model)
+        self.assertNotIn("returned_model_omitted", row_missing_model)
+
+        self._reset_stub(mode="ok", score_map=high_scores, override_model="liquid/d1.3-20261210")
+        r_mismatch_model = self._run("stop", "--message-file", str(msg), "--turn-key", "bad-mismatch-model")
+        self.assertEqual(r_mismatch_model.returncode, 0)
+        self.assertEqual(len(_Stage1bStubHandler.requests_seen), 1)
+        row_mismatch = self._logs("stop")[-1]
+        self.assertEqual(row_mismatch["outcome"], "error-let-through")
+        self.assertEqual(row_mismatch["returned_model"], "liquid/d1.3-20261210")
+        self.assertNotIn("returned_model_omitted", row_mismatch)
+        self.assertEqual(row_mismatch["input_tokens"], 120)
+
+        self._reset_stub(mode="ok", score_map=high_scores, override_model="https://evil.example/acct-1234567890")
+        r_unsafe_model = self._run("stop", "--message-file", str(msg), "--turn-key", "bad-unsafe-model")
+        self.assertEqual(r_unsafe_model.returncode, 0)
+        self.assertEqual(len(_Stage1bStubHandler.requests_seen), 1)
+        row_unsafe = self._logs("stop")[-1]
+        self.assertEqual(row_unsafe["outcome"], "error-let-through")
+        self.assertNotIn("returned_model", row_unsafe)
+        self.assertIs(row_unsafe.get("returned_model_omitted"), True)
+        self.assertNotIn("evil.example", json.dumps(row_unsafe))
+        self.assertNotIn("acct-1234567890", json.dumps(row_unsafe))
+
+        # 2) Redirect rejected without following or retrying on multi-question Stop batch.
+        self._reset_stub(mode="redirect")
+        r_redir = self._run("stop", "--message-file", str(msg), "--turn-key", "bad-redirect")
+        self.assertEqual(r_redir.returncode, 0)
+        self.assertEqual(len(_Stage1bStubHandler.requests_seen), 1)
+        row_redir = self._logs("stop")[-1]
+        self.assertEqual(row_redir["outcome"], "error-let-through")
+        self.assertIn("redirect rejected", row_redir["error"])
+        self.assertNotIn("evil.example", json.dumps(row_redir))
+        self.assertEqual((row_redir["attempts"], row_redir["retries"]), (1, 0))
+
+        # 3) Missing and extra answer keys via override_answers discard the whole batch (even with 0.95 on slot 0).
+        self._reset_stub(
+            mode="ok",
+            override_answers={
+                "unverified-assertion": {"type": "noul", "noul": 0.95},
+                "quantitative-show-work": {"type": "noul", "noul": 0.1},
+                "unlinked-report": {"type": "noul", "noul": 0.1},
             },
-            "usage": {"input_tokens": 90, "output_tokens": 4},
-        }).encode("utf-8")
+        )
+        r_missing_key = self._run("stop", "--message-file", str(msg), "--turn-key", "bad-missing-key")
+        self.assertEqual(r_missing_key.returncode, 0)
+        self.assertEqual(len(_Stage1bStubHandler.requests_seen), 1)
+        self.assertEqual(self._logs("stop")[-1]["outcome"], "error-let-through")
+
+        self._reset_stub(
+            mode="ok",
+            override_answers={
+                "unverified-assertion": {"type": "noul", "noul": 0.95},
+                "quantitative-show-work": {"type": "noul", "noul": 0.1},
+                "unlinked-report": {"type": "noul", "noul": 0.1},
+                "unvouched-artifact": {"type": "noul", "noul": 0.1},
+                "private-extra": {"type": "noul", "noul": 0.2},
+            },
+        )
+        r_extra_key = self._run("stop", "--message-file", str(msg), "--turn-key", "bad-extra-key")
+        self.assertEqual(r_extra_key.returncode, 0)
+        self.assertEqual(len(_Stage1bStubHandler.requests_seen), 1)
+        row_extra = self._logs("stop")[-1]
+        self.assertEqual(row_extra["outcome"], "error-let-through")
+        self.assertNotIn("private-extra", json.dumps(row_extra))
+
+        # 4) Duplicate JSON keys and NaN/negative out-of-range scores on 4-question Stop batches discard whole batch.
+        dup_raw = (
+            '{"model":"' + DEFAULT_MODEL + '","answers":{'
+            '"unverified-assertion":{"type":"noul","noul":0.95},'
+            '"unverified-assertion":{"type":"noul","noul":0.10},'
+            '"quantitative-show-work":{"type":"noul","noul":0.10},'
+            '"unlinked-report":{"type":"noul","noul":0.10},'
+            '"unvouched-artifact":{"type":"noul","noul":0.10}'
+            '},"usage":{"input_tokens":90,"output_tokens":4}}'
+        ).encode("utf-8")
+        self._reset_stub(mode="raw_body", raw_body=dup_raw)
+        r_dup_json = self._run("stop", "--message-file", str(msg), "--turn-key", "bad-dup-json")
+        self.assertEqual(r_dup_json.returncode, 0)
+        self.assertEqual(len(_Stage1bStubHandler.requests_seen), 1)
+        row_dup = self._logs("stop")[-1]
+        self.assertEqual(row_dup["outcome"], "error-let-through")
+        self.assertNotIn('"answers"', json.dumps(row_dup))
+
+        for label, bad_score in (("nan", float("nan")), ("oob-high", 1.2), ("oob-low", -0.01)):
+            self._reset_stub(
+                mode="raw_body",
+                raw_body=json.dumps({
+                    "model": DEFAULT_MODEL,
+                    "answers": {
+                        "unverified-assertion": {"type": "noul", "noul": 0.95},
+                        "quantitative-show-work": {"type": "noul", "noul": 0.1},
+                        "unlinked-report": {"type": "noul", "noul": 0.1},
+                        "unvouched-artifact": {"type": "noul", "noul": bad_score},
+                    },
+                    "usage": {"input_tokens": 90, "output_tokens": 4},
+                }).encode("utf-8"),
+            )
+            r_bad_score = self._run("stop", "--message-file", str(msg), "--turn-key", f"bad-stop-{label}")
+            self.assertEqual(r_bad_score.returncode, 0, label)
+            self.assertEqual(len(_Stage1bStubHandler.requests_seen), 1, label)
+            self.assertEqual(self._logs("stop")[-1]["outcome"], "error-let-through", label)
+
+        # 5) Invalid extra score on Churn, bool score on Quiet, and string score on Triage.
+        self._reset_stub(
+            mode="raw_body",
+            raw_body=json.dumps({
+                "model": DEFAULT_MODEL,
+                "answers": {
+                    "repeat": {"type": "noul", "noul": 0.1},
+                    "oscillate": {"type": "noul", "noul": 0.95},
+                    "fewer": {"type": "noul", "noul": 1.2},
+                },
+                "usage": {"input_tokens": 90, "output_tokens": 4},
+            }).encode("utf-8"),
+        )
         r_churn = self._run("churn", stdin_text=self._churn_payload())
         self.assertEqual(r_churn.returncode, 0)
         self.assertEqual(json.loads(r_churn.stdout)["source"], "error")
         self.assertEqual(len(_Stage1bStubHandler.requests_seen), 1)
         self.assertEqual(self._logs("churn")[-1]["outcome"], "error")
 
-        # Stop 4-question batch with invalid score on 4th question discards whole batch (no refusal written).
-        _Stage1bStubHandler.requests_seen = []
-        _Stage1bStubHandler.raw_body = json.dumps({
-            "model": DEFAULT_MODEL,
-            "answers": {
-                "unverified-assertion": {"type": "noul", "noul": 0.95},
-                "quantitative-show-work": {"type": "noul", "noul": 0.1},
-                "unlinked-report": {"type": "noul", "noul": 0.1},
-                "unvouched-artifact": {"type": "noul", "noul": 1.2},  # invalid score on 4th question
-            },
-            "usage": {"input_tokens": 90, "output_tokens": 4},
-        }).encode("utf-8")
-        msg = self.root / "bad-stop.txt"
-        msg.write_text("Claim")
-        r_stop = self._run("stop", "--message-file", str(msg), "--turn-key", "bad-stop-4")
-        self.assertEqual(r_stop.returncode, 0)
-        self.assertEqual(len(_Stage1bStubHandler.requests_seen), 1)
-        self.assertEqual(self._logs("stop")[-1]["outcome"], "error-let-through")
-        self.assertFalse((self.root / "state/guard.jsonl").exists())
-
-        _Stage1bStubHandler.requests_seen = []
-        _Stage1bStubHandler.raw_body = json.dumps({
-            "model": DEFAULT_MODEL,
-            "answers": {
-                "done": {"type": "noul", "noul": 0.95},
-                "wait": {"type": "noul", "noul": 0.1},
-                "handoff": {"type": "noul", "noul": True},  # invalid bool score
-            },
-            "usage": {"input_tokens": 90, "output_tokens": 4},
-        }).encode("utf-8")
+        self._reset_stub(
+            mode="raw_body",
+            raw_body=json.dumps({
+                "model": DEFAULT_MODEL,
+                "answers": {
+                    "done": {"type": "noul", "noul": 0.95},
+                    "wait": {"type": "noul", "noul": 0.1},
+                    "handoff": {"type": "noul", "noul": True},
+                },
+                "usage": {"input_tokens": 90, "output_tokens": 4},
+            }).encode("utf-8"),
+        )
         r_quiet = self._run("quiet", stdin_text=self._quiet_threads(3))
         self.assertEqual(r_quiet.returncode, 0)
         q_out = json.loads(r_quiet.stdout)
@@ -553,77 +673,122 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         self.assertEqual(q_out["verdicts"], [])
         self.assertEqual([e["threadId"] for e in q_out["errors"]], ["thread-q-1", "thread-q-2"])
 
-        # Stop 4-question batch with invalid score on 4th question discards whole batch (no refusal written).
-        _Stage1bStubHandler.requests_seen = []
-        _Stage1bStubHandler.raw_body = json.dumps({
-            "model": DEFAULT_MODEL,
-            "answers": {
-                "unverified-assertion": {"type": "noul", "noul": 0.95},
-                "quantitative-show-work": {"type": "noul", "noul": 0.1},
-                "unlinked-report": {"type": "noul", "noul": 0.1},
-                "unvouched-artifact": {"type": "noul", "noul": 1.2},  # invalid score on 4th question
-            },
-            "usage": {"input_tokens": 90, "output_tokens": 4},
-        }).encode("utf-8")
-        msg = self.root / "bad-stop.txt"
-        msg.write_text("Claim")
-        r_stop = self._run("stop", "--message-file", str(msg), "--turn-key", "bad-stop-4")
-        self.assertEqual(r_stop.returncode, 0)
-        self.assertEqual(len(_Stage1bStubHandler.requests_seen), 1)
-        self.assertEqual(self._logs("stop")[-1]["outcome"], "error-let-through")
-        self.assertFalse((self.root / "state/guard.jsonl").exists())
-
-        _Stage1bStubHandler.requests_seen = []
-        _Stage1bStubHandler.raw_body = json.dumps({
-            "model": DEFAULT_MODEL,
-            "answers": {
-                "critical": {"type": "noul", "noul": 0.05},
-                "real": {"type": "noul", "noul": 0.05},
-                "model": {"type": "noul", "noul": 0.05},
-                "checks": {"type": "noul", "noul": "bad"},  # invalid string score
-            },
-            "usage": {"input_tokens": 90, "output_tokens": 4},
-        }).encode("utf-8")
+        self._reset_stub(
+            mode="raw_body",
+            raw_body=json.dumps({
+                "model": DEFAULT_MODEL,
+                "answers": {
+                    "critical": {"type": "noul", "noul": 0.05},
+                    "real": {"type": "noul", "noul": 0.05},
+                    "model": {"type": "noul", "noul": 0.05},
+                    "checks": {"type": "noul", "noul": "bad"},
+                },
+                "usage": {"input_tokens": 90, "output_tokens": 4},
+            }).encode("utf-8"),
+        )
         r_triage = self._run("triage", stdin_text=self._triage_payload())
         self.assertEqual(r_triage.returncode, 2)
         self.assertEqual(r_triage.stdout, "")
         self.assertEqual(len(_Stage1bStubHandler.requests_seen), 1)
         self.assertEqual(self._logs("triage")[-1]["outcome"], "error")
+        self.assertFalse((self.root / "state/guard.jsonl").exists())
 
     def test_timeout_transient_retry_and_partial_group_failure_keeps_earlier_groups(self):
         msg = self.root / "retry.txt"
         msg.write_text("Clean reply.")
-        _Stage1bStubHandler.mode = "http503_once"
-        r = self._run("stop", "--message-file", str(msg), "--deadline", "5")
+
+        # 1) Bounded transient retry (HTTP 503 once -> succeeds on attempt 2).
+        self._reset_stub(mode="http503_once")
+        r = self._run("stop", "--message-file", str(msg), "--deadline", "5", "--turn-key", "http503-once-ok")
         self.assertEqual(r.returncode, 0)
         self.assertEqual(len(_Stage1bStubHandler.requests_seen), 2)
-        rows = self._logs("stop")
+        rows = self._logs("stop")[-4:]
         self.assertEqual([x["outcome"] for x in rows], ["pass"] * 4)
         self.assertEqual([x["retries"] for x in rows], [1, 0, 0, 0])
         self.assertEqual([x["attempts"] for x in rows], [2, 0, 0, 0])
         self.assertEqual([x["input_tokens"] for x in rows], [120, 0, 0, 0])
+        self.assertEqual(len({x["invocation_id"] for x in rows}), 1)
 
-        # With batch_limit=2, Group 1 [0,1] succeeds (slot 0 refuses), Group 2 [2,3] fails HTTP 500 ->
+        # 2) Second consecutive transient failure (HTTP 503 twice) fails open once.
+        self._reset_stub(mode="http503")
+        r_503_twice = self._run("stop", "--message-file", str(msg), "--deadline", "5", "--turn-key", "http503-twice-fail")
+        self.assertEqual(r_503_twice.returncode, 0)
+        self.assertEqual(len(_Stage1bStubHandler.requests_seen), 2)
+        row_503_twice = self._logs("stop")[-1]
+        self.assertEqual((row_503_twice["rule"], row_503_twice["outcome"], row_503_twice["attempts"], row_503_twice["retries"]), (
+            "unverified-assertion", "error-let-through", 2, 1
+        ))
+        self.assertEqual(len([x for x in self._logs("stop") if x["invocation_id"] == row_503_twice["invocation_id"]]), 1)
+
+        # 3) Timeout on attempt 1 (delay_s > --timeout) retries and succeeds on attempt 2.
+        self._reset_stub(mode="ok", delay_s=0.40, fail_on_nth=1)
+        r_to_once = self._run("stop", "--message-file", str(msg), "--timeout", "0.15", "--deadline", "4", "--turn-key", "timeout-once-ok")
+        self.assertEqual(r_to_once.returncode, 0)
+        self.assertEqual(len(_Stage1bStubHandler.requests_seen), 2)
+        rows_to_once = self._logs("stop")[-4:]
+        self.assertEqual([x["outcome"] for x in rows_to_once], ["pass"] * 4)
+        self.assertEqual([x["retries"] for x in rows_to_once], [1, 0, 0, 0])
+        self.assertEqual([x["attempts"] for x in rows_to_once], [2, 0, 0, 0])
+        self.assertEqual([x["input_tokens"] for x in rows_to_once], [120, 0, 0, 0])
+
+        # 4) Timeout twice -> 2nd transient failure fails open once.
+        self._reset_stub(mode="ok", delay_s=0.40, fail_on_nth=None)
+        r_to_twice = self._run("stop", "--message-file", str(msg), "--timeout", "0.15", "--deadline", "4", "--turn-key", "timeout-twice-fail")
+        self.assertEqual(r_to_twice.returncode, 0)
+        self.assertEqual(len(_Stage1bStubHandler.requests_seen), 2)
+        row_to_twice = self._logs("stop")[-1]
+        self.assertEqual((row_to_twice["rule"], row_to_twice["outcome"], row_to_twice["attempts"], row_to_twice["retries"]), (
+            "unverified-assertion", "error-let-through", 2, 1
+        ))
+        self.assertEqual(len([x for x in self._logs("stop") if x["invocation_id"] == row_to_twice["invocation_id"]]), 1)
+
+        # 5) Deadline exhausted after 1st timeout (remaining <= RETRY_MIN_REMAINING_S) does not retry and fails open once.
+        self._reset_stub(mode="ok", delay_s=0.45, fail_on_nth=None)
+        r_dl_retry = self._run("stop", "--message-file", str(msg), "--timeout", "0.25", "--deadline", "0.45", "--turn-key", "timeout-no-retry")
+        self.assertEqual(r_dl_retry.returncode, 0)
+        self.assertEqual(len(_Stage1bStubHandler.requests_seen), 1)
+        row_dl_retry = self._logs("stop")[-1]
+        self.assertEqual((row_dl_retry["rule"], row_dl_retry["outcome"], row_dl_retry["attempts"], row_dl_retry["retries"]), (
+            "unverified-assertion", "error-let-through", 1, 0
+        ))
+
+        # 6) Slow key lookup consumes Stop wall-clock deadline before dispatch (0 attempts, 0 requests).
+        op_stub = self.root / "slow_op.sh"
+        op_stub.write_text("#!/bin/sh\nsleep 0.45\necho sk-or-v1-test-slow-op\n", encoding="utf-8")
+        op_stub.chmod(0o755)
+        self._reset_stub(mode="ok")
+        slow_env = {**self.env, "OPENROUTER_API_KEY": "", "AGENT_CHECK_OP_HELPER": str(op_stub)}
+        r_slow_key = self._run("stop", "--message-file", str(msg), "--deadline", "0.3", "--turn-key", "slow-key-dl", env=slow_env)
+        self.assertEqual(r_slow_key.returncode, 0)
+        self.assertEqual(_Stage1bStubHandler.requests_seen, [])
+        row_slow_key = self._logs("stop")[-1]
+        self.assertEqual((row_slow_key["outcome"], row_slow_key["attempts"], row_slow_key["retries"]), ("error-let-through", 0, 0))
+        self.assertIn("deadline exhausted", row_slow_key["error"])
+
+        # 7) With batch_limit=2, Group 1 [0,1] succeeds (slot 0 refuses), Group 2 [2,3] fails HTTP 500 across retry (nth >= 2) ->
         # Group 1 outcomes and refusal state are kept; Group 2 logs ONE error-let-through on slot 2.
         self._write_limits(stop=2)
-        _Stage1bStubHandler.requests_seen = []
-        _Stage1bStubHandler.mode = "http500_on_nth"
-        _Stage1bStubHandler.fail_on_nth = 2
-        _Stage1bStubHandler.score_map = {"unverified-assertion": 0.91, "quantitative-show-work": 0.1}
+        self._reset_stub(
+            mode="http500_from_nth",
+            fail_on_nth=2,
+            score_map={"unverified-assertion": 0.91, "quantitative-show-work": 0.1},
+        )
         r2 = self._run("stop", "--message-file", str(msg), "--turn-key", "partial-g1")
         self.assertEqual(r2.returncode, 2)
-        self.assertEqual(len(_Stage1bStubHandler.requests_seen), 2)
+        self.assertEqual(len(_Stage1bStubHandler.requests_seen), 3)
         rows2 = self._logs("stop")[-3:]
-        self.assertEqual([(x["rule"], x["outcome"]) for x in rows2], [
-            ("unverified-assertion", "refused"),
-            ("quantitative-show-work", "pass"),
-            ("unlinked-report", "error-let-through"),
+        self.assertEqual([(x["rule"], x["outcome"], x["attempts"], x["retries"]) for x in rows2], [
+            ("unverified-assertion", "refused", 1, 0),
+            ("quantitative-show-work", "pass", 0, 0),
+            ("unlinked-report", "error-let-through", 2, 1),
         ])
         self.assertEqual(len({x["invocation_id"] for x in rows2}), 1)
 
         # Follow-up with same turn-key remembers Group 1's refusal even though Group 2 failed earlier.
-        _Stage1bStubHandler.mode = "ok"
-        _Stage1bStubHandler.score_map = {"unverified-assertion": 0.91, "quantitative-show-work": 0.1, "unlinked-report": 0.1, "unvouched-artifact": 0.1}
+        self._reset_stub(
+            mode="ok",
+            score_map={"unverified-assertion": 0.91, "quantitative-show-work": 0.1, "unlinked-report": 0.1, "unvouched-artifact": 0.1},
+        )
         r3 = self._run("stop", "--message-file", str(msg), "--turn-key", "partial-g1")
         self.assertEqual(r3.returncode, 0)
         self.assertEqual(self._logs("stop")[-4]["outcome"], "let-through")
