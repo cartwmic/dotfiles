@@ -130,7 +130,7 @@ export function planReviewReads(raw: string | null, workflowId: string, stages: 
     if (requested && step.environmentId != null) return refuse("review step ran in another environment");
     const pinned = typeof step.name === "string" && /^(?:check-(?:worktree|adopt)-preconditions|commit-work(?:-f[1-9][0-9]*)?)$/.test(step.name);
     const packet = step.name === "write-change-record" || typeof step.name === "string"
-      && /^(?:pin-triage-r[1-9][0-9]*|check-review-deferrals(?:-f[1-9][0-9]*)?)$/.test(step.name);
+      && /^(?:pin-triage-r[1-9][0-9]*|check-review-deferrals(?:-f[1-9][0-9]*)?|freeze-standing-snapshot-(?:plan(?:-r[1-9][0-9]*)?|(?:adopt|merge)(?:-f[1-9][0-9]*)?))$/.test(step.name);
     if ((pinned || packet) && (step.environmentId != null || step.kind !== "step")) return refuse("review evidence is not a local workflow step");
     const pin = pinned && isRecord(step.result) ? step.result : null;
     steps.push({
@@ -160,19 +160,34 @@ export function planReviewReads(raw: string | null, workflowId: string, stages: 
   if (new Set(threads.map((t) => t.threadId)).size !== threads.length) return refuse("two requested stages share a thread");
 
   // Review stages are judged only by the reviewer roster of the run's one successful load-seat-models step. Other stages are not judges.
-  const reviewStages = stages.filter((stage) => stage.startsWith(REVIEW_PREFIX));
+  const STANDING_PREFIXES = [
+    REVIEW_PREFIX,
+    "plan-check-",
+    "scope-fit-plan-",
+    "scope-excl-plan-",
+    "scope-fit-adopt-",
+    "scope-excl-adopt-",
+    "scope-fit-merge-",
+    "scope-excl-merge-",
+  ];
+  const reviewStages = stages.filter((stage) => STANDING_PREFIXES.some((p) => stage.startsWith(p)));
   let reviewers: Roster | undefined;
   if (reviewStages.length > 0) {
     const roster = rosterOf(rawSteps);
     if (!roster) return refuse("reviewer roster is not one successful load-seat-models result");
-    const suffix = reviewSuffixOf(reviewStages, roster);
-    if (suffix === null) return refuse("review stages are not one per reviewer under one suffix");
     reviewers = roster;
-    for (const reviewer of roster) {
-      const stage = REVIEW_PREFIX + reviewer.name + suffix;
-      const thread = threads.find((t) => t.stage === stage);
-      if (!thread) return refuse("reviewer has no assigned thread");
-      thread.instanceId = reviewer.instanceId;
+    for (const prefix of STANDING_PREFIXES) {
+      const group = reviewStages.filter((s) => s.startsWith(prefix));
+      if (group.length === 0) continue;
+      // Exclude matches belonging to a longer prefix (no overlap here, all prefixes distinct).
+      const suffix = reviewSuffixForPrefix(prefix, group, roster);
+      if (suffix === null) return refuse("review stages are not one per reviewer under one suffix");
+      for (const reviewer of roster) {
+        const stage = prefix + reviewer.name + suffix;
+        const thread = threads.find((t) => t.stage === stage);
+        if (!thread) return refuse("reviewer has no assigned thread");
+        thread.instanceId = reviewer.instanceId;
+      }
     }
   }
 
@@ -212,16 +227,19 @@ function rosterOf(rawSteps: unknown[]): Roster | null {
   return new Set(roster.map((r) => r.name)).size === roster.length ? roster : null;
 }
 
-// A reviewer name may itself end in -fN. Try the suffixes after the first full
-// name, and accept only one that gives the complete set of requested stages.
-function reviewSuffixOf(stages: string[], roster: Roster): string | null {
+// A reviewer name may itself end in -fN or -rN. Try the suffixes after the first full
+// name, and accept only one that gives the complete set of requested stages for that prefix.
+function reviewSuffixForPrefix(prefix: string, stages: string[], roster: Roster): string | null {
   const wanted = new Set(stages);
   if (!roster.length || wanted.size !== roster.length) return null;
-  const first = REVIEW_PREFIX + roster[0].name;
+  const first = prefix + roster[0].name;
+  const suffixPat = prefix.includes("-plan-") || prefix === "plan-check-"
+    ? /^(?:-r[1-9][0-9]*)?$/
+    : /^(?:-f[1-9][0-9]*)?$/;
   const fits = stages.filter((stage) => stage.startsWith(first))
     .map((stage) => stage.slice(first.length))
-    .filter((suffix) => /^(?:-f[1-9][0-9]*)?$/.test(suffix)
-      && roster.every((r) => wanted.has(REVIEW_PREFIX + r.name + suffix)));
+    .filter((suffix) => suffixPat.test(suffix)
+      && roster.every((r) => wanted.has(prefix + r.name + suffix)));
   return fits.length === 1 ? fits[0] : null;
 }
 

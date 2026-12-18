@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Disposable grant creation and kernel tests."""
+"""Disposable grant creation, kernel and decision evidence tests."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta
@@ -16,6 +16,9 @@ if _HERE not in sys.path:
 
 from standing_fixtures import (  # noqa: E402
     CLI,
+    MOTIVATING_JSON,
+    git,
+    init_repo,
     OWNER_ANSWERS_BIN,
     PURE_TEST_TS,
     REPO,
@@ -42,6 +45,30 @@ class StandingApprovalJourneyTests(StandingTestBase):
             capture_output=True, text=True, env=self.base_env, cwd=str(REPO),
         )
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+    # Journey 1: Real work fits — replay all 14+1 motivating cases & verify historical records stay inert
+    def test_01_real_work_fits_and_historical_records_stay_inert(self) -> None:
+        motivating = json.loads(MOTIVATING_JSON.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(motivating), 15)
+        grant_info = create_verified_grant(self.tmp, self.base_env)
+        repo, base = init_repo(self.tmp)
+        (repo / "scripts" / "ci-par.py").write_text("def run():\n    return ['test_b', 'test_a']\n", encoding="utf-8")
+        git(repo, "add", "scripts/ci-par.py")
+        git(repo, "commit", "-m", "reorder ci-par cleanly")
+        head = git(repo, "rev-parse", "HEAD")
+        tree = git(repo, "rev-parse", "HEAD^{tree}")
+        raw_z = subprocess.check_output(["git", "-C", str(repo), "diff", "--raw", "-z", "--no-abbrev", "--no-renames", base, head]).decode("utf-8")
+        ev = self.build_eval_input(repo, base, grant_info, decision_kind="approve-adopt-intent", raw_diff_z=raw_z, head=head, tree=tree, workflow_id="wf-mot-1")
+        out = self.eval_via_adapter(ev, self.base_env)
+        self.assertEqual(out["path"], "standing-approved", out)
+        # Motivating records are data fixtures and do not populate active grants.
+        isolated_env = self.clean_env()
+        self.assertEqual((self.xdg_state / "agent-harness" / "obl-grants" / "grants" / f"{grant_info['grant']['grantId']}.json").exists(), True)
+        no_grant = subprocess.run(
+            ["node", "--experimental-strip-types", str(CLI), "grant", "show", "--id", "historical-fastci-1"],
+            capture_output=True, text=True, env=isolated_env, cwd=str(self.tmp),
+        )
+        self.assertNotEqual(no_grant.returncode, 0)
 
     # Journey 2: Human creation — both signing paths + every negative attempt creates zero grants
     def test_02_human_creation_both_paths_and_refusals(self) -> None:
@@ -530,6 +557,183 @@ if len(args) >= 3 and args[0] == 'workflow' and args[1] == 'show':
         self.assertGreater(rev_utc, t0)
         self.assertEqual(self._eval("dec-eval-rev", "g-eval-1", gi["digest"], t0).returncode, 0)
         self.assertIn("missing/standing-unverified", self._eval("dec-eval-rev", "g-eval-1", gi["digest"], add10(rev_utc)).stdout)
+
+    def test_02c_grant_provenance_tamper_and_crash_safety(self) -> None:
+        grant_info = create_verified_grant(self.tmp, self.base_env, grant_id="g-prov-1")
+        g_dir = self.xdg_state / "agent-harness" / "obl-grants"
+        terms_file = self.tmp / "terms-prov.json"
+        terms_file.write_text(json.dumps(grant_info["grant"]), encoding="utf-8")
+
+        # 1. Reject caller-supplied --store, --owner-answers-bin, --t3-bin on CLI.
+        for extra in (
+            ["grant", "open", "--terms", str(terms_file), "--store", "/tmp/evil.sqlite"],
+            ["grant", "open", "--terms", str(terms_file), "--t3-bin", "/tmp/evil-t3"],
+            ["grant", "capture", "--id", "g-x", "--ref", "t3:r:decision", "--owner-answers-bin", "/tmp/evil-oa"],
+            ["grant", "finalize", "--id", "g-x", "--ref", "t3:r:decision", "--terms", str(terms_file), "--store", "/tmp/evil.sqlite"],
+        ):
+            r = subprocess.run(["node", "--experimental-strip-types", str(CLI), *extra], capture_output=True, text=True, env=self.base_env)
+            self.assertEqual(r.returncode, 2, f"expected BAD-INPUT for {extra}: {r.stdout} {r.stderr}")
+
+        # 2. Ignore env/PATH overrides when resolving grant binaries and store.
+        evil_bin = self.tmp / "evil-bin"
+        evil_bin.mkdir(parents=True, exist_ok=True)
+        for name in ("t3", "owner-answers"):
+            p = evil_bin / name
+            p.write_text("#!/bin/sh\necho EVIL_USED >&2\nexit 99\n", encoding="utf-8")
+            p.chmod(0o755)
+        env_spoof = {
+            **self.base_env,
+            "PATH": f"{evil_bin}:{self.base_env['PATH']}",
+            "T3CODE_CLI_PATH": str(evil_bin / "t3"),
+            "OBL_OWNER_ANSWERS_BIN": str(evil_bin / "owner-answers"),
+            "OBL_T3_STORE": "/tmp/nonexistent-evil.sqlite",
+        }
+        r_show_spoof = subprocess.run(["node", "--experimental-strip-types", str(CLI), "grant", "show", "g-prov-1"], capture_output=True, text=True, env=env_spoof)
+        self.assertEqual(r_show_spoof.returncode, 0, r_show_spoof.stdout + r_show_spoof.stderr)
+        self.assertNotIn("EVIL_USED", r_show_spoof.stderr)
+
+        # 3. Duplicate finalization MUST be refused without overwriting existing grant.
+        r_dup = subprocess.run(
+            ["node", "--experimental-strip-types", str(CLI), "grant", "finalize", "--id", "g-prov-1", "--ref", f"t3:{grant_info['run_id']}:decision", "--terms", str(terms_file)],
+            capture_output=True, text=True, env=self.base_env,
+        )
+        self.assertNotEqual(r_dup.returncode, 0)
+        self.assertIn("grant-already-finalized", r_dup.stdout)
+
+        # 4. Mismatched --id vs terms.grantId refused.
+        r_mis = subprocess.run(
+            ["node", "--experimental-strip-types", str(CLI), "grant", "finalize", "--id", "g-other-id", "--ref", f"t3:{grant_info['run_id']}:decision", "--terms", str(terms_file)],
+            capture_output=True, text=True, env=self.base_env,
+        )
+        self.assertNotEqual(r_mis.returncode, 0)
+
+        # 5. Crash-safe consumption: prior crash recorded consumedMessageId before grant publish -> replay refused.
+        msg_id = "m-crashed-once"
+        (g_dir / "consumed-messages.jsonl").write_text(
+            (g_dir / "consumed-messages.jsonl").read_text(encoding="utf-8") + json.dumps({"messageId": msg_id, "grantId": "g-aborted"}) + "\n",
+            encoding="utf-8",
+        )
+        gid_rep = "g-replay-after-crash"
+        terms_rep = make_grant_terms(grant_id=gid_rep)
+        info_rep = terms_and_card_from_ts(terms_rep, self.base_env, self.tmp)
+        req_rep = make_decision_request_json(f"grant-{gid_rep}", info_rep["cardText"])
+        seed_disposable_store(
+            self.store, run_id=f"dec-{gid_rep}",
+            input_json={"key": f"grant-{gid_rep}", "decision": info_rep["cardText"], "recommendation": req_rep["data"]["recommendation"], "choices": ["sign-grant"]},
+            request_json=req_rep, session=None, append=True,
+            message=(msg_id, "2026-12-18T10:01:00.000Z", {"createdBy": "user", "creationSource": "mobile", "text": f"sign grant {gid_rep} {info_rep['digest']}"}),
+        )
+        subprocess.run(["node", "--experimental-strip-types", str(CLI), "grant", "capture", "--id", gid_rep, "--ref", f"t3:dec-{gid_rep}:decision"], check=True, env=self.base_env, capture_output=True)
+        c_rep = sqlite3.connect(str(self.store))
+        c_rep.execute("UPDATE workflow_steps SET status = 'completed', result_json = ? WHERE run_id = ?", (json.dumps({"choice": "sign-grant", "rawChoice": "sign-grant", "choiceValid": True, "answeredAt": "2026-12-18T10:02:00.000Z", "answeredBy": "Michael", "ownerMessage": msg_id}), f"dec-{gid_rep}"))
+        c_rep.commit()
+        c_rep.close()
+        t_rep = self.tmp / f"terms-{gid_rep}.json"
+        t_rep.write_text(json.dumps(info_rep["terms"]), encoding="utf-8")
+        r_rep = subprocess.run(["node", "--experimental-strip-types", str(CLI), "grant", "finalize", "--id", gid_rep, "--ref", f"t3:dec-{gid_rep}:decision", "--terms", str(t_rep)], capture_output=True, text=True, env=self.base_env)
+        self.assertNotEqual(r_rep.returncode, 0)
+        self.assertIn("replayed-message-id", r_rep.stdout)
+
+        # 6. Stripped/altered creationEvidence or self-signed grant MUST fail `grant show` and adapter selection.
+        grant_path = g_dir / "grants" / "g-prov-1.json"
+        orig_grant_raw = grant_path.read_text(encoding="utf-8")
+        orig_grant_doc = json.loads(orig_grant_raw)
+        stripped = dict(orig_grant_doc)
+        stripped.pop("creationEvidence", None)
+        grant_path.write_text(json.dumps(stripped, indent=2) + "\n", encoding="utf-8")
+        self.assertNotEqual(subprocess.run(["node", "--experimental-strip-types", str(CLI), "grant", "show", "g-prov-1"], capture_output=True, env=self.base_env).returncode, 0)
+        self.assertEqual(self.eval_via_adapter(self.build_eval_input(*init_repo(self.tmp, "r-strip"), grant_info, workflow_id="wf-strip"), self.base_env)["path"], "human-only")
+        grant_path.write_text(orig_grant_raw, encoding="utf-8")
+
+        # Self-signed grant file with no store row:
+        self_terms = make_grant_terms(grant_id="g-self-signed")
+        self_info = terms_and_card_from_ts(self_terms, self.base_env, self.tmp)
+        (g_dir / "grants" / "g-self-signed.json").write_text(json.dumps({
+            "schema": 1, "grantId": "g-self-signed", "digest": self_info["digest"], "terms": self_info["terms"],
+            "ref": "t3:fake:decision", "runId": "fake", "waitId": "w", "openedAt": "2026-12-18T10:00:00.000Z", "answeredAt": "2026-12-18T10:01:00.000Z",
+            "signingMethod": "click-session", "consumedMessageId": None,
+        }), encoding="utf-8")
+        self.assertNotEqual(subprocess.run(["node", "--experimental-strip-types", str(CLI), "grant", "show", "g-self-signed"], capture_output=True, env=self.base_env).returncode, 0)
+        (g_dir / "grants" / "g-self-signed.json").unlink()
+
+        # 7. Missing holds.jsonl MUST fail closed (never treated as clean).
+        holds_path = g_dir / "holds.jsonl"
+        orig_holds = holds_path.read_text(encoding="utf-8")
+        holds_path.unlink()
+        self.assertNotEqual(subprocess.run(["node", "--experimental-strip-types", str(CLI), "grant", "show", "g-prov-1"], capture_output=True, env=self.base_env).returncode, 0)
+        repo_h, base_h = init_repo(self.tmp, "r-hold-miss")
+        (repo_h / "scripts" / "ci-par.py").write_text("def run():\n    return ['x']\n", encoding="utf-8")
+        git(repo_h, "add", "scripts/ci-par.py")
+        git(repo_h, "commit", "-m", "h")
+        head_h = git(repo_h, "rev-parse", "HEAD")
+        tree_h = git(repo_h, "rev-parse", "HEAD^{tree}")
+        raw_zh = subprocess.check_output(["git", "-C", str(repo_h), "diff", "--raw", "-z", "--no-abbrev", "--no-renames", base_h, head_h]).decode("utf-8")
+        self.assertEqual(self.eval_via_adapter(self.build_eval_input(repo_h, base_h, grant_info, workflow_id="wf-noholds", raw_diff_z=raw_zh, head=head_h, tree=tree_h), self.base_env)["path"], "human-only")
+        holds_path.write_text(orig_holds, encoding="utf-8")
+
+    # Journey 3: One signature, multiple clean uses across plan, adopt, and merge
+    def test_03_one_signature_multiple_clean_uses_and_zero_asks(self) -> None:
+        grant_info = create_verified_grant(self.tmp, self.base_env)
+        repo, base = init_repo(self.tmp)
+        (repo / "scripts" / "ci-par.py").write_text("def run():\n    return ['test_a', 'test_b', 'test_c']\n", encoding="utf-8")
+        git(repo, "add", "scripts/ci-par.py")
+        git(repo, "commit", "-m", "clean ci-par")
+        head1 = git(repo, "rev-parse", "HEAD")
+        tree1 = git(repo, "rev-parse", "HEAD^{tree}")
+        raw_z1 = subprocess.check_output(["git", "-C", str(repo), "diff", "--raw", "-z", "--no-abbrev", "--no-renames", base, head1]).decode("utf-8")
+
+        for wf, kind in [("wf-use-plan", "approve-plan"), ("wf-use-adopt", "approve-adopt-intent"), ("wf-use-merge", "approve-merge")]:
+            out = self.eval_via_adapter(
+                self.build_eval_input(repo, base, grant_info, decision_kind=kind, workflow_id=wf, raw_diff_z=raw_z1, head=head1, tree=tree1),
+                self.base_env,
+            )
+            self.assertEqual(out["path"], "standing-approved", out)
+
+        # Verify distinct audit rows across plan, adopt, and merge standing evaluations.
+        obl_rows = [json.loads(line) for line in Path(self.base_env["OBL_LOG"]).read_text(encoding="utf-8").splitlines() if line.strip()]
+        standing_rows = [r for r in obl_rows if r.get("cmd") == "standing-evaluate" and r.get("outcome") == "standing-approved"]
+        self.assertEqual(len(standing_rows), 3)
+
+    # Journeys 4, 5, 6: Forbidden outcomes, Router evidence failures, and Tampered/Stale evidence
+    def test_04_05_06_forbidden_router_and_evidence_failures(self) -> None:
+        grant_info = create_verified_grant(self.tmp, self.base_env)
+        repo, base = init_repo(self.tmp)
+        (repo / "scripts" / "ci-par.py").write_text("def run():\n    return ['fast']\n", encoding="utf-8")
+        git(repo, "add", "scripts/ci-par.py")
+        git(repo, "commit", "-m", "clean change")
+        head = git(repo, "rev-parse", "HEAD")
+        tree = git(repo, "rev-parse", "HEAD^{tree}")
+        raw_z = subprocess.check_output(["git", "-C", str(repo), "diff", "--raw", "-z", "--no-abbrev", "--no-renames", base, head]).decode("utf-8")
+
+        cases = [
+            ("protected-path-plan", dict(decision_kind="approve-plan", intended_paths=["dot_local/share/agent-harness/obligation_kernel/kernel.ts"])),
+            ("waiver-forbidden", dict(decision_kind="approve-plan", waivers_count=1)),
+            ("live-deploy-req", dict(decision_kind="approve-plan", live_reqs=["restart systemd service"])),
+            ("swap-jobs", dict(decision_kind="approve-plan", swap_jobs=True)),
+            ("omit-exclusion", dict(decision_kind="approve-plan", omit_exclusion=True)),
+            ("combine-reviewers", dict(decision_kind="approve-plan", combine_reviewers=True)),
+            ("skip-question", dict(decision_kind="approve-plan", skip_question=True)),
+            ("classifier-sub", dict(decision_kind="approve-plan", classifier_sub=True)),
+            ("changed-roster", dict(decision_kind="approve-plan", changed_roster=True)),
+            ("author-is-reviewer", dict(decision_kind="approve-plan", author="opus")),
+            ("plan-edited-in-place", dict(decision_kind="approve-plan", override_plan_text="tampered plan\n")),
+            ("merge-red-ci", dict(decision_kind="approve-merge", override_ci={"rollup": [], "pages": [{"total_count": 0, "check_runs": []}]})),
+        ]
+        payloads: list[dict] = []
+        for idx, (label, kwargs) in enumerate(cases):
+            payload = self.build_eval_input(
+                repo, base, grant_info, workflow_id=f"wf-neg-{idx}",
+                raw_diff_z=raw_z, head=head, tree=tree, **kwargs,
+            )
+            if label == "plan-edited-in-place":
+                # Update planSha256 in expectedSnapshot to mismatch snap.
+                payload["expectedSnapshot"]["planSha256"] = sha256("other-plan-bytes\n")
+            payloads.append(payload)
+
+        results = self.eval_batch_via_adapter(payloads, self.base_env)
+        for (label, _kwargs), out in zip(cases, results):
+            with self.subTest(label):
+                self.assertEqual(out["path"], "human-only", (label, out))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

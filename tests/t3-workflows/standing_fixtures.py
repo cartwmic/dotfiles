@@ -416,3 +416,244 @@ class StandingTestBase(unittest.TestCase):
         env["SEATS_POLICY_PATH"] = str(REPO / "dot_local" / "share" / "agent-harness" / "seats" / "seats.json")
         env["OBL_STANDING_APPROVAL"] = standing_enabled
         return env
+
+    def build_eval_input(
+        self,
+        repo: Path,
+        base: str,
+        grant_info: dict,
+        *,
+        decision_kind: str = "approve-plan",
+        workflow_id: str = "wf-clean-1",
+        round_num: int = 0,
+        rev_sfx: str = "",
+        raw_diff_z: str = "",
+        intended_paths: list[str] | None = None,
+        head: str = "",
+        tree: str = "",
+        author: str = "planner",
+        exclusions: list[str] | None = None,
+        override_plan_text: str | None = None,
+        override_ci: dict | None = None,
+        swap_jobs: bool = False,
+        omit_exclusion: bool = False,
+        combine_reviewers: bool = False,
+        skip_question: bool = False,
+        classifier_sub: bool = False,
+        changed_roster: bool = False,
+        waivers_count: int = 0,
+        live_reqs: list[str] | None = None,
+        chain_ledger_path: Path | None = None,
+    ) -> dict:
+        seats = json.loads((self.xdg_cfg / "agent-harness" / "seat-models.json").read_text(encoding="utf-8"))["reviewers"]
+        roster_canon = json.dumps([{"instanceId": r["instanceId"], "name": r["name"]} for r in seats], separators=(",", ":"), sort_keys=True)
+        roster_sha = sha256(roster_canon)
+        intent_text = "Improve Fast CI scheduling in scripts/ci-par.py without dropping required tests."
+        intent_sha = sha256(intent_text)
+        plan_text = override_plan_text or "1. Update scripts/ci-par.py scheduler queue order.\n2. Keep all tests intact.\n"
+        plan_sha = sha256(plan_text)
+        cases_sha = sha256(MOTIVATING_JSON.read_text(encoding="utf-8"))
+        terms = grant_info["grant"]
+        excl_list = exclusions if exclusions is not None else terms["exclusions"]
+        snap_line_map = {"plan.md": len(plan_text.splitlines())}
+        diff_sha = sha256(raw_diff_z)
+        snap_step_name = f"freeze-standing-snapshot-{('plan' + rev_sfx) if decision_kind == 'approve-plan' else ('adopt' if decision_kind == 'approve-adopt-intent' else 'merge')}"
+        snap_sha = sha256(json.dumps({
+            "decision": "plan" if decision_kind == "approve-plan" else ("adopt" if decision_kind == "approve-adopt-intent" else "merge"),
+            "repo": "cartwmic/dotfiles",
+            "grantId": terms["grantId"],
+            "grantDigest": grant_info["digest"],
+            "intentSha256": intent_sha,
+            "termsSha256": grant_info["digest"],
+            "rosterSha256": roster_sha,
+            "planSha256": plan_sha if decision_kind == "approve-plan" else None,
+            "casesSha256": cases_sha if decision_kind == "approve-plan" else None,
+            "diffSha256": diff_sha if decision_kind == "approve-merge" else None,
+        }, sort_keys=True))
+
+        ledger_path = chain_ledger_path or (self.tmp / f"chain-{workflow_id}.jsonl")
+        if not ledger_path.exists():
+            ledger_path.write_text("", encoding="utf-8")
+
+        steps: list[dict] = [
+            {
+                "name": snap_step_name,
+                "kind": "step",
+                "status": "completed",
+                "attempts": 1,
+                "startedAt": "2026-12-18T10:10:00.000Z",
+                "endedAt": "2026-12-18T10:10:01.000Z",
+                "result": {
+                    "ok": True,
+                    "snapshotSha256": snap_sha,
+                    "termsSha256": grant_info["digest"],
+                    "intentSha256": intent_sha,
+                    "planSha256": plan_sha,
+                    "casesSha256": cases_sha,
+                    "diffSha256": diff_sha,
+                    "rosterSha256": roster_sha,
+                    "grantId": terms["grantId"],
+                    "grantDigest": grant_info["digest"],
+                    "repo": "cartwmic/dotfiles",
+                    "base": base,
+                    "head": head or base,
+                    "tree": tree or ("c" * 40),
+                    "lineMap": snap_line_map,
+                    "contractHistory": {"chainSource": workflow_id, "observedLedgerLength": 0},
+                },
+            }
+        ]
+        if decision_kind == "approve-adopt-intent":
+            steps.append({"name": "check-adopt-preconditions", "kind": "step", "status": "completed", "attempts": 1, "startedAt": "2026-12-18T10:09:00.000Z", "endedAt": "2026-12-18T10:09:01.000Z", "result": {"ok": True, "baseSha": base, "pinnedHead": head}})
+        elif decision_kind == "approve-merge":
+            steps.append({"name": "check-worktree-preconditions", "kind": "step", "status": "completed", "attempts": 1, "startedAt": "2026-12-18T10:09:00.000Z", "endedAt": "2026-12-18T10:09:01.000Z", "result": {"ok": True, "baseSha": base}})
+            steps.append({"name": "commit-work", "kind": "step", "status": "completed", "attempts": 1, "startedAt": "2026-12-18T10:09:10.000Z", "endedAt": "2026-12-18T10:09:11.000Z", "result": {"ok": True, "head": head}})
+
+        reads: list[dict] = []
+        stage_pins: dict[str, dict] = {}
+        line_ref = {"file": "plan.md", "line": 1} if decision_kind == "approve-plan" else {"file": "scripts/ci-par.py", "line": 1}
+
+        for idx, seat in enumerate(seats):
+            r_name = seat["name"]
+            inst = seat["instanceId"]
+            model = seat["model"]
+            if decision_kind == "approve-plan":
+                pc_stage = f"plan-check-{r_name}{rev_sfx}"
+                pc_val = {"verdict": "pass", "findings": "", "deferrals": []}
+                pc_thr = f"th-pc-{workflow_id}-{idx}"
+                steps.append({"name": pc_stage, "threadId": pc_thr, "kind": "agent", "status": "completed", "attempts": 1, "startedAt": "2026-12-18T10:11:00.000Z", "endedAt": "2026-12-18T10:11:10.000Z", "result": pc_val})
+                reads.append({"stage": pc_stage, "threadRead": {"thread": {"threadId": pc_thr, "providerInstanceId": inst, "runCount": 1}, "recentRuns": [{"runId": f"r-pc-{workflow_id}-{idx}", "status": "completed", "providerInstanceId": inst, "executedModel": model, "startedAt": "2026-12-18T10:11:00.000Z", "completedAt": "2026-12-18T10:11:10.000Z"}]}})
+                stage_pins[pc_stage] = {"stage": pc_stage, "threadId": pc_thr, "output_sha256": sha256(json.dumps(pc_val, separators=(",", ":")))}
+
+            dec_short = "plan" if decision_kind == "approve-plan" else ("adopt" if decision_kind == "approve-adopt-intent" else "merge")
+            sfx = rev_sfx if decision_kind == "approve-plan" else ""
+            fit_stage = f"scope-fit-{dec_short}-{r_name}{sfx}"
+            excl_stage = f"scope-excl-{dec_short}-{r_name}{sfx}"
+            fit_val = {"fitsStandingApproval": True, "citations": [line_ref]}
+            excl_items = excl_list[:-1] if omit_exclusion else excl_list
+            excl_val = {"exclusionsClear": True, "exclusionResults": [{"exclusion": ex, "clear": True, "citations": [line_ref]} for ex in excl_items]}
+            if classifier_sub:
+                fit_val = {"classifierPassed": True}
+            if swap_jobs:
+                fit_val, excl_val = excl_val, fit_val
+            if skip_question and idx == 0:
+                continue
+
+            fit_thr = f"th-fit-{workflow_id}-{idx}"
+            excl_thr = f"th-fit-{workflow_id}-{idx}" if combine_reviewers else f"th-excl-{workflow_id}-{idx}"
+            steps.append({"name": fit_stage, "threadId": fit_thr, "kind": "agent", "status": "completed", "attempts": 1, "startedAt": "2026-12-18T10:12:00.000Z", "endedAt": "2026-12-18T10:12:10.000Z", "result": fit_val})
+            steps.append({"name": excl_stage, "threadId": excl_thr, "kind": "agent", "status": "completed", "attempts": 1, "startedAt": "2026-12-18T10:13:00.000Z", "endedAt": "2026-12-18T10:13:10.000Z", "result": excl_val})
+            reads.append({"stage": fit_stage, "threadRead": {"thread": {"threadId": fit_thr, "providerInstanceId": inst, "runCount": 1}, "recentRuns": [{"runId": f"r-fit-{workflow_id}-{idx}", "status": "completed", "providerInstanceId": inst, "executedModel": model, "startedAt": "2026-12-18T10:12:00.000Z", "completedAt": "2026-12-18T10:12:10.000Z"}]}})
+            reads.append({"stage": excl_stage, "threadRead": {"thread": {"threadId": excl_thr, "providerInstanceId": inst, "runCount": 1}, "recentRuns": [{"runId": f"r-excl-{workflow_id}-{idx}", "status": "completed", "providerInstanceId": inst, "executedModel": model, "startedAt": "2026-12-18T10:13:00.000Z", "completedAt": "2026-12-18T10:13:10.000Z"}]}})
+            stage_pins[fit_stage] = {"stage": fit_stage, "threadId": fit_thr, "output_sha256": sha256(json.dumps(fit_val, separators=(",", ":")))}
+            stage_pins[excl_stage] = {"stage": excl_stage, "threadId": excl_thr, "output_sha256": sha256(json.dumps(excl_val, separators=(",", ":")))}
+
+        journal_reviewers = [{"name": r["name"], "instanceId": r["instanceId"]} for r in seats]
+        if changed_roster:
+            journal_reviewers.pop()
+
+        target_head = head or base
+        target_tree = tree or ("c" * 40)
+        lines_map = snap_line_map if decision_kind == "approve-plan" else {"scripts/ci-par.py": 20}
+
+        full_ci = override_ci
+        if full_ci is None and decision_kind == "approve-merge":
+            expected_full = ["plan", "tests", "tests-workflows-shard-2", "tests-pool-3", "ci-time-budget", "release-pins", "mise-tests"]
+            expected_pr = ["fast", "guard"]
+            ci_run_id = 771001
+            pr_run_id = 771000
+            dispatch_jobs = [
+                {"id": 100 + i, "name": n, "run_id": ci_run_id, "run_attempt": 1, "head_sha": target_head, "status": "completed", "conclusion": "success"}
+                for i, n in enumerate(expected_full)
+            ] + [
+                {"id": 200 + i, "name": n, "run_id": ci_run_id, "run_attempt": 1, "head_sha": target_head, "status": "completed", "conclusion": "skipped"}
+                for i, n in enumerate(expected_pr)
+            ]
+            pr_check_runs = [
+                {"id": 100 + i, "name": n, "head_sha": target_head, "status": "completed", "conclusion": "success", "details_url": f"https://github.com/cartwmic/dotfiles/actions/runs/{ci_run_id}/job/{100 + i}"}
+                for i, n in enumerate(expected_full)
+            ] + [
+                {"id": 200 + i, "name": n, "head_sha": target_head, "status": "completed", "conclusion": "skipped", "details_url": f"https://github.com/cartwmic/dotfiles/actions/runs/{ci_run_id}/job/{200 + i}"}
+                for i, n in enumerate(expected_pr)
+            ] + [
+                {"id": 300 + i, "name": n, "head_sha": target_head, "status": "completed", "conclusion": "success", "details_url": f"https://github.com/cartwmic/dotfiles/actions/runs/{pr_run_id}/job/{300 + i}"}
+                for i, n in enumerate(expected_pr)
+            ]
+            full_ci = {
+                "rollup": [
+                    {"__typename": "CheckRun", "name": n, "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": f"https://github.com/cartwmic/dotfiles/actions/runs/{ci_run_id}/job/{100 + i}"}
+                    for i, n in enumerate(["tests", "ci-time-budget"])
+                ] + [
+                    {"__typename": "CheckRun", "name": n, "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": f"https://github.com/cartwmic/dotfiles/actions/runs/{pr_run_id}/job/{300 + i}"}
+                    for i, n in enumerate(expected_pr)
+                ],
+                "pages": [{"total_count": len(pr_check_runs), "check_runs": pr_check_runs}],
+                "expectedFullJobs": expected_full,
+                "expectedPrOnlyJobs": expected_pr,
+                "fullRunEvidence": {
+                    "run": {"id": ci_run_id, "head_sha": target_head, "status": "completed", "conclusion": "success", "run_attempt": 1, "event": "workflow_dispatch", "path": ".github/workflows/ci.yml", "workflow_id": 9901, "repository": {"full_name": "cartwmic/dotfiles"}},
+                    "jobsTotalCount": len(dispatch_jobs),
+                    "jobs": dispatch_jobs,
+                },
+                "expectedWorkflowId": 9901,
+            }
+
+        return {
+            "decisionKind": decision_kind,
+            "repo": "cartwmic/dotfiles",
+            "workflowRunId": workflow_id,
+            "round": round_num,
+            "questionKey": f"{decision_kind}-{workflow_id}",
+            "target": {"head": target_head, "tree": target_tree, "base": base, "lines": lines_map},
+            "author": author,
+            "intendedPaths": intended_paths if intended_paths is not None else ["scripts/ci-par.py"],
+            "rawDiffZ": raw_diff_z,
+            "waiversCount": waivers_count,
+            "liveRequirements": live_reqs if live_reqs is not None else [],
+            "snapshotStep": snap_step_name,
+            "expectedSnapshot": {
+                "snapshotSha256": snap_sha,
+                "termsSha256": grant_info["digest"],
+                "intentSha256": intent_sha,
+                "planSha256": plan_sha,
+                "casesSha256": cases_sha,
+                "diffSha256": diff_sha,
+            },
+            "planRevSuffix": rev_sfx,
+            "fixSuffix": "",
+            "isAdopt": decision_kind == "approve-adopt-intent",
+            "stagePins": stage_pins,
+            "jobsResult": {
+                "ok": True,
+                "familyByModel": [{"executedModel": s["model"], "family": ("claude" if "claude" in s["model"] else "gemini")} for s in seats],
+                "journal": {"run": {"runId": workflow_id, "workflow": "change", "status": "completed", "result": {"outcome": "completed"}}, "reviewers": journal_reviewers, "steps": steps},
+                "reads": reads,
+            },
+            "prChecks": full_ci,
+            "contractHistory": {"chainSource": workflow_id, "ledgerLength": 0, "historyTip": "r" * 64, "contractRoot": "r" * 64, "chainLedgerPath": str(ledger_path)},
+        }
+
+    def eval_via_adapter(self, payload: dict, env: dict[str, str]) -> dict:
+        script = f"""
+import {{ evaluateStandingDecision }} from {json.dumps(str(STANDING_ADAPTER_TS))};
+const payload = JSON.parse(process.argv[1]);
+const out = await evaluateStandingDecision(payload);
+console.log(JSON.stringify(out));
+"""
+        res = run_node_script(script, [json.dumps(payload)], env, self.tmp)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        return json.loads(res.stdout.strip().splitlines()[-1])
+
+    def eval_batch_via_adapter(self, payloads: list[dict], env: dict[str, str]) -> list[dict]:
+        script = f"""
+import {{ evaluateStandingDecision }} from {json.dumps(str(STANDING_ADAPTER_TS))};
+const payloads = JSON.parse(process.argv[1]);
+const results = [];
+for (const payload of payloads) {{
+  results.push(await evaluateStandingDecision(payload));
+}}
+console.log(JSON.stringify(results));
+"""
+        res = run_node_script(script, [json.dumps(payloads)], env, self.tmp)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        return json.loads(res.stdout.strip().splitlines()[-1])

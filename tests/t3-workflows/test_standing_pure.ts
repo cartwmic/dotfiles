@@ -1,5 +1,5 @@
 // Pure zero-mock tests for AGENT-441 standing approval logic:
-// standing.ts, kernel.ts, validate.ts, and review-acceptance.ts.
+// standing.ts, kernel.ts, validate.ts, review-acceptance.ts, and github-checks.ts.
 // Run via: node --experimental-strip-types tests/t3-workflows/test_standing_pure.ts
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -35,6 +35,10 @@ import {
   validateHoldRecord,
   validateStandingDecisionProof,
 } from "../../dot_local/share/agent-harness/obligation_kernel/validate.ts";
+import {
+  expectedFullJobsFromWorkflowYaml,
+  standingChecksAreClean,
+} from "../../dot_local/share/agent-harness/workflow_clients/github-checks.ts";
 import {
   resolveStandingJobOrigin,
   resolveStandingVotes,
@@ -851,6 +855,176 @@ function testStandingReviewsAndSnapshot(): void {
   assert.match(selfOrigin.reason, /author/);
 }
 
+function testHostedCiAndYaml(): void {
+  const realYaml = readFileSync(join(repoRoot, ".github", "workflows", "ci.yml"), "utf8");
+  const parsed = expectedFullJobsFromWorkflowYaml(realYaml);
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+  for (const j of ["plan", "tests", "tests-workflows-shard-2", "tests-pool-3", "ci-time-budget", "release-pins", "mise-tests"]) {
+    assert.equal(parsed.fullJobs.includes(j), true, `missing expected job ${j}`);
+  }
+  assert.equal(parsed.prOnlyJobs.includes("fast"), true);
+  assert.equal(parsed.prOnlyJobs.includes("guard"), true);
+
+  // Future AGENT-458 4th pool job
+  const yamlWithPool4 = realYaml + `\n  tests-pool-4:\n    if: \${{ github.event_name != 'pull_request' && !cancelled() && needs.plan.outputs.run == '' }}\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n`;
+  const parsed4 = expectedFullJobsFromWorkflowYaml(yamlWithPool4);
+  assert.equal(parsed4.ok, true);
+  if (parsed4.ok) assert.equal(parsed4.fullJobs.includes("tests-pool-4"), true);
+
+  // Unsupported YAML anchors, unsupported if, unsupported matrix
+  assert.equal(expectedFullJobsFromWorkflowYaml("jobs:\n  a:\n    name: &anc x\n").ok, false);
+  assert.equal(expectedFullJobsFromWorkflowYaml("jobs:\n  a:\n    if: ${{ github.event.inputs.foo == 'bar' }}\n").ok, false);
+  assert.equal(expectedFullJobsFromWorkflowYaml("jobs:\n  a:\n    strategy:\n      matrix:\n        os: [ubuntu-latest, macos-latest]\n").ok, false);
+
+  const head = "a".repeat(40);
+  const ciRunId = 50331727239;
+  const wfId = 12345;
+  const rollup = [
+    { name: "fast", status: "COMPLETED", conclusion: "SUCCESS" },
+    { name: "guard", status: "COMPLETED", conclusion: "SUCCESS" },
+    { name: "tests", status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: `https://github.com/cartwmic/dotfiles/actions/runs/${ciRunId}/job/1` },
+    { name: "ci-time-budget", status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: `https://github.com/cartwmic/dotfiles/actions/runs/${ciRunId}/job/2` },
+  ];
+  const pages = [
+    {
+      total_count: 4,
+      check_runs: [
+        { id: 1, name: "fast", head_sha: head, status: "completed", conclusion: "success" },
+        { id: 2, name: "guard", head_sha: head, status: "completed", conclusion: "success" },
+        { id: 3, name: "tests", head_sha: head, status: "completed", conclusion: "success", details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${ciRunId}/job/3` },
+        { id: 4, name: "ci-time-budget", head_sha: head, status: "completed", conclusion: "success", details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${ciRunId}/job/4` },
+      ],
+    },
+  ];
+  const makeFullEvidence = (runOverrides: Record<string, unknown> = {}, jobFilter = (j: Record<string, unknown>) => true, extraJobs: Array<Record<string, unknown>> = []) => {
+    const jobs = [
+      ...parsed.fullJobs.map((name, idx) => ({ id: 100 + idx, name, run_id: ciRunId, run_attempt: 1, head_sha: head, status: "completed", conclusion: "success" })),
+      ...parsed.prOnlyJobs.map((name, idx) => ({ id: 200 + idx, name, run_id: ciRunId, run_attempt: 1, head_sha: head, status: "completed", conclusion: "skipped" })),
+      ...extraJobs,
+    ].filter(jobFilter);
+    return {
+      run: {
+        id: ciRunId,
+        head_sha: head,
+        status: "completed",
+        conclusion: "success",
+        run_attempt: 1,
+        workflow_id: wfId,
+        path: ".github/workflows/ci.yml",
+        event: "workflow_dispatch",
+        repository: { full_name: "cartwmic/dotfiles" },
+        ...runOverrides,
+      },
+      jobs,
+      jobsTotalCount: jobs.length,
+    };
+  };
+
+  const clean = standingChecksAreClean(rollup, pages, head, "cartwmic/dotfiles", makeFullEvidence(), parsed.fullJobs, parsed.prOnlyJobs, wfId);
+  assert.equal(clean.ok, true, clean.detail);
+
+  // Dual-run PR + workflow_dispatch shape (like PR #2029): fast & guard skipped in dispatch run, succeeded in independent PR run,
+  // and PR-skipped full-CI jobs (including raw expression names) belong to that PR run.
+  const prRunId = 50331668340;
+  const dualPages = [
+    {
+      total_count: 15,
+      check_runs: [
+        ...parsed.fullJobs.map((name, idx) => ({
+          id: 100 + idx,
+          name,
+          head_sha: head,
+          status: "completed",
+          conclusion: "success",
+          details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${ciRunId}/job/${100 + idx}`,
+        })),
+        ...parsed.prOnlyJobs.map((name, idx) => ({
+          id: 200 + idx,
+          name,
+          head_sha: head,
+          status: "completed",
+          conclusion: "skipped",
+          details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${ciRunId}/job/${200 + idx}`,
+        })),
+        { id: 300, name: "fast", head_sha: head, status: "completed", conclusion: "success", details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${prRunId}/job/300` },
+        { id: 301, name: "guard", head_sha: head, status: "completed", conclusion: "success", details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${prRunId}/job/301` },
+        { id: 302, name: "plan", head_sha: head, status: "completed", conclusion: "skipped", details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${prRunId}/job/302` },
+        { id: 303, name: "github.event_name == 'pull_request' && 'suite-time-budget (main and manual runs)' || 'ci-time-budget'", head_sha: head, status: "completed", conclusion: "skipped", details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${prRunId}/job/303` },
+      ],
+    },
+  ];
+  const dualEv = makeFullEvidence();
+  assert.equal(standingChecksAreClean(rollup, dualPages, head, "cartwmic/dotfiles", dualEv, parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, true);
+
+  // Negative controls from #2029 findings:
+  assert.equal(standingChecksAreClean(rollup, dualPages, head, "cartwmic/dotfiles", dualEv, parsed.fullJobs, parsed.prOnlyJobs, undefined).ok, false);
+  assert.equal(standingChecksAreClean(rollup, dualPages, head, "cartwmic/dotfiles", { run: dualEv.run, jobs: dualEv.jobs }, parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+  assert.equal(
+    standingChecksAreClean(
+      rollup,
+      dualPages,
+      head,
+      "cartwmic/dotfiles",
+      {
+        run: dualEv.run,
+        jobs: dualEv.jobs,
+        jobsPages: [
+          { total_count: dualEv.jobs.length, jobs: dualEv.jobs.slice(0, 5) },
+          { total_count: dualEv.jobs.length + 1, jobs: dualEv.jobs.slice(5) },
+        ],
+      },
+      parsed.fullJobs,
+      parsed.prOnlyJobs,
+      wfId,
+    ).ok,
+    false,
+  );
+  // Duplicate skipped prOnly job (same id and distinct id) must both refuse
+  assert.equal(standingChecksAreClean(rollup, dualPages, head, "cartwmic/dotfiles", makeFullEvidence({}, () => true, [{ id: 200, name: "fast", run_id: ciRunId, run_attempt: 1, head_sha: head, status: "completed", conclusion: "skipped" }]), parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+  assert.equal(standingChecksAreClean(rollup, dualPages, head, "cartwmic/dotfiles", makeFullEvidence({}, () => true, [{ id: 999, name: "fast", run_id: ciRunId, run_attempt: 1, head_sha: head, status: "completed", conclusion: "skipped" }]), parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+  // Unproven fast skip from PR run (not dispatch run) must refuse even when another PR run succeeded
+  const badSkipPages = [
+    {
+      total_count: dualPages[0].total_count + 1,
+      check_runs: [
+        ...dualPages[0].check_runs,
+        { id: 304, name: "fast", head_sha: head, status: "completed", conclusion: "skipped", details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${prRunId}/job/304` },
+      ],
+    },
+  ];
+  assert.equal(standingChecksAreClean(rollup, badSkipPages, head, "cartwmic/dotfiles", dualEv, parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+  // Independent PR success coming from dispatch run itself must refuse
+  const selfSuccessPages = [
+    {
+      total_count: 4,
+      check_runs: [
+        { id: 100, name: "fast", head_sha: head, status: "completed", conclusion: "success", details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${ciRunId}/job/100` },
+        { id: 101, name: "guard", head_sha: head, status: "completed", conclusion: "success", details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${prRunId}/job/101` },
+        { id: 102, name: "tests", head_sha: head, status: "completed", conclusion: "success", details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${ciRunId}/job/102` },
+        { id: 103, name: "ci-time-budget", head_sha: head, status: "completed", conclusion: "success", details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${ciRunId}/job/103` },
+      ],
+    },
+  ];
+  assert.equal(standingChecksAreClean(rollup, selfSuccessPages, head, "cartwmic/dotfiles", dualEv, parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+
+  // Builder clarification + plan negative cases:
+  assert.equal(standingChecksAreClean(rollup, pages, head, "cartwmic/dotfiles", makeFullEvidence({ path: ".github/workflows/other.yml" }), parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+  assert.equal(standingChecksAreClean(rollup, pages, head, "cartwmic/dotfiles", makeFullEvidence({ workflow_id: 99999 }), parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+  assert.equal(standingChecksAreClean(rollup, pages, head, "cartwmic/dotfiles", makeFullEvidence({ repository: { full_name: "other/repo" } }), parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+  assert.equal(standingChecksAreClean(rollup, pages, head, "cartwmic/dotfiles", makeFullEvidence({ event: "pull_request" }), parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+  assert.equal(standingChecksAreClean(rollup, pages, head, "cartwmic/dotfiles", makeFullEvidence({}, (j) => j.name !== "tests-pool-3"), parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+  assert.equal(standingChecksAreClean(rollup, pages, head, "cartwmic/dotfiles", makeFullEvidence({}, (j) => j.name !== "plan"), parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+  assert.equal(standingChecksAreClean(rollup, pages, head, "cartwmic/dotfiles", makeFullEvidence({}, () => true, [{ id: 999, name: "mystery-job", run_id: ciRunId, run_attempt: 1, head_sha: head, status: "completed", conclusion: "success" }]), parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+  const mixedJobs = makeFullEvidence().jobs.map((j) => (j.name === "plan" ? { ...j, run_attempt: 2 } : j));
+  assert.equal(standingChecksAreClean(rollup, pages, head, "cartwmic/dotfiles", {
+    run: makeFullEvidence().run,
+    jobs: mixedJobs,
+    jobsTotalCount: mixedJobs.length,
+  }, parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+  assert.equal(standingChecksAreClean([...rollup, { context: "external/status", state: "PENDING", __typename: "StatusContext" }], pages, head, "cartwmic/dotfiles", makeFullEvidence(), parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+}
+
 function testRefusalContextAndQuestionFormatting(): void {
   // 1. Secret, internal-path, and control-character sanitization
   const dirty = "hosted-ci:Bearer ghp_secret123456 token=topsecret /home/cartwmic/.t3/userdata/statev2.sqlite\n  at eval (/tmp/x.ts:1:2)";
@@ -1042,5 +1216,6 @@ testRevocationsHoldsAndSelection();
 testStructuralAndMotivatingCases();
 testKernelZeroWaiverAndWeakens();
 testStandingReviewsAndSnapshot();
+testHostedCiAndYaml();
 testRefusalContextAndQuestionFormatting();
 console.log("test_standing_pure: all checks passed");
