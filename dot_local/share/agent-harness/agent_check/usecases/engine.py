@@ -685,22 +685,6 @@ def _evaluate_rule(
         )
         return CheckOutcome(0, spec.name, spec.playbook_id, "skipped-off", "")
 
-    if _should_skip_workflow(spec, session):
-        record(
-            action_id=action_id,
-            utc=utc,
-            action=action_name,
-            rule=spec.name,
-            playbook_id=spec.playbook_id,
-            model=model,
-            mode=mode.value,
-            outcome="skipped-workflow",
-            confidence=None,
-            duration_ms=now_ms() - t0,
-            session=session,
-        )
-        return CheckOutcome(0, spec.name, spec.playbook_id, "skipped-workflow", "")
-
     q_spec = route.question_spec(question_id, spec_id="q1")
     try:
         verdict = classifier.classify(model, q_spec, text)

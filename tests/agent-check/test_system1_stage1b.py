@@ -15,10 +15,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tests/agent-check"))
 sys.path.insert(0, str(REPO / "tests/support"))
 sys.path.insert(0, str(REPO / "dot_local/share/agent-harness"))
 
 import inproc  # noqa: E402
+import test_golden_edits as golden  # noqa: E402
+from agent_check.adapters.openrouter import ResponseValidationError  # noqa: E402
+from agent_check.adapters.storage import load_routing_config  # noqa: E402
 from agent_check.domain.models import (  # noqa: E402
     DEFAULT_MODEL,
     STOP_RULES,
@@ -33,6 +37,7 @@ from agent_check.domain.routing import (  # noqa: E402
 )
 from agent_check.usecases.churn import _decide as decide_churn  # noqa: E402
 from agent_check.usecases.engine import (  # noqa: E402
+    BatchUsage,
     _should_skip_workflow,
     _validated_many_scores,
     group_stop_slots,
@@ -105,6 +110,12 @@ class Stage1bPureTests(unittest.TestCase):
         self.assertEqual(_decide_triage(True, False, True, True), ("critical", "upgrade-model"))
         self.assertEqual(_decide_triage(True, False, False, True), ("critical", "disable-all"))
         self.assertEqual(_decide_triage(True, False, False, False), ("critical", "investigate"))
+
+    def test_omitted_identity_clears_the_previous_groups_model(self):
+        usage = BatchUsage(returned_model=DEFAULT_MODEL)
+        error = ResponseValidationError("identity omitted", returned_model_omitted=True)
+        usage.absorb(error, classifier=None)
+        self.assertEqual(usage.identity_kwargs(), {"returned_model": None, "returned_model_omitted": True})
 
     def test_validated_many_scores_discards_invalid_or_incomplete_verdicts(self):
         ok = ManyVerdict((0.2, 0.8), DEFAULT_MODEL, answers=(("b", 0.8), ("a", 0.2)), returned_model=DEFAULT_MODEL)
@@ -869,6 +880,44 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
                 t_reqs[lim] = len(_Stage1bStubHandler.requests_seen)
             self.assertEqual(t_res, {lim: expected_pair for lim in (1, 2, 3, 4)})
             self.assertEqual(t_reqs, expected_reqs)
+
+    def test_delivered_intent_logs_the_encoding_of_the_patch_sent(self):
+        owner = self.root / "messages"
+        owner.write_text("Update the two recorded digests.")
+        diff = self.root / "delivered"
+        framed = golden.framed_of(*golden.big_rows([(1, 0, golden.NEW_A), (2, 0, golden.NEW_A)]))
+        diff.write_text(framed)
+        result = self._run("intent", "--messages", str(owner), "--diff-stat", str(diff))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        request, = _Stage1bStubHandler.requests_seen
+        sent = request["state"]["text"].split("DELIVERED DIFF STAT:\n", 1)[1]
+        row, = self._logs("intent")
+        metrics = row["patch_encoding"]
+        self.assertEqual(metrics["encoding"], "golden-edits-v1")
+        self.assertEqual(metrics["raw_bytes"], len(framed.encode()))
+        self.assertEqual(metrics["encoded_bytes"], len(sent.encode()))
+        self.assertEqual(metrics["edit_count"], 2)
+        self.assertEqual(len(golden.encoded_edit_lines(sent)), 2)
+
+    def test_serial_rollback_keeps_a_leading_delegated_skip_before_two_requests(self):
+        result = self._run("prepare-rollback")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        prepared = Path(result.stdout.strip())
+        self.assertEqual(load_routing_config(prepared), with_serial_rollback_limits(load_routing_config(self.routing_file)))
+        prepared.replace(self.routing_file)
+        result = self._run(
+            "stop", "--rule", "unlinked-report", "--rule", "unverified-assertion", "--rule", "quantitative-show-work",
+            env={**self.env, "T3CODE_THREAD_ID": "thread:delegated-task:serial"},
+            stdin_text=json.dumps({"last_assistant_message": "Serial reply"}),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([list(req["questions"]) for req in _Stage1bStubHandler.requests_seen],
+                         [["unverified-assertion"], ["quantitative-show-work"]])
+        self.assertEqual([(r["rule"], r["outcome"], r["attempts"]) for r in self._logs("stop")], [
+            ("unlinked-report", "skipped-workflow", 0),
+            ("unverified-assertion", "pass", 1),
+            ("quantitative-show-work", "pass", 1),
+        ])
 
     def test_prepare_rollback_default_custom_and_failure_safety(self):
         # 1) Default path exact rollback command preserves local edits and changes only the 4 limits.
