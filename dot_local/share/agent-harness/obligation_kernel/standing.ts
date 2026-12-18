@@ -113,7 +113,6 @@ export type SnapshotBundle = {
   digests: Record<string, string>;
 };
 
-const HEX40 = /^[0-9a-f]{40}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const UTC_PATTERN = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,3})?Z$/;
 const ALLOWED_DECISIONS: StandingDecisionKind[] = ["approve-plan", "approve-adopt-intent", "approve-merge"];
@@ -141,6 +140,10 @@ const LIFECYCLE_PREFIX = /^(?:run_once_|run_onchange_|run_after_|run_before_)/;
 
 function isObj(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function isExactText(v: unknown): v is string {
+  return typeof v === "string" && v.trim() !== "" && v === v.trim();
 }
 
 function sha256Hex(text: string): string {
@@ -173,36 +176,14 @@ export function parseUtcMs(v: unknown): number | undefined {
   return new Date(ms).toISOString() === seconds + "." + fraction.padEnd(3, "0") + "Z" ? ms : undefined;
 }
 
-/** Mirrors decision.ts:64-93 safeChoiceId + normaliseChoices so creation validates exact choice fidelity. */
-export function decisionSafeChoiceId(text: string, n: number): string {
-  const id = String(text)
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 40)
-    .replace(/-+$/g, "");
-  return id === "" ? `choice-${n}` : id;
-}
-
-export function expectedDecisionChoices(raw: unknown): Array<{ value: string; description?: string; requireReason?: boolean }> {
-  const out: Array<{ value: string; description?: string; requireReason?: boolean }> = [];
-  const seen = new Set<string>(["other"]);
-  const list = Array.isArray(raw) ? raw : [];
-  list.forEach((c: any, i: number) => {
-    const text = typeof c === "string" ? c : String(c?.value ?? "");
-    const id = decisionSafeChoiceId(text, i + 1);
-    if (seen.has(id)) return;
-    seen.add(id);
-    const own = typeof c === "object" && c !== null && typeof c.description === "string" ? c.description.trim() : "";
-    const description = id !== text ? (own ? `${text} — ${own}` : text) : own;
-    const choice: { value: string; description?: string; requireReason?: boolean } = { value: id };
-    if (description !== "") choice.description = description;
-    if (typeof c === "object" && c !== null && c.requireReason === true) choice.requireReason = true;
-    out.push(choice);
-  });
-  out.push({ value: "other", description: "None of these: say what you want", requireReason: true });
-  return out;
-}
+const CANONICAL_GRANT_CHOICES = [
+  { value: "sign-grant" },
+  { value: "other", description: "None of these: say what you want", requireReason: true },
+];
+const CANONICAL_GRANT_CHOICE_VALUES = ["sign-grant", "other"];
+const CANONICAL_GRANT_CHOICE_DETAILS = [
+  { value: "other", description: "None of these: say what you want", requireReason: true },
+];
 
 /** Validate and canonicalize grant terms. Computes digest over unambiguous versioned bytes. */
 export function canonicalGrantTerms(raw: unknown): { ok: true; terms: GrantTerms; canonicalBytes: string; digest: string } | { ok: false; reason: string } {
@@ -281,7 +262,7 @@ export function verifyGrantCreation(
   const { terms, digest } = ct;
   if (!isObj(ev) || ev.schema !== 2) return { ok: false, reason: "bad-evidence-schema" };
   if (ev.workflow !== "decision") return { ok: false, reason: "wrong-workflow" };
-  if (typeof ev.ref !== "string" || typeof ev.runId !== "string" || typeof ev.waitId !== "string") {
+  if (!isExactText(ev.ref) || !isExactText(ev.runId) || !isExactText(ev.waitId)) {
     return { ok: false, reason: "missing-capture-ids" };
   }
   if (ev.ref !== `t3:${ev.runId}:decision`) return { ok: false, reason: "ref-mismatch" };
@@ -303,26 +284,9 @@ export function verifyGrantCreation(
   if (Array.isArray(ev.requestJson.links) && ev.requestJson.links.length > 0) {
     return { ok: false, reason: "links-forbidden-on-grant" };
   }
-  // Validate caller choices against decision.ts normalization traps.
+  // Require literally ["sign-grant"] from caller (no objects, altered labels, `other`, or collisions).
   const rawChoices = ev.inputJson.choices;
-  if (!Array.isArray(rawChoices) || rawChoices.length === 0) return { ok: false, reason: "empty-choices" };
-  const seenNormalized = new Set<string>();
-  let signGrantCount = 0;
-  for (let i = 0; i < rawChoices.length; i++) {
-    const c = rawChoices[i];
-    const orig = typeof c === "string" ? c : isObj(c) && typeof c.value === "string" ? c.value : null;
-    if (orig === null || orig.trim() === "") return { ok: false, reason: "malformed-choice" };
-    const norm = decisionSafeChoiceId(orig, i + 1);
-    if (orig.trim().toLowerCase() === "other" || norm === "other") {
-      return { ok: false, reason: "caller-supplied-other-forbidden" };
-    }
-    if (seenNormalized.has(norm)) return { ok: false, reason: "choice-normalization-collision" };
-    seenNormalized.add(norm);
-    if (orig === "sign-grant" && norm === "sign-grant") {
-      signGrantCount += 1;
-    }
-  }
-  if (signGrantCount !== 1 || rawChoices.length !== 1) {
+  if (!Array.isArray(rawChoices) || rawChoices.length !== 1 || rawChoices[0] !== "sign-grant") {
     return { ok: false, reason: "requires-single-literal-sign-grant" };
   }
   // Validate grant card key matching decision.ts payload.
@@ -331,33 +295,35 @@ export function verifyGrantCreation(
     return { ok: false, reason: "input-key-mismatch" };
   }
   // Captured request_json must match actual decision.ts + T3.ask output:
-  // choices is string[], choiceDetails holds choices with description/requireReason,
-  // kind is "decision", and data carries key, decision, and normaliseChoices.
-  const expectedChoices = expectedDecisionChoices(rawChoices);
-  const expectedChoiceValues = expectedChoices.map((c) => c.value);
-  const expectedChoiceDetails = expectedChoices.filter((c) => c.description !== undefined || c.requireReason === true);
+  // choices is string[], choiceDetails holds canonical `other`, kind is "decision",
+  // and data carries key, decision, recommendation, and canonical choices.
   if (ev.requestJson.kind !== "decision") {
     return { ok: false, reason: "request-kind-mismatch" };
   }
-  if (canonicalJson(ev.requestJson.choices) !== canonicalJson(expectedChoiceValues)) {
+  if (canonicalJson(ev.requestJson.choices) !== canonicalJson(CANONICAL_GRANT_CHOICE_VALUES)) {
     return { ok: false, reason: "request-choices-mismatch" };
   }
   const reqDetails = ev.requestJson.choiceDetails ?? [];
-  if (canonicalJson(reqDetails) !== canonicalJson(expectedChoiceDetails)) {
+  if (canonicalJson(reqDetails) !== canonicalJson(CANONICAL_GRANT_CHOICE_DETAILS)) {
     return { ok: false, reason: "request-choice-details-mismatch" };
   }
   const reqData = isObj(ev.requestJson.data) ? ev.requestJson.data : null;
-  if (!reqData || reqData.key !== expectedKey || canonicalJson(reqData.choices) !== canonicalJson(expectedChoices)) {
+  if (!reqData || reqData.key !== expectedKey || canonicalJson(reqData.choices) !== canonicalJson(CANONICAL_GRANT_CHOICES)) {
     return { ok: false, reason: "request-data-mismatch" };
   }
-  // Verify exact visible card text (no truncation, no altered terms, full digest, full revoke cmd, all exclusions).
+  // Verify exact visible card text and recommendation matching decision.ts title format.
   const expectedCard = formatGrantCardText(terms, digest);
   const inputDecision = typeof ev.inputJson.decision === "string" ? ev.inputJson.decision : "";
   const reqTitle = typeof ev.requestJson.title === "string" ? ev.requestJson.title : "";
   const reqDecisionData = typeof reqData.decision === "string" ? reqData.decision : "";
+  const inputRec = typeof ev.inputJson.recommendation === "string" ? ev.inputJson.recommendation : "";
+  const reqRec = typeof reqData.recommendation === "string" ? reqData.recommendation : "";
   if (inputDecision !== expectedCard) return { ok: false, reason: "input-terms-mismatch" };
   if (reqDecisionData !== expectedCard) return { ok: false, reason: "request-data-terms-mismatch" };
-  if (!reqTitle.startsWith(`${expectedKey}: ${expectedCard}`)) {
+  if (inputRec.trim() === "" || reqRec !== inputRec) {
+    return { ok: false, reason: "recommendation-mismatch" };
+  }
+  if (reqTitle !== `${expectedKey}: ${expectedCard} Recommendation: ${inputRec}`) {
     return { ok: false, reason: "visible-card-terms-missing" };
   }
   // Verify final answer is literally sign-grant and valid.
@@ -370,7 +336,7 @@ export function verifyGrantCreation(
   const creationEvidence = ev as GrantCreationEvidence;
   // Verify human signing path: click session OR exact whole-message `sign grant <id> <sha256>`.
   const sess = isObj(ev.session) ? ev.session : null;
-  if (sess !== null && typeof sess.id === "string" && sess.id !== "" && (sess.deviceType === "mobile" || sess.deviceType === "desktop")) {
+  if (sess !== null && isExactText(sess.id) && (sess.deviceType === "mobile" || sess.deviceType === "desktop")) {
     return {
       ok: true,
       grant: {
@@ -390,7 +356,7 @@ export function verifyGrantCreation(
     };
   }
   const msg = isObj(ev.ownerMessage) ? ev.ownerMessage : null;
-  if (msg === null || typeof msg.id !== "string" || msg.id === "") {
+  if (msg === null || !isExactText(msg.id)) {
     return { ok: false, reason: "missing-human-proof" };
   }
   if (consumedMessageIds.has(msg.id)) return { ok: false, reason: "replayed-message-id" };
@@ -881,18 +847,6 @@ function redactSecretsAndInternalPaths(text: string): string {
     .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9_-]{12,})\b/g, "[redacted]")
     .replace(/\b(token|secret|password|api[_-]?key|authorization)\s*[:=]\s*("[^"]*"|'[^']*'|\S+)/gi, "$1=[redacted]")
     .replace(/(?:file:\/\/)?(?:\/(?:home|Users|tmp|var\/tmp)\/[^\s,;)]+|[^\s,;)]*statev2\.sqlite)/g, "[internal-path]");
-}
-
-/** Sanitize owner-visible target pins and signed terms without arbitrary truncation or stack-frame stripping. */
-function sanitizeOwnerVisibleText(raw: unknown, opts?: { preserveNewlines?: boolean }): string {
-  let text = typeof raw === "string" ? raw : raw === null || raw === undefined ? "" : String(raw);
-  if (opts?.preserveNewlines) {
-    text = text.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, " [control-redacted] ");
-    return redactSecretsAndInternalPaths(text);
-  }
-  text = text.replace(/[\x00-\x1f\x7f]+/g, " ");
-  text = redactSecretsAndInternalPaths(text);
-  return text.replace(/\s+/g, " ").trim();
 }
 
 /** Sanitize diagnostic text for owner-facing decision cards, stripping control chars, stack frames, internal paths, and secrets. */

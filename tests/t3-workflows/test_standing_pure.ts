@@ -73,7 +73,7 @@ function testGrantTermsAndCreation(): void {
     choiceValid: true,
     session: { id: "sess-1", deviceType: "desktop" },
     ownerMessage: null,
-    inputJson: { key: "grant-fast-ci-2026-12", decision: cardText, choices: ["sign-grant"] },
+    inputJson: { key: "grant-fast-ci-2026-12", decision: cardText, recommendation: "Review terms.", choices: ["sign-grant"] },
     requestJson: {
       kind: "decision",
       title: `grant-fast-ci-2026-12: ${cardText} Recommendation: Review terms.`,
@@ -144,6 +144,16 @@ function testGrantTermsAndCreation(): void {
       verifyStoredGrantProvenance(clickOk.grant, "fast-ci-2026-12", matchingCap, makeEv({ session: null }), new Set()).ok,
       false,
     );
+    assert.equal(
+      verifyStoredGrantProvenance(
+        { ...clickOk.grant, waitId: "", creationEvidence: makeEv({ waitId: "" }) },
+        "fast-ci-2026-12",
+        { ...matchingCap, waitId: "" },
+        makeEv({ waitId: "" }),
+        new Set(),
+      ).ok,
+      false,
+    );
   }
 
   // 2. Valid human web/mobile message `sign grant <id> <sha256>`
@@ -170,9 +180,44 @@ function testGrantTermsAndCreation(): void {
   // 3. Refusals
   const badCases: Array<[string, Record<string, unknown>, Set<string>]> = [
     ["selecting-other", { choice: "other", resultJson: { choice: "other", choiceValid: true } }, new Set()],
-    ["caller-supplied-other", { inputJson: { key: "grant-fast-ci-2026-12", decision: cardText, choices: ["sign-grant", "other"] } }, new Set()],
-    ["choice-collision", { inputJson: { key: "grant-fast-ci-2026-12", decision: cardText, choices: ["sign-grant", "Sign Grant"] } }, new Set()],
-    ["links-replacing-terms", { inputJson: { key: "grant-fast-ci-2026-12", decision: cardText, choices: ["sign-grant"], links: [{ label: "doc", url: "https://example.com" }] } }, new Set()],
+    ["caller-supplied-other", { inputJson: { key: "grant-fast-ci-2026-12", decision: cardText, recommendation: "Review terms.", choices: ["sign-grant", "other"] } }, new Set()],
+    ["choice-collision", { inputJson: { key: "grant-fast-ci-2026-12", decision: cardText, recommendation: "Review terms.", choices: ["sign-grant", "Sign Grant"] } }, new Set()],
+    ["links-replacing-terms", { inputJson: { key: "grant-fast-ci-2026-12", decision: cardText, recommendation: "Review terms.", choices: ["sign-grant"], links: [{ label: "doc", url: "https://example.com" }] } }, new Set()],
+    ["empty-run-id", { runId: "", ref: "t3::decision" }, new Set()],
+    ["blank-wait-id", { waitId: "" }, new Set()],
+    ["untrimmed-wait-id", { waitId: " wait-tok-1 " }, new Set()],
+    ["altered-sign-grant-label", {
+      inputJson: { ...makeEv().inputJson, choices: [{ value: "sign-grant", description: "Do not give permission" }] },
+      requestJson: {
+        ...makeEv().requestJson,
+        choiceDetails: [{ value: "sign-grant", description: "Do not give permission" }, ...makeEv().requestJson.choiceDetails],
+        data: {
+          ...makeEv().requestJson.data,
+          choices: [{ value: "sign-grant", description: "Do not give permission" }, makeEv().requestJson.data.choices[1]],
+        },
+      },
+    }, new Set()],
+    ["altered-request-choice-details", {
+      requestJson: {
+        ...makeEv().requestJson,
+        choiceDetails: [{ value: "sign-grant", description: "Misleading" }, ...makeEv().requestJson.choiceDetails],
+      },
+    }, new Set()],
+    ["missing-recommendation", { inputJson: { key: "grant-fast-ci-2026-12", decision: cardText, choices: ["sign-grant"] } }, new Set()],
+    ["blank-recommendation", {
+      inputJson: { ...makeEv().inputJson, recommendation: "  " },
+      requestJson: {
+        ...makeEv().requestJson,
+        title: `grant-fast-ci-2026-12: ${cardText} Recommendation:   `,
+        data: { ...makeEv().requestJson.data, recommendation: "  " },
+      },
+    }, new Set()],
+    ["mismatched-recommendation", {
+      requestJson: { ...makeEv().requestJson, data: { ...makeEv().requestJson.data, recommendation: "Changed." } },
+    }, new Set()],
+    ["misleading-title-suffix", {
+      requestJson: { ...makeEv().requestJson, title: `${makeEv().requestJson.title} Nothing signed.` },
+    }, new Set()],
     ["wrong-request-kind", { requestJson: { ...makeEv().requestJson, kind: "note" } }, new Set()],
     ["altered-choice-details", { requestJson: { ...makeEv().requestJson, choiceDetails: [] } }, new Set()],
     ["mismatched-request-data-key", { requestJson: { ...makeEv().requestJson, data: { ...makeEv().requestJson.data, key: "grant-other" } } }, new Set()],
@@ -508,6 +553,258 @@ function testStandingReviewsAndSnapshot(): void {
     sha256,
   );
   assert.equal(swapped.ok, false);
+
+  // Shared builder for plan / adopt / merge vote verification and targeted negative cases.
+  const h40a = "a".repeat(40);
+  const h40b = "b".repeat(40);
+  const h40c = "c".repeat(40);
+  const diffSha = sha256("diff --git a/scripts/ci-par.py b/scripts/ci-par.py\n");
+  const makeVoteCase = (decision: "plan" | "adopt" | "merge") => {
+    const lineRef = decision === "plan" ? { file: "plan.md", line: 1 } : { file: "scripts/ci-par.py", line: 1 };
+    const snapStep = `freeze-standing-snapshot-${decision}`;
+    const snapRes: Record<string, unknown> = {
+      ok: true,
+      snapshotSha256: snap.snapshotSha256,
+      termsSha256: snap.termsSha256,
+      intentSha256: snap.intentSha256,
+      planSha256: snap.planSha256,
+      casesSha256: snap.casesSha256,
+      rosterSha256: snap.rosterSha256,
+      grantId: "g1",
+      grantDigest: "d".repeat(64),
+      repo: "cartwmic/dotfiles",
+      ...(decision === "plan"
+        ? { lineMap: snap.lineMap }
+        : { base: h40a, head: h40b, tree: h40c }),
+      ...(decision === "merge"
+        ? { diffSha256: diffSha, contractHistory: { chainSource: "wf-1", observedLedgerLength: 0 } }
+        : {}),
+    };
+    const steps: Array<Record<string, unknown>> = [
+      ...(decision === "adopt"
+        ? [{ name: "check-adopt-preconditions", kind: "step", status: "completed", startedAt: "2026-12-18T07:59:00.000Z", endedAt: "2026-12-18T07:59:01.000Z", result: { ok: true, baseSha: h40a, pinnedHead: h40b } }]
+        : decision === "merge"
+          ? [
+              { name: "check-worktree-preconditions", kind: "step", status: "completed", startedAt: "2026-12-18T07:59:00.000Z", endedAt: "2026-12-18T07:59:01.000Z", result: { ok: true, baseSha: h40a } },
+              { name: "commit-work", kind: "step", status: "completed", startedAt: "2026-12-18T07:59:10.000Z", endedAt: "2026-12-18T07:59:11.000Z", result: { ok: true, head: h40b } },
+            ]
+          : []),
+      { name: snapStep, kind: "step", status: "completed", startedAt: "2026-12-18T08:00:00.000Z", endedAt: "2026-12-18T08:00:01.000Z", result: snapRes },
+    ];
+    const reads: Array<Record<string, unknown>> = [];
+    const stagePins: Record<string, { stage: string; threadId: string; output_sha256: string }> = {};
+    const addStage = (stage: string, idx: number, result: Record<string, unknown>) => {
+      const threadId = `t-${decision}-${idx}`;
+      steps.push({ name: stage, kind: "agent", status: "completed", attempts: 1, threadId, startedAt: "2026-12-18T08:00:02.000Z", endedAt: "2026-12-18T08:00:10.000Z", result });
+      reads.push({
+        stage,
+        threadRead: {
+          thread: { threadId, runCount: 1, providerInstanceId: "inst-a" },
+          recentRuns: [{ runId: `j-${decision}-${idx}`, providerInstanceId: "inst-a", executedModel: "claude-opus-5-5", status: "completed", startedAt: "2026-12-18T08:00:03.000Z", completedAt: "2026-12-18T08:00:09.000Z" }],
+        },
+      });
+      stagePins[stage] = { stage, threadId, output_sha256: sha256(JSON.stringify(result)) };
+    };
+    if (decision === "plan") addStage("plan-check-alpha", 1, planCheckRes);
+    addStage(`scope-fit-${decision}-alpha`, 2, { fitsStandingApproval: true, citations: [lineRef], notes: "fits" });
+    addStage(`scope-excl-${decision}-alpha`, 3, {
+      exclusionsClear: true,
+      exclusionResults: [{ exclusion: "no test drops", clear: true, citations: [lineRef] }],
+      notes: "clear",
+    });
+    const expectedSnapshot: Record<string, unknown> = {
+      snapshotSha256: snap.snapshotSha256,
+      termsSha256: snap.termsSha256,
+      intentSha256: snap.intentSha256,
+      rosterSha256: snap.rosterSha256,
+      grantId: "g1",
+      grantDigest: "d".repeat(64),
+      repo: "cartwmic/dotfiles",
+      ...(decision === "plan" ? { planSha256: snap.planSha256, casesSha256: snap.casesSha256 } : {}),
+      ...(decision === "merge" ? { diffSha256: diffSha } : {}),
+    };
+    return {
+      decision,
+      isAdopt: decision === "adopt",
+      jobs: {
+        ok: true,
+        familyByModel: [{ executedModel: "claude-opus-5-5", family: "claude" }],
+        journal: {
+          run: {
+            runId: "wf-1",
+            workflow: "change",
+            status: decision === "merge" ? "completed" : "running",
+            result: decision === "merge" ? { outcome: "completed" } : null,
+          },
+          reviewers: [{ name: "alpha", instanceId: "inst-a" }],
+          steps,
+        },
+        reads,
+      },
+      liveRoster: [{ name: "alpha", instanceId: "inst-a" }],
+      exclusions: ["no test drops"],
+      snapshotStep: snapStep,
+      expectedSnapshot,
+      ...(decision === "merge" ? { expectedContractHistory: { chainSource: "wf-1", ledgerLength: 0 } } : {}),
+      stagePins,
+      target: decision === "plan"
+        ? { workflow: "wf-1", author: "change-planner", head: snap.snapshotSha256, tree: snap.planSha256, base: snap.intentSha256 }
+        : { workflow: "wf-1", author: "change-planner", base: h40a, head: h40b, tree: h40c, lines: { "scripts/ci-par.py": 10 } },
+    };
+  };
+  const repin = (vc: ReturnType<typeof makeVoteCase>, stage: string, result: Record<string, unknown>) => {
+    const st = vc.jobs.journal.steps.find((s) => s.name === stage)!;
+    st.result = result;
+    vc.stagePins[stage].output_sha256 = sha256(JSON.stringify(result));
+  };
+
+  for (const decision of ["plan", "adopt", "merge"] as const) {
+    const res = resolveStandingVotes(makeVoteCase(decision), sha256);
+    assert.equal(res.ok, true, `${decision} should pass: ${res.reason}`);
+  }
+
+  const voteNegatives: Array<[string, () => ReturnType<typeof makeVoteCase>, RegExp]> = [
+    ...(["snapshotSha256", "termsSha256", "intentSha256", "rosterSha256", "grantDigest", "planSha256", "casesSha256", "grantId", "repo"] as const).map(
+      (k): [string, () => ReturnType<typeof makeVoteCase>, RegExp] => [
+        `blank-plan-${k}`,
+        () => {
+          const vc = makeVoteCase("plan");
+          vc.expectedSnapshot[k] = "";
+          (vc.jobs.journal.steps[0].result as Record<string, unknown>)[k] = "";
+          return vc;
+        },
+        new RegExp(`mismatch on ${k}`),
+      ],
+    ),
+    ["malformed-sha-grantDigest", () => {
+      const vc = makeVoteCase("plan");
+      vc.expectedSnapshot.grantDigest = "not-hex64";
+      (vc.jobs.journal.steps[0].result as Record<string, unknown>).grantDigest = "not-hex64";
+      return vc;
+    }, /grantDigest/],
+    ["blank-merge-diffSha256", () => {
+      const vc = makeVoteCase("merge");
+      vc.expectedSnapshot.diffSha256 = "";
+      (vc.jobs.journal.steps[2].result as Record<string, unknown>).diffSha256 = "";
+      return vc;
+    }, /diffSha256/],
+    ["empty-merge-chainSource", () => {
+      const vc = makeVoteCase("merge");
+      vc.expectedContractHistory = { chainSource: "", ledgerLength: 0 };
+      (vc.jobs.journal.steps[2].result as Record<string, unknown>).contractHistory = { chainSource: "", observedLedgerLength: 0 };
+      return vc;
+    }, /contract history/],
+    ["missing-merge-chainSource", () => {
+      const vc = makeVoteCase("merge");
+      vc.expectedContractHistory = { ledgerLength: 0 } as unknown as { chainSource: string; ledgerLength: number };
+      (vc.jobs.journal.steps[2].result as Record<string, unknown>).contractHistory = { observedLedgerLength: 0 };
+      return vc;
+    }, /contract history/],
+    ["nonzero-merge-ledgerLength", () => {
+      const vc = makeVoteCase("merge");
+      vc.expectedContractHistory = { chainSource: "wf-1", ledgerLength: 1 };
+      return vc;
+    }, /contract history/],
+    ["merge-run-not-completed", () => {
+      const vc = makeVoteCase("merge");
+      vc.jobs.journal.run.status = "running";
+      return vc;
+    }, /completed change run/],
+    ["adopt-pinnedHead-mismatch", () => {
+      const vc = makeVoteCase("adopt");
+      (vc.jobs.journal.steps[0].result as Record<string, unknown>).pinnedHead = h40c;
+      return vc;
+    }, /journal head/],
+    ["adopt-bad-tree-hex", () => {
+      const vc = makeVoteCase("adopt");
+      vc.target.tree = "not-hex40";
+      (vc.jobs.journal.steps[1].result as Record<string, unknown>).tree = "not-hex40";
+      return vc;
+    }, /Git pin mismatch on tree/],
+    ["stale-plan-round-snapshot", () => {
+      const vc = makeVoteCase("plan");
+      vc.jobs.journal.steps.push({ name: "freeze-standing-snapshot-plan-r1", kind: "step", status: "completed", startedAt: "2026-12-18T08:05:00.000Z", endedAt: "2026-12-18T08:05:01.000Z", result: { ok: true } });
+      return vc;
+    }, /stale plan snapshot/],
+    ["stale-plan-round-check", () => {
+      const vc = makeVoteCase("plan");
+      vc.jobs.journal.steps.push({ name: "plan-check-alpha-r1", kind: "agent", status: "completed", startedAt: "2026-12-18T08:05:02.000Z", endedAt: "2026-12-18T08:05:05.000Z", result: planCheckRes });
+      return vc;
+    }, /stale plan snapshot/],
+    ["author-self-review", () => {
+      const vc = makeVoteCase("plan");
+      vc.target.author = "alpha";
+      return vc;
+    }, /author/],
+    ["missing-author", () => {
+      const vc = makeVoteCase("plan");
+      vc.target.author = "";
+      return vc;
+    }, /author/],
+    ["plan-check-nonempty-findings", () => {
+      const vc = makeVoteCase("plan");
+      repin(vc, "plan-check-alpha", { verdict: "pass", findings: "hidden note", deferrals: [] });
+      return vc;
+    }, /plan-check reviewer/],
+    ["fit-nonliteral-boolean", () => {
+      const vc = makeVoteCase("plan");
+      repin(vc, "scope-fit-plan-alpha", { fitsStandingApproval: "true", citations: [{ file: "plan.md", line: 1 }] });
+      return vc;
+    }, /fitsStandingApproval/],
+    ["fit-invalid-citation-line", () => {
+      const vc = makeVoteCase("adopt");
+      repin(vc, "scope-fit-adopt-alpha", { fitsStandingApproval: true, citations: [{ file: "scripts/ci-par.py", line: 99 }] });
+      return vc;
+    }, /scope-fit citations invalid/],
+    ["excl-nonliteral-boolean", () => {
+      const vc = makeVoteCase("merge");
+      repin(vc, "scope-excl-merge-alpha", { exclusionsClear: "true", exclusionResults: [{ exclusion: "no test drops", clear: true, citations: [{ file: "scripts/ci-par.py", line: 1 }] }] });
+      return vc;
+    }, /exclusionsClear/],
+    ["excl-missing-result", () => {
+      const vc = makeVoteCase("plan");
+      repin(vc, "scope-excl-plan-alpha", { exclusionsClear: true, exclusionResults: [] });
+      return vc;
+    }, /exclusionResults count/],
+    ["excl-nonclear-entry", () => {
+      const vc = makeVoteCase("adopt");
+      repin(vc, "scope-excl-adopt-alpha", { exclusionsClear: true, exclusionResults: [{ exclusion: "no test drops", clear: false, citations: [{ file: "scripts/ci-par.py", line: 1 }] }] });
+      return vc;
+    }, /missing or non-clear exclusion/],
+    ["excl-invalid-citation", () => {
+      const vc = makeVoteCase("merge");
+      repin(vc, "scope-excl-merge-alpha", { exclusionsClear: true, exclusionResults: [{ exclusion: "no test drops", clear: true, citations: [] }] });
+      return vc;
+    }, /exclusion citation invalid/],
+  ];
+  for (const [label, build, expectedReason] of voteNegatives) {
+    const res = resolveStandingVotes(build(), sha256);
+    assert.equal(res.ok, false, `expected failure for ${label}`);
+    assert.match(res.reason, expectedReason, `unexpected reason for ${label}: ${res.reason}`);
+  }
+
+  const selfOrigin = resolveStandingJobOrigin(
+    {
+      target: { workflow: "wf-1", author: "alpha" },
+      assignment: {
+        stage: "scope-fit-plan-alpha",
+        kind: "scope-fit",
+        reviewer: "alpha",
+        role: "judge",
+        attempt: 1,
+        output_sha256: sha256(JSON.stringify(fitRes)),
+        snapshotStep: "freeze-standing-snapshot-plan",
+        lineMap: snap.lineMap,
+        exclusions: ["no test drops"],
+      },
+      journal: jobs.journal,
+      threadRead: jobs.reads[1].threadRead,
+      familyByModel: jobs.familyByModel,
+    },
+    sha256,
+  );
+  assert.equal(selfOrigin.ok, false);
+  assert.match(selfOrigin.reason, /author/);
 }
 
 function testRefusalContextAndQuestionFormatting(): void {

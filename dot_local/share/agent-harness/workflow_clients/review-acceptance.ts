@@ -313,7 +313,8 @@ export function resolveStandingJobOrigin(
   if (!exactText(a.stage) || !exactText(a.reviewer) || a.role !== "judge") {
     return refuse("missing standing stage or reviewer");
   }
-  if (typeof target.author === "string" && a.reviewer === target.author) {
+  if (!exactText(target.author)) return refuse("missing standing author");
+  if (a.reviewer === target.author) {
     return refuse("reviewer cannot be the author");
   }
   const kind = a.kind;
@@ -346,7 +347,7 @@ export function resolveStandingJobOrigin(
   if (families.length !== 1 || !exactText(families[0].family)) return refuse("unknown or ambiguous executed model family");
 
   const snapName = a.snapshotStep;
-  const snapSteps = typeof snapName === "string" ? journal.steps.filter((s: any) => s?.name === snapName) : [];
+  const snapSteps = exactText(snapName) ? journal.steps.filter((s: any) => s?.name === snapName) : [];
   if (snapSteps.length !== 1 || snapSteps[0].kind !== "step" || snapSteps[0].status !== "completed") {
     return refuse("missing frozen standing snapshot step");
   }
@@ -372,7 +373,7 @@ export function resolveStandingJobOrigin(
     if (result.exclusionsClear !== true) return refuse("exclusionsClear is not literal true");
     const expectedExclusions: string[] = Array.isArray(a.exclusions) ? a.exclusions : [];
     const results: any[] = Array.isArray(result.exclusionResults) ? result.exclusionResults : [];
-    if (expectedExclusions.length === 0 || results.length !== expectedExclusions.length) {
+    if (expectedExclusions.length === 0 || !expectedExclusions.every(nonblank) || results.length !== expectedExclusions.length) {
       return refuse("exclusionResults count does not match grant exclusions");
     }
     const seenExcl = new Set<string>();
@@ -425,12 +426,14 @@ export function resolveStandingVotes(
   const liveRoster = Array.isArray(i?.liveRoster) ? i.liveRoster : null;
   const exclusions = Array.isArray(i?.exclusions) ? i.exclusions : null;
   if (!j || j.ok !== true || !journal || !run || !target || !Array.isArray(journal.steps) || !Array.isArray(journal.reviewers)
-      || !Array.isArray(j.reads) || !liveRoster || liveRoster.length === 0 || !exclusions || exclusions.length === 0) {
+      || !Array.isArray(j.reads) || !liveRoster || liveRoster.length === 0 || !exclusions || exclusions.length === 0
+      || !exclusions.every(nonblank)) {
     return refuse("missing standing vote verification inputs");
   }
   if (!exactText(target.workflow) || run.runId !== target.workflow || run.workflow !== "change") {
     return refuse("wrong workflow run");
   }
+  if (!exactText(target.author)) return refuse("missing standing author");
   if (decision === "merge") {
     const res = plain(run.result);
     if (run.status !== "completed" || !res || res.outcome !== "completed") {
@@ -449,7 +452,8 @@ export function resolveStandingVotes(
     }
   }
 
-  const snapName = typeof i.snapshotStep === "string" ? i.snapshotStep : "";
+  if (!exactText(i.snapshotStep)) return refuse("missing frozen standing snapshot in journal");
+  const snapName = i.snapshotStep;
   const snapSteps = journal.steps.filter((s: any) => s?.name === snapName);
   if (snapSteps.length !== 1 || snapSteps[0].kind !== "step" || snapSteps[0].status !== "completed") {
     return refuse("missing frozen standing snapshot in journal");
@@ -458,8 +462,13 @@ export function resolveStandingVotes(
   if (!snap || snap.ok !== true) return refuse("frozen standing snapshot failed");
   const expectedSnap = plain(i.expectedSnapshot);
   if (!expectedSnap) return refuse("missing expected snapshot bindings");
-  for (const key of ["snapshotSha256", "termsSha256", "intentSha256", "rosterSha256", "grantId", "grantDigest", "repo"]) {
-    if (typeof expectedSnap[key] !== "string" || snap[key] !== expectedSnap[key]) {
+  for (const key of ["snapshotSha256", "termsSha256", "intentSha256", "rosterSha256", "grantDigest"]) {
+    if (typeof expectedSnap[key] !== "string" || !HEX64.test(expectedSnap[key]) || snap[key] !== expectedSnap[key]) {
+      return refuse(`standing snapshot mismatch on ${key}`);
+    }
+  }
+  for (const key of ["grantId", "repo"]) {
+    if (!exactText(expectedSnap[key]) || snap[key] !== expectedSnap[key]) {
       return refuse(`standing snapshot mismatch on ${key}`);
     }
   }
@@ -471,14 +480,14 @@ export function resolveStandingVotes(
   };
   let lineMap: Record<string, unknown> | null = null;
   if (decision === "plan") {
-    if (typeof expectedSnap.planSha256 !== "string" || snap.planSha256 !== expectedSnap.planSha256) {
-      return refuse("standing snapshot mismatch on planSha256");
-    }
-    if (typeof expectedSnap.casesSha256 !== "string" || snap.casesSha256 !== expectedSnap.casesSha256) {
-      return refuse("standing snapshot mismatch on casesSha256");
+    for (const key of ["planSha256", "casesSha256"]) {
+      if (typeof expectedSnap[key] !== "string" || !HEX64.test(expectedSnap[key]) || snap[key] !== expectedSnap[key]) {
+        return refuse(`standing snapshot mismatch on ${key}`);
+      }
     }
     // Reject stale earlier rounds: no later plan snapshot or plan-check step may exist after snapSteps[0] or at a higher round index.
     const snapEnd = Date.parse(String(snapSteps[0].endedAt ?? ""));
+    if (!Number.isFinite(snapEnd)) return refuse("missing frozen standing snapshot timestamp");
     const currentRound = parsePlanRound(snapName);
     const laterPlan = journal.steps.some((s: any) => {
       if (typeof s?.name !== "string" || s.name === snapName) return false;
@@ -510,12 +519,12 @@ export function resolveStandingVotes(
       return refuse("wrong or missing journal head");
     }
     if (decision === "merge") {
-      if (typeof expectedSnap.diffSha256 !== "string" || snap.diffSha256 !== expectedSnap.diffSha256) {
+      if (typeof expectedSnap.diffSha256 !== "string" || !HEX64.test(expectedSnap.diffSha256) || snap.diffSha256 !== expectedSnap.diffSha256) {
         return refuse("standing snapshot mismatch on diffSha256");
       }
       const hist = plain(i.expectedContractHistory);
       const snapHist = plain(snap.contractHistory);
-      if (!hist || !snapHist || snapHist.chainSource !== hist.chainSource
+      if (!hist || !snapHist || !exactText(hist.chainSource) || snapHist.chainSource !== hist.chainSource
           || snapHist.observedLedgerLength !== 0 || hist.ledgerLength !== 0) {
         return refuse("contract history changed since standing merge votes");
       }
@@ -533,7 +542,7 @@ export function resolveStandingVotes(
 
   for (const reviewer of liveRoster) {
     const rName = String(reviewer.name);
-    if (typeof target.author === "string" && rName === target.author) {
+    if (rName === target.author) {
       return refuse("author cannot act as reviewer");
     }
     const required: Array<{ kind: "plan-check" | "scope-fit" | "scope-excl"; stage: string }> =
@@ -552,7 +561,9 @@ export function resolveStandingVotes(
       const steps = journal.steps.filter((s: any) => s?.name === req.stage);
       const reads = j.reads.filter((x: any) => x?.stage === req.stage);
       const pin = plain(pinsByStage[req.stage]);
-      if (steps.length !== 1 || reads.length !== 1 || !pin || pin.threadId !== steps[0].threadId) {
+      if (steps.length !== 1 || reads.length !== 1 || !pin || pin.stage !== req.stage
+          || !exactText(pin.threadId) || pin.threadId !== steps[0].threadId
+          || typeof pin.output_sha256 !== "string" || !HEX64.test(pin.output_sha256)) {
         return refuse(`standing vote ${req.stage} is missing or unpinned`);
       }
       const resolved = resolveStandingJobOrigin(
