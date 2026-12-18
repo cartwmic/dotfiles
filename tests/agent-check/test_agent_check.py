@@ -39,7 +39,17 @@ class _StubHandler(BaseHTTPRequestHandler):
 
         mode = type(self).behavior
         nth = len(type(self).requests_seen)  # this request's number, 1-based (the handlers run on threads)
-        pass_body = b'{"answers":{"q1":{"type":"noul","noul":0.05}},"usage":{"input_tokens":10,"output_tokens":0}}'
+
+        def make_resp(noul_val, in_tok=10):
+            return json.dumps(
+                {
+                    "model": body.get("model"),
+                    "answers": {k: {"type": "noul", "noul": noul_val} for k in body.get("questions", {})},
+                    "usage": {"input_tokens": in_tok, "output_tokens": 0},
+                }
+            ).encode("utf-8")
+
+        pass_body = make_resp(0.05)
         if mode == "http400":
             self.send_response(400)
             self.end_headers()
@@ -72,7 +82,7 @@ class _StubHandler(BaseHTTPRequestHandler):
             try:
                 self.send_response(200)
                 self.end_headers()
-                self.wfile.write(b'{"answers":{"q1":{"type":"noul","noul":0.96}},"usage":{"input_tokens":10,"output_tokens":0}}')
+                self.wfile.write(make_resp(0.96))
             except OSError:
                 pass
             return
@@ -91,7 +101,7 @@ class _StubHandler(BaseHTTPRequestHandler):
             try:
                 self.send_response(200)
                 self.end_headers()
-                self.wfile.write(b'{"answers":{"q1":{"type":"noul","noul":0.05}},"usage":{"input_tokens":10,"output_tokens":0}}')
+                self.wfile.write(make_resp(0.05))
             except BrokenPipeError:
                 pass
             return
@@ -111,7 +121,7 @@ class _StubHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(json.dumps({"answers": answers, "usage": {"input_tokens": 100, "output_tokens": 0}}).encode("utf-8"))
+            self.wfile.write(json.dumps({"model": body["model"], "answers": answers, "usage": {"input_tokens": 100, "output_tokens": 0}}).encode("utf-8"))
             return
 
         # Strict OpenRouter TypeSafe System One wire-format check
@@ -139,6 +149,7 @@ class _StubHandler(BaseHTTPRequestHandler):
         score = float(fixed.group(1)) if fixed else (0.96 if positive else 0.04)
         resp = json.dumps(
             {
+                "model": body["model"],
                 "answers": {"q1": {"type": "noul", "noul": score}},
                 "usage": {"input_tokens": 120, "output_tokens": 0},
             }
@@ -168,11 +179,15 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         _StubHandler.requests_seen = []
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
+        routing_file = self.root / "system1-routing.json"
+        routing_file.write_text((REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_text(encoding="utf-8"), encoding="utf-8")
         self.env = {
             **os.environ,
             "AGENT_OPS_STATE_DIR": str(self.root / "state"),
             "AGENT_OPS_LOG": str(self.root / "state/agent-check.jsonl"),
             "AGENT_HARNESS_GUARD_LOG": str(self.root / "state/guard.jsonl"),
+            "AGENT_CHECK_ROUTING_FILE": str(routing_file),
+            "AGENT_CHECK_ALLOW_TEST_LOOPBACK": "1",
             "OPENROUTER_API_BASE": f"http://127.0.0.1:{self.port}/api/v1/systemone",
             "OPENROUTER_API_KEY": "sk-or-v1-test-secret-value-12345",
             "T3CODE_THREAD_ID": "thread-test-1",
@@ -301,7 +316,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
 
         # 1Password cached helper fallback supplies key when OPENROUTER_API_KEY is unset
         op_stub = self.root / "op_read_cached.sh"
-        op_stub.write_text("#!/bin/sh\necho sk-or-v1-from-op-stub\n", encoding="utf-8")
+        op_stub.write_text("#!/bin/sh\necho sk-or-v1-test-from-op-stub\n", encoding="utf-8")
         op_stub.chmod(0o755)
         env_op = {**self.env, "OPENROUTER_API_KEY": "", "AGENT_CHECK_OP_HELPER": str(op_stub)}
         r_op = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "op1", env=env_op)
@@ -340,13 +355,14 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
     def test_all_three_approved_models_and_reject_unapproved(self):
         msg = self.root / "ok.txt"
         msg.write_text("Checked the file at path:10.")
-        for model in ("liquid/d1.3-ultra", "nace-ai/drex-max", "baseten/elephant-1"):
+        for model in ("liquid/d1.3-ultra-20261130", "nace-ai/drex-max-20261016", "baseten/elephant-1-20261021"):
             r = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--model", model)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(self._action_logs()[-1]["model"], model)
-        bad = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--model", "openai/gpt-5")
-        self.assertEqual(bad.returncode, 2)
-        self.assertIn("unapproved decision model", bad.stderr)
+        for bad_model in ("openai/gpt-5", "liquid/d1.3-ultra"):
+            bad = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--model", bad_model)
+            self.assertEqual(bad.returncode, 2)
+            self.assertIn("unapproved decision model", bad.stderr)
 
     def test_generalized_intent_check_catches_explicit_and_implicit_drops(self):
         self.assertEqual(self._run("mode", "intent-preservation", "once").returncode, 0)
@@ -500,6 +516,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             self.assertEqual((row["outcome"], row["kind"]), ("refused", "plan"))
             self.assertNotIn("requirement_index", row)
             self.assertNotIn("requirement_score", row)
+            self.assertEqual(row["input_tokens"], 220 if behavior == "naming_badshape" else 120)
         _StubHandler.behavior = "naming_fail_second"
         _StubHandler.requests_seen = []  # the stub fails the second naming request it has seen
         r = self._run(*args, "--kind", "plan", "--turn-key", "second")
@@ -699,7 +716,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertIn("claim-check: pass", r_pass.stdout)
         row = self._action_logs()[-1]
         self.assertEqual((row["action"], row["rule"], row["outcome"]), ("claim-check", "claim-check", "pass"))
-        self.assertEqual(row["model"], "liquid/d1.3-ultra")
+        self.assertEqual(row["model"], "liquid/d1.3-ultra-20261130")
         self.assertEqual(row["input_tokens"], 120)
 
         # The model sees both parts of the input, in the wire format
@@ -801,7 +818,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             self.assertEqual((out["severity"], out["recommended_action"]), (severity, action), details)
             self.assertEqual(out["summary"], f"5 agent-check errors, 2 workflow failures, 1 paused or crashed runs in the latest watchdog scan (triage: {severity})")
             self.assertEqual(len(_StubHandler.requests_seen), asked, details)
-            self.assertTrue(all(r["model"] == "liquid/d1.3-ultra" for r in _StubHandler.requests_seen))
+            self.assertTrue(all(r["model"] == "liquid/d1.3-ultra-20261130" for r in _StubHandler.requests_seen))
             row = self._action_logs()[-1]
             self.assertEqual((row["action"], row["rule"], row["outcome"]), ("triage", "watchdog-triage", severity))
             self.assertEqual(row["input_tokens"], 120 * asked)
@@ -809,9 +826,9 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         # It is not a rule: no mode, so the kill switch for every check leaves it running, and an approved model can be chosen
         self.assertEqual(self._run("mode", "all", "off").returncode, 0)
         _StubHandler.requests_seen = []
-        res = self._triage(["SIGNAL_REAL"], None, None, "--model", "nace-ai/drex-max")
+        res = self._triage(["SIGNAL_REAL"], None, None, "--model", "nace-ai/drex-max-20261016")
         self.assertEqual(json.loads(res.stdout)["severity"], "warn")
-        self.assertEqual({r["model"] for r in _StubHandler.requests_seen}, {"nace-ai/drex-max"})
+        self.assertEqual({r["model"] for r in _StubHandler.requests_seen}, {"nace-ai/drex-max-20261016"})
 
         # What the model sees is the counts and the details, with secrets scrubbed; the log keeps neither the details nor the secret
         _StubHandler.requests_seen = []
@@ -1076,7 +1093,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
 
     def test_retry_the_key_lookup_counts_against_the_deadline(self):
         op_stub = self.root / "slow_op.sh"
-        op_stub.write_text("#!/bin/sh\nsleep 1.2\necho sk-or-v1-from-slow-stub\n", encoding="utf-8")
+        op_stub.write_text("#!/bin/sh\nsleep 1.2\necho sk-or-v1-test-from-slow-stub\n", encoding="utf-8")
         op_stub.chmod(0o755)
         env = {**self.env, "OPENROUTER_API_KEY": "", "AGENT_CHECK_OP_HELPER": str(op_stub)}
         _StubHandler.behavior = "always_slow"  # an `ok` stub would pass in time and prove nothing
@@ -1308,6 +1325,8 @@ class UnvouchedArtifactTests(unittest.TestCase):
         _StubHandler.requests_seen = []
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
+        routing_file = self.root / "system1-routing.json"
+        routing_file.write_text((REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_text(encoding="utf-8"), encoding="utf-8")
         self.shartifacts = self.support.FakeShartifacts()
         self.vouched = self.root / "vouched.txt"
         self.vouched.write_text("")
@@ -1317,6 +1336,8 @@ class UnvouchedArtifactTests(unittest.TestCase):
             "AGENT_OPS_STATE_DIR": str(self.root / "state"),
             "AGENT_OPS_LOG": str(self.root / "state/agent-check.jsonl"),
             "AGENT_HARNESS_GUARD_LOG": str(self.root / "state/guard.jsonl"),
+            "AGENT_CHECK_ROUTING_FILE": str(routing_file),
+            "AGENT_CHECK_ALLOW_TEST_LOOPBACK": "1",
             "OPENROUTER_API_BASE": f"http://127.0.0.1:{self.port}/api/v1/systemone",
             "OPENROUTER_API_KEY": "sk-or-v1-test-secret-value-12345",
             "T3CODE_THREAD_ID": "thread-ua-1",
@@ -1401,8 +1422,8 @@ class UnvouchedArtifactTests(unittest.TestCase):
         class Classifier:
             def classify(self, model, question, body):
                 if classify:
-                    return classify(question, body)
-                return models.DecisionVerdict(positive="POSITIVE_CASE" in body, confidence=0.9, model=model)
+                    return classify(question.instructions, body)
+                return models.DecisionVerdict(positive="POSITIVE_CASE" in body, confidence=0.9 if "POSITIVE_CASE" in body else 0.1, model=model)
 
         class Verifier:
             def verify_path(self, path, budget_s):

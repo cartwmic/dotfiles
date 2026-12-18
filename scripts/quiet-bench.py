@@ -130,6 +130,13 @@ def thread_payload(con, row):
     }
 
 
+def quiet_command(args):
+    cmd = [args.agent_check, "quiet"]
+    if args.model:
+        cmd.extend(["--model", args.model])
+    return cmd
+
+
 def cmd_gold(args):
     path = args.gold
     rows = read_jsonl(path)
@@ -149,11 +156,12 @@ def cmd_gold(args):
                 payloads.append((r, p))
     finally:
         con.close()
+    cmd = quiet_command(args)
     for i in range(0, len(payloads), BATCH):
         chunk = payloads[i:i + BATCH]
         batches += 1
         try:
-            out = subprocess.run([args.agent_check, "quiet", "--model", args.model], input=json.dumps({"threads": [p for _, p in chunk]}), capture_output=True, text=True, timeout=600)
+            out = subprocess.run(cmd, input=json.dumps({"threads": [p for _, p in chunk]}), capture_output=True, text=True, timeout=600)
             if out.returncode == 0:
                 for v in json.loads(out.stdout).get("verdicts", []):
                     got[(v["threadId"], v["messageId"])] = v["verdict"]
@@ -366,7 +374,7 @@ def build_parser():
     g.add_argument("--gold", default=GOLD_DEFAULT)
     g.add_argument("--db", default=default_db())
     g.add_argument("--agent-check", default=os.environ.get("AGENT_CHECK_BIN") or os.path.expanduser("~/.local/bin/agent-check"))
-    g.add_argument("--model", default="liquid/d1.3-ultra")
+    g.add_argument("--model", default=None)
     r = sub.add_parser("replay-db")
     r.add_argument("thread")
     r.add_argument("--before", required=True)

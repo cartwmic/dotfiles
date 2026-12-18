@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import sys
 import time
@@ -19,7 +20,11 @@ from agent_check.adapters.openrouter import (
     OpenRouterDecisionAdapter,
     RetryingClassifier,
 )
-from agent_check.adapters.storage import FileStateAdapter, JsonlLogAdapter
+from agent_check.adapters.storage import (
+    FileStateAdapter,
+    JsonlLogAdapter,
+    load_routing_config,
+)
 from agent_check.adapters.vouch import VouchCliVerifier
 from agent_check.domain.models import (
     APPROVED_MODELS,
@@ -32,7 +37,9 @@ from agent_check.domain.models import (
     parse_candidates,
     parse_churn_input,
     parse_quiet_input,
+    validate_model,
 )
+from agent_check.domain.routing import role_for_rule
 from agent_check.usecases.engine import (
     run_bench,
     run_intent_check,
@@ -64,6 +71,13 @@ def _session_id() -> Optional[str]:
         if val:
             return val
     return None
+
+
+def _resolve_timeout(arg_timeout: Optional[float], default_ms: int) -> float:
+    val = (default_ms / 1000.0) if arg_timeout is None else arg_timeout
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) <= 0.0:
+        raise ValueError("--timeout must be a positive finite number")
+    return float(val)
 
 
 def _read_text_from_stop_stdin() -> Tuple[str, str, Optional[str], bool, Optional[str]]:
@@ -124,48 +138,48 @@ def build_parser() -> argparse.ArgumentParser:
     p_stop = sub.add_parser("stop", help="Run Stop-hook System One checks on an assistant reply.")
     p_stop.add_argument("--message-file", type=Path, help="File holding the assistant reply text.")
     p_stop.add_argument("--rule", action="append", help="Specific stop rule(s) to run.")
-    p_stop.add_argument("--model", default=DEFAULT_MODEL, help=f"Approved model ({', '.join(APPROVED_MODELS)}).")
+    p_stop.add_argument("--model", default=None, help=f"Approved model (default from routing; {', '.join(APPROVED_MODELS)}).")
     p_stop.add_argument("--turn-key", default="", help="Idempotency key for refuse-once scoping.")
-    p_stop.add_argument("--timeout", type=float, default=STOP_TIMEOUT_S, help=f"HTTP timeout seconds for one attempt (default {STOP_TIMEOUT_S:g}); one transient failure is retried.")
+    p_stop.add_argument("--timeout", type=float, default=None, help=f"HTTP timeout seconds for one attempt (default {STOP_TIMEOUT_S:g} from routing); one transient failure is retried.")
     p_stop.add_argument("--deadline", type=float, default=DEFAULT_DEADLINE_S, help=f"Wall-clock seconds for the whole run, key lookup included (default {DEFAULT_DEADLINE_S:g}).")
 
     p_intent = sub.add_parser("intent", help="Run generalized user-intent preservation check.")
     p_intent.add_argument("--messages", type=Path, required=True, help="Owner messages file.")
     p_intent.add_argument("--asks", type=Path, default=None, help="Optional ASKS / intent checklist file.")
     p_intent.add_argument("--diff-stat", type=Path, required=True, help="Delivered git diff --stat file.")
-    p_intent.add_argument("--model", default=DEFAULT_MODEL, help="Approved OpenRouter decision model.")
+    p_intent.add_argument("--model", default=None, help="Approved OpenRouter decision model (default from routing).")
     p_intent.add_argument("--turn-key", default="intent", help="Refuse-once turn key.")
-    p_intent.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds for each call (the check, then up to 3 naming calls on a plan refusal).")
+    p_intent.add_argument("--timeout", type=float, default=None, help=f"HTTP timeout seconds for each call (default {DEFAULT_TIMEOUT_S:g} from routing).")
     p_intent.add_argument("--kind", choices=INTENT_KINDS, default="delivered", help="What the third file holds: a delivered diff stat (default) or a PLAN. A plan is judged by a plan question, refused only above 0.5, and a refusal names the top requirement.")
 
     p_claim = sub.add_parser("claim-check", help="Check that cited evidence actually supports a claim.")
     p_claim.add_argument("--claim-file", type=Path, required=True, help="File holding the claim text.")
     p_claim.add_argument("--evidence-file", type=Path, required=True, help="File holding the cited evidence.")
-    p_claim.add_argument("--model", default=DEFAULT_MODEL, help="Approved OpenRouter decision model.")
+    p_claim.add_argument("--model", default=None, help="Approved OpenRouter decision model (default from routing).")
     p_claim.add_argument("--turn-key", default="", help="Refuse-once turn key (default: hash of claim + evidence).")
-    p_claim.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds.")
+    p_claim.add_argument("--timeout", type=float, default=None, help=f"HTTP timeout seconds (default {DEFAULT_TIMEOUT_S:g} from routing).")
 
     p_triage = sub.add_parser("triage", help="Triage the watchdog's candidates (JSON on stdin) into severity and action; prints JSON.")
-    p_triage.add_argument("--model", default=DEFAULT_MODEL, help="Approved OpenRouter decision model.")
-    p_triage.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds per question.")
+    p_triage.add_argument("--model", default=None, help="Approved OpenRouter decision model (default from routing).")
+    p_triage.add_argument("--timeout", type=float, default=None, help=f"HTTP timeout seconds (default {DEFAULT_TIMEOUT_S:g} from routing).")
 
     pragmatism = sub.add_parser("pragmatism", help="Check intent against a cumulative diff summary on stdin. Prints clear or reassess.")
-    pragmatism.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S)
+    pragmatism.add_argument("--timeout", type=float, default=None, help=f"HTTP timeout seconds (default {DEFAULT_TIMEOUT_S:g}).")
 
     p_churn = sub.add_parser("churn", help="Say whether a plan, gap or review loop is making progress (JSON on stdin); prints JSON. Kill switch: mode churn-judge off.")
-    p_churn.add_argument("--model", default=DEFAULT_MODEL, help="Approved OpenRouter decision model.")
-    p_churn.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds per question.")
+    p_churn.add_argument("--model", default=None, help="Approved OpenRouter decision model (default from routing).")
+    p_churn.add_argument("--timeout", type=float, default=None, help=f"HTTP timeout seconds (default {DEFAULT_TIMEOUT_S:g} from routing).")
 
     p_quiet = sub.add_parser("quiet", help="Judge quiet threads: done, waiting, handoff or unclear (JSON on stdin, at most 20 threads); prints JSON verdicts and the threads whose call failed.")
-    p_quiet.add_argument("--model", default=DEFAULT_MODEL, help="Approved OpenRouter decision model.")
-    p_quiet.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds per question.")
+    p_quiet.add_argument("--model", default=None, help="Approved OpenRouter decision model (default from routing).")
+    p_quiet.add_argument("--timeout", type=float, default=None, help=f"HTTP timeout seconds (default {DEFAULT_TIMEOUT_S:g} from routing).")
 
-    p_bench = sub.add_parser("bench", help="Evaluate a rule against a >=40y/40n gold set (>=90%% precision).")
+    p_bench = sub.add_parser("bench", help="Evaluate a rule against a >=40y/40n gold set (>=90%% precision and >=90%% recall).")
     p_bench.add_argument("--rule", required=True, help="Rule name to benchmark.")
     p_bench.add_argument("--gold", type=Path, required=True, help="JSONL gold set file.")
-    p_bench.add_argument("--model", default=DEFAULT_MODEL, help="Approved OpenRouter decision model.")
+    p_bench.add_argument("--model", default=None, help="Approved OpenRouter decision model (default from routing).")
     p_bench.add_argument("--promote", action="store_true", help="Promote rule to 'once' if eligible.")
-    p_bench.add_argument("--timeout", type=float, default=STOP_TIMEOUT_S, help=f"HTTP timeout seconds for one attempt (default {STOP_TIMEOUT_S:g}); one transient failure is retried.")
+    p_bench.add_argument("--timeout", type=float, default=None, help=f"HTTP timeout seconds for one attempt (default {STOP_TIMEOUT_S:g} from routing); one transient failure is retried.")
     p_bench.add_argument("--kind", choices=INTENT_KINDS, default="delivered", help="plan: bench intent-preservation with the plan question and the strict > 0.5 line (the gold rows are plan-shaped).")
     p_bench.add_argument("--deadline", type=float, default=DEFAULT_DEADLINE_S, help=f"Wall-clock seconds for each question, retries included (default {DEFAULT_DEADLINE_S:g}).")
     return p
@@ -218,6 +232,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"updated {', '.join(updated)} -> {args.value}")
             return 0
 
+        if args.cmd != "pragmatism":
+            role = role_for_rule(args.rule) if args.cmd == "bench" else args.cmd
+            route = load_routing_config().role(role).require_active()
+            args.model = validate_model(args.model if args.model is not None else route.model)
+            args.timeout = _resolve_timeout(args.timeout, route.max_latency_ms)
+
         if args.cmd == "churn":
             mode = state.get_mode(CHURN_JUDGE, CHURN_DEFAULT_MODE)
             data = None
@@ -237,6 +257,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 now_utc=_utc_now,
                 now_ms=_ms_now,
                 new_id=_new_id,
+                route=route,
             )
             print(json.dumps({"verdict": result.verdict, "summary": result.summary, "source": result.source}, separators=(",", ":")))
             return 0
@@ -248,7 +269,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 raise ValueError("quiet: stdin is not JSON") from None  # never echo the input
 
             def quiet_classifier() -> OpenRouterDecisionAdapter:
-                # The adapter's constructor never raises: with no key it sets api_key to "" and only classify() raises. Fail here, once, so no thread is attempted and none is blamed.
+                # With no key it sets api_key to "" and only classify() raises. Fail here, once, so no thread is attempted and none is blamed.
                 adapter = OpenRouterDecisionAdapter(timeout_s=args.timeout)
                 if not adapter.api_key:
                     raise RuntimeError("missing OPENROUTER_API_KEY")
@@ -263,6 +284,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 now_utc=_utc_now,
                 now_ms=_ms_now,
                 new_id=_new_id,
+                route=route,
             )
             print(
                 json.dumps(
@@ -275,8 +297,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
             return 0
 
-        classifier = OpenRouterDecisionAdapter(timeout_s=args.timeout)
         if args.cmd == "pragmatism":
+            classifier = OpenRouterDecisionAdapter(timeout_s=_resolve_timeout(args.timeout, int(DEFAULT_TIMEOUT_S * 1000)))
             data = json.load(sys.stdin)
             if not isinstance(data, dict) or not all(isinstance(data.get(k), str) and data[k].strip() for k in ("intent", "summary")):
                 raise ValueError("pragmatism requires intent and summary")
@@ -295,14 +317,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 action_id=_new_id(), utc=_utc_now(), action=args.cmd, rule="", playbook_id="", model=result.model,
                 mode="", outcome=outcome, confidence=result.confidence, duration_ms=int((time.monotonic() - started) * 1000),
                 session=session, input_tokens=result.input_tokens, output_tokens=result.output_tokens, cost_usd=result.cost_usd,
+                returned_model=result.returned_model,
             )
             print(outcome)
             return 0
 
-        if args.cmd in ("stop", "bench"):
-            # Shared by both: one retry of a transient failure inside one wall-clock deadline (stop: whole run; bench: each question).
-            classifier = RetryingClassifier(
-                classifier,
+        def retrying_classifier() -> RetryingClassifier:
+            return RetryingClassifier(
+                OpenRouterDecisionAdapter(timeout_s=args.timeout),
                 timeout_s=args.timeout,
                 deadline_s=args.deadline,
                 started_at=started if args.cmd == "stop" else None,
@@ -343,7 +365,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 rules=args.rule,
                 session=session,
                 turn_key=turn_key,
-                classifier=classifier,
+                classifier=retrying_classifier(),
                 state=state,
                 log=log,
                 now_utc=_utc_now,
@@ -352,6 +374,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 verifier=VouchCliVerifier(),
                 cwd=stop_cwd,
                 remaining_s=lambda: (started + args.deadline) - time.monotonic(),  # the same wall-clock limit the classifier's retry wrapper keeps
+                route=route,
             )
             refused = [o for o in outcomes if o.exit_code != 0]
             for o in refused:
@@ -367,13 +390,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 model=args.model,
                 session=session,
                 turn_key=args.turn_key,
-                classifier=classifier,
+                classifier=OpenRouterDecisionAdapter(timeout_s=args.timeout),
                 state=state,
                 log=log,
                 now_utc=_utc_now,
                 now_ms=_ms_now,
                 new_id=_new_id,
                 kind=args.kind,
+                route=route,
             )
             if outcome.exit_code != 0:
                 print(outcome.message, file=sys.stderr)
@@ -400,12 +424,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 model=args.model,
                 session=session,
                 turn_key=turn_key,
-                classifier=classifier,
+                classifier=OpenRouterDecisionAdapter(timeout_s=args.timeout),
                 state=state,
                 log=log,
                 now_utc=_utc_now,
                 now_ms=_ms_now,
                 new_id=_new_id,
+                route=route,
             )
             if outcome.exit_code != 0:
                 print(outcome.message, file=sys.stderr)
@@ -422,11 +447,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 candidates=candidates,
                 model=args.model,
                 session=session,
-                classifier=classifier,
+                classifier=OpenRouterDecisionAdapter(timeout_s=args.timeout),
                 log=log,
                 now_utc=_utc_now,
                 now_ms=_ms_now,
                 new_id=_new_id,
+                route=route,
             )
             print(
                 json.dumps(
@@ -442,7 +468,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 model=args.model,
                 samples=samples,
                 promote=args.promote,
-                classifier=classifier,
+                classifier=retrying_classifier(),
                 state=state,
                 log=log,
                 now_utc=_utc_now,
@@ -450,13 +476,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 new_id=_new_id,
                 session=session,
                 kind=args.kind,
+                route=route,
             )
             status = "ELIGIBLE" if res.eligible else "NOT_ELIGIBLE"
             print(
                 f"{status} rule={res.rule} model={res.model} "
                 f"pos={res.positives} neg={res.negatives} "
-                f"tp={res.true_positives} fp={res.false_positives} "
-                f"precision={res.precision:.3f} ({res.reason})"
+                f"tp={res.true_positives} fp={res.false_positives} fn={res.false_negatives} "
+                f"precision={res.precision:.3f} recall={res.recall:.3f} ({res.reason})"
             )
             return 0 if res.eligible else 2
     except RuntimeError as exc:
@@ -469,7 +496,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             action=args.cmd,
             rule="",
             playbook_id="",
-            model=getattr(args, "model", ""),
+            model=getattr(args, "model", None) or "",
             mode="",
             outcome="invalid-arg",
             confidence=None,

@@ -13,6 +13,7 @@ import { type TestContext, test } from "node:test";
 import { agentCheckBin, checkStop, lastAssistantText, lastStopReason, register, type Run } from "./index.ts";
 
 const CLI = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..", "dot_local", "bin", "executable_agent-check");
+const SEED_ROUTING = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..", "dot_config", "private_agent-harness", "create_system1-routing.json");
 
 const scratch = (t: TestContext): string => {
 	const dir = mkdtempSync(join(tmpdir(), "ac-pi-"));
@@ -154,13 +155,16 @@ test("only a clean end with text is checked", async (t) => {
 	assert.equal(f.calls.length, 0);
 });
 
-/** A stub of the OpenRouter System One endpoint: every question gets `noul`. */
+/** A stub of the OpenRouter System One endpoint: every requested question gets `noul`, echoing `body.model`. */
 const stubModel = async (t: TestContext, noul: number) => {
 	const server = createServer((req, res) => {
-		req.resume();
+		const chunks: Buffer[] = [];
+		req.on("data", (chunk: Buffer) => chunks.push(chunk));
 		req.on("end", () => {
+			const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { model: string; questions: Record<string, unknown> };
+			const answers = Object.fromEntries(Object.keys(body.questions ?? {}).map((k) => [k, { type: "noul", noul }]));
 			res.setHeader("content-type", "application/json");
-			res.end(JSON.stringify({ answers: { q1: { type: "noul", noul } }, usage: { input_tokens: 10, output_tokens: 0 } }));
+			res.end(JSON.stringify({ model: body.model, answers, usage: { input_tokens: 10, output_tokens: 0 } }));
 		});
 	});
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -168,16 +172,22 @@ const stubModel = async (t: TestContext, noul: number) => {
 	return `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/v1/systemone`;
 };
 
-const cliEnv = (dir: string, base: string): NodeJS.ProcessEnv => ({
-	...process.env,
-	AGENT_CHECK_BIN: CLI,
-	AGENT_OPS_STATE_DIR: join(dir, "state"),
-	AGENT_OPS_LOG: join(dir, "state", "agent-check.jsonl"),
-	AGENT_HARNESS_GUARD_LOG: join(dir, "state", "guard.jsonl"),
-	OPENROUTER_API_BASE: base,
-	OPENROUTER_API_KEY: "sk-or-v1-test-key-not-real-0123456789",
-	T3CODE_THREAD_ID: "thread-ac-pi",
-});
+const cliEnv = (dir: string, base: string): NodeJS.ProcessEnv => {
+	const routingFile = join(dir, "system1-routing.json");
+	writeFileSync(routingFile, readFileSync(SEED_ROUTING, "utf8"));
+	return {
+		...process.env,
+		AGENT_CHECK_BIN: CLI,
+		AGENT_OPS_STATE_DIR: join(dir, "state"),
+		AGENT_OPS_LOG: join(dir, "state", "agent-check.jsonl"),
+		AGENT_HARNESS_GUARD_LOG: join(dir, "state", "guard.jsonl"),
+		AGENT_CHECK_ROUTING_FILE: routingFile,
+		AGENT_CHECK_ALLOW_TEST_LOOPBACK: "1",
+		OPENROUTER_API_BASE: base,
+		OPENROUTER_API_KEY: "sk-or-v1-test-key-not-real-0123456789",
+		T3CODE_THREAD_ID: "thread-ac-pi",
+	};
+};
 
 const modeRows = (dir: string): Record<string, unknown>[] => {
 	const file = join(dir, "state", "agent-check.jsonl");

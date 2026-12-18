@@ -3,7 +3,7 @@
 Standalone personal-only CLI (`~/.local/bin/agent-check`) and layered Python stdlib package (`~/.local/share/agent-harness/agent_check/`) for System One OpenRouter decision-model checks.
 
 ## Architecture (§2, §3, §7)
-- `domain/models.py` — pure value types, approved model allowlist, built-in rule specs, and bench precision math. Zero I/O imports.
+- `domain/models.py` — pure value types, approved model allowlist, built-in rule specs, and bench precision and recall math. Zero I/O imports.
 - `usecases/engine.py` — pure orchestration over `ClassifierPort`, `StatePort`, and `LogPort`. Zero I/O imports.
 - `usecases/triage.py` — pure watchdog triage over `ClassifierPort` and `LogPort` (no `StatePort`: triage has no mode). Zero I/O imports.
 - `usecases/churn.py` — pure churn judge over `ClassifierPort` and `LogPort` (its mode is read by the CLI and passed in). Zero I/O imports.
@@ -14,37 +14,43 @@ Standalone personal-only CLI (`~/.local/bin/agent-check`) and layered Python std
 - `adapters/cli.py` — CLI parser, Claude Code Stop-hook stdin JSON reader (`stop_hook_active`, `session_id`, `last_assistant_message`), and exit-code mapping.
 
 ## Approved OpenRouter Decision Models
-- Default: `liquid/d1.3-ultra`
-- Also approved: `nace-ai/drex-max`, `baseten/elephant-1`, `nace-ai/drex-max-v2`
-- Any other model ID is rejected with exit code `2` and logged as `outcome: "invalid-arg"`.
+Use the 15 exact dated IDs in `domain/models.py` (`APPROVED_MODELS`). The default for every route, including churn, is `liquid/d1.3-ultra-20261130`. This replaces all earlier undated defaults. An alias, fallback or unknown model exits 2 before dispatch.
 
-## OpenRouter System One Wire Contract
-- Endpoint: `POST https://openrouter.ai/api/v1/systemone` (overridable via `OPENROUTER_API_BASE`).
+## OpenRouter System One Wire Contract & Pinning
+- Endpoint: `POST https://openrouter.ai/api/v1/systemone`. Production mode rejects every other URL (other scheme, host, port, path, query, fragment, userinfo, and loopback) before key lookup or HTTP dispatch. Loopback `http://(127.0.0.1|localhost|[::1]):<port>/api/v1/systemone` is permitted only with explicit test opt-in (`AGENT_CHECK_ALLOW_TEST_LOOPBACK=1` or unit-test `allow_loopback=True`) and an explicit test credential (`sk-or-v1-test-...` or `test-...`); non-test keys on loopback are rejected before dispatch.
+- Redirects: HTTP 3xx redirects are never followed (`ResponseValidationError`, permanent error, never retried).
 - Auth: `Authorization: Bearer <key>`. Key resolution order:
   1. `OPENROUTER_API_KEY` environment variable.
-  2. Cached 1Password helper `~/.local/user_scripts/op_read_cached.sh` (overridable via `AGENT_CHECK_OP_HELPER`) reading `op://developer/OpenRouter key - eval-system-one/credential` (overridable via `AGENT_CHECK_OP_REF`; disabled when `AGENT_CHECK_DISABLE_OP=1`).
-- Request body:
+  2. Cached 1Password helper `~/.local/user_scripts/op_read_cached.sh` (overridable via `AGENT_CHECK_OP_HELPER`) reading `op://developer/OpenRouter key - eval-system-one/credential` (overridable via `AGENT_CHECK_OP_REF`; disabled when `AGENT_CHECK_DISABLE_OP=1`). Never invoked when targeting loopback unless `AGENT_CHECK_OP_HELPER` is explicitly set.
+- Request body (per-question contrastive `criteria` from routing config on both single and batched calls; no fallback/provider fields):
   ```json
   {
-    "model": "liquid/d1.3-ultra",
+    "model": "liquid/d1.3-ultra-20261130",
     "state": {"text": "<text>"},
     "questions": {
       "q1": {
         "type": "noul",
         "instructions": "<question>",
-        "criteria": {"true": "yes, the condition holds", "false": "no, the condition does not hold"}
+        "criteria": {"true": "<contrastive true>", "false": "<contrastive false>"}
       }
     }
   }
   ```
-- Response body:
+- Response validation:
   ```json
   {
+    "model": "liquid/d1.3-ultra-20261130",
     "answers": {"q1": {"type": "noul", "noul": 0.95}},
     "usage": {"input_tokens": 120, "output_tokens": 0}
   }
   ```
-  `noul >= 0.5` is positive (`confidence = noul`).
+  Requires duplicate-key-free JSON object, `returned_model == requested_model` before reading any score, exact expected answer key set (no missing or extra keys), and non-bool finite numeric `noul` in `[0.0, 1.0]`. Any violation raises `ResponseValidationError` (permanent, never retried, never split into single-question retries), discards the entire response, preserves safe `returned_model`/`usage` evidence without raw bodies, and follows the command's existing error path.
+
+## Editable System One Routing (`system1-routing.json`)
+- Seeded on personal profile once at `~/.config/agent-harness/system1-routing.json` from `dot_config/private_agent-harness/create_system1-routing.json` without overwriting local edits (overridable via `AGENT_CHECK_ROUTING_FILE`).
+- Read and validated once per check invocation (`schema_version: 1`, exact required roles `stop`, `churn`, `quiet`, `triage`, `intent`, `claim-check`, approved dated models, `status` `active`|`disabled`, `1 <= batch_limit <= 16`, `max_latency_ms > 0`, `calibrator: {"type": "identity"}`, finite `0.0 <= t_low <= t_high <= 1.0`, exact required question IDs with non-empty instructions and contrastive `criteria.true != criteria.false`). Invalid or disabled routes fail before dispatch (exit `2`, `invalid-arg`).
+- Use the route's timeout and model unless explicitly overridden. The threshold is `t_high` (default 0.5), inclusive except for strict plan checks. `t_low` and `batch_limit` are reserved. Stop, churn, quiet and triage keep their serial short circuits. Intent still names requirements in groups of up to 16.
+- An absent default file uses the same built-in settings. Move an edited file aside to restore them. An explicitly selected file must exist.
 
 ## Built-in Rules & Modes
 Three of the four stop rules and `intent-preservation` start in `once` mode (`unvouched-artifact` ships in `count`, see below): the first flagged reply or intent check of a turn is refused (exit 2) and the retry of that turn goes through (`let-through`). Each was graduated rule by rule (`default_mode=CheckMode.ONCE` on its `RuleSpec` in `domain/models.py`) after its gold set benched `ELIGIBLE` against the real model (2026-12-03: unverified-assertion, quantitative-show-work and unlinked-report precision 1.000 on 40y/40n; intent-preservation 0.961 precision, 98.0% recall on 50y/50n: that bench held 100 short diff stats with the gap spelled out and no plan, so it says nothing about plans; `agent-check intent --kind plan` has its own gold set, see "Plan intent check"). The `RuleSpec` dataclass default stays `count`, so a new rule starts in shadow mode (logging, exit 0) until it earns its own line.
@@ -97,7 +103,7 @@ A sign-off document must not reach the owner unvouched, on a publish (the `shart
 - Input: `{"kind": "plan"|"gaps"|"review", "rounds": [{"round": n, "findings": ["..."], "diff": "...", "diffStat": "..."}, ...]}`. Rounds are oldest first; the last is the current round. At least 2 rounds. Anything malformed (or one round) exits `2` as `invalid-arg`.
 - Step 0, no model call, no key needed: whitespace is normalised. If the current round's findings (normalised, sorted, hashed) equal any earlier round's, the verdict is `churn`, source `hash`. Else an empty current diff is `churn`, source `no-op`. Both apply only while the current round still has findings (no findings left is not churn). This catches A -> B -> A over three rounds.
 - Step 1: only after step 0 does not decide. The model sees the last 6 rounds, capped (40 findings of 400 chars, 6000 chars per diff, `diffStat` whole) and scrubbed of secrets. It answers up to three yes/no questions, in order: `repeat` (do the current findings substantially repeat an earlier round's), `oscillate` (does the current diff undo an earlier change), `fewer` (are fewer problems left, or the earlier ones resolved). `oscillate` yes is `churn` (the third question is then not asked). Otherwise: repeat yes, fewer no is `churn`; repeat yes, fewer yes is `progress`; repeat no, fewer yes is `progress`; repeat no, fewer no is `uncertain`. `summary` is fixed text, never written by the model.
-- Model and key: the same `OpenRouterDecisionAdapter` and approved models as `triage` (default `liquid/d1.3-ultra`). The adapter, and so the 1Password key lookup, is created only when step 0 did not decide and the mode is not `off`.
+- Model and key: the same `OpenRouterDecisionAdapter` and approved models as `triage` (default `liquid/d1.3-ultra-20261130`). The adapter, and so the 1Password key lookup, is created only when step 0 did not decide and the mode is not `off`.
 - Fails soft: a classifier error, timeout or missing key is verdict `uncertain`, source `error`, exit `0`, log outcome `error`. It never blocks work.
 - **Kill switch:** the judge is `churn-judge`. It is not in `ALL_RULES`, so `mode all`, bench and the stop hooks never touch it. `agent-check mode churn-judge off|count|once|always|default` sets it; the default is `always` (on) and only `off` changes anything. With `off` the CLI prints exactly `{"verdict":"uncertain","summary":"skipped-off","source":"off"}`, exits `0`, reads no stdin and builds no model adapter. `agent-check mode churn-judge` (no value) prints `churn-judge<TAB><mode>`. `mode status` prints a `churn-judge` line only when its mode is not the default, so the rule list stays as it was and an `off` is visible. Undo: `agent-check mode churn-judge default`.
 - Logs one `action: "churn"`, `rule: "churn-judge"` row per call (§14 fields); `outcome` is the verdict, `error`, or `skipped-off`. Findings and diffs are never logged.
@@ -217,12 +223,12 @@ The action log is append-only, so one test row left in it (the triage row `f19fb
 ## Bench Promotion Gate
 - Shipped gold sets, six: one per Stop rule (`gold/unverified-assertion.jsonl`, `gold/quantitative-show-work.jsonl`, `gold/unlinked-report.jsonl`, `gold/unvouched-artifact.jsonl`, each 40 positives and 40 negatives; `unvouched-artifact` benches the classifier stage only, the verifier is deterministic and has its own tests: the positives are the flagged case for that rule, unverified claims, a number with no working shown, a report with no link; the negatives are the same kind of text done properly) and `gold/intent-preservation.jsonl` (50 and 50, owner intent beside a delivery that dropped part of it or kept all of it) and `gold/intent-preservation-plan.jsonl` (40 and 40, plan-shaped, benched with `--kind plan`; see "Plan intent check"). A test checks each file's schema, balance and duplicates and that `bench` reads it. Run `agent-check bench --rule <rule> --gold <path>` (`--kind plan` for the plan set).
 - Gold JSONL rows: `{"text": "...", "expected": true|false}`.
-- Eligible iff `positives >= 40`, `negatives >= 40`, and `precision = tp / (tp + fp) >= 0.90`.
+- For every new bench, including artifact graduation, eligible iff `positives >= 40`, `negatives >= 40`, `precision = tp / (tp + fp) >= 0.90` and `recall = tp / positives >= 0.90`.
 - Does not mutate modes unless `--promote` is passed (which promotes the rule to `once`).
 
 ## Logs (§14)
 - Action log: `${AGENT_OPS_LOG:-${XDG_STATE_HOME:-~/.local/state}/agent-ops/agent-check.jsonl}`.
-  Fields: `action_id`, `utc`, `action`, `rule`, `playbook_id`, `model`, `mode`, `outcome`, `confidence`, `duration_ms`, `input_tokens`, `output_tokens`, `cost_usd`, `session`, `error`. Rows of a plan `intent` check and a plan `bench` also carry `kind: "plan"`; a plan row that named a requirement carries `requirement_index` (1-based) and `requirement_score`. A delivered `intent` row whose patch was golden-encoded carries `patch_encoding` (metrics only, see "Golden edit encoding"). All these keys are written only when set, so every other row is byte for byte as before. Never logs secrets or raw prompt/reply bodies, and never a requirement's text.
-- Returned model (delivered `intent` rows only): `returned_model` is the model name the response gave, next to `model` (still the requested ID). It is written only when it has a model-slug shape (optional `~`, optional `vendor/`, optional `:variant`, no URL, query or account-like segment such as `user123`) and passes the secret scrub; the check is fixed in `adapters/openrouter.py`. `returned_model_omitted: true` means the response named a model that failed that check, so the name is withheld. Neither key means the response named none. Logged only: it never changes a verdict, a retry or a refusal.
+  Fields: `action_id`, `utc`, `action`, `rule`, `playbook_id`, `model`, `mode`, `outcome`, `confidence`, `duration_ms`, `input_tokens`, `output_tokens`, `cost_usd`, `session`, `error`. Rows of a plan `intent` check and a plan `bench` also carry `kind: "plan"`; a plan row that named a requirement carries `requirement_index` (1-based) and `requirement_score`. A delivered `intent` row whose patch was golden-encoded carries `patch_encoding` (metrics only, see "Golden edit encoding"). These keys are written only when set. Never logs secrets or raw prompt/reply bodies, and never a requirement's text.
+- The log records retries and safe returned model IDs alongside the requested model. Unsafe names are withheld with `returned_model_omitted: true`. Missing or mismatched identities invalidate the response.
 - HTTP 429 diagnostic (delivered `intent` only): the error row and the message stay `openrouter HTTP 429`. The CLI prints one more stderr line, `rate-limit: {...}`, with `status`, `provider_name`, `provider_code`, `error_type`, `limit_source` (only from the fixed lists in `adapters/openrouter.py`), the `ratelimit_*` numbers, `retry_after_s` or `retry_after_utc`, and `omitted` (field names only, for present values that did not pass). Missing fields are absent, not guessed. Lists widen only by a reviewed change made in `adapters/openrouter.py`; the TS client checks shape only. The line reaches only the workflow client and merge-gate's private `check-plan` row as `rate_limit`; it is never in a public message.
 - Unified refusal log: `${AGENT_HARNESS_GUARD_LOG:-${XDG_STATE_HOME:-~/.local/state}/agent-harness/guard.jsonl}` (matches `executable_agent-refuse` schema verbatim).

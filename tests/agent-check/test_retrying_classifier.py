@@ -44,7 +44,7 @@ class FakeInner:
         return item
 
 
-OK = DecisionVerdict(positive=False, confidence=0.04, model="liquid/d1.3-ultra")
+OK = DecisionVerdict(positive=False, confidence=0.04, model="liquid/d1.3-ultra-20261130")
 
 
 class ClassifyErrorTests(unittest.TestCase):

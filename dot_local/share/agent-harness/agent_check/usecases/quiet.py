@@ -9,15 +9,19 @@ from agent_check.domain.models import (
     QUIET_CUT_HEAD,
     QUIET_CUT_TAIL,
     QUIET_MAX_ERRORS_IN_A_ROW,
-    QUIET_Q_DONE,
-    QUIET_Q_HANDOFF,
-    QUIET_Q_WAIT,
     QuietError,
     QuietThread,
     QuietVerdict,
     validate_model,
 )
-from agent_check.usecases.engine import ClassifierPort, LogPort, scrub_secrets
+from agent_check.domain.routing import RoleRoute, default_routing_config
+from agent_check.usecases.engine import (
+    BatchUsage,
+    ClassifierPort,
+    LogPort,
+    ask_question,
+    scrub_secrets,
+)
 
 QUIET_RULE = "quiet-judge"
 _FROM_WORDS = {"owner": "the human owner (Michael)", "other-agent": "another agent", "agent": "the thread's own agent", "unknown": "an unknown sender"}
@@ -63,16 +67,19 @@ def run_quiet(
     now_utc: Callable[[], str],
     now_ms: Callable[[], int],
     new_id: Callable[[], str],
+    route: Optional[RoleRoute] = None,
 ) -> Tuple[List[QuietVerdict], List[QuietError]]:
-    """Verdicts for the threads whose ladder finished, and `errors` for the threads whose own call failed. A thread never attempted (the batch stopped, or there was no key) is in neither list.
-    Never raises for a model or key failure: that is an `error` log row. Only a bad model name raises (ValueError). One log row per attempted thread, however many questions ran; no key is one row per run."""
+    """Verdicts for the threads whose check finished, and `errors` for the threads whose own call failed. A thread never attempted (the batch stopped, or there was no key) is in neither list.
+    Never raises for a model or key failure: that is an `error` log row. Only a bad model/route raises (ValueError). One log row per attempted thread; no key is one row per run."""
     validate_model(model)
+    active_route = (route or default_routing_config().role("quiet")).require_active()
     verdicts: List[QuietVerdict] = []
     errors: List[QuietError] = []
     if not threads:
         return verdicts, errors
 
-    def record(outcome: str, sess: Optional[str], t0: int, tin: int, tout: int, cost: float, error: Optional[str] = None) -> None:
+    def record(outcome: str, sess: Optional[str], t0: int, usage: BatchUsage, error: Optional[str] = None, *, with_usage: bool = True) -> None:
+        extra = usage.log_kwargs() if with_usage else {}
         log.record_action(
             action_id=new_id(),
             utc=now_utc(),
@@ -86,47 +93,35 @@ def run_quiet(
             duration_ms=now_ms() - t0,
             session=sess,
             error=error,
-            input_tokens=tin,
-            output_tokens=tout,
-            cost_usd=round(cost, 8),
+            **extra,
         )
 
     try:
         classifier = get_classifier()
     except Exception as exc:  # no key: one error row for the run, no thread attempted and none named
-        record("error", session, now_ms(), 0, 0, 0.0, scrub_secrets(str(exc))[:240])
+        record("error", session, now_ms(), BatchUsage(), scrub_secrets(str(exc))[:240], with_usage=False)
         return verdicts, errors
 
     in_a_row = 0
     for t in threads:
         t0 = now_ms()
-        tin = tout = 0
-        cost = 0.0
+        usage = BatchUsage()
         text = _model_text(t)
-
-        def ask(question: str) -> bool:
-            nonlocal tin, tout, cost
-            v = classifier.classify(model, question, text)
-            tin += v.input_tokens
-            tout += v.output_tokens
-            cost += v.cost_usd
-            return v.positive
-
         try:
-            if ask(QUIET_Q_DONE):
+            if ask_question(classifier, model, active_route, "done", text, usage):
                 verdict = "done"
-            elif not ask(QUIET_Q_WAIT):
+            elif not ask_question(classifier, model, active_route, "wait", text, usage):
                 verdict = "unclear"
             else:
-                verdict = "handoff" if ask(QUIET_Q_HANDOFF) else "waiting"
+                verdict = "handoff" if ask_question(classifier, model, active_route, "handoff", text, usage) else "waiting"
         except Exception as exc:
-            record("error", t.thread_id, t0, tin, tout, cost, scrub_secrets(str(exc))[:240])
+            record("error", t.thread_id, t0, usage, scrub_secrets(str(exc))[:240])
             errors.append(QuietError(t.thread_id, t.message_id, t.step))
             in_a_row += 1
             if in_a_row >= QUIET_MAX_ERRORS_IN_A_ROW:
                 break
             continue
         in_a_row = 0
-        record(verdict, t.thread_id, t0, tin, tout, cost)
+        record(verdict, t.thread_id, t0, usage)
         verdicts.append(QuietVerdict(t.thread_id, t.message_id, t.step, verdict))
     return verdicts, errors
