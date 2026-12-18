@@ -231,6 +231,8 @@ class WaiverJourney(unittest.TestCase):
             env.pop(marker, None)
         env["OBL_LOG"] = str(self.log_path)
         env["XDG_STATE_HOME"] = str(self.state)
+        # Reuse a per-test compile cache so repeated cli.ts runs do not recompile when NODE_COMPILE_CACHE is unset.
+        env["NODE_COMPILE_CACHE"] = str(self.tmp / "node-compile-cache")
         if mode is not None:
             env["OBLIGATIONS_MODE"] = mode
         else:

@@ -23,6 +23,7 @@ export type Proof = {
   min_producers?: number;
   legacy_review_ok?: boolean;
   allowed_skips?: string[];
+  standing_ok?: boolean;
 };
 export type Row = { id: string; text_sha256: string; source: string; scope: Scope; proof: Proof };
 // A ruling is an operational decision Main records. It is text only: it adds no row and never weakens one.
@@ -75,6 +76,7 @@ export type Evidence = {
   citations?: Citation[];
   legacy?: boolean;
   owner_ref?: string;
+  standing_ref?: string;
 };
 export type Target = {
   head: string;
@@ -87,6 +89,10 @@ export type OwnerAnswer = "verified" | "unverified" | "unavailable";
 export type OwnerBinding = { verb: "waive"; row: string; head: string };
 export interface OwnerSource {
   verify(ref: string, binding?: OwnerBinding): OwnerAnswer;
+}
+export type StandingBinding = { row: string; head: string; tree: string; base: string };
+export interface StandingSource {
+  verify(ref: string, binding: StandingBinding): OwnerAnswer;
 }
 export type ItemResult = { producer: string; status: Verdict; cause?: Cause; detail?: string };
 export type RowResult = { row: string; status: Verdict; causes: string[]; items: ItemResult[] };
@@ -127,11 +133,11 @@ const EVIDENCE_BY_KIND: Record<ProofKind, string[]> = {
   static: [...COMMON_EVIDENCE, "command"],
   observe: [...COMMON_EVIDENCE, "command", "watched_before", "watched_after"],
   judge: [...COMMON_EVIDENCE, "verdict", "citations", "legacy"],
-  owner: [...COMMON_EVIDENCE, "owner_ref"],
+  owner: [...COMMON_EVIDENCE, "owner_ref", "standing_ref"],
 };
 const ROW_FIELDS = ["id", "text_sha256", "source", "scope", "proof"];
 const PROOF_FIELDS = [
-  "kind", "covers", "watched", "min_producers", "legacy_review_ok", "allowed_skips",
+  "kind", "covers", "watched", "min_producers", "legacy_review_ok", "allowed_skips", "standing_ok",
 ];
 const RULING_FIELDS = ["id", "text", "text_sha256", "scope", "by", "created_at", "reason", "ref"];
 const WAIVER_FIELDS = ["row", "head", "reason", "followup", "owner_ref", "author", "utc"];
@@ -191,6 +197,10 @@ export function ownerNone(): OwnerSource {
   return { verify: () => "unavailable" };
 }
 
+export function standingNone(): StandingSource {
+  return { verify: () => "unavailable" };
+}
+
 export function uniqueRowIds(c: Contract): boolean {
   return new Set(c.rows.map((r) => r.id)).size === c.rows.length;
 }
@@ -231,7 +241,14 @@ function citationOk(c: Citation, t: Target): boolean {
 }
 
 // Checks in signed order, then the typed-field checks. Returns undefined when the item passes.
-function checkItem(row: Row, ev: Evidence, t: Target, owner: OwnerSource): Failure | undefined {
+function checkItem(
+  row: Row,
+  ev: Evidence,
+  t: Target,
+  owner: OwnerSource,
+  standing: StandingSource,
+  forbidStandingWaiver: boolean,
+): Failure | undefined {
   const kind = row.proof.kind;
   const local = kind === "static" || kind === "observe";
   if (typeof ev.producer !== "string" || ev.producer === "" || ev.producer === t.author) {
@@ -287,8 +304,16 @@ function checkItem(row: Row, ev: Evidence, t: Target, owner: OwnerSource): Failu
     }
   }
   if (kind === "owner") {
-    const answer = owner.verify(ev.owner_ref ?? "");
-    if (answer !== "verified") return unproven("missing", "owner-" + answer);
+    if (ev.standing_ref !== undefined) {
+      if (ev.owner_ref !== undefined) return unproven("missing", "standing-conflict");
+      if (row.proof.standing_ok !== true) return unproven("missing", "standing-disallowed");
+      if (forbidStandingWaiver) return unproven("missing", "standing-waiver-forbidden");
+      const answer = standing.verify(ev.standing_ref, { row: row.id, head: t.head, tree: t.tree, base: t.base });
+      if (answer !== "verified") return unproven("missing", "standing-" + answer);
+    } else {
+      const answer = owner.verify(ev.owner_ref ?? "");
+      if (answer !== "verified") return unproven("missing", "owner-" + answer);
+    }
   }
   if (!local && kind !== "judge" && kind !== "owner") return unproven("missing", "unknown-kind");
   if (ev.kind !== kind) return unproven("missing", "kind-mismatch");
@@ -308,15 +333,23 @@ function causeText(it: ItemResult): string {
   return it.cause + "/" + it.detail;
 }
 
-export function evaluate(c: Contract, ev: Evidence[], t: Target, owner: OwnerSource): EvalResult {
+export function evaluate(
+  c: Contract,
+  ev: Evidence[],
+  t: Target,
+  owner: OwnerSource,
+  standing: StandingSource = standingNone(),
+): EvalResult {
   const PASS: Verdict = "holds";
   const rows: RowResult[] = [];
   let verdict: Verdict = PASS;
+  const usesStanding = ev.some((e) => e.standing_ref !== undefined);
+  const hasAnyWaiver = Array.isArray(c.waivers) && c.waivers.length > 0;
   for (const row of c.rows) {
     const items: ItemResult[] = [];
     for (const e of ev) {
       if (e.row !== row.id) continue;
-      const f = checkItem(row, e, t, owner);
+      const f = checkItem(row, e, t, owner, standing, usesStanding && hasAnyWaiver);
       items.push({ producer: e.producer, status: f?.status ?? PASS, cause: f?.cause, detail: f?.detail });
     }
     if (items.length === 0) {
@@ -350,7 +383,7 @@ export function evaluate(c: Contract, ev: Evidence[], t: Target, owner: OwnerSou
       status = "unproven";
       rowCauses = ["missing/too-few-producers"];
     }
-    if (status !== PASS && hasVerifiedWaiver(c, row, t.head, items, owner)) {
+    if (status !== PASS && !usesStanding && hasVerifiedWaiver(c, row, t.head, items, owner)) {
       status = PASS;
       rowCauses = [];
     }
@@ -413,6 +446,7 @@ function weakensProof(old: Proof, next: Proof): boolean {
   return next.kind !== old.kind || typeof nextMin !== "number" || nextMin < (old.min_producers ?? 1) ||
     !kept(old.covers, next.covers) || !kept(old.watched, next.watched) ||
     (next.legacy_review_ok === true && old.legacy_review_ok !== true) ||
+    (next.standing_ok === true && old.standing_ok !== true) ||
     (skips !== undefined && (!Array.isArray(skips) || !allIn(skips, old.allowed_skips)));
 }
 

@@ -822,7 +822,7 @@ const Effect = {
 };
 const allCalls = [];
 // Literals and Array keep what they were given, so `returns` can really reject a reply (decodeReply below); Struct is its plain field map.
-const Schema = { Struct: (x) => x, Unknown: 'unknown', String: 'string', Boolean: 'boolean', Number: 'number', Literals: (x) => ({ _lits: x }), NullOr: (x) => x, optionalKey: (x) => ({ _opt: x }), Array: (x) => ({ _arr: x }), middlewareEncoding: () => (s) => s };
+const Schema = { Struct: (x) => x, Unknown: 'unknown', String: 'string', Boolean: 'boolean', Number: 'number', Literals: (x) => ({ _lits: x }), NullOr: (x) => x, optionalKey: (x) => ({ _opt: x }), Array: (x) => ({ _arr: x }), Record: (x) => ({ _rec: x }), middlewareEncoding: () => (s) => s };
 
 let inStep = false;
 const registered = [];
@@ -856,7 +856,7 @@ const script = { journal: {}, replayJournal: null, repo: '', reply: passReply, f
   // `agentOutcomes` holds what each agent of the current run returned, by name. A scenario copies it after a run and sets `agentReplay` to the copy for the next one: an agent named in it then returns that
   // recorded outcome (no worktree made, its options not compared, its row marked `replayed`), as T3 does for an agent that already finished when it replays the body. Off (null) unless a scenario sets it:
   // this encodes what real T3 showed in the probe for #1578 (a finished agent is not run again, and its changed options are not refused); it is not T3's own runtime.
-  agentOutcomes: {}, agentReplay: null };
+  agentOutcomes: {}, agentReplay: null, standingMergeTls: null };
 let threadSeq = 0;
 
 const AGENT_OPTIONS = ['brief', 'returns', 'model', 'project', 'environment', 'thread', 'issue', 'timeout', 'quiet', 'title', 'workspace', 'runtimeMode', 'interactionMode'];
@@ -946,6 +946,7 @@ function decodeReply(schema, v, where) {
   if (schema && schema._lits) { if (!schema._lits.includes(v)) fail1(`expected one of ${JSON.stringify(schema._lits)}, got ${JSON.stringify(v)}`); return v; }
   if (schema && schema._opt !== undefined) { if (v === undefined) return undefined; return decodeReply(schema._opt, v, where); } // Schema.optionalKey: the key may be missing
   if (schema && schema._arr) { if (!Array.isArray(v)) fail1('expected an array'); return v.map((x, i) => decodeReply(schema._arr, x, `${where}[${i}]`)); }
+  if (schema && schema._rec) { if (!v || typeof v !== 'object' || Array.isArray(v)) fail1('expected a record object'); const out = {}; for (const k of Object.keys(v)) { out[k] = decodeReply(schema._rec.value, v[k], `${where}[${k}]`); } return out; }
   if (schema && typeof schema === 'object') {
     if (!v || typeof v !== 'object' || Array.isArray(v)) fail1(`expected an object, got ${Array.isArray(v) ? 'an array' : typeof v}`);
     const out = {};
@@ -1421,7 +1422,7 @@ function oblReuseManifest() {
   return {
     cli: path.join(kernelRepo, 'cli.ts'),
     files: [{ home: path.join('.local', 'bin', 'obl'), mode: 0o700, sha256: dig(path.join(repoDir, 'dot_local', 'bin', 'executable_obl')) }]
-      .concat(['cli.ts', 'kernel.ts', 'validate.ts'].map((f) => ({ home: path.join(kernelHome, f), sha256: dig(path.join(kernelRepo, f)) }))),
+      .concat(['cli.ts', 'kernel.ts', 'validate.ts', 'flock.ts', 'standing.ts', 'owner-answers.ts'].map((f) => ({ home: path.join(kernelHome, f), sha256: dig(path.join(kernelRepo, f)) }))),
   };
 }
 // An idle helper keeps no event loop alive. It is referenced only while one request is in flight.
@@ -1959,14 +1960,95 @@ function _wrappedExecFile(bin, args, opts, cb) {
 const _wrappedCp = { ..._realChildProcess, execFile: _wrappedExecFile };
 const _wrappedRequire = (id) => (id === 'node:child_process' || id === 'child_process' ? _wrappedCp : require(id));
 const globals = { T3, Effect, Schema, Option, setTimeout: heldSetTimeout, clearTimeout: heldClearTimeout, require: _wrappedRequire };
+const harnessDir = path.resolve(wfDir, '../../dot_local/share/agent-harness');
+const loadedScenarioMods = new Map();
+const harnessOverrides = new Map();
+function moduleFileSig(resolvedPath) {
+  const st = fs.statSync(resolvedPath, { bigint: true });
+  return `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+}
+const globalsFor = (resolvedPath) => ({
+  ...globals,
+  __loadRelativeTs: (rel) => loadScenarioTs(path.resolve(path.dirname(resolvedPath), rel)),
+});
+function loadScenarioTs(filePath) {
+  const resolved = path.resolve(filePath);
+  const sig = moduleFileSig(resolved);
+  const hit = loadedScenarioMods.get(resolved);
+  if (hit && hit.sig === sig) return hit.mod;
+  const mod = loadTs(resolved, globalsFor(resolved));
+  loadedScenarioMods.set(resolved, { sig, mod });
+  return mod;
+}
 globals.__loadHarnessFile = (rel) => {
-  const mod = loadTs(path.join(wfDir, '../../dot_local/share/agent-harness', rel), globals);
+  const resolved = path.resolve(harnessDir, rel);
+  const sig = moduleFileSig(resolved);
+  const mod = loadScenarioTs(resolved);
+  if (rel === 'workflow_clients/github-merge.ts') {
+    const hit = harnessOverrides.get(rel);
+    if (hit && hit.sig === sig) return hit.mod;
+    const tls = require('node:tls');
+    const wrapped = {
+      ...mod,
+      submitStandingMerge: (run, opts) => {
+        const hasCallerTransport = opts && (opts.host !== undefined || opts.port !== undefined || opts.connectSocket !== undefined);
+        if (hasCallerTransport) return mod.submitStandingMerge(run, opts);
+        const cfg = script.standingMergeTls;
+        if (!cfg || !Number.isInteger(cfg.port) || cfg.port < 1 || cfg.port > 65535 || !cfg.ca) {
+          return Promise.resolve({
+            code: 1,
+            stdout: '',
+            stderr: 'standing-transport-unavailable: harness loopback TLS not configured',
+          });
+        }
+        const host = cfg.host ?? '127.0.0.1';
+        return mod.submitStandingMerge(run, {
+          ...opts,
+          host,
+          port: cfg.port,
+          getToken: async () => (cfg.token !== undefined ? cfg.token : 'harness-standing-token'),
+          connectSocket: () =>
+            new Promise((resolve, reject) => {
+              const s = tls.connect({ host, port: cfg.port, ca: cfg.ca, timeout: 15_000 });
+              const cleanup = () => {
+                s.off('timeout', onTimeout);
+                s.off('secureConnect', onSecure);
+                s.off('error', onError);
+              };
+              const onTimeout = () => {
+                cleanup();
+                s.destroy();
+                reject(new Error('loopback-tls-connect-timeout'));
+              };
+              const onSecure = () => {
+                cleanup();
+                resolve(s);
+              };
+              const onError = (err) => {
+                cleanup();
+                reject(err);
+              };
+              s.once('timeout', onTimeout);
+              s.once('secureConnect', onSecure);
+              s.once('error', onError);
+            }),
+        });
+      },
+    };
+    harnessOverrides.set(rel, { sig, mod: wrapped });
+    return wrapped;
+  }
   if (rel !== 'workflow_clients/review-jobs.ts') return mod;
-  return { ...mod, readReviewJobs: async (id, stages) => stages.some((stage) => stage.startsWith('diff-review-'))
+  const hit = harnessOverrides.get(rel);
+  if (hit && hit.sig === sig) return hit.mod;
+  const standingStage = (stage) => stage.startsWith('diff-review-') || stage.startsWith('plan-check-') || stage.startsWith('scope-fit-') || stage.startsWith('scope-excl-');
+  const wrapped = { ...mod, readReviewJobs: async (id, stages) => !script.useRealReviewJobs && stages.some(standingStage)
     ? fixtureJobs(mod, id, stages) : mod.readReviewJobs(id, stages) };
+  harnessOverrides.set(rel, { sig, mod: wrapped });
+  return wrapped;
 };
 
-const stewardsMod = loadTs(path.join(wfDir, 'stewards.ts'), globals);
+const stewardsMod = loadTs(path.join(wfDir, 'stewards.ts'), globalsFor(path.join(wfDir, 'stewards.ts')));
 // Every caller of the loaded stewards module (tick, test_coordinator_clear and the scan scenarios) gets the real launcher staged before its first scan.
 // The scan itself is the unchanged export; only the readiness call is added in front of it.
 const _stewardsScanCandidates = stewardsMod.scanCandidates;
@@ -1974,15 +2056,15 @@ stewardsMod.scanCandidates = function scanCandidatesStagedFirst(now) {
   if (oblLivenessOn()) ensureOblStaged();
   return _stewardsScanCandidates(now);
 };
-const mergeGateMod = loadTs(path.join(wfDir, 'merge-gate.ts'), globals);
-const changeMod = loadTs(path.join(wfDir, 'change.ts'), globals);
-loadTs(path.join(wfDir, 'vouch.ts'), globals);
-loadTs(path.join(wfDir, 'decision.ts'), globals);
+const mergeGateMod = loadScenarioTs(path.join(wfDir, 'merge-gate.ts'));
+const changeMod = loadScenarioTs(path.join(wfDir, 'change.ts'));
+loadScenarioTs(path.join(wfDir, 'vouch.ts'));
+loadScenarioTs(path.join(wfDir, 'decision.ts'));
 // coordinator-clear reads its retry and poll delays when it loads (5 minutes and 5 seconds in the workflow). Zero here, so its loops run at once in the tests.
 process.env.COORDINATOR_CLEAR_RETRY_MS = '0';
 process.env.COORDINATOR_CLEAR_VERIFY_POLL_MS = '0';
-const coordinatorClearMod = loadTs(path.join(wfDir, 'coordinator-clear.ts'), globals);
-const stageLimitsMod = loadTs(path.join(wfDir, '../../dot_local/share/agent-harness/workflow_clients/stage-limits.ts'), globals);
+const coordinatorClearMod = loadScenarioTs(path.join(wfDir, 'coordinator-clear.ts'));
+const stageLimitsMod = globals.__loadHarnessFile('workflow_clients/stage-limits.ts');
 
 // One run of a registered workflow: a fresh journal (names unique within the run), the agent calls it made returned beside the result.
 function run(name, payload) {
@@ -2009,15 +2091,21 @@ const recordedRuns = new Map();
 // bindings below come from the same recorded host jobs as the fixture readings.
 function saveCleanRun(workflow, runName, journal, outcomes) {
   const at = (n) => new Date(Date.UTC(2026, 11, 14, 0, 0, n)).toISOString();
+  let n = 0;
   const steps = Object.entries(journal).map(([name, result]) => ({
-    name, result, kind: 'step', status: 'completed', attempts: 1, startedAt: at(0), endedAt: at(1),
+    name, result, kind: 'step', status: 'completed', attempts: 1, startedAt: at(n++), endedAt: at(n++),
   }));
   const seats = JSON.parse(journal['load-seat-models'].json);
   const threads = {};
-  let n = 2;
+  const seatForReviewStage = (name) => seats.reviewers.find((r) => {
+    for (const p of ['diff-review-', 'plan-check-', 'scope-fit-plan-', 'scope-excl-plan-', 'scope-fit-adopt-', 'scope-excl-adopt-', 'scope-fit-merge-', 'scope-excl-merge-']) {
+      if (name === p + r.name || name.startsWith(p + r.name + '-f') || name.startsWith(p + r.name + '-r')) return true;
+    }
+    return false;
+  });
   for (const [name, response] of Object.entries(outcomes)) {
-    if (!name.startsWith('diff-review-') || response.outcome !== 'done') continue;
-    const seat = seats.reviewers.find((r) => name === 'diff-review-' + r.name || name.startsWith('diff-review-' + r.name + '-f'));
+    const seat = response.outcome === 'done' ? seatForReviewStage(name) : null;
+    if (!seat) continue;
     const threadId = response.thread.threadId;
     const providerInstanceId = seat.instanceId;
     // Adapter dispatch scenarios deliberately route both seats through one provider.
@@ -2144,7 +2232,7 @@ function ensureOblStaged() {
   fs.mkdirSync(kernel, { recursive: true });
   fs.copyFileSync(path.join(repoDir, 'dot_local', 'bin', 'executable_obl'), path.join(bin, 'obl'));
   fs.chmodSync(path.join(bin, 'obl'), 0o700);
-  for (const f of ['cli.ts', 'kernel.ts', 'validate.ts']) {
+  for (const f of ['cli.ts', 'kernel.ts', 'validate.ts', 'flock.ts', 'standing.ts', 'owner-answers.ts']) {
     fs.copyFileSync(path.join(repoDir, 'dot_local', 'share', 'agent-harness', 'obligation_kernel', f), path.join(kernel, f));
   }
   // The staging init always writes the scratch log; a scenario's own log override applies to its actions, not to this preparation.
@@ -2312,6 +2400,8 @@ const artifactOf = (name) => path.join(os.tmpdir(), `t3-change-${name}-intent.md
 WATCHDOG_SETUP = r"""
 runScenario(async () => {
 const WD = 'watchdog-hourly';
+// Cluster pods export NODE_COMPILE_CACHE, which makes oblReuseEligible reject every inherited-env store call; drop only that inherited key for this scratch scenario so staged obl calls reuse the worker (node_worker resets process.env per scenario).
+delete process.env.NODE_COMPILE_CACHE;
 // Every command timer of the watchdog is the test's from here on: a stand-in that starts slowly on a loaded machine cannot be killed by a clock.
 timers.held = true;
 // A stand-in tells the test it is running by calling this server; the test waits on that call, never on the clock.
