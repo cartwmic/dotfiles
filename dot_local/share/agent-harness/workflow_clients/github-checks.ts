@@ -385,12 +385,11 @@ export function expectedFullJobsFromWorkflowYaml(yamlText: string): WorkflowJobE
   type ParsedJob = {
     id: string;
     indent: number;
+    propIndent?: number;
     name?: string;
     ifExpr?: string;
     matrix?: Record<string, Array<string | number>>;
     inStrategy?: boolean;
-    strategyIndent?: number;
-    inMatrix?: boolean;
     matrixIndent?: number;
   };
   const jobs: ParsedJob[] = [];
@@ -427,14 +426,11 @@ export function expectedFullJobsFromWorkflowYaml(yamlText: string): WorkflowJobE
       jobs.push(current);
       continue;
     }
-    if (current.inMatrix && indent <= (current.matrixIndent ?? current.indent)) {
-      current.inMatrix = false;
-    }
-    if (current.inStrategy && indent <= (current.strategyIndent ?? current.indent)) {
-      current.inStrategy = false;
-      current.inMatrix = false;
-    }
-    if (current.inMatrix) {
+    current.propIndent ??= indent;
+    if (indent < current.propIndent) return { ok: false, reason: "inconsistent-job-indent" };
+    if (indent === current.propIndent) current.inStrategy = false;
+    if (current.matrixIndent !== undefined && indent <= current.matrixIndent) current.matrixIndent = undefined;
+    if (current.matrixIndent !== undefined) {
       const mm = /^([A-Za-z0-9_-]+)\s*:\s*\[([^\]]*)\]\s*$/.exec(trimmed);
       if (!mm) return { ok: false, reason: "unsupported-matrix-expression" };
       if (mm[2].includes("${{")) return { ok: false, reason: "unsupported-matrix-value" };
@@ -447,7 +443,6 @@ export function expectedFullJobsFromWorkflowYaml(yamlText: string): WorkflowJobE
     }
     if (current.inStrategy) {
       if (/^matrix\s*:\s*$/.test(trimmed)) {
-        current.inMatrix = true;
         current.matrixIndent = indent;
         continue;
       }
@@ -466,7 +461,7 @@ export function expectedFullJobsFromWorkflowYaml(yamlText: string): WorkflowJobE
       blockScalarIndent = indent;
       continue;
     }
-    if (indent > current.indent + 4) continue;
+    if (indent > current.propIndent) continue;
     if (key === "name") {
       if (current.name !== undefined) return { ok: false, reason: "duplicate-job-name-key" };
       current.name = rest;
@@ -475,7 +470,6 @@ export function expectedFullJobsFromWorkflowYaml(yamlText: string): WorkflowJobE
       current.ifExpr = rest;
     } else if (key === "strategy") {
       current.inStrategy = true;
-      current.strategyIndent = indent;
       if (rest.trim() !== "") return { ok: false, reason: "unsupported-strategy-expression" };
     }
   }
@@ -628,9 +622,6 @@ export function standingChecksAreClean(
     : "";
   if (runRepo !== BUDGET_REPO) return fail("full-ci-wrong-repository");
   if (run.path !== ".github/workflows/ci.yml") return fail("full-ci-wrong-workflow-path");
-  if (run.workflow_id !== undefined && typeof run.workflow_id !== "number") {
-    return fail("full-ci-missing-workflow-id");
-  }
   if (typeof run.workflow_id !== "number" || !Number.isInteger(run.workflow_id) || run.workflow_id <= 0) {
     return fail("full-ci-missing-workflow-id");
   }

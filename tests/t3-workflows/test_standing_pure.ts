@@ -873,6 +873,22 @@ function testHostedCiAndYaml(): void {
   assert.equal(parsed4.ok, true);
   if (parsed4.ok) assert.equal(parsed4.fullJobs.includes("tests-pool-4"), true);
 
+  // An indentless steps sequence can put a step condition at the same depth as an env value.
+  const nested = `jobs:
+  tests:
+    runs-on: linux
+  tests-extra:
+    steps:
+    - run: echo ok
+      if: \${{ github.event_name == 'pull_request' }}
+  pr:
+        if: github.event_name == 'pull_request'
+        name: fast`;
+  const expected = { ok: true, fullJobs: ["tests", "tests-extra"], prOnlyJobs: ["fast"] };
+  assert.deepEqual(expectedFullJobsFromWorkflowYaml(nested), expected);
+  assert.deepEqual(expectedFullJobsFromWorkflowYaml(nested.replace("  pr:", "    env:\n      name: nested\n      strategy: nested\n  pr:")), expected);
+  assert.equal(expectedFullJobsFromWorkflowYaml(nested.replace("        name:", "      name:")).ok, false);
+
   // Unsupported YAML anchors, unsupported if, unsupported matrix
   assert.equal(expectedFullJobsFromWorkflowYaml("jobs:\n  a:\n    name: &anc x\n").ok, false);
   assert.equal(expectedFullJobsFromWorkflowYaml("jobs:\n  a:\n    if: ${{ github.event.inputs.foo == 'bar' }}\n").ok, false);
