@@ -41,6 +41,10 @@ test runs the same way and removes the scratch worktrees.
 
 Exit 0 clean, 1 an undeclared hunk, 2 BASE or HEAD does not resolve (a shallow checkout: fetch the history first).
 
+Scratch room: each worker holds a copy of HEAD's tree under TMPDIR, and the test runs write their own temp files there too. The check opens
+no more workers than half of the folder's free space holds copies (fit_workers), so a small folder (the kgate pod's 256 MiB memory-backed
+/kgate-scratch, dotfiles#1791) keeps room for the tests under check; a disk gets all WORKERS.
+
 --reached [--strict] BASE HEAD: the cheap pass, for every pull request. Without --strict it only reports (UNREACHED lines, a GitHub annotation
 on each range, the record; the exit stays 0): measured on past pull requests, a blocking version stopped about half of those it could judge. With
 --strict an undeclared statement is a FAIL and the exit is 1, which is what a builder or a reviewer runs on a fix round. The mistake it names: a fix adds a branch (a lookup step, a fallback) and its test
@@ -96,6 +100,27 @@ DEADLINE = float("inf")  # monotonic time the run stops at. main() sets it; the 
 
 class Hang(Exception):
     pass
+
+
+def fit_workers(free, tree, workers=None):
+    """How many scratch copies of the tree to hold at once: no more than the free space in their folder allows, with half of it left for the
+    test runs' own temp files (dotfiles#1791: eight 30 MB copies filled the pod's 256 MiB TMPDIR, and the tests that write there then
+    failed with ENOSPC before anything was undone). At least one: a folder too small for one copy fails on its own, loudly."""
+    workers = WORKERS if workers is None else workers
+    return max(1, min(workers, free // 2 // tree)) if tree > 0 else workers
+
+
+def workers_for(parent, head):
+    """The worker count for scratch copies of HEAD's tree under parent: WORKERS, or fewer when parent is too small for that many."""
+    try:
+        tree = 0
+        for line in git("ls-tree", "-r", "-l", head).splitlines():
+            size = line.split("\t")[0].split()[3]
+            if size.isdigit():
+                tree += -(-int(size) // 4096) * 4096  # a file takes whole pages in a memory folder and whole blocks on a disk
+        return fit_workers(shutil.disk_usage(parent).free, tree)
+    except (OSError, RuntimeError, IndexError):
+        return WORKERS  # the size is a guard, not a verdict: when it cannot be read, run as before
 
 
 class OutOfTime(Exception):
@@ -548,7 +573,7 @@ def reached_pass(head, merge_base, changed, new, found, strict):
     print("check-untested-hunks --reached: %d changed code hunks in %d scripts, %s..%s" % (len(changed), len(by_path), merge_base[:8], head[:8]))
     lock = threading.Lock()
     jobs = []
-    with tempfile.TemporaryDirectory(prefix="untested-hunks-") as parent, ThreadPoolExecutor(WORKERS) as pool:
+    with tempfile.TemporaryDirectory(prefix="untested-hunks-") as parent, ThreadPoolExecutor(workers_for(parent, head)) as pool:
         try:
             for path, hunks_here in by_path.items():
                 files = tests_for(head, path)
@@ -629,7 +654,7 @@ def main(argv):
     print("check-untested-hunks: %d changed code hunks in %d scripts, %s..%s" % (len(changed), len(by_path), merge_base[:8], head[:8]))
     lock = threading.Lock()
     jobs = []
-    with tempfile.TemporaryDirectory(prefix="untested-hunks-") as parent, ThreadPoolExecutor(WORKERS) as pool:
+    with tempfile.TemporaryDirectory(prefix="untested-hunks-") as parent, ThreadPoolExecutor(workers_for(parent, head)) as pool:
         try:
             for path, found_hunks in by_path.items():
                 files = tests_for(head, path)
