@@ -13,7 +13,7 @@ name: CI
 # ci-ok checks the required results, including the 120 s workflow suite budget (ci-time-budget).
 # Pull requests also run fast, guard, reached-lines and fast-time-budget. Only fast feeds ci-ok.
 # Full CI wall time runs from created_at through the final job, including queues and reconciliation.
-# To run by hand: gh workflow run ci.yml --ref <branch>
+# Manual runs skip fast, so only main can pass ci-ok by hand. Use gh workflow run ci.yml --ref main.
 on:
   workflow_dispatch:
   push:
@@ -807,16 +807,19 @@ jobs:
           import os
 
           event = os.environ["GITHUB_EVENT_NAME"]
+          ref = os.environ.get("GITHUB_REF", "")
           needs = json.loads(os.environ["NEEDS"])
           run = needs["plan"].get("outputs", {}).get("run", "")
           results = {job: value["result"] for job, value in needs.items()}
-          print(json.dumps({"event_name": event, "plan.outputs.run": run, **results}))
+          print(json.dumps({"event_name": event, "ref": ref, "plan.outputs.run": run, **results}))
 
           plan = results["plan"]
           if event == "pull_request":
               if plan != "skipped" or run or results["fast"] != "success":
                   raise SystemExit("Pull requests must skip plan and pass fast")
           elif event in ("push", "workflow_dispatch"):
+              if event == "workflow_dispatch" and ref != "refs/heads/main":
+                  raise SystemExit("Manual runs can pass ci-ok only on main. Use the pull request run for branch checks.")
               if plan not in ("success", "skipped") or results["fast"] != "skipped":
                   raise SystemExit("Expected a successful or skipped plan and skipped fast")
           else:

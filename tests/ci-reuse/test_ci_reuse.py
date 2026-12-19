@@ -227,7 +227,7 @@ class Workflow(unittest.TestCase):
         self.assertCountEqual(job.split("needs: [")[1].split("]")[0].split(", "), names)
         check = textwrap.dedent(job.split("        run: |\n")[1])
 
-        def verify(event, expected, run="", **changes):
+        def verify(event, expected, run="", ref="refs/heads/main", **changes):
             results = dict.fromkeys(names, "success")
             results["plan" if event == "pull_request" else "fast"] = "skipped"
             results.update(changes)
@@ -235,9 +235,9 @@ class Workflow(unittest.TestCase):
             if run or results["plan"] == "success":
                 needs["plan"]["outputs"] = {"run": run}
             done = subprocess.run([sys.executable, "-c", check], capture_output=True, text=True,
-                                  env={**os.environ, "NEEDS": json.dumps(needs), "GITHUB_EVENT_NAME": event})
+                                  env={**os.environ, "NEEDS": json.dumps(needs), "GITHUB_EVENT_NAME": event, "GITHUB_REF": ref})
             self.assertEqual(done.returncode, expected, (event, results, run, done.stdout, done.stderr))
-            self.assertEqual(json.loads(done.stdout), {"event_name": event, "plan.outputs.run": run, **results})
+            self.assertEqual(json.loads(done.stdout), {"event_name": event, "ref": ref, "plan.outputs.run": run, **results})
 
         for event in ("pull_request", "push", "workflow_dispatch"):
             verify(event, 0)
@@ -251,6 +251,10 @@ class Workflow(unittest.TestCase):
         verify("push", 0, "77", **{"mise-tests": "skipped"})
         verify("push", 0, plan="skipped")
         verify("workflow_dispatch", 0, plan="skipped")
+        verify("workflow_dispatch", 0, ref="refs/heads/main")
+        verify("workflow_dispatch", 1, ref="refs/heads/some-branch")
+        verify("workflow_dispatch", 1, ref="")
+        verify("pull_request", 0, ref="refs/pull/42/merge")
         for name in names:
             verify("push", 1, "77", **{**skipped, name: "failure"})
         verify("push", 1, "77", **skipped, plan="skipped")
