@@ -1260,13 +1260,16 @@ export function recordStandingHold(input: {
       appendJsonlLocked(holdsFile, entry);
       const decFile = decisionFilePath(input.decisionInstance);
       const base = readJsonOrNull(decFile) ?? {};
+      // A hold after success must still tell the workflow which status to withdraw.
+      const withdraw = base.path === "revoked-after-commit" ||
+        (base.decisionKind === "approve-merge" && base.statusSuccessPosted === true);
       writeAtomicSync(decFile, {
         ...base,
         schema: 1,
-        path: "blocked",
         decisionInstance: input.decisionInstance,
-        workflowRunId: input.workflowRunId,
-        decisionKind: input.decisionKind,
+        ...(withdraw
+          ? { path: "revoked-after-commit", revokedAtUtc: base.revokedAtUtc ?? utc }
+          : { path: "blocked", workflowRunId: input.workflowRunId, decisionKind: input.decisionKind }),
         reason: `human-${input.kind}`,
         heldAtUtc: utc,
         utc,

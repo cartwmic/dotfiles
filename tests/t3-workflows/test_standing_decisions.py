@@ -34,6 +34,12 @@ def setUpModule() -> None:
 
 
 class StandingDecisionTests(StandingTestBase):
+    def _cli(self, *args, env=None, **options):
+        return subprocess.run(
+            ["node", "--experimental-strip-types", str(CLI), *args],
+            capture_output=True, text=True, env=self.base_env if env is None else env, **options,
+        )
+
     def _ci_commit(self, name: str = "dotfiles-sim", body: str = "def run():\n    return ['fast']\n") -> tuple[Path, str, str, str, str]:
         repo, base = init_repo(self.tmp, name)
         (repo / "scripts" / "ci-par.py").write_text(body, encoding="utf-8")
@@ -55,10 +61,7 @@ class StandingDecisionTests(StandingTestBase):
         # Motivating records are data fixtures and do not populate active grants.
         isolated_env = self.clean_env()
         self.assertEqual((self.xdg_state / "agent-harness" / "obl-grants" / "grants" / f"{grant_info['grant']['grantId']}.json").exists(), True)
-        no_grant = subprocess.run(
-            ["node", "--experimental-strip-types", str(CLI), "grant", "show", "--id", "historical-fastci-1"],
-            capture_output=True, text=True, env=isolated_env, cwd=str(self.tmp),
-        )
+        no_grant = self._cli("grant", "show", "--id", "historical-fastci-1", env=isolated_env, cwd=str(self.tmp))
         self.assertNotEqual(no_grant.returncode, 0)
 
     def test_02c_grant_provenance_tamper_and_crash_safety(self) -> None:
@@ -74,7 +77,7 @@ class StandingDecisionTests(StandingTestBase):
             ["grant", "capture", "--id", "g-x", "--ref", "t3:r:decision", "--owner-answers-bin", "/tmp/evil-oa"],
             ["grant", "finalize", "--id", "g-x", "--ref", "t3:r:decision", "--terms", str(terms_file), "--store", "/tmp/evil.sqlite"],
         ):
-            r = subprocess.run(["node", "--experimental-strip-types", str(CLI), *extra], capture_output=True, text=True, env=self.base_env)
+            r = self._cli(*extra)
             self.assertEqual(r.returncode, 2, f"expected BAD-INPUT for {extra}: {r.stdout} {r.stderr}")
 
         # 2. Ignore env/PATH overrides when resolving grant binaries and store.
@@ -91,23 +94,17 @@ class StandingDecisionTests(StandingTestBase):
             "OBL_OWNER_ANSWERS_BIN": str(evil_bin / "owner-answers"),
             "OBL_T3_STORE": "/tmp/nonexistent-evil.sqlite",
         }
-        r_show_spoof = subprocess.run(["node", "--experimental-strip-types", str(CLI), "grant", "show", "g-prov-1"], capture_output=True, text=True, env=env_spoof)
+        r_show_spoof = self._cli("grant", "show", "g-prov-1", env=env_spoof)
         self.assertEqual(r_show_spoof.returncode, 0, r_show_spoof.stdout + r_show_spoof.stderr)
         self.assertNotIn("EVIL_USED", r_show_spoof.stderr)
 
         # 3. Duplicate finalization MUST be refused without overwriting existing grant.
-        r_dup = subprocess.run(
-            ["node", "--experimental-strip-types", str(CLI), "grant", "finalize", "--id", "g-prov-1", "--ref", f"t3:{grant_info['run_id']}:decision", "--terms", str(terms_file)],
-            capture_output=True, text=True, env=self.base_env,
-        )
+        r_dup = self._cli("grant", "finalize", "--id", "g-prov-1", "--ref", f"t3:{grant_info['run_id']}:decision", "--terms", str(terms_file))
         self.assertNotEqual(r_dup.returncode, 0)
         self.assertIn("grant-already-finalized", r_dup.stdout)
 
         # 4. Mismatched --id vs terms.grantId refused.
-        r_mis = subprocess.run(
-            ["node", "--experimental-strip-types", str(CLI), "grant", "finalize", "--id", "g-other-id", "--ref", f"t3:{grant_info['run_id']}:decision", "--terms", str(terms_file)],
-            capture_output=True, text=True, env=self.base_env,
-        )
+        r_mis = self._cli("grant", "finalize", "--id", "g-other-id", "--ref", f"t3:{grant_info['run_id']}:decision", "--terms", str(terms_file))
         self.assertNotEqual(r_mis.returncode, 0)
 
         # 5. Crash-safe consumption: prior crash recorded consumedMessageId before grant publish -> replay refused.
@@ -126,14 +123,14 @@ class StandingDecisionTests(StandingTestBase):
             request_json=req_rep, session=None, append=True,
             message=(msg_id, "2026-12-18T10:01:00.000Z", {"createdBy": "user", "creationSource": "mobile", "text": f"sign grant {gid_rep} {info_rep['digest']}"}),
         )
-        subprocess.run(["node", "--experimental-strip-types", str(CLI), "grant", "capture", "--id", gid_rep, "--ref", f"t3:dec-{gid_rep}:decision"], check=True, env=self.base_env, capture_output=True)
+        self._cli("grant", "capture", "--id", gid_rep, "--ref", f"t3:dec-{gid_rep}:decision", check=True)
         c_rep = sqlite3.connect(str(self.store))
         c_rep.execute("UPDATE workflow_steps SET status = 'completed', result_json = ? WHERE run_id = ?", (json.dumps({"choice": "sign-grant", "rawChoice": "sign-grant", "choiceValid": True, "answeredAt": "2026-12-18T10:02:00.000Z", "answeredBy": "Michael", "ownerMessage": msg_id}), f"dec-{gid_rep}"))
         c_rep.commit()
         c_rep.close()
         t_rep = self.tmp / f"terms-{gid_rep}.json"
         t_rep.write_text(json.dumps(info_rep["terms"]), encoding="utf-8")
-        r_rep = subprocess.run(["node", "--experimental-strip-types", str(CLI), "grant", "finalize", "--id", gid_rep, "--ref", f"t3:dec-{gid_rep}:decision", "--terms", str(t_rep)], capture_output=True, text=True, env=self.base_env)
+        r_rep = self._cli("grant", "finalize", "--id", gid_rep, "--ref", f"t3:dec-{gid_rep}:decision", "--terms", str(t_rep))
         self.assertNotEqual(r_rep.returncode, 0)
         self.assertIn("replayed-message-id", r_rep.stdout)
 
@@ -144,7 +141,7 @@ class StandingDecisionTests(StandingTestBase):
         stripped = dict(orig_grant_doc)
         stripped.pop("creationEvidence", None)
         grant_path.write_text(json.dumps(stripped, indent=2) + "\n", encoding="utf-8")
-        self.assertNotEqual(subprocess.run(["node", "--experimental-strip-types", str(CLI), "grant", "show", "g-prov-1"], capture_output=True, env=self.base_env).returncode, 0)
+        self.assertNotEqual(self._cli("grant", "show", "g-prov-1").returncode, 0)
         self.assertEqual(self.eval_via_adapter(self.build_eval_input(*init_repo(self.tmp, "r-strip"), grant_info, workflow_id="wf-strip"), self.base_env)["path"], "human-only")
         grant_path.write_text(orig_grant_raw, encoding="utf-8")
 
@@ -156,14 +153,14 @@ class StandingDecisionTests(StandingTestBase):
             "ref": "t3:fake:decision", "runId": "fake", "waitId": "w", "openedAt": "2026-12-18T10:00:00.000Z", "answeredAt": "2026-12-18T10:01:00.000Z",
             "signingMethod": "click-session", "consumedMessageId": None,
         }), encoding="utf-8")
-        self.assertNotEqual(subprocess.run(["node", "--experimental-strip-types", str(CLI), "grant", "show", "g-self-signed"], capture_output=True, env=self.base_env).returncode, 0)
+        self.assertNotEqual(self._cli("grant", "show", "g-self-signed").returncode, 0)
         (g_dir / "grants" / "g-self-signed.json").unlink()
 
         # 7. Missing holds.jsonl MUST fail closed (never treated as clean).
         holds_path = g_dir / "holds.jsonl"
         orig_holds = holds_path.read_text(encoding="utf-8")
         holds_path.unlink()
-        self.assertNotEqual(subprocess.run(["node", "--experimental-strip-types", str(CLI), "grant", "show", "g-prov-1"], capture_output=True, env=self.base_env).returncode, 0)
+        self.assertNotEqual(self._cli("grant", "show", "g-prov-1").returncode, 0)
         repo_h, base_h, head_h, tree_h, raw_zh = self._ci_commit("r-hold-miss", "def run():\n    return ['x']\n")
         self.assertEqual(self.eval_via_adapter(self.build_eval_input(repo_h, base_h, grant_info, workflow_id="wf-noholds", raw_diff_z=raw_zh, head=head_h, tree=tree_h), self.base_env)["path"], "human-only")
         holds_path.write_text(orig_holds, encoding="utf-8")
@@ -329,7 +326,12 @@ class StandingDecisionTests(StandingTestBase):
         from standing_fixtures import STANDING_ADAPTER_TS, run_node_script
         gi = create_verified_grant(self.tmp, self.base_env, grant_id="g-p3-guard")
         repo, base, head, tree, raw_z = self._ci_commit("r-p3")
-        ev_m = {**self.build_eval_input(repo, base, gi, decision_kind="approve-merge", workflow_id="wf-mg-1", raw_diff_z=raw_z, head=head, tree=tree), "targetDigest": f"pr:squash:{base}:{head}:{tree}"}
+
+        def merge_input(run):
+            ev = self.build_eval_input(repo, base, gi, decision_kind="approve-merge", workflow_id=run, raw_diff_z=raw_z, head=head, tree=tree)
+            return {**ev, "targetDigest": f"pr:squash:{base}:{head}:{tree}"}
+
+        ev_m = merge_input("wf-mg-1")
         ev_p = {**self.build_eval_input(repo, base, gi, decision_kind="approve-plan", workflow_id="wf-pl-1", raw_diff_z=raw_z, head=head, tree=tree), "targetDigest": "c" * 64}
         node_head = f"""import assert from "node:assert/strict";
 import {{ existsSync, readFileSync, writeFileSync }} from "node:fs";
@@ -337,20 +339,41 @@ import {{ join }} from "node:path";
 import * as ad from {json.dumps(str(STANDING_ADAPTER_TS))};
 const decDir = join(ad.grantsStateDir(), "decisions"), df = (id) => join(decDir, id + ".json"), rf = (f) => readFileSync(f, "utf8");
 """
-        pre = node_head + """const [evM, evP] = JSON.parse(process.argv[1]);
+        node_head += """
+const lockArgs = (ev, ok) => ({ ...ok, repo: ev.repo, workflowRunId: ev.workflowRunId, chainLedgerPath: ev.contractHistory.chainLedgerPath });
+async function checkWithdrawal(ev, ok, statusId) {
+  assert.equal(ad.verifyStandingMergeLockSync(lockArgs(ev, ok)).ok, false);
+  for (const read of [ad.evaluateStandingDecision, ad.prepareStandingDecision]) {
+    const res = await read(ev);
+    assert.deepEqual([res.path, res.statusPostedId], ["revoked-after-commit", statusId]);
+  }
+}
+async function hold(ev, ok, kind, statusId) {
+  const file = df(ok.decisionInstance), before = JSON.parse(rf(file));
+  await ad.recordStandingHold({ ...ev, decisionInstance: ok.decisionInstance, kind, ownerRef: "t3:" + ev.workflowRunId + ":approve-merge" });
+  await checkWithdrawal(ev, ok, statusId);
+  const after = JSON.parse(rf(file));
+  assert.equal(after.reason, "human-" + kind);
+  assert.equal(after.statusSuccessPosted, true);
+  assert.ok(after.heldAtUtc);
+  assert.equal(after.revokedAtUtc, before.revokedAtUtc ?? after.heldAtUtc);
+}
+"""
+        pre = node_head + """const [evM, evP, evH] = JSON.parse(process.argv[1]);
 const chkReject = async (f, fn) => { const s = rf(f); await assert.rejects(fn); assert.equal(rf(f), s); };
 const repo = "cartwmic/dotfiles", td = "a".repeat(64), wf = "wf-ref-1", qk = "approve-plan-orig";
-const prep = await ad.prepareStandingDecision({ decisionKind: "approve-plan", workflowRunId: wf, round: 0, questionKey: qk, repo, targetDigest: td, intendedPaths: ["scripts/ci-par.py"], liveRequirements: [] });
+const plan = { decisionKind: "approve-plan", workflowRunId: wf, round: 0, questionKey: qk, repo, targetDigest: td };
+const prep = await ad.prepareStandingDecision({ ...plan, intendedPaths: ["scripts/ci-par.py"], liveRequirements: [] });
 assert.equal(prep.path, "ready");
-const ref1 = await ad.recordHumanOnlyRefusal({ decisionKind: "approve-plan", workflowRunId: wf, round: 0, questionKey: qk, repo, targetDigest: td, reason: "plan-snap-fail", verifiedTerms: { grantId: prep.grantId, grantDigest: prep.grantDigest, terms: prep.terms } });
+const ref1 = await ad.recordHumanOnlyRefusal({ ...plan, reason: "plan-snap-fail", verifiedTerms: { grantId: prep.grantId, grantDigest: prep.grantDigest, terms: prep.terms } });
 assert.deepEqual([ref1.path, ref1.refusalContext.termsAvailable], ["human-only", true]);
 const pFile = df(ref1.decisionInstance), refSnap = rf(pFile);
-assert.equal((await ad.recordHumanOnlyRefusal({ decisionKind: "approve-plan", workflowRunId: wf, round: 0, questionKey: "other", repo, targetDigest: td, reason: "other" })).questionKey, qk);
+assert.equal((await ad.recordHumanOnlyRefusal({ ...plan, questionKey: "other", reason: "other" })).questionKey, qk);
 assert.equal(rf(pFile), refSnap);
-const rep0 = await ad.prepareStandingDecision({ decisionKind: "approve-plan", workflowRunId: wf, round: 0, questionKey: "replay", repo, targetDigest: td });
+const rep0 = await ad.prepareStandingDecision({ ...plan, questionKey: "replay" });
 assert.deepEqual([rep0.path, rep0.questionKey, rep0.refusalContext.termsAvailable], ["human-only", qk, true]);
 
-const b = { decisionInstance: ref1.decisionInstance, workflowRunId: wf, decisionKind: "approve-plan", questionKey: qk, repo, targetDigest: td };
+const b = { ...plan, decisionInstance: ref1.decisionInstance };
 const rev = (o = {}) => ad.recordStandingRevise({ ...b, reviseReason: "tighten", reviewedSnapshotSha256: "e".repeat(64), ...o });
 const fu = (o = {}) => ad.recordInvalidAnswerFollowup({ ...b, followupKey: qk + "-followup-1", ...o });
 assert.equal((await fu()).refusalContext.grantId, prep.grantId);
@@ -358,7 +381,7 @@ const fuSnap = rf(pFile); await fu(); assert.equal(rf(pFile), fuSnap);
 await chkReject(pFile, () => fu({ followupKey: qk + "-followup-2" }));
 await rev(); const revSnap = rf(pFile); await rev(); assert.equal(rf(pFile), revSnap);
 for (const o of [{ reviseReason: "other" }, { reviewedSnapshotSha256: "f".repeat(64) }]) await chkReject(pFile, () => rev(o));
-const rep1 = await ad.prepareStandingDecision({ decisionKind: "approve-plan", workflowRunId: wf, round: 0, questionKey: "other", repo, targetDigest: td });
+const rep1 = await ad.prepareStandingDecision({ ...plan, questionKey: "other" });
 assert.deepEqual([rep1.questionKey, rep1.invalidAnswerConsumed, rep1.followupKey, rep1.reviseReason, rep1.reviewedSnapshotSha256, rep1.refusalContext.termsAvailable], [qk, true, qk + "-followup-1", "tighten", "e".repeat(64), true]);
 
 const hInst = ad.standingDecisionInstance("wf-held-g", "approve-plan", 0), hFile = df(hInst);
@@ -380,7 +403,7 @@ assert.equal(okP.path, "standing-approved");
 await chkReject(pStand, () => ad.recordStatusSuccessPosted(okP.decisionInstance, "st-plan"));
 const okM = await ad.evaluateStandingDecision(evM);
 assert.deepEqual([okM.path, okM.alreadyCommitted], ["standing-approved", false]);
-const lockArg = { decisionInstance: okM.decisionInstance, grantId: okM.grantId, grantDigest: okM.grantDigest, repo: evM.repo, workflowRunId: evM.workflowRunId, chainLedgerPath: evM.contractHistory.chainLedgerPath };
+const lockArg = lockArgs(evM, okM);
 assert.equal(ad.verifyStandingMergeLockSync(lockArg).ok, true);
 await ad.recordStatusSuccessPosted(okM.decisionInstance, "st-m-1");
 const mFile = df(okM.decisionInstance), mSnap = rf(mFile);
@@ -395,17 +418,20 @@ for (const ov of [{ grantId: "wrong" }, { grantDigest: "b".repeat(64) }, { repo:
 writeFileSync(evM.contractHistory.chainLedgerPath, JSON.stringify({ amend: 1 }) + "\\n");
 assert.deepEqual(ad.verifyStandingMergeLockSync(lockArg), { ok: false, reason: "contract-ledger-amended" });
 writeFileSync(evM.contractHistory.chainLedgerPath, "");
+const okH = await ad.evaluateStandingDecision(evH);
+assert.equal(okH.path, "standing-approved");
+await ad.recordStatusSuccessPosted(okH.decisionInstance, "st-held");
+await hold(evH, okH, "hold", "st-held");
 console.log(JSON.stringify(okM));"""
-        r1 = run_node_script(pre, [json.dumps([ev_m, ev_p])], self.base_env, self.tmp)
+        r1 = run_node_script(pre, [json.dumps([ev_m, ev_p, merge_input("wf-held-merge")])], self.base_env, self.tmp)
         self.assertEqual(r1.returncode, 0, r1.stderr + r1.stdout)
         ok_m = json.loads(r1.stdout.strip().splitlines()[-1])
 
-        self.assertEqual(subprocess.run(["node", "--experimental-strip-types", str(CLI), "grant", "revoke", "g-p3-guard"], capture_output=True, text=True, env=self.base_env, cwd=str(self.tmp)).returncode, 0)
+        self.assertEqual(self._cli("grant", "revoke", "g-p3-guard", cwd=str(self.tmp)).returncode, 0)
         post = node_head + """const [evM, okM] = JSON.parse(process.argv[1]);
-assert.equal(ad.verifyStandingMergeLockSync({ decisionInstance: okM.decisionInstance, grantId: okM.grantId, grantDigest: okM.grantDigest, repo: evM.repo, workflowRunId: evM.workflowRunId, chainLedgerPath: evM.contractHistory.chainLedgerPath }).ok, false);
-for (const res of [await ad.evaluateStandingDecision(evM), await ad.evaluateStandingDecision(evM), await ad.prepareStandingDecision({ decisionKind: "approve-merge", workflowRunId: evM.workflowRunId, round: 0, questionKey: "approve-merge", repo: evM.repo, targetDigest: evM.targetDigest })]) {
-  assert.deepEqual([res.path, res.statusPostedId], ["revoked-after-commit", "st-m-1"]);
-}
+await checkWithdrawal(evM, okM, "st-m-1");
+await checkWithdrawal(evM, okM, "st-m-1"); // Replay before the owner stops the run.
+await hold(evM, okM, "stop", "st-m-1");
 const mFile = df(okM.decisionInstance), s2 = rf(mFile);
 await assert.rejects(() => ad.recordStatusSuccessPosted(okM.decisionInstance, "st-after-rev"));
 assert.equal(rf(mFile), s2);
