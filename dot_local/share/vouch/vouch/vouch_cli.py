@@ -251,7 +251,7 @@ def cmd_check(call: Call) -> int:
 
     declared = list(dict.fromkeys(source_path(p) for p in call.sources))
     paths = {}
-    for name in sorted(check.references(report)):
+    for name in sorted(check.references(report, declared)):
         candidate = root / Path(name).expanduser()
         if not candidate.is_file():
             matches = [p for p in declared if Path(p).name == name]

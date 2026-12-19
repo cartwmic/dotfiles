@@ -73,7 +73,7 @@ def check_content(content):
     first, sep, body = (content if isinstance(content, str) else "").partition("\n")
     marker = MARKER.fullmatch(first)
     if not marker or not sep or not os.path.isabs(os.path.expanduser(marker[1])):
-        return False, "expected a first line of `<!-- vouched-file: /abs/path -->` followed by the vouched text"
+        return False, "first line must be `<!-- vouched-file: /abs/path -->` followed by the vouched text"
     path = expand(marker[1])
     try:
         result = subprocess.run([vouch_bin(), "verify", "--json", path], capture_output=True,
@@ -156,7 +156,7 @@ def effective(tool_input):
     title = tool_input["title"] if isinstance(tool_input.get("title"), str) else stored["title"]
     kind = tool_input["kind"] if isinstance(tool_input.get("kind"), str) else stored["kind"]
     content = tool_input["content"] if isinstance(tool_input.get("content"), str) else stored["content"]
-    return title, kind, content, tool_input.get("files", stored["files"])
+    return title, kind, content, tool_input.get("files") or stored["files"]
 
 
 def check_shartifact(tool, tool_input):

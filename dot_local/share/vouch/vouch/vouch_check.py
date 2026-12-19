@@ -13,11 +13,30 @@ CITE = re.compile(r"(?<![\w:/.-])([~\w./@+-]+):(\d+)(?:[-–](\d+))?(?!\w)")
 QUOTE = re.compile(r'"([^"\n]+)"|“([^”\n]+)”')
 NUMBER = r"-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
 CELL = re.compile(rf"([$£€]?)({NUMBER})\s*([a-zA-Z%]*)(?:\s+\([\d.]+[-–][\d.]+\))?")
-SUM = re.compile(rf"(?<![\w.-])({NUMBER}(?:\s*\+\s*{NUMBER})+)\s*=\s*({NUMBER})(?![\w.]\w)")
-BINARY = re.compile(rf"(?<![\w.-])({NUMBER})\s*([-×*/÷])\s*({NUMBER})\s*=\s*({NUMBER})(%?)(?![\w.]\w)")
-PARTS = re.compile(r"\b(\d+)\s+[^()\d\n]*\((\d+ [\w-]+(?:,\s*\d+ [\w-]+)+)\)")
+OP = r"[-+×*/÷]"
+EQUATION = re.compile(rf"(?<![\w.-])({NUMBER}(?:\s*{OP}\s*{NUMBER})+)\s*=\s*({NUMBER})(%?)(?![\w.]\w)")
+TERM = re.compile(rf"({OP})\s*({NUMBER})")
+PARTS = re.compile(r"\b(?:(total(?: of)?:?)\s+)?(\d+)\s*([^()\d\n]*)\((\d+ [\w-]+(?:,\s*\d+ [\w-]+)+)\)", re.I)
 TOTAL = {"total", "sum", "whole step", "grand total"}
-HIDDEN = re.compile(r"<(style|script)\b[^>]*>.*?</\1\s*>|<!--.*?-->|</?[a-z][^>]*>", re.I | re.S)
+HIDDEN = re.compile(r"<(style|script|pre|code)\b[^>]*>.*?</\1\s*>|<!--.*?-->|</?[a-z][^>]*>", re.I | re.S)
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+INLINE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
+
+
+def prose(text):
+    """Blank Markdown examples without moving the surrounding prose."""
+    lines, fence = [], ""
+    for line in text.splitlines(keepends=True):
+        marker = FENCE.match(line)
+        if marker or fence:
+            lines.append(re.sub(r"[^\r\n]", " ", line))
+            if not fence:
+                fence = marker[1]
+            elif marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+        else:
+            lines.append(INLINE.sub(lambda m: " " * len(m[0]), line))
+    return "".join(lines)
 
 
 def visible(text):
@@ -94,7 +113,32 @@ def total_error(parts, expected, kind):
         return error(expected[0], kind, f"Expected {actual}, found {clean(expected)}", expected[1])
 
 
+def equation_error(n, match):
+    """Accumulate additive terms, folding multiplication and division into each term."""
+    expression, answer, percent = match.groups()
+    first = re.match(NUMBER, expression)
+    subtotal, term = Decimal(0), decimal(first[0])
+    for token in TERM.finditer(expression, first.end()):
+        op, value = token[1], decimal(token[2])
+        if op in "+-":
+            subtotal += term
+            term = value if op == "+" else -value
+        elif op in "*×":
+            term *= value
+        elif not value:
+            return error(n, "arithmetic", "Division by zero", match.start() + token.start(2) + 1)
+        else:
+            term /= value
+    result = (subtotal + term) * (100 if percent else 1)
+    expected = decimal(answer)
+    if "/" in expression or "÷" in expression:
+        result = round(result, -expected.as_tuple().exponent)
+    if result != expected:
+        return error(n, "arithmetic", f"Expected {result}, found {answer}", match.start(2) + 1)
+
+
 def arithmetic(text):
+    text = prose(text)
     errors = []
     for table in tables(text):
         if len(table) < 2 or not table[0]:
@@ -117,39 +161,31 @@ def arithmetic(text):
                     start = 0 if CELL.fullmatch(clean(row[0])) else 1
                     errors.append(total_error(row[start:i], row[i], "row-sum"))
     for n, line in enumerate(visible(text).splitlines(), 1):
-        for m in SUM.finditer(line):
-            actual = sum(decimal(term) for term in m[1].split("+"))
-            if actual != decimal(m[2]):
-                errors.append(error(n, "arithmetic", f"Expected {actual}, found {m[2]}", m.start(2) + 1))
-        for m in BINARY.finditer(line):
-            left, op, right = decimal(m[1]), m[2], decimal(m[3])
-            if op in "/÷" and right == 0:
-                errors.append(error(n, "arithmetic", "Division by zero", m.start(3) + 1))
-                continue
-            result = left - right if op == "-" else left * right if op in "*×" else left / right
-            expected = decimal(m[4])
-            if m[5]:
-                result *= 100
-            if op in "/÷":
-                result = round(result, -expected.as_tuple().exponent)
-            if result != expected:
-                errors.append(error(n, "arithmetic", f"Expected {result}, found {expected}", m.start(4) + 1))
+        errors.extend(equation_error(n, m) for m in EQUATION.finditer(line))
         for m in PARTS.finditer(line):
-            actual = sum(int(part.split()[0]) for part in m[2].split(","))
-            if actual != int(m[1]):
-                errors.append(error(n, "arithmetic", f"Parts sum to {actual}, found {m[1]}", m.start() + 1))
+            parts = [part.split() for part in m[4].split(",")]
+            label = m[3].strip().casefold()
+            if not (m[1] or re.search(r"\b(?:total|missing|have no entry)\b", label)
+                    or all(unit.casefold() == label for _, unit in parts)):
+                continue
+            actual = sum(int(count) for count, _ in parts)
+            if actual != int(m[2]):
+                errors.append(error(n, "arithmetic", f"Parts sum to {actual}, found {m[2]}", m.start(2) + 1))
     return [e for e in errors if e]
 
 
-def citations(line):
+def citations(line, names=()):
     for m in CITE.finditer(line):
-        if re.fullmatch(r"(?:\d{4}-\d\d-\d\dT)?\d+", m[1]) or "://" in line[:m.start()].split(" ")[-1]:
+        if "/" not in m[1] and "." not in m[1] and m[1] not in names:
+            continue
+        if "://" in line[:m.start()].split(" ")[-1]:
             continue
         yield m
 
 
-def references(text):
-    return {m[1] for line in visible(text).splitlines() for m in citations(line)}
+def references(text, declared=()):
+    names = {PurePath(p).name for p in declared}
+    return {m[1] for line in visible(prose(text)).splitlines() for m in citations(line, names)}
 
 
 def mentions(text, name):
@@ -158,13 +194,13 @@ def mentions(text, name):
 
 def evidence_errors(text, declared, paths, evidence, root):
     """paths maps written names to absolute names. Missing files are absent from evidence."""
-    text = visible(text)
+    text = visible(prose(text))
     errors, seen = [], set()
     lines = {key: value.splitlines() for key, value in evidence.items()}
     names = Counter(PurePath(k).name for k in declared)
     for n, line in enumerate(text.splitlines(), 1):
         spans = []
-        for m in citations(line):
+        for m in citations(line, names):
             path = paths[m[1]]
             seen.add(path)
             start, end = int(m[2]), int(m[3] or m[2])
@@ -174,11 +210,11 @@ def evidence_errors(text, declared, paths, evidence, root):
                 errors.append(error(n, "line-bounds", f"{m[0]} outside 1–{len(lines[path])}", m.start() + 1))
             else:
                 spans.append("\n".join(lines[path][start-1:end]))
-        if not spans and declared:
-            spans = [evidence[p] for p in declared if p in evidence]
+        if not spans:
+            spans = evidence.values()
         for quote in QUOTE.finditer(line):
             words = quote[1] or quote[2]
-            if spans and not any(words in span for span in spans):
+            if not any(words in span for span in spans):
                 errors.append(error(n, "quote", "Copy the literal words from the cited evidence", quote.start() + 2))
     for path in declared:
         base = PurePath(path).name

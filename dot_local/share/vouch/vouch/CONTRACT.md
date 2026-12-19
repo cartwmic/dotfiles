@@ -16,15 +16,19 @@ JSON includes the verdict and errors with one-based line, column, kind and detai
 An omission or missing input belongs to the whole report and points to line 1.
 
 - Cite local evidence as `path:line` or `path:first-last` with inclusive bounds.
+  A path needs a slash, a dot or a declared source name. Write citations in
+  prose. The check skips fenced examples and inline code spans.
   Use `--root` for repository-relative paths. Otherwise citations start in the
   report folder and may use a unique declared basename or the working directory.
   Relative source arguments start in the working directory unless a root is set.
 - Use straight or curly double quotes for literal text on one line. The words must
-  occur in a cited span on that line or, without a citation, in a declared source.
+  occur in a cited span on that line or, without a local citation, in a declared
+  or cited source. A quote without supporting evidence fails.
 - Name every declared input, including excluded ones. Explain exclusions for the
   recall reader. Use snapshots for web evidence and include scope files as sources.
-- Simple number sums, binary arithmetic, count breakdowns and Markdown or HTML
-  table totals are checked where the operands can be read. Use Total, Sum, Grand
+- Equations use multiplication and division before addition and subtraction.
+  Mark a count breakdown with a total or repeat the unit in each part.
+  For Markdown or HTML table totals use Total, Sum, Grand
   total or Whole step as the header or row label. Use consistent units. Division
   rounds to the displayed precision. Complex formulas, mixed units, the meaning of
   a headline and the adequacy of the source list still need review.

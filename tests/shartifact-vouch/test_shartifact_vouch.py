@@ -170,6 +170,13 @@ class UpdateGate(Base):
     def stored(self, title, content, kind="markdown"):
         return self.server.add(title, content, kind)
 
+    def test_empty_files_cannot_hide_stored_attachments_on_promotion(self):
+        art = self.stored("[UNVOUCHED] Notes", self.marked())
+        self.server.artifacts[art]["revisions"][-1]["files"] = {"notes.md": "unchecked"}
+        result = self.gate(UPDATE, {"id": art, "title": "Notes", "base_version": 1, "files": {}})
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("attached files", result.stderr)
+
     def test_a_title_only_promotion_from_draft_to_closeout_is_checked_against_the_stored_content(self):
         art = self.stored("[UNVOUCHED] Phase 4", "unvouched stored text")
         r = self.gate(UPDATE, {"id": art, "title": "Phase 4 Closeout", "base_version": 1})

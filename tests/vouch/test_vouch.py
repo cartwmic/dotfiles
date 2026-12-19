@@ -131,6 +131,48 @@ class Mechanical(Base):
         result = inspect_document(text.encode(), ["/a.md"], {"a.md": "/a.md"}, {"/a.md": "case\nexample"}, "/")
         self.assertEqual([(e["line"], e["column"], e["kind"]) for e in result["errors"]], [(2, 9, "quote")])
 
+    def test_ports_ids_and_code_are_not_citations_but_declared_names_are(self):
+        text = """localhost:8080 ssh omarchy:22 exit:0 mcp:73124055-1da6-47da-9589-ff7a241ee7fa
+See `demo.py:12` and ``"quoted" test.md:8``
+```json
+{"path": "scripts/demo.py:123", "answer": "2 + 3 = 6"}
+```
+~~~sh
+echo "example" > ./missing:12
+~~~
+README:2
+"""
+        source = self.write("README", "one\n")
+        doc = self.write("report.md", text)
+        errors = self.check(doc, source)["errors"]
+        self.assertEqual([(e["line"], e["kind"]) for e in errors], [(9, "line-bounds")])
+        Path(doc).write_text(text.replace("README:2", "README:1"))
+        self.check(doc, source, ok=True)
+
+    def test_unsubstantiated_quotes_fail_even_without_a_same_line_citation(self):
+        source = self.write("input.md", "actual quote")
+        doc = self.write("report.md", 'input.md:1\n“invented quote”')
+        for inputs in ([], [source]):
+            self.assertEqual([(e["line"], e["kind"]) for e in self.check(doc, *inputs)["errors"]], [(2, "quote")])
+        Path(doc).write_text('"invented quote"')
+        self.assertEqual(self.check(doc)["errors"][0]["kind"], "quote")
+        Path(doc).write_text('input.md:1\n“actual quote”')
+        self.check(doc, ok=True)
+
+    def test_equations_use_all_terms_and_operator_precedence(self):
+        from vouch.vouch_check import arithmetic
+        self.assertEqual(arithmetic("2 + 3 * 4 = 14\n10 - 2 - 3 = 5\n10 - 2 + 3 = 11\n8 ÷ 2 × 3 = 12"), [])
+        errors = arithmetic("2 + 3 * 4 = 12\n10 - 2 + 3 = 5\n2 + 1 / 0 = 3")
+        self.assertEqual([(e["line"], e["column"]) for e in errors], [(1, 13), (2, 14), (3, 9)])
+        self.assertIn("Expected 14", errors[0]["detail"])
+
+    def test_part_sums_require_a_total_or_matching_units(self):
+        from vouch.vouch_check import arithmetic
+        self.assertEqual(arithmetic("PR 2049 (12 files, 4 tests)\nWave 2 (3 tracks, 2 PRs)"), [])
+        errors = arithmetic("Total: 9 (3 files, 4 tests)\n8 tests (2 tests, 3 tests)\n"
+                            "Of the 108 misses, 55 have no entry in this machine's logs (22 homelab, 27 dotfiles)")
+        self.assertEqual([e["line"] for e in errors], [1, 2, 3])
+
     def test_html_styles_and_attributes_are_not_citations(self):
         (self.work / "out").mkdir()
         self.write("out/run.md", "first run")
