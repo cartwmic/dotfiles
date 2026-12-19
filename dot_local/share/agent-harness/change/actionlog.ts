@@ -1,4 +1,4 @@
-// The change action log. See ACTIONLOG-CONTRACT.md.
+// The change action log. See CONTRACT.md.
 import { closeSync, mkdirSync, openSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";

@@ -91,9 +91,13 @@ class ProfileGate(unittest.TestCase):
     def test_termux_manages_none_of_them(self):
         self.assertEqual(KIT_FILES & managed("termux"), set())
 
-    def test_personal_links_the_two_wrappers_into_local_bin_and_work_and_termux_do_not(self):
+    def test_personal_links_workflows_and_installs_change_and_land(self):
         """~/.local/bin is on the PATH the agent harness keeps from its own start, so the links reach every seat's shell; the kit's own folder does not (it was made after that start)."""
-        links = {".local/bin/change", ".local/bin/workflows"}
+        commands = {".local/bin/change", ".local/bin/land"}
+        self.assertEqual(commands - managed("personal"), set())
+        self.assertFalse(commands & managed("axon-work-computer", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items())))
+        self.assertFalse(commands & managed("termux"))
+        links = {".local/bin/workflows"}
         self.assertEqual(links - managed("personal", kind="symlinks"), set())
         self.assertEqual(links & managed("axon-work-computer", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items()), kind="symlinks"), set())
         self.assertEqual(links & managed("termux", kind="symlinks"), set())
@@ -108,7 +112,8 @@ class ProfileGate(unittest.TestCase):
                                   "apply", "--exclude=scripts,externals", str(home / ".local/bin/change"), str(home / ".local/bin/workflows")],
                                  capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=300)
             self.assertEqual(run.returncode, 0, run.stderr)
-            for name in ("change", "workflows"):
+            self.assertEqual((home / ".local/bin/change").read_bytes(), (REPO / "dot_local/bin/executable_change").read_bytes())
+            for name in ("workflows",):
                 self.assertEqual(os.readlink(home / ".local/bin" / name), str(home / ".local/share/agent-kit/bin" / name))
 
 

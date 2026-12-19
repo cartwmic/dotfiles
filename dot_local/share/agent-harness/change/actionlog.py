@@ -1,4 +1,4 @@
-"""The change action log. See ACTIONLOG-CONTRACT.md."""
+"""The change action log. See CONTRACT.md."""
 from datetime import datetime
 from decimal import Decimal
 import json

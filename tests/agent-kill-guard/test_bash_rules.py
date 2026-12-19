@@ -76,6 +76,19 @@ def ctx(profile=DEFAULT_PROFILE, tool="Bash", env=None, cwd="/work", files=None,
                               origin_of=lambda directory: origins.get(directory), container=container, coordinator_repo=coordinator_repo, visibility=visibility)
 
 
+class RawMerge(unittest.TestCase):
+    def test_opt_in_still_leaves_work_on_its_own_gates(self):
+        command = "ci-main-status --merge-gate dotfiles && pr-body-check dotfiles 7 && gh pr merge 7 --match-head-commit " + "a" * 40
+        self.assertIsNone(check(command))
+        self.assertIsNone(check(command, profile="axon-work-computer", env={"LAND_RAW_MERGE": "1"}))
+        self.assertIn("pr-body-check", check("gh pr merge 7"))
+        for raw in (command, "gh pr merge 7 --admin"):
+            name, message, _ = bash_rules.refusal(raw, ctx(env={"LAND_RAW_MERGE": "1"}))
+            self.assertEqual(name, "raw_merge")
+            self.assertIn("land <pr>", message)
+            self.assertIn("land --override <card-id>", message)
+
+
 def check(text, platform="linux", **kw):
     return bash_rules.check(text, bash_rules.Context(**dict(ctx(**kw)._asdict(), platform=platform)))
 

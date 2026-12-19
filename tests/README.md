@@ -57,7 +57,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/agent-kit-switch/` | The agent-kit wrappers, their lib and the settings file: managed on the personal profile only. |
 | `tests/agent-scratch/` | Black-box tests for agent scratch on the Workshop SSD (docs/agent-scratch.md). |
 | `tests/anthropic-stall-retry/` | Manual journey (`stall_retry.py`) for the anthropic-stall-retry Pi extension, against a scripted local backend. |
-| `tests/antigravity/` | Antigravity (agy) on the personal profile: the gate and pin, the T3 bridge, the launch shim and its T3 PATH order, the hooks.json guards (Shell guard, comment-sync adapter, `agent-check stop`), and MCP, skill and instruction parity. |
+| `tests/antigravity/` | Antigravity (agy) on the personal profile: the gate and pin, the T3 bridge, the launch shim and its T3 PATH order, the hooks.json guards (Shell guard, artifact adapter, `agent-check stop`), and MCP, skill and instruction parity. |
 | `tests/auditing-obligations/` | The auditing-obligations skill: its input adapters, the session-record cutter and readers, the register merge and shard scripts, and the coverage and verdict checks. |
 | `tests/auto-compact-steer/` | The auto-compact continuation rule. |
 | `tests/axon-playbook/` | Sync wiring for the private Axon agents playbook (work profile only). |
@@ -74,14 +74,14 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/ci-reuse/` | `scripts/ci-reuse.py`: whether this tree was already tested, so a merge runs the full suite once. |
 | `tests/claude-compat/` | Manual proofs that the Pi Claude-compat extension loads and observes a session. |
 | `tests/codex-merge/` | apply_harness_config.sh codex keeps what the Codex app wrote inside the harness markers. |
-| `tests/comment-sync/` | The one adapter (`hooks/comment_sync_adapter.py`) that puts the comment-sync gate, the shartifacts vouch gate and the comment-sync inject on Cursor, Antigravity, Pi and Codex. |
+| `tests/comment-sync/` | PR comment reader and acknowledgment, artifact gate adapters and hook migration. |
 | `tests/computer-use-seat/` | The Computer use seat's T3 instance (`seat-computer`), its seat file and its MCP file. |
 | `tests/config-show/` | `config-show`: parses each config format and masks every value; nothing from the file leaks into an error. |
 | `tests/container-mode/` | Container mode (the agent host pod): which paths and tools are in the pod. |
 | `tests/coordinator-helper-gate/` | Render dot_pi/private_agent/extensions/coordinator-helper-gate/config.json.tmpl for both desktop profiles with the real chezmoi. |
 | `tests/coordinator-pull-main/` | The daily pull of the work coordinator checkout. |
 | `tests/coordinatord-keeper/` | `coordinatord-keeper`: parks and unparks the coordinatord container on the agent host pod. |
-| `tests/cursor/` | Cursor as a harness: `apply_harness_config.sh cursor` (MCP file, except `cursor-exclude.txt`, and skills, on both profiles), parity with the canonical files, the Shell guard, the comment-sync adapter hooks, the agent-check relay and `cursor-mcp-login`. |
+| `tests/cursor/` | Cursor as a harness: `apply_harness_config.sh cursor` (MCP file, except `cursor-exclude.txt`, and skills, on both profiles), parity with the canonical files, the Shell guard, the artifact adapter hooks, the agent-check relay and `cursor-mcp-login`. |
 | `tests/decisions-scan/` | Black-box test for dot_local/bin/executable_decisions-scan with a scripted judge (DECISIONS_SCAN_JUDGE), so no model runs. |
 | `tests/deriving-readable-docs/` | The deriving-readable-docs skill's scripts (`assemble.py`, `slice.py`, `lint_main.py`, `check_citations.py`, `score.py`, `surfaces.py` and the rest), its SKILL.md and the logs they leave. |
 | `tests/design-principles/` | Nothing outside design-principles.md may hard-code how many principles there are. |

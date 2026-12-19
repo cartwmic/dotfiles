@@ -7,9 +7,9 @@ which is unchanged and still the only thing the work profile gets. Codex skips a
 
     codex_trust_stop_hook.py --command STOP            trust it when untrusted or modified; exit 1 and a loud line when it is missing or still not trusted
     codex_trust_stop_hook.py --command STOP --check    only report; exit 1 when it is not trusted
-    codex_trust_stop_hook.py --command CMD --event preToolUse --label "comment-sync gate"    the same for another hook of ours: the handler of Codex event
-                                                       EVENT (as `hooks/list` names it: stop, preToolUse, userPromptSubmit) whose command equals CMD. The comment-sync
-                                                       adapter's two hooks are trusted this way (run_after_90_codex_hook_trust.sh.tmpl); with no --event it is `stop`.
+    codex_trust_stop_hook.py --command CMD --event preToolUse --label "vouch gate"    the same for another hook of ours: the handler of Codex event
+                                                       EVENT (as `hooks/list` names it: stop, preToolUse, userPromptSubmit) whose command equals CMD. The vouch
+                                                       adapter is trusted this way (run_after_90_codex_hook_trust.sh.tmpl); with no --event it is `stop`.
 
 STOP is also read from $CODEX_AGENT_CHECK_STOP_COMMAND. With no codex binary it prints one INFO line and exits 0 (--check: 1). Every other hook is left alone.
 """

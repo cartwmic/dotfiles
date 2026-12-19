@@ -267,7 +267,7 @@ class RuleTiersCatchBreaches(unittest.TestCase):
             (base / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(REAL / rule_tiers.BASE / name, base / name)
         (self.repo / "dot_claude").mkdir(parents=True, exist_ok=True)
-        shutil.copy(REAL / "dot_claude/modify_settings.json.tmpl", self.repo / "dot_claude/modify_settings.json.tmpl")  # cites P-24 at :113, so the citation check has a live citer
+        shutil.copy(REAL / "dot_claude/modify_settings.json.tmpl", self.repo / "dot_claude/modify_settings.json.tmpl")  # cites P-24, so the citation check has a live citer
         for enforcer in {file_of(r["enforcer"]) for r in rule_tiers.records(REAL)[0] if file_of(r["enforcer"])}:  # a review: value or a human: playbook id names no file
             (self.repo / enforcer).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(REAL / enforcer, self.repo / enforcer)
@@ -391,7 +391,10 @@ class RuleTiersCatchBreaches(unittest.TestCase):
 
     def test_fault_2_a_renamed_id_still_cited_elsewhere_fails_the_citation_check(self):
         self.set_rule("P-24", id="P-99")
-        self.assertProblem("dot_claude/modify_settings.json.tmpl:113 cites P-24, which no rule has")
+        template = "dot_claude/modify_settings.json.tmpl"
+        lines = (self.repo / template).read_text(encoding="utf-8").splitlines()
+        citation = next(n for n, text in enumerate(lines, 1) if "P-24" in text)
+        self.assertProblem(f"{template}:{citation} cites P-24, which no rule has")
 
     def test_a_note_for_an_id_nobody_has(self):
         self.sidecar(lambda d: d["notes"].update({"S-GONE-01": "x"}))
