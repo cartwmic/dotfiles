@@ -16,8 +16,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
-import old_suite  # noqa: E402
-from old_suite import pruned  # noqa: E402
 import inproc  # noqa: E402  (the CLI in this process after one real start)
 
 REPO = Path(__file__).resolve().parents[2]
@@ -273,36 +271,18 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         payload = json.dumps({"session_id": "stdin-session", "last_assistant_message": text})
         return self._run("stop", *args, env=env, stdin_text=payload)
 
-    def test_unlinked_report_is_skipped_on_a_workflow_thread_but_not_on_a_normal_one(self):
-        plan = "POSITIVE_CASE Plan: edit dot_t3/workflows/change.ts and tests/agent-check/test_agent_check.py, then run the suite."
-
-        rw = self._stop_json(plan, "workflow:abc", "--rule", "unlinked-report")
-        self.assertEqual(rw.returncode, 0, rw.stderr)
-        row = self._action_logs()[-1]
-        self.assertEqual((row["rule"], row["outcome"], row["session"]), ("unlinked-report", "skipped-workflow", "workflow:abc"))
-        self.assertEqual(_StubHandler.requests_seen, [], "a skipped rule makes no classifier call")
-        self.assertFalse((self.root / "state/guard.jsonl").exists(), "a skipped rule writes no refusal row")
-
-        rn = self._stop_json(plan, "thread-normal-1", "--rule", "unlinked-report")
-        self.assertEqual(rn.returncode, 2, rn.stderr)
-        self.assertIn("playbook:bb26e236", rn.stderr)
-        self.assertEqual(self._action_logs()[-1]["outcome"], "refused")
-        self.assertEqual(len(_StubHandler.requests_seen), 1)
-
-    def test_other_rules_still_run_on_a_workflow_thread(self):
+    def test_both_rules_still_run_on_a_workflow_thread(self):
         rw = self._stop_json("T3 Code doesn't have workflows.", "workflow:abc", "--rule", "unverified-assertion")
         self.assertEqual(rw.returncode, 2, rw.stderr)
         self.assertEqual(len(_StubHandler.requests_seen), 1)
         self.assertEqual(self._action_logs()[-1]["outcome"], "refused")
 
-        # Every rule at once, clean text: only unlinked-report is skipped; the 3 remaining rules batch into 1 request.
+        # A delegated session does not make first-hand claims into relays.
         before = len(_StubHandler.requests_seen)
-        rall = self._stop_json("All done.", "workflow:def")
+        rall = self._stop_json("All 3 done.", "workflow:def")
         self.assertEqual(rall.returncode, 0, rall.stderr)
         rows = {r["rule"]: r["outcome"] for r in self._action_logs() if r["session"] == "workflow:def"}
-        self.assertEqual(rows["unlinked-report"], "skipped-workflow")
-        self.assertEqual(len(rows), 4, rows)
-        self.assertEqual(sum(1 for v in rows.values() if v == "skipped-workflow"), 1, rows)
+        self.assertEqual(rows, {"unverified-assertion": "pass", "quantitative-show-work": "pass"})
         self.assertEqual(len(_StubHandler.requests_seen) - before, 1)
 
     def test_fail_open_on_missing_key_http500_badjson_and_timeout(self):
@@ -611,7 +591,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         row = self._action_logs()[-1]
         self.assertEqual((row["outcome"], row["kind"]), ("error", "plan"))
 
-        r = self._run("bench", "--rule", "unlinked-report", "--kind", "plan", "--gold", str(gold))
+        r = self._run("bench", "--rule", "unverified-assertion", "--kind", "plan", "--gold", str(gold))
         self.assertEqual(r.returncode, 2)
         self.assertIn("applies only to the intent-preservation rule", r.stderr)
 
@@ -619,7 +599,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         # Too small (<40 positives) -> NOT_ELIGIBLE (exit 2)
         small = self.root / "small.jsonl"
         small.write_text(
-            "".join(json.dumps({"text": "POSITIVE_CASE", "expected": True}) + "\n" for _ in range(10))
+            "".join(json.dumps({"text": "POSITIVE_CASE 42", "expected": True}) + "\n" for _ in range(10))
             + "".join(json.dumps({"text": "neg", "expected": False}) + "\n" for _ in range(40))
         )
         rs = self._run("bench", "--rule", "quantitative-show-work", "--gold", str(small))
@@ -629,8 +609,8 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         # Too few negatives (<40) -> NOT_ELIGIBLE (exit 2)
         few_neg = self.root / "few_neg.jsonl"
         few_neg.write_text(
-            "".join(json.dumps({"text": "POSITIVE_CASE", "expected": True}) + "\n" for _ in range(40))
-            + "".join(json.dumps({"text": "clean", "expected": False}) + "\n" for _ in range(10))
+            "".join(json.dumps({"text": "POSITIVE_CASE 42", "expected": True}) + "\n" for _ in range(40))
+            + "".join(json.dumps({"text": "clean 42", "expected": False}) + "\n" for _ in range(10))
         )
         rn = self._run("bench", "--rule", "quantitative-show-work", "--gold", str(few_neg))
         self.assertEqual(rn.returncode, 2)
@@ -639,9 +619,9 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         # Low precision (<90%, 40 TP + 10 FP = 80%) -> NOT_ELIGIBLE (exit 2)
         low_prec = self.root / "low_prec.jsonl"
         low_prec.write_text(
-            "".join(json.dumps({"text": "POSITIVE_CASE", "expected": True}) + "\n" for _ in range(40))
-            + "".join(json.dumps({"text": "POSITIVE_CASE", "expected": False}) + "\n" for _ in range(10))
-            + "".join(json.dumps({"text": "clean", "expected": False}) + "\n" for _ in range(30))
+            "".join(json.dumps({"text": "POSITIVE_CASE 42", "expected": True}) + "\n" for _ in range(40))
+            + "".join(json.dumps({"text": "POSITIVE_CASE 42", "expected": False}) + "\n" for _ in range(10))
+            + "".join(json.dumps({"text": "clean 42", "expected": False}) + "\n" for _ in range(30))
         )
         rlp = self._run("bench", "--rule", "quantitative-show-work", "--gold", str(low_prec))
         self.assertEqual(rlp.returncode, 2)
@@ -657,8 +637,8 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         # 40 positives + 40 negatives with 100% precision -> ELIGIBLE, no auto-mutate without --promote
         good = self.root / "good.jsonl"
         good.write_text(
-            "".join(json.dumps({"text": "POSITIVE_CASE", "expected": True}) + "\n" for _ in range(40))
-            + "".join(json.dumps({"text": "clean", "expected": False}) + "\n" for _ in range(40))
+            "".join(json.dumps({"text": "POSITIVE_CASE 42", "expected": True}) + "\n" for _ in range(40))
+            + "".join(json.dumps({"text": "clean 42", "expected": False}) + "\n" for _ in range(40))
         )
         self.assertEqual(self._run("mode", "quantitative-show-work", "count").returncode, 0)  # the rule defaults to once; bench must not change a mode
         rg = self._run("bench", "--rule", "quantitative-show-work", "--gold", str(good))
@@ -727,13 +707,14 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertIn("CLAIM:\nThe suite passes.", sent)
         self.assertIn("EVIDENCE:\npytest: 42 passed", sent)
 
-        # Refuse: model says the claim is unsupported -> exit 2, names rule/playbook/off-switch, both logs written
+        # Refuse: model says the claim is unsupported -> exit 2, names rule/playbook and correction, both logs written
         args = self._claim_check_files("The suite passes.", "POSITIVE_CASE: evidence is about something else")
         r_ref = self._run(*args)
         self.assertEqual(r_ref.returncode, 2)
         self.assertIn("claim-check", r_ref.stderr)
         self.assertIn("playbook:5e3b1a97", r_ref.stderr)
-        self.assertIn("agent-check mode claim-check off", r_ref.stderr)
+        self.assertIn("Supply a matching source", r_ref.stderr)
+        self.assertNotIn("disable", r_ref.stderr)
         self.assertEqual(self._action_logs()[-1]["outcome"], "refused")
         g = self._guard_logs()[-1]
         self.assertEqual((g["action"], g["tool"], g["exit"]), ("refuse", "agent-check", 2))
@@ -977,7 +958,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertEqual(self._action_logs()[-1]["outcome"], "skipped-off")
         status = self._run("mode", "status").stdout
         self.assertIn("claim-check\toff", status)
-        self.assertNotIn("vouch", [line.split("\t")[0] for line in status.splitlines()])  # no rule named `vouch` (a name that only contains it, `unvouched-artifact`, is fine)
+        self.assertNotIn("vouch", [line.split("\t")[0] for line in status.splitlines()])
         # A mode set under the new name wins over the old key.
         self.assertEqual(self._run("mode", "claim-check", "always").returncode, 0)
         self.assertEqual(self._run(*self._claim_check_files("c", "POSITIVE_CASE")).returncode, 2)
@@ -985,7 +966,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
     def test_every_stop_rule_has_a_balanced_gold_set_that_bench_accepts(self):
         """Each Stop rule and intent-preservation ship gold/<rule>.jsonl: well-formed rows, >=40 positives and >=40 negatives, no duplicates, and bench reads it."""
         stop_rules = sorted(self._stop_rule_names())
-        self.assertEqual(stop_rules, ["quantitative-show-work", "unlinked-report", "unverified-assertion", "unvouched-artifact"])
+        self.assertEqual(stop_rules, ["quantitative-show-work", "unverified-assertion"])
         for rule in [*stop_rules, "intent-preservation"]:
             gold = PKG / "gold" / f"{rule}.jsonl"
             self.assertTrue(gold.is_file(), f"missing gold set for stop rule {rule}")
@@ -1076,20 +1057,20 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             self.assertIn(cause, row["error"])
 
     def test_retry_deadline_clamps_the_attempt_so_the_run_ends_inside_it(self):
-        # Each answer takes 0.8 s. With batch_limit=1, --timeout 1 alone would let all rules finish; --deadline 2 leaves rule 3 about 0.4 s.
+        # Each answer takes 0.8 s. With batch_limit=1, --timeout 1 alone would let all rules finish; --deadline 1.2 leaves rule 2 about 0.4 s.
         routing_file = Path(self.env["AGENT_CHECK_ROUTING_FILE"])
         cfg = json.loads(routing_file.read_text(encoding="utf-8"))
         cfg["roles"]["stop"]["batch_limit"] = 1
         routing_file.write_text(json.dumps(cfg), encoding="utf-8")
         _StubHandler.behavior = "slow_ok"
         t0 = time.monotonic()
-        r = self._run("stop", "--message-file", str(self._clean_message()), "--timeout", "1", "--deadline", "2")
+        r = self._run("stop", "--message-file", str(self._clean_message()), "--timeout", "1", "--deadline", "1.2")
         wall = time.monotonic() - t0
         self.assertEqual(r.returncode, 0, r.stderr)
         rows = self._stop_rows()
-        self.assertEqual([row["outcome"] for row in rows], ["pass", "pass", "error-let-through"])
-        self.assertEqual(len(_StubHandler.requests_seen), 3)
-        self.assertLessEqual(wall, 3.0)
+        self.assertEqual([row["outcome"] for row in rows], ["pass", "error-let-through"])
+        self.assertEqual(len(_StubHandler.requests_seen), 2)
+        self.assertLessEqual(wall, 2.2)
 
     def test_retry_a_server_that_always_answers_late_gives_one_error_row_and_stops_the_run(self):
         _StubHandler.behavior = "always_slow"
@@ -1115,7 +1096,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
     def test_retry_bench_retries_a_hung_request_and_finishes_without_error(self):
         _StubHandler.behavior = "hang_once"
         gold = self.root / "one.jsonl"
-        gold.write_text(json.dumps({"text": "clean", "expected": False}) + "\n")
+        gold.write_text(json.dumps({"text": "clean 42", "expected": False}) + "\n")
         r = self._run("bench", "--rule", "quantitative-show-work", "--gold", str(gold), "--timeout", "0.3", "--deadline", "3")
         self.assertIn("NOT_ELIGIBLE", r.stdout)  # one sample is too few: the point is that it ran
         self.assertEqual(self._action_logs()[-1]["outcome"], "not-eligible")
@@ -1144,7 +1125,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         modes_file = self.root / "state/modes.json"
         modes_file.parent.mkdir(parents=True, exist_ok=True)
         # A kill switch saved under the old name `vouch` still holds for claim-check until it is reset.
-        modes_file.write_text(json.dumps({"vouch": "off", "unlinked-report": "off", "keep-me": "x"}))
+        modes_file.write_text(json.dumps({"vouch": "off", "unverified-assertion": "off", "keep-me": "x"}))
         self.assertEqual(self._modes()["claim-check"], "off")
         r = self._run("mode", "claim-check", "default")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -1152,7 +1133,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertEqual(self._modes()["claim-check"], "always")
         saved = json.loads(modes_file.read_text())
         self.assertNotIn("vouch", saved)
-        self.assertEqual(saved["unlinked-report"], "off", "another rule's mode is untouched")
+        self.assertEqual(saved["unverified-assertion"], "off", "another rule's mode is untouched")
         self.assertEqual(saved["keep-me"], "x")
         row = self._action_logs()[-1]
         self.assertEqual((row["action"], row["rule"], row["outcome"], row["mode"]), ("mode", "claim-check", "mode-reset", "always"))
@@ -1179,20 +1160,19 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
 
     def test_graduated_defaults_once_per_rule_while_the_dataclass_default_stays_count(self):
         rules = self._all_rules()
+        ids = [spec.playbook_id for spec in rules.values()]
+        self.assertEqual(len(ids), len(set(ids)), "a playbook id is never reused")
         modes = self._modes()  # an empty state dir: the code defaults
-        for rule in ("unverified-assertion", "quantitative-show-work", "unlinked-report", "intent-preservation"):
+        for rule in ("unverified-assertion", "quantitative-show-work", "intent-preservation"):
             self.assertEqual(modes[rule], "once", rule)
             self.assertEqual(rules[rule].default_mode.value, "once", rule)
         self.assertEqual(modes["claim-check"], "always")
-        # `unvouched-artifact` has not graduated: it ships in shadow mode until its bench and `dotfiles#1324`'s exit gate allow the flip to once.
-        self.assertEqual(modes["unvouched-artifact"], "count")
-        self.assertEqual(rules["unvouched-artifact"].default_mode.value, "count")
         # The graduation is per rule: a rule that is not listed above still starts in shadow mode.
         self.assertEqual(type(rules["claim-check"])("x", "y", "z").default_mode.value, "count")
         self.assertEqual(self._run("mode", "all", "count").returncode, 0)
         self.assertEqual(set(self._modes().values()), {"count"}, "a saved mode beats the default")
         self.assertEqual(self._run("mode", "all", "default").returncode, 0)
-        self.assertEqual(self._modes()["unvouched-artifact"], "count")
+        self.assertEqual(self._modes()["quantitative-show-work"], "once")
         self.assertEqual(self._modes()["intent-preservation"], "once")
         self.assertEqual(self._modes()["claim-check"], "always")
 
@@ -1218,15 +1198,15 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             sys.path.pop(0)
         state_dir = self.root / "engine-state"
         adapter, CheckMode = self._state_adapter(state_dir)
-        adapter.set_mode("unlinked-report", CheckMode.OFF)
-        (state_dir / "modes.json").write_text(json.dumps({"vouch": "off", "unlinked-report": "off", "keep": "x"}))
+        adapter.set_mode("unverified-assertion", CheckMode.OFF)
+        (state_dir / "modes.json").write_text(json.dumps({"vouch": "off", "unverified-assertion": "off", "keep": "x"}))
         log = JsonlLogAdapter(action_log=self.root / "engine-actions.jsonl", guard_log=self.root / "engine-guard.jsonl")
         ids = iter("abcdefghij")
         names = engine.run_mode_reset(
             target="claim-check", state=adapter, log=log, now_utc=lambda: "2026-01-01T00:00:00+00:00", new_id=lambda: next(ids), session="s1"
         )
         self.assertEqual(names, ["claim-check"])
-        self.assertEqual(json.loads((state_dir / "modes.json").read_text()), {"unlinked-report": "off", "keep": "x"})
+        self.assertEqual(json.loads((state_dir / "modes.json").read_text()), {"unverified-assertion": "off", "keep": "x"})
         rows = [json.loads(line) for line in (self.root / "engine-actions.jsonl").read_text().splitlines()]
         self.assertEqual([(r["action"], r["rule"], r["outcome"], r["mode"], r["session"]) for r in rows], [("mode", "claim-check", "mode-reset", "always", "s1")])
         everything = engine.run_mode_reset(
@@ -1242,16 +1222,16 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
 
         state_dir = self.root / "atomic-state"
         adapter, CheckMode = self._state_adapter(state_dir)
-        adapter.set_mode("unlinked-report", CheckMode.OFF)
+        adapter.set_mode("unverified-assertion", CheckMode.OFF)
         modes = state_dir / "modes.json"
-        self.assertEqual(json.loads(modes.read_text()), {"unlinked-report": "off"})
+        self.assertEqual(json.loads(modes.read_text()), {"unverified-assertion": "off"})
         self.assertEqual(sorted(p.name for p in state_dir.iterdir()), ["modes.json"], "temp file left behind after a good write")
 
         # A write that fails part-way (the replace step) leaves the old file intact and removes its temp file.
         with mock.patch("os.replace", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):
-                adapter.set_mode("unlinked-report", CheckMode.ALWAYS)
-        self.assertEqual(json.loads(modes.read_text()), {"unlinked-report": "off"})
+                adapter.set_mode("unverified-assertion", CheckMode.ALWAYS)
+        self.assertEqual(json.loads(modes.read_text()), {"unverified-assertion": "off"})
         self.assertEqual(sorted(p.name for p in state_dir.iterdir()), ["modes.json"], "temp file left behind after a failed write")
 
         # A reader racing many writers only ever sees a complete, valid file (the old content or a new one, never a half-written one).
@@ -1262,7 +1242,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             while not stop.is_set():
                 try:
                     data = json.loads(modes.read_text())
-                    if not isinstance(data, dict) or "unlinked-report" not in data:
+                    if not isinstance(data, dict) or "unverified-assertion" not in data:
                         bad.append(data)
                 except (ValueError, OSError) as exc:
                     bad.append(repr(exc))
@@ -1271,7 +1251,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         t.start()
         try:
             for i in range(300):
-                adapter.set_mode("unlinked-report", CheckMode.COUNT if i % 2 else CheckMode.OFF)
+                adapter.set_mode("unverified-assertion", CheckMode.COUNT if i % 2 else CheckMode.OFF)
         finally:
             stop.set()
             t.join()
@@ -1298,424 +1278,6 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             stop_cmds = [h["command"] for g in data.get("hooks", {}).get("Stop", []) for h in g.get("hooks", [])]
             has_ac = any("bin/agent-check" in c for c in stop_cmds)
             self.assertEqual(has_ac, want, f"profile={profile} stop_cmds={stop_cmds}")
-
-
-class UnvouchedArtifactTests(unittest.TestCase):
-    """The `unvouched-artifact` Stop rule: the classifier says "this reply hands off a sign-off document", then the files and shartifacts links it names are looked up."""
-
-    PLAN = "I wrote the migration plan: please review and sign off. POSITIVE_CASE "
-
-    @classmethod
-    def setUpClass(cls):
-        import sys
-
-        sys.path.insert(0, str(PKG.parent))
-        sys.path.insert(0, str(REPO / "tests/shartifact-vouch"))
-        cls.sys = sys
-        from agent_check.domain import models
-        from agent_check.usecases import engine
-
-        cls.models, cls.engine = models, engine
-        import support  # tests/shartifact-vouch/support.py: a fake shartifacts server and a fake `vouch`
-
-        cls.support = support
-        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
-        cls.port = cls.server.server_address[1]
-        threading.Thread(target=cls.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.server.shutdown()
-        cls.server.server_close()
-
-    def setUp(self):
-        _StubHandler.behavior = "ok"
-        _StubHandler.requests_seen = []
-        self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
-        routing_file = self.root / "system1-routing.json"
-        routing_file.write_text((REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_text(encoding="utf-8"), encoding="utf-8")
-        self.shartifacts = self.support.FakeShartifacts()
-        self.vouched = self.root / "vouched.txt"
-        self.vouched.write_text("")
-        self.vouch = self.support.write_fake_vouch(self.root)
-        self.env = {
-            **os.environ,
-            "AGENT_OPS_STATE_DIR": str(self.root / "state"),
-            "AGENT_OPS_LOG": str(self.root / "state/agent-check.jsonl"),
-            "AGENT_HARNESS_GUARD_LOG": str(self.root / "state/guard.jsonl"),
-            "AGENT_CHECK_ROUTING_FILE": str(routing_file),
-            "AGENT_CHECK_ALLOW_TEST_LOOPBACK": "1",
-            "OPENROUTER_API_BASE": f"http://127.0.0.1:{self.port}/api/v1/systemone",
-            "OPENROUTER_API_KEY": "sk-or-v1-test-secret-value-12345",
-            "T3CODE_THREAD_ID": "thread-ua-1",
-            "AGENT_CHECK_VOUCH_BIN": str(self.vouch),
-            "SHARTIFACT_API_URL": self.shartifacts.url,
-            "FAKE_VOUCHED": str(self.vouched),
-            "HOME": str(self.root / "home"),
-        }
-
-    def tearDown(self):
-        self.shartifacts.close()
-        self.tmp.cleanup()
-
-    # --- helpers -------------------------------------------------------------------------------------------------------------------------------------
-    def doc(self, name, text):
-        path = self.root / name
-        path.write_text(text)
-        return path
-
-    def vouch_file(self, path):
-        with self.vouched.open("a") as handle:
-            handle.write(self.support.sha(Path(path).read_bytes()) + "\n")
-
-    def run_cli(self, *args, stdin=None, env=None):
-        if old_suite.OLD:
-            return subprocess.run([str(CLI), *args], env=env or self.env, input=stdin, capture_output=True, text=True, timeout=30)
-        return inproc.run(CLI, *args, env=env or self.env, input=stdin, timeout=30, isolated=False)
-
-    def stop(self, reply, *, mode="once", turn="t1", extra=(), payload=None, env=None):
-        if mode:
-            self.run_cli("mode", "unvouched-artifact", mode)
-        if payload is not None:
-            return self.run_cli("stop", "--rule", "unvouched-artifact", *extra, stdin=json.dumps({"last_assistant_message": reply, "session_id": "ua", "turn_id": turn, **payload}), env=env)
-        return self.run_cli("stop", "--rule", "unvouched-artifact", "--turn-key", turn, *extra, stdin=json.dumps({"last_assistant_message": reply, "session_id": "ua"}), env=env)
-
-    def rows(self):
-        path = self.root / "state/agent-check.jsonl"
-        return [json.loads(x) for x in path.read_text().splitlines() if x.strip() and json.loads(x)["rule"] == "unvouched-artifact" and json.loads(x)["action"] == "stop"] if path.exists() else []
-
-    def last(self):
-        return self.rows()[-1]["outcome"]
-
-    # --- the pure reference extractor ---------------------------------------------------------------------------------------------------------------
-    def test_extract_artifact_refs_reads_paths_links_and_strips_decoration(self):
-        refs = self.models.extract_artifact_refs
-        P, A = (lambda v: self.models.ArtifactRef("path", v)), (lambda v: self.models.ArtifactRef("artifact", v))
-        self.assertEqual(refs("Plan: `/tmp/x/plan.md`, also ~/notes/audit.md."), [P("/tmp/x/plan.md"), P("~/notes/audit.md")])
-        self.assertEqual(refs("see file:///home/u/r/report.html;"), [P("/home/u/r/report.html")])
-        self.assertEqual(refs("(/tmp/a.md)"), [P("/tmp/a.md")])
-        self.assertEqual(refs("docs/design/x.md", "/home/u/proj"), [P("/home/u/proj/docs/design/x.md")])
-        self.assertEqual(refs("docs/design/x.md"), [], "a relative path with no cwd cannot be checked")
-        self.assertEqual(refs("README.md and notes.html have no directory part", "/home/u"), [], "a bare file name is not a hand-off path")
-        self.assertEqual(refs("a/b.md", "/h/../x"), [P("/x/a/b.md")], "the resolved path is normalised")
-        for link in ("https://shartifacts.internal.cartwmic.com/view/abc_1", "https://shartifacts.internal.cartwmic.com/a/abc_1", "https://shartifacts.internal.cartwmic.com/preview/abc_1,"):
-            self.assertEqual(refs(f"read {link}"), [A("abc_1")], link)
-        self.assertEqual(refs("https://github.com/o/r/blob/main/docs/a.md"), [], "a web link is not a file")
-        self.assertEqual(refs("/tmp/a.md and /tmp/a.md again, then /tmp/b.md"), [P("/tmp/a.md"), P("/tmp/b.md")], "order kept, no duplicates")
-        self.assertEqual(refs("/tmp/code.py and /tmp/data.json"), [], "only .md and .html files count")
-
-    # --- the engine, with fakes ---------------------------------------------------------------------------------------------------------------------
-    def engine_run(self, text, *, verify_path=None, verify_artifact=None, mode="once", rules=("unvouched-artifact",), classify=None, remaining=None, cwd=None):
-        engine, models = self.engine, self.models
-        rows, refusals, modes, seen = [], [], {"unvouched-artifact": models.CheckMode(mode)}, set()
-
-        class State:
-            def get_mode(self, rule, default):
-                return modes.get(rule, default)
-
-            def has_seen_refusal(self, key):
-                return key in seen
-
-            def mark_refusal_seen(self, key):
-                seen.add(key)
-
-        class Log:
-            def record_action(self, **kw):
-                rows.append(kw)
-
-            def record_refusal(self, **kw):
-                refusals.append(kw)
-
-        class Classifier:
-            def classify(self, model, question, body):
-                if classify:
-                    return classify(question.instructions, body)
-                return models.DecisionVerdict(positive="POSITIVE_CASE" in body, confidence=0.9 if "POSITIVE_CASE" in body else 0.1, model=model)
-
-            def classify_many(self, model, questions, body):
-                scored = []
-                for q in questions:
-                    v = classify(q.instructions, body) if classify else models.DecisionVerdict(
-                        positive="POSITIVE_CASE" in body, confidence=0.9 if "POSITIVE_CASE" in body else 0.1, model=model
-                    )
-                    scored.append((q.id, v.confidence))
-                return models.ManyVerdict(
-                    scores=tuple(s for _, s in scored),
-                    model=model,
-                    answers=tuple(scored),
-                    returned_model=model,
-                )
-
-        class Verifier:
-            def verify_path(self, path, budget_s):
-                return (verify_path or (lambda p, b: engine.VerifyResult.PASSED))(path, budget_s)
-
-            def verify_artifact(self, artifact_id, budget_s):
-                return (verify_artifact or (lambda a, b: engine.VerifyResult.PASSED))(artifact_id, budget_s)
-
-        ids = iter(range(1000))
-        outcomes = engine.run_stop_check(
-            message_text=text, model=models.DEFAULT_MODEL, rules=list(rules), session="s", turn_key="k", classifier=Classifier(), state=State(), log=Log(),
-            now_utc=lambda: "2026-01-01T00:00:00+00:00", now_ms=lambda: 0, new_id=lambda: str(next(ids)), verifier=Verifier(), cwd=cwd, remaining_s=remaining,
-        )
-        return outcomes, rows, refusals, seen
-
-    def test_engine_a_classifier_negative_passes_without_looking_anything_up(self):
-        V = self.engine.VerifyResult
-        called = []
-        out, rows, *_ = self.engine_run("The tests pass.", verify_path=lambda p, b: called.append(p) or V.UNVOUCHED)
-        self.assertEqual([o.outcome for o in out], ["pass"])
-        self.assertEqual(called, [])
-
-    def test_engine_vouched_files_and_draft_artifacts_pass_and_an_unvouched_one_is_refused(self):
-        V = self.engine.VerifyResult
-        out, rows, *_ = self.engine_run(self.PLAN + "/tmp/a.md and /tmp/b.md")
-        self.assertEqual([(o.exit_code, o.outcome) for o in out], [(0, "pass-vouched")])
-        out, *_ = self.engine_run(self.PLAN + "https://shartifacts.internal.cartwmic.com/view/zz9", verify_artifact=lambda a, b: V.DRAFT)
-        self.assertEqual([(o.exit_code, o.outcome) for o in out], [(0, "pass-vouched")])
-        out, rows, refusals, seen = self.engine_run(self.PLAN + "/tmp/a.md and /tmp/b.md", verify_path=lambda p, b: V.PASSED if p.endswith("a.md") else V.UNVOUCHED)
-        self.assertEqual([(o.exit_code, o.outcome) for o in out], [(2, "refused")])
-        self.assertIn("agent-check [unvouched-artifact / playbook:7a6b8cfe]", out[0].message)
-        self.assertIn("/tmp/b.md", out[0].message)
-        self.assertNotIn("/tmp/a.md", out[0].message)
-        self.assertIn("`vouch verify FILE` at level `sign-off`", out[0].message)
-        self.assertIn("agent-check mode unvouched-artifact off", out[0].message)
-        self.assertEqual(rows[-1]["outcome"], "refused")
-        self.assertEqual(len(refusals), 1)
-
-    def test_engine_shartifacts_link_vouched_draft_and_unvouched(self):
-        V = self.engine.VerifyResult
-        link = "https://shartifacts.internal.cartwmic.com/a/q1w2"
-        seen_ids = []
-        for result, want in ((V.PASSED, (0, "pass-vouched")), (V.DRAFT, (0, "pass-vouched")), (V.UNVOUCHED, (2, "refused"))):
-            out, *_ = self.engine_run(self.PLAN + link, verify_artifact=lambda a, b, r=result: seen_ids.append(a) or r)
-            self.assertEqual((out[0].exit_code, out[0].outcome), want, result)
-        self.assertEqual(set(seen_ids), {"q1w2"})
-
-    def test_engine_a_hand_off_with_no_path_or_link_is_refused_once(self):
-        out, rows, _, seen = self.engine_run(self.PLAN + "It is attached above.")
-        self.assertEqual([(o.exit_code, o.outcome) for o in out], [(2, "no-path-refused")])
-        self.assertIn("names no file path or shartifacts link", out[0].message)
-        self.assertEqual(rows[-1]["outcome"], "no-path-refused")
-        self.assertEqual(len(seen), 1, "the refusal is remembered for this turn (the CLI test proves the retry goes through)")
-
-    def test_engine_once_mode_refuses_then_lets_the_retry_through_and_count_never_refuses(self):
-        V = self.engine.VerifyResult
-        unvouched = lambda p, b: V.UNVOUCHED
-        out, *_ = self.engine_run(self.PLAN + "/tmp/a.md", verify_path=unvouched, mode="count")
-        self.assertEqual([(o.exit_code, o.outcome) for o in out], [(0, "counted")])
-        out, *_ = self.engine_run(self.PLAN + "/tmp/a.md", verify_path=unvouched, mode="off")
-        self.assertEqual([(o.exit_code, o.outcome) for o in out], [(0, "skipped-off")])
-        out, *_ = self.engine_run(self.PLAN + "/tmp/a.md", verify_path=unvouched, mode="always")
-        self.assertEqual([(o.exit_code, o.outcome) for o in out], [(2, "refused")])
-
-    def test_engine_a_verifier_error_fails_open_and_is_not_the_outage_signal(self):
-        V = self.engine.VerifyResult
-        for what, kw in (
-            ("unreadable", {"verify_path": lambda p, b: V.UNREADABLE}),
-            ("raises", {"verify_path": lambda p, b: (_ for _ in ()).throw(RuntimeError("boom"))}),
-            ("no time left", {"remaining": lambda: 0.01}),
-        ):
-            out, rows, *_ = self.engine_run(self.PLAN + "/tmp/a.md", rules=("unvouched-artifact", "unverified-assertion"), mode="once", **kw)
-            self.assertEqual([(o.rule, o.outcome) for o in out][0], ("unvouched-artifact", "verify-error-let-through"), what)
-            self.assertEqual(len(out), 2, f"{what}: the other Stop rules still run after a verifier error")
-            self.assertEqual(out[1].rule, "unverified-assertion")
-            self.assertEqual(out[0].exit_code, 0)
-        # whereas a classifier error is the outage signal and ends the run of the rules after it
-        def boom(question, body):
-            raise RuntimeError("down")
-
-        out, *_ = self.engine_run(self.PLAN, rules=("unvouched-artifact", "unverified-assertion"), classify=boom)
-        self.assertEqual([o.outcome for o in out], ["error-let-through"])
-
-    def test_engine_each_verifier_call_gets_at_most_five_seconds_and_never_more_than_what_is_left(self):
-        V = self.engine.VerifyResult
-        budgets = []
-        self.engine_run(self.PLAN + "/tmp/a.md /tmp/b.md", verify_path=lambda p, b: budgets.append(b) or V.PASSED, remaining=lambda: 100.0)
-        self.assertEqual(budgets, [5.0, 5.0])
-        budgets.clear()
-        self.engine_run(self.PLAN + "/tmp/a.md", verify_path=lambda p, b: budgets.append(b) or V.PASSED, remaining=lambda: 1.5)
-        self.assertEqual(budgets, [1.5])
-
-    def test_engine_resolves_a_relative_path_against_the_payload_cwd(self):
-        V = self.engine.VerifyResult
-        got = []
-        self.engine_run(self.PLAN + "docs/x.md", verify_path=lambda p, b: got.append(p) or V.PASSED, cwd="/home/u/proj")
-        self.assertEqual(got, ["/home/u/proj/docs/x.md"])
-
-    # --- the real CLI, a real stub model server, a fake vouch and a fake shartifacts host ---------------------------------------------------------------------
-    def test_cli_unvouched_file_is_refused_once_and_the_retry_goes_through(self):
-        plan = self.doc("plan.md", "# Plan\n")
-        r = self.stop(self.PLAN + str(plan))
-        self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertIn("agent-check [unvouched-artifact / playbook:7a6b8cfe]", r.stderr)
-        self.assertEqual(self.last(), "refused")
-        again = self.stop(self.PLAN + str(plan), mode=None)  # the same turn key
-        self.assertEqual(again.returncode, 0, again.stderr)
-        self.assertEqual(self.last(), "let-through")
-
-    def test_cli_stop_hook_active_is_pass_retry_with_no_model_call_and_no_lookup(self):
-        plan = self.doc("plan.md", "# Plan\n")
-        before = len(_StubHandler.requests_seen)
-        r = self.stop(self.PLAN + str(plan), payload={"stop_hook_active": True})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(len(_StubHandler.requests_seen), before)
-        rows = [json.loads(x) for x in (self.root / "state/agent-check.jsonl").read_text().splitlines()]
-        self.assertEqual(rows[-1]["outcome"], "pass-retry")
-
-    def test_cli_a_vouched_file_passes_and_a_changed_byte_does_not(self):
-        plan = self.doc("plan.md", "# Plan\nbody\n")
-        self.vouch_file(plan)
-        self.assertEqual(self.stop(self.PLAN + str(plan)).returncode, 0)
-        self.assertEqual(self.last(), "pass-vouched")
-        plan.write_text("# Plan\nbody changed\n")
-        r = self.stop(self.PLAN + str(plan), turn="t2")
-        self.assertEqual(r.returncode, 2)
-        self.assertEqual(self.last(), "refused")
-
-    def test_cli_a_relative_path_resolves_against_the_payload_cwd(self):
-        (self.root / "docs").mkdir()
-        plan = self.doc("docs/design.md", "# Design\n")
-        self.vouch_file(plan)
-        r = self.stop(self.PLAN + "docs/design.md", payload={"cwd": str(self.root)})
-        self.assertEqual((r.returncode, self.last()), (0, "pass-vouched"), r.stderr)
-
-    def test_cli_shartifacts_links_draft_passes_vouched_passes_unvouched_refused_and_unreachable_fails_open(self):
-        plan = self.doc("plan.md", "# Plan\nbody\n")
-        self.vouch_file(plan)
-        draft = self.shartifacts.add("[DRAFT] Plan", "anything")
-        bad = self.shartifacts.add("Migration plan", "no marker")
-        good = self.shartifacts.add("Migration plan", "<!-- vouched-file: %s -->\n# Plan\nbody\n" % plan)
-        link = lambda i: "https://shartifacts.internal.cartwmic.com/view/%s" % i
-        self.assertEqual(self.stop(self.PLAN + link(draft), turn="a").returncode, 0)
-        self.assertEqual(self.last(), "pass-vouched")
-        self.assertEqual(self.stop(self.PLAN + link(good), turn="b").returncode, 0)
-        self.assertEqual(self.last(), "pass-vouched")
-        r = self.stop(self.PLAN + link(bad), turn="c")
-        self.assertEqual((r.returncode, self.last()), (2, "refused"))
-        self.shartifacts.fail_get = True
-        r = self.stop(self.PLAN + link(good), turn="d")
-        self.assertEqual((r.returncode, self.last()), (0, "verify-error-let-through"))
-
-    def test_cli_a_hand_off_with_no_path_is_refused_once(self):
-        r = self.stop(self.PLAN + "It is attached above.")
-        self.assertEqual((r.returncode, self.last()), (2, "no-path-refused"))
-        self.assertIn("names no file path or shartifacts link", r.stderr)
-        again = self.stop(self.PLAN + "It is attached above.", mode=None)
-        self.assertEqual((again.returncode, self.last()), (0, "let-through"))
-
-    def test_cli_the_kill_switch_and_count_mode_never_block(self):
-        plan = self.doc("plan.md", "# Plan\n")
-        self.assertEqual(self.stop(self.PLAN + str(plan), mode="off").returncode, 0)
-        self.assertEqual(self.last(), "skipped-off")
-        self.assertEqual(self.stop(self.PLAN + str(plan), mode="count", turn="c").returncode, 0)
-        self.assertEqual(self.last(), "counted")
-        self.assertEqual(self.run_cli("mode", "unvouched-artifact", "default").returncode, 0)
-        self.assertEqual(self.stop(self.PLAN + str(plan), mode=None, turn="d").returncode, 0, "the shipped default is count: it never blocks")
-        self.assertEqual(self.last(), "counted")
-
-    def test_cli_a_missing_vouch_binary_fails_open_as_a_verifier_error(self):
-        plan = self.doc("plan.md", "# Plan\n")
-        env = {**self.env, "AGENT_CHECK_VOUCH_BIN": str(self.root / "nope")}
-        r = self.stop(self.PLAN + str(plan), env=env)
-        self.assertEqual((r.returncode, self.last()), (0, "verify-error-let-through"), r.stderr)
-
-    def test_cli_a_vouched_shartifact_link_with_a_missing_vouch_binary_fails_open_not_refused(self):
-        plan = self.doc("plan.md", "# Plan\nbody\n")
-        self.vouch_file(plan)
-        good = self.shartifacts.add("Migration plan", "<!-- vouched-file: %s -->\n# Plan\nbody\n" % plan)
-        env = {**self.env, "AGENT_CHECK_VOUCH_BIN": str(self.root / "nope")}
-        r = self.stop(self.PLAN + "https://shartifacts.internal.cartwmic.com/view/%s" % good, env=env)
-        self.assertEqual((r.returncode, self.last()), (0, "verify-error-let-through"), r.stderr)
-
-    def state_command(self, name, body):
-        script = self.root / name
-        script.write_text("#!/bin/sh\n%s\n" % body)
-        script.chmod(0o755)
-        return {**self.env, "AGENT_CHECK_VOUCH_STATE_CMD": str(script)}
-
-    def test_cli_the_state_command_answers_are_mapped_and_anything_else_fails_open(self):
-        plan = self.doc("plan.md", "# Plan\n")
-        r = self.stop(self.PLAN + str(plan), env=self.state_command("says-passed", "echo passed"))
-        self.assertEqual((r.returncode, self.last()), (0, "pass-vouched"), r.stderr)
-        r = self.stop(self.PLAN + str(plan), env=self.state_command("says-draft", "echo draft"), turn="t-draft")
-        self.assertEqual((r.returncode, self.last()), (0, "pass-vouched"), r.stderr)
-        r = self.stop(self.PLAN + str(plan), env=self.state_command("says-unvouched", "echo unvouched"), turn="t-unvouched")
-        self.assertEqual((r.returncode, self.last()), (2, "refused"), r.stderr)
-        for name, body in (("another-word", "echo maybe"), ("exits-nonzero", "echo passed; exit 3"), ("says-nothing", "true")):
-            r = self.stop(self.PLAN + str(plan), env=self.state_command(name, body), turn="t-" + name)
-            self.assertEqual((r.returncode, self.last()), (0, "verify-error-let-through"), name + r.stderr)
-
-    def test_cli_a_missing_state_command_is_unreadable_like_a_missing_vouch_on_the_work_profile(self):
-        plan = self.doc("plan.md", "# Plan\n")
-        env = {**self.env, "AGENT_CHECK_VOUCH_STATE_CMD": str(self.root / "no-such-command")}
-        r = self.stop(self.PLAN + str(plan), env=env)
-        self.assertEqual((r.returncode, self.last()), (0, "verify-error-let-through"), r.stderr)
-
-    def test_cli_the_adapter_hands_the_vouch_command_and_the_target_to_the_state_command(self):
-        record = self.root / "state-args.txt"
-        env = self.state_command("records-args", 'echo "$@" > %s; echo "$SHARTIFACT_VOUCH_BIN" >> %s; echo passed' % (record, record))
-        plan = self.doc("plan.md", "# Plan\n")
-        self.stop(self.PLAN + str(plan), env=env)
-        args, vouch_bin = record.read_text().splitlines()
-        self.assertTrue(args.startswith("state --path=%s --budget " % plan), args)
-        self.assertEqual(vouch_bin, str(self.vouch), "AGENT_CHECK_VOUCH_BIN reaches the state command as SHARTIFACT_VOUCH_BIN")
-        good = self.shartifacts.add("Migration plan", "x")
-        self.stop(self.PLAN + "https://shartifacts.internal.cartwmic.com/view/%s" % good, env=env, turn="t-art")
-        self.assertTrue(record.read_text().splitlines()[0].startswith("state --artifact=%s --budget " % good))
-
-    def test_the_child_gets_a_shorter_budget_than_the_adapter_waits_so_it_kills_a_slow_vouch_itself(self):
-        from unittest import mock
-        from agent_check.adapters import vouch
-
-        seen = []
-
-        def fake_run(argv, **kwargs):
-            seen.append((argv, kwargs))
-            return subprocess.CompletedProcess(argv, 0, stdout="passed\n", stderr="")
-
-        with mock.patch.object(vouch.subprocess, "run", fake_run), mock.patch.dict(os.environ, {"AGENT_CHECK_VOUCH_BIN": str(self.vouch)}):
-            os.environ.pop("SHARTIFACT_VOUCH_BIN", None)
-            self.assertEqual(vouch.VouchCliVerifier().verify_path("/x/plan.md", 2.0), self.engine.VerifyResult.PASSED)
-            vouch.VouchCliVerifier().verify_artifact("abc", 0.1)
-            self.assertNotIn("SHARTIFACT_VOUCH_BIN", os.environ, "the environment is a copy: os.environ itself is never set")
-        (argv, kwargs), (argv2, kwargs2) = seen
-        self.assertEqual((kwargs["timeout"], argv[-1]), (2.0, "1.7"))
-        self.assertEqual((kwargs2["timeout"], argv2[-1]), (0.1, "0.05"), "a tiny budget keeps the floor and the child still gets something")
-        self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
-        self.assertEqual(kwargs["env"].get("SHARTIFACT_VOUCH_BIN"), str(self.vouch))
-
-    def test_agent_check_never_imports_the_hooks_it_asks_about(self):
-        # Design principles §7: components never import each other. The adapter runs the vouch rule's public command; no file of this package imports it, reaches into hooks/ or edits sys.path.
-        offenders = []
-        for source in sorted(PKG.rglob("*.py")):
-            for number, line in enumerate(source.read_text().splitlines(), 1):
-                code = line.split("#")[0]
-                if re.search(r"^\s*(import|from)\s+(shartifact_vouch|hooks)\b", code) or "sys.path" in code or "AGENT_CHECK_VOUCH_LIB" in code:
-                    offenders.append("%s:%d: %s" % (source.relative_to(PKG), number, line.strip()))
-        self.assertEqual(offenders, [])
-
-    def test_cli_a_slow_classifier_and_slow_vouch_never_outlive_the_deadline(self):
-        slow = self.root / "slowvouch"
-        slow.write_text("#!/bin/sh\nsleep 30\n")
-        slow.chmod(0o755)
-        docs = [self.doc(f"p{i}.md", f"# {i}\n") for i in range(4)]
-        _StubHandler.behavior = "slow_positive"
-        env = {**self.env, "AGENT_CHECK_VOUCH_BIN": str(slow)}
-        started = time.monotonic()
-        r = self.stop(self.PLAN + " ".join(str(d) for d in docs), extra=("--deadline", "3"), env=env)
-        took = time.monotonic() - started
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertLess(took, 8.5, "the whole run, key lookup, classifier and every vouch call, stays inside the one deadline (plus a margin)")
-        self.assertEqual(self.last(), "verify-error-let-through")
-
-    def test_the_rule_is_listed_with_its_playbook_and_runs_after_the_other_stop_rules(self):
-        names = list(self.models.STOP_RULES)
-        self.assertEqual(names[-1], "unvouched-artifact")
-        self.assertEqual(self.models.STOP_RULES["unvouched-artifact"].playbook_id, "7a6b8cfe")
-        ids = [r.playbook_id for r in self.models.ALL_RULES.values()]
-        self.assertEqual(len(ids), len(set(ids)), "a playbook id is never reused")
 
 
 if __name__ == "__main__":

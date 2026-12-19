@@ -204,10 +204,10 @@ class PureRoutingAndBenchTests(unittest.TestCase):
         mutate(lambda d: d["roles"]["stop"].update({"t_low": 0.7, "t_high": 0.6}))
         mutate(lambda d: d["roles"]["stop"].update({"t_high": 1.1}))
         mutate(lambda d: d["roles"]["stop"].update({"t_low": True}))
-        mutate(lambda d: d["roles"]["stop"]["questions"].pop("unlinked-report"))
-        mutate(lambda d: d["roles"]["stop"]["questions"]["unlinked-report"].update({"instructions": "   "}))
+        mutate(lambda d: d["roles"]["stop"]["questions"].pop("quantitative-show-work"))
+        mutate(lambda d: d["roles"]["stop"]["questions"]["quantitative-show-work"].update({"instructions": "   "}))
         mutate(
-            lambda d: d["roles"]["stop"]["questions"]["unlinked-report"].update(
+            lambda d: d["roles"]["stop"]["questions"]["quantitative-show-work"].update(
                 {"criteria": {"true": "same", "false": "same"}}
             )
         )
@@ -299,10 +299,10 @@ class Stage1CliTests(unittest.TestCase):
         cfg = json.loads(SEED_ROUTING.read_text())
         stop = cfg["roles"]["stop"]
         stop.update(model="liquid/d1.3-20261210", t_high=0.95)
-        stop["questions"]["unlinked-report"]["criteria"]["true"] = "Missing link"
+        stop["questions"]["quantitative-show-work"]["criteria"]["true"] = "Missing arithmetic"
         self.routing_file.write_text(json.dumps(cfg))
         msg = self.root / "reply.txt"
-        msg.write_text("FLAG_ALL")
+        msg.write_text("FLAG_ALL 3")
         result = self._run("stop", "--message-file", str(msg))
         self.assertEqual(result.returncode, 0, result.stderr)
         sent = [r["body"] for r in _Stage1StubHandler.requests_seen]
@@ -314,14 +314,14 @@ class Stage1CliTests(unittest.TestCase):
             {qid: {"type": "noul", **question} for qid, question in stop["questions"].items()},
         )
 
-        # With batch_limit=1, the 4 rules run serially in exact order.
+        # With batch_limit=1, the 2 rules run serially in exact order.
         _Stage1StubHandler.requests_seen = []
         stop["batch_limit"] = 1
         self.routing_file.write_text(json.dumps(cfg))
         r_serial = self._run("stop", "--message-file", str(msg))
         self.assertEqual(r_serial.returncode, 0, r_serial.stderr)
         sent_serial = [r["body"] for r in _Stage1StubHandler.requests_seen]
-        self.assertEqual(len(sent_serial), 4)
+        self.assertEqual(len(sent_serial), 2)
         for request, (qid, question) in zip(sent_serial, stop["questions"].items()):
             self.assertEqual(request["model"], stop["model"])
             self.assertEqual(request["questions"], {qid: {"type": "noul", **question}})
@@ -385,7 +385,7 @@ class Stage1CliTests(unittest.TestCase):
 
     def test_malformed_replies_redirects_and_identity_drift_are_permanent_errors(self):
         msg = self.root / "bad.txt"
-        msg.write_text("FLAG_ALL")
+        msg.write_text("FLAG_ALL 3")
 
         # Redirect is rejected without following or retrying
         _Stage1StubHandler.mode = "redirect"
@@ -479,20 +479,20 @@ class Stage1CliTests(unittest.TestCase):
         self.assertFalse((self.root / "state/modes.json").exists())
 
     def test_retried_then_succeeded_stop_and_bench_log_retries_once(self):
-        # stop: 1 transient 503 then 200 OK -> 2 HTTP requests for 1 batched 4-rule call; carrier row records attempts/retries/tokens once.
+        # stop: 1 transient 503 then 200 OK -> 2 HTTP requests for 1 batched 2-rule call; carrier row records attempts/retries/tokens once.
         _Stage1StubHandler.mode = "http503_once"
         _Stage1StubHandler.requests_seen = []
         msg = self.root / "retry-stop.txt"
-        msg.write_text("Clean verified message.")
+        msg.write_text("Clean verified message 3.")
         r_stop = self._run("stop", "--message-file", str(msg), "--turn-key", "tk-retry-ok")
         self.assertEqual(r_stop.returncode, 0, r_stop.stderr)
         self.assertEqual(len(_Stage1StubHandler.requests_seen), 2)
         stop_rows = [r for r in self._logs() if r["action"] == "stop"]
-        self.assertEqual(len(stop_rows), 4)
+        self.assertEqual(len(stop_rows), 2)
         self.assertEqual(len({r["invocation_id"] for r in stop_rows}), 1)
-        self.assertEqual([r.get("retries") for r in stop_rows], [1, 0, 0, 0])
-        self.assertEqual([r.get("attempts") for r in stop_rows], [2, 0, 0, 0])
-        self.assertEqual([r["input_tokens"] for r in stop_rows], [120, 0, 0, 0])
+        self.assertEqual([r.get("retries") for r in stop_rows], [1, 0])
+        self.assertEqual([r.get("attempts") for r in stop_rows], [2, 0])
+        self.assertEqual([r["input_tokens"] for r in stop_rows], [120, 0])
 
         # bench: 1 transient 503 on first sample then all 80 succeed -> 81 HTTP requests, retries=1 on bench row
         _Stage1StubHandler.mode = "http503_once"

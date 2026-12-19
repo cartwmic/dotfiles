@@ -4,9 +4,11 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from agent_check.usecases.utility_sample import recent_refusals, retries, Refusal, Retry
 from agent_check.domain.models import ALL_RULES, LEGACY_MODE_KEYS, CheckMode
 from agent_check.domain.routing import (
     RoutingConfig,
@@ -267,6 +269,9 @@ class JsonlLogAdapter:
         # The flag is written only as true: its absence means the response named no model (or the row predates this field).
         if returned_model_omitted:
             row["returned_model_omitted"] = True
+        if action == "stop" and outcome == "refused" and os.environ.get("CODEX_THREAD_ID"):
+            # The public session is the T3 thread when present. Codex names the local transcript separately.
+            row["codex_session"] = os.environ["CODEX_THREAD_ID"]
         self._append(self.action_log, row)
 
     def record_refusal(
@@ -293,3 +298,33 @@ class JsonlLogAdapter:
                 "session": session,
             },
         )
+
+
+def _json_rows(path: Path):
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue  # a writer can be partway through the last row
+            if isinstance(row, dict):
+                yield row
+
+
+def utility_evidence(log: Path, now: datetime) -> List[Tuple[Refusal, Optional[Retry]]]:
+    """Read only the rollouts named by recent refusals. Unmatched turns stay visible in coverage."""
+    if not log.exists():
+        return []
+    records = list(recent_refusals(_json_rows(log), now))
+    sessions = {row.session for row in records if isinstance(row.session, str)}
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    by_session = {}
+    for path in (home / "sessions").rglob("rollout-*.jsonl"):
+        session = path.stem[-36:]  # rollout-<local timestamp>-<UUID>.jsonl
+        if session in sessions:
+            by_session[session] = list(retries(_json_rows(path)))
+    pairs = []
+    for row in records:
+        matched = [retry for retry in by_session.get(row.session, ()) if retry.matches(row)]
+        pairs.append((row, matched[0] if len(matched) == 1 else None))
+    return pairs
