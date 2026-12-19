@@ -27,6 +27,13 @@ CI_OFFLINE_REAL_CHEZMOI="$(command -v chezmoi)"
 PATH="$(pwd)/scripts/ci-offline:$PATH"
 export CI_OFFLINE_REAL_CHEZMOI PATH
 
+# change.ts checks the pinned head before it starts the native proof. Its two
+# internal workers only run tests. Direct suite selections still check here.
+if [ "$#" -eq 3 ] && [ "$1" = --change-shard ] && [ "$3" = tests/t3-workflows ] &&
+   { [ "$2" = 1/2 ] || [ "$2" = 2/2 ]; }; then
+  exec python3 scripts/ci-par.py "$@"
+fi
+
 python3 -IB dot_local/share/agent-harness/workflow_clients/tier0-preflight.py
 
 # The change path (decision #5996): exactly the one suite argument tests/t3-workflows. The mode comes from these arguments alone, never the environment.

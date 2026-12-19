@@ -99,6 +99,34 @@ class Preflight(unittest.TestCase):
         self.assertIn("cites a bare rule id", errors)
         self.assertIn("trailing whitespace", errors)
 
+    def test_native_workers_only_run_their_assigned_tests(self):
+        # The change workflow gates the whole head before either worker starts.
+        # Use the real runner with an empty suite so discovery must fail on both legs.
+        for name in (PREFLIGHT, Path("scripts/ci-suite"), Path("scripts/ci-par.py")):
+            (self.repo / name.parent).mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / name, self.repo / name)
+        suite = "tests/t3-workflows"
+        (self.repo / suite).mkdir(parents=True)
+        self.commit()
+        (self.repo / "README").write_text("bad " + "\n")
+
+        def run(*args):
+            return subprocess.run(["scripts/ci-suite", *args], cwd=self.repo, env=self.env,
+                                  capture_output=True, text=True, timeout=30)
+
+        for leg in ("1/2", "2/2"):
+            result = run("--change-shard", leg, suite)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(f"could not list tests in {suite}", result.stdout)
+            self.assertIn(f"FAILED (change shard {leg}:", result.stdout)
+            self.assertFalse(self.log.exists(), result.stderr)
+        for args in ((suite,), ("--change-shard", "1/2", "tests/other"),
+                     ("--change-shard", "3/3", suite), ("--change-shard", "1/2", suite, "extra")):
+            result = run(*args)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("trailing whitespace", result.stderr)
+            self.assertEqual(json.loads(self.log.read_text().splitlines()[-1])["caught"], ["git-diff"])
+
     def test_base_rules_cannot_disappear_or_escape_the_repo(self):
         (self.repo / CONFIG.parent).mkdir()
         (self.repo / CONFIG).write_text(json.dumps({"timing": ["scripts/lint-timing-waits"]}))
