@@ -93,21 +93,24 @@ const log=()=>fs.readFileSync(path.join(dir,'actions.jsonl'),'utf8').trim().spli
 const pin=sha=>({state:'open',head:{sha,repo:{full_name:repo}},base:{ref:'main'},body:[record.plane,'Builder: gpt-4','Intent: '+record.sha256].join('\n')});
 let data={base,7:pin(head),8:pin(member),fault:''};
 const flush=()=>fs.writeFileSync(file('snapshot'),JSON.stringify(data));
-const models=JSON.parse(fs.readFileSync(modelsPath));
-models.reviewers=models.reviewers.slice(0,1); process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=models.reviewers);
-const reviewer=models.reviewers[0].model;
+const [first,second]=seatModels.reviewers;
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first]);
 const rows=()=>requiredRows(record).map(key=>({key,reason:'checked',verdict:'pass',hunks:key==='intent-1'?['H1']:key==='intent-2'?['H2']:[]}));
-const planThreads = new Set();
+const planThreads = new Map();
 script.reply=(name,opts)=>{
  const thread=opts.thread?.threadId||'thr-'+(threadSeq+1);
  const turn=curRunId+name;
- if (opts.thread) assert(planThreads.has(thread),'rulings must continue a plan-mode ledger');
+ if (name.startsWith('rule-')) {
+   assert(opts.thread);
+   assert.equal(planThreads.get(thread)?.name,name.replace('rule-','ledger-'));
+ }
  else {
+   assert(!opts.thread && !planThreads.has(thread),'review requires a fresh thread');
    assert.equal(opts.interactionMode,'plan',name);
-   planThreads.add(thread);
+   planThreads.set(thread,{name,model:opts.model.model});
  }
  if (data.fault==='shared-path' && name.startsWith('ledger-')) assert.match(opts.brief,/Bar: cartwmic\/scratch = shared/);
- const evidence=JSON.parse(command('python3',path.join(repoRoot,'tests/t3-workflows/land_backend.py'),reviewer,data.fault));
+ const evidence=JSON.parse(command('python3',path.join(repoRoot,'tests/t3-workflows/land_backend.py'),planThreads.get(thread).model,data.fault));
  event('agent',{id:curRunId, name, thread, turn,...evidence});
  if(name==='semantic-compose') return {compatible:data.fault!=='semantic',reason:'compared with main'};
  if(name.startsWith('rule-')){
@@ -236,15 +239,31 @@ await reject('uncovered',/hunk H2/);
 await reject('extra',/extras/);
 """)
 
-    def test_observed_family(self):
+    def test_reviewer_execution(self):
         self.journey(r"""
-await reject('same-family',/Observed reviewer/);
+const {matchesExecution}=core('review');
+assert(matchesExecution(second.model,second.model+'-xhigh'));
+await reject('wrong-model',/Observed reviewer/);
 await reject('missing-model',/Missing executedModel/);
 const projected=await land('projected');
 assert.equal(projected.outcome,'merged',JSON.stringify(projected));
-data[7].body=data[7].body.replace('gpt-4',reviewer);
-const other=await reject('',/different model family/);
-assert(!other.agents.includes('ledger-7'));
+""")
+
+    def test_reviewer_family_preference(self):
+        self.journey(r"""
+data[7].body=data[7].body.replace('gpt-4',first.model);
+const reviewedBy=async model=>{
+ const result=await land();
+ assert.equal(result.outcome,'merged',JSON.stringify(result));
+ assert(result.agents.includes('ledger-7'));
+ assert.equal(result.trace.find(r=>r.outcome==='written').model,model);
+};
+await reviewedBy(first.model);
+const repeat=await land();
+assert.equal(repeat.outcome,'merged');
+assert(repeat.trace.some(r=>r.outcome==='reused'));
+process.env.SEAT_MODELS_PATH=modelsPath;
+await reviewedBy(second.model);
 """)
 
     def test_comments(self):

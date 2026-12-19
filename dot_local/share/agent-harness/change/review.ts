@@ -14,22 +14,23 @@ export function requiredRows(intent: Intent): string[] {
   ];
 }
 
-function family(model: string): string {
+function family(model: string): string | null {
   const name = model?.toLowerCase().split("/").pop() ?? "";
   if (/^(gpt|o\d|codex)/.test(name)) return "openai";
   if (/^(claude|opus|sonnet|haiku)/.test(name)) return "anthropic";
   if (/^gemini/.test(name)) return "google";
-  throw Error("Unknown model family. Record the full builder and reviewer model IDs.");
+  return null;
 }
 
-export function independent(builder: string, observed: string): boolean {
-  return family(builder) !== family(observed);
+export function differentFamily(builder: string, reviewer: string): boolean {
+  const a = family(builder), b = family(reviewer);
+  return a !== null && b !== null && a !== b;
 }
 
 // Antigravity reports the selected effort as a suffix on Gemini model IDs.
 export function matchesExecution(model: string, executed: string): boolean {
   return !!executed && (model === executed ||
-    (model.startsWith("gemini-") && model === executed.replace(/-(low|medium|high)$/, "")));
+    (model.startsWith("gemini-") && model === executed.replace(/-(low|medium|high|xhigh)$/, "")));
 }
 
 function consume(pending: Set<string>, key: string) {

@@ -319,4 +319,5 @@ bin/herdr-jump
 .local/share/agent-harness/hooks/comment_sync_adapter.py
 .pi/agent/extensions/comment-sync/index.ts
 .local/share/agent-harness/change/ACTIONLOG-CONTRACT.md
+.local/share/agent-harness/workflow_clients/resolve-bar.ts
 {{ end -}}

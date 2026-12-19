@@ -10,7 +10,7 @@ import { answered, authorize, intentBody, reservedQuestion, verifyIntent } from 
 import type { RecordFile } from "../../.local/share/agent-harness/change/intent.ts";
 import { overrideTarget, receipt } from "../../.local/share/agent-harness/change/override.ts";
 import { chunks, hunks, sameDiff, unitText } from "../../.local/share/agent-harness/change/units.ts";
-import { independent, matchesExecution, requiredRows, validateLedger, validateRulings } from "../../.local/share/agent-harness/change/review.ts";
+import { differentFamily, matchesExecution, requiredRows, validateLedger, validateRulings } from "../../.local/share/agent-harness/change/review.ts";
 import type { Flag, Row, Ruling } from "../../.local/share/agent-harness/change/review.ts";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { normalizeRemote, loadBars, resolveBarWithPaths } from "../../.local/share/agent-harness/seats/load-bars.ts";
@@ -110,7 +110,7 @@ function clients(p: Payload) {
     if (!fs.existsSync(file)) return false;
     const saved = read(file);
     return saved.builder === r.builder && saved.model === model && matchesExecution(model, saved.executedModel) &&
-      independent(r.builder, saved.executedModel) && saved.bar === r.bar &&
+      saved.bar === r.bar &&
       sameDiff(Buffer.from(saved.diff), Buffer.from(r.diff)) &&
       !validateLedger(r.intent, hunks(r.diff), saved.rows).length;
   };
@@ -273,8 +273,8 @@ workflow("land", {
     if (override) log("load", "authorized", Date.now(), { action: "override-check", ...override });
     const principles = fs.readFileSync(path.join(io.harness, "design-principles.md"), "utf8");
     const reviews = override ? [] : await Promise.all(pins.map(item => io.load(item, base)));
-    const reviewer = loadSeatModels().reviewers.find(seat => reviews.every(r => independent(r.builder, seat.model)));
-    if (!reviewer) throw Error("Choose a reviewer from a different model family in seat-models.json");
+    const { reviewers } = loadSeatModels();
+    const reviewer = reviewers.find(seat => reviews.every(r => differentFamily(r.builder, seat.model))) ?? reviewers[0];
     return { pins, reviews, override, base, reviewer, principles, start };
   });
   if (failure) return refused();
@@ -289,9 +289,8 @@ workflow("land", {
     const { model, executedModel } = await io.evidence("review", run.id, name, job.thread.threadId).catch(() => {
       throw Error("Missing executedModel for completed reviewer " + name);
     });
-    if (model !== reviewer.model || !matchesExecution(reviewer.model, executedModel) ||
-        !reviews.every((r: Review) => independent(r.builder, executedModel))) {
-      throw Error("Observed reviewer model is not independent or differs from configured seat");
+    if (model !== reviewer.model || !matchesExecution(reviewer.model, executedModel)) {
+      throw Error("Observed reviewer model differs from configured seat");
     }
     return executedModel;
   };

@@ -53,8 +53,12 @@ to print that change's log records in append order.
 2. While PR checks run, the advisory model reads hunks sized from the
    configured route's reported context length. Oversized hunks record
    `abstain` with reason `oversized`. Every hunk still goes to review.
-3. One independent reviewer runs in plan mode, including flag rulings
-   and semantic review. The reviewer supplies `rows` with keys `intent-N`,
+3. Choose the first reviewer in `seat-models.json` whose model family
+   differs from every builder's, or the first configured reviewer if
+   none qualifies. The same model may review in a fresh plan-mode thread.
+   Never use the builder's thread. Flag rulings continue the ledger
+   thread. Semantic review starts a fresh plan-mode thread.
+   The reviewer supplies `rows` with keys `intent-N`,
    `exclusion-N`, `extras` and `principle-1` through `principle-16`, each
    exactly once. Each row has a `pass` or `fail` verdict, a list of hunk IDs
    and a reason string. An empty list requires a reason. Every hunk must be

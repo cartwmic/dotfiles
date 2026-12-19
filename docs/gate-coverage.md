@@ -42,6 +42,14 @@ Antigravity only runs the publication gate for `run_command`. A direct
 shartifacts MCP call bypasses that hook, so an unverified publication can
 still get through there. See [#1367](https://github.com/cartwmic/dotfiles/issues/1367).
 
+Cursor omits the server name from MCP tool names, so tools from different
+servers can collide ([#1368](https://github.com/cartwmic/dotfiles/issues/1368)).
+Codex MCP names are inferred ([#1369](https://github.com/cartwmic/dotfiles/issues/1369)).
+Live checks on Cursor, Antigravity and Pi remain open
+([#1370](https://github.com/cartwmic/dotfiles/issues/1370)).
+The Bash branch reads `curl` only. It misses direct writes to `/api/artifacts`
+from Python, `wget` or Node.
+
 ## Why three rules stay off on work
 
 The three Bash rules that read "no" on work cannot fire there: one guards the agent host pod, one the personal homelab cluster, and one the Linux personal workstation. A rule that guarded the work clusters would be a new hook on the work Mac, which is the owner's call, not part of this table. The reason is in each Work cell. Everything else, including every PR gate, the poll, heredoc, credential and live-checkout rules, and the review log, is "yes" on work.
