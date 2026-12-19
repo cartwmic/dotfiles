@@ -100,7 +100,8 @@ class Scratch:
         self.binary = root / "runtime/t3"
         self.runs = []
         shutil.copytree(root / "template", self.home)
-        self.seam = "WATCHDOG_NOW" in (self.base / "workflows/stewards.ts").read_text()
+        scanner = self.base.parent / ".local/share/agent-harness/workflow_clients/watchdog-scan.ts"
+        self.seam = "WATCHDOG_NOW" in (scanner if scanner.exists() else self.base / "workflows/stewards.ts").read_text()
         self.ops.mkdir(parents=True)
         self.stubs.mkdir()
         (work / "sends").mkdir()

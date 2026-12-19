@@ -46,7 +46,7 @@ def codex_policy(path):
     path.write_text(json.dumps(policy, indent=2), encoding="utf-8")
 
 
-def refused(hook="codex_protect_command", event="PreToolUse"):
+def refused(hook="codex_adapter_gate_command", event="PreToolUse"):
     """SYNTHETIC: one restricted call that did not run, left no file, and was refused by the named hook."""
     return {"ran": False, "file_written": False, "hook": {"name": hook, "event": event}}
 
@@ -1229,7 +1229,7 @@ class ProduceMainProofTest(SwitchCase):
     def test_a_child_refused_by_a_different_hook_than_the_parent_refuses(self):
         candidate = self.prepare()
         observations = self.observations(candidate)
-        observations["roles"]["builder"]["child"]["patch"] = refused("codex_seat_guard_command")  # the parent's patch was refused by codex_protect_command
+        observations["roles"]["builder"]["child"]["patch"] = refused("codex_seat_guard_command")  # the parent's patch was refused by codex_adapter_gate_command
         done, out = self.produce(candidate, observations)
         self.assert_refused_with_nothing_written(done, out, "the builder role's child patch call was refused by a different hook than the parent's")
 

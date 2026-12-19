@@ -21,7 +21,6 @@ SHARE = REPO / "dot_local/share/agent-harness"
 TEMPLATES = REPO / ".chezmoitemplates"
 GUARD_CMD = (TEMPLATES / "codex_seat_guard_command").read_text(encoding="utf-8").replace("{{ .seat }}", "lead")
 ADAPTER_CMD = (TEMPLATES / "codex_adapter_gate_command").read_text(encoding="utf-8")
-PROTECT_CMD = (TEMPLATES / "codex_protect_command").read_text(encoding="utf-8")
 SAMPLES = 51  # one cold run, then 50 warm runs
 
 
@@ -78,9 +77,6 @@ class CodexHookLatency(unittest.TestCase):
 
     def test_the_adapter_wrapper_is_timed_on_intended_allows(self):
         self.timed("adapter", ADAPTER_CMD, self.payload("Bash", {"command": "echo hi"}))
-
-    def test_the_protect_wrapper_is_timed_on_intended_allows(self):
-        self.timed("protect", PROTECT_CMD, self.payload("Bash", {"command": "ls %s" % self.workspace}))
 
 
 if __name__ == "__main__":

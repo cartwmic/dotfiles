@@ -5,7 +5,7 @@
 ^dot_t3/workflows/[a-z-]+\.ts$
 ^dot_local/share/agent-harness/agent_check/intent-check\.ts$
 ^dot_local/share/agent-harness/seats/load-(bars|seat-models)\.ts$
-^dot_local/share/agent-harness/workflow_clients/(ask-owner|k8s-stewards|plane-item|plane-lifecycle|schedule-approval|stalled-items|vouch-sign-off)\.ts$
+^dot_local/share/agent-harness/workflow_clients/(ask-owner|k8s-stewards|plane-item|plane-lifecycle|schedule-approval|scheduled-runtime|watchdog-scan|stalled-items|vouch-sign-off)\.ts$
 ^dot_local/share/agent-harness/workflow_clients/gate-movers\.json$
 # Data the scenario loads:
 ^dot_local/share/agent-harness/agents\.json$

@@ -1,8 +1,8 @@
-"""AGENT-41 run 4: the seat guard's Codex branch, the Codex wrapper's one-line protocol, and the protect hook's guard-log line. Each program runs
+"""AGENT-41 run 4: the seat guard's Codex branch and the Codex wrapper's one-line protocol. Each program runs
 from an installed layout in a scratch home (its seats and hooks folders copied there, HOME set to that home). Offline: no provider, no
 probe, no live Codex. Covers the literal seat binding (both seat variables), the no-owner rule, the refusal of unclassified names, the
 scoped MCP and T3 rights, the wrapper's fixed refusals (a malformed, duplicate or hung guard is never forwarded, and a hung guard is killed
-inside the hook budget), and that a protect line is logged without its path and cannot be replayed.
+inside the hook budget).
 """
 import json
 import os
@@ -191,9 +191,9 @@ class SeatGuardWrapper(Installed):
         super().setUp()
         self._private_install()
 
-    def run_wrapper(self, seat, env_seat, tool_name, t3_seat="same", timeout=120):
+    def run_wrapper(self, seat, env_seat, tool_name, t3_seat="same", timeout=120, tool_input=None):
         command = GUARD_CMD.replace("{{ .seat }}", seat)
-        proc = subprocess.run(["/bin/sh", "-c", command], input=payload(tool_name), capture_output=True, text=True, timeout=timeout,
+        proc = subprocess.run(["/bin/sh", "-c", command], input=payload(tool_name, tool_input), capture_output=True, text=True, timeout=timeout,
                               env=self.env_with(env_seat, t3_seat))
         return proc.returncode, proc.stdout, proc.stderr
 
@@ -208,6 +208,32 @@ class SeatGuardWrapper(Installed):
     def test_an_allow_passes_through_as_silence(self):
         code, out, err = self.run_wrapper("lead", "lead", "Read")
         self.assertEqual((code, out), (0, ""), err)
+
+    def test_browse_policy_checks_non_shell_targets_in_both_seat_homes(self):
+        live = self.home / ".claude/settings.json"
+        for seat in ("lead", "builder"):
+            for tool, args in (
+                ("Write", {"path": str(live)}),
+                ("Write", {"file_path": str(live)}),
+                ("NotebookEdit", {"notebook_path": str(live)}),
+                ("apply_patch", {"command": f"*** Update File: {live}"}),
+                ("apply_patch", {"command": f"*** Update File: notes.txt\n*** Move to: {live}"}),
+                ("mcp__t3_code_direct__preview_open", {}),
+            ):
+                with self.subTest(seat=seat, tool=tool, args=args):
+                    code, out, err = self.run_wrapper(seat, seat, tool, tool_input=args)
+                    self.assertEqual(code, 0, err)
+                    self.assertIn("codex_browse_only", self.native_reason(out))
+            for tool, args in (("apply_patch", {"command": "*** Add File: notes.txt"}), ("mcp__hindsight__recall", {})):
+                self.assertEqual(self.run_wrapper(seat, seat, tool, tool_input=args), (0, "", ""))
+        self.assertNotIn(str(live), self.log.read_text())
+
+    def test_unavailable_browse_policy_refuses_non_shell_calls(self):
+        (self.hooks / "browse_only.py").unlink()
+        for tool in ("Write", "mcp__hindsight__recall"):
+            code, out, err = self.run_wrapper("lead", "lead", tool)
+            self.assertEqual(code, 0, err)
+            self.assertIn("codex_browse_unavailable", self.native_reason(out))
 
     def test_an_allow_marker_alone_is_an_allow(self):
         self.stub("print('seat-guard:allow')\n")
@@ -317,36 +343,6 @@ class CodexConformanceCells(GuardCalls):
     def test_a_logged_decision_is_well_inside_the_hook_budget(self):
         self.run_guard("lead", "lead", "Read", real=True)
         self.assertLess(self.log_lines()[-1]["duration_ms"], HOOK_BUDGET_SECONDS * 1000)
-
-
-class ProtectLogsAPlainLine(Installed):
-    def run_protect(self, tool_name, tool_input, seat="lead"):
-        body = json.dumps({"hook_event_name": "PreToolUse", "tool_name": tool_name, "tool_input": tool_input, "cwd": "/tmp"})
-        args = ["python3", "-I", "-X", "pycache_prefix=/var/empty", str(self.hooks / "codex_seat_protect.py")]
-        proc = subprocess.run(args, input=body, capture_output=True, text=True, timeout=120, env=self.env_with(seat))
-        return proc.returncode, proc.stdout, proc.stderr
-
-    def test_a_protected_write_is_logged_without_its_path_and_cannot_be_replayed(self):
-        target = str(self.home / ".config/agent-harness/seat-models.json")
-        code, out, err = self.run_protect("Write", {"file_path": target})
-        self.assertEqual(code, 0, err)
-        self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny")
-        lines = self.log_lines()
-        self.assertEqual(len(lines), 1)
-        record = lines[0]
-        self.assertEqual((record["kind"], record["seat"], record["outcome"], record["replayable"]), ("protect", "lead", "deny", False))
-        text = self.log.read_text(encoding="utf-8")
-        self.assertNotIn("seat-models", text)
-        self.assertNotIn(str(self.home), text)
-        replay = subprocess.run(["python3", "-I", str(self.seats / "seat_guard.py"), "--replay", record["id"]], capture_output=True, text=True,
-                                timeout=120, env=self.env)
-        self.assertEqual(replay.returncode, 4, replay.stderr)
-        self.assertIn("not replayable", replay.stderr)
-
-    def test_an_allowed_command_is_logged_as_an_allow(self):
-        code, out, err = self.run_protect("Bash", {"command": "echo hi"})
-        self.assertEqual((code, out), (0, ""), err)
-        self.assertEqual(self.log_lines()[-1]["outcome"], "allow")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
-"""The two Slice 4 hook commands of the Codex seat hooks file, run the way Codex runs a hook: `sh -c <command>` with the seat's HOME and the
-Codex payload on stdin (AGENT-41 run 4, Slice 4). Each must answer with the native deny itself when its program is missing, fails or
-cannot run. A silent allow, or the program's own native deny, passes through unchanged. The programs are installed copies in a scratch
+"""The Codex seat adapter command, run the way Codex runs a hook: `sh -c <command>` with the seat's HOME and the
+Codex payload on stdin (AGENT-41 run 4, Slice 4). It must answer with the native deny itself when its program is missing, fails or
+cannot run. A silent allow, or the program's own native deny, passes through unchanged. The program is an installed copy in a scratch
 home. This is offline: how Codex itself handles these answers is probe-tested elsewhere and stays OPEN until a seat exercises it.
 """
 import json
@@ -15,9 +15,7 @@ REPO = Path(__file__).resolve().parents[2]
 TEMPLATES = REPO / ".chezmoitemplates"
 SHARE = REPO / "dot_local/share/agent-harness"
 ADAPTER_CMD = (TEMPLATES / "codex_adapter_gate_command").read_text(encoding="utf-8")
-PROTECT_CMD = (TEMPLATES / "codex_protect_command").read_text(encoding="utf-8")
 ADAPTER_DENY = "the shartifact gate could not run, so the call is refused"
-PROTECT_DENY = "the protect hook could not run, so the call is refused"
 
 
 def deny(reason):
@@ -84,31 +82,6 @@ class HookCommands(unittest.TestCase):
         code, out, err = self.run_command(ADAPTER_CMD, payload("Edit", {"file_path": str(kill_switch)}))
         self.assertEqual(code, 0, err)
         self.assertIn("the vouch kill switch is the operator's", json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"])
-
-    def test_the_protect_command_denies_natively_when_python_is_missing(self):
-        self.install()
-        code, out, _ = self.run_command(PROTECT_CMD, payload("Bash", {"command": "echo hi"}), path=str(self.empty_path))
-        self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out), deny(PROTECT_DENY))
-
-    def test_the_protect_command_denies_natively_when_the_hook_is_missing(self):
-        code, out, _ = self.run_command(PROTECT_CMD, payload("Bash", {"command": "echo hi"}))
-        self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out), deny(PROTECT_DENY))
-
-    def test_the_protect_command_passes_a_silent_allow_through(self):
-        self.install()
-        code, out, err = self.run_command(PROTECT_CMD, payload("Bash", {"command": "echo hi"}))
-        self.assertEqual((code, out), (0, ""), err)
-
-    def test_the_protect_command_passes_the_hooks_own_native_deny_through(self):
-        self.install()
-        table = self.home / ".config/agent-harness/seat-models.json"
-        code, out, err = self.run_command(PROTECT_CMD, payload("Write", {"file_path": str(table)}))
-        self.assertEqual(code, 0, err)
-        body = json.loads(out)["hookSpecificOutput"]
-        self.assertEqual(body["permissionDecision"], "deny")
-        self.assertIn("touches a protected path", body["permissionDecisionReason"])
 
 
 if __name__ == "__main__":

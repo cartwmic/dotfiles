@@ -16,7 +16,7 @@ SPEC = importlib.util.spec_from_file_location("quiet_bench", os.path.join(ROOT, 
 qb = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(qb)
 GOLD = os.path.join(ROOT, "dot_local/share/agent-harness/agent_check/gold/quiet-threads.jsonl")
-STEWARDS = os.path.join(ROOT, "dot_t3/workflows/stewards.ts")
+STEWARDS = os.path.join(ROOT, "dot_local/share/agent-harness/workflow_clients/watchdog-scan.ts")
 SECRET = "SECRET-BODY-TEXT-9931"
 # The 15 threads the question wording was tuned on (design section 5); no gold row may be one of them.
 TUNING_TITLES = {

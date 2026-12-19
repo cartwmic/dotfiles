@@ -244,7 +244,7 @@ def l1_ledger_and_repeat(s):
 
 def ledger_holds(s):
     """A later edit to a parked workstream cannot restart its 24-hour allowance."""
-    base = now_ms()
+    base = now_ms() // 1000 * 1000  # _at_ms writes the ledger timestamp at second precision
     row = _ledger("capped", "parked", "t3:idle", parked_why="waiting", parked_at=_at_ms(base))
     for hours in (0, 3, 25):
         row.update(parked_at=_at_ms(base + hours * HOUR), parked_why=f"waiting {hours}")

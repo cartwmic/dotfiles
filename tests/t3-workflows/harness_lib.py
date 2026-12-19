@@ -29,6 +29,7 @@ SKILLS_DIR = REPO / "dot_local/share/agent-harness/canonical/skills"
 
 EXPECTED_FILES = (
     "stewards.ts",
+    "watchdog.ts",
     "vouch.ts",
     "decision.ts",
     "coordinator-clear.ts",
@@ -105,6 +106,8 @@ delete process.env.TIER0_PREFLIGHT_SKIP;
 delete process.env.TIER0_PREFLIGHT_LOG;
 process.env.HOME = scratchHome;
 delete process.env.WATCHDOG_AGENTS_REGISTER;
+delete process.env.WATCHDOG_MAIN_MERGE_AUDIT;
+delete process.env.COORDINATOR_STATE_FILE;
 fs.mkdirSync(path.join(scratchHome, '.config', 'agent-harness'), { recursive: true });
 
 // watchdog-hourly reads the T3 server, its trace and agent-check, and calls the triage helper. Every scenario gets stand-ins for all of them,
@@ -1521,7 +1524,8 @@ function loadScenarioTs(filePath) {
 }
 globals.__loadHarnessFile = (rel) => loadScenarioTs(path.resolve(harnessDir, rel));
 const loadModule = require(process.argv[3]).scenarioLoader(globals);
-const stewardsMod = loadModule(path.join(wfDir, 'stewards.ts'), globalsFor(path.join(wfDir, 'stewards.ts')));
+const stewardsMod = loadScenarioTs(path.join(wfDir, 'stewards.ts'));
+const watchdogMod = loadScenarioTs(path.join(wfDir, 'watchdog.ts'));
 loadScenarioTs(path.join(wfDir, 'vouch.ts'));
 loadScenarioTs(path.join(wfDir, 'decision.ts'));
 // coordinator-clear reads its retry and poll delays when it loads (5 minutes and 5 seconds in the workflow). Zero here, so its loops run at once in the tests.
@@ -1913,7 +1917,7 @@ for (const [what, body] of Object.entries({ 'prints text that is not JSON': 'ech
 }
 // the real clock kills a hung command too (not a test of the watchdog's 5 s: a short timeout, and only a hang can pass it)
 {
-  const { runCommand } = stewardsMod;
+  const { runCommand } = watchdogMod;
   const hungForReal = fakeBin('hang-real', 'exec sleep infinity');
   let message = '';
   timers.held = false;
@@ -2999,7 +3003,7 @@ fresh12();
   fs.mkdirSync(opsDir, { recursive: true });
   fs.writeFileSync(wfLog, ['{not json', JSON.stringify({ workflow: 'vouch', run: 't3', stage: 'round', outcome: 'not-passed', utc: 'yesterday' }), 'null', ...timeline('t3', 'f3.md', 'srrrrrr', 2 * HOUR).map((r) => JSON.stringify(r)), '{"cut'].join('\n') + '\n');
   // (the scan is called directly: the test's own log reader cannot parse a damaged log)
-  const damaged = await stewardsMod.scanCandidates(Date.now());
+  const damaged = await watchdogMod.scanCandidates(Date.now());
   same([damaged.churnAlerts, damaged.crashedRuns], [1, 0], 'churn: a log with damaged lines');
   if (!damaged.details.some((d) => d.startsWith('churn: vouch t3 (f3.md): 0 max-rounds ends (0 followed by a relaunch), 6 not-passed rounds'))) fail(`churn: the damaged-log detail: ${JSON.stringify(damaged.details)}`);
   same(churnKeys(), ['vouch|t3|f3.md'], 'churn: the damaged lines are skipped');
@@ -3013,13 +3017,13 @@ fresh12();
   fs.writeFileSync(alertedFile, JSON.stringify({ churn: { 'vouch|kept|x.md': 'old' } }));
   fs.rmSync(wfLog, { force: true });
   fs.mkdirSync(wfLog);
-  const unreadable = await stewardsMod.scanCandidates(Date.now());
+  const unreadable = await watchdogMod.scanCandidates(Date.now());
   same(unreadable.churnInfo, 'unavailable', 'churn: an unreadable log');
   same(unreadable.details.filter((d) => d.startsWith('cannot read workflows.jsonl')).length, 1, 'churn: one crash detail for the unreadable log');
   same(Object.keys(alertedNow().churn), ['vouch|kept|x.md'], 'churn: a failed read forgets nothing');
   // d. with the check off, the same directory reads `off`
   process.env.STEWARD_WATCHDOG_CHURN = '0';
-  same((await stewardsMod.scanCandidates(Date.now())).churnInfo, 'off', 'churn: off wins over an unreadable log');
+  same((await watchdogMod.scanCandidates(Date.now())).churnInfo, 'off', 'churn: off wins over an unreadable log');
   delete process.env.STEWARD_WATCHDOG_CHURN;
   fs.rmSync(wfLog, { recursive: true, force: true });
 }
@@ -3123,8 +3127,8 @@ const quietRows = () => logRows().filter((r) => r.action === 'watchdog-quiet');
 const acQuiet = () => (fs.existsSync(acLog) ? fs.readFileSync(acLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.action === 'quiet') : []);
 const tick = async (m) => {
   qCfg.now = T0 + m * MIN; qWrite();
-  const found = await stewardsMod.scanCandidates(qCfg.now);
-  const j = found.quietItems.length > 0 ? await stewardsMod.judgeQuiet(qCfg.now, found.quietItems, { t3Db: t3DbFile, alertedPath: alertedFile, proof: false }) : null;
+  const found = await watchdogMod.scanCandidates(qCfg.now);
+  const j = found.quietItems.length > 0 ? await watchdogMod.judgeQuiet(qCfg.now, found.quietItems, { t3Db: t3DbFile, alertedPath: alertedFile, proof: false }) : null;
   return { found, j };
 };
 const savedQuiet = () => (fs.existsSync(alertedFile) ? JSON.parse(fs.readFileSync(alertedFile, 'utf8')).quiet ?? {} : {});
@@ -3170,9 +3174,9 @@ const toStr = (v) => JSON.stringify(v);
   process.env.WATCHDOG_QUIET_MINUTES = '29';
   same((await tick(0)).found.quietInfo.includes('first step 60 min'), true, 'quiet: 29 falls back to 60');
   delete process.env.WATCHDOG_QUIET_MINUTES;
-  same(toStr(stewardsMod.quietSteps(60)), '[60,120,240,720,1440]', 'quiet: default steps');
-  same(toStr(stewardsMod.quietSteps(120)), '[120,240,720,1440]', 'quiet: a first step of 120 gives four steps');
-  same(toStr(stewardsMod.quietSteps(2000)), '[2000]', 'quiet: above 1440 there is one step');
+  same(toStr(watchdogMod.quietSteps(60)), '[60,120,240,720,1440]', 'quiet: default steps');
+  same(toStr(watchdogMod.quietSteps(120)), '[120,240,720,1440]', 'quiet: a first step of 120 gives four steps');
+  same(toStr(watchdogMod.quietSteps(2000)), '[2000]', 'quiet: above 1440 there is one step');
 }
 // open PRs: only a snapshot state of open counts
 {
@@ -3287,7 +3291,7 @@ for (const [what, patch, reason] of [['settled', { payload: { settledAt: new Dat
   same([Object.keys(savedQuiet()), quietRows().some((r) => r.outcome === 'send-error')], [['q-sb'], true], 'quiet: a failed send keeps the done key and drops the handoff key');
   const sendErr = quietRows().find((r) => r.outcome === 'send-error');
   same([sendErr && sendErr.route, typeof (sendErr && sendErr.sendDetail), sendErr && sendErr.sendDetail !== ''], ['direct', 'string', true], 'quiet: a send-error row says which route failed and why (the bounded reason sendToThread gave)');
-  const scan = await stewardsMod.scanCandidates(T0 + 10 * MIN);
+  const scan = await watchdogMod.scanCandidates(T0 + 10 * MIN);
   same([scan.workflowFailures, scan.notifyFailures, scan.agentCheckErrors, scan.crashedRuns], [0, 0, 0, 0], 'quiet: a send-error is no workflow failure and no fault');
   setSendMode('ok');
   const before = qSent();
@@ -3399,7 +3403,7 @@ for (const [what, patch, reason] of [['settled', { payload: { settledAt: new Dat
   process.env.STEWARD_WATCHDOG_QUIET = '0'; await tick(5); delete process.env.STEWARD_WATCHDOG_QUIET;
   same(Object.keys(savedQuiet()).includes('q-gone'), true, 'quiet: off leaves the remembered keys');
   process.env.WATCHDOG_SQLITE_BIN = 'sqlite3-not-here';
-  const f = await stewardsMod.scanCandidates(T0 + 6 * MIN);
+  const f = await watchdogMod.scanCandidates(T0 + 6 * MIN);
   process.env.WATCHDOG_SQLITE_BIN = 'sqlite3';
   same([f.quietInfo.startsWith('failed'), f.quietItems.length, Object.keys(savedQuiet()).includes('q-gone')], [true, 0, true], 'quiet: a failed query is an info line and changes nothing');
 }
@@ -3410,7 +3414,7 @@ for (const [what, patch, reason] of [['settled', { payload: { settledAt: new Dat
     const t = await tick(0);
     same([Object.keys(savedQuiet()), quietRows().filter((r) => r.outcome === 'judge-error').length, t.j.errors], [[], 1, 1], `quiet: a judge ${what} saves nothing and logs judge-error`);
     if (!/^the quiet judge failed/.test(quietRows().pop().detail)) fail(`quiet: judge-error detail ${quietRows().pop().detail}`);
-    const scan = await stewardsMod.scanCandidates(T0 + 10 * MIN);
+    const scan = await watchdogMod.scanCandidates(T0 + 10 * MIN);
     same([scan.workflowFailures, scan.crashedRuns, scan.agentCheckErrors], [0, 0, 0], `quiet: a judge ${what} is no fault`);
     qCfg.crash = false; qCfg.garbage = false; qWrite();
     same((await tick(10)).j.judged, 1, `quiet: and is retried next tick (${what})`);
@@ -3418,7 +3422,7 @@ for (const [what, patch, reason] of [['settled', { payload: { settledAt: new Dat
   // every outcome a quiet row can carry is no workflow failure
   qfresh([{ id: 'q-j', quiet: 70 }]);
   writeJsonl(wfLog, ['judged', 'left', 'judge-error', 'send-error', 'query-error', 'skipped'].map((outcome) => ({ utc: new Date(T0).toISOString(), workflow: WD, action: 'watchdog-quiet', outcome })));
-  same((await stewardsMod.scanCandidates(T0)).workflowFailures, 0, 'quiet: no quiet outcome name counts as a workflow failure');
+  same((await watchdogMod.scanCandidates(T0)).workflowFailures, 0, 'quiet: no quiet outcome name counts as a workflow failure');
 }
 {
   // Triage gets no quiet field; the judge step's save keeps a key the scan wrote in the same tick; message text never leaves the judge path.
@@ -3536,6 +3540,21 @@ const lCallList = () => (fs.existsSync(lCalls) ? fs.readFileSync(lCalls, 'utf8')
 // Call after qfresh, which resets the ledger path to a missing one.
 const ledgerFresh = (cfg) => { lSet(cfg); fs.rmSync(lCalls, { force: true }); process.env.WATCHDOG_LEDGER_BIN = lBin; };
 {
+  qfresh([{ id: 'q-park', quiet: 70 }, { id: 'q-held', quiet: 70 }], { default: 'handoff' });
+  ledgerFresh({ workstreams: [
+    { name: 'parking', status: 'active', pane: 't3:q-park' },
+    { name: 'held', status: 'parked', pane: 't3:q-held', parked_at: new Date(T0 - 48 * HOUR).toISOString(), parked_by: 'michael', parked_why: 'waiting' },
+  ] });
+  const note = path.join(scratchHome, '.local/share/coordinator-workspace/STATE.md');
+  fs.mkdirSync(path.dirname(note), {recursive:true});
+  fs.writeFileSync(note, '- **Intentionally parked (do not wake on watchdog quiet/liveness flags):** Example (`q-park`)');
+  const before = qSent();
+  const t = await tick(0);
+  same([t.found.quietToJudge, t.found.livenessFlagged, t.found.sourceErrors, qSent() - before], [0, 0, 0, 0], 'same holds suppress quiet and liveness');
+  fs.unlinkSync(note);
+  same((await tick(10)).found.quietItems.map(i => i.threadId), ['q-park'], 'removing a park releases only that thread');
+}
+{
   // Case 1: an open row whose worker is the thread (with the t3: prefix, or bare) skips it: not judged, not remembered, not noticed; the info line counts it. Once the rows close, both are judged.
   qfresh([{ id: 'q-ask-t3', quiet: 70 }, { id: 'q-ask-bare', quiet: 70 }]);
   ledgerFresh({ asks: [{ id: 1, worker: 't3:q-ask-t3', workstream: 'ws-a', state: 'open', question: 'Q1' }, { id: 2, worker: 'q-ask-bare', workstream: 'ws-b', state: 'open', question: 'Q2' }] });
@@ -3637,7 +3656,7 @@ if (process.env.REAL_WORKFLOWS_LOG) {
   same(churnKeys(), ['vouch|ci-speed-findings|ci-speed-findings.html', 'vouch|dotfiles-gardening-prs|pr-triage.md', 'vouch|dotfiles-gardening-report|report.md', 'vouch|paused-inventory-triage|triage.html', 'vouch|steward-architecture-design|DESIGN.md', 'vouch|steward-architecture-requirements|REQUIREMENTS.md'], 'real log: the six targets that churn at 06:10Z');
 }
 
-// 13. Open items through the real watchdog (S1, stewards.ts, processOpenItems): a paused run is tracked and told to its lead at first sight, in the scan that finds it, and is
+// 13. Open items through the real watchdog (S1, watchdog.ts, processOpenItems): a paused run is tracked and told to its lead at first sight, in the scan that finds it, and is
 // not counted as a crashed run; `STEWARD_WATCHDOG_OPEN=0` in watchdog.env stops the message and keeps the item, and taking it out sends the first sight; a run that resumes and
 // runs keeps its first sight, and a re-pause on the same step is told to the lead without a second first sight. `t3` is a stand-in that answers `workflow show` from a file per run.
 fresh12();
@@ -3705,7 +3724,7 @@ fresh12();
 }
 
 
-// 14. The wrapper's ask rows through the real pendingAsks (stewards.ts), read from the real workflows.jsonl. A paused run that waits on an unanswered ask is a gate (S2): it is left out of
+// 14. The wrapper's ask rows through the real pendingAsks (watchdog-scan.ts), read from the real workflows.jsonl. A paused run that waits on an unanswered ask is a gate (S2): it is left out of
 // the open items, nothing is sent about it, and no item is written. Once the ask is answered, the same run is tracked and its first sight goes to its lead. A paused run on another
 // ask name is never left out, whatever the unanswered ask is.
 fresh12();

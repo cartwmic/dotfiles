@@ -318,7 +318,7 @@ runScenario(async () => {
 """
 
 
-# The watchdog's missed-wake rule (stewards.ts scanMissedWakes): a clear row is on time for 18 hours (1.5 periods of 12 hours), is missed after that, and is not checked on another host.
+# The watchdog's missed-wake rule (watchdog-scan.ts scanMissedWakes): a clear row is on time for 18 hours (1.5 periods of 12 hours), is missed after that, and is not checked on another host.
 MISSED_WAKE_JS = r"""
 runScenario(async () => {
   const H = 3600_000;
@@ -331,7 +331,7 @@ runScenario(async () => {
     fs.rmSync(logPath, { force: true });
     fs.rmSync(alertedPath, { force: true });
     fs.writeFileSync(logPath, JSON.stringify({ utc: new Date(now - hoursAgo * H).toISOString(), workflow: 'coordinator-clear', action: 'scheduled-run', outcome: 'coordinator-cleared', run: 'run-1', duration_ms: 1 }) + '\n');
-    const found = await stewardsMod.scanCandidates(now);
+    const found = await watchdogMod.scanCandidates(now);
     return found.details.filter((d) => d.startsWith('missed wake: coordinator-clear'));
   };
   same((await missedFor('omarchy', 17)).length, 0, 'a clear 17 hours ago is on time');
@@ -367,10 +367,12 @@ class CoordinatorClearTests(unittest.TestCase):
         self.assertNotIn("findGapMessages", src)
         self.assertNotIn("coordinator-cleared-with-gap", src)
 
-    def test_the_watchdog_knows_the_period_in_one_line(self):
-        stewards = (REPO / "dot_t3/workflows/stewards.ts").read_text(encoding="utf-8")
-        self.assertEqual(stewards.count('SCHEDULE_PERIODS.set("coordinator-clear"'), 1)
-        self.assertIn('SCHEDULE_PERIODS.set("coordinator-clear", everyMs(12 * 3_600_000));', stewards)
+    def test_the_watchdog_uses_the_approved_clear_period(self):
+        data = run_harness("clear-period", """
+const { wakePeriods } = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+console.log(JSON.stringify(wakePeriods(fs.readFileSync(approvalsPath, 'utf8')).get('coordinator-clear')));
+""")
+        self.assertEqual(data["everyMs"], 12 * 3_600_000)
 
     def test_the_watchdog_flags_a_clear_that_stops_waking(self):
         data = run_harness("coordinator-clear-missed-wake", MISSED_WAKE_JS)

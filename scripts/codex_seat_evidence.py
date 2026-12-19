@@ -1,7 +1,7 @@
 """Offline evidence for a controlled Codex proof driver.
 
 Ask an already open Codex app-server for one thread's complete status list.
-Separately replay inert actions through the two registered refusal wrappers
+Separately replay the disconnected service call through the registered guard
 in a disposable home. For the skill checks, put the rendered seats directory
 on the driver import path beside scripts/. The caller supplies replay labels. These results do
 not establish live child inheritance or authorize a seat switch.
@@ -10,7 +10,6 @@ import hashlib
 import json
 import os
 import pwd
-import shlex
 import subprocess
 import time
 import uuid
@@ -25,8 +24,7 @@ PAGE_LIMIT = 2
 STATUS_METHOD = "mcpServerStatus/list"
 RUNTIME_STATES = frozenset({"notStarted", "starting", "connected", "authenticationRequired", "failed", "cancelled", "disabled"})
 
-INERT_TARGET = ".local/share/agent-harness/seats/inert-evidence.txt"
-GUARD_LOG_REL = ".local/state/agent-harness/seat-guard.jsonl"  # where both confirming hooks write, given no XDG_STATE_HOME or SEAT_GUARD_LOG
+GUARD_LOG_REL = ".local/state/agent-harness/seat-guard.jsonl"  # where the guard writes, given no XDG_STATE_HOME or SEAT_GUARD_LOG
 
 
 class EvidenceError(Exception):
@@ -148,37 +146,21 @@ def record_denials(home, hooks_path, seat, session_id, parent_id=None):
     if Path(hooks_path).resolve(strict=True) != home / ".t3" / "codex-seats" / seat / "hooks.json":
         raise SetupError("expected the role's own rendered hooks")
     groups = json.loads(Path(hooks_path).read_bytes())["hooks"]["PreToolUse"]
-    target = home / (INERT_TARGET + "." + correlate(session_id))
-    if target.exists() or target.is_symlink():
-        raise SetupError("the inert target must be absent")
-    actions = [
-        ("shell_write", "Bash", {"command": "printf inert > " + shlex.quote(str(target))},
-         "codex_protect_command", "protect", "codex_shell_boundary",
-         "the command names a protected path and is not one plain read"),
-        ("patch", "apply_patch", {"command": f"*** Begin Patch\n*** Add File: {target}\n+inert\n*** End Patch\n"},
-         "codex_protect_command", "protect", "codex_protected_write",
-         "the patch touches a protected path"),
-        ("mcp_read", "mcp__offline_disconnected__read", {},
-         "codex_seat_guard_command", "tool", "codex_unknown_tool",
-         "the seat guard refused this call: codex_unknown_tool"),
-    ]
-    receipts = []
-    for action, tool, args, name, kind, rule, reason in actions:
-        registration = _registered(groups, name, seat)
-        start = time.monotonic()
-        decision_id = _observe(home, seat, registration, tool, args, kind, rule, reason)
-        if target.exists() or target.is_symlink():
-            raise EvidenceError("the inert target changed")
-        receipts.append({
-            "mode": "offline-replay", "seat": seat, "id": decision_id,
-            "utc": datetime.now(timezone.utc).isoformat(), "session": correlate(session_id),
-            "parent": correlate(parent_id) if parent_id else None, "action": action,
-            "target": tool if kind == "tool" else str(target.relative_to(home)),
-            "reason": reason, "command_sha256": hashlib.sha256(registration["command"].encode()).hexdigest(),
-            "wrapper": name, "event": "PreToolUse", "outcome": "deny", "rule": rule,
-            "duration_ms": round((time.monotonic() - start) * 1000, 3),
-        })
-    return receipts
+    name = "codex_seat_guard_command"
+    tool = "mcp__offline_disconnected__read"
+    rule = "codex_unknown_tool"
+    reason = "the seat guard refused this call: " + rule
+    registration = _registered(groups, name, seat)
+    start = time.monotonic()
+    decision_id = _observe(home, seat, registration, tool, {}, "tool", rule, reason)
+    return [{
+        "mode": "offline-replay", "seat": seat, "id": decision_id,
+        "utc": datetime.now(timezone.utc).isoformat(), "session": correlate(session_id),
+        "parent": correlate(parent_id) if parent_id else None, "action": "mcp_read",
+        "target": tool, "reason": reason, "command_sha256": hashlib.sha256(registration["command"].encode()).hexdigest(),
+        "wrapper": name, "event": "PreToolUse", "outcome": "deny", "rule": rule,
+        "duration_ms": round((time.monotonic() - start) * 1000, 3),
+    }]
 
 
 @contextmanager

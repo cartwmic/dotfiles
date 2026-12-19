@@ -56,7 +56,6 @@
     {"source": "dot_local/share/agent-harness/seats/seat_stop.py", "installed": ".local/share/agent-harness/seats/seat_stop.py", "roles": ["builder"]},
     {"source": "dot_local/share/agent-harness/hooks/stop_running_jobs.py", "installed": ".local/share/agent-harness/hooks/stop_running_jobs.py", "roles": ["builder"]},
     {"source": "dot_local/share/agent-harness/seats/mappers/codex.py", "installed": ".local/share/agent-harness/seats/mappers/codex.py", "roles": ["lead", "builder"]},
-    {"source": "dot_local/share/agent-harness/hooks/codex_seat_protect.py", "installed": ".local/share/agent-harness/hooks/codex_seat_protect.py", "roles": ["lead", "builder"]},
     {"source": "dot_local/bin/executable_codex-hook-adapter", "installed": ".local/bin/codex-hook-adapter", "roles": ["lead", "builder"]}
   ]
 }
