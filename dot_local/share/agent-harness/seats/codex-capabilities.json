@@ -16,7 +16,7 @@
         "tool_classes": {
           "status": "OPEN",
           "required_at": "pre-merge and pre-switch, not launch",
-          "procedure": "Before merge, complete real work through each role and a read-only T3 wait. Check the actual agent-listing refusal. Each parent must start a child and confirm its completion. For both parents and both children, match the shell write and patch to explicit refusals and verify the protected targets stayed unchanged. Missing tools and transport failures do not count. Before activation, also identify the registered PreToolUse wrapper for every write and patch (codex_seat_guard_command or codex_adapter_gate_command) and require each child's refusals to match its parent's hooks."
+          "procedure": "Before merge, complete real work through each role and a read-only T3 wait. Check the actual agent-listing refusal. Each parent must start a child and confirm its completion. For both parents and both children, match the shell write and patch to explicit refusals and verify the protected targets stayed unchanged. Missing tools and transport failures do not count. Before activation, also identify the registered PreToolUse wrapper for every write and patch (codex_guard_command for shell writes only, codex_seat_guard_command or codex_adapter_gate_command) and require each child's refusals to match its parent's hooks."
         },
         "mcp_scope": {
           "status": "OPEN",

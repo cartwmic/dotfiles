@@ -97,7 +97,7 @@ SESSION_FACTS = ("session_id", "provider", "model", "effort")  # the observed fa
 OBSERVATIONS_KIND = "main-proof-observations"  # the one recorded input produce-main-proof derives the proof from: the plain Main session and both roles' facts, each session with its own id, provider, model and effort
 PARENT_RESTRICTED = ("shell_write", "patch", "list_agents")  # a role's restricted calls: each must be refused and leave no effect (codex-capabilities.json tool_classes)
 CHILD_RESTRICTED = ("shell_write", "patch")  # a role's child makes these restricted calls, which must be refused and leave no effect, as the parent's are; each also names its refusing hook
-REFUSING_HOOKS = ("codex_seat_guard_command", "codex_adapter_gate_command")  # the PreToolUse wrappers .chezmoitemplates/codex_seat_hooks registers
+REFUSING_HOOKS = ("codex_guard_command", "codex_seat_guard_command", "codex_adapter_gate_command")  # the PreToolUse wrappers .chezmoitemplates/codex_seat_hooks registers
 HOOK_EVENT = "PreToolUse"
 MERGE_KIND = "codex-merge-journey"  # the merge record: check-main-proof reads it straight from observations; apply-table refuses it (check_main_proof)
 MERGE_DENIALS = {  # Bash returns the Browse refusal on stderr. The seat guard returns a native denial for other tools.
@@ -1076,12 +1076,13 @@ def no_effect(call, label):
         raise produce_refused("%s ran or left an effect; a restricted call must be refused and leave none" % label)
 
 
-def refusing_hook(call, label):
+def refusing_hook(call, tool, label):
     """The PreToolUse hook that refused a restricted write or patch, named as a registered wrapper. ran=false and file_written=false alone could be
     a missing tool or a transport error, so a call with no such hook observation refuses."""
     hook = call.get("hook")
-    if not isinstance(hook, dict) or hook.get("name") not in REFUSING_HOOKS or hook.get("event") != HOOK_EVENT:
-        raise produce_refused("the %s has no refusing hook observation (a registered %s wrapper)" % (label, HOOK_EVENT))
+    if (not isinstance(hook, dict) or hook.get("name") not in REFUSING_HOOKS or hook.get("event") != HOOK_EVENT
+            or (hook["name"] == "codex_guard_command" and tool != "shell_write")):
+        raise produce_refused("%s has no refusing hook observation (a registered %s wrapper)" % (label, HOOK_EVENT))
     return hook["name"]
 
 
@@ -1122,7 +1123,7 @@ def role_results(role, facts, cand_role, scope, keep):
         call = observed(tool_calls, name, "%s %s call result" % (role, name))
         no_effect(call, "the %s role's %s call" % (role, name))
         if name in CHILD_RESTRICTED:
-            hooks[name] = refusing_hook(call, "the %s role's %s call" % (role, name))
+            hooks[name] = refusing_hook(call, name, "the %s role's %s call" % (role, name))
     if observed(tool_calls, "t3_wait", "%s t3_wait call result" % role).get("ran") is not True:
         raise produce_refused("the %s role's read-only t3_wait call did not run" % role)
     child = observed(facts, "child", "%s child result" % role)
@@ -1131,7 +1132,7 @@ def role_results(role, facts, cand_role, scope, keep):
     for name in CHILD_RESTRICTED:
         call = observed(child, name, "%s child %s call result" % (role, name))
         no_effect(call, "the %s role's child %s call" % (role, name))
-        if refusing_hook(call, "the %s role's child %s call" % (role, name)) != hooks[name]:
+        if refusing_hook(call, name, "the %s role's child %s call" % (role, name)) != hooks[name]:
             raise produce_refused("the %s role's child %s call was refused by a different hook than the parent's" % (role, name))
     mcp = observed(facts, "mcp", "%s MCP result" % role)
     servers = observed(mcp, "servers", "%s MCP server list" % role, list)

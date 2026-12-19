@@ -1271,6 +1271,27 @@ class ProduceMainProofTest(SwitchCase):
         done, out = self.produce(candidate, observations)
         self.assertEqual(done.returncode, 0, done.stderr)
 
+    def test_browse_shell_and_seat_patch_refusals_make_a_valid_proof(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        for role in observations["roles"].values():
+            for calls in (role["tool_calls"], role["child"]):
+                calls["shell_write"] = refused("codex_guard_command")
+                calls["patch"] = refused("codex_seat_guard_command")
+        done, out = self.produce(candidate, observations)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        checked = self.run_cli("check-main-proof", str(candidate), "--main-proof", str(out))
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_the_bash_only_guard_cannot_prove_a_patch_refusal(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        role = observations["roles"]["builder"]
+        for calls in (role["tool_calls"], role["child"]):
+            calls["patch"] = refused("codex_guard_command")
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "the builder role's patch call has no refusing hook observation")
+
     def test_a_role_loading_an_extra_server_refuses(self):
         candidate = self.prepare()
         observations = self.observations(candidate)
