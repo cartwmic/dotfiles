@@ -54,6 +54,7 @@ import type { StageUsage } from "../../.local/share/agent-harness/workflow_clien
 import type { SuiteReference } from "../../.local/share/agent-harness/workflow_clients/suite-proof.ts";
 import { checkSuiteProof, runSuiteProof, suiteBudgetMs, suiteOverrun, suiteRoute } from "../../.local/share/agent-harness/workflow_clients/suite-proof.ts";
 import { stageLimit, suiteStopMinutes } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
+import { evidenceBinding, logReview, resumeReview, reviewScope } from "../../.local/share/agent-harness/workflow_clients/review-reconcile.ts";
 import { readReviewJobs } from "../../.local/share/agent-harness/workflow_clients/review-jobs.ts";
 import { acceptReviews, checkCleanJobs, reviewJobStatus, rosterRoundCheck, slugify } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
 import type { StageLimit } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
@@ -1240,6 +1241,9 @@ workflow(
             name: Schema.String,
             path: Schema.String,
             head: Schema.String,
+            baseSha: Schema.optionalKey(Schema.String),
+            tree: Schema.optionalKey(Schema.String),
+            binding: Schema.optionalKey(Schema.String),
             intentFile: Schema.String,
             intentSha: Schema.String,
             storedIntent: Schema.String,
@@ -1315,7 +1319,15 @@ workflow(
             if (status === "execution-failure") return fail(status, review.reason);
             return fail("adopt-failed", `priorRecord does not hold a pass from every reviewer: ${review.reason}`);
           }
-          const jobs = yield* Effect.promise(() => checkCleanJobs(prior, "completed", readReviewJobs, sha256Text));
+          let writerBinding = "";
+          const jobs = yield* Effect.promise(() => checkCleanJobs(prior, "completed", async (id, stages) => {
+            const data = await readReviewJobs(id, stages);
+            if (data.ok) {
+              const write = data.journal.steps.find(step => step.name === "write-change-record");
+              writerBinding = s((write?.result as { binding?: string })?.binding);
+            }
+            return data;
+          }, sha256Text));
           const jobStatus = logReview(jobs);
           if (!jobs.ok) return fail(jobStatus === "execution-failure" ? jobStatus : "adopt-failed", "priorRecord review jobs: " + jobs.reason);
           appendStageLog(payload.name, "load-prior-record", "trusted", Date.now() - t0, { prior_record: priorReal, prior_run: name, approved });
@@ -1326,6 +1338,9 @@ workflow(
             name,
             path: priorReal,
             head,
+            baseSha: s(prior.baseSha),
+            tree: s(prior.tree),
+            binding: pc.state === "passed" && !prior.intentOverride && approved ? writerBinding : "",
             intentFile,
             intentSha,
             storedIntent,
@@ -2656,6 +2671,10 @@ workflow(
     let lastCheckedHead = "";
     let checkin = { state: hasIntent ? "pending" : "not-applicable", head: "", reason: "" };
     let reviews: Reviewed[] = [];
+    let reviewReconciliation = { mode: "full", reason: "no prior evidence" };
+    const bindEvidence = (commit: string, base: string, tree: string) =>
+      evidenceBinding({ head: commit, base, tree, intent: ownerIntentText, command: verifyCommand, reviewers: seats.reviewers,
+        bar, branch: wt.branch, item: planeItem, liveRequirements });
     let finalOutcome = "review-failed";
     let head = "";
     // Per kind: the rounds the churn judge sees (findings, and the change since the round before) and the head the latest round's findings were made at. Never reset, never shared between kinds.
@@ -2801,6 +2820,7 @@ workflow(
             elapsedMs: Schema.Number,
             head: Schema.String,
             base: Schema.String,
+            radius: Schema.optionalKey(Schema.Struct({ mode: Schema.String, reason: Schema.String })),
             // Only on the native path (the workflow suite on cartwmic/dotfiles). Optional, so an older journal still decodes.
             suiteProof: Schema.optionalKey(
               Schema.Struct({
@@ -2836,9 +2856,10 @@ workflow(
               const detail = "verification did not start: the workflow suite runs only as `scripts/ci-suite tests/t3-workflows` on cartwmic/dotfiles";
               return { diffStat, code: -1, tail: detail, detail, timedOut: false, elapsedMs: 0, head: pinnedHead, base: baseSha };
             }
+            const radius = await resumeReview(workDir, baseSha, head, priorInh, bindEvidence);
             if (route === "native") {
               const native = await runSuiteProof(suiteInput);
-              return { diffStat, head: pinnedHead, base: baseSha, ...native };
+              return { diffStat, head: pinnedHead, base: baseSha, radius, ...native };
             }
             const t0 = Date.now();
             const out = await runCommand("sh", ["-c", verifyCommand], { timeout: verifyTimeoutMs, cwd: workDir });
@@ -2855,7 +2876,7 @@ workflow(
                     ? "verify command could not run"
                     : `verify command exit ${out.code}: ${(out.stderr.trim() || out.stdout.trim()).slice(0, 240)}`;
             return {
-              diffStat,
+              diffStat, radius,
               code: out.code === null ? -1 : out.code,
               tail: tail.text,
               detail,
@@ -2868,6 +2889,15 @@ workflow(
         }),
       );
 
+      // Reuse only a clean check-in on the exact same verified patch and
+      // tree. Commands still run and native proof still needs fresh bindings.
+      const radius = proof.radius as Awaited<ReturnType<typeof resumeReview>> | undefined
+        ?? { mode: "full" as const, reason: "no prior evidence" };
+      reviewReconciliation = radius;
+      if (radius.mode === "reuse" && proof.code === 0) {
+        checkin = { state: "passed", head, reason: "Identical reviewed trees and patch at " + adoptPriorHead };
+        lastCheckedHead = head;
+      }
       // The dropped-asks check-in: fresh readers (every configured reviewer, never the builder) audit the real diff and proof against every ask and idea in the Owner Intent.
       // It runs again whenever the head is not one a check-in already passed or the owner signed off: a sign-off is never carried onto new code.
       if (hasIntent && head !== lastCheckedHead && (route === "shell" || proof.code === 0)) {
@@ -3121,6 +3151,7 @@ workflow(
               appendStageLog(payload.name, "end", "verify-failed", undefined, { detail });
               return { ok: false, diffStat, detail };
             }
+            logReview(head, baseSha, adoptPriorHead, radius, proof.suiteProof?.reused);
             appendStageLog(payload.name, "verify", "passed", proof.elapsedMs, rowExtra);
             return { ok: true, diffStat, detail: "passed" };
           });
@@ -3200,8 +3231,9 @@ workflow(
         `${reviewHeader("Diff", diffLim)}\n` +
         `Goal: ${payload.goal}\n\n` +
         (reassess ? `Pragmatism check: ${pragmatism}. Independently reassess the whole diff against the original need. Include a nonblank simplerAlternative field naming the smallest alternative and the concrete requirement or observed failure that rules it out, or identify removable machinery in findings. The score alone is never a finding.\n` : "") +
+        reviewScope(radius, adoptPriorHead, head, baseSha) +
         `Diff stat in worktree ${workDir}:\n${promptDiff.text}\n\n` +
-        `Inspect the git diff in ${workDir} (git -C ${workDir} diff ${baseSha}..HEAD). Do not edit files. ${isAdopt ? STRUCTURED_REPLY : DIFF_REPLY} A finding you defer instead of requiring a fix goes in \`deferrals\` and reads exactly \`DEFER (PROJ-N): what is deferred\` (\`key\` PROJ-N, \`text\` what is deferred), where PROJ-N is an open Plane work item.`;
+        `Inspect the git diff in ${workDir} (git -C ${workDir} diff ${radius.mode === "full" ? baseSha : adoptPriorHead}..HEAD). Do not edit files. ${isAdopt ? STRUCTURED_REPLY : DIFF_REPLY} A finding you defer instead of requiring a fix goes in \`deferrals\` and reads exactly \`DEFER (PROJ-N): what is deferred\` (\`key\` PROJ-N, \`text\` what is deferred), where PROJ-N is an open Plane work item.`;
 
       diffReviewFixRounds = fixRounds;
       reviews = (yield* runAll<Reviewed>(
@@ -3535,7 +3567,7 @@ workflow(
       }
       const written = yield* step(
         "write-change-record",
-        { returns: Schema.Struct({ ok: Schema.Boolean, path: Schema.String, detail: Schema.String, tree: Schema.optionalKey(Schema.String), head: Schema.optionalKey(Schema.String), baseSha: Schema.optionalKey(Schema.String), liveRequirements: Schema.optionalKey(Schema.Array(Schema.String)), executionFailed: Schema.optionalKey(Schema.Boolean) }) },
+        { returns: Schema.Struct({ ok: Schema.Boolean, path: Schema.String, detail: Schema.String, binding: Schema.optionalKey(Schema.String), tree: Schema.optionalKey(Schema.String), head: Schema.optionalKey(Schema.String), baseSha: Schema.optionalKey(Schema.String), liveRequirements: Schema.optionalKey(Schema.Array(Schema.String)), executionFailed: Schema.optionalKey(Schema.Boolean) }) },
         Effect.gen(function* () {
           const refusePins = (reason: string) => {
             appendStageLog(payload.name, "change-record", "refused", undefined, { reason: reason.slice(0, 300) });
@@ -3585,6 +3617,7 @@ workflow(
             workflowId: t3RunId,
             tree,
             reviewFixRounds: diffReviewFixRounds,
+            reviewReconciliation,
             baseBranch: "main",
             baseSha,
             branch: wt.branch,
@@ -3647,7 +3680,8 @@ workflow(
               intent_sha: inlineIntentSha,
               ...(isAdopt ? { intent_approved_by: adoptIntentApprovedBy } : {}),
             });
-            return { ok: true, path: file, detail: "written", tree, head, baseSha, liveRequirements };
+            return { ok: true, path: file, detail: "written", tree, head, baseSha, liveRequirements,
+              binding: checkin.state === "passed" && !intentOverride ? bindEvidence(head, baseSha, tree) : "" };
           } catch (err) {
             appendStageLog(payload.name, "change-record", "failed");
             return { ok: false, path: "", detail: String(err).slice(0, 200) };
