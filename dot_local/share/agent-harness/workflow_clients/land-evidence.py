@@ -87,19 +87,18 @@ def evidence(db, kind, args):
                     SELECT 1 FROM auth_sessions WHERE session_id=? AND revoked_at IS NULL
                       AND client_device_type IN ('desktop', 'mobile')""", (answer['answeredBySession'],)).fetchone():
                 data['answeredBy'] = 'owner'
-            elif answer.get('answeredBy') == 'Main' and answer.get('ownerMessage'):
+            elif (answer.get('answeredBy') == 'Main' and isinstance(answer.get('ownerMessage'), str)
+                  and answer['ownerMessage'].strip()):
+                # A batch reply must fall inside each card's own decision window.
                 message = db.execute("""
                   SELECT json_extract(payload_json, '$.text') FROM orchestration_v2_projection_messages
                   WHERE message_id=? AND thread_id=? AND role='user'
                     AND json_extract(payload_json, '$.createdBy')='user'
                     AND json_extract(payload_json, '$.creationSource') IN ('mobile','web')
+                    AND json_type(payload_json, '$.text')='text'
                     AND julianday(created_at)>julianday(?) AND julianday(created_at)<julianday(?)
-                    AND NOT EXISTS (
-                      SELECT 1 FROM workflow_steps other WHERE other.name='decision' AND other.run_id<>?
-                      AND json_extract(other.result_json, '$.ownerMessage')=message_id
-                    )""", (answer['ownerMessage'], main_thread_id(),
-                            row[3], answer['answeredAt'], card)).fetchone()
-                if message:
+                  """, (answer['ownerMessage'], main_thread_id(), row[3], answer['answeredAt'])).fetchone()
+                if message and isinstance(message[0], str) and message[0].strip():
                     data.update(answeredBy='Main', ownerMessage=answer['ownerMessage'], messageText=message[0])
             return data
     raise ValueError("No completed T3 evidence for " + kind)

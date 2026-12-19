@@ -58,11 +58,13 @@ const sql = text => command('sqlite3','-bail',database,text);
 sql(`
 CREATE TABLE transcript(kind TEXT, event TEXT);
 CREATE VIEW projection_projects AS SELECT 'p' project_id, '${alias}' workspace_root, NULL deleted_at;
-CREATE VIEW auth_sessions AS SELECT 'device' session_id, 'mobile' client_device_type, NULL revoked_at;
+CREATE VIEW auth_sessions AS SELECT 'device' session_id, 'mobile' client_device_type, NULL revoked_at
+ UNION ALL SELECT 'desktop-device','desktop',NULL;
 CREATE VIEW workflow_runs AS SELECT event->>'$.id' run_id, 'decision' workflow, 'completed' status,
  event->>'$.request' input_json,event->>'$.result' result_json FROM transcript WHERE kind='decision';
 CREATE VIEW workflow_steps AS SELECT event->>'$.id' run_id,coalesce(event->>'$.name','decision') name,kind,
- '2026-12-19T00:01:00Z' started_at,'completed' status,event->>'$.thread' thread_id,event->>'$.turn' turn_id,event->>'$.answer' result_json FROM transcript;
+ '2026-12-19T00:01:00Z' started_at,'completed' status,event->>'$.thread' thread_id,event->>'$.turn' turn_id,event->>'$.answer' result_json
+ FROM transcript WHERE kind IN ('agent','decision');
 CREATE VIEW orchestration_v2_projection_runs AS SELECT event->>'$.turn' run_id,event->>'$.thread' thread_id,
  'completed' status,event payload_json FROM transcript WHERE kind='agent';
 CREATE VIEW orchestration_v2_projection_run_attempts AS SELECT event->>'$.activeAttemptId' attempt_id,
@@ -70,7 +72,7 @@ CREATE VIEW orchestration_v2_projection_run_attempts AS SELECT event->>'$.active
 CREATE VIEW orchestration_v2_projection_provider_turns AS SELECT event->>'$.activeAttemptId' run_attempt_id,
  event->>'$.thread' thread_id,'completed' status,json_object('model',event->>'$.providerModel') payload_json FROM transcript WHERE kind='agent';
 CREATE VIEW orchestration_v2_projection_messages AS SELECT event->>'$.id' message_id,
- 'a6ef7baf-c273-4a3e-91f8-535cef4d7aaf' thread_id,'user' role,event->>'$.time' created_at,event payload_json FROM transcript WHERE kind='decision';
+ event->>'$.thread' thread_id,event->>'$.role' role,event->>'$.time' created_at,event payload_json FROM transcript WHERE kind='message';
 `);
 const event = (kind, obj) => sql("INSERT INTO transcript VALUES('"+kind+"','"+JSON.stringify(obj).replaceAll("'","''")+"')");
 const core = name => globals.__loadHarnessFile('change/'+name+'.ts');
@@ -82,9 +84,13 @@ const record={repo,source:'owner-1',lines:['1. Keep spaces exactly.','2. Include
 record.sha256=hashIntent(record);
 function decision(id, request, choice, message, reason='', evidence={}) {
  const result = {key:request.key,outcome:'answered',choice};
- const answer = {choice,answeredBy:'Main',ownerMessage:id,reason,answeredAt:'2026-12-19T00:03:00Z'};
- event('decision',{id, request, result, answer, createdBy:'user',time:'2026-12-19T00:02:00Z',creationSource:'mobile',text:message,...evidence});
+ const {answer:patch,...metadata}=evidence;
+ const answer = {choice,answeredBy:'Main',ownerMessage:id,reason,answeredAt:'2026-12-19T00:03:00Z',...patch};
+ event('decision',{id,request,result,answer});
+ if (message!==null) event('message',{id:answer.ownerMessage,thread:'a6ef7baf-c273-4a3e-91f8-535cef4d7aaf',role:'user',
+   createdBy:'user',time:'2026-12-19T00:02:00Z',creationSource:'mobile',text:message,...metadata});
 }
+const readCard=id=>JSON.parse(command('python3','-IB',path.join(clients,'land-evidence.py'),'card',id));
 const personal = repo==='cartwmic/scratch';
 if (personal) delete record.card;
 else decision('card',question(record),'approve','  approve\n');
@@ -172,20 +178,55 @@ for (const patch of [{sha256:''},{lines:['1. Changed scope.']},{source:'other'}]
  await reject('',/SHA-256/);
 }
 for (const [id,evidence] of [['stale',{time:'2026-12-18T12:00:00Z'}],['server',{creationSource:'server'}],
+ ['at-open',{time:'2026-12-19T00:01:00Z'}],['at-answer',{time:'2026-12-19T00:03:00Z'}],
+ ['wrong-thread',{thread:'other'}],['non-user',{role:'assistant'}],['forged',{createdBy:'agent'}],
+ ['missing-id',{answer:{ownerMessage:undefined}}],['blank',{text:' \n '}],['missing-text',{text:undefined}],
+ ['invalid-text',{text:{}}],['blank-id',{answer:{ownerMessage:' '}}],
  ['untrusted',{answer:{choice:'approve',answeredBy:'client',answeredBySession:'other'}}]]) {
  decision(id,question(record),'approve','approve','',evidence);
  fs.writeFileSync(saved,JSON.stringify({...record,card:id}));
  await reject('',/owner card/);
 }
-decision('direct',question(record),'approve','','',{answer:{choice:'approve',answeredBy:'client',answeredBySession:'device'}});
+for (const [id,session] of [['direct','device'],['desktop','desktop-device']]) {
+ decision(id,question(record),'approve',null,'',{answer:{answeredBy:'client',answeredBySession:session,ownerMessage:undefined}});
+ const card=readCard(id);
+ assert.equal(card.answeredBy,'owner');
+ authorize({...record,card:id},card);
+}
 fs.writeFileSync(saved,JSON.stringify({...record,card:'direct'}));
 command(path.join(bin,'land'),'7');
 assert.deepEqual(JSON.parse(fs.readFileSync(file('launch'))).prs,[7]);
 assert.equal((await land()).outcome,'merged');
-assert.throws(()=>authorize(record,{...question(record),id:'card',answeredBy:'Main',ownerMessage:'id',messageText:'approve this',choice:'approve'}));
-const relay={...question(record),id:'card',answeredBy:'Main',ownerMessage:'id',choice:'approve'};
-authorize(record,{...relay,messageText:'  approve\n'});
-assert.throws(()=>authorize(record,{...relay,messageText:'yes approve please'}),/exact option/);
+const relay={...question(record),id:'card',answeredBy:'Main',ownerMessage:'id',choice:'approve',messageText:'yes approve please'};
+authorize(record,relay);
+for (const patch of [{id:'other'},{key:'other'},{choice:'reject'},{choices:['reject']},{decision:'other'},
+ {answeredBy:'agent'},{ownerMessage:undefined},{ownerMessage:' '},{messageText:undefined},{messageText:' \n '}]) {
+ assert.throws(()=>authorize(record,{...relay,...patch}));
+}
+""")
+
+    def test_main_can_relay_one_message_to_two_distinct_cards(self):
+        self.journey(r"""
+for (const [source,text] of [['mobile','all approved'],['web','[Assistant quote](t3-citation://thread/message?line=1&comment=all+approved)']]) {
+ const ownerMessage='reply-'+source;
+ const cards=[];
+ for (const n of [1,2]) {
+   fs.writeFileSync(file('intent.json'),JSON.stringify({...record,source:source+n}));
+   cli('intent','intent.json','--ask');
+   const intent=JSON.parse(fs.readFileSync(file('intent.json')));
+   cards.push(intent);
+   decision(intent.card,question(intent),'approve',n===1?text:null,'',
+            {creationSource:source,answer:{ownerMessage}});
+ }
+ assert.notEqual(cards[0].card,cards[1].card);
+ for (const intent of cards) {
+   const card=readCard(intent.card);
+   assert.equal(card.answeredBy,'Main');
+   assert.equal(card.ownerMessage,ownerMessage);
+   assert.equal(card.messageText,text);
+   authorize(intent,card);
+ }
+}
 """)
 
     def test_design_and_escalation(self):
@@ -456,9 +497,9 @@ assert(calls().some(args=>args.includes('context=land/reviewed')));
         self.journey(r"""
 const target=repo+'#7@'+head;
 const request={key:'land-override:'+target,decision:'Override review for '+target+'?',choices:['override','hold']};
-decision('wrong',request,'override','please override','incident');
-await reject('',/exact option/,[7],'wrong');
-decision('right',request,'override','override','incident');
+decision('wrong',request,'hold','please override','incident');
+await reject('',/answered owner card/,[7],'wrong');
+decision('right',request,'override','please override','incident');
 command(path.join(bin,'land'),'--override','right');
 const launch=JSON.parse(fs.readFileSync(file('launch')));
 const result=await land('',launch.prs,launch.override);

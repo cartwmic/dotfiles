@@ -26,12 +26,14 @@ fields in order as compact UTF-8 JSON with SHA-256.
 | `exceptions` | Any of `spend`, `protected-paths`, `one-way-door`, `work-machine`, or `[]` |
 
 The file gains `sha256` and, with `--ask`, `card` (the decision run ID). No vouch round
-rewrites the owner's words. The card shows the exact record. Direct
-approval needs a mobile or desktop session. Main can relay an exact listed
-choice with `decision-answer send --owner-message <id>` only from a fresh
-owner message in Main during that decision. Only surrounding whitespace
-is ignored. Never reuse a message. Shared work requires fresh approval
-after any change to a hashed field.
+rewrites the owner's words. The card shows the exact record. The owner can
+answer directly on desktop or mobile. Main can relay a listed choice with
+`decision-answer send --owner-message <id>` using a nonblank user message
+sent in Main from mobile or web. Main interprets natural language and T3
+inline quotes. One message can answer several cards if it arrived after
+each card opened and before each answer. The gate checks the recorded
+choice for each card. Shared work requires fresh approval after any change
+to a hashed field.
 
 `change verify-intent intent.json` and `change brief intent.json` verify
 the hash and any card and store the record under `coordinator/intents/<sha256>.json`

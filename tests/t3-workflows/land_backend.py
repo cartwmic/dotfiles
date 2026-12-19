@@ -35,7 +35,14 @@ if Path(sys.argv[0]).name == "t3":
     assert args[:3] == ["workflow", "start", "decision"]
     Path("decision").write_text(args[args.index("--input") + 1])
     key = args[args.index("--key") + 1]
-    emit({"runId": "reserved" if key.startswith("land-intent-reserved-") else "card"})
+    if key.startswith("land-intent-reserved-"):
+        emit({"runId": "reserved"})
+    # Each distinct intent opens its own card, even for a batch answer.
+    ids = Path("decision-ids")
+    cards = json.loads(ids.read_text()) if ids.exists() else {}
+    cards.setdefault(key, "card" if not cards else "card-" + str(len(cards) + 1))
+    ids.write_text(json.dumps(cards))
+    emit({"runId": cards[key]})
 
 if args[:2] == ["repo", "view"]:
     print("cartwmic/dotfiles")
