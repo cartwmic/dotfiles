@@ -19,13 +19,23 @@ def emit(value):
     sys.exit()
 
 
+if Path(sys.argv[0]).name == "land_backend.py":
+    requested, fault = args
+    turn = {"modelSelection": {"model": requested}}
+    if fault == "projected":
+        turn.update(activeAttemptId="attempt", providerModel=requested)
+    elif fault != "missing-model":
+        turn.update(executedModel="gpt-5" if fault == "same-family" else requested)
+    emit(turn)
+
 if Path(sys.argv[0]).name == "t3":
     if args[:3] == ["workflow", "start", "land"]:
         Path("launch").write_text(args[args.index("--input") + 1])
         emit({"runId": "landing"})
     assert args[:3] == ["workflow", "start", "decision"]
     Path("decision").write_text(args[args.index("--input") + 1])
-    emit({"runId": "card"})
+    key = args[args.index("--key") + 1]
+    emit({"runId": "reserved" if key.startswith("land-intent-reserved-") else "card"})
 
 if args[:2] == ["repo", "view"]:
     print("cartwmic/dotfiles")
@@ -38,22 +48,44 @@ if args[0] == "api":
         emit([])
     route = args[1].split("/", 3)[-1]
     if route == "commits/main":
+        if data["fault"] == "move":
+            original = data["base"]
+            data["base"] = data["moved"]
+            Path("snapshot").write_text(json.dumps(data))
+            emit({"sha": original})
         emit({"sha": data["base"]})
+    if route == "branches/main/protection/required_status_checks":
+        emit({"contexts": ["build", "test", "land/reviewed"]})
     if route.startswith("pulls/"):
         emit(data[route.split("/")[1]])
     if route.startswith("statuses/"):
-        assert "context=land/reviewed" in args
+        assert "context=land/reviewed" in args and "state=success" in args
+        if data["fault"] == "status-failed":
+            sys.exit(1)
+        data["reviewed"] = route.split("/")[1]
+        Path("snapshot").write_text(json.dumps(data))
         emit({})
     if route.startswith("commits/"):
         head = route.split("/")[1]
         if "check-runs" in route:
-            emit({"check_runs": [{"app": {"slug": "github-actions"}, "name": "ci-ok",
-                                  "head_sha": head, "conclusion": "failure" if data["fault"] == "red" else "success"}]})
+            assert "--paginate" in args and "--slurp" in args
+            reads = data.get("reads", 0)
+            data["reads"] = reads + 1
+            Path("snapshot").write_text(json.dumps(data))
+            if data["fault"] == "delayed" and reads == 0:
+                emit([{"check_runs": []}])
+            pending = data["fault"] == "delayed" and reads == 1
+            names = ["ci-ok"] if args[1].startswith("repos/cartwmic/dotfiles/") else ["build", "test"]
+            pages = [{"check_runs": [{"app": {"slug": "github-actions"}, "name": name,
+                      "status": "in_progress" if pending else "completed",
+                      "head_sha": "0" * 40 if data["fault"] == "wrong-head" else head,
+                      "conclusion": None if pending else "failure" if data["fault"] == "red" else "success"}]}
+                     for name in names]
+            pages[0]["check_runs"].append({"name": "land/reviewed", "status": "queued",
+                                           "app": {"slug": "github-actions"}, "head_sha": head})
+            emit(pages)
         parent = "0" * 40 if data["fault"] == "race" else git("rev-parse", head + "^")
         emit({"sha": head, "parents": [{"sha": parent}], "commit": {"tree": {"sha": git("rev-parse", head + "^{tree}")}}})
-if args[:2] == ["pr", "checks"]:
-    assert "--required" in args and "--watch" in args
-    sys.exit()
 if args[:2] == ["pr", "create"]:
     ref = args[args.index("--head") + 1]
     head = git("ls-remote", "origin", "refs/heads/" + ref).split()[0]
@@ -64,6 +96,7 @@ if args[:2] == ["pr", "create"]:
 if args[:2] == ["pr", "merge"]:
     target = data[args[2]]
     head = target["head"]["sha"]
+    assert data.get("reviewed") == (None if "--admin" in args else head)
     assert head == args[args.index("--match-head-commit") + 1]
     assert "--squash" in args or "--merge" in args
     merged = git("commit-tree", git("rev-parse", head + "^{tree}"), "-p", data["base"], "-m", "merged")

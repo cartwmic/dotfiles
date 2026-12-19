@@ -246,6 +246,14 @@ def _entry(records, path):
 
 
 class GoldenSourceDigests(unittest.TestCase):
+    def test_golden_file_order_matches_the_capture(self):
+        # Digests are computed in walk order, but golden_effects._files sorts
+        # the complete list before writing the capture.
+        for line in GOLDEN.read_text(encoding="utf-8").splitlines():
+            record = json.loads(line)
+            paths = [entry[0] for entry in record["files"]]
+            self.assertEqual(paths, sorted(paths), (record["test"], record["n"]))
+
     def test_every_checkout_file_in_work_mac_golden_matches_checkout(self):
         checked, failures = check_golden(ROOT, GOLDEN)
         if any("replay offset unknown" in failure for failure in failures):

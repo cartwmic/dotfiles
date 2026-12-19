@@ -3,13 +3,14 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
+import * as timers from "node:timers/promises";
 import { execFile } from "node:child_process";
 import { appendAction } from "../../.local/share/agent-harness/change/actionlog.ts";
-import { authorize, intentBody, verifyIntent } from "../../.local/share/agent-harness/change/intent.ts";
+import { answered, authorize, intentBody, reservedQuestion, verifyIntent } from "../../.local/share/agent-harness/change/intent.ts";
 import type { RecordFile } from "../../.local/share/agent-harness/change/intent.ts";
 import { overrideTarget, receipt } from "../../.local/share/agent-harness/change/override.ts";
 import { chunks, hunks, sameDiff, unitText } from "../../.local/share/agent-harness/change/units.ts";
-import { independent, requiredRows, validateLedger, validateRulings } from "../../.local/share/agent-harness/change/review.ts";
+import { independent, matchesExecution, requiredRows, validateLedger, validateRulings } from "../../.local/share/agent-harness/change/review.ts";
 import type { Flag, Row, Ruling } from "../../.local/share/agent-harness/change/review.ts";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { normalizeRemote, loadBars, resolveBarWithPaths } from "../../.local/share/agent-harness/seats/load-bars.ts";
@@ -85,7 +86,20 @@ function clients(p: Payload) {
     const files = (await run("git", ["diff", "--name-only", "--no-renames", "-z", fork, pin.head])).split("\0").filter(Boolean);
     const bar = resolveBarWithPaths(loadBars(), "github.com/" + p.repo, files);
     if (!bar || bar.invalidPath) throw Error("Resolve repository bar before landing");
-    if (intent.exceptions.length || bar.matchedPaths.length) throw Error("Escalate reserved changes via land --override <card-id>");
+    // Shared paths raise the review bar. Reserved actions also need a
+    // separate owner decision on this head, without bypassing that review.
+    if (intent.exceptions.length) {
+      const request = reservedQuestion(intent, pin.pr, pin.head);
+      const started = JSON.parse(await run("t3", ["workflow", "start", "decision", "--key", request.key,
+        "--json", "--input", JSON.stringify(request)]));
+      const id = started.runId ?? started.id ?? started.run?.runId;
+      if (!id) throw Error("Could not open reserved action decision");
+      const card = await evidence("card", id).catch(() => {
+        throw Error("Await owner decision " + id + " for the reserved actions, then retry land");
+      });
+      answered(card, id, request.key, "approve");
+      if (card.decision !== request.decision) throw Error("Reserved action decision does not match this head");
+    }
     const diff = await run("git", ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--full-index", fork, pin.head]);
     hunks(diff);
     return { ...pin, intent, builder: field(pin.body, "Builder"), bar: bar.bar, diff, fork };
@@ -95,32 +109,51 @@ function clients(p: Payload) {
     const file = cachePath(r);
     if (!fs.existsSync(file)) return false;
     const saved = read(file);
-    return saved.builder === r.builder && saved.model === model && saved.bar === r.bar &&
+    return saved.builder === r.builder && saved.model === model && matchesExecution(model, saved.executedModel) &&
+      independent(r.builder, saved.executedModel) && saved.bar === r.bar &&
       sameDiff(Buffer.from(saved.diff), Buffer.from(r.diff)) &&
       !validateLedger(r.intent, hunks(r.diff), saved.rows).length;
   };
-  const save = (r: Review, model: string, rows: Row[]) => {
+  const save = (r: Review, model: string, executedModel: string, rows: Row[]) => {
     const file = cachePath(r);
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(file, JSON.stringify({ builder: r.builder, model, bar: r.bar, diff: r.diff, rows }), { mode: 0o600 });
+    fs.writeFileSync(file, JSON.stringify({ builder: r.builder, model, executedModel, bar: r.bar, diff: r.diff, rows }), { mode: 0o600 });
   };
   const ci = async (target: Pin) => {
-    await gh("pr", "checks", String(target.pr), "--watch", "--required");
-    const checks = await api("commits/" + target.head + "/check-runs?filter=latest&per_page=100");
-    const names = p.repo === "cartwmic/dotfiles" ? ["ci-ok"] :
-      JSON.parse(await gh("pr", "checks", String(target.pr), "--required", "--json", "name,workflow"))
-        .filter((c: any) => c.workflow).map((c: any) => c.name);
+    // Read requirements independently of the check runs. An integration PR
+    // can have no runs yet, and our own status cannot be a prerequisite here.
+    const names: string[] = p.repo.toLowerCase() === "cartwmic/dotfiles" ? ["ci-ok"] :
+      (await api("branches/main/protection/required_status_checks")).contexts
+        .filter((name: string) => name !== "land/reviewed");
     if (!names.length) throw Error("Configure required full CI on main before landing");
-    for (const name of names) {
-      const required = checks.check_runs.filter((c: any) => c.name === name && c.app?.slug === "github-actions");
-      if (required.length !== 1 || required[0].conclusion !== "success" || required[0].head_sha !== target.head) {
-        throw Error("Require successful GitHub Actions " + name + " on " + target.head);
+    const deadline = Date.now() + (Number(process.env.MERGE_GATE_WAIT_MS) || 30 * 60_000);
+    const poll = Number(process.env.MERGE_GATE_POLL_MS) || 15_000;
+    for (;;) {
+      const checks = await api("commits/" + target.head + "/check-runs?filter=latest&per_page=100",
+        "--paginate", "--slurp");
+      const runs = checks.flatMap((page: any) => page.check_runs);
+      const pending: string[] = [];
+      for (const name of names) {
+        const matches = runs.filter((c: any) => c.name === name && c.app?.slug === "github-actions");
+        const check = matches[0];
+        if (matches.length > 1 || (check && check.head_sha !== target.head)) {
+          throw Error("Ambiguous GitHub Actions " + name + " on " + target.head);
+        }
+        if (!check || check.status !== "completed") pending.push(name);
+        else if (check.conclusion !== "success") throw Error("Require successful GitHub Actions " + name + " on " + target.head);
       }
+      if (!pending.length) return;
+      if (Date.now() >= deadline) throw Error("Timed out waiting for " + pending.join(", ") + " on " + target.head);
+      await timers.setTimeout(poll);
     }
   };
-  const compose = async (pins: Pin[]): Promise<Combined> => {
+  const compose = async (pins: Pin[], overrideBase?: string): Promise<Combined> => {
     const base = await current();
     await git("fetch", "--no-tags", "origin", base);
+    if (overrideBase && (overrideBase !== base || pins.length !== 1 ||
+        await git("merge-base", base, pins[0].head) !== base)) {
+      throw Error("Override requires the approved head on current main. Rebase and obtain a new decision.");
+    }
     let head = base;
     for (const item of pins) {
       const fork = sha(await git("merge-base", head, item.head));
@@ -155,15 +188,21 @@ function clients(p: Payload) {
     if (target.head !== combined.head) throw Error("Integration head changed");
     return target;
   };
-  const merge = async (target: Pin, combined: Combined, pins: Pin[], admin: boolean) => {
+  const premerge = async (target: Pin, combined: Combined, pins: Pin[]) => {
     for (const before of [...pins, ...(pins.some(item => item.pr === target.pr) ? [] : [target])]) {
       const after = await pin(before.pr);
       if (before.head !== after.head || before.body !== after.body) throw Error("PR changed. Restart land " + before.pr);
       await comments(before.pr);
     }
     if (await current() !== combined.base) throw Error("main moved. Restart land to compose and test again.");
+  };
+  const merge = async (target: Pin, combined: Combined, pins: Pin[], override: ReturnType<typeof overrideTarget> | null) => {
+    if (override && (p.repo !== override.repo || target.pr !== override.pr || target.head !== override.head)) {
+      throw Error("Override does not authorize this merge target");
+    }
+    if (await current() !== combined.base) throw Error("main moved. Restart land to compose and test again.");
     await gh("pr", "merge", String(target.pr), "--match-head-commit", target.head,
-      pins.length > 1 || target.pr !== pins[0].pr ? "--merge" : "--squash", ...(admin ? ["--admin"] : []));
+      pins.length > 1 || target.pr !== pins[0].pr ? "--merge" : "--squash", ...(override ? ["--admin"] : []));
     const merged = await api("pulls/" + target.pr);
     if (!merged.merged || merged.head.sha !== target.head) throw Error("Pinned merge could not be verified");
     const commit = await api("commits/" + sha(merged.merge_commit_sha));
@@ -178,11 +217,11 @@ function clients(p: Payload) {
     }
     return commit.sha;
   };
-  return { harness, git, api, gh, evidence, helper, pin, load, comments, current, save, cached, ci, compose, integrate, merge };
+  return { harness, git, api, gh, evidence, helper, pin, load, comments, current, save, cached, ci, compose, integrate, premerge, merge };
 }
 
 workflow("land", {
-  version: 1,
+  version: 2,
   payload: Schema.Struct({ repo: Schema.String, project: Schema.String, projectPath: Schema.String,
     prs: Schema.Array(Schema.Number), override: Schema.String, change_id: Schema.String }),
   returns: Schema.Struct({ outcome: Schema.String, summary: Schema.String }),
@@ -240,16 +279,21 @@ workflow("land", {
   });
   if (failure) return refused();
   const { pins, reviews, reviewer, override, start } = loaded;
+  // T3 continuations inherit plan mode. Supplying it again with thread
+  // would be rejected by the workflow runtime.
   const judge = (name: string, brief: string, returns: unknown, thread?: { threadId: string }) =>
-    agent.try(name, { ...(thread ? { thread } : { project: p.project, model: modelOf(reviewer), title: "Land " + p.repo + " " + name }),
+    agent.try(name, { ...(thread ? { thread } : { project: p.project, interactionMode: "plan", model: modelOf(reviewer), title: "Land " + p.repo + " " + name }),
       brief, returns, timeout: "20 minutes" });
   const observed = async (job: any, name: string) => {
     if (job.outcome !== "done" || !job.thread?.threadId) throw Error("Reviewer did not complete " + name);
-    const model = await io.evidence("review", run.id, name, job.thread.threadId);
-    if (model !== reviewer.model || !reviews.every((r: Review) => independent(r.builder, model))) {
+    const { model, executedModel } = await io.evidence("review", run.id, name, job.thread.threadId).catch(() => {
+      throw Error("Missing executedModel for completed reviewer " + name);
+    });
+    if (model !== reviewer.model || !matchesExecution(reviewer.model, executedModel) ||
+        !reviews.every((r: Review) => independent(r.builder, executedModel))) {
       throw Error("Observed reviewer model is not independent or differs from configured seat");
     }
-    return model;
+    return executedModel;
   };
   let reused = false;
   for (const r of reviews as Review[]) {
@@ -294,11 +338,11 @@ workflow("land", {
       "Keys " + JSON.stringify(requiredRows(r.intent)), intentBody(r.intent),
       loaded.principles, ...units.map(unitText),
     ].join("\n"), Ledger);
-    const failed = yield* check("validate-" + key, "review", async () => {
+    const validated = yield* check("validate-" + key, "review", async () => {
       const model = await observed(ledger, name);
       const errors = validateLedger(r.intent, units, ledger.value.rows);
       log("review", "written", start, { pr: r.pr, model, head: r.head, failed: errors });
-      return errors;
+      return { errors, model };
     });
     if (failure) return refused();
     let follow;
@@ -312,14 +356,14 @@ workflow("land", {
       for (const ruling of rulings) log("review", ruling.ruling, start, {
         action: "flag-ruling", pr: r.pr, ...ruling, hunks: flags.find(f => f.id === ruling.id)!.hunks,
       });
-      if (failed.length || rulings.some(item => item.ruling === "confirmed-new")) {
-        throw Error("Address review findings for #" + key + " " + failed.join(", "));
+      if (validated.errors.length || rulings.some(item => item.ruling === "confirmed-new")) {
+        throw Error("Address review findings for #" + key + " " + validated.errors.join(", "));
       }
-      io.save(r, reviewer.model, ledger.value.rows);
+      io.save(r, reviewer.model, validated.model, ledger.value.rows);
     });
     if (failure) return refused();
   }
-  const combined: Combined = yield* check("compose", "compose", () => io.compose(pins));
+  const combined: Combined = yield* check("compose", "compose", () => io.compose(pins, override ? loaded.base : undefined));
   if (failure) return refused();
   const needsJudge = reused || pins.length > 1 || combined.head !== pins[0].head || combined.base !== loaded.base || reviews.some((r: Review) => r.fork !== combined.base);
   const composition = needsJudge ? yield* judge("semantic-compose", [
@@ -333,6 +377,10 @@ workflow("land", {
       await observed(composition, "semantic-compose");
       if (!composition.value.compatible || !composition.value.reason.trim()) throw Error("Semantic conflict. Inspect semantic-compose.");
     }
+    if (override) {
+      if (combined.head !== override.head) throw Error("Override cannot authorize an integration head");
+      return pins[0];
+    }
     return io.integrate(combined, pins, run.id);
   });
   if (failure) return refused();
@@ -341,23 +389,18 @@ workflow("land", {
     log("compose", "tested", start, { ...combined, pr: target.pr });
   });
   if (failure) return refused();
-  const merged = yield* check("merge", "merge", () => io.merge(target, combined, pins, !!override));
+  yield* check("premerge", "merge", () => io.premerge(target, combined, pins));
+  if (failure) return refused();
+  if (!override) {
+    yield* check("publish-status", "merge", () =>
+      io.api("statuses/" + target.head, "-f", "context=land/reviewed", "-f", "state=success"));
+    if (failure) return refused();
+  }
+  const merged = yield* check("merge", "merge", () => io.merge(target, combined, pins, override));
   if (failure) return refused();
   yield* step("receipt", { returns: Schema.String }, effect(async () => {
     log("result", override ? "approved" : "merged", start, receipt(merged, override || undefined));
     return merged;
-  }));
-  // Record the confirmed merge even if the subsequent status write fails.
-  // A failed status can be retried without submitting a second merge.
-  yield* step("publish-status", { returns: Schema.String }, effect(async () => {
-    const began = Date.now();
-    try {
-      await io.api("statuses/" + target.head, "-f", "context=land/reviewed", "-f", "state=success");
-      return target.head;
-    } catch (error) {
-      log("merge", "status-failed", began, { head: target.head, reason: String(error) });
-      throw error;
-    }
   }));
   return { outcome: "merged", summary: merged };
 }));

@@ -73,6 +73,16 @@ export function question(intent: Intent) {
   };
 }
 
+export function reservedQuestion(intent: RecordFile, pr: number, head: string) {
+  return {
+    key: "land-intent-reserved-" + intent.sha256 + "-" + pr + "-" + head,
+    decision: "Approve " + intent.exceptions.join(", ") + " for " + intent.repo + "#" + pr +
+      "@" + head + " under intent " + intent.sha256 + "?",
+    recommendation: "Check the reserved actions on this exact head. Independent review still applies.",
+    choices: ["approve", "reject"],
+  };
+}
+
 export function answered(card: Card, id: string, key: string, choice: string): void {
   requireText(id, "answered card ID");
   if (card.id !== id || card.key !== key || card.choice !== choice || !card.choices.includes(choice)) {

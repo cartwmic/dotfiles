@@ -26,6 +26,12 @@ export function independent(builder: string, observed: string): boolean {
   return family(builder) !== family(observed);
 }
 
+// Antigravity reports the selected effort as a suffix on Gemini model IDs.
+export function matchesExecution(model: string, executed: string): boolean {
+  return !!executed && (model === executed ||
+    (model.startsWith("gemini-") && model === executed.replace(/-(low|medium|high)$/, "")));
+}
+
 function consume(pending: Set<string>, key: string) {
   if (!pending.delete(key)) throw Error("Unknown or duplicate review row " + key);
 }

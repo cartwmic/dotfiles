@@ -13,11 +13,11 @@ const projectPath = newRepo();
 const file = name => path.join(projectPath, name);
 const command = (bin, ...args) => execFileSync(bin, args, { cwd: projectPath, encoding:'utf8' }).trim();
 const git = (...args) => command("git", ...args);
-const repo = 'cartwmic/dotfiles';
-setBar(projectPath, 'shared');
+const repo = landRepo;
+git('remote','set-url','origin','https://github.com/'+repo+'.git');
 const origin = path.join(tmpRoot, 'local.git');
 git('clone','--quiet','--bare','.',origin);
-git('config', 'url.' + origin + '.insteadOf', BAR_REMOTES.shared);
+git('config', 'url.' + origin + '.insteadOf', 'https://github.com/'+repo+'.git');
 const base = git('rev-parse','HEAD');
 function commit(branch, parent, files) {
   git('switch','-q','-c',branch,parent);
@@ -35,7 +35,7 @@ for (const name of ['comment-sync','change','land']) copy(path.join(repoRoot,'do
 for (const name of ['change','agent_check','design-principles.md']) fs.cpSync(path.join(harnessDir,name),path.join(installed,name),{recursive:true});
 for (const name of ['land-evidence.py','land-flag.py']) copy(path.join(harnessDir,'workflow_clients',name),path.join(clients,name));
 Object.assign(process.env,{PATH:bin+':'+process.env.PATH,COMMENT_SYNC_GH_BIN:path.join(bin,'gh'),
-  AGENT_CHECK_ALLOW_TEST_LOOPBACK:'1',OPENROUTER_API_KEY:'test-land',AGENT_CHECK_DISABLE_OP:'1'});
+  MERGE_GATE_WAIT_MS:'5000',AGENT_CHECK_ALLOW_TEST_LOOPBACK:'1',OPENROUTER_API_KEY:'test-land',AGENT_CHECK_DISABLE_OP:'1'});
 const server = require('node:http').createServer((req,res)=>{
   let body=''; req.on('data',chunk=>body+=chunk);
   req.on('end',()=>res.end(JSON.stringify({model:JSON.parse(body).model,answers:{q1:{noul:0.99}}})));
@@ -58,6 +58,10 @@ CREATE VIEW workflow_steps AS SELECT event->>'$.id' run_id,coalesce(event->>'$.n
  '2026-12-19T00:01:00Z' started_at,'completed' status,event->>'$.thread' thread_id,event->>'$.turn' turn_id,event->>'$.answer' result_json FROM transcript;
 CREATE VIEW orchestration_v2_projection_runs AS SELECT event->>'$.turn' run_id,event->>'$.thread' thread_id,
  'completed' status,event payload_json FROM transcript WHERE kind='agent';
+CREATE VIEW orchestration_v2_projection_run_attempts AS SELECT event->>'$.activeAttemptId' attempt_id,
+ event->>'$.thread' thread_id,event->>'$.turn' run_id,'completed' status FROM transcript WHERE kind='agent';
+CREATE VIEW orchestration_v2_projection_provider_turns AS SELECT event->>'$.activeAttemptId' run_attempt_id,
+ event->>'$.thread' thread_id,'completed' status,json_object('model',event->>'$.providerModel') payload_json FROM transcript WHERE kind='agent';
 CREATE VIEW orchestration_v2_projection_messages AS SELECT event->>'$.id' message_id,
  'a6ef7baf-c273-4a3e-91f8-535cef4d7aaf' thread_id,'user' role,event->>'$.time' created_at,event payload_json FROM transcript WHERE kind='decision';
 `);
@@ -93,11 +97,18 @@ const models=JSON.parse(fs.readFileSync(modelsPath));
 models.reviewers=models.reviewers.slice(0,1); process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=models.reviewers);
 const reviewer=models.reviewers[0].model;
 const rows=()=>requiredRows(record).map(key=>({key,reason:'checked',verdict:'pass',hunks:key==='intent-1'?['H1']:key==='intent-2'?['H2']:[]}));
+const planThreads = new Set();
 script.reply=(name,opts)=>{
  const thread=opts.thread?.threadId||'thr-'+(threadSeq+1);
  const turn=curRunId+name;
- const model=data.fault==='same-family'?'gpt-5':reviewer;
- event('agent',{id:curRunId, name, thread, turn, modelSelection:{model}});
+ if (opts.thread) assert(planThreads.has(thread),'rulings must continue a plan-mode ledger');
+ else {
+   assert.equal(opts.interactionMode,'plan',name);
+   planThreads.add(thread);
+ }
+ if (data.fault==='shared-path' && name.startsWith('ledger-')) assert.match(opts.brief,/Bar: cartwmic\/scratch = shared/);
+ const evidence=JSON.parse(command('python3',path.join(repoRoot,'tests/t3-workflows/land_backend.py'),reviewer,data.fault));
+ event('agent',{id:curRunId, name, thread, turn,...evidence});
  if(name==='semantic-compose') return {compatible:data.fault!=='semantic',reason:'compared with main'};
  if(name.startsWith('rule-')){
    assert.match(opts.brief,/F1/);
@@ -138,8 +149,8 @@ console.log(JSON.stringify({ok:true}));
 
 
 class Land(unittest.TestCase):
-    def journey(self, code):
-        self.assertTrue(run_harness(self._testMethodName, SETUP + code + END)["ok"])
+    def journey(self, code, repo="cartwmic/dotfiles"):
+        self.assertTrue(run_harness(self._testMethodName, f"const landRepo='{repo}';\n" + SETUP + code + END)["ok"])
 
     def test_owner_lock(self):
         self.journey(r"""
@@ -171,7 +182,48 @@ const reserved={...record,exceptions:['spend'],card:'spend'};
 reserved.sha256=hashIntent(reserved); decision('spend',question(reserved),'approve','approve');
 fs.writeFileSync(path.join(dir,'intents',reserved.sha256+'.json'),JSON.stringify(reserved));
 data[7].body=data[7].body.replace(record.sha256,reserved.sha256);
-await reject('',/Escalate/);
+await reject('',/Await owner decision/);
+const ask=JSON.parse(fs.readFileSync(file('decision')));
+assert.match(ask.decision,/spend/); assert(ask.decision.includes(head));
+decision('reserved',ask,'approve','approve');
+const approved=await land();
+assert.equal(approved.outcome,'merged',JSON.stringify(approved));
+assert(approved.agents.includes('ledger-7'));
+assert(!calls().some(args=>args.includes('--admin')));
+data[7].head.sha=member;
+await reject('',/answered owner card/);
+""")
+
+    def test_shared_path_and_required_workflows(self):
+        self.journey(r"""
+const bars=JSON.parse(fs.readFileSync(process.env.BARS_PATH));
+bars.shared_paths.push({remotes:['github.com/'+repo],paths:['price.py']});
+process.env.BARS_PATH=file('bars.json');
+fs.writeFileSync(process.env.BARS_PATH,JSON.stringify(bars));
+const result=await land('shared-path');
+assert.equal(result.outcome,'merged',JSON.stringify(result));
+assert(result.agents.includes('ledger-7'));
+assert(calls().some(args=>args[1]?.endsWith('protection/required_status_checks')));
+assert(!calls().some(args=>args.includes('--admin')));
+""",repo='cartwmic/scratch')
+
+    def test_fresh_integration_waits_for_actions_then_publishes(self):
+        self.journey(r"""
+const success=await land('delayed',[7,8]);
+assert.equal(success.outcome,'merged',JSON.stringify(success));
+const trace=success.trace;
+const target=trace.find(r=>r.outcome==='tested').head;
+const events=calls();
+const polls=events.flatMap((a,i)=>a[1]?.includes(target+'/check-runs')?[i]:[]);
+assert.equal(polls.length,3);
+const status=events.findIndex(a=>a[1]?.endsWith('statuses/'+target)&&a.includes('state=success'));
+const merge=events.findIndex(a=>a[1]==='merge'&&a.includes(target));
+assert(polls.at(-1)<status && status<merge,JSON.stringify(events));
+assert(trace.findIndex(r=>r.step==='merge')<trace.findIndex(r=>r.outcome==='merged'));
+assert.equal(trace.at(-1).merge_sha,JSON.parse(fs.readFileSync(file('snapshot')))[9].merge_commit_sha);
+await reject('wrong-head',/Ambiguous/);
+assert(!calls().some(a=>a.includes('context=land/reviewed')));
+await reject('status-failed',/gh api failed/);
 """)
 
     def test_bidirectional_coverage(self):
@@ -187,6 +239,9 @@ await reject('extra',/extras/);
     def test_observed_family(self):
         self.journey(r"""
 await reject('same-family',/Observed reviewer/);
+await reject('missing-model',/Missing executedModel/);
+const projected=await land('projected');
+assert.equal(projected.outcome,'merged',JSON.stringify(projected));
 data[7].body=data[7].body.replace('gpt-4',reviewer);
 const other=await reject('',/different model family/);
 assert(!other.agents.includes('ledger-7'));
@@ -245,7 +300,7 @@ assert.equal(git('show',tested.head+':price.py'),"print('a b')");
 const merged=calls().find(args=>args[1]==='merge');
 assert.equal(merged[2],'9'); assert.equal(merged[merged.indexOf('--match-head-commit')+1],tested.head);
 assert(!failed.trace.some(r=>r.outcome==='merged'));
-assert(!calls().some(args=>args[1]?.includes('statuses/')));
+assert(calls().some(args=>args[1]?.endsWith('statuses/'+tested.head)));
 const success=await land('',[7,8]);
 assert.equal(success.outcome,'merged',JSON.stringify(success));
 assert.equal(success.trace.at(-1).merge_sha,JSON.parse(fs.readFileSync(file('snapshot')))[9].merge_commit_sha);
@@ -266,7 +321,17 @@ assert.equal(result.outcome,'merged',JSON.stringify(result)); assert.equal(resul
 const row=result.trace.at(-1);
 assert.equal(row.action,'owner-override'); assert.equal(row.outcome,'approved'); assert.equal(row.reason,'incident');
 assert.match(row.merge_sha,/^[a-f0-9]{40}$/);
-assert(calls().some(args=>args[1]==='merge'&&args.includes('--admin')));
+assert(calls().some(args=>args[1]==='merge'&&args[2]==='7'&&args.includes('--admin')&&args.includes(head)));
+assert(!calls().some(args=>args[1]?.includes('statuses/')));
+assert(!result.trace.some(row=>row.step==='publish-status'));
+data.moved=commit('new-main',base,{'unrelated':'other'});
+await reject('move',/Override requires/,[7],'right');
+assert(!calls().some(a=>a[1]==='create'));
+data.base=data.moved;
+await reject('',/Override requires/,[7],'right');
+assert(!calls().some(a=>a[1]==='create'));
+await reject('',/exact repository/,[7,8],'right');
+assert.equal(git('ls-remote','origin','refs/heads/land/*'),'');
 """)
 
 

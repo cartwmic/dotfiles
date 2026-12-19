@@ -19,13 +19,29 @@ def evidence(db, kind, args):
     if kind == "review":
         run, step, thread = args
         row = db.execute("""
-          SELECT json_extract(r.payload_json, '$.modelSelection.model')
+          SELECT json_extract(r.payload_json, '$.modelSelection.model'),
+                 json_extract(r.payload_json, '$.executedModel'),
+                 json_extract(r.payload_json, '$.activeAttemptId'), r.run_id
           FROM workflow_steps s JOIN orchestration_v2_projection_runs r
           ON r.run_id=s.turn_id AND r.thread_id=s.thread_id
           WHERE s.run_id=? AND s.name=? AND s.thread_id=? AND s.kind='agent'
             AND s.status='completed' AND r.status='completed'""", (run, step, thread)).fetchone()
-        if row and row[0]:
-            return row[0]
+        if row:
+            requested, executed, attempt, turn = row
+            # This T3 release projects executedModel from the provider turn.
+            # The agent's own structured reply is never identity evidence.
+            if executed is None and attempt:
+                models = db.execute("""
+                  SELECT DISTINCT json_extract(t.payload_json, '$.model')
+                  FROM orchestration_v2_projection_run_attempts a
+                  JOIN orchestration_v2_projection_provider_turns t
+                    ON t.run_attempt_id=a.attempt_id AND t.thread_id=a.thread_id
+                  WHERE a.attempt_id=? AND a.thread_id=? AND a.status='completed'
+                    AND t.status='completed' AND a.run_id=?""", (attempt, thread, turn)).fetchall()
+                if len(models) == 1:
+                    executed = models[0][0]
+            if isinstance(executed, str) and executed.strip():
+                return dict(model=requested, executedModel=executed)
     if kind == "card":
         card, = args
         row = db.execute("""

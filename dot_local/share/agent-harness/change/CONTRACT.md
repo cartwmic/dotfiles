@@ -30,9 +30,11 @@ A change to a hashed field requires fresh approval.
 After approval, `change verify-intent intent.json` and `change brief intent.json`
 verify the card and store the record under `coordinator/intents/<sha256>.json`
 in the state directory. Copy the brief's Plane, Builder and Intent lines
-to each PR. The builder supplies its own model ID. The gate verifies the
-reviewer's model against the completed T3 turn. The owner and reviewer
-check fidelity to the original request and any undeclared exceptions.
+to each PR. The builder supplies its own model ID. The gate checks the
+reviewer's requested model against the seat and its executed model against
+the completed T3 provider turn. A missing execution record blocks review.
+The owner and reviewer check fidelity to the original request and any
+undeclared exceptions.
 
 ## Landing and review
 
@@ -42,13 +44,17 @@ Read the run with `t3 workflow show <run-id>` and use `change replay <id>`
 to print that change's log records in append order.
 
 1. Load pins open, same-repository PRs targeting main. Check comments,
-   hashes, approvals and protected paths. To resolve unread comments,
+   hashes, approvals and protected paths. A match in `shared_paths` raises
+   the review bar to shared. Declared reserved actions trigger a separate
+   owner decision for the intent, PR and exact head. Retry after approval.
+   Both cases still require independent review. To resolve unread comments,
    run `comment-sync check --pr OWNER/REPO#42`, respond, then run
    `comment-sync ack --pr OWNER/REPO#42`.
 2. While PR checks run, the advisory model reads hunks sized from the
    configured route's reported context length. Oversized hunks record
    `abstain` with reason `oversized`. Every hunk still goes to review.
-3. One independent reviewer supplies `rows` with keys `intent-N`,
+3. One independent reviewer runs in plan mode, including flag rulings
+   and semantic review. The reviewer supplies `rows` with keys `intent-N`,
    `exclusion-N`, `extras` and `principle-1` through `principle-16`, each
    exactly once. Each row has a `pass` or `fail` verdict, a list of hunk IDs
    and a reason string. An empty list requires a reason. Every hunk must be
@@ -64,17 +70,21 @@ to print that change's log records in append order.
    integration branch and PR for CI. GitHub branches inherit repository
    visibility. Only existing same-repository PR commits and main enter that
    branch. Require strict up-to-date protection and successful full CI on
-   the exact target head. Dotfiles uses the GitHub Actions `ci-ok` check.
-5. Recheck PRs, comments and base. Merge with the head pinned. Read back
-   the first parent and tree. A mismatch opens an urgent fix-forward card.
-   On success record the receipt, then publish `land/reviewed` on the head.
+   the exact target head. Wait for GitHub Actions to register and complete
+   `ci-ok` on dotfiles or the required CI checks on other repositories.
+   Exclude `land/reviewed` from that wait.
+5. Recheck PRs, comments and base. After review and CI succeed, publish
+   `land/reviewed=success` on the target head before the pinned merge.
+   Read back the first parent and tree. A mismatch opens an urgent
+   fix-forward card. Record a merge receipt only after successful readback.
 
-Standing approval excludes reserved actions. Escalate to the owner. For
-an explicit exception, `land --override <card-id>` requires decision key
+To override review, `land --override <card-id>` requires decision key
 `land-override:OWNER/REPO#N@HEAD` and question
 `Override review for OWNER/REPO#N@HEAD?` with the full head SHA, choice
 `override` and a nonblank reason. This permits an administrative merge of
-that PR only. Comments, composition, CI, pinning and readback still apply.
+that PR only. It never publishes a review status or creates an integration
+PR. A moved base or a head that needs recomposition blocks the override.
+Comments, CI, pinning and readback still apply.
 
 ## Action log v1
 
