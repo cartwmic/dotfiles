@@ -154,6 +154,19 @@ console.log("OBL-SKIPS 0");
 
         clean = observe()
         self.assertEqual(clean[0], tree)
+
+        # A checked-out submodule is an index gitlink. kgate ships neither the link nor its contents.
+        nested = inputs / "nested"
+        git("init", "-q", str(nested))
+        (nested / "leaf").write_text("nested input")
+        git("-C", str(nested), "add", "leaf")
+        git("-C", str(nested), "-c", "user.name=Proof", "-c", "user.email=proof@example.invalid",
+            "-c", "commit.gpgSign=false", "commit", "-qm", "nested")
+        commit = git("-C", str(nested), "rev-parse", "HEAD")
+        git("update-index", "--add", "--cacheinfo", "160000", commit, str(nested.relative_to(repo)))
+        with self.subTest(case="exclude checked-out gitlink"):
+            self.assertEqual(observe(), clean)
+        git("update-index", "--force-remove", str(nested.relative_to(repo)))
         (inputs / "__pycache__").mkdir()
         (inputs / "__pycache__" / "ignored.pyc").write_bytes(b"ignored")
         (inputs / "leftover.tmp").write_text("untracked")
@@ -164,6 +177,31 @@ console.log("OBL-SKIPS 0");
         self.assertNotEqual(changed[0], tree)
         self.assertNotEqual(changed[1], clean[1])
         self.assertEqual(git("write-tree"), tree)
+
+    def test_watched_edits_and_command_line_cache_override_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            (repo / "tracked").write_text("before")
+            subprocess.run(["git", "add", "tracked"], cwd=repo, check=True)
+            (repo / "explicit").write_text("before")
+
+            def refusal(flags, command, reason):
+                cmd = runner_argv(flags, ["sh", "-ec", command + "\necho OBL-SKIPS 0"])
+                done = subprocess.run(cmd, cwd=repo, capture_output=True, timeout=LOUD_BOUND,
+                                      env=dict(os.environ, PROOF_SCRATCH_COMPILE_CACHE="0"))
+                rec = last_receipt(done.stdout)
+                self.assertEqual(done.returncode, 1, done.stdout)
+                self.assertEqual(rec["reasons"], [reason])
+                self.assertTrue(rec["home_removed"])
+                return rec
+
+            for watch, target in (("explicit", "explicit"), (".", "tracked")):
+                with self.subTest(watch=watch):
+                    rec = refusal(["--watch", watch], f"echo after > {target}", "watched-changed")
+                    self.assertNotEqual(rec["watched_before"][watch], rec["watched_after"][watch])
+            with self.subTest(case="refuse command line cache override"):
+                refusal(["--env", f"NODE_COMPILE_CACHE={repo}/external"], 'test -z "$NODE_COMPILE_CACHE"', "env-refused")
 
 
 class Deadline(unittest.TestCase):
