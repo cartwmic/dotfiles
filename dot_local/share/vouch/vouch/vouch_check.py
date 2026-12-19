@@ -28,6 +28,9 @@ def prose(text):
     lines, fence = [], ""
     for line in text.splitlines(keepends=True):
         marker = FENCE.match(line)
+        # CommonMark forbids backticks in a backtick fence's info string.
+        if marker and marker[1].startswith("`") and "`" in marker[2]:
+            marker = None
         if marker or fence:
             lines.append(re.sub(r"[^\r\n]", " ", line))
             if not fence:
@@ -176,8 +179,11 @@ def arithmetic(text):
 
 def citations(line, names=()):
     for m in CITE.finditer(line):
-        if "/" not in m[1] and "." not in m[1] and m[1] not in names:
-            continue
+        if m[1] not in names:
+            if "/" not in m[1] and "." not in m[1]:
+                continue
+            if re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", m[1]):
+                continue
         if "://" in line[:m.start()].split(" ")[-1]:
             continue
         yield m

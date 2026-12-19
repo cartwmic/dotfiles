@@ -149,6 +149,19 @@ README:2
         Path(doc).write_text(text.replace("README:2", "README:1"))
         self.check(doc, source, ok=True)
 
+    def test_backtick_spans_cannot_hide_later_findings(self):
+        doc = self.write("report.md", '```example```\n"invented quote"\n2 + 3 * 4 = 12\nmissing.md:1\n')
+        self.assertEqual([(e["line"], e["kind"]) for e in self.check(doc)["errors"]],
+                         [(2, "quote"), (3, "arithmetic"), (4, "missing-path")])
+        Path(doc).write_text('  ````missing.md:1```` and 2 + 3 * 4 = 14\n')
+        self.check(doc, ok=True)
+
+    def test_ipv4_port_is_a_citation_only_for_a_declared_file(self):
+        doc = self.write("report.md", "Connect to 127.0.0.1:8080\n")
+        self.check(doc, ok=True)
+        source = self.write("127.0.0.1", "one line\n")
+        self.assertEqual([e["kind"] for e in self.check(doc, source)["errors"]], ["line-bounds"])
+
     def test_unsubstantiated_quotes_fail_even_without_a_same_line_citation(self):
         source = self.write("input.md", "actual quote")
         doc = self.write("report.md", 'input.md:1\n“invented quote”')

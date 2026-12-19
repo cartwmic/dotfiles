@@ -1,4 +1,4 @@
-"""Lock 3 on shartifacts: hooks/shartifact_vouch.py (the shared rule), hooks/shartifact_vouch_gate.py (PreToolUse) and bin/shartifact-publish (the publisher).
+"""Lock 3 on shartifacts: hooks/shartifact_vouch_gate.py (PreToolUse) and bin/shartifact-publish (the publisher).
 
 Every test starts the real hook or publisher as a child process against a fake shartifacts server (real HTTP, 127.0.0.1) and a fake `vouch` command (see support.py).
 The Plane Pages ban (`plane-page-deny`), the raw-curl refusal and the kill-switch file guard live in the same hook and are tested here too.
@@ -447,81 +447,6 @@ class Publisher(Base):
         self.assertTrue(r.stdout.startswith("unvouched:"))
         self.assertEqual(out("nope").returncode, 3)
         self.assertEqual(self.run_publish("--check", "bad id!").returncode, 3)
-
-
-class StateCommand(Base):
-    """`shartifact_vouch.py state`: the public command the `unvouched-artifact` Stop rule runs instead of importing this module (design principles §7). One word on stdout, exit 0."""
-
-    def state(self, *args, **env):
-        done = subprocess.run([sys.executable, "-I", str(HOOKS / "shartifact_vouch.py"), "state", *args], capture_output=True, text=True, timeout=60, env=self.env(**env))
-        self.assertEqual(done.returncode, 0, done.stderr)
-        return done.stdout.strip()
-
-    def test_a_file_is_passed_unvouched_or_missing(self):
-        other = self.dir / "other.md"
-        other.write_text("never vouched\n")
-        self.assertEqual(self.state("--path", str(self.doc)), "passed")
-        self.assertEqual(self.state("--path", str(other)), "unvouched")
-        self.assertEqual(self.state("--path", str(self.dir / "nope.md")), "unvouched", "a hand-off that names a file that does not exist is not a vouched one")
-
-    def test_an_artifact_is_passed_draft_or_unvouched(self):
-        draft = self.server.add("[DRAFT] Plan", "x")
-        vouched = self.server.add("Phase 4 Closeout", self.marked())
-        no_marker = self.server.add("Phase 4 Closeout", "no marker")
-        file_kind = self.server.add("Phase 4 Closeout", self.marked(), kind="file")
-        self.assertEqual([self.state("--artifact", a) for a in (draft, vouched, no_marker, file_kind)], ["draft", "passed", "unvouched", "unvouched"])
-
-    def test_a_missing_vouch_binary_or_a_failed_fetch_is_unreadable_not_unvouched(self):
-        vouched = self.server.add("Phase 4 Closeout", self.marked())
-        gone = {"SHARTIFACT_VOUCH_BIN": str(self.dir / "no-such-vouch")}
-        self.assertEqual(self.state("--path", str(self.doc), **gone), "unreadable")
-        self.assertEqual(self.state("--artifact", vouched, **gone), "unreadable", "artifact_state would call this unvouched; the Stop rule needs it to fail open")
-        self.assertEqual(self.state("--artifact", "nope"), "unreadable")
-        self.assertEqual(self.state("--artifact", "bad id!"), "unreadable")
-
-    def test_the_fetch_and_the_check_share_one_budget(self):
-        vouched = self.server.add("Phase 4 Closeout", self.marked())
-        self.assertEqual(self.state("--artifact", vouched, "--budget", "5"), "passed")
-        self.assertEqual(self.state("--artifact", vouched, "--budget", "0.05"), "unreadable", "the fetch used the whole budget, so the check never ran")
-
-    def test_a_slow_vouch_is_killed_by_the_budget(self):
-        slow = self.dir / "slowvouch"
-        slow.write_text("#!/bin/sh\nsleep 30\n")
-        slow.chmod(0o755)
-        self.assertEqual(self.state("--path", str(self.doc), "--budget", "1", SHARTIFACT_VOUCH_BIN=str(slow)), "unreadable")
-
-    def test_the_command_needs_exactly_one_target(self):
-        for args in ((), ("--path", "a", "--artifact", "b")):
-            done = subprocess.run([sys.executable, "-I", str(HOOKS / "shartifact_vouch.py"), "state", *args], capture_output=True, text=True, timeout=60, env=self.env())
-            self.assertEqual(done.returncode, 2, args)
-
-
-class Rule(unittest.TestCase):
-    """The pure parts of hooks/shartifact_vouch.py."""
-
-    @classmethod
-    def setUpClass(cls):
-        sys.path.insert(0, str(HOOKS))
-        import shartifact_vouch
-        cls.sv = shartifact_vouch
-
-    def test_classification(self):
-        sv = self.sv
-        self.assertTrue(sv.requires_vouch("Weekly REPORT"))
-        self.assertTrue(sv.requires_vouch("Phase 4 closeout"))
-        self.assertFalse(sv.requires_vouch("[DRAFT] closeout"))
-        self.assertTrue(sv.requires_vouch("Reports")), self.assertFalse(sv.requires_vouch("planet"))
-        self.assertTrue(sv.requires_vouch("Phase 4 Audits")), self.assertTrue(sv.requires_vouch("Design Document"))
-        self.assertFalse(sv.requires_vouch("Dashboard"))
-
-    def test_marker_split_keeps_the_body_byte_for_byte(self):
-        self.assertEqual(self.sv.split_marker("<!-- vouched-file: /a/b.md -->\nline1\n\nline3\n"), ("/a/b.md", "line1\n\nline3\n"))
-        self.assertIsNone(self.sv.split_marker("no marker\nx"))
-        self.assertIsNone(self.sv.split_marker("<!-- vouched-file: /a/b.md -->"))
-
-    def test_view_links_in_all_three_spellings_are_found(self):
-        for url, found in (("https://s/view/abc_1", "abc_1"), ("https://s/a/xyz9", "xyz9"), ("https://s/preview/Q-1", "Q-1")):
-            self.assertEqual(self.sv.LINK.search(url).group(1), found)
 
 
 if __name__ == "__main__":

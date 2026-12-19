@@ -2,7 +2,7 @@
 # check-vouch-pass-string.sh [--root DIR]: fail when code outside vouch names vouch's pass text, "passed at level".
 #
 # Sign-off is `vouch verify --json` and its `sign_off` field, read through workflow_clients/vouch-sign-off.ts (the TypeScript workflows) or
-# hooks/shartifact_vouch.py (the Python hook and the publisher). Comparing the text is the bug that let a waiver go unseen: a constant holding the
+# hooks/shartifact_vouch_gate.py (the Python hook and the publisher). Comparing the text is the bug that let a waiver go unseen: a constant holding the
 # words and a compare on another line, or an .includes test, all name the same text, so the text itself is what is searched for.
 # Scanned: code files (*.ts, *.py, *.mjs) under dot_t3/workflows, dot_local/share/agent-harness/hooks and workflow_clients, and every file under dot_local/bin.
 # Allowed: vouch itself (dot_local/bin/executable_vouch and dot_local/share/vouch/), which prints the text.
@@ -15,7 +15,7 @@ if [ "${1:-}" = "--root" ]; then
 fi
 cd "$root"
 
-replacement="read sign_off from vouch verify --json: vouchSignOff in workflow_clients/vouch-sign-off.ts (TypeScript) or shartifact_vouch.check_file (Python)"
+replacement="read sign_off from vouch verify --json: vouchSignOff in workflow_clients/vouch-sign-off.ts (TypeScript) or shartifact_vouch_gate.check_content (Python)"
 status=0
 
 scan() {

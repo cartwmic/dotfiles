@@ -25,7 +25,7 @@ MODIFY = ROOT / "dot_claude/modify_settings.json.tmpl"
 IGNORE = ROOT / ".chezmoiignore"
 HOOKS = ".local/share/agent-harness/hooks/"
 PERSONAL_ONLY = (".local/bin/comment-sync", HOOKS + "comment_sync_gate.py", HOOKS + "comment_sync_inject.py",
-                 ".local/bin/shartifact-publish", HOOKS + "shartifact_vouch.py", HOOKS + "shartifact_vouch_gate.py")
+                 ".local/bin/shartifact-publish", HOOKS + "shartifact_vouch_gate.py")
 WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "op://test/gateway",
              "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
 USER_PRE = {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo user pre"}]}
