@@ -514,6 +514,21 @@ const [jobs] = api[Object.keys(api).find((route) => route.includes('/jobs?'))];
 const current = new Set(jobs.jobs.filter((j) => j.run_attempt === 2).map((j) => j.id));
 page.check_runs = page.check_runs.filter((c) => current.has(c.id));
 page.total_count = page.check_runs.length;
+// Replay the same job URLs as a first attempt. GitHub includes advisory
+// jobs in the workflow conclusion, even though the merge gate excludes them.
+const run = api['repos/cartwmic/dotfiles/actions/runs/50308598881'];
+const timer = page.check_runs.find((c) => c.name === 'fast-time-budget');
+run.run_attempt = 1;
+run.conclusion = timer.conclusion = 'failure';
+same(await verify(), 'held:hold', 'advisory failure alone cannot block a first attempt');
+run.status = timer.status = 'in_progress';
+run.conclusion = timer.conclusion = null;
+same(await verify(), 'held:hold', 'pending advisory alone cannot block a first attempt');
+run.run_attempt = 2;
+same(await verify(), 'blocked: workflow-run-not-clean:50308598881', 'an incomplete retry still blocks');
+run.status = timer.status = 'completed';
+run.conclusion = 'success';
+timer.conclusion = 'skipped';
 for (const c of page.check_runs) delete c.id;
 same(await verify(), 'blocked: check-run-missing-id', 'a green summary without check IDs blocks');
 same(asks.length, 0, 'no owner gate on missing evidence');

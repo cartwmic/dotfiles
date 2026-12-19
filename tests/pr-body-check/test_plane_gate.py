@@ -428,6 +428,23 @@ class CoordinatorAbsent(Gate):
         self.assertIn("check-run-missing-id", result.stderr)
         self.assertEqual(self.rows(log), [row])
 
+    def test_first_attempt_advisory_checks_cannot_block_or_mask_required_failures(self):
+        path = "repos/cartwmic/dotfiles/actions/runs/1"
+        run = {"id": 1, "repository": {"full_name": "cartwmic/dotfiles"}, "head_sha": "abc", "run_attempt": 1}
+        for name, status, conclusion, expected in (
+            ("fast-time-budget", "completed", "failure", 0),
+            ("reached-lines", "in_progress", None, 0),
+            ("guard", "completed", "failure", 1),
+        ):
+            with self.subTest(name=name):
+                run.update(status=status, conclusion=conclusion)
+                check = dict(name=name, status=status, conclusion=conclusion,
+                             detailsUrl="https://github.com/cartwmic/dotfiles/actions/runs/1/job/4")
+                self.set_pr(dict(pr(body="Plane: AGENT-12\n"), api={path: run}), green() + [check])
+                result = self.run_shim("cartwmic/dotfiles", "12")
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertIn("api " + path, self.lines("gh"))
+
     def test_missing_shared_verifier_refuses_a_green_summary(self):
         (self.hooks.parent / "workflow_clients").unlink()
         result = self.merge()

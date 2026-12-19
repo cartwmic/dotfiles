@@ -262,12 +262,15 @@ function checkPages(pages: unknown, head: string, repo: string): { checks: Row[]
   return checks.length === total ? { checks, runIds } : { detail: "check-runs-count-mismatch" };
 }
 
-function verifiedRun(run: unknown, repo: string, head: string): run is Row & { id: number; run_attempt: number } {
+function matchesRunIdentity(run: unknown, repo: string, head: string): run is Row & { id: number; run_attempt: number } {
   return isRecord(run) && typeof run.id === "number" && Number.isSafeInteger(run.id) && run.id > 0 &&
     typeof run.run_attempt === "number" && Number.isSafeInteger(run.run_attempt) && run.run_attempt > 0 &&
     isRecord(run.repository) && typeof run.repository.full_name === "string" &&
-    run.repository.full_name.toLowerCase() === repo.toLowerCase() && run.head_sha === head &&
-    upper(run.status) === "COMPLETED" && upper(run.conclusion) === "SUCCESS";
+    run.repository.full_name.toLowerCase() === repo.toLowerCase() && run.head_sha === head;
+}
+
+function completedSuccessfully(run: Row): boolean {
+  return upper(run.status) === "COMPLETED" && upper(run.conclusion) === "SUCCESS";
 }
 
 // CheckRuns have no attempt number. Join every one to the Actions jobs?filter=all
@@ -283,7 +286,7 @@ function selectAttempts(rollup: unknown[], checks: Row[], head: string, repo: st
   for (const history of histories) {
     if (!isRecord(history) || !Array.isArray(history.jobs)) return fail("invalid-retry-evidence");
     const { run, jobs } = history;
-    if (!verifiedRun(run, repo, head) || run.run_attempt < 2 || seenRuns.has(run.id)) return fail("retry-run-not-verified");
+    if (!matchesRunIdentity(run, repo, head) || run.run_attempt < 2 || !completedSuccessfully(run) || seenRuns.has(run.id)) return fail("retry-run-not-verified");
     const { id, run_attempt: latest } = run;
     seenRuns.add(id);
     const problem = jobsPageProblem(history);
@@ -474,8 +477,11 @@ export function readHeadChecks(run: CheckRunner, repo: string, head: string, rol
     for (const id of rows.runIds) {
       const path = `repos/${repo}/actions/runs/${id}`;
       const meta = await ghJson(run, ["api", path]);
-      if (!meta.ok || !verifiedRun(meta.data, repo, head) || meta.data.id !== id) return fail("workflow-run-not-clean:" + id);
+      if (!meta.ok || !matchesRunIdentity(meta.data, repo, head) || meta.data.id !== id) return fail("workflow-run-not-clean:" + id);
+      // On the first attempt the individual checks decide. GitHub includes
+      // advisory jobs in the aggregate, even while only those jobs are pending.
       if (meta.data.run_attempt === 1) continue;
+      if (!completedSuccessfully(meta.data)) return fail("workflow-run-not-clean:" + id);
       const all = await ghJson(run, ["api", "--paginate", "--slurp", path + "/jobs?filter=all&per_page=100"]);
       if (!all.ok || !Array.isArray(all.data) || !all.data.every(isRecord)) return fail("retry-jobs-unreadable");
       const jobs = all.data.flatMap((p) => p.jobs);
@@ -818,7 +824,7 @@ export function standingChecksAreClean(
   const run = fullRunEvidence.run;
   if (run.id !== ciRunNum) return fail("full-ci-run-id-mismatch");
   if (run.head_sha !== head) return fail("full-ci-run-head-mismatch");
-  if (upper(run.status) !== "COMPLETED" || upper(run.conclusion) !== "SUCCESS") {
+  if (!completedSuccessfully(run)) {
     return fail("full-ci-run-not-success");
   }
   const runAttempt = run.run_attempt;
