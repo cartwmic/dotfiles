@@ -63,6 +63,12 @@ class TestCiSuiteRun(unittest.TestCase):
         cls.addClassCleanup(cls.tmp.cleanup)
         root = Path(cls.tmp.name) / "repo"
         (root / "scripts").mkdir(parents=True)
+        preflight = Path("dot_local/share/agent-harness/workflow_clients/tier0-preflight.py")
+        (root / preflight.parent).mkdir(parents=True)
+        shutil.copy(REPO / preflight, root / preflight)
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                        "commit", "-qm", "initial", "--allow-empty"], cwd=root, check=True)
         shutil.copy(REPO / "scripts/ci-suite", root / "scripts/ci-suite")
         shutil.copytree(REPO / "scripts/ci-offline", root / "scripts/ci-offline")
         # A stand-in for ci-par.py: prints the setup it was given and the arguments, one per line.
@@ -79,12 +85,15 @@ class TestCiSuiteRun(unittest.TestCase):
     def run_suite(self, *args):
         env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}")
         env.pop("XDG_RUNTIME_DIR", None)
+        env["TIER0_PREFLIGHT_LOG"] = str(Path(self.tmp.name) / "preflight.jsonl")
         return subprocess.run([str(self.root / "scripts/ci-suite"), *args], cwd=self.root, env=env, capture_output=True, text=True)
 
     def test_setup_and_arguments_arrive(self):
         import json
         got = self.run_suite("session-recap:test_*.py", "tests/agent-events")
         self.assertEqual(got.returncode, 0, got.stderr)
+        # Native suite receipts merge stderr and reserve column one for ci-par.
+        self.assertFalse([line for line in got.stderr.splitlines() if line and not line[0].isspace()], got.stderr)
         seen = json.loads(got.stdout)
         self.assertEqual(seen["argv"], ["session-recap:test_*.py", "tests/agent-events"])
         self.assertTrue(os.path.isdir(seen["xdg"]))

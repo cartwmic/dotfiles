@@ -1365,7 +1365,13 @@ def run_change_shard(n):
         _, order = shard_assign(jobs)   # assigned on the full listing, before the live notice is taken out
         if jobs[SHARD_CRASH_JOB][1] != [CRASH_ID] or order[2][0] != SHARD_CRASH_JOB:
             raise ShardFail("the crash case is not a job of its own, first on shard 2")
-        names = order[n]
+        # This journey took 47.206 s on four CPUs against a 6.639 s fallback.
+        # Promote it after assignment, preserving the crash lead and all other order.
+        names = order[n].copy()
+        journey = f"{SHARD_DIR}:test_standing_approval_journey.py"
+        if journey in names:
+            names.remove(journey)
+            names.insert(1 if n == 2 else 0, journey)
         assigned = sorted(t for name in names for t in jobs[name][1])
         ids_by_name = {}   # this leg's jobs without the live notice; a job the notice empties is not launched
         for name in names:

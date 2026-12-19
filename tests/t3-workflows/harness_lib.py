@@ -102,6 +102,11 @@ const scratchHome = fs.mkdtempSync(path.join(tmpRoot, 'home-'));
 fs.mkdirSync(path.join(scratchHome, '.claude', 'plans'), { recursive: true });
 fs.mkdirSync(path.join(scratchHome, '.local', 'share', 'agent-harness'), { recursive: true });
 fs.copyFileSync(path.resolve(wfDir, '../../dot_local/share/agent-harness/agents.json'), path.join(scratchHome, '.local', 'share', 'agent-harness', 'agents.json'));
+const clients = path.join(scratchHome, '.local/share/agent-harness/workflow_clients');
+fs.mkdirSync(clients, { recursive: true });
+fs.copyFileSync(path.resolve(wfDir, '../../dot_local/share/agent-harness/workflow_clients/tier0-preflight.py'), path.join(clients, 'tier0-preflight.py'));
+delete process.env.TIER0_PREFLIGHT_SKIP;
+delete process.env.TIER0_PREFLIGHT_LOG;
 process.env.HOME = scratchHome;
 delete process.env.WATCHDOG_AGENTS_REGISTER;
 // E2: merge-gate's obligations step reads the mode file under HOME and runs record.ts and `obl`. Defaults: a report-mode file, a record shim that exits 0

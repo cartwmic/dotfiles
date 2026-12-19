@@ -65,6 +65,17 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
+      - name: Tier 0 preflight
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          checker=dot_local/share/agent-harness/workflow_clients/tier0-preflight.py
+          # Use the target branch's checker once it exists there. The first release bootstraps from this checkout.
+          if git rev-parse --quiet --verify "$BASE_SHA:$checker" >/dev/null; then
+            git show "$BASE_SHA:$checker" > "$RUNNER_TEMP/tier0-preflight.py"
+            checker="$RUNNER_TEMP/tier0-preflight.py"
+          fi
+          python3 -IB "$checker" --base "$BASE_SHA"
       - uses: actions/setup-node@v7
         with:
           node-version: "24" # the T3 workflow tests run the TypeScript workflows (node 22.6+ strips the types)
@@ -485,6 +496,7 @@ jobs:
         # their many creates and deletes cost CPU. Off switch: use plain `scripts/ci-linux.sh` here (and drop scratch_tmpfs there).
         # The shard names reach only the two ci-par calls in scripts/ci-linux.sh (never another process it starts). Each leg has its own evidence files.
         env:
+          TIER0_PUSH_BASE: ${{ github.event.before }}
           CI_WORKFLOW_SHARD: ${{ matrix.shard }}/2
           CI_WORKFLOW_SHARD_FILE: ${{ runner.temp }}/workflow-shard-${{ matrix.shard }}.json
           CI_POOL_SHARD: ${{ matrix.shard }}/3

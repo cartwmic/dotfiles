@@ -296,6 +296,13 @@ DOTFILES_TEST_SOURCE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-source.XXXXXX")
 ci_owned_source_dir=$DOTFILES_TEST_SOURCE_DIR
 export DOTFILES_TEST_SOURCE_DIR
 
+ci_linux_start_leg3_tools "$ci_pool_shard" "$ci_shard"
+
+# Run the shared ratchet and policy checks once, before the first suite.
+if [ "$is_secondary_pool" -eq 0 ]; then
+  python3 -IB dot_local/share/agent-harness/workflow_clients/tier0-preflight.py --base "${TIER0_PUSH_BASE:-}"
+fi
+
 # Run the workflow shard alone before preparing the remaining Linux suites.
 # Both legs continue to the pool; an invalid shard exits immediately.
 # Invoke ci-par directly so suite readers find the pool call below.
@@ -317,8 +324,6 @@ if [ "$is_secondary_pool" -eq 0 ]; then
     fi
   fi
 fi
-
-ci_linux_start_leg3_tools "$ci_pool_shard" "$ci_shard"
 
 # The Pi extension tests that load the Pi SDK from the global node_modules. The two packages go into a throwaway prefix at one version, and NODE_PATH and
 # npm_config_prefix point at it (the tests find the SDK by `require` and by `npm root -g`). 1.6.0 is the version tests/pi-patches/btw_pi_160.test.mjs installs.
@@ -493,14 +498,6 @@ else
 fi
 
 status=0
-if [ "${is_secondary_pool:-0}" -eq 0 ]; then
-  # The timing-waits ratchet: a test file may not gain a wait that depends on the clock, and when it loses one its entry in scripts/lint-timing-waits.baseline is lowered.
-  # It runs beside the pool (about a second) and ci_wait below reports its failure like a suite's.
-  lint_log=$logs/lint-timing-waits.log
-  lint_started=$(date +%s)
-  python3 scripts/lint-timing-waits --baseline scripts/lint-timing-waits.baseline >"$lint_log" 2>&1 &
-  lint_pid=$!
-fi
 # ci-par starts the suites in list order: the slow ones go first, so a long one near the end cannot lengthen the job.
 # tests/pi-mcp-lazy and tests/kgate are in this pool and go first: their tests mostly wait (about 1 to 3 busy CPUs between them), so they overlap the CPU-bound
 # suites and the run does not end with a tail of a few of them alone. pi-mcp-lazy's lifecycle tests move the stand-in's idle clock themselves and
@@ -678,8 +675,6 @@ ci_wait tests/kgate "$kgate_pid" "$started"
 ci_wait node-and-bun-tests "$node_pid" "$node_started"
 cat "$node_log"
 rm -f "$node_log"
-ci_wait lint-timing-waits "$lint_pid" "$lint_started"
-cat "$lint_log"
 # The pass-text check: no code outside vouch compares the pass text (the sign-off answer is verify --json's sign_off). Under ci_wait, so a failure prints the FAIL line the gate reads.
 vps_started=$(date +%s)
 sh scripts/check-vouch-pass-string.sh &
