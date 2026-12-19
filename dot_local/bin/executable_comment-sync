@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""comment-sync: the write-time gate that stops an agent overwriting or launching on top of comments it has not read.
+"""comment-sync: check and acknowledge unread comments on a pull request or artifact.
 
 usage: comment-sync check --pr OWNER/REPO#N | --shartifact ID
        comment-sync ack   --pr OWNER/REPO#N | --shartifact ID [--ids ID,ID,...]
@@ -21,7 +21,7 @@ replaces it; ids only, never text). `check` and `ack` register their target too.
 `check-all` checks, for the working folder's toplevel, up to 5 registered targets plus the pull request of the checked-out branch (found with `gh pr view`; a branch with no pull request
 is not asked again for 5 minutes), fetching in parallel within one time budget (--timeout, default 8 seconds). It prints what `check` prints for each target, and for each target it
 could not read or that ran out of time a line `comment-sync could not check <target>: <reason>`. It never stays silent on a failure. No registered target and no branch pull request: no output, no network call.
-Exit 1 when any target has unread comments, else 3 when any could not be checked, else 0. The turn-start hook hooks/comment_sync_inject.py runs it; the write-time hook hooks/comment_sync_gate.py runs `check`.
+Exit 1 when any target has unread comments, else 3 when any could not be checked, else 0. Land calls `check` before review and again at merge.
 
 A failed read never passes the gate: if the comments cannot be fetched or understood, `check` exits 3 and saves nothing; an unreadable or unwritable state file makes `check` and `ack` exit 3.
 `check` exits 4 when the read failed for a transient reason (a network error or timeout, a 5xx or 429 from gh or shartifacts): the service is down, not the input. It is still a failure, and no caller may pass on it. Anything else stays 3.
@@ -32,7 +32,7 @@ Environment (the tests use these): COMMENT_SYNC_GH_BIN (the gh binary), COMMENT_
 added as <url>/<id>/comments, default https://shartifacts.internal.cartwmic.com/api/artifacts), COMMENT_SYNC_WATCHES_PATH, COMMENT_SYNC_LOG (another log file).
 Log: one JSON line per run in ${XDG_STATE_HOME:-~/.local/state}/agent-harness/comment-sync.jsonl: time, command, target, outcome (`clean`, `unread`,
 `acked`, `watched`, `failed`, `dropped-stale`), the counts of comments seen (or acked) and unread, the ids of the unread comments (`unread_ids`, `<target>:<id>`, on `check` and `check-all`) or the acked ones (`acked_ids`, on `ack`), duration in milliseconds and, on a failure, the reason.
-Never a comment's text, author or an excerpt (those go to stdout only) and never a token. The ids are what lets docs/gate-coverage.md's missed-comment query tell a comment that reached the agent from one that did not. A failure to write the log never changes the outcome.
+Never a comment's text, author or an excerpt (those go to stdout only) and never a token. The ids are what lets a replay tell a comment that reached the agent from one that did not. A failure to write the log never changes the outcome.
 Exit 0 clean (check) or recorded (ack, watch), 1 unread comments, 2 bad arguments or nothing to ack, 3 the comments could not be read, 4 the service could not be reached (a transient outage, `check` only).
 """
 import argparse

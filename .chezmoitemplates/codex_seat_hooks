@@ -1,11 +1,10 @@
 {{- /* AGENT-41 run 4, Slices 2 and 4: the hooks.json of one dedicated Codex seat home. Input: a dict with seat (the literal role, lead or builder) and ctx (the root data). The seat is literal in the home, so the seat guard and seat stop bind to the role the home was built for, not to the environment alone.
-Existing personal hook commands, each once, from the same frozen command templates modify_hooks.json.tmpl uses, with the same matchers and timeouts: the shared guard (PreToolUse on Bash), the comment-sync gate (PreToolUse), the comment-sync inject (UserPromptSubmit) and agent-check stop (Stop). Also installed: the artifact gate through codex-hook-adapter (PreToolUse on shell, patch, write and the artifact and Plane tools). Its wrapper writes the native deny itself when its program cannot run.
+Existing personal hook commands, each once, from the same frozen command templates modify_hooks.json.tmpl uses, with the same matchers and timeouts: the shared guard (PreToolUse on Bash), the artifact gate (PreToolUse) and agent-check stop (Stop). Also installed: the artifact gate through codex-hook-adapter (PreToolUse on shell, patch, write and the artifact and Plane tools). Its wrapper writes the native deny itself when its program cannot run.
 Seat guard (PreToolUse, no matcher, appended last so the earlier keys stay put): seat_guard.py --harness codex --seat <seat>, fail closed through its wrapper. Seat stop (Stop, builder only, after agent-check stop): seat_stop.py --harness codex. The lead has no seat stop. Output is JSON. */ -}}
 {{- $seat := .seat -}}
 {{- $ctx := .ctx -}}
 {{- $guard := includeTemplate "codex_guard_command" $ctx -}}
-{{- $gate := includeTemplate "codex_comment_sync_command" $ctx -}}
-{{- $inject := includeTemplate "codex_comment_sync_inject_command" $ctx -}}
+{{- $gate := includeTemplate "codex_vouch_command" $ctx -}}
 {{- $stop := includeTemplate "codex_agent_check_stop_command" $ctx -}}
 {{- $adapter := includeTemplate "codex_adapter_gate_command" $ctx -}}
 {{- $seatGuard := includeTemplate "codex_seat_guard_command" (dict "seat" $seat) -}}
@@ -21,6 +20,5 @@ Seat guard (PreToolUse, no matcher, appended last so the earlier keys stay put):
 {{- end -}}
 {{- $doc := dict "hooks" (dict
       "PreToolUse" $pre
-      "UserPromptSubmit" (list (dict "hooks" (list (dict "type" "command" "command" $inject "timeout" 45))))
       "Stop" $stops) -}}
 {{- $doc | toPrettyJson -}}

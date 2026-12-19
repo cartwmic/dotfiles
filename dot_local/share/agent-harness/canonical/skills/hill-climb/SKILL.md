@@ -328,6 +328,8 @@ start if a guard already fails, and saves the check as a kit for next time.
 
 ## 4. Climb
 
+Run independent experiments in parallel, each in its own worktree. Do not wait for one experiment to merge before starting another.
+
 Each step is one idea, one change, one `try`:
 
 1. Read `status`, and `.hill-climb/judge-notes.md` if judges are in use.

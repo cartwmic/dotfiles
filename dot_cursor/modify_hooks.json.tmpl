@@ -9,7 +9,7 @@
 # covers every tool it decides: Shell (launch, automation, debug port, cookies), Read (cookies), Write and Edit (tamper), and MCP
 # tools, which Cursor names MCP:<tool> for a direct call and CallDynamicTool (server in tool_input.namespace) for a deferred one.
 {{- /* Personal only, decided here in the template so the work and termux renders carry no trace of it: the agent-check relay (afterAgentResponse + stop, running ~/.local/share/agent-harness/hooks/cursor_agent_check.py; agent_check/CONTRACT.md). It is stripped by its script name and added once, like the guard. */}}
-{{- /* Personal only, same reason: the comment-sync and shartifacts vouch adapter (~/.local/share/agent-harness/hooks/comment_sync_adapter.py): a preToolUse entry (Shell, Write, Edit, MCP:create_artifact|update_artifact|page, CallDynamicTool) with --harness cursor and a beforeSubmitPrompt entry with --event inject. Stripped by its script name, added once. */}}
+{{- /* Personal only, same reason: the shartifacts vouch adapter (~/.local/share/agent-harness/hooks/vouch_adapter.py): a preToolUse entry (Shell, Write, Edit, MCP:create_artifact|update_artifact|page, CallDynamicTool) with --harness cursor. Stripped by its script name, added once. */}}
 {{- /* Personal only, same reason: the Cursor seat binding (~/.cursor/hooks/cursor_seat.py, from dot_cursor/hooks/executable_cursor_seat.py): a beforeSubmitPrompt entry (bind: the conversation's first prompt binds it to its Seat line, once) and a preToolUse entry (guard, every tool: denies an unbound, broken or faulty call, and passes a seat's call to seat_guard.py). Off unless the personal chezmoi data key cursorSeatHooks is true (absent means off; any non-boolean fails the render). Stripped by its script name on every personal render, and added only when on. */}}
 set -eu
 
@@ -73,12 +73,11 @@ exec jq -s --arg mode "$T3_MODE" --argjson printed "$T3_JSON" --arg repo "$T3_RE
   def strip_ours: strip(ours);
 {{- if eq .profile "personal" }}
   def relay: ((.command? // "") | contains("cursor_agent_check.py"));
-  def comment_sync: ((.command? // "") | contains("comment_sync_adapter.py"));
-  def add_comment_sync:
+  def vouch: ((.command? // "") | (contains("vouch_adapter.py") or contains("hooks/comment_sync_adapter.py")));
+  def add_vouch:
     .version = (.version // 1)
     | .hooks = (.hooks // {})
-    | .hooks.preToolUse = ((.hooks.preToolUse // []) + [{command: "python3 -I \"$HOME/.local/share/agent-harness/hooks/comment_sync_adapter.py\" --harness cursor", matcher: "^(Shell|Write|Edit|MCP:(create_artifact|update_artifact|page)|CallDynamicTool)$", timeout: 90}])
-    | .hooks.beforeSubmitPrompt = ((.hooks.beforeSubmitPrompt // []) + [{command: "python3 -I \"$HOME/.local/share/agent-harness/hooks/comment_sync_adapter.py\" --harness cursor --event inject", timeout: 45}]);
+    | .hooks.preToolUse = ((.hooks.preToolUse // []) + [{command: "python3 -I \"$HOME/.local/share/agent-harness/hooks/vouch_adapter.py\" --harness cursor", matcher: "^(Shell|Write|Edit|MCP:(create_artifact|update_artifact|page)|CallDynamicTool)$", timeout: 90}]);
   def add_relay:
     .version = (.version // 1)
     | .hooks = (.hooks // {})
@@ -119,13 +118,13 @@ exec jq -s --arg mode "$T3_MODE" --argjson printed "$T3_JSON" --arg repo "$T3_RE
     error("~/.cursor/hooks.json must be a JSON object")
   end
 {{- if eq .profile "personal" }}
-  | strip(relay) | strip(comment_sync) | strip(cursor_seat)
+  | strip(relay) | strip(vouch) | strip(cursor_seat)
 {{- end }}
   | if $mode == "keep" then .
     else (strip_ours | if $mode == "set" then add_ours else .version = (.version // 1) end)
     end
   | strip(guard) | strip(browse_guard) | add_guard | add_browse_guard
 {{- if eq .profile "personal" }}
-  | add_relay | add_comment_sync | (if $seathooks then add_seat else . end)
+  | add_relay | add_vouch | (if $seathooks then add_seat else . end)
 {{- end }}
 '

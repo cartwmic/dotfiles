@@ -1368,6 +1368,16 @@ def _refused(found):
     return message
 
 
+def raw_merge_rule(walk, ctx):
+    """Personal opt-in only. The existing merge checks remain in force by default."""
+    if ctx.profile == "personal" and (ctx.env or {}).get("LAND_RAW_MERGE") == "1":
+        for cmd in walk.cmds:
+            _, found = _gh_surface(cmd)
+            if found and gs.MERGE in found.effects:
+                return _merge_refusal("Use land <pr> or land --override <card-id>.", "raw merge outside land")
+    return None
+
+
 def merge_rule(walk, ctx):
     """A merge by any route and a gh command the table cannot read, from gh_surface's verdict. `gh pr merge` passes only behind both gates (the MERGE_GATE verdict, checked below).
     A REST or graphql merge (REFUSE with MERGE) and every command the table does not list (an unknown flag or verb, a flag before the subcommand, a query from a file) are
@@ -2578,7 +2588,7 @@ def apply_rule(walk, ctx):
     return None
 
 
-RULES = (poll_rule, heredoc_rule, kube_rule, rollout_rule, merge_rule, pr_body_rule, issue_body_rule, status_write_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, token_refresh_rule, live_git_rule, shartifacts_link_rule, credential_rule, home_search_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ else }}shartifact_switch_rule, {{ end }}apply_rule, door_rule)
+RULES = (poll_rule, heredoc_rule, kube_rule, rollout_rule, raw_merge_rule, merge_rule, pr_body_rule, issue_body_rule, status_write_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, token_refresh_rule, live_git_rule, shartifacts_link_rule, credential_rule, home_search_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ else }}shartifact_switch_rule, {{ end }}apply_rule, door_rule)
 
 
 def refusal(text, ctx):

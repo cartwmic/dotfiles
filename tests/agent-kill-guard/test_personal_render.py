@@ -102,8 +102,8 @@ class PersonalRender(unittest.TestCase):
             (stub / "src" / "claims" / "cli.ts").write_text("")
             live = os.path.join(home, "git", "coordinator")
 
-            def ctx(cwd="/work", **kw):
-                return bash_rules.Context(tool="Bash", profile="personal", env={"HOME": home}, cwd=cwd, read_file=lambda path: None,
+            def ctx(cwd="/work", raw=False, **kw):
+                return bash_rules.Context(tool="Bash", profile="personal", env={"HOME": home, "LAND_RAW_MERGE": "1" if raw else "0"}, cwd=cwd, read_file=lambda path: None,
                                           origin_of=lambda directory: None, platform="linux", **kw)
 
             cases = [
@@ -112,6 +112,7 @@ class PersonalRender(unittest.TestCase):
                 ("kube", "kubectl --context example-context get pods", {}),
                 ("rollout", "kubectl rollout restart deployment/agent-host -n agent-host", {}),
                 ("merge", "gh pr merge 5 --squash", {}),
+                ("raw_merge", "gh pr merge 5 --squash", {"raw": True}),
                 ("merge", "ci-main-status --merge-gate cartwmic/dotfiles && pr-body-check cartwmic/dotfiles 5 && gh pr merge 6 --match-head-commit abc1234", {}),
                 ("merge", "ci-main-status --merge-gate cartwmic/dotfiles --pr 4 && pr-body-check cartwmic/dotfiles 6 && gh pr merge 6 --match-head-commit abc1234", {}),
                 ("merge", "gh pr merge 5 -R cartwmic/cartwmic-homelab-v2", {}),
@@ -153,7 +154,7 @@ class PersonalRender(unittest.TestCase):
                     self.assertIsNone(bash_rules.refusal(text, ctx(**kw)))
 
             active = [rule for rule in bash_rules.RULES if rule not in (bash_rules.shartifacts_link_rule, bash_rules.door_rule)]
-            self.assertEqual(len(active), 18)
+            self.assertEqual(len(active), 19)
             self.assertEqual(refused_by, {rule.__name__.replace("_rule", "") for rule in active})
             self.assertNotIn("ledger", (bash_rules.__doc__ or "").lower())
 

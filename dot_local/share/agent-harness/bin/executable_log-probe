@@ -12,7 +12,7 @@ as a success.
 
   --changed        personal profile: probe one changed action. Require at least one new, complete line in
                    $XDG_STATE_HOME/coordinator/actions.jsonl or a watched actions.jsonl. Every new line there
-                   must meet ACTIONLOG-CONTRACT.md. Use --expect to identify a particular action or outcome.
+                   must meet change/CONTRACT.md. Use --expect to identify a particular action or outcome.
   --expect REGEX   at least one appended JSON line must match REGEX (Python re.search on the raw line): use it to
                    probe one path, for example the line a refusal writes: --expect '"outcome": *"refused"'
   --seed DIR       copy the contents of DIR into the scratch HOME first (a kit, a config file, a fake node): the

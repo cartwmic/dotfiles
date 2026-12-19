@@ -318,16 +318,17 @@ jq -c 'select(.ts >= "2026-12-08T00:00:00Z")' ~/.local/state/agent-harness/agent
 Tests: `tests/agent-kill-guard` (classifier, `test_kill_mine.py` (fake sessions A and B, the caller, harness processes, and a replay of real refused commands),  `test_bash_rules.py`, `run_fixture.py` with recorded tool calls in `fixtures/`, Claude settings on both profiles, the Codex hook block and its trust step against a real `codex app-server`, Codex rules with Codex's own `execpolicy check`, deploy per profile) and
 `node --test dot_pi/private_agent/extensions/refuse-pattern-kill/index.test.ts`. Proof in a real session of each harness: the PR description.
 
-## Comment-sync hooks (personal profile)
+## Landing PRs on personal hosts
 
-Two hooks put `comment-sync` (`.local/bin/comment-sync`) on the agent's path. Both are registered in `~/.claude/settings.json` by `dot_claude/modify_settings.json.tmpl` on the personal profile only; the work profile removes them.
+Start with `change intent intent.json`, fill the record and run
+`change intent intent.json --ask`. After approval use `change brief intent.json`.
+See the [change contract](change/CONTRACT.md) for the PR fields, `land --batch`,
+exceptions, receipts and rollback.
 
-Shartifacts is the only place an agent publishes a readable artifact; Plane is Work Items & Boards only (Plane Pages are retired, and the `plane-page-deny` rule refuses a Pages write). A sign-off document reaches shartifacts only through `shartifact-publish --sign-off` or a vouched `create_artifact` (Lock 3, `hooks/shartifact_vouch_gate.py`). The same two hooks, and Lock 3, run on Codex, Cursor, Antigravity and Pi through `hooks/comment_sync_adapter.py`; `docs/gate-coverage.md` has the matrix of what each harness covers and the tracked gaps.
-
-- `hooks/comment_sync_gate.py`, a PreToolUse hook on `Bash` and `mcp__shartifacts__update_artifact`: refuses `gh pr merge|comment|review|edit N`, `merge-pr.sh N`, `pr-open --edit N` and a shartifacts page update while the target has comments the agent has not read. It reads the command with `bash_rules.Walk` and `gh_command`. Exit 2 and the reason on stderr; each decision is a `guard.jsonl` line (`rule: comment-sync`). A command whose target cannot be named, a missing `comment-sync` and a crash on a command that looks guarded all refuse.
-- `hooks/comment_sync_inject.py`, a UserPromptSubmit hook: runs `comment-sync check-all` for the working folder and gives unread owner comments to the agent as `additionalContext`. A failure is said in the same place, never swallowed.
-
-Procedure: when the gate refuses, read what it lists, answer it, run the `comment-sync ack` it names, then run the command again. See `docs/gate-coverage.md` ("The comment-sync hooks") for scope, what is not covered, the measures and the way back. Tests: `tests/comment-sync/`.
+`land` checks for unread comments at load and immediately before merge.
+Run `comment-sync check --pr OWNER/REPO#N`, read and answer the comments,
+then run `comment-sync ack --pr OWNER/REPO#N` and retry. Other tools no longer
+inject comments or check them at write time. Artifact review stays on.
 
 ## Seat policy as data (AGENT-34)
 

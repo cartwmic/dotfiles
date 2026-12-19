@@ -168,6 +168,21 @@ class Preflight(unittest.TestCase):
         (self.repo / CONFIG).write_text(json.dumps({"timing": ["scripts/lint-timing-waits"], "extra": ["outside"]}))
         self.check("--base", base, caught=["config"])
 
+    def test_change_core_only_imports_inward(self):
+        core = self.repo / "dot_local/share/agent-harness/change"
+        core.mkdir(parents=True)
+        review = core / "review.ts"
+        review.write_text('import type { Intent } from "./intent.ts";\n')
+        self.check()
+        for text in ['import "node:fs"', 'import {\n appendAction\n} from "./actionlog.ts"',
+                     'export * from "../seats/load-bars.ts"', 'const late = import(target)']:
+            with self.subTest(text=text):
+                review.write_text(text + "\n")
+                self.assertIn("review.ts", self.check(caught=["boundaries"]))
+        review.unlink()
+        (core / "actionlog.py").write_text("from ..other import client\n")
+        self.assertIn("..other", self.check(caught=["boundaries"]))
+
     def test_malformed_config_is_a_recorded_failure(self):
         (self.repo / CONFIG.parent).mkdir()
         (self.repo / CONFIG).write_text("{")

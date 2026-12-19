@@ -1,0 +1,109 @@
+#!/usr/bin/env node
+// Both deployed commands use the same record and action log.
+const fs = require("node:fs");
+const path = require("node:path");
+const { execFileSync } = require("node:child_process");
+const { randomUUID } = require("node:crypto");
+const root = path.resolve(__dirname, "../share/agent-harness");
+const { appendAction, validateAction } = require(root + "/change/actionlog.ts");
+const { authorize, hashIntent, question, verifyIntent } = require(root + "/change/intent.ts");
+const { overrideTarget } = require(root + "/change/override.ts");
+const state = path.join(process.env.XDG_STATE_HOME || path.join(require("node:os").homedir(), ".local/state"), "coordinator");
+const [command, arg, ...rest] = process.argv.slice(2);
+const started = Date.now();
+const change_id = randomUUID();
+function run(bin, ...args) {
+  try { return execFileSync(bin, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim(); }
+  catch { throw Error(bin + " " + args[0] + " failed. Check the repository, login and T3 service."); }
+}
+function evidence(...args) {
+  return JSON.parse(run("python3", "-IB", root + "/workflow_clients/land-evidence.py", ...args));
+}
+function workflow(name, key, payload) {
+  const result = JSON.parse(run("t3", "workflow", "start", name, "--key", key, "--input", JSON.stringify(payload), "--json"));
+  const id = result.runId ?? result.id ?? result.run?.runId;
+  if (!id) throw Error("T3 did not return a run ID");
+  return id;
+}
+function write(file, record) {
+  fs.writeFileSync(file, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
+}
+function launch() {
+  const repo = run("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner");
+  const projectPath = run("git", "rev-parse", "--show-toplevel");
+  const project = evidence("project", path.dirname(run("git", "rev-parse", "--path-format=absolute", "--git-common-dir")));
+  const override = arg === "--override" ? rest[0] : "";
+  if (arg === "--override" && (!override || rest.length !== 1)) throw Error("Use land --override <card-id>");
+  const prs = override && rest.length === 1 ? [String(overrideTarget(evidence("card", override), override).pr)]
+    : arg === "--batch" ? rest : [arg, ...rest];
+  if (!prs.length || prs.some(n => !/^[1-9]\d*$/.test(n)) || (arg !== "--batch" && prs.length !== 1)) {
+    throw Error("Use land <pr>, land --batch N M or land --override <card-id>");
+  }
+  const id = workflow("land", change_id, { repo, project, projectPath, prs: prs.map(Number), override, change_id });
+  console.log("Started. Read t3 workflow show " + id + " and change replay " + change_id);
+  return { run: id, repo, prs };
+}
+function main() {
+  if (command === "land") return launch();
+  if (command === "replay" && arg && !rest.length) {
+    let count = 0;
+    for (const line of fs.readFileSync(path.join(state, "actions.jsonl"), "utf8").split("\n")) {
+      if (!line) continue;
+      const row = JSON.parse(line);
+      if (row.change_id !== arg) continue;
+      validateAction(row);
+      console.log(line);
+      count++;
+    }
+    if (!count) throw Error("No actions for this change ID");
+    return { count, replayed: arg };
+  }
+  const file = arg || "intent.json";
+  if (command === "intent") {
+    if (rest.length && (rest.length !== 1 || rest[0] !== "--ask")) throw Error("Use change intent [file] [--ask]");
+    if (!fs.existsSync(file)) {
+      write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [] });
+      console.log("Fill " + file + " with the verbatim owner lines. Run change intent " + file + " --ask.");
+      return { template: true };
+    }
+    const record = JSON.parse(fs.readFileSync(file, "utf8"));
+    const sha256 = hashIntent(record);
+    if (record.sha256 !== sha256) record.card = "";
+    record.sha256 = sha256;
+    if (rest.length) {
+      const ask = question(record);
+      record.card = workflow("decision", ask.key, ask);
+    }
+    write(file, record);
+    console.log("Intent: " + sha256 + (record.card ? "\nCard: " + record.card : ""));
+    return { sha256 };
+  }
+  if (!["brief", "verify-intent"].includes(command) || rest.length) throw Error("Use change intent, brief, verify-intent <file> or replay <id>");
+  const record = JSON.parse(fs.readFileSync(file, "utf8"));
+  verifyIntent(record);
+  if (!record.card) throw Error("Run change intent " + file + " --ask for an owner card");
+  const card = evidence("card", record.card);
+  authorize(record, card);
+  const dir = path.join(state, "intents");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  write(path.join(dir, record.sha256 + ".json"), record);
+  if (command === "brief") {
+    console.log([...record.lines, "Exclusions", ...record.exclusions, record.design,
+      "Run git diff --check and run-and-wake -- kgate -- scripts/test-changed.",
+      "land checks unread comments twice, independent review of every line, exclusion, principle and hunk, semantic composition and full CI.",
+      "Include these lines in the PR body and replace the builder placeholder with your model ID.",
+      record.plane, "Builder: <model>"].join("\n"));
+  }
+  console.log("Intent: " + record.sha256);
+  return { sha256: record.sha256, card: record.card, owner_message: card.ownerMessage || null };
+}
+let result;
+try { result = { outcome: "ok", ...main() }; }
+catch (err) {
+  process.exitCode = 1;
+  const reason = err instanceof SyntaxError ? "Invalid JSON" : err.message;
+  console.error(reason);
+  result = { outcome: "refused", reason };
+}
+appendAction({ ts: new Date().toISOString(), duration_ms: Date.now() - started, change_id,
+  action: "change-" + (["intent","brief","verify-intent","replay","land"].includes(command) ? command : "usage"), stage: "result", ...result });

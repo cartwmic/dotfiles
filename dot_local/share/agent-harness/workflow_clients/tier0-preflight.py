@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run from a Git checkout before proof. Exit 0 on success or explicit bypass, 1 on refusal.
 
-Git checks always apply. A repository can add deterministic Python checks in
+Check Git hygiene and enforce inward dependencies in change/. A repository can add deterministic Python checks in
 scripts/tier0-preflight.json, mapping rule names to [relative script, ...arguments].
 Each runs with the current interpreter, no shell, and must exit zero.
 --base pins the comparison for a workflow. Otherwise use the branch point
@@ -11,6 +11,7 @@ TIER0_PREFLIGHT_LOG overrides the JSONL destination. TIER0_PREFLIGHT_SKIP=1
 bypasses this invocation and leaves a bypassed record.
 """
 import argparse
+import ast
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
@@ -22,6 +23,45 @@ import sys
 import time
 
 CONFIG = Path("scripts/tier0-preflight.json")
+
+
+# Change domain modules have no host, transport or storage dependencies.
+# The two action log adapters are leaves. Only composition roots import both.
+CHANGE = Path("dot_local/share/agent-harness/change")
+DEPENDENCIES = {
+    "intent.ts": {"node:crypto"},
+    "units.ts": set(),
+    "review.ts": {"./intent.ts", "./units.ts"},
+    "override.ts": {"./intent.ts"},
+    "actionlog.ts": {"node:fs", "node:os", "node:path"},
+    "actionlog.py": {"datetime", "decimal", "json", "os", "pathlib", "re", "sys"},
+}
+# Include side-effect imports, type imports, re-exports and multiline declarations.
+TS_IMPORT = re.compile(r"""\b(?:from\s*|import\s*)["']([^"']+)["']""")
+DYNAMIC = re.compile(r"\b(?:require|import)\s*\(")
+
+
+def boundary_errors(name, source):
+    if name not in DEPENDENCIES:
+        return ["declare its inward dependencies in tier0-preflight.py"]
+    if name.endswith(".py"):
+        tree = ast.parse(source)
+        imports = {item.name for node in ast.walk(tree) if isinstance(node, ast.Import) for item in node.names}
+        imports.update("." * node.level + (node.module or "") for node in ast.walk(tree) if isinstance(node, ast.ImportFrom))
+    else:
+        if DYNAMIC.search(source):
+            return ["use static imports so the boundary check can see them"]
+        imports = set(TS_IMPORT.findall(source))
+    return [f"move {dep} to the workflow or CLI adapter" for dep in sorted(imports - DEPENDENCIES[name])]
+
+
+def check_boundaries():
+    violations = []
+    for file in sorted(CHANGE.rglob("*")):
+        if file.suffix in (".ts", ".py"):
+            for problem in boundary_errors(file.relative_to(CHANGE).as_posix(), file.read_text(encoding="utf-8")):
+                violations.append(f"{file}: {problem}")
+    return "\n".join(violations)
 
 
 def git(*args, check=True):
@@ -58,7 +98,7 @@ def configured_checks(base):
             if declarations.get(name) != args:
                 raise ValueError(f"restore the base rule {name} in {CONFIG}")
     for name, args in declarations.items():
-        if (not re.fullmatch(r"[a-z][a-z0-9-]*", name) or name in ("git-diff", "config")
+        if (not re.fullmatch(r"[a-z][a-z0-9-]*", name) or name in ("git-diff", "boundaries", "config")
                 or not isinstance(args, list) or not args or not all(isinstance(arg, str) for arg in args)
                 or not args[0] or Path(args[0]).is_absolute() or ".." in Path(args[0]).parts
                 or not Path(args[0]).resolve().is_relative_to(Path.cwd()) or not Path(args[0]).is_file()):
@@ -87,13 +127,15 @@ def git_hygiene(base):
 def run_rule(item):
     name, args = item
     try:
+        if name == "boundaries":
+            return check_boundaries()
         if name == "git-diff":
             return git_hygiene(args[0])
         result = subprocess.run([sys.executable, "-IB", "--", *args], capture_output=True, text=True, errors="replace")
         if result.returncode:
             return (result.stdout + result.stderr).strip() or f"{args[0]} exited {result.returncode}"
         return ""
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, SyntaxError) as exc:
         return str(exc)
 
 
@@ -113,7 +155,7 @@ def main():
             row["repo"] = str(Path.cwd())
             row["head"] = git("rev-parse", "--verify", "HEAD").stdout.strip()
             row["base"] = comparison_base(args.base, row["head"])
-            checks = {"git-diff": [row["base"]], **configured_checks(row["base"])}
+            checks = {"git-diff": [row["base"]], "boundaries": [], **configured_checks(row["base"])}
             row["rules"] = list(checks)
             with ThreadPoolExecutor(max_workers=len(checks)) as pool:
                 for rule, detail in zip(checks, pool.map(run_rule, checks.items())):

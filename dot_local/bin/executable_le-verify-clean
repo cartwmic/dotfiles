@@ -21,6 +21,10 @@ die() { echo "le-verify-clean: $*" >&2; exit 1; }
 W=$(cd -- "$1" 2>/dev/null && pwd) || die "run folder $1 not found"
 OUT=$2
 case $W in /tmp|/tmp/*) die "run folder $W is under /tmp, which verify sees replaced by its private root; use a folder elsewhere" ;; esac
+# Prefer the kit's verifier now that ~/.local/bin/change handles PR intent.
+if [ "$(command -v change)" = "$HOME/.local/bin/change" ]; then
+  export PATH="$HOME/.local/share/agent-kit/bin:$PATH"
+fi
 case $(command -v change) in /tmp/*) die "change is under /tmp, which verify sees replaced by its private root; install it elsewhere" ;; esac
 command -v bwrap >/dev/null 2>&1 || die "bwrap is not installed; refusing to run verify in the shared /tmp (install bubblewrap)"
 cd -- "$W"

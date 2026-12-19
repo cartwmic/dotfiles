@@ -418,7 +418,7 @@ node_tests() {
   node --experimental-strip-types --disable-warning=ExperimentalWarning --test-isolation=none --import ./scripts/node-test-leak-guard.mjs --test \
     dot_pi/private_agent/extensions/agent-check/index.test.ts \
     dot_pi/private_agent/extensions/axon-playbook/index.test.ts \
-    dot_pi/private_agent/extensions/comment-sync/index.test.ts \
+    dot_pi/private_agent/extensions/shartifact-vouch/index.test.ts \
     dot_pi/private_agent/extensions/bash-default-timeout/index.test.ts \
     dot_pi/private_agent/extensions/coordinator-helper-gate/index.test.ts \
     dot_pi/private_agent/extensions/hindsight/index.test.ts \

@@ -13,7 +13,7 @@ The agent harness (T3 Code) reads PATH once, at start, by running the login shel
 
 Full activation also put every tool's real folder ahead of `~/.zshenv`'s `op` shim, so the guard shim never ran in those sessions. In the command form `private_dot_zshrc.tmpl` puts the op shim and the gh wrapper first again, as `~/.zshenv` and `~/.zprofile` do. In a person's terminal `dot_config/mise/conf.d/op-shim.toml` does it (`_.path`, as `~/.config/mise/conf.d/gh-wrapper.toml` does for the wrapper), so an agent started from a terminal inherits the guard first too.
 
-The kit's `change` and `workflows` wrappers (`~/.local/share/agent-kit/bin`, personal profile) are a different case. The harness reads PATH once, when it starts. If the kit folder did not exist yet, the kept PATH never names it, and no zshrc line fixes that for sessions the running harness opens (measured 30 Nov: `command -v change` printed nothing in a seat's Bash tool). `~/.local/bin` is on the kept PATH, so chezmoi links `change` and `workflows` there (`dot_local/bin/symlink_change.tmpl`, `symlink_workflows.tmpl`; the same place `coordinator` is linked). `tests/agent-kit-switch/test_gate.py` covers the gate and the link targets.
+On personal hosts, chezmoi installs the intent CLI as `~/.local/bin/change` and links `workflows` to the agent kit. Loop Engine still has its own `~/.local/share/agent-kit/bin/change`.
 
 ## What it costs and what it changes
 

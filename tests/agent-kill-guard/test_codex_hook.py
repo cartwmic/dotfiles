@@ -37,10 +37,8 @@ COMMAND = (ROOT / ".chezmoitemplates/codex_guard_command").read_text()
 CODEX = shutil.which("codex") or next(iter(sorted(glob.glob(os.path.expanduser("~/.t3/tools/codex/*/bin/codex")))[::-1]), None)
 STOP_COMMAND = (ROOT / ".chezmoitemplates/codex_agent_check_stop_command").read_text()
 STOP_GROUP = {"hooks": [{"type": "command", "command": STOP_COMMAND, "timeout": 60}]}  # the personal profile's agent-check Stop group
-GATE_COMMAND = (ROOT / ".chezmoitemplates/codex_comment_sync_command").read_text()  # the comment-sync adapter's two hooks (personal only; the Codex rows of tests/comment-sync/test_adapter.py and this file)
-INJECT_COMMAND = (ROOT / ".chezmoitemplates/codex_comment_sync_inject_command").read_text()
+GATE_COMMAND = (ROOT / ".chezmoitemplates/codex_vouch_command").read_text()
 GATE_GROUP = {"matcher": "^(Bash|mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page)$", "hooks": [{"type": "command", "command": GATE_COMMAND, "timeout": 90}]}
-INJECT_GROUP = {"hooks": [{"type": "command", "command": INJECT_COMMAND, "timeout": 45}]}
 OWNER_GROUP = {"matcher": "^Bash$", "hooks": [{"type": "command", "command": "echo someone-elses-hook", "timeout": 5}]}
 OURS = {"matcher": "^Bash$", "hooks": [{"type": "command", "command": COMMAND, "timeout": 20}]}
 PERSONAL_HUB = {"profile": "personal", "hub": {"enabled": True}, "t3Hub": {"enabled": False}}
@@ -55,10 +53,6 @@ def stop_groups(profile):
 def adapter_pre(profile):
     """The adapter's PreToolUse group the personal profile appends after the guard's; the work profile gets none."""
     return [GATE_GROUP] if profile == "personal" else []
-
-
-def adapter_prompt(profile):
-    return {"UserPromptSubmit": [INJECT_GROUP]} if profile == "personal" else {}
 
 
 _RENDER_CACHE = {}
@@ -105,7 +99,7 @@ class HooksJson(unittest.TestCase):
         for profile, script in self.scripts.items():
             for existing in ("", "  \n"):
                 with self.subTest(profile=profile, existing=existing):
-                    want = {"hooks": {"PreToolUse": [OURS] + adapter_pre(profile), **({"Stop": stop_groups(profile)} if stop_groups(profile) else {}), **adapter_prompt(profile)}}
+                    want = {"hooks": {"PreToolUse": [OURS] + adapter_pre(profile), **({"Stop": stop_groups(profile)} if stop_groups(profile) else {})}}
                     self.assertEqual(json.loads(modify(script, existing)), want)
 
     def test_ours_is_appended_last_and_everything_else_is_kept(self):
@@ -117,11 +111,19 @@ class HooksJson(unittest.TestCase):
                 self.assertEqual(out["hooks"]["Stop"], owner["hooks"]["Stop"] + stop_groups(profile))  # the owner's Stop group keeps index 0
                 self.assertEqual(out["theme"], "x")
 
+    def test_upgrade_removes_both_retired_handlers_but_preserves_mixed_groups(self):
+        old = {"type": "command", "command": "$HOME/.local/share/agent-harness/hooks/comment_sync_adapter.py --harness codex"}
+        mixed = {"hooks": [old, {"command": "echo user"}]}
+        data = {"hooks": {"PreToolUse": [mixed], "UserPromptSubmit": [mixed]}}
+        out = json.loads(modify(self.scripts["personal"], json.dumps(data)))
+        self.assertNotIn("comment_sync", json.dumps(out))
+        for event in data["hooks"]:
+            self.assertEqual(out["hooks"][event][0]["hooks"], [{"command": "echo user"}])
+
     def test_when_ours_is_already_there_the_input_comes_back_byte_for_byte(self):
         for profile, script in self.scripts.items():
             stop = ', "Stop": [%s]' % ", ".join(json.dumps(g) for g in stop_groups(profile))
-            prompt = ', "UserPromptSubmit": [%s]' % json.dumps(INJECT_GROUP) if profile == "personal" else ""
-            text = '{\n  "hooks": {"PreToolUse": [%s,   %s]%s%s}\n}\n' % (json.dumps(OWNER_GROUP), ", ".join([json.dumps(OURS)] + [json.dumps(g) for g in adapter_pre(profile)]), stop if stop_groups(profile) else "", prompt)
+            text = '{\n  "hooks": {"PreToolUse": [%s,   %s]%s}\n}\n' % (json.dumps(OWNER_GROUP), ", ".join([json.dumps(OURS)] + [json.dumps(g) for g in adapter_pre(profile)]), stop if stop_groups(profile) else "")
             with self.subTest(profile=profile):  # ours not last, odd spacing
                 self.assertEqual(modify(script, text), text)
 
@@ -433,8 +435,7 @@ for line in sys.stdin:
                 "currentHash": "h", "trustStatus": "trusted"}
         stop = dict(hook, command=os.environ.get("STOP_COMMAND", ""), eventName="stop", key="k2")
         gate = dict(hook, command=os.environ.get("GATE_COMMAND", ""), key="k3")
-        inject = dict(hook, command=os.environ.get("INJECT_COMMAND", ""), eventName="userPromptSubmit", key="k4")
-        result = {"data": [{"hooks": [hook, stop, gate, inject]}]}
+        result = {"data": [{"hooks": [hook, stop, gate]}]}
     else:
         result = {}
     print(json.dumps({"id": msg["id"], "result": result}), flush=True)
@@ -456,7 +457,7 @@ class Wrapper(unittest.TestCase):
         self.wrapper = self.home / "wrapper.sh"
         self.wrapper.write_text(self.script)
         self.fake = self.home / "fake-codex"
-        self.env = dict(os.environ, HOME=str(self.home), GUARD_COMMAND=COMMAND, STOP_COMMAND=STOP_COMMAND, GATE_COMMAND=GATE_COMMAND, INJECT_COMMAND=INJECT_COMMAND)
+        self.env = dict(os.environ, HOME=str(self.home), GUARD_COMMAND=COMMAND, STOP_COMMAND=STOP_COMMAND, GATE_COMMAND=GATE_COMMAND)
 
     def tearDown(self):
         shutil.rmtree(self.home, ignore_errors=True)
@@ -495,7 +496,7 @@ class Wrapper(unittest.TestCase):
         self.assertIn("codex_trust_stop_hook.py", self.script)
 
     def test_a_missing_stop_hook_fails_the_wrapper_loudly_but_the_guard_is_still_confirmed_first(self):
-        r = self.run_wrapper(FAKE_TRUSTED.replace('[hook, stop, gate, inject]', '[hook, gate, inject]'))
+        r = self.run_wrapper(FAKE_TRUSTED.replace('[hook, stop, gate]', '[hook, gate]'))
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("Codex guard hook trusted", r.stdout)  # the guard step ran and passed before the Stop step failed
         self.assertIn("no agent-check Stop hook", r.stdout)

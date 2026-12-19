@@ -40,8 +40,7 @@ IMPORT = re.compile(r"^\s*(?:import|from)\s+([A-Za-z_][A-Za-z0-9_]*)", re.MULTIL
 # The codex hook command templates, each of which names the scripts a hook runs.
 HOOK_TEMPLATES = (
     "codex_guard_command",
-    "codex_comment_sync_command",
-    "codex_comment_sync_inject_command",
+    "codex_vouch_command",
     "codex_agent_check_stop_command",
     "codex_adapter_gate_command",
     "codex_seat_guard_command",
@@ -120,17 +119,17 @@ class LaunchCheckTest(unittest.TestCase):
         spec = {"files": files, "trees": list(trees), "dependencies": list(dependencies)}
         return gate.manifest_check(spec, str(self.seat_home), str(self.scratch))
 
-    def comment_sync(self):
-        rel = ".local/share/agent-harness/hooks/comment_sync_adapter.py"
+    def vouch(self):
+        rel = ".local/share/agent-harness/hooks/vouch_adapter.py"
         return rel, self.deployed(rel)
 
     def test_a_named_dependency_that_is_on_disk_with_its_digest_and_mode_is_not_refused(self):
-        rel, path = self.comment_sync()
+        rel, path = self.vouch()
         problems = self.manifest_problems({str(path): self.entry(path)})
-        self.assertFalse([p for p in problems if "comment_sync_adapter" in p], problems)
+        self.assertFalse([p for p in problems if "vouch_adapter" in p], problems)
 
     def test_a_missing_hook_script_refuses_the_launch(self):
-        rel, path = self.comment_sync()
+        rel, path = self.vouch()
         files = {str(path): self.entry(path)}
         path.unlink()
         self.assertIn("missing %s" % path, self.manifest_problems(files))
@@ -149,13 +148,13 @@ class LaunchCheckTest(unittest.TestCase):
         self.assertIn("required dependency missing from the manifest: %s" % rel, self.manifest_problems({}, dependencies=[rel]))
 
     def test_a_changed_digest_refuses_the_launch(self):
-        rel, path = self.comment_sync()
+        rel, path = self.vouch()
         files = {str(path): self.entry(path)}
         path.write_bytes(b"print('changed')\n")
         self.assertIn("digest or mode mismatch %s" % path, self.manifest_problems(files))
 
     def test_a_wrong_mode_refuses_the_launch(self):
-        rel, path = self.comment_sync()
+        rel, path = self.vouch()
         files = {str(path): self.entry(path, mode=0o755)}
         os.chmod(path, 0o644)
         self.assertIn("digest or mode mismatch %s" % path, self.manifest_problems(files))
@@ -314,15 +313,12 @@ class EveryRowRefusesTest(unittest.TestCase):
 
 
 class LoadedByHooksTest(unittest.TestCase):
-    """Files the seat hooks load that no import or hook command names: the adapter's gate and inject scripts, the helper commands the
+    """Files the seat hooks load that no import or hook command names: the adapter's gate script, the helper commands the
     hooks run by path or bare name, the per-profile files the hook scripts read beside themselves, and every module of the two Python
     packages the hooks load (agent_check and vouch). Found by reading the sources (AGENT-41 run 4 parity trace)."""
 
     NAMED = (
         "dot_local/share/agent-harness/hooks/gh_surface.py",
-        "dot_local/share/agent-harness/hooks/comment_sync_gate.py",
-        "dot_local/share/agent-harness/hooks/comment_sync_inject.py",
-        "dot_local/bin/executable_comment-sync",
         "dot_local/bin/executable_public-text-check",
         "dot_local/bin/executable_vouch",
         "dot_local/share/agent-harness/hooks/profile.tmpl",
@@ -358,7 +354,7 @@ class InventoryRegressionTest(unittest.TestCase):
         runs = set()
         for text in texts:
             runs |= set(RUN_PATH.findall(text))
-        self.assertIn(".local/share/agent-harness/hooks/comment_sync_adapter.py", runs)
+        self.assertIn(".local/share/agent-harness/hooks/vouch_adapter.py", runs)
         self.assertIn(".local/bin/agent-check", runs)
         self.assertEqual(unlisted_hook_runs(texts, {row["installed"] for row in inventory()}), [])
 

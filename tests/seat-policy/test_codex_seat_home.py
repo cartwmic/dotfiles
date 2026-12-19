@@ -33,7 +33,7 @@ HOME_FILES = {
     "seat.lock": "readonly_seat.lock.tmpl",
     "rules/agent-guard.rules": "private_rules/readonly_agent-guard.rules.tmpl",
 }
-FROZEN_COMMANDS = ("codex_guard_command", "codex_comment_sync_command", "codex_comment_sync_inject_command",
+FROZEN_COMMANDS = ("codex_guard_command", "codex_vouch_command",
                    "codex_agent_check_stop_command")
 # The artifact gate runs through codex-hook-adapter.
 SLICE4_COMMANDS = ("codex_adapter_gate_command",)

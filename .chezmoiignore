@@ -26,7 +26,7 @@
 .pi/agent/extensions/axon-playbook/*.test.*
 .pi/agent/extensions/agent-check/*.test.*
 .pi/agent/extensions/browse-only/*.test.*
-.pi/agent/extensions/comment-sync/*.test.*
+.pi/agent/extensions/shartifact-vouch/*.test.*
 # Source-only instructions for work in the standing-reminder extension tree.
 .pi/agent/extensions/standing-reminder/AGENTS.md
 .local/share/passage-review/__pycache__
@@ -162,16 +162,13 @@ bin/**
 {{- end }}
 
 {{- if ne .profile "personal" }}
-# comment-sync: the write-time gate on PR and shartifacts comments. It names the personal shartifacts host and writes agent-ops state that only the personal coordinator's workflows read (docs/profiles.md).
-# Its two hooks (the write-time gate and the turn-start injector, registered in dot_claude/modify_settings.json.tmpl) go with it.
 .local/bin/comment-sync
-.local/share/agent-harness/hooks/comment_sync_gate.py
-.local/share/agent-harness/hooks/comment_sync_inject.py
+.local/bin/change
+.local/bin/land
 # shartifacts Lock 3 and the Plane Pages ban: the publisher and the PreToolUse gate name the personal shartifacts host, so they are personal only.
 .local/bin/shartifact-publish
 .local/share/agent-harness/hooks/shartifact_vouch_gate.py
-# One adapter that runs both gates (and the comment-sync inject) for Codex, Cursor, Antigravity and Pi (docs/gate-coverage.md).
-.local/share/agent-harness/hooks/comment_sync_adapter.py
+.local/share/agent-harness/hooks/vouch_adapter.py
 {{- end }}
 
 {{- if ne .profile "personal" }}
@@ -222,8 +219,8 @@ bin/**
 .local/share/agent-harness/canonical/skills/main-inbox/**
 .pi/agent/extensions/agent-check
 .pi/agent/extensions/agent-check/**
-.pi/agent/extensions/comment-sync
-.pi/agent/extensions/comment-sync/**
+.pi/agent/extensions/shartifact-vouch
+.pi/agent/extensions/shartifact-vouch/**
 # seat-guard (the Pi adapter of the seat guard): personal only, like the seats folder whose guard it runs.
 .pi/agent/extensions/seat-guard
 .pi/agent/extensions/seat-guard/**
@@ -286,12 +283,11 @@ Library/LaunchAgents/local.agent-events.plist
 65_agent_kit_install.sh
 64_retire_rust_lean_change_skill.sh
 .local/user_scripts/agent_kit_bump.py
-# The kit's workflows commands (the `workflows` and `change` wrappers, their shared lib and the settings file) need the install too.
+# The kit's workflows commands (the `workflows` wrapper, their shared lib and the settings file) need the install too.
 .local/share/agent-kit/bin
 .local/share/agent-kit/libexec
 .config/workflows
 # Their links in ~/.local/bin: that folder is on the PATH the agent harness kept from its own start, which the kit's folder is not (it did not exist then).
-.local/bin/change
 .local/bin/workflows
 # The mise file that keeps the Rust `lean-change` off PATH where the kit is.
 .config/mise/conf.d/agent-kit.toml

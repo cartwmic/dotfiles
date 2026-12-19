@@ -32,7 +32,7 @@ SEATS = os.path.join(os.path.expanduser("~"), ".local", "share", "agent-harness"
 if SEATS not in sys.path:  # python3 -I drops the script folder from sys.path; seat_guard.py lives with the seats
     sys.path.insert(0, SEATS)
 
-CONTINUE = '{"continue": true}\n'  # the bind answer: the prompt always goes on (as comment_sync_adapter.py's inject answer)
+CONTINUE = '{"continue": true}\n'  # the bind answer: the prompt always goes on
 
 DECLARATION = re.compile(r"Seat:\s*([A-Za-z][A-Za-z0-9_-]*)(?:[\s,:—–.-].*)?", re.IGNORECASE)
 SEAT_ATTEMPT = re.compile(r"[^A-Za-z]*seat(?=$|[^A-Za-z0-9])", re.IGNORECASE)
