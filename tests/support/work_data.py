@@ -1,7 +1,7 @@
 """The desktop profiles the render tests name, and the local data keys each one requires (docs/profiles.md, "Local data keys").
 
 Placeholder values only (documentation addresses): a test that renders a profile gets these, never a real host or key. Imported by
-tests/seat-policy/test_conformance.py, tests/container-mode/test_container_mode.py and tests/profiles/render_diff.py.
+tests/container-mode/test_container_mode.py and tests/profiles/render_diff.py.
 """
 
 PROFILES = ("personal", "axon-work-computer")

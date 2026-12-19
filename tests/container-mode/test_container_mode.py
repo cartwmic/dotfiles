@@ -75,9 +75,9 @@ class ContainerHome(Scratch):
         self.assertNotIn("ANTHROPIC_AUTH_TOKEN", self.settings["env"])
         self.assertFalse((self.home / ".claude/.credentials.json").exists())
 
-    def test_the_seat_policy_guard_and_stop_files_are_on_the_pod(self):   # AGENT-41 run 2: the scout hook imports these from the deployed seats folder
+    def test_retired_seat_guards_are_absent_from_the_pod(self):
         for rel in ("seat_policy.py", "seat_guard.py", "seat_stop.py", "mappers/claude.py", "mappers/cursor.py"):
-            self.assertTrue((self.home / ".local/share/agent-harness/seats" / rel).is_file(), rel)
+            self.assertFalse((self.home / ".local/share/agent-harness/seats" / rel).exists(), rel)
 
     def test_only_the_nine_run_scripts_stay_and_none_runs_on_every_apply(self):   # c6: plain `chezmoi verify` has no always-pending script
         scripts = {p for p in self.managed if p[:2].isdigit() and p.endswith(".sh") and "/" not in p}
@@ -118,9 +118,9 @@ class ContainerHome(Scratch):
 
     def test_the_five_seat_instances_exist_on_a_pod_where_t3_has_not_written_its_settings_yet(self):   # playbook 05f37568
         instances = json.loads((self.home / ".t3/userdata/settings.json").read_text())["providerInstances"]
-        self.assertEqual({k for k in instances if k.startswith("seat-")}, {"seat-lead", "seat-builder", "seat-planner", "seat-reviewer", "seat-scout", "seat-homelab-chat"})
+        self.assertEqual({k for k in instances if k.startswith("seat-")}, {"seat-lead", "seat-builder", "seat-reviewer", "seat-scout", "seat-homelab-chat"})
         self.assertFalse({"pi", "pi-lead"} & set(instances))   # Pi is not in the pod's tool set
-        for seat in ("lead", "builder", "planner", "reviewer", "scout"):
+        for seat in ("lead", "builder", "reviewer", "scout"):
             self.assertIn("--settings %s/.claude/fleet/seat-%s.json" % (self.home, seat), instances["seat-" + seat]["config"]["launchArgs"])
             self.assertTrue((self.home / ".claude/fleet" / ("seat-%s.json" % seat)).exists())
 

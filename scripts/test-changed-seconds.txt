@@ -89,7 +89,6 @@ tests/running-a-design-trial 33.7
 tests/schedules-check 13.7
 tests/seat-context 18.1
 tests/seat-models 22.5
-tests/seat-policy 16.0
 tests/session-cost 25.0
 tests/session-keepalive 57.5
 tests/shartifact-vouch 36.1

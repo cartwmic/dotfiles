@@ -294,8 +294,7 @@ SHARD_JOB_SECONDS = {
     "test_watchdog_open_items.py": 0.247,
 }
 
-# On #2045 the three seat suites each took ~93 CPU seconds. Give each a
-# runner and spread its ids across that runner with the existing fork pool.
+# Spread the seat-models tests across the existing fork pool.
 # Leg 1 has Node/Bun and the explicit --split, --shards and --per-test work.
 # Leg 3 warms Chromium for shx. Leg 7 installs PowerShell for agent-desktop.
 LINUX_LEGS = 11
@@ -303,13 +302,13 @@ WORKFLOW_LEGS = {7: 1, 2: 2}
 DEDICATED = {
     2: ("tests/agent-check",),
     3: ("tests/shx",),
-    4: ("tests/seat-policy", "tests/release-skills"),
-    5: ("tests/seat-guard", "tests/run-and-wake"),
+    4: ("tests/release-skills",),
+    5: ("tests/run-and-wake",),
     6: ("tests/seat-models", "tests/ci-par"),
     7: ("tests/agent-desktop", "tests/agent-kill-guard"),
     8: ("tests/running-a-design-trial", "tests/fleet-view"),
 }
-HOSTED_PARTS = {"tests/seat-policy": 4, "tests/seat-guard": 4, "tests/seat-models": 4}
+HOSTED_PARTS = {"tests/seat-models": 4}
 PAGE_LOAD_TEST = ("test_check_design.CheckDesignTest."
                   "test_with_a_real_browser_every_load_found_in_review_fails_and_every_valid_page_passes")
 

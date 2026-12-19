@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "tests/support"))
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 
 STALE = ".local/share/agent-harness/seats/models.json"
+PLANNER = ".local/share/agent-harness/seats/planner.md"
 LIVE = ".config/agent-harness/seat-models.json"
 WORK = "axon-work-computer"
 PERSONAL_IF = '{{ if eq .profile "personal" -}}'
@@ -48,7 +49,12 @@ class RemovalTest(unittest.TestCase):
         src, home = root / "src", root / "home"
         src.mkdir()
         shutil.copy(ROOT / ".chezmoiremove", src / ".chezmoiremove")
-        for rel, text in ((STALE, "stale copy"), (LIVE, "live file")):
+        for rel, text in ((STALE, "stale copy"), (LIVE, "live file"),
+                          (".t3/codex-seats/lead/hooks.json", "managed"),
+                          (".t3/codex-seats/lead/config.toml", "modified"),
+                          (".t3/codex-seats/lead/sessions/keep", "state"),
+                          (".pi/agent/extensions/seat-guard/index.ts", "managed"),
+                          (".pi/agent/extensions/seat-guard/state.json", "state")):
             f = home / rel
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text(text, encoding="utf-8")
@@ -58,6 +64,11 @@ class RemovalTest(unittest.TestCase):
                             "--destination", str(home), "--persistent-state", str(root / "state.boltdb"), "--no-tty", "apply"],
                            capture_output=True, text=True, env=dict(os.environ, HOME=str(home)), timeout=120)
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((home / ".t3/codex-seats/lead/config.toml").read_text(), "modified")
+        self.assertEqual((home / ".t3/codex-seats/lead/sessions/keep").read_text(), "state")
+        self.assertEqual((home / ".pi/agent/extensions/seat-guard/state.json").read_text(), "state")
+        self.assertEqual((home / ".pi/agent/extensions/seat-guard/index.ts").exists(), profile != "personal")
+        self.assertEqual((home / ".t3/codex-seats/lead/hooks.json").exists(), profile != "personal" or sys.platform != "linux")
         return home
 
     def test_personal_removes_the_stale_copy_and_keeps_the_live_file(self):
@@ -79,7 +90,7 @@ class FullSourceTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         home = root / "home"
-        for rel in (STALE, LIVE):
+        for rel in (STALE, LIVE, PLANNER):
             f = home / rel
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text("x", encoding="utf-8")
@@ -100,9 +111,12 @@ class FullSourceTest(unittest.TestCase):
         self.assertIn(head, out)
         self.assertIn("deleted file mode", out.split(head)[1].split("\n")[1])
         self.assertNotIn(LIVE, out)
+        self.assertIn("diff --git a/%s b/%s" % (PLANNER, PLANNER), out)
 
     def test_the_work_profile_dry_run_removes_nothing_of_it(self):
-        self.assertNotIn(STALE, self.removed(WORK))
+        out = self.removed(WORK)
+        self.assertNotIn(STALE, out)
+        self.assertNotIn(PLANNER, out)
 
 
 if __name__ == "__main__":

@@ -59,7 +59,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 BASE = "dot_local/share/agent-harness"
 SIDECAR = "seats/rule-tiers.json"
-PLAYBOOK_FILES = ("seats/builder.md", "seats/computer.md", "seats/coordinator.md", "seats/lead.md", "seats/planner.md", "seats/reviewer.md", "seats/scout.md",
+PLAYBOOK_FILES = ("seats/builder.md", "seats/computer.md", "seats/coordinator.md", "seats/lead.md", "seats/reviewer.md", "seats/scout.md",
                   "canonical/instructions/profile-personal.md")
 PRINCIPLES_FILE = "design-principles.md"
 RULE_FILES = PLAYBOOK_FILES + ("canonical/instructions/AGENTS.md", "canonical/skills/main-inbox/SKILL.md", PRINCIPLES_FILE)
@@ -259,7 +259,7 @@ def tag_problems(repo):
     return problems
 
 
-CITED_ID = re.compile(r"\b(?:P-\d{2,}|A-\d{2,}|T-(?:SEATS|BAR)-\d{2,}|S-(?:BUILDER|COMPUTER|COORDINATOR|LEAD|PLANNER|REVIEWER|SCOUT)-\d{2,})\b")
+CITED_ID = re.compile(r"\b(?:P-\d{2,}|A-\d{2,}|T-(?:SEATS|BAR)-\d{2,}|S-(?:BUILDER|COMPUTER|COORDINATOR|LEAD|REVIEWER|SCOUT)-\d{2,})\b")
 SCAN_SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", "gold"}
 SCAN_SKIP_PREFIXES = ("tests/auditing-obligations/fixtures/", "dot_local/share/terminal-review-recording/assets/")
 SCAN_SKIP_FILES = ("tests/vouch/test_seat_rules.py",)  # the checker's own fault suite: it cites synthetic ids on purpose

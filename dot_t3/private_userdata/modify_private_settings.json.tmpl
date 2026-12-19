@@ -388,10 +388,10 @@ fi
       "environment" (list (dict "name" "ANTHROPIC_BASE_URL" "value" "https://cliproxy.internal.cartwmic.com" "sensitive" false) (dict "name" "ANTHROPIC_API_KEY" "value" "" "sensitive" false) $fizzy)
       "config" (dict "launchArgs" (printf "--settings %s/.config/t3-hub-claude-settings.json" $home)) }}
 {{- $want := dict }}
-{{- $owned := list "claude-hub" "codex-hub" }}
+{{- $owned := list "claude-hub" "codex-hub" "seat-planner" }}
 {{- $fleet := printf "%s/.claude/fleet" $home }}
-{{- /* subagent: the seat's helpers (sub-agents started with the Agent tool) default to Haiku 5.5 (CLAUDE_CODE_SUBAGENT_MODEL, set below). Lead, builder and planner only; the reviewer, computer and scout instances leave helpers on their own defaults. */}}
-{{- $seats := list (dict "id" "lead" "window" "200000" "advisor" false "subagent" true "mcp" "mcp") (dict "id" "builder" "window" "300000" "advisor" true "subagent" true "mcp" "mcp") (dict "id" "planner" "window" "300000" "advisor" true "subagent" true "mcp" "mcp") (dict "id" "reviewer" "window" "300000" "advisor" false "cache5m" true "mcp" "mcp") (dict "id" "scout" "window" "200000" "advisor" false "mcp" "mcp-scout") }}
+{{- /* subagent: the seat's helpers (sub-agents started with the Agent tool) default to Haiku 5.5 (CLAUDE_CODE_SUBAGENT_MODEL, set below). Lead and builder only; the reviewer, computer and scout instances leave helpers on their own defaults. */}}
+{{- $seats := list (dict "id" "lead" "window" "200000" "advisor" false "subagent" true "mcp" "mcp") (dict "id" "builder" "window" "300000" "advisor" true "subagent" true "mcp" "mcp") (dict "id" "reviewer" "window" "300000" "advisor" false "cache5m" true "mcp" "mcp") (dict "id" "scout" "window" "200000" "advisor" false "mcp" "mcp-scout") }}
 {{- /* seat-computer: the Computer use seat (docs/profiles.md, "Agent seat instances"). Personal profile on macOS and Linux, outside container mode (the same gate as the Browse entry in servers.json.tmpl). Window 200000, no advisor. Its MCP file adds the browser tool (mcp-computer.json). It adds no ANTHROPIC_BASE_URL: it routes the way the other seat instances do, through ~/.claude/settings.json. */}}
 {{- if and (eq .profile "personal") (or (eq .chezmoi.os "darwin") (eq .chezmoi.os "linux")) (not (includeTemplate "container" . | fromJson).enabled) }}
 {{-   $seats = append $seats (dict "id" "computer" "window" "200000" "advisor" false "mcp" "mcp-computer") }}
@@ -403,8 +403,8 @@ fi
 {{-   if not $seat.advisor }}{{ $_ := set $inst "environment" (list (dict "name" "CLAUDE_CODE_DISABLE_ADVISOR_TOOL" "value" "1" "sensitive" false) $fizzy) }}{{ end }}
 {{- /* Reviewer seat only: 5-minute prompt cache writes and no idle compaction (see the seat-reviewer note in the header). */}}
 {{-   if hasKey $seat "cache5m" }}{{ $_ := set $inst "environment" (append (get $inst "environment") (dict "name" "FORCE_PROMPT_CACHING_5M" "value" "1" "sensitive" false)) }}{{ $_ := set (get $inst "config") "idleCompaction" "off" }}{{ end }}
-{{- /* Builder, planner, reviewer, computer and scout: the instructions come from the worker folder, not ~/.claude/CLAUDE.md (excluded in the seat file by fleet_seat). Both pieces are needed: --add-dir adds the folder, the variable makes Claude Code read CLAUDE.md from an added folder. --add-dir takes several values, so it goes before another flag. */}}
-{{-   if has $seat.id (list "builder" "planner" "reviewer" "computer" "scout") }}
+{{- /* Builder, reviewer, computer and scout: the instructions come from the worker folder, not ~/.claude/CLAUDE.md (excluded in the seat file by fleet_seat). Both pieces are needed: --add-dir adds the folder, the variable makes Claude Code read CLAUDE.md from an added folder. --add-dir takes several values, so it goes before another flag. */}}
+{{-   if has $seat.id (list "builder" "reviewer" "computer" "scout") }}
 {{-     $_ := set $inst.config "launchArgs" (replace " --strict-mcp-config" (printf " --add-dir %s/worker --strict-mcp-config" $fleet) $inst.config.launchArgs) }}
 {{-     $_ := set $inst "environment" (append $inst.environment (dict "name" "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD" "value" "1" "sensitive" false)) }}
 {{-   end }}
@@ -416,18 +416,12 @@ fi
 {{- $adapterSeats := includeTemplate "t3_adapter_seats" . | fromJson }}
 {{- range $id := $adapterSeats.owned }}{{ $owned = append $owned $id }}{{ end }}
 {{- range $id, $w := $adapterSeats.wanted }}
-{{-   if hasKey $w "binary" }}
-{{- /* Codex (AGENT-41 run 4, Slice 2): the instance runs the fixed per-seat launcher, never plain codex. Both identities and the absolute CODEX_HOME are set in the instance environment; no argument override reaches the launcher. */}}
-{{-     $want = set $want $id (dict "driver" $w.driver "displayName" $w.displayName "enabled" true "environment" (list (dict "name" "T3_SEAT" "value" $w.seat "sensitive" false) (dict "name" "COORDINATOR_SEAT" "value" $w.seat "sensitive" false) (dict "name" "CODEX_HOME" "value" $w.home "sensitive" false)) "config" (dict "setupMode" "existing" "binaryPath" $w.binary)) }}
+{{-   if eq (toString $w.seat_env) "T3_SEAT" }}
+{{-     $want = set $want $id (dict "driver" $w.driver "displayName" $w.displayName "enabled" true "environment" (list (dict "name" "T3_SEAT" "value" $w.seat "sensitive" false))) }}
 {{-   else }}
-{{-     if eq (toString $w.seat_env) "T3_SEAT" }}
-{{-       $want = set $want $id (dict "driver" $w.driver "displayName" $w.displayName "enabled" true "environment" (list (dict "name" "T3_SEAT" "value" $w.seat "sensitive" false))) }}
-{{-     else }}
-{{- /* A managed Pi seat launches as --name seat:<seat> with the explicit path of the deployed seat guard (seats/CONTRACT.md, "Seat guard"). Pi fails startup when that explicit path is missing, so the seat cannot run unguarded; T3 strips the path from its extension-free processes. Pi only; the owner instance pi is written below with no launch args. */}}
-{{-       $launch := printf "%s %s" $w.seat_env $w.seat }}
-{{-       if eq (toString $w.driver) "pi" }}{{ $launch = printf "--name seat:%s --extension %s/.pi/agent/extensions/seat-guard/index.ts" $w.seat $home }}{{ end }}
-{{-       $want = set $want $id (dict "driver" $w.driver "displayName" $w.displayName "enabled" true "config" (dict "launchArgs" $launch)) }}
-{{-     end }}
+{{-     $launch := printf "%s %s" $w.seat_env $w.seat }}
+{{-     if eq (toString $w.driver) "pi" }}{{ $launch = printf "--name seat:%s" $w.seat }}{{ end }}
+{{-     $want = set $want $id (dict "driver" $w.driver "displayName" $w.displayName "enabled" true "config" (dict "launchArgs" $launch)) }}
 {{-   end }}
 {{- end }}
 {{- if eq $hub "on" }}

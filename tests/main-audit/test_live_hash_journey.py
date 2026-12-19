@@ -216,14 +216,12 @@ class LiveHashJourney(unittest.TestCase):
         self.assertFalse(os.path.exists(self.output_marker))
 
     def test_reviewed_skipped_templates_exit_zero_and_never_run(self):
-        # The three templates the owner reviewed (EXPECTED_SKIPPED). Same source names as the repo's, so this
+        # The two templates the owner reviewed (EXPECTED_SKIPPED). Same source names as the repo's, so this
         # also proves the destination names chezmoi gives them. A clean home with only these skipped exits 0.
         sh(["git", "-C", self.src, "checkout", "-q", "-b", "with-reviewed"], self.root)
         reviewed = {
             "dot_pi/private_agent/private_models.json.tmpl": ".pi/agent/models.json",
             "dot_pi/private_agent/private_pi-sub-bar-settings.json.tmpl": ".pi/agent/pi-sub-bar-settings.json",
-            "dot_local/share/agent-harness/readonly_codex-seat-manifest.json.tmpl":
-                ".local/share/agent-harness/codex-seat-manifest.json",
         }
         for src_name in reviewed:
             path = os.path.join(self.src, src_name)
@@ -240,7 +238,7 @@ class LiveHashJourney(unittest.TestCase):
         expected_paths = sorted(os.path.join(self.home, rel) for rel in reviewed.values())
         for path in expected_paths:
             self.assertIn("skipped\t" + path, p.stdout)
-        self.assertEqual(last["skipped_count"], 3)
+        self.assertEqual(last["skipped_count"], len(reviewed))
         self.assertEqual(last["skipped_paths"], expected_paths)
         self.assertIsNone(last["error"])
         self.assertFalse(os.path.exists(self.output_marker))

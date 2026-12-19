@@ -323,3 +323,36 @@ bin/herdr-jump
 .local/share/agent-harness/change/ACTIONLOG-CONTRACT.md
 .local/share/agent-harness/workflow_clients/resolve-bar.ts
 {{ end -}}
+
+# Retired personal seat hooks and launchers. Keep state, credentials, skills and
+# modified config files in the old homes. Only the generated hooks are removed there.
+{{ if eq .profile "personal" -}}
+.local/share/agent-harness/seats/planner.md
+.cursor/hooks/cursor_seat.py
+.pi/agent/extensions/seat-guard/index.ts
+.pi/agent/extensions/seat-guard/README.md
+.local/share/agent-harness/seats/seat_guard.py
+.local/share/agent-harness/seats/seat_policy.py
+.local/share/agent-harness/seats/seat_stop.py
+.local/share/agent-harness/seats/mappers/claude.py
+.local/share/agent-harness/seats/mappers/cursor.py
+.local/share/agent-harness/seats/mappers/pi.py
+{{ if and (eq .chezmoi.os "linux") (not (dig "container" "enabled" false .)) -}}
+.local/bin/codex-hook-adapter
+.local/bin/codex-seat-launch
+.local/bin/codex-seat-launch-builder
+.local/bin/codex-seat-launch-lead
+.local/bin/codex-seat-trust
+.local/share/agent-harness/codex-seat-manifest.json
+.local/share/agent-harness/seats/mappers/codex.py
+.local/share/agent-harness/seats/codex_seat_gate.py
+.local/share/agent-harness/seats/codex_seat_io.py
+.local/share/agent-harness/seats/codex_seat_launch.py
+.local/share/agent-harness/seats/codex_seat_trust.py
+.local/share/agent-harness/seats/codex-capabilities.json
+.local/share/agent-harness/seats/codex-seat-dependencies.json
+.local/share/agent-harness/seats/codex-seat-skills.json
+.t3/codex-seats/builder/hooks.json
+.t3/codex-seats/lead/hooks.json
+{{ end -}}
+{{ end -}}

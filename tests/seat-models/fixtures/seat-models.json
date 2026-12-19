@@ -18,19 +18,7 @@
     "model": "claude-sonnet-5-5",
     "options": [{ "id": "effort", "value": "high" }]
   },
-  "planner": {
-    "label": "Opus 5.5 medium (via Claude Code)",
-    "instanceId": "seat-planner",
-    "model": "claude-opus-5-5",
-    "options": [{ "id": "effort", "value": "medium" }]
-  },
   "builder": {
-    "label": "Haiku 5.5 xhigh (via Claude Code)",
-    "instanceId": "seat-builder",
-    "model": "claude-haiku-5-5",
-    "options": [{ "id": "effort", "value": "xhigh" }]
-  },
-  "builder_small": {
     "label": "Haiku 5.5 xhigh (via Claude Code)",
     "instanceId": "seat-builder",
     "model": "claude-haiku-5-5",
@@ -48,18 +36,6 @@
     "model": "claude-haiku-5-5",
     "options": [{ "id": "effort", "value": "xhigh" }]
   },
-  "swarm_workers": {
-    "label": "Haiku 5.5 xhigh (via Claude Code)",
-    "instanceId": "seat-scout",
-    "model": "claude-haiku-5-5",
-    "options": [{ "id": "effort", "value": "xhigh" }]
-  },
-  "swarm_synthesis": {
-    "label": "Opus 5.5 medium (via Claude Code)",
-    "instanceId": "seat-planner",
-    "model": "claude-opus-5-5",
-    "options": [{ "id": "effort", "value": "medium" }]
-  },
   "reviewers": [
     {
       "name": "opus",
@@ -74,6 +50,13 @@
       "instanceId": "antigravity",
       "model": "gemini-4-neon",
       "options": [{ "id": "thought_level", "value": "medium" }]
+    },
+    {
+      "name": "astra",
+      "label": "GPT 6.3 Astra high (via Codex)",
+      "instanceId": "codex",
+      "model": "gpt-6.3-astra",
+      "options": [{ "id": "reasoningEffort", "value": "high" }]
     }
   ]
 }

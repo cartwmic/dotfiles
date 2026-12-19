@@ -609,7 +609,7 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
             (1, dict(split_fail=True), "marker-split-fail"),
             (2, dict(crash_fails=True), "crash-shard2-fail"),
             (3, dict(ord_fail="tests/shx"), "marker-tests/shx-fail"),
-            (4, dict(ord_fail="tests/seat-policy"), "marker-tests/seat-policy-fail"),
+            (4, dict(ord_fail="tests/release-skills"), "marker-tests/release-skills-fail"),
             (9, dict(ord_empty="ord1"), "exit 5"),
         ]:
             with self.subTest(n=n):

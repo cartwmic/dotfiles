@@ -64,7 +64,7 @@ EXPECTED_T3_REMINDERS = {   # one-off reminders Michael approved via Main on 202
     "t3-task-98d593db-9b83-48a4-b639-9b2b1d2ba989": "scheduled-task:98d593db-9b83-48a4-b639-9b2b1d2ba989",
 }
 REMOVED_STEWARDS = ("steward-email", "steward-backups", "steward-security", "steward-dotfiles-hygiene", "steward-alert", "steward-budget", "steward-homelab")
-SEAT_NAMES = ("coordinator", "lead", "planner", "builder", "builder_small", "scout")
+SEAT_NAMES = ("main", "coordinator", "lead", "builder", "scout", "computer")
 
 PRELUDE = r"""
 const os = require('node:os');

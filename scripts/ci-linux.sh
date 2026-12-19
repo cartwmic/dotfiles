@@ -532,8 +532,6 @@ python3 scripts/ci-par.py \
   tests/ci-install-tool \
   tests/ci-main-status-threads \
   'dot_local/share/session-recap:test_*.py' \
-  tests/seat-policy \
-  tests/seat-guard \
   tests/seat-models \
   tests/worktree-reap \
   tests/agent-scratch \

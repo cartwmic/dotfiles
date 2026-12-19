@@ -156,7 +156,6 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/rustdesk/` | RustDesk: the client-only setup on the work Mac and `configure_rustdesk.sh` on Linux with a systemd service. |
 | `tests/schedules-check/` | The retired schedules-check timer. |
 | `tests/seat-context/` | `seat-context`: what Claude Code loads for a seat in a folder. |
-| `tests/seat-policy/` | Conformance suite for the seat policy file `seats.json`. |
 | `tests/seed-op-connect-token/` | Seeding the Connect token (dot_local/user_scripts/executable_seed_op_connect_token.sh). |
 | `tests/session-cost/` | `session-cost`: the `sessionCost.enabled` gate, the collector and command end to end, the worker and pool sizes, and `session-cost workstreams`. |
 | `tests/session-keepalive/` | Black-box tests for dot_local/bin/executable_session-keepalive. |

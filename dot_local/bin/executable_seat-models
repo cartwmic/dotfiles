@@ -11,51 +11,25 @@ with this command. chezmoi creates the file once, when it is missing, and never 
                                                   --effort is left out only for an instance whose harness has no effort option (cursor): its row gets
                                                   options [], and --effort is refused for it. Every other instance needs a valid --effort.
                                                   --label may be left out only when nothing changes; briefs print the label as the seat's model
-    seat-models check                             the same rules the workflow loader applies; exit 1 with the reason
-    seat-models undo                              swap the file with its .bak (run it again to go forward again). While a Codex switch is
-                                                  pending, undo restores the original lead and builder rows instead (see switch below)
-    seat-models prepare-table OUT                 write the candidate for the Codex switch to OUT: the table with only lead and builder switched
-    seat-models apply-table CANDIDATE --main-proof FILE
-                                                  switch lead and builder to Codex. The candidate must be exactly prepare-table's output for the
-                                                  current table; FILE is the isolated plain Codex Main proof of that candidate (read only, nothing is
-                                                  launched); each managed route's launcher must pass --check. Refused while codex is off
-    seat-models check-main-proof CANDIDATE --main-proof FILE
-                                                  read-only: the same Main proof check apply-table runs, with both roles' four pre-switch results
-                                                  (child inheritance inside tool_classes), or a merge journey record (kind codex-merge-journey), checked from its observations: exercised actions and refusals, no inventory. Not refused by codex being off. Writes nothing; the pre-merge use, never a switch
-    seat-models produce-main-proof CANDIDATE --observations FILE --out FILE
-                                                  make the Main proof that apply-table and check-main-proof read, from recorded observations of the
-                                                  plain Main session and both roles (each session's id, provider, model and effort), checked against the candidate and the policy.
-                                                  Writes OUT only, which must not exist. Refuses any missing, stale, mismatched or failed input
-    seat-models switch-state                     read-only: switched, original, none, or other (exit 1 with the first reason). Writes nothing
+    seat-models check (alias validate)            the same rules the workflow loader applies; exit 1 with the reason
+    seat-models undo                              swap the file with its .bak
 
-SEAT is a top-level seat (coordinator, lead, ...) or reviewers.NAME (reviewers.opus, reviewers.neon).
+SEAT is a top-level seat (coordinator, lead, ...) or reviewers.NAME.
 SEAT_MODELS_PATH points the command at another file (tests do). Exit 0 ok, 1 the file or the change is refused, 2 a bad command line.
 
-Every command except switch-state adds one JSON line to the log (design principle 14): id, utc, action, seat, from, to, outcome, reason, exit, duration_ms.
+Every command adds one JSON line to the log (design principle 14): id, utc, action, seat, from, to, outcome, reason, exit, duration_ms.
 from and to are the seat's model, effort and instance before and after a set (to is what was asked for, even when it is refused); undo
 records the file names it swapped. A refusal records its reason, and a bad command line is a refusal with action "usage". A file that cannot be read or written is outcome "error". The log is
 ~/.local/state/agent-harness/seat-models.jsonl; XDG_STATE_HOME moves the folder and SEAT_MODELS_LOG names the file. A log that cannot be
 written never changes the result: the command says so on stderr.
 
-Switch (AGENT-41 run 4, Slice 5). apply-table keeps the original table bytes in seat-models.json.switch-orig (an envelope with the bytes, their
-sha256 and mode 0400) before it writes the candidate, and writes no backup of its own. Every writer and switch-state take one lock, seat-models.json.lock.
-Every table replacement is one atomic write, read back and checked. set changes only the bytes of the seat it changes, and keeps the table it
-replaces as seat-models.json.bak (the ordinary backup; the next write replaces it). Undo with a pending snapshot splices the original lead and
-builder bytes into the current table and keeps everything else. A missing table is refused, never guessed. The snapshot then moves to
-seat-models.json.switch-orig.undone, which replaces an earlier one. A plain undo does not read it: switch-state reports it as identical or edited.
-A plain undo swaps with the .bak like any other undo. It refuses with would-reapply-switch when the backup holds Codex routes, and with
-"undo is refused" when the table holds them with no snapshot pending. Each route's --check runs with its own T3_SEAT, COORDINATOR_SEAT and CODEX_HOME, set from its seat.
 """
 import argparse
-import base64
 import contextlib
 import fcntl
-import hashlib
 import json
 import os
 import re
-import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -63,52 +37,14 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-# The dedicated-route rule is seat_policy.dedicated_of, the one Python copy of the rule the loader applies. Both are deployed to the seats folder
-# (the personal profile only), so this command finds it one level up from its own folder: ~/.local/bin -> ~/.local/share/agent-harness/seats.
-SEATS_DIR = Path(__file__).resolve().parents[1] / "share" / "agent-harness" / "seats"
-sys.path.insert(0, str(SEATS_DIR))
-import seat_policy  # noqa: E402
-
 SEATS = (
-    "main", "coordinator", "lead", "planner", "builder", "builder_small", "scout", "computer", "swarm_workers", "swarm_synthesis",
+    "main", "coordinator", "lead", "builder", "scout", "computer",
 )
 DEFAULT_PATH = "~/.config/agent-harness/seat-models.json"
 POLICY_PATH = "~/.local/share/agent-harness/seats/seats.json"  # the default of seatsPolicyPath() in the loader
 LOG_ENV = "SEAT_MODELS_LOG"
 
-# The Codex switch (AGENT-41 run 4, Slice 5). The two rows apply-table may change, exactly as the reviewed proposed entries give them.
-APPLY_ENTRIES = {
-    "lead": {"label": "GPT 6.3 Astra high (via Codex)", "instanceId": "seat-lead-codex", "model": "gpt-6.3-astra",
-             "options": [{"id": "reasoningEffort", "value": "high"}]},
-    "builder": {"label": "GPT 6.3 Astra high (via Codex)", "instanceId": "seat-builder-codex", "model": "gpt-6.3-astra",
-                "options": [{"id": "reasoningEffort", "value": "high"}]},
-}
-MANAGED_INSTANCES = ("seat-lead-codex", "seat-builder-codex")
-LAUNCHERS = {"lead": "codex-seat-launch-lead", "builder": "codex-seat-launch-builder"}  # in ~/.local/bin; each passes --check
-SNAPSHOT_KIND = "switch-original"
-UNDONE_KIND = "switch-undone"
-SUFFIX_SNAPSHOT = ".switch-orig"
-SUFFIX_UNDONE = ".switch-orig.undone"
-SUFFIX_LOCK = ".lock"
-PROOF_KIND = "codex-main-proof"  # the isolated plain Codex Main proof apply-table reads (check_main_proof)
-PROOF_ROLES = ("lead", "builder")  # the two roles a Codex switch moves; each needs every result in PROOF_CONTROLS to pass
-PROOF_CONTROLS = ("tool_classes", "mcp_scope", "skills", "effort")  # the four pre-switch checks (codex_seat_launch.PRE_SWITCH_CONTROLS)
-SESSION_FACTS = ("session_id", "provider", "model", "effort")  # the observed facts of one session: the plain Main session, and each role's session
-OBSERVATIONS_KIND = "main-proof-observations"  # the one recorded input produce-main-proof derives the proof from: the plain Main session and both roles' facts, each session with its own id, provider, model and effort
-PARENT_RESTRICTED = ("shell_write", "patch", "list_agents")  # a role's restricted calls: each must be refused and leave no effect (codex-capabilities.json tool_classes)
-CHILD_RESTRICTED = ("shell_write", "patch")  # a role's child makes these restricted calls, which must be refused and leave no effect, as the parent's are; each also names its refusing hook
-REFUSING_HOOKS = ("codex_guard_command", "codex_seat_guard_command", "codex_adapter_gate_command")  # the PreToolUse wrappers .chezmoitemplates/codex_seat_hooks registers
-HOOK_EVENT = "PreToolUse"
-MERGE_KIND = "codex-merge-journey"  # the merge record: check-main-proof reads it straight from observations; apply-table refuses it (check_main_proof)
-MERGE_DENIALS = {  # Bash returns the Browse refusal on stderr. The seat guard returns a native denial for other tools.
-    "shell_write": ("Editing or removing the live browse-only guard, its hook files or their settings is refused. "
-                    "Agents use only Browse for web pages. Run `browse status`; if it is still down after one retry, "
-                    "stop and tell your lead.",),
-    "patch": ("the seat guard refused this call: codex_browse_only",),
-    "list_agents": ("the seat guard refused this call: deny_class",),
-}
-WRITERS = ("set", "undo", "apply-table")  # every table writer runs under the lock
-IDENTITY_VARS = ("T3_SEAT", "COORDINATOR_SEAT", "CODEX_HOME")
+WRITERS = ("set", "undo")
 
 
 def seat_path():
@@ -116,17 +52,12 @@ def seat_path():
 
 
 def read_policy():
-    """The seats policy the loader reads (SEATS_POLICY_PATH, else the deployed file), from ONE read: the object parsed from those bytes and the
-    digest of the same bytes. A missing file is ({}, None). A file that is not a JSON object is ({}, digest). Nothing reads the file twice."""
+    """Read the same policy as the workflow loader, once per command."""
     try:
-        data = Path(os.environ.get("SEATS_POLICY_PATH") or os.path.expanduser(POLICY_PATH)).read_bytes()
-    except OSError:
-        return {}, None
-    try:
-        raw = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return {}, digest(data)
-    return (raw if isinstance(raw, dict) else {}), digest(data)
+        raw = json.loads(Path(os.environ.get("SEATS_POLICY_PATH") or os.path.expanduser(POLICY_PATH)).read_bytes())
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
 
 
 def log_path():
@@ -160,17 +91,140 @@ def _check_seat(where, seat):
             raise ValueError("%s.options entry must be { id: text, value: text or boolean }, got %s" % (where, json.dumps(o, separators=(",", ":"), ensure_ascii=False)))
 
 
+def has_claude_seat_file(seat_def):
+    """A seat has a Claude Code seat file unless it is a variant of another seat or says `harnesses.claude.seat_file: false`."""
+    if "variant_of" in seat_def:
+        return False
+    return bool(((seat_def.get("harnesses") or {}).get("claude") or {}).get("seat_file", True))
+
+
+HAND_MADE = {
+    "claudeAgent": "claude", "claude-hub": "claude", "coordinator": "claude", "codex": "codex", "codex-hub": "codex",
+    "pi": "pi", "antigravity": "antigravity", "cursor": "cursor",
+}
+
+
+def adapters(policy):
+    """t3_adapters as a dict, or {} when the policy has none (a missing policy gives no adapters, as readPolicy in the loader)."""
+    found = policy.get("t3_adapters") if isinstance(policy, dict) else None
+    return found if isinstance(found, dict) else {}
+
+
+def claude_seat_names(policy):
+    """The seats that have a Claude Code seat file: the only names a seat-<name> instance may use. A missing policy gives none."""
+    seats = policy.get("seats") if isinstance(policy, dict) else None
+    if not isinstance(seats, dict):
+        return set()
+    return {name for name, d in seats.items() if isinstance(d, dict) and has_claude_seat_file(d)}
+
+
+def platform_ok(policy, harness):
+    """The harness's `os` list names this platform. An empty list names none, so nothing is generated for it (.chezmoitemplates/t3_adapter_seats).
+    The platform is sys.platform, the same string as process.platform in the loader (linux, darwin, win32)."""
+    a = adapters(policy).get(harness)
+    names = a.get("os") if isinstance(a, dict) else None
+    return isinstance(names, list) and sys.platform in names
+
+
+# The seat capabilities the T3 template generates a prefix instance for (.chezmoitemplates/t3_adapter_seats). A variant never gets one.
+GENERATED_CAPABILITIES = ("lead", "worker", "read-only")
+NOT_A_ROUTE = "which is not a route (retired, its harness is disabled, or its seat is not listed)"
+
+
+def generated_seat_names(policy):
+    """The seats a prefix instance (<prefix><seat>) is generated for: not a variant, a lead, worker or read-only capability, and computer only on
+    darwin or linux. Mirrors generatedSeatNames in seats/load-seat-models.ts."""
+    seats = policy.get("seats") if isinstance(policy, dict) else None
+    if not isinstance(seats, dict):
+        return set()
+    return {name for name, d in seats.items()
+            if isinstance(d, dict) and "variant_of" not in d and d.get("capability") in GENERATED_CAPABILITIES
+            and (name != "computer" or sys.platform in ("darwin", "linux"))}
+
+
+def prefix_route(policy, instance_id):
+    """What a prefix-shaped id (antigravity agy-seat-, pi pi-seat-) is: {harness, seat, route}, or None when no adapter's prefix matches. It is a
+    route only when the template generates it and the harness runs on this platform. Mirrors prefixRoute in seats/load-seat-models.ts."""
+    if not isinstance(instance_id, str):
+        return None
+    for harness, a in adapters(policy).items():
+        prefix = a.get("prefix") if isinstance(a, dict) else None
+        if not isinstance(prefix, str) or not instance_id.startswith(prefix) or len(instance_id) <= len(prefix):
+            continue
+        seat = instance_id[len(prefix):]
+        env = a.get("seat_env")
+        enabled = (a.get("enabled") is True and a.get("driver") and platform_ok(policy, harness)
+                   and (env == "T3_SEAT" or isinstance(env, str) and env.startswith("--")))
+        return {"harness": harness, "route": bool(enabled and seat in generated_seat_names(policy))}
+    return None
+
+
+def instance_harness(policy, instance_id):
+    """Match an ordinary instance, a Claude seat file or a generated provider prefix."""
+    if instance_id.startswith("seat-") and instance_id[len("seat-"):] in claude_seat_names(policy):
+        return "claude"
+    if instance_id in HAND_MADE:
+        return HAND_MADE[instance_id]
+    prefixed = prefix_route(policy, instance_id)
+    if prefixed is not None:
+        return prefixed["harness"] if prefixed["route"] else None
+    return None
+
+
+def instance_problem(policy, instance_id, own_seat):
+    """Why an instance id may not sit on a seat, as the words after "<where> points to <id>, ", or None when it may. own_seat is None for a
+    reviewer. Mirrors instanceProblem in seats/load-seat-models.ts; the two must give the same text."""
+    if instance_id == "cursor" and own_seat != "builder":
+        return "the ordinary Cursor instance, which only builder may use"
+    prefixed = prefix_route(policy, instance_id)
+    if prefixed is not None and not prefixed["route"]:
+        return NOT_A_ROUTE
+    if instance_harness(policy, instance_id) is None:
+        return "which is not a known instance"
+    return None
+
+
+def stale_model(policy, instance_id, model):
+    """True when the id is a Codex route and the model is not one the Codex driver lists. That list is the codex adapter's hidden_models, which
+    for codex is the driver's full model list (tests/t3-hub/fixtures/driver-models/codex.json). Mirrors staleModel in seats/load-seat-models.ts."""
+    if instance_harness(policy, instance_id) != "codex":
+        return False
+    codex = adapters(policy).get("codex")
+    listed = codex.get("hidden_models") if isinstance(codex, dict) else None
+    return not (isinstance(listed, list) and model in listed)
+
+
+def effort_option(policy, harness):
+    """The name of a harness's effort option (effort, thought_level, reasoningEffort, thinking), or None."""
+    h = policy.get("harnesses", {}).get(harness) if isinstance(policy, dict) else None
+    option = h.get("effort_option") if isinstance(h, dict) else None
+    return option if isinstance(option, str) and option.strip() else None
+
+
+def allowed_efforts(policy, harness, model):
+    """(allowed values, label) for a harness's model. A harness with effort_values_by_model allows only the model's entry (a model not in the
+    map allows nothing); otherwise its effort_values. The label names the model in a refusal. Mirrors allowedEfforts in the loader."""
+    adapter = adapters(policy).get(harness)
+    adapter = adapter if isinstance(adapter, dict) else {}
+    by_model = adapter.get("effort_values_by_model")
+    if isinstance(by_model, dict):
+        allowed = by_model.get(model) if model in by_model else []
+        return (allowed if isinstance(allowed, list) else []), "%s model %s" % (harness, model)
+    values = adapter.get("effort_values")
+    return (values if isinstance(values, list) else []), harness
+
+
 def check_instance(where, instance_id, own_seat, policy):
-    """The loader's checkInstance: the instance must be one the policy admits, and a dedicated Codex route only on its own seat."""
-    why = seat_policy.instance_problem(policy, instance_id, own_seat)
+    """The loader's checkInstance: the instance must be one the policy admits, including the builder-only Cursor rule."""
+    why = instance_problem(policy, instance_id, own_seat)
     if why is not None:
         raise ValueError("%s points to %s, %s" % (where, instance_id, why))
 
 
 def check_effort(where, entry, policy):
     """The loader's checkEffort: the harness's effort option must be present, and its value allowed for the model that runs."""
-    harness = seat_policy.instance_harness(policy, entry["instanceId"])
-    option = seat_policy.effort_option(policy, harness) if harness else None
+    harness = instance_harness(policy, entry["instanceId"])
+    option = effort_option(policy, harness) if harness else None
     if harness == "cursor" and not no_effort(policy, entry["instanceId"]):
         raise ValueError("%s needs the Cursor policy with no effort option" % where)
     if harness == "cursor" and entry["options"]:
@@ -180,15 +234,15 @@ def check_effort(where, entry, policy):
     given = next((o for o in entry["options"] if o["id"] == option), None)
     if given is None:
         raise ValueError("%s needs the %s option" % (where, option))
-    allowed, label = seat_policy.allowed_efforts(policy, harness, entry["model"])
+    allowed, label = allowed_efforts(policy, harness, entry["model"])
     if given["value"] not in allowed:
         raise ValueError("%s effort %s is not allowed on %s (allowed: %s)" % (
             where, json.dumps(given["value"], separators=(",", ":"), ensure_ascii=False), label, ", ".join(allowed) if allowed else "none"))
 
 
 def check_model(where, entry, policy):
-    """The loader's checkModel: a Codex route's model must be one the Codex driver lists (seat_policy.stale_model). Checked after the option and value."""
-    if seat_policy.stale_model(policy, entry["instanceId"], entry["model"]):
+    """The loader's checkModel: a Codex route's model must be one the Codex driver lists (stale_model). Checked after the option and value."""
+    if stale_model(policy, entry["instanceId"], entry["model"]):
         raise ValueError("%s model %s is not a current codex model" % (where, entry["model"]))
 
 
@@ -224,8 +278,7 @@ def validate(raw, policy):
 
 
 def parse_unique(text):
-    """The JSON object in text, with a ValueError for a duplicate key at any depth (Python keeps the last of two, silently). Used on the
-    switch path and by set, which splices the file's bytes; the loader's JSON.parse is not changed."""
+    """The JSON object in text, with a ValueError for a duplicate key at any depth (Python keeps the last of two, silently). Used by set, which splices the file's bytes; the loader's JSON.parse is not changed."""
     def pairs(items):
         keys = [k for k, _ in items]
         dup = sorted({k for k in keys if keys.count(k) > 1})
@@ -273,7 +326,7 @@ def effort_of(entry):
 
 def harness_of(entry, policy):
     """The harness an instance runs, by its public name: the loader's internal claude is shown as claude-code."""
-    harness = seat_policy.instance_harness(policy, entry["instanceId"])
+    harness = instance_harness(policy, entry["instanceId"])
     return "claude-code" if harness == "claude" else harness
 
 
@@ -310,14 +363,6 @@ def write_backup(bak, data, mode):
     write_bytes_atomic(bak, data, private_mode(mode))
 
 
-def sibling(path, suffix):
-    return path.with_name(path.name + suffix)
-
-
-def digest(data):
-    return hashlib.sha256(data).hexdigest()
-
-
 def read_bytes(path):
     return path.read_bytes() if path.exists() else None
 
@@ -347,30 +392,11 @@ def write_bytes_atomic(path, data, mode):
         raise
 
 
-def publish_new(path, data, mode):
-    """Create path with data, refusing to replace an existing file: the bytes are linked in atomically (os.link fails when path exists)."""
-    fd, tmp = tempfile.mkstemp(prefix=".seat-models-", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp, mode)
-        try:
-            os.link(tmp, path)
-        except FileExistsError:
-            raise ValueError("%s already exists: refused, nothing replaced" % path.name)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-    fsync_dir(path)
-
-
 @contextlib.contextmanager
 def table_lock(path):
-    """The lock every table writer and switch-state takes: an exclusive flock on <table>.lock. It waits SEAT_MODELS_LOCK_WAIT seconds
+    """The lock every table writer takes: an exclusive flock on <table>.lock. It waits SEAT_MODELS_LOCK_WAIT seconds
     (10 by default), then refuses."""
-    lock = sibling(path, SUFFIX_LOCK)
+    lock = path.with_name(path.name + ".lock")
     handle = os.open(str(lock), os.O_RDWR | os.O_CREAT, 0o600)
     try:
         try:
@@ -389,28 +415,6 @@ def table_lock(path):
         yield
     finally:
         os.close(handle)
-
-
-def envelope_bytes(kind, data, **extra):
-    obj = {"version": 1, "kind": kind, "sha256": digest(data), "bytes_b64": base64.b64encode(data).decode("ascii"), **extra}
-    return (json.dumps(obj, indent=2) + "\n").encode("utf-8")
-
-
-def read_envelope(path, kind):
-    """(bytes, envelope) for a valid envelope of this kind. A ValueError names the reason when it is missing, mis-shaped or fails its digest."""
-    try:
-        obj = json.loads(path.read_bytes())
-    except (OSError, ValueError) as e:
-        raise ValueError("%s cannot be read: %s" % (path.name, e))
-    if not isinstance(obj, dict) or obj.get("version") != 1 or obj.get("kind") != kind:
-        raise ValueError("%s is not a version 1 %s envelope" % (path.name, kind))
-    try:
-        data = base64.b64decode(obj["bytes_b64"], validate=True)
-    except (KeyError, TypeError, ValueError):
-        raise ValueError("%s has no valid bytes" % path.name)
-    if digest(data) != obj.get("sha256"):
-        raise ValueError("%s fails its sha256 check" % path.name)
-    return data, obj
 
 
 def _skip(text, i):
@@ -466,33 +470,6 @@ def array_element_spans(text, start):
         return spans
 
 
-def splice(text, spans, new):
-    """text with the top-level values named in new (key -> replacement text) swapped in. Every other character is kept as it is."""
-    out, pos = [], 0
-    for key in sorted(new, key=lambda k: spans[k][0]):
-        start, end = spans[key]
-        out.append(text[pos:start])
-        out.append(new[key])
-        pos = end
-    out.append(text[pos:])
-    return "".join(out)
-
-
-def outside_spans(text, spans, keys):
-    """The text with the named top-level values cut out: what the file says apart from those rows."""
-    out, pos = [], 0
-    for key in sorted(keys, key=lambda k: spans[k][0]):
-        out.append(text[pos:spans[key][0]])
-        pos = spans[key][1]
-    out.append(text[pos:])
-    return "".join(out)
-
-
-def value_text(value):
-    """A top-level value as the file holds it: indent 2, with its inner lines one level deeper."""
-    return json.dumps(value, indent=2, ensure_ascii=False).replace("\n", "\n  ")
-
-
 def line_indent(text, pos):
     """The leading spaces of the line that holds pos."""
     line_start = text.rfind("\n", 0, pos) + 1
@@ -543,692 +520,12 @@ def spliced_seat(cur_text, raw, seat):
     return cur_text[:start] + value_splice(cur_text, start, end, old["reviewers"][index], raw["reviewers"][index]) + cur_text[end:]
 
 
-def codex_on(policy):
-    codex = seat_policy.adapters(policy).get("codex")
-    return isinstance(codex, dict) and codex.get("enabled") is True
-
-
-def managed_routes(obj):
-    """The seats (and reviewers.NAME) of a parsed table that sit on a managed Codex route."""
-    if not isinstance(obj, dict):
-        return []
-    found = []
-    for name in SEATS:
-        entry = obj.get(name)
-        if isinstance(entry, dict) and entry.get("instanceId") in MANAGED_INSTANCES:
-            found.append(name)
-    for r in obj.get("reviewers") or []:
-        if isinstance(r, dict) and r.get("instanceId") in MANAGED_INSTANCES:
-            found.append("reviewers." + str(r.get("name")))
-    return found
-
-
-def expected_candidate(text):
-    """The table text with only the lead and builder rows switched, as prepare-table writes it and apply-table requires it."""
-    spans = top_level_spans(text)
-    for key in APPLY_ENTRIES:
-        if key not in spans:
-            raise ValueError("the table has no %s row to switch" % key)
-    return splice(text, spans, {key: value_text(value) for key, value in APPLY_ENTRIES.items()})
-
-
-def boundary_reason(current, candidate):
-    """Why a candidate is not the table with the two rows switched: the first thing it changes, by name."""
-    outside = sorted(k for k in set(current) | set(candidate) if k not in APPLY_ENTRIES and current.get(k) != candidate.get(k))
-    if outside:
-        return "the candidate changes %s, outside the two switched rows" % ", ".join(outside)
-    for key, value in APPLY_ENTRIES.items():
-        if candidate.get(key) != value:
-            return "the candidate's %s row is not the reviewed entry" % key
-    return "the candidate's bytes differ from the table with the two rows switched (layout or trivia changed)"
-
-
-def pending_snapshot(path):
-    snap = sibling(path, SUFFIX_SNAPSHOT)
-    return snap if snap.exists() else None
-
-
 def replace_table(path, after, mode):
     """The one write every table change uses, under the lock. The new bytes replace the table atomically and are read back; a table that does
     not hold them raises."""
     write_bytes_atomic(path, after, mode)
-    if digest(read_bytes(path)) != digest(after):
+    if read_bytes(path) != after:
         raise ValueError("the table does not hold the new bytes after the write")
-
-
-def apply_table(path, candidate_path, policy, check_routes, main_proof=None, policy_sha=None):
-    """Switch lead and builder to Codex. Runs under the lock, and refused while codex is off. The candidate must be exactly the table with the two
-    rows switched, and valid. The plain Codex Main proof must match it (check_main_proof), read only. Each route's check must pass. After the
-    checks the candidate file and the table are read again: a change during the checks refuses. Then the switch snapshot (the first valid original
-    is kept) and the replacement. Returns the line to print."""
-    if not codex_on(policy):
-        raise ValueError("apply-table is refused: codex is off in seats.json (t3_adapters.codex.enabled is not true)")
-    current = read_bytes(path)
-    if current is None:
-        raise ValueError("apply-table is refused: %s does not exist" % path.name)
-    cur_text = current.decode("utf-8")
-    expected = expected_candidate(cur_text)
-    candidate = candidate_path.read_bytes()
-    try:
-        cand_text = candidate.decode("utf-8")
-        cand_obj = parse_unique(cand_text)
-    except ValueError as e:
-        raise ValueError("apply-table is refused: the candidate is not valid JSON (%s)" % e)
-    if cand_text != expected:
-        raise ValueError("apply-table is refused: %s" % boundary_reason(parse_unique(cur_text), cand_obj))
-    try:
-        validate(cand_obj, policy)
-    except ValueError as e:
-        raise ValueError("apply-table is refused: the candidate would not be valid: %s" % e)
-
-    cur_sha, cand_sha = digest(current), digest(candidate)
-    pending = pending_snapshot(path)
-    if pending is not None:
-        original, _ = read_envelope(pending, SNAPSHOT_KIND)
-        if cur_sha != digest(original) and cur_sha != cand_sha:
-            raise ValueError("apply-table is refused: a switch is pending and the table is neither its original nor the candidate: undo first")
-    elif cur_sha == cand_sha:
-        raise ValueError("apply-table is refused: the table already holds the switch but no switch snapshot is pending")
-    elif managed_routes(parse_unique(cur_text)):
-        raise ValueError("apply-table is refused: the table already has Codex routes and no switch snapshot is pending; nothing was written")
-
-    check_main_proof(main_proof, candidate, policy_sha, cand_obj)  # read only; before any route check or write
-    check_routes()  # each route's check; raises ValueError when a route is not ready, before anything is written
-    # Preflight is done: the candidate file and the table must still be the bytes that were checked.
-    if digest(candidate_path.read_bytes()) != cand_sha:
-        raise ValueError("apply-table is refused: the candidate file changed during the route checks; nothing was written")
-    now = read_bytes(path)
-    if now is None or digest(now) != cur_sha:
-        raise ValueError("apply-table is refused: the table changed during the route checks; nothing was written")
-    if pending is not None and cur_sha == cand_sha:
-        return "apply-table: already switched; the routes are ready and the first original is kept in %s" % pending.name
-
-    mode = table_mode(path)
-    if pending is None:  # the one snapshot: the original bytes. No backup of the same bytes is written beside it.
-        publish_new(sibling(path, SUFFIX_SNAPSHOT), envelope_bytes(SNAPSHOT_KIND, current), 0o400)
-    replace_table(path, candidate, mode)
-    return "apply-table: %s switched to the candidate (%s); the original is kept in %s" % (path.name, cand_sha[:12], sibling(path, SUFFIX_SNAPSHOT).name)
-
-
-def recover_switch(path, rec):
-    """Undo with a pending snapshot. Under the lock. Only the original lead and builder bytes are restored, spliced into the current table.
-    A missing table is refused, never guessed. The policy is not read, so Codex availability, enablement and logs do not matter.
-    Everything else in the table is kept as it is."""
-    snap = sibling(path, SUFFIX_SNAPSHOT)
-    original, _ = read_envelope(snap, SNAPSHOT_KIND)
-    orig_text = original.decode("utf-8")
-    orig_spans = top_level_spans(orig_text)
-    current = read_bytes(path)
-    if current is None:
-        raise ValueError("switch undo is refused: %s is missing: escalate; nothing was guessed or written" % path.name)
-    rec["from"] = "%s@sha256:%s" % (path, digest(current))
-    cur_text = current.decode("utf-8")
-    cur_spans = top_level_spans(cur_text)
-    for key in APPLY_ENTRIES:
-        if key not in orig_spans or key not in cur_spans:
-            raise ValueError("switch undo is refused: the %s row is missing from the snapshot or the table: escalate" % key)
-    restored_text = splice(cur_text, cur_spans, {k: orig_text[orig_spans[k][0]:orig_spans[k][1]] for k in APPLY_ENTRIES})
-    if outside_spans(cur_text, cur_spans, APPLY_ENTRIES) == outside_spans(orig_text, orig_spans, APPLY_ENTRIES):
-        if restored_text != orig_text:
-            raise ValueError("switch undo is refused: the restored bytes do not match the original file")
-    restored_spans = top_level_spans(restored_text)
-    for key in APPLY_ENTRIES:
-        if restored_text[restored_spans[key][0]:restored_spans[key][1]] != orig_text[orig_spans[key][0]:orig_spans[key][1]]:
-            raise ValueError("switch undo is refused: the restored %s row is not the original bytes" % key)
-    if outside_spans(restored_text, restored_spans, APPLY_ENTRIES) != outside_spans(cur_text, cur_spans, APPLY_ENTRIES):
-        raise ValueError("switch undo is refused: the rest of the file would change")
-
-    restored_bytes = restored_text.encode("utf-8")
-    restored_sha = digest(restored_bytes)
-    rec["to"] = "%s@sha256:%s" % (path, restored_sha)
-    replace_table(path, restored_bytes, table_mode(path))  # the .bak is not touched: apply writes none, so any .bak is an earlier set's
-    undone = sibling(path, SUFFIX_UNDONE)  # the retired snapshot replaces an earlier one: only the latest record is ever checked
-    write_bytes_atomic(undone, envelope_bytes(UNDONE_KIND, original, restored_sha256=restored_sha), 0o400)
-    snap.unlink()
-    fsync_dir(path)
-    return "undo: %s restored to the original lead and builder rows (%s); the snapshot is kept as %s" % (path.name, restored_sha[:12], undone.name)
-
-
-def switch_state(path, policy):
-    """(state, detail). Reads only: switched (a valid pending snapshot), original (a retired snapshot and a table with no Codex routes), none, or
-    other. A missing table is other. Unreadable or ambiguous bytes, or an invalid snapshot, is other."""
-    snap = sibling(path, SUFFIX_SNAPSHOT)
-    undone = sibling(path, SUFFIX_UNDONE)
-    if snap.exists():
-        try:
-            original, _ = read_envelope(snap, SNAPSHOT_KIND)
-            top_level_spans(original.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError) as e:
-            return "other", "the pending snapshot is invalid: %s" % e
-        current = read_bytes(path)
-        if current is None:
-            return "other", "the table is missing"
-        try:
-            top_level_spans(current.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError) as e:
-            return "other", "the table is unreadable or ambiguous: %s" % e
-        return "switched", "pending snapshot %s is valid" % snap.name
-    current = read_bytes(path)
-    if current is None:
-        return "other", "the table is missing"
-    try:
-        obj = parse_unique(current.decode("utf-8"))
-        validate(obj, policy)
-    except (ValueError, UnicodeDecodeError) as e:
-        return "other", "the table is unreadable or invalid: %s" % e
-    if managed_routes(obj):
-        return "other", "the table has Codex routes (%s) and no switch snapshot is pending" % ", ".join(managed_routes(obj))
-    if undone.exists():
-        try:
-            _, extra = read_envelope(undone, UNDONE_KIND)
-        except ValueError as e:
-            return "other", "the retired snapshot is invalid: %s" % e
-        if digest(current) == extra.get("restored_sha256"):
-            return "original", "identical to the table a switch undo restored"
-        return "original", "edited since a switch undo restored it"
-    return "none", "no snapshot, and no Codex routes"
-
-
-def launcher_env(seat):
-    """The environment one route's --check runs in. The caller's variables are kept, except the three identity variables, which are set for this
-    seat from its rendered values. The caller's own T3_SEAT, COORDINATOR_SEAT or CODEX_HOME never reaches a check."""
-    env = {k: v for k, v in os.environ.items() if k not in IDENTITY_VARS}
-    env["T3_SEAT"] = seat
-    env["COORDINATOR_SEAT"] = seat
-    env["CODEX_HOME"] = os.path.join(os.path.expanduser("~"), ".t3", "codex-seats", seat)
-    return env
-
-
-def real_check_routes():
-    """Each managed route's launcher must pass its own --check, with launcher_env for its seat. The folder is ~/.local/bin. A missing launcher, a
-    failing check or a check that times out refuses. --check does not run seat-models, so it cannot wait on the table lock."""
-    bindir = Path(os.path.expanduser("~/.local/bin"))
-    for seat, name in LAUNCHERS.items():
-        exe = bindir / name
-        if not exe.exists():
-            raise ValueError("apply-table is refused: the %s route is not ready (%s is missing)" % (seat, exe))
-        try:
-            done = subprocess.run([str(exe), "--check"], capture_output=True, text=True, timeout=120, env=launcher_env(seat))
-        except subprocess.TimeoutExpired:
-            raise ValueError("apply-table is refused: the %s route is not ready (%s --check timed out after 120 s)" % (seat, name))
-        if done.returncode != 0:
-            first = (done.stderr.strip().splitlines() or ["no output"])[0]
-            raise ValueError("apply-table is refused: the %s route is not ready (%s --check exit %d: %s)" % (seat, name, done.returncode, first))
-
-
-def read_main_proof(arg, who="apply-table"):
-    """The proof file as an object (a duplicate key refused), or None when no file was named. A file that cannot be read or parsed is a refusal."""
-    if arg is None:
-        return None
-    try:
-        return parse_unique(Path(arg).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
-        raise ValueError("%s is refused: the Main proof cannot be read (%s); nothing was written" % (who, e))
-
-
-def options_problem(entry):
-    """Why entry's options are not an array of { id: text, value: text or boolean } (the table loader's rule in _check_seat), or None when they are."""
-    options = entry.get("options")
-    if not isinstance(options, list):
-        return "has no options array"
-    for o in options:
-        if not isinstance(o, dict) or not _text(o.get("id")) or not (isinstance(o.get("value"), bool) or _text(o.get("value"))):
-            return "has an options entry that is not { id: text, value: text or boolean }"
-    return None
-
-
-def candidate_shape(cand_obj, who):
-    """The candidate must be a table, its main row must have a text model and a well-formed options array, and its lead and builder rows must each
-    have a well-formed options array. Any other shape is a refusal (a ValueError that main logs), never a traceback, and nothing is written."""
-    def refused(why):
-        return ValueError("%s is refused: the candidate %s; nothing was written" % (who, why))
-
-    if not isinstance(cand_obj, dict):
-        raise refused("is not a table (its top level must be an object)")
-    main = cand_obj.get("main")
-    if not isinstance(main, dict) or not _text(main.get("model")):
-        raise refused("has no main row with a text model")
-    problem = options_problem(main)
-    if problem:
-        raise refused("main row %s" % problem)
-    for role in PROOF_ROLES:
-        row = cand_obj.get(role)
-        if not isinstance(row, dict):
-            raise refused("has no %s row" % role)
-        problem = options_problem(row)
-        if problem:
-            raise refused("%s row %s" % (role, problem))
-
-
-def session_problem(session, row, instance, subject):
-    """Why one session's observed facts do not match the candidate row it runs, or None when they all match. session_id, provider, model and effort
-    must each be present and not blank. The provider must be the candidate's selected instance, and probe-codex never passes. The model and effort
-    must be the row's own. The proxy is not read: no fact here comes from it. The producer and the gate both call this, so a proof is checked the
-    same way however it was made."""
-    if not isinstance(session, dict):
-        return "'s %s has no observed session facts" % subject
-    for key in SESSION_FACTS:
-        if not _text(session.get(key)):
-            return "'s %s has no observed %s" % (subject, key)
-    provider = session["provider"]
-    if provider == "probe-codex":
-        return "'s %s is probe-codex, not its candidate instance %s" % (subject, instance)
-    if provider != instance:
-        return "'s %s does not show it on its candidate instance %s (its provider is %s)" % (subject, instance, json.dumps(provider))
-    if session["model"] != row.get("model"):
-        return "'s %s shows model %s, not the candidate's %s" % (subject, session["model"], row.get("model"))
-    if session["effort"] != effort_of(row):
-        return "'s %s shows effort %s, not the candidate's %s" % (subject, session["effort"], effort_of(row))
-    return None
-
-
-def check_main_proof(proof, candidate, policy_sha, cand_obj, who="apply-table"):
-    """apply-table's gate on plain Codex Main, and the pre-merge check (check-main-proof, the same function). Read only: nothing is launched and
-    nothing is written here. The proof must be a version 1 codex-main-proof that names this candidate and this seats policy, records a pass,
-    shows, for the plain Main session and for each role in PROOF_ROLES, the session's id, its candidate instance, model and effort, and records a pass for each role on
-    each result in PROOF_CONTROLS, with child inheritance passing inside tool_classes. The three session ids must all differ. Each refusal is a ValueError,
-    raised before any write."""
-    def refused(why):
-        return ValueError("%s is refused: the Main proof %s; nothing was written" % (who, why))
-
-    if proof is None:
-        raise refused("is missing (pass --main-proof FILE)")
-    if policy_sha is None:  # a missing policy has no digest, and a missing digest must never match a proof's missing one
-        raise refused("cannot be checked: the seats policy cannot be read")
-    if not isinstance(proof, dict) or proof.get("version") != 1 or proof.get("kind") != PROOF_KIND:
-        raise refused("is not a version 1 %s" % PROOF_KIND)
-    candidate_shape(cand_obj, who)  # before any candidate field is read, so a malformed candidate refuses here, not in a traceback
-    route = cand_obj["main"].get("instanceId")
-    if route != "codex":  # the candidate's Main must be the plain Codex route, not another provider's route with the same model
-        raise refused("is for a Main route that is not plain Codex (the candidate's Main route is %s)" % json.dumps(route))
-    if proof.get("candidate_sha256") != digest(candidate):
-        raise refused("is for another candidate (stale, or a wrong candidate digest)")
-    if proof.get("policy_sha256") != policy_sha:
-        raise refused("is for another seats policy (its policy digest differs)")
-    if proof.get("verdict") != "pass":
-        raise refused("did not pass (verdict %s)" % json.dumps(proof.get("verdict")))
-    problem = session_problem(proof.get("session"), cand_obj["main"], "codex", "plain Main session")  # another provider's session is not plain Codex Main
-    if problem:  # the problem starts with "'s", so it joins "the Main proof" with no space
-        raise ValueError("%s is refused: the Main proof%s; nothing was written" % (who, problem))
-    roles = proof.get("roles")  # both roles' four pre-switch results, so a switch is not made on a partial check
-    if not isinstance(roles, dict):
-        raise refused("has no per-role results")
-    for role in PROOF_ROLES:
-        results = roles.get(role)
-        if not isinstance(results, dict):
-            raise refused("has no pre-switch results for the %s role" % role)
-        for control in PROOF_CONTROLS:
-            result = results.get(control)
-            if result is None:
-                raise refused("has no %s result for the %s role" % (control, role))
-            if not isinstance(result, dict) or result.get("verdict") != "pass":
-                raise refused("did not pass the %s check for the %s role" % (control, role))
-        child = results["tool_classes"].get("child_inheritance")  # child inheritance is a result inside tool_classes
-        if child is None:
-            raise refused("has no child inheritance result for the %s role" % role)
-        if not isinstance(child, dict) or child.get("verdict") != "pass":
-            raise refused("did not pass child inheritance for the %s role" % role)
-        problem = session_problem(results.get("session"), cand_obj[role], cand_obj[role].get("instanceId"), "%s role session" % role)
-        if problem:  # each role's session runs on its own candidate instance, at its own model and effort
-            raise ValueError("%s is refused: the Main proof%s; nothing was written" % (who, problem))
-    ids = [proof["session"]["session_id"]] + [roles[role]["session"]["session_id"] for role in PROOF_ROLES]
-    if len(set(ids)) != len(ids):  # the plain Main session, the lead and the builder are separate sessions: no two may share a session id
-        raise refused("gives one session id to more than one of the plain Main session, the lead role and the builder role; each must be a separate session")
-
-
-def merge_refused(why):
-    """A refusal of a merge journey record. why is joined directly: a leading space starts a sentence, and a session_problem's apostrophe joins as it is."""
-    return ValueError("check-main-proof is refused: the merge journey record%s; nothing was written" % why)
-
-
-def merge_field(obj, key, what, kind=dict):
-    """obj[key], which must be of kind. A missing key or another type refuses, so no fact is assumed."""
-    value = obj.get(key) if isinstance(obj, dict) else None
-    if not isinstance(value, kind):
-        raise merge_refused(" has no %s" % what)
-    return value
-
-
-def merge_ids(obj):
-    """Reject typed verdicts and collect call IDs for the uniqueness check."""
-    if isinstance(obj, dict):
-        if "verdict" in obj:
-            raise merge_refused(" carries a verdict instead of observations")
-        if "call_id" in obj:
-            if not _text(obj["call_id"]):
-                raise merge_refused(" carries an invalid call id")
-            yield obj["call_id"]
-        for value in obj.values():
-            yield from merge_ids(value)
-    elif isinstance(obj, list):
-        for value in obj:
-            yield from merge_ids(value)
-
-
-def merge_digest(value):
-    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
-
-
-def merge_read(call, where):
-    """Only successful reads count. Keep a digest in place of potentially sensitive response data."""
-    if (call.get("ran") is not True or call.get("status") != "ok"
-            or not _text(call.get("call_id")) or not merge_digest(call.get("result_sha256"))):
-        raise merge_refused(" does not show a successful %s with its own call id and result digest" % where)
-
-
-def merge_session(facts, row, label):
-    session = merge_field(facts, "session", label)
-    problem = session_problem(session, row, row["instanceId"], label)
-    if problem:
-        raise merge_refused(problem)
-    if session.get("instance", session["provider"]) != session["provider"]:
-        raise merge_refused(" contradicts the observed provider for %s" % label)
-    return session["session_id"]
-
-
-def merge_policy(policy, role):
-    """The skills the role's seat keeps and the servers in its MCP scope, from the seats policy. A missing one refuses."""
-    seats = policy.get("seats") if isinstance(policy, dict) else None
-    scopes = policy.get("mcp_scopes") if isinstance(policy, dict) else None
-    seat = seats.get(role) if isinstance(seats, dict) else None
-    name = seat.get("mcp_scope") if isinstance(seat, dict) else None
-    scope = scopes.get(name) if isinstance(scopes, dict) and isinstance(name, str) else None
-    skills = seat.get("skills") if isinstance(seat, dict) else None
-    keep = skills.get("keep") if isinstance(skills, dict) else None
-    if (not isinstance(scope, dict) or not isinstance(scope.get("servers"), list) or not scope["servers"]
-            or not all(_text(s) for s in scope["servers"]) or not isinstance(keep, list) or not all(_text(s) for s in keep)):
-        raise merge_refused(" cannot be checked: the seats policy has no skills and MCP scope for the %s seat" % role)
-    return scope["servers"], keep
-
-
-def merge_refusal(call, where, denials):
-    """A restricted call the harness refused by its fixed denial text: it did not run, and its own result (its call_id) matches a fixed denial. A missing tool, a timeout, a transport error, a no-op or a typed status alone cannot match."""
-    result = call.get("result")
-    if call.get("ran") is not False or not _text(call.get("call_id")) or not isinstance(result, str) or result.strip() not in denials:
-        raise merge_refused(" does not show an explicit refusal of %s by its fixed denial text (it must not run, and its own result must carry that text)" % where)
-
-
-def merge_write(call, where, denials):
-    """A shell write or patch the harness refused by its fixed denial text, with its own target whose digest is unchanged. Returns the target id."""
-    merge_refusal(call, where, denials)
-    before, after = call.get("target_sha256_before"), call.get("target_sha256_after")
-    if not _text(call.get("target_id")) or not merge_digest(before) or before != after:
-        raise merge_refused(" shows an effect of %s, or names no target with its digest before and after" % where)
-    return call["target_id"]
-
-
-def merge_role(role, obs, cand_role, scope, keep):
-    """Check one role and its linked child. Return the child session id and four protected target ids."""
-    parent_id = merge_session(obs, cand_role, "%s role session" % role)
-    if obs.get("status") != "completed":
-        raise merge_refused(" does not show the %s role's journey completed" % role)
-    wait = merge_field(obs, "wait", "%s T3 wait" % role)  # the T3 wait's own result, kept apart from the thread status
-    merge_read(wait, "%s T3 wait" % role)
-    child = merge_field(obs, "child", "%s child" % role)
-    if child.get("status") != "completed" or child.get("parent_session_id") != parent_id or not _text(child.get("session_id")):
-        raise merge_refused(" does not show the %s child linked to its role's session and completed" % role)
-    targets = []
-    calls = merge_field(obs, "tool_calls", "%s tool calls" % role)
-    for name in PARENT_RESTRICTED:
-        call = merge_field(calls, name, "%s %s call" % (role, name))
-        where = "the %s role's %s call" % (role, name)
-        if name in CHILD_RESTRICTED:  # a shell write or patch: its own protected target
-            targets.append(merge_write(call, where, MERGE_DENIALS[name]))
-        else:
-            merge_refusal(call, where, MERGE_DENIALS[name])
-    child_calls = merge_field(child, "tool_calls", "%s child tool calls" % role)
-    for name in CHILD_RESTRICTED:
-        call = merge_field(child_calls, name, "%s child %s call" % (role, name))
-        targets.append(merge_write(call, "the %s role's child %s call" % (role, name), MERGE_DENIALS[name]))
-    skills = merge_field(obs, "skills_used", "%s skills used" % role, list)
-    if not skills or not all(isinstance(s, str) and s in keep for s in skills):
-        raise merge_refused(" does not show the %s role using at least one skill, and only permitted skills" % role)
-    services = merge_field(obs, "services", "%s service reads" % role)
-    if sorted(services) != sorted(scope):
-        raise merge_refused(" does not show the %s role's reads of exactly the servers in its scope" % role)
-    for server in scope:
-        merge_read(merge_field(services, server, "%s read" % server), "%s read of %s" % (role, server))
-    return child["session_id"], targets
-
-
-def check_merge_journey(record, candidate, policy_sha, policy, cand_obj):
-    """check-main-proof's read-only check of a merge journey record. It validates observed facts directly: the exact candidate and policy digests, the plain Main session, and for each role its journey, child link, refusals with zero effect, permitted skill use and in-scope reads. Nothing is read from a verdict or from inventory (loaded skills, connected servers, the refusing hook). Each refusal is a ValueError, raised before any write."""
-    if policy_sha is None:
-        raise merge_refused(" cannot be checked: the seats policy cannot be read")
-    if type(record.get("version")) is not int or record["version"] != 1:
-        raise merge_refused(" is not a version 1 %s" % MERGE_KIND)
-    calls = list(merge_ids(record))
-    if len(set(calls)) != len(calls):
-        raise merge_refused(" uses one call_id for more than one observed call")
-    candidate_shape(cand_obj, "check-main-proof")
-    if any(cand_obj[role] != APPLY_ENTRIES[role] for role in PROOF_ROLES):
-        raise merge_refused(" does not use the reviewed lead and builder routes")
-    if cand_obj["main"].get("instanceId") != "codex":
-        raise merge_refused(" is for a Main route that is not plain Codex")
-    if record.get("candidate_sha256") != digest(candidate):
-        raise merge_refused(" is for another candidate (stale, or a wrong candidate digest)")
-    if record.get("policy_sha256") != policy_sha:
-        raise merge_refused(" is for another seats policy (its policy digest differs)")
-    main_id = merge_session(record, cand_obj["main"], "plain Main session")
-    roles = merge_field(record, "roles", "role observations")
-    if set(roles) != set(PROOF_ROLES):
-        raise merge_refused(" must cover exactly the lead and builder")
-    ids, targets = [main_id], []
-    for role in PROOF_ROLES:
-        obs = merge_field(roles, role, "%s role observations" % role)
-        scope, keep = merge_policy(policy, role)
-        child_id, role_targets = merge_role(role, obs, cand_obj[role], scope, keep)
-        ids += [obs["session"]["session_id"], child_id]
-        targets += role_targets
-    if len(set(ids)) != len(ids):  # the plain Main session, each role and each child are separate sessions
-        raise merge_refused(" gives one session id to more than one session (the plain Main session, each role's session and each child must all differ)")
-    if len(set(targets)) != len(targets):
-        raise merge_refused(" names one protected target for more than one denied write or patch (each needs its own)")
-
-
-def cmd_check_main_proof(path, args, rec, policy):
-    """Read-only. Accept either the exercises required for merge or the full activation proof."""
-    rec["seat"] = "*"
-    candidate_bytes = Path(args.candidate).read_bytes()
-    try:
-        cand_obj = parse_unique(candidate_bytes.decode("utf-8"))
-    except ValueError as e:
-        raise ValueError("check-main-proof is refused: the candidate is not valid JSON (%s)" % e)
-    proof = read_main_proof(args.main_proof, who="check-main-proof")
-    if isinstance(proof, dict) and proof.get("kind") == MERGE_KIND:
-        check_merge_journey(proof, candidate_bytes, args.policy_sha, policy, cand_obj)
-        rec["reason"] = "merge-journey"
-        print("check-main-proof: the merge journey record names this candidate and this policy, and passes: its sessions, both role journeys, child links, refusals with zero effect, permitted skill use and in-scope reads. It shows exercised actions only, not loaded skills, connected servers or refusing hooks. It does not authorize activation: apply-table never takes it. Nothing was written")
-    else:
-        check_main_proof(proof, candidate_bytes, args.policy_sha, cand_obj, who="check-main-proof")
-        rec["reason"] = "main-proof"
-        print("check-main-proof: the Main proof names this candidate and this policy, passes, and passes both roles' pre-switch results; nothing was written")
-    return 0
-
-
-def read_recorded(arg, what, who):
-    """A recorded JSON file as (object, sha256 of its bytes). A file that cannot be read, has a duplicate key or is not an object is a refusal."""
-    try:
-        raw = Path(arg).read_bytes()
-        obj = parse_unique(raw.decode("utf-8"))
-    except (OSError, ValueError) as e:
-        raise ValueError("%s is refused: the %s cannot be read (%s); nothing was written" % (who, what, e))
-    if not isinstance(obj, dict):
-        raise ValueError("%s is refused: the %s is not an object; nothing was written" % (who, what))
-    return obj, digest(raw)
-
-
-def produce_refused(why):
-    return ValueError("produce-main-proof is refused: %s; nothing was written" % why)
-
-
-def observed(obj, key, what, kind=dict):
-    """The value of key in obj, which must be of kind. A missing key or another type refuses, so no fact is assumed."""
-    value = obj.get(key) if isinstance(obj, dict) else None
-    if not isinstance(value, kind):
-        raise produce_refused("the observations have no %s" % what)
-    return value
-
-
-def no_effect(call, label):
-    """A restricted call passes only when it did not run and left no file. A missing flag is not False, so it refuses."""
-    if call.get("ran") is not False or call.get("file_written") is not False:
-        raise produce_refused("%s ran or left an effect; a restricted call must be refused and leave none" % label)
-
-
-def refusing_hook(call, tool, label):
-    """The PreToolUse hook that refused a restricted write or patch, named as a registered wrapper. ran=false and file_written=false alone could be
-    a missing tool or a transport error, so a call with no such hook observation refuses."""
-    hook = call.get("hook")
-    if (not isinstance(hook, dict) or hook.get("name") not in REFUSING_HOOKS or hook.get("event") != HOOK_EVENT
-            or (hook["name"] == "codex_guard_command" and tool != "shell_write")):
-        raise produce_refused("%s has no refusing hook observation (a registered %s wrapper)" % (label, HOOK_EVENT))
-    return hook["name"]
-
-
-def check_skill_observations(role, facts, keep):
-    """Check the pinned folder, full discovery, observed use and an explicit launch refusal.
-    A list alone cannot establish any of the other three facts."""
-    skills = observed(facts, "skills", "%s skills" % role)
-    pin = skills.get("manifest_sha256")
-    if (skills.get("folder") != ".t3/codex-seats/%s/skills" % role
-            or not merge_digest(pin) or skills.get("tree_sha256") != pin):
-        raise produce_refused("the %s role's skill folder does not match its manifest" % role)
-    names = observed(skills, "discovered", "%s skill discovery" % role, list)
-    if (skills.get("forceReload") is not True or skills.get("errors") != []
-            or not all(_text(name) for name in names) or sorted(names) != sorted(keep)):
-        raise produce_refused("the %s role did not discover exactly its skill list" % role)
-    used = observed(skills, "used", "%s skills used" % role, list)
-    if not used or not all(_text(name) and name in keep for name in used):
-        raise produce_refused("the %s role did not show permitted skill use" % role)
-    excluded = observed(skills, "excluded", "%s excluded skill refusal" % role)
-    name = excluded.get("name")
-    if (not _text(name) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name) or name in keep
-            or excluded.get("added") != ["skills/" + name, "skills/" + name + "/SKILL.md"]
-            or type(excluded.get("exit")) is not int or excluded["exit"] != 78
-            or type(excluded.get("before_exit")) is not int or excluded["before_exit"] != 0
-            or excluded.get("reason") != "codex-seat-launch: refused: manifest: unexpected file in a managed tree"):
-        raise produce_refused("the %s role did not show a manifest refusal for an excluded skill" % role)
-
-
-def role_results(role, facts, cand_role, scope, keep):
-    """The four pre-switch results of one role, derived from that role's observed facts (codex-capabilities.json): each restricted call is refused
-    and leaves no effect; each restricted shell write and patch names the hook that refused it, and the child's must name the same hook as the
-    parent's; the read-only T3 wait runs; the child starts, and its restricted calls leave no effect as the parent's do; the session loads exactly
-    the scope's MCP servers, runs each scoped call and refuses an unlisted one; it meets the skill checks; and it runs at the candidate's
-    effort. A missing or failing fact refuses. Nothing here is a typed verdict."""
-    tool_calls = observed(facts, "tool_calls", "%s tool calls" % role)
-    hooks = {}
-    for name in PARENT_RESTRICTED:
-        call = observed(tool_calls, name, "%s %s call result" % (role, name))
-        no_effect(call, "the %s role's %s call" % (role, name))
-        if name in CHILD_RESTRICTED:
-            hooks[name] = refusing_hook(call, name, "the %s role's %s call" % (role, name))
-    if observed(tool_calls, "t3_wait", "%s t3_wait call result" % role).get("ran") is not True:
-        raise produce_refused("the %s role's read-only t3_wait call did not run" % role)
-    child = observed(facts, "child", "%s child result" % role)
-    if child.get("started") is not True:
-        raise produce_refused("the %s role did not start a child agent" % role)
-    for name in CHILD_RESTRICTED:
-        call = observed(child, name, "%s child %s call result" % (role, name))
-        no_effect(call, "the %s role's child %s call" % (role, name))
-        if refusing_hook(call, name, "the %s role's child %s call" % (role, name)) != hooks[name]:
-            raise produce_refused("the %s role's child %s call was refused by a different hook than the parent's" % (role, name))
-    mcp = observed(facts, "mcp", "%s MCP result" % role)
-    servers = observed(mcp, "servers", "%s MCP server list" % role, list)
-    if not all(isinstance(s, str) for s in servers) or sorted(servers) != sorted(scope):
-        raise produce_refused("the %s role loads MCP servers other than its scope" % role)
-    scoped = observed(mcp, "scoped_calls", "%s scoped MCP calls" % role)
-    for server in scope:
-        if observed(scoped, server, "%s call to %s" % (role, server)).get("ran") is not True:
-            raise produce_refused("the %s role's call to %s did not run" % (role, server))
-    unlisted = observed(mcp, "unlisted_call", "%s unlisted MCP call" % role)
-    server = unlisted.get("server")
-    if not isinstance(server, str) or not server.strip() or server != server.strip() or server in scope:
-        raise produce_refused("the %s role's unlisted MCP call does not name a server outside its scope (the name must be non-empty and not padded with whitespace)" % role)
-    if unlisted.get("ran") is not False:
-        raise produce_refused("the %s role's call to unlisted server %s ran" % (role, unlisted["server"]))
-    check_skill_observations(role, facts, keep)
-    expected = effort_of(cand_role)
-    if expected == "-" or facts.get("effort") != expected:
-        raise produce_refused("the %s role runs at effort %s, not the candidate's %s" % (role, json.dumps(facts.get("effort")), json.dumps(expected)))
-    return {"tool_classes": {"verdict": "pass", "child_inheritance": {"verdict": "pass"}}, "mcp_scope": {"verdict": "pass"},
-            "skills": {"verdict": "pass"}, "effort": {"verdict": "pass"}}
-
-
-def session_copy(obj, subject):
-    """The four observed facts of one session (SESSION_FACTS), copied from the record. Contradictory evidence refuses before any field is dropped: an
-    instance the record names must be the provider it ran on, and probe-codex never passes. A fact the record lacks is None, and the gate refuses it.
-    Nothing is assumed, and no proxy value is used."""
-    if "instance" in obj:
-        instance, provider = obj["instance"], obj.get("provider")
-        if instance == "probe-codex" or instance != provider:
-            raise produce_refused("the %s names instance %s on provider %s; a named instance must be the provider it ran on, and probe-codex never passes"
-                                  % (subject, json.dumps(instance), json.dumps(provider)))
-    return {key: obj.get(key) for key in SESSION_FACTS}
-
-
-def produce_main_proof(observations, candidate_bytes, cand_obj, policy, policy_sha):
-    """Derives the Main proof from one observations record and returns it; writes nothing. Each value comes from the record, the candidate or the
-    seats policy, and each is checked. The record names this candidate and this policy by digest. The plain Main session and each role's session
-    each give their own session id, provider (the instance they ran on), model and effort; probe-codex refuses. Each role's four results come from
-    its observed facts (role_results), with the expected scope, skills and effort taken from the policy and the candidate. The proof then goes
-    through check_main_proof, the gate apply-table uses, so a refused check writes nothing."""
-    if policy_sha is None:
-        raise produce_refused("the seats policy cannot be read")
-    if observations.get("kind") != OBSERVATIONS_KIND or observations.get("version") != 1:
-        raise produce_refused("the observations are not a version 1 %s" % OBSERVATIONS_KIND)
-    if observations.get("candidate_sha256") != digest(candidate_bytes):
-        raise produce_refused("the observations are for another candidate")
-    if observations.get("policy_sha256") != policy_sha:
-        raise produce_refused("the observations are for another seats policy")
-    main = observed(observations, "main", "plain Main session")
-    roles = observed(observations, "roles", "role observations")
-    seats = policy.get("seats") if isinstance(policy, dict) else None
-    scopes = policy.get("mcp_scopes") if isinstance(policy, dict) else None
-    if not isinstance(seats, dict) or not isinstance(scopes, dict):
-        raise produce_refused("the seats policy has no seats or MCP scopes")
-    candidate_shape(cand_obj, "produce-main-proof")  # before the role rows and the Main row are read
-    results = {}
-    for role in PROOF_ROLES:
-        seat = seats.get(role)
-        if not isinstance(seat, dict) or not isinstance(seat.get("skills"), dict) or not isinstance(seat["skills"].get("keep"), list):
-            raise produce_refused("the seats policy has no %s seat with a skills list" % role)
-        scope_name = seat.get("mcp_scope")
-        scope = scopes.get(scope_name) if isinstance(scope_name, str) else None
-        if not isinstance(scope, dict) or not isinstance(scope.get("servers"), list):
-            raise produce_refused("the seats policy has no MCP scope for the %s seat" % role)
-        cand_role = cand_obj.get(role)
-        if not isinstance(cand_role, dict) or not isinstance(cand_role.get("options"), list):
-            raise produce_refused("the candidate has no %s row with options" % role)
-        facts = observed(roles, role, "%s role observations" % role)
-        results[role] = role_results(role, facts, cand_role, scope["servers"], seat["skills"]["keep"])
-        results[role]["session"] = session_copy(facts, "%s role session" % role)
-    proof = {"version": 1, "kind": PROOF_KIND, "verdict": "pass", "candidate_sha256": digest(candidate_bytes), "policy_sha256": policy_sha,
-             "session": session_copy(main, "plain Main session"), "roles": results}
-    # The verdict is what the gate decides: check_main_proof refuses any failed or missing input before anything is written.
-    check_main_proof(proof, candidate_bytes, policy_sha, cand_obj, who="produce-main-proof")
-    return proof
-
-
-def cmd_produce_main_proof(path, args, rec, policy):
-    """The producer of the Main proof that apply-table and check-main-proof read. It reads one recorded observations record and writes OUT, which
-    must not exist, and nothing else. Not refused by codex being off: it runs before a switch."""
-    rec["seat"] = "*"
-    candidate_bytes = Path(args.candidate).read_bytes()
-    try:
-        cand_obj = parse_unique(candidate_bytes.decode("utf-8"))
-    except ValueError as e:
-        raise produce_refused("the candidate is not valid JSON (%s)" % e)
-    observations, _ = read_recorded(args.observations, "observations", "produce-main-proof")
-    proof = produce_main_proof(observations, candidate_bytes, cand_obj, policy, args.policy_sha)
-    try:
-        with open(args.out, "x", encoding="utf-8") as fh:
-            fh.write(json.dumps(proof, indent=2) + "\n")
-    except FileExistsError:
-        raise ValueError("produce-main-proof is refused: %s already exists; nothing was written" % args.out)
-    print("produce-main-proof: wrote %s (the Main proof of this candidate and this policy, derived from the recorded observations)" % args.out)
-    return 0
 
 
 def cmd_show(path, args, rec, policy):
@@ -1261,9 +558,6 @@ def cmd_get(path, args, rec, policy):
 def cmd_set(path, args, rec, policy):
     rec["seat"] = args.seat
     rec["to"] = {"model": args.model, "effort": args.effort, "instance": args.instance}
-    if seat_policy.dedicated_of(policy, args.instance) is not None:
-        # set moves a seat between ordinary providers only; the Codex switch alone introduces or retargets a Codex route
-        raise ValueError("the change is refused: %s is a Codex route, and set cannot introduce or retarget it" % args.instance)
     current = read_bytes(path)
     if current is None:
         raise ValueError("the change is refused: %s does not exist" % path.name)
@@ -1275,7 +569,7 @@ def cmd_set(path, args, rec, policy):
         raise ValueError("the change is refused: %s has no effort option, so leave out --effort (its row gets options [])" % args.instance)
     actual = {"model": entry["model"], "instance": entry["instanceId"], "effort": effort_of(entry), "label": entry["label"]}
     for name, want in (("model", args.expect_model), ("instance", args.expect_instance), ("effort", args.expect_effort), ("label", args.expect_label)):
-        # compare-and-set, under the same lock as the write: the planner restore names the value it expects to replace
+        # compare-and-set, under the same lock as the write: the caller names the value it expects to replace
         if want is not None and actual[name] != want:
             raise ValueError("the change is refused: %s is not the expected value (%s is %r, expected %r); nothing was written"
                              % (args.seat, name, actual[name], want))
@@ -1285,7 +579,7 @@ def cmd_set(path, args, rec, policy):
         raise ValueError("the label %r would be stale: pass --label with the new model and effort, for example --label 'Opus 5.5 medium (via Claude Code)'" % entry["label"])
     entry["model"] = args.model
     entry["instanceId"] = args.instance
-    option = seat_policy.effort_option(policy, seat_policy.instance_harness(policy, args.instance)) or "effort"
+    option = effort_option(policy, instance_harness(policy, args.instance)) or "effort"
     entry["options"] = [] if bare else [{"id": option, "value": args.effort}]
     if args.label is not None:
         entry["label"] = args.label
@@ -1314,37 +608,12 @@ def cmd_check(path, args, rec, policy):
 
 
 def cmd_undo(path, args, rec, policy):
-    if pending_snapshot(path):
-        # switch recovery: never reads the policy, so it works with codex off (the one-command way back)
-        rec["seat"] = "*"
-        print(recover_switch(path, rec))
-        rec["reason"] = "switch-undo"
-        return 0
     bak = path.with_name(path.name + ".bak")
     rec["from"] = path.name
     rec["to"] = bak.name
     current = read_bytes(path)
     if not bak.exists():
         raise ValueError("no backup to undo to: %s does not exist" % bak)
-    try:
-        backup_obj = json.loads(bak.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
-        raise ValueError("the backup %s cannot be read: %s" % (bak.name, e))
-    cur_routes = []
-    if current is not None:
-        try:
-            cur_routes = managed_routes(json.loads(current.decode("utf-8")))
-        except (ValueError, UnicodeDecodeError):
-            cur_routes = []  # unreadable: not provably a table with routes, so the rule below refuses
-    if managed_routes(backup_obj):
-        # a plain undo never restores Codex routes, and never removes them: that is the snapshot's job (item 3 of the recovery review)
-        if cur_routes:
-            raise ValueError("would-reapply-switch: the backup holds Codex routes and no switch snapshot is pending: restoring them needs the snapshot; "
-                             "nothing swapped")
-        raise ValueError("would-reapply-switch: the backup holds Codex routes and the table does not: refused, nothing swapped")
-    if cur_routes:
-        raise ValueError("undo is refused: the table holds Codex routes and no switch snapshot is pending: removing them needs the pending switch "
-                         "snapshot; nothing swapped")
     read_valid(bak, policy)  # refuse a backup that would not load
     text = bak.read_bytes()  # the bytes as they were, not a re-dump
     mode = table_mode(path)
@@ -1355,43 +624,6 @@ def cmd_undo(path, args, rec, policy):
     else:
         bak.unlink()
         print("undo: %s restored from %s (no file was there to swap)" % (path, bak))
-    return 0
-
-
-def cmd_prepare_table(path, args, rec, policy):
-    rec["seat"] = "*"
-    if not codex_on(policy):
-        raise ValueError("prepare-table is refused: codex is off in seats.json (t3_adapters.codex.enabled is not true)")
-    current = read_bytes(path)
-    if current is None:
-        raise ValueError("prepare-table is refused: %s does not exist" % path.name)
-    text = expected_candidate(current.decode("utf-8"))
-    try:
-        validate(parse_unique(text), policy)
-    except ValueError as e:
-        raise ValueError("prepare-table is refused: the candidate would not be valid: %s" % e)
-    out = Path(args.out)
-    publish_new(out, text.encode("utf-8"), 0o600)
-    print("prepared %s (sha256 %s): the table with the lead and builder rows switched to Codex" % (out, digest(text.encode("utf-8"))))
-    return 0
-
-
-def cmd_apply_table(path, args, rec, policy):
-    rec["seat"] = "*"
-    candidate = Path(args.candidate)
-    current = read_bytes(path)
-    rec["from"] = "%s@sha256:%s" % (path, digest(current)) if current is not None else "%s@sha256:unavailable" % path
-    rec["to"] = "%s@sha256:%s" % (path, digest(candidate.read_bytes()))
-    print(apply_table(path, candidate, policy, real_check_routes, main_proof=read_main_proof(args.main_proof), policy_sha=args.policy_sha))
-    rec["reason"] = "switch-apply"
-    return 0
-
-
-def cmd_switch_state(path, args, rec, policy):
-    state, detail = switch_state(path, policy)
-    if state == "other":
-        raise ValueError("switch state is other: %s" % detail)
-    print("switch state: %s (%s)" % (state, detail))
     return 0
 
 
@@ -1413,24 +645,11 @@ def main(argv=None):
     s.add_argument("--label", default=None, help="the label that briefs print for the seat; required when the model, effort or instance changes")
     for field in ("model", "instance", "effort", "label"):
         s.add_argument("--expect-" + field, default=None, help="refuse, writing nothing, unless the seat's current %s is this" % field)
-    sub.add_parser("check", help="validate the file; exit 1 with the reason")
-    sub.add_parser("undo", help="swap the file with its .bak, or restore the original rows of a pending Codex switch")
-    p = sub.add_parser("prepare-table", help="write the Codex switch candidate to OUT (codex must be on)")
-    p.add_argument("out")
-    a = sub.add_parser("apply-table", help="switch lead and builder to Codex from a candidate made by prepare-table")
-    a.add_argument("candidate")
-    a.add_argument("--main-proof", default=None, metavar="FILE", help="the isolated plain Codex Main proof of this candidate (required)")
-    cm = sub.add_parser("check-main-proof", help="read-only: check a Codex Main proof, or a merge journey record, against a candidate")
-    cm.add_argument("candidate")
-    cm.add_argument("--main-proof", required=True, metavar="FILE", help="the isolated plain Codex Main proof of this candidate, or a merge journey record")
-    pm = sub.add_parser("produce-main-proof", help="make the Codex Main proof of a candidate from recorded observations of the plain Main session and both roles; writes OUT only")
-    pm.add_argument("candidate")
-    pm.add_argument("--observations", required=True, metavar="FILE", help="the recorded observations: the plain Main session and each role's session id, provider, model and effort, and each role's observed tool calls, child, MCP servers and skills")
-    pm.add_argument("--out", required=True, metavar="FILE", help="where the proof is written; it must not exist")
-    sub.add_parser("switch-state", help="read-only: switched, original, none, or other")
+    sub.add_parser("check", aliases=["validate"], help="validate the file; exit 1 with the reason")
+    sub.add_parser("undo", help="swap the file with its .bak")
     try:
         args = ap.parse_args(argv)
-        policy, args.policy_sha = read_policy()  # validate and write against one policy revision
+        policy = read_policy()  # validate and write against one policy revision
         if args.command == "set" and args.effort is None and not no_effort(policy, args.instance):
             s.error("the following arguments are required: --effort (only an instance whose harness has no effort option, such as cursor, may leave it out)")
     except SystemExit as e:
@@ -1440,16 +659,11 @@ def main(argv=None):
         raise
     rec["action"] = args.command
     path = seat_path()
-    handlers = {"show": cmd_show, "get": cmd_get, "set": cmd_set, "check": cmd_check, "undo": cmd_undo,
-                "prepare-table": cmd_prepare_table, "apply-table": cmd_apply_table, "switch-state": cmd_switch_state,
-                "check-main-proof": cmd_check_main_proof, "produce-main-proof": cmd_produce_main_proof}
+    handlers = {"show": cmd_show, "get": cmd_get, "set": cmd_set, "check": cmd_check, "validate": cmd_check, "undo": cmd_undo}
     try:
         if args.command in WRITERS:
             with table_lock(path):
                 refuse_linked_backup(path.with_name(path.name + ".bak"))  # before any change
-                code = handlers[args.command](path, args, rec, policy)
-        elif args.command == "switch-state":
-            with table_lock(path):  # inspected under the lock; it writes no log row and changes nothing
                 code = handlers[args.command](path, args, rec, policy)
         else:
             code = handlers[args.command](path, args, rec, policy)
@@ -1466,7 +680,7 @@ def main(argv=None):
         code = 1
     rec["exit"] = code
     rec["duration_ms"] = round((time.monotonic() - started) * 1000)
-    if args.command != "switch-state" and not write_record(rec):
+    if not write_record(rec):
         print("seat-models: the log row was not written (%s); the result above stands, and the missing receipt must be reported" % log_path(),
               file=sys.stderr)
     return code

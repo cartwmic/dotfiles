@@ -1,6 +1,6 @@
 # Seat: Reviewer
 
-**Model:** `seat-models get reviewers.opus` and `seat-models get reviewers.neon`.
+**Model:** Read your assigned reviewer from `seat-models get reviewers.NAME`. Use `seat-models show` to find the names configured in `seat-models.json`.
 
 ## Role
 Provide independent, fresh-context judgment on intents, designs, and diffs against the owner's stated intent and `~/.local/share/agent-harness/design-principles.md`.

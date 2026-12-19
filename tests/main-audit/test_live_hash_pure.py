@@ -128,10 +128,8 @@ class RunsCommand(unittest.TestCase):
         self.assertFalse(ma.runs_command('{{ include "x" }}', {}))
 
     def test_real_near_miss_templates_are_false(self):
-        # The two near misses the reviewers named: the real container and codex_seat_home text, with the repo's map
-        # so their includeTemplate names resolve as they do in a run.
         tmpl = repo_template_map()
-        for name in ("container", "codex_seat_home"):
+        for name in ("container", "t3_adapter_seats"):
             with self.subTest(name):
                 self.assertFalse(ma.runs_command(tmpl[name], tmpl), name)
 
@@ -161,8 +159,6 @@ class RunsCommand(unittest.TestCase):
         expected = {
             "dot_pi/private_agent/private_models.json.tmpl",
             "dot_pi/private_agent/private_pi-sub-bar-settings.json.tmpl",
-            # Dynamic includeTemplate $src (fail closed by the rule). Not in the plan's two-file list: see the PR.
-            "dot_local/share/agent-harness/readonly_codex-seat-manifest.json.tmpl",
         }
         self.assertEqual(sorted(targets - expected), [], "new template skipped: review it, or name it in the list")
         self.assertTrue(expected <= targets, "an expected skipped template is no longer skipped; update the list")
@@ -221,10 +217,10 @@ class LiveHashExit(unittest.TestCase):
                 self.assertEqual(code, want[0])
                 self.assertEqual(None if error is None else error["stage"], want[1])
 
-    def test_expected_set_is_the_three_reviewed_targets(self):
+    def test_expected_set_is_the_two_reviewed_targets(self):
         self.assertEqual(ma.EXPECTED_SKIPPED, frozenset({
             ".pi/agent/models.json", ".pi/agent/pi-sub-bar-settings.json",
-            ".local/share/agent-harness/codex-seat-manifest.json"}))
+        }))
 
 
 class HomeKey(unittest.TestCase):

@@ -1,1 +1,0 @@
-a=$HOME/.local/bin/codex-hook-adapter; d='{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"the shartifact gate could not run, so the call is refused"}}'; if [ -x "$a" ] && o=$("$a" shartifact_vouch_gate PreToolUse); then [ -n "$o" ] && printf '%s\n' "$o"; exit 0; fi; printf '%s\n' "$d"; exit 0

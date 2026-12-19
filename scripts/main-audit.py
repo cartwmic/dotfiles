@@ -1296,7 +1296,6 @@ append prepend pick omit toPrettyJson regexFindAll
 EXPECTED_SKIPPED = frozenset({
     ".pi/agent/models.json",
     ".pi/agent/pi-sub-bar-settings.json",
-    ".local/share/agent-harness/codex-seat-manifest.json",
 })
 
 
