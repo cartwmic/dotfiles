@@ -171,7 +171,34 @@ const record = {name:'mcp:lead', owner_hold:true, parked_at:new Date(at).toISOSt
 const prior = {'state:mcp:lead':String(at)};
 for (const note of ['- **In flight:** `mcp:lead`', '- **Waiting:** `mcp:lead`', '- `mcp:lead` resumed', '## Parked\n## In flight\n- `mcp:lead`']) {
   const released = holdSnapshot([], note, at+90*86400000, prior, [record]);
-  same([[...released.threads], released.anchors], [[], {}], 'a mention is not a park: '+note);
+  same([[...released.threads], released.anchors], [[], {'released:state:mcp:lead':String(at+90*86400000)}], 'a mention ends the park: '+note);
+}
+console.log(JSON.stringify({ok:true}));
+""")
+
+    def test_state_owner_record_can_precede_the_first_scan(self):
+        run_harness("state-owner-before-scan", r"""
+const {holdSnapshot} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const at = Date.parse('2026-01-01T00:00:00Z'), hour = 3600000;
+const record = {name:'mcp:lead', owner_hold:true, parked_at:new Date(at).toISOString()};
+const note = '- Parked: `mcp:lead`';
+const scan = (text, hours, prior={}) => holdSnapshot([], text, at+hours*hour, prior, [record]);
+const first = scan(note, 5/60);
+const later = scan(note, 30, first.anchors);
+same([...later.threads], ['mcp:lead'], 'owner parked five minutes before the first scan');
+same(scan(undefined, 31, later.anchors).anchors, {}, 'an unreadable state file cannot record a release');
+const released = scan('', 31, later.anchors);
+const idle = scan('', 40, released.anchors);
+same(idle.anchors, {'released:state:mcp:lead':String(at+31*hour)}, 'idle scans preserve the original release');
+const again = scan(note, 48, idle.anchors);
+same([...again.threads], ['mcp:lead'], 'agent park starts a fresh clock');
+same([...scan(note, 72, again.anchors).threads], [], 'agent park expires at 24 hours');
+for (const [offset, expected] of [[0, []], [1, ['mcp:lead']]]) {
+  const mark = {...record, parked_at:new Date(at+31*hour+offset).toISOString()};
+  same([...holdSnapshot([], note, at+72*hour, again.anchors, [mark]).threads], expected, 'only marks after release count');
+}
+for (const prose of ['Hold off on restarting', 'Held up by']) {
+  same([...scan('- '+prose+' `mcp:lead`', 1).threads], [], 'prose is not a park: '+prose);
 }
 console.log(JSON.stringify({ok:true}));
 """)

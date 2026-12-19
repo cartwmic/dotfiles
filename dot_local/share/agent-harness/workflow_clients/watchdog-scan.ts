@@ -361,6 +361,7 @@ interface Alerted {
   // L1 liveness: ledger item id -> the evidence (missing-handoff and its tasks) last alerted. An unchanged flag raises no second notice.
   liveness: Record<string, string>;
   // Hold id -> first seen in ms, optionally prefixed by owner:<park event ms>| for ledger holds.
+  // released:state:<id> -> last observed release in ms, retained across later parks.
   holdAnchor: Record<string, string>;
   // L2-L3: ledger item id -> when its flag was first seen (ISO), and -> when its one Main escalation was attempted (ISO).
   liveSince: Record<string, string>;
@@ -1279,13 +1280,13 @@ function ledgerItems(rows: unknown[], prior: Record<string, string>, holds: Reco
 
 // A state-only park starts when its reference appears in a parked list or section.
 // Moving the reference elsewhere ends the episode, even if its owner record remains on disk.
-export function holdSnapshot(rows: unknown[], state: string, now: number, prior: Record<string, string>, ownerHolds: Record<string, unknown>[] = []) {
+export function holdSnapshot(rows: unknown[], state: string | undefined, now: number, prior: Record<string, string>, ownerHolds: Record<string, unknown>[] = []) {
   const items = ledgerItems(rows, prior, ownerHolds);
   const threads = new Set<string>();
   const heldItems = new Set<string>();
   const anchors: Record<string, string> = {};
   const parked = new Map<string, boolean>();
-  const stateOwnerAt = new Map<string, number>();
+  const stateOwner = new Set<string>();
   for (const hold of ownerHolds) {
     if (hold.owner_hold !== true || hold.id != null) continue;
     const at = Date.parse(String(hold.parked_at));
@@ -1293,16 +1294,19 @@ export function holdSnapshot(rows: unknown[], state: string, now: number, prior:
     for (const ref of [hold.name, hold.thread]) {
       const id = stripT3Prefix(ref);
       const key = `state:${id}`;
-      if (id) stateOwnerAt.set(key, Math.max(at, stateOwnerAt.get(key) ?? -Infinity));
+      // An owner can park before the first scan. Only a release invalidates the record.
+      if (id && at > Number(prior["released:" + key] ?? -Infinity)) stateOwner.add(key);
     }
   }
   const parkLabel = /^(?:(owner|intentionally)[\s\p{P}]+)?(?:parked|held|on[\s\p{P}]+hold|hold)\b/iu;
   let section: RegExpExecArray | null = null;
-  for (const line of state.split(/\r?\n/)) {
+  for (const line of (state ?? "").split(/\r?\n/)) {
     const entry = /^\s*(#{1,6}|[-*+])\s+(.+)$/.exec(line);
     if (!entry) continue;
-    const label = parkLabel.exec(entry[2].replace(/^[*_]+/, ""));
+    const text = entry[2].replace(/^[*_]+/, "");
+    let label = parkLabel.exec(text);
     if (entry[1].startsWith("#")) section = label;
+    else if (label && !/^\s*(?:\([^)]*\)\s*)?(?:[:：]|\*\*|__)/.test(text.slice(label[0].length))) label = null;
     const heading = label ?? section;
     if (!heading) continue;
     for (const [, ref] of line.matchAll(/`([^`]+)`/g)) {
@@ -1317,8 +1321,7 @@ export function holdSnapshot(rows: unknown[], state: string, now: number, prior:
     const released = item && item.unparkedAt >= saved && item.unparkedAt < at;
     const anchor = Math.min(Number.isFinite(saved) && !released ? saved : now, at, now);
     anchors[key] = item?.byOwner ? `owner:${at}|${anchor}` : String(anchor);
-    // A previous episode's owner record cannot extend a later agent park.
-    return byOwner || (stateOwnerAt.get(key) ?? -Infinity) >= anchor || now < anchor + HOLD_CAP_MS;
+    return byOwner || stateOwner.has(key) || now < anchor + HOLD_CAP_MS;
   };
   for (const item of items) {
     const matches = [item.id, item.id.slice(7), ...item.owner].filter(id => parked.has(id));
@@ -1333,6 +1336,10 @@ export function holdSnapshot(rows: unknown[], state: string, now: number, prior:
     for (const id of matches) parked.delete(id);
   }
   for (const [id, byOwner] of parked) if (active(`state:${id}`, now, byOwner)) threads.add(id);
+  for (const [key, value] of Object.entries(prior)) {
+    if (key.startsWith("released:state:")) anchors[key] ??= value;
+    if (state !== undefined && key.startsWith("state:") && !(key in anchors)) anchors["released:" + key] = String(now);
+  }
   return { items, heldItems, threads, anchors };
 }
 
@@ -1790,13 +1797,12 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
   // Only a completed scan can establish absence. Unknown threads keep their receipts, without escalating.
   let unresolved: Set<string> | undefined;
   const ledgerSrc = await ledgerWorkstreamsSource(p.ledgerBin);
-  let state = "";
-  let stateOk = true;
+  let state: string | undefined = "";
   try {
     state = fs.readFileSync(p.stateFile, "utf8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-      stateOk = false;
+      state = undefined;
       found.sourceErrors++;
       found.details.push("source-error coordinator: cannot read STATE.md");
     }
@@ -1812,7 +1818,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
   }
   const holds = holdSnapshot(ledgerSrc.rows ?? [], state, now, alerted.holdAnchor, ownerHolds);
   // Prune all obsolete keys on a successful snapshot. A failed read cannot renew a hold.
-  alerted.holdAnchor = stateOk && ledgerSrc.status !== "error" ? holds.anchors : { ...alerted.holdAnchor, ...holds.anchors };
+  alerted.holdAnchor = state !== undefined && ledgerSrc.status !== "error" ? holds.anchors : { ...alerted.holdAnchor, ...holds.anchors };
   if (livenessOn && gates) {
     ownerWaits = await ledgerOpenOwnerRefs(p.ledgerBin, ledgerSrc);
     if (ledgerSrc.status === "ok") found.livenessSources += 1;
