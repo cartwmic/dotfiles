@@ -4,13 +4,17 @@
 Usage:
   proof_run.py --nonce ID --skip-parser {unittest,unittest-counted,pytest,obl-replay,declared} [--watch PATH ...] -- CMD [ARGS ...]
 
-Runs CMD with a disposable HOME, records the cgroup and hostname, digests the watched paths before
+Runs CMD with a disposable HOME and Node compile cache, digests the watched paths before
 and after, counts skips with the named parser, removes HOME and checks that it is gone. Output is
 passed through to stdout, and one final line `OBL-RECEIPT <json>` records what happened.
 
 Exit status is 0 only when CMD exits 0, the skip parser finds a count of zero, the watched paths did
 not change, and teardown is clean. Any other result exits 1, and the receipt says why. A skip count
 that cannot be parsed fails closed.
+
+A directory watch covers Git-tracked working files. Explicit file watches always cover the named
+file. The receipt logs the tracked Git input tree, file count, cache path and elapsed milliseconds.
+Set PROOF_SCRATCH_COMPILE_CACHE=0 on the runner to turn off the cache.
 """
 
 import argparse
@@ -28,7 +32,7 @@ import time
 import re
 
 ENV_BASE = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
-ISOLATED_ENV = ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "OBL_LOG", "TMPDIR", "TEMP", "TMP")
+ISOLATED_ENV = ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "OBL_LOG", "TMPDIR", "TEMP", "TMP", "NODE_COMPILE_CACHE")
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 # The hard cap on one run, the idle guard, and the one switch that turns both guards off (logged by the host, recorded here).
@@ -75,7 +79,43 @@ def command_env(scratch, allowed):
     env.update(allowed)
     env.update(HOME=scratch, XDG_CONFIG_HOME=config, XDG_STATE_HOME=state, OBL_LOG=os.path.join(state, "obl.jsonl"),
                TMPDIR=scratch, TEMP=scratch, TMP=scratch)
+    if os.environ.get("PROOF_SCRATCH_COMPILE_CACHE") != "0":
+        env["NODE_COMPILE_CACHE"] = os.path.join(scratch, "node-compile-cache")
     return env
+
+
+def tracked_files(directory):
+    """Git index membership only. Read current bytes separately, excluding gitlinks as kgate does."""
+    rows = subprocess.check_output(["git", "-C", directory, "ls-files", "--stage", "-z"], stderr=subprocess.DEVNULL)
+    for row in rows.split(b"\0"):
+        if not row or row.startswith(b"160000 "):
+            continue
+        meta, name = row.split(b"\t", 1)
+        if not meta.endswith(b" 0"):
+            raise OSError("unmerged proof input")
+        yield os.fsdecode(name)
+
+
+def input_tree(scratch):
+    """Use Git's raw-byte tree format like kgate, without writing the checkout's index or objects."""
+    root = subprocess.run(["git", "rev-parse", "--show-toplevel"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if root.returncode:
+        return None, 0  # standalone command outside a checkout
+    directory = os.fsdecode(root.stdout.removesuffix(b"\n"))
+    files = [os.fsencode(name) for name in tracked_files(directory) if os.path.lexists(os.path.join(directory, name))]
+    with tempfile.TemporaryDirectory(dir=scratch) as db:
+        env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": scratch, "GIT_CONFIG_NOSYSTEM": "1"}
+        subprocess.run(["git", "init", "--quiet", "--bare", "--template=", db], env=env, check=True)
+        os.makedirs(os.path.join(db, "info"), exist_ok=True)
+        with open(os.path.join(db, "info", "attributes"), "w") as f:
+            f.write("* -text -eol -filter -ident -working-tree-encoding\n")
+        # --info-only computes each blob ID without copying any file contents to scratch.
+        # --missing-ok then writes the tree from those IDs without requiring stored blobs.
+        git = ["git", "--git-dir=" + db, "--work-tree=" + directory]
+        subprocess.run([*git, "update-index", "--info-only", "--add", "-z", "--stdin"], cwd=directory, env=env,
+                       input=b"".join(name + b"\0" for name in files), check=True)
+        tree = subprocess.check_output([*git, "write-tree", "--missing-ok"], cwd=directory, env=env)
+    return tree.decode().strip(), len(files)
 
 
 def watch_digests(paths):
@@ -84,30 +124,24 @@ def watch_digests(paths):
     for p in paths:
         try:
             out[p] = digest_path(p)
-        except OSError:
+        except (OSError, subprocess.CalledProcessError):
             out[p] = "unreadable"
     return out
 
 
 def digest_path(path):
-    """Return a sha256 over a file, or over a directory's sorted relative names and contents."""
-    def onerror(error):
-        raise error
-
+    """Hash explicit files directly and directory watches by tracked name and working contents."""
     h = hashlib.sha256()
     if os.path.realpath(path) != os.path.abspath(path):
         raise OSError("watch crosses a symlink")
     if os.path.isdir(path):
-        for root, dirs, files in os.walk(path, onerror=onerror):
-            if any(os.path.islink(os.path.join(root, name)) for name in dirs + files):
-                raise OSError("watch contains a symlink")
-            dirs.sort()
-            for name in sorted(files):
-                full = os.path.join(root, name)
-                h.update(os.path.relpath(full, path).encode("utf-8") + b"\0")
-                with open(full, "rb") as f:
-                    h.update(f.read())
-                h.update(b"\0")
+        for name in tracked_files(path):
+            full = os.path.join(path, name)
+            if os.path.realpath(full) != os.path.abspath(full) or not os.path.isfile(full):
+                raise OSError("watched input is not a regular file")
+            h.update(os.fsencode(name) + b"\0")
+            with open(full, "rb") as f:
+                h.update(hashlib.file_digest(f, "sha256").digest())
     elif os.path.isfile(path):
         with open(path, "rb") as f:
             h.update(f.read())
@@ -292,13 +326,19 @@ def main():
     scratch = tempfile.mkdtemp(prefix="obl-home-")
     previous = {s: signal.signal(s, stop_on_signal) for s in STOP_SIGNALS}
     ran, output, watched_before, proc, killed = None, b"", {}, None, False
+    tree, file_count, env = None, 0, {}
     try:
+        try:
+            tree, file_count = input_tree(scratch)
+        except (OSError, subprocess.CalledProcessError):
+            reasons.append("input-tree-unreadable")
         watched_before = watch_digests(args.watch)
         if not cmd:
             reasons.append("no-command")
         else:
             try:
-                proc = subprocess.Popen(cmd, env=command_env(scratch, allowed), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+                env = command_env(scratch, allowed)
+                proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
             except OSError:
                 reasons.append("spawn-failed")
             else:
@@ -371,6 +411,10 @@ def main():
         "cgroup_sha256": digest_bytes(cgroup.encode("utf-8")),
         "watched_before": watched_before,
         "watched_after": watched_after,
+        "input_tree": tree,
+        "tracked_file_count": file_count,
+        "node_compile_cache": env.get("NODE_COMPILE_CACHE"),
+        "elapsed_ms": round(wall_s * 1000),
         "wall_s": wall_s,
         "cpus": cpus,
         "cpu_util": util,
