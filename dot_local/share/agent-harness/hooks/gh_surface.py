@@ -330,6 +330,12 @@ def _graphql(gh):
     return _join(parts) if parts else _surface((), ALLOW, route)
 
 
+def api_repository(gh):
+    """Return the owner/repo named by a REST path when it is explicit."""
+    parts = _segments(gh.operands[0]) if len(gh.operands) == 1 else []
+    return "/".join(parts[1:3]) if parts[:1] == ["repos"] and len(parts) >= 3 else None
+
+
 def _rest_path(endpoint):
     """The segments after `repos/<owner>/<repo>/` or `repositories/<id>/` of a gh api endpoint, else []."""
     segments = _segments(endpoint)

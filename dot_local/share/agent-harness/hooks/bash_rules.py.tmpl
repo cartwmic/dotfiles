@@ -16,8 +16,8 @@
   gh surface  The merge, pr-body and issue-body rules do not read gh arguments. Each asks `gh_surface.surface()` (gh_surface.py, one allow table) what a gh command does to a pull
               request or an issue, and acts on the verdict: ALLOW, PR_BODY, ISSUE_OPEN, MERGE_GATE or REFUSE. Anything the table does not list is refused, and the refusal names the table.
               A command that writes a commit status is status_write_rule's, on the table's STATUS effect alone.
-  raw_merge   (personal by default)  Use land <pr> or land --override <card-id>. LAND_RAW_MERGE=0 restores the merge checks below.
-  merge       (work and personal with LAND_RAW_MERGE=0)  `gh pr merge` unless BOTH gates, in their real form, are joined to it by `&&` earlier in the same and-list
+  raw_merge   (personal)  Use land <pr> or land --override <card-id> where main requires land/reviewed. LAND_RAW_MERGE=1 forces it on, 0 restores the checks below.
+  merge       (work and personal outside raw_merge)  `gh pr merge` unless BOTH gates, in their real form, are joined to it by `&&` earlier in the same and-list
               (any order; a check counts only when the command runs on its success: not after `!`, not on either side of `||`, not before a
               `;`, `&` or a pipe, not inside brackets): `ci-main-status --merge-gate <repo> [--pr N]` (a bare one or `--tip` is not the gate) and
               `pr-body-check <repo> <pr>` (two plain words; `pr-body-check --body-file F` is not the merge check, it never reads the PR's
@@ -59,8 +59,8 @@
               the profile's coordinator checkout (the file `claims` runs), so a machine that has this hook before it has the coordinator pull is not left unable to file an issue.
               Not seen: an issue made through another tool.
 
-  status-write  (personal and work)  a `gh api` call that writes a commit status (`repos/<o>/<r>/statuses/<sha>`, any method but a read, the implicit POST of a `-f`/`-F`/`--input` included): the merge gate's
-              `merge-gate/passed` status is the proof that a pull request came through `change`, and only the `merge-gate` workflow, which runs `gh` itself and not through this hook, may write it. The rule
+  status-write  (personal and work)  a `gh api` call that writes a commit status (`repos/<o>/<r>/statuses/<sha>`, any method but a read, the implicit POST of a `-f`/`-F`/`--input` included): only the `land` workflow
+              may publish `land/reviewed` after review and CI (`ci-ok` on dotfiles). The rule
               asks `gh_surface.surface` and refuses only on its STATUS effect. merge_rule and pr_body_rule skip a STATUS surface, so this rule owns every status write. Not seen: `curl`, a script file, a query built by shell expansion, a check-run
               write, and the shared `gh` token.
 
@@ -328,7 +328,7 @@ def kube_message(what, fix):
     )
 
 
-Context = namedtuple("Context", "tool profile env cwd read_file origin_of platform container coordinator_repo run door note visibility is_file is_dir", defaults=(None,) * 15)  # note(rule, matched, extra): the caller writes one log line for an allowed use of a way past; is_file(path), is_dir(path): the home-search rule's stats, os.path.isfile and os.path.isdir when None
+Context = namedtuple("Context", "tool profile env cwd read_file origin_of platform container coordinator_repo run door note visibility is_file is_dir requires_land_review", defaults=(None,) * 16)  # note(rule, matched, extra): the caller writes one log line for an allowed use of a way past; is_file(path), is_dir(path): the home-search rule's stats, os.path.isfile and os.path.isdir when None
 
 
 def read_file(path):
@@ -1369,13 +1369,34 @@ def _refused(found):
     return message
 
 
+def _merge_repo(gh, cmd, ctx):
+    """A PR URL or explicit repository takes precedence over the checkout."""
+    if gh.group == "api":
+        return gs.api_repository(gh)
+    link = re.match(r"https?://github[.]com/([^/]+/[^/]+)/pull/\d+", gh.operands[0]) if gh.operands else None
+    if link:
+        return link[1]
+    inline = next((a.partition("=")[2] for a in reversed(cmd.assigns) if a.startswith("GH_REPO=")), None)
+    repo = gh.argv.value("repo") or inline or (ctx.env or {}).get("GH_REPO")
+    if repo:
+        return repo.removeprefix("github.com/")
+    return _repo_of((ctx.origin_of or origin_of)(cmd.cwd or ctx.cwd))
+
+
 def raw_merge_rule(walk, ctx):
-    """Require land by default on personal. LAND_RAW_MERGE=0 restores merge_rule, which axon-work-computer always uses."""
-    if ctx.profile == "personal" and (ctx.env or {}).get("LAND_RAW_MERGE") != "0":
-        for cmd in walk.cmds:
-            _, found = _gh_surface(cmd)
-            if found and gs.MERGE in found.effects:
-                return _merge_refusal("Raw merges are refused in agent sessions. Use land <pr> or land --override <card-id>.", "raw merge outside land")
+    """Personal follows main protection unless explicitly forced on or off. Work always uses merge_rule."""
+    switch = (ctx.env or {}).get("LAND_RAW_MERGE")
+    if ctx.profile != "personal" or switch == "0":
+        return None
+    for cmd in walk.cmds:
+        gh, found = _gh_surface(cmd)
+        if not found or gs.MERGE not in found.effects:
+            continue
+        if switch != "1":
+            repo = _merge_repo(gh, cmd, ctx)
+            if not repo or not ctx.requires_land_review or not ctx.requires_land_review(repo):
+                continue
+        return _merge_refusal("Raw merges are refused in agent sessions. Use land <pr> or land --override <card-id>.", "raw merge outside land")
     return None
 
 

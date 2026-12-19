@@ -17,7 +17,8 @@ import { normalizeRemote, loadBars, resolveBarWithPaths } from "../../.local/sha
 
 const { workflow, step, agent } = T3;
 type Payload = { repo: string; project: string; projectPath: string; prs: number[]; override: string; change_id: string };
-type Pin = { pr: number; head: string; body: string };
+type Pin = { pr: number; head: string; title: string; body: string };
+type Protection = { names: string[]; strict: boolean } | null;
 type Review = Pin & { intent: RecordFile; builder: string; bar: string; diff: string; fork: string };
 type Combined = { base: string; head: string; tree: string };
 const Ledger = Schema.Struct({ rows: Schema.Array(Schema.Struct({
@@ -43,9 +44,10 @@ function clients(p: Payload) {
   const home = os.homedir();
   const harness = path.join(home, ".local/share/agent-harness");
   const state = path.join(process.env.XDG_STATE_HOME || path.join(home, ".local/state"), "coordinator");
-  const run = (bin: string, args: string[], input = "") => new Promise<string>((resolve, reject) => {
-    const child = execFile(bin, args, { cwd: p.projectPath, encoding: "buffer", maxBuffer: Infinity }, (err, data) => {
+  const run = (bin: string, args: string[], input = "", allow404 = false) => new Promise<string>((resolve, reject) => {
+    const child = execFile(bin, args, { cwd: p.projectPath, encoding: "buffer", maxBuffer: Infinity }, (err, data, stderr) => {
       // Never copy stderr, private comments or the command's input into the log.
+      if (err && allow404 && /\bHTTP 404\b/.test(stderr.toString())) return resolve("null");
       if (err) return reject(Error(path.basename(bin) + " " + args[0] + " failed (" + err.code + ")"));
       const text = data.toString("utf8");
       if (!Buffer.from(text).equals(data)) return reject(Error("Non-UTF8 output. Cannot review exact bytes."));
@@ -66,7 +68,7 @@ function clients(p: Payload) {
     if (info.state !== "open" || info.draft || info.base.ref !== "main" || info.head.repo.full_name !== p.repo) {
       throw Error("Expected an open same-repo PR to main");
     }
-    return { pr, head: sha(info.head.sha), body: info.body || "" };
+    return { pr, head: sha(info.head.sha), title: info.title, body: info.body || "" };
   };
   const comments = async (pr: number) => {
     const target = p.repo + "#" + pr;
@@ -81,11 +83,14 @@ function clients(p: Payload) {
     const intent: RecordFile = read(path.join(state, "intents", digest + ".json"));
     verifyIntent(intent, digest);
     if (intent.repo !== p.repo || intent.plane !== "Plane: " + field(pin.body, "Plane")) throw Error("Intent repo or Plane key mismatch");
-    authorize(intent, await evidence("card", intent.card));
     const fork = sha(await git("merge-base", base, pin.head));
     const files = (await run("git", ["diff", "--name-only", "--no-renames", "-z", fork, pin.head])).split("\0").filter(Boolean);
     const bar = resolveBarWithPaths(loadBars(), "github.com/" + p.repo, files);
     if (!bar || bar.invalidPath) throw Error("Resolve repository bar before landing");
+    if (bar.bar === "shared") {
+      if (!intent.card) throw Error("Shared work requires an approved intent. Run change intent <file> --ask");
+      authorize(intent, await evidence("card", intent.card));
+    }
     // Shared paths raise the review bar. Reserved actions also need a
     // separate owner decision on this head, without bypassing that review.
     if (intent.exceptions.length) {
@@ -119,21 +124,44 @@ function clients(p: Payload) {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     fs.writeFileSync(file, JSON.stringify({ builder: r.builder, model, executedModel, bar: r.bar, diff: r.diff, rows }), { mode: 0o600 });
   };
-  const ci = async (target: Pin) => {
-    // Read requirements independently of the check runs. An integration PR
-    // can have no runs yet, and our own status cannot be a prerequisite here.
-    const names: string[] = p.repo.toLowerCase() === "cartwmic/dotfiles" ? ["ci-ok"] :
-      (await api("branches/main/protection/required_status_checks")).contexts
-        .filter((name: string) => name !== "land/reviewed");
+  const protection = async (personal: boolean): Promise<Protection> => {
+    if (p.repo.toLowerCase() === "cartwmic/dotfiles") return { names: ["ci-ok"], strict: true };
+    const endpoint = "repos/" + p.repo + "/branches/main/protection/required_status_checks";
+    const response = await run("gh", ["api", endpoint], "", personal);
+    const required = JSON.parse(response);
+    if (personal && required === null) return null;
+    const names: string[] = required.contexts.filter((name: string) => name !== "land/reviewed");
     if (!names.length) throw Error("Configure required full CI on main before landing");
+    return { names, strict: required.strict === true };
+  };
+  const pendingChecks = async (head: string, runs: any[]) => {
+    const pending: string[] = [];
+    for (const check of runs) {
+      if (check.name === "land/reviewed") continue;
+      if (check.head_sha !== head) throw Error("Unexpected check head");
+      if (check.status !== "completed") pending.push(check.name);
+      else if (!["success", "neutral", "skipped"].includes(check.conclusion)) throw Error("Failed check " + check.name);
+    }
+    // Statuses arrive newest first. A later success supersedes an earlier failure.
+    const pages = await api("commits/" + head + "/statuses?per_page=100", "--paginate", "--slurp");
+    const seen = new Set(["land/reviewed"]);
+    for (const status of pages.flat()) {
+      if (seen.has(status.context)) continue;
+      seen.add(status.context);
+      if (status.state === "pending") pending.push(status.context);
+      else if (status.state !== "success") throw Error("Failed commit status " + status.context);
+    }
+    return pending;
+  };
+  const ci = async (target: Pin, required: Protection) => {
     const deadline = Date.now() + (Number(process.env.MERGE_GATE_WAIT_MS) || 30 * 60_000);
     const poll = Number(process.env.MERGE_GATE_POLL_MS) || 15_000;
     for (;;) {
       const checks = await api("commits/" + target.head + "/check-runs?filter=latest&per_page=100",
         "--paginate", "--slurp");
       const runs = checks.flatMap((page: any) => page.check_runs);
-      const pending: string[] = [];
-      for (const name of names) {
+      const pending: string[] = required ? [] : await pendingChecks(target.head, runs);
+      for (const name of required?.names ?? []) {
         const matches = runs.filter((c: any) => c.name === name && c.app?.slug === "github-actions");
         const check = matches[0];
         if (matches.length > 1 || (check && check.head_sha !== target.head)) {
@@ -147,7 +175,7 @@ function clients(p: Payload) {
       await timers.setTimeout(poll);
     }
   };
-  const compose = async (pins: Pin[], overrideBase?: string): Promise<Combined> => {
+  const compose = async (pins: Pin[], required: Protection, overrideBase?: string): Promise<Combined> => {
     const base = await current();
     await git("fetch", "--no-tags", "origin", base);
     if (overrideBase && (overrideBase !== base || pins.length !== 1 ||
@@ -164,7 +192,18 @@ function clients(p: Payload) {
         head = sha(await git("commit-tree", tree, "-p", head, "-p", item.head, "-m", "Compose #" + item.pr));
       }
     }
-    return { base, head, tree: sha(await git("rev-parse", head + "^{tree}")) };
+    const tree = sha(await git("rev-parse", head + "^{tree}"));
+    if (required?.strict === false && pins.length === 1 && head === pins[0].head) {
+      if (overrideBase) throw Error("Non-strict protection requires integration. An override cannot authorize a new head.");
+      head = sha(await git("commit-tree", tree, "-p", base, "-p", head, "-m", "Compose #" + pins[0].pr));
+    }
+    return { base, head, tree };
+  };
+  const remote = "https://github.com/" + p.repo + ".git";
+  const cleanup = async (runId: string, head: string) => {
+    const ref = "refs/heads/land/" + runId;
+    // Delete only the temporary ref we pushed. A moved ref belongs to someone else.
+    await git("push", "--force-with-lease=" + ref + ":" + head, remote, ":" + ref);
   };
   const integrate = async (combined: Combined, pins: Pin[], runId: string) => {
     if (pins.length === 1 && pins[0].head === combined.head) return pins[0];
@@ -174,7 +213,7 @@ function clients(p: Payload) {
     const privateRef = "refs/" + branch;
     await git("update-ref", privateRef, combined.head);
     try {
-      await git("push", "https://github.com/" + p.repo + ".git", privateRef + ":refs/heads/" + branch);
+      await git("push", remote, privateRef + ":refs/heads/" + branch);
     } finally {
       await git("update-ref", "-d", privateRef, combined.head);
     }
@@ -191,8 +230,13 @@ function clients(p: Payload) {
   const premerge = async (target: Pin, combined: Combined, pins: Pin[]) => {
     for (const before of [...pins, ...(pins.some(item => item.pr === target.pr) ? [] : [target])]) {
       const after = await pin(before.pr);
-      if (before.head !== after.head || before.body !== after.body) throw Error("PR changed. Restart land " + before.pr);
+      if (before.head !== after.head || before.body !== after.body || before.title !== after.title) throw Error("PR changed. Restart land " + before.pr);
       await comments(before.pr);
+      const pr = String(before.pr);
+      await run(path.join(home, ".local/bin/public-text-check"), ["--repo", p.repo, "--pr", pr, "--caller", "land"]);
+      await run(path.join(home, ".local/bin/ci-main-status"), ["--threads", p.repo, pr]);
+      await run("python3", ["-IB", path.join(harness, "hooks/pr_plane_key.py"), "gate", p.repo, pr])
+        .catch(() => { throw Error("Plane check failed for #" + pr + ". Check the work item and Plane access."); });
     }
     if (await current() !== combined.base) throw Error("main moved. Restart land to compose and test again.");
   };
@@ -217,11 +261,11 @@ function clients(p: Payload) {
     }
     return commit.sha;
   };
-  return { harness, git, api, gh, evidence, helper, pin, load, comments, current, save, cached, ci, compose, integrate, premerge, merge };
+  return { harness, git, api, gh, evidence, helper, pin, load, comments, current, save, cached, protection, ci, compose, integrate, cleanup, premerge, merge };
 }
 
 workflow("land", {
-  version: 2,
+  version: 3,
   payload: Schema.Struct({ repo: Schema.String, project: Schema.String, projectPath: Schema.String,
     prs: Schema.Array(Schema.Number), override: Schema.String, change_id: Schema.String }),
   returns: Schema.Struct({ outcome: Schema.String, summary: Schema.String }),
@@ -272,10 +316,12 @@ workflow("land", {
     }
     if (override) log("load", "authorized", Date.now(), { action: "override-check", ...override });
     const principles = fs.readFileSync(path.join(io.harness, "design-principles.md"), "utf8");
-    const reviews = override ? [] : await Promise.all(pins.map(item => io.load(item, base)));
+    const inputs = await Promise.all(pins.map(item => io.load(item, base)));
+    const personal = inputs.every(item => item.bar === "personal");
+    const reviews = override ? [] : inputs;
     const { reviewers } = loadSeatModels();
     const reviewer = reviewers.find(seat => reviews.every(r => differentFamily(r.builder, seat.model))) ?? reviewers[0];
-    return { pins, reviews, override, base, reviewer, principles, start };
+    return { pins, reviews, override, personal, base, reviewer, principles, start };
   });
   if (failure) return refused();
   const { pins, reviews, reviewer, override, start } = loaded;
@@ -362,7 +408,9 @@ workflow("land", {
     });
     if (failure) return refused();
   }
-  const combined: Combined = yield* check("compose", "compose", () => io.compose(pins, override ? loaded.base : undefined));
+  const required: Protection = yield* check("protection", "compose", () => io.protection(loaded.personal));
+  if (failure) return refused();
+  const combined: Combined = yield* check("compose", "compose", () => io.compose(pins, required, override ? loaded.base : undefined));
   if (failure) return refused();
   const needsJudge = reused || pins.length > 1 || combined.head !== pins[0].head || combined.base !== loaded.base || reviews.some((r: Review) => r.fork !== combined.base);
   const composition = needsJudge ? yield* judge("semantic-compose", [
@@ -371,32 +419,59 @@ workflow("land", {
     "and changes since each fork. Is this combined tree compatible with current main and every approved intent?",
     ...reviews.map((r: Review) => r.fork + " " + r.head + " " + intentBody(r.intent)),
   ].join("\n"), Judgment) : null;
-  const target = yield* check("integration", "compose", async () => {
-    if (composition) {
+  if (composition) {
+    yield* check("validate-composition", "compose", async () => {
       await observed(composition, "semantic-compose");
       if (!composition.value.compatible || !composition.value.reason.trim()) throw Error("Semantic conflict. Inspect semantic-compose.");
-    }
-    if (override) {
-      if (combined.head !== override.head) throw Error("Override cannot authorize an integration head");
-      return pins[0];
-    }
-    return io.integrate(combined, pins, run.id);
-  });
-  if (failure) return refused();
-  yield* check("full-ci", "compose", async () => {
-    await io.ci(target);
-    log("compose", "tested", start, { ...combined, pr: target.pr });
-  });
-  if (failure) return refused();
-  yield* check("premerge", "merge", () => io.premerge(target, combined, pins));
-  if (failure) return refused();
-  if (!override) {
-    yield* check("publish-status", "merge", () =>
-      io.api("statuses/" + target.head, "-f", "context=land/reviewed", "-f", "state=success"));
+    });
     if (failure) return refused();
   }
-  const merged = yield* check("merge", "merge", () => io.merge(target, combined, pins, override));
-  if (failure) return refused();
+  const temporary = pins.length > 1 || combined.head !== pins[0].head;
+  let merged: string;
+  try {
+    const target = yield* check("integration", "compose", async () => {
+      if (override) {
+        if (combined.head !== override.head) throw Error("Override cannot authorize an integration head");
+        return pins[0];
+      }
+      return io.integrate(combined, pins, run.id);
+    });
+    if (failure) return refused();
+    yield* check("full-ci", "compose", async () => {
+      await io.ci(target, required);
+      log("compose", "tested", start, { ...combined, pr: target.pr });
+    });
+    if (failure) return refused();
+    yield* check("premerge", "merge", async () => {
+      await io.premerge(target, combined, pins);
+      const latest = await io.protection(loaded.personal);
+      if (latest?.strict !== required?.strict || JSON.stringify(latest?.names) !== JSON.stringify(required?.names)) {
+        throw Error("Main protection changed. Restart land to compose and test again.");
+      }
+    });
+    if (failure) return refused();
+    if (!override) {
+      yield* check("publish-status", "merge", () =>
+        io.api("statuses/" + target.head, "-f", "context=land/reviewed", "-f", "state=success"));
+      if (failure) return refused();
+    }
+    merged = yield* check("merge", "merge", () => io.merge(target, combined, pins, override));
+    if (failure) return refused();
+  } finally {
+    if (temporary) {
+      yield* step("cleanup", { returns: Schema.String }, effect(async () => {
+        const begin = Date.now();
+        try {
+          await io.cleanup(run.id, combined.head);
+          log("cleanup", "deleted", begin, { head: combined.head });
+          return "deleted";
+        } catch {
+          log("cleanup", "failed", begin, { head: combined.head });
+          return "failed";
+        }
+      }));
+    }
+  }
   yield* step("receipt", { returns: Schema.String }, effect(async () => {
     log("result", override ? "approved" : "merged", start, receipt(merged, override || undefined));
     return merged;

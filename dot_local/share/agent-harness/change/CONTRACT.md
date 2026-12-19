@@ -1,14 +1,19 @@
 # Change and land
 
-On `personal`, the `raw_merge` Bash rule requires `land <pr>` by default for
-both repository bars. Set `LAND_RAW_MERGE=0` in the hook environment to
-restore the previous merge checks. `axon-work-computer` keeps its existing
-PR body and merge rules. Branch protection is unchanged.
+On `personal`, the `raw_merge` Bash rule requires `land <pr>` when the
+target repository requires `land/reviewed` on main. The hook queries GitHub
+only for merges. If protection is absent, unreadable or does not require
+that status, the existing merge checks apply. Set `LAND_RAW_MERGE=1` in the
+hook environment to require `land` everywhere on personal, or
+`LAND_RAW_MERGE=0` to restore the existing checks everywhere.
+`axon-work-computer` keeps its existing checks. Neither switch changes GitHub.
 
 ## Before code
 
-Run `change intent intent.json` outside version control. Fill in the template,
-then run `change intent intent.json --ask`. The command hashes the following
+Run `change intent intent.json` outside version control. Fill in the template
+and run the command again. Add `--ask` for shared repositories and changes
+to `shared_paths` in personal repositories. Other personal changes need
+a hashed intent without an owner card. The command hashes the following
 fields in order as compact UTF-8 JSON with SHA-256.
 
 | Field | Required value |
@@ -20,15 +25,16 @@ fields in order as compact UTF-8 JSON with SHA-256.
 | `design` | `design: reviewed <id>` or `design: skipped <one reversible sentence>` |
 | `exceptions` | Any of `spend`, `protected-paths`, `one-way-door`, `work-machine`, or `[]` |
 
-The file gains `sha256` and `card` (the decision run ID). No vouch round
+The file gains `sha256` and, with `--ask`, `card` (the decision run ID). No vouch round
 rewrites the owner's words. The card shows the exact record. Direct
 approval needs a mobile or desktop session. Main can relay an exact listed
 choice with `decision-answer send --owner-message <id>` only from a fresh
-owner message in Main during that decision. Never reuse a message.
-A change to a hashed field requires fresh approval.
+owner message in Main during that decision. Only surrounding whitespace
+is ignored. Never reuse a message. Shared work requires fresh approval
+after any change to a hashed field.
 
-After approval, `change verify-intent intent.json` and `change brief intent.json`
-verify the card and store the record under `coordinator/intents/<sha256>.json`
+`change verify-intent intent.json` and `change brief intent.json` verify
+the hash and any card and store the record under `coordinator/intents/<sha256>.json`
 in the state directory. Copy the brief's Plane, Builder and Intent lines
 to each PR. The builder supplies its own model ID. The gate checks the
 reviewer's requested model against the seat and its executed model against
@@ -69,15 +75,19 @@ to print that change's log records in append order.
    Reuse requires a passing ledger, matching intent, PR, bar, builder and
    reviewer, and identical diff bytes including whitespace.
 4. Compose against current main. Batches, changed bases and reused reviews
-   get a semantic conflict review. A single current PR already contains
-   the combined tree. Otherwise a private local Git ref supplies a dedicated
-   integration branch and PR for CI. GitHub branches inherit repository
-   visibility. Only existing same-repository PR commits and main enter that
-   branch. Require strict up-to-date protection and successful full CI on
-   the exact target head. Wait for GitHub Actions to register and complete
-   `ci-ok` on dotfiles or the required CI checks on other repositories.
-   Exclude `land/reviewed` from that wait.
-5. Recheck PRs, comments and base. After review and CI succeed, publish
+   get a semantic conflict review. A single PR up to date with main can
+   use its own head on dotfiles or with strict protection. Other protected
+   repositories with missing or false `strict` always use an integration
+   PR. Test the exact combined commit on `land/<runId>` and delete that
+   temporary branch after merge or refusal if it still points to that commit.
+   Cleanup failures appear in the action log.
+   Wait for `ci-ok` on dotfiles and required CI checks on other protected
+   repositories. If GitHub returns 404 for required checks on personal
+   work, check the available runs and latest commit status per context
+   instead. Pending checks wait and failures block. Exclude `land/reviewed`.
+5. Recheck each PR's head, title, body and comments. Check public text,
+   unresolved review threads and live Plane keys on every source and
+   integration PR. Stop on any error or movement of main. After review and CI succeed, publish
    `land/reviewed=success` on the target head before the pinned merge.
    Read back the first parent and tree. A mismatch opens an urgent
    fix-forward card. Record a merge receipt only after successful readback.
@@ -88,7 +98,7 @@ To override review, `land --override <card-id>` requires decision key
 `override` and a nonblank reason. This permits an administrative merge of
 that PR only. It never publishes a review status or creates an integration
 PR. A moved base or a head that needs recomposition blocks the override.
-Comments, CI, pinning and readback still apply.
+Intent, public text, review threads, Plane, comments, CI, pinning and readback still apply.
 
 ## Action log v1
 

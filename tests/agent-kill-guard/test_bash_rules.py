@@ -68,23 +68,67 @@ def on_work(cls):
     return cls
 
 
-def ctx(profile=DEFAULT_PROFILE, tool="Bash", env=None, cwd="/work", files=None, origins=None, container=False, coordinator_repo=None, visibility=None):
+def ctx(profile=DEFAULT_PROFILE, tool="Bash", env=None, cwd="/work", files=None, origins=None, container=False, coordinator_repo=None, visibility=None, requires_land_review=lambda repo: False):
     files = KUBE if files is None else files
     origins = origins or {}
     profile = DEFAULT_PROFILE[0] if profile is DEFAULT_PROFILE else profile  # an explicit None is still "no profile"
     return bash_rules.Context(tool=tool, profile=profile, env={"HOME": SCRATCH_HOME, **(env or {})}, cwd=cwd, read_file=files.get,
-                              origin_of=lambda directory: origins.get(directory), container=container, coordinator_repo=coordinator_repo, visibility=visibility)
+                              origin_of=lambda directory: origins.get(directory), container=container, coordinator_repo=coordinator_repo, visibility=visibility, requires_land_review=requires_land_review)
 
 
 class RawMerge(unittest.TestCase):
     GATED = "ci-main-status --merge-gate dotfiles && pr-body-check dotfiles 7 && gh pr merge 7 --match-head-commit " + "a" * 40
 
-    def test_personal_requires_land_by_default_even_after_both_checks(self):
-        for raw in ("gh pr merge 7", "gh pr merge 7 --admin", self.GATED):
-            name, message, _ = bash_rules.refusal(raw, ctx(profile="personal"))
+    def test_personal_requires_land_only_on_protected_targets(self):
+        protected = "cartwmic/dotfiles"
+        context = ctx(origins={"/work": "git@github.com:cartwmic/dotfiles.git"}, requires_land_review=protected.__eq__)
+        for raw in ("gh pr merge 7", "gh pr merge 7 --admin", self.GATED, "gh api -X PUT repos/cartwmic/dotfiles/pulls/7/merge"):
+            name, message, _ = bash_rules.refusal(raw, context)
             self.assertEqual(name, "raw_merge")
+            self.assertIn("refused in agent sessions", message)
             self.assertIn("land <pr>", message)
             self.assertIn("land --override <card-id>", message)
+        for repo in ("cartwmic/homelab", "cartwmic/pi-response-visibility"):
+            self.assertIsNone(bash_rules.check(self.GATED + " -R " + repo, context))
+            self.assertEqual(bash_rules.refusal("gh pr merge 7 -R " + repo, context)[0], "merge")
+        elsewhere = ctx(origins={"/work": "https://github.com/cartwmic/homelab"}, requires_land_review=protected.__eq__)
+        for raw in ("gh pr merge https://github.com/cartwmic/dotfiles/pull/7", "gh -R cartwmic/dotfiles pr merge 7",
+                    "GH_REPO=cartwmic/dotfiles gh pr merge 7"):
+            self.assertEqual(bash_rules.refusal(raw, elsewhere)[0], "raw_merge")
+
+    def test_no_lookup_for_reads_or_explicit_switches(self):
+        def unexpected(repo):
+            self.fail("unexpected protection lookup for " + repo)
+        kw = dict(requires_land_review=unexpected, origins={"/work": "https://github.com/cartwmic/dotfiles"})
+        self.assertIsNone(check("git status && gh pr view 7 && gh pr list", **kw))
+        self.assertEqual(bash_rules.refusal(self.GATED, ctx(env={"LAND_RAW_MERGE": "1"}, **kw))[0], "raw_merge")
+        self.assertIsNone(check(self.GATED, env={"LAND_RAW_MERGE": "0"}, **kw))
+        self.assertIsNone(check(self.GATED, profile="axon-work-computer", **kw))
+
+    def test_hook_reads_main_protection_only_for_merges(self):
+        with tempfile.TemporaryDirectory() as home:
+            gh = Path(home) / "gh"
+            gh.write_text("""#!/bin/sh
+echo "$@" >> "$HOME/requests"
+case "$2" in
+    repos/o/required/*) echo '{"contexts":["ci-ok","land/reviewed"]}' ;;
+    repos/o/other/*) echo '{"contexts":["ci-ok"]}' ;;
+    *) echo '{"status":"404"}'; exit 1 ;;
+esac
+""")
+            gh.chmod(0o755)
+            env = dict(HOME=home, PATH=home+os.pathsep+os.environ["PATH"], AGENT_HARNESS_PROFILE="personal", AGENT_HARNESS_GUARD_LOG=os.devnull)
+            def invoke(command):
+                return subprocess.run([sys.executable, str(HOOKS / "refuse_pattern_kill.py"), "--command", command],
+                                      env=env, cwd=home, capture_output=True, text=True)
+            self.assertEqual(invoke("gh pr view 7 -R o/required").returncode, 0)
+            for repo, code in (("required", 2), ("other", 0), ("missing", 0)):
+                result = invoke(self.GATED + " -R o/" + repo)
+                self.assertEqual(result.returncode, code, result.stderr)
+                if code:
+                    self.assertIn("land <pr>", result.stderr)
+            self.assertEqual((Path(home) / "requests").read_text().splitlines(),
+                             ["api repos/o/%s/branches/main/protection/required_status_checks" % r for r in ("required", "other", "missing")])
 
     def test_personal_rollback_and_work_keep_both_checks(self):
         for profile, env in (("personal", {"LAND_RAW_MERGE": "0"}), ("axon-work-computer", {}), ("axon-work-computer", {"LAND_RAW_MERGE": "1"})):

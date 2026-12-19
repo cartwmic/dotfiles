@@ -1,21 +1,47 @@
 """Read T3's recorded decision or exact completed agent turn. No thread defaults."""
 import json
-import os
+import re
+import subprocess
 from pathlib import Path
 import sqlite3
 import sys
 
 
+def main_thread_id():
+    """Read the same trusted Main destination as the decision workflow and its replays."""
+    source = (Path.home() / ".t3/workflows/decision.ts").read_text()
+    thread, = re.findall(r'^const MAIN_THREAD_ID\s*=\s*"([a-zA-Z0-9._:-]+)"', source, re.MULTILINE)
+    return thread
+
+
+def common_dir(root):
+    if not (root / ".git").exists():
+        return None
+    result = subprocess.run(["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                            capture_output=True, text=True, check=False)
+    return Path(result.stdout.strip()).resolve() if result.returncode == 0 else None
+
+
+def project_id(db, checkout):
+    root = Path(checkout).resolve()
+    projects = [(key, Path(folder).resolve()) for key, folder in db.execute(
+        "SELECT project_id, workspace_root FROM projection_projects WHERE deleted_at IS NULL")]
+    matches = [key for key, folder in projects if folder == root]
+    if not matches:
+        common = common_dir(root)
+        if common:
+            matches = [key for key, folder in projects if folder == common.parent]
+            if not matches:
+                matches = [key for key, folder in projects if common_dir(folder) == common]
+    if len(matches) != 1:
+        raise ValueError("Expected one T3 project for this checkout")
+    return matches[0]
+
+
 def evidence(db, kind, args):
     if kind == "project":
-        path, = args
-        row = db.execute("SELECT project_id FROM projection_projects WHERE workspace_root=? AND deleted_at IS NULL",
-                         (path,)).fetchone()
-        if not row:
-            row = db.execute("SELECT project_id FROM orchestration_v2_projection_threads WHERE thread_id=?",
-                             (os.environ.get("T3CODE_THREAD_ID"),)).fetchone()
-        if row:
-            return row[0]
+        checkout, = args
+        return project_id(db, checkout)
     if kind == "review":
         run, step, thread = args
         row = db.execute("""
@@ -71,7 +97,7 @@ def evidence(db, kind, args):
                     AND NOT EXISTS (
                       SELECT 1 FROM workflow_steps other WHERE other.name='decision' AND other.run_id<>?
                       AND json_extract(other.result_json, '$.ownerMessage')=message_id
-                    )""", (answer['ownerMessage'], 'a6ef7baf-c273-4a3e-91f8-535cef4d7aaf',
+                    )""", (answer['ownerMessage'], main_thread_id(),
                             row[3], answer['answeredAt'], card)).fetchone()
                 if message:
                     data.update(answeredBy='Main', ownerMessage=answer['ownerMessage'], messageText=message[0])

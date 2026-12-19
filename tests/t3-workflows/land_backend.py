@@ -41,7 +41,21 @@ if args[:2] == ["repo", "view"]:
     print("cartwmic/dotfiles")
     sys.exit()
 data = json.loads(Path("snapshot").read_text())
+if Path(sys.argv[0]).name == "plane-item":
+    assert args == ["exists", "AGENT-467"]
+    sys.exit(1 if data["fault"] == "plane" else 0)
+if args[:2] == ["pr", "view"]:
+    emit(data[args[2]])
 if args[0] == "api":
+    if args[1] == "graphql":
+        assert "reviewThreads" in " ".join(args)
+        if data["fault"] == "threads-unavailable":
+            emit({"errors": [{"message": "failed"}]})
+        blocked = data["fault"] == "threads" or (data["fault"] == "integration-threads" and "pr=9" in args)
+        emit({"data": {"repository": {"pullRequest": {"reviewThreads": {
+            "nodes": [{"isResolved": not blocked}], "pageInfo": {"hasNextPage": False}}}}}})
+    if args[-1] == ".private":
+        emit(False)
     if args[1] == "--paginate":
         if "/issues/" in args[2] and data["fault"] == "unread":
             emit([{"id": 5, "body": "please read", "user": {"login": "owner"}}])
@@ -55,7 +69,18 @@ if args[0] == "api":
             emit({"sha": original})
         emit({"sha": data["base"]})
     if route == "branches/main/protection/required_status_checks":
-        emit({"contexts": ["build", "test", "land/reviewed"]})
+        if data["fault"].startswith("unprotected") or data["fault"] == "forbidden":
+            code = 403 if data["fault"] == "forbidden" else 404
+            print("gh: request failed (HTTP %d)" % code, file=sys.stderr)
+            sys.exit(1)
+        if data["fault"] == "protection-changed":
+            data["fault"] = "non-strict"
+            Path("snapshot").write_text(json.dumps(data))
+            emit({"contexts": ["build", "test", "land/reviewed"], "strict": True})
+        checks = {"contexts": ["build", "test", "land/reviewed"]}
+        if data["fault"] != "missing-strict":
+            checks["strict"] = data["fault"] != "non-strict"
+        emit(checks)
     if route.startswith("pulls/"):
         emit(data[route.split("/")[1]])
     if route.startswith("statuses/"):
@@ -67,6 +92,9 @@ if args[0] == "api":
         emit({})
     if route.startswith("commits/"):
         head = route.split("/")[1]
+        if "/statuses?" in route:
+            state = "failure" if data["fault"] == "unprotected-status" else "success"
+            emit([[{"context": "external", "state": state}], [{"context": "external", "state": "failure"}]])
         if "check-runs" in route:
             assert "--paginate" in args and "--slurp" in args
             reads = data.get("reads", 0)
@@ -79,7 +107,7 @@ if args[0] == "api":
             pages = [{"check_runs": [{"app": {"slug": "github-actions"}, "name": name,
                       "status": "in_progress" if pending else "completed",
                       "head_sha": "0" * 40 if data["fault"] == "wrong-head" else head,
-                      "conclusion": None if pending else "failure" if data["fault"] == "red" else "success"}]}
+                      "conclusion": None if pending else "failure" if data["fault"] in ("red", "unprotected-red") else "success"}]}
                      for name in names]
             pages[0]["check_runs"].append({"name": "land/reviewed", "status": "queued",
                                            "app": {"slug": "github-actions"}, "head_sha": head})

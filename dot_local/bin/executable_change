@@ -31,7 +31,7 @@ function write(file, record) {
 function launch() {
   const repo = run("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner");
   const projectPath = run("git", "rev-parse", "--show-toplevel");
-  const project = evidence("project", path.dirname(run("git", "rev-parse", "--path-format=absolute", "--git-common-dir")));
+  const project = evidence("project", projectPath);
   const override = arg === "--override" ? rest[0] : "";
   if (arg === "--override" && (!override || rest.length !== 1)) throw Error("Use land --override <card-id>");
   const prs = override && rest.length === 1 ? [String(overrideTarget(evidence("card", override), override).pr)]
@@ -63,7 +63,7 @@ function main() {
     if (rest.length && (rest.length !== 1 || rest[0] !== "--ask")) throw Error("Use change intent [file] [--ask]");
     if (!fs.existsSync(file)) {
       write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [] });
-      console.log("Fill " + file + " with the verbatim owner lines. Run change intent " + file + " --ask.");
+      console.log("Fill " + file + " with the verbatim owner lines. Run change intent " + file + " (add --ask for shared work).");
       return { template: true };
     }
     const record = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -81,9 +81,13 @@ function main() {
   if (!["brief", "verify-intent"].includes(command) || rest.length) throw Error("Use change intent, brief, verify-intent <file> or replay <id>");
   const record = JSON.parse(fs.readFileSync(file, "utf8"));
   verifyIntent(record);
-  if (!record.card) throw Error("Run change intent " + file + " --ask for an owner card");
-  const card = evidence("card", record.card);
-  authorize(record, card);
+  const { loadBars, resolveBarWithPaths } = require(root + "/seats/load-bars.ts");
+  const bar = resolveBarWithPaths(loadBars(), "github.com/" + record.repo, []);
+  if (!bar) throw Error("Resolve repository bar before preparing a brief");
+  // Only land has the pinned diff needed to escalate shared paths.
+  if (bar.bar === "shared" && !record.card) throw Error("Run change intent " + file + " --ask for an owner card");
+  const card = record.card ? evidence("card", record.card) : null;
+  if (card) authorize(record, card);
   const dir = path.join(state, "intents");
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   write(path.join(dir, record.sha256 + ".json"), record);
@@ -95,7 +99,7 @@ function main() {
       record.plane, "Builder: <model>"].join("\n"));
   }
   console.log("Intent: " + record.sha256);
-  return { sha256: record.sha256, card: record.card, owner_message: card.ownerMessage || null };
+  return { sha256: record.sha256, card: record.card || null, owner_message: card?.ownerMessage || null };
 }
 let result;
 try { result = { outcome: "ok", ...main() }; }
