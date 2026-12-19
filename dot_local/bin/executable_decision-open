@@ -287,7 +287,7 @@ def do_open(call, separate=False):
             by = payload.get("replyThreadId") if isinstance(payload.get("replyThreadId"), str) else ""
             append_row({"workflow": "decision-open", "run": run_of_gate, "stage": "decision-open", "outcome": "dup-refused",
                         "item": item, "gate": gate, "rule": rule})
-            append_row({"workflow": "gate-recommend", "run": run_of_gate, "stage": "gate-recommend", "outcome": "gate-recommended",
+            append_row({"workflow": "gate-park", "run": run_of_gate, "stage": "gate-park", "outcome": "gate-recommended",
                         "gate": gate, "text": recommendation, "by": by, "source": "decision-refused"})
             print("Not opened: this gate already has its line in Main: %s. Add a recommendation with gate-park GATE --recommend TEXT --by YOU, or for a different question pass --separate." % gate,
                   file=sys.stderr)

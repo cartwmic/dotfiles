@@ -39,7 +39,7 @@ def recorded(s, index, idle):
     append_rows(s.log, (dict(row, utc=iso(millis(row) + shift)) for row in failures))
     write_json(s.triage_file, dict(severity=verdict["triageSeverity"], recommended_action=verdict["triageAction"],
                                    summary="constructed summary for recorded verdict"))
-    s.source("obl", {"ok": True, "items": [{"id": "d1-idle", "tasks": []}] if idle else []})
+    s.source("ledger", [{"name": "d1-idle", "status": "active"}] if idle else [])
     t = s.tick("recorded", tick + shift)
     data = read_json(s.triage_input)
     assert set(data) == TRIAGE_FIELDS, "triage fields changed"
@@ -58,7 +58,7 @@ def recorded(s, index, idle):
 
 
 def source_error(s, source, fault):
-    large = source == "obl" and fault == "exit"
+    large = fault == "exit"
     gate = source == "ledger" and fault == "shape"
     if gate:
         s.switch("PLAN_REPEAT", 0)
@@ -96,7 +96,6 @@ for i in range(3):
     for flag in (False, True):
         names = ("D1",) if flag else ("D1", "D1-routine")
         GROUPS[f"window-{i}-{int(flag)}"] = (names, partial(recorded, index=i, idle=flag))
-for src in ("ledger", "obl"):
-    for mode in ("json", "shape", "exit"):
-        names = ("L8-ledger",) if src == "ledger" else ("L8", "B1-send") if mode == "exit" else ("L8",)
-        GROUPS[f"{src}-{mode}"] = (names, partial(source_error, source=src, fault=mode))
+for mode in ("json", "shape", "exit"):
+    names = ("L8-ledger", "B1-send") if mode == "exit" else ("L8-ledger",)
+    GROUPS[f"ledger-{mode}"] = (names, partial(source_error, source="ledger", fault=mode))

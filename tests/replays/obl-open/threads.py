@@ -53,7 +53,7 @@ with open(os.path.join(ops, "coordinator-thread-id"), "w", encoding="utf8") as f
     f.write(coord + "\n")
 with open(os.path.join(ops, "main-thread-id"), "w", encoding="utf8") as f:
     f.write(main + "\n")
-if os.path.basename(env["TMPDIR"]) == "obl-exit":
+if os.path.basename(env["TMPDIR"]) == "ledger-exit":
     from concurrent.futures import ThreadPoolExecutor
 
     def handoff(i):

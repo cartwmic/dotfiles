@@ -1005,23 +1005,6 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             self.assertIn(r.returncode, (0, 2), r.stderr)
             self.assertIn(f"pos={positives} neg={negatives}", r.stdout, rule)
 
-    def test_the_plan_gold_set_is_balanced_unique_and_benches_with_kind_plan(self):
-        gold = PKG / "gold" / "intent-preservation-plan.jsonl"
-        rows = [json.loads(line) for line in gold.read_text(encoding="utf-8").splitlines() if line.strip()]
-        for i, row in enumerate(rows, 1):
-            self.assertEqual(set(row), {"text", "expected"}, f"row {i}")
-            self.assertIsInstance(row["expected"], bool, f"row {i}")
-            self.assertTrue(row["text"].startswith("OWNER INTENT:\n"), f"row {i}")
-            self.assertIn("\n\nBRIEF / ASKS:\n", row["text"], f"row {i}")
-            self.assertIn("\n\nPLAN (a proposal; nothing is built yet):\n", row["text"], f"row {i}")
-        positives = sum(1 for r in rows if r["expected"])
-        self.assertGreaterEqual(positives, 40)
-        self.assertGreaterEqual(len(rows) - positives, 40)
-        self.assertEqual(len({r["text"] for r in rows}), len(rows), "duplicate plan gold text")
-        r = self._run("bench", "--rule", "intent-preservation", "--kind", "plan", "--gold", str(gold))
-        self.assertIn(r.returncode, (0, 2), r.stderr)
-        self.assertIn(f"pos={positives} neg={len(rows) - positives}", r.stdout)
-
     @staticmethod
     def _all_rules():
         import sys

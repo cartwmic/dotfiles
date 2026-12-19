@@ -1,4 +1,4 @@
-// The one reader of vouch's sign-off answer for the workflows (imported by dot_t3/workflows/change.ts, merge-gate.ts and vouch.ts).
+// Read the sign-off answer for vouch.
 // It asks `vouch verify --json FILE` and reads `sign_off`, and nothing else: no text of vouch's output is compared.
 // No imports: the caller passes its runCommand in, as makeAskOwner does, because the workflow loader cannot resolve a helper importing a sibling by path.
 // Only `export function`s (never `export async function`), as the loader reads them: each returns a Promise built with .then.

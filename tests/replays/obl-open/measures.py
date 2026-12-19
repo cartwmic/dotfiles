@@ -178,7 +178,7 @@ def dl_complete(s):
     base = midnight(21)
     at = partial(stamp, base)
     d = at(0)[:10]
-    s.source("obl", {"items": [{"id": "obl-w", "tasks": ["w-task"]}]})
+    s.source("ledger", [{"name": "w", "status": "active", "pane": "t3:w-task"}])
     cohort = {
         f"{d}|item-ca": f"{at(hm(0, 8))}|{at(hm(0, 18))}",
         f"{d}|item-cb": f"{at(hm(0, 8))}|{at(hm(1, 8))}",
@@ -199,7 +199,7 @@ def dl_complete(s):
             fails(["ce"], hm(0, 11), hm(0, 12)),
             fails(["cf"], hm(0, 11, 30), hm(0, 12, 30)),
         )),
-        Tick(hm(0, 18), Want(flagged=6, new=2, rcl=("item-ce",), lfa=("obl-w",)), agent=((hm(0, 12, 55), "w-task"),), events=joined(
+        Tick(hm(0, 18), Want(flagged=6, new=2, rcl=("item-ce",), lfa=("ledger:w",)), agent=((hm(0, 12, 55), "w-task"),), events=joined(
             prep("ce-d1", "item-ce", hm(0, 14), "checked"),
             prep("ce-d2", "item-ce", hm(0, 15), "no-git-repo"),
             done("ce-4", "item-ce", hm(0, 16)),
@@ -208,7 +208,7 @@ def dl_complete(s):
             fail("cr-4", "item-cr", hm(0, 16, 30)),
             fail("cr-5", "item-cr", hm(0, 17, 30)),
         )),
-        Tick(hm(0, 23), Want(flagged=4, rcl=("item-ca",), lcl=("obl-w",), rfa=("item-cz",)),
+        Tick(hm(0, 23), Want(flagged=4, rcl=("item-ca",), lcl=("ledger:w",), rfa=("item-cz",)),
              agent=((hm(0, 22, 58), "w-task"),),
              gates=(("gate", "item-cz", "t3-cz-2", hm(0, 17)),),
              canned=LIVE,
@@ -266,10 +266,10 @@ def fa_repeat(s):
 def fa_liveness(s):
     """Activity logged inside the stall window before the alert gives one row. Activity logged after the alert gives none."""
     base = midnight(15)
-    s.source("obl", {"items": [{"id": "fa-w", "tasks": ["fa-w-task"]}, {"id": "fa-v", "tasks": ["fa-v-task"]}]})
+    s.source("ledger", [{"name": name, "status": "active", "pane": f"t3:{name}-task"} for name in ("fa-w", "fa-v")])
     ticks = [
         Tick(hm(0, 12), Want(lflag=2), canned={"fa-w-task": {"gone": True}, "fa-v-task": {"gone": True}}),
-        Tick(hm(0, 12, 1), Want(lcl=("fa-v", "fa-w"), lfa=("fa-w",)), agent=((hm(0, 11, 58), "fa-w-task"), (hm(0, 12, 0, 30), "fa-v-task"))),
+        Tick(hm(0, 12, 1), Want(lcl=("ledger:fa-v", "ledger:fa-w"), lfa=("ledger:fa-w",)), agent=((hm(0, 11, 58), "fa-w-task"), (hm(0, 12, 0, 30), "fa-v-task"))),
         Tick(hm(0, 12, 2)),
     ]
     journey(s, "fa-liveness", "fal-t", base, ticks, live_items=2)

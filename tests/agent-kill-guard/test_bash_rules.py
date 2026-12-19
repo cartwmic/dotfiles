@@ -1390,7 +1390,6 @@ class Heavy(unittest.TestCase):
         ("scripts/ci-linux.sh", "ci-linux.sh"), ("./scripts/ci-linux.sh", "ci-linux.sh"), ("sh scripts/ci-linux.sh", "ci-linux.sh"), ("bash -e scripts/ci-linux.sh", "ci-linux.sh"),
         ("run-and-wake -- scripts/ci-linux.sh", "ci-linux.sh"),
         ("python3 scripts/ci-par.py tests/x", "ci-par.py"), ("scripts/ci-par.py --per-test tests/heavy-gate", "ci-par.py"), ("python3 -u scripts/ci-par.py", "ci-par.py"),
-        ("python3 scripts/check-untested-hunks.py origin/main HEAD", "check-untested-hunks.py"), ("scripts/check-untested-hunks.py origin/main HEAD", "check-untested-hunks.py"),
         ("scripts/test-changed", "test-changed"), ("scripts/test-changed --slow origin/main", "test-changed"), ("python3 scripts/test-changed", "test-changed"),
         # scripts/ci-suite runs a selected suite through ci-par.py: a bare run is heavy, like ci-par.py itself.
         ("scripts/ci-suite tests/agent-events", "ci-suite"), ("python3 scripts/ci-suite tests/x", "ci-suite"),

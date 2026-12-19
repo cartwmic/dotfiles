@@ -1,7 +1,0 @@
-{
-  "exit": 1,
-  "lines": [
-    "REFUSED row=S01 causes=errored",
-    "VERDICT unproven"
-  ]
-}

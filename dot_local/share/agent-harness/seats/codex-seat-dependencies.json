@@ -48,7 +48,6 @@
     {"source": "dot_local/share/agent-harness/agent_check/domain/models.py", "installed": ".local/share/agent-harness/agent_check/domain/models.py", "roles": ["lead", "builder"]},
     {"source": "dot_local/share/agent-harness/agent_check/domain/routing.py", "installed": ".local/share/agent-harness/agent_check/domain/routing.py", "roles": ["lead", "builder"]},
     {"source": "dot_local/share/agent-harness/agent_check/usecases/__init__.py", "installed": ".local/share/agent-harness/agent_check/usecases/__init__.py", "roles": ["lead", "builder"]},
-    {"source": "dot_local/share/agent-harness/agent_check/usecases/churn.py", "installed": ".local/share/agent-harness/agent_check/usecases/churn.py", "roles": ["lead", "builder"]},
     {"source": "dot_local/share/agent-harness/agent_check/usecases/engine.py", "installed": ".local/share/agent-harness/agent_check/usecases/engine.py", "roles": ["lead", "builder"]},
     {"source": "dot_local/share/agent-harness/agent_check/usecases/quiet.py", "installed": ".local/share/agent-harness/agent_check/usecases/quiet.py", "roles": ["lead", "builder"]},
     {"source": "dot_local/share/agent-harness/agent_check/usecases/triage.py", "installed": ".local/share/agent-harness/agent_check/usecases/triage.py", "roles": ["lead", "builder"]},

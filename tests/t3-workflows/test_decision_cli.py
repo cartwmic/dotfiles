@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """The three decision commands, black box, against a fake t3 (DECISION_T3_BIN): decision-answer, decision-open, coordinator-digest.
 
-Each command runs from its source file (dot_local/bin/executable_*), so scripts/check-untested-hunks.py traces its lines in place.
 Nothing sleeps: the timeout test blocks on a FIFO nobody writes to, and only --timeout ends the wait.
 Every test writes its log and state to a temp folder, never to the real ~/.local/state.
 
@@ -290,7 +289,7 @@ class Open(Base):
                          {"workflow": "decision-open", "run": "run-g", "stage": "decision-open", "item": None, "gate": "run-g:approve-plan", "rule": "item"})
         recommended = next(row for row in rows if row["outcome"] == "gate-recommended")
         self.assertEqual({k: recommended[k] for k in ("workflow", "run", "stage", "gate", "text", "by", "source")},
-                         {"workflow": "gate-recommend", "run": "run-g", "stage": "gate-recommend", "gate": "run-g:approve-plan",
+                         {"workflow": "gate-park", "run": "run-g", "stage": "gate-park", "gate": "run-g:approve-plan",
                           "text": "merge", "by": "reply-thread", "source": "decision-refused"})
         self.assertTrue(all(row["utc"] and row["workflow"] and row["stage"] for row in rows))
 

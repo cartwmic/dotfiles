@@ -68,7 +68,7 @@ class CorePurity(unittest.TestCase):
 
 
 class ScriptNames(unittest.TestCase):
-    """The scripts this step owns, named so check-untested-hunks finds the tests that cover them."""
+    """The scripts covered by these boundary tests."""
 
     def test_the_core_and_hook_files_are_the_ones_the_tests_drive(self):
         self.assertEqual(CORE.name, "browse_only.py")

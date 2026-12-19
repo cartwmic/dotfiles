@@ -110,16 +110,11 @@ MEASURED_SECONDS = {
         "test_decision.py": 23.389,
         "test_decision_cli.py": 26.62,
         "test_decision_measures.py": 0.82,
-        "test_finding_triage.py": 75.389,
         "test_gate_park.py": 6.461,
         "test_gate_tracking.py": 0.212,
-        "test_merge_gate_kit_run.py": 12.45,
-        "test_merge_gate_public_patch.py": 54.926,
         "test_node_worker.py": 1.196,
         "test_open_items.py": 33.166,
         "test_plane_lifecycle.py": 16.357,
-        "test_review_acceptance.py": 12.239,
-        "test_roster_round_check.py": 0.86,
         "test_schedule_approval.py": 1.162,
         "test_t3_workflows.py": 188.577,
         "test_t3_workflows_gate_and_watchdog.py": 206.923,
@@ -138,12 +133,8 @@ MEASURED_CLASS_SECONDS = {
     "test_vouch_workflow.VouchFast": 52.285,
     "test_vouch_workflow.VouchScopedRepair": 39.948,
     "test_vouch_workflow.VouchConverges": 28.863,
-    "test_t3_workflows.ChangeAdoptTests": 23.805,
     "test_vouch_workflow.VouchWorkflow": 14.515,
-    "test_t3_workflows.ChangeDispatchProofTest": 13.636,
-    "test_t3_workflows.ChangeOwnerGapsTests": 12.999,
     "test_t3_workflows.SuiteReceiptTests": 9.679,
-    "test_t3_workflows.ChangeRepairNoteTests": 6.817,
     "test_vouch_workflow.VouchHarnessMatrixTest": 2.096,
     "test_vouch_workflow.VouchProjectCheck": 0.624,
     "test_vouch_workflow.VouchRecordedRepair": 0.002,  # skipped in step-a (no recorded inputs there); the public fixtures now run it
@@ -321,7 +312,7 @@ SHARD_CRASH_JOB = "tests/t3-workflows:test_t3_workflows_gate_and_watchdog.py#cra
 CRASH_ID = "test_t3_workflows_gate_and_watchdog.T3WorkflowsTests.test_watchdog_is_crash_aware_logs_every_scan_first_and_triages_only_on_candidates"
 SHARD_GROUPS = 4
 # Measured local job durations (seconds, rounded to 3 decimals) from 418-evidence/bench/diagnose-base/jobs{1,2}.json
-# across the 44 baseline sharded jobs on main (sum 292.117 s, mean 6.639 s). Checked in so sharding has no runtime
+# for the retained jobs. Checked in so sharding has no runtime
 # dependency on local evidence paths.
 SHARD_JOB_SECONDS = {
     "test_ask_owner.py": 6.936,
@@ -330,24 +321,12 @@ SHARD_JOB_SECONDS = {
     "test_decision.py": 7.007,
     "test_decision_cli.py": 7.946,
     "test_decision_measures.py": 0.392,
-    "test_finding_triage.py": 13.170,
     "test_gate_park.py": 2.506,
     "test_gate_tracking.py": 0.185,
-    "test_merge_gate_kit_run.py": 4.462,
-    "test_merge_gate_public_patch.py": 2.110,
     "test_node_worker.py": 0.732,
-    "test_obligation_gate_journey.py#1": 22.053,
-    "test_obligation_gate_journey.py#2": 19.824,
-    "test_obligation_waiver_journey.py": 16.851,
     "test_open_items.py": 4.399,
     "test_plane_lifecycle.py": 4.907,
-    "test_review_acceptance.py": 2.396,
-    "test_roster_round_check.py": 0.387,
     "test_schedule_approval.py": 0.442,
-    "test_t3_workflows.py#ChangeAdoptTests": 7.473,
-    "test_t3_workflows.py#ChangeDispatchProofTest": 3.142,
-    "test_t3_workflows.py#ChangeOwnerGapsTests": 3.118,
-    "test_t3_workflows.py#ChangeRepairNoteTests": 2.527,
     "test_t3_workflows.py#SuiteReceiptTests": 1.572,
     "test_t3_workflows.py#T3WorkflowsTests/1": 9.307,
     "test_t3_workflows.py#T3WorkflowsTests/2": 7.634,
@@ -368,15 +347,6 @@ SHARD_JOB_SECONDS = {
     "test_vouch_workflow.py#VouchSecondRead": 11.260,
     "test_vouch_workflow.py#VouchWorkflow": 3.872,
     "test_watchdog_open_items.py": 0.247,
-}
-# Discovery-only measured durations (from 418-evidence/bench/diagnose-first/jobs1.json), excluded from the 44-job
-# fallback mean and used only when discovery emits the corresponding job.
-SHARD_EXTRA_JOB_SECONDS = {
-    "test_obligation_context_journey.py": 36.501,
-}
-SHARD_OPPOSITE = {
-    f"{SHARD_DIR}:test_obligation_gate_journey.py#1": f"{SHARD_DIR}:test_obligation_gate_journey.py#2",
-    f"{SHARD_DIR}:test_obligation_gate_journey.py#2": f"{SHARD_DIR}:test_obligation_gate_journey.py#1",
 }
 POOL_LEG_3_SUITES = (
     "tests/seat-models",
@@ -447,23 +417,16 @@ def _load_artifacts(env):
 def shard_jobs(files):
     """{job name: (weight, [ids])} for every id of tests/t3-workflows, each id in exactly one job. The crash case is a job alone. The non-crash methods of
     the two T3WorkflowsTests classes split round-robin into SHARD_GROUPS jobs each (listing order); every other class is one job,
-    test_obligation_gate_journey.py alternates its discovery-ordered ids across up to two nonempty jobs (#1, #2), and every other file is one job.
-    Each job weighs SHARD_JOB_SECONDS, falling back to SHARD_EXTRA_JOB_SECONDS and then the 44-job SHARD_JOB_SECONDS mean."""
+    and every other file is one job.
+    Each job weighs SHARD_JOB_SECONDS, falling back to the table mean."""
     shard_mean = sum(SHARD_JOB_SECONDS.values()) / len(SHARD_JOB_SECONDS)
 
     def weight(suffix):
-        return SHARD_JOB_SECONDS.get(suffix, SHARD_EXTRA_JOB_SECONDS.get(suffix, shard_mean))
+        return SHARD_JOB_SECONDS.get(suffix, shard_mean)
 
     jobs = {SHARD_CRASH_JOB: (weight("test_t3_workflows_gate_and_watchdog.py#crash"), [CRASH_ID])}
     for f in sorted(files):
         ids = [t for t in files[f] if t != CRASH_ID]
-        if f == "test_obligation_gate_journey.py":
-            for k in range(2):
-                part = ids[k::2]
-                if part:
-                    suffix = f"{f}#{k + 1}"
-                    jobs[f"{SHARD_DIR}:{suffix}"] = (weight(suffix), part)
-            continue
         classes = {}
         for t in ids:
             classes.setdefault(t.rsplit(".", 1)[0], []).append(t)
@@ -487,17 +450,13 @@ def shard_jobs(files):
 
 def shard_assign(jobs):
     """({job name: shard 1 or 2}, {shard: [job names in launch order]}). The crash job is pinned to shard 2 and launches first there. The other jobs are
-    dealt longest first into the lighter shard, a tie going to shard 1, except SHARD_OPPOSITE partners take opposite shards. Each shard then launches its jobs by descending weight, ties by name."""
+    dealt longest first into the lighter shard, a tie going to shard 1. Each shard then launches its jobs by descending weight, ties by name."""
     where = {SHARD_CRASH_JOB: 2}
     load = {1: 0.0, 2: jobs[SHARD_CRASH_JOB][0]}
     for name in sorted(jobs, key=lambda n: (-jobs[n][0], n)):
         if name in where:
             continue
-        partner = SHARD_OPPOSITE.get(name)
-        if partner in where:
-            where[name] = 3 - where[partner]
-        else:
-            where[name] = 2 if load[2] < load[1] else 1
+        where[name] = 2 if load[2] < load[1] else 1
         load[where[name]] += jobs[name][0]
     order = {}
     for s in (1, 2):
@@ -1365,13 +1324,7 @@ def run_change_shard(n):
         _, order = shard_assign(jobs)   # assigned on the full listing, before the live notice is taken out
         if jobs[SHARD_CRASH_JOB][1] != [CRASH_ID] or order[2][0] != SHARD_CRASH_JOB:
             raise ShardFail("the crash case is not a job of its own, first on shard 2")
-        # This journey took 47.206 s on four CPUs against a 6.639 s fallback.
-        # Promote it after assignment, preserving the crash lead and all other order.
         names = order[n].copy()
-        journey = f"{SHARD_DIR}:test_standing_approval_journey.py"
-        if journey in names:
-            names.remove(journey)
-            names.insert(1 if n == 2 else 0, journey)
         assigned = sorted(t for name in names for t in jobs[name][1])
         ids_by_name = {}   # this leg's jobs without the live notice; a job the notice empties is not launched
         for name in names:

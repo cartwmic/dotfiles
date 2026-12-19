@@ -37,15 +37,6 @@ TS_LOADER = Path(__file__).resolve().parent / "ts_loader.js"
 SEATS = json.loads(MODELS.read_text(encoding="utf-8"))
 CHECKS_MD = REPO / "dot_local/share/agent-harness/canonical/skills/auditing-obligations/references/checks.md"
 GOLDEN = json.loads((Path(__file__).resolve().parent / "vouch_main_briefs.json").read_text(encoding="utf-8"))  # the briefs main wrote before `fast` existed
-# Test-edit: vouch.ts now judges churn from round 2 through its own VOUCH_CHURN_BIN (change reads CHANGE_CHURN_BIN). These tests predate the judge and
-# expect the rounds they always had, so the fake judge answers "progress", which never stops a run. Without it the real judge errors and ends runs early.
-_CHURN_DIR = tempfile.mkdtemp(prefix="vouch-churn-")
-atexit.register(shutil.rmtree, _CHURN_DIR, True)
-_CHURN_BIN = Path(_CHURN_DIR) / "agent-check"
-_CHURN_BIN.write_text('#!/bin/sh\ncat >/dev/null\necho \'{"verdict":"progress","summary":"fake judge: progress","source":"model"}\'\n', encoding="utf-8")
-_CHURN_BIN.chmod(0o755)
-os.environ["VOUCH_CHURN_BIN"] = str(_CHURN_BIN)
-
 _HELPER_STATE = {"proc": None, "dir": None, "req": None, "resp": None, "contract_ran": False}
 
 
@@ -423,7 +414,7 @@ def scenario(name, payload=None, verdicts=None, repair_lines=None, no_all=False,
     }
 
 
-# The vouch stage limits (workflow_clients/stage-limits.ts), written a second time and literally: a limit cannot change without this table saying so.
+# The vouch stage limits (vouch.ts), written a second time and literally: a limit cannot change without this table saying so.
 STAGE_LIMITS = [(re.compile(r"read-r\d+-"), 20), (re.compile(r"repair-r\d+$"), 20), (re.compile(r"second-read-r\d+$"), 20)]
 LIMIT_LINE = "Time limit: {m} minutes for this stage, with no extension. All {m} were left when the stage started. No run-wide deadline shortens it."
 

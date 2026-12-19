@@ -78,7 +78,6 @@ class CountsTest(unittest.TestCase):
 
 DIR = CP.SHARD_DIR
 SHARD_SECONDS = CP.SHARD_JOB_SECONDS
-SHARD_EXTRA = CP.SHARD_EXTRA_JOB_SECONDS
 SHARD_MEAN = sum(SHARD_SECONDS.values()) / len(SHARD_SECONDS)
 CRASH_WEIGHT = SHARD_SECONDS["test_t3_workflows_gate_and_watchdog.py#crash"]
 SECONDS = CP.MEASURED_SECONDS[DIR]
@@ -90,8 +89,6 @@ GATE_CLASS = "test_t3_workflows_gate_and_watchdog.T3WorkflowsTests"
 T3 = "test_t3_workflows.py"
 T3_CLASS = "test_t3_workflows.T3WorkflowsTests"
 VOUCH = "test_vouch_workflow.py"
-JOURNEY = "test_obligation_gate_journey.py"
-CONTEXT_JOURNEY = "test_obligation_context_journey.py"
 CRASH = {CP.SHARD_CRASH_JOB: (CRASH_WEIGHT, [CP.CRASH_ID])}
 
 
@@ -107,19 +104,8 @@ class ShardJobsTest(unittest.TestCase):
 
     def test_crash_seconds_removed_and_weight_tables_are_valid(self):
         self.assertFalse(hasattr(CP, "CRASH_SECONDS"))
-        self.assertEqual(len(SHARD_SECONDS), 44)
         self.assertEqual(CRASH_WEIGHT, 35.175)
-        self.assertAlmostEqual(sum(SHARD_SECONDS.values()), 292.117, places=9)
-        self.assertEqual(SHARD_EXTRA, {CONTEXT_JOURNEY: 36.501})
         self.assertTrue(all(isinstance(k, str) and k and math.isfinite(v) and v > 0 for k, v in SHARD_SECONDS.items()))
-        self.assertTrue(all(isinstance(k, str) and k and math.isfinite(v) and v > 0 for k, v in SHARD_EXTRA.items()))
-        self.assertEqual(
-            CP.SHARD_OPPOSITE,
-            {
-                f"{DIR}:{JOURNEY}#1": f"{DIR}:{JOURNEY}#2",
-                f"{DIR}:{JOURNEY}#2": f"{DIR}:{JOURNEY}#1",
-            },
-        )
 
     def test_empty_input_is_only_the_crash_job(self):
         self.assert_jobs({}, CRASH)
@@ -131,18 +117,6 @@ class ShardJobsTest(unittest.TestCase):
     def test_an_unlisted_plain_file_weighs_the_mean_of_the_table(self):
         ids = ["test_new_thing.A.test_one"]
         self.assert_jobs({"test_new_thing.py": ids}, {**CRASH, f"{DIR}:test_new_thing.py": (SHARD_MEAN, ids)})
-
-    def test_context_journey_uses_extra_table_only_when_discovered_and_leaves_mean_unchanged(self):
-        ctx_ids = [f"{CONTEXT_JOURNEY[:-3]}.A.test_one"]
-        unlisted_ids = ["test_new_thing.A.test_one"]
-        self.assert_jobs(
-            {CONTEXT_JOURNEY: ctx_ids, "test_new_thing.py": unlisted_ids},
-            {
-                **CRASH,
-                f"{DIR}:{CONTEXT_JOURNEY}": (36.501, ctx_ids),
-                f"{DIR}:test_new_thing.py": (SHARD_MEAN, unlisted_ids),
-            },
-        )
 
     def test_the_gate_file_deals_its_five_methods_round_robin_into_four_groups(self):
         self.assertEqual(CP.SHARD_GROUPS, 4)
@@ -167,17 +141,17 @@ class ShardJobsTest(unittest.TestCase):
 
     def test_the_class_split_file_deals_its_T3WorkflowsTests_round_robin_and_keeps_another_class_whole(self):
         ms = [f"{T3_CLASS}.test_method_{i}" for i in range(5)]
-        adopt = "test_t3_workflows.ChangeAdoptTests"
-        adopt_ids = [f"{adopt}.test_a", f"{adopt}.test_b"]
+        receipt = "test_t3_workflows.SuiteReceiptTests"
+        receipt_ids = [f"{receipt}.test_a", f"{receipt}.test_b"]
         want = {
             **CRASH,
             f"{DIR}:{T3}#T3WorkflowsTests/1": (SHARD_SECONDS[f"{T3}#T3WorkflowsTests/1"], [ms[0], ms[4]]),
             f"{DIR}:{T3}#T3WorkflowsTests/2": (SHARD_SECONDS[f"{T3}#T3WorkflowsTests/2"], [ms[1]]),
             f"{DIR}:{T3}#T3WorkflowsTests/3": (SHARD_SECONDS[f"{T3}#T3WorkflowsTests/3"], [ms[2]]),
             f"{DIR}:{T3}#T3WorkflowsTests/4": (SHARD_SECONDS[f"{T3}#T3WorkflowsTests/4"], [ms[3]]),
-            f"{DIR}:{T3}#ChangeAdoptTests": (SHARD_SECONDS[f"{T3}#ChangeAdoptTests"], adopt_ids),
+            f"{DIR}:{T3}#SuiteReceiptTests": (SHARD_SECONDS[f"{T3}#SuiteReceiptTests"], receipt_ids),
         }
-        self.assert_jobs({T3: [*ms, *adopt_ids]}, want)
+        self.assert_jobs({T3: [*ms, *receipt_ids]}, want)
 
     def test_a_class_the_table_does_not_list_weighs_the_shard_mean(self):
         fast = "test_vouch_workflow.VouchFast"
@@ -190,71 +164,6 @@ class ShardJobsTest(unittest.TestCase):
             f"{DIR}:{VOUCH}#VouchNew": (SHARD_MEAN, new_ids),
         }
         self.assert_jobs({VOUCH: [*fast_ids, *new_ids]}, want)
-
-    def test_the_journey_file_alternates_discovery_order_across_classes_with_table_weights(self):
-        j_ids = [
-            "test_obligation_gate_journey.ClassA.test_1",
-            "test_obligation_gate_journey.ClassA.test_2",
-            "test_obligation_gate_journey.ClassB.test_3",
-            "test_obligation_gate_journey.ClassC.test_4",
-            "test_obligation_gate_journey.ClassC.test_5",
-        ]
-        bars_ids = ["test_bars.A.test_one", "test_bars.A.test_two"]
-        want = {
-            **CRASH,
-            f"{DIR}:{JOURNEY}#1": (SHARD_SECONDS[f"{JOURNEY}#1"], [j_ids[0], j_ids[2], j_ids[4]]),
-            f"{DIR}:{JOURNEY}#2": (SHARD_SECONDS[f"{JOURNEY}#2"], [j_ids[1], j_ids[3]]),
-            f"{DIR}:test_bars.py": (SHARD_SECONDS["test_bars.py"], bars_ids),
-        }
-        self.assert_jobs({JOURNEY: j_ids, "test_bars.py": bars_ids}, want)
-
-    def test_the_journey_file_with_small_inputs_emits_no_empty_jobs(self):
-        one = ["test_obligation_gate_journey.ClassA.test_only"]
-        self.assert_jobs({JOURNEY: one}, {**CRASH, f"{DIR}:{JOURNEY}#1": (SHARD_SECONDS[f"{JOURNEY}#1"], one)})
-        self.assert_jobs({JOURNEY: []}, CRASH)
-
-    def test_merge_gate_public_patch_uses_sharded_weight_without_mutating_shared_tables(self):
-        patch_file = "test_merge_gate_public_patch.py"
-        patch_ids = [
-            "test_merge_gate_public_patch.A.test_one",
-            "test_merge_gate_public_patch.A.test_two",
-        ]
-        unlisted_ids = ["test_new_thing.A.test_one"]
-        bars_ids = ["test_bars.A.test_one", "test_bars.A.test_two"]
-        journey_ids = [
-            "test_obligation_gate_journey.ClassA.test_1",
-            "test_obligation_gate_journey.ClassA.test_2",
-            "test_obligation_gate_journey.ClassB.test_3",
-        ]
-        want = {
-            **CRASH,
-            f"{DIR}:{patch_file}": (2.110, patch_ids),
-            f"{DIR}:test_new_thing.py": (SHARD_MEAN, unlisted_ids),
-            f"{DIR}:test_bars.py": (SHARD_SECONDS["test_bars.py"], bars_ids),
-            f"{DIR}:{JOURNEY}#1": (SHARD_SECONDS[f"{JOURNEY}#1"], [journey_ids[0], journey_ids[2]]),
-            f"{DIR}:{JOURNEY}#2": (SHARD_SECONDS[f"{JOURNEY}#2"], [journey_ids[1]]),
-        }
-        self.assert_jobs(
-            {
-                patch_file: patch_ids,
-                "test_new_thing.py": unlisted_ids,
-                "test_bars.py": bars_ids,
-                JOURNEY: journey_ids,
-            },
-            want,
-        )
-        self.assertEqual(CP.MEASURED_SECONDS[DIR][patch_file], 54.926)
-        self.assertAlmostEqual(
-            sum(CP.MEASURED_SECONDS[DIR].values()) / len(CP.MEASURED_SECONDS[DIR]),
-            MEAN,
-            places=9,
-        )
-        self.assertEqual(CP.MEASURED_CLASS_SECONDS[T3_CLASS], 130.524)
-        self.assertAlmostEqual(
-            sum(CP.MEASURED_CLASS_SECONDS.values()) / len(CP.MEASURED_CLASS_SECONDS),
-            CLASS_MEAN,
-            places=9,
-        )
 
     def test_removed_file_omits_its_job_and_preserves_remaining_ownership(self):
         files = {
@@ -270,13 +179,7 @@ class ShardJobsTest(unittest.TestCase):
         self.assertNotIn(f"{DIR}:test_bars.py", CP.shard_jobs(files))
 
     def test_sharded_override_keeps_every_id_assigned_once_with_crash_first_on_shard_2(self):
-        patch_file = "test_merge_gate_public_patch.py"
-        patch_ids = [
-            "test_merge_gate_public_patch.A.test_one",
-            "test_merge_gate_public_patch.A.test_two",
-        ]
         gate_ids = [CP.CRASH_ID, *[f"{GATE_CLASS}.test_m_{i}" for i in range(5)]]
-        journey_ids = [f"test_obligation_gate_journey.ClassA.test_{i}" for i in range(4)]
         t3_ids = [f"{T3_CLASS}.test_t_{i}" for i in range(5)]
         vouch_ids = [
             "test_vouch_workflow.VouchFast.test_v_0",
@@ -285,20 +188,14 @@ class ShardJobsTest(unittest.TestCase):
         unlisted_ids = ["test_new_thing.A.test_one"]
         files = {
             GATE: gate_ids,
-            patch_file: patch_ids,
-            JOURNEY: journey_ids,
             T3: t3_ids,
             VOUCH: vouch_ids,
             "test_new_thing.py": unlisted_ids,
         }
         jobs = CP.shard_jobs(files)
-        self.assertAlmostEqual(jobs[f"{DIR}:{patch_file}"][0], 2.110, places=9)
-        self.assertIn(f"{DIR}:{JOURNEY}#1", jobs)
-        self.assertIn(f"{DIR}:{JOURNEY}#2", jobs)
         where, order = CP.shard_assign(jobs)
         self.assertEqual(where[CP.SHARD_CRASH_JOB], 2)
         self.assertEqual(order[2][0], CP.SHARD_CRASH_JOB)
-        self.assertEqual(where[f"{DIR}:{JOURNEY}#1"] + where[f"{DIR}:{JOURNEY}#2"], 3)
         self.assertEqual(sorted(order[1] + order[2]), sorted(jobs), "every job is in exactly one shard")
         s1_ids = [tid for name in order[1] for tid in jobs[name][1]]
         s2_ids = [tid for name in order[2] for tid in jobs[name][1]]
@@ -309,8 +206,6 @@ class ShardJobsTest(unittest.TestCase):
 
 
 CRASH_JOB = CP.SHARD_CRASH_JOB
-GATE_1 = f"{DIR}:{JOURNEY}#1"
-GATE_2 = f"{DIR}:{JOURNEY}#2"
 
 
 class ShardAssignTest(unittest.TestCase):
@@ -347,36 +242,6 @@ class ShardAssignTest(unittest.TestCase):
                 {1: ["a"], 2: [CRASH_JOB, "b"]},
             ),
             (
-                "opposite gate journey groups: #1 heavier than #2 overrides greedy co-location on shard 1",
-                {CRASH_JOB: (35.175, []), GATE_1: (22.053, []), GATE_2: (19.824, [])},
-                {CRASH_JOB: 2, GATE_1: 1, GATE_2: 2},
-                {1: [GATE_1], 2: [CRASH_JOB, GATE_2]},
-            ),
-            (
-                "opposite gate journey groups: #2 heavier than #1 puts #2 on shard 1 and #1 on shard 2",
-                {CRASH_JOB: (35.175, []), GATE_1: (15.0, []), GATE_2: (20.0, [])},
-                {CRASH_JOB: 2, GATE_2: 1, GATE_1: 2},
-                {1: [GATE_2], 2: [CRASH_JOB, GATE_1]},
-            ),
-            (
-                "opposite gate journey groups: equal weights tie-break #1 to shard 1 and #2 to shard 2",
-                {CRASH_JOB: (35.175, []), GATE_1: (18.0, []), GATE_2: (18.0, [])},
-                {CRASH_JOB: 2, GATE_1: 1, GATE_2: 2},
-                {1: [GATE_1], 2: [CRASH_JOB, GATE_2]},
-            ),
-            (
-                "single gate journey group #1 without partner places normally",
-                {CRASH_JOB: (35.175, []), GATE_1: (20.0, [])},
-                {CRASH_JOB: 2, GATE_1: 1},
-                {1: [GATE_1], 2: [CRASH_JOB]},
-            ),
-            (
-                "single gate journey group #2 without partner places normally",
-                {CRASH_JOB: (35.175, []), GATE_2: (20.0, [])},
-                {CRASH_JOB: 2, GATE_2: 1},
-                {1: [GATE_2], 2: [CRASH_JOB]},
-            ),
-            (
                 "skewed jobs pack longest-first into lighter shard",
                 {CRASH_JOB: (35.0, []), "a": (30.0, []), "b": (10.0, []), "c": (8.0, []), "d": (5.0, []), "e": (2.0, [])},
                 {CRASH_JOB: 2, "a": 1, "b": 1, "c": 2, "d": 1, "e": 2},
@@ -395,10 +260,6 @@ class WorkloadReplayTest(unittest.TestCase):
     @staticmethod
     def _main_files():
         files = {
-            JOURNEY: [
-                f"{JOURNEY[:-3]}.ClassA.test_1",
-                f"{JOURNEY[:-3]}.ClassA.test_2",
-            ],
             GATE: [
                 CP.CRASH_ID,
                 *[f"{GATE_CLASS}.test_m_{i}" for i in range(4)],
@@ -408,10 +269,6 @@ class WorkloadReplayTest(unittest.TestCase):
                 *[
                     f"{T3[:-3]}.{cls}.test_0"
                     for cls in (
-                        "ChangeAdoptTests",
-                        "ChangeDispatchProofTest",
-                        "ChangeOwnerGapsTests",
-                        "ChangeRepairNoteTests",
                         "SuiteReceiptTests",
                     )
                 ],
@@ -438,7 +295,6 @@ class WorkloadReplayTest(unittest.TestCase):
     def _assert_workload_invariants(self, files, jobs, where, order):
         self.assertEqual(where[CRASH_JOB], 2)
         self.assertEqual(order[2][0], CRASH_JOB)
-        self.assertEqual(where[GATE_1] + where[GATE_2], 3)
         self.assertEqual(sorted(order[1] + order[2]), sorted(jobs))
         expected_ids = [tid for ids in files.values() for tid in ids]
         actual_ids = [tid for s in (1, 2) for name in order[s] for tid in jobs[name][1]]
@@ -453,67 +309,14 @@ class WorkloadReplayTest(unittest.TestCase):
             sorted(order[2][1:], key=lambda n: (-jobs[n][0], n)),
         )
 
-    def test_44_job_main_workload_balances_shards_through_helpers(self):
+    def test_retained_workload_balances_shards_through_helpers(self):
         files = self._main_files()
         jobs = CP.shard_jobs(files)
         where, order = CP.shard_assign(jobs)
-        self.assertEqual(len(jobs), 44)
-        self.assertNotIn(f"{DIR}:{CONTEXT_JOURNEY}", jobs)
         self._assert_workload_invariants(files, jobs, where, order)
-        self.assertEqual(where[GATE_1], 1)
-        self.assertEqual(where[GATE_2], 2)
-        self.assertAlmostEqual(sum(jobs[n][0] for n in order[1]), 146.090, places=3)
-        self.assertAlmostEqual(sum(jobs[n][0] for n in order[2]), 146.027, places=3)
-        self.assertEqual(
-            order[1][:3],
-            [
-                GATE_1,
-                f"{DIR}:test_obligation_waiver_journey.py",
-                f"{DIR}:{T3}#T3WorkflowsTests/4",
-            ],
-        )
-        self.assertEqual(
-            order[2][:3],
-            [
-                CRASH_JOB,
-                GATE_2,
-                f"{DIR}:test_finding_triage.py",
-            ],
-        )
-
-    def test_45_job_agent_418_workload_places_context_journey_first_without_injected_weights(self):
-        files = {
-            **self._main_files(),
-            CONTEXT_JOURNEY: [f"{CONTEXT_JOURNEY[:-3]}.A.test_0"],
-        }
-        jobs = CP.shard_jobs(files)
-        where, order = CP.shard_assign(jobs)
-        self.assertEqual(len(jobs), 45)
-        ctx_job = f"{DIR}:{CONTEXT_JOURNEY}"
-        self.assertAlmostEqual(jobs[ctx_job][0], 36.501, places=9)
-        self._assert_workload_invariants(files, jobs, where, order)
-        self.assertEqual(where[ctx_job], 1)
-        self.assertEqual(order[1][0], ctx_job)
-        self.assertEqual(where[GATE_1], 2)
-        self.assertEqual(where[GATE_2], 1)
-        self.assertAlmostEqual(sum(jobs[n][0] for n in order[1]), 164.275, places=3)
-        self.assertAlmostEqual(sum(jobs[n][0] for n in order[2]), 164.343, places=3)
-        self.assertEqual(
-            order[1][:3],
-            [
-                ctx_job,
-                GATE_2,
-                f"{DIR}:test_obligation_waiver_journey.py",
-            ],
-        )
-        self.assertEqual(
-            order[2][:3],
-            [
-                CRASH_JOB,
-                GATE_1,
-                f"{DIR}:{T3}#T3WorkflowsTests/4",
-            ],
-        )
+        self.assertEqual({name.split(":", 1)[1] for name in jobs}, set(SHARD_SECONDS))
+        loads = [sum(jobs[n][0] for n in order[s]) for s in (1, 2)]
+        self.assertLess(abs(loads[0] - loads[1]), 1)
 
 
 class PackClassGroupsTest(unittest.TestCase):

@@ -204,11 +204,6 @@ bin/**
 .local/share/agent-harness/workflow_clients/**
 .local/bin/agent-check
 .local/bin/agent-report
-# The obligation kernel (library and CLI) and its obl command: personal only (docs/profiles.md). This root block is the gate; the nested obligation_kernel/.chezmoiignore was removed.
-.local/share/agent-harness/obligation_kernel
-.local/share/agent-harness/obligation_kernel/**
-.local/bin/obl
-.local/bin/owner-answers
 .config/agent-harness/obligations-mode
 .local/share/vouch
 .local/share/vouch/**
@@ -218,9 +213,8 @@ bin/**
 .local/bin/coordinator-digest
 # open-items: the one Main list of open decision cards and approve gates (personal only). main-inbox: the on-demand skill that tells Main to use it (personal only; test_t3_hub.py).
 .local/bin/open-items
-# gate-park: the one command for a recommendation on an open gate (personal only; it reads open-items). gate-recommend is its old name (a shim).
+# gate-park: the one command for a recommendation on an open gate (personal only; it reads open-items).
 .local/bin/gate-park
-.local/bin/gate-recommend
 # decision-close: withdraws the open decision cards about one item (gate-mover run B, B5; personal only, like decision-open).
 .local/bin/decision-close
 .local/share/agent-harness/canonical/skills/main-inbox

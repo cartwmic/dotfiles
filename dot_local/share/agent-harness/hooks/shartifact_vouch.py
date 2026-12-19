@@ -2,7 +2,6 @@
 """Lock 3 on shartifacts: one shared rule for "this artifact is a sign-off document, so it must be vouched" (personal profile only).
 
 Used by hooks/shartifact_vouch_gate.py (PreToolUse), by ~/.local/bin/shartifact-publish (the publisher) and by agent_check/adapters/vouch.py (the Stop rule `unvouched-artifact`).
-No second copy of the rule exists anywhere: change.ts never classifies, it calls the publisher.
 
 The rule
   - A title is sign-off class when it names a closeout, sign-off, audit, report, plan, intent, design doc or vouched document, anywhere in the title (case does not matter).

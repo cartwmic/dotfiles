@@ -1,8 +1,0 @@
-{
-  "exit": 1,
-  "lines": [
-    "ACCEPTED delta=0",
-    "REFUSED delta=1 reason=untyped-rewrite",
-    "REFUSED delta=2 reason=not-owner"
-  ]
-}

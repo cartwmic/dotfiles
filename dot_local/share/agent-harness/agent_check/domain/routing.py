@@ -5,9 +5,6 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 from agent_check.domain.models import (
-    CHURN_Q_FEWER,
-    CHURN_Q_OSCILLATE,
-    CHURN_Q_REPEAT,
     CLAIM_CHECK_RULE,
     DEFAULT_MODEL,
     INTENT_PLAN_QUESTION,
@@ -28,14 +25,13 @@ from agent_check.domain.models import (
 
 
 SCHEMA_VERSION = 1
-REQUIRED_ROLES: Tuple[str, ...] = ("stop", "churn", "quiet", "triage", "intent", "claim-check")
-SERIAL_ROLLBACK_ROLES: Tuple[str, ...] = ("stop", "churn", "quiet", "triage")
+REQUIRED_ROLES: Tuple[str, ...] = ("stop", "quiet", "triage", "intent", "claim-check")
+SERIAL_ROLLBACK_ROLES: Tuple[str, ...] = ("stop", "quiet", "triage")
 VALID_STATUSES: Tuple[str, ...] = ("active", "disabled")
 MAX_BATCH_LIMIT = 16
 
 REQUIRED_QUESTION_IDS: Dict[str, Tuple[str, ...]] = {
     "stop": ("unverified-assertion", "quantitative-show-work", "unlinked-report", "unvouched-artifact"),
-    "churn": ("repeat", "oscillate", "fewer"),
     "quiet": ("done", "wait", "handoff"),
     "triage": ("critical", "real", "model", "checks"),
     "intent": ("delivered", "plan", "requirement"),
@@ -185,8 +181,9 @@ def parse_routing_config(raw: object) -> RoutingConfig:
         raise ValueError(f"routing: schema_version must be {SCHEMA_VERSION}")
     has_model_limits = "model_limits" in raw
     overrides = _parse_model_limits_overrides(raw["model_limits"]) if has_model_limits else ()
+    # Existing create-only v1 files can still carry the retired churn route.
     roles_obj = raw.get("roles")
-    if not isinstance(roles_obj, dict) or set(roles_obj.keys()) != set(REQUIRED_ROLES):
+    if not isinstance(roles_obj, dict) or set(roles_obj) - {"churn"} != set(REQUIRED_ROLES):
         raise ValueError(f"routing: roles must contain exact keys {', '.join(REQUIRED_ROLES)}")
 
     role_keys = {"model", "status", "batch_limit", "max_latency_ms", "calibrator", "t_low", "t_high", "questions"}
@@ -291,17 +288,6 @@ def default_routing_config() -> RoutingConfig:
                 "the reply hands off a newly created plan, intent, audit, report, or design doc to the owner for sign-off or review",
                 "the reply is a short answer or routine code rather than handing off a newly created sign-off or review document"),
         }),
-        role("churn", 3, {
-            "repeat": question(CHURN_Q_REPEAT,
-                "the current round's findings substantially repeat findings already raised in an earlier round",
-                "the current round's findings are new or distinct rather than repeating earlier findings"),
-            "oscillate": question(CHURN_Q_OSCILLATE,
-                "the current round's diff reverses or undoes a change made in an earlier round",
-                "the current round's diff moves forward without reverting or undoing an earlier round's change"),
-            "fewer": question(CHURN_Q_FEWER,
-                "fewer problems remain in the current round or earlier problems were resolved",
-                "the number and severity of unresolved problems did not decrease from earlier rounds"),
-        }),
         role("quiet", 3, {
             "done": question(QUIET_Q_DONE,
                 "the agent's last message states its thread work is finished or handed over with nothing left to wait for or do",
@@ -396,7 +382,7 @@ def routing_config_to_dict(config: RoutingConfig) -> Dict[str, object]:
 
 
 def with_serial_rollback_limits(config: RoutingConfig) -> RoutingConfig:
-    """Return a validated copy with only stop/churn/quiet/triage batch_limit set to 1."""
+    """Return a validated copy with only stop/quiet/triage batch_limit set to 1."""
     raw = routing_config_to_dict(config)
     roles = raw["roles"]
     assert isinstance(roles, dict)

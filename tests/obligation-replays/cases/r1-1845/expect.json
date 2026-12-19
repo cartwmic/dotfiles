@@ -1,8 +1,0 @@
-{
-  "exit": 1,
-  "lines": [
-    "REFUSED row=D-5812 causes=missing/no-evidence",
-    "REFUSED row=D-5816 causes=missing/no-evidence",
-    "VERDICT unproven"
-  ]
-}

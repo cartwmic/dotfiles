@@ -47,4 +47,4 @@ First match wins. (`cartwmic/coordinator` and `cartwmic/agent-kit` are frozen fo
 | `github.com/cartwmic/pi-response-visibility`, `gitea.internal.cartwmic.com/cartwmic/pi-response-visibility` | shared |
 | `github.com/cartwmic/*`, `gitea.internal.cartwmic.com/cartwmic/*` | personal |
 
-The bar table is rendered from `seats/bars.json`, the one source the `change` and `merge-gate` workflows read. Edit that file, then run `python3 scripts/render-bar-table.py`; never edit the table by hand.
+The bar table is rendered from `seats/bars.json`, the source for repository bars. Edit that file, then run `python3 scripts/render-bar-table.py`; never edit the table by hand.

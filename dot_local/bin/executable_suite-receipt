@@ -5,7 +5,7 @@
     suite-receipt status                       read-only: the suites that already passed for the tree in the current folder
     suite-receipt report [--days N] [--json]   read-only: the retry hit rate from the log (the number that decides whether this stays)
 
-Why: a change.ts builder turn that runs many slow suites one after another hits T3's 30-minute turn cap, and the retry thread starts with no
+Why: a builder turn that runs many slow suites one after another hits T3's 30-minute turn cap, and the retry thread starts with no
 memory, so it runs suite 1 again and hits the cap again (AGENT-38). Put this inside `run-and-wake`, so the job outlives the turn:
 
     run-and-wake -- suite-receipt run --suite tests/x -- kgate -- python3 -m unittest discover -s tests/x

@@ -1,6 +1,7 @@
 // GitHub PR check classification, cartwmic/dotfiles same-run budget verification, check polling, and fresh PR/check reads.
 // Personal profile only. Uses only `export function` and `export type` so tests/t3-workflows/ts_loader.js loads it directly.
-import { appendFileSync, mkdirSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import * as timers from "node:timers/promises";
@@ -1000,4 +1001,16 @@ export function standingChecksAreClean(
       totalChecks: nonGateCount,
     },
   };
+}
+
+// Personal pr-body-check supplies the PR summary. Fetch check runs and retry evidence from GitHub.
+export function verifyStdin(): Promise<void> {
+  const gh: CheckRunner = (bin, args, opts) => new Promise((resolve) => {
+    execFile(process.env.PR_BODY_CHECK_GH || bin, args, { ...opts, maxBuffer: 32 * 1024 * 1024 }, (err, stdout, stderr) => {
+      resolve({ code: err ? 1 : 0, stdout, stderr });
+    });
+  });
+
+  const { repo, head, rollup } = JSON.parse(readFileSync(0, "utf8"));
+  return readHeadChecks(gh, repo, head, rollup, true).then((result) => console.log(JSON.stringify(result)));
 }

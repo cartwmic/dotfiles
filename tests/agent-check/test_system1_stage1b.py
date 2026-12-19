@@ -33,7 +33,6 @@ from agent_check.domain.routing import (  # noqa: E402
     routing_config_to_dict,
     with_serial_rollback_limits,
 )
-from agent_check.usecases.churn import _decide as decide_churn  # noqa: E402
 from agent_check.usecases.engine import (  # noqa: E402
     BatchUsage,
     _should_skip_workflow,
@@ -50,7 +49,16 @@ SEED_ROUTING = REPO / "dot_config/private_agent-harness/create_system1-routing.j
 class Stage1bPureTests(unittest.TestCase):
     """Zero-mock, zero-I/O pure unit tests for Stage 1b domain and orchestration logic."""
 
-    def test_with_serial_rollback_limits_changes_only_four_role_limits_and_preserves_edits(self):
+    def test_existing_routing_files_may_include_the_retired_role_only(self):
+        config = default_routing_config()
+        raw = routing_config_to_dict(config)
+        raw["roles"]["churn"] = raw["roles"]["quiet"]
+        self.assertEqual(parse_routing_config(raw), config)
+        raw["roles"]["unknown"] = raw["roles"]["quiet"]
+        with self.assertRaises(ValueError):
+            parse_routing_config(raw)
+
+    def test_with_serial_rollback_limits_changes_only_three_role_limits_and_preserves_edits(self):
         raw = routing_config_to_dict(default_routing_config())
         raw["roles"]["stop"]["model"] = "liquid/d1.3-20261210"
         raw["roles"]["stop"]["max_latency_ms"] = 9100
@@ -90,12 +98,7 @@ class Stage1bPureTests(unittest.TestCase):
         self.assertEqual(group_stop_slots(["a", "a", "b", "c", "c"], [0, 1, 2, 3, 4], 2), [[0, 1, 2], [3, 4]])
         self.assertEqual(group_stop_slots(["a", "a", "b"], [0, 1, 2], 1), [[0], [1], [2]])
 
-    def test_pure_decision_tables_for_churn_quiet_and_triage(self):
-        self.assertEqual(decide_churn(True, True, True)[0], "churn")
-        self.assertEqual(decide_churn(True, False, True)[0], "progress")
-        self.assertEqual(decide_churn(True, False, False)[0], "churn")
-        self.assertEqual(decide_churn(False, False, True)[0], "progress")
-        self.assertEqual(decide_churn(False, False, False)[0], "uncertain")
+    def test_pure_decision_tables_for_quiet_and_triage(self):
 
         self.assertEqual(_decide_quiet(True, True, True), "done")
         self.assertEqual(_decide_quiet(False, False, True), "unclear")
@@ -282,15 +285,6 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
             cfg["roles"][role_name]["batch_limit"] = lim
         self.routing_file.write_text(json.dumps(cfg), encoding="utf-8")
 
-    def _churn_payload(self):
-        return json.dumps({
-            "kind": "review",
-            "rounds": [
-                {"round": 1, "findings": ["issue A"], "diff": "+a", "diffStat": "a.py | 1 +"},
-                {"round": 2, "findings": ["issue B"], "diff": "+b", "diffStat": "b.py | 1 +"},
-            ],
-        })
-
     def _quiet_threads(self, count=2):
         return json.dumps({
             "threads": [
@@ -342,14 +336,6 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         self.assertEqual([r["input_tokens"] for r in stop_rows], [120, 0, 0, 0])
 
         _Stage1bStubHandler.requests_seen = []
-        r_churn = self._run("churn", stdin_text=self._churn_payload())
-        self.assertEqual(r_churn.returncode, 0, r_churn.stderr)
-        self.assertEqual(len(_Stage1bStubHandler.requests_seen), 1)
-        self.assertEqual(list(_Stage1bStubHandler.requests_seen[0]["questions"]), ["repeat", "oscillate", "fewer"])
-        churn_row = self._logs("churn")[-1]
-        self.assertEqual((churn_row["attempts"], churn_row["input_tokens"]), (1, 120))
-
-        _Stage1bStubHandler.requests_seen = []
         r_quiet = self._run("quiet", stdin_text=self._quiet_threads(2))
         self.assertEqual(r_quiet.returncode, 0, r_quiet.stderr)
         self.assertEqual(len(_Stage1bStubHandler.requests_seen), 2)
@@ -394,14 +380,6 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
             self.assertEqual(_Stage1bStubHandler.requests_seen, [])
             self.assertEqual(self._logs("stop")[-1]["outcome"], "skipped-workflow")
 
-        # Churn off / hash / no-op and Quiet empty -> 0 requests
-        self.assertEqual(self._run("mode", "churn-judge", "off").returncode, 0)
-        self.assertEqual(self._run("churn", stdin_text=self._churn_payload()).returncode, 0)
-        self.assertEqual(self._run("mode", "churn-judge", "default").returncode, 0)
-        self.assertEqual(self._run("churn", stdin_text=json.dumps({
-            "kind": "review",
-            "rounds": [{"round": 1, "findings": ["same"], "diff": "+x", "diffStat": "1"}, {"round": 2, "findings": ["same"], "diff": "+y", "diffStat": "1"}],
-        })).returncode, 0)
         self.assertEqual(self._run("quiet", stdin_text=json.dumps({"threads": []})).returncode, 0)
         self.assertEqual(_Stage1bStubHandler.requests_seen, [])
 
@@ -643,25 +621,6 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
             self.assertEqual(len(_Stage1bStubHandler.requests_seen), 1, label)
             self.assertEqual(self._logs("stop")[-1]["outcome"], "error-let-through", label)
 
-        # 5) Invalid extra score on Churn, bool score on Quiet, and string score on Triage.
-        self._reset_stub(
-            mode="raw_body",
-            raw_body=json.dumps({
-                "model": DEFAULT_MODEL,
-                "answers": {
-                    "repeat": {"type": "noul", "noul": 0.1},
-                    "oscillate": {"type": "noul", "noul": 0.95},
-                    "fewer": {"type": "noul", "noul": 1.2},
-                },
-                "usage": {"input_tokens": 90, "output_tokens": 4},
-            }).encode("utf-8"),
-        )
-        r_churn = self._run("churn", stdin_text=self._churn_payload())
-        self.assertEqual(r_churn.returncode, 0)
-        self.assertEqual(json.loads(r_churn.stdout)["source"], "error")
-        self.assertEqual(len(_Stage1bStubHandler.requests_seen), 1)
-        self.assertEqual(self._logs("churn")[-1]["outcome"], "error")
-
         self._reset_stub(
             mode="raw_body",
             raw_body=json.dumps({
@@ -815,27 +774,6 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         self.assertEqual(self._logs("stop")[-4]["outcome"], "let-through")
 
     def test_smaller_batch_limits_preserve_serial_decisions_and_short_circuits(self):
-        # Churn: limit 2 short-circuits fewer when oscillate=True (1 request), and asks fewer when oscillate=False (2 requests).
-        _Stage1bStubHandler.score_map = {"repeat": 0.1, "oscillate": 0.92, "fewer": 0.9}
-        results = {}
-        req_counts = {}
-        for lim in (1, 2, 3):
-            self._write_limits(churn=lim)
-            _Stage1bStubHandler.requests_seen = []
-            r = self._run("churn", stdin_text=self._churn_payload())
-            self.assertEqual(r.returncode, 0)
-            results[lim] = json.loads(r.stdout)["verdict"]
-            req_counts[lim] = len(_Stage1bStubHandler.requests_seen)
-        self.assertEqual(results, {1: "churn", 2: "churn", 3: "churn"})
-        self.assertEqual(req_counts, {1: 2, 2: 1, 3: 1})
-
-        _Stage1bStubHandler.score_map = {"repeat": 0.1, "oscillate": 0.1, "fewer": 0.92}
-        self._write_limits(churn=2)
-        _Stage1bStubHandler.requests_seen = []
-        r_ch2 = self._run("churn", stdin_text=self._churn_payload())
-        self.assertEqual(json.loads(r_ch2.stdout)["verdict"], "progress")
-        self.assertEqual(len(_Stage1bStubHandler.requests_seen), 2)
-
         # Quiet: limit 2 short-circuits handoff when done=True or wait=False (1 request), and asks handoff when wait=True (2 requests).
         _Stage1bStubHandler.score_map = {"done": 0.92, "wait": 0.9, "handoff": 0.9}
         q_res, q_reqs = {}, {}

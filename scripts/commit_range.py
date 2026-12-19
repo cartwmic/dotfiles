@@ -1,4 +1,4 @@
-"""Shared by the commit-range checks (scripts/check-test-edits.py, scripts/check-untested-hunks.py): git, the commit walk, test-file
+"""Helpers for scripts/check-test-edits.py: git, the commit walk, test-file
 names, the per-hunk patch reader and a commit message's `Key: why` lines. Stdlib only."""
 import re
 import subprocess

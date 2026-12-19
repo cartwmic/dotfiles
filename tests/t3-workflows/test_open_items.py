@@ -722,7 +722,7 @@ class Fold(OpenItems):
         plan = gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES, recommendation="Approve: the intent matches.")
 
         def refused(text):
-            return {"utc": ago(1), "workflow": "gate-recommend", "run": "run-p", "stage": "gate-recommend", "outcome": "gate-recommended",
+            return {"utc": ago(1), "workflow": "gate-park", "run": "run-p", "stage": "gate-park", "outcome": "gate-recommended",
                     "gate": "run-p:approve-plan", "text": text, "by": "t1", "source": "decision-refused"}
         self.fixture_with(all_items=[plan])
         same = self.run_open_items(env_extra=self.workflows([refused("Approve: the intent matches.")]))
@@ -757,8 +757,8 @@ class Fold(OpenItems):
         self.assertNotIn("k-old: A decision?", text.stdout, "the folded card has no line of its own")
 
     def refused_row(self, text, by="t1"):
-        """A gate-recommend row a refused card wrote for the gate run-p:approve-plan (decision-open's gate-recommended row)."""
-        return {"utc": ago(1), "workflow": "gate-recommend", "run": "run-p", "stage": "gate-recommend", "outcome": "gate-recommended",
+        """A gate-park row a refused card wrote for the gate run-p:approve-plan (decision-open's gate-recommended row)."""
+        return {"utc": ago(1), "workflow": "gate-park", "run": "run-p", "stage": "gate-park", "outcome": "gate-recommended",
                 "gate": "run-p:approve-plan", "text": text, "by": by, "source": "decision-refused"}
 
     def workflows(self, rows):
