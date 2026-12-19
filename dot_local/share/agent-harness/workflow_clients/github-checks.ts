@@ -1,5 +1,8 @@
 // GitHub PR check classification, cartwmic/dotfiles same-run budget verification, check polling, and fresh PR/check reads.
 // Personal profile only. Uses only `export function` and `export type` so tests/t3-workflows/ts_loader.js loads it directly.
+import { appendFileSync, mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 import * as timers from "node:timers/promises";
 
 export type CheckRunner = (bin: string, args: string[], opts: { timeout: number }) => Promise<{ code: number | null; stdout: string; stderr: string }>;
@@ -7,6 +10,7 @@ export type BudgetVerdict = { state: "ok" | "pending" | "refuse"; kind: string; 
 export type WorkflowJobExpectation =
   | { ok: true; fullJobs: string[]; prOnlyJobs: string[] }
   | { ok: false; reason: string };
+/** For reruns, jobs and their pagination proof cover every attempt (filter=all). */
 export type FullRunEvidence = {
   run: Record<string, unknown>;
   jobs: Array<Record<string, unknown>>;
@@ -16,6 +20,7 @@ export type FullRunEvidence = {
 export type StandingChecksResult = {
   ok: boolean;
   detail: string;
+  overrides?: RetryOverride[];
   ciIdentity?: {
     head: string;
     ciRunId: string | null;
@@ -39,11 +44,10 @@ const ADVISORY_CHECKS = new Set(["ci-time-budget", "reached-lines"]);
 const BUDGET_REPO_ADVISORY_CHECKS = new Set(["fast-time-budget", "reached-lines"]);
 /** The budget repo's own names: the full suite's `tests` and `ci-time-budget`. They never count as ordinary checks there; requiredBudget reads them. */
 const RESERVED_CHECKS = new Set(["ci-time-budget", "tests"]);
-const RUN_URL = /^https:\/\/github\.com\/cartwmic\/dotfiles\/actions\/runs\/(\d+)\/job\/\d+/i;
-const RUN_JOB_URL = /^https:\/\/github\.com\/cartwmic\/dotfiles\/actions\/runs\/(\d+)\/job\/(\d+)(?:[/?#].*)?$/i;
+const RUN_JOB_URL = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/actions\/runs\/(\d+)\/job\/(\d+)(?:[/?#].*)?$/i;
 const HEX_HEAD = /^[0-9a-f]+$/;
 const BUDGET_REMEDY = "gh run list -w ci.yml -e workflow_dispatch -c <sha>. Active? gh run watch <id> --exit-status --interval 60. Old head? git fetch origin && git merge origin/main && git push. Undispatched: gh workflow run ci.yml --ref <branch> once. Dispatched? Fix, new SHA, no repeat.";
-/** The refusal and wait texts for the budget repo. `<run-id>` is replaced only with a run id the reader parsed from a detailsUrl. Byte-identical to pr_plane_key.py. */
+/** The refusal and wait texts for the budget repo. `<run-id>` is replaced only with a run id the reader parsed from a detailsUrl. */
 const BUDGET_TEXT = {
   missing: `No full CI. ${BUDGET_REMEDY}`,
   ambiguous: `Ambiguous. ${BUDGET_REMEDY}`,
@@ -63,16 +67,20 @@ const isReservedEntry = (c: unknown): c is Record<string, unknown> => !!c && typ
 const textFor = (key: keyof typeof BUDGET_TEXT, runId?: string): string => BUDGET_TEXT[key].split("<run-id>").join(runId ?? "");
 const verdict = (state: BudgetVerdict["state"], kind: string, runId: string | null, detail: string): BudgetVerdict => ({ state, kind, runId, detail });
 const ambiguousBudget = (): BudgetVerdict => verdict("refuse", "ambiguous", null, textFor("ambiguous"));
-const isTrackedCheck = (c: unknown, repo?: string): boolean => !isGateCheck(c) && !isAdvisoryCheck(c, repo);
-const ordinaryChecks = (rollup: unknown[], repo?: string): unknown[] => rollup.filter((c) => isTrackedCheck(c, repo) && !(isBudgetRepo(repo) && isReservedEntry(c)));
-const runIdOf = (c: Record<string, unknown>): string | null => RUN_URL.exec(String(c.detailsUrl ?? ""))?.[1] ?? null;
+const isTrackedCheck = (c: unknown, repo?: string, includeGate = false): boolean => (includeGate || !isGateCheck(c)) && !isAdvisoryCheck(c, repo);
+const ordinaryChecks = (rollup: unknown[], repo?: string, includeGate = false): unknown[] =>
+  rollup.filter((c) => isTrackedCheck(c, repo, includeGate) && !(isBudgetRepo(repo) && isReservedEntry(c)));
+function runIdOf(c: Record<string, unknown>): string | null {
+  const parsed = parseRunJobUrl(c.detailsUrl);
+  return parsed ? String(parsed.runId) : null;
+}
 
-function parseRunJobUrl(url: unknown): { runId: number; jobId: number } | null {
+function parseRunJobUrl(url: unknown, repo = BUDGET_REPO): { runId: number; jobId: number } | null {
   if (typeof url !== "string") return null;
   const m = RUN_JOB_URL.exec(url);
-  if (!m) return null;
-  const runId = Number(m[1]);
-  const jobId = Number(m[2]);
+  if (!m || m[1].toLowerCase() !== repo.toLowerCase()) return null;
+  const runId = Number(m[2]);
+  const jobId = Number(m[3]);
   if (!Number.isSafeInteger(runId) || runId <= 0 || !Number.isSafeInteger(jobId) || jobId <= 0) return null;
   return { runId, jobId };
 }
@@ -171,30 +179,193 @@ export function requiredBudget(rollup: unknown): BudgetVerdict {
   return verdict("ok", "ok", budgetRun, `full CI passed in run ${budgetRun}`);
 }
 
-/** AGENT-323, dotfiles only: the same-run pair from the PR head's own full check list (every page of `gh api --paginate --slurp .../commits/<head>/check-runs?filter=all&per_page=100`). The summary keeps its reserved StatusContexts only, so no result counts twice. A bad head, page, run or field refuses as ambiguous. Pure; the rows then go through requiredBudget unchanged. */
-export function budgetFromChecks(rollup: unknown, pages: unknown, head: string): BudgetVerdict {
-  if (!HEX_HEAD.test(head) || !Array.isArray(pages) || pages.length === 0) return ambiguousBudget();
-  const runs: unknown[] = [];
-  let total: number | null = null;
-  for (const page of pages) {
-    if (!isRecord(page)) return ambiguousBudget();
-    const count = page.total_count;
-    if (typeof count !== "number" || !Number.isInteger(count) || count < 0) return ambiguousBudget();
-    if (total === null) total = count;
-    else if (count !== total) return ambiguousBudget();
-    if (!Array.isArray(page.check_runs)) return ambiguousBudget();
-    for (const run of page.check_runs) runs.push(run);
+function jobsPageProblem(fullRunEvidence: FullRunEvidence): string | null {
+  if (fullRunEvidence.jobsPages !== undefined) {
+    if (!Array.isArray(fullRunEvidence.jobsPages) || fullRunEvidence.jobsPages.length === 0) {
+      return "full-ci-jobs-pages-invalid";
+    }
+    let pageTotal: number | null = null;
+    let flattenedCount = 0;
+    for (const page of fullRunEvidence.jobsPages) {
+      if (!isRecord(page)) return "full-ci-jobs-page-malformed";
+      if (typeof page.total_count !== "number" || !Number.isInteger(page.total_count) || page.total_count < 0) {
+        return "full-ci-jobs-page-bad-total-count";
+      }
+      if (pageTotal === null) pageTotal = page.total_count;
+      else if (page.total_count !== pageTotal) return "full-ci-jobs-pages-inconsistent-total-count";
+      if (!Array.isArray(page.jobs)) return "full-ci-jobs-page-jobs-not-array";
+      // The caller flattens pages in API order. Check every field used for authorization.
+      for (const row of page.jobs) {
+        const job = fullRunEvidence.jobs[flattenedCount++];
+        if (!isRecord(row) || !isRecord(job) ||
+            ["id", "name", "run_id", "run_attempt", "head_sha", "status", "conclusion"].some((key) => row[key] !== job[key])) {
+          return "full-ci-jobs-page-mismatch";
+        }
+      }
+    }
+    if (flattenedCount !== pageTotal || fullRunEvidence.jobs.length !== pageTotal) {
+      return "full-ci-jobs-total-count-mismatch";
+    }
+    if (fullRunEvidence.jobsTotalCount !== undefined && fullRunEvidence.jobsTotalCount !== pageTotal) {
+      return "full-ci-jobs-total-count-mismatch";
+    }
+  } else {
+    if (
+      typeof fullRunEvidence.jobsTotalCount !== "number" ||
+      !Number.isInteger(fullRunEvidence.jobsTotalCount) ||
+      fullRunEvidence.jobsTotalCount < 0
+    ) {
+      return "full-ci-jobs-total-count-missing";
+    }
+    if (fullRunEvidence.jobs.length !== fullRunEvidence.jobsTotalCount) {
+      return "full-ci-jobs-total-count-mismatch";
+    }
   }
-  if (runs.length !== total) return ambiguousBudget();
+
+  return null;
+}
+
+type Row = Record<string, unknown>;
+type RetryOverride = { runId: number; failedAttempts: number[]; latestAttempt: number };
+type Selection = { ok: true; checks: Row[]; rollup: unknown[]; overrides: RetryOverride[] } | { ok: false; detail: string };
+
+function checkPages(pages: unknown, head: string, repo: string): { checks: Row[]; runIds: Set<number> } | { detail: string } {
+  if (typeof head !== "string" || !HEX_HEAD.test(head)) return { detail: "invalid-head-sha" };
+  if (!Array.isArray(pages) || pages.length === 0) return { detail: "check-runs-pages-missing" };
+  const checks: Row[] = [];
+  const ids = new Set<number>();
+  const runIds = new Set<number>();
+  let total: number | undefined;
+  for (const page of pages) {
+    if (!isRecord(page) || !Array.isArray(page.check_runs)) return { detail: "malformed-check-runs-page" };
+    const count = page.total_count;
+    if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0 || (total !== undefined && total !== count)) {
+      return { detail: "bad-check-runs-total-count" };
+    }
+    total = count;
+    for (const cr of page.check_runs) {
+      if (!isRecord(cr) || typeof cr.name !== "string" || cr.head_sha !== head) return { detail: "check-run-head-mismatch" };
+      const url = parseRunJobUrl(cr.details_url, repo);
+      if (isRecord(cr.app) && cr.app.slug === "github-actions" && !url) return { detail: "check-run-invalid-url" };
+      if (url) {
+        if (cr.id == null) return { detail: "check-run-missing-id" };
+        if (url.jobId !== cr.id) return { detail: "check-run-job-id-mismatch" };
+        runIds.add(url.runId);
+      }
+      if (typeof cr.id === "number") {
+        if (ids.has(cr.id)) return { detail: "check-run-duplicate-id:" + cr.id };
+        ids.add(cr.id);
+      }
+      checks.push(cr);
+    }
+  }
+  return checks.length === total ? { checks, runIds } : { detail: "check-runs-count-mismatch" };
+}
+
+function matchesRunIdentity(run: unknown, repo: string, head: string): run is Row & { id: number; run_attempt: number } {
+  return isRecord(run) && typeof run.id === "number" && Number.isSafeInteger(run.id) && run.id > 0 &&
+    typeof run.run_attempt === "number" && Number.isSafeInteger(run.run_attempt) && run.run_attempt > 0 &&
+    isRecord(run.repository) && typeof run.repository.full_name === "string" &&
+    run.repository.full_name.toLowerCase() === repo.toLowerCase() && run.head_sha === head;
+}
+
+function completedSuccessfully(run: Row): boolean {
+  return upper(run.status) === "COMPLETED" && upper(run.conclusion) === "SUCCESS";
+}
+
+// CheckRuns have no attempt number. Join every one to the Actions jobs?filter=all
+// response by ID. Only an authoritative completed run can supersede older jobs.
+// Never infer ordering from a check ID, list order, a name, or a timestamp.
+function selectAttempts(rollup: unknown[], checks: Row[], head: string, repo: string, histories: FullRunEvidence[]): Selection {
+  if (!histories.length) return { ok: true, checks, rollup, overrides: [] };
+  const stale = new Set<number>();
+  const verified = new Map<number, Row>();
+  const overrides: RetryOverride[] = [];
+  const fail = (detail: string): Selection => ({ ok: false, detail });
+  const seenRuns = new Set<number>();
+  for (const history of histories) {
+    if (!isRecord(history) || !Array.isArray(history.jobs)) return fail("invalid-retry-evidence");
+    const { run, jobs } = history;
+    if (!matchesRunIdentity(run, repo, head) || run.run_attempt < 2 || !completedSuccessfully(run) || seenRuns.has(run.id)) return fail("retry-run-not-verified");
+    const { id, run_attempt: latest } = run;
+    seenRuns.add(id);
+    const problem = jobsPageProblem(history);
+    if (problem) return fail(problem);
+    const byId = new Map<number, Row>();
+    for (const cr of checks) {
+      const url = parseRunJobUrl(cr.details_url, repo);
+      if (url?.runId !== id) continue;
+      byId.set(url.jobId, cr);
+      verified.set(url.jobId, cr);
+    }
+    const attempts = new Set<number>();
+    const failed = new Set<number>();
+    const current = new Map<string, string>();
+    const earlier = new Map<string, boolean>();
+    for (const job of jobs) {
+      if (!isRecord(job) || typeof job.id !== "number" || typeof job.name !== "string" || !job.name) return fail("invalid-retry-job");
+      const cr = byId.get(job.id);
+      const attempt = job.run_attempt;
+      if (!cr || cr.name !== job.name || job.head_sha !== head || job.run_id !== id ||
+          typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1 || attempt > latest ||
+          (cr.run_attempt !== undefined && cr.run_attempt !== attempt) || (cr.run_id !== undefined && cr.run_id !== id) ||
+          upper(job.status) !== "COMPLETED" || upper(cr.status) !== "COMPLETED" ||
+          typeof job.conclusion !== "string" || !job.conclusion || upper(cr.conclusion) !== upper(job.conclusion)) return fail("retry-job-mismatch");
+      byId.delete(job.id);
+      attempts.add(attempt);
+      const result = upper(job.conclusion);
+      if (attempt === latest) {
+        if (current.has(job.name) || !["SUCCESS", "SKIPPED"].includes(result)) return fail("retry-job-not-clean:" + job.name);
+        current.set(job.name, result);
+      } else {
+        stale.add(job.id);
+        earlier.set(job.name, earlier.get(job.name) || result !== "SKIPPED");
+        if (result !== "SUCCESS" && result !== "SKIPPED") failed.add(attempt);
+      }
+    }
+    if (attempts.size !== latest || byId.size) return fail("incomplete-retry-history");
+    for (const [name, ran] of earlier) {
+      if (!current.has(name)) return fail("retry-missing-job:" + name);
+      if (ran && current.get(name) !== "SUCCESS") return fail("retry-job-skipped:" + name);
+    }
+    if (failed.size) overrides.push({ runId: id, failedAttempts: [...failed].sort((a, b) => a - b), latestAttempt: latest });
+  }
+
+  // The PR summary can repeat a stale check. Keep all status contexts and
+  // unrelated runs, even if their names coincide with a superseded job.
+  const kept: unknown[] = [];
+  for (const c of rollup) {
+    if (isRecord(c) && !isStatusContext(c)) {
+      const url = parseRunJobUrl(c.detailsUrl, repo);
+      if (url && seenRuns.has(url.runId)) {
+        const row = verified.get(url.jobId);
+        if (!row || c.name !== row.name || c.detailsUrl !== row.details_url ||
+            upper(c.status) !== upper(row.status) || upper(c.conclusion) !== upper(row.conclusion)) return fail("retry-rollup-mismatch");
+        if (stale.has(url.jobId)) continue;
+      }
+    }
+    kept.push(c);
+  }
+  return { ok: true, checks: checks.filter((cr) => !stale.has(cr.id as number)), rollup: kept, overrides };
+}
+
+/** All check pages must be complete before any old attempt can be removed. */
+export function budgetFromChecks(rollup: unknown, pages: unknown, head: string, histories: FullRunEvidence[] = []): BudgetVerdict {
+  const rows = checkPages(pages, head, BUDGET_REPO);
+  if ("detail" in rows || !Array.isArray(histories)) return ambiguousBudget();
+  const selected = selectAttempts(Array.isArray(rollup) ? rollup : [], rows.checks, head, BUDGET_REPO, histories);
+  return selected.ok ? budgetForRows(selected.rollup, selected.checks) : ambiguousBudget();
+}
+
+function budgetForRows(rollup: unknown[], runs: Row[]): BudgetVerdict {
   const mapped: Record<string, unknown>[] = [];
   for (const run of runs) {
-    if (!isRecord(run) || typeof run.name !== "string" || run.head_sha !== head) return ambiguousBudget();
-    if (!RESERVED_CHECKS.has(run.name)) continue;
+    if (!RESERVED_CHECKS.has(String(run.name))) continue;
     const { status, conclusion, details_url: url } = run;
     if (typeof status !== "string" || (conclusion != null && typeof conclusion !== "string") || (url != null && typeof url !== "string")) return ambiguousBudget();
     mapped.push({ name: run.name, status: status.toUpperCase(), conclusion: String(conclusion ?? "").toUpperCase(), detailsUrl: String(url ?? "") });
   }
-  const summary = Array.isArray(rollup) ? rollup.filter((c) => isReservedEntry(c) && isStatusContext(c)) : [];
+  const summary = rollup.filter((c) => isReservedEntry(c) && isStatusContext(c));
   return requiredBudget([...mapped, ...summary]);
 }
 
@@ -212,23 +383,23 @@ export function checksPending(rollup: unknown, repo?: string, budget?: BudgetVer
   return ordinaryPending || (isBudgetRepo(repo) && (budget ?? requiredBudget(rollup)).state === "pending");
 }
 
+function checkFailed(c: unknown): boolean {
+  if (!isRecord(c)) return true;
+  if (isStatusContext(c)) return upper(c.state) !== "SUCCESS" || "conclusion" in c;
+  return upper(c.status) !== "COMPLETED" || !["SUCCESS", "SKIPPED", "NEUTRAL"].includes(upper(c.conclusion));
+}
+
 /** Fails closed: an unreadable rollup, or one with no check but the gate's own or advisory checks, is not clean. A repo with no CI cannot pass the gate by having nothing to run. On the budget repo the same-run pair is checked first, then the ordinary checks. */
-export function checksAreClean(rollup: unknown, repo?: string, budget?: BudgetVerdict): { ok: boolean; detail: string } {
+export function checksAreClean(rollup: unknown, repo?: string, budget?: BudgetVerdict, includeGate = false): { ok: boolean; detail: string } {
   if (!Array.isArray(rollup)) return { ok: false, detail: "check list unreadable" };
   if (rollup.length === 0) return { ok: false, detail: "no-checks" };
   if (isBudgetRepo(repo)) {
     const pair = budget ?? requiredBudget(rollup);
     if (pair.state !== "ok") return { ok: false, detail: pair.detail };
   }
-  const others = ordinaryChecks(rollup, repo);
+  const others = ordinaryChecks(rollup, repo, includeGate);
   if (others.length === 0) return { ok: false, detail: "no-checks" };
-  const bad = others.filter((c) => {
-    if (!c || typeof c !== "object") return true;
-    const x = c as Record<string, unknown>;
-    if ("state" in x && x.state !== undefined) return upper(x.state) !== "SUCCESS";
-    if (upper(x.status) !== "COMPLETED") return true;
-    return !["SUCCESS", "SKIPPED", "NEUTRAL"].includes(upper(x.conclusion));
-  });
+  const bad = others.filter(checkFailed);
   return bad.length > 0 ? { ok: false, detail: `${bad.length} failing/pending check(s)` } : { ok: true, detail: `${others.length} check(s) passed` };
 }
 
@@ -272,6 +443,64 @@ export function waitForChecks(run: CheckRunner, prUrl: string): Promise<{ state:
   })();
 }
 
+/** Log only overrides actually accepted at an I/O boundary. One record per run. */
+export function recordRetryOverrides(repo: string, head: string, overrides: RetryOverride[] = []): void {
+  if (!overrides.length) return;
+  const file = process.env.CI_RETRY_RECONCILE_LOG || join(homedir(), ".local/state/agent-ops/ci-retry-reconcile.jsonl");
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  for (const entry of overrides) {
+    const row = { at: new Date().toISOString(), action: "ci-retry-reconcile", outcome: "superseded", repo, head, ...entry };
+    appendFileSync(file, JSON.stringify(row) + "\n", { mode: 0o600 });
+  }
+}
+
+/** The merge gate ignores its own status. The independent body check must still verify it. */
+export function readHeadChecks(run: CheckRunner, repo: string, head: string, rollup: unknown, includeGate = false): Promise<{ ok: boolean; detail: string }> {
+  return (async () => {
+    const fail = (detail: string) => ({ ok: false, detail });
+    if (!Array.isArray(rollup) || !rollup.length) return fail("no-checks");
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || typeof head !== "string" || !HEX_HEAD.test(head)) return fail("invalid-repo-or-head");
+    if (!isBudgetRepo(repo) && !rollup.some((c) => isRecord(c) && parseRunJobUrl(c.detailsUrl, repo))) {
+      return checksAreClean(rollup, repo, undefined, includeGate);
+    }
+    const got = await ghJson(run, ["api", "--paginate", "--slurp", `repos/${repo}/commits/${head}/check-runs?filter=all&per_page=100`]);
+    if (!got.ok) return fail("check list unreadable");
+    const rows = checkPages(got.data, head, repo);
+    if ("detail" in rows) return fail(rows.detail);
+
+    // Read current run metadata even if a queued rerun has no CheckRuns yet.
+    for (const item of rollup) {
+      const url = isRecord(item) && !isStatusContext(item) && parseRunJobUrl(item.detailsUrl, repo);
+      if (url && !rows.checks.some((cr) => cr.id === url.jobId && parseRunJobUrl(cr.details_url, repo)?.runId === url.runId)) return fail("check-run-missing");
+    }
+    const histories: FullRunEvidence[] = [];
+    for (const id of rows.runIds) {
+      const path = `repos/${repo}/actions/runs/${id}`;
+      const meta = await ghJson(run, ["api", path]);
+      if (!meta.ok || !matchesRunIdentity(meta.data, repo, head) || meta.data.id !== id) return fail("workflow-run-not-clean:" + id);
+      // On the first attempt the individual checks decide. GitHub includes
+      // advisory jobs in the aggregate, even while only those jobs are pending.
+      if (meta.data.run_attempt === 1) continue;
+      if (!completedSuccessfully(meta.data)) return fail("workflow-run-not-clean:" + id);
+      const all = await ghJson(run, ["api", "--paginate", "--slurp", path + "/jobs?filter=all&per_page=100"]);
+      if (!all.ok || !Array.isArray(all.data) || !all.data.every(isRecord)) return fail("retry-jobs-unreadable");
+      const jobs = all.data.flatMap((p) => p.jobs);
+      if (!jobs.every(isRecord)) return fail("retry-jobs-malformed");
+      histories.push({ run: meta.data, jobs, jobsPages: all.data });
+    }
+    const selected = selectAttempts(rollup, rows.checks, head, repo, histories);
+    if (!selected.ok) return selected;
+    const budget = isBudgetRepo(repo) ? budgetForRows(selected.rollup, selected.checks) : undefined;
+    // The PR summary can be truncated. Never let an omitted failure on
+    // another run disappear when the selected retry is green.
+    const result = checksAreClean(selected.rollup, repo, budget, includeGate);
+    if (!result.ok) return result;
+    if (ordinaryChecks(selected.checks, repo, includeGate).some(checkFailed)) return fail("head-check-failed-or-pending");
+    recordRetryOverrides(repo, head, selected.overrides);
+    return result;
+  })();
+}
+
 /** Performs a fresh, standalone GitHub PR and exact-head check verification independent of polling. */
 export function readPrChecks(run: CheckRunner, prUrl: string): Promise<{ ok: boolean; detail: string; head: string; body: string }> {
   return (async () => {
@@ -287,12 +516,7 @@ export function readPrChecks(run: CheckRunner, prUrl: string): Promise<{ ok: boo
       if (target) return fail(target.detail);
       if (parsed.mergeable !== "MERGEABLE") return fail(`mergeable=${parsed.mergeable}`);
       const repo = repoOf(prUrl);
-      let budget: BudgetVerdict | undefined;
-      if (isBudgetRepo(repo)) {
-        const headVerdict = await headBudget(run, head, parsed.statusCheckRollup);
-        budget = headVerdict === "unreadable" ? ambiguousBudget() : headVerdict;
-      }
-      const chk = checksAreClean(parsed.statusCheckRollup, repo, budget);
+      const chk = await readHeadChecks(run, repo, head, parsed.statusCheckRollup);
       return chk.ok ? { ok: true, detail: `mergeable; ${chk.detail}`, head, body } : fail(chk.detail);
     } catch (err) {
       return fail(String(err).slice(0, 200));
@@ -520,11 +744,10 @@ export function standingChecksAreClean(
   expectedFullJobs?: readonly string[],
   expectedPrOnlyJobs: readonly string[] = [],
   expectedWorkflowId?: number,
+  retryRuns: FullRunEvidence[] = [],
 ): StandingChecksResult {
   const fail = (detail: string): StandingChecksResult => ({ ok: false, detail });
-  if (!HEX_HEAD.test(head)) return fail("invalid-head-sha");
   if (!Array.isArray(rollup) || rollup.length === 0) return fail("no-checks");
-  if (!Array.isArray(pages) || pages.length === 0) return fail("check-runs-pages-missing");
 
   const statusContexts: string[] = [];
   for (const item of rollup) {
@@ -539,24 +762,14 @@ export function standingChecksAreClean(
     statusContexts.push(ctx);
   }
 
-  const checkRuns: Record<string, unknown>[] = [];
-  let totalCount: number | null = null;
-  for (const page of pages) {
-    if (!isRecord(page)) return fail("malformed-check-runs-page");
-    if (typeof page.total_count !== "number" || !Number.isInteger(page.total_count) || page.total_count < 0) {
-      return fail("bad-check-runs-total-count");
-    }
-    if (totalCount === null) totalCount = page.total_count;
-    else if (page.total_count !== totalCount) return fail("inconsistent-check-runs-total-count");
-    if (!Array.isArray(page.check_runs)) return fail("check-runs-not-array");
-    for (const cr of page.check_runs) {
-      if (!isRecord(cr) || typeof cr.name !== "string" || cr.head_sha !== head) {
-        return fail("check-run-head-mismatch");
-      }
-      checkRuns.push(cr);
-    }
-  }
-  if (checkRuns.length !== totalCount) return fail("check-runs-count-mismatch");
+  const rows = checkPages(pages, head, repo);
+  if ("detail" in rows) return fail(rows.detail);
+  if (!Array.isArray(retryRuns)) return fail("invalid-retry-evidence");
+  if (fullRunEvidence && retryRuns.some((r) => r?.run?.id === fullRunEvidence.run?.id)) return fail("duplicate-run-evidence");
+  const fullRetry = fullRunEvidence && isRecord(fullRunEvidence.run) && Number(fullRunEvidence.run.run_attempt) > 1;
+  const selected = selectAttempts(rollup, rows.checks, head, repo, fullRetry ? [...retryRuns, fullRunEvidence] : retryRuns);
+  if (!selected.ok) return fail(selected.detail);
+  const checkRuns = selected.checks;
 
   const checkRunIds: number[] = [];
   let nonGateCount = statusContexts.length;
@@ -582,6 +795,7 @@ export function standingChecksAreClean(
     return {
       ok: true,
       detail: `${nonGateCount} check(s) passed`,
+      overrides: selected.overrides,
       ciIdentity: {
         head,
         ciRunId: null,
@@ -598,7 +812,7 @@ export function standingChecksAreClean(
     };
   }
 
-  const budget = budgetFromChecks(rollup, pages, head);
+  const budget = budgetForRows(selected.rollup, checkRuns);
   if (budget.state !== "ok" || !budget.runId) return fail(budget.detail);
   const ciRunNum = Number(budget.runId);
   if (!Number.isSafeInteger(ciRunNum) || ciRunNum <= 0) return fail("invalid-ci-run-id");
@@ -610,7 +824,7 @@ export function standingChecksAreClean(
   const run = fullRunEvidence.run;
   if (run.id !== ciRunNum) return fail("full-ci-run-id-mismatch");
   if (run.head_sha !== head) return fail("full-ci-run-head-mismatch");
-  if (upper(run.status) !== "COMPLETED" || upper(run.conclusion) !== "SUCCESS") {
+  if (!completedSuccessfully(run)) {
     return fail("full-ci-run-not-success");
   }
   const runAttempt = run.run_attempt;
@@ -633,46 +847,9 @@ export function standingChecksAreClean(
   }
   if (run.event !== "workflow_dispatch") return fail("full-ci-wrong-event");
 
-  if (fullRunEvidence.jobsPages !== undefined) {
-    if (!Array.isArray(fullRunEvidence.jobsPages) || fullRunEvidence.jobsPages.length === 0) {
-      return fail("full-ci-jobs-pages-invalid");
-    }
-    let pageTotal: number | null = null;
-    let flattenedCount = 0;
-    for (const page of fullRunEvidence.jobsPages) {
-      if (!isRecord(page)) return fail("full-ci-jobs-page-malformed");
-      if (typeof page.total_count !== "number" || !Number.isInteger(page.total_count) || page.total_count < 0) {
-        return fail("full-ci-jobs-page-bad-total-count");
-      }
-      if (pageTotal === null) pageTotal = page.total_count;
-      else if (page.total_count !== pageTotal) return fail("full-ci-jobs-pages-inconsistent-total-count");
-      if (!Array.isArray(page.jobs)) return fail("full-ci-jobs-page-jobs-not-array");
-      // The caller flattens pages in API order. Check every field used for authorization.
-      for (const row of page.jobs) {
-        const job = fullRunEvidence.jobs[flattenedCount++];
-        if (!isRecord(row) || !isRecord(job) ||
-            ["id", "name", "run_id", "run_attempt", "head_sha", "status", "conclusion"].some((key) => row[key] !== job[key])) {
-          return fail("full-ci-jobs-page-mismatch");
-        }
-      }
-    }
-    if (flattenedCount !== pageTotal || fullRunEvidence.jobs.length !== pageTotal) {
-      return fail("full-ci-jobs-total-count-mismatch");
-    }
-    if (fullRunEvidence.jobsTotalCount !== undefined && fullRunEvidence.jobsTotalCount !== pageTotal) {
-      return fail("full-ci-jobs-total-count-mismatch");
-    }
-  } else {
-    if (
-      typeof fullRunEvidence.jobsTotalCount !== "number" ||
-      !Number.isInteger(fullRunEvidence.jobsTotalCount) ||
-      fullRunEvidence.jobsTotalCount < 0
-    ) {
-      return fail("full-ci-jobs-total-count-missing");
-    }
-    if (fullRunEvidence.jobs.length !== fullRunEvidence.jobsTotalCount) {
-      return fail("full-ci-jobs-total-count-mismatch");
-    }
+  if (!fullRetry) {
+    const problem = jobsPageProblem(fullRunEvidence);
+    if (problem) return fail(problem);
   }
 
   const expectedSet = new Set(expectedFullJobs);
@@ -684,6 +861,8 @@ export function standingChecksAreClean(
   const fullRunJobIds: number[] = [];
 
   for (const job of fullRunEvidence.jobs) {
+    // Older jobs were authenticated against the unfiltered check pages above.
+    if (fullRetry && job.run_attempt !== runAttempt) continue;
     if (!isRecord(job) || typeof job.name !== "string" || job.name === "") {
       return fail("full-ci-malformed-job");
     }
@@ -720,16 +899,11 @@ export function standingChecksAreClean(
     if (!seenFull.has(reqJob)) return fail(`full-ci-missing-job:${reqJob}`);
   }
 
-  const seenCheckRunIds = new Set<number>();
   const seenDispatchCheckRunNames = new Set<string>();
   for (const cr of checkRuns) {
     if (typeof cr.id !== "number" || !Number.isInteger(cr.id) || cr.id <= 0) {
       return fail(`check-run-missing-id:${String(cr.name)}`);
     }
-    if (seenCheckRunIds.has(cr.id)) {
-      return fail(`check-run-duplicate-id:${cr.id}`);
-    }
-    seenCheckRunIds.add(cr.id);
     const pUrl = parseRunJobUrl(cr.details_url);
     if (pUrl && pUrl.runId === ciRunNum) {
       if (pUrl.jobId !== cr.id) return fail(`check-run-job-id-mismatch:${String(cr.name)}`);
@@ -805,6 +979,7 @@ export function standingChecksAreClean(
   return {
     ok: true,
     detail: `full CI run ${ciRunNum} attempt ${runAttempt} (${expectedFullJobs.length} jobs) + PR checks passed`,
+    overrides: selected.overrides,
     ciIdentity: {
       head,
       ciRunId: budget.runId,

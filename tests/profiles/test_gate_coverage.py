@@ -299,9 +299,13 @@ class WrapperTest(Base):
     def test_the_personal_pr_body_check_never_runs_the_coordinator_script_even_when_the_checkout_holds_one(self):
         repo = self.home / "git/coordinator"
         self.install(personal_data(), repo, self.home / ".local/share/coordinator-work")
+        (self.bin / "node").unlink()
+        (self.bin / "node").symlink_to(shutil.which("node"))
+        (repo / "scripts/pr-body-check.ts").write_text("process.exit(99)\n")
+        (self.home / ".local/share/agent-harness/workflow_clients").symlink_to(HOOK_SRC.parent / "workflow_clients", target_is_directory=True)
         r = self.run_wrapper("pr-body-check")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout, "", "node was started: " + r.stdout)
+        self.assertEqual(r.stdout, "", "unexpected output: " + r.stdout)
         self.assertIn("native rules only", r.stderr)
         self.assertEqual(self.threads_log.read_text().split(), ["--threads", "x/y", "1"], "the thread check still runs")
         r = self.run_wrapper("pr-body-check", COORDINATOR_REPO=str(repo))

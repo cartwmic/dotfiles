@@ -182,6 +182,37 @@ class StandingDecisionTests(StandingTestBase):
         standing_rows = [r for r in obl_rows if r.get("cmd") == "standing-evaluate" and r.get("outcome") == "standing-approved"]
         self.assertEqual(len(standing_rows), 3)
 
+    def test_retry_overrides_are_logged_only_after_all_checks_pass(self):
+        grant = create_verified_grant(self.tmp, self.base_env)
+        repo, base, head, tree, raw = self._ci_commit()
+        log = self.tmp / "ops" / "retries.jsonl"
+        env = dict(self.base_env, CI_RETRY_RECONCILE_LOG=str(log))
+        for accepted in (False, True):
+            payload = self.build_eval_input(repo, base, grant, decision_kind="approve-merge",
+                                            workflow_id=f"retry-{accepted}", raw_diff_z=raw, head=head, tree=tree)
+            ci = payload["prChecks"]
+            proof, page = ci["fullRunEvidence"], ci["pages"][0]
+            run = proof["run"]
+            run["run_attempt"] = 2
+            # Preserve all current jobs. Add one failed prior attempt.
+            for job in proof["jobs"]:
+                job["run_attempt"] = 2
+            old = dict(proof["jobs"][0], id=9999, run_attempt=1, conclusion="failure")
+            proof["jobs"].append(old)
+            proof["jobsTotalCount"] += 1
+            page["check_runs"].append(dict(old, details_url=f"https://github.com/{payload['repo']}/actions/runs/{run['id']}/job/9999"))
+            page["total_count"] += 1
+            ci["rollup"] = [dict(name=c["name"], status=c["status"], conclusion=c["conclusion"], detailsUrl=c["details_url"])
+                            for c in page["check_runs"]]
+            if not accepted:
+                ci["rollup"].append({"context": "external", "state": "FAILURE"})
+            out = self.eval_via_adapter(payload, env)
+            self.assertEqual(out["path"], "standing-approved" if accepted else "human-only", out)
+            self.assertEqual(log.exists(), accepted)
+        row, = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual((row["head"], row["runId"], row["failedAttempts"], row["latestAttempt"]), (head, run["id"], [1], 2))
+
+
     # Journeys 4, 5, 6: Forbidden outcomes, Router evidence failures, and Tampered/Stale evidence
     def test_04_05_06_forbidden_router_and_evidence_failures(self) -> None:
         grant_info = create_verified_grant(self.tmp, self.base_env)

@@ -489,6 +489,57 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 
+GATE_RETRY = r"""
+runScenario(async () => {
+""" + GATE_COMMON + r"""
+// The recorded check and job pages are from real GitHub run 50308598881.
+// Supply them to the workflow, including the old failure and its successful retry.
+const api = JSON.parse(fs.readFileSync(path.join(path.dirname(process.argv[3]), 'fixtures/ci-retry.json'), 'utf8'));
+const [page] = api[Object.keys(api).find((route) => route.includes('/check-runs?'))];
+const head = page.check_runs[0].head_sha;
+const record = { head, checkin: { state: 'passed', head, reason: '' } };
+const log = path.join(tmpRoot, 'retries.jsonl');
+process.env.CI_RETRY_RECONCILE_LOG = log;
+const verify = async () => {
+  resetGh();
+  const statusCheckRollup = page.check_runs.map((c) => ({ name: c.name, status: c.status, conclusion: c.conclusion, detailsUrl: c.details_url }));
+  setGh({ api, pr: { headRefOid: head, statusCheckRollup } });
+  script.answer = () => 'hold';
+  return (await gate({ bar: 'shared' }, record)).outcome;
+};
+same(await verify(), 'held:hold', 'a proven retry reaches the owner');
+const row = JSON.parse(fs.readFileSync(log, 'utf8'));
+same([row.runId, row.failedAttempts, row.latestAttempt], [50308598881, [1], 2], 'one override');
+const [jobs] = api[Object.keys(api).find((route) => route.includes('/jobs?'))];
+const current = new Set(jobs.jobs.filter((j) => j.run_attempt === 2).map((j) => j.id));
+page.check_runs = page.check_runs.filter((c) => current.has(c.id));
+page.total_count = page.check_runs.length;
+// Replay the same job URLs as a first attempt. GitHub includes advisory
+// jobs in the workflow conclusion, even though the merge gate excludes them.
+const run = api['repos/cartwmic/dotfiles/actions/runs/50308598881'];
+const timer = page.check_runs.find((c) => c.name === 'fast-time-budget');
+run.run_attempt = 1;
+run.conclusion = timer.conclusion = 'failure';
+same(await verify(), 'held:hold', 'advisory failure alone cannot block a first attempt');
+run.status = timer.status = 'in_progress';
+run.conclusion = timer.conclusion = null;
+same(await verify(), 'held:hold', 'pending advisory alone cannot block a first attempt');
+run.run_attempt = 2;
+same(await verify(), 'blocked: workflow-run-not-clean:50308598881', 'an incomplete retry still blocks');
+run.status = timer.status = 'completed';
+run.conclusion = 'success';
+timer.conclusion = 'skipped';
+for (const c of page.check_runs) delete c.id;
+same(await verify(), 'blocked: check-run-missing-id', 'a green summary without check IDs blocks');
+same(asks.length, 0, 'no owner gate on missing evidence');
+same(mergeList(), [], 'missing evidence never merges');
+same(JSON.parse(fs.readFileSync(log, 'utf8')), row, 'no override on refusal');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
+
 GATE_WAIT = r"""
 runScenario(async () => {
 """ + GATE_COMMON + r"""
@@ -840,6 +891,9 @@ class T3WorkflowsTests(unittest.TestCase):
 
     def test_merge_gate_posts_one_status_context_and_a_summary_comment_and_never_deadlocks_a_rerun(self):
         run_harness("gate-status", GATE_STATUS)
+
+    def test_merge_gate_replays_a_real_retry_and_refuses_missing_check_ids(self):
+        run_harness("gate-retry", GATE_RETRY)
 
     def test_merge_gate_waits_for_the_other_checks_itself_and_ignores_its_own_status(self):
         run_harness("gate-wait", GATE_WAIT)
