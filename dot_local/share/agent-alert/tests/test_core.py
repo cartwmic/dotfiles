@@ -46,7 +46,9 @@ class CoreTestCase(unittest.TestCase):
 class DeployedLayoutTests(CoreTestCase):
     def test_copy_has_no_adapters_and_core_names_no_adapter(self):
         copy = common.deployed_copy()
+        # Every other test in this file runs the CLI of this tree, so the core is tested with no adapters/ or examples/ beside it.
         self.assertFalse((copy / "adapters").exists())
+        self.assertFalse((copy / "examples").exists())
         self.assertTrue(os.access(copy / "core" / "agent-alert", os.X_OK))
         forbidden = re.compile(r"\b(herdr|pi|claude|tmux|zellij)\b", re.IGNORECASE)
         checked = 0

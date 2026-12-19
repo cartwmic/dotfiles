@@ -4,7 +4,7 @@
 # discover process per suite), and tests/kgate and tests/pi-mcp-lazy in that same pool (the timing-bound kgate tests of tests/kgate/timing-bound.txt, which only run
 # with CI_OLD_SUITE=1, each in a process of their own after it).
 #
-# Both workflow shards continue after their workflow shard to alternate the remaining ordinary Linux pool suites; leg 1 also runs Node/Bun, special parts, held tests and one-off checks, while leg 3 (`CI_POOL_SHARD=3/3`) runs its assigned whole ordinary suites with no workflow shard.
+# CI_POOL_SHARD selects one partition of the same list. Only leg 1 runs Node/Bun, held tests and one-off checks.
 # The full run installs bun (scripts/ci-install-tool.sh, pinned in scripts/ci-tool-pins.txt) unless it is on PATH already, and the Pi SDK from npm (pinned below); both go into folders it removes when it ends, except that the Pi SDK is also kept in ${XDG_CACHE_HOME:-~/.cache}/dotfiles-ci and reused while its version and node's version are the same. It assumes these are on PATH: npm, chezmoi (the render tests), zsh, lsof and rsync (the
 # agent-scratch, zshenv and agent-docker tests), node, and python3 (3.14). tests/omarchy-remote-unlock also
 # needs sshd (openssh-server) and skips without it; tests/le-verify-clean needs bwrap (bubblewrap) and skips without it. CI installs chezmoi and the
@@ -45,7 +45,7 @@ ci_linux_register_traps() {
 ci_linux_is_full_hosted_linux() {
   [ "${GITHUB_ACTIONS:-}" = true ] || return 1
   case "${1:-}" in
-    1/3|2/3|3/3) return 0 ;;
+    [1-9]/11|1[01]/11) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -182,32 +182,31 @@ ci_linux_ensure_pwsh() {
   echo "[ci-linux] pwsh ready: $_ci_pwsh_have at $_ci_pwsh_bin in $(( _ci_pwsh_end - _ci_pwsh_start ))s"
 }
 
-ci_linux_needs_leg3_tools() {
+ci_linux_needs_chromium() {
   _ci_pool=${1:-}
-  _ci_wf=${2:-}
-  [ "$_ci_pool" = 3/3 ] && return 0
-  [ -z "$_ci_pool" ] && [ -z "$_ci_wf" ] && return 0
+  [ "$_ci_pool" = 3/11 ] && return 0
+  [ -z "$_ci_pool" ] && return 0
   return 1
 }
 
-ci_linux_start_leg3_tools() {
+ci_linux_start_tools() {
   _ci_pool=${1:-}
-  _ci_wf=${2:-}
-  if ! ci_linux_needs_leg3_tools "$_ci_pool" "$_ci_wf"; then
-    echo "[ci-linux] pwsh and chromium warm skipped (pool shard ${_ci_pool:-unsharded})"
+  case "$_ci_pool" in
+    ""|7/11) ci_linux_ensure_pwsh ;;
+  esac
+  if ! ci_linux_needs_chromium "$_ci_pool"; then
+    echo "[ci-linux] chromium warm skipped (pool shard $_ci_pool)"
     return 0
   fi
-  ci_linux_ensure_pwsh
   # A fresh runner's disk is cold: read Chromium's files on leg 3 and unsharded runs before shx tests start (dotfiles#702).
   warm_started=$(date +%s)
   scripts/warm-chromium.sh &
   warm_pid=$!
 }
 
-ci_linux_finish_leg3_tools() {
+ci_linux_finish_tools() {
   _ci_pool=${1:-}
-  _ci_wf=${2:-}
-  if ! ci_linux_needs_leg3_tools "$_ci_pool" "$_ci_wf"; then
+  if ! ci_linux_needs_chromium "$_ci_pool"; then
     return 0
   fi
   _ci_warm_wait_start=$(date +%s)
@@ -235,20 +234,14 @@ ci_linux_finish_leg3_tools() {
 }
 
 # --- ci-linux main ---
-# The shard names and the marker file (set only by ci.yml's matrix/pool jobs and their Linux checks steps) stay in this shell, unexported: only the two ci-par calls below
-# see them, each for that one call. The marker file is the leg's artifact clock record (AGENT-323): only the shard call gets it.
-ci_shard=${CI_WORKFLOW_SHARD:-}
-ci_shard_file=${CI_WORKFLOW_SHARD_FILE:-}
+# Only ci-par sees the shard. Its subprocesses and nested test runs start unsharded.
 ci_pool_shard=${CI_POOL_SHARD:-}
-ci_leg_start_file=${CI_LEG_START_FILE:-}
-ci_marker_file=${CI_MARKER_FILE:-}
-ci_pool_evidence_file=${CI_POOL_EVIDENCE_FILE:-}
-unset CI_WORKFLOW_SHARD CI_WORKFLOW_SHARD_FILE CI_POOL_SHARD CI_LEG_START_FILE CI_MARKER_FILE CI_POOL_EVIDENCE_FILE
-
-is_secondary_pool=0
-if [ "$ci_pool_shard" = 2/3 ] || [ "$ci_pool_shard" = 3/3 ]; then
-  is_secondary_pool=1
-fi
+unset CI_POOL_SHARD
+case "$ci_pool_shard" in
+  ""|1/11) is_secondary_pool=0 ;;
+  [2-9]/11|1[01]/11) is_secondary_pool=1 ;;
+  *) echo "[ci-linux] ERROR: invalid CI_POOL_SHARD: $ci_pool_shard" >&2; exit 2 ;;
+esac
 
 bun_dir=
 sdk_dir=
@@ -262,7 +255,10 @@ ci_linux_register_traps
 
 cd "$(dirname "$0")/.."
 
-tools="chezmoi node python3 zsh lsof rsync"
+case "$ci_pool_shard" in
+  3/11|8/11) tools="chezmoi node python3" ;;
+  *) tools="chezmoi node python3 zsh lsof rsync" ;;
+esac
 for tool in $tools; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "[ci-linux] ERROR: $tool is not on PATH" >&2
@@ -296,20 +292,11 @@ DOTFILES_TEST_SOURCE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-source.XXXXXX")
 ci_owned_source_dir=$DOTFILES_TEST_SOURCE_DIR
 export DOTFILES_TEST_SOURCE_DIR
 
-ci_linux_start_leg3_tools "$ci_pool_shard" "$ci_shard"
+ci_linux_start_tools "$ci_pool_shard"
 
-# Run the shared ratchet and policy checks once, before the first suite.
-if [ "$is_secondary_pool" -eq 0 ]; then
+# Pull requests run the base branch's checker in pr-checks.
+if [ "$is_secondary_pool" -eq 0 ] && [ "${GITHUB_EVENT_NAME:-}" != pull_request ]; then
   python3 -IB dot_local/share/agent-harness/workflow_clients/tier0-preflight.py --base "${TIER0_PUSH_BASE:-}"
-fi
-
-# Run the workflow shard alone before preparing the remaining Linux suites.
-# Both legs continue to the pool; an invalid shard exits immediately.
-# Invoke ci-par directly so suite readers find the pool call below.
-if [ -n "$ci_shard" ]; then
-  shard_rc=0
-  CI_WORKFLOW_SHARD="$ci_shard" CI_WORKFLOW_SHARD_FILE="$ci_shard_file" CI_LEG_START_FILE="$ci_leg_start_file" CI_MARKER_FILE="$ci_marker_file" ./scripts/ci-par.py || shard_rc=1
-  if [ "$ci_shard" != 1/2 ] && [ "$ci_shard" != 2/2 ]; then exit "$shard_rc"; fi
 fi
 
 # bun is kept in the same cache folder as the Pi SDK, in a folder named for its pinned version and the machine, and reused: a run with the cache skips the 99 MB
@@ -476,7 +463,7 @@ if [ "$is_secondary_pool" -eq 0 ]; then
     kgate_render_pid=$!
   fi
 fi
-ci_linux_finish_leg3_tools "$ci_pool_shard" "$ci_shard"
+ci_linux_finish_tools "$ci_pool_shard"
 if [ "$is_secondary_pool" -eq 0 ] && [ -z "${KGATE_SCRIPT:-}" ]; then
   wait "$kgate_render_pid"
   KGATE_SCRIPT=$(cat "$kgate_render")
@@ -502,27 +489,41 @@ status=0
 # suites and the run does not end with a tail of a few of them alone. pi-mcp-lazy's lifecycle tests move the stand-in's idle clock themselves and
 # wait on events, not on elapsed time (tests/pi-mcp-lazy/harness.py, IdleClock). kgate's shards are `python3 -m unittest` processes, every second test id to each, the
 # slow ones spread, started from KGATE_SCRIPT, rendered once above; the kgate tests held out of them (tests/kgate/timing-bound.txt) run after the pool, below.
-if [ -n "${ci_shard:-}" ] || [ -n "${ci_pool_shard:-}" ]; then export CI_WORKFLOW_SHARD="${ci_shard:-}" CI_WORKFLOW_SHARD_FILE="${ci_shard_file:-}" CI_POOL_SHARD="${ci_pool_shard:-}" CI_LEG_START_FILE="${ci_leg_start_file:-}" CI_POOL_EVIDENCE_FILE="${ci_pool_evidence_file:-}"; fi
+if [ -n "${ci_pool_shard:-}" ]; then export CI_POOL_SHARD="$ci_pool_shard"; fi
 python3 scripts/ci-par.py \
   --split 2 tests/pi-mcp-lazy \
   --shards 2 tests/kgate --hold-file "$kgate_timing" \
   --split 4 tests/heavy-gate \
   --split 2 tests/qmd \
+  tests/prior-art-clone \
+  tests/agent-check \
+  tests/agent-kill-guard \
+  tests/fleet-view \
+  tests/session-keepalive \
+  tests/kgate-split \
+  tests/ci-main-status \
+  tests/review-intent \
+  tests/comment-sync \
+  tests/ci-par \
+  tests/steward-checks-audit \
+  tests/pr-body-check \
+  tests/pi-op-shim \
+  tests/cursor \
+  tests/leak-guard \
+  tests/support \
+  tests/hill-climb \
+  tests/t3-hub \
+  tests/suite-receipt \
+  tests/dotfiles-apply \
+  dot_local/share/agent-alert/tests:test_core.py \
+  dot_local/share/agent-alert/tests:test_doorbell.py \
   tests/agent-desktop \
   tests/release-skills \
   tests/agent-browser \
   tests/run-and-wake \
   tests/t3-workflows \
-  tests/session-keepalive \
-  tests/comment-sync \
-  tests/kgate-split \
-  tests/suite-receipt \
   tests/main-audit \
   tests/check-proof-shape \
-  dot_local/share/agent-alert/tests:test_doorbell.py \
-  tests/dotfiles-apply \
-  tests/cursor \
-  tests/pi-op-shim \
   tests/rustdesk \
   tests/instances \
   tests/op-token \
@@ -531,39 +532,27 @@ python3 scripts/ci-par.py \
   tests/ci-install-tool \
   tests/ci-main-status-threads \
   'dot_local/share/session-recap:test_*.py' \
-  tests/leak-guard \
-  tests/t3-hub \
   tests/seat-policy \
   tests/seat-guard \
   tests/seat-models \
   tests/worktree-reap \
-  tests/prior-art-clone \
   tests/agent-scratch \
   tests/dotfiles-update \
   tests/pr-open \
-  dot_local/share/agent-alert/tests:test_core.py \
   tests/container-mode \
   tests/agent-events \
   tests/release-pins \
   tests/disposition-check \
-  tests/ci-main-status \
-  tests/agent-kill-guard \
-  tests/agent-check \
-  tests/ci-par \
   tests/lead-turn-end \
-  tests/hill-climb \
-  tests/support \
   termux/tests \
   tests/profiles \
   tests/known-limits-check \
   tests/plane-page \
-  tests/fleet-view \
   tests/antigravity \
   dot_local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts \
   tests/t3-pin-check \
   tests/t3-settings-mode \
   tests/agent-kit \
-  tests/review-intent \
   tests/vouch \
   tests/ci-reuse \
   tests/instructions-profile \
@@ -579,7 +568,6 @@ python3 scripts/ci-par.py \
   tests/t3-pin \
   tests/session-cost \
   tests/mac-backup \
-  tests/steward-checks-audit \
   tests/agents-register \
   tests/designing-the-smallest-version \
   tests/t3-hook \
@@ -629,7 +617,6 @@ python3 scripts/ci-par.py \
   tests/pi-idle-rss \
   tests/git-credential \
   tests/test-edit-check \
-  tests/pr-body-check \
   tests/schedules-check \
   tests/config-show \
   tests/ssh-probe \
@@ -655,7 +642,7 @@ python3 scripts/ci-par.py \
   tests/omarchy-remote-unlock \
   tests/reading-review \
   tests/reviewing-prs || status=1
-unset CI_WORKFLOW_SHARD CI_WORKFLOW_SHARD_FILE CI_POOL_SHARD CI_LEG_START_FILE CI_POOL_EVIDENCE_FILE
+unset CI_POOL_SHARD
 if [ "${is_secondary_pool:-0}" -eq 1 ]; then exit "$status"; fi
 
 # tests/kgate/timing-bound.txt holds the kgate tests that wait on the clock with a deadline of a few seconds and fail under load. Today every line of it is a pruned test,

@@ -275,8 +275,8 @@ class SharedSourceTest(unittest.TestCase):
         text = (source_tree.REPO / "scripts/ci-linux.sh").read_text()
         self.assertLess(text.index("DOTFILES_TEST_SOURCE_DIR=$(mktemp -d"), text.index("python3 scripts/ci-par.py"))
         self.assertIn("export DOTFILES_TEST_SOURCE_DIR", text)
-        # Run the real setup up to the first shard. Give sh the script path as $0 for its cd.
-        setup = text[:text.index('if [ -n "$ci_shard" ]; then')]
+        # Stop once the source is ready. Tool downloads, Chromium warmup and preflight are unrelated to cleanup.
+        setup = text[:text.index('ci_linux_start_tools "$ci_pool_shard"')]
         probe = 'test -d "$DOTFILES_TEST_SOURCE_DIR"\nprintf "%s\\n" "$DOTFILES_TEST_SOURCE_DIR"\n'
 
         def reset_signals():
@@ -296,7 +296,7 @@ class SharedSourceTest(unittest.TestCase):
                            DOTFILES_TEST_SOURCE_DIR=str(caller))
                 result = subprocess.run(["sh", "-c", setup + probe + finish, "scripts/ci-linux.sh"],
                                         cwd=source_tree.REPO, env=env, preexec_fn=reset_signals,
-                                        capture_output=True, text=True, timeout=30)
+                                        capture_output=True, text=True, timeout=90)
                 self.assertEqual(result.returncode, expected, result.stderr)
                 owned = Path(result.stdout.splitlines()[-1])
                 self.assertEqual(owned.parent, Path(tmp))

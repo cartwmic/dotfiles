@@ -9,7 +9,6 @@ The adapter-free core is test_core.py's DeployedLayoutTests (the same state, in 
 needs examples/ kept in the copy.
 """
 
-import os
 import shutil
 import subprocess
 import sys
@@ -19,7 +18,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
-
 
 
 class NoAdaptersTests(unittest.TestCase):

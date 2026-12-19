@@ -50,7 +50,10 @@ def run_row(event="pull_request", conclusion="success", status="completed", path
 
 
 def jobs(tests="success", mise="success"):
-    return {"jobs": [{"name": "tests", "conclusion": tests}, {"name": "mise-tests", "conclusion": mise}, {"name": "release-pins", "conclusion": "success"}]}
+    linux = [{"name": f"linux-{n}", "conclusion": tests} for n in range(1, 12)]
+    mac = [{"name": f"mise-tests-{n}", "conclusion": mise} for n in (1, 2)]
+    checks = [{"name": name, "conclusion": "success"} for name in ("ci-ok", "pr-checks", "release-pins")]
+    return {"jobs": linux + mac + checks}
 
 
 class CiReuse(unittest.TestCase):
@@ -85,6 +88,13 @@ class CiReuse(unittest.TestCase):
         out, written = self.ask(**self.passed())
         self.assertEqual(written, "run=77")
         self.assertIn("reuse 77", out)
+
+    def test_missing_shard_or_required_check_cannot_vouch_for_a_tree(self):
+        for i, row in enumerate(jobs()["jobs"]):
+            with self.subTest(job=row["name"]):
+                fx = self.passed()
+                fx["actions/runs/77/jobs?filter=latest"]["jobs"].pop(i)
+                self.assertEqual(self.ask(**fx)[1], "run=")
 
     def test_no_run_recorded_the_tree_runs_the_suite(self):
         out, written = self.ask(**{f"artifacts?name=tested-tree-{TREE}": {"artifacts": []}})
@@ -197,6 +207,38 @@ class Workflow(unittest.TestCase):
     """The wiring in ci.yml that the script cannot check for itself."""
     TEXT = WORKFLOW.read_text()
 
+    def test_pr_reader_requires_one_run_and_keeps_successes_on_failed_only_reruns(self):
+        program = """
+            import assert from "node:assert/strict";
+            import {requiredBudget, checksAreClean, budgetFromChecks}
+              from "./dot_local/share/agent-harness/workflow_clients/github-checks.ts";
+            const repo = "cartwmic/dotfiles";
+            const url = "https://github.com/" + repo + "/actions/runs/";
+            const run = {id: 77, head_sha: "abc", run_attempt: 2, repository: {full_name: repo},
+                         status: "completed", conclusion: "success"};
+            const jobs = [
+                ["pr-checks", 1, "success"], ["linux-2", 1, "failure"], ["ci-ok", 1, "failure"],
+                ["linux-2", 2, "success"], ["ci-ok", 2, "success"],
+            ].map(([name, run_attempt, conclusion], i) => ({
+                name, run_attempt, conclusion, status: "completed", run_id: 77, head_sha: "abc",
+                id: i+1, details_url: url + "77/job/" + (i+1),
+            }));
+            const rollup = jobs.map(j => ({...j, detailsUrl: j.details_url}));
+            const [pr, , , linux, ok] = rollup;
+            assert.equal(checksAreClean([pr, linux, ok], repo).ok, true);
+            assert.equal(requiredBudget([ok]).state, "refuse");
+            assert.equal(requiredBudget([ok, {...pr, conclusion: "skipped"}]).state, "refuse");
+            assert.equal(requiredBudget([ok, {...pr, detailsUrl: url+"78/job/1"}]).state, "refuse");
+            const pages = [{total_count: jobs.length, check_runs: jobs}];
+            const read = history => budgetFromChecks(rollup, pages, "abc",
+                [{run, jobs: history, jobsTotalCount: jobs.length}]).state;
+            assert.equal(read(jobs), "ok");
+            assert.equal(read(jobs.slice(1)), "refuse");
+            assert.equal(budgetFromChecks(rollup, pages, "abc").state, "refuse");
+        """
+        subprocess.run(["node", "--experimental-strip-types", "--input-type=module", "-e", program],
+                       cwd=ROOT, check=True, timeout=15)
+
     def plan_step(self):
         i = self.TEXT.index("      - id: reuse")
         return self.TEXT[i:self.TEXT.index("\n      - name:", i + 1)]
@@ -213,7 +255,7 @@ class Workflow(unittest.TestCase):
         self.assertIn("state/ci-reuse/log.jsonl", self.TEXT)
 
     def test_the_heavy_jobs_wait_for_plan_and_run_only_without_a_found_run(self):
-        for job in ("tests", "tests-pool-3", "mise-tests"):
+        for job in ("tests", "mise-tests"):
             header = self.TEXT.split(f"\n  {job}:\n")[1].split("    steps:")[0]
             self.assertIn("needs: plan", header)
             self.assertIn("if: ${{ !cancelled() && (needs.plan.result == 'success' || needs.plan.result == 'skipped') && needs.plan.outputs.run == '' }}", header)
@@ -222,14 +264,14 @@ class Workflow(unittest.TestCase):
         job = self.TEXT.split("\n  ci-ok:\n")[1]
         self.assertIn("if: ${{ always() }}", job)
         self.assertIn("NEEDS: ${{ toJSON(needs) }}", job)
-        suite = ["tests", "tests-pool-3", "suite-time-budget", "mise-tests"]
-        names = ["plan", "fast", *suite, "release-pins"]
+        suite = ["tests", "mise-tests"]
+        names = ["plan", "pr-checks", *suite, "release-pins"]
         self.assertCountEqual(job.split("needs: [")[1].split("]")[0].split(", "), names)
-        check = textwrap.dedent(job.split("        run: |\n")[1])
+        check = textwrap.dedent(job.rsplit("        run: |\n", 1)[1])
 
         def verify(event, expected, run="", ref="refs/heads/main", **changes):
             results = dict.fromkeys(names, "success")
-            results["plan" if event == "pull_request" else "fast"] = "skipped"
+            results["plan" if event == "pull_request" else "pr-checks"] = "skipped"
             results.update(changes)
             needs = {name: {"result": result} for name, result in results.items()}
             if run or results["plan"] == "success":
@@ -243,14 +285,14 @@ class Workflow(unittest.TestCase):
             verify(event, 0)
             for name in names:
                 for result in ("failure", "cancelled", "skipped"):
-                    if result == "skipped" and (name == "plan" or (name == "fast" and event != "pull_request")):
+                    if result == "skipped" and ((name == "plan" and event == "pull_request") or (name == "pr-checks" and event != "pull_request")):
                         continue
                     verify(event, 1, **{name: result})
         skipped = dict.fromkeys(suite, "skipped")
         verify("push", 0, "77", **skipped)
-        verify("push", 0, "77", **{"mise-tests": "skipped"})
-        verify("push", 0, plan="skipped")
-        verify("workflow_dispatch", 0, plan="skipped")
+        verify("push", 1, "77", **{"mise-tests": "skipped"})
+        verify("push", 1, plan="skipped")
+        verify("workflow_dispatch", 1, plan="skipped")
         verify("workflow_dispatch", 0, ref="refs/heads/main")
         verify("workflow_dispatch", 1, ref="refs/heads/some-branch")
         verify("workflow_dispatch", 1, ref="")
@@ -261,6 +303,9 @@ class Workflow(unittest.TestCase):
         verify("push", 1, "77", **skipped, **{"release-pins": "skipped"})
         verify("workflow_dispatch", 1, "77", **skipped)
         verify("pull_request", 1, "77", **skipped)
+        verify("push", 1, "77", ref="refs/heads/branch", **skipped)
+        for invalid in ("0", " ", "unverified", "-1"):
+            verify("push", 1, invalid, **skipped)
         verify("unknown", 1)
 
 
