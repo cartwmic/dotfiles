@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -103,6 +104,104 @@ def read_line(fd):
             raise AssertionError("the signal pipe closed before the command signalled")
         data += chunk
     return data.split(b"\n", 1)[0].decode()
+
+
+class ProofInputs(unittest.TestCase):
+    def test_tracked_working_bytes_and_disposable_node_cache(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repo = Path(tmp.name).resolve()
+        inputs = repo / "source files"
+        inputs.mkdir()
+        source = inputs / "value.txt"
+        source.write_text("original")
+        (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n")
+        (repo / "observe.cjs").write_text("""
+const {getCompileCacheDir} = require("node:module");
+console.log(JSON.stringify([process.env.HOME, getCompileCacheDir() ?? null]));
+console.log("OBL-SKIPS 0");
+""")
+
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+        git("init", "-q")
+        git("add", ".")
+        tree = git("write-tree")
+        caches = set()
+
+        def observe(enabled=True):
+            env = dict(os.environ, NODE_COMPILE_CACHE=str(repo / "outside"), PROOF_SCRATCH_COMPILE_CACHE="1" if enabled else "0")
+            cmd = runner_argv(["--watch", inputs.name], [shutil.which("node"), "observe.cjs"])
+            done = subprocess.run(cmd, cwd=repo, env=env, capture_output=True, timeout=LOUD_BOUND)
+            self.assertEqual(done.returncode, 0, (done.stdout, done.stderr))
+            rec = last_receipt(done.stdout)
+            home, actual = json.loads(done.stdout.splitlines()[0])
+            self.assertFalse(Path(home).exists())
+            self.assertFalse((repo / "outside").exists())
+            self.assertEqual(rec["tracked_file_count"], 3)
+            self.assertEqual(rec["elapsed_ms"], round(rec["wall_s"] * 1000))
+            if enabled:
+                cache = Path(rec["node_compile_cache"])
+                self.assertEqual(cache.parent, Path(home))
+                self.assertTrue(Path(actual).is_relative_to(cache))
+                self.assertNotIn(cache, caches)
+                caches.add(cache)
+            else:
+                self.assertIsNone(actual)
+                self.assertIsNone(rec["node_compile_cache"])
+            return rec["input_tree"], rec["watched_before"][inputs.name]
+
+        clean = observe()
+        self.assertEqual(clean[0], tree)
+
+        # A checked-out submodule is an index gitlink. kgate ships neither the link nor its contents.
+        nested = inputs / "nested"
+        git("init", "-q", str(nested))
+        (nested / "leaf").write_text("nested input")
+        git("-C", str(nested), "add", "leaf")
+        git("-C", str(nested), "-c", "user.name=Proof", "-c", "user.email=proof@example.invalid",
+            "-c", "commit.gpgSign=false", "commit", "-qm", "nested")
+        commit = git("-C", str(nested), "rev-parse", "HEAD")
+        git("update-index", "--add", "--cacheinfo", "160000", commit, str(nested.relative_to(repo)))
+        with self.subTest(case="exclude checked-out gitlink"):
+            self.assertEqual(observe(), clean)
+        git("update-index", "--force-remove", str(nested.relative_to(repo)))
+        (inputs / "__pycache__").mkdir()
+        (inputs / "__pycache__" / "ignored.pyc").write_bytes(b"ignored")
+        (inputs / "leftover.tmp").write_text("untracked")
+        self.assertEqual(observe(), clean)
+        self.assertEqual(observe(enabled=False), clean)
+        source.write_text("unstaged edit")
+        changed = observe()
+        self.assertNotEqual(changed[0], tree)
+        self.assertNotEqual(changed[1], clean[1])
+        self.assertEqual(git("write-tree"), tree)
+
+    def test_watched_edits_and_command_line_cache_override_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            (repo / "tracked").write_text("before")
+            subprocess.run(["git", "add", "tracked"], cwd=repo, check=True)
+            (repo / "explicit").write_text("before")
+
+            def refusal(flags, command, reason):
+                cmd = runner_argv(flags, ["sh", "-ec", command + "\necho OBL-SKIPS 0"])
+                done = subprocess.run(cmd, cwd=repo, capture_output=True, timeout=LOUD_BOUND,
+                                      env=dict(os.environ, PROOF_SCRATCH_COMPILE_CACHE="0"))
+                rec = last_receipt(done.stdout)
+                self.assertEqual(done.returncode, 1, done.stdout)
+                self.assertEqual(rec["reasons"], [reason])
+                self.assertTrue(rec["home_removed"])
+                return rec
+
+            for watch, target in (("explicit", "explicit"), (".", "tracked")):
+                with self.subTest(watch=watch):
+                    rec = refusal(["--watch", watch], f"echo after > {target}", "watched-changed")
+                    self.assertNotEqual(rec["watched_before"][watch], rec["watched_after"][watch])
+            with self.subTest(case="refuse command line cache override"):
+                refusal(["--env", f"NODE_COMPILE_CACHE={repo}/external"], 'test -z "$NODE_COMPILE_CACHE"', "env-refused")
 
 
 class Deadline(unittest.TestCase):
