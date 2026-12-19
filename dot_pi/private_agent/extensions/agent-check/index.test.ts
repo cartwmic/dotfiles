@@ -198,7 +198,7 @@ test("real CLI: a flagged reply in `always` mode is sent back once; the continua
 	const dir = scratch(t);
 	const env = cliEnv(dir, await stubModel(t, 0.96));
 	mkdirSync(join(dir, "state"));
-	writeFileSync(join(dir, "state", "modes.json"), JSON.stringify({ "unverified-assertion": "always", "quantitative-show-work": "off", "unlinked-report": "off" }));
+	writeFileSync(join(dir, "state", "modes.json"), JSON.stringify({ "unverified-assertion": "always", "quantitative-show-work": "off" }));
 	const r = rig(env, undefined as never);
 	// register() got `run: undefined`, so the real runner is used
 	await r.end([reply("Postgres drops slots on disconnect, no cleanup needed.")]);
@@ -207,7 +207,7 @@ test("real CLI: a flagged reply in `always` mode is sent back once; the continua
 	await r.input({ source: "extension", text: r.sent[0].text });
 	await r.end([reply("Postgres drops slots on disconnect, no cleanup needed.")]);
 	assert.equal(r.sent.length, 1);
-	assert.deepEqual(modeRows(dir).map((row) => row.outcome), ["refused", "skipped-off", "skipped-off", "counted", "pass-retry"]);
+	assert.deepEqual(modeRows(dir).map((row) => row.outcome), ["refused", "skipped-off", "pass-retry"]);
 });
 
 test("real CLI: `agent-check mode all off` makes every end stand, with a skipped-off row per rule", async (t) => {
@@ -218,6 +218,6 @@ test("real CLI: `agent-check mode all off` makes every end stand, with a skipped
 	const r = rig(env, undefined as never);
 	await r.end([reply("A confident claim about a tool with no source.")]);
 	assert.equal(r.sent.length, 0);
-	assert.deepEqual(modeRows(dir).filter((row) => row.action === "stop").map((row) => [row.rule, row.outcome]), [["unverified-assertion", "skipped-off"], ["quantitative-show-work", "skipped-off"], ["unlinked-report", "skipped-off"], ["unvouched-artifact", "skipped-off"]]);
+	assert.deepEqual(modeRows(dir).filter((row) => row.action === "stop").map((row) => [row.rule, row.outcome]), [["unverified-assertion", "skipped-off"], ["quantitative-show-work", "skipped-off"]]);
 	assert.deepEqual(adapterLines(env), []);
 });

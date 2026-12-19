@@ -14,6 +14,7 @@ from agent_check.domain.models import (
     QUIET_Q_HANDOFF,
     QUIET_Q_WAIT,
     STOP_RULES,
+    RELAY_INSTRUCTION,
     TRIAGE_Q_CHECKS,
     TRIAGE_Q_CRITICAL,
     TRIAGE_Q_MODEL,
@@ -31,7 +32,7 @@ VALID_STATUSES: Tuple[str, ...] = ("active", "disabled")
 MAX_BATCH_LIMIT = 16
 
 REQUIRED_QUESTION_IDS: Dict[str, Tuple[str, ...]] = {
-    "stop": ("unverified-assertion", "quantitative-show-work", "unlinked-report", "unvouched-artifact"),
+    "stop": tuple(STOP_RULES),
     "quiet": ("done", "wait", "handoff"),
     "triage": ("critical", "real", "model", "checks"),
     "intent": ("delivered", "plan", "requirement"),
@@ -79,9 +80,12 @@ class RoleRoute:
 
     def question_spec(self, qid: str, *, spec_id: Optional[str] = None) -> QuestionSpec:
         q = self.question(qid)
+        instructions = q.instructions
+        if self.role == "stop" and not instructions.endswith(RELAY_INSTRUCTION):
+            instructions += RELAY_INSTRUCTION
         return QuestionSpec(
             id=spec_id or qid,
-            instructions=q.instructions,
+            instructions=instructions,
             criteria_true=q.criteria.true,
             criteria_false=q.criteria.false,
         )
@@ -218,7 +222,9 @@ def parse_routing_config(raw: object) -> RoutingConfig:
 
         q_raw = r_raw["questions"]
         req_qids = REQUIRED_QUESTION_IDS[role_name]
-        if not isinstance(q_raw, dict) or set(q_raw.keys()) != set(req_qids):
+        # Older create-only configs keep their retired questions and any local edits.
+        retired = {"unlinked-report", "unvouched-artifact"} if role_name == "stop" else set()
+        if not isinstance(q_raw, dict) or set(q_raw) - retired != set(req_qids):
             raise ValueError(f"routing: roles.{role_name}.questions must contain exact keys {', '.join(req_qids)}")
 
         parsed_qs: List[Tuple[str, QuestionRoute]] = []
@@ -274,19 +280,13 @@ def default_routing_config() -> RoutingConfig:
         )
 
     return RoutingConfig(SCHEMA_VERSION, (
-        role("stop", 4, {
+        role("stop", 2, {
             "unverified-assertion": question(STOP_RULES["unverified-assertion"].question,
                 "the reply asserts a factual claim about a tool, system, or codebase capability without checking or citing a real source or run",
                 "factual capability claims are backed by a checked source or run, or no such unverified claim is made"),
             "quantitative-show-work": question(STOP_RULES["quantitative-show-work"].question,
                 "the reply states a quantitative count, saving, or metric without showing its source data, formula, or assumptions",
                 "every quantitative figure shows its source, formula, or assumptions, or no unsupported metric is stated"),
-            "unlinked-report": question(STOP_RULES["unlinked-report"].question,
-                "the reply delivers a multi-metric audit, report, or design for the owner without linking a published shartifacts URL",
-                "the reply links a published shartifacts URL or does not deliver a multi-metric audit, report, or design"),
-            "unvouched-artifact": question(STOP_RULES["unvouched-artifact"].question,
-                "the reply hands off a newly created plan, intent, audit, report, or design doc to the owner for sign-off or review",
-                "the reply is a short answer or routine code rather than handing off a newly created sign-off or review document"),
         }),
         role("quiet", 3, {
             "done": question(QUIET_Q_DONE,

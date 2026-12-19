@@ -25,10 +25,11 @@ from agent_check.adapters.storage import (
     JsonlLogAdapter,
     load_routing_config,
     prepare_serial_rollback,
+    utility_evidence,
 )
-from agent_check.adapters.vouch import VouchCliVerifier
 from agent_check.domain.models import (
     APPROVED_MODELS,
+    STOP_RULES,
     BENCH_KINDS,
     CheckMode,
     DEFAULT_MODEL,
@@ -46,6 +47,7 @@ from agent_check.usecases.engine import (
     run_stop_check,
     run_claim_check,
 )
+from agent_check.usecases.utility_sample import WINDOW_DAYS, sample_rule
 from agent_check.usecases.quiet import run_quiet
 from agent_check.usecases.triage import run_watchdog_triage
 
@@ -77,16 +79,13 @@ def _resolve_timeout(arg_timeout: Optional[float], default_ms: int) -> float:
     return float(val)
 
 
-def _read_text_from_stop_stdin() -> Tuple[str, str, Optional[str], bool, Optional[str]]:
-    """Read Claude Code Stop hook JSON payload or plain text from stdin.
-
-    Returns (text, turn_key, session_id, stop_hook_active, cwd). `cwd` is the payload's working directory (a relative path in a reply is resolved against it), or None.
-    """
+def _read_text_from_stop_stdin() -> Tuple[str, str, Optional[str], bool]:
+    """Read Claude Code Stop hook JSON payload or plain text from stdin."""
     if sys.stdin.isatty():
-        return "", "", None, False, None
+        return "", "", None, False
     raw = sys.stdin.read().strip()
     if not raw:
-        return "", "", None, False, None
+        return "", "", None, False
     try:
         obj = json.loads(raw)
         if isinstance(obj, dict):
@@ -96,11 +95,10 @@ def _read_text_from_stop_stdin() -> Tuple[str, str, Optional[str], bool, Optiona
             turn_key = str(obj.get("turn_id") or "")
             if not turn_key and text:
                 turn_key = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
-            cwd = obj.get("cwd") if isinstance(obj.get("cwd"), str) and obj.get("cwd") else None
-            return text, turn_key, stdin_session, active, cwd
+            return text, turn_key, stdin_session, active
     except json.JSONDecodeError:
         pass
-    return raw, hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12], None, False, None
+    return raw, hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12], None, False
 
 
 def _load_gold_jsonl(path: Path) -> List[Tuple[str, bool]]:
@@ -119,9 +117,13 @@ def _load_gold_jsonl(path: Path) -> List[Tuple[str, bool]]:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="agent-check",
-        description="System One OpenRouter decision-model checks (stop, intent, claim-check, triage, quiet, mode, bench, prepare-rollback).",
+        description="System One OpenRouter decision-model checks (stop, intent, claim-check, triage, quiet, mode, bench, utility-sample, prepare-rollback).",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    utility = sub.add_parser("utility-sample", help="Grade completed Stop retries from the past week.")
+    utility.add_argument("--model", help="Approved fast judge (defaults to the Stop route).")
+    utility.add_argument("--timeout", type=float, help="Seconds per judge call.")
 
     p_mode = sub.add_parser("mode", help="Inspect or change per-rule enforcement mode.")
     p_mode.add_argument("target", help="Rule name, 'all', or 'status'.")
@@ -187,6 +189,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="Routing config file to prepare rollback for (default: AGENT_CHECK_ROUTING_FILE or ~/.config/agent-harness/system1-routing.json).",
     )
     return p
+
+
+def _sample_utility(log: Path, judge: OpenRouterDecisionAdapter, model: str) -> int:
+    action_id = _new_id()
+    now = datetime.now(timezone.utc)
+    output = log.with_name("agent-check-utility.jsonl")
+    failed = False
+    try:
+        pairs = utility_evidence(log, now)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with output.open("a", encoding="utf-8") as stream:
+            for rule in STOP_RULES:
+                started = _ms_now()
+                summary = sample_rule(rule, pairs, judge, model)
+                row = dict(action="utility-sample", action_id=action_id, ts=now.isoformat(),
+                           window_days=WINDOW_DAYS, model=model, duration_ms=_ms_now() - started, **summary)
+                line = json.dumps(row, separators=(",", ":"))
+                stream.write(line + "\n")
+                print(line)
+                failed |= bool(row["errors"])
+    except OSError as exc:
+        raise RuntimeError(f"utility-sample: {exc}") from exc
+    return 2 if failed else 0
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -269,12 +294,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         adapter_limits_kw: dict = {}
         if args.cmd != "pragmatism":
             role = role_for_rule(args.rule) if args.cmd == "bench" else args.cmd
+            if args.cmd == "utility-sample":
+                role = "stop"
             routing_cfg = load_routing_config()
             route = routing_cfg.role(role).require_active()
             if routing_cfg.has_model_limits:
                 adapter_limits_kw = {"model_limits": routing_cfg.model_limits_map()}
             args.model = validate_model(args.model if args.model is not None else route.model)
             args.timeout = _resolve_timeout(args.timeout, route.max_latency_ms)
+
+        if args.cmd == "utility-sample":
+            judge = OpenRouterDecisionAdapter(timeout_s=args.timeout, **adapter_limits_kw)
+            return _sample_utility(log.action_log, judge, args.model)
 
         if args.cmd == "quiet":
             try:
@@ -349,10 +380,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 text = args.message_file.read_text(encoding="utf-8")
                 turn_key = args.turn_key or hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
                 stop_hook_active = False
-                stop_cwd = os.getcwd()
             else:
-                text, inferred_key, stdin_session, stop_hook_active, payload_cwd = _read_text_from_stop_stdin()
-                stop_cwd = payload_cwd or os.getcwd()
+                text, inferred_key, stdin_session, stop_hook_active = _read_text_from_stop_stdin()
                 if stdin_session and not session:
                     session = stdin_session
                 turn_key = args.turn_key or inferred_key or "empty"
@@ -385,9 +414,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                 now_utc=_utc_now,
                 now_ms=_ms_now,
                 new_id=_new_id,
-                verifier=VouchCliVerifier(),
-                cwd=stop_cwd,
-                remaining_s=lambda: (started + args.deadline) - time.monotonic(),  # the same wall-clock limit the classifier's retry wrapper keeps
                 route=route,
             )
             refused = [o for o in outcomes if o.exit_code != 0]

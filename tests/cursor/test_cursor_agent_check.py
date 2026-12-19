@@ -36,10 +36,10 @@ with open(os.environ["STUB_RECORD"], "a") as fh:
     fh.write(json.dumps({"argv": sys.argv[1:], "stdin": json.loads(stdin) if stdin else None}) + "\\n")
 mode = os.environ.get("STUB_MODE", "pass")
 if mode == "refuse":
-    sys.stderr.write("agent-check [unverified-assertion / playbook:752e92b4]: flagged (confidence=0.96, model=m); disable with `agent-check mode unverified-assertion off`\\n")
+    sys.stderr.write("agent-check [unverified-assertion / playbook:752e92b4]: This claim lacks evidence. Run the command or say what you did not run.\\n")
     sys.exit(2)
-if mode == "refuse-unvouched":
-    sys.stderr.write("agent-check [unvouched-artifact / playbook:7a6b8cfe]: this reply hands off a document that is not vouched at sign-off\\n")
+if mode == "refuse-quantitative":
+    sys.stderr.write("agent-check [quantitative-show-work / playbook:8c62d5fa]: The figure lacks a source. Show the arithmetic.\\n")
     sys.exit(2)
 if mode == "usage":  # an old binary that rejects --deadline: argparse usage, exit 2, no rule line
     sys.stderr.write("usage: agent-check stop [-h]\\nagent-check stop: error: unrecognized arguments: --deadline 20\\n")
@@ -144,12 +144,12 @@ class RelayTests(unittest.TestCase):
         (call,) = self.calls()
         self.assertEqual((call["stdin"]["cwd"], call["stdin"]["stop_hook_active"]), ("/work/repo", True))
 
-    def test_an_unvouched_artifact_refusal_is_relayed_as_a_followup_message(self):
+    def test_a_quantitative_refusal_is_relayed_as_a_followup_message(self):
         """The relay keys on the rule names it knows: a refusal from a rule it does not list would be a bad-exit miss and the owner would never see it."""
         self.after()
-        out, _ = self.relay("stop", self.stop_payload(), STUB_MODE="refuse-unvouched")
+        out, _ = self.relay("stop", self.stop_payload(), STUB_MODE="refuse-quantitative")
         self.assertEqual(list(out), ["followup_message"])
-        self.assertIn("agent-check [unvouched-artifact / playbook:7a6b8cfe]", out["followup_message"])
+        self.assertIn("agent-check [quantitative-show-work / playbook:8c62d5fa]", out["followup_message"])
         self.assertEqual(self.adapter_rows(), [])
 
     def test_a_pass_is_an_empty_answer(self):

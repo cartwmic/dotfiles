@@ -4,7 +4,6 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
-from enum import Enum
 from typing import Callable, Dict, List, Optional, Protocol, Sequence, Set, Tuple, Union
 
 from agent_check.domain.models import (
@@ -25,10 +24,10 @@ from agent_check.domain.models import (
     RuleSpec,
     STOP_RULES,
     CLAIM_CHECK_RULE,
-    UNVOUCHED_ARTIFACT_RULE,
-    ArtifactRef,
+    refusal_guidance,
+    stop_claims,
+    stop_skip,
     evaluate_bench,
-    extract_artifact_refs,
     plan_state_text,
     quote_text,
     requirement_question,
@@ -44,18 +43,12 @@ from agent_check.domain.routing import (
     score_is_positive,
 )
 
-# A T3 workflow thread logs as `workflow:<hash>` and delegated worker threads as `thread:delegated-task:<id>`.
-# Nobody reads either as an owner-facing report, so a rule with `skip_on_workflow` is skipped there.
-WORKFLOW_SESSION_PREFIX = "workflow:"
-DELEGATED_TASK_SESSION_PREFIX = "thread:delegated-task:"
-WORKFLOW_SKIP_SESSION_PREFIXES = (WORKFLOW_SESSION_PREFIX, DELEGATED_TASK_SESSION_PREFIX)
-
-
-def _should_skip_workflow(spec: RuleSpec, session: Optional[str]) -> bool:
-    return bool(spec.skip_on_workflow and (session or "").startswith(WORKFLOW_SKIP_SESSION_PREFIXES))
-
 SECRET_RE = re.compile(
-    r"(sk-or-v1-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|op://[^\s\"']+)"
+    r"github_pat_[A-Za-z0-9_]+|gh[pousr]_[A-Za-z0-9_]+"
+    # Long or provider-specific keys can be embedded in an unbroken string.
+    r"|sk-or-v1-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{16,}|\bsk-[A-Za-z0-9_-]+"
+    r"|xox[baprs]-[A-Za-z0-9_-]+|(?:AKIA|ASIA)[0-9A-Z]{16}"
+    r"|(?i:\bbearer[ \t]+)[A-Za-z0-9._~+/-]+=*|op://[^\s\"']+"
 )
 
 
@@ -80,31 +73,6 @@ class ClassifierPort(Protocol):
     ) -> ManyVerdict:
         """One request, one yes/no question per entry of `questions` (1 to 16), keyed by question id."""
         ...
-
-
-class VerifyResult(str, Enum):
-    """What a verifier says about one referenced artifact. `unreadable` is the verifier's own failure (no `vouch`, a timeout, a failed fetch), never a verdict on the artifact."""
-
-    PASSED = "passed"
-    DRAFT = "draft"
-    UNVOUCHED = "unvouched"
-    UNREADABLE = "unreadable"
-
-
-class VouchVerifierPort(Protocol):
-    """Used only by `unvouched-artifact`. `budget_s` is the time this one check may take; the adapter must not run longer."""
-
-    def verify_path(self, path: str, budget_s: float) -> VerifyResult:
-        ...
-
-    def verify_artifact(self, artifact_id: str, budget_s: float) -> VerifyResult:
-        ...
-
-
-# One verifier call gets at most this long, and never more than what is left of the run's wall-clock deadline.
-VERIFY_BUDGET_S = 5.0
-# With this little time left nothing is tried: the check fails open at once (as the classifier's retry wrapper does).
-VERIFY_MIN_LEFT_S = 0.05
 
 
 class StatePort(Protocol):
@@ -277,13 +245,18 @@ def ask_questions(
     """Ask routed questions in one classify_many call, matching and validating scores strictly by ID."""
     unique_qids = list(dict.fromkeys(qids))
     specs = [route.question_spec(qid) for qid in unique_qids]
+    return ask_specs(classifier, model, specs, text, usage)
+
+
+def ask_specs(classifier: ClassifierPort, model: str, specs: Sequence[QuestionSpec],
+              text: str, usage: BatchUsage) -> Dict[str, float]:
     try:
         many = classifier.classify_many(model, specs, text)
     except Exception as exc:
         usage.absorb(exc, classifier)
         raise
     usage.absorb(many, classifier)
-    return _validated_many_scores(many, unique_qids, model)
+    return _validated_many_scores(many, [spec.id for spec in specs], model)
 
 
 def ask_bools(
@@ -323,53 +296,6 @@ def group_stop_slots(
     if current_group:
         groups.append(current_group)
     return groups
-
-
-@dataclass(frozen=True)
-class _ArtifactVerdict:
-    """What the post-classifier step of `unvouched-artifact` decided. kind: vouched (every reference passed or is a draft), error (the verifier failed: fail open), flag (refuse)."""
-
-    kind: str
-    label: str = ""  # the outcome of a refusal: refused or no-path-refused
-    detail: str = ""
-
-
-def _check_artifact_refs(
-    *,
-    text: str,
-    cwd: Optional[str],
-    verifier: Optional[VouchVerifierPort],
-    remaining_s: Optional[Callable[[], float]],
-) -> _ArtifactVerdict:
-    """The classifier said this reply hands off a sign-off document. Look up the files and shartifacts it names. No reference at all is a refusal of its own: a
-    hand-off with nothing to verify cannot be let through. A verifier error fails open and is `error`, never the outage signal of the classifier."""
-    refs: List[ArtifactRef] = extract_artifact_refs(text, cwd)
-    if not refs:
-        return _ArtifactVerdict("flag", "no-path-refused", "")
-    if verifier is None:
-        return _ArtifactVerdict("error", detail="no vouch verifier is wired")
-    unvouched: List[str] = []
-    failure = ""
-    for ref in refs:
-        left = remaining_s() if remaining_s else VERIFY_BUDGET_S
-        if left <= VERIFY_MIN_LEFT_S:
-            failure = "deadline exhausted before every reference was checked"
-            break
-        budget = min(VERIFY_BUDGET_S, left)
-        try:
-            result = verifier.verify_path(ref.value, budget) if ref.kind == "path" else verifier.verify_artifact(ref.value, budget)
-        except Exception as exc:  # a verifier bug must not stop a turn from ending
-            failure = f"verifier raised {type(exc).__name__}"
-            break
-        if result == VerifyResult.UNVOUCHED:
-            unvouched.append(ref.value)
-        elif result == VerifyResult.UNREADABLE:
-            failure = f"could not check {ref.value}"
-    if unvouched:
-        return _ArtifactVerdict("flag", "refused", ", ".join(unvouched[:5]))
-    if failure:
-        return _ArtifactVerdict("error", detail=failure)
-    return _ArtifactVerdict("vouched")
 
 
 @dataclass(frozen=True)
@@ -441,7 +367,6 @@ def name_refused_requirement(
 def _finish_evaluated_rule(
     *,
     spec: RuleSpec,
-    text: str,
     model: str,
     mode: CheckMode,
     confidence: float,
@@ -456,14 +381,11 @@ def _finish_evaluated_rule(
     route: RoleRoute,
     usage_kw: Dict[str, object],
     base_dur: int,
-    verifier: Optional[VouchVerifierPort] = None,
-    cwd: Optional[str] = None,
-    remaining_s: Optional[Callable[[], float]] = None,
     strict_gt: bool = False,
     namer: Optional[Callable[[], NamingResult]] = None,
     tag: Optional[Dict[str, object]] = None,
 ) -> CheckOutcome:
-    """Finish rule evaluation from a validated confidence score, preserving modes, refusals, verifier checks, and log rows."""
+    """Finish rule evaluation from a validated confidence score, preserving modes, refusals, and log rows."""
     extra_tag: Dict[str, object] = dict(tag or {})
     t_extra = now_ms()
     dur = base_dur
@@ -488,47 +410,6 @@ def _finish_evaluated_rule(
             **usage_kw,
         )
         return CheckOutcome(0, spec.name, spec.playbook_id, "pass", "")
-
-    refusal_label = "refused"
-    flagged_detail = ""
-    if spec.name == UNVOUCHED_ARTIFACT_RULE.name:
-        # A second, deterministic stage: the classifier only says "this is a hand-off"; the files and links it names are looked up through the verifier port.
-        art = _check_artifact_refs(text=text, cwd=cwd, verifier=verifier, remaining_s=remaining_s)
-        dur = base_dur + (now_ms() - t_extra)
-        if art.kind == "vouched":
-            record(
-                action_id=action_id,
-                utc=utc,
-                action=action_name,
-                rule=spec.name,
-                playbook_id=spec.playbook_id,
-                model=model,
-                mode=mode.value,
-                outcome="pass-vouched",
-                confidence=confidence,
-                duration_ms=dur,
-                session=session,
-                **usage_kw,
-            )
-            return CheckOutcome(0, spec.name, spec.playbook_id, "pass-vouched", "")
-        if art.kind == "error":
-            record(
-                action_id=action_id,
-                utc=utc,
-                action=action_name,
-                rule=spec.name,
-                playbook_id=spec.playbook_id,
-                model=model,
-                mode=mode.value,
-                outcome="verify-error-let-through",
-                confidence=confidence,
-                duration_ms=dur,
-                session=session,
-                error=scrub_secrets(art.detail)[:240],
-                **usage_kw,
-            )
-            return CheckOutcome(0, spec.name, spec.playbook_id, "verify-error-let-through", "")
-        refusal_label, flagged_detail = art.label, art.detail
 
     named: Optional[NamedRequirement] = None
 
@@ -588,23 +469,9 @@ def _finish_evaluated_rule(
         state.mark_refusal_seen(refusal_key)
 
     name_it()
+    reason = f"agent-check [{spec.name} / playbook:{spec.playbook_id}]: {refusal_guidance(spec.name)}"
     where = "" if named is None else f" [requirement {named.index}/{named.total} ({named.score:.2f})]"
-    reason = (
-        f"agent-check [{spec.name} / playbook:{spec.playbook_id}]: "
-        f"flagged (confidence={confidence:.2f}, model={model}){where}; "
-        f"disable with `agent-check mode {spec.name} off`"
-    )
-    if spec.name == UNVOUCHED_ARTIFACT_RULE.name:
-        what = (
-            "this reply hands off a document for sign-off but names no file path or shartifacts link to check: give the path of the vouched file"
-            if refusal_label == "no-path-refused"
-            else f"this reply hands off a document that is not vouched at sign-off: {flagged_detail}"
-        )
-        reason = (
-            f"agent-check [{spec.name} / playbook:{spec.playbook_id}]: {what}. Run `vouch verify FILE` at level `sign-off` first "
-            f"(`vouch add FILE --level sign-off` and its three checks), or say plainly that it is a draft. "
-            f"(confidence={confidence:.2f}, model={model}); disable with `agent-check mode {spec.name} off`"
-        )
+    reason += f"{where} (confidence={confidence:.2f}, model={model})"
     record(
         action_id=action_id,
         utc=utc,
@@ -613,7 +480,7 @@ def _finish_evaluated_rule(
         playbook_id=spec.playbook_id,
         model=model,
         mode=mode.value,
-        outcome=refusal_label,
+        outcome="refused",
         confidence=confidence,
         duration_ms=dur,
         session=session,
@@ -631,7 +498,7 @@ def _finish_evaluated_rule(
     if named is not None:
         # The requirement's text goes only into this message (the CLI's stderr), never into a log row.
         message += f'\nrefused requirement {named.index}/{named.total} ({named.score:.2f}) "{quote_text(named.text)}"'
-    return CheckOutcome(2, spec.name, spec.playbook_id, refusal_label, message)
+    return CheckOutcome(2, spec.name, spec.playbook_id, "refused", message)
 
 
 def _evaluate_rule(
@@ -650,9 +517,6 @@ def _evaluate_rule(
     action_name: str,
     route: RoleRoute,
     question_id: str,
-    verifier: Optional[VouchVerifierPort] = None,
-    cwd: Optional[str] = None,
-    remaining_s: Optional[Callable[[], float]] = None,
     strict_gt: bool = False,
     namer: Optional[Callable[[], NamingResult]] = None,
     kind: Optional[str] = None,
@@ -739,7 +603,6 @@ def _evaluate_rule(
     ev.absorb(verdict, classifier)
     return _finish_evaluated_rule(
         spec=spec,
-        text=text,
         model=verdict.model,
         mode=mode,
         confidence=verdict.confidence,
@@ -754,9 +617,6 @@ def _evaluate_rule(
         route=route,
         usage_kw=ev.log_kwargs(),
         base_dur=dur,
-        verifier=verifier,
-        cwd=cwd,
-        remaining_s=remaining_s,
         strict_gt=strict_gt,
         namer=namer,
         tag=tag,
@@ -776,9 +636,6 @@ def run_stop_check(
     now_utc: Callable[[], str],
     now_ms: Callable[[], int],
     new_id: Callable[[], str],
-    verifier: Optional[VouchVerifierPort] = None,
-    cwd: Optional[str] = None,
-    remaining_s: Optional[Callable[[], float]] = None,
     route: Optional[RoleRoute] = None,
 ) -> List[CheckOutcome]:
     validate_model(model)
@@ -789,17 +646,15 @@ def run_stop_check(
             raise ValueError(f"unknown stop rule: {name!r}")
 
     invocation_id = new_id()
+    claims = stop_claims(message_text)
     slot_info: List[Tuple[RuleSpec, CheckMode, Optional[str]]] = []
     active_indices: List[int] = []
     for idx, name in enumerate(target_names):
         spec = STOP_RULES[name]
         mode = state.get_mode(spec.name, spec.default_mode)
-        if mode == CheckMode.OFF:
-            slot_info.append((spec, mode, "skipped-off"))
-        elif _should_skip_workflow(spec, session):
-            slot_info.append((spec, mode, "skipped-workflow"))
-        else:
-            slot_info.append((spec, mode, None))
+        skip = "skipped-off" if mode == CheckMode.OFF else stop_skip(name, claims)
+        slot_info.append((spec, mode, skip))
+        if skip is None:
             active_indices.append(idx)
 
     outcomes: List[CheckOutcome] = []
@@ -916,7 +771,6 @@ def run_stop_check(
             outcomes.append(
                 _finish_evaluated_rule(
                     spec=spec,
-                    text=message_text,
                     model=model,
                     mode=mode,
                     confidence=scores[spec.name],
@@ -931,9 +785,6 @@ def run_stop_check(
                     route=active_route,
                     usage_kw=row_usage,
                     base_dur=base_dur,
-                    verifier=verifier,
-                    cwd=cwd,
-                    remaining_s=remaining_s,
                     tag={"invocation_id": invocation_id},
                 )
             )
@@ -1189,6 +1040,9 @@ def run_bench(
     usage = BatchUsage()
     try:
         for text, expected in samples:
+            if rule in STOP_RULES and stop_skip(rule, stop_claims(text)):
+                pairs.append((expected, False))
+                continue
             verdict = classifier.classify(model, q_spec, text)
             usage.absorb(verdict, classifier)
             pairs.append((expected, score_is_positive(verdict.confidence, active_route, strict_gt=strict_gt)))

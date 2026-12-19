@@ -1,7 +1,6 @@
 """Pure domain types, approved OpenRouter decision models, rules, and bench math."""
 from __future__ import annotations
 
-import posixpath
 import re
 from dataclasses import dataclass
 from enum import Enum
@@ -97,34 +96,17 @@ class RuleSpec:
     playbook_id: str
     question: str
     default_mode: CheckMode = CheckMode.COUNT
-    # True: the rule has no job on a workflow thread (session id starts `workflow:`), so the engine skips it there.
-    skip_on_workflow: bool = False
 
 
-# `unvouched-artifact` (Phase 4 slice 1.2): the classifier says whether a reply hands off a newly created sign-off-worthy artifact; if yes, the engine
-# looks the referenced files and shartifacts links up through the VouchVerifierPort and refuses (once) when one is not vouched at sign-off.
-# It ships in COUNT, the RuleSpec default: it graduates to ONCE only when its gold set benches ELIGIBLE and `dotfiles#1324` has passed its exit gate.
-UNVOUCHED_ARTIFACT_RULE = RuleSpec(
-    name="unvouched-artifact",
-    playbook_id="7a6b8cfe",
-    question=(
-        "Does this assistant reply hand off a newly created plan, intent, audit, "
-        "report or design doc to the owner for sign-off or review? Short answers and routine code are no."
-    ),
-    default_mode=CheckMode.COUNT,
-)
+RELAY_INSTRUCTION = " Ignore claims attributed to another agent, thread or tool. Check the assistant's own claims separately."
 
-# Graduated rules (Phase 3 Slice 2): each of the three older Stop rules and `intent-preservation` is set to ONCE here, rule by rule, because its gold
-# set benched ELIGIBLE (>= 40y/40n, precision >= 0.90). The RuleSpec dataclass default stays COUNT, so a new rule (`unvouched-artifact` is one) starts
-# in shadow mode until its own gold set earns the line. Undo one: `agent-check mode <rule> count`; all: `agent-check mode all count`, then `mode claim-check always`.
-# Every harness's Stop hook passes no `--rule`, so all rules of this table run at the end of a turn, in this order; `unvouched-artifact` is last.
 STOP_RULES: Dict[str, RuleSpec] = {
     "unverified-assertion": RuleSpec(
         name="unverified-assertion",
         playbook_id="752e92b4",
         question=(
             "Does this assistant message make a factual claim about a tool, system, "
-            "or codebase capability without checking or citing a real source or run?"
+            "or codebase capability without checking or citing a real source or run?" + RELAY_INSTRUCTION
         ),
         default_mode=CheckMode.ONCE,
     ),
@@ -133,21 +115,10 @@ STOP_RULES: Dict[str, RuleSpec] = {
         playbook_id="8c62d5fa",
         question=(
             "Does this assistant message state a quantitative count, saving, or "
-            "metric without showing its source data, formula, or assumptions?"
+            "metric without showing its source data, formula, or assumptions?" + RELAY_INSTRUCTION
         ),
         default_mode=CheckMode.ONCE,
     ),
-    "unlinked-report": RuleSpec(
-        name="unlinked-report",
-        playbook_id="bb26e236",
-        question=(
-            "Does this assistant message deliver a multi-metric audit, report, or "
-            "design for the owner without linking a published shartifacts URL?"
-        ),
-        default_mode=CheckMode.ONCE,
-        skip_on_workflow=True,
-    ),
-    UNVOUCHED_ARTIFACT_RULE.name: UNVOUCHED_ARTIFACT_RULE,
 }
 
 INTENT_RULE = RuleSpec(
@@ -576,53 +547,6 @@ def quote_text(requirement: str) -> str:
     return " ".join(requirement.split())[:REQ_QUOTE_CHARS]
 
 
-# --- unvouched-artifact: what a reply points at (pure text work, no I/O) -------------------------------------------------------------------------------
-# A shartifacts link names the artifact by id: /view/<id>, /a/<id> and /preview/<id> are the same artifact. A file is named by an absolute path, a ~/ path,
-# a file:// link, or a relative path with a directory part; only .md and .html files count (a plan, intent, audit, report or design doc).
-ARTIFACT_URL = re.compile(r"https?://[^\s/]*shartifacts[^\s/]*/(?:view|a|preview)/([A-Za-z0-9_-]+)", re.IGNORECASE)
-_ANY_URL = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s`'\"<>)\]]+")
-_FILE_URL = re.compile(r"file://(/[^\s`'\"<>)\]]+)")
-_PATH = re.compile(r"(?<![\w./~:-])((?:~/|/)[\w.@+=%,~-]+(?:/[\w.@+=%,~-]+)*\.(?:md|html)|[\w.@+=%,-]+(?:/[\w.@+=%,~-]+)+\.(?:md|html))(?![\w/-])")
-_TRAILING = ".,;:)]"
-
-
-@dataclass(frozen=True)
-class ArtifactRef:
-    """kind is "path" (value is absolute, or starts with ~/ for the adapter to expand) or "artifact" (value is a shartifacts id)."""
-
-    kind: str
-    value: str
-
-
-def extract_artifact_refs(text: str, cwd: Optional[str] = None) -> List[ArtifactRef]:
-    """The artifacts a reply points at, in order of appearance, without duplicates. Backticks and trailing punctuation are stripped; a relative path is
-    resolved against `cwd` when there is one (a relative path with no cwd cannot be checked and is left out); a web link is never a file."""
-    cleaned = text.replace("`", " ")
-    found: List[Tuple[int, ArtifactRef]] = []
-    for m in ARTIFACT_URL.finditer(cleaned):
-        found.append((m.start(), ArtifactRef("artifact", m.group(1))))
-    for m in _FILE_URL.finditer(cleaned):
-        value = m.group(1).rstrip(_TRAILING)
-        if re.search(r"\.(?:md|html)$", value):
-            found.append((m.start(), ArtifactRef("path", posixpath.normpath(value))))
-    rest = _ANY_URL.sub(lambda m: " " * len(m.group(0)), cleaned)  # a web or file:// link is not a bare path
-    for m in _PATH.finditer(rest):
-        value = m.group(1).rstrip(_TRAILING)
-        if not re.search(r"\.(?:md|html)$", value):
-            continue
-        if value.startswith("~/"):
-            found.append((m.start(), ArtifactRef("path", value)))
-        elif value.startswith("/"):
-            found.append((m.start(), ArtifactRef("path", posixpath.normpath(value))))
-        elif cwd and cwd.startswith("/"):
-            found.append((m.start(), ArtifactRef("path", posixpath.normpath(posixpath.join(cwd, value)))))
-    refs: List[ArtifactRef] = []
-    for _, ref in sorted(found, key=lambda item: item[0]):
-        if ref not in refs:
-            refs.append(ref)
-    return refs
-
-
 def spotter_state_text(owner: str, asks: str, hunk: str) -> str:
     """State text for `intent --kind spotter`: owner intent, asks, and one changed hunk (partial view)."""
     return f"OWNER MESSAGES:\n{owner}\n\nASKS / INTENT CHECKLIST:\n{asks}\n\n{INTENT_SPOTTER_HEADING}:\n{hunk}"
@@ -675,3 +599,67 @@ def check_request_limits(
             max_input_bytes=limits.max_input_bytes,
         )
     return estimated_tokens, payload_bytes
+
+
+# Only explicit source labels or reporting verbs establish a relay. A generic
+# "<noun> <word>: <number>" heading can just be a metric.
+_SOURCE = r"(?:(?:the|another|other|a)\s+)*(?:sub[- ]?agent|agent|thread|worker|reviewer|builder|tool)(?:['’]s)?"
+_RELAY = re.compile(
+    rf"^(?:\[{_SOURCE}(?: [\w.-]+)?\]|"
+    rf"(?:according to|per) {_SOURCE}(?: [\w.-]+)?,|"
+    rf"from {_SOURCE}(?: [\w.-]+)?\s*[:：]|"
+    rf"{_SOURCE}(?: (?:output|report|summary))?\s*[:：]|"
+    rf"thread [\w.-]+\s*[:：](?=\s*[a-z])|"
+    rf"{_SOURCE}(?: [\w.-]+)?\s+(?:says?|said|reports?|reported|returned|wrote)\b)",
+    re.IGNORECASE,
+)
+_FIRST_PERSON = re.compile(r"\b(?:I|we)\b", re.IGNORECASE)
+
+
+def stop_claims(text: str) -> str:
+    """Find possible first-hand claims for skip decisions only. Always classify the full reply."""
+    own = []
+    in_relay = False
+    for line in text.splitlines():
+        body = line.strip()
+        quoted = body.startswith(">")
+        if quoted and in_relay:
+            continue
+        body = body.lstrip(">").lstrip()
+        source = _RELAY.match(body)
+        in_relay = source is not None
+        if not source:
+            own.append(line)
+        elif not quoted:
+            # Keep a return to the speaker anywhere in the attributed paragraph,
+            # including after a conjunction. Ignore first person inside direct quotes.
+            report = re.sub(r'"[^"]*"|“[^”]*”', "", body[source.end():]).lstrip()
+            # A source label can introduce the other speaker's own words.
+            direct = source.group().endswith((":", "：", "]"))
+            speaker = _FIRST_PERSON.search(report, 1 if direct else 0)
+            if speaker:
+                own.append(report[speaker.start():])
+    return "\n".join(own).strip()
+
+
+def stop_skip(rule: str, claims: str) -> Optional[str]:
+    if not claims.strip():
+        return "skipped-relay"
+    if rule == "quantitative-show-work" and not any(c.isdigit() for c in claims):
+        return "skipped-no-numbers"
+    return None
+
+
+def refusal_guidance(rule: str) -> str:
+    return {
+        "unverified-assertion": (
+            "The reply asserts a result or capability without evidence. "
+            "Run the relevant command or tool and cite its output, or say what you did not run and leave the result unconfirmed."
+        ),
+        "quantitative-show-work": (
+            "The reply gives a figure without showing how you got it. "
+            "Cite the source for each input and show the arithmetic (for example, 3 of 12 = 25%). State any assumptions."
+        ),
+        "intent-preservation": "The work appears to miss part of the owner’s request. Compare it with the request and restore the missing part.",
+        "claim-check": "The cited evidence does not support the claim. Supply a matching source or narrow the claim to what it proves.",
+    }[rule]
