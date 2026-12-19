@@ -933,7 +933,16 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         gate = "test_t3_workflows_gate_and_watchdog.T3WorkflowsTests.test_gate_other"
         bars = "test_bars.B.test_b"
         public = self.mod.PUBLIC_FIXTURE_IDS
-        expected = {1: [standing, waiver, gate, public[0]], 2: [self.mod.CRASH_ID, *public[1:], bars]}
+        self._assert_native_launch({1: [standing, waiver, gate, public[0]],
+                                    2: [self.mod.CRASH_ID, *public[1:], bars]})
+
+        # Adding suites can move the journey to worker 2. Its crash case still leads.
+        radius = "test_review_radius.Order.test_radius"
+        obligation = "test_obligation_gate_journey.Order.test_1"
+        self._assert_native_launch({1: [obligation, waiver, radius, public[0], bars],
+                                    2: [self.mod.CRASH_ID, standing, gate, *public[1:]]})
+
+    def _assert_native_launch(self, expected):
         modules = {}
         for tid in [*expected[1], *expected[2], self.mod.EXCLUDED_LIVE]:
             module, cls, method = tid.split(".")
