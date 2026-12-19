@@ -67,11 +67,11 @@ const fetchedPatch = () => pubCalls().some((a) => a.includes('Accept: applicatio
 const compareCalls = (calls) => calls.filter((a) => a.some((x) => String(x).includes('/compare/')));
 
 // One merge-gate run on PR 1847. `cfg` answers the stand-in, `pr` overrides the PR's fields, `record` the change record's.
-const runCase = async ({ cfg = {}, pr = {}, record = {} } = {}) => {
+const runCase = async ({ cfg = {}, pr = {}, record = {}, mode = "pass" } = {}) => {
   cfgWith(cfg);
   fs.rmSync(pubCallsFile, { force: true });
   setGh({ mergeCommit: squashCommit(BASE_1847), pr: { headRefOid: HEAD_1847, baseRefOid: BASE_1847, isCrossRepository: false, headRepository: { name: 'dotfiles', nameWithOwner: 'cartwmic/dotfiles' }, headRepositoryOwner: { login: 'cartwmic' }, changedFiles: 2, files: FILES, state: 'OPEN', body: 'Plane: WORK-12\n', ...pr } });
-  setIntentMode('pass');
+  setIntentMode(mode);
   clearMerges();
   asks.length = 0;
   const changeRecord = writeRecord({ head: HEAD_1847, baseSha: BASE_1847, checkin: { state: 'passed', head: HEAD_1847, reason: '' }, intentFile, intentSha: sha256(INTENT), ...record });
@@ -226,7 +226,31 @@ same([sizeCount(), under.row.outcome, under.row.patch], [1, 'passed', 'sent'], '
 """
 
 
+TYPED_OVERFLOW = r"""
+const before = intentCalls().length;
+const over = await runCase({ mode: 'over-limit' });
+same(intentCalls().length - before, 1, 'no retry of an over-limit request');
+same([over.out.merged, over.out.outcome], [false, 'blocked: plan-check-incomplete'], 'absent reader evidence blocks');
+same(over.row.outcome, 'over-limit', 'typed preflight failure');
+let brief = "";
+script.reply = (name, opts) => {
+  if (name !== 'intent-reader') return passReply(name);
+  brief = opts.brief;
+  return { verdict: 'pass', base: BASE_1847, head: HEAD_1847, evidence: 'Checked the shim and its tests at the pinned revisions' };
+};
+const verified = await runCase({ mode: 'over-limit' });
+same(verified.out.merged, true, 'pinned tool review resolves the fallback');
+if (!brief.startsWith('Seat: Reviewer — ' + seatModels.reviewers[0].label + '\n')) fail('reader brief lacks its configured seat');
+if (![BASE_1847, HEAD_1847, INTENT].every(x => brief.includes(x))) fail('reader did not receive the pinned intent');
+script.reply = () => ({ verdict: 'pass', base: BASE_MOVED, head: HEAD_1847, evidence: 'stale proof' });
+same((await runCase({ mode: 'over-limit' })).out.merged, false, 'wrong reader base blocks');
+"""
+
+
 class PublicPatchEvidence(unittest.TestCase):
+    def test_over_limit_fallback_requires_a_pinned_independent_reader(self):
+        scenario("public-patch-typed-over-limit", TYPED_OVERFLOW)
+
     def test_the_public_patch_of_pr_1847_reaches_the_check_byte_for_byte(self):
         self.assertEqual(hashlib.sha256(PATCH.encode("utf-8")).hexdigest(), PATCH_SHA256, "the fixture is not the pinned compare diff")
         scenario("public-patch-positive", POSITIVE)

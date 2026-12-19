@@ -29,6 +29,7 @@ from agent_check.adapters.storage import (
 from agent_check.adapters.vouch import VouchCliVerifier
 from agent_check.domain.models import (
     APPROVED_MODELS,
+    BENCH_KINDS,
     CHURN_DEFAULT_MODE,
     CHURN_JUDGE,
     CheckMode,
@@ -151,7 +152,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_intent.add_argument("--model", default=None, help="Approved OpenRouter decision model (default from routing).")
     p_intent.add_argument("--turn-key", default="intent", help="Refuse-once turn key.")
     p_intent.add_argument("--timeout", type=float, default=None, help=f"HTTP timeout seconds for each call (default {DEFAULT_TIMEOUT_S:g} from routing).")
-    p_intent.add_argument("--kind", choices=INTENT_KINDS, default="delivered", help="What the third file holds: a delivered diff stat (default) or a PLAN. A plan is judged by a plan question, refused only above 0.5, and a refusal names the top requirement.")
+    p_intent.add_argument("--kind", choices=INTENT_KINDS, default="delivered", help="What the third file holds: a delivered diff stat (default), a PLAN, or a spotter changed hunk.")
 
     p_claim = sub.add_parser("claim-check", help="Check that cited evidence actually supports a claim.")
     p_claim.add_argument("--claim-file", type=Path, required=True, help="File holding the claim text.")
@@ -181,7 +182,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--model", default=None, help="Approved OpenRouter decision model (default from routing).")
     p_bench.add_argument("--promote", action="store_true", help="Promote rule to 'once' if eligible.")
     p_bench.add_argument("--timeout", type=float, default=None, help=f"HTTP timeout seconds for one attempt (default {STOP_TIMEOUT_S:g} from routing); one transient failure is retried.")
-    p_bench.add_argument("--kind", choices=INTENT_KINDS, default="delivered", help="plan: bench intent-preservation with the plan question and the strict > 0.5 line (the gold rows are plan-shaped).")
+    p_bench.add_argument("--kind", choices=BENCH_KINDS, default="delivered", help="plan: bench intent-preservation with the plan question and the strict > 0.5 line (the gold rows are plan-shaped).")
     p_bench.add_argument("--deadline", type=float, default=DEFAULT_DEADLINE_S, help=f"Wall-clock seconds for each question, retries included (default {DEFAULT_DEADLINE_S:g}).")
 
     p_rollback = sub.add_parser(
@@ -281,9 +282,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(str(rollback_path))
             return 0
 
+        adapter_limits_kw: dict = {}
         if args.cmd != "pragmatism":
             role = role_for_rule(args.rule) if args.cmd == "bench" else args.cmd
-            route = load_routing_config().role(role).require_active()
+            routing_cfg = load_routing_config()
+            route = routing_cfg.role(role).require_active()
+            if routing_cfg.has_model_limits:
+                adapter_limits_kw = {"model_limits": routing_cfg.model_limits_map()}
             args.model = validate_model(args.model if args.model is not None else route.model)
             args.timeout = _resolve_timeout(args.timeout, route.max_latency_ms)
 
@@ -301,7 +306,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 mode=mode,
                 session=session,
                 # Built only when the model is needed: the 1Password key lookup happens in the adapter's constructor.
-                get_classifier=lambda: OpenRouterDecisionAdapter(timeout_s=args.timeout),
+                get_classifier=lambda: OpenRouterDecisionAdapter(timeout_s=args.timeout, **adapter_limits_kw),
                 log=log,
                 now_utc=_utc_now,
                 now_ms=_ms_now,
@@ -319,7 +324,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             def quiet_classifier() -> OpenRouterDecisionAdapter:
                 # With no key it sets api_key to "" and only classify() raises. Fail here, once, so no thread is attempted and none is blamed.
-                adapter = OpenRouterDecisionAdapter(timeout_s=args.timeout)
+                adapter = OpenRouterDecisionAdapter(timeout_s=args.timeout, **adapter_limits_kw)
                 if not adapter.api_key:
                     raise RuntimeError("missing OPENROUTER_API_KEY")
                 return adapter
@@ -373,7 +378,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         def retrying_classifier() -> RetryingClassifier:
             return RetryingClassifier(
-                OpenRouterDecisionAdapter(timeout_s=args.timeout),
+                OpenRouterDecisionAdapter(timeout_s=args.timeout, **adapter_limits_kw),
                 timeout_s=args.timeout,
                 deadline_s=args.deadline,
                 started_at=started if args.cmd == "stop" else None,
@@ -439,7 +444,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 model=args.model,
                 session=session,
                 turn_key=args.turn_key,
-                classifier=OpenRouterDecisionAdapter(timeout_s=args.timeout),
+                classifier=OpenRouterDecisionAdapter(timeout_s=args.timeout, **adapter_limits_kw),
                 state=state,
                 log=log,
                 now_utc=_utc_now,
@@ -473,7 +478,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 model=args.model,
                 session=session,
                 turn_key=turn_key,
-                classifier=OpenRouterDecisionAdapter(timeout_s=args.timeout),
+                classifier=OpenRouterDecisionAdapter(timeout_s=args.timeout, **adapter_limits_kw),
                 state=state,
                 log=log,
                 now_utc=_utc_now,
@@ -496,7 +501,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 candidates=candidates,
                 model=args.model,
                 session=session,
-                classifier=OpenRouterDecisionAdapter(timeout_s=args.timeout),
+                classifier=OpenRouterDecisionAdapter(timeout_s=args.timeout, **adapter_limits_kw),
                 log=log,
                 now_utc=_utc_now,
                 now_ms=_ms_now,

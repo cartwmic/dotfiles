@@ -9,12 +9,17 @@ from typing import Callable, Dict, List, Optional, Protocol, Sequence, Set, Tupl
 
 from agent_check.domain.models import (
     ALL_RULES,
+    BENCH_KINDS,
     BenchResult,
     CheckMode,
     DecisionVerdict,
     INTENT_KINDS,
     INTENT_RULE,
+    INTENT_SPOTTER_CRITERIA_FALSE,
+    INTENT_SPOTTER_CRITERIA_TRUE,
+    INTENT_SPOTTER_QUESTION,
     ManyVerdict,
+    OverLimitError,
     QuestionSpec,
     REQ_BATCH,
     RuleSpec,
@@ -24,13 +29,13 @@ from agent_check.domain.models import (
     TOGGLEABLE_JUDGES,
     UNVOUCHED_ARTIFACT_RULE,
     ArtifactRef,
-    encode_delivered,
     evaluate_bench,
     extract_artifact_refs,
     plan_state_text,
     quote_text,
     requirement_question,
     split_requirements,
+    spotter_state_text,
     validate_model,
 )
 from agent_check.domain.routing import (
@@ -149,7 +154,6 @@ class LogPort(Protocol):
         kind: Optional[str] = None,
         returned_model: Optional[str] = None,
         returned_model_omitted: Optional[bool] = None,
-        patch_encoding: Optional[dict] = None,
         retries: Optional[int] = None,
         invocation_id: Optional[str] = None,
         attempts: Optional[int] = None,
@@ -654,12 +658,10 @@ def _evaluate_rule(
     strict_gt: bool = False,
     namer: Optional[Callable[[], NamingResult]] = None,
     kind: Optional[str] = None,
-    patch_encoding: Optional[dict] = None,
+    question_spec: Optional[QuestionSpec] = None,
 ) -> CheckOutcome:
     """Evaluate one rule with its configured question and threshold."""
     tag: Dict[str, object] = {} if kind is None else {"kind": kind}
-    if patch_encoding is not None:
-        tag["patch_encoding"] = patch_encoding
 
     def record(**row) -> None:
         log.record_action(**row, **tag)
@@ -685,9 +687,31 @@ def _evaluate_rule(
         )
         return CheckOutcome(0, spec.name, spec.playbook_id, "skipped-off", "")
 
-    q_spec = route.question_spec(question_id, spec_id="q1")
+    q_spec = question_spec if question_spec is not None else route.question_spec(question_id, spec_id="q1")
     try:
         verdict = classifier.classify(model, q_spec, text)
+    except OverLimitError as exc:
+        err = scrub_secrets(str(exc))[:240]
+        record(
+            action_id=action_id,
+            utc=utc,
+            action=action_name,
+            rule=spec.name,
+            playbook_id=spec.playbook_id,
+            model=model,
+            mode=mode.value,
+            outcome="over-limit",
+            confidence=None,
+            duration_ms=now_ms() - t0,
+            session=session,
+            error=err,
+            input_tokens=0,
+            output_tokens=0,
+            cost_usd=0.0,
+            attempts=0,
+            retries=0,
+        )
+        return CheckOutcome(0, spec.name, spec.playbook_id, "over-limit", err)
     except Exception as exc:
         err = scrub_secrets(str(exc))[:240]
         local_body = getattr(exc, "local_body", None)
@@ -826,6 +850,33 @@ def run_stop_check(
         usage = BatchUsage()
         try:
             scores = ask_questions(classifier, model, active_route, qids, message_text, usage)
+        except OverLimitError as exc:
+            dur_call = now_ms() - t_call
+            err = scrub_secrets(str(exc))[:240]
+            spec, mode, _ = slot_info[first_idx]
+            log.record_action(
+                action_id=new_id(),
+                utc=utc,
+                action="stop",
+                rule=spec.name,
+                playbook_id=spec.playbook_id,
+                model=model,
+                mode=mode.value,
+                outcome="over-limit",
+                confidence=None,
+                duration_ms=dur_call,
+                session=session,
+                error=err,
+                invocation_id=invocation_id,
+                input_tokens=0,
+                output_tokens=0,
+                cost_usd=0.0,
+                attempts=0,
+                retries=0,
+            )
+            outcomes.append(CheckOutcome(0, spec.name, spec.playbook_id, "over-limit", err))
+            aborted = True
+            break
         except Exception as exc:
             dur_call = now_ms() - t_call
             err = scrub_secrets(str(exc))[:240]
@@ -948,8 +999,31 @@ def run_intent_check(
             ),
             kind="plan",
         )
-    # The gate's oversized golden JSONL hunk, re-expressed as exact edits. Only the delivered text is encoded; the owner and asks text is not.
-    diff_stat, patch_encoding = encode_delivered(diff_stat)
+    if kind == "spotter":
+        spotter_text = spotter_state_text(owner_messages, asks_text, diff_stat)
+        return _evaluate_rule(
+            spec=INTENT_RULE,
+            text=spotter_text,
+            model=model,
+            session=session,
+            turn_key=turn_key,
+            classifier=classifier,
+            state=state,
+            log=log,
+            now_utc=now_utc,
+            now_ms=now_ms,
+            new_id=new_id,
+            action_name="intent",
+            route=active_route,
+            question_id="delivered",
+            question_spec=QuestionSpec(
+                id="q1",
+                instructions=INTENT_SPOTTER_QUESTION,
+                criteria_true=INTENT_SPOTTER_CRITERIA_TRUE,
+                criteria_false=INTENT_SPOTTER_CRITERIA_FALSE,
+            ),
+            kind="spotter",
+        )
     combined = (
         f"OWNER MESSAGES:\n{owner_messages}\n\n"
         f"ASKS / INTENT CHECKLIST:\n{asks_text}\n\n"
@@ -970,7 +1044,6 @@ def run_intent_check(
         action_name="intent",
         route=active_route,
         question_id="delivered",
-        patch_encoding=patch_encoding,
     )
 
 
@@ -1098,8 +1171,8 @@ def run_bench(
     validate_model(model)
     if rule not in ALL_RULES:
         raise ValueError(f"unknown rule: {rule!r}")
-    if kind not in INTENT_KINDS:
-        raise ValueError(f"unknown bench kind: {kind!r} (expected one of {', '.join(INTENT_KINDS)})")
+    if kind not in BENCH_KINDS:
+        raise ValueError(f"unknown bench kind: {kind!r} (expected one of {', '.join(BENCH_KINDS)})")
     if kind == "plan" and rule != INTENT_RULE.name:
         raise ValueError(f"--kind plan applies only to the {INTENT_RULE.name} rule, not {rule!r}")
     active_route = (route or default_routing_config().role(role_for_rule(rule))).require_active()

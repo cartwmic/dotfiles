@@ -19,9 +19,13 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, TypeVar, Union
 
 from agent_check.domain.models import (
+    MODEL_LIMITS,
     DecisionVerdict,
     ManyVerdict,
+    ModelLimits,
+    OverLimitError,
     QuestionSpec,
+    check_request_limits,
     validate_model,
 )
 from agent_check.usecases.engine import scrub_secrets
@@ -337,12 +341,14 @@ class OpenRouterDecisionAdapter:
         api_base: str | None = None,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         allow_loopback: Optional[bool] = None,
+        model_limits: Optional[Dict[str, ModelLimits]] = None,
     ) -> None:
         raw_base = api_base if api_base is not None else (os.environ.get("OPENROUTER_API_BASE") or DEFAULT_API_BASE)
         self.api_base = raw_base.rstrip("/")
         self._allow_loopback = allow_loopback
         self.timeout_s = timeout_s
         self.last_attempts = 0
+        self._model_limits = dict(model_limits) if model_limits is not None else dict(MODEL_LIMITS)
         if api_key is None:
             validated = validate_api_base(self.api_base, allow_loopback=self._allow_loopback)
             loopback = _is_loopback_url(validated)
@@ -353,6 +359,12 @@ class OpenRouterDecisionAdapter:
         else:
             self.api_key = api_key
 
+    def _limits_for(self, model: str) -> ModelLimits:
+        limits = self._model_limits.get(model)
+        if limits is None:
+            raise ValueError(f"missing configured model limits for {model!r}")
+        return limits
+
     def _post(
         self,
         model: str,
@@ -360,14 +372,11 @@ class OpenRouterDecisionAdapter:
         text: str,
         timeout_s: Optional[float],
     ) -> Tuple[Dict[str, float], int, int, float, Optional[str]]:
-        """One System One request with strict endpoint, credential, redirect, model identity, and score validation."""
+        """One System One request with strict preflight, endpoint, credential, redirect, model identity, and score validation."""
         self.last_attempts = 0
         validate_model(model)
+        limits = self._limits_for(model)
         endpoint = validate_api_base(self.api_base, allow_loopback=self._allow_loopback)
-        if not self.api_key:
-            raise RuntimeError("missing OPENROUTER_API_KEY")
-        if _is_loopback_url(endpoint) and not is_test_api_key(self.api_key):
-            raise ValueError("loopback endpoint requires a test API key")
 
         payload = json.dumps(
             {
@@ -386,6 +395,19 @@ class OpenRouterDecisionAdapter:
                 },
             }
         ).encode("utf-8")
+
+        check_request_limits(
+            model=model,
+            text=text,
+            questions=list(questions.values()),
+            payload_bytes=len(payload),
+            limits=limits,
+        )
+
+        if not self.api_key:
+            raise RuntimeError("missing OPENROUTER_API_KEY")
+        if _is_loopback_url(endpoint) and not is_test_api_key(self.api_key):
+            raise ValueError("loopback endpoint requires a test API key")
 
         req = urllib.request.Request(
             endpoint,
