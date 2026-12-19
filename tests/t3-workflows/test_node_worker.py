@@ -29,6 +29,38 @@ def both(src, argv=(), timeout=30, env=None):
 
 
 class NodeWorker(unittest.TestCase):
+    def test_real_commands_see_only_the_current_scenario(self):
+        from harness_lib import run_harness
+
+        # The second pass runs after the first scratch directory has been removed.
+        for i in range(2):
+            result = run_harness("fresh-child", r"""
+runScenario(async () => {
+  const { runCommand } = loadTs(path.join(harnessDir, 'agent_check/intent-check.ts'), globals);
+  const run = (bin, args) => runCommand(bin, args, { timeout: 30000, cwd: repo });
+  const repo = newRepo();
+  const git = async (...args) => {
+    const r = await run('git', ['-C', repo, ...args]);
+    same(r.code, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  const head = await git('rev-parse', 'HEAD');
+  const check = () => run('python3', ['-IB', path.join(clients, 'tier0-preflight.py'), '--base', head]);
+  same(await git('status', '--porcelain'), '', 'fresh index');
+  same((await check()).code, 0, 'clean preflight');
+  fs.writeFileSync(path.join(repo, 'fault.txt'), 'trailing space \n');
+  await git('add', 'fault.txt');
+  await git('commit', '-m', 'fault');
+  same((await check()).code, 1, 'a real fault after a clean run');
+  const log = fs.readFileSync(path.join(tmpState, 'agent-ops/tier0-preflight.jsonl'), 'utf8');
+  const rows = log.trim().split('\n').map(JSON.parse);
+  same(rows.map(r => r.head), [head, await git('rev-parse', 'HEAD')], 'both real heads');
+  same(rows.map(r => r.caught), [[], ['git-diff']], 'checks run against this checkout');
+  console.log(JSON.stringify({ repo }));
+});
+""")
+            self.assertFalse(Path(result["repo"]).exists(), i)
+
     def test_a_scenario_leaves_nothing_behind_for_the_next_one(self):
         with tempfile.TemporaryDirectory() as td:
             marker = Path(td) / "exit-ran"

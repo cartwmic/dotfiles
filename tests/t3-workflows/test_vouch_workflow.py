@@ -334,7 +334,17 @@ if (sc.vouchReqFifo && sc.vouchRespFifo) {
     if (respFd !== null) { try { fs.closeSync(respFd); } catch {} respFd = null; }
   });
 }
-loadTs(wfPath, { T3, Effect, Schema, Option });
+// Async verification runs the real CLI in a fresh child, like the other
+// workflow checks. Leave the native first scenario and isolated runs alone.
+const { launch } = require(path.join(path.dirname(tsLoaderPath), 'fixture_launch.js'));
+const commands = { ...cp, execFile(bin, args, opts, cb) {
+  if (sc.vouchReqFifo && bin === sc.vouchBin) {
+    const child = launch(bin, args, opts, cb);
+    if (child) return child;
+  }
+  return cp.execFile(bin, args, opts, cb);
+} };
+loadTs(wfPath, { T3, Effect, Schema, Option, require: id => id === 'node:child_process' ? commands : require(id) });
 const wf = registered.find((w) => w.name === 'vouch');
 
 // `projectChecks`: run the payload's `project` encode (the launch-time check) for each value with sc.projectEnv, and print what it said and what it logged. No run is made.
