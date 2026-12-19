@@ -2,17 +2,15 @@
 """shartifact-publish: the one way an agent script publishes a readable artifact on shartifacts, with Lock 3 built in (personal profile only).
 
 usage: shartifact-publish --title TITLE [--kind KIND] --sign-off FILE     a sign-off document: FILE must pass `vouch verify` at level sign-off
-       shartifact-publish --title TITLE [--kind KIND] --draft FILE        a draft: the title gets `[DRAFT]` and nothing is checked
-       shartifact-publish --title TITLE [--kind KIND] FILE                anything else (a title of sign-off class is refused: it needs --sign-off or --draft)
-       shartifact-publish --check ID                                      prints `draft`, `vouched` or `unvouched: <why>` for a published artifact
+       shartifact-publish --title TITLE [--kind KIND] --draft FILE        publish with [UNVOUCHED] visible in the title
+       shartifact-publish --check ID                                      show draft, vouched or unvouched
 
-FILE may be `-` (standard input) for --draft and the plain form. Publishing prints the artifact id on the first line and its URL (BASE/view/<id>) on the second.
-`--sign-off FILE` runs the shared rule in hooks/shartifact_vouch.py (the same module the PreToolUse hook and the Stop rule use): the first line published is
-`<!-- vouched-file: /abs/path -->`, then the file's own bytes, and nothing is published unless `vouch verify --json` reports `sign_off` true for the file.
+Only --draft accepts standard input (-). The first output line is the id, the second is the URL.
+The gate verifies the SHA-256 of the exact body sent after the vouched-file marker.
 The default kind is `markdown` (`html` for a .html file). A `file` artifact is refused for a sign-off document (a /media/ URL carries no marker).
 Exit 0 published (or draft/vouched for --check), 1 unvouched (--check), 2 refused or bad arguments (nothing published), 3 the publish or the check could not be completed.
 Log: every run is one JSON line in ${XDG_STATE_HOME:-~/.local/state}/agent-harness/shartifact-publish.jsonl (SHARTIFACT_PUBLISH_LOG moves it): ts, script, command (publish|check|usage),
-mode (sign-off|draft|plain), outcome (published, refused, failed, draft, vouched, unvouched), exit, id (when there is one), kind, sign_off_class, reason (refusals and failures), duration_ms.
+mode (sign-off|draft|plain), outcome (published, refused, failed, draft, vouched, unvouched), exit, id (when there is one), kind, reason (refusals and failures), duration_ms.
 Never the title or the content. `jq -s 'map(select(.outcome=="refused" or .outcome=="failed"))' shartifact-publish.jsonl` lists what did not publish.
 Environment (the tests use these): SHARTIFACT_API_URL, SHARTIFACT_VOUCH_BIN, SHARTIFACT_PUBLISH_TIMEOUT (seconds, default 30), SHARTIFACT_PUBLISH_LOG.
 """
@@ -28,11 +26,11 @@ from pathlib import Path
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 for candidate in (os.environ.get("SHARTIFACT_LIB"), os.path.join(HERE, "..", "share", "agent-harness", "hooks"), os.path.join(os.path.expanduser("~"), ".local/share/agent-harness/hooks")):
-    if candidate and os.path.isfile(os.path.join(candidate, "shartifact_vouch.py")):
+    if candidate and os.path.isfile(os.path.join(candidate, "shartifact_vouch_gate.py")):
         sys.path.insert(0, candidate)
         break
 
-import shartifact_vouch as sv  # noqa: E402
+import shartifact_vouch_gate as sv  # noqa: E402
 
 
 class Refused(Exception):
@@ -74,21 +72,23 @@ def post(title, kind, content):
 
 
 def publish(args):
-    if args.sign_off and args.draft:
-        raise Refused("--sign-off and --draft cannot be used together")
+    if args.sign_off and (args.draft or args.file):
+        raise Refused("--sign-off takes one file and cannot be combined with --draft")
     if args.sign_off:
         if args.kind == "file":
             raise Refused("a sign-off document cannot be a `file` artifact: publish a markdown or html version")
         path = sv.expand(args.sign_off)
-        ok, reason = sv.check_file(path)
-        if not ok:
-            raise Refused("not published: %s" % reason)
         data = read_input(path)
         try:
             content = sv.with_marker(path, data)
         except UnicodeDecodeError:
             raise Refused("%s is not UTF-8 text" % path)
+        ok, reason = sv.check_content(content)
+        if not ok:
+            raise Refused("not published: %s. Run the vouch workflow first." % reason)
         return post(args.title, kind_for(path, args.kind), content)
+    if not args.draft:
+        raise Refused("use --sign-off FILE for final delivery or --draft FILE for an [UNVOUCHED] draft")
     if not args.file:
         raise Refused("name the FILE to publish (or `-` for standard input)")
     data = read_input(args.file)
@@ -96,12 +96,7 @@ def publish(args):
         content = data.decode("utf-8")
     except UnicodeDecodeError:
         raise Refused("%s is not UTF-8 text" % args.file)
-    if args.draft:
-        title = sv.draft_title(args.title)
-    elif sv.requires_vouch(args.title):
-        raise Refused("the title %r is a sign-off document (closeout, sign-off, audit, report, plan, intent, design doc or vouched): publish it with --sign-off FILE, or with --draft" % args.title)
-    else:
-        title = args.title
+    title = args.title if args.title.startswith(sv.STAMP) else sv.STAMP + args.title
     return post(title, kind_for(args.file, args.kind), content)
 
 
@@ -125,7 +120,7 @@ def main(argv=None):
     parser.add_argument("--draft", action="store_true")
     parser.add_argument("--check", metavar="ID")
     parser.add_argument("file", nargs="?")
-    entry = {"command": "usage", "mode": "plain", "outcome": "refused", "exit": 2, "id": None, "kind": None, "sign_off_class": None, "reason": None}
+    entry = {"command": "usage", "mode": "plain", "outcome": "refused", "exit": 2, "id": None, "kind": None, "reason": None}
 
     def finish(code, **fields):
         entry.update(fields, exit=code, duration_ms=round((time.monotonic() - started) * 1000))
@@ -137,7 +132,7 @@ def main(argv=None):
     except SystemExit as exc:
         return finish(2 if exc.code else 0, outcome="refused" if exc.code else "help", reason="bad arguments" if exc.code else None)
     entry.update(command="check" if args.check else "publish", mode="sign-off" if args.sign_off else "draft" if args.draft else "plain", kind=args.kind,
-                 sign_off_class=sv.is_sign_off_class(args.title) if args.title else None, id=args.check)
+                 id=args.check)
     try:
         if args.check:
             state, reason = sv.artifact_state(args.check)

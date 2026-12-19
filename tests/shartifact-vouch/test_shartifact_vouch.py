@@ -1,4 +1,4 @@
-"""Lock 3 on shartifacts: hooks/shartifact_vouch.py (the shared rule), hooks/shartifact_vouch_gate.py (PreToolUse) and bin/shartifact-publish (the publisher).
+"""Lock 3 on shartifacts: hooks/shartifact_vouch_gate.py (PreToolUse) and bin/shartifact-publish (the publisher).
 
 Every test starts the real hook or publisher as a child process against a fake shartifacts server (real HTTP, 127.0.0.1) and a fake `vouch` command (see support.py).
 The Plane Pages ban (`plane-page-deny`), the raw-curl refusal and the kill-switch file guard live in the same hook and are tested here too.
@@ -120,13 +120,16 @@ class CreateGate(Base):
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("sign_off", r.stderr)  # Test-edit: the refusal now names sign_off from vouch verify --json, not the pass text
 
-    def test_a_draft_title_passes_untouched(self):
+    def test_old_draft_spellings_cannot_bypass_or_appear_in_steering(self):
         for title in ("[DRAFT] Phase 4 Closeout", "Phase 4 Closeout [draft]", "Draft: plan", "draft : audit"):
-            self.assertEqual(self.gate(CREATE, {"title": title, "kind": "markdown", "content": "no marker"}).returncode, 0, title)
+            r = self.gate(CREATE, {"title": title, "kind": "markdown", "content": "no marker"})
+            self.assertEqual(r.returncode, 2, title)
+            self.assertNotIn("[DRAFT]", r.stderr)
+            self.assertIn("[UNVOUCHED]", r.stderr)
 
-    def test_a_title_that_is_no_sign_off_document_passes(self):
+    def test_plain_titles_also_require_vouch(self):
         for title in ("Workstream Catch-Up: coordinator", "Dashboard", "Notes on caching"):
-            self.assertEqual(self.gate(CREATE, {"title": title, "kind": "html", "content": "<p>x</p>"}).returncode, 0, title)
+            self.assertEqual(self.gate(CREATE, {"title": title, "kind": "html", "content": "<p>x</p>"}).returncode, 2, title)
 
     def test_kind_file_with_a_closeout_title_is_denied(self):
         r = self.gate(CREATE, {"title": "Phase 4 Closeout", "kind": "file", "content": "https://x/media/abc"})
@@ -156,7 +159,7 @@ class CreateGate(Base):
 
     def test_every_decision_is_logged_without_content(self):
         self.gate(CREATE, {"title": "Closeout", "kind": "markdown", "content": PLAN_TEXT + "SECRET-BODY"})
-        self.gate(CREATE, {"title": "[DRAFT] Closeout", "kind": "markdown", "content": "x"})
+        self.gate(CREATE, {"title": "[UNVOUCHED] Closeout", "kind": "markdown", "content": "x"})
         rows = self.guard_rows()
         self.assertEqual([(r["action"], r["rule"], r["matched"]) for r in rows], [("deny", "shartifact-vouch", "create_artifact"), ("allow", "shartifact-vouch", "create_artifact")])
         self.assertTrue(all({"ts", "tool", "cwd", "matched", "reason"} <= set(r) for r in rows))
@@ -167,8 +170,15 @@ class UpdateGate(Base):
     def stored(self, title, content, kind="markdown"):
         return self.server.add(title, content, kind)
 
+    def test_empty_files_cannot_hide_stored_attachments_on_promotion(self):
+        art = self.stored("[UNVOUCHED] Notes", self.marked())
+        self.server.artifacts[art]["revisions"][-1]["files"] = {"notes.md": "unchecked"}
+        result = self.gate(UPDATE, {"id": art, "title": "Notes", "base_version": 1, "files": {}})
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("attached files", result.stderr)
+
     def test_a_title_only_promotion_from_draft_to_closeout_is_checked_against_the_stored_content(self):
-        art = self.stored("[DRAFT] Phase 4", "unvouched stored text")
+        art = self.stored("[UNVOUCHED] Phase 4", "unvouched stored text")
         r = self.gate(UPDATE, {"id": art, "title": "Phase 4 Closeout", "base_version": 1})
         self.assertEqual(r.returncode, 2, r.stderr)
         ok = self.stored("[DRAFT] Phase 4b", self.marked())
@@ -185,11 +195,11 @@ class UpdateGate(Base):
         self.assertEqual(r.returncode, 2)
         self.assertIn("edits", r.stderr)
 
-    def test_edits_on_a_draft_or_a_non_sign_off_artifact_pass(self):
-        draft = self.stored("[DRAFT] Closeout", "x")
+    def test_edits_require_a_visible_stamp(self):
+        draft = self.stored("[UNVOUCHED] Closeout", "x")
         plain = self.stored("Notes", "x")
-        for art in (draft, plain):
-            self.assertEqual(self.gate(UPDATE, {"id": art, "edits": [{"old_str": "x", "new_str": "y"}], "base_version": 1}).returncode, 0)
+        for art, code in ((draft, 0), (plain, 2)):
+            self.assertEqual(self.gate(UPDATE, {"id": art, "edits": [{"old_str": "x", "new_str": "y"}], "base_version": 1}).returncode, code)
 
     def test_a_tags_or_description_only_change_on_a_vouched_artifact_is_not_denied(self):
         art = self.stored("Phase 4 Closeout", self.marked())
@@ -330,6 +340,26 @@ class Publisher(Base):
         again = self.gate(CREATE, {"title": "Phase 4 Closeout", "kind": "markdown", "content": self.server.posts[0]["content"]})
         self.assertEqual(again.returncode, 0, "what the publisher sends is what the hook accepts")
 
+    def test_real_vouch_to_publisher_to_gate_and_stale_evidence(self):
+        binary = Path(__file__).resolve().parents[2] / "dot_local/bin/executable_vouch"
+        self.vouch = str(binary)
+        source = self.dir / "input.txt"
+        source.write_text("approved")
+        self.doc.write_text('input.txt:1 "approved"')
+        receipt = json.loads(subprocess.check_output(
+            [binary, "check", self.doc, "--json", "--by", "author"], env=self.env()))
+        answers = {role: dict(reader=role, file_sha256=receipt["sha256"], verdict="pass",
+                              cleared=["1"], sources=[str(source)], findings=[]) for role in ("precision", "recall")}
+        subprocess.run([binary, "judge", self.doc, "--submission", receipt["submission"]],
+                       text=True, input=json.dumps(answers), env=self.env(), check=True)
+        published = self.run_publish("--title", "Notes", "--sign-off", str(self.doc))
+        self.assertEqual(published.returncode, 0, published.stderr)
+        self.assertEqual(self.gate(CREATE, self.server.posts[0]).returncode, 0)
+        source.write_text("retracted")
+        self.assertEqual(self.gate(CREATE, self.server.posts[0]).returncode, 2)
+        self.assertEqual(self.run_publish("--title", "Notes", "--sign-off", str(self.doc)).returncode, 2)
+        self.assertEqual(len(self.server.posts), 1)
+
     def test_an_unvouched_file_publishes_nothing(self):
         other = self.dir / "unvouched.md"
         other.write_text("# not vouched\n")
@@ -350,14 +380,15 @@ class Publisher(Base):
         self.assertEqual(r.returncode, 2)
         self.assertEqual(self.server.posts, [])
         ok = self.run_publish("--title", "Notes on caching", str(self.doc))
-        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(ok.returncode, 2, ok.stderr)
+        self.assertEqual(self.server.posts, [])
 
     def test_draft_adds_the_tag_once(self):
         r = self.run_publish("--title", "Intent review: x", "--draft", str(self.doc))
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.server.posts[0]["title"], "[DRAFT] Intent review: x")
-        self.run_publish("--title", "[DRAFT] Plan", "--draft", str(self.doc))
-        self.assertEqual(self.server.posts[1]["title"], "[DRAFT] Plan")
+        self.assertEqual(self.server.posts[0]["title"], "[UNVOUCHED] Intent review: x")
+        self.run_publish("--title", "[UNVOUCHED] Plan", "--draft", str(self.doc))
+        self.assertEqual(self.server.posts[1]["title"], "[UNVOUCHED] Plan")
 
     def test_bad_combinations_are_refused(self):
         self.assertEqual(self.run_publish("--title", "T", "--draft", "--sign-off", str(self.doc)).returncode, 2)
@@ -369,9 +400,9 @@ class Publisher(Base):
     def test_html_files_get_the_html_kind_and_stdin_works_for_a_draft(self):
         page = self.dir / "p.html"
         page.write_text("<p>x</p>")
-        self.run_publish("--title", "Dashboard", str(page))
+        self.run_publish("--title", "Dashboard", "--draft", str(page))
         self.assertEqual(self.server.posts[0]["kind"], "html")
-        done = subprocess.run([sys.executable, "-I", str(PUBLISH), "--title", "Notes", "-"], input="from stdin", capture_output=True, text=True, timeout=60, env=self.env())
+        done = subprocess.run([sys.executable, "-I", str(PUBLISH), "--title", "Notes", "--draft", "-"], input="from stdin", capture_output=True, text=True, timeout=60, env=self.env())
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.server.posts[1]["content"], "from stdin")
 
@@ -397,7 +428,7 @@ class Publisher(Base):
         self.assertEqual([(r["command"], r["mode"], r["outcome"], r["exit"]) for r in rows],
                          [("publish", "sign-off", "published", 0), ("publish", "plain", "refused", 2), ("publish", "draft", "failed", 3), ("check", "plain", "vouched", 0), ("usage", "plain", "refused", 2)])
         self.assertEqual(rows[0]["id"], art_id)
-        self.assertTrue(rows[1]["sign_off_class"])
+        self.assertNotIn("sign_off_class", rows[1])
         self.assertIn("sign-off", rows[1]["reason"])
         self.assertTrue(all(r["script"] == "shartifact-publish" and "duration_ms" in r for r in rows))
         text = self.publish_log.read_text()
@@ -405,7 +436,7 @@ class Publisher(Base):
         self.assertNotIn(PLAN_TEXT.strip()[:20], text)
 
     def test_check_says_draft_vouched_or_unvouched(self):
-        draft = self.server.add("[DRAFT] Plan", "x")
+        draft = self.server.add("[UNVOUCHED] Plan", "x")
         vouched = self.server.add("Phase 4 Closeout", self.marked())
         bad = self.server.add("Phase 4 Closeout", "no marker")
         out = lambda art: self.run_publish("--check", art)
@@ -416,81 +447,6 @@ class Publisher(Base):
         self.assertTrue(r.stdout.startswith("unvouched:"))
         self.assertEqual(out("nope").returncode, 3)
         self.assertEqual(self.run_publish("--check", "bad id!").returncode, 3)
-
-
-class StateCommand(Base):
-    """`shartifact_vouch.py state`: the public command the `unvouched-artifact` Stop rule runs instead of importing this module (design principles §7). One word on stdout, exit 0."""
-
-    def state(self, *args, **env):
-        done = subprocess.run([sys.executable, "-I", str(HOOKS / "shartifact_vouch.py"), "state", *args], capture_output=True, text=True, timeout=60, env=self.env(**env))
-        self.assertEqual(done.returncode, 0, done.stderr)
-        return done.stdout.strip()
-
-    def test_a_file_is_passed_unvouched_or_missing(self):
-        other = self.dir / "other.md"
-        other.write_text("never vouched\n")
-        self.assertEqual(self.state("--path", str(self.doc)), "passed")
-        self.assertEqual(self.state("--path", str(other)), "unvouched")
-        self.assertEqual(self.state("--path", str(self.dir / "nope.md")), "unvouched", "a hand-off that names a file that does not exist is not a vouched one")
-
-    def test_an_artifact_is_passed_draft_or_unvouched(self):
-        draft = self.server.add("[DRAFT] Plan", "x")
-        vouched = self.server.add("Phase 4 Closeout", self.marked())
-        no_marker = self.server.add("Phase 4 Closeout", "no marker")
-        file_kind = self.server.add("Phase 4 Closeout", self.marked(), kind="file")
-        self.assertEqual([self.state("--artifact", a) for a in (draft, vouched, no_marker, file_kind)], ["draft", "passed", "unvouched", "unvouched"])
-
-    def test_a_missing_vouch_binary_or_a_failed_fetch_is_unreadable_not_unvouched(self):
-        vouched = self.server.add("Phase 4 Closeout", self.marked())
-        gone = {"SHARTIFACT_VOUCH_BIN": str(self.dir / "no-such-vouch")}
-        self.assertEqual(self.state("--path", str(self.doc), **gone), "unreadable")
-        self.assertEqual(self.state("--artifact", vouched, **gone), "unreadable", "artifact_state would call this unvouched; the Stop rule needs it to fail open")
-        self.assertEqual(self.state("--artifact", "nope"), "unreadable")
-        self.assertEqual(self.state("--artifact", "bad id!"), "unreadable")
-
-    def test_the_fetch_and_the_check_share_one_budget(self):
-        vouched = self.server.add("Phase 4 Closeout", self.marked())
-        self.assertEqual(self.state("--artifact", vouched, "--budget", "5"), "passed")
-        self.assertEqual(self.state("--artifact", vouched, "--budget", "0.05"), "unreadable", "the fetch used the whole budget, so the check never ran")
-
-    def test_a_slow_vouch_is_killed_by_the_budget(self):
-        slow = self.dir / "slowvouch"
-        slow.write_text("#!/bin/sh\nsleep 30\n")
-        slow.chmod(0o755)
-        self.assertEqual(self.state("--path", str(self.doc), "--budget", "1", SHARTIFACT_VOUCH_BIN=str(slow)), "unreadable")
-
-    def test_the_command_needs_exactly_one_target(self):
-        for args in ((), ("--path", "a", "--artifact", "b")):
-            done = subprocess.run([sys.executable, "-I", str(HOOKS / "shartifact_vouch.py"), "state", *args], capture_output=True, text=True, timeout=60, env=self.env())
-            self.assertEqual(done.returncode, 2, args)
-
-
-class Rule(unittest.TestCase):
-    """The pure parts of hooks/shartifact_vouch.py."""
-
-    @classmethod
-    def setUpClass(cls):
-        sys.path.insert(0, str(HOOKS))
-        import shartifact_vouch
-        cls.sv = shartifact_vouch
-
-    def test_classification(self):
-        sv = self.sv
-        self.assertTrue(sv.requires_vouch("Weekly REPORT"))
-        self.assertTrue(sv.requires_vouch("Phase 4 closeout"))
-        self.assertFalse(sv.requires_vouch("[DRAFT] closeout"))
-        self.assertTrue(sv.requires_vouch("Reports")), self.assertFalse(sv.requires_vouch("planet"))
-        self.assertTrue(sv.requires_vouch("Phase 4 Audits")), self.assertTrue(sv.requires_vouch("Design Document"))
-        self.assertFalse(sv.requires_vouch("Dashboard"))
-
-    def test_marker_split_keeps_the_body_byte_for_byte(self):
-        self.assertEqual(self.sv.split_marker("<!-- vouched-file: /a/b.md -->\nline1\n\nline3\n"), ("/a/b.md", "line1\n\nline3\n"))
-        self.assertIsNone(self.sv.split_marker("no marker\nx"))
-        self.assertIsNone(self.sv.split_marker("<!-- vouched-file: /a/b.md -->"))
-
-    def test_view_links_in_all_three_spellings_are_found(self):
-        for url, found in (("https://s/view/abc_1", "abc_1"), ("https://s/a/xyz9", "xyz9"), ("https://s/preview/Q-1", "Q-1")):
-            self.assertEqual(self.sv.LINK.search(url).group(1), found)
 
 
 if __name__ == "__main__":

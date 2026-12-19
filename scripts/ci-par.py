@@ -19,7 +19,7 @@ usage: ci-par.py [--per-test DIR]... [--split N DIR]... [--shards N DIR [--hold 
 --hold ID        with --shards: leave this test id out of the shards (a timing-bound test that fails under load). The caller runs
                  it, and an id that DIR does not hold is an error, so a stale name cannot drop a test unseen.
 --hold-file FILE one test id a line, each held as --hold ID holds it (blank lines are skipped).
---change-path DIR  run the workflow suite alone with public fixtures and exclude the live notice.
+--change-path DIR  run every test in the workflow suite alone.
 --change-shard 1/2|2/2 tests/t3-workflows  one half of the workflow suite for a two-pod change check; one half alone never passes the suite.
 SUITE[:PATTERN]  `python3 -m unittest discover -s SUITE [-p PATTERN] -v`, one per CPU at a time, run from the current directory (the repo
                  root in CI). Each suite gets its own process, forked from one that has started Python and imported unittest
@@ -129,31 +129,9 @@ MEASURED_SECONDS = {
 # sum of each class's case durations). These weights set the order of the class jobs and how their classes are packed into groups (change_path_jobs). A class it does not list counts as the mean of those it lists.
 MEASURED_CLASS_SECONDS = {
     "test_t3_workflows.T3WorkflowsTests": 130.524,
-    "test_vouch_workflow.VouchSecondRead": 73.773,
-    "test_vouch_workflow.VouchFast": 52.285,
-    "test_vouch_workflow.VouchScopedRepair": 39.948,
-    "test_vouch_workflow.VouchConverges": 28.863,
     "test_vouch_workflow.VouchWorkflow": 14.515,
     "test_t3_workflows.SuiteReceiptTests": 9.679,
-    "test_vouch_workflow.VouchHarnessMatrixTest": 2.096,
-    "test_vouch_workflow.VouchProjectCheck": 0.624,
-    "test_vouch_workflow.VouchRecordedRepair": 0.002,  # skipped in step-a (no recorded inputs there); the public fixtures now run it
 }
-
-
-# The change path (scripts/ci-suite tests/t3-workflows, decision #5996): the one live opt-in notice is left out, and the six recorded-input Vouch
-# tests run on the labelled public fixtures under FIXTURE_ROOT. Nothing else is selected differently.
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FIXTURE_ROOT = os.path.join(REPO, "tests", "t3-workflows", "fixtures", "vouch-public")
-EXCLUDED_LIVE = "test_vouch_workflow.VouchConverges.test_live_a_non_converging_stop_sends_a_real_notice_to_the_coordinator_thread"
-PUBLIC_FIXTURE_IDS = (
-    "test_vouch_workflow.VouchConverges.test_the_recorded_ci_speed_and_pr_triage_reports_through_the_workflow",
-    "test_vouch_workflow.VouchRecordedRepair.test_a_the_recorded_pr_triage_precision_and_facts_reports_apply_three_send_facts_two_and_skip_the_conflict_loser",
-    "test_vouch_workflow.VouchRecordedRepair.test_a_the_recorded_pr_triage_precision_report_is_applied_by_code_on_line_59_and_no_repairer_starts",
-    "test_vouch_workflow.VouchRecordedRepair.test_b_the_recorded_pr_triage_recall_report_reaches_the_repairer_with_its_words_and_code_applies_nothing",
-    "test_vouch_workflow.VouchRecordedRepair.test_c_the_recorded_requirements_round_puts_back_an_edit_on_an_uncited_line",
-    "test_vouch_workflow.VouchRecordedRepair.test_the_recorded_requirements_round_applies_nine_by_code_sends_seven_and_lists_five_recall_items_with_no_anchor",
-)
 
 
 CLASS_SPLIT = ("test_vouch_workflow.py", "test_t3_workflows.py")   # each of these files runs as one job per group of its classes (change_path_jobs): one job per group, packed first-fit so no group's table weight exceeds the heaviest class weight; classes keep their listing order; each group's process pays its cold setup once
@@ -202,28 +180,9 @@ def change_path_jobs(d, files):
     return {name: ids for _, name, ids in sorted(weighed, key=lambda w: (-w[0], w[1]))}
 
 
-def _public_fixture_env():
-    """The public-fixture environment: clear the VOUCH_* environment, then point the Vouch tests at the labelled public fixtures under FIXTURE_ROOT.
-    Children inherit it, so it must be set before discovery and before any job runs."""
-    for k in [k for k in os.environ if k.startswith("VOUCH_")]:
-        del os.environ[k]
-    os.environ["VOUCH_FIXTURE_PUBLIC"] = "1"
-    os.environ["VOUCH_RECORDED_ROOT"] = FIXTURE_ROOT
-
-
 def change_path_listing(d):
-    """Before anything runs: clear the VOUCH_* environment, set the public-fixture environment, list every id in d, and leave out the one live
-    opt-in notice (it must be found exactly once). Returns ({FILE: ids}, {SUITE:FILE: idfile}) with one id file for each test*.py in d, empty or not."""
-    _public_fixture_env()
+    """List all workflow tests and write one id file per job."""
     files = module_ids(d)
-    if sum(ids.count(EXCLUDED_LIVE) for ids in files.values()) != 1:
-        raise RuntimeError(f"the excluded live notice must be found exactly once in {d}")
-    for ids in files.values():
-        if EXCLUDED_LIVE in ids:
-            ids.remove(EXCLUDED_LIVE)
-    missing = [t for t in PUBLIC_FIXTURE_IDS if not any(t in ids for ids in files.values())]
-    if missing:
-        raise RuntimeError(f"the public fixture ids are not in the listing: {missing}")
     idir = os.path.join(os.environ.get("TMPDIR") or "/tmp", f"ci-par-ids-{os.getpid()}")
     os.makedirs(idir, exist_ok=True)
     idfiles = {}
@@ -338,13 +297,6 @@ SHARD_JOB_SECONDS = {
     "test_t3_workflows_gate_and_watchdog.py#T3WorkflowsTests/4": 2.478,
     "test_t3_workflows_gate_and_watchdog.py#crash": 35.175,
     "test_t3_workflows_stewards.py": 3.782,
-    "test_vouch_workflow.py#VouchConverges": 6.511,
-    "test_vouch_workflow.py#VouchFast": 13.550,
-    "test_vouch_workflow.py#VouchHarnessMatrixTest": 1.271,
-    "test_vouch_workflow.py#VouchProjectCheck": 0.507,
-    "test_vouch_workflow.py#VouchRecordedRepair": 1.986,
-    "test_vouch_workflow.py#VouchScopedRepair": 8.942,
-    "test_vouch_workflow.py#VouchSecondRead": 11.260,
     "test_vouch_workflow.py#VouchWorkflow": 3.872,
     "test_watchdog_open_items.py": 0.247,
 }
@@ -361,7 +313,6 @@ POOL_LEG_3_SUITES = (
 )
 POOL_LEG_3_TOOL_SUITES = ("tests/agent-desktop", "tests/shx")
 POOL_LEG_3_EARLY_LAUNCH = ("tests/ci-par", "tests/running-a-design-trial")
-EXPECTED_SKIPS = frozenset((EXCLUDED_LIVE, *PUBLIC_FIXTURE_IDS))
 # The names only the ci-par calls in scripts/ci-linux.sh and the budget job read. main() pops them all before any child starts.
 SHARD_ENV = (
     "CI_WORKFLOW_SHARD", "CI_WORKFLOW_SHARD_FILE", "CI_POOL_SHARD", "CI_LEG_START_FILE", "CI_MARKER_FILE",
@@ -828,10 +779,10 @@ def _reconcile(env, report, evs, reached, rows, artifact_problems):
     skips = {tid for tid, o in outcomes if o == "skip"}
     oks = sum(1 for _, o in outcomes if o == "ok")
     report.insert(0, f"discovered {len(discovered)}, ok {oks}, skipped {len(skips)}: {', '.join(sorted(skips))}")   # counts stay in the report on a failure
-    if skips != set(EXPECTED_SKIPS):
-        raise ShardFail(f"skipped tests are {sorted(skips)}, expected the seven known skips")
-    if oks != len(discovered) - len(EXPECTED_SKIPS):
-        raise ShardFail(f"{oks} passed, expected {len(discovered) - len(EXPECTED_SKIPS)}")
+    if skips:
+        raise ShardFail(f"skipped tests are {sorted(skips)}, expected no skips")
+    if oks != len(discovered):
+        raise ShardFail(f"{oks} passed, expected {len(discovered)}")
     # Each shard's clock is its marker artifact's created_at, bracketed by the marker's two monotonic readings (_marker_clock). A missing or bad
     # listing fails here, by name, before any shard's clock is read.
     bounds, first, last, cpu = {}, {}, {}, {}
@@ -1302,35 +1253,25 @@ def _change_record_problem(r, ids):
 
 
 def run_change_shard(n):
-    """One half of tests/t3-workflows for the two-pod change check (AGENT-323, decision #6158): leg n of 2, with the public fixtures and without the live
-    notice. Its jobs are shard_jobs and shard_assign's leg n, run through the same packed pool as the GitHub shards, and every job's events are checked.
+    """One half of tests/t3-workflows for the two-pod change check (AGENT-323, decision #6158): leg n of 2, including all vouch tests. Its jobs are shard_jobs and shard_assign's leg n, run through the same packed pool as the GitHub shards, and every job's events are checked.
     On success it prints one CI-SHARD line, `Ran N tests in S s` and `OK (skipped=0)`, and nothing else at column one. One half alone never passes the suite."""
     start = time.monotonic()
     shard = f"{n}/2"
     detail = ""   # child output, shown indented under a failure
     try:
-        _public_fixture_env()
         files = module_ids(SHARD_DIR)
         discovered = sorted(t for ids in files.values() for t in ids)
         if len(set(discovered)) != len(discovered):
             raise ShardFail("a test id is listed more than once")
-        for tid in (CRASH_ID, EXCLUDED_LIVE):
-            if discovered.count(tid) != 1:
-                raise ShardFail(f"{tid} is not listed exactly once")
-        absent = [t for t in PUBLIC_FIXTURE_IDS if t not in discovered]
-        if absent:
-            raise ShardFail(f"public fixture ids are not listed: {absent}")
+        if discovered.count(CRASH_ID) != 1:
+            raise ShardFail(f"{CRASH_ID} is not listed exactly once")
         jobs = shard_jobs(files)
-        _, order = shard_assign(jobs)   # assigned on the full listing, before the live notice is taken out
+        _, order = shard_assign(jobs)
         if jobs[SHARD_CRASH_JOB][1] != [CRASH_ID] or order[2][0] != SHARD_CRASH_JOB:
             raise ShardFail("the crash case is not a job of its own, first on shard 2")
         names = order[n].copy()
         assigned = sorted(t for name in names for t in jobs[name][1])
-        ids_by_name = {}   # this leg's jobs without the live notice; a job the notice empties is not launched
-        for name in names:
-            kept = [t for t in jobs[name][1] if t != EXCLUDED_LIVE]
-            if kept:
-                ids_by_name[name] = kept
+        ids_by_name = {name: jobs[name][1] for name in names}
         run_names = [name for name in names if name in ids_by_name]
         if not run_names:
             raise ShardFail("this leg has no tests to run")
@@ -1355,10 +1296,8 @@ def run_change_shard(n):
                 raise ShardFail(f"job {r['suite']}: {problem}")
         executed = sorted([e[0], e[1]] for r in records for e in r["events"])
         ran_ids = [e[0] for e in executed]
-        if ran_ids != sorted(t for t in assigned if t != EXCLUDED_LIVE):
-            raise ShardFail("the tests run are not this leg's assigned tests less the live notice, each once")
-        excluded = [EXCLUDED_LIVE] if EXCLUDED_LIVE in assigned else []
-        public = [t for t in ran_ids if t in PUBLIC_FIXTURE_IDS]
+        if ran_ids != assigned:
+            raise ShardFail("the tests run are not this leg's assigned tests, each once")
         wall = time.monotonic() - start
     except Exception as e:   # every failure is reported the same way; _run_packed has already removed its id files
         reason = str(e) if isinstance(e, ShardFail) else type(e).__name__
@@ -1368,7 +1307,7 @@ def run_change_shard(n):
             print("\n".join("  " + line for line in detail.splitlines()))
         print(f"FAILED (change shard {shard}: {reason})")
         return 1
-    line = {"shard": shard, "discovered": discovered, "assigned": assigned, "executed": executed, "excluded": excluded, "public": public}
+    line = {"shard": shard, "discovered": discovered, "assigned": assigned, "executed": executed, "excluded": [], "public": []}
     print("CI-SHARD " + json.dumps(line, separators=(",", ":")))
     print(f"Ran {len(executed)} tests in {wall:.3f}s")
     print("OK (skipped=0)")
@@ -1500,9 +1439,6 @@ def _run_pool(args, change, shard_env, shard, assigned_ordinary, shard_problem, 
         except RuntimeError as e:
             print(f"FAILED (change path selection: {e})")
             return 1
-        print(f"Excluded {EXCLUDED_LIVE}", flush=True)
-        for tid in PUBLIC_FIXTURE_IDS:
-            print(f"public-fixture {tid}", flush=True)
     change_d = args.suites[0] if change else None
     failures = []   # (name, secs, output) for work that never started
     if shard_problem:   # leg 1: shard 1 did not pass, so the workflow suite is a failure here too

@@ -25,10 +25,11 @@ path = args[2]
 
 
 def answer(state, level, sign_off, code):
-    print(json.dumps({"file": path, "state": state, "level": level, "failed": [], "lacking": [], "sign_off": sign_off}))
+    print(json.dumps({"file": path, "sha256": digest, "state": state, "level": level, "failed": [], "lacking": [], "sign_off": sign_off}))
     sys.exit(code)
 
 
+digest = None
 try:
     digest = hashlib.sha256(open(path, "rb").read()).hexdigest()
 except OSError:

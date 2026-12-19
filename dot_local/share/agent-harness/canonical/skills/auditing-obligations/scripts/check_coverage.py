@@ -6,17 +6,18 @@ Usage: check_coverage.py OBLIGATIONS.tsv VERDICTS.tsv --report REPORT.md [--shar
   --report       the final report (Markdown). It must hold, as lines of their own, one `Counts:` line equal to the one this script prints, and `Live state read at: <ISO time>`;
                  and every obligation id on a line that also carries that id's verdict word, so no obligation can be left out of the report unseen
   --shards       also run the slice check of shard_obligations.py --verify on SHARD_DIR
-  --vouch-verify run `vouch verify FILE` for each file (the report and the page to publish); one that does not pass is a problem. Without this flag the run is a check, not an audit hand-over.
+  --vouch-verify require sign_off from `vouch verify --json FILE` for each file (the report and the page to publish); one that does not pass is a problem. Without this flag the run is a check, not an audit hand-over.
 Checks: every register id has exactly one verdict row and no verdict row is for an unknown id (a silent drop is an id with none); DONE, PARTIAL and DROPPED rows name the live read
 (`probe`) and when it was made (`probed_at`), and the probe is not the closeout or the transcript; every row has evidence; the report agrees with VERDICTS.tsv.
 Every run leaves one JSON line in ${XDG_STATE_HOME:-~/.local/state}/auditing-obligations/log.jsonl (action `check-coverage`): total, a count per verdict, silent_drops,
 unverified_share, problems, and, when the run passed with --vouch-verify, `audited: true` with helpers, rounds and wall_minutes. That line is the audit's measure. Change course when
 the unverified share is over 0.2 in two audits in a row (the workers are not probing) or when more than two rounds of checks are needed to pass `vouch verify`.
-`vouch` is found on the search path, then at the installed agent kit's dist/vouch/cli.js; with neither, --vouch-verify exits 2.
+`vouch` must be on the search path. Without it, --vouch-verify exits 2.
 Exit codes: 0 consistent (and verified, with --vouch-verify); 1 a problem was found (one line each); 2 bad input, an unreadable file or no `vouch`.
 """
 import argparse
 import datetime
+import json
 import os
 import re
 import shutil
@@ -28,18 +29,6 @@ sys.dont_write_bytecode = True
 from logged import logged  # noqa: E402
 import obligations  # noqa: E402
 import shard_obligations  # noqa: E402
-
-KIT_VOUCH = os.path.join("~", ".local", "share", "agent-kit", "node_modules", "@cartwmic", "agent-kit", "dist", "vouch", "cli.js")
-
-
-def vouch_command():
-    found = shutil.which("vouch")
-    if found:
-        return [found]
-    kit = os.path.expanduser(KIT_VOUCH)
-    node = shutil.which("node")
-    return [node, kit] if node and os.path.isfile(kit) else None
-
 
 def has_token(line, token):
     return re.search(r"(?<![\w-])" + re.escape(token) + r"(?![\w-])", line) is not None
@@ -110,14 +99,18 @@ def cli(argv, stats):
         problems += shard_obligations.verify(rows, a.shards)
     vouched = False
     if a.vouch_verify:
-        vouch = vouch_command()
+        vouch = shutil.which("vouch")
         if not vouch:
             stats["reason"] = "no vouch"
-            print("check_coverage.py: `vouch` is not on the search path and the agent kit's dist/vouch/cli.js is not installed.", file=sys.stderr)
+            print("check_coverage.py: `vouch` is not on the search path.", file=sys.stderr)
             return 2
-        for path in a.vouch_verify:
-            r = subprocess.run(vouch + ["verify", path], capture_output=True, text=True)
-            if r.returncode != 0:
+        for path in dict.fromkeys([a.report, *a.vouch_verify]):
+            r = subprocess.run([vouch, "verify", "--json", path], capture_output=True, text=True)
+            try:
+                answer = json.loads(r.stdout)
+            except ValueError:
+                answer = None
+            if r.returncode or not isinstance(answer, dict) or answer.get("file") != path or answer.get("sign_off") is not True:
                 problems.append(f"vouch verify {path}: not passed: " + (r.stderr or r.stdout).strip().replace("\n", " "))
         vouched = not any(p.startswith("vouch verify") for p in problems)
     stats.update(total=len(rows), silent_drops=len(missing), problems=len(problems), **{k.lower(): v for k, v in tally.items()},

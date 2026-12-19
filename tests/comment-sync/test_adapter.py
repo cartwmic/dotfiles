@@ -143,7 +143,9 @@ class VouchGate(AdapterBase):
         path, text = self.vouched_file()
         vouched = {"title": CLOSEOUT, "kind": "markdown", "content": support_marker(path, text)}
         self.assertEqual(self.run_adapter("codex", {"tool_name": "mcp__shartifacts__create_artifact", "tool_input": vouched, "cwd": str(self.work)}).returncode, 0)
-        draft = dict(self.unvouched_create(), title="[DRAFT] " + CLOSEOUT)
+        old = dict(self.unvouched_create(), title="[DRAFT] " + CLOSEOUT)
+        self.assertEqual(self.run_adapter("codex", {"tool_name": "mcp__shartifacts__create_artifact", "tool_input": old, "cwd": str(self.work)}).returncode, 2)
+        draft = dict(self.unvouched_create(), title="[UNVOUCHED] " + CLOSEOUT)
         self.assertEqual(self.run_adapter("codex", {"tool_name": "mcp__shartifacts__create_artifact", "tool_input": draft, "cwd": str(self.work)}).returncode, 0)
 
     def test_codex_and_pi_deny_an_unvouched_closeout_with_exit_2(self):

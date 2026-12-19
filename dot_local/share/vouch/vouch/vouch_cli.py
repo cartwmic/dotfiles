@@ -98,6 +98,8 @@ def verify_next(t: Typed) -> str:
 # ---- argument reading ---------------------------------------------------------------------------------------------------------------
 
 OPTIONS = {
+    "check": ("json", "sources", "scope", "root", "by"),
+    "judge": ("submission",),
     "add": ("by", "level", "dir"),
     "lower": ("by", "reason", "dir"),
     "run": ("by", "dir"),
@@ -107,6 +109,8 @@ OPTIONS = {
 ALL_OPTIONS = ("by", "level", "dir", "reason", "decision")
 BOOLEANS = ("json",)  # a flag that takes no value: `--json` is on, and the word after it is not its value
 USAGE = {
+    "check": "FILE [--sources FILE ...] [--root DIR] [--scope TEXT] [--json] [--by WRITER]   mechanical checks. --by starts a sign-off submission",
+    "judge": "FILE --submission ID   record both structured judgments from stdin",
     "add": "FILE --by WHO --level LEVEL [--dir DIR]   record the file's exact bytes, who recorded it, when, and its level",
     "lower": "FILE LEVEL --by WHO --reason TEXT [--dir DIR]   record that the file goes out at a lighter level, with a reason; refused if a check ran and found faults",
     "run": "CHECK FILE [--by WHO] [--dir DIR] -- COMMAND...   run the command ({file} is the file), record its exit code as the check: 0 is a pass",
@@ -120,6 +124,7 @@ class Parsed:
         self.positionals: List[str] = []
         self.values: Dict[str, str] = {}
         self.after: Optional[List[str]] = None
+        self.sources: List[str] = []
         self.flags: List[str] = []  # every `--name` seen before `--`, known or not
         self.dashes_at: Optional[int] = None
 
@@ -140,6 +145,15 @@ def scan(args: Sequence[str], allowed: Sequence[str], strict: bool) -> Parsed:
             out.flags.append(name)
             if name in allowed and name in BOOLEANS and not eq:
                 out.values[name] = "true"
+            elif name == "sources" and name in allowed:
+                if eq and inline:
+                    out.sources.append(inline)
+                elif i + 1 >= len(args) or args[i+1].startswith("-"):
+                    raise Usage("--sources needs one or more files")
+                else:
+                    while i + 1 < len(args) and not args[i+1].startswith("-"):
+                        i += 1
+                        out.sources.append(args[i])
             elif name in allowed:
                 if eq:
                     out.values[name] = inline
@@ -173,6 +187,7 @@ class Call:
     def __init__(self, program: str, parsed: Parsed, out: Callable[[str], None], warn: Callable[[str], None],
                  stop: Callable[[str, int, str], int], stats: Dict[str, Any]) -> None:
         self.program, self.positionals, self.values, self.after = program, parsed.positionals, parsed.values, parsed.after
+        self.sources = parsed.sources
         self.out, self.warn, self.stop, self.stats = out, warn, stop, stats
 
     def typed(self) -> Typed:
@@ -201,6 +216,114 @@ def _file_fp(path: str) -> str:
             return d.fingerprint(fh.read())
     except OSError:
         return ""
+
+
+def check_next(t: Typed) -> str:
+    return f"{t.program} check {file_of(t)} --json and resubmit to the vouch workflow"
+
+
+def cmd_check(call: Call) -> int:
+    from vouch import vouch_check as check
+    from pathlib import Path
+    import uuid
+
+    path = os.path.abspath(_one_file("check", call.positionals))
+    ports = _ports(call, path)
+    root = Path(call.values.get("root") or Path(path).parent).absolute()
+    try:
+        if not Path(path).is_file():
+            raise VouchError(f"Cannot read report {path}")
+        raw = ports.files.read(path)
+        report = raw.decode()
+    except (VouchError, UnicodeError) as exc:
+        detail = str(exc) if isinstance(exc, VouchError) else "Report must be UTF-8"
+        if "json" in call.values:
+            call.out(json.dumps({"file": path, "verdict": "fail", "errors": [check.error(1, "unreadable", detail)]}))
+        else:
+            call.warn(detail)
+        _note(call, path, outcome="failed", errors=[(1, "unreadable")])
+        return 1
+    def source_path(name):
+        candidate = Path(name).expanduser()
+        if "root" not in call.values and candidate.is_file():
+            return str(candidate.absolute())
+        return str(root / candidate)
+
+    declared = list(dict.fromkeys(source_path(p) for p in call.sources))
+    paths = {}
+    for name in sorted(check.references(report, declared)):
+        candidate = root / Path(name).expanduser()
+        if not candidate.is_file():
+            matches = [p for p in declared if Path(p).name == name]
+            if len(matches) == 1:
+                candidate = Path(matches[0])
+            elif "root" not in call.values and Path(name).is_file():
+                candidate = Path(name).absolute()
+        paths[name] = str(candidate)
+    evidence = {}
+    for source in sorted(set(declared) | set(paths.values())):
+        try:
+            if Path(source).is_file():
+                evidence[source] = ports.files.read(source).decode()
+        except (VouchError, UnicodeError):
+            continue
+    result = check.inspect_document(raw, declared, paths, evidence, root)
+    result["file"] = path
+    result["verdict"] = "fail" if result["errors"] else "pass"
+    result["scope"] = d.fingerprint(json.dumps([str(root), sorted(declared), call.values.get("scope", ""),
+                                               call.values.get("by", "")]).encode())
+    if "by" in call.values:
+        writer = call.values["by"]
+        added = u.add_file(ports, path, writer, d.SIGN_OFF_LEVEL)
+        if added.fp != result["sha256"] or added.level != d.SIGN_OFF_LEVEL:
+            raise VouchError(f"{path}: file changed or level is {added.level}")
+        records = ports.store.records()
+        previous = u.latest_submission(records, path)
+        judgments = {r["check"]: r for r in records if previous and r.get("kind") == "judgment"
+                     and r.get("submission") == previous["submission"]}
+        result["cached"] = check.cached_sections(result, previous, judgments)
+        result["submission"] = uuid.uuid4().hex
+        ports.store.append(dict(result, t="check", check="mechanical", kind="mechanical",
+                                passed=not result["errors"], by="vouch check", writer=writer,
+                                at=ports.clock.now(), fp=added.fp))
+    errors = result["errors"]
+    _note(call, path, result["sha256"], outcome="failed" if errors else "passed",
+          errors=[(e["line"], e["kind"]) for e in errors], submission=result.get("submission"))
+    if "json" in call.values:
+        call.out(json.dumps(result, ensure_ascii=False))
+    elif not errors:
+        call.out(f"{path}: mechanical checks passed")
+    else:
+        for e in errors:
+            call.warn(f"{path}:{e['line']}:{e['column']}: {e['kind']}: {e['detail']}")
+        call.warn("Next: correct these lines and rerun vouch check")
+    return int(bool(errors))
+
+
+def cmd_judge(call: Call) -> int:
+    from vouch.vouch_check import validate_judgments
+
+    path = os.path.abspath(_one_file("judge", call.positionals))
+    ports = _ports(call, path)
+    records = ports.store.records()
+    current = u.latest_submission(records, path)
+    if not current or not current["passed"] or current["submission"] != call.values.get("submission"):
+        raise VouchError("No matching successful mechanical check")
+    token = current["submission"]
+    if any(r.get("submission") == token and r.get("kind") == "judgment" for r in records):
+        raise VouchError("This submission was already judged")
+    writers = d.writers(records, current["fp"]) + [d.same_person(current["writer"])]
+    try:
+        rows = list(validate_judgments(current, json.load(sys.stdin), writers))
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise VouchError(f"Invalid judgment: {exc}") from exc
+    if current["fp"] != d.fingerprint(ports.files.read(path)) or not u.inputs_current(ports, current):
+        raise VouchError("Report or evidence changed during review")
+    for row in rows:
+        ports.store.append(dict(row, at=ports.clock.now()))
+    _note(call, path, current["fp"], outcome="recorded", submission=token,
+          failed=[r["check"] for r in rows if not r["passed"]])
+    return 0
 
 
 def cmd_add(call: Call) -> int:
@@ -278,7 +401,7 @@ def _lacking_next(t: Typed, path: str, lacking: List[str], failed: List[Dict[str
 
 def cmd_verify(call: Call) -> int:
     path = _one_file("verify", call.positionals)
-    result = u.verify_file(_ports(call, path), path)
+    result = u.verify_file(_ports(call, path), os.path.abspath(path))
     low = result.lowered
     _note(call, path, result.fp, level=result.level, state=result.state)
     as_json = "json" in call.values
@@ -300,6 +423,8 @@ def cmd_verify(call: Call) -> int:
         return 0
     t = call.typed()
     call.stats.update(outcome="not-passed", says=result.says, lacking=result.lacking, failed=[f["check"] for f in result.failed])
+    if result.level == d.SIGN_OFF_LEVEL:
+        return call.stop(f"{path}: {d.NOT_PASSED} (level sign-off). Check {', '.join(result.lacking)}", 1, check_next(t))
     if result.says != d.NOT_PASSED:
         return call.stop(f"{path}: {result.says}", 1, add_next(t))
     if result.level is None:
@@ -324,7 +449,7 @@ def cmd_waive(call: Call) -> int:
         if key not in call.values:
             raise Usage(f"waive needs --{key} (waive FILE --by owner --decision ASK_ID --reason TEXT)")
     try:
-        record = u.waive_file(_ports(call, path), path, call.values["by"], call.values["decision"], call.values["reason"])
+        record = u.waive_file(_ports(call, path), os.path.abspath(path), call.values["by"], call.values["decision"], call.values["reason"])
     except d.WaiveRefused as error:
         _note(call, path, _file_fp(path), outcome="refused", why=error.why)
         return call.stop(str(error), 1, waive_next(call.typed()))
@@ -347,8 +472,8 @@ def _verify_body(path: str, result: u.Verdict) -> Dict[str, Any]:
     }
 
 
-COMMANDS: Dict[str, Callable[[Call], int]] = {"add": cmd_add, "lower": cmd_lower, "run": cmd_run, "verify": cmd_verify, "waive": cmd_waive}
-NEXT: Dict[str, Callable[[Typed], str]] = {"add": add_next, "lower": lambda t: lower_next(t), "run": run_next, "verify": verify_next, "waive": waive_next}
+COMMANDS: Dict[str, Callable[[Call], int]] = {"check": cmd_check, "judge": cmd_judge, "add": cmd_add, "lower": cmd_lower, "run": cmd_run, "verify": cmd_verify, "waive": cmd_waive}
+NEXT: Dict[str, Callable[[Typed], str]] = {"check": check_next, "judge": check_next, "add": add_next, "lower": lambda t: lower_next(t), "run": run_next, "verify": verify_next, "waive": waive_next}
 
 
 # ---- the log ------------------------------------------------------------------------------------------------------------------------

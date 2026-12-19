@@ -835,22 +835,8 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
                     pass
             """,
         )
-        skips_code = [
-            "import unittest",
-            "class VouchConverges(unittest.TestCase):",
-            "    @unittest.skip('fixture')",
-            "    def test_live_a_non_converging_stop_sends_a_real_notice_to_the_coordinator_thread(self): pass",
-            "    @unittest.skip('fixture')",
-            "    def test_the_recorded_ci_speed_and_pr_triage_reports_through_the_workflow(self): pass",
-            "    def test_vouch_ok(self): pass",
-            "class VouchRecordedRepair(unittest.TestCase):",
-        ]
-        for tid in self.mod.PUBLIC_FIXTURE_IDS:
-            if ".VouchRecordedRepair." in tid:
-                method = tid.rsplit(".", 1)[1]
-                skips_code.append("    @unittest.skip('fixture')")
-                skips_code.append(f"    def {method}(self): pass")
-        self._write_suite("tests/t3-workflows", "test_vouch_workflow.py", "\n".join(skips_code) + "\n")
+        self._write_suite("tests/t3-workflows", "test_vouch_workflow.py",
+                          "import unittest\nclass VouchWorkflow(unittest.TestCase):\n    def test_vouch_ok(self): pass\n")
         self._write_suite("tests/t3-workflows", "test_bars.py", "import unittest\nclass B(unittest.TestCase):\n    def test_b(self): pass\n")
         for name in ("ord1", "ord2", "ord3", "ord4", *self.mod.POOL_LEG_3_SUITES):
             test_file = f"test_{Path(name).name.replace('-', '_')}.py"
@@ -926,17 +912,16 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         return r.returncode, r.stdout + r.stderr
 
     def test_native_launch_keeps_crash_first_and_runs_the_retained_suites_in_weight_order(self):
-        public = self.mod.PUBLIC_FIXTURE_IDS
         self._assert_native_launch({
             1: ["test_t3_workflows_gate_and_watchdog.T3WorkflowsTests.test_gate_other",
-                "test_decision.Order.test_card", public[0], "test_coordinator_clear.Order.test_clear",
-                *public[1:], "test_bars.B.test_b"],
+                "test_decision.Order.test_card", "test_coordinator_clear.Order.test_clear",
+                "test_vouch_workflow.VouchWorkflow.test_vouch_ok", "test_bars.B.test_b"],
             2: [self.mod.CRASH_ID],
         })
 
     def _assert_native_launch(self, expected):
         modules = {}
-        for tid in [*expected[1], *expected[2], self.mod.EXCLUDED_LIVE]:
+        for tid in [*expected[1], *expected[2]]:
             module, cls, method = tid.split(".")
             modules.setdefault(module, {}).setdefault(cls, []).append(method)
         for module, classes in modules.items():
@@ -955,9 +940,8 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
                 rc, output = self._run_ci_par(["--change-shard", f"{n}/2", self.mod.SHARD_DIR], {"CI_PAR_JOBS": "1"})
                 self.assertEqual(rc, 0, output)
                 report = json.loads(output.splitlines()[0].removeprefix("CI-SHARD "))
-                excluded = [self.mod.EXCLUDED_LIVE] if n == 1 else []
-                self.assertEqual(report["assigned"], sorted(ids + excluded))
-                self.assertEqual(report["excluded"], excluded)
+                self.assertEqual(report["assigned"], sorted(ids))
+                self.assertEqual(report["excluded"], [])
                 self.assertEqual(report["executed"], [[tid, "ok"] for tid in sorted(ids)])
                 self.assertEqual(self.marks.read_text().splitlines(), ids)
 

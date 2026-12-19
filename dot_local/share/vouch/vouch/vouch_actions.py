@@ -277,6 +277,7 @@ def waive_file(ports: Ports, path: str, by: str, decision: str, reason: str) -> 
         raise WaiveRefused(f"{path}: {by} wrote this file and cannot waive it", "self-vouch")
     if d.level_of(records, fp) != d.SIGN_OFF_LEVEL:
         raise WaiveRefused(f"{path}: only a file recorded at level {d.SIGN_OFF_LEVEL} can be waived", "not-sign-off")
+    records = signed_records(ports, path, records, fp)
     ran = d.checks_run(d.independent_checks(records, fp), fp)
     missing = [c for c in d.needs_of(d.SIGN_OFF_LEVEL) if c not in ran]
     if missing:
@@ -300,6 +301,7 @@ def waive_file(ports: Ports, path: str, by: str, decision: str, reason: str) -> 
         raise WaiveRefused(f"{path}: the owner's Other text in ask {decision.strip()} does not start with one of: {', '.join(AFFIRMATIVE_KEYS)}", "other-not-affirmative")
     record: Record = {"t": "waive", "fp": fp, "decision": decision.strip(), "reason": reason.strip(), "answer_sha": answer_sha(row),
                       "by": "owner", "at": ports.clock.now()}
+    record["submission"] = latest_submission(records, path)["submission"]
     ports.store.append(record)
     return record
 
@@ -377,6 +379,9 @@ def verify_file(ports: Ports, path: str) -> Verdict:
         level = d.level_of(records, fp)
         if level is None:
             return Verdict(False, d.NOT_PASSED, fp, None, state="failed")
+        if level == d.SIGN_OFF_LEVEL:
+            stored = signed_records(ports, path, stored, fp)
+            records = d.independent_checks(stored, fp)
         needs = d.needs_of(level)
         missing = d.lacking(records, fp, needs)
         low = d.lowering(records, fp)
@@ -391,3 +396,25 @@ def verify_file(ports: Ports, path: str) -> Verdict:
     name = d.name_of(path)
     changed = any(r.get("name") == name for r in files)
     return Verdict(False, d.BYTES_CHANGED if changed else d.NOT_RECORDED, fp, None, state="bytes-changed" if changed else "not-recorded")
+
+
+def latest_submission(records, path):
+    return next((r for r in reversed(records) if r.get("kind") == "mechanical" and r.get("file") == path), None)
+
+
+def inputs_current(ports, receipt):
+    try:
+        return all(d.fingerprint(ports.files.read(p)) == digest for p, digest in receipt["sources"].items())
+    except VouchError:
+        return False
+
+
+def signed_records(ports, path, stored, fp):
+    """Only the most recent submission of this path may sign it. Never mix two rounds."""
+    review = latest_submission(stored, path)
+    other = [r for r in stored if r.get("t") not in ("check", "waive")]
+    if not review or review["fp"] != fp:
+        return other
+    if not inputs_current(ports, review):
+        return other + [dict(review, passed=False)]
+    return other + [r for r in stored if r.get("submission") == review["submission"]]

@@ -2537,7 +2537,7 @@ SWITCH_READERS = {"ls", "stat", "cat", "test", "[", "[[", "rm", "grep", "head", 
 SWITCH_REDIRECT = re.compile(r">\s*[^\s;|&]*" + SWITCH_FILE)
 SWITCH_REFUSED = (
     "`~/.config/agent-harness/disable-shartifact-vouch` is the operator's kill switch for the shartifacts vouch gate: an agent does not create or change it. "
-    "If the gate blocks a document you cannot vouch, publish it as a draft (`shartifact-publish --draft`, or a `[DRAFT]` title) and tell the lead."
+    "If the gate blocks a document you cannot vouch, publish it as a draft with `shartifact-publish --title T --draft FILE` (marked [UNVOUCHED]) and tell the lead."
 )
 
 

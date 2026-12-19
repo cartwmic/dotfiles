@@ -1,4 +1,11 @@
 {{ if eq .profile "personal" -}}
+# Superseded by the read-only vouch workflow.
+.local/share/agent-harness/hooks/shartifact_vouch.py
+.local/share/agent-harness/workflow_clients/vouch-lineage.ts
+.local/share/agent-harness/canonical/skills/auditing-obligations/scripts/repair_scope.py
+.local/share/agent-harness/canonical/skills/auditing-obligations/scripts/repair_items.py
+.local/share/agent-harness/canonical/skills/auditing-obligations/scripts/check_verdict.py
+
 # Retired personal governance commands, workflow clients and workflows.
 .local/bin/gate-recommend
 .local/bin/obl

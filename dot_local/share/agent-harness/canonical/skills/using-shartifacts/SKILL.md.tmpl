@@ -42,13 +42,13 @@ command `shx-note-image`.
 - `ledger publish-plan --help` has the rest.
 {{- else -}}
 - A lead's plan page, the page that shows Michael the plan's choices, is published with
-  `shartifact-publish` (see "Publish a large page"). It only creates pages. Its title says
-  "plan", so it is sign-off class: use `--sign-off FILE` (the file must pass `vouch verify` at
-  level sign-off) or `--draft FILE`. Never POST or PUT it by hand.
+  `shartifact-publish` (see "Publish a large page"). All final pages require
+  `--sign-off FILE` with `sign_off` true from `vouch verify --json FILE`. Use
+  `--draft FILE` for a visible [UNVOUCHED] draft. Never POST or PUT it by hand.
 - A later version goes through `update_artifact` (read `base_version` with `get_artifact`) with
   `content` set to the line `<!-- vouched-file: /abs/path -->` and then the re-vouched file's
   exact bytes. Without that first line the PreToolUse guard refuses it. A `--draft` page (its
-  title starts `[DRAFT]`) takes `update_artifact` with plain content.
+  title starts `[UNVOUCHED]`) takes `update_artifact` with plain content.
 - Michael decides the plan's choices in the thread. Write each material choice on the PR
   record's `Decisions:` line in words, and send a durable one to Hindsight retain.
 - `shartifact-publish --help` has the rest.

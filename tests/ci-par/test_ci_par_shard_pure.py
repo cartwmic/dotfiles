@@ -154,13 +154,13 @@ class ShardJobsTest(unittest.TestCase):
         self.assert_jobs({T3: [*ms, *receipt_ids]}, want)
 
     def test_a_class_the_table_does_not_list_weighs_the_shard_mean(self):
-        fast = "test_vouch_workflow.VouchFast"
+        fast = "test_vouch_workflow.VouchWorkflow"
         new = "test_vouch_workflow.VouchNew"
         fast_ids = [f"{fast}.test_a", f"{fast}.test_b"]
         new_ids = [f"{new}.test_c"]
         want = {
             **CRASH,
-            f"{DIR}:{VOUCH}#VouchFast": (SHARD_SECONDS[f"{VOUCH}#VouchFast"], fast_ids),
+            f"{DIR}:{VOUCH}#VouchWorkflow": (SHARD_SECONDS[f"{VOUCH}#VouchWorkflow"], fast_ids),
             f"{DIR}:{VOUCH}#VouchNew": (SHARD_MEAN, new_ids),
         }
         self.assert_jobs({VOUCH: [*fast_ids, *new_ids]}, want)
@@ -182,7 +182,7 @@ class ShardJobsTest(unittest.TestCase):
         gate_ids = [CP.CRASH_ID, *[f"{GATE_CLASS}.test_m_{i}" for i in range(5)]]
         t3_ids = [f"{T3_CLASS}.test_t_{i}" for i in range(5)]
         vouch_ids = [
-            "test_vouch_workflow.VouchFast.test_v_0",
+            "test_vouch_workflow.VouchWorkflow.test_v_0",
             "test_vouch_workflow.VouchNew.test_v_1",
         ]
         unlisted_ids = ["test_new_thing.A.test_one"]
@@ -276,13 +276,6 @@ class WorkloadReplayTest(unittest.TestCase):
             VOUCH: [
                 f"{VOUCH[:-3]}.{cls}.test_0"
                 for cls in (
-                    "VouchConverges",
-                    "VouchFast",
-                    "VouchHarnessMatrixTest",
-                    "VouchProjectCheck",
-                    "VouchRecordedRepair",
-                    "VouchScopedRepair",
-                    "VouchSecondRead",
                     "VouchWorkflow",
                 )
             ],
