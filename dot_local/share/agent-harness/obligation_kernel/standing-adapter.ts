@@ -37,7 +37,7 @@ import {
 import type { GrantTerms, HoldEntry, StandingDecisionKind, StandingRefusalContext, VerifiedGrant } from "./standing.ts";
 import { validateHoldRecord } from "./validate.ts";
 import { loadSeatModels } from "../seats/load-seat-models.ts";
-import { standingChecksAreClean } from "../workflow_clients/github-checks.ts";
+import { recordRetryOverrides, standingChecksAreClean } from "../workflow_clients/github-checks.ts";
 import type { FullRunEvidence } from "../workflow_clients/github-checks.ts";
 import { resolveStandingVotes } from "../workflow_clients/review-acceptance.ts";
 
@@ -832,6 +832,7 @@ export function evaluateStandingDecision(input: {
     rollup: unknown;
     pages: unknown;
     fullRunEvidence?: FullRunEvidence;
+    retryRuns?: FullRunEvidence[];
     expectedFullJobs?: readonly string[];
     expectedPrOnlyJobs?: readonly string[];
     expectedWorkflowId?: number;
@@ -999,8 +1000,10 @@ export function evaluateStandingDecision(input: {
           input.prChecks.expectedFullJobs,
           input.prChecks.expectedPrOnlyJobs ?? [],
           input.prChecks.expectedWorkflowId,
+          input.prChecks.retryRuns,
         );
         if (!ci.ok) return failStanding(`hosted-ci:${ci.detail}`);
+        recordRetryOverrides(input.repo, input.target.head, ci.overrides);
         ciIdentity = ci.ciIdentity as Record<string, unknown>;
       }
 

@@ -1,7 +1,7 @@
 """The Plane key gate in `pr-body-check` (personal profile only) and the run without a coordinator checkout.
 
 The shim is a chezmoi template (dot_local/bin/executable_pr-body-check.tmpl). Here the personal render runs in a scratch HOME that holds the rendered `profile` file, the real helper
-(dot_local/share/agent-harness/hooks/pr_plane_key.py) and stand-ins for `gh`, `plane-item`, `node` and the other checks. Nothing reaches GitHub, Plane or the real home.
+(dot_local/share/agent-harness/hooks/pr_plane_key.py) and its real Node verifier, plus stand-ins for `gh`, `plane-item` and the other checks. Nothing reaches GitHub, Plane or the real home.
 
     python3 tests/pr-body-check/test_plane_gate.py
 """
@@ -70,17 +70,6 @@ case " $FAKE_PLANE_KEYS " in *" $2 "*) echo "$2 exists"; exit 0 ;; esac
 echo "plane-item: no item with sequence number" >&2
 exit 1
 '''
-FAKE_NODE = r'''#!/bin/sh
-# The coordinator check: records its arguments (the script path dropped) and, for --body-file, the file's text.
-shift 3
-echo "node $*" >> "$FAKE_ORDER_LOG"
-prev=
-for a in "$@"; do
-  [ "$prev" = --body-file ] && cat "$a" >> "$FAKE_BODY_SEEN"
-  prev=$a
-done
-exit "${FAKE_NODE_EXIT:-0}"
-'''
 FAKE_OTHER = r'''#!/bin/sh
 echo "$(basename "$0") $*" >> "$FAKE_ORDER_LOG"
 exit 0
@@ -104,17 +93,20 @@ class Gate(unittest.TestCase):
         self.bin, self.home = self.dir / "bin", self.dir / "home"
         self.bin.mkdir()
         (self.bin / "agent-refuse").symlink_to(ROOT / "dot_local/bin/executable_agent-refuse")
-        for name, text in (("gh", FAKE_GH), ("plane-item", FAKE_PLANE_ITEM), ("node", FAKE_NODE), ("public-text-check", FAKE_OTHER),
+        for name, text in (("gh", FAKE_GH), ("plane-item", FAKE_PLANE_ITEM), ("public-text-check", FAKE_OTHER),
                            ("ci-main-status", FAKE_OTHER)):
             (self.bin / name).write_text(text, encoding="utf-8")
             (self.bin / name).chmod(0o755)
         self.hooks = self.home / ".local/share/agent-harness/hooks"
         self.hooks.mkdir(parents=True)
         shutil.copy(HELPER, self.hooks / "pr_plane_key.py")
+        (self.bin / "node").symlink_to(shutil.which("node"))
+        (self.hooks.parent / "workflow_clients").symlink_to(HELPER.parents[1] / "workflow_clients", target_is_directory=True)
         (self.hooks / "profile").write_text("personal\n")
         (self.home / "git/coordinator/scripts").mkdir(parents=True)
-        (self.home / "git/coordinator/scripts/pr-body-check.ts").write_text("// stand-in\n")
-        self.logs = {n: self.dir / (n + ".log") for n in ("gh", "plane", "order", "body")}
+        (self.home / "git/coordinator/scripts/pr-body-check.ts").write_text(
+            'import { appendFileSync } from "node:fs";\nappendFileSync(process.env.FAKE_ORDER_LOG, "node coordinator\\n");\nprocess.exit(99);\n')
+        self.logs = {n: self.dir / (n + ".log") for n in ("gh", "plane", "order")}
         self.pr_json = self.dir / "pr.json"
         self.set_pr(pr(body="Plane: AGENT-12\n"))
         self.pbc_log, self.guard_log = self.dir / "pr-body-check.jsonl", self.dir / "guard.jsonl"
@@ -125,10 +117,10 @@ class Gate(unittest.TestCase):
 
     def run_shim(self, *args, shim=None, keys="AGENT-12", env_extra=None, stdin=None):
         env = {"PATH": "%s:/usr/bin:/bin" % self.bin, "HOME": str(self.home), "FAKE_GH_LOG": str(self.logs["gh"]), "FAKE_PLANE_LOG": str(self.logs["plane"]),
-               "FAKE_ORDER_LOG": str(self.logs["order"]), "FAKE_BODY_SEEN": str(self.logs["body"]), "FAKE_PR_JSON": str(self.pr_json), "FAKE_PLANE_KEYS": keys,
+               "FAKE_ORDER_LOG": str(self.logs["order"]), "FAKE_PR_JSON": str(self.pr_json), "FAKE_PLANE_KEYS": keys,
                "PR_BODY_CHECK_LOG": str(self.pbc_log), "AGENT_HARNESS_GUARD_LOG": str(self.guard_log), "PR_BODY_CHECK_TIMEOUT": "3"}
         env.update(env_extra or {})
-        for name in ("gh", "plane", "order", "body"):  # each run reads the logs of that run only
+        for name in ("gh", "plane", "order"):  # each run reads the logs of that run only
             self.logs[name].unlink(missing_ok=True)
         return subprocess.run(["sh", str(shim or PERSONAL), *args], env=env, capture_output=True, text=True, timeout=60, input=stdin)
 
@@ -398,6 +390,12 @@ class CoordinatorAbsent(Gate):
         degraded = [r for r in self.rows() if r["mode"] == "degraded"]
         self.assertEqual((degraded[0]["outcome"], degraded[0]["lost"] > 0), ("degraded", True))
 
+    def test_missing_shared_verifier_refuses_a_green_summary(self):
+        (self.hooks.parent / "workflow_clients").unlink()
+        result = self.merge()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("cannot run the GitHub check verifier", result.stderr)
+
     def test_the_plane_gate_still_applies_without_the_coordinator(self):
         self.set_pr(pr(body="no key"))
         self.assertEqual(self.run_shim("cartwmic/dotfiles", "12").returncode, 1)
@@ -464,7 +462,7 @@ class CoordinatorAbsent(Gate):
 
 
 class CoordinatorIgnored(Gate):
-    """The Gate setUp puts a coordinator checkout with a stand-in script under HOME. Personal must never run it, read the instance file or start node, whatever it holds."""
+    """The Gate setUp puts a coordinator checkout with a stand-in script under HOME. Personal must never run it or read the instance file whatever it holds."""
 
     def decoy(self):
         script = self.home / "git/coordinator/scripts/pr-body-check.ts"
@@ -478,11 +476,11 @@ class CoordinatorIgnored(Gate):
     def test_the_present_checkout_the_instance_file_and_coordinator_repo_are_never_run(self):
         self.decoy()
         self.set_pr(pr(body="Plane: AGENT-12\n"))
-        for env_extra in ({}, {"COORDINATOR_REPO": str(self.home / "git/coordinator")}, {"FAKE_NODE_EXIT": "99"}):
+        for env_extra in ({}, {"COORDINATOR_REPO": str(self.home / "git/coordinator")}):
             with self.subTest(env=env_extra):
                 result = self.run_shim("cartwmic/dotfiles", "12", env_extra=env_extra)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual([x for x in self.lines("order") if x.startswith("node")], [], "node was started")
+                self.assertEqual([x for x in self.lines("order") if x.startswith("node")], [], "the coordinator script was started")
         self.assertEqual([r["mode"] for r in self.rows()][:2], ["gate", "degraded"])
 
     def test_the_rendered_personal_shim_names_no_coordinator_checkout_or_node(self):

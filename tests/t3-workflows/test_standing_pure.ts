@@ -856,6 +856,33 @@ function testStandingReviewsAndSnapshot(): void {
   assert.match(selfOrigin.reason, /author/);
 }
 
+function testIndependentRetries(): void {
+  const head = "d".repeat(40);
+  const repo = "example/project";
+  const run = { id: 42, repository: { full_name: repo }, head_sha: head, run_attempt: 2, status: "completed", conclusion: "success" };
+  const jobs = [91, 8].map((id, i) => ({
+    id, name: "build", run_id: run.id, run_attempt: i + 1, head_sha: head, status: "completed", conclusion: i ? "success" : "failure",
+  }));
+  const checks = jobs.map(({ id, name, head_sha, status, conclusion }) => ({
+    id, name, head_sha, status, conclusion, details_url: `https://github.com/${repo}/actions/runs/42/job/${id}`,
+  }));
+  const summary = checks.map((c) => ({ name: c.name, status: c.status, conclusion: c.conclusion, detailsUrl: c.details_url }));
+  const history = { run, jobs, jobsPages: [{ total_count: 2, jobs }] };
+  const verify = (rows = checks, evidence = history, rollup = summary) =>
+    standingChecksAreClean(rollup, [{ total_count: rows.length, check_runs: rows }], head, repo,
+      undefined, undefined, [], undefined, [evidence]);
+  assert.deepEqual(verify().ciIdentity?.checkRunIds, [8]); // A smaller ID can be later.
+  assert.equal(verify([...checks, { ...checks[0], id: 31, details_url: `https://github.com/${repo}/actions/runs/43/job/31` }]).ok, false);
+  assert.equal(verify([checks[0], { ...checks[1], conclusion: "failure" }]).ok, false);
+  assert.equal(verify([{ ...checks[0], head_sha: "a".repeat(40) }, checks[1]]).ok, false);
+  assert.equal(verify([checks[0], checks[1], checks[0]]).ok, false);
+  assert.equal(verify(checks, history, [{ ...summary[1], conclusion: "failure" }]).ok, false);
+  assert.equal(verify(checks, { ...history, run: { ...run, repository: { full_name: "other/project" } } }).ok, false);
+  assert.equal(verify(checks, { ...history, jobsPages: [{ total_count: 3, jobs }] }).ok, false);
+  assert.equal(verify(checks, { ...history, jobsPages: [{ total_count: 2, jobs: jobs.slice(1) }] }).ok, false);
+}
+
+
 function testHostedCiAndYaml(): void {
   const realYaml = readFileSync(join(repoRoot, ".github", "workflows", "ci.yml"), "utf8");
   const parsed = expectedFullJobsFromWorkflowYaml(realYaml);
@@ -991,6 +1018,44 @@ function testHostedCiAndYaml(): void {
   ];
   const dualEv = makeFullEvidence();
   assert.equal(standingChecksAreClean(rollup, dualPages, head, "cartwmic/dotfiles", dualEv, parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, true);
+
+  // GitHub's check-runs endpoint includes old failures without attempt numbers.
+  // Only the Actions jobs endpoint can bind those IDs to a specific attempt.
+  const retryJobs: Record<string, unknown>[] = [
+    ...dualEv.jobs.map((j) => j.name === "tests" ? { ...j, conclusion: "failure" } : j),
+    ...dualEv.jobs.map((j) => ({ ...j, id: Number(j.id) + 1000, run_attempt: 2 })),
+  ];
+  const retry = (jobs = retryJobs, run: Record<string, unknown> = { ...dualEv.run, run_attempt: 2 }) => {
+    const checks = [
+      ...dualPages[0].check_runs.filter((cr) => cr.id >= 300),
+      ...jobs.map((j) => ({
+        id: j.id, name: j.name, head_sha: head, status: j.status, conclusion: j.conclusion,
+        details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${ciRunId}/job/${j.id}`,
+      })),
+    ];
+    const pages = [{ total_count: checks.length, check_runs: checks.reverse() }];
+    const summary = checks.map(({ name, status, conclusion, details_url }) => ({ name, status, conclusion, detailsUrl: details_url }));
+    return standingChecksAreClean(summary, pages, head, "cartwmic/dotfiles",
+      { run, jobs, jobsTotalCount: jobs.length }, parsed.fullJobs, parsed.prOnlyJobs, wfId);
+  };
+  const retried = retry();
+  assert.equal(retried.ok, true, retried.detail);
+  assert.equal(retried.ciIdentity?.ciRunAttempt, 2);
+  assert.deepEqual(retried.overrides, [{ runId: ciRunId, failedAttempts: [1], latestAttempt: 2 }]);
+  assert.deepEqual(retried.ciIdentity?.fullRunJobIds, dualEv.jobs.map((j) => Number(j.id) + 1000));
+  assert.ok(retried.ciIdentity?.checkRunIds.every((id) => id >= 300));
+  const changed = (fields: Record<string, unknown>) => retryJobs.map((j) =>
+    j.run_attempt === 2 && j.name === "tests" ? { ...j, ...fields } : j);
+  assert.equal(retry(retryJobs.map((j) => j.name === "tests" ?
+    { ...j, conclusion: j.run_attempt === 1 ? "success" : "failure" } : j)).ok, false);
+  assert.equal(retry(changed({ status: "in_progress", conclusion: null })).ok, false);
+  assert.equal(retry(changed({ head_sha: "b".repeat(40) })).ok, false);
+  assert.equal(retry(changed({ run_attempt: 3 })).ok, false);
+  assert.equal(retry(retryJobs.filter((j) => j.run_attempt !== 2 || j.name !== "plan")).ok, false);
+  assert.equal(retry([...retryJobs, { ...retryJobs.at(-1)!, id: 9123, conclusion: "failure" }]).ok, false);
+  assert.equal(retry(retryJobs, { ...dualEv.run, run_attempt: 3 }).ok, false);
+  assert.equal(retry(retryJobs, { ...dualEv.run, run_attempt: 2, status: "queued" }).ok, false);
+  assert.equal(retry(retryJobs, { ...dualEv.run, run_attempt: 2, event: "push" }).ok, false);
 
   // Negative controls from #2029 findings:
   assert.equal(standingChecksAreClean(rollup, dualPages, head, "cartwmic/dotfiles", dualEv, parsed.fullJobs, parsed.prOnlyJobs, undefined).ok, false);
@@ -1297,6 +1362,7 @@ testRevocationsHoldsAndSelection();
 testStructuralAndMotivatingCases();
 testKernelZeroWaiverAndWeakens();
 testStandingReviewsAndSnapshot();
+testIndependentRetries();
 testHostedCiAndYaml();
 testRefusalContextAndQuestionFormatting();
 testPlanReviewReads();
