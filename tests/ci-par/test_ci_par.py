@@ -778,7 +778,7 @@ class WorkflowTimerHygieneTest(unittest.TestCase):
         self.assertNotIn("matrix.shard == 1", apt_block)
         pool3_block = ci_yml.split("\n  tests-pool-3:\n", 1)[1].split("\n  suite-time-budget:\n", 1)[0]
         self.assertIn("runs-on: ubuntu-latest", pool3_block)
-        self.assertIn("github.event_name != 'pull_request'", pool3_block)
+        self.assertIn("needs.plan.result == 'skipped'", pool3_block)
         self.assertIn("needs.plan.outputs.run == ''", pool3_block)
         self.assertIn("CI_POOL_SHARD: 3/3", pool3_block)
         self.assertIn("pool-shard-3-attempt-${{ github.run_attempt }}", pool3_block)

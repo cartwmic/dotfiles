@@ -494,9 +494,10 @@ class CheckUntestedHunks(unittest.TestCase):
 
     def test_the_ci_step_keeps_the_record_where_the_check_writes_it(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
-        self.assertIn("XDG_STATE_HOME: ${{ runner.temp }}/state", ci)
-        step = ci.split("keep the check's record")[1]
-        self.assertIn("if: ${{ always() &&", step)
+        job = ci.split("\n  reached-lines:\n")[1].split("\n  ci-time-budget:\n")[0]
+        self.assertIn("XDG_STATE_HOME: ${{ runner.temp }}/state", job)
+        step = job.split("Reached lines: save the record")[1]
+        self.assertIn("if: ${{ always() }}", step)
         self.assertIn("uses: actions/upload-artifact@v", step)
         self.assertIn("path: ${{ runner.temp }}/state/check-untested-hunks/log.jsonl", step)
 

@@ -213,9 +213,51 @@ class Workflow(unittest.TestCase):
         self.assertIn("state/ci-reuse/log.jsonl", self.TEXT)
 
     def test_the_heavy_jobs_wait_for_plan_and_run_only_without_a_found_run(self):
-        self.assertEqual(self.TEXT.count("needs: plan"), 2)
-        # and never on a pull request, which gets only the fast job
-        self.assertEqual(self.TEXT.count("if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.run == '' }}"), 2)
+        for job in ("tests", "tests-pool-3", "mise-tests"):
+            header = self.TEXT.split(f"\n  {job}:\n")[1].split("    steps:")[0]
+            self.assertIn("needs: plan", header)
+            self.assertIn("if: ${{ !cancelled() && (needs.plan.result == 'success' || needs.plan.result == 'skipped') && needs.plan.outputs.run == '' }}", header)
+
+    def test_ci_ok_checks_the_jobs_for_each_event(self):
+        job = self.TEXT.split("\n  ci-ok:\n")[1]
+        self.assertIn("if: ${{ always() }}", job)
+        self.assertIn("NEEDS: ${{ toJSON(needs) }}", job)
+        suite = ["tests", "tests-pool-3", "suite-time-budget", "mise-tests"]
+        names = ["plan", "fast", *suite, "release-pins"]
+        self.assertCountEqual(job.split("needs: [")[1].split("]")[0].split(", "), names)
+        check = textwrap.dedent(job.split("        run: |\n")[1])
+
+        def verify(event, expected, run="", **changes):
+            results = dict.fromkeys(names, "success")
+            results["plan" if event == "pull_request" else "fast"] = "skipped"
+            results.update(changes)
+            needs = {name: {"result": result} for name, result in results.items()}
+            if run or results["plan"] == "success":
+                needs["plan"]["outputs"] = {"run": run}
+            done = subprocess.run([sys.executable, "-c", check], capture_output=True, text=True,
+                                  env={**os.environ, "NEEDS": json.dumps(needs), "GITHUB_EVENT_NAME": event})
+            self.assertEqual(done.returncode, expected, (event, results, run, done.stdout, done.stderr))
+            self.assertEqual(json.loads(done.stdout), {"event_name": event, "plan.outputs.run": run, **results})
+
+        for event in ("pull_request", "push", "workflow_dispatch"):
+            verify(event, 0)
+            for name in names:
+                for result in ("failure", "cancelled", "skipped"):
+                    if result == "skipped" and (name == "plan" or (name == "fast" and event != "pull_request")):
+                        continue
+                    verify(event, 1, **{name: result})
+        skipped = dict.fromkeys(suite, "skipped")
+        verify("push", 0, "77", **skipped)
+        verify("push", 0, "77", **{"mise-tests": "skipped"})
+        verify("push", 0, plan="skipped")
+        verify("workflow_dispatch", 0, plan="skipped")
+        for name in names:
+            verify("push", 1, "77", **{**skipped, name: "failure"})
+        verify("push", 1, "77", **skipped, plan="skipped")
+        verify("push", 1, "77", **skipped, **{"release-pins": "skipped"})
+        verify("workflow_dispatch", 1, "77", **skipped)
+        verify("pull_request", 1, "77", **skipped)
+        verify("unknown", 1)
 
 
 if __name__ == "__main__":

@@ -561,6 +561,8 @@ function evalWorkflowIf(rawIf: string | undefined): "full" | "pr-only" | "unsupp
   }
   if (
     expr === "github.event_name != 'pull_request'" ||
+    expr === "always()" ||
+    expr === "!cancelled() && (needs.plan.result == 'success' || needs.plan.result == 'skipped') && needs.plan.outputs.run == ''" ||
     expr === "!cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.run == ''" ||
     expr === "github.event_name != 'pull_request' && !cancelled() && needs.plan.outputs.run == ''" ||
     /^!cancelled\(\) && \(needs\.[a-z0-9_-]+\.result == 'success' \|\| needs\.[a-z0-9_-]+\.result == 'failure'(?: \|\| needs\.[a-z0-9_-]+\.result == 'success' \|\| needs\.[a-z0-9_-]+\.result == 'failure')*\)$/.test(expr)
@@ -583,6 +585,10 @@ function resolveJobDisplayName(
   const simple = /^github\.event_name\s*==\s*'pull_request'\s*&&\s*'([^']+)'\s*\|\|\s*'([^']+)'$/.exec(inner);
   if (simple) {
     return eventKind === "pull_request" ? simple[1] : simple[2];
+  }
+  const shardName = /^matrix\.shard\s*==\s*(\d+)\s*&&\s*'([^']+)'\s*\|\|\s*'([^']+)'$/.exec(inner);
+  if (shardName && matrixVar?.key === "shard" && typeof matrixVar.val === "number") {
+    return matrixVar.val === Number(shardName[1]) ? shardName[2] : shardName[3];
   }
   const shardExpr = /^github\.event_name\s*==\s*'pull_request'\s*&&\s*\(matrix\.shard\s*==\s*(\d+)\s*&&\s*'([^']+)'\s*\|\|\s*'([^']+)'\)\s*\|\|\s*\(matrix\.shard\s*==\s*(\d+)\s*&&\s*'([^']+)'\s*\|\|\s*'([^']+)'\)$/.exec(inner);
   if (shardExpr && matrixVar && matrixVar.key === "shard" && typeof matrixVar.val === "number") {
