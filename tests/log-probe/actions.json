@@ -2,7 +2,7 @@
   "valid": [
     {"ts":"2026-12-19T08:01:00Z","action":"land","outcome":"ok","duration_ms":0,"change_id":"alpha"},
     {"ts":"2024-02-29T23:59:59.123456+00:00","action":"land","outcome":"refused","duration_ms":1.25,"change_id":"β","stage":"review","pr":47,"reason":"line\nbreak","details":{"votes":[true,null,"拒否"]}},
-    {"ts":"2026-12-19T08:01:00.001Z","action":"check","outcome":"failed","duration_ms":1.0,"change_id":"alpha","fault":"head mismatch","details":{"cost":1e-7,"2":"two","1":"one","steps":[1e-6,1e20,1e21,"🚀"]}}
+    {"ts":"2026-12-19T08:01:00.001Z","action":"check","outcome":"failed","duration_ms":1.0,"change_id":"alpha","fault":"head mismatch","details":{"cost":1e-7,"2":"two","1":"one","steps":[1e-6,-9007199254740991,9007199254740991,"🚀"]}}
   ],
   "invalid": [null, [], {}, "", 0],
   "missing": ["ts","action","outcome","duration_ms","change_id"],
@@ -11,6 +11,7 @@
     "action": ["","  ","\u0085","\ud800",null,false],
     "outcome": ["","\n",null,1],
     "change_id": ["","\t",null,{}],
-    "duration_ms": ["",null,true,-1,"0"]
+    "duration_ms": ["",null,true,-1,"0",9007199254740992,1e20,1e21],
+    "details": [{"id":1234567890123456789},{"steps":[-9007199254740992]}]
   }
 }

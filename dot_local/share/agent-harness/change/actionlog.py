@@ -25,14 +25,16 @@ def _json(value):
         return "{" + ",".join(_json(k) + ":" + _json(value[k]) for k in sorted(value, key=_key_order)) + "}"
     if isinstance(value, list):
         return "[" + ",".join(map(_json, value)) + "]"
-    if type(value) in (int, float):
+    if type(value) is int or (type(value) is float and value.is_integer()):
+        if abs(value) > 2**53 - 1:
+            raise ValueError("expected a safe integer")
+        return str(int(value))
+    if type(value) is float:
         if not -float_info.max <= value <= float_info.max:
             raise ValueError("expected a finite number")
-        if value == 0:
-            return "0"
-        if 1e-6 <= abs(value) < 1e21:
-            return format(Decimal(str(float(value))), "f").removesuffix(".0")
-        return str(float(value)).replace("e-0", "e-")
+        if abs(value) >= 1e-6:
+            return format(Decimal(str(value)), "f")
+        return str(value).replace("e-0", "e-")
     if isinstance(value, str) and re.search(r"[\ud800-\udfff]", value):
         raise ValueError("expected a Unicode string")
     if value is None or isinstance(value, (str, bool)):

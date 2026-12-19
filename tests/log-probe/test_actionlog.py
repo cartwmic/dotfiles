@@ -79,6 +79,9 @@ class Changed(unittest.TestCase):
         logs = (self.home / "state/log-probe/log.jsonl").read_text().splitlines()
         self.assertEqual([(json.loads(x)["changed"], json.loads(x)["outcome"]) for x in logs],
                          [(True, "pass"), (True, "fail")])
+        fallback = self.probe("--env", "XDG_STATE_HOME=", command=command)
+        self.assertEqual(fallback.returncode, 0, fallback.stdout + fallback.stderr)
+        self.assertIn(".local/state/coordinator/actions.jsonl", fallback.stdout)
 
     def test_rejects_absent_partial_or_malformed_records_even_beside_good_ones(self):
         good = json.dumps(BASE) + "\n"

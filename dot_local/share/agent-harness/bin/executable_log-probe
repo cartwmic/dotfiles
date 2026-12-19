@@ -307,7 +307,7 @@ def probe(argv, run):
         print("log-probe: it printed %d bytes on stdout and %d on stderr; neither is a record (principle 14)" % (len(done.stdout), len(done.stderr)))
         records = []
         if strict:
-            target = Path(env["XDG_STATE_HOME"]) / "coordinator/actions.jsonl"
+            target = Path(env.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")) / "coordinator/actions.jsonl"
             after = {p: size for p, size in after.items() if Path(p) == target or
                      (Path(p).name == "actions.jsonl" and not p.startswith(home + os.sep))}
         try:

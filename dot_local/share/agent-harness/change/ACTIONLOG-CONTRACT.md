@@ -13,6 +13,10 @@ and LF in one write. Errors propagate, including a short write.
 | `duration_ms` | Finite nonnegative number of milliseconds. Fractions are allowed. |
 
 Pass plain JSON data with unique keys, Unicode strings and finite numbers.
+All integer values, including whole floats and nested values, must be between
+`-9007199254740991` and `9007199254740991` inclusive. Use strings for larger
+identifiers so both runtimes preserve every digit.
+
 Each stage, ruling, override or refusal gets its own record. Include `stage`,
 `pr`, `reason`, `fault` or nested `details` as needed to reconstruct the request,
 steps and visible result. Keep credentials out. Count terminal results per

@@ -15,6 +15,7 @@ export type ActionRecord = {
 export function formatAction(record: unknown): string {
   const line = JSON.stringify(record, (key, value) => {
     if (typeof value === "number" && !Number.isFinite(value)) throw new TypeError("expected a finite number");
+    if (Number.isInteger(value) && !Number.isSafeInteger(value)) throw new TypeError("expected a safe integer");
     if (["undefined", "function", "symbol"].includes(typeof value)) throw new TypeError("expected a JSON value");
     if (/[\ud800-\udfff]/u.test(key) || (typeof value === "string" && /[\ud800-\udfff]/u.test(value))) {
       throw new TypeError("expected a Unicode string");
