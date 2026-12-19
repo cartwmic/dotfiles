@@ -66,6 +66,11 @@ to print that change's log records in append order.
    none qualifies. The same model may review in a fresh plan-mode thread.
    Never use the builder's thread. Flag rulings continue the ledger
    thread. Semantic review starts a fresh plan-mode thread.
+   Ledger prompts up to 80,000 characters include the principles and diff
+   inline. For larger prompts the reviewer reads only the principles file
+   and the exact indexed diff staged under `coordinator/land-diffs/` in
+   the state directory. The file has mode `0600`. After review, including
+   refusal, `land` attempts to remove it.
    The reviewer supplies `rows` with keys `intent-N`,
    `exclusion-N`, `extras` and `principle-1` through `principle-16`, each
    exactly once. Each row has a `pass` or `fail` verdict, a list of hunk IDs

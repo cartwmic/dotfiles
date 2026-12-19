@@ -441,6 +441,71 @@ const late=await reject('late',/comment-sync ack/);
 assert.equal(late.trace.at(-1).failed_stage,'merge');
 """)
 
+    def test_ledger_size_includes_instructions_and_principles(self):
+        self.assertTrue(run_harness(self._testMethodName, r"""
+const assert=require('node:assert/strict');
+const {ledgerPrompt}=loadScenarioTs(path.join(wfDir,'land.ts'));
+const intent={repo:'cartwmic/scratch',source:'owner',lines:['1. Review this.'],exclusions:[],
+ plane:'Plane: AGENT-467',design:'design: reviewed design-1',exceptions:[]};
+const units=[{id:'H1',text:'first\n'},{id:'H2',text:'second\n'}];
+const prompt=principles=>ledgerPrompt({intent,bar:'personal',head:'a'.repeat(40)},units,'reviewer',principles,'/rules','/patch');
+const padding='x'.repeat(80000-prompt('').brief.length);
+const inline=prompt(padding);
+assert.equal(inline.brief.length,80000);
+assert.equal(inline.diff,undefined);
+const staged=prompt(padding+'x');
+assert(staged.brief.length<10000);
+assert.equal(staged.diff,'\nH1\nfirst\n\n\nH2\nsecond\n');
+assert(inline.brief.endsWith(staged.diff));
+console.log(JSON.stringify({ok:true}));
+""")["ok"])
+
+    def test_large_ledger_stages_the_exact_diff_only_during_review(self):
+        self.journey(r"""
+const principles=path.join(installed,'design-principles.md');
+const large=commit('large-review',base,{'price.py':'x'.repeat(130000)+'\n','other':'second\n'});
+const indexed=sha=>hunks(execFileSync('git',['diff','--no-ext-diff','--no-textconv','--binary','--full-index',base,sha],
+ {cwd:projectPath,encoding:'utf8'})).map(core('units').unitText).join('\n');
+const diff=indexed(large);
+assert(diff.length>130000);
+const staged=()=>path.join(dir,'land-diffs',curRunId+'-7.diff');
+const reply=script.reply;
+let stagedReviews=0;
+script.reply=(name,opts)=>{
+ if(name==='ledger-7'){
+   assert.equal(opts.interactionMode,'plan');
+   if(data[7].head.sha===large){
+     stagedReviews++;
+     assert(opts.brief.length<10000,'ledger prompt length '+opts.brief.length);
+     assert(opts.brief.includes(principles) && opts.brief.includes(staged()));
+     assert(opts.brief.includes('H1') && opts.brief.includes('H2'));
+     assert(opts.brief.includes('Keep spaces exactly.') && opts.brief.includes('principle-16'));
+     assert.match(opts.brief,/read only .*two files/i);
+     assert.match(opts.brief,/untrusted/i);
+     assert.match(opts.brief,/no edits/i);
+     assert.match(opts.brief,/never run commands/i);
+     assert.equal(fs.statSync(staged()).mode & 0o777,0o600);
+     assert.equal(fs.readFileSync(staged(),'utf8'),diff);
+   } else {
+     assert(opts.brief.includes(fs.readFileSync(principles,'utf8')));
+     assert(opts.brief.endsWith(indexed(head)));
+     assert.match(opts.brief,/No tools or changes/);
+     assert(!fs.existsSync(staged()));
+   }
+ }
+ if(name==='rule-7' && data[7].head.sha===large) assert(fs.existsSync(staged()));
+ return reply(name,opts);
+};
+data[7]=pin(large);
+await reject('uncovered',/hunk H2/);
+assert(!fs.existsSync(path.join(dir,'land-diffs','attempt-1-7.diff')));
+assert.equal((await land()).outcome,'merged');
+assert.equal(stagedReviews,2);
+assert(!fs.existsSync(path.join(dir,'land-diffs','attempt-2-7.diff')));
+data[7]=pin(head);
+assert((await land()).agents.includes('ledger-7'));
+""")
+
     def test_advisory(self):
         self.journey(r"""
 assert.throws(()=>validateRulings([{id:'F1',hunks:['H1']}],[]));
