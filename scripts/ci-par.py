@@ -582,7 +582,8 @@ def main():
             args.per_test = []
             # Browser tests create their scratch log at import. Use fresh interpreters
             # so concurrent groups cannot read one another's log entries.
-            args.shards = {6: ("3", "tests/ci-par"), 8: ("4", "tests/running-a-design-trial")}.get(leg)
+            args.shards = {2: ("4", "tests/agent-check"), 6: ("3", "tests/ci-par"),
+                           8: ("4", "tests/running-a-design-trial")}.get(leg)
             if args.shards:
                 args.suites.remove(args.shards[1])
             args.hold = []

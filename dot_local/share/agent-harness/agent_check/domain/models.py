@@ -647,7 +647,8 @@ def stop_claims(text: str) -> str:
 _REFERENCE = re.compile(
     r"\b[\w./-]+\.[a-zA-Z][\w-]*:\d+(?::\d+|[-–]\d+)?\b"
     r"|#\d+\b|\b[A-Z][A-Z0-9]+-\d+\b"
-    r"|\b(?!\d+(?:B|[eE]\d+)?\b)[a-fA-F0-9]{7,40}\b"
+    r"|(?i:\b(?:commit|sha|head|rev|base)\b[ :=]+|@)(?!\d+[bB]?/s\b)[a-fA-F0-9]{7,40}\b"
+    r"|\b(?!\d+(?:[bB]|[eE]\d+)?\b)[a-fA-F0-9]{7,40}\b"
 )
 
 

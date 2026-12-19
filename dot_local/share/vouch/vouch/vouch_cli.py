@@ -98,7 +98,7 @@ def verify_next(t: Typed) -> str:
 # ---- argument reading ---------------------------------------------------------------------------------------------------------------
 
 OPTIONS = {
-    "check": ("json", "sources", "scope", "root", "by"),
+    "check": ("json", "sources", "scope", "root", "by", "writer-model", "reviewer-models"),
     "judge": ("submission",),
     "add": ("by", "level", "dir"),
     "lower": ("by", "reason", "dir"),
@@ -109,7 +109,7 @@ OPTIONS = {
 ALL_OPTIONS = ("by", "level", "dir", "reason", "decision")
 BOOLEANS = ("json",)  # a flag that takes no value: `--json` is on, and the word after it is not its value
 USAGE = {
-    "check": "FILE [--sources FILE ...] [--root DIR] [--scope TEXT] [--json] [--by WRITER]   mechanical checks. --by starts a sign-off submission",
+    "check": "FILE [--sources FILE ...] [--root DIR] [--scope TEXT] [--json] [--by WRITER [--writer-model MODEL] [--reviewer-models JSON]]   mechanical checks. --by starts a sign-off submission",
     "judge": "FILE --submission ID   record both structured judgments from stdin",
     "add": "FILE --by WHO --level LEVEL [--dir DIR]   record the file's exact bytes, who recorded it, when, and its level",
     "lower": "FILE LEVEL --by WHO --reason TEXT [--dir DIR]   record that the file goes out at a lighter level, with a reason; refused if a check ran and found faults",
@@ -269,15 +269,28 @@ def cmd_check(call: Call) -> int:
             continue
     result = check.inspect_document(raw, declared, paths, evidence, root)
     result["file"] = path
-    result["verdict"] = "fail" if result["errors"] else "pass"
+    writer_model = call.values.get("writer-model", call.values.get("by", ""))
     result["scope"] = d.fingerprint(json.dumps([str(root), sorted(declared), call.values.get("scope", ""),
-                                               call.values.get("by", "")]).encode())
+                                               call.values.get("by", ""), writer_model]).encode())
     if "by" in call.values:
         writer = call.values["by"]
+        try:
+            candidates = json.loads(call.values.get("reviewer-models", "[]"))
+        except ValueError as exc:
+            raise Usage("--reviewer-models needs a JSON list of model IDs") from exc
+        if not isinstance(candidates, list) or not all(isinstance(m, str) for m in candidates):
+            raise Usage("--reviewer-models needs a JSON list of model IDs")
+        result["writer_model"] = writer_model
+        if not check.model_family(writer_model):
+            result["errors"].append(check.error(1, "writer-model",
+                "Cannot identify the writer family. Supply writerModel or use --writer-model MODEL."))
+    result["verdict"] = "fail" if result["errors"] else "pass"
+    if "by" in call.values:
         added = u.add_file(ports, path, writer, d.SIGN_OFF_LEVEL)
         if added.fp != result["sha256"] or added.level != d.SIGN_OFF_LEVEL:
             raise VouchError(f"{path}: file changed or level is {added.level}")
         records = ports.store.records()
+        result["reviewer_models"] = check.independent_models(writer_model, [*submission_writers(records, added.fp), writer], candidates)
         previous = u.latest_submission(records, path)
         judgments = {r["check"]: r for r in records if previous and r.get("kind") == "judgment"
                      and r.get("submission") == previous["submission"]}
@@ -300,6 +313,15 @@ def cmd_check(call: Call) -> int:
     return int(bool(errors))
 
 
+def submission_writers(records, fp):
+    """Keep both author IDs and the models that wrote these bytes across submissions."""
+    writers = d.writers(records, fp)
+    for row in records:
+        if row.get("kind") == "mechanical" and row.get("fp") == fp:
+            writers.extend((row.get("writer"), row.get("writer_model")))
+    return writers
+
+
 def cmd_judge(call: Call) -> int:
     from vouch.vouch_check import validate_judgments
 
@@ -312,7 +334,7 @@ def cmd_judge(call: Call) -> int:
     token = current["submission"]
     if any(r.get("submission") == token and r.get("kind") == "judgment" for r in records):
         raise VouchError("This submission was already judged")
-    writers = d.writers(records, current["fp"]) + [d.same_person(current["writer"])]
+    writers = submission_writers(records, current["fp"])
     try:
         rows = list(validate_judgments(current, json.load(sys.stdin), writers))
     except (ValueError, KeyError, TypeError, AttributeError) as exc:

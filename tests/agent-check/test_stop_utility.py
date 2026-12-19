@@ -81,6 +81,14 @@ class StopPolicy(unittest.TestCase):
         for amount in ("3 tests", "12.5%", "90ms", "2 min", "12345678 rows", "1234567B", "1e6", "0", "１２ failures"):
             self.assertIsNone(stop_skip(MATH, refs + " " + amount), amount)
 
+    def test_explicit_commit_references_and_rates(self):
+        for ref in ("Merged commit 714645283.", "Merged commit 844195e06.", "SHA: 1234567",
+                    "HEAD 1234567", "rev 714645283", "base 844195e06", "repo@1234567"):
+            self.assertEqual(stop_skip(MATH, ref), "skipped-no-numbers", ref)
+        for metric in ("1000000b/s", "1000000/s", "1000000ms", "1000000kb", "1000000mb",
+                       "1000000gb", "714645283", "844195e06", "head 1000000b/s"):
+            self.assertIsNone(stop_skip(MATH, metric), metric)
+
     def test_refusals_describe_the_gap_and_the_fix(self):
         for rule, phrases in ((ASSERTION, ("without evidence", "command", "did not run")),
                               (MATH, ("without", "arithmetic", "source"))):
@@ -147,6 +155,20 @@ class UtilityPolicy(unittest.TestCase):
             self.assertEqual((retry.original, retry.rule, retry.revision, retry.tool_check), ("first", ASSERTION, "last", True))
             self.assertFalse(list(retries([first, prompt, user, last])))
             self.assertFalse(list(retries([first, user, last])))
+
+    def test_claude_grades_the_last_reply_after_narration_and_tools(self):
+        def row(role, content):
+            return dict(type=role, timestamp="2026-12-17T00:00:00Z", message=dict(role=role, content=content))
+
+        turn = [row("assistant", "original"),
+                row("user", f"Stop hook feedback:\nagent-check [{ASSERTION} / playbook:abc]: verify"),
+                row("assistant", "I will check."), row("assistant", [{"type": "tool_use"}]),
+                row("user", [{"type": "tool_result"}]), row("assistant", "Checking results."),
+                row("assistant", "Final correction.")]
+        for end in ([], [row("user", "next question"), row("assistant", "unrelated")]):
+            retry, = retries(turn + end)
+            self.assertEqual((retry.original, retry.revision, retry.tool_check), ("original", "Final correction.", True))
+        self.assertFalse(list(retries(turn[:5])))
 
     def test_no_crossing_user_turns_or_counting_earlier_tools(self):
         events = transcript(["first", "retry"], tool=False)

@@ -109,17 +109,34 @@ def _turn_event(event: dict) -> tuple[str, str]:
     return "", ""
 
 
+def _turn_events(events: Iterable[dict]):
+    """Claude streams narration and tool use as separate assistant rows. Only the final text ends a turn."""
+    pending = None
+    for event in events:
+        kind, text = _turn_event(event)
+        if not kind:
+            continue
+        when = timestamp(event.get("timestamp") or event.get("created_at"))
+        if kind == "answer" and event.get("type") == "assistant":
+            pending = (kind, text, when)
+            continue
+        if pending and kind in ("user", "hook"):
+            yield pending
+        pending = None
+        yield kind, text, when
+    if pending:
+        yield pending
+
+
 def retries(events: Iterable[dict]) -> Iterator[Retry]:
     """A Stop prompt must fall between two final answers in the same turn."""
     original = hook = None
-    for event in events:
-        kind, text = _turn_event(event)
+    for kind, text, when in _turn_events(events):
         if kind == "user":
             original = hook = None
         elif kind == "tool" and hook:
             tool_check = True
         elif kind in ("hook", "answer"):
-            when = timestamp(event.get("timestamp") or event.get("created_at"))
             if kind == "hook":
                 hook = when if original else None
                 rules = re.findall(r"agent-check \[([\w-]+) / playbook:", text)

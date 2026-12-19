@@ -10,7 +10,7 @@ const log = process.env.VOUCH_LOG = path.join(tmpState, 'agent-ops/vouch.jsonl')
 const file = path.join(tmpRoot, 'intent-2.2a.md');
 const source = path.join(tmpRoot, 'evidence.md');
 const project = '730d83a2-1058-4a12-a481-611a938243bc';
-const payload = { name: 'audit', file, sources: [source], project, writer: 'author', bar: 'shared', scope: 'all runs' };
+const payload = { name: 'audit', file, sources: [source], project, writer: 'astra', bar: 'shared', scope: 'all runs' };
 const report = '# Evidence\nevidence.md:1\n# Conclusions\nThe tests are not slower on CI.\n';
 fs.writeFileSync(file, report);
 fs.writeFileSync(source, '392.8 s vs 73.8 s. Parallel runs already exist.\n');
@@ -45,15 +45,25 @@ for (const missing of [{sources:undefined}, {sources:[]}, {sources:[' ']}, {sour
     def test_exclude_writer_by_name_model_or_family_without_matching_substrings(self):
         self.replay(r"""
 const [opus,neon] = seatModels.reviewers;
-for (const writer of [' OPUS ', opus.model, 'anthropic/CLAUDE-SONNET-5-5', 'claude']) {
+for (const writer of [' OPUS ', opus.model, 'anthropic/CLAUDE-SONNET-5-5', 'claude',
+                      'lead', 'coordinator', 'builder', 'foo (opus 5.5)', 'trust 2.2 planner (opus 5.5)']) {
   const r = await submit({writer});
   same(r.calls.map(c => c.opts.model.model), [neon.model,neon.model], 'independent reader threads');
   same(r.result.passed, true, 'valid review');
 }
 fs.appendFileSync(file, 'Changed.\n');
-const r = await submit({writer:'opusdoc'});
-same(r.calls.map(c => c.opts.model.model), [opus.model,neon.model], 'opaque author');
+const main = await submit({writer:'main'});
+same(main.calls.map(c => c.opts.model.model), [opus.model,opus.model], 'main uses Gemini');
+same(main.result.passed, true, 'main sign-off');
+fs.appendFileSync(file, 'Another edit.\n');
+const r = await submit({writer:'opusdoc', writerModel:'openai/gpt-6.3-astra'});
+same(r.calls.map(c => c.opts.model.model), [opus.model,neon.model], 'explicit writer model');
 same(r.result.passed, true, 'unrelated name');
+for (const writer of ['opusdoc', 'unknown', 'author (opus and gemini)']) {
+  const refused = await submit({writer});
+  same([refused.calls.length,refused.result.passed,verify().sign_off], [0,false,false], 'unresolved author');
+  if (!refused.result.summary.includes('writerModel')) fail('missing instructions to resolve writer');
+}
 """)
 
     def test_mechanical_errors_stop_before_models(self):

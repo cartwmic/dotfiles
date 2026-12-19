@@ -264,29 +264,36 @@ def cached_sections(receipt, previous, judgments):
             if i in eligible and previous["sections"][i] == digest]
 
 
+_FAMILIES = {
+    "openai": re.compile(r"\b(?:openai|gpt|codex|astra|o[0-9]+)\b"),
+    "anthropic": re.compile(r"\b(?:anthropic|claude|opus|sonnet|haiku)\b"),
+    "google": re.compile(r"\b(?:google|gemini|neon|hydrogen)\b"),
+}
+
+
 def model_family(value):
-    """Match vouch.ts model families, preserving unknown IDs without substring matching."""
-    model = same_person(value).rsplit("/", 1)[-1]
-    prefix = model.split("-", 1)[0]
-    if prefix in ("openai", "gpt", "codex", "astra") or re.fullmatch(r"o[0-9]+", prefix):
-        return "openai"
-    if prefix in ("anthropic", "claude", "opus", "sonnet", "haiku"):
-        return "anthropic"
-    if prefix in ("google", "gemini", "neon", "hydrogen"):
-        return "google"
-    return model
+    """A model ID or free-form label must identify exactly one family."""
+    label = same_person(value)
+    families = [name for name, pattern in _FAMILIES.items() if pattern.search(label)]
+    return families[0] if len(families) == 1 else None
+
+
+def independent_models(writer_model, writers, candidates):
+    author = model_family(writer_model)
+    if not author:
+        return []
+    excluded = {author, None} | {model_family(w) for w in writers}
+    return [model for model in candidates if model_family(model) not in excluded]
 
 
 def validate_judgments(receipt, judgments, writers):
     if not isinstance(judgments, dict) or set(judgments) != {"precision", "recall"}:
         raise ValueError("Expected precision and recall")
     readers = {same_person(w) for w in writers}
-    authors = {model_family(w) for w in writers}
     for name, j in judgments.items():
         reader = same_person(j["reader"])
-        # Workflow judgments carry a thread ID and a model. Direct CLI readers can name the model themselves.
-        model = same_person(j.get("model", reader))
-        if not model or model_family(model) in authors:
+        model = same_person(j.get("model"))
+        if not independent_models(receipt.get("writer_model"), writers, [model]):
             raise ValueError(f"{name}: choose a reviewer outside the writer's model family")
         if not reader or reader in readers or j["file_sha256"] != receipt["sha256"]:
             raise ValueError(f"{name}: reader or reviewed bytes do not match")

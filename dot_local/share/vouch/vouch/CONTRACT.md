@@ -41,7 +41,18 @@ the evidence paths in `sources` and optional `instructions`, `projectPath` (root
 and `notifyThreadId`. Both `scope` and `sources` must be non-empty. Legacy `contextPaths` adds one file per line to the declared sources. Project ID
 syntax is checked locally. T3 resolves the project when starting a reader.
 
-1. The workflow adds `--by WRITER` to the check to record a unique submission.
+Identify the author with `writer`. Supply `writerModel` for a custom label or to
+name the model that actually wrote the file. Otherwise the workflow looks up
+the writer in all configured seats and reviewers, then checks the label for a
+whole model name such as `opus` in `trust 2.2 planner (opus 5.5)`. A missing or
+ambiguous family stops sign-off before review. Reviewers must have a known
+family outside the families that wrote these bytes.
+
+1. The workflow adds `--by WRITER` and `--writer-model MODEL` to the check
+   and supplies the candidate IDs as a JSON list in `--reviewer-models`.
+   The receipt records the writer model and lists eligible reviewer models.
+   Direct callers can omit the writer model when the writer label identifies
+   one family. Both judgments must include the reviewer’s `model` and `reader` ID.
    Errors stop it before either reader starts.
 2. Two independent read-only threads run in parallel. Precision reads from the
    report to the evidence, checking claims, attribution, units and headlines.
@@ -59,7 +70,7 @@ The result includes `passed`, `outcome`, `rounds` (zero or one), `findings`,
 Only sections cleared by both readers in the preceding submission can be reused.
 Section IDs are first line numbers, split at Markdown or HTML headings. The
 start line and section bytes must match. Any change to a cited or declared source
-hash, source inventory, root, writer, project, bar, scope text or instructions
+hash, source inventory, root, writer, writer model, project, bar, scope text or instructions
 invalidates the cache. Both readers still check the report as a whole.
 
 ## Delivery

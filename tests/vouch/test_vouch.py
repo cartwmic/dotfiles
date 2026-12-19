@@ -55,12 +55,12 @@ class Base(unittest.TestCase):
 
     def reviewed(self, writer="writer"):
         f = self.write("r.md")
-        receipt = json.loads(self.vouch("check", f, "--by", writer, "--json").stdout)
+        receipt = json.loads(self.vouch("check", f, "--by", writer, "--writer-model", "opus", "--json").stdout)
         self.assertEqual(self.judge(f, receipt).returncode, 0)
         return f
 
     def judge(self, f, receipt, reader="reviewer"):
-        answers = {role: dict(reader=reader if role == "precision" else "other", verdict="pass",
+        answers = {role: dict(reader=reader if role == "precision" else "other", model="gemini-4-neon", verdict="pass",
                               file_sha256=receipt["sha256"], sources=[], cleared=["1"], findings=[])
                    for role in ("precision", "recall")}
         return inproc.run(VOUCH, "judge", f, "--submission", receipt["submission"], input=json.dumps(answers),
@@ -217,7 +217,7 @@ README:2
 class AddRunVerify(Base):
     def test_judgment_compares_writer_to_model_separately_from_thread(self):
         from vouch.vouch_check import validate_judgments
-        receipt = dict(sha256="fp", submission="sub", sources={}, sections={"1": "digest"}, cached=[])
+        receipt = dict(sha256="fp", submission="sub", writer_model="opus", sources={}, sections={"1": "digest"}, cached=[])
         replies = {role: dict(reader="thread-" + role, model="openai/gpt-6.3-astra", verdict="pass",
                               file_sha256="fp", sources=[], cleared=["1"], findings=[])
                    for role in ("precision", "recall")}
@@ -227,9 +227,26 @@ class AddRunVerify(Base):
         rows = list(validate_judgments(receipt, replies, ["astral", "claude-opus-5-5"]))
         self.assertEqual([r["by"] for r in rows], ["thread-precision", "thread-recall"])
 
+    def test_writer_and_reader_families_must_be_known_and_different(self):
+        from vouch.vouch_check import model_family, validate_judgments
+        for label, expected in (("foo (opus 5.5)", "anthropic"), ("OpenAI/GPT-6.3-astra", "openai"),
+                                ("trust 2.2 planner (neon)", "google"), ("hydrogen", "google"),
+                                ("neonatal", None), ("opusdoc", None), ("opus vs gpt", None)):
+            self.assertEqual(model_family(label), expected, label)
+        receipt = dict(sha256="fp", submission="sub", sources={}, sections={"1":"digest"}, cached=[])
+        for writer, reviewer in (("opaque", "opus"), ("foo (opus 5.5)", "claude-haiku"), ("astra", "opaque")):
+            replies = {role: dict(reader=role, model=reviewer, file_sha256="fp", sources=[], cleared=["1"],
+                                  verdict="pass", findings=[]) for role in ("precision", "recall")}
+            with self.assertRaises(ValueError):
+                list(validate_judgments(dict(receipt, writer_model=writer), replies, ["alice"]))
+        f = self.write("unknown.md")
+        check = self.vouch("check", f, "--by", "unresolved", "--json")
+        self.assertEqual(check.returncode, 1)
+        self.assertEqual(json.loads(check.stdout)["errors"][0]["kind"], "writer-model")
+
     def test_sign_off_requires_one_complete_independent_submission(self):
         f = self.write("r.md")
-        start = lambda: json.loads(self.vouch("check", f, "--by", "alice", "--json").stdout)
+        start = lambda: json.loads(self.vouch("check", f, "--by", "alice", "--writer-model", "opus", "--json").stdout)
         old, current = start(), start()
         self.assertEqual(self.judge(f, old).returncode, 1)
         self.assertEqual(self.judge(f, current, "ALICE").returncode, 1)

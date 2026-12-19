@@ -36,7 +36,19 @@ class PoolRunnerTest(unittest.TestCase):
         legs = json.loads(matrix)
         self.assertEqual(legs, [1, 2, 3, 4])
         self.assertEqual(set(map(owner, commands)), set(map(str, legs)))
-        self.assertTrue(all(owner(c) == "1" for c in commands if "tests/work-mac-instances" in c))
+        work = [c for c in commands if "tests/work-mac-instances" in c]
+        self.assertEqual(set(map(owner, work)), {"1", "4"})
+        golden = (REPO / "tests/golden-effects/work-mac.jsonl").read_text()
+        selected = []
+        for shard in ("1", "4"):
+            result = run([PAR, "--work-mac-golden", shard], stdin=golden)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(result.stdout)
+            for line in result.stdout.splitlines():
+                test_class = json.loads(line)["test"].split(".")[-2]
+                self.assertEqual([owner(c) for c in work if test_class in c.split()], [shard])
+                selected.append(line)
+        self.assertCountEqual(selected, golden.splitlines())
         self.assertTrue(all(owner(c) == "2" for c in commands if "tests/t3-hub" in c))
         suites = ["work-mac-instances", "t3-hub", "profiles", "mise"]
         for n, suite in zip(map(str, legs), suites):

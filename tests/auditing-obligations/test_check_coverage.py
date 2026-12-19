@@ -140,8 +140,8 @@ class VouchVerifyTest(unittest.TestCase):
         fx.tsv(d / "VERDICTS.tsv", fx.VERDICT_COLUMNS, fx.good_verdicts())
         (d / "REPORT.md").write_text(fx.report_for(fx.REGISTER, fx.good_verdicts()))
         report = str(d / "REPORT.md")
-        receipt = json.loads(subprocess.check_output(["vouch", "check", report, "--json", "--by", "author"], env=env))
-        answers = {role: dict(reader=role, file_sha256=receipt["sha256"], verdict="pass",
+        receipt = json.loads(subprocess.check_output(["vouch", "check", report, "--json", "--by", "author", "--writer-model", "opus"], env=env))
+        answers = {role: dict(reader=role, model="gemini-4-neon", file_sha256=receipt["sha256"], verdict="pass",
                               sources=[], cleared=list(receipt["sections"]), findings=[]) for role in ("precision", "recall")}
         subprocess.run(["vouch", "judge", report, "--submission", receipt["submission"]],
                        input=json.dumps(answers), text=True, env=env, check=True)

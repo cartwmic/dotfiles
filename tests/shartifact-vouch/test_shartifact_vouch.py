@@ -347,8 +347,8 @@ class Publisher(Base):
         source.write_text("approved")
         self.doc.write_text('input.txt:1 "approved"')
         receipt = json.loads(subprocess.check_output(
-            [binary, "check", self.doc, "--json", "--by", "author"], env=self.env()))
-        answers = {role: dict(reader=role, file_sha256=receipt["sha256"], verdict="pass",
+            [binary, "check", self.doc, "--json", "--by", "author", "--writer-model", "opus"], env=self.env()))
+        answers = {role: dict(reader=role, model="gemini-4-neon", file_sha256=receipt["sha256"], verdict="pass",
                               cleared=["1"], sources=[str(source)], findings=[]) for role in ("precision", "recall")}
         subprocess.run([binary, "judge", self.doc, "--submission", receipt["submission"]],
                        text=True, input=json.dumps(answers), env=self.env(), check=True)
