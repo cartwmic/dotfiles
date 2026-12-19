@@ -61,6 +61,7 @@ same([asks.length, sends().length-before, calls(triageCalls).length], [0,0,0], '
 reset();
 setSendMode('ok');
 const before = sends().length;
+process.env.WATCHDOG_LEDGER_BIN = fakeBin('empty-ledger', 'echo "[]"');
 const deliveries = ['watchdog-alert', 'plan-repeat', 'liveness', 'quiet'].map(kind => ({
   kind, marker:kind, dest:'coord-thread', attempt:1, anchor:'unknown', outcome:'pending',
   sentAt:Date.now() - (kind === 'quiet' ? 25 : 1)*HOUR, body:'stale', items:['ledger:closed']
@@ -70,6 +71,40 @@ fs.writeFileSync(path.join(opsDir,'watchdog-alerted.json'), JSON.stringify({deli
 const {result} = await runAsync(WD, {});
 same([result.outcome, result.candidateCount], ['receipt-unconfirmed',0], 'only the card diagnostic remains');
 same([asks.length, sends().length-before, calls(triageCalls).length], [0,0,0], 'no stale retry or follow-up card');
+""" + WATCHDOG_END)
+
+    def test_liveness_delivery_requires_a_confirmed_resolution(self):
+        run_harness("liveness-receipts", WATCHDOG_SETUP + r"""
+reset();
+const file = path.join(opsDir, 'watchdog-alerted.json');
+const now = Date.now();
+const deliveries = ['liveness', 'main-escalation'].map(kind => ({
+  kind, marker:kind, dest:'coord-thread', attempt:1, anchor:'unknown', outcome:'pending',
+  sentAt:now-60000, body:'still waiting', items:['ledger:closed','ledger:waiting']
+}));
+fs.mkdirSync(opsDir, {recursive:true});
+fs.writeFileSync(file, JSON.stringify({deliveries}));
+const statuses = () => JSON.parse(fs.readFileSync(file, 'utf8')).deliveries.map(d => d.outcome);
+const pending = ['pending','pending'];
+process.env.WATCHDOG_LEDGER_BIN = fakeBin('failed-ledger', 'exit 1');
+same((await watchdogMod.scanCandidates(now)).sourceStatus, 'ledger=error', 'failed ledger read');
+same(statuses(), pending, 'read failure cannot resolve a delivery');
+process.env.WATCHDOG_LEDGER_BIN = fakeBin('empty-ledger', 'echo "[]"');
+process.env.STEWARD_WATCHDOG_LIVENESS = '0';
+await watchdogMod.scanCandidates(now);
+same(statuses(), pending, 'disabled liveness cannot resolve a delivery');
+delete process.env.STEWARD_WATCHDOG_LIVENESS;
+process.env.WATCHDOG_LEDGER_BIN = fakeBin('unknown-thread', `case "$2" in
+ workstreams) echo '[{"name":"waiting","pane":"t3:unknown"}]' ;;
+ asks) echo '[]' ;;
+esac`);
+process.env.WATCHDOG_T3_BIN = fakeBin('unreadable-thread', 'exit 2');
+const unknown = await watchdogMod.scanCandidates(now);
+if (!unknown.details.some(d => d.includes('thread-read ledger:waiting'))) fail('missing unreadable thread evidence');
+same(statuses(), pending, 'one unknown item keeps both notices pending');
+process.env.WATCHDOG_LEDGER_BIN = fakeBin('empty-ledger', 'echo "[]"');
+await watchdogMod.scanCandidates(now);
+same(statuses(), ['superseded','superseded'], 'a clean empty ledger settles both');
 """ + WATCHDOG_END)
 
     def test_owner_command_pins_only_the_current_park_across_cold_starts(self):
@@ -90,6 +125,43 @@ for (let i=0; i<2; i++) {
 }
 same([asks.length, sends().length-before], [0,0], 'no stale owner notifications');
 """ + WATCHDOG_END)
+
+    def test_owner_command_survives_a_ledger_rename(self):
+        run_harness("renamed-owner-park", WATCHDOG_SETUP + r"""
+reset();
+const parked_at = iso(90*24*HOUR);
+const park = {id:17, name:'renamed', status:'parked', pane:'t3:lead', parked_at, parked_why:'waiting'};
+execFileSync('python3', [path.resolve(wfDir, '../../dot_local/bin/executable_gate-park'), '--owner', 'original',
+  '--id', String(park.id), '--parked-at', parked_at]);
+process.env.WATCHDOG_LEDGER_BIN = fakeBin('ledger', `case "$2" in
+ workstreams) echo '${JSON.stringify([park])}' ;;
+ asks) echo '[]' ;;
+esac`);
+const found = await watchdogMod.scanCandidates(Date.now());
+same([found.livenessItems, found.livenessFlagged, found.sourceErrors], [1,0,0], 'the numeric ledger id survives a rename');
+const log = logRows().find(row => row.outcome === 'owner-hold-recorded');
+if (log.id === String(park.id) || log.workstream_id !== String(park.id)) fail('workstream id must not overwrite the log event id');
+""" + WATCHDOG_END)
+
+    def test_authoritative_state_holds_and_legacy_spellings(self):
+        run_harness("state-owner-park", r"""
+const {holdSnapshot} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const at = Date.parse('2026-01-01T00:00:00Z'), now = at + 90*86400000;
+const prior = {'state:mcp:lead':String(at)};
+const held = (note, rows=[]) => [...holdSnapshot([], note, now, prior, rows).threads];
+for (const heading of ['Owner held', 'Owner-held', 'Owner   held', 'Owner - held']) {
+  same(held('- **'+heading+':** `t3:mcp:lead`'), ['mcp:lead'], heading);
+}
+const record = {name:'mcp:lead', owner_hold:true, parked_at:new Date(at).toISOString()};
+same(held('- **Parked:** `mcp:lead`', [record]), ['mcp:lead'], 'named hold survives the agent cap');
+same(held('- **Waiting:** `mcp:lead`', [{...record, name:'other', thread:'t3:mcp:lead'}]), ['mcp:lead'], 'explicit thread needs no heading');
+same(held('- **Parked:** `mcp:lead`'), [], 'unmarked state park expires');
+same(held('', [record]), [], 'removing the state entry releases it');
+const park = {name:'  work  ', id:17, pane:'t3:x', parked_at:record.parked_at, status:'parked', parked_why:'waiting'};
+same([...holdSnapshot([park], '', now, {}, [{...record,name:'work'}]).threads], ['x'], 'trim legacy names');
+same([...holdSnapshot([park], '', now, {}, [{...record,id:'17',parked_at:new Date(at-1).toISOString()}]).threads], [], 'id still needs the exact event');
+console.log(JSON.stringify({ok:true}));
+""")
 
     def test_hold_expiry_authorship_and_cleanup(self):
         run_harness("hold-expiry", r"""

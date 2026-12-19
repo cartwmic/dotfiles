@@ -1258,10 +1258,14 @@ function ledgerItems(rows: unknown[], prior: Record<string, string>, holds: Reco
     const w = row as Record<string, unknown>;
     if (str(w.closed_at) || str(w.status).toLowerCase() === "done") return;
     const owner = [w.pane, w.conversation].map(stripT3Prefix).filter(Boolean);
-    const id = `ledger:${str(w.name) || `row-${index + 1}`}`;
+    const name = str(w.name);
+    const id = `ledger:${name || `row-${index + 1}`}`;
     const parkedAt = Date.parse(str(w.parked_at));
     const unparkedAt = Date.parse(str(w.unparked_at));
-    const marked = holds.some(h => h.owner_hold === true && h.name === w.name && Date.parse(str(h.parked_at)) === parkedAt);
+    // Ledger IDs are numeric on some hosts. Older hold records have only the workstream name.
+    const ledgerId = String(w.id ?? "").trim();
+    const marked = holds.some(h => h.owner_hold === true && Date.parse(str(h.parked_at)) === parkedAt &&
+      ((ledgerId !== "" && String(h.id ?? "").trim() === ledgerId) || (name !== "" && str(h.name) === name)));
     const byOwner = marked || ownerAuthored(w, prior[id]);
     const park = str(w.status).toLowerCase() === "parked" && Number.isFinite(parkedAt)
       && (!str(w.unparked_at) || parkedAt > unparkedAt) && (byOwner || (str(w.parked_why) && owner.length));
@@ -1273,21 +1277,29 @@ function ledgerItems(rows: unknown[], prior: Record<string, string>, holds: Reco
   return items;
 }
 
-// The Coordinator's hand-over uses one Markdown list item with literal thread ids or ledger names in backticks.
-// Accept the existing "Intentionally parked (do not wake ...):" heading. Ordinary prose never parks work.
-// Explicit "- **Owner-held:** `thread-id`" entries last until removed. Coordinator parks retain their original 24 h clock.
+// State-only holds last while their backticked reference is listed. An explicit record supplies
+// authorship independently of the heading. Legacy owner headings are still accepted.
 export function holdSnapshot(rows: unknown[], state: string, now: number, prior: Record<string, string>, ownerHolds: Record<string, unknown>[] = []) {
   const items = ledgerItems(rows, prior, ownerHolds);
   const threads = new Set<string>();
   const heldItems = new Set<string>();
   const anchors: Record<string, string> = {};
   const parked = new Map<string, boolean>();
-  for (const line of state.split(/\r?\n/)) {
-    const match = /^\s*[-*] \*\*(Intentionally parked|Parked|Owner-held)(?: \([^)]*\))?:\*\*\s*(.*)$/i.exec(line);
-    if (!match) continue;
-    for (const [, ref] of match[2].matchAll(/`([^`]+)`/g)) {
+  const stateOwners = new Set<string>();
+  for (const hold of ownerHolds) {
+    if (hold.owner_hold !== true || hold.id != null) continue;
+    for (const ref of [hold.name, hold.thread]) {
       const id = stripT3Prefix(ref);
-      if (THREAD_ID_RE.test(id)) parked.set(id, parked.get(id) || match[1].toLowerCase() === "owner-held");
+      if (id) stateOwners.add(id);
+    }
+  }
+  for (const line of state.split(/\r?\n/)) {
+    if (!/^\s*[-*]\s+/.test(line)) continue;
+    const heading = /^\s*[-*]\s+\*\*(Intentionally parked|Parked|Owner[-\s]+held)(?: \([^)]*\))?:\*\*/i.exec(line);
+    for (const [, ref] of line.matchAll(/`([^`]+)`/g)) {
+      const id = stripT3Prefix(ref);
+      if (!THREAD_ID_RE.test(id) || (!heading && !stateOwners.has(id))) continue;
+      parked.set(id, parked.get(id) || stateOwners.has(id) || /^owner/i.test(heading?.[1] ?? ""));
     }
   }
   const active = (key: string, at: number, byOwner: boolean, item?: LedgerItem) => {
@@ -1358,7 +1370,7 @@ async function threadLiveState(t3Bin: string, id: string): Promise<"live" | "idl
 const STALL_FLAG_KINDS = new Set(["missing-handoff", "hold-expired"]);
 const evidenceHash = (evidence: string): string => createHash("sha256").update(evidence).digest("hex").slice(0, 16);
 // `dest` is the configured Coordinator thread (readThreadId), the destination a flag's notice is keyed to.
-async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnType<typeof watchdogPaths>, now: number, alerted: Alerted, askRefs: Set<string> = new Set(), dest = ""): Promise<{ open: string[]; fresh: string[]; cleared: string[]; errors: string[]; early: string[] }> {
+async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnType<typeof watchdogPaths>, now: number, alerted: Alerted, askRefs: Set<string> = new Set(), dest = ""): Promise<{ open: string[]; unknown: Set<string>; fresh: string[]; cleared: string[]; errors: string[]; early: string[] }> {
   const since = now - stallMinutes() * 60_000;
   const stallMs = stallMinutes() * 60_000;
   // Trust 2.2a liveness false alert: each stall flag still saved (open now, or cleared by this pass), with its tasks and alert time. The tasks come from the saved flag (`<kind>|<tasks>|coordinator`), read before this pass rewrites it.
@@ -1431,7 +1443,7 @@ async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnT
     delete alerted.liveness[id];
     cleared.push(id);
   }
-  return { open, fresh, cleared, errors, early: [...early] };
+  return { open, unknown, fresh, cleared, errors, early: [...early] };
 }
 
 // Threads waiting at an open gate or decision are not stalled.
@@ -1541,7 +1553,7 @@ function mutateDeliveries(file: string, fn: (list: DeliveryRecord[]) => void): v
 }
 
 // Later scans: each pending send is read back. Not confirmed after 30 minutes: log readback-failed, count it, and retry once with a fresh marker.
-async function readbackPass(found: Candidates, deliveries: DeliveryRecord[], live: string[]): Promise<void> {
+async function readbackPass(found: Candidates, deliveries: DeliveryRecord[], unresolved: ReadonlySet<string> | undefined): Promise<void> {
   const p = commonPaths();
   const now = watchdogNow();
   for (const d of deliveries) {
@@ -1556,8 +1568,10 @@ async function readbackPass(found: Candidates, deliveries: DeliveryRecord[], liv
     });
     // Old delivery records can outlive their scan, or refer to a park that has since been confirmed.
     const retired = !WATCHDOG_KINDS.has(d.kind) && d.kind !== "coordinator-reply";
-    const resolved = (d.kind === "liveness" || d.kind === "main-escalation") && !d.items?.some(id => live.includes(id));
-    if (retired || resolved || now - d.sentAt >= DELIVERY_KEEP_MS) {
+    const tracksLiveness = d.kind === "liveness" || d.kind === "main-escalation";
+    const resolved = tracksLiveness && unresolved !== undefined && d.items?.length && d.items.every(id => !unresolved.has(id));
+    const expired = !tracksLiveness && now - d.sentAt >= DELIVERY_KEEP_MS;
+    if (retired || resolved || expired) {
       set("superseded");
       appendWorkflowLog("watchdog-hourly", "superseded", d.marker, { action: "watchdog-readback", kind: d.kind });
       continue;
@@ -1764,6 +1778,8 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
 
   let ownerWaits: OwnerWaits | undefined;
   let liveStanding: string[] = [];
+  // Only a completed scan can establish absence. Unknown threads keep their receipts, without escalating.
+  let unresolved: Set<string> | undefined;
   const ledgerSrc = await ledgerWorkstreamsSource(p.ledgerBin);
   let state = "";
   let stateOk = true;
@@ -1846,6 +1862,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
           const lines = live.fresh.map((id) => `- ${id}: ${freshWhy.get(id) ?? ""}`);
           await deliverNotice("liveness", coordinatorNow, `Watchdog liveness: ${live.fresh.length} new or changed flag(s).\n${lines.join("\n")}\nNothing was restarted, answered or sent to a busy owner.`, 1, { items: live.fresh });
         }
+        if (!asksRead.failed && !gates.error) unresolved = new Set([...live.open, ...live.unknown]);
       } catch (err) {
         found.sourceErrors += 1;
         found.details.push(`source-error liveness: ${String((err as Error).message ?? err).split("\n")[0]}`);
@@ -1856,7 +1873,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
   // Check only earlier sends, once this scan knows which liveness flags still stand.
   if (!watchdogCheckOff("STEWARD_WATCHDOG_READBACK")) {
     try {
-      await readbackPass(found, alerted.deliveries ?? [], liveStanding);
+      await readbackPass(found, alerted.deliveries ?? [], unresolved);
     } catch (err) {
       crash("read-back", err);
     }
