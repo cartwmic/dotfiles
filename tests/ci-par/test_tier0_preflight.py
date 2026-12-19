@@ -1,0 +1,123 @@
+"""Drive the deployed preflight and the selected-suite entry point in disposable Git repositories."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+PREFLIGHT = Path("dot_local/share/agent-harness/workflow_clients/tier0-preflight.py")
+CONFIG = Path("scripts/tier0-preflight.json")
+
+
+class Preflight(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name)
+        self.repo = self.state / "repo with spaces"
+        self.repo.mkdir()
+        self.log = self.state / "logs/runs.jsonl"
+        self.env = dict(os.environ, XDG_STATE_HOME=str(self.state), TIER0_PREFLIGHT_LOG=str(self.log),
+                        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        self.env.pop("TIER0_PREFLIGHT_SKIP", None)
+        self.git("init", "-q", "-b", "main")
+        (self.repo / "README").write_text("clean\n")
+        self.commit()
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", *args],
+                                       cwd=self.repo, env=self.env, text=True).strip()
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("commit", "-qm", "snapshot")
+
+    def check(self, *args, caught=(), bypass=False, suite=False):
+        cmd = ["scripts/ci-suite", "tests/absent"] if suite else [sys.executable, "-IB", ROOT / PREFLIGHT, *args]
+        before = self.log.read_text().splitlines() if self.log.exists() else []
+        env = dict(self.env)
+        if bypass:
+            env["TIER0_PREFLIGHT_SKIP"] = "1"
+        result = subprocess.run(cmd, cwd=self.repo, env=env, text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, int(bool(caught)), result.stderr)
+        after = self.log.read_text().splitlines()
+        self.assertEqual(after[:-1], before)
+        row = json.loads(after[-1])
+        self.assertEqual(row["outcome"], "bypassed" if bypass else "failed" if caught else "passed")
+        self.assertCountEqual(row["caught"], caught)
+        self.assertIsInstance(row["elapsed_ms"], int)
+        for name in caught:
+            self.assertIn(name, result.stderr)
+        return result.stderr
+
+    def test_generic_repository_checks_the_whole_branch_and_logs_bypass(self):
+        base = self.git("rev-parse", "HEAD")
+        self.check("--base", base)
+        (self.repo / "README").write_text("bad " + "\n")
+        self.commit()
+        (self.repo / "later").write_text("clean\n")
+        self.commit()
+        self.check("--base", base, caught=["git-diff"])
+        self.check("--base", base, bypass=True)
+        self.check("--base", base, caught=["git-diff"])
+
+    def test_git_checks_index_and_worktree_without_staging_anything(self):
+        new = self.repo / "new file"
+        new.write_text("bad " + "\n")
+        self.check(caught=["git-diff"])
+        new.unlink()
+        path = self.repo / "README"
+        path.write_text("bad " + "\n")
+        self.check(caught=["git-diff"])
+        self.git("add", "README")
+        path.write_text("clean\n")
+        self.check(caught=["git-diff"])
+        self.assertEqual(self.git("status", "--porcelain"), "MM README")
+
+    def test_real_selected_suite_stops_on_all_three_rules(self):
+        # Copy tracked files, including each enforcer path checked by rule_tiers.
+        names = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT, text=True)
+        for name in names.split("\0")[:-1]:
+            dest = self.repo / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / name, dest, follow_symlinks=False)
+        self.git("add", "-A")
+        self.git("commit", "--amend", "-qm", "initial checkout")
+        self.check()
+        (self.repo / "tests/test_wait.py").write_text("import time\ntime.s" "leep(2)\n")
+        bad_id = "S-LEAD-" + "999999"
+        with (self.repo / "dot_local/share/agent-harness/seats/lead.md").open("a") as f:
+            f.write(f"\nSee {bad_id}.\n")
+        (self.repo / "README").write_text("bad " + "\n")
+        errors = self.check(suite=True, caught=["timing-waits", "seat-rules", "seat-policy", "git-diff"])
+        self.assertIn("tests/test_wait.py", errors)
+        self.assertIn(f"cites {bad_id}", errors)
+        self.assertIn("cites a bare rule id", errors)
+        self.assertIn("trailing whitespace", errors)
+
+    def test_base_rules_cannot_disappear_or_escape_the_repo(self):
+        (self.repo / CONFIG.parent).mkdir()
+        (self.repo / CONFIG).write_text(json.dumps({"timing": ["scripts/lint-timing-waits"]}))
+        shutil.copy2(ROOT / "scripts/lint-timing-waits", self.repo / "scripts")
+        self.commit()
+        base = self.git("rev-parse", "HEAD")
+        (self.repo / CONFIG).write_text(json.dumps({"different": ["scripts/lint-timing-waits"]}))
+        self.check("--base", base, caught=["config"])
+        (self.repo / CONFIG).unlink()
+        self.check("--base", base, caught=["config"])
+        (self.repo / "outside").symlink_to(ROOT / "scripts/lint-timing-waits")
+        (self.repo / CONFIG).write_text(json.dumps({"timing": ["scripts/lint-timing-waits"], "extra": ["outside"]}))
+        self.check("--base", base, caught=["config"])
+
+    def test_malformed_config_is_a_recorded_failure(self):
+        (self.repo / CONFIG.parent).mkdir()
+        (self.repo / CONFIG).write_text("{")
+        self.check(caught=["config"])
+
+
+if __name__ == "__main__":
+    unittest.main()

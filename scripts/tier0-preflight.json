@@ -1,0 +1,5 @@
+{
+  "timing-waits": ["scripts/lint-timing-waits", "--baseline", "scripts/lint-timing-waits.baseline"],
+  "seat-rules": ["tests/vouch/rule_tiers.py", "check"],
+  "seat-policy": ["tests/vouch/test_seat_rules.py", "SeatRules"]
+}

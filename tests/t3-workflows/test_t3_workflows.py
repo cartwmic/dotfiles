@@ -3527,7 +3527,7 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 # The normal run checks pragmatism before the existing reviewers, with no extra agents.
-NORMAL_STEPS = ["resolve-thread", "load-seat-models", "resolve-bar", "plane-start", "write-plan-file-x", "mark-explore-start", "usage-explore-and-plan", "log-explore", "read-plan-file-x", "check-plan", "mark-plan-check-start", "usage-plan-check-opus", "usage-plan-check-neon", "log-plan-check", "write-plan-artifact", "plane-progress-plan-artifact", "log-plan-gate", "check-worktree-preconditions", "mark-implement-start", "plane-progress-build-started", "usage-implement", "resolve-worktree", "check-worktree-base", "log-implement", "commit-work", "capture-proof", "usage-checkin-c1-opus", "usage-checkin-c1-neon", "log-checkin-c1", "verify-change", "tree-baseline", "pragmatism", "mark-review-start", "usage-diff-review-opus", "usage-diff-review-neon", "check-review-deferrals", "log-review", "plane-progress-diff-review", "agent-reports-read", "final-tree-check", "write-change-record", "plane-progress-completed", "record-completion", "log-usage-total", "plane-close", "notify-run-end"]
+NORMAL_STEPS = ["resolve-thread", "load-seat-models", "resolve-bar", "plane-start", "write-plan-file-x", "mark-explore-start", "usage-explore-and-plan", "log-explore", "read-plan-file-x", "check-plan", "mark-plan-check-start", "usage-plan-check-opus", "usage-plan-check-neon", "log-plan-check", "write-plan-artifact", "plane-progress-plan-artifact", "log-plan-gate", "check-worktree-preconditions", "mark-implement-start", "plane-progress-build-started", "usage-implement", "resolve-worktree", "check-worktree-base", "log-implement", "commit-work", "tier0-preflight", "capture-proof", "usage-checkin-c1-opus", "usage-checkin-c1-neon", "log-checkin-c1", "verify-change", "tree-baseline", "pragmatism", "mark-review-start", "usage-diff-review-opus", "usage-diff-review-neon", "check-review-deferrals", "log-review", "plane-progress-diff-review", "agent-reports-read", "final-tree-check", "write-change-record", "plane-progress-completed", "record-completion", "log-usage-total", "plane-close", "notify-run-end"]
 NORMAL_CALLS = ["explore-and-plan", "plan-check-opus", "plan-check-neon", "implement", "checkin-c1-opus", "checkin-c1-neon", "diff-review-opus", "diff-review-neon"]
 
 
@@ -3589,6 +3589,25 @@ runScenario(async () => {
 
     def test_change_adopt_gaps_owner_blank_sign_off_reason_records_nothing(self):
         run_harness("adopt-gaps-blank", ADOPT_GAPS_BLANK_JS)
+
+    def test_change_rejects_a_committed_fault_before_proof_checkin_or_diff_review(self):
+        run_harness("tier0-fault", CHANGE_COMMON + r"""
+runScenario(async () => {
+  scripted({ implement: writes('bad.txt', 'trailing space ' + '\n') });
+  const p = changePayload(repo, { ownerIntent: 'Keep the file clean', verifyCommand: 'touch proof-started' });
+  const r = await runAsync('change', p);
+  same(r.result.outcome, 'verify-failed', 'a deterministic error ends the run');
+  if (!r.result.summary.includes('git-diff') || !r.result.summary.includes('bad.txt')) fail(r.result.summary);
+  same(stepNames.includes('capture-proof'), false, 'proof was never scheduled');
+  same(fs.existsSync(path.join(r.result.worktreePath, 'proof-started')), false, 'verify command did not run');
+  same(names(r.calls).filter(n => /^(checkin-|diff-review-)/.test(n)), [], 'no review of a broken head');
+  same(fs.existsSync(recordFileFor(p.name)), false, 'no accepted record');
+  const row = JSON.parse(fs.readFileSync(path.join(tmpState, 'agent-ops/tier0-preflight.jsonl'), 'utf8'));
+  same([row.outcome, row.caught, row.head], ['failed', ['git-diff'], gitIn(r.result.worktreePath, 'rev-parse', 'HEAD').trim()], 'the failing head was logged');
+  dropWorktree(repo, r.result);
+  console.log(JSON.stringify({ ok: true }));
+});
+""")
 
     def test_change_normal_run_record_shape_step_sequence_and_merge_gate_path_unchanged(self):
         out = run_harness("normal-steps", NORMAL_STEPS_JS)

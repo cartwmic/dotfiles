@@ -1,6 +1,6 @@
 // Native T3 workflow: change lifecycle (M6, hardened in F1.0, seat models from ~/.config/agent-harness/seat-models.json in F1.2, locks added in Phase 3 slice 1a).
 // Order: Coordinator thread -> seat models -> the repo's bar -> vouch lock -> comment-sync -> Plane start (guard and claim) -> explore -> intent gate (agent-check, every configured reviewer, a repair loop the churn judge governs, then the owner) -> readable intent artifact -> approval (shared; revise sends the owner's reason back to the planner for another round) -> isolated worktree -> implement
-//        -> loop { commit -> proof -> dropped-asks check-in by fresh readers -> verify -> dual diff review -> repair loop the churn judge governs } -> change record.
+//        -> loop { commit -> Tier 0 -> proof -> dropped-asks check-in by fresh readers -> verify -> dual diff review -> repair loop the churn judge governs } -> change record.
 // Models come from ~/.config/agent-harness/seat-models.json: no model id is written in this file. A missing or invalid file fails the run closed before any agent starts.
 // The bar comes from ~/.local/share/agent-harness/seats/bars.json by the repo's `origin` remote, never from the caller (a `bar` in the payload is ignored); an unknown repo ends the run `bar-unknown` before any agent starts.
 // Every ask goes through `askOwner` (workflow_clients/ask-owner.ts), which sends a notice to the Coordinator thread first, and so does the run's end. The thread is `notifyThreadId`, else env AGENT_COORDINATOR_THREAD_ID,
@@ -2587,7 +2587,7 @@ workflow(
         adoptIntentApprovedBy = inheritedIntentApproval ? "inherited-record" : "personal-bar";
       }
     }
-    // The proof loop. Each pass: commit what the builder left, capture the proof, run the dropped-asks check-in (when there is an owner intent and the head is one no check-in has covered),
+    // The proof loop. Each pass: commit what the builder left, run Tier 0, capture the proof, run the dropped-asks check-in (when there is an owner intent and the head is one no check-in has covered),
     // verify, then the dual diff review. A check-in gap or a failed review starts a builder fix round. The first round of each kind fixes at once; from the second, `agent-check churn` judges the round against the
     // ones before (gaps and review keep separate rounds): progress fixes again, churn or "cannot tell" asks the owner (through the Coordinator thread). A time budget per kind stops a judge that never says churn.
     // Names never collide: `fixRounds` only goes up and suffixes every re-run step (`-f<n>`), and `checkinSeq` only goes up and numbers every check-in (`checkin-c<seq>-<reviewer>`).
@@ -2771,6 +2771,20 @@ workflow(
           }
         }
       }
+
+      // Every committed revision, including repairs and adoptions, must pass before proof or a check-in starts.
+      const preflight = yield* step(
+        `tier0-preflight${sfx}${reSfx}`,
+        { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
+        Effect.gen(function* () {
+          const script = path.join(os.homedir(), ".local/share/agent-harness/workflow_clients/tier0-preflight.py");
+          const result = yield* Effect.promise(() =>
+            runCommand("python3", ["-IB", script, "--base", baseSha], { cwd: workDir, timeout: 30_000 }));
+          const detail = result.timedOut ? "Tier 0 preflight timed out" : result.stderr.trim() || "Tier 0 preflight could not start";
+          return { ok: result.code === 0, detail: detail.slice(0, 1500) };
+        }),
+      );
+      if (!preflight.ok) return yield* endWith("verify-failed", preflight.detail, workDir, wt.branch);
 
       // Capture once per check-in. The check-in reads the output and verify-change gates on the same result.
       const suiteInput = { workDir, head, base: baseSha, timeoutMs: verifyTimeoutMs, runId: t3RunId ?? "", stage: "capture-proof" + sfx + reSfx };
