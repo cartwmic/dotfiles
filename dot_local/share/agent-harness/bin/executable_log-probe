@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """log-probe: does a command leave a record that survives the terminal? (design principle 14)
 
-usage: log-probe [--expect REGEX] [--seed DIR] [--watch DIR ...] [--env NAME=VALUE ...] [--timeout SECONDS] [--keep] -- COMMAND [ARGS ...]
+usage: log-probe [--changed] [--expect REGEX] [--seed DIR] [--watch DIR ...] [--env NAME=VALUE ...] [--timeout SECONDS] [--keep] -- COMMAND [ARGS ...]
 
 Runs COMMAND once in a scratch HOME (an empty temporary directory, also the XDG state, data, config and cache
 folders) and reports every line in a file the run created or grew there. The run passes when at least one such
@@ -10,6 +10,9 @@ not count: principle 14 says screen output, stderr and an exit code alone are no
 COMMAND is shown but never judged, so a refusal path (a command that exits 3 on purpose) is probed the same way
 as a success.
 
+  --changed        personal profile: probe one changed action. Require at least one new, complete line in
+                   $XDG_STATE_HOME/coordinator/actions.jsonl or a watched actions.jsonl. Every new line there
+                   must meet ACTIONLOG-CONTRACT.md. Use --expect to identify a particular action or outcome.
   --expect REGEX   at least one appended JSON line must match REGEX (Python re.search on the raw line): use it to
                    probe one path, for example the line a refusal writes: --expect '"outcome": *"refused"'
   --seed DIR       copy the contents of DIR into the scratch HOME first (a kit, a config file, a fake node): the
@@ -93,7 +96,7 @@ def snapshot(root):
     return found
 
 
-def appended(roots, before, after):
+def appended(before, after, *, actions_only=False):
     """[(path, how, bytes)] for each file a run created or grew: the new bytes only."""
     out = []
     for path, size in sorted(after.items()):
@@ -102,10 +105,16 @@ def appended(roots, before, after):
             continue
         try:
             with open(path, "rb") as handle:
-                handle.seek(old or 0)
+                if old and actions_only:
+                    handle.seek(old - 1)
+                    if handle.read(1) != b"\n":
+                        raise ValueError("action appended to an unfinished line")
+                else:
+                    handle.seek(old or 0)
                 out.append((path, "new" if old is None else "appended", handle.read()))
         except OSError:
-            pass
+            if actions_only:
+                raise ValueError("cannot read action log")
     return out
 
 
@@ -123,6 +132,25 @@ def json_lines(data):
         if isinstance(value, dict):
             found.append((text, value))
     return found
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return fields
+
+
+def action_lines(data, validate):
+    """Unlike a general probe, never skip a malformed or unfinished action."""
+    if not data.endswith(b"\n"):
+        raise ValueError("missing final newline")
+    lines = []
+    for raw in data[:-1].decode("utf-8").split("\n"):
+        value = json.loads(raw, object_pairs_hook=unique_fields)
+        validate(value)
+        lines.append((raw, value))
+    return lines
 
 
 def has_time(value):
@@ -147,6 +175,8 @@ def write_own_log(real_state, run, started):
             "records": run["records"],
             "duration_s": round(time.time() - started, 2),
         }
+        if run.get("changed"):
+            line["changed"] = True
         if run["reason"]:
             line["reason"] = run["reason"]
         if run["copied"]:
@@ -197,6 +227,8 @@ def probe(argv, run):
             break
         if a == "--keep":
             keep = True
+        elif a == "--changed":
+            run["changed"] = True
         elif a in ("--expect", "--seed", "--watch", "--env", "--timeout"):
             if not args:
                 usage("%s needs a value" % a)
@@ -228,6 +260,13 @@ def probe(argv, run):
             usage("unknown option %s (put the command after --)" % a)
     if not command:
         usage("no command: give it after --")
+    strict = run.get("changed", False)
+    if strict:
+        helpers = Path(__file__).resolve().parents[1] / "change"
+        if not (helpers / "actionlog.py").is_file():
+            usage("--changed requires the personal profile's change/actionlog.py")
+        sys.path.insert(0, str(helpers))
+        from actionlog import validate_action
     if seed is not None and not os.path.isdir(seed):
         usage("--seed %s is not a folder" % seed)
     for folder in watch:
@@ -264,21 +303,33 @@ def probe(argv, run):
         after = {}
         for root in roots:
             after.update(snapshot(root))
-        changed = appended(roots, before, after)
-
         print("log-probe: ran %s (exit %d); scratch HOME %s" % (" ".join(command)[:200], exit_code, home))
         print("log-probe: it printed %d bytes on stdout and %d on stderr; neither is a record (principle 14)" % (len(done.stdout), len(done.stderr)))
         records = []
-        for path, how, data in changed:
-            lines = json_lines(data)
-            shown = path[len(home) + 1:] if path.startswith(home + os.sep) else path
-            if lines:
-                for raw, value in lines:
-                    records.append((shown, raw, value))
-                    print("log-probe: record in %s (%s): %s" % (shown, how, raw[:SHOW] + ("..." if len(raw) > SHOW else "")))
-            else:
-                print("log-probe: %s changed (%s, %d bytes) but holds no JSON line, so it is not a structured record" % (shown, how, len(data)))
+        if strict:
+            target = Path(env["XDG_STATE_HOME"]) / "coordinator/actions.jsonl"
+            after = {p: size for p, size in after.items() if Path(p) == target or
+                     (Path(p).name == "actions.jsonl" and not p.startswith(home + os.sep))}
+        try:
+            changes = appended(before, after, actions_only=strict)
+            for path, how, data in changes:
+                lines = action_lines(data, validate_action) if strict else json_lines(data)
+                shown = path[len(home) + 1:] if path.startswith(home + os.sep) else path
+                if lines:
+                    for raw, value in lines:
+                        records.append((shown, raw, value))
+                        print("log-probe: record in %s (%s): %s" % (shown, how, raw[:SHOW] + ("..." if len(raw) > SHOW else "")))
+                else:
+                    print("log-probe: %s changed (%s, %d bytes) but holds no JSON line, so it is not a structured record" % (shown, how, len(data)))
+        except ValueError as error:
+            run["outcome"], run["reason"] = "fail", f"invalid actions.jsonl: {error}"
+            print(f"log-probe: FAIL {run['reason']}. Write each event with append_action or appendAction.")
+            return 1
         seen = run["records"] = len(records)
+        if strict and not records:
+            run["outcome"], run["reason"] = "fail", "no new action record"
+            print("log-probe: FAIL no new actions.jsonl record. Write each event with append_action or appendAction.")
+            return 1
         copied, failed, why = copy_run_records(records, os.path.expanduser("~"))
         run["copied"] = copied
         for run_id in copied:
