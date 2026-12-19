@@ -36,6 +36,61 @@ same([asks.length, sends().length - before, calls(triageCalls).length], [0, 0, 0
 same(wdRows().filter(r => r.action === 'watchdog-delivery').length, 0, 'no attempted delivery');
 """ + WATCHDOG_END)
 
+    def test_retired_signals_are_silent(self):
+        run_harness("retired-signals", WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+const before = sends().length;
+writeJsonl(wfLog, [
+  ...['a','b'].map(run => ({workflow:'change', run, item:'old', stage:'end', outcome:'plan-failed', utc:iso(HOUR)})),
+  {workflow:'vouch', run:'old', stage:'start', file:'old.md', utc:iso(HOUR)},
+  ...Array.from({length:7}, () => ({workflow:'vouch', run:'old', stage:'round', outcome:'not-passed', utc:iso(HOUR-1)})),
+]);
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'expired failures and repair rounds');
+const clean = script.journal['scan-recent-logs'];
+for (const fields of [{churnAlerts:1}, {planRepeatNew:1}, {waiverNew:1}, {mainAlerts:1, details:'  '}, {errorsLastHour:4}]) {
+  script.replayJournal = {'scan-recent-logs': {...clean, candidateCount:1, ...fields}};
+  same((await runAsync(WD, {})).result.outcome, 'healthy', 'retired or empty replay');
+}
+same([asks.length, sends().length-before, calls(triageCalls).length], [0,0,0], 'no card, wake or triage');
+""" + WATCHDOG_END)
+
+    def test_old_deliveries_cannot_wake_a_quiet_coordinator(self):
+        run_harness("stale-notices", WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+const before = sends().length;
+const deliveries = ['watchdog-alert', 'plan-repeat', 'liveness', 'quiet'].map(kind => ({
+  kind, marker:kind, dest:'coord-thread', attempt:1, anchor:'unknown', outcome:'pending',
+  sentAt:Date.now() - (kind === 'quiet' ? 25 : 1)*HOUR, body:'stale', items:['ledger:closed']
+}));
+fs.mkdirSync(opsDir, {recursive:true});
+fs.writeFileSync(path.join(opsDir,'watchdog-alerted.json'), JSON.stringify({deliveries}));
+const {result} = await runAsync(WD, {});
+same([result.outcome, result.candidateCount], ['receipt-unconfirmed',0], 'only the card diagnostic remains');
+same([asks.length, sends().length-before, calls(triageCalls).length], [0,0,0], 'no stale retry or follow-up card');
+""" + WATCHDOG_END)
+
+    def test_owner_command_pins_only_the_current_park_across_cold_starts(self):
+        run_harness("owner-command", WATCHDOG_SETUP + r"""
+reset();
+const parked_at = iso(45*24*HOUR);
+const park = {name:'example', status:'parked', pane:'t3:lead', parked_at, updated_by:'coordinator', parked_why:'paused'};
+process.env.WATCHDOG_LEDGER_BIN = fakeBin('ledger', `case "$2" in
+ workstreams) echo '${JSON.stringify([park])}' ;;
+ asks) echo '[]' ;;
+esac`);
+const before = sends().length;
+execFileSync('python3', [path.resolve(wfDir, '../../dot_local/bin/executable_gate-park'), '--owner', park.name, '--parked-at', parked_at]);
+for (let i=0; i<2; i++) {
+  fs.rmSync(path.join(opsDir,'watchdog-alerted.json'), {force:true});
+  same((await runAsync(WD, {})).result.candidateCount, 0, 'no expiry after 45 days');
+  same(scans().pop().livenessItems, 1, 'the ledger was read');
+}
+same([asks.length, sends().length-before], [0,0], 'no stale owner notifications');
+""" + WATCHDOG_END)
+
     def test_hold_expiry_authorship_and_cleanup(self):
         run_harness("hold-expiry", r"""
 const { holdSnapshot } = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
@@ -47,6 +102,7 @@ same(initial.anchors, {'ledger:a': String(at)}, 'obsolete anchors of any kind pr
 const edited = {...park, parked_at:new Date(at+day-1).toISOString()};
 same([...holdSnapshot([edited], '', at+day-1, initial.anchors).threads], ['x'], 'agent held until cap');
 same([...holdSnapshot([edited], '', at+day, initial.anchors).threads], [], 'editing cannot renew the cap');
+same([...holdSnapshot([park], '- **Owner-held:** `x`', at+day, {}).threads], [], 'a heading cannot promote an agent park');
 const owner = {...park, updated_at:park.parked_at, updated_by:'Michael'};
 same([...holdSnapshot([owner], '', at+3*day, initial.anchors).threads], ['x'], 'owner park remains');
 same([...holdSnapshot([{...owner,updated_at:new Date(at+1).toISOString()}], '', at+3*day, initial.anchors).threads], [], 'later owner edit does not claim the park');
@@ -64,6 +120,10 @@ const iso = offset => new Date(at + offset).toISOString();
 const park = {name:'work', pane:'t3:old', status:'parked', parked_at:iso(0), parked_why:'waiting',
   parked_by:'  ', updated_at:iso(0), updated_by:'Michael'};
 const initial = holdSnapshot([park], '', at, {});
+const explicit = {...park, owner_hold:true, updated_by:'agent', parked_why:''};
+same([...holdSnapshot([explicit], '', at+45*day, {}).heldItems], ['ledger:work'], 'explicit owner field needs no prose');
+const event = [{name:'work', parked_at:iso(0), owner_hold:true}];
+same([...holdSnapshot([{...park,updated_by:'agent'}], '', at+45*day, {}, event).threads], ['old'], 'event-specific hold');
 const moved = {...park, pane:'t3:new', updated_at:iso(10), updated_by:'Coordinator'};
 for (const [row, prior] of [[moved,initial.anchors], [{...moved,parked_by:' Michael '},{}], [{...moved,owner_held:true},{}]]) {
   const snap = holdSnapshot([row], '', at+2*day, prior);
@@ -76,6 +136,7 @@ const paused = holdSnapshot([released], note, at+day+1, initial.anchors);
 same([...paused.threads], ['new'], 'a new Coordinator hold starts after release');
 same([...holdSnapshot([released], note, at+2*day+1, paused.anchors).threads], [], 'stale parked_by grants no indefinite hold');
 const repark = {...moved,unparked_at:iso(day),parked_at:iso(day+1)};
+same([...holdSnapshot([repark], '', at+45*day, {}, event).threads], [], 'an old command cannot grant the next park');
 const fresh = holdSnapshot([repark], '', at+day+1, initial.anchors);
 same([...fresh.threads], ['new'], 'a re-park after a release starts a new clock');
 same([...holdSnapshot([repark], '', at+2*day+1, fresh.anchors).threads], [], 'the old owner marker does not cross events');
@@ -85,7 +146,11 @@ console.log(JSON.stringify({ok:true}));
 
     def test_red_main_and_receipt_rules(self):
         run_harness("watchdog-main", r"""
-const { mainFault, missingReceipts } = watchdogMod;
+const { mainFault, missingReceipts, auditRange } = watchdogMod;
+same(auditRange('tip'), [], 'no retroactive range');
+same(auditRange('tip', 'saved', 'bad'), ['saved..tip'], 'always resume at the last tip');
+same(auditRange('tip', '', 'abcdef0'), ['abcdef0..tip'], 'explicit commit');
+same(auditRange('tip', '', '2026-01-01T00:00:00Z'), ['--since=@1767225600', 'tip'], 'explicit date');
 same(mainFault('dotfiles: RED  tests failed'), 'dotfiles: RED  tests failed', 'red main');
 for (const verdict of ['GREEN','UNTESTED']) same(mainFault('dotfiles: '+verdict), '', verdict);
 same(mainFault(''), 'cannot read dotfiles main status', 'unreadable');
@@ -117,6 +182,26 @@ for (const text of [asks[0].opts.title, sent[0].stdin]) {
 }
 """ + WATCHDOG_END)
 
+    def test_mixed_card_and_wake_use_only_fired_signals(self):
+        run_harness("mixed-alert", WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+await runAsync(WD, {});
+const clean = script.journal['scan-recent-logs'];
+const before = sends().length;
+script.replayJournal = {'scan-recent-logs': {...clean, mainAlerts:1, sourceErrors:1, candidateCount:2,
+  errorsLastHour:4, readbackFailures:1, cardReadbackFailures:1, details:'dotfiles: RED tests failed\nsource-error ledger'}};
+fs.writeFileSync(verdictFile, JSON.stringify({severity:'warn',summary:'no signals',recommended_action:'investigate'}));
+await runAsync(WD, {});
+const sent = sends().slice(before);
+same([asks.length,sent.length],[1,1],'one card and one wake');
+same(script.journal['semantic-triage'].summary, 'dotfiles: RED tests failed, 1 source error in the latest watchdog scan', 'journal summary');
+for (const text of [asks[0].opts.title, sent[0].stdin]) {
+  if (!text.includes('dotfiles: RED') || !text.includes('1 source error') || /no signals|unconfirmed|agent-check/.test(text)) fail(text);
+}
+""" + WATCHDOG_END)
+
     def test_hourly_merge_audit_against_a_local_remote(self):
         run_harness("watchdog-main-git", WATCHDOG_SETUP + r"""
 reset();
@@ -133,8 +218,11 @@ await watchdogMod.scanCandidates(now);
 const audits = () => wdRows().filter(r => r.action === 'main-merge-audit');
 same(audits().length, 0, 'audit defaults off');
 process.env.WATCHDOG_MAIN_MERGE_AUDIT = '1';
-same((await watchdogMod.scanCandidates(now)).mainAlerts, 0, 'landed');
-same(audits()[0].checked, 1, 'first hour');
+const start = git('rev-parse','HEAD');
+git('commit','-q','--allow-empty','-m','before activation');
+same((await watchdogMod.scanCandidates(now)).mainAlerts, 0, 'unrecorded pre-cutover merge is excluded');
+same(audits()[0].checked, 0, 'first tick pins the current tip');
+process.env.WATCHDOG_MAIN_MERGE_AUDIT_SINCE = start; // ignored after activation
 git('commit','-q','--allow-empty','-m','unrecorded');
 same((await watchdogMod.scanCandidates(now+HOUR-1)).mainAlerts, 0, 'not due');
 same(audits().length, 1, 'one audit per hour');
@@ -143,6 +231,13 @@ const result = await runAsync(WD, {});
 same([scans().pop().mainAlerts, asks.length], [1,1], 'unmatched commit opens one card');
 same(audits().pop().missing, [git('rev-parse','HEAD')], 'full commit logged');
 same((await watchdogMod.scanCandidates(now+2*HOUR)).mainAlerts, 0, 'same head never repeats');
+reset();
+same((await watchdogMod.scanCandidates(now)).mainAlerts, 2, 'explicit SHA is exclusive');
+reset();
+delete process.env.WATCHDOG_MAIN_MERGE_AUDIT_SINCE;
+fs.writeFileSync(path.join(tmpCfg,'agent-harness/watchdog.env'), 'WATCHDOG_MAIN_MERGE_AUDIT_SINCE='+iso(HOUR)+'\n');
+same((await watchdogMod.scanCandidates(now)).mainAlerts, 2, 'date includes the covered root and two uncovered commits');
+same(audits().pop().checked, 3, 'ISO from watchdog.env');
 """ + WATCHDOG_END)
 
     def test_scan_step_returns_keep_every_new_field_optional_and_the_quiet_text_out(self):
