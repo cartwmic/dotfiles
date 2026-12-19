@@ -43,8 +43,9 @@ const BUDGET_REPO = "cartwmic/dotfiles";
 const ADVISORY_CHECKS = new Set(["ci-time-budget", "reached-lines"]);
 /** On the budget repo (AGENT-323) the PR timer is `fast-time-budget`, advisory; `ci-time-budget` there is the required full-suite check. */
 const BUDGET_REPO_ADVISORY_CHECKS = new Set(["fast-time-budget", "reached-lines"]);
-/** The budget repo's own names: the full suite's `tests` and `ci-time-budget`. They never count as ordinary checks there; requiredBudget reads them. */
-const RESERVED_CHECKS = new Set(["ci-time-budget", "tests"]);
+/** Only the legacy pair requires a separate ordinary check. The new jobs also count as ordinary PR checks. */
+const LEGACY_CHECKS = new Set(["ci-time-budget", "tests"]);
+const RESERVED_CHECKS = new Set([...LEGACY_CHECKS, "ci-ok", "pr-checks"]);
 const RUN_JOB_URL = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/actions\/runs\/(\d+)\/job\/(\d+)(?:[/?#].*)?$/i;
 const HEX_HEAD = /^[0-9a-f]+$/;
 const BUDGET_REMEDY = "gh run list -w ci.yml -e workflow_dispatch -c <sha>. Active? gh run watch <id> --exit-status --interval 60. Old head? git fetch origin && git merge origin/main && git push. Undispatched: gh workflow run ci.yml --ref <branch> once. Dispatched? Fix, new SHA, no repeat.";
@@ -70,7 +71,7 @@ const verdict = (state: BudgetVerdict["state"], kind: string, runId: string | nu
 const ambiguousBudget = (): BudgetVerdict => verdict("refuse", "ambiguous", null, textFor("ambiguous"));
 const isTrackedCheck = (c: unknown, repo?: string, includeGate = false): boolean => (includeGate || !isGateCheck(c)) && !isAdvisoryCheck(c, repo);
 const ordinaryChecks = (rollup: unknown[], repo?: string, includeGate = false): unknown[] =>
-  rollup.filter((c) => isTrackedCheck(c, repo, includeGate) && !(isBudgetRepo(repo) && isReservedEntry(c)));
+  rollup.filter((c) => isTrackedCheck(c, repo, includeGate) && !(isBudgetRepo(repo) && LEGACY_CHECKS.has(checkName(c))));
 function runIdOf(c: Record<string, unknown>): string | null {
   const parsed = parseRunJobUrl(c.detailsUrl);
   return parsed ? String(parsed.runId) : null;
@@ -145,9 +146,11 @@ export function isAdvisoryCheck(c: unknown, repo?: string): boolean {
   return (isBudgetRepo(repo) ? BUDGET_REPO_ADVISORY_CHECKS : ADVISORY_CHECKS).has(checkName(c));
 }
 
-/** The budget repo's same-run pair (AGENT-323): exactly one successful `tests` and one successful `ci-time-budget` CheckRun, from the same Actions run. The first matching cause wins. Pure; the readers only read the rollup. */
+/** Both jobs must succeed in one Actions run. Either legacy name pins the old rules, even if the new pair is green. */
 export function requiredBudget(rollup: unknown): BudgetVerdict {
-  const reserved = (Array.isArray(rollup) ? rollup : []).filter(isReservedEntry);
+  const candidates = (Array.isArray(rollup) ? rollup : []).filter(isReservedEntry);
+  const legacy = candidates.filter(c => LEGACY_CHECKS.has(checkName(c)));
+  const reserved = legacy.length ? legacy : candidates;
   const missing = () => verdict("refuse", "missing", null, textFor("missing"));
   const failed = (run: string) => verdict("refuse", "failed", run, textFor("failed", run));
   if (reserved.some(isStatusContext)) return ambiguousBudget();
@@ -156,9 +159,10 @@ export function requiredBudget(rollup: unknown): BudgetVerdict {
     const run = runIdOf(open);
     return run ? verdict("pending", "running", run, textFor("running", run)) : verdict("pending", "queued", null, textFor("queued"));
   }
-  const budgets = reserved.filter((c) => checkName(c) === "ci-time-budget");
-  const tests = reserved.filter((c) => checkName(c) === "tests");
+  const budgets = reserved.filter((c) => checkName(c) === (legacy.length ? "ci-time-budget" : "ci-ok"));
+  const tests = reserved.filter((c) => checkName(c) === (legacy.length ? "tests" : "pr-checks"));
   if (budgets.length > 1 || tests.length > 1) return ambiguousBudget();
+  if (!legacy.length && (!budgets.length || !tests.length)) return missing();
   if (budgets.length === 0) {
     if (tests.length === 0) return missing();
     const only = tests[0];
@@ -173,6 +177,7 @@ export function requiredBudget(rollup: unknown): BudgetVerdict {
   if (tests.length === 0) return missing();
   const testsRun = runIdOf(tests[0]);
   if (!testsRun || testsRun !== budgetRun) return ambiguousBudget();
+  if (!legacy.length && parseRunJobUrl(tests[0].detailsUrl)?.jobId === parseRunJobUrl(budget.detailsUrl)?.jobId) return ambiguousBudget();
   for (const c of [tests[0], budget]) {
     if (upper(c.conclusion) === "SKIPPED") return missing();
     if (upper(c.conclusion) !== "SUCCESS") return failed(budgetRun);
@@ -366,6 +371,7 @@ function budgetForRows(rollup: unknown[], runs: Row[]): BudgetVerdict {
     if (typeof status !== "string" || (conclusion != null && typeof conclusion !== "string") || (url != null && typeof url !== "string")) return ambiguousBudget();
     mapped.push({ name: run.name, status: status.toUpperCase(), conclusion: String(conclusion ?? "").toUpperCase(), detailsUrl: String(url ?? "") });
   }
+  if (rollup.some(c => LEGACY_CHECKS.has(checkName(c))) && !mapped.some(c => LEGACY_CHECKS.has(checkName(c)))) return ambiguousBudget();
   const summary = rollup.filter((c) => isReservedEntry(c) && isStatusContext(c));
   return requiredBudget([...mapped, ...summary]);
 }

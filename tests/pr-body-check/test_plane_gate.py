@@ -97,6 +97,43 @@ def green():
             {"name": "ci-time-budget", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": run + "3"}]
 
 
+class SameRunChecks(unittest.TestCase):
+    def test_full_ci_pairs_and_legacy_precedence(self):
+        subprocess.run(["node", "--experimental-strip-types", "--input-type=module", "-e", r"""
+import assert from 'node:assert/strict';
+import { requiredBudget, checksAreClean, budgetFromChecks } from './dot_local/share/agent-harness/workflow_clients/github-checks.ts';
+const repo = 'cartwmic/dotfiles';
+const job = (name, id, run = 1) => ({name, status:'COMPLETED', conclusion:'SUCCESS',
+  detailsUrl:`https://github.com/${repo}/actions/runs/${run}/job/${id}`});
+const tests = job('tests', 1), timer = job('ci-time-budget', 2);
+const ok = job('ci-ok', 3), pr = job('pr-checks', 4), guard = job('guard', 5);
+const clean = rows => checksAreClean(rows, repo).ok;
+assert.equal(requiredBudget([tests, timer]).runId, '1');
+assert.equal(clean([tests, timer]), false); // legacy still requires an ordinary check
+assert.equal(clean([tests, timer, ok]), true);
+assert.equal(clean([tests, timer, {...ok, conclusion:'FAILURE'}]), false);
+assert.equal(requiredBudget([tests, ok, pr]).kind, 'budget-absent');
+assert.equal(clean([timer, ok, pr]), false);
+assert.equal(clean([ok, pr]), true);
+assert.equal(clean([pr, ok, {...guard, conclusion:'FAILURE'}]), false);
+assert.equal(requiredBudget([ok, {...pr, status:'IN_PROGRESS'}]).state, 'pending');
+for (const [a,b] of [[tests,timer], [ok,pr]]) {
+  for (const rows of [[a], [b], [a, job(b.name, 6, 2)], [a,b,a], [a,b,b],
+      [a, {...b, detailsUrl:''}], [a, {...b, status:'QUEUED'}], [a, {...b, conclusion:'FAILURE'}],
+      [{...a, conclusion:'SKIPPED'},b], [a,b,{context:b.name, state:'SUCCESS'}]]) {
+    assert.notEqual(requiredBudget(rows).state, 'ok', JSON.stringify(rows));
+    assert.equal(clean([...rows, guard]), false, JSON.stringify(rows));
+  }
+}
+assert.equal(clean([ok, job('pr-checks', 3)]), false);
+const runs = [ok, pr].map(({name, status, conclusion, detailsUrl}, i) =>
+  ({id:i+3, head_sha:'abc', name, status, conclusion, details_url:detailsUrl}));
+const pages = [{total_count:2, check_runs:runs}];
+assert.equal(budgetFromChecks([ok,pr], pages, 'abc').state, 'ok');
+assert.equal(budgetFromChecks([tests,ok,pr], pages, 'abc').state, 'refuse');
+"""], cwd=ROOT, check=True)
+
+
 class Gate(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="plane-gate-test-"))
