@@ -33,6 +33,29 @@ class VouchWorkflow(unittest.TestCase):
     def replay(self, body):
         self.assertEqual(run_harness(self._testMethodName, START + body + END), {"ok": True})
 
+    def test_scope_and_explicit_sources_required_before_review(self):
+        self.replay(r"""
+for (const missing of [{sources:undefined}, {sources:[]}, {sources:[' ']}, {sources:[],contextPaths:source},
+                       {scope:undefined}, {scope:' '}, {writer:' '}]) {
+  const r = await submit(missing);
+  same([r.calls.length,r.result.passed,r.result.outcome], [0,false,'check-failed'], 'missing submission inputs');
+}
+""")
+
+    def test_exclude_writer_by_name_model_or_family_without_matching_substrings(self):
+        self.replay(r"""
+const [opus,neon] = seatModels.reviewers;
+for (const writer of [' OPUS ', opus.model, 'anthropic/CLAUDE-SONNET-5-5', 'claude']) {
+  const r = await submit({writer});
+  same(r.calls.map(c => c.opts.model.model), [neon.model,neon.model], 'independent reader threads');
+  same(r.result.passed, true, 'valid review');
+}
+fs.appendFileSync(file, 'Changed.\n');
+const r = await submit({writer:'opusdoc'});
+same(r.calls.map(c => c.opts.model.model), [opus.model,neon.model], 'opaque author');
+same(r.result.passed, true, 'unrelated name');
+""")
+
     def test_mechanical_errors_stop_before_models(self):
         self.replay(r"""
 fs.writeFileSync(file, 'scripts/tier0-preflight.py:1\n');

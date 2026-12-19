@@ -32,11 +32,11 @@ def run(cmd):
 
 
 def mac_shard(cmd):
-    """Keep work-mac on leg 1, work-mode (t3-hub) on leg 2. #2045 CPU split ~165s each."""
+    """Keep each golden family together. Isolate the slow profiles and hub runs from both."""
     words = cmd.split()
     suite = words[words.index("-s") + 1]
-    return "1" if suite in {"tests/work-mac-instances", "tests/instances", "tests/agent-events",
-                            "tests/mise", "tests/agent-scratch"} else "2"
+    return {"tests/work-mac-instances": "1", "tests/t3-hub": "2",
+            "tests/profiles": "3", "tests/hub": "3"}.get(suite, "4")
 
 
 def main():

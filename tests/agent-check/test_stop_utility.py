@@ -73,6 +73,14 @@ class StopPolicy(unittest.TestCase):
         for claim in ("Up 5%", "１２ tests"):
             self.assertIsNone(stop_skip(MATH, claim))
 
+    def test_only_reference_digits_are_ignored(self):
+        refs = "Merged PR #2051 for AGENT-467 at 2963d6ff. See src/v2/foo.py:42:3 and #12."
+        for text in (refs, "See `foo.py:42-47`", "Head a123bcd", "Head " + "aa01" * 10):
+            self.assertEqual(stop_skip(MATH, text), "skipped-no-numbers", text)
+            self.assertIsNone(stop_skip(ASSERTION, text))
+        for amount in ("3 tests", "12.5%", "90ms", "2 min", "12345678 rows", "1234567B", "1e6", "0", "１２ failures"):
+            self.assertIsNone(stop_skip(MATH, refs + " " + amount), amount)
+
     def test_refusals_describe_the_gap_and_the_fix(self):
         for rule, phrases in ((ASSERTION, ("without evidence", "command", "did not run")),
                               (MATH, ("without", "arithmetic", "source"))):
@@ -114,6 +122,31 @@ class UtilityPolicy(unittest.TestCase):
             {"utc": "bad"}, {"utc": "2026-12-18T00:00:00Z"}, {"utc": "2026-12-09T23:59:59Z"},
             {"action": "bench"}, {"outcome": "pass"}, {"rule": "claim-check"})]
         self.assertEqual([r.action_id for r in recent_refusals([row, *others], now)], ["a"])
+
+    def test_native_stop_retries_keep_tools_and_user_boundaries(self):
+        reason = f"agent-check [{ASSERTION} / playbook:752e92b4]: verify"
+        stamp = "2026-12-17T00:00:00Z"
+        def claude(role, content):
+            return dict(timestamp=stamp, type=role, message=dict(role=role, content=content))
+        def pi(role, content):
+            return dict(claude(role, content), type="message")
+        def ag(source, kind, text):
+            return dict(source=source, type=kind, content=text, created_at=stamp)
+        for first, prompt, tool, followup, last, user in (
+            (claude("assistant", [{"type":"text","text":"first"}]),
+             claude("user", "Stop hook feedback:\n[agent-check stop]: " + reason),
+             claude("assistant", [{"type":"tool_use"}]), claude("user", [{"type":"tool_result"}]),
+             claude("assistant", [{"type":"text","text":"last"}]), claude("user", "new question")),
+            (pi("assistant", "first"), pi("user", reason), pi("assistant", [{"type":"toolCall"}]),
+             pi("toolResult", "output"), pi("assistant", "last"), pi("user", "new question")),
+            (ag("MODEL", "PLANNER_RESPONSE", "first"), ag("SYSTEM", "SYSTEM_MESSAGE", "Stop hook blocked termination: " + reason),
+             dict(ag("MODEL", "PLANNER_RESPONSE", ""), tool_calls=[{"name":"shell"}]), ag("MODEL", "GENERIC", "output"),
+             ag("MODEL", "PLANNER_RESPONSE", "last"), ag("USER_EXPLICIT", "USER_INPUT", "new question")),
+        ):
+            retry, = retries([first, prompt, tool, followup, last])
+            self.assertEqual((retry.original, retry.rule, retry.revision, retry.tool_check), ("first", ASSERTION, "last", True))
+            self.assertFalse(list(retries([first, prompt, user, last])))
+            self.assertFalse(list(retries([first, user, last])))
 
     def test_no_crossing_user_turns_or_counting_earlier_tools(self):
         events = transcript(["first", "retry"], tool=False)
@@ -159,7 +192,7 @@ class UtilityCLI(unittest.TestCase):
             self.assertNotIn("unlinked-report", cli("mode", "status").stdout)
             relay = "The reviewer says the build is green. It ran 45 tests and all passed."
             self.assertEqual(cli("stop", text=relay).returncode, 0)
-            self.assertEqual(cli("stop", "--rule", MATH, text="No tests ran.").returncode, 0)
+            self.assertEqual(cli("stop", "--rule", MATH, text="See foo.py:42 in 2963d6ff for PR #2051 (AGENT-467).").returncode, 0)
             skipped = [json.loads(line) for line in (state / "agent-check.jsonl").read_text().splitlines()]
             self.assertEqual([r["outcome"] for r in skipped], ["skipped-relay", "skipped-relay", "skipped-no-numbers"])
             self.assertTrue(all(r["attempts"] == r["input_tokens"] == r["output_tokens"] == 0 for r in skipped))
@@ -207,6 +240,31 @@ class UtilityCLI(unittest.TestCase):
             self.assertEqual(json.loads(lines[3])["unmatched"], 1)
             self.assertEqual(failed["errors"], 1)
             self.assertIsNone(failed["upheld_rate"])
+
+            _StubHandler.behavior = "ok"
+            # The same refusal can be recovered from each native session layout, in isolation.
+            next(sessions.glob("*.jsonl")).unlink()
+            for relative, records in (
+                (f".claude/projects/project/{session}.jsonl", [
+                    dict(type="assistant", message=dict(role="assistant", content=original)),
+                    dict(type="user", message=dict(role="user", content="Stop hook feedback:\n" + stop.stderr)),
+                    dict(type="assistant", message=dict(role="assistant", content="corrected"))]),
+                (f".pi/agent/sessions/project/date_{session}.jsonl", [
+                    dict(type="message", message=dict(role=role, content=content))
+                    for role, content in (("assistant", original), ("user", stop.stderr), ("assistant", "corrected"))]),
+                (f".gemini/antigravity-cli/brain/{session}/.system_generated/logs/transcript_full.jsonl", [
+                    dict(type="PLANNER_RESPONSE", source="MODEL", content=original),
+                    dict(type="SYSTEM_MESSAGE", source="SYSTEM", content="Stop hook blocked termination: " + stop.stderr),
+                    dict(type="PLANNER_RESPONSE", source="MODEL", content="corrected")]),
+            ):
+                path = home / relative
+                path.parent.mkdir(parents=True)
+                path.write_text("".join(json.dumps(dict(row, timestamp=events[i + 1]["timestamp"])) + "\n"
+                                        for i, row in enumerate(records)))
+                result = cli("utility-sample")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout.splitlines()[0])["sampled"], 1, relative)
+                path.unlink()
 
 
 if __name__ == "__main__":

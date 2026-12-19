@@ -7,7 +7,7 @@ from decimal import Decimal
 from html.parser import HTMLParser
 from pathlib import PurePath
 
-from vouch.vouch_rules import fingerprint
+from vouch.vouch_rules import fingerprint, same_person
 
 CITE = re.compile(r"(?<![\w:/.-])([~\w./@+-]+):(\d+)(?:[-–](\d+))?(?!\w)")
 QUOTE = re.compile(r'"([^"\n]+)"|“([^”\n]+)”')
@@ -264,12 +264,30 @@ def cached_sections(receipt, previous, judgments):
             if i in eligible and previous["sections"][i] == digest]
 
 
+def model_family(value):
+    """Match vouch.ts model families, preserving unknown IDs without substring matching."""
+    model = same_person(value).rsplit("/", 1)[-1]
+    prefix = model.split("-", 1)[0]
+    if prefix in ("openai", "gpt", "codex", "astra") or re.fullmatch(r"o[0-9]+", prefix):
+        return "openai"
+    if prefix in ("anthropic", "claude", "opus", "sonnet", "haiku"):
+        return "anthropic"
+    if prefix in ("google", "gemini", "neon", "hydrogen"):
+        return "google"
+    return model
+
+
 def validate_judgments(receipt, judgments, writers):
     if not isinstance(judgments, dict) or set(judgments) != {"precision", "recall"}:
         raise ValueError("Expected precision and recall")
-    readers = set(writers)
+    readers = {same_person(w) for w in writers}
+    authors = {model_family(w) for w in writers}
     for name, j in judgments.items():
-        reader = j["reader"].strip().lower()
+        reader = same_person(j["reader"])
+        # Workflow judgments carry a thread ID and a model. Direct CLI readers can name the model themselves.
+        model = same_person(j.get("model", reader))
+        if not model or model_family(model) in authors:
+            raise ValueError(f"{name}: choose a reviewer outside the writer's model family")
         if not reader or reader in readers or j["file_sha256"] != receipt["sha256"]:
             raise ValueError(f"{name}: reader or reviewed bytes do not match")
         readers.add(reader)
@@ -288,5 +306,5 @@ def validate_judgments(receipt, judgments, writers):
         if not findings and cleared != set(receipt["sections"]):
             raise ValueError(f"{name}: incomplete report coverage")
         yield dict(t="check", kind="judgment", check=name, passed=not findings,
-                   by=reader, fp=receipt["sha256"], submission=receipt["submission"],
+                   by=reader, model=model, fp=receipt["sha256"], submission=receipt["submission"],
                    cleared=sorted(cleared), findings=findings)

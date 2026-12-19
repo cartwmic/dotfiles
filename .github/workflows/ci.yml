@@ -258,7 +258,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
     # Temporary during the hosted macOS arm64 capacity outage: Intel runners start while arm64 ones wait.
     # Revert to macos-latest when its arm64 capacity recovers (revert this squash commit).
     runs-on: macos-15-intel
@@ -297,7 +297,7 @@ jobs:
       - name: macOS suites at once (mise, instances, work-mac-instances, launchd-reload, spotlight-workshop, agent-scratch, agent-events, profiles, t3-hub, hub, pnpm-store, agent-browser, agent-docker)
         env:
           MISE_TESTS_SHARD: ${{ matrix.shard }}
-          MISE_TESTS_JOBS: 5
+          MISE_TESTS_JOBS: 3
           # chezmoi (Go) is started a few thousand times here. One Go thread and a lazier GC halve its CPU per start (205 -> 90 ms with the
           # repo as source, same peak memory) on a pool that is CPU-bound; the tests and what they check are unchanged.
           GOMAXPROCS: 1
@@ -350,7 +350,7 @@ jobs:
       # download that shard’s golden-effects-capture artifact of the failed run and run `python3 scripts/golden-effects.py merge <its folder> tests/golden-effects`,
       # then read the diff of tests/golden-effects before committing it: every changed record is a changed effect.
       - name: work-profile scripts, golden effects (outputs, commands and files of every run equal tests/golden-effects)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.shard <= 2 }}
         env:
           FAMILY: ${{ matrix.shard == 1 && 'work-mac' || 'work-mode' }}
         run: |
@@ -358,7 +358,7 @@ jobs:
           cp "tests/golden-effects/$FAMILY.jsonl" "$RUNNER_TEMP/expected/"
           python3 scripts/golden-effects.py check "$RUNNER_TEMP/golden-effects" "$RUNNER_TEMP/expected"
       - name: Keep the golden-effects capture when the check fails
-        if: ${{ failure() }}
+        if: ${{ failure() && matrix.shard <= 2 }}
         uses: actions/upload-artifact@v7
         with:
           name: golden-effects-capture-${{ matrix.shard }}

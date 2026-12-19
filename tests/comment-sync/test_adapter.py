@@ -110,7 +110,7 @@ class VouchGate(AdapterBase):
             self.assertEqual(r.returncode, 2, r.stderr)
             self.assertIn("refused", r.stderr)
 
-    def test_a_missing_gate_script_is_not_a_refusal(self):
+    def test_a_missing_gate_script_blocks_publishing_but_allows_shell_reads(self):
         import shutil
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
@@ -121,6 +121,17 @@ class VouchGate(AdapterBase):
             r = subprocess.run([sys.executable, "-I", str(folder / "executable_vouch_adapter.py"), "--harness", "codex"], input=json.dumps(payload), capture_output=True, text=True,
                                env=dict(os.environ, HOME=str(self.dir)), cwd=self.work, timeout=60)
             self.assertEqual(r.returncode, 0, r.stderr)
+
+            for harness, tool in (("codex", "mcp__shartifacts__create_artifact"), ("pi", "mcp__shartifacts__update_artifact"),
+                                  ("cursor", "MCP:create_artifact")):
+                payload = {"tool_name": tool, "tool_input": self.unvouched_create()}
+                r = subprocess.run([sys.executable, "-I", str(folder / ADAPTER.name), "--harness", harness],
+                                   input=json.dumps(payload), capture_output=True, text=True, env=dict(os.environ, HOME=tmp))
+                if harness == "cursor":
+                    self.assertEqual(json.loads(r.stdout)["permission"], "deny")
+                else:
+                    self.assertEqual(r.returncode, 2)
+                    self.assertIn("shartifact_vouch_gate.py", r.stderr)
 
 
 def support_marker(path, text):

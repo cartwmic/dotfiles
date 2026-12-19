@@ -215,6 +215,18 @@ README:2
 
 
 class AddRunVerify(Base):
+    def test_judgment_compares_writer_to_model_separately_from_thread(self):
+        from vouch.vouch_check import validate_judgments
+        receipt = dict(sha256="fp", submission="sub", sources={}, sections={"1": "digest"}, cached=[])
+        replies = {role: dict(reader="thread-" + role, model="openai/gpt-6.3-astra", verdict="pass",
+                              file_sha256="fp", sources=[], cleared=["1"], findings=[])
+                   for role in ("precision", "recall")}
+        for writer in (" ASTRA ", "gpt-6.3-astra", "codex", "openai/gpt-5", "Thread-Recall"):
+            with self.assertRaises(ValueError, msg=writer):
+                list(validate_judgments(receipt, replies, [writer]))
+        rows = list(validate_judgments(receipt, replies, ["astral", "claude-opus-5-5"]))
+        self.assertEqual([r["by"] for r in rows], ["thread-precision", "thread-recall"])
+
     def test_sign_off_requires_one_complete_independent_submission(self):
         f = self.write("r.md")
         start = lambda: json.loads(self.vouch("check", f, "--by", "alice", "--json").stdout)

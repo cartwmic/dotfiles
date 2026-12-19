@@ -33,7 +33,7 @@ type Role = typeof roles[number];
 type Payload = {
   name: string; file: string; writer: string; project: string; bar: string;
   projectPath?: string; notifyThreadId?: string; contextPaths?: string;
-  sources?: string[]; scope?: string; instructions?: string;
+  sources: string[]; scope: string; instructions?: string;
 };
 type Finding = { check: string; section: string; line: number; column: number; detail: string };
 type Receipt = {
@@ -80,13 +80,22 @@ function problem(detail: string, check = "workflow"): Finding {
   return { check, detail, section: "global", line: 0, column: 0 };
 }
 
+// Compare whole model IDs and known family names. An opaque author ID is not a model prefix.
+function family(value: string): string {
+  const id = value.trim().toLowerCase().split("/").pop()!;
+  if (/^(?:openai|gpt|codex|o\d+|astra)(?:-|$)/.test(id)) return "openai";
+  if (/^(?:anthropic|claude|opus|sonnet|haiku)(?:-|$)/.test(id)) return "anthropic";
+  if (/^(?:google|gemini|neon|hydrogen)(?:-|$)/.test(id)) return "google";
+  return id;
+}
+
 workflow("vouch", {
   version: 2,
   payload: Schema.Struct({
     name: Schema.String, file: Schema.String, writer: Schema.String, project: ProjectId,
     bar: Schema.Literals(["personal", "shared"]), projectPath: Schema.optionalKey(Schema.String),
-    contextPaths: Schema.optionalKey(Schema.String), sources: Schema.optionalKey(Schema.Array(Schema.String)),
-    scope: Schema.optionalKey(Schema.String), instructions: Schema.optionalKey(Schema.String),
+    contextPaths: Schema.optionalKey(Schema.String), sources: Schema.Array(Schema.String),
+    scope: Schema.String, instructions: Schema.optionalKey(Schema.String),
     notifyThreadId: Schema.optionalKey(Schema.String),
   }),
   returns: Schema.Struct({
@@ -106,17 +115,23 @@ workflow("vouch", {
     const failed = (error: string) => ({ started, receipt: "", seats: "", error });
     const invalid = checkProjectId(p.project);
     if (invalid) return failed(invalid);
-    const sources = [...(p.sources ?? []), ...(p.contextPaths ?? "").split("\n").map((s) => s.trim().replace(/^[-*]\s+/, "")).filter(Boolean)];
+    if (!p.sources?.length || p.sources.some(s => !s.trim()) || !p.scope?.trim() || !p.writer.trim()) {
+      return failed("Supply a writer, non-empty sources and a scope for sign-off");
+    }
+    const sources = [...p.sources, ...(p.contextPaths ?? "").split("\n").map((s) => s.trim().replace(/^[-*]\s+/, "")).filter(Boolean)];
     const args = ["check", file, "--json", "--by", p.writer,
       "--scope", JSON.stringify([p.project, p.bar, p.scope, p.instructions])];
     if (p.projectPath) args.push("--root", path.resolve(p.projectPath));
-    if (sources.length) args.push("--sources", ...sources);
+    args.push("--sources", ...sources);
     const result = yield* Effect.promise(() => runCommand(bin, args, { timeout: 60_000 }));
     try {
       const receipt: Receipt = JSON.parse(result.stdout);
       if (result.code === 1 && receipt.errors.length) return { started, receipt: result.stdout, seats: "", error: "" };
       if (result.code !== 0 || receipt.errors.length || !receipt.submission) return failed("Invalid check receipt");
-      const seats = loadSeatModels().reviewers.filter((s) => s.name !== p.writer.trim().toLowerCase());
+      const reviewers = loadSeatModels().reviewers;
+      const writer = p.writer.trim().toLowerCase();
+      const authorModel = reviewers.find(s => s.name === writer)?.model ?? writer;
+      const seats = reviewers.filter(s => family(s.model) !== family(authorModel));
       if (!seats.length) return failed("Configure independent reviewers with seat-models");
       return { started, receipt: result.stdout, seats: JSON.stringify(seats), error: "" };
     } catch (e) {
@@ -150,7 +165,7 @@ workflow("vouch", {
         findings.push(problem(reply.reason || "No valid judgment", role));
         continue;
       }
-      judgments[role] = { ...reply.value, reader: reply.thread.threadId };
+      judgments[role] = { ...reply.value, reader: reply.thread.threadId, model: seats[index % seats.length].model };
       for (const item of reply.value.findings) {
         findings.push({ ...item, check: role, line: Number(item.section) || 0, column: 0 });
       }

@@ -642,10 +642,19 @@ def stop_claims(text: str) -> str:
     return "\n".join(own).strip()
 
 
+# Strip references only for the skip decision. Plain decimal counts, bytes and exponents
+# can look like hexadecimal commit prefixes and must still reach the classifier.
+_REFERENCE = re.compile(
+    r"\b[\w./-]+\.[a-zA-Z][\w-]*:\d+(?::\d+|[-–]\d+)?\b"
+    r"|#\d+\b|\b[A-Z][A-Z0-9]+-\d+\b"
+    r"|\b(?!\d+(?:B|[eE]\d+)?\b)[a-fA-F0-9]{7,40}\b"
+)
+
+
 def stop_skip(rule: str, claims: str) -> Optional[str]:
     if not claims.strip():
         return "skipped-relay"
-    if rule == "quantitative-show-work" and not any(c.isdigit() for c in claims):
+    if rule == "quantitative-show-work" and not any(c.isdigit() for c in _REFERENCE.sub("", claims)):
         return "skipped-no-numbers"
     return None
 

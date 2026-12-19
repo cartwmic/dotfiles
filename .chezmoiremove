@@ -19,6 +19,9 @@
 .local/share/agent-harness/obligation_kernel
 .local/share/agent-harness/seats/seat_bind.py
 .local/share/agent-harness/workflow_clients/github-checks-cli.ts
+.local/share/agent-harness/workflow_clients/github-merge.ts
+.local/share/agent-harness/workflow_clients/plane-lifecycle.ts
+.local/share/agent-harness/workflow_clients/stage-usage.ts
 .local/share/agent-harness/workflow_clients/review-acceptance.ts
 .local/share/agent-harness/workflow_clients/review-jobs.ts
 .local/share/agent-harness/workflow_clients/review-radius.ts
@@ -48,8 +51,7 @@
 .config/systemd/user/kelsey-intake.service
 .config/systemd/user/kelsey-intake.timer
 
-# Retired 2026-12-06: the mechanical workstream catch-up workflow (AGENT-31: the Plane lifecycle in workflow_clients/plane-lifecycle.ts now keeps each item's progress, so a run no longer
-# needs a separate catch-up). Source deletion alone leaves the deployed workflow live. Personal only. Its state file ~/.local/state/agent-ops/catchup-state.json is user state and is left alone.
+# Retired 2026-12-06: the mechanical workstream catch-up workflow. Source deletion alone leaves the deployed workflow live. Personal only. Its state file ~/.local/state/agent-ops/catchup-state.json is user state and is left alone.
 # Prune once every personal machine has applied.
 .t3/workflows/workstream-catchup.ts
 # Retired 2026-12-05: the stack map generator (docs/stack-map/ and its tests are gone). Personal only: the work Mac never had the script

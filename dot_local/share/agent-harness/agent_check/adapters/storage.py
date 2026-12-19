@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import tempfile
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -311,18 +313,64 @@ def _json_rows(path: Path):
                 yield row
 
 
+def _session_files(sessions: set[str]):
+    """Resolve logged T3 threads to local provider IDs, also accepting native sessions directly."""
+    home = Path.home()
+    t3 = Path(os.environ.get("T3CODE_HOME") or home / ".t3") / "userdata"
+    owners = {session: {session} for session in sessions}
+    db = t3 / "statev2.sqlite"
+    if db.is_file():
+        try:
+            with closing(sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True)) as store:
+                for session in sessions:
+                    for (native,) in store.execute(
+                        "SELECT json_extract(payload_json, '$.nativeThreadRef.nativeId') "
+                        "FROM orchestration_v2_projection_provider_threads WHERE thread_id = ?", (session,)
+                    ):
+                        if isinstance(native, str) and native:
+                            owners.setdefault(native, set()).add(session)
+        except sqlite3.Error:
+            pass  # A missing or incompatible T3 store leaves native session matching available.
+
+    codex = Path(os.environ.get("CODEX_HOME") or home / ".codex")
+    claude = Path(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude")
+    pi = Path(os.environ.get("PI_CODING_AGENT_DIR") or home / ".pi/agent")
+    for path in codex.glob("sessions/**/rollout-*.jsonl"):
+        native = path.stem[-36:]  # rollout-<local timestamp>-<UUID>.jsonl
+        if native in owners:
+            yield owners[native], path
+    for path in claude.glob("projects/*/*.jsonl"):
+        if path.stem in owners:
+            yield owners[path.stem], path
+    for path in pi.glob("sessions/*/*.jsonl"):
+        native = path.stem.rsplit("_", 1)[-1]  # <timestamp>_<session>.jsonl
+        if native in owners:
+            yield owners[native], path
+    brains = [home / ".gemini" / name / "brain" for name in ("antigravity", "antigravity-cli", "antigravity-ide")]
+    brains.extend(t3.glob("providers/antigravity/*/antigravity-acp/brain"))
+    for brain in brains:
+        for folder in brain.glob("*"):
+            if folder.name in owners:
+                logs = folder / ".system_generated/logs"
+                full = logs / "transcript_full.jsonl"
+                yield owners[folder.name], full if full.is_file() else logs / "transcript.jsonl"
+
+
 def utility_evidence(log: Path, now: datetime) -> List[Tuple[Refusal, Optional[Retry]]]:
     """Read only the rollouts named by recent refusals. Unmatched turns stay visible in coverage."""
     if not log.exists():
         return []
     records = list(recent_refusals(_json_rows(log), now))
-    sessions = {row.session for row in records if isinstance(row.session, str)}
-    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    by_session = {}
-    for path in (home / "sessions").rglob("rollout-*.jsonl"):
-        session = path.stem[-36:]  # rollout-<local timestamp>-<UUID>.jsonl
-        if session in sessions:
-            by_session[session] = list(retries(_json_rows(path)))
+    sessions = {row.session for row in records if isinstance(row.session, str) and row.session}
+    by_session = {session: [] for session in sessions}
+    if sessions:
+        for owners, path in _session_files(sessions):
+            try:
+                found = list(retries(_json_rows(path)))
+            except (OSError, UnicodeError):
+                continue
+            for session in owners:
+                by_session[session].extend(found)
     pairs = []
     for row in records:
         matched = [retry for retry in by_session.get(row.session, ()) if retry.matches(row)]

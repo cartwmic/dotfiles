@@ -38,7 +38,7 @@ An omission or missing input belongs to the whole report and points to line 1.
 Start the `vouch` workflow with `name`, absolute `file`, `writer`, T3 project ID
 in `project`, and `bar` (`personal` or `shared`). Supply the request in `scope`,
 the evidence paths in `sources` and optional `instructions`, `projectPath` (root)
-and `notifyThreadId`. Legacy `contextPaths` accepts one file per line. Project ID
+and `notifyThreadId`. Both `scope` and `sources` must be non-empty. Legacy `contextPaths` adds one file per line to the declared sources. Project ID
 syntax is checked locally. T3 resolves the project when starting a reader.
 
 1. The workflow adds `--by WRITER` to the check to record a unique submission.
@@ -48,7 +48,7 @@ syntax is checked locally. T3 resolves the project when starting a reader.
    Recall reads from the evidence to the report, looking for missing constraints,
    counterexamples and contradictions. Each returns the reviewed digest, source
    paths, cleared section IDs, findings and a verdict.
-3. The workflow passes both results and thread IDs to
+3. The workflow excludes the writer’s reviewer name, model and model family. It passes both results, reviewer models and thread IDs to
    `vouch judge FILE --submission ID` on stdin. This local interface trusts the
    workflow and local record store. It refuses incomplete passes, conflicting
    verdicts, duplicate readers, writers, stale inputs and repeat submissions.

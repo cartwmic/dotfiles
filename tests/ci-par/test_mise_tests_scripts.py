@@ -32,11 +32,15 @@ class PoolRunnerTest(unittest.TestCase):
         owner = runpy.run_path(str(PAR))["mac_shard"]
         workflow = (REPO / ".github/workflows/ci.yml").read_text()
         commands = workflow.split("scripts/mise-tests-par.py <<'EOF'")[1].split("          EOF")[0].strip().splitlines()
-        self.assertEqual(set(map(owner, commands)), {"1", "2"})
+        matrix = workflow.split("  mise-tests:", 1)[1].split("shard: ", 1)[1].splitlines()[0]
+        legs = json.loads(matrix)
+        self.assertEqual(legs, [1, 2, 3, 4])
+        self.assertEqual(set(map(owner, commands)), set(map(str, legs)))
         self.assertTrue(all(owner(c) == "1" for c in commands if "tests/work-mac-instances" in c))
         self.assertTrue(all(owner(c) == "2" for c in commands if "tests/t3-hub" in c))
-        for n, suite in (("1", "work-mac-instances"), ("2", "t3-hub")):
-            result = subprocess.run([sys.executable, str(PAR)], input="echo -s tests/work-mac-instances\necho -s tests/t3-hub\n",
+        suites = ["work-mac-instances", "t3-hub", "profiles", "mise"]
+        for n, suite in zip(map(str, legs), suites):
+            result = subprocess.run([sys.executable, str(PAR)], input="".join(f"echo -s tests/{s}\n" for s in suites),
                                     env={"PATH": "/usr/bin:/bin", "MISE_TESTS_SHARD": n}, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("--- 1 commands", result.stdout)
