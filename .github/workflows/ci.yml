@@ -171,7 +171,6 @@ jobs:
             tests/plane-page/test_plane_item.py \
             tests/agent-check/test_quiet_bench.py \
             tests/agent-check/test_quiet.py \
-            tests/vouch/test_vouch_bench.py \
             tests/profiles/test_coverage.py \
             tests/pr-body-check/test_pr_body_check.py; do
             while [ "$(jobs -rp | wc -l)" -ge "$FAST_JOBS" ]; do wait -n; done

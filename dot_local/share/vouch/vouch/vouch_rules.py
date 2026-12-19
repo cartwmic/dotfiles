@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 # The levels: what a file recorded at each level needs before it passes. This is the one place the names and their checks are written.
 LEVELS: Dict[str, List[str]] = {
-    "sign-off": ["recall", "precision", "facts"],
+    "sign-off": ["recall", "precision", "mechanical"],
     "answer": ["precision"],
     "read-only": [],
 }

@@ -1,40 +1,9 @@
-# The three checks
+# Before delivery
 
-After the writer has run the checklist in `repair.md` and `check_coverage.py` exits 0, three fresh agents each check one thing. Each has seen none of the work, wrote none of the report, and changes nothing but its own check files in `OUT/checks/`. A reader that wrote the report cannot be its reader: `check_verdict.py --writer` refuses a reader whose `reader:` line is the same text as the writer's name, so give the writer and each reader one name each (the thread's title) and use it in both places.
+Run `vouch check FILE --sources INPUT ... --json`. Fix every reported location before requesting a review. Use local snapshots of the evidence. Cite each file or explain its exclusion.
 
-Give each checker: the audit folder (`OBLIGATIONS.tsv`, `VERDICTS.tsv`, `REPORT.md`, `SOURCES.tsv`, `sources/`, the shard files and the workers' files), the inputs themselves, what an obligation is (`obligations.md`), the shell rules, and its one check. Run `check_coverage.py` first; it must exit 0. A check may start read-only helpers for wide reading (at most eight); a helper's word never settles a verdict: open the thing yourself.
+Start the personal `vouch` workflow with `name`, absolute `file`, `writer`, T3 project ID in `project`, `bar`, the original request in `scope`, the evidence paths in `sources` and your `notifyThreadId`. Set `projectPath` for repository-relative citations.
 
-## recall: did the audit miss anything?
+Precision checks the report against the sources, including headlines, units, comparisons, attribution and time windows. Recall reads the sources and request for missed obligations, constraints, counterexamples and contradictions. Both readers return structured findings in one pass.
 
-Take a sample of the inputs the extractors did not choose (at least a third of the source files, spread across them, including the first, the last and the largest; list them), have helpers extract from each, open at least four source files whole yourself, and compare with `OBLIGATIONS.tsv`: an obligation with no row is a miss. Then the other kind of miss: open the live state for at least twenty rows called `DONE`, weighted to those whose probe is thin. Look hardest for quiet things: a condition inside a sentence, a question that is a preference, a "for now", an offer never mentioned again, a promise to tell another agent. FAIL if a miss would add a `PARTIAL`, `DROPPED` or `UNVERIFIED` row or change a count.
-
-## precision: which findings do not stand?
-
-For every row not `DONE`, read the live state and the words yourself, and read when they were said. A finding fails if the thing was done, tracked, decided by the owner, parked as they chose, already told to them, not yet due, a description and not a promise, or overstated. Check that each `UNVERIFIED` is genuinely not readable by a read-only worker (a lazy `UNVERIFIED` is a recall failure of the probe), that each `GATED` names a gate that exists, and that the live state has not moved since `Live state read at:`. FAIL if a finding does not stand.
-
-## facts: which particulars are wrong?
-
-Check every number, name, time, line citation, count and quoted word in `REPORT.md` against its source. Rerun the scripts; recount by the rule the report states. FAIL if any particular is wrong.
-
-## What each checker writes
-
-1. `OUT/checks/<check>-r<N>.md`: what it did (sampled, opened, counts), then **Repairs**: a numbered list, most serious first, each with the exact words to change (old, new) or the row to add or remove, and the evidence; then what it could not check.
-2. One verdict file per report file, `OUT/checks/VERDICT-<check>-<FILE>.md`, with these four lines first and nothing above them:
-
-```
-check: recall
-file-sha256: <sha256sum of the report file as read, taken before starting and again at the end; if they differ, stop and say so>
-reader: <seat and title of the thread>
-verdict: PASS or FAIL
-```
-
-then one paragraph of reason. PASS means the file can go to the owner as it is for this check: no repair changes a count, a verdict, a fact or what the owner would do. A FAIL with a clear repair list is a good result; do not pass a file to be kind.
-
-## Rounds
-
-- Round 1: the three checks each read the whole report.
-- Round 2, after the repair: the three read the whole repaired report again.
-- From round 3: each new reader reads only the change (the diff between the versions), plus the rows and files the change touches. When the change is small (a handful of lines), one reader makes all three checks.
-- Keep every version in `OUT/rN/`. Every round's repairs name which finding each fixes.
-- After a repair, record the new bytes with `vouch add` and run the checks again with `vouch run`; a record counts only for the exact bytes it was made for. The repairer (who ran `vouch add`) cannot run these checks: `vouch run` refuses a name that recorded the bytes, so the readers keep their own names.
-- More than two rounds means the writer's checklist missed something. Add it to `repair.md` and log the audit.
+The author addresses findings together using the [checklist](repair.md). After resubmission the readers may reuse passed sections only while the sources and scope match. Require `vouch verify --json FILE` to exit zero with `sign_off` true before final delivery. An unreviewed draft carries the visible `[UNVOUCHED]` prefix.

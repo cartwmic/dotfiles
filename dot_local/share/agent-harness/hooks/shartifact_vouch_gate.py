@@ -1,24 +1,13 @@
 #!/usr/bin/env python3
-"""PreToolUse hook (personal profile only): Lock 3 on shartifacts publishing, and "Plane Pages are retired".
+"""Personal publication gate. Final revisions require verified content, drafts a visible title stamp.
 
-Registered in dot_claude/modify_settings.json.tmpl on `mcp__shartifacts__create_artifact`, `mcp__shartifacts__update_artifact`, `mcp__plane__page`, `Bash` and `Write|Edit|NotebookEdit`.
-The rule itself (what a sign-off title is, the marker, the hash binding, `vouch verify`) is hooks/shartifact_vouch.py, shared with the publisher and the Stop rule.
-
-  create_artifact   a sign-off-class, non-draft title needs the marker line plus a vouched file's exact bytes (see `shartifact-publish --sign-off`). `kind: file` is denied: a /media/ URL
-                    carries no marker, so publish a markdown version.
-  update_artifact   the stored artifact is fetched (a failed fetch denies). The effective title is the new one, else the stored one; the effective content is the call's own, else the stored one.
-                    If the effective title is sign-off class and not draft, the effective content must pass the same check. An `edits` call on such an artifact is denied (edits cannot be
-                    hash-checked: republish the full content). Calls that add no revision (archiving, `ids`, `share` alone) pass.
-  Bash              a `curl` write (POST, PUT, PATCH, or a body flag) to /api/artifacts or /api/artifacts/<id> is refused: use `shartifact-publish` or the MCP tool. Comments, storage and /api/media are not touched. Not seen: a `python3`, `wget` or `node` script that POSTs there (a known limit, docs/gate-coverage.md).
-  mcp__plane__page  only `list`, `retrieve` and `list_workitem_pages` pass (rule `plane-page-deny`): agents publish artifacts only on shartifacts, and Plane is Work Items & Boards only.
-                    Existing pages are left alone.
-  Write, Edit      a write to the kill-switch file ~/.config/agent-harness/disable-shartifact-vouch is refused (the switch is the operator's; the Bash side is in bash_rules.py).
-
-Fail closed: a missing `vouch`, an unreadable file, a timeout, a failed fetch, a hash mismatch or a crash while reading one of the tools above denies (exit 2, reason on stderr).
-A crash on any other Bash command passes. Kill switch (vouch rule only; `plane-page-deny` stays): the file ~/.config/agent-harness/disable-shartifact-vouch; every decision then logs `kill-switch`.
-Every decision is one JSON line in ~/.local/state/agent-harness/guard.jsonl (AGENT_HARNESS_GUARD_LOG moves it): {ts, action allow|deny, rule shartifact-vouch|plane-page-deny, tool, cwd, matched, reason}. Never content.
-Environment (the tests use these): the ones of shartifact_vouch.py, AGENT_HARNESS_GUARD_LOG.
+Also guards raw curl writes, Plane Pages and the operator switch. Every decision goes to guard.jsonl.
+The publisher uses the same verifier and revision reader.
 """
+import hashlib
+import subprocess
+import urllib.error
+import urllib.request
 import json
 import os
 import re
@@ -28,7 +17,10 @@ from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import shartifact_vouch as sv  # noqa: E402
+STAMP = "[UNVOUCHED] "
+DEFAULT_API = "https://shartifacts.internal.cartwmic.com/api/artifacts"
+ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+MARKER = re.compile(r"<!-- vouched-file: (\S.*?) -->")
 
 CREATE = "mcp__shartifacts__create_artifact"
 UPDATE = "mcp__shartifacts__update_artifact"
@@ -42,6 +34,92 @@ LONG_BODY_FLAGS = ("--data", "--data-raw", "--data-binary", "--data-urlencode", 
 BODY_SHORT = "dFT"  # curl short options whose value is a request body or an uploaded file
 VALUE_SHORT = "AbcCDeEHKmoPQrtuUwxyYz"  # the other short options that take a value (their value is not a URL)
 REVISION_FIELDS = ("title", "content", "edits", "kind", "files", "description", "icon", "tags", "capabilities")
+
+
+class Unreadable(Exception):
+    """The vouch state could not be established (missing binary, unreadable file, timeout, failed fetch): the caller fails closed."""
+
+
+def timeout_s():
+    try:
+        return float(os.environ.get("SHARTIFACT_VOUCH_TIMEOUT") or 15)
+    except ValueError:
+        return 15.0
+
+
+def vouch_bin():
+    return os.environ.get("SHARTIFACT_VOUCH_BIN") or os.path.expanduser("~/.local/bin/vouch")
+
+
+def api_url():
+    return (os.environ.get("SHARTIFACT_API_URL") or DEFAULT_API).rstrip("/")
+
+
+def view_url(artifact_id):
+    base = api_url()
+    base = base[: -len("/api/artifacts")] if base.endswith("/api/artifacts") else base
+    return "%s/view/%s" % (base, artifact_id)
+
+
+def expand(path):
+    return os.path.abspath(os.path.expanduser(path))
+
+
+def with_marker(path, file_bytes):
+    return "<!-- vouched-file: %s -->\n%s" % (path, file_bytes.decode("utf-8"))
+
+
+def check_content(content):
+    first, sep, body = (content if isinstance(content, str) else "").partition("\n")
+    marker = MARKER.fullmatch(first)
+    if not marker or not sep or not os.path.isabs(os.path.expanduser(marker[1])):
+        return False, "expected a first line of `<!-- vouched-file: /abs/path -->` followed by the vouched text"
+    path = expand(marker[1])
+    try:
+        result = subprocess.run([vouch_bin(), "verify", "--json", path], capture_output=True,
+                                stdin=subprocess.DEVNULL, timeout=timeout_s())
+        answer = json.loads(result.stdout)
+    except FileNotFoundError:
+        return False, "vouch is not installed"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False, "vouch verify did not return a usable result"
+    if result.returncode or not isinstance(answer, dict) or answer.get("file") != path or answer.get("sign_off") is not True:
+        return False, "vouch verify --json did not report sign_off for the marked file"
+    if answer.get("sha256") != hashlib.sha256(body.encode()).hexdigest():
+        return False, "content is not the bytes verified by vouch"
+    return True, "vouched"
+
+
+def fetch_artifact(artifact_id):
+    """{title, kind, content, version} of the latest revision. Unreadable on any failure."""
+    if not ID.fullmatch(artifact_id or ""):
+        raise Unreadable("%r is not an artifact id" % (artifact_id,))
+    url = "%s/%s" % (api_url(), artifact_id)
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": "application/json"}), timeout=timeout_s()) as response:
+            data = json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise Unreadable("GET %s answered %d" % (url, exc.code))
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise Unreadable("GET %s failed (%s)" % (url, type(exc).__name__))
+    revisions = data.get("revisions") if isinstance(data, dict) else None
+    if not isinstance(revisions, list) or not revisions or not isinstance(revisions[-1], dict):
+        raise Unreadable("GET %s did not answer a revision" % url)
+    last = revisions[-1]
+    return {"title": str(last.get("title") or ""), "kind": str(last.get("kind") or ""), "content": last.get("content") if isinstance(last.get("content"), str) else None,
+            "files": last.get("files")}
+
+
+def artifact_state(artifact_id):
+    """'draft', 'vouched' or 'unvouched' for a published artifact. Unreadable when it cannot be fetched or the vouch check cannot run."""
+    art = fetch_artifact(artifact_id)
+    if art["title"].startswith(STAMP):
+        return "draft", "marked UNVOUCHED"
+    if art["kind"] == "file" or art["files"]:
+        return "unvouched", "a file artifact carries no vouched marker"
+    ok, reason = check_content(art["content"])
+    return ("vouched", reason) if ok else ("unvouched", reason)
 
 
 class Deny(Exception):
@@ -62,46 +140,46 @@ def log(action, rule, tool, cwd, matched, reason):
 
 
 def refuse(why, matched):
-    return Deny("shartifact-vouch gate: %s is refused: %s.\nA sign-off document (closeout, sign-off, audit, report, plan, intent, design doc, vouched) reaches shartifacts only when it is vouched: "
-                "run `vouch add FILE --level sign-off` with its three checks, then `shartifact-publish --title T --sign-off FILE`. Mark an unvouched document `[DRAFT]` to publish it as a draft." % (matched, why), matched=matched)
+    return Deny(f"shartifact-vouch gate: {matched} is refused: {why}.\n"
+                "Run the vouch workflow, then shartifact-publish --title T --sign-off FILE. "
+                "For an unreviewed draft use shartifact-publish --title T --draft FILE to display [UNVOUCHED].",
+                matched=matched)
 
 
 def effective(tool_input):
-    """(title, kind, content, edits) of an update as it would stand after the call: the call's own fields, else the stored ones. A failed fetch denies."""
+    """(title, kind, content, files) of an update as it would stand after the call: the call's own fields, else the stored ones. A failed fetch denies."""
     art_id = tool_input.get("id")
     try:
-        stored = sv.fetch_artifact(art_id)
-    except sv.Unreadable as exc:
+        stored = fetch_artifact(art_id)
+    except Unreadable as exc:
         raise refuse("the stored artifact could not be read (%s)" % exc, "update_artifact")
     title = tool_input["title"] if isinstance(tool_input.get("title"), str) else stored["title"]
     kind = tool_input["kind"] if isinstance(tool_input.get("kind"), str) else stored["kind"]
     content = tool_input["content"] if isinstance(tool_input.get("content"), str) else stored["content"]
-    return title, kind, content
+    return title, kind, content, tool_input.get("files", stored["files"])
 
 
 def check_shartifact(tool, tool_input):
     """Returns (matched, reason) for an allowed call; raises Deny."""
-    if tool == CREATE:
-        title, kind, content = str(tool_input.get("title") or ""), str(tool_input.get("kind") or ""), tool_input.get("content")
-        matched = "create_artifact"
-        if not sv.requires_vouch(title):
-            return matched, "draft or not a sign-off title"
-    else:
-        matched = "update_artifact"
-        if not tool_input.get("id") or not any(tool_input.get(f) is not None for f in REVISION_FIELDS):
-            return matched, "no revision is added (archive, ids or share alone)"
-        if sv.kill_switch_on():  # checked before the fetch: a shartifacts outage must not hold the switch hostage
-            return matched, "kill-switch"
-        title, kind, content = effective(tool_input)
-        if not sv.requires_vouch(title):
-            return matched, "draft or not a sign-off title"
-    if sv.kill_switch_on():
+    matched = "create_artifact" if tool == CREATE else "update_artifact"
+    if (Path.home() / ".config/agent-harness/disable-shartifact-vouch").exists():
         return matched, "kill-switch"
+    if tool == CREATE:
+        title, kind = tool_input.get("title", ""), tool_input.get("kind")
+        content, files = tool_input.get("content"), tool_input.get("files")
+    else:
+        if not any(tool_input.get(f) is not None for f in REVISION_FIELDS):
+            return matched, "no revision is added (archive, ids or share alone)"
+        title, kind, content, files = effective(tool_input)
+    if title.startswith(STAMP):
+        return matched, "UNVOUCHED draft"
+    if files:
+        raise refuse("attached files cannot be verified against one signed document", matched)
     if tool == UPDATE and tool_input.get("edits"):
         raise refuse("edits cannot be hash-checked against the vouched file; republish the full content", matched)
     if kind == "file":
         raise refuse("a `file` artifact carries a /media/ URL and no vouched marker; publish a markdown version", matched)
-    ok, reason = sv.check_content(content)
+    ok, reason = check_content(content)
     if not ok:
         raise refuse(reason, matched)
     return matched, "vouched"

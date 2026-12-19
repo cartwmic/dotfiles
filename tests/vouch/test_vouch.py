@@ -53,7 +53,20 @@ class Base(unittest.TestCase):
     def log_rows(self):
         return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines() if line.strip()]
 
-    def sign_off(self, name="r.md", checks=("recall", "precision", "facts")):
+    def reviewed(self, writer="writer"):
+        f = self.write("r.md")
+        receipt = json.loads(self.vouch("check", f, "--by", writer, "--json").stdout)
+        self.assertEqual(self.judge(f, receipt).returncode, 0)
+        return f
+
+    def judge(self, f, receipt, reader="reviewer"):
+        answers = {role: dict(reader=reader if role == "precision" else "other", verdict="pass",
+                              file_sha256=receipt["sha256"], sources=[], cleared=["1"], findings=[])
+                   for role in ("precision", "recall")}
+        return inproc.run(VOUCH, "judge", f, "--submission", receipt["submission"], input=json.dumps(answers),
+                          env=self.env, cwd=self.work, isolated=False)
+
+    def legacy_checks(self, name="r.md", checks=("recall", "precision", "facts")):
         f = self.write(name)
         self.assertEqual(self.vouch("add", f, "--by", "writer", "--level", "sign-off").returncode, 0)
         for check in checks:
@@ -61,17 +74,116 @@ class Base(unittest.TestCase):
         return f
 
 
+sys.path.insert(0, str(PKG.parent))
+
+
+class Mechanical(Base):
+    def check(self, file, *sources, ok=False):
+        args = ["check", file, "--json"]
+        if sources:
+            args += ["--sources", *sources]
+        r = subprocess.run([VOUCH, *args], cwd=self.work, env=self.env, text=True, capture_output=True, timeout=2)
+        self.assertEqual(r.returncode, 0 if ok else 1, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_intent_review_at_merge(self):
+        real = "workflow_clients/tier0-preflight.py"
+        (self.work / "workflow_clients").mkdir()
+        self.write(real, "check first\nnever merge on red\n")
+        bad = 'scripts/tier0-preflight.py:1\n%s:3\n“merge on green” (%s:2)\n' % (real, real)
+        doc = self.write("intent-review-at-merge.md", bad)
+        errors = self.check(doc)["errors"]
+        self.assertEqual([(e["line"], e["kind"]) for e in errors],
+                         [(1, "missing-path"), (2, "line-bounds"), (3, "quote")])
+        self.assertEqual(Path(doc).read_text(), bad)
+        Path(doc).write_text(f'“never merge on red” ({real}:2)\n')
+        self.assertEqual(self.check(doc, ok=True)["errors"], [])
+
+    def test_ci_speed_findings(self):
+        bad = """<table>
+<tr><th>Job</th><th>Setup</th><th>Run</th><th>Total</th></tr>
+<tr><td>CI</td><td>32 s</td><td>360.8 s</td><td>393 s</td></tr>
+<tr><td>Local</td><td>10 s</td><td>63.8 s</td><td>73.8 s</td></tr>
+<tr><th>Whole step</th><td>42 s</td><td>424.5 s</td><td>466.6 s</td></tr>
+</table>
+<p>32 + 360.8 = 393</p>"""
+        doc = self.write("ci-speed-findings.html", bad)
+        errors = self.check(doc)["errors"]
+        self.assertTrue({(3, "row-sum"), (5, "column-sum"), (7, "arithmetic")} <=
+                        {(e["line"], e["kind"]) for e in errors}, errors)
+        Path(doc).write_text(bad.replace("393", "392.8").replace("424.5", "424.6"))
+        self.check(doc, ok=True)
+
+    def test_intent_22a(self):
+        a, b = self.write("ask.md", "tasks end at 16:00Z"), self.write("PLAN-2.2.md", "Only the owner approves renewal")
+        doc = self.write("intent-2.2a.md", 'ask.md:1 "tasks end at 16:00Z"\n')
+        self.assertEqual(self.check(doc, a, b)["errors"][0]["kind"], "source-omitted")
+        with open(doc, "a") as f:
+            f.write("## Excluded\nPLAN-2.2.md — renewal requires separate owner approval\n")
+        first = self.check(doc, a, b, ok=True)
+        Path(b).write_text("No renewal allowed")
+        self.assertNotEqual(first["sources"], self.check(doc, a, b, ok=True)["sources"])
+
+    def test_quote_and_citation_locations(self):
+        from vouch.vouch_check import inspect_document, references
+        text = 'Live state read at: 2030-01-01T12:00:00Z\nStrict "Case" (a.md:1-2)\n'
+        self.assertEqual(references(text), {"a.md"})
+        result = inspect_document(text.encode(), ["/a.md"], {"a.md": "/a.md"}, {"/a.md": "case\nexample"}, "/")
+        self.assertEqual([(e["line"], e["column"], e["kind"]) for e in result["errors"]], [(2, 9, "quote")])
+
+    def test_html_styles_and_attributes_are_not_citations(self):
+        (self.work / "out").mkdir()
+        self.write("out/run.md", "first run")
+        report = '<style>\np {font-weight:600; margin:0}\n</style>\n<p style="width:50%">run.md:1 "first run"</p>'
+        doc = self.write("out/report.html", report)
+        self.check(doc, "out/run.md", ok=True)
+        Path(doc).write_text(report.replace("run.md:1", "run.md:2"))
+        self.assertEqual([(e["line"], e["kind"]) for e in self.check(doc, "out/run.md")["errors"]],
+                         [(4, "line-bounds")])
+
+    def test_only_sections_passed_by_both_readers_survive(self):
+        from vouch.vouch_check import cached_sections
+        previous = dict(scope="A", sources={"file": "old"}, sections={"1": "same", "2": "changed", "3": "same"})
+        replies = {"precision": {"cleared": ["1", "2"]}, "recall": {"cleared": ["1", "2", "3"]}}
+        current = dict(previous, sections={"1": "same", "2": "new", "3": "same"})
+        self.assertEqual(cached_sections(current, previous, replies), ["1"])
+        self.assertEqual(cached_sections(dict(current, scope="B"), previous, replies), [])
+        self.assertEqual(cached_sections(dict(current, sources={"file": "new"}), previous, replies), [])
+
+    def test_markdown_totals_and_breakdown(self):
+        from vouch.vouch_check import arithmetic
+        self.assertEqual(arithmetic("392.8 / 73.8 = 5.3 and 2 * 3 = 6"), [])
+        self.assertEqual(len(arithmetic("392.8 / 73.8 = 5.2 and 7 - 2 = 3")), 2)
+        bad = "| Job | A | B | Total |\n|---|---|---|---|\n|CI|1|2|4|\n|Local|1|1|2|\n|**Total**|2|4|5|\n55 missing (22 homelab, 27 dotfiles)"
+        self.assertEqual({e["kind"] for e in arithmetic(bad)}, {"column-sum", "row-sum", "arithmetic"})
+        self.assertEqual(arithmetic(bad.replace("2|4|5", "2|3|5").replace("1|2|4", "1|2|3").replace("55", "49")), [])
+
+
 class AddRunVerify(Base):
-    def test_sign_off_needs_all_three_checks_for_the_exact_bytes(self):
-        f = self.sign_off(checks=("recall", "precision"))
+    def test_sign_off_requires_one_complete_independent_submission(self):
+        f = self.write("r.md")
+        start = lambda: json.loads(self.vouch("check", f, "--by", "alice", "--json").stdout)
+        old, current = start(), start()
+        self.assertEqual(self.judge(f, old).returncode, 1)
+        self.assertEqual(self.judge(f, current, "ALICE").returncode, 1)
+        self.assertEqual(self.judge(f, current, "other").returncode, 1)
+        self.assertFalse(json.loads(self.vouch("verify", "--json", f).stdout)["sign_off"])
+        self.assertEqual(self.judge(f, current).returncode, 0)
+        self.assertTrue(json.loads(self.vouch("verify", "--json", f).stdout)["sign_off"])
+        self.assertEqual(self.judge(f, current).returncode, 1)
+
+    def test_exit_zero_commands_cannot_create_sign_off(self):
+        f = self.legacy_checks(checks=("recall", "precision"))
         r = self.vouch("verify", f)
         self.assertEqual(r.returncode, 1)
         self.assertIn("Not passed (level sign-off)", r.stderr)
-        self.assertIn("lacking: facts", r.stderr)
-        self.assertIn("Next: vouch run facts", r.stderr)
+        self.assertIn("mechanical", r.stderr)
+        self.assertIn("Next: vouch check", r.stderr)
         self.assertEqual(self.vouch("run", "facts", f, "--by", "r3", "--", "true").returncode, 0)
         r = self.vouch("verify", f)
-        self.assertEqual((r.returncode, r.stdout.strip()), (0, f"{f}: passed at level sign-off"))
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.vouch("run", "mechanical", f, "--", "true").returncode, 0)
+        self.assertFalse(json.loads(self.vouch("verify", "--json", f).stdout)["sign_off"])
         # one changed byte: nothing recorded for the new bytes, and `run` refuses to record a check for them
         Path(f).write_text("a report!\n")
         r = self.vouch("verify", f)
@@ -81,10 +193,10 @@ class AddRunVerify(Base):
         self.assertEqual(r.returncode, 1)
         self.assertIn("not recorded (its bytes changed)", r.stderr)
         self.assertIn("Next: vouch add", r.stderr)
-        self.assertEqual(len(self.records()), 4)  # nothing was written for the new bytes
+        self.assertEqual(len(self.records()), 5)  # nothing was written for the new bytes
 
     def test_record_shapes_and_key_order_match_the_kit(self):
-        f = self.sign_off(checks=("recall",))
+        f = self.legacy_checks(checks=("recall",))
         content, check = self.records()
         self.assertEqual(list(content), ["t", "fp", "name", "by", "at", "level"])
         self.assertEqual(list(check), ["t", "fp", "check", "passed", "by", "at", "kind", "how", "exit", "out"])
@@ -132,7 +244,7 @@ class AddRunVerify(Base):
         self.assertEqual(len(out.encode()) - len(out.split("\n", 1)[0].encode()) - 1, 16384)
 
     def test_residual_lines_a_passing_check_prints_stay_on_the_record_and_verify_passes(self):
-        # The severity gate (check_verdict.py) exits 0 and prints `residual:` lines for a reader's trivial findings; `vouch run` keeps them in the record's `out`, with no change to vouch.
+        # A successful command can still emit diagnostics.
         f = self.write("r.md")
         self.vouch("add", f, "--by", "w", "--level", "answer")
         r = self.vouch("run", "precision", f, "--", "sh", "-c", "echo 'precision: PASS (severity gate: only 2 trivial finding(s), left unfixed)'; echo 'residuals: 2'; echo 'residual: L3 tense'; echo 'prior r1 precision L9: wording'")
@@ -161,7 +273,7 @@ class AddRunVerify(Base):
         self.assertEqual((last["exit"], last["passed"]), (137, False))
 
     def test_run_usage_errors(self):
-        f = self.sign_off(checks=())
+        f = self.legacy_checks(checks=())
         for args, words in (
             (("run", "recall", f), "run needs -- before the command"),
             (("run", "recall", f, "--"), "no command given after --"),
@@ -189,7 +301,7 @@ class AddRunVerify(Base):
         self.assertTrue((self.work / ".vouch/records.jsonl").is_file())
 
     def test_same_name_in_one_log_keeps_old_bytes_valid(self):
-        f = self.sign_off()
+        f = self.reviewed()
         old = Path(f).read_text()
         Path(f).write_text("second version\n")
         self.vouch("add", f, "--by", "w", "--level", "answer")
@@ -250,7 +362,7 @@ class Lower(Base):
 
 class LogFile(Base):
     def test_a_torn_last_line_is_skipped_with_one_warning_and_removed_by_the_next_append(self):
-        f = self.sign_off(checks=("recall", "precision", "facts"))
+        f = self.reviewed()
         log = self.work / ".vouch/records.jsonl"
         with log.open("a") as fh:
             fh.write('{"t":"content","fp":"abc","na')
@@ -264,14 +376,14 @@ class LogFile(Base):
         self.assertEqual(len(self.records()), 5)
 
     def test_a_whole_last_line_without_a_newline_is_kept(self):
-        f = self.sign_off(checks=())
+        f = self.legacy_checks(checks=())
         log = self.work / ".vouch/records.jsonl"
         log.write_text(log.read_text().rstrip("\n"))
         self.assertEqual(self.vouch("run", "recall", f, "--", "true").returncode, 0)
         self.assertEqual([x["t"] for x in self.records()], ["content", "check"])
 
     def test_a_bad_line_in_the_middle_is_an_error(self):
-        f = self.sign_off(checks=())
+        f = self.legacy_checks(checks=())
         log = self.work / ".vouch/records.jsonl"
         log.write_text("not json\n" + log.read_text())
         r = self.vouch("verify", f)
@@ -290,7 +402,7 @@ class Cli(Base):
         self.assertNotIn("vouch add", r.stdout)
         r = self.vouch("frob")
         self.assertEqual(r.returncode, 2)
-        self.assertIn('unknown command "frob" (commands: add, lower, run, verify, waive)', r.stderr)  # Test-edit: waive is a command now, and the list names it
+        self.assertIn('unknown command "frob" (commands: check, judge, add, lower, run, verify, waive)', r.stderr)  # Test-edit: waive is a command now, and the list names it
         self.assertEqual(self.vouch().returncode, 2)
         r = self.vouch("verify", "--nope", "x")
         self.assertEqual(r.returncode, 2)
@@ -326,8 +438,8 @@ class Cli(Base):
         self.assertNotIn(str(self.work), raw)
 
     def test_passing_verify_is_logged_and_an_unwritable_log_changes_nothing(self):
-        f = self.sign_off()
-        self.assertEqual(self.log_rows()[-1]["action"], "run")  # sign_off ran add and run; verify has not run yet
+        f = self.reviewed()
+        self.assertEqual(self.log_rows()[-1]["action"], "judge")
         self.assertEqual(self.vouch("verify", f).returncode, 0)
         self.assertEqual(self.log_rows()[-1]["outcome"], "pass")
         self.env["VOUCH_LOG"] = "/proc/nope/never/vouch.jsonl"
@@ -399,10 +511,7 @@ class IndependentReviewer(Base):
         self.assertEqual(self.vouch("verify", f).returncode, 0)
 
     def test_an_independent_reviewer_passes_and_verify_agrees(self):
-        f = self.write("r.md")
-        self.vouch("add", f, "--by", "alice", "--level", "sign-off")
-        for check in ("recall", "precision", "facts"):
-            self.assertEqual(self.vouch("run", check, f, "--by", f"reviewer-{check}", "--", "true").returncode, 0)
+        f = self.reviewed("alice")
         r = self.vouch("verify", f)
         self.assertEqual((r.returncode, r.stdout.strip()), (0, f"{f}: passed at level sign-off"))
 
@@ -455,21 +564,21 @@ class KitInterop(Base):
         return subprocess.run(["node", str(KIT / "cli.js"), *args], capture_output=True, text=True, cwd=self.work, timeout=60)
 
     def test_records_the_command_wrote_pass_the_kits_verify(self):
-        f = self.sign_off()
+        f = self.legacy_checks()
         r = self.kit("verify", f)
         self.assertEqual((r.returncode, r.stdout.strip()), (0, f"{f}: passed at level sign-off"), r.stderr)
         Path(f).write_text("changed\n")
         self.assertEqual(self.kit("verify", f).returncode, 1)
 
-    def test_records_the_kit_wrote_pass_this_verify_and_the_two_agree_on_every_state(self):
+    def test_legacy_kit_checks_cannot_sign_but_lowering_remains_compatible(self):
         f = self.write("k.md", "kit text\nünï\n")
         self.assertEqual(self.kit("add", f, "--by", "w", "--level", "sign-off").returncode, 0)
         states = []
         for check, command in (("recall", ["true"]), ("precision", ["sh", "-c", "echo ünï; exit 3"]), ("precision", ["true"]), ("facts", ["true"])):
             self.assertEqual(self.kit("run", check, f, "--by", "r", "--", *command).returncode, 0)
             states.append((self.kit("verify", f).returncode, self.vouch("verify", f).returncode))
-        self.assertEqual([a == b for a, b in states], [True] * 4, states)
-        self.assertEqual(states[-1], (0, 0))
+        self.assertEqual(states[:3], [(1, 1)] * 3)
+        self.assertEqual(states[-1], (0, 1))
         self.assertEqual(states[1], (1, 1))
         # lower: each one's refusal and success are the other's
         g = self.write("g.md", "lowered\n")

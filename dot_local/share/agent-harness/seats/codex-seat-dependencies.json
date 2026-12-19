@@ -34,6 +34,7 @@
     {"source": "dot_local/bin/executable_vouch", "installed": ".local/bin/vouch", "roles": ["lead", "builder"]},
     {"source": "dot_local/share/vouch/vouch/__init__.py", "installed": ".local/share/vouch/vouch/__init__.py", "roles": ["lead", "builder"]},
     {"source": "dot_local/share/vouch/vouch/vouch_actions.py", "installed": ".local/share/vouch/vouch/vouch_actions.py", "roles": ["lead", "builder"]},
+    {"source": "dot_local/share/vouch/vouch/vouch_check.py", "installed": ".local/share/vouch/vouch/vouch_check.py", "roles": ["lead", "builder"]},
     {"source": "dot_local/share/vouch/vouch/vouch_cli.py", "installed": ".local/share/vouch/vouch/vouch_cli.py", "roles": ["lead", "builder"]},
     {"source": "dot_local/share/vouch/vouch/vouch_disk.py", "installed": ".local/share/vouch/vouch/vouch_disk.py", "roles": ["lead", "builder"]},
     {"source": "dot_local/share/vouch/vouch/vouch_ledger.py", "installed": ".local/share/vouch/vouch/vouch_ledger.py", "roles": ["lead", "builder"]},

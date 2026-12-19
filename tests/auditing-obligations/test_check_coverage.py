@@ -5,6 +5,8 @@ Run: python3 tests/auditing-obligations/test_check_coverage.py
 import support  # first: keeps the run out of the real log
 import json
 import os
+import subprocess
+from pathlib import Path
 import unittest
 
 import obligfix as fx
@@ -126,19 +128,23 @@ class CoverageTest(unittest.TestCase):
 
 
 class VouchVerifyTest(unittest.TestCase):
-    def fake_vouch(self, passes):
-        d = fx.folder()
-        bin_dir = d / "bin"
-        bin_dir.mkdir()
-        support.fake_executable(bin_dir / "vouch", 'echo "$2: passed at level sign-off"\n' if passes else 'echo "$2: not verified: check recall has not passed" >&2\nexit 1\n')
-        return {"PATH": f"{bin_dir}:{os.environ['PATH']}"}
+    def installed(self):
+        folder = fx.folder()
+        (folder / "vouch").symlink_to(Path(__file__).resolve().parents[2] / "dot_local/bin/executable_vouch")
+        return {**os.environ, "PATH": f"{folder}:{os.environ['PATH']}"}
 
     def test_with_vouch_verify_passing_the_audit_is_logged_with_helpers_rounds_and_wall_time(self):
-        env = self.fake_vouch(True)
+        env = self.installed()
         d = fx.folder()
         fx.tsv(d / "OBLIGATIONS.tsv", fx.COLUMNS, fx.REGISTER)
         fx.tsv(d / "VERDICTS.tsv", fx.VERDICT_COLUMNS, fx.good_verdicts())
         (d / "REPORT.md").write_text(fx.report_for(fx.REGISTER, fx.good_verdicts()))
+        report = str(d / "REPORT.md")
+        receipt = json.loads(subprocess.check_output(["vouch", "check", report, "--json", "--by", "author"], env=env))
+        answers = {role: dict(reader=role, file_sha256=receipt["sha256"], verdict="pass",
+                              sources=[], cleared=list(receipt["sections"]), findings=[]) for role in ("precision", "recall")}
+        subprocess.run(["vouch", "judge", report, "--submission", receipt["submission"]],
+                       input=json.dumps(answers), text=True, env=env, check=True)
         r = support.run("check_coverage.py", d / "OBLIGATIONS.tsv", d / "VERDICTS.tsv", "--report", d / "REPORT.md", "--vouch-verify", d / "REPORT.md", "--helpers", "7", "--rounds", "2", "--started", "2020-01-01T00:00:00Z", env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         line = last_log()
@@ -146,7 +152,7 @@ class VouchVerifyTest(unittest.TestCase):
         self.assertGreater(line["wall_minutes"], 0)
 
     def test_a_report_vouch_will_not_verify_fails_and_is_not_logged_as_an_audit(self):
-        r, _ = audit(extra_args=("--vouch-verify", "REPORT.md"), env=self.fake_vouch(False))
+        r, _ = audit(extra_args=("--vouch-verify", "REPORT.md"), env=self.installed())
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("vouch verify REPORT.md: not passed", r.stdout)
         self.assertNotIn("audited", last_log())

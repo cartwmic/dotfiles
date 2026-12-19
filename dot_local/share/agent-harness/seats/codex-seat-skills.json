@@ -29,7 +29,6 @@
         "scripts/adapters/workitem.py": null,
         "scripts/authors.py": null,
         "scripts/check_coverage.py": null,
-        "scripts/check_verdict.py": null,
         "scripts/cut_window.py": null,
         "scripts/logged.py": null,
         "scripts/merge_obligations.py": null,
@@ -41,8 +40,6 @@
         "scripts/readers/cursor.py": null,
         "scripts/readers/pi.py": null,
         "scripts/readers/shape.py": null,
-        "scripts/repair_items.py": null,
-        "scripts/repair_scope.py": null,
         "scripts/runlog.py": null,
         "scripts/shard_obligations.py": null,
         "scripts/standing.py": null
