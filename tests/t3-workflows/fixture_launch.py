@@ -18,6 +18,9 @@ VOUCH = str(Path(__file__).resolve().parents[2] / "dot_local/bin/executable_vouc
 
 
 def run_script(req, stdout, stderr):
+    # A fork inherits the launcher's request pipe even when sys.stdin is reset.
+    with open(os.devnull, "rb") as empty:
+        os.dup2(empty.fileno(), 0)
     os.dup2(stdout.fileno(), 1)
     os.dup2(stderr.fileno(), 2)
     os.chdir(req["cwd"])
@@ -50,7 +53,7 @@ def fork_script(req):
 
 def launch(req):
     argv = req["argv"]
-    if argv[0] in ("python3", VOUCH) and not req["input"]:
+    if argv[0] in ("python3", VOUCH) and not req["input"] and "PATH" in req["env"]:
         python = shutil.which("python3", path=req["env"]["PATH"])
         script = VOUCH if argv[0] == VOUCH else argv[2]
         if python and os.path.samefile(python, sys.executable) and os.path.isfile(script) and (script != VOUCH or os.access(script, os.X_OK)):

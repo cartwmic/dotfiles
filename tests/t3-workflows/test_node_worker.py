@@ -61,6 +61,25 @@ runScenario(async () => {
 """)
             self.assertFalse(Path(result["repo"]).exists(), i)
 
+    def test_launcher_keeps_the_control_pipe_private_and_honors_an_empty_environment(self):
+        with tempfile.TemporaryDirectory() as td:
+            script = Path(td) / "tier0-preflight.py"
+            script.write_text(
+                "import os\n"
+                "print('PATH' in os.environ, os.path.samestat(os.fstat(0), os.stat(os.devnull)))\n"
+            )
+            request = dict(argv=["python3", "-IB", str(script)], cwd=td, input="", timeout=30000)
+            path = {"PATH": os.environ["PATH"]}
+            requests = "".join(json.dumps(dict(request, env=env)) + "\n" for env in (path, {}, path))
+            result = subprocess.run(
+                ["python3", "-IB", str(Path(__file__).with_name("fixture_launch.py"))],
+                input=requests, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            warmed = [0, "True True\n", ""]
+            self.assertEqual([json.loads(row) for row in result.stdout.splitlines()],
+                             [warmed, [0, "False False\n", ""], warmed])
+
     def test_a_scenario_leaves_nothing_behind_for_the_next_one(self):
         with tempfile.TemporaryDirectory() as td:
             marker = Path(td) / "exit-ran"
