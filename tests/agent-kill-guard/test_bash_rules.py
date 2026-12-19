@@ -77,16 +77,23 @@ def ctx(profile=DEFAULT_PROFILE, tool="Bash", env=None, cwd="/work", files=None,
 
 
 class RawMerge(unittest.TestCase):
-    def test_opt_in_still_leaves_work_on_its_own_gates(self):
-        command = "ci-main-status --merge-gate dotfiles && pr-body-check dotfiles 7 && gh pr merge 7 --match-head-commit " + "a" * 40
-        self.assertIsNone(check(command))
-        self.assertIsNone(check(command, profile="axon-work-computer", env={"LAND_RAW_MERGE": "1"}))
-        self.assertIn("pr-body-check", check("gh pr merge 7"))
-        for raw in (command, "gh pr merge 7 --admin"):
-            name, message, _ = bash_rules.refusal(raw, ctx(env={"LAND_RAW_MERGE": "1"}))
+    GATED = "ci-main-status --merge-gate dotfiles && pr-body-check dotfiles 7 && gh pr merge 7 --match-head-commit " + "a" * 40
+
+    def test_personal_requires_land_by_default_even_after_both_checks(self):
+        for raw in ("gh pr merge 7", "gh pr merge 7 --admin", self.GATED):
+            name, message, _ = bash_rules.refusal(raw, ctx(profile="personal"))
             self.assertEqual(name, "raw_merge")
             self.assertIn("land <pr>", message)
             self.assertIn("land --override <card-id>", message)
+
+    def test_personal_rollback_and_work_keep_both_checks(self):
+        for profile, env in (("personal", {"LAND_RAW_MERGE": "0"}), ("axon-work-computer", {}), ("axon-work-computer", {"LAND_RAW_MERGE": "1"})):
+            with self.subTest(profile=profile, env=env):
+                context = ctx(profile=profile, env=env)
+                name, message, _ = bash_rules.refusal("gh pr merge 7", context)
+                self.assertEqual(name, "merge")
+                self.assertIn("pr-body-check", message)
+                self.assertIsNone(bash_rules.check(self.GATED, context))
 
 
 def check(text, platform="linux", **kw):
@@ -540,9 +547,9 @@ class Merge(unittest.TestCase):
 
     def test_a_coordinator_merge_takes_the_generic_gate_on_personal_and_the_merge_script_on_work(self):
         gated = "ci-main-status --merge-gate coordinator && pr-body-check coordinator 440 && gh pr merge 440 -R cartwmic/coordinator --merge"
-        self.assertIsNone(check(gated, profile="personal"))
+        self.assertIsNone(check(gated, profile="personal", env={"LAND_RAW_MERGE": "0"}))
         self.assertIn("merge-pr.sh", check(gated, profile="axon-work-computer") or "")
-        bare = check("gh pr merge 440 -R cartwmic/coordinator", profile="personal") or ""  # no gates: still refused, with the generic text
+        bare = check("gh pr merge 440 -R cartwmic/coordinator", profile="personal", env={"LAND_RAW_MERGE": "0"}) or ""  # no gates: still refused, with the generic text
         self.assertIn("ci-main-status --merge-gate", bare)
         self.assertNotIn("merge-pr.sh", bare)
 
@@ -551,7 +558,7 @@ class Merge(unittest.TestCase):
         wrong_gate = "ci-main-status --merge-gate acme/app --pr 5 && pr-body-check acme/app 6 && gh pr merge 6 -R acme/app"
         for text in (wrong_check, wrong_gate):
             with self.subTest(text=text):
-                personal = check(text, profile="personal") or ""
+                personal = check(text, profile="personal", env={"LAND_RAW_MERGE": "0"}) or ""
                 work = check(text, profile="axon-work-computer") or ""
                 self.assertIn("ci-main-status --merge-gate", personal)
                 for gone in ("merge-pr.sh", "git/coordinator", "ledger", "--owner-approved", "For cartwmic/coordinator"):
@@ -564,7 +571,7 @@ class Merge(unittest.TestCase):
         wrong_gate = "ci-main-status --merge-gate acme/app --pr 5 && pr-body-check acme/app 6 && gh pr merge 6 -R acme/app"
         for text in (bare, wrong_check, wrong_gate):
             with self.subTest(text=text):
-                personal = (check(text, profile="personal") or "").lower()
+                personal = (check(text, profile="personal", env={"LAND_RAW_MERGE": "0"}) or "").lower()
                 self.assertIn("ci-main-status --merge-gate", personal)
                 self.assertIn("loop_engine_bump.py or agent_kit_bump.py", personal)
                 for gone in ("coordinator", "playbook edit", "playbook/batch", "digest", "ledger", "owner-approved", "merge-pr.sh"):
@@ -1815,8 +1822,8 @@ class LiveGit(unittest.TestCase):
 
     def test_the_agent_host_pod_keeps_coordinator_merge_and_issue_guards_on_personal(self):
         merge_cmd = "pr-body-check cartwmic/coordinator 1 && ci-main-status --merge-gate cartwmic/coordinator --pr 1 && gh pr merge 1 -R cartwmic/coordinator"
-        self.assertIsNone(check(merge_cmd, profile="personal", container=False))
-        pod_merge = check(merge_cmd, profile="personal", container=True)
+        self.assertIsNone(check(merge_cmd, profile="personal", env={"LAND_RAW_MERGE": "0"}, container=False))
+        pod_merge = check(merge_cmd, profile="personal", env={"LAND_RAW_MERGE": "0"}, container=True)
         self.assertIsNotNone(pod_merge)
         self.assertIn("merge-pr", pod_merge)
         with tempfile.TemporaryDirectory() as tmp:
@@ -2708,7 +2715,7 @@ class LiveGitWorkCheckout(unittest.TestCase):
 
     def test_the_personal_profile_names_no_coordinator_checkout_or_script(self):
         self.assertIsNone(check("git -C /Users/test/git/coordinator merge origin/main", env=self.HOME, cwd="/Users/test/tmp-home/x", profile="personal"))
-        merge = check("gh pr merge 12 -R acme/app", env=self.HOME, cwd="/Users/test/tmp-home/x", profile="personal") or ""
+        merge = check("gh pr merge 12 -R acme/app", env={**self.HOME, "LAND_RAW_MERGE": "0"}, cwd="/Users/test/tmp-home/x", profile="personal") or ""
         self.assertIn("ci-main-status --merge-gate", merge)
         for gone in ("git/coordinator", "merge-pr.sh", "ledger", "--owner-approved", "For cartwmic/coordinator"):
             self.assertNotIn(gone, merge)

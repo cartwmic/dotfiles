@@ -16,7 +16,8 @@
   gh surface  The merge, pr-body and issue-body rules do not read gh arguments. Each asks `gh_surface.surface()` (gh_surface.py, one allow table) what a gh command does to a pull
               request or an issue, and acts on the verdict: ALLOW, PR_BODY, ISSUE_OPEN, MERGE_GATE or REFUSE. Anything the table does not list is refused, and the refusal names the table.
               A command that writes a commit status is status_write_rule's, on the table's STATUS effect alone.
-  merge       (personal and work)  `gh pr merge` unless BOTH gates, in their real form, are joined to it by `&&` earlier in the same and-list
+  raw_merge   (personal by default)  Use land <pr> or land --override <card-id>. LAND_RAW_MERGE=0 restores the merge checks below.
+  merge       (work and personal with LAND_RAW_MERGE=0)  `gh pr merge` unless BOTH gates, in their real form, are joined to it by `&&` earlier in the same and-list
               (any order; a check counts only when the command runs on its success: not after `!`, not on either side of `||`, not before a
               `;`, `&` or a pipe, not inside brackets): `ci-main-status --merge-gate <repo> [--pr N]` (a bare one or `--tip` is not the gate) and
               `pr-body-check <repo> <pr>` (two plain words; `pr-body-check --body-file F` is not the merge check, it never reads the PR's
@@ -1369,12 +1370,12 @@ def _refused(found):
 
 
 def raw_merge_rule(walk, ctx):
-    """Personal opt-in only. The existing merge checks remain in force by default."""
-    if ctx.profile == "personal" and (ctx.env or {}).get("LAND_RAW_MERGE") == "1":
+    """Require land by default on personal. LAND_RAW_MERGE=0 restores merge_rule, which axon-work-computer always uses."""
+    if ctx.profile == "personal" and (ctx.env or {}).get("LAND_RAW_MERGE") != "0":
         for cmd in walk.cmds:
             _, found = _gh_surface(cmd)
             if found and gs.MERGE in found.effects:
-                return _merge_refusal("Use land <pr> or land --override <card-id>.", "raw merge outside land")
+                return _merge_refusal("Raw merges are refused in agent sessions. Use land <pr> or land --override <card-id>.", "raw merge outside land")
     return None
 
 

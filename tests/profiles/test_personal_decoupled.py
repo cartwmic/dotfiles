@@ -134,10 +134,10 @@ class Tripwire(unittest.TestCase):
         env.update(extra)
         return env
 
-    def hook(self, command):
+    def hook(self, command, **env):
         payload = {"tool_name": "Bash", "cwd": str(self.home), "tool_input": {"command": command}}
         return subprocess.run([sys.executable, str(self.hooks / "refuse_pattern_kill.py")], input=json.dumps(payload),
-                              capture_output=True, text=True, env=self.env(), timeout=30)
+                              capture_output=True, text=True, env=self.env(**env), timeout=30)
 
     def run_script(self, argv):
         return subprocess.run(argv, capture_output=True, text=True, env=self.env(), timeout=60)
@@ -148,7 +148,7 @@ class Tripwire(unittest.TestCase):
     def test_the_hook_sends_a_merge_to_the_generic_gate_and_never_to_a_coordinator_path(self):
         for command in ("gh pr merge 12 -R acme/app", "gh pr merge 12 -R cartwmic/coordinator"):
             with self.subTest(command=command):
-                r = self.hook(command)
+                r = self.hook(command, LAND_RAW_MERGE="0")
                 self.assertEqual(r.returncode, 2, r.stderr)
                 self.assertIn("ci-main-status --merge-gate", r.stderr)
                 for gone in ("git/coordinator", "share/coordinator", "ledger", "--owner-approved"):
@@ -156,7 +156,7 @@ class Tripwire(unittest.TestCase):
         self.assertEqual(self.tripped(), "")
 
     def test_the_homelab_merge_still_names_its_own_script(self):
-        r = self.hook("gh pr merge 12 -R cartwmic/cartwmic-homelab-v2")
+        r = self.hook("gh pr merge 12 -R cartwmic/cartwmic-homelab-v2", LAND_RAW_MERGE="0")
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("~/git/cartwmic-homelab-v2/scripts/merge-pr.sh", r.stderr)
 

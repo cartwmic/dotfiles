@@ -30,15 +30,15 @@ CASES = [
      [GATES + "gh pr merge 5 --repo=cartwmic/coordinator", GATES + "gh pr merge 5 -R cartwmic/coordinator", GATES + "gh pr merge 5 -Rcartwmic/coordinator",
       GATES + "gh pr merge 5 -R=cartwmic/coordinator", GATES + "gh -R cartwmic/coordinator pr merge 5", GATES + "gh pr -R cartwmic/coordinator merge 5",
       GATES + "gh pr merge -dRcartwmic/coordinator 5", GATES + "gh pr merge -d -R cartwmic/coordinator 5", GATES + "gh pr merge --delete-branch --repo cartwmic/coordinator 5"], "merge"),
-    ("merge: bare, coordinator", {}, "gh pr merge 5 --repo cartwmic/coordinator",
+    ("merge: bare, coordinator", {"env": {"LAND_RAW_MERGE": "0"}}, "gh pr merge 5 --repo cartwmic/coordinator",
      ["gh pr merge 5 -Rcartwmic/coordinator", "gh pr merge 5 -R cartwmic/coordinator", "gh pr merge 5 --repo=cartwmic/coordinator", "gh pr merge 5 -R=cartwmic/coordinator"], "merge"),
-    ("merge: homelab", {}, "gh pr merge 182 --repo cartwmic/cartwmic-homelab-v2",
+    ("merge: homelab", {"env": {"LAND_RAW_MERGE": "0"}}, "gh pr merge 182 --repo cartwmic/cartwmic-homelab-v2",
      ["gh pr merge 182 -Rcartwmic/cartwmic-homelab-v2", "gh pr merge 182 --repo=cartwmic/cartwmic-homelab-v2", "gh pr merge 182 -R=cartwmic/cartwmic-homelab-v2",
       "gh -R cartwmic/cartwmic-homelab-v2 pr merge 182", "gh pr -Rcartwmic/cartwmic-homelab-v2 merge 182"], "merge"),
-    ("merge: a PR other than the one checked", {}, "ci-main-status --merge-gate x && pr-body-check x 5 && gh pr merge 6 --squash --repo cartwmic/other",
+    ("merge: a PR other than the one checked", {"env": {"LAND_RAW_MERGE": "0"}}, "ci-main-status --merge-gate x && pr-body-check x 5 && gh pr merge 6 --squash --repo cartwmic/other",
      ["ci-main-status --merge-gate x && pr-body-check x 5 && gh pr merge 6 -s -R cartwmic/other", "ci-main-status --merge-gate x && pr-body-check x 5 && gh pr merge -sRcartwmic/other 6",
       "ci-main-status --merge-gate x && pr-body-check x 5 && gh pr merge 6 -s --repo=cartwmic/other"], "merge"),
-    ("merge: a checked PR in another repo is allowed", {}, "ci-main-status --merge-gate x && pr-body-check x 5 && gh pr merge 5 --squash --repo cartwmic/other",
+    ("merge: a checked PR in another repo is allowed", {"env": {"LAND_RAW_MERGE": "0"}}, "ci-main-status --merge-gate x && pr-body-check x 5 && gh pr merge 5 --squash --repo cartwmic/other",
      ["ci-main-status --merge-gate x && pr-body-check x 5 && gh pr merge 5 -s -Rcartwmic/other", "ci-main-status --merge-gate x && pr-body-check x 5 && gh pr merge -sd 5 --repo=cartwmic/other"], None),
     # gh pr edit / create: the body, the body file and the title
     ("edit: body file, unchecked", {}, "gh pr edit 5 --body-file /tmp/x",
@@ -217,7 +217,7 @@ class FlagBeforeTheVerb(unittest.TestCase):
     def test_a_flag_gh_lists_before_the_verb_is_read(self):
         for text, rule in self.READ:
             with self.subTest(text=text):
-                found = verdict(text)
+                found = verdict(text, env={"LAND_RAW_MERGE": "0"})
                 self.assertEqual(found[0] if found else None, rule)
                 if found:
                     self.assertNotIn("before the subcommand", found[1])

@@ -1,9 +1,9 @@
 # Change and land
 
-The personal profile runs this gate for both repository bars. The work
-profile keeps its existing PR body and merge rules. No branch protection
-changes are made here. The optional Bash rule `LAND_RAW_MERGE=1` stays off
-until the owner gives separate approval.
+On `personal`, the `raw_merge` Bash rule requires `land <pr>` by default for
+both repository bars. Set `LAND_RAW_MERGE=0` in the hook environment to
+restore the previous merge checks. `axon-work-computer` keeps its existing
+PR body and merge rules. Branch protection is unchanged.
 
 ## Before code
 
