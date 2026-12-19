@@ -871,6 +871,11 @@ function testIndependentRetries(): void {
   const verify = (rows = checks, evidence = history, rollup = summary) =>
     standingChecksAreClean(rollup, [{ total_count: rows.length, check_runs: rows }], head, repo,
       undefined, undefined, [], undefined, [evidence]);
+  const missing = { ...checks[0], id: undefined };
+  for (const malformed of [missing, { ...checks[0], id: 77 }, { ...checks[0], details_url: "", app: { slug: "github-actions" } }]) {
+    const invalid = standingChecksAreClean(summary, [{ total_count: 1, check_runs: [{ ...malformed, conclusion: "success" }] }], head, repo);
+    assert.equal(invalid.ok, false);
+  }
   assert.deepEqual(verify().ciIdentity?.checkRunIds, [8]); // A smaller ID can be later.
   assert.equal(verify([...checks, { ...checks[0], id: 31, details_url: `https://github.com/${repo}/actions/runs/43/job/31` }]).ok, false);
   assert.equal(verify([checks[0], { ...checks[1], conclusion: "failure" }]).ok, false);

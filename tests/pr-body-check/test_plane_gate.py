@@ -33,11 +33,20 @@ FAKE_GH = r'''#!/bin/sh
 echo "$*" >> "$FAKE_GH_LOG"
 if [ "$1" = api ]; then
   [ -n "${FAKE_GH_EXIT-}" ] && exit "$FAKE_GH_EXIT"
-  case "$*" in *"/check-runs"*) ;; *) exit 1 ;; esac
   exec python3 -I -c '
 import json, re, sys
 pr = json.load(open(sys.argv[1]))
-found = re.search(r"/commits/([0-9a-f]+)/check-runs", " ".join(sys.argv[2:]))
+route = sys.argv[-1]
+if route in pr.get("api", {}):
+    print(json.dumps(pr["api"][route]))
+    sys.exit(0)
+if route == "repos/cartwmic/dotfiles/actions/runs/1":
+    print(json.dumps({"id": 1, "head_sha": pr["headRefOid"], "repository": {"full_name": "cartwmic/dotfiles"},
+                      "status": "completed", "conclusion": "success", "run_attempt": 1}))
+    sys.exit(0)
+found = re.search(r"/commits/([0-9a-f]+)/check-runs", route)
+if not found:
+    sys.exit(1)
 rollup = pr.get("statusCheckRollup")
 rows = []
 for c in (rollup if isinstance(rollup, list) else []):
@@ -45,6 +54,8 @@ for c in (rollup if isinstance(rollup, list) else []):
         continue
     rows.append({"name": str(c.get("name") or ""), "head_sha": found.group(1), "status": str(c.get("status") or "").lower(),
                  "conclusion": str(c["conclusion"]).lower() if c.get("conclusion") else None, "details_url": c.get("detailsUrl") or None})
+    if c.get("detailsUrl"):
+        rows[-1]["id"] = int(c["detailsUrl"].split("/job/")[-1])
 print(json.dumps([{"total_count": len(rows), "check_runs": rows}]))
 ' "$FAKE_PR_JSON" "$@"
 fi
@@ -389,6 +400,33 @@ class CoordinatorAbsent(Gate):
         self.assertEqual(self.lines("order")[-1], "ci-main-status --threads cartwmic/dotfiles 12", "the thread check still runs last")
         degraded = [r for r in self.rows() if r["mode"] == "degraded"]
         self.assertEqual((degraded[0]["outcome"], degraded[0]["lost"] > 0), ("degraded", True))
+
+    def test_real_retry_through_the_shared_cli_and_missing_id_refusal(self):
+        api = json.loads((ROOT / "tests/t3-workflows/fixtures/ci-retry.json").read_text())
+        page = next(v for k, v in api.items() if "/check-runs?" in k)[0]
+        checks = page["check_runs"]
+        summary = [dict(name=c["name"], status=c["status"], conclusion=c["conclusion"], detailsUrl=c["details_url"]) for c in checks]
+        data = dict(pr(body="Plane: AGENT-12\n"), headRefOid=checks[0]["head_sha"], statusCheckRollup=summary, api=api)
+        self.pr_json.write_text(json.dumps(data))
+        result = self.run_shim("cartwmic/dotfiles", "12")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = self.home / ".local/state/agent-ops/ci-retry-reconcile.jsonl"
+        row, = self.rows(log)
+        self.assertEqual((row["runId"], row["failedAttempts"], row["latestAttempt"]), (50308598881, [1], 2))
+
+        # A green summary with no job IDs cannot establish which attempt won.
+        jobs = next(v for k, v in api.items() if "/jobs?" in k)[0]["jobs"]
+        current = {job["id"] for job in jobs if job["run_attempt"] == 2}
+        data["statusCheckRollup"] = [c for c, row in zip(summary, checks) if row["id"] in current]
+        page["check_runs"] = [c for c in checks if c["id"] in current]
+        page["total_count"] = len(page["check_runs"])
+        for check in page["check_runs"]:
+            del check["id"]
+        self.pr_json.write_text(json.dumps(data))
+        result = self.run_shim("cartwmic/dotfiles", "12")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("check-run-missing-id", result.stderr)
+        self.assertEqual(self.rows(log), [row])
 
     def test_missing_shared_verifier_refuses_a_green_summary(self):
         (self.hooks.parent / "workflow_clients").unlink()

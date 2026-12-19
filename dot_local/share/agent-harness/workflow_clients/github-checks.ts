@@ -229,11 +229,12 @@ type Row = Record<string, unknown>;
 type RetryOverride = { runId: number; failedAttempts: number[]; latestAttempt: number };
 type Selection = { ok: true; checks: Row[]; rollup: unknown[]; overrides: RetryOverride[] } | { ok: false; detail: string };
 
-function checkPages(pages: unknown, head: string): { checks: Row[] } | { detail: string } {
+function checkPages(pages: unknown, head: string, repo: string): { checks: Row[]; runIds: Set<number> } | { detail: string } {
   if (typeof head !== "string" || !HEX_HEAD.test(head)) return { detail: "invalid-head-sha" };
   if (!Array.isArray(pages) || pages.length === 0) return { detail: "check-runs-pages-missing" };
   const checks: Row[] = [];
   const ids = new Set<number>();
+  const runIds = new Set<number>();
   let total: number | undefined;
   for (const page of pages) {
     if (!isRecord(page) || !Array.isArray(page.check_runs)) return { detail: "malformed-check-runs-page" };
@@ -244,6 +245,13 @@ function checkPages(pages: unknown, head: string): { checks: Row[] } | { detail:
     total = count;
     for (const cr of page.check_runs) {
       if (!isRecord(cr) || typeof cr.name !== "string" || cr.head_sha !== head) return { detail: "check-run-head-mismatch" };
+      const url = parseRunJobUrl(cr.details_url, repo);
+      if (isRecord(cr.app) && cr.app.slug === "github-actions" && !url) return { detail: "check-run-invalid-url" };
+      if (url) {
+        if (cr.id == null) return { detail: "check-run-missing-id" };
+        if (url.jobId !== cr.id) return { detail: "check-run-job-id-mismatch" };
+        runIds.add(url.runId);
+      }
       if (typeof cr.id === "number") {
         if (ids.has(cr.id)) return { detail: "check-run-duplicate-id:" + cr.id };
         ids.add(cr.id);
@@ -251,7 +259,7 @@ function checkPages(pages: unknown, head: string): { checks: Row[] } | { detail:
       checks.push(cr);
     }
   }
-  return checks.length === total ? { checks } : { detail: "check-runs-count-mismatch" };
+  return checks.length === total ? { checks, runIds } : { detail: "check-runs-count-mismatch" };
 }
 
 function verifiedRun(run: unknown, repo: string, head: string): run is Row & { id: number; run_attempt: number } {
@@ -284,7 +292,6 @@ function selectAttempts(rollup: unknown[], checks: Row[], head: string, repo: st
     for (const cr of checks) {
       const url = parseRunJobUrl(cr.details_url, repo);
       if (url?.runId !== id) continue;
-      if (url.jobId !== cr.id) return fail("retry-check-id-mismatch");
       byId.set(url.jobId, cr);
       verified.set(url.jobId, cr);
     }
@@ -341,7 +348,7 @@ function selectAttempts(rollup: unknown[], checks: Row[], head: string, repo: st
 
 /** All check pages must be complete before any old attempt can be removed. */
 export function budgetFromChecks(rollup: unknown, pages: unknown, head: string, histories: FullRunEvidence[] = []): BudgetVerdict {
-  const rows = checkPages(pages, head);
+  const rows = checkPages(pages, head, BUDGET_REPO);
   if ("detail" in rows || !Array.isArray(histories)) return ambiguousBudget();
   const selected = selectAttempts(Array.isArray(rollup) ? rollup : [], rows.checks, head, BUDGET_REPO, histories);
   return selected.ok ? budgetForRows(selected.rollup, selected.checks) : ambiguousBudget();
@@ -455,20 +462,16 @@ export function readHeadChecks(run: CheckRunner, repo: string, head: string, rol
     }
     const got = await ghJson(run, ["api", "--paginate", "--slurp", `repos/${repo}/commits/${head}/check-runs?filter=all&per_page=100`]);
     if (!got.ok) return fail("check list unreadable");
-    const rows = checkPages(got.data, head);
+    const rows = checkPages(got.data, head, repo);
     if ("detail" in rows) return fail(rows.detail);
 
     // Read current run metadata even if a queued rerun has no CheckRuns yet.
-    const runIds = new Set<number>();
-    for (const cr of rows.checks) {
-      const url = parseRunJobUrl(cr.details_url, repo);
-      if (url && cr.id !== undefined) {
-        if (cr.id !== url.jobId) return fail("check-run-job-id-mismatch");
-        runIds.add(url.runId);
-      }
+    for (const item of rollup) {
+      const url = isRecord(item) && !isStatusContext(item) && parseRunJobUrl(item.detailsUrl, repo);
+      if (url && !rows.checks.some((cr) => cr.id === url.jobId && parseRunJobUrl(cr.details_url, repo)?.runId === url.runId)) return fail("check-run-missing");
     }
     const histories: FullRunEvidence[] = [];
-    for (const id of runIds) {
+    for (const id of rows.runIds) {
       const path = `repos/${repo}/actions/runs/${id}`;
       const meta = await ghJson(run, ["api", path]);
       if (!meta.ok || !verifiedRun(meta.data, repo, head) || meta.data.id !== id) return fail("workflow-run-not-clean:" + id);
@@ -753,7 +756,7 @@ export function standingChecksAreClean(
     statusContexts.push(ctx);
   }
 
-  const rows = checkPages(pages, head);
+  const rows = checkPages(pages, head, repo);
   if ("detail" in rows) return fail(rows.detail);
   if (!Array.isArray(retryRuns)) return fail("invalid-retry-evidence");
   if (fullRunEvidence && retryRuns.some((r) => r?.run?.id === fullRunEvidence.run?.id)) return fail("duplicate-run-evidence");

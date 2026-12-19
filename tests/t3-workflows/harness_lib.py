@@ -521,6 +521,21 @@ function squashCommit(base, tree = 'c'.repeat(40)) {
 // change on each side so the gate compares the diffs with git patch-id.
 function graphReply(st, a, route) {
   if (a.includes('-X')) return;
+  // Both process modes replay the same recorded API responses when supplied.
+  if (st.api && Object.hasOwn(st.api, route)) return JSON.stringify(st.api[route]);
+  if (route === 'repos/cartwmic/dotfiles/actions/runs/1') {
+    return JSON.stringify({ id: 1, head_sha: st.pr.headRefOid, repository: { full_name: 'cartwmic/dotfiles' },
+      status: 'completed', conclusion: 'success', run_attempt: 1 });
+  }
+  const head = /\/commits\/([0-9a-f]+)\/check-runs(?:\?|$)/.exec(route);
+  if (head) {
+    const src = st.lastRollup ?? st.pr.statusCheckRollup;
+    const runs = (Array.isArray(src) ? src : []).filter((c) => c && typeof c === 'object' && !('state' in c) && !('context' in c)).map((c) => ({
+      id: Number(c.detailsUrl?.split('/job/')[1]) || undefined, name: String(c.name ?? ''), head_sha: head[1],
+      status: String(c.status ?? '').toLowerCase(), conclusion: c.conclusion ? String(c.conclusion).toLowerCase() : null, details_url: c.detailsUrl || null,
+    }));
+    return JSON.stringify([{ total_count: runs.length, check_runs: runs }]);
+  }
   const ref = /\/git\/ref\/heads\/(.+)$/.exec(route);
   if (ref) {
     const branch = ref[1];
@@ -589,13 +604,6 @@ if (a[0] === 'api') {
   const graph = graphReply(st, a, route);
   if (graph !== undefined) { console.log(graph); process.exit(0); }
   if (!post && /\\/commits\\/[0-9a-f]+\\/statuses/.test(route)) { console.log(JSON.stringify(st.statuses)); process.exit(0); }
-  // the head's check runs (filter=all, one page): the summary's CheckRuns in the REST shape, read from lastRollup. It never touches rollupQueue and never saves.
-  if (!post && /\\/commits\\/[0-9a-f]+\\/check-runs(\\?|$)/.test(route)) {
-    const sha = route.match(/\\/commits\\/([0-9a-f]+)\\//)[1];
-    const src = st.lastRollup ?? st.pr.statusCheckRollup;
-    const runs = (Array.isArray(src) ? src : []).filter((c) => c && typeof c === 'object' && !('state' in c) && !('context' in c)).map((c) => ({ name: String(c.name ?? ''), head_sha: sha, status: String(c.status ?? '').toLowerCase(), conclusion: c.conclusion ? String(c.conclusion).toLowerCase() : null, details_url: c.detailsUrl || null }));
-    console.log(JSON.stringify([{ total_count: runs.length, check_runs: runs }])); process.exit(0);
-  }
   if (!post && /\\/pulls\\/\\d+\\/files(\\?|$)/.test(route)) {
     if (st.failFiles) process.exit(1);
     if (st.moveHeadOnFiles) { st.pr.headRefOid = st.moveHeadOnFiles; save(); }
@@ -1178,13 +1186,6 @@ function _runFakeGhInproc(a) {
     const graph = graphReply(st, a, route);
     if (graph !== undefined) return { code: 0, stdout: graph + '\n', stderr: '' };
     if (!post && /\/commits\/[0-9a-f]+\/statuses/.test(route)) return { code: 0, stdout: JSON.stringify(st.statuses) + '\n', stderr: '' };
-    // the head's check runs (filter=all, one page): the summary's CheckRuns in the REST shape, read from lastRollup. It never touches rollupQueue and never saves.
-    if (!post && /\/commits\/[0-9a-f]+\/check-runs(\?|$)/.test(route)) {
-      const sha = route.match(/\/commits\/([0-9a-f]+)\//)[1];
-      const src = st.lastRollup ?? st.pr.statusCheckRollup;
-      const runs = (Array.isArray(src) ? src : []).filter((c) => c && typeof c === 'object' && !('state' in c) && !('context' in c)).map((c) => ({ name: String(c.name ?? ''), head_sha: sha, status: String(c.status ?? '').toLowerCase(), conclusion: c.conclusion ? String(c.conclusion).toLowerCase() : null, details_url: c.detailsUrl || null }));
-      return { code: 0, stdout: JSON.stringify([{ total_count: runs.length, check_runs: runs }]) + '\n', stderr: '' };
-    }
     if (!post && /\/pulls\/\d+\/files(\?|$)/.test(route)) {
       if (st.failFiles) return { code: 1, stdout: '', stderr: '' };
       if (st.moveHeadOnFiles) { st.pr.headRefOid = st.moveHeadOnFiles; save(); }
