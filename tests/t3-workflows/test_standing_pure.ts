@@ -1,5 +1,5 @@
 // Pure zero-mock tests for AGENT-441 standing approval logic:
-// standing.ts, kernel.ts, validate.ts, and review-acceptance.ts.
+// standing.ts, kernel.ts, validate.ts, review-acceptance.ts, and github-checks.ts.
 // Run via: node --experimental-strip-types tests/t3-workflows/test_standing_pure.ts
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -36,9 +36,14 @@ import {
   validateStandingDecisionProof,
 } from "../../dot_local/share/agent-harness/obligation_kernel/validate.ts";
 import {
+  expectedFullJobsFromWorkflowYaml,
+  standingChecksAreClean,
+} from "../../dot_local/share/agent-harness/workflow_clients/github-checks.ts";
+import {
   resolveStandingJobOrigin,
   resolveStandingVotes,
 } from "../../dot_local/share/agent-harness/workflow_clients/review-acceptance.ts";
+import { planReviewReads } from "../../dot_local/share/agent-harness/workflow_clients/review-jobs.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, "../..");
@@ -851,6 +856,210 @@ function testStandingReviewsAndSnapshot(): void {
   assert.match(selfOrigin.reason, /author/);
 }
 
+function testHostedCiAndYaml(): void {
+  const realYaml = readFileSync(join(repoRoot, ".github", "workflows", "ci.yml"), "utf8");
+  const parsed = expectedFullJobsFromWorkflowYaml(realYaml);
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+  for (const j of ["plan", "tests", "tests-workflows-shard-2", "tests-pool-3", "ci-time-budget", "release-pins", "mise-tests"]) {
+    assert.equal(parsed.fullJobs.includes(j), true, `missing expected job ${j}`);
+  }
+  assert.equal(parsed.prOnlyJobs.includes("fast"), true);
+  assert.equal(parsed.prOnlyJobs.includes("guard"), true);
+
+  // Future AGENT-458 4th pool job
+  const yamlWithPool4 = realYaml + `\n  tests-pool-4:\n    if: \${{ github.event_name != 'pull_request' && !cancelled() && needs.plan.outputs.run == '' }}\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n`;
+  const parsed4 = expectedFullJobsFromWorkflowYaml(yamlWithPool4);
+  assert.equal(parsed4.ok, true);
+  if (parsed4.ok) assert.equal(parsed4.fullJobs.includes("tests-pool-4"), true);
+
+  // An indentless steps sequence can put a step condition at the same depth as an env value.
+  const nested = `jobs:
+  tests:
+    runs-on: linux
+  tests-extra:
+    steps:
+    - run: echo ok
+      if: \${{ github.event_name == 'pull_request' }}
+  pr:
+        if: github.event_name == 'pull_request'
+        name: fast`;
+  const expected = { ok: true, fullJobs: ["tests", "tests-extra"], prOnlyJobs: ["fast"] };
+  assert.deepEqual(expectedFullJobsFromWorkflowYaml(nested), expected);
+  assert.deepEqual(expectedFullJobsFromWorkflowYaml(nested.replace("  pr:", "    env:\n      name: nested\n      strategy: nested\n  pr:")), expected);
+  assert.equal(expectedFullJobsFromWorkflowYaml(nested.replace("        name:", "      name:")).ok, false);
+
+  // Unsupported YAML anchors, unsupported if, unsupported matrix
+  assert.equal(expectedFullJobsFromWorkflowYaml("jobs:\n  a:\n    name: &anc x\n").ok, false);
+  assert.equal(expectedFullJobsFromWorkflowYaml("jobs:\n  a:\n    if: ${{ github.event.inputs.foo == 'bar' }}\n").ok, false);
+  assert.equal(expectedFullJobsFromWorkflowYaml("jobs:\n  a:\n    strategy:\n      matrix:\n        os: [ubuntu-latest, macos-latest]\n").ok, false);
+  assert.deepEqual(expectedFullJobsFromWorkflowYaml("jobs:\n  a:\n    strategy:\n      matrix:\n        shard: [1, ${{ inputs.shards }}]"), {
+    ok: false, reason: "unsupported-matrix-value",
+  });
+
+  const head = "a".repeat(40);
+  const ciRunId = 50331727239;
+  const wfId = 12345;
+  const rollup = [
+    { name: "fast", status: "COMPLETED", conclusion: "SUCCESS" },
+    { name: "guard", status: "COMPLETED", conclusion: "SUCCESS" },
+    { name: "tests", status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: `https://github.com/cartwmic/dotfiles/actions/runs/${ciRunId}/job/1` },
+    { name: "ci-time-budget", status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: `https://github.com/cartwmic/dotfiles/actions/runs/${ciRunId}/job/2` },
+  ];
+  const pages = [
+    {
+      total_count: 4,
+      check_runs: [
+        { id: 1, name: "fast", head_sha: head, status: "completed", conclusion: "success" },
+        { id: 2, name: "guard", head_sha: head, status: "completed", conclusion: "success" },
+        { id: 3, name: "tests", head_sha: head, status: "completed", conclusion: "success", details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${ciRunId}/job/3` },
+        { id: 4, name: "ci-time-budget", head_sha: head, status: "completed", conclusion: "success", details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${ciRunId}/job/4` },
+      ],
+    },
+  ];
+  const makeFullEvidence = (runOverrides: Record<string, unknown> = {}, jobFilter = (j: Record<string, unknown>) => true, extraJobs: Array<Record<string, unknown>> = []) => {
+    const jobs = [
+      ...parsed.fullJobs.map((name, idx) => ({ id: 100 + idx, name, run_id: ciRunId, run_attempt: 1, head_sha: head, status: "completed", conclusion: "success" })),
+      ...parsed.prOnlyJobs.map((name, idx) => ({ id: 200 + idx, name, run_id: ciRunId, run_attempt: 1, head_sha: head, status: "completed", conclusion: "skipped" })),
+      ...extraJobs,
+    ].filter(jobFilter);
+    return {
+      run: {
+        id: ciRunId,
+        head_sha: head,
+        status: "completed",
+        conclusion: "success",
+        run_attempt: 1,
+        workflow_id: wfId,
+        path: ".github/workflows/ci.yml",
+        event: "workflow_dispatch",
+        repository: { full_name: "cartwmic/dotfiles" },
+        ...runOverrides,
+      },
+      jobs,
+      jobsTotalCount: jobs.length,
+    };
+  };
+
+  const clean = standingChecksAreClean(rollup, pages, head, "cartwmic/dotfiles", makeFullEvidence(), parsed.fullJobs, parsed.prOnlyJobs, wfId);
+  assert.equal(clean.ok, true, clean.detail);
+
+  const full = makeFullEvidence();
+  const paged = (first: Record<string, unknown>) => standingChecksAreClean(rollup, pages, head, "cartwmic/dotfiles", {
+    ...full,
+    jobsPages: [
+      { total_count: full.jobs.length, jobs: [first] },
+      { total_count: full.jobs.length, jobs: full.jobs.slice(1) },
+    ],
+  }, parsed.fullJobs, parsed.prOnlyJobs, wfId);
+  assert.equal(paged({ ...full.jobs[0] }).ok, true);
+  for (const key of ["id", "name", "run_id", "run_attempt", "head_sha", "status", "conclusion"]) {
+    const conflict = paged({ ...full.jobs[0], [key]: key === "conclusion" ? "failure" : "different" });
+    assert.equal(conflict.ok, false, key);
+    assert.equal(conflict.detail, "full-ci-jobs-page-mismatch");
+  }
+
+  // Dual-run PR + workflow_dispatch shape (like PR #2029): fast & guard skipped in dispatch run, succeeded in independent PR run,
+  // and PR-skipped full-CI jobs (including raw expression names) belong to that PR run.
+  const prRunId = 50331668340;
+  const dualPages = [
+    {
+      total_count: 15,
+      check_runs: [
+        ...parsed.fullJobs.map((name, idx) => ({
+          id: 100 + idx,
+          name,
+          head_sha: head,
+          status: "completed",
+          conclusion: "success",
+          details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${ciRunId}/job/${100 + idx}`,
+        })),
+        ...parsed.prOnlyJobs.map((name, idx) => ({
+          id: 200 + idx,
+          name,
+          head_sha: head,
+          status: "completed",
+          conclusion: "skipped",
+          details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${ciRunId}/job/${200 + idx}`,
+        })),
+        { id: 300, name: "fast", head_sha: head, status: "completed", conclusion: "success", details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${prRunId}/job/300` },
+        { id: 301, name: "guard", head_sha: head, status: "completed", conclusion: "success", details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${prRunId}/job/301` },
+        { id: 302, name: "plan", head_sha: head, status: "completed", conclusion: "skipped", details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${prRunId}/job/302` },
+        { id: 303, name: "github.event_name == 'pull_request' && 'suite-time-budget (main and manual runs)' || 'ci-time-budget'", head_sha: head, status: "completed", conclusion: "skipped", details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${prRunId}/job/303` },
+      ],
+    },
+  ];
+  const dualEv = makeFullEvidence();
+  assert.equal(standingChecksAreClean(rollup, dualPages, head, "cartwmic/dotfiles", dualEv, parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, true);
+
+  // Negative controls from #2029 findings:
+  assert.equal(standingChecksAreClean(rollup, dualPages, head, "cartwmic/dotfiles", dualEv, parsed.fullJobs, parsed.prOnlyJobs, undefined).ok, false);
+  assert.equal(standingChecksAreClean(rollup, dualPages, head, "cartwmic/dotfiles", { run: dualEv.run, jobs: dualEv.jobs }, parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+  assert.equal(
+    standingChecksAreClean(
+      rollup,
+      dualPages,
+      head,
+      "cartwmic/dotfiles",
+      {
+        run: dualEv.run,
+        jobs: dualEv.jobs,
+        jobsPages: [
+          { total_count: dualEv.jobs.length, jobs: dualEv.jobs.slice(0, 5) },
+          { total_count: dualEv.jobs.length + 1, jobs: dualEv.jobs.slice(5) },
+        ],
+      },
+      parsed.fullJobs,
+      parsed.prOnlyJobs,
+      wfId,
+    ).ok,
+    false,
+  );
+  // Duplicate skipped prOnly job (same id and distinct id) must both refuse
+  assert.equal(standingChecksAreClean(rollup, dualPages, head, "cartwmic/dotfiles", makeFullEvidence({}, () => true, [{ id: 200, name: "fast", run_id: ciRunId, run_attempt: 1, head_sha: head, status: "completed", conclusion: "skipped" }]), parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+  assert.equal(standingChecksAreClean(rollup, dualPages, head, "cartwmic/dotfiles", makeFullEvidence({}, () => true, [{ id: 999, name: "fast", run_id: ciRunId, run_attempt: 1, head_sha: head, status: "completed", conclusion: "skipped" }]), parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+  // Unproven fast skip from PR run (not dispatch run) must refuse even when another PR run succeeded
+  const badSkipPages = [
+    {
+      total_count: dualPages[0].total_count + 1,
+      check_runs: [
+        ...dualPages[0].check_runs,
+        { id: 304, name: "fast", head_sha: head, status: "completed", conclusion: "skipped", details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${prRunId}/job/304` },
+      ],
+    },
+  ];
+  assert.equal(standingChecksAreClean(rollup, badSkipPages, head, "cartwmic/dotfiles", dualEv, parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+  // Independent PR success coming from dispatch run itself must refuse
+  const selfSuccessPages = [
+    {
+      total_count: 4,
+      check_runs: [
+        { id: 100, name: "fast", head_sha: head, status: "completed", conclusion: "success", details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${ciRunId}/job/100` },
+        { id: 101, name: "guard", head_sha: head, status: "completed", conclusion: "success", details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${prRunId}/job/101` },
+        { id: 102, name: "tests", head_sha: head, status: "completed", conclusion: "success", details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${ciRunId}/job/102` },
+        { id: 103, name: "ci-time-budget", head_sha: head, status: "completed", conclusion: "success", details_url: `https://github.com/cartwmic/dotfiles/actions/runs/${ciRunId}/job/103` },
+      ],
+    },
+  ];
+  assert.equal(standingChecksAreClean(rollup, selfSuccessPages, head, "cartwmic/dotfiles", dualEv, parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+
+  // Builder clarification + plan negative cases:
+  assert.equal(standingChecksAreClean(rollup, pages, head, "cartwmic/dotfiles", makeFullEvidence({ path: ".github/workflows/other.yml" }), parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+  assert.equal(standingChecksAreClean(rollup, pages, head, "cartwmic/dotfiles", makeFullEvidence({ workflow_id: 99999 }), parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+  assert.equal(standingChecksAreClean(rollup, pages, head, "cartwmic/dotfiles", makeFullEvidence({ repository: { full_name: "other/repo" } }), parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+  assert.equal(standingChecksAreClean(rollup, pages, head, "cartwmic/dotfiles", makeFullEvidence({ event: "pull_request" }), parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+  assert.equal(standingChecksAreClean(rollup, pages, head, "cartwmic/dotfiles", makeFullEvidence({}, (j) => j.name !== "tests-pool-3"), parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+  assert.equal(standingChecksAreClean(rollup, pages, head, "cartwmic/dotfiles", makeFullEvidence({}, (j) => j.name !== "plan"), parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+  assert.equal(standingChecksAreClean(rollup, pages, head, "cartwmic/dotfiles", makeFullEvidence({}, () => true, [{ id: 999, name: "mystery-job", run_id: ciRunId, run_attempt: 1, head_sha: head, status: "completed", conclusion: "success" }]), parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+  const mixedJobs = makeFullEvidence().jobs.map((j) => (j.name === "plan" ? { ...j, run_attempt: 2 } : j));
+  assert.equal(standingChecksAreClean(rollup, pages, head, "cartwmic/dotfiles", {
+    run: makeFullEvidence().run,
+    jobs: mixedJobs,
+    jobsTotalCount: mixedJobs.length,
+  }, parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+  assert.equal(standingChecksAreClean([...rollup, { context: "external/status", state: "PENDING", __typename: "StatusContext" }], pages, head, "cartwmic/dotfiles", makeFullEvidence(), parsed.fullJobs, parsed.prOnlyJobs, wfId).ok, false);
+}
+
 function testRefusalContextAndQuestionFormatting(): void {
   // 1. Secret, internal-path, and control-character sanitization
   const dirty = "hosted-ci:Bearer ghp_secret123456 token=topsecret /home/cartwmic/.t3/userdata/statev2.sqlite\n  at eval (/tmp/x.ts:1:2)";
@@ -1037,10 +1246,58 @@ function testRefusalContextAndQuestionFormatting(): void {
 
 }
 
+function testPlanReviewReads(): void {
+  const reviewers = [{ name: "one-r1", instanceId: "i1" }, { name: "two-f2", instanceId: "i2" }];
+  const run = { runId: "wf-j1", status: "running", workflow: "change" };
+  const load = { kind: "step", name: "load-seat-models", status: "completed", result: { ok: true, json: JSON.stringify({ reviewers }) } };
+  const read = (steps: Array<Record<string, unknown>>, want: string[], wfId = run.runId, r = run) =>
+    planReviewReads(JSON.stringify({ run: r, steps }), wfId, want);
+
+  for (const decision of ["plan", "adopt", "merge"] as const) {
+    const [alt, badAlt] = decision === "plan" ? ["-r2", "-f2"] : ["-f2", "-r2"];
+    for (const suffix of ["", alt]) {
+      const snap = { kind: "step", name: `freeze-standing-snapshot-${decision}${suffix}`, status: "completed", result: { ok: true, snapshotSha256: "f".repeat(64) } };
+      const prefixes = [`scope-fit-${decision}-`, `scope-excl-${decision}-`, ...(decision === "plan" ? ["plan-check-"] : [])];
+      const allStages: string[] = [], allAgents: Array<Record<string, unknown>> = [];
+      for (const prefix of prefixes) {
+        const stages = reviewers.map((r) => `${prefix}${r.name}${suffix}`);
+        const agents = stages.map((name, i) => ({ kind: "agent", name, status: "completed", threadId: `th-${prefix}${i}`, result: { ok: true } }));
+        allStages.push(...stages); allAgents.push(...agents);
+        const ok = read([load, snap, ...agents], stages);
+        assert.equal(ok.ok, true, `${decision}${suffix} ${prefix}`);
+        if (ok.ok) {
+          assert.deepEqual(ok.threads.map((t) => t.instanceId), ["i1", "i2"]);
+          assert.deepEqual(ok.journal.steps[1].result, snap.result);
+        }
+        const bads: Array<[Array<Record<string, unknown>>, string[]]> = [
+          [[snap, ...agents], stages], [[load, load, snap, ...agents], stages],
+          [[{ ...load, environmentId: "foreign" }, snap, ...agents], stages],
+          [[load, { ...snap, environmentId: "foreign" }, ...agents], stages],
+          [[load, { ...snap, kind: "agent" }, ...agents], stages],
+          [[load, snap, agents[0], { ...agents[1], threadId: agents[0].threadId }], stages],
+          [[load, snap, agents[0], agents[0], agents[1]], stages],
+          [[load, snap, agents[0], { ...agents[1], environmentId: "foreign" }], stages],
+          [[load, snap, ...agents], stages.slice(0, 1)],
+          [[load, snap, agents[0], { ...agents[1], name: `${prefix}other${suffix}` }], [stages[0], `${prefix}other${suffix}`]],
+          [[load, snap, agents[0], { ...agents[1], name: `${prefix}${reviewers[1].name}${badAlt}` }], [stages[0], `${prefix}${reviewers[1].name}${badAlt}`]],
+          [[load, snap, agents[0], { ...agents[1], name: `${stages[1]}-f9` }], [stages[0], `${stages[1]}-f9`]],
+        ];
+        for (const [bs, w] of bads) assert.equal(read(bs, w).ok, false, `${decision}${suffix} ${prefix}`);
+      }
+      assert.equal(read([load, snap, ...allAgents], allStages).ok, true, `combined ${decision}${suffix}`);
+    }
+  }
+  assert.equal(planReviewReads(null, run.runId, ["plan-check-one-r1"]).ok, false);
+  assert.equal(read([load], ["plan-check-one-r1"], "other-wf").ok, false);
+  assert.equal(read([load], ["plan-check-one-r1"], run.runId, { ...run, workflow: "decision" }).ok, false);
+}
+
 testGrantTermsAndCreation();
 testRevocationsHoldsAndSelection();
 testStructuralAndMotivatingCases();
 testKernelZeroWaiverAndWeakens();
 testStandingReviewsAndSnapshot();
+testHostedCiAndYaml();
 testRefusalContextAndQuestionFormatting();
+testPlanReviewReads();
 console.log("test_standing_pure: all checks passed");

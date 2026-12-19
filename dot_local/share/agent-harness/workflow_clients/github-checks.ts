@@ -4,6 +4,32 @@ import * as timers from "node:timers/promises";
 
 export type CheckRunner = (bin: string, args: string[], opts: { timeout: number }) => Promise<{ code: number | null; stdout: string; stderr: string }>;
 export type BudgetVerdict = { state: "ok" | "pending" | "refuse"; kind: string; runId: string | null; detail: string };
+export type WorkflowJobExpectation =
+  | { ok: true; fullJobs: string[]; prOnlyJobs: string[] }
+  | { ok: false; reason: string };
+export type FullRunEvidence = {
+  run: Record<string, unknown>;
+  jobs: Array<Record<string, unknown>>;
+  jobsTotalCount?: number;
+  jobsPages?: Array<Record<string, unknown>>;
+};
+export type StandingChecksResult = {
+  ok: boolean;
+  detail: string;
+  ciIdentity?: {
+    head: string;
+    ciRunId: string | null;
+    ciRunAttempt: number | null;
+    workflowId: number | null;
+    workflowPath: string | null;
+    event: string | null;
+    expectedFullJobs: string[];
+    fullRunJobIds: number[];
+    checkRunIds: number[];
+    statusContexts: string[];
+    totalChecks: number;
+  };
+};
 
 const TARGET_BRANCH = "main";
 const BUDGET_REPO = "cartwmic/dotfiles";
@@ -14,6 +40,7 @@ const BUDGET_REPO_ADVISORY_CHECKS = new Set(["fast-time-budget", "reached-lines"
 /** The budget repo's own names: the full suite's `tests` and `ci-time-budget`. They never count as ordinary checks there; requiredBudget reads them. */
 const RESERVED_CHECKS = new Set(["ci-time-budget", "tests"]);
 const RUN_URL = /^https:\/\/github\.com\/cartwmic\/dotfiles\/actions\/runs\/(\d+)\/job\/\d+/i;
+const RUN_JOB_URL = /^https:\/\/github\.com\/cartwmic\/dotfiles\/actions\/runs\/(\d+)\/job\/(\d+)(?:[/?#].*)?$/i;
 const HEX_HEAD = /^[0-9a-f]+$/;
 const BUDGET_REMEDY = "gh run list -w ci.yml -e workflow_dispatch -c <sha>. Active? gh run watch <id> --exit-status --interval 60. Old head? git fetch origin && git merge origin/main && git push. Undispatched: gh workflow run ci.yml --ref <branch> once. Dispatched? Fix, new SHA, no repeat.";
 /** The refusal and wait texts for the budget repo. `<run-id>` is replaced only with a run id the reader parsed from a detailsUrl. Byte-identical to pr_plane_key.py. */
@@ -39,6 +66,27 @@ const ambiguousBudget = (): BudgetVerdict => verdict("refuse", "ambiguous", null
 const isTrackedCheck = (c: unknown, repo?: string): boolean => !isGateCheck(c) && !isAdvisoryCheck(c, repo);
 const ordinaryChecks = (rollup: unknown[], repo?: string): unknown[] => rollup.filter((c) => isTrackedCheck(c, repo) && !(isBudgetRepo(repo) && isReservedEntry(c)));
 const runIdOf = (c: Record<string, unknown>): string | null => RUN_URL.exec(String(c.detailsUrl ?? ""))?.[1] ?? null;
+
+function parseRunJobUrl(url: unknown): { runId: number; jobId: number } | null {
+  if (typeof url !== "string") return null;
+  const m = RUN_JOB_URL.exec(url);
+  if (!m) return null;
+  const runId = Number(m[1]);
+  const jobId = Number(m[2]);
+  if (!Number.isSafeInteger(runId) || runId <= 0 || !Number.isSafeInteger(jobId) || jobId <= 0) return null;
+  return { runId, jobId };
+}
+
+function isSkippedFullJobExpression(name: string, expectedSet: ReadonlySet<string>): boolean {
+  if (expectedSet.has(name)) return true;
+  if (!name.startsWith("github.event_name == 'pull_request'")) return false;
+  const wrapped = "${{" + name + "}}";
+  const single = resolveJobDisplayName("_", wrapped, "workflow_dispatch", null);
+  if (single && expectedSet.has(single)) return true;
+  const s1 = resolveJobDisplayName("_", wrapped, "workflow_dispatch", { key: "shard", val: 1 });
+  const s2 = resolveJobDisplayName("_", wrapped, "workflow_dispatch", { key: "shard", val: 2 });
+  return Boolean((s1 && expectedSet.has(s1)) || (s2 && expectedSet.has(s2)));
+}
 
 function repoOf(prUrl: string): string {
   const pr = parsePr(prUrl);
@@ -250,4 +298,525 @@ export function readPrChecks(run: CheckRunner, prUrl: string): Promise<{ ok: boo
       return fail(String(err).slice(0, 200));
     }
   })();
+}
+
+function unquoteYamlScalar(raw: string): string {
+  const s = raw.trim();
+  if ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith('"') && s.endsWith('"'))) {
+    return s.slice(1, -1);
+  }
+  return s;
+}
+
+function stripYamlComment(line: string): string {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (ch === '"' && !inSingle && line[i - 1] !== "\\") inDouble = !inDouble;
+    else if (ch === "#" && !inSingle && !inDouble && (i === 0 || /\s/.test(line[i - 1]))) {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function stripExprWrapper(raw: string): string {
+  const t = raw.trim();
+  if (t.startsWith("${{") && t.endsWith("}}")) return t.slice(3, -2).trim();
+  return t;
+}
+
+function evalWorkflowIf(rawIf: string | undefined): "full" | "pr-only" | "unsupported" {
+  if (rawIf === undefined) return "full";
+  const expr = stripExprWrapper(rawIf).replace(/\s+/g, " ");
+  if (expr === "github.event_name == 'pull_request'") return "pr-only";
+  if (expr === "github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')") {
+    return "pr-only";
+  }
+  if (
+    expr === "github.event_name != 'pull_request'" ||
+    expr === "!cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.run == ''" ||
+    expr === "github.event_name != 'pull_request' && !cancelled() && needs.plan.outputs.run == ''" ||
+    /^!cancelled\(\) && \(needs\.[a-z0-9_-]+\.result == 'success' \|\| needs\.[a-z0-9_-]+\.result == 'failure'(?: \|\| needs\.[a-z0-9_-]+\.result == 'success' \|\| needs\.[a-z0-9_-]+\.result == 'failure')*\)$/.test(expr)
+  ) {
+    return "full";
+  }
+  return "unsupported";
+}
+
+function resolveJobDisplayName(
+  jobId: string,
+  rawName: string | undefined,
+  eventKind: "pull_request" | "workflow_dispatch",
+  matrixVar: { key: string; val: unknown } | null,
+): string | null {
+  if (rawName === undefined) return jobId;
+  const s = unquoteYamlScalar(rawName);
+  if (!s.includes("${{")) return s.trim() || null;
+  const inner = stripExprWrapper(s);
+  const simple = /^github\.event_name\s*==\s*'pull_request'\s*&&\s*'([^']+)'\s*\|\|\s*'([^']+)'$/.exec(inner);
+  if (simple) {
+    return eventKind === "pull_request" ? simple[1] : simple[2];
+  }
+  const shardExpr = /^github\.event_name\s*==\s*'pull_request'\s*&&\s*\(matrix\.shard\s*==\s*(\d+)\s*&&\s*'([^']+)'\s*\|\|\s*'([^']+)'\)\s*\|\|\s*\(matrix\.shard\s*==\s*(\d+)\s*&&\s*'([^']+)'\s*\|\|\s*'([^']+)'\)$/.exec(inner);
+  if (shardExpr && matrixVar && matrixVar.key === "shard" && typeof matrixVar.val === "number") {
+    if (eventKind === "pull_request") {
+      return matrixVar.val === Number(shardExpr[1]) ? shardExpr[2] : shardExpr[3];
+    }
+    return matrixVar.val === Number(shardExpr[4]) ? shardExpr[5] : shardExpr[6];
+  }
+  return null;
+}
+
+/**
+ * Derive the expected `workflow_dispatch` full-CI job display names and PR-only skipped job names
+ * directly from the trusted base `.github/workflows/ci.yml`. Refuses anchors, unsupported YAML,
+ * or unsupported matrix/expression syntax rather than inferring a partial job set.
+ */
+export function expectedFullJobsFromWorkflowYaml(yamlText: string): WorkflowJobExpectation {
+  if (typeof yamlText !== "string" || !yamlText.trim()) {
+    return { ok: false, reason: "workflow-yaml-empty" };
+  }
+  const lines = yamlText.split(/\r?\n/);
+  let inJobs = false;
+  let jobsIndent = -1;
+  type ParsedJob = {
+    id: string;
+    indent: number;
+    propIndent?: number;
+    name?: string;
+    ifExpr?: string;
+    matrix?: Record<string, Array<string | number>>;
+    inStrategy?: boolean;
+    matrixIndent?: number;
+  };
+  const jobs: ParsedJob[] = [];
+  let current: ParsedJob | null = null;
+  let blockScalarIndent = -1;
+
+  for (const rawLine of lines) {
+    const clean = stripYamlComment(rawLine);
+    if (!clean.trim()) continue;
+    const indent = clean.search(/\S/);
+    const trimmed = clean.trim();
+    if (blockScalarIndent >= 0) {
+      if (indent > blockScalarIndent) continue;
+      blockScalarIndent = -1;
+    }
+    if (trimmed === "---") continue;
+    if (/(?:^|\s)[&*][A-Za-z0-9_-]+|^<<\s*:/.test(trimmed)) {
+      return { ok: false, reason: "unsupported-yaml-anchor-or-alias" };
+    }
+    if (!inJobs) {
+      if (/^jobs\s*:\s*$/.test(trimmed)) {
+        inJobs = true;
+        jobsIndent = indent;
+      }
+      continue;
+    }
+    if (indent <= jobsIndent && !trimmed.startsWith("-")) {
+      break;
+    }
+    if (current === null || indent <= current.indent) {
+      const m = /^([A-Za-z0-9_-]+)\s*:\s*$/.exec(trimmed);
+      if (!m) return { ok: false, reason: "unsupported-yaml-job-header" };
+      current = { id: m[1], indent };
+      jobs.push(current);
+      continue;
+    }
+    current.propIndent ??= indent;
+    if (indent < current.propIndent) return { ok: false, reason: "inconsistent-job-indent" };
+    if (indent === current.propIndent) current.inStrategy = false;
+    if (current.matrixIndent !== undefined && indent <= current.matrixIndent) current.matrixIndent = undefined;
+    if (current.matrixIndent !== undefined) {
+      const mm = /^([A-Za-z0-9_-]+)\s*:\s*\[([^\]]*)\]\s*$/.exec(trimmed);
+      if (!mm) return { ok: false, reason: "unsupported-matrix-expression" };
+      if (mm[2].includes("${{")) return { ok: false, reason: "unsupported-matrix-value" };
+      const vals = mm[2].split(",").map((x) => x.trim()).filter(Boolean)
+        .map((x) => /^-?\d+$/.test(x) ? Number(x) : unquoteYamlScalar(x));
+      if (vals.length === 0) return { ok: false, reason: "empty-matrix-values" };
+      current.matrix = current.matrix ?? {};
+      current.matrix[mm[1]] = vals;
+      continue;
+    }
+    if (current.inStrategy) {
+      if (/^matrix\s*:\s*$/.test(trimmed)) {
+        current.matrixIndent = indent;
+        continue;
+      }
+      if (/^matrix\s*:/.test(trimmed)) {
+        return { ok: false, reason: "unsupported-matrix-expression" };
+      }
+      continue;
+    }
+    const kv = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(trimmed);
+    if (!kv) {
+      if (trimmed.startsWith("-")) continue;
+      return { ok: false, reason: "unsupported-yaml-syntax" };
+    }
+    const [, key, rest] = kv;
+    if (rest === "|" || rest === "|-" || rest === ">" || rest === ">-") {
+      blockScalarIndent = indent;
+      continue;
+    }
+    if (indent > current.propIndent) continue;
+    if (key === "name") {
+      if (current.name !== undefined) return { ok: false, reason: "duplicate-job-name-key" };
+      current.name = rest;
+    } else if (key === "if") {
+      if (current.ifExpr !== undefined) return { ok: false, reason: "duplicate-job-if-key" };
+      current.ifExpr = rest;
+    } else if (key === "strategy") {
+      current.inStrategy = true;
+      if (rest.trim() !== "") return { ok: false, reason: "unsupported-strategy-expression" };
+    }
+  }
+
+  if (!inJobs || jobs.length === 0) return { ok: false, reason: "workflow-yaml-no-jobs" };
+  const fullJobs: string[] = [];
+  const prOnlyJobs: string[] = [];
+  for (const job of jobs) {
+    const kind = evalWorkflowIf(job.ifExpr);
+    if (kind === "unsupported") return { ok: false, reason: `unsupported-if-expression:${job.id}` };
+    const matrixKeys = job.matrix ? Object.keys(job.matrix) : [];
+    if (matrixKeys.length > 1) return { ok: false, reason: `unsupported-multi-matrix:${job.id}` };
+    if (matrixKeys.length === 1) {
+      const mKey = matrixKeys[0];
+      for (const val of job.matrix![mKey]) {
+        const display = resolveJobDisplayName(job.id, job.name, "workflow_dispatch", { key: mKey, val });
+        if (!display) return { ok: false, reason: `unsupported-matrix-name:${job.id}` };
+        if (kind === "full") fullJobs.push(display);
+        else prOnlyJobs.push(display);
+      }
+    } else {
+      const display = resolveJobDisplayName(job.id, job.name, "workflow_dispatch", null);
+      if (!display) return { ok: false, reason: `unsupported-job-name:${job.id}` };
+      if (kind === "full") fullJobs.push(display);
+      else prOnlyJobs.push(display);
+    }
+  }
+  if (fullJobs.length === 0) return { ok: false, reason: "no-full-jobs" };
+  if (new Set(fullJobs).size !== fullJobs.length) return { ok: false, reason: "duplicate-full-job-name" };
+  return { ok: true, fullJobs, prOnlyJobs };
+}
+
+/**
+ * Standing-approval GitHub checks verifier (AGENT-441 v3 + Builder clarification):
+ * - Checks all non-advisory, non-`merge-gate/*` StatusContexts in `rollup` (`state === "SUCCESS"`).
+ * - Checks all CheckRuns in `pages` (`total_count`, `head_sha === head`, zero pending/failed/neutral/skipped).
+ * - On `cartwmic/dotfiles`, additionally verifies single-run / single-attempt full-CI completeness
+ *   (trusted repo + `.github/workflows/ci.yml` + `workflow_id` + literal `workflow_dispatch`, every job in
+ *   `expectedFullJobs` succeeded once in `(ciRunId, runAttempt)`, keeping PR-only skips separate, and
+ *   independent PR-lane `fast` and `guard` CheckRuns on `head`).
+ */
+export function standingChecksAreClean(
+  rollup: unknown,
+  pages: unknown,
+  head: string,
+  repo: string,
+  fullRunEvidence?: FullRunEvidence,
+  expectedFullJobs?: readonly string[],
+  expectedPrOnlyJobs: readonly string[] = [],
+  expectedWorkflowId?: number,
+): StandingChecksResult {
+  const fail = (detail: string): StandingChecksResult => ({ ok: false, detail });
+  if (!HEX_HEAD.test(head)) return fail("invalid-head-sha");
+  if (!Array.isArray(rollup) || rollup.length === 0) return fail("no-checks");
+  if (!Array.isArray(pages) || pages.length === 0) return fail("check-runs-pages-missing");
+
+  const statusContexts: string[] = [];
+  for (const item of rollup) {
+    if (!isRecord(item)) return fail("malformed-rollup-entry");
+    if (!isStatusContext(item)) continue;
+    if (isGateCheck(item) || isAdvisoryCheck(item, repo)) continue;
+    const ctx = checkName(item);
+    if (!ctx) return fail("unnamed-status-context");
+    if (upper(item.state) !== "SUCCESS") {
+      return fail(`status-context-not-success:${ctx}:${upper(item.state)}`);
+    }
+    statusContexts.push(ctx);
+  }
+
+  const checkRuns: Record<string, unknown>[] = [];
+  let totalCount: number | null = null;
+  for (const page of pages) {
+    if (!isRecord(page)) return fail("malformed-check-runs-page");
+    if (typeof page.total_count !== "number" || !Number.isInteger(page.total_count) || page.total_count < 0) {
+      return fail("bad-check-runs-total-count");
+    }
+    if (totalCount === null) totalCount = page.total_count;
+    else if (page.total_count !== totalCount) return fail("inconsistent-check-runs-total-count");
+    if (!Array.isArray(page.check_runs)) return fail("check-runs-not-array");
+    for (const cr of page.check_runs) {
+      if (!isRecord(cr) || typeof cr.name !== "string" || cr.head_sha !== head) {
+        return fail("check-run-head-mismatch");
+      }
+      checkRuns.push(cr);
+    }
+  }
+  if (checkRuns.length !== totalCount) return fail("check-runs-count-mismatch");
+
+  const checkRunIds: number[] = [];
+  let nonGateCount = statusContexts.length;
+  for (const cr of checkRuns) {
+    const name = String(cr.name);
+    if (isGateCheck({ name }) || isAdvisoryCheck({ name }, repo)) continue;
+    nonGateCount += 1;
+    if (upper(cr.status) !== "COMPLETED") return fail(`check-run-pending:${name}`);
+    const conc = upper(cr.conclusion);
+    if (conc !== "SUCCESS") {
+      if (isBudgetRepo(repo) && conc === "SKIPPED") {
+        // Cross-event PR-only skips in full-CI run are checked strictly against expectedPrOnlyJobs below;
+        // on commit check-runs, fail closed unless every expected full job and PR-lane job succeeded.
+      } else {
+        return fail(`check-run-not-success:${name}:${conc}`);
+      }
+    }
+    if (typeof cr.id === "number" && Number.isInteger(cr.id)) checkRunIds.push(cr.id);
+  }
+  if (nonGateCount === 0) return fail("no-non-gate-checks");
+
+  if (!isBudgetRepo(repo)) {
+    return {
+      ok: true,
+      detail: `${nonGateCount} check(s) passed`,
+      ciIdentity: {
+        head,
+        ciRunId: null,
+        ciRunAttempt: null,
+        workflowId: null,
+        workflowPath: null,
+        event: null,
+        expectedFullJobs: [],
+        fullRunJobIds: [],
+        checkRunIds,
+        statusContexts,
+        totalChecks: nonGateCount,
+      },
+    };
+  }
+
+  const budget = budgetFromChecks(rollup, pages, head);
+  if (budget.state !== "ok" || !budget.runId) return fail(budget.detail);
+  const ciRunNum = Number(budget.runId);
+  if (!Number.isSafeInteger(ciRunNum) || ciRunNum <= 0) return fail("invalid-ci-run-id");
+  if (!expectedFullJobs || expectedFullJobs.length === 0) return fail("expected-full-jobs-missing");
+  if (!fullRunEvidence || !isRecord(fullRunEvidence.run) || !Array.isArray(fullRunEvidence.jobs)) {
+    return fail("full-ci-run-evidence-missing");
+  }
+
+  const run = fullRunEvidence.run;
+  if (run.id !== ciRunNum) return fail("full-ci-run-id-mismatch");
+  if (run.head_sha !== head) return fail("full-ci-run-head-mismatch");
+  if (upper(run.status) !== "COMPLETED" || upper(run.conclusion) !== "SUCCESS") {
+    return fail("full-ci-run-not-success");
+  }
+  const runAttempt = run.run_attempt;
+  if (typeof runAttempt !== "number" || !Number.isInteger(runAttempt) || runAttempt < 1) {
+    return fail("full-ci-invalid-run-attempt");
+  }
+  const runRepo = isRecord(run.repository) && typeof run.repository.full_name === "string"
+    ? run.repository.full_name.toLowerCase()
+    : "";
+  if (runRepo !== BUDGET_REPO) return fail("full-ci-wrong-repository");
+  if (run.path !== ".github/workflows/ci.yml") return fail("full-ci-wrong-workflow-path");
+  if (typeof run.workflow_id !== "number" || !Number.isInteger(run.workflow_id) || run.workflow_id <= 0) {
+    return fail("full-ci-missing-workflow-id");
+  }
+  if (typeof expectedWorkflowId !== "number" || !Number.isInteger(expectedWorkflowId) || expectedWorkflowId <= 0) {
+    return fail("full-ci-expected-workflow-id-missing");
+  }
+  if (run.workflow_id !== expectedWorkflowId) {
+    return fail("full-ci-wrong-workflow-id");
+  }
+  if (run.event !== "workflow_dispatch") return fail("full-ci-wrong-event");
+
+  if (fullRunEvidence.jobsPages !== undefined) {
+    if (!Array.isArray(fullRunEvidence.jobsPages) || fullRunEvidence.jobsPages.length === 0) {
+      return fail("full-ci-jobs-pages-invalid");
+    }
+    let pageTotal: number | null = null;
+    let flattenedCount = 0;
+    for (const page of fullRunEvidence.jobsPages) {
+      if (!isRecord(page)) return fail("full-ci-jobs-page-malformed");
+      if (typeof page.total_count !== "number" || !Number.isInteger(page.total_count) || page.total_count < 0) {
+        return fail("full-ci-jobs-page-bad-total-count");
+      }
+      if (pageTotal === null) pageTotal = page.total_count;
+      else if (page.total_count !== pageTotal) return fail("full-ci-jobs-pages-inconsistent-total-count");
+      if (!Array.isArray(page.jobs)) return fail("full-ci-jobs-page-jobs-not-array");
+      // The caller flattens pages in API order. Check every field used for authorization.
+      for (const row of page.jobs) {
+        const job = fullRunEvidence.jobs[flattenedCount++];
+        if (!isRecord(row) || !isRecord(job) ||
+            ["id", "name", "run_id", "run_attempt", "head_sha", "status", "conclusion"].some((key) => row[key] !== job[key])) {
+          return fail("full-ci-jobs-page-mismatch");
+        }
+      }
+    }
+    if (flattenedCount !== pageTotal || fullRunEvidence.jobs.length !== pageTotal) {
+      return fail("full-ci-jobs-total-count-mismatch");
+    }
+    if (fullRunEvidence.jobsTotalCount !== undefined && fullRunEvidence.jobsTotalCount !== pageTotal) {
+      return fail("full-ci-jobs-total-count-mismatch");
+    }
+  } else {
+    if (
+      typeof fullRunEvidence.jobsTotalCount !== "number" ||
+      !Number.isInteger(fullRunEvidence.jobsTotalCount) ||
+      fullRunEvidence.jobsTotalCount < 0
+    ) {
+      return fail("full-ci-jobs-total-count-missing");
+    }
+    if (fullRunEvidence.jobs.length !== fullRunEvidence.jobsTotalCount) {
+      return fail("full-ci-jobs-total-count-mismatch");
+    }
+  }
+
+  const expectedSet = new Set(expectedFullJobs);
+  const prOnlySet = new Set(expectedPrOnlyJobs);
+  const seenFull = new Map<string, string>();
+  const seenPrOnly = new Set<string>();
+  const seenJobIds = new Set<number>();
+  const provenDispatchSkips = new Map<number, string>();
+  const fullRunJobIds: number[] = [];
+
+  for (const job of fullRunEvidence.jobs) {
+    if (!isRecord(job) || typeof job.name !== "string" || job.name === "") {
+      return fail("full-ci-malformed-job");
+    }
+    if (typeof job.id !== "number" || !Number.isInteger(job.id) || job.id <= 0) {
+      return fail(`full-ci-malformed-job-id:${job.name}`);
+    }
+    if (seenJobIds.has(job.id)) return fail(`full-ci-duplicate-job-id:${job.id}`);
+    seenJobIds.add(job.id);
+    if (job.run_id !== ciRunNum) return fail(`full-ci-mixed-run-job:${job.name}`);
+    if (job.run_attempt !== runAttempt) return fail(`full-ci-cross-attempt-job:${job.name}`);
+    if (job.head_sha !== head) return fail(`full-ci-job-head-mismatch:${job.name}`);
+    const jStatus = upper(job.status);
+    const jConc = upper(job.conclusion);
+    if (expectedSet.has(job.name)) {
+      if (seenFull.has(job.name)) return fail(`full-ci-duplicate-job:${job.name}`);
+      if (jStatus !== "COMPLETED" || jConc !== "SUCCESS") {
+        return fail(`full-ci-job-not-success:${job.name}:${jConc}`);
+      }
+      seenFull.set(job.name, jConc);
+    } else if (prOnlySet.has(job.name)) {
+      if (seenPrOnly.has(job.name)) return fail(`full-ci-duplicate-pr-only-job:${job.name}`);
+      if (jStatus !== "COMPLETED" || jConc !== "SKIPPED") {
+        return fail(`full-ci-pr-only-job-unexpected-state:${job.name}:${jConc}`);
+      }
+      seenPrOnly.add(job.name);
+      provenDispatchSkips.set(job.id, job.name);
+    } else {
+      return fail(`full-ci-unknown-job:${job.name}`);
+    }
+    fullRunJobIds.push(job.id);
+  }
+
+  for (const reqJob of expectedFullJobs) {
+    if (!seenFull.has(reqJob)) return fail(`full-ci-missing-job:${reqJob}`);
+  }
+
+  const seenCheckRunIds = new Set<number>();
+  const seenDispatchCheckRunNames = new Set<string>();
+  for (const cr of checkRuns) {
+    if (typeof cr.id !== "number" || !Number.isInteger(cr.id) || cr.id <= 0) {
+      return fail(`check-run-missing-id:${String(cr.name)}`);
+    }
+    if (seenCheckRunIds.has(cr.id)) {
+      return fail(`check-run-duplicate-id:${cr.id}`);
+    }
+    seenCheckRunIds.add(cr.id);
+    const pUrl = parseRunJobUrl(cr.details_url);
+    if (pUrl && pUrl.runId === ciRunNum) {
+      if (pUrl.jobId !== cr.id) return fail(`check-run-job-id-mismatch:${String(cr.name)}`);
+      if (seenDispatchCheckRunNames.has(String(cr.name))) {
+        return fail(`check-run-duplicate-dispatch-job:${String(cr.name)}`);
+      }
+      seenDispatchCheckRunNames.add(String(cr.name));
+    }
+  }
+
+  const prLaneRunIds = new Set<number>();
+  for (const prLaneJob of ["fast", "guard"]) {
+    const matches = checkRuns.filter((cr) => cr.name === prLaneJob);
+    const successMatches = matches.filter((cr) => upper(cr.status) === "COMPLETED" && upper(cr.conclusion) === "SUCCESS");
+    const skipMatches = matches.filter((cr) => upper(cr.status) === "COMPLETED" && upper(cr.conclusion) === "SKIPPED");
+    if (successMatches.length !== 1) {
+      return fail(`pr-lane-check-missing-or-failed:${prLaneJob}`);
+    }
+    const win = successMatches[0];
+    const winUrl = parseRunJobUrl(win.details_url);
+    if (winUrl && winUrl.runId === ciRunNum) {
+      return fail(`pr-lane-check-from-dispatch-run:${prLaneJob}`);
+    }
+    if (winUrl) {
+      if (winUrl.jobId !== win.id) return fail(`pr-lane-check-job-id-mismatch:${prLaneJob}`);
+      prLaneRunIds.add(winUrl.runId);
+    }
+    if (skipMatches.length > 1) {
+      return fail(`pr-lane-duplicate-skip:${prLaneJob}`);
+    }
+    if (skipMatches.length === 1) {
+      const sk = skipMatches[0];
+      const skUrl = parseRunJobUrl(sk.details_url);
+      if (!skUrl || skUrl.runId !== ciRunNum || skUrl.jobId !== sk.id || provenDispatchSkips.get(sk.id as number) !== prLaneJob) {
+        return fail(`pr-lane-unproven-skip:${prLaneJob}`);
+      }
+    }
+  }
+
+  const seenPrSkipped = new Set<string>();
+  const seenDispatchSkipped = new Set<number>();
+  for (const cr of checkRuns) {
+    const name = String(cr.name);
+    if (isGateCheck({ name })) continue;
+    if (upper(cr.conclusion) !== "SKIPPED") continue;
+    const pUrl = parseRunJobUrl(cr.details_url);
+    if (!pUrl || pUrl.jobId !== cr.id) {
+      return fail(`check-run-unproven-skip:${name}`);
+    }
+    if (pUrl.runId === ciRunNum) {
+      if (provenDispatchSkips.get(cr.id as number) !== name) {
+        return fail(`check-run-unproven-dispatch-skip:${name}`);
+      }
+      if (seenDispatchSkipped.has(cr.id as number)) {
+        return fail(`check-run-duplicate-dispatch-skip:${name}`);
+      }
+      seenDispatchSkipped.add(cr.id as number);
+    } else {
+      if (prOnlySet.has(name)) {
+        return fail(`check-run-pr-only-skipped-outside-dispatch:${name}`);
+      }
+      if (!prLaneRunIds.has(pUrl.runId) || !isSkippedFullJobExpression(name, expectedSet)) {
+        return fail(`check-run-unexpected-skip:${name}`);
+      }
+      const dedupKey = `${pUrl.runId}:${name}`;
+      if (seenPrSkipped.has(dedupKey)) {
+        return fail(`check-run-duplicate-pr-skip:${name}`);
+      }
+      seenPrSkipped.add(dedupKey);
+    }
+  }
+
+  return {
+    ok: true,
+    detail: `full CI run ${ciRunNum} attempt ${runAttempt} (${expectedFullJobs.length} jobs) + PR checks passed`,
+    ciIdentity: {
+      head,
+      ciRunId: budget.runId,
+      ciRunAttempt: runAttempt,
+      workflowId: run.workflow_id,
+      workflowPath: run.path,
+      event: run.event,
+      expectedFullJobs: [...expectedFullJobs],
+      fullRunJobIds,
+      checkRunIds,
+      statusContexts,
+      totalChecks: nonGateCount,
+    },
+  };
 }

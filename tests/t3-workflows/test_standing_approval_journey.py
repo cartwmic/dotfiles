@@ -317,11 +317,15 @@ if len(args) >= 3 and args[0] == 'workflow' and args[1] == 'show':
                               request_json=make_decision_request_json(key, info["cardText"], "Ok."), opened_at="2026-12-18T11:00:00.000Z",
                               session=None if msg else ("sess-mob-1", "mobile"), message=mrow, append=True)
         self.assertEqual(self._cli("grant", "capture", "--id", gid, "--ref", f"t3:{rid}:decision").returncode, 0)
-        with sqlite3.connect(str(self.store)) as c:
+        c = sqlite3.connect(str(self.store))
+        try:
             c.execute("UPDATE workflow_steps SET status='completed', result_json=? WHERE run_id=?", (json.dumps({
                 "choice": "sign-grant", "rawChoice": "sign-grant", "choiceValid": True, "answeredAt": "2026-12-18T11:02:00.000Z",
                 "answeredBy": "Michael", "answeredBySession": None if msg else "sess-mob-1", "ownerMessage": msg[0] if msg else None,
             }), rid))
+            c.commit()
+        finally:
+            c.close()
         return self._cli("grant", "finalize", "--id", gid, "--ref", f"t3:{rid}:decision", "--terms", str(self._w(f"t-{gid}.json", info["terms"])))
 
     def _eval(
