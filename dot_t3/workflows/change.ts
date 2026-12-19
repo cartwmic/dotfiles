@@ -55,6 +55,8 @@ import type { SuiteReference } from "../../.local/share/agent-harness/workflow_c
 import { checkSuiteProof, runSuiteProof, suiteBudgetMs, suiteOverrun, suiteRoute } from "../../.local/share/agent-harness/workflow_clients/suite-proof.ts";
 import { stageLimit, suiteStopMinutes } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
 import { evidenceBinding, logReview, resumeReview, reviewScope } from "../../.local/share/agent-harness/workflow_clients/review-reconcile.ts";
+import { logSpotlight, maySpot, settled, spotChanges, spotlightBrief } from "../../.local/share/agent-harness/workflow_clients/spotter-spotlight.ts";
+import type { Settlement, Spotlight } from "../../.local/share/agent-harness/workflow_clients/spotter-spotlight.ts";
 import { readReviewJobs } from "../../.local/share/agent-harness/workflow_clients/review-jobs.ts";
 import { acceptReviews, checkCleanJobs, reviewJobStatus, rosterRoundCheck, slugify } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
 import type { StageLimit } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
@@ -131,7 +133,7 @@ export function intentOutcomeVerdict(res: { outcome: string; detail?: string }):
   if (isIntentRefusal(res)) return "blocked";
   if (res.outcome === "passed") return "pass";
   if (res.outcome === "warn") return "warn";
-  if (res.outcome === "error") return "error";
+  if (res.outcome === "error" || res.outcome === "over-limit") return res.outcome;
   return "unmapped";
 }
 
@@ -744,6 +746,7 @@ interface Reviewed {
   notes?: string;
   // Set when a deferral this reviewer wrote is invalid (not `defer-unverified`): the vote is a fail that no decline can clear.
   invalidDeferral?: boolean;
+  spotlight?: Settlement[];
   // Private reference to the decoded diff vote, before rendering or deferral checks.
   voteSource?: { stage: string; threadId: string; output_sha256: string };
 }
@@ -1434,7 +1437,7 @@ workflow(
     // Ordinary diff reviews decode DiffReviewReturns: `findings` is an array, one string per blocking finding, and `notes` is a separate string.
     const DIFF_REPLY = "Reply with the structured result only: `verdict` (pass or fail); `findings`, an array with one string per blocking finding (what is wrong and why), empty when you pass and at least one when you fail; `notes` (anything else the builder should know that is not a finding; empty string if none); and `deferrals` (a finding you defer instead of requiring a fix: `key` is an open Plane work item `PROJ-N`, `text` what is deferred; leave it empty unless you defer something).";
     /** One reviewer, read-only (`interactionMode: "plan"`), with a structured reply (`returns`). `failed` after T3's two re-asks is a fail with a reason and a `reviewer-failed` row, never a pass. */
-    const reviewOne = (agentName: string, r: SeatModels["reviewers"][number], title: string, prompt: string, lim: StageLimit, worktreePath = "", diff = false, reassess = false, mayDefer = false) =>
+    const reviewOne = (agentName: string, r: SeatModels["reviewers"][number], title: string, prompt: string, lim: StageLimit, worktreePath = "", diff = false, reassess = false, mayDefer = false, spots?: Spotlight) =>
       Effect.gen(function* () {
         const res = yield* agent.try(agentName, {
           project: payload.project,
@@ -1442,8 +1445,14 @@ workflow(
           title,
           brief: `Seat: Reviewer — ${r.label}\n${prompt}`,
           ...(worktreePath ? { workspace: { type: "existing_worktree", worktreePath } } : {}),
-          returns: reassess
-            ? Schema.Struct({ ...(diff ? DiffReviewFields : ReviewFields), simplerAlternative: Schema.String })
+          returns: reassess || spots?.items.length
+            ? Schema.Struct({
+              ...(diff ? DiffReviewFields : ReviewFields),
+              ...(reassess ? { simplerAlternative: Schema.String } : {}),
+              ...(spots?.items.length ? { spotlight: Schema.Array(Schema.Struct({
+                id: Schema.String, disposition: Schema.Literals(["cleared", "blocking"]), evidence: Schema.String,
+              })) } : {}),
+            })
             : diff ? DiffReviewReturns : ReviewReturns,
           interactionMode: "plan",
           timeout: lim.timeout,
@@ -1458,6 +1467,13 @@ workflow(
           const reason = (res.value as { simplerAlternative: string }).simplerAlternative?.trim();
           if (reason) out.text += `\nSimplicity: ${reason}`;
           else out = { name: r.name, verdict: "fail", failed: true, text: "VERDICT: FAIL\nMissing simplicity reassessment" };
+        }
+        if (spots?.items.length && res.outcome === "done") {
+          const answers = (res.value as { spotlight?: Settlement[] })?.spotlight;
+          if (out.verdict === "pass" && !settled(spots.items, answers)) {
+            out = { name: r.name, verdict: "fail", failed: true, text: "VERDICT: FAIL\nUnsettled spotlight items" };
+          }
+          out.spotlight = answers;
         }
         if (out.failed) {
           yield* step(
@@ -1786,15 +1802,16 @@ workflow(
     const gateHistory: string[] = [];
 
     const planCheckLim = stageLimit("planCheck");
-    const intentCheckPrompt = (forPlan: string) =>
+    const intentCheckPrompt = (forPlan: string, check: string) =>
       `${reviewHeader("Plan", planCheckLim)}\n` +
       `Review this plan against the goal (${payload.goal}) for missing requirements, edge cases, and weak checks:\n\n` +
+      (check === "over-limit" ? "The decision model could not fit this plan. Use your tools to verify every owner requirement explicitly.\n" : "") +
       `## Proposed Plan\n${forPlan}\n\n` +
       `${STRUCTURED_REPLY} A plan review defers nothing: leave \`deferrals\` empty.`;
-    const intentReviewers = (suffix: string, forPlan: string) =>
+    const intentReviewers = (suffix: string, forPlan: string, check: string) =>
       runAll<IntentReply>(
         payload,
-        seats.reviewers.map((r) => reviewOne(`plan-check-${r.name}${suffix}`, r, `Intent check (${r.name}): ${payload.name}`, intentCheckPrompt(forPlan), planCheckLim)),
+        seats.reviewers.map((r) => reviewOne(`plan-check-${r.name}${suffix}`, r, `Intent check (${r.name}): ${payload.name}`, intentCheckPrompt(forPlan, check), planCheckLim)),
       );
     // What stops the plan: agent-check flagging a drop, or any reviewer that did not pass it (a fail, or a reviewer that gave no usable structured reply).
     // A refusal (`refused`) is a blocker of its own; its outcome is `blocked`, or `warn` for a repeat refusal, which is why `warn` is only counted when it is not a refusal.
@@ -1879,7 +1896,7 @@ workflow(
 
     // Fresh-context intent check by every configured reviewer, against Owner Intent verbatim.
     const intentCheckMark = yield* markStageStart("mark-plan-check-start");
-    const firstReplies = yield* intentReviewers("", planText);
+    const firstReplies = yield* intentReviewers("", planText, agentCheckOutcome);
     const firstRoster = rosterRoundCheck(firstReplies, seats.reviewers.map((r) => r.name));
     if (!firstRoster.ok) return yield* endWith("plan-failed", rosterSummary("plan", firstRoster));
     intentRounds.push({ label: "round 0", agentCheck: agentCheckOutcome, replies: firstReplies });
@@ -2001,7 +2018,7 @@ workflow(
           }
           setRefusalNamed(checkRefused ? again : null);
         }
-        const replies = yield* intentReviewers(`-r${n}`, planText);
+        const replies = yield* intentReviewers(`-r${n}`, planText, check);
         const reviseRoster = rosterRoundCheck(replies, seats.reviewers.map((r) => r.name));
         if (!reviseRoster.ok) return yield* endWith("plan-failed", rosterSummary("plan", reviseRoster));
         intentRounds.push({ label: `round ${n} (revised plan)`, agentCheck: check, replies });
@@ -2670,6 +2687,7 @@ workflow(
     let checkinSeq = 0;
     let lastCheckedHead = "";
     let checkin = { state: hasIntent ? "pending" : "not-applicable", head: "", reason: "" };
+    let spotlight!: Spotlight;
     let reviews: Reviewed[] = [];
     let reviewReconciliation = { mode: "full", reason: "no prior evidence" };
     const bindEvidence = (commit: string, base: string, tree: string) =>
@@ -3222,23 +3240,38 @@ workflow(
           return outcome;
         }),
       );
+      const spotter = yield* step("spotter" + sfx, { returns: Schema.String }, Effect.gen(function* () {
+        return yield* Effect.promise(async () => {
+          try {
+            return JSON.stringify(await spotChanges({
+              cwd: workDir, base: baseSha, head, ownerIntent: ownerIntentText,
+              bin: agentCheckBin(process.env.CHANGE_AGENT_CHECK_BIN), turnKey: "spotter:" + payload.name + ":" + head,
+            }, () => maySpot(workDir, barRes.repo, runCommand), runAgentCheckIntent));
+          } catch { return ""; }
+        });
+      }));
+      if (!spotter) return yield* endWith("review-failed", "Could not capture the pinned spotlight checklist", workDir, wt.branch);
+      spotlight = JSON.parse(spotter) as Spotlight;
       const reassess = pragmatism !== "clear";
       // Fresh-context diff review by every configured reviewer, against Owner Intent verbatim. The change passes only if all of them say PASS.
       const reviewMark = yield* markStageStart(`mark-review-start${sfx}`);
       const diffLim = stageLimit("diffReview");
       const promptDiff = { text: verify.diffStat, cut: false }; // the diff stat in the prompt is never cut by cutText
+      // A spotlight can refer to any hunk on the branch, including one outside a scoped repair.
+      const reviewBase = spotlight.items.length || radius.mode === "full" ? baseSha : adoptPriorHead;
       const reviewPrompt =
         `${reviewHeader("Diff", diffLim)}\n` +
         `Goal: ${payload.goal}\n\n` +
+        spotlightBrief(spotlight) +
         (reassess ? `Pragmatism check: ${pragmatism}. Independently reassess the whole diff against the original need. Include a nonblank simplerAlternative field naming the smallest alternative and the concrete requirement or observed failure that rules it out, or identify removable machinery in findings. The score alone is never a finding.\n` : "") +
         reviewScope(radius, adoptPriorHead, head, baseSha) +
         `Diff stat in worktree ${workDir}:\n${promptDiff.text}\n\n` +
-        `Inspect the git diff in ${workDir} (git -C ${workDir} diff ${radius.mode === "full" ? baseSha : adoptPriorHead}..HEAD). Do not edit files. ${isAdopt ? STRUCTURED_REPLY : DIFF_REPLY} A finding you defer instead of requiring a fix goes in \`deferrals\` and reads exactly \`DEFER (PROJ-N): what is deferred\` (\`key\` PROJ-N, \`text\` what is deferred), where PROJ-N is an open Plane work item.`;
+        `Inspect the git diff in ${workDir} (git -C ${workDir} diff ${reviewBase}..HEAD). Do not edit files. ${isAdopt ? STRUCTURED_REPLY : DIFF_REPLY} A finding you defer instead of requiring a fix goes in \`deferrals\` and reads exactly \`DEFER (PROJ-N): what is deferred\` (\`key\` PROJ-N, \`text\` what is deferred), where PROJ-N is an open Plane work item.`;
 
       diffReviewFixRounds = fixRounds;
       reviews = (yield* runAll<Reviewed>(
         payload,
-        seats.reviewers.map((r) => reviewOne(`diff-review-${r.name}${sfx}`, r, `Diff review (${r.name}): ${payload.name}`, reviewPrompt, diffLim, workDir, !isAdopt, reassess, isAdopt)),
+        seats.reviewers.map((r) => reviewOne(`diff-review-${r.name}${sfx}`, r, `Diff review (${r.name}): ${payload.name}`, reviewPrompt, diffLim, workDir, !isAdopt, reassess, isAdopt, spotlight)),
       )).map((r) => ({ ...r, diffCut: promptDiff.cut }));
       const diffRoster = rosterRoundCheck(reviews, seats.reviewers.map((r) => r.name));
       if (!diffRoster.ok) return yield* endWith("review-failed", rosterSummary("diff review", diffRoster), workDir, wt.branch);
@@ -3251,6 +3284,7 @@ workflow(
         { returns: Schema.Struct({ json: Schema.String }) },
         Effect.gen(function* () {
           const client = planeClient();
+          logSpotlight(spotlight, reviews);
           const checked: Reviewed[] = [];
           const unverified: string[] = [];
           for (const r of reviews) {
@@ -3567,7 +3601,7 @@ workflow(
       }
       const written = yield* step(
         "write-change-record",
-        { returns: Schema.Struct({ ok: Schema.Boolean, path: Schema.String, detail: Schema.String, binding: Schema.optionalKey(Schema.String), tree: Schema.optionalKey(Schema.String), head: Schema.optionalKey(Schema.String), baseSha: Schema.optionalKey(Schema.String), liveRequirements: Schema.optionalKey(Schema.Array(Schema.String)), executionFailed: Schema.optionalKey(Schema.Boolean) }) },
+        { returns: Schema.Struct({ ok: Schema.Boolean, path: Schema.String, detail: Schema.String, spotlightSha: Schema.optionalKey(Schema.String), binding: Schema.optionalKey(Schema.String), tree: Schema.optionalKey(Schema.String), head: Schema.optionalKey(Schema.String), baseSha: Schema.optionalKey(Schema.String), liveRequirements: Schema.optionalKey(Schema.Array(Schema.String)), executionFailed: Schema.optionalKey(Schema.Boolean) }) },
         Effect.gen(function* () {
           const refusePins = (reason: string) => {
             appendStageLog(payload.name, "change-record", "refused", undefined, { reason: reason.slice(0, 300) });
@@ -3623,10 +3657,11 @@ workflow(
             branch: wt.branch,
             worktreePath: workDir,
             ...(verifiedSuite ? { suiteProof: verifiedSuite } : {}),
+            spotlight,
             // reviewedFrom already rejects an adoption pass with findings.
             reviews: reviews.map((r) => {
               const findings = r.findings ?? [];
-              return { name: r.name, verdict: r.verdict, text: r.text.slice(0, 8000), failed: r.failed, diffCut: r.diffCut, invalidDeferral: r.invalidDeferral === true, findings, findingCount: findings.length, notes: r.notes ?? "", voteSource: r.voteSource };
+              return { name: r.name, verdict: r.verdict, text: r.text.slice(0, 8000), failed: r.failed, diffCut: r.diffCut, invalidDeferral: r.invalidDeferral === true, findings, findingCount: findings.length, notes: r.notes ?? "", spotlight: r.spotlight, voteSource: r.voteSource };
             }),
             // reviewRound is the number of the last diff review run. An adopt run is all-pass, so its reviewRound is the passing round.
             triageSchema: 1,
@@ -3681,6 +3716,7 @@ workflow(
               ...(isAdopt ? { intent_approved_by: adoptIntentApprovedBy } : {}),
             });
             return { ok: true, path: file, detail: "written", tree, head, baseSha, liveRequirements,
+              spotlightSha: sha256Text(JSON.stringify(spotlight)),
               binding: checkin.state === "passed" && !intentOverride ? bindEvidence(head, baseSha, tree) : "" };
           } catch (err) {
             appendStageLog(payload.name, "change-record", "failed");
