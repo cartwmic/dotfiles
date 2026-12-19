@@ -23,7 +23,7 @@ import test_codex_seat_instances as hub  # noqa: E402  (flip_codex: the one flag
 import source_tree  # noqa: E402
 
 # Every seat-owned path name. codex-capabilities.json has no codex-seat prefix, so it is listed by name. The hook adapter and the mapper have
-# none either, so they are listed by name too; codex_seat_protect.py already matches codex_seat.
+# none either, so they are listed by name too.
 SEAT_PATH = re.compile(r"codex[-_]seat|codex-capabilities|codex-hook-adapter|mappers/codex\.py|\.t3/codex-seats")
 RUN_SCRIPTS = ("run_after_92_codex_seat_skills.sh.tmpl", "run_after_93_codex_seat_trust.sh.tmpl")
 # name: (profile, OS, container mode). The owner comes first.
@@ -90,7 +90,7 @@ class CodexSeatGateTest(unittest.TestCase):
                      ".local/bin/codex-seat-trust", ".local/share/agent-harness/codex-seat-manifest.json",
                      ".t3/codex-seats/lead/config.toml", ".t3/codex-seats/builder/config.toml", ".t3/codex-seats/lead/hooks.json",
                      ".local/share/agent-harness/seats/codex-capabilities.json", ".local/bin/codex-hook-adapter",
-                     ".local/share/agent-harness/hooks/codex_seat_protect.py", ".local/share/agent-harness/seats/mappers/codex.py"):
+                     ".local/share/agent-harness/seats/mappers/codex.py"):
             with self.subTest(path=want):
                 self.assertIn(want, owned)
         self.assertIn("codex-seat-skills", self.scripts[(OWNER, RUN_SCRIPTS[0])])

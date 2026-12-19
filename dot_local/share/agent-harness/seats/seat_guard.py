@@ -205,7 +205,8 @@ def run_codex(seat, raw_text, started):
                     % (seat, CTX["env_seat"], CTX["t3_seat"]), name, name, None, None, started, None)
     CTX["seat"] = seat
     mod = load_mapper("codex")
-    raw, mapped = mod.read(json.loads(raw_text))
+    payload = json.loads(raw_text)
+    raw, mapped = mod.read(payload)
     policy_module = kernel()
     try:
         policy = policy_module.check(policy_module.load(os.path.join(HERE, "seats.json")))
@@ -217,6 +218,10 @@ def run_codex(seat, raw_text, started):
     except Exception:
         sha = None
     outcome, cls, reason = judge_codex(policy_module, policy, seat, mapped)
+    if outcome == "allow":
+        refusal = mod.browse_rule(payload, mapped)
+        if refusal:
+            return deny("codex", seat, refusal, refusal, raw, mapped, cls, sha, started, mod)
     rule = reason.split(":", 1)[0]
     record("codex", seat, outcome, rule, reason, raw, mapped, cls, sha, started)
     out, err, code = codex_answer(outcome, rule)  # the decision alone sets the answer; the mapper's output never does

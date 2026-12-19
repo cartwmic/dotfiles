@@ -829,7 +829,7 @@ Library/Preferences/pnpm/**
 
 # The Codex seat launcher (AGENT-41 run 4, Slices 1-2): its entry points, per-seat wrappers, the launcher modules, the capability file,
 # the seat homes (~/.t3/codex-seats) and their static manifest are installed only on the personal Linux host, and not in container mode (which owns and writes nothing here). Codex is enabled nowhere else, so nothing else gets them.
-# The Codex hook adapter, its protect hook and their mapper follow the same rule (personal Linux, not container). Work Linux and work Mac exclude Codex seat protection because adding hooks to employer-managed machines requires separate owner approval.
+# The Codex hook adapter and mapper follow the same rule (personal Linux, not container). Work Linux and work Mac exclude Codex seat protection because adding hooks to employer-managed machines requires separate owner approval.
 {{- if or (ne .profile "personal") (ne .chezmoi.os "linux") (includeTemplate "container" . | fromJson).enabled }}
 .local/bin/codex-seat-launch
 .local/bin/codex-seat-launch-lead
@@ -847,6 +847,5 @@ Library/Preferences/pnpm/**
 92_codex_seat_skills.sh
 93_codex_seat_trust.sh
 .local/bin/codex-hook-adapter
-.local/share/agent-harness/hooks/codex_seat_protect.py
 .local/share/agent-harness/seats/mappers/codex.py
 {{- end }}

@@ -7,6 +7,7 @@
 .local/share/agent-harness/canonical/skills/auditing-obligations/scripts/check_verdict.py
 
 # Retired personal governance commands, workflow clients and workflows.
+.local/share/agent-harness/hooks/codex_seat_protect.py
 .local/bin/gate-recommend
 .local/bin/obl
 .local/bin/owner-answers

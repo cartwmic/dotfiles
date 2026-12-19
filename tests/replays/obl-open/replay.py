@@ -86,13 +86,14 @@ schedules:
     approved_by: scratch-driver
     approved_at: "2026-12-14"
 """)
-    source = "dot_t3/workflows/stewards.ts"
     archive = git("archive", sha, "dot_t3/workflows", "dot_local/share/agent-harness")
     subprocess.run(["tar", "xf", "-", "-C", root], input=archive, check=True)
     (root / "dot_t3/workflows").rename(base / "workflows")
     (root / "dot_local").rename(home / ".local")
-    src = git("show", sha + ":" + source)
-    copy = base / "workflows/stewards.ts"
+    copy = base / "workflows/watchdog.ts"
+    if not copy.exists():
+        copy = base / "workflows/stewards.ts"
+    src = git("show", sha + ":dot_t3/workflows/" + copy.name)
     timer = b'    triggers: [every("10 minutes")],\n'
     assert copy.read_bytes() == src and src.count(timer) == 1, "unexpected staged workflow or timer"
     before, after = src.split(timer)
@@ -102,6 +103,9 @@ schedules:
     print("Only the scratch timer was removed. The scheduled trigger was not exercised.")
     pattern = r'const MAIN_THREAD_ID *= *"([0-9a-f-]{36})"'
     main, = re.findall(pattern, (base / "workflows/decision.ts").read_text())
+    if copy.name == "watchdog.ts":
+        src += (base / "workflows/stewards.ts").read_bytes()
+        src += (home / ".local/share/agent-harness/workflow_clients/watchdog-scan.ts").read_bytes()
     targets = re.findall(pattern, src.decode())
     assert not targets or targets == [main], "different Main destinations"
     return main, src.decode(), bool(targets)

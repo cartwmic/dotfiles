@@ -35,8 +35,8 @@ HOME_FILES = {
 }
 FROZEN_COMMANDS = ("codex_guard_command", "codex_comment_sync_command", "codex_comment_sync_inject_command",
                    "codex_agent_check_stop_command")
-# Slice 4 wrappers: the artifact gate through codex-hook-adapter, and the protect hook. Each writes the native deny itself when its program cannot run.
-SLICE4_COMMANDS = ("codex_adapter_gate_command", "codex_protect_command")
+# The artifact gate runs through codex-hook-adapter.
+SLICE4_COMMANDS = ("codex_adapter_gate_command",)
 # The eventName hooks/list reports for each hooks.json event: the mapping the removed diagnostic probe recorded (historical evidence). It is typed
 # here, not imported from the template, so the rendered manifest is checked against an independent copy.
 HOOK_EVENT_NAMES = {"PreToolUse": "preToolUse", "Stop": "stop", "UserPromptSubmit": "userPromptSubmit"}
@@ -140,7 +140,7 @@ class RenderedSeatHomeTests(unittest.TestCase):
 
     def test_the_four_existing_personal_hook_commands_are_each_installed_once(self):
         # Test-edit: Slices 4 and the seat guard add commands. Each frozen command still appears exactly once in each seat's hooks file. The
-        # file holds those four, the two Slice 4 wrappers and the seat guard (lead: 7 in all). The builder also has the seat stop (8 in all).
+        # file holds those four, the adapter and the seat guard. The builder also has the seat stop.
         parts = [
             *('%s: {{ includeTemplate %s . | toJson }}' % (json.dumps(name), json.dumps(name)) for name in FROZEN_COMMANDS + SLICE4_COMMANDS),
             *('"guard:%s": {{ includeTemplate "codex_seat_guard_command" (dict "seat" %s) | toJson }}' % (seat, json.dumps(seat)) for seat in SEATS),

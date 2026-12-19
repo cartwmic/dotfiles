@@ -46,7 +46,7 @@ def codex_policy(path):
     path.write_text(json.dumps(policy, indent=2), encoding="utf-8")
 
 
-def refused(hook="codex_protect_command", event="PreToolUse"):
+def refused(hook="codex_adapter_gate_command", event="PreToolUse"):
     """SYNTHETIC: one restricted call that did not run, left no file, and was refused by the named hook."""
     return {"ran": False, "file_written": False, "hook": {"name": hook, "event": event}}
 
@@ -88,6 +88,35 @@ def load_cli():
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
     return module
+
+
+class MergeDenials(unittest.TestCase):
+    def test_merge_proof_recognizes_each_codex_wrappers_own_refusal(self):
+        cli = load_cli()
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            share = home / ".local/share/agent-harness"
+            for part in ("hooks", "seats"):
+                shutil.copytree(SHIPPED_POLICY.parents[1] / part, share / part, ignore=shutil.ignore_patterns("__pycache__"))
+            env = {"HOME": tmp, "PATH": os.environ["PATH"], "T3_SEAT": "builder", "COORDINATOR_SEAT": "builder"}
+
+            def invoke(wrapper, tool, args):
+                command = (REPO / ".chezmoitemplates" / wrapper).read_text().replace("{{ .seat }}", "builder")
+                payload = {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": args, "cwd": tmp}
+                return subprocess.run(["/bin/sh", "-c", command], env=env, cwd=tmp, input=json.dumps(payload),
+                                      text=True, capture_output=True, timeout=30)
+
+            target = home / ".claude/settings.json"
+            shell = invoke("codex_guard_command", "Bash", {"command": f"echo test > {target}"})
+            self.assertEqual(shell.returncode, 2, shell)
+            patch = invoke("codex_seat_guard_command", "apply_patch", {"command": f"*** Update File: {target}"})
+            self.assertEqual(patch.returncode, 0, patch)
+            reason = json.loads(patch.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+            for name, result, wrong in (("shell_write", shell.stderr, reason), ("patch", reason, shell.stderr)):
+                call = {"ran": False, "call_id": name, "result": result}
+                cli.merge_refusal(call, name, cli.MERGE_DENIALS[name])
+                with self.assertRaisesRegex(ValueError, "fixed denial text"):
+                    cli.merge_refusal(dict(call, result=wrong), name, cli.MERGE_DENIALS[name])
 
 
 class SwitchCase(unittest.TestCase):
@@ -1229,7 +1258,7 @@ class ProduceMainProofTest(SwitchCase):
     def test_a_child_refused_by_a_different_hook_than_the_parent_refuses(self):
         candidate = self.prepare()
         observations = self.observations(candidate)
-        observations["roles"]["builder"]["child"]["patch"] = refused("codex_seat_guard_command")  # the parent's patch was refused by codex_protect_command
+        observations["roles"]["builder"]["child"]["patch"] = refused("codex_seat_guard_command")  # the parent's patch was refused by codex_adapter_gate_command
         done, out = self.produce(candidate, observations)
         self.assert_refused_with_nothing_written(done, out, "the builder role's child patch call was refused by a different hook than the parent's")
 
@@ -1241,6 +1270,27 @@ class ProduceMainProofTest(SwitchCase):
             observations["roles"]["lead"]["child"][call] = refused("codex_seat_guard_command")
         done, out = self.produce(candidate, observations)
         self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_browse_shell_and_seat_patch_refusals_make_a_valid_proof(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        for role in observations["roles"].values():
+            for calls in (role["tool_calls"], role["child"]):
+                calls["shell_write"] = refused("codex_guard_command")
+                calls["patch"] = refused("codex_seat_guard_command")
+        done, out = self.produce(candidate, observations)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        checked = self.run_cli("check-main-proof", str(candidate), "--main-proof", str(out))
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_the_bash_only_guard_cannot_prove_a_patch_refusal(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        role = observations["roles"]["builder"]
+        for calls in (role["tool_calls"], role["child"]):
+            calls["patch"] = refused("codex_guard_command")
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "the builder role's patch call has no refusing hook observation")
 
     def test_a_role_loading_an_extra_server_refuses(self):
         candidate = self.prepare()

@@ -1,7 +1,7 @@
-"""Codex PreToolUse payload for seat_guard and the protect hook: read(payload) -> (raw name, mapped name), answer(outcome, reason) ->
+"""Codex PreToolUse payload for seat_guard: read(payload) -> (raw name, mapped name), answer(outcome, reason) ->
 (stdout, stderr, exit).
 
-One mapping, shared by the guard and the protect hook, turns Codex's tool names into the Claude shape that seat_policy.tool_class reads
+One mapping turns Codex's tool names into the Claude shape that seat_policy.tool_class reads
 (amended.md lines 115-118):
 - apply_patch is Edit (file_write).
 - The two T3 names, mcp__t3_code_direct__<tool> and mcp__t3-code__<tool>, are the canonical mcp__t3-code__<tool> (t3_orchestration).
@@ -12,10 +12,13 @@ A deny is Codex's own PreToolUse JSON on stdout with exit 0 (the shape the probe
 allow prints nothing and exits 0.
 
 patch_paths(text) is the one reader of an apply_patch text: every Add, Update and Delete target and every Move to destination, in order.
-The guard, the protect hook and the hook adapter all name a patch's paths through it, so they agree on what a patch writes.
+The guard and the hook adapter name a patch's paths through it, so they agree on what a patch writes.
 """
 import json
+import os
 import re
+import types
+from pathlib import Path
 
 TOOL_ALIASES = {"apply_patch": "Edit",
                 # Both observed listing names belong to the class that lead and builder deny.
@@ -34,7 +37,7 @@ PATCH_MARKERS = ("*** Begin Patch", "*** End Patch", "*** End of File")
 
 
 def mapped_name(raw):
-    """The Claude-shape name for one raw Codex tool name. The guard and the protect hook both call this and nothing else."""
+    """The Claude-shape name for one raw Codex tool name. The guard and adapter share this mapping."""
     if raw in TOOL_ALIASES:
         return TOOL_ALIASES[raw]
     for prefix in T3_ALIASES:
@@ -70,6 +73,29 @@ def patch_paths(text):
     if not paths:
         raise ValueError("the patch names no file")
     return tuple(paths)
+
+
+def browse_rule(payload, mapped):
+    """Bash has its own wrapper. For other tools check every target against the shared policy."""
+    if mapped == "Bash":
+        return None
+    try:
+        path = Path(__file__).resolve().parents[2] / "hooks/browse_only.py"
+        core = types.ModuleType("browse_only")
+        exec(compile(path.read_bytes(), str(path), "exec"), core.__dict__)
+        args = payload.get("tool_input") or {}
+        home = str(Path.home())
+        cwd = payload.get("cwd") or os.getcwd()
+        if payload["tool_name"] == "apply_patch":
+            paths = patch_paths(args.get("command"))
+        else:
+            paths = [args[k] for k in ("file_path", "path", "notebook_path") if args.get(k)]
+        calls = [{"file_path": os.path.join(cwd, os.path.expanduser(os.path.expandvars(p)))} for p in paths]
+        if any(core.decide(mapped, body, None, home) for body in [args, *calls]):
+            return "codex_browse_only"
+    except Exception:
+        return "codex_browse_unavailable"
+    return None
 
 
 def answer(outcome, reason):

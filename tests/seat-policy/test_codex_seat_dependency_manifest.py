@@ -44,7 +44,6 @@ HOOK_TEMPLATES = (
     "codex_comment_sync_inject_command",
     "codex_agent_check_stop_command",
     "codex_adapter_gate_command",
-    "codex_protect_command",
     "codex_seat_guard_command",
     "codex_seat_stop_command",
 )
