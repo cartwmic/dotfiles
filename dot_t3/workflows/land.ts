@@ -194,7 +194,7 @@ function clients(p: Payload) {
     const expected = new Set<string>();
     if (integration) {
       for (const pin of pins) {
-        for (const signal of await signals(pin.head, await checkRuns(pin.head))) expected.add(signal.name);
+        for (const signal of await signals(pin.head, await checkRuns(pin.head))) if (!signal.optional) expected.add(signal.name);
       }
     }
     for (;;) {

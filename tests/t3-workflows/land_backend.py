@@ -115,8 +115,10 @@ if args[0] == "api":
             if "/statuses?" in route:
                 emit([[{"context": "external", "state": "success"}]] if head == second or (integration and step >= 4) else [[]])
             names = ["build"] if head == first else ["test"] if head == second else ["build", "test"][:max(0, step - 1)]
-            emit([{"check_runs": [{"name": name, "head_sha": head, "status": "completed", "conclusion": "success"}
-                                  for name in names]}])
+            runs = [{"name": name, "head_sha": head, "status": "completed", "conclusion": "success"} for name in names]
+            if head == first or (integration and step >= 2):
+                runs.append({**data["conditionalCheck"], "head_sha": head, "status": "completed"})
+            emit([{"check_runs": runs}])
         if "/statuses?" in route:
             state = "failure" if data["fault"] == "unprotected-status" else "success"
             emit([[{"context": "external", "state": state}], [{"context": "external", "state": "failure"}]])

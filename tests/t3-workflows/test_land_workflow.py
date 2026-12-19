@@ -255,6 +255,8 @@ await reject('unprotected',/gh api failed/);
 
     def test_unprotected_integration_waits_for_both_sources(self):
         self.journey(r"""
+// The same conditional job skips on PR 7 and the integration head.
+data.conditionalCheck={name:'docs',conclusion:'skipped'};
 const result=await land('unprotected-delayed',[7,8]);
 assert.equal(result.outcome,'merged',JSON.stringify(result));
 const target=result.trace.find(r=>r.outcome==='tested').head;
