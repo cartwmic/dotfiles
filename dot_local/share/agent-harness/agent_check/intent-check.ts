@@ -11,7 +11,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-export type IntentOutcome = "passed" | "warn" | "blocked" | "error";
+export type IntentOutcome = "over-limit" | "passed" | "warn" | "blocked" | "error";
 
 /** The HTTP 429 diagnostic `agent-check intent` prints on stderr as `rate-limit: {...}`. Python decides which names and codes may appear (adapters/openrouter.py);
  * this client checks only the shape, so nothing here can drift from that list. Every key is optional except `status`. */
@@ -128,6 +128,8 @@ export function classifyIntentResult(res: CommandResult): IntentResult {
   if (res.code !== 0) return { outcome: "error", detail: `exit ${res.code}`, error: errorTextOf(res, `exit ${res.code}`) };
   const word = /^intent-preservation:\s*(\S+)/m.exec(res.stdout)?.[1];
   switch (word) {
+    case "over-limit":
+      return { outcome: "over-limit", detail: word };
     case "pass":
     case "skipped-off":
       return { outcome: "passed", detail: word };
@@ -156,7 +158,7 @@ export function runAgentCheckIntent(opts: {
   turnKey: string;
   timeoutMs?: number;
   /** "plan" when `delivered` is a plan (the change workflow): the check uses the plan question and names the requirement it refused. Left out (merge-gate), the call is the delivered check, its arguments unchanged. */
-  kind?: "plan" | "delivered";
+  kind?: "plan" | "delivered" | "spotter";
 }): Promise<IntentResult> {
   return (async () => {
     let dir: string | undefined;
@@ -167,7 +169,7 @@ export function runAgentCheckIntent(opts: {
       await fs.promises.writeFile(messages, opts.ownerIntent, "utf8");
       await fs.promises.writeFile(delivered, opts.delivered, "utf8");
       const args = ["intent", "--messages", messages, "--diff-stat", delivered, "--turn-key", opts.turnKey];
-      if (opts.kind === "plan") args.push("--kind", "plan");
+      if (opts.kind === "plan" || opts.kind === "spotter") args.push("--kind", opts.kind);
       if (opts.asks?.trim()) {
         const asks = path.join(dir, "asks.txt");
         await fs.promises.writeFile(asks, opts.asks, "utf8");

@@ -12,6 +12,7 @@ from agent_check.domain.models import (
     DEFAULT_MODEL,
     INTENT_PLAN_QUESTION,
     INTENT_RULE,
+    MODEL_LIMITS,
     QUIET_Q_DONE,
     QUIET_Q_HANDOFF,
     QUIET_Q_WAIT,
@@ -20,6 +21,7 @@ from agent_check.domain.models import (
     TRIAGE_Q_CRITICAL,
     TRIAGE_Q_MODEL,
     TRIAGE_Q_REAL,
+    ModelLimits,
     QuestionSpec,
     validate_model,
 )
@@ -98,6 +100,8 @@ class RoleRoute:
 class RoutingConfig:
     schema_version: int
     roles: Tuple[Tuple[str, RoleRoute], ...]
+    model_limit_overrides: Tuple[Tuple[str, ModelLimits], ...] = ()
+    has_model_limits: bool = False
 
     def role_map(self) -> Dict[str, RoleRoute]:
         return dict(self.roles)
@@ -107,6 +111,16 @@ class RoutingConfig:
         if name not in rmap:
             raise ValueError(f"routing config missing role {name!r}")
         return rmap[name]
+
+    def model_limits_map(self) -> Dict[str, ModelLimits]:
+        return {**MODEL_LIMITS, **dict(self.model_limit_overrides)}
+
+    def limits_for(self, model: str) -> ModelLimits:
+        validate_model(model)
+        lmap = self.model_limits_map()
+        if model not in lmap:
+            raise ValueError(f"routing config missing model limits for {model!r}")
+        return lmap[model]
 
 
 def role_for_rule(rule: str) -> str:
@@ -140,15 +154,37 @@ def _require_prob(val: object, label: str) -> float:
     return float(val)
 
 
+def _parse_model_limits_overrides(raw: object) -> Tuple[Tuple[str, ModelLimits], ...]:
+    if not isinstance(raw, dict):
+        raise ValueError("routing: model_limits must be an object")
+    limit_keys = {"max_input_tokens", "max_input_bytes"}
+    overrides: Dict[str, ModelLimits] = {}
+    for model_id, entry in raw.items():
+        if not isinstance(model_id, str):
+            raise ValueError("routing: model_limits keys must be model ID strings")
+        validate_model(model_id)
+        if not isinstance(entry, dict) or set(entry.keys()) != limit_keys:
+            raise ValueError(f"routing: model_limits.{model_id} must contain exact keys max_input_tokens and max_input_bytes")
+        capacity = MODEL_LIMITS[model_id]
+        max_tokens = _require_int_in_range(entry["max_input_tokens"], f"model_limits.{model_id}.max_input_tokens", 1, capacity.max_input_tokens)
+        max_bytes = _require_int_in_range(entry["max_input_bytes"], f"model_limits.{model_id}.max_input_bytes", 1, capacity.max_input_bytes)
+        overrides[model_id] = ModelLimits(max_input_tokens=max_tokens, max_input_bytes=max_bytes)
+    return tuple((m, overrides[m]) for m in raw.keys())
+
+
 def parse_routing_config(raw: object) -> RoutingConfig:
     """Validate and parse a System One v1 routing document."""
     if not isinstance(raw, dict):
         raise ValueError("routing: config must be a JSON object")
-    expected_top = {"schema_version", "roles"}
-    if set(raw.keys()) != expected_top:
-        raise ValueError("routing: config must contain exactly schema_version and roles")
+    required_top = {"schema_version", "roles"}
+    allowed_top = {"schema_version", "roles", "model_limits"}
+    keys = set(raw.keys())
+    if not required_top.issubset(keys) or not keys.issubset(allowed_top):
+        raise ValueError("routing: config must contain schema_version, roles, and optional model_limits")
     if type(raw.get("schema_version")) is not int or raw.get("schema_version") != SCHEMA_VERSION:
         raise ValueError(f"routing: schema_version must be {SCHEMA_VERSION}")
+    has_model_limits = "model_limits" in raw
+    overrides = _parse_model_limits_overrides(raw["model_limits"]) if has_model_limits else ()
     roles_obj = raw.get("roles")
     if not isinstance(roles_obj, dict) or set(roles_obj.keys()) != set(REQUIRED_ROLES):
         raise ValueError(f"routing: roles must contain exact keys {', '.join(REQUIRED_ROLES)}")
@@ -219,7 +255,12 @@ def parse_routing_config(raw: object) -> RoutingConfig:
                 ),
             )
         )
-    return RoutingConfig(schema_version=SCHEMA_VERSION, roles=tuple(parsed_roles))
+    return RoutingConfig(
+        schema_version=SCHEMA_VERSION,
+        roles=tuple(parsed_roles),
+        model_limit_overrides=overrides,
+        has_model_limits=has_model_limits,
+    )
 
 
 def default_routing_config() -> RoutingConfig:
@@ -320,31 +361,38 @@ def score_is_positive(score: float, route: RoleRoute, *, strict_gt: bool = False
 
 def routing_config_to_dict(config: RoutingConfig) -> Dict[str, object]:
     """Serialize a validated RoutingConfig back to canonical System One v1 JSON shape."""
-    return {
-        "schema_version": config.schema_version,
-        "roles": {
-            role_name: {
-                "model": route.model,
-                "status": route.status,
-                "batch_limit": route.batch_limit,
-                "max_latency_ms": route.max_latency_ms,
-                "calibrator": {"type": route.calibrator.type},
-                "t_low": route.t_low,
-                "t_high": route.t_high,
-                "questions": {
-                    qid: {
-                        "instructions": q.instructions,
-                        "criteria": {
-                            "true": q.criteria.true,
-                            "false": q.criteria.false,
-                        },
-                    }
-                    for qid, q in route.questions
-                },
+    out: Dict[str, object] = {"schema_version": config.schema_version}
+    if config.has_model_limits:
+        out["model_limits"] = {
+            model_id: {
+                "max_input_tokens": lim.max_input_tokens,
+                "max_input_bytes": lim.max_input_bytes,
             }
-            for role_name, route in config.roles
-        },
+            for model_id, lim in config.model_limit_overrides
+        }
+    out["roles"] = {
+        role_name: {
+            "model": route.model,
+            "status": route.status,
+            "batch_limit": route.batch_limit,
+            "max_latency_ms": route.max_latency_ms,
+            "calibrator": {"type": route.calibrator.type},
+            "t_low": route.t_low,
+            "t_high": route.t_high,
+            "questions": {
+                qid: {
+                    "instructions": q.instructions,
+                    "criteria": {
+                        "true": q.criteria.true,
+                        "false": q.criteria.false,
+                    },
+                }
+                for qid, q in route.questions
+            },
+        }
+        for role_name, route in config.roles
     }
+    return out
 
 
 def with_serial_rollback_limits(config: RoutingConfig) -> RoutingConfig:

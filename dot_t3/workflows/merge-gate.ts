@@ -26,6 +26,8 @@ import { execFile } from "node:child_process";
 import { agentCheckBin, isIntentRefusal, runAgentCheckIntent, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import type { RateLimitDiagnostic } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
+import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
+import { stageLimit } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
 import { extractPlaneKeys, markDone, planeKeyOk, progress } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
 import { appendWorkflowRow, makeAskOwner, privateReasonsMarker, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
@@ -938,7 +940,7 @@ workflow(
                   patchEvidence = "not judged: the check failed";
                   return { outcome: "incomplete", detail: "the intent checker gave no verdict on the whole patch (it may be over the checker's input limit): split the PR into smaller PRs, or rerun if the checker was down" };
                 }
-                patchEvidence = "sent";
+                patchEvidence = out.outcome === "over-limit" ? "not sent: over-limit" : "sent";
               }
               return out;
             } catch (err) {
@@ -968,6 +970,29 @@ workflow(
       // Only fixed strings reach this block: the detail is a reason written in the code, never checker output.
       if (intent.outcome === "incomplete") {
         return yield* blockWith("plan-check-incomplete", intent.detail);
+      }
+      if (intent.outcome === "over-limit") {
+        // A legacy check may itself exceed the selected model's budget. The
+        // extra reader cannot replace any of the already required native votes.
+        const reader = yield* step("prepare-intent-reader", { returns: Schema.String }, Effect.gen(function* () {
+          try {
+            const text = intentFile ? fs.readFileSync(intentFile, "utf8") : inlineIntentText;
+            if (intentFile && sha256Text(text) !== record.intentSha) return "";
+            const seat = loadSeatModels().reviewers[0];
+            return JSON.stringify({ model: modelOf(seat), label: seat.label, text });
+          } catch { return ""; }
+        }));
+        if (!reader) return yield* blockWith("plan-check-incomplete", "cannot prepare full intent review");
+        const { model, label, text } = JSON.parse(reader);
+        const limit = stageLimit("diffReview");
+        const out = yield* T3.agent.try("intent-reader", {
+          project: payload.project, model, interactionMode: "plan", timeout: limit.timeout,
+          title: "Verify owner intent against the reviewed diff",
+          brief: `Seat: Reviewer — ${label}\nBar: ${barRes.repo} = ${bar}\n${limit.line}\nUse read-only tools to inspect the complete diff ${record.baseSha}..${record.head} of ${payload.prUrl}. Verify every owner requirement. Fail if either revision cannot be read or any ask is missing. Return the two SHAs and concrete evidence.\nOwner intent:\n${text}`,
+          returns: Schema.Struct({ verdict: Schema.Literals(["pass", "fail"]), base: Schema.String, head: Schema.String, evidence: Schema.String }),
+        });
+        if (out.outcome !== "done" || out.value?.verdict !== "pass" || out.value.base !== record.baseSha ||
+            out.value.head !== record.head || !out.value.evidence.trim()) return yield* blockWith("plan-check-incomplete", "full intent review did not clear");
       }
       if (isIntentRefusal(intent)) {
         return yield* blockWith("plan-blocked", `agent-check refused (${intent.outcome}: ${intent.detail})`, "plan-blocked");
