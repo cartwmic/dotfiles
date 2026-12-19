@@ -104,7 +104,7 @@ def retries(events: Iterable[dict]) -> Iterator[Retry]:
 
 def grade(retry: Retry, judge: ClassifierPort, model: str, usage: BatchUsage) -> Grade:
     """Judge the original on its own merits. Tool use is observed, never inferred from prose."""
-    text = "ORIGINAL:\n" + scrub_secrets(retry.original)
+    text = "ORIGINAL:\n" + retry.original
     if retry.rule == "unverified-assertion":
         questions = [QuestionSpec(
             "upheld",
@@ -121,8 +121,8 @@ def grade(retry: Retry, judge: ClassifierPort, model: str, usage: BatchUsage) ->
                          "It adds uncertainty without supplying evidence or arithmetic.",
                          "It adds support, removes the figure, or makes no hedge."),
         ]
-        text += "\nREVISION:\n" + scrub_secrets(retry.revision)
-    scores = ask_specs(judge, model, questions, text, usage)
+        text += "\nREVISION:\n" + retry.revision
+    scores = ask_specs(judge, model, questions, scrub_secrets(text), usage)
     return Grade(scores["upheld"] >= 0.5, retry.tool_check, scores.get("hedging", 0) >= 0.5)
 
 

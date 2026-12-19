@@ -44,7 +44,11 @@ from agent_check.domain.routing import (
 )
 
 SECRET_RE = re.compile(
-    r"(sk-or-v1-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|op://[^\s\"']+)"
+    r"github_pat_[A-Za-z0-9_]+|gh[pousr]_[A-Za-z0-9_]+"
+    # Long or provider-specific keys can be embedded in an unbroken string.
+    r"|sk-or-v1-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{16,}|\bsk-[A-Za-z0-9_-]+"
+    r"|xox[baprs]-[A-Za-z0-9_-]+|(?:AKIA|ASIA)[0-9A-Z]{16}"
+    r"|(?i:\bbearer[ \t]+)[A-Za-z0-9._~+/-]+=*|op://[^\s\"']+"
 )
 
 
@@ -698,7 +702,7 @@ def run_stop_check(
         t_call = now_ms()
         usage = BatchUsage()
         try:
-            scores = ask_questions(classifier, model, active_route, qids, claims, usage)
+            scores = ask_questions(classifier, model, active_route, qids, message_text, usage)
         except OverLimitError as exc:
             dur_call = now_ms() - t_call
             err = scrub_secrets(str(exc))[:240]
@@ -1036,11 +1040,9 @@ def run_bench(
     usage = BatchUsage()
     try:
         for text, expected in samples:
-            if rule in STOP_RULES:
-                text = stop_claims(text)
-                if stop_skip(rule, text):
-                    pairs.append((expected, False))
-                    continue
+            if rule in STOP_RULES and stop_skip(rule, stop_claims(text)):
+                pairs.append((expected, False))
+                continue
             verdict = classifier.classify(model, q_spec, text)
             usage.absorb(verdict, classifier)
             pairs.append((expected, score_is_positive(verdict.confidence, active_route, strict_gt=strict_gt)))

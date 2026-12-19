@@ -601,22 +601,45 @@ def check_request_limits(
     return estimated_tokens, payload_bytes
 
 
-# Only strip explicit attributions. The classifier handles paraphrases and mixed claims.
+# Only explicit source labels or reporting verbs establish a relay. A generic
+# "<noun> <word>: <number>" heading can just be a metric.
 _SOURCE = r"(?:(?:the|another|other|a)\s+)*(?:sub[- ]?agent|agent|thread|worker|reviewer|builder|tool)(?:['’]s)?"
 _RELAY = re.compile(
-    rf"^(?:>\s*)*(?:from\s+)?(?:"
-    rf"\[{_SOURCE}(?: [\w.-]+)?\]|"
+    rf"^(?:\[{_SOURCE}(?: [\w.-]+)?\]|"
     rf"(?:according to|per) {_SOURCE}(?: [\w.-]+)?,|"
-    rf"{_SOURCE}(?: [\w.-]+)?(?:\s*[:：]|\s+(?:says?|said|reports?|reported|returned|wrote)\b))",
+    rf"from {_SOURCE}(?: [\w.-]+)?\s*[:：]|"
+    rf"{_SOURCE}(?: (?:output|report|summary))?\s*[:：]|"
+    rf"thread [\w.-]+\s*[:：](?=\s*[a-z])|"
+    rf"{_SOURCE}(?: [\w.-]+)?\s+(?:says?|said|reports?|reported|returned|wrote)\b)",
     re.IGNORECASE,
 )
+_FIRST_PERSON = re.compile(r"\b(?:I|we)\b", re.IGNORECASE)
 
 
 def stop_claims(text: str) -> str:
-    """Drop explicitly relayed statements, preserving separate first-hand sentences."""
-    parts = re.split(r"(?<=[.!?;])\s+|\n+|(?:,?\s+(?:but|and|while)\s+|,\s+)(?=(?:I|we)\b)", text, flags=re.IGNORECASE)
-    own = [part for part in parts if not _RELAY.match(part.strip())]
-    return text if len(own) == len(parts) else "\n".join(own).strip()
+    """Find possible first-hand claims for skip decisions only. Always classify the full reply."""
+    own = []
+    in_relay = False
+    for line in text.splitlines():
+        body = line.strip()
+        quoted = body.startswith(">")
+        if quoted and in_relay:
+            continue
+        body = body.lstrip(">").lstrip()
+        source = _RELAY.match(body)
+        in_relay = source is not None
+        if not source:
+            own.append(line)
+        elif not quoted:
+            # Keep a return to the speaker anywhere in the attributed paragraph,
+            # including after a conjunction. Ignore first person inside direct quotes.
+            report = re.sub(r'"[^"]*"|“[^”]*”', "", body[source.end():]).lstrip()
+            # A source label can introduce the other speaker's own words.
+            direct = source.group().endswith((":", "：", "]"))
+            speaker = _FIRST_PERSON.search(report, 1 if direct else 0)
+            if speaker:
+                own.append(report[speaker.start():])
+    return "\n".join(own).strip()
 
 
 def stop_skip(rule: str, claims: str) -> Optional[str]:

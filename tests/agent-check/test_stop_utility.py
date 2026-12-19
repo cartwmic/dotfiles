@@ -15,6 +15,7 @@ from test_agent_check import CLI, PKG, _StubHandler
 sys.path.insert(0, str(PKG.parent))
 from agent_check.domain.models import STOP_RULES, stop_claims, stop_skip, refusal_guidance
 from agent_check.domain.routing import default_routing_config, parse_routing_config, routing_config_to_dict
+from agent_check.usecases.engine import scrub_secrets
 from agent_check.usecases.utility_sample import Grade, summarize, recent_refusals, retries
 
 ASSERTION = "unverified-assertion"
@@ -22,6 +23,26 @@ MATH = "quantitative-show-work"
 
 
 class StopPolicy(unittest.TestCase):
+    def test_first_hand_clause_after_relay_still_needs_both_checks(self):
+        claims = stop_claims("The reviewer reports 6 passes, so I deployed 3 services.")
+        self.assertIn("I deployed 3 services.", claims)
+        for name in STOP_RULES:
+            self.assertIsNone(stop_skip(name, claims))
+
+    def test_relay_keeps_its_continuation_and_quoted_lines(self):
+        for relay in ("The reviewer says the build is green. It ran 45 tests and all passed.",
+                      "Subagent: I ran 45 tests. All passed.",
+                      "Subagent:\n> I ran 45 tests.\n> All passed.",
+                      "> Subagent: Build is green.\n> I ran 45 tests.\n> All passed."):
+            with self.subTest(relay=relay):
+                self.assertEqual(stop_claims(relay), "")
+                self.assertEqual(stop_claims(relay + "\nI deployed 3 services."), "I deployed 3 services.")
+
+    def test_metric_labels_do_not_establish_attribution(self):
+        for label in ("Tool calls: 14", "Thread pool: 24 workers", "Worker count: 8"):
+            with self.subTest(label=label):
+                self.assertEqual(stop_claims(label), label)
+
     def test_legacy_routing_ignores_only_retired_questions(self):
         config = default_routing_config()
         raw = routing_config_to_dict(config)
@@ -63,6 +84,14 @@ class StopPolicy(unittest.TestCase):
 
 
 class UtilityPolicy(unittest.TestCase):
+    def test_credentials_are_removed_from_judge_text(self):
+        secrets = ["github_pat_" + "fake_token_123", "sk-test-key", "AKIA" + "TEST" * 4,
+                   "bEaReR abc.def-123_+/==", "op://vault/item/field",
+                   *[f"gh{kind}_fake123" for kind in "pousr"],
+                   *[f"xox{kind}-fake-123" for kind in "baprs"]]
+        for secret in secrets:
+            self.assertEqual(scrub_secrets(f"task-12 used {secret} safely"), "task-12 used [REDACTED] safely")
+
     def test_strict_boundaries_and_missing_evidence(self):
         grades = [Grade(i < 3, i < 5) for i in range(20)]
         exact = summarize(ASSERTION, grades)
@@ -128,18 +157,24 @@ class UtilityCLI(unittest.TestCase):
             state.mkdir(parents=True)
             (state / "modes.json").write_text(json.dumps({"unlinked-report": "once", "unvouched-artifact": "obsolete"}))
             self.assertNotIn("unlinked-report", cli("mode", "status").stdout)
-            self.assertEqual(cli("stop", text="Subagent: 42 tests passed.").returncode, 0)
+            relay = "The reviewer says the build is green. It ran 45 tests and all passed."
+            self.assertEqual(cli("stop", text=relay).returncode, 0)
             self.assertEqual(cli("stop", "--rule", MATH, text="No tests ran.").returncode, 0)
             skipped = [json.loads(line) for line in (state / "agent-check.jsonl").read_text().splitlines()]
             self.assertEqual([r["outcome"] for r in skipped], ["skipped-relay", "skipped-relay", "skipped-no-numbers"])
             self.assertTrue(all(r["attempts"] == r["input_tokens"] == r["output_tokens"] == 0 for r in skipped))
             self.assertEqual(_StubHandler.requests_seen, [])
+            mixed = "The reviewer reports 6 passes, so I deployed 3 services."
+            self.assertEqual(cli("stop", text=mixed).returncode, 0)
+            self.assertEqual(_StubHandler.requests_seen[-1]["state"]["text"], mixed)
+            self.assertEqual(set(_StubHandler.requests_seen[-1]["questions"]), set(STOP_RULES))
             original = "T3 Code doesn't have workflows. SCORE=0.91"
             before = datetime.now(timezone.utc)
             stop = cli("stop", "--rule", ASSERTION, text=original)
             self.assertEqual(stop.returncode, 2, stop.stderr)
             self.assertNotIn("disable", stop.stderr)
-            events = transcript([original, "I checked and corrected it."])
+            token = "github_pat_" + "synthetic_123456"
+            events = transcript([original + " " + token, "I checked and corrected it."])
             events[1]["timestamp"] = before.isoformat()
             events[2]["payload"]["content"][0]["text"] = f'<hook_prompt hook_run_id="stop:3:test">{stop.stderr}</hook_prompt>'
             for event in events[2:]:
@@ -154,7 +189,11 @@ class UtilityCLI(unittest.TestCase):
             self.assertEqual((rows[0]["window_days"], rows[0]["tool_check_rate"], rows[0]["upheld_rate"]), (7, 1, 1))
             self.assertEqual(rows[0]["input_tokens"], 120)
             self.assertNotIn(original, output.read_text() + result.stdout)
-            self.assertEqual(len(_StubHandler.requests_seen), 2)
+            self.assertEqual(len(_StubHandler.requests_seen), 3)
+            request = _StubHandler.requests_seen[-1]
+            self.assertIn("upheld", request["questions"])
+            self.assertNotIn(token, json.dumps(request))
+            self.assertIn(original + " [REDACTED]", request["state"]["text"])
             math = cli("stop", "--rule", MATH, text="SCORE=0.92 This saves 17%.")
             self.assertEqual(math.returncode, 2)
             self.assertIn("arithmetic", math.stderr)
