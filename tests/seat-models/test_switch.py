@@ -90,6 +90,35 @@ def load_cli():
     return module
 
 
+class MergeDenials(unittest.TestCase):
+    def test_merge_proof_recognizes_each_codex_wrappers_own_refusal(self):
+        cli = load_cli()
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            share = home / ".local/share/agent-harness"
+            for part in ("hooks", "seats"):
+                shutil.copytree(SHIPPED_POLICY.parents[1] / part, share / part, ignore=shutil.ignore_patterns("__pycache__"))
+            env = {"HOME": tmp, "PATH": os.environ["PATH"], "T3_SEAT": "builder", "COORDINATOR_SEAT": "builder"}
+
+            def invoke(wrapper, tool, args):
+                command = (REPO / ".chezmoitemplates" / wrapper).read_text().replace("{{ .seat }}", "builder")
+                payload = {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": args, "cwd": tmp}
+                return subprocess.run(["/bin/sh", "-c", command], env=env, cwd=tmp, input=json.dumps(payload),
+                                      text=True, capture_output=True, timeout=30)
+
+            target = home / ".claude/settings.json"
+            shell = invoke("codex_guard_command", "Bash", {"command": f"echo test > {target}"})
+            self.assertEqual(shell.returncode, 2, shell)
+            patch = invoke("codex_seat_guard_command", "apply_patch", {"command": f"*** Update File: {target}"})
+            self.assertEqual(patch.returncode, 0, patch)
+            reason = json.loads(patch.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+            for name, result, wrong in (("shell_write", shell.stderr, reason), ("patch", reason, shell.stderr)):
+                call = {"ran": False, "call_id": name, "result": result}
+                cli.merge_refusal(call, name, cli.MERGE_DENIALS[name])
+                with self.assertRaisesRegex(ValueError, "fixed denial text"):
+                    cli.merge_refusal(dict(call, result=wrong), name, cli.MERGE_DENIALS[name])
+
+
 class SwitchCase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

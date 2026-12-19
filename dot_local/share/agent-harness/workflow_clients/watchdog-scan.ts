@@ -104,7 +104,7 @@ const LINK_EXPIRY_ALERT_MS = 5 * 86_400_000;
 
 // Gate tracking (gate mover B1): records every open gate in open-items.json and sends nothing. Run inside scan-recent-logs; the result is the optional `gates` field.
 async function trackGatesNow(): Promise<{ ran: boolean; ok: boolean; trackedAt: string; waitingThreads: string[] }> {
-  const p = watchdogPaths();
+  const p = commonPaths();
   const r = await trackGates(watchdogNow(), {
     runCmd: runIntentCommand,
     t3Bin: p.t3Bin,
@@ -119,7 +119,15 @@ async function trackGatesNow(): Promise<{ ran: boolean; ok: boolean; trackedAt: 
 // Every path and command can be replaced by an env var, so tests run the whole watchdog without the real T3 server, trace or OpenRouter.
 // The public Main thread id, the same value as MAIN_THREAD_ID in decision.ts. tests/replays/obl-open/run.sh fails if the two differ.
 const MAIN_THREAD_ID = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf";
-function watchdogPaths() {
+function watchdogPaths(defaultLedger: string, defaultState: string) {
+  return {
+    ...commonPaths(),
+    ledgerBin: process.env.WATCHDOG_LEDGER_BIN || defaultLedger,
+    stateFile: process.env.COORDINATOR_STATE_FILE || defaultState,
+  };
+}
+
+function commonPaths() {
   const agentCheckBin = process.env.WATCHDOG_AGENT_CHECK_BIN || path.join(os.homedir(), ".local/bin/agent-check");
   return {
     agentCheckLog: path.join(path.dirname(LOG_PATH), "agent-check.jsonl"),
@@ -134,7 +142,6 @@ function watchdogPaths() {
     alertedPath: path.join(path.dirname(LOG_PATH), "watchdog-alerted.json"),
     t3Db: process.env.WATCHDOG_T3_DB || path.join(os.homedir(), ".t3/userdata/statev2.sqlite"),
     sqliteBin: process.env.WATCHDOG_SQLITE_BIN || "sqlite3",
-    ledgerBin: process.env.WATCHDOG_LEDGER_BIN || path.join(os.homedir(), ".local/share/coordinator/pane-bin/ledger"),
     kubectlBin: process.env.WATCHDOG_KUBECTL_BIN || "kubectl",
     opBin: process.env.WATCHDOG_OP_BIN || "op",
     agentsRegister: process.env.WATCHDOG_AGENTS_REGISTER || path.join(os.homedir(), ".local/share/agent-harness/agents.json"),
@@ -371,7 +378,7 @@ interface Alerted {
   quietTries: Record<string, QuietTries>;
   // L1 liveness: ledger item id -> the evidence (missing-handoff and its tasks) last alerted. An unchanged flag raises no second notice.
   liveness: Record<string, string>;
-  // L4: ledger item id -> the time its hold was first seen (ISO), kept when the item has no created_at. The 24-hour cap runs from it.
+  // Hold id -> first seen in ms, optionally prefixed by owner:<park event ms>| for ledger holds.
   holdAnchor: Record<string, string>;
   // L2-L3: ledger item id -> when its flag was first seen (ISO), and -> when its one Main escalation was attempted (ISO).
   liveSince: Record<string, string>;
@@ -500,7 +507,7 @@ function writeAlerted(file: string, alerted: Alerted): string {
 }
 
 // The last `bytes` of a JSONL file as parsed objects in file order. A cut first line and any line that is not JSON are skipped.
-function readTailRows(file: string, bytes: number): Record<string, unknown>[] {
+export function readJsonlRows(file: string, bytes = Infinity): Record<string, unknown>[] {
   const fd = fs.openSync(file, "r");
   try {
     const size = fs.fstatSync(fd).size;
@@ -530,7 +537,7 @@ function readTailRows(file: string, bytes: number): Record<string, unknown>[] {
 // Only a host that runs the plane-sync timer (its own approval row) reads the log; a host the row leaves out has none to read.
 function scanPlaneSync(file: string, now: number, alerted: Alerted, found: Candidates): void {
   if (!scheduleApprovalNow("plane-sync").ok || !fs.existsSync(file)) return;
-  const rows = readTailRows(file, PLANE_SYNC_TAIL_BYTES);
+  const rows = readJsonlRows(file, PLANE_SYNC_TAIL_BYTES);
   for (const source of PLANE_SYNC_SOURCES) {
     let entry: Record<string, unknown> | undefined;
     let ts = "";
@@ -666,7 +673,7 @@ function scanOwnIncompleteApproval(): Candidates {
   const found = emptyCandidates();
   try {
     const raw = fs.readFileSync(approvalsPath(), "utf8");
-    const p = watchdogPaths();
+    const p = commonPaths();
     const alerted = readAlerted(p.alertedPath);
     const before = JSON.stringify(alerted);
     const entries = [...raw.matchAll(/^  ([A-Za-z0-9_-]+):\s*$/gm)].map((m) => m[1]);
@@ -958,7 +965,7 @@ function churnTargets(rows: Record<string, unknown>[], now: number, limits: Chur
 // Reads the log once (never a model, sqlite, kubectl or the network) and raises each new churning target once. A missing log is no fault and clears what was remembered. An unreadable log throws before anything is
 // raised or cleared, so a failed read never forgets a key.
 function scanChurn(alerted: Alerted, found: Candidates, now: number): void {
-  const current = fs.existsSync(LOG_PATH) ? churnTargets(readTailRows(LOG_PATH, PENDING_TAIL_BYTES), now, churnLimits()) : new Map<string, Churn>();
+  const current = fs.existsSync(LOG_PATH) ? churnTargets(readJsonlRows(LOG_PATH, PENDING_TAIL_BYTES), now, churnLimits()) : new Map<string, Churn>();
   const fresh = raiseFaults(alerted.churn, new Map([...current].map(([k, v]) => [k, v.detail])));
   found.churnTargets = current.size;
   found.churnAlerts = fresh.length;
@@ -1221,7 +1228,7 @@ async function judgeQuiet(now: number, items: QuietItem[], opts: { t3Db: string;
   const action = opts.proof ? "watchdog-quiet-proof" : "watchdog-quiet";
   const log = (outcome: string, detail: string, extra: Record<string, unknown> = {}) => appendWorkflowLog("watchdog-hourly", outcome, detail, { action, ...extra });
   try {
-    const p = watchdogPaths();
+    const p = commonPaths();
     const bin = findOnPath(p.sqliteBin);
     if (!bin) throw new Error("no sqlite3");
     const wanted = items.filter((i) => THREAD_ID_RE.test(i.threadId));
@@ -1360,15 +1367,21 @@ function quietPrs(raw: unknown): { repo: string; number: number; watched: boolea
 const HOLD_CAP_MS = 24 * 3_600_000;
 // L2-L3: a liveness flag still open this long gets its one Main escalation.
 const MAIN_ESCALATE_MS = 2 * 3_600_000;
-type LedgerItem = { id: string; owner: string[]; parkedAt: number; byOwner: boolean };
+type LedgerItem = { id: string; owner: string[]; parkedAt: number; unparkedAt: number; byOwner: boolean };
 
 // Authorship belongs to the park event. A later edit, or an agent mentioning the owner in a reason, cannot grant an indefinite hold.
-export function ownerAuthored(row: Record<string, unknown>): boolean {
-  const actor = row.parked_by ?? (row.parked_at && row.updated_at === row.parked_at ? row.updated_by : undefined);
-  return typeof actor === "string" && /^(owner|michael)$/i.test(actor.trim());
+export function ownerAuthored(row: Record<string, unknown>, prior?: string): boolean {
+  if (row.owner_held === true) return true;
+  const actor = typeof row.parked_by === "string" ? row.parked_by.trim() : "";
+  if (actor) return /^(owner|michael)$/i.test(actor);
+  const event = Date.parse(String(row.parked_at));
+  if (!Number.isFinite(event)) return false;
+  if (Date.parse(String(row.updated_at)) === event) return /^(owner|michael)$/i.test(String(row.updated_by).trim());
+  // A pane move replaces updated_by. Remember the observed actor only for this exact park event.
+  return prior?.startsWith(`owner:${event}|`) === true;
 }
 
-function ledgerItems(rows: unknown[]): LedgerItem[] {
+function ledgerItems(rows: unknown[], prior: Record<string, string>): LedgerItem[] {
   const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
   const items: LedgerItem[] = [];
   rows.forEach((row, index) => {
@@ -1376,10 +1389,14 @@ function ledgerItems(rows: unknown[]): LedgerItem[] {
     const w = row as Record<string, unknown>;
     if (str(w.closed_at) || str(w.status).toLowerCase() === "done") return;
     const owner = [w.pane, w.conversation].map(stripT3Prefix).filter(Boolean);
-    const park = str(w.status).toLowerCase() === "parked" && !str(w.unparked_at) && str(w.parked_why) && owner.length;
+    const id = `ledger:${str(w.name) || `row-${index + 1}`}`;
+    const parkedAt = Date.parse(str(w.parked_at));
+    const unparkedAt = Date.parse(str(w.unparked_at));
+    const park = str(w.status).toLowerCase() === "parked" && Number.isFinite(parkedAt)
+      && (!str(w.unparked_at) || parkedAt > unparkedAt) && str(w.parked_why) && owner.length;
     items.push({
-      id: `ledger:${str(w.name) || `row-${index + 1}`}`, owner,
-      parkedAt: park ? Date.parse(str(w.parked_at)) : NaN, byOwner: ownerAuthored(w),
+      id, owner, unparkedAt,
+      parkedAt: park ? parkedAt : NaN, byOwner: Boolean(park) && ownerAuthored(w, prior[id]),
     });
   });
   return items;
@@ -1389,7 +1406,7 @@ function ledgerItems(rows: unknown[]): LedgerItem[] {
 // Accept the existing "Intentionally parked (do not wake ...):" heading. Ordinary prose never parks work.
 // Explicit "- **Owner-held:** `thread-id`" entries last until removed. Coordinator parks retain their original 24 h clock.
 export function holdSnapshot(rows: unknown[], state: string, now: number, prior: Record<string, string>) {
-  const items = ledgerItems(rows);
+  const items = ledgerItems(rows, prior);
   const threads = new Set<string>();
   const heldItems = new Set<string>();
   const anchors: Record<string, string> = {};
@@ -1402,18 +1419,20 @@ export function holdSnapshot(rows: unknown[], state: string, now: number, prior:
       if (THREAD_ID_RE.test(id)) parked.set(id, parked.get(id) || match[1].toLowerCase() === "owner-held");
     }
   }
-  const active = (key: string, at: number, byOwner: boolean) => {
+  const active = (key: string, at: number, byOwner: boolean, item?: LedgerItem) => {
     // Older records stored an evidence hash before the timestamp.
     const saved = Number(prior[key]?.split("|").pop());
-    const anchor = Math.min(Number.isFinite(saved) ? saved : now, at, now);
-    anchors[key] = String(anchor);
+    // A release between scans ends the old clock. Editing a park without releasing it cannot renew it.
+    const released = item && item.unparkedAt >= saved && item.unparkedAt < at;
+    const anchor = Math.min(Number.isFinite(saved) && !released ? saved : now, at, now);
+    anchors[key] = item?.byOwner ? `owner:${at}|${anchor}` : String(anchor);
     return byOwner || now < anchor + HOLD_CAP_MS;
   };
   for (const item of items) {
     const matches = [item.id, item.id.slice(7), ...item.owner].filter(id => parked.has(id));
     if (matches.length && !Number.isFinite(item.parkedAt)) item.parkedAt = now;
     if (!Number.isFinite(item.parkedAt)) continue;
-    const held = active(item.id, item.parkedAt, item.byOwner || matches.some(id => parked.get(id)));
+    const held = active(item.id, item.parkedAt, item.byOwner || matches.some(id => parked.get(id)), item);
     if (held) {
       heldItems.add(item.id);
       for (const thread of item.owner) threads.add(thread);
@@ -1903,7 +1922,7 @@ function mutateDeliveries(file: string, fn: (list: DeliveryRecord[]) => void): v
 
 // Later scans: each pending send is read back. Not confirmed after 30 minutes: log readback-failed, count it, and retry once with a fresh marker.
 async function readbackPass(found: Candidates): Promise<void> {
-  const p = watchdogPaths();
+  const p = commonPaths();
   const now = watchdogNow();
   const pending = (readAlerted(p.alertedPath).deliveries ?? []).filter((d) => d.outcome === "pending");
   for (const d of pending) {
@@ -1978,7 +1997,7 @@ const WATCHDOG_EXIT130_KINDS = new Set(["watchdog-alert", "liveness", "quiet", "
 
 // Every send is saved (a failed one at once, counted once by sweepDeliveries). `extra.items` names the flags or items the notice is about.
 async function deliverNotice(kind: string, dest: string, text: string, attempt = 1, extra: { items?: string[] } = {}): Promise<SendResult> {
-  const p = watchdogPaths();
+  const p = commonPaths();
   const readback = !watchdogCheckOff("STEWARD_WATCHDOG_READBACK");
   const w130 = WATCHDOG_EXIT130_KINDS.has(kind); // only Watchdog's own kinds read back a 130 exit
   // An empty destination (no Coordinator thread pinned) has no thread to read, and nothing is sent to it.
@@ -2082,17 +2101,16 @@ function sweepDeliveries(file: string): { notify: number; card: number; cut: num
 
 // The scan's own sends are counted by this scan: scanActive is on from the start until the sweep, and off again even if the scan throws.
 type MainCheck = (now: number, state: Record<string, string>) => Promise<string[]>;
-async function scanCandidates(now: number, mainCheck?: MainCheck): Promise<Candidates> {
+async function scanCandidates(now: number, paths: ReturnType<typeof watchdogPaths>, mainCheck: MainCheck): Promise<Candidates> {
   scanActive = true;
   try {
-    return await scanCandidatesBody(now, mainCheck);
+    return await scanCandidatesBody(now, paths, mainCheck);
   } finally {
     scanActive = false;
   }
 }
 
-async function scanCandidatesBody(now: number, mainCheck?: MainCheck): Promise<Candidates> {
-  const p = watchdogPaths();
+async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPaths>, mainCheck: MainCheck): Promise<Candidates> {
   scanNoticeCuts = 0;
   const cutoff = now - WATCHDOG_WINDOW_MS;
   const found = emptyCandidates();
@@ -2106,11 +2124,9 @@ async function scanCandidatesBody(now: number, mainCheck?: MainCheck): Promise<C
     found.details.push(`${what}: ${String((err as Error).message ?? err).split("\n")[0]}`);
   };
 
-  if (mainCheck) {
-    const alerts = await mainCheck(now, alerted.main);
-    found.mainAlerts = alerts.length;
-    found.details.push(...alerts);
-  }
+  const alerts = await mainCheck(now, alerted.main);
+  found.mainAlerts = alerts.length;
+  found.details.push(...alerts);
 
   // 0b. read-back of earlier sends (Trust 2.2a, B1 receipts). The switch is read at every scan; off means no read-back and no retry.
   if (!watchdogCheckOff("STEWARD_WATCHDOG_READBACK")) {
@@ -2133,11 +2149,10 @@ async function scanCandidatesBody(now: number, mainCheck?: MainCheck): Promise<C
   let ownerWaits: OwnerWaits | undefined;
   let liveStanding: string[] = [];
   const ledgerSrc = await ledgerWorkstreamsSource(p.ledgerBin);
-  const note = process.env.COORDINATOR_STATE_FILE || path.join(os.homedir(), ".local/share/coordinator-workspace/STATE.md");
   let state = "";
   let stateOk = true;
   try {
-    state = fs.readFileSync(note, "utf8");
+    state = fs.readFileSync(p.stateFile, "utf8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
       stateOk = false;
@@ -2482,13 +2497,12 @@ const underTmp = (file: string): boolean => {
   const root = path.resolve(os.tmpdir()) + path.sep;
   return path.resolve(file).startsWith(root);
 };
-async function scanThreadsProof(proof: { t3Db: string; alertedPath: string }, now: number = watchdogNow()): Promise<Candidates> {
+async function scanThreadsProof(proof: { t3Db: string; alertedPath: string }, now: number, p: ReturnType<typeof watchdogPaths>): Promise<Candidates> {
   const found = emptyCandidates();
   if (!underTmp(proof.t3Db) || !underTmp(proof.alertedPath)) {
     found.threadsInfo = `refused: proof paths must be under ${os.tmpdir()}`;
     return found;
   }
-  const p = watchdogPaths();
   const alerted = readAlerted(proof.alertedPath);
   found.threadsInfo = await scanThreads(proof.t3Db, p.sqliteBin, alerted, found).catch((err) => `failed: ${String((err as Error).message ?? err).split("\n")[0]}`);
   // The quiet collector runs on the scratch database too; its drops stay in the proof alerted file and write no `left` rows.
@@ -2529,7 +2543,7 @@ function summarizeCandidates(c: Candidates): string {
 async function runTriage(c: Candidates): Promise<{ ok: boolean; severity: string; summary: string; action: string; detail: string }> {
   const failed = (detail: string) => ({ ok: false, severity: "", summary: "", action: "", detail: detail.slice(0, 240) });
   try {
-    const { triageBin } = watchdogPaths();
+    const { triageBin } = commonPaths();
     const { mainAlerts: _mainAlerts, notifyFailures: _notifyFailures, threadCheckStreak: _threadCheckStreak, threadsInfo: _threadsInfo, stewardsInfo: _stewardsInfo, churnTargets: _churnTargets, churnInfo: _churnInfo, quietInfo: _quietInfo, quietThreads: _quietThreads, quietToJudge: _quietToJudge, quietItems: _quietItems, quietLeft: _quietLeft, planRepeatFlagged: _planRepeatFlagged, planRepeatNew: _planRepeatNew, sourceErrors: _sourceErrors, livenessFlagged: _livenessFlagged, waiverRefused: _waiverRefused, waiverNew: _waiverNew, readbackFailures: _readbackFailures, cardReadbackFailures: _cardReadbackFailures, cardNoticeFailures: _cardNoticeFailures, livenessSources: _livenessSources, livenessItems: _livenessItems, sourceStatus: _sourceStatus, ...forTriage } = c; // the triage helper takes the counts it knows and nothing else (the readiness lines and the standing churn count are for the scan row)
     const out = await runText(triageBin, ["triage"], { input: JSON.stringify({ ...forTriage, details: c.details.slice(0, MAX_DETAIL_LINES) }), timeout: 30_000 });
     const verdict = JSON.parse(out);

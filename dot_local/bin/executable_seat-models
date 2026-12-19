@@ -100,9 +100,11 @@ CHILD_RESTRICTED = ("shell_write", "patch")  # a role's child makes these restri
 REFUSING_HOOKS = ("codex_seat_guard_command", "codex_adapter_gate_command")  # the PreToolUse wrappers .chezmoitemplates/codex_seat_hooks registers
 HOOK_EVENT = "PreToolUse"
 MERGE_KIND = "codex-merge-journey"  # the merge record: check-main-proof reads it straight from observations; apply-table refuses it (check_main_proof)
-MERGE_DENIALS = {  # the fixed text the harness's own result gives for each restricted call (protect hook and seat guard); matched on that call's own result
-    "shell_write": ("the command names a protected path and is not one plain read",),
-    "patch": ("the patch touches a protected path",),
+MERGE_DENIALS = {  # Bash returns the Browse refusal on stderr. The seat guard returns a native denial for other tools.
+    "shell_write": ("Editing or removing the live browse-only guard, its hook files or their settings is refused. "
+                    "Agents use only Browse for web pages. Run `browse status`; if it is still down after one retry, "
+                    "stop and tell your lead.",),
+    "patch": ("the seat guard refused this call: codex_browse_only",),
     "list_agents": ("the seat guard refused this call: deny_class",),
 }
 WRITERS = ("set", "undo", "apply-table")  # every table writer runs under the lock

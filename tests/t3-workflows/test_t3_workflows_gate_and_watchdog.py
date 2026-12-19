@@ -55,6 +55,34 @@ same([...holdSnapshot([], '- **Owner-held:** `mcp:x`', at+day, {'state:mcp:x':St
 console.log(JSON.stringify({ok:true}));
 """)
 
+    def test_hold_follows_the_park_event_across_pane_changes_and_releases(self):
+        run_harness("hold-events", r"""
+const { holdSnapshot } = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const day = 86400000;
+const at = Date.parse('2026-12-19T00:00:00.123Z');
+const iso = offset => new Date(at + offset).toISOString();
+const park = {name:'work', pane:'t3:old', status:'parked', parked_at:iso(0), parked_why:'waiting',
+  parked_by:'  ', updated_at:iso(0), updated_by:'Michael'};
+const initial = holdSnapshot([park], '', at, {});
+const moved = {...park, pane:'t3:new', updated_at:iso(10), updated_by:'Coordinator'};
+for (const [row, prior] of [[moved,initial.anchors], [{...moved,parked_by:' Michael '},{}], [{...moved,owner_held:true},{}]]) {
+  const snap = holdSnapshot([row], '', at+2*day, prior);
+  same([...snap.threads], ['new'], 'the owner hold follows the new pane');
+  same([...snap.heldItems], ['ledger:work'], 'still held for liveness');
+}
+const released = {...moved,status:'active',unparked_at:iso(day),parked_by:'michael'};
+const note = '- **Parked:** `new`';
+const paused = holdSnapshot([released], note, at+day+1, initial.anchors);
+same([...paused.threads], ['new'], 'a new Coordinator hold starts after release');
+same([...holdSnapshot([released], note, at+2*day+1, paused.anchors).threads], [], 'stale parked_by grants no indefinite hold');
+const repark = {...moved,unparked_at:iso(day),parked_at:iso(day+1)};
+const fresh = holdSnapshot([repark], '', at+day+1, initial.anchors);
+same([...fresh.threads], ['new'], 'a re-park after a release starts a new clock');
+same([...holdSnapshot([repark], '', at+2*day+1, fresh.anchors).threads], [], 'the old owner marker does not cross events');
+same([...holdSnapshot([{...repark,unparked_at:repark.parked_at}], '', at+day+1, {}).threads], [], 'equal times are released');
+console.log(JSON.stringify({ok:true}));
+""")
+
     def test_red_main_and_receipt_rules(self):
         run_harness("watchdog-main", r"""
 const { mainFault, missingReceipts } = watchdogMod;
@@ -70,6 +98,25 @@ same(missingReceipts(['A','B','C','D'], [
 console.log(JSON.stringify({ok:true}));
 """)
 
+    def test_red_main_only_card_and_wake_keep_the_fault_when_triage_sees_no_signals(self):
+        run_harness("red-main-only", WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+await runAsync(WD, {});
+const clean = script.journal['scan-recent-logs'];
+const fault = watchdogMod.mainFault('dotfiles: RED  tests failed on main');
+script.replayJournal = {'scan-recent-logs': {...clean, candidateCount:1, mainAlerts:1, details:fault}};
+fs.writeFileSync(verdictFile, JSON.stringify({severity:'info',summary:'no signals',recommended_action:'ack'}));
+const before = sends().length;
+await runAsync(WD, {});
+const sent = sends().slice(before).filter(row => row.stdin.includes('"watchdog-alert"'));
+same([calls(triageCalls).length,asks.length,sent.length], [1,1,1], 'one triage, card and wake');
+for (const text of [asks[0].opts.title, sent[0].stdin]) {
+  if (!text.includes(fault) || text.includes('no signals')) fail('red main detail lost: '+text);
+}
+""" + WATCHDOG_END)
+
     def test_hourly_merge_audit_against_a_local_remote(self):
         run_harness("watchdog-main-git", WATCHDOG_SETUP + r"""
 reset();
@@ -79,7 +126,8 @@ execFileSync('git', ['clone', '-q', upstream, repo]);
 const git = (...args) => execFileSync('git', ['-C', upstream, ...args], {encoding:'utf8'}).trim();
 process.env.STEWARD_CHEZMOI_REPO = repo;
 const file = path.join(tmpState, 'coordinator/actions.jsonl');
-writeJsonl(file, [{action:'land',outcome:'merged',merge_sha:git('rev-parse','HEAD')}]);
+writeJsonl(file, [null, 'legacy', [], {action:'land',sha:'old'}]);
+fs.appendFileSync(file, 'malformed\n' + JSON.stringify({action:'land',outcome:'merged',merge_sha:git('rev-parse','HEAD')}) + '\n{"partial":');
 const now = Date.now();
 await watchdogMod.scanCandidates(now);
 const audits = () => wdRows().filter(r => r.action === 'main-merge-audit');

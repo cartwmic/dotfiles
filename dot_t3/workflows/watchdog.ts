@@ -5,9 +5,9 @@ import { runCommand as runIntentCommand } from "../../.local/share/agent-harness
 import { appendWorkflowRow, makeAskOwner, readThreadId } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { gateSendsOn, processOpenItems } from "../../.local/share/agent-harness/workflow_clients/stalled-items.ts";
 import { scheduleApprovalNow, approvalSkipDetail, stewardHostname, readWatchdogEnv as watchdogEnvFile, isEnvSwitchOff as watchdogCheckOff } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
-import { LOG_PATH, appendWorkflowLog, checkPath, runCommandResult, readLines } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
+import { LOG_PATH, appendWorkflowLog, checkPath, runCommandResult } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
 import type { Candidates } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
-import { candidateCountOf, scanCandidates as scanSystem, scanThreadsProof, judgeQuiet, quietSteps, quietStepOf, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, trackGatesNow, scanOwnIncompleteApproval, summarizeCandidates, runTriage, runText, noticeCuts } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
+import { candidateCountOf, readJsonlRows, scanCandidates as scanSystem, scanThreadsProof as scanProof, judgeQuiet, quietSteps, quietStepOf, watchdogNow, watchdogPaths as resolvePaths, deliverNotice, pendingAsks, trackGatesNow, scanOwnIncompleteApproval, summarizeCandidates, runTriage, runText, noticeCuts } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
 
 const { workflow, step, every } = T3;
 const SCAN_DETAIL_MAX = 4000;
@@ -38,7 +38,7 @@ async function scanMainMerges(now: number, state: Record<string, string>): Promi
     const range = state.tip ? [`${state.tip}..${tip}`] : [`--since=@${Math.floor((now - HOUR) / 1000)}`, tip];
     const commits = (await git("rev-list", "--first-parent", ...range)).trim().split("\n").filter(Boolean);
     const file = path.join(path.dirname(LOG_PATH), "../coordinator/actions.jsonl");
-    const rows = commits.length ? readLines(file).map(line => JSON.parse(line)).filter(r => r && typeof r === "object") : [];
+    const rows = commits.length ? readJsonlRows(file) : [];
     const missing = missingReceipts(commits, rows);
     appendWorkflowLog("watchdog-hourly", missing.length ? "unmatched" : "ok", missing.join(" "), {
       action: "main-merge-audit", tip, checked: commits.length, missing, duration_ms: Date.now() - start,
@@ -76,8 +76,19 @@ async function scanMain(now: number, state: Record<string, string>): Promise<str
   return fresh.concat(await scanMainMerges(now, state));
 }
 
+function watchdogPaths() {
+  return resolvePaths(
+    path.join(os.homedir(), ".local/share/coordinator/pane-bin/ledger"),
+    path.join(os.homedir(), ".local/share/coordinator-workspace/STATE.md"),
+  );
+}
+
+function scanThreadsProof(proof: { t3Db: string; alertedPath: string }, now = watchdogNow()) {
+  return scanProof(proof, now, watchdogPaths());
+}
+
 function scanCandidates(now: number) {
-  return scanSystem(now, scanMain);
+  return scanSystem(now, watchdogPaths(), scanMain);
 }
 
 // Crash-aware watchdog (every 10 minutes). Zero model calls when the deterministic scan finds nothing; the scan is always logged before anything can pause the run.
@@ -332,7 +343,8 @@ workflow(
     };
     // Recheck the actual signals at the notification boundary. A stale journal total or
     // a standing (already delivered) flag must never trigger triage, an info card or its wake.
-    const actionable = check.candidateCount > 0 && candidateCountOf(found) > 0;
+    const signals = candidateCountOf(found);
+    const actionable = check.candidateCount > 0 && signals > 0;
 
     // Only a card's own read-back failed (it is not a candidate, so it opens no card about itself). That is still no healthy tick: the row says so, and nothing is triaged or carded.
     // The outcome does not end in "-failed", so the watchdog does not count its own row as a workflow failure.
@@ -416,9 +428,12 @@ workflow(
       return { outcome: "info-logged", errorsLastHour: check.errorsLastHour, candidateCount: check.candidateCount, triage: "ok" };
     }
 
-    const title = triage.ok
-      ? `Watchdog [${triage.severity}, suggests ${triage.action}]: ${triage.summary}`
-      : `Watchdog (triage unavailable): ${deterministic}`;
+    // Triage has no main counter and can report "no signals" for a red main. Preserve the actual fault on both delivery paths.
+    const title = !triage.ok
+      ? `Watchdog (triage unavailable): ${deterministic}`
+      : signals === found.mainAlerts
+        ? `Watchdog: ${deterministic}`
+        : `Watchdog [${triage.severity}, suggests ${triage.action}]: ${triage.summary}`;
     const thread = yield* watchdogHelpers.resolveThread();
     const watchdogOwner = { run: "watchdog-hourly", threadId: thread.threadId, threadSource: thread.source };
     // The Coordinator notice for this card goes through deliverNotice, the one notice path (Trust 2.2a, row A3). The card itself opens with notify: false, so there is one send and no second notice.
