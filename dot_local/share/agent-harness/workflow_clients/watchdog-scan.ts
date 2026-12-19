@@ -1277,29 +1277,37 @@ function ledgerItems(rows: unknown[], prior: Record<string, string>, holds: Reco
   return items;
 }
 
-// State-only holds last while their backticked reference is listed. An explicit record supplies
-// authorship independently of the heading. Legacy owner headings are still accepted.
+// A state-only park starts when its reference appears in a parked list or section.
+// Moving the reference elsewhere ends the episode, even if its owner record remains on disk.
 export function holdSnapshot(rows: unknown[], state: string, now: number, prior: Record<string, string>, ownerHolds: Record<string, unknown>[] = []) {
   const items = ledgerItems(rows, prior, ownerHolds);
   const threads = new Set<string>();
   const heldItems = new Set<string>();
   const anchors: Record<string, string> = {};
   const parked = new Map<string, boolean>();
-  const stateOwners = new Set<string>();
+  const stateOwnerAt = new Map<string, number>();
   for (const hold of ownerHolds) {
     if (hold.owner_hold !== true || hold.id != null) continue;
+    const at = Date.parse(String(hold.parked_at));
+    if (!Number.isFinite(at) || at > now) continue;
     for (const ref of [hold.name, hold.thread]) {
       const id = stripT3Prefix(ref);
-      if (id) stateOwners.add(id);
+      const key = `state:${id}`;
+      if (id) stateOwnerAt.set(key, Math.max(at, stateOwnerAt.get(key) ?? -Infinity));
     }
   }
+  const parkLabel = /^(?:(owner|intentionally)[\s\p{P}]+)?(?:parked|held|on[\s\p{P}]+hold|hold)\b/iu;
+  let section: RegExpExecArray | null = null;
   for (const line of state.split(/\r?\n/)) {
-    if (!/^\s*[-*]\s+/.test(line)) continue;
-    const heading = /^\s*[-*]\s+\*\*(Intentionally parked|Parked|Owner[-\s]+held)(?: \([^)]*\))?:\*\*/i.exec(line);
+    const entry = /^\s*(#{1,6}|[-*+])\s+(.+)$/.exec(line);
+    if (!entry) continue;
+    const label = parkLabel.exec(entry[2].replace(/^[*_]+/, ""));
+    if (entry[1].startsWith("#")) section = label;
+    const heading = label ?? section;
+    if (!heading) continue;
     for (const [, ref] of line.matchAll(/`([^`]+)`/g)) {
       const id = stripT3Prefix(ref);
-      if (!THREAD_ID_RE.test(id) || (!heading && !stateOwners.has(id))) continue;
-      parked.set(id, parked.get(id) || stateOwners.has(id) || /^owner/i.test(heading?.[1] ?? ""));
+      if (THREAD_ID_RE.test(id)) parked.set(id, parked.get(id) || heading[1]?.toLowerCase() === "owner");
     }
   }
   const active = (key: string, at: number, byOwner: boolean, item?: LedgerItem) => {
@@ -1309,7 +1317,8 @@ export function holdSnapshot(rows: unknown[], state: string, now: number, prior:
     const released = item && item.unparkedAt >= saved && item.unparkedAt < at;
     const anchor = Math.min(Number.isFinite(saved) && !released ? saved : now, at, now);
     anchors[key] = item?.byOwner ? `owner:${at}|${anchor}` : String(anchor);
-    return byOwner || now < anchor + HOLD_CAP_MS;
+    // A previous episode's owner record cannot extend a later agent park.
+    return byOwner || (stateOwnerAt.get(key) ?? -Infinity) >= anchor || now < anchor + HOLD_CAP_MS;
   };
   for (const item of items) {
     const matches = [item.id, item.id.slice(7), ...item.owner].filter(id => parked.has(id));

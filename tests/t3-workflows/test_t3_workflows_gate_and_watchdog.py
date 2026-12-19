@@ -154,12 +154,43 @@ for (const heading of ['Owner held', 'Owner-held', 'Owner   held', 'Owner - held
 }
 const record = {name:'mcp:lead', owner_hold:true, parked_at:new Date(at).toISOString()};
 same(held('- **Parked:** `mcp:lead`', [record]), ['mcp:lead'], 'named hold survives the agent cap');
-same(held('- **Waiting:** `mcp:lead`', [{...record, name:'other', thread:'t3:mcp:lead'}]), ['mcp:lead'], 'explicit thread needs no heading');
+same(held('## Held — pending review\n- `mcp:lead`', [{...record, name:'other', thread:'t3:mcp:lead'}]), ['mcp:lead'], 'explicit thread in a held section');
 same(held('- **Parked:** `mcp:lead`'), [], 'unmarked state park expires');
 same(held('', [record]), [], 'removing the state entry releases it');
 const park = {name:'  work  ', id:17, pane:'t3:x', parked_at:record.parked_at, status:'parked', parked_why:'waiting'};
 same([...holdSnapshot([park], '', now, {}, [{...record,name:'work'}]).threads], ['x'], 'trim legacy names');
 same([...holdSnapshot([park], '', now, {}, [{...record,id:'17',parked_at:new Date(at-1).toISOString()}]).threads], [], 'id still needs the exact event');
+console.log(JSON.stringify({ok:true}));
+""")
+
+    def test_state_owner_hold_ends_even_if_the_thread_is_still_mentioned(self):
+        run_harness("state-owner-release", r"""
+const {holdSnapshot} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const at = Date.parse('2026-01-01T00:00:00Z');
+const record = {name:'mcp:lead', owner_hold:true, parked_at:new Date(at).toISOString()};
+const prior = {'state:mcp:lead':String(at)};
+for (const note of ['- **In flight:** `mcp:lead`', '- **Waiting:** `mcp:lead`', '- `mcp:lead` resumed', '## Parked\n## In flight\n- `mcp:lead`']) {
+  const released = holdSnapshot([], note, at+90*86400000, prior, [record]);
+  same([[...released.threads], released.anchors], [[], {}], 'a mention is not a park: '+note);
+}
+console.log(JSON.stringify({ok:true}));
+""")
+
+    def test_agent_repark_does_not_inherit_an_old_state_owner_hold(self):
+        run_harness("state-owner-repark", r"""
+const {holdSnapshot} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const at = Date.parse('2026-01-01T00:00:00Z'), hour = 3600000;
+const note = '- **Parked:** `mcp:lead`';
+const record = {thread:'t3:mcp:lead', owner_hold:true, parked_at:new Date(at).toISOString()};
+const scan = (text, hours, prior, marks=[record]) => holdSnapshot([], text, at+hours*hour, prior, marks);
+const first = scan(note, 0, {});
+same([...scan(note, 48, first.anchors).threads], ['mcp:lead'], 'owner park has no cap');
+const released = scan('', 49, first.anchors);
+const next = scan(note, 50, released.anchors);
+same([...next.threads], ['mcp:lead'], 'agent gets a fresh clock');
+same([...scan(note, 75, next.anchors).threads], [], 'old owner mark cannot extend a later park');
+const newMark = {...record, parked_at:new Date(at+51*hour).toISOString()};
+same([...scan(note, 75, next.anchors, [newMark,record]).threads], ['mcp:lead'], 'the new park can receive its own owner mark');
 console.log(JSON.stringify({ok:true}));
 """)
 
