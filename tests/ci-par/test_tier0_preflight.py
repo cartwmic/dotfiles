@@ -65,6 +65,33 @@ class Preflight(unittest.TestCase):
         self.check("--base", base, bypass=True)
         self.check("--base", base, caught=["git-diff"])
 
+    def test_default_remote_branch_and_unresolved_conflict(self):
+        # The default branch cleaned up whitespace after this feature forked.
+        readme = self.repo / "README"
+        readme.write_text("old " + "\n")
+        self.commit()
+        fork = self.git("rev-parse", "HEAD")
+        self.git("switch", "-qc", "trunk")
+        readme.write_text("cleaned upstream\n")
+        self.commit()
+        self.git("update-ref", "refs/remotes/origin/trunk", "HEAD")
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk")
+        self.git("switch", "-q", "main")
+        (self.repo / "feature").write_text("new\n")
+        self.commit()
+        (self.repo / "feature").write_text("updated\n")
+        self.commit()
+        self.check()
+        self.assertEqual(json.loads(self.log.read_text().splitlines()[-1])["base"], fork)
+
+        readme.write_text("changed locally\n")
+        self.commit()
+        with self.assertRaises(subprocess.CalledProcessError) as failed:
+            self.git("merge", "--no-edit", "trunk")
+        self.assertEqual(failed.exception.returncode, 1)
+        self.assertIn("README", self.git("ls-files", "--unmerged"))
+        self.assertIn("Resolve the unmerged paths", self.check(caught=["git-diff"]))
+
     def test_git_checks_index_and_worktree_without_staging_anything(self):
         new = self.repo / "new file"
         new.write_text("bad " + "\n")
