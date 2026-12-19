@@ -33,9 +33,8 @@ retry hit rate.
 outcome (hit|hit-after-wait|pass|fail|interrupted|refused|ok|error), exit, suite, tree, rel_cwd, repo, seconds, thread (T3CODE_THREAD_ID), job (RUN_AND_WAKE_JOB),
 run (SUITE_RECEIPT_RUN or --run)` and the flags `lock_wait_expired`, `tree_changed`, `nocache`, `disabled`, with a `reason` where there is one.
 
-Every run row also carries four fields: `lane` (`suite` for ordinary runs, `obl-proof` for obligation proofs), `wall_s` (the run's seconds), `starts`
-(1 when kgate was asked to run, 0 for a hit or a refusal) and `cpu_util` (the share of the pod's CPUs used during the run, to 3 places). `cpu_util` is
-measured only on the `obl-proof` lane. `null` means not measured, and it does not mean zero. A row that cannot be written fails its run (exit 3).
+Each run records the `suite` lane, elapsed seconds (`wall_s`) and whether kgate started (`starts` is 1 if it did, otherwise 0).
+CPU use is unmeasured, so `cpu_util` is null. Failure to write a row fails the run with exit 3.
 
 `suite-receipt report` counts the trees seen from two or more different `thread` values within one `run` (a retry), and the share where a later thread got a
 `hit`, `hit-after-wait`, or a `status` that found passes.

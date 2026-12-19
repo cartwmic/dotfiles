@@ -1,8 +1,6 @@
-# test-select: row shapes and switch-off
+# Historical test selection records
 
-> **Status: nothing reads this yet.** This page is the contract for PR 2, which wires a `test-select` step into `change.ts`. Until PR 2 merges, no change run writes these rows, `CHANGE_TEST_SELECT` does nothing, and the only parts that exist are the tools it will call (`scripts/test-changed --plain` and `--commands`, `scripts/ci-suite`, `scripts/suite-list-check`, the seconds table).
-
-Once PR 2 lands, dotfiles change runs (`dot_t3/workflows/change.ts`) will run only the suites `scripts/test-changed --plain` selects, or the full check (`scripts/ci-linux.sh`, on kgate) when it refuses. This page is the contract for the log rows the run writes and reads. Owner intent: selective tests, approved 2026-12-12 (design card `selective-tests-design-20261211`, page v6).
+The change workflow has retired. These fields describe its old logs. For local suite selection use `scripts/test-changed --plain` or `--commands`.
 
 ## Rows
 
@@ -10,7 +8,7 @@ All rows go to `~/.local/state/agent-ops/workflows.jsonl`.
 
 ### `test-select` (one row per change run that reaches selection)
 
-Written by `change.ts` once, after the builder's test turn. It holds the decision and the timing together.
+The workflow recorded the decision and timing after the builder’s test turn.
 
 | field | meaning |
 |---|---|
@@ -52,20 +50,3 @@ A triage agent appends this row when a full run fails on something the selective
 ```
 
 `proven` is the verdict; `outcome` mirrors it (`proven` when true, `dismissed` when false).
-
-## Switch-off numbers
-
-Read them with `scripts/test-select-report`, when it exists. Otherwise read the rows above by hand.
-
-- **Coupling misses:** 2 or more `select-miss` rows with `proven: true` in any 20 consecutive `selective` changes: switch off.
-- **Saving:** median saving over the last 20 `test-select` rows under 60 s: switch off. Refusals count as negative.
-
-## Ways back
-
-- `CHANGE_TEST_SELECT=off` (from PR 2 on): the step runs the full check every time and logs `outcome: off`.
-- Revert PR 2, the one that wires the step in. PR 1 is inert tools and needs no way back.
-
-## Not in this doc
-
-- The full-suite-per-PR rule (playbook fab9b713) is unchanged.
-- `loop-engine`, agent-kit, coordinator and homelab-v2 are not in scope; selection is dotfiles-only.
