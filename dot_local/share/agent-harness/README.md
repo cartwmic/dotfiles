@@ -330,15 +330,13 @@ Run `comment-sync check --pr OWNER/REPO#N`, read and answer the comments,
 then run `comment-sync ack --pr OWNER/REPO#N` and retry. Other tools no longer
 inject comments or check them at write time. Artifact review stays on.
 
-## Seat policy as data (AGENT-34)
+## Seat settings and models
 
-`seats/seats.json` (version 2) says once what each seat is, in harness-neutral fields: tool classes, MCP scope, skills, compaction window, advisor and effort. Per-harness mapping hangs off those fields, so a model or a keep-list changes in one place. Contract: `seats/CONTRACT.md`. Loader, validator and conformance matrix (every policy item x claude, antigravity, pi, codex, cursor; each cell `supported`, `limit` or `todo`): `seats/seat_policy.py`, deployed to `~/.local/share/agent-harness/seats/` on personal.
+[`seats/CONTRACT.md`](seats/CONTRACT.md) describes how the harnesses use `seats/seats.json`. Claude Code reads tool denials, skill selections and advisor settings through `.chezmoitemplates/fleet_seat`. Pi reads model defaults and thinking levels through `.chezmoitemplates/pi_settings_desired`.
 
-- **Claude Code:** `.chezmoitemplates/fleet_seat` reads it and keeps only the skeleton (hooks, env, the homelab allow list, the bundled-skill rules).
-- **Pi:** `.chezmoitemplates/pi_settings_desired` renders the default model, the personal subagent model and the thinking levels from it (an ordered list per profile). `enabledModels`, `packages` and the work profile's `work-glm/<workGlmModelId>` stay literal.
-- **Workflows:** On personal hosts, `~/.config/agent-harness/seat-models.json` is the one file that says which model each seat runs. The work profile has no such file. chezmoi creates it once, when it is missing (`dot_config/private_agent-harness/create_seat-models.json`), and never overwrites it. `load-seat-models.ts` reads it; `seat-models` (`dot_local/bin/executable_seat-models`) shows, reads, changes and checks it. Antigravity runs the `main` seat and the `reviewers.neon` reviewer, each under its own instance.
-- **Proof:** `python3 -m unittest discover -s tests/seat-policy -v`. The `axon-work-computer` render of every seat file and of `pi_settings_desired` is byte for byte what it was before the data moved.
-- **Logs:** `seats/seat_policy.py` appends one JSON line per run to `$SEAT_POLICY_LOG` (default `$XDG_STATE_HOME/agent-harness/seat-policy.jsonl`); the conformance suite appends one per run to `$SEAT_POLICY_CONFORMANCE_LOG` (default `$XDG_STATE_HOME/agent-harness/seat-policy-conformance.jsonl`) and prints it on stderr as `seat-policy-conformance: <json>`. The counts it logs are cells by state, the suite time and the skipped count.
+On personal hosts, chezmoi creates `~/.config/agent-harness/seat-models.json` once. Use `seat-models show` to list the configured seats and reviewers, and `seat-models validate` to check the table. Workflows read it through `seats/load-seat-models.ts`. The work profile has no seat model table.
+
+`seat-models` logs each action to `$XDG_STATE_HOME/agent-harness/seat-models.jsonl`, defaulting to `~/.local/state/agent-harness/seat-models.jsonl`. Run `python3 -m unittest discover -s tests/seat-models -v` to check both readers.
 
 ## Workflow notices (personal profile)
 

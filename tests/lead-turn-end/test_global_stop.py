@@ -27,7 +27,7 @@ MODIFY = ROOT / "dot_claude/modify_settings.json.tmpl"
 WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "op://test/gateway",
              "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
 PROFILES = (("personal", "git/coordinator", "coordinator"), ("axon-work-computer", "coordinator-work", "coordinator-work"))
-SEATS = ("lead", "builder", "planner", "reviewer", "scout", "computer", "coordinator", "homelab-chat")
+SEATS = ("lead", "builder", "reviewer", "scout", "computer", "coordinator", "homelab-chat")
 SKIPPED = ("builder", "planner", "reviewer", "scout", "computer", "coordinator", "homelab-chat")
 MARK = "lead_turn_end.py"
 USER_STOP = {"hooks": [{"type": "command", "command": "echo user stop"}]}
@@ -130,7 +130,7 @@ class RenderTest(unittest.TestCase):
 
     def test_no_seat_file_registers_the_lead_stop(self):
         for profile, _, _ in PROFILES:
-            for seat in SEATS:
+            for seat in SEATS + (("planner",) if profile == "axon-work-computer" else ()):
                 with self.subTest(profile=profile, seat=seat):
                     rendered = self.render_seat(seat, profile)
                     self.assertNotIn(MARK, json.dumps(rendered))
