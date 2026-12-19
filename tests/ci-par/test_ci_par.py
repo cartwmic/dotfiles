@@ -925,6 +925,41 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         r = subprocess.run([sys.executable, str(RUNNER), *args], cwd=self.root, env=env, capture_output=True, text=True, timeout=120)
         return r.returncode, r.stdout + r.stderr
 
+    def test_native_launch_promotes_standing_approval_without_moving_any_test(self):
+        # One slot makes the launch order observable through actual test execution.
+        # Include the required public cases and the live notice in discovery.
+        standing = "test_standing_approval_journey.Order.test_standing"
+        waiver = "test_obligation_waiver_journey.Order.test_waiver"
+        gate = "test_t3_workflows_gate_and_watchdog.T3WorkflowsTests.test_gate_other"
+        bars = "test_bars.B.test_b"
+        public = self.mod.PUBLIC_FIXTURE_IDS
+        expected = {1: [standing, waiver, gate, public[0]], 2: [self.mod.CRASH_ID, *public[1:], bars]}
+        modules = {}
+        for tid in [*expected[1], *expected[2], self.mod.EXCLUDED_LIVE]:
+            module, cls, method = tid.split(".")
+            modules.setdefault(module, {}).setdefault(cls, []).append(method)
+        for module, classes in modules.items():
+            lines = ["import os, unittest"]
+            for cls, methods in classes.items():
+                lines.append(f"class {cls}(unittest.TestCase):")
+                for method in methods:
+                    lines.extend([f"    def {method}(self):",
+                                  "        with open(os.environ['MARKS'], 'a') as f:",
+                                  "            print(self.id(), file=f)"])
+            self._write_suite(self.mod.SHARD_DIR, module + ".py", "\n".join(lines) + "\n")
+
+        for n, ids in expected.items():
+            with self.subTest(worker=n):
+                self.marks.write_text("")
+                rc, output = self._run_ci_par(["--change-shard", f"{n}/2", self.mod.SHARD_DIR], {"CI_PAR_JOBS": "1"})
+                self.assertEqual(rc, 0, output)
+                report = json.loads(output.splitlines()[0].removeprefix("CI-SHARD "))
+                excluded = [self.mod.EXCLUDED_LIVE] if n == 1 else []
+                self.assertEqual(report["assigned"], sorted(ids + excluded))
+                self.assertEqual(report["excluded"], excluded)
+                self.assertEqual(report["executed"], [[tid, "ok"] for tid in sorted(ids)])
+                self.assertEqual(self.marks.read_text().splitlines(), ids)
+
     def _run_three_legs(self, extra_leg2_created_offset=0, omit_leg_start=None, omit_leg3_suite=None):
         leg3_list = [s for s in self.mod.POOL_LEG_3_SUITES if s != omit_leg3_suite]
         pool_args = ["--per-test", "sp_pt", "--split", "2", "sp_split", "--shards", "2", "sp_shards", "tests/t3-workflows", "ord1", "ord2", "ord3", "ord4", *leg3_list]

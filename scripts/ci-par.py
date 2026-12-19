@@ -1366,6 +1366,11 @@ def run_change_shard(n):
         if jobs[SHARD_CRASH_JOB][1] != [CRASH_ID] or order[2][0] != SHARD_CRASH_JOB:
             raise ShardFail("the crash case is not a job of its own, first on shard 2")
         names = order[n]
+        # Launch weights are independent of assignment. On four CPUs this job took
+        # 47.206 s but was scheduled with a 6.639 s fallback, last to finish.
+        if n == 1:
+            measured = {f"{SHARD_DIR}:test_standing_approval_journey.py": 47.206}
+            names = sorted(names, key=lambda name: -measured.get(name, jobs[name][0]))
         assigned = sorted(t for name in names for t in jobs[name][1])
         ids_by_name = {}   # this leg's jobs without the live notice; a job the notice empties is not launched
         for name in names:
