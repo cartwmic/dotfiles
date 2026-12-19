@@ -22,8 +22,8 @@ from scratch import FIXTURES, Scratch, read_rows, write_json
 import history, liveness, measures, receipts, repeats, triage
 
 SETUP = "setup-sha256 setup-stage setup-server setup-workflow-registered scratch-threads main-drift structural-delivery fixtures-present PRIVACY".split()
-REQUIRED = set("""R1-R2 B1-empty B1-card ledger-obl-missing L1 W1 L4 L5 L6-L9 L7 R4-R5 R6-R9
-    B1-faults B1-wrong-thread B1-retry false-alert L8 B1-send L8-ledger B1-receipts L1-ledger
+REQUIRED = set("""R1-R2 B1-empty B1-card ledger-missing L1 L4 L5 L6-L9 R4-R5 R6-R9
+    B1-faults B1-wrong-thread B1-retry false-alert B1-send L8-ledger B1-receipts L1-ledger
     L2-L3 B1-main-receipt D1 D1-routine R3""".split())
 GROUPS = {}
 for module in (measures, receipts, repeats, history, liveness, triage):
@@ -151,7 +151,7 @@ def worker(name, root, port, main, strict):
         s = Scratch(root, work, port, main, strict)
         with s.server():
             ids.extend([s.coord, s.main_real])
-            if name == "obl-exit":
+            if name == "ledger-exit":
                 ids.extend((s.ops / "handoffs").read_text().splitlines())
             stage_name = "journey"
             try:
@@ -206,7 +206,7 @@ def replay(args, root):
     (root / "homes").mkdir()
     # Launch the longest chains first so short comparisons can fill the remaining slots.
     names = sorted(GROUPS, key=lambda name: name not in {
-        "obl-exit", "dl-complete", "r3-progress", "r6-gate-transfer", "b1-coord-send-read",
+        "ledger-exit", "dl-complete", "r3-progress", "r6-gate-transfer", "b1-coord-send-read",
         "b1-main-escalation", "b1-coord-pre-send-alias", "b1-retry-second"})
     if args.ref == "main" and not has_main:
         # The historical comparison needs only R1, L1 and both halves of D1.

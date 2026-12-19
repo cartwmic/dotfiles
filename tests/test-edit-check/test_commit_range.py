@@ -1,8 +1,4 @@
-"""Tests for scripts/commit_range.py, the git, commit-walk and hunk reading that check-test-edits.py and check-untested-hunks.py share.
-
-    python3 -m unittest discover -s tests/untested-hunks-check
-"""
-
+"""Git, commit-walk and patch reading for the test edit check."""
 import os
 import subprocess
 import sys

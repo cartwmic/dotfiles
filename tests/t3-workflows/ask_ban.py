@@ -1,7 +1,7 @@
 """The static ban on a bare T3 `ask`: every workflow reaches the owner through `askOwner` (workflow_clients/ask-owner.ts), which notifies the Coordinator first.
 
 `violations(source)` returns the places in one TypeScript file that name T3's `ask` any way but through that wrapper. Comments, regex literals and the text of string and template literals are
-blanked first (change.ts has the words "one per ask" inside a prompt), then these are refused:
+blanked first, then these are refused:
   a bare call `ask(`, `ask (`, `ask<T>(`; a member `T3.ask`, `T3?.ask`; an index `T3["ask"]`; a destructure `const { ask } = T3` or `{ ask: x }`; an import `{ ask as x }`;
   an alias `const a = ask`; and, to catch the rest, any standalone word `ask` in code.
 `scan_tree(root)` applies it to every workflow and harness helper except ask-owner.ts itself, the one file allowed to read `T3.ask`.
@@ -252,7 +252,7 @@ def scanned_files(root: Path) -> list[Path]:
 
 
 def scan_movers(root: Path) -> dict:
-    """{"scanned": [...], "violations": [...]}: every askOwner name in the scanned files must match exactly one key of root's gate-movers.json, and every key must be used."""
+    """{"scanned": [...], "violations": [...]}: every askOwner name in the scanned files must match exactly one key of root's gate-movers.json, and every current key must be used."""
     import json
 
     table = json.loads((root / GATE_MOVERS_REL).read_text(encoding="utf-8"))["gates"]
@@ -280,5 +280,5 @@ def scan_movers(root: Path) -> dict:
                     out["violations"].append(f"{rel}:{line} gate {name!r}: {why} in {GATE_MOVERS_REL}")
                 else:
                     used.add(hits[0])
-    out["violations"] += [f"{GATE_MOVERS_REL}: stale key {s!r} has no askOwner call" for s in table if s not in used and _STEM.match(s)]
+    out["violations"] += [f"{GATE_MOVERS_REL}: stale key {s!r} has no askOwner call" for s in table if s not in used and not table[s].get("historical") and _STEM.match(s)]
     return out

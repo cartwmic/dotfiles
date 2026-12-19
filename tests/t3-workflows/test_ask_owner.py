@@ -688,17 +688,12 @@ class GateMovers(unittest.TestCase):
         r = ask_ban.scan_movers(REPO)
         self.assertEqual(r["violations"], [])
         # both roots are scanned: the workflows and the workflow clients
-        self.assertIn("dot_t3/workflows/change.ts", r["scanned"])
+        self.assertIn("dot_t3/workflows/decision.ts", r["scanned"])
         self.assertIn("dot_local/share/agent-harness/workflow_clients/plane-item.ts", r["scanned"])
 
-    def test_the_suffix_of_a_change_ts_name_is_read_from_its_const_and_no_f_form_reaches_an_ask(self):
-        src = (REPO / "dot_t3/workflows/change.ts").read_text(encoding="utf-8")
-        lines = src.split("\n")
-        # plan-blockers${sfx} at change.ts:2165 reads the nearest `const sfx` above it (1961), not the -f one at 2723
-        line = next(i + 1 for i, t in enumerate(lines) if "`plan-blockers${sfx}`" in t)
-        self.assertEqual(ask_ban.expand_name("plan-blockers${sfx}", src, line), ["plan-blockers", "plan-blockers-o1"])
-        names = [n for t, ln in ask_ban.ask_sites(src) for n in ask_ban.expand_name(t, src, ln)]
-        self.assertFalse([n for n in names if re.search(r"-f\d", n)], names)
+    def test_the_suffix_of_a_gate_name_is_read_from_the_nearest_const(self):
+        src = 'const sfx = flag ? "-f1" : "";\nconst sfx = flag ? "" : "-o1";\naskOwner(`plan-blockers${sfx}`)'
+        self.assertEqual(ask_ban.expand_name("plan-blockers${sfx}", src, 3), ["plan-blockers", "plan-blockers-o1"])
 
     def test_a_new_gate_name_with_no_entry_fails_the_scan(self):
         out = _scratch_violations([("dot_t3/workflows/decision.ts", 'askOwner("decision"', 'askOwner("unlisted-gate"')])

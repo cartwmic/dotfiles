@@ -4,7 +4,7 @@ The workflows run against a stand-in that follows the rules T3's own loader enfo
 step() takes an Effect, not a function; agent() takes only the options T3 knows; an agent that continues a `thread` may not also name
 `project`, `model`, `title` or `workspace`; agent.try() returns { outcome: "failed" } instead of pausing the run; step and agent names
 are unique within a run. Only the agents' replies are scripted; the seat models are read from a copy of the live seat model file (tests/seat-models/fixtures) by the
-repo's real loader. The scenarios that two files share (CHANGE_COMMON, WATCHDOG) are here; each other scenario is in the file that runs it.
+repo's real loader. The scenarios that two files share (WATCHDOG) are here; each other scenario is in the file that runs it.
 
 Not a test file: it has no test_ prefix, so nothing collects it.
 """
@@ -28,9 +28,7 @@ LIFECYCLE = REPO / "dot_local/share/agent-harness/workflow_clients/plane-lifecyc
 SKILLS_DIR = REPO / "dot_local/share/agent-harness/canonical/skills"
 
 EXPECTED_FILES = (
-    "merge-gate.ts",
     "stewards.ts",
-    "change.ts",
     "vouch.ts",
     "decision.ts",
     "coordinator-clear.ts",
@@ -92,10 +90,8 @@ process.env.XDG_STATE_HOME = tmpState;
 process.env.STEWARD_HOSTNAME = 'agent-host'; // the shipped approvals pin the stewards to hosts: [agent-host]; the real hostname must not decide the tests
 process.env.SEAT_MODELS_PATH = modelsPath;
 process.env.STEWARD_THREADS_PATH = path.join(tmpRoot, 'steward-threads.json');
-// The store cross-check runs before the scratch goes (see oblCrossCheck). The scratch is removed in any case.
 process.on('exit', () => {
-  try { oblCrossCheck(); } catch (e) { console.error('OBL-CROSSCHECK-FAIL check threw: ' + String((e && e.message) || e)); }
-  finally { try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {} }
+  try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
 });
 // Every scenario gets a scratch HOME (#1581): the planner's plan file is under os.homedir()/.claude/plans, so no run writes the real ~/.claude/plans.
 const scratchHome = fs.mkdtempSync(path.join(tmpRoot, 'home-'));
@@ -109,26 +105,7 @@ delete process.env.TIER0_PREFLIGHT_SKIP;
 delete process.env.TIER0_PREFLIGHT_LOG;
 process.env.HOME = scratchHome;
 delete process.env.WATCHDOG_AGENTS_REGISTER;
-// E2: merge-gate's obligations step reads the mode file under HOME and runs record.ts and `obl`. Defaults: a report-mode file, a record shim that exits 0
-// and an obl shim that holds, so every gate scenario keeps today's outcome. The real path is in the gate journey (test_obligation_gate_journey.py).
 fs.mkdirSync(path.join(scratchHome, '.config', 'agent-harness'), { recursive: true });
-fs.writeFileSync(path.join(scratchHome, '.config', 'agent-harness', 'obligations-mode'), 'report\n');
-const oblShim = path.join(tmpRoot, 'obl-shim');
-fs.writeFileSync(oblShim, '#!/bin/sh\necho "VERDICT holds"\n', { mode: 0o755 });
-const recordShim = path.join(tmpRoot, 'record-shim.js');
-fs.writeFileSync(recordShim, '');
-process.env.MERGE_GATE_OBL_BIN = oblShim;
-process.env.MERGE_GATE_RECORD_TS = recordShim;
-// Inherited store and Watchdog launcher overrides are cleared here; each staged home sets its own (see ensureOblStaged).
-delete process.env.OBL_LOG;
-delete process.env.WATCHDOG_OBL_BIN;
-// The obligation mode is cleared too: a scenario that sets it (OBLIGATIONS_MODE) still does, and nothing inherits it.
-delete process.env.OBLIGATIONS_MODE;
-// Inherited action identity is cleared too: every store call gets its own id from the harness (see _wrappedExecFile and ensureOblStaged).
-delete process.env.OBL_ACTION_ID;
-delete process.env.OBL_RUN_ID;
-delete process.env.OBL_STAGE;
-delete process.env.OBL_ROUND;
 
 // watchdog-hourly reads the T3 server, its trace and agent-check, and calls the triage helper. Every scenario gets stand-ins for all of them,
 // so no run touches the real `t3`, the real trace or OpenRouter. A scenario changes a stand-in by setting the env var again.
@@ -418,38 +395,6 @@ const intentBin = fakeBin('agent-check-intent', [
 ].join('\n'));
 process.env.CHANGE_AGENT_CHECK_BIN = intentBin;
 
-// `agent-check churn` as change calls it (CHANGE_CHURN_BIN). It records the stdin each call got (churn-calls.jsonl), then answers from the queue (churn-queue, one verdict per line, used up
-// in order) and, when the queue is empty, from churn-default. A verdict word is progress, churn or uncertain; `error` exits 1 with an `error:` line on stderr; `softerror` exits 0 with source error (the CLI's soft failure); `garbage` prints nothing known. The default is churn so a run that
-// keeps failing always ends; a scenario that wants a longer loop queues `progress` lines first.
-const churnDir = path.join(tmpRoot, 'churn-bin');
-fs.mkdirSync(churnDir);
-const churnCalls = path.join(churnDir, 'churn-calls.jsonl');
-const churnQueue = path.join(churnDir, 'churn-queue');
-const churnDefault = path.join(churnDir, 'churn-default');
-fs.writeFileSync(churnDefault, 'churn');
-fs.writeFileSync(churnQueue, '');
-const churnText = `#!${process.execPath}
-const fs = require('fs');
-let inp = '';
-process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
-  fs.appendFileSync(${JSON.stringify(churnCalls)}, JSON.stringify({ args: process.argv.slice(2), input: inp }) + '\\n');
-  const q = fs.readFileSync(${JSON.stringify(churnQueue)}, 'utf8').split('\\n').filter(Boolean);
-  const word = q.length ? q.shift() : fs.readFileSync(${JSON.stringify(churnDefault)}, 'utf8').trim();
-  fs.writeFileSync(${JSON.stringify(churnQueue)}, q.map((x) => x + '\\n').join(''));
-  if (word === 'error') { console.error('error: HTTP 429 stub rate limit'); process.exit(1); }
-  if (word === 'softerror') { console.log(JSON.stringify({ verdict: 'uncertain', summary: 'classifier-error: HTTP 429 stub', source: 'error' })); process.exit(0); }
-  if (word === 'garbage') { console.log('hello'); process.exit(0); }
-  console.log(JSON.stringify({ verdict: word, summary: 'stub ' + word, source: 'stub' }));
-});
-`;
-const churnPath = path.join(churnDir, 'churn');
-fs.writeFileSync(churnPath, churnText, { mode: 0o755 });
-process.env.CHANGE_CHURN_BIN = churnPath;
-const queueChurn = (...words) => fs.writeFileSync(churnQueue, words.map((w) => w + '\n').join(''));
-const setChurnDefault = (w) => fs.writeFileSync(churnDefault, w);
-const churnInputs = () => (fs.existsSync(churnCalls) ? fs.readFileSync(churnCalls, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)).map((c) => ({ ...c, input: JSON.parse(c.input) })) : []);
-process.env.MERGE_GATE_AGENT_CHECK_BIN = intentBin;
-
 // `plane-item` as change and merge-gate call it (`show`, `comment`, `transition`). Every scenario gets this stand-in for both variables, so no run can reach the real binary or Plane.
 // One node script over a JSON state (plane-state.json: the items by key, each with its state, group and comments; `missing` lists keys Plane does not have). An unknown key is a Todo item with no comments.
 // The mode file says how it answers: `ok`, `fail` (only `transition` exits 1), `down` (every call exits 1). `failComment` / `failShow` in the state fail those calls alone.
@@ -513,7 +458,7 @@ const ghDir = path.join(tmpRoot, 'gh-bin');
 fs.mkdirSync(ghDir);
 const ghStatePath = path.join(tmpRoot, 'gh-state.json');
 const ghCallsPath = path.join(tmpRoot, 'gh-calls.jsonl');
-const HEAD = process.env.HARNESS_HEAD || 'a'.repeat(40); // a real commit when the real obligation chain runs (test_obligation_gate_journey.py)
+const HEAD = process.env.HARNESS_HEAD || 'a'.repeat(40);
 // the gate fails closed on a PR with no check at all, so a PR that should merge has one clean check
 const CLEAN_CI = { name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' };
 // the same-run pair the budget repo requires (AGENT-323): one successful full-suite `tests` and `ci-time-budget` from run 1
@@ -869,46 +814,24 @@ const script = { journal: {}, replayJournal: null, repo: '', reply: passReply, f
   // `agentOutcomes` holds what each agent of the current run returned, by name. A scenario copies it after a run and sets `agentReplay` to the copy for the next one: an agent named in it then returns that
   // recorded outcome (no worktree made, its options not compared, its row marked `replayed`), as T3 does for an agent that already finished when it replays the body. Off (null) unless a scenario sets it:
   // this encodes what real T3 showed in the probe for #1578 (a finished agent is not run again, and its changed options are not refused); it is not T3's own runtime.
-  agentOutcomes: {}, agentReplay: null, standingMergeTls: null };
+  agentOutcomes: {}, agentReplay: null };
 let threadSeq = 0;
 
 const AGENT_OPTIONS = ['brief', 'returns', 'model', 'project', 'environment', 'thread', 'issue', 'timeout', 'quiet', 'title', 'workspace', 'runtimeMode', 'interactionMode'];
 const NEW_THREAD_OPTIONS = ['project', 'environment', 'model', 'title', 'workspace', 'runtimeMode', 'interactionMode'];
 
-// The stage time limits (workflow_clients/stage-limits.ts), written here a second time and literally, so a limit cannot change without this table saying so. Every `change` and `vouch` agent call is checked as
-// it is made: its `timeout` is the one in this table, and its brief carries exactly one `Time limit:` line, third (after `Seat:` and `Bar:`), with the same minutes and the exact words the module builds for that stage.
-// `limitSeen` holds the stage keys this run has called, so a scenario can say which stages it covers.
 const EXPECTED_STAGE_LIMITS = [
-  [/^explore-and-plan$/, 'explore', 15], [/^plan-check-/, 'planCheck', 10], [/^revise-plan-r\d+(?:-file)?$/, 'revise', 15], [/^prepare-run-branch$/, 'prepare', 5], [/^implement$/, 'implement', 30],
-  [/^implement-slice-/, 'slice', 30], [/^checkin-c\d+-/, 'checkin', 15], [/^diff-review-/, 'diffReview', 15], [/^closeout-review-/, 'closeoutReview', 15], [/^fix-/, 'fix', 30], [/^assess-review-r\d+$/, 'assess', 15],
   [/^read-r\d+-/, 'vouchRead', 20], [/^repair-r\d+$/, 'vouchRepair', 20], [/^second-read-r\d+$/, 'vouchSecondRead', 20],
 ];
-const limitSeen = new Set();
-// A scenario says which stages it ran, so a stage whose limit no scenario checks cannot go unnoticed.
-function expectLimitsSeen(keys, what) {
-  const missing = keys.filter((k) => !limitSeen.has(k));
-  if (missing.length) throw new Error(`${what}: no recorded call for the stage limit(s) ${missing.join(', ')}`);
-}
-// The logged `limit_ms` of the rows of one stage, from the stage's own limit (minutes x 60000), written here as a plain number.
-const limitRows = (stage, ms, what) => {
-  const rows = logRows().filter((x) => x.workflow === 'change' && x.stage === stage && !['result-keys', 'vouch-failed', 'usage', 'review-verdict'].includes(x.outcome)); // a row logged before any agent ran has no limit to carry; a usage row carries reader_ms, not limit_ms; a review-verdict row carries counts, not a limit
-  if (!rows.length) throw new Error(`${what}: no ${stage} row to carry limit_ms`);
-  const bad = rows.filter((x) => x.limit_ms !== ms);
-  if (bad.length) throw new Error(`${what}: ${stage} rows without limit_ms ${ms}: ${JSON.stringify(bad)}`);
-};
 function checkStageLimit(name, opts) {
   const hit = EXPECTED_STAGE_LIMITS.find(([re]) => re.test(name));
   if (!hit) return;
-  const [, key, minutes] = hit;
-  limitSeen.add(key);
+  const [, , minutes] = hit;
   if (opts.timeout !== `${minutes} minutes`) throw new Error(`agent(${name}) timeout is ${JSON.stringify(opts.timeout)}, the table says "${minutes} minutes"`);
-  const lim = stageLimitsMod.stageLimit(key);
-  if (lim.timeout !== opts.timeout || lim.minutes !== minutes) throw new Error(`stage-limits.ts says ${JSON.stringify(lim)} for ${key}; the table says ${minutes} minutes`);
   const lines = String(opts.brief).split('\n');
   const limitLines = lines.filter((l) => l.startsWith('Time limit:'));
   if (limitLines.length !== 1) throw new Error(`agent(${name}) brief has ${limitLines.length} "Time limit:" lines, wants exactly one`);
   if (!lines[0].startsWith('Seat:') || !lines[1].startsWith('Bar:') || lines[2] !== limitLines[0]) throw new Error(`agent(${name}) brief: the Time limit line must come third, after Seat and Bar; got ${JSON.stringify(lines.slice(0, 3))}`);
-  if (limitLines[0] !== lim.line) throw new Error(`agent(${name}) time limit line is ${JSON.stringify(limitLines[0])}, stage-limits.ts builds ${JSON.stringify(lim.line)}`);
   if (!new RegExp(`^Time limit: ${minutes} minutes for this stage, with no extension\\. All ${minutes} were left when the stage started\\. No run-wide deadline shortens it\\.$`).test(limitLines[0])) throw new Error(`agent(${name}) time limit line lost its words: ${limitLines[0]}`);
 }
 function checkAgent(name, opts) {
@@ -1022,7 +945,7 @@ function runAgent(name, opts) {
     worktreePath = ws.worktreePath;
   }
   agentCalls[agentCalls.length - 1].worktreePath = worktreePath;
-  // The plan file change.ts names in the planner's brief (`Plan file: <path>`); '' when the brief has none (before #1581).
+  // The plan file the planner names in the planner's brief (`Plan file: <path>`); '' when the brief has none (before #1581).
   const planFile = ((/^Plan file: (.+)$/m.exec(String(opts.brief || ''))) || [])[1] || '';
   let value = script.reply(name, opts, { worktreePath, planFile });
   // The planner's plan lives in the plan file (#1581). Unless a scenario writes it itself (script.manualPlanFile), the harness writes the reply there, as the planner would: a revise reply of 'VERDICT: PASS' becomes a distinct revised plan.
@@ -1306,38 +1229,6 @@ function usagePlan(args) {
     return { code: 0, stdout: 'not json\n', stderr: '' };
   };
 }
-// The public stand-in gh (public_gh.js). The wrapper is checked by its exact text, so any other first PATH entry, or a changed wrapper, is not this stand-in.
-const pubGhPath = path.resolve(path.dirname(process.argv[3]), 'public_gh.js');
-const pubGh = require(pubGhPath);
-function isPublicGhWrapper() {
-  const first = (process.env.PATH || '').split(path.delimiter)[0];
-  try { return fs.readFileSync(path.join(first, 'gh'), 'utf8') === `#!/bin/sh\nexec '${process.execPath}' '${pubGhPath}' "$@"\n`; } catch (e) { return false; }
-}
-// What the churn judge script prints and exits with for one queued word. The same answers the script itself gives.
-function churnOut(word) {
-  if (word === 'error') return { code: 1, stdout: '', stderr: 'error: HTTP 429 stub rate limit\n' };
-  if (word === 'softerror') return { code: 0, stdout: JSON.stringify({ verdict: 'uncertain', summary: 'classifier-error: HTTP 429 stub', source: 'error' }) + '\n', stderr: '' };
-  if (word === 'garbage') return { code: 0, stdout: 'hello\n', stderr: '' };
-  return { code: 0, stdout: JSON.stringify({ verdict: word, summary: 'stub ' + word, source: 'stub' }) + '\n', stderr: '' };
-}
-// The shared stand-in gh's text as PRELUDE wrote it, before any scenario runs. The public wrapper's fallback answers in-process only while the file still matches it.
-const ghSharedPath = path.join(ghDir, 'gh');
-let ghSharedText = null;
-try { ghSharedText = fs.readFileSync(ghSharedPath, 'utf8'); } catch (e) { ghSharedText = null; }
-// The fallback guard for the public wrapper: the exact shared stand-in, the env it reads, a call shape with no stdin, and a PUB_GH_CFG the CLI would parse
-// (answer() reads it before it falls back). Any doubt returns false, and the call is a real launch.
-function pubGhFallbackOk(args, opts) {
-  try {
-    const env = (opts && opts.env) || process.env;
-    if (!Array.isArray(args) || !args.every((x) => typeof x === 'string') || args.some((x) => x === '-' || /=@-$/.test(x))) return false;
-    if (ghSharedText === null || env.PUB_GH_NEXT !== ghSharedPath || fs.readFileSync(ghSharedPath, 'utf8') !== ghSharedText) return false;
-    if (env.GH_FAKE_STATE !== ghStatePath || env.GH_FAKE_CALLS !== ghCallsPath || env.PLANE_CALLS_FILE !== planeCallsFile) return false;
-    if (typeof env.PUB_GH_CALLS !== 'string' || env.PUB_GH_CALLS === '' || env.PUB_GH_CALLS !== process.env.PUB_GH_CALLS) return false;
-    if (typeof env.PUB_GH_CFG !== 'string' || env.PUB_GH_CFG !== process.env.PUB_GH_CFG) return false;
-    JSON.parse(fs.readFileSync(env.PUB_GH_CFG, 'utf8'));
-    return (env.PATH || '') === (process.env.PATH || '');
-  } catch (e) { return false; }
-}
 // The quiet judge: the answers the quiet script gives for one input, with its two logs passed in. The script itself is this function plus a stdin wrapper (WATCHDOG_REST).
 function quietJudge(cfg, inp, logCall, logRow) {
   const input = JSON.parse(inp);
@@ -1385,349 +1276,12 @@ function quietInproc(bin, args, opts, cb, cfg) {
   };
   return { stdin: { on() {}, write(c) { inp += String(c); return true; }, end(c) { finish(c); } }, on() {}, kill() { return child ? child.kill() : true; } };
 }
-// Startup reuse for the obligation store calls (the harness-only exception Main approved). A call of the staged launcher with exactly
-// `open --json` or `store append` goes to one private helper per packed worker (tests/t3-workflows/obl_worker.mjs), which runs the same CLI
-// operation through cli.ts storeCall, so only Node startup is reused. Every other call is a real launch: the first successful launch of each
-// operation in this worker, init, edge, isolated, replacement, fault and ineligible calls, and any call the helper refuses before it dispatches.
-// A call that fails, is cancelled or loses its reply after dispatch fails once and is never replayed, even an open after its log write.
-// Each store call writes one record to this scenario's obl-reuse.jsonl when it settles; oblCrossCheck reads them before the scratch is removed.
-//
-// _inprocState.oblReuse keeps only the first-launch set (an operation joins it after a real launch succeeds with empty stderr) and a record
-// counter. _inprocState.oblHelper is the packed worker's one helper. Neither holds a scenario value, a closure or a result.
-const _oblCrypto = require('node:crypto');
-const _oblReuse = (_inprocState.oblReuse ??= { seen: new Set(), seq: 0 });
-_inprocState.oblHelperSeq ??= 0;
-const OBL_REUSE_OPTS = new Set(['env', 'cwd', 'encoding', 'timeout', 'maxBuffer']);
-const OBL_WORKER = path.join(wfDir, '../..', 'tests', 't3-workflows', 'obl_worker.mjs');
-// Each record is written at settle. A record whose log is outside this scenario's scratch is counted as skipped-outside in scratch, in obl-skipped-outside.json
-// beside obl-reuse.jsonl (the cross-check skips it). The file is created at zero with the first record, so a run with no skips shows an explicit zero. Nothing goes to stdout, stderr or the step summary.
-function oblReuseRecord(r) {
-  const dir = path.join(tmpState, 'agent-harness');
-  const file = path.join(dir, 'obl-reuse.jsonl');
-  fs.mkdirSync(dir, { recursive: true });
-  _oblReuse.seq += 1;
-  fs.appendFileSync(file, JSON.stringify(Object.assign({ worker: String(process.pid), seq: _oblReuse.seq }, r)) + '\n');
-  const countFile = path.join(dir, 'obl-skipped-outside.json');
-  const outside = !(typeof r.log === 'string' && r.log.startsWith(tmpRoot + path.sep));
-  if (outside || !fs.existsSync(countFile)) {
-    const n = fs.existsSync(countFile) ? JSON.parse(fs.readFileSync(countFile, 'utf8'))['skipped-outside'] : 0;
-    fs.writeFileSync(countFile, JSON.stringify({ 'skipped-outside': n + (outside ? 1 : 0) }) + '\n');
-  }
-}
-// The log a store call writes, resolved the way cli.ts resolves it: OBL_LOG against the call's cwd, else the state directory's obl.jsonl.
-function oblResolvedLog(env, cwd) {
-  if (env.OBL_LOG) return path.resolve(cwd, env.OBL_LOG);
-  if (env.XDG_STATE_HOME) return path.join(path.resolve(cwd, env.XDG_STATE_HOME), 'agent-harness', 'obl.jsonl');
-  return path.join(env.HOME, '.local', 'state', 'agent-harness', 'obl.jsonl');
-}
-function oblReuseManifest() {
-  const repoDir = path.join(wfDir, '../..');
-  const kernelRepo = path.join(repoDir, 'dot_local', 'share', 'agent-harness', 'obligation_kernel');
-  const dig = (f) => _oblCrypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
-  const kernelHome = path.join('.local', 'share', 'agent-harness', 'obligation_kernel');
-  return {
-    cli: path.join(kernelRepo, 'cli.ts'),
-    files: [{ home: path.join('.local', 'bin', 'obl'), mode: 0o700, sha256: dig(path.join(repoDir, 'dot_local', 'bin', 'executable_obl')) }]
-      .concat(['cli.ts', 'kernel.ts', 'validate.ts', 'flock.ts', 'grants-store.ts', 'standing.ts', 'owner-answers.ts'].map((f) => ({ home: path.join(kernelHome, f), sha256: dig(path.join(kernelRepo, f)) }))),
-  };
-}
-// An idle helper keeps no event loop alive. It is referenced only while one request is in flight.
-function oblPark(h) {
-  for (const s of [h.child, h.child.stdin, h.child.stdout]) if (s && typeof s.unref === 'function') s.unref();
-}
-function oblUnpark(h) {
-  for (const s of [h.child, h.child.stdin, h.child.stdout]) if (s && typeof s.ref === 'function') s.ref();
-}
-// One helper per packed worker. Its own listeners only pass each event to h.pending, the one call in flight. h.drop is the only way to end it.
-function oblReuseStart() {
-  const live = _inprocState.oblHelper;
-  if (live && !live.dead) return live;
-  // Started with no scratch env or cwd: each request carries its own env, home, cwd and stdin, so the helper keeps nothing from its start.
-  const child = _realChildProcess.spawn(process.execPath, ['--experimental-strip-types', OBL_WORKER, JSON.stringify(oblReuseManifest())], { stdio: ['pipe', 'pipe', 'ignore'], detached: true, env: {}, cwd: path.parse(process.execPath).root });
-  const h = { child, rl: null, pending: null, dead: false, drop: null };
-  // The order matters: mark dead and clear pending and the packed worker's slot before killing, so a listener or a callback that runs during the kill sees no helper and no call.
-  h.drop = (reason) => {
-    if (h.dead) return;
-    h.dead = true;
-    const p = h.pending;
-    h.pending = null;
-    if (_inprocState.oblHelper === h) _inprocState.oblHelper = null;
-    try { process.kill(-child.pid, 'SIGKILL'); } catch (e) { try { child.kill('SIGKILL'); } catch (e2) { /* already gone */ } }
-    try { if (h.rl) h.rl.close(); } catch (e) { /* already closed */ }
-    oblPark(h);
-    if (p) p.fail(reason);
-  };
-  _inprocState.oblHelper = h;
-  child.stdin.on('error', () => h.drop('pipe'));
-  child.on('error', () => h.drop('helper-error'));
-  child.on('exit', () => h.drop('helper-exited'));
-  h.rl = require('node:readline').createInterface({ input: child.stdout, crlfDelay: Infinity });
-  h.rl.on('line', (line) => { if (h.pending) h.pending.line(line); });
-  h.rl.on('close', () => h.drop('lost'));
-  oblPark(h);
-  return h;
-}
-// The helper runs `node` from the call's PATH, so it may be used only when that `node` is the one running this harness.
-function oblReuseNodeOk(pathEnv) {
-  const want = fs.realpathSync(process.execPath);
-  for (const d of String(pathEnv || '').split(path.delimiter)) {
-    if (d === '') return false;
-    const cand = path.join(d, 'node');
-    let st = null;
-    try { st = fs.statSync(cand); } catch (e) { st = null; }
-    if (!st || !st.isFile() || (st.mode & 0o111) === 0) continue;
-    return fs.realpathSync(cand) === want;
-  }
-  return false;
-}
-// The first native lock timing of this worker goes to the hosted job summary, when that summary is on: the lock path, its SHA-256 and the elapsed time.
-function oblLockSummary(lock) {
-  const file = process.env.GITHUB_STEP_SUMMARY;
-  if (!file || _inprocState.oblLockSummary || !lock || lock.bin !== '/usr/bin/flock') return;
-  _inprocState.oblLockSummary = true;
-  const sha = _oblCrypto.createHash('sha256').update(fs.readFileSync(lock.bin)).digest('hex');
-  fs.appendFileSync(file, `- native lock ${lock.bin}, sha256 ${sha}, elapsed ${Number(lock.ms).toFixed(3)} ms\n`);
-}
-// A call may use the helper only when every condition holds. Anything else is a real launch, decided before dispatch.
-function oblReuseEligible(bin, args, opts) {
-  if (!oblStagedHome || !oblStagedCanon || bin !== path.join(oblStagedHome, '.local', 'bin', 'obl') || !Array.isArray(args)) return false;
-  const isOpen = args.length === 2 && args[0] === 'open' && args[1] === '--json';
-  const isAppend = args.length === 2 && args[0] === 'store' && args[1] === 'append';
-  if (!isOpen && !isAppend) return false;
-  if (!opts || !opts.env || typeof opts.env !== 'object' || opts.env.HOME !== oblStagedHome) return false;
-  if (!Object.keys(opts).every((k) => OBL_REUSE_OPTS.has(k))) return false;
-  if (!Object.values(opts.env).every((v) => typeof v === 'string')) return false;
-  if (Object.keys(opts.env).some((k) => k.startsWith('NODE_') && k !== 'NODE_VERSION')) return false;
-  if (opts.encoding !== 'utf8') return false;
-  if (opts.cwd !== undefined && (typeof opts.cwd !== 'string' || !path.isAbsolute(opts.cwd))) return false;
-  if (opts.timeout !== undefined && !(opts.timeout === 0 || (Number.isFinite(opts.timeout) && opts.timeout > 0))) return false;
-  if (opts.maxBuffer !== undefined && !(Number.isFinite(opts.maxBuffer) && opts.maxBuffer > 0)) return false;
-  try { return fs.realpathSync(bin) === oblStagedCanon.bin; } catch (e) { return false; }
-}
-// A launch of the staged launcher that is not reused. It is recorded once, when it settles, as every store call is.
-function oblRealExec(bin, args, opts, cb, issued) {
-  const op = args.join(' ');
-  const cwd = opts.cwd === undefined ? process.cwd() : opts.cwd;
-  const log = oblResolvedLog(opts.env, cwd);
-  return _realChildProcess.execFile(bin, args, opts, (err, so, se) => {
-    oblReuseRecord({ action: opts.env.OBL_ACTION_ID, op, path: 'real', end: !err ? 'ok' : err.killed ? 'cancelled' : 'failed', issued, log, lock_bin: null, lock_ms: null });
-    if (!err && se === '') _oblReuse.seen.add(op);
-    if (typeof cb === 'function') cb(err, so, se);
-  });
-}
-// The reused call. The stand-in child is an EventEmitter with a stdin. Its callback runs once, then 'exit' and then 'close', as on a real child.
-function oblReuseExec(bin, args, opts, cb, issued) {
-  const op = args.join(' ');
-  const env = opts.env;
-  const cwd = opts.cwd === undefined ? process.cwd() : opts.cwd;
-  const actionId = env.OBL_ACTION_ID;
-  const log = oblResolvedLog(env, cwd);
-  const t0 = Date.now();
-  const child = new (require('node:events'))();
-  const killedErr = () => Object.assign(new Error(`Command failed: ${bin} ${args.join(' ')}`), { killed: true, code: null, signal: 'SIGTERM' });
-  // An operation is reused only after its first real launch in this worker succeeded with empty stderr. Until then every call is real.
-  const mayReuse = _oblReuse.seen.has(op);
-  // `open --json` never reads stdin, so it is dispatched at once. `store append` is dispatched when its stdin ends, as a real child reads it.
-  const waitsForStdin = args[0] === 'store';
-  let finished = false;
-  let cancelled = false;
-  let ended = false;
-  let mine = null;      // this call's helper request, while it is in flight
-  let realChild = null; // the real launch, when the helper is not used
-  let callTimer = null;
-  const chunks = [];
-  const settle = (err, so, se, end, lock) => {
-    if (finished) return;
-    finished = true;
-    if (callTimer) { clearTimeout(callTimer); callTimer = null; }
-    oblReuseRecord({ action: actionId, op, path: realChild ? 'real' : 'reused', end, issued, log, lock_bin: lock ? lock.bin : null, lock_ms: lock ? lock.ms : null });
-    if (!err && se === '') _oblReuse.seen.add(op);
-    const code = err ? (typeof err.code === 'number' ? err.code : null) : 0;
-    const signal = err && err.signal ? err.signal : null;
-    try { if (typeof cb === 'function') cb(err, so, se); } finally {
-      child.emit('exit', code, signal);
-      child.emit('close', code, signal);
-    }
-  };
-  // The child deadline runs from the start of the call, even while stdin is open
-  // or the scenario has paused the workflow timers.
-  if (opts.timeout > 0) {
-    callTimer = realSetTimeout(() => {
-      callTimer = null;
-      cancelled = true;
-      if (mine && !finished) return mine.h.drop('cancelled');
-      if (realChild) { realChild.kill('SIGTERM'); return settle(killedErr(), '', '', 'cancelled', null); }
-      return settle(killedErr(), '', '', 'cancelled-pre', null);
-    }, opts.timeout);
-  }
-  const realWith = (input) => {
-    if (finished) return;
-    const left = opts.timeout > 0 ? Math.max(1, opts.timeout - (Date.now() - t0)) : opts.timeout;
-    realChild = _realChildProcess.execFile(bin, args, Object.assign({}, opts, { timeout: left }), (err, so, se) => settle(err, so, se, err ? (err.killed ? 'cancelled' : 'failed') : 'ok', null));
-    // A broken stdin on this real child is reported through its exit status, as obligations.ts relies on.
-    realChild.stdin.on('error', () => {});
-    realChild.stdin.end(input);
-  };
-  const dispatch = (input) => {
-    if (finished || cancelled) return;
-    const req = { id: 'r' + String(++_inprocState.oblHelperSeq), bin, argv: args, stdin: input.toString('base64'), env: Object.assign({}, env), home: env.HOME, cwd };
-    const line = JSON.stringify(req) + '\n';
-    const busy = _inprocState.oblHelper && _inprocState.oblHelper.pending;
-    if (!mayReuse || busy || Buffer.byteLength(line) > 1048576 || !oblReuseNodeOk(env.PATH)) return realWith(input);
-    const h = oblReuseStart();
-    const maxBuffer = opts.maxBuffer === undefined ? 1048576 : opts.maxBuffer;
-    const p = { h, line: null, fail: null };
-    p.line = (l) => {
-      let r = null;
-      try { r = JSON.parse(l); } catch (e) { r = null; }
-      if (!r || r.id !== req.id) return h.drop('bad-reply');
-      if (r.stage !== 'pre' && r.stage !== 'done' && r.stage !== 'post') return h.drop('bad-reply');
-      h.pending = null;
-      mine = null;
-      oblPark(h);
-      // Refused before dispatch: the helper ran nothing, so a real launch with the same stdin is allowed.
-      if (r.stage === 'pre') return realWith(input);
-      if (r.stage === 'post') return settle(Object.assign(new Error(`obl store call threw after it began: ${bin} ${args.join(' ')}`), { code: null, killed: false, signal: null }), '', '', 'post', null);
-      oblLockSummary(r.lock);
-      if (Buffer.byteLength(r.stdout) > maxBuffer) return settle(Object.assign(new Error(`stdout maxBuffer length exceeded: ${bin} ${args.join(' ')}`), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' }), r.stdout, r.stderr, 'failed', r.lock);
-      const err = r.code === 0 ? null : Object.assign(new Error(`Command failed: ${bin} ${args.join(' ')}\n${r.stderr}`), { code: r.code, killed: false, signal: null });
-      return settle(err, r.stdout, r.stderr, err ? 'failed' : 'ok', r.lock);
-    };
-    p.fail = (reason) => {
-      mine = null;
-      const cancelledNow = reason === 'cancelled';
-      settle(Object.assign(new Error(`obl store call ${cancelledNow ? 'cancelled' : 'lost'} after dispatch (${reason}): ${bin} ${args.join(' ')}`), cancelledNow ? { killed: true, code: null, signal: 'SIGTERM' } : { killed: true, code: null, signal: 'SIGKILL' }), '', '', cancelledNow ? 'cancelled' : 'lost', null);
-    };
-    h.pending = p;
-    mine = p;
-    oblUnpark(h);
-    h.child.stdin.write(line);
-  };
-  child.stdin = {
-    on() { return this; },
-    write(c) { chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(String(c), 'utf8')); return true; },
-    end(c) {
-      if (ended) return;
-      ended = true;
-      if (c !== undefined) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(String(c), 'utf8'));
-      if (waitsForStdin) dispatch(Buffer.concat(chunks));
-    },
-  };
-  child.kill = () => {
-    cancelled = true;
-    if (realChild) return realChild.kill();
-    if (mine && !finished) { mine.h.drop('cancelled'); return true; }
-    if (!finished) setImmediate(() => settle(killedErr(), '', '', 'cancelled-pre', null));
-    return true;
-  };
-  if (!waitsForStdin) dispatch(Buffer.alloc(0));
-  return child;
-}
-// Run once per scenario, before its scratch is removed (the exit listener at the top of this file). Every store call record must agree with the log it names.
-// A breach writes OBL-CROSSCHECK-FAIL to stderr, and run_harness fails the test on that marker, so a hosted pass cannot hide a lost or duplicate action.
-function oblCrossCheck() {
-  const file = path.join(tmpState, 'agent-harness', 'obl-reuse.jsonl');
-  if (!fs.existsSync(file)) return;
-  const fail = (why) => console.error('OBL-CROSSCHECK-FAIL ' + why);
-  const recs = fs.readFileSync(file, 'utf8').split('\n').filter((l) => l !== '').map((l) => JSON.parse(l));
-  const counts = new Map(); // action id -> records
-  for (const r of recs) {
-    counts.set(r.action, (counts.get(r.action) || 0) + 1);
-    if (r.end === 'post') return fail(`post action=${r.action} op=${r.op}`);
-    if (counts.get(r.action) > 1) return fail(`two records for action=${r.action}`);
-  }
-  // The rows of each scratch log, read once each. A log outside this scenario's scratch is not read.
-  const logs = new Map();
-  const rowsOf = (log) => {
-    if (!logs.has(log)) {
-      const rows = new Map();
-      if (fs.existsSync(log)) {
-        for (const line of fs.readFileSync(log, 'utf8').split('\n')) {
-          if (line === '') continue;
-          let row = null;
-          try { row = JSON.parse(line); } catch (e) { row = null; }
-          if (row && typeof row.action_id === 'string') rows.set(row.action_id, (rows.get(row.action_id) || 0) + 1);
-        }
-      }
-      logs.set(log, rows);
-    }
-    return logs.get(log);
-  };
-  // A record whose log is outside this scenario's scratch is skipped here. oblReuseRecord counts it as skipped-outside when it is written.
-  const inScratch = (f) => typeof f === 'string' && f.startsWith(tmpRoot + path.sep);
-  for (const r of recs) {
-    if (!inScratch(r.log)) continue;
-    const n = rowsOf(r.log).get(r.action) || 0;
-    const ok = r.end === 'ok' ? n === 1 : r.end === 'cancelled-pre' ? n === 0 : ['failed', 'cancelled', 'lost'].includes(r.end) ? n <= 1 : false;
-    if (!ok) return fail(`${r.end} action=${r.action} op=${r.op} rows=${n}`);
-  }
-  // A row with a harness prefix must have its record: no action is written without one.
-  for (const rows of logs.values()) {
-    for (const id of rows.keys()) {
-      if (/^(open|init|store)-/.test(id) && !counts.has(id)) return fail(`row without a record action=${id}`);
-    }
-  }
-  // On Linux every reused call locks with the native flock. Only a call that did not get to its lock may have none.
-  if (process.platform === 'linux') {
-    for (const r of recs) {
-      if (r.path !== 'reused') continue;
-      if (r.lock_bin !== null && r.lock_bin !== '/usr/bin/flock') return fail(`lock ${r.lock_bin} action=${r.action}`);
-      if (r.lock_bin === null && r.end === 'ok') return fail(`no native lock action=${r.action}`);
-    }
-  }
-}
-
-// Calls of the staged launcher get an action id here. Each one is reused or launched for real, and is recorded once. Every other call is unchanged.
 function _wrappedExecFile(bin, args, opts, cb) {
   if (typeof opts === 'function') { cb = opts; opts = {}; }
   const useInproc = process.env.CI_OLD_SUITE !== '1' && process.env.T3_WF_NODE_ISOLATED !== '1';
-  if (oblStagedHome && bin === path.join(oblStagedHome, '.local', 'bin', 'obl') && Array.isArray(args)) {
-    // Every call of the staged launcher gets an action id. An open and a direct store init always get a fresh one, even when the caller gave one.
-    // A store append keeps the id it was given, and gets a fresh one only when it has none.
-    const env = Object.assign({}, opts && opts.env ? opts.env : process.env);
-    const keepsId = args.length === 2 && args[0] === 'store' && args[1] === 'append' && !!env.OBL_ACTION_ID;
-    if (!keepsId) env.OBL_ACTION_ID = (args[0] === 'open' ? 'open' : args[1] === 'init' ? 'init' : 'store') + '-' + _oblCrypto.randomUUID();
-    const callOpts = Object.assign({}, opts, { env });
-    if (useInproc && typeof cb === 'function' && oblReuseEligible(bin, args, callOpts)) return oblReuseExec(bin, args, callOpts, cb, !keepsId);
-    return oblRealExec(bin, args, callOpts, cb, !keepsId);
-  }
   if (useInproc && typeof cb === 'function') {
     const child = require(path.join(path.dirname(process.argv[3]), 'fixture_launch.js')).launch(bin, args, opts, cb);
     if (child) return child;
-    // The public stand-in gh (test_merge_gate_public_patch.py, PUB_GH_CFG set): its PATH wrapper is first on PATH, so the ghDir check below misses it. The first
-    // call per worker is real. A routed call (repository, compare, compare-diff) is answered by public_gh.js in-process, logged to PUB_GH_CALLS as its CLI logs it.
-    // Any other call, or a call with input or a short timeout, stays real.
-    if (bin === 'gh' && process.env.PUB_GH_CFG && plainCall(opts) && isPublicGhWrapper() && pubGh.routeOf(args)) {
-      if (!_inprocState.pubgh) { _inprocState.pubgh = true; return _realChildProcess.execFile(bin, args, opts, cb); }
-      // A diff answer over maxBuffer makes the real execFile fail, so that call goes real before anything is logged or moved.
-      if (pubGh.routeOf(args) === 'compare-diff') {
-        let big = false;
-        try { const c = JSON.parse(fs.readFileSync(process.env.PUB_GH_CFG, 'utf8')); big = typeof c.patch === 'string' && Buffer.byteLength(c.patch) > ((opts && opts.maxBuffer) || 1048576); } catch (e) { big = true; }
-        if (big) return _realChildProcess.execFile(bin, args, opts, cb);
-      }
-      fs.appendFileSync(process.env.PUB_GH_CALLS, JSON.stringify(args) + '\n');
-      setImmediate(() => {
-        let ans;
-        try { ans = pubGh.answer(args, process.env); } catch (e) { ans = { code: 1, stdout: '', stderr: String(e && e.message) + '\n' }; }
-        if (ans.code === 0) return cb(null, ans.stdout, ans.stderr);
-        return cb(Object.assign(new Error(`Command failed: ${bin} ${args.join(' ')}\n${ans.stderr}`), { code: ans.code, killed: false }), ans.stdout, ans.stderr);
-      });
-      return { stdin: { on() {}, write() { return true; }, end() {} }, kill() { return true; } };
-    }
-    // The public wrapper's fallback: a call public_gh.js does not route goes on to the shared stand-in gh. The first call per worker is real. After that, the same logs
-    // and state changes happen in-process, in the CLI's order: PUB_GH_CALLS first, then the stand-in's own log and state (_runFakeGhInproc). Anything not exactly known is real.
-    if (bin === 'gh' && process.env.PUB_GH_CFG && plainCall(opts) && isPublicGhWrapper() && pubGh.routeOf(args) === null && pubGhFallbackOk(args, opts)) {
-      if (!_inprocState.pubghNext) { _inprocState.pubghNext = true; return _realChildProcess.execFile(bin, args, opts, cb); }
-      fs.appendFileSync(process.env.PUB_GH_CALLS, JSON.stringify(args) + '\n');
-      setImmediate(() => {
-        let r;
-        try { r = _runFakeGhInproc(args); } catch (e) { r = { code: 1, stdout: '', stderr: String(e && e.message) + '\n' }; }
-        const code = r.code === null || r.code === undefined ? 1 : r.code;
-        if (code === 0) return cb(null, r.stdout, r.stderr);
-        return cb(Object.assign(new Error(`Command failed: ${bin} ${args.join(' ')}\n${r.stderr}`), { code, killed: false }), r.stdout, r.stderr);
-      });
-      return { stdin: { on() {}, write() { return true; }, end() {} }, kill() { return true; } };
-    }
     if (bin === 'gh' && (process.env.PATH || '').split(path.delimiter)[0] === ghDir) {
       if (!_inprocState.gh) { _inprocState.gh = true; return _realChildProcess.execFile(bin, args, opts, cb); }
       return _asyncReply(cb, () => _runFakeGhInproc(args));
@@ -1894,28 +1448,6 @@ function _wrappedExecFile(bin, args, opts, cb) {
       };
       return { stdin: { on() {}, write(c) { inp += String(c); }, end(c) { finish(c); } }, kill() { return true; } };
     }
-    // The churn judge (CHANGE_CHURN_BIN) for `churn`: the round JSON comes on stdin, and the queue is used up in order, as the script does.
-    if (bin === churnPath && plainCall(opts) && Array.isArray(args) && args.length === 1 && args[0] === 'churn' &&
-        fs.readFileSync(churnPath, 'utf8') === churnText) {
-      if (!_inprocState.churn) { _inprocState.churn = true; return _realChildProcess.execFile(bin, args, opts, cb); }
-      let inp = '';
-      let ended = false;
-      const finish = (c) => {
-        if (ended) return;
-        ended = true;
-        if (c !== undefined) inp += String(c);
-        setImmediate(() => {
-          fs.appendFileSync(churnCalls, JSON.stringify({ args, input: inp }) + '\n');
-          const q = fs.readFileSync(churnQueue, 'utf8').split('\n').filter(Boolean);
-          const word = q.length ? q.shift() : fs.readFileSync(churnDefault, 'utf8').trim();
-          fs.writeFileSync(churnQueue, q.map((x) => x + '\n').join(''));
-          const out = churnOut(word);
-          if (out.code === 0) return cb(null, out.stdout, out.stderr);
-          return cb(Object.assign(new Error(`Command failed: ${bin} ${args.join(' ')}\n${out.stderr}`), { code: out.code, killed: false }), out.stdout, out.stderr);
-        });
-      };
-      return { stdin: { on() {}, write(c) { inp += String(c); }, end(c) { finish(c); } }, kill() { return true; } };
-    }
     // The op stand-in (WATCHDOG_OP_BIN) for an ordinary `read`: the first call per worker is real, and so is every call opPlan does not know (fail, shim, a missing mode).
     if (bin === opFake && plainCall(opts) && opFakeIntact()) {
       if (!_inprocState.op) { _inprocState.op = true; return _realChildProcess.execFile(bin, args, opts, cb); }
@@ -1970,7 +1502,6 @@ const _wrappedRequire = (id) => (id === 'node:child_process' || id === 'child_pr
 const globals = { T3, Effect, Schema, Option, setTimeout: heldSetTimeout, clearTimeout: heldClearTimeout, require: _wrappedRequire };
 const harnessDir = path.resolve(wfDir, '../../dot_local/share/agent-harness');
 const loadedScenarioMods = new Map();
-const harnessOverrides = new Map();
 function moduleFileSig(resolvedPath) {
   const st = fs.statSync(resolvedPath, { bigint: true });
   return `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
@@ -1988,92 +1519,15 @@ function loadScenarioTs(filePath) {
   loadedScenarioMods.set(resolved, { sig, mod });
   return mod;
 }
-globals.__loadHarnessFile = (rel) => {
-  const resolved = path.resolve(harnessDir, rel);
-  const sig = moduleFileSig(resolved);
-  const mod = loadScenarioTs(resolved);
-  if (rel === 'workflow_clients/github-merge.ts') {
-    const hit = harnessOverrides.get(rel);
-    if (hit && hit.sig === sig) return hit.mod;
-    const tls = require('node:tls');
-    const wrapped = {
-      ...mod,
-      submitStandingMerge: (run, opts) => {
-        const hasCallerTransport = opts && (opts.host !== undefined || opts.port !== undefined || opts.connectSocket !== undefined);
-        if (hasCallerTransport) return mod.submitStandingMerge(run, opts);
-        const cfg = script.standingMergeTls;
-        if (!cfg || !Number.isInteger(cfg.port) || cfg.port < 1 || cfg.port > 65535 || !cfg.ca) {
-          return Promise.resolve({
-            code: 1,
-            stdout: '',
-            stderr: 'standing-transport-unavailable: harness loopback TLS not configured',
-          });
-        }
-        const host = cfg.host ?? '127.0.0.1';
-        return mod.submitStandingMerge(run, {
-          ...opts,
-          host,
-          port: cfg.port,
-          getToken: async () => (cfg.token !== undefined ? cfg.token : 'harness-standing-token'),
-          connectSocket: () =>
-            new Promise((resolve, reject) => {
-              const s = tls.connect({ host, port: cfg.port, ca: cfg.ca, timeout: 15_000 });
-              const cleanup = () => {
-                s.off('timeout', onTimeout);
-                s.off('secureConnect', onSecure);
-                s.off('error', onError);
-              };
-              const onTimeout = () => {
-                cleanup();
-                s.destroy();
-                reject(new Error('loopback-tls-connect-timeout'));
-              };
-              const onSecure = () => {
-                cleanup();
-                resolve(s);
-              };
-              const onError = (err) => {
-                cleanup();
-                reject(err);
-              };
-              s.once('timeout', onTimeout);
-              s.once('secureConnect', onSecure);
-              s.once('error', onError);
-            }),
-        });
-      },
-    };
-    harnessOverrides.set(rel, { sig, mod: wrapped });
-    return wrapped;
-  }
-  if (rel !== 'workflow_clients/review-jobs.ts') return mod;
-  const hit = harnessOverrides.get(rel);
-  if (hit && hit.sig === sig) return hit.mod;
-  const standingStage = (stage) => stage.startsWith('diff-review-') || stage.startsWith('plan-check-') || stage.startsWith('scope-fit-') || stage.startsWith('scope-excl-');
-  const wrapped = { ...mod, readReviewJobs: async (id, stages) => !script.useRealReviewJobs && stages.some(standingStage)
-    ? fixtureJobs(mod, id, stages) : mod.readReviewJobs(id, stages) };
-  harnessOverrides.set(rel, { sig, mod: wrapped });
-  return wrapped;
-};
-
+globals.__loadHarnessFile = (rel) => loadScenarioTs(path.resolve(harnessDir, rel));
 const loadModule = require(process.argv[3]).scenarioLoader(globals);
 const stewardsMod = loadModule(path.join(wfDir, 'stewards.ts'), globalsFor(path.join(wfDir, 'stewards.ts')));
-// Every caller of the loaded stewards module (tick, test_coordinator_clear and the scan scenarios) gets the real launcher staged before its first scan.
-// The scan itself is the unchanged export; only the readiness call is added in front of it.
-const _stewardsScanCandidates = stewardsMod.scanCandidates;
-stewardsMod.scanCandidates = function scanCandidatesStagedFirst(now) {
-  if (oblLivenessOn()) ensureOblStaged();
-  return _stewardsScanCandidates(now);
-};
-const mergeGateMod = loadScenarioTs(path.join(wfDir, 'merge-gate.ts'));
-const changeMod = loadScenarioTs(path.join(wfDir, 'change.ts'));
 loadScenarioTs(path.join(wfDir, 'vouch.ts'));
 loadScenarioTs(path.join(wfDir, 'decision.ts'));
 // coordinator-clear reads its retry and poll delays when it loads (5 minutes and 5 seconds in the workflow). Zero here, so its loops run at once in the tests.
 process.env.COORDINATOR_CLEAR_RETRY_MS = '0';
 process.env.COORDINATOR_CLEAR_VERIFY_POLL_MS = '0';
 const coordinatorClearMod = loadScenarioTs(path.join(wfDir, 'coordinator-clear.ts'));
-const stageLimitsMod = globals.__loadHarnessFile('workflow_clients/stage-limits.ts');
 
 // One run of a registered workflow: a fresh journal (names unique within the run), the agent calls it made returned beside the result.
 function run(name, payload) {
@@ -2091,189 +1545,12 @@ function run(name, payload) {
 
 // The same, for a workflow that awaits a command: the result is the awaited value.
 // Every run gets a T3 run id and the body receives it as its second argument (`{ id }`), as T3 does; it is returned so a scenario can hand the same id to `endOfRun`.
-// The two recorded reviewers' models, as they ran on 2026-12-14. Clean runs replay them.
-const recordedReadings = [{ model: 'claude-opus-5-5' }, { model: 'gemini-4-neon-medium' }];
-// The stand-in controls only raw step and job inputs. The real reader still
-// projects the roster and the workflow checks every job, packet and answer.
-const recordedRuns = new Map();
-// Translate the existing decoded calls to the server's job shape. The provider
-// bindings below come from the same recorded host jobs as the fixture readings.
-function saveCleanRun(workflow, runName, journal, outcomes) {
-  const at = (n) => new Date(Date.UTC(2026, 11, 14, 0, 0, n)).toISOString();
-  let n = 0;
-  const steps = Object.entries(journal).map(([name, result]) => ({
-    name, result, kind: 'step', status: 'completed', attempts: 1, startedAt: at(n++), endedAt: at(n++),
-  }));
-  const seats = JSON.parse(journal['load-seat-models'].json);
-  const threads = {};
-  const seatForReviewStage = (name) => seats.reviewers.find((r) => {
-    for (const p of ['diff-review-', 'plan-check-', 'scope-fit-plan-', 'scope-excl-plan-', 'scope-fit-adopt-', 'scope-excl-adopt-', 'scope-fit-merge-', 'scope-excl-merge-']) {
-      if (name === p + r.name || name.startsWith(p + r.name + '-f') || name.startsWith(p + r.name + '-r')) return true;
-    }
-    return false;
-  });
-  for (const [name, response] of Object.entries(outcomes)) {
-    const seat = response.outcome === 'done' ? seatForReviewStage(name) : null;
-    if (!seat) continue;
-    const threadId = response.thread.threadId;
-    const providerInstanceId = seat.instanceId;
-    // Adapter dispatch scenarios deliberately route both seats through one provider.
-    // Replay the recorded model for each reviewer slot without changing the dispatched instance.
-    const executedModel = recordedReadings[seats.reviewers.indexOf(seat) % recordedReadings.length].model;
-    const startedAt = at(n++), endedAt = at(n++);
-    steps.push({ name, threadId, kind: 'agent', status: 'completed', attempts: 1, startedAt, endedAt, result: response.value });
-    threads[name] = { thread: { threadId, providerInstanceId, runCount: 1 },
-      recentRuns: [{ runId: workflow + '-' + threadId, status: 'completed', providerInstanceId, executedModel, startedAt, completedAt: endedAt }] };
-  }
-  for (const step of steps) {
-    if (step.name.startsWith('check-review-deferrals')) {
-      step.startedAt = at(n++); step.endedAt = at(n++);
-    }
-  }
-  recordedRuns.set(workflow, { name: runName, steps, threads });
-}
-
-// Gate-only scenarios already supply explicit votes. Keep overrides out of the
-// source journal so a changed verdict or a missing pin cannot repair itself.
-function cleanGateInput(defaults, over) {
-  const workflowId = 'fixture-' + recordedRuns.size;
-  const { head, baseSha, reviewSource, tree, liveRequirements } = { reviewSource: { kind: 'full' }, tree: 'c'.repeat(40), liveRequirements: [], ...defaults, ...over };
-  const adopted = reviewSource?.kind === 'adopt';
-  const reviewers = defaults.expectedReviewers.map((name, i) => ({ name, instanceId: seatModels.reviewers[i % seatModels.reviewers.length].instanceId }));
-  const journal = { 'load-seat-models': { ok: true, json: JSON.stringify({ reviewers }) },
-    'write-change-record': { ok: true, path: '', detail: 'written', tree, head, baseSha, liveRequirements } };
-  if (adopted) journal['check-adopt-preconditions'] = { ok: true, baseSha, pinnedHead: head };
-  else {
-    journal['check-worktree-preconditions'] = { ok: true, baseSha };
-    journal['commit-work'] = { ok: true, head };
-  }
-  const outcomes = {};
-  const reviews = defaults.reviews.map((v) => {
-    const stage = 'diff-review-' + v.name, threadId = workflowId + '-' + v.name;
-    const value = { verdict: v.verdict, findings: adopted ? v.findings.join('\\n') : v.findings, notes: v.notes || '', deferrals: [] };
-    outcomes[stage] = { outcome: 'done', value, thread: { threadId } };
-    return { ...v, notes: value.notes, voteSource: { stage, threadId, output_sha256: sha256(JSON.stringify(value)) } };
-  });
-  saveCleanRun(workflowId, defaults.name, journal, outcomes);
-  return { ...defaults, workflowId, tree, reviewSource, reviews, reviewFixRounds: 0, fixRounds: 0, ...over };
-}
-function fixtureJobs(module, workflow, stages) {
-  const writing = curWorkflow === 'change' && workflow === curRunId;
-  if (writing) {
-    const journal = { ...script.replayJournal, ...script.journal };
-    const outcomes = { ...script.agentReplay, ...script.agentOutcomes };
-    saveCleanRun(workflow, null, journal, outcomes);
-  }
-  const saved = recordedRuns.get(workflow);
-  if (!saved) return { ok: false, reason: 'No recorded run' };
-  const run = { runId: workflow, workflow: 'change', status: writing ? 'running' : 'completed',
-    result: writing ? null : { name: saved.name, outcome: 'completed' } };
-  const plan = module.planReviewReads(JSON.stringify({ run, steps: saved.steps }), workflow, stages);
-  if (!plan.ok) return plan;
-  return { ok: true, familyByModel: module.executedFamilies(), journal: plan.journal, reads: stages.map((stage) => ({ stage, threadRead: saved.threads[stage] })) };
-}
-
 let runIdSeq = 0;
-// The real obl launcher and its kernel are staged into a scratch HOME before its first Watchdog read, and the store is made by the real `obl store init`.
-// Nothing falls back to an installed command, home or store: the launcher runs from this scratch HOME only. A change run never stages (part one has no store caller in change).
-let oblStagedHome = null;
-let oblStagedCanon = null;
-// The values this harness set itself. A scenario's own value differs from these and is kept, so a deliberate negative or isolated case still holds.
-const oblHarnessSet = {};
-function stageOblEnv(name, value) {
-  const cur = process.env[name];
-  if (cur === undefined || cur === '' || cur === oblHarnessSet[name]) process.env[name] = value;
-  oblHarnessSet[name] = value;
-}
-// The Watchdog reads the store only while its liveness check is on. This is the same test stewards.ts makes (watchdogCheckOff, with its watchdogEnvFile and
-// scalarOf), read at every scan: off when the process env says exactly 0, or when the last watchdog.env line for the name, read the way scalarOf reads it, says 0.
-// stewards.ts does not export these, so they are copied here unchanged; stewards.ts is not edited. readOpenGates always returns an object, so this switch is the whole gate for the store read.
-function oblScalarOf(rest) {
-  const quoted = /^(["'])(.*?)\1\s*(?:#.*)?$/.exec(rest.trim());
-  if (quoted) return quoted[2].trim();
-  const bare = rest.replace(/(^|\s)#.*$/, '').trim();
-  return bare === 'null' || bare === '~' ? '' : bare;
-}
-function oblWatchdogEnvFile() {
-  const out = {};
-  try {
-    const file = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'agent-harness', 'watchdog.env');
-    for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
-      const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/.exec(line);
-      if (m) out[m[1]] = oblScalarOf(m[2]);
-    }
-  } catch (e) {
-    // no file: nothing is set there
-  }
-  return out;
-}
-function oblLivenessOn() {
-  const name = 'STEWARD_WATCHDOG_LIVENESS';
-  return !((process.env[name] ?? '').trim() === '0' || (oblWatchdogEnvFile()[name] ?? '').trim() === '0');
-}
-// The single readiness path. It stages the launcher (mode 0700) and its three kernel files, then runs the real `obl store init` once per home, and
-// checks its output, the marker, the store and the one log row for its action id. Each step's record goes to obl-reuse.jsonl when it settles.
-function ensureOblStaged() {
-  const home = process.env.HOME;
-  if (oblStagedHome === home) return;
-  const repoDir = path.join(wfDir, '../..');
-  const bin = path.join(home, '.local', 'bin');
-  const kernel = path.join(home, '.local', 'share', 'agent-harness', 'obligation_kernel');
-  const scratchLog = path.join(process.env.XDG_STATE_HOME, 'agent-harness', 'obl.jsonl');
-  // The scratch log and the scratch launcher are the defaults. The Watchdog reads WATCHDOG_OBL_BIN, so it gets the scratch launcher, never a bare `obl`.
-  stageOblEnv('OBL_LOG', scratchLog);
-  stageOblEnv('WATCHDOG_OBL_BIN', path.join(bin, 'obl'));
-  // A log override from a scenario must stay inside this scratch state.
-  if (process.env.OBL_LOG && !path.resolve(process.env.OBL_LOG).startsWith(tmpRoot + path.sep)) throw new Error('OBL_LOG escapes the scratch state: ' + process.env.OBL_LOG);
-  // The Watchdog launcher and the scratch home and state must also stay in scratch. No scenario sets them outside it (checked by grep).
-  for (const [name, v] of [['WATCHDOG_OBL_BIN', process.env.WATCHDOG_OBL_BIN], ['HOME', process.env.HOME], ['XDG_STATE_HOME', process.env.XDG_STATE_HOME]]) {
-    if (v && !path.resolve(v).startsWith(tmpRoot + path.sep)) throw new Error(name + ' escapes the scratch state: ' + v);
-  }
-  // A lookup of `obl` by name must not reach an installed command. A refusing stub goes second on PATH, so the first entry (gh's stand-in) keeps its place,
-  // and every other PATH directory stays. The launcher and the Watchdog use absolute scratch paths, so the stub is only a fail-closed backstop.
-  const blockDir = path.join(tmpRoot, 'obl-block-bin');
-  fs.mkdirSync(blockDir, { recursive: true });
-  fs.writeFileSync(path.join(blockDir, 'obl'), '#!/bin/sh\necho "EXECUTION-FAILURE blocked-name-lookup" >&2\nexit 3\n', { mode: 0o700 });
-  const pathDirs = (process.env.PATH || '').split(path.delimiter).filter((d) => d !== '');
-  if (!pathDirs.includes(blockDir)) pathDirs.splice(Math.min(1, pathDirs.length), 0, blockDir);
-  process.env.PATH = pathDirs.join(path.delimiter);
-  fs.mkdirSync(bin, { recursive: true });
-  fs.mkdirSync(kernel, { recursive: true });
-  fs.copyFileSync(path.join(repoDir, 'dot_local', 'bin', 'executable_obl'), path.join(bin, 'obl'));
-  fs.chmodSync(path.join(bin, 'obl'), 0o700);
-  for (const f of ['cli.ts', 'kernel.ts', 'validate.ts', 'flock.ts', 'grants-store.ts', 'standing.ts', 'owner-answers.ts']) {
-    fs.copyFileSync(path.join(repoDir, 'dot_local', 'share', 'agent-harness', 'obligation_kernel', f), path.join(kernel, f));
-  }
-  // The staging init always writes the scratch log; a scenario's own log override applies to its actions, not to this preparation.
-  const initId = 'init-' + _oblCrypto.randomUUID();
-  const initEnv = { HOME: home, PATH: process.env.PATH, XDG_STATE_HOME: process.env.XDG_STATE_HOME, OBL_LOG: scratchLog, OBL_ACTION_ID: initId };
-  const rec = { action: initId, op: 'store init', path: 'real', issued: true, log: scratchLog, lock_bin: null, lock_ms: null };
-  try {
-    const out = execFileSync(path.join(bin, 'obl'), ['store', 'init'], { env: initEnv, cwd: home, encoding: 'utf8' });
-    if (out !== 'STORE initialized\n') throw new Error('obl store init did not initialize: ' + out);
-    // Readback: the store and marker exist, and the log holds exactly one initialized row for this init.
-    const stateDir = path.join(process.env.XDG_STATE_HOME, 'agent-harness');
-    for (const f of ['obl-items.installed', 'obl-items.jsonl']) {
-      if (!fs.existsSync(path.join(stateDir, f))) throw new Error('obl store init left no ' + f);
-    }
-    const initRows = fs.readFileSync(scratchLog, 'utf8').split('\n').filter((l) => l !== '').map((l) => JSON.parse(l)).filter((r) => r.cmd === 'store' && r.verdict === 'initialized' && r.action_id === initId);
-    if (initRows.length !== 1) throw new Error('obl store init wrote ' + initRows.length + ' initialized log rows for ' + initId);
-  } catch (e) {
-    oblReuseRecord(Object.assign({}, rec, { end: 'failed' }));
-    throw e;
-  }
-  oblReuseRecord(Object.assign({}, rec, { end: 'ok' }));
-  oblStagedCanon = { bin: fs.realpathSync(path.join(bin, 'obl')), kernel: fs.realpathSync(kernel) };
-  oblStagedHome = home;
-}
-
-
 // The T3 id each run ended under, keyed by its Plane claim run id. A replay of that run's journal without an explicit id runs under the same T3 id, so its obligation journal is found.
 const replayRunIds = new Map();
 async function runAsync(name, payload, explicitRunId) {
   const wf = registered.find((w) => w.name === name);
   if (!wf) throw new Error(`${name} workflow not registered`);
-  if (name === 'watchdog-hourly' && oblLivenessOn()) ensureOblStaged();
   script.journal = {};
   script.agentOutcomes = {};
   seenSteps = new Set();
@@ -2286,14 +1563,6 @@ async function runAsync(name, payload, explicitRunId) {
   curRunId = runId;
   try {
     const result = await runEffectSync(wf.body(payload, { id: runId }));
-    if (name === 'change' && result.outcome === 'completed' && recordedRuns.has(runId)) {
-      const saved = recordedRuns.get(runId);
-      saved.name = result.name;
-      const write = script.journal['write-change-record'] ?? script.replayJournal?.['write-change-record'];
-      if (write && !saved.steps.some((s) => s.name === 'write-change-record')) {
-        saved.steps.push({ name: 'write-change-record', kind: 'step', status: 'completed', result: write });
-      }
-    }
     return { result, calls: agentCalls.slice(from), runId };
   } finally {
     // keyed on the run's Plane claim run id, which is random per fresh run and kept in the journaled plane-start result, so a merged or saved copy of the journal still finds it
@@ -2387,50 +1656,11 @@ function seatFile(edit) {
   return f;
 }
 // `extra.bar` is the scenario's way to say which bar the repo has: it sets the remote and is NOT sent (the workflows take no bar from a caller).
-// Every payload gets its own Plane item (the stand-in answers any key with an open Todo item), so a run that pauses at a failed agent and never ends cannot hold the next run's item.
-// A scenario that names `planeItem` (even `undefined` or blank) gets exactly that.
-let planeItemSeq = 100;
-// A payload carries a verifyCommand that passes on a clean tree; the one test of a missing command deletes it.
-const changePayload = (repo, extra = {}) => {
-  const { bar, ...rest } = extra;
-  setBar(repo, bar || 'personal');
-  return { name: 'n' + Math.random().toString(36).slice(2, 8), project: '/registered/path', projectPath: repo, goal: 'goal', planeItem: `WORK-${++planeItemSeq}`, verifyCommand: 'git diff --check HEAD && git show --check --format= HEAD', liveRequirements: [], ...rest };
-};
-"""
-
-CHANGE_COMMON = r"""
-const repo = newRepo();
-const gitIn = (dir, ...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
-const names = (calls) => calls.map((c) => c.name);
-// Scripted replies by agent name: an exact name, or a prefix ending in `*`; a function gets (name, opts, ctx); ctx.worktreePath is the folder the agent works in. Anything else answers as a passing reviewer.
-function scripted(map) {
-  script.reply = (name, opts, ctx) => {
-    for (const [k, v] of Object.entries(map)) {
-      if (name === k || (k.endsWith('*') && name.startsWith(k.slice(0, -1)))) return typeof v === 'function' ? v(name, opts, ctx) : v;
-    }
-    return passReply(name);
-  };
-}
-// What a builder does in the worktree it was given: write a file, and commit it unless told to leave it.
-const writes = (file, text = 'x\n', commit = true) => (name, opts, ctx) => {
-  const dir = ctx.worktreePath;
-  fs.writeFileSync(path.join(dir, file), text);
-  if (commit) { gitIn(dir, 'add', '-A'); gitIn(dir, 'commit', '-m', `write ${file}`); }
-  return `built ${file}`;
-};
-const recordOf = (res) => JSON.parse(fs.readFileSync(res.summary.match(/Change record: (\S+)/)[1], 'utf8'));
-const recordFileFor = (name) => path.join(tmpState, 'agent-ops', 'change-records', `${name}.json`);
-const endRows = (name) => logRows().filter((r) => r.workflow === 'change' && r.run === name && r.stage === 'end').map((r) => r.outcome);
-const reset = () => { script.replayJournal = null; script.agentReplay = null; script.manualPlanFile = false; script.reply = passReply; script.answer = () => 'approve'; script.reason = () => 'a stated reason'; script.fails = () => null; asks.length = 0; fs.writeFileSync(churnCalls, ''); fs.writeFileSync(churnQueue, ''); setChurnDefault('churn'); setIntentMode('pass'); setCs('clean'); setVouch('ok'); };
-const done = async (payload) => { const r = await runAsync('change', payload); dropWorktree(repo, r.result); return r; };
-const artifactOf = (name) => path.join(os.tmpdir(), `t3-change-${name}-intent.md`);
 """
 
 WATCHDOG_SETUP = r"""
 runScenario(async () => {
 const WD = 'watchdog-hourly';
-// Cluster pods export NODE_COMPILE_CACHE, which makes oblReuseEligible reject every inherited-env store call; drop only that inherited key for this scratch scenario so staged obl calls reuse the worker (node_worker resets process.env per scenario).
-delete process.env.NODE_COMPILE_CACHE;
 // Every command timer of the watchdog is the test's from here on: a stand-in that starts slowly on a loaded machine cannot be killed by a clock.
 timers.held = true;
 // A stand-in tells the test it is running by calling this server; the test waits on that call, never on the clock.
@@ -4547,7 +3777,7 @@ def run_harness(scenario, body, models=MODELS, extra=(), policy=None, approvals=
         private_tmp = Path(td) / "tmp"
         private_tmp.mkdir()
         r = node_worker.run_node(PRELUDE + body, [str(WF_DIR), str(approvals or APPROVALS), str(TS_LOADER), str(models), scenario, *extra], HANG_GUARD, {"XDG_STATE_HOME": td, "SEATS_POLICY_PATH": str(policy or SEATS / "seats.json"), "TMPDIR": str(private_tmp), "GATE_MOVERS_PATH": str(REPO / "dot_local/share/agent-harness/workflow_clients/gate-movers.json")})
-    if r.returncode != 0 or "OBL-CROSSCHECK-FAIL" in r.stderr:
+    if r.returncode != 0:
         raise AssertionError(f"{scenario} harness failed:\nSTDOUT: {r.stdout}\nSTDERR: {r.stderr}")
     return json.loads(r.stdout.strip().splitlines()[-1])
 

@@ -1,4 +1,4 @@
-// Shared bar resolution and path-recheck client for `change.ts` and `merge-gate.ts`.
+// Shared bar resolution and path-recheck client.
 // Personal profile only. Written so tests/t3-workflows/ts_loader.js can load it: every runtime export is `export function`
 // (no `export async function` or `export const`), and no standalone identifier named `ask` appears in code.
 import * as fs from "node:fs";
@@ -233,7 +233,7 @@ function logPayloadDiffers(log: BarLogFn, stage: string, repo: string, resolvedB
   }
 }
 
-/** Resolves a repository's bar (with optional `intendedPaths`) for `change.ts`, ignoring caller `bar` assertions and failing closed on missing config/remote/unknown repo. */
+/** Resolves a repository's bar (with optional `intendedPaths`), ignoring caller `bar` assertions and failing closed on missing config/remote/unknown repo. */
 export function resolveRepoBar(opts: {
   repoPath: string;
   intendedPaths?: readonly string[];
@@ -343,7 +343,7 @@ export function recheckRepoBar(opts: {
   })();
 }
 
-/** Resolves a PR's base bar and path-rule applicability for `merge-gate.ts`, verifying `projectPath`'s origin matches the PR's repo. */
+/** Resolves a PR's base bar and path-rule applicability, verifying `projectPath`'s origin matches the PR's repo. */
 export function resolvePrBar(opts: {
   prUrl: string;
   projectPath?: string;
@@ -385,7 +385,7 @@ export function resolvePrBar(opts: {
   })();
 }
 
-/** Rechecks a PR's actual changed files before merge in `merge-gate.ts`, failing closed on incomplete evidence, moved head, or unapproved scope escalation. */
+/** Rechecks a PR's actual changed files before merge, failing closed on incomplete evidence, moved head, or unapproved scope escalation. */
 export function recheckPrBar(opts: {
   prUrl: string;
   projectPath: string;
@@ -465,7 +465,7 @@ export function effectivePriorBar(rows: Array<Record<string, any>>, repo: string
   return latestRecheck || String(resolved.bar ?? "");
 }
 
-/** Verifies a prior `change` run's history in `workflows.jsonl` for `load-prior-record` in `change.ts`. */
+/** Verifies a prior `change` run's history in `workflows.jsonl`. */
 export function checkPriorRunHistory(opts: {
   logPath: string;
   name: string;

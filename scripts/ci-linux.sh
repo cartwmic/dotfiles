@@ -458,7 +458,6 @@ node_tests() {
     dot_pi/private_agent/extensions/learnings-monitor/store.test.mjs \
     dot_pi/private_agent/extensions/standing-reminder/index.test.ts || node_rc=1
   wait "$iso_pid" || node_rc=1
-  node --experimental-strip-types tests/obligation-replays/run.ts || node_rc=1
   cat "$iso_log"
   rm -f "$iso_log"
   [ "$node_rc" -eq 0 ]
@@ -542,7 +541,6 @@ python3 scripts/ci-par.py \
   tests/agent-scratch \
   tests/dotfiles-update \
   tests/pr-open \
-  tests/untested-hunks-check \
   dot_local/share/agent-alert/tests:test_core.py \
   tests/container-mode \
   tests/agent-events \
@@ -612,7 +610,6 @@ python3 scripts/ci-par.py \
   tests/initramfs-ssh-unlock \
   tests/homelab-chat \
   tests/ci-coverage \
-  tests/obligation-replays \
   tests/test-ledger \
   tests/lint-timing-waits \
   tests/issue-open \

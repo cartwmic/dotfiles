@@ -42,40 +42,6 @@
         }
       }
     },
-    "churn": {
-      "model": "liquid/d1.3-ultra-20261130",
-      "status": "active",
-      "batch_limit": 3,
-      "max_latency_ms": 5000,
-      "calibrator": {
-        "type": "identity"
-      },
-      "t_low": 0.5,
-      "t_high": 0.5,
-      "questions": {
-        "repeat": {
-          "instructions": "Do the findings of the CURRENT round substantially repeat the findings of an earlier round?",
-          "criteria": {
-            "true": "the current round's findings substantially repeat findings already raised in an earlier round",
-            "false": "the current round's findings are new or distinct rather than repeating earlier findings"
-          }
-        },
-        "oscillate": {
-          "instructions": "Does the diff of the CURRENT round reverse or undo a change made in an earlier round?",
-          "criteria": {
-            "true": "the current round's diff reverses or undoes a change made in an earlier round",
-            "false": "the current round's diff moves forward without reverting or undoing an earlier round's change"
-          }
-        },
-        "fewer": {
-          "instructions": "Are fewer problems remaining in the CURRENT round than before, or were the earlier problems resolved?",
-          "criteria": {
-            "true": "fewer problems remain in the current round or earlier problems were resolved",
-            "false": "the number and severity of unresolved problems did not decrease from earlier rounds"
-          }
-        }
-      }
-    },
     "quiet": {
       "model": "liquid/d1.3-ultra-20261130",
       "status": "active",

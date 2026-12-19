@@ -28,7 +28,6 @@ class TestSecondsRefresh(unittest.TestCase):
         root = Path(cls.tmp.name) / "repo"
         (root / "scripts").mkdir(parents=True)
         shutil.copy(REPO / "scripts/test-changed", root / "scripts/test-changed")
-        shutil.copy(REPO / "scripts/check-untested-hunks.py", root / "scripts/check-untested-hunks.py")
         shutil.copy(REPO / "scripts/commit_range.py", root / "scripts/commit_range.py")
         shutil.copy(REPO / "scripts/test-changed-seconds-refresh", root / "scripts/test-changed-seconds-refresh")
         (root / "scripts/ci-linux.sh").write_text(CI_LINUX)

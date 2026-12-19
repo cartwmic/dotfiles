@@ -128,8 +128,8 @@ echo '{"severity":"info","summary":"scratch stub triage","recommended_action":"a
                    WATCHDOG_T3_LIST_FILE=work / "workflows.json",
                    WATCHDOG_T3_PAUSED_LIST_FILE=work / "paused.json",
                    WATCHDOG_T3_ENV_LIST_FILE=work / "links.json",
-                   WATCHDOG_OBL_BIN=self.stubs / "obl", WATCHDOG_OPEN_ITEMS_BIN="/nonexistent/open-items")
-        if work.name == "obl-exit":
+                   WATCHDOG_OPEN_ITEMS_BIN="/nonexistent/open-items")
+        if work.name == "ledger-exit":
             handoffs.install(self, env)
         os.environ.clear()
         os.environ.update({k: str(v) for k, v in env.items()})
@@ -235,7 +235,7 @@ echo '{"severity":"info","summary":"scratch stub triage","recommended_action":"a
         runs = self.read("list")["runs"]
         write_json(self.work / "workflows.json", [r for r in runs if r["status"] != "skipped" or r["parentRunId"]])
         paused = self.read("list", status="paused")["runs"]
-        if self.work.name == "obl-exit":
+        if self.work.name == "ledger-exit":
             assert not paused
             paused.append(dict(runId="scratch-paused", workflow="constructed", status="paused", pauses=1))
             write_json(self.work / "questions.json", self.read("questions", kind="decision")["questions"])

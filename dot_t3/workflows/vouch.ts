@@ -45,17 +45,22 @@ import * as crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { adapterOf, effortOptionOf, harnessOfInstance, loadSeatModels, modelOf, withEffort } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { SeatModel, SeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
-import { agentCheckBin, runAgentCheckChurn, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import type { ChurnRoundInput } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
+import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { appendWorkflowRow, makeAskOwner, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { appendLineage, claimLocks, fileLockPath, folderLockPath, lineageState, nonConvergingText, peekLock, readLineage, releaseLocks, touchLocks } from "../../.local/share/agent-harness/workflow_clients/vouch-lineage.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
-import { stageLimit } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
 import { vouchVerify } from "../../.local/share/agent-harness/workflow_clients/vouch-sign-off.ts";
 
 const { workflow, step, agent } = T3;
 // The one way this workflow reaches the Coordinator thread and writes workflows.jsonl (workflow_clients/ask-owner.ts). It asks nobody today; a bare T3 `ask` is refused by tests/t3-workflows/test_ask_owner.py.
 const { notifyRunEnd, resolveThread } = makeAskOwner(T3, { Effect, Schema, runCommand }, { workflow: "vouch" });
+
+const stageMinutes = 20;
+const stageLimit = {
+  timeout: `${stageMinutes} minutes`,
+  ms: stageMinutes * 60_000,
+  line: `Time limit: ${stageMinutes} minutes for this stage, with no extension. All ${stageMinutes} were left when the stage started. No run-wide deadline shortens it.`,
+};
 
 const LEVEL_CHECKS: Record<string, string[]> = {
   "sign-off": ["recall", "precision", "facts"],
@@ -248,14 +253,6 @@ function refusedContext(p: string): string {
   if (lower.startsWith("id_")) return "an id_ key file";
   if (/token|secret|password/.test(lower)) return "a name with token, secret or password";
   return "";
-}
-
-// The churn judge over the rounds (`agent-check churn`): VOUCH_CHURN_BIN overrides it, as CHANGE_CHURN_BIN does for change.
-const churnBin = () => process.env.VOUCH_CHURN_BIN || agentCheckBin(process.env.VOUCH_AGENT_CHECK_BIN);
-
-// The findings a round gives the churn judge: every MATERIAL or untagged item of its reports, as text with its check. Trivial items are not findings.
-function findingsOf(parsed: ParsedReports | null): string[] {
-  return Object.entries(parsed?.checks ?? {}).flatMap(([c, v]) => v.items.filter((i) => i.severity !== "trivial").map((i) => `${c}: ${oneLine(i.text, 300)}`));
 }
 
 function vouchBin(): string {
@@ -532,7 +529,6 @@ workflow(
         returns: Schema.Struct({
           ok: Schema.Boolean, outcome: Schema.String, detail: Schema.String, seatsJson: Schema.String, effort: Schema.NullOr(Schema.String),
           outDir: Schema.String, realFile: Schema.String, holder: Schema.String, lockPathsJson: Schema.String, lineageBase: Schema.Number, lineageLimit: Schema.Number,
-          journaledDiff: Schema.optionalKey(Schema.Boolean), // true from the journaled churn diff on: a start step journaled without it keeps its live diff on resume
         }),
       },
       Effect.gen(function* () {
@@ -617,7 +613,7 @@ workflow(
           limit = 2 * maxRounds;
         }
         appendLog(payload.name, "start", "recorded", Date.now() - t0, { level, file: base, parallel: payload.parallel !== false, max_rounds: maxRounds, fast, reader_effort: loggedEffort, gate, ...(scoped ? { repair_mode: "scoped", ...secondLog } : {}), out_dir: folder, lineage_base: base0, ...(reason ? { lineage_reset: reason.slice(0, 300) } : {}) });
-        return { ok: true, outcome: "recorded", detail: added.out.trim().slice(0, 200), seatsJson, effort: runEffort, outDir: folder, realFile: real, holder: startHolder, lockPathsJson: JSON.stringify(wanted), lineageBase: base0, lineageLimit: limit, journaledDiff: true };
+        return { ok: true, outcome: "recorded", detail: added.out.trim().slice(0, 200), seatsJson, effort: runEffort, outDir: folder, realFile: real, holder: startHolder, lockPathsJson: JSON.stringify(wanted), lineageBase: base0, lineageLimit: limit };
       }),
     );
     if (!start.ok) {
@@ -704,32 +700,6 @@ workflow(
     let carried: { check: string; round: number; lines: string; text: string }[] = []; // TRIVIAL items no repair applied, as last reported, per check; rebuilt from step returns only
     let lineageRounds = lineageBase;
     let roundNotRun = false;
-    // The churn judge's input: one entry per round so far, oldest first. Built in the loop from each round's step returns, so a replay keeps earlier rounds.
-    let churnRounds: ChurnRoundInput[] = [];
-    const churnStep = (stepName: string, rounds: ChurnRoundInput[], isRetry: boolean) =>
-      step(
-        stepName,
-        { returns: Schema.Struct({ verdict: Schema.String, summary: Schema.String, source: Schema.String, error: Schema.optionalKey(Schema.String) }) },
-        Effect.gen(function* () {
-          const t0 = Date.now();
-          const res = yield* Effect.promise(() => runAgentCheckChurn({ bin: churnBin(), kind: "review", rounds }));
-          appendLog(payload.name, "churn", res.verdict, Date.now() - t0, {
-            round: rounds[rounds.length - 1].round,
-            source: res.source,
-            summary: res.summary,
-            ...(res.error ? { error: res.error } : {}),
-            ...(isRetry ? { retry: true } : {}),
-          });
-          return { verdict: res.verdict, summary: res.summary, source: res.source, ...(res.error ? { error: res.error } : {}) };
-        }),
-      );
-    // A judge that cannot run (source error) is retried once, as a new step; the retry's answer is the one that counts.
-    const judgeChurn = (rd: number, rounds: ChurnRoundInput[]) =>
-      Effect.gen(function* () {
-        const first = yield* churnStep(`churn-r${rd}`, rounds, false);
-        if (first.source !== "error") return first;
-        return yield* churnStep(`churn-r${rd}-retry`, rounds, true);
-      });
     while (round <= maxRounds) {
       const rd = round;
       const roundMark = yield* markStageStart(`mark-r${rd}-start`);
@@ -838,13 +808,12 @@ workflow(
               `Shared context, already copied for you: ${manifestPath} (read the manifest first; do not re-open what it already holds). ` +
               `A line-numbered copy of the file is ${prep.numberedPath}: use it for line numbers and do not run \`nl\` or \`sed\` on the report.\n`
             : "";
-          const readLim = stageLimit("vouchRead");
           yield* agent(`read-r${rd}-${r.tag}`, {
             project: payload.project,
             model: modelOf(readerSeat),
             title: `Vouch r${rd} ${r.tag}: ${payload.name}`,
             brief:
-              `Seat: Builder (small) — ${readerSeat.label}\nBar: ${payload.project} = ${payload.bar}\n${readLim.line}\n\n` +
+              `Seat: Builder (small) — ${readerSeat.label}\nBar: ${payload.project} = ${payload.bar}\n${stageLimit.line}\n\n` +
               `You are a fresh vouch reader. You wrote none of the file and have seen none of its work.\n` +
               `Your reader name is: ${r.name}\n` +
               `File to check: ${file}\n` +
@@ -864,14 +833,14 @@ workflow(
                 : `PASS means the file can go to the owner as it is for this check: no repair would change a count, a verdict, a fact or what the owner would do. ` +
                   `A FAIL with a clear repair list is a good result; do not pass a file to be kind. `) +
               `You do not record anything: the workflow does, and the file passes only when \`vouch verify\` does.`,
-            timeout: readLim.timeout,
+            timeout: stageLimit.timeout,
           });
           const done = yield* step(
             `log-r${rd}-${r.tag}`,
             { returns: Schema.Struct({ ms: Schema.Number }) },
             Effect.gen(function* () {
               const ms = Date.now() - t0.startedAtMs;
-              appendLog(payload.name, "reader", "done", ms, { round: rd, reader: r.name, checks: r.checks, path: prep.path, limit_ms: readLim.ms });
+              appendLog(payload.name, "reader", "done", ms, { round: rd, reader: r.name, checks: r.checks, path: prep.path, limit_ms: stageLimit.ms });
               touch(); // best effort: three serial readers still leave at most one agent step between refreshes
               return { ms };
             }),
@@ -958,7 +927,7 @@ workflow(
         {
           returns: Schema.Struct({
             ok: Schema.Boolean, material: Schema.Number, trivial: Schema.Number, open: Schema.Number, conflicts: Schema.Number,
-            repeatedJson: Schema.String, unappliedJson: Schema.String, launches: Schema.Number, lineageNow: Schema.Number, findingsJson: Schema.String,
+            repeatedJson: Schema.String, unappliedJson: Schema.String, launches: Schema.Number, lineageNow: Schema.Number,
           }),
         },
         Effect.gen(function* () {
@@ -1026,7 +995,7 @@ workflow(
             verdicts: rec.verdicts,
             ...(prevRepair ? { prev_repair_unapplied: prevRepair.unapplied, prev_repair_result: prevRepair.result } : {}),
           });
-          return { ok: true, material, trivial, open, conflicts: parsed?.conflicts.length ?? 0, repeatedJson: JSON.stringify(repeated), unappliedJson: JSON.stringify(unapplied), launches, lineageNow: lineageBase + rd, findingsJson: JSON.stringify(findingsOf(parsed)) };
+          return { ok: true, material, trivial, open, conflicts: parsed?.conflicts.length ?? 0, repeatedJson: JSON.stringify(repeated), unappliedJson: JSON.stringify(unapplied), launches, lineageNow: lineageBase + rd };
         }),
       );
       if (severityOn) {
@@ -1050,33 +1019,6 @@ workflow(
       if (rec.atLevel) {
         outcome = "passed";
         break;
-      }
-      // The churn judge: every round goes into its input, oldest first, with its findings and its diff from the round before (empty on round 1).
-      // From round 2 on it judges: a reversal of an earlier repair stops the run on the first reversal. progress goes on; churn and uncertain stop.
-      // The copies are the ones prepare-r${rd} archived in OUT/rN/, so the diff is between two real files.
-      // From `journaledDiff` on the diff is journaled (`churn-diff-rN`), so a replay reads the recorded diff and runs no second one.
-      const prevCopy = rd > 1 ? path.join(outDir, `r${rd - 1}`, base) : "";
-      let diffText = "";
-      if (prevCopy && start.journaledDiff) {
-        diffText = (yield* step(
-          `churn-diff-r${rd}`,
-          { returns: Schema.Struct({ diff: Schema.String }) },
-          Effect.gen(function* () {
-            return { diff: sh("diff", ["-u", prevCopy, path.join(prep.roundDir, base)]).out };
-          }),
-        )).diff;
-      } else if (prevCopy) {
-        diffText = sh("diff", ["-u", prevCopy, path.join(prep.roundDir, base)]).out; // a run journaled before journaledDiff keeps its live diff
-      }
-      const findings = JSON.parse(logged.findingsJson) as string[];
-      churnRounds = [...churnRounds, { round: rd, findings, diff: diffText, diffStat: `${changedLines(diffText)} lines changed` }];
-      if (rd >= 2) {
-        const judged = yield* judgeChurn(rd, churnRounds);
-        if (judged.verdict !== "progress") {
-          outcome = judged.source === "error" ? "churn-error" : "churn";
-          lastNote = judged.error ?? judged.summary;
-          break;
-        }
       }
       if (lineageRounds >= lineageLimit && logged.open > 0) {
         outcome = "non-converging";
@@ -1172,20 +1114,19 @@ workflow(
         ? `File: ${file}\nOnly these checks need a repair (each report ends with a numbered "Repairs" list, most serious first); the other checks passed and need nothing:\n${listed.join("\n")}\nWhere it stands: ${rec.detail}\n\n`
         : `File: ${file}\nRound ${rd} reports (each ends with a numbered "Repairs" list, most serious first): ${path.join(prep.roundDir, "checks")}\n` +
           `Verdict files for the round: ${prep.roundDir}\nWhere it stands: ${rec.detail}\n\n`;
-      const repairLim = stageLimit("vouchRepair");
       if (!scoped || (plan?.agent_items.length ?? 0) > 0) yield* agent(`repair-r${rd}`, {
         project: payload.project,
         model: modelOf(seats.builder),
         title: `Vouch repair r${rd}: ${payload.name}`,
         brief:
-          `Seat: Builder — ${seats.builder.label}\nBar: ${payload.project} = ${payload.bar}\n${repairLim.line}\n\n` +
+          `Seat: Builder — ${seats.builder.label}\nBar: ${payload.project} = ${payload.bar}\n${stageLimit.line}\n\n` +
           `You repair a file that did not pass its vouch checks. Your name is: ${repairName}. You are not its writer and not a reader.\n` +
           repairInput +
           (scoped ? `Apply only the items listed above, to ${file} in place, and nothing else. Name which finding each change fixes in your reply. ` : `Apply the repairs of every check that failed or is lacking, to ${file} in place, and nothing else. Name which finding each change fixes in your reply. `) +
           `Do not write verdict files or run vouch: the workflow records the new bytes and fresh readers check them.` +
           (scoped ? `\n\n${SCOPED_REPAIR}` : fast ? `\n\n${severityOn ? SURGICAL_REPAIR_SEVERITY : SURGICAL_REPAIR}` : "") +
           contextBlock,
-        timeout: repairLim.timeout,
+        timeout: stageLimit.timeout,
       });
       type Repaired = { changed: boolean; detail: string; held: boolean; unappliedJson: string; resultPath: string };
       const scopeCall = (): { res: ScopeOut | null; err: string } => {
@@ -1227,7 +1168,7 @@ workflow(
           const by = scoped && plan && (plan.agent_items.length === 0 || sha256(file) === sha256(preCopy)) ? `vouch-apply-${slug}-r${rd}` : repairName;
           const added = sh(vouchBin(), ["add", file, "--by", by, "--level", level]);
           const atLevel = added.code === 0 && added.out.includes(` at level ${level} (`);
-          appendLog(payload.name, "repair", atLevel ? "recorded" : "add-failed", Date.now() - repairMark.startedAtMs, { round: rd, record_ms: Date.now() - t0, ...extra, limit_ms: repairLim.ms });
+          appendLog(payload.name, "repair", atLevel ? "recorded" : "add-failed", Date.now() - repairMark.startedAtMs, { round: rd, record_ms: Date.now() - t0, ...extra, limit_ms: stageLimit.ms });
           touch();
           return { changed: atLevel, detail: added.out.trim().slice(0, 200), held: true, unappliedJson: JSON.stringify(res?.unapplied ?? []), resultPath: scoped && plan ? resultPath : "" };
         }),
@@ -1292,13 +1233,12 @@ workflow(
         if (scopedStep.needsRead) {
           const secondStart = yield* markStageStart(`mark-r${rd}-second-read-start`);
           const perCheck = checksForLevel.map((c) => `- ${c}: ${DIFF_EVIDENCE[c]}${DIFF_TAIL[c]}`).join("\n");
-          const secondLim = stageLimit("vouchSecondRead");
           yield* agent(`second-read-r${rd}`, {
             project: payload.project,
             model: modelOf(readerSeat),
             title: `Vouch r${rd} second read: ${payload.name}`,
             brief:
-              `Seat: Builder (small) — ${readerSeat.label}\nBar: ${payload.project} = ${payload.bar}\n${secondLim.line}\n\n` +
+              `Seat: Builder (small) — ${readerSeat.label}\nBar: ${payload.project} = ${payload.bar}\n${stageLimit.line}\n\n` +
               `You are a fresh vouch reader, the second read of a repair. You wrote none of the file, you did not repair it and you read none of the round's checks.\n` +
               `Your reader name is: ${secondName}\n` +
               `Repaired file (the candidate; read it, do not edit it): ${file}\n` +
@@ -1314,14 +1254,14 @@ workflow(
               `\nShared context, already copied for you: ${manifestPath} (read the manifest first; do not re-open what it already holds). ${BATCH_RULE}.\n${SNAPSHOT_POLICY}\n` +
               `\nWrite exactly one file: ${verdictPath}. It holds one row per key of ${linesFile}, each row on its own line, in this form and no other: \`Line N: CONFIRMED\` or \`Line N: WITHDRAW <one short reason>\` (\`After line N: ...\` for an inserted block). ` +
               `A key with no row counts as WITHDRAW. Write no Repairs list and no replacement text. Change nothing except that file: not the repaired file, not the copy as read, not any other file. You do not record anything: the workflow does.`,
-            timeout: secondLim.timeout,
+            timeout: stageLimit.timeout,
           });
           const logged2 = yield* step(
             `log-r${rd}-second-read`,
             { returns: Schema.Struct({ ms: Schema.Number }) },
             Effect.gen(function* () {
               const ms = Date.now() - secondStart.startedAtMs;
-              appendLog(payload.name, "reader", "done", ms, { round: rd, reader: secondName, checks: checksForLevel, path: "second-read", limit_ms: secondLim.ms });
+              appendLog(payload.name, "reader", "done", ms, { round: rd, reader: secondName, checks: checksForLevel, path: "second-read", limit_ms: stageLimit.ms });
               touch();
               return { ms };
             }),
@@ -1354,7 +1294,7 @@ workflow(
               }
               const added = sh(vouchBin(), ["add", file, "--by", scopedStep.by, "--level", level]);
               const atLevel = added.code === 0 && added.out.includes(` at level ${level} (`);
-              appendLog(payload.name, "repair", atLevel ? "recorded" : "add-failed", Date.now() - repairMark.startedAtMs, { round: rd, record_ms: Date.now() - t0, ...extra, ...sec, limit_ms: repairLim.ms });
+              appendLog(payload.name, "repair", atLevel ? "recorded" : "add-failed", Date.now() - repairMark.startedAtMs, { round: rd, record_ms: Date.now() - t0, ...extra, ...sec, limit_ms: stageLimit.ms });
               touch();
               return out({ changed: atLevel, detail: added.out.trim().slice(0, 200), held: true, unappliedJson: JSON.stringify(unapplied), resultPath }, withdrawn, withdrawnLines);
             };

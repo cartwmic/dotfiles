@@ -1,5 +1,0 @@
-#!/bin/sh
-set -e
-# obl: the obligation kernel's command line (personal only, docs/profiles.md). It runs the installed cli.ts
-# with the same node flags the replay journey uses. Exit codes: 0 pass, 1 refused, 2 bad input, 3 execution failure.
-exec node --experimental-strip-types "$HOME/.local/share/agent-harness/obligation_kernel/cli.ts" "$@"

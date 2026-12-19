@@ -295,11 +295,12 @@ def head_runs(args):
 
 
 def verify_head(repo, head, rollup):
-    """The same verifier as the merge gate. A missing or unreadable verdict refuses."""
-    cli = Path(__file__).resolve().parents[1] / "workflow_clients/github-checks-cli.ts"
+    """Run the GitHub verifier on the PR head. A missing or unreadable verdict refuses."""
+    verifier = Path(__file__).resolve().parents[1] / "workflow_clients/github-checks.ts"
     payload = json.dumps({"repo": repo, "head": head, "rollup": rollup})
     try:
-        done = subprocess.run(["node", "--experimental-strip-types", str(cli)], input=payload,
+        done = subprocess.run(["node", "--experimental-strip-types", "--input-type=module", "-e",
+                               "const { verifyStdin } = await import(process.argv[1]); await verifyStdin()", verifier.as_uri()], input=payload,
                               capture_output=True, text=True, timeout=TIMEOUT)
         verdict = json.loads(done.stdout) if done.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired, ValueError):

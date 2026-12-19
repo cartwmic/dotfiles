@@ -1,9 +1,0 @@
-[
-  {
-    "command": "7825ff45dc7ec9f7c551a40d4b542d0d5a3669ebad2a947a232a4e25abb4c5e6",
-    "kind": "static",
-    "producer": "pr-body-check",
-    "row": "S01",
-    "status": "degraded"
-  }
-]

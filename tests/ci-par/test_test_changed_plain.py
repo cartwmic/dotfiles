@@ -39,7 +39,7 @@ class PlainFixture(unittest.TestCase):
         cls.addClassCleanup(cls.tmp.cleanup)
         root = Path(cls.tmp.name) / "repo"
         (root / "scripts").mkdir(parents=True)
-        for name in ("test-changed", "check-untested-hunks.py", "commit_range.py"):
+        for name in ("test-changed", "commit_range.py"):
             shutil.copy(REPO / "scripts" / name, root / "scripts" / name)
         (root / "scripts/ci-linux.sh").write_text(CI_LINUX)
         (root / "scripts/test-changed-seconds.txt").write_text("tests/beta 99\ntests/t3-workflows 99\n")
@@ -47,8 +47,8 @@ class PlainFixture(unittest.TestCase):
             "tests/alpha/test_alpha.py": PASS, "tests/alpha/data.txt": "a\n",
             "tests/heavy/test_heavy.py": PASS,
             "tests/beta/test_beta.py": PASS,
-            "tests/t3-workflows/test_t3.py": PASS + "# reads dot_t3/workflows/change.ts\n",
-            "dot_t3/workflows/change.ts": "export {};\n",
+            "tests/t3-workflows/test_t3.py": PASS + "# reads dot_t3/workflows/vouch.ts\n",
+            "dot_t3/workflows/vouch.ts": "export {};\n",
             "tests/agent-desktop/test_ad.py": PASS,
             "tests/kgate/test_k.py": PASS,
             "tests/support/shared_lib.py": "X = 1\n",
@@ -131,7 +131,7 @@ class TestPlain(PlainFixture):
         self.assertEqual(got.stdout, "tests/alpha\ntests/beta\n")
 
     def test_t3_workflows_is_not_slow_skipped_when_a_workflow_file_changes(self):
-        self.change("dot_t3/workflows/change.ts", "export const x = 1;\n")
+        self.change("dot_t3/workflows/vouch.ts", "export const x = 1;\n")
         self.change("tests/alpha/data.txt", "e\n")
         got = self.plain()
         self.assertEqual(got.returncode, 0, got.stderr)

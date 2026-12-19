@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""gate-park (dot_local/bin/executable_gate-park), the gate-recommend shim (dot_local/bin/executable_gate-recommend) and the recommendation
+"""gate-park (dot_local/bin/executable_gate-park) and the recommendation
 ranking in open-items. Renamed from test_gate_recommend.py in gate-mover run B step B2; its cases moved here with the new outcome names.
 
 Only `t3` is faked (DECISION_T3_BIN, a shell stub that answers `workflow questions --json` from a fixture file, `thread show` for three fixed
-threads, and prints no ended runs). open-items, gate-park and gate-recommend are the real files. A second stub stands in for open-items where
+threads, and prints no ended runs). open-items and gate-park are the real files. A second stub stands in for open-items where
 gate-park's own failure is tested (OPEN_ITEMS_BIN).
 
     python3 tests/t3-workflows/test_gate_park.py -v
@@ -20,7 +20,6 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 GATE_PARK = REPO / "dot_local/bin/executable_gate-park"
-GATE_RECOMMEND = REPO / "dot_local/bin/executable_gate-recommend"
 OPEN_ITEMS = REPO / "dot_local/bin/executable_open-items"
 MOVERS = str(REPO / "dot_local/share/agent-harness/workflow_clients/gate-movers.json")
 
@@ -90,10 +89,6 @@ class GatePark(unittest.TestCase):
 
     def park(self, gate, text="Approve: the intent matches.", by=COORDINATOR, env=None, extra=()):
         argv = [sys.executable, str(GATE_PARK), gate, "--recommend", text, "--by", by, *extra]
-        return subprocess.run(argv, env=env or self.env, capture_output=True, text=True, check=False)
-
-    def shim(self, gate, text="Approve: the intent matches.", extra=(), env=None):
-        argv = [sys.executable, str(GATE_RECOMMEND), gate, "--text", text, *extra]
         return subprocess.run(argv, env=env or self.env, capture_output=True, text=True, check=False)
 
     def open_items_json(self):
@@ -223,9 +218,9 @@ class GatePark(unittest.TestCase):
         self.assertEqual(entry["also_recommended"], [])
         self.assertEqual(entry["folded_cards"], [])
 
-    def test_latest_recommendation_wins_across_gate_park_and_its_old_name(self):
+    def test_latest_recommendation_wins(self):
         self.park(GATE_KEY, text="First.")
-        self.shim(GATE_KEY, text="Second.")
+        self.park(GATE_KEY, text="Second.")
         _, entry = self.entry(GATE_KEY)
         self.assertEqual(entry["recommendation"], "Second.")
 
@@ -242,31 +237,8 @@ class GatePark(unittest.TestCase):
         _, entry = self.entry(GATE_KEY)
         self.assertEqual(entry["recommendation"], "Card text from the run.")
 
-    def test_the_shim_records_through_gate_park(self):
-        done = self.shim(GATE_KEY, text="Coordinator says approve.", extra=["--by", "thread-live"])
-        self.assertEqual(done.returncode, 0, done.stderr)
-        rows = [row for row in self.rows() if row["outcome"] == "gate-recommended"]
-        self.assertEqual([(row["by"], row["source"], row["text"]) for row in rows], [("thread-live", "gate-park", "Coordinator says approve.")])
-
-    def test_the_shim_defaults_by_to_the_coordinator_thread(self):
-        done = self.shim(GATE_KEY)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual([row["by"] for row in self.rows()], [COORDINATOR])
-
-    def test_the_shim_without_a_coordinator_id_or_by_is_a_usage_error_and_a_row(self):
-        (self.state / "agent-ops" / "coordinator-thread-id").unlink()
-        done = self.shim(GATE_KEY)
-        self.assertEqual(done.returncode, 64, done.stderr)
-        self.assertEqual(self.outcomes(), [("gate-park-usage", GATE_KEY)])
-
-    def test_the_shim_refuses_a_bad_argument_with_gate_parks_usage_row(self):
-        done = self.shim(GATE_KEY, extra=["--no-such-flag"])
-        self.assertEqual(done.returncode, 64, done.stderr)
-        self.assertEqual(self.outcomes(), [("gate-park-usage", None)])
-
-    def test_gate_park_and_gate_recommend_are_listed_in_the_personal_profile_files(self):
+    def test_gate_park_is_listed_in_the_personal_profile_files(self):
         ignore = (REPO / ".chezmoiignore").read_text(encoding="utf-8")
-        self.assertIn(".local/bin/gate-recommend", ignore)
         self.assertIn(".local/bin/gate-park", ignore)
         profiles = (REPO / "docs/profiles.md").read_text(encoding="utf-8")
         self.assertIn(".local/bin/gate-park", profiles)

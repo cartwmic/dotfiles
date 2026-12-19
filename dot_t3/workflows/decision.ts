@@ -36,7 +36,7 @@ const SWITCH_KEY = "decision-inbox";
 const RAW_MAX = 80;
 const THREAD_ID_SHAPE = /^[A-Za-z0-9._:-]{1,200}$/;
 const BY_MAX = 80;
-// A link is checked the way real T3 checks it: `URL.parse` (null on a bad url) and an http or https protocol. `node:url` loads in the workflow sandbox, as in change.ts.
+// A link is checked the way real T3 checks it: `URL.parse` (null on a bad url) and an http or https protocol. `node:url` loads in the workflow sandbox.
 // Anything that fails is dropped: it costs a link on the card, never the card.
 function linkOk(url: string): boolean {
   const p = URL.parse(url)?.protocol;

@@ -490,7 +490,7 @@ class SplitOrdinarySpecsAndHelpersTest(unittest.TestCase):
             else:
                 i += 1
         l1, l2, l3 = mod.split_ordinary_specs(ordinary)
-        self.assertEqual((len(ordinary), len(l1), len(l2), len(l3)), (148, 71, 68, 9))
+        self.assertEqual((len(ordinary), len(l1), len(l2), len(l3)), (146, 67, 70, 9))
         self.assertEqual(set(l3), set(mod.POOL_LEG_3_SUITES))
         self.assertIn("tests/shx", l3)
         self.assertNotIn("tests/shx", l1)
@@ -925,22 +925,14 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         r = subprocess.run([sys.executable, str(RUNNER), *args], cwd=self.root, env=env, capture_output=True, text=True, timeout=120)
         return r.returncode, r.stdout + r.stderr
 
-    def test_native_launch_promotes_standing_approval_without_moving_any_test(self):
-        # One slot makes the launch order observable through actual test execution.
-        # Include the required public cases and the live notice in discovery.
-        standing = "test_standing_approval_journey.Order.test_standing"
-        waiver = "test_obligation_waiver_journey.Order.test_waiver"
-        gate = "test_t3_workflows_gate_and_watchdog.T3WorkflowsTests.test_gate_other"
-        bars = "test_bars.B.test_b"
+    def test_native_launch_keeps_crash_first_and_runs_the_retained_suites_in_weight_order(self):
         public = self.mod.PUBLIC_FIXTURE_IDS
-        self._assert_native_launch({1: [standing, waiver, gate, public[0]],
-                                    2: [self.mod.CRASH_ID, *public[1:], bars]})
-
-        # Adding suites can move the journey to worker 2. Its crash case still leads.
-        radius = "test_review_radius.Order.test_radius"
-        obligation = "test_obligation_gate_journey.Order.test_1"
-        self._assert_native_launch({1: [obligation, waiver, radius, public[0], bars],
-                                    2: [self.mod.CRASH_ID, standing, gate, *public[1:]]})
+        self._assert_native_launch({
+            1: ["test_t3_workflows_gate_and_watchdog.T3WorkflowsTests.test_gate_other",
+                "test_decision.Order.test_card", public[0], "test_coordinator_clear.Order.test_clear",
+                *public[1:], "test_bars.B.test_b"],
+            2: [self.mod.CRASH_ID],
+        })
 
     def _assert_native_launch(self, expected):
         modules = {}

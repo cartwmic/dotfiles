@@ -1,4 +1,24 @@
 {{ if eq .profile "personal" -}}
+# Retired personal governance commands, workflow clients and workflows.
+.local/bin/gate-recommend
+.local/bin/obl
+.local/bin/owner-answers
+.local/share/agent-harness/agent_check/gold/intent-preservation-plan.jsonl
+.local/share/agent-harness/agent_check/usecases/churn.py
+.local/share/agent-harness/obligation_kernel
+.local/share/agent-harness/seats/seat_bind.py
+.local/share/agent-harness/workflow_clients/github-checks-cli.ts
+.local/share/agent-harness/workflow_clients/review-acceptance.ts
+.local/share/agent-harness/workflow_clients/review-jobs.ts
+.local/share/agent-harness/workflow_clients/review-radius.ts
+.local/share/agent-harness/workflow_clients/review-reconcile.ts
+.local/share/agent-harness/workflow_clients/spotter-slices.ts
+.local/share/agent-harness/workflow_clients/spotter-spotlight.ts
+.local/share/agent-harness/workflow_clients/stage-limits.ts
+.local/share/agent-harness/workflow_clients/suite-proof.ts
+.t3/workflows/change.ts
+.t3/workflows/merge-gate.ts
+
 # Retired 2026-11-03: update_claude_settings.sh (wrote ANTHROPIC_AUTH_TOKEN and a z.ai base URL) and reset_claude_settings.sh
 # (deleted ANTHROPIC_BASE_URL whatever its value). Both fight hub.enabled. Personal only: the work Mac is not touched by this change.
 # Prune once the personal Mac has applied.

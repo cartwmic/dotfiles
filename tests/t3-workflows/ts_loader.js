@@ -61,6 +61,6 @@ function loadTs(filePath, globals) {
   return scenarioLoader(globals)(filePath);
 }
 
-const inprocState = { gh: false, precheck: false, cs: false, vouch: false, intent: false, plane: false, kubectl: false, cost: false, t3: false, t3Written: false, churn: false, pubgh: false, vouchScripts: new Set() };
+const inprocState = { gh: false, precheck: false, cs: false, vouch: false, intent: false, plane: false, kubectl: false, cost: false, t3: false, t3Written: false, vouchScripts: new Set() };
 
 module.exports = { loadTs, scenarioLoader, SEATS_DIR, inprocState };

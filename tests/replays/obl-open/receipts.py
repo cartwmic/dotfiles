@@ -181,7 +181,6 @@ class Home:
 
     def tick(self, key, minute, fault=""):
         ms = self.t0 + minute * MIN
-        self.s.source("obl", {"ok": True, "read_at": iso(ms)[:19] + "Z", "items": []})
         t = self.s.tick(key, ms=ms, fault=fault)
         self.check(all(len(text) <= CAP for text in t.texts), f"{key}: a notice was over {CAP} characters")
         if self.passes and rws(t, "watchdog-delivery", outcome="sent"):

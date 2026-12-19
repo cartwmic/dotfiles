@@ -3,8 +3,7 @@
 
 The change is what differs from BASE's merge-base with HEAD (BASE defaults to origin/main): committed, staged, unstaged and untracked files. A suite is selected when
   - a changed file is inside the suite's folder (a test or a fixture), or
-  - a test file of the suite names a changed file: its name as a whole word, with or without chezmoi's source prefixes, ".tmpl" and ".py" (the rule
-    scripts/check-untested-hunks.py uses to pick tests for a script; an import of a helper names it too). A generic name (index, SKILL, README) is matched
+  - a test file of the suite names a changed file: its name as a whole word, with or without chezmoi's source prefixes, ".tmpl" and ".py" (an import of a helper names it too). A generic name (index, SKILL, README) is matched
     by its last two path parts, so `axon-playbook/index.ts` does not select every suite that says "index.ts", or
   - the file sits under a folder named like a suite (`.../skills/auditing-obligations/references/x.md` selects tests/auditing-obligations), always, even when another suite also names the file.
 --list prints this rule (RULE below).
@@ -17,7 +16,6 @@ its type. Slow suites it skips (over 45 s alone, scripts/test-changed-seconds.tx
 Every call appends one JSON line, a misused one too (time, base, head, changed files, outcome, suites, seconds, exit code) to $XDG_STATE_HOME/test-changed/runs.jsonl (default
 ~/.local/state/test-changed/runs.jsonl), so "this passed here and failed the merge check" can be counted.
 """
-import importlib.util
 import json
 import os
 import re
@@ -46,18 +44,15 @@ def git(*args, cwd=ROOT):
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout
 
 
-_HUNKS = []
+PREFIX = r"(?:(?:executable|private|readonly|dot)_)"
 
 
 def name_pattern(path):
-    """check-untested-hunks.py's rule, read from there so the two cannot drift."""
-    if not _HUNKS:
-        spec = importlib.util.spec_from_file_location("check_untested_hunks", ROOT / "scripts/check-untested-hunks.py")
-        _HUNKS.append(importlib.util.module_from_spec(spec))
-        spec.loader.exec_module(_HUNKS[0])
-    if _HUNKS[0].script_name(path).split(".")[0] in GENERIC:
+    """Match the deployed name as a whole word, or the last two path parts for a generic name."""
+    name = re.sub(r"^" + PREFIX + "+", "", Path(path).name).removesuffix(".tmpl").removesuffix(".py")
+    if name.split(".")[0] in GENERIC:
         return re.compile(re.escape("/".join(Path(path).parts[-2:])))
-    return _HUNKS[0].name_pattern(path)
+    return re.compile(r"(?<![A-Za-z0-9_-])" + PREFIX + "*" + re.escape(name) + r"(?![A-Za-z0-9_-])")
 
 
 def changed_files(base, cwd=ROOT):

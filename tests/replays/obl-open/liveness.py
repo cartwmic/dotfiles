@@ -1,4 +1,4 @@
-"""Watchdog liveness journeys: L1, D1 (L1 evidence), L1-ledger and L2-L3, W1, L4, L5, L6-L9 and L7.
+"""Watchdog liveness journeys: L1, D1 (L1 evidence), L1-ledger and L2-L3, L4, L5 and L6-L9.
 
 Each callable gets its own scratch home. Constructed inputs use the shapes the shell journeys wrote,
 so the watchdog reads the same stubs, ledger rows and activity lines. A failed check raises
@@ -19,37 +19,26 @@ HOUR = 60 * MIN
 DEC13 = dt.datetime(2026, 12, 13, tzinfo=UTC)
 DEC13_1740 = dt.datetime(2026, 12, 13, 17, 40, tzinfo=UTC)
 
-L1_ITEMS = ("l1-pi-item", "l1-cursor-item")
+L1_ITEMS = ("ledger:l1-pi-item", "ledger:l1-cursor-item")
 HEADER = "Watchdog liveness: 2 new or changed flag(s)."
 FOOTER = "Nothing was restarted, answered or sent to a busy owner."
 REASON = re.compile(
-    r"- (l1-pi-item|l1-cursor-item): no task or owner thread of its own is working "
+    r"- (ledger:l1-pi-item|ledger:l1-cursor-item): no task or owner thread of its own is working "
     r"or has logged in the last [0-9]+ minutes"
 )
 
 LEDGER_STUB = '#!/bin/sh\ncase "$2" in asks) cat {asks} ;; *) cat {rows} ;; esac\n'
-L7_LEDGER_STUB = (
-    '#!/bin/sh\ncase "$2" in asks) case " $* " in *" --state open "*|*" --state=open "*) echo "[]" ;; '
-    "*) cat {asks} ;; esac ;; *) cat {rows} ;; esac\n"
-)
-
-W1_WANT = {  # tick: (livenessFlagged, waiverRefused, items flagged, items refused)
-    "w1-1": (2, 1, ["l4-nohold-item"], ["w1-waived-item"]),
-    "w1-2": (0, 1, [], ["w1-waived-item"]),
-    "l4-3h": (1, 1, ["l4-hold-item"], ["w1-waived-item"]),
-    "l4-25h": (1, 1, ["l4-cap-item"], ["w1-waived-item"]),
-}
 SCAN_KEYS = ("planRepeatNew", "planRepeatFlagged", "waiverNew", "livenessFlagged", "sourceErrors",
              "notifyFailures", "readbackFailures", "churnAlerts")
 
 L69_EXPECT = {
-    "l6-idle-item": "missing-handoff", "l6-gone-item": "missing-handoff", "l6-owner-item": "missing-handoff",
-    "l6-holdexp-item": "hold-expired", "l6-holdless-item": "missing-handoff",
+    "ledger:l6-idle-item": "missing-handoff", "ledger:l6-gone-item": "missing-handoff", "ledger:l6-owner-item": "missing-handoff",
+    "ledger:l6-holdexp-item": "hold-expired", "ledger:l6-holdless-item": "missing-handoff",
     "ledger:l6-park-expired": "hold-expired", "ledger:l6-unparked": "missing-handoff",
     "ledger:l6-unnamed": "missing-handoff", "ledger:l6-nothread": "missing-handoff",
 }
 L69_HOLD = {"ledger:l6-park-named", "ledger:l6-park-expired", "ledger:l6-unparked", "ledger:l6-unnamed",
-            "ledger:l6-nothread", "l6-hold-item", "l6-holdexp-item", "l6-holdless-item"}
+            "ledger:l6-nothread", "ledger:l6-hold-item", "ledger:l6-holdexp-item", "ledger:l6-holdless-item"}
 L69_PROBES = {"l6-run", "l6-bg", "l6-blocked", "l6-request", "l9-wait", "l6-ask", "l6-gate",
               "l6-gone", "l6-error", "l6-owner-task", "l6-busy-pane", "l6-busy-conv", "l6-idle-pane"}
 
@@ -63,13 +52,6 @@ def _stamp(when):
 
 def _at_ms(ms):
     return _stamp(dt.datetime.fromtimestamp(ms / 1000, UTC))
-
-
-def _obl(item_id, tasks, **fields):
-    """An obl item with every field the watchdog reads; unset unless given."""
-    row = {"id": item_id, "tasks": tasks, "state": None, "waiting_on": None, "next_check_by": None}
-    row.update(fields)
-    return row
 
 
 def _ledger(name, status, pane="", conversation="", **fields):
@@ -123,15 +105,8 @@ def _seed_l1(s, shift):
         {"utc": at(17, 7, 52), "action": "l1-constructed", "rule": "constructed", "outcome": "pass", "session": "l1-pi-task"},
         {"utc": at(17, 30, 0), "action": "l1-constructed", "rule": "constructed", "outcome": "pass", "session": "l1-codex-owner"},
     ])
-    items = [
-        {"id": "l1-pi-item", "title": "constructed item, Pi task", "owner_thread": "l1-codex-owner",
-         "tasks": ["l1-pi-task"], "waiting_on": None, "next_check_by": None,
-         "last_progress_utc": at(17, 7, 52), "state": None, "plane_item": None},
-        {"id": "l1-cursor-item", "title": "constructed item, Cursor task", "owner_thread": "l1-codex-owner",
-         "tasks": ["l1-cursor-task"], "waiting_on": None, "next_check_by": None,
-         "last_progress_utc": at(17, 3, 13), "state": None, "plane_item": None},
-    ]
-    s.source("obl", {"ok": True, "read_at": at(17, 40, 0), "items": items})
+    items = [_ledger(f"l1-{agent}-item", "active", f"t3:l1-{agent}-task") for agent in ("pi", "cursor")]
+    s.source("ledger", items)
     return items
 
 
@@ -154,7 +129,7 @@ def l1_missed_handoff(s):
     _main_note(s, f"L1 shift_ms={shift} flags={first.scan.get('livenessFlagged', 0)} notices={len(first.sent('liveness'))}")
     assert "livenessSources" in first.scan, "no liveness observation"
     assert (first.scan["livenessSources"], first.scan["livenessItems"], first.scan["livenessFlagged"],
-            first.scan["sourceErrors"], first.scan["sourceStatus"]) == (1, 2, 2, 0, "obl=ok ledger=missing")
+            first.scan["sourceErrors"], first.scan["sourceStatus"]) == (1, 2, 2, 0, "ledger=ok")
     actual = [r["item"] for r in first.rows if r.get("action") == "watchdog-liveness"
               and r.get("outcome") == "missing-handoff"]
     assert sorted(actual) == sorted(L1_ITEMS), "only Pi and Cursor should be flagged"
@@ -176,7 +151,7 @@ def l1_missed_handoff(s):
 
     second = s.tick("l1-2", ms=tick + 10 * MIN if s.seam else None)
     assert not second.texts and not _deliveries(second.rows, "liveness"), "duplicate notice"
-    flags = {item["id"]: _flag(item["tasks"][0], s.coord) for item in items}
+    flags = {"ledger:" + item["name"]: _flag(item["pane"].removeprefix("t3:"), s.coord) for item in items}
     for observed in (first, second):
         assert observed.saved["liveness"] == flags and not _cleared(observed), "flag changed before follow-up"
     receipt, = [r for r in second.rows if r.get("action") == "watchdog-readback" and r.get("marker") == marker]
@@ -195,8 +170,7 @@ def l1_missed_handoff(s):
          "outcome": "pass", "session": task}
         for task, start in starts
     ])
-    s.source("obl", {"ok": True, "read_at": _at_ms(recovery),
-                     "items": [*items, _obl("l5-item", ["l5-task"])]})
+    s.source("ledger", [*items, _ledger("l5-item", "active", "t3:l5-task")])
     resumed = s.tick("l5-1", ms=recovery)
     assert (resumed.scan["livenessItems"], resumed.scan["livenessFlagged"], resumed.scan["sourceErrors"]) == (3, 0, 0)
     assert not [r for r in resumed.rows if r.get("action") == "watchdog-liveness"
@@ -268,63 +242,18 @@ def l1_ledger_and_repeat(s):
     assert not problems, "; ".join(problems)
 
 
-# ---- W1 and L4: waiver refusal, holds and the 24-hour cap
-
-def _w1_obl(base):
-    """Constructed items: a waiver attempt; a hold due in 2 hours; a hold due in 48 hours (capped at 24); a blocker with no named party."""
-    hold = {"what": "constructed blocker", "who": "constructed party"}
-    return {"ok": True, "items": [
-        _obl("w1-waived-item", ["w1-idle-task"], state="waived", waiver_reason="constructed agent waiver"),
-        _obl("l4-hold-item", ["l4-hold-task"], waiting_on=hold, next_check_by=_at_ms(base + 2 * HOUR)),
-        _obl("l4-cap-item", ["l4-cap-task"], waiting_on=hold, next_check_by=_at_ms(base + 48 * HOUR)),
-        _obl("l4-nohold-item", ["l4-nohold-task"], waiting_on={"what": "constructed blocker"},
-             next_check_by=_at_ms(base + 2 * HOUR)),
-    ]}
-
-
-def _w1_problems(mode, rows):
-    """Checks one W1 or L4 tick against W1_WANT. Returns the problems; empty means the tick passed."""
-    scans = _scans(rows)
-    if not scans:
-        return "no watchdog-scan row"
-    scan = scans[-1]
-    flagged_want, refused_want, flagged_items, refused_items = W1_WANT[mode]
-
-    def items(outcomes):
-        return sorted({str(r.get("item")) for r in rows
-                       if r.get("action") == "watchdog-liveness" and r.get("outcome") in outcomes})
-
-    flagged, refused = items(("missing-handoff", "hold-expired")), items(("waiver-refused",))
-    probs = []
-    if scan.get("livenessFlagged") != flagged_want:
-        probs.append(f"livenessFlagged={scan.get('livenessFlagged')} want {flagged_want}")
-    if scan.get("waiverRefused") != refused_want:
-        probs.append(f"waiverRefused={scan.get('waiverRefused')} want {refused_want}")
-    if flagged != flagged_items:
-        probs.append(f"flagged {flagged} want {flagged_items}")
-    if refused != refused_items:
-        probs.append(f"refused {refused} want {refused_items}")
-    dup = _deliveries(rows, "watchdog-alert")
-    if mode == "w1-2" and dup:
-        fields = " ".join(f"{k}={scan.get(k)}" for k in SCAN_KEYS)
-        probs.append(f"{len(dup)} watchdog-alert send(s) on the second tick, want none; scan fields {fields}")
-    return "; ".join(probs)
-
-
-def waiver_and_holds(s):
-    """One sequence checks the repeated waiver and both deadlines."""
+def ledger_holds(s):
+    """A later edit to a parked workstream cannot restart its 24-hour allowance."""
     base = now_ms()
-    source = _w1_obl(base)
-    capped = next(item for item in source["items"] if item["id"] == "l4-cap-item")
-    for key, offset in [("w1-1", 0), ("w1-2", 10 * MIN), ("l4-3h", 3 * HOUR), ("l4-25h", 25 * HOUR)]:
-        if key == "l4-3h":
-            capped.update(waiting_on={"what": "edited blocker", "who": "another party"},
-                          last_progress_utc=_at_ms(base + offset), next_check_by=_at_ms(base + 51 * HOUR))
-        s.source("obl", source)
-        tick = s.tick(key, ms=base + offset)
-        assert tick.saved["holdAnchor"][capped["id"]] == str(base), f"{key}: hold allowance restarted"
-        problems = _w1_problems(key, tick.rows)
-        assert not problems, f"{key}: {problems}"
+    row = _ledger("capped", "parked", "t3:idle", parked_why="waiting", parked_at=_at_ms(base))
+    for hours in (0, 3, 25):
+        row.update(parked_at=_at_ms(base + hours * HOUR), parked_why=f"waiting {hours}")
+        s.source("ledger", [row])
+        tick = s.tick(f"hold-{hours}", ms=base + hours * HOUR)
+        assert tick.saved["holdAnchor"]["ledger:capped"] == str(base), "hold allowance restarted"
+        assert tick.scan["livenessFlagged"] == int(hours == 25)
+        if hours == 25:
+            assert any(r.get("item") == "ledger:capped" and r.get("outcome") == "hold-expired" for r in tick.rows)
 
 
 # ---- L6-L9: live controls, idle and broken items, and the park and hold controls
@@ -357,12 +286,12 @@ def _l69_check(t, items, ledger, reads, activity):
     want = len(items) + sum(1 for r in ledger
                             if not r.get("closed_at") and str(r.get("status", "")).lower() != "done")
     if scan.get("livenessItems") != want:
-        probs.append(f"livenessItems={scan.get('livenessItems')}, want {want} (the obl items and the open ledger rows)")
+        probs.append(f"livenessItems={scan.get('livenessItems')}, want {want} (all open ledger rows)")
     if scan.get("livenessFlagged") != len(L69_EXPECT):
         probs.append(f"livenessFlagged={scan.get('livenessFlagged')}, want {len(L69_EXPECT)}")
-    if "obl=ok ledger=ok" not in str(scan.get("sourceStatus")):
-        probs.append(f"sourceStatus={scan.get('sourceStatus')}, want obl=ok ledger=ok")
-    if scan.get("sourceErrors") != 1 or "thread-read l6-error-item" not in json.dumps(scan):
+    if "ledger=ok" not in str(scan.get("sourceStatus")):
+        probs.append(f"sourceStatus={scan.get('sourceStatus')}, want ledger=ok")
+    if scan.get("sourceErrors") != 1 or "thread-read ledger:l6-error-item" not in json.dumps(scan):
         probs.append("want one thread-read source error naming l6-error-item, "
                      f"got sourceErrors={scan.get('sourceErrors')}")
     got = {}
@@ -386,10 +315,6 @@ def l6_l9_controls(s):
     def ago(hours):
         return _stamp(now - dt.timedelta(hours=hours))
 
-    def ahead(hours):
-        return _stamp(now + dt.timedelta(hours=hours))
-
-    named = {"what": "constructed wait", "who": "constructed owner"}
     write_json(s.ops / "canned-threads.json", {
         "l6-run": {"thread": {"activeRunId": "constructed-run"}},
         "l6-bg": {"thread": {"pendingBackgroundTasks": ["constructed-task"]}},
@@ -416,18 +341,15 @@ def l6_l9_controls(s):
         {"session": "l9-wait", "utc": ago(0.75), "action": "wait-start", "outcome": "pass"}])
     write_json(s.ops / "open-items.json", {"items": {"gate-l6": {
         "kind": "gate", "runId": "l6-gate-run", "ownerThread": "l6-gate", "firstSeen": ago(0.5)}}})
-    items = [
-        _obl("l6-run-item", ["l6-run"]), _obl("l6-bg-item", ["l6-bg"]),
-        _obl("l6-blocked-item", ["l6-blocked"]), _obl("l6-request-item", ["l6-request"]),
-        _obl("l6-ask-item", ["l6-ask"]), _obl("l9-wait-item", ["l9-wait"]),
-        _obl("l6-gate-item", ["l6-gate"]), _obl("l6-idle-item", ["l6-idle"]),
-        _obl("l6-gone-item", ["l6-gone"]), _obl("l6-error-item", ["l6-error"]),
-        _obl("l6-owner-item", ["l6-owner-task"], owner_thread="l6-busy-pane"),
-        _obl("l6-hold-item", ["l6-hold"], waiting_on=named, next_check_by=ahead(2)),
-        _obl("l6-holdexp-item", ["l6-holdexp"], waiting_on=named, next_check_by=ago(1)),
-        _obl("l6-holdless-item", ["l6-holdless"], waiting_on={"what": "constructed wait"},
-             next_check_by=ahead(2)),
-    ]
+    items = [_ledger(name + "-item", "active", "t3:" + name) for name in (
+        "l6-run", "l6-bg", "l6-blocked", "l6-request", "l6-ask", "l9-wait", "l6-gate", "l6-idle", "l6-gone", "l6-error",
+    )]
+    items.extend([
+        _ledger("l6-owner-item", "active", "t3:l6-owner-task"),
+        _ledger("l6-hold-item", "parked", "t3:l6-hold", parked_at=ago(22), parked_why="constructed wait"),
+        _ledger("l6-holdexp-item", "parked", "t3:l6-holdexp", parked_at=ago(25), parked_why="constructed wait"),
+        _ledger("l6-holdless-item", "parked", "t3:l6-holdless", parked_at=ago(22)),
+    ])
     ledger = [
         _ledger("l6-park-named", "parked", "t3:l6-park-owner", parked_at=ago(2), parked_why="constructed blocker"),
         _ledger("l6-park-expired", "parked", "t3:l6-park-owner", parked_at=ago(25), parked_why="constructed blocker"),
@@ -440,8 +362,7 @@ def l6_l9_controls(s):
         _ledger("l6-done", "done", "t3:l6-park-owner", closed_at=ago(1)),
     ]
     asks = [{"worker": "l6-ask", "state": "open"}]
-    s.source("obl", {"ok": True, "items": items})
-    write_json(s.work / "l6-ledger.json", ledger)
+    write_json(s.work / "l6-ledger.json", items + ledger)
     write_json(s.work / "l6-asks.json", asks)
     s.stub("ledger", LEDGER_STUB.format(asks=shlex.quote(str(s.work / "l6-asks.json")),
                                         rows=shlex.quote(str(s.work / "l6-ledger.json"))))
@@ -452,78 +373,9 @@ def l6_l9_controls(s):
     assert not parts, "; ".join(parts)
 
 
-# ---- L7: a cleared dependency, a followed one, a refused waiver and an unknown dependency
-
-def _l7_problems(t, item_count):
-    scans = _scans(t.rows)
-    if len(scans) != 1:
-        return f"{len(scans)} scan rows in this run, want one"
-    scan = scans[0]
-    liveness = [r for r in t.rows if r.get("action") == "watchdog-liveness"]
-
-    def got(item):
-        return sorted(str(r.get("outcome")) for r in liveness if r.get("item") == item)
-
-    probs = []
-    if len(liveness) != 2 or scan.get("livenessFlagged") != 2 or scan.get("waiverRefused") != 1:
-        probs.append("expected one cleared dependency and one refused waiver")
-    if scan.get("livenessItems") != item_count:
-        probs.append(f"livenessItems={scan.get('livenessItems')}, want {item_count} (the obl items; the ledger has no open row)")
-    if "obl=ok ledger=ok" not in str(scan.get("sourceStatus")):
-        probs.append(f"sourceStatus={scan.get('sourceStatus')}, want obl=ok ledger=ok")
-    if scan.get("sourceErrors") != 1:
-        probs.append(f"sourceErrors={scan.get('sourceErrors')}, want 1 (the unknown dependency only)")
-    if "dependency-read l7-unknown-item" not in json.dumps(scan):
-        probs.append("the scan row does not name the unknown dependency")
-    if got("l7-cleared-item") != ["cleared-dependency"]:
-        probs.append(f"l7-cleared-item logged {got('l7-cleared-item')}, want cleared-dependency")
-    if got("l7-followed-item"):
-        probs.append(f"l7-followed-item logged {got('l7-followed-item')}, want nothing (followed and live)")
-    if got("l7-waived-item") != ["waiver-refused"]:
-        probs.append(f"l7-waived-item logged {got('l7-waived-item')}, want waiver-refused")
-    if got("l7-unknown-item"):
-        probs.append(f"l7-unknown-item logged {got('l7-unknown-item')}, want nothing (a named source error only)")
-    return "; ".join(probs)
-
-
-def l7_dependency(s):
-    """L7: a cleared dependency is logged once, a followed one is quiet, a waiver is refused, and an unknown dependency is a named source error only."""
-    now = dt.datetime.now(UTC)
-    write_json(s.ops / "canned-threads.json", {
-        "l7-cleared-task": {"thread": {}}, "l7-followed-task": {"thread": {}}, "l7-waived-task": {"thread": {}}})
-    append_rows(s.ops / "agent-check.jsonl", [{
-        "utc": _stamp(now - dt.timedelta(minutes=1)), "action": "l7-constructed", "rule": "constructed",
-        "outcome": "pass", "session": "l7-followed-task"}])
-    closed = _stamp(now - dt.timedelta(hours=2))
-    later = _stamp(now + dt.timedelta(hours=2))
-    before = _stamp(now - dt.timedelta(hours=3))
-
-    def waiting(ref):
-        return {"what": "constructed wait", "who": "l7-owner", "ref": ref}
-
-    items = [
-        _obl("l7-cleared-item", ["l7-cleared-task"], waiting_on=waiting("ask:7"), next_check_by=later,
-             last_progress_utc=before),
-        _obl("l7-followed-item", ["l7-followed-task"], waiting_on=waiting("ask:7"), next_check_by=later,
-             last_progress_utc=before),
-        _obl("l7-unknown-item", ["l7-unknown-task"], waiting_on=waiting("ask:99"), next_check_by=later,
-             last_progress_utc=before),
-        _obl("l7-waived-item", ["l7-waived-task"], state="waived", waiver_reason="constructed waiver",
-             waiting_on=waiting("ask:7"), next_check_by=later, last_progress_utc=before),
-    ]
-    s.source("obl", {"ok": True, "items": items})
-    write_json(s.work / "l7-asks.json", [{"id": 7, "state": "relayed", "closed_at": closed, "answered_at": closed}])
-    write_json(s.work / "l7-workstreams.json", [])
-    s.stub("ledger", L7_LEDGER_STUB.format(asks=shlex.quote(str(s.work / "l7-asks.json")),
-                                           rows=shlex.quote(str(s.work / "l7-workstreams.json"))))
-    problems = _l7_problems(s.tick("l7-1"), len(items))
-    assert not problems, problems
-
-
 GROUPS = {
     "liveness-l1": (("L1", "D1", "L2-L3", "L5"), l1_missed_handoff),
     "liveness-l1-ledger-l2-l3": (("L1-ledger", "L2-L3"), l1_ledger_and_repeat),
-    "liveness-waiver-holds": (("W1", "L4"), waiver_and_holds),
+    "liveness-holds": (("L4",), ledger_holds),
     "liveness-l6-l9-controls": (("L6-L9", "R4-R5"), l6_l9_controls),
-    "liveness-l7-dependency": (("L7",), l7_dependency),
 }
