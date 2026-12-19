@@ -877,6 +877,9 @@ function testHostedCiAndYaml(): void {
   assert.equal(expectedFullJobsFromWorkflowYaml("jobs:\n  a:\n    name: &anc x\n").ok, false);
   assert.equal(expectedFullJobsFromWorkflowYaml("jobs:\n  a:\n    if: ${{ github.event.inputs.foo == 'bar' }}\n").ok, false);
   assert.equal(expectedFullJobsFromWorkflowYaml("jobs:\n  a:\n    strategy:\n      matrix:\n        os: [ubuntu-latest, macos-latest]\n").ok, false);
+  assert.deepEqual(expectedFullJobsFromWorkflowYaml("jobs:\n  a:\n    strategy:\n      matrix:\n        shard: [1, ${{ inputs.shards }}]"), {
+    ok: false, reason: "unsupported-matrix-value",
+  });
 
   const head = "a".repeat(40);
   const ciRunId = 50331727239;

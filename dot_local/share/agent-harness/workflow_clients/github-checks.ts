@@ -437,12 +437,9 @@ export function expectedFullJobsFromWorkflowYaml(yamlText: string): WorkflowJobE
     if (current.inMatrix) {
       const mm = /^([A-Za-z0-9_-]+)\s*:\s*\[([^\]]*)\]\s*$/.exec(trimmed);
       if (!mm) return { ok: false, reason: "unsupported-matrix-expression" };
-      const vals = mm[2].split(",").map((x) => x.trim()).filter(Boolean).map((x) => {
-        if (/^-?\d+$/.test(x)) return Number(x);
-        const u = unquoteYamlScalar(x);
-        if (u.includes("${{")) throw new Error("unsupported-matrix-value");
-        return u;
-      });
+      if (mm[2].includes("${{")) return { ok: false, reason: "unsupported-matrix-value" };
+      const vals = mm[2].split(",").map((x) => x.trim()).filter(Boolean)
+        .map((x) => /^-?\d+$/.test(x) ? Number(x) : unquoteYamlScalar(x));
       if (vals.length === 0) return { ok: false, reason: "empty-matrix-values" };
       current.matrix = current.matrix ?? {};
       current.matrix[mm[1]] = vals;
