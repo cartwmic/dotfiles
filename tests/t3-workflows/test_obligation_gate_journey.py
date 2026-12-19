@@ -828,7 +828,8 @@ class MergeGateReal(ChainFixture):
             f"process.env.MERGE_GATE_RECORD_TS = {json.dumps(record or str(KERNEL / 'record.ts'))};",
             f"process.env.MERGE_GATE_OBL_BIN = {json.dumps(obl or str(self.bin / 'obl'))};",
             f"process.env.OBL_T3_STORE = {json.dumps(str(self.store))};",
-            f"process.env.PATH = {json.dumps(str(self.bin))} + ':' + process.env.PATH;",
+            # Keep the shared harness's gh first. This private directory supplies only obl and owner-answers.
+            f"process.env.PATH = [ghDir, {json.dumps(str(self.bin))}, ...process.env.PATH.split(path.delimiter).slice(1)].join(path.delimiter);",
             f"fs.cpSync({json.dumps(str(self.state / 'agent-ops'))}, path.join(process.env.XDG_STATE_HOME, 'agent-ops'), {{ recursive: true }});",
             write,
             # The change run's journal row for this record (the merge-gate reads it to bind an inline intent to its run and head).

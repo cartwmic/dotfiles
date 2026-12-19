@@ -915,6 +915,14 @@ const art = fs.readFileSync(artifactOf(p.name), 'utf8');
 for (const want of ['PLAN-V2-REVISED', 'FAIL', 'the plan misses X', 'F'.repeat(2400), 'round 1', INTENT_TEXT === '' ? '' : sha256(INTENT_TEXT).slice(0, 12)]) if (!art.includes(want)) fail(`the artifact lacks ${want.slice(0, 40)}`);
 if (!logRows().some((x) => x.run === p.name && x.stage === 'plan-gate' && x.outcome === 'passed-after-revise')) fail('the gate outcome is not logged');
 
+// A revised plan may outgrow the configured model even when the original fit.
+reset();
+scripted({ 'plan-check-neon': neonFixture, 'revise-plan-r1': () => { setIntentMode('over-limit'); return validPlan('REVISED'); } });
+const expanded = await done(changePayload(repo, { ownerIntent: INTENT_TEXT }));
+const escalated = expanded.calls.filter(c => c.name.startsWith('plan-check-') && c.opts.brief.includes('Use your tools to verify every owner requirement'));
+same(names(escalated), ['plan-check-opus-r1', 'plan-check-neon-r1'], 'only the oversized revision alerts every plan reviewer');
+same(expanded.result.outcome, 'completed', 'complete reviewer votes settle the oversized revision');
+
 // still failing after the revise: the owner is asked, naming the artifact; stop ends the run before a worktree exists
 reset();
 scripted({ 'plan-check-neon*': 'VERDICT: FAIL\nstill wrong' });
@@ -2814,6 +2822,8 @@ dropWorktree(repo, r1.result);
 same(r1.result.outcome, 'completed', 'a run with a planeItem');
 // the real record step returns what merge-gate reads to release Plane: head, baseSha and the declared list
 const wcr = script.journal['write-change-record'];
+same(wcr.binding, '', 'no intent means no reusable check-in');
+if (!/^[a-f0-9]{64}$/.test(wcr.spotlightSha)) fail('the no-intent packet still needs a journal digest');
 same([wcr.ok, typeof wcr.head, typeof wcr.baseSha, wcr.liveRequirements], [true, 'string', 'string', []], 'the record step returns head, baseSha and liveRequirements');
 same(planeCalls(), [IN_PROGRESS], 'plane-item moved the item once with the exact arguments');
 same(planeCallsWhenBuilding, [IN_PROGRESS], 'the item moved before the builder started');
@@ -3295,6 +3305,8 @@ const fr = await runAsync('change', full);
 same(fr.result.outcome, 'completed', 'the full run completes');
 const fullRec = recordOf(fr.result);
 const fwt = fr.result.worktreePath;
+const wcr = script.journal['write-change-record'];
+if (![wcr.binding, wcr.spotlightSha].every(d => /^[a-f0-9]{64}$/.test(d))) fail('the record must keep both review reuse and spotlight bindings');
 fs.writeFileSync(path.join(fwt, 'hand.txt'), 'hand fix\n');
 gitIn(fwt, 'add', '-A'); gitIn(fwt, 'commit', '-q', '-m', 'hand fix');
 const head = gitIn(fwt, 'rev-parse', 'HEAD').trim();
@@ -3527,7 +3539,7 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 # The normal run checks pragmatism before the existing reviewers, with no extra agents.
-NORMAL_STEPS = ["resolve-thread", "load-seat-models", "resolve-bar", "plane-start", "write-plan-file-x", "mark-explore-start", "usage-explore-and-plan", "log-explore", "read-plan-file-x", "check-plan", "mark-plan-check-start", "usage-plan-check-opus", "usage-plan-check-neon", "log-plan-check", "write-plan-artifact", "plane-progress-plan-artifact", "log-plan-gate", "check-worktree-preconditions", "mark-implement-start", "plane-progress-build-started", "usage-implement", "resolve-worktree", "check-worktree-base", "log-implement", "commit-work", "tier0-preflight", "capture-proof", "usage-checkin-c1-opus", "usage-checkin-c1-neon", "log-checkin-c1", "verify-change", "tree-baseline", "pragmatism", "mark-review-start", "usage-diff-review-opus", "usage-diff-review-neon", "check-review-deferrals", "log-review", "plane-progress-diff-review", "agent-reports-read", "final-tree-check", "write-change-record", "plane-progress-completed", "record-completion", "log-usage-total", "plane-close", "notify-run-end"]
+NORMAL_STEPS = ["resolve-thread", "load-seat-models", "resolve-bar", "plane-start", "write-plan-file-x", "mark-explore-start", "usage-explore-and-plan", "log-explore", "read-plan-file-x", "check-plan", "mark-plan-check-start", "usage-plan-check-opus", "usage-plan-check-neon", "log-plan-check", "write-plan-artifact", "plane-progress-plan-artifact", "log-plan-gate", "check-worktree-preconditions", "mark-implement-start", "plane-progress-build-started", "usage-implement", "resolve-worktree", "check-worktree-base", "log-implement", "commit-work", "tier0-preflight", "capture-proof", "usage-checkin-c1-opus", "usage-checkin-c1-neon", "log-checkin-c1", "verify-change", "tree-baseline", "pragmatism", "spotter", "mark-review-start", "usage-diff-review-opus", "usage-diff-review-neon", "check-review-deferrals", "log-review", "plane-progress-diff-review", "agent-reports-read", "final-tree-check", "write-change-record", "plane-progress-completed", "record-completion", "log-usage-total", "plane-close", "notify-run-end"]
 NORMAL_CALLS = ["explore-and-plan", "plan-check-opus", "plan-check-neon", "implement", "checkin-c1-opus", "checkin-c1-neon", "diff-review-opus", "diff-review-neon"]
 
 

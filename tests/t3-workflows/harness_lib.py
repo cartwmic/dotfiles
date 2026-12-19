@@ -1692,6 +1692,8 @@ function _wrappedExecFile(bin, args, opts, cb) {
     return oblRealExec(bin, args, callOpts, cb, !keepsId);
   }
   if (useInproc && typeof cb === 'function') {
+    const child = require(path.join(path.dirname(process.argv[3]), 'fixture_launch.js')).launch(bin, args, opts, cb);
+    if (child) return child;
     // The public stand-in gh (test_merge_gate_public_patch.py, PUB_GH_CFG set): its PATH wrapper is first on PATH, so the ghDir check below misses it. The first
     // call per worker is real. A routed call (repository, compare, compare-diff) is answered by public_gh.js in-process, logged to PUB_GH_CALLS as its CLI logs it.
     // Any other call, or a call with input or a short timeout, stays real.
@@ -1982,7 +1984,7 @@ function loadScenarioTs(filePath) {
   const sig = moduleFileSig(resolved);
   const hit = loadedScenarioMods.get(resolved);
   if (hit && hit.sig === sig) return hit.mod;
-  const mod = loadTs(resolved, globalsFor(resolved));
+  const mod = loadModule(resolved, globalsFor(resolved));
   loadedScenarioMods.set(resolved, { sig, mod });
   return mod;
 }
@@ -2054,7 +2056,8 @@ globals.__loadHarnessFile = (rel) => {
   return wrapped;
 };
 
-const stewardsMod = loadTs(path.join(wfDir, 'stewards.ts'), globalsFor(path.join(wfDir, 'stewards.ts')));
+const loadModule = require(process.argv[3]).scenarioLoader(globals);
+const stewardsMod = loadModule(path.join(wfDir, 'stewards.ts'), globalsFor(path.join(wfDir, 'stewards.ts')));
 // Every caller of the loaded stewards module (tick, test_coordinator_clear and the scan scenarios) gets the real launcher staged before its first scan.
 // The scan itself is the unchanged export; only the readiness call is added in front of it.
 const _stewardsScanCandidates = stewardsMod.scanCandidates;
@@ -2335,6 +2338,15 @@ const modelOf = (s) => ({ instanceId: s.instanceId, model: s.model, options: s.o
 
 function newRepo() {
   const repo = fs.mkdtempSync(path.join(tmpRoot, 'repo-'));
+  // Recreate a private copy of the pristine fixture, never a worktree or hard links to another scenario.
+  if (_inprocState.seed) {
+    for (const [rel, bytes, mode] of _inprocState.seed) {
+      const dest = path.join(repo, rel);
+      if (bytes === null) fs.mkdirSync(dest, { mode });
+      else fs.writeFileSync(dest, bytes, { mode });
+    }
+    return repo;
+  }
   execFileSync('git', ['-C', repo, 'init', '-b', 'main'], { stdio: 'ignore' });
   execFileSync('git', ['-C', repo, 'config', 'user.email', 't@example.com'], { stdio: 'ignore' });
   execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'], { stdio: 'ignore' });
@@ -2342,6 +2354,17 @@ function newRepo() {
   execFileSync('git', ['-C', repo, 'add', 'README.md'], { stdio: 'ignore' });
   execFileSync('git', ['-C', repo, 'commit', '-m', 'init'], { stdio: 'ignore' });
   setBar(repo, 'personal');
+  const seed = [];
+  function snapshot(dir) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const file = path.join(dir, entry.name);
+      if (!entry.isDirectory() && !entry.isFile()) return false;
+      seed.push([path.relative(repo, file), entry.isDirectory() ? null : fs.readFileSync(file), fs.statSync(file).mode]);
+      if (entry.isDirectory() && !snapshot(file)) return false;
+    }
+    return true;
+  }
+  if (snapshot(repo)) _inprocState.seed = seed;
   return repo;
 }
 // The repo's bar comes from its origin remote and seats/bars.json, never from the payload: a scenario sets a repo's bar by changing the remote (the dotfiles repo is shared, any other cartwmic repo is personal).

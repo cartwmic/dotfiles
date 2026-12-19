@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""merge-gate gives `agent-check intent` the exact patch of a public PR, as untrusted evidence beside the file stats, only when publicPatchEvidence passes every check.
+"""Legacy merge checks verify the public compare locally. The decision service sees only file stats.
 
 Positive: PR #1847 (public, from its own repository; head 311756c1..., reviewed base 75d3eda..., two files). Its pinned compare diff is fixtures/public-pr-1847.patch.json (sha256 9dd0cc... once joined), read from GitHub.
 A changed base tip blocks the PR before comparison, even when the merge base is unchanged.
@@ -21,7 +21,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_t3_workflows import run_harness  # noqa: E402
+from test_t3_workflows import ADOPT_FIXTURE, run_harness  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 # The fixture is stored one line per JSON entry, so its line of one space is not trailing whitespace to git; the patch is those lines joined, plus a final newline.
@@ -108,14 +108,10 @@ def scenario(name, body):
 POSITIVE = r"""
 const ok = await runCase({});
 same(ok.ran, true, 'the intent check ran on PR 1847');
-same(ok.delivered.startsWith(STATS + '\n\n'), true, 'the file stats come first, as before');
-const m = /^UNTRUSTED PUBLIC PR PATCH \((\d+) bytes, sha256 ([0-9a-f]{64})\):[^\n]*\nBEGIN UNTRUSTED PATCH ([0-9a-f]{24})\n([\s\S]*)END UNTRUSTED PATCH \3$/.exec(ok.delivered.slice(STATS.length + 2));
-if (!m) fail(`the patch block is missing or malformed: ${JSON.stringify(ok.delivered)}`);
-same(m[4], PATCH, 'the text between the markers is the PR patch, byte for byte');
-same([Number(m[1]), m[2]], [Buffer.byteLength(PATCH, 'utf8'), sha256(PATCH)], 'the header names the patch size and sha256');
-same(ok.row && [ok.row.patch_bytes, ok.row.patch_sha256], [Buffer.byteLength(PATCH, 'utf8'), sha256(PATCH)], 'the check-plan row names the byte count and sha256 of the whole patch sent');
-same(fetchedPatch(), true, 'the patch was read from GitHub');
-same(ok.row && ok.row.patch, 'sent', 'the check-plan row says the patch was sent');
+same(ok.delivered, STATS, 'the full public patch never goes to the decision service');
+same(ok.row && [ok.row.patch_bytes, ok.row.patch_sha256], [Buffer.byteLength(PATCH, 'utf8'), sha256(PATCH)], 'the locally verified patch is byte-exact');
+same(fetchedPatch(), true, 'the legacy patch was verified against GitHub');
+same(ok.row.patch, 'verified locally', 'no claim to have sent the whole patch');
 
 // A moved base needs fresh review even when the merge base has not changed.
 const moved = await runCase({ pr: { baseRefOid: BASE_MOVED } });
@@ -198,35 +194,9 @@ same([wrongHead.out.merged, wrongHead.ran, compareCalls(wrongHead.calls).length,
 """
 
 
-# Over the checker's input limit. A size stand-in (the journey sets SIZE_LIMIT, in bytes) answers `error` with no verdict for a delivered text over
-# that size, as the real checker does for an over-limit patch, and passes otherwise. Over: one call, no retry, blocked with the split-the-PR reason.
+# Older records still have pinned native reviews. An oversized stats check
+# needs a further reader with concrete evidence on these exact revisions.
 OVER_LIMIT = r"""
-const sizeCalls = path.join(tmpRoot, 'size-check-calls.log');
-const sizeBin = fakeBin('size-check', [
-  `echo "$@" >> '${sizeCalls}'`,
-  `f=""; while [ $# -gt 0 ]; do case "$1" in --diff-stat) f="$2";; esac; shift; done`,
-  `if [ "$(wc -c < "$f")" -gt "$SIZE_LIMIT" ]; then echo "intent-preservation: error-let-through"; echo "error: openrouter HTTP 422: prompt over the model's input limit" >&2; exit 0; fi`,
-  `echo "intent-preservation: pass"; exit 0`,
-].join('\n'));
-const sizeCount = () => (fs.existsSync(sizeCalls) ? fs.readFileSync(sizeCalls, 'utf8').trim().split('\n').filter(Boolean).length : 0);
-const withLimit = async (limit) => {
-  const prev = process.env.MERGE_GATE_AGENT_CHECK_BIN;
-  process.env.MERGE_GATE_AGENT_CHECK_BIN = sizeBin;
-  process.env.SIZE_LIMIT = String(limit);
-  fs.rmSync(sizeCalls, { force: true });
-  try { return await runCase({}); } finally { process.env.MERGE_GATE_AGENT_CHECK_BIN = prev; }
-};
-const over = await withLimit(10);
-same(sizeCount(), 1, 'the over-limit patch went to the check once: no retry');
-same([over.out.merged, over.out.outcome], [false, 'blocked: plan-check-incomplete'], 'an over-limit patch blocks the PR');
-same([over.row.outcome, 'fallback' in over.row], ['incomplete', false], 'the check-plan row is incomplete and has no fallback field');
-if (!/split the PR/.test(over.row.detail)) fail(`the block does not tell the author to split the PR: ${JSON.stringify(over.row)}`);
-const under = await withLimit(100000000);
-same([sizeCount(), under.row.outcome, under.row.patch], [1, 'passed', 'sent'], 'a patch under the limit is judged once and passes');
-"""
-
-
-TYPED_OVERFLOW = r"""
 const before = intentCalls().length;
 const over = await runCase({ mode: 'over-limit' });
 same(intentCalls().length - before, 1, 'no retry of an over-limit request');
@@ -248,10 +218,7 @@ same((await runCase({ mode: 'over-limit' })).out.merged, false, 'wrong reader ba
 
 
 class PublicPatchEvidence(unittest.TestCase):
-    def test_over_limit_fallback_requires_a_pinned_independent_reader(self):
-        scenario("public-patch-typed-over-limit", TYPED_OVERFLOW)
-
-    def test_the_public_patch_of_pr_1847_reaches_the_check_byte_for_byte(self):
+    def test_the_public_patch_of_pr_1847_is_verified_locally_byte_for_byte(self):
         self.assertEqual(hashlib.sha256(PATCH.encode("utf-8")).hexdigest(), PATCH_SHA256, "the fixture is not the pinned compare diff")
         scenario("public-patch-positive", POSITIVE)
 
@@ -264,7 +231,109 @@ class PublicPatchEvidence(unittest.TestCase):
     def test_an_oversized_moved_mismatched_or_partial_patch_sends_the_file_stats_alone(self):
         scenario("public-patch-refusals", REFUSALS)
 
-    def test_an_over_limit_patch_blocks_once_with_the_split_the_pr_reason(self):
+    def test_only_verified_public_sources_are_spotted(self):
+        scenario("spotlight-eligibility", ADOPT_FIXTURE + r"""
+script.answer = () => 'approve';
+for (const source of [PRIVATE, {...PUBLIC, fork:true}, {...PUBLIC, fork:false, full_name:'other/project'}, 'error']) {
+  cfgWith({repos:{'cartwmic/dotfiles':source}});
+  const before = intentCalls().length;
+  const p = changePayload(repo,{bar:'shared',adoptBranch:'feat',ownerIntent:'Require the hand fix.'});
+  const r = await runAsync('change',p);
+  same(r.result.outcome, 'completed', 'withheld source still receives full review');
+  const record = recordOf(r.result);
+  same([record.spotlight.mode,record.spotlight.checked],['withheld',0], 'unverified source withheld');
+  same(intentCalls().length,before,'no source disclosure');
+  same(r.calls.filter(c=>c.name.startsWith('diff-review-')).length,record.expectedReviewers.length,'complete roster');
+}
+""")
+
+    def test_no_intent_does_not_report_a_spotter_pass(self):
+        scenario("no-intent-spotlight", ADOPT_FIXTURE + r"""
+cfgWith({});
+script.answer = name => name === 'approve-merge' ? 'merge' : 'approve';
+const p = changePayload(repo,{bar:'personal',adoptBranch:'feat'});
+const r = await runAsync('change',p);
+same(r.result.outcome,'completed','personal adoption without intent');
+const record = recordOf(r.result);
+same(record.spotlight.mode,'no-intent','no owner intent');
+const prUrl = 'https://github.com/cartwmic/scratch/pull/41';
+setGh({mergeCommit:squashCommit(record.baseSha,record.tree),pr:{
+  headRefOid:record.head,baseRefOid:record.baseSha,body:`Plane: ${p.planeItem}\n`}});
+const result = (await runAsync('merge-gate',{project:'/tmp',projectPath:repo,prUrl,changeRecord:recordFileFor(p.name)})).result;
+same(result.outcome,'merged','ordinary personal path preserved');
+same(logRows().filter(row=>row.prUrl===prUrl && row.action==='check-plan').length,0,'no fabricated spotlight pass');
+""")
+
+    def test_disabled_spotting_still_requires_the_stats_gate(self):
+        scenario("disabled-spotlight", ADOPT_FIXTURE + r"""
+process.env.CHANGE_SPOTTER_SPOTLIGHT = 'off';
+script.answer = name => name === 'approve-merge' ? 'merge' : 'approve';
+const p = changePayload(repo,{bar:'shared',adoptBranch:'feat',ownerIntent:'Require the hand fix.'});
+const r = await runAsync('change',p);
+same(r.result.outcome,'completed','full review with spotter off');
+const record = recordOf(r.result);
+same(record.spotlight.mode,'off','switch applies only to spotting');
+same(r.calls.filter(c=>c.name.startsWith('diff-review-')).length,record.expectedReviewers.length,'complete roster');
+cfgWith({mergeBase:record.baseSha,patch:gitIn(repo,'diff',record.baseSha,record.head)});
+setGh({mergeCommit:squashCommit(record.baseSha,record.tree),pr:{
+  headRefOid:record.head,baseRefOid:record.baseSha,body:`Plane: ${p.planeItem}\n`,
+  isCrossRepository:false,headRepository:{name:'dotfiles',nameWithOwner:'cartwmic/dotfiles'},
+  headRepositoryOwner:{login:'cartwmic'},changedFiles:1,files:[{path:'a.txt',additions:1,deletions:0}]}});
+setIntentMode('refused');
+const before = intentCalls().length;
+const result = (await runAsync('merge-gate',{project:'/tmp',projectPath:gateRepo,prUrl:PR,changeRecord:recordFileFor(p.name)})).result;
+same([result.merged,result.outcome],[false,'plan-blocked'],'disabled spotter does not bypass the stats refusal');
+same(intentCalls().length,before+1,'stats verdict required');
+same(intentCaptured('delivered'),'a.txt | +1 -0','only stats are sent');
+same(fetchedPatch(),true,'legacy public compare verified locally');
+""")
+
+    def test_adopted_spotlights_survive_only_with_every_native_receipt(self):
+        scenario("public-spotlight", ADOPT_FIXTURE + r"""
+cfgWith({repos:{'cartwmic/dotfiles':{...PUBLIC, fork:false}}});
+script.answer = name => name === 'approve-merge' ? 'merge' : 'approve';
+setIntentMode('over-limit');
+const briefs = [];
+let settle = false;
+scripted({'diff-review-*': (name,opts) => {
+  const items = JSON.parse(script.journal.spotter).items;
+  same(items.map(i=>[i.path,i.reason]), [['a.txt','over-limit']], 'atomic refusal is required');
+  for (const item of items) if (!opts.brief.includes(item.id)) fail('spotlight omitted from reviewer brief');
+  briefs.push(name);
+  const spotlight = settle ? items.map(({id}) => ({id,disposition:'cleared',evidence:'a.txt:1 is the requested change'})) : [];
+  return {verdict:'pass',findings:'',deferrals:[],spotlight};
+}});
+const start = async () => {
+  const p = changePayload(repo,{bar:'shared',adoptBranch:'feat',ownerIntent:'Require the hand fix.'});
+  return {p, r:await runAsync('change',p)};
+};
+const bad = await start();
+same(fs.existsSync(recordFileFor(bad.p.name)),false,'pass without dispositions produces no record');
+same(bad.r.result.outcome,'review-failed','review fails closed');
+settle = true;
+briefs.length = 0;
+const {p,r} = await start();
+same(r.result.outcome,'completed','complete dispositions allow review');
+const record = recordOf(r.result), changeRecord = recordFileFor(p.name);
+same(briefs.length,record.expectedReviewers.length,'full independent roster received spotlight');
+same(record.spotlight.mode,'active','public source verified');
+const gate = async () => {
+  setGh({mergeCommit:squashCommit(record.baseSha,record.tree),pr:{headRefOid:record.head,baseRefOid:record.baseSha,body:`Plane: ${p.planeItem}\n`}});
+  return (await runAsync('merge-gate',{project:'/tmp',projectPath:gateRepo,prUrl:PR,changeRecord})).result;
+};
+const calls = intentCalls().length;
+for (const change of [{spotlight:undefined},{reviews:record.reviews.map(v=>({...v,spotlight:[]}))}]) {
+  fs.writeFileSync(changeRecord, JSON.stringify({...record,...change}));
+  same((await gate()).outcome,'blocked: change-record','altered receipts refused');
+}
+fs.writeFileSync(changeRecord,JSON.stringify(record));
+const result = await gate();
+same(result.outcome,'merged','native evidence accepted');
+same(intentCalls().length,calls,'no duplicate whole-patch request');
+same(fetchedPatch(),false,'verified review does not fetch a patch');
+""")
+
+    def test_over_limit_fallback_requires_a_pinned_independent_reader(self):
         scenario("public-patch-over-limit", OVER_LIMIT)
 
 
