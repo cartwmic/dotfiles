@@ -217,3 +217,62 @@ What it exposes for the log layer: `call.action` is `rewrite` and `call.rewrite`
 Leak-guard sees the arguments after the rewrite: `checked_run` takes `call.args` after the layers ran, and `test_gh_rewrite.py` checks it with a test-only layer that adds text to a guarded comment. This layer's rewrites add flags to reads only, which leak-guard does not check, so no rewrite of this layer can change a guard verdict.
 
 Tests: `python3 tests/leak-guard/test_gh_rewrite.py`. The planning is tested as pure functions on the wrapper's own parse, and the installed wrapper is run with the budget on, off and missing. The layer has no flag table: the wrapper parses `run watch`, `pr checks` and `gh api` with its `FLAGS` rows (`FOR_LAYERS` in `scripts/gh-wrapper`) and hands the result in as `call.parsed`. The tests fail when a watch row is missing from `FLAGS`, and when a flag added to a row is not read.
+
+## The PR role gate (AGENT-312 PR 2a)
+
+On the installed personal Linux wrapper with policy `on` (omarchy, and the agent-host pod), a lead seat or the Coordinator cannot create or merge a PR with gh. That covers `gh pr create`, `gh pr new`, `gh pr merge` and their `gh api` forms: REST `POST repos/<owner>/<repo>/pulls` and `PUT .../pulls/<n>/merge`, and the GraphQL `createPullRequest`, `mergePullRequest` and `enablePullRequestAutoMerge` fields. The refusal exits 1 and gh does not run. It prints one fixed line that names the way to do it.
+
+Use these instead:
+- Open a PR with `pr-open` from a feature branch. The genuine `pr-open` is allowed, and only that. It can still push its branch before gh refuses anything (the push is a separate change, AGENT-312 PR 2b).
+- Leads request a merge through `merge-gate`. The workflow sends the merge request from the T3 server with the reviewed head SHA. Its child inherits the server environment. With neither `T3CODE_THREAD_ID` nor `COORDINATOR_SEAT` present, the wrapper forwards the request even if the role helper is unavailable. A lead or Coordinator invoking `gh pr merge` directly is refused even with `--admin`. This also applies to helper scripts that inherit that identity. AGENT-366 tracks the older Bash advice and both pin update helpers.
+- For a `gh api` GraphQL call, give the query inline: `-f query='...'` with `-F var=value` for the variables. A query read from a file or from `--input` cannot be checked, so it is refused.
+
+Other writes are not affected. `test-ledger` status posts, `triaging-automated-review` replies and resolutions, `reviewing-prs` review posts and `pr-open --edit` are ordinary calls. Ordinary calls never load the role check.
+
+The gate is off on the work Mac, on Termux, outside the installed path and when policy is `off`. These copies do no new lookup or logging. The installer’s PR creation journey renders the work profile with the gate off. It runs only with `CI_OLD_SUITE=1`. Container tests render the personal profile with the gate on and pass no identity variables. If a personal test home lacks `seat_bind.py`, protected or unresolved calls get refusal B for an explicit lead or Coordinator, or a thread with no recognized seat. Ordinary calls skip the lookup.
+
+Which kind a call is (the classification; a leading flag is reattached in front of the group for this only, and the call runs as given):
+
+| Call | Kind |
+|---|---|
+| no args, or leading flags only with nothing after them; leading flags in a clear form (`--name=value`, `-Rvalue`, `-R x`, `--repo x`, `--help`, a switch cluster such as `-dw`) | ordinary |
+| a leading flag not in a clear form: `-h`, `-X PUT` with a space, `--method PUT`, any other | unresolved (so `gh -h` is refused for a lead; a known quirk, left as it is) |
+| `pr`, where the group's own flags cannot be told apart from the verb (`split_command` ambiguous) | unresolved |
+| `pr` verb other than create, new, merge; help (clean, last true) | ordinary |
+| `pr` create or `pr new` (new is create before any lookup), `pr merge`, flags unknown or missing | pr_create / pr_merge; unknown or missing: unresolved |
+| other built-in groups and NOT_REPO groups (`issue`, `repo`, `auth`, ...) | ordinary |
+| `api` help (clean); `api` flags unknown or missing | ordinary; unresolved |
+| `api`, method POST, path `repos/<s>/<s>/pulls` or `repositories/<s>/pulls` | api_rest_create |
+| `api`, method PUT, path `repos/<s>/<s>/pulls/<s>/merge` or `repositories/<s>/pulls/<s>/merge` | api_rest_merge |
+| `api` path `graphql` or `api/graphql` with `--input`, or a typed `-F/--field query=@...` | unresolved (no file opened, stdin not read) |
+| `api` path graphql, inline `query` naming `createPullRequest`, `mergePullRequest` or `enablePullRequestAutoMerge` as a field (not an alias key, argument, string or comment) | api_graphql |
+| `api` path graphql, inline query with an unclosed string | unresolved |
+| any other `api` call (other writes, other mutations) | ordinary |
+| unknown top-level word: `gh alias list` raises or fails; a shell alias; an empty alias; an expansion that starts with a flag or is unknown | unresolved |
+| unknown top-level word, not an alias (an extension or a typo) | ordinary |
+| unknown top-level word that expands to a known command | that command's kind (once; an expansion is not expanded again) |
+
+Decision (`role_gate.decide`; seat_bind.role called once with `XDG_STATE_HOME` = `<H>/.local/state` and `COORDINATOR_STATE_DIR` = `<H>/.local/share/coordinator` set in a copy of the environment, never in `os.environ`):
+
+| Kind | Role answer | Verdict |
+|---|---|---|
+| any | allow (another seat even with a thread, no thread, a confirmed ledger miss) | allow |
+| any | error (malformed thread, ledger unreadable or missing) | refuse B |
+| pr_create | bound, every pr-open check passes | allow (`pr_open`) |
+| pr_create | bound, a pr-open check fails | refuse A (the check's reason) |
+| pr_merge, api_rest_create, api_rest_merge, api_graphql | bound | refuse A |
+| unresolved | bound | refuse C |
+| any | role cannot be read (seat_bind missing, broken or raising, or a value it does not know) | fault: the fault verdict (see CONTRACT.md "PR 2a") |
+
+Messages (exit 1, gh not run; the text is fixed):
+- A: `gh-wrapper: lead seats do not create or merge PRs directly; open PRs with pr-open from a feature branch and merge through the merge gate.`
+- B: `gh-wrapper: role check unavailable; open PRs with pr-open and merge through the merge gate, or retry shortly.`
+- C: `gh-wrapper: this gh call cannot be read safely; use plain flags, an inline -f query='...', or pr-open / the merge gate.`
+
+The full rules (the pr-open check, the fault rule, the log fields and the residual limits) are in `dot_local/share/agent-harness/seats/CONTRACT.md`, section "PR 2a".
+
+The identity is the one the PR 1 hook uses (`seats/seat_bind.py`, CONTRACT.md "PR 2a"). A caller with no seat and no thread is allowed, so the merge gate runs when it has neither identity variable. If the role check itself cannot run, the wrapper falls back to the same rule as the hook: other seats and unthreaded callers pass, and an explicit lead or Coordinator is refused.
+
+Each protected, unresolved or faulted decision on this copy is one line in `~/.local/state/gh-wrapper/role-gate.jsonl` (fixed words only; no arguments, repository, branch, URL or text). Count the reasons with `jq -s 'group_by(.reason)|map({reason:.[0].reason,n:length})' ~/.local/state/gh-wrapper/role-gate.jsonl`.
+
+Limits: identity is set by environment variables, so a caller that sets them itself gets the rule of the seat it names. gh by absolute path, extensions, curl and other clients bypass the gate. Linux only. The default branch check trusts the working directory’s origin and requires `--repo` to match it. A running pod process retains its PATH. The check applies when that process invokes the installed wrapper through the shared symlink.
