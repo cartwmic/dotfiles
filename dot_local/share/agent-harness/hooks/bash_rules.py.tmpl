@@ -1379,7 +1379,7 @@ def _merge_repo(gh, cmd, ctx):
     inline = next((a.partition("=")[2] for a in reversed(cmd.assigns) if a.startswith("GH_REPO=")), None)
     repo = gh.argv.value("repo") or inline or (ctx.env or {}).get("GH_REPO")
     if repo:
-        return repo.removeprefix("github.com/")
+        return re.sub(r"^(?:https?://)?github[.]com/", "", repo, flags=re.I).strip("/").removesuffix(".git")
     return _repo_of((ctx.origin_of or origin_of)(cmd.cwd or ctx.cwd))
 
 
@@ -1391,6 +1391,8 @@ def raw_merge_rule(walk, ctx):
     for cmd in walk.cmds:
         gh, found = _gh_surface(cmd)
         if not found or gs.MERGE not in found.effects:
+            continue
+        if found.verdict == gs.MERGE_GATE and (gs.flag_enabled(gh.argv, "help") or gs.flag_enabled(gh.argv, "disable-auto")):
             continue
         if switch != "1":
             repo = _merge_repo(gh, cmd, ctx)

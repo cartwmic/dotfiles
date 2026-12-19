@@ -93,14 +93,23 @@ class RawMerge(unittest.TestCase):
             self.assertEqual(bash_rules.refusal("gh pr merge 7 -R " + repo, context)[0], "merge")
         elsewhere = ctx(origins={"/work": "https://github.com/cartwmic/homelab"}, requires_land_review=protected.__eq__)
         for raw in ("gh pr merge https://github.com/cartwmic/dotfiles/pull/7", "gh -R cartwmic/dotfiles pr merge 7",
-                    "GH_REPO=cartwmic/dotfiles gh pr merge 7"):
+                    "GH_REPO=cartwmic/dotfiles gh pr merge 7", "gh pr merge 7 -R https://github.com/cartwmic/dotfiles",
+                    "gh pr merge 7 -R https://github.com/cartwmic/dotfiles.git", "gh pr merge 7 --repo HTTPS://GITHUB.COM/cartwmic/dotfiles/",
+                    "GH_REPO=https://github.com/cartwmic/dotfiles gh pr merge 7"):
             self.assertEqual(bash_rules.refusal(raw, elsewhere)[0], "raw_merge")
+
+        self.assertIsNone(bash_rules.check(self.GATED + " -R https://example.org/cartwmic/dotfiles", context))
+        for flag in ("--help=false", "--disable-auto=false", "--help --help=false", "--disable-auto --disable-auto=false"):
+            self.assertEqual(bash_rules.refusal(self.GATED + " " + flag, context)[0], "raw_merge")
 
     def test_no_lookup_for_reads_or_explicit_switches(self):
         def unexpected(repo):
             self.fail("unexpected protection lookup for " + repo)
         kw = dict(requires_land_review=unexpected, origins={"/work": "https://github.com/cartwmic/dotfiles"})
         self.assertIsNone(check("git status && gh pr view 7 && gh pr list", **kw))
+        for flag in ("--help", "-h", "--disable-auto", "--help=false --help", "--disable-auto=true"):
+            self.assertEqual(bash_rules.refusal("gh pr merge " + flag, ctx(**kw))[0], "merge")
+            self.assertIsNone(check(self.GATED + " " + flag, **kw))
         self.assertEqual(bash_rules.refusal(self.GATED, ctx(env={"LAND_RAW_MERGE": "1"}, **kw))[0], "raw_merge")
         self.assertIsNone(check(self.GATED, env={"LAND_RAW_MERGE": "0"}, **kw))
         self.assertIsNone(check(self.GATED, profile="axon-work-computer", **kw))
@@ -112,7 +121,8 @@ class RawMerge(unittest.TestCase):
 echo "$@" >> "$HOME/requests"
 case "$2" in
     repos/o/required/*) echo '{"contexts":["ci-ok","land/reviewed"]}' ;;
-    repos/o/other/*) echo '{"contexts":["ci-ok"]}' ;;
+    repos/o/nested/*) echo '{"contexts":null,"checks":[{"context":"land/reviewed"}]}' ;;
+    repos/o/other/*) echo '{"contexts":["ci-ok"],"checks":null}' ;;
     *) echo '{"status":"404"}'; exit 1 ;;
 esac
 """)
@@ -122,13 +132,13 @@ esac
                 return subprocess.run([sys.executable, str(HOOKS / "refuse_pattern_kill.py"), "--command", command],
                                       env=env, cwd=home, capture_output=True, text=True)
             self.assertEqual(invoke("gh pr view 7 -R o/required").returncode, 0)
-            for repo, code in (("required", 2), ("other", 0), ("missing", 0)):
+            for repo, code in (("required", 2), ("nested", 2), ("other", 0), ("missing", 0)):
                 result = invoke(self.GATED + " -R o/" + repo)
                 self.assertEqual(result.returncode, code, result.stderr)
                 if code:
                     self.assertIn("land <pr>", result.stderr)
             self.assertEqual((Path(home) / "requests").read_text().splitlines(),
-                             ["api repos/o/%s/branches/main/protection/required_status_checks" % r for r in ("required", "other", "missing")])
+                             ["api repos/o/%s/branches/main/protection/required_status_checks" % r for r in ("required", "nested", "other", "missing")])
 
     def test_personal_rollback_and_work_keep_both_checks(self):
         for profile, env in (("personal", {"LAND_RAW_MERGE": "0"}), ("axon-work-computer", {}), ("axon-work-computer", {"LAND_RAW_MERGE": "1"})):

@@ -30,13 +30,15 @@ const head = commit('price',base,sources);
 const member = commit('additional',base,{'third':'third\n'});
 const bin = path.join(scratchHome, '.local/bin');
 const installed = path.join(scratchHome, '.local/share/agent-harness');
-for (const name of ['gh','t3','plane-item']) copy(path.join(repoRoot,'tests/t3-workflows/land_backend.py'),path.join(bin,name));
+const ghDirForLand = path.join(tmpRoot, 'github-cli');
+copy(path.join(repoRoot,'tests/t3-workflows/land_backend.py'),path.join(ghDirForLand,'gh'));
+for (const name of ['t3','plane-item']) copy(path.join(repoRoot,'tests/t3-workflows/land_backend.py'),path.join(bin,name));
 for (const name of ['comment-sync','change','land','public-text-check','ci-main-status','agent-refuse']) copy(path.join(repoRoot,'dot_local/bin/executable_'+name),path.join(bin,name));
 for (const name of ['change','agent_check','design-principles.md']) fs.cpSync(path.join(harnessDir,name),path.join(installed,name),{recursive:true});
 for (const name of ['hooks/pr_plane_key.py','seats/load-bars.ts','public-text-classes.json']) copy(path.join(harnessDir,name),path.join(installed,name));
 copy(path.join(wfDir,'decision.ts'),path.join(scratchHome,'.t3/workflows/decision.ts'));
 for (const name of ['land-evidence.py','land-flag.py']) copy(path.join(harnessDir,'workflow_clients',name),path.join(clients,name));
-Object.assign(process.env,{PATH:bin+':'+process.env.PATH,COMMENT_SYNC_GH_BIN:path.join(bin,'gh'),
+Object.assign(process.env,{PATH:bin+':'+ghDirForLand+':'+process.env.PATH,
   MERGE_GATE_WAIT_MS:'5000',AGENT_CHECK_ALLOW_TEST_LOOPBACK:'1',OPENROUTER_API_KEY:'test-land',AGENT_CHECK_DISABLE_OP:'1'});
 const server = require('node:http').createServer((req,res)=>{
   let body=''; req.on('data',chunk=>body+=chunk);
@@ -136,7 +138,7 @@ script.reply=(name,opts)=>{
  return {rows:ledger};
 };
 let seq=0;
-const calls=()=>fs.readFileSync(file('calls'),'utf8').trim().split('\n').map(JSON.parse);
+const calls=()=>fs.readFileSync(file('calls'),'utf8').split('\n').filter(Boolean).map(JSON.parse);
 async function land(fault='',prs=[7],override=''){
  data.fault=fault; flush(); fs.writeFileSync(file('calls'),'');
  const id='attempt-'+(++seq);
@@ -237,6 +239,59 @@ await reject('forbidden',/gh api failed/);
 await reject('protection-changed',/Main protection changed/);
 assert(!calls().some(a=>a.includes('context=land/reviewed')));
 """,repo='cartwmic/scratch')
+
+    def test_private_plan_limit_is_personal_only(self):
+        self.journey(r"""
+const result=await land('plan-limit');
+assert.equal(result.outcome,'merged',JSON.stringify(result));
+assert(calls().some(a=>a[1]?.includes(head+'/statuses?')));
+await reject('forbidden',/gh api failed/);
+await reject('network',/gh api failed/);
+""",repo='cartwmic/scratch')
+        self.journey(r"""
+await reject('plan-limit',/gh api failed/);
+await reject('unprotected',/gh api failed/);
+""",repo='cartwmic/loop-engine')
+
+    def test_unprotected_integration_waits_for_both_sources(self):
+        self.journey(r"""
+const result=await land('unprotected-delayed',[7,8]);
+assert.equal(result.outcome,'merged',JSON.stringify(result));
+const target=result.trace.find(r=>r.outcome==='tested').head;
+const events=calls();
+for (const sha of [head,member]) {
+ assert(events.some(a=>a[1]?.includes(sha+'/check-runs')));
+ assert(events.some(a=>a[1]?.includes(sha+'/statuses?')));
+}
+const polls=events.flatMap((a,i)=>a[1]?.includes(target+'/statuses?')?[i]:[]);
+const published=events.findIndex(a=>a[1]?.endsWith('statuses/'+target));
+assert.equal(polls.length,4,JSON.stringify(events));
+assert(polls.at(-1)<published);
+process.env.MERGE_GATE_WAIT_MS='1';
+await reject('unprotected-empty',/Timed out waiting for integration CI/,[7,8]);
+assert(!calls().some(a=>a.includes('context=land/reviewed')));
+""",repo='cartwmic/scratch')
+
+    def test_land_skips_the_personal_wrapper_for_reads_and_writes(self):
+        self.journey(r"""
+const wrapperDir=path.join(scratchHome,'.local/share/gh-wrapper/bin');
+fs.mkdirSync(wrapperDir,{recursive:true});
+const trap=path.join(wrapperDir,'gh');
+fs.writeFileSync(trap,'#!/bin/sh\necho "$@" >> wrapper-calls\nexit 1\n',{mode:0o755});
+fs.symlinkSync(trap,path.join(bin,'gh'));
+process.env.PATH=wrapperDir+':'+process.env.PATH;
+const result=await land('',[7,8]);
+assert.equal(result.outcome,'merged',JSON.stringify(result));
+assert(!fs.existsSync(file('wrapper-calls')));
+const events=calls();
+assert(events.some(a=>a[1]==='create' && a.includes('--head')));
+assert(events.some(a=>a[1]==='merge' && a.includes('--merge')));
+const firstCI=events.findIndex(a=>a[1]?.includes('/check-runs'));
+const beforeStatus=events.slice(firstCI,events.findIndex(a=>a.includes('context=land/reviewed')));
+for (const route of ['commits/main','pulls/7','pulls/8','pulls/9']) {
+ assert(beforeStatus.some(a=>a[1]?.endsWith('/'+route)),route);
+}
+""")
 
     def test_retained_merge_checks(self):
         self.journey(r"""

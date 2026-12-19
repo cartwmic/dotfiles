@@ -40,14 +40,43 @@ function field(body: string, label: string): string {
   return matches[0].slice(label.length + 2);
 }
 
+// The managed gh caches reads and rejects integration PRs. Give land and its
+// premerge helpers the same uncached CLI without changing the workflow host.
+function githubEnv(home: string) {
+  const wrappers = [".local/bin/gh", ".local/share/gh-wrapper/bin/gh"].map(name => path.join(home, name));
+  for (const dir of (process.env.PATH || "").split(path.delimiter)) {
+    if (!path.isAbsolute(dir)) continue;
+    const bin = path.join(dir, "gh");
+    try {
+      if (wrappers.includes(bin) || wrappers.includes(fs.realpathSync(bin)) || !fs.statSync(bin).isFile()) continue;
+      fs.accessSync(bin, fs.constants.X_OK);
+      // Match scripts/gh-wrapper's marker for copies installed elsewhere.
+      const fd = fs.openSync(bin, "r");
+      try {
+        const header = Buffer.alloc(4096);
+        fs.readSync(fd, header);
+        if (header.includes("gh wrapper (managed by chezmoi")) continue;
+      } finally { fs.closeSync(fd); }
+    } catch { continue; }
+    return { ...process.env, PATH: dir + path.delimiter + process.env.PATH, COMMENT_SYNC_GH_BIN: bin, PR_BODY_CHECK_GH: bin };
+  }
+  throw Error("Cannot find GitHub CLI outside the managed gh wrapper");
+}
+
 function clients(p: Payload) {
   const home = os.homedir();
   const harness = path.join(home, ".local/share/agent-harness");
   const state = path.join(process.env.XDG_STATE_HOME || path.join(home, ".local/state"), "coordinator");
-  const run = (bin: string, args: string[], input = "", allow404 = false) => new Promise<string>((resolve, reject) => {
-    const child = execFile(bin, args, { cwd: p.projectPath, encoding: "buffer", maxBuffer: Infinity }, (err, data, stderr) => {
+  let env: ReturnType<typeof githubEnv>;
+  const run = (bin: string, args: string[], input = "", allowUnprotected = false) => new Promise<string>((resolve, reject) => {
+    env ??= githubEnv(home);
+    const child = execFile(bin, args, { cwd: p.projectPath, env, encoding: "buffer", maxBuffer: Infinity }, (err, data, stderr) => {
       // Never copy stderr, private comments or the command's input into the log.
-      if (err && allow404 && /\bHTTP 404\b/.test(stderr.toString())) return resolve("null");
+      if (err && allowUnprotected) {
+        const message = stderr.toString();
+        if (/\bHTTP 404\b/.test(message) || (/\bHTTP 403\b/.test(message) &&
+            /\bUpgrade to GitHub Pro\b/i.test(message + data.toString()))) return resolve("null");
+      }
       if (err) return reject(Error(path.basename(bin) + " " + args[0] + " failed (" + err.code + ")"));
       const text = data.toString("utf8");
       if (!Buffer.from(text).equals(data)) return reject(Error("Non-UTF8 output. Cannot review exact bytes."));
@@ -134,13 +163,17 @@ function clients(p: Payload) {
     if (!names.length) throw Error("Configure required full CI on main before landing");
     return { names, strict: required.strict === true };
   };
-  const pendingChecks = async (head: string, runs: any[]) => {
-    const pending: string[] = [];
+  const checkRuns = async (head: string) => {
+    const pages = await api("commits/" + head + "/check-runs?filter=latest&per_page=100", "--paginate", "--slurp");
+    return pages.flatMap((page: any) => page.check_runs);
+  };
+  const signals = async (head: string, runs: any[]) => {
+    const results: { name: string; state: string; optional?: boolean }[] = [];
     for (const check of runs) {
       if (check.name === "land/reviewed") continue;
       if (check.head_sha !== head) throw Error("Unexpected check head");
-      if (check.status !== "completed") pending.push(check.name);
-      else if (!["success", "neutral", "skipped"].includes(check.conclusion)) throw Error("Failed check " + check.name);
+      const state = check.status === "completed" ? check.conclusion : "pending";
+      results.push({ name: "check " + check.name, state, optional: state === "neutral" || state === "skipped" });
     }
     // Statuses arrive newest first. A later success supersedes an earlier failure.
     const pages = await api("commits/" + head + "/statuses?per_page=100", "--paginate", "--slurp");
@@ -148,19 +181,37 @@ function clients(p: Payload) {
     for (const status of pages.flat()) {
       if (seen.has(status.context)) continue;
       seen.add(status.context);
-      if (status.state === "pending") pending.push(status.context);
-      else if (status.state !== "success") throw Error("Failed commit status " + status.context);
+      results.push({ name: "commit status " + status.context, state: status.state });
     }
-    return pending;
+    return results;
   };
-  const ci = async (target: Pin, required: Protection) => {
+  const ci = async (target: Pin, required: Protection, pins: Pin[]) => {
     const deadline = Date.now() + (Number(process.env.MERGE_GATE_WAIT_MS) || 30 * 60_000);
     const poll = Number(process.env.MERGE_GATE_POLL_MS) || 15_000;
+    // A new integration head can look green before any jobs have registered.
+    // Only the names carry over from the source PRs, never their results.
+    const integration = !required && !pins.some(pin => pin.pr === target.pr);
+    const expected = new Set<string>();
+    if (integration) {
+      for (const pin of pins) {
+        for (const signal of await signals(pin.head, await checkRuns(pin.head))) expected.add(signal.name);
+      }
+    }
     for (;;) {
-      const checks = await api("commits/" + target.head + "/check-runs?filter=latest&per_page=100",
-        "--paginate", "--slurp");
-      const runs = checks.flatMap((page: any) => page.check_runs);
-      const pending: string[] = required ? [] : await pendingChecks(target.head, runs);
+      const runs = await checkRuns(target.head);
+      const pending: string[] = [];
+      if (!required) {
+        const missing = new Set(expected);
+        const results = await signals(target.head, runs);
+        for (const { name, state, optional } of results) {
+          missing.delete(name);
+          if (optional && !expected.has(name)) continue;
+          if (state === "pending") pending.push(name);
+          else if (state !== "success") throw Error("Failed " + name);
+        }
+        pending.push(...missing);
+        if (integration && !results.length && !expected.size) pending.push("integration CI");
+      }
       for (const name of required?.names ?? []) {
         const matches = runs.filter((c: any) => c.name === name && c.app?.slug === "github-actions");
         const check = matches[0];
@@ -438,7 +489,7 @@ workflow("land", {
     });
     if (failure) return refused();
     yield* check("full-ci", "compose", async () => {
-      await io.ci(target, required);
+      await io.ci(target, required, pins);
       log("compose", "tested", start, { ...combined, pr: target.pr });
     });
     if (failure) return refused();

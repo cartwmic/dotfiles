@@ -126,20 +126,17 @@ def _edit_effects(argv):
     return None if names - set(EDIT_FLAGS) else {EDIT_FLAGS[n] for n in names}
 
 
-HELP_TRUE = frozenset("1 t T TRUE true True".split())  # what gh's flag parser (Go's ParseBool) reads as true; `--help=false`, `=0`, or an unreadable value runs the command
+FLAG_TRUE = frozenset("1 t T TRUE true True".split())  # Go's ParseBool
 
 
 GATED_HELP = {("pr", "create"), ("pr", "new"), ("pr", "merge"), ("pr", "edit"), ("issue", "create"), ("issue", "new")}  # the help reads main refused: a gated create, merge or edit
 
 
-def _helping(argv):
-    """True when gh would print help instead of running the command. gh keeps the last value of a repeated `--help`: `--help --help=false` runs the command and
-    `--help=false --help` prints help. This reads the last `--help` value the same way: bare or one of HELP_TRUE is help (ALLOW); any other value, one gh cannot parse
-    as a boolean included, is read as the command, so a gated command is refused. A `-h` is read as a bare `--help` by the normaliser (it splits `-h=0` into `-h`, `-=`
-    and `-0`), so `-h` anywhere is help, as gh also prints it; `-h --help=false` is the one spelling where that reading refuses a help read (the last value is false),
-    and it fails closed."""
-    values = [v for n, v, _ in argv.flags if n == "help"]
-    return bool(values) and (values[-1] is None or values[-1] in HELP_TRUE)
+def flag_enabled(argv, name):
+    """gh uses the last occurrence. Bare flags (including normalized -h)
+    are true. Treat unreadable values as false to keep the command gated."""
+    values = [v for n, v, _ in argv.flags if n == name]
+    return bool(values) and (values[-1] is None or values[-1] in FLAG_TRUE)
 
 
 def _verb(gh, route):
@@ -376,7 +373,7 @@ def surface(gh):
     if gh.before_verb is not None:
         flag = gh.before_verb.partition("=")[0]  # the name only: a value after `=` is not shown
         return _unlisted(route, "a flag before the subcommand (`%s`), which gh may take the next word as the value of, so the hook cannot tell the subcommand" % flag, FIX_BEFORE)
-    if _helping(gh.argv) and (gh.group, gh.verb) not in GATED_HELP:  # a help read of a gated verb is the command as the rules read it (main refused it)
+    if flag_enabled(gh.argv, "help") and (gh.group, gh.verb) not in GATED_HELP:  # a help read of a gated verb is the command as the rules read it (main refused it)
         return _surface((), ALLOW, route)
     if gh.group == "api":
         return _api(gh)

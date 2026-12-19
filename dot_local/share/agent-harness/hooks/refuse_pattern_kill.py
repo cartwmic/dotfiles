@@ -612,7 +612,7 @@ def requires_land_review(repo):
         if result.returncode:
             return False
         data = json.loads(result.stdout)
-        return "land/reviewed" in data.get("contexts", []) or any(c.get("context") == "land/reviewed" for c in data.get("checks", []))
+        return "land/reviewed" in (data.get("contexts") or []) or any(c.get("context") == "land/reviewed" for c in (data.get("checks") or []))
     except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError, TypeError):
         return False
 

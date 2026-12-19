@@ -69,6 +69,12 @@ if args[0] == "api":
             emit({"sha": original})
         emit({"sha": data["base"]})
     if route == "branches/main/protection/required_status_checks":
+        if data["fault"] == "plan-limit":
+            print("gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)", file=sys.stderr)
+            sys.exit(1)
+        if data["fault"] == "network":
+            print("gh: connection failed", file=sys.stderr)
+            sys.exit(1)
         if data["fault"].startswith("unprotected") or data["fault"] == "forbidden":
             code = 403 if data["fault"] == "forbidden" else 404
             print("gh: request failed (HTTP %d)" % code, file=sys.stderr)
@@ -92,6 +98,25 @@ if args[0] == "api":
         emit({})
     if route.startswith("commits/"):
         head = route.split("/")[1]
+        if data["fault"] == "unprotected-empty":
+            if "/statuses?" in route:
+                emit([[]])
+            if "check-runs" in route:
+                emit([{"check_runs": []}])
+        if data["fault"] == "unprotected-delayed" and ("/statuses?" in route or "check-runs" in route):
+            # The two source heads advertise distinct signals. The integration starts empty,
+            # then gets one check, both checks, and finally the commit status.
+            first, second = (data[k]["head"]["sha"] for k in ("7", "8"))
+            integration = head == data["9"]["head"]["sha"]
+            if integration and "check-runs" in route:
+                data["round"] = data.get("round", 0) + 1
+                Path("snapshot").write_text(json.dumps(data))
+            step = data.get("round", 0)
+            if "/statuses?" in route:
+                emit([[{"context": "external", "state": "success"}]] if head == second or (integration and step >= 4) else [[]])
+            names = ["build"] if head == first else ["test"] if head == second else ["build", "test"][:max(0, step - 1)]
+            emit([{"check_runs": [{"name": name, "head_sha": head, "status": "completed", "conclusion": "success"}
+                                  for name in names]}])
         if "/statuses?" in route:
             state = "failure" if data["fault"] == "unprotected-status" else "success"
             emit([[{"context": "external", "state": state}], [{"context": "external", "state": "failure"}]])
