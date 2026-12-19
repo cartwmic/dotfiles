@@ -5,7 +5,7 @@
 
 TREE is a git tree hash; left out, it is the tree of HEAD in the current folder.
 
-A pull request's `tests` job ends by uploading an artifact named `tested-tree-<tree>`, where <tree> is the git tree its run checked out and tested in full.
+A pull request's first Linux job ends by uploading an artifact named `tested-tree-<tree>`, where <tree> is the git tree its run checked out and tested in full.
 On a push to main this script looks for that name with the tree of the pushed commit. It prints `reuse <run id>` and writes `run=<id>` to --github-output
 when a run of this workflow qualifies, and prints `run the suite` and writes `run=` when none does. Only an answer of `run=<id>` lets the workflow skip the
 heavy jobs, so every doubt (no artifact, a gh failure, an unreadable answer, a re-run attempt) runs the suite: the check can cost a run, never skip one it should have made.
@@ -15,8 +15,8 @@ reasons a run was chosen, the tree, the repository, and the attempt, run and eve
 A run qualifies when all of these hold, each read from GitHub here:
   1. the artifact is not expired and belongs to a run of this repository itself, not a fork's;
   2. that run is a pull_request run of .github/workflows/ci.yml, finished, whose conclusion is success on its latest attempt;
-  3. its `tests` and `mise-tests` jobs each ended `success` (a skipped job proves nothing), so a run that was itself a reuse never vouches for the next one.
-The artifact is uploaded only by a `tests` job that ran every suite (scripts/ci-linux.sh), after it passed.
+  3. each Linux and macOS shard, pr-checks, release-pins and ci-ok ended `success` (a skipped job proves nothing), so a run that was itself a reuse never vouches for the next one.
+The artifact identifies the tree. It cannot prove success by itself.
 """
 import argparse
 import datetime
@@ -28,7 +28,8 @@ from pathlib import Path
 
 WORKFLOW_PATH = ".github/workflows/ci.yml"
 ARTIFACT_PREFIX = "tested-tree-"
-REQUIRED_JOBS = ("tests", "mise-tests")
+REQUIRED_JOBS = ("pr-checks", "release-pins", "ci-ok", "mise-tests-1", "mise-tests-2",
+                 *(f"linux-{n}" for n in range(1, 12)))
 
 
 def api(path):
@@ -47,11 +48,15 @@ def qualifies(repo, run_id):
     run = api(f"repos/{repo}/actions/runs/{run_id}")
     if run.get("path") != WORKFLOW_PATH or run.get("event") != "pull_request":
         return f"run {run_id} is not a pull_request run of {WORKFLOW_PATH}"
-    if (run.get("head_repository") or {}).get("id") != (run.get("repository") or {}).get("id"):
+    repo_id = (run.get("repository") or {}).get("id")
+    if not repo_id or (run.get("head_repository") or {}).get("id") != repo_id:
         return f"run {run_id} is from a fork"
     if run.get("status") != "completed" or run.get("conclusion") != "success":
         return f"run {run_id} is {run.get('conclusion') or run.get('status')}, not success"
-    jobs = {j["name"]: j.get("conclusion") for j in api(f"repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100")["jobs"]}
+    page = api(f"repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100")
+    jobs = {j["name"]: j.get("conclusion") for j in page["jobs"]}
+    if len(jobs) != len(page["jobs"]) or page.get("total_count", len(jobs)) != len(jobs):
+        return f"run {run_id} has duplicate or missing jobs"
     for name in REQUIRED_JOBS:
         if jobs.get(name) != "success":
             return f"run {run_id} job {name} is {jobs.get(name) or 'missing'}, not success"
@@ -66,7 +71,7 @@ def find(repo, tree):
         if row.get("expired") or row.get("name") != ARTIFACT_PREFIX + tree:
             continue
         run_id = (row.get("workflow_run") or {}).get("id")
-        if run_id is None:
+        if type(run_id) is not int or run_id <= 0:
             continue
         reason = qualifies(repo, run_id)
         if reason is None:
@@ -103,7 +108,7 @@ def main(argv=None):
     else:
         try:
             run_id, why = find(args.repo, args.tree)
-        except (RuntimeError, KeyError, TypeError) as e:   # any doubt runs the suite
+        except (RuntimeError, KeyError, TypeError, AttributeError) as e:   # any doubt runs the suite
             run_id, why = None, [f"could not tell ({e})"]
     if run_id is None:
         print("run the suite: " + "; ".join(why))

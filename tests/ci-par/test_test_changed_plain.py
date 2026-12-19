@@ -166,7 +166,7 @@ class TestCommands(unittest.TestCase):
             self.assertEqual(folder, "dot_local/share/agent-alert/tests")
             self.assertTrue(command.startswith("scripts/ci-suite "), command)
         self.assertEqual([line.split("\t")[1].rsplit(":", 1)[1] for line in lines],
-                         ["test_doorbell.py", "test_core.py", "test_docs.py", "test_packaging.py", "test_packaging_noadapters.py"])
+                         ["test_core.py", "test_doorbell.py", "test_docs.py", "test_packaging.py", "test_packaging_noadapters.py"])
 
     def test_glob_argument_is_quoted(self):
         got = self.commands("dot_local/share/session-recap")

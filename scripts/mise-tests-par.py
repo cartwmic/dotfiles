@@ -31,8 +31,21 @@ def run(cmd):
     return cmd, p.returncode, time.time() - t, out, cpu
 
 
+def mac_shard(cmd):
+    """Keep work-mac on leg 1, work-mode (t3-hub) on leg 2. #2045 CPU split ~165s each."""
+    words = cmd.split()
+    suite = words[words.index("-s") + 1]
+    return "1" if suite in {"tests/work-mac-instances", "tests/instances", "tests/agent-events",
+                            "tests/mise", "tests/agent-scratch"} else "2"
+
+
 def main():
     cmds = [line.strip() for line in sys.stdin if line.strip()]
+    shard = os.environ.pop("MISE_TESTS_SHARD", "")
+    if shard:
+        cmds = [cmd for cmd in cmds if mac_shard(cmd) == shard]
+        if not cmds:
+            sys.exit(f"No macOS commands for shard {shard}")
     jobs = int(os.environ.get("MISE_TESTS_JOBS") or os.cpu_count() or 2)
     t0 = time.time()
     rows = []
@@ -51,4 +64,5 @@ def main():
     sys.exit(1 if any(r[1] for r in rows) else 0)
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -27,6 +27,21 @@ def run(argv, stdin="", cwd=None):
 
 
 class PoolRunnerTest(unittest.TestCase):
+    def test_every_actual_command_runs_on_exactly_one_leg_with_its_golden_family(self):
+        import runpy
+        owner = runpy.run_path(str(PAR))["mac_shard"]
+        workflow = (REPO / ".github/workflows/ci.yml").read_text()
+        commands = workflow.split("scripts/mise-tests-par.py <<'EOF'")[1].split("          EOF")[0].strip().splitlines()
+        self.assertEqual(set(map(owner, commands)), {"1", "2"})
+        self.assertTrue(all(owner(c) == "1" for c in commands if "tests/work-mac-instances" in c))
+        self.assertTrue(all(owner(c) == "2" for c in commands if "tests/t3-hub" in c))
+        for n, suite in (("1", "work-mac-instances"), ("2", "t3-hub")):
+            result = subprocess.run([sys.executable, str(PAR)], input="echo -s tests/work-mac-instances\necho -s tests/t3-hub\n",
+                                    env={"PATH": "/usr/bin:/bin", "MISE_TESTS_SHARD": n}, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("--- 1 commands", result.stdout)
+            self.assertIn("tests/" + suite, result.stdout)
+
     def test_every_command_runs_and_one_failure_fails_the_pool(self):
         r = run([PAR], "echo one\nexit 3\n\necho two\n")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)

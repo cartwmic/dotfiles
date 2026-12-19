@@ -20,10 +20,6 @@ import time
 import unittest
 from unittest import mock
 from pathlib import Path
-import sys as _sys
-from pathlib import Path as _Path
-_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
-from old_suite import pruned  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 RUNNER = REPO / "scripts" / "ci-par.py"
@@ -374,98 +370,30 @@ class FormatTaskTimingsTest(unittest.TestCase):
         ])
 
 
-def _sample_pool_inputs():
-    """Consistent in-memory workflow and 3-leg pool evidence dicts for pure _reconcile_pool tests."""
-    mod = load_runner()
-    ordinary = ["tests/a", "tests/b", "tests/c", "tests/d", *mod.POOL_LEG_3_SUITES]
-    manifest = {
-        "ordinary": ordinary,
-        "per_test": ["tests/pt"],
-        "split": [[2, "tests/sp"]],
-        "shards": [2, "tests/kg"],
-    }
-    workflow_evs = {
-        1: {"shard": 1, "of": 2, "leg_start_mono": 100.0, "first_mono": 110.0, "last_mono": 150.0, "failed": False},
-        2: {"shard": 2, "of": 2, "leg_start_mono": 200.0, "first_mono": 212.0, "last_mono": 260.0, "failed": False},
-    }
-    leg3_results = [
-        {
-            "suite": s, "rc": 0, "ran": 2, "skipped": 0, "seconds": 1.0,
-            "start_mono": 311.0 + i, "end_mono": 312.0 + i, "cpu": 0.5,
-        }
-        for i, s in enumerate(mod.POOL_LEG_3_SUITES)
-    ]
-    pevs = {
-        1: {
-            "shard": 1, "of": 3, "run_id": "42", "run_attempt": "1", "sha": "abc123", "slots": 4,
-            "manifest": manifest,
-            "assigned_ordinary": ["tests/a", "tests/c"],
-            "launch_order": mod.pool_launch_order(1, ["tests/a", "tests/c"]),
-            "assigned_special": [
-                {"kind": "per_test", "group": "tests/pt", "expected_ran": 2, "parts": ["test_pt.T.test_1", "test_pt.T.test_2"]},
-                {"kind": "split", "group": "tests/sp", "expected_ran": 3, "parts": ["tests/sp [part 1 of 2]", "tests/sp [part 2 of 2]"]},
-                {"kind": "shards", "group": "tests/kg", "expected_ran": 5, "parts": ["tests/kg [part 1 of 2]", "tests/kg [part 2 of 2]"]},
-            ],
-            "ordinary_results": [
-                {"suite": "tests/a", "rc": 0, "ran": 10, "skipped": 1, "seconds": 3.0, "start_mono": 153.0, "end_mono": 156.0, "cpu": 2.5},
-                {"suite": "tests/c", "rc": 0, "ran": 5, "skipped": 0, "seconds": 2.0, "start_mono": 157.0, "end_mono": 159.0, "cpu": 1.5},
-            ],
-            "special_results": [
-                {"kind": "per_test", "group": "tests/pt", "name": "test_pt.T.test_1", "rc": 0, "ran": 1, "skipped": 0, "seconds": 0.5},
-                {"kind": "per_test", "group": "tests/pt", "name": "test_pt.T.test_2", "rc": 0, "ran": 1, "skipped": 0, "seconds": 0.5},
-                {"kind": "split", "group": "tests/sp", "name": "tests/sp [part 1 of 2]", "rc": 0, "ran": 2, "skipped": 0, "seconds": 1.0},
-                {"kind": "split", "group": "tests/sp", "name": "tests/sp [part 2 of 2]", "rc": 0, "ran": 1, "skipped": 0, "seconds": 1.0},
-                {"kind": "shards", "group": "tests/kg", "name": "tests/kg [part 1 of 2]", "rc": 0, "ran": 3, "skipped": 0, "seconds": 2.0},
-                {"kind": "shards", "group": "tests/kg", "name": "tests/kg [part 2 of 2]", "rc": 0, "ran": 2, "skipped": 1, "seconds": 2.0},
-            ],
-            "leg_start_mono": 100.0, "pool_start_mono": 152.0, "pool_end_mono": 182.0,
-            "pool_seconds": 30.0, "leg_seconds": 82.0, "failed_items": [], "failed": False,
-        },
-        2: {
-            "shard": 2, "of": 3, "run_id": "42", "run_attempt": "1", "sha": "abc123", "slots": 4,
-            "manifest": json.loads(json.dumps(manifest)),
-            "assigned_ordinary": ["tests/b", "tests/d"],
-            "launch_order": mod.pool_launch_order(2, ["tests/b", "tests/d"]),
-            "assigned_special": [],
-            "ordinary_results": [
-                {"suite": "tests/b", "rc": 0, "ran": 8, "skipped": 2, "seconds": 4.0, "start_mono": 262.0, "end_mono": 266.0, "cpu": 3.2},
-                {"suite": "tests/d", "rc": 0, "ran": 6, "skipped": 0, "seconds": 3.0, "start_mono": 267.0, "end_mono": 270.0, "cpu": 2.1},
-            ],
-            "special_results": [],
-            "leg_start_mono": 200.0, "pool_start_mono": 261.0, "pool_end_mono": 301.0,
-            "pool_seconds": 40.0, "leg_seconds": 101.0, "failed_items": [], "failed": False,
-        },
-        3: {
-            "shard": 3, "of": 3, "run_id": "42", "run_attempt": "1", "sha": "abc123", "slots": 4,
-            "manifest": json.loads(json.dumps(manifest)),
-            "assigned_ordinary": list(mod.POOL_LEG_3_SUITES),
-            "launch_order": mod.pool_launch_order(3, list(mod.POOL_LEG_3_SUITES)),
-            "assigned_special": [],
-            "ordinary_results": leg3_results,
-            "special_results": [],
-            "leg_start_mono": 300.0, "pool_start_mono": 310.0, "pool_end_mono": 335.0,
-            "pool_seconds": 25.0, "leg_seconds": 35.0, "failed_items": [], "failed": False,
-        },
-    }
-    return {"TESTS_RESULT": "success", "TESTS_POOL_3_RESULT": "success"}, pevs, workflow_evs
-
-
-class SplitOrdinarySpecsAndHelpersTest(unittest.TestCase):
-    def test_split_ordinary_specs_preserves_alternating_parity_and_moves_leg3_suites(self):
+class LinuxPoolsTest(unittest.TestCase):
+    def test_multi_page_browser_check_starts_alone_without_losing_other_ids(self):
         mod = load_runner()
-        cases = [
-            (["a", "l1", "b", "c", "l2", "d"], ("l1", "l2"), ["a", "b"], ["c", "d"], ["l1", "l2"]),
-            (["l1", "a", "b", "l2", "c"], ("l2", "l1"), ["b", "c"], ["a"], ["l1", "l2"]),
-            (["l1", "l2"], ("l1", "l2"), [], [], ["l1", "l2"]),
-        ]
-        for specs, leg3_suites, want1, want2, want3 in cases:
-            with self.subTest(specs=specs):
-                l1, l2, l3 = mod.split_ordinary_specs(specs, leg3_suites=leg3_suites)
-                self.assertEqual((l1, l2, l3), (want1, want2, want3))
-                self.assertEqual(set(l1) & set(l2), set())
-                self.assertEqual(set(l1) & set(l3), set())
-                self.assertEqual(set(l2) & set(l3), set())
-                self.assertEqual(sorted(l1 + l2 + l3), sorted(specs))
+        ids = ["a", "b", mod.PAGE_LOAD_TEST, "c", "d"]
+        self.assertEqual(mod.fresh_parts(ids, 4), [[mod.PAGE_LOAD_TEST], ["a", "d"], ["b"], ["c"]])
+        self.assertEqual(mod.fresh_parts(ids, 1), [ids])
+        self.assertEqual(mod.fresh_parts(["a", "b", "c"], 2), [["a", "c"], ["b"]])
+
+    def test_partition_pins_tool_suites_and_deals_the_remaining_work_once(self):
+        mod = load_runner()
+        pinned = [s for suites in mod.DEDICATED.values() for s in suites]
+        names = [mod.SHARD_DIR, *pinned, "a", "b", "c", "d", "e"]
+        pools = mod.linux_pools(names)
+        self.assertCountEqual([s for group in pools.values() for s in group], names[1:])
+        self.assertEqual(pools[1], [])
+        self.assertEqual(pools[3], ["tests/shx"])
+        self.assertIn("tests/agent-desktop", pools[7])
+        self.assertIn("tests/ci-par", pools[6])
+        self.assertIn("tests/running-a-design-trial", pools[8])
+        self.assertEqual(pools[9], ["a", "d"])
+        self.assertCountEqual(mod.WORKFLOW_LEGS.values(), [1, 2])
+        for bad in (names[1:], names + ["a"], names + [mod.SHARD_DIR], names[:1]):
+            with self.assertRaises(ValueError):
+                mod.linux_pools(bad)
 
     def test_split_ordinary_specs_on_real_ci_linux_manifest(self):
         mod = load_runner()
@@ -489,316 +417,26 @@ class SplitOrdinarySpecsAndHelpersTest(unittest.TestCase):
                 i += 1
             else:
                 i += 1
-        l1, l2, l3 = mod.split_ordinary_specs(ordinary)
-        self.assertEqual((len(ordinary), len(l1), len(l2), len(l3)), (146, 67, 70, 9))
-        self.assertEqual(set(l3), set(mod.POOL_LEG_3_SUITES))
-        self.assertIn("tests/shx", l3)
-        self.assertNotIn("tests/shx", l1)
-        self.assertNotIn("tests/shx", l2)
-        leg3_set = set(mod.POOL_LEG_3_SUITES)
-        self.assertEqual(l1, [s for s in ordinary[0::2] if s not in leg3_set])
-        self.assertEqual(l2, [s for s in ordinary[1::2] if s not in leg3_set])
+        pools = mod.linux_pools([*ordinary, mod.SHARD_DIR])
+        self.assertCountEqual([s for group in pools.values() for s in group], ordinary)
+        self.assertTrue(all(pools[n] for n in pools if n != 1))
+        self.assertIn("tests/shx", pools[3])
+        self.assertIn("tests/agent-desktop", pools[7])
+        self.assertLess(ordinary.index("dot_local/share/agent-alert/tests:test_core.py"),
+                        ordinary.index("dot_local/share/agent-alert/tests:test_doorbell.py"))
 
-    def test_pool_launch_order_and_misplaced_tool_owners_pure(self):
+    def test_every_pool_has_a_required_matrix_job_and_timing_is_advisory(self):
         mod = load_runner()
-        leg3_assigned = [
-            "tests/agent-desktop", "tests/release-skills", "tests/run-and-wake",
-            "tests/ci-par", "tests/seat-policy", "tests/seat-guard",
-            "tests/seat-models", "tests/shx", "tests/running-a-design-trial",
-        ]
-        self.assertEqual(mod.pool_launch_order(1, leg3_assigned), leg3_assigned)
-        self.assertEqual(mod.pool_launch_order(2, leg3_assigned), leg3_assigned)
-        launched = mod.pool_launch_order(3, leg3_assigned)
-        self.assertEqual(launched[:2], ["tests/ci-par", "tests/running-a-design-trial"])
-        self.assertIn("tests/ci-par", launched[:4])
-        self.assertIn("tests/running-a-design-trial", launched[:4])
-        self.assertEqual(
-            launched[2:],
-            [s for s in leg3_assigned if s not in ("tests/ci-par", "tests/running-a-design-trial")],
-        )
-        for tool_suite in mod.POOL_LEG_3_TOOL_SUITES:
-            with self.subTest(tool_suite=tool_suite):
-                with self.assertRaises(mod.ShardFail):
-                    mod.split_ordinary_specs([tool_suite, "tests/other"], leg3_suites=("tests/other",))
-
-    def test_final_solo_time_pure(self):
-        mod = load_runner()
-        self.assertEqual(mod._final_solo_time([]), (0.0, None))
-        self.assertEqual(
-            mod._final_solo_time([{"suite": "tests/a", "start_mono": 10.0, "end_mono": 14.5}]),
-            (4.5, "tests/a"),
-        )
-        self.assertEqual(
-            mod._final_solo_time([
-                {"suite": "tests/a", "start_mono": 10.0, "end_mono": 14.0},
-                {"suite": "tests/b", "start_mono": 12.0, "end_mono": 18.0},
-            ]),
-            (4.0, "tests/b"),
-        )
-        self.assertEqual(
-            mod._final_solo_time([
-                {"suite": "tests/a", "start_mono": 10.0, "end_mono": 12.0},
-                {"suite": "tests/b", "start_mono": 15.0, "end_mono": 18.0},
-            ]),
-            (3.0, "tests/b"),
-        )
-        solo, _ = mod._final_solo_time([
-            {"suite": "tests/a", "start_mono": 10.0, "end_mono": 18.0},
-            {"suite": "tests/b", "start_mono": 12.0, "end_mono": 18.0},
-        ])
-        self.assertEqual(solo, 0.0)
-
-    def test_split_ordinary_specs_rejects_empty_malformed_duplicates_and_missing_leg3(self):
-        mod = load_runner()
-        for bad in ([], "abc", [""], ["a", 1], ["a", "b", "a"]):
-            with self.subTest(bad=bad):
-                with self.assertRaises(mod.ShardFail):
-                    mod.split_ordinary_specs(bad, leg3_suites=("a",))
-        for bad_leg3 in ([], "", ("missing",), ("a", "a"), (1,)):
-            with self.subTest(bad_leg3=bad_leg3):
-                with self.assertRaises(mod.ShardFail):
-                    mod.split_ordinary_specs(["a", "b"], leg3_suites=bad_leg3)
-        with self.assertRaises(mod.ShardFail):
-            mod.split_ordinary_specs(["a", "b"])  # default POOL_LEG_3_SUITES missing from ["a", "b"]
-
-    def test_pool_manifest_and_ordinary_failures_pure(self):
-        mod = load_runner()
-        m = mod._pool_manifest(["tests/a", "tests/b"], ["tests/pt"], [["2", "tests/sp"]], ["2", "tests/kg"])
-        self.assertEqual(m, {
-            "ordinary": ["tests/a", "tests/b"],
-            "per_test": ["tests/pt"],
-            "split": [[2, "tests/sp"]],
-            "shards": [2, "tests/kg"],
-        })
-        self.assertEqual(mod._pool_ordinary_failures(["tests/a"], [{"suite": "tests/a", "rc": 0, "ran": 3, "seconds": 1.0}]), [])
-        bad = mod._pool_ordinary_failures(
-            ["tests/a", "tests/b"],
-            [
-                {"suite": "tests/a", "rc": 0, "ran": 0, "seconds": 0.1},
-                {"suite": "tests/a", "rc": 0, "ran": 1, "seconds": 0.1},
-                {"suite": "tests/extra", "rc": 0, "ran": 1, "seconds": 0.1},
-            ],
-        )
-        msgs = {}
-        for suite, _, msg in bad:
-            msgs.setdefault(suite, []).append(msg)
-        self.assertTrue(any("ran 0 tests" in m for m in msgs["tests/a"]), msgs["tests/a"])
-        self.assertTrue(any("ran 2 times, expected once" in m for m in msgs["tests/a"]), msgs["tests/a"])
-        self.assertTrue(any("ran 0 times, expected once" in m for m in msgs["tests/b"]), msgs["tests/b"])
-        self.assertTrue(any("unexpected" in m for m in msgs["tests/extra"]), msgs["tests/extra"])
-
-
-class ReconcilePoolPureTest(unittest.TestCase):
-    def test_reconcile_pool_passes_and_logs_assignments_outcomes_and_timings(self):
-        mod = load_runner()
-        env, pevs, workflow_evs = _sample_pool_inputs()
-        report = []
-        summary = mod._reconcile_pool(env, report, pevs, workflow_evs, "42", "1", "abc123")
-        self.assertIn("pool 57 ran, 4 skipped", summary)
-        joined = "\n".join(report)
-        self.assertIn("pool manifest: 13 ordinary specs (leg 1: 2, leg 2: 2, leg 3: 9), 3 special groups (6 parts on leg 1)", joined)
-        self.assertIn("pool leg 1: slots 4, assigned 2 ordinary + 3 special groups, ran 25 (ok 23, skipped 2), setup 10.000s, workflow 40.000s, wait 2.000s, pool 30.000s, leg 82.000s, pool_start 152.000, pool_end 182.000, ordinary_cpu 4.000s, final_solo 2.000s (tests/c)", joined)
-        self.assertIn("pool leg 2: slots 4, assigned 2 ordinary + 0 special groups, ran 14 (ok 12, skipped 2), setup 12.000s, workflow 48.000s, wait 1.000s, pool 40.000s, leg 101.000s, pool_start 261.000, pool_end 301.000, ordinary_cpu 5.300s, final_solo 3.000s (tests/d)", joined)
-        self.assertIn("pool leg 3: slots 4, assigned 9 ordinary + 0 special groups, ran 18 (ok 18, skipped 0), setup 10.000s, workflow 0.000s, wait 0.000s, pool 25.000s, leg 35.000s, pool_start 310.000, pool_end 335.000, ordinary_cpu 4.500s, final_solo 1.000s (tests/shx)", joined)
-        self.assertIn("pool leg 1 ordinary specs: tests/a, tests/c", joined)
-        self.assertIn("pool leg 2 ordinary specs: tests/b, tests/d", joined)
-        self.assertIn(f"pool leg 3 launch order: {', '.join(mod.pool_launch_order(3, list(mod.POOL_LEG_3_SUITES)))}", joined)
-        self.assertIn("pool leg 3 suite tests/seat-models: ran 2, skipped 0, seconds 1.000s, cpu 0.500s, start 311.000, end 312.000", joined)
-        self.assertIn("slower pool leg 2 (40.000s), slower full leg 2 (101.000s)", joined)
-
-    def test_parse_utc_and_format_job_timings(self):
-        mod = load_runner()
-        self.assertIsNone(mod._parse_utc(None))
-        self.assertIsNone(mod._parse_utc("not-a-timestamp"))
-        self.assertIsNone(mod._parse_utc("2026-13-01T00:00:00Z"))
-        self.assertIsInstance(mod._parse_utc("2026-12-17T08:00:00Z"), int)
-        with tempfile.TemporaryDirectory() as td:
-            jobs_file = Path(td) / "jobs.jsonl"
-            jobs_file.write_text("\n".join([
-                json.dumps({"name": "tests", "run_attempt": 1, "created_at": "2026-12-17T08:00:00Z", "started_at": "2026-12-17T08:00:05Z", "completed_at": "2026-12-17T08:01:10Z"}),
-                json.dumps({"name": "tests-pool-3", "run_attempt": 1, "created_at": "2026-12-17T08:00:00Z", "started_at": "2026-12-17T08:00:10Z", "completed_at": "2026-12-17T08:01:10Z"}),
-                json.dumps({"name": "ci-time-budget", "run_attempt": 1, "created_at": "2026-12-17T08:01:10Z", "started_at": "2026-12-17T08:01:12Z", "completed_at": None}),
-                json.dumps({"name": "old-attempt", "run_attempt": 2, "created_at": "2026-12-17T08:00:00Z", "started_at": "2026-12-17T08:00:01Z", "completed_at": "2026-12-17T08:00:11Z"}),
-            ]) + "\n", encoding="utf-8")
-            lines = mod._format_job_timings({"CI_JOBS_FILE": str(jobs_file)}, "1")
-            joined = "\n".join(lines)
-            self.assertIn("actions job tests: queue 5s, job 65s, runner 1.08m (rounded up 2m)", joined)
-            self.assertIn("actions job tests-pool-3: queue 10s, job 60s, runner 1.00m (rounded up 1m)", joined)
-            self.assertIn("actions job ci-time-budget: queue 2s, job in-progress", joined)
-            self.assertNotIn("old-attempt", joined)
-            self.assertNotIn("billed", joined)
-            self.assertIn("actions snapshot (3 jobs): queue 17s, job 125s, runner 2.08m (rounded per job 3m)", joined)
-            self.assertEqual(mod._format_job_timings({"CI_JOBS_FILE": str(jobs_file)}, "9"), ["actions jobs: none for this attempt"])
-            self.assertEqual(mod._format_job_timings({"CI_JOBS_FILE": str(Path(td) / "missing.jsonl")}, "1"), ["actions jobs: missing or unreadable"])
-
-    def test_reconcile_pool_fails_closed_on_seeded_faults(self):
-        mod = load_runner()
-
-        def mutate(fn):
-            env, pevs, workflow_evs = _sample_pool_inputs()
-            fn(env, pevs, workflow_evs)
-            with self.assertRaises(mod.ShardFail):
-                mod._reconcile_pool(env, [], pevs, workflow_evs, "42", "1", "abc123")
-
-        faults = [
-            ("tests failed", lambda e, p, w: e.__setitem__("TESTS_RESULT", "failure")),
-            ("tests-pool-3 failed", lambda e, p, w: e.__setitem__("TESTS_POOL_3_RESULT", "failure")),
-            ("tests-pool-3 skipped", lambda e, p, w: e.__setitem__("TESTS_POOL_3_RESULT", "skipped")),
-            ("missing leg 2 pool", lambda e, p, w: p.pop(2)),
-            ("missing leg 3 pool", lambda e, p, w: p.pop(3)),
-            ("missing leg 2 workflow", lambda e, p, w: w.pop(2)),
-            ("wrong shard id", lambda e, p, w: p[2].__setitem__("shard", 1)),
-            ("wrong of=2", lambda e, p, w: p[3].__setitem__("of", 2)),
-            ("wrong sha", lambda e, p, w: p[3].__setitem__("sha", "other")),
-            ("failed leg 2", lambda e, p, w: p[2].__setitem__("failed", True)),
-            ("failed leg 3", lambda e, p, w: p[3].__setitem__("failed", True)),
-            ("bad slots", lambda e, p, w: p[1].__setitem__("slots", 0)),
-            ("missing leg_start_mono", lambda e, p, w: p[2].__setitem__("leg_start_mono", None)),
-            ("non-finite pool_start_mono", lambda e, p, w: p[2].__setitem__("pool_start_mono", float("nan"))),
-            ("leg 3 reversed timestamps", lambda e, p, w: p[3].__setitem__("leg_start_mono", 315.0)),
-            ("leg_start mismatch vs workflow", lambda e, p, w: p[2].__setitem__("leg_start_mono", 201.0)),
-            ("pool overlaps workflow", lambda e, p, w: p[2].__setitem__("pool_start_mono", 259.0)),
-            ("inconsistent pool_seconds", lambda e, p, w: p[1].__setitem__("pool_seconds", 29.0)),
-            ("inconsistent leg_seconds", lambda e, p, w: p[1].__setitem__("leg_seconds", 80.0)),
-            ("manifest mismatch", lambda e, p, w: p[3]["manifest"]["ordinary"].append("tests/z")),
-            ("invalid part name", lambda e, p, w: p[1]["assigned_special"][0]["parts"].append([])),
-            ("wrong parity assigned", lambda e, p, w: p[1].__setitem__("assigned_ordinary", ["tests/a", "tests/b"])),
-            ("missing launch_order leg 3", lambda e, p, w: p[3].pop("launch_order")),
-            ("wrong launch_order leg 3", lambda e, p, w: p[3].__setitem__("launch_order", list(mod.POOL_LEG_3_SUITES))),
-            ("misplaced shx on leg 1", lambda e, p, w: p[1]["ordinary_results"].append({"suite": "tests/shx", "rc": 0, "ran": 1, "skipped": 0, "seconds": 0.1, "start_mono": 153.0, "end_mono": 153.1, "cpu": 0.1})),
-            ("misplaced agent-desktop on leg 2", lambda e, p, w: p[2]["ordinary_results"].append({"suite": "tests/agent-desktop", "rc": 0, "ran": 1, "skipped": 0, "seconds": 0.1, "start_mono": 262.0, "end_mono": 262.1, "cpu": 0.1})),
-            ("omitted ordinary result", lambda e, p, w: p[3]["ordinary_results"].pop()),
-            ("duplicate ordinary result", lambda e, p, w: p[1]["ordinary_results"].append(dict(p[1]["ordinary_results"][0]))),
-            ("unexpected ordinary result", lambda e, p, w: p[3]["ordinary_results"].append({"suite": "tests/z", "rc": 0, "ran": 1, "skipped": 0, "seconds": 0.1, "start_mono": 320.0, "end_mono": 320.1, "cpu": 0.1})),
-            ("failed ordinary suite", lambda e, p, w: p[3]["ordinary_results"][0].__setitem__("rc", 1)),
-            ("zero ran ordinary suite", lambda e, p, w: p[2]["ordinary_results"][0].__setitem__("ran", 0)),
-            ("missing suite start_mono", lambda e, p, w: p[3]["ordinary_results"][0].pop("start_mono")),
-            ("negative suite cpu", lambda e, p, w: p[1]["ordinary_results"][0].__setitem__("cpu", -0.1)),
-            ("suite outside pool window", lambda e, p, w: p[3]["ordinary_results"][0].__setitem__("start_mono", 309.0)),
-            ("suite seconds mismatch", lambda e, p, w: p[2]["ordinary_results"][0].__setitem__("seconds", 9.0)),
-            ("special assigned on leg 2", lambda e, p, w: p[2]["assigned_special"].append({"kind": "split", "group": "x", "expected_ran": 1, "parts": ["x"]})),
-            ("special ran on leg 2", lambda e, p, w: p[2]["special_results"].append({"kind": "split", "group": "x", "name": "x", "rc": 0, "ran": 1, "skipped": 0, "seconds": 0.1})),
-            ("special assigned on leg 3", lambda e, p, w: p[3]["assigned_special"].append({"kind": "split", "group": "x", "expected_ran": 1, "parts": ["x"]})),
-            ("special ran on leg 3", lambda e, p, w: p[3]["special_results"].append({"kind": "split", "group": "x", "name": "x", "rc": 0, "ran": 1, "skipped": 0, "seconds": 0.1})),
-            ("omitted special part", lambda e, p, w: p[1]["special_results"].pop()),
-            ("duplicate special part", lambda e, p, w: p[1]["special_results"].append(dict(p[1]["special_results"][0]))),
-            ("unexpected special group", lambda e, p, w: p[1]["special_results"].append({"kind": "split", "group": "tests/extra", "name": "tests/extra [part 1 of 1]", "rc": 0, "ran": 1, "skipped": 0, "seconds": 0.1})),
-            ("failed special part", lambda e, p, w: p[1]["special_results"][2].__setitem__("rc", 1)),
-            ("special ran mismatch", lambda e, p, w: p[1]["special_results"][2].__setitem__("ran", 99)),
-        ]
-        for label, fn in faults:
-            with self.subTest(label=label):
-                mutate(fn)
-
-    def test_empty_parts_are_omitted_and_results_can_arrive_out_of_order(self):
-        mod = load_runner()
-        env, legs, workflow = _sample_pool_inputs()
-        first = legs[1]
-        first["special_results"] = first["special_results"][:2]
-        for group in first["assigned_special"][1:]:
-            denominator = 1 if group["kind"] == "split" else 2
-            name = f"{group['group']} [part 1 of {denominator}]"
-            group.update(expected_ran=1, parts=[name])
-            first["special_results"].append(dict(kind=group["kind"], group=group["group"], name=name,
-                                                 rc=0, ran=1, skipped=1, seconds=0.2))
-        first["special_results"].reverse()
-        summary = mod._reconcile_pool(env, [], legs, workflow, "42", "1", "abc123")
-        self.assertIn("pool 51 ran, 5 skipped", summary)
-
-    def test_matching_assignment_and_results_cannot_override_the_manifest(self):
-        mod = load_runner()
-        for fault in ("out-of-range part", "folded part", "wrong distribution", "invalid per-test spec", "ordinary and special"):
-            with self.subTest(fault=fault):
-                env, legs, workflow = _sample_pool_inputs()
-                first = legs[1]
-                parts = first["assigned_special"][-1]["parts"]
-                results = first["special_results"]
-                if fault == "out-of-range part":
-                    parts[-1] = results[-1]["name"] = "tests/kg [part 7 of 2]"
-                elif fault == "folded part":
-                    parts.pop()
-                    removed = results.pop()
-                    results[-1]["ran"] += removed["ran"]
-                    results[-1]["skipped"] += removed["skipped"]
-                elif fault == "wrong distribution":
-                    results[-2]["ran"], results[-1]["ran"] = 4, 1
-                elif fault == "invalid per-test spec":
-                    for leg in legs.values():
-                        leg["manifest"]["per_test"].append([])
-                else:
-                    for leg in legs.values():
-                        leg["manifest"]["ordinary"][0] = "tests/kg"
-                    first["assigned_ordinary"][0] = first["ordinary_results"][0]["suite"] = "tests/kg"
-                with self.assertRaises(mod.ShardFail):
-                    mod._reconcile_pool(env, [], legs, workflow, "42", "1", "abc123")
-
-    def test_skips_cannot_exceed_runs_in_any_pool_result(self):
-        mod = load_runner()
-        for leg, field in ((1, "ordinary_results"), (2, "ordinary_results"), (3, "ordinary_results"), (1, "special_results")):
-            with self.subTest(leg=leg, field=field):
-                env, legs, workflow = _sample_pool_inputs()
-                result = legs[leg][field][0]
-                result["skipped"] = result["ran"] + 1
-                with self.assertRaises(mod.ShardFail):
-                    mod._reconcile_pool(env, [], legs, workflow, "42", "1", "abc123")
-
-    def test_describe_pool_and_failed_pool_items_never_raise_on_partial_or_malformed(self):
-        mod = load_runner()
-        _, pevs, _ = _sample_pool_inputs()
-        pevs[2]["failed"] = True
-        pevs[2]["failed_items"] = ["tests/b"]
-        pevs[3] = {"failed": "weird", "ordinary_results": "bad", "special_results": []}
-        lines = mod._describe_pool(pevs)
-        self.assertIn("pool shard 1: passed, slots 4, 2 ordinary + 6 special parts, 25 ran (2 skipped)", lines[0])
-        self.assertIn("pool shard 2: failed, slots 4, 2 ordinary + 0 special parts, 14 ran (2 skipped)", lines[1])
-        self.assertIn("pool shard 3: status not recorded, slots not recorded, pool results not recorded", lines[2])
-        self.assertEqual(lines[-1], "failed pool items: pool shard 2: tests/b")
-
-
-class WorkflowTimerHygieneTest(unittest.TestCase):
-    def test_ci_yml_labels_runner1_timer_and_removes_misleading_full_suite_wall_time(self):
-        repo = Path(__file__).resolve().parents[2]
-        ci_yml = (repo / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertNotIn("full-suite wall time:", ci_yml)
-        self.assertNotIn("Start the full-suite timer", ci_yml)
-        self.assertNotIn("Stop the full-suite timer", ci_yml)
-        self.assertNotIn("Log the full-suite wall time", ci_yml)
-        self.assertIn("Start the runner-1 timer", ci_yml)
-        self.assertIn("Stop the runner-1 timer", ci_yml)
-        self.assertIn("Log the runner-1 wall time", ci_yml)
-        self.assertIn("runner 1 only; not full CI", ci_yml)
-        self.assertIn("CI_POOL_SHARD: ${{ matrix.shard }}/3", ci_yml)
-        self.assertIn("pool-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}", ci_yml)
-        self.assertIn("CI_POOL_EVIDENCE_1", ci_yml)
-        self.assertIn("CI_POOL_EVIDENCE_2", ci_yml)
-        self.assertIn("CI_POOL_EVIDENCE_3", ci_yml)
-        self.assertIn("TESTS_POOL_3_RESULT", ci_yml)
-        self.assertIn("CI_JOBS_FILE", ci_yml)
-        apt_block = ci_yml.split("- name: apt packages for the Linux suites", 1)[1].split("- name:", 1)[0]
-        self.assertNotIn("matrix.shard == 1", apt_block)
-        pool3_block = ci_yml.split("\n  tests-pool-3:\n", 1)[1].split("\n  suite-time-budget:\n", 1)[0]
-        self.assertIn("runs-on: ubuntu-latest", pool3_block)
-        self.assertIn("needs.plan.result == 'skipped'", pool3_block)
-        self.assertIn("needs.plan.outputs.run == ''", pool3_block)
-        self.assertIn("CI_POOL_SHARD: 3/3", pool3_block)
-        self.assertIn("pool-shard-3-attempt-${{ github.run_attempt }}", pool3_block)
-        self.assertNotIn("CI_WORKFLOW_SHARD", pool3_block)
-        budget_block = ci_yml.split("\n  suite-time-budget:\n", 1)[1].split("\n  release-pins:\n", 1)[0]
-        self.assertIn("needs: [tests, tests-pool-3]\n", budget_block)
-        self.assertIn("needs.tests.result == 'success' || needs.tests.result == 'failure' || needs.tests-pool-3.result == 'success' || needs.tests-pool-3.result == 'failure'", budget_block)
-        self.assertIn("pool-shard-3-attempt-$GITHUB_RUN_ATTEMPT", budget_block)
-
-    def test_ci_linux_sh_keeps_one_canonical_ci_par_list_and_leg2_parity(self):
-        repo = Path(__file__).resolve().parents[2]
-        ci_linux = (repo / "scripts" / "ci-linux.sh").read_text(encoding="utf-8")
-        self.assertRegex(ci_linux, r"(?m)^pi_sdk_version=")
-        self.assertIn('tools="chezmoi node python3 zsh lsof rsync"', ci_linux)
-        self.assertIn("ci_pool_shard=${CI_POOL_SHARD:-}", ci_linux)
-        self.assertIn("ci_pool_evidence_file=${CI_POOL_EVIDENCE_FILE:-}", ci_linux)
-        self.assertIn("CI_POOL_SHARD", ci_linux)
-        self.assertIn("CI_POOL_EVIDENCE_FILE", ci_linux)
-        self.assertIn("is_secondary_pool", ci_linux)
-        self.assertEqual(ci_linux.count("python3 scripts/ci-par.py"), 1)
+        workflow = (REPO / ".github/workflows/ci.yml").read_text()
+        linux = workflow.split("\n  tests:\n")[1].split("\n  release-pins:\n")[0]
+        self.assertIn(f"shard: {list(range(1, mod.LINUX_LEGS + 1))}", linux)
+        self.assertIn("CI_POOL_SHARD: ${{ matrix.shard }}/" + str(mod.LINUX_LEGS), linux)
+        self.assertIn("fail-fast: false", linux)
+        self.assertIn("openssh-server bubblewrap", linux)
+        self.assertNotIn("CI_RECONCILE_SHARDS", workflow)
+        self.assertNotIn("suite-time-budget", workflow)
+        self.assertIn("GITHUB_STEP_SUMMARY", workflow)
+        self.assertIn("continue-on-error: true", workflow.split("Report elapsed time")[1].split("Check required results")[0])
 
 
 class ShardedPoolEndToEndTest(unittest.TestCase):
@@ -809,6 +447,7 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         self.marks = self.root / "marks.log"
         self.ev_dir = self.root / "ev"
         self.ev_dir.mkdir()
+        self.pinned = [s for group in self.mod.DEDICATED.values() for s in group]
         self._build_fixture_repo()
 
     def tearDown(self):
@@ -838,7 +477,7 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         self._write_suite("tests/t3-workflows", "test_vouch_workflow.py",
                           "import unittest\nclass VouchWorkflow(unittest.TestCase):\n    def test_vouch_ok(self): pass\n")
         self._write_suite("tests/t3-workflows", "test_bars.py", "import unittest\nclass B(unittest.TestCase):\n    def test_b(self): pass\n")
-        for name in ("ord1", "ord2", "ord3", "ord4", *self.mod.POOL_LEG_3_SUITES):
+        for name in ("ord1", "ord2", "ord3", "ord4", *self.pinned):
             test_file = f"test_{Path(name).name.replace('-', '_')}.py"
             if name == ord_empty:
                 self._write_suite(name, test_file, "import unittest\n")
@@ -905,7 +544,7 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         )
 
     def _run_ci_par(self, args, extra_env):
-        env = {k: v for k, v in os.environ.items() if k not in self.mod.SHARD_ENV}
+        env = {k: v for k, v in os.environ.items() if k != "CI_POOL_SHARD"}
         env.update({"MARKS": str(self.marks), "GITHUB_RUN_ID": "99", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": "deadbeef"})
         env.update(extra_env)
         r = subprocess.run([sys.executable, str(RUNNER), *args], cwd=self.root, env=env, capture_output=True, text=True, timeout=120)
@@ -945,291 +584,56 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
                 self.assertEqual(report["executed"], [[tid, "ok"] for tid in sorted(ids)])
                 self.assertEqual(self.marks.read_text().splitlines(), ids)
 
-    def _run_three_legs(self, extra_leg2_created_offset=0, omit_leg_start=None, omit_leg3_suite=None):
-        leg3_list = [s for s in self.mod.POOL_LEG_3_SUITES if s != omit_leg3_suite]
-        pool_args = ["--per-test", "sp_pt", "--split", "2", "sp_split", "--shards", "2", "sp_shards", "tests/t3-workflows", "ord1", "ord2", "ord3", "ord4", *leg3_list]
-        artifacts_lines = []
-        leg_rcs = {}
-        for n in (1, 2):
-            leg_start = self.ev_dir / f"leg-start-{n}"
-            if omit_leg_start == n:
-                leg_start.unlink(missing_ok=True)
-            else:
-                leg_start.write_text(repr(time.monotonic()), encoding="utf-8")
-            marker_file = self.ev_dir / f"marker-{n}.json"
-            wf_file = self.ev_dir / f"workflow-shard-{n}.json"
-            pool_file = self.ev_dir / f"pool-shard-{n}.json"
-            wf_file.unlink(missing_ok=True)
-            pool_file.unlink(missing_ok=True)
-            before = time.monotonic()
-            utc = time.gmtime(time.time() + (extra_leg2_created_offset if n == 2 else 0))
-            created_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", utc)
-            after = time.monotonic()
-            marker_name = f"workflow-shard-{n}-marker-attempt-1"
-            marker_file.write_text(json.dumps({"name": marker_name, "artifact_id": 100 + n, "before_mono": before, "after_mono": after}), encoding="utf-8")
-            artifacts_lines.append(json.dumps({"id": 100 + n, "name": marker_name, "expired": False, "created_at": created_at, "workflow_run": {"id": 99, "head_sha": "deadbeef"}}))
-            wf_rc, wf_out = self._run_ci_par([], {
-                "CI_WORKFLOW_SHARD": f"{n}/2",
-                "CI_WORKFLOW_SHARD_FILE": str(wf_file),
-                "CI_LEG_START_FILE": str(leg_start),
-                "CI_MARKER_FILE": str(marker_file),
-                "LEG_TAG": f"leg{n}",
-            })
-            pool_rc, pool_out = self._run_ci_par(pool_args, {
-                "CI_WORKFLOW_SHARD": f"{n}/2",
-                "CI_WORKFLOW_SHARD_FILE": str(wf_file),
-                "CI_POOL_SHARD": f"{n}/3",
-                "CI_LEG_START_FILE": str(leg_start),
-                "CI_POOL_EVIDENCE_FILE": str(pool_file),
-                "LEG_TAG": f"leg{n}",
-            })
-            leg_rcs[n] = (wf_rc, wf_out, pool_rc, pool_out)
-        leg3_start = self.ev_dir / "leg-start-3"
-        if omit_leg_start == 3:
-            leg3_start.unlink(missing_ok=True)
-        else:
-            leg3_start.write_text(repr(time.monotonic()), encoding="utf-8")
-        pool3_file = self.ev_dir / "pool-shard-3.json"
-        pool3_file.unlink(missing_ok=True)
-        pool3_rc, pool3_out = self._run_ci_par(pool_args, {
-            "CI_POOL_SHARD": "3/3",
-            "CI_LEG_START_FILE": str(leg3_start),
-            "CI_POOL_EVIDENCE_FILE": str(pool3_file),
-            "LEG_TAG": "leg3",
-        })
-        leg_rcs[3] = (None, "", pool3_rc, pool3_out)
-        art_file = self.ev_dir / "artifacts.jsonl"
-        art_file.write_text("\n".join(artifacts_lines) + "\n", encoding="utf-8")
-        jobs_file = self.ev_dir / "jobs.jsonl"
-        jobs_file.write_text("\n".join([
-            json.dumps({"name": "tests", "run_attempt": 1, "created_at": "2026-12-17T08:00:00Z", "started_at": "2026-12-17T08:00:05Z", "completed_at": "2026-12-17T08:01:05Z"}),
-            json.dumps({"name": "tests-pool-3", "run_attempt": 1, "created_at": "2026-12-17T08:00:00Z", "started_at": "2026-12-17T08:00:07Z", "completed_at": "2026-12-17T08:00:57Z"}),
-        ]) + "\n", encoding="utf-8")
-        return leg_rcs, art_file, jobs_file
+    def leg(self, n):
+        args = ["--per-test", "sp_pt", "--split", "2", "sp_split", "--shards", "2", "sp_shards",
+                self.mod.SHARD_DIR, "ord1", "ord2", "ord3", "ord4", *self.pinned]
+        return self._run_ci_par(args, {"CI_POOL_SHARD": f"{n}/{self.mod.LINUX_LEGS}", "LEG_TAG": str(n)})
 
-    def _reconcile(self, art_file, jobs_file=None, tests_result="success", pool3_result="success"):
-        summary = self.ev_dir / "summary.txt"
-        if summary.exists():
-            summary.unlink()
-        env = {
-            "CI_RECONCILE_SHARDS": "1",
-            "TESTS_RESULT": tests_result,
-            "TESTS_POOL_3_RESULT": pool3_result,
-            "CI_SHARD_EVIDENCE_1": str(self.ev_dir / "workflow-shard-1.json"),
-            "CI_SHARD_EVIDENCE_2": str(self.ev_dir / "workflow-shard-2.json"),
-            "CI_POOL_EVIDENCE_1": str(self.ev_dir / "pool-shard-1.json"),
-            "CI_POOL_EVIDENCE_2": str(self.ev_dir / "pool-shard-2.json"),
-            "CI_POOL_EVIDENCE_3": str(self.ev_dir / "pool-shard-3.json"),
-            "CI_ARTIFACTS_FILE": str(art_file),
-            "GITHUB_STEP_SUMMARY": str(summary),
-        }
-        if jobs_file is not None:
-            env["CI_JOBS_FILE"] = str(jobs_file)
-        rc, out = self._run_ci_par([], env)
-        return rc, out, summary.read_text(encoding="utf-8") if summary.exists() else ""
+    def test_matrix_runs_all_test_groups_exactly_once_including_failed_only_reruns(self):
+        for n in range(1, self.mod.LINUX_LEGS + 1):
+            rc, out = self.leg(n)
+            self.assertEqual(rc, 0, out)
+            if n in self.mod.WORKFLOW_LEGS:
+                self.assertIn("ids verified", out)
+        marks = self.marks.read_text().splitlines()
+        self.assertCountEqual([row.split(":")[1] for row in marks], [
+            *self.pinned, "ord1", "ord2", "ord3", "ord4",
+            "sp_pt_x", "sp_pt_y", "sp_split_1", "sp_split_2", "sp_shards_a", "sp_shards_b", "sp_shards_c"])
+        self.assertTrue(all(row.startswith("1:") for row in marks if ":sp_" in row))
+        self.assertIn("7:tests/agent-desktop", marks)
+        self.assertIn("3:tests/shx", marks)
+        self.assertFalse(list(self.ev_dir.iterdir()))
 
-    def test_three_legs_preserve_alternating_move_leg3_run_special_once_and_reconcile_cleanly(self):
-        leg_rcs, art_file, jobs_file = self._run_three_legs()
-        for n in (1, 2):
-            self.assertEqual(leg_rcs[n][0], 0, leg_rcs[n][1])
-            self.assertEqual(leg_rcs[n][2], 0, leg_rcs[n][3])
-        self.assertEqual(leg_rcs[3][2], 0, leg_rcs[3][3])
-        marks = self.marks.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(sorted(m for m in marks if m.startswith("leg1:")), sorted([
-            "leg1:ord1", "leg1:ord3", "leg1:sp_pt_x", "leg1:sp_pt_y",
-            "leg1:sp_split_1", "leg1:sp_split_2", "leg1:sp_shards_a", "leg1:sp_shards_b", "leg1:sp_shards_c",
-        ]))
-        self.assertEqual(sorted(m for m in marks if m.startswith("leg2:")), ["leg2:ord2", "leg2:ord4"])
-        self.assertEqual(sorted(m for m in marks if m.startswith("leg3:")), sorted(f"leg3:{s}" for s in self.mod.POOL_LEG_3_SUITES))
-        ev3 = json.loads((self.ev_dir / "pool-shard-3.json").read_text(encoding="utf-8"))
-        self.assertEqual((ev3["shard"], ev3["of"]), (3, 3))
-        self.assertEqual(ev3["assigned_ordinary"], list(self.mod.POOL_LEG_3_SUITES))
-        expected_launch = self.mod.pool_launch_order(3, list(self.mod.POOL_LEG_3_SUITES))
-        self.assertEqual(ev3["launch_order"], expected_launch)
-        self.assertEqual(ev3["launch_order"][:2], ["tests/ci-par", "tests/running-a-design-trial"])
-        self.assertEqual([r["suite"] for r in ev3["ordinary_results"]], expected_launch)
-        for rec in ev3["ordinary_results"]:
-            self.assertIn("start_mono", rec)
-            self.assertIn("end_mono", rec)
-            self.assertIn("cpu", rec)
-            self.assertGreaterEqual(rec["end_mono"], rec["start_mono"])
-            self.assertGreaterEqual(rec["cpu"], 0.0)
-        rc, out, summary = self._reconcile(art_file, jobs_file=jobs_file)
+    def test_failures_and_empty_discovery_fail_the_owning_leg_without_artifacts(self):
+        for n, fault, message in [
+            (1, dict(split_fail=True), "marker-split-fail"),
+            (2, dict(crash_fails=True), "crash-shard2-fail"),
+            (3, dict(ord_fail="tests/shx"), "marker-tests/shx-fail"),
+            (4, dict(ord_fail="tests/seat-policy"), "marker-tests/seat-policy-fail"),
+            (9, dict(ord_empty="ord1"), "exit 5"),
+        ]:
+            with self.subTest(n=n):
+                self._build_fixture_repo(**fault)
+                rc, out = self.leg(n)
+                self.assertNotEqual(rc, 0, out)
+                self.assertIn(message, out)
+        self._build_fixture_repo()
+        self.marks.write_text("")
+        rc, out = self.leg(9)
         self.assertEqual(rc, 0, out)
-        self.assertIn("ci-time-budget: OK -", out)
-        for expected in (
-            "pool manifest:", "pool leg 1:", "pool leg 2:", "pool leg 3:",
-            "pool leg 1 ordinary specs: ord1, ord3", "pool leg 2 ordinary specs: ord2, ord4",
-            f"pool leg 3 ordinary specs: {', '.join(self.mod.POOL_LEG_3_SUITES)}",
-            f"pool leg 3 launch order: {', '.join(expected_launch)}",
-            "final_solo ",
-            "pool leg 3 suite tests/seat-models:", "pool leg 1 special groups:", "pool totals:",
-            "actions snapshot (2 jobs): queue 12s, job 110s, runner 1.83m (rounded per job 2m)",
-        ):
-            self.assertIn(expected, out)
-            self.assertIn(expected, summary)
+        self.assertCountEqual(self.marks.read_text().splitlines(), ["9:ord1", "9:ord4"])
+        self.assertNotEqual(self.leg(0)[0], 0)
 
-    def test_failing_second_leg_ordinary_suite_prevents_false_pass(self):
-        self._build_fixture_repo(ord_fail="ord2")
-        leg_rcs, art_file, jobs_file = self._run_three_legs()
-        self.assertEqual((leg_rcs[1][0], leg_rcs[1][2], leg_rcs[3][2]), (0, 0, 0))
-        self.assertEqual(leg_rcs[2][2], 1, leg_rcs[2][3])
-        self.assertIn("FAIL ord2", leg_rcs[2][3])
-        self.assertIn("marker-ord2-fail", leg_rcs[2][3])
-        ev2 = json.loads((self.ev_dir / "pool-shard-2.json").read_text(encoding="utf-8"))
-        self.assertTrue(ev2["failed"])
-        self.assertIn("ord2", ev2["failed_items"])
-        for tests_result in ("failure", "success"):
-            with self.subTest(tests_result=tests_result):
-                rc, out, _ = self._reconcile(art_file, jobs_file=jobs_file, tests_result=tests_result)
-                self.assertEqual(rc, 1, out)
-                self.assertIn("ci-time-budget: FAIL -", out)
-                self.assertIn("ord2", out)
-
-    def test_failing_third_leg_ordinary_suite_is_caught_and_rejected(self):
-        self._build_fixture_repo(ord_fail="tests/seat-models")
-        leg_rcs, art_file, jobs_file = self._run_three_legs()
-        self.assertEqual((leg_rcs[1][0], leg_rcs[1][2], leg_rcs[2][0], leg_rcs[2][2]), (0, 0, 0, 0))
-        self.assertEqual(leg_rcs[3][2], 1, leg_rcs[3][3])
-        self.assertIn("FAIL tests/seat-models", leg_rcs[3][3])
-        ev3 = json.loads((self.ev_dir / "pool-shard-3.json").read_text(encoding="utf-8"))
-        self.assertTrue(ev3["failed"])
-        self.assertIn("tests/seat-models", ev3["failed_items"])
-        for pool3_result in ("failure", "success"):
-            with self.subTest(pool3_result=pool3_result):
-                rc, out, _ = self._reconcile(art_file, jobs_file=jobs_file, pool3_result=pool3_result)
-                self.assertEqual(rc, 1, out)
-                self.assertIn("ci-time-budget: FAIL -", out)
-
-    def test_failing_second_leg_workflow_shard_is_caught_on_leg2_and_reconciliation(self):
-        self._build_fixture_repo(crash_fails=True)
-        leg_rcs, art_file, jobs_file = self._run_three_legs()
-        self.assertEqual(leg_rcs[2][0], 1)
-        self.assertEqual(leg_rcs[2][2], 1, leg_rcs[2][3])
-        self.assertIn("FAIL tests/t3-workflows", leg_rcs[2][3])
-        ev2 = json.loads((self.ev_dir / "pool-shard-2.json").read_text(encoding="utf-8"))
-        self.assertTrue(ev2["failed"])
-        self.assertIn("tests/t3-workflows", ev2["failed_items"])
-        rc, out, _ = self._reconcile(art_file, jobs_file=jobs_file, tests_result="failure")
-        self.assertEqual(rc, 1, out)
-        self.assertIn("ci-time-budget: FAIL -", out)
-
-    def test_slower_second_leg_workflow_overrun_fails_budget_even_with_fast_green_leg1(self):
-        leg_rcs, art_file, jobs_file = self._run_three_legs(extra_leg2_created_offset=125)
-        self.assertEqual((leg_rcs[1][0], leg_rcs[1][2], leg_rcs[2][0], leg_rcs[2][2], leg_rcs[3][2]), (0, 0, 0, 0, 0))
-        rc, out, _ = self._reconcile(art_file, jobs_file=jobs_file)
-        self.assertEqual(rc, 1, out)
-        self.assertIn("ci-time-budget: FAIL -", out)
-        self.assertIn("not under 120 s", out)
-
-    def test_slower_second_leg_pool_is_reported_distinctly(self):
-        leg_rcs, art_file, jobs_file = self._run_three_legs()
-        self.assertEqual((leg_rcs[1][2], leg_rcs[2][2], leg_rcs[3][2]), (0, 0, 0))
-        for n in (2, 3):
-            with self.subTest(leg=n):
-                path = self.ev_dir / f"pool-shard-{n}.json"
-                original = path.read_text(encoding="utf-8")
-                pool = json.loads(original)
-                for field in ("pool_end_mono", "pool_seconds", "leg_seconds"):
-                    pool[field] += 25.0
-                path.write_text(json.dumps(pool), encoding="utf-8")
-                try:
-                    rc, out, _ = self._reconcile(art_file, jobs_file=jobs_file)
-                    self.assertEqual(rc, 0, out)
-                    self.assertIn(f"slower pool leg {n}", out)
-                    self.assertIn(f"slower full leg {n}", out)
-                finally:
-                    path.write_text(original, encoding="utf-8")
-
-    def test_failing_first_leg_ordinary_and_special_are_visible_and_rejected(self):
-        self._build_fixture_repo(ord_fail="ord1", split_fail=True)
-        leg_rcs, art_file, jobs_file = self._run_three_legs()
-        self.assertEqual(leg_rcs[1][2], 1, leg_rcs[1][3])
-        self.assertIn("FAIL ord1", leg_rcs[1][3])
-        self.assertIn("FAIL sp_split [part ", leg_rcs[1][3])
-        ev1 = json.loads((self.ev_dir / "pool-shard-1.json").read_text(encoding="utf-8"))
-        self.assertTrue(ev1["failed"])
-        self.assertIn("ord1", ev1["failed_items"])
-        rc, out, _ = self._reconcile(art_file, jobs_file=jobs_file, tests_result="failure")
-        self.assertEqual(rc, 1, out)
-        self.assertIn("ci-time-budget: FAIL -", out)
-        self.assertIn("ord1", out)
-
-    def test_seeded_reconciliation_faults_on_real_evidence_fail_closed(self):
-        leg_rcs, art_file, jobs_file = self._run_three_legs()
-        self.assertEqual((leg_rcs[1][2], leg_rcs[2][2], leg_rcs[3][2]), (0, 0, 0))
-        p1_orig = (self.ev_dir / "pool-shard-1.json").read_text(encoding="utf-8")
-        p2_orig = (self.ev_dir / "pool-shard-2.json").read_text(encoding="utf-8")
-        p3_orig = (self.ev_dir / "pool-shard-3.json").read_text(encoding="utf-8")
-
-        def check_tamper(label, mutate1=None, mutate2=None, mutate3=None, drop2=False, drop3=False):
-            p1_path = self.ev_dir / "pool-shard-1.json"
-            p2_path = self.ev_dir / "pool-shard-2.json"
-            p3_path = self.ev_dir / "pool-shard-3.json"
-            d1, d2, d3 = json.loads(p1_orig), json.loads(p2_orig), json.loads(p3_orig)
-            if mutate1:
-                mutate1(d1)
-            if mutate2:
-                mutate2(d2)
-            if mutate3:
-                mutate3(d3)
-            p1_path.write_text(json.dumps(d1), encoding="utf-8")
-            if drop2:
-                p2_path.unlink(missing_ok=True)
-            else:
-                p2_path.write_text(json.dumps(d2), encoding="utf-8")
-            if drop3:
-                p3_path.unlink(missing_ok=True)
-            else:
-                p3_path.write_text(json.dumps(d3), encoding="utf-8")
-            rc, out, _ = self._reconcile(art_file, jobs_file=jobs_file)
-            self.assertEqual(rc, 1, f"{label}: {out}")
-            self.assertIn("ci-time-budget: FAIL -", out, label)
-
-        check_tamper("omitted ordinary leg 2", mutate2=lambda d: d["ordinary_results"].pop())
-        check_tamper("omitted ordinary leg 3", mutate3=lambda d: d["ordinary_results"].pop())
-        check_tamper("omitted special leg 1", mutate1=lambda d: d["special_results"].pop())
-        check_tamper("duplicate ordinary leg 1", mutate1=lambda d: d["ordinary_results"].append(dict(d["ordinary_results"][0])))
-        check_tamper("duplicate ordinary leg 3", mutate3=lambda d: d["ordinary_results"].append(dict(d["ordinary_results"][0])))
-        check_tamper("duplicate special leg 1", mutate1=lambda d: d["special_results"].append(dict(d["special_results"][0])))
-        check_tamper("unexpected ordinary leg 2", mutate2=lambda d: d["ordinary_results"].append({"suite": "ordX", "rc": 0, "ran": 1, "skipped": 0, "seconds": 0.1, "start_mono": d["pool_start_mono"], "end_mono": d["pool_start_mono"] + 0.1, "cpu": 0.05}))
-        check_tamper("misplaced leg-3 suite on leg 2", mutate2=lambda d: d["ordinary_results"].append(dict(json.loads(p3_orig)["ordinary_results"][0], start_mono=d["pool_start_mono"], end_mono=d["pool_start_mono"] + 0.1, seconds=0.1)))
-        check_tamper("misplaced leg-2 suite on leg 3", mutate3=lambda d: d["ordinary_results"].__setitem__(0, dict(json.loads(p2_orig)["ordinary_results"][0], start_mono=d["pool_start_mono"], end_mono=d["pool_start_mono"] + 0.1, seconds=0.1)))
-        check_tamper("unexpected special leg 2", mutate2=lambda d: d["special_results"].append({"kind": "split", "group": "sp_split", "name": "sp_split [part 1 of 2]", "rc": 0, "ran": 1, "skipped": 0, "seconds": 0.1}))
-        check_tamper("unexpected special leg 3", mutate3=lambda d: d["special_results"].append({"kind": "split", "group": "sp_split", "name": "sp_split [part 1 of 2]", "rc": 0, "ran": 1, "skipped": 0, "seconds": 0.1}))
-        check_tamper("wrong shard id leg 2", mutate2=lambda d: d.__setitem__("shard", 1))
-        check_tamper("stale sha leg 3", mutate3=lambda d: d.__setitem__("sha", "oldsha"))
-        check_tamper("stale run_id leg 3", mutate3=lambda d: d.__setitem__("run_id", "98"))
-        check_tamper("stale run_attempt leg 3", mutate3=lambda d: d.__setitem__("run_attempt", "2"))
-        check_tamper("tampered suite cpu leg 3", mutate3=lambda d: d["ordinary_results"][0].__setitem__("cpu", -1.0))
-        check_tamper("tampered suite start_mono leg 3", mutate3=lambda d: d["ordinary_results"][0].__setitem__("start_mono", d["pool_start_mono"] - 1.0))
-        check_tamper("missing pool-shard-2", drop2=True)
-        check_tamper("missing pool-shard-3", drop3=True)
-
-    def test_invalid_shard_env_missing_leg_start_and_zero_ran_ordinary_fail_closed(self):
-        rc, out = self._run_ci_par(["tests/t3-workflows", "ord1"], {"CI_WORKFLOW_SHARD": "3/2"})
-        self.assertEqual(rc, 1, out)
-        rc, out = self._run_ci_par(["tests/t3-workflows", "ord1"], {"CI_POOL_SHARD": "4/3", "CI_LEG_START_FILE": "x", "CI_POOL_EVIDENCE_FILE": "y"})
-        self.assertEqual(rc, 1, out)
-        rc, out = self._run_ci_par(["tests/t3-workflows", "ord1"], {"CI_POOL_SHARD": "1/3", "CI_WORKFLOW_SHARD": "2/2", "CI_LEG_START_FILE": "x", "CI_POOL_EVIDENCE_FILE": "y"})
-        self.assertEqual(rc, 1, out)
-        rc, out = self._run_ci_par(["tests/t3-workflows", "ord1"], {"CI_POOL_SHARD": "3/3", "CI_WORKFLOW_SHARD": "1/2", "CI_LEG_START_FILE": "x", "CI_POOL_EVIDENCE_FILE": "y"})
-        self.assertEqual(rc, 1, out)
-        leg_rcs, art_file, jobs_file = self._run_three_legs(omit_leg3_suite="tests/seat-models")
-        self.assertEqual(leg_rcs[3][2], 1, leg_rcs[3][3])
-        self.assertIn("missing from ordinary manifest", leg_rcs[3][3])
-
-        leg_rcs, art_file, jobs_file = self._run_three_legs(omit_leg_start=2)
-        self.assertEqual(leg_rcs[2][2], 1, leg_rcs[2][3])
-        self.assertIn("CI_LEG_START_FILE", leg_rcs[2][3])
-        rc, out, _ = self._reconcile(art_file, jobs_file=jobs_file, tests_result="failure")
-        self.assertEqual(rc, 1, out)
-
-        self.marks.unlink(missing_ok=True)
-        self._build_fixture_repo(ord_empty="ord2")
-        leg_rcs, art_file, jobs_file = self._run_three_legs()
-        self.assertEqual(leg_rcs[2][2], 1, leg_rcs[2][3])
-        self.assertIn("ran 0 tests in ordinary suite", leg_rcs[2][3])
+    def test_an_unexpected_workflow_skip_fails_its_leg(self):
+        self._write_suite("tests/t3-workflows", "test_bars.py", """
+            import unittest
+            class B(unittest.TestCase):
+                @unittest.skip("unexpected")
+                def test_b(self): pass
+        """)
+        results = [self.leg(n) for n in self.mod.WORKFLOW_LEGS]
+        self.assertCountEqual([rc for rc, _ in results], [0, 1])
+        self.assertIn("unexpected test outcomes", "".join(out for _, out in results))
 
     def test_unsharded_path_runs_all_ordinary_and_special_without_pool_evidence(self):
         rc, out = self._run_ci_par(["--per-test", "sp_pt", "--split", "2", "sp_split", "--shards", "2", "sp_shards", "ord1", "ord2", "ord3", "ord4"], {"LEG_TAG": "unsharded"})
@@ -1364,12 +768,12 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
             with self.subTest(bad_tmp=str(bad_tmp)):
                 env = {
                     k: v for k, v in os.environ.items()
-                    if k not in ("CI_WORKFLOW_SHARD", "CI_WORKFLOW_SHARD_FILE", "CI_POOL_SHARD", "CI_LEG_START_FILE", "CI_MARKER_FILE", "CI_POOL_EVIDENCE_FILE")
+                    if k != "CI_POOL_SHARD"
                 }
                 env.update({
                     "CI_LINUX_LIB_ONLY": "1",
                     "GITHUB_ACTIONS": "true",
-                    "CI_POOL_SHARD": "1/3",
+                    "CI_POOL_SHARD": "1/11",
                     "TMPDIR": str(bad_tmp),
                     "XDG_RUNTIME_DIR": str(ext_dir),
                 })
@@ -1424,7 +828,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
         caller_cache.mkdir()
         (caller_cache / "keep.txt").write_text("caller", encoding="utf-8")
 
-        for pool_shard in ("1/3", "2/3", "3/3"):
+        for pool_shard in ("1/11", "2/11", "3/11", "10/11", "11/11"):
             with self.subTest(pool_shard=pool_shard):
                 checkout = self.root / f"checkout_{pool_shard.replace('/', '_')}"
                 checkout.mkdir()
@@ -1470,7 +874,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
 
         non_hosted_checkout = self.root / "non_hosted"
         non_hosted_checkout.mkdir()
-        for gha, pool_shard in ((None, ""), (None, "1/3"), ("true", ""), ("false", "1/3")):
+        for gha, pool_shard in ((None, ""), (None, "1/11"), ("true", ""), ("false", "1/11")):
             for caller_val in (None, "", "0", "1"):
                 with self.subTest(gha=gha, pool_shard=pool_shard, caller_val=caller_val):
                     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "TMPDIR": str(ext_tmp), "PYTHONPYCACHEPREFIX": str(caller_cache)}
@@ -1503,7 +907,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
         for bad_tmp in (checkout / "sub", link_in, missing_tmp):
             with self.subTest(bad_tmp=str(bad_tmp)):
                 r = self._run_header_sh(
-                    "ci_linux_register_traps\nci_linux_configure_pycache_env '1/3'\n",
+                    "ci_linux_register_traps\nci_linux_configure_pycache_env '1/11'\n",
                     cwd=checkout,
                     env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "TMPDIR": str(bad_tmp), "GITHUB_ACTIONS": "true"},
                 )
@@ -1516,7 +920,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
         bindir_no_py = self._restricted_bin(name="bin_no_py", exclude=("python3",))
         with self.subTest(label="missing python3"):
             r = self._run_header_sh(
-                "ci_linux_register_traps\nci_linux_configure_pycache_env '1/3'\n",
+                "ci_linux_register_traps\nci_linux_configure_pycache_env '1/11'\n",
                 cwd=checkout,
                 env={"PATH": str(bindir_no_py), "TMPDIR": str(ext_tmp), "GITHUB_ACTIONS": "true"},
             )
@@ -1531,7 +935,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
         )
         with self.subTest(label="real python3 bad stdlib import"):
             r = self._run_header_sh(
-                "ci_linux_register_traps\nci_linux_configure_pycache_env '1/3'\n",
+                "ci_linux_register_traps\nci_linux_configure_pycache_env '1/11'\n",
                 cwd=checkout,
                 env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "TMPDIR": str(ext_tmp), "GITHUB_ACTIONS": "true"},
                 header_path=bad_mod_header,
@@ -1554,7 +958,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
         for exit_code in (0, 1):
             with self.subTest(exit_code=exit_code):
                 r = self._run_header_sh(
-                    f"ci_linux_register_traps\nci_linux_configure_pycache_env '1/3'\nprintf 'SCRATCH=%s\\n' \"$stdlib_pycache_dir\"\nexit {exit_code}\n",
+                    f"ci_linux_register_traps\nci_linux_configure_pycache_env '1/11'\nprintf 'SCRATCH=%s\\n' \"$stdlib_pycache_dir\"\nexit {exit_code}\n",
                     cwd=checkout,
                     env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "TMPDIR": str(ext_tmp), "GITHUB_ACTIONS": "true"},
                 )
@@ -1569,7 +973,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
                     f". {self.header}\n"
                     "bun_dir=\nsdk_dir=\npwsh_dir=\nkgate_script_dir=\nstdlib_pycache_dir=\nci_owned_source_dir=\nwarm_pid=\nwarm_started=\n"
                     "ci_linux_register_traps\n"
-                    "ci_linux_configure_pycache_env '1/3'\n"
+                    "ci_linux_configure_pycache_env '1/11'\n"
                     "printf 'SCRATCH=%s\\n' \"$stdlib_pycache_dir\"\n"
                     "IFS= read -r unused\n",
                     encoding="utf-8",
@@ -1602,18 +1006,19 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
                 self.assertEqual(rc, -sig)
                 self.assertFalse(Path(scratch).exists(), f"{sig.name} trap must clean up {scratch}")
 
-    def test_leg3_selector_pwsh_version_parser_and_real_helpers(self):
+    def test_tool_selection_pwsh_version_parser_and_real_helpers(self):
         for pool_shard, ci_shard, want_rc in (
-            ("3/3", "", 0),
+            ("3/11", "", 0),
+            ("7/11", "", 1),
             ("", "", 0),
-            ("1/3", "1/2", 1),
-            ("2/3", "2/2", 1),
-            ("1/3", "", 1),
-            ("2/3", "", 1),
+            ("1/11", "1/2", 1),
+            ("2/11", "2/2", 1),
+            ("1/11", "", 1),
+            ("2/11", "", 1),
         ):
             with self.subTest(selector=(pool_shard, ci_shard)):
                 r = self._run_header_sh(
-                    f"ci_linux_needs_leg3_tools {pool_shard!r} {ci_shard!r}\n",
+                    f"ci_linux_needs_chromium {pool_shard!r} {ci_shard!r}\n",
                     cwd=REPO,
                     env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
                 )
@@ -1690,7 +1095,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
         (chromium_dir / "resources.pak").write_bytes(b"pak")
         (chromium_dir / "icudtl.dat").write_bytes(b"dat")
 
-        for pool_shard, ci_shard in (("1/3", "1/2"), ("2/3", "2/2")):
+        for pool_shard, ci_shard in (("1/11", "1/2"), ("2/11", "2/2")):
             for with_shx_env in (False, True):
                 with self.subTest(skip_leg=(pool_shard, ci_shard), with_shx_env=with_shx_env):
                     cat_log.unlink(missing_ok=True)
@@ -1707,28 +1112,28 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
                         env["SHX_CHROMIUM"] = str(chrome)
                     r = self._run_header_sh(
                         "ci_linux_register_traps\n"
-                        f"ci_linux_start_leg3_tools {pool_shard!r} {ci_shard!r}\n"
+                        f"ci_linux_start_tools {pool_shard!r} {ci_shard!r}\n"
                         "printf 'WARM_PID=%s\\n' \"$warm_pid\"\n"
-                        f"ci_linux_finish_leg3_tools {pool_shard!r} {ci_shard!r}\n",
+                        f"ci_linux_finish_tools {pool_shard!r} {ci_shard!r}\n",
                         cwd=REPO,
                         env=env,
                     )
                     self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                     self.assertEqual(valid_server.hits, before)
                     self.assertIn("WARM_PID=\n", r.stdout)
-                    self.assertIn("pwsh and chromium warm skipped", r.stdout)
+                    self.assertIn("chromium warm skipped", r.stdout)
                     self.assertFalse(cat_log.exists(), "legs 1 and 2 must perform 0 warm-chromium reads")
 
-        for pool_shard, ci_shard in (("3/3", ""), ("", "")):
+        for pool_shard, ci_shard in (("3/11", ""), ("7/11", ""), ("", "")):
             with self.subTest(owner_leg=(pool_shard, ci_shard), source="SHX_CHROMIUM"):
                 cat_log.unlink(missing_ok=True)
                 before = valid_server.hits
                 r = self._run_header_sh(
                     "ci_linux_register_traps\n"
-                    f"ci_linux_start_leg3_tools {pool_shard!r} {ci_shard!r}\n"
+                    f"ci_linux_start_tools {pool_shard!r} {ci_shard!r}\n"
                     "printf 'PWSH_DIR=%s\\n' \"$pwsh_dir\"\n"
                     "printf 'WARM_PID=%s\\n' \"$warm_pid\"\n"
-                    f"ci_linux_finish_leg3_tools {pool_shard!r} {ci_shard!r}\n",
+                    f"ci_linux_finish_tools {pool_shard!r} {ci_shard!r}\n",
                     cwd=REPO,
                     env={
                         "PATH": f"{cat_wrap_dir}:{bindir}",
@@ -1741,14 +1146,20 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
                     },
                 )
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                self.assertEqual(valid_server.hits, before + 1)
+                needs_pwsh = pool_shard != "3/11"
+                self.assertEqual(valid_server.hits, before + int(needs_pwsh))
                 pwsh_dir_line = next(line for line in r.stdout.splitlines() if line.startswith("PWSH_DIR="))
                 pwsh_dir_val = pwsh_dir_line.split("=", 1)[1]
-                self.assertTrue(pwsh_dir_val)
-                self.assertFalse(Path(pwsh_dir_val).exists(), "trap must clean up pwsh_dir")
+                self.assertEqual(bool(pwsh_dir_val), needs_pwsh)
+                if needs_pwsh:
+                    self.assertFalse(Path(pwsh_dir_val).exists(), "trap must clean up pwsh_dir")
+                    self.assertIn("[ci-linux] pwsh ready: 7.7.0", r.stdout)
                 warm_pid_line = next(line for line in r.stdout.splitlines() if line.startswith("WARM_PID="))
+                if pool_shard == "7/11":
+                    self.assertEqual(warm_pid_line, "WARM_PID=")
+                    self.assertFalse(cat_log.exists())
+                    continue
                 self.assertTrue(warm_pid_line.split("=", 1)[1], "warm-chromium.sh must launch in background")
-                self.assertIn("[ci-linux] pwsh ready: 7.7.0", r.stdout)
                 self.assertIn(f"[ci-linux] chromium ready: {chrome}", r.stdout)
                 self.assertEqual(
                     sorted(cat_log.read_text(encoding="utf-8").splitlines()),
@@ -1762,8 +1173,8 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
         before = valid_server.hits
         r_warm_path = self._run_header_sh(
             "ci_linux_register_traps\n"
-            "ci_linux_start_leg3_tools '3/3' ''\n"
-            "ci_linux_finish_leg3_tools '3/3' ''\n",
+            "ci_linux_start_tools '3/11' ''\n"
+            "ci_linux_finish_tools '3/11' ''\n",
             cwd=REPO,
             env={
                 "PATH": f"{chrome_link_dir}:{cat_wrap_dir}:{bindir}",
@@ -1775,7 +1186,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
             },
         )
         self.assertEqual(r_warm_path.returncode, 0, r_warm_path.stdout + r_warm_path.stderr)
-        self.assertEqual(valid_server.hits, before + 1)
+        self.assertEqual(valid_server.hits, before)
         self.assertIn(f"[ci-linux] chromium ready: {chrome}", r_warm_path.stdout)
         self.assertEqual(
             sorted(cat_log.read_text(encoding="utf-8").splitlines()),
@@ -1792,9 +1203,9 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
                 before = valid_server.hits
                 r = self._run_header_sh(
                     "ci_linux_register_traps\n"
-                    "ci_linux_start_leg3_tools '3/3' ''\n"
+                    "ci_linux_start_tools '7/11' ''\n"
                     "printf 'PWSH_DIR=%s\\n' \"$pwsh_dir\"\n"
-                    "ci_linux_finish_leg3_tools '3/3' ''\n",
+                    "ci_linux_finish_tools '7/11' ''\n",
                     cwd=REPO,
                     env={
                         "PATH": f"{pre_dir}:{bindir}",
@@ -1811,7 +1222,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
 
         empty_pins = self.root / "empty_pins.txt"
         empty_pins.write_text("# empty\n", encoding="utf-8")
-        for target_mode, pool_val, wf_val in (("helper-3/3", "3/3", ""), ("helper-unsharded", "", ""), ("direct-3/3", "3/3", ""), ("direct-unsharded", "", "")):
+        for target_mode, pool_val, wf_val in (("helper-7/11", "7/11", ""), ("helper-unsharded", "", ""), ("direct-7/11", "7/11", ""), ("direct-unsharded", "", "")):
             with self.subTest(case="install-tool-fails", target=target_mode):
                 env = {
                     "PATH": str(bindir),
@@ -1822,8 +1233,8 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
                 if target_mode.startswith("helper-"):
                     r = self._run_header_sh(
                         "ci_linux_register_traps\n"
-                        f"ci_linux_start_leg3_tools {pool_val!r} {wf_val!r}\n"
-                        f"ci_linux_finish_leg3_tools {pool_val!r} {wf_val!r}\n",
+                        f"ci_linux_start_tools {pool_val!r} {wf_val!r}\n"
+                        f"ci_linux_finish_tools {pool_val!r} {wf_val!r}\n",
                         cwd=REPO,
                         env=env,
                     )
@@ -1836,7 +1247,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
                 self.assertFalse(any(p.name.startswith("ci-linux-") for p in ext_tmp.iterdir()))
 
         for ver_label, pin_file, srv in (("true-binary", bad_pins, bad_server), ("rc1-binary", rc_pins, rc_server)):
-            for target_mode, pool_val, wf_val in (("helper-3/3", "3/3", ""), ("helper-unsharded", "", ""), ("direct-3/3", "3/3", ""), ("direct-unsharded", "", "")):
+            for target_mode, pool_val, wf_val in (("helper-7/11", "7/11", ""), ("helper-unsharded", "", ""), ("direct-7/11", "7/11", ""), ("direct-unsharded", "", "")):
                 with self.subTest(case=f"installed-binary-not-pwsh-7.7-{ver_label}", target=target_mode):
                     before = srv.hits
                     env = {
@@ -1850,8 +1261,8 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
                     if target_mode.startswith("helper-"):
                         r = self._run_header_sh(
                             "ci_linux_register_traps\n"
-                            f"ci_linux_start_leg3_tools {pool_val!r} {wf_val!r}\n"
-                            f"ci_linux_finish_leg3_tools {pool_val!r} {wf_val!r}\n",
+                            f"ci_linux_start_tools {pool_val!r} {wf_val!r}\n"
+                            f"ci_linux_finish_tools {pool_val!r} {wf_val!r}\n",
                             cwd=REPO,
                             env=env,
                         )
@@ -1873,7 +1284,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
             ("nonexec-chromium", {"SHX_CHROMIUM": str(nonexec_chrome)}, "[ci-linux] ERROR: resolved Chromium executable is missing or not executable"),
             ("warm-chromium-fails", {"SHX_CHROMIUM": str(missing_chrome)}, "[ci-linux] ERROR: warm-chromium.sh failed"),
         ):
-            for target_mode, pool_val, wf_val in (("helper-3/3", "3/3", ""), ("helper-unsharded", "", ""), ("direct-3/3", "3/3", "")):
+            for target_mode, pool_val, wf_val in (("helper-3/11", "3/11", ""), ("helper-unsharded", "", ""), ("direct-3/11", "3/11", "")):
                 with self.subTest(case=label, target=target_mode):
                     env = {
                         "PATH": str(bindir),
@@ -1887,8 +1298,8 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
                     if target_mode.startswith("helper-"):
                         r = self._run_header_sh(
                             "ci_linux_register_traps\n"
-                            f"ci_linux_start_leg3_tools {pool_val!r} {wf_val!r}\n"
-                            f"ci_linux_finish_leg3_tools {pool_val!r} {wf_val!r}\n",
+                            f"ci_linux_start_tools {pool_val!r} {wf_val!r}\n"
+                            f"ci_linux_finish_tools {pool_val!r} {wf_val!r}\n",
                             cwd=REPO,
                             env=env,
                         )

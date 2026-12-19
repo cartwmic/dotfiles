@@ -10,10 +10,8 @@ name: CI
 #
 # Pull requests and manual runs test the whole tree. On main, only a push with a successful
 # pull request run for the exact same tree may reuse the suite. Release pins run every time.
-# ci-ok checks the required results, including the 120 s workflow suite budget (ci-time-budget).
-# Pull requests also run fast, guard and fast-time-budget. Only fast feeds ci-ok.
-# Full CI wall time runs from created_at through the final job, including queues and reconciliation.
-# Manual runs skip fast, so only main can pass ci-ok by hand. Use gh workflow run ci.yml --ref main.
+# ci-ok requires both full matrices and release-pins. Only a PR also needs pr-checks.
+# Manual runs may pass only on main. Wall time includes runner queues and is advisory.
 on:
   workflow_dispatch:
   push:
@@ -33,23 +31,13 @@ concurrency:
 
 env:
   PYTHONDONTWRITEBYTECODE: "1"
-  # GitHub identifies a PR run's artifacts by head SHA. Use that same key for ci-par evidence
-  # and reconciliation. Checkout still tests the merge commit and records its tree for reuse.
-  CI_RUN_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
 jobs:
-  # The fast check every pull request gets. It runs the cheap unit and contract suites by file, so a red names the file; the full Linux suite is `tests` below.
-  # Each command is one file run directly (no `unittest discover`, no pool), the same files scripts/ci-linux.sh and the macOS job also run in the full suite.
-  fast:
+  pr-checks:
     if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    outputs:
-      elapsed_s: ${{ steps.fast_timer_end.outputs.elapsed_s }}
     steps:
-      - name: Start build-and-test timer
-        id: fast_timer_start
-        run: echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
@@ -68,23 +56,6 @@ jobs:
             checker="$RUNNER_TEMP/tier0-preflight.py"
           fi
           python3 -IB "$checker" --base "$BASE_SHA"
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "24" # the T3 workflow tests run the TypeScript workflows (node 22.6+ strips the types)
-      - name: Install chezmoi (the profile tests render with it)
-        run: |
-          set -euo pipefail
-          scripts/ci-install-tool.sh chezmoi
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/chezmoi" --version
-      # As in `tests` (scripts/ci-linux.sh): chezmoi refuses every connection, so a test that renders the real source tree never waits on GitHub (dotfiles#827).
-      - name: Make chezmoi refuse every connection
-        run: |
-          set -euo pipefail
-          echo "CI_OFFLINE_REAL_CHEZMOI=$(command -v chezmoi)" >> "$GITHUB_ENV"
-          echo "$PWD/scripts/ci-offline" >> "$GITHUB_PATH"
-      - name: apt packages for the profile tests (zsh)
-        run: sudo apt-get install -y -qq zsh >/dev/null
       - name: "Test edits: fail when a commit removes text from an existing test and says nothing (scripts/check-test-edits.py)"
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -105,6 +76,7 @@ jobs:
         with:
           name: rule-tiers-check-trailer-log
           path: ${{ runner.temp }}/state/agent-harness/rule-tiers.jsonl
+          overwrite: true
           if-no-files-found: warn
       # Two-Lane proof shape (design-principles.md §12): refuse lines a PR adds that import a mock library, hand-write a stand-in for an I/O port, write
       # another component's private store, or build with curl or gcc under tests/. PRs only; push to main is not judged. It diffs from the merge base, not
@@ -122,6 +94,7 @@ jobs:
         with:
           name: check-proof-shape-log
           path: ${{ runner.temp }}/state/agent-harness/check-proof-shape.jsonl
+          overwrite: true
           if-no-files-found: warn
       # The refusal baseline (scripts/refusal-log-baseline.txt) only shrinks: scripts/ci-linux.sh checks each command against it, and this step checks the baseline
       # against its copy at the merge base, so a change cannot add an exit and raise the count together. PRs only: it needs the PR's base, and main has none.
@@ -132,154 +105,6 @@ jobs:
         run: python3 scripts/check-refusal-log.py --base "$BASE_SHA"
       - name: "CI coverage: fail on a test file that neither CI runs nor scripts/ci-not-run.txt names (scripts/check-ci-coverage.py)"
         run: python3 scripts/check-ci-coverage.py
-      # The one 35 s watchdog test (FAST_LANE_SKIP_WATCHDOG) is skipped here: the full lane runs it as before, and the next step runs it on a PR that changes the watchdog's files. Way back: delete the env line and that step.
-      # Each file also prints its ten slowest tests (unittest --durations 10), so the step's 99-109 s can be split into per-test numbers (dotfiles#1941). Way back: delete the flag.
-      # Every command runs even if an earlier one fails, and the step fails at the end naming each failed file, so one red does not hide another.
-      # The files below are listed heaviest first, by the seconds each printed in the fast job's log (the "Ran N tests in Xs" line in each file's group; run 49781906537), because FAST_JOBS files start in list order and a long file started late sets the job's wall time (dotfiles#1941). To refresh, sort the list by those lines in the latest fast job log. Way back: put the old list back.
-      # FAST_JOBS files run at a time; each file's output prints as one group when it finishes. FAST_JOBS: "1" is the way back to one at a time.
-      - name: "Fast suites: agent-check, T3 workflows, vouch, seat rules, profile coverage, PR-check shim and Plane gate, Plane item, Bash rules"
-        env:
-          FAST_JOBS: "4"
-          FAST_LANE_SKIP_WATCHDOG: "1" # the 35 s watchdog scenario runs in the full lane and, below, on a PR that changes the watchdog's files (dotfiles#1941)
-        run: |
-          out=$(mktemp -d)
-          run_one() {
-            log="$out/$(echo "$1" | tr / _).log"
-            { echo "::group::$1"; python3 -u "$1" --durations 10 2>&1 || echo "$1" >> "$out/failed"; echo "::endgroup::"; } > "$log"
-            flock "$out/lock" cat "$log"
-          }
-          for t in \
-            tests/t3-workflows/test_t3_workflows.py \
-            tests/t3-workflows/test_vouch_workflow.py \
-            tests/agent-check/test_agent_check.py \
-            tests/t3-workflows/test_open_items.py \
-            tests/pr-body-check/test_plane_gate.py \
-            tests/agent-kill-guard/test_bash_rules.py \
-            tests/t3-workflows/test_t3_workflows_gate_and_watchdog.py \
-            tests/t3-workflows/test_ask_owner.py \
-            tests/profiles/test_gate_coverage.py \
-            tests/comment-sync/test_watch.py \
-            tests/comment-sync/test_hooks.py \
-            tests/t3-workflows/test_t3_workflows_stewards.py \
-            tests/comment-sync/test_adapter.py \
-            tests/vouch/test_seat_rules.py \
-            tests/antigravity/test_parity.py \
-            tests/shartifact-vouch/test_shartifact_vouch.py \
-            tests/t3-workflows/test_bars.py \
-            tests/comment-sync/test_settings.py \
-            tests/plane-page/test_work_isolation.py \
-            tests/plane-page/test_plane_item.py \
-            tests/agent-check/test_quiet_bench.py \
-            tests/agent-check/test_quiet.py \
-            tests/profiles/test_coverage.py \
-            tests/pr-body-check/test_pr_body_check.py; do
-            while [ "$(jobs -rp | wc -l)" -ge "$FAST_JOBS" ]; do wait -n; done
-            run_one "$t" &
-          done
-          wait
-          if [ -s "$out/failed" ]; then echo "FAILED: $(sort "$out/failed" | tr '\n' ' ')" >&2; exit 1; fi
-      - name: Record build-and-test elapsed seconds
-        id: fast_timer_end
-        if: ${{ !cancelled() }}
-        env:
-          STARTED: ${{ steps.fast_timer_start.outputs.started }}
-        run: |
-          set -euo pipefail
-          if [ -n "${STARTED:-}" ]; then
-            now=$(date +%s)
-            elapsed=$((now - STARTED))
-            echo "elapsed_s=$elapsed" >> "$GITHUB_OUTPUT"
-            echo "fast build-and-test elapsed: ${elapsed}s"
-            echo "fast build-and-test elapsed: ${elapsed} s (budget 120 s)" >> "$GITHUB_STEP_SUMMARY"
-          fi
-      # The watchdog scenario is skipped in the fast suites above. On a PR that changes a file the watchdog is built from (the files listed in scripts/watchdog-files.txt: the workflow files, the clients and data
-      # the scenario loads, and its own harness and test file), run it here, after the timer, so those PRs keep their cover and the budget measures the usual fast job. The full lane runs it on every push to main either way.
-      - name: "Watchdog scenario: run the crash-aware watchdog test when the PR changes a file it is built from"
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          MERGE_BASE=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
-          if git diff --name-only --no-renames "$MERGE_BASE" "$HEAD_SHA" | grep -Ef <(grep -vE '^(#|$)' scripts/watchdog-files.txt); then
-            echo "watchdog: the PR changes a file the watchdog scenario reads; running it"
-            python3 -u tests/t3-workflows/test_t3_workflows_gate_and_watchdog.py T3WorkflowsTests.test_watchdog_is_crash_aware_logs_every_scan_first_and_triages_only_on_candidates
-          else
-            echo "watchdog: no changed file it is built from; it runs in the full suite"
-          fi
-
-  # This advisory PR timer measures fast alone. The required suite-time-budget measures the workflow shards.
-  ci-time-budget:
-    name: fast-time-budget
-    if: ${{ github.event_name == 'pull_request' }}
-    needs: fast
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: "fast-time-budget: advisory fast timer, fails when fast build-and-test exceeds 120s"
-        env:
-          ELAPSED_S: ${{ needs.fast.outputs.elapsed_s }}
-          BUDGET_S: "120"
-        run: |
-          set -euo pipefail
-          case "$ELAPSED_S" in
-            ""|*[!0-9]*)
-              echo "fast-time-budget: ERROR — invalid elapsed_s='$ELAPSED_S'" >&2
-              exit 1
-              ;;
-          esac
-          if [ "$ELAPSED_S" -gt "$BUDGET_S" ]; then
-            over=$((ELAPSED_S - BUDGET_S))
-            msg="fast-time-budget: FAIL — fast build-and-test took ${ELAPSED_S}s (budget ${BUDGET_S}s, over by ${over}s)"
-            echo "$msg" >&2
-            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-          headroom=$((BUDGET_S - ELAPSED_S))
-          msg="fast-time-budget: OK — fast build-and-test took ${ELAPSED_S}s (budget ${BUDGET_S}s, ${headroom}s headroom)"
-          echo "$msg"
-          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
-
-  # The browse-only guard is the check that keeps agents on Browse, and it is wired into five harnesses through the T3 hook and profile templates, so a pull request runs its own suites
-  # in full, beside `fast` (about eight minutes, mostly the replay of ~950 real shell commands in tests/browse-only). A change to the hook templates once broke five tests in
-  # tests/t3-hook that no pull request job ran. Each suite runs even if an earlier one fails, and the step names every failed one.
-  guard:
-    if: ${{ github.event_name == 'pull_request' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.14"
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "24" # tests/t3-hook runs the T3 hook TypeScript (node 22.6+ strips the types)
-      - name: Install chezmoi (the adapter and profile tests render the templates with it)
-        run: |
-          set -euo pipefail
-          scripts/ci-install-tool.sh chezmoi
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/chezmoi" --version
-      - name: Make chezmoi refuse every connection
-        run: |
-          set -euo pipefail
-          echo "CI_OFFLINE_REAL_CHEZMOI=$(command -v chezmoi)" >> "$GITHUB_ENV"
-          echo "$PWD/scripts/ci-offline" >> "$GITHUB_PATH"
-      - name: "apt packages for the shell replay and the profile tests (zsh)"
-        run: sudo apt-get install -y -qq zsh >/dev/null
-      - name: "Guard suites: tests/browse-only, tests/profiles, tests/t3-hook"
-        run: |
-          failed=""
-          for d in tests/browse-only tests/profiles tests/t3-hook; do
-            echo "::group::$d"
-            python3 -u -m unittest discover -s "$d" || failed="$failed $d"
-            echo "::endgroup::"
-          done
-          if [ -n "$failed" ]; then echo "FAILED:$failed" >&2; exit 1; fi
 
   # Is this exact tree already tested in full by a pull_request run? Only a push to main asks; the answer is the id of that run, or empty.
   # permissions: actions read for the artifact and run lookups; the checkout is only for the tree hash.
@@ -290,7 +115,7 @@ jobs:
       contents: read
       actions: read
     outputs:
-      run: ${{ steps.reuse.outputs.run }}
+      run: ${{ steps.reuse.outcome == 'success' && steps.reuse.outputs.run || '' }}
     steps:
       - uses: actions/checkout@v6
         if: ${{ github.event_name == 'push' }}
@@ -311,32 +136,24 @@ jobs:
         with:
           name: ci-reuse-log
           path: ${{ runner.temp }}/state/ci-reuse/log.jsonl
+          overwrite: true
           if-no-files-found: warn
 
-  # New Linux suites go in scripts/ci-linux.sh (the ci-par.py list, or its timing-bound tail), not as new steps
-  # here. Main's old inline steps are gone; the list in scripts/ci-linux.sh is the one source.
-  # AGENT-323: tests/t3-workflows runs in two shards, one per standard Linux runner (matrix shard 1 and 2), and then both legs alternate the
-  # ordinary Linux pool specs from scripts/ci-linux.sh. Leg 1 keeps the name `tests` and its runner-1-only timer (not full CI) plus the 10 special
-  # parts, Pi SDK cache, Node/Bun, held tests and one-off checks; leg 2 is `tests-workflows-shard-2`. Both use the same Python, Node, chezmoi and
-  # apt package setup. Job `suite-time-budget` (`ci-time-budget`) reconciles both workflow shards and all three pool legs fail-closed.
-  # Exception to "within existing resources" (AGENT-323, #6109): one extra standard GitHub-hosted Linux runner, full runs only (this job).
+  # One canonical suite list. Each runner checks its own results against its assignment.
   tests:
-    name: ${{ matrix.shard == 2 && 'tests-workflows-shard-2' || 'tests' }}
+    name: linux-${{ matrix.shard }}
     runs-on: ubuntu-latest
     needs: plan
     if: ${{ !cancelled() && (needs.plan.result == 'success' || needs.plan.result == 'skipped') && needs.plan.outputs.run == '' }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     steps:
-      # The first step of both legs, so its time marks the start of the leg's setup (the monotonic clock of this runner; scripts/ci-par.py reads it).
-      - name: Record the leg start (monotonic seconds)
-        run: python3 -c 'import time; print(repr(time.monotonic()))' > "$RUNNER_TEMP/leg-start-mono"
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          fetch-depth: 0 # test edits and Tier 0 need the PR base
+          fetch-depth: 0 # the policy checks need origin/main
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
@@ -364,90 +181,16 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/chezmoi" --version
       - name: apt packages for the Linux suites (zsh, lsof, rsync, openssh-server, bubblewrap)
+        # The browser runners need none of these packages.
+        if: ${{ matrix.shard != 3 && matrix.shard != 8 }}
         run: sudo apt-get install -y -qq zsh lsof rsync openssh-server bubblewrap >/dev/null
-      # A commit that cuts text from an existing test needs a `Test-edit:` line in its message (dotfiles#629 commit 236a1ce). Its own unit
-      # suite is tests/test-edit-check, in scripts/ci-linux.sh. PRs only: it needs the PR's base, and main has none.
-      - name: "Test edits: fail when a commit removes text from an existing test and says nothing (scripts/check-test-edits.py)"
-        if: ${{ matrix.shard == 1 && github.event_name == 'pull_request' }}
+      - name: Linux checks
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: python3 scripts/check-test-edits.py "$BASE_SHA" "$HEAD_SHA"
-      # AGENT-323, the artifact clock: both legs. The marker is one tiny artifact, uploaded just before this leg's shard and bracketed by two monotonic readings of
-      # this runner. The budget (job `suite-time-budget`) reads the artifact's created_at as the common reference (scripts/ci-par.py, _marker_clock). No `if:`
-      # here: a setup failure skips these steps as it skips the other setup steps, and a failed marker step skips the steps after it.
-      - name: "Marker: monotonic before upload"
-        run: |
-          mkdir -p "$RUNNER_TEMP/marker"
-          echo "run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT sha $CI_RUN_SHA checkout $GITHUB_SHA leg ${{ matrix.shard }}" > "$RUNNER_TEMP/marker/marker.txt"
-          python3 -c 'import time; print(repr(time.monotonic()))' > "$RUNNER_TEMP/marker-before-mono"
-      - name: "Marker upload (artifact workflow-shard-<shard>-marker-attempt-<attempt>)"
-        id: marker
-        uses: actions/upload-artifact@v7
-        with:
-          name: workflow-shard-${{ matrix.shard }}-marker-attempt-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/marker/marker.txt
-          if-no-files-found: error
-          retention-days: 1
-      - name: "Marker: monotonic after upload (writes marker.json for the shard)"
-        env:
-          ARTIFACT_ID: ${{ steps.marker.outputs.artifact-id }}
-          MARKER_NAME: workflow-shard-${{ matrix.shard }}-marker-attempt-${{ github.run_attempt }}
-        run: |
-          python3 -I - <<'PY'
-          import time
-          after = time.monotonic()   # the first action: the reading after the upload
-          import json, math, os
-          temp = os.environ["RUNNER_TEMP"]
-          def reading(name):   # a missing or unreadable reading is null, never a made-up value
-              try:
-                  with open(os.path.join(temp, name), encoding="utf-8") as fh:
-                      value = float(fh.read().strip())
-              except (OSError, ValueError):
-                  return None
-              return value if math.isfinite(value) else None
-          artifact = os.environ.get("ARTIFACT_ID", "")
-          marker = {"name": os.environ["MARKER_NAME"], "artifact_id": int(artifact) if artifact.isdigit() else None,
-                    "before_mono": reading("marker-before-mono"), "after_mono": after}
-          with open(os.path.join(temp, "marker.json"), "w", encoding="utf-8") as fh:
-              json.dump(marker, fh)
-          PY
-      # Wall time of scripts/ci-linux.sh on runner 1 only: this step, the "Linux checks" step and the stop step below. It measures leg 1 alone (not
-      # leg 2, queues, or reconciliation) and cannot declare full-suite success or full-CI duration. Full-CI wall time is measured from the completed
-      # Actions run's created_at through its last check completion.
-      - name: Start the runner-1 timer
-        id: runner1_start
-        if: ${{ matrix.shard == 1 }}
-        run: echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
-      - name: "Linux checks: scripts/ci-linux.sh (the node tests, then every Linux Python suite via scripts/ci-par.py)"
-        # TMPDIR in RAM, as kgate-ci.toml's scratch_tmpfs does in kgate: a full run peaks at about 1.7 GiB of temp files, and on disk
-        # their many creates and deletes cost CPU. Off switch: use plain `scripts/ci-linux.sh` here (and drop scratch_tmpfs there).
-        # The shard names reach only the two ci-par calls in scripts/ci-linux.sh (never another process it starts). Each leg has its own evidence files.
-        env:
-          TIER0_PUSH_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          CI_WORKFLOW_SHARD: ${{ matrix.shard }}/2
-          CI_WORKFLOW_SHARD_FILE: ${{ runner.temp }}/workflow-shard-${{ matrix.shard }}.json
-          CI_POOL_SHARD: ${{ matrix.shard }}/3
-          CI_POOL_EVIDENCE_FILE: ${{ runner.temp }}/pool-shard-${{ matrix.shard }}.json
-          CI_LEG_START_FILE: ${{ runner.temp }}/leg-start-mono
-          CI_MARKER_FILE: ${{ runner.temp }}/marker.json
-        run: mkdir -p /dev/shm/ci-tmp && GITHUB_SHA="$CI_RUN_SHA" TMPDIR=/dev/shm/ci-tmp scripts/ci-linux.sh
-      # Only "Linux checks" runs between the two runner-1 timers, so job.status here is runner 1's result only (never full CI). A missing or non-numeric start writes no `seconds` and the step still exits 0.
-      - name: Stop the runner-1 timer
-        id: runner1_stop
-        if: ${{ !cancelled() && matrix.shard == 1 && steps.runner1_start.outcome == 'success' }}
-        env:
-          STARTED: ${{ steps.runner1_start.outputs.started }}
-          JOB_STATUS: ${{ job.status }}
-        run: |
-          case "${STARTED:-}" in
-            ""|*[!0-9]*) ;;
-            *) echo "seconds=$(( $(date +%s) - STARTED ))" >> "$GITHUB_OUTPUT" ;;
-          esac
-          if [ "${JOB_STATUS:-}" = failure ]; then echo "failed=true" >> "$GITHUB_OUTPUT"; fi
-      # The record that lets the push to main skip a second run of this tree (job `plan`, scripts/ci-reuse.py): an artifact whose name is the tree this run tested.
-      # It comes last and only after every step passed, on a pull request, so a failed or partial run leaves none. `mise-tests` is checked by `plan` itself.
-      - name: "Record the tree this run passed in full"
+          TIER0_PUSH_BASE: ${{ github.event.before }}
+          CI_POOL_SHARD: ${{ matrix.shard }}/11
+        run: mkdir -p /dev/shm/ci-tmp && TMPDIR=/dev/shm/ci-tmp scripts/ci-linux.sh
+      # The marker identifies the merge tree. Reuse also verifies every job on this run.
+      - name: "Record the checked-out tree"
         id: tested_tree
         if: ${{ success() && matrix.shard == 1 && github.event_name == 'pull_request' }}
         run: |
@@ -460,135 +203,8 @@ jobs:
         with:
           name: tested-tree-${{ steps.tested_tree.outputs.tree }}
           path: ${{ runner.temp }}/tested-tree
+          overwrite: true
           retention-days: 30
-      # Runner-1-only wall time: never represents full CI or leg 2.
-      - name: Log the runner-1 wall time
-        if: ${{ !cancelled() && matrix.shard == 1 && steps.runner1_stop.outcome == 'success' }}
-        env:
-          SECONDS_TAKEN: ${{ steps.runner1_stop.outputs.seconds }}
-          FAILED: ${{ steps.runner1_stop.outputs.failed }}
-        run: |
-          case "${SECONDS_TAKEN:-}" in
-            ""|*[!0-9]*) line="runner-1 scripts/ci-linux.sh wall time: not measured (runner 1 only; not full CI)" ;;
-            *)
-              if [ "${FAILED:-}" = true ]; then
-                line="runner-1 scripts/ci-linux.sh wall time: ${SECONDS_TAKEN} s (runner 1 failed; not full CI)"
-              else
-                line="runner-1 scripts/ci-linux.sh wall time: ${SECONDS_TAKEN} s (runner 1 only; not full CI)"
-              fi
-              ;;
-          esac
-          echo "$line"
-          echo "$line" >> "$GITHUB_STEP_SUMMARY"
-      # Both legs: the shard's evidence (JSON: the tests it ran, outcomes, its monotonic times and the marker record). Job `suite-time-budget` reads
-      # it by the name below, which is unique per shard and per run attempt. A missing file fails the upload, and the budget then fails closed.
-      - name: "Keep the shard evidence (artifact workflow-shard-<shard>-attempt-<attempt>)"
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: workflow-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/workflow-shard-${{ matrix.shard }}.json
-          if-no-files-found: error
-      # Both legs: the pool's evidence (JSON: manifest, assignments, ordinary/special outcomes, setup/wait/pool/leg times). Reconciled fail-closed by `suite-time-budget`.
-      - name: "Keep the pool evidence (artifact pool-shard-<shard>-attempt-<attempt>)"
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: pool-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/pool-shard-${{ matrix.shard }}.json
-          if-no-files-found: error
-
-  # Third standard Ubuntu runner (full runs only): runs pool leg 3 of 3 beside `tests` after `plan`, with equivalent prerequisites and isolation.
-  tests-pool-3:
-    name: tests-pool-3
-    runs-on: ubuntu-latest
-    needs: plan
-    if: ${{ !cancelled() && (needs.plan.result == 'success' || needs.plan.result == 'skipped') && needs.plan.outputs.run == '' }}
-    steps:
-      - name: Record the leg start (monotonic seconds)
-        run: python3 -c 'import time; print(repr(time.monotonic()))' > "$RUNNER_TEMP/leg-start-mono"
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.14"
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "24"
-      - name: Install chezmoi (render test uses it)
-        run: |
-          set -euo pipefail
-          scripts/ci-install-tool.sh chezmoi
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/chezmoi" --version
-      - name: apt packages for the Linux suites (zsh, lsof, rsync, openssh-server, bubblewrap)
-        run: sudo apt-get install -y -qq zsh lsof rsync openssh-server bubblewrap >/dev/null
-      - name: "Linux checks: scripts/ci-linux.sh (pool leg 3 of 3 via scripts/ci-par.py)"
-        env:
-          CI_POOL_SHARD: 3/3
-          CI_POOL_EVIDENCE_FILE: ${{ runner.temp }}/pool-shard-3.json
-          CI_LEG_START_FILE: ${{ runner.temp }}/leg-start-mono
-        run: mkdir -p /dev/shm/ci-tmp && GITHUB_SHA="$CI_RUN_SHA" TMPDIR=/dev/shm/ci-tmp scripts/ci-linux.sh
-      - name: "Keep the pool evidence (artifact pool-shard-3-attempt-<attempt>)"
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: pool-shard-3-attempt-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/pool-shard-3.json
-          if-no-files-found: error
-
-  # Reconcile all three pool legs and require both workflow shards to cover the suite
-  # exactly once in under 120 s. Run on Linux failures too so the report identifies missing evidence.
-  suite-time-budget:
-    name: ci-time-budget
-    runs-on: ubuntu-latest
-    needs: [tests, tests-pool-3]
-    if: ${{ !cancelled() && (needs.tests.result == 'success' || needs.tests.result == 'failure' || needs.tests-pool-3.result == 'success' || needs.tests-pool-3.result == 'failure') }}
-    timeout-minutes: 5
-    permissions:
-      actions: read # to download the shards' evidence artifacts and run jobs/artifacts metadata
-      contents: read
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-          sparse-checkout: scripts
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.14"
-      - name: "Download the shards' evidence and this run's artifact and job listings (this run and attempt; a missing file fails the budget)"
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/ev/1" "$RUNNER_TEMP/ev/2" "$RUNNER_TEMP/ev/3"
-          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "workflow-shard-1-attempt-$GITHUB_RUN_ATTEMPT" -D "$RUNNER_TEMP/ev/1" || true
-          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "workflow-shard-2-attempt-$GITHUB_RUN_ATTEMPT" -D "$RUNNER_TEMP/ev/2" || true
-          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "pool-shard-1-attempt-$GITHUB_RUN_ATTEMPT" -D "$RUNNER_TEMP/ev/1" || true
-          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "pool-shard-2-attempt-$GITHUB_RUN_ATTEMPT" -D "$RUNNER_TEMP/ev/2" || true
-          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "pool-shard-3-attempt-$GITHUB_RUN_ATTEMPT" -D "$RUNNER_TEMP/ev/3" || true
-          # The listing gives each marker artifact's id, expiry, created_at and run: one JSON object a line. It moves into place only when every page was read,
-          # so a failed or partial listing leaves no file, and the budget fails closed. `|| true` keeps this step going so the budget can say why.
-          rm -f "$RUNNER_TEMP/ev/artifacts.jsonl" "$RUNNER_TEMP/ev/artifacts.jsonl.tmp"
-          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[] | tojson' > "$RUNNER_TEMP/ev/artifacts.jsonl.tmp" \
-            && mv "$RUNNER_TEMP/ev/artifacts.jsonl.tmp" "$RUNNER_TEMP/ev/artifacts.jsonl" || true
-          rm -f "$RUNNER_TEMP/ev/jobs.jsonl" "$RUNNER_TEMP/ev/jobs.jsonl.tmp"
-          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '.jobs[] | tojson' > "$RUNNER_TEMP/ev/jobs.jsonl.tmp" \
-            && mv "$RUNNER_TEMP/ev/jobs.jsonl.tmp" "$RUNNER_TEMP/ev/jobs.jsonl" || true
-      - name: "ci-time-budget: tests/t3-workflows under 120 s and all three pool legs reconciled (blocking on cartwmic/dotfiles)"
-        env:
-          CI_RECONCILE_SHARDS: "1"
-          TESTS_RESULT: ${{ needs.tests.result }}
-          TESTS_POOL_3_RESULT: ${{ needs.tests-pool-3.result }}
-          CI_SHARD_EVIDENCE_1: ${{ runner.temp }}/ev/1/workflow-shard-1.json
-          CI_SHARD_EVIDENCE_2: ${{ runner.temp }}/ev/2/workflow-shard-2.json
-          CI_POOL_EVIDENCE_1: ${{ runner.temp }}/ev/1/pool-shard-1.json
-          CI_POOL_EVIDENCE_2: ${{ runner.temp }}/ev/2/pool-shard-2.json
-          CI_POOL_EVIDENCE_3: ${{ runner.temp }}/ev/3/pool-shard-3.json
-          CI_ARTIFACTS_FILE: ${{ runner.temp }}/ev/artifacts.jsonl
-          CI_JOBS_FILE: ${{ runner.temp }}/ev/jobs.jsonl
-        run: GITHUB_SHA="$CI_RUN_SHA" python3 scripts/ci-par.py
 
   # Its own job, so a pin problem never stops `tests` from running and reporting on its own merits.
   # Not in scripts/ci-linux.sh: it reads GitHub through gh, and kgate pods run ci-linux.sh with no gh login.
@@ -632,11 +248,17 @@ jobs:
         with:
           name: check-release-pins-log
           path: ${{ runner.temp }}/state/check-release-pins/log.jsonl
+          overwrite: true
           if-no-files-found: warn
 
   # macOS: the kubectl task test puts /usr/bin first on PATH, and the ubuntu runner image
   # ships /usr/bin/kubectl, which makes the task skip itself.
   mise-tests:
+    name: mise-tests-${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     # Temporary during the hosted macOS arm64 capacity outage: Intel runners start while arm64 ones wait.
     # Revert to macos-latest when its arm64 capacity recovers (revert this squash commit).
     runs-on: macos-15-intel
@@ -670,11 +292,12 @@ jobs:
       # of the pooled suites (runs none) and fails on one that no command selects, or that two do.
       - name: Every test of the pooled suites is in the pool once
         run: python3 scripts/mise-tests-cover.py
-      # One step, not thirteen: the suites keep their state in scratch dirs, so they run at once, slowest first (scripts/mise-tests-par.py).
+      # Keep each golden family on one runner so the comparison is complete even on a failed-only rerun.
       # tests/mise includes one expectedFailure (termux palette extra-keys label).
       - name: macOS suites at once (mise, instances, work-mac-instances, launchd-reload, spotlight-workshop, agent-scratch, agent-events, profiles, t3-hub, hub, pnpm-store, agent-browser, agent-docker)
         env:
-          MISE_TESTS_JOBS: 10
+          MISE_TESTS_SHARD: ${{ matrix.shard }}
+          MISE_TESTS_JOBS: 5
           # chezmoi (Go) is started a few thousand times here. One Go thread and a lazier GC halve its CPU per start (205 -> 90 ms with the
           # repo as source, same peak memory) on a pool that is CPU-bound; the tests and what they check are unchanged.
           GOMAXPROCS: 1
@@ -685,23 +308,23 @@ jobs:
         run: |
           scripts/mise-tests-par.py <<'EOF'
           python3 -m unittest discover -s tests/work-mac-instances -k SafetyTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k DerivedFromTheLiveUnitTests -v
           python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k FizzyGroveTest -k CodexBlockTest -k ApplyPathTest -k SeatFilesRefreshTest -k SkillRequiresTest -k ProfileGateTest -k SeatFilesFirstApplyTest -k HindsightSkillLinkTest -v
-          python3 -m unittest discover -s tests/work-mac-instances -k DataTests -v
+          python3 -m unittest discover -s tests/profiles -v
+          python3 -m unittest discover -s tests/work-mac-instances -k DerivedFromTheLiveUnitTests -v
+          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k PickerHidingTest -k SeatInstanceFlagTest -v
+          python3 -m unittest discover -s tests/work-mac-instances -k ApplyAndCompareTests -v
+          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k WorkModeTest -v
           python3 -m unittest discover -s tests/work-mac-instances -k EnableTests -v
+          python3 -m unittest discover -s tests/hub -v
           python3 -m unittest discover -s tests/instances -v
           python3 -m unittest discover -s tests/agent-events -v
           python3 -m unittest discover -s tests/work-mac-instances -k PreflightTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k DryRunTests -k UsageTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k ApplyAndCompareTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k SeedTests -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k WorkModeTest -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k FleetFilesTest -k WorkerInstructionsTest -k SeatInstanceTest -k HomelabChatSeatTest -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k PickerHidingTest -k SeatInstanceFlagTest -v
-          python3 -m unittest discover -s tests/hub -v
-          python3 -m unittest discover -s tests/profiles -v
-          python3 -m unittest discover -s tests/agent-scratch -v
           python3 -m unittest discover -s tests/mise -v
+          python3 -m unittest discover -s tests/work-mac-instances -k DryRunTests -k UsageTests -v
+          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k FleetFilesTest -k WorkerInstructionsTest -k SeatInstanceTest -k HomelabChatSeatTest -v
+          python3 -m unittest discover -s tests/work-mac-instances -k DataTests -v
+          python3 -m unittest discover -s tests/work-mac-instances -k SeedTests -v
+          python3 -m unittest discover -s tests/agent-scratch -v
           python3 -m unittest discover -s tests/agent-browser -p test_download.py -v
           python3 -m unittest discover -s tests/t3-hub -p test_homelab_chat_standing.py -v
           python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k SettingsScriptTest -k LinuxSettingsTest -v
@@ -724,25 +347,41 @@ jobs:
           python3 -m unittest discover -s tests/t3-hub -p test_codex_seat_instances.py -v
           EOF
       # A change meant to alter either script's output, or a new test in its two test modules, changes the golden on purpose. To regenerate it:
-      # download the golden-effects-capture artifact of the failed run and run `python3 scripts/golden-effects.py merge <its folder> tests/golden-effects`,
+      # download that shard’s golden-effects-capture artifact of the failed run and run `python3 scripts/golden-effects.py merge <its folder> tests/golden-effects`,
       # then read the diff of tests/golden-effects before committing it: every changed record is a changed effect.
       - name: work-profile scripts, golden effects (outputs, commands and files of every run equal tests/golden-effects)
         if: ${{ !cancelled() }}
-        run: python3 scripts/golden-effects.py check "$RUNNER_TEMP/golden-effects" tests/golden-effects
+        env:
+          FAMILY: ${{ matrix.shard == 1 && 'work-mac' || 'work-mode' }}
+        run: |
+          mkdir "$RUNNER_TEMP/expected"
+          cp "tests/golden-effects/$FAMILY.jsonl" "$RUNNER_TEMP/expected/"
+          python3 scripts/golden-effects.py check "$RUNNER_TEMP/golden-effects" "$RUNNER_TEMP/expected"
       - name: Keep the golden-effects capture when the check fails
         if: ${{ failure() }}
         uses: actions/upload-artifact@v7
         with:
-          name: golden-effects-capture
+          name: golden-effects-capture-${{ matrix.shard }}
           path: ${{ runner.temp }}/golden-effects
+          overwrite: true
 
   ci-ok:
     name: ci-ok
     runs-on: ubuntu-latest
     timeout-minutes: 5
     if: ${{ always() }}
-    needs: [plan, fast, tests, tests-pool-3, suite-time-budget, release-pins, mise-tests]
+    permissions:
+      actions: read
+    needs: [plan, pr-checks, tests, release-pins, mise-tests]
     steps:
+      - name: Report elapsed time including runner queues
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          created=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+          elapsed=$(( $(date +%s) - $(date -d "$created" +%s) ))
+          echo "CI reached ci-ok in ${elapsed}s from run creation (attempt $GITHUB_RUN_ATTEMPT, advisory target <120s)." | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Check required results
         shell: python
         env:
@@ -760,21 +399,21 @@ jobs:
 
           plan = results["plan"]
           if event == "pull_request":
-              if plan != "skipped" or run or results["fast"] != "success":
-                  raise SystemExit("Pull requests must skip plan and pass fast")
+              if plan != "skipped" or run or results["pr-checks"] != "success":
+                  raise SystemExit("Pull requests must skip plan and pass pr-checks")
           elif event in ("push", "workflow_dispatch"):
-              if event == "workflow_dispatch" and ref != "refs/heads/main":
-                  raise SystemExit("Manual runs can pass ci-ok only on main. Use the pull request run for branch checks.")
-              if plan not in ("success", "skipped") or results["fast"] != "skipped":
-                  raise SystemExit("Expected a successful or skipped plan and skipped fast")
+              if ref != "refs/heads/main":
+                  raise SystemExit("Only main can pass without pull request checks")
+              if plan != "success" or results["pr-checks"] != "skipped":
+                  raise SystemExit("Expected a successful plan and skipped pr-checks")
           else:
               raise SystemExit(f"Unexpected event: {event}")
 
-          reuse = event == "push" and plan == "success" and bool(run)
+          reuse = event == "push" and plan == "success" and run.isascii() and run.isdigit() and int(run) > 0
           if run and not reuse:
-              raise SystemExit("Only a successful push plan can reuse a run")
+              raise SystemExit("Only a successful push plan can reuse a verified run ID")
           if results["release-pins"] != "success":
               raise SystemExit("release-pins must pass")
-          for job in ("tests", "tests-pool-3", "suite-time-budget", "mise-tests"):
-              if results[job] != "success" and not (reuse and results[job] == "skipped"):
-                  raise SystemExit(f"{job} did not pass")
+          for job in ("tests", "mise-tests"):
+              if results[job] != ("skipped" if reuse else "success"):
+                  raise SystemExit(f"{job} has the wrong result")
