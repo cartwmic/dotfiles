@@ -893,7 +893,7 @@ function testHostedCiAndYaml(): void {
   const parsed = expectedFullJobsFromWorkflowYaml(realYaml);
   assert.equal(parsed.ok, true);
   if (!parsed.ok) return;
-  for (const j of ["plan", "tests", "tests-workflows-shard-2", "tests-pool-3", "ci-time-budget", "release-pins", "mise-tests"]) {
+  for (const j of ["plan", "tests", "tests-workflows-shard-2", "tests-pool-3", "ci-time-budget", "release-pins", "mise-tests", "ci-ok"]) {
     assert.equal(parsed.fullJobs.includes(j), true, `missing expected job ${j}`);
   }
   assert.equal(parsed.prOnlyJobs.includes("fast"), true);
@@ -996,7 +996,7 @@ function testHostedCiAndYaml(): void {
   const prRunId = 50331668340;
   const dualPages = [
     {
-      total_count: 15,
+      total_count: parsed.fullJobs.length + parsed.prOnlyJobs.length + 4,
       check_runs: [
         ...parsed.fullJobs.map((name, idx) => ({
           id: 100 + idx,

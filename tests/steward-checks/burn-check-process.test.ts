@@ -15,6 +15,8 @@ const KEY = "HUB-KEY-VALUE";
 const REF = "op://some-vault/some-item/some-field";
 const SERVICE_TOKEN = "SERVICE-TOKEN-VALUE";
 const RESET = "2099-01-01T00:00:00.000Z";
+// Keep migrated readings inside the process's 14-day history window.
+const TWO_DAYS_AGO = new Date(Date.now() - 2 * 24 * 3_600_000).toISOString();
 const INPUT = JSON.stringify({ v: 1, lead: { id: 0, name: "steward-token-burn-rate", type: "steward" }, schedule: "burn-rate", run: { id: 1764950400000, occurrence: "2026-12-05T16:00:00.000Z", attempt: 1, reason: "scheduled" }, options: {}, earlier: [] });
 
 interface Done {
@@ -160,14 +162,14 @@ describe("burn-check.ts as a process", () => {
   it("copies the old burn history once, never over a file that is already there, and leaves the old files in place", async () => {
     writeHost(config());
     mkdirSync(join(legacyDir(), "burn-rate"), { recursive: true });
-    const oldHistory = `${JSON.stringify({ at: "2026-12-05T10:00:00.000Z", account: "c@example.test", usedPercent: 20, resetsAt: RESET })}\n`;
+    const oldHistory = `${JSON.stringify({ at: TWO_DAYS_AGO, account: "c@example.test", usedPercent: 20, resetsAt: RESET })}\n`;
     writeFileSync(join(legacyDir(), "burn-rate/history.jsonl"), oldHistory);
-    writeFileSync(join(legacyDir(), "burn-rate/woke.json"), JSON.stringify({ key: "burn-gap:old", at: "2026-12-05T10:00:00.000Z" }));
+    writeFileSync(join(legacyDir(), "burn-rate/woke.json"), JSON.stringify({ key: "burn-gap:old", at: TWO_DAYS_AGO }));
     const first = await run();
     assert.equal(first.code, 0, first.stderr);
     const burn = join(home, "state/steward-checks/burn-rate");
     assert.ok(readFileSync(join(burn, "history.jsonl"), "utf8").startsWith(oldHistory), "the old history is the start of the new one");
-    assert.deepEqual(JSON.parse(readFileSync(join(burn, "woke.json"), "utf8")), { key: "burn-gap:old", at: "2026-12-05T10:00:00.000Z" });
+    assert.deepEqual(JSON.parse(readFileSync(join(burn, "woke.json"), "utf8")), { key: "burn-gap:old", at: TWO_DAYS_AGO });
     assert.deepEqual(rows()[0]!.state_migrated, ["history.jsonl", "woke.json"]);
     assert.equal(readFileSync(join(legacyDir(), "burn-rate/history.jsonl"), "utf8"), oldHistory, "copy, not move");
     // A second call copies nothing, and a history that is already there is not replaced.
@@ -181,7 +183,7 @@ describe("burn-check.ts as a process", () => {
     writeHost(config());
     const other = join(home, "other-state");
     mkdirSync(join(other, "burn-rate"), { recursive: true });
-    writeFileSync(join(other, "burn-rate/woke.json"), JSON.stringify({ key: "burn-gap:other", at: "2026-12-05T10:00:00.000Z" }));
+    writeFileSync(join(other, "burn-rate/woke.json"), JSON.stringify({ key: "burn-gap:other", at: TWO_DAYS_AGO }));
     await run(["--always"], INPUT, { COORDINATOR_STATE_DIR: other });
     assert.deepEqual(rows()[0]!.state_migrated, ["woke.json"]);
   });
