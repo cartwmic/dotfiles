@@ -2596,6 +2596,7 @@ def shartifact_switch_rule(walk, ctx):
 # --- state-copy: personal only (begin) ---
 STATE_FILE = re.compile(r"(?:^file:|^|[/=<:])statev2\.sqlite(?:[?>*\[{]|$)")
 STATE_SQL_COPY = re.compile(r"(?:^|[;\n])\s*(?:\.(?:backup|save)\s+|vacuum\s+(?:\w+\s+)?into\b)", re.I)
+STATE_COMPRESSORS = {"gzip", "bzip2", "xz", "zstd"}
 STATE_COPY_REFUSED = (
     'Copying the 27 GB statev2.sqlite can fill the root filesystem. Query it in place with '
     '`sqlite3 "file:$HOME/.t3/userdata/statev2.sqlite?mode=ro" "SELECT 1"`.'
@@ -2610,15 +2611,16 @@ def _copy_pipe_target(commands, index):
     """Follow just this pipeline. Walk also emits each wrapper's inner command, sometimes with piped=False."""
     while index < len(commands) and commands[index].piped:
         cmd = commands[index]
-        if _copy_output(cmd):
-            return True
         argv = cmd.argv
         index += 1
         while argv and _base(argv[0]) in WRAPPERS:
             argv, _ = unwrap(_base(argv[0]), argv[1:])
             if index < len(commands) and commands[index].argv == tuple(argv):
                 index += 1
-        if argv and _base(argv[0]) in {"tee", "dd", "gzip", "bzip2", "xz", "zstd", "cpio"}:
+        name = _base(argv[0].partition(">")[0]) if argv else ""
+        if name in {"wc", "stat", "du", "sha256sum", "shasum", "cksum"}:
+            return False  # Only metadata reaches this redirect or the rest of the pipeline.
+        if _copy_output(cmd) or name in STATE_COMPRESSORS or name in {"tee", "dd", "cpio"}:
             return True
     return False
 
@@ -2629,14 +2631,21 @@ def state_copy_rule(walk, ctx):
         return None
     for index, cmd in enumerate(walk.cmds):
         name, args = _base(cmd.argv[0]), cmd.argv[1:]
-        if name not in {"cp", "rsync", "install", "dd", "cat", "tee", "tar", "sqlite3"}:
+        if name not in STATE_COMPRESSORS and name not in {"cp", "scp", "rsync", "install", "dd", "cat", "tee", "tar", "sqlite3"}:
             continue
+        options = args[:args.index("--")] if "--" in args else args
         if not any(STATE_FILE.search(word) for i, word in enumerate(cmd.words[1:], 1)
-                   if not word.startswith(("--exclude=", "--exclude-from="))
-                   and cmd.words[i - 1] not in {"--exclude", "--exclude-from"}):
+                   if i > len(options) or (not word.startswith(("--exclude=", "--exclude-from="))
+                                           and cmd.words[i - 1] not in {"--exclude", "--exclude-from"})):
             continue
-        if name == "rsync" and any(a == "--dry-run" or re.fullmatch(r"-[a-zA-Z]*n[a-zA-Z]*", a) for a in args):
+        if name == "rsync" and any(a == "--dry-run" or re.fullmatch(r"-[a-zA-Z]*n[a-zA-Z]*", a) for a in options):
             continue
+        if name in STATE_COMPRESSORS:
+            short = "".join(a[1:] for a in options if re.fullmatch(r"-[a-zA-Z0-9]+", a))
+            inspect = "l" in short or "t" in short or "--list" in options or "--test" in options
+            stdout = "c" in short or "--stdout" in options or "--to-stdout" in options
+            if inspect and not stdout and not _copy_output(cmd):
+                continue
         if name == "tar":
             # Traditional tar takes all flags first (fcz). With -cfPATH the rest of the word names the archive.
             traditional = args and args[0].isalpha() and "c" in args[0] and not set("xt").intersection(args[0])

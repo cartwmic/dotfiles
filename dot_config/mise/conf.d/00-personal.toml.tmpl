@@ -1,3 +1,5 @@
-{{- /* Work deploys config.toml verbatim. Omit just the provider PATH entry and its comment for personal zsh. */ -}}
+{{- /* Pin and bump scripts edit dot_config/mise/config.toml directly as literal TOML. Work deploys it verbatim. */ -}}
 {{- $config := include "dot_config/mise/config.toml" -}}
-{{- regexReplaceAll `(?m)^(#[^\n]*\n)*_\.path = \["[^"]*/\.local/share/agent-kit/bin"\]\n` $config "" -}}
+{{- $out := regexReplaceAll `(?m)^(#[^\n]*\n)*[ \t]*['"]?_['"]?\s*\.\s*['"]?path['"]?\s*=\s*\[\s*['"][^'"\n]*/\.local/share/agent-kit/bin['"]\s*,?\s*\][ \t]*(#[^\n]*)?(\n|$)` $config "" -}}
+{{- if contains "agent-kit/bin" $out }}{{ fail "agent-kit/bin stayed in 00-personal.toml" }}{{ end -}}
+{{- $out -}}
