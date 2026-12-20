@@ -24,6 +24,26 @@ _ADAPTER_CONTRACT_RAN = False
 
 
 class PayloadTest(unittest.TestCase):
+    def test_cursor_defaults_missing_or_null_arguments_only_for_unrelated_tools(self):
+        for fields in ({}, {"arguments": None}):
+            with self.subTest(fields=fields):
+                call = {"namespace": "hindsight", "toolName": "list_tags", **fields}
+                mapped = adapter.parse_payload("cursor", json.dumps({"tool_name": "CallDynamicTool", "tool_input": call}))
+                self.assertEqual(mapped["tool_input"], {})
+                for tool in ("create_artifact", "update_artifact", "deploy_app"):
+                    call = {"namespace": "shartifacts", "toolName": tool, **fields}
+                    with self.subTest(tool=tool), self.assertRaises(ValueError):
+                        adapter.parse_payload("cursor", json.dumps({"tool_name": "CallDynamicTool", "tool_input": call}))
+
+    def test_nonstandard_numbers_are_invalid_in_both_json_layers(self):
+        for token in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(token=token):
+                with self.assertRaises(ValueError):
+                    adapter.parse_payload("codex", '{"tool_name":"Bash","tool_input":{"value":' + token + '}}')
+                call = {"namespace": "hindsight", "toolName": "list_tags", "arguments": '{"value":' + token + '}'}
+                with self.assertRaises(ValueError):
+                    adapter.parse_payload("cursor", json.dumps({"tool_name": "CallDynamicTool", "tool_input": call}))
+
     def test_unreadable_calls_cannot_be_mistaken_for_unrelated_tools(self):
         for raw in ("", "{", "null", "[]", "42", "{}", '{"tool_name":false}',
                     '{"tool_name":"mcp__shartifacts__create_artifact","tool_input":',
@@ -76,6 +96,14 @@ class AdapterBase(unittest.TestCase):
 
 
 class VouchGate(AdapterBase):
+    def test_cursor_passes_no_argument_calls_but_denies_nonstandard_json(self):
+        for fields in ({}, {"arguments": None}):
+            call = {"namespace": "hindsight", "toolName": "list_tags", **fields}
+            result = self.run_adapter("cursor", {"tool_name": "CallDynamicTool", "tool_input": call})
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", ""))
+        result = self.run_adapter("cursor", None, raw='{"tool_name":"Read","tool_input":{"offset":NaN}}')
+        self.assertEqual(json.loads(result.stdout)["permission"], "deny")
+
     def test_invalid_json_is_denied_in_each_hook_protocol_without_echoing_input(self):
         for harness in ("cursor", "antigravity", "pi", "codex"):
             with self.subTest(harness=harness):

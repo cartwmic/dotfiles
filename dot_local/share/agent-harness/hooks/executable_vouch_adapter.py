@@ -14,9 +14,13 @@ ARTIFACT_TOOLS = ("mcp__shartifacts__create_artifact", "mcp__shartifacts__update
 SERVER_OF = {"create_artifact": "shartifacts", "update_artifact": "shartifacts", "deploy_app": "shartifacts", "page": "plane"}
 
 
+def _reject_constant(token):
+    raise ValueError(f"invalid JSON number: {token}")
+
+
 def parse_payload(harness, raw):
     """Return a mapped call, or None only for an unrelated tool. Invalid input raises ValueError."""
-    data = json.loads(raw)
+    data = json.loads(raw, parse_constant=_reject_constant)
     if not isinstance(data, dict):
         raise ValueError("expected a hook object")
     cwd = data.get("cwd") if isinstance(data.get("cwd"), str) and data.get("cwd") else None
@@ -48,8 +52,10 @@ def parse_payload(harness, raw):
     if name == "CallDynamicTool":
         namespace, tool = tool_input.get("namespace"), tool_input.get("toolName")
         arguments = tool_input.get("arguments")
-        if isinstance(arguments, str):
-            arguments = json.loads(arguments)
+        if arguments is None and namespace != "shartifacts":
+            arguments = {}
+        elif isinstance(arguments, str):
+            arguments = json.loads(arguments, parse_constant=_reject_constant)
         if not all(isinstance(s, str) and s.strip() for s in (namespace, tool)) or not isinstance(arguments, dict):
             raise ValueError("invalid dynamic tool call")
         return {"tool_name": "mcp__%s__%s" % (namespace, tool), "tool_input": arguments, "cwd": cwd}

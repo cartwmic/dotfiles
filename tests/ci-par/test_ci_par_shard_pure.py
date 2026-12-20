@@ -137,8 +137,11 @@ class ShardJobsTest(unittest.TestCase):
         legs = [[t for name in names for t in jobs[name][1] if t != CP.CRASH_ID] for names in order.values()]
         self.assertTrue(all(legs))
         self.assertCountEqual(legs[0] + legs[1], ids)
-        self.assertAlmostEqual(sum(w for name, (w, _) in jobs.items() if name != CP.SHARD_CRASH_JOB),
-                               SECONDS["test_land_workflow.py"])
+        for names in order.values():
+            parts = [name for name in names if name != CP.SHARD_CRASH_JOB]
+            self.assertEqual(len(parts), 2)
+            for name in parts:
+                self.assertEqual(jobs[name][0], SHARD_SECONDS[name.split(":", 1)[1]])
 
     def test_a_gate_file_with_fewer_methods_than_groups_gets_no_empty_jobs(self):
         ms = [f"{GATE_CLASS}.test_method_{i}" for i in range(2)]
@@ -270,6 +273,7 @@ class WorkloadReplayTest(unittest.TestCase):
     @staticmethod
     def _main_files():
         files = {
+            "test_land_workflow.py": [f"test_land_workflow.Land.test_{i}" for i in range(26)],
             GATE: [
                 CP.CRASH_ID,
                 *[f"{GATE_CLASS}.test_m_{i}" for i in range(4)],
@@ -317,6 +321,8 @@ class WorkloadReplayTest(unittest.TestCase):
         jobs = CP.shard_jobs(files)
         where, order = CP.shard_assign(jobs)
         self._assert_workload_invariants(files, jobs, where, order)
+        for names in order.values():
+            self.assertEqual(sum("test_land_workflow.py" in name for name in names), 2)
         self.assertEqual({name.split(":", 1)[1] for name in jobs}, set(SHARD_SECONDS))
         loads = [sum(jobs[n][0] for n in order[s]) for s in (1, 2)]
         self.assertLess(abs(loads[0] - loads[1]), 1)

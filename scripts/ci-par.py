@@ -277,6 +277,11 @@ SHARD_JOB_SECONDS = {
     "test_decision_measures.py": 0.392,
     "test_gate_park.py": 2.506,
     "test_gate_tracking.py": 0.185,
+    # Four-way split on the local cluster, job 20261220T022806Z-4bf1fd.
+    "test_land_workflow.py#Land/1": 56.1,
+    "test_land_workflow.py#Land/2": 72.5,
+    "test_land_workflow.py#Land/3": 97.7,
+    "test_land_workflow.py#Land/4": 59.6,
     "test_node_worker.py": 0.732,
     "test_open_items.py": 4.399,
     "test_schedule_approval.py": 0.442,
@@ -299,7 +304,7 @@ SHARD_JOB_SECONDS = {
 # Leg 1 has Node/Bun and the explicit --split, --shards and --per-test work.
 # Leg 3 warms Chromium for shx. Leg 7 installs PowerShell for agent-desktop.
 LINUX_LEGS = 11
-WORKFLOW_LEGS = {7: 1, 2: 2}
+WORKFLOW_LEGS = {4: 1, 2: 2}
 DEDICATED = {
     2: ("tests/agent-check",),
     3: ("tests/shx",),
@@ -371,9 +376,7 @@ def shard_jobs(files):
                     part = members[k::SHARD_GROUPS]
                     if part:
                         suffix = f"{f}#{short}/{k + 1}"
-                        # Until individual part timings exist, divide the measured file time by test count.
-                        seconds = MEASURED_SECONDS[SHARD_DIR][f] * len(part) / len(ids) if f == "test_land_workflow.py" else weight(suffix)
-                        jobs[f"{SHARD_DIR}:{suffix}"] = (seconds, part)
+                        jobs[f"{SHARD_DIR}:{suffix}"] = (weight(suffix), part)
             else:
                 suffix = f"{f}#{short}"
                 jobs[f"{SHARD_DIR}:{suffix}"] = (weight(suffix), members)
