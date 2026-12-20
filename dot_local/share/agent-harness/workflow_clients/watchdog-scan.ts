@@ -1819,7 +1819,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
       state = undefined;
-      sourceErrors.set("coordinator-state", "coordinator: cannot read STATE.md");
+      sourceErrors.set("state-md", "coordinator: cannot read STATE.md");
     }
   }
   // gate-park records survive log rotation and deletion of the watchdog's deduplication cache.
