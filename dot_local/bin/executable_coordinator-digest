@@ -303,7 +303,14 @@ def main(argv=None):
         args = build_parser().parse_args(argv)
     except Usage as error:
         return usage(call, str(error))
-    fs = _load_fleet_sources()
+    if args.ask_coordinator:
+        return do_llm_digest(call, args)
+    call.rec.update(action="digest", mode="deterministic", since=args.since)
+    try:
+        fs = _load_fleet_sources()
+    except Exception as error:
+        call.rec["source_errors"] = ["fleet_sources: %s" % error]
+        return fail(call, "could not load fleet_sources: %s" % error)
     fixed_now = os.environ.get("COORDINATOR_DIGEST_NOW")
     now = fs.parse_time(fixed_now) if fixed_now else datetime.datetime.now(datetime.timezone.utc)
     if now is None:
@@ -312,8 +319,6 @@ def main(argv=None):
         cutoff = fs.parse_since(args.since, now)
     except ValueError as error:
         return usage(call, str(error))
-    if args.ask_coordinator:
-        return do_llm_digest(call, args)
     return do_deterministic_digest(call, args, fs, now, cutoff)
 
 
