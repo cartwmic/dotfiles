@@ -521,21 +521,23 @@ function clients(p: Payload) {
   return { principlesFile, diffFile, packetFile, git, gitRaw, api, gh, evidence, helper, pin, load, comments, current, save, cached, buildPathLineChecker, protection, ci, compose, integrate, cleanup, premerge, merge };
 }
 
-function mergeMarkerPath(runId: string): string {
-  const state = path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "coordinator");
-  const safe = runId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 80);
-  const name = safe === runId ? safe : safe + "-" + sha256Hex(runId).slice(0, 16);
-  return path.join(state, "land-merged", name + ".json");
-}
-
-function recordMerged(runId: string, changeId: string, mergeSha: string): void {
-  const file = mergeMarkerPath(runId);
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(file, JSON.stringify({ run_id: runId, change_id: changeId, merge_sha: mergeSha }), { mode: 0o600 });
-}
-
 function wasMerged(runId: string | undefined): boolean {
-  return !!runId && fs.existsSync(mergeMarkerPath(runId));
+  if (!runId) return false;
+  const state = path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "coordinator");
+  try {
+    const lines = fs.readFileSync(path.join(state, "actions.jsonl"), "utf8").split("\n");
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i];
+      if (!line || !line.includes(runId)) continue;
+      try {
+        const row = JSON.parse(line) as Record<string, unknown>;
+        if (row.run !== runId) continue;
+        if (row.action === "land" && row.stage === "merge" && row.outcome === "ok" && row.step === "merge") return true;
+        if (row.stage === "result" && (row.outcome === "merged" || row.outcome === "approved")) return true;
+      } catch { /* skip partial line */ }
+    }
+  } catch { /* no action log yet */ }
+  return false;
 }
 
 async function notifyNonMerge(p: Payload, runId: string | undefined, outcome: string, detail: string) {
@@ -1189,12 +1191,7 @@ workflow("land", {
           io.api("statuses/" + target.head, "-f", "context=land/reviewed", "-f", "state=success"));
         if (failure) return refused();
       }
-      merged = yield* check("merge", "merge", async () => {
-        const mergeSha = await io.merge(target, combined, pins, override);
-        recordMerged(run.id, p.change_id, mergeSha);
-        log("merge", "merged-sha", start, { step: "merge", merge_sha: mergeSha });
-        return mergeSha;
-      });
+      merged = yield* check("merge", "merge", () => io.merge(target, combined, pins, override));
       if (failure) return refused();
     } finally {
       if (temporary) {
