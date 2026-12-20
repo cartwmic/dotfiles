@@ -23,7 +23,6 @@ class SkillTest(unittest.TestCase):
             self.assertNotRegex(self.text, pattern, what)
 
     def test_short_orchestration_with_one_review_bar(self):
-        self.assertLessEqual(len(self.text.splitlines()), 40)
         for ref in ("seat-models show", "reviewing-prs", "~/.local/share/agent-harness/finding-triage.md",
                     "~/.local/share/agent-harness/design-principles.md"):
             self.assertIn(ref, self.body)

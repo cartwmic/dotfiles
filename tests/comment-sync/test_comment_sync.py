@@ -333,6 +333,14 @@ class CommentSyncTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("edited", result.stdout)
 
+    def test_replayed_older_revision_ack_does_not_downgrade_seen(self):
+        self.set_gh(issue=[dict(gh_comment(1), updated_at="t2")])
+        self.assertEqual(self.run_script("check", "--pr", PR).returncode, 1)
+        self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
+        self.assertEqual(self.run_script("ack", "--pr", PR, "--ids", "issue:1@t1").returncode, 0)
+        self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["issue:1@t2"]})
+        self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
+
     def check_bare_id_upgrade(self):
         self.set_gh(issue=[dict(gh_comment(1), updated_at="t1")])
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)

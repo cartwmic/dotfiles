@@ -161,7 +161,8 @@ pr-thread-reply --repo OWNER/REPO --pr NUMBER --body-file rerun.md
 ```
 
 For more than 100 threads, page forward by passing `endCursor` as `after`.
-For more than 20 replies, page back in that thread by passing `startCursor`
-as `before` until you have read all `totalCount` entries. A bot's `__typename` is `Bot`.
+Whenever `pageInfo.hasPreviousPage` is true (including 20 replies plus the root),
+page back in that thread by passing `startCursor` as `before` until
+`hasPreviousPage` is false so you read every comment before drafting or sending. A bot's `__typename` is `Bot`.
 The owner's login matches `viewer`. GraphQL gives a bot's login bare where
 REST adds `[bot]`.

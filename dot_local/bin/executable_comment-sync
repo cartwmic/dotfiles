@@ -16,7 +16,7 @@ None unread: exit 0.
 or creation time. Without a timestamp the token is the bare id. The first check with a timestamp upgrades a bare seen id to that revision without
 marking it unread. Later edits are unread.
 `ack` never fetches. It replaces older seen revisions with the pending tokens from the last check, leaving later edits for the next check.
-With `--ids`, a full token selects that revision and a bare id selects its pending revisions or, if absent, the bare id itself.
+With `--ids`, a full token selects that revision unless a newer revision is already seen; a bare id selects its pending revisions, or preserves an existing versioned seen revision, else selects the bare id itself.
 With no saved `check` and no `--ids`, `ack` records nothing and exits 2.
 Run `check`, read and answer, then `ack`.
 
@@ -415,10 +415,21 @@ def acknowledge(state, key, ids):
             raise Usage("--ids needs at least one comment id")
         matched = {token for token in pending if token_id(token) in requested}
         unmatched = requested - {token_id(token) for token in matched}
-        # Never downgrade an already-seen versioned token to a bare id when `ack --ids <base>` repeats after pending is cleared.
-        preserved = {token for token in seen if token_id(token) in unmatched and "@" in token}
-        bare = unmatched - {token_id(token) for token in preserved}
-        acked = matched | preserved | bare
+        # Never downgrade an already-seen versioned token when `ack --ids <base>` repeats or an older `id@rev` replays.
+        preserved = set()
+        drop_unmatched = set()
+        for item in unmatched:
+            base, sep, req_rev = item.partition("@")
+            existing = {token for token in seen if token_id(token) == base and "@" in token}
+            if not sep and existing:
+                preserved |= existing
+                drop_unmatched.add(item)
+            elif sep and existing:
+                older_or_same = all(req_rev <= t.partition("@")[2] for t in existing)
+                if older_or_same:
+                    preserved |= existing
+                    drop_unmatched.add(item)
+        acked = matched | preserved | (unmatched - drop_unmatched)
     acked_ids = {token_id(token) for token in acked}
     kept = {token for token in seen if token_id(token) not in acked_ids}
     state[key] = sorted(kept | acked)

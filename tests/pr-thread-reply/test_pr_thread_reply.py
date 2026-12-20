@@ -25,7 +25,8 @@ URL = "https://github.com/octo/demo/pull/7#discussion_r91"
 class Rules(unittest.TestCase):
     def test_exact_header_and_separator(self):
         for body in [TEXT, HEADER + TEXT, "\r\n\n" + (HEADER + TEXT).replace("\n", "\r\n"),
-                     HEADER.rstrip() + "\n" + TEXT, HEADER + "\n\n" + TEXT]:
+                     HEADER.rstrip() + "\n" + TEXT, HEADER + "\n\n" + TEXT,
+                     HEADER.replace("Moon", "moon") + TEXT]:
             self.assertEqual(reply.assemble(body, "Moon"), HEADER + TEXT)
         for other in ["Sun", "Moonbeam", "Moon extra"]:
             body = HEADER.replace("Moon", other) + TEXT
@@ -60,15 +61,17 @@ class Rules(unittest.TestCase):
             web = URL.replace("discussion_r", "issuecomment-") if mode == "comment" else URL
             kind = "issues" if mode == "comment" else "pulls"
             api = f"/repos/octo/demo/{kind}/comments/91"
-            for url in (web, "https://api.github.com" + api, "http://internal/api/v3" + api):
-                self.assertTrue(reply.valid_receipt_url(url, "Octo/Demo", 7, 91, mode), url)
-                self.assertFalse(reply.valid_receipt_url(url, "octo/other", 7, 91, mode), url)
-                self.assertFalse(reply.valid_receipt_url(url, "octo/demo", 7, 92, mode), url)
+            for url, host in ((web, "github.com"), ("https://api.github.com" + api, "github.com"),
+                              ("http://internal/api/v3" + api, "internal")):
+                self.assertTrue(reply.valid_receipt_url(url, "Octo/Demo", 7, 91, mode, host=host), url)
+                self.assertFalse(reply.valid_receipt_url(url, "Octo/Demo", 7, 91, mode, host="other.example"), url)
+                self.assertFalse(reply.valid_receipt_url(url, "octo/other", 7, 91, mode, host=host), url)
+                self.assertFalse(reply.valid_receipt_url(url, "octo/demo", 7, 92, mode, host=host), url)
                 other = "inline" if mode == "comment" else "comment"
-                self.assertFalse(reply.valid_receipt_url(url, "octo/demo", 7, 91, other), url)
+                self.assertFalse(reply.valid_receipt_url(url, "octo/demo", 7, 91, other, host=host), url)
         for url in ("not a URL", URL.replace("/7", "/8"), URL.replace("https", "ftp"),
                     URL.replace("github.com", ""), "https://[broken", None):
-            self.assertFalse(reply.valid_receipt_url(url, "octo/demo", 7, 91, "reply"), url)
+            self.assertFalse(reply.valid_receipt_url(url, "octo/demo", 7, 91, "reply", host="github.com"), url)
 
     def test_modes_and_paths(self):
         for flags, mode, path in [
@@ -189,8 +192,9 @@ if "POST" in args:
     if case == "list-receipt":
         emit("post", [])
     fragment = "issuecomment-91" if "/issues/" in args[3] else "discussion_r91"
-    result = {"id":91, "html_url":env.get("RECEIPT_URL", "https://github.com/octo/demo/pull/7#" + fragment)}
-    if case not in ("mismatch", "fallback"):
+    host = env.get("GH_HOST") or "github.com"
+    result = {"id":91, "html_url":env.get("RECEIPT_URL", f"https://{host}/octo/demo/pull/7#" + fragment)}
+    if case not in ("mismatch", "mismatch-id", "fallback"):
         result["body"] = body.replace("\n", "\r\n") + "\r\n"
     if case == "no-url":
         del result["html_url"]
@@ -199,7 +203,7 @@ if "POST" in args:
         result["url"] = "https://enterprise.test/api/v3/repos/octo/demo/issues/comments/91"
     emit("post", result)
 if any(p.endswith("/comments/91") for p in args):
-    emit("verify", {"id":91,"body":"wrong" if case=="mismatch" else posted.read_text()})
+    emit("verify", {"id": 999 if case == "mismatch-id" else 91, "body": "wrong" if case == "mismatch" else posted.read_text()})
 emit("unexpected", code=2)
 '''
 
@@ -399,7 +403,7 @@ class Journeys(unittest.TestCase):
 
     def test_empty_or_invalid_receipt_is_partial(self):
         for env in (dict(CASE="empty-receipt"), dict(CASE="empty-stdout"), dict(CASE="list-receipt"),
-                    dict(RECEIPT_URL="not a URL"),
+                    dict(RECEIPT_URL="not a URL"), dict(RECEIPT_URL="https://evil.example/octo/demo/pull/7#discussion_r91"),
                     dict(RECEIPT_URL=URL.replace("/7", "/8")), dict(RECEIPT_URL=URL.replace("91", "92"))):
             with self.subTest(env=env):
                 result = self.invoke(*BODY, *THREAD, "--resolve", code=3, **env)
@@ -407,12 +411,13 @@ class Journeys(unittest.TestCase):
                 self.assertEqual(result["error_code"], expected)
                 self.assertTrue(result["partial"])
                 self.assertEqual(result["outcome"], "partial")
+                self.assertTrue(result["resolve_requested"])
                 self.assertIn("DO NOT retry posting", self.stderr)
                 self.assertEqual(self.kinds[-1], "post")
                 self.assertIsNone(result["posted_url"])
 
     def test_partial_after_post_never_retries(self):
-        for case in ("mutation", "reread", "mismatch", "no-url"):
+        for case in ("mutation", "reread", "mismatch", "mismatch-id", "no-url"):
             result = self.invoke(*BODY, *THREAD, "--resolve", CASE=case, code=3)
             self.assertTrue(result["partial"])
             self.assertEqual(result["outcome"], "partial")
@@ -422,13 +427,14 @@ class Journeys(unittest.TestCase):
             if case != "no-url":
                 self.assertIn(URL, self.stderr)
             self.assertEqual(self.kinds.count("post"), 1)
-            if case == "mismatch":
+            if case in ("mismatch", "mismatch-id"):
                 self.assertEqual(self.kinds[-2:], ["post", "verify"])
                 self.assertIn("repos/octo/demo/pulls/comments/91", self.calls[-1]["args"])
 
     def test_readback_can_confirm_post(self):
-        result = self.invoke(*BODY, CASE="fallback")
+        result = self.invoke(*BODY, CASE="fallback", GH_HOST="enterprise.test")
         self.assertTrue(result["verified"])
+        self.assertFalse(result["resolve_requested"])
         self.assertEqual(self.kinds[-2:], ["post", "verify"])
         self.assertIn("repos/octo/demo/issues/comments/91", self.calls[-1]["args"])
 

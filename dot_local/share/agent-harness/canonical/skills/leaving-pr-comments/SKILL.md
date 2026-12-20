@@ -37,4 +37,5 @@ bot's thread. After a verified post, the helper re-reads all participants,
 paging past 20 replies. It resolves only bot threads where each reply came
 from a bot or the owner. Leave threads with human or unknown participants open.
 
-Exit 3 means partial success. Report the posted URL and never retry posting.
+Exit 3 means partial success (even if no URL or ID came back). Report any
+posted URL and ID, note if the receipt was incomplete, and never retry posting.

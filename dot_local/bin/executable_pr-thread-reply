@@ -90,7 +90,9 @@ def parse_args(argv):
 def assemble(body, viewer):
     header = f"> [!NOTE]\n> 🤖 Agent-assisted reply for @{viewer}"
     body = body.replace("\r\n", "\n").lstrip("\r\n")
-    if body == header or body.startswith(header + "\n"):
+    lower = body.lower()
+    header_lower = header.lower()
+    if lower == header_lower or lower.startswith(header_lower + "\n"):
         body = body[len(header):].lstrip("\n")
     if not body.strip():
         raise Stop("empty-body", "give non-empty text with --body-file")
@@ -339,7 +341,7 @@ def inline_fields(args):
     return ["-f", "path=" + args.path, "-F", f"line={args.line}", "-f", "side=" + args.side, "-f", "commit_id=" + sha]
 
 
-def valid_receipt_url(url, repo, pr, comment_id, mode):
+def valid_receipt_url(url, repo, pr, comment_id, mode, host=None):
     if not isinstance(url, str):
         return False
     try:
@@ -348,12 +350,20 @@ def valid_receipt_url(url, repo, pr, comment_id, mode):
         return False
     if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.params:
         return False
+    raw_host = host if host is not None else (os.getenv("GH_HOST") or "github.com")
+    expected_host = (urlparse(raw_host).hostname if "://" in raw_host else urlparse("https://" + raw_host).hostname) or ""
+    actual_host = (parsed.hostname or "").lower()
+    expected_host = expected_host.lower()
+    if not expected_host:
+        return False
     repo_pattern = f"(?i:{re.escape(repo)})"
     if re.fullmatch(f"/{repo_pattern}/pull/{pr}", parsed.path):
         prefix = "issuecomment-" if mode == "comment" else "discussion_r"
-        return parsed.fragment == f"{prefix}{comment_id}"
+        return actual_host == expected_host and parsed.fragment == f"{prefix}{comment_id}"
     kind = "issues" if mode == "comment" else "pulls"
-    return bool(re.fullmatch(f"(/api/v3)?/repos/{repo_pattern}/{kind}/comments/{comment_id}", parsed.path))
+    if re.fullmatch(f"(/api/v3)?/repos/{repo_pattern}/{kind}/comments/{comment_id}", parsed.path):
+        return actual_host in (expected_host, "api." + expected_host)
+    return False
 
 
 def post(args, root, fields, path, body, record):
@@ -371,8 +381,8 @@ def post(args, root, fields, path, body, record):
     if not matches(body, result.get("body")):
         kind = "issues" if args.mode == "comment" else "pulls"
         stored = api("readback", f"repos/{args.repo}/{kind}/comments/{comment_id}")
-        if not matches(body, stored.get("body")):
-            raise Stop("body-mismatch", "stored body differs. Inspect the posted comment")
+        if str(stored.get("id")) != str(comment_id) or not matches(body, stored.get("body")):
+            raise Stop("body-mismatch", "stored comment differs. Inspect the posted comment")
     record["verified"] = True
 
 
@@ -444,13 +454,14 @@ def main(argv):
         return 0
     start = time.monotonic()
     record = dict(action_id=str(uuid.uuid4()), repo=None, pr=None, mode=None, viewer=None, outcome="failed",
-                  thread_id=None, root_id=None, caller=None,
+                  thread_id=None, root_id=None, caller=None, resolve_requested=False,
                   exit=2, posted_id=None, posted_url=None, verified=False, resolved=False, resolve_skipped_reason=None,
                   partial=False, participant_count=0, dry_run=False, error_code=None)
     try:
         args = parse_args(argv)
         record.update(repo=args.repo, pr=args.pr, mode=args.mode, dry_run=args.dry_run,
-                      thread_id=args.thread_id, caller=args.caller)
+                      thread_id=args.thread_id, caller=args.caller,
+                      resolve_requested=bool(args.resolve or args.resolve_only))
         record.update(outcome=run(args, record), exit=0)
     except Exception as error:
         # Never copy subprocess output, input text or exception details into the log.
