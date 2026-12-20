@@ -68,10 +68,6 @@ export function canonicalFlags(flags: Flag[]): string {
   return JSON.stringify(flags.map(flag => ({ id: flag.id, hunks: [...flag.hunks] })));
 }
 
-export function bareThreadId(id: string): string {
-  return id.trim().replace(/^mcp:/, "");
-}
-
 export function obligationKeysFor(intents: Intent[]): Set<string> {
   const keys = new Set<string>();
   for (const intent of intents) {
@@ -167,7 +163,7 @@ function parsePathLine(ref: string): { filePath: string; start: number; end: num
   return { filePath, start, end };
 }
 
-export function extractCitedPaths(rulings: AdjudicationRuling[]): string[] {
+export function extractCitedPaths(rulings: unknown): string[] {
   const paths = new Set<string>();
   if (!Array.isArray(rulings)) return [];
   for (const ruling of rulings) {

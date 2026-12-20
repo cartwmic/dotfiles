@@ -117,6 +117,20 @@ to print that change's log records in append order.
    reviewer's claim false. Genuine departures or trade-offs must be `fix`
    or `unsure`. Every ruling is logged to `actions.jsonl` as
    `stage: "adjudicate"`, `action: "adjudication"`, `outcome: disposition`.
+   Additional log records emitted by this change:
+   - `stage: "adjudicate"`, `action: "adjudication-escalation"`,
+     `outcome: "sent" | "failed" | "skipped"` (carries `scope`, `question`,
+     `recommendation`, `combined`, and when available `thread_id`, `route`,
+     and `detail`).
+   - `stage: "adjudicate"`, `action: "adjudication-packet-cleanup"`,
+     `outcome: "cleanup-failed"` (carries `scope`, `packet`, and
+     `error_code` when removing a packet owned by this run fails).
+   - `stage: "review"`, `outcome: "reused"` (`cache: "hit"`,
+     `cache_reason: "all-inputs-match"`) and `outcome: "cache-miss"`
+     (`cache: "miss"`, `cache_reason`).
+   - `stage: "notify"`, `action: "end-notice"`,
+     `outcome: "sent" | "failed" | "skipped"` (carries `run_outcome`,
+     `thread_id`, `thread_source`, and when available `route` and `detail`).
    Code derives the terminal action: all `dismiss` continues through normal
    gates with no extra owner card; any `fix` refuses listing the fixes; any
    `unsure` (even alongside `fix`) escalates once to the pinned Coordinator

@@ -689,8 +689,9 @@ assert.equal(git('ls-remote','origin','refs/heads/land/*'),'');
         self.assertTrue(run_harness(self._testMethodName, r"""
 const assert = require('node:assert/strict');
 const {
-  bareThreadId, checkCacheEntry, obligationKeysFor, validateAdjudication, deriveAdjudicationOutcome, classifyEvidence, extractCitedPaths, canonicalFlags, requiredRows,
+  checkCacheEntry, obligationKeysFor, validateAdjudication, deriveAdjudicationOutcome, classifyEvidence, extractCitedPaths, canonicalFlags, requiredRows,
 } = globals.__loadHarnessFile('change/review.ts');
+const { bareThreadId } = loadScenarioTs(path.join(wfDir, 'land.ts'));
 const { sameDiff } = globals.__loadHarnessFile('change/units.ts');
 const ctx = {
   hunkIds: new Set(['H1', 'H2']),
@@ -819,9 +820,9 @@ console.log(JSON.stringify({ ok: true }));
 const assert = require('node:assert/strict');
 const { adjudicationPrompt } = loadScenarioTs(path.join(wfDir, 'land.ts'));
 const baseInput = {
-  scope: 'pr-7', repo: 'cartwmic/dotfiles', bar: 'shared', projectPath: '/repo',
+  scope: 'pr-7', repo: 'cartwmic/dotfiles', bar: 'shared', model: 'lead-model', projectPath: '/repo',
   pinnedHead: 'a'.repeat(40), pinsSummary: 'PR #7', intentsText: '1. Keep',
-  principles: '', principlesFile: '/rules', diffText: 'H1', ledgersJson: '{}',
+  principles: '', diffText: 'H1', ledgersJson: '{}',
   findings: [{ id: 'pr-7/a/row/intent-1', scope: 'pr-7', reviewer: 'a', model: 'm', executedModel: 'm', kind: 'row', key: 'intent-1', reason: 'r', hunks: ['H1'] }],
   uncheckedClaims: 'body claims', packetFile: '/packet',
 };
@@ -829,10 +830,12 @@ const padding = 'x'.repeat(80000 - adjudicationPrompt(baseInput).brief.length);
 const inline = adjudicationPrompt({ ...baseInput, principles: padding });
 assert.equal(inline.brief.length, 80000);
 assert.equal(inline.packet, undefined);
+assert(inline.brief.startsWith('Seat: Lead (model: lead-model)\n'));
 assert.match(inline.brief, /UNCHECKED CALLER CLAIMS/);
 assert.match(inline.brief, /git -C "\/repo" show/);
 const staged = adjudicationPrompt({ ...baseInput, principles: padding + 'x' });
 assert(staged.brief.length < 10000);
+assert(!staged.brief.includes('Design principles:'));
 assert(staged.packet.includes('body claims'));
 assert(staged.packet.includes('FINDINGS: '));
 assert(!staged.brief.includes('FINDINGS: '));
@@ -956,6 +959,15 @@ const largeMerged = await land('finding', [7], '', { context: 'caller note' });
 assert.equal(largeMerged.outcome, 'merged', JSON.stringify(largeMerged));
 assert(seenPacketPath && !fs.existsSync(seenPacketPath), 'packet must be removed after turn');
 
+// Collision at packet path must refuse without deleting the pre-existing file.
+const nextId = 'attempt-' + (seq + 1);
+const collidePath = path.join(dir, 'land-diffs', nextId + '-adjudicate-pr-7.packet');
+fs.mkdirSync(path.dirname(collidePath), { recursive: true });
+fs.writeFileSync(collidePath, 'existing-sentinel', { mode: 0o600 });
+await reject('finding', /fs|EEXIST|writeFileSync|failed/i, [7], '', { context: 'caller note' });
+assert.equal(fs.readFileSync(collidePath, 'utf8'), 'existing-sentinel');
+fs.unlinkSync(collidePath);
+
 mode = 'dismiss-valid';
 const merged = await land('finding', [7], '', { context: 'caller note' });
 assert.equal(merged.outcome, 'merged', JSON.stringify(merged));
@@ -1042,8 +1054,18 @@ assert(!blank.agents.includes('adjudicate-compose'));
 // Reasoned conflict runs adjudicate-compose with ALL PR ledgers and compose judgments; factual dismissal lets compose merge.
 customAdjudicate = (name, opts, findings, _packetPath, packetText) => {
   assert.equal(name, 'adjudicate-compose');
-  assert(packetText.includes('"prs":[') && packetText.includes('"compose":['), 'compose adjudication must include PR ledgers');
-  assert(packetText.includes('"pr":7') && packetText.includes('"pr":8'), 'compose adjudication must include both PR ledgers');
+  const marker = 'ALL REVIEWER LEDGERS (PASSING AND FAILING):\n';
+  const startIdx = packetText.indexOf(marker);
+  const endIdx = packetText.indexOf('\n\n=== UNCHECKED CALLER CLAIMS', startIdx);
+  assert(startIdx >= 0 && endIdx > startIdx, 'ledgers section missing');
+  const ledgers = JSON.parse(packetText.slice(startIdx + marker.length, endIdx));
+  assert.deepEqual(ledgers.prs.map(p => p.pr).sort(), [7, 8]);
+  for (const prEntry of ledgers.prs) {
+    assert(Array.isArray(prEntry.flags) && prEntry.reviewers.length > 0);
+    assert(prEntry.reviewers[0].rows.some(row => row.key === 'intent-1' && row.verdict === 'pass'));
+    assert(Array.isArray(prEntry.reviewers[0].rulings));
+  }
+  assert(ledgers.compose.some(c => c.compatible === false));
   return {
     rulings: findings.map(f => ({
       id: f.id, reviewer: f.reviewer, key: f.key, disposition: 'dismiss',
