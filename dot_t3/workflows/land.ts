@@ -595,577 +595,577 @@ workflow("land", {
     return { outcome: "refused", summary: failure };
   };
   const body = Effect.gen(function* () {
-  const loaded = yield* check("load", "load", async () => {
-    const start = Date.now();
-    if (!p.prs.length || p.prs.some(n => !Number.isSafeInteger(n) || n <= 0) || new Set(p.prs).size !== p.prs.length) {
-      throw Error("Use land --batch with distinct PR numbers");
-    }
-    if (!/^[\w-]+\/[\w.-]+$/.test(p.repo) || normalizeRemote(await io.git("config", "--get", "remote.origin.url")) !== "github.com/" + p.repo.toLowerCase()) {
-      throw Error("Repository mismatch");
-    }
-    const pins = await Promise.all(p.prs.map(io.pin));
-    const base = await io.current();
-    await io.git("fetch", "--no-tags", "origin", base, ...pins.map(item => item.head));
-    for (const number of p.prs) await io.comments(number);
-    const override = p.override ? overrideTarget(await io.evidence("card", p.override), p.override) : null;
-    if (override && (pins.length !== 1 || override.repo !== p.repo || override.pr !== pins[0].pr || override.head !== pins[0].head)) {
-      throw Error("Override must name the exact repository, PR and head");
-    }
-    if (override) log("load", "authorized", Date.now(), { action: "override-check", ...override });
-    const principles = fs.readFileSync(io.principlesFile, "utf8");
-    const principlesSha256 = sha256Hex(principles);
-    const inputs = await Promise.all(pins.map(item => io.load(item, base)));
-    const personal = inputs.every(item => item.bar === "personal");
-    const reviews = override ? [] : inputs;
-    const { lead, reviewers } = loadSeatModels();
-    if (!reviewers.length) throw Error("Configure reviewers with seat-models");
-    return { pins, reviews, override, personal, base, lead, reviewers, principles, principlesSha256, start };
-  });
-  if (failure) return refused();
-  const { pins, reviews, lead, reviewers, override, start, principlesSha256 } = loaded;
-  const leadSeat: Reviewer = { ...lead, name: "lead" };
-  // T3 continuations inherit plan mode. Supplying it again with thread
-  // would be rejected by the workflow runtime.
-  const judge = (name: string, reviewer: Reviewer, brief: string, returns: unknown, thread?: { threadId: string }) =>
-    agent.try(name, { ...(thread ? { thread } : { project: p.project, interactionMode: "plan", model: modelOf(reviewer), title: "Land " + p.repo + " " + name }),
-      brief, returns, timeout: "20 minutes" });
-  const observed = async (job: any, name: string, reviewer: Reviewer) => {
-    if (job.outcome !== "done" || !job.thread?.threadId) throw Error("Reviewer did not complete " + name);
-    const { model, executedModel } = await io.evidence("review", run.id, name, job.thread.threadId).catch(() => {
-      throw Error("Missing executedModel for completed reviewer " + name);
-    });
-    if (model !== reviewer.model || !matchesExecution(reviewer.model, executedModel)) {
-      throw Error("Observed reviewer model differs from configured seat " + reviewer.name);
-    }
-    return executedModel;
-  };
-  const adjudicateScope = (cfg: {
-    scope: string;
-    pr: number | null;
-    bar: string;
-    pinnedHead: string;
-    pinsSummary: string;
-    intents: RecordFile[];
-    diffText: string;
-    hunkIds: Set<string>;
-    ledgersJson: string;
-    findings: Finding[];
-    uncheckedClaims: string;
-  }) => Effect.gen(function* () {
-    const packet = io.packetFile(cfg.scope);
-    const prompt = adjudicationPrompt({
-      scope: cfg.scope,
-      repo: p.repo,
-      bar: cfg.bar,
-      model: leadSeat.model,
-      projectPath: p.projectPath,
-      pinnedHead: cfg.pinnedHead,
-      pinsSummary: cfg.pinsSummary,
-      intentsText: cfg.intents.map(intentBody).join("\n"),
-      principles: loaded.principles,
-      diffText: cfg.diffText,
-      ledgersJson: cfg.ledgersJson,
-      findings: cfg.findings,
-      uncheckedClaims: cfg.uncheckedClaims,
-      packetFile: packet,
-    });
-    let validated: ValidatedAdjudication;
-    let packetCreated = false;
-    try {
-      if (prompt.packet !== undefined) {
-        const staged = yield* check("stage-adjudication-" + cfg.scope, "adjudication", async () => {
-          if (!/^[\w-]+$/.test(p.change_id)) throw Error("Invalid change ID for staged adjudication");
-          fs.mkdirSync(path.dirname(packet), { recursive: true, mode: 0o700 });
-          fs.writeFileSync(packet, prompt.packet!, { mode: 0o600, flag: "wx" });
-          return "created";
-        });
-        packetCreated = staged === "created";
-        if (failure) return false;
+    const loaded = yield* check("load", "load", async () => {
+      const start = Date.now();
+      if (!p.prs.length || p.prs.some(n => !Number.isSafeInteger(n) || n <= 0) || new Set(p.prs).size !== p.prs.length) {
+        throw Error("Use land --batch with distinct PR numbers");
       }
-      const adjStart = Date.now();
-      const adjName = "adjudicate-" + cfg.scope;
-      const adj = yield* judge(adjName, leadSeat, prompt.brief, AdjudicationSchema);
-      validated = yield* check("validate-adjudication-" + cfg.scope, "adjudication", async (): Promise<ValidatedAdjudication> => {
-        let executedModel: string;
-        try {
-          executedModel = await observed(adj, adjName, leadSeat);
-        } catch (err) {
-          throw Error("Incomplete adjudication for " + cfg.scope + ": " + String((err as Error).message));
+      if (!/^[\w-]+\/[\w.-]+$/.test(p.repo) || normalizeRemote(await io.git("config", "--get", "remote.origin.url")) !== "github.com/" + p.repo.toLowerCase()) {
+        throw Error("Repository mismatch");
+      }
+      const pins = await Promise.all(p.prs.map(io.pin));
+      const base = await io.current();
+      await io.git("fetch", "--no-tags", "origin", base, ...pins.map(item => item.head));
+      for (const number of p.prs) await io.comments(number);
+      const override = p.override ? overrideTarget(await io.evidence("card", p.override), p.override) : null;
+      if (override && (pins.length !== 1 || override.repo !== p.repo || override.pr !== pins[0].pr || override.head !== pins[0].head)) {
+        throw Error("Override must name the exact repository, PR and head");
+      }
+      if (override) log("load", "authorized", Date.now(), { action: "override-check", ...override });
+      const principles = fs.readFileSync(io.principlesFile, "utf8");
+      const principlesSha256 = sha256Hex(principles);
+      const inputs = await Promise.all(pins.map(item => io.load(item, base)));
+      const personal = inputs.every(item => item.bar === "personal");
+      const reviews = override ? [] : inputs;
+      const { lead, reviewers } = loadSeatModels();
+      if (!reviewers.length) throw Error("Configure reviewers with seat-models");
+      return { pins, reviews, override, personal, base, lead, reviewers, principles, principlesSha256, start };
+    });
+    if (failure) return refused();
+    const { pins, reviews, lead, reviewers, override, start, principlesSha256 } = loaded;
+    const leadSeat: Reviewer = { ...lead, name: "lead" };
+    // T3 continuations inherit plan mode. Supplying it again with thread
+    // would be rejected by the workflow runtime.
+    const judge = (name: string, reviewer: Reviewer, brief: string, returns: unknown, thread?: { threadId: string }) =>
+      agent.try(name, { ...(thread ? { thread } : { project: p.project, interactionMode: "plan", model: modelOf(reviewer), title: "Land " + p.repo + " " + name }),
+        brief, returns, timeout: "20 minutes" });
+    const observed = async (job: any, name: string, reviewer: Reviewer) => {
+      if (job.outcome !== "done" || !job.thread?.threadId) throw Error("Reviewer did not complete " + name);
+      const { model, executedModel } = await io.evidence("review", run.id, name, job.thread.threadId).catch(() => {
+        throw Error("Missing executedModel for completed reviewer " + name);
+      });
+      if (model !== reviewer.model || !matchesExecution(reviewer.model, executedModel)) {
+        throw Error("Observed reviewer model differs from configured seat " + reviewer.name);
+      }
+      return executedModel;
+    };
+    const adjudicateScope = (cfg: {
+      scope: string;
+      pr: number | null;
+      bar: string;
+      pinnedHead: string;
+      pinsSummary: string;
+      intents: RecordFile[];
+      diffText: string;
+      hunkIds: Set<string>;
+      ledgersJson: string;
+      findings: Finding[];
+      uncheckedClaims: string;
+    }) => Effect.gen(function* () {
+      const packet = io.packetFile(cfg.scope);
+      const prompt = adjudicationPrompt({
+        scope: cfg.scope,
+        repo: p.repo,
+        bar: cfg.bar,
+        model: leadSeat.model,
+        projectPath: p.projectPath,
+        pinnedHead: cfg.pinnedHead,
+        pinsSummary: cfg.pinsSummary,
+        intentsText: cfg.intents.map(intentBody).join("\n"),
+        principles: loaded.principles,
+        diffText: cfg.diffText,
+        ledgersJson: cfg.ledgersJson,
+        findings: cfg.findings,
+        uncheckedClaims: cfg.uncheckedClaims,
+        packetFile: packet,
+      });
+      let validated: ValidatedAdjudication;
+      let packetCreated = false;
+      try {
+        if (prompt.packet !== undefined) {
+          const staged = yield* check("stage-adjudication-" + cfg.scope, "adjudication", async () => {
+            if (!/^[\w-]+$/.test(p.change_id)) throw Error("Invalid change ID for staged adjudication");
+            fs.mkdirSync(path.dirname(packet), { recursive: true, mode: 0o700 });
+            fs.writeFileSync(packet, prompt.packet!, { mode: 0o600, flag: "wx" });
+            return "created";
+          });
+          packetCreated = staged === "created";
+          if (failure) return false;
         }
-        const pathLineExists = await io.buildPathLineChecker(cfg.pinnedHead, adj.value);
-        const value = validateAdjudication(cfg.findings, adj.value, {
-          hunkIds: cfg.hunkIds,
-          obligationKeys: obligationKeysFor(cfg.intents),
-          pathLineExists,
-        });
-        const derived = deriveAdjudicationOutcome(value);
-        const byId = new Map(cfg.findings.map(f => [f.id, f]));
-        const duration = Math.max(0, Date.now() - adjStart);
-        for (const ruling of value.rulings) {
-          const finding = byId.get(ruling.id)!;
-          log("adjudicate", ruling.disposition, adjStart, {
-            action: "adjudication",
-            scope: cfg.scope,
-            pr: cfg.pr,
-            head: cfg.pinnedHead,
-            finding_id: ruling.id,
-            reviewer: ruling.reviewer,
-            key: ruling.key,
-            row_kind: finding.kind,
-            disposition: ruling.disposition,
-            reason: ruling.reason,
-            evidence: ruling.evidence,
-            model: leadSeat.model,
+        const adjStart = Date.now();
+        const adjName = "adjudicate-" + cfg.scope;
+        const adj = yield* judge(adjName, leadSeat, prompt.brief, AdjudicationSchema);
+        validated = yield* check("validate-adjudication-" + cfg.scope, "adjudication", async (): Promise<ValidatedAdjudication> => {
+          let executedModel: string;
+          try {
+            executedModel = await observed(adj, adjName, leadSeat);
+          } catch (err) {
+            throw Error("Incomplete adjudication for " + cfg.scope + ": " + String((err as Error).message));
+          }
+          const pathLineExists = await io.buildPathLineChecker(cfg.pinnedHead, adj.value);
+          const value = validateAdjudication(cfg.findings, adj.value, {
+            hunkIds: cfg.hunkIds,
+            obligationKeys: obligationKeysFor(cfg.intents),
+            pathLineExists,
+          });
+          const derived = deriveAdjudicationOutcome(value);
+          const byId = new Map(cfg.findings.map(f => [f.id, f]));
+          const duration = Math.max(0, Date.now() - adjStart);
+          for (const ruling of value.rulings) {
+            const finding = byId.get(ruling.id)!;
+            log("adjudicate", ruling.disposition, adjStart, {
+              action: "adjudication",
+              scope: cfg.scope,
+              pr: cfg.pr,
+              head: cfg.pinnedHead,
+              finding_id: ruling.id,
+              reviewer: ruling.reviewer,
+              key: ruling.key,
+              row_kind: finding.kind,
+              disposition: ruling.disposition,
+              reason: ruling.reason,
+              evidence: ruling.evidence,
+              model: leadSeat.model,
+              executedModel,
+              duration_ms: duration,
+            });
+          }
+          return {
+            ...derived,
+            question: value.question,
+            recommendation: value.recommendation,
             executedModel,
-            duration_ms: duration,
+          };
+        });
+        if (failure) return false;
+      } finally {
+        if (packetCreated) {
+          yield* step("remove-adjudication-" + cfg.scope, { returns: Schema.String }, effect(async () => {
+            const removeStart = Date.now();
+            try {
+              fs.unlinkSync(packet);
+              return "deleted";
+            } catch (err) {
+              const code = (err as NodeJS.ErrnoException)?.code || "unknown";
+              if (code === "ENOENT") return "missing";
+              log("adjudicate", "cleanup-failed", removeStart, {
+                action: "adjudication-packet-cleanup", scope: cfg.scope, packet, error_code: code,
+              });
+              return "failed";
+            }
+          }));
+        }
+      }
+      if (validated.outcome === "dismiss") return true;
+      let escStatus = "";
+      if (validated.outcome === "unsure" || validated.outcome === "fix-and-unsure") {
+        const sameDestination = !!coordinator.threadId && !!notify.threadId &&
+          bareThreadId(coordinator.threadId) === bareThreadId(notify.threadId);
+        const fixLines = validated.fixes.length
+          ? ["Required fixes: " + validated.fixes.map((r: AdjudicationRuling) => r.id + ": " + r.reason).join("; ")]
+          : [];
+        const message = [
+          "[land · " + run.id + "] adjudication unsure (" + p.repo + " " + cfg.scope + ", PRs " + p.prs.join(", ") + ").",
+          "Outcome: refused" + (sameDestination ? " (combined end notice)" : "") + ".",
+          "Question: " + validated.question,
+          "Recommendation: " + validated.recommendation,
+          "Unsure findings: " + validated.unsures.map((r: AdjudicationRuling) => r.id + ": " + r.reason).join("; "),
+          ...fixLines,
+          "Next: answer or resolve the question, fix any listed defects, and re-run land. Replay: change replay " + p.change_id,
+        ].join("\n");
+        escStatus = yield* step("escalate-adjudication-" + cfg.scope, { returns: Schema.String }, effect(async () => {
+          const escStart = Date.now();
+          if (!coordinator.threadId) {
+            log("adjudicate", "skipped", escStart, {
+              action: "adjudication-escalation", scope: cfg.scope, reason: "no Coordinator thread id",
+              question: validated.question, recommendation: validated.recommendation,
+            });
+            return "skipped";
+          }
+          if (sameDestination) {
+            const sent = await endNoticeOnce(ownerRun, "land", run.id, {
+              run: p.change_id,
+              threadId: coordinator.threadId,
+              threadSource: coordinator.source,
+            }, { outcome: "refused", summary: message });
+            const info = lastNoticeInfo(p.change_id);
+            log("adjudicate", sent.ok ? "sent" : "failed", escStart, {
+              action: "adjudication-escalation", scope: cfg.scope, thread_id: coordinator.threadId,
+              combined: true, question: validated.question, recommendation: validated.recommendation,
+              ...info,
+            });
+            return sent.ok ? "sent-combined" : "failed-combined";
+          }
+          const sent = await sendToThread(ownerRun, coordinator.threadId, message);
+          log("adjudicate", sent.ok ? "sent" : "failed", escStart, {
+            action: "adjudication-escalation", scope: cfg.scope, thread_id: coordinator.threadId,
+            route: sent.route, combined: false, question: validated.question, recommendation: validated.recommendation,
+            ...(sent.detail ? { detail: sent.detail } : {}),
+          });
+          return sent.ok ? "sent" : "failed";
+        }));
+        if (escStatus === "sent-combined" || escStatus === "failed-combined") combinedNoticeSent = true;
+      }
+      yield* check("adjudication-decision-" + cfg.scope, "adjudication", async () => {
+        const parts: string[] = [];
+        if (validated.outcome === "fix" || validated.outcome === "fix-and-unsure") {
+          const label = cfg.scope === "compose" ? "Semantic conflict for compose" : "Address review findings for " + cfg.scope;
+          parts.push(label + ": " +
+            validated.fixes.map((r: AdjudicationRuling) => r.id + " (" + r.reason + ")").join("; "));
+        }
+        if (validated.outcome === "unsure" || validated.outcome === "fix-and-unsure") {
+          const note = escStatus === "sent" || escStatus === "sent-combined"
+            ? "escalated to Coordinator"
+            : "Coordinator escalation " + (escStatus || "not attempted");
+          parts.push("Adjudication unsure for " + cfg.scope + " (" + note + "): " +
+            validated.unsures.map((r: AdjudicationRuling) => r.id + " (" + r.reason + ")").join("; "));
+        }
+        throw Error(parts.join(" | "));
+      });
+      return false;
+    });
+    let reused = false;
+    const prLedgers: Array<{ pr: number; flags: Flag[]; reviewers: ReviewLedgerOutcome[] }> = [];
+    for (const r of reviews as Review[]) {
+      const units = hunks(r.diff);
+      const key = String(r.pr);
+      // Always compute active flags BEFORE cache lookup so a cache hit can never
+      // skip a newly raised flag on an identical diff.
+      const flags: Flag[] = yield* check("flag-" + key, "flag", async () => {
+        // PR Actions already run on push. Only the final composed SHA can satisfy the merge check.
+        const flags: Flag[] = [];
+        const begin = Date.now();
+        try {
+          const info = await io.helper("flag", []);
+          const prefix = intentBody(r.intent);
+          const { batches, oversized } = chunks(units, info.question + prefix, info.context_length);
+          const abstain = (ids: string[]) => log("flag", "abstain", begin, { pr: r.pr, reason: "oversized", hunks: ids, model: info.model });
+          for (const id of oversized) abstain([id]);
+          for (const batch of batches) {
+            const ids = batch.map(h => h.id);
+            const answer = await io.helper("flag", [], { model: info.model, text: prefix + batch.map(unitText).join("") });
+            if (answer.abstain) abstain(ids);
+            else {
+              if (answer.positive) flags.push({ id: "F" + (flags.length + 1), hunks: ids });
+              log("flag", "checked", begin, { pr: r.pr, model: info.model, cost_usd: answer.cost_usd });
+            }
+          }
+        } catch { log("flag", "abstain", begin, { pr: r.pr, reason: "unavailable" }); }
+        return flags;
+      });
+      if (failure) return refused();
+      const cacheState: {
+        cachedOutcomes: ReviewLedgerOutcome[];
+        pendingNames: string[];
+        misses: { name: string; reason: string }[];
+      } = yield* check("reuse-" + key, "review", async () => {
+        const cachedOutcomes: ReviewLedgerOutcome[] = [];
+        const pendingNames: string[] = [];
+        const misses: { name: string; reason: string }[] = [];
+        for (const seat of reviewers as Reviewer[]) {
+          const hit = io.cached(r, units, seat.name, seat.model, flags, principlesSha256);
+          if (hit.hit) {
+            cachedOutcomes.push({
+              reviewer: seat.name,
+              model: seat.model,
+              executedModel: hit.executedModel,
+              cached: true,
+              rows: hit.rows,
+              rulings: hit.rulings,
+              rowErrors: [],
+              confirmedFlags: [],
+            });
+          } else {
+            pendingNames.push(seat.name);
+            misses.push({ name: seat.name, reason: hit.reason });
+          }
+        }
+        return { cachedOutcomes, pendingNames, misses };
+      });
+      if (failure) return refused();
+      if (cacheState.cachedOutcomes.length) reused = true;
+      yield* check("reuse-log-" + key, "review", async () => {
+        for (const item of cacheState.cachedOutcomes) {
+          log("review", "reused", start, {
+            pr: r.pr, head: r.head, reviewer: item.reviewer, model: item.model,
+            executedModel: item.executedModel, cache: "hit", cache_reason: "all-inputs-match",
           });
         }
-        return {
-          ...derived,
-          question: value.question,
-          recommendation: value.recommendation,
-          executedModel,
-        };
+        for (const miss of cacheState.misses) {
+          const seat = (reviewers as Reviewer[]).find(s => s.name === miss.name)!;
+          log("review", "cache-miss", start, {
+            pr: r.pr, head: r.head, reviewer: seat.name, model: seat.model,
+            cache: "miss", cache_reason: miss.reason,
+          });
+        }
       });
-      if (failure) return false;
-    } finally {
-      if (packetCreated) {
-        yield* step("remove-adjudication-" + cfg.scope, { returns: Schema.String }, effect(async () => {
-          const removeStart = Date.now();
-          try {
-            fs.unlinkSync(packet);
-            return "deleted";
-          } catch (err) {
-            const code = (err as NodeJS.ErrnoException)?.code || "unknown";
-            if (code === "ENOENT") return "missing";
-            log("adjudicate", "cleanup-failed", removeStart, {
-              action: "adjudication-packet-cleanup", scope: cfg.scope, packet, error_code: code,
+      if (failure) return refused();
+      const pending = (reviewers as Reviewer[]).filter(seat => cacheState.pendingNames.includes(seat.name));
+      if (!pending.length) {
+        prLedgers.push({ pr: r.pr, flags, reviewers: cacheState.cachedOutcomes });
+        continue;
+      }
+      const file = io.diffFile(r.pr);
+      const prompts = pending.map(seat => ({ seat, ...ledgerPrompt(r, units, seat.label, loaded.principles, io.principlesFile, file) }));
+      const stagedDiff = prompts.find(item => item.diff !== undefined)?.diff;
+      if (stagedDiff !== undefined) {
+        yield* check("stage-diff-" + key, "review", async () => {
+          if (!/^[\w-]+$/.test(p.change_id)) throw Error("Invalid change ID for staged review");
+          for (const item of prompts) {
+            if (item.diff !== undefined && item.brief.length >= 10_000) {
+              throw Error("Review intent and keys exceed the compact prompt limit");
+            }
+          }
+          fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+          fs.writeFileSync(file, stagedDiff, { mode: 0o600, flag: "wx" });
+        });
+        if (failure) return refused();
+      }
+      try {
+        const freshOutcomes = yield* Effect.all(prompts.map(({ seat, brief }) => Effect.gen(function* () {
+          const name = "ledger-" + key + "-" + seat.name;
+          const ledger = yield* judge(name, seat, brief, Ledger);
+          const validated = yield* attempt("validate-" + key + "-" + seat.name, "review", async () => {
+            const model = await observed(ledger, name, seat);
+            const errors = validateLedger(r.intent, units, ledger.value.rows);
+            log("review", "written", start, { pr: r.pr, reviewer: seat.name, model, head: r.head, failed: errors });
+            return { errors, model };
+          });
+          if (validated.reason) return { kind: "infra" as const, reviewer: seat.name, model: seat.model, reason: validated.reason };
+          let follow;
+          if (flags.length) follow = yield* judge("rule-" + key + "-" + seat.name, seat,
+            "Your ledger is recorded. Rule on each possible intent breach by id with a reason. " + JSON.stringify(flags),
+            Rulings, { threadId: ledger.thread.threadId });
+          const verdict = yield* attempt("review-" + key + "-" + seat.name, "review", async () => {
+            const rulings: Ruling[] = follow ? follow.value?.rulings : [];
+            if (follow) await observed(follow, "rule-" + key + "-" + seat.name, seat);
+            validateRulings(flags, rulings);
+            for (const ruling of rulings) log("review", ruling.ruling, start, {
+              action: "flag-ruling", pr: r.pr, reviewer: seat.name, ...ruling, hunks: flags.find(f => f.id === ruling.id)!.hunks,
             });
+            const confirmedFlags = rulings.filter(item => item.ruling === "confirmed-new");
+            if (!validated.value.errors.length && !confirmedFlags.length) {
+              io.save(r, seat.name, seat.model, validated.value.model, ledger.value.rows, flags, rulings, principlesSha256);
+            }
+            return { rulings, confirmedFlags };
+          });
+          if (verdict.reason) return { kind: "infra" as const, reviewer: seat.name, model: seat.model, reason: verdict.reason };
+          return {
+            kind: "ok" as const,
+            reviewer: seat.name,
+            model: seat.model,
+            executedModel: validated.value.model,
+            cached: false,
+            rows: ledger.value.rows as Row[],
+            rulings: verdict.value.rulings as Ruling[],
+            rowErrors: validated.value.errors as string[],
+            confirmedFlags: verdict.value.confirmedFlags as Ruling[],
+          };
+        })), { concurrency: "unbounded" });
+        const infra = freshOutcomes.filter(item => item.kind === "infra");
+        if (infra.length) {
+          yield* check("review-all-" + key, "review", async () => {
+            throw Error("Incomplete review for #" + key + ": " +
+              infra.map(item => item.reviewer + " (" + item.model + ") " + item.reason).join("; "));
+          });
+          return refused();
+        }
+        const allOutcomes: ReviewLedgerOutcome[] = [
+          ...cacheState.cachedOutcomes,
+          ...freshOutcomes.filter(item => item.kind === "ok") as ReviewLedgerOutcome[],
+        ];
+        prLedgers.push({ pr: r.pr, flags, reviewers: allOutcomes });
+        const scope = "pr-" + key;
+        const findings: Finding[] = [];
+        for (const item of allOutcomes) {
+          for (const rowKey of item.rowErrors) {
+            const row = item.rows.find(x => x.key === rowKey);
+            findings.push({
+              id: findingId(scope, item.reviewer, "row", rowKey),
+              scope,
+              reviewer: item.reviewer,
+              model: item.model,
+              executedModel: item.executedModel,
+              kind: "row",
+              key: rowKey,
+              reason: row?.reason || "",
+              hunks: row?.hunks || [],
+            });
+          }
+          for (const flagRuling of item.confirmedFlags) {
+            const flag = flags.find(f => f.id === flagRuling.id);
+            findings.push({
+              id: findingId(scope, item.reviewer, "flag", flagRuling.id),
+              scope,
+              reviewer: item.reviewer,
+              model: item.model,
+              executedModel: item.executedModel,
+              kind: "flag",
+              key: flagRuling.id,
+              reason: flagRuling.reason,
+              hunks: flag?.hunks || [],
+            });
+          }
+        }
+        if (findings.length) {
+          const passed = yield* adjudicateScope({
+            scope,
+            pr: r.pr,
+            bar: r.bar,
+            pinnedHead: r.head,
+            pinsSummary: "PR #" + r.pr + " repo=" + p.repo + " base=" + loaded.base + " fork=" + r.fork + " head=" + r.head + " bar=" + r.bar,
+            intents: [r.intent],
+            diffText: units.map(unitText).join("\n"),
+            hunkIds: new Set(units.map(u => u.id)),
+            ledgersJson: JSON.stringify({ flags, reviewers: allOutcomes }),
+            findings,
+            uncheckedClaims: claimsFor([r], p.context),
+          });
+          if (!passed) return refused();
+        }
+      } finally {
+        if (stagedDiff !== undefined) {
+          yield* step("remove-diff-" + key, { returns: Schema.String }, effect(async () => {
+            try { fs.unlinkSync(file); return "deleted"; }
+            catch { return "failed"; }
+          }));
+        }
+      }
+    }
+    const required: Protection = yield* check("protection", "compose", () => io.protection(loaded.personal));
+    if (failure) return refused();
+    const combined: Combined = yield* check("compose", "compose", () => io.compose(pins, required, override ? loaded.base : undefined));
+    if (failure) return refused();
+    const needsJudge = reused || pins.length > 1 || combined.head !== pins[0].head || combined.base !== loaded.base || reviews.some((r: Review) => r.fork !== combined.base);
+    if (needsJudge) {
+      const composeOutcomes = yield* Effect.all((reviewers as Reviewer[]).map(seat => Effect.gen(function* () {
+        const name = "semantic-compose-" + seat.name;
+        const composition = yield* judge(name, seat, [
+          "Seat: Reviewer " + seat.label, "Read-only semantic conflict review. Do not edit or merge.",
+          "Inspect git -C " + JSON.stringify(p.projectPath) + " diff " + combined.base + " " + combined.head,
+          "and changes since each fork. Is this combined tree compatible with current main and every approved intent?",
+          ...reviews.map((r: Review) => r.fork + " " + r.head + " " + intentBody(r.intent)),
+        ].join("\n"), Judgment);
+        const checked = yield* attempt("validate-composition-" + seat.name, "compose", async () => {
+          const model = await observed(composition, name, seat);
+          if (typeof composition.value?.compatible !== "boolean" || typeof composition.value?.reason !== "string" || !composition.value.reason.trim()) {
+            throw Error("Malformed or blank-reason composition judgment for " + name);
+          }
+          log("compose", composition.value.compatible ? "compatible" : "conflict", start, {
+            action: "semantic-compose", reviewer: seat.name, model, reason: composition.value.reason,
+          });
+          return { model, compatible: composition.value.compatible as boolean, reason: composition.value.reason as string };
+        });
+        if (checked.reason) return { kind: "infra" as const, reviewer: seat.name, model: seat.model, reason: checked.reason };
+        return {
+          kind: "ok" as const,
+          reviewer: seat.name,
+          model: seat.model,
+          executedModel: checked.value.model,
+          compatible: checked.value.compatible,
+          reason: checked.value.reason,
+        };
+      })), { concurrency: "unbounded" });
+      const composeInfra = composeOutcomes.filter(item => item.kind === "infra");
+      if (composeInfra.length) {
+        yield* check("composition-all", "compose", async () => {
+          throw Error("Incomplete semantic composition review: " +
+            composeInfra.map(item => item.reviewer + " (" + item.model + ") " + item.reason).join("; "));
+        });
+        return refused();
+      }
+      const validCompose = composeOutcomes.filter(item => item.kind === "ok") as ComposeOutcome[];
+      const composeFindings: Finding[] = validCompose
+        .filter(item => !item.compatible)
+        .map(item => ({
+          id: findingId("compose", item.reviewer, "compose", "conflict"),
+          scope: "compose",
+          reviewer: item.reviewer,
+          model: item.model,
+          executedModel: item.executedModel,
+          kind: "compose",
+          key: "conflict",
+          reason: item.reason,
+          hunks: [],
+        }));
+      if (composeFindings.length) {
+        const combinedDiff: { diff: string; forkDiffs: Array<{ pr: number; fork: string; head: string; diff: string }> } = yield* check("compose-diff", "adjudication", async () => {
+          const diff = await io.gitRaw("diff", "--no-ext-diff", "--no-textconv", "--binary", "--full-index", combined.base, combined.head);
+          const forkDiffs = await Promise.all((reviews as Review[]).map(async r => ({
+            pr: r.pr,
+            fork: r.fork,
+            head: r.head,
+            diff: await io.gitRaw("diff", "--no-ext-diff", "--no-textconv", "--binary", "--full-index", r.fork, r.head),
+          })));
+          return { diff, forkDiffs };
+        });
+        if (failure) return refused();
+        const combinedUnits = combinedDiff.diff.startsWith("diff --git ") ? hunks(combinedDiff.diff) : [];
+        const diffParts = [
+          "COMBINED DIFF (" + combined.base + ".." + combined.head + "):\n" + combinedUnits.map(unitText).join("\n"),
+          ...combinedDiff.forkDiffs.map(f => "PR #" + f.pr + " FORK DIFF (" + f.fork + ".." + f.head + "):\n" + f.diff),
+        ];
+        const barLabel = loaded.personal ? "personal" : "shared";
+        const passed = yield* adjudicateScope({
+          scope: "compose",
+          pr: null,
+          bar: barLabel,
+          pinnedHead: combined.head,
+          pinsSummary: "COMPOSE repo=" + p.repo + " base=" + combined.base + " head=" + combined.head + " tree=" + combined.tree + " prs=" + p.prs.join(","),
+          intents: (reviews as Review[]).map(r => r.intent),
+          diffText: diffParts.join("\n\n"),
+          hunkIds: new Set(combinedUnits.map(u => u.id)),
+          ledgersJson: JSON.stringify({ prs: prLedgers, compose: validCompose }),
+          findings: composeFindings,
+          uncheckedClaims: claimsFor(reviews as Review[], p.context),
+        });
+        if (!passed) return refused();
+      }
+    }
+    const temporary = pins.length > 1 || combined.head !== pins[0].head;
+    let merged: string;
+    try {
+      const target = yield* check("integration", "compose", async () => {
+        if (override) {
+          if (combined.head !== override.head) throw Error("Override cannot authorize an integration head");
+          return pins[0];
+        }
+        return io.integrate(combined, pins, run.id);
+      });
+      if (failure) return refused();
+      yield* check("full-ci", "compose", async () => {
+        await io.ci(target, required, pins);
+        log("compose", "tested", start, { ...combined, pr: target.pr });
+      });
+      if (failure) return refused();
+      yield* check("premerge", "merge", async () => {
+        await io.premerge(target, combined, pins);
+        const latest = await io.protection(loaded.personal);
+        if (latest?.strict !== required?.strict || JSON.stringify(latest?.names) !== JSON.stringify(required?.names)) {
+          throw Error("Main protection changed. Restart land to compose and test again.");
+        }
+      });
+      if (failure) return refused();
+      if (!override) {
+        yield* check("publish-status", "merge", () =>
+          io.api("statuses/" + target.head, "-f", "context=land/reviewed", "-f", "state=success"));
+        if (failure) return refused();
+      }
+      merged = yield* check("merge", "merge", () => io.merge(target, combined, pins, override));
+      if (failure) return refused();
+    } finally {
+      if (temporary) {
+        yield* step("cleanup", { returns: Schema.String }, effect(async () => {
+          const begin = Date.now();
+          try {
+            await io.cleanup(run.id, combined.head);
+            log("cleanup", "deleted", begin, { head: combined.head });
+            return "deleted";
+          } catch {
+            log("cleanup", "failed", begin, { head: combined.head });
             return "failed";
           }
         }));
       }
     }
-    if (validated.outcome === "dismiss") return true;
-    let escStatus = "";
-    if (validated.outcome === "unsure" || validated.outcome === "fix-and-unsure") {
-      const sameDestination = !!coordinator.threadId && !!notify.threadId &&
-        bareThreadId(coordinator.threadId) === bareThreadId(notify.threadId);
-      const fixLines = validated.fixes.length
-        ? ["Required fixes: " + validated.fixes.map((r: AdjudicationRuling) => r.id + ": " + r.reason).join("; ")]
-        : [];
-      const message = [
-        "[land · " + run.id + "] adjudication unsure (" + p.repo + " " + cfg.scope + ", PRs " + p.prs.join(", ") + ").",
-        "Outcome: refused" + (sameDestination ? " (combined end notice)" : "") + ".",
-        "Question: " + validated.question,
-        "Recommendation: " + validated.recommendation,
-        "Unsure findings: " + validated.unsures.map((r: AdjudicationRuling) => r.id + ": " + r.reason).join("; "),
-        ...fixLines,
-        "Next: answer or resolve the question, fix any listed defects, and re-run land. Replay: change replay " + p.change_id,
-      ].join("\n");
-      escStatus = yield* step("escalate-adjudication-" + cfg.scope, { returns: Schema.String }, effect(async () => {
-        const escStart = Date.now();
-        if (!coordinator.threadId) {
-          log("adjudicate", "skipped", escStart, {
-            action: "adjudication-escalation", scope: cfg.scope, reason: "no Coordinator thread id",
-            question: validated.question, recommendation: validated.recommendation,
-          });
-          return "skipped";
-        }
-        if (sameDestination) {
-          const sent = await endNoticeOnce(ownerRun, "land", run.id, {
-            run: p.change_id,
-            threadId: coordinator.threadId,
-            threadSource: coordinator.source,
-          }, { outcome: "refused", summary: message });
-          const info = lastNoticeInfo(p.change_id);
-          log("adjudicate", sent.ok ? "sent" : "failed", escStart, {
-            action: "adjudication-escalation", scope: cfg.scope, thread_id: coordinator.threadId,
-            combined: true, question: validated.question, recommendation: validated.recommendation,
-            ...info,
-          });
-          return sent.ok ? "sent-combined" : "failed-combined";
-        }
-        const sent = await sendToThread(ownerRun, coordinator.threadId, message);
-        log("adjudicate", sent.ok ? "sent" : "failed", escStart, {
-          action: "adjudication-escalation", scope: cfg.scope, thread_id: coordinator.threadId,
-          route: sent.route, combined: false, question: validated.question, recommendation: validated.recommendation,
-          ...(sent.detail ? { detail: sent.detail } : {}),
-        });
-        return sent.ok ? "sent" : "failed";
-      }));
-      if (escStatus === "sent-combined" || escStatus === "failed-combined") combinedNoticeSent = true;
-    }
-    yield* check("adjudication-decision-" + cfg.scope, "adjudication", async () => {
-      const parts: string[] = [];
-      if (validated.outcome === "fix" || validated.outcome === "fix-and-unsure") {
-        const label = cfg.scope === "compose" ? "Semantic conflict for compose" : "Address review findings for " + cfg.scope;
-        parts.push(label + ": " +
-          validated.fixes.map((r: AdjudicationRuling) => r.id + " (" + r.reason + ")").join("; "));
-      }
-      if (validated.outcome === "unsure" || validated.outcome === "fix-and-unsure") {
-        const note = escStatus === "sent" || escStatus === "sent-combined"
-          ? "escalated to Coordinator"
-          : "Coordinator escalation " + (escStatus || "not attempted");
-        parts.push("Adjudication unsure for " + cfg.scope + " (" + note + "): " +
-          validated.unsures.map((r: AdjudicationRuling) => r.id + " (" + r.reason + ")").join("; "));
-      }
-      throw Error(parts.join(" | "));
-    });
-    return false;
-  });
-  let reused = false;
-  const prLedgers: Array<{ pr: number; flags: Flag[]; reviewers: ReviewLedgerOutcome[] }> = [];
-  for (const r of reviews as Review[]) {
-    const units = hunks(r.diff);
-    const key = String(r.pr);
-    // Always compute active flags BEFORE cache lookup so a cache hit can never
-    // skip a newly raised flag on an identical diff.
-    const flags: Flag[] = yield* check("flag-" + key, "flag", async () => {
-      // PR Actions already run on push. Only the final composed SHA can satisfy the merge check.
-      const flags: Flag[] = [];
-      const begin = Date.now();
-      try {
-        const info = await io.helper("flag", []);
-        const prefix = intentBody(r.intent);
-        const { batches, oversized } = chunks(units, info.question + prefix, info.context_length);
-        const abstain = (ids: string[]) => log("flag", "abstain", begin, { pr: r.pr, reason: "oversized", hunks: ids, model: info.model });
-        for (const id of oversized) abstain([id]);
-        for (const batch of batches) {
-          const ids = batch.map(h => h.id);
-          const answer = await io.helper("flag", [], { model: info.model, text: prefix + batch.map(unitText).join("") });
-          if (answer.abstain) abstain(ids);
-          else {
-            if (answer.positive) flags.push({ id: "F" + (flags.length + 1), hunks: ids });
-            log("flag", "checked", begin, { pr: r.pr, model: info.model, cost_usd: answer.cost_usd });
-          }
-        }
-      } catch { log("flag", "abstain", begin, { pr: r.pr, reason: "unavailable" }); }
-      return flags;
-    });
-    if (failure) return refused();
-    const cacheState: {
-      cachedOutcomes: ReviewLedgerOutcome[];
-      pendingNames: string[];
-      misses: { name: string; reason: string }[];
-    } = yield* check("reuse-" + key, "review", async () => {
-      const cachedOutcomes: ReviewLedgerOutcome[] = [];
-      const pendingNames: string[] = [];
-      const misses: { name: string; reason: string }[] = [];
-      for (const seat of reviewers as Reviewer[]) {
-        const hit = io.cached(r, units, seat.name, seat.model, flags, principlesSha256);
-        if (hit.hit) {
-          cachedOutcomes.push({
-            reviewer: seat.name,
-            model: seat.model,
-            executedModel: hit.executedModel,
-            cached: true,
-            rows: hit.rows,
-            rulings: hit.rulings,
-            rowErrors: [],
-            confirmedFlags: [],
-          });
-        } else {
-          pendingNames.push(seat.name);
-          misses.push({ name: seat.name, reason: hit.reason });
-        }
-      }
-      return { cachedOutcomes, pendingNames, misses };
-    });
-    if (failure) return refused();
-    if (cacheState.cachedOutcomes.length) reused = true;
-    yield* check("reuse-log-" + key, "review", async () => {
-      for (const item of cacheState.cachedOutcomes) {
-        log("review", "reused", start, {
-          pr: r.pr, head: r.head, reviewer: item.reviewer, model: item.model,
-          executedModel: item.executedModel, cache: "hit", cache_reason: "all-inputs-match",
-        });
-      }
-      for (const miss of cacheState.misses) {
-        const seat = (reviewers as Reviewer[]).find(s => s.name === miss.name)!;
-        log("review", "cache-miss", start, {
-          pr: r.pr, head: r.head, reviewer: seat.name, model: seat.model,
-          cache: "miss", cache_reason: miss.reason,
-        });
-      }
-    });
-    if (failure) return refused();
-    const pending = (reviewers as Reviewer[]).filter(seat => cacheState.pendingNames.includes(seat.name));
-    if (!pending.length) {
-      prLedgers.push({ pr: r.pr, flags, reviewers: cacheState.cachedOutcomes });
-      continue;
-    }
-    const file = io.diffFile(r.pr);
-    const prompts = pending.map(seat => ({ seat, ...ledgerPrompt(r, units, seat.label, loaded.principles, io.principlesFile, file) }));
-    const stagedDiff = prompts.find(item => item.diff !== undefined)?.diff;
-    if (stagedDiff !== undefined) {
-      yield* check("stage-diff-" + key, "review", async () => {
-        if (!/^[\w-]+$/.test(p.change_id)) throw Error("Invalid change ID for staged review");
-        for (const item of prompts) {
-          if (item.diff !== undefined && item.brief.length >= 10_000) {
-            throw Error("Review intent and keys exceed the compact prompt limit");
-          }
-        }
-        fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-        fs.writeFileSync(file, stagedDiff, { mode: 0o600, flag: "wx" });
-      });
-      if (failure) return refused();
-    }
-    try {
-      const freshOutcomes = yield* Effect.all(prompts.map(({ seat, brief }) => Effect.gen(function* () {
-        const name = "ledger-" + key + "-" + seat.name;
-        const ledger = yield* judge(name, seat, brief, Ledger);
-        const validated = yield* attempt("validate-" + key + "-" + seat.name, "review", async () => {
-          const model = await observed(ledger, name, seat);
-          const errors = validateLedger(r.intent, units, ledger.value.rows);
-          log("review", "written", start, { pr: r.pr, reviewer: seat.name, model, head: r.head, failed: errors });
-          return { errors, model };
-        });
-        if (validated.reason) return { kind: "infra" as const, reviewer: seat.name, model: seat.model, reason: validated.reason };
-        let follow;
-        if (flags.length) follow = yield* judge("rule-" + key + "-" + seat.name, seat,
-          "Your ledger is recorded. Rule on each possible intent breach by id with a reason. " + JSON.stringify(flags),
-          Rulings, { threadId: ledger.thread.threadId });
-        const verdict = yield* attempt("review-" + key + "-" + seat.name, "review", async () => {
-          const rulings: Ruling[] = follow ? follow.value?.rulings : [];
-          if (follow) await observed(follow, "rule-" + key + "-" + seat.name, seat);
-          validateRulings(flags, rulings);
-          for (const ruling of rulings) log("review", ruling.ruling, start, {
-            action: "flag-ruling", pr: r.pr, reviewer: seat.name, ...ruling, hunks: flags.find(f => f.id === ruling.id)!.hunks,
-          });
-          const confirmedFlags = rulings.filter(item => item.ruling === "confirmed-new");
-          if (!validated.value.errors.length && !confirmedFlags.length) {
-            io.save(r, seat.name, seat.model, validated.value.model, ledger.value.rows, flags, rulings, principlesSha256);
-          }
-          return { rulings, confirmedFlags };
-        });
-        if (verdict.reason) return { kind: "infra" as const, reviewer: seat.name, model: seat.model, reason: verdict.reason };
-        return {
-          kind: "ok" as const,
-          reviewer: seat.name,
-          model: seat.model,
-          executedModel: validated.value.model,
-          cached: false,
-          rows: ledger.value.rows as Row[],
-          rulings: verdict.value.rulings as Ruling[],
-          rowErrors: validated.value.errors as string[],
-          confirmedFlags: verdict.value.confirmedFlags as Ruling[],
-        };
-      })), { concurrency: "unbounded" });
-      const infra = freshOutcomes.filter(item => item.kind === "infra");
-      if (infra.length) {
-        yield* check("review-all-" + key, "review", async () => {
-          throw Error("Incomplete review for #" + key + ": " +
-            infra.map(item => item.reviewer + " (" + item.model + ") " + item.reason).join("; "));
-        });
-        return refused();
-      }
-      const allOutcomes: ReviewLedgerOutcome[] = [
-        ...cacheState.cachedOutcomes,
-        ...freshOutcomes.filter(item => item.kind === "ok") as ReviewLedgerOutcome[],
-      ];
-      prLedgers.push({ pr: r.pr, flags, reviewers: allOutcomes });
-      const scope = "pr-" + key;
-      const findings: Finding[] = [];
-      for (const item of allOutcomes) {
-        for (const rowKey of item.rowErrors) {
-          const row = item.rows.find(x => x.key === rowKey);
-          findings.push({
-            id: findingId(scope, item.reviewer, "row", rowKey),
-            scope,
-            reviewer: item.reviewer,
-            model: item.model,
-            executedModel: item.executedModel,
-            kind: "row",
-            key: rowKey,
-            reason: row?.reason || "",
-            hunks: row?.hunks || [],
-          });
-        }
-        for (const flagRuling of item.confirmedFlags) {
-          const flag = flags.find(f => f.id === flagRuling.id);
-          findings.push({
-            id: findingId(scope, item.reviewer, "flag", flagRuling.id),
-            scope,
-            reviewer: item.reviewer,
-            model: item.model,
-            executedModel: item.executedModel,
-            kind: "flag",
-            key: flagRuling.id,
-            reason: flagRuling.reason,
-            hunks: flag?.hunks || [],
-          });
-        }
-      }
-      if (findings.length) {
-        const passed = yield* adjudicateScope({
-          scope,
-          pr: r.pr,
-          bar: r.bar,
-          pinnedHead: r.head,
-          pinsSummary: "PR #" + r.pr + " repo=" + p.repo + " base=" + loaded.base + " fork=" + r.fork + " head=" + r.head + " bar=" + r.bar,
-          intents: [r.intent],
-          diffText: units.map(unitText).join("\n"),
-          hunkIds: new Set(units.map(u => u.id)),
-          ledgersJson: JSON.stringify({ flags, reviewers: allOutcomes }),
-          findings,
-          uncheckedClaims: claimsFor([r], p.context),
-        });
-        if (!passed) return refused();
-      }
-    } finally {
-      if (stagedDiff !== undefined) {
-        yield* step("remove-diff-" + key, { returns: Schema.String }, effect(async () => {
-          try { fs.unlinkSync(file); return "deleted"; }
-          catch { return "failed"; }
-        }));
-      }
-    }
-  }
-  const required: Protection = yield* check("protection", "compose", () => io.protection(loaded.personal));
-  if (failure) return refused();
-  const combined: Combined = yield* check("compose", "compose", () => io.compose(pins, required, override ? loaded.base : undefined));
-  if (failure) return refused();
-  const needsJudge = reused || pins.length > 1 || combined.head !== pins[0].head || combined.base !== loaded.base || reviews.some((r: Review) => r.fork !== combined.base);
-  if (needsJudge) {
-    const composeOutcomes = yield* Effect.all((reviewers as Reviewer[]).map(seat => Effect.gen(function* () {
-      const name = "semantic-compose-" + seat.name;
-      const composition = yield* judge(name, seat, [
-        "Seat: Reviewer " + seat.label, "Read-only semantic conflict review. Do not edit or merge.",
-        "Inspect git -C " + JSON.stringify(p.projectPath) + " diff " + combined.base + " " + combined.head,
-        "and changes since each fork. Is this combined tree compatible with current main and every approved intent?",
-        ...reviews.map((r: Review) => r.fork + " " + r.head + " " + intentBody(r.intent)),
-      ].join("\n"), Judgment);
-      const checked = yield* attempt("validate-composition-" + seat.name, "compose", async () => {
-        const model = await observed(composition, name, seat);
-        if (typeof composition.value?.compatible !== "boolean" || typeof composition.value?.reason !== "string" || !composition.value.reason.trim()) {
-          throw Error("Malformed or blank-reason composition judgment for " + name);
-        }
-        log("compose", composition.value.compatible ? "compatible" : "conflict", start, {
-          action: "semantic-compose", reviewer: seat.name, model, reason: composition.value.reason,
-        });
-        return { model, compatible: composition.value.compatible as boolean, reason: composition.value.reason as string };
-      });
-      if (checked.reason) return { kind: "infra" as const, reviewer: seat.name, model: seat.model, reason: checked.reason };
-      return {
-        kind: "ok" as const,
-        reviewer: seat.name,
-        model: seat.model,
-        executedModel: checked.value.model,
-        compatible: checked.value.compatible,
-        reason: checked.value.reason,
-      };
-    })), { concurrency: "unbounded" });
-    const composeInfra = composeOutcomes.filter(item => item.kind === "infra");
-    if (composeInfra.length) {
-      yield* check("composition-all", "compose", async () => {
-        throw Error("Incomplete semantic composition review: " +
-          composeInfra.map(item => item.reviewer + " (" + item.model + ") " + item.reason).join("; "));
-      });
-      return refused();
-    }
-    const validCompose = composeOutcomes.filter(item => item.kind === "ok") as ComposeOutcome[];
-    const composeFindings: Finding[] = validCompose
-      .filter(item => !item.compatible)
-      .map(item => ({
-        id: findingId("compose", item.reviewer, "compose", "conflict"),
-        scope: "compose",
-        reviewer: item.reviewer,
-        model: item.model,
-        executedModel: item.executedModel,
-        kind: "compose",
-        key: "conflict",
-        reason: item.reason,
-        hunks: [],
-      }));
-    if (composeFindings.length) {
-      const combinedDiff: { diff: string; forkDiffs: Array<{ pr: number; fork: string; head: string; diff: string }> } = yield* check("compose-diff", "adjudication", async () => {
-        const diff = await io.gitRaw("diff", "--no-ext-diff", "--no-textconv", "--binary", "--full-index", combined.base, combined.head);
-        const forkDiffs = await Promise.all((reviews as Review[]).map(async r => ({
-          pr: r.pr,
-          fork: r.fork,
-          head: r.head,
-          diff: await io.gitRaw("diff", "--no-ext-diff", "--no-textconv", "--binary", "--full-index", r.fork, r.head),
-        })));
-        return { diff, forkDiffs };
-      });
-      if (failure) return refused();
-      const combinedUnits = combinedDiff.diff.startsWith("diff --git ") ? hunks(combinedDiff.diff) : [];
-      const diffParts = [
-        "COMBINED DIFF (" + combined.base + ".." + combined.head + "):\n" + combinedUnits.map(unitText).join("\n"),
-        ...combinedDiff.forkDiffs.map(f => "PR #" + f.pr + " FORK DIFF (" + f.fork + ".." + f.head + "):\n" + f.diff),
-      ];
-      const barLabel = loaded.personal ? "personal" : "shared";
-      const passed = yield* adjudicateScope({
-        scope: "compose",
-        pr: null,
-        bar: barLabel,
-        pinnedHead: combined.head,
-        pinsSummary: "COMPOSE repo=" + p.repo + " base=" + combined.base + " head=" + combined.head + " tree=" + combined.tree + " prs=" + p.prs.join(","),
-        intents: (reviews as Review[]).map(r => r.intent),
-        diffText: diffParts.join("\n\n"),
-        hunkIds: new Set(combinedUnits.map(u => u.id)),
-        ledgersJson: JSON.stringify({ prs: prLedgers, compose: validCompose }),
-        findings: composeFindings,
-        uncheckedClaims: claimsFor(reviews as Review[], p.context),
-      });
-      if (!passed) return refused();
-    }
-  }
-  const temporary = pins.length > 1 || combined.head !== pins[0].head;
-  let merged: string;
-  try {
-    const target = yield* check("integration", "compose", async () => {
-      if (override) {
-        if (combined.head !== override.head) throw Error("Override cannot authorize an integration head");
-        return pins[0];
-      }
-      return io.integrate(combined, pins, run.id);
-    });
-    if (failure) return refused();
-    yield* check("full-ci", "compose", async () => {
-      await io.ci(target, required, pins);
-      log("compose", "tested", start, { ...combined, pr: target.pr });
-    });
-    if (failure) return refused();
-    yield* check("premerge", "merge", async () => {
-      await io.premerge(target, combined, pins);
-      const latest = await io.protection(loaded.personal);
-      if (latest?.strict !== required?.strict || JSON.stringify(latest?.names) !== JSON.stringify(required?.names)) {
-        throw Error("Main protection changed. Restart land to compose and test again.");
-      }
-    });
-    if (failure) return refused();
-    if (!override) {
-      yield* check("publish-status", "merge", () =>
-        io.api("statuses/" + target.head, "-f", "context=land/reviewed", "-f", "state=success"));
-      if (failure) return refused();
-    }
-    merged = yield* check("merge", "merge", () => io.merge(target, combined, pins, override));
-    if (failure) return refused();
-  } finally {
-    if (temporary) {
-      yield* step("cleanup", { returns: Schema.String }, effect(async () => {
-        const begin = Date.now();
-        try {
-          await io.cleanup(run.id, combined.head);
-          log("cleanup", "deleted", begin, { head: combined.head });
-          return "deleted";
-        } catch {
-          log("cleanup", "failed", begin, { head: combined.head });
-          return "failed";
-        }
-      }));
-    }
-  }
-  yield* step("receipt", { returns: Schema.String }, effect(async () => {
-    log("result", override ? "approved" : "merged", start, receipt(merged, override || undefined));
-    return merged;
-  }));
-  mergedOk = true;
-  exitOutcome = "merged";
-  exitSummary = merged;
-  return { outcome: "merged", summary: merged };
+    yield* step("receipt", { returns: Schema.String }, effect(async () => {
+      log("result", override ? "approved" : "merged", start, receipt(merged, override || undefined));
+      return merged;
+    }));
+    mergedOk = true;
+    exitOutcome = "merged";
+    exitSummary = merged;
+    return { outcome: "merged", summary: merged };
   });
   return yield* Effect.ensuring(body, Effect.gen(function* () {
     yield* Effect.promise(async () => {
