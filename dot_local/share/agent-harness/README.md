@@ -334,7 +334,7 @@ inject comments or check them at write time. Artifact review stays on.
 
 [`seats/CONTRACT.md`](seats/CONTRACT.md) describes how the harnesses use `seats/seats.json`. Claude Code reads tool denials, skill selections and advisor settings through `.chezmoitemplates/fleet_seat`. Pi reads model defaults and thinking levels through `.chezmoitemplates/pi_settings_desired`.
 
-On personal hosts, chezmoi creates `~/.config/agent-harness/seat-models.json` once. Use `seat-models show` to list the configured seats and reviewers, and `seat-models validate` to check the table. Workflows read it through `seats/load-seat-models.ts`. The work profile has no seat model table.
+On personal hosts, chezmoi creates `~/.config/agent-harness/seat-models.json` once. Use `seat-models show` to list the configured seats and reviewers, and `seat-models check` to validate the table. Workflows read it through `seats/load-seat-models.ts`. The work profile has no seat model table.
 
 `seat-models` logs each action to `$XDG_STATE_HOME/agent-harness/seat-models.jsonl`, defaulting to `~/.local/state/agent-harness/seat-models.jsonl`. Run `python3 -m unittest discover -s tests/seat-models -v` to check both readers.
 

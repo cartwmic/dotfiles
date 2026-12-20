@@ -24,7 +24,7 @@ select ordinary Cursor, which takes an empty options array.
 - `seat-models show` lists the active seats and configured reviewers.
 - `seat-models get SEAT [--json]` reads one entry. Use `reviewers.NAME`
   for a reviewer listed by `show`.
-- `seat-models check` (alias `validate`) and `loadSeatModels()` in
+- `seat-models check` and `loadSeatModels()` in
   `load-seat-models.ts` reject missing or invalid tables. Workflows read
   the table at run time. Both readers use one policy revision per load.
 - `seat-models set SEAT --instance I --model M --effort E --label L`

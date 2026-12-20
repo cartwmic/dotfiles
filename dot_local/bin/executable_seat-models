@@ -11,7 +11,7 @@ with this command. chezmoi creates the file once, when it is missing, and never 
                                                   --effort is left out only for an instance whose harness has no effort option (cursor): its row gets
                                                   options [], and --effort is refused for it. Every other instance needs a valid --effort.
                                                   --label may be left out only when nothing changes; briefs print the label as the seat's model
-    seat-models check (alias validate)            the same rules the workflow loader applies; exit 1 with the reason
+    seat-models check                             the same rules the workflow loader applies; exit 1 with the reason
     seat-models undo                              swap the file with its .bak
 
 SEAT is a top-level seat (coordinator, lead, ...) or reviewers.NAME.
@@ -645,7 +645,7 @@ def main(argv=None):
     s.add_argument("--label", default=None, help="the label that briefs print for the seat; required when the model, effort or instance changes")
     for field in ("model", "instance", "effort", "label"):
         s.add_argument("--expect-" + field, default=None, help="refuse, writing nothing, unless the seat's current %s is this" % field)
-    sub.add_parser("check", aliases=["validate"], help="validate the file; exit 1 with the reason")
+    sub.add_parser("check", help="validate the file; exit 1 with the reason")
     sub.add_parser("undo", help="swap the file with its .bak")
     try:
         args = ap.parse_args(argv)
@@ -659,7 +659,7 @@ def main(argv=None):
         raise
     rec["action"] = args.command
     path = seat_path()
-    handlers = {"show": cmd_show, "get": cmd_get, "set": cmd_set, "check": cmd_check, "validate": cmd_check, "undo": cmd_undo}
+    handlers = {"show": cmd_show, "get": cmd_get, "set": cmd_set, "check": cmd_check, "undo": cmd_undo}
     try:
         if args.command in WRITERS:
             with table_lock(path):

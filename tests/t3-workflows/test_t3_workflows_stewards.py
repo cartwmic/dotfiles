@@ -988,11 +988,9 @@ class SeatModelsFile(unittest.TestCase):
         for seat in SEAT_NAMES:
             self.assert_selection(seat, self.models[seat])
 
-    def test_reviewers_default_to_opus_neon_and_astra(self):
+    def test_reviewers_default_to_opus_medium_and_gemini_neon_medium(self):
         reviewers = self.models["reviewers"]
-        self.assertEqual([r["name"] for r in reviewers], ["opus", "neon", "astra"])
-        self.assertEqual((reviewers[2]["instanceId"], reviewers[2]["model"], reviewers[2]["options"]),
-                         ("codex", "gpt-6.3-astra", [{"id": "reasoningEffort", "value": "high"}]))
+        self.assertEqual([r["name"] for r in reviewers], ["opus", "neon"])
         for r in reviewers:
             self.assert_selection(f"reviewers.{r['name']}", r)
         self.assertEqual((reviewers[0]["model"], reviewers[0]["options"]), ("claude-opus-5-5", [{"id": "effort", "value": "medium"}]))

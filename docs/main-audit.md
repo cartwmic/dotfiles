@@ -74,9 +74,9 @@ tests and for another home; the timer uses the defaults.
 
 **Owner ruling #6299** (2026-12-16, design-principles §13), quoted in full on the exit rule:
 
-> exit 0 when the findings are empty and every skipped target is in the reviewed set {models.json, pi-sub-bar-settings.json} (skipped <= EXPECTED_SKIPPED). Any other skipped target still exits 2, any drift still exits 1, and every run logs skipped_count and skipped_paths.
+> exit 0 when the findings are empty and every skipped target is in the reviewed set {models.json, pi-sub-bar-settings.json, codex-seat-manifest.json} (skipped <= EXPECTED_SKIPPED). Any other skipped target still exits 2, any drift still exits 1, and every run logs skipped_count and skipped_paths.
 
-The log's count key is `skipped_count` and the paths key is `skipped_paths`. A clean omarchy home skips exactly the two reviewed templates, so it exits 0.
+The Codex seat cleanup later retired `codex-seat-manifest.json`. The two remaining templates in `EXPECTED_SKIPPED` are `models.json` and `pi-sub-bar-settings.json`. A clean omarchy home skips only those two and exits 0. The log records `skipped_count` and `skipped_paths`.
 
 **What is not compared (skipped or left out):**
 
