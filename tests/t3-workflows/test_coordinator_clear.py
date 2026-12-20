@@ -19,8 +19,27 @@ from harness_lib import REPO, run_harness
 
 WORKFLOW = REPO / "dot_t3/workflows/coordinator-clear.ts"
 
+FIXTURE_JS = r"""
+function clearDatabase(db, flags, messages = []) {
+  const rows = [
+    ...Object.entries(flags).map(([run, on]) => on ? {run, freshContext:true} : {run}),
+    ...messages,
+  ];
+  execFileSync('sqlite3', ['-bail', db, `
+    CREATE TABLE fixture_rows(event TEXT);
+    INSERT INTO fixture_rows SELECT value FROM json_each(${sqlq(JSON.stringify(rows))});
+    CREATE VIEW orchestration_v2_projection_runs AS
+      SELECT event->>'$.run' run_id, event payload_json FROM fixture_rows WHERE event->>'$.run' IS NOT NULL;
+    CREATE VIEW orchestration_v2_projection_messages AS
+      SELECT event->>'$.thread' thread_id, event->>'$.role' role, event->>'$.at' created_at,
+             coalesce(event->>'$.streaming',0) streaming, event payload_json FROM fixture_rows
+      WHERE event->>'$.thread' IS NOT NULL;
+  `]);
+}
+"""
+
 # The pure helpers: the busy rule, the prompt and note checks, the scratch bypass, the skip count, the brief and the flag reader.
-HELPERS_JS = r"""
+HELPERS_JS = FIXTURE_JS + r"""
 runScenario(async () => {
   const { spawn } = require('node:child_process');
   const C = coordinatorClearMod;
@@ -111,7 +130,7 @@ runScenario(async () => {
 
   // the flag reader: read-only, and a run id that is not a plain id is refused before any query
   const db = path.join(dir, 'runs.sqlite');
-  execFileSync('sqlite3', [db, "CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, payload_json TEXT); INSERT INTO orchestration_v2_projection_runs VALUES ('run-3', '{\"freshContext\":true}'); INSERT INTO orchestration_v2_projection_runs VALUES ('run-4', '{}');"]);
+  clearDatabase(db, {'run-3':true, 'run-4':false});
   process.env.COORDINATOR_CLEAR_DB = db;
   same(await C.freshFlag('run-3'), '1', 'a fresh-context run reads 1');
   same(await C.freshFlag('run-4'), '', 'a run without the flag reads empty');
@@ -136,7 +155,7 @@ runScenario(async () => {
 """
 
 # The workflow, run through the stand-in. Each case is one run of the workflow against a fresh scripted thread and note.
-CASES_JS = r"""
+CASES_JS = FIXTURE_JS + r"""
 runScenario(async () => {
   const CO = 'mcp:test-coordinator';
   const WF = 'coordinator-clear';
@@ -161,11 +180,10 @@ runScenario(async () => {
     const bin = path.join(dir, 't3');
     fs.writeFileSync(bin, `#!/bin/sh\nCOORD_FAKE_DIR='${dir}' exec '${process.execPath}' '${path.join(dir, 't3.js')}'\n`, { mode: 0o755 });
     const db = path.join(dir, 'runs.sqlite');
-    const runRows = Object.entries(c.flags ?? {}).map(([id, on]) => `INSERT INTO orchestration_v2_projection_runs VALUES ('${id}', '${on ? '{"freshContext":true}' : '{}'}');`).join(' ');
-    execFileSync('sqlite3', [db, `CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, payload_json TEXT); ${runRows}`]);
-
+    clearDatabase(db, c.flags ?? {}, c.messages);
     process.env.ASK_OWNER_T3_BIN = bin;
-    process.env.COORDINATOR_CLEAR_DB = db;
+    process.env.COORDINATOR_CLEAR_MAIN_THREAD_ID = 'main';
+    process.env.COORDINATOR_CLEAR_DB = c.unreadable ? db + '.absent' : db;
     process.env.STEWARD_HOSTNAME = c.host ?? 'omarchy';
     if (c.switchOff) process.env.STEWARD_COORDINATOR_CLEAR = '0';
     else delete process.env.STEWARD_COORDINATOR_CLEAR;
@@ -310,6 +328,22 @@ runScenario(async () => {
   const otherHost = await runCase({ host: 'agent-host', note: NOTE }); cases += 1;
   same([otherHost.outcome, names(otherHost)], ['skipped-disabled', []], 'a host the approval does not list runs nothing');
 
+  // Only a posted reply in Main can retire an FYI. The update agent sees which bullets to keep.
+  const oldNote = '## Unsent FYIs\n- A small update.\n- Another update.\n';
+  const posted = {thread:'main', role:'assistant', at:new Date().toISOString(), text:'Another update.'};
+  const messages = [
+    {...posted, thread:'other'}, {...posted, role:'user'}, {...posted, streaming:1},
+    {...posted, at:'2020-01-01T00:00:00Z'}, {...posted, text:'Digest [6b143223]'},
+  ];
+  const brief = async (unreadable) => (await runCase({oldNote, messages, unreadable})).calls[0].opts.brief;
+  const sent = await brief(false);
+  same(sent.includes('Drop only verified FYI IDs: 6b143223.'), true, 'delivered in Main');
+  same(sent.includes('Keep intact FYI IDs: ec18118a.'), true, 'other messages do not count');
+  same(sent.includes('ec18118a: Another update.'), true, 'the coordinator can identify the original bullet');
+  const failed = await brief(true);
+  same(failed.includes('Drop only verified FYI IDs: none.'), true, 'no proof on read failure');
+  same(failed.includes('Keep intact FYI IDs: 6b143223, ec18118a.'), true, 'keep both bullets');
+
   script.reply = savedReply;
   script.fails = savedFails;
   process.env.ASK_OWNER_T3_BIN = savedBin;
@@ -344,6 +378,24 @@ runScenario(async () => {
 
 
 class CoordinatorClearTests(unittest.TestCase):
+    def test_fyi_delivery_requires_a_later_matching_reply(self):
+        result = run_harness("clear-fyi-delivery", r"""
+const {parseUnsentFyis, deliveredFyiIds} = coordinatorClearMod;
+const fyis = parseUnsentFyis('- outside\n## Unsent FYIs\n- A   small\n  update.\n* Another update.\n## More\n- outside');
+same(fyis, [{id:'6b143223', text:'A small update.'}, {id:'ec18118a', text:'Another update.'}], 'digest ids');
+same(parseUnsentFyis('## Unsent FYIs\n- None.'), [], 'no FYIs');
+const at = '2026-12-19T20:00:00Z';
+const match = (text, createdAt='2026-12-19T20:00:01Z') => deliveredFyiIds(fyis, [{text, createdAt}], at);
+same(match('6b143223', '2026-12-19T19:59:59Z'), [], 'before');
+same(match('A small update.', at), [], 'equal');
+same(match('FYI [6b143223]'), ['6b143223'], 'id');
+same(match('Digest: A small\n update.'), ['6b143223'], 'exact normalized text');
+same(match('Digest printed 6b143223cc'), [], 'unrelated longer hash');
+same(match('Digest ran locally.'), [], 'no delivery evidence');
+console.log(JSON.stringify({ok:true}));
+""")
+        self.assertTrue(result["ok"])
+
     def test_the_checks_that_decide_a_clear(self):
         data = run_harness("coordinator-clear-helpers", HELPERS_JS)
         self.assertTrue(data["ok"])

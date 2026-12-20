@@ -12,10 +12,12 @@
 // A scratch run (payload `allowScratchWhenDisabled: true` with a thread and a state file that are not the real ones) still runs while the switch is off; the real Coordinator never can.
 //
 // Written so tests/t3-workflows/ts_loader.js can load it: every helper the tests call is `export function`, and the imports are the workflow_clients and seats helpers it needs.
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as timers from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { appendWorkflowRow, readThreadId, t3Bin, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
@@ -119,6 +121,74 @@ export function mtimeOf(filePath: string): number {
   } catch {
     return 0;
   }
+}
+
+type Fyi = { id: string; text: string };
+type MainReply = { createdAt: string; text: string };
+const normalize = (text: string) => text.trim().replace(/\s+/g, " ");
+
+// Match coordinator-digest's bullet boundaries and whitespace before hashing.
+export function parseUnsentFyis(note: string): Fyi[] {
+  const bullets: string[] = [];
+  let inside = false;
+  for (const line of note.split(/\r?\n/)) {
+    if (!inside) {
+      inside = /^##\s+Unsent\s+FYIs\s*$/i.test(line);
+      continue;
+    }
+    if (/^##\s/.test(line)) break;
+    const bullet = /^\s*[-*+]\s+(.*)$/.exec(line);
+    if (bullet) bullets.push(bullet[1]);
+    else if (bullets.length) bullets[bullets.length - 1] += " " + line;
+  }
+  return bullets.map(normalize)
+    .filter(text => text && !/^(none|nothing|n\/a)\.*$/i.test(text))
+    .map(text => ({ id: createHash("sha256").update(text).digest("hex").slice(0, 8), text }));
+}
+
+export function deliveredFyiIds(fyis: Fyi[], mainReplies: MainReply[], stateMtimeIso: string): string[] {
+  const since = Date.parse(stateMtimeIso);
+  const replies = mainReplies.filter(r => Date.parse(r.createdAt) > since).map(r => normalize(r.text));
+  return fyis.filter(({ id, text }) => {
+    const token = new RegExp(`\\b${id}\\b`);
+    return replies.some(reply => token.test(reply) || reply.includes(text));
+  }).map(fyi => fyi.id);
+}
+
+function mainThreadId(): string {
+  const override = process.env.COORDINATOR_CLEAR_MAIN_THREAD_ID?.trim();
+  if (override) return override;
+  const decision = fs.readFileSync(path.join(os.homedir(), ".t3/workflows/decision.ts"), "utf8");
+  return /^const MAIN_THREAD_ID\s*=\s*"([A-Za-z0-9._:-]+)"/m.exec(decision)?.[1] ?? "";
+}
+
+async function readMainReplies(since: string): Promise<MainReply[]> {
+  const id = mainThreadId();
+  if (!/^[A-Za-z0-9._:-]+$/.test(id)) return [];
+  const sql = `SELECT created_at AS createdAt, json_extract(payload_json, '$.text') AS text
+    FROM orchestration_v2_projection_messages
+    WHERE thread_id = '${id}' AND role = 'assistant' AND streaming = 0
+      AND json_type(payload_json, '$.text') = 'text'
+      AND julianday(created_at) > julianday('${since}');`;
+  const result = await readProjection(sql, ["-json"]);
+  return result.code === 0 && result.stdout.trim() ? JSON.parse(result.stdout) : [];
+}
+
+async function prepareUpdateBrief(statePath: string, runKey: string, beforeMtimeMs: number): Promise<string> {
+  let fyis: Fyi[] = [];
+  let delivered: string[] = [];
+  try {
+    fyis = parseUnsentFyis(fs.readFileSync(statePath, "utf8"));
+    if (fyis.length && beforeMtimeMs) {
+      const since = new Date(beforeMtimeMs).toISOString();
+      const replies = await readMainReplies(since);
+      if (mtimeOf(statePath) === beforeMtimeMs) delivered = deliveredFyiIds(fyis, replies, since);
+    }
+  } catch {
+    // Missing note, unreadable Main or malformed data: no proof of delivery.
+  }
+  const keep = fyis.map(fyi => fyi.id).filter(id => !delivered.includes(id));
+  return buildUpdateBrief(statePath, runKey, delivered, keep, fyis);
 }
 
 // ---- the thread, as `t3 thread show --messages N --json` gives it ----
@@ -237,14 +307,17 @@ export function updateMarker(runKey: string): string {
   return `[coordinator-clear:${runKey}]`;
 }
 
-export function buildUpdateBrief(statePath: string, runKey: string): string {
+export function buildUpdateBrief(statePath: string, runKey: string, delivered: string[] = [], keep: string[] = [], fyis: Fyi[] = []): string {
   const tmp = `${statePath}.tmp`;
   return [
     `${updateMarker(runKey)} Scheduled context clear: write your hand-over note now, before the clear.`,
     `Write ${statePath} in one Bash call, atomically: cat <<'STATE_EOF' > ${shQuote(tmp)} && mv ${shQuote(tmp)} ${shQuote(statePath)}`,
     `then the note, then STATE_EOF on its own line. The note is at most ${MAX_STATE_LINES} lines and holds only what T3 does not:`,
     "1. standing instructions Michael gave you in chat;",
-    "2. unsent FYIs not yet delivered in a coordinator-digest reply (drop every FYI already delivered);",
+    "2. Preserve the ## Unsent FYIs bullets verbatim unless verified below. A local or redirected digest does not count as delivery.",
+    `Drop only verified FYI IDs: ${delivered.join(", ") || "none"}.`,
+    `Keep intact FYI IDs: ${keep.join(", ") || "none"}. Keep all unlisted bullets too. Do not add IDs to the note.`,
+    ...fyis.map(fyi => `${fyi.id}: ${fyi.text}`),
     "3. conversations in flight.",
     "No open items: those live in open-items.json and in T3. If all three sections are empty, write `# Coordinator State` and `None.`, never a blank file.",
     "Then reply with one line: `STATE updated: <line count> lines`.",
@@ -279,13 +352,18 @@ export function readThreadState(threadId: string, messageLimit: number): Promise
   });
 }
 
+function readProjection(sql: string, options: string[] = []) {
+  const db = process.env.COORDINATOR_CLEAR_DB || path.join(os.homedir(), ".t3/userdata/statev2.sqlite");
+  const uri = pathToFileURL(db).href + "?mode=ro";
+  return runIntentCommand("sqlite3", ["-readonly", "-cmd", ".timeout 3000", ...options, uri, sql], { timeout: 20_000 });
+}
+
 // The `freshContext` flag T3 wrote on the run: "1" for a fresh-context run, "" for a run without it, "unreadable" when the database cannot be read. Read-only.
 // It waits up to 3 s for a write lock to clear, as stewards.ts's live reads of statev2.sqlite do (`.timeout 3000`); the turn has just started, so T3 may be writing.
 export function freshFlag(runId: string): Promise<string> {
   if (!/^[A-Za-z0-9%:._-]{1,300}$/.test(runId)) return Promise.resolve("unreadable");
-  const db = process.env.COORDINATOR_CLEAR_DB || path.join(os.homedir(), ".t3/userdata/statev2.sqlite");
   const sql = `SELECT coalesce(json_extract(payload_json,'$.freshContext'),'') FROM orchestration_v2_projection_runs WHERE run_id = '${runId}';`;
-  return runIntentCommand("sqlite3", ["-readonly", "-cmd", ".timeout 3000", db, sql], { timeout: 20_000 }).then((res: { code: number | null; stdout: string }) => (res.code !== 0 ? "unreadable" : res.stdout.trim()));
+  return readProjection(sql).then((res) => (res.code !== 0 ? "unreadable" : res.stdout.trim()));
 }
 
 // ---- the workflow ----
@@ -380,7 +458,10 @@ workflow(
 
     const marker = updateMarker(runKey);
     const freshMessage = buildFreshContextMessage(statePath, runKey);
-    const updated = yield* agent.try("update-state", { thread: { threadId }, brief: buildUpdateBrief(statePath, runKey), timeout: UPDATE_TIMEOUT });
+    const brief = yield* step("prepare-update-brief", { returns: Schema.String }, Effect.gen(function* () {
+      return yield* Effect.promise(() => prepareUpdateBrief(statePath, runKey, idle.beforeMtimeMs));
+    }));
+    const updated = yield* agent.try("update-state", { thread: { threadId }, brief, timeout: UPDATE_TIMEOUT });
 
     const check = yield* step("check-state-file", { returns: CheckS }, Effect.gen(function* () {
       if (updated.outcome !== "done") {
