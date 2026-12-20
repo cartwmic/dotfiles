@@ -130,7 +130,9 @@ async function alertWaiting(fingerprint: string, deterministic: string): Promise
     const text = t3QuestionsFile ? fs.readFileSync(t3QuestionsFile, "utf8")
       : await runText(t3Bin, ["workflow", "questions", "--json"], { timeout: 5_000 });
     const questions: { runId: string; name: string; request: { title: string; data?: { fingerprint?: string } } }[] = JSON.parse(text);
+    if (!Array.isArray(questions)) throw Error("expected an array of open questions");
     const alerts = questions.filter(q => q.name === "watchdog-alert");
+    if (alerts.some(q => typeof q.runId !== "string" || !q.runId.trim())) throw Error("watchdog-alert requires a non-empty runId");
     const match = alerts.find(q => q.request.data?.fingerprint === fingerprint);
     if (match) return match.runId;
 
@@ -141,6 +143,9 @@ async function alertWaiting(fingerprint: string, deterministic: string): Promise
       if (!prefix || legacy.request.title !== (prefix + deterministic).slice(0, 280)) continue;
       try {
         const { run, steps } = JSON.parse(await runText(t3Bin, ["workflow", "show", legacy.runId, "--json"], { timeout: 5_000 }));
+        if (!run || typeof run !== "object" || typeof run.workflow !== "string" || typeof run.status !== "string") {
+          throw Error("expected a run with string workflow and status");
+        }
         if (run.workflow !== "watchdog-hourly" || run.status !== "waiting") continue;
         const saved = steps.find((s: { name: string }) => s.name === "scan-recent-logs")?.result;
         if (typeof saved?.details !== "string") throw Error("missing scan details");
@@ -150,6 +155,7 @@ async function alertWaiting(fingerprint: string, deterministic: string): Promise
         if (alertFingerprint(summary, details) === fingerprint) return legacy.runId;
       } catch (err) {
         lookupFailure(`cannot read run ${legacy.runId}`, err);
+        return undefined;
       }
     }
   } catch (err) {

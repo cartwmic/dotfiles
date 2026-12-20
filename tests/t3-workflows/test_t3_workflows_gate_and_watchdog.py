@@ -170,6 +170,48 @@ script.replayJournal = {'scan-recent-logs':{...long,workflowFailures:1,candidate
 same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'truncated legacy title hides a different count');
 """ + WATCHDOG_END)
 
+    def test_unreadable_alert_lookup_never_suppresses_a_card_or_coordinator_notice(self):
+        run_harness("watchdog-unreadable-alert", WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+await runAsync(WD, {});
+const scan = {...script.journal['scan-recent-logs'], candidateCount:1, sourceErrors:1, details:'source-error ledger: unavailable'};
+script.replayJournal = {'scan-recent-logs':scan};
+await runAsync(WD, {});
+const {name,opts} = asks[0];
+const legacy = runId => ({runId,name,request:{title:opts.title}});
+const saved = {run:{workflow:WD,status:'waiting'},steps:[{name:'scan-recent-logs',result:scan}]};
+const showFile = path.join(tmpRoot,'first-run.json');
+delete process.env.WATCHDOG_T3_QUESTIONS_FILE;
+process.env.WATCHDOG_T3_BIN = fakeBin('lookup', `case "$*" in
+  "workflow questions --json") cat '${openQuestionsFile}' ;;
+  "workflow show first --json") cat '${showFile}' ;;
+  "workflow show matching --json") echo '${JSON.stringify(saved)}' ;;
+  *) exit 1 ;; esac`);
+const check = async (label, questions) => {
+  fs.writeFileSync(openQuestionsFile, JSON.stringify(questions));
+  const rows = wdRows().length, sent = sends().length, opened = asks.length;
+  same((await runAsync(WD, {})).result.outcome, 'alerted:ack', label);
+  same(wdRows().slice(rows).filter(r => r.outcome==='dedup-unavailable').length, 1, label+' logged');
+  same(asks.slice(opened).map(a => a.name), ['watchdog-alert'], label+' card');
+  same(sends().slice(sent).map(s => s.args[2]), ['coord-thread'], label+' Coordinator notice');
+};
+const pair = [legacy('first'),legacy('matching')];
+await check('failed first lookup before a match', pair);
+fs.writeFileSync(showFile, JSON.stringify({...saved,run:{workflow:WD,status:'completed'}}));
+same((await runAsync(WD, {})).result.outcome, 'deduped', 'a readable completed run permits the later match');
+same(wdRows().at(-1).matchedRunId, 'matching', 'second run matched through the CLI');
+await check('non-array question list', {});
+for (const runId of [undefined,'','  ',42]) {
+  await check('invalid question run ID '+String(runId), [{name,runId,request:opts}]);
+}
+for (const run of [{workflow:WD},{workflow:WD,status:1},{status:'waiting'},{workflow:1,status:'waiting'},null]) {
+  fs.writeFileSync(showFile, JSON.stringify({...saved,run}));
+  await check('invalid run '+JSON.stringify(run), pair);
+}
+""" + WATCHDOG_END)
+
     def test_retired_signals_are_silent(self):
         run_harness("retired-signals", WATCHDOG_SETUP + r"""
 reset();
