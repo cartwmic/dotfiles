@@ -136,6 +136,8 @@ script.reply=(name,opts)=>{
  const evidence=JSON.parse(command('python3',path.join(repoRoot,'tests/t3-workflows/land_backend.py'),planThreads.get(thread).model,adjFault));
  event('agent',{id:curRunId, name, thread, turn,...evidence});
  if (name.startsWith('adjudicate-')) {
+   assert(!opts.thread, 'adjudication requires a fresh thread');
+   assert.equal(opts.interactionMode, 'plan', 'adjudication requires plan mode');
    assert.equal(opts.model.model, seatModels.lead.model);
    const packetLine = opts.brief.split('\n').find(l => l.startsWith('Adjudication packet: '));
    const packetText = packetLine ? fs.readFileSync(packetLine.slice('Adjudication packet: '.length), 'utf8') : opts.brief;
@@ -998,6 +1000,27 @@ const legacyMiss = await land();
 assert.equal(legacyMiss.outcome, 'merged');
 assert(legacyMiss.agents.includes('ledger-7-' + first.name));
 assert(legacyMiss.trace.some(r => r.outcome === 'cache-miss' && r.cache_reason === 'legacy-missing-fields'));
+
+// Diff, model, intent, confirmed-new ruling, and reviewer isolation misses.
+for (const [reason, patch] of [
+  ['diff', e => ({ ...e, diff: e.diff + '\n' })],
+  ['model', e => ({ ...e, model: 'other-model' })],
+  ['intent', e => ({ ...e, intentSha256: '0'.repeat(64) })],
+  ['flag-failed', e => ({ ...e, rulings: e.rulings.map(r => ({ ...r, ruling: 'confirmed-new' })) })],
+]) {
+  const fresh = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+  fs.writeFileSync(cacheFile, JSON.stringify(patch(fresh)));
+  const res = await land();
+  assert.equal(res.outcome, 'merged');
+  assert(res.agents.includes('ledger-7-' + first.name), reason);
+  assert(res.trace.some(r => r.outcome === 'cache-miss' && r.cache_reason === reason), reason);
+}
+process.env.SEAT_MODELS_PATH = seatFile(m => m.reviewers = [first, second]);
+const otherSeat = await land();
+assert.equal(otherSeat.outcome, 'merged');
+assert(!otherSeat.agents.includes('ledger-7-' + first.name));
+assert(otherSeat.agents.includes('ledger-7-' + second.name));
+assert(otherSeat.trace.some(r => r.reviewer === second.name && r.outcome === 'cache-miss' && r.cache_reason === 'missing'));
 """)
 
     def test_executable_change_forwards_notify_thread_id(self):

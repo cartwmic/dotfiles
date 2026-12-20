@@ -109,7 +109,8 @@ to print that change's log records in append order.
    per finding, plus nonblank `question` and `recommendation` if and only
    if any ruling is `unsure` (else both `""`). `dismiss` requires at least
    one pinned evidence reference (hunk ID, pinned `path:line` verified via
-   `git show <head>:<path>`, obligation key, or resolved decision ID);
+   `git show <head>:<path>`, obligation key, or resolved decision ID
+   (`decisionIds`, reserved in v1 until callers populate it));
    dismissing an `intent-*` or `exclusion-*` row requires both that exact
    key and counterevidence (`H<n>` or pinned `path:line`) proving the
    reviewer's claim false. Genuine departures or trade-offs must be `fix`
