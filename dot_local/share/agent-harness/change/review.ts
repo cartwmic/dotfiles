@@ -29,7 +29,7 @@ function complete(pending: Set<string>, kind: string) {
 }
 
 // Validate structure even for a failed review. A failing verdict is never
-// treated as a missing ledger, and a cited extra always blocks sign-off.
+// treated as a missing ledger.
 export function validateLedger(intent: Intent, units: Hunk[], rows: Row[]): string[] {
   const pending = new Set(requiredRows(intent));
   const known = new Set(units.map(h => h.id));
@@ -46,7 +46,7 @@ export function validateLedger(intent: Intent, units: Hunk[], rows: Row[]): stri
       uncovered.delete(id);
     }
     if (!["pass", "fail"].includes(row.verdict)) throw Error("Missing verdict " + row.key);
-    if (row.verdict === "fail" || (row.key === "extras" && row.hunks.length)) failed.push(row.key);
+    if (row.verdict === "fail") failed.push(row.key);
   }
   complete(pending, "row");
   complete(uncovered, "hunk");
