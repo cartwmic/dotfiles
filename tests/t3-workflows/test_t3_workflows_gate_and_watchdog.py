@@ -8,7 +8,7 @@ import os
 import unittest
 
 import node_worker  # noqa: E402
-from harness_lib import WATCHDOG, WATCHDOG_SETUP, WATCHDOG_END, run_harness, workflow_source  # noqa: E402
+from harness_lib import WATCHDOG, WATCHDOG_SETUP, WATCHDOG_END, run_harness  # noqa: E402
 
 
 class T3WorkflowsTests(unittest.TestCase):
@@ -133,25 +133,6 @@ fs.writeFileSync(verdictFile, JSON.stringify(okVerdict));
 script.replayJournal = {'scan-recent-logs':scan};
 same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'expired alert no longer blocks');
 same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'answered alert no longer blocks');
-// A pre-upgrade card has no fingerprint. Its summary alone cannot identify the failed source.
-const saved = {run:{workflow:WD,status:'waiting'},steps:[{name:'scan-recent-logs',result:scan}]};
-process.env.WATCHDOG_T3_BIN = fakeBin('show-legacy', `[ "$*" = "workflow show old --json" ] || exit 1\necho '${JSON.stringify(saved)}'`);
-fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:'old',name:card.name,request:{title:card.opts.title}}]));
-same((await runAsync(WD, {})).result.outcome, 'deduped', 'matching legacy scan');
-const other = {...saved, steps:[{name:'scan-recent-logs',result:{...scan,details:'source-error ledger: bad data'}}]};
-process.env.WATCHDOG_T3_BIN = fakeBin('show-both', `case "$3" in
-  other) echo '${JSON.stringify(other)}' ;;
-  old) echo '${JSON.stringify(saved)}' ;;
-  *) exit 1 ;; esac`);
-fs.writeFileSync(openQuestionsFile, JSON.stringify(['other','old'].map(runId => ({runId,name:card.name,request:{title:card.opts.title}}))));
-same((await runAsync(WD, {})).result.outcome, 'deduped', 'only the second legacy scan matches');
-same(wdRows().at(-1).matchedRunId, 'old', 'matched second legacy card');
-fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:'old',name:card.name,request:{title:'NOT NOTIFIED: '+card.opts.title}}]));
-same((await runAsync(WD, {})).result.outcome, 'deduped', 'legacy notice failure prefix');
-script.replayJournal = {'scan-recent-logs':scan, 'semantic-triage':{...verdict,ok:false,detail:'triage timed out'}};
-same((await runAsync(WD, {})).result.outcome, 'deduped', 'same legacy evidence despite failed triage');
-script.replayJournal = {'scan-recent-logs':{...scan,details:'source-error ledger: invalid JSON'}};
-same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'different legacy evidence');
 fs.writeFileSync(openQuestionsFile, 'unavailable');
 same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'an unreadable list cannot silence an alert');
 const unavailable = () => wdRows().filter(r => r.outcome==='dedup-unavailable').at(-1).detail;
@@ -159,15 +140,6 @@ same(/SyntaxError|JSON/.test(unavailable()), true, 'malformed question list diag
 fs.rmSync(openQuestionsFile);
 same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'missing list cannot silence an alert');
 same(/ENOENT/.test(unavailable()), true, 'file error distinguished from malformed JSON');
-const long = {...scan, sourceErrors:0, mainAlerts:1, details:'dotfiles: RED '+ 'x'.repeat(300)};
-script.replayJournal = {'scan-recent-logs':long};
-const prior = {...saved, steps:[{name:'scan-recent-logs',result:long}]};
-process.env.WATCHDOG_T3_BIN = fakeBin('show-long', `echo '${JSON.stringify(prior)}'`);
-const title = ('NOT NOTIFIED: Watchdog [warn, suggests investigate]: '+long.details).slice(0,280);
-fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:'long',name:card.name,request:{title}}]));
-same((await runAsync(WD, {})).result.outcome, 'deduped', 'prefix counts toward the 280-character display limit');
-script.replayJournal = {'scan-recent-logs':{...long,workflowFailures:1,candidateCount:2}};
-same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'truncated legacy title hides a different count');
 """ + WATCHDOG_END)
 
     def test_unreadable_alert_lookup_never_suppresses_a_card_or_coordinator_notice(self):
@@ -180,15 +152,10 @@ const scan = {...script.journal['scan-recent-logs'], candidateCount:1, sourceErr
 script.replayJournal = {'scan-recent-logs':scan};
 await runAsync(WD, {});
 const {name,opts} = asks[0];
-const legacy = runId => ({runId,name,request:{title:opts.title}});
-const saved = {run:{workflow:WD,status:'waiting'},steps:[{name:'scan-recent-logs',result:scan}]};
-const showFile = path.join(tmpRoot,'first-run.json');
+const matching = {name,runId:'matching',request:opts};
 delete process.env.WATCHDOG_T3_QUESTIONS_FILE;
-process.env.WATCHDOG_T3_BIN = fakeBin('lookup', `case "$*" in
-  "workflow questions --json") cat '${openQuestionsFile}' ;;
-  "workflow show first --json") cat '${showFile}' ;;
-  "workflow show matching --json") echo '${JSON.stringify(saved)}' ;;
-  *) exit 1 ;; esac`);
+process.env.WATCHDOG_T3_BIN = fakeBin('lookup', `[ "$*" = "workflow questions --json" ] || exit 1
+cat '${openQuestionsFile}'`);
 const check = async (label, questions) => {
   fs.writeFileSync(openQuestionsFile, JSON.stringify(questions));
   const rows = wdRows().length, sent = sends().length, opened = asks.length;
@@ -197,18 +164,19 @@ const check = async (label, questions) => {
   same(asks.slice(opened).map(a => a.name), ['watchdog-alert'], label+' card');
   same(sends().slice(sent).map(s => s.args[2]), ['coord-thread'], label+' Coordinator notice');
 };
-const pair = [legacy('first'),legacy('matching')];
-await check('failed first lookup before a match', pair);
-fs.writeFileSync(showFile, JSON.stringify({...saved,run:{workflow:WD,status:'completed'}}));
-same((await runAsync(WD, {})).result.outcome, 'deduped', 'a readable completed run permits the later match');
-same(wdRows().at(-1).matchedRunId, 'matching', 'second run matched through the CLI');
+fs.writeFileSync(openQuestionsFile, JSON.stringify([{name:'other'},matching]));
+same((await runAsync(WD, {})).result.outcome, 'deduped', 'valid match through the CLI');
+same(wdRows().at(-1).matchedRunId, 'matching', 'matching run logged');
 await check('non-array question list', {});
-for (const runId of [undefined,'','  ',42]) {
-  await check('invalid question run ID '+String(runId), [{name,runId,request:opts}]);
+for (const bad of [42, null, [], {}, {name:null}, {name:1}]) {
+  await check('invalid question '+JSON.stringify(bad), [bad,matching]);
 }
-for (const run of [{workflow:WD},{workflow:WD,status:1},{status:'waiting'},{workflow:1,status:'waiting'},null]) {
-  fs.writeFileSync(showFile, JSON.stringify({...saved,run}));
-  await check('invalid run '+JSON.stringify(run), pair);
+await check('malformed question after match', [matching,42]);
+for (const runId of [undefined,'','  ',42]) {
+  await check('invalid question run ID '+String(runId), [{name,runId,request:opts},matching]);
+}
+for (const request of [undefined,null,[],42,{data:null},{data:[]},{data:42},{data:{fingerprint:42}}]) {
+  await check('invalid request '+JSON.stringify(request), [{name,runId:'first',request},matching]);
 }
 """ + WATCHDOG_END)
 
@@ -548,32 +516,20 @@ same(audits().pop().checked, 3, 'ISO from watchdog.env');
 """ + WATCHDOG_END)
 
     def test_scan_step_returns_keep_every_new_field_optional_and_the_quiet_text_out(self):
-        """A run saved before a change must still resume: every key of `scan-recent-logs` `returns` after the 13 old required ones is wrapped in Schema.optionalKey.
-        Generic on purpose: a future unwrapped field fails it too. Only the ids of the quiet threads are journaled."""
-        import re
-
-        source = workflow_source("watchdog.ts")
-        # A reader of a saved scan also names it. Inspect the step declaration.
-        start = re.search(r'\bstep\(\s*"scan-recent-logs"\s*,', source).end()
-        block = source[source.index("returns: Schema.Struct({", start):]
-        # the struct body: from its opening brace to the matching close, counting nested braces and parentheses
-        depth, end = 0, 0
-        for i, ch in enumerate(block[len("returns: Schema.Struct(") :], start=len("returns: Schema.Struct(")):
-            depth += ch in "({"
-            depth -= ch in ")}"
-            if depth == 0:
-                end = i
-                break
-        body = block[len("returns: Schema.Struct(") : end]
-        keys = re.findall(r"^          (\w+): (.*?),?$", body, flags=re.M)
-        old = ["enabled", "errorsLastHour", "workflowFailures", "crashedRuns", "notifyFailures", "traceErrors", "planeSyncFailures", "planeSyncStale", "linksExpiring", "missedWakes", "incompleteApprovals", "candidateCount", "details"]
-        self.assertEqual([k for k, _ in keys[: len(old)]], old, "the 13 required keys are the fixed old ones")
-        for name, value in keys[len(old) :]:
-            self.assertTrue(value.startswith("Schema.optionalKey("), f"{name} must be Schema.optionalKey(...) so an older saved run still decodes")
-        names = [k for k, _ in keys]
-        self.assertIn("quietItems", names)
-        for dead in ("quiet", "quietThreads", "quietToJudge", "quietInfo", "quietLeft"):
-            self.assertNotIn(dead, names, f"{dead} is written to the scan row inside the step, not journaled")
+        run_harness("watchdog-scan-schema", WATCHDOG_SETUP + r"""
+reset();
+await runAsync(WD, {});
+const schema = stepReturns['scan-recent-logs'];
+const original = ['enabled','errorsLastHour','workflowFailures','crashedRuns','notifyFailures','traceErrors',
+  'planeSyncFailures','planeSyncStale','linksExpiring','missedWakes','incompleteApprovals','candidateCount','details'];
+same(Object.keys(schema).filter(key => schema[key]._opt === undefined).sort(), original.sort(),
+  'only the original fields can be required when resuming an older run');
+same(Object.keys(schema.quietItems._opt._arr).sort(), ['msgId','quietMinutes','step','threadId'],
+  'quiet items contain identifiers and timing only');
+for (const key of ['quiet','quietThreads','quietToJudge','quietInfo','quietLeft']) {
+  same(key in schema, false, key+' must stay out of the journal');
+}
+""" + WATCHDOG_END)
 
 
 def tearDownModule():
