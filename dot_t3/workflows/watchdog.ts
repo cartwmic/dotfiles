@@ -121,37 +121,64 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function lookupFailure(err: unknown): void {
+// Validate the whole list before accepting a match, including entries after it.
+export function matchOpenAlerts(questions: unknown, fingerprint: string) {
+  if (!Array.isArray(questions)) throw Error("expected an array of open questions");
+  let matchedRunId: string | undefined;
+  const legacy: { runId: string; title: string }[] = [];
+  for (const q of questions) {
+    if (!isRecord(q) || typeof q.name !== "string") throw Error("expected a question with a string name");
+    if (q.name !== "watchdog-alert") continue;
+    if (typeof q.runId !== "string" || !q.runId.trim()) throw Error("watchdog-alert requires a non-empty runId");
+    if (!isRecord(q.request)) throw Error("watchdog-alert requires a request object");
+    const { data, title } = q.request;
+    if (data !== undefined && !isRecord(data)) throw Error("watchdog-alert data must be an object");
+    const key = data?.fingerprint;
+    if (key !== undefined && typeof key !== "string") throw Error("watchdog-alert fingerprint must be a string");
+    if (!key) {
+      if (typeof title !== "string") throw Error("expected a legacy watchdog-alert title");
+      legacy.push({ runId: q.runId, title });
+    } else if (key === fingerprint) {
+      matchedRunId ??= q.runId;
+    }
+  }
+  return { matchedRunId, legacy };
+}
+
+function lookupFailure(source: string, err: unknown): void {
   // JSON parser messages can quote private question text.
   const reason = err instanceof SyntaxError ? "SyntaxError: malformed JSON" : String(err);
-  appendWorkflowLog("watchdog-hourly", "dedup-unavailable", `cannot read open questions: ${reason.slice(0, 200)}`);
+  appendWorkflowLog("watchdog-hourly", "dedup-unavailable", `${source}: ${reason.slice(0, 200)}`);
 }
 
 // T3 lists only unanswered questions. A failed lookup must never hide an alert.
-async function alertWaiting(fingerprint: string): Promise<string | undefined> {
+async function alertWaiting(fingerprint: string, deterministic: string): Promise<string | undefined> {
   const { t3Bin, t3QuestionsFile } = watchdogPaths();
   try {
     const text = t3QuestionsFile ? fs.readFileSync(t3QuestionsFile, "utf8")
       : await runText(t3Bin, ["workflow", "questions", "--json"], { timeout: 5_000 });
-    const questions: unknown = JSON.parse(text);
-    if (!Array.isArray(questions)) throw Error("expected an array of open questions");
-    // A malformed entry anywhere in the list invalidates even an earlier match.
-    let matchedRunId: string | undefined;
-    for (const q of questions) {
-      if (!isRecord(q) || typeof q.name !== "string") throw Error("expected a question with a string name");
-      if (q.name !== "watchdog-alert") continue;
-      if (typeof q.runId !== "string" || !q.runId.trim()) throw Error("watchdog-alert requires a non-empty runId");
-      if (!isRecord(q.request)) throw Error("watchdog-alert requires a request object");
-      const { data } = q.request;
-      if (data === undefined) continue;
-      if (!isRecord(data)) throw Error("watchdog-alert data must be an object");
-      if (data.fingerprint === undefined) continue;
-      if (typeof data.fingerprint !== "string") throw Error("watchdog-alert fingerprint must be a string");
-      if (data.fingerprint === fingerprint) matchedRunId ??= q.runId;
+    const { matchedRunId, legacy } = matchOpenAlerts(JSON.parse(text), fingerprint);
+    if (matchedRunId) return matchedRunId;
+
+    // A matching title can be truncated and its triage can differ. Check the full saved scan.
+    for (const { runId, title } of legacy) {
+      const prefix = title.match(/^(?:NOT NOTIFIED: )?Watchdog (?:\[[^\]]+\]|\(triage unavailable\)): /)?.[0];
+      let reason = "title mismatch";
+      if (prefix && title === (prefix + deterministic).slice(0, 280)) {
+        try {
+          const shown = await runText(t3Bin, ["workflow", "show", runId, "--json"], { timeout: 5_000 });
+          const skip = legacySkipReason(JSON.parse(shown), fingerprint);
+          if (!skip) return runId;
+          reason = skip;
+        } catch (err) {
+          lookupFailure(`cannot read run ${runId}`, err);
+          return undefined;
+        }
+      }
+      appendWorkflowLog("watchdog-hourly", "dedup-legacy-skip", reason, { legacyRunId: runId });
     }
-    return matchedRunId;
   } catch (err) {
-    lookupFailure(err);
+    lookupFailure("cannot read open questions", err);
   }
 }
 
@@ -480,7 +507,7 @@ workflow(
       "notify-coordinator-card",
       { returns: Schema.Struct({ ok: Schema.Boolean, matchedRunId: Schema.optionalKey(Schema.String) }) },
       Effect.gen(function* () {
-        const matchedRunId = yield* Effect.promise(() => alertWaiting(fingerprint));
+        const matchedRunId = yield* Effect.promise(() => alertWaiting(fingerprint, deterministic));
         if (matchedRunId) {
           appendWorkflowLog("watchdog-hourly", "deduped", title, { fingerprint, matchedRunId });
           return { ok: true, matchedRunId };
@@ -545,3 +572,21 @@ workflow(
     return { outcome, errorsLastHour: check.errorsLastHour, candidateCount: check.candidateCount, triage: triage.ok ? "ok" : "failed" };
   }),
 );
+
+// Only a readable waiting run with the same scan can stand in for a new alert.
+export function legacySkipReason(shown: unknown, fingerprint: string): string | undefined {
+  if (!isRecord(shown)) throw Error("expected a workflow response");
+  const { run, steps } = shown;
+  if (!isRecord(run)) throw Error("expected a run object");
+  if (typeof run.workflow !== "string" || !run.workflow.trim() ||
+      typeof run.status !== "string" || !run.status.trim()) throw Error("expected non-blank workflow and status");
+  if (!Array.isArray(steps)) throw Error("expected an array of steps");
+  if (run.workflow !== "watchdog-hourly") return "different workflow";
+  if (run.status !== "waiting") return "run no longer waiting";
+  const saved = steps.find(s => s?.name === "scan-recent-logs")?.result;
+  if (typeof saved?.details !== "string") throw Error("missing scan details");
+  const details = saved.details ? saved.details.split("\n") : [];
+  const summary = summarizeCandidates({ ...saved, details, agentCheckErrors: saved.errorsLastHour,
+    mainAlerts: saved.mainAlerts ?? 0, cardReadbackFailures: saved.cardReadbackFailures ?? 0 });
+  if (alertFingerprint(summary, details) !== fingerprint) return "different scan";
+}

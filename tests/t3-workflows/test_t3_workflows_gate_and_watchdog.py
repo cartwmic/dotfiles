@@ -8,7 +8,7 @@ import os
 import unittest
 
 import node_worker  # noqa: E402
-from harness_lib import WATCHDOG, WATCHDOG_SETUP, WATCHDOG_END, run_harness  # noqa: E402
+from harness_lib import WATCHDOG, WATCHDOG_SETUP, WATCHDOG_END, run_harness, workflow_source  # noqa: E402
 
 
 class T3WorkflowsTests(unittest.TestCase):
@@ -133,6 +133,26 @@ fs.writeFileSync(verdictFile, JSON.stringify(okVerdict));
 script.replayJournal = {'scan-recent-logs':scan};
 same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'expired alert no longer blocks');
 same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'answered alert no longer blocks');
+// A pre-upgrade card has no fingerprint. Its summary alone cannot identify the failed source.
+const saved = {run:{workflow:WD,status:'waiting'},steps:[{name:'scan-recent-logs',result:scan}]};
+process.env.WATCHDOG_T3_BIN = fakeBin('show-legacy', `[ "$*" = "workflow show old --json" ] || exit 1\necho '${JSON.stringify(saved)}'`);
+fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:'old',name:card.name,request:{title:card.opts.title}}]));
+same((await runAsync(WD, {})).result.outcome, 'deduped', 'matching legacy scan');
+const other = {...saved, steps:[{name:'scan-recent-logs',result:{...scan,details:'source-error ledger: bad data'}}]};
+process.env.WATCHDOG_T3_BIN = fakeBin('show-both', `case "$3" in
+  other) echo '${JSON.stringify(other)}' ;;
+  old) echo '${JSON.stringify(saved)}' ;;
+  *) exit 1 ;; esac`);
+fs.writeFileSync(openQuestionsFile, JSON.stringify(['other','old'].map(runId => ({runId,name:card.name,request:{title:card.opts.title}}))));
+same((await runAsync(WD, {})).result.outcome, 'deduped', 'only the second legacy scan matches');
+same(wdRows().at(-1).matchedRunId, 'old', 'matched second legacy card');
+same(wdRows().filter(r => r.outcome==='dedup-legacy-skip').at(-1).detail, 'different scan', 'distinct scan logged');
+fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:'old',name:card.name,request:{title:'NOT NOTIFIED: '+card.opts.title}}]));
+same((await runAsync(WD, {})).result.outcome, 'deduped', 'legacy notice failure prefix');
+script.replayJournal = {'scan-recent-logs':scan, 'semantic-triage':{...verdict,ok:false,detail:'triage timed out'}};
+same((await runAsync(WD, {})).result.outcome, 'deduped', 'same legacy evidence despite failed triage');
+script.replayJournal = {'scan-recent-logs':{...scan,details:'source-error ledger: invalid JSON'}};
+same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'different legacy evidence');
 fs.writeFileSync(openQuestionsFile, 'unavailable');
 same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'an unreadable list cannot silence an alert');
 const unavailable = () => wdRows().filter(r => r.outcome==='dedup-unavailable').at(-1).detail;
@@ -140,7 +160,64 @@ same(/SyntaxError|JSON/.test(unavailable()), true, 'malformed question list diag
 fs.rmSync(openQuestionsFile);
 same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'missing list cannot silence an alert');
 same(/ENOENT/.test(unavailable()), true, 'file error distinguished from malformed JSON');
+const long = {...scan, sourceErrors:0, mainAlerts:1, details:'dotfiles: RED '+ 'x'.repeat(300)};
+script.replayJournal = {'scan-recent-logs':long};
+const prior = {...saved, steps:[{name:'scan-recent-logs',result:long}]};
+process.env.WATCHDOG_T3_BIN = fakeBin('show-long', `echo '${JSON.stringify(prior)}'`);
+const title = ('NOT NOTIFIED: Watchdog [warn, suggests investigate]: '+long.details).slice(0,280);
+fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:'long',name:card.name,request:{title}}]));
+same((await runAsync(WD, {})).result.outcome, 'deduped', 'prefix counts toward the 280-character display limit');
+script.replayJournal = {'scan-recent-logs':{...long,workflowFailures:1,candidateCount:2}};
+same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'truncated legacy title hides a different count');
 """ + WATCHDOG_END)
+
+    def test_open_alerts_validate_the_entire_list_before_accepting_a_match(self):
+        run_harness("watchdog-open-alerts", r"""
+const assert = require('node:assert/strict');
+const match = questions => watchdogMod.matchOpenAlerts(questions, 'key');
+const name = 'watchdog-alert', runId = 'first', request = {data:{fingerprint:'key'}};
+const matching = {name,runId,request};
+const legacy = {name,runId:'old',request:{title:'Watchdog'}};
+same(match([{name:'other'},legacy,matching]), {matchedRunId:runId,legacy:[{runId:'old',title:'Watchdog'}]}, 'valid list');
+same(match([{name,runId,request:{data:{fingerprint:'other'}}}]).matchedRunId, undefined, 'different evidence');
+assert.throws(() => match({}), /array/);
+for (const bad of [42,null,[],{},{name:null},{name:1}]) {
+  assert.throws(() => match([bad,matching]), /name/);
+}
+assert.throws(() => match([matching,42]), /name/);
+for (const id of [undefined,null,'','  ',42]) {
+  assert.throws(() => match([{name,runId:id,request},matching]), /runId/);
+}
+for (const value of [undefined,null,[],42,'text']) {
+  assert.throws(() => match([{name,runId,request:value},matching]), /request/);
+}
+for (const data of [null,[],42,'text']) {
+  assert.throws(() => match([{name,runId,request:{data}},matching]), /data/);
+}
+for (const fingerprint of [null,[],{},42,false]) {
+  assert.throws(() => match([{name,runId,request:{data:{fingerprint}}},matching]), /fingerprint/);
+}
+assert.throws(() => match([{name,runId,request:{}},matching]), /title/);
+console.log(JSON.stringify({ok:true}));
+""")
+
+    def test_legacy_lookup_distinguishes_malformed_runs_from_readable_skips(self):
+        run_harness("watchdog-legacy-run", r"""
+const assert = require('node:assert/strict');
+const skip = shown => watchdogMod.legacySkipReason(shown, 'key');
+const waiting = {workflow:'watchdog-hourly',status:'waiting'};
+for (const bad of [null,42,[],{}]) assert.throws(() => skip({run:bad,steps:[]}), /run object|workflow/);
+for (const key of ['workflow','status']) {
+  for (const value of [undefined,null,1,'','  ']) {
+    assert.throws(() => skip({run:{...waiting,[key]:value},steps:[]}), /workflow and status/);
+  }
+}
+for (const steps of [undefined,null,{}]) assert.throws(() => skip({run:waiting,steps}), /array of steps/);
+assert.throws(() => skip({run:waiting,steps:[]}), /scan details/);
+same(skip({run:{...waiting,workflow:'other'},steps:[]}), 'different workflow', 'unrelated run');
+same(skip({run:{...waiting,status:'completed'},steps:[]}), 'run no longer waiting', 'completed run');
+console.log(JSON.stringify({ok:true}));
+""")
 
     def test_unreadable_alert_lookup_never_suppresses_a_card_or_coordinator_notice(self):
         run_harness("watchdog-unreadable-alert", WATCHDOG_SETUP + r"""
@@ -152,10 +229,15 @@ const scan = {...script.journal['scan-recent-logs'], candidateCount:1, sourceErr
 script.replayJournal = {'scan-recent-logs':scan};
 await runAsync(WD, {});
 const {name,opts} = asks[0];
-const matching = {name,runId:'matching',request:opts};
+const legacy = runId => ({runId,name,request:{title:opts.title}});
+const saved = {run:{workflow:WD,status:'waiting'},steps:[{name:'scan-recent-logs',result:scan}]};
+const showFile = path.join(tmpRoot,'first-run.json');
 delete process.env.WATCHDOG_T3_QUESTIONS_FILE;
-process.env.WATCHDOG_T3_BIN = fakeBin('lookup', `[ "$*" = "workflow questions --json" ] || exit 1
-cat '${openQuestionsFile}'`);
+process.env.WATCHDOG_T3_BIN = fakeBin('lookup', `case "$*" in
+  "workflow questions --json") cat '${openQuestionsFile}' ;;
+  "workflow show first --json") cat '${showFile}' ;;
+  "workflow show matching --json") echo '${JSON.stringify(saved)}' ;;
+  *) exit 1 ;; esac`);
 const check = async (label, questions) => {
   fs.writeFileSync(openQuestionsFile, JSON.stringify(questions));
   const rows = wdRows().length, sent = sends().length, opened = asks.length;
@@ -164,20 +246,24 @@ const check = async (label, questions) => {
   same(asks.slice(opened).map(a => a.name), ['watchdog-alert'], label+' card');
   same(sends().slice(sent).map(s => s.args[2]), ['coord-thread'], label+' Coordinator notice');
 };
+const matching = {name,runId:'matching',request:opts};
 fs.writeFileSync(openQuestionsFile, JSON.stringify([{name:'other'},matching]));
 same((await runAsync(WD, {})).result.outcome, 'deduped', 'valid match through the CLI');
 same(wdRows().at(-1).matchedRunId, 'matching', 'matching run logged');
-await check('non-array question list', {});
-for (const bad of [42, null, [], {}, {name:null}, {name:1}]) {
-  await check('invalid question '+JSON.stringify(bad), [bad,matching]);
+await check('malformed question before a match', [42,matching]);
+const pair = [legacy('first'),legacy('matching')];
+await check('failed first lookup before a match', pair);
+for (const run of [{workflow:' ',status:'waiting'},{workflow:WD,status:''}]) {
+  fs.writeFileSync(showFile, JSON.stringify({...saved,run}));
+  await check('blank run field before a match '+JSON.stringify(run), pair);
 }
-await check('malformed question after match', [matching,42]);
-for (const runId of [undefined,'','  ',42]) {
-  await check('invalid question run ID '+String(runId), [{name,runId,request:opts},matching]);
-}
-for (const request of [undefined,null,[],42,{data:null},{data:[]},{data:42},{data:{fingerprint:42}}]) {
-  await check('invalid request '+JSON.stringify(request), [{name,runId:'first',request},matching]);
-}
+fs.writeFileSync(showFile, JSON.stringify({...saved,run:{workflow:WD,status:'completed'}}));
+const unrelated = {...legacy('unrelated'),request:{title:'Other alert'}};
+fs.writeFileSync(openQuestionsFile, JSON.stringify([unrelated,...pair]));
+same((await runAsync(WD, {})).result.outcome, 'deduped', 'readable skips permit the later match');
+same(wdRows().at(-1).matchedRunId, 'matching', 'second legacy run matched through the CLI');
+same(wdRows().filter(r => r.outcome==='dedup-legacy-skip').map(r => [r.legacyRunId,r.detail]),
+     [['unrelated','title mismatch'],['first','run no longer waiting']], 'legacy skips explained');
 """ + WATCHDOG_END)
 
     def test_retired_signals_are_silent(self):
@@ -242,7 +328,6 @@ process.env.WATCHDOG_LEDGER_BIN = fakeBin('unknown-thread', `case "$2" in
  workstreams) echo '[{"name":"waiting","pane":"t3:unknown"}]' ;;
  asks) echo '[]' ;;
 esac`);
-process.env.WATCHDOG_T3_DB = path.join(tmpRoot, 'missing-t3.sqlite');
 process.env.WATCHDOG_T3_BIN = fakeBin('unreadable-thread', 'exit 2');
 const unknown = await watchdogMod.scanCandidates(now);
 if (!unknown.details.some(d => d.includes('thread-read ledger:waiting'))) fail('missing unreadable thread evidence');
@@ -516,20 +601,31 @@ same(audits().pop().checked, 3, 'ISO from watchdog.env');
 """ + WATCHDOG_END)
 
     def test_scan_step_returns_keep_every_new_field_optional_and_the_quiet_text_out(self):
-        run_harness("watchdog-scan-schema", WATCHDOG_SETUP + r"""
-reset();
-await runAsync(WD, {});
-const schema = stepReturns['scan-recent-logs'];
-const original = ['enabled','errorsLastHour','workflowFailures','crashedRuns','notifyFailures','traceErrors',
-  'planeSyncFailures','planeSyncStale','linksExpiring','missedWakes','incompleteApprovals','candidateCount','details'];
-same(Object.keys(schema).filter(key => schema[key]._opt === undefined).sort(), original.sort(),
-  'only the original fields can be required when resuming an older run');
-same(Object.keys(schema.quietItems._opt._arr).sort(), ['msgId','quietMinutes','step','threadId'],
-  'quiet items contain identifiers and timing only');
-for (const key of ['quiet','quietThreads','quietToJudge','quietInfo','quietLeft']) {
-  same(key in schema, false, key+' must stay out of the journal');
-}
-""" + WATCHDOG_END)
+        """A run saved before a change must still resume: every key of `scan-recent-logs` `returns` after the 13 old required ones is wrapped in Schema.optionalKey.
+        Generic on purpose: a future unwrapped field fails it too. Only the ids of the quiet threads are journaled."""
+        import re
+
+        source = workflow_source("watchdog.ts")
+        start = source.index('"scan-recent-logs"')
+        block = source[source.index("returns: Schema.Struct({", start):]
+        # the struct body: from its opening brace to the matching close, counting nested braces and parentheses
+        depth, end = 0, 0
+        for i, ch in enumerate(block[len("returns: Schema.Struct(") :], start=len("returns: Schema.Struct(")):
+            depth += ch in "({"
+            depth -= ch in ")}"
+            if depth == 0:
+                end = i
+                break
+        body = block[len("returns: Schema.Struct(") : end]
+        keys = re.findall(r"^          (\w+): (.*?),?$", body, flags=re.M)
+        old = ["enabled", "errorsLastHour", "workflowFailures", "crashedRuns", "notifyFailures", "traceErrors", "planeSyncFailures", "planeSyncStale", "linksExpiring", "missedWakes", "incompleteApprovals", "candidateCount", "details"]
+        self.assertEqual([k for k, _ in keys[: len(old)]], old, "the 13 required keys are the fixed old ones")
+        for name, value in keys[len(old) :]:
+            self.assertTrue(value.startswith("Schema.optionalKey("), f"{name} must be Schema.optionalKey(...) so an older saved run still decodes")
+        names = [k for k, _ in keys]
+        self.assertIn("quietItems", names)
+        for dead in ("quiet", "quietThreads", "quietToJudge", "quietInfo", "quietLeft"):
+            self.assertNotIn(dead, names, f"{dead} is written to the scan row inside the step, not journaled")
 
 
 def tearDownModule():
