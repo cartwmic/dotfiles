@@ -578,10 +578,9 @@ def main():
         ap.error("--split N must be a positive integer")
     if args.shards and not (args.shards[0].isdigit() and int(args.shards[0]) > 0):
         ap.error("--shards N must be a positive integer")
-    wf_thread = None
     wf_lines = []
-    wf_error = []
-    wf_done = [False]
+    wf_exec = None
+    wf_future = None
     if pool_shard:
         if change or pool_shard not in {f"{n}/{LINUX_LEGS}" for n in range(1, LINUX_LEGS + 1)}:
             ap.error(f"invalid CI_POOL_SHARD: {pool_shard}")
@@ -592,14 +591,8 @@ def main():
             print(f"FAIL {SHARD_DIR}: {exc}")
             return 1
         if leg in WORKFLOW_LEGS:
-            def _run_wf():
-                try:
-                    run_workflow_shard(WORKFLOW_LEGS[leg], emit=wf_lines.append)
-                    wf_done[0] = True
-                except BaseException as exc:
-                    wf_error.append(exc)
-            wf_thread = threading.Thread(target=_run_wf)
-            wf_thread.start()
+            wf_exec = cf.ThreadPoolExecutor(max_workers=1)
+            wf_future = wf_exec.submit(run_workflow_shard, WORKFLOW_LEGS[leg], wf_lines.append)
         if leg != 1:
             args.per_test = []
             # Browser tests create their scratch log at import. Use fresh interpreters
@@ -612,16 +605,18 @@ def main():
             args.split = [(str(HOSTED_PARTS[spec]), spec) for spec in args.suites if spec in HOSTED_PARTS]
             args.suites = [spec for spec in args.suites if spec not in HOSTED_PARTS]
         print(f"Linux shard {pool_shard}: {args.suites}, split {args.split}", flush=True)
+    wf_exc = None
     try:
         pool_rc = _run_pool(args, change)
     finally:
-        if wf_thread is not None:
-            wf_thread.join()
-    for line in wf_lines:
-        print(line)
-    if wf_error or (wf_thread is not None and not wf_done[0]):
-        err = wf_error[0] if wf_error else "workflow shard exited without completing"
-        print(f"FAIL {SHARD_DIR}: {type(err).__name__}: {err}" if wf_error and not isinstance(err, (ValueError, ShardFail, RuntimeError)) else f"FAIL {SHARD_DIR}: {err}")
+        if wf_exec is not None:
+            wf_exec.shutdown(wait=True)
+            wf_exc = wf_future.exception()
+            for line in wf_lines:
+                print(line)
+            if wf_exc is not None:
+                print(f"FAIL {SHARD_DIR}: {type(wf_exc).__name__}: {wf_exc}")
+    if wf_exc is not None:
         return 1
     return pool_rc
 

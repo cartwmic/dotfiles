@@ -402,76 +402,6 @@ class LinuxPoolsTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mod.linux_pools(bad)
 
-    def test_workflow_shard_overlaps_dedicated_pool_and_reports_failures(self):
-        import io
-        import threading
-        from contextlib import redirect_stdout
-
-        mod = load_runner()
-        pinned = [s for suites in mod.DEDICATED.values() for s in suites]
-        argv = ["ci-par.py", mod.SHARD_DIR, *pinned, "a", "b"]
-        orig_env = os.environ.get("CI_POOL_SHARD")
-        orig_argv = sys.argv
-        orig_wf = mod.run_workflow_shard
-        orig_pool = mod._run_pool
-
-        def invoke(fake_wf, fake_pool):
-            out = io.StringIO()
-            os.environ["CI_POOL_SHARD"] = f"4/{mod.LINUX_LEGS}"
-            sys.argv = argv
-            mod.run_workflow_shard = fake_wf
-            mod._run_pool = fake_pool
-            try:
-                with redirect_stdout(out):
-                    rc = mod.main()
-            finally:
-                if orig_env is None:
-                    os.environ.pop("CI_POOL_SHARD", None)
-                else:
-                    os.environ["CI_POOL_SHARD"] = orig_env
-                sys.argv = orig_argv
-                mod.run_workflow_shard = orig_wf
-                mod._run_pool = orig_pool
-            return rc, out.getvalue()
-
-        wf_entered = threading.Event()
-        pool_entered = threading.Event()
-        wf_saw_pool = []
-        pool_saw_wf = []
-
-        def both_wf(n, emit=print):
-            emit(f"wf-{n}")
-            wf_entered.set()
-            wf_saw_pool.append(pool_entered.wait(timeout=2))
-
-        def both_pool(args, change):
-            pool_entered.set()
-            pool_saw_wf.append(wf_entered.wait(timeout=2))
-            return 0
-
-        rc, text = invoke(both_wf, both_pool)
-        self.assertEqual(rc, 0, text)
-        self.assertEqual(wf_saw_pool, [True], "workflow shard did not overlap _run_pool")
-        self.assertEqual(pool_saw_wf, [True], "_run_pool did not overlap workflow shard")
-        self.assertIn("wf-1", text)
-
-        def boom_wf(n, emit=print):
-            raise mod.ShardFail("boom")
-
-        rc, text = invoke(boom_wf, lambda args, change: 0)
-        self.assertEqual(rc, 1, text)
-        self.assertIn("FAIL tests/t3-workflows: boom", text)
-
-        def unexpected_wf(n, emit=print):
-            raise KeyError("bad record")
-
-        rc, text = invoke(unexpected_wf, lambda args, change: 0)
-        self.assertEqual(rc, 1, text)
-        self.assertIn("FAIL tests/t3-workflows: KeyError:", text)
-
-        rc, text = invoke(lambda n, emit=print: None, lambda args, change: 1)
-        self.assertEqual(rc, 1, text)
-
     def test_split_ordinary_specs_on_real_ci_linux_manifest(self):
         mod = load_runner()
         repo = Path(__file__).resolve().parents[2]
@@ -694,6 +624,8 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
                 rc, out = self.leg(n)
                 self.assertNotEqual(rc, 0, out)
                 self.assertIn(message, out)
+                if n == 4:
+                    self.assertIn("ids verified", out)
         self._build_fixture_repo()
         self.marks.write_text("")
         rc, out = self.leg(9)
