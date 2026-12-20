@@ -202,8 +202,10 @@ README:2
         replies = {"precision": {"cleared": ["1", "2"]}, "recall": {"cleared": ["1", "2", "3"]}}
         current = dict(previous, sections={"1": "same", "2": "new", "3": "same"})
         self.assertEqual(cached_sections(current, previous, replies), ["1"])
-        replies_three = {**replies, "review-astra": {"cleared": ["2", "3"]}}
-        self.assertEqual(cached_sections(current, previous, replies_three), [])
+        replies_three = {**replies, "review-astra": {"cleared": ["1", "2", "3"]}}
+        self.assertEqual(cached_sections(current, previous, replies_three), ["1"])
+        replies_three_drop = {**replies, "review-astra": {"cleared": ["2", "3"]}}
+        self.assertEqual(cached_sections(current, previous, replies_three_drop), [])
         self.assertEqual(cached_sections(dict(current, scope="B"), previous, replies), [])
         self.assertEqual(cached_sections(dict(current, sources={"file": "new"}), previous, replies), [])
 
@@ -217,7 +219,7 @@ README:2
             "precision": dict(reader="r1", model="gemini-4-neon", verdict="pass", file_sha256="fp", sources=[], cleared=["1"], findings=[]),
             "recall": dict(reader="r2", model="gpt-6.3-astra", verdict="pass", file_sha256="fp", sources=[], cleared=["1"], findings=[]),
         }
-        with self.assertRaisesRegex(ValueError, "Missing eligible reviewer"):
+        with self.assertRaisesRegex(ValueError, r"Missing eligible reviewer.*review-<name>"):
             list(validate_judgments(r3, two, ["alice"]))
         three_fail = {
             **two,
@@ -240,6 +242,32 @@ README:2
         verdict = json.loads(self.vouch("verify", "--json", f).stdout)
         self.assertFalse(verdict["sign_off"])
         self.assertIn("review-extra", verdict["failed"], verdict)
+        # Verify missing distinct third model is refused by judge (logged) and blocks verify when recorded directly
+        f2 = self.write("missing-third.md")
+        rm = json.loads(self.vouch("check", f2, "--by", "alice", "--writer-model", "opus",
+                                   "--reviewer-models", json.dumps(["gemini-4-neon", "gpt-6.3-astra", "google/gemini-2.5-pro"]),
+                                   "--json").stdout)
+        two_for_f2 = {
+            "precision": dict(reader="r1", model="gemini-4-neon", verdict="pass", file_sha256=rm["sha256"], sources=[], cleared=["1"], findings=[]),
+            "recall": dict(reader="r2", model="gpt-6.3-astra", verdict="pass", file_sha256=rm["sha256"], sources=[], cleared=["1"], findings=[]),
+        }
+        refused = inproc.run(VOUCH, "judge", f2, "--submission", rm["submission"], input=json.dumps(two_for_f2),
+                             env=self.env, cwd=self.work, isolated=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("google/gemini-2.5-pro", refused.stderr)
+        last_log = self.log_rows()[-1]
+        self.assertEqual((last_log["action"], last_log["outcome"]), ("judge", "error"))
+        self.assertIn("google/gemini-2.5-pro", last_log["reason"])
+        # Directly append passing precision & recall records to prove verify catches the missing third model too.
+        rec_path = self.work / ".vouch/records.jsonl"
+        with rec_path.open("a", encoding="utf-8") as fh:
+            for check, model in (("precision", "gemini-4-neon"), ("recall", "gpt-6.3-astra")):
+                fh.write(json.dumps({"t": "check", "kind": "judgment", "check": check, "passed": True,
+                                     "by": "r-" + check, "model": model, "fp": rm["sha256"],
+                                     "submission": rm["submission"], "cleared": ["1"], "findings": []}) + "\n")
+        verdict2 = json.loads(self.vouch("verify", "--json", f2).stdout)
+        self.assertFalse(verdict2["sign_off"])
+        self.assertIn("reviewer:google/gemini-2.5-pro", verdict2["lacking"], verdict2)
 
     def test_markdown_totals_and_breakdown(self):
         from vouch.vouch_check import arithmetic

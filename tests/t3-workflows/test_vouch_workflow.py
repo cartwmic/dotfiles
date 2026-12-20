@@ -177,6 +177,7 @@ script.reply = name => name === 'review-third'
   : pass();
 const blocked = await submit({ writer: 'opusdoc', writerModel: 'openai/gpt-6.3-astra' });
 same(blocked.calls.map(c => c.name).sort(), ['precision', 'recall', 'review-third'], 'all three reviewers run');
+same(allCalls.at(-1), { n: 3, concurrency: 'unbounded' }, 'parallel execution');
 same([blocked.result.passed, verify().sign_off], [false, false], 'third reviewer failure blocks sign-off');
 same(blocked.result.findings.map(f => f.detail), ['third reviewer caught omission'], 'finding preserved');
 script.reply = pass;

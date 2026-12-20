@@ -327,4 +327,4 @@ def validate_judgments(receipt, judgments, writers):
                    cleared=sorted(cleared), findings=findings)
     missing_models = [m for m in (receipt.get("reviewer_models") or []) if same_person(m) not in covered_models]
     if missing_models:
-        raise ValueError(f"Missing eligible reviewer(s): {', '.join(missing_models)}")
+        raise ValueError(f"Missing eligible reviewer(s): {', '.join(missing_models)}. Submit each extra reviewer under review-<name> ([a-z0-9-]+).")

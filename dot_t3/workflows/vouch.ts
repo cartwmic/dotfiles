@@ -54,8 +54,10 @@ const questions: Record<string, string> = {
   review: "Check both directions. Work from report to evidence on every claim, headline, arithmetic, unit, attribution, date and selection; and start from the request and all sources to catch omitted constraints, contradictory evidence, counterexamples and unjustified exclusions.",
 };
 
-function assignTasks(seats: Reviewer[]): { role: string; question: string; seat: Reviewer }[] {
-  const tasks = baseRoles.map((role, index) => ({ role, question: questions[role], seat: seats[index % seats.length] }));
+type ReviewTask = { role: string; question: string; seat: Reviewer };
+
+function assignTasks(seats: Reviewer[]): ReviewTask[] {
+  const tasks: ReviewTask[] = baseRoles.map((role, index) => ({ role, question: questions[role], seat: seats[index % seats.length] }));
   for (const seat of seats.slice(baseRoles.length)) {
     tasks.push({ role: "review-" + seat.name, question: questions.review, seat });
   }

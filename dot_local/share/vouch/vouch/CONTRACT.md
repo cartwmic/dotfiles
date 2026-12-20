@@ -52,14 +52,15 @@ family outside the families that wrote these bytes.
    and supplies the candidate IDs as a JSON list in `--reviewer-models`.
    The receipt records the writer model and lists eligible reviewer models.
    Direct callers can omit the writer model when the writer label identifies
-   one family. Both judgments must include the reviewer’s `model` and `reader` ID.
-   Errors stop it before either reader starts.
+   one family. Every judgment must include the reviewer’s `model` and `reader` ID.
+   Errors stop it before any reader starts.
 2. Independent read-only threads run in parallel covering every eligible
    reviewer in `seat-models.json`. Precision reads from the report to the
    evidence, checking claims, attribution, units and headlines. Recall reads
    from the evidence to the report, looking for missing constraints,
    counterexamples and contradictions. Each additional eligible reviewer
-   runs as `review-<name>` checking both directions. Every reviewer returns
+   runs as `review-<name>` (key grammar `^review-[a-z0-9-]+$`) checking both
+   directions. Every reviewer returns
    the reviewed digest, source paths, cleared section IDs, findings and a
    verdict.
 3. The workflow excludes the writer’s reviewer name, model and model family. It passes all results, reviewer models and thread IDs to
@@ -81,8 +82,12 @@ invalidates the cache. Both readers still check the report as a whole.
 
 Require exit 0 and boolean `sign_off: true` from `vouch verify --json FILE`.
 Verification checks the latest submission for the absolute path, current bytes
-and all source hashes. A missing source, changed bytes or incomplete submission
-blocks delivery. Old command-only records require a new submission.
+and all source hashes. Every `review-*` judgment recorded for that submission
+is required to pass, and every model in `receipt.reviewer_models` must have at
+least one passing judgment (otherwise `reviewer:<model>` is reported in `lacking`
+and blocks `sign_off`). A missing source, changed bytes or
+incomplete submission blocks delivery. Old command-only records require a new
+submission.
 
 Publish with `shartifact-publish --title TITLE --sign-off FILE`. The publisher
 and hook check the path in the first-line marker and the exact SHA-256 of the
