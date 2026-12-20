@@ -3,6 +3,14 @@
 
     gate-park approve-plan --by <thread> --recommend 'Approve: the intent matches.'
     gate-park --list
+    gate-park --owner WORKSTREAM --parked-at ISO_TIMESTAMP [--id LEDGER_ID]
+    gate-park --owner THREAD --parked-at ISO_TIMESTAMP
+
+For an existing owner pause, copy the name and parked_at from the ledger workstream. This marks only that
+park event in agent-ops/owner-holds.jsonl. It ends on release and never carries over to another park.
+Include --id to follow a workstream across renames. For a state-only hold, use the thread or name
+listed in STATE.md without --id. Removing the reference releases it.
+The command does not edit the ledger or send a notice.
 
 <gate> is the gate key `<runId>:<name>` as `open-items --json` prints it, or a bare name when exactly one open gate has that name
 (else exit 2 "ambiguous", with the candidates). Owner and agent gates both take a recommendation. Decision cards are refused: they are not gates.
@@ -19,7 +27,7 @@ gate-park-error (exit 1, could not check), gate-park-usage (exit 64). None ends 
 
 --list prints one line per open gate: key, mover, question, age. It writes no row unless it fails (gate-park-error).
 
-Not built yet (gate-mover run B, step B3): parking (--until, --on, --why). Those flags are refused as usage today.
+Timed gate parking flags (--until, --on, --why) are unsupported.
 Personal profile only, like open-items.
 """
 import argparse
@@ -191,17 +199,48 @@ def list_gates(started):
     return EXIT_OK
 
 
+def owner_hold(name, parked_at, started, ledger_id):
+    try:
+        stamp = datetime.datetime.fromisoformat(parked_at.replace("Z", "+00:00"))
+        if stamp.tzinfo is None or not name.strip():
+            raise ValueError
+    except ValueError:
+        return usage(started, name, "use --owner WORKSTREAM --parked-at ISO_TIMESTAMP with a timezone")
+    event = {"name": name.strip(), "parked_at": stamp.astimezone(datetime.timezone.utc).isoformat(), "owner_hold": True}
+    if ledger_id is not None and not ledger_id.strip():
+        return usage(started, name, "--id needs a nonempty ledger identifier")
+    hold = dict(event, id=ledger_id.strip()) if ledger_id is not None else event
+    try:
+        os.makedirs(state_dir(), exist_ok=True)
+        with open(os.path.join(state_dir(), "owner-holds.jsonl"), "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(hold) + "\n")
+    except OSError as error:
+        record("gate-park-error", name, started, reason=str(error))
+        print("%s: cannot save owner hold: %s" % (PROG, error), file=sys.stderr)
+        return EXIT_ERROR
+    record("owner-hold-recorded", name, started, workstream_id=hold.get("id"), **event)
+    print("Owner hold recorded for %s parked at %s." % (name, parked_at))
+    return EXIT_OK
+
+
 def main(argv):
     started = time.monotonic()
-    parser = Quiet(prog=PROG, description="Attach a recommendation to one open gate, or list the open gates.")
+    parser = Quiet(prog=PROG, description="Mark an owner hold, recommend an answer, or list open gates.")
     parser.add_argument("gate", nargs="?", help="the gate key <runId>:<name>, or a bare name when only one open gate has it")
     parser.add_argument("--by", default=None, help="the thread that recommends (required with --recommend)")
     parser.add_argument("--recommend", default=None, metavar="TEXT", help="the recommendation, one or more sentences")
+    parser.add_argument("--owner", metavar="NAME", help="mark an existing workstream or state-only thread as owner-held until released")
+    parser.add_argument("--id", dest="ledger_id", help="immutable workstream ID for a ledger park")
+    parser.add_argument("--parked-at", metavar="TIMESTAMP", help="exact parked_at of that workstream (required with --owner)")
     parser.add_argument("--list", action="store_true", help="list the open gates and exit")
     try:
         args = parser.parse_args(argv)
     except ValueError as error:
         return usage(started, None, "bad arguments (%s)" % error)
+    if args.owner is not None or args.parked_at is not None or args.ledger_id is not None:
+        if args.list or args.gate or args.by is not None or args.recommend is not None or not args.owner or not args.parked_at:
+            return usage(started, args.owner, "use --owner NAME --parked-at ISO_TIMESTAMP [--id LEDGER_ID] alone")
+        return owner_hold(args.owner, args.parked_at, started, args.ledger_id)
     if args.list:
         if args.gate or args.recommend is not None or args.by is not None:
             return usage(started, args.gate, "--list takes no gate, --by or --recommend")
@@ -209,7 +248,7 @@ def main(argv):
     if not args.gate:
         return usage(started, None, "no gate given")
     if args.recommend is None:
-        return usage(started, args.gate, "--recommend is required (parking is not built yet)")
+        return usage(started, args.gate, "--recommend is required for a gate")
     text = args.recommend.strip()
     if not text:
         return usage(started, args.gate, "--recommend is empty")

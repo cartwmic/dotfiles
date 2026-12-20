@@ -1019,6 +1019,34 @@ class ReviewIntentPersonal(unittest.TestCase):
         self.assertEqual(self.log()[0]["intent_source"], "change-record")
         self.assertFalse(self.tripwire.exists())
 
+    def test_land_intent_is_verified_and_replayed_without_a_change_record(self):
+        record = dict(repo="cartwmic/dotfiles", source="owner request", lines=["1. Preserve café.", "2. Leave work alone."],
+                      exclusions=["No deployment."], plane="Plane: ABC-12", design="design: skipped reversible", exceptions=[])
+        digest = hashlib.sha256(json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+        path = self.dir / "state/coordinator/intents" / (digest + ".json")
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(dict(record, sha256=digest, card="approved"), sort_keys=True))
+        pr = self.dir / "gh.json"
+        pr.write_text(json.dumps({"body": "Plane: ABC-12\r\nIntent: " + digest + "\r\n"}))
+        r = self.run_script("--pr", "cartwmic/dotfiles#9")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Source: %s (sha256 %s)" % (path, digest), r.stdout)
+        for line in record["lines"] + record["exclusions"]:
+            self.assertIn("> " + line, r.stdout)
+        self.assertEqual(self.log()[-1]["intent_source"], "land-intent")
+        self.assertFalse(self.tripwire.exists())
+        self.record("legacy")
+        for body in ["Intent: " + digest + "\nIntent: " + digest, "Intent: ../bad", "Intent: " + "a" * 64,
+                     "Plane: ABC-13\nIntent: " + digest]:
+            pr.write_text(json.dumps({"body": body}))
+            r = self.run_script("--pr", "dotfiles#9")
+            self.assertEqual((r.returncode, r.stdout), (2, ""), r.stderr)
+        pr.write_text(json.dumps({"body": "Plane: ABC-12\nIntent: " + digest}))
+        path.write_text(json.dumps(dict(record, sha256=digest, lines=["1. Altered."])))
+        r = self.run_script("--pr", "dotfiles#9")
+        self.assertEqual((r.returncode, r.stdout), (2, ""), r.stderr)
+        self.assertEqual(self.guard()[-1]["rule"], "intent-sha-mismatch")
+
     def test_the_newest_record_for_the_head_wins_and_other_files_are_ignored(self):
         other = self.dir / "older.md"
         other.write_text("An older intent.\n", encoding="utf-8")

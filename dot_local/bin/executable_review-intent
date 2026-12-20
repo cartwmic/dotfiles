@@ -42,14 +42,15 @@ Exit 0 the block is printed; 1 an id is unknown; 2 bad arguments, no ledger (or,
 Log: every run appends one JSON line to $XDG_STATE_HOME/review-intent/log.jsonl (else ~/.local/state/review-intent/log.jsonl), written at the one place main() returns, so a
 refusal added later is recorded without more code. Fields: ts, tool ("review-intent"), pr (the --pr value or ""), outcome (done: exit 0; refused: exit 1 or 3; failed: exit 2),
 exit, reason (the first line the run printed to stderr, or ""; when the merge script refuses, "the repo's merge script refused: " and the first line of its output that says REFUSED, the check that failed), record_check (passed, refused, skipped-flag, fail-open-missing, fail-open-error, fail-open-timeout, not-run: no --pr),
-merge_check (the same values, for the repo's merge script, and `skipped-coordinator` on the personal profile for the repo coordinator), intent_source (ledger: the work profile; intent-file, change-record: the personal profile's source; none: no source found or the run ended first), decisions_scan (clear, warned, skipped, fail-open-missing, fail-open-error, fail-open-timeout, skipped-flag, not-run; `warned` only when the scan exited 1 and printed its flag block, so a crash is never counted as a flag), duration_ms.
+merge_check (the same values, for the repo's merge script, and `skipped-coordinator` on the personal profile for the repo coordinator), intent_source (ledger: the work profile; intent-file, land-intent, change-record: the personal profile's source; none: no source found or the run ended first), decisions_scan (clear, warned, skipped, fail-open-missing, fail-open-error, fail-open-timeout, skipped-flag, not-run; `warned` only when the scan exited 1 and printed its flag block, so a crash is never counted as a flag), duration_ms.
 A log line that cannot be written never changes the exit code.
 
 The personal profile (AGENT_HARNESS_PROFILE, else the file ~/.local/share/agent-harness/hooks/profile that chezmoi renders, reads `personal`; any other value or no file is the work
-behaviour above, unchanged) has no coordinator ledger and reads none. The intent is the owner's intent file the `change` workflow was signed off against (the vouched file that
-`change` takes as `ownerIntentFile`), and the block quotes that file instead of ledger rows:
+behaviour above, unchanged) reads no ledger. The block quotes the owner's intent from the first applicable source:
   1. `--intent-file F` names it. This is the route while a change is in flight, because `change` writes its record only when a run completes, after its reviews.
-  2. With `--pr` and no `--intent-file`, the change record is the source: $XDG_STATE_HOME/agent-ops/change-records/*.json (else ~/.local/state/agent-ops/change-records/), the records with
+  2. With `--pr`, a single Intent: SHA-256 line selects the verified record under $XDG_STATE_HOME/coordinator/intents (default ~/.local/state/coordinator/intents).
+     Its numbered lines and exclusions are quoted. A broken citation is a refusal.
+  3. For a PR without that line, the change record is the source: $XDG_STATE_HOME/agent-ops/change-records/*.json (else ~/.local/state/agent-ops/change-records/), the records with
      outcome `completed` whose `head` is the PR's head (gh pr view --json headRefOid; compared without regard to case, as merge-gate does); the newest by `utc` (else file time) wins, its
      `intentFile` is read, and its sha256 must equal the record's `intentSha`. `merge-gate` is the check that also runs `vouch verify`; this is a subset of it, not the same check.
   The intent file may be gone (`change` writes intent files under /tmp/phase4-intents/), changed, or never named (an older record holds `""`): exit 2, naming the reason, and the fix is `--intent-file`.
@@ -277,9 +278,12 @@ def guard_row(rule, message):
             pass
 
 
+def state_home():
+    return os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local/state")
+
+
 def change_records_dir():
-    state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local/state")
-    return os.path.join(state, "agent-ops", "change-records")
+    return os.path.join(state_home(), "agent-ops", "change-records")
 
 
 def read_intent_file(path, why):
@@ -325,16 +329,44 @@ def record_intent(spec):
     return file, text, sha
 
 
+def land_intent(spec):
+    """Use land's own verifier so the signed fields, serialization and validation stay identical."""
+    body = pr_body(spec).splitlines()
+    digests = [line.removeprefix("Intent:").strip() for line in body if line.startswith("Intent:")]
+    if not digests:
+        return None
+    if len(digests) != 1 or not re.fullmatch("[a-f0-9]{64}", digests[0]):
+        raise Refused("no-intent-source", "expected one Intent: SHA-256 line in the PR body")
+    digest = digests[0]
+    path = os.path.join(state_home(), "coordinator", "intents", digest + ".json")
+    raw, _ = read_intent_file(path, "cited by Intent: in the PR body")
+    verifier = os.path.join(os.path.dirname(os.path.realpath(__file__)), "../share/agent-harness/change/intent.ts")
+    try:
+        checked = subprocess.run(["node", "--experimental-strip-types", "-e",
+                                  "require(process.argv[1]).verifyIntent(JSON.parse(require('node:fs').readFileSync(0, 'utf8')), process.argv[2])",
+                                  verifier, digest], input=raw, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Refused("no-intent-source", "cannot run the land intent verifier: %s" % error)
+    if checked.returncode:
+        raise Refused("intent-sha-mismatch", "invalid land intent or SHA-256 mismatch in %s" % path)
+    record = json.loads(raw)
+    planes = [line for line in body if line.startswith("Plane: ")]
+    if record["repo"] != pr_ref(spec)[0] or planes != [record["plane"]]:
+        raise Refused("no-intent-source", "the cited intent does not match the PR repository and Plane line")
+    return path, "\n".join([*record["lines"], "Exclusions", *record["exclusions"]]), digest
+
+
 def personal_block(o, texts):
     """The owner-intent block of the personal profile: no ledger, so `asks=none decisions=none` and the intent file's text, quoted. Sets RUN["intent_source"]."""
     if o["intent_file"] is not None:
         path, text, sha = o["intent_file"], *read_intent_file(o["intent_file"], "given with --intent-file")
         RUN["intent_source"] = "intent-file"
     elif o["pr"]:
-        path, text, sha = record_intent(o["pr"])
-        RUN["intent_source"] = "change-record"
+        cited_intent = land_intent(o["pr"])
+        path, text, sha = cited_intent or record_intent(o["pr"])
+        RUN["intent_source"] = "land-intent" if cited_intent else "change-record"
     else:
-        raise Refused("no-intent-source", "no intent source: pass --pr (the PR's change record names the intent file) or --intent-file F")
+        raise Refused("no-intent-source", "no intent source: pass --pr or --intent-file F")
     cited = sorted({n for t in texts for n in ask_refs(without_spans(without_fences(without_block(t))))})
     if cited or any(line_ids(without_fences(without_block(t)), "Decisions") for t in texts):
         print("review-intent: warning: a --body-file cites asks or decisions; this profile has no ledger, so the block lists none, and agent-kit's brief check will refuse the brief until the citation is out of it", file=sys.stderr)
