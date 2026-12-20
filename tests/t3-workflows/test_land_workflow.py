@@ -112,7 +112,13 @@ const flush=()=>fs.writeFileSync(file('snapshot'),JSON.stringify(data));
 const [first,second]=seatModels.reviewers;
 process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first]);
 const rows=()=>requiredRows(record).map(key=>({key,reason:'checked',verdict:'pass',hunks:key==='intent-1'?['H1']:key==='intent-2'?['H2']:[]}));
+const parseFindings=text=>{
+ const line=text.split('\n').find(l=>l.startsWith('FINDINGS: '));
+ assert(line,'adjudication input missing FINDINGS');
+ return JSON.parse(line.slice('FINDINGS: '.length));
+};
 const planThreads = new Map();
+let customAdjudicate = null;
 script.reply=(name,opts)=>{
  const thread=opts.thread?.threadId||'thr-'+(threadSeq+1);
  const turn=curRunId+name;
@@ -126,9 +132,25 @@ script.reply=(name,opts)=>{
    planThreads.set(thread,{name,model:opts.model.model});
  }
  if (data.fault==='shared-path' && name.startsWith('ledger-')) assert.match(opts.brief,/Bar: cartwmic\/scratch = shared/);
- const evidence=JSON.parse(command('python3',path.join(repoRoot,'tests/t3-workflows/land_backend.py'),planThreads.get(thread).model,data.fault));
+ const adjFault = name.startsWith('adjudicate-') && data.fault==='adjudicate-wrong-model' ? 'wrong-model' : data.fault;
+ const evidence=JSON.parse(command('python3',path.join(repoRoot,'tests/t3-workflows/land_backend.py'),planThreads.get(thread).model,adjFault));
  event('agent',{id:curRunId, name, thread, turn,...evidence});
- if (name.startsWith('semantic-compose-')) return {compatible:data.fault!=='semantic',reason:'compared with main'};
+ if (name.startsWith('adjudicate-')) {
+   assert(!opts.thread, 'adjudication requires a fresh thread');
+   assert.equal(opts.interactionMode, 'plan', 'adjudication requires plan mode');
+   assert.equal(opts.model.model, seatModels.lead.model);
+   const packetLine = opts.brief.split('\n').find(l => l.startsWith('Adjudication packet: '));
+   const packetPath = packetLine ? packetLine.slice('Adjudication packet: '.length) : '';
+   const packetText = packetPath ? fs.readFileSync(packetPath, 'utf8') : opts.brief;
+   assert.match(packetText, /UNCHECKED CALLER CLAIMS/);
+   const findings=parseFindings(packetText);
+   if (customAdjudicate) return customAdjudicate(name, opts, findings, packetPath, packetText);
+   return {
+     rulings: findings.map(f=>({id:f.id,reviewer:f.reviewer,key:f.key,disposition:'fix',reason:'confirmed defect '+f.key,evidence:[]})),
+     question:'', recommendation:'',
+   };
+ }
+ if (name.startsWith('semantic-compose-')) return {compatible:!['semantic','semantic-blank'].includes(data.fault),reason:data.fault==='semantic-blank'?'   ':'compared with main'};
  if (name.startsWith('rule-')){
    assert.match(opts.brief,/F1/);
    assert(log().some(r=>r.run===curRunId&&r.outcome==='written'));
@@ -146,17 +168,18 @@ script.reply=(name,opts)=>{
 };
 let seq=0;
 const calls=()=>fs.readFileSync(file('calls'),'utf8').split('\n').filter(Boolean).map(JSON.parse);
-async function land(fault='',prs=[7],override=''){
- data.fault=fault; flush(); fs.writeFileSync(file('calls'),'');
+const threadSends=()=>sends().map(s=>({thread:s.args[2],body:s.stdin}));
+async function land(fault='',prs=[7],override='',extra={}){
+ data.fault=fault; flush(); fs.writeFileSync(file('calls'),''); fs.rmSync(t3SendLog,{force:true});
  const id='attempt-'+(++seq);
- const out=await runAsync('land',{project:'p',projectPath,repo,prs,override,change_id:id},id);
+ const out=await runAsync('land',{project:'p',projectPath,repo,prs,override,change_id:id,...extra},id);
  const trace=log().filter(r=>r.change_id===id);
  assert.equal(trace.filter(r=>r.stage==='result').length,1,JSON.stringify(trace));
  if (out.result.outcome==='refused' && !['race','merge-timeout'].includes(fault)) assert(!calls().some(args=>args[1]==='merge'));
- return { ...out.result,trace,agents:out.calls.map(c=>c.name) };
+ return { ...out.result,trace,agents:out.calls.map(c=>c.name),sends:threadSends() };
 }
-const reject=async(fault,match,prs,override)=>{
- const result=await land(fault,prs,override);
+const reject=async(fault,match,prs,override,extra)=>{
+ const result=await land(fault,prs,override,extra);
  assert.equal(result.outcome,'refused',JSON.stringify(result)); assert.match(result.summary,match);
  return result;
 };
@@ -485,7 +508,8 @@ script.reply = (name, opts) => {
   return res;
 };
 failOnly = second.name;
-const partial = await reject('', new RegExp(second.name + '.*' + second.model));
+const partial = await reject('', new RegExp('pr-7/' + second.name + '/row/intent-1'));
+assert(partial.agents.includes('adjudicate-pr-7'));
 assert.deepEqual(partial.agents.filter(a => a.startsWith('ledger-')).sort(), threeSeats.map(s => 'ledger-7-' + s.name).sort());
 assert.deepEqual(partial.agents.filter(a => a.startsWith('rule-')).sort(), threeSeats.map(s => 'rule-7-' + s.name).sort());
 assert.equal(partial.trace.filter(r => r.outcome === 'written').length, 3);
@@ -501,8 +525,8 @@ const moved = commit('moved-multi', base, { 'unrelated': 'other' });
 data.base = moved;
 data[7] = pin(commit('rebased-multi', moved, sources));
 failOnly = 'compose-' + third.name;
-const blockedCompose = await reject('', new RegExp(third.name + '.*Semantic conflict'));
-assert.deepEqual(blockedCompose.agents.sort(), threeSeats.map(s => 'semantic-compose-' + s.name).sort());
+const blockedCompose = await reject('', new RegExp('Semantic conflict.*compose/' + third.name + '/compose/conflict'));
+assert.deepEqual(blockedCompose.agents.sort(), [...threeSeats.map(s => 'semantic-compose-' + s.name), 'adjudicate-compose'].sort());
 failOnly = '';
 const mergedCompose = await land();
 assert.equal(mergedCompose.outcome, 'merged', JSON.stringify(mergedCompose));
@@ -512,9 +536,9 @@ assert.deepEqual(mergedCompose.agents.sort(), threeSeats.map(s => 'semantic-comp
     def test_comments(self):
         self.journey(r"""
 const early=await reject('unread',/comment-sync ack/);
-assert.equal(early.trace.at(-1).failed_stage,'load');
+assert.equal(early.trace.find(r=>r.stage==='result').failed_stage,'load');
 const late=await reject('late',/comment-sync ack/);
-assert.equal(late.trace.at(-1).failed_stage,'merge');
+assert.equal(late.trace.find(r=>r.stage==='result').failed_stage,'merge');
 """)
 
     def test_ledger_size_includes_instructions_and_principles(self):
@@ -659,6 +683,460 @@ await reject('',/Override requires/,[7],'right');
 assert(!calls().some(a=>a[1]==='create'));
 await reject('',/exact repository/,[7,8],'right');
 assert.equal(git('ls-remote','origin','refs/heads/land/*'),'');
+""")
+
+    def test_validate_adjudication_pure(self):
+        self.assertTrue(run_harness(self._testMethodName, r"""
+const assert = require('node:assert/strict');
+const {
+  checkCacheEntry, obligationKeysFor, validateAdjudication, deriveAdjudicationOutcome, classifyEvidence, extractCitedPaths, canonicalFlags, requiredRows,
+} = globals.__loadHarnessFile('change/review.ts');
+const { bareThreadId } = loadScenarioTs(path.join(wfDir, 'land.ts'));
+const { sameDiff } = globals.__loadHarnessFile('change/units.ts');
+const ctx = {
+  hunkIds: new Set(['H1', 'H2']),
+  obligationKeys: new Set(['intent-1', 'intent-2', 'exclusion-1', 'principle-1']),
+  pathLineExists: (p, l) => p === 'price.py' && l >= 1 && l <= 5,
+};
+const intentFinding = { id: 'pr-7/astra/row/intent-1', scope: 'pr-7', reviewer: 'astra', model: 'm', executedModel: 'm', kind: 'row', key: 'intent-1', reason: 'alleged breach', hunks: ['H1'] };
+const exclFinding = { id: 'pr-7/astra/row/exclusion-1', scope: 'pr-7', reviewer: 'astra', model: 'm', executedModel: 'm', kind: 'row', key: 'exclusion-1', reason: 'renamed', hunks: ['H1'] };
+const flagFinding = { id: 'pr-7/opus/flag/F1', scope: 'pr-7', reviewer: 'opus', model: 'm', executedModel: 'm', kind: 'flag', key: 'F1', reason: 'possible issue', hunks: ['H2'] };
+
+// Valid factual dismissal (#2061): exact intent key + hunk or pinned path:line.
+validateAdjudication([intentFinding], {
+  rulings: [{ id: intentFinding.id, reviewer: 'astra', key: 'intent-1', disposition: 'dismiss', reason: 'false claim', evidence: ['intent-1', 'price.py:1'] }],
+  question: '', recommendation: '',
+}, ctx);
+validateAdjudication([exclFinding], {
+  rulings: [{ id: exclFinding.id, reviewer: 'astra', key: 'exclusion-1', disposition: 'dismiss', reason: 'no rename in diff', evidence: ['exclusion-1', 'H1'] }],
+  question: '', recommendation: '',
+}, ctx);
+
+// #2064 contract: intent/exclusion dismissal cannot rely on key alone, hunk alone, wrong key, or caller claims.
+for (const badEvidence of [[], ['intent-1'], ['H1'], ['intent-2', 'H1'], ['PR body says approved'], ['intent-1', 'price.py:99'], ['intent-1', 'missing.py:1'], ['intent-1', 'H99']]) {
+  assert.throws(() => validateAdjudication([intentFinding], {
+    rulings: [{ id: intentFinding.id, reviewer: 'astra', key: 'intent-1', disposition: 'dismiss', reason: 'trade-off', evidence: badEvidence }],
+    question: '', recommendation: '',
+  }, ctx), JSON.stringify(badEvidence));
+}
+
+// Coverage, identity, reason, and unsure question/recommendation invariants.
+assert.throws(() => validateAdjudication([intentFinding], { rulings: [], question: '', recommendation: '' }, ctx));
+assert.throws(() => validateAdjudication([intentFinding], {
+  rulings: [
+    { id: intentFinding.id, reviewer: 'astra', key: 'intent-1', disposition: 'fix', reason: 'ok', evidence: [] },
+    { id: flagFinding.id, reviewer: 'opus', key: 'F1', disposition: 'fix', reason: 'extra', evidence: [] },
+  ], question: '', recommendation: '',
+}, ctx));
+assert.throws(() => validateAdjudication([intentFinding], {
+  rulings: [{ id: intentFinding.id, reviewer: 'wrong', key: 'intent-1', disposition: 'fix', reason: 'ok', evidence: [] }],
+  question: '', recommendation: '',
+}, ctx));
+assert.throws(() => validateAdjudication([intentFinding], {
+  rulings: [{ id: intentFinding.id, reviewer: 'astra', key: 'intent-1', disposition: 'fix', reason: '  ', evidence: [] }],
+  question: '', recommendation: '',
+}, ctx));
+assert.throws(() => validateAdjudication([intentFinding], {
+  rulings: [{ id: intentFinding.id, reviewer: 'astra', key: 'intent-1', disposition: 'fix', reason: 'fix it', evidence: [] }],
+  question: 'unexpected', recommendation: '',
+}, ctx));
+assert.throws(() => validateAdjudication([intentFinding], {
+  rulings: [{ id: intentFinding.id, reviewer: 'astra', key: 'intent-1', disposition: 'unsure', reason: 'missing fact', evidence: [] }],
+  question: 'Which?', recommendation: '   ',
+}, ctx));
+
+// Valid mixed fix + unsure outcome derivation.
+const mixed = {
+  rulings: [
+    { id: intentFinding.id, reviewer: 'astra', key: 'intent-1', disposition: 'fix', reason: 'real bug', evidence: ['H1'] },
+    { id: flagFinding.id, reviewer: 'opus', key: 'F1', disposition: 'unsure', reason: 'need owner call', evidence: [] },
+  ],
+  question: 'Allow exception?', recommendation: 'Approve or tighten',
+};
+validateAdjudication([intentFinding, flagFinding], mixed, ctx);
+assert.equal(deriveAdjudicationOutcome(mixed).outcome, 'fix-and-unsure');
+assert.equal(classifyEvidence('card-99', ctx), null);
+assert.equal(classifyEvidence('http://example.com:80', ctx), null);
+assert.deepEqual([...extractCitedPaths([{ evidence: ['../secret:1', '/etc/passwd:1', 'price.py:2-4', 'intent-1'] }])], ['price.py']);
+
+assert.throws(() => validateAdjudication([intentFinding, { ...intentFinding, reason: 'different' }], {
+  rulings: [{ id: intentFinding.id, reviewer: 'astra', key: 'intent-1', disposition: 'fix', reason: 'ok', evidence: [] }],
+  question: '', recommendation: '',
+}, ctx));
+assert.equal(bareThreadId(' mcp:coord-1 '), 'coord-1');
+assert.equal(bareThreadId('coord-1'), 'coord-1');
+assert.equal(obligationKeysFor([{ repo: 'cartwmic/dotfiles', source: 's', lines: ['1. a'], exclusions: ['e'], plane: 'Plane: AGENT-1', design: 'design: reviewed d', exceptions: [] }]).has('extras'), false);
+assert.equal(obligationKeysFor([{ repo: 'cartwmic/dotfiles', source: 's', lines: ['1. a'], exclusions: ['e'], plane: 'Plane: AGENT-1', design: 'design: reviewed d', exceptions: [] }]).has('exclusion-1'), true);
+
+// Pure cache comparison matrix (in-process, no workflow startup overhead).
+const intent = { repo: 'cartwmic/dotfiles', source: 's', lines: ['1. Keep.'], exclusions: [], plane: 'Plane: AGENT-1', design: 'design: reviewed d', exceptions: [], sha256: 'a'.repeat(64) };
+const units = [{ id: 'H1', text: 'diff' }];
+const flags = [{ id: 'F1', hunks: ['H1'] }];
+const baseRows = requiredRows(intent).map(key => ({ key, hunks: key === 'intent-1' ? ['H1'] : [], reason: 'ok', verdict: 'pass' }));
+const baseRulings = [{ id: 'F1', ruling: 'dismissed', reason: 'checked' }];
+const expected = {
+  repo: intent.repo, pr: 7, intent, units, builder: 'b', model: 'gemini-4-neon', bar: 'shared',
+  principlesSha256: 'p'.repeat(64), promptVersion: '1', flags, diff: 'diff',
+};
+const validSaved = {
+  repo: intent.repo, pr: 7, intentSha256: intent.sha256, builder: 'b', model: 'gemini-4-neon',
+  executedModel: 'gemini-4-neon-medium', bar: 'shared', principlesSha256: 'p'.repeat(64),
+  promptVersion: '1', flags, diff: 'diff', rows: baseRows, rulings: baseRulings,
+};
+const check = s => checkCacheEntry(s, expected, sameDiff, t => Buffer.from(t));
+assert.equal(check(validSaved).hit, true);
+assert.equal(check(validSaved).reason, 'all-inputs-match');
+for (const [reason, value] of [
+  ['malformed', null],
+  ['legacy-missing-fields', { ...validSaved, promptVersion: undefined }],
+  ['repo', { ...validSaved, repo: 'other/repo' }],
+  ['pr', { ...validSaved, pr: 8 }],
+  ['intent', { ...validSaved, intentSha256: '0'.repeat(64) }],
+  ['builder', { ...validSaved, builder: 'other' }],
+  ['model', { ...validSaved, model: 'other' }],
+  ['executed-model', { ...validSaved, executedModel: 'claude-opus-5-5' }],
+  ['bar', { ...validSaved, bar: 'personal' }],
+  ['principles', { ...validSaved, principlesSha256: '0'.repeat(64) }],
+  ['prompt-version', { ...validSaved, promptVersion: '0' }],
+  ['flags', { ...validSaved, flags: [{ id: 'F1', hunks: ['H2'] }] }],
+  ['diff', { ...validSaved, diff: 'diff2' }],
+  ['ledger-failed', { ...validSaved, rows: baseRows.map(r => r.key === 'intent-1' ? { ...r, verdict: 'fail' } : r) }],
+  ['flag-failed', { ...validSaved, rulings: [{ id: 'F1', ruling: 'confirmed-new', reason: 'real' }] }],
+  ['invalid-saved-evidence', { ...validSaved, rulings: [] }],
+]) {
+  const res = check(value);
+  assert.equal(res.hit, false, reason);
+  assert.equal(res.reason, reason);
+}
+
+// Canonical flag encoding and order sensitivity.
+assert.notEqual(canonicalFlags([]), canonicalFlags([{ id: 'F1', hunks: ['H1'] }]));
+assert.notEqual(canonicalFlags([{ id: 'F1', hunks: ['H1', 'H2'] }]), canonicalFlags([{ id: 'F1', hunks: ['H2', 'H1'] }]));
+console.log(JSON.stringify({ ok: true }));
+""")["ok"])
+
+    def test_adjudication_prompt_size_and_staging(self):
+        self.assertTrue(run_harness(self._testMethodName, r"""
+const assert = require('node:assert/strict');
+const { adjudicationPrompt } = loadScenarioTs(path.join(wfDir, 'land.ts'));
+const baseInput = {
+  scope: 'pr-7', repo: 'cartwmic/dotfiles', bar: 'shared', model: 'lead-model', projectPath: '/repo',
+  pinnedHead: 'a'.repeat(40), pinsSummary: 'PR #7', intentsText: '1. Keep',
+  principles: '', diffText: 'H1', ledgersJson: '{}',
+  findings: [{ id: 'pr-7/a/row/intent-1', scope: 'pr-7', reviewer: 'a', model: 'm', executedModel: 'm', kind: 'row', key: 'intent-1', reason: 'r', hunks: ['H1'] }],
+  uncheckedClaims: 'body claims', packetFile: '/packet',
+};
+const padding = 'x'.repeat(80000 - adjudicationPrompt(baseInput).brief.length);
+const inline = adjudicationPrompt({ ...baseInput, principles: padding });
+assert.equal(inline.brief.length, 80000);
+assert.equal(inline.packet, undefined);
+assert(inline.brief.startsWith('Seat: Lead (model: lead-model)\n'));
+assert.match(inline.brief, /UNCHECKED CALLER CLAIMS/);
+assert.match(inline.brief, /git -C "\/repo" show/);
+const staged = adjudicationPrompt({ ...baseInput, principles: padding + 'x' });
+assert(staged.brief.length < 10000);
+assert(!staged.brief.includes('Design principles:'));
+assert(staged.packet.includes('body claims'));
+assert(staged.packet.includes('FINDINGS: '));
+assert(!staged.brief.includes('FINDINGS: '));
+const bigReason = adjudicationPrompt({
+  ...baseInput,
+  findings: [{ ...baseInput.findings[0], reason: 'r'.repeat(81000) }],
+});
+assert(bigReason.brief.length < 10000);
+assert(bigReason.packet.includes('r'.repeat(81000)));
+assert(!bigReason.brief.includes('r'.repeat(1000)));
+console.log(JSON.stringify({ ok: true }));
+""")["ok"])
+
+    def test_clean_pass_skips_adjudication_and_infra_refuses_before_adjudication(self):
+        self.journey(r"""
+const clean = await land();
+assert.equal(clean.outcome, 'merged', JSON.stringify(clean));
+assert(!clean.agents.some(a => a.startsWith('adjudicate-')));
+
+// Two reviewers: one hits infra error (wrong-model), one returns a valid failing row.
+// Start with an empty cache so BOTH ledger turns actually execute.
+fs.rmSync(path.join(dir, 'reviews'), { recursive: true, force: true });
+process.env.SEAT_MODELS_PATH = seatFile(m => m.reviewers = [first, second]);
+const baseReply = script.reply;
+script.reply = (name, opts) => {
+  if (name === 'ledger-7-' + second.name) {
+    const thread = 'thr-' + (threadSeq + 1);
+    event('agent', { id: curRunId, name, thread, turn: curRunId + name, modelSelection: { model: opts.model.model }, executedModel: opts.model.model + '-wrong' });
+    return { rows: rows() };
+  }
+  const res = baseReply(name, opts);
+  if (name === 'ledger-7-' + first.name) { res.rows[0].verdict = 'fail'; res.rows[0].reason = 'alleged'; }
+  return res;
+};
+const infraBlocked = await reject('', /Incomplete review/);
+assert(infraBlocked.agents.includes('ledger-7-' + first.name));
+assert(infraBlocked.agents.includes('ledger-7-' + second.name));
+assert(infraBlocked.trace.some(r => r.reviewer === first.name && r.outcome === 'written' && r.failed.includes('intent-1')));
+assert(!infraBlocked.agents.some(a => a.startsWith('adjudicate-')));
+
+// Wrong model on the Lead adjudication step refuses as incomplete adjudication.
+fs.rmSync(path.join(dir, 'reviews'), { recursive: true, force: true });
+script.reply = (name, opts) => {
+  const res = baseReply(name, opts);
+  if (name === 'ledger-7-' + first.name) { res.rows[0].verdict = 'fail'; res.rows[0].reason = 'alleged'; }
+  return res;
+};
+const badAdj = await reject('adjudicate-wrong-model', /Incomplete adjudication/);
+assert(badAdj.agents.includes('adjudicate-pr-7'));
+""")
+
+    def test_adjudication_factual_dismiss_proceeds_and_never_caches(self):
+        self.journey(r"""
+// Reviewer fails intent-1 AND confirms flag F1. Lead dismisses both with pinned evidence.
+fs.mkdirSync(file('sub'), { recursive: true });
+const withDir = commit('with-dir', base, { 'price.py': sources['price.py'], 'sub/note.txt': 'ok\n' });
+data[7] = pin(withDir);
+const baseReply = script.reply;
+let mode = 'dismiss-valid';
+let seenPacketPath = '';
+script.reply = (name, opts) => {
+  const res = baseReply(name, opts);
+  if (name === 'ledger-7-' + first.name) {
+    res.rows[0].verdict = 'fail';
+    res.rows[0].reason = mode === 'large-finding' ? 'x'.repeat(81000) : 'claimed spaces changed';
+  }
+  return res;
+};
+customAdjudicate = (name, opts, findings, packetPath, packetText) => {
+  assert.equal(name, 'adjudicate-pr-7');
+  const fenceStart = packetText.indexOf('=== UNCHECKED CALLER CLAIMS');
+  const fenceEnd = packetText.indexOf('=== END UNCHECKED CALLER CLAIMS ===');
+  assert(fenceStart >= 0 && fenceEnd > fenceStart, 'claims fence missing');
+  const fenced = packetText.slice(fenceStart, fenceEnd);
+  const outside = packetText.slice(0, fenceStart) + packetText.slice(fenceEnd);
+  assert(fenced.includes('PR #7 claimed Builder:'));
+  assert(fenced.includes('PR #7 body:'));
+  assert(fenced.includes('caller note'), 'caller context fenced');
+  assert(!outside.includes('caller note') && !outside.includes('builder='));
+  if (mode === 'large-finding') {
+    assert(packetPath && fs.existsSync(packetPath));
+    assert(opts.brief.length < 10000);
+    assert.equal(fs.statSync(packetPath).mode & 0o777, 0o600);
+    assert(packetText.includes('x'.repeat(81000)));
+    seenPacketPath = packetPath;
+  }
+  if (mode === 'dismiss-claim-only') {
+    return {
+      rulings: findings.map(f => ({
+        id: f.id, reviewer: f.reviewer, key: f.key, disposition: 'dismiss',
+        reason: 'PR body says fine', evidence: ['PR body says approved'],
+      })), question: '', recommendation: '',
+    };
+  }
+  if (mode === 'dismiss-dir') {
+    return {
+      rulings: findings.map(f => ({
+        id: f.id, reviewer: f.reviewer, key: f.key, disposition: 'dismiss',
+        reason: 'cites directory listing', evidence: f.key === 'intent-1' ? ['intent-1', 'sub:1'] : ['H1'],
+      })), question: '', recommendation: '',
+    };
+  }
+  return {
+    rulings: findings.map(f => ({
+      id: f.id, reviewer: f.reviewer, key: f.key, disposition: 'dismiss',
+      reason: 'verified against pinned commit',
+      evidence: f.key === 'intent-1' ? ['intent-1', 'price.py:1'] : ['H1'],
+    })), question: '', recommendation: '',
+  };
+};
+mode = 'dismiss-claim-only';
+await reject('finding', /Invalid dismissal evidence/, [7], '', { context: 'caller note' });
+
+// Directory citation (git cat-file -t !== blob) must NOT pass as path:line evidence.
+mode = 'dismiss-dir';
+await reject('finding', /Invalid dismissal evidence/, [7], '', { context: 'caller note' });
+
+// Large finding reason stages a private 0600 packet and cleans it up in finally.
+mode = 'large-finding';
+const largeMerged = await land('finding', [7], '', { context: 'caller note' });
+assert.equal(largeMerged.outcome, 'merged', JSON.stringify(largeMerged));
+assert(seenPacketPath && !fs.existsSync(seenPacketPath), 'packet must be removed after turn');
+
+// Collision at packet path must refuse without deleting the pre-existing file.
+const nextId = 'attempt-' + (seq + 1);
+const collidePath = path.join(dir, 'land-diffs', nextId + '-adjudicate-pr-7.packet');
+fs.mkdirSync(path.dirname(collidePath), { recursive: true });
+fs.writeFileSync(collidePath, 'existing-sentinel', { mode: 0o600 });
+await reject('finding', /fs|EEXIST|writeFileSync|failed/i, [7], '', { context: 'caller note' });
+assert.equal(fs.readFileSync(collidePath, 'utf8'), 'existing-sentinel');
+fs.unlinkSync(collidePath);
+
+mode = 'dismiss-valid';
+const merged = await land('finding', [7], '', { context: 'caller note' });
+assert.equal(merged.outcome, 'merged', JSON.stringify(merged));
+const adjRows = merged.trace.filter(r => r.stage === 'adjudicate' && r.action === 'adjudication');
+assert.equal(adjRows.length, 2, JSON.stringify(adjRows));
+assert(adjRows.every(r => r.outcome === 'dismiss' && r.executedModel === seatModels.lead.model));
+assert(adjRows.some(r => r.row_kind === 'row' && r.key === 'intent-1'));
+assert(adjRows.some(r => r.row_kind === 'flag' && r.key === 'F1'));
+// Dismissed failure must NOT be saved as a cached pass.
+assert(!fs.existsSync(path.join(dir, 'reviews', record.sha256 + '-7-' + first.name + '.json')));
+assert.equal(merged.sends.length, 0);
+""")
+
+    def test_adjudication_fix_and_unsure_escalate_and_notify(self):
+        self.journey(r"""
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread-1';
+const baseReply = script.reply;
+script.reply = (name, opts) => {
+  const res = baseReply(name, opts);
+  if (name === 'ledger-7-' + first.name) {
+    res.rows[0].verdict = 'fail';
+    res.rows[0].reason = 'real bug';
+  }
+  return res;
+};
+// 1. fix ruling refuses and wakes notifyThreadId.
+customAdjudicate = (name, opts, findings) => ({
+  rulings: findings.map(f => ({ id: f.id, reviewer: f.reviewer, key: f.key, disposition: 'fix', reason: 'must repair', evidence: [] })),
+  question: '', recommendation: '',
+});
+const fixed = await reject('', /must repair/, [7], '', { notifyThreadId: 'lead-thread-9' });
+assert.equal(fixed.sends.length, 1, JSON.stringify(fixed.sends));
+assert.equal(fixed.sends[0].thread, 'lead-thread-9');
+assert.match(fixed.sends[0].body, /refused/);
+assert.match(fixed.sends[0].body, /change replay/);
+
+// 2. unsure ruling with separate caller vs Coordinator sends one escalation to Coordinator AND one notice to caller.
+customAdjudicate = (name, opts, findings) => ({
+  rulings: findings.map(f => ({ id: f.id, reviewer: f.reviewer, key: f.key, disposition: 'unsure', reason: 'need context', evidence: [] })),
+  question: 'Accept this exception?', recommendation: 'Ask for repair',
+});
+const unsure = await reject('', /escalated to Coordinator/, [7], '', { notifyThreadId: 'lead-thread-9' });
+assert.equal(unsure.sends.length, 2, JSON.stringify(unsure.sends));
+assert.deepEqual(unsure.sends.map(s => s.thread).sort(), ['coord-thread-1', 'lead-thread-9']);
+assert.match(unsure.sends.find(s => s.thread === 'coord-thread-1').body, /Accept this exception\?/);
+const escRow = unsure.trace.find(r => r.action === 'adjudication-escalation');
+assert.equal(escRow.question, 'Accept this exception?');
+assert.equal(escRow.recommendation, 'Ask for repair');
+
+// 3. mixed fix + unsure where caller IS Coordinator (with mcp: prefix) sends ONE combined message via endNoticeOnce.
+customAdjudicate = (name, opts, findings) => ({
+  rulings: findings.map((f, i) => ({
+    id: f.id, reviewer: f.reviewer, key: f.key,
+    disposition: i === 0 ? 'fix' : 'unsure',
+    reason: i === 0 ? 'fix this' : 'unsure about flag', evidence: [],
+  })),
+  question: 'Allow flag exception?', recommendation: 'Deny',
+});
+const mixed = await reject('finding', /fix this.*escalated to Coordinator/s, [7], '', { notifyThreadId: 'mcp:coord-thread-1' });
+assert.equal(mixed.sends.length, 1, JSON.stringify(mixed.sends));
+assert.equal(mixed.sends[0].thread, 'coord-thread-1');
+assert.match(mixed.sends[0].body, /combined end notice/);
+assert.match(mixed.sends[0].body, /Allow flag exception\?/);
+assert.match(mixed.sends[0].body, /fix this/);
+
+// 4. failed combined send must NOT claim "escalated to Coordinator" and logs detail/route.
+setSendMode('fail');
+try {
+  const failedEsc = await reject('finding', /Coordinator escalation failed-combined/, [7], '', { notifyThreadId: 'coord-thread-1' });
+  assert.equal(failedEsc.sends.length, 1);
+  const escFailRow = failedEsc.trace.find(r => r.action === 'adjudication-escalation' && r.outcome === 'failed');
+  assert(escFailRow && escFailRow.detail && escFailRow.route === 'direct', JSON.stringify(escFailRow));
+} finally {
+  setSendMode('ok');
+}
+""")
+
+    def test_adjudication_compose_scope_dismiss_and_fix(self):
+        self.journey(r"""
+// Blank-reason compose conflict refuses as incomplete review BEFORE adjudication.
+const blank = await reject('semantic-blank', /Incomplete semantic composition review/, [7, 8]);
+assert(!blank.agents.includes('adjudicate-compose'));
+
+// Reasoned conflict runs adjudicate-compose with ALL PR ledgers and compose judgments; factual dismissal lets compose merge.
+customAdjudicate = (name, opts, findings, _packetPath, packetText) => {
+  assert.equal(name, 'adjudicate-compose');
+  const marker = 'ALL REVIEWER LEDGERS (PASSING AND FAILING):\n';
+  const startIdx = packetText.indexOf(marker);
+  const endIdx = packetText.indexOf('\n\n=== UNCHECKED CALLER CLAIMS', startIdx);
+  assert(startIdx >= 0 && endIdx > startIdx, 'ledgers section missing');
+  const ledgers = JSON.parse(packetText.slice(startIdx + marker.length, endIdx));
+  assert.deepEqual(ledgers.prs.map(p => p.pr).sort(), [7, 8]);
+  for (const prEntry of ledgers.prs) {
+    assert(Array.isArray(prEntry.flags) && prEntry.reviewers.length > 0);
+    assert(prEntry.reviewers[0].rows.some(row => row.key === 'intent-1' && row.verdict === 'pass'));
+    assert(Array.isArray(prEntry.reviewers[0].rulings));
+  }
+  assert(ledgers.compose.some(c => c.compatible === false));
+  return {
+    rulings: findings.map(f => ({
+      id: f.id, reviewer: f.reviewer, key: f.key, disposition: 'dismiss',
+      reason: 'verified compatible at combined head', evidence: ['price.py:1'],
+    })), question: '', recommendation: '',
+  };
+};
+const merged = await land('semantic', [7, 8]);
+assert.equal(merged.outcome, 'merged', JSON.stringify(merged));
+assert(merged.agents.includes('adjudicate-compose'));
+assert(merged.trace.some(r => r.stage === 'adjudicate' && r.scope === 'compose' && r.outcome === 'dismiss'));
+""")
+
+    def test_review_cache_invalidates_on_flags_principles_and_prompt_version(self):
+        self.journey(r"""
+const cacheFile = path.join(dir, 'reviews', record.sha256 + '-7-' + first.name + '.json');
+const principles = path.join(installed, 'design-principles.md');
+const origPrinciples = fs.readFileSync(principles, 'utf8');
+// Override flagger to return NO flags on first run.
+server.removeAllListeners('request');
+let flagPositive = false;
+server.on('request', (req, res) => {
+  let body = ''; req.on('data', c => body += c);
+  req.on('end', () => res.end(JSON.stringify({ model: JSON.parse(body).model, answers: { q1: { noul: flagPositive ? 0.99 : 0.01 } } })));
+});
+
+const firstRun = await land();
+assert.equal(firstRun.outcome, 'merged');
+assert(firstRun.agents.includes('ledger-7-' + first.name));
+assert(fs.existsSync(cacheFile));
+
+// Identical retry hits cache (0 ledger turns) and logs cache_reason.
+const hitRun = await land();
+assert.equal(hitRun.outcome, 'merged');
+assert(!hitRun.agents.includes('ledger-7-' + first.name));
+assert(hitRun.trace.some(r => r.outcome === 'reused' && r.cache === 'hit' && r.cache_reason === 'all-inputs-match'));
+
+// Same diff, NEW flag appears -> cache MISS on flags, reviewer rules on F1!
+flagPositive = true;
+const flagMiss = await land();
+assert.equal(flagMiss.outcome, 'merged');
+assert(flagMiss.agents.includes('ledger-7-' + first.name));
+assert(flagMiss.agents.includes('rule-7-' + first.name));
+assert(flagMiss.trace.some(r => r.outcome === 'cache-miss' && r.cache_reason === 'flags'));
+
+// Principles digest changes -> cache MISS on principles.
+fs.writeFileSync(principles, origPrinciples + '\n<!-- changed -->\n');
+const princMiss = await land();
+assert.equal(princMiss.outcome, 'merged');
+assert(princMiss.agents.includes('ledger-7-' + first.name));
+assert(princMiss.trace.some(r => r.outcome === 'cache-miss' && r.cache_reason === 'principles'));
+
+// Second reviewer does not reuse the first reviewer's cached entry.
+fs.writeFileSync(principles, origPrinciples);
+await land();
+process.env.SEAT_MODELS_PATH = seatFile(m => m.reviewers = [first, second]);
+const otherSeat = await land();
+assert.equal(otherSeat.outcome, 'merged');
+assert(!otherSeat.agents.includes('ledger-7-' + first.name));
+assert(otherSeat.agents.includes('ledger-7-' + second.name));
+assert(otherSeat.trace.some(r => r.reviewer === second.name && r.outcome === 'cache-miss' && r.cache_reason === 'missing'));
+""")
+
+    def test_executable_change_forwards_notify_thread_id(self):
+        self.journey(r"""
+execFileSync(path.join(bin, 'land'), ['7'], {
+  cwd: projectPath,
+  env: { ...process.env, T3CODE_THREAD_ID: 'lead-thread-123' },
+});
+const launch = JSON.parse(fs.readFileSync(file('launch'), 'utf8'));
+assert.equal(launch.notifyThreadId, 'lead-thread-123');
 """)
 
 

@@ -83,8 +83,61 @@ to print that change's log records in append order.
    ruling of `confirmed-new` (blocks), `duplicate` or `dismissed`. Code
    checks coverage. The reviewer decides whether the claims are true.
    Reuse is keyed per reviewer and requires a passing ledger, matching
-   intent, PR, bar, builder and reviewer, and identical diff bytes
-   including whitespace.
+   repo, PR, intent SHA-256, bar, builder, reviewer, requested model,
+   verified executed model, `design-principles.md` SHA-256 digest, prompt
+   version, exact ordered active flags and flag rulings (with no
+   `confirmed-new` ruling), and identical diff bytes including whitespace. Active flags are
+   computed before cache lookup so a cache hit can never skip an unseen
+   flag. Cache hits and misses (with reason) are logged per reviewer.
+   Dismissed failures are never saved as cached passes.
+   If any reviewer hits an infra error (timeout, non-`done` turn, missing
+   or wrong `executedModel`, malformed ledger or flag rulings, or
+   blank-reason composition judgment), `land` refuses immediately as an
+   incomplete review without running adjudication.
+   When all reviewers finish cleanly and at least one valid finding exists
+   (`verdict === "fail"`, `confirmed-new` flag ruling, or reasoned
+   `compatible: false` composition judgment), `land` runs one fresh,
+   read-only `lead`-seat adjudication turn (`plan` mode, verified
+   `executedModel`) for that scope (`pr-<n>` or `compose`). Clean passes
+   skip adjudication. Prompts over 80,000 characters stage a private `0600`
+   packet under `coordinator/land-diffs/` and remove it in `finally`.
+   The adjudication input includes the pinned intent, principles, indexed
+   diff, all reviewer ledgers (passing and failing; composition also
+   includes every PR's ledger and flag rulings), and PR body / claimed
+   Builder / optional caller `context` JSON-encoded inside the unchecked
+   caller claims fence (never valid evidence). The Lead returns one `{ id, reviewer, key,
+   disposition: "fix" | "dismiss" | "unsure", reason, evidence }` ruling
+   per finding, plus nonblank `question` and `recommendation` if and only
+   if any ruling is `unsure` (else both `""`). `dismiss` requires at least
+   one pinned evidence reference (hunk ID, pinned `path:line` verified as a
+   Git blob via `git cat-file -t <head>:<path>` and `git show <head>:<path>`,
+   or obligation key);
+   dismissing an `intent-*` or `exclusion-*` row requires both that exact
+   key and counterevidence (`H<n>` or pinned `path:line`) proving the
+   reviewer's claim false. Genuine departures or trade-offs must be `fix`
+   or `unsure`. Every ruling is logged to `actions.jsonl` as
+   `stage: "adjudicate"`, `action: "adjudication"`, `outcome: disposition`.
+   Additional log records emitted by this change:
+   - `stage: "adjudicate"`, `action: "adjudication-escalation"`,
+     `outcome: "sent" | "failed" | "skipped"` (carries `scope`, `question`,
+     `recommendation`, `combined`, and when available `thread_id`, `route`,
+     and `detail`).
+   - `stage: "adjudicate"`, `action: "adjudication-packet-cleanup"`,
+     `outcome: "cleanup-failed"` (carries `scope`, `packet`, and
+     `error_code` when removing a packet owned by this run fails).
+   - `stage: "review"`, `outcome: "reused"` (`cache: "hit"`,
+     `cache_reason: "all-inputs-match"`) and `outcome: "cache-miss"`
+     (`cache: "miss"`, `cache_reason`).
+   - `stage: "notify"`, `action: "end-notice"`,
+     `outcome: "sent" | "failed" | "skipped"` (carries `run_outcome`,
+     `thread_id`, `thread_source`, and when available `route` and `detail`).
+   Code derives the terminal action: all `dismiss` continues through normal
+   gates with no extra owner card; any `fix` refuses listing the fixes; any
+   `unsure` (even alongside `fix`) escalates once to the pinned Coordinator
+   and refuses. `land` forwards optional `notifyThreadId` (from
+   `T3CODE_THREAD_ID`, falling back to the pinned Coordinator) and fires
+   `endNoticeOnce` on every non-merge exit (combining it into one message
+   when an `unsure` escalation goes to the same destination).
 4. Compose against current main. Batches, changed bases and reused reviews
    get a semantic conflict review. A single PR up to date with main can
    use its own head on dotfiles or with strict protection. Other protected
