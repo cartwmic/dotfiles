@@ -380,7 +380,7 @@ workflow("land", {
   // never replay the merge side effect or turn an error into an approval.
   let failure = "";
   const effect = (task: () => Promise<string>) => Effect.gen(function* () { return yield* Effect.promise(task); });
-  const attempt = (name: string, stage: string, task: () => Promise<unknown>) => Effect.gen(function* () {
+  const attempt = (name: string, stage: string, task: () => Promise<unknown>, recordResult = false) => Effect.gen(function* () {
     const json = yield* step(name, { returns: Schema.String }, effect(async () => {
       const start = Date.now();
       try {
@@ -390,14 +390,14 @@ workflow("land", {
       } catch (error) {
         const reason = error instanceof SyntaxError ? "Invalid JSON" : String((error as Error).message);
         log(stage, "refused", start, { step: name, reason });
+        if (recordResult) log("result", "refused", start, { failed_stage: stage, reason });
         return JSON.stringify({ reason });
       }
     }));
     return JSON.parse(json) as { value?: any; reason?: string };
   });
   const check = (name: string, stage: string, task: () => Promise<unknown>) => Effect.gen(function* () {
-    const result = yield* attempt(name, stage, task);
-    if (result.reason) log("result", "refused", Date.now(), { failed_stage: stage, reason: result.reason });
+    const result = yield* attempt(name, stage, task, true);
     failure = result.reason || "";
     return result.value;
   });

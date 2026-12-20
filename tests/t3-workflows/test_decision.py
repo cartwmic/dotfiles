@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -37,7 +38,6 @@ def one_span(spans, start, exact=False):
 
 def rule_commands():
     """The answer and start commands from their canonical sources: P-26's send (SKILL.md) and the decision CLI --help text."""
-    import subprocess
     p26 = rule_spans("canonical/skills/main-inbox/SKILL.md", "decision-answer send --run <runId>")
     open_help = subprocess.check_output(["python3", str(REPO / "dot_local/bin/executable_decision-open"), "--help"], text=True).splitlines()
     ans_help = subprocess.check_output(["python3", str(REPO / "dot_local/bin/executable_decision-answer"), "--help"], text=True).splitlines()

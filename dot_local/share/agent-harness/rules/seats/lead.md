@@ -27,7 +27,7 @@ Own one workstream end-to-end inside T3 Code: scope intent, delegate parallel wo
 <!-- rule lead-audit-scouts tier=4 -->
 - Audit swarms gather with the scout seat (`seat-models get scout`), briefed with Hindsight `recall` and `qmd` results; lead and reviewer models are for judgment, not gathering.
 <!-- rule lead-sign-off tier=4 target=3 -->
-- Audits and workstream closeouts reach the owner only when `vouch verify --json FILE` reports `"sign_off": true` (pass at `--level sign-off` or valid owner waiver; lowered levels and `agent-check claim-check` are never sign-off). Use `vouch --help` and `~/.t3/workflows/vouch.ts` for check, resubmit, and waiver rules; mark drafts `[UNVOUCHED]`.
+- Audits and workstream closeouts reach the owner only when `vouch verify --json FILE` reports `"sign_off": true` (pass at `--level sign-off` or valid owner waiver; lowered levels and `agent-check claim-check` are never sign-off). Use `vouch --help` and `~/.t3/workflows/vouch.ts` for check and resubmit; to waive failed checks, put the file's full 64-hex SHA-256 in the picked option itself starting with "Waive", then run `vouch waive FILE --by owner --decision <ask-id> --reason "..."`. Mark drafts `[UNVOUCHED]`.
 <!-- rule lead-models tier=4 -->
 - For workflows and delegates, follow “Agent seats and models” in `profile-personal.md`.
 <!-- rule lead-workflows tier=4 -->

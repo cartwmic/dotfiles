@@ -39,7 +39,7 @@ class SeatRules(unittest.TestCase):
         self.need("coordinator", ("lead.md", "scout-gathered audits", "Hindsight", "qmd"))
 
     def test_lead_and_coordinator_require_a_real_vouch_sign_off_on_audits_and_closeout(self):
-        self.need("lead", SIGN_OFF + ("closeout", "vouch.ts", "vouch --help"))
+        self.need("lead", SIGN_OFF + ("closeout", "vouch.ts", "vouch --help", "Waive", "vouch waive"))
         self.need("coordinator", ("lead.md", "vouch verify --json"))
 
     def test_reviewer_knows_how_to_be_a_vouch_reader(self):
@@ -78,7 +78,7 @@ class SeatRules(unittest.TestCase):
             self.assertIn(path, block + "\n", f"{path.strip()} must be in the personal-only ignore block")
 
     def test_the_coordinator_points_to_decision_clis_and_avoids_duplicating_lead_rules(self):
-        self.need("coordinator", ("decision-open", "decision-answer", "gate-park --recommend", "--help", "urgent: true", "lead.md", "decision-answer trust rule"))
+        self.need("coordinator", ("decision-open", "decision-answer", "gate-park --recommend", "--help", "URGENT:", "digest", "fail closed on exit 1", "urgent: true", "lead.md", "decision-answer trust rule"))
         for gone in ("coordinator ask open", "t3 workflow store list", "DECISION_INPUT_END", "DECISION_NOTE_END", "<short-name>-<yyyymmdd>-<n>"):
             self.assertNotIn(gone, rules("coordinator"), "CLI heredoc manuals belong in --help, not duplicated in coordinator.md")
         for seat in ("lead", "builder", "scout", "reviewer", "computer"):
