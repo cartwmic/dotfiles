@@ -1,0 +1,51 @@
+import runpy
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SKILL = ROOT / "dot_local/share/agent-harness/canonical/skills/council/SKILL.md"
+# Keep the leak checks in sync with triage.
+FORBIDDEN_PATTERNS = runpy.run_path(str(ROOT / "tests/triaging-automated-review/test_skill.py"))["FORBIDDEN_PATTERNS"]
+
+
+class SkillTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.text = SKILL.read_text()
+        cls.body = " ".join(cls.text.split("---\n", 2)[-1].split())
+
+    def test_plain_skill_and_front_matter(self):
+        self.assertFalse(SKILL.with_name("SKILL.md.tmpl").exists())
+        self.assertRegex(self.text, rf"^---\nname: {SKILL.parent.name}\ndescription: Use when [^\n]+\n---\n")
+
+    def test_no_work_profile_content(self):
+        for pattern, what in FORBIDDEN_PATTERNS:
+            self.assertNotRegex(self.text, pattern, what)
+
+    def test_short_orchestration_with_one_review_bar(self):
+        self.assertLessEqual(len(self.text.splitlines()), 40)
+        for ref in ("seat-models show", "reviewing-prs", "~/.local/share/agent-harness/finding-triage.md",
+                    "~/.local/share/agent-harness/design-principles.md"):
+            self.assertIn(ref, self.body)
+        self.assertNotRegex(self.body, r"(?i)\b(?:n|\d+)\s*/\s*10\b|\bscore(?:s|card)?\b")
+
+    def test_independent_first_round_and_frozen_inputs(self):
+        first = self.body.split("## Round 2", 1)[0]
+        for term in ("verbatim", "raw sources", "what the user gets", "inventory", "equivalents", "collisions"):
+            self.assertIn(term, first)
+        self.assertRegex(first, r"read-only.*until [^.]*round [^.]*finish")
+
+    def test_coverage_requires_matching_evidence(self):
+        self.assertRegex(self.body, r"(?i)covered[^.]*quote[^.]*path:line")
+        for term in ("same trigger", "same lifecycle stage", "merge", "readiness", "pre-review"):
+            self.assertIn(term, self.body)
+
+    def test_all_ideas_survive_comparison_and_reporting(self):
+        second = self.body.split("## Round 2", 1)[1]
+        for term in ("every", "Round 1", "one reviewer", "final report", "kept", "consolidated", "deferred",
+                     "dropped", "evidence", "unify", "replace", "shared primitive", "incidental local defects"):
+            self.assertIn(term, second)
+
+
+if __name__ == "__main__":
+    unittest.main()

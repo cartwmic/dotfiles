@@ -18,6 +18,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
 import inproc  # noqa: E402
 import old_suite  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_comment_sync import FAKE_GH as FAKE_API, gh_review  # noqa: E402
 
 SCRIPT = ROOT / "dot_local/bin/executable_comment-sync"
 _WATCH_CONTRACT_RAN = False
@@ -44,14 +46,7 @@ if sys.argv[1:3] == ["pr", "view"]:
         sys.exit(1)
     print(url)
     sys.exit(0)
-data = json.load(open(os.environ["FAKE_GH_DATA"]))
-path = sys.argv[-1]
-if path in data:
-    sys.stdout.write(json.dumps(data[path]))
-else:
-    sys.stderr.write("404 " + path)
-    sys.exit(1)
-"""
+""" + FAKE_API
 
 FAKE_GH_SLOW = FAKE_GH.replace('if sys.argv[1:3] == ["pr", "view"]:', FAKE_GH_SLOW_BLOCK + 'if sys.argv[1:3] == ["pr", "view"]:', 1)
 
@@ -73,8 +68,12 @@ class Base(unittest.TestCase):
         self.work = self.dir / "work"
         self.work.mkdir()
 
-    def set_gh(self, issue=None, review=None):
-        self.gh_data.write_text(json.dumps({"repos/octo/repo/issues/7/comments": issue or [], "repos/octo/repo/pulls/7/comments": review or []}))
+    def set_gh(self, issue=None, review=None, reviews=None):
+        self.gh_data.write_text(json.dumps({
+            "repos/octo/repo/issues/7/comments": issue or [],
+            "repos/octo/repo/pulls/7/comments": review or [],
+            "reviews": reviews or [],
+        }))
 
     def env(self, **extra):
         env = {"PATH": os.environ["PATH"], "HOME": self.tmp.name, "COMMENT_SYNC_STATE_PATH": str(self.state), "COMMENT_SYNC_WATCHES_PATH": str(self.watches),
@@ -204,6 +203,17 @@ class CheckAll(Base):
         self.run_script("watch", "--pr", PR)
         r = self.run_script("check-all", "--cwd", str(self.work))
         self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+    def test_check_all_saves_review_revision_and_logs_only_the_id(self):
+        self.set_gh(reviews=[gh_review(9, "APPROVED", body=SECRET, updatedAt="t")])
+        self.run_script("watch", "--pr", PR)
+        r = self.run_script("check-all", "--cwd", str(self.work))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("APPROVED", r.stdout)
+        self.assertIn("gh api graphql", self.calls_text())
+        self.assertEqual(json.loads(self.state.read_text()), {"pending:pr:" + PR: ["reviewsum:9@t"]})
+        self.assertEqual(self.log_rows()[-1]["unread_ids"], ["pr:" + PR + ":reviewsum:9"])
+        self.assertNotIn(SECRET, self.log.read_text())
 
     def test_a_target_that_cannot_be_read_is_named_never_dropped(self):
         self.run_script("watch", "--shartifact", PAGE)

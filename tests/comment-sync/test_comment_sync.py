@@ -1,12 +1,13 @@
 """comment-sync (dot_local/bin/executable_comment-sync): the gate that refuses a write while comments are unread.
 
-Every test starts the real script as a child process. GitHub is a stand-in `gh` (a small Python script that answers `gh api --paginate PATH` from a JSON file
+The command tests run the real script. GitHub is a stand-in `gh` (a small Python script that answers REST and GraphQL requests from a JSON file
 the test writes) and shartifacts is a local HTTP server; no network. One test runs the script under the repo's log-probe to show the record survives the terminal.
 
 Run directly: python3 tests/comment-sync/test_comment_sync.py
 """
 import json
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,7 @@ sys.path.insert(0, str(ROOT / "tests/support"))
 import inproc  # noqa: E402  the first run of the script is a real start, later runs in this process (tests/support/inproc.py)
 LOG_PROBE = ROOT / "dot_local/share/agent-harness/bin/executable_log-probe"
 PR = "octo/repo#7"
+CREATED = "2026-12-03T01:02:03Z"
 SECRET_BODY = "please rename the flag before you merge, token-looking-text-ghp_NOTREAL"
 
 FAKE_GH = """#!/usr/bin/env python3
@@ -34,8 +36,25 @@ if os.environ.get("FAKE_GH_HANG"):
 if os.environ.get("FAKE_GH_STDERR"):
     sys.stderr.write(os.environ["FAKE_GH_STDERR"] + "\\n")
     sys.exit(1)
+if sys.argv[1:3] == ["api", "graphql"]:
+    fields = dict(arg.split("=", 1) for arg in sys.argv[4::2])
+    assert fields["owner"] == "octo" and fields["name"] == "repo" and fields["number"] == "7"
+    assert sys.argv[sys.argv.index("number=7") - 1] == "-F"
+    assert all(field in fields["query"] for field in ("reviews", "fullDatabaseId", "updatedAt", "pageInfo"))
+    if "graphql" in data:
+        print(data["graphql"])
+        sys.exit(0)
+    if "reviews" not in data:
+        sys.exit("HTTP 404")
+    items = data["reviews"]
+    start = int(fields.get("cursor", "0"))
+    end = start + 2 if os.environ.get("FAKE_GH_PAGES") else len(items)
+    info = {"hasNextPage": end < len(items), "endCursor": str(end)}
+    reviews = {"nodes": items[start:end], "pageInfo": info}
+    print(json.dumps({"data": {"repository": {"pullRequest": {"reviews": reviews}}}}))
+    sys.exit(0)
 path = sys.argv[-1]
-if os.environ.get("FAKE_GH_PAGES") and path in data:
+if os.environ.get("FAKE_GH_PAGES") and data.get(path):
     items = data[path]
     for i in range(0, len(items), 2):          # --paginate prints one array per page, back to back
         sys.stdout.write(json.dumps(items[i:i + 2]))
@@ -48,7 +67,75 @@ else:
 
 
 def gh_comment(cid, login="reviewer", body=SECRET_BODY):
-    return {"id": cid, "user": {"login": login}, "created_at": "2026-12-03T01:02:03Z", "body": body}
+    return {"id": cid, "user": {"login": login}, "created_at": CREATED, "body": body}
+
+
+def gh_review(cid, state, body=SECRET_BODY, **fields):
+    return {"fullDatabaseId": str(cid), "state": state, "body": body, "submittedAt": CREATED, "updatedAt": CREATED,
+            "author": {"login": "reviewer", "__typename": "User"}, **fields}
+
+
+class RevisionTests(unittest.TestCase):
+    def test_review_page_preserves_edit_time_and_rejects_partial_data(self):
+        script = runpy.run_path(str(SCRIPT))
+        node = gh_review(5000000001, "COMMENTED", updatedAt="edited")
+        reviews = {"nodes": [node], "pageInfo": {"hasNextPage": True, "endCursor": "next"}}
+        response = {"data": {"repository": {"pullRequest": {"reviews": reviews}}}}
+        comments, cursor = script["review_page"](response)
+        self.assertEqual(cursor, "next")
+        self.assertEqual(script["pr_comment"]("reviewsum", comments[0])["token"], "reviewsum:5000000001@edited")
+        response["errors"] = [{"message": "partial data"}]
+        with self.assertRaises(script["Unreadable"]):
+            script["review_page"](response)
+
+    def test_attribution_must_start_the_comment_and_name_its_author(self):
+        ignored = runpy.run_path(str(SCRIPT))["is_ignored_pr_comment"]
+        assemble = runpy.run_path(str(SCRIPT.with_name("executable_pr-thread-reply")))["assemble"]
+        reply = assemble("Fixed.", "cartwmic")
+        self.assertEqual(reply, "> [!NOTE]\n> 🤖 Agent-assisted reply for @cartwmic\n\nFixed.")
+        self.assertTrue(ignored(gh_comment(1, "cartwmic", reply)))
+        self.assertFalse(ignored(gh_comment(1, "other", reply)))
+        self.assertFalse(ignored(gh_comment(1, "cartwmic", "Here is what it said:\n" + reply)))
+        self.assertFalse(ignored(gh_comment(1, "alice", assemble("Fixed.", "alice2"))))
+        self.assertTrue(ignored(gh_comment(1, "CartWmic", "\r\n" + reply.replace("\n", "\r\n"))))
+        self.assertTrue(ignored(gh_comment(1, "cartwmic", reply.split("\n\n")[0])))
+
+    def test_upgrade_is_saved_even_when_pending_already_matches(self):
+        decide = runpy.run_path(str(SCRIPT))["decide"]
+        tokens = ["issue:1@t1", "issue:1@t2"]
+        state = {"pr:x": ["issue:1"], "pending:pr:x": tokens}
+        comments = [{"id": "issue:1", "token": token} for token in tokens]
+        self.assertEqual(decide(state, "pr:x", comments), ([], True))
+        self.assertEqual(state["pr:x"], tokens)
+        self.assertEqual(decide(state, "pr:x", comments), ([], False))
+
+    def test_review_display_time_and_revision_fallbacks(self):
+        pr_comment = runpy.run_path(str(SCRIPT))["pr_comment"]
+        for submitted, updated, created, at, token in (
+            ("s", "u", "c", "s", "reviewsum:1@u"),
+            ("s", "", "c", "s", "reviewsum:1@s"),
+            (None, "u", "c", "u", "reviewsum:1@u"),
+            ("", None, "c", "c", "reviewsum:1@c"),
+            (None, None, None, "", "reviewsum:1"),
+        ):
+            review = {"id": 1, "state": "APPROVED", "submitted_at": submitted, "updated_at": updated, "created_at": created}
+            item = pr_comment("reviewsum", review)
+            self.assertEqual((item["at"], item["token"]), (at, token))
+
+    def test_seen_matches_a_legacy_id_or_the_exact_revision(self):
+        decide = runpy.run_path(str(SCRIPT))["decide"]
+        state = {"pr:x": ["issue:1", "issue:2@t1", "issue:3@t1"]}
+        comments = [{"id": "issue:1", "token": "issue:1@t2"}, {"id": "issue:2", "token": "issue:2@t1"},
+                    {"id": "issue:3", "token": "issue:3@t2"}, {"id": "issue:4", "token": "issue:4"}]
+        self.assertEqual(decide(state, "pr:x", comments), (comments[2:], True))
+        self.assertEqual(state["pending:pr:x"], [c["token"] for c in comments])
+        self.assertEqual(decide(state, "pr:x", comments), (comments[2:], False))
+
+    def test_explicit_revision_only_clears_that_revision(self):
+        acknowledge = runpy.run_path(str(SCRIPT))["acknowledge"]
+        state = {"pr:x": ["issue:1", "issue:1@old"], "pending:pr:x": ["issue:1@t2", "issue:2@t1"]}
+        acknowledge(state, "pr:x", "issue:1@t1,issue:2@t1,issue:3")
+        self.assertEqual(state, {"pr:x": ["issue:1@t1", "issue:2@t1", "issue:3"], "pending:pr:x": ["issue:1@t2"]})
 
 
 class Shartifacts(BaseHTTPRequestHandler):
@@ -89,8 +176,12 @@ class CommentSyncTests(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
         self.addCleanup(self.server.server_close)
 
-    def set_gh(self, issue=None, review=None):
-        self.gh_data.write_text(json.dumps({"repos/octo/repo/issues/7/comments": issue or [], "repos/octo/repo/pulls/7/comments": review or []}))
+    def set_gh(self, issue=None, review=None, reviews=None):
+        self.gh_data.write_text(json.dumps({
+            "repos/octo/repo/issues/7/comments": issue or [],
+            "repos/octo/repo/pulls/7/comments": review or [],
+            "reviews": reviews or [],
+        }))
 
     def env(self, **extra):
         env = {"PATH": os.environ["PATH"], "HOME": self.tmp.name, "COMMENT_SYNC_STATE_PATH": str(self.state), "COMMENT_SYNC_LOG": str(self.log),
@@ -115,7 +206,8 @@ class CommentSyncTests(unittest.TestCase):
         self.assertIn("reviewer", refused.stdout)
         self.assertIn("other", refused.stdout)
         self.assertIn("please rename the flag", refused.stdout)
-        self.assertEqual(json.loads(self.state.read_text()), {"pending:pr:" + PR: ["issue:11", "review:12"]}, "check alone marks nothing seen; it saves what it saw")
+        self.assertEqual(json.loads(self.state.read_text()), {"pending:pr:" + PR: ["issue:11@" + CREATED, "review:12@" + CREATED]},
+                         "check alone marks nothing seen; it saves what it saw")
         self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
 
@@ -145,6 +237,122 @@ class CommentSyncTests(unittest.TestCase):
         self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
         self.assertIn("5 unread", refused.stdout)
 
+    def test_bodyless_change_request_blocks_until_ack(self):
+        self.set_gh(reviews=[gh_review(99, "CHANGES_REQUESTED", body=None, submittedAt="t1", updatedAt="t1")])
+        result = self.run_script("check", "--pr", PR)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("reviewsum:99", result.stdout)
+        self.assertIn("CHANGES_REQUESTED", result.stdout)
+        self.assertIn("t1", result.stdout)
+        self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
+        self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["reviewsum:99@t1"]})
+        self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
+
+    def test_paginated_reviews_keep_human_verdicts_and_nonempty_comments(self):
+        self.set_gh(reviews=[
+            gh_review(1, "APPROVED", body=""),
+            gh_review(2, "COMMENTED", body="   "),
+            gh_review(3, "PENDING"),
+            gh_review(4, "APPROVED", author={"__typename": "Bot", "login": "ci"}),
+            gh_review(5, "CHANGES_REQUESTED", author={"__typename": "User", "login": "ci[bot]"}),
+            gh_review(6, "COMMENTED", body="<!-- agent-comment -->"),
+            gh_review(7, "DISMISSED", body=""),
+            gh_review(8, "COMMENTED", body="please explain", author=None),
+        ])
+        result = self.run_script("check", "--pr", PR, FAKE_GH_PAGES="1")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("3 unread", result.stdout)
+        self.assertIn("reviewsum:8  ?  ", result.stdout)
+        for expected in ("APPROVED", "DISMISSED", "COMMENTED", "please explain"):
+            self.assertIn(expected, result.stdout)
+        self.assertEqual(self.log_rows()[-1]["unread_ids"], ["pr:" + PR + ":reviewsum:%d" % i for i in (1, 7, 8)])
+
+    def test_review_read_failure_discards_even_successful_comment_reads(self):
+        def page(nodes, **info):
+            reviews = {"nodes": nodes, "pageInfo": info}
+            return json.dumps({"data": {"repository": {"pullRequest": {"reviews": reviews}}}})
+
+        for response in (None, "not-json", "{}", '{"errors":[{"message":"failed"}]}',
+                         page(None, hasNextPage=False), page([None], hasNextPage=False),
+                         page([{"state": "APPROVED"}], hasNextPage=False), page([]),
+                         page([], hasNextPage=True), page([], hasNextPage=True, endCursor="1")):
+            with self.subTest(response=response):
+                self.set_gh(issue=[gh_comment(11)])
+                data = json.loads(self.gh_data.read_text())
+                if response is None:
+                    del data["reviews"]  # gh exits nonzero for a missing resource
+                else:
+                    data["graphql"] = response
+                self.gh_data.write_text(json.dumps(data))
+                result = self.run_script("check", "--pr", PR)
+                self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                self.assertIn("graphql", result.stderr)
+                self.assertFalse(self.state.exists())
+                self.assertIn("graphql", self.log_rows()[-1]["error"])
+
+    def test_edits_after_check_survive_ack_and_replace_previous_revisions(self):
+        comment = dict(gh_comment(11), updated_at="t1")
+        review = gh_review(11, "COMMENTED", submittedAt="submitted", updatedAt="t1")
+        self.set_gh(issue=[comment], review=[comment], reviews=[review])
+        self.assertEqual(self.run_script("check", "--pr", PR).returncode, 1)
+        comment.update(body="edited comment", updated_at="t2")
+        review.update(body="edited review", updatedAt="t2")
+        self.set_gh(issue=[comment], review=[comment], reviews=[review])
+        self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
+        ids = ["issue:11", "review:11", "reviewsum:11"]
+        self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: [i + "@t1" for i in ids]})
+        result = self.run_script("check", "--pr", PR)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("3 unread", result.stdout)
+        self.assertIn("edited comment", result.stdout)
+        self.assertIn("edited review", result.stdout)
+        self.assertIn("submitted", result.stdout)
+        self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
+        self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: [i + "@t2" for i in ids]})
+        self.assertEqual(self.log_rows()[-1]["acked_ids"], ["pr:" + PR + ":" + i for i in ids])
+        self.assertNotIn("edited", self.log.read_text())
+        self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
+
+    def test_bare_seen_id_upgrades_once_then_edits_are_unread(self):
+        self.state.parent.mkdir(parents=True)
+        self.state.write_text(json.dumps({"pr:" + PR: ["issue:1"]}))
+        self.check_bare_id_upgrade()
+
+    def test_ack_by_id_before_check_upgrades_once_then_edits_are_unread(self):
+        self.assertEqual(self.run_script("ack", "--pr", PR, "--ids", "issue:1").returncode, 0)
+        self.check_bare_id_upgrade()
+
+    def test_repeated_ack_by_bare_id_keeps_seen_revision(self):
+        self.set_gh(issue=[dict(gh_comment(1), updated_at="t1")])
+        self.assertEqual(self.run_script("check", "--pr", PR).returncode, 1)
+        self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
+        self.assertEqual(self.run_script("ack", "--pr", PR, "--ids", "issue:1").returncode, 0)
+        self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["issue:1@t1"]})
+        self.set_gh(issue=[dict(gh_comment(1, body="edited"), updated_at="t2")])
+        result = self.run_script("check", "--pr", PR)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("edited", result.stdout)
+
+    def check_bare_id_upgrade(self):
+        self.set_gh(issue=[dict(gh_comment(1), updated_at="t1")])
+        self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
+        self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["issue:1@t1"], "pending:pr:" + PR: ["issue:1@t1"]})
+        self.set_gh(issue=[dict(gh_comment(1, body="edited"), updated_at="t2")])
+        result = self.run_script("check", "--pr", PR)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("edited", result.stdout)
+
+    def test_legacy_seen_id_suppresses_only_the_existing_comment(self):
+        self.state.parent.mkdir(parents=True)
+        self.state.write_text(json.dumps({"pr:" + PR: ["issue:11"]}))
+        self.set_gh(issue=[gh_comment(11), gh_comment(13)])
+        result = self.run_script("check", "--pr", PR)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn("issue:11", result.stdout)
+        self.assertIn("issue:13", result.stdout)
+        self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
+        self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["issue:11@" + CREATED, "issue:13@" + CREATED]})
+
     def test_a_failed_read_never_passes_and_saves_nothing(self):
         self.set_gh(issue=[gh_comment(11)])
         r = self.run_script("check", "--pr", PR, FAKE_GH_FAIL="1")
@@ -170,7 +378,7 @@ class CommentSyncTests(unittest.TestCase):
         self.run_script("check", "--pr", PR)
         self.run_script("ack", "--pr", PR)
         state = json.loads(self.state.read_text())
-        self.assertEqual(state, {"pr:" + PR: ["issue:11", "review:12"]})
+        self.assertEqual(state, {"pr:" + PR: ["issue:11@" + CREATED, "review:12@" + CREATED]})
         self.assertEqual([p.name for p in self.state.parent.iterdir()], [self.state.name], "no temporary file is left behind")
         self.assertNotIn("rename", self.state.read_text())
 
@@ -196,7 +404,7 @@ class CommentSyncTests(unittest.TestCase):
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 1)
         self.set_gh(issue=[gh_comment(1, body="c1"), gh_comment(2, body="c2"), gh_comment(3, "late", body="c3 arrived after check")])  # posted between check and ack
         self.assertEqual(self.run_script("ack", "--pr", PR, FAKE_GH_FAIL="1").returncode, 0, "ack does not fetch, so a dead gh cannot matter")
-        self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["issue:1", "issue:2"]})
+        self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["issue:1@" + CREATED, "issue:2@" + CREATED]})
         again = self.run_script("check", "--pr", PR)
         self.assertEqual(again.returncode, 1, again.stdout + again.stderr)
         self.assertIn("1 unread", again.stdout)
@@ -209,7 +417,8 @@ class CommentSyncTests(unittest.TestCase):
         self.set_gh(issue=[gh_comment(1), gh_comment(2)])
         self.run_script("check", "--pr", PR)
         self.assertEqual(self.run_script("ack", "--pr", PR, "--ids", "issue:1").returncode, 0)
-        self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["issue:1"], "pending:pr:" + PR: ["issue:2"]})
+        self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["issue:1@" + CREATED], "pending:pr:" + PR: ["issue:2@" + CREATED]})
+        self.assertEqual(self.log_rows()[-1]["acked_ids"], ["pr:" + PR + ":issue:1"])
         again = self.run_script("check", "--pr", PR)
         self.assertEqual(again.returncode, 1)
         self.assertIn("1 unread", again.stdout)
@@ -236,6 +445,18 @@ class CommentSyncTests(unittest.TestCase):
 
     def test_shartifact_unreachable_page_is_a_failed_read(self):
         self.assertEqual(self.run_script("check", "--shartifact", "missing").returncode, 3)
+
+    def test_shartifact_edit_resurfaces_and_undated_comment_stays_seen(self):
+        comment = {"id": "o1", "author": "you", "body": SECRET_BODY, "created_at": "t1"}
+        self.server.comments["/api/artifacts/page/comments"] = [comment, {"id": "o2", "author": "you"}]
+        self.assertEqual(self.run_script("check", "--shartifact", "page").returncode, 1)
+        self.assertEqual(self.run_script("ack", "--shartifact", "page").returncode, 0)
+        self.assertEqual(json.loads(self.state.read_text()), {"shartifact:page": ["o1@t1", "o2"]})
+        comment.update(body="revised", updated_at="t2")
+        result = self.run_script("check", "--shartifact", "page")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("revised", result.stdout)
+        self.assertEqual(self.log_rows()[-1]["unread_ids"], ["shartifact:page:o1"])
 
     # exit 4: a transient outage (still a failure; the gate must not pass on it). Everything else is exit 3.
 

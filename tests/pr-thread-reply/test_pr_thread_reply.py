@@ -1,0 +1,460 @@
+"""Pure policy tests and real CLI journeys with scripted external commands."""
+import json
+import os
+import runpy
+import subprocess
+import sys
+import tempfile
+import unittest
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "dot_local/bin/executable_pr-thread-reply"
+PROBE = ROOT / "dot_local/share/agent-harness/bin/executable_log-probe"
+reply = SimpleNamespace(**runpy.run_path(str(SCRIPT)))
+BASE = ["--repo", "octo/demo", "--pr", "7"]
+BODY = ["--body-file", "-"]
+THREAD = ["--thread-id", "T"]
+HEADER = "> [!NOTE]\n> 🤖 Agent-assisted reply for @Moon\n\n"
+TEXT = "Sentinel private comment 21345"
+URL = "https://github.com/octo/demo/pull/7#discussion_r91"
+
+
+class Rules(unittest.TestCase):
+    def test_exact_header_and_separator(self):
+        for body in [TEXT, HEADER + TEXT, "\r\n\n" + (HEADER + TEXT).replace("\n", "\r\n"),
+                     HEADER.rstrip() + "\n" + TEXT, HEADER + "\n\n" + TEXT]:
+            self.assertEqual(reply.assemble(body, "Moon"), HEADER + TEXT)
+        for other in ["Sun", "Moonbeam", "Moon extra"]:
+            body = HEADER.replace("Moon", other) + TEXT
+            self.assertEqual(reply.assemble(body, "Moon"), HEADER + body)
+
+    def test_header_alone_is_empty(self):
+        for body in (HEADER.rstrip(), HEADER.rstrip() + "\n", HEADER + " \t"):
+            with self.assertRaises(reply.Stop) as error:
+                reply.assemble(body, "Moon")
+            self.assertEqual(error.exception.reason, "empty-body")
+
+    def test_only_line_endings_and_final_newlines_can_differ(self):
+        self.assertTrue(reply.matches("a\nb\n", "a\r\nb"))
+        for stored in [None, "a b", " a\nb", "a\nb ", "a\nbc"]:
+            self.assertFalse(reply.matches("a\nb\n", stored))
+
+    def test_only_complete_nonempty_bot_and_viewer_threads(self):
+        safe = [{"author": a} for a in [{"__typename": "Bot"}, {"login": "robot[bot]"}, {"login": "mOOn"}]]
+        self.assertIsNone(reply.unsafe_reason(safe, "Moon", True))
+        self.assertTrue(reply.unsafe_reason(safe, "Moon", False))
+        self.assertTrue(reply.unsafe_reason([], "Moon", True))
+        for bad in [{}, {"author": None}, {"author": {}}, {"author": {"login": "sun"}}]:
+            self.assertEqual(reply.unsafe_reason([bad, *safe], "Moon", True), "not a bot thread")
+            self.assertTrue(reply.unsafe_reason([*safe, bad], "Moon", True))
+        self.assertIsNone(reply.unsafe_reason(safe[1:], "Moon", True))
+        viewer = {"author": {"login": "Moon", "__typename": "User"}}
+        for comments in ([viewer], [viewer, *safe]):
+            self.assertEqual(reply.unsafe_reason(comments, "Moon", True), "not a bot thread")
+
+    def test_receipt_url_matches_target_and_mode(self):
+        for mode in ("comment", "inline", "reply"):
+            web = URL.replace("discussion_r", "issuecomment-") if mode == "comment" else URL
+            kind = "issues" if mode == "comment" else "pulls"
+            api = f"/repos/octo/demo/{kind}/comments/91"
+            for url in (web, "https://api.github.com" + api, "http://internal/api/v3" + api):
+                self.assertTrue(reply.valid_receipt_url(url, "Octo/Demo", 7, 91, mode), url)
+                self.assertFalse(reply.valid_receipt_url(url, "octo/other", 7, 91, mode), url)
+                self.assertFalse(reply.valid_receipt_url(url, "octo/demo", 7, 92, mode), url)
+                other = "inline" if mode == "comment" else "comment"
+                self.assertFalse(reply.valid_receipt_url(url, "octo/demo", 7, 91, other), url)
+        for url in ("not a URL", URL.replace("/7", "/8"), URL.replace("https", "ftp"),
+                    URL.replace("github.com", ""), "https://[broken", None):
+            self.assertFalse(reply.valid_receipt_url(url, "octo/demo", 7, 91, "reply"), url)
+
+    def test_modes_and_paths(self):
+        for flags, mode, path in [
+            ([], "comment", "issues/7/comments"),
+            (["--path", "doc", "--line", "2"], "inline", "pulls/7/comments"),
+            (THREAD, "reply", "pulls/7/comments/41/replies"),
+        ]:
+            args = reply.parse_args(BASE + BODY + flags)
+            self.assertEqual(args.mode, mode)
+            self.assertEqual(reply.post_path(args, "41"), "repos/octo/demo/" + path)
+        self.assertEqual(reply.parse_args(BASE + THREAD + ["--resolve-only"]).mode, "resolve-only")
+
+    def test_bad_arguments(self):
+        bad = [["--repo", r] for r in [".", "./demo", "../demo", "x/.", "x/..", "one", "x/y/z", "x/a?"]]
+        bad += [["--pr", "a"], ["--reply-to", "-5"], ["--path", "a"], ["--line", "2"],
+                ["--resolve"], ["--resolve-only"], ["--no-header"], ["--thread-id", ""],
+                [*THREAD, "--reply-to", "3"], [*THREAD, "--path", "a", "--line", "5"],
+                ["--path", "a", "--line", "1", "--side", "UP"]]
+        bad += [["--path", "a", "--line", n] for n in ("0", "-1", "1.2")]
+        for args in [BASE, BASE + ["--resolve-only"], *(BASE + BODY + b for b in bad)]:
+            with self.subTest(args=args), self.assertRaises(reply.Stop):
+                reply.parse_args(args)
+
+
+# The two connections have independent cursors. The second snapshot may
+# change after the POST. Record the external commands in a scratch directory.
+BACKEND = r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+env = os.environ
+trace = Path(env["TRACE"])
+args = sys.argv[1:]
+case = env.get("CASE")
+posted = trace.with_suffix(".posted")
+event = {"args": args}
+
+def emit(kind, data=None, code=0):
+    with trace.open("a") as f:
+        print(json.dumps(dict(event, kind=kind)), file=f)
+    if data is not None:
+        print(data if isinstance(data, str) else json.dumps(data))
+    sys.exit(code)
+
+if Path(sys.argv[0]).name == "public-text-check":
+    path = Path(args[args.index("--file") + 1].split("=", 1)[1])
+    event.update(body=path.read_text(), mode=path.stat().st_mode & 0o777, path=str(path))
+    emit("check", "checker output", int(env.get("CHECK", 0)))
+
+assert args[0] == "api"
+if args[1:] == ["user", "--jq", ".login"]:
+    emit("viewer", env["LOGIN"], int(case == "auth"))
+if args[1:] == ["repos/octo/demo/pulls/7", "--jq", ".head.sha"]:
+    emit("head", "abcd1234")
+fields = dict(args[i+1].split("=", 1) for i, flag in enumerate(args) if flag in ("-f", "-F"))
+if args[1] == "graphql":
+    query = fields["query"]
+    if "resolveReviewThread" in query:
+        assert "T" in fields.values()
+        emit("resolve", {"data":{"resolveReviewThread":{"thread":{"isResolved":True}}}},
+             int(case == "mutation"))
+    cursor = fields.get("cursor")
+    lookup = "reviewThreads" in query
+    if lookup:
+        assert "reviewThreads(first:100,after:$cursor)" in "".join(query.split())
+        if not cursor:
+            page = {"nodes":[], "pageInfo":{"hasNextPage":True, "endCursor":"more-threads"}}
+            emit("threads", {"data":{"repository":{"pullRequest":{"reviewThreads":page}}}})
+        assert cursor == "more-threads"
+        cursor = None
+    else:
+        assert "comments(first:100,after:$cursor)" in "".join(query.split())
+        assert "T" in fields.values()
+    assert "fullDatabaseId" in query and "author" in query and "__typename" in query
+    if posted.exists() and case == "reread":
+        emit("read", code=1)
+    if case in ("null-node", "empty-node"):
+        emit("read", {"data":{"node":None if case == "null-node" else {}}})
+    n = int(env.get("COUNT", "25"))
+    start = int(cursor or 0)
+    end = min(start + 100, n)
+    nodes = []
+    for i in range(start, end):
+        author = {"login":"moon"} if i % 2 else {"login":"robot","__typename":"Bot"}
+        if (case == "human" or (case == "late" and posted.exists())
+                or (case == "gone" and not posted.exists())) and i == 1:
+            author = {"login":"human"}
+        if case == "ghost" and i == 0:
+            author = None
+        if case == "viewer-only":
+            author = {"login":"Moon", "__typename":"User"}
+        nodes.append({"fullDatabaseId":str(3000000000+i), "author":author})
+    info = {"hasNextPage":end<n, "endCursor":str(end)}
+    if case == "incomplete":
+        info = {"hasNextPage":True, "endCursor":None}
+    thread = {"id":"T", "pullRequest":{"number":8 if case=="wrong" else 7},
+              "repository":{"nameWithOwner":"octo/demo"},
+              "comments":{"nodes":nodes, "totalCount":n, "pageInfo":info}}
+    event["start"] = start
+    if lookup:
+        page = {"nodes":[thread], "pageInfo":{"hasNextPage":False}}
+        emit("threads", {"data":{"repository":{"pullRequest":{"reviewThreads":page}}}})
+    emit("read", {"data":{"node":thread}})
+if "POST" in args:
+    index = next(i for i, arg in enumerate(args) if arg.startswith("body=@"))
+    assert args[index-1] == "-F"
+    path = Path(args[index][6:])
+    body = path.read_text()
+    event.update(body=body, path=str(path))
+    posted.write_text(body)
+    if case == "empty-receipt":
+        emit("post", {})
+    if case == "empty-stdout":
+        event["kind"] = "post"
+        with open(env["TRACE"], "a") as handle:
+            handle.write(json.dumps(event) + "\n")
+        sys.exit(0)
+    if case == "list-receipt":
+        emit("post", [])
+    fragment = "issuecomment-91" if "/issues/" in args[3] else "discussion_r91"
+    result = {"id":91, "html_url":env.get("RECEIPT_URL", "https://github.com/octo/demo/pull/7#" + fragment)}
+    if case not in ("mismatch", "fallback"):
+        result["body"] = body.replace("\n", "\r\n") + "\r\n"
+    if case == "no-url":
+        del result["html_url"]
+    if case == "fallback":
+        del result["html_url"]
+        result["url"] = "https://enterprise.test/api/v3/repos/octo/demo/issues/comments/91"
+    emit("post", result)
+if any(p.endswith("/comments/91") for p in args):
+    emit("verify", {"id":91,"body":"wrong" if case=="mismatch" else posted.read_text()})
+emit("unexpected", code=2)
+'''
+
+
+class Journeys(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.trace = self.root / "trace"
+        self.log = self.root / "actions"
+        self.cache = self.root / "cache"
+        for name in ("gh", "public-text-check"):
+            path = self.root / name
+            path.write_text(BACKEND)
+            path.chmod(0o755)
+        self.env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"], LOGIN="Moon",
+                        TRACE=str(self.trace), GH_CONFIG_DIR=tmp.name, XDG_STATE_HOME=tmp.name, GH_HOST="github.com",
+                        PR_THREAD_REPLY_LOG=str(self.log), PR_THREAD_REPLY_VIEWER_CACHE=str(self.cache),
+                        PR_THREAD_REPLY_PUBLIC_CHECK_BIN="public-text-check", PR_THREAD_REPLY_GH_BIN="gh")
+        for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+            self.env.pop(name, None)
+
+    def invoke(self, *flags, code=0, body=TEXT, **env):
+        self.trace.write_text("")
+        self.trace.with_suffix(".posted").unlink(missing_ok=True)
+        before = self.log.read_text() if self.log.exists() else ""
+        run = subprocess.run([SCRIPT, *BASE, *flags], input=body, text=True, capture_output=True,
+                             env=dict(self.env, **env), timeout=15)
+        self.calls = [json.loads(line) for line in self.trace.read_text().splitlines()]
+        self.kinds = [c["kind"] for c in self.calls]
+        self.assertEqual(run.returncode, code, (run.stdout, run.stderr, self.kinds))
+        self.stderr = run.stderr
+        self.assertNotIn(TEXT, self.log.read_text())
+        added = self.log.read_text()[len(before):].splitlines()
+        self.assertEqual(len(added), 1)
+        self.record = json.loads(added[0])
+        self.assertEqual(self.record["exit"], code)
+        self.assertEqual(uuid.UUID(self.record["action_id"]).version, 4)
+        self.assertTrue(self.record["utc"].endswith("Z"))
+        self.assertGreaterEqual(self.record["duration_ms"], 0)
+        self.assertLessEqual(self.kinds.count("post"), 1)
+        for c in self.calls:
+            if "path" in c:
+                self.assertFalse(Path(c["path"]).exists())
+        summary = json.loads(run.stdout)
+        for key in ("outcome", "posted_id", "posted_url", "verified", "resolved", "resolve_skipped_reason",
+                    "partial", "viewer", "participant_count", "dry_run", "mode", "error_code", "repo", "pr"):
+            self.assertEqual(summary[key], self.record[key])
+        return summary
+
+    def test_private_file_checked_then_posted_and_verified(self):
+        source = self.root / "input"
+        source.write_text(TEXT)
+        result = self.invoke("--body-file", source, "--caller", "review")
+        self.assertEqual(self.kinds, ["viewer", "check", "post"])
+        _, check, post = self.calls
+        self.assertEqual(check["mode"], 0o600)
+        self.assertEqual(check["args"], ["--repo", "octo/demo", "--file", "comment="+check["path"], "--caller", "review"])
+        self.assertEqual(check["body"], HEADER+TEXT)
+        self.assertEqual(post["body"], check["body"])
+        self.assertEqual(post["path"], check["path"])
+        self.assertIn("repos/octo/demo/issues/7/comments", post["args"])
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["outcome"], "posted")
+        self.assertEqual(self.record["caller"], "review")
+        self.assertIsNone(self.record["thread_id"])
+        self.assertIsNone(self.record["root_id"])
+
+    def test_inline_auto_head_and_explicit_left(self):
+        self.invoke(*BODY, "--path", "docs/a b", "--line", "3")
+        self.assertIn("head", self.kinds)
+        for arg in ("repos/octo/demo/pulls/7/comments", "path=docs/a b", "line=3", "side=RIGHT", "commit_id=abcd1234"):
+            self.assertIn(arg, self.calls[-1]["args"])
+        self.invoke(*BODY, "--path", "a", "--line", "1", "--side", "LEFT", "--commit-id", "1234")
+        self.assertNotIn("head", self.kinds)
+        self.assertIn("side=LEFT", self.calls[-1]["args"])
+        self.assertIn("commit_id=1234", self.calls[-1]["args"])
+
+    def test_reply_by_root_or_thread(self):
+        for flags in (["--reply-to", "3000000000"], THREAD):
+            self.invoke(*BODY, *flags)
+            self.assertIn("repos/octo/demo/pulls/7/comments/3000000000/replies", self.calls[-1]["args"])
+            self.assertEqual(self.record["thread_id"], "T")
+            self.assertEqual(self.record["root_id"], "3000000000")
+            self.assertEqual(self.record["caller"], "pr-thread-reply")
+
+    def test_cache_tracks_tokens_and_account_changes(self):
+        hosts = self.root / "hosts.yml"
+        hosts.write_text("github.com:\n  user: Moon\n")
+        self.env["GH_TOKEN"] = "first-test-token"
+        self.invoke(*BODY)
+        for name, token in (("GH_TOKEN", "second-test-token"), ("GITHUB_TOKEN", ""),
+                            ("GITHUB_TOKEN", "third-test-token"), ("GH_ENTERPRISE_TOKEN", "fourth-test-token"),
+                            ("GITHUB_ENTERPRISE_TOKEN", "fifth-test-token")):
+            self.env[name] = token
+            self.assertEqual(self.invoke(*BODY, LOGIN="Star")["viewer"], "Star")
+            self.assertIn("viewer", self.kinds)
+        self.assertNotIn("test-token", self.cache.read_text())
+        hosts.write_text("github.com:\n  user: Sun\n")
+        self.assertEqual(self.invoke(*BODY, LOGIN="Sun")["viewer"], "Sun")
+        self.assertIn("viewer", self.kinds)
+        self.env.pop("GH_CONFIG_DIR", None)
+        xdg = self.root / "xdg-config"
+        (xdg / "gh").mkdir(parents=True)
+        (xdg / "gh" / "hosts.yml").write_text("github.com:\n  user: Moon\n")
+        self.env["XDG_CONFIG_HOME"] = str(xdg)
+        self.assertEqual(self.invoke(*BODY, LOGIN="Moon")["viewer"], "Moon")
+        self.assertIn("viewer", self.kinds)
+        (xdg / "gh" / "hosts.yml").write_text("github.com:\n  user: Comet\n")
+        self.assertEqual(self.invoke(*BODY, LOGIN="Comet")["viewer"], "Comet")
+        self.assertIn("viewer", self.kinds)
+
+    def test_cache_hit_host_config_expiry_and_corruption(self):
+        self.invoke(*BODY)
+        self.invoke(*BODY)
+        self.assertNotIn("viewer", self.kinds)
+        for changes in [dict(GH_HOST="other.test"), dict(GH_CONFIG_DIR="/alternate")]:
+            self.env.update(changes)
+            self.invoke(*BODY, LOGIN="Star")
+            self.assertIn("viewer", self.kinds)
+            self.assertIn("@Star\n", self.calls[-1]["body"])
+        self.cache.write_text("broken")
+        self.invoke(*BODY)
+        self.assertIn("viewer", self.kinds)
+        data = json.loads(self.cache.read_text())
+        for item in data.values():
+            item["timestamp"] = 0
+        self.cache.write_text(json.dumps(data))
+        self.invoke(*BODY)
+        self.assertIn("viewer", self.kinds)
+
+    def test_bad_input_and_authentication_fail_closed(self):
+        self.invoke(code=2)
+        self.invoke(*BODY, body="  \n", code=2)
+        self.assertFalse(self.kinds)
+        for env in (dict(CASE="auth"), dict(LOGIN="")):
+            self.invoke(*BODY, code=2, **env)
+            self.assertEqual(self.kinds, ["viewer"])
+
+    def test_header_without_comment_never_posts(self):
+        result = self.invoke(*BODY, body=HEADER.rstrip() + "\n", code=2)
+        self.assertEqual(result["error_code"], "empty-body")
+        self.assertNotIn("post", self.kinds)
+
+    def test_check_failure_never_posts(self):
+        for env, code in [({"CHECK":"1"}, 1), ({"CHECK":"5"}, 2),
+                          ({"PR_THREAD_REPLY_PUBLIC_CHECK_BIN":str(self.root / "absent")}, 2)]:
+            result = self.invoke(*BODY, code=code, **env)
+            self.assertEqual(result["outcome"], "refused" if code == 1 else "failed")
+            self.assertNotIn("post", self.kinds)
+
+    def test_first_human_reply_ghost_or_changed_participation_keeps_thread_open(self):
+        for case in ("human", "ghost", "late", "gone"):
+            result = self.invoke(*BODY, *THREAD, "--resolve", CASE=case)
+            self.assertEqual(result["participant_count"], 25)
+            self.assertEqual(result["outcome"], "posted-left-open")
+            self.assertIn("resolve skipped: " + result["resolve_skipped_reason"], self.stderr)
+            self.assertEqual(self.kinds[-3:], ["read", "post", "read"])
+
+    def test_lookup_pages_both_connections_then_rechecks_all_before_resolving(self):
+        result = self.invoke(*BODY, "--reply-to", "3000000102", "--resolve", COUNT="105")
+        self.assertEqual(result["outcome"], "posted-resolved")
+        self.assertTrue(result["resolved"])
+        self.assertEqual(result["participant_count"], 105)
+        self.assertEqual(self.kinds.count("threads"), 2)
+        self.assertEqual([c["start"] for c in self.calls if "start" in c], [0, 100, 0, 100])
+        self.assertEqual(self.kinds[-4:], ["post", "read", "read", "resolve"])
+        self.assertIn("repos/octo/demo/pulls/7/comments/3000000000/replies", self.calls[-4]["args"])
+
+    def test_resolve_only(self):
+        for case in ("human", "ghost", "incomplete"):
+            r = self.invoke(*THREAD, "--resolve-only", CASE=case, code=1)
+            self.assertEqual(r["outcome"], "refused")
+            self.assertNotIn("resolve", self.kinds)
+        r = self.invoke(*THREAD, "--resolve-only")
+        self.assertEqual(r["outcome"], "resolved")
+        self.assertEqual(self.kinds, ["read", "resolve"])
+        self.assertEqual(self.record["root_id"], "3000000000")
+
+    def test_viewer_only_thread_is_never_resolved(self):
+        for flags, code, outcome in [([*BODY, "--resolve"], 0, "posted-left-open"),
+                                     (["--resolve-only"], 1, "refused")]:
+            result = self.invoke(*THREAD, *flags, CASE="viewer-only", COUNT="1", code=code)
+            self.assertEqual(result["resolve_skipped_reason"], "not a bot thread")
+            self.assertEqual(result["outcome"], outcome)
+            self.assertEqual(self.kinds.count("post"), int(code == 0))
+            self.assertNotIn("resolve", self.kinds)
+
+    def test_thread_must_belong_to_requested_pr(self):
+        for case in ("wrong", "null-node", "empty-node"):
+            with self.subTest(case=case):
+                result = self.invoke(*THREAD, "--resolve-only", CASE=case, code=2)
+                self.assertEqual(result["error_code"], "wrong-thread")
+                self.assertEqual(self.record["thread_id"], "T")
+                self.assertNotIn("resolve", self.kinds)
+
+    def test_empty_or_invalid_receipt_is_partial(self):
+        for env in (dict(CASE="empty-receipt"), dict(CASE="empty-stdout"), dict(CASE="list-receipt"),
+                    dict(RECEIPT_URL="not a URL"),
+                    dict(RECEIPT_URL=URL.replace("/7", "/8")), dict(RECEIPT_URL=URL.replace("91", "92"))):
+            with self.subTest(env=env):
+                result = self.invoke(*BODY, *THREAD, "--resolve", code=3, **env)
+                expected = "post-failed" if env.get("CASE") in ("empty-stdout", "list-receipt") else ("missing-receipt" if "CASE" in env else "invalid-receipt")
+                self.assertEqual(result["error_code"], expected)
+                self.assertTrue(result["partial"])
+                self.assertEqual(result["outcome"], "partial")
+                self.assertIn("DO NOT retry posting", self.stderr)
+                self.assertEqual(self.kinds[-1], "post")
+                self.assertIsNone(result["posted_url"])
+
+    def test_partial_after_post_never_retries(self):
+        for case in ("mutation", "reread", "mismatch", "no-url"):
+            result = self.invoke(*BODY, *THREAD, "--resolve", CASE=case, code=3)
+            self.assertTrue(result["partial"])
+            self.assertEqual(result["outcome"], "partial")
+            self.assertEqual(result["verified"], case in ("mutation", "reread"))
+            for token in ("PARTIAL", "91", "DO NOT retry posting"):
+                self.assertIn(token, self.stderr)
+            if case != "no-url":
+                self.assertIn(URL, self.stderr)
+            self.assertEqual(self.kinds.count("post"), 1)
+            if case == "mismatch":
+                self.assertEqual(self.kinds[-2:], ["post", "verify"])
+                self.assertIn("repos/octo/demo/pulls/comments/91", self.calls[-1]["args"])
+
+    def test_readback_can_confirm_post(self):
+        result = self.invoke(*BODY, CASE="fallback")
+        self.assertTrue(result["verified"])
+        self.assertEqual(self.kinds[-2:], ["post", "verify"])
+        self.assertIn("repos/octo/demo/issues/comments/91", self.calls[-1]["args"])
+
+    def test_dry_run_includes_check_and_participants_without_writes(self):
+        result = self.invoke(*BODY, "--reply-to", "3000000000", "--dry-run", CASE="human")
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(result["participant_count"], 25)
+        self.assertEqual(self.kinds, ["viewer", "check", "threads", "threads"])
+        self.invoke(*THREAD, "--resolve-only", "--dry-run", CASE="human")
+        self.assertEqual(self.kinds, ["read"])
+
+    def test_help_writes_nothing_and_log_errors_do_not_change_result(self):
+        for flags in (["--help"], BODY):
+            run = subprocess.run([SCRIPT, *BASE, *flags], input=TEXT, text=True, capture_output=True,
+                                 env=dict(self.env, PR_THREAD_REPLY_LOG=str(self.root) if flags == BODY else str(self.log)))
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertFalse(self.log.exists())
+
+    def test_log_survives_terminal(self):
+        env = {k:v for k,v in self.env.items() if k not in ("PR_THREAD_REPLY_LOG", "PR_THREAD_REPLY_VIEWER_CACHE")}
+        run = subprocess.run([sys.executable, PROBE, "--expect", '"outcome": *"resolved"', "--",
+                              SCRIPT, *BASE, *THREAD, "--resolve-only"], env=env, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("PASS", run.stdout)
+        self.assertIn("pr-thread-reply/log.jsonl", run.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

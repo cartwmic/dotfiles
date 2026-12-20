@@ -1319,11 +1319,11 @@ WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gatew
              "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
 # The skills each seat keeps (restated; the template holds the same lists and the reasons for them).
 KEEP = {
-    "coordinator": {"auditing-obligations", "correcting-repeated-mistakes", "deriving-readable-docs", "hindsight-memory", "no-ai-slop", "omarchy", "running-a-design-trial", "using-shartifacts"},
-    "lead": {"auditing-obligations", "correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "hindsight-memory", "no-ai-slop", "omarchy", "reading-review", "research-method", "running-a-design-trial", "statechart", "using-shartifacts"},
-    "builder": {"correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "hindsight-memory", "no-ai-slop", "omarchy", "research-method", "statechart", "systematic-debugging"},
+    "coordinator": {"auditing-obligations", "correcting-repeated-mistakes", "council", "deriving-readable-docs", "hindsight-memory", "no-ai-slop", "omarchy", "running-a-design-trial", "using-shartifacts"},
+    "lead": {"auditing-obligations", "correcting-repeated-mistakes", "council", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "hindsight-memory", "leaving-pr-comments", "no-ai-slop", "omarchy", "reading-review", "research-method", "running-a-design-trial", "statechart", "using-shartifacts"},
+    "builder": {"correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "hindsight-memory", "leaving-pr-comments", "no-ai-slop", "omarchy", "research-method", "statechart", "systematic-debugging"},
     "planner": {"correcting-repeated-mistakes", "designing-the-smallest-version", "hindsight-memory", "no-ai-slop", "research-method"},
-    "reviewer": {"correcting-repeated-mistakes", "designing-the-smallest-version", "hindsight-memory", "review-plans", "reviewing-prs"},
+    "reviewer": {"correcting-repeated-mistakes", "designing-the-smallest-version", "hindsight-memory", "leaving-pr-comments", "no-ai-slop", "review-plans", "reviewing-prs"},
     "computer": {"correcting-repeated-mistakes", "hindsight-memory", "using-browse", "using-computer"},
     "scout": {"correcting-repeated-mistakes", "hindsight-memory"},
 }

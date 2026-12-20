@@ -6,12 +6,18 @@ usage: comment-sync check --pr OWNER/REPO#N | --shartifact ID
        comment-sync watch  --pr OWNER/REPO#N | --shartifact ID
        comment-sync check-all [--cwd DIR] [--timeout SECONDS]
 
-`check` reads the comments on a pull request (its conversation comments and its inline review comments, through `gh api`) or on a shartifacts page
-(https://shartifacts.internal.cartwmic.com/api/artifacts/<id>/comments) and compares their ids with the ids recorded as seen. Unread comments are listed
-on stdout (author, time, a short excerpt) and the exit is 1: the caller must read them and stop. None unread: exit 0.
-`check` also saves the ids it observed on that target as its pending list (every comment it saw, read or not).
-`ack` never fetches. It marks as seen exactly the ids the last `check` saved (or, with `--ids`, exactly those ids), then exits 0. A comment posted after
-the last `check` is therefore never acked: the next `check` still lists it. With no saved `check` and no `--ids`, `ack` records nothing and exits 2.
+`check` reads pull request conversation comments (issue:<id>) and inline comments (review:<id>) through GitHub REST. It reads submitted reviews
+(reviewsum:<id>) through GraphQL so `updatedAt` tracks edits to review summaries. Both use `gh api`. It also reads comments on a shartifacts page
+(https://shartifacts.internal.cartwmic.com/api/artifacts/<id>/comments). It skips bots, agent markers, attributed agent replies, drafts and
+empty COMMENTED reviews. Other review states are shown even without text. Unread items appear on stdout (id, author, time, excerpt) and the exit is 1.
+None unread: exit 0.
+
+`check` saves all observed items as pending, including read items. Each token is id@rev, where rev is the update time or, failing that, the submission
+or creation time. Without a timestamp the token is the bare id. The first check with a timestamp upgrades a bare seen id to that revision without
+marking it unread. Later edits are unread.
+`ack` never fetches. It replaces older seen revisions with the pending tokens from the last check, leaving later edits for the next check.
+With `--ids`, a full token selects that revision and a bare id selects its pending revisions or, if absent, the bare id itself.
+With no saved `check` and no `--ids`, `ack` records nothing and exits 2.
 Run `check`, read and answer, then `ack`.
 
 On a shartifacts page the comments written by the agent itself (author `agent`) are not unread; the owner's (author `you`) are.
@@ -27,7 +33,7 @@ A failed read never passes the gate: if the comments cannot be fetched or unders
 `check` exits 4 when the read failed for a transient reason (a network error or timeout, a 5xx or 429 from gh or shartifacts): the service is down, not the input. It is still a failure, and no caller may pass on it. Anything else stays 3.
 
 State: ${XDG_STATE_HOME:-~/.local/state}/agent-ops/comment-sync-state.json (COMMENT_SYNC_STATE_PATH replaces the path), written to a temporary file and
-renamed over the old one, so a crash never leaves half a file. It holds comment ids per target (`<target>`: seen; `pending:<target>`: what the last `check` saw) and nothing else: never a comment's text.
+renamed over the old one, so a crash never leaves half a file. It holds only revision tokens per target (`<target>`: seen; `pending:<target>`: what the last `check` saw).
 Environment (the tests use these): COMMENT_SYNC_GH_BIN (the gh binary), COMMENT_SYNC_SHARTIFACTS_URL (the page's comments URL; the page id is
 added as <url>/<id>/comments, default https://shartifacts.internal.cartwmic.com/api/artifacts), COMMENT_SYNC_WATCHES_PATH, COMMENT_SYNC_LOG (another log file).
 Log: one JSON line per run in ${XDG_STATE_HOME:-~/.local/state}/agent-harness/comment-sync.jsonl: time, command, target, outcome (`clean`, `unread`,
@@ -165,10 +171,10 @@ def kill_children():
             pass
 
 
-def gh_list(path):
+def gh_api(path, *args):
     gh = os.environ.get("COMMENT_SYNC_GH_BIN") or "gh"
     try:
-        code, stdout, stderr = run_child([gh, "api", "--paginate", path])
+        code, stdout, stderr = run_child([gh, "api", *args])
     except subprocess.TimeoutExpired:
         raise Unavailable("gh api %s timed out" % path)
     except OSError as exc:
@@ -177,16 +183,84 @@ def gh_list(path):
         if TRANSIENT_GH.search(stderr or ""):
             raise Unavailable("gh api %s failed with a transient error (exit %d)" % (path, code))
         raise Unreadable("gh api %s failed (exit %d)" % (path, code))
+    return stdout
+
+
+def gh_list(path):
+    stdout = gh_api(path, "--paginate", path)
     try:
         pages = json_values(stdout)
     except ValueError:
         raise Unreadable("gh api %s did not answer JSON" % path)
+    if not pages:
+        raise Unreadable("gh api %s returned no JSON" % path)
     comments = []
     for page in pages:
         if not isinstance(page, list):
             raise Unreadable("gh api %s answered something that is not a list" % path)
+        if any(not isinstance(c, dict) or c.get("id") in (None, "") for c in page):
+            raise Unreadable("a comment from %s has no id" % path)
         comments.extend(page)
     return comments
+
+
+REVIEWS_QUERY = """
+query($owner:String!, $name:String!, $number:Int!, $cursor:String) {
+  repository(owner:$owner, name:$name) {
+    pullRequest(number:$number) {
+      reviews(first:100, after:$cursor) {
+        nodes { fullDatabaseId state body submittedAt updatedAt author { __typename login } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}
+"""
+
+
+def review_page(response):
+    """Translate a complete GraphQL page to the comment fields used by pr_comment."""
+    if not isinstance(response, dict) or response.get("errors"):
+        raise Unreadable("gh api graphql returned an invalid response or errors for reviews")
+    try:
+        reviews = response["data"]["repository"]["pullRequest"]["reviews"]
+        nodes, info = reviews["nodes"], reviews["pageInfo"]
+        more = info["hasNextPage"]
+    except (KeyError, TypeError):
+        raise Unreadable("gh api graphql returned incomplete reviews")
+    if not isinstance(nodes, list) or not isinstance(more, bool):
+        raise Unreadable("gh api graphql returned malformed reviews")
+    cursor = info.get("endCursor") if more else None
+    if more and (not isinstance(cursor, str) or not cursor):
+        raise Unreadable("gh api graphql returned no cursor for the next reviews page")
+    comments = []
+    for node in nodes:
+        if not isinstance(node, dict) or node.get("fullDatabaseId") in (None, ""):
+            raise Unreadable("a review from gh api graphql has no fullDatabaseId")
+        author = node.get("author")
+        user = {"login": author.get("login", "?"), "type": author.get("__typename")} if isinstance(author, dict) else {}
+        comments.append({"id": node["fullDatabaseId"], "user": user, "state": node.get("state"), "body": node.get("body"),
+                         "submitted_at": node.get("submittedAt"), "updated_at": node.get("updatedAt")})
+    return comments, cursor
+
+
+def gh_reviews(owner, repo, number):
+    args = ["graphql", "-f", "query=" + REVIEWS_QUERY, "-f", "owner=" + owner, "-f", "name=" + repo, "-F", "number=" + number]
+    cursors = set()
+    cursor = None
+    while True:
+        after = ["-f", "cursor=" + cursor] if cursor is not None else []
+        try:
+            response = json.loads(gh_api("graphql reviews", *args, *after))
+        except ValueError:
+            raise Unreadable("gh api graphql did not answer JSON for reviews")
+        comments, cursor = review_page(response)
+        yield from comments
+        if cursor is None:
+            return
+        if cursor in cursors:
+            raise Unreadable("gh api graphql repeated a reviews cursor")
+        cursors.add(cursor)
 
 
 AGENT_COMMENT_MARKERS = ("<!-- agent-comment -->", "<!-- comment-sync:agent -->", "<!-- merge-gate-review -->")
@@ -194,27 +268,51 @@ AGENT_COMMENT_MARKERS = ("<!-- agent-comment -->", "<!-- comment-sync:agent -->"
 
 def is_ignored_pr_comment(comment):
     user = comment.get("user") or {}
-    login = str(user.get("login", ""))
+    login = str(user.get("login") or "")
     user_type = str(user.get("type", "")).lower()
     if user_type == "bot" or login.endswith("[bot]"):
         return True
-    body = str(comment.get("body") or "")
+    body = str(comment.get("body") or "").replace("\r\n", "\n").lstrip("\r\n")
+    if login:
+        prefix = ("> [!NOTE]\n> 🤖 Agent-assisted reply for @%s" % login).lower()
+        normalized = body.lower()
+        if normalized == prefix or normalized.startswith(prefix + "\n"):
+            return True
     return any(m in body for m in AGENT_COMMENT_MARKERS)
+
+
+def revision_token(base_id, revision):
+    return "%s@%s" % (base_id, revision) if revision else base_id
+
+
+def pr_comment(kind, c):
+    if is_ignored_pr_comment(c):
+        return None
+    body = str(c.get("body") or "")
+    at = c.get("created_at") or ""
+    if kind == "reviewsum":
+        state = c.get("state")
+        if state == "PENDING" or (state == "COMMENTED" and not body.strip()):
+            return None
+        body = "[%s] %s" % (state, body.strip() or "(no text)")
+        at = c.get("submitted_at") or c.get("updated_at") or at
+    base_id = "%s:%s" % (kind, c["id"])
+    return {"id": base_id, "token": revision_token(base_id, c.get("updated_at") or at),
+            "author": str((c.get("user") or {}).get("login", "?")), "at": str(at), "body": body}
 
 
 def pr_comments(ref):
     owner, repo, number = PR_REF.fullmatch(ref).groups()
     base = "repos/%s/%s" % (urllib.parse.quote(owner, safe=""), urllib.parse.quote(repo, safe=""))
     found = []
-    # Conversation comments and inline review comments have separate id numberings, so the kind is part of the id.
-    for kind, path in (("issue", "%s/issues/%s/comments" % (base, number)), ("review", "%s/pulls/%s/comments" % (base, number))):
-        for c in gh_list(path):
-            if not isinstance(c, dict) or "id" not in c:
-                raise Unreadable("a comment from %s has no id" % path)
-            if is_ignored_pr_comment(c):
-                continue
-            found.append({"id": "%s:%s" % (kind, c["id"]), "author": str((c.get("user") or {}).get("login", "?")),
-                          "at": str(c.get("created_at", "")), "body": str(c.get("body") or "")})
+    # Each endpoint has its own id numbering.
+    for kind, comments in (("issue", gh_list("%s/issues/%s/comments" % (base, number))),
+                           ("review", gh_list("%s/pulls/%s/comments" % (base, number))),
+                           ("reviewsum", gh_reviews(owner, repo, number))):
+        for c in comments:
+            comment = pr_comment(kind, c)
+            if comment is not None:
+                found.append(comment)
     return found
 
 
@@ -239,7 +337,9 @@ def shartifact_comments(page_id):
     for c in data:
         if not isinstance(c, dict) or "id" not in c:
             raise Unreadable("a comment from %s has no id" % url)
-        found.append({"id": str(c["id"]), "author": str(c.get("author", "?")), "at": str(c.get("created_at", "")), "body": str(c.get("body") or "")})
+        base_id, at = str(c["id"]), c.get("created_at") or ""
+        found.append({"id": base_id, "token": revision_token(base_id, c.get("updated_at") or at),
+                      "author": str(c.get("author", "?")), "at": str(at), "body": str(c.get("body") or "")})
     return found
 
 
@@ -281,16 +381,53 @@ def fetch(kind, ref):
 
 
 def decide(state, key, comments):
-    """Saves what was observed as the pending list in `state` (True when that changed it) and returns the unread comments."""
+    """Save observed tokens as pending and bind bare seen ids to their first observed revisions."""
     seen = id_list(state, key)
-    observed = sorted({c["id"] for c in comments})
+    observed = sorted({c["token"] for c in comments})
     changed = state.get(PENDING_PREFIX + key) != observed and (bool(observed) or PENDING_PREFIX + key in state)
     if changed:
         if observed:
             state[PENDING_PREFIX + key] = observed
         else:
             state.pop(PENDING_PREFIX + key, None)
-    return [c for c in comments if c["id"] not in seen], changed
+    upgrades = {c["token"] for c in comments if c["id"] in seen and c["token"] != c["id"]}
+    if upgrades:
+        state[key] = sorted((seen - {token_id(token) for token in upgrades}) | upgrades)
+        changed = True
+    return [c for c in comments if c["id"] not in seen and c["token"] not in seen], changed
+
+
+def token_id(token):
+    return token.partition("@")[0]
+
+
+def acknowledge(state, key, ids):
+    """Replace seen revisions for selected ids and remove only the acknowledged pending tokens."""
+    seen = id_list(state, key)
+    pending = id_list(state, PENDING_PREFIX + key)
+    if ids is None:
+        if not pending:
+            raise Usage("nothing to ack on %s: run `comment-sync check` first (or pass --ids)" % key)
+        acked = pending
+    else:
+        requested = {i for i in ids.split(",") if i}
+        if not requested:
+            raise Usage("--ids needs at least one comment id")
+        matched = {token for token in pending if token_id(token) in requested}
+        unmatched = requested - {token_id(token) for token in matched}
+        # Never downgrade an already-seen versioned token to a bare id when `ack --ids <base>` repeats after pending is cleared.
+        preserved = {token for token in seen if token_id(token) in unmatched and "@" in token}
+        bare = unmatched - {token_id(token) for token in preserved}
+        acked = matched | preserved | bare
+    acked_ids = {token_id(token) for token in acked}
+    kept = {token for token in seen if token_id(token) not in acked_ids}
+    state[key] = sorted(kept | acked)
+    left = pending - acked
+    if left:
+        state[PENDING_PREFIX + key] = sorted(left)
+    else:
+        state.pop(PENDING_PREFIX + key, None)
+    return acked_ids
 
 
 def show_unread(key, unread):
@@ -382,29 +519,15 @@ def run(args):
     kind, ref, key = target(args)
     path = state_path()
     state = read_state(path)
-    seen = id_list(state, key)
     if args.command == "watch":
+        id_list(state, key)  # Validate the target's state before registering it.
         failed = register(kind, ref)
         if failed:
             raise Unreadable(failed)
         return 0, "watched", 0, 0
     if args.command == "ack":
-        # Never fetches: what the last check saw (or what --ids names) is what gets acked, so a comment posted since is still unread.
-        if args.ids is not None:
-            acked = {i for i in args.ids.split(",") if i}
-            if not acked:
-                raise Usage("--ids needs at least one comment id")
-        else:
-            acked = id_list(state, PENDING_PREFIX + key)
-            if not acked:
-                raise Usage("nothing to ack on %s: run `comment-sync check` first (or pass --ids)" % key)
+        acked = acknowledge(state, key, args.ids)
         LOG_IDS["acked_ids"] = sorted("%s:%s" % (key, i) for i in acked)
-        state[key] = sorted(seen | acked)
-        left = id_list(state, PENDING_PREFIX + key) - acked
-        if left:
-            state[PENDING_PREFIX + key] = sorted(left)
-        else:
-            state.pop(PENDING_PREFIX + key, None)
         write_state(path, state)
         register(kind, ref)
         return 0, "acked", len(acked), 0
@@ -540,7 +663,7 @@ def parser():
     sub = top.add_subparsers(dest="command", required=True)
     for name in ("check", "ack", "watch"):
         add_target(sub.add_parser(name))
-    sub.choices["ack"].add_argument("--ids", metavar="ID,ID", help="ack exactly these comment ids instead of the ones the last check saw")
+    sub.choices["ack"].add_argument("--ids", metavar="ID,ID", help="ack pending revisions by id, or exact revisions by id@rev")
     every = sub.add_parser("check-all")
     every.add_argument("--cwd", default=None, help="the working folder (default: the current one)")
     every.add_argument("--timeout", type=float, default=DEFAULT_BUDGET, help="seconds for the whole run (default %d)" % DEFAULT_BUDGET)
