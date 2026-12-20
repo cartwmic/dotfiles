@@ -466,7 +466,8 @@ same(audits().pop().checked, 3, 'ISO from watchdog.env');
         import re
 
         source = workflow_source("watchdog.ts")
-        start = source.index('"scan-recent-logs"')
+        # A reader of a saved scan also names it. Inspect the step declaration.
+        start = re.search(r'\bstep\(\s*"scan-recent-logs"\s*,', source).end()
         block = source[source.index("returns: Schema.Struct({", start):]
         # the struct body: from its opening brace to the matching close, counting nested braces and parentheses
         depth, end = 0, 0
