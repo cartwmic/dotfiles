@@ -255,9 +255,8 @@ def watch_page(cdp, session, page, views, idle_ms=WATCH_IDLE_MS, step_s=WATCH_ST
     found, why = [], None
     for number, ((w, h), scheme) in enumerate(views):
         try:
-            if number:
-                left = leave_page(cdp, session, url, step_s)
-                found += [u for u in left if u not in found]
+            left = leave_page(cdp, session, url, step_s)
+            found += [u for u in left if number and u not in found]
             cdp.call("Emulation.setDeviceMetricsOverride", {"width": w, "height": h, "deviceScaleFactor": 1, "mobile": False}, session, step_s)
             cdp.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": scheme}]}, session, step_s)
             cdp.call("Page.navigate", {"url": url}, session, step_s)

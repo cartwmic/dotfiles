@@ -7,8 +7,6 @@ Run: python3 tests/running-a-design-trial/test_check_design.py
 """
 import support  # first: keeps the run out of the real logs
 import concurrent.futures
-import subprocess
-import sys
 import unittest
 
 from test_shoot import setup
@@ -233,7 +231,7 @@ class CheckDesignTest(unittest.TestCase):
 
     @real_path
     def test_with_a_real_browser_every_load_found_in_review_fails_and_every_valid_page_passes(self):
-        real = {**support.os.environ, "HOME": support.REAL_HOME}
+        real = {"HOME": support.REAL_HOME}
         support.require_browser(self)
         folder = support.scratch_dir()
         loads, valid = {}, {}
@@ -245,21 +243,11 @@ class CheckDesignTest(unittest.TestCase):
             valid[name].write_text(page(body), encoding="utf-8")
         all_pages = [*loads.values(), *valid.values()]
         batches = [all_pages[i::4] for i in range(4) if all_pages[i::4]]
-        script = str(support.SCRIPTS / "check_design.py")
-
-        def run_batch(batch):
-            return subprocess.run(
-                [sys.executable, "-I", script, *map(str, batch), "--idle-ms", "150"],
-                capture_output=True, text=True, env=real, timeout=120,
-            )
-
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(batches)) as pool:
-            results = list(pool.map(run_batch, batches))
-        lines = {}
-        for r in results:
-            for line in r.stdout.splitlines():
-                if line.startswith(("PASS", "FAIL", "UNCHECKED")):
-                    lines[line.split()[1]] = line
+            results = list(pool.map(lambda b: support.run("check_design.py", *b, "--idle-ms", "150", env=real, fresh=True), batches))
+        verdicts = [line for r in results for line in r.stdout.splitlines() if line.startswith(("PASS", "FAIL", "UNCHECKED"))]
+        self.assertEqual(len(verdicts), len(all_pages), f"expected {len(all_pages)} verdicts, got {len(verdicts)}; stderr={[r.stderr for r in results]}")
+        lines = {line.split()[1]: line for line in verdicts}
         for name, path in loads.items():
             with self.subTest(f"fails: {name}"):
                 self.assertIn(str(path), lines, f"missing verdict for {path}")

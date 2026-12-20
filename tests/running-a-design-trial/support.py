@@ -101,11 +101,11 @@ while True:
 _started = set()
 
 
-def run(script, *args, env=None, cwd=None):
+def run(script, *args, env=None, cwd=None, fresh=False):
     """A skill script as `python -I` runs it. Each script is started for real the first time a run uses it; later runs of it call the same file in this process (tests/support/inproc.py).
-    shoot.py is always started for real: it runs a browser process through pipes and a timeout."""
+    shoot.py is always started for real: it runs a browser process through pipes and a timeout. Pass fresh=True for concurrent callers that cannot share inproc state."""
     e = {**os.environ, **(env or {})}
-    if script == "shoot.py" or script not in _started:
+    if fresh or script == "shoot.py" or script not in _started:
         _started.add(script)
         return subprocess.run([sys.executable, "-I", str(SCRIPTS / script), *map(str, args)], capture_output=True, text=True, env=e, cwd=cwd, timeout=120)
     return inproc.run_script(SCRIPTS / script, *args, env=e, cwd=cwd)
