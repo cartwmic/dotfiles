@@ -66,40 +66,86 @@ def recent_refusals(rows: Iterable[dict], now: datetime) -> Iterator[Refusal]:
         yield Refusal(row["action_id"], row["rule"], session if isinstance(session, str) else None, when)
 
 
-def retries(events: Iterable[dict]) -> Iterator[Retry]:
-    """A Codex Stop prompt must fall between two final answers in the same turn."""
-    original = None
-    hook = None
+def _turn_event(event: dict) -> tuple[str, str]:
+    """Normalize only final replies, tool calls, Stop feedback and turn boundaries."""
+    kind = event.get("type")
+    if kind == "turn_context":
+        return "user", ""
+    if event.get("source") == "USER_EXPLICIT":
+        return "user", ""
+    if kind in ("PLANNER_RESPONSE", "SYSTEM_MESSAGE"):
+        text = event.get("content")
+        if event.get("source") == "MODEL" and kind == "PLANNER_RESPONSE":
+            if event.get("tool_calls"):
+                return "tool", ""
+            if isinstance(text, str) and text.strip():
+                return "answer", text
+        if event.get("source") == "SYSTEM" and isinstance(text, str) and "Stop hook blocked termination:" in text:
+            return "hook", text
+        return "", ""
+
+    codex = kind == "response_item"
+    item = event.get("payload" if codex else "message")
+    if not isinstance(item, dict) or kind not in ("response_item", "user", "assistant", "message"):
+        return "", ""
+    if codex and item.get("type") != "message":
+        return ("tool" if item.get("type") in ("function_call", "custom_tool_call", "web_search_call") else ""), ""
+    content = item.get("content")
+    if item.get("role") not in ("user", "assistant") or (kind in ("user", "assistant") and item["role"] != kind):
+        return "", ""
+    if not isinstance(content, (str, list)):
+        return "user", ""
+    parts = [p for p in content if isinstance(p, dict)] if isinstance(content, list) else []
+    text = content if isinstance(content, str) else "".join(p["text"] for p in parts if isinstance(p.get("text"), str))
+    if item.get("role") == "user":
+        if any(p.get("type") == "tool_result" for p in parts):
+            return "", ""
+        marker = {"response_item": '<hook_prompt hook_run_id="stop:', "user": "Stop hook feedback:", "message": "agent-check ["}
+        return ("hook" if text.startswith(marker[kind]) else "user"), text
+    if any(p.get("type") in ("tool_use", "toolCall") for p in parts):
+        return "tool", ""
+    if text and (not codex or item.get("phase") == "final_answer"):
+        return "answer", text
+    return "", ""
+
+
+def _turn_events(events: Iterable[dict]):
+    """Claude streams narration and tool use as separate assistant rows. Only the final text ends a turn."""
+    pending = None
     for event in events:
-        if event.get("type") == "turn_context":
+        kind, text = _turn_event(event)
+        if not kind:
+            continue
+        when = timestamp(event.get("timestamp") or event.get("created_at"))
+        if kind == "answer" and event.get("type") == "assistant":
+            pending = (kind, text, when)
+            continue
+        if pending and kind in ("user", "hook"):
+            yield pending
+        pending = None
+        yield kind, text, when
+    if pending:
+        yield pending
+
+
+def retries(events: Iterable[dict]) -> Iterator[Retry]:
+    """A Stop prompt must fall between two final answers in the same turn."""
+    original = hook = None
+    for kind, text, when in _turn_events(events):
+        if kind == "user":
             original = hook = None
-        if event.get("type") != "response_item" or not isinstance(event.get("payload"), dict):
-            continue
-        item = event["payload"]
-        if item.get("type") in ("function_call", "custom_tool_call", "web_search_call"):
-            if hook:
-                tool_check = True
-            continue
-        if item.get("type") != "message":
-            continue
-        content = item.get("content")
-        if not isinstance(content, list):
-            original = hook = None
-            continue
-        text = "".join(p["text"] for p in content if isinstance(p, dict) and isinstance(p.get("text"), str))
-        when = timestamp(event.get("timestamp"))
-        if item.get("role") == "user":
-            if original and when and text.startswith('<hook_prompt hook_run_id="stop:'):
-                hook = when
+        elif kind == "tool" and hook:
+            tool_check = True
+        elif kind in ("hook", "answer"):
+            if kind == "hook":
+                hook = when if original else None
                 rules = re.findall(r"agent-check \[([\w-]+) / playbook:", text)
                 tool_check = False
             else:
-                original = hook = None
-        elif item.get("role") == "assistant" and item.get("phase") == "final_answer":
-            if hook and text:
-                for rule in rules:
-                    yield Retry(start, hook, rule, original, text, tool_check)
-            start, original, hook = when, text if when else None, None
+                if hook and when and when >= hook:
+                    for rule in rules:
+                        yield Retry(start, hook, rule, original, text, tool_check)
+                start, original, hook = when, text if when else None, None
 
 
 def grade(retry: Retry, judge: ClassifierPort, model: str, usage: BatchUsage) -> Grade:

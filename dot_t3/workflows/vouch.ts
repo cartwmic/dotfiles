@@ -31,14 +31,14 @@ const ProjectId = Schema.middlewareEncoding((effect: any) =>
 const roles = ["precision", "recall"] as const;
 type Role = typeof roles[number];
 type Payload = {
-  name: string; file: string; writer: string; project: string; bar: string;
+  name: string; file: string; writer: string; writerModel?: string; project: string; bar: string;
   projectPath?: string; notifyThreadId?: string; contextPaths?: string;
-  sources?: string[]; scope?: string; instructions?: string;
+  sources: string[]; scope: string; instructions?: string;
 };
 type Finding = { check: string; section: string; line: number; column: number; detail: string };
 type Receipt = {
   sha256: string; submission: string; sections: Record<string, string>;
-  sources: Record<string, string>; cached: string[];
+  sources: Record<string, string>; cached: string[]; reviewer_models: string[];
   errors: { line: number; column: number; kind: string; detail: string }[];
 };
 const FindingSchema = Schema.Struct({
@@ -83,10 +83,10 @@ function problem(detail: string, check = "workflow"): Finding {
 workflow("vouch", {
   version: 2,
   payload: Schema.Struct({
-    name: Schema.String, file: Schema.String, writer: Schema.String, project: ProjectId,
+    name: Schema.String, file: Schema.String, writer: Schema.String, writerModel: Schema.optionalKey(Schema.String), project: ProjectId,
     bar: Schema.Literals(["personal", "shared"]), projectPath: Schema.optionalKey(Schema.String),
-    contextPaths: Schema.optionalKey(Schema.String), sources: Schema.optionalKey(Schema.Array(Schema.String)),
-    scope: Schema.optionalKey(Schema.String), instructions: Schema.optionalKey(Schema.String),
+    contextPaths: Schema.optionalKey(Schema.String), sources: Schema.Array(Schema.String),
+    scope: Schema.String, instructions: Schema.optionalKey(Schema.String),
     notifyThreadId: Schema.optionalKey(Schema.String),
   }),
   returns: Schema.Struct({
@@ -106,21 +106,31 @@ workflow("vouch", {
     const failed = (error: string) => ({ started, receipt: "", seats: "", error });
     const invalid = checkProjectId(p.project);
     if (invalid) return failed(invalid);
-    const sources = [...(p.sources ?? []), ...(p.contextPaths ?? "").split("\n").map((s) => s.trim().replace(/^[-*]\s+/, "")).filter(Boolean)];
-    const args = ["check", file, "--json", "--by", p.writer,
-      "--scope", JSON.stringify([p.project, p.bar, p.scope, p.instructions])];
-    if (p.projectPath) args.push("--root", path.resolve(p.projectPath));
-    if (sources.length) args.push("--sources", ...sources);
-    const result = yield* Effect.promise(() => runCommand(bin, args, { timeout: 60_000 }));
+    if (!p.sources?.length || p.sources.some(s => !s.trim()) || !p.scope?.trim() || !p.writer.trim()) {
+      return failed("Supply a writer, non-empty sources and a scope for sign-off");
+    }
+    const sources = [...p.sources, ...(p.contextPaths ?? "").split("\n").map((s) => s.trim().replace(/^[-*]\s+/, "")).filter(Boolean)];
     try {
+      const { reviewers, version, ...seats } = loadSeatModels();
+      const writer = p.writer.trim().toLowerCase();
+      const seat = Object.entries(seats).find(([key]) => key === writer)?.[1]
+        ?? reviewers.find(s => s.name === writer || "reviewers." + s.name === writer);
+      const args = ["check", file, "--json", "--by", p.writer,
+        "--writer-model", p.writerModel ?? seat?.model ?? p.writer,
+        "--reviewer-models", JSON.stringify(reviewers.map(s => s.model)),
+        "--scope", JSON.stringify([p.project, p.bar, p.scope, p.instructions])];
+      if (p.projectPath) args.push("--root", path.resolve(p.projectPath));
+      args.push("--sources", ...sources);
+      const result = yield* Effect.promise(() => runCommand(bin, args, { timeout: 60_000 }));
+      if (!result.stdout.trim()) return failed(result.stderr.trim() || "Missing check receipt");
       const receipt: Receipt = JSON.parse(result.stdout);
       if (result.code === 1 && receipt.errors.length) return { started, receipt: result.stdout, seats: "", error: "" };
       if (result.code !== 0 || receipt.errors.length || !receipt.submission) return failed("Invalid check receipt");
-      const seats = loadSeatModels().reviewers.filter((s) => s.name !== p.writer.trim().toLowerCase());
-      if (!seats.length) return failed("Configure independent reviewers with seat-models");
-      return { started, receipt: result.stdout, seats: JSON.stringify(seats), error: "" };
+      const eligible = reviewers.filter(s => receipt.reviewer_models.includes(s.model));
+      if (!eligible.length) return failed("Configure independent reviewers with seat-models");
+      return { started, receipt: result.stdout, seats: JSON.stringify(eligible), error: "" };
     } catch (e) {
-      return failed(result.stderr.trim() || String(e));
+      return failed(String(e));
     }
   }));
 
@@ -150,7 +160,7 @@ workflow("vouch", {
         findings.push(problem(reply.reason || "No valid judgment", role));
         continue;
       }
-      judgments[role] = { ...reply.value, reader: reply.thread.threadId };
+      judgments[role] = { ...reply.value, reader: reply.thread.threadId, model: seats[index % seats.length].model };
       for (const item of reply.value.findings) {
         findings.push({ ...item, check: role, line: Number(item.section) || 0, column: 0 });
       }

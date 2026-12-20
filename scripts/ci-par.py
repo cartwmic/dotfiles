@@ -112,7 +112,6 @@ MEASURED_SECONDS = {
         "test_gate_tracking.py": 0.212,
         "test_node_worker.py": 1.196,
         "test_open_items.py": 33.166,
-        "test_plane_lifecycle.py": 16.357,
         "test_schedule_approval.py": 1.162,
         "test_t3_workflows.py": 188.577,
         "test_t3_workflows_gate_and_watchdog.py": 206.923,
@@ -279,7 +278,6 @@ SHARD_JOB_SECONDS = {
     "test_gate_tracking.py": 0.185,
     "test_node_worker.py": 0.732,
     "test_open_items.py": 4.399,
-    "test_plane_lifecycle.py": 4.907,
     "test_schedule_approval.py": 0.442,
     "test_t3_workflows.py#SuiteReceiptTests": 1.572,
     "test_t3_workflows.py#T3WorkflowsTests/1": 9.307,
@@ -584,7 +582,8 @@ def main():
             args.per_test = []
             # Browser tests create their scratch log at import. Use fresh interpreters
             # so concurrent groups cannot read one another's log entries.
-            args.shards = {6: ("3", "tests/ci-par"), 8: ("4", "tests/running-a-design-trial")}.get(leg)
+            args.shards = {2: ("4", "tests/agent-check"), 6: ("3", "tests/ci-par"),
+                           8: ("4", "tests/running-a-design-trial")}.get(leg)
             if args.shards:
                 args.suites.remove(args.shards[1])
             args.hold = []

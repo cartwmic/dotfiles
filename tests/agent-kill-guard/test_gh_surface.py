@@ -166,7 +166,7 @@ ROWS = [
     ("O12", "pr-open --edit 5 --body-file " + F, "", gs.ALLOW),   # a child process the hook never sees gh in
     ("O13", "~/git/coordinator/scripts/merge-pr.sh 5", "", gs.ALLOW),
     ("O14", "gh event listen --repo o/r", "", gs.ALLOW),  # gh 2.105 `event`: prints a PR's events, sets no text, merges nothing
-    # a commit status is the merge gate's own proof (`merge-gate/passed`): an agent may read one and may not write one, by any spelling gh reads
+    # a commit status reports CI results: an agent may read one and may not write one, by any spelling gh reads
     ("ST1", "gh api -X POST repos/o/r/statuses/0123abc -f state=success -f context=merge-gate/passed", "status", gs.REFUSE),
     ("ST2", "gh api --method POST repos/o/r/statuses/0123abc -f state=success", "status", gs.REFUSE),
     ("ST3", "gh api -X post repos/o/r/statuses/0123abc -f state=success", "status", gs.REFUSE),
@@ -319,10 +319,10 @@ class Table(unittest.TestCase):
 class StatusWrites(unittest.TestCase):
     """A status write is the STATUS effect and nothing else: the Bash rule refuses on that effect alone, so it never switches on the rest of the table."""
 
-    def test_a_status_write_has_only_the_status_effect_and_a_reason_that_names_the_gate(self):
+    def test_a_status_write_has_only_the_status_effect_and_a_reason_that_names_the_status_read(self):
         s = gs.surface(bash_rules.gh_command("api -X POST repos/o/r/statuses/abc -f state=success".split()))
         self.assertEqual((s.effects, s.verdict, s.listed), (frozenset({gs.STATUS}), gs.REFUSE, True))
-        self.assertIn("merge-gate/passed", s.reason)
+        self.assertIn("gh api repos/<o>/<r>/commits/<sha>/status", s.reason)
 
     def test_an_unreadable_status_command_still_carries_the_status_effect(self):
         # An unknown flag may change the method, and two endpoints cannot both be read: the command is treated as the write it may be.

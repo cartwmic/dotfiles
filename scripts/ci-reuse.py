@@ -28,7 +28,8 @@ from pathlib import Path
 
 WORKFLOW_PATH = ".github/workflows/ci.yml"
 ARTIFACT_PREFIX = "tested-tree-"
-REQUIRED_JOBS = ("pr-checks", "release-pins", "ci-ok", "mise-tests-1", "mise-tests-2",
+REQUIRED_JOBS = ("pr-checks", "release-pins", "ci-ok",
+                 *(f"mise-tests-{n}" for n in range(1, 5)),
                  *(f"linux-{n}" for n in range(1, 12)))
 
 

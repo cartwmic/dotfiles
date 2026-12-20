@@ -24,7 +24,6 @@ MODELS = REPO / "tests/seat-models/fixtures/seat-models.json"
 TS_LOADER = Path(__file__).resolve().parent / "ts_loader.js"
 AGENT_CHECK_DIR = REPO / "dot_local/share/agent-harness/agent_check"
 PLANE_CLIENT = REPO / "dot_local/share/agent-harness/workflow_clients/plane-item.ts"
-LIFECYCLE = REPO / "dot_local/share/agent-harness/workflow_clients/plane-lifecycle.ts"
 SKILLS_DIR = REPO / "dot_local/share/agent-harness/canonical/skills"
 
 EXPECTED_FILES = (

@@ -32,11 +32,27 @@ class PoolRunnerTest(unittest.TestCase):
         owner = runpy.run_path(str(PAR))["mac_shard"]
         workflow = (REPO / ".github/workflows/ci.yml").read_text()
         commands = workflow.split("scripts/mise-tests-par.py <<'EOF'")[1].split("          EOF")[0].strip().splitlines()
-        self.assertEqual(set(map(owner, commands)), {"1", "2"})
-        self.assertTrue(all(owner(c) == "1" for c in commands if "tests/work-mac-instances" in c))
+        matrix = workflow.split("  mise-tests:", 1)[1].split("shard: ", 1)[1].splitlines()[0]
+        legs = json.loads(matrix)
+        self.assertEqual(legs, [1, 2, 3, 4])
+        self.assertEqual(set(map(owner, commands)), set(map(str, legs)))
+        work = [c for c in commands if "tests/work-mac-instances" in c]
+        self.assertEqual(set(map(owner, work)), {"1", "4"})
+        golden = (REPO / "tests/golden-effects/work-mac.jsonl").read_text()
+        selected = []
+        for shard in ("1", "4"):
+            result = run([PAR, "--work-mac-golden", shard], stdin=golden)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(result.stdout)
+            for line in result.stdout.splitlines():
+                test_class = json.loads(line)["test"].split(".")[-2]
+                self.assertEqual([owner(c) for c in work if test_class in c.split()], [shard])
+                selected.append(line)
+        self.assertCountEqual(selected, golden.splitlines())
         self.assertTrue(all(owner(c) == "2" for c in commands if "tests/t3-hub" in c))
-        for n, suite in (("1", "work-mac-instances"), ("2", "t3-hub")):
-            result = subprocess.run([sys.executable, str(PAR)], input="echo -s tests/work-mac-instances\necho -s tests/t3-hub\n",
+        suites = ["work-mac-instances", "t3-hub", "profiles", "mise"]
+        for n, suite in zip(map(str, legs), suites):
+            result = subprocess.run([sys.executable, str(PAR)], input="".join(f"echo -s tests/{s}\n" for s in suites),
                                     env={"PATH": "/usr/bin:/bin", "MISE_TESTS_SHARD": n}, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("--- 1 commands", result.stdout)

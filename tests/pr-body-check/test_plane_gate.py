@@ -192,7 +192,7 @@ class Gate(unittest.TestCase):
 
 
 sys.path.insert(0, str(ROOT / "dot_local/share/agent-harness/hooks"))
-import pr_plane_key  # noqa: E402  (the Python half of the DEFER grammar; the TypeScript half is checked against the same cases in tests/t3-workflows/test_plane_lifecycle.py)
+import pr_plane_key  # noqa: E402
 
 DEFER_CASES = json.loads((ROOT / "tests/t3-workflows/defer_cases.json").read_text())["cases"]
 

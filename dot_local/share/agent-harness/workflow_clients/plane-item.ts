@@ -1,7 +1,7 @@
 // The T3 workflows' client for `plane-item transition` (dot_local/bin/executable_plane-item). Personal profile only, like the workflows that import it.
 //
 // A workflow that names a `planeItem` moves that Plane work item to a state: In Progress when the build starts, Done after the merge. This never throws and never rejects:
-// a missing binary, a timeout or a non-zero exit comes back as { ok: false } and the caller decides (workflow_clients/plane-lifecycle.ts: fail closed at the start, warn and go on mid-run).
+// a missing binary, a timeout or a non-zero exit comes back as { ok: false } and the caller decides.
 // The command runs through the caller's async runner (intent-check.ts `runCommand`, which wraps `execFile`), never the synchronous variant: T3 runs a workflow on the
 // server's single Node event loop, and a blocked loop stalls every run.
 import * as os from "node:os";
@@ -36,7 +36,7 @@ export function transitionPlaneItem(run: PlaneItemRunner, opts: { bin: string; i
   })();
 }
 
-/** The `PlaneClient` of plane-lifecycle.ts over `plane-item show`, `comment` and `transition`. Nothing here throws: a failure is `unreachable` or `false`. */
+/** Client for `plane-item show`, `comment` and `transition`. Nothing here throws: a failure is `unreachable` or `false`. */
 export function makePlaneClient(run: PlaneItemRunner, bin: string, timeoutMs = 60_000) {
   return {
     show(key: string, opts?: { comments?: boolean }): Promise<{ status: "ok"; item: { key: string; state: string; group: string; comments: Array<{ id: string; created_at: string; text: string }> } } | { status: "missing" } | { status: "unreachable" }> {

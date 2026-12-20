@@ -71,7 +71,10 @@ def run_gate(harness, payload):
     name = "shartifact_vouch_gate.py"
     script = os.path.join(HERE, name)
     if not os.path.isfile(script):
-        return None  # a missing gate script must not read as a refusal (python exits 2 for a file it cannot open)
+        if payload.get("tool_name") in ARTIFACT_TOOLS:
+            log_failure(harness, f"{name} missing")
+            return f"Publication refused. Restore {script} from dotfiles and retry."
+        return None
     try:
         done = subprocess.run([sys.executable, "-I", "-X", "pycache_prefix=/var/empty", script], input=body, capture_output=True, text=True, timeout=GATE_TIMEOUT_S,
                               cwd=payload.get("cwd") if isinstance(payload.get("cwd"), str) and os.path.isdir(payload["cwd"]) else None)

@@ -13,7 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import suite_receipt_fixture as SRF  # noqa: E402
 import node_worker  # noqa: E402
-from harness_lib import AGENT_CHECK_DIR, EXPECTED_FILES, EXPECTED_K8S_CRONJOBS, EXPECTED_SCHEDULED, EXPECTED_SYSTEMD_TIMERS, EXPECTED_T3_REMINDERS, EXPECTED_T3_TASKS, EXPECTED_USER_TIMERS, LIFECYCLE, OMARCHY_STEWARDS, PLANE_CLIENT, REMOVED_STEWARDS, SKILLS_DIR, WF_DIR, run_harness, workflow_source  # noqa: E402
+from harness_lib import AGENT_CHECK_DIR, EXPECTED_FILES, EXPECTED_K8S_CRONJOBS, EXPECTED_SCHEDULED, EXPECTED_SYSTEMD_TIMERS, EXPECTED_T3_REMINDERS, EXPECTED_T3_TASKS, EXPECTED_USER_TIMERS, OMARCHY_STEWARDS, PLANE_CLIENT, REMOVED_STEWARDS, SKILLS_DIR, WF_DIR, run_harness, workflow_source  # noqa: E402
 
 
 CONTRACT = r"""
@@ -220,7 +220,6 @@ console.log(JSON.stringify({ ok: true }));
     def test_plane_item_client_never_blocks_the_event_loop(self):
         client = PLANE_CLIENT.read_text(encoding="utf-8")
         self.assertNotIn("execFileSync", client)
-        self.assertNotIn("execFileSync", LIFECYCLE.read_text(encoding="utf-8"))
 
 
 def tearDownModule():
