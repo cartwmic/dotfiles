@@ -1362,11 +1362,10 @@ async function ledgerWorkstreamsSource(ledgerBin: string): Promise<{ rows?: unkn
 }
 
 
-// Temporary CLI-override precedence until PR #2064 updates test_t3_workflows_gate_and_watchdog.py:101;
-// will be removed on rebase after #2064 merges.
+// Reads T3's SQLite database read-only; falls back to `thread show` only when sqlite3 or the database is absent.
 async function threadLiveState({ sqliteBin, t3Db, t3Bin }: Pick<ReturnType<typeof watchdogPaths>, "sqliteBin" | "t3Db" | "t3Bin">, id: string): Promise<"live" | "idle" | "missing"> {
   const bin = findOnPath(sqliteBin);
-  if (!process.env.WATCHDOG_T3_BIN && bin && fs.existsSync(t3Db)) {
+  if (bin && fs.existsSync(t3Db)) {
     const [row] = await sqliteRows(bin, t3Db, `
       SELECT COALESCE(json_array_length(json_extract(t.payload_json, '$.pendingBackgroundTasks')), 0) AS bg,
              COALESCE(json_extract(t.payload_json, '$.blockedOnThreadWait'), 0) AS blocked,

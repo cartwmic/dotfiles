@@ -20,7 +20,6 @@ console.log(JSON.stringify(holdSnapshot(rows, '', 0, {}).items.map(item => item.
         result = run_harness("ledger-live", r"""
 runScenario(async () => {
   const {threadLiveState} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
-  delete process.env.WATCHDOG_T3_BIN;
   const db = path.join(tmpRoot, 'ledger #1?.sqlite');
   execFileSync('sqlite3', ['-bail', db, `
     CREATE TABLE fixture_rows(id TEXT, payload TEXT, deleted TEXT, run TEXT, completed TEXT, request TEXT);
@@ -54,8 +53,6 @@ echo '{"thread":{"activeRunId":"active"}}'`);
   const broken = path.join(tmpRoot, 'broken.sqlite');
   fs.writeFileSync(broken, 'unreadable');
   await require('node:assert/strict').rejects(threadLiveState({...paths, t3Db:broken}, 'absent'), /sqlite3/);
-  process.env.WATCHDOG_T3_BIN = t3Bin;
-  same(await threadLiveState(paths, 'absent'), 'live', 'explicit CLI override');
   console.log(JSON.stringify({ok:true}));
 });
 """)
@@ -90,7 +87,6 @@ runScenario(async () => {
   same(await scan(), [1, ['ledger']], 'recurrence');
 
   // A query error is unknown, never a missing handoff. Keys distinguish owners of the same item.
-  delete process.env.WATCHDOG_T3_BIN;
   process.env.WATCHDOG_T3_DB = path.join(tmpRoot, 'bad-projection.sqlite');
   fs.writeFileSync(process.env.WATCHDOG_T3_DB, 'invalid projection');
   process.env.WATCHDOG_LEDGER_BIN = fakeBin('owners', `case "$2" in
