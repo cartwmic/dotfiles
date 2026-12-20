@@ -87,14 +87,32 @@ class Parser(argparse.ArgumentParser):
         raise Usage(message)
 
 
+HELP_EPILOG = """\
+Examples:
+  decision-answer list --has-key <key>
+  decision-answer send --run <run id> --wait <gate ask name> --id <key>-1 --choice '<choice>' --reason-stdin <<'DECISION_NOTE_END'
+  <note>
+  DECISION_NOTE_END
+
+Exit codes:
+  0  ok (listed, open for --has-key, or Delivered. / Already delivered.)
+  1  cli-error or input-refused (for --has-key, do not assume not open)
+  2  not-open (--has-key only)
+  3  kept-not-delivered ("Kept until a run waits for it."; check the gate is waiting, resend with -2)
+  64 usage-error
+"""
+
+
 def build_parser():
-    top = Parser(prog=PROG, description="List the open decision cards, or answer one.")
+    top = Parser(prog=PROG, description="List the open decision cards, or answer one.",
+                 epilog=HELP_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = top.add_subparsers(dest="command", required=True, metavar="{list,send}")
     listing = commands.add_parser("list", help="print the open decision cards")
     listing.add_argument("--has-key", dest="has_key", metavar="KEY", help="exit 0 if a card with this key is open, 2 if not")
     listing.add_argument("--exclude-run", dest="exclude_run", action="append", default=[], metavar="RUNID",
                          help="leave out the card with this runId (repeatable)")
-    send = commands.add_parser("send", help="answer a card through t3 workflow signal")
+    send = commands.add_parser("send", help="answer a card through t3 workflow signal",
+                               epilog=HELP_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
     for flag in ("--run", "--wait", "--id", "--choice"):
         send.add_argument(flag, required=True)
     send.add_argument("--reason-stdin", dest="reason_stdin", action="store_true", help="read the reason from stdin")

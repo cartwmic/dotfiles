@@ -61,17 +61,20 @@ to print that change's log records in append order.
 2. While PR checks run, the advisory model reads hunks sized from the
    configured route's reported context length. Oversized hunks record
    `abstain` with reason `oversized`. Every hunk still goes to review.
-3. Choose the first reviewer in `seat-models.json` whose model family
-   differs from every builder's, or the first configured reviewer if
-   none qualifies. The same model may review in a fresh plan-mode thread.
-   Never use the builder's thread. Flag rulings continue the ledger
-   thread. Semantic review starts a fresh plan-mode thread.
+3. Run every configured reviewer in `seat-models.json` in parallel on
+   every review step (ledger, advisory flag rulings, and semantic
+   composition), requiring all of them to pass and reporting each
+   reviewer's verdict and findings in the action log and refusal summary.
+   Each reviewer runs in a fresh plan-mode thread.
+   Never use the builder's thread. Flag rulings continue that reviewer's
+   ledger thread. Semantic review starts a fresh plan-mode thread per
+   reviewer.
    Ledger prompts up to 80,000 characters include the principles and diff
-   inline. For larger prompts the reviewer reads only the principles file
-   and the exact indexed diff staged under `coordinator/land-diffs/` in
-   the state directory. The file has mode `0600`. After review, including
-   refusal, `land` attempts to remove it.
-   The reviewer supplies `rows` with keys `intent-N`,
+   inline. For larger prompts the reviewers read only the principles file
+   and the exact indexed diff staged once under `coordinator/land-diffs/`
+   in the state directory. The file has mode `0600`. After all reviewers
+   finish, including refusal, `land` attempts to remove it.
+   Each reviewer supplies `rows` with keys `intent-N`,
    `exclusion-N`, `extras` and `principle-1` through `principle-16`, each
    exactly once. Each row has a `pass` or `fail` verdict, a list of hunk IDs
    and a reason string. An empty list requires a reason. Every hunk must be
@@ -79,8 +82,9 @@ to print that change's log records in append order.
    this ledger does the reviewer see flags. Each needs a reason and one
    ruling of `confirmed-new` (blocks), `duplicate` or `dismissed`. Code
    checks coverage. The reviewer decides whether the claims are true.
-   Reuse requires a passing ledger, matching intent, PR, bar, builder and
-   reviewer, and identical diff bytes including whitespace.
+   Reuse is keyed per reviewer and requires a passing ledger, matching
+   intent, PR, bar, builder and reviewer, and identical diff bytes
+   including whitespace.
 4. Compose against current main. Batches, changed bases and reused reviews
    get a semantic conflict review. A single PR up to date with main can
    use its own head on dotfiles or with strict protection. Other protected

@@ -320,9 +320,32 @@ def do_open(call, separate=False):
     return call.finish(exit_code, outcome)
 
 
+HELP_EPILOG = """\
+stdin JSON (quoted heredoc):
+  decision-open <<'DECISION_INPUT_END'
+  {"key":"<short-name>-<yyyymmdd>-<n>","decision":"<one sentence>","recommendation":"...","choices":["yes","no"],"links":[{"label":"...","url":"https://..."}],"replyThreadId":"<thread id>","item":"<optional item key>","urgent":false}
+  DECISION_INPUT_END
+
+Notes:
+  - key is unique forever (<short-name>-<yyyymmdd>-<n>, n starts at 1).
+  - Put a requesting lead's thread id in replyThreadId; keep your own for a run gate.
+  - Choice values are short ids (letters, digits, hyphens); human text goes in description.
+  - Links need a non-blank label and an http or https url.
+  - For a paused run/gate from a watchdog notice, copy its Item: line into "item".
+
+Exit codes:
+  0  ok (card open) or off (inbox off; question sent to Main)
+  1  cli-error (fail closed; stop and tell Main)
+  2  already-ended (key used before; bump n and open a new card)
+  3  refused-duplicate (open owner gate; use gate-park --recommend, or --separate)
+  64 usage-error
+"""
+
+
 def main(argv=None):
     call = Call(PROG)
-    parser = Parser(prog=PROG, description="Start one decision card from a JSON object on stdin.")
+    parser = Parser(prog=PROG, description="Start one decision card from a JSON object on stdin.",
+                    epilog=HELP_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--separate", action="store_true",
                         help="open the card even when its item or link is an open owner gate (a different question)")
     try:
