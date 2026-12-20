@@ -11,9 +11,10 @@ import type { RecordFile } from "../../.local/share/agent-harness/change/intent.
 import { overrideTarget, receipt } from "../../.local/share/agent-harness/change/override.ts";
 import { chunks, hunks, sameDiff, unitText } from "../../.local/share/agent-harness/change/units.ts";
 import type { Hunk } from "../../.local/share/agent-harness/change/units.ts";
-import { differentFamily, matchesExecution, requiredRows, validateLedger, validateRulings } from "../../.local/share/agent-harness/change/review.ts";
+import { matchesExecution, requiredRows, validateLedger, validateRulings } from "../../.local/share/agent-harness/change/review.ts";
 import type { Flag, Row, Ruling } from "../../.local/share/agent-harness/change/review.ts";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
+import type { Reviewer } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { normalizeRemote, loadBars, resolveBarWithPaths } from "../../.local/share/agent-harness/seats/load-bars.ts";
 
 const { workflow, step, agent } = T3;
@@ -166,9 +167,9 @@ function clients(p: Payload) {
     hunks(diff);
     return { ...pin, intent, builder: field(pin.body, "Builder"), bar: bar.bar, diff, fork };
   };
-  const cachePath = (r: Review) => path.join(state, "reviews", r.intent.sha256 + "-" + r.pr + ".json");
-  const cached = (r: Review, model: string) => {
-    const file = cachePath(r);
+  const cachePath = (r: Review, reviewer: string) => path.join(state, "reviews", r.intent.sha256 + "-" + r.pr + "-" + reviewer + ".json");
+  const cached = (r: Review, reviewer: string, model: string) => {
+    const file = cachePath(r, reviewer);
     if (!fs.existsSync(file)) return false;
     const saved = read(file);
     return saved.builder === r.builder && saved.model === model && matchesExecution(model, saved.executedModel) &&
@@ -176,8 +177,8 @@ function clients(p: Payload) {
       sameDiff(Buffer.from(saved.diff), Buffer.from(r.diff)) &&
       !validateLedger(r.intent, hunks(r.diff), saved.rows).length;
   };
-  const save = (r: Review, model: string, executedModel: string, rows: Row[]) => {
-    const file = cachePath(r);
+  const save = (r: Review, reviewer: string, model: string, executedModel: string, rows: Row[]) => {
+    const file = cachePath(r, reviewer);
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     fs.writeFileSync(file, JSON.stringify({ builder: r.builder, model, executedModel, bar: r.bar, diff: r.diff, rows }), { mode: 0o600 });
   };
@@ -379,7 +380,7 @@ workflow("land", {
   // never replay the merge side effect or turn an error into an approval.
   let failure = "";
   const effect = (task: () => Promise<string>) => Effect.gen(function* () { return yield* Effect.promise(task); });
-  const check = (name: string, stage: string, task: () => Promise<unknown>) => Effect.gen(function* () {
+  const attempt = (name: string, stage: string, task: () => Promise<unknown>, recordResult = false) => Effect.gen(function* () {
     const json = yield* step(name, { returns: Schema.String }, effect(async () => {
       const start = Date.now();
       try {
@@ -389,11 +390,14 @@ workflow("land", {
       } catch (error) {
         const reason = error instanceof SyntaxError ? "Invalid JSON" : String((error as Error).message);
         log(stage, "refused", start, { step: name, reason });
-        log("result", "refused", start, { failed_stage: stage, reason });
+        if (recordResult) log("result", "refused", start, { failed_stage: stage, reason });
         return JSON.stringify({ reason });
       }
     }));
-    const result = JSON.parse(json);
+    return JSON.parse(json) as { value?: any; reason?: string };
+  });
+  const check = (name: string, stage: string, task: () => Promise<unknown>) => Effect.gen(function* () {
+    const result = yield* attempt(name, stage, task, true);
     failure = result.reason || "";
     return result.value;
   });
@@ -420,23 +424,23 @@ workflow("land", {
     const personal = inputs.every(item => item.bar === "personal");
     const reviews = override ? [] : inputs;
     const { reviewers } = loadSeatModels();
-    const reviewer = reviewers.find(seat => reviews.every(r => differentFamily(r.builder, seat.model))) ?? reviewers[0];
-    return { pins, reviews, override, personal, base, reviewer, principles, start };
+    if (!reviewers.length) throw Error("Configure reviewers with seat-models");
+    return { pins, reviews, override, personal, base, reviewers, principles, start };
   });
   if (failure) return refused();
-  const { pins, reviews, reviewer, override, start } = loaded;
+  const { pins, reviews, reviewers, override, start } = loaded;
   // T3 continuations inherit plan mode. Supplying it again with thread
   // would be rejected by the workflow runtime.
-  const judge = (name: string, brief: string, returns: unknown, thread?: { threadId: string }) =>
+  const judge = (name: string, reviewer: Reviewer, brief: string, returns: unknown, thread?: { threadId: string }) =>
     agent.try(name, { ...(thread ? { thread } : { project: p.project, interactionMode: "plan", model: modelOf(reviewer), title: "Land " + p.repo + " " + name }),
       brief, returns, timeout: "20 minutes" });
-  const observed = async (job: any, name: string) => {
+  const observed = async (job: any, name: string, reviewer: Reviewer) => {
     if (job.outcome !== "done" || !job.thread?.threadId) throw Error("Reviewer did not complete " + name);
     const { model, executedModel } = await io.evidence("review", run.id, name, job.thread.threadId).catch(() => {
       throw Error("Missing executedModel for completed reviewer " + name);
     });
     if (model !== reviewer.model || !matchesExecution(reviewer.model, executedModel)) {
-      throw Error("Observed reviewer model differs from configured seat");
+      throw Error("Observed reviewer model differs from configured seat " + reviewer.name);
     }
     return executedModel;
   };
@@ -444,13 +448,28 @@ workflow("land", {
   for (const r of reviews as Review[]) {
     const units = hunks(r.diff);
     const key = String(r.pr);
-    const reuse = yield* check("reuse-" + key, "review", async () => io.cached(r, reviewer.model));
+    const cacheState: { cachedNames: string[]; pendingNames: string[] } = yield* check("reuse-" + key, "review", async () => {
+      const cachedNames: string[] = [];
+      const pendingNames: string[] = [];
+      for (const seat of reviewers as Reviewer[]) {
+        if (io.cached(r, seat.name, seat.model)) cachedNames.push(seat.name);
+        else pendingNames.push(seat.name);
+      }
+      return { cachedNames, pendingNames };
+    });
     if (failure) return refused();
-    if (reuse) {
+    if (cacheState.cachedNames.length) {
       reused = true;
-      yield* check("reuse-log-" + key, "review", async () => log("review", "reused", start, { pr: r.pr, head: r.head }));
-      continue;
+      yield* check("reuse-log-" + key, "review", async () => {
+        for (const name of cacheState.cachedNames) {
+          const seat = (reviewers as Reviewer[]).find(s => s.name === name)!;
+          log("review", "reused", start, { pr: r.pr, head: r.head, reviewer: seat.name, model: seat.model });
+        }
+      });
+      if (failure) return refused();
     }
+    const pending = (reviewers as Reviewer[]).filter(seat => cacheState.pendingNames.includes(seat.name));
+    if (!pending.length) continue;
     const flags: Flag[] = yield* check("flag-" + key, "flag", async () => {
       // PR Actions already run on push. Only the final composed SHA can satisfy the merge check.
       const flags: Flag[] = [];
@@ -474,46 +493,63 @@ workflow("land", {
       return flags;
     });
     if (failure) return refused();
-    const name = "ledger-" + key;
     const file = io.diffFile(r.pr);
-    const { brief, diff } = ledgerPrompt(r, units, reviewer.label, loaded.principles, io.principlesFile, file);
-    if (diff !== undefined) {
+    const prompts = pending.map(seat => ({ seat, ...ledgerPrompt(r, units, seat.label, loaded.principles, io.principlesFile, file) }));
+    const stagedDiff = prompts.find(item => item.diff !== undefined)?.diff;
+    if (stagedDiff !== undefined) {
       yield* check("stage-diff-" + key, "review", async () => {
         if (!/^[\w-]+$/.test(p.change_id)) throw Error("Invalid change ID for staged review");
-        if (brief.length >= 10_000) throw Error("Review intent and keys exceed the compact prompt limit");
+        for (const item of prompts) {
+          if (item.diff !== undefined && item.brief.length >= 10_000) {
+            throw Error("Review intent and keys exceed the compact prompt limit");
+          }
+        }
         fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-        fs.writeFileSync(file, diff, { mode: 0o600, flag: "wx" });
+        fs.writeFileSync(file, stagedDiff, { mode: 0o600, flag: "wx" });
       });
       if (failure) return refused();
     }
     try {
-      const ledger = yield* judge(name, brief, Ledger);
-      const validated = yield* check("validate-" + key, "review", async () => {
-        const model = await observed(ledger, name);
-        const errors = validateLedger(r.intent, units, ledger.value.rows);
-        log("review", "written", start, { pr: r.pr, model, head: r.head, failed: errors });
-        return { errors, model };
-      });
-      if (failure) return refused();
-      let follow;
-      if (flags.length) follow = yield* judge("rule-" + key,
-        "Your ledger is recorded. Rule on each possible intent breach by id with a reason. " + JSON.stringify(flags),
-        Rulings, { threadId: ledger.thread.threadId });
-      yield* check("review-" + key, "review", async () => {
-        const rulings: Ruling[] = follow ? follow.value?.rulings : [];
-        if (follow) await observed(follow, "rule-" + key);
-        validateRulings(flags, rulings);
-        for (const ruling of rulings) log("review", ruling.ruling, start, {
-          action: "flag-ruling", pr: r.pr, ...ruling, hunks: flags.find(f => f.id === ruling.id)!.hunks,
+      const outcomes = yield* Effect.all(prompts.map(({ seat, brief }) => Effect.gen(function* () {
+        const name = "ledger-" + key + "-" + seat.name;
+        const ledger = yield* judge(name, seat, brief, Ledger);
+        const validated = yield* attempt("validate-" + key + "-" + seat.name, "review", async () => {
+          const model = await observed(ledger, name, seat);
+          const errors = validateLedger(r.intent, units, ledger.value.rows);
+          log("review", "written", start, { pr: r.pr, reviewer: seat.name, model, head: r.head, failed: errors });
+          return { errors, model };
         });
-        if (validated.errors.length || rulings.some(item => item.ruling === "confirmed-new")) {
-          throw Error("Address review findings for #" + key + " " + validated.errors.join(", "));
+        if (validated.reason) return { reviewer: seat.name, model: seat.model, ok: false, reason: validated.reason };
+        let follow;
+        if (flags.length) follow = yield* judge("rule-" + key + "-" + seat.name, seat,
+          "Your ledger is recorded. Rule on each possible intent breach by id with a reason. " + JSON.stringify(flags),
+          Rulings, { threadId: ledger.thread.threadId });
+        const verdict = yield* attempt("review-" + key + "-" + seat.name, "review", async () => {
+          const rulings: Ruling[] = follow ? follow.value?.rulings : [];
+          if (follow) await observed(follow, "rule-" + key + "-" + seat.name, seat);
+          validateRulings(flags, rulings);
+          for (const ruling of rulings) log("review", ruling.ruling, start, {
+            action: "flag-ruling", pr: r.pr, reviewer: seat.name, ...ruling, hunks: flags.find(f => f.id === ruling.id)!.hunks,
+          });
+          if (validated.value.errors.length || rulings.some(item => item.ruling === "confirmed-new")) {
+            throw Error("findings: " + validated.value.errors.join(", "));
+          }
+          io.save(r, seat.name, seat.model, validated.value.model, ledger.value.rows);
+          return { ok: true };
+        });
+        if (verdict.reason) return { reviewer: seat.name, model: seat.model, ok: false, reason: verdict.reason };
+        return { reviewer: seat.name, model: validated.value.model, ok: true, reason: "" };
+      })), { concurrency: "unbounded" });
+      yield* check("review-all-" + key, "review", async () => {
+        const failed = outcomes.filter(item => !item.ok);
+        if (failed.length) {
+          throw Error("Address review findings for #" + key + ": " +
+            failed.map(item => item.reviewer + " (" + item.model + ") " + item.reason).join("; "));
         }
-        io.save(r, reviewer.model, validated.model, ledger.value.rows);
       });
       if (failure) return refused();
     } finally {
-      if (diff !== undefined) {
+      if (stagedDiff !== undefined) {
         yield* step("remove-diff-" + key, { returns: Schema.String }, effect(async () => {
           try { fs.unlinkSync(file); return "deleted"; }
           catch { return "failed"; }
@@ -526,16 +562,34 @@ workflow("land", {
   const combined: Combined = yield* check("compose", "compose", () => io.compose(pins, required, override ? loaded.base : undefined));
   if (failure) return refused();
   const needsJudge = reused || pins.length > 1 || combined.head !== pins[0].head || combined.base !== loaded.base || reviews.some((r: Review) => r.fork !== combined.base);
-  const composition = needsJudge ? yield* judge("semantic-compose", [
-    "Seat: Reviewer " + reviewer.label, "Read-only semantic conflict review. Do not edit or merge.",
-    "Inspect git -C " + JSON.stringify(p.projectPath) + " diff " + combined.base + " " + combined.head,
-    "and changes since each fork. Is this combined tree compatible with current main and every approved intent?",
-    ...reviews.map((r: Review) => r.fork + " " + r.head + " " + intentBody(r.intent)),
-  ].join("\n"), Judgment) : null;
-  if (composition) {
-    yield* check("validate-composition", "compose", async () => {
-      await observed(composition, "semantic-compose");
-      if (!composition.value.compatible || !composition.value.reason.trim()) throw Error("Semantic conflict. Inspect semantic-compose.");
+  if (needsJudge) {
+    const composeOutcomes = yield* Effect.all((reviewers as Reviewer[]).map(seat => Effect.gen(function* () {
+      const name = "semantic-compose-" + seat.name;
+      const composition = yield* judge(name, seat, [
+        "Seat: Reviewer " + seat.label, "Read-only semantic conflict review. Do not edit or merge.",
+        "Inspect git -C " + JSON.stringify(p.projectPath) + " diff " + combined.base + " " + combined.head,
+        "and changes since each fork. Is this combined tree compatible with current main and every approved intent?",
+        ...reviews.map((r: Review) => r.fork + " " + r.head + " " + intentBody(r.intent)),
+      ].join("\n"), Judgment);
+      const checked = yield* attempt("validate-composition-" + seat.name, "compose", async () => {
+        const model = await observed(composition, name, seat);
+        log("compose", composition.value.compatible ? "compatible" : "conflict", start, {
+          action: "semantic-compose", reviewer: seat.name, model, reason: composition.value.reason,
+        });
+        if (!composition.value.compatible || !composition.value.reason.trim()) {
+          throw Error("Semantic conflict. Inspect " + name + ".");
+        }
+        return model;
+      });
+      if (checked.reason) return { reviewer: seat.name, model: seat.model, ok: false, reason: checked.reason };
+      return { reviewer: seat.name, model: checked.value, ok: true, reason: "" };
+    })), { concurrency: "unbounded" });
+    yield* check("composition-all", "compose", async () => {
+      const failed = composeOutcomes.filter(item => !item.ok);
+      if (failed.length) {
+        throw Error("Semantic conflict: " +
+          failed.map(item => item.reviewer + " (" + item.model + ") " + item.reason).join("; "));
+      }
     });
     if (failure) return refused();
   }

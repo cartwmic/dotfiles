@@ -128,8 +128,8 @@ script.reply=(name,opts)=>{
  if (data.fault==='shared-path' && name.startsWith('ledger-')) assert.match(opts.brief,/Bar: cartwmic\/scratch = shared/);
  const evidence=JSON.parse(command('python3',path.join(repoRoot,'tests/t3-workflows/land_backend.py'),planThreads.get(thread).model,data.fault));
  event('agent',{id:curRunId, name, thread, turn,...evidence});
- if(name==='semantic-compose') return {compatible:data.fault!=='semantic',reason:'compared with main'};
- if(name.startsWith('rule-')){
+ if (name.startsWith('semantic-compose-')) return {compatible:data.fault!=='semantic',reason:'compared with main'};
+ if (name.startsWith('rule-')){
    assert.match(opts.brief,/F1/);
    assert(log().some(r=>r.run===curRunId&&r.outcome==='written'));
    if(data.fault==='late'){ data.fault='unread'; flush(); }
@@ -137,7 +137,7 @@ script.reply=(name,opts)=>{
  }
  assert(!opts.brief.includes('F1'));
  const ledger=rows();
- if(name==='ledger-8')ledger[1].hunks=[];
+ if(name.startsWith('ledger-8-'))ledger[1].hunks=[];
  if(data.fault==='missing')ledger.splice(1,1);
  if(data.fault==='uncovered')ledger[1].hunks=[];
  if(data.fault==='extra')ledger.find(x=>x.key==='extras').hunks=['H2'];
@@ -245,7 +245,7 @@ assert.match(ask.decision,/spend/); assert(ask.decision.includes(head));
 decision('reserved',ask,'approve','approve');
 const approved=await land();
 assert.equal(approved.outcome,'merged',JSON.stringify(approved));
-assert(approved.agents.includes('ledger-7'));
+assert(approved.agents.includes('ledger-7-'+first.name));
 assert(!calls().some(args=>args.includes('--admin')));
 data[7].head.sha=member;
 await reject('',/answered owner card/);
@@ -262,7 +262,7 @@ decision('card',question(record),'approve','approve');
 fs.writeFileSync(saved,JSON.stringify({...record,card:'card'}));
 const result=await land('shared-path');
 assert.equal(result.outcome,'merged',JSON.stringify(result));
-assert(result.agents.includes('ledger-7'));
+assert(result.agents.includes('ledger-7-'+first.name));
 assert(calls().some(args=>args[1]?.endsWith('protection/required_status_checks')));
 assert(!calls().some(args=>args.includes('--admin')));
 """,repo='cartwmic/scratch')
@@ -272,7 +272,7 @@ assert(!calls().some(args=>args.includes('--admin')));
 assert(!JSON.parse(fs.readFileSync(saved)).card);
 const success=await land('unprotected');
 assert.equal(success.outcome,'merged',JSON.stringify(success));
-assert(success.agents.includes('ledger-7'));
+assert(success.agents.includes('ledger-7-'+first.name));
 assert(calls().some(a=>a[1]?.includes(head+'/statuses?')));
 await reject('unprotected-red',/Failed check/);
 await reject('unprotected-status',/Failed commit status/);
@@ -458,21 +458,47 @@ const projected=await land('projected');
 assert.equal(projected.outcome,'merged',JSON.stringify(projected));
 """)
 
-    def test_reviewer_family_preference(self):
+    def test_all_configured_reviewers_run_in_parallel_and_all_must_pass(self):
         self.journey(r"""
-data[7].body=data[7].body.replace('gpt-4',first.model);
-const reviewedBy=async model=>{
- const result=await land();
- assert.equal(result.outcome,'merged',JSON.stringify(result));
- assert(result.agents.includes('ledger-7'));
- assert.equal(result.trace.find(r=>r.outcome==='written').model,model);
+const third = { ...first, name: 'third', label: 'Third Reviewer' };
+const threeSeats = [first, second, third];
+process.env.SEAT_MODELS_PATH = seatFile(m => m.reviewers = threeSeats);
+const baseReply = script.reply;
+let failOnly = '';
+script.reply = (name, opts) => {
+  const res = baseReply(name, opts);
+  if (failOnly && name === 'ledger-7-' + failOnly) {
+    res.rows[0].verdict = 'fail';
+    res.rows[0].reason = 'blocked by ' + failOnly;
+  }
+  if (failOnly === 'compose-' + third.name && name === 'semantic-compose-' + third.name) {
+    return { compatible: false, reason: 'conflict found by third' };
+  }
+  return res;
 };
-await reviewedBy(first.model);
-const repeat=await land();
-assert.equal(repeat.outcome,'merged');
-assert(repeat.trace.some(r=>r.outcome==='reused'));
-process.env.SEAT_MODELS_PATH=modelsPath;
-await reviewedBy(second.model);
+failOnly = second.name;
+const partial = await reject('', new RegExp(second.name + '.*' + second.model));
+assert.deepEqual(partial.agents.filter(a => a.startsWith('ledger-')).sort(), threeSeats.map(s => 'ledger-7-' + s.name).sort());
+assert.deepEqual(partial.agents.filter(a => a.startsWith('rule-')).sort(), threeSeats.map(s => 'rule-7-' + s.name).sort());
+assert.equal(partial.trace.filter(r => r.outcome === 'written').length, 3);
+assert.equal(partial.trace.filter(r => r.outcome === 'reused').length, 0);
+// On retry with the same diff, the two passing reviewers are reused and only the failing reviewer re-runs.
+failOnly = '';
+const retried = await land();
+assert.equal(retried.outcome, 'merged', JSON.stringify(retried));
+assert.equal(retried.trace.filter(r => r.outcome === 'reused').length, 2);
+assert.deepEqual(retried.agents.filter(a => a.startsWith('ledger-')), ['ledger-7-' + second.name]);
+// Rebase triggers semantic composition across ALL configured reviewers; a single conflict blocks.
+const moved = commit('moved-multi', base, { 'unrelated': 'other' });
+data.base = moved;
+data[7] = pin(commit('rebased-multi', moved, sources));
+failOnly = 'compose-' + third.name;
+const blockedCompose = await reject('', new RegExp(third.name + '.*Semantic conflict'));
+assert.deepEqual(blockedCompose.agents.sort(), threeSeats.map(s => 'semantic-compose-' + s.name).sort());
+failOnly = '';
+const mergedCompose = await land();
+assert.equal(mergedCompose.outcome, 'merged', JSON.stringify(mergedCompose));
+assert.deepEqual(mergedCompose.agents.sort(), threeSeats.map(s => 'semantic-compose-' + s.name).sort());
 """)
 
     def test_comments(self):
@@ -514,7 +540,7 @@ const staged=()=>path.join(dir,'land-diffs',curRunId+'-7.diff');
 const reply=script.reply;
 let stagedReviews=0;
 script.reply=(name,opts)=>{
- if(name==='ledger-7'){
+ if(name==='ledger-7-'+first.name){
    assert.equal(opts.interactionMode,'plan');
    if(data[7].head.sha===large){
      stagedReviews++;
@@ -535,7 +561,7 @@ script.reply=(name,opts)=>{
      assert(!fs.existsSync(staged()));
    }
  }
- if(name==='rule-7' && data[7].head.sha===large) assert(fs.existsSync(staged()));
+ if(name==='rule-7-'+first.name && data[7].head.sha===large) assert(fs.existsSync(staged()));
  return reply(name,opts);
 };
 data[7]=pin(large);
@@ -545,7 +571,7 @@ assert.equal((await land()).outcome,'merged');
 assert.equal(stagedReviews,2);
 assert(!fs.existsSync(path.join(dir,'land-diffs','attempt-2-7.diff')));
 data[7]=pin(head);
-assert((await land()).agents.includes('ledger-7'));
+assert((await land()).agents.includes('ledger-7-'+first.name));
 """)
 
     def test_advisory(self):
@@ -569,12 +595,12 @@ const moved=commit('moved',base,{'unrelated':'other'});
 data.base=moved; data[7]=pin(commit('rebased',moved,sources));
 const again=await land();
 assert.equal(again.outcome,'merged',JSON.stringify(again));
-assert.deepEqual(again.agents,['semantic-compose']);
+assert.deepEqual(again.agents,['semantic-compose-'+first.name]);
 assert(again.trace.some(r=>r.outcome==='reused'));
 for (const [branch,body] of [['space',"print('ab')\n"],['indent',"  print('a b')\n"]]) {
  assert(!sameDiff(Buffer.from(sources['price.py']),Buffer.from(body)));
  data[7]=pin(commit(branch,moved,{...sources,'price.py':body}));
- assert((await land()).agents.includes('ledger-7'));
+ assert((await land()).agents.includes('ledger-7-'+first.name));
 }
 """)
 

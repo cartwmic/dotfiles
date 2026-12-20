@@ -14,19 +14,6 @@ export function requiredRows(intent: Intent): string[] {
   ];
 }
 
-function family(model: string): string | null {
-  const name = model?.toLowerCase().split("/").pop() ?? "";
-  if (/^(gpt|o\d|codex)/.test(name)) return "openai";
-  if (/^(claude|opus|sonnet|haiku)/.test(name)) return "anthropic";
-  if (/^gemini/.test(name)) return "google";
-  return null;
-}
-
-export function differentFamily(builder: string, reviewer: string): boolean {
-  const a = family(builder), b = family(reviewer);
-  return a !== null && b !== null && a !== b;
-}
-
 // Antigravity reports the selected effort as a suffix on Gemini model IDs.
 export function matchesExecution(model: string, executed: string): boolean {
   return !!executed && (model === executed ||
