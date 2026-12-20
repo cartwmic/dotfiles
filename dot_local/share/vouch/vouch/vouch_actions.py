@@ -382,8 +382,23 @@ def verify_file(ports: Ports, path: str) -> Verdict:
         if level == d.SIGN_OFF_LEVEL:
             stored = signed_records(ports, path, stored, fp)
             records = d.independent_checks(stored, fp)
-        needs = d.needs_of(level)
+        needs = list(d.needs_of(level))
+        review = latest_submission(stored, path) if level == d.SIGN_OFF_LEVEL else None
+        if review and review["fp"] == fp:
+            extra = sorted({str(r["check"]) for r in records
+                            if r.get("kind") == "judgment" and r.get("submission") == review["submission"]
+                            and r.get("check") not in needs})
+            needs.extend(extra)
         missing = d.lacking(records, fp, needs)
+        if review and review["fp"] == fp:
+            passing_models = {d.same_person(str(r.get("model", ""))) for r in records
+                              if r.get("kind") == "judgment" and r.get("submission") == review["submission"]
+                              and r.get("passed") is True}
+            for model in (review.get("reviewer_models") or []):
+                if d.same_person(str(model)) not in passing_models:
+                    tag = f"reviewer:{model}"
+                    if tag not in missing:
+                        missing.append(tag)
         low = d.lowering(records, fp)
         failed = _failed_of(records, fp, missing if low is None else d.checks_run(records, fp))
         passed = (len(needs) > 0 or low is not None) and len(missing) == 0 and (low is None or len(failed) == 0)

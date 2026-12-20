@@ -163,6 +163,28 @@ if (Date.now() - start >= 200) fail('project shape check was slow');
 same((await submit({project:'chezmoi'})).calls.length, 0, 'refused before judging');
 """)
 
+    def test_three_eligible_reviewers_all_run_in_parallel(self):
+        self.replay(r"""
+const [opus, neon] = seatModels.reviewers;
+const third = { ...opus, name: 'third', label: 'Third Reviewer' };
+const modelsPath = path.join(tmpRoot, 'three-reviewers.json');
+const table = JSON.parse(fs.readFileSync(process.env.SEAT_MODELS_PATH, 'utf8'));
+table.reviewers = [opus, neon, third];
+fs.writeFileSync(modelsPath, JSON.stringify(table));
+process.env.SEAT_MODELS_PATH = modelsPath;
+script.reply = name => name === 'review-third'
+  ? { ...pass(), verdict: 'fail', cleared: [], findings: [{ section: '3', detail: 'third reviewer caught omission' }] }
+  : pass();
+const blocked = await submit({ writer: 'opusdoc', writerModel: 'openai/gpt-6.3-astra' });
+same(blocked.calls.map(c => c.name).sort(), ['precision', 'recall', 'review-third'], 'all three reviewers run');
+same([blocked.result.passed, verify().sign_off], [false, false], 'third reviewer failure blocks sign-off');
+same(blocked.result.findings.map(f => f.detail), ['third reviewer caught omission'], 'finding preserved');
+script.reply = pass;
+const ok = await submit({ writer: 'opusdoc', writerModel: 'openai/gpt-6.3-astra', instructions: 'fixed' });
+same(ok.calls.map(c => c.name).sort(), ['precision', 'recall', 'review-third'], 'all three run again');
+same([ok.result.passed, verify().sign_off], [true, true], 'all three pass signs off');
+""")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -54,20 +54,24 @@ family outside the families that wrote these bytes.
    Direct callers can omit the writer model when the writer label identifies
    one family. Both judgments must include the reviewer’s `model` and `reader` ID.
    Errors stop it before either reader starts.
-2. Two independent read-only threads run in parallel. Precision reads from the
-   report to the evidence, checking claims, attribution, units and headlines.
-   Recall reads from the evidence to the report, looking for missing constraints,
-   counterexamples and contradictions. Each returns the reviewed digest, source
-   paths, cleared section IDs, findings and a verdict.
-3. The workflow excludes the writer’s reviewer name, model and model family. It passes both results, reviewer models and thread IDs to
+2. Independent read-only threads run in parallel covering every eligible
+   reviewer in `seat-models.json`. Precision reads from the report to the
+   evidence, checking claims, attribution, units and headlines. Recall reads
+   from the evidence to the report, looking for missing constraints,
+   counterexamples and contradictions. Each additional eligible reviewer
+   runs as `review-<name>` checking both directions. Every reviewer returns
+   the reviewed digest, source paths, cleared section IDs, findings and a
+   verdict.
+3. The workflow excludes the writer’s reviewer name, model and model family. It passes all results, reviewer models and thread IDs to
    `vouch judge FILE --submission ID` on stdin. This local interface trusts the
-   workflow and local record store. It refuses incomplete passes, conflicting
-   verdicts, duplicate readers, writers, stale inputs and repeat submissions.
-   A recorded failure still needs the author to fix the report and resubmit.
+   workflow and local record store. It refuses incomplete passes, missing
+   eligible reviewers, conflicting verdicts, duplicate readers, writers, stale
+   inputs and repeat submissions. A recorded failure still needs the author to
+   fix the report and resubmit.
 
 The result includes `passed`, `outcome`, `rounds` (zero or one), `findings`,
 `cached`, `summary` and `verifyExit` (-1 when verification did not run).
-Only sections cleared by both readers in the preceding submission can be reused.
+Only sections cleared by all readers in the preceding submission can be reused.
 Section IDs are first line numbers, split at Markdown or HTML headings. The
 start line and section bytes must match. Any change to a cited or declared source
 hash, source inventory, root, writer, writer model, project, bar, scope text or instructions

@@ -251,11 +251,19 @@ def inspect_document(raw, declared, paths, evidence, root):
             "errors": sorted(errors, key=lambda e: (e["line"], e["column"]))}
 
 
+EXTRA_JUDGMENT = re.compile(r"^review-[a-z0-9-]+$")
+
+
+def valid_judgment_keys(judgments):
+    return (isinstance(judgments, dict) and {"precision", "recall"} <= set(judgments)
+            and all(k in ("precision", "recall") or EXTRA_JUDGMENT.match(k) for k in judgments))
+
+
 def cached_sections(receipt, previous, judgments):
-    """Only carry positive decisions common to both readers of the preceding submission."""
+    """Only carry positive decisions common to all readers of the preceding submission."""
     if not previous or any(previous.get(k) != receipt[k] for k in ("sources", "scope")):
         return []
-    if set(judgments) != {"precision", "recall"}:
+    if not valid_judgment_keys(judgments):
         return []
     eligible = set(previous["sections"])
     for judgment in judgments.values():
@@ -287,9 +295,10 @@ def independent_models(writer_model, writers, candidates):
 
 
 def validate_judgments(receipt, judgments, writers):
-    if not isinstance(judgments, dict) or set(judgments) != {"precision", "recall"}:
-        raise ValueError("Expected precision and recall")
+    if not valid_judgment_keys(judgments):
+        raise ValueError("Expected precision and recall (plus review-<name> for extra eligible reviewers)")
     readers = {same_person(w) for w in writers}
+    covered_models = set()
     for name, j in judgments.items():
         reader = same_person(j["reader"])
         model = same_person(j.get("model"))
@@ -298,6 +307,7 @@ def validate_judgments(receipt, judgments, writers):
         if not reader or reader in readers or j["file_sha256"] != receipt["sha256"]:
             raise ValueError(f"{name}: reader or reviewed bytes do not match")
         readers.add(reader)
+        covered_models.add(model)
         findings = j["findings"]
         if not isinstance(findings, list) or j["verdict"] != ("fail" if findings else "pass"):
             raise ValueError(f"{name}: verdict disagrees with findings")
@@ -315,3 +325,6 @@ def validate_judgments(receipt, judgments, writers):
         yield dict(t="check", kind="judgment", check=name, passed=not findings,
                    by=reader, model=model, fp=receipt["sha256"], submission=receipt["submission"],
                    cleared=sorted(cleared), findings=findings)
+    missing_models = [m for m in (receipt.get("reviewer_models") or []) if same_person(m) not in covered_models]
+    if missing_models:
+        raise ValueError(f"Missing eligible reviewer(s): {', '.join(missing_models)}")
