@@ -6,6 +6,9 @@ pages the earlier fixes wrongly failed.
 Run: python3 tests/running-a-design-trial/test_check_design.py
 """
 import support  # first: keeps the run out of the real logs
+import concurrent.futures
+import subprocess
+import sys
 import unittest
 
 from test_shoot import setup
@@ -230,7 +233,7 @@ class CheckDesignTest(unittest.TestCase):
 
     @real_path
     def test_with_a_real_browser_every_load_found_in_review_fails_and_every_valid_page_passes(self):
-        real = {"HOME": support.REAL_HOME}
+        real = {**support.os.environ, "HOME": support.REAL_HOME}
         support.require_browser(self)
         folder = support.scratch_dir()
         loads, valid = {}, {}
@@ -240,13 +243,30 @@ class CheckDesignTest(unittest.TestCase):
         for n, (name, body) in enumerate(VALID_WHEN_RUN.items()):
             valid[name] = folder / f"valid-{n}.html"
             valid[name].write_text(page(body), encoding="utf-8")
-        r = support.run("check_design.py", *loads.values(), *valid.values(), "--idle-ms", "150", env=real)
-        lines = {line.split()[1]: line for line in r.stdout.splitlines() if line.startswith(("PASS", "FAIL", "UNCHECKED"))}
+        all_pages = [*loads.values(), *valid.values()]
+        batches = [all_pages[i::4] for i in range(4) if all_pages[i::4]]
+        script = str(support.SCRIPTS / "check_design.py")
+
+        def run_batch(batch):
+            return subprocess.run(
+                [sys.executable, "-I", script, *map(str, batch), "--idle-ms", "150"],
+                capture_output=True, text=True, env=real, timeout=120,
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(batches)) as pool:
+            results = list(pool.map(run_batch, batches))
+        lines = {}
+        for r in results:
+            for line in r.stdout.splitlines():
+                if line.startswith(("PASS", "FAIL", "UNCHECKED")):
+                    lines[line.split()[1]] = line
         for name, path in loads.items():
             with self.subTest(f"fails: {name}"):
+                self.assertIn(str(path), lines, f"missing verdict for {path}")
                 self.assertTrue(lines[str(path)].startswith("FAIL"), lines[str(path)])
         for name, path in valid.items():
             with self.subTest(f"passes: {name}"):
+                self.assertIn(str(path), lines, f"missing verdict for {path}")
                 self.assertTrue(lines[str(path)].startswith("PASS"), lines[str(path)])
 
     @real_path
