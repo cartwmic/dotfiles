@@ -2,7 +2,7 @@
 (the shape of the agent harness's own PATH). On the personal profile nothing on PATH is named `lean-change`: the Rust program is not installed there.
 
 Fresh zsh processes (empty environment) in a throwaway HOME: the source's own dot_zshenv, dot_zprofile, mise config and the personal-only agent-kit.toml rendered by
-the real chezmoi, the `mise activate zsh` line of the zshrc template and the real mise. Skipped where zsh, mise or chezmoi is missing.
+the real chezmoi, the full mise activation block of the zshrc template and the real mise. Skipped where zsh, mise or chezmoi is missing.
 """
 import os
 import shutil
@@ -32,13 +32,17 @@ class KitPath(unittest.TestCase):
         self.shims = self.tmp / "data/shims"
         self.assertIn(ACTIVATE, (ROOT / "private_dot_zshrc.tmpl").read_text())     # the line this test stands in for
         (self.tmp / "chezmoi.yaml").write_text("data:\n  profile: personal\n")
-        targets = [self.home / ".zshenv", self.home / ".zprofile", self.home / ".config/mise/config.toml", self.home / ".config/mise/config.local.toml", self.home / ".config/mise/conf.d/agent-kit.toml"]
+        targets = [self.home / name for name in (".zshenv", ".zprofile", ".zshrc", ".config/mise/config.toml",
+                                                ".config/mise/conf.d/op-shim.toml", ".config/mise/conf.d/agent-kit.toml")]
         if sys.platform == "linux":   # the Linux file sets its own disable_tools, and the later file's list replaces the earlier one's
             targets.append(self.home / ".config/mise/conf.d/linux.toml")
         for t in targets:
             t.parent.mkdir(parents=True, exist_ok=True)
         self.apply(targets)
-        (self.home / ".zshrc").write_text(ACTIVATE + "\n")
+        zshrc = self.home / ".zshrc"
+        rendered = zshrc.read_text()
+        start = rendered.index(ACTIVATE)
+        zshrc.write_text(rendered[start:rendered.index("\n  fi\nfi", start)] + "\n")
         self.shims.mkdir(parents=True)
         for name in ("workflows", "lean-change"):   # what a shim of that name would be: it must never win over the kit's wrapper
             (self.shims / name).write_text("#!/bin/sh\n")
@@ -66,7 +70,9 @@ class KitPath(unittest.TestCase):
         done = subprocess.run([ZSH, flags, command], capture_output=True, text=True, env=env, timeout=60, cwd=str(self.tmp))
         return done.stdout.strip().splitlines() if done.stdout.strip() else []
 
-    SHELLS = (("-c", ""), ("-lc", ""), ("-ic", ""), ("-lic", ""), ("-ic", 'eval "$(mise hook-env -s zsh)"; '), ("-lic", 'eval "$(mise hook-env -s zsh)"; '))
+    # Run the complete prompt hook chain in registration order, as interactive zsh does.
+    REFRESH = 'eval "$(mise hook-env -s zsh)"; for hook in $precmd_functions; do "$hook"; done; '
+    SHELLS = (("-c", ""), ("-lc", ""), ("-ic", ""), ("-lic", ""), ("-ic", REFRESH), ("-lic", REFRESH))
 
     def test_the_wrappers_resolve_first_in_every_shell_agents_use(self):
         self.install()
@@ -80,6 +86,25 @@ class KitPath(unittest.TestCase):
                 paths = found.pop().split(":")
                 self.assertLess(paths.index(str(self.home / ".local/bin")), paths.index(str(self.bin)))
                 self.assertEqual(found[-2:], [str(self.home / ".local/bin/workflows"), str(self.home / ".local/bin/change")])
+
+    def test_full_activation_keeps_the_op_guard_and_pinned_chezmoi_ahead_of_local_copies(self):
+        self.install()
+        local = self.home / ".local/bin"
+        guard = self.home / ".local/share/op-shim/op"
+        pin = next(line.split('"')[1] for line in (self.home / ".config/mise/config.toml").read_text().splitlines()
+                   if line.startswith("chezmoi = "))
+        pinned = self.tmp / "data/installs/chezmoi" / pin / "chezmoi"
+        for exe in (guard, pinned, local / "op", local / "chezmoi"):
+            exe.parent.mkdir(parents=True, exist_ok=True)
+            exe.write_text("#!/bin/sh\n")
+            exe.chmod(0o755)
+        project = self.tmp / "project"
+        project.mkdir()
+        (project / "mise.toml").write_text('[env]\n_.path = ["./bin"]\n')
+        expected = list(map(str, (guard, pinned, local / "change", local / "workflows")))
+        lookup = "which op chezmoi change workflows; "
+        found = self.zsh("-lic", lookup + self.REFRESH + lookup + "cd project; " + lookup)
+        self.assertEqual(found, expected * 3)
 
     def test_where_the_wrapper_folder_is_absent_change_is_not_found_and_workflows_is_not_the_kits(self):
         for flags, prefix in self.SHELLS:

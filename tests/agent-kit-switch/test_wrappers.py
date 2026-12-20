@@ -1,8 +1,9 @@
 """The kit's `workflows` and `change` wrappers: what a caller types is what the kit gets, with the catalog and settings file filled in.
 
 The wrappers and their lib are copied from the source into a throwaway HOME and run under `env -i` with a fake node that writes its command line and
-standard input to a file, so nothing here needs the kit or a real node. Needs sh.
+standard input to a file, so nothing here needs the kit. Testing the intent CLI also requires a real Node.
 """
+import json
 import os
 import shutil
 import stat
@@ -42,6 +43,17 @@ class Rig:
         self.node.chmod(self.node.stat().st_mode | stat.S_IXUSR)
         self.log = self.root / "node.log"
         self.base = base
+
+    def intent_env(self):
+        local = self.home / ".local/bin"
+        local.mkdir(parents=True)
+        shutil.copy(REPO / "dot_local/bin/executable_change", local / "change")
+        (local / "change").chmod(0o755)
+        log = self.home / ".local/share/agent-harness/change/actionlog.ts"
+        log.parent.mkdir(parents=True)
+        shutil.copy(REPO / "dot_local/share/agent-harness/change/actionlog.ts", log)
+        return {"XDG_STATE_HOME": str(self.root / "state"), "HOME": str(self.home), "AGENT_KIT_NODE": str(self.node), "FAKE_NODE_LOG": str(self.log),
+                "PATH": os.pathsep.join([str(local), str(self.base / "bin"), os.environ["PATH"]])}
 
     def run(self, name, *args, stdin=""):
         env = {"HOME": str(self.home), "AGENT_KIT_NODE": str(self.node), "FAKE_NODE_LOG": str(self.log), "PATH": "/usr/bin:/bin"}
@@ -87,12 +99,7 @@ class Wrappers(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "the intent CLI requires Node")
     def test_bare_change_and_saved_provider_pass_through_the_protocol_and_kit_commands(self):
         rig = Rig(self)
-        local = rig.home / ".local/bin"
-        local.mkdir(parents=True)
-        shutil.copy(REPO / "dot_local/bin/executable_change", local / "change")
-        (local / "change").chmod(0o755)
-        env = {"HOME": str(rig.home), "AGENT_KIT_NODE": str(rig.node), "FAKE_NODE_LOG": str(rig.log),
-               "PATH": os.pathsep.join([str(local), str(rig.base / "bin"), os.environ["PATH"]])}
+        env = rig.intent_env()
         for command in ("change", str(rig.base / "bin/change")):
             for args in ([], ["setup"], ["verify"], ["intent-packet"], ["review-packet"], ["review-check", "--kind", "X"], ["outcome-map"]):
                 with self.subTest(command=command, args=args):
@@ -100,6 +107,24 @@ class Wrappers(unittest.TestCase):
                     done = subprocess.run([command, *args], input="{}", capture_output=True, text=True, env=env, timeout=60)
                     self.assertEqual(done.returncode, 0, done.stderr)
                     self.assertEqual(rig.log.read_text().splitlines(), [FLAG, str(rig.dist / "change/main.js"), *args, "stdin: {}"])
+
+    @unittest.skipUnless(shutil.which("node"), "the intent CLI requires Node")
+    def test_forward_logs_one_result_per_request_without_arguments_or_stdin(self):
+        rig = Rig(self)
+        env = rig.intent_env()
+        log = rig.root / "state/coordinator/actions.jsonl"
+        for index, (args, command, status, outcome) in enumerate((
+            ([], "protocol", 0, "ok"), (["verify", "private-arg"], "verify", 7, "error"),
+        ), 1):
+            rig.node.write_text(FAKE_NODE + f"exit {status}\n")
+            done = subprocess.run(["change", *args], input="private-input", capture_output=True, text=True, env=env, timeout=60)
+            self.assertEqual(done.returncode, status, done.stderr)
+            rows = log.read_text().splitlines()
+            self.assertEqual(len(rows), index)
+            self.assertNotIn("private-", rows[-1])
+            row = json.loads(rows[-1])
+            self.assertEqual((row["action"], row["command"], row["exit"], row["outcome"]), ("forward", command, status, outcome))
+            self.assertGreaterEqual(row["duration_ms"], 0)
 
     def test_a_wrapper_linked_under_another_path_finds_the_kit(self):
         rig = Rig(self)

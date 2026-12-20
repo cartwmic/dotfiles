@@ -131,6 +131,10 @@ Each stage, ruling, override or refusal gets its own record. Include `stage`,
 steps and visible result. Keep credentials out. Count terminal results per
 action and outcome for usage, excluding intermediate steps.
 
+When `change` forwards to the kit, it records one `forward` result with
+`command` (the subcommand or `protocol`), `exit` and outcome `ok` or `error`.
+Arguments and protocol input stay out of the log.
+
 `validateAction` / `validate_action` throw on invalid input.
 `formatAction` / `format_action` return the validated line including LF.
 Both operations are pure. Run `python3 tests/log-probe/test_actionlog.py`

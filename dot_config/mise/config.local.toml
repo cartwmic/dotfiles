@@ -1,3 +1,0 @@
-# Mise reads this after config.toml. Prefer the intent CLI and workflows link over the kit's provider.
-[env]
-_.path = ["{{ env.HOME }}/.local/bin"]

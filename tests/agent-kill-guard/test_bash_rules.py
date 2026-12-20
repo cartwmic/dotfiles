@@ -102,6 +102,8 @@ class StateCopy(unittest.TestCase):
             "tee /tmp/db < statev2.sqlite",
             "dd if=statev2.sqlite of=/tmp/db",
             "tar -czf snapshot.tgz statev2.sqlite",
+            "tar -cf/tmp/db.tar statev2.sqlite", "tar cf/tmp/db.tar statev2.sqlite",
+            "tar -czf/tmp/db.tgz statev2.sqlite", "tar --exclude other -cf/tmp/db.tar statev2.sqlite",
             'sqlite3 "file:$HOME/.t3/userdata/statev2.sqlite?mode=ro" ".backup /tmp/db"',
             'sqlite3 statev2.sqlite "vacuum main into \'snapshot\'"',
             'sqlite3 statev2.sqlite "VACUUM INTO \'/tmp/db\'"',
@@ -122,6 +124,9 @@ class StateCopy(unittest.TestCase):
             "rsync --dry-run statev2.sqlite /tmp/", "tar -tf statev2.sqlite",
             "rsync --exclude=statev2.sqlite src/ dest/", "rsync --exclude-from=statev2.sqlite src/ dest/",
             "tar -tf archive statev2.sqlite", "tar -xf backup statev2.sqlite",
+            "tar -tfarchive statev2.sqlite", "tar xfarchive statev2.sqlite",
+            "rsync --exclude statev2.sqlite src/ dest/", "rsync --exclude-from statev2.sqlite src/ dest/",
+            "tar -cf backup.tar --exclude statev2.sqlite src/", "tar -cf backup.tar --exclude-from statev2.sqlite src/",
         ):
             with self.subTest(command=command):
                 self.assertIsNone(self.rules["refusal"](command, ctx()))

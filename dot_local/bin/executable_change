@@ -4,22 +4,25 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { execFileSync, spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
+const root = path.resolve(__dirname, "../share/agent-harness");
+const { appendAction, validateAction } = require(root + "/change/actionlog.ts");
+const started = Date.now();
+const change_id = randomUUID();
 // Loop Engine also uses this command for its stdin protocol and the steps printed by the provider.
 const [command, arg, ...rest] = process.argv.slice(2);
 if (command === undefined || ["setup", "verify", "intent-packet", "review-packet", "review-check", "outcome-map"].includes(command)) {
   const provider = path.resolve(__dirname, "../share/agent-kit/bin/change");
   const child = spawnSync(provider, process.argv.slice(2), { stdio: "inherit" });
   if (child.error) console.error("Cannot start the Loop Engine provider at " + provider + ". Apply the agent kit.");
+  const exit = child.status ?? 1;
+  appendAction({ ts: new Date().toISOString(), duration_ms: Date.now() - started, change_id,
+    action: "forward", command: command ?? "protocol", outcome: exit === 0 ? "ok" : "error", exit });
   if (child.signal) process.kill(process.pid, child.signal);
-  process.exit(child.status ?? 1);
+  process.exit(exit);
 }
-const root = path.resolve(__dirname, "../share/agent-harness");
-const { appendAction, validateAction } = require(root + "/change/actionlog.ts");
 const { authorize, hashIntent, question, verifyIntent } = require(root + "/change/intent.ts");
 const { overrideTarget } = require(root + "/change/override.ts");
 const state = path.join(process.env.XDG_STATE_HOME || path.join(require("node:os").homedir(), ".local/state"), "coordinator");
-const started = Date.now();
-const change_id = randomUUID();
 function run(bin, ...args) {
   try { return execFileSync(bin, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim(); }
   catch { throw Error(bin + " " + args[0] + " failed. Check the repository, login and T3 service."); }

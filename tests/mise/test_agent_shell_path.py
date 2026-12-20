@@ -25,7 +25,7 @@ ZSH = shutil.which("zsh")
 
 def mise_block():
     """The `if command -v mise ... fi` block of the zshrc template, as the file has it."""
-    text = (ROOT / "private_dot_zshrc.tmpl").read_text()
+    text = zsh_startup.render("zshrc")
     start = text.index("if command -v mise")
     end = text.index("\nfi\n", start) + len("\nfi\n")
     block = text[start:end]

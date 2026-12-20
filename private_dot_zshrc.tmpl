@@ -67,7 +67,24 @@ if command -v mise &> /dev/null; then
     fi
   else
     eval "$(mise activate zsh)"
-  fi
+{{ if eq .profile "personal" }}    # Full activation adds the kit provider before the intent CLI on every PATH rebuild.
+    # Keep guards and pinned tools first. A stale workflows shim must also follow the local link.
+    _agent_kit_path() {
+      local kit="$HOME/.local/share/agent-kit/bin" cli="$HOME/.local/bin"
+      local shims="${MISE_DATA_DIR:-$HOME/.local/share/mise}/shims"
+      [[ -d $kit ]] || return 0
+      if (( ${path[(ie)$kit]} < ${path[(ie)$cli]} )); then
+        path=(${path:#"$kit"} "$kit")
+      fi
+      if [[ -x "$shims/workflows" && -L "$cli/workflows" ]] && (( ${path[(ie)$shims]} < ${path[(ie)$cli]} )); then
+        path=(${path:#"$shims"})
+        path[(ie)$cli]=("$cli" "$shims")
+      fi
+    }
+    _agent_kit_path
+    add-zsh-hook precmd _agent_kit_path
+    add-zsh-hook chpwd _agent_kit_path
+{{ end }}  fi
 fi
 
 # General PATH updates
