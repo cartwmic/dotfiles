@@ -140,7 +140,8 @@ script.reply=(name,opts)=>{
  if(name.startsWith('ledger-8-'))ledger[1].hunks=[];
  if(data.fault==='missing')ledger.splice(1,1);
  if(data.fault==='uncovered')ledger[1].hunks=[];
- if(data.fault==='extra')ledger.find(x=>x.key==='extras').hunks=['H2'];
+ if(data.fault==='extra'){const e=ledger.find(x=>x.key==='extras');e.hunks=['H2'];e.verdict='fail';}
+ if(data.fault==='extra-pass'){const e=ledger.find(x=>x.key==='extras');e.hunks=['H2'];e.verdict='pass';e.reason='Nothing unrequested';}
  return {rows:ledger};
 };
 let seq=0;
@@ -442,10 +443,17 @@ await reject('status-failed',/gh api failed/);
         self.journey(r"""
 const units=hunks(git('diff',base,head));
 assert.deepEqual([...validateLedger(record,units,rows())],[]);
+const extraPass=rows();Object.assign(extraPass.find(r=>r.key==='extras'),{hunks:['H2'],verdict:'pass',reason:'Nothing unrequested'});
+assert.deepEqual([...validateLedger(record,units,extraPass)],[]);
+const extraFail=rows();Object.assign(extraFail.find(r=>r.key==='extras'),{hunks:['H2'],verdict:'fail',reason:'Unrequested change'});
+assert.deepEqual([...validateLedger(record,units,extraFail)],['extras']);
+const bareFail=rows();Object.assign(bareFail.find(r=>r.key==='extras'),{hunks:[],verdict:'fail',reason:'Unrequested change'});
+assert.deepEqual([...validateLedger(record,units,bareFail)],['extras']);
 for(const key of ['exclusion-1','extras','principle-16'])assert.throws(()=>validateLedger(record,units,rows().filter(r=>r.key!==key)));
 await reject('missing',/intent-2/);
 await reject('uncovered',/hunk H2/);
 await reject('extra',/extras/);
+assert.equal((await land('extra-pass')).outcome,'merged');
 """)
 
     def test_reviewer_execution(self):

@@ -78,7 +78,7 @@ to print that change's log records in append order.
    `exclusion-N`, `extras` and `principle-1` through `principle-16`, each
    exactly once. Each row has a `pass` or `fail` verdict, a list of hunk IDs
    and a reason string. An empty list requires a reason. Every hunk must be
-   cited. Any failure or cited extra blocks landing. Only after recording
+   cited. Any failing verdict blocks landing. Only after recording
    this ledger does the reviewer see flags. Each needs a reason and one
    ruling of `confirmed-new` (blocks), `duplicate` or `dismissed`. Code
    checks coverage. The reviewer decides whether the claims are true.
