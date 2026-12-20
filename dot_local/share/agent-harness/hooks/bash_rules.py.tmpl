@@ -2597,6 +2597,7 @@ def shartifact_switch_rule(walk, ctx):
 STATE_FILE = re.compile(r"(?:^file:|^|[/=<:])statev2\.sqlite(?:[?>*\[{]|$)")
 STATE_SQL_COPY = re.compile(r"(?:^|[;\n])\s*(?:\.(?:backup|save)\s+|vacuum\s+(?:\w+\s+)?into\b)", re.I)
 STATE_COMPRESSORS = {"gzip", "bzip2", "xz", "zstd"}
+STATE_COPY_CMDS = STATE_COMPRESSORS | {"cp", "scp", "rsync", "install", "dd", "cat", "tee", "cpio", "tar", "sqlite3"}
 STATE_COPY_REFUSED = (
     'Copying the 27 GB statev2.sqlite can fill the root filesystem. Query it in place with '
     '`sqlite3 "file:$HOME/.t3/userdata/statev2.sqlite?mode=ro" "SELECT 1"`.'
@@ -2605,6 +2606,34 @@ STATE_COPY_REFUSED = (
 
 def _copy_output(cmd):
     return any(word.startswith((">", "1>", "&>")) or "statev2.sqlite>" in word for word in cmd.words[1:]) or ">" in cmd.argv[0]
+
+
+def _is_copy_sink(name, args, cmd):
+    """Use the same write modes for a named database and for a stream of its bytes."""
+    if name not in STATE_COPY_CMDS:
+        return _copy_output(cmd)  # A pipeline stage can also redirect its output.
+    options = args[:args.index("--")] if "--" in args else args
+    if name == "rsync":
+        return not any(a == "--dry-run" or re.fullmatch(r"-[a-zA-Z]*n[a-zA-Z]*", a) for a in options)
+    if name in STATE_COMPRESSORS:
+        short = "".join(a[1:] for a in options if re.fullmatch(r"-[a-zA-Z0-9]+", a))
+        inspect = "l" in short or "t" in short or "--list" in options or "--test" in options
+        stdout = "c" in short or "--stdout" in options or "--to-stdout" in options
+        return not inspect or stdout or _copy_output(cmd)
+    if name == "tar":
+        # Traditional tar takes all flags first (fcz). With -cfPATH the rest of the word names the archive.
+        modes = set("cru")
+        if {"--create", "--append", "--update"}.intersection(options):
+            return True
+        if options and options[0].isalpha() and not set("xt").intersection(options[0]) and modes.intersection(options[0]):
+            return True
+        groups = (a.removeprefix("-").partition("f")[0] for i, a in enumerate(options) if i == 0 or a.startswith("-"))
+        return any(flags.isalpha() and modes.intersection(flags) for flags in groups)
+    if name == "sqlite3":
+        return any(STATE_SQL_COPY.search(a) for a in args)
+    if name in {"cat", "dd"}:
+        return _copy_output(cmd) or (name == "dd" and any(a.startswith("of=") for a in args))
+    return True
 
 
 def _copy_pipe_target(commands, index):
@@ -2620,7 +2649,7 @@ def _copy_pipe_target(commands, index):
         name = _base(argv[0].partition(">")[0]) if argv else ""
         if name in {"wc", "stat", "du", "sha256sum", "shasum", "cksum"}:
             return False  # Only metadata reaches this redirect or the rest of the pipeline.
-        if _copy_output(cmd) or name in STATE_COMPRESSORS or name in {"tee", "dd", "cpio"}:
+        if _is_copy_sink(name, argv[1:], cmd):
             return True
     return False
 
@@ -2631,33 +2660,15 @@ def state_copy_rule(walk, ctx):
         return None
     for index, cmd in enumerate(walk.cmds):
         name, args = _base(cmd.argv[0]), cmd.argv[1:]
-        if name not in STATE_COMPRESSORS and name not in {"cp", "scp", "rsync", "install", "dd", "cat", "tee", "tar", "sqlite3"}:
+        if name not in STATE_COPY_CMDS:
             continue
         options = args[:args.index("--")] if "--" in args else args
         if not any(STATE_FILE.search(word) for i, word in enumerate(cmd.words[1:], 1)
                    if i > len(options) or (not word.startswith(("--exclude=", "--exclude-from="))
                                            and cmd.words[i - 1] not in {"--exclude", "--exclude-from"})):
             continue
-        if name == "rsync" and any(a == "--dry-run" or re.fullmatch(r"-[a-zA-Z]*n[a-zA-Z]*", a) for a in options):
-            continue
-        if name in STATE_COMPRESSORS:
-            short = "".join(a[1:] for a in options if re.fullmatch(r"-[a-zA-Z0-9]+", a))
-            inspect = "l" in short or "t" in short or "--list" in options or "--test" in options
-            stdout = "c" in short or "--stdout" in options or "--to-stdout" in options
-            if inspect and not stdout and not _copy_output(cmd):
-                continue
-        if name == "tar":
-            # Traditional tar takes all flags first (fcz). With -cfPATH the rest of the word names the archive.
-            traditional = args and args[0].isalpha() and "c" in args[0] and not set("xt").intersection(args[0])
-            groups = (a.removeprefix("-").partition("f")[0] for i, a in enumerate(args) if i == 0 or a.startswith("-"))
-            if not traditional and "--create" not in args and not any(flags.isalpha() and "c" in flags for flags in groups):
-                continue
-        if name == "sqlite3" and not any(STATE_SQL_COPY.search(a) for a in args):
-            continue
-        if name in {"cat", "dd"}:
-            if not (_copy_output(cmd) or _copy_pipe_target(walk.cmds, index + 1) or (name == "dd" and any(a.startswith("of=") for a in args))):
-                continue
-        return Matched(STATE_COPY_REFUSED, name)
+        if _is_copy_sink(name, args, cmd) or (name in {"cat", "dd"} and _copy_pipe_target(walk.cmds, index + 1)):
+            return Matched(STATE_COPY_REFUSED, name)
     return None
 # --- state-copy: personal only (end) ---
 

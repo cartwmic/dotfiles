@@ -24,40 +24,45 @@ CHEZMOI = shutil.which("chezmoi")
 
 @unittest.skipUnless(ZSH and MISE and CHEZMOI, "needs zsh, mise and chezmoi")
 class KitPath(unittest.TestCase):
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="kp-")).resolve()
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.home = self.tmp / "home"
-        self.bin = self.home / ".local/share/agent-kit/bin"
-        self.shims = self.tmp / "data/shims"
-        (self.tmp / "chezmoi.yaml").write_text("data:\n  profile: personal\n")
-        targets = [self.home / name for name in (".zshenv", ".zprofile", ".zshrc", ".config/mise")]
+    @classmethod
+    def setUpClass(cls):
+        cls.root = Path(tempfile.mkdtemp(prefix="kp-")).resolve()
+        cls.addClassCleanup(shutil.rmtree, cls.root, True)
+        cls.home = cls.root / "home"
+        (cls.root / "chezmoi.yaml").write_text("data:\n  profile: personal\n")
+        targets = [cls.home / name for name in (".zshenv", ".zprofile", ".zshrc", ".config/mise")]
         for t in targets:
             t.parent.mkdir(parents=True, exist_ok=True)
-        self.apply(targets)
-        (self.home / ".config/agent-harness").mkdir(parents=True)
-        (self.home / ".config/agent-harness/op-service-token").write_text("scratch")
-        self.shims.mkdir(parents=True)
-        for name in ("workflows", "lean-change"):
-            (self.shims / name).write_text("#!/bin/sh\n")
-            (self.shims / name).chmod(0o755)
-        # Rebuild stale shims as mise does during installation. Never demote the shims directory.
-        self.zsh("-c", "mise reshim")
-        self.assertFalse((self.shims / "workflows").exists())
+        cls.apply(cls.home, targets)
+        (cls.home / ".config/agent-harness").mkdir(parents=True)
+        (cls.home / ".config/agent-harness/op-service-token").write_text("scratch")
 
-    def apply(self, targets):
-        done = subprocess.run([CHEZMOI, "--source", str(source_tree.source()), "--config", str(self.tmp / "chezmoi.yaml"), "--config-format", "yaml", "--destination", str(self.home),
-                               "apply", "--exclude=scripts,externals", *map(str, targets)], capture_output=True, text=True, env=source_tree.chezmoi_env(self.home), timeout=300)
-        self.assertEqual(done.returncode, 0, done.stderr)
+    def setUp(self):
+        # Keep mise data, cache and project files private even when reading the shared shell config.
+        self.tmp = Path(tempfile.mkdtemp(dir=self.root))
+        self.shims = self.tmp / "data/shims"
+        self.shims.mkdir(parents=True)
+
+    @property
+    def bin(self):
+        return self.home / ".local/share/agent-kit/bin"
+
+    @classmethod
+    def apply(cls, home, targets):
+        done = subprocess.run([CHEZMOI, "--source", str(source_tree.source()), "--config", str(cls.root / "chezmoi.yaml"), "--config-format", "yaml", "--destination", str(home),
+                               "apply", "--exclude=scripts,externals", *map(str, targets)], capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=300)
+        if done.returncode:
+            raise AssertionError(done.stderr)
 
     def install(self):
+        self.home = shutil.copytree(self.home, self.tmp / "home", symlinks=True)
         self.bin.mkdir(parents=True)
         (self.home / ".local/bin").mkdir(parents=True)
         stale = self.bin / "change"
         stale.write_text("#!/bin/sh\n")
         stale.chmod(0o755)
-        self.apply([self.bin, self.bin.parent / "libexec", self.home / ".config/workflows",
-                    self.home / ".local/bin/change", self.home / ".local/bin/workflows"])
+        self.apply(self.home, [self.bin, self.bin.parent / "libexec", self.home / ".config/workflows",
+                               self.home / ".local/bin/change", self.home / ".local/bin/workflows"])
 
     def zsh(self, flags, command):
         env = {"HOME": str(self.home), "USER": os.environ.get("USER", "u"), "TERM": "dumb", "MISE_OFFLINE": "1",
@@ -75,6 +80,13 @@ class KitPath(unittest.TestCase):
 
     def test_the_wrappers_resolve_first_in_every_shell_agents_use(self):
         self.install()
+        # Script 64 retires only lean-change. A stale workflows shim wins in a shims-first
+        # shell until mise reshim drops it. No configured tool provides workflows.
+        for name in ("workflows", "lean-change"):
+            (self.shims / name).symlink_to(MISE)
+        self.assertEqual(self.zsh("-lic", "command -v workflows"), [str(self.shims / "workflows")])
+        self.zsh("-c", "mise reshim")
+        self.assertFalse((self.shims / "workflows").exists())
         provider = self.bin / "change"
         self.assertTrue(os.access(provider, os.X_OK))
         self.assertTrue((self.home / ".local/bin/workflows").samefile(self.bin / "workflows"))

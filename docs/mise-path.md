@@ -15,6 +15,8 @@ Full activation also put every tool's real folder ahead of `~/.zshenv`'s `op` sh
 
 On personal desktops, zsh excludes only the shared `~/.config/mise/config.toml` from mise discovery. Mise loads `~/.config/mise/conf.d/00-personal.toml` first, then the other files in that directory, including the op guard and tool exclusions. Chezmoi generates both from the same pins and tasks. The personal render omits the kit PATH entry, as does the pod's lean configuration. The work profile still gets the original configuration. Zsh leaves the kit directory after `~/.local/bin` without moving shims or changing PATH on each prompt. Bare `change` runs the intent CLI, which passes Loop Engine commands and no-argument protocol requests to the kit's `bin/change`. Saved runs still call that path directly. The `~/.local/bin/workflows` link points to the kit's `workflows` wrapper.
 
+No configured mise tool supplies `workflows`. If `command -v workflows` finds a stale mise shim ahead of the link, run `mise reshim` to rebuild the shims and check again. The retirement script removes only `lean-change`.
+
 ## What it costs and what it changes
 
 - A call through a shim starts `mise` first. Measured on the agent host over several runs of 30 calls each, the same version run both ways: `bookends-check --version` took 2 to 7 ms from its install folder and 40 to 70 ms through its shim; `node -e 0` took 65 to 80 ms and 95 to 145 ms. A shim adds roughly 30 to 70 ms a call, and the figures move with the load on the host, so a single run will not repeat these numbers exactly.
