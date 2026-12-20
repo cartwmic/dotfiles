@@ -61,6 +61,25 @@ class Rulebook(unittest.TestCase):
 
 
 class Command(unittest.TestCase):
+    def test_missing_proof_module_logs_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "scripts").mkdir()
+            for name in ("rules.py", "render-bar-table.py"):
+                shutil.copy(ROOT / "scripts" / name, repo / "scripts")
+            (repo / "dot_local").symlink_to(ROOT / "dot_local")
+            # The rulebook renders normally, but this checkout lacks tests/profiles.
+            run = subprocess.run([sys.executable, "-I", "scripts/rules.py", "check"], cwd=repo, text=True,
+                                 capture_output=True, env=dict(os.environ, XDG_STATE_HOME=tmp), timeout=30)
+            self.assertEqual(run.returncode, 1)
+            self.assertIn("test_gate_coverage", run.stderr)
+            log = repo / "agent-harness/rules.jsonl"
+            self.assertTrue(log.is_file(), run.stderr)
+            row = json.loads(log.read_text())
+            self.assertEqual((row["action"], row["outcome"]), ("check", "error"))
+            self.assertIn("ModuleNotFoundError", row["result"])
+            self.assertEqual(row["result"], run.stderr.strip())
+
     def test_check_refuses_seeded_faults_and_logs_one_result_per_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)

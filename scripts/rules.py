@@ -210,15 +210,17 @@ def main(args):
     row = {"ts": datetime.now(timezone.utc).isoformat(), "id": str(uuid.uuid4()), "action": " ".join(args)}
     try:
         output = run(args)
-        code = 0
+        outcome, code = "passed", 0
     except (ValueError, KeyError, OSError, subprocess.SubprocessError, SystemExit) as error:
-        output, code = str(error), 1
-    print(output, file=sys.stderr if code else sys.stdout)
-    row.update(outcome="failed" if code else "passed", result=output, duration_ms=round((time.monotonic() - start) * 1000))
+        output, outcome, code = str(error), "failed", 1
+    except Exception as error:
+        output, outcome, code = f"{type(error).__name__}: {error}", "error", 1
+    row.update(outcome=outcome, result=output, duration_ms=round((time.monotonic() - start) * 1000))
     log = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-harness/rules.jsonl"
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("a") as stream:
         print(json.dumps(row), file=stream)
+    print(output, file=sys.stderr if code else sys.stdout)
     return code
 
 
