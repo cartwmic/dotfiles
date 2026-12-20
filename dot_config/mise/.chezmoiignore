@@ -1,0 +1,3 @@
+{{ if or (ne .profile "personal") (dig "container" "enabled" false .) -}}
+personal.toml
+{{ end -}}

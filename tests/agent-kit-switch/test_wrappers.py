@@ -6,6 +6,7 @@ standard input to a file, so nothing here needs the kit. Testing the intent CLI 
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -51,7 +52,8 @@ class Rig:
         (local / "change").chmod(0o755)
         log = self.home / ".local/share/agent-harness/change/actionlog.ts"
         log.parent.mkdir(parents=True)
-        shutil.copy(REPO / "dot_local/share/agent-harness/change/actionlog.ts", log)
+        for module in ("actionlog.ts", "route.ts"):
+            shutil.copy(REPO / "dot_local/share/agent-harness/change" / module, log.parent)
         return {"XDG_STATE_HOME": str(self.root / "state"), "HOME": str(self.home), "AGENT_KIT_NODE": str(self.node), "FAKE_NODE_LOG": str(self.log),
                 "PATH": os.pathsep.join([str(local), str(self.base / "bin"), os.environ["PATH"]])}
 
@@ -97,16 +99,39 @@ class Wrappers(unittest.TestCase):
         self.assertEqual(lines, [FLAG, str(rig.dist / "change/main.js"), "verify", "--runner", "kgate", "stdin: {}"])
 
     @unittest.skipUnless(shutil.which("node"), "the intent CLI requires Node")
-    def test_bare_change_and_saved_provider_pass_through_the_protocol_and_kit_commands(self):
+    def test_command_routes_in_one_node_process(self):
+        module = REPO / "dot_local/share/agent-harness/change/route.ts"
+        subprocess.run(["node", "-e", """
+const assert = require("node:assert/strict");
+const { providerCommand } = require(process.argv[1]);
+assert.equal(providerCommand(), "protocol");
+for (const command of ["setup", "verify", "intent-packet", "review-packet", "review-check", "outcome-map"])
+  assert.equal(providerCommand(command), command);
+for (const command of ["intent", "brief", "verify-intent", "replay", "land", "protocol", "", "unknown"])
+  assert.equal(providerCommand(command), undefined);
+""", str(module)], check=True, timeout=60)
+
+    @unittest.skipUnless(shutil.which("node"), "the intent CLI requires Node")
+    def test_forward_distinguishes_launch_failure_signal_and_exit_one(self):
         rig = Rig(self)
         env = rig.intent_env()
-        for command in ("change", str(rig.base / "bin/change")):
-            for args in ([], ["setup"], ["verify"], ["intent-packet"], ["review-packet"], ["review-check", "--kind", "X"], ["outcome-map"]):
-                with self.subTest(command=command, args=args):
-                    rig.log.unlink(missing_ok=True)
-                    done = subprocess.run([command, *args], input="{}", capture_output=True, text=True, env=env, timeout=60)
-                    self.assertEqual(done.returncode, 0, done.stderr)
-                    self.assertEqual(rig.log.read_text().splitlines(), [FLAG, str(rig.dist / "change/main.js"), *args, "stdin: {}"])
+        log = rig.root / "state/coordinator/actions.jsonl"
+        for script, status, reason in (("exit 1", 1, {}), ("kill -TERM $$", -signal.SIGTERM, {"signal": "SIGTERM"}),
+                                       (None, 1, {"error_code": "ENOENT"})):
+            with self.subTest(reason=reason):
+                if script is None:
+                    (rig.base / "bin/change").unlink()
+                else:
+                    rig.node.write_text(FAKE_NODE + script + "\n")
+                done = subprocess.run(["change", "verify", "private-arg"], input="private-input", capture_output=True,
+                                      text=True, env=env, timeout=60)
+                self.assertEqual(done.returncode, status, done.stderr)
+                line = log.read_text().splitlines()[-1]
+                self.assertNotIn("private-", line)
+                row = json.loads(line)
+                self.assertEqual((row["action"], row["outcome"], row["exit"]), ("forward", "error", 1))
+                self.assertEqual({k: row[k] for k in ("signal", "error_code") if k in row}, reason)
+        self.assertEqual(len(log.read_text().splitlines()), 3)
 
     @unittest.skipUnless(shutil.which("node"), "the intent CLI requires Node")
     def test_forward_logs_one_result_per_request_without_arguments_or_stdin(self):
@@ -119,6 +144,7 @@ class Wrappers(unittest.TestCase):
             rig.node.write_text(FAKE_NODE + f"exit {status}\n")
             done = subprocess.run(["change", *args], input="private-input", capture_output=True, text=True, env=env, timeout=60)
             self.assertEqual(done.returncode, status, done.stderr)
+            self.assertEqual(rig.log.read_text().splitlines(), [FLAG, str(rig.dist / "change/main.js"), *args, "stdin: private-input"])
             rows = log.read_text().splitlines()
             self.assertEqual(len(rows), index)
             self.assertNotIn("private-", rows[-1])

@@ -133,7 +133,8 @@ action and outcome for usage, excluding intermediate steps.
 
 When `change` forwards to the kit, it records one `forward` result with
 `command` (the subcommand or `protocol`), `exit` and outcome `ok` or `error`.
-Arguments and protocol input stay out of the log.
+A signal adds `signal`, and a failed launch adds `error_code`. Both use
+`exit` 1 when no exit status exists. Arguments and protocol input stay out of the log.
 
 `validateAction` / `validate_action` throw on invalid input.
 `formatAction` / `format_action` return the validated line including LF.

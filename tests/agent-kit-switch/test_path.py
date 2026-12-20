@@ -2,13 +2,14 @@
 (the shape of the agent harness's own PATH). On the personal profile nothing on PATH is named `lean-change`: the Rust program is not installed there.
 
 Fresh zsh processes (empty environment) in a throwaway HOME: the source's own dot_zshenv, dot_zprofile, mise config and the personal-only agent-kit.toml rendered by
-the real chezmoi, the full mise activation block of the zshrc template and the real mise. Skipped where zsh, mise or chezmoi is missing.
+the real chezmoi, the complete zshrc and the real mise. Skipped where zsh, mise or chezmoi is missing.
 """
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -16,7 +17,6 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
 import source_tree  # noqa: E402
 
-ACTIVATE = 'eval "$(mise activate zsh)"'
 MISE = shutil.which("mise")
 ZSH = shutil.which("zsh")
 CHEZMOI = shutil.which("chezmoi")
@@ -30,23 +30,23 @@ class KitPath(unittest.TestCase):
         self.home = self.tmp / "home"
         self.bin = self.home / ".local/share/agent-kit/bin"
         self.shims = self.tmp / "data/shims"
-        self.assertIn(ACTIVATE, (ROOT / "private_dot_zshrc.tmpl").read_text())     # the line this test stands in for
         (self.tmp / "chezmoi.yaml").write_text("data:\n  profile: personal\n")
-        targets = [self.home / name for name in (".zshenv", ".zprofile", ".zshrc", ".config/mise/config.toml",
+        targets = [self.home / name for name in (".zshenv", ".zprofile", ".zshrc", ".config/mise/config.toml", ".config/mise/personal.toml",
                                                 ".config/mise/conf.d/op-shim.toml", ".config/mise/conf.d/agent-kit.toml")]
         if sys.platform == "linux":   # the Linux file sets its own disable_tools, and the later file's list replaces the earlier one's
             targets.append(self.home / ".config/mise/conf.d/linux.toml")
         for t in targets:
             t.parent.mkdir(parents=True, exist_ok=True)
         self.apply(targets)
-        zshrc = self.home / ".zshrc"
-        rendered = zshrc.read_text()
-        start = rendered.index(ACTIVATE)
-        zshrc.write_text(rendered[start:rendered.index("\n  fi\nfi", start)] + "\n")
+        (self.home / ".config/agent-harness").mkdir(parents=True)
+        (self.home / ".config/agent-harness/op-service-token").write_text("scratch")
         self.shims.mkdir(parents=True)
-        for name in ("workflows", "lean-change"):   # what a shim of that name would be: it must never win over the kit's wrapper
+        for name in ("workflows", "lean-change"):
             (self.shims / name).write_text("#!/bin/sh\n")
             (self.shims / name).chmod(0o755)
+        # Rebuild stale shims as mise does during installation. Never demote the shims directory.
+        self.zsh("-c", "mise reshim")
+        self.assertFalse((self.shims / "workflows").exists())
 
     def apply(self, targets):
         done = subprocess.run([CHEZMOI, "--source", str(source_tree.source()), "--config", str(self.tmp / "chezmoi.yaml"), "--config-format", "yaml", "--destination", str(self.home),
@@ -63,16 +63,18 @@ class KitPath(unittest.TestCase):
                     self.home / ".local/bin/change", self.home / ".local/bin/workflows"])
 
     def zsh(self, flags, command):
-        env = {"HOME": str(self.home), "USER": os.environ.get("USER", "u"), "TERM": "xterm",
+        env = {"HOME": str(self.home), "USER": os.environ.get("USER", "u"), "TERM": "dumb", "MISE_OFFLINE": "1",
                "PATH": "%s:%s:/usr/bin:/bin:/usr/sbin:/sbin" % (self.shims, Path(MISE).parent),   # shims FIRST
                "MISE_DATA_DIR": str(self.tmp / "data"), "MISE_TRUSTED_CONFIG_PATHS": str(self.tmp),
                "MISE_STATE_DIR": str(self.tmp / "state"), "MISE_CACHE_DIR": str(self.tmp / "cache")}
-        done = subprocess.run([ZSH, flags, command], capture_output=True, text=True, env=env, timeout=60, cwd=str(self.tmp))
+        args = [ZSH, flags, command] if flags.endswith("c") else [ZSH, flags]
+        done = subprocess.run(args, input=None if flags.endswith("c") else command + "\nexit\n",
+                              capture_output=True, text=True, env=env, timeout=60, cwd=str(self.tmp))
+        self.assertIn(done.returncode, (0, 1), done.stderr)
         return done.stdout.strip().splitlines() if done.stdout.strip() else []
 
-    # Run the complete prompt hook chain in registration order, as interactive zsh does.
-    REFRESH = 'eval "$(mise hook-env -s zsh)"; for hook in $precmd_functions; do "$hook"; done; '
-    SHELLS = (("-c", ""), ("-lc", ""), ("-ic", ""), ("-lic", ""), ("-ic", REFRESH), ("-lic", REFRESH))
+    REFRESH = 'eval "$(mise hook-env -s zsh)"; '
+    SHELLS = (("-c", ""), ("-lc", ""), ("-ic", ""), ("-lic", ""), ("-ic", REFRESH), ("-lic", REFRESH), ("-i", REFRESH), ("-il", REFRESH))
 
     def test_the_wrappers_resolve_first_in_every_shell_agents_use(self):
         self.install()
@@ -91,8 +93,12 @@ class KitPath(unittest.TestCase):
         self.install()
         local = self.home / ".local/bin"
         guard = self.home / ".local/share/op-shim/op"
-        pin = next(line.split('"')[1] for line in (self.home / ".config/mise/config.toml").read_text().splitlines()
-                   if line.startswith("chezmoi = "))
+        config = self.home / ".config/mise"
+        shared = tomllib.loads((config / "config.toml").read_text())
+        personal = tomllib.loads((config / "personal.toml").read_text())
+        self.assertEqual(shared["env"].pop("_"), {"path": ["{{ env.HOME }}/.local/share/agent-kit/bin"]})
+        self.assertEqual(personal, shared)
+        pin = personal["tools"]["chezmoi"]
         pinned = self.tmp / "data/installs/chezmoi" / pin / "chezmoi"
         for exe in (guard, pinned, local / "op", local / "chezmoi"):
             exe.parent.mkdir(parents=True, exist_ok=True)
@@ -103,8 +109,10 @@ class KitPath(unittest.TestCase):
         (project / "mise.toml").write_text('[env]\n_.path = ["./bin"]\n')
         expected = list(map(str, (guard, pinned, local / "change", local / "workflows")))
         lookup = "which op chezmoi change workflows; "
-        found = self.zsh("-lic", lookup + self.REFRESH + lookup + "cd project; " + lookup)
+        found = self.zsh("-il", lookup + self.REFRESH + lookup + "cd project; " + lookup)
         self.assertEqual(found, expected * 3)
+        paths = self.zsh("-il", self.REFRESH + "print -r -- $PATH")[-1].split(":")
+        self.assertLess(paths.index(str(self.shims)), paths.index(str(local)))
 
     def test_where_the_wrapper_folder_is_absent_change_is_not_found_and_workflows_is_not_the_kits(self):
         for flags, prefix in self.SHELLS:

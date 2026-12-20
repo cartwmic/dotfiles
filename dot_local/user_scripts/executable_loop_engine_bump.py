@@ -454,7 +454,7 @@ def mise_destination(wt, config_dest):
 
 
 def rendered_mise(wt, sha, mise_dest):
-    """(bytes before the PR, bytes after) of the container mise file, as chezmoi renders it from the source at sha^ and at sha. It is a template of
+    """(bytes before the PR, bytes after) of a generated mise file, as chezmoi renders it from the source at sha^ and at sha. It is a template of
     config.toml, so the PR's change to the pins reaches it only through the render."""
     def cat(tree):
         return chezmoi(tree, "cat", mise_dest, step="drift").stdout.encode("utf-8")
@@ -487,6 +487,10 @@ def pr_targets(wt, sha):
             if mise_dest != config_dest:
                 del targets[config_dest]
                 targets[mise_dest] = (name, *rendered_mise(wt, sha, mise_dest))
+            elif (wt / "dot_config/mise/personal.toml.tmpl").is_file():
+                # Personal zsh reads the same pins without the shared config's provider PATH.
+                personal = config_dest.with_name("personal.toml")
+                targets[personal] = (name, *rendered_mise(wt, sha, personal))
     return targets
 
 
@@ -595,11 +599,11 @@ def apply(source, dest, sha, pr, version, log):
         raise Stop("drift", "merge commit %s is not on origin/main" % sha)
     with Worktree(source, sha, "drift") as wt:
         targets = pr_targets(wt.path, sha)
-        mise_dest = check_drift(wt.path, dest, targets, log)
+        check_drift(wt.path, dest, targets, log)
         # The scripts the PR leaves pending stay so: the container script runs last, below, once mise has installed the tools; the others wait for a later
         # full apply. A new bundle's directories go first, inside the command, so nothing outside the PR is applied.
         deploy(sha, targets, "apply", leave=other_scripts(wt.path, dest, "apply"))
-        bundles = sorted({targets[t][0][len(SKILLS) + 1:].split("/")[0] for t in targets if t != mise_dest})
+        bundles = sorted({name[len(SKILLS) + 1:].split("/")[0] for name, _, _ in targets.values() if name.startswith(SKILLS + "/")})
         if bundles:  # links every run, so a rerun repairs links a failed run left behind
             print(run(["sh", wt.path / HARNESS_TOOL, "skills"], "apply").stdout, end="", flush=True)
         log.record("apply", "ok", "%d target(s): %s" % (len(targets), ", ".join(str(t) for t in sorted(targets))))

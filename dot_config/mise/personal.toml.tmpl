@@ -1,0 +1,3 @@
+{{- /* Work deploys config.toml verbatim. Omit just the provider PATH entry and its comment for personal zsh. */ -}}
+{{- $config := include "dot_config/mise/config.toml" -}}
+{{- regexReplaceAll `(?m)^(#[^\n]*\n)*_\.path = \["[^"]*/\.local/share/agent-kit/bin"\]\n` $config "" -}}

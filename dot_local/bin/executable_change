@@ -6,17 +6,20 @@ const { execFileSync, spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const root = path.resolve(__dirname, "../share/agent-harness");
 const { appendAction, validateAction } = require(root + "/change/actionlog.ts");
+const { providerCommand } = require(root + "/change/route.ts");
 const started = Date.now();
 const change_id = randomUUID();
 // Loop Engine also uses this command for its stdin protocol and the steps printed by the provider.
 const [command, arg, ...rest] = process.argv.slice(2);
-if (command === undefined || ["setup", "verify", "intent-packet", "review-packet", "review-check", "outcome-map"].includes(command)) {
+const forward = providerCommand(command);
+if (forward) {
   const provider = path.resolve(__dirname, "../share/agent-kit/bin/change");
   const child = spawnSync(provider, process.argv.slice(2), { stdio: "inherit" });
   if (child.error) console.error("Cannot start the Loop Engine provider at " + provider + ". Apply the agent kit.");
   const exit = child.status ?? 1;
   appendAction({ ts: new Date().toISOString(), duration_ms: Date.now() - started, change_id,
-    action: "forward", command: command ?? "protocol", outcome: exit === 0 ? "ok" : "error", exit });
+    action: "forward", command: forward, outcome: exit === 0 ? "ok" : "error", exit,
+    ...(child.signal && { signal: child.signal }), ...(child.error?.code && { error_code: child.error.code }) });
   if (child.signal) process.kill(process.pid, child.signal);
   process.exit(exit);
 }

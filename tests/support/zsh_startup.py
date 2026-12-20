@@ -9,8 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 @functools.cache
 def render(name, profile="personal"):
-    source = "private_dot_zshrc.tmpl" if name == "zshrc" else f"dot_{name}.tmpl"
-    template = (ROOT / source).read_text()
+    template = (ROOT / f"dot_{name}.tmpl").read_text()
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text(f"data:\n  profile: {profile}\n")
