@@ -312,6 +312,7 @@ bin/herdr-jump
 # Prune once every personal machine has applied.
 {{ if eq .profile "personal" -}}
 .local/share/agent-harness/seats/models.json
+.local/share/agent-harness/seats/rule-tiers.json
 {{ end -}}
 
 # Personal hook migration. Keep the standalone reader and its acknowledgment state.

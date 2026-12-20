@@ -98,6 +98,5 @@
 3 tests/terminal-review-recording/action-overlays.py
 2 tests/terminal-review-recording/proof.py
 1 tests/video-rename/test_video_rename.py
-1 tests/vouch/test_seat_rules.py
 1 tests/workstream-rank/mutate.py
 2 tests/workstream-rank/test_mutate.py

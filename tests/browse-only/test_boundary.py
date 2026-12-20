@@ -1,13 +1,12 @@
 """c11 (core half): the guard core does no input or output and imports no adapter. Parsed with
 ast: only re is imported; no open/print/input call, no os/sys/subprocess/time/datetime, no
 adapter import, no log path in the core - the hook is the only file that touches the log, and
-it uses the shared core. Also asserts the docs/gate-coverage.md row for the guard (written by
-the wire-up step; this assertion fails until that lands)."""
+it uses the shared core."""
 import ast
 import unittest
 from pathlib import Path
 
-from _runner import CORE, HOOK, ROOT
+from _runner import CORE, HOOK
 
 
 ALLOWED_IMPORTS = {"re"}
@@ -74,22 +73,6 @@ class ScriptNames(unittest.TestCase):
         self.assertEqual(CORE.name, "browse_only.py")
         self.assertEqual(HOOK.name, "browse_only_hook.py")
         self.assertTrue(CORE.is_file() and HOOK.is_file())
-
-
-class GateCoverageRow(unittest.TestCase):
-
-    def test_gate_coverage_has_a_browse_only_row_for_both_profiles(self):
-        # The wire-up step writes this row; until it lands this test fails, on purpose.
-        doc = (ROOT / "docs/gate-coverage.md").read_text()
-        rows = [line for line in doc.splitlines()
-                if line.startswith("|") and "browse-only" in line.lower()]
-        self.assertTrue(rows, "docs/gate-coverage.md has no browse-only row yet (wire-up step)")
-        ok = [r for r in rows
-              if len(r.strip().strip("|").split("|")) >= 4
-              and r.strip().strip("|").split("|")[1].strip().startswith("yes")
-              and r.strip().strip("|").split("|")[2].strip().startswith("yes")
-              and "tests/browse-only" in r]
-        self.assertTrue(ok, "the browse-only row lacks a yes on both profiles or its tests: %r" % rows)
 
 
 if __name__ == "__main__":

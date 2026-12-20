@@ -95,6 +95,9 @@ def configured_checks(base):
         if not isinstance(original, dict):
             raise ValueError(f"invalid base rules in {CONFIG}")
         for name, args in original.items():
+            # The old checker has been retired. Only its exact successor is equivalent.
+            if name == "seat-rules" and args == ["tests/vouch/rule_tiers.py", "check"]:
+                args = ["scripts/rules.py", "check"]
             if declarations.get(name) != args:
                 raise ValueError(f"restore the base rule {name} in {CONFIG}")
     for name, args in declarations.items():

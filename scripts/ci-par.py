@@ -310,7 +310,7 @@ DEDICATED = {
     3: ("tests/shx",),
     4: ("tests/release-skills",),
     5: ("tests/run-and-wake",),
-    6: ("tests/seat-models", "tests/ci-par"),
+    6: ("tests/seat-models", "tests/ci-par", "tests/rules"),
     7: ("tests/agent-desktop", "tests/agent-kill-guard"),
     8: ("tests/running-a-design-trial", "tests/fleet-view"),
 }

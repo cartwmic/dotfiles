@@ -543,6 +543,7 @@ python3 scripts/ci-par.py \
   tests/disposition-check \
   tests/lead-turn-end \
   termux/tests \
+  tests/rules \
   tests/profiles \
   tests/known-limits-check \
   tests/plane-page \

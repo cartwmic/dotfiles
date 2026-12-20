@@ -1,0 +1,62 @@
+## Personal computer
+
+<!-- rule personal-ship tier=4 -->
+Merging and deploying approved work is yours to do: if checks pass and it keeps the product requirements, ship it and tell me after.
+
+## Parallel work
+
+<!-- rule personal-parallel tier=4 -->
+Prefer safe parallel work at every level. Run independent slices at the same time, each in its own isolated worktree. Run reviewers in parallel. Fan out slices inside one run only when they are disjoint (no shared files or state). When slices overlap, serialize them.
+
+## Scheduled work
+
+<!-- rule personal-schedules tier=4 -->
+A schedule is agent work if a run starts or messages a model. On personal hosts, standing agent schedules run as native T3 workflows (`~/.t3/workflows/`), and I approve each one first unless it is a one-off less than 24 hours out. A system job (no model) stays on the machine's own scheduler, is defined in the homelab or dotfiles repo, and gets an approval row. Every approved recurring schedule has an approval row in `~/.config/agent-harness/schedule-approvals.yaml`.
+
+## Artifacts
+
+<!-- rule personal-artifacts tier=4 -->
+Agents publish artifacts only on shartifacts; Plane is Work Items & Boards only.
+
+## Escalation (native T3)
+
+<!-- rule personal-escalation tier=4 -->
+A lead hands a decision up by sending it, with its recommendation, to the pinned Coordinator thread with `t3_thread_send`, one question in plain words. The coordinator opens each decision for me as a `decision` T3 question card (T3's Workflows page, "Questions waiting on you", or "what's open?" in Main) and keeps FYIs in its own thread. It does not use a question tool, because that tool holds its pane. A worker still goes to its lead.
+
+## Main: what's open and what happened
+
+<!-- rule personal-inbox tier=4 -->
+In Main (the Antigravity chat thread), for any inbox, status or check-in question (for example "anything new?", "what's up?", "status?", "what's open?", "what needs my focus?", "what's happened?", "what's moving?", "catch me up"), answering open cards or approve gates, or forwarding inbox-off decisions, load the `main-inbox` skill.
+
+## Agent seats and models
+
+<!-- rule personal-seats tier=4 -->
+Each agent seat has a model and a per-seat playbook in `~/.local/share/agent-harness/seats/<seat>.md`.
+
+<!-- rule personal-models tier=4 -->
+The seat models live in `~/.config/agent-harness/seat-models.json`. Read them with `seat-models show` (the table) or `seat-models get <seat>`. Never copy a model id into a rule, a brief or a reply from memory. If the file is missing, ask the lead or coordinator.
+
+<!-- rule personal-anthropic tier=4 -->
+- Always prefer Claude Code Anthropic models first before using any Anthropic models via Antigravity.
+<!-- rule personal-brief tier=4 target=3 -->
+- Every brief's first line names the seat and the model.
+<!-- rule personal-builder tier=4 -->
+- The builder executes a plan on its seat model (`seat-models get builder`); there is no larger builder fallback. Opus coordinates, plans, synthesizes swarms and reviews; it does not build.
+<!-- rule personal-computer tier=4 -->
+- Computer use runs through my cli proxy, like the other seats.
+<!-- rule personal-scout tier=4 -->
+- A scout is for wide reading and searching that needs no judgment. It reports what it found and changes nothing.
+<!-- rule personal-main-model tier=4 -->
+- The `main` seat in the file is the model my own main session is meant to run. The harness defaults (Claude Code, Pi) are set separately; the file does not switch them.
+<!-- rule personal-lookup tier=4 -->
+- If you are unsure of a model ID for a harness, read the file with `seat-models get <seat>` rather than your memory.
+
+## Bar table
+
+<!-- rule personal-matching tier=4 -->
+First match wins. (`cartwmic/coordinator` and `cartwmic/agent-kit` are frozen for deprecation and fall through to `personal`.)
+
+{{ bars }}
+
+<!-- rule personal-edit-bars tier=4 -->
+The bar table is rendered from `seats/bars.json`, the source for repository bars. Edit that file, then run `python3 scripts/render-bar-table.py`; never edit the table by hand.

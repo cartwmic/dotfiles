@@ -106,7 +106,7 @@ class Preflight(unittest.TestCase):
         self.assertEqual(self.git("status", "--porcelain"), "MM README")
 
     def test_real_selected_suite_stops_on_all_three_rules(self):
-        # Copy tracked files, including each enforcer path checked by rule_tiers.
+        # Copy tracked files, including the rulebook and its executable proofs.
         names = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT, text=True)
         for name in names.split("\0")[:-1]:
             dest = self.repo / name
@@ -166,6 +166,18 @@ class Preflight(unittest.TestCase):
         self.check("--base", base, caught=["config"])
         (self.repo / "outside").symlink_to(ROOT / "scripts/lint-timing-waits")
         (self.repo / CONFIG).write_text(json.dumps({"timing": ["scripts/lint-timing-waits"], "extra": ["outside"]}))
+        self.check("--base", base, caught=["config"])
+
+    def test_only_the_rulebook_check_can_replace_the_retired_command(self):
+        (self.repo / CONFIG.parent).mkdir()
+        config = self.repo / CONFIG
+        config.write_text(json.dumps({"seat-rules": ["tests/vouch/rule_tiers.py", "check"]}))
+        self.commit()
+        base = self.git("rev-parse", "HEAD")
+        (self.repo / "scripts/rules.py").write_text("raise SystemExit(0)\n")
+        config.write_text(json.dumps({"seat-rules": ["scripts/rules.py", "check"]}))
+        self.check("--base", base)
+        config.write_text(json.dumps({"seat-rules": ["scripts/rules.py", "report"]}))
         self.check("--base", base, caught=["config"])
 
     def test_change_core_only_imports_inward(self):

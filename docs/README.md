@@ -13,7 +13,7 @@ Status: `current` means a tracked file outside `docs/` refers to the doc by name
 | [container-mode.md](./container-mode.md) | The setting that makes a personal Linux home fit the agent host pod: no desktop, no systemd, no launchd | current |
 | [cursor-builder-brief.md](./cursor-builder-brief.md) | Select the ordinary Cursor provider on a disposable builder table and restore it | orphan |
 | [cursor-seat-live-proof.sh](./cursor-seat-live-proof.sh) | Hand-run live proof of Cursor's MCP servers and Shell guard on the work Mac | script |
-| [gate-coverage.md](./gate-coverage.md) | Agent guard rails: which profile gets each one | current |
+| [Rulebook](../dot_local/share/agent-harness/rules/) | Standing instructions and executable proofs by profile | current |
 | [gh-wrapper.md](./gh-wrapper.md) | The one `gh` wrapper, first on PATH, and the seam where layers that save GitHub API calls plug in | current |
 | [kgate-docker-live-proof.sh](./kgate-docker-live-proof.sh) | Hand-run live proof of kgate Docker jobs against the real cluster | script |
 | [kgate-lean-git-live-proof.sh](./kgate-lean-git-live-proof.sh) | Hand-run live proof of the lean shared git folder kgate ships | script |

@@ -1,6 +1,9 @@
 """Eighteen refusals for an agent's shell command, run by refuse_pattern_kill.py after its pkill check, and the door rule that tells a playbook rule. Each names the fix.
 
-  sleep-poll  (both profiles)  a `while` or `until` loop whose body runs `sleep`: use `run-and-wake -- <cmd>`. Not refused: anything under
+{{/* Profile scope: work keeps its own merge checks and has no personal homelab grant, agent-host volume,
+  Linux cluster runner or publication switch. The personal desktop has no coordinator checkout for issue or
+  live-git checks, permits links to the owner's own network and omits the retired Loop Engine workflow.
+  The agent host pod still uses the coordinator checkout. */}}  sleep-poll  (both profiles)  a `while` or `until` loop whose body runs `sleep`: use `run-and-wake -- <cmd>`. Not refused: anything under
               `run-and-wake`, `for` loops, `while read` loops (they walk items), a lone sleep. Skipped for Claude's Monitor tool.
   heredoc     (both profiles)  an unquoted heredoc delimiter with an unescaped backtick in the body: quote it (`<<'EOF'`). Any command,
               also inside `$( )`.

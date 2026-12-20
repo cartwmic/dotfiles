@@ -1,0 +1,3 @@
+# Only the generated instructions are installed.
+rules
+rules/**
