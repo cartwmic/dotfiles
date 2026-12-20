@@ -41,17 +41,21 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          fetch-depth: 0 # the two commit-walk steps and the proof-shape merge base below need every commit of the PR
+          fetch-depth: 0 # the test-edit check and the proof-shape merge base below need every commit of the PR
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
+      - name: Install chezmoi for the rulebook proofs
+        run: |
+          scripts/ci-install-tool.sh chezmoi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Tier 0 preflight
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           checker=dot_local/share/agent-harness/workflow_clients/tier0-preflight.py
-          # Use the target branch's checker once it exists there. The first release bootstraps from this checkout.
-          if git rev-parse --quiet --verify "$BASE_SHA:$checker" >/dev/null; then
+          # Use the target branch's checker once it exists there. The rulebook migration needs the checker that recognizes the renamed command.
+          if git rev-parse --quiet --verify "$BASE_SHA:scripts/rules.py" >/dev/null; then
             git show "$BASE_SHA:$checker" > "$RUNNER_TEMP/tier0-preflight.py"
             checker="$RUNNER_TEMP/tier0-preflight.py"
           fi
@@ -61,23 +65,8 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 scripts/check-test-edits.py "$BASE_SHA" "$HEAD_SHA"
-      # A commit that re-keys a rule's label (changes the text_sha256 of an existing id in seats/rule-tiers.json) says why: a `Rekey: auto|manual` line. The
-      # run also prints the count of such commits on main since the labels moved into git (advisory). PRs only: it needs the PR's base; the log is an artifact.
-      - name: "Rekey trailers: fail when a commit re-keys a rule label with no Rekey: line (tests/vouch/rule_tiers.py check-trailer)"
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          XDG_STATE_HOME: ${{ runner.temp }}/state
-        run: python3 tests/vouch/rule_tiers.py check-trailer "$BASE_SHA" "$HEAD_SHA"
-      - name: "Rekey trailers: keep the check's record (rule-tiers.jsonl) as a workflow artifact"
-        if: ${{ always() && github.event_name == 'pull_request' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: rule-tiers-check-trailer-log
-          path: ${{ runner.temp }}/state/agent-harness/rule-tiers.jsonl
-          overwrite: true
-          if-no-files-found: warn
+      - name: Check the rulebook and run its breach proofs
+        run: python3 scripts/rules.py check
       # Two-Lane proof shape (design-principles.md §12): refuse lines a PR adds that import a mock library, hand-write a stand-in for an I/O port, write
       # another component's private store, or build with curl or gcc under tests/. PRs only; push to main is not judged. It diffs from the merge base, not
       # base.sha, so mock lines main removed after the branch point are not read as added. A PR that edits the check itself is judged by main's copy of it (scripts/ci-proof-shape.sh), so it cannot loosen the check and pass itself. Way back: delete this step.

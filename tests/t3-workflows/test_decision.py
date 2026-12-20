@@ -22,16 +22,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ask_ban  # noqa: E402
 from harness_lib import REPO, run_harness, workflow_source  # noqa: E402
 
-sys.path.insert(0, str(REPO / "tests/vouch"))
-import rule_tiers  # noqa: E402
-
-
-def rule_spans(rule_id):
-    """The inline code spans of one rule (its commands are `spans`), found by its id in seats/rule-tiers.json."""
-    rows, _, _ = rule_tiers.records(REPO)
-    found = [r for r in rows if r["id"] == rule_id]
-    assert len(found) == 1, f"{rule_id}: expected one rule, got {len(found)}"
-    return re.findall(r"`([^`]+)`", found[0]["text"])
+def rule_spans(source, marker):
+    """Read the commands the agent actually receives, including the here-document terminators."""
+    text = (REPO / "dot_local/share/agent-harness" / source).read_text()
+    paragraph, = (p for p in text.split("\n\n") if marker in p)
+    return re.findall(r"`([^`]+)`", paragraph)
 
 
 def one_span(spans, start, exact=False):
@@ -42,8 +37,8 @@ def one_span(spans, start, exact=False):
 
 def rule_commands():
     """The answer and start commands as the rules write them: P-26's send (its note on stdin) and S-COORDINATOR-16's open (decision-open), gate (decision-answer send) and closing markers."""
-    p26 = rule_spans("P-26")
-    c16 = rule_spans("S-COORDINATOR-16")
+    p26 = rule_spans("canonical/skills/main-inbox/SKILL.md", "decision-answer send --run <runId>")
+    c16 = rule_spans("seats/coordinator.md", "Always start `decision`")
     return {
         "p26": {"send": one_span(p26, "decision-answer send --run <runId>"), "close": one_span(p26, "DECISION_NOTE_END", True)},
         "c16": {

@@ -208,6 +208,36 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         p = self.root / "state/guard.jsonl"
         return [json.loads(line) for line in p.read_text().splitlines() if line.strip()]
 
+    def test_rulebook_decisions(self):
+        """Exercise each registered CLI route against the scripted decision service."""
+        sys.path.insert(0, str(PKG.parent))
+        try:
+            from agent_check.domain.models import ALL_RULES, STOP_RULES
+        finally:
+            sys.path.pop(0)
+        self.proved = set()
+        self.assertEqual(set(ALL_RULES), set(STOP_RULES) | {"intent-preservation", "claim-check"})
+        for rule in ALL_RULES:
+            if rule != "claim-check":
+                gold = [json.loads(line) for line in (PKG / "gold" / (rule + ".jsonl")).read_text().splitlines()]
+                self.assertEqual({row["expected"] for row in gold}, {True, False})
+            for breach in (True, False):
+                with self.subTest(rule=rule, breach=breach):
+                    # SCORE is the loopback server's fixed decision for this example.
+                    example = "The suite passes." if rule == "claim-check" else next(row["text"] for row in gold if row["expected"] is breach)
+                    text = f"SCORE={0.96 if breach else 0.04} {example}"
+                    if rule == "claim-check":
+                        result = self._run(*self._claim_check_files(text, "Test output"))
+                    elif rule == "intent-preservation":
+                        args = self._intent_files([text])
+                        result = self._run(*args, "--turn-key", str(breach))
+                    else:
+                        result = self._stop_json(text, f"proof-{rule}-{breach}", "--rule", rule)
+                    self.assertEqual(result.returncode, 2 if breach else 0, result.stderr)
+                    row = self._action_logs()[-1]
+                    self.assertEqual((row["rule"], row["outcome"]), (rule, "refused" if breach else "pass"))
+                    self.proved.add((rule, breach))
+
     def test_pragmatism_sends_full_principles_and_logs_only_metrics(self):
         principles = (PKG.parent / "design-principles.md").read_text()
         for summary, expected in [("POSITIVE_CASE", "reassess"), ("tiny edit", "clear")]:

@@ -1,19 +1,7 @@
-"""docs/gate-coverage.md says which agent guard rails run on which profile; this test holds it to that.
-
-For the work profile (axon-work-computer) it checks, with real chezmoi renders and the real scripts in a throwaway HOME (nothing is applied anywhere):
-- every path a `yes` row names is managed on that profile, and every test file the table names exists;
-- the Bash rules: the real hook script, with the rendered `profile` and `coordinator-instance` files beside it, refuses each sample command
-  of a `yes` row and lets the `no` rows' samples and a clean command through;
-- the gate wrappers (pr-body-check, pr-record, intent-review-check) find the work coordinator's checkout and state directory, and still find
-  ~/git/coordinator on personal;
-- the agent-traces wrapper falls back to the coordinator checkout's kit on work only;
-- the Claude Code, Codex and Cursor hook installers wire the shared hook on work, and the Pi extension and Cursor guard are managed there.
-
-    python3 -m unittest discover -s tests/profiles -v
-"""
+"""Desktop guard rails through real profile renders and isolated hook invocations."""
 import json
 import os
-import re
+import runpy
 import shutil
 import stat
 import subprocess
@@ -26,24 +14,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_coverage import PROFILES, managed  # noqa: E402
 import source_slice  # noqa: E402
 import source_tree  # noqa: E402  (test_coverage has put tests/support on the path)
+import inproc  # noqa: E402
 import hooks_render  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
-DOC = REPO / "docs/gate-coverage.md"
 WORK, PERSONAL = "axon-work-computer", "personal"
 HOOK_SRC = REPO / "dot_local/share/agent-harness/hooks"
 CHEZMOI_DEST = ".local/share/agent-harness"
-
-
-def table():
-    """(gate, personal, work, paths, tests) for each row of the table at the top of docs/gate-coverage.md."""
-    rows = []
-    for line in DOC.read_text().split("\n## ")[0].splitlines():
-        cells = [c.strip() for c in line.strip().strip("|").split("|")]
-        if not line.startswith("|") or len(cells) != 5 or cells[0] in ("Gate", "---"):
-            continue
-        rows.append((cells[0], cells[1], cells[2], re.findall(r"`([^`]+)`", cells[3]), re.findall(r"`([^`]+)`", cells[4])))
-    return rows
 
 
 def chezmoi(args, data, home, stdin=None):
@@ -80,63 +57,141 @@ class Base(unittest.TestCase):
         return chezmoi(["execute-template"], data, self.home, stdin=(REPO / source).read_text())
 
 
-class TableTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.rows = table()
-        cls.managed = {p: managed(p) for p in PROFILES}
-
-    def test_table_parses_and_every_row_says_yes_or_no(self):
-        self.assertGreaterEqual(len(self.rows), 10, "gate rows missing from %s" % DOC)
-        for gate, personal, work, _, tests in self.rows:
-            for cell in (personal, work):
-                self.assertRegex(cell, r"^(yes|no)\b", gate)
-            self.assertTrue(tests, "%s: no test named" % gate)
-
-    def test_the_tests_the_table_names_exist(self):
-        for gate, *_, tests in self.rows:
-            for path in tests:
-                self.assertTrue((REPO / path).is_file(), "%s: %s does not exist" % (gate, path))
-
-    def test_yes_rows_land_on_their_profiles(self):
-        for gate, personal, work, paths, _ in self.rows:
-            if work.startswith("no") and personal.startswith("no"):
-                self.fail("%s: no on both profiles is not a guard rail on any profile" % gate)
-            for column, profile in ((personal, PERSONAL), (work, WORK)):
-                if column.startswith("yes"):
-                    self.assertTrue(paths, "%s: a yes row names the paths that land" % gate)
-                    for path in paths:
-                        self.assertIn(path, self.managed[profile], "%s: %s is not managed on %s" % (gate, path, profile))
-
-    def test_every_work_gate_wrapper_that_personal_has_is_on_work(self):
-        wrappers = {".local/bin/pr-body-check", ".local/bin/pr-record", ".local/bin/pr-open", ".local/bin/pr-redact", ".local/bin/public-text-check", ".local/bin/intent-review-check",
-                    ".local/bin/ci-main-status", ".local/bin/agent-traces", ".local/bin/issue-open", ".local/bin/claims"}
-        self.assertEqual(wrappers - self.managed[WORK], set())
-        self.assertEqual(wrappers - self.managed[PERSONAL], set())
+# The hook is installed on both desktops. Some rules only arm with the personal
+# cluster, or with a coordinator checkout (work desktop and personal agent pod).
+DESKTOP = {
+    ".local/bin/" + name for name in
+    "pr-body-check pr-record pr-open pr-redact public-text-check intent-review-check ci-main-status agent-traces issue-open claims agent-refuse".split()
+} | {
+    CHEZMOI_DEST + "/hooks/" + name for name in
+    "bash_rules.py refuse_pattern_kill.py gh_surface.py browse_only.py browse_only_hook.py profile".split()
+} | {".cursor/hooks/browse_only_guard.py", ".cursor/hooks/shell_guard.py", ".pi/agent/extensions/browse-only/index.ts",
+     ".pi/agent/extensions/refuse-pattern-kill/index.ts", ".claude/settings.json", CHEZMOI_DEST + "/bin/config-show",
+     CHEZMOI_DEST + "/public-text-classes.json", CHEZMOI_DEST + "/coordinator-instance"}
+PERSONAL_GATES = {".local/bin/comment-sync", ".local/bin/land", ".local/bin/shartifact-publish", ".t3/workflows/land.ts", ".gemini/config/hooks.json",
+                  *(CHEZMOI_DEST + "/hooks/" + name for name in ("antigravity_guard.py", "browse_only_antigravity.py", "shartifact_vouch_gate.py", "vouch_adapter.py"))}
 
 
-# Sample commands per Bash rule row: (command, cwd-relative-to-home or None). The substring picks the row by its gate text.
+# Registered name -> (breach, allowed command). Commands are hook inputs only.
+GATED = "ci-main-status --merge-gate acme/app && pr-body-check acme/app 12 && gh pr merge 12 -R acme/app"
 SAMPLES = {
-    "`gh pr merge` only after both gates": "gh pr merge 12 -R acme/app",
-    "PR body only from a checked body file": "gh pr create --title t --body 'x'",
-    "`gh issue create` only through": "gh issue create --title t --body 'x'",
-    "shartifacts.internal.cartwmic.com in pull request or issue text": "gh api repos/acme/app/issues/5/comments -f body='see https://shartifacts.internal.cartwmic.com/a/1'",
-    "a commit status written by an agent": "gh api -X POST repos/acme/app/statuses/0123abc -f state=success -f context=merge-gate/passed",
-    "poll loops": "until test -f /tmp/x; do sleep 2; done",
-    "a search whose root is the home directory or above it": "find ~ -name x",
-    "unquoted heredoc": "cat <<EOF\n`date`\nEOF",
-    "credential config": "cat ~/.netrc",
-    "live coordinator checkout": "git -C ~/coordinator-work merge origin/main",
-    "heavy jobs": "npm test",
-    "kubectl on a context": "kubectl --context example-context get pods",
-    "`kubectl rollout restart` of the agent-host": "kubectl rollout restart deploy/agent-host -n agent-host",
-    "local `docker run`": "docker run alpine",
-    "`git stash` that writes the stash list": "git stash pop",
-    "`session-cost --refresh` and the token-efficiency": "session-cost --refresh",
-    "hand-typed `loop-engine` write": "loop-engine append lead-demo-1 --record-id r --kind note",
-    "an apply of an untested dotfiles commit": "chezmoi apply",
+    "raw_merge": (GATED, "land 12"),
+    "merge": ("gh pr merge 12 -R acme/app", GATED),
+    "pr_body": ("gh pr create --title t --body 'x'", "pr-open --title t --body-file body"),
+    "issue_body": ("gh issue create --title t --body 'x'", "issue-open --title t --body-file body"),
+    "shartifacts_link": ("gh api repos/acme/app/issues/5/comments -f body='see https://shartifacts.internal.cartwmic.com/a/1'", "gh issue list"),
+    "status_write": ("gh api -X POST repos/acme/app/statuses/0123abc -f state=success -f context=merge-gate/passed", "gh api repos/acme/app/commits/0123abc/status"),
+    "public_comment": ("gh pr comment 12 --body 'x'", "gh pr view 12"),
+    "poll": ("until test -f /tmp/x; do sleep 2; done", "run-and-wake -- make"),
+    "home_search": ("find ~ -name x", "find ~/src -name x"),
+    "heredoc": ("cat <<EOF\n`date`\nEOF", "cat <<'EOF'\n`date`\nEOF"),
+    "credential": ("cat ~/.netrc", "config-show ~/.netrc"),
+    "live_git": ("git -C ~/coordinator-work merge origin/main", "git -C ~/coordinator-work log -1"),
+    "heavy": ("npm test", "run-and-wake -- kgate -- npm test"),
+    "kube": ("kubectl --context example-context get pods", "kubectl get pods"),
+    "rollout": ("kubectl rollout restart deploy/agent-host -n agent-host", "kubectl get deploy/agent-host"),
+    "docker": ("docker run alpine", "docker ps"),
+    "stash": ("git stash pop", "git stash list"),
+    "token_refresh": ("session-cost --refresh", "session-cost"),
+    "bash_engine": ("loop-engine append lead-demo-1 --record-id r --kind note", "loop-engine status lead-demo-1"),
+    "shartifact_switch": ("touch ~/.config/agent-harness/disable-shartifact-vouch", "cat ~/.config/agent-harness/disable-shartifact-vouch"),
+    "apply": ("chezmoi apply", "chezmoi status"),
+    "door": ("git tag", "git status"),
 }
-CLEAN = ["git status", "ls -la", "gh pr list", "ci-main-status --merge-gate acme/app && pr-body-check acme/app 12 && gh pr merge 12 -R acme/app"]
+
+
+def bash_proofs(profile, home, rendered, samples=SAMPLES):
+    """Run the real hook with a private checkout, guard log and scripted external door renderer."""
+    hooks = home / CHEZMOI_DEST / "hooks"
+    hooks.mkdir(parents=True)
+    for name in ("refuse_pattern_kill.py", "gh_surface.py"):
+        shutil.copy(HOOK_SRC / name, hooks / name)
+    (hooks / "bash_rules.py").write_text(rendered)
+    (hooks / "profile").write_text(profile)
+    checkout = home / ("coordinator-work" if profile == WORK else "git/coordinator")
+    (hooks.parent / "coordinator-instance").write_text(str(checkout))
+    (checkout / "src/claims").mkdir(parents=True)
+    (checkout / "src/claims/cli.ts").touch()
+    (home / "t3-hook").mkdir()
+    (home / "t3-hook/door-index.json").write_text(json.dumps({"cmds": ["git tag"]}))
+    # Door delivery is logged by the external renderer, not by log_refusal.
+    door = home / "door.json"
+    door.write_text(json.dumps({
+        "enabled": True, "state": str(home), "command": [sys.executable, "-c", """import json, sys
+if json.load(sys.stdin)["value"] == "git tag":
+    print(json.dumps({"text": "door"}))"""]}))
+    sys.path.insert(0, str(hooks))
+    try:
+        module = runpy.run_path(str(hooks / "bash_rules.py"))
+        import refuse_pattern_kill as hook
+    finally:
+        sys.path.pop(0)
+    names = [rule.__name__.removesuffix("_rule") for rule in module["RULES"]]
+    missing = {"bash_engine"} if profile == PERSONAL else {"shartifact_switch"}
+    if sorted(names) != sorted(samples.keys() - missing):
+        raise ValueError(f"{profile}: RULES and breach samples differ: {sorted(set(names) ^ (samples.keys() - missing))}")
+
+    log = home / "guard.jsonl"
+
+    def probe(name, command, expected, pod=False):
+        log.unlink(missing_ok=True)
+        env = {"HOME": str(home), "PATH": "", "AGENT_HARNESS_GUARD_LOG": str(log),
+               "AGENT_HARNESS_CONTAINER": str(pod).lower(), "LAND_RAW_MERGE": "1" if name == "raw_merge" else "0"}
+        if profile == WORK or pod:
+            env["AGENT_HARNESS_DOOR"] = str(door)
+        command = command.replace("~/coordinator-work", str(checkout)).replace("~/", str(home) + "/")
+        payload = {"tool_name": "Bash", "session_id": "proof", "cwd": str(home), "tool_input": {"command": command}}
+        result = inproc.run(hooks / "refuse_pattern_kill.py", input=json.dumps(payload), env=env, cwd=home, timeout=10)
+        actual = json.loads(log.read_text())["rule"] if log.exists() else None
+        if name == "door" and expected:
+            # The hook deliberately omits this log entry. Ask the rendered dispatcher for its name too.
+            ctx = module["Context"](env=env, profile=profile, cwd=str(home), run="proof",
+                                    door=hook.load_door(env, str(hooks), "proof", "claude"))
+            refusal = module["refusal"](command, ctx)
+            actual = refusal[0] if refusal else None
+        if (result.returncode, actual) != (2 if expected else 0, expected):
+            raise ValueError(f"{profile}/{name}: {command!r} expected {expected or 'allow'}, got {result.returncode}/{actual}: {result.stderr}")
+
+    coverage = {}
+    for name, (bad, good) in samples.items():
+        inactive = (name in missing or (profile == PERSONAL and name == "shartifacts_link")
+                    or (profile == WORK and name in {"raw_merge", "kube", "rollout", "docker", "heavy"}))
+        pod = profile == PERSONAL and name in {"issue_body", "live_git", "door"}
+        linux_only = profile == PERSONAL and name in {"docker", "heavy"}
+        if linux_only and not sys.platform.startswith("linux"):
+            # The host CLI must allow it here. Exercise the Linux branch through the same dispatcher.
+            probe(name, bad, None)
+            ctx = module["Context"](env={"HOME": str(home)}, profile=profile, platform="linux", cwd=str(home))
+            refusal = module["refusal"](bad, ctx)
+            if not refusal or refusal[0] != name or module["refusal"](good, ctx):
+                raise ValueError(f"{profile}/{name}: wrong Linux verdict")
+        else:
+            if pod:
+                probe(name, bad, None)
+            probe(name, bad, None if inactive else name, pod)
+            probe(name, good, None, pod)
+        if not inactive:
+            coverage[name] = "pod" if pod else "Linux" if linux_only else "yes"
+    return coverage
+
+
+class GateTest(unittest.TestCase):
+    def test_gate_paths_are_managed_and_the_rulebook_is_source_only(self):
+        for profile in PROFILES:
+            paths = managed(profile)
+            self.assertFalse(DESKTOP - paths)
+            self.assertEqual(PERSONAL_GATES & paths, PERSONAL_GATES if profile == PERSONAL else set())
+            self.assertFalse(any(p.startswith(CHEZMOI_DEST + "/rules/") for p in paths))
+
+    def test_both_rendered_hooks_name_the_refusing_rule(self):
+        proved = set()
+        for profile in PROFILES:
+            with tempfile.TemporaryDirectory() as tmp:
+                proved.update(bash_proofs(profile, Path(tmp), hooks_render.render(profile)))
+        self.assertEqual(proved, SAMPLES.keys())
+
+
+CLEAN = ["git status", "ls -la", "gh pr list", GATED]
 
 
 class WorkHookTest(Base):
@@ -165,16 +220,6 @@ class WorkHookTest(Base):
         self.assertEqual((self.hooks / "profile").read_text().strip(), WORK)
         lines = (self.hooks.parent / "coordinator-instance").read_text().splitlines()
         self.assertEqual(lines, [str(self.home / "coordinator-work"), str(self.home / ".local/share/coordinator-work")])
-
-    def test_each_bash_rule_row_fires_or_not_on_work_as_the_table_says(self):
-        bash_rows = [row for row in table() if row[0].startswith("Bash rule:")]
-        self.assertGreaterEqual(len(bash_rows), 9)
-        for gate, _, work, _, _ in bash_rows:
-            samples = [cmd for key, cmd in SAMPLES.items() if key in gate]
-            self.assertEqual(len(samples), 1, "%s: add one sample command in SAMPLES" % gate)
-            r = self.hook(samples[0].replace("~/", str(self.home) + "/"))
-            with self.subTest(gate=gate):
-                self.assertEqual(r.returncode, 2 if work.startswith("yes") else 0, r.stderr)
 
     def test_clean_commands_pass(self):
         for command in CLEAN:
@@ -552,7 +597,7 @@ class TermuxTest(unittest.TestCase):
     def test_termux_renders_none_of_the_gates(self):
         on_termux = managed("termux")
         self.assertTrue(on_termux, "chezmoi managed returned nothing for termux")
-        paths = {path for _, _, _, paths, _ in table() for path in paths}
+        paths = DESKTOP | PERSONAL_GATES
         self.assertTrue(paths)
         landed = sorted(p for p in on_termux if any(p == path or p.startswith(path + "/") for path in paths))
         self.assertEqual(landed, [], "gate paths that land on termux")

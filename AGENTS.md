@@ -85,7 +85,7 @@ then verify mapping with the `termux` profile.
 Every brief and design for a dotfiles feature targets both the personal and axon-work-computer profiles, or says in one line why one is left out. An agent from the personal side may act on the work machine (including applying dotfiles there) only with Michael's confirmation for that action; a confirmation covers only the action it names. Anything new an employer might care about is asked before it is built.
 [docs/profiles.md](./docs/profiles.md) lists every path that lands on one
 desktop profile and why; `tests/profiles` fails when a gate has no row.
-[docs/gate-coverage.md](./docs/gate-coverage.md) lists each agent guard rail (PR gates, review log, Bash rules) with whether it runs on personal and on work, and the test that proves it; `tests/profiles/test_gate_coverage.py` checks it.
+Edit the standing instructions, seat playbooks and design principles in [the rulebook](./dot_local/share/agent-harness/rules/). Run `python3 scripts/rules.py render` and commit the outputs too. Use `python3 scripts/rules.py check` for breach proofs and `python3 scripts/rules.py report` for tiers, gaps and profile coverage.
 
 Shell scripts: POSIX where possible, `set -eu`, helpers from `utils.sh`
 (`is_macos`, `is_ubuntu`), log prefix `[script_name] LEVEL: message`, clean
@@ -267,6 +267,7 @@ Also tracked, and not named above, so that every tracked instruction file is nam
 
 - [dot_claude/CLAUDE.md.tmpl](./dot_claude/CLAUDE.md.tmpl) — one-line template that renders `~/.claude/CLAUDE.md` (Claude's user-level instructions) from the shared `claude_instructions` template.
 - [dot_claude/fleet/worker/CLAUDE.md.tmpl](./dot_claude/fleet/worker/CLAUDE.md.tmpl) — the same text minus the hindsight memory guide; renders `~/.claude/fleet/worker/CLAUDE.md` for fleet workers.
+- [rules/canonical/instructions/AGENTS.md](./dot_local/share/agent-harness/rules/canonical/instructions/AGENTS.md) — editable source for the shared instructions.
 - [canonical/instructions/AGENTS.md](./dot_local/share/agent-harness/canonical/instructions/AGENTS.md) — the shared user-level instruction text that every harness gets (deployed under `~/.local/share/agent-harness/canonical/instructions/`).
 
 For phone config, bootstrap, or SSH/jump changes, load

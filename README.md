@@ -281,7 +281,19 @@ Current supported configuration domains:
 - `skills`
 - `mcp`
 
-Maintenance and extension documentation lives in [dot_local/share/agent-harness/README.md](./dot_local/share/agent-harness/README.md).
+For skills and MCP, see [the harness guide](./dot_local/share/agent-harness/README.md).
+
+### Edit standing instructions
+
+Edit [the rulebook](./dot_local/share/agent-harness/rules/) for shared and profile instructions, design principles, the Main inbox and personal seat playbooks. Its paths mirror the generated files one directory up. The harnesses keep reading those generated files. [Guard rules](./dot_local/share/agent-harness/rules/guards.md) describe what the proofs cover and stay in the repository.
+
+Keep a rule's name when you edit its wording. Start a new rule with a line like `<!-- rule show-evidence tier=4 target=3 -->`. The target is optional and defaults to the current tier. For repo bars edit [bars.json](./dot_local/share/agent-harness/seats/bars.json). For seat permissions edit [seats.json](./dot_local/share/agent-harness/seats/seats.json).
+
+1. Run `python3 scripts/rules.py render` and commit the generated files with the source. Use `render --check` to compare without writing.
+2. Run `python3 scripts/rules.py check`. To promote a rule, add the enforcement and its breach and allowed examples, then name the proof in the rule comment. The current proofs cover runtime guards. A stronger tier needs a proof for that layer.
+3. Run `python3 scripts/rules.py report` for the tier counts, gaps and profile coverage. A dash means the case does not apply. The pod and Linux labels narrow personal coverage. Model proofs use scripted decisions. Each command records its result and duration in `~/.local/state/agent-harness/rules.jsonl`.
+
+A work render difference or a passing disabled guard blocks the change. To undo the migration, run `git revert <merge-commit>` on a branch and follow the normal review and apply steps.
 
 Apply all supported adapters:
 

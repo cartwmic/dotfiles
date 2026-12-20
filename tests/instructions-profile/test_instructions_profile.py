@@ -298,7 +298,7 @@ class InstructionProfileTests(unittest.TestCase):
         matches = [p for p in paragraphs if p.startswith("**Any general check-in or status question**")]
         self.assertEqual(len(matches), 1)
         p31 = matches[0]
-        self.assertNotIn("\n", p31)  # one unbroken paragraph: one rule unit for rule_tiers.py
+        self.assertNotIn("\n", p31)  # one unbroken paragraph: one rule
         self.assertIn("A narrow ask keeps its single check:", p31)
         combined, rest = p31.split("A narrow ask keeps its single check:", 1)
         self.assertIn("If one of the three fails,", rest)
@@ -320,12 +320,13 @@ class InstructionProfileTests(unittest.TestCase):
             self.assertIn(phrase, failure)
 
     def test_no_render_carries_tier_tags(self):
-        # The labels live in seats/rule-tiers.json. 16 renders: 5 harnesses x 3 profiles, and gemini on personal.
+        # The labels stay in the source rulebook. 16 renders: 5 harnesses x 3 profiles, and gemini on personal.
         cases = [(name, profile, template) for name, template in {**TEMPLATES, "cursor": CURSOR, "worker": WORKER}.items() for profile in ("personal", "axon-work-computer", "termux")]
         cases.append(("gemini", "personal", GEMINI))
         self.assertEqual(len(cases), 16)
         for name, profile, template in cases:
             with self.subTest(harness=name, profile=profile):
+                self.assertNotIn("<!-- rule", render(template, profile))
                 self.assertNotIn("[tier:", render(template, profile))
 
     def test_the_dogfood_rule_is_in_every_render_once(self):

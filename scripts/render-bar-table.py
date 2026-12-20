@@ -2,7 +2,7 @@
 """render-bar-table.py [--check] [--bars FILE] [--target FILE]: render the bar table in profile-personal.md from seats/bars.json.
 
 seats/bars.json is the one bar table. The markdown table under `## Bar table` is a copy for people and agents to read; this script rewrites that
-table block (the contiguous `|` rows) from the data and touches nothing else, so the text of every row stays what the rule-tier sidecar hashes.
+table block (the contiguous `|` rows) from the data and touches nothing else, using the same rows as scripts/rules.py.
 With --check it changes nothing and exits 1 when the table has drifted from the data (CI runs it through tests/t3-workflows/test_bars.py).
 
 The remote normalisation and first-match lookup here are the Python twin of dot_local/share/agent-harness/seats/load-bars.ts; test_bars.py runs one
