@@ -1257,7 +1257,7 @@ function ledgerItems(rows: unknown[], prior: Record<string, string>, holds: Reco
   rows.forEach((row, index) => {
     if (typeof row !== "object" || row === null) return;
     const w = row as Record<string, unknown>;
-    if (str(w.closed_at) || str(w.status).toLowerCase() === "done") return;
+    if (str(w.closed_at) || str(w.hidden_at) || str(w.status).toLowerCase() === "done") return;
     const owner = [w.pane, w.conversation].map(stripT3Prefix).filter(Boolean);
     const name = str(w.name);
     const id = `ledger:${name || `row-${index + 1}`}`;

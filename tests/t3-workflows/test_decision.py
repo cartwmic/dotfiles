@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -36,14 +37,17 @@ def one_span(spans, start, exact=False):
 
 
 def rule_commands():
-    """The answer and start commands as the rules write them: P-26's send (its note on stdin) and S-COORDINATOR-16's open (decision-open), gate (decision-answer send) and closing markers."""
+    """The answer and start commands from their canonical sources: P-26's send (SKILL.md) and the decision CLI --help text."""
     p26 = rule_spans("canonical/skills/main-inbox/SKILL.md", "decision-answer send --run <runId>")
-    c16 = rule_spans("seats/coordinator.md", "Always start `decision`")
+    open_help = subprocess.check_output(["python3", str(REPO / "dot_local/bin/executable_decision-open"), "--help"], text=True).splitlines()
+    ans_help = subprocess.check_output(["python3", str(REPO / "dot_local/bin/executable_decision-answer"), "--help"], text=True).splitlines()
+    stripped_open = [line.strip() for line in open_help]
+    stripped_ans = [line.strip() for line in ans_help]
     return {
         "p26": {"send": one_span(p26, "decision-answer send --run <runId>"), "close": one_span(p26, "DECISION_NOTE_END", True)},
         "c16": {
-            "open": one_span(c16, "decision-open <<'DECISION_INPUT_END'", True), "close": one_span(c16, "DECISION_INPUT_END", True),
-            "json": one_span(c16, '{"key":'), "gate": one_span(c16, "decision-answer send --run <run id>"),
+            "open": one_span(stripped_open, "decision-open <<'DECISION_INPUT_END'", True), "close": one_span(stripped_open, "DECISION_INPUT_END", True),
+            "json": one_span(stripped_open, '{"key":'), "gate": one_span(stripped_ans, "decision-answer send --run <run id>"),
         },
     }
 

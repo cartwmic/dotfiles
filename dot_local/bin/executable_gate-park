@@ -223,9 +223,24 @@ def owner_hold(name, parked_at, started, ledger_id):
     return EXIT_OK
 
 
+HELP_EPILOG = """\
+Examples:
+  gate-park <gate> --by <thread-id> --recommend 'Approve: the intent matches.'
+  gate-park --owner <workstream> --parked-at <ISO-timestamp> [--id <ledger-id>]
+  gate-park --list
+
+Exit codes:
+  0  recorded or listed
+  1  error (could not read open gates, check --by, or write hold)
+  2  refused (ambiguous gate name or invalid/archived --by thread)
+  64 usage-error
+"""
+
+
 def main(argv):
     started = time.monotonic()
-    parser = Quiet(prog=PROG, description="Mark an owner hold, recommend an answer, or list open gates.")
+    parser = Quiet(prog=PROG, description="Mark an owner hold, recommend an answer, or list open gates.",
+                   epilog=HELP_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("gate", nargs="?", help="the gate key <runId>:<name>, or a bare name when only one open gate has it")
     parser.add_argument("--by", default=None, help="the thread that recommends (required with --recommend)")
     parser.add_argument("--recommend", default=None, metavar="TEXT", help="the recommendation, one or more sentences")

@@ -61,26 +61,100 @@ to print that change's log records in append order.
 2. While PR checks run, the advisory model reads hunks sized from the
    configured route's reported context length. Oversized hunks record
    `abstain` with reason `oversized`. Every hunk still goes to review.
-3. Choose the first reviewer in `seat-models.json` whose model family
-   differs from every builder's, or the first configured reviewer if
-   none qualifies. The same model may review in a fresh plan-mode thread.
-   Never use the builder's thread. Flag rulings continue the ledger
-   thread. Semantic review starts a fresh plan-mode thread.
+3. Run every configured reviewer in `seat-models.json` in parallel on
+   every review step (ledger, advisory flag rulings, and semantic
+   composition), requiring all of them to pass and reporting each
+   reviewer's verdict and findings in the action log and refusal summary.
+   Each reviewer runs in a fresh plan-mode thread.
+   Never use the builder's thread. Flag rulings continue that reviewer's
+   ledger thread. Semantic review starts a fresh plan-mode thread per
+   reviewer.
    Ledger prompts up to 80,000 characters include the principles and diff
-   inline. For larger prompts the reviewer reads only the principles file
-   and the exact indexed diff staged under `coordinator/land-diffs/` in
-   the state directory. The file has mode `0600`. After review, including
-   refusal, `land` attempts to remove it.
-   The reviewer supplies `rows` with keys `intent-N`,
+   inline. For larger prompts the reviewers read only the principles file
+   and the exact indexed diff staged once under `coordinator/land-diffs/`
+   in the state directory. The file has mode `0600`. After all reviewers
+   finish, including refusal, `land` attempts to remove it.
+   Each reviewer supplies `rows` with keys `intent-N`,
    `exclusion-N`, `extras` and `principle-1` through `principle-16`, each
    exactly once. Each row has a `pass` or `fail` verdict, a list of hunk IDs
    and a reason string. An empty list requires a reason. Every hunk must be
-   cited. Any failure or cited extra blocks landing. Only after recording
+   cited. Any failing verdict blocks landing. Only after recording
    this ledger does the reviewer see flags. Each needs a reason and one
    ruling of `confirmed-new` (blocks), `duplicate` or `dismissed`. Code
    checks coverage. The reviewer decides whether the claims are true.
-   Reuse requires a passing ledger, matching intent, PR, bar, builder and
-   reviewer, and identical diff bytes including whitespace.
+   Reuse is keyed per reviewer and requires a passing ledger, matching
+   repo, PR, intent SHA-256, bar, builder, reviewer, requested model,
+   verified executed model, `design-principles.md` SHA-256 digest, prompt
+   version, exact ordered active flags and flag rulings (with no
+   `confirmed-new` ruling), and identical diff bytes including whitespace. Active flags are
+   computed before cache lookup so a cache hit can never skip an unseen
+   flag. Cache hits and misses (with reason) are logged per reviewer.
+   Dismissed failures are never saved as cached passes.
+   If any reviewer hits an infra error (timeout, non-`done` turn, missing
+   or wrong `executedModel`, malformed ledger or flag rulings, or
+   blank-reason composition judgment), `land` refuses immediately as an
+   incomplete review without running adjudication.
+   When all reviewers finish cleanly and at least one valid finding exists
+   (`verdict === "fail"`, `confirmed-new` flag ruling, or reasoned
+   `compatible: false` composition judgment), `land` runs one fresh,
+   read-only `lead`-seat adjudication turn (`plan` mode, verified
+   `executedModel`) for that scope (`pr-<n>` or `compose`). Clean passes
+   skip adjudication. Prompts over 80,000 characters stage a private `0600`
+   packet under `coordinator/land-diffs/` and remove it in `finally`.
+   The adjudication input includes the pinned intent, principles, indexed
+   diff, all reviewer ledgers (passing and failing; composition also
+   includes every PR's ledger and flag rulings), and PR body / claimed
+   Builder / optional caller `context` JSON-encoded inside the unchecked
+   caller claims fence (never valid evidence). The Lead returns one `{ id, reviewer, key,
+   disposition: "fix" | "dismiss" | "unsure", reason, evidence }` ruling
+   per finding, plus nonblank `question` and `recommendation` if and only
+   if any ruling is `unsure` (else both `""`). `dismiss` requires at least
+   one pinned evidence reference (hunk ID, pinned `path:line` verified as a
+   Git blob via `git cat-file -t <head>:<path>` and `git show <head>:<path>`,
+   or obligation key);
+   dismissing an `intent-*` or `exclusion-*` row requires both that exact
+   key and counterevidence (`H<n>` or pinned `path:line`) proving the
+   reviewer's claim false. Genuine departures or trade-offs must be `fix`
+   or `unsure`. Every ruling is logged to `actions.jsonl` as
+   `stage: "adjudicate"`, `action: "adjudication"`, `outcome: disposition`.
+   Additional log records emitted by this change:
+   - `stage: "adjudicate"`, `action: "adjudication-escalation"`,
+     `outcome: "sent" | "failed" | "skipped"` (carries `scope`, `question`,
+     `recommendation`, `combined`, and when available `thread_id`, `route`,
+     and `detail`).
+   - `stage: "adjudicate"`, `action: "adjudication-packet-cleanup"`,
+     `outcome: "cleanup-failed"` (carries `scope`, `packet`, and
+     `error_code` when removing a packet owned by this run fails).
+   - `stage: "review"`, `outcome: "reused"` (`cache: "hit"`,
+     `cache_reason: "all-inputs-match"`) and `outcome: "cache-miss"`
+     (`cache: "miss"`, `cache_reason`).
+   - `stage: "notify"`, `action: "end-notice"`,
+     `outcome: "sent" | "failed" | "skipped"` (carries `run_outcome`,
+     `merged: false | "unknown"`, `summary`, `thread_id`, `thread_source`,
+     and when available `merge_lookup_error`, `route`, and `detail`).
+     Non-merge notices are fired after `body` returns a non-merge outcome
+     and from `onEnd` only for terminal `cancelled` or `failed` outcomes
+     (never on `agent.try` fiber suspend or `completed`). Before sending,
+     `notifyNonMerge` checks `actions.jsonl` via pure
+     `mergeStatusFromLines` for that run ID: `action: "land", stage: "merge",
+     outcome: "ok", step: "merge"`, or `action: "land", stage: "result",
+     outcome: "merged"` with a 40-hex `merge_sha`, or
+     `action: "owner-override", stage: "result", outcome: "approved"` with a
+     40-hex `merge_sha`. A valid merge marker for the run ID takes precedence
+     over corrupt/non-object lines (returning `merged` in either line order).
+     An `ENOENT` log means `unmerged`; non-`ENOENT` read errors, or
+     corrupt/non-object lines matching the run ID with no valid merge marker,
+     yield `status: "unknown"`, logging `merged: "unknown"` with
+     `merge_lookup_error` and warning to check GitHub before retrying. If
+     appending `end-notice` to `actions.jsonl` fails, `land` falls back to
+     `agent-ops/workflows.jsonl` (`safeWorkflowRow`) with `action_log_error`.
+   Code derives the terminal action: all `dismiss` continues through normal
+   gates with no extra owner card; any `fix` refuses listing the fixes; any
+   `unsure` (even alongside `fix`) escalates once to the pinned Coordinator
+   and refuses. `land` forwards optional `notifyThreadId` (from
+   `T3CODE_THREAD_ID`, falling back to the pinned Coordinator) and fires
+   `endNoticeOnce` on every non-merge exit (combining it into one message
+   when an `unsure` escalation goes to the same destination).
 4. Compose against current main. Batches, changed bases and reused reviews
    get a semantic conflict review. A single PR up to date with main can
    use its own head on dotfiles or with strict protection. Other protected
