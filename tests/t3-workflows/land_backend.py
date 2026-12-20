@@ -94,8 +94,25 @@ if args[0] == "api":
         if data["fault"] != "missing-strict":
             checks["strict"] = data["fault"] != "non-strict"
         emit(checks)
+    if route.startswith("actions/workflows"):
+        if data["fault"] == "unprotected-404":
+            print("gh: Not Found (HTTP 404)", file=sys.stderr)
+            sys.exit(1)
+        pages = [{"workflows": [{"state": "disabled_manually"}]}]
+        if data["fault"] == "unprotected-registering":
+            pages.append({"workflows": [{"state": "active"}]})
+        emit(pages if "--paginate" in args and "--slurp" in args else pages[0])
     if route.startswith("pulls/"):
-        emit(data[route.split("/")[1]])
+        target = data[route.split("/")[1]]
+        if target.get("merged") and data["fault"] in ("merge-lag", "merge-timeout"):
+            reads = data.get("merge_reads", 0)
+            data["merge_reads"] = reads + 1
+            Path("snapshot").write_text(json.dumps(data))
+            if reads == 0 or data["fault"] == "merge-timeout":
+                emit(dict(target, merged=False))
+            if reads == 1:
+                emit(dict(target, merge_commit_sha=None))
+        emit(target)
     if route.startswith("statuses/"):
         assert "context=land/reviewed" in args and "state=success" in args
         if data["fault"] == "status-failed":
@@ -105,10 +122,10 @@ if args[0] == "api":
         emit({})
     if route.startswith("commits/"):
         head = route.split("/")[1]
-        if data["fault"] == "unprotected-empty":
+        if data["fault"] in ("unprotected-empty", "unprotected-404", "unprotected-registering"):
             if "/statuses?" in route:
                 emit([[]])
-            if "check-runs" in route:
+            if "check-runs" in route and data["fault"] != "unprotected-registering":
                 emit([{"check_runs": []}])
         if data["fault"] == "unprotected-delayed" and ("/statuses?" in route or "check-runs" in route):
             # The two source heads advertise distinct signals. The integration starts empty,
@@ -134,9 +151,10 @@ if args[0] == "api":
             reads = data.get("reads", 0)
             data["reads"] = reads + 1
             Path("snapshot").write_text(json.dumps(data))
-            if data["fault"] == "delayed" and reads == 0:
+            delayed = data["fault"] in ("delayed", "unprotected-registering")
+            if delayed and reads == 0:
                 emit([{"check_runs": []}])
-            pending = data["fault"] == "delayed" and reads == 1
+            pending = delayed and reads == 1
             names = ["ci-ok"] if args[1].startswith("repos/cartwmic/dotfiles/") else ["build", "test"]
             pages = [{"check_runs": [{"app": {"slug": "github-actions"}, "name": name,
                       "status": "in_progress" if pending else "completed",

@@ -110,6 +110,7 @@ MEASURED_SECONDS = {
         "test_decision_measures.py": 0.82,
         "test_gate_park.py": 6.461,
         "test_gate_tracking.py": 0.212,
+        "test_land_workflow.py": 93.6,  # hosted linux-2 on PR 2056, before splitting
         "test_node_worker.py": 1.196,
         "test_open_items.py": 33.166,
         "test_schedule_approval.py": 1.162,
@@ -345,7 +346,7 @@ class ShardFail(Exception):
 
 def shard_jobs(files):
     """{job name: (weight, [ids])} for every id of tests/t3-workflows, each id in exactly one job. The crash case is a job alone. The non-crash methods of
-    the two T3WorkflowsTests classes split round-robin into SHARD_GROUPS jobs each (listing order); every other class is one job,
+    Land and the two T3WorkflowsTests classes split round-robin into SHARD_GROUPS jobs each (listing order); every other class is one job,
     and every other file is one job.
     Each job weighs SHARD_JOB_SECONDS, falling back to the table mean."""
     shard_mean = sum(SHARD_JOB_SECONDS.values()) / len(SHARD_JOB_SECONDS)
@@ -359,7 +360,7 @@ def shard_jobs(files):
         classes = {}
         for t in ids:
             classes.setdefault(t.rsplit(".", 1)[0], []).append(t)
-        split_file = f == "test_t3_workflows_gate_and_watchdog.py"
+        split_file = f in ("test_t3_workflows_gate_and_watchdog.py", "test_land_workflow.py")
         if not split_file and f not in ("test_t3_workflows.py", "test_vouch_workflow.py"):
             jobs[f"{SHARD_DIR}:{f}"] = (weight(f), ids)
             continue
@@ -370,7 +371,9 @@ def shard_jobs(files):
                     part = members[k::SHARD_GROUPS]
                     if part:
                         suffix = f"{f}#{short}/{k + 1}"
-                        jobs[f"{SHARD_DIR}:{suffix}"] = (weight(suffix), part)
+                        # Until individual part timings exist, divide the measured file time by test count.
+                        seconds = MEASURED_SECONDS[SHARD_DIR][f] * len(part) / len(ids) if f == "test_land_workflow.py" else weight(suffix)
+                        jobs[f"{SHARD_DIR}:{suffix}"] = (seconds, part)
             else:
                 suffix = f"{f}#{short}"
                 jobs[f"{SHARD_DIR}:{suffix}"] = (weight(suffix), members)

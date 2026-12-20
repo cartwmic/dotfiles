@@ -130,6 +130,16 @@ class ShardJobsTest(unittest.TestCase):
         }
         self.assert_jobs({GATE: [CP.CRASH_ID, *ms]}, want)
 
+    def test_land_work_is_split_across_both_legs_without_losing_or_repeating_an_id(self):
+        ids = [f"test_land_workflow.Land.test_{i}" for i in range(25)]
+        jobs = CP.shard_jobs({"test_land_workflow.py": ids})
+        _, order = CP.shard_assign(jobs)
+        legs = [[t for name in names for t in jobs[name][1] if t != CP.CRASH_ID] for names in order.values()]
+        self.assertTrue(all(legs))
+        self.assertCountEqual(legs[0] + legs[1], ids)
+        self.assertAlmostEqual(sum(w for name, (w, _) in jobs.items() if name != CP.SHARD_CRASH_JOB),
+                               SECONDS["test_land_workflow.py"])
+
     def test_a_gate_file_with_fewer_methods_than_groups_gets_no_empty_jobs(self):
         ms = [f"{GATE_CLASS}.test_method_{i}" for i in range(2)]
         want = {

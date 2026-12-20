@@ -17,8 +17,30 @@ import support  # noqa: E402
 
 HOOKS = hooks_render.hooks_dir("personal")
 ADAPTER = HOOKS / "executable_vouch_adapter.py"
+sys.path.insert(0, str(HOOKS))
+import executable_vouch_adapter as adapter  # noqa: E402
 CLOSEOUT = "closeout for the change"
 _ADAPTER_CONTRACT_RAN = False
+
+
+class PayloadTest(unittest.TestCase):
+    def test_unreadable_calls_cannot_be_mistaken_for_unrelated_tools(self):
+        for raw in ("", "{", "null", "[]", "42", "{}", '{"tool_name":false}',
+                    '{"tool_name":"mcp__shartifacts__create_artifact","tool_input":',
+                    '{"tool_name":"mcp__shartifacts__update_artifact","tool_input":[]}',
+                    '{"tool_name":"mcp__shartifacts__deploy_app"}'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                adapter.parse_payload("codex", raw)
+        self.assertIsNone(adapter.parse_payload("cursor", '{"tool_name":"Read","tool_input":{}}'))
+
+    def test_cursor_rejects_broken_dynamic_arguments_and_keeps_valid_ones(self):
+        call = {"namespace": "shartifacts", "toolName": "deploy_app"}
+        for arguments in ("{", "null", [], None):
+            with self.subTest(arguments=arguments), self.assertRaises(ValueError):
+                adapter.parse_payload("cursor", json.dumps({"tool_name": "CallDynamicTool", "tool_input": dict(call, arguments=arguments)}))
+        call["arguments"] = '{"id":"demo"}'
+        mapped = adapter.parse_payload("cursor", json.dumps({"tool_name": "CallDynamicTool", "tool_input": call}))
+        self.assertEqual(mapped["tool_input"], {"id": "demo"})
 
 
 class AdapterBase(unittest.TestCase):
@@ -54,6 +76,33 @@ class AdapterBase(unittest.TestCase):
 
 
 class VouchGate(AdapterBase):
+    def test_invalid_json_is_denied_in_each_hook_protocol_without_echoing_input(self):
+        for harness in ("cursor", "antigravity", "pi", "codex"):
+            with self.subTest(harness=harness):
+                result = self.run_adapter(harness, None, raw='{"tool_name":"shartifacts","private-text":')
+                if harness in ("cursor", "antigravity"):
+                    key = "permission" if harness == "cursor" else "decision"
+                    self.assertEqual(result.returncode, 0)
+                    self.assertEqual(json.loads(result.stdout)[key], "deny")
+                else:
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("JSON", result.stderr)
+                self.assertNotIn("private-text", result.stdout + result.stderr)
+
+    def test_installed_codex_command_blocks_bad_input_and_allows_shell_reads(self):
+        command = (Path(__file__).resolve().parents[2] / ".chezmoitemplates/codex_vouch_command").read_text()
+        hooks = self.dir / ".local/share/agent-harness/hooks"
+        shutil.copytree(HOOKS, hooks)
+        (hooks / ADAPTER.name).rename(hooks / "vouch_adapter.py")
+        for raw, code in (("garbage", 2), ("[]", 2), ('{"tool_name":"mcp__shartifacts__create_artifact",', 2),
+                          ('{"tool_name":"Bash","tool_input":{"command":"ls"}}', 0)):
+            with self.subTest(raw=raw):
+                result = subprocess.run(["sh", "-c", command], input=raw, capture_output=True, text=True,
+                                        env=dict(os.environ, HOME=str(self.dir)), timeout=10)
+                self.assertEqual(result.returncode, code, result.stderr)
+                if code:
+                    self.assertIn("JSON", result.stderr)
+
     def test_cursor_unvouched_signoff_via_mcp_tool_name_without_a_server_is_denied(self):
         r = self.run_adapter("cursor", {"tool_name": "MCP:create_artifact", "tool_input": self.unvouched_create(), "cwd": str(self.work)})
         self.assertEqual(json.loads(r.stdout)["permission"], "deny")
