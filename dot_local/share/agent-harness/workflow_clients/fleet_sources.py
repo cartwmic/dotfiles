@@ -1,7 +1,7 @@
 """Read-only fleet data sources shared by fleet-view and coordinator-digest.
 
 Reads T3's statev2.sqlite strictly read-only (?mode=ro, PRAGMA query_only=1,
-5 s busy timeout), coordinator/actions.jsonl, agent-ops/workflows.jsonl, and
+150 ms busy timeout), coordinator/actions.jsonl, agent-ops/workflows.jsonl, and
 coordinator-workspace/STATE.md. Never mutates any file or database.
 """
 from datetime import datetime, timedelta, timezone
@@ -24,7 +24,6 @@ UNIT_SECONDS = {
     "d": 86400, "day": 86400, "days": 86400,
     "w": 604800, "week": 604800, "weeks": 604800,
 }
-STATE_STALE_AFTER = timedelta(hours=12)
 WORKING_STATUSES = frozenset({"running", "starting", "preparing", "queued"})
 IDLE_FOLD = timedelta(hours=24)
 # Explicit producer outcomes emitted by watchdog and steward workflows.
@@ -127,11 +126,20 @@ def fyi_id(text):
     return hashlib.sha256(norm).hexdigest()[:8]
 
 
+def coordinator_dir(env_var):
+    """Resolve the coordinator state directory from env_var or $XDG_STATE_HOME/coordinator."""
+    given = os.environ.get(env_var)
+    if given:
+        return Path(given)
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "coordinator"
+
+
 def is_lead_thread(thread_id, payload, *, coordinator_id=None, steward_ids=frozenset()):
     """Discover workstream lead threads purely by structure, never by id prefix or provider instance.
 
-    Excludes threads created by system (workflow steps) or user (Main), threads
-    with a parent in lineage, the pinned Coordinator, and registered steward threads.
+    Coordinator decision 6329 (2026-12-20, two-way): keeps `createdBy == 'agent'` only,
+    excluding system workflow steps, person-started threads (Main and others), threads with
+    a parent in lineage, the pinned Coordinator, and registered steward threads.
     """
     if not isinstance(thread_id, str) or not thread_id:
         return False
@@ -291,8 +299,9 @@ def parse_actions_lines(lines, cutoff=None):
                 prev = latest_refusal.get(pr_key)
                 if prev is None or (ts is not None and (prev["dt"] is None or ts >= prev["dt"])):
                     latest_refusal[pr_key] = rec
-    merged.sort(key=lambda r: r["ts"], reverse=True)
-    refused.sort(key=lambda r: r["ts"], reverse=True)
+    epoch = datetime.min.replace(tzinfo=timezone.utc)
+    merged.sort(key=lambda r: r["dt"] or epoch, reverse=True)
+    refused.sort(key=lambda r: r["dt"] or epoch, reverse=True)
     return {
         "merged": merged,
         "refused": refused,
@@ -334,9 +343,13 @@ def parse_workflow_alerts(lines, cutoff=None):
 
 def format_digest(since_label, cutoff, now, *, landed, refused, closed_leads, decisions, alerts, fyis, state_mtime=None):
     """Format a concise, mobile-friendly deterministic digest. Quiet on zero signal."""
-    if not (landed or refused or closed_leads or decisions or alerts or fyis):
+    mtime_dt = datetime.fromtimestamp(state_mtime, tz=timezone.utc) if state_mtime is not None else None
+    state_older = mtime_dt is not None and mtime_dt < cutoff
+    has_fresh_fyis = bool(fyis) and not state_older
+    if not (landed or refused or closed_leads or decisions or alerts or has_fresh_fyis):
         return "Nothing new since %s.\n" % since_label
-    out = ["**Digest since %s** (%s)" % (since_label, now.astimezone().strftime("%a %-d %b, %H:%M"))]
+    header_ts = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    out = ["**Digest since %s** (%s)" % (since_label, header_ts)]
     if landed or refused:
         out.append("")
         out.append("**PRs (%d landed · %d refused)**" % (len(landed), len(refused)))
@@ -391,13 +404,10 @@ def format_digest(since_label, cutoff, now, *, landed, refused, closed_leads, de
     if fyis:
         out.append("")
         age_note = ""
-        if state_mtime is not None:
-            mtime_dt = datetime.fromtimestamp(state_mtime, tz=timezone.utc)
+        if mtime_dt is not None:
             delta = now - mtime_dt
             flags = []
-            if delta > STATE_STALE_AFTER:
-                flags.append("stale >12h")
-            if mtime_dt < cutoff:
+            if state_older:
                 flags.append("older than window")
             flags.append("unverified")
             age_note = " · STATE.md %s ago, %s" % (span(delta), ", ".join(flags))
@@ -411,11 +421,11 @@ def format_digest(since_label, cutoff, now, *, landed, refused, closed_leads, de
 
 
 def connect_ro(db_path):
-    """Open T3 SQLite strictly read-only with query_only=1 and 5 s busy timeout."""
+    """Open T3 SQLite strictly read-only with query_only=1 and 150 ms busy timeout."""
     uri = Path(db_path).resolve().as_uri() + "?mode=ro"
-    con = sqlite3.connect(uri, uri=True, timeout=5.0)
+    con = sqlite3.connect(uri, uri=True, timeout=0.15)
     con.execute("PRAGMA query_only=1")
-    con.execute("PRAGMA busy_timeout=5000")
+    con.execute("PRAGMA busy_timeout=150")
     return con
 
 
@@ -521,8 +531,6 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                 {proj_sql}
                 WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
                   AND json_extract(t.payload_json, '$.settledAt') IS NULL
-                  AND json_extract(t.payload_json, '$.createdBy') = 'agent'
-                  AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NULL
                 ORDER BY t.updated_at DESC
                 """
             ).fetchall()
@@ -537,8 +545,6 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
             WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
               AND json_extract(t.payload_json, '$.settledAt') IS NOT NULL
               AND julianday(json_extract(t.payload_json, '$.settledAt')) >= julianday(?)
-              AND json_extract(t.payload_json, '$.createdBy') = 'agent'
-              AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NULL
             ORDER BY julianday(json_extract(t.payload_json, '$.settledAt')) DESC
             """,
             (cutoff_iso,),
@@ -571,6 +577,7 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
         closed_leads = [t for t in closed_leads if (dt := parse_time(t.get("settledAt"))) is not None and dt >= cutoff]
 
         active_runs = []
+        changes_ended = []
         run_threads = {}
         questions = []
         decisions_ended = []
@@ -589,6 +596,27 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                 except ValueError:
                     res = None
                 active_runs.append({
+                    "runId": rid, "workflow": wf, "title": title or rid, "status": status,
+                    "detail": detail, "result": res, "startedAt": started_at, "endedAt": ended_at,
+                })
+            for rid, wf, title, status, detail, result_json, started_at, ended_at in con.execute(
+                """
+                SELECT run_id, workflow, title, status, detail, result_json, started_at, ended_at
+                FROM workflow_runs
+                WHERE workflow = 'change' AND ended_at IS NOT NULL
+                  AND julianday(ended_at) >= julianday(?)
+                ORDER BY julianday(ended_at) DESC
+                """,
+                (cutoff_iso,),
+            ).fetchall():
+                ended_dt = parse_time(ended_at)
+                if ended_dt is None or ended_dt < cutoff:
+                    continue
+                try:
+                    res = json.loads(result_json) if result_json else None
+                except ValueError:
+                    res = None
+                changes_ended.append({
                     "runId": rid, "workflow": wf, "title": title or rid, "status": status,
                     "detail": detail, "result": res, "startedAt": started_at, "endedAt": ended_at,
                 })
@@ -658,6 +686,7 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
             "threads": threads,
             "closed_leads": closed_leads,
             "active_runs": active_runs,
+            "changes_ended": changes_ended,
             "questions": questions,
             "run_threads": run_threads,
             "decisions_ended": decisions_ended,

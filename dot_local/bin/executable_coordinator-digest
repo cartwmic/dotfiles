@@ -61,11 +61,6 @@ def state_dir():
     return str(xdg_state() / "agent-ops")
 
 
-def coordinator_dir():
-    given = os.environ.get("COORDINATOR_DIGEST_COORDINATOR_DIR")
-    return Path(given) if given else xdg_state() / "coordinator"
-
-
 def log_path():
     return os.environ.get("DECISION_CLI_LOG") or os.path.join(state_dir(), "decision-cli.jsonl")
 
@@ -196,7 +191,6 @@ def kill_group(proc):
 # ---- the commands ----
 
 def do_deterministic_digest(call, args, fs, now, cutoff):
-    call.rec.update(action="digest", mode="deterministic", since=args.since)
     ops = Path(state_dir())
     cid = coordinator_thread_id() or None
     stewards = fs.load_steward_ids(ops)
@@ -219,7 +213,7 @@ def do_deterministic_digest(call, args, fs, now, cutoff):
     else:
         source_errors.append("statev2.sqlite missing: %s" % t3_db)
 
-    actions, actions_err = fs.read_actions(coordinator_dir() / "actions.jsonl", cutoff)
+    actions, actions_err = fs.read_actions(fs.coordinator_dir("COORDINATOR_DIGEST_COORDINATOR_DIR") / "actions.jsonl", cutoff)
     if actions_err:
         source_errors.append(actions_err)
     alerts, alerts_err = fs.read_workflow_alerts(ops / "workflows.jsonl", cutoff)
@@ -245,7 +239,23 @@ def do_deterministic_digest(call, args, fs, now, cutoff):
         "alerts": [{"workflow": a["workflow"], "outcome": a["outcome"]} for a in alerts],
         "fyis": [f["id"] for f in state_info["fyis"]],
     }
-    call.rec.update(source_errors=source_errors, counts=counts, ids=ids)
+    state_mtime = state_info["mtime"]
+    state_mtime_iso = None
+    state_age_seconds = None
+    state_older = None
+    if state_mtime is not None:
+        mtime_dt = datetime.datetime.fromtimestamp(state_mtime, tz=datetime.timezone.utc)
+        state_mtime_iso = mtime_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        state_age_seconds = max(0, int((now - mtime_dt).total_seconds()))
+        state_older = mtime_dt < cutoff
+    call.rec.update(
+        source_errors=source_errors,
+        counts=counts,
+        ids=ids,
+        state_mtime=state_mtime_iso,
+        state_age_seconds=state_age_seconds,
+        state_older_than_window=state_older,
+    )
     if source_errors:
         return fail(call, "could not read digest sources: " + "; ".join(source_errors))
 
@@ -303,12 +313,10 @@ def main(argv=None):
         args = build_parser().parse_args(argv)
     except Usage as error:
         return usage(call, str(error))
-    if args.ask_coordinator:
-        return do_llm_digest(call, args)
-    call.rec.update(action="digest", mode="deterministic", since=args.since)
     try:
         fs = _load_fleet_sources()
     except Exception as error:
+        call.rec.update(action="digest", mode="llm" if args.ask_coordinator else "deterministic", since=args.since)
         call.rec["source_errors"] = ["fleet_sources: %s" % error]
         return fail(call, "could not load fleet_sources: %s" % error)
     fixed_now = os.environ.get("COORDINATOR_DIGEST_NOW")
@@ -319,6 +327,9 @@ def main(argv=None):
         cutoff = fs.parse_since(args.since, now)
     except ValueError as error:
         return usage(call, str(error))
+    if args.ask_coordinator:
+        return do_llm_digest(call, args)
+    call.rec.update(action="digest", mode="deterministic", since=args.since)
     return do_deterministic_digest(call, args, fs, now, cutoff)
 
 

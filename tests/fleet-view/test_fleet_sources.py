@@ -177,9 +177,9 @@ class FleetSourcesPure(unittest.TestCase):
             json.dumps({"ts": "2026-12-20T10:07:00Z", "change_id": "c-bad-prs", "action": "land", "stage": "result", "outcome": "refused", "repo": "o/r", "prs": 99, "failed_stage": "load", "reason": "bad shape"}),
             # Override receipt counts as landed
             json.dumps({"ts": "2026-12-20T11:00:00Z", "change_id": "c3", "action": "owner-override", "stage": "result", "outcome": "approved", "repo": "o/r", "prs": [3], "merge_sha": "c" * 40}),
-            # PR 4 refused twice -> latest kept
-            json.dumps({"ts": "2026-12-20T12:00:00Z", "change_id": "c4", "action": "land", "stage": "result", "outcome": "refused", "repo": "o/r", "prs": [4], "failed_stage": "ci", "reason": "first"}),
-            json.dumps({"ts": "2026-12-20T12:30:00Z", "change_id": "c5", "action": "land", "stage": "result", "outcome": "refused", "repo": "o/r", "prs": [4], "failed_stage": "review", "reason": "second"}),
+            # PR 4 refused twice with mixed UTC offsets: +02:00 14:30 == 12:30Z (newer than 12:45+01:00 == 11:45Z).
+            json.dumps({"ts": "2026-12-20T12:45:00+01:00", "change_id": "c4", "action": "land", "stage": "result", "outcome": "refused", "repo": "o/r", "prs": [4], "failed_stage": "ci", "reason": "first"}),
+            json.dumps({"ts": "2026-12-20T14:30:00+02:00", "change_id": "c5", "action": "land", "stage": "result", "outcome": "refused", "repo": "o/r", "prs": [4], "failed_stage": "review", "reason": "second"}),
             # Older refusal appearing AFTER merge in file order must NOT restore stale refusal
             json.dumps({"ts": "2026-12-20T09:00:00Z", "change_id": "c6", "action": "land", "stage": "result", "outcome": "refused", "repo": "o/r", "prs": [2], "failed_stage": "review", "reason": "stale-after-merge"}),
         ]
@@ -189,6 +189,8 @@ class FleetSourcesPure(unittest.TestCase):
         self.assertNotIn(("o/r", 2), parsed["latest_refusal"])
         self.assertNotIn(("other/repo", 4), parsed["latest_refusal"])
         self.assertEqual(parsed["latest_refusal"][("o/r", 4)]["reason"], "second")
+        # Latest refusal must sort first by parsed UTC datetime, not raw timestamp string.
+        self.assertEqual(parsed["refused"][0]["change_id"], "c5")
 
     def test_workflow_alerts_uses_explicit_outcomes_and_omits_non_alerts(self):
         cutoff = NOW - datetime.timedelta(hours=24)
@@ -204,45 +206,75 @@ class FleetSourcesPure(unittest.TestCase):
         self.assertEqual(len(alerts), 1)
         self.assertEqual(alerts[0]["detail"], "2 faults")
 
-    def test_format_digest_is_quiet_on_zero_signal_marks_stale_fyis_and_notes_overflow(self):
-        quiet = fs.format_digest("24h", NOW - datetime.timedelta(hours=24), NOW,
+    def test_format_digest_is_quiet_on_zero_signal_round_trips_header_and_notes_overflow(self):
+        import re
+        cutoff = NOW - datetime.timedelta(hours=24)
+        quiet = fs.format_digest("24h", cutoff, NOW,
                                  landed=[], refused=[], closed_leads=[], decisions=[], alerts=[], fyis=[])
         self.assertEqual(quiet, "Nothing new since 24h.\n")
         fyis = fs.parse_unsent_fyis("# State\n## Unsent FYIs\n- First note\n- None.\n")
         self.assertEqual(len(fyis), 1)
-        stale_mtime = (NOW - datetime.timedelta(hours=14)).timestamp()
-        text = fs.format_digest("24h", NOW - datetime.timedelta(hours=24), NOW,
+        # Unchanged note older than the window must stay quiet when there is no other signal.
+        older_mtime = (NOW - datetime.timedelta(hours=30)).timestamp()
+        quiet_stale = fs.format_digest("24h", cutoff, NOW,
+                                       landed=[], refused=[], closed_leads=[], decisions=[], alerts=[], fyis=fyis,
+                                       state_mtime=older_mtime)
+        self.assertEqual(quiet_stale, "Nothing new since 24h.\n")
+        # Inside the requested window (14h ago inside 24h window): shown without arbitrary >12h flag, header round-trips parse_since.
+        inside_mtime = (NOW - datetime.timedelta(hours=14)).timestamp()
+        text = fs.format_digest("24h", cutoff, NOW,
                                 landed=[], refused=[], closed_leads=[], decisions=[], alerts=[], fyis=fyis,
-                                state_mtime=stale_mtime)
-        self.assertIn("stale >12h", text)
+                                state_mtime=inside_mtime)
+        self.assertNotIn("stale >12h", text)
         self.assertIn("unverified", text)
         self.assertIn(f"`[{fyis[0]['id']}]`", text)
+        header_match = re.search(r"\((\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z)\)", text.splitlines()[0])
+        self.assertIsNotNone(header_match)
+        self.assertEqual(fs.parse_since(header_match.group(1), NOW), NOW)
+        # Older note shown alongside other signal is marked "older than window".
+        with_signal = fs.format_digest("24h", cutoff, NOW,
+                                       landed=[], refused=[], closed_leads=[{"threadId": "t1", "title": "Lead"}],
+                                       decisions=[], alerts=[], fyis=fyis, state_mtime=older_mtime)
+        self.assertIn("older than window", with_signal)
         many = [{"runId": f"r{i}", "key": f"k{i}", "choice": "ok"} for i in range(12)]
-        overflow = fs.format_digest("24h", NOW - datetime.timedelta(hours=24), NOW,
+        overflow = fs.format_digest("24h", cutoff, NOW,
                                     landed=[], refused=[], closed_leads=[], decisions=many, alerts=[], fyis=[])
         self.assertIn("**Decisions (12)**", overflow)
         self.assertIn("→ ok", overflow)
         self.assertIn("- k11 → ok", overflow)
 
+    def test_fleet_view_format_refusal_note(self):
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader("fleet_view_mod", str(FLEET_VIEW))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        long_reason = "Address review findings for #2064: " + "x" * 90
+        note = mod.format_refusal_note({"failed_stage": "review", "reason": long_reason})
+        self.assertTrue(note.startswith(" (land refused at review: xxx"))
+        self.assertTrue(note.endswith("…)"))
+        self.assertLessEqual(len(note), len(" (land refused at review: )") + 60)
+        self.assertEqual(mod.format_refusal_note({"failed_stage": "", "reason": ""}), " (land refused at land)")
+
 
 class EndToEnd(unittest.TestCase):
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="fleet-sources-"))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.db = self.tmp / "statev2.sqlite"
-        (self.tmp / "environment-id").write_text("env-test\n", encoding="utf-8")
-        self.ops = self.tmp / "state/agent-ops"
-        self.coord = self.tmp / "state/coordinator"
-        self.ops.mkdir(parents=True)
-        self.coord.mkdir(parents=True)
-        (self.ops / "coordinator-thread-id").write_text("coord-1\n", encoding="utf-8")
-        (self.ops / "steward-threads.json").write_text(json.dumps({"s": "mcp:steward-1"}), encoding="utf-8")
-        self.state_md = self.tmp / "STATE.md"
-        self.oi = self.tmp / "open-items"
-        self.oi.write_text("#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({'primary':{'missed_count':0,'max_age_h':0,'table_missing':False},'duplicates':0,'unmapped':{'log_rows':0,'open_gates_without_row':0}} if '--measures' in sys.argv else []))\n", encoding="utf-8")
-        self.oi.chmod(self.oi.stat().st_mode | stat.S_IXUSR)
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix="fleet-sources-"))
+        cls.db = cls.tmp / "statev2.sqlite"
+        (cls.tmp / "environment-id").write_text("env-test\n", encoding="utf-8")
+        cls.ops = cls.tmp / "state/agent-ops"
+        cls.coord = cls.tmp / "state/coordinator"
+        cls.ops.mkdir(parents=True)
+        cls.coord.mkdir(parents=True)
+        (cls.ops / "coordinator-thread-id").write_text("coord-1\n", encoding="utf-8")
+        (cls.ops / "steward-threads.json").write_text(json.dumps({"s": "mcp:steward-1"}), encoding="utf-8")
+        cls.state_md = cls.tmp / "STATE.md"
+        cls.oi = cls.tmp / "open-items"
+        cls.oi.write_text("#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({'primary':{'missed_count':0,'max_age_h':0,'table_missing':False},'duplicates':0,'unmapped':{'log_rows':0,'open_gates_without_row':0}} if '--measures' in sys.argv else []))\n", encoding="utf-8")
+        cls.oi.chmod(cls.oi.stat().st_mode | stat.S_IXUSR)
 
-        con = make_db(self.db)
+        con = make_db(cls.db)
         add_thread(con, "coord-1", "p-hq", "Coordinator", "antigravity", "2026-12-20T13:55:00Z")
         add_thread(con, "mcp:steward-1", "p-hq", "Steward", "antigravity", "2026-12-20T13:55:00Z")
         add_thread(con, "workflow:step-1", "p-dot", "Workflow step", "antigravity", "2026-12-20T13:55:00Z", created_by="system")
@@ -265,6 +297,14 @@ class EndToEnd(unittest.TestCase):
             "run_id": "wf-active-1", "workflow": "vouch", "title": "vouch demo", "status": "running",
             "detail": "checking", "result_json": None, "started_at": "2026-12-20T13:00:00Z", "ended_at": None,
         }),))
+        con.execute("INSERT INTO fixture_rows VALUES ('workflow_run', ?)", (json.dumps({
+            "run_id": "wf-chg-ok", "workflow": "change", "title": "change ok", "status": "completed",
+            "detail": None, "result_json": json.dumps({"outcome": "completed"}), "started_at": "2026-12-20T10:00:00Z", "ended_at": "2026-12-20T10:30:00Z",
+        }),))
+        con.execute("INSERT INTO fixture_rows VALUES ('workflow_run', ?)", (json.dumps({
+            "run_id": "wf-chg-fail", "workflow": "change", "title": "change fail", "status": "failed",
+            "detail": None, "result_json": json.dumps({"outcome": "failed"}), "started_at": "2026-12-20T09:00:00Z", "ended_at": "2026-12-20T09:30:00Z",
+        }),))
         con.execute("INSERT INTO fixture_rows VALUES ('workflow_step', ?)", (json.dumps({
             "run_id": "wf-active-1", "name": "resolve-thread", "result_json": json.dumps({"threadId": "mcp:run-lead"}),
         }),))
@@ -280,26 +320,35 @@ class EndToEnd(unittest.TestCase):
         con.commit()
         con.close()
 
-        (self.coord / "actions.jsonl").write_text("\n".join([
+        (cls.coord / "actions.jsonl").write_text("\n".join([
             json.dumps({"ts": "2026-12-20T11:00:00Z", "change_id": "m1", "action": "land", "stage": "result", "outcome": "merged", "repo": "cartwmic/dotfiles", "prs": [2063], "merge_sha": "d" * 40}),
             json.dumps({"ts": "2026-12-20T12:00:00Z", "change_id": "r1", "action": "land", "stage": "result", "outcome": "refused", "repo": "cartwmic/dotfiles", "prs": [2064], "failed_stage": "review", "reason": "Address review findings for #2064: astra extras"}),
         ]) + "\n", encoding="utf-8")
 
-        self.env = {
+        cls.env = {
             **os.environ,
-            "XDG_STATE_HOME": str(self.tmp / "state"),
-            "FLEET_VIEW_T3_DB": str(self.db),
-            "FLEET_VIEW_STATE": str(self.ops),
-            "FLEET_VIEW_COORDINATOR_DIR": str(self.coord),
-            "FLEET_VIEW_OPEN_ITEMS": str(self.oi),
-            "FLEET_VIEW_LOG": str(self.ops / "fleet.jsonl"),
+            "XDG_STATE_HOME": str(cls.tmp / "state"),
+            "FLEET_VIEW_T3_DB": str(cls.db),
+            "FLEET_VIEW_STATE": str(cls.ops),
+            "FLEET_VIEW_COORDINATOR_DIR": str(cls.coord),
+            "FLEET_VIEW_OPEN_ITEMS": str(cls.oi),
+            "FLEET_VIEW_LOG": str(cls.ops / "fleet.jsonl"),
             "FLEET_VIEW_NOW": NOW_ISO,
-            "COORDINATOR_DIGEST_DB": str(self.db),
-            "COORDINATOR_DIGEST_STATE_MD": str(self.state_md),
-            "COORDINATOR_DIGEST_COORDINATOR_DIR": str(self.coord),
+            "COORDINATOR_DIGEST_DB": str(cls.db),
+            "COORDINATOR_DIGEST_STATE_MD": str(cls.state_md),
+            "COORDINATOR_DIGEST_COORDINATOR_DIR": str(cls.coord),
             "COORDINATOR_DIGEST_NOW": NOW_ISO,
-            "DECISION_CLI_LOG": str(self.ops / "decision-cli.jsonl"),
+            "DECISION_CLI_LOG": str(cls.ops / "decision-cli.jsonl"),
         }
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, True)
+
+    def setUp(self):
+        for p in (self.ops / "fleet.jsonl", self.ops / "decision-cli.jsonl", self.state_md):
+            if p.exists():
+                p.unlink()
 
     def test_connect_ro_refuses_writes(self):
         con = fs.connect_ro(self.db)
@@ -322,7 +371,7 @@ class EndToEnd(unittest.TestCase):
         # Same PR number in another repo must NOT inherit cartwmic/dotfiles#2064's refusal.
         other_line = next(line for line in out.splitlines() if "Other repo lead" in line)
         self.assertNotIn("astra extras", other_line)
-        self.assertIn("2 leads closed · 1 merged · 1 refused", out)
+        self.assertIn("2 leads closed · 1 merged · 1 refused · 1 built · 1 ended without finishing", out)
         self.assertIn("Parked (>24h idle): 1 lead", out)
         self.assertNotIn("Parked 3d lead", out)
         for absent in ("Workflow step", "Delegated", "Child", "Steward", "- Main —"):
@@ -335,7 +384,7 @@ class EndToEnd(unittest.TestCase):
         self.assertNotIn("run `fleet-view --all` to list", r_all.stdout)
 
         rows = [json.loads(l) for l in (self.ops / "fleet.jsonl").read_text(encoding="utf-8").splitlines()]
-        self.assertEqual((rows[0]["outcome"], rows[0]["projects_unread"], rows[0]["open"], rows[0]["merged_24h"], rows[0]["closed_24h"], rows[0]["show_all"], rows[0]["source"]), ("ok", 0, 6, 1, 2, False, "sqlite"))
+        self.assertEqual((rows[0]["outcome"], rows[0]["projects_unread"], rows[0]["open"], rows[0]["merged_24h"], rows[0]["refused_24h"], rows[0]["closed_24h"], rows[0]["show_all"], rows[0]["source"]), ("ok", 0, 6, 1, 1, 2, False, "sqlite"))
         self.assertEqual((rows[1]["show_all"], rows[1]["source"]), (True, "sqlite"))
 
     def test_coordinator_digest_is_deterministic_never_calls_t3_and_never_mutates_state_md(self):
@@ -363,7 +412,33 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(rec["counts"]["landed"], 1)
         self.assertEqual(rec["ids"]["landed"], ["m1"])
         self.assertEqual(rec["ids"]["decisions"], ["dec-ended-1"])
+        self.assertEqual(rec["state_age_seconds"], 7200)
+        self.assertFalse(rec["state_older_than_window"])
+        self.assertIsNotNone(rec["state_mtime"])
         self.assertNotIn("Check backup job", json.dumps(rec))
+
+    def test_fleet_view_warns_on_unreadable_actions_and_fails_closed_on_missing_default_db(self):
+        bad_coord = self.tmp / "bad-coord"
+        bad_coord.mkdir()
+        (bad_coord / "actions.jsonl").mkdir()  # directory causes IsADirectoryError on read
+        r_bad = subprocess.run([sys.executable, str(FLEET_VIEW), "--door", "test"],
+                               env=dict(self.env, FLEET_VIEW_COORDINATOR_DIR=str(bad_coord)),
+                               capture_output=True, text=True, check=False, timeout=30)
+        self.assertEqual(r_bad.returncode, 0, r_bad.stderr)
+        self.assertIn("actions.jsonl could not be read:", r_bad.stdout)
+        row = json.loads((self.ops / "fleet.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(row["outcome"], "partial")
+        self.assertIn("actions_error", row)
+
+        # Without FLEET_VIEW_T3_DB or FLEET_VIEW_T3, missing default DB must fail closed (exit 1), never fall back to CLI.
+        empty_home = self.tmp / "empty-home"
+        empty_home.mkdir()
+        env_no_db = {k: v for k, v in self.env.items() if k not in ("FLEET_VIEW_T3_DB", "FLEET_VIEW_T3")}
+        env_no_db["HOME"] = str(empty_home)
+        r_miss = subprocess.run([sys.executable, str(FLEET_VIEW), "--door", "test"],
+                                env=env_no_db, capture_output=True, text=True, check=False, timeout=30)
+        self.assertEqual(r_miss.returncode, 1)
+        self.assertIn("missing", r_miss.stderr)
 
     def test_coordinator_digest_fails_closed_when_db_missing(self):
         env = dict(self.env, COORDINATOR_DIGEST_DB=str(self.tmp / "missing.sqlite"))
@@ -378,6 +453,10 @@ class EndToEnd(unittest.TestCase):
         r = subprocess.run([sys.executable, str(DIGEST), "--since", "banana"], env=self.env, capture_output=True, text=True, check=False, timeout=30)
         self.assertEqual(r.returncode, 64)
         self.assertIn("accepted:", r.stderr)
+        env = dict(self.env, DECISION_T3_BIN=str(self.tmp / "nonexistent-t3"))
+        r_llm = subprocess.run([sys.executable, str(DIGEST), "--ask-coordinator", "--since", "banana"], env=env, capture_output=True, text=True, check=False, timeout=30)
+        self.assertEqual(r_llm.returncode, 64)
+        self.assertIn("accepted:", r_llm.stderr)
 
 
 if __name__ == "__main__":

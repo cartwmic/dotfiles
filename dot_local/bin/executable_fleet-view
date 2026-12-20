@@ -257,7 +257,7 @@ def _load_fleet_sources():
 
 
 def is_lead(thread):
-    """A top-level thread on the lead seat for the CLI fallback path; the SQLite path classifies leads inside fleet_sources.read_threads_db."""
+    """A top-level thread on the lead seat for the explicit FLEET_VIEW_T3 test hook only; real reads classify leads in fleet_sources.is_lead_thread (createdBy == 'agent' only; person-started threads excluded per ledger decision 6329)."""
     return thread.get("providerInstanceId") == LEAD_INSTANCE and not thread.get("parentThreadId") and thread.get("createdBy") != "system"
 
 
@@ -275,6 +275,16 @@ def thread_state(thread, now):
     return idle if status == "completed" else "%s, %s" % (status, idle)
 
 
+def format_refusal_note(ref):
+    """Format a land refusal record into a short inline suffix for an open PR."""
+    if not isinstance(ref, dict):
+        return ""
+    stage = ref.get("failed_stage") or "land"
+    raw_why = re.sub(r"^Address review findings for #\d+[:\s]+", "", ref.get("reason") or "")
+    why = one_line(raw_why, 60)
+    return " (land refused at %s%s)" % (stage, ": " + why if why else "")
+
+
 def pull_requests(thread, refusals=None):
     """A lead's open pull requests as links (with latest repo-qualified land refusal reason if known); else bare count."""
     found = []
@@ -285,10 +295,7 @@ def pull_requests(thread, refusals=None):
             repo = p.get("repository") or ""
             ref = refusals.get((repo, num)) if (refusals and repo) else None
             if ref:
-                stage = ref.get("failed_stage") or "land"
-                raw_why = re.sub(r"^Address review findings for #\d+[:\s]+", "", ref.get("reason") or "")
-                why = one_line(raw_why, 60)
-                item += " (land refused at %s%s)" % (stage, ": " + why if why else "")
+                item += format_refusal_note(ref)
             found.append(item)
     if found:
         return "open PR%s %s" % ("" if len(found) == 1 else "s", ", ".join(found))
@@ -624,8 +631,8 @@ def build(data, now, needs_you_above=False, show_all=False):
     refusals = actions.get("latest_refusal") or {}
     by_id = {t["threadId"]: t for t in data["threads"]}
     extra = {t["threadId"]: t for t in data.get("extra_threads", []) if t["threadId"] not in by_id}
-    # SQLite rows are already structurally classified by fleet_sources.read_threads_db at the boundary.
-    leads = list(by_id.values()) + list(extra.values()) if sqlite_mode else [t for t in list(by_id.values()) + list(extra.values()) if is_lead(t)]
+    # Adapters classify leads and set `parked` and `actions` before build().
+    leads = [t for t in list(by_id.values()) + list(extra.values()) if t.get("is_lead", is_lead(t))]
     open_lead_ids = {t["threadId"] for t in leads if not t.get("settled")}
     keys = data.get("plane_keys", {})
     open_items = data.get("open_items") or {}
@@ -662,10 +669,10 @@ def build(data, now, needs_you_above=False, show_all=False):
         return parse_time(thread.get("updatedAt")) or now
 
     open_leads = sorted((t for t in leads if not t.get("settled")), key=updated, reverse=True)
-    if sqlite_mode:
-        fresh = [t for t in open_leads if not t.get("parked")]
-    else:
-        fresh = [t for t in open_leads if now - updated(t) <= IDLE_FOLD or under.get(t["threadId"])]
+    fresh = [
+        t for t in open_leads
+        if (not t["parked"] if "parked" in t else (now - updated(t) <= IDLE_FOLD or under.get(t["threadId"])))
+    ]
     folded = [t for t in open_leads if t not in fresh]
     open_lines = []
     for thread in fresh:
@@ -745,6 +752,8 @@ def build(data, now, needs_you_above=False, show_all=False):
         "closed_24h": len(closed),
         "merged_24h": len(merged),
     }
+    if "refused" in actions:
+        counts["refused_24h"] = len(actions["refused"])
     if data.get("open_items_present"):
         counts["open_items"] = len(open_items)
         counts["open_items_unmatched_paused"] = unmatched_paused
@@ -776,11 +785,11 @@ def build(data, now, needs_you_above=False, show_all=False):
             where = by_id.get(tid) or extra.get(tid) or {}
             out += ["- %s → %s" % (run_line(r, keys), link(where.get("title") or tid or "(thread unknown)", where.get("link"))) for r in rs]
     out += ["", "**Closed, last 24 h**"]
-    if sqlite_mode:
-        action_refused = len(actions.get("refused") or [])
+    if "refused" in actions:
+        action_refused = len(actions["refused"])
         out.append(
-            "%d lead%s closed · %d merged · %d refused"
-            % (len(closed), "" if len(closed) == 1 else "s", len(merged), action_refused)
+            "%d lead%s closed · %d merged · %d refused · %d built · %d ended without finishing"
+            % (len(closed), "" if len(closed) == 1 else "s", len(merged), action_refused, len(built), len(changes) - len(built))
         )
     else:
         out.append(
@@ -805,6 +814,8 @@ def build(data, now, needs_you_above=False, show_all=False):
         out += ["", "(Project %s could not be read; its leads are missing from this list.)" % project]
     if data.get("open_items_error"):
         out += ["", "(open-items.json could not be read: %s; ages from it are not shown.)" % one_line(data["open_items_error"], 120)]
+    if data.get("actions_error"):
+        out += ["", "(actions.jsonl could not be read: %s; merged/refused counts may be incomplete.)" % one_line(data["actions_error"], 120)]
     return "\n".join(out) + "\n", counts
 
 
@@ -843,15 +854,10 @@ def read_open_items(path):
     return parse_open_items(raw)
 
 
-def coordinator_dir():
-    given = os.environ.get("FLEET_VIEW_COORDINATOR_DIR")
-    if given:
-        return Path(given)
-    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "coordinator"
-
-
 def gather_sqlite(now, db_path, fs):
     """Fast all-project read via workflow_clients/fleet_sources.py (statev2.sqlite?mode=ro + actions.jsonl)."""
+    if not Path(db_path).is_file():
+        raise Failure("statev2.sqlite missing: %s" % db_path)
     coordinator = None
     try:
         coordinator = (state_dir() / "coordinator-thread-id").read_text(encoding="utf-8").strip() or None
@@ -869,13 +875,16 @@ def gather_sqlite(now, db_path, fs):
         raise Failure("statev2.sqlite: %s" % error) from error
     linked_threads = set(db_res["run_threads"].values())
     for t in db_res["threads"]:
+        t["is_lead"] = True
         t["parked"] = fs.is_parked_lead(t, now, has_active_run=t["threadId"] in linked_threads, idle_fold=IDLE_FOLD)
+    for t in db_res["closed_leads"]:
+        t["is_lead"] = True
     all_threads = db_res["threads"] + db_res["closed_leads"]
     hq_threads = {
         t["threadId"] for t in all_threads
         if str(t.get("workspaceRoot") or "").rstrip("/").endswith("coordinator-workspace")
     }
-    coord = coordinator_dir()
+    coord = fs.coordinator_dir("FLEET_VIEW_COORDINATOR_DIR")
     actions, actions_error = fs.read_actions(coord / "actions.jsonl", cutoff)
     keys = {}
     for run in db_res["active_runs"]:
@@ -893,7 +902,7 @@ def gather_sqlite(now, db_path, fs):
         "actions_error": actions_error,
         "threads": all_threads,
         "extra_threads": [],
-        "runs": db_res["active_runs"],
+        "runs": db_res["active_runs"] + db_res.get("changes_ended", []),
         "questions": db_res["questions"],
         "run_threads": db_res["run_threads"],
         "last_messages": db_res["last_messages"],
@@ -910,11 +919,13 @@ def gather_sqlite(now, db_path, fs):
 
 
 def gather(now):
-    """Every read: direct read-only SQLite via fleet_sources.py by default; CLI fallback when FLEET_VIEW_T3 is explicitly set without FLEET_VIEW_T3_DB."""
+    """Every read: direct read-only SQLite via fleet_sources.py by default (fails closed if missing); CLI hook only when FLEET_VIEW_T3 is explicitly set without FLEET_VIEW_T3_DB."""
     db_env = os.environ.get("FLEET_VIEW_T3_DB")
     t3_env = os.environ.get("FLEET_VIEW_T3")
-    fs = _load_fleet_sources()
-    if fs is not None and (db_env or (not t3_env and fs.DEFAULT_DB.is_file())):
+    if db_env or not t3_env:
+        fs = _load_fleet_sources()
+        if fs is None:
+            raise Failure("fleet_sources.py not found")
         return gather_sqlite(now, Path(db_env) if db_env else fs.DEFAULT_DB, fs)
     projects = [str(Path(p).expanduser()) for p in (os.environ.get("FLEET_VIEW_PROJECTS") or ":".join(PROJECTS)).split(":") if p]
     failed = []
