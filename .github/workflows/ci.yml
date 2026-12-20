@@ -258,7 +258,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
     # Temporary during the hosted macOS arm64 capacity outage: Intel runners start while arm64 ones wait.
     # Revert to macos-latest when its arm64 capacity recovers (revert this squash commit).
     runs-on: macos-15-intel
@@ -292,12 +292,12 @@ jobs:
       # of the pooled suites (runs none) and fails on one that no command selects, or that two do.
       - name: Every test of the pooled suites is in the pool once
         run: python3 scripts/mise-tests-cover.py
-      # Keep each golden family on one runner so the comparison is complete even on a failed-only rerun.
+      # Each runner checks the golden records for its own test classes, including on failed-only reruns.
       # tests/mise includes one expectedFailure (termux palette extra-keys label).
       - name: macOS suites at once (mise, instances, work-mac-instances, launchd-reload, spotlight-workshop, agent-scratch, agent-events, profiles, t3-hub, hub, pnpm-store, agent-browser, agent-docker)
         env:
           MISE_TESTS_SHARD: ${{ matrix.shard }}
-          MISE_TESTS_JOBS: 5
+          MISE_TESTS_JOBS: 3
           # chezmoi (Go) is started a few thousand times here. One Go thread and a lazier GC halve its CPU per start (205 -> 90 ms with the
           # repo as source, same peak memory) on a pool that is CPU-bound; the tests and what they check are unchanged.
           GOMAXPROCS: 1
@@ -347,18 +347,25 @@ jobs:
           python3 -m unittest discover -s tests/t3-hub -p test_codex_seat_instances.py -v
           EOF
       # A change meant to alter either script's output, or a new test in its two test modules, changes the golden on purpose. To regenerate it:
-      # download that shard’s golden-effects-capture artifact of the failed run and run `python3 scripts/golden-effects.py merge <its folder> tests/golden-effects`,
+      # Download the failed captures into one folder, preserving family prefixes. For each passing work-mac shard N (1 or 4), add its records with
+      # scripts/mise-tests-par.py --work-mac-golden N < tests/golden-effects/work-mac.jsonl > <folder>/work-mac.pass-N.jsonl
+      # Run `python3 scripts/golden-effects.py merge <folder> tests/golden-effects`,
       # then read the diff of tests/golden-effects before committing it: every changed record is a changed effect.
       - name: work-profile scripts, golden effects (outputs, commands and files of every run equal tests/golden-effects)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.shard != 3 }}
         env:
-          FAMILY: ${{ matrix.shard == 1 && 'work-mac' || 'work-mode' }}
+          SHARD: ${{ matrix.shard }}
         run: |
           mkdir "$RUNNER_TEMP/expected"
-          cp "tests/golden-effects/$FAMILY.jsonl" "$RUNNER_TEMP/expected/"
+          if [ "$SHARD" = 2 ]; then
+            cp tests/golden-effects/work-mode.jsonl "$RUNNER_TEMP/expected/"
+          else
+            scripts/mise-tests-par.py --work-mac-golden "$SHARD" < tests/golden-effects/work-mac.jsonl > "$RUNNER_TEMP/expected/work-mac.jsonl"
+            test -s "$RUNNER_TEMP/expected/work-mac.jsonl"
+          fi
           python3 scripts/golden-effects.py check "$RUNNER_TEMP/golden-effects" "$RUNNER_TEMP/expected"
       - name: Keep the golden-effects capture when the check fails
-        if: ${{ failure() }}
+        if: ${{ failure() && matrix.shard != 3 }}
         uses: actions/upload-artifact@v7
         with:
           name: golden-effects-capture-${{ matrix.shard }}

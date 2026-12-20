@@ -947,7 +947,7 @@ class PublicComment(unittest.TestCase):
 
 @on_work
 class StatusWrite(unittest.TestCase):
-    """An agent's `gh api` call that writes a commit status is refused on both desktop profiles: `merge-gate/passed` is the proof the merge gate writes, and only the workflow may."""
+    """An agent's `gh api` call that writes a commit status is refused on both desktop profiles: only CI should report its results."""
     REFUSED = ["gh api -X POST repos/cartwmic/x/statuses/0123abc -f state=success -f context=merge-gate/passed", "gh api --method POST repos/o/r/statuses/0123abc -f state=success",
                "gh api -X post repos/o/r/statuses/0123abc -f state=success", "gh api repos/o/r/statuses/0123abc -f state=success", "gh api repos/o/r/statuses/0123abc -F state=success",
                "gh api repos/o/r/statuses/0123abc --input /tmp/s.json", "gh api -X POST repositories/123/statuses/0123abc -f state=success",
@@ -962,13 +962,13 @@ class StatusWrite(unittest.TestCase):
               "echo gh api -X POST repos/o/r/statuses/0123abc", "grep 'repos/o/r/statuses' notes.md", "ci-main-status dotfiles", "ci-main-status --merge-gate dotfiles"]
     PROFILES = ("personal", "axon-work-computer")
 
-    def test_each_spelling_is_refused_on_both_desktop_profiles_and_the_message_names_the_gate(self):
+    def test_each_spelling_is_refused_on_both_desktop_profiles_and_the_message_names_the_status_read(self):
         for profile in self.PROFILES:
             for text in self.REFUSED:
                 with self.subTest(profile=profile, text=text):
                     message = check(text, profile=profile)
-                    self.assertIn("merge-gate/passed", message or "")
-                    self.assertIn("only the gate workflow may write it", message)
+                    self.assertIn("gh api repos/<o>/<r>/commits/<sha>/status", message or "")
+                    self.assertIn("Only CI should report its results", message)
 
     def test_reads_and_every_other_write_pass(self):
         for profile in self.PROFILES:
@@ -1025,7 +1025,7 @@ class StatusWriteRealHook(unittest.TestCase):
                 refused = self.run_hook(profile, "gh api -X POST repos/o/r/statuses/" + "a" * 40 + " -f state=success -f context=merge-gate/passed")
                 self.assertEqual(refused.returncode, 2, refused.stderr)
                 self.assertIn("refused in agent sessions", refused.stderr)
-                self.assertIn("merge-gate/passed", refused.stderr)
+                self.assertIn("gh api repos/<o>/<r>/commits/<sha>/status", refused.stderr)
                 for allowed in ("gh api repos/o/r/commits/" + "a" * 40 + "/statuses", "ci-main-status dotfiles", "gh pr merge 5"):
                     self.assertNotIn("commit status", self.run_hook(profile, allowed).stderr, allowed)
 

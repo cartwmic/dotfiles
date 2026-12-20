@@ -7,7 +7,7 @@ from decimal import Decimal
 from html.parser import HTMLParser
 from pathlib import PurePath
 
-from vouch.vouch_rules import fingerprint
+from vouch.vouch_rules import fingerprint, same_person
 
 CITE = re.compile(r"(?<![\w:/.-])([~\w./@+-]+):(\d+)(?:[-–](\d+))?(?!\w)")
 QUOTE = re.compile(r'"([^"\n]+)"|“([^”\n]+)”')
@@ -264,12 +264,37 @@ def cached_sections(receipt, previous, judgments):
             if i in eligible and previous["sections"][i] == digest]
 
 
+_FAMILIES = {
+    "openai": re.compile(r"\b(?:openai|gpt|codex|astra|o[0-9]+)\b"),
+    "anthropic": re.compile(r"\b(?:anthropic|claude|opus|sonnet|haiku)\b"),
+    "google": re.compile(r"\b(?:google|gemini|neon|hydrogen)\b"),
+}
+
+
+def model_family(value):
+    """A model ID or free-form label must identify exactly one family."""
+    label = same_person(value)
+    families = [name for name, pattern in _FAMILIES.items() if pattern.search(label)]
+    return families[0] if len(families) == 1 else None
+
+
+def independent_models(writer_model, writers, candidates):
+    author = model_family(writer_model)
+    if not author:
+        return []
+    excluded = {author, None} | {model_family(w) for w in writers}
+    return [model for model in candidates if model_family(model) not in excluded]
+
+
 def validate_judgments(receipt, judgments, writers):
     if not isinstance(judgments, dict) or set(judgments) != {"precision", "recall"}:
         raise ValueError("Expected precision and recall")
-    readers = set(writers)
+    readers = {same_person(w) for w in writers}
     for name, j in judgments.items():
-        reader = j["reader"].strip().lower()
+        reader = same_person(j["reader"])
+        model = same_person(j.get("model"))
+        if not independent_models(receipt.get("writer_model"), writers, [model]):
+            raise ValueError(f"{name}: choose a reviewer outside the writer's model family")
         if not reader or reader in readers or j["file_sha256"] != receipt["sha256"]:
             raise ValueError(f"{name}: reader or reviewed bytes do not match")
         readers.add(reader)
@@ -288,5 +313,5 @@ def validate_judgments(receipt, judgments, writers):
         if not findings and cleared != set(receipt["sections"]):
             raise ValueError(f"{name}: incomplete report coverage")
         yield dict(t="check", kind="judgment", check=name, passed=not findings,
-                   by=reader, fp=receipt["sha256"], submission=receipt["submission"],
+                   by=reader, model=model, fp=receipt["sha256"], submission=receipt["submission"],
                    cleared=sorted(cleared), findings=findings)

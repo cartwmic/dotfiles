@@ -12,7 +12,7 @@ helper, 2 for arguments the gate cannot read): the gate never passes on an error
 Every deferred finding in the body must also name a live Plane work item: a line starting with `DEFER` must read exactly `DEFER (PROJ-N): text` (fenced code and inline code spans are
 ignored, list and quote marks and bold are stripped, `DEFERRED` and a lowercase `defer` are not deferrals), and each key is read with `plane-item show KEY --no-comments`: exit 3 (no such item)
 refuses as `defer-plane-key`, a Done or Cancelled item as `defer-closed`, a malformed line as `defer-malformed`, and Plane that cannot be read (any other exit) as `defer-unverified`: a
-deferral never passes on a key nobody could check. The same grammar runs on review replies in workflow_clients/plane-lifecycle.ts (tests/t3-workflows/defer_cases.json drives both).
+deferral never passes on a key nobody could check.
 
 `Plane: none` (or no Plane line at all) is accepted for one thing only: a script-made pin or release PR, found by its title, its head branch and every changed file together, from the
 pull request itself (so only where a PR exists: the `REPO PR` forms). The four kinds are written below (PIN_KINDS); a normal PR with `Plane: none` is refused. Every use is logged as `exempt`.
@@ -179,7 +179,7 @@ CLOSED_GROUPS = ("completed", "cancelled")
 
 
 def parse_deferrals(text):
-    """(valid [(KEY, text)], invalid [(line, reason)]): the same grammar as parseDeferrals in workflow_clients/plane-lifecycle.ts (tests/t3-workflows/defer_cases.json drives both)."""
+    """(valid [(KEY, text)], invalid [(line, reason)]). See tests/t3-workflows/defer_cases.json."""
     plain = re.sub(r"^(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\1[^\n]*$", "", text, flags=re.M)
     plain = re.sub(r"`[^`\n]*`", "", re.sub(r"^(`{3,}|~{3,})[^\n]*\n[\s\S]*$", "", plain, count=1, flags=re.M))
     valid, invalid = [], []
