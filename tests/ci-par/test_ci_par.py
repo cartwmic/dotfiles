@@ -462,6 +462,13 @@ class LinuxPoolsTest(unittest.TestCase):
         self.assertEqual(rc, 1, text)
         self.assertIn("FAIL tests/t3-workflows: boom", text)
 
+        def unexpected_wf(n, emit=print):
+            raise KeyError("bad record")
+
+        rc, text = invoke(unexpected_wf, lambda args, change: 0)
+        self.assertEqual(rc, 1, text)
+        self.assertIn("FAIL tests/t3-workflows: KeyError:", text)
+
         rc, text = invoke(lambda n, emit=print: None, lambda args, change: 1)
         self.assertEqual(rc, 1, text)
 

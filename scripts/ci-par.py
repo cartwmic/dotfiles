@@ -341,8 +341,9 @@ def linux_pools(specs):
     # seat-models, ci-par and rules (~81s summed), so sharing the tail balances all four.
     order = (9, 10, 11)
     shared = (9, 10, 11, 6)
+    heavy_first = 4 * len(order)
     for i, spec in enumerate(rest):
-        target = order[i % len(order)] if i < 12 else shared[(i - 12) % len(shared)]
+        target = order[i % len(order)] if i < heavy_first else shared[(i - heavy_first) % len(shared)]
         pools[target].append(spec)
     if sorted(s for group in pools.values() for s in group) != sorted(set(specs) - {SHARD_DIR}):
         raise ValueError("Linux pool assignment does not cover the suite list exactly once")
@@ -579,6 +580,7 @@ def main():
     wf_thread = None
     wf_lines = []
     wf_error = []
+    wf_done = [False]
     if pool_shard:
         if change or pool_shard not in {f"{n}/{LINUX_LEGS}" for n in range(1, LINUX_LEGS + 1)}:
             ap.error(f"invalid CI_POOL_SHARD: {pool_shard}")
@@ -592,7 +594,8 @@ def main():
             def _run_wf():
                 try:
                     run_workflow_shard(WORKFLOW_LEGS[leg], emit=wf_lines.append)
-                except (ValueError, ShardFail, RuntimeError) as exc:
+                    wf_done[0] = True
+                except BaseException as exc:
                     wf_error.append(exc)
             wf_thread = threading.Thread(target=_run_wf)
             wf_thread.start()
@@ -615,8 +618,9 @@ def main():
             wf_thread.join()
     for line in wf_lines:
         print(line)
-    if wf_error:
-        print(f"FAIL {SHARD_DIR}: {wf_error[0]}")
+    if wf_error or (wf_thread is not None and not wf_done[0]):
+        err = wf_error[0] if wf_error else "workflow shard exited without completing"
+        print(f"FAIL {SHARD_DIR}: {type(err).__name__}: {err}" if wf_error and not isinstance(err, (ValueError, ShardFail, RuntimeError)) else f"FAIL {SHARD_DIR}: {err}")
         return 1
     return pool_rc
 
