@@ -70,6 +70,7 @@ class Runs:
 
     def run(self, command, real=False):
         env = {k: v for k, v in os.environ.items() if k not in ENV_DROP}
+        env["LAND_RAW_MERGE"] = "0"  # Exercise the underlying merge gates and route-specific refusals.
         env.update(AGENT_HARNESS_GUARD_LOG=str(self.guard_log), AGENT_HARNESS_COORDINATOR_REPO=str(self.coordinator), PATH=f"{self.bin}{os.pathsep}{env.get('PATH', '')}")
         payload = {"tool_name": "Bash", "cwd": str(self.repo), "tool_input": {"command": command}}
         script = self.hooks / "refuse_pattern_kill.py"

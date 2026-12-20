@@ -602,6 +602,21 @@ def gh_surface_missing(command, raw):
     return GH_SURFACE_MISSING
 
 
+def requires_land_review(repo):
+    """Only an affirmative main protection requirement switches the hook to land."""
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+", repo) or repo.split("/")[1] in (".", ".."):
+        return False
+    try:
+        result = subprocess.run(["gh", "api", "repos/%s/branches/main/protection/required_status_checks" % repo],
+                                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=5)
+        if result.returncode:
+            return False
+        data = json.loads(result.stdout)
+        return "land/reviewed" in (data.get("contexts") or []) or any(c.get("context") == "land/reviewed" for c in (data.get("checks") or []))
+    except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError, TypeError):
+        return False
+
+
 def bash_rules_message(command, raw):
     """The refusal from the bash_rules module (sleep-poll, heredoc, kube context, merge, PR body, local docker, heavy jobs in the pod, git stash, live-checkout git), else None. Any error allows the command."""
     try:
@@ -618,7 +633,7 @@ def bash_rules_message(command, raw):
         run_id, adapter = hook_session(raw)
         ctx = bash_rules.Context(tool=tool, profile=load_profile(os.environ, here), env=dict(os.environ), cwd=cwd or os.getcwd(),
                                  container=load_container(os.environ, here), coordinator_repo=load_coordinator_repo(os.environ, here),
-                                 run=run_id, door=load_door(os.environ, here, run_id, adapter),
+                                 requires_land_review=requires_land_review, run=run_id, door=load_door(os.environ, here, run_id, adapter),
                                  note=lambda rule, matched, extra: log_refusal(rule, tool, os.environ, cwd or os.getcwd(), matched, extra, action="override"))
         found = bash_rules.refusal(command, ctx)
         if not found:

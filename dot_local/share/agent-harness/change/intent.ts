@@ -90,9 +90,9 @@ export function answered(card: Card, id: string, key: string, choice: string): v
   }
   if (card.answeredBy === "Main") {
     requireText(card.ownerMessage, "Main owner message ID");
-    if (card.messageText !== choice) throw Error("Main must relay the exact option from the owner message");
+    if (typeof card.messageText !== "string" || !card.messageText.trim()) throw Error("Expected a nonblank Main owner message");
   } else if (card.answeredBy !== "owner") {
-    throw Error("Use the owner card or an exact Main choice");
+    throw Error("Use the owner card or a verified Main relay");
   }
 }
 

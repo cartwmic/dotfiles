@@ -35,13 +35,34 @@ if Path(sys.argv[0]).name == "t3":
     assert args[:3] == ["workflow", "start", "decision"]
     Path("decision").write_text(args[args.index("--input") + 1])
     key = args[args.index("--key") + 1]
-    emit({"runId": "reserved" if key.startswith("land-intent-reserved-") else "card"})
+    if key.startswith("land-intent-reserved-"):
+        emit({"runId": "reserved"})
+    # Each distinct intent opens its own card, even for a batch answer.
+    ids = Path("decision-ids")
+    cards = json.loads(ids.read_text()) if ids.exists() else {}
+    cards.setdefault(key, "card" if not cards else "card-" + str(len(cards) + 1))
+    ids.write_text(json.dumps(cards))
+    emit({"runId": cards[key]})
 
 if args[:2] == ["repo", "view"]:
     print("cartwmic/dotfiles")
     sys.exit()
 data = json.loads(Path("snapshot").read_text())
+if Path(sys.argv[0]).name == "plane-item":
+    assert args == ["exists", "AGENT-467"]
+    sys.exit(1 if data["fault"] == "plane" else 0)
+if args[:2] == ["pr", "view"]:
+    emit(data[args[2]])
 if args[0] == "api":
+    if args[1] == "graphql":
+        assert "reviewThreads" in " ".join(args)
+        if data["fault"] == "threads-unavailable":
+            emit({"errors": [{"message": "failed"}]})
+        blocked = data["fault"] == "threads" or (data["fault"] == "integration-threads" and "pr=9" in args)
+        emit({"data": {"repository": {"pullRequest": {"reviewThreads": {
+            "nodes": [{"isResolved": not blocked}], "pageInfo": {"hasNextPage": False}}}}}})
+    if args[-1] == ".private":
+        emit(False)
     if args[1] == "--paginate":
         if "/issues/" in args[2] and data["fault"] == "unread":
             emit([{"id": 5, "body": "please read", "user": {"login": "owner"}}])
@@ -55,7 +76,24 @@ if args[0] == "api":
             emit({"sha": original})
         emit({"sha": data["base"]})
     if route == "branches/main/protection/required_status_checks":
-        emit({"contexts": ["build", "test", "land/reviewed"]})
+        if data["fault"] == "plan-limit":
+            print("gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)", file=sys.stderr)
+            sys.exit(1)
+        if data["fault"] == "network":
+            print("gh: connection failed", file=sys.stderr)
+            sys.exit(1)
+        if data["fault"].startswith("unprotected") or data["fault"] == "forbidden":
+            code = 403 if data["fault"] == "forbidden" else 404
+            print("gh: request failed (HTTP %d)" % code, file=sys.stderr)
+            sys.exit(1)
+        if data["fault"] == "protection-changed":
+            data["fault"] = "non-strict"
+            Path("snapshot").write_text(json.dumps(data))
+            emit({"contexts": ["build", "test", "land/reviewed"], "strict": True})
+        checks = {"contexts": ["build", "test", "land/reviewed"]}
+        if data["fault"] != "missing-strict":
+            checks["strict"] = data["fault"] != "non-strict"
+        emit(checks)
     if route.startswith("pulls/"):
         emit(data[route.split("/")[1]])
     if route.startswith("statuses/"):
@@ -67,6 +105,30 @@ if args[0] == "api":
         emit({})
     if route.startswith("commits/"):
         head = route.split("/")[1]
+        if data["fault"] == "unprotected-empty":
+            if "/statuses?" in route:
+                emit([[]])
+            if "check-runs" in route:
+                emit([{"check_runs": []}])
+        if data["fault"] == "unprotected-delayed" and ("/statuses?" in route or "check-runs" in route):
+            # The two source heads advertise distinct signals. The integration starts empty,
+            # then gets one check, both checks, and finally the commit status.
+            first, second = (data[k]["head"]["sha"] for k in ("7", "8"))
+            integration = head == data["9"]["head"]["sha"]
+            if integration and "check-runs" in route:
+                data["round"] = data.get("round", 0) + 1
+                Path("snapshot").write_text(json.dumps(data))
+            step = data.get("round", 0)
+            if "/statuses?" in route:
+                emit([[{"context": "external", "state": "success"}]] if head == second or (integration and step >= 4) else [[]])
+            names = ["build"] if head == first else ["test"] if head == second else ["build", "test"][:max(0, step - 1)]
+            runs = [{"name": name, "head_sha": head, "status": "completed", "conclusion": "success"} for name in names]
+            if head == first or (integration and step >= 2):
+                runs.append({**data["conditionalCheck"], "head_sha": head, "status": "completed"})
+            emit([{"check_runs": runs}])
+        if "/statuses?" in route:
+            state = "failure" if data["fault"] == "unprotected-status" else "success"
+            emit([[{"context": "external", "state": state}], [{"context": "external", "state": "failure"}]])
         if "check-runs" in route:
             assert "--paginate" in args and "--slurp" in args
             reads = data.get("reads", 0)
@@ -79,7 +141,7 @@ if args[0] == "api":
             pages = [{"check_runs": [{"app": {"slug": "github-actions"}, "name": name,
                       "status": "in_progress" if pending else "completed",
                       "head_sha": "0" * 40 if data["fault"] == "wrong-head" else head,
-                      "conclusion": None if pending else "failure" if data["fault"] == "red" else "success"}]}
+                      "conclusion": None if pending else "failure" if data["fault"] in ("red", "unprotected-red") else "success"}]}
                      for name in names]
             pages[0]["check_runs"].append({"name": "land/reviewed", "status": "queued",
                                            "app": {"slug": "github-actions"}, "head_sha": head})
