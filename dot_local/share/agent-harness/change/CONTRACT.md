@@ -130,15 +130,20 @@ to print that change's log records in append order.
      (`cache: "miss"`, `cache_reason`).
    - `stage: "notify"`, `action: "end-notice"`,
      `outcome: "sent" | "failed" | "skipped"` (carries `run_outcome`,
-     `merged: false`, `summary`, `thread_id`, `thread_source`, and when
-     available `route` and `detail`). Non-merge notices are fired after
-     `body` returns a non-merge outcome and from `onEnd` only for terminal
-     `cancelled` or `failed` outcomes (never on `agent.try` fiber suspend
-     or `completed`). Before sending, `notifyNonMerge` checks
-     `actions.jsonl` for an existing `stage: "merge", outcome: "ok",
-     step: "merge"` (or `stage: "result", outcome: "merged" | "approved"`)
-     row for that run ID so a post-merge cancel or failure during cleanup
-     or receipt never sends a retry-land notice.
+     `merged: false | "unknown"`, `summary`, `thread_id`, `thread_source`,
+     and when available `merge_lookup_error`, `route`, and `detail`).
+     Non-merge notices are fired after `body` returns a non-merge outcome
+     and from `onEnd` only for terminal `cancelled` or `failed` outcomes
+     (never on `agent.try` fiber suspend or `completed`). Before sending,
+     `notifyNonMerge` checks `actions.jsonl` via pure
+     `mergeStatusFromLines` for that run ID: `action: "land", stage: "merge",
+     outcome: "ok", step: "merge"`, or `action: "land", stage: "result",
+     outcome: "merged"` with a 40-hex `merge_sha`, or
+     `action: "owner-override", stage: "result", outcome: "approved"` with a
+     40-hex `merge_sha`. An `ENOENT` log means `unmerged`; non-`ENOENT` read
+     errors or corrupt/non-object lines matching the run ID yield
+     `status: "unknown"`, logging `merged: "unknown"` with
+     `merge_lookup_error` and warning to check GitHub before retrying.
    Code derives the terminal action: all `dismiss` continues through normal
    gates with no extra owner card; any `fix` refuses listing the fixes; any
    `unsure` (even alongside `fix`) escalates once to the pinned Coordinator

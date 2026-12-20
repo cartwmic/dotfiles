@@ -521,35 +521,66 @@ function clients(p: Payload) {
   return { principlesFile, diffFile, packetFile, git, gitRaw, api, gh, evidence, helper, pin, load, comments, current, save, cached, buildPathLineChecker, protection, ci, compose, integrate, cleanup, premerge, merge };
 }
 
-function wasMerged(runId: string | undefined): boolean {
-  if (!runId) return false;
-  const state = path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "coordinator");
-  try {
-    const lines = fs.readFileSync(path.join(state, "actions.jsonl"), "utf8").split("\n");
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i];
-      if (!line || !line.includes(runId)) continue;
-      try {
-        const row = JSON.parse(line) as Record<string, unknown>;
-        if (row.run !== runId) continue;
-        if (row.action === "land" && row.stage === "merge" && row.outcome === "ok" && row.step === "merge") return true;
-        if (row.stage === "result" && (row.outcome === "merged" || row.outcome === "approved")) return true;
-      } catch { /* skip partial line */ }
+export type MergeLookup = { status: "merged" | "unmerged" | "unknown"; detail?: string };
+
+export function mergeStatusFromLines(lines: string[], runId: string): MergeLookup {
+  let corrupt = false;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    if (!line || !line.includes(runId)) continue;
+    let parsed: unknown;
+    try { parsed = JSON.parse(line); } catch {
+      corrupt = true;
+      continue;
     }
-  } catch { /* no action log yet */ }
-  return false;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      corrupt = true;
+      continue;
+    }
+    const row = parsed as Record<string, unknown>;
+    if (row.run !== runId) continue;
+    const validSha = typeof row.merge_sha === "string" && /^[a-f0-9]{40}$/.test(row.merge_sha);
+    if (row.action === "land" && row.stage === "merge" && row.outcome === "ok" && row.step === "merge") {
+      return { status: "merged" };
+    }
+    if (row.action === "land" && row.stage === "result" && row.outcome === "merged" && validSha) {
+      return { status: "merged" };
+    }
+    if (row.action === "owner-override" && row.stage === "result" && row.outcome === "approved" && validSha) {
+      return { status: "merged" };
+    }
+  }
+  return corrupt ? { status: "unknown", detail: "corrupt-action-log-line" } : { status: "unmerged" };
+}
+
+function mergeStatusForRun(runId: string | undefined): MergeLookup {
+  if (!runId) return { status: "unmerged" };
+  const state = path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "coordinator");
+  let text: string;
+  try {
+    text = fs.readFileSync(path.join(state, "actions.jsonl"), "utf8");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code || "unknown";
+    if (code === "ENOENT") return { status: "unmerged" };
+    return { status: "unknown", detail: "read-error:" + code };
+  }
+  return mergeStatusFromLines(text.split("\n"), runId);
 }
 
 async function notifyNonMerge(p: Payload, runId: string | undefined, outcome: string, detail: string) {
-  if (wasMerged(runId)) return;
+  const mergeState = mergeStatusForRun(runId);
+  if (mergeState.status === "merged") return;
   const ownerRun = (bin: string, args: string[], opts: { timeout: number; input?: string }) =>
     runCommand(bin, args, { ...opts, cwd: p.projectPath });
   const notify = readThreadId(p.notifyThreadId);
   const noticeStart = Date.now();
+  const nextLine = mergeState.status === "unknown"
+    ? "Next: merge status unknown (" + mergeState.detail + ") — check GitHub before retrying land. Replay: change replay " + p.change_id
+    : "Next: inspect refusal/error and retry land. Replay: change replay " + p.change_id;
   const summary = [
     "Repo: " + p.repo + " PRs: " + p.prs.join(", "),
-    detail || "run did not complete before merge",
-    "Next: inspect refusal/error and retry land. Replay: change replay " + p.change_id,
+    detail || (mergeState.status === "unknown" ? "merge status unknown (" + mergeState.detail + ")" : "run did not complete before merge"),
+    nextLine,
   ].join(" | ");
   const res = await endNoticeOnce(ownerRun, "land", runId, {
     run: p.change_id,
@@ -568,7 +599,8 @@ async function notifyNonMerge(p: Payload, runId: string | undefined, outcome: st
       repo: p.repo,
       prs: p.prs,
       run_outcome: outcome,
-      merged: false,
+      merged: mergeState.status === "unknown" ? "unknown" : false,
+      ...(mergeState.detail ? { merge_lookup_error: mergeState.detail } : {}),
       summary,
       thread_id: notify.threadId,
       thread_source: notify.source,

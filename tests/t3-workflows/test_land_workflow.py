@@ -1163,16 +1163,38 @@ await endOfRun('land', failPayload, 'failed', 'fail-run-1');
 assert.equal(threadSends().length, 1);
 assert.equal(threadSends()[0].thread, 'lead-thread-susp');
 assert.match(threadSends()[0].body, /ended: failed/);
-// Cancel/failure AFTER merge succeeds (e.g. during cleanup or receipt) must NOT send a retry-land notice.
-script.suspendAt = null;
-const mergedRun = await land('', [7], '', { notifyThreadId: 'lead-thread-susp' });
-assert.equal(mergedRun.outcome, 'merged', JSON.stringify(mergedRun));
-assert.equal(mergedRun.sends.length, 0);
-const mergeRunId = mergedRun.trace.find(r => r.step === 'merge').run;
+// Pure mergeStatusFromLines predicate checks.
+const { mergeStatusFromLines } = loadScenarioTs(path.join(wfDir, 'land.ts'));
+const fullSha = 'a'.repeat(40);
+assert.equal(mergeStatusFromLines([JSON.stringify({ run: 'r1', action: 'land', stage: 'merge', outcome: 'ok', step: 'merge' })], 'r1').status, 'merged');
+assert.equal(mergeStatusFromLines([JSON.stringify({ run: 'r1', action: 'land', stage: 'result', outcome: 'merged', merge_sha: fullSha })], 'r1').status, 'merged');
+assert.equal(mergeStatusFromLines([JSON.stringify({ run: 'r1', action: 'owner-override', stage: 'result', outcome: 'approved', merge_sha: fullSha })], 'r1').status, 'merged');
+assert.equal(mergeStatusFromLines([JSON.stringify({ run: 'r1', action: 'land', stage: 'result', outcome: 'approved', merge_sha: fullSha })], 'r1').status, 'unmerged');
+assert.equal(mergeStatusFromLines([JSON.stringify({ run: 'r1', action: 'owner-override', stage: 'result', outcome: 'approved', merge_sha: 'short' })], 'r1').status, 'unmerged');
+assert.equal(mergeStatusFromLines([JSON.stringify({ run: 'r1', action: 'land', stage: 'result', outcome: 'merged' })], 'r1').status, 'unmerged');
+assert.equal(mergeStatusFromLines(['{broken r1'], 'r1').status, 'unknown');
+assert.equal(mergeStatusFromLines(['"r1"'], 'r1').status, 'unknown');
+assert.equal(mergeStatusFromLines(['{broken other'], 'r1').status, 'unmerged');
+// Cancel/failure when ONLY stage=merge, outcome=ok, step=merge exists (before receipt) must suppress retry notice.
+const logFile = path.join(dir, 'actions.jsonl');
+fs.appendFileSync(logFile, JSON.stringify({ ts: '2026-12-20T00:00:00Z', change_id: 'pm-1', action: 'land', stage: 'merge', outcome: 'ok', duration_ms: 1, run: 'merge-no-receipt', repo, prs: [7], step: 'merge' }) + '\n');
 fs.rmSync(t3SendLog, { force: true });
-await endOfRun('land', { ...payload, change_id: 'post-merge' }, 'cancelled', mergeRunId);
-await endOfRun('land', { ...payload, change_id: 'post-merge' }, 'failed', mergeRunId);
-assert.equal(threadSends().length, 0, 'already-merged run must never send a non-merge retry notice');
+await endOfRun('land', { ...payload, change_id: 'pm-1' }, 'cancelled', 'merge-no-receipt');
+await endOfRun('land', { ...payload, change_id: 'pm-1' }, 'failed', 'merge-no-receipt');
+assert.equal(threadSends().length, 0, 'merge-step-ok without receipt must suppress non-merge retry notice');
+// Non-ENOENT action log read error must warn merge status unknown instead of blind retry.
+const savedXdg = process.env.XDG_STATE_HOME;
+const badState = path.join(tmpRoot, 'bad-state');
+fs.mkdirSync(path.join(badState, 'coordinator', 'actions.jsonl'), { recursive: true });
+process.env.XDG_STATE_HOME = badState;
+fs.rmSync(t3SendLog, { force: true });
+try {
+  await endOfRun('land', { ...payload, change_id: 'eisdir-1' }, 'cancelled', 'eisdir-run-1');
+  assert.equal(threadSends().length, 1);
+  assert.match(threadSends()[0].body, /merge status unknown \(read-error:EISDIR\)/);
+} finally {
+  process.env.XDG_STATE_HOME = savedXdg;
+}
 """)
 
 
