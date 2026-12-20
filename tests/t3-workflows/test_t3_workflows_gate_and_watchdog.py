@@ -36,6 +36,96 @@ same([asks.length, sends().length - before, calls(triageCalls).length], [0, 0, 0
 same(wdRows().filter(r => r.action === 'watchdog-delivery').length, 0, 'no attempted delivery');
 """ + WATCHDOG_END)
 
+    def test_only_ledger_timeouts_without_other_faults_can_be_silent(self):
+        run_harness("ledger-timeout-rule", r"""
+const timeout = 'source-error thread-read ledger:task-1: thread show timed out';
+const scan = {details:[timeout,timeout], sourceErrors:2, readbackFailures:0, cardReadbackFailures:0,
+  mainAlerts:0, agentCheckErrors:0, notifyFailures:0, cardNoticeFailures:0};
+const quiet = fields => watchdogMod.onlyLedgerTimeouts({...scan, ...fields});
+same(quiet({}), true, 'repeated ledger reads');
+same(quiet({sourceErrors:1,details:[timeout]}), false, 'isolated timeout');
+for (const key of ['agentCheckErrors','workflowFailures','crashedRuns','notifyFailures','traceErrors',
+  'planeSyncFailures','planeSyncStale','linksExpiring','missedWakes','incompleteApprovals','mainAlerts',
+  'stalledThreads','threadCheckFailures','orphanSubagents','stewardFaults','livenessFlagged','readbackFailures',
+  'cardNoticeFailures','sourceErrors']) same(quiet({[key]:1}), false, key);
+for (const other of ['source-error ledger: thread show timed out', 'source-error thread-read other: thread show timed out',
+                     timeout+' later', 'source-error thread-read ledger:task-1: permission denied']) {
+  same(quiet({details:[timeout,other]}), false, other);
+}
+console.log(JSON.stringify({ok:true}));
+""")
+
+    def test_ledger_timeout_ticks_log_info_but_mixed_and_escalated_scans_alert(self):
+        run_harness("ledger-timeout-ticks", WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+await runAsync(WD, {});
+const clean = script.journal['scan-recent-logs'];
+const details = [1,2,3,1,2,3].map(id => 'source-error thread-read ledger:task-'+id+': thread show timed out').join('\n');
+const tick = async (extra={}, severity='info', action='ack') => {
+  script.replayJournal = {'scan-recent-logs': {...clean, candidateCount:6, sourceErrors:6, details, ...extra}};
+  fs.writeFileSync(verdictFile, JSON.stringify({...okVerdict, severity, recommended_action:action}));
+  return (await runAsync(WD, {})).result.outcome;
+};
+const before = sends().length;
+same(await tick(), 'info-logged', 'ledger timeouts alone');
+same(await tick({readbackFailures:1,cardReadbackFailures:1,cardNoticeFailures:1}), 'info-logged', 'previous card receipt');
+same([asks.length, sends().length-before, wdRows().filter(r => r.outcome==='info-logged').length], [0,0,2], 'silent ticks');
+same(await tick({details:details.replace('thread show timed out','permission denied')}), 'alerted:ack', 'mixed source errors');
+same(await tick({workflowFailures:1}), 'alerted:ack', 'workflow failure');
+same(await tick({readbackFailures:1}), 'alerted:ack', 'unrelated missing receipt');
+same(await tick({}, 'critical'), 'alerted:ack', 'escalation');
+same(await tick({}, 'info', 'investigate'), 'alerted:ack', 'follow-up requested');
+same(asks.map(a => a.name), Array(5).fill('watchdog-alert'), 'real alerts');
+""" + WATCHDOG_END)
+
+    def test_waiting_alert_suppresses_only_matching_wake_and_card_until_expiry(self):
+        run_harness("waiting-watchdog-alert", WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+await runAsync(WD, {});
+const scan = {...script.journal['scan-recent-logs'], candidateCount:1, sourceErrors:1, details:'source-error ledger: unavailable'};
+script.replayJournal = {'scan-recent-logs':scan};
+const before = sends().length;
+script.suspendAt = name => name === 'watchdog-alert';
+const first = await runUntilSuspended(WD, {});
+same(first.suspended, true, 'waiting');
+const journal = {...script.replayJournal, ...script.journal};
+const card = script.openCards[0];
+same(card.opts.timeout, '4 hours', 'bounded wait');
+script.suspendAt = null;
+fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:first.runId, name:card.name, request:card.opts}]));
+same((await runAsync(WD, {})).result.outcome, 'deduped', 'same evidence');
+same([asks.length, sends().length-before, wdRows().filter(r => r.outcome==='deduped').length], [0,1,1], 'no repeated card or wake');
+script.replayJournal = {'scan-recent-logs':{...scan,details:'source-error coordinator: cannot read STATE.md'}};
+same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'different failure with identical counts');
+script.replayJournal = {'scan-recent-logs':scan};
+fs.writeFileSync(verdictFile, JSON.stringify({...okVerdict,severity:'critical'}));
+same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'higher severity');
+fs.writeFileSync(openQuestionsFile, '[]');
+script.replayJournal = journal;
+script.timeoutAsks.add(card.name);
+same((await runAsync(WD, {}, first.runId)).result.outcome, 'alert-timeout', 'expiry');
+same(wdRows().at(-1).outcome, 'alert-timeout', 'expiry logged');
+same(sends().length-before, 3, 'resuming does not resend');
+script.timeoutAsks.clear();
+fs.writeFileSync(verdictFile, JSON.stringify(okVerdict));
+script.replayJournal = {'scan-recent-logs':scan};
+same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'expired alert no longer blocks');
+same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'answered alert no longer blocks');
+// A pre-upgrade card has no fingerprint. Its summary alone cannot identify the failed source.
+const saved = {run:{workflow:WD,status:'waiting'},steps:[{name:'scan-recent-logs',result:scan}]};
+process.env.WATCHDOG_T3_BIN = fakeBin('show-legacy', `[ "$*" = "workflow show old --json" ] || exit 1\necho '${JSON.stringify(saved)}'`);
+fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:'old',name:card.name,request:{title:card.opts.title}}]));
+same((await runAsync(WD, {})).result.outcome, 'deduped', 'matching legacy scan');
+script.replayJournal = {'scan-recent-logs':{...scan,details:'source-error ledger: invalid JSON'}};
+same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'different legacy evidence');
+fs.writeFileSync(openQuestionsFile, 'unavailable');
+same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'an unreadable list cannot silence an alert');
+""" + WATCHDOG_END)
+
     def test_retired_signals_are_silent(self):
         run_harness("retired-signals", WATCHDOG_SETUP + r"""
 reset();
