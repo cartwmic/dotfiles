@@ -113,17 +113,18 @@ export function onlyLedgerTimeouts(c: Candidates): boolean {
     candidateCountOf(c) === c.sourceErrors;
 }
 
-export function alertFingerprint(triage: Awaited<ReturnType<typeof runTriage>>, deterministic: string, details: string[]): string {
-  const verdict = triage.ok ? [triage.severity, triage.action] : ["triage-failed", triage.detail];
-  return createHash("sha256").update(JSON.stringify([verdict, deterministic, [...details].sort()])).digest("hex");
+export function alertFingerprint(deterministic: string, details: string[]): string {
+  return createHash("sha256").update(JSON.stringify([deterministic, [...details].sort()])).digest("hex");
 }
 
-function cardTitle(title: string, notified: boolean): string {
-  return ((notified ? "" : "NOT NOTIFIED: ") + title).slice(0, 280);
+function lookupFailure(source: string, err: unknown): void {
+  // JSON parser messages can quote private question text.
+  const reason = err instanceof SyntaxError ? "SyntaxError: malformed JSON" : String(err);
+  appendWorkflowLog("watchdog-hourly", "dedup-unavailable", `${source}: ${reason.slice(0, 200)}`);
 }
 
 // T3 lists only unanswered questions. A failed lookup must never hide an alert.
-async function alertWaiting(fingerprint: string, title: string, details: string[]): Promise<string | undefined> {
+async function alertWaiting(fingerprint: string, deterministic: string): Promise<string | undefined> {
   const { t3Bin, t3QuestionsFile } = watchdogPaths();
   try {
     const text = t3QuestionsFile ? fs.readFileSync(t3QuestionsFile, "utf8")
@@ -133,22 +134,26 @@ async function alertWaiting(fingerprint: string, title: string, details: string[
     const match = alerts.find(q => q.request.data?.fingerprint === fingerprint);
     if (match) return match.runId;
 
-    // Older cards can share a truncated title. Check both displayed forms, then the saved scan.
-    const titles = [cardTitle(title, true), cardTitle(title, false)];
-    const evidence = [...details].sort().join("\n");
+    // The old title may be truncated and its triage can differ. Confirm against the full saved scan.
     for (const legacy of alerts) {
-      if (legacy.request.data?.fingerprint || !titles.includes(legacy.request.title)) continue;
+      if (legacy.request.data?.fingerprint) continue;
+      const prefix = legacy.request.title.match(/^(?:NOT NOTIFIED: )?Watchdog (?:\[[^\]]+\]|\(triage unavailable\)): /)?.[0];
+      if (!prefix || legacy.request.title !== (prefix + deterministic).slice(0, 280)) continue;
       try {
         const { run, steps } = JSON.parse(await runText(t3Bin, ["workflow", "show", legacy.runId, "--json"], { timeout: 5_000 }));
-        const saved = steps.find((s: { name: string }) => s.name === "scan-recent-logs")?.result?.details;
-        if (run.workflow === "watchdog-hourly" && run.status === "waiting" && typeof saved === "string" &&
-            saved.split("\n").sort().join("\n") === evidence) return legacy.runId;
-      } catch {
-        appendWorkflowLog("watchdog-hourly", "dedup-unavailable", `cannot read run ${legacy.runId}`);
+        if (run.workflow !== "watchdog-hourly" || run.status !== "waiting") continue;
+        const saved = steps.find((s: { name: string }) => s.name === "scan-recent-logs")?.result;
+        if (typeof saved?.details !== "string") throw Error("missing scan details");
+        const details = saved.details ? saved.details.split("\n") : [];
+        const summary = summarizeCandidates({ ...saved, details, agentCheckErrors: saved.errorsLastHour,
+          mainAlerts: saved.mainAlerts ?? 0, cardReadbackFailures: saved.cardReadbackFailures ?? 0 });
+        if (alertFingerprint(summary, details) === fingerprint) return legacy.runId;
+      } catch (err) {
+        lookupFailure(`cannot read run ${legacy.runId}`, err);
       }
     }
-  } catch {
-    appendWorkflowLog("watchdog-hourly", "dedup-unavailable", "cannot read open questions");
+  } catch (err) {
+    lookupFailure("cannot read open questions", err);
   }
 }
 
@@ -466,7 +471,7 @@ workflow(
       ? `Watchdog [${triage.severity}, suggests ${triage.action}]: ${deterministic}`
       : `Watchdog (triage unavailable): ${deterministic}`;
     // Equal counts can describe different faults. Keep the full evidence out of the card.
-    const fingerprint = alertFingerprint(triage, deterministic, found.details);
+    const fingerprint = alertFingerprint(deterministic, found.details);
     const thread = yield* watchdogHelpers.resolveThread();
     const watchdogOwner = { run: "watchdog-hourly", threadId: thread.threadId, threadSource: thread.source };
     // The Coordinator notice for this card goes through deliverNotice, the one notice path (Trust 2.2a, row A3). The card itself opens with notify: false, so there is one send and no second notice.
@@ -477,7 +482,7 @@ workflow(
       "notify-coordinator-card",
       { returns: Schema.Struct({ ok: Schema.Boolean, matchedRunId: Schema.optionalKey(Schema.String) }) },
       Effect.gen(function* () {
-        const matchedRunId = yield* Effect.promise(() => alertWaiting(fingerprint, title, found.details));
+        const matchedRunId = yield* Effect.promise(() => alertWaiting(fingerprint, deterministic));
         if (matchedRunId) {
           appendWorkflowLog("watchdog-hourly", "deduped", title, { fingerprint, matchedRunId });
           return { ok: true, matchedRunId };
@@ -493,7 +498,7 @@ workflow(
     const choiceOpt = yield* watchdogHelpers.askOwner(
       "watchdog-alert",
       {
-        title: cardTitle(title, cardNotified),
+        title: ((cardNotified ? "" : "NOT NOTIFIED: ") + title).slice(0, 280),
         timeout: "4 hours",
         data: { fingerprint },
         notify: false,
