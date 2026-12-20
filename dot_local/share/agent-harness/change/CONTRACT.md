@@ -85,8 +85,8 @@ to print that change's log records in append order.
    Reuse is keyed per reviewer and requires a passing ledger, matching
    repo, PR, intent SHA-256, bar, builder, reviewer, requested model,
    verified executed model, `design-principles.md` SHA-256 digest, prompt
-   version, exact active flags and flag rulings (with no `confirmed-new`
-   ruling), and identical diff bytes including whitespace. Active flags are
+   version, exact ordered active flags and flag rulings (with no
+   `confirmed-new` ruling), and identical diff bytes including whitespace. Active flags are
    computed before cache lookup so a cache hit can never skip an unseen
    flag. Cache hits and misses (with reason) are logged per reviewer.
    Dismissed failures are never saved as cached passes.
@@ -102,15 +102,16 @@ to print that change's log records in append order.
    skip adjudication. Prompts over 80,000 characters stage a private `0600`
    packet under `coordinator/land-diffs/` and remove it in `finally`.
    The adjudication input includes the pinned intent, principles, indexed
-   diff, all reviewer ledgers (passing and failing), and PR body / optional
-   caller `context` fenced explicitly as unchecked caller claims (never
-   valid evidence). The Lead returns one `{ id, reviewer, key,
+   diff, all reviewer ledgers (passing and failing; composition also
+   includes every PR's ledger and flag rulings), and PR body / claimed
+   Builder / optional caller `context` JSON-encoded inside the unchecked
+   caller claims fence (never valid evidence). The Lead returns one `{ id, reviewer, key,
    disposition: "fix" | "dismiss" | "unsure", reason, evidence }` ruling
    per finding, plus nonblank `question` and `recommendation` if and only
    if any ruling is `unsure` (else both `""`). `dismiss` requires at least
-   one pinned evidence reference (hunk ID, pinned `path:line` verified via
-   `git show <head>:<path>`, obligation key, or resolved decision ID
-   (`decisionIds`, reserved in v1 until callers populate it));
+   one pinned evidence reference (hunk ID, pinned `path:line` verified as a
+   Git blob via `git cat-file -t <head>:<path>` and `git show <head>:<path>`,
+   or obligation key);
    dismissing an `intent-*` or `exclusion-*` row requires both that exact
    key and counterevidence (`H<n>` or pinned `path:line`) proving the
    reviewer's claim false. Genuine departures or trade-offs must be `fix`

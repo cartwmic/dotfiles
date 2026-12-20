@@ -33,9 +33,30 @@ export type Adjudication = {
 export type AdjudicationEvidenceContext = {
   hunkIds: Set<string>;
   obligationKeys: Set<string>;
-  decisionIds?: Set<string>;
   pathLineExists?: (filePath: string, line: number) => boolean;
 };
+export type DerivedAdjudication = {
+  outcome: "dismiss" | "fix" | "unsure" | "fix-and-unsure";
+  fixes: AdjudicationRuling[];
+  unsures: AdjudicationRuling[];
+  dismissed: AdjudicationRuling[];
+};
+export type CacheExpected = {
+  repo: string;
+  pr: number;
+  intent: Intent & { sha256: string };
+  units: Hunk[];
+  builder: string;
+  model: string;
+  bar: string;
+  principlesSha256: string;
+  promptVersion: string;
+  flags: Flag[];
+  diff: string;
+};
+export type CacheCheckResult =
+  | { hit: true; reason: "all-inputs-match"; executedModel: string; rows: Row[]; rulings: Ruling[] }
+  | { hit: false; reason: string };
 
 // Bump whenever ledgerPrompt instructions or output requirements change so
 // cached passing ledgers produced under an older prompt are invalidated.
@@ -47,14 +68,18 @@ export function canonicalFlags(flags: Flag[]): string {
   return JSON.stringify(flags.map(flag => ({ id: flag.id, hunks: [...flag.hunks] })));
 }
 
-export function sameFlags(a: unknown, b: Flag[]): boolean {
-  if (!Array.isArray(a) || a.length !== b.length) return false;
-  return a.every((item, i) => {
-    const f = item as Flag;
-    return f && typeof f === "object" && f.id === b[i].id &&
-      Array.isArray(f.hunks) && f.hunks.length === b[i].hunks.length &&
-      f.hunks.every((h, j) => h === b[i].hunks[j]);
-  });
+export function bareThreadId(id: string): string {
+  return id.trim().replace(/^mcp:/, "");
+}
+
+export function obligationKeysFor(intents: Intent[]): Set<string> {
+  const keys = new Set<string>();
+  for (const intent of intents) {
+    for (const key of requiredRows(intent)) {
+      if (key !== "extras") keys.add(key);
+    }
+  }
+  return keys;
 }
 
 export function requiredRows(intent: Intent): string[] {
@@ -156,12 +181,44 @@ export function extractCitedPaths(rulings: AdjudicationRuling[]): string[] {
   return [...paths];
 }
 
-export function classifyEvidence(raw: string, ctx: AdjudicationEvidenceContext): "hunk" | "path-line" | "obligation" | "decision" | null {
+export function checkCacheEntry(saved: unknown, expected: CacheExpected, sameDiffFn: (a: Uint8Array, b: Uint8Array) => boolean,
+                                toBytes: (s: string) => Uint8Array): CacheCheckResult {
+  if (!saved || typeof saved !== "object" || Array.isArray(saved)) return { hit: false, reason: "malformed" };
+  const s = saved as Record<string, unknown>;
+  if (s.promptVersion === undefined || s.principlesSha256 === undefined ||
+      !Array.isArray(s.flags) || !Array.isArray(s.rulings)) {
+    return { hit: false, reason: "legacy-missing-fields" };
+  }
+  if (s.repo !== expected.repo) return { hit: false, reason: "repo" };
+  if (s.pr !== expected.pr) return { hit: false, reason: "pr" };
+  if (s.intentSha256 !== expected.intent.sha256) return { hit: false, reason: "intent" };
+  if (s.builder !== expected.builder) return { hit: false, reason: "builder" };
+  if (s.model !== expected.model) return { hit: false, reason: "model" };
+  if (typeof s.executedModel !== "string" || !matchesExecution(expected.model, s.executedModel)) {
+    return { hit: false, reason: "executed-model" };
+  }
+  if (s.bar !== expected.bar) return { hit: false, reason: "bar" };
+  if (s.principlesSha256 !== expected.principlesSha256) return { hit: false, reason: "principles" };
+  if (s.promptVersion !== expected.promptVersion) return { hit: false, reason: "prompt-version" };
+  try {
+    if (canonicalFlags(s.flags as Flag[]) !== canonicalFlags(expected.flags)) return { hit: false, reason: "flags" };
+  } catch { return { hit: false, reason: "flags" }; }
+  if (typeof s.diff !== "string" || !sameDiffFn(toBytes(s.diff), toBytes(expected.diff))) {
+    return { hit: false, reason: "diff" };
+  }
+  try {
+    if (validateLedger(expected.intent, expected.units, s.rows as Row[]).length) return { hit: false, reason: "ledger-failed" };
+    validateRulings(expected.flags, s.rulings as Ruling[]);
+    if ((s.rulings as Ruling[]).some(item => item.ruling === "confirmed-new")) return { hit: false, reason: "flag-failed" };
+  } catch { return { hit: false, reason: "invalid-saved-evidence" }; }
+  return { hit: true, reason: "all-inputs-match", executedModel: s.executedModel, rows: s.rows as Row[], rulings: s.rulings as Ruling[] };
+}
+
+export function classifyEvidence(raw: string, ctx: AdjudicationEvidenceContext): "hunk" | "path-line" | "obligation" | null {
   const ref = raw.trim();
   if (!ref) return null;
   if (HUNK_ID_RE.test(ref)) return ctx.hunkIds.has(ref) ? "hunk" : null;
   if (ctx.obligationKeys.has(ref)) return "obligation";
-  if (ctx.decisionIds?.has(ref)) return "decision";
   const parsed = parsePathLine(ref);
   if (parsed && ctx.pathLineExists && ctx.pathLineExists(parsed.filePath, parsed.start) && ctx.pathLineExists(parsed.filePath, parsed.end)) {
     return "path-line";
@@ -171,20 +228,25 @@ export function classifyEvidence(raw: string, ctx: AdjudicationEvidenceContext):
 
 export function validateAdjudication(
   findings: Finding[],
-  adjudication: Adjudication,
+  adjudication: unknown,
   ctx: AdjudicationEvidenceContext,
-): void {
+): Adjudication {
   if (!Array.isArray(findings) || !findings.length) {
     throw Error("Expected at least one finding to adjudicate");
   }
-  if (!adjudication || typeof adjudication !== "object" || !Array.isArray(adjudication.rulings) ||
-      typeof adjudication.question !== "string" || typeof adjudication.recommendation !== "string") {
+  const adj = adjudication as Record<string, unknown> | null;
+  if (!adj || typeof adj !== "object" || !Array.isArray(adj.rulings) ||
+      typeof adj.question !== "string" || typeof adj.recommendation !== "string") {
     throw Error("Expected structured adjudication with rulings, question and recommendation");
   }
-  const byId = new Map(findings.map(f => [f.id, f]));
+  const byId = new Map<string, Finding>();
+  for (const finding of findings) {
+    if (byId.has(finding.id)) throw Error("Duplicate finding id " + finding.id);
+    byId.set(finding.id, finding);
+  }
   const pending = new Set(byId.keys());
   let hasUnsure = false;
-  for (const ruling of adjudication.rulings) {
+  for (const ruling of adj.rulings as AdjudicationRuling[]) {
     if (!ruling || typeof ruling !== "object" || typeof ruling.id !== "string") {
       throw Error("Expected adjudication ruling object with id");
     }
@@ -214,7 +276,7 @@ export function validateAdjudication(
       if (!ruling.evidence.length) {
         throw Error("Dismissal for " + ruling.id + " requires at least one pinned evidence reference");
       }
-      const kinds: Array<{ ref: string; kind: "hunk" | "path-line" | "obligation" | "decision" }> = [];
+      const kinds: Array<{ ref: string; kind: "hunk" | "path-line" | "obligation" }> = [];
       for (const entry of ruling.evidence) {
         const ref = entry.trim();
         const kind = classifyEvidence(ref, ctx);
@@ -233,21 +295,19 @@ export function validateAdjudication(
     }
   }
   complete(pending, "adjudication ruling");
+  const question = adj.question as string;
+  const recommendation = adj.recommendation as string;
   if (hasUnsure) {
-    if (!adjudication.question.trim() || !adjudication.recommendation.trim()) {
+    if (!question.trim() || !recommendation.trim()) {
       throw Error("Adjudication with unsure rulings requires nonblank question and recommendation");
     }
-  } else if (adjudication.question !== "" || adjudication.recommendation !== "") {
+  } else if (question !== "" || recommendation !== "") {
     throw Error("Adjudication without unsure rulings must leave question and recommendation empty");
   }
+  return { rulings: adj.rulings as AdjudicationRuling[], question, recommendation };
 }
 
-export function deriveAdjudicationOutcome(adjudication: Adjudication): {
-  outcome: "dismiss" | "fix" | "unsure" | "fix-and-unsure";
-  fixes: AdjudicationRuling[];
-  unsures: AdjudicationRuling[];
-  dismissed: AdjudicationRuling[];
-} {
+export function deriveAdjudicationOutcome(adjudication: Adjudication): DerivedAdjudication {
   const fixes = adjudication.rulings.filter(r => r.disposition === "fix");
   const unsures = adjudication.rulings.filter(r => r.disposition === "unsure");
   const dismissed = adjudication.rulings.filter(r => r.disposition === "dismiss");
