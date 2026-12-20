@@ -86,11 +86,18 @@ class StateCopy(unittest.TestCase):
         for command in (
             "cp ~/.t3/userdata/statev2.sqlite /tmp/snapshot",
             'sudo /bin/cp -a "$HOME/.t3/userdata/statev2.sqlite" .',
+            "cp ~/.t3/userdata/statev2.sqlite* /tmp/x",
+            "cp statev2.sqlite{,.bak}",
+            "cp statev2.sqlite[-w]* /tmp/",
             "rsync -av -- statev2.sqlite /var/tmp/",
             "install -m 600 statev2.sqlite snapshot",
             "cat statev2.sqlite > snapshot",
             "cat statev2.sqlite>>snapshot",
             "cat ~/.t3/userdata/statev2.sqlite | tee /tmp/db",
+            "cat statev2.sqlite | dd of=/tmp/db",
+            "cat statev2.sqlite | sudo tee /tmp/x",
+            "cat statev2.sqlite | env FOO=bar timeout 5 sudo -u root tee /tmp/x",
+            "cat statev2.sqlite | timeout 2 dd of=/tmp/db",
             "cat <statev2.sqlite | tee /tmp/db",
             "tee /tmp/db < statev2.sqlite",
             "dd if=statev2.sqlite of=/tmp/db",
@@ -113,6 +120,8 @@ class StateCopy(unittest.TestCase):
             "dd if=statev2.sqlite count=1 | wc -c", "cat statev2.sqlite | wc -c", "stat statev2.sqlite && cp other /tmp/db",
             "cp statev2.sqlite-wal /tmp/wal", "echo 'cp statev2.sqlite /tmp/db'",
             "rsync --dry-run statev2.sqlite /tmp/", "tar -tf statev2.sqlite",
+            "rsync --exclude=statev2.sqlite src/ dest/", "rsync --exclude-from=statev2.sqlite src/ dest/",
+            "tar -tf archive statev2.sqlite", "tar -xf backup statev2.sqlite",
         ):
             with self.subTest(command=command):
                 self.assertIsNone(self.rules["refusal"](command, ctx()))

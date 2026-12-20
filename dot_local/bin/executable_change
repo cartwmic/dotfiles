@@ -2,14 +2,22 @@
 // Both deployed commands use the same record and action log.
 const fs = require("node:fs");
 const path = require("node:path");
-const { execFileSync } = require("node:child_process");
+const { execFileSync, spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
+// Loop Engine also uses this command for its stdin protocol and the steps printed by the provider.
+const [command, arg, ...rest] = process.argv.slice(2);
+if (command === undefined || ["setup", "verify", "intent-packet", "review-packet", "review-check", "outcome-map"].includes(command)) {
+  const provider = path.resolve(__dirname, "../share/agent-kit/bin/change");
+  const child = spawnSync(provider, process.argv.slice(2), { stdio: "inherit" });
+  if (child.error) console.error("Cannot start the Loop Engine provider at " + provider + ". Apply the agent kit.");
+  if (child.signal) process.kill(process.pid, child.signal);
+  process.exit(child.status ?? 1);
+}
 const root = path.resolve(__dirname, "../share/agent-harness");
 const { appendAction, validateAction } = require(root + "/change/actionlog.ts");
 const { authorize, hashIntent, question, verifyIntent } = require(root + "/change/intent.ts");
 const { overrideTarget } = require(root + "/change/override.ts");
 const state = path.join(process.env.XDG_STATE_HOME || path.join(require("node:os").homedir(), ".local/state"), "coordinator");
-const [command, arg, ...rest] = process.argv.slice(2);
 const started = Date.now();
 const change_id = randomUUID();
 function run(bin, ...args) {

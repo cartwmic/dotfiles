@@ -30,10 +30,9 @@ class Rig:
         (base / "bin").mkdir(parents=True)
         (base / "libexec").mkdir()
         shutil.copy(KIT / "libexec/kit.sh", base / "libexec/kit.sh")
-        self.commands = {"workflows": base / "bin/workflows", "change": base / "libexec/change"}
-        for name, dest in self.commands.items():
-            shutil.copy(KIT / dest.parent.name / ("executable_" + name), dest)
-            dest.chmod(0o755)
+        for name in ("workflows", "change"):
+            shutil.copy(KIT / "bin" / ("executable_" + name), base / "bin" / name)
+            (base / "bin" / name).chmod(0o755)
         self.dist = base / "node_modules/@cartwmic/agent-kit/dist/workflows"
         (self.dist / "change").mkdir(parents=True)
         (self.dist / "cli.js").write_text("// fake\n")
@@ -46,7 +45,7 @@ class Rig:
 
     def run(self, name, *args, stdin=""):
         env = {"HOME": str(self.home), "AGENT_KIT_NODE": str(self.node), "FAKE_NODE_LOG": str(self.log), "PATH": "/usr/bin:/bin"}
-        done = subprocess.run([str(self.commands[name]), *args], input=stdin, capture_output=True, text=True, env=env, timeout=60)
+        done = subprocess.run([str(self.base / "bin" / name), *args], input=stdin, capture_output=True, text=True, env=env, timeout=60)
         lines = self.log.read_text().splitlines() if self.log.exists() else []
         return done, lines
 
@@ -85,11 +84,28 @@ class Wrappers(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(lines, [FLAG, str(rig.dist / "change/main.js"), "verify", "--runner", "kgate", "stdin: {}"])
 
+    @unittest.skipUnless(shutil.which("node"), "the intent CLI requires Node")
+    def test_bare_change_and_saved_provider_pass_through_the_protocol_and_kit_commands(self):
+        rig = Rig(self)
+        local = rig.home / ".local/bin"
+        local.mkdir(parents=True)
+        shutil.copy(REPO / "dot_local/bin/executable_change", local / "change")
+        (local / "change").chmod(0o755)
+        env = {"HOME": str(rig.home), "AGENT_KIT_NODE": str(rig.node), "FAKE_NODE_LOG": str(rig.log),
+               "PATH": os.pathsep.join([str(local), str(rig.base / "bin"), os.environ["PATH"]])}
+        for command in ("change", str(rig.base / "bin/change")):
+            for args in ([], ["setup"], ["verify"], ["intent-packet"], ["review-packet"], ["review-check", "--kind", "X"], ["outcome-map"]):
+                with self.subTest(command=command, args=args):
+                    rig.log.unlink(missing_ok=True)
+                    done = subprocess.run([command, *args], input="{}", capture_output=True, text=True, env=env, timeout=60)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual(rig.log.read_text().splitlines(), [FLAG, str(rig.dist / "change/main.js"), *args, "stdin: {}"])
+
     def test_a_wrapper_linked_under_another_path_finds_the_kit(self):
         rig = Rig(self)
         link = rig.root / "elsewhere" / "change"
         link.parent.mkdir()
-        link.symlink_to(rig.commands["change"])
+        link.symlink_to(rig.base / "bin" / "change")
         env = {"HOME": str(rig.home), "AGENT_KIT_NODE": str(rig.node), "FAKE_NODE_LOG": str(rig.log), "PATH": "/usr/bin:/bin"}
         done = subprocess.run([str(link), "verify"], capture_output=True, text=True, env=env, timeout=60, stdin=subprocess.DEVNULL)
         self.assertEqual(done.returncode, 0, done.stderr)

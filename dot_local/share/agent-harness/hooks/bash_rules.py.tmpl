@@ -2594,12 +2594,19 @@ def shartifact_switch_rule(walk, ctx):
 
 
 # --- state-copy: personal only (begin) ---
-STATE_FILE = re.compile(r"(?:^file:|^|[/=<])statev2\.sqlite(?:[?>]|$)")
+STATE_FILE = re.compile(r"(?:^file:|^|[/=<])statev2\.sqlite(?:[?>*\[{]|$)")
 STATE_SQL_COPY = re.compile(r"(?:^|[;\n])\s*(?:\.(?:backup|save)\s+|vacuum\s+(?:\w+\s+)?into\b)", re.I)
 STATE_COPY_REFUSED = (
     'Copying the 27 GB statev2.sqlite can fill the root filesystem. Query it in place with '
     '`sqlite3 "file:$HOME/.t3/userdata/statev2.sqlite?mode=ro" "SELECT 1"`.'
 )
+
+
+def _copy_pipe_target(cmd):
+    argv = cmd.argv if cmd and cmd.piped else ()
+    while argv and _base(argv[0]) in WRAPPERS:
+        argv, _ = unwrap(_base(argv[0]), argv[1:])
+    return bool(argv) and _base(argv[0]) in {"tee", "dd"}
 
 
 def state_copy_rule(walk, ctx):
@@ -2610,19 +2617,20 @@ def state_copy_rule(walk, ctx):
         name, args = _base(cmd.argv[0]), cmd.argv[1:]
         if name not in {"cp", "rsync", "install", "dd", "cat", "tee", "tar", "sqlite3"}:
             continue
-        if not any(STATE_FILE.search(word) for word in cmd.words[1:]):
+        if not any(STATE_FILE.search(word) for word in cmd.words[1:] if not word.startswith(("--exclude=", "--exclude-from="))):
             continue
         if name == "rsync" and any(a == "--dry-run" or re.fullmatch(r"-[a-zA-Z]*n[a-zA-Z]*", a) for a in args):
             continue
-        if name == "tar" and not any(a == "--create" or re.fullmatch(r"-?[a-zA-Z]*c[a-zA-Z]*", a) for a in args):
-            continue
+        if name == "tar":
+            create = any(a == "--create" or re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", a) for a in args)
+            if not create and not (args and re.fullmatch(r"[a-zA-Z]*c[a-zA-Z]*", args[0])):
+                continue
         if name == "sqlite3" and not any(STATE_SQL_COPY.search(a) for a in args):
             continue
         if name in {"cat", "dd"}:
             following = walk.cmds[index + 1] if index + 1 < len(walk.cmds) else None
-            to_tee = following and following.piped and _base(following.argv[0]) == "tee"
             redirected = any(word.startswith((">", "1>", "&>")) or "statev2.sqlite>" in word for word in cmd.words[1:])
-            if not (to_tee or redirected or (name == "dd" and any(a.startswith("of=") for a in args))):
+            if not (_copy_pipe_target(following) or redirected or (name == "dd" and any(a.startswith("of=") for a in args))):
                 continue
         return Matched(STATE_COPY_REFUSED, name)
     return None

@@ -32,7 +32,7 @@ class KitPath(unittest.TestCase):
         self.shims = self.tmp / "data/shims"
         self.assertIn(ACTIVATE, (ROOT / "private_dot_zshrc.tmpl").read_text())     # the line this test stands in for
         (self.tmp / "chezmoi.yaml").write_text("data:\n  profile: personal\n")
-        targets = [self.home / ".zshenv", self.home / ".zprofile", self.home / ".config/mise/config.toml", self.home / ".config/mise/conf.d/agent-kit.toml"]
+        targets = [self.home / ".zshenv", self.home / ".zprofile", self.home / ".config/mise/config.toml", self.home / ".config/mise/config.local.toml", self.home / ".config/mise/conf.d/agent-kit.toml"]
         if sys.platform == "linux":   # the Linux file sets its own disable_tools, and the later file's list replaces the earlier one's
             targets.append(self.home / ".config/mise/conf.d/linux.toml")
         for t in targets:
@@ -70,13 +70,16 @@ class KitPath(unittest.TestCase):
 
     def test_the_wrappers_resolve_first_in_every_shell_agents_use(self):
         self.install()
-        provider = self.bin.parent / "libexec/change"
+        provider = self.bin / "change"
         self.assertTrue(os.access(provider, os.X_OK))
+        self.assertTrue((self.home / ".local/bin/workflows").samefile(self.bin / "workflows"))
         self.assertIn(f'command = "{provider}"', (self.home / ".config/workflows/workflows.toml").read_text())
         for flags, prefix in self.SHELLS:
             with self.subTest(flags=flags, prefix=prefix):
-                found = self.zsh(flags, prefix + "command -v workflows; command -v change")
-                self.assertEqual(found[-2:], [str(self.bin / "workflows"), str(self.home / ".local/bin/change")])
+                found = self.zsh(flags, prefix + "command -v workflows; command -v change; print -r -- $PATH")
+                paths = found.pop().split(":")
+                self.assertLess(paths.index(str(self.home / ".local/bin")), paths.index(str(self.bin)))
+                self.assertEqual(found[-2:], [str(self.home / ".local/bin/workflows"), str(self.home / ".local/bin/change")])
 
     def test_where_the_wrapper_folder_is_absent_change_is_not_found_and_workflows_is_not_the_kits(self):
         for flags, prefix in self.SHELLS:

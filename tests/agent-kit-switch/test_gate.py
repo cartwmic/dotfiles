@@ -14,7 +14,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tests/support"))
 import source_tree  # noqa: E402
 
-KIT_FILES = {".local/share/agent-kit/bin/workflows", ".local/share/agent-kit/libexec/change", ".local/share/agent-kit/libexec/kit.sh", ".config/workflows/workflows.toml"}
+KIT_FILES = {".local/share/agent-kit/bin/workflows", ".local/share/agent-kit/bin/change", ".local/share/agent-kit/libexec/kit.sh", ".config/workflows/workflows.toml"}
 SKILLS = ".local/share/agent-harness/canonical/skills"
 # The eight skills retired on 2026-12-05, on every profile: no file of any of them is managed (.chezmoiremove takes the deployed folders away).
 RETIRED_SKILLS = ("status-page", "catching-up-the-owner", "coordinating-loop-engine", "using-loop-engine", "using-change", "using-lean-change-provider",

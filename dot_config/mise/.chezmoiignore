@@ -1,0 +1,3 @@
+{{ if or (ne .profile "personal") (not (includeTemplate "agent_kit_config" . | fromJson).enabled) (dig "container" "enabled" false .) -}}
+config.local.toml
+{{ end -}}
