@@ -25,23 +25,34 @@ export function missingReceipts(commits: string[], rows: Record<string, unknown>
 }
 
 // Enable WATCHDOG_MAIN_MERGE_AUDIT=1 on the host writing land receipts once land ships.
-// A cursor covers gaps between successful reads. First activation looks back one hour.
+// First activation pins the tip unless an explicit boundary requests history. A saved tip always wins.
+export function auditRange(tip: string, previous?: string, since = ""): string[] {
+  if (previous) return [`${previous}..${tip}`];
+  if (!since) return [];
+  if (/^[0-9a-f]{7,40}$/i.test(since)) return [`${since}..${tip}`];
+  const at = Date.parse(since);
+  if (!/^\d{4}-\d{2}-\d{2}(?:T|$)/.test(since) || !Number.isFinite(at)) throw Error("Expected a commit SHA or ISO date");
+  return [`--since=@${Math.ceil(at / 1000)}`, tip];
+}
+
 async function scanMainMerges(now: number, state: Record<string, string>): Promise<string[]> {
-  if ((process.env.WATCHDOG_MAIN_MERGE_AUDIT ?? watchdogEnvFile().WATCHDOG_MAIN_MERGE_AUDIT) !== "1") return [];
-  if (now - Number(state.checkedAt) < HOUR) return [];
+  const config = watchdogEnvFile();
+  if ((process.env.WATCHDOG_MAIN_MERGE_AUDIT ?? config.WATCHDOG_MAIN_MERGE_AUDIT) !== "1") return [];
+  if (state.tip && now - Number(state.checkedAt) < HOUR) return [];
   const repo = process.env.STEWARD_CHEZMOI_REPO || path.join(os.homedir(), ".local/share/chezmoi");
   const start = Date.now();
   try {
     const git = (...args: string[]) => runText("git", ["-C", repo, ...args], { timeout: 60_000 });
     await git("fetch", "--quiet", "origin", "main");
     const tip = (await git("rev-parse", "origin/main")).trim();
-    const range = state.tip ? [`${state.tip}..${tip}`] : [`--since=@${Math.floor((now - HOUR) / 1000)}`, tip];
-    const commits = (await git("rev-list", "--first-parent", ...range)).trim().split("\n").filter(Boolean);
+    const since = (process.env.WATCHDOG_MAIN_MERGE_AUDIT_SINCE ?? config.WATCHDOG_MAIN_MERGE_AUDIT_SINCE ?? "").trim();
+    const range = auditRange(tip, state.tip, since);
+    const commits = range.length ? (await git("rev-list", "--first-parent", ...range)).trim().split("\n").filter(Boolean) : [];
     const file = path.join(path.dirname(LOG_PATH), "../coordinator/actions.jsonl");
     const rows = commits.length ? readJsonlRows(file) : [];
     const missing = missingReceipts(commits, rows);
     appendWorkflowLog("watchdog-hourly", missing.length ? "unmatched" : "ok", missing.join(" "), {
-      action: "main-merge-audit", tip, checked: commits.length, missing, duration_ms: Date.now() - start,
+      action: "main-merge-audit", tip, baseline: state.tip || since || tip, checked: commits.length, missing, duration_ms: Date.now() - start,
     });
     state.checkedAt = String(now);
     state.tip = tip;
@@ -126,20 +137,15 @@ workflow(
           threadCheckFailures: Schema.optionalKey(Schema.Number),
           orphanSubagents: Schema.optionalKey(Schema.Number),
           stewardFaults: Schema.optionalKey(Schema.Number),
-          churnAlerts: Schema.optionalKey(Schema.Number),
           // Added with the quiet-thread check: ids only (never message text), optional so a run journaled before it still replays.
           quietItems: Schema.optionalKey(Schema.Array(Schema.Struct({ threadId: Schema.String, msgId: Schema.String, step: Schema.Number, quietMinutes: Schema.Number }))),
           proof: Schema.optionalKey(Schema.Boolean),
           // Hard signals (Trust 2.2a): optional, so a run journaled before them still replays. Any nonzero blocks the info-logged downgrade.
-          planRepeatFlagged: Schema.optionalKey(Schema.Number),
-          planRepeatNew: Schema.optionalKey(Schema.Number),
           sourceErrors: Schema.optionalKey(Schema.Number),
           livenessSources: Schema.optionalKey(Schema.Number),
           sourceStatus: Schema.optionalKey(Schema.String),
           livenessItems: Schema.optionalKey(Schema.Number),
           livenessFlagged: Schema.optionalKey(Schema.Number),
-          waiverRefused: Schema.optionalKey(Schema.Number),
-          waiverNew: Schema.optionalKey(Schema.Number),
           readbackFailures: Schema.optionalKey(Schema.Number),
           // Added with the delivery records: the card's own notice failures, and the notices cut to the cap. Optional, so a run journaled before them still replays.
           cardReadbackFailures: Schema.optionalKey(Schema.Number),
@@ -173,15 +179,11 @@ workflow(
         // The hard-signal and standing counts. The same values go on the scan row and in the return, so the two cannot drift.
         const measures = {
           mainAlerts: found.mainAlerts,
-          planRepeatFlagged: found.planRepeatFlagged,
-          planRepeatNew: found.planRepeatNew,
           sourceErrors: found.sourceErrors,
           livenessSources: found.livenessSources,
           livenessItems: found.livenessItems,
           sourceStatus: found.sourceStatus,
           livenessFlagged: found.livenessFlagged,
-          waiverRefused: found.waiverRefused,
-          waiverNew: found.waiverNew,
           readbackFailures: found.readbackFailures,
           cardReadbackFailures: found.cardReadbackFailures,
           cardNoticeFailures: found.cardNoticeFailures,
@@ -207,12 +209,9 @@ workflow(
           threadCheckStreak: found.threadCheckStreak,
           orphanSubagents: found.orphanSubagents,
           stewardFaults: found.stewardFaults,
-          churnTargets: found.churnTargets,
-          churnAlerts: found.churnAlerts,
           ...measures,
           threads: found.threadsInfo,
           stewards: found.stewardsInfo,
-          churn: found.churnInfo || "ok",
           quiet: found.quietInfo || "ok",
           quietThreads: found.quietThreads,
           quietToJudge: found.quietToJudge,
@@ -234,7 +233,6 @@ workflow(
           threadCheckFailures: found.threadCheckFailures,
           orphanSubagents: found.orphanSubagents,
           stewardFaults: found.stewardFaults,
-          churnAlerts: found.churnAlerts,
           ...measures,
           candidateCount,
           details: found.details.join("\n"),
@@ -316,25 +314,18 @@ workflow(
       threadCheckStreak: 0,
       orphanSubagents: check.orphanSubagents ?? 0,
       stewardFaults: check.stewardFaults ?? 0,
-      churnAlerts: check.churnAlerts ?? 0,
-      churnTargets: 0,
       threadsInfo: "",
       stewardsInfo: "",
-      churnInfo: "",
       quietInfo: "",
       quietThreads: 0,
       quietToJudge: 0,
       quietItems: [],
       quietLeft: [],
       // The hard-signal counts come from the scan step's own return (Trust 2.2a); spelled out so the Candidates type is complete.
-      planRepeatFlagged: check.planRepeatFlagged ?? 0,
-      planRepeatNew: check.planRepeatNew ?? 0,
       sourceErrors: check.sourceErrors ?? 0,
       livenessSources: check.livenessSources ?? 0,
       livenessItems: check.livenessItems ?? 0,
       livenessFlagged: check.livenessFlagged ?? 0,
-      waiverRefused: check.waiverRefused ?? 0,
-      waiverNew: check.waiverNew ?? 0,
       readbackFailures: check.readbackFailures ?? 0,
       cardReadbackFailures: check.cardReadbackFailures ?? 0,
       cardNoticeFailures: check.cardNoticeFailures ?? 0,
@@ -343,8 +334,8 @@ workflow(
     };
     // Recheck the actual signals at the notification boundary. A stale journal total or
     // a standing (already delivered) flag must never trigger triage, an info card or its wake.
-    const signals = candidateCountOf(found);
-    const actionable = check.candidateCount > 0 && signals > 0;
+    const deterministic = summarizeCandidates(found);
+    const actionable = check.candidateCount > 0 && deterministic !== "";
 
     // Only a card's own read-back failed (it is not a candidate, so it opens no card about itself). That is still no healthy tick: the row says so, and nothing is triaged or carded.
     // The outcome does not end in "-failed", so the watchdog does not count its own row as a workflow failure.
@@ -398,27 +389,18 @@ workflow(
       }),
     );
 
-    // On a triage failure the alert keeps the deterministic summary: the candidates never shrink to "healthy".
-    const deterministic = summarizeCandidates(found);
-
-    // An `[info]` stop that suggests `ack` is logged, not asked: the owner is not interrupted for what the triage called routine (a run that failed and was already told to the Coordinator, say).
-    // Four things are never quiet: a triage that failed (the guard needs its verdict), an info verdict that suggests more than an ack, a notice that could not be delivered or a run that had no thread to tell,
-    // and a churning workflow target (the scan has already remembered it, so a quiet log here would lose the alert for good).
-    // `workflowFailures` and `crashedRuns` are not guards: a routine `*-failed` run end is most of what an info stop is made of, and old paused runs kept `crashedRuns` above zero on every scan, so
-    // gating on it opened an `[info, suggests ack]` card on every scan. The count is still logged on the row. A failed run the triage calls worse than info is not an info stop, so it still asks.
-    // The guards are the candidate counts (candidateCountOf), so a standing flag that is not new can be logged as an info stop; the standing counts go on the row below.
-    if (triage.ok && triage.severity === "info" && triage.action === "ack" && !check.mainAlerts && check.notifyFailures === 0 && (check.churnAlerts ?? 0) === 0 && (check.planRepeatNew ?? 0) === 0 && (check.sourceErrors ?? 0) === 0 && (check.livenessFlagged ?? 0) === 0 && (check.waiverNew ?? 0) === 0 && (check.readbackFailures ?? 0) === 0) {
+    // Routine info stops may be logged silently. Never downgrade a hard signal or lost notice.
+    if (triage.ok && triage.severity === "info" && triage.action === "ack" && !found.mainAlerts && !found.notifyFailures &&
+        !found.sourceErrors && !found.livenessFlagged && !found.readbackFailures) {
       yield* step(
         "log-info-stop",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
-          appendWorkflowLog("watchdog-hourly", "info-logged", `${triage.summary} | ${deterministic}`, {
+          appendWorkflowLog("watchdog-hourly", "info-logged", deterministic, {
             candidateCount: check.candidateCount,
             workflowFailures: check.workflowFailures,
             crashedRuns: check.crashedRuns,
             notifyFailures: check.notifyFailures,
-            planRepeatFlagged: check.planRepeatFlagged,
-            waiverRefused: check.waiverRefused,
             triageSeverity: triage.severity,
             triageAction: triage.action,
           });
@@ -428,12 +410,10 @@ workflow(
       return { outcome: "info-logged", errorsLastHour: check.errorsLastHour, candidateCount: check.candidateCount, triage: "ok" };
     }
 
-    // Triage has no main counter and can report "no signals" for a red main. Preserve the actual fault on both delivery paths.
-    const title = !triage.ok
-      ? `Watchdog (triage unavailable): ${deterministic}`
-      : signals === found.mainAlerts
-        ? `Watchdog: ${deterministic}`
-        : `Watchdog [${triage.severity}, suggests ${triage.action}]: ${triage.summary}`;
+    // Both delivery paths use the scan's evidence. Triage only supplies severity and a suggested action.
+    const title = triage.ok
+      ? `Watchdog [${triage.severity}, suggests ${triage.action}]: ${deterministic}`
+      : `Watchdog (triage unavailable): ${deterministic}`;
     const thread = yield* watchdogHelpers.resolveThread();
     const watchdogOwner = { run: "watchdog-hourly", threadId: thread.threadId, threadSource: thread.source };
     // The Coordinator notice for this card goes through deliverNotice, the one notice path (Trust 2.2a, row A3). The card itself opens with notify: false, so there is one send and no second notice.
