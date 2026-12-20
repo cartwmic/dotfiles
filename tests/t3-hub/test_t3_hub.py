@@ -2198,7 +2198,7 @@ class SeatInstanceFlagTest(unittest.TestCase):
         seat_names = {i[len("seat-"):] for i in all_ids if i.startswith("seat-")}
         hand_made = all_ids - {f"seat-{s}" for s in seat_names}
         self.assertEqual(seat_names, set(self.SEATS))
-        self.assertEqual(hand_made, {"antigravity", "codex"}, "a new hand-made id must be left out of the adapter map on purpose")
+        self.assertEqual(hand_made, {"antigravity"}, "a new hand-made id must be left out of the adapter map on purpose")
         self.assertEqual((seed["main"]["instanceId"], seed["coordinator"]["instanceId"]), ("antigravity", "coordinator"))
         want = self.want_of(WorkModeTest.render_personal(scratch_source(codex=True), "linux"))
         owned = WorkModeTest.owned_ids(WorkModeTest.render_personal(REPO, "linux"))
