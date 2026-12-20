@@ -634,33 +634,48 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         self.assertNotEqual(self.leg(0)[0], 0)
 
     def test_workflow_shard_overlaps_dedicated_pool_in_real_leg_4(self):
-        barrier = self.root / "rendezvous"
-        wf_mark = barrier / "wf_ready"
-        pool_mark = barrier / "pool_ready"
-        barrier.mkdir()
-        self._write_suite("tests/t3-workflows", "test_bars.py", f"""
-            import pathlib, time, unittest
-            class B(unittest.TestCase):
-                def test_b(self):
-                    pathlib.Path({str(wf_mark)!r}).write_text("1")
-                    deadline = time.monotonic() + 5
-                    while not pathlib.Path({str(pool_mark)!r}).exists():
-                        if time.monotonic() > deadline:
-                            self.fail("workflow shard did not overlap dedicated pool")
-                        time.sleep(0.02)
-        """)
-        self._write_suite("tests/release-skills", "test_overlap.py", f"""
-            import pathlib, time, unittest
-            class O(unittest.TestCase):
-                def test_o(self):
-                    pathlib.Path({str(pool_mark)!r}).write_text("1")
-                    deadline = time.monotonic() + 5
-                    while not pathlib.Path({str(wf_mark)!r}).exists():
-                        if time.monotonic() > deadline:
-                            self.fail("dedicated pool did not overlap workflow shard")
-                        time.sleep(0.02)
-        """)
+        import socket
+        import threading
+
+        sock_path = str(self.root / "barrier.sock")
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(sock_path)
+        server.listen(2)
+        server.settimeout(5)
+        arrived = []
+
+        def barrier():
+            conns = []
+            try:
+                for _ in range(2):
+                    conn, _ = server.accept()
+                    conns.append(conn)
+                    arrived.append(True)
+                for conn in conns:
+                    conn.sendall(b"ok")
+            except OSError:
+                pass
+            finally:
+                for conn in conns:
+                    conn.close()
+                server.close()
+
+        t = threading.Thread(target=barrier, daemon=True)
+        t.start()
+        body = f"""
+            import socket, unittest
+            class T(unittest.TestCase):
+                def test_overlap(self):
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        s.settimeout(5)
+                        s.connect({sock_path!r})
+                        self.assertEqual(s.recv(2), b"ok")
+        """
+        self._write_suite("tests/t3-workflows", "test_bars.py", body)
+        self._write_suite("tests/release-skills", "test_overlap.py", body)
         rc, out = self.leg(4)
+        t.join(timeout=5)
+        self.assertEqual(len(arrived), 2, out)
         self.assertEqual(rc, 0, out)
         self.assertIn("ids verified", out)
 
