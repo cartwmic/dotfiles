@@ -143,6 +143,7 @@
 
 {{ if eq .profile "personal" }}  shartifact-switch (personal only)  a command that creates or changes `~/.config/agent-harness/disable-shartifact-vouch`, the operator's kill switch for the shartifacts vouch gate
               (a redirect to it, or any command naming it other than a read or `rm`). The Write and Edit tools are guarded by hooks/shartifact_vouch_gate.py.
+  state-copy  (personal only)  copying T3's statev2.sqlite can fill the root filesystem. Query the database in read-only mode.
 {{ end }}  apply       (both profiles)  a command that puts a dotfiles commit on this machine that no main run has tested: `chezmoi apply`, `chezmoi update`, `chezmoi init --apply`,
               `dotfiles-update`, a `run_*` script of the chezmoi source checkout run by hand (`sh <source>/run_once_...sh`), and git `pull`, `merge`, `checkout`, `reset` in that checkout (`git -C`, `cd`, `--git-dir`,
               `--work-tree`, `chezmoi git -- <one of them>`). The refusal on `personal` names `dotfiles-apply [--contains SHA] [PATH...]`, which moves the checkout to a tested commit and applies; on the work profile,
@@ -2592,6 +2593,42 @@ def shartifact_switch_rule(walk, ctx):
 # --- shartifact-switch: personal only (end) ---
 
 
+# --- state-copy: personal only (begin) ---
+STATE_FILE = re.compile(r"(?:^file:|^|[/=<])statev2\.sqlite(?:[?>]|$)")
+STATE_SQL_COPY = re.compile(r"(?:^|[;\n])\s*(?:\.(?:backup|save)\s+|vacuum\s+(?:\w+\s+)?into\b)", re.I)
+STATE_COPY_REFUSED = (
+    'Copying the 27 GB statev2.sqlite can fill the root filesystem. Query it in place with '
+    '`sqlite3 "file:$HOME/.t3/userdata/statev2.sqlite?mode=ro" "SELECT 1"`.'
+)
+
+
+def state_copy_rule(walk, ctx):
+    """Check literal file operands on each command separately so a query and an unrelated copy can share a shell line."""
+    if "statev2.sqlite" not in walk.text:
+        return None
+    for index, cmd in enumerate(walk.cmds):
+        name, args = _base(cmd.argv[0]), cmd.argv[1:]
+        if name not in {"cp", "rsync", "install", "dd", "cat", "tee", "tar", "sqlite3"}:
+            continue
+        if not any(STATE_FILE.search(word) for word in cmd.words[1:]):
+            continue
+        if name == "rsync" and any(a == "--dry-run" or re.fullmatch(r"-[a-zA-Z]*n[a-zA-Z]*", a) for a in args):
+            continue
+        if name == "tar" and not any(a == "--create" or re.fullmatch(r"-?[a-zA-Z]*c[a-zA-Z]*", a) for a in args):
+            continue
+        if name == "sqlite3" and not any(STATE_SQL_COPY.search(a) for a in args):
+            continue
+        if name in {"cat", "dd"}:
+            following = walk.cmds[index + 1] if index + 1 < len(walk.cmds) else None
+            to_tee = following and following.piped and _base(following.argv[0]) == "tee"
+            redirected = any(word.startswith((">", "1>", "&>")) or "statev2.sqlite>" in word for word in cmd.words[1:])
+            if not (to_tee or redirected or (name == "dd" and any(a.startswith("of=") for a in args))):
+                continue
+        return Matched(STATE_COPY_REFUSED, name)
+    return None
+# --- state-copy: personal only (end) ---
+
+
 {{ end -}}
 def apply_rule(walk, ctx):
     if ctx.profile not in GATE_PROFILES:
@@ -2615,7 +2652,7 @@ def apply_rule(walk, ctx):
     return None
 
 
-RULES = (poll_rule, heredoc_rule, kube_rule, rollout_rule, raw_merge_rule, merge_rule, pr_body_rule, issue_body_rule, status_write_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, token_refresh_rule, live_git_rule, shartifacts_link_rule, credential_rule, home_search_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ else }}shartifact_switch_rule, {{ end }}apply_rule, door_rule)
+RULES = (poll_rule, heredoc_rule, kube_rule, rollout_rule, raw_merge_rule, merge_rule, pr_body_rule, issue_body_rule, status_write_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, token_refresh_rule, live_git_rule, shartifacts_link_rule, credential_rule, home_search_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ else }}shartifact_switch_rule, state_copy_rule, {{ end }}apply_rule, door_rule)
 
 
 def refusal(text, ctx):

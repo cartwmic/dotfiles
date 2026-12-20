@@ -1,4 +1,4 @@
-"""The kit's `workflows` and `change` wrappers win on PATH where they are installed, in the shells agents use, started from a PATH that has a shims folder FIRST
+"""The kit's `workflows` and the intent CLI `change` win on PATH after an upgrade, in the shells agents use, started from a PATH that has a shims folder FIRST
 (the shape of the agent harness's own PATH). On the personal profile nothing on PATH is named `lean-change`: the Rust program is not installed there.
 
 Fresh zsh processes (empty environment) in a throwaway HOME: the source's own dot_zshenv, dot_zprofile, mise config and the personal-only agent-kit.toml rendered by
@@ -37,20 +37,26 @@ class KitPath(unittest.TestCase):
             targets.append(self.home / ".config/mise/conf.d/linux.toml")
         for t in targets:
             t.parent.mkdir(parents=True, exist_ok=True)
-        done = subprocess.run([CHEZMOI, "--source", str(source_tree.source()), "--config", str(self.tmp / "chezmoi.yaml"), "--config-format", "yaml", "--destination", str(self.home),
-                               "apply", "--exclude=scripts,externals", *map(str, targets)], capture_output=True, text=True, env=source_tree.chezmoi_env(self.home), timeout=300)
-        self.assertEqual(done.returncode, 0, done.stderr)
+        self.apply(targets)
         (self.home / ".zshrc").write_text(ACTIVATE + "\n")
         self.shims.mkdir(parents=True)
         for name in ("workflows", "lean-change"):   # what a shim of that name would be: it must never win over the kit's wrapper
             (self.shims / name).write_text("#!/bin/sh\n")
             (self.shims / name).chmod(0o755)
 
+    def apply(self, targets):
+        done = subprocess.run([CHEZMOI, "--source", str(source_tree.source()), "--config", str(self.tmp / "chezmoi.yaml"), "--config-format", "yaml", "--destination", str(self.home),
+                               "apply", "--exclude=scripts,externals", *map(str, targets)], capture_output=True, text=True, env=source_tree.chezmoi_env(self.home), timeout=300)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
     def install(self):
         self.bin.mkdir(parents=True)
-        for name in ("workflows", "change"):
-            (self.bin / name).write_text("#!/bin/sh\n")
-            (self.bin / name).chmod(0o755)
+        (self.home / ".local/bin").mkdir(parents=True)
+        stale = self.bin / "change"
+        stale.write_text("#!/bin/sh\n")
+        stale.chmod(0o755)
+        self.apply([self.bin, self.bin.parent / "libexec", self.home / ".config/workflows",
+                    self.home / ".local/bin/change", self.home / ".local/bin/workflows"])
 
     def zsh(self, flags, command):
         env = {"HOME": str(self.home), "USER": os.environ.get("USER", "u"), "TERM": "xterm",
@@ -64,10 +70,13 @@ class KitPath(unittest.TestCase):
 
     def test_the_wrappers_resolve_first_in_every_shell_agents_use(self):
         self.install()
+        provider = self.bin.parent / "libexec/change"
+        self.assertTrue(os.access(provider, os.X_OK))
+        self.assertIn(f'command = "{provider}"', (self.home / ".config/workflows/workflows.toml").read_text())
         for flags, prefix in self.SHELLS:
             with self.subTest(flags=flags, prefix=prefix):
                 found = self.zsh(flags, prefix + "command -v workflows; command -v change")
-                self.assertEqual(found[-2:], [str(self.bin / "workflows"), str(self.bin / "change")])
+                self.assertEqual(found[-2:], [str(self.bin / "workflows"), str(self.home / ".local/bin/change")])
 
     def test_where_the_wrapper_folder_is_absent_change_is_not_found_and_workflows_is_not_the_kits(self):
         for flags, prefix in self.SHELLS:

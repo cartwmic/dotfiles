@@ -64,6 +64,9 @@ Use the workflow for writes to a lead’s or coordinator’s run on work.
 <!-- rule preserve-vouch-switch tier=3 proof=bash.shartifact_switch -->
 Only the operator can disable the personal publication check.
 
+<!-- rule query-t3-in-place tier=3 proof=bash.state_copy -->
+On personal hosts, query T3 with `file:$HOME/.t3/userdata/statev2.sqlite?mode=ro`. Copying the 27 GB database can fill the root filesystem.
+
 <!-- rule tested-dotfiles tier=3 proof=bash.apply -->
 Use the tested dotfiles apply command.
 

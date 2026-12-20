@@ -94,9 +94,7 @@ const readCard=id=>JSON.parse(command('python3','-IB',path.join(clients,'land-ev
 const personal = repo==='cartwmic/scratch';
 if (personal) delete record.card;
 else decision('card',question(record),'approve','  approve\n');
-const kit=path.join(scratchHome,'.local/share/agent-kit/bin/change');
-copy(path.join(repoRoot,'dot_local/share/agent-kit/bin/executable_change'),kit);
-const cli = (...args)=>command(kit,...args);
+const cli = (...args)=>command('change',...args);
 cli('intent'); assert.deepEqual(JSON.parse(fs.readFileSync(file('intent.json'))).lines,['1. ']);
 fs.writeFileSync(file('intent.json'),JSON.stringify(record));
 if (personal) assert(!cli('intent','intent.json').includes('Card:'));

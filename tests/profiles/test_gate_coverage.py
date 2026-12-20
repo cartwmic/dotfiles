@@ -95,6 +95,7 @@ SAMPLES = {
     "token_refresh": ("session-cost --refresh", "session-cost"),
     "bash_engine": ("loop-engine append lead-demo-1 --record-id r --kind note", "loop-engine status lead-demo-1"),
     "shartifact_switch": ("touch ~/.config/agent-harness/disable-shartifact-vouch", "cat ~/.config/agent-harness/disable-shartifact-vouch"),
+    "state_copy": ("cp ~/.t3/userdata/statev2.sqlite /tmp/snapshot", 'sqlite3 "file:$HOME/.t3/userdata/statev2.sqlite?mode=ro" "SELECT 1"'),
     "apply": ("chezmoi apply", "chezmoi status"),
     "door": ("git tag", "git status"),
 }
@@ -127,7 +128,7 @@ if json.load(sys.stdin)["value"] == "git tag":
     finally:
         sys.path.pop(0)
     names = [rule.__name__.removesuffix("_rule") for rule in module["RULES"]]
-    missing = {"bash_engine"} if profile == PERSONAL else {"shartifact_switch"}
+    missing = {"bash_engine"} if profile == PERSONAL else {"shartifact_switch", "state_copy"}
     if sorted(names) != sorted(samples.keys() - missing):
         raise ValueError(f"{profile}: RULES and breach samples differ: {sorted(set(names) ^ (samples.keys() - missing))}")
 

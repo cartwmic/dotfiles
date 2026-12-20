@@ -59,7 +59,7 @@ class PersonalRender(unittest.TestCase):
             path.write_text(self.personal)
             py_compile.compile(str(path), cfile=str(Path(tmp) / "x.pyc"), doraise=True)
         rules = re.search(r"^RULES = \((.*)\)$", self.personal, re.M).group(1)
-        self.assertEqual(rules.replace("shartifact_switch_rule, ", ""), re.search(r"^RULES = \((.*)\)$", self.work, re.M).group(1).replace("bash_engine_rule, ", ""))
+        self.assertEqual(rules.replace("shartifact_switch_rule, state_copy_rule, ", ""), re.search(r"^RULES = \((.*)\)$", self.work, re.M).group(1).replace("bash_engine_rule, ", ""))
 
     # The three lines the personal render rewords (the template guards on them): personal text -> the work line it has. The work render keeps each work line exactly.
     REWORDED = {
@@ -78,17 +78,21 @@ class PersonalRender(unittest.TestCase):
         for personal_line, work_line in self.REWORDED.items():
             self.assertIn(personal_line, personal)
             self.assertIn(work_line, work)
-        lines = [self.REWORDED.get(l, l) for l in self.strip_switch(self.personal).splitlines()]
+        lines = [self.REWORDED.get(l, l) for l in self.strip_personal_rules(self.personal).splitlines()]
         self.assertEqual([l for l in lines if l not in work and not l.startswith(("RULES = (", '"""Fourteen refusals', '"""Thirteen refusals'))], [])
 
     @staticmethod
-    def strip_switch(text):
-        """The one thing the personal render adds: the shartifact-switch rule (the Bash side of the vouch kill-switch guard), its two header lines and its place in RULES."""
-        text = re.sub(r"# --- shartifact-switch: personal only \(begin\) ---.*?# --- shartifact-switch: personal only \(end\) ---\n", "", text, flags=re.S)
+    def strip_personal_rules(text):
+        """Strip only the two personal guards, their header entries and their places in RULES."""
+        for name in ("shartifact-switch", "state-copy"):
+            text = re.sub(rf"# --- {name}: personal only \(begin\) ---.*?# --- {name}: personal only \(end\) ---\n", "", text, flags=re.S)
+            text = text.replace(name.replace("-", "_") + "_rule, ", "")
         text = re.sub(r"  shartifact-switch \(personal only\).*\n.*\n", "", text)
-        return text.replace("shartifact_switch_rule, ", "")
+        return re.sub(r"  state-copy  \(personal only\).*\n", "", text)
 
-    def test_the_personal_render_adds_only_the_shartifact_switch_rule(self):
+    def test_only_personal_adds_the_switch_and_state_copy_guards(self):
+        self.assertIn("def state_copy_rule", self.personal)
+        self.assertNotIn("statev2.sqlite", self.work)
         self.assertIn("def shartifact_switch_rule", self.personal)
         self.assertNotIn("shartifact_switch_rule", self.work)
         self.assertNotIn("disable-shartifact-vouch", self.work, "the work render names nothing of the personal kill switch")
@@ -136,6 +140,7 @@ class PersonalRender(unittest.TestCase):
                 ("credential", "cat ~/.netrc", {}),
                 ("credential", "sed 's/password=.*/password=<hidden>/' notes.txt", {}),
                 ("shartifact_switch", "touch ~/.config/agent-harness/disable-shartifact-vouch", {}),
+                ("state_copy", "cp statev2.sqlite /tmp/db", {}),
                 ("apply", "chezmoi apply", {}),
             ]
             refused_by = set()
@@ -154,7 +159,7 @@ class PersonalRender(unittest.TestCase):
                     self.assertIsNone(bash_rules.refusal(text, ctx(**kw)))
 
             active = [rule for rule in bash_rules.RULES if rule not in (bash_rules.shartifacts_link_rule, bash_rules.door_rule)]
-            self.assertEqual(len(active), 19)
+            self.assertEqual(len(active), 20)
             self.assertEqual(refused_by, {rule.__name__.replace("_rule", "") for rule in active})
             self.assertNotIn("ledger", (bash_rules.__doc__ or "").lower())
 

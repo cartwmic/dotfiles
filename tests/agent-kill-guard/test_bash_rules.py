@@ -76,6 +76,48 @@ def ctx(profile=DEFAULT_PROFILE, tool="Bash", env=None, cwd="/work", files=None,
                               origin_of=lambda directory: origins.get(directory), container=container, coordinator_repo=coordinator_repo, visibility=visibility, requires_land_review=requires_land_review)
 
 
+class StateCopy(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import runpy
+        cls.rules = runpy.run_path(str(hooks_render.hooks_dir("personal") / "bash_rules.py"))
+
+    def test_refuses_database_copies_and_points_to_read_only_queries(self):
+        for command in (
+            "cp ~/.t3/userdata/statev2.sqlite /tmp/snapshot",
+            'sudo /bin/cp -a "$HOME/.t3/userdata/statev2.sqlite" .',
+            "rsync -av -- statev2.sqlite /var/tmp/",
+            "install -m 600 statev2.sqlite snapshot",
+            "cat statev2.sqlite > snapshot",
+            "cat statev2.sqlite>>snapshot",
+            "cat ~/.t3/userdata/statev2.sqlite | tee /tmp/db",
+            "cat <statev2.sqlite | tee /tmp/db",
+            "tee /tmp/db < statev2.sqlite",
+            "dd if=statev2.sqlite of=/tmp/db",
+            "tar -czf snapshot.tgz statev2.sqlite",
+            'sqlite3 "file:$HOME/.t3/userdata/statev2.sqlite?mode=ro" ".backup /tmp/db"',
+            'sqlite3 statev2.sqlite "vacuum main into \'snapshot\'"',
+            'sqlite3 statev2.sqlite "VACUUM INTO \'/tmp/db\'"',
+        ):
+            with self.subTest(command=command):
+                found = self.rules["refusal"](command, ctx())
+                self.assertIsNotNone(found)
+                self.assertEqual(found[0], "state_copy")
+                self.assertIn("27 GB", found[1])
+                self.assertIn("file:$HOME/.t3/userdata/statev2.sqlite?mode=ro", found[1])
+
+    def test_allows_queries_metadata_and_unrelated_copies(self):
+        for command in (
+            'sqlite3 "file:$HOME/.t3/userdata/statev2.sqlite?mode=ro" "SELECT 1" > result',
+            "ls -lh statev2.sqlite", "stat statev2.sqlite", "du -h statev2.sqlite",
+            "dd if=statev2.sqlite count=1 | wc -c", "cat statev2.sqlite | wc -c", "stat statev2.sqlite && cp other /tmp/db",
+            "cp statev2.sqlite-wal /tmp/wal", "echo 'cp statev2.sqlite /tmp/db'",
+            "rsync --dry-run statev2.sqlite /tmp/", "tar -tf statev2.sqlite",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(self.rules["refusal"](command, ctx()))
+
+
 class RawMerge(unittest.TestCase):
     GATED = "ci-main-status --merge-gate dotfiles && pr-body-check dotfiles 7 && gh pr merge 7 --match-head-commit " + "a" * 40
 
