@@ -630,7 +630,7 @@ workflow("land", {
   // and previously burned the end-notice reservation with a bogus cancel.
   onEnd: Effect.fn(function* (p: Payload, end: { id?: string; outcome?: string; reason?: string }) {
     if (end.outcome === "cancelled" || end.outcome === "failed") {
-      yield* Effect.promise(() => notifyNonMerge(p, end.id, end.outcome!, end.reason || "run did not complete before merge"));
+      yield* Effect.promise(() => notifyNonMerge(p, end.id, end.outcome!, end.reason || ""));
     }
   }),
 }, Effect.fn(function* (p: Payload, run: { id: string }) {

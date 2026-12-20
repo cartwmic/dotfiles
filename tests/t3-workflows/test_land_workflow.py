@@ -1205,15 +1205,21 @@ fs.mkdirSync(path.join(badState, 'coordinator', 'actions.jsonl'), { recursive: t
 process.env.XDG_STATE_HOME = badState;
 fs.rmSync(t3SendLog, { force: true });
 try {
-  await endOfRun('land', { ...payload, change_id: 'eisdir-1' }, 'cancelled', 'eisdir-run-1');
+  await endOfRun('land', { ...payload, change_id: 'eisdir-1' }, 'failed', 'eisdir-run-1');
   assert.equal(threadSends().length, 1);
-  assert.match(threadSends()[0].body, /merge status unknown \(read-error:EISDIR\)/);
+  const body = threadSends()[0].body;
+  assert.match(body, /merge status unknown \(read-error:EISDIR\)/);
+  assert.match(body, /check GitHub before retrying/);
+  assert.doesNotMatch(body, /run did not complete before merge/);
   const wfRows = fs.readFileSync(path.join(badState, 'agent-ops', 'workflows.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
   const fallback = wfRows.find(r => r.action === 'end-notice' && r.run === 'eisdir-run-1');
   assert(fallback, JSON.stringify(wfRows));
   assert.equal(fallback.merged, 'unknown');
   assert.equal(fallback.merge_lookup_error, 'read-error:EISDIR');
   assert.equal(fallback.action_log_error, 'EISDIR');
+  assert.match(fallback.summary, /merge status unknown \(read-error:EISDIR\)/);
+  assert.match(fallback.summary, /check GitHub before retrying/);
+  assert.doesNotMatch(fallback.summary, /run did not complete before merge/);
 } finally {
   process.env.XDG_STATE_HOME = savedXdg;
 }
