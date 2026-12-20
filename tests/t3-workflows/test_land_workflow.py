@@ -1139,6 +1139,32 @@ const launch = JSON.parse(fs.readFileSync(file('launch'), 'utf8'));
 assert.equal(launch.notifyThreadId, 'lead-thread-123');
 """)
 
+    def test_suspend_does_not_send_cancel_notice_and_real_end_does(self):
+        self.journey(r"""
+const payload = { project: 'p', projectPath, repo, prs: [7], override: '', change_id: 'susp-1', notifyThreadId: 'lead-thread-susp' };
+flush(); fs.writeFileSync(file('calls'), ''); fs.rmSync(t3SendLog, { force: true });
+script.suspendAt = name => name === 'ledger-7-' + first.name;
+const suspended = await runUntilSuspended('land', payload, 'susp-run-1');
+assert.equal(suspended.suspended, true);
+assert.equal(threadSends().length, 0, 'agent.try suspend must not fire a bogus cancelled end-notice');
+assert(!fs.existsSync(path.join(tmpState, 'agent-ops', 'change-notices', 'susp-run-1.json')));
+// Completed outcome from T3 onEnd sends nothing extra.
+await endOfRun('land', payload, 'completed', 'susp-run-1');
+assert.equal(threadSends().length, 0);
+// Real cancel fires end-notice once to notifyThreadId.
+await endOfRun('land', payload, 'cancelled', 'susp-run-1');
+assert.equal(threadSends().length, 1);
+assert.equal(threadSends()[0].thread, 'lead-thread-susp');
+assert.match(threadSends()[0].body, /ended: cancelled/);
+// Unexpected failure also sends one end-notice.
+fs.rmSync(t3SendLog, { force: true });
+const failPayload = { ...payload, change_id: 'fail-1' };
+await endOfRun('land', failPayload, 'failed', 'fail-run-1');
+assert.equal(threadSends().length, 1);
+assert.equal(threadSends()[0].thread, 'lead-thread-susp');
+assert.match(threadSends()[0].body, /ended: failed/);
+""")
+
 
 if __name__ == "__main__":
     unittest.main()

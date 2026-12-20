@@ -521,6 +521,43 @@ function clients(p: Payload) {
   return { principlesFile, diffFile, packetFile, git, gitRaw, api, gh, evidence, helper, pin, load, comments, current, save, cached, buildPathLineChecker, protection, ci, compose, integrate, cleanup, premerge, merge };
 }
 
+async function notifyNonMerge(p: Payload, runId: string | undefined, outcome: string, detail: string) {
+  const ownerRun = (bin: string, args: string[], opts: { timeout: number; input?: string }) =>
+    runCommand(bin, args, { ...opts, cwd: p.projectPath });
+  const notify = readThreadId(p.notifyThreadId);
+  const noticeStart = Date.now();
+  const summary = [
+    "Repo: " + p.repo + " PRs: " + p.prs.join(", "),
+    detail || "run did not complete before merge",
+    "Next: inspect refusal/error and retry land. Replay: change replay " + p.change_id,
+  ].join(" | ");
+  const res = await endNoticeOnce(ownerRun, "land", runId, {
+    run: p.change_id,
+    threadId: notify.threadId,
+    threadSource: notify.source,
+  }, { outcome, summary });
+  try {
+    appendAction({
+      ts: new Date().toISOString(),
+      change_id: p.change_id,
+      action: "end-notice",
+      stage: "notify",
+      outcome: res.ok ? "sent" : (notify.threadId ? "failed" : "skipped"),
+      duration_ms: Math.max(0, Date.now() - noticeStart),
+      run: runId || "unknown",
+      repo: p.repo,
+      prs: p.prs,
+      run_outcome: outcome,
+      thread_id: notify.threadId,
+      thread_source: notify.source,
+      ...(res.route ? { route: res.route } : {}),
+      ...(res.detail ? { detail: res.detail } : {}),
+    });
+  } catch {
+    // Never mask the run outcome or fail onEnd if the action log cannot be written.
+  }
+}
+
 workflow("land", {
   version: 4,
   payload: Schema.Struct({
@@ -530,6 +567,14 @@ workflow("land", {
     context: Schema.optionalKey(Schema.String),
   }),
   returns: Schema.Struct({ outcome: Schema.String, summary: Schema.String }),
+  // T3 runs onEnd only when a run actually terminates (cancelled/failed), never
+  // when agent.try suspends its fiber. Effect.ensuring fires on every suspend
+  // and previously burned the end-notice reservation with a bogus cancel.
+  onEnd: Effect.fn(function* (p: Payload, end: { id?: string; outcome?: string; reason?: string }) {
+    if (end.outcome === "cancelled" || end.outcome === "failed") {
+      yield* Effect.promise(() => notifyNonMerge(p, end.id, end.outcome!, end.reason || "run did not complete before merge"));
+    }
+  }),
 }, Effect.fn(function* (p: Payload, run: { id: string }) {
   const io = clients(p);
   const ownerRun = (bin: string, args: string[], opts: { timeout: number; input?: string }) =>
@@ -543,10 +588,7 @@ workflow("land", {
   // Store refusals as ordinary durable outcomes. Resuming a failed check must
   // never replay the merge side effect or turn an error into an approval.
   let failure = "";
-  let mergedOk = false;
   let combinedNoticeSent = false;
-  let exitOutcome = "cancelled";
-  let exitSummary = "";
   const effect = (task: () => Promise<string>) => Effect.gen(function* () { return yield* Effect.promise(task); });
   const attempt = (name: string, stage: string, task: () => Promise<unknown>, recordResult = false) => Effect.gen(function* () {
     const json = yield* step(name, { returns: Schema.String }, effect(async () => {
@@ -569,11 +611,7 @@ workflow("land", {
     failure = result.reason || "";
     return result.value;
   });
-  const refused = () => {
-    exitOutcome = "refused";
-    exitSummary = failure;
-    return { outcome: "refused", summary: failure };
-  };
+  const refused = () => ({ outcome: "refused", summary: failure });
   const body = Effect.gen(function* () {
     const loaded = yield* check("load", "load", async () => {
       const start = Date.now();
@@ -1133,9 +1171,6 @@ workflow("land", {
       }
       merged = yield* check("merge", "merge", () => io.merge(target, combined, pins, override));
       if (failure) return refused();
-      mergedOk = true;
-      exitOutcome = "merged";
-      exitSummary = merged;
     } finally {
       if (temporary) {
         yield* step("cleanup", { returns: Schema.String }, effect(async () => {
@@ -1157,32 +1192,9 @@ workflow("land", {
     }));
     return { outcome: "merged", summary: merged };
   });
-  return yield* Effect.ensuring(body, Effect.gen(function* () {
-    yield* Effect.promise(async () => {
-      if (mergedOk || combinedNoticeSent) return;
-      const noticeStart = Date.now();
-      const summary = [
-        "Repo: " + p.repo + " PRs: " + p.prs.join(", "),
-        exitSummary || "run did not complete before merge",
-        "Next: inspect refusal/error and retry land. Replay: change replay " + p.change_id,
-      ].join(" | ");
-      const res = await endNoticeOnce(ownerRun, "land", run.id, {
-        run: p.change_id,
-        threadId: notify.threadId,
-        threadSource: notify.source,
-      }, { outcome: exitOutcome, summary });
-      try {
-        log("notify", res.ok ? "sent" : (notify.threadId ? "failed" : "skipped"), noticeStart, {
-          action: "end-notice",
-          run_outcome: exitOutcome,
-          thread_id: notify.threadId,
-          thread_source: notify.source,
-          ...(res.route ? { route: res.route } : {}),
-          ...(res.detail ? { detail: res.detail } : {}),
-        });
-      } catch {
-        // Never mask the run outcome if the action log cannot be written on exit.
-      }
-    });
-  }));
+  const result = yield* body;
+  if (result.outcome !== "merged" && !combinedNoticeSent) {
+    yield* Effect.promise(() => notifyNonMerge(p, run.id, result.outcome, result.summary));
+  }
+  return result;
 }));
