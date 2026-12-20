@@ -9,49 +9,56 @@ from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GATE_TIMEOUT_S = 40
-ARTIFACT_TOOLS = ("mcp__shartifacts__create_artifact", "mcp__shartifacts__update_artifact")
+ARTIFACT_TOOLS = ("mcp__shartifacts__create_artifact", "mcp__shartifacts__update_artifact", "mcp__shartifacts__deploy_app")
 # Cursor names a direct MCP call `MCP:<tool>` without the server. These tool names are the ones of the shartifacts and Plane MCP servers this adapter cares about.
-SERVER_OF = {"create_artifact": "shartifacts", "update_artifact": "shartifacts", "page": "plane"}
+SERVER_OF = {"create_artifact": "shartifacts", "update_artifact": "shartifacts", "deploy_app": "shartifacts", "page": "plane"}
 
 
-def claude_shaped(harness, data):
-    """The Claude-shaped {tool_name, tool_input, cwd} of one harness's tool payload, or None when this adapter does not decide that call."""
+def _reject_constant(token):
+    raise ValueError(f"invalid JSON number: {token}")
+
+
+def parse_payload(harness, raw):
+    """Return a mapped call, or None only for an unrelated tool. Invalid input raises ValueError."""
+    data = json.loads(raw, parse_constant=_reject_constant)
     if not isinstance(data, dict):
-        return None
+        raise ValueError("expected a hook object")
     cwd = data.get("cwd") if isinstance(data.get("cwd"), str) and data.get("cwd") else None
-    if harness in ("pi", "codex"):
-        return data if isinstance(data.get("tool_name"), str) else None
-    if harness == "cursor":
-        name, tool_input = data.get("tool_name"), data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
-        if name == "Shell":
-            return {"tool_name": "Bash", "tool_input": tool_input, "cwd": cwd or tool_input.get("cwd")}
-        if name in ("Write", "Edit"):
-            return {"tool_name": name, "tool_input": tool_input, "cwd": cwd}
-        if isinstance(name, str) and name.startswith("MCP:"):
-            tool = name[len("MCP:"):]
-            return {"tool_name": "mcp__%s__%s" % (SERVER_OF[tool], tool), "tool_input": tool_input, "cwd": cwd} if tool in SERVER_OF else None
-        if name == "CallDynamicTool":
-            namespace, tool = tool_input.get("namespace"), tool_input.get("toolName")
-            arguments = tool_input.get("arguments")
-            if isinstance(arguments, str):  # some Cursor builds send the arguments as a JSON string
-                try:
-                    arguments = json.loads(arguments)
-                except ValueError:
-                    arguments = None
-            if isinstance(namespace, str) and isinstance(tool, str):
-                name = "mcp__%s__%s" % (namespace, tool)
-                if not isinstance(arguments, dict):
-                    # unreadable arguments on a publish fail closed: this stand-in is a sign-off title with no vouched content, so the vouch gate refuses it
-                    arguments = {"id": "unreadable", "title": "unreadable report"} if name in ARTIFACT_TOOLS else {}
-                return {"tool_name": name, "tool_input": arguments, "cwd": cwd}
-        return None
     if harness == "antigravity":
         call = data.get("toolCall")
-        args = call.get("args") if isinstance(call, dict) else None
+        if not isinstance(call, dict) or not isinstance(call.get("name"), str) or not call["name"].strip():
+            raise ValueError("missing tool call")
+        if call["name"] != "run_command":
+            return None
+        args = call.get("args")
         command = args.get("CommandLine") if isinstance(args, dict) else None
-        if isinstance(call, dict) and call.get("name") == "run_command" and isinstance(command, str) and command.strip():
-            return {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd}
-        return None
+        if not isinstance(command, str) or not command.strip():
+            raise ValueError("missing command")
+        return {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd}
+
+    name, tool_input = data.get("tool_name"), data.get("tool_input")
+    if not isinstance(name, str) or not name.strip() or not isinstance(tool_input, dict):
+        raise ValueError("expected tool_name and tool_input")
+    if harness in ("pi", "codex"):
+        return data
+    if name == "Shell":
+        return {"tool_name": "Bash", "tool_input": tool_input, "cwd": cwd or tool_input.get("cwd")}
+    if name in ("Write", "Edit"):
+        return {"tool_name": name, "tool_input": tool_input, "cwd": cwd}
+    if name.startswith("MCP:"):
+        tool = name[len("MCP:"):]
+        if tool in SERVER_OF:
+            return {"tool_name": "mcp__%s__%s" % (SERVER_OF[tool], tool), "tool_input": tool_input, "cwd": cwd}
+    if name == "CallDynamicTool":
+        namespace, tool = tool_input.get("namespace"), tool_input.get("toolName")
+        arguments = tool_input.get("arguments")
+        if arguments is None and namespace != "shartifacts":
+            arguments = {}
+        elif isinstance(arguments, str):
+            arguments = json.loads(arguments, parse_constant=_reject_constant)
+        if not all(isinstance(s, str) and s.strip() for s in (namespace, tool)) or not isinstance(arguments, dict):
+            raise ValueError("invalid dynamic tool call")
+        return {"tool_name": "mcp__%s__%s" % (namespace, tool), "tool_input": arguments, "cwd": cwd}
     return None
 
 
@@ -106,19 +113,11 @@ def answer_gate(harness, refusal):
 
 def gate(harness, raw):
     try:
-        payload = claude_shaped(harness, json.loads(raw))
-    except (ValueError, KeyError) as exc:
+        payload = parse_payload(harness, raw)
+    except (ValueError, KeyError, RecursionError) as exc:
         log_failure(harness, "could not map the payload (%s)" % type(exc).__name__)
-        payload = None
-    refusal = None
-    if payload:
-        try:
-            refusal = run_gate(harness, payload)
-        except Exception as exc:  # a fault here fails open, except for a shartifacts publish, which fails closed
-            log_failure(harness, "gates crashed (%s)" % type(exc).__name__)
-            if payload.get("tool_name") in ARTIFACT_TOOLS:
-                refusal = "shartifact-vouch gate: the check crashed (%s); the shartifacts publish is refused." % type(exc).__name__
-    return answer_gate(harness, refusal)
+        return answer_gate(harness, "Vouch check refused the call. Retry with a complete JSON tool call.")
+    return answer_gate(harness, run_gate(harness, payload) if payload else None)
 
 
 def main(argv=None):
@@ -128,9 +127,9 @@ def main(argv=None):
     try:
         raw = sys.stdin.read()
         text, code = gate(args.harness, raw)
-    except Exception as exc:  # fails open: a fault in this file lets the call run
+    except Exception as exc:
         log_failure(args.harness, "adapter crashed (%s)" % type(exc).__name__)
-        text, code = ("{\"decision\": \"allow\"}", 0) if args.harness == "antigravity" else ("", 1 if args.harness == "cursor" else 0)
+        text, code = answer_gate(args.harness, "Vouch check failed. Restore vouch_adapter.py from dotfiles and retry.")
     if text:
         print(text)
     return code

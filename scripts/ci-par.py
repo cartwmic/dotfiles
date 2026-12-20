@@ -110,6 +110,7 @@ MEASURED_SECONDS = {
         "test_decision_measures.py": 0.82,
         "test_gate_park.py": 6.461,
         "test_gate_tracking.py": 0.212,
+        "test_land_workflow.py": 93.6,  # hosted linux-2 on PR 2056, before splitting
         "test_node_worker.py": 1.196,
         "test_open_items.py": 33.166,
         "test_schedule_approval.py": 1.162,
@@ -276,6 +277,11 @@ SHARD_JOB_SECONDS = {
     "test_decision_measures.py": 0.392,
     "test_gate_park.py": 2.506,
     "test_gate_tracking.py": 0.185,
+    # Four-way split on the local cluster, job 20261220T022806Z-4bf1fd.
+    "test_land_workflow.py#Land/1": 56.1,
+    "test_land_workflow.py#Land/2": 72.5,
+    "test_land_workflow.py#Land/3": 97.7,
+    "test_land_workflow.py#Land/4": 59.6,
     "test_node_worker.py": 0.732,
     "test_open_items.py": 4.399,
     "test_schedule_approval.py": 0.442,
@@ -298,7 +304,7 @@ SHARD_JOB_SECONDS = {
 # Leg 1 has Node/Bun and the explicit --split, --shards and --per-test work.
 # Leg 3 warms Chromium for shx. Leg 7 installs PowerShell for agent-desktop.
 LINUX_LEGS = 11
-WORKFLOW_LEGS = {7: 1, 2: 2}
+WORKFLOW_LEGS = {4: 1, 2: 2}
 DEDICATED = {
     2: ("tests/agent-check",),
     3: ("tests/shx",),
@@ -345,7 +351,7 @@ class ShardFail(Exception):
 
 def shard_jobs(files):
     """{job name: (weight, [ids])} for every id of tests/t3-workflows, each id in exactly one job. The crash case is a job alone. The non-crash methods of
-    the two T3WorkflowsTests classes split round-robin into SHARD_GROUPS jobs each (listing order); every other class is one job,
+    Land and the two T3WorkflowsTests classes split round-robin into SHARD_GROUPS jobs each (listing order); every other class is one job,
     and every other file is one job.
     Each job weighs SHARD_JOB_SECONDS, falling back to the table mean."""
     shard_mean = sum(SHARD_JOB_SECONDS.values()) / len(SHARD_JOB_SECONDS)
@@ -359,7 +365,7 @@ def shard_jobs(files):
         classes = {}
         for t in ids:
             classes.setdefault(t.rsplit(".", 1)[0], []).append(t)
-        split_file = f == "test_t3_workflows_gate_and_watchdog.py"
+        split_file = f in ("test_t3_workflows_gate_and_watchdog.py", "test_land_workflow.py")
         if not split_file and f not in ("test_t3_workflows.py", "test_vouch_workflow.py"):
             jobs[f"{SHARD_DIR}:{f}"] = (weight(f), ids)
             continue

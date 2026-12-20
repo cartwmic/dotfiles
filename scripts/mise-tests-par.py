@@ -44,8 +44,11 @@ def mac_shard(cmd):
     suite = words[words.index("-s") + 1]
     if suite == "tests/work-mac-instances":
         return work_mac_shard(words)
-    return {"tests/t3-hub": "2",
-            "tests/profiles": "3", "tests/hub": "3"}.get(suite, "4")
+    # Keep the two golden families in place. Spread the independent suites
+    # that took runner 4 to 164 CPU seconds (PR 2056) across the other three.
+    return {"tests/agent-scratch": "1", "tests/launchd-reload": "1", "tests/agent-docker": "1",
+            "tests/t3-hub": "2", "tests/agent-browser": "2",
+            "tests/profiles": "3", "tests/hub": "3", "tests/instances": "3", "tests/agent-events": "3"}.get(suite, "4")
 
 
 def main():

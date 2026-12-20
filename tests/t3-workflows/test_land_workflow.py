@@ -151,7 +151,7 @@ async function land(fault='',prs=[7],override=''){
  const out=await runAsync('land',{project:'p',projectPath,repo,prs,override,change_id:id},id);
  const trace=log().filter(r=>r.change_id===id);
  assert.equal(trace.filter(r=>r.stage==='result').length,1,JSON.stringify(trace));
- if (out.result.outcome==='refused' && fault!=='race') assert(!calls().some(args=>args[1]==='merge'));
+ if (out.result.outcome==='refused' && !['race','merge-timeout'].includes(fault)) assert(!calls().some(args=>args[1]==='merge'));
  return { ...out.result,trace,agents:out.calls.map(c=>c.name) };
 }
 const reject=async(fault,match,prs,override)=>{
@@ -293,6 +293,48 @@ await reject('network',/gh api failed/);
 await reject('plan-limit',/gh api failed/);
 await reject('unprotected',/gh api failed/);
 """,repo='cartwmic/loop-engine')
+
+    def test_unprotected_single_waits_for_active_workflows(self):
+        self.journey(r"""
+const result=await land('unprotected-registering');
+assert.equal(result.outcome,'merged',JSON.stringify(result));
+const events=calls();
+const checks=events.flatMap((a,i)=>a[1]?.includes(head+'/check-runs')?[i]:[]);
+assert.equal(checks.length,3);
+assert(checks.at(-1)<events.findIndex(a=>a.includes('context=land/reviewed')));
+process.env.MERGE_GATE_WAIT_MS='1';
+await reject('unprotected-registering',/Timed out waiting/);
+assert(!calls().some(a=>a.includes('context=land/reviewed')));
+""",repo='cartwmic/scratch')
+
+    def test_unprotected_single_without_active_workflows(self):
+        self.journey(r"""
+for (const fault of ['unprotected-empty','unprotected-404']) {
+ const result=await land(fault);
+ assert.equal(result.outcome,'merged',JSON.stringify(result));
+ assert.equal(calls().filter(a=>a[1]?.includes(head+'/check-runs')).length,1);
+ assert(calls().some(a=>a[1]?.includes('/actions/workflows')));
+}
+""",repo='cartwmic/scratch')
+
+    def test_merge_readback_waits_for_both_confirmation_and_sha(self):
+        self.journey(r"""
+const result=await land('merge-lag');
+const snapshot=JSON.parse(fs.readFileSync(file('snapshot')));
+assert.equal(result.outcome,'merged',JSON.stringify(result));
+assert.equal(result.summary,snapshot[7].merge_commit_sha);
+assert.equal(result.trace.at(-1).merge_sha,result.summary);
+assert.equal(snapshot.merge_reads,3);
+assert.equal(calls().filter(a=>a[1]==='merge').length,1);
+""")
+
+    def test_merge_readback_timeout_refuses_without_retrying_merge(self):
+        self.journey(r"""
+process.env.MERGE_GATE_READBACK_MS='1';
+const result=await reject('merge-timeout',/Pinned merge could not be verified/);
+assert.equal(calls().filter(a=>a[1]==='merge').length,1);
+assert(!result.trace.some(r=>r.merge_sha || r.outcome==='merged'));
+""")
 
     def test_unprotected_integration_waits_for_both_sources(self):
         self.journey(r"""

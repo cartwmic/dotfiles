@@ -96,13 +96,13 @@ function clients(p: Payload) {
   const principlesFile = path.join(harness, "design-principles.md");
   const diffFile = (pr: number) => path.join(state, "land-diffs", p.change_id + "-" + pr + ".diff");
   let env: ReturnType<typeof githubEnv>;
-  const run = (bin: string, args: string[], input = "", allowUnprotected = false) => new Promise<string>((resolve, reject) => {
+  const run = (bin: string, args: string[], input = "", optional?: "protection" | "workflows") => new Promise<string>((resolve, reject) => {
     env ??= githubEnv(home);
     const child = execFile(bin, args, { cwd: p.projectPath, env, encoding: "buffer", maxBuffer: Infinity }, (err, data, stderr) => {
       // Never copy stderr, private comments or the command's input into the log.
-      if (err && allowUnprotected) {
+      if (err && optional) {
         const message = stderr.toString();
-        if (/\bHTTP 404\b/.test(message) || (/\bHTTP 403\b/.test(message) &&
+        if (/\bHTTP 404\b/.test(message) || (optional === "protection" && /\bHTTP 403\b/.test(message) &&
             /\bUpgrade to GitHub Pro\b/i.test(message + data.toString()))) return resolve("null");
       }
       if (err) return reject(Error(path.basename(bin) + " " + args[0] + " failed (" + err.code + ")"));
@@ -184,7 +184,7 @@ function clients(p: Payload) {
   const protection = async (personal: boolean): Promise<Protection> => {
     if (p.repo.toLowerCase() === "cartwmic/dotfiles") return { names: ["ci-ok"], strict: true };
     const endpoint = "repos/" + p.repo + "/branches/main/protection/required_status_checks";
-    const response = await run("gh", ["api", endpoint], "", personal);
+    const response = await run("gh", ["api", endpoint], "", personal ? "protection" : undefined);
     const required = JSON.parse(response);
     if (personal && required === null) return null;
     const names: string[] = required.contexts.filter((name: string) => name !== "land/reviewed");
@@ -194,6 +194,11 @@ function clients(p: Payload) {
   const checkRuns = async (head: string) => {
     const pages = await api("commits/" + head + "/check-runs?filter=latest&per_page=100", "--paginate", "--slurp");
     return pages.flatMap((page: any) => page.check_runs);
+  };
+  const hasActiveWorkflows = async () => {
+    const endpoint = "repos/" + p.repo + "/actions/workflows?per_page=100";
+    const pages = JSON.parse(await run("gh", ["api", endpoint, "--paginate", "--slurp"], "", "workflows"));
+    return pages !== null && pages.some((page: any) => page.workflows.some((w: any) => w.state === "active"));
   };
   const signals = async (head: string, runs: any[]) => {
     const results: { name: string; state: string; optional?: boolean }[] = [];
@@ -219,6 +224,7 @@ function clients(p: Payload) {
     // A new integration head can look green before any jobs have registered.
     // Only the names carry over from the source PRs, never their results.
     const integration = !required && !pins.some(pin => pin.pr === target.pr);
+    let activeWorkflows: boolean | undefined;
     const expected = new Set<string>();
     if (integration) {
       for (const pin of pins) {
@@ -239,6 +245,10 @@ function clients(p: Payload) {
         }
         pending.push(...missing);
         if (integration && !results.length && !expected.size) pending.push("integration CI");
+        if (!integration && !results.length) {
+          activeWorkflows ??= await hasActiveWorkflows();
+          if (activeWorkflows) pending.push("GitHub Actions checks");
+        }
       }
       for (const name of required?.names ?? []) {
         const matches = runs.filter((c: any) => c.name === name && c.app?.slug === "github-actions");
@@ -326,8 +336,19 @@ function clients(p: Payload) {
     if (await current() !== combined.base) throw Error("main moved. Restart land to compose and test again.");
     await gh("pr", "merge", String(target.pr), "--match-head-commit", target.head,
       pins.length > 1 || target.pr !== pins[0].pr ? "--merge" : "--squash", ...(override ? ["--admin"] : []));
-    const merged = await api("pulls/" + target.pr);
-    if (!merged.merged || merged.head.sha !== target.head) throw Error("Pinned merge could not be verified");
+    // GitHub can acknowledge the merge before the PR read model catches up.
+    // Repeat only the read. Never retry the merge or accept a different head.
+    const deadline = Date.now() + (Number(process.env.MERGE_GATE_READBACK_MS) || 25_000);
+    const poll = Number(process.env.MERGE_GATE_MERGE_RETRY_MS ?? 1000);
+    let merged;
+    for (;;) {
+      merged = await api("pulls/" + target.pr);
+      if (merged.head.sha !== target.head) throw Error("Pinned merge could not be verified");
+      if (merged.merged === true && merged.merge_commit_sha) break;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw Error("Pinned merge could not be verified before timeout");
+      if (poll > 0) await timers.setTimeout(Math.min(poll, remaining));
+    }
     const commit = await api("commits/" + sha(merged.merge_commit_sha));
     if (commit.sha !== merged.merge_commit_sha || commit.parents?.[0]?.sha !== combined.base || commit.commit?.tree?.sha !== combined.tree) {
       const key = "land-fix-" + merged.merge_commit_sha;
