@@ -11,9 +11,8 @@ if [ -d "$HOME/.local/share/gh-wrapper/bin" ]; then
 fi
 {{ if eq .profile "personal" -}}
 {{ if not (dig "container" "enabled" false .) -}}
-# The personal mise config has the same pins and tasks without the provider PATH entry.
-if [[ -f "$HOME/.config/mise/personal.toml" && -z "$MISE_GLOBAL_CONFIG_FILE" ]]; then
-  export MISE_GLOBAL_CONFIG_FILE="$HOME/.config/mise/personal.toml"
+# Leave conf.d discovery intact. Its first file has the shared pins without the provider PATH entry.
+if [[ -f "$HOME/.config/mise/conf.d/00-personal.toml" && ":${MISE_IGNORED_CONFIG_PATHS}:" != *":$HOME/.config/mise/config.toml:"* ]]; then
   export MISE_IGNORED_CONFIG_PATHS="${MISE_IGNORED_CONFIG_PATHS:+$MISE_IGNORED_CONFIG_PATHS:}$HOME/.config/mise/config.toml"
 fi
 {{ end -}}

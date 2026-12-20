@@ -67,6 +67,7 @@ MISE_CONFIG = "dot_config/mise/config.toml"
 # Container mode (the agent host pod; docs/container-mode.md): .chezmoiignore leaves ~/.config/mise/config.toml out and chezmoi renders the same
 # pins into this file instead (dot_config/mise/conf.d/container.toml.tmpl). Which of the two a machine manages is chezmoi's answer, never assumed.
 MISE_CONTAINER = "conf.d/container.toml"
+MISE_PERSONAL = "conf.d/00-personal.toml"
 # agent_kit_bump.py's two pin files (KIT, PIN_FILES there; tests/ci-main-status checks the copies match). One PR may carry both bumps
 # when two releases land close together: this script leaves these files to agent_kit_bump.py and still stops on any other outsider.
 AGENT_KIT_PINS = ("dot_local/share/agent-kit/package.json", "dot_local/share/agent-kit/package-lock.json")
@@ -487,9 +488,9 @@ def pr_targets(wt, sha):
             if mise_dest != config_dest:
                 del targets[config_dest]
                 targets[mise_dest] = (name, *rendered_mise(wt, sha, mise_dest))
-            elif (wt / "dot_config/mise/personal.toml.tmpl").is_file():
+            elif (wt / "dot_config/mise" / (MISE_PERSONAL + ".tmpl")).is_file():
                 # Personal zsh reads the same pins without the shared config's provider PATH.
-                personal = config_dest.with_name("personal.toml")
+                personal = config_dest.parent / MISE_PERSONAL
                 targets[personal] = (name, *rendered_mise(wt, sha, personal))
     return targets
 

@@ -523,13 +523,13 @@ class BumpTests(Fixture):
         self.assertIn("installed: loop-engine 1.0.0", result.stdout)
 
     def test_a_desktop_pin_bump_updates_the_personal_zsh_config_too(self):
-        template = "dot_config/mise/personal.toml.tmpl"
+        template = "dot_config/mise/conf.d/00-personal.toml.tmpl"
         self.seed[template] = (ROOT / template).read_text()
         self.world()
         result = self.bump()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.live(".config/mise/personal.toml"), 'gh = "latest"\n' + pins("1.0.0"))
-        self.assertEqual(self.live(".config/mise/config.toml"), self.live(".config/mise/personal.toml"))
+        self.assertEqual(self.live(".config/mise/conf.d/00-personal.toml"), 'gh = "latest"\n' + pins("1.0.0"))
+        self.assertEqual(self.live(".config/mise/config.toml"), self.live(".config/mise/conf.d/00-personal.toml"))
 
     def test_d1_the_agent_host_pod_gets_the_pins_in_the_container_file_it_manages(self):
         """dotfiles#723: on the pod chezmoi does not manage ~/.config/mise/config.toml; the drift step stopped on 'not managed'."""

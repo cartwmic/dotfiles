@@ -6,7 +6,7 @@ const { execFileSync, spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const root = path.resolve(__dirname, "../share/agent-harness");
 const { appendAction, validateAction } = require(root + "/change/actionlog.ts");
-const { providerCommand } = require(root + "/change/route.ts");
+const { authorize, hashIntent, providerCommand, question, verifyIntent } = require(root + "/change/intent.ts");
 const started = Date.now();
 const change_id = randomUUID();
 // Loop Engine also uses this command for its stdin protocol and the steps printed by the provider.
@@ -23,7 +23,6 @@ if (forward) {
   if (child.signal) process.kill(process.pid, child.signal);
   process.exit(exit);
 }
-const { authorize, hashIntent, question, verifyIntent } = require(root + "/change/intent.ts");
 const { overrideTarget } = require(root + "/change/override.ts");
 const state = path.join(process.env.XDG_STATE_HOME || path.join(require("node:os").homedir(), ".local/state"), "coordinator");
 function run(bin, ...args) {

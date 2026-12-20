@@ -31,10 +31,7 @@ class KitPath(unittest.TestCase):
         self.bin = self.home / ".local/share/agent-kit/bin"
         self.shims = self.tmp / "data/shims"
         (self.tmp / "chezmoi.yaml").write_text("data:\n  profile: personal\n")
-        targets = [self.home / name for name in (".zshenv", ".zprofile", ".zshrc", ".config/mise/config.toml", ".config/mise/personal.toml",
-                                                ".config/mise/conf.d/op-shim.toml", ".config/mise/conf.d/agent-kit.toml")]
-        if sys.platform == "linux":   # the Linux file sets its own disable_tools, and the later file's list replaces the earlier one's
-            targets.append(self.home / ".config/mise/conf.d/linux.toml")
+        targets = [self.home / name for name in (".zshenv", ".zprofile", ".zshrc", ".config/mise")]
         for t in targets:
             t.parent.mkdir(parents=True, exist_ok=True)
         self.apply(targets)
@@ -95,7 +92,7 @@ class KitPath(unittest.TestCase):
         guard = self.home / ".local/share/op-shim/op"
         config = self.home / ".config/mise"
         shared = tomllib.loads((config / "config.toml").read_text())
-        personal = tomllib.loads((config / "personal.toml").read_text())
+        personal = tomllib.loads((config / "conf.d/00-personal.toml").read_text())
         self.assertEqual(shared["env"].pop("_"), {"path": ["{{ env.HOME }}/.local/share/agent-kit/bin"]})
         self.assertEqual(personal, shared)
         pin = personal["tools"]["chezmoi"]
@@ -120,15 +117,17 @@ class KitPath(unittest.TestCase):
                 self.assertEqual(self.zsh(flags, prefix + "command -v change"), [])
                 self.assertNotIn(str(self.bin), "\n".join(self.zsh(flags, prefix + "command -v workflows")))
 
-    def test_mise_is_told_not_to_install_the_rust_lean_change_with_every_mise_file_applied(self):
-        done = subprocess.run([MISE, "settings", "get", "disable_tools"], capture_output=True, text=True, timeout=60, cwd=str(self.tmp),
-                              env={"HOME": str(self.home), "PATH": "%s:/usr/bin:/bin" % Path(MISE).parent, "MISE_DATA_DIR": str(self.tmp / "data"),
-                                   "MISE_TRUSTED_CONFIG_PATHS": str(self.tmp), "MISE_STATE_DIR": str(self.tmp / "state"), "MISE_CACHE_DIR": str(self.tmp / "cache")})
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("lean-change", done.stdout)
+    def test_personal_zsh_loads_the_mise_drop_ins_and_disables_the_rust_provider(self):
+        disabled = tomllib.loads("tools = " + self.zsh("-c", "mise settings get disable_tools")[0])["tools"]
+        self.assertIn("lean-change", disabled)
         if sys.platform == "linux":
-            self.assertIn("rust", done.stdout)
-            self.assertIn("pi", done.stdout)
+            self.assertIn("rust", disabled)
+            self.assertIn("pi", disabled)
+
+        configs = "\n".join(self.zsh("-il", self.REFRESH + "mise config ls"))
+        self.assertNotIn(".config/mise/config.toml", configs)
+        for name in ("00-personal", "agent-kit", "op-shim", "qmd", "agentsview", "browse", "antigravity"):
+            self.assertIn(f".config/mise/conf.d/{name}.toml", configs)
 
 
 if __name__ == "__main__":

@@ -52,7 +52,7 @@ class Rig:
         (local / "change").chmod(0o755)
         log = self.home / ".local/share/agent-harness/change/actionlog.ts"
         log.parent.mkdir(parents=True)
-        for module in ("actionlog.ts", "route.ts"):
+        for module in ("actionlog.ts", "intent.ts"):
             shutil.copy(REPO / "dot_local/share/agent-harness/change" / module, log.parent)
         return {"XDG_STATE_HOME": str(self.root / "state"), "HOME": str(self.home), "AGENT_KIT_NODE": str(self.node), "FAKE_NODE_LOG": str(self.log),
                 "PATH": os.pathsep.join([str(local), str(self.base / "bin"), os.environ["PATH"]])}
@@ -100,7 +100,7 @@ class Wrappers(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "the intent CLI requires Node")
     def test_command_routes_in_one_node_process(self):
-        module = REPO / "dot_local/share/agent-harness/change/route.ts"
+        module = REPO / "dot_local/share/agent-harness/change/intent.ts"
         subprocess.run(["node", "-e", """
 const assert = require("node:assert/strict");
 const { providerCommand } = require(process.argv[1]);
