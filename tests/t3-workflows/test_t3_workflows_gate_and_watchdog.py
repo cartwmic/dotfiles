@@ -120,10 +120,28 @@ const saved = {run:{workflow:WD,status:'waiting'},steps:[{name:'scan-recent-logs
 process.env.WATCHDOG_T3_BIN = fakeBin('show-legacy', `[ "$*" = "workflow show old --json" ] || exit 1\necho '${JSON.stringify(saved)}'`);
 fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:'old',name:card.name,request:{title:card.opts.title}}]));
 same((await runAsync(WD, {})).result.outcome, 'deduped', 'matching legacy scan');
+const other = {...saved, steps:[{name:'scan-recent-logs',result:{...scan,details:'source-error ledger: bad data'}}]};
+process.env.WATCHDOG_T3_BIN = fakeBin('show-both', `case "$3" in
+  other) echo '${JSON.stringify(other)}' ;;
+  old) echo '${JSON.stringify(saved)}' ;;
+  *) exit 1 ;; esac`);
+fs.writeFileSync(openQuestionsFile, JSON.stringify(['other','old'].map(runId => ({runId,name:card.name,request:{title:card.opts.title}}))));
+same((await runAsync(WD, {})).result.outcome, 'deduped', 'only the second legacy scan matches');
+const original = sha256(JSON.stringify([card.opts.title,[scan.details]]));
+fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:'prior',name:card.name,request:{data:{fingerprint:original}}}]));
+same((await runAsync(WD, {})).result.outcome, 'deduped', 'fingerprint from before triage was included');
+fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:'old',name:card.name,request:{title:card.opts.title}}]));
 script.replayJournal = {'scan-recent-logs':{...scan,details:'source-error ledger: invalid JSON'}};
 same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'different legacy evidence');
 fs.writeFileSync(openQuestionsFile, 'unavailable');
 same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'an unreadable list cannot silence an alert');
+const failed = detail => ({'scan-recent-logs':scan, 'semantic-triage':{ok:false,severity:'',summary:'',action:'',detail}});
+script.replayJournal = failed('triage timed out');
+await runAsync(WD, {});
+fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:'waiting',name:card.name,request:asks.at(-1).opts}]));
+same((await runAsync(WD, {})).result.outcome, 'deduped', 'same triage failure');
+script.replayJournal = failed('triage returned an unusable verdict');
+same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'different triage failure with identical scan');
 """ + WATCHDOG_END)
 
     def test_retired_signals_are_silent(self):

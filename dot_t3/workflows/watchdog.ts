@@ -113,28 +113,32 @@ export function onlyLedgerTimeouts(c: Candidates): boolean {
     candidateCountOf(c) === c.sourceErrors;
 }
 
-function alertFingerprint(title: string, details: string[]): string {
-  return createHash("sha256").update(JSON.stringify([title, [...details].sort()])).digest("hex");
+function alertFingerprint(title: string, details: string[], ...triage: [] | [string]): string {
+  return createHash("sha256").update(JSON.stringify([title, [...details].sort(), ...triage])).digest("hex");
 }
 
 // T3 lists only unanswered questions. A failed lookup must never hide an alert.
-async function alertWaiting(fingerprint: string, title: string): Promise<boolean> {
+async function alertWaiting(fingerprint: string, title: string, legacyFingerprint: string): Promise<boolean> {
   const { t3Bin, t3QuestionsFile } = watchdogPaths();
   try {
     const text = t3QuestionsFile ? fs.readFileSync(t3QuestionsFile, "utf8")
       : await runText(t3Bin, ["workflow", "questions", "--json"], { timeout: 5_000 });
     const questions: { runId: string; name: string; request: { title: string; data?: { fingerprint?: string } } }[] = JSON.parse(text);
     const alerts = questions.filter(q => q.name === "watchdog-alert");
-    if (alerts.some(q => q.request.data?.fingerprint === fingerprint)) return true;
+    if (alerts.some(q => q.request.data?.fingerprint === fingerprint || q.request.data?.fingerprint === legacyFingerprint)) return true;
 
-    // Older cards have only the counts in their title. Check the saved scan of the
-    // matching card before letting an unbounded wait suppress a different fault.
-    const legacy = alerts.find(q => !q.request.data?.fingerprint && q.request.title === title);
-    if (!legacy) return false;
-    const { run, steps } = JSON.parse(await runText(t3Bin, ["workflow", "show", legacy.runId, "--json"], { timeout: 5_000 }));
-    const details = steps.find((s: { name: string }) => s.name === "scan-recent-logs")?.result?.details;
-    return run.workflow === "watchdog-hourly" && run.status === "waiting" &&
-      typeof details === "string" && alertFingerprint(title, details.split("\n")) === fingerprint;
+    // Several older cards can share a title. Only a matching saved scan counts.
+    for (const legacy of alerts.filter(q => !q.request.data?.fingerprint && q.request.title === title)) {
+      try {
+        const { run, steps } = JSON.parse(await runText(t3Bin, ["workflow", "show", legacy.runId, "--json"], { timeout: 5_000 }));
+        const details = steps.find((s: { name: string }) => s.name === "scan-recent-logs")?.result?.details;
+        if (run.workflow === "watchdog-hourly" && run.status === "waiting" &&
+            typeof details === "string" && alertFingerprint(title, details.split("\n")) === legacyFingerprint) return true;
+      } catch {
+        appendWorkflowLog("watchdog-hourly", "dedup-unavailable", `cannot read run ${legacy.runId}`);
+      }
+    }
+    return false;
   } catch {
     appendWorkflowLog("watchdog-hourly", "dedup-unavailable", "cannot read open questions");
     return false;
@@ -452,7 +456,7 @@ workflow(
       ? `Watchdog [${triage.severity}, suggests ${triage.action}]: ${deterministic}`
       : `Watchdog (triage unavailable): ${deterministic}`;
     // Equal counts can describe different faults. Keep the full evidence out of the card.
-    const fingerprint = alertFingerprint(title, found.details);
+    const fingerprint = alertFingerprint(title, found.details, triage.ok ? triage.summary : triage.detail);
     const thread = yield* watchdogHelpers.resolveThread();
     const watchdogOwner = { run: "watchdog-hourly", threadId: thread.threadId, threadSource: thread.source };
     // The Coordinator notice for this card goes through deliverNotice, the one notice path (Trust 2.2a, row A3). The card itself opens with notify: false, so there is one send and no second notice.
@@ -463,7 +467,8 @@ workflow(
       "notify-coordinator-card",
       { returns: Schema.Struct({ ok: Schema.Boolean, deduped: Schema.optionalKey(Schema.Boolean) }) },
       Effect.gen(function* () {
-        if (yield* Effect.promise(() => alertWaiting(fingerprint, title))) {
+        const legacyFingerprint = alertFingerprint(title, found.details);
+        if (yield* Effect.promise(() => alertWaiting(fingerprint, title, legacyFingerprint))) {
           appendWorkflowLog("watchdog-hourly", "deduped", title, { fingerprint });
           return { ok: true, deduped: true };
         }
