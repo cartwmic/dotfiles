@@ -390,10 +390,10 @@ class LinuxPoolsTest(unittest.TestCase):
         self.assertIn("tests/ci-par", pools[6])
         self.assertIn("tests/running-a-design-trial", pools[8])
         self.assertEqual(pools[9], ["a", "d"])
-        many = [mod.SHARD_DIR, *pinned, *[f"s{i}" for i in range(16)]]
+        many = [mod.SHARD_DIR, *pinned, *[f"s{i}" for i in range(52)]]
         many_pools = mod.linux_pools(many)
         self.assertCountEqual([s for group in many_pools.values() for s in group], many[1:])
-        self.assertEqual(many_pools[6][-1:], ["s15"])
+        self.assertEqual(many_pools[6][-1:], ["s51"])
         self.assertEqual(many_pools[9][:4], ["s0", "s3", "s6", "s9"])
         self.assertEqual(many_pools[10][:4], ["s1", "s4", "s7", "s10"])
         self.assertEqual(many_pools[11][:4], ["s2", "s5", "s8", "s11"])
