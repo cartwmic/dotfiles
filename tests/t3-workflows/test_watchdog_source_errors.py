@@ -23,28 +23,31 @@ runScenario(async () => {
   delete process.env.WATCHDOG_T3_BIN;
   const db = path.join(tmpRoot, 'ledger #1?.sqlite');
   execFileSync('sqlite3', ['-bail', db, `
-    CREATE TABLE fixture_rows(id TEXT, payload TEXT, deleted TEXT, run TEXT, request TEXT);
+    CREATE TABLE fixture_rows(id TEXT, payload TEXT, deleted TEXT, run TEXT, completed TEXT, request TEXT);
     INSERT INTO fixture_rows VALUES
-      ('work','{}',NULL,'running',NULL), ('queue','{}',NULL,'queued',NULL),
-      ('start','{}',NULL,'starting',NULL), ('prepare','{}',NULL,'preparing',NULL),
-      ('bg','{"pendingBackgroundTasks":[{}]}',NULL,NULL,NULL),
-      ('wait','{"blockedOnThreadWait":true}',NULL,NULL,NULL),
-      ('ask','{}',NULL,NULL,'pending'),
-      ('done','{"pendingBackgroundTasks":[],"blockedOnThreadWait":false}',NULL,'completed','answered'),
-      ('gone','{}','2026-12-01','running',NULL);
+      ('work','{}',NULL,'running',NULL,NULL), ('queue','{}',NULL,'queued',NULL,NULL),
+      ('start','{}',NULL,'starting',NULL,NULL), ('prepare','{}',NULL,'preparing',NULL,NULL),
+      ('waiting-run','{}',NULL,'waiting',NULL,NULL),
+      ('finished-running','{}',NULL,'running','2026-12-20T00:00:00Z',NULL),
+      ('bg','{"pendingBackgroundTasks":[{}]}',NULL,NULL,NULL,NULL),
+      ('wait','{"blockedOnThreadWait":true}',NULL,NULL,NULL,NULL),
+      ('ask','{}',NULL,NULL,NULL,'pending'),
+      ('done','{"pendingBackgroundTasks":[],"blockedOnThreadWait":false}',NULL,'completed','2026-12-20T00:00:00Z','answered'),
+      ('gone','{}','2026-12-01','running',NULL,NULL);
     CREATE VIEW orchestration_v2_projection_threads AS
       SELECT id thread_id, payload payload_json, deleted deleted_at FROM fixture_rows;
     CREATE VIEW orchestration_v2_projection_runs AS
-      SELECT id thread_id, run status FROM fixture_rows;
+      SELECT id thread_id, run status, completed completed_at FROM fixture_rows;
     CREATE VIEW orchestration_v2_projection_runtime_requests AS
       SELECT id thread_id, request status FROM fixture_rows;
   `]);
   const t3Bin = fakeBin('ledger-thread', `[ "$*" = "thread show --messages 1 --json absent" ] || exit 9
 echo '{"thread":{"activeRunId":"active"}}'`);
   const paths = {t3Db: db, sqliteBin:'sqlite3', t3Bin};
-  for (const id of ['work','queue','start','prepare','bg','wait','ask'])
+  for (const id of ['work','queue','start','prepare','waiting-run','bg','wait','ask'])
     same(await threadLiveState(paths, id), 'live', id);
   same(await threadLiveState(paths, 'done'), 'idle', 'settled');
+  same(await threadLiveState(paths, 'finished-running'), 'idle', 'completed_at clears open run');
   for (const id of ['gone','absent']) same(await threadLiveState(paths, id), 'missing', id);
   same(await threadLiveState({...paths, t3Db: db+'.absent'}, 'absent'), 'live', 'no database');
   same(await threadLiveState({...paths, sqliteBin:'/nonexistent/sqlite3'}, 'absent'), 'live', 'no sqlite');
@@ -73,6 +76,8 @@ runScenario(async () => {
     const details = found.details.filter(d => d.startsWith('source-error '));
     same(details.length, found.sourceErrors, 'one detail per new source');
     const saved = JSON.parse(fs.readFileSync(paths.alertedPath, 'utf8'));
+    same(found.ongoingSourceErrors, Object.keys(saved.sourceErrorKeys).length, 'ongoing count tracks current failures');
+    same(found.ongoingSourceErrorKeys, Object.keys(saved.sourceErrorKeys).sort(), 'ongoing keys track current failures');
     return [found.sourceErrors, Object.keys(saved.sourceErrorKeys).sort()];
   };
   same(await scan(), [2, ['ledger','open-gates']], 'two failures');

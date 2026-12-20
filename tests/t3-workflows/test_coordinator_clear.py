@@ -182,7 +182,6 @@ runScenario(async () => {
     const db = path.join(dir, 'runs.sqlite');
     clearDatabase(db, c.flags ?? {}, c.messages);
     process.env.ASK_OWNER_T3_BIN = bin;
-    process.env.COORDINATOR_CLEAR_MAIN_THREAD_ID = 'main';
     process.env.COORDINATOR_CLEAR_DB = c.unreadable ? db + '.absent' : db;
     process.env.STEWARD_HOSTNAME = c.host ?? 'omarchy';
     if (c.switchOff) process.env.STEWARD_COORDINATOR_CLEAR = '0';
@@ -231,13 +230,13 @@ runScenario(async () => {
     const r = await runAsync(WF, payload);
     const rows = logRows().slice(before).filter((x) => x.workflow === WF);
     const reads = JSON.parse(fs.readFileSync(path.join(dir, 'script.json'), 'utf8')).i;
-    return { outcome: r.result.outcome, calls: r.calls, rows, reads, runId: r.runId };
+    return { outcome: r.result.outcome, calls: r.calls, rows: rows.filter((x) => x.action !== 'fyi-check'), fyiRows: rows.filter((x) => x.action === 'fyi-check'), reads, runId: r.runId };
   }
 
   const LINES = (n) => Array.from({ length: n }, (_, i) => `line ${i + 1}`).join('\n') + '\n';
   const NOTE = '# Coordinator State\n- Michael: standing rule\n- None.\n';
   const names = (r) => r.calls.map((x) => x.name);
-  const outcomes = (r) => r.rows.map((x) => x.outcome);
+  const outcomes = (r) => r.rows.filter((x) => x.action === 'scheduled-run').map((x) => x.outcome);
   // why a run stopped: the reason on its first skip row, else the outcome of its first row (a failure, a config failure, a disabled run, a clear)
   const reasonOf = (r) => { const skip = r.rows.find((x) => x.outcome === 'coordinator-clear-skipped'); return skip ? skip.reason : (r.rows[0] ? r.rows[0].outcome : ''); };
   let cases = 0;
@@ -329,22 +328,29 @@ runScenario(async () => {
   same([otherHost.outcome, names(otherHost)], ['skipped-disabled', []], 'a host the approval does not list runs nothing');
 
   // Only a posted reply in Main can retire an FYI. The update agent sees which bullets to keep.
+  const MAIN = 'a6ef7baf-c273-4a3e-91f8-535cef4d7aaf';
   const oldNote = '## Unsent FYIs\n- A small update.\n- Another update.\n';
-  const posted = {thread:'main', role:'assistant', at:new Date().toISOString(), text:'Another update.'};
+  const posted = {thread:MAIN, role:'assistant', at:new Date().toISOString(), text:'Another update.'};
   const messages = [
     {...posted, thread:'other'}, {...posted, role:'user'}, {...posted, streaming:1},
     {...posted, at:'2020-01-01T00:00:00Z'}, {...posted, text:'Digest [6b143223]'},
   ];
-  const brief = async (unreadable) => (await runCase({oldNote, messages, unreadable})).calls[0].opts.brief;
-  const sent = await brief(false);
+  const sentRun = await runCase({oldNote, messages, note: '## Unsent FYIs\n- Another update.\n', flags: {'run-3': true}});
+  const sent = sentRun.calls[0].opts.brief;
+  same(sentRun.outcome, 'coordinator-cleared', 'keeping the undelivered FYI lets the clear proceed');
   same(sent.includes('Drop only verified FYI IDs: 6b143223.'), true, 'delivered in Main');
   same(sent.includes('Keep intact FYI IDs: ec18118a.'), true, 'other messages do not count');
   same(sent.includes('ec18118a: Another update.'), true, 'the coordinator can identify the original bullet');
+  const okCheck = sentRun.fyiRows[0];
+  same(okCheck && okCheck.outcome === 'ok' && typeof okCheck.duration_ms === 'number' && okCheck.delivered.join(',') === '6b143223' && okCheck.keep.join(',') === 'ec18118a', true, 'ok fyi-check logs duration and ids');
+  const droppedRun = await runCase({oldNote, messages, note: '## Unsent FYIs\n- None.\n', flags: {'run-3': true}});
+  same([droppedRun.outcome, reasonOf(droppedRun)], ['coordinator-clear-skipped', 'fyi-dropped'], 'dropping a kept FYI skips before clear');
+  same(names(droppedRun), ['update-state'], 'dropped FYI sends no fresh context turn');
   const failedRun = await runCase({oldNote, messages, unreadable: true});
   const failed = failedRun.calls[0].opts.brief;
   same(failed.includes('Drop only verified FYI IDs: none.'), true, 'no proof on read failure');
   same(failed.includes('Keep intact FYI IDs: 6b143223, ec18118a.'), true, 'keep both bullets');
-  same(failedRun.rows.some((x) => x.action === 'fyi-check' && x.outcome === 'read-failed' && String(x.detail).includes('main-replies:')), true, 'read failure logs structured fyi-check outcome');
+  same(failedRun.fyiRows.some((x) => x.outcome === 'read-failed' && typeof x.duration_ms === 'number' && String(x.detail).includes('main-replies:')), true, 'read failure logs structured fyi-check outcome');
 
   script.reply = savedReply;
   script.fails = savedFails;
@@ -394,18 +400,12 @@ same(match('FYI [6b143223]'), ['6b143223'], 'id');
 same(match('Digest: A small\n update.'), ['6b143223'], 'exact normalized text');
 same(match('Digest printed 6b143223cc'), [], 'unrelated longer hash');
 same(match('Digest ran locally.'), [], 'no delivery evidence');
-const overlap = parseUnsentFyis('## Unsent FYIs\n- Release 1\n- Release 10');
-same(deliveredFyiIds(overlap, [{text:'Release 10', createdAt:'2026-12-19T20:00:01Z'}], at), [overlap[1].id], 'prefix text must not drop Release 1');
+const overlap = parseUnsentFyis('## Unsent FYIs\n- Release 1\n- Release 1.2\n- Release 10');
+same(deliveredFyiIds(overlap, [{text:'Release 10', createdAt:'2026-12-19T20:00:01Z'}], at), [overlap[2].id], 'prefix text must not drop Release 1');
+same(deliveredFyiIds(overlap, [{text:'Release 1.2', createdAt:'2026-12-19T20:00:01Z'}], at), [overlap[1].id], 'dotted version must not drop Release 1');
+same(deliveredFyiIds(overlap, [{text:'Release 1-rc1', createdAt:'2026-12-19T20:00:01Z'}], at), [], 'hyphenated continuation must not drop Release 1');
 same(deliveredFyiIds(overlap, [{text:'Done: Release 1, thanks.', createdAt:'2026-12-19T20:00:01Z'}], at), [overlap[0].id], 'bounded text matches Release 1');
-const savedMain = process.env.COORDINATOR_CLEAR_MAIN_THREAD_ID;
-delete process.env.COORDINATOR_CLEAR_MAIN_THREAD_ID;
-same(mainThreadId(), 'a6ef7baf-c273-4a3e-91f8-535cef4d7aaf', 'default main thread id matches decision.ts');
-process.env.COORDINATOR_CLEAR_MAIN_THREAD_ID = 'bad id!';
-let threw = false;
-try { mainThreadId(); } catch { threw = true; }
-same(threw, true, 'invalid main thread id fails loudly');
-if (savedMain === undefined) delete process.env.COORDINATOR_CLEAR_MAIN_THREAD_ID;
-else process.env.COORDINATOR_CLEAR_MAIN_THREAD_ID = savedMain;
+same(mainThreadId(), 'a6ef7baf-c273-4a3e-91f8-535cef4d7aaf', 'main thread id matches decision.ts');
 console.log(JSON.stringify({ok:true}));
 """)
         self.assertTrue(result["ok"])

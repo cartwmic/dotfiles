@@ -155,16 +155,13 @@ export function deliveredFyiIds(fyis: Fyi[], mainReplies: MainReply[], stateMtim
   const replies = mainReplies.filter(r => Date.parse(r.createdAt) > since).map(r => normalize(r.text));
   return fyis.filter(({ id, text }) => {
     const idToken = new RegExp(`\\b${id}\\b`);
-    const textToken = new RegExp(`(?:^|[^A-Za-z0-9])${escapeRegExp(text)}(?:$|[^A-Za-z0-9])`);
+    const textToken = new RegExp(`(?:^|[\\s(\\[:"'])${escapeRegExp(text)}(?:$|[\\s)\\],;:.!?](?:\\s|$))`);
     return replies.some(reply => idToken.test(reply) || textToken.test(reply));
   }).map(fyi => fyi.id);
 }
 
 export function mainThreadId(): string {
-  const override = process.env.COORDINATOR_CLEAR_MAIN_THREAD_ID?.trim();
-  const id = override || MAIN_THREAD_ID;
-  if (!/^[A-Za-z0-9._:-]+$/.test(id)) throw new Error(`invalid Main thread id: ${id}`);
-  return id;
+  return MAIN_THREAD_ID;
 }
 
 async function readMainReplies(since: string): Promise<MainReply[]> {
@@ -486,10 +483,18 @@ workflow(
       detail: Schema.String,
     });
     const fyiCheck = yield* step("prepare-update-brief", { returns: FyiCheckS }, Effect.gen(function* () {
+      const fyiStartedAt = Date.now();
       const result = yield* Effect.promise(() => prepareUpdateBrief(statePath, runKey, idle.beforeMtimeMs));
-      if (result.status === "read-failed") {
-        appendWorkflowRow({ workflow: NAME, action: "fyi-check", run: runKey, outcome: "read-failed", detail: result.detail });
-      }
+      appendWorkflowRow({
+        workflow: NAME,
+        action: "fyi-check",
+        run: runKey,
+        outcome: result.status,
+        duration_ms: Date.now() - fyiStartedAt,
+        delivered: result.delivered,
+        keep: result.keep,
+        ...(result.detail ? { detail: result.detail } : {}),
+      });
       return result;
     }));
     const updated = yield* agent.try("update-state", { thread: { threadId }, brief: fyiCheck.brief, timeout: UPDATE_TIMEOUT });
@@ -503,6 +508,14 @@ workflow(
       if (!file.ok) {
         recordSkip(threadId, file.reason, { lines: file.lines });
         return { ok: false, outcome: "coordinator-clear-skipped", lines: file.lines, runCount: 0 };
+      }
+      if (fyiCheck.keep.length) {
+        const present = new Set(parseUnsentFyis(fs.readFileSync(statePath, "utf8")).map(fyi => fyi.id));
+        const missing = fyiCheck.keep.filter(id => !present.has(id));
+        if (missing.length) {
+          recordSkip(threadId, "fyi-dropped", { lines: file.lines, missingFyis: missing });
+          return { ok: false, outcome: "coordinator-clear-skipped", lines: file.lines, runCount: 0 };
+        }
       }
       const st = yield* Effect.promise(() => readThreadState(threadId, READ_MESSAGES));
       if (!st.ok) {

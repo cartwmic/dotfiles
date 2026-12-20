@@ -65,6 +65,8 @@ export interface Candidates {
   quietItems: QuietItem[];
   quietLeft: QuietLeft[];
   sourceErrors: number;
+  ongoingSourceErrors: number;
+  ongoingSourceErrorKeys: string[];
   // Ledger workstreams: sources read, and items in them. Not a liveness flag.
   livenessSources: number;
   // I1 observability: each liveness source's status in this scan (ledger=ok|missing|error), or not-read when the switch is off.
@@ -81,7 +83,7 @@ export interface Candidates {
 }
 
 function emptyCandidates(): Candidates {
-  return { mainAlerts: 0, sourceStatus: "ledger=not-read", livenessSources: 0, livenessItems: 0, livenessFlagged: 0, readbackFailures: 0, cardReadbackFailures: 0, cardNoticeFailures: 0, sourceErrors: 0, agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, stalledThreads: 0, threadCheckFailures: 0, threadCheckStreak: 0, orphanSubagents: 0, stewardFaults: 0, threadsInfo: "", stewardsInfo: "", quietInfo: "", quietThreads: 0, quietToJudge: 0, quietItems: [], quietLeft: [], details: [] };
+  return { mainAlerts: 0, sourceStatus: "ledger=not-read", livenessSources: 0, livenessItems: 0, livenessFlagged: 0, readbackFailures: 0, cardReadbackFailures: 0, cardNoticeFailures: 0, sourceErrors: 0, ongoingSourceErrors: 0, ongoingSourceErrorKeys: [], agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, stalledThreads: 0, threadCheckFailures: 0, threadCheckStreak: 0, orphanSubagents: 0, stewardFaults: 0, threadsInfo: "", stewardsInfo: "", quietInfo: "", quietThreads: 0, quietToJudge: 0, quietItems: [], quietLeft: [], details: [] };
 }
 
 const PLANE_SYNC_SOURCES = ["github", "ticktick"];
@@ -1360,9 +1362,8 @@ async function ledgerWorkstreamsSource(ledgerBin: string): Promise<{ rows?: unkn
 }
 
 
-// An explicit CLI override selects its own T3 instance, which may differ from the local database.
-// Kept per Coordinator two-way exception (ledger decision #6330, #2084) so PR #2064's excluded test
-// (which sets WATCHDOG_T3_BIN while harness_lib.py populates WATCHDOG_T3_DB) continues to pass until #2064 merges.
+// Temporary CLI-override precedence until PR #2064 updates test_t3_workflows_gate_and_watchdog.py:101;
+// will be removed on rebase after #2064 merges.
 async function threadLiveState({ sqliteBin, t3Db, t3Bin }: Pick<ReturnType<typeof watchdogPaths>, "sqliteBin" | "t3Db" | "t3Bin">, id: string): Promise<"live" | "idle" | "missing"> {
   const bin = findOnPath(sqliteBin);
   if (!process.env.WATCHDOG_T3_BIN && bin && fs.existsSync(t3Db)) {
@@ -1370,7 +1371,7 @@ async function threadLiveState({ sqliteBin, t3Db, t3Bin }: Pick<ReturnType<typeo
       SELECT COALESCE(json_array_length(json_extract(t.payload_json, '$.pendingBackgroundTasks')), 0) AS bg,
              COALESCE(json_extract(t.payload_json, '$.blockedOnThreadWait'), 0) AS blocked,
              EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r
-                     WHERE r.thread_id = t.thread_id AND r.status IN ('running','starting','preparing','queued')) AS active_run,
+                     WHERE r.thread_id = t.thread_id AND ${OPEN_RUN_SQL}) AS active_run,
              EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests q
                      WHERE q.thread_id = t.thread_id AND q.status = 'pending') AS pending_req
       FROM orchestration_v2_projection_threads t
@@ -1896,6 +1897,8 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
 
   const freshErrors = raiseFaults(alerted.sourceErrorKeys, sourceErrors);
   found.sourceErrors = freshErrors.length;
+  found.ongoingSourceErrors = sourceErrors.size;
+  found.ongoingSourceErrorKeys = [...sourceErrors.keys()].sort();
   found.details.push(...freshErrors.map(detail => `source-error ${detail}`));
 
   // Check only earlier sends, once this scan knows which liveness flags still stand.
