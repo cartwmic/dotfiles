@@ -44,16 +44,16 @@ for (const missing of [{sources:undefined}, {sources:[]}, {sources:[' ']}, {sour
 
     def test_exclude_writer_by_name_model_or_family_without_matching_substrings(self):
         self.replay(r"""
-const [opus,neon] = seatModels.reviewers;
+const [opus,neon,astra] = seatModels.reviewers;
 for (const writer of [' OPUS ', opus.model, 'anthropic/CLAUDE-SONNET-5-5', 'claude',
                       'lead', 'coordinator', 'builder', 'foo (opus 5.5)', 'trust 2.2 planner (opus 5.5)']) {
   const r = await submit({writer});
-  same(r.calls.map(c => c.opts.model.model), [neon.model,neon.model], 'independent reader threads');
+  same(r.calls.map(c => c.opts.model.model), [neon.model,astra.model], 'independent reader threads');
   same(r.result.passed, true, 'valid review');
 }
 fs.appendFileSync(file, 'Changed.\n');
 const main = await submit({writer:'main'});
-same(main.calls.map(c => c.opts.model.model), [opus.model,opus.model], 'main uses Gemini');
+same(main.calls.map(c => c.opts.model.model), [opus.model,astra.model], 'main uses Gemini');
 same(main.result.passed, true, 'main sign-off');
 fs.appendFileSync(file, 'Another edit.\n');
 const r = await submit({writer:'opusdoc', writerModel:'openai/gpt-6.3-astra'});
