@@ -55,6 +55,9 @@ if args[:2] == ["pr", "view"]:
     emit(data[args[2]])
 if args[0] == "api":
     if args[1] == "graphql":
+        if "reviews(" in " ".join(args):
+            emit({"data": {"repository": {"pullRequest": {"reviews": {
+                "nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}})
         assert "reviewThreads" in " ".join(args)
         if data["fault"] == "threads-unavailable":
             emit({"errors": [{"message": "failed"}]})

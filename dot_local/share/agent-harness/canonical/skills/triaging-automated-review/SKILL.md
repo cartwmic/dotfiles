@@ -53,7 +53,7 @@ question, handing off the PR or reporting that you're blocked.
    anything you defer or decline.
 4. **Fix, test, lint, push.** Commit each fix small, on the PR's own branch, and
    run the checks the repo has for what you changed before you push.
-5. **Answer and resolve.** Load the `leaving-pr-comments` skill for every comment.
+5. **Answer and resolve.** Follow `leaving-pr-comments` for every comment.
    Use `pr-thread-reply` to post and, for clear bot threads, resolve.
    Give the fix and commit, the failed test and reason, or the follow-up.
    **Before you resolve a bot thread, read every reply in it.**
