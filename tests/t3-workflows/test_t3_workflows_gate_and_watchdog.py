@@ -274,6 +274,7 @@ process.env.WATCHDOG_LEDGER_BIN = fakeBin('unknown-thread', `case "$2" in
  workstreams) echo '[{"name":"waiting","pane":"t3:unknown"}]' ;;
  asks) echo '[]' ;;
 esac`);
+process.env.WATCHDOG_T3_DB = path.join(tmpRoot, 'missing-t3.sqlite');
 process.env.WATCHDOG_T3_BIN = fakeBin('unreadable-thread', 'exit 2');
 const unknown = await watchdogMod.scanCandidates(now);
 if (!unknown.details.some(d => d.includes('thread-read ledger:waiting'))) fail('missing unreadable thread evidence');
