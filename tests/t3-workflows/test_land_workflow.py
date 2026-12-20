@@ -150,7 +150,7 @@ script.reply=(name,opts)=>{
      question:'', recommendation:'',
    };
  }
- if (name.startsWith('semantic-compose-')) return {compatible:data.fault!=='semantic',reason:data.fault==='semantic-blank'?'   ':'compared with main'};
+ if (name.startsWith('semantic-compose-')) return {compatible:!['semantic','semantic-blank'].includes(data.fault),reason:data.fault==='semantic-blank'?'   ':'compared with main'};
  if (name.startsWith('rule-')){
    assert.match(opts.brief,/F1/);
    assert(log().some(r=>r.run===curRunId&&r.outcome==='written'));

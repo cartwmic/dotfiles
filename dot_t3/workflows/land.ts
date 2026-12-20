@@ -23,7 +23,7 @@ import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/
 import type { Reviewer } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { normalizeRemote, loadBars, resolveBarWithPaths } from "../../.local/share/agent-harness/seats/load-bars.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { endNoticeOnce, readThreadId, sendToThread, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { endNoticeOnce, readThreadId, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
 const { workflow, step, agent } = T3;
 type Payload = {
@@ -173,26 +173,6 @@ function field(body: string, label: string): string {
   const matches = body.split(/\r?\n/).filter(line => line.startsWith(label + ": "));
   if (matches.length !== 1) throw Error("Use change brief and include one " + label + " line");
   return matches[0].slice(label.length + 2);
-}
-
-function lastNoticeInfo(runId: string): { detail?: string; route?: string } {
-  try {
-    const lines = fs.readFileSync(workflowLogPath(), "utf8").split("\n");
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i];
-      if (!line || !line.includes(runId)) continue;
-      try {
-        const row = JSON.parse(line) as Record<string, unknown>;
-        if (row.workflow === "land" && row.run === runId && row.stage === "ask-owner") {
-          return {
-            ...(typeof row.detail === "string" && row.detail ? { detail: row.detail } : {}),
-            ...(typeof row.route === "string" && row.route ? { route: row.route } : {}),
-          };
-        }
-      } catch { /* skip partial line */ }
-    }
-  } catch { /* no workflow log yet */ }
-  return {};
 }
 
 // The managed gh caches reads and rejects integration PRs. Give land and its
@@ -676,7 +656,15 @@ workflow("land", {
           const staged = yield* check("stage-adjudication-" + cfg.scope, "adjudication", async () => {
             if (!/^[\w-]+$/.test(p.change_id)) throw Error("Invalid change ID for staged adjudication");
             fs.mkdirSync(path.dirname(packet), { recursive: true, mode: 0o700 });
-            fs.writeFileSync(packet, prompt.packet!, { mode: 0o600, flag: "wx" });
+            const fd = fs.openSync(packet, "wx", 0o600);
+            try {
+              fs.writeFileSync(fd, prompt.packet!, "utf8");
+            } catch (err) {
+              try { fs.closeSync(fd); } catch { /* closing after failed write */ }
+              try { fs.unlinkSync(packet); } catch { /* best-effort cleanup of partial write */ }
+              throw err;
+            }
+            fs.closeSync(fd);
             return "created";
           });
           packetCreated = staged === "created";
@@ -712,6 +700,8 @@ workflow("land", {
               reviewer: ruling.reviewer,
               key: ruling.key,
               row_kind: finding.kind,
+              finding_reason: finding.reason,
+              finding_hunks: finding.hunks,
               disposition: ruling.disposition,
               reason: ruling.reason,
               evidence: ruling.evidence,
@@ -768,7 +758,7 @@ workflow("land", {
           if (!coordinator.threadId) {
             log("adjudicate", "skipped", escStart, {
               action: "adjudication-escalation", scope: cfg.scope, reason: "no Coordinator thread id",
-              question: validated.question, recommendation: validated.recommendation,
+              combined: sameDestination, question: validated.question, recommendation: validated.recommendation,
             });
             return "skipped";
           }
@@ -778,11 +768,11 @@ workflow("land", {
               threadId: coordinator.threadId,
               threadSource: coordinator.source,
             }, { outcome: "refused", summary: message });
-            const info = lastNoticeInfo(p.change_id);
             log("adjudicate", sent.ok ? "sent" : "failed", escStart, {
               action: "adjudication-escalation", scope: cfg.scope, thread_id: coordinator.threadId,
               combined: true, question: validated.question, recommendation: validated.recommendation,
-              ...info,
+              ...(sent.route ? { route: sent.route } : {}),
+              ...(sent.detail ? { detail: sent.detail } : {}),
             });
             return sent.ok ? "sent-combined" : "failed-combined";
           }
@@ -1143,6 +1133,9 @@ workflow("land", {
       }
       merged = yield* check("merge", "merge", () => io.merge(target, combined, pins, override));
       if (failure) return refused();
+      mergedOk = true;
+      exitOutcome = "merged";
+      exitSummary = merged;
     } finally {
       if (temporary) {
         yield* step("cleanup", { returns: Schema.String }, effect(async () => {
@@ -1162,9 +1155,6 @@ workflow("land", {
       log("result", override ? "approved" : "merged", start, receipt(merged, override || undefined));
       return merged;
     }));
-    mergedOk = true;
-    exitOutcome = "merged";
-    exitSummary = merged;
     return { outcome: "merged", summary: merged };
   });
   return yield* Effect.ensuring(body, Effect.gen(function* () {
@@ -1182,13 +1172,13 @@ workflow("land", {
         threadSource: notify.source,
       }, { outcome: exitOutcome, summary });
       try {
-        const info = lastNoticeInfo(p.change_id);
         log("notify", res.ok ? "sent" : (notify.threadId ? "failed" : "skipped"), noticeStart, {
           action: "end-notice",
           run_outcome: exitOutcome,
           thread_id: notify.threadId,
           thread_source: notify.source,
-          ...info,
+          ...(res.route ? { route: res.route } : {}),
+          ...(res.detail ? { detail: res.detail } : {}),
         });
       } catch {
         // Never mask the run outcome if the action log cannot be written on exit.
