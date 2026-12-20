@@ -393,7 +393,7 @@ class LinuxPoolsTest(unittest.TestCase):
         many = [mod.SHARD_DIR, *pinned, *[f"s{i}" for i in range(52)]]
         many_pools = mod.linux_pools(many)
         self.assertCountEqual([s for group in many_pools.values() for s in group], many[1:])
-        self.assertEqual(many_pools[6][-1:], ["s51"])
+        self.assertEqual(many_pools[6], [*mod.DEDICATED[6], "s51"])
         self.assertEqual(many_pools[9][:4], ["s0", "s3", "s6", "s9"])
         self.assertEqual(many_pools[10][:4], ["s1", "s4", "s7", "s10"])
         self.assertEqual(many_pools[11][:4], ["s2", "s5", "s8", "s11"])
@@ -632,6 +632,37 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertCountEqual(self.marks.read_text().splitlines(), ["9:ord1", "9:ord4"])
         self.assertNotEqual(self.leg(0)[0], 0)
+
+    def test_workflow_shard_overlaps_dedicated_pool_in_real_leg_4(self):
+        barrier = self.root / "rendezvous"
+        wf_mark = barrier / "wf_ready"
+        pool_mark = barrier / "pool_ready"
+        barrier.mkdir()
+        self._write_suite("tests/t3-workflows", "test_bars.py", f"""
+            import pathlib, time, unittest
+            class B(unittest.TestCase):
+                def test_b(self):
+                    pathlib.Path({str(wf_mark)!r}).write_text("1")
+                    deadline = time.monotonic() + 5
+                    while not pathlib.Path({str(pool_mark)!r}).exists():
+                        if time.monotonic() > deadline:
+                            self.fail("workflow shard did not overlap dedicated pool")
+                        time.sleep(0.02)
+        """)
+        self._write_suite("tests/release-skills", "test_overlap.py", f"""
+            import pathlib, time, unittest
+            class O(unittest.TestCase):
+                def test_o(self):
+                    pathlib.Path({str(pool_mark)!r}).write_text("1")
+                    deadline = time.monotonic() + 5
+                    while not pathlib.Path({str(wf_mark)!r}).exists():
+                        if time.monotonic() > deadline:
+                            self.fail("dedicated pool did not overlap workflow shard")
+                        time.sleep(0.02)
+        """)
+        rc, out = self.leg(4)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ids verified", out)
 
     def test_an_unexpected_workflow_skip_fails_its_leg(self):
         self._write_suite("tests/t3-workflows", "test_bars.py", """
