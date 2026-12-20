@@ -43,7 +43,7 @@ const scan = {details:[timeout,timeout], sourceErrors:2, readbackFailures:0, car
   mainAlerts:0, agentCheckErrors:0, notifyFailures:0, cardNoticeFailures:0};
 const quiet = fields => watchdogMod.onlyLedgerTimeouts({...scan, ...fields});
 same(quiet({}), true, 'repeated ledger reads');
-same(quiet({sourceErrors:1,details:[timeout]}), false, 'isolated timeout');
+same(quiet({sourceErrors:1,details:[timeout]}), true, 'isolated timeout');
 for (const key of ['agentCheckErrors','workflowFailures','crashedRuns','notifyFailures','traceErrors',
   'planeSyncFailures','planeSyncStale','linksExpiring','missedWakes','incompleteApprovals','mainAlerts',
   'stalledThreads','threadCheckFailures','orphanSubagents','stewardFaults','livenessFlagged','readbackFailures',
@@ -69,9 +69,10 @@ const tick = async (extra={}, severity='info', action='ack') => {
   return (await runAsync(WD, {})).result.outcome;
 };
 const before = sends().length;
+same(await tick({candidateCount:1, sourceErrors:1, details:details.split('\n')[0]}), 'info-logged', 'single ledger timeout');
 same(await tick(), 'info-logged', 'ledger timeouts alone');
 same(await tick({readbackFailures:1,cardReadbackFailures:1,cardNoticeFailures:1}), 'info-logged', 'previous card receipt');
-same([asks.length, sends().length-before, wdRows().filter(r => r.outcome==='info-logged').length], [0,0,2], 'silent ticks');
+same([asks.length, sends().length-before, wdRows().filter(r => r.outcome==='info-logged').length], [0,0,3], 'silent ticks');
 same(await tick({details:details.replace('thread show timed out','permission denied')}), 'alerted:ack', 'mixed source errors');
 same(await tick({workflowFailures:1}), 'alerted:ack', 'workflow failure');
 same(await tick({readbackFailures:1}), 'alerted:ack', 'unrelated missing receipt');
@@ -79,6 +80,16 @@ same(await tick({}, 'critical'), 'alerted:ack', 'escalation');
 same(await tick({}, 'info', 'investigate'), 'alerted:ack', 'follow-up requested');
 same(asks.map(a => a.name), Array(5).fill('watchdog-alert'), 'real alerts');
 """ + WATCHDOG_END)
+
+    def test_alert_fingerprint_ignores_wording_but_distinguishes_triage_failures(self):
+        run_harness("watchdog-fingerprint", r"""
+const verdict = {ok:true, severity:'warn', action:'investigate', summary:'First wording', detail:''};
+const key = (fields, details=['a','b']) => watchdogMod.alertFingerprint({...verdict,...fields}, '2 source errors', details);
+same(key({summary:'Reworded'}), key({}), 'wording does not identify a fault');
+same(key({}, ['b','a']), key({}), 'order does not identify a fault');
+same(key({ok:false,detail:'timeout'}) === key({ok:false,detail:'invalid JSON'}), false, 'different triage failures');
+console.log(JSON.stringify({ok:true}));
+""")
 
     def test_waiting_alert_suppresses_only_matching_wake_and_card_until_expiry(self):
         run_harness("waiting-watchdog-alert", WATCHDOG_SETUP + r"""
@@ -98,6 +109,8 @@ same(card.opts.timeout, '4 hours', 'bounded wait');
 script.suspendAt = null;
 fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:first.runId, name:card.name, request:card.opts}]));
 same((await runAsync(WD, {})).result.outcome, 'deduped', 'same evidence');
+same(wdRows().at(-1).matchedRunId, first.runId, 'matched current card');
+same(script.journal['notify-coordinator-card'].matchedRunId, first.runId, 'matching run survives replay');
 same([asks.length, sends().length-before, wdRows().filter(r => r.outcome==='deduped').length], [0,1,1], 'no repeated card or wake');
 script.replayJournal = {'scan-recent-logs':{...scan,details:'source-error coordinator: cannot read STATE.md'}};
 same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'different failure with identical counts');
@@ -127,14 +140,14 @@ process.env.WATCHDOG_T3_BIN = fakeBin('show-both', `case "$3" in
   *) exit 1 ;; esac`);
 fs.writeFileSync(openQuestionsFile, JSON.stringify(['other','old'].map(runId => ({runId,name:card.name,request:{title:card.opts.title}}))));
 same((await runAsync(WD, {})).result.outcome, 'deduped', 'only the second legacy scan matches');
-const original = sha256(JSON.stringify([card.opts.title,[scan.details]]));
-fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:'prior',name:card.name,request:{data:{fingerprint:original}}}]));
-same((await runAsync(WD, {})).result.outcome, 'deduped', 'fingerprint from before triage was included');
-fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:'old',name:card.name,request:{title:card.opts.title}}]));
+same(wdRows().at(-1).matchedRunId, 'old', 'matched second legacy card');
+fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:'old',name:card.name,request:{title:'NOT NOTIFIED: '+card.opts.title}}]));
+same((await runAsync(WD, {})).result.outcome, 'deduped', 'legacy notice failure prefix');
 script.replayJournal = {'scan-recent-logs':{...scan,details:'source-error ledger: invalid JSON'}};
 same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'different legacy evidence');
 fs.writeFileSync(openQuestionsFile, 'unavailable');
 same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'an unreadable list cannot silence an alert');
+same(wdRows().some(r => r.outcome==='dedup-unavailable'), true, 'lookup failure logged');
 const failed = detail => ({'scan-recent-logs':scan, 'semantic-triage':{ok:false,severity:'',summary:'',action:'',detail}});
 script.replayJournal = failed('triage timed out');
 await runAsync(WD, {});
@@ -142,6 +155,13 @@ fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:'waiting',name:card.n
 same((await runAsync(WD, {})).result.outcome, 'deduped', 'same triage failure');
 script.replayJournal = failed('triage returned an unusable verdict');
 same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'different triage failure with identical scan');
+const long = {...scan, sourceErrors:0, mainAlerts:1, details:'dotfiles: RED '+ 'x'.repeat(300)};
+script.replayJournal = {'scan-recent-logs':long};
+const prior = {...saved, steps:[{name:'scan-recent-logs',result:long}]};
+process.env.WATCHDOG_T3_BIN = fakeBin('show-long', `echo '${JSON.stringify(prior)}'`);
+const title = ('NOT NOTIFIED: Watchdog [warn, suggests investigate]: '+long.details).slice(0,280);
+fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:'long',name:card.name,request:{title}}]));
+same((await runAsync(WD, {})).result.outcome, 'deduped', 'prefix counts toward the 280-character display limit');
 """ + WATCHDOG_END)
 
     def test_retired_signals_are_silent(self):

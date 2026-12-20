@@ -2415,7 +2415,9 @@ fs.copyFileSync(runtimeApprovalsPath, cfgApprovalsFile);
 reset();
 fs.rmSync(alertedFile, { force: true });
 
-// 12. A workflow failure still needs a card when triage suggests an acknowledgement.
+// 12. An `[info]` stop that suggests `ack` is logged, not asked. Never quiet: a failed triage, an info verdict that suggests more than an ack, a notice that could not be delivered, and a run with no thread to tell.
+// Paused or failed runs do not make it loud: old paused runs keep `crashedRuns` above zero every hour, so gating on it opened an `[info, suggests ack]` card each hour (audit residual O46/O58).
+// A routine `*-failed` run end is not one of them: it is most of what an info stop is made of.
 // An info verdict suggests `ack` unless a test says otherwise; the other severities keep the default `investigate`.
 const setSeverity = (sev, action = sev === 'info' ? 'ack' : 'investigate') => fs.writeFileSync(verdictFile, JSON.stringify({ ...okVerdict, severity: sev, recommended_action: action }));
 const routine = () => [
@@ -2429,17 +2431,19 @@ const infoStop = async (what, rows, prep = () => {}) => {
   const r = await runAsync(WD, {});
   return { r, what };
 };
-// (a) Workflow failures reach the card, the Coordinator and the log even with info + ack.
+// (a) only routine failures: logged as info-logged, no card, no agent, one triage call, and the row says what was seen
 {
   const sentBefore = sends().length;
   const { r } = await infoStop('routine failures', routine());
-  same([r.result.outcome, r.result.candidateCount, r.result.triage], ['alerted:ack', 3, 'ok'], 'info + workflow failures');
-  same(asks.map((a) => a.name), ['watchdog-alert'], 'workflow failures alert');
+  same([r.result.outcome, r.result.candidateCount > 0, r.result.triage], ['info-logged', true, 'ok'], 'info + routine failures: result');
+  same(asks.map((a) => a.name), [], 'info + routine failures: no card');
   same(calls(triageCalls), ['triage'], 'info + routine failures: triage ran once');
-  const row = wdRows().find((x) => x.outcome === 'alerted:ack');
-  if (!row || row.triageSeverity !== 'info' || row.triageAction !== 'ack' || !String(row.detail).includes('3 workflow failures')) fail(`alert row: ${JSON.stringify(row)}`);
+  const row = wdRows().find((x) => x.outcome === 'info-logged');
+  if (!row || row.workflowFailures !== 3 || row.crashedRuns !== 0 || row.triageSeverity !== 'info' || !String(row.detail).includes('3 workflow failures')) fail(`info-logged row: ${JSON.stringify(row)}`);
+  if (wdRows().some((x) => x.outcome === 'healthy' || String(x.outcome).startsWith('alerted:'))) fail('an info stop logged healthy or alerted');
   if ('notifyFailures' in JSON.parse(fs.readFileSync(triageInput, 'utf8'))) fail('notifyFailures must not reach the triage helper (it takes the counts it knows)');
-  same(sends().length - sentBefore, 1, 'one Coordinator notice');
+  if (sends().slice(sentBefore).length) fail('an info stop notified the Coordinator thread');
+  // the next hour does not count the info-logged row (or any wrapper row) as a failure
   same(scans().slice(-1)[0].workflowFailures, 3, 'the scan counted only the three routine rows');
 }
 // (b) a failed triage still asks; a severity that is not exactly "info" still asks
@@ -2452,13 +2456,15 @@ const infoStop = async (what, rows, prep = () => {}) => {
     neverHealthy(`severity ${sev}`, await runAsync(WD, {}));
   }
 }
-// (c) A paused run alone is quiet. A failed run forces a card even on info + ack.
+// (c) a paused or failed run no longer forces a card when the triage said info and suggested ack: the stop is logged with crashedRuns on the row, nothing is asked
 {
-  const { r } = await infoStop('paused run', [], () => pausedList('Missing key\n  at ["value"]["x"]'));
-  same([r.result.outcome, scans().slice(-1)[0].crashedRuns], ['healthy', 0], 'paused defect is not a crash');
+  const { r } = await infoStop('crashed run', routine(), () => pausedList('Missing key\n  at ["value"]["x"]'));
+  same([r.result.outcome, scans().slice(-1)[0].crashedRuns], ['info-logged', 0], 'info + paused defect: logged, not a crash');
   same(asks.map((a) => a.name), [], 'info + paused defect: no card');
-  const f = await infoStop('failed run', [], () => pausedList('', 'failed'));
-  same([f.r.result.outcome, scans().slice(-1)[0].crashedRuns, asks.length], ['alerted:ack', 1, 1], 'failed run alerts');
+  const row = wdRows().find((x) => x.outcome === 'info-logged');
+  if (!row || row.crashedRuns !== 0 || row.triageAction !== 'ack') fail(`info-logged row must show the paused run as not a crash: ${JSON.stringify(row)}`);
+  const f = await infoStop('failed run', routine(), () => pausedList('', 'failed'));
+  same([f.r.result.outcome, scans().slice(-1)[0].crashedRuns, asks.length], ['info-logged', 1, 0], 'info + a failed run: logged, no card');
   // an info verdict that suggests more than an ack still asks, crashed runs or not
   reset(); setSeverity('info', 'investigate'); writeJsonl(wfLog, routine()); pausedList('Missing key');
   neverHealthy('info + investigate', await runAsync(WD, {}));
@@ -2467,22 +2473,22 @@ const infoStop = async (what, rows, prep = () => {}) => {
   reset(); setSeverity('warn'); writeJsonl(wfLog, routine()); pausedList('Missing key');
   neverHealthy('warn + a paused run', await runAsync(WD, {}));
 }
-// (d) a run paused on an ask the wrapper notified and nobody has answered is an expected wait: it is not a crash (crashedRuns 0), and no triage is needed
+// (d) a run paused on an ask the wrapper notified and nobody has answered is an expected wait: it is not a crash (crashedRuns 0), and the info stop is logged
 {
   const asked = { utc: iso(5000), workflow: 'change', run: 'r9', stage: 'ask-owner', outcome: 'ask-notified', ask: 'approve-plan', notified: true };
-  const { r } = await infoStop('paused on an ask', [asked], () => pausedList('approve-plan'));
-  same([r.result.outcome, scans().slice(-1)[0].crashedRuns], ['healthy', 0], 'info + a run paused on an unanswered ask: no alert');
+  const { r } = await infoStop('paused on an ask', [...routine(), asked], () => pausedList('approve-plan'));
+  same([r.result.outcome, scans().slice(-1)[0].crashedRuns], ['info-logged', 0], 'info + a run paused on an unanswered ask: logged, not alerted');
   same(asks.map((a) => a.name), [], 'info + a run paused on an unanswered ask: no card');
-  // answered: the same paused run is no longer an expected wait, but it is still a paused run, so it is an open item and not a crash; nothing is asked
+  // answered: the same paused run is no longer an expected wait, but it is still a paused run, so it is an open item and not a crash; the info stop is logged, nothing is asked
   const answered = { ...asked, utc: iso(4000), outcome: 'ask-answered', choice: 'approve' };
-  const b = await infoStop('paused after the ask was answered', [asked, answered], () => pausedList('approve-plan'));
-  same([b.r.result.outcome, scans().slice(-1)[0].crashedRuns, asks.length], ['healthy', 0, 0], 'paused after the ask was answered: not a crash, no card');
+  const b = await infoStop('paused after the ask was answered', [...routine(), asked, answered], () => pausedList('approve-plan'));
+  same([b.r.result.outcome, scans().slice(-1)[0].crashedRuns, asks.length], ['info-logged', 0, 0], 'paused after the ask was answered: not a crash, logged, no card');
   // another ask's name does not excuse it, and it is not a crash either: the paused run is an open item
-  const c = await infoStop('paused on another ask', [asked], () => pausedList('approve-merge'));
-  same([c.r.result.outcome, scans().slice(-1)[0].crashedRuns, asks.length], ['healthy', 0, 0], 'paused on a different ask than the one notified: not a crash, no card');
+  const c = await infoStop('paused on another ask', [...routine(), asked], () => pausedList('approve-merge'));
+  same([c.r.result.outcome, scans().slice(-1)[0].crashedRuns, asks.length], ['info-logged', 0, 0], 'paused on a different ask than the one notified: not a crash, logged, no card');
   // a run `waiting` on an ask was never counted
-  const w = await infoStop('waiting', [], () => pausedList('approve-plan', 'waiting'));
-  same([w.r.result.outcome, scans().slice(-1)[0].crashedRuns], ['healthy', 0], 'a waiting run is not a crash');
+  const w = await infoStop('waiting', routine(), () => pausedList('approve-plan', 'waiting'));
+  same([w.r.result.outcome, scans().slice(-1)[0].crashedRuns], ['info-logged', 0], 'a waiting run is not a crash');
 }
 // (e) a notice that could not be delivered, or a run with no thread, is never silenced; the watchdog's own notice rows are left out of the scan
 {
@@ -2494,7 +2500,7 @@ const infoStop = async (what, rows, prep = () => {}) => {
   neverHealthy('info + notify-thread-failed', (await infoStop('no thread', [...routine(), noThread])).r);
   // the old `notify` stage (an agent turn that timed out) is not a broken notifier
   const old = await infoStop('old notify stage', [...routine(), { utc: iso(2000), workflow: 'change', run: 'r6', stage: 'notify', outcome: 'notify-failed' }]);
-  same([old.r.result.outcome, scans().slice(-1)[0].notifyFailures], ['alerted:ack', 0], 'the old notify stage is not counted as a broken notifier');
+  same([old.r.result.outcome, scans().slice(-1)[0].notifyFailures], ['info-logged', 0], 'the old notify stage is not counted as a broken notifier');
   // a lost notice of the watchdog's own card must not become the next hour's alert: an hour of only those is quiet
   const own = { utc: iso(2000), workflow: WD, run: WD, stage: 'ask-owner', outcome: 'notify-failed', detail: 't3 exit 1' };
   reset(); setSeverity('info'); writeJsonl(wfLog, [own, { ...own, outcome: 'notify-skipped', utc: iso(1500) }]);
