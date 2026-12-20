@@ -686,7 +686,7 @@ assert.equal(git('ls-remote','origin','refs/heads/land/*'),'');
         self.assertTrue(run_harness(self._testMethodName, r"""
 const assert = require('node:assert/strict');
 const {
-  validateAdjudication, deriveAdjudicationOutcome, classifyEvidence, extractCitedPaths, flagsDigest, sameFlags,
+  validateAdjudication, deriveAdjudicationOutcome, classifyEvidence, extractCitedPaths, canonicalFlags, sameFlags,
 } = globals.__loadHarnessFile('change/review.ts');
 const ctx = {
   hunkIds: new Set(['H1', 'H2']),
@@ -755,9 +755,9 @@ assert.equal(classifyEvidence('card-99', ctx), 'decision');
 assert.equal(classifyEvidence('http://example.com:80', ctx), null);
 assert.deepEqual([...extractCitedPaths([{ evidence: ['../secret:1', '/etc/passwd:1', 'price.py:2-4', 'intent-1'] }])], ['price.py']);
 
-// Flag digest and order sensitivity.
-assert.notEqual(flagsDigest([]), flagsDigest([{ id: 'F1', hunks: ['H1'] }]));
-assert.notEqual(flagsDigest([{ id: 'F1', hunks: ['H1', 'H2'] }]), flagsDigest([{ id: 'F1', hunks: ['H2', 'H1'] }]));
+// Canonical flag encoding and order sensitivity.
+assert.notEqual(canonicalFlags([]), canonicalFlags([{ id: 'F1', hunks: ['H1'] }]));
+assert.notEqual(canonicalFlags([{ id: 'F1', hunks: ['H1', 'H2'] }]), canonicalFlags([{ id: 'F1', hunks: ['H2', 'H1'] }]));
 assert.equal(sameFlags([{ id: 'F1', hunks: ['H1'] }], [{ id: 'F1', hunks: ['H1'] }]), true);
 assert.equal(sameFlags([{ id: 'F1', hunks: ['H1'] }], [{ id: 'F1', hunks: ['H2'] }]), false);
 console.log(JSON.stringify({ ok: true }));

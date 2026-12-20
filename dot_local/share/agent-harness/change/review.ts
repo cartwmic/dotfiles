@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import type { Intent } from "./intent.ts";
 import type { Hunk } from "./units.ts";
 
@@ -44,13 +43,8 @@ export function ledgerPromptVersion(): string {
   return "1";
 }
 
-export function sha256Hex(text: string): string {
-  return createHash("sha256").update(text, "utf8").digest("hex");
-}
-
-export function flagsDigest(flags: Flag[]): string {
-  const canonical = flags.map(flag => ({ id: flag.id, hunks: [...flag.hunks] }));
-  return sha256Hex(JSON.stringify(canonical));
+export function canonicalFlags(flags: Flag[]): string {
+  return JSON.stringify(flags.map(flag => ({ id: flag.id, hunks: [...flag.hunks] })));
 }
 
 export function sameFlags(a: unknown, b: Flag[]): boolean {

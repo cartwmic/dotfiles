@@ -5,6 +5,7 @@ import * as path from "node:path";
 import * as os from "node:os";
 import * as timers from "node:timers/promises";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { appendAction } from "../../.local/share/agent-harness/change/actionlog.ts";
 import { answered, authorize, intentBody, reservedQuestion, verifyIntent } from "../../.local/share/agent-harness/change/intent.ts";
 import type { RecordFile } from "../../.local/share/agent-harness/change/intent.ts";
@@ -12,8 +13,8 @@ import { overrideTarget, receipt } from "../../.local/share/agent-harness/change
 import { chunks, hunks, sameDiff, unitText } from "../../.local/share/agent-harness/change/units.ts";
 import type { Hunk } from "../../.local/share/agent-harness/change/units.ts";
 import {
-  deriveAdjudicationOutcome, extractCitedPaths, findingId, flagsDigest, ledgerPromptVersion,
-  matchesExecution, requiredRows, sameFlags, sha256Hex, validateAdjudication, validateLedger, validateRulings,
+  canonicalFlags, deriveAdjudicationOutcome, extractCitedPaths, findingId, ledgerPromptVersion,
+  matchesExecution, requiredRows, sameFlags, validateAdjudication, validateLedger, validateRulings,
 } from "../../.local/share/agent-harness/change/review.ts";
 import type { Adjudication, Finding, Flag, Row, Ruling } from "../../.local/share/agent-harness/change/review.ts";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
@@ -142,6 +143,14 @@ export function adjudicationPrompt(input: {
     "Adjudication packet: " + input.packetFile,
   ].join("\n\n");
   return { brief, packet };
+}
+
+function sha256Hex(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function flagsDigest(flags: Flag[]): string {
+  return sha256Hex(canonicalFlags(flags));
 }
 
 function bareThreadId(id: string): string {
