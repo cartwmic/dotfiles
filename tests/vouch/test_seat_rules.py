@@ -47,7 +47,8 @@ class SeatRules(unittest.TestCase):
 
     def test_the_dedupe_pointers_carry_their_rule(self):
         self.need("lead", ("“Parallel work” in `profile-personal.md`",))
-        self.need("coordinator", ("“Parallel work” in `profile-personal.md`", "“Escalation (native T3)” in `profile-personal.md`"))
+        self.need("coordinator", ("“Escalation (native T3)” in `profile-personal.md`",))
+        self.need("main", ("`seat-models get main`", "plain English", "without inferring missing permission"))
 
     def test_loaded_rule_files_cite_no_bare_rule_id(self):
         # Once the tags leave the loaded files, a bare id like S-LEAD-10 points at nothing the reader has. Name the section or quote the bullet instead.
