@@ -70,6 +70,9 @@ scripts/
 !.claude/CLAUDE.md
 !.claude/settings.json
 !.claude/fleet
+{{- if ne .profile "axon-work-computer" }}
+.claude/fleet/seat-planner.json
+{{- end }}
 !.claude/agents
 !.codex/AGENTS.md
 !.codex/config.toml
@@ -184,10 +187,6 @@ bin/**
 .local/share/agent-harness/canonical/skills/creating-formal-verification/**
 {{- end }}
 
-# Cursor seat hook (dot_cursor/hooks/executable_cursor_seat.py): personal only. The personal hook template registers it only when the personal data key cursorSeatHooks is true (docs/profiles.md). No other profile gets the file.
-{{- if ne .profile "personal" }}
-.cursor/hooks/cursor_seat.py
-{{- end }}
 {{- if ne .profile "personal" }}
 # Minimal T3-native coordination stack (per-seat playbooks, System One agent-check CLI, standalone vouch CLI, native T3 workflows, and schedule approvals): personal only (docs/profiles.md; WORK-1 keeps all new coordination tooling off axon-work-computer).
 .local/share/agent-harness/seats
@@ -221,9 +220,6 @@ bin/**
 .pi/agent/extensions/agent-check/**
 .pi/agent/extensions/shartifact-vouch
 .pi/agent/extensions/shartifact-vouch/**
-# seat-guard (the Pi adapter of the seat guard): personal only, like the seats folder whose guard it runs.
-.pi/agent/extensions/seat-guard
-.pi/agent/extensions/seat-guard/**
 .local/user_scripts/codex_trust_stop_hook.py
 .t3/workflows
 .t3/workflows/**
@@ -821,27 +817,4 @@ Library/Preferences/pnpm/**
 .local/bin/test-ledger
 .local/share/test-ledger
 .local/share/test-ledger/**
-{{- end }}
-
-# The Codex seat launcher (AGENT-41 run 4, Slices 1-2): its entry points, per-seat wrappers, the launcher modules, the capability file,
-# the seat homes (~/.t3/codex-seats) and their static manifest are installed only on the personal Linux host, and not in container mode (which owns and writes nothing here). Codex is enabled nowhere else, so nothing else gets them.
-# The Codex hook adapter and mapper follow the same rule (personal Linux, not container). Work Linux and work Mac exclude Codex seat protection because adding hooks to employer-managed machines requires separate owner approval.
-{{- if or (ne .profile "personal") (ne .chezmoi.os "linux") (includeTemplate "container" . | fromJson).enabled }}
-.local/bin/codex-seat-launch
-.local/bin/codex-seat-launch-lead
-.local/bin/codex-seat-launch-builder
-.local/bin/codex-seat-trust
-.local/share/agent-harness/seats/codex_seat_gate.py
-.local/share/agent-harness/seats/codex_seat_io.py
-.local/share/agent-harness/seats/codex_seat_launch.py
-.local/share/agent-harness/seats/codex_seat_trust.py
-.local/share/agent-harness/seats/codex-capabilities.json
-.local/share/agent-harness/seats/codex-seat-dependencies.json
-.local/share/agent-harness/seats/codex-seat-skills.json
-.local/share/agent-harness/codex-seat-manifest.json
-.t3/codex-seats
-92_codex_seat_skills.sh
-93_codex_seat_trust.sh
-.local/bin/codex-hook-adapter
-.local/share/agent-harness/seats/mappers/codex.py
 {{- end }}

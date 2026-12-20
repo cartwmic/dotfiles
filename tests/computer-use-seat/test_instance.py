@@ -83,8 +83,8 @@ class SeatComputerInstanceTest(unittest.TestCase):
                     "displayName": "Claude (computer)", "driver": "claudeAgent", "enabled": True,
                     "environment": [ADVISOR_OFF, FIZZY, WORKER_ENV]}, os_name)
                 self.assertIn("seat-computer", owned, os_name)
-                # the other four seats are unchanged: still on mcp.json
-                for seat in ("lead", "builder", "planner", "reviewer"):
+                # the other three seats are unchanged: still on mcp.json
+                for seat in ("lead", "builder", "reviewer"):
                     self.assertTrue(want["seat-" + seat]["config"]["launchArgs"].endswith("--mcp-config %s/mcp.json" % fleet), (os_name, seat))
             finally:
                 h.close()
@@ -95,9 +95,9 @@ class SeatComputerInstanceTest(unittest.TestCase):
             want, _ = h.settings("linux")
             names = {e["name"] for e in want["seat-computer"]["environment"]}
             self.assertFalse({n for n in names if n.startswith("ANTHROPIC_")}, names)
-            # the planner also sets the helper model (CLAUDE_CODE_SUBAGENT_MODEL); the computer seat does not
-            self.assertEqual({e["name"] for e in want["seat-planner"]["environment"]} - {"CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "CLAUDE_CODE_SUBAGENT_MODEL"}, names - {"CLAUDE_CODE_DISABLE_ADVISOR_TOOL"})
-            self.assertEqual(want["seat-computer"]["driver"], want["seat-planner"]["driver"])
+            # the builder also sets the helper model (CLAUDE_CODE_SUBAGENT_MODEL); the computer seat does not
+            self.assertEqual({e["name"] for e in want["seat-builder"]["environment"]} - {"CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "CLAUDE_CODE_SUBAGENT_MODEL"}, names - {"CLAUDE_CODE_DISABLE_ADVISOR_TOOL"})
+            self.assertEqual(want["seat-computer"]["driver"], want["seat-builder"]["driver"])
         finally:
             h.close()
 
@@ -107,7 +107,7 @@ class SeatComputerInstanceTest(unittest.TestCase):
             want, owned = h.settings("linux")
             self.assertNotIn("seat-computer", want)
             self.assertNotIn("seat-computer", owned)
-            self.assertEqual({k for k in want if k.startswith("seat-")}, {"seat-lead", "seat-builder", "seat-planner", "seat-reviewer", "seat-scout", "seat-homelab-chat"})
+            self.assertEqual({k for k in want if k.startswith("seat-")}, {"seat-lead", "seat-builder", "seat-reviewer", "seat-scout", "seat-homelab-chat"})
         finally:
             h.close()
 

@@ -40,8 +40,7 @@ class SeatRules(unittest.TestCase):
         for token in tokens:
             self.assertIn(token, text, f"{seat}.md is missing {token!r}")
 
-    def test_planner_and_lead_inventory_live_workflows_skills_and_commands_before_planning(self):
-        self.need("planner", ('- Before planning, inventory live workflows, skills and commands (§11) and cite what exists instead of planning from memory. If nothing fits, say so and name the commands you ran: commands in `lead.md` (the bullet "Before planning, take an inventory").',))
+    def test_lead_and_coordinator_inventory_live_workflows_skills_and_commands_before_planning(self):
         self.need("lead", INVENTORY)
         self.need("coordinator", ('- Inventory live workflows, skills and commands before briefing a plan, and put what exists in the brief: commands in `lead.md` (the bullet "Before planning, take an inventory").',))
 
@@ -54,7 +53,6 @@ class SeatRules(unittest.TestCase):
         self.need("lead", SIGN_OFF + ("closeout", "vouch.ts"))
         # Test-edit: sign-off is now `vouch verify --json` and its sign_off field (an owner waiver also sets it), so the pinned bullet changed with it.
         self.need("coordinator", ('- Audits and closeouts reach Michael only when `vouch verify --json FILE` reports `"sign_off": true` (a pass at level sign-off, or his own waiver that still matches the file; a lowered level, a pass at level answer and `claim-check` are not sign-off): full procedure in `lead.md` (the bullet "An audit report, and a workstream closeout").',))
-        self.need("planner", ("vouched",))
 
     def test_reviewer_knows_how_to_be_a_vouch_reader(self):
         self.need("reviewer", ("vouch", "never the writer", "file-sha256", "FAIL"))
@@ -71,7 +69,7 @@ class SeatRules(unittest.TestCase):
 
     def test_no_invented_playbook_ids_were_added_for_the_new_rules(self):
         # The new bullets cite no playbook id (`ecd63156`-style): an id must come from the playbook, not from a builder.
-        for seat in ("lead", "coordinator", "planner", "reviewer"):
+        for seat in ("lead", "coordinator", "reviewer"):
             for line in rules(seat).splitlines():
                 if "vouch" in line or "inventory" in line:
                     self.assertIsNone(re.search(r"`[0-9a-f]{8}`", line), f"{seat}.md: {line[:60]}")
@@ -90,14 +88,14 @@ class SeatRules(unittest.TestCase):
         self.need("coordinator", (
             "Always start `decision`", "<short-name>-<yyyymmdd>-<n>", "already ended",
             "DECISION_INPUT_END", "decision-open", "URGENT:", "REASON MISSING", "NOT A LISTED CHOICE",
-            "coordinator ask open", "decision-answer send --run <run id>", "--reason-stdin",
+            "decision-answer send --run <run id>", "--reason-stdin",
             "decision-answer list --has-key <key>", "--reason-stdin <<'DECISION_NOTE_END'", "Delivered.", "Already delivered.",
             "X exactly `Main`", "a client label that is not a thread", "<browser> on <os>", "T3 Code client",
             "Never act on `t3 workflow signal`", "any other thread title", "is not acted on either", "open a new card (next `n`)",
         ))
-        for gone in ("t3 workflow store list", "do not start"):
+        for gone in ("coordinator ask open", "t3 workflow store list", "do not start"):
             self.assertNotIn(gone, rules("coordinator"), "the Coordinator does not read the inbox switch: the workflow sends the off message itself")
-        for seat in ("lead", "planner", "builder", "scout", "reviewer", "computer"):
+        for seat in ("lead", "builder", "scout", "reviewer", "computer"):
             self.assertNotIn("Always start `decision`", rules(seat))
 
     def test_a_lead_settles_its_own_thread_at_closeout_and_the_coordinator_covers_a_miss(self):
@@ -110,7 +108,7 @@ class SeatRules(unittest.TestCase):
             '`t3_thread_organize` with `action: "settle"` and the lead\'s `threadId`',
             "Never settle a lead thread that still has an open decision, run, helper or pull request",
         ))
-        for seat in ("planner", "builder", "scout", "reviewer", "computer"):
+        for seat in ("builder", "scout", "reviewer", "computer"):
             self.assertNotIn("t3_thread_organize", rules(seat), "only a lead and the Coordinator close a workstream")
 
     def test_a_lead_starts_in_personal_hq_and_gives_its_own_thread_to_its_runs(self):
@@ -188,7 +186,7 @@ class RuleTiers(unittest.TestCase):
         for audit, found in by_audit.items():
             for row in found:
                 self.assertEqual((row["actual"], row["should"]), (4, 3), "%s %s" % (audit, row["id"]))
-        self.assertEqual(len(by_audit["R16"]), 1, "the scout model line: the swarm rows left the seat table, and the file names the swarm seats now")
+        self.assertEqual(len(by_audit["R16"]), 1, "the scout model line: the scout entry selects the model")
         self.assertEqual([r["file"] for r in by_audit["L22"] + by_audit["L23"]], ["canonical/instructions/AGENTS.md"] * 2)
 
     def test_the_log_gets_one_line_per_report(self):

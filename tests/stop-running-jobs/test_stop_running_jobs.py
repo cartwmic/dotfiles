@@ -277,7 +277,8 @@ class SeatFileTest(unittest.TestCase):
 
     def test_only_the_builder_seat_has_this_stop_hook_on_both_profiles(self):
         for profile in ("personal", "axon-work-computer"):
-            for seat in ("builder", "lead", "planner", "reviewer", "scout", "coordinator"):
+            seats = ("builder", "lead", "reviewer", "scout", "coordinator")
+            for seat in seats + (("planner",) if profile == "axon-work-computer" else ()):
                 hooks = self.render(seat, profile).get("hooks")
                 if seat == "lead":
                     self.assertNotIn("stop_running_jobs.py", json.dumps(hooks))   # the lead's own Stop hook is lead_turn_end.py
@@ -285,10 +286,6 @@ class SeatFileTest(unittest.TestCase):
                     self.assertEqual(list(hooks), ["Stop"], (profile, seat))
                     self.assertEqual(len(hooks["Stop"]), 1)
                     self.assertIn("stop_running_jobs.py", hooks["Stop"][0]["hooks"][0]["command"])
-                elif seat == "scout" and profile == "personal":
-                    # scout's only hook is the seat guard, a PreToolUse hook (not a Stop hook); the work profile has none
-                    self.assertEqual(list(hooks), ["PreToolUse"], (profile, seat))
-                    self.assertIn("seat_guard.py", hooks["PreToolUse"][0]["hooks"][0]["command"])
                 else:
                     self.assertIsNone(hooks, (profile, seat))
 

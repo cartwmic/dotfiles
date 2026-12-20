@@ -1,1 +1,0 @@
-g=$HOME/.local/share/agent-harness/seats/seat_stop.py; [ -r "$g" ] || exit 0; python3 -I -X pycache_prefix=/var/empty "$g" --harness codex; [ $? -eq 2 ] && exit 2; exit 0

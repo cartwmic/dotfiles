@@ -1,7 +1,7 @@
 """Agent token-efficiency settings in the seat files and the T3 seat instances, rendered with the real chezmoi into a throwaway HOME.
 
 - The builder seat's advisor runs on Opus 5.5 (`advisorModel` in seat-builder.json); no other seat file sets one.
-- Helpers (sub-agents started with the Agent tool) default to Haiku 5.5 on the lead, builder and planner instances (CLAUDE_CODE_SUBAGENT_MODEL), and on no other.
+- Helpers (sub-agents started with the Agent tool) default to Haiku 5.5 on the lead and builder instances (CLAUDE_CODE_SUBAGENT_MODEL), and on no other.
 - The scout seat: a read-only Haiku 5.5 instance with an empty MCP file.
 
     python3 tests/t3-hub/test_token_cuts.py -v
@@ -40,7 +40,7 @@ class ScoutSeatTest(unittest.TestCase):
     def test_the_scout_comes_after_the_reviewer_and_before_the_computer_seat(self):
         inst, _ = instances()
         names = [k for k in inst if k.startswith("seat-")]
-        self.assertEqual(names[:6], list(SEATS))
+        self.assertEqual(names[:len(SEATS)], list(SEATS))
         self.assertLess(names.index("seat-reviewer"), names.index("seat-scout"))
         self.assertLess(names.index("seat-scout"), names.index("seat-computer"))
 

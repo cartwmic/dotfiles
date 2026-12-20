@@ -76,7 +76,7 @@ tests and for another home; the timer uses the defaults.
 
 > exit 0 when the findings are empty and every skipped target is in the reviewed set {models.json, pi-sub-bar-settings.json, codex-seat-manifest.json} (skipped <= EXPECTED_SKIPPED). Any other skipped target still exits 2, any drift still exits 1, and every run logs skipped_count and skipped_paths.
 
-The log's count key is `skipped_count` and the paths key is `skipped_paths`. A clean omarchy home skips exactly the three reviewed templates, so it exits 0.
+The Codex seat cleanup later retired `codex-seat-manifest.json`. The two remaining templates in `EXPECTED_SKIPPED` are `models.json` and `pi-sub-bar-settings.json`. A clean omarchy home skips only those two and exits 0. The log records `skipped_count` and `skipped_paths`.
 
 **What is not compared (skipped or left out):**
 
@@ -98,16 +98,15 @@ The log's count key is `skipped_count` and the paths key is `skipped_paths`. A c
 |---|---|
 | `~/.pi/agent/models.json` | Calls `env` and `output` (a command and an environment read). |
 | `~/.pi/agent/pi-sub-bar-settings.json` | Calls `output` (a command). |
-| `~/.local/share/agent-harness/codex-seat-manifest.json` | Calls `includeTemplate` with a variable name, so it fails closed. |
 
-Count: 3. These are the only skipped targets on a home built from this commit (a scratch run with `--home` on an
-empty folder lists exactly these three). The set is `EXPECTED_SKIPPED` in `scripts/main-audit.py`, and the
+Count: 2. These are the only skipped targets on a home built from this commit (a scratch run with `--home` on an
+empty folder lists exactly these two). The set is `EXPECTED_SKIPPED` in `scripts/main-audit.py`, and the
 script's keys are the home-relative names. Owner ruling #6299 (design-principles §13): a run
-whose only skipped targets are these three exits 0 when nothing drifted and nothing was unreadable. Any other
+whose only skipped targets are these two exits 0 when nothing drifted and nothing was unreadable. Any other
 skipped template exits 2 and logs `error.stage` `skipped`. A skipped target that is not in this table means
 the skip rule is hiding more than expected: change course (see the measures). `test_live_hash_pure.py` checks
-that the repo's skipped templates are exactly these three; `test_live_hash_journey.py` checks their destination
-names and that a run whose only skips are these three exits 0.
+that the repo's skipped templates are exactly these two; `test_live_hash_journey.py` checks their destination
+names and that a run whose only skips are these two exits 0.
 
 **Empty templates.** A template that renders nothing (and has no `empty_` in its name) is listed by
 `managed` but omitted from `dump`. The check reads it with `chezmoi cat`: exit 0 and no bytes means the

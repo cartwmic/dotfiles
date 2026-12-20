@@ -1,54 +1,11 @@
 {
   "version": 2,
-  "policy_items": ["tool_classes", "mcp_scope", "skills", "compaction_window", "advisor", "effort"],
   "harnesses": {
-    "claude": { "effort_option": "effort", "native_deny": true },
+    "claude": { "effort_option": "effort" },
     "antigravity": { "effort_option": "thought_level" },
     "pi": { "effort_option": "thinking" },
     "codex": { "effort_option": "reasoningEffort" },
     "cursor": { "effort_option": null }
-  },
-  "conformance": {
-    "claude": {
-      "tool_classes": { "state": "supported" },
-      "mcp_scope": { "state": "supported" },
-      "skills": { "state": "supported" },
-      "compaction_window": { "state": "supported" },
-      "advisor": { "state": "supported" },
-      "effort": { "state": "supported" }
-    },
-    "antigravity": {
-      "tool_classes": { "state": "todo" },
-      "mcp_scope": { "state": "todo" },
-      "skills": { "state": "todo" },
-      "compaction_window": { "state": "todo" },
-      "advisor": { "state": "todo" },
-      "effort": { "state": "todo" }
-    },
-    "pi": {
-      "tool_classes": { "state": "todo" },
-      "mcp_scope": { "state": "todo" },
-      "skills": { "state": "todo" },
-      "compaction_window": { "state": "todo" },
-      "advisor": { "state": "todo" },
-      "effort": { "state": "todo" }
-    },
-    "codex": {
-      "tool_classes": { "state": "todo" },
-      "mcp_scope": { "state": "todo" },
-      "skills": { "state": "todo" },
-      "compaction_window": { "state": "todo" },
-      "advisor": { "state": "todo" },
-      "effort": { "state": "todo" }
-    },
-    "cursor": {
-      "tool_classes": { "state": "todo" },
-      "mcp_scope": { "state": "todo" },
-      "skills": { "state": "todo" },
-      "compaction_window": { "state": "todo" },
-      "advisor": { "state": "todo" },
-      "effort": { "state": "todo" }
-    }
   },
   "tool_classes": {
     "artifact": { "description": "the Artifact tool (shared artifacts)", "harnesses": { "claude": ["Artifact"] } },
@@ -61,16 +18,7 @@
     "agent_control": { "description": "messages to and stops of other agents", "harnesses": { "claude": ["SendMessage", "TaskStop"] } },
     "design_sync": { "description": "design sync", "harnesses": { "claude": ["DesignSync"] } },
     "t3_orchestration": { "description": "the T3 MCP server, which launches and messages threads", "harnesses": { "claude": ["mcp__t3-code"] } },
-    "read": { "description": "read-only tools: read files, list and search folders and files, fetch and search the web", "harnesses": { "claude": ["Read", "Grep", "Glob", "LS", "WebFetch", "WebSearch"] } },
-    "shell": { "description": "the shell and the job monitor (a read-only seat keeps Bash; its command text is not screened, see CONTRACT.md Limits)", "harnesses": { "claude": ["Bash", "Monitor"] } },
-    "helper": { "description": "the subagent tool (the reader helper)", "harnesses": { "claude": ["Agent", "Task"] } },
-    "skill": { "description": "the Skill tool", "harnesses": { "claude": ["Skill"] } },
-    "tool_search": { "description": "the ToolSearch tool, which loads deferred tool schemas", "harnesses": { "claude": ["ToolSearch"] } },
-    "tracking": { "description": "the task checklist tool; writes no files", "harnesses": { "claude": ["TodoWrite"] } },
-    "session": { "description": "plan mode on and off; writes no files", "harnesses": { "claude": ["EnterPlanMode", "ExitPlanMode"] } },
-    "schedule_read": { "description": "lists cron jobs; creates and deletes none (those are the schedule class)", "harnesses": { "claude": ["CronList"] } },
-    "notify": { "description": "sends a push notification to the owner's device; changes no files", "harnesses": { "claude": ["PushNotification"] } },
-    "advisor": { "description": "the advisor tool, a stronger reviewer that reads the transcript; writes no files", "harnesses": { "claude": ["advisor"] } }
+    "notify": { "description": "sends a push notification to the owner's device; changes no files", "harnesses": { "claude": ["PushNotification"] } }
   },
   "mcp_scopes": {
     "standard": { "servers": ["hindsight", "shartifacts", "plane"], "harnesses": { "claude": { "file": "mcp" } } },
@@ -222,20 +170,10 @@
     },
     "codex": {
       "enabled": false,
-      "driver": "codex",
-      "instance_pattern": "seat-{seat}-codex",
-      "legacy_prefix": "codex-seat-",
-      "seats": [
-        "lead",
-        "builder"
-      ],
-      "os": [
-        "linux"
-      ],
-      "seat_env": [
-        "T3_SEAT",
-        "COORDINATOR_SEAT"
-      ],
+      "driver": null,
+      "prefix": null,
+      "os": [],
+      "seat_env": null,
       "effort_values": [
         "low",
         "medium",
@@ -290,16 +228,6 @@
       "compaction_window": 200000,
       "advisor": { "enabled": false }
     },
-    "planner": {
-      "playbook": "planner.md",
-      "capability": "worker",
-      "instructions": "worker",
-      "deny_tool_classes": ["artifact", "unused_orchestration"],
-      "mcp_scope": "standard",
-      "skills": { "keep": ["correcting-repeated-mistakes", "designing-the-smallest-version", "hindsight-memory", "no-ai-slop", "research-method"] },
-      "compaction_window": 300000,
-      "advisor": { "enabled": true }
-    },
     "builder": {
       "playbook": "builder.md",
       "capability": "worker",
@@ -311,10 +239,6 @@
       "skills": { "keep": ["correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "hindsight-memory", "no-ai-slop", "omarchy", "research-method", "reviewing-prs", "statechart", "systematic-debugging", "triaging-automated-review"] },
       "compaction_window": 300000,
       "advisor": { "enabled": true, "model": "opus-medium" }
-    },
-    "builder_small": {
-      "variant_of": "builder",
-      "model": "haiku-xhigh"
     },
     "reviewer": {
       "playbook": "reviewer.md",
@@ -343,7 +267,6 @@
       "instance": "seat-scout",
       "instructions": "worker",
       "deny_tool_classes": ["artifact", "unused_orchestration", "file_write", "notebook_write", "worktree", "schedule", "agent_control", "design_sync", "t3_orchestration"],
-      "allow_tool_classes": ["read", "shell", "helper", "skill", "tool_search", "advisor", "tracking", "session", "schedule_read"],
       "mcp_scope": "none",
       "skills": { "keep": ["correcting-repeated-mistakes", "hindsight-memory"] },
       "compaction_window": 200000,

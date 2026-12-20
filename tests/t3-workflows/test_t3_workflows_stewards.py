@@ -999,15 +999,16 @@ class SeatModelsFile(unittest.TestCase):
     def test_seats_follow_the_seat_table(self):
         m = self.models
         self.assertEqual((m["coordinator"]["instanceId"], m["coordinator"]["model"], m["coordinator"]["options"]), ("coordinator", "claude-opus-5-5", [{"id": "effort", "value": "medium"}]))
-        self.assertEqual((m["planner"]["instanceId"], m["planner"]["model"], m["planner"]["options"]), ("seat-planner", "claude-opus-5-5", [{"id": "effort", "value": "medium"}]))
+        self.assertNotIn("planner", m)
         self.assertEqual((m["lead"]["model"], m["lead"]["options"]), ("claude-sonnet-5-5", [{"id": "effort", "value": "high"}]))
-        for seat in ("builder", "builder_small", "scout"):
+        for seat in ("builder", "scout"):
             self.assertEqual((m[seat]["model"], m[seat]["options"]), ("claude-haiku-5-5", [{"id": "effort", "value": "xhigh"}]), seat)
-        self.assertEqual((m["builder"]["instanceId"], m["builder_small"]["instanceId"]), ("seat-builder", "seat-builder"))
+        self.assertNotIn("builder_small", m)
+        self.assertEqual(m["builder"]["instanceId"], "seat-builder")
         self.assertEqual((m["main"]["instanceId"], m["main"]["model"], m["main"]["options"]), ("antigravity", "gemini-4-neon", [{"id": "thought_level", "value": "medium"}]))
         self.assertEqual((m["computer"]["instanceId"], m["computer"]["model"], m["computer"]["options"]), ("seat-computer", "claude-sonnet-5-5", [{"id": "effort", "value": "high"}]))
-        self.assertEqual((m["swarm_workers"]["instanceId"], m["swarm_workers"]["model"], m["swarm_workers"]["options"]), ("seat-scout", "claude-haiku-5-5", [{"id": "effort", "value": "xhigh"}]))
-        self.assertEqual((m["swarm_synthesis"]["instanceId"], m["swarm_synthesis"]["model"], m["swarm_synthesis"]["options"]), ("seat-planner", "claude-opus-5-5", [{"id": "effort", "value": "medium"}]))
+        self.assertNotIn("swarm_workers", m)
+        self.assertNotIn("swarm_synthesis", m)
 
 
 # AGENT-41 run 3: a steward runs on the scout seat entry of the seat file, and dispatches on whatever instance that entry names.
@@ -1046,13 +1047,10 @@ console.log(JSON.stringify({ summary: run.result.summary }));
 
 class T3WorkflowsTests(unittest.TestCase):
     def test_a_steward_dispatches_on_each_adapter_scout_instance_named_by_the_seat_file(self):
-        """Stewards level of the dispatch proof. Codex, antigravity and Pi: the scout entry names <prefix>scout, and the steward dispatches on it.
-        Only the scout seat is checked here; change (the other five seats) is not covered by this test."""
+        """The steward dispatches on the scout entry for each enabled prefix adapter."""
         repo = Path(__file__).resolve().parents[2]
         policy = json.loads((repo / "dot_local/share/agent-harness/seats/seats.json").read_text(encoding="utf-8"))
         base = json.loads(MODELS.read_text(encoding="utf-8"))
-        # Test-edit (AGENT-41 run 4, Slice 3): codex is not in this prefix loop (no prefix; its routes are lead and builder only). Its refusal on
-        # the scout seat is test_a_steward_refuses_a_dedicated_codex_route_on_the_scout_seat below.
         for harness in ("antigravity", "pi"):
             instance = policy["t3_adapters"][harness]["prefix"] + "scout"
             with self.subTest(harness=harness), tempfile.TemporaryDirectory() as td:
@@ -1067,9 +1065,7 @@ class T3WorkflowsTests(unittest.TestCase):
                 self.assertIn("points to %s, which is not a route" % instance, refused["summary"])
 
     def test_a_steward_refuses_a_dedicated_codex_route_on_the_scout_seat(self):
-        """AGENT-41 run 4, Slice 3: the dedicated Codex routes belong to lead and builder. A scout entry pointed at seat-builder-codex makes the
-        steward's loadSeatModels() refuse the table: config-failed, and no agent call. Checked with codex enabled (a copy of the policy with codex
-        on) and with it disabled (the shipped policy), where the route is unrouteable."""
+        """A retired Codex instance fails before dispatch even when the old adapter flag is still on."""
         repo = Path(__file__).resolve().parents[2]
         policy = json.loads((repo / "dot_local/share/agent-harness/seats/seats.json").read_text(encoding="utf-8"))
         policy["t3_adapters"]["codex"]["enabled"] = True
@@ -1248,7 +1244,7 @@ class T3WorkflowsTests(unittest.TestCase):
                 self.assertIn(f".t3/workflows/{name}", personal)
             self.assertIn(".config/agent-harness/schedule-approvals.yaml", personal)
             self.assertIn(".local/share/agent-harness/seats/load-seat-models.ts", personal)
-            self.assertIn(".local/share/agent-harness/seats/seat_policy.py", personal)
+            self.assertNotIn(".local/share/agent-harness/seats/seat_policy.py", personal)
             self.assertIn(".config/agent-harness/seat-models.json", personal)
             self.assertIn(".local/bin/seat-models", personal)
 
