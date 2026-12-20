@@ -340,9 +340,11 @@ runScenario(async () => {
   same(sent.includes('Drop only verified FYI IDs: 6b143223.'), true, 'delivered in Main');
   same(sent.includes('Keep intact FYI IDs: ec18118a.'), true, 'other messages do not count');
   same(sent.includes('ec18118a: Another update.'), true, 'the coordinator can identify the original bullet');
-  const failed = await brief(true);
+  const failedRun = await runCase({oldNote, messages, unreadable: true});
+  const failed = failedRun.calls[0].opts.brief;
   same(failed.includes('Drop only verified FYI IDs: none.'), true, 'no proof on read failure');
   same(failed.includes('Keep intact FYI IDs: 6b143223, ec18118a.'), true, 'keep both bullets');
+  same(failedRun.rows.some((x) => x.action === 'fyi-check' && x.outcome === 'read-failed' && String(x.detail).includes('main-replies:')), true, 'read failure logs structured fyi-check outcome');
 
   script.reply = savedReply;
   script.fails = savedFails;
@@ -380,7 +382,7 @@ runScenario(async () => {
 class CoordinatorClearTests(unittest.TestCase):
     def test_fyi_delivery_requires_a_later_matching_reply(self):
         result = run_harness("clear-fyi-delivery", r"""
-const {parseUnsentFyis, deliveredFyiIds} = coordinatorClearMod;
+const {parseUnsentFyis, deliveredFyiIds, mainThreadId} = coordinatorClearMod;
 const fyis = parseUnsentFyis('- outside\n## Unsent FYIs\n- A   small\n  update.\n* Another update.\n## More\n- outside');
 same(fyis, [{id:'6b143223', text:'A small update.'}, {id:'ec18118a', text:'Another update.'}], 'digest ids');
 same(parseUnsentFyis('## Unsent FYIs\n- None.'), [], 'no FYIs');
@@ -392,6 +394,18 @@ same(match('FYI [6b143223]'), ['6b143223'], 'id');
 same(match('Digest: A small\n update.'), ['6b143223'], 'exact normalized text');
 same(match('Digest printed 6b143223cc'), [], 'unrelated longer hash');
 same(match('Digest ran locally.'), [], 'no delivery evidence');
+const overlap = parseUnsentFyis('## Unsent FYIs\n- Release 1\n- Release 10');
+same(deliveredFyiIds(overlap, [{text:'Release 10', createdAt:'2026-12-19T20:00:01Z'}], at), [overlap[1].id], 'prefix text must not drop Release 1');
+same(deliveredFyiIds(overlap, [{text:'Done: Release 1, thanks.', createdAt:'2026-12-19T20:00:01Z'}], at), [overlap[0].id], 'bounded text matches Release 1');
+const savedMain = process.env.COORDINATOR_CLEAR_MAIN_THREAD_ID;
+delete process.env.COORDINATOR_CLEAR_MAIN_THREAD_ID;
+same(mainThreadId(), 'a6ef7baf-c273-4a3e-91f8-535cef4d7aaf', 'default main thread id matches decision.ts');
+process.env.COORDINATOR_CLEAR_MAIN_THREAD_ID = 'bad id!';
+let threw = false;
+try { mainThreadId(); } catch { threw = true; }
+same(threw, true, 'invalid main thread id fails loudly');
+if (savedMain === undefined) delete process.env.COORDINATOR_CLEAR_MAIN_THREAD_ID;
+else process.env.COORDINATOR_CLEAR_MAIN_THREAD_ID = savedMain;
 console.log(JSON.stringify({ok:true}));
 """)
         self.assertTrue(result["ok"])

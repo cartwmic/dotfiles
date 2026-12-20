@@ -17,7 +17,6 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as timers from "node:timers/promises";
-import { pathToFileURL } from "node:url";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { appendWorkflowRow, readThreadId, t3Bin, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
@@ -123,8 +122,13 @@ export function mtimeOf(filePath: string): number {
   }
 }
 
+// The public Main thread id, matching MAIN_THREAD_ID in decision.ts and watchdog-scan.ts.
+const MAIN_THREAD_ID = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf";
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 type Fyi = { id: string; text: string };
 type MainReply = { createdAt: string; text: string };
+type FyiCheck = { brief: string; status: "ok" | "no-fyis" | "state-changed" | "read-failed"; delivered: string[]; keep: string[]; detail: string };
 const normalize = (text: string) => text.trim().replace(/\s+/g, " ");
 
 // Match coordinator-digest's bullet boundaries and whitespace before hashing.
@@ -150,45 +154,62 @@ export function deliveredFyiIds(fyis: Fyi[], mainReplies: MainReply[], stateMtim
   const since = Date.parse(stateMtimeIso);
   const replies = mainReplies.filter(r => Date.parse(r.createdAt) > since).map(r => normalize(r.text));
   return fyis.filter(({ id, text }) => {
-    const token = new RegExp(`\\b${id}\\b`);
-    return replies.some(reply => token.test(reply) || reply.includes(text));
+    const idToken = new RegExp(`\\b${id}\\b`);
+    const textToken = new RegExp(`(?:^|[^A-Za-z0-9])${escapeRegExp(text)}(?:$|[^A-Za-z0-9])`);
+    return replies.some(reply => idToken.test(reply) || textToken.test(reply));
   }).map(fyi => fyi.id);
 }
 
-function mainThreadId(): string {
+export function mainThreadId(): string {
   const override = process.env.COORDINATOR_CLEAR_MAIN_THREAD_ID?.trim();
-  if (override) return override;
-  const decision = fs.readFileSync(path.join(os.homedir(), ".t3/workflows/decision.ts"), "utf8");
-  return /^const MAIN_THREAD_ID\s*=\s*"([A-Za-z0-9._:-]+)"/m.exec(decision)?.[1] ?? "";
+  const id = override || MAIN_THREAD_ID;
+  if (!/^[A-Za-z0-9._:-]+$/.test(id)) throw new Error(`invalid Main thread id: ${id}`);
+  return id;
 }
 
 async function readMainReplies(since: string): Promise<MainReply[]> {
   const id = mainThreadId();
-  if (!/^[A-Za-z0-9._:-]+$/.test(id)) return [];
   const sql = `SELECT created_at AS createdAt, json_extract(payload_json, '$.text') AS text
     FROM orchestration_v2_projection_messages
     WHERE thread_id = '${id}' AND role = 'assistant' AND streaming = 0
       AND json_type(payload_json, '$.text') = 'text'
       AND julianday(created_at) > julianday('${since}');`;
   const result = await readProjection(sql, ["-json"]);
-  return result.code === 0 && result.stdout.trim() ? JSON.parse(result.stdout) : [];
+  if (result.code !== 0) throw new Error(`sqlite3 exited ${result.code ?? "null"}`);
+  return result.stdout.trim() ? JSON.parse(result.stdout) : [];
 }
 
-async function prepareUpdateBrief(statePath: string, runKey: string, beforeMtimeMs: number): Promise<string> {
+async function prepareUpdateBrief(statePath: string, runKey: string, beforeMtimeMs: number): Promise<FyiCheck> {
   let fyis: Fyi[] = [];
   let delivered: string[] = [];
+  let status: FyiCheck["status"] = "no-fyis";
+  let detail = "";
   try {
     fyis = parseUnsentFyis(fs.readFileSync(statePath, "utf8"));
-    if (fyis.length && beforeMtimeMs) {
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      status = "read-failed";
+      detail = `state-read: ${String((err as Error).message ?? err).split("\n")[0]}`;
+    }
+  }
+  if (status !== "read-failed" && fyis.length && beforeMtimeMs) {
+    try {
       const since = new Date(beforeMtimeMs).toISOString();
       const replies = await readMainReplies(since);
-      if (mtimeOf(statePath) === beforeMtimeMs) delivered = deliveredFyiIds(fyis, replies, since);
+      if (mtimeOf(statePath) === beforeMtimeMs) {
+        delivered = deliveredFyiIds(fyis, replies, since);
+        status = "ok";
+      } else {
+        status = "state-changed";
+        detail = "STATE.md changed during Main reply read";
+      }
+    } catch (err) {
+      status = "read-failed";
+      detail = `main-replies: ${String((err as Error).message ?? err).split("\n")[0]}`;
     }
-  } catch {
-    // Missing note, unreadable Main or malformed data: no proof of delivery.
   }
   const keep = fyis.map(fyi => fyi.id).filter(id => !delivered.includes(id));
-  return buildUpdateBrief(statePath, runKey, delivered, keep, fyis);
+  return { brief: buildUpdateBrief(statePath, runKey, delivered, keep, fyis), status, delivered, keep, detail };
 }
 
 // ---- the thread, as `t3 thread show --messages N --json` gives it ----
@@ -354,8 +375,7 @@ export function readThreadState(threadId: string, messageLimit: number): Promise
 
 function readProjection(sql: string, options: string[] = []) {
   const db = process.env.COORDINATOR_CLEAR_DB || path.join(os.homedir(), ".t3/userdata/statev2.sqlite");
-  const uri = pathToFileURL(db).href + "?mode=ro";
-  return runIntentCommand("sqlite3", ["-readonly", "-cmd", ".timeout 3000", ...options, uri, sql], { timeout: 20_000 });
+  return runIntentCommand("sqlite3", ["-readonly", "-cmd", ".timeout 3000", ...options, db, sql], { timeout: 20_000 });
 }
 
 // The `freshContext` flag T3 wrote on the run: "1" for a fresh-context run, "" for a run without it, "unreadable" when the database cannot be read. Read-only.
@@ -458,10 +478,21 @@ workflow(
 
     const marker = updateMarker(runKey);
     const freshMessage = buildFreshContextMessage(statePath, runKey);
-    const brief = yield* step("prepare-update-brief", { returns: Schema.String }, Effect.gen(function* () {
-      return yield* Effect.promise(() => prepareUpdateBrief(statePath, runKey, idle.beforeMtimeMs));
+    const FyiCheckS = Schema.Struct({
+      brief: Schema.String,
+      status: Schema.String,
+      delivered: Schema.Array(Schema.String),
+      keep: Schema.Array(Schema.String),
+      detail: Schema.String,
+    });
+    const fyiCheck = yield* step("prepare-update-brief", { returns: FyiCheckS }, Effect.gen(function* () {
+      const result = yield* Effect.promise(() => prepareUpdateBrief(statePath, runKey, idle.beforeMtimeMs));
+      if (result.status === "read-failed") {
+        appendWorkflowRow({ workflow: NAME, action: "fyi-check", run: runKey, outcome: "read-failed", detail: result.detail });
+      }
+      return result;
     }));
-    const updated = yield* agent.try("update-state", { thread: { threadId }, brief, timeout: UPDATE_TIMEOUT });
+    const updated = yield* agent.try("update-state", { thread: { threadId }, brief: fyiCheck.brief, timeout: UPDATE_TIMEOUT });
 
     const check = yield* step("check-state-file", { returns: CheckS }, Effect.gen(function* () {
       if (updated.outcome !== "done") {

@@ -1,7 +1,6 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { pathToFileURL } from "node:url";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { runCommand as runIntentCommand } from "../agent_check/intent-check.ts";
@@ -719,7 +718,7 @@ function sqliteTimeoutMs(): number {
 
 async function sqliteRows(bin: string, db: string, sql: string): Promise<Record<string, unknown>[]> {
   const timeoutMs = sqliteTimeoutMs();
-  const r = await runCommandResult(bin, ["-readonly", "-json", pathToFileURL(db).href + "?mode=ro"], { timeout: timeoutMs, input: `.timeout 3000\n${sql}\n`, env: { ...process.env, PATH: checkPath() } });
+  const r = await runCommandResult(bin, ["-readonly", "-json", db], { timeout: timeoutMs, input: `.timeout 3000\n${sql}\n`, env: { ...process.env, PATH: checkPath() } });
   if (r.timedOut) throw new Error(`sqlite3 timed out after ${timeoutMs / 1000} s`);
   if (r.code !== 0) throw new Error(`sqlite3 exited ${r.code}: ${lastLineOf(r.stderr).slice(0, 120)}`);
   const text = r.stdout.trim();
@@ -1362,6 +1361,8 @@ async function ledgerWorkstreamsSource(ledgerBin: string): Promise<{ rows?: unkn
 
 
 // An explicit CLI override selects its own T3 instance, which may differ from the local database.
+// Kept per Coordinator two-way exception (ledger decision #6330, #2084) so PR #2064's excluded test
+// (which sets WATCHDOG_T3_BIN while harness_lib.py populates WATCHDOG_T3_DB) continues to pass until #2064 merges.
 async function threadLiveState({ sqliteBin, t3Db, t3Bin }: Pick<ReturnType<typeof watchdogPaths>, "sqliteBin" | "t3Db" | "t3Bin">, id: string): Promise<"live" | "idle" | "missing"> {
   const bin = findOnPath(sqliteBin);
   if (!process.env.WATCHDOG_T3_BIN && bin && fs.existsSync(t3Db)) {
