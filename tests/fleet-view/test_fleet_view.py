@@ -274,7 +274,7 @@ class FleetView(unittest.TestCase):
 
         (row,) = self.rows()
         self.assertEqual({k: row[k] for k in row if k not in ("utc", "id", "duration_ms", "card_item_duplicates") and not k.startswith("gate_")}, {
-            "action": "fleet-view", "door": "main", "outcome": "ok", "needs_you": 2, "waiting": 1, "stuck": 0, "open": 5, "open_idle_48h": 2,
+            "action": "fleet-view", "door": "main", "outcome": "ok", "source": "cli", "show_all": False, "needs_you": 2, "waiting": 1, "stuck": 0, "open": 5, "open_idle_48h": 2,
             "coordinator_runs": 3, "leads_outside_hq": 1, "leads_unscanned": 0, "projects_unread": 0, "closed_24h": 1, "merged_24h": 7,
         })
         self.assertEqual((row["gate_missed"], row["gate_duplicates"], row["gate_duplicates_top_block"], row["gate_table_missing"], row["gate_fold_errors"]),

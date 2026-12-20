@@ -1,23 +1,30 @@
 #!/usr/bin/env python3
-"""coordinator-digest: ask the pinned Coordinator thread for one digest of its FYIs, and print the reply.
+"""coordinator-digest: fast deterministic summary of landed PRs, closed leads, decisions, alerts, and read-only STATE.md FYIs.
 
-    coordinator-digest [--since TEXT] [--timeout SECONDS]
+    coordinator-digest [--since TEXT] [--ask-coordinator] [--timeout SECONDS]
 
-It sends `Digest please: your FYIs since <since>. Reply with one digest.` to `t3 thread send --wait --json <coordinator> -`.
---since defaults to "24 hours ago". --timeout defaults to 300 seconds and must be a positive number. The Coordinator thread id is
-AGENT_COORDINATOR_THREAD_ID, else the agent-ops coordinator-thread-id file (the order ask-owner.ts uses).
+Default mode is deterministic (zero LLM calls, never calls t3, never mutates STATE.md).
+It reads T3's statev2.sqlite strictly read-only, coordinator/actions.jsonl, agent-ops/workflows.jsonl,
+and coordinator-workspace/STATE.md (annotated with mtime/age and marked unverified). When nothing
+new happened in the window it prints `Nothing new since <since>.` and exits 0.
 
-Exit codes: 0 ok (the reply is printed), 1 cli-error (no thread id, t3 failed, or no completed reply), 124 timeout (nothing posted),
-64 usage-error. t3 runs in its own process group; on timeout or interrupt the whole group is killed, so a child that holds the
-pipes open cannot hold this command past --timeout.
-t3 is DECISION_T3_BIN, else T3CODE_CLI_PATH, else `t3` on PATH. Each call appends one JSON line to DECISION_CLI_LOG (default: the
-agent-ops decision-cli.jsonl under XDG_STATE_HOME). The line never holds the digest text.
+--since defaults to "24 hours ago" and accepts ISO-8601, short durations (30m, 24h, 7d),
+relative phrases ("24 hours ago"), and "yesterday [HH:MM]". Invalid values exit 64.
+
+--ask-coordinator opts in to the legacy Coordinator LLM call: sends
+`Digest please: your FYIs since <since>. Reply with one digest.` to
+`t3 thread send --wait --json <coordinator> -` (up to --timeout seconds, default 300).
+
+Exit codes: 0 ok, 1 cli-error, 124 timeout (--ask-coordinator only), 64 usage-error.
+Each call appends one telemetry JSON line to DECISION_CLI_LOG (default: agent-ops/decision-cli.jsonl
+under XDG_STATE_HOME). The line never holds the digest text and never clears or acks any FYI.
 """
 import argparse
 import datetime
 import json
 import math
 import os
+from pathlib import Path
 import re
 import signal
 import subprocess
@@ -31,8 +38,32 @@ THREAD_ID = re.compile(r"[A-Za-z0-9._:-]{1,200}")
 TIMED_OUT = "Coordinator did not answer; nothing was posted."
 
 
+def _load_fleet_sources():
+    candidates = [
+        Path(__file__).resolve().parent.parent / "share/agent-harness/workflow_clients",
+        Path.home() / ".local/share/agent-harness/workflow_clients",
+    ]
+    for folder in candidates:
+        if (folder / "fleet_sources.py").is_file():
+            s = str(folder)
+            if s not in sys.path:
+                sys.path.insert(0, s)
+            import fleet_sources
+            return fleet_sources
+    raise ImportError("fleet_sources.py not found in " + ", ".join(str(p) for p in candidates))
+
+
+def xdg_state():
+    return Path(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"))
+
+
 def state_dir():
-    return os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "agent-ops")
+    return str(xdg_state() / "agent-ops")
+
+
+def coordinator_dir():
+    given = os.environ.get("COORDINATOR_DIGEST_COORDINATOR_DIR")
+    return Path(given) if given else xdg_state() / "coordinator"
 
 
 def log_path():
@@ -43,6 +74,16 @@ def t3_bin():
     return os.environ.get("DECISION_T3_BIN") or os.environ.get("T3CODE_CLI_PATH") or "t3"
 
 
+def db_path(fs):
+    given = os.environ.get("COORDINATOR_DIGEST_DB")
+    return Path(given) if given else fs.DEFAULT_DB
+
+
+def state_md_path(fs):
+    given = os.environ.get("COORDINATOR_DIGEST_STATE_MD")
+    return Path(given) if given else fs.DEFAULT_STATE_MD
+
+
 class Call:
     """One command call: the log record it writes, and the exit it returns."""
 
@@ -51,8 +92,8 @@ class Call:
         self.rec = {
             "id": uuid.uuid4().hex,
             "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "cmd": cmd, "action": None, "key": None, "run_id": None, "wait": None, "signal_id": None, "choice": None,
-            "has_reason": None, "t3_exit": None, "t3_reply": None,
+            "cmd": cmd, "action": None, "mode": None, "since": None, "key": None, "run_id": None, "wait": None, "signal_id": None,
+            "choice": None, "has_reason": None, "t3_exit": None, "t3_reply": None, "source_errors": None, "counts": None, "ids": None,
         }
 
     def finish(self, code, outcome):
@@ -87,9 +128,10 @@ def parse_timeout(text):
 
 
 def build_parser():
-    top = Parser(prog=PROG, description="Ask the Coordinator for one digest of its FYIs.")
+    top = Parser(prog=PROG, description="Print a fast deterministic digest of recent fleet activity (never mutates STATE.md).")
     top.add_argument("--since", default="24 hours ago", help="the time the digest starts from (default: 24 hours ago)")
-    top.add_argument("--timeout", type=parse_timeout, default=300.0, help="seconds to wait for the reply (default: 300)")
+    top.add_argument("--ask-coordinator", action="store_true", help="opt in to asking the Coordinator LLM thread via t3 thread send --wait")
+    top.add_argument("--timeout", type=parse_timeout, default=300.0, help="seconds to wait for the Coordinator reply with --ask-coordinator (default: 300)")
     return top
 
 
@@ -151,10 +193,78 @@ def kill_group(proc):
         pipe.close()
 
 
-# ---- the command ----
+# ---- the commands ----
 
-def do_digest(call, args):
-    call.rec["action"] = "digest"
+def do_deterministic_digest(call, args, fs, now, cutoff):
+    call.rec.update(action="digest", mode="deterministic", since=args.since)
+    ops = Path(state_dir())
+    cid = coordinator_thread_id() or None
+    stewards = fs.load_steward_ids(ops)
+    source_errors = []
+
+    closed_leads = []
+    decisions = []
+    t3_db = db_path(fs)
+    if t3_db.is_file():
+        try:
+            db_res = fs.read_threads_db(
+                t3_db, now, cutoff,
+                coordinator_id=cid, steward_ids=stewards,
+                include_open=False, include_messages=False, include_runs=False, include_decisions=True,
+            )
+            closed_leads = db_res["closed_leads"]
+            decisions = db_res["decisions_ended"]
+        except Exception as error:
+            source_errors.append("statev2.sqlite: %s" % error)
+    else:
+        source_errors.append("statev2.sqlite missing: %s" % t3_db)
+
+    actions, actions_err = fs.read_actions(coordinator_dir() / "actions.jsonl", cutoff)
+    if actions_err:
+        source_errors.append(actions_err)
+    alerts, alerts_err = fs.read_workflow_alerts(ops / "workflows.jsonl", cutoff)
+    if alerts_err:
+        source_errors.append(alerts_err)
+    state_info = fs.read_state_fyis(state_md_path(fs))
+    if state_info["error"]:
+        source_errors.append("STATE.md: %s" % state_info["error"])
+
+    counts = {
+        "landed": len(actions["merged"]),
+        "refused": len(actions["refused"]),
+        "closed_leads": len(closed_leads),
+        "decisions": len(decisions),
+        "alerts": len(alerts),
+        "fyis": len(state_info["fyis"]),
+    }
+    ids = {
+        "landed": [r["change_id"] for r in actions["merged"]],
+        "refused": [r["change_id"] for r in actions["refused"]],
+        "closed_leads": [l["threadId"] for l in closed_leads],
+        "decisions": [d["runId"] for d in decisions],
+        "alerts": [{"workflow": a["workflow"], "outcome": a["outcome"]} for a in alerts],
+        "fyis": [f["id"] for f in state_info["fyis"]],
+    }
+    call.rec.update(source_errors=source_errors, counts=counts, ids=ids)
+    if source_errors:
+        return fail(call, "could not read digest sources: " + "; ".join(source_errors))
+
+    text = fs.format_digest(
+        args.since, cutoff, now,
+        landed=actions["merged"],
+        refused=actions["refused"],
+        closed_leads=closed_leads,
+        decisions=decisions,
+        alerts=alerts,
+        fyis=state_info["fyis"],
+        state_mtime=state_info["mtime"],
+    )
+    sys.stdout.write(text)
+    return call.finish(EXIT_OK, "ok")
+
+
+def do_llm_digest(call, args):
+    call.rec.update(action="digest", mode="llm", since=args.since)
     thread = coordinator_thread_id()
     if not thread:
         return fail(call, "no Coordinator thread id: set AGENT_COORDINATOR_THREAD_ID, or write it to the agent-ops coordinator-thread-id file")
@@ -193,7 +303,18 @@ def main(argv=None):
         args = build_parser().parse_args(argv)
     except Usage as error:
         return usage(call, str(error))
-    return do_digest(call, args)
+    fs = _load_fleet_sources()
+    fixed_now = os.environ.get("COORDINATOR_DIGEST_NOW")
+    now = fs.parse_time(fixed_now) if fixed_now else datetime.datetime.now(datetime.timezone.utc)
+    if now is None:
+        return usage(call, "invalid COORDINATOR_DIGEST_NOW: %r" % fixed_now)
+    try:
+        cutoff = fs.parse_since(args.since, now)
+    except ValueError as error:
+        return usage(call, str(error))
+    if args.ask_coordinator:
+        return do_llm_digest(call, args)
+    return do_deterministic_digest(call, args, fs, now, cutoff)
 
 
 if __name__ == "__main__":

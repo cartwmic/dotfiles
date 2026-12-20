@@ -371,11 +371,31 @@ class Open(Base):
 
 class Digest(Base):
     def digest(self, *args, env=None, real=False):
-        return self.run_cmd(DIGEST, list(args), env=env, real=real)
+        return self.run_cmd(DIGEST, ["--ask-coordinator", *args], env=env, real=real)
 
     def setUp(self):
         super().setUp()
         self.env["AGENT_COORDINATOR_THREAD_ID"] = "coord-1"
+
+    def test_deterministic_default_calls_no_t3_and_is_quiet_on_zero_signal(self):
+        import sqlite3
+        empty_db = self.tmp / "empty.sqlite"
+        con = sqlite3.connect(str(empty_db))
+        con.executescript(
+            "CREATE TABLE fixture_rows (kind TEXT, data TEXT);"
+            "CREATE VIEW orchestration_v2_projection_threads AS SELECT data->>'$.thread_id' thread_id, data->>'$.project_id' project_id, data->>'$.title' title, data->>'$.provider_instance_id' provider_instance_id, data->>'$.created_at' created_at, data->>'$.updated_at' updated_at, data->>'$.archived_at' archived_at, data->>'$.deleted_at' deleted_at, data->>'$.payload_json' payload_json FROM fixture_rows WHERE kind='thread';"
+        )
+        con.commit()
+        con.close()
+        missing_md = self.tmp / "none.md"
+        r = self.run_cmd(DIGEST, [], env={
+            "COORDINATOR_DIGEST_DB": str(empty_db),
+            "COORDINATOR_DIGEST_STATE_MD": str(missing_md),
+            "COORDINATOR_DIGEST_COORDINATOR_DIR": str(self.tmp / "coord"),
+        }, real=True)
+        self.assertEqual((r.returncode, r.stdout), (0, "Nothing new since 24 hours ago.\n"), r.stderr)
+        self.assertEqual(self.t3_calls(), [])
+        self.assertEqual((self.last()["mode"], self.last()["outcome"]), ("deterministic", "ok"))
 
     def test_it_sends_the_digest_request_to_the_coordinator_and_prints_the_reply(self):
         r = self.digest(env=self.replies(json.dumps({"status": "completed", "reply": "FYI one\nFYI two\n"})), real=True)
