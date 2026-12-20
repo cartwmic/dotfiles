@@ -140,10 +140,14 @@ to print that change's log records in append order.
      outcome: "ok", step: "merge"`, or `action: "land", stage: "result",
      outcome: "merged"` with a 40-hex `merge_sha`, or
      `action: "owner-override", stage: "result", outcome: "approved"` with a
-     40-hex `merge_sha`. An `ENOENT` log means `unmerged`; non-`ENOENT` read
-     errors or corrupt/non-object lines matching the run ID yield
-     `status: "unknown"`, logging `merged: "unknown"` with
-     `merge_lookup_error` and warning to check GitHub before retrying.
+     40-hex `merge_sha`. A valid merge marker for the run ID takes precedence
+     over corrupt/non-object lines (returning `merged` in either line order).
+     An `ENOENT` log means `unmerged`; non-`ENOENT` read errors, or
+     corrupt/non-object lines matching the run ID with no valid merge marker,
+     yield `status: "unknown"`, logging `merged: "unknown"` with
+     `merge_lookup_error` and warning to check GitHub before retrying. If
+     appending `end-notice` to `actions.jsonl` fails, `land` falls back to
+     `agent-ops/workflows.jsonl` (`safeWorkflowRow`) with `action_log_error`.
    Code derives the terminal action: all `dismiss` continues through normal
    gates with no extra owner card; any `fix` refuses listing the fixes; any
    `unsure` (even alongside `fix`) escalates once to the pinned Coordinator

@@ -23,7 +23,7 @@ import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/
 import type { Reviewer } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { normalizeRemote, loadBars, resolveBarWithPaths } from "../../.local/share/agent-harness/seats/load-bars.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { endNoticeOnce, readThreadId, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
 const { workflow, step, agent } = T3;
 type Payload = {
@@ -587,28 +587,32 @@ async function notifyNonMerge(p: Payload, runId: string | undefined, outcome: st
     threadId: notify.threadId,
     threadSource: notify.source,
   }, { outcome, summary });
+  const noticeRow = {
+    ts: new Date().toISOString(),
+    change_id: p.change_id,
+    action: "end-notice",
+    stage: "notify",
+    outcome: res.ok ? "sent" : (notify.threadId ? "failed" : "skipped"),
+    duration_ms: Math.max(0, Date.now() - noticeStart),
+    run: runId || "unknown",
+    repo: p.repo,
+    prs: p.prs,
+    run_outcome: outcome,
+    merged: mergeState.status === "unknown" ? "unknown" : false,
+    ...(mergeState.detail ? { merge_lookup_error: mergeState.detail } : {}),
+    summary,
+    thread_id: notify.threadId,
+    thread_source: notify.source,
+    ...(res.route ? { route: res.route } : {}),
+    ...(res.detail ? { detail: res.detail } : {}),
+  };
   try {
-    appendAction({
-      ts: new Date().toISOString(),
-      change_id: p.change_id,
-      action: "end-notice",
-      stage: "notify",
-      outcome: res.ok ? "sent" : (notify.threadId ? "failed" : "skipped"),
-      duration_ms: Math.max(0, Date.now() - noticeStart),
-      run: runId || "unknown",
-      repo: p.repo,
-      prs: p.prs,
-      run_outcome: outcome,
-      merged: mergeState.status === "unknown" ? "unknown" : false,
-      ...(mergeState.detail ? { merge_lookup_error: mergeState.detail } : {}),
-      summary,
-      thread_id: notify.threadId,
-      thread_source: notify.source,
-      ...(res.route ? { route: res.route } : {}),
-      ...(res.detail ? { detail: res.detail } : {}),
-    });
-  } catch {
-    // Never mask the run outcome or fail onEnd if the action log cannot be written.
+    appendAction(noticeRow);
+  } catch (err) {
+    // When actions.jsonl itself is unusable (e.g. EISDIR), preserve the
+    // end-notice and lookup fault in agent-ops/workflows.jsonl without failing onEnd.
+    const code = (err as NodeJS.ErrnoException)?.code || "unknown";
+    safeWorkflowRow({ workflow: "land", ...noticeRow, action_log_error: code });
   }
 }
 

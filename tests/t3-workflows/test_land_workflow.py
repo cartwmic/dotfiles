@@ -1139,6 +1139,27 @@ const launch = JSON.parse(fs.readFileSync(file('launch'), 'utf8'));
 assert.equal(launch.notifyThreadId, 'lead-thread-123');
 """)
 
+    def test_merge_status_from_lines_pure(self):
+        self.assertTrue(run_harness(self._testMethodName, r"""
+const assert = require('node:assert/strict');
+const { mergeStatusFromLines } = loadScenarioTs(path.join(wfDir, 'land.ts'));
+const fullSha = 'a'.repeat(40);
+const mergeStep = JSON.stringify({ run: 'r1', action: 'land', stage: 'merge', outcome: 'ok', step: 'merge' });
+assert.equal(mergeStatusFromLines([mergeStep], 'r1').status, 'merged');
+assert.equal(mergeStatusFromLines([JSON.stringify({ run: 'r1', action: 'land', stage: 'result', outcome: 'merged', merge_sha: fullSha })], 'r1').status, 'merged');
+assert.equal(mergeStatusFromLines([JSON.stringify({ run: 'r1', action: 'owner-override', stage: 'result', outcome: 'approved', merge_sha: fullSha })], 'r1').status, 'merged');
+assert.equal(mergeStatusFromLines([JSON.stringify({ run: 'r1', action: 'land', stage: 'result', outcome: 'approved', merge_sha: fullSha })], 'r1').status, 'unmerged');
+assert.equal(mergeStatusFromLines([JSON.stringify({ run: 'r1', action: 'owner-override', stage: 'result', outcome: 'approved', merge_sha: 'short' })], 'r1').status, 'unmerged');
+assert.equal(mergeStatusFromLines([JSON.stringify({ run: 'r1', action: 'land', stage: 'result', outcome: 'merged' })], 'r1').status, 'unmerged');
+assert.equal(mergeStatusFromLines(['{broken r1'], 'r1').status, 'unknown');
+assert.equal(mergeStatusFromLines(['"r1"'], 'r1').status, 'unknown');
+assert.equal(mergeStatusFromLines(['{broken other'], 'r1').status, 'unmerged');
+// Valid merge marker wins over corrupt lines in either line order.
+assert.equal(mergeStatusFromLines(['{broken r1', mergeStep], 'r1').status, 'merged');
+assert.equal(mergeStatusFromLines([mergeStep, '{broken r1'], 'r1').status, 'merged');
+console.log(JSON.stringify({ ok: true }));
+""")["ok"])
+
     def test_suspend_does_not_send_cancel_notice_and_real_end_does(self):
         self.journey(r"""
 const payload = { project: 'p', projectPath, repo, prs: [7], override: '', change_id: 'susp-1', notifyThreadId: 'lead-thread-susp' };
@@ -1163,26 +1184,21 @@ await endOfRun('land', failPayload, 'failed', 'fail-run-1');
 assert.equal(threadSends().length, 1);
 assert.equal(threadSends()[0].thread, 'lead-thread-susp');
 assert.match(threadSends()[0].body, /ended: failed/);
-// Pure mergeStatusFromLines predicate checks.
-const { mergeStatusFromLines } = loadScenarioTs(path.join(wfDir, 'land.ts'));
-const fullSha = 'a'.repeat(40);
-assert.equal(mergeStatusFromLines([JSON.stringify({ run: 'r1', action: 'land', stage: 'merge', outcome: 'ok', step: 'merge' })], 'r1').status, 'merged');
-assert.equal(mergeStatusFromLines([JSON.stringify({ run: 'r1', action: 'land', stage: 'result', outcome: 'merged', merge_sha: fullSha })], 'r1').status, 'merged');
-assert.equal(mergeStatusFromLines([JSON.stringify({ run: 'r1', action: 'owner-override', stage: 'result', outcome: 'approved', merge_sha: fullSha })], 'r1').status, 'merged');
-assert.equal(mergeStatusFromLines([JSON.stringify({ run: 'r1', action: 'land', stage: 'result', outcome: 'approved', merge_sha: fullSha })], 'r1').status, 'unmerged');
-assert.equal(mergeStatusFromLines([JSON.stringify({ run: 'r1', action: 'owner-override', stage: 'result', outcome: 'approved', merge_sha: 'short' })], 'r1').status, 'unmerged');
-assert.equal(mergeStatusFromLines([JSON.stringify({ run: 'r1', action: 'land', stage: 'result', outcome: 'merged' })], 'r1').status, 'unmerged');
-assert.equal(mergeStatusFromLines(['{broken r1'], 'r1').status, 'unknown');
-assert.equal(mergeStatusFromLines(['"r1"'], 'r1').status, 'unknown');
-assert.equal(mergeStatusFromLines(['{broken other'], 'r1').status, 'unmerged');
-// Cancel/failure when ONLY stage=merge, outcome=ok, step=merge exists (before receipt) must suppress retry notice.
-const logFile = path.join(dir, 'actions.jsonl');
-fs.appendFileSync(logFile, JSON.stringify({ ts: '2026-12-20T00:00:00Z', change_id: 'pm-1', action: 'land', stage: 'merge', outcome: 'ok', duration_ms: 1, run: 'merge-no-receipt', repo, prs: [7], step: 'merge' }) + '\n');
-fs.rmSync(t3SendLog, { force: true });
-await endOfRun('land', { ...payload, change_id: 'pm-1' }, 'cancelled', 'merge-no-receipt');
-await endOfRun('land', { ...payload, change_id: 'pm-1' }, 'failed', 'merge-no-receipt');
-assert.equal(threadSends().length, 0, 'merge-step-ok without receipt must suppress non-merge retry notice');
-// Non-ENOENT action log read error must warn merge status unknown instead of blind retry.
+// Drive a real land run through merge and suspend before receipt; cancel/fail must send zero retry notices.
+script.suspendAt = null;
+script.suspendStepAt = name => name === 'receipt';
+fs.writeFileSync(file('calls'), ''); fs.rmSync(t3SendLog, { force: true });
+const postMerge = await runUntilSuspended('land', { ...payload, change_id: 'pm-1' });
+assert.equal(postMerge.suspended, true);
+assert(postMerge.runId);
+const pmTrace = log().filter(r => r.run === postMerge.runId);
+assert(pmTrace.some(r => r.action === 'land' && r.stage === 'merge' && r.outcome === 'ok' && r.step === 'merge'));
+assert(!pmTrace.some(r => r.stage === 'result'));
+await endOfRun('land', { ...payload, change_id: 'pm-1' }, 'cancelled', postMerge.runId);
+await endOfRun('land', { ...payload, change_id: 'pm-1' }, 'failed', postMerge.runId);
+assert.equal(threadSends().length, 0, 'real merge-step-ok without receipt must suppress non-merge retry notice');
+script.suspendStepAt = null;
+// Non-ENOENT action log read error must warn merge status unknown and persist fallback row to workflows.jsonl.
 const savedXdg = process.env.XDG_STATE_HOME;
 const badState = path.join(tmpRoot, 'bad-state');
 fs.mkdirSync(path.join(badState, 'coordinator', 'actions.jsonl'), { recursive: true });
@@ -1192,6 +1208,12 @@ try {
   await endOfRun('land', { ...payload, change_id: 'eisdir-1' }, 'cancelled', 'eisdir-run-1');
   assert.equal(threadSends().length, 1);
   assert.match(threadSends()[0].body, /merge status unknown \(read-error:EISDIR\)/);
+  const wfRows = fs.readFileSync(path.join(badState, 'agent-ops', 'workflows.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  const fallback = wfRows.find(r => r.action === 'end-notice' && r.run === 'eisdir-run-1');
+  assert(fallback, JSON.stringify(wfRows));
+  assert.equal(fallback.merged, 'unknown');
+  assert.equal(fallback.merge_lookup_error, 'read-error:EISDIR');
+  assert.equal(fallback.action_log_error, 'EISDIR');
 } finally {
   process.env.XDG_STATE_HOME = savedXdg;
 }
