@@ -445,6 +445,10 @@ def cmd_verify(call: Call) -> int:
         return 0
     t = call.typed()
     call.stats.update(outcome="not-passed", says=result.says, lacking=result.lacking, failed=[f["check"] for f in result.failed])
+    if result.waive_fault is not None:
+        call.stats["waive_fault"] = result.waive_fault
+        if result.waive_decision is not None:
+            call.stats["decision"] = result.waive_decision
     if result.level == d.SIGN_OFF_LEVEL:
         return call.stop(f"{path}: {d.NOT_PASSED} (level sign-off). Check {', '.join(result.lacking)}", 1, check_next(t))
     if result.says != d.NOT_PASSED:
@@ -473,7 +477,13 @@ def cmd_waive(call: Call) -> int:
     try:
         record = u.waive_file(_ports(call, path), os.path.abspath(path), call.values["by"], call.values["decision"], call.values["reason"])
     except d.WaiveRefused as error:
-        _note(call, path, _file_fp(path), outcome="refused", why=error.why)
+        extra: Dict[str, Any] = {}
+        parsed_id = d.parse_decision_id(call.values["decision"])
+        if parsed_id is not None:
+            extra["decision"] = parsed_id[1]
+        if error.cause is not None:
+            extra["cause"] = error.cause
+        _note(call, path, _file_fp(path), outcome="refused", why=error.why, **extra)
         return call.stop(str(error), 1, waive_next(call.typed()))
     _note(call, path, record["fp"], outcome="waived", decision=record["decision"])
     call.out(f"{path}: waived at level {d.SIGN_OFF_LEVEL} by owner (decision {record['decision']}); verify still lists the failed checks")
