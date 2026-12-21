@@ -65,8 +65,8 @@ export interface Candidates {
   quietItems: QuietItem[];
   quietLeft: QuietLeft[];
   sourceErrors: number;
-  ongoingSourceErrors: number;
-  ongoingSourceErrorKeys: string[];
+  ongoingSourceErrors?: number;
+  ongoingSourceErrorKeys?: string[];
   // Ledger workstreams: sources read, and items in them. Not a liveness flag.
   livenessSources: number;
   // I1 observability: each liveness source's status in this scan (ledger=ok|missing|error), or not-read when the switch is off.
@@ -659,9 +659,9 @@ function findOnPath(name: string): string {
   return "";
 }
 
-// Raises each fault in `current` that was not alerted before and clears each key that is gone. Call it only after a good read: a failed read must not clear anything (a flapping read would alert again).
-function raiseFaults(map: Record<string, string>, current: Map<string, string>): string[] {
-  for (const key of Object.keys(map)) if (!current.has(key)) delete map[key];
+// Raise new faults once. Only a successful read can clear an absent key.
+function raiseFaults(map: Record<string, string>, current: Map<string, string>, canClear: (key: string) => boolean = () => true): string[] {
+  for (const key of Object.keys(map)) if (!current.has(key) && canClear(key)) delete map[key];
   const fresh: string[] = [];
   for (const [key, detail] of current) {
     if (map[key] !== undefined) continue;
@@ -1367,8 +1367,13 @@ async function threadLiveState({ sqliteBin, t3Db, t3Bin }: Pick<ReturnType<typeo
   const bin = findOnPath(sqliteBin);
   if (bin && fs.existsSync(t3Db)) {
     const [row] = await sqliteRows(bin, t3Db, `
-      SELECT COALESCE(json_array_length(json_extract(t.payload_json, '$.pendingBackgroundTasks')), 0) AS bg,
-             COALESCE(json_extract(t.payload_json, '$.blockedOnThreadWait'), 0) AS blocked,
+      SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents s
+                     WHERE s.thread_id = t.thread_id AND s.status = 'running')
+          OR EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items i
+                     WHERE i.thread_id = t.thread_id AND i.type IN ('command_execution','dynamic_tool','subagent')
+                       AND i.status IN ('pending','running','waiting')) AS bg,
+             EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items i
+                     WHERE i.thread_id = t.thread_id AND i.type = 'link_request' AND i.status = 'waiting') AS blocked,
              EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r
                      WHERE r.thread_id = t.thread_id AND ${OPEN_RUN_SQL}) AS active_run,
              EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests q
@@ -1894,10 +1899,17 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
     }
   }
 
-  const freshErrors = raiseFaults(alerted.sourceErrorKeys, sourceErrors);
+  const freshErrors = raiseFaults(alerted.sourceErrorKeys, sourceErrors, key => {
+    if (key === "state-md" || key === "owner-holds") return true; // Checked even with liveness off.
+    if (key === "open-gates") return gates !== undefined && !gates.error;
+    if (key === "ledger") return livenessOn && ledgerSrc.status === "ok";
+    if (key === "ledger-asks") return ledgerSrc.status === "ok" && ownerWaits?.failed === false;
+    // Only a complete liveness pass can retire liveness and thread-read errors.
+    return unresolved !== undefined;
+  });
   found.sourceErrors = freshErrors.length;
-  found.ongoingSourceErrors = sourceErrors.size;
-  found.ongoingSourceErrorKeys = [...sourceErrors.keys()].sort();
+  found.ongoingSourceErrorKeys = Object.keys(alerted.sourceErrorKeys).sort();
+  found.ongoingSourceErrors = found.ongoingSourceErrorKeys.length;
   found.details.push(...freshErrors.map(detail => `source-error ${detail}`));
 
   // Check only earlier sends, once this scan knows which liveness flags still stand.
