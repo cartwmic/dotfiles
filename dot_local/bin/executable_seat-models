@@ -202,16 +202,16 @@ def effort_option(policy, harness):
 
 
 def allowed_efforts(policy, harness, model):
-    """(allowed values, label) for a harness's model. A harness with effort_values_by_model allows only the model's entry (a model not in the
-    map allows nothing); otherwise its effort_values. The label names the model in a refusal. Mirrors allowedEfforts in the loader."""
+    """Return the allowed efforts and refusal label. An explicit model list, even an empty one, overrides the harness defaults."""
     adapter = adapters(policy).get(harness)
     adapter = adapter if isinstance(adapter, dict) else {}
-    by_model = adapter.get("effort_values_by_model")
-    if isinstance(by_model, dict):
-        allowed = by_model.get(model) if model in by_model else []
-        return (allowed if isinstance(allowed, list) else []), "%s model %s" % (harness, model)
     values = adapter.get("effort_values")
-    return (values if isinstance(values, list) else []), harness
+    by_model = adapter.get("effort_values_by_model")
+    label = harness
+    if isinstance(by_model, dict):
+        values = by_model.get(model, values)
+        label = "%s model %s" % (harness, model)
+    return (values if isinstance(values, list) else []), label
 
 
 def check_instance(where, instance_id, own_seat, policy):
@@ -641,7 +641,7 @@ def main(argv=None):
     s.add_argument("seat")
     s.add_argument("--model", required=True)
     s.add_argument("--instance", required=True)
-    s.add_argument("--effort", default=None, help="low, medium, high or xhigh; left out only for an instance whose harness has no effort option (cursor)")
+    s.add_argument("--effort", default=None, help="use the model's list when present, otherwise the harness defaults. Omit only for Cursor")
     s.add_argument("--label", default=None, help="the label that briefs print for the seat; required when the model, effort or instance changes")
     for field in ("model", "instance", "effort", "label"):
         s.add_argument("--expect-" + field, default=None, help="refuse, writing nothing, unless the seat's current %s is this" % field)

@@ -118,8 +118,7 @@ export interface Adapter {
   os: string[];
   seat_env: string | null;
   effort_values: string[];
-  // Claude's values depend on the model, so a harness with this map is checked per model (withEffort reads the seat's model).
-  // A model not in the map has no allowed values.
+  // Each entry overrides effort_values for that model, even when the list is empty.
   effort_values_by_model?: Record<string, string[]>;
   fast_reader_effort: string | null;
   hidden_models: string[];
@@ -243,17 +242,17 @@ function checkInstance(policy: Policy | null, where: string, instanceId: string,
   if (why !== null) throw new Error(`${where} points to ${instanceId}, ${why}`);
 }
 
-// The values a harness's model allows, and the label a refusal names: the model's entry in effort_values_by_model when the harness has that
-// map (a model not in it allows nothing), else effort_values.
+// Mirrors allowed_efforts in seat-models.
 function allowedEffortsIn(policy: Policy | null, harness: string, model: string): { allowed: string[]; label: string } {
   const adapter = adapterIn(policy, harness);
+  let values = adapter?.effort_values;
   const byModel = adapter?.effort_values_by_model;
-  if (byModel && typeof byModel === "object") {
-    const allowed = Object.prototype.hasOwnProperty.call(byModel, model) ? byModel[model] : [];
-    return { allowed: Array.isArray(allowed) ? allowed : [], label: `${harness} model ${model}` };
+  let label = harness;
+  if (byModel && typeof byModel === "object" && !Array.isArray(byModel)) {
+    if (Object.prototype.hasOwnProperty.call(byModel, model)) values = byModel[model];
+    label = `${harness} model ${model}`;
   }
-  const values = adapter?.effort_values;
-  return { allowed: Array.isArray(values) ? values : [], label: harness };
+  return { allowed: Array.isArray(values) ? values : [], label };
 }
 
 // Mirrors check_effort in the command. Ordinary Cursor carries no provider options.
@@ -303,8 +302,7 @@ export function adapterOf(harness: string | null): Adapter | null {
 }
 
 // The seat with its harness's own effort option set to `value`. Throws when the instance has no harness, the harness has
-// no effort option, or the value is not allowed for the model that runs: the model's entry in effort_values_by_model when the
-// harness has that map (a model not in it allows nothing), else the harness's effort_values.
+// no effort option, or the value is not allowed for the model that runs.
 export function withEffort(seat: SeatModel, value: string): SeatModel {
   const policy = readPolicy();
   const harness = harnessOfInstanceIn(policy, seat.instanceId);
