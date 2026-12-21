@@ -147,17 +147,17 @@ function checkInstance(where: string, instanceId: string, ownSeat: string | null
   if (!HAND_MADE.has(instanceId)) throw new Error(`${where} points to ${instanceId}, which is not a known instance`);
 }
 
-// The values a harness's model allows, and the label a refusal names: the model's entry in effort_values_by_model when the harness has that
-// map (a model not in it allows nothing), else effort_values.
+// Mirrors allowed_efforts in seat-models.
 function allowedEffortsIn(policy: Policy | null, harness: string, model: string): { allowed: string[]; label: string } {
   const settings = policy?.harnesses?.[harness];
+  let values = settings?.effort_values;
   const byModel = settings?.effort_values_by_model;
-  if (byModel && typeof byModel === "object") {
-    const allowed = Object.prototype.hasOwnProperty.call(byModel, model) ? byModel[model] : [];
-    return { allowed: Array.isArray(allowed) ? allowed : [], label: `${harness} model ${model}` };
+  let label = harness;
+  if (byModel && typeof byModel === "object" && !Array.isArray(byModel)) {
+    if (Object.prototype.hasOwnProperty.call(byModel, model)) values = byModel[model];
+    label = `${harness} model ${model}`;
   }
-  const values = settings?.effort_values;
-  return { allowed: Array.isArray(values) ? values : [], label: harness };
+  return { allowed: Array.isArray(values) ? values : [], label };
 }
 
 // Mirrors check_effort in the command. Ordinary Cursor carries no provider options.
@@ -199,8 +199,7 @@ export function effortOptionOf(harness: string | null): string | null {
 }
 
 // The seat with its harness's own effort option set to `value`. Throws when the instance has no harness, the harness has
-// no effort option, or the value is not allowed for the model that runs: the model's entry in effort_values_by_model when the
-// harness has that map (a model not in it allows nothing), else the harness's effort_values.
+// no effort option, or the value is not allowed for the model that runs.
 export function withEffort(seat: SeatModel, value: string): SeatModel {
   const policy = readPolicy();
   const harness = harnessOfInstance(seat.instanceId);

@@ -88,8 +88,6 @@ class HelpersWithTheRealPolicyTest(unittest.TestCase):
         self.assertIn("not allowed on pi", got[1]["throws"])
 
     def test_withEffort_checks_claude_values_against_the_model_that_runs(self):
-        # Claude's values depend on the model (effort_values_by_model): xhigh runs on haiku 5.5 (builder) and is refused on
-        # opus 4.5, whose list has no xhigh; a model not in the map allows nothing.
         haiku = seat("claudeAgent", ("effort", "xhigh"), model="claude-haiku-5-5")
         opus45 = seat("claudeAgent", ("effort", "medium"), model="claude-opus-4-5")
         unlisted = seat("claudeAgent", ("effort", "medium"), model="claude-unlisted-9")
@@ -97,7 +95,7 @@ class HelpersWithTheRealPolicyTest(unittest.TestCase):
         self.assertEqual(got[0]["ok"]["options"], [{"id": "effort", "value": "xhigh"}])
         self.assertIn("not allowed on claude model claude-opus-4-5", got[1]["throws"])
         self.assertEqual(got[2]["ok"]["options"], [{"id": "effort", "value": "max"}])
-        self.assertIn("not allowed on claude model claude-unlisted-9", got[3]["throws"])
+        self.assertEqual(got[3]["ok"]["options"], [{"id": "effort", "value": "low"}])
 
     def test_withEffort_refuses_a_harness_with_no_effort_option_or_no_known_harness(self):
         got = self.call(("withEffort", seat("cursor-seat-scout"), "low"), ("withEffort", seat("mystery-1"), "low"))
