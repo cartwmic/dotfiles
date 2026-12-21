@@ -17,10 +17,14 @@ const {summarizeCandidates} = globals.__loadHarnessFile('workflow_clients/watchd
 const now = Date.now();
 const scan = () => watchdogMod.scanCandidates(now);
 function distinctFailures(counter, ...ticks) {
+  for (const tick of ticks) same([tick[counter],tick.details.length], [1,1], counter+' counted once');
+  distinctIdentities(counter, ...ticks);
+}
+function distinctIdentities(counter, ...ticks) {
   const summary = summarizeCandidates(ticks[0]);
   const ids = new Set(), fingerprints = new Set();
   for (const tick of ticks) {
-    same([tick[counter],tick.details.length,tick.failureIds?.length], [1,1,1], counter+' counted once');
+    same(tick.failureIds?.length, 1, counter+' one failure ID');
     same(summarizeCandidates(tick), summary, counter+' identical summary');
     same(tick.details, ticks[0].details, counter+' identical public evidence');
     ids.add(tick.failureIds[0]);
@@ -192,6 +196,58 @@ const crash = (spanId, at) => {
 };
 distinctFailures('traceErrors', await crash('private-a',now-1000),
   await crash('private-b',now-1000), await crash('private-b',now-500));
+""" + WATCHDOG_END)
+
+    def test_unconfirmed_deliveries_have_distinct_ids_without_exposing_the_body(self):
+        run_harness("watchdog-readback-ids", WATCHDOG_FAILURE_IDS + r"""
+fs.mkdirSync(opsDir, {recursive:true});
+const failed = async (kind, dest, marker) => {
+  const delivery = {kind,dest,marker,sentAt:now-HOUR,attempt:2,anchor:'unknown',outcome:'pending',body:'private-'+marker};
+  fs.writeFileSync(path.join(opsDir,'watchdog-alerted.json'), JSON.stringify({deliveries:[delivery]}));
+  const tick = await scan();
+  same([tick.readbackFailures,tick.cardReadbackFailures,tick.details], [1,0,[]], 'one non-card receipt missing');
+  return tick;
+};
+distinctIdentities('readbackFailures', await failed('quiet','coord-a','first'), await failed('open-items','coord-b','second'));
+""" + WATCHDOG_END)
+
+    def test_scan_command_failures_distinguish_private_stderr_after_the_first_line(self):
+        run_harness("watchdog-scan-command-ids", WATCHDOG_FAILURE_IDS + r"""
+delete process.env.WATCHDOG_T3_LIST_FILE;
+process.env.WATCHDOG_T3_BIN = fakeBin('broken-list', 'echo "$TEST_REASON" >&2; exit 1');
+const failed = reason => {
+  process.env.TEST_REASON = reason;
+  return scan();
+};
+distinctFailures('crashedRuns', await failed('private-a'), await failed('private-b'));
+""" + WATCHDOG_END)
+
+    def test_failed_thread_reads_distinguish_owners_of_the_same_ledger_item(self):
+        run_harness("watchdog-thread-read-ids", WATCHDOG_FAILURE_IDS + r"""
+process.env.WATCHDOG_T3_BIN = fakeBin('unreadable-thread', 'exit 2');
+const failed = owner => {
+  process.env.WATCHDOG_LEDGER_BIN = fakeBin('ledger', `case "$2" in
+    workstreams) echo '[{"name":"waiting","pane":"t3:${owner}"}]' ;;
+    asks) echo '[]' ;;
+  esac`);
+  return scan();
+};
+distinctFailures('sourceErrors', await failed('private-a'), await failed('private-b'));
+""" + WATCHDOG_END)
+
+    def test_agent_check_spikes_distinguish_errors_beyond_the_first_example(self):
+        run_harness("watchdog-agent-check-ids", WATCHDOG_FAILURE_IDS + r"""
+const row = {utc:iso(1000),action:'stop',outcome:'error'};
+const spike = async rule => {
+  writeJsonl(acLog, [...Array(4).fill(row), {...row,rule}]);
+  const tick = await scan();
+  same(tick.agentCheckErrors, 5, 'new episode');
+  return tick;
+};
+const first = await spike('private-a');
+writeJsonl(acLog, []);
+await scan();
+distinctIdentities('agentCheckErrors', first, await spike('private-b'));
 """ + WATCHDOG_END)
 
     def test_distinct_private_failure_details_open_separate_cards_while_waiting(self):
@@ -408,6 +464,7 @@ fs.mkdirSync(opsDir, {recursive:true});
 fs.writeFileSync(path.join(opsDir,'watchdog-alerted.json'), JSON.stringify({deliveries}));
 const {result} = await runAsync(WD, {});
 same([result.outcome, result.candidateCount], ['receipt-unconfirmed',0], 'only the card diagnostic remains');
+same(script.journal['scan-recent-logs'].failureIds, [], 'a card receipt cannot change the alert fingerprint');
 same([asks.length, sends().length-before, calls(triageCalls).length], [0,0,0], 'no stale retry or follow-up card');
 """ + WATCHDOG_END)
 

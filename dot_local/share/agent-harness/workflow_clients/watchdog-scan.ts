@@ -295,6 +295,9 @@ function scanJsonl(file: string, cutoff: number, isCandidate: (row: Record<strin
         once.alerted.failures[key] = String(seen === undefined ? rowTime(row) : Math.max(Number(seen) || 0, rowTime(row)));
         if (seen !== undefined) continue; // the same failure as one already alerted: refreshed, not counted
         failureIds.push(failureDigest(identity));
+      } else {
+        // A rate alert shows just one example. Keep the other rows private.
+        failureIds.push(failureDigest(line));
       }
       count += 1;
       details.push(describe(row));
@@ -1396,7 +1399,7 @@ async function threadLiveState(t3Bin: string, id: string): Promise<"live" | "idl
 const STALL_FLAG_KINDS = new Set(["missing-handoff", "hold-expired"]);
 const evidenceHash = (evidence: string): string => createHash("sha256").update(evidence).digest("hex").slice(0, 16);
 // `dest` is the configured Coordinator thread (readThreadId), the destination a flag's notice is keyed to.
-async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnType<typeof watchdogPaths>, now: number, alerted: Alerted, askRefs: Set<string> = new Set(), dest = ""): Promise<{ open: string[]; unknown: Set<string>; fresh: string[]; cleared: string[]; errors: string[]; ledgerTimeouts: number; early: string[] }> {
+async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnType<typeof watchdogPaths>, now: number, alerted: Alerted, askRefs: Set<string> = new Set(), dest = ""): Promise<{ open: string[]; unknown: Set<string>; fresh: string[]; cleared: string[]; errors: { task: string; detail: string }[]; ledgerTimeouts: number; early: string[] }> {
   const since = now - stallMinutes() * 60_000;
   const stallMs = stallMinutes() * 60_000;
   // Trust 2.2a liveness false alert: each stall flag still saved (open now, or cleared by this pass), with its tasks and alert time. The tasks come from the saved flag (`<kind>|<tasks>|coordinator`), read before this pass rewrites it.
@@ -1429,7 +1432,7 @@ async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnT
   const open: string[] = [];
   const fresh: string[] = [];
   const unknown = new Set<string>();
-  const errors: string[] = [];
+  const errors: { task: string; detail: string }[] = [];
   let ledgerTimeouts = 0;
   // Keeps an item open. Its evidence is remembered, so the same flag raises one notice, not one per scan.
   // The key is `<kind>|<tasks>|<evidence hash>|<destination>`. The kind and tasks stay first (the episode lookup above reads them there), so a change of any part is a new notice.
@@ -1453,12 +1456,12 @@ async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnT
         if (state === "timeout") {
           ledgerTimeouts++;
           readFailed = true;
-          errors.push(`thread-read ${item.id}: thread show timed out`);
+          errors.push({ task, detail: `thread-read ${item.id}: thread show timed out` });
         }
         live = state === "live";
       } catch (err) {
         readFailed = true;
-        errors.push(`thread-read ${item.id}: ${String((err as Error).message ?? err).split("\n")[0]}`);
+        errors.push({ task, detail: `thread-read ${item.id}: ${String((err as Error).message ?? err).split("\n")[0]}` });
       }
     }
     if (readFailed) {
@@ -1620,6 +1623,8 @@ async function readbackPass(found: Candidates, deliveries: DeliveryRecord[], unr
       if (d.kind === "watchdog-alert") {
         found.cardReadbackFailures += 1;
         found.cardNoticeFailures += 1;
+      } else {
+        (found.failureIds ??= []).push(failureDigest(`readback|${d.kind}|${d.dest}|${d.marker}`));
       }
       appendWorkflowLog("watchdog-hourly", "readback-failed", `${d.kind} not read back in its destination`, { action: "watchdog-readback", kind: d.kind, destination: d.dest, marker: d.marker, attempt: d.attempt, anchor: d.anchor, items: d.items ?? [] });
       // The one retry: a fresh marker and the same full text, in the same destination. Only a first attempt that kept its text retries; a second failure stays open.
@@ -1795,7 +1800,9 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
   pruneFailures(alerted, now); // before the scans, outside every file check: a key with no log is pruned too, and a pruned key is not refreshed by the row that re-arms it
   const crash = (what: string, err: unknown) => {
     found.crashedRuns += 1;
-    found.details.push(`${what}: ${String((err as Error).message ?? err).split("\n")[0]}`);
+    const message = String((err as Error).message ?? err);
+    if (message.includes("\n")) (found.failureIds ??= []).push(failureDigest(`crash|${what}|${message}`));
+    found.details.push(`${what}: ${message.split("\n")[0]}`);
   };
 
   const alerts = await mainCheck(now, alerted.main);
@@ -1885,9 +1892,10 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
           delete alerted.liveFalse[id];
           appendWorkflowLog("watchdog-liveness", "cleared", id, { action: "watchdog-liveness", item: id });
         }
-        for (const e of live.errors) {
+        for (const { task, detail } of live.errors) {
           found.sourceErrors += 1;
-          found.details.push(`source-error ${e}`);
+          (found.failureIds ??= []).push(failureDigest(`thread-read|${task}|${detail}`));
+          found.details.push(`source-error ${detail}`);
         }
         const nowIso = new Date(now).toISOString();
         for (const id of live.open) if (alerted.liveSince[id] === undefined) alerted.liveSince[id] = nowIso;
@@ -1941,6 +1949,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
         found.agentCheckErrors = r.count;
         if (r.count >= AGENT_CHECK_ERROR_THRESHOLD) {
           alerted.agentCheck = "active";
+          (found.failureIds ??= []).push(failureDigest(`agent-check|${r.failureIds.sort().join("|")}`));
           found.details.push(`${r.count} agent-check errors, e.g. ${r.details[0]}`);
         }
       }
