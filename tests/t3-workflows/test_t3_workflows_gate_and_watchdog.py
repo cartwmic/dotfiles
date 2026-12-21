@@ -66,7 +66,7 @@ process.env.WATCHDOG_LEDGER_BIN = fakeBin('ledger', `case "$2" in
   asks) echo '[]' ;;
   *) exit 1 ;; esac`);
 const t3 = fakeBin('slow-thread', `[ "$1 $2" = "thread show" ] || exit 1
-exec sleep 30`);
+exec tail -f /dev/null`);
 process.env.WATCHDOG_T3_BIN = t3;
 // execFile owns this timer. Shorten only the stand-in's deadline and let Node kill the child.
 const cp = require('node:child_process');
