@@ -132,7 +132,7 @@ for name in ("config.toml", "conf.d/00-personal.toml", "conf.d/container.toml"):
         with open(file, "rb") as stream:
             config.update(tomllib.load(stream))
 def configured(tool):
-    return config.get(tool, {}).get("version")
+    return config.get("tools", {}).get(tool, {}).get("version")
 if args[0] == "install":
     for tool in args[1:]:
         state["installed"].setdefault(tool, []).append(configured(tool))
@@ -183,7 +183,7 @@ echo "$FAKE_TRACES_DIR/emitted/review/${2#*/}/pr-record.md"
 
 
 def pins(version):
-    return "".join('%s = { version = "%s", matching_regex = "^x-", rename_exe = "%s" }\n' % (t, version, t) for t in TOOLS)
+    return '[tools]\ngh = "latest"\n' + "".join('%s = { version = "%s", matching_regex = "^x-", rename_exe = "%s" }\n' % (t, version, t) for t in TOOLS)
 
 
 def _load_body_check():
@@ -261,7 +261,7 @@ class BumpTests(Fixture):
         self.git_env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.test", "GIT_COMMITTER_NAME": "t",
                         "GIT_COMMITTER_EMAIL": "t@example.test", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
         self.seed = {
-            "dot_config/mise/config.toml": 'gh = "latest"\n' + pins("0.9.0"),
+            "dot_config/mise/config.toml": pins("0.9.0"),
             SKILLS_SRC + "/using-foo-provider/SKILL.md": "foo skill v0\n",
             SKILLS_SRC + "/my-own-skill/SKILL.md": "mine\n",
             "dot_unrelated": "unrelated v1\n",
@@ -459,7 +459,7 @@ class BumpTests(Fixture):
         self.assertIn("dot_config/mise/config.toml", changed)
         self.assertTrue(all(p == "dot_config/mise/config.toml" or p.startswith(SKILLS_SRC + "/") for p in changed), changed)
         # Only the PR's targets were applied: pins, the imported skills; not main's unrelated later change.
-        self.assertEqual(self.live(".config/mise/config.toml"), 'gh = "latest"\n' + pins("1.0.0"))
+        self.assertEqual(self.live(".config/mise/config.toml"), pins("1.0.0"))
         self.assertEqual(self.live(SKILLS_DEST + "/using-foo-provider/SKILL.md"), "foo skill v1\n")
         for skipped in ("using-loop-engine/references/PRD.md", "using-research-provider/SKILL.md", "using-generate-prd/SKILL.md"):
             self.assertIsNone(self.live(SKILLS_DEST + "/" + skipped), skipped)  # the tag ships them; dotfiles does not import them
@@ -503,7 +503,7 @@ class BumpTests(Fixture):
         sha = pr["mergeCommit"]["oid"]
         changed = self.sh("git", "--git-dir", self.origin, "diff", "--name-only", sha + "^", sha).split()
         self.assertEqual(changed, ["dot_config/mise/config.toml"])  # the pins, no skill file
-        self.assertEqual(self.live(".config/mise/config.toml"), 'gh = "latest"\n' + pins("1.0.0"))
+        self.assertEqual(self.live(".config/mise/config.toml"), pins("1.0.0"))
         self.assertEqual(self.live(SKILLS_DEST + "/using-foo-provider/SKILL.md"), "foo skill v0\n")  # a bundle the tag does not ship is left alone
         for retired in ("using-loop-engine", "coordinating-loop-engine", "using-lean-change-provider", "using-policy-document-provider"):
             self.assertIsNone(self.live(SKILLS_DEST + "/" + retired + "/SKILL.md"), retired)
@@ -522,7 +522,7 @@ class BumpTests(Fixture):
         self.assertFalse((self.home / ".config/mise/conf.d/container.toml").exists())
         result = self.bump()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.live(".config/mise/config.toml"), 'gh = "latest"\n' + pins("1.0.0"))
+        self.assertEqual(self.live(".config/mise/config.toml"), pins("1.0.0"))
         self.assertIsNone(self.live(".config/mise/conf.d/container.toml"))
         self.assertIn("installed: loop-engine 1.0.0", result.stdout)
 
@@ -533,7 +533,7 @@ class BumpTests(Fixture):
         self.world()
         result = self.bump()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(tomllib.loads(self.live(".config/mise/conf.d/00-personal.toml")), tomllib.loads('gh = "latest"\n' + pins("1.0.0")))
+        self.assertEqual(tomllib.loads(self.live(".config/mise/conf.d/00-personal.toml")), tomllib.loads(pins("1.0.0")))
         self.assertIsNone(self.live(".config/mise/config.toml"))
         self.assertIsNone(self.live(".config/mise/conf.d/container.toml"))
 
@@ -542,12 +542,12 @@ class BumpTests(Fixture):
         self.world(container=True)
         container = ".config/mise/conf.d/container.toml"
         self.assertIsNone(self.live(".config/mise/config.toml"))
-        self.assertEqual(self.live(container), self.POD_PIN + 'gh = "latest"\n' + pins("0.9.0"))
+        self.assertEqual(self.live(container), self.POD_PIN + pins("0.9.0"))
         marker = self.hook()
         result = self.bump()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(marker.exists(), "a configured chezmoi hook ran")
-        self.assertEqual(self.live(container), self.POD_PIN + 'gh = "latest"\n' + pins("1.0.0"))
+        self.assertEqual(self.live(container), self.POD_PIN + pins("1.0.0"))
         self.assertIsNone(self.live(".config/mise/config.toml"))  # still not created
         self.assertEqual(self.live(SKILLS_DEST + "/using-foo-provider/SKILL.md"), "foo skill v1\n")
         self.assertEqual(self.live(".unrelated"), "unrelated v2\n")  # main's later unrelated change is not applied
@@ -574,7 +574,7 @@ class BumpTests(Fixture):
         result = self.bump()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("pr: resuming PR #100 (MERGED)", result.stdout)
-        self.assertEqual(self.live(".config/mise/conf.d/container.toml"), self.POD_PIN + 'gh = "latest"\n' + pins("1.0.0"))
+        self.assertEqual(self.live(".config/mise/conf.d/container.toml"), self.POD_PIN + pins("1.0.0"))
         self.assertEqual(len(self.gh_calls("merge")), 1)
 
     # The pod's run_onchange scripts embed a hash of the mise pins, so a bump leaves them pending. 05 is the one the bump runs through chezmoi;
@@ -620,7 +620,7 @@ class BumpTests(Fixture):
         result = self.bump()
         self.assert_stopped(result, "scripts", "dotfiles-apply exited 1")
         self.assertIn("mise tools are still missing", result.stdout + result.stderr)
-        self.assertEqual(self.live(".config/mise/conf.d/container.toml"), self.POD_PIN + 'gh = "latest"\n' + pins("1.0.0"))  # the apply and install had finished
+        self.assertEqual(self.live(".config/mise/conf.d/container.toml"), self.POD_PIN + pins("1.0.0"))  # the apply and install had finished
         self.assertEqual(self.pending_scripts(), ["05_container_tools.sh", "06_other.sh"])  # not recorded, so chezmoi still lists it
         (self.home / "container-tools.fail").unlink()
         again = self.bump()
@@ -736,7 +736,7 @@ class BumpTests(Fixture):
         gates = [line for line in self.log_lines() if line["step"] == "gates"][-1]
         self.assertTrue(gates["detail"].endswith("passed (the agent record was missing; wrote it)"), gates["detail"])
         self.assertEqual(len(self.gh_calls("create")), 1)
-        self.assertEqual(self.live(".config/mise/config.toml"), 'gh = "latest"\n' + pins("1.0.0"))
+        self.assertEqual(self.live(".config/mise/config.toml"), pins("1.0.0"))
 
     @pruned
     def test_d2_a_change_outside_the_pr_under_the_skills_tree_stops_before_apply(self):
@@ -1030,7 +1030,7 @@ class BumpTests(Fixture):
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertIn("resuming PR #100 (MERGED)", again.stdout)
         self.assertEqual(self.checkout_head(), self.load()["prs"][0]["mergeCommit"]["oid"])
-        self.assertEqual(self.live(".config/mise/config.toml"), 'gh = "latest"\n' + pins("1.0.0"))
+        self.assertEqual(self.live(".config/mise/config.toml"), pins("1.0.0"))
 
     @pruned
     def test_d3_a_source_checkout_not_on_main_stops_before_apply(self):

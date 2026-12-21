@@ -2599,10 +2599,10 @@ STATE_SQL_COPY = re.compile(r"(?:^|[;\n])\s*(?:\.(?:backup|save|clone|output|onc
 STATE_SQL_DUMP = re.compile(r"(?:^|[;\n])\s*\.dump\b", re.I)
 STATE_COMPRESSORS = {"gzip", "bzip2", "xz", "zstd"}
 STATE_STREAMS = {"cat", "dd", "tee", "pv"}
-STATE_COPY_CMDS = STATE_COMPRESSORS | STATE_STREAMS | {"cp", "scp", "rsync", "install", "split", "cpio", "tar", "sqlite3"}
+STATE_COPY_CMDS = STATE_COMPRESSORS | STATE_STREAMS | {"cp", "ditto", "scp", "rsync", "install", "split", "cpio", "tar", "sqlite3"}
 # Keep option arguments out of flag clusters: the n in -eplink and the t in -oout are data.
 FLAG_ROWS.update({
-    ("rsync", ""): "n:dry-run,e:rsh=,f:filter=,M:remote-option=,B:block-size=,T:temp-dir=,@:modify-window=,exclude=,exclude-from=",
+    ("rsync", ""): "n:dry-run,list-only,e:rsh=,f:filter=,M:remote-option=,B:block-size=,T:temp-dir=,@:modify-window=,exclude=,exclude-from=",
     ("tee", ""): "a:append,i:ignore-interrupts,p:,output-error?",
     ("compress", "inspect"): "t:test,l:list,c:stdout,to-stdout",
     ("gzip", ""): "S:suffix=",
@@ -2625,7 +2625,11 @@ def _is_copy_sink(name, args, cmd):
     if name not in STATE_COPY_CMDS:
         return _copy_output(cmd)  # A pipeline stage can also redirect its output.
     if name == "rsync":
-        return not normalise([(name, "")], args).has("dry-run")
+        flags = normalise([(name, "")], args)
+        if flags.has("dry-run") or flags.has("list-only"):
+            return False
+        # One source lists metadata, but statev2.sqlite{,.bak} expands to a source and destination.
+        return len(flags.positional) > 1 or any(len(_brace_variants(arg)) > 1 for arg in flags.positional)
     if name == "tee":
         return _copy_output(cmd) or bool(normalise([(name, "")], args).positional)
     if name in STATE_COMPRESSORS:

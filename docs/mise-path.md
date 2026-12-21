@@ -15,7 +15,11 @@ Full activation also put every tool's real folder ahead of `~/.zshenv`'s `op` sh
 
 On personal desktops, chezmoi generates `~/.config/mise/conf.d/00-personal.toml` from the shared pins and tasks. It removes the kit provider from the mise PATH list. Bash, zsh and direct mise calls all read this configuration and the remaining drop-ins. Work keeps the literal `~/.config/mise/config.toml`. The pod gets its lean configuration. Loop Engine bumps update only the file the host manages.
 
-On upgrade, chezmoi removes the old desktop `config.toml` only when it still matches the shared source and the generated configuration is present. Local edits stop the upgrade for inspection. With the kit enabled, a separate one-time script removes `shims/workflows` only if it links to the installed mise executable. It records the outcome in `retire-workflows-shim.jsonl` under `$XDG_STATE_HOME/agent-harness` (default `~/.local/state/agent-harness`).
+On upgrade, chezmoi backs up the old desktop `config.toml` once the generated configuration is present. It accepts an exact match to the source or any earlier version of that file in the checkout's Git history. An unrecognized file stops the upgrade for inspection. With the kit enabled, the second hook backs up `shims/workflows` only when it links to mise and no installed tool version supplies that command.
+
+Both hooks record each attempt under `$XDG_STATE_HOME/agent-harness` (default `~/.local/state/agent-harness`) in `retire-shared-mise-config.jsonl` and `retire-workflows-shim.jsonl`. Records include the outcome, the timestamped path under `backups/mise/` for a move, and the cause of any failure.
+
+To roll back, run `python3 scripts/mise-migrate.py restore` from this checkout before reverting. The helper restores the latest backups and moves `conf.d/00-personal.toml` into the backup folder. It refuses to overwrite a replacement at either destination. Check `restore-mise.jsonl` in the same state folder for the result.
 
 Personal zsh keeps the kit directory after `~/.local/bin`. Bare `change` runs the intent CLI, which forwards Loop Engine commands and no-argument protocol requests to the kit's `bin/change`. Saved runs still call that path directly. The `~/.local/bin/workflows` link points to the kit's `workflows` wrapper.
 

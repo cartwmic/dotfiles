@@ -244,7 +244,7 @@ schedules:
     schedule: "weekly Mondays 09:00 America/Los_Angeles (next: 2026-12-21T17:00Z)"
     enabled: true
     hosts: [omarchy]
-    approved_by: "michael (approved via Main, 2026-12-20, 'go all recs')"
+    approved_by: "michael (approved via Main, 2026-12-20, 'go leftovers')"
     approved_at: "2026-12-20"
     notes: "Runs `agent-check utility-sample` using the approved Stop hook model route and logs results to `agent-check-utility.jsonl`."
   coordinator-clear:

@@ -1131,6 +1131,7 @@ class T3WorkflowsTests(unittest.TestCase):
             self.assertEqual(entry["schedule"].partition(" (next:")[0], "weekly Mondays 09:00 America/Los_Angeles")
             self.assertIs(entry["enabled"], True)
             self.assertEqual(entry["hosts"], ["omarchy"])
+            self.assertEqual(entry["approved_by"], "michael (approved via Main, 2026-12-20, 'go leftovers')")
             self.assertEqual(entry["approved_at"], "2026-12-20")
             self.assertIn("agent-check utility-sample", entry["notes"])
         # two one-off reminders in omarchy's own T3, approved by Michael via Main on 2026-12-06: a record, nothing reads them

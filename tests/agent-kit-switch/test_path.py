@@ -52,8 +52,8 @@ class KitPath(unittest.TestCase):
         return self.home / ".local/share/agent-kit/bin"
 
     @classmethod
-    def apply(cls, home, targets, *, scripts=False, **env):
-        done = subprocess.run([CHEZMOI, "--source", str(source_tree.source()), "--config", str(cls.root / "chezmoi.yaml"), "--config-format", "yaml", "--destination", str(home),
+    def apply(cls, home, targets, *, scripts=False, source=None, **env):
+        done = subprocess.run([CHEZMOI, "--source", str(source or source_tree.source()), "--config", str(cls.root / "chezmoi.yaml"), "--config-format", "yaml", "--destination", str(home),
                                "--persistent-state", str(home / ".chezmoi-state"), "apply",
                                "--include=scripts" if scripts else "--exclude=scripts,externals", *map(str, targets)],
                               capture_output=True, text=True, env=source_tree.chezmoi_env(home, **env), timeout=300)
@@ -95,14 +95,37 @@ class KitPath(unittest.TestCase):
 
     def upgrade_shim(self):
         upgrade = self.home / ".config/mise/67_retire_workflows_shim.sh"
-        self.apply(self.home, [upgrade], scripts=True, MISE_DATA_DIR=str(self.shims.parent))
+        self.apply(self.home, [upgrade], scripts=True, MISE_DATA_DIR=str(self.shims.parent),
+                   MISE_SYSTEM_CONFIG_DIR=str(self.tmp / "system"))
 
-    def assert_shim_log(self, outcome):
-        record = json.loads((self.home / ".local/state/agent-harness/retire-workflows-shim.jsonl").read_text())
+    def assert_log(self, outcome, action="retire-workflows-shim"):
+        record = json.loads((self.home / ".local/state/agent-harness" / (action + ".jsonl")).read_text())
+        self.assertEqual(record["action"], action)
         self.assertEqual(record["outcome"], outcome)
         UUID(record["action_id"])
-        self.assertIsNotNone(datetime.fromisoformat(record["ts"]).tzinfo)
+        self.assertEqual(datetime.fromisoformat(record["ts"]).utcoffset().total_seconds(), 0)
         self.assertGreaterEqual(record["duration_ms"], 0)
+        return record
+
+    def test_upgrade_logs_absent_files(self):
+        self.home = shutil.copytree(self.home, self.tmp / "home", symlinks=True)
+        self.apply(self.home, [self.home / ".config/mise/66_retire_shared_config.sh"], scripts=True)
+        self.upgrade_shim()
+        self.assert_log("absent", "retire-shared-mise-config")
+        self.assert_log("absent")
+
+    def test_upgrade_preserves_a_shim_even_when_its_provider_is_inactive(self):
+        self.home = shutil.copytree(self.home, self.tmp / "home", symlinks=True)
+        shim = self.shims / "workflows"
+        shim.symlink_to(MISE)
+        (self.home / ".config/mise/conf.d/zz-node.toml").write_text('[tools]\nnode = "20.0.0"\n')
+        binary = self.shims.parent / "installs/node/21.0.0/bin/workflows"
+        binary.parent.mkdir(parents=True)
+        binary.write_text("#!/bin/sh\nexit 0\n")
+        binary.chmod(0o755)
+        self.upgrade_shim()
+        self.assert_log("skipped-provided-by-mise")
+        self.assertTrue(shim.samefile(MISE))
 
     def test_upgrade_preserves_an_unrelated_executable(self):
         self.home = shutil.copytree(self.home, self.tmp / "home", symlinks=True)
@@ -110,25 +133,74 @@ class KitPath(unittest.TestCase):
         other.write_text("#!/bin/sh\nexit 7\n")
         other.chmod(0o755)
         self.upgrade_shim()
-        self.assert_shim_log("skipped-not-mise")
+        self.assert_log("skipped-not-mise")
         self.assertEqual(subprocess.run([other]).returncode, 7)
 
     def test_upgrade_logs_an_unresolvable_link_and_stops_without_removing_it(self):
         self.home = shutil.copytree(self.home, self.tmp / "home", symlinks=True)
         shim = self.shims / "workflows"
         shim.symlink_to(shim)
-        with self.assertRaisesRegex(AssertionError, "retire_workflows_shim.*ERROR"):
+        with self.assertRaisesRegex(AssertionError, "retire-workflows-shim.*ERROR"):
             self.upgrade_shim()
         self.assertTrue(shim.is_symlink())
-        self.assert_shim_log("error")
+        self.assertIn("OSError", self.assert_log("error")["error"])
+
+    def test_upgrade_distinguishes_a_missing_target_from_a_link_loop(self):
+        self.home = shutil.copytree(self.home, self.tmp / "home", symlinks=True)
+        shim = self.shims / "workflows"
+        shim.symlink_to(self.tmp / "missing-mise")
+        with self.assertRaisesRegex(AssertionError, "retire-workflows-shim.*ERROR"):
+            self.upgrade_shim()
+        self.assertTrue(shim.is_symlink())
+        self.assertIn("FileNotFoundError", self.assert_log("error")["error"])
 
     def test_upgrade_keeps_local_mise_edits(self):
         self.home = shutil.copytree(self.home, self.tmp / "home", symlinks=True)
         config = self.home / ".config/mise/config.toml"
-        config.write_text("# local edit\n")
+        edited = (ROOT / "dot_config/mise/config.toml").read_text() + "# local edit\n"
+        config.write_text(edited)
         with self.assertRaisesRegex(AssertionError, "Check local edits"):
             self.apply(self.home, [config.parent / "66_retire_shared_config.sh"], scripts=True)
-        self.assertEqual(config.read_text(), "# local edit\n")
+        self.assertEqual(config.read_text(), edited)
+        self.assertIn("local edits", self.assert_log("refused", "retire-shared-mise-config")["error"])
+
+    def test_upgrade_from_a_prior_pin_and_restore_both_backups(self):
+        self.home = shutil.copytree(self.home, self.tmp / "home", symlinks=True)
+        source = self.tmp / "source"
+        mise = source / "dot_config/mise"
+        mise.mkdir(parents=True)
+        shared = mise / "config.toml"
+        config = self.home / ".config/mise"
+        old = config / "config.toml"
+        personal = config / "conf.d/00-personal.toml"
+        prior = (ROOT / "dot_config/mise/config.toml").read_text().replace('gh = "latest"', 'gh = "2.50.0"')
+        old.write_text(prior)
+        subprocess.run(["git", "init", "-q", source], check=True)
+        for version in (prior, (ROOT / "dot_config/mise/config.toml").read_text()):
+            shared.write_text(version)
+            subprocess.run(["git", "add", "dot_config/mise/config.toml"], cwd=source, check=True)
+            subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.org",
+                            "-c", "commit.gpgsign=false", "commit", "-qm", "pin"], cwd=source, check=True)
+        (source / "scripts").mkdir()
+        shutil.copy(ROOT / "scripts/mise-migrate.py", source / "scripts")
+        script = "66_retire_shared_config.sh"
+        shutil.copy(ROOT / "dot_config/mise" / ("run_once_after_" + script), mise)
+        self.apply(self.home, [config / script], scripts=True, source=source)
+        self.assertFalse(old.exists())
+        backup = Path(self.assert_log("backed-up", "retire-shared-mise-config")["backup"])
+        self.assertEqual(backup.read_text(), prior)
+        shim = self.shims / "workflows"
+        shim.symlink_to(MISE)
+        self.upgrade_shim()
+        self.assertTrue(Path(self.assert_log("backed-up")["backup"]).is_symlink())
+        self.assertFalse(shim.is_symlink())
+        subprocess.run([sys.executable, "scripts/mise-migrate.py", "restore"], cwd=ROOT, check=True, env=self.shell_env())
+        self.assertEqual(old.read_text(), prior)
+        self.assertTrue(shim.samefile(MISE))
+        self.assertFalse(personal.exists())
+        restored = self.assert_log("restored", "restore-mise")
+        self.assertTrue(Path(restored["backup"]).is_file())
+        self.assertEqual(set(restored["restored"]), {str(old), str(shim)})
 
     def test_the_wrappers_resolve_first_in_every_shell_agents_use(self):
         self.install()
@@ -137,7 +209,7 @@ class KitPath(unittest.TestCase):
             (self.shims / name).symlink_to(MISE)
         self.assertEqual(self.zsh("-lic", "command -v workflows"), [str(self.shims / "workflows")])
         self.upgrade_shim()
-        self.assert_shim_log("removed")
+        self.assertTrue(Path(self.assert_log("backed-up")["backup"]).samefile(MISE))
         self.assertFalse(os.path.lexists(self.shims / "workflows"))
         self.assertTrue((self.shims / "chezmoi").samefile(MISE))
         provider = self.bin / "change"

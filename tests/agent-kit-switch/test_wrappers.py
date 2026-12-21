@@ -98,6 +98,19 @@ class Wrappers(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(lines, [FLAG, str(rig.dist / "change/main.js"), "verify", "--runner", "kgate", "stdin: {}"])
 
+    def test_kit_change_forwards_intent_commands_to_local_change(self):
+        rig = Rig(self)
+        local = rig.home / ".local/bin/change"
+        local.parent.mkdir(parents=True)
+        local.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\ncat\nexit 17\n')
+        local.chmod(0o755)
+        for command in ("intent", "brief", "verify-intent", "replay", "land"):
+            with self.subTest(command=command):
+                result, node = rig.run("change", command, "two words", "--flag", stdin="request")
+                self.assertEqual(result.returncode, 17, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), [command, "two words", "--flag", "request"])
+                self.assertEqual(node, [])
+
     @unittest.skipUnless(shutil.which("node"), "the intent CLI requires Node")
     def test_command_routes_in_one_node_process(self):
         module = REPO / "dot_local/bin/executable_change"
