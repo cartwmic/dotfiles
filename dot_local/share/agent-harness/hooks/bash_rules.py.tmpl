@@ -2602,7 +2602,13 @@ STATE_STREAMS = {"cat", "dd", "tee", "pv"}
 STATE_COPY_CMDS = STATE_COMPRESSORS | STATE_STREAMS | {"cp", "ditto", "scp", "rsync", "install", "split", "cpio", "tar", "sqlite3"}
 # Keep option arguments out of flag clusters: the n in -eplink and the t in -oout are data.
 FLAG_ROWS.update({
-    ("rsync", ""): "n:dry-run,list-only,e:rsh=,f:filter=,M:remote-option=,B:block-size=,T:temp-dir=,@:modify-window=,exclude=,exclude-from=",
+    # Value-taking client options from rsync --help. Even --list-only can be a format string.
+    ("rsync", ""): ("n:dry-run,list-only,e:rsh=,f:filter=,M:remote-option=,B:block-size=,T:temp-dir=,@:modify-window=,"
+                    "include=,include-from=,exclude=,exclude-from=,files-from=,info=,debug=,stderr=,outbuf=,out-format=,log-format=,log-file=,log-file-format=,"
+                    "backup-dir=,suffix=,confine-root=,chmod=,rsync-path=,max-delete=,max-size=,min-size=,max-alloc=,partial-dir=,usermap=,groupmap=,chown=,"
+                    "timeout=,contimeout=,compare-dest=,copy-dest=,link-dest=,checksum-choice=,cc=,compress-choice=,zc=,compress-level=,zl=,compress-threads=,zt=,"
+                    "skip-compress=,copy-as=,address=,port=,sockopts=,password-file=,early-input=,bwlimit=,stop-after=,stop-at=,write-batch=,only-write-batch=,"
+                    "read-batch=,protocol=,iconv=,checksum-seed="),
     ("tee", ""): "a:append,i:ignore-interrupts,p:,output-error?",
     ("compress", "inspect"): "t:test,l:list,c:stdout,to-stdout",
     ("gzip", ""): "S:suffix=",
@@ -2620,16 +2626,22 @@ def _copy_output(cmd):
     return any(word.startswith((">", "1>", "&>")) or "statev2.sqlite>" in word for word in cmd.words[1:]) or ">" in cmd.argv[0]
 
 
+def _rsync_copies(args, *, from_pipe):
+    flags = normalise([("rsync", "")], args)
+    if flags.has("dry-run") or flags.has("list-only"):
+        return False
+    if not from_pipe and not any(STATE_FILE.search(arg) for arg in flags.positional):
+        return False
+    # One source lists metadata, but statev2.sqlite{,.bak} expands to a source and destination.
+    return len(flags.positional) > 1 or any(len(_brace_variants(arg)) > 1 for arg in flags.positional)
+
+
 def _is_copy_sink(name, args, cmd):
     """Use the same write modes for a named database and for a stream of its bytes."""
     if name not in STATE_COPY_CMDS:
         return _copy_output(cmd)  # A pipeline stage can also redirect its output.
     if name == "rsync":
-        flags = normalise([(name, "")], args)
-        if flags.has("dry-run") or flags.has("list-only"):
-            return False
-        # One source lists metadata, but statev2.sqlite{,.bak} expands to a source and destination.
-        return len(flags.positional) > 1 or any(len(_brace_variants(arg)) > 1 for arg in flags.positional)
+        return _rsync_copies(args, from_pipe=True)
     if name == "tee":
         return _copy_output(cmd) or bool(normalise([(name, "")], args).positional)
     if name in STATE_COMPRESSORS:
@@ -2678,6 +2690,10 @@ def state_copy_rule(walk, ctx):
     for index, cmd in enumerate(walk.cmds):
         name, args = _base(cmd.argv[0]), cmd.argv[1:]
         if name not in STATE_COPY_CMDS:
+            continue
+        if name == "rsync":
+            if _rsync_copies(args, from_pipe=False):
+                return Matched(STATE_COPY_REFUSED, name)
             continue
         options = args[:args.index("--")] if "--" in args else args
         if not any(STATE_FILE.search(word) for i, word in enumerate(cmd.words[1:], 1)
