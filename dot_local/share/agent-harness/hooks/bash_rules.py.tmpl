@@ -2615,6 +2615,8 @@ FLAG_ROWS.update({
     ("tee", ""): "a:append,i:ignore-interrupts,p:,output-error?",
     ("pv", ""): ("o:output=,N:name=,F:format=,s:size=,L:rate-limit=,B:buffer-size=,i:interval=,w:width=,H:height=,"
                  "D:delay-start=,A:last-written=,m:average-rate-window=,P:pidfile=,R:remote=,d:watchfd="),
+    ("sqlite3", ""): ("readonly,cmd=,cmdline-edit=,escape=,init=,lookaside==,maxsize=,mmap=,newline=,nonce=,"
+                      "nullvalue=,pagecache==,screenwidth=,separator=,vfs="),
     ("compress", "inspect"): "t:test,l:list,c:stdout,to-stdout",
     ("gzip", ""): "S:suffix=",
     ("bzip2", ""): "",
@@ -2648,7 +2650,12 @@ def _literal_stdin(scan, index, stdin, tokens):
             if tokens[i] == "<<":
                 return scan.bodies.get(index, "")
             if tokens[i] in ("<<<", "0<<<") and i + 1 < len(tokens):
-                return tokens[i + 1]
+                value = tokens[i + 1]
+                # Scan strips the quotes from $'...' but leaves the dollar and escaped line breaks.
+                if value.startswith("$") and "$'" in scan.text:
+                    return re.sub(r"""\\(?:[abfnrtv\\'"]|[0-3][0-7]{2}|x[0-9a-fA-F]{2})""",
+                                  lambda m: m[0].encode("ascii").decode("unicode_escape"), value[1:])
+                return value
     if stdin is not None or not index or _join(scan, index) not in PIPE_JOINS:
         return ""
     source, stdin, _, tokens = _strip_redirects(scan.commands[index - 1])
@@ -2674,7 +2681,19 @@ def _sqlite_copies(sql, words, pipeline):
     if not any(STATE_SQL_DUMP.search(statement) for statement in sql):
         return False
     return (_copy_output(words) or any(STATE_SQL_OUTPUT.search(s) or ".dump>" in s.lower() for s in sql)
-            or _copy_pipe_target(pipeline))
+            or _copy_pipe_target(pipeline, dump=True))
+
+
+def _sqlite_imports_dump(args):
+    """SQLite consumes the piped dump only when it has no SQL arguments after the database."""
+    # SQLite accepts both -cmd and --cmd, including options after the database name.
+    flags = normalise([("sqlite3", "")], [re.sub(r"^-(?!-)", "--", a) for a in args])
+    if flags.has("readonly") or len(flags.positional) != 1:
+        return False
+    db = flags.positional[0]
+    if db.startswith("file:"):
+        return db.partition("?")[0] != "file::memory:" and not re.search(r"[?&]mode=(?:memory|ro)(?:&|$)", db)
+    return db not in ("", ":memory:")
 
 
 def _scan_command(raw):
@@ -2748,11 +2767,13 @@ def _walk_pipe(commands, index):
         yield argv, cmd.words
 
 
-def _copy_pipe_target(pipeline):
+def _copy_pipe_target(pipeline, *, dump=False):
     for argv, words in pipeline:
         name = _base(argv[0].partition(">")[0]) if argv else ""
         if name in {"wc", "stat", "du", "sha256sum", "shasum", "cksum"}:
             return False  # Only metadata reaches this redirect or the rest of the pipeline.
+        if dump and name == "sqlite3":
+            return _sqlite_imports_dump(argv[1:])
         if _is_copy_sink(name, argv[1:], words):
             return True
     return False
