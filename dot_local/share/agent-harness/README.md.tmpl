@@ -510,7 +510,7 @@ and `check`, naming it: a new skill would reach both profiles, the work Mac incl
 [`dot_local/user_scripts/executable_loop_engine_bump.py`](../../user_scripts/executable_loop_engine_bump.py), tests:
 `tests/release-skills`). It imports the tag with `--pins` into a fresh worktree from `origin/main`, opens the PR on
 branch `loop-engine-vX.Y.Z`, waits for its checks, squash-merges it, and applies only the PR's targets here: it runs
-`chezmoi status` and `diff` on the skills tree and the mise config ({{ if eq .profile "personal" }}`~/.config/mise/conf.d/00-personal.toml` on a desktop or `~/.config/mise/conf.d/container.toml` on the agent host pod{{ else }}the file chezmoi manages: `~/.config/mise/config.toml`, or on the agent host pod `~/.config/mise/conf.d/container.toml`, which chezmoi renders from the same pins{{ end }}), stops if anything there differs in a way the PR did
+`chezmoi status` and `diff` on the skills tree and the mise config ({{ if eq .profile "personal" }}`~/.config/mise/{{ if (includeTemplate "agent_kit_config" . | fromJson).enabled }}conf.d/00-personal.toml{{ else }}config.toml{{ end }}` on a desktop or `~/.config/mise/conf.d/container.toml` on the agent host pod{{ else }}the file chezmoi manages: `~/.config/mise/config.toml`, or on the agent host pod `~/.config/mise/conf.d/container.toml`, which chezmoi renders from the same pins{{ end }}), stops if anything there differs in a way the PR did
 not make, then applies exactly the PR's files, relinks skills with `apply_harness_config.sh skills` (skill links
 only; MCP settings are left alone), runs `mise install` for the four tools and `verify-deployed`, and checks that
 mise has each version installed and active. It reads the profile with `chezmoi dump-config` and runs every other chezmoi
@@ -548,11 +548,11 @@ python3 "$TOOL" import vX.Y.Z --source "$REPO" --pins --apply --prune  # after y
   replaced that provider with lean-change, so new machines do not install it. Copies already installed are kept, and
   runs started on it keep the installed version they name. `mise install` adds the new version and keeps the older ones, so
   runs frozen on an older tool version keep it. Do not `mise uninstall` them to tidy up.
-{{ if eq .profile "personal" }}- **Deploy** from the checkout. The importer's printed preview assumes the work profile's `config.toml`.
-  On this host, preview the managed targets with the following command.
+{{ if eq .profile "personal" }}- **Deploy** from the checkout. The importer prints a generic preview path, `~/.config/mise/config.toml`.
+  Use this command to preview the targets chezmoi manages on this host.
 
   ```sh
-  chezmoi --source "$REPO" apply --dry-run --verbose ~/.local/share/agent-harness/canonical/skills ~/.config/mise/conf.d/{{ if (includeTemplate "container" . | fromJson).enabled }}container{{ else }}00-personal{{ end }}.toml
+  chezmoi --source "$REPO" apply --dry-run --verbose ~/.local/share/agent-harness/canonical/skills ~/.config/mise/{{ if (includeTemplate "container" . | fromJson).enabled }}conf.d/container.toml{{ else if (includeTemplate "agent_kit_config" . | fromJson).enabled }}conf.d/00-personal.toml{{ else }}config.toml{{ end }}
   ```
 
   Use the same targets for the approved deployment. Then run `mise install` and [Sync Skills](#sync-skills).

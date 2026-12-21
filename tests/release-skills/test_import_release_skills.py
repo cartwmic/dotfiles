@@ -642,6 +642,7 @@ class PinsOnlyTests(Fixture):
                 if profile == "personal":
                     data = json.dumps({"container": {"enabled": pod}})
                     readme = guide.run("cat", "--override-data", data, guide.home / ".local/share/agent-harness/README.md", text=True, check=True)
+                    self.assertIn("generic preview path", readme.stdout)
                     prefix = 'chezmoi --source "$REPO" apply --dry-run --verbose ~/.local/share/agent-harness/canonical/skills '
                     preview, = [line.strip() for line in readme.stdout.splitlines() if line.strip().startswith(prefix)]
                     self.assertEqual(preview, prefix + "~/.config/mise/" + target)

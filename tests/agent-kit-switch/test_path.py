@@ -29,6 +29,23 @@ CHEZMOI = shutil.which("chezmoi")
 
 
 class BackupPolicy(unittest.TestCase):
+    def test_restore_requires_evidence_for_each_missing_backup(self):
+        migrate = runpy.run_path(str(ROOT / "scripts/mise-migrate.py"))
+        decide = migrate["restore_decision"]
+        for target, identity in ((migrate["SHARED"], {"sha256": "abc"}), (migrate["SHIM"], {"symlink": "/bin/mise"})):
+            saved = migrate["BACKUPS"] / (target.name + ".bak.20261221T010203.000000Z")
+            event = dict(path=str(target), backup=str(saved), identity=identity)
+            self.assertEqual(decide(event, target, identity, occupied=False, completed=False), event)
+            for occupied in (True, False):
+                with self.subTest(target=target, occupied=occupied):
+                    with self.assertRaisesRegex(migrate["Refused"], "Missing recorded backup"):
+                        decide(event, target, None, occupied=occupied, completed=False)
+                    self.assertIsNone(decide(event, target, None, occupied=occupied, completed=True))
+                    with self.assertRaisesRegex(migrate["Refused"], "already restored"):
+                        decide(event, target, identity, occupied=occupied, completed=True)
+            with self.assertRaisesRegex(migrate["Refused"], "existing destination"):
+                decide(event, target, identity, occupied=True, completed=False)
+
     def test_only_the_recorded_file_at_the_owned_path_can_move(self):
         migrate = runpy.run_path(str(ROOT / "scripts/mise-migrate.py"))
         check = migrate["check_backup"]
@@ -133,7 +150,11 @@ class KitPath(unittest.TestCase):
         if outcome in ("removed", "restored"):
             pending = records[-2]
             self.assertEqual(pending["outcome"], "pending")
-            self.assertEqual(pending["action_id"], record["action_id"])
+            if record.get("reconciled"):
+                self.assertEqual(pending["action_id"], record["reconciles_action_id"])
+                self.assertNotEqual(pending["action_id"], record["action_id"])
+            else:
+                self.assertEqual(pending["action_id"], record["action_id"])
             self.assertEqual(pending["action"], action)
             self.assertEqual(datetime.fromisoformat(pending["ts"]).utcoffset().total_seconds(), 0)
             self.assertGreaterEqual(pending["duration_ms"], 0)
@@ -329,8 +350,63 @@ class KitPath(unittest.TestCase):
         restored = self.interrupt_after_pending("restore-mise")
         self.assertEqual(self.restore().returncode, 0)
         self.assertTrue(self.assert_log("restored", "restore-mise")["reconciled"])
+        for log in (action, "restore-mise"):
+            self.assertEqual(len({entry["action_id"] for entry in self.events(log)}), 2)
+        self.assertEqual(self.restore().returncode, 0)
+        self.assert_log("absent", "restore-mise")
         self.assertEqual(old.read_bytes(), (ROOT / "dot_config/mise/config.toml").read_bytes())
         self.assertTrue(Path(restored["backup"]).is_file())
+
+    def test_a_missing_config_backup_is_not_a_completed_restore(self):
+        old = self.retire_config()
+        personal = old.parent / "conf.d/00-personal.toml"
+        before = personal.read_bytes()
+        saved = Path(self.assert_log("removed", "retire-shared-mise-config")["backup"])
+        saved.unlink()
+        result = self.restore()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(str(saved), self.assert_log("refused", "restore-mise")["error"])
+        self.assertEqual(personal.read_bytes(), before)
+        self.assertFalse(old.exists())
+
+    @unittest.skipUnless(MISE, "needs mise")
+    def test_either_missing_backup_stops_the_whole_batch(self):
+        old = self.retire_config()
+        shim = self.shims / "workflows"
+        shim.symlink_to(MISE)
+        self.upgrade_shim()
+        config_backup = Path(self.assert_log("removed", "retire-shared-mise-config")["backup"])
+        shim_backup = Path(self.assert_log("removed")["backup"])
+        personal = old.parent / "conf.d/00-personal.toml"
+        before = personal.read_bytes()
+        for saved, other in ((config_backup, shim_backup), (shim_backup, config_backup)):
+            with self.subTest(missing=saved):
+                hidden = saved.rename(self.tmp / saved.name)
+                self.assertEqual(self.restore().returncode, 1)
+                self.assertIn(str(saved), self.assert_log("refused", "restore-mise")["error"])
+                self.assertTrue(os.path.lexists(other))
+                self.assertFalse(old.exists())
+                self.assertFalse(os.path.lexists(shim))
+                self.assertEqual(personal.read_bytes(), before)
+                hidden.rename(saved)
+
+    @unittest.skipUnless(MISE, "needs mise")
+    def test_restore_resumes_after_the_config_has_already_returned(self):
+        old = self.retire_config()
+        shim = self.shims / "workflows"
+        shim.symlink_to(MISE)
+        self.upgrade_shim()
+        self.assertEqual(self.restore().returncode, 0)
+        pending = self.interrupt_after_pending("restore-mise")
+        shim.rename(pending["restored"][str(shim)])
+        result = self.restore()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(shim.samefile(MISE))
+        self.assertEqual(old.read_bytes(), (ROOT / "dot_config/mise/config.toml").read_bytes())
+        self.assertEqual(self.events("restore-mise")[1]["completed"], {str(old): pending["restored"][str(old)]})
+        self.assertEqual(self.assert_log("restored", "restore-mise")["restored"], {str(shim): pending["restored"][str(shim)]})
+        self.assertEqual(self.restore().returncode, 0)
+        self.assert_log("absent", "restore-mise")
 
     def test_restore_resumes_after_backing_up_only_the_drop_in(self):
         old = self.retire_config()

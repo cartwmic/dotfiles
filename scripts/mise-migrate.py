@@ -140,7 +140,7 @@ def endpoints(move, restoring):
     return (saved, path) if restoring and path != PERSONAL else (path, saved)
 
 
-def reconcile(action, start):
+def reconcile(action, start, attempt_id):
     """Close an interrupted journal entry. Re-plan unfinished moves through the normal gates."""
     # A refusal while inspecting an earlier interruption must not hide that pending entry.
     closed = set()
@@ -148,11 +148,13 @@ def reconcile(action, start):
         if event["outcome"] == "pending" and event["action_id"] not in closed:
             break
         closed.add(event.get("action_id"))
+        closed.add(event.get("reconciles_action_id"))
     else:
         return False
     restoring = action == "restore-mise"
     moves = event["moves"] if restoring else [event]
     completed = 0
+    returned = {}
     for move in moves:
         target = Path(move["path"])
         if target not in (SHARED, PERSONAL, SHIM) or (not restoring and target != TARGETS[action]):
@@ -161,10 +163,14 @@ def reconcile(action, start):
         moved = mode_of(source) is None
         check_backup(move, target, identity(dest if moved else source), not moved and mode_of(dest) is not None)
         completed += moved
+        if moved and restoring and target != PERSONAL:
+            returned[str(target)] = move["backup"]
+    retry = dict(event, action_id=attempt_id, reconciles_action_id=event["action_id"])
     if completed == len(moves):
-        log_event(event, "restored" if restoring else "removed", start, reconciled=True)
+        log_event(retry, "restored" if restoring else "removed", start, reconciled=True)
         return True
-    log_event(event, "error", start, error=f"Interrupted after {completed} of {len(moves)} moves. Rechecking remaining files")
+    log_event(retry, "error", start, completed=returned,
+              error=f"Interrupted after {completed} of {len(moves)} moves. Rechecking remaining files")
     return False
 
 
@@ -201,17 +207,34 @@ def retire(path, record, start):
     return "removed"
 
 
+def restore_decision(event, target, observed, occupied, completed, personal_sha256=None):
+    """Only a confirmed return of this particular backup makes a missing file safe."""
+    saved = recorded_path(event, target)
+    if completed:
+        if observed is not None:
+            raise Refused(f"Inspect {saved}. This backup was already restored")
+        return None
+    if observed is None:
+        raise Refused(f"Missing recorded backup {saved} for {target}. No completed restore was logged")
+    check_backup(event, target, observed, occupied, personal_sha256)
+    return event
+
+
 def latest_backup(action, target):
     # Never fall through to an older migration after the latest one has been restored.
     for event in events(action):
         if event["outcome"] not in ("removed", "backed-up") or event["path"] != str(target):
             continue
         saved = recorded_path(event, target)
-        if mode_of(saved) is None:
-            return None
-        digest = personal_digest() if target == SHARED and mode_of(PERSONAL) is not None else None
-        check_backup(event, target, identity(saved), mode_of(target) is not None, digest)
-        return event
+        completed = any(
+            entry.get("restored" if entry["outcome"] == "restored" else "completed", {}).get(str(target)) == str(saved)
+            for entry in events("restore-mise") if entry["outcome"] in ("restored", "error", "refused")
+        )
+        observed = identity(saved)
+        digest = None
+        if observed is not None and target == SHARED and mode_of(PERSONAL) is not None:
+            digest = personal_digest()
+        return restore_decision(event, target, observed, mode_of(target) is not None, completed, digest)
     return None
 
 
@@ -219,7 +242,7 @@ def restore(record, start):
     # Preflight the entire batch, including the shim, before moving the drop-in.
     moves = []
     for action, target in TARGETS.items():
-        reconcile(action, start)
+        reconcile(action, start, record["action_id"])
         event = latest_backup(action, target)
         if event is not None:
             if target == SHARED and mode_of(PERSONAL) is not None:
@@ -231,11 +254,16 @@ def restore(record, start):
     record["restored"] = {move["path"]: move["backup"] for move in moves if move["path"] != str(PERSONAL)}
     record["moves"] = moves
     log_event(record, "pending", start)
+    # A later rename may fail. Record exactly which backups already reached their targets.
+    record["completed"] = {}
     for move in moves:
         source, dest = endpoints(move, restoring=True)
         dest.parent.mkdir(parents=True, exist_ok=True)
         check_backup(move, Path(move["path"]), identity(source), mode_of(dest) is not None)
         source.rename(dest)
+        if dest == Path(move["path"]):
+            record["completed"][str(dest)] = str(source)
+    del record["completed"]
     return "restored"
 
 
@@ -251,7 +279,7 @@ def main():
         with (STATE / "restore-mise.jsonl").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
-                if reconcile(action, start):
+                if reconcile(action, start, record["action_id"]):
                     return 0
                 outcome = restore(record, start) if command == "restore" else retire(TARGETS[command], record, start)
             except Exception as error:

@@ -2,6 +2,7 @@
 
 The real chezmoi lists what it manages for each profile (`chezmoi managed`: no files written, no network). The gate is the `agent_kit_config.enabled` block of .chezmoiignore.
 """
+import hashlib
 import json
 import os
 import shutil
@@ -73,19 +74,26 @@ class ProfileGate(unittest.TestCase):
                 self.assertNotIn("using-change", run.stdout)
                 self.assertNotIn("using-lean-change-provider", run.stdout)
 
-    def test_work_mise_shells_and_guide_are_byte_identical_on_both_desktops(self):
+    def test_work_mise_shells_and_guide_match_the_pre_split_bytes(self):
+        # SHA-256 of the literal work files at be668c77a. The test also runs in archives without .git.
+        baseline = {
+            ".zshenv": "9d937ce45b18f618172d9ff5d24eeefae96ecb1f736d13ca963c701a2a41b1d4",
+            ".zprofile": "50402468bbb5000b0bed90aee00cc888f1852eaf128ffc6cbe1e16d7ad1eedd8",
+            ".local/share/agent-harness/README.md": "d301b38753ed4d55f45bf424afa90bcf3d210a7757c401555a3acfecee453e71",
+            ".config/mise/config.toml": "c7012c58ae0e2c7befb053080952f8052deb921098cbc5d568bd7b173124ba2d",
+        }
+        golden = REPO / "tests/golden-effects/work-mac.jsonl"
+        self.assertEqual(hashlib.sha256(golden.read_bytes()).hexdigest(),
+                         "b084842e6bfc405623105398746091f176f95c97ace189f09d34effb5d6dd3c7")
         work = source_tree.ScratchChezmoi("axon-work-computer")
-        for target in (".zshenv", ".zprofile", ".local/share/agent-harness/README.md", ".config/mise/config.toml"):
-            with self.subTest(target=target):
-                renders = {}
-                for system in ("linux", "darwin"):
+        for target, expected in baseline.items():
+            for system in ("linux", "darwin"):
+                with self.subTest(target=target, system=system):
                     data = json.dumps({**WORK_DATA, "chezmoi": {"os": system}})
-                    renders[system] = work.run("cat", "--override-data", data, work.home / target, check=True).stdout
-                self.assertTrue(renders["linux"])
-                self.assertEqual(renders["linux"], renders["darwin"])
-                self.assertNotIn(b"00-personal.toml", renders["linux"])
-                if target == ".config/mise/config.toml":
-                    self.assertEqual(renders["linux"], (REPO / "dot_config/mise/config.toml").read_bytes())
+                    rendered = work.run("cat", "--override-data", data, work.home / target, check=True).stdout
+                    self.assertEqual(hashlib.sha256(rendered).hexdigest(), expected)
+                    if target == ".config/mise/config.toml":
+                        self.assertEqual(rendered, (REPO / "dot_config/mise/config.toml").read_bytes())
 
     def test_the_work_profile_has_no_kit_so_it_keeps_the_shared_rust_pin_and_gets_no_mise_file(self):
         """The work profile has no kit: the new tool is installed on the personal profile only, so work keeps the Rust `lean-change` and the shared pin."""
@@ -108,18 +116,24 @@ class ProfileGate(unittest.TestCase):
         if sys.platform == "linux":
             self.assertNotIn(script, managed("personal", "  container: {enabled: true}\n", kind="scripts"))
 
-    def test_no_shim_cleanup_when_the_kit_is_disabled(self):
-        # The root agent-events gate rejects a disabled personal kit. Exercise the mise gate itself.
+    def test_desktop_config_and_both_migration_hooks_follow_the_kit_setting(self):
+        # The separate agent-events gate requires the kit on personal. Exercise the mise gate itself.
         cm = source_tree.ScratchChezmoi()
-        cm.config.write_text("data:\n  profile: personal\n  agentKit: {enabled: false}\n")
         source = cm.root / "source"
         shutil.copytree(REPO / "dot_config/mise", source / "dot_config/mise")
         shutil.copytree(REPO / ".chezmoitemplates", source / ".chezmoitemplates")
-        listed = cm.run("--source", source, "managed", "--path-style=relative", text=True, check=True).stdout.splitlines()
-        self.assertIn(".config/mise/conf.d/66_retire_shared_config.sh", listed)
-        self.assertIn(".config/mise/conf.d/00-personal.toml", listed)
-        self.assertNotIn(".config/mise/config.toml", listed)
-        self.assertNotIn(".config/mise/conf.d/67_retire_workflows_shim.sh", listed)
+        literal = ".config/mise/config.toml"
+        migration = {".config/mise/conf.d/" + name for name in (
+            "00-personal.toml", "66_retire_shared_config.sh", "67_retire_workflows_shim.sh")}
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                cm.config.write_text(f"data:\n  profile: personal\n  agentKit: {{enabled: {str(enabled).lower()}}}\n")
+                listed = cm.run("--source", source, "managed", "--path-style=relative", text=True, check=True)
+                actual = set(listed.stdout.splitlines()) & (migration | {literal})
+                self.assertEqual(actual, migration if enabled else {literal})
+                if not enabled:
+                    rendered = cm.run("--source", source, "cat", cm.home / literal, check=True)
+                    self.assertEqual(rendered.stdout, (REPO / "dot_config/mise/config.toml").read_bytes())
 
     def test_the_work_profile_manages_none_of_them(self):
         self.assertEqual(KIT_FILES & managed("axon-work-computer", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items())), set())
