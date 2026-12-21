@@ -15,6 +15,7 @@ import time
 
 DEFAULT_DB = Path.home() / ".t3/userdata/statev2.sqlite"
 DEFAULT_STATE_MD = Path.home() / ".local/share/coordinator-workspace/STATE.md"
+THREAD_ID = re.compile(r"[A-Za-z0-9._:-]{1,200}")
 REL_SHORT_RE = re.compile(r"^\s*(\d+)\s*([mhdw])\s*$", re.IGNORECASE)
 REL_AGO_RE = re.compile(r"^\s*(\d+)\s+(minute|minutes|min|mins|hour|hours|hr|hrs|day|days|week|weeks)\s+ago\s*$", re.IGNORECASE)
 YESTERDAY_RE = re.compile(r"^\s*yesterday(?:\s+(\d{1,2}):(\d{2}))?\s*$", re.IGNORECASE)
@@ -56,9 +57,9 @@ def parse_time(text):
     raw = text.strip().replace("Z", "+00:00")
     try:
         dt = datetime.fromisoformat(raw)
-    except ValueError:
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
 def parse_since(text, now):
@@ -293,7 +294,7 @@ def parse_workflow_alerts(lines, cutoff=None):
     """Extract explicit watchdog/steward alert outcomes since cutoff (no substring heuristics)."""
     alerts = []
     for line in lines:
-        if not line:
+        if not isinstance(line, str) or '"workflow"' not in line:
             continue
         try:
             row = json.loads(line)
@@ -304,20 +305,21 @@ def parse_workflow_alerts(lines, cutoff=None):
         workflow = str(row.get("workflow") or "")
         if not workflow.startswith(("watchdog", "steward")):
             continue
-        ts = parse_time(row.get("utc") or row.get("ts"))
-        if cutoff is not None and (ts is None or ts < cutoff):
+        ts = row.get("utc") or row.get("ts")
+        dt = parse_time(ts)
+        if dt is None or (cutoff is not None and dt < cutoff):
             continue
         outcome = str(row.get("outcome") or "").lower()
         if outcome not in ALERT_OUTCOMES:
             continue
         alerts.append({
-            "ts": row.get("utc") or row.get("ts") or "",
+            "ts": ts, "dt": dt,
             "workflow": workflow,
             "action": str(row.get("action") or row.get("stage") or ""),
             "outcome": str(row.get("outcome") or ""),
             "detail": short_line(row.get("detail") or row.get("reason") or row.get("summary") or "", 140),
         })
-    alerts.sort(key=lambda r: r["ts"], reverse=True)
+    alerts.sort(key=lambda r: r["dt"], reverse=True)
     return alerts
 
 
@@ -428,6 +430,18 @@ def connect_ro(db_path):
     return con
 
 
+def coordinator_thread_id(agent_ops_dir):
+    """Use a valid Coordinator override, then the agent-ops file, or an empty ID."""
+    env = os.environ.get("AGENT_COORDINATOR_THREAD_ID", "").strip()
+    if THREAD_ID.fullmatch(env):
+        return env
+    try:
+        found = (Path(agent_ops_dir) / "coordinator-thread-id").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    return found if THREAD_ID.fullmatch(found) else ""
+
+
 def load_steward_ids(agent_ops_dir):
     path = Path(agent_ops_dir) / "steward-threads.json"
     try:
@@ -447,7 +461,7 @@ def _last_message_text(con, thread_id):
         SELECT json_extract(payload_json, '$.text')
         FROM orchestration_v2_projection_messages
         WHERE thread_id = ? AND role = 'assistant'
-        ORDER BY created_at DESC
+        ORDER BY julianday(created_at) DESC
         LIMIT 1
         """,
         (thread_id,),
@@ -549,7 +563,6 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                 LEFT JOIN projection_projects p ON p.project_id = t.project_id
                 WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
                   AND ({settled_at}) IS NULL
-                ORDER BY julianday(t.updated_at) DESC
                 """
             ).fetchall()
 
@@ -688,13 +701,14 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                 if ended_dt is None or ended_dt < cutoff:
                     continue
                 res = _workflow_result(result_json) or {}
+                key, outcome, choice = res.get("key"), res.get("outcome"), res.get("choice")
                 decisions_ended.append({
                     "runId": rid,
                     "title": title or rid,
                     "status": status,
-                    "key": res.get("key") or "",
-                    "outcome": res.get("outcome") or status,
-                    "choice": res.get("choice") or "",
+                    "key": key if isinstance(key, str) else "",
+                    "outcome": outcome if isinstance(outcome, str) else "",
+                    "choice": choice if isinstance(choice, str) else "",
                     "endedAt": ended_at,
                 })
 
@@ -741,67 +755,24 @@ def read_actions(actions_path, cutoff=None, *, include_refusals=True):
         return parse_actions_lines([]), "actions.jsonl: %s" % error
 
 
-def _tail_lines(path, cutoff=None, chunk_size=262144):
-    """Read lines from an append-only UTC JSONL file, stopping once past cutoff."""
-    with open(path, "rb") as handle:
-        handle.seek(0, os.SEEK_END)
-        pos = handle.tell()
-        if pos <= chunk_size or cutoff is None:
-            handle.seek(0)
-            return handle.read().decode("utf-8", errors="replace").splitlines()
-        chunks = []
-        remainder = b""
-        while pos > 0:
-            read_size = min(chunk_size, pos)
-            pos -= read_size
-            handle.seek(pos)
-            buf = handle.read(read_size) + remainder
-            lines = buf.split(b"\n")
-            remainder = lines.pop(0) if pos > 0 else b""
-            chunks.append(lines)
-            for raw in lines:
-                if not raw:
-                    continue
-                try:
-                    obj = json.loads(raw)
-                except ValueError:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                ts = parse_time(obj.get("utc") or obj.get("ts"))
-                if ts is not None:
-                    if ts < cutoff:
-                        out = []
-                        for part in reversed(chunks):
-                            out.extend(x.decode("utf-8", errors="replace") for x in part)
-                        return out
-                    break
-        if remainder:
-            chunks.append([remainder])
-        out = []
-        for part in reversed(chunks):
-            out.extend(x.decode("utf-8", errors="replace") for x in part)
-        return out
-
-
 def read_workflow_alerts(workflows_path, cutoff=None):
-    """Read workflows.jsonl alerts. Returns (alerts_list, error_or_None)."""
-    path = Path(workflows_path)
-    if not path.exists():
-        return [], None
+    """Scan all workflow records because alerts can arrive out of order."""
     try:
-        lines = _tail_lines(path, cutoff)
-    except OSError as error:
+        with Path(workflows_path).open(encoding="utf-8") as lines:
+            return parse_workflow_alerts(lines, cutoff), None
+    except FileNotFoundError:
+        return [], None
+    except (OSError, UnicodeDecodeError) as error:
         return [], "workflows.jsonl: %s" % error
-    return parse_workflow_alerts(lines, cutoff), None
 
 
 def read_state_fyis(state_md_path):
     """Read `## Unsent FYIs` and mtime from STATE.md strictly read-only."""
     path = Path(state_md_path)
     try:
-        stat_res = path.stat()
-        text = path.read_text(encoding="utf-8")
+        with path.open(encoding="utf-8") as handle:
+            stat_res = os.fstat(handle.fileno())
+            text = handle.read()
     except FileNotFoundError:
         return {"fyis": [], "mtime": None, "error": None}
     except (OSError, UnicodeDecodeError) as error:

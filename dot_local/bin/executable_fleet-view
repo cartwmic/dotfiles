@@ -736,11 +736,7 @@ def gather_sqlite(now, db_path, show_all=False):
     """Fast all-project read via workflow_clients/fleet_sources.py (statev2.sqlite?mode=ro + actions.jsonl)."""
     if not Path(db_path).is_file():
         raise Failure("statev2.sqlite missing: %s" % db_path)
-    coordinator = None
-    try:
-        coordinator = (state_dir() / "coordinator-thread-id").read_text(encoding="utf-8").strip() or None
-    except OSError:
-        pass
+    coordinator = fs.coordinator_thread_id(state_dir()) or None
     steward_ids, stewards_error = fs.load_steward_ids(state_dir())
     cutoff = now - WINDOW
     try:

@@ -49,6 +49,12 @@ class FleetSourcesPure(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     fs.parse_since(bad, NOW)
 
+    def test_utc_conversion_outside_datetime_range_is_invalid(self):
+        raw = "0001-01-01T00:00:00+01:00"
+        self.assertIsNone(fs.parse_time(raw))
+        with self.assertRaises(ValueError):
+            fs.parse_since(raw, NOW)
+
     def test_is_lead_thread_is_purely_structural_and_filters_non_leads(self):
         ok = {"createdBy": "agent", "lineage": {"parentThreadId": None}}
         for tid in ("mcp:launch:ag", "mcp:codex-1", "thread:deadbeef", "thread:s1234"):
@@ -58,11 +64,6 @@ class FleetSourcesPure(unittest.TestCase):
         self.assertFalse(fs.is_lead_thread("wf-1", {"createdBy": "system", "lineage": {"parentThreadId": None}}))
         self.assertFalse(fs.is_lead_thread("mcp:user", {"createdBy": "user", "lineage": {"parentThreadId": None}}))
         self.assertFalse(fs.is_lead_thread("mcp:child", {"createdBy": "agent", "lineage": {"parentThreadId": "mcp:parent"}}))
-
-    def test_workflow_results_accept_only_json_objects(self):
-        self.assertEqual(fs._workflow_result('{"outcome":"completed"}'), {"outcome": "completed"})
-        for value in (None, "bad", "[1]", "true", "42", '"text"'):
-            self.assertIsNone(fs._workflow_result(value))
 
     def test_idle_excludes_work_waits_and_pending_tasks(self):
         self.assertTrue(fs.is_idle_thread({"status": "completed"}))
@@ -79,26 +80,9 @@ class FleetSourcesPure(unittest.TestCase):
         self.assertFalse(fs.is_parked_lead({"updatedAt": old, "status": "completed", "pullRequests": []}, NOW, has_active_run=True))
         self.assertFalse(fs.is_parked_lead({"updatedAt": "2026-12-20T13:00:00Z", "status": "completed", "pullRequests": []}, NOW))
 
-    def test_only_background_task_objects_keep_a_thread_busy(self):
-        agent = {"kind": "agent"}
-        for raw, expected in (([None], []), ("bad", []), ([agent], [agent]), ([None, agent], [agent])):
-            with self.subTest(raw=raw):
-                thread = fs._thread_dict("t", "Lead", NOW_ISO, NOW_ISO, {"pendingBackgroundTasks": raw}, "", "completed")
-                self.assertEqual(thread["pendingBackgroundTasks"], expected)
-                self.assertEqual(fs.is_idle_thread(thread), not expected)
-
     def test_non_list_pull_requests_are_empty(self):
         for raw in (123, True):
             self.assertEqual(fs.normalize_prs(raw), [])
-
-    def test_open_count_accepts_only_nonnegative_integers_and_keeps_numbered_snapshots(self):
-        for count, expected in ((True, 0), (-1, 0), ("3", 0), (2, 2), (None, 0)):
-            with self.subTest(count=count):
-                payload = {"openPullRequestCount": count}
-                for prs in ([], [pr_obj("o/r", 1)]):
-                    payload["pullRequests"] = prs
-                    thread = fs._thread_dict("t", "Lead", NOW_ISO, NOW_ISO, payload, "", "completed")
-                    self.assertEqual(thread["openPullRequestCount"], max(expected, len(prs)))
 
     def test_actions_counts_land_and_override_receipts_and_clears_stale_refusal(self):
         cutoff = NOW - datetime.timedelta(hours=24)
@@ -292,6 +276,10 @@ class EndToEnd(unittest.TestCase):
         add_thread(con, "mcp:codex-lead", "p-hq", "Codex active lead", "codex", "2026-12-20T13:00:00Z", msg="All good.")
         add_thread(con, "mcp:parked-lead", "p-hq", "Parked 3d lead", "seat-lead", "2026-12-17T10:00:00Z", msg="Parked.")
         add_thread(con, "mcp:run-lead", "p-hq", "Old linked run lead", "codex", "2026-12-17T08:00:00Z", msg="Waiting on run.")
+        con.execute("INSERT INTO fixture_rows VALUES ('message', ?)", (json.dumps({
+            "thread_id": "mcp:run-lead", "role": "assistant", "created_at": "2026-12-17T09:00:00+02:00",
+            "payload_json": json.dumps({"text": "Earlier message."}),
+        }),))
         add_thread(con, "mcp:closed-lead", "p-hq", "Closed lead", "codex", "2026-12-20T12:00:00Z", settled_at="2026-12-20T12:00:00Z", msg="Done.")
         # Non-UTC offset: 2026-12-19T13:30:00-01:00 == 2026-12-19T14:30:00Z (inside 24h window from 2026-12-20T14:00:50Z).
         add_thread(con, "mcp:tz-closed-lead", "p-hq", "Offset closed lead", "codex", "2026-12-19T13:30:00-01:00", settled_at="2026-12-19T13:30:00-01:00", msg="TZ done.")
@@ -310,12 +298,13 @@ class EndToEnd(unittest.TestCase):
         con.close()
 
         (cls.coord / "actions.jsonl").write_text("\n".join([
-            json.dumps({"ts": "2026-12-20T11:00:00Z", "change_id": "m1", "action": "land", "stage": "result", "outcome": "merged", "repo": "cartwmic/dotfiles", "prs": [2063], "merge_sha": "d" * 40}),
-            json.dumps({"ts": "2026-12-20T12:00:00Z", "change_id": "r1", "action": "land", "stage": "result", "outcome": "refused", "repo": "cartwmic/dotfiles", "prs": [2064], "failed_stage": "review", "reason": "Address review findings for #2064: astra extras"}),
+            json.dumps({"ts": "2026-12-20T11:00:00Z", "change_id": "m1", "run": "merge-run", "action": "land", "stage": "result", "outcome": "merged", "repo": "cartwmic/dotfiles", "prs": [2063], "merge_sha": "d" * 40}),
+            json.dumps({"ts": "2026-12-20T12:00:00Z", "change_id": "r1", "run": "refusal-run", "action": "land", "stage": "result", "outcome": "refused", "repo": "cartwmic/dotfiles", "prs": [2064], "failed_stage": "review", "reason": "Address review findings for #2064: astra extras"}),
         ]) + "\n", encoding="utf-8")
 
         cls.env = {
             **os.environ,
+            "AGENT_COORDINATOR_THREAD_ID": "",
             "XDG_STATE_HOME": str(cls.tmp / "state"),
             "FLEET_VIEW_T3_DB": str(cls.db),
             "FLEET_VIEW_STATE": str(cls.ops),
@@ -338,6 +327,57 @@ class EndToEnd(unittest.TestCase):
         for p in (self.ops / "fleet.jsonl", self.ops / "decision-cli.jsonl", self.state_md):
             if p.exists():
                 p.unlink()
+
+    def read_thread(self, **fields):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "thread.sqlite"
+            con = make_db(path)
+            add_thread(con, "t", "p-hq", "Lead", "codex", NOW_ISO, **fields)
+            con.commit()
+            con.close()
+            return fs.read_threads_db(path, NOW)["threads"][0]
+
+    def test_only_background_task_objects_keep_a_thread_busy(self):
+        agent = {"kind": "agent"}
+        for raw, expected in (([None], []), ("bad", []), ([agent], [agent]), ([None, agent], [agent])):
+            with self.subTest(raw=raw):
+                thread = self.read_thread(pendingBackgroundTasks=raw)
+                self.assertEqual(thread["pendingBackgroundTasks"], expected)
+                self.assertEqual(fs.is_idle_thread(thread), not expected)
+
+    def test_open_count_accepts_only_nonnegative_integers_and_keeps_numbered_snapshots(self):
+        for count, expected in ((True, 0), (-1, 0), ("3", 0), (2, 2), (None, 0)):
+            with self.subTest(count=count):
+                for prs in ([], [pr_obj("o/r", 1)]):
+                    thread = self.read_thread(openPullRequestCount=count, prs=prs)
+                    self.assertEqual(thread["openPullRequestCount"], max(expected, len(prs)))
+
+    def test_workflow_results_accept_only_json_objects(self):
+        path = self.tmp / "results.sqlite"
+        con = make_db(path)
+        values = ['{"outcome":"completed"}', None, "bad", "[1]", "true", "42", '"text"']
+        for i, value in enumerate(values):
+            con.execute("INSERT INTO fixture_rows VALUES ('workflow_run', ?)", (json.dumps({
+                "run_id": str(i), "workflow": "change", "status": "running", "result_json": value,
+            }),))
+        add_workflow(con, "bad", "decision", "Question", "completed", NOW_ISO, ended_at=NOW_ISO,
+                     result={"key": ["bad"], "outcome": {"bad": True}, "choice": ["bad"]})
+        con.commit()
+        con.close()
+        db = fs.read_threads_db(path, NOW)
+        results = {r["runId"]: r["result"] for r in db["active_runs"]}
+        self.assertEqual(results.pop("0"), {"outcome": "completed"})
+        self.assertEqual(results, {str(i): None for i in range(1, len(values))})
+        decision, = db["decisions_ended"]
+        self.assertEqual((decision["key"], decision["outcome"], decision["choice"]), ("", "", ""))
+
+    def test_fleet_excludes_agent_coordinator_identified_only_by_environment(self):
+        env = dict(self.env, FLEET_VIEW_STATE=str(self.tmp / "no-registry"), AGENT_COORDINATOR_THREAD_ID="coord-1")
+        result = inproc.run_script(FLEET_VIEW, env=env, isolated=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = json.loads((self.ops / "fleet.jsonl").read_text())
+        self.assertNotIn("coord-1", row["open_ids"])
+        self.assertIn("mcp:ag-lead", row["open_ids"])
 
     def test_settling_during_a_read_cannot_put_a_lead_in_both_lists(self):
         path = self.tmp / "snapshot.sqlite"
@@ -503,7 +543,9 @@ class EndToEnd(unittest.TestCase):
         rec = json.loads((self.ops / "decision-cli.jsonl").read_text(encoding="utf-8").splitlines()[-1])
         self.assertEqual((rec["mode"], rec["outcome"], rec["exit"], rec["since"], rec["source_errors"]), ("deterministic", "ok", 0, "24 hours ago", []))
         self.assertEqual(rec["counts"]["landed"], 1)
-        self.assertEqual(rec["ids"]["landed"], ["m1"])
+        self.assertEqual(rec["ids"]["landed"], [{"change_id": "m1", "run": "merge-run", "action": "land"}])
+        self.assertEqual(rec["ids"]["refused"], [{"change_id": "r1", "run": "refusal-run", "action": "land"}])
+        self.assertNotIn("astra extras", json.dumps(rec))
         self.assertEqual(rec["ids"]["decisions"], [
             {"runId": "dec-ended-1", "choice": "approve", "outcome": "answered", "status": "completed"}])
         self.assertNotIn("Ship it?", json.dumps(rec))
@@ -525,6 +567,25 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual((rec["counts"]["fyis_read"], rec["counts"]["fyis_displayed"]), (1, 0))
         self.assertEqual(rec["ids"]["fyis_read"], [fs.fyi_id("Check backup job")])
         self.assertEqual(rec["ids"]["fyis_displayed"], [])
+
+    def test_digest_finds_out_of_order_alerts_and_sorts_by_utc(self):
+        state = self.tmp / "alerts"
+        ops = state / "agent-ops"
+        ops.mkdir(parents=True)
+        newer = dict(ts="2026-12-20T13:00:00Z", workflow="watchdog-hourly", action="check", outcome="alerted")
+        older = dict(ts="2026-12-20T14:30:00+02:00", workflow="steward-x", action="scan", outcome="failed")
+        stale = json.dumps(dict(older, ts="2026-12-17T10:00:00Z"))
+        # Older entries fill more than a chunk between the two in-window alerts.
+        lines = [json.dumps(older), *([stale] * 3000), json.dumps(dict(newer, detail="private detail"))]
+        (ops / "workflows.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        env = dict(self.env, XDG_STATE_HOME=str(state))
+        result = inproc.run_script(DIGEST, "--since", "2h", env=env, isolated=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("**Watchdog & stewards (2)**\n- watchdog-hourly (alerted): private detail\n- steward-x (failed)", result.stdout)
+        row = json.loads((self.ops / "decision-cli.jsonl").read_text())
+        self.assertEqual(row["ids"]["alerts"], [newer, older])
+        self.assertEqual(row["counts"]["alerts"], 2)
+        self.assertNotIn("private detail", json.dumps(row))
 
     def test_note_rounded_to_cutoff_is_displayed_and_logged_as_fresh(self):
         self.state_md.write_text("## Unsent FYIs\n- Boundary note\n")

@@ -21,9 +21,10 @@ Each call appends one telemetry JSON line to DECISION_CLI_LOG (default: agent-op
 under XDG_STATE_HOME). Each row has id, ts (UTC), cmd, action, mode, since, outcome, exit
 and duration_ms. LLM mode records t3_exit and t3_reply (status only). Deterministic reads add:
   source_errors   array of read errors, empty on success
-  ids             landed/refused change IDs, closed_leads thread IDs,
+  ids             landed/refused as {change_id, run, action}, closed_leads thread IDs,
                   decisions as {runId, choice, outcome, status},
-                  alerts as {workflow, outcome}, fyis_read and fyis_displayed as 8-hex note IDs
+                  alerts as {ts, workflow, action, outcome},
+                  fyis_read and fyis_displayed as 8-hex note IDs
   counts          integer length of each corresponding ids array
   state_mtime     UTC ISO-8601 time of STATE.md, or null if unavailable
   state_age_seconds, state_older_than_window   integer age and boolean before-cutoff flag,
@@ -37,7 +38,6 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import signal
 import subprocess
 import sys
@@ -46,7 +46,6 @@ import uuid
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_TIMEOUT = 0, 1, 64, 124
 PROG = "coordinator-digest"
-THREAD_ID = re.compile(r"[A-Za-z0-9._:-]{1,200}")
 TIMED_OUT = "Coordinator did not answer; nothing was posted."
 
 
@@ -155,23 +154,6 @@ def digest_reply(code, obj):
     return reply if isinstance(reply, str) and reply.strip() else None
 
 
-def valid_thread(value):
-    return bool(THREAD_ID.fullmatch(value))
-
-
-def coordinator_thread_id():
-    """The Coordinator's thread id, found as ask-owner.ts finds it: AGENT_COORDINATOR_THREAD_ID, else the agent-ops file. "" when neither is valid."""
-    env = os.environ.get("AGENT_COORDINATOR_THREAD_ID", "").strip()
-    if valid_thread(env):
-        return env
-    try:
-        with open(os.path.join(state_dir(), "coordinator-thread-id"), encoding="utf-8") as handle:
-            found = handle.read().strip()
-    except OSError:
-        return ""
-    return found if valid_thread(found) else ""
-
-
 def kill_group(proc):
     """Kill t3's whole process group (t3 and anything it started), reap t3, and close our pipe ends. A group that is already gone is fine.
     It waits for t3 only, not for the pipes to reach EOF: a grandchild that left the group and still holds the pipes open cannot hold
@@ -189,7 +171,7 @@ def kill_group(proc):
 
 def do_deterministic_digest(call, args, fs, now, cutoff):
     ops = Path(state_dir())
-    cid = coordinator_thread_id() or None
+    cid = fs.coordinator_thread_id(ops) or None
     stewards, steward_err = fs.load_steward_ids(ops)
     source_errors = []
     if steward_err:
@@ -227,12 +209,13 @@ def do_deterministic_digest(call, args, fs, now, cutoff):
     quiet = None if source_errors else fs.digest_is_quiet(cutoff, now, **digest)
     notes = [f["id"] for f in state_info["fyis"]]
     ids = {
-        "landed": [r["change_id"] for r in actions["merged"]],
-        "refused": [r["change_id"] for r in actions["refused"]],
+        "landed": [{"change_id": r["change_id"], "run": r["run"], "action": r["action"]} for r in actions["merged"]],
+        "refused": [{"change_id": r["change_id"], "run": r["run"], "action": r["action"]} for r in actions["refused"]],
         "closed_leads": [l["threadId"] for l in closed_leads],
         "decisions": [{"runId": d["runId"], "choice": d["choice"], "outcome": d["outcome"], "status": d["status"]}
                       for d in decisions],
-        "alerts": [{"workflow": a["workflow"], "outcome": a["outcome"]} for a in alerts],
+        "alerts": [{"ts": a["ts"], "workflow": a["workflow"], "action": a["action"], "outcome": a["outcome"]}
+                   for a in alerts],
         "fyis_read": notes,
         "fyis_displayed": notes if quiet is False else [],
     }
@@ -254,9 +237,8 @@ def do_deterministic_digest(call, args, fs, now, cutoff):
     return call.finish(EXIT_OK, "ok")
 
 
-def do_llm_digest(call, args):
-    call.rec.update(action="digest", mode="llm", since=args.since)
-    thread = coordinator_thread_id()
+def do_llm_digest(call, args, fs):
+    thread = fs.coordinator_thread_id(state_dir())
     if not thread:
         return fail(call, "no Coordinator thread id: set AGENT_COORDINATOR_THREAD_ID, or write it to the agent-ops coordinator-thread-id file")
     message = "Digest please: your FYIs since %s. Reply with one digest.\n" % args.since
@@ -294,15 +276,15 @@ def main(argv=None):
         args = build_parser().parse_args(argv)
     except Usage as error:
         return usage(call, str(error))
-    if args.ask_coordinator:
-        return do_llm_digest(call, args)
-    call.rec.update(action="digest", mode="deterministic", since=args.since)
+    call.rec.update(action="digest", mode="llm" if args.ask_coordinator else "deterministic", since=args.since)
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "share/agent-harness/workflow_clients"))
         import fleet_sources as fs
     except ImportError as error:
         call.rec["source_errors"] = ["fleet_sources: %s" % error]
         return fail(call, "could not load fleet_sources: %s" % error)
+    if args.ask_coordinator:
+        return do_llm_digest(call, args, fs)
     fixed_now = os.environ.get("COORDINATOR_DIGEST_NOW")
     now = fs.parse_time(fixed_now) if fixed_now else datetime.datetime.now(datetime.timezone.utc)
     if now is None:
