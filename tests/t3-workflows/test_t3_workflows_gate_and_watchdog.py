@@ -55,6 +55,45 @@ for (const other of ['source-error ledger: thread show timed out', 'source-error
 console.log(JSON.stringify({ok:true}));
 """)
 
+    def test_fresh_ledger_thread_timeouts_stay_quiet_until_a_workflow_fails(self):
+        run_harness("watchdog-ledger-thread-timeout", WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+fs.writeFileSync(verdictFile, JSON.stringify({...okVerdict,severity:'info',recommended_action:'ack'}));
+process.env.WATCHDOG_LEDGER_BIN = fakeBin('ledger', `case "$2" in
+  workstreams) echo '[{"name":"waiting","pane":"t3:slow"}]' ;;
+  asks) echo '[]' ;;
+  *) exit 1 ;; esac`);
+const t3 = fakeBin('slow-thread', `[ "$1 $2" = "thread show" ] || exit 1
+exec sleep 30`);
+process.env.WATCHDOG_T3_BIN = t3;
+// execFile owns this timer. Shorten only the stand-in's deadline and let Node kill the child.
+const cp = require('node:child_process');
+const execFile = cp.execFile;
+const before = sends().length;
+try {
+  cp.execFile = (bin, args, opts, cb) => execFile(bin, args,
+    bin === t3 ? {...opts,timeout:Math.min(opts.timeout,100)} : opts, cb);
+  for (const tick of [1,2]) {
+    same((await runAsync(WD, {})).result.outcome, 'info-logged', 'timeout tick '+tick);
+    const scan = script.journal['scan-recent-logs'];
+    same([scan.sourceErrors,scan.details], [1,'source-error thread-read ledger:waiting: thread show timed out'], 'scanner evidence');
+  }
+  same([asks.length,sends().length-before], [0,0], 'no cards or notices for timeouts alone');
+  fs.appendFileSync(wfLog, JSON.stringify({utc:iso(1000),workflow:'change',outcome:'turn-failed'})+'\n');
+  same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'mixed failure alerts');
+  const mixed = script.journal['scan-recent-logs'];
+  const triage = script.journal['semantic-triage'];
+  same([triage.severity,triage.action], ['info','ack'], 'mixed failure alerts even with informational triage');
+  same([mixed.sourceErrors,mixed.workflowFailures], [1,1], 'timeout and workflow failure');
+  same(asks.map(a => a.name), ['watchdog-alert'], 'one card');
+  same(sends().slice(before).map(s => s.args[2]), ['coord-thread'], 'one Coordinator notice');
+} finally {
+  cp.execFile = execFile;
+}
+""" + WATCHDOG_END)
+
     def test_ledger_timeout_ticks_log_info_but_mixed_and_escalated_scans_alert(self):
         run_harness("ledger-timeout-ticks", WATCHDOG_SETUP + r"""
 reset();
