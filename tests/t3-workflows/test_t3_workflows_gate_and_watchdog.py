@@ -216,6 +216,28 @@ for (const steps of [undefined,null,{}]) assert.throws(() => skip({run:waiting,s
 assert.throws(() => skip({run:waiting,steps:[]}), /scan details/);
 same(skip({run:{...waiting,workflow:'other'},steps:[]}), 'different workflow', 'unrelated run');
 same(skip({run:{...waiting,status:'completed'},steps:[]}), 'run no longer waiting', 'completed run');
+const original = {enabled:true, errorsLastHour:0, workflowFailures:1, crashedRuns:0, notifyFailures:0,
+  traceErrors:0, planeSyncFailures:0, planeSyncStale:0, linksExpiring:0, missedWakes:0, incompleteApprovals:0,
+  candidateCount:1, details:'failure'};
+const fingerprint = watchdogMod.alertFingerprint('1 workflow failure in the latest watchdog scan', ['failure']);
+const compare = result => watchdogMod.legacySkipReason({run:waiting,steps:[{name:'scan-recent-logs',result}]}, fingerprint);
+same(compare(original), undefined, 'old scans omit optional counts');
+for (const bad of [null,[],42,{...original,details:42}]) assert.throws(() => compare(bad), /scan details/);
+const required = Object.keys(original).filter(key => typeof original[key] === 'number');
+const optional = ['mainAlerts','stalledThreads','threadCheckFailures','orphanSubagents','stewardFaults',
+  'sourceErrors','livenessSources','livenessItems','livenessFlagged','readbackFailures',
+  'cardReadbackFailures','cardNoticeFailures','noticeCut'];
+for (const key of required) {
+  const missing = {...original};
+  delete missing[key];
+  assert.throws(() => compare(missing), new RegExp(key));
+}
+for (const key of optional) same(compare({...original,[key]:undefined}), undefined, key+' defaults to zero');
+for (const key of [...required,...optional]) {
+  for (const value of [null,'1',true,NaN,Infinity,{},[]]) {
+    assert.throws(() => compare({...original,[key]:value}), new RegExp(key));
+  }
+}
 console.log(JSON.stringify({ok:true}));
 """)
 
@@ -253,6 +275,8 @@ same(wdRows().at(-1).matchedRunId, 'matching', 'matching run logged');
 await check('malformed question before a match', [42,matching]);
 const pair = [legacy('first'),legacy('matching')];
 await check('failed first lookup before a match', pair);
+fs.writeFileSync(showFile, JSON.stringify({...saved,steps:[{name:'scan-recent-logs',result:{...scan,mainAlerts:null}}]}));
+await check('null mainAlerts before a match', pair);
 for (const run of [{workflow:' ',status:'waiting'},{workflow:WD,status:''}]) {
   fs.writeFileSync(showFile, JSON.stringify({...saved,run}));
   await check('blank run field before a match '+JSON.stringify(run), pair);

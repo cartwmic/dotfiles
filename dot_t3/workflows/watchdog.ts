@@ -583,10 +583,43 @@ export function legacySkipReason(shown: unknown, fingerprint: string): string | 
   if (!Array.isArray(steps)) throw Error("expected an array of steps");
   if (run.workflow !== "watchdog-hourly") return "different workflow";
   if (run.status !== "waiting") return "run no longer waiting";
-  const saved = steps.find(s => s?.name === "scan-recent-logs")?.result;
-  if (typeof saved?.details !== "string") throw Error("missing scan details");
-  const details = saved.details ? saved.details.split("\n") : [];
-  const summary = summarizeCandidates({ ...saved, details, agentCheckErrors: saved.errorsLastHour,
-    mainAlerts: saved.mainAlerts ?? 0, cardReadbackFailures: saved.cardReadbackFailures ?? 0 });
-  if (alertFingerprint(summary, details) !== fingerprint) return "different scan";
+  const saved: unknown = steps.find(s => s?.name === "scan-recent-logs")?.result;
+  if (!isRecord(saved) || typeof saved.details !== "string") throw Error("missing scan details");
+  // Older journals can omit optional counts. A present but invalid count makes the scan unreadable.
+  const count = (key: string, fallback?: number): number => {
+    const value = saved[key] === undefined ? fallback : saved[key];
+    if (typeof value !== "number" || !Number.isFinite(value)) throw Error(`invalid scan count: ${key}`);
+    return value;
+  };
+  // These journal totals are not themselves signals.
+  count("candidateCount");
+  count("noticeCut", 0);
+  const found: Candidates = {
+    agentCheckErrors: count("errorsLastHour"),
+    workflowFailures: count("workflowFailures"),
+    crashedRuns: count("crashedRuns"),
+    notifyFailures: count("notifyFailures"),
+    traceErrors: count("traceErrors"),
+    planeSyncFailures: count("planeSyncFailures"),
+    planeSyncStale: count("planeSyncStale"),
+    linksExpiring: count("linksExpiring"),
+    missedWakes: count("missedWakes"),
+    incompleteApprovals: count("incompleteApprovals"),
+    mainAlerts: count("mainAlerts", 0),
+    stalledThreads: count("stalledThreads", 0),
+    threadCheckFailures: count("threadCheckFailures", 0),
+    orphanSubagents: count("orphanSubagents", 0),
+    stewardFaults: count("stewardFaults", 0),
+    sourceErrors: count("sourceErrors", 0),
+    livenessSources: count("livenessSources", 0),
+    livenessItems: count("livenessItems", 0),
+    livenessFlagged: count("livenessFlagged", 0),
+    readbackFailures: count("readbackFailures", 0),
+    cardReadbackFailures: count("cardReadbackFailures", 0),
+    cardNoticeFailures: count("cardNoticeFailures", 0),
+    details: saved.details ? saved.details.split("\n") : [],
+    threadCheckStreak: 0, threadsInfo: "", stewardsInfo: "", sourceStatus: "",
+    quietInfo: "", quietThreads: 0, quietToJudge: 0, quietItems: [], quietLeft: [],
+  };
+  if (alertFingerprint(summarizeCandidates(found), found.details) !== fingerprint) return "different scan";
 }
