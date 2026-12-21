@@ -247,16 +247,16 @@ class SourceSliceTest(unittest.TestCase):
         self.assertEqual(files, {"dot_config/mise/config.toml"})
 
     def test_keep_adds_a_source_file(self):
-        root = source_slice.source_for("{{ .profile }}", keep=["dot_zshenv.tmpl"])
-        self.assertTrue((root / "dot_zshenv.tmpl").is_file())
+        root = source_slice.source_for("{{ .profile }}", keep=["dot_zshenv"])
+        self.assertTrue((root / "dot_zshenv").is_file())
 
     def test_each_call_gets_its_own_answer_so_keep_and_changes_do_not_carry_over(self):
         """closure works a text out once per process: a later call still gets only what the text reaches."""
         text = '{{ include "dot_config/mise/config.toml" }}'
-        source_slice.source_for(text, keep=["dot_zshenv.tmpl"])
+        source_slice.source_for(text, keep=["dot_zshenv"])
         files = source_slice.closure(text)
         self.assertEqual(files, {"dot_config/mise/config.toml"})
-        files.add("dot_zshenv.tmpl")
+        files.add("dot_zshenv")
         self.assertEqual(source_slice.closure(text), {"dot_config/mise/config.toml"})
 
 

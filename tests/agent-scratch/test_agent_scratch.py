@@ -18,9 +18,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
-import zsh_startup  # noqa: E402
 import inproc  # noqa: E402
 ENV_FILE = ROOT / "dot_config/agent-scratch/workshop.env"
+ZSHENV = ROOT / "dot_zshenv"
 CREATE = ROOT / "run_onchange_after_81_agent_scratch_workshop.sh"
 MOVE = ROOT / "dot_local/user_scripts/executable_agent_tmp_move.py"
 ZSH = shutil.which("zsh")
@@ -37,7 +37,7 @@ class EnvFileTest(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp(prefix="agent-scratch-"))
         self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
-        (self.home / ".zshenv").write_text(zsh_startup.render("zshenv"))
+        shutil.copy(ZSHENV, self.home / ".zshenv")
 
     def deploy_env_file(self):
         d = self.home / ".config/agent-scratch"
@@ -100,7 +100,7 @@ class EnvFileTest(unittest.TestCase):
         self.assertEqual((r.stdout, r.stderr, r.returncode), ("unset", "", 0))
 
     def test_zshenv_has_one_guarded_source_line(self):
-        lines = [ln for ln in zsh_startup.render("zshenv").splitlines() if "workshop.env" in ln and not ln.startswith("#")]
+        lines = [ln for ln in ZSHENV.read_text().splitlines() if "workshop.env" in ln and not ln.startswith("#")]
         self.assertEqual(lines, ['[ -f "$HOME/.config/agent-scratch/workshop.env" ] && . "$HOME/.config/agent-scratch/workshop.env"'])
 
 

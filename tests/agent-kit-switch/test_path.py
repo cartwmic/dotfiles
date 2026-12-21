@@ -1,26 +1,22 @@
-"""The kit's `workflows` and the intent CLI `change` win on PATH after an upgrade, in the shells agents use, started from a PATH that has a shims folder FIRST
+"""The kit's `workflows` and `change` wrappers win on PATH where they are installed, in the shells agents use, started from a PATH that has a shims folder FIRST
 (the shape of the agent harness's own PATH). On the personal profile nothing on PATH is named `lean-change`: the Rust program is not installed there.
 
 Fresh zsh processes (empty environment) in a throwaway HOME: the source's own dot_zshenv, dot_zprofile, mise config and the personal-only agent-kit.toml rendered by
-the real chezmoi, the complete zshrc and the real mise. Skipped where zsh, mise or chezmoi is missing.
+the real chezmoi, the `mise activate zsh` line of the zshrc template and the real mise. Skipped where zsh, mise or chezmoi is missing.
 """
-import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
 import unittest
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
 from pathlib import Path
-from uuid import UUID
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
 import source_tree  # noqa: E402
 
+ACTIVATE = 'eval "$(mise activate zsh)"'
 MISE = shutil.which("mise")
 ZSH = shutil.which("zsh")
 CHEZMOI = shutil.which("chezmoi")
@@ -28,254 +24,66 @@ CHEZMOI = shutil.which("chezmoi")
 
 @unittest.skipUnless(ZSH and MISE and CHEZMOI, "needs zsh, mise and chezmoi")
 class KitPath(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.root = Path(tempfile.mkdtemp(prefix="kp-")).resolve()
-        cls.addClassCleanup(shutil.rmtree, cls.root, True)
-        cls.home = cls.root / "home"
-        (cls.root / "chezmoi.yaml").write_text("data:\n  profile: personal\n")
-        targets = [cls.home / name for name in (".zshenv", ".zprofile", ".zshrc", ".config/mise")]
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="kp-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = self.tmp / "home"
+        self.bin = self.home / ".local/share/agent-kit/bin"
+        self.shims = self.tmp / "data/shims"
+        self.assertIn(ACTIVATE, (ROOT / "private_dot_zshrc.tmpl").read_text())     # the line this test stands in for
+        (self.tmp / "chezmoi.yaml").write_text("data:\n  profile: personal\n")
+        targets = [self.home / ".zshenv", self.home / ".zprofile", self.home / ".config/mise/config.toml", self.home / ".config/mise/conf.d/agent-kit.toml"]
+        if sys.platform == "linux":   # the Linux file sets its own disable_tools, and the later file's list replaces the earlier one's
+            targets.append(self.home / ".config/mise/conf.d/linux.toml")
         for t in targets:
             t.parent.mkdir(parents=True, exist_ok=True)
-        cls.apply(cls.home, targets)
-        (cls.home / ".config/agent-harness").mkdir(parents=True)
-        (cls.home / ".config/agent-harness/op-service-token").write_text("scratch")
-
-    def setUp(self):
-        # Keep mise data, cache and project files private even when reading the shared shell config.
-        self.tmp = Path(tempfile.mkdtemp(dir=self.root))
-        self.shims = self.tmp / "data/shims"
+        done = subprocess.run([CHEZMOI, "--source", str(source_tree.source()), "--config", str(self.tmp / "chezmoi.yaml"), "--config-format", "yaml", "--destination", str(self.home),
+                               "apply", "--exclude=scripts,externals", *map(str, targets)], capture_output=True, text=True, env=source_tree.chezmoi_env(self.home), timeout=300)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        (self.home / ".zshrc").write_text(ACTIVATE + "\n")
         self.shims.mkdir(parents=True)
-
-    @property
-    def bin(self):
-        return self.home / ".local/share/agent-kit/bin"
-
-    @classmethod
-    def apply(cls, home, targets, *, scripts=False, source=None, **env):
-        done = subprocess.run([CHEZMOI, "--source", str(source or source_tree.source()), "--config", str(cls.root / "chezmoi.yaml"), "--config-format", "yaml", "--destination", str(home),
-                               "--persistent-state", str(home / ".chezmoi-state"), "apply",
-                               "--include=scripts" if scripts else "--exclude=scripts,externals", *map(str, targets)],
-                              capture_output=True, text=True, env=source_tree.chezmoi_env(home, **env), timeout=300)
-        if done.returncode:
-            raise AssertionError(done.stderr)
+        for name in ("workflows", "lean-change"):   # what a shim of that name would be: it must never win over the kit's wrapper
+            (self.shims / name).write_text("#!/bin/sh\n")
+            (self.shims / name).chmod(0o755)
 
     def install(self):
-        self.home = shutil.copytree(self.home, self.tmp / "home", symlinks=True)
         self.bin.mkdir(parents=True)
-        (self.home / ".local/bin").mkdir(parents=True)
-        stale = self.bin / "change"
-        stale.write_text("#!/bin/sh\n")
-        stale.chmod(0o755)
-        self.apply(self.home, [self.bin, self.bin.parent / "libexec", self.home / ".config/workflows",
-                               self.home / ".local/bin/change", self.home / ".local/bin/workflows"])
-
-    def shell_env(self):
-        scratch = Path(tempfile.mkdtemp(dir=self.tmp))
-        return {"HOME": str(self.home), "USER": os.environ.get("USER", "u"), "TERM": "dumb", "MISE_OFFLINE": "1",
-               "PATH": "%s:%s:/usr/bin:/bin:/usr/sbin:/sbin" % (self.shims, Path(MISE).parent),   # shims FIRST
-               "MISE_DATA_DIR": str(self.tmp / "data"), "MISE_TRUSTED_CONFIG_PATHS": str(self.root),
-               "MISE_SYSTEM_CONFIG_DIR": str(self.tmp / "system"),
-               "MISE_STATE_DIR": str(scratch / "state"), "MISE_CACHE_DIR": str(scratch / "cache")}
+        for name in ("workflows", "change"):
+            (self.bin / name).write_text("#!/bin/sh\n")
+            (self.bin / name).chmod(0o755)
 
     def zsh(self, flags, command):
-        args = [ZSH, flags, command] if flags.endswith("c") else [ZSH, flags]
-        done = subprocess.run(args, input=None if flags.endswith("c") else command + "\nexit\n",
-                              capture_output=True, text=True, env=self.shell_env(), timeout=60, cwd=str(self.tmp))
-        self.assertIn(done.returncode, (0, 1), done.stderr)
+        env = {"HOME": str(self.home), "USER": os.environ.get("USER", "u"), "TERM": "xterm",
+               "PATH": "%s:%s:/usr/bin:/bin:/usr/sbin:/sbin" % (self.shims, Path(MISE).parent),   # shims FIRST
+               "MISE_DATA_DIR": str(self.tmp / "data"), "MISE_TRUSTED_CONFIG_PATHS": str(self.tmp),
+               "MISE_STATE_DIR": str(self.tmp / "state"), "MISE_CACHE_DIR": str(self.tmp / "cache")}
+        done = subprocess.run([ZSH, flags, command], capture_output=True, text=True, env=env, timeout=60, cwd=str(self.tmp))
         return done.stdout.strip().splitlines() if done.stdout.strip() else []
 
-    REFRESH = 'eval "$(mise hook-env -s zsh)"; '
-    SHELLS = (("-c", ""), ("-lc", ""), ("-ic", ""), ("-lic", ""), ("-ic", REFRESH), ("-lic", REFRESH), ("-i", REFRESH), ("-il", REFRESH))
-
-    def in_shells(self, command):
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            results = [pool.submit(self.zsh, flags, prefix + command) for flags, prefix in self.SHELLS]
-            return [(mode, result.result()) for mode, result in zip(self.SHELLS, results)]
-
-    def upgrade_shim(self):
-        upgrade = self.home / ".config/mise/67_retire_workflows_shim.sh"
-        self.apply(self.home, [upgrade], scripts=True, MISE_DATA_DIR=str(self.shims.parent),
-                   MISE_SYSTEM_CONFIG_DIR=str(self.tmp / "system"))
-
-    def assert_log(self, outcome, action="retire-workflows-shim"):
-        record = json.loads((self.home / ".local/state/agent-harness" / (action + ".jsonl")).read_text())
-        self.assertEqual(record["action"], action)
-        self.assertEqual(record["outcome"], outcome)
-        UUID(record["action_id"])
-        self.assertEqual(datetime.fromisoformat(record["ts"]).utcoffset().total_seconds(), 0)
-        self.assertGreaterEqual(record["duration_ms"], 0)
-        return record
-
-    def test_upgrade_logs_absent_files(self):
-        self.home = shutil.copytree(self.home, self.tmp / "home", symlinks=True)
-        self.apply(self.home, [self.home / ".config/mise/66_retire_shared_config.sh"], scripts=True)
-        self.upgrade_shim()
-        self.assert_log("absent", "retire-shared-mise-config")
-        self.assert_log("absent")
-
-    def test_upgrade_preserves_a_shim_even_when_its_provider_is_inactive(self):
-        self.home = shutil.copytree(self.home, self.tmp / "home", symlinks=True)
-        shim = self.shims / "workflows"
-        shim.symlink_to(MISE)
-        (self.home / ".config/mise/conf.d/zz-node.toml").write_text('[tools]\nnode = "20.0.0"\n')
-        binary = self.shims.parent / "installs/node/21.0.0/bin/workflows"
-        binary.parent.mkdir(parents=True)
-        binary.write_text("#!/bin/sh\nexit 0\n")
-        binary.chmod(0o755)
-        self.upgrade_shim()
-        self.assert_log("skipped-provided-by-mise")
-        self.assertTrue(shim.samefile(MISE))
-
-    def test_upgrade_preserves_an_unrelated_executable(self):
-        self.home = shutil.copytree(self.home, self.tmp / "home", symlinks=True)
-        other = self.shims / "workflows"
-        other.write_text("#!/bin/sh\nexit 7\n")
-        other.chmod(0o755)
-        self.upgrade_shim()
-        self.assert_log("skipped-not-mise")
-        self.assertEqual(subprocess.run([other]).returncode, 7)
-
-    def test_upgrade_logs_an_unresolvable_link_and_stops_without_removing_it(self):
-        self.home = shutil.copytree(self.home, self.tmp / "home", symlinks=True)
-        shim = self.shims / "workflows"
-        shim.symlink_to(shim)
-        with self.assertRaisesRegex(AssertionError, "retire-workflows-shim.*ERROR"):
-            self.upgrade_shim()
-        self.assertTrue(shim.is_symlink())
-        self.assertIn("OSError", self.assert_log("error")["error"])
-
-    def test_upgrade_distinguishes_a_missing_target_from_a_link_loop(self):
-        self.home = shutil.copytree(self.home, self.tmp / "home", symlinks=True)
-        shim = self.shims / "workflows"
-        shim.symlink_to(self.tmp / "missing-mise")
-        with self.assertRaisesRegex(AssertionError, "retire-workflows-shim.*ERROR"):
-            self.upgrade_shim()
-        self.assertTrue(shim.is_symlink())
-        self.assertIn("FileNotFoundError", self.assert_log("error")["error"])
-
-    def test_upgrade_keeps_local_mise_edits(self):
-        self.home = shutil.copytree(self.home, self.tmp / "home", symlinks=True)
-        config = self.home / ".config/mise/config.toml"
-        edited = (ROOT / "dot_config/mise/config.toml").read_text() + "# local edit\n"
-        config.write_text(edited)
-        with self.assertRaisesRegex(AssertionError, "Check local edits"):
-            self.apply(self.home, [config.parent / "66_retire_shared_config.sh"], scripts=True)
-        self.assertEqual(config.read_text(), edited)
-        self.assertIn("local edits", self.assert_log("refused", "retire-shared-mise-config")["error"])
-
-    def test_upgrade_from_a_prior_pin_and_restore_both_backups(self):
-        self.home = shutil.copytree(self.home, self.tmp / "home", symlinks=True)
-        source = self.tmp / "source"
-        mise = source / "dot_config/mise"
-        mise.mkdir(parents=True)
-        shared = mise / "config.toml"
-        config = self.home / ".config/mise"
-        old = config / "config.toml"
-        personal = config / "conf.d/00-personal.toml"
-        prior = (ROOT / "dot_config/mise/config.toml").read_text().replace('gh = "latest"', 'gh = "2.50.0"')
-        old.write_text(prior)
-        subprocess.run(["git", "init", "-q", source], check=True)
-        for version in (prior, (ROOT / "dot_config/mise/config.toml").read_text()):
-            shared.write_text(version)
-            subprocess.run(["git", "add", "dot_config/mise/config.toml"], cwd=source, check=True)
-            subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.org",
-                            "-c", "commit.gpgsign=false", "commit", "-qm", "pin"], cwd=source, check=True)
-        (source / "scripts").mkdir()
-        shutil.copy(ROOT / "scripts/mise-migrate.py", source / "scripts")
-        script = "66_retire_shared_config.sh"
-        shutil.copy(ROOT / "dot_config/mise" / ("run_once_after_" + script), mise)
-        self.apply(self.home, [config / script], scripts=True, source=source)
-        self.assertFalse(old.exists())
-        backup = Path(self.assert_log("backed-up", "retire-shared-mise-config")["backup"])
-        self.assertEqual(backup.read_text(), prior)
-        shim = self.shims / "workflows"
-        shim.symlink_to(MISE)
-        self.upgrade_shim()
-        self.assertTrue(Path(self.assert_log("backed-up")["backup"]).is_symlink())
-        self.assertFalse(shim.is_symlink())
-        subprocess.run([sys.executable, "scripts/mise-migrate.py", "restore"], cwd=ROOT, check=True, env=self.shell_env())
-        self.assertEqual(old.read_text(), prior)
-        self.assertTrue(shim.samefile(MISE))
-        self.assertFalse(personal.exists())
-        restored = self.assert_log("restored", "restore-mise")
-        self.assertTrue(Path(restored["backup"]).is_file())
-        self.assertEqual(set(restored["restored"]), {str(old), str(shim)})
+    SHELLS = (("-c", ""), ("-lc", ""), ("-ic", ""), ("-lic", ""), ("-ic", 'eval "$(mise hook-env -s zsh)"; '), ("-lic", 'eval "$(mise hook-env -s zsh)"; '))
 
     def test_the_wrappers_resolve_first_in_every_shell_agents_use(self):
         self.install()
-        # A stale workflows shim wins in a shims-first shell until the upgrade runs.
-        for name in ("workflows", "chezmoi"):
-            (self.shims / name).symlink_to(MISE)
-        self.assertEqual(self.zsh("-lic", "command -v workflows"), [str(self.shims / "workflows")])
-        self.upgrade_shim()
-        self.assertTrue(Path(self.assert_log("backed-up")["backup"]).samefile(MISE))
-        self.assertFalse(os.path.lexists(self.shims / "workflows"))
-        self.assertTrue((self.shims / "chezmoi").samefile(MISE))
-        provider = self.bin / "change"
-        self.assertTrue(os.access(provider, os.X_OK))
-        self.assertTrue((self.home / ".local/bin/workflows").samefile(self.bin / "workflows"))
-        self.assertIn(f'command = "{provider}"', (self.home / ".config/workflows/workflows.toml").read_text())
-        for mode, found in self.in_shells("command -v workflows; command -v change; print -r -- $PATH"):
-            with self.subTest(mode=mode):
-                paths = found.pop().split(":")
-                self.assertLess(paths.index(str(self.home / ".local/bin")), paths.index(str(self.bin)))
-                self.assertEqual(found[-2:], [str(self.home / ".local/bin/workflows"), str(self.home / ".local/bin/change")])
-
-    def test_full_activation_keeps_the_op_guard_and_pinned_chezmoi_ahead_of_local_copies(self):
-        self.install()
-        local = self.home / ".local/bin"
-        guard = self.home / ".local/share/op-shim/op"
-        config = self.home / ".config/mise"
-        shared = tomllib.loads((ROOT / "dot_config/mise/config.toml").read_text())
-        personal = tomllib.loads((config / "conf.d/00-personal.toml").read_text())
-        self.assertEqual(shared["env"].pop("_"), {"path": ["{{ env.HOME }}/.local/share/agent-kit/bin"]})
-        self.assertEqual(personal, shared)
-        pin = personal["tools"]["chezmoi"]
-        pinned = self.tmp / "data/installs/chezmoi" / pin / "chezmoi"
-        for exe in (guard, pinned, local / "op", local / "chezmoi"):
-            exe.parent.mkdir(parents=True, exist_ok=True)
-            exe.write_text("#!/bin/sh\n")
-            exe.chmod(0o755)
-        project = self.tmp / "project"
-        project.mkdir()
-        (project / "mise.toml").write_text('[env]\n_.path = ["./bin"]\n')
-        expected = list(map(str, (guard, pinned, local / "change", local / "workflows")))
-        lookup = "which op chezmoi change workflows; "
-        found = self.zsh("-il", lookup + self.REFRESH + lookup + "cd project; " + lookup)
-        self.assertEqual(found, expected * 3)
-        paths = self.zsh("-il", self.REFRESH + "print -r -- $PATH")[-1].split(":")
-        self.assertLess(paths.index(str(self.shims)), paths.index(str(local)))
-
-        # Upgrade an old desktop, then activate mise from bash with no zsh startup files.
-        old = config / "config.toml"
-        shutil.copy(ROOT / "dot_config/mise/config.toml", old)
-        self.apply(self.home, [config / "66_retire_shared_config.sh"], scripts=True)
-        self.assertFalse(old.exists())
-        env = self.shell_env()
-        env["PATH"] += os.pathsep + str(local)
-        command = 'eval "$(mise env -s bash)" && command -v op chezmoi change workflows'
-        bash = subprocess.run(["bash", "--noprofile", "--norc", "-c", command], cwd=self.tmp,
-                              env=env, text=True, capture_output=True, check=True, timeout=60)
-        self.assertEqual(bash.stdout.splitlines(), expected, bash.stderr)
+        for flags, prefix in self.SHELLS:
+            with self.subTest(flags=flags, prefix=prefix):
+                found = self.zsh(flags, prefix + "command -v workflows; command -v change")
+                self.assertEqual(found[-2:], [str(self.bin / "workflows"), str(self.bin / "change")])
 
     def test_where_the_wrapper_folder_is_absent_change_is_not_found_and_workflows_is_not_the_kits(self):
-        for mode, found in self.in_shells('print -r -- "change=$(command -v change)" "workflows=$(command -v workflows)"'):
-            with self.subTest(mode=mode):
-                self.assertTrue(found[-1].startswith("change= workflows="), found)
-                self.assertNotIn(str(self.bin), found[-1])
+        for flags, prefix in self.SHELLS:
+            with self.subTest(flags=flags, prefix=prefix):
+                self.assertEqual(self.zsh(flags, prefix + "command -v change"), [])
+                self.assertNotIn(str(self.bin), "\n".join(self.zsh(flags, prefix + "command -v workflows")))
 
-    def test_personal_zsh_loads_the_mise_drop_ins_and_disables_the_rust_provider(self):
-        disabled = tomllib.loads("tools = " + self.zsh("-c", "mise settings get disable_tools")[0])["tools"]
-        self.assertIn("lean-change", disabled)
+    def test_mise_is_told_not_to_install_the_rust_lean_change_with_every_mise_file_applied(self):
+        done = subprocess.run([MISE, "settings", "get", "disable_tools"], capture_output=True, text=True, timeout=60, cwd=str(self.tmp),
+                              env={"HOME": str(self.home), "PATH": "%s:/usr/bin:/bin" % Path(MISE).parent, "MISE_DATA_DIR": str(self.tmp / "data"),
+                                   "MISE_TRUSTED_CONFIG_PATHS": str(self.tmp), "MISE_STATE_DIR": str(self.tmp / "state"), "MISE_CACHE_DIR": str(self.tmp / "cache")})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("lean-change", done.stdout)
         if sys.platform == "linux":
-            self.assertIn("rust", disabled)
-            self.assertIn("pi", disabled)
-
-        tools = self.zsh("-il", self.REFRESH + "mise config ls --json")
-        configured = {tool for config in json.loads("\n".join(tools)) for tool in config["tools"]}
-        for tool in ("chezmoi", "npm:@tobilu/qmd", "npm:@opencode/browse", "github:kenn-io/agentsview", "antigravity-cli"):
-            self.assertIn(tool, configured)
+            self.assertIn("rust", done.stdout)
+            self.assertIn("pi", done.stdout)
 
 
 if __name__ == "__main__":

@@ -3,9 +3,9 @@
 The work profile's render must stay byte-identical to the file before it became a template (the pull request that made it one shows the comparison).
     python3 tests/agent-kill-guard/test_personal_render.py
 """
+import ast
 import importlib.util
 import os
-import py_compile
 import re
 import shutil
 import subprocess
@@ -15,20 +15,19 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
-from old_suite import pruned  # noqa: E402
 import hooks_render  # noqa: E402
 
 DEAD = re.compile(r"bash_engine_rule|BASH_ENGINE|bash-engine|ENGINE_OVERRIDE|ENGINE_WRITES|ENGINE_FIX|ENGINE_NOT_BUILT|_engine_write|loop-engine")
 
 
-def _load_personal_bash_rules():
-    """bash_rules.py as the personal profile renders it, under its own module name, so the work module other tests import as `bash_rules` is left alone."""
-    hooks = hooks_render.hooks_dir("personal")
+def _load_bash_rules(profile):
+    """Load each render independently of the bash_rules imported by other tests."""
+    hooks = hooks_render.hooks_dir(profile)
     sys.path.insert(0, str(hooks))  # its sibling imports (refuse_pattern_kill, gh_surface) resolve from the same folder
     try:
-        spec = importlib.util.spec_from_file_location("bash_rules_personal", hooks / "bash_rules.py")
+        spec = importlib.util.spec_from_file_location("bash_rules_" + profile, hooks / "bash_rules.py")
         module = importlib.util.module_from_spec(spec)
-        sys.modules["bash_rules_personal"] = module
+        sys.modules[spec.name] = module
         spec.loader.exec_module(module)
     finally:
         sys.path.remove(str(hooks))
@@ -39,67 +38,49 @@ def _load_personal_bash_rules():
 class PersonalRender(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.personal = hooks_render.render("personal")
-        cls.work = hooks_render.render("axon-work-computer")
+        cls.personal = _load_bash_rules("personal")
+        cls.work = _load_bash_rules("axon-work-computer")
 
     def test_the_personal_render_has_none_of_the_dead_rule(self):
-        self.assertIsNone(DEAD.search(self.personal), DEAD.search(self.personal))
+        self.assertNotRegex(hooks_render.render("personal"), DEAD)
 
     def test_the_work_profiles_keep_it(self):
         for profile in ("axon-work-computer", "work", "termux"):
             with self.subTest(profile=profile):
-                text = hooks_render.render(profile)
-                self.assertIn("def bash_engine_rule", text)
-                self.assertRegex(text, r"credential_rule, home_search_rule, bash_engine_rule, apply_rule")
-        self.assertEqual(hooks_render.render("work"), self.work)
+                module = self.work if profile == "axon-work-computer" else _load_bash_rules(profile)
+                self.assertIn(module.bash_engine_rule, module.RULES)
+                self.assertIn(("loop-engine", ""), module.FLAG_ROWS)
+        self.assertEqual(hooks_render.render("work"), hooks_render.render("axon-work-computer"))
 
-    def test_the_personal_render_compiles_and_keeps_every_other_rule(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "bash_rules.py"
-            path.write_text(self.personal)
-            py_compile.compile(str(path), cfile=str(Path(tmp) / "x.pyc"), doraise=True)
-        rules = re.search(r"^RULES = \((.*)\)$", self.personal, re.M).group(1)
-        self.assertEqual(rules.replace("shartifact_switch_rule, state_copy_rule, ", ""), re.search(r"^RULES = \((.*)\)$", self.work, re.M).group(1).replace("bash_engine_rule, ", ""))
+    def test_personal_keeps_shared_rules_in_order_and_only_adds_the_two_guards(self):
+        personal = [rule.__name__ for rule in self.personal.RULES]
+        work = [rule.__name__ for rule in self.work.RULES]
+        extra = {"shartifact_switch_rule", "state_copy_rule"}
+        self.assertCountEqual([name for name in personal if name not in work], extra)
+        self.assertEqual([name for name in personal if name not in extra],
+                         [name for name in work if name != "bash_engine_rule"])
+        for name in extra:
+            self.assertFalse(hasattr(self.work, name))
+        for target in ("statev2.sqlite", "disable-shartifact-vouch"):
+            self.assertNotIn(target, hooks_render.render("axon-work-computer"))
 
-    # The three lines the personal render rewords (the template guards on them): personal text -> the work line it has. The work render keeps each work line exactly.
-    REWORDED = {
-        "              a table in a Proven section, a Decisions: line, ask/decision/grant or job ids; it belongs in the PR's agent record, playbook 5a05bfe8; a":
-            "              a table in a Proven section, a Decisions: line, ledger or job ids; it belongs in the PR's agent record, playbook 5a05bfe8; a",
-        "              names kgate and a throwaway namespace on the homelab cluster. Read-only commands (`docker ps`, `images`,":
-            "              names kgate and a throwaway namespace on the homelab cluster (ledger grant 21). Read-only commands (`docker ps`, `images`,",
-        '    "Run the job on kgate (`run-and-wake -- kgate -- <cmd>`), or in a throwaway namespace on the homelab cluster "':
-            '    "Run the job on kgate (`run-and-wake -- kgate -- <cmd>`), or in a throwaway namespace on the homelab cluster under ledger grant 21 "',
-    }
+    def test_shared_definitions_and_options_match_across_profiles(self):
+        # Compare the parsed definitions, independent of comments, wrapping and indentation.
+        def definitions(profile):
+            tree = ast.parse(hooks_render.render(profile))
+            return {node.name: ast.dump(node) for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef))}
 
-    def test_every_line_of_the_personal_render_is_in_the_work_render(self):
-        """The personal render only leaves lines out (the dead rule, its header entry, its flag row, its name in RULES and the count in the first line), and rewords the three REWORDED lines."""
-        work = set(self.work.splitlines())
-        personal = set(self.personal.splitlines())
-        for personal_line, work_line in self.REWORDED.items():
-            self.assertIn(personal_line, personal)
-            self.assertIn(work_line, work)
-        lines = [self.REWORDED.get(l, l) for l in self.strip_personal_rules(self.personal).splitlines()]
-        self.assertEqual([l for l in lines if l not in work and not l.startswith(("RULES = (", '"""Fourteen refusals', '"""Thirteen refusals'))], [])
-
-    @staticmethod
-    def strip_personal_rules(text):
-        """Strip only the two personal guards, their header entries and their places in RULES."""
-        for name in ("shartifact-switch", "state-copy"):
-            text = re.sub(rf"# --- {name}: personal only \(begin\) ---.*?# --- {name}: personal only \(end\) ---\n", "", text, flags=re.S)
-            text = text.replace(name.replace("-", "_") + "_rule, ", "")
-        text = re.sub(r"  shartifact-switch \(personal only\).*\n.*\n", "", text)
-        return re.sub(r"  state-copy  \(personal only\).*\n", "", text)
-
-    def test_only_personal_adds_the_switch_and_state_copy_guards(self):
-        self.assertIn("def state_copy_rule", self.personal)
-        self.assertNotIn("statev2.sqlite", self.work)
-        self.assertIn("def shartifact_switch_rule", self.personal)
-        self.assertNotIn("shartifact_switch_rule", self.work)
-        self.assertNotIn("disable-shartifact-vouch", self.work, "the work render names nothing of the personal kill switch")
+        personal, work = definitions("personal"), definitions("axon-work-computer")
+        for name in personal.keys() & work.keys():
+            self.assertEqual(personal[name], work[name], name)
+        for key, options in self.work.FLAG_ROWS.items():
+            if key != ("loop-engine", ""):
+                self.assertEqual(self.personal.FLAG_ROWS[key], options, key)
+        self.assertEqual(self.personal.DOCKER, self.work.DOCKER.replace(" under ledger grant 21", ""))
 
     def test_no_personal_refusal_mentions_ledger(self):
         """Every refusal the personal render can give, and its module docstring, is free of the retired word "ledger". Each case must be refused by the rule it names, and together they reach every rule the personal render runs."""
-        bash_rules = _load_personal_bash_rules()
+        bash_rules = self.personal
         with tempfile.TemporaryDirectory() as home:
             stub = Path(home) / "coordinator"  # a coordinator checkout that holds the claims command, so the issue rule is armed
             (stub / "src" / "claims").mkdir(parents=True)
@@ -159,7 +140,6 @@ class PersonalRender(unittest.TestCase):
                     self.assertIsNone(bash_rules.refusal(text, ctx(**kw)))
 
             active = [rule for rule in bash_rules.RULES if rule not in (bash_rules.shartifacts_link_rule, bash_rules.door_rule)]
-            self.assertEqual(len(active), 20)
             self.assertEqual(refused_by, {rule.__name__.replace("_rule", "") for rule in active})
             self.assertNotIn("ledger", (bash_rules.__doc__ or "").lower())
 

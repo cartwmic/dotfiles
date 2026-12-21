@@ -2595,10 +2595,13 @@ def shartifact_switch_rule(walk, ctx):
 
 # --- state-copy: personal only (begin) ---
 STATE_FILE = re.compile(r"(?:^file:|^|[/=<:])statev2\.sqlite(?:[?>*\[{]|$)")
-STATE_SQL_COPY = re.compile(r"(?:^|[;\n])\s*(?:\.(?:backup|save|clone|output|once)\s+\S|vacuum\s+(?:\w+\s+)?into\b)", re.I)
+STATE_SQL_COPY = re.compile(
+    r"(?:^|[;\n])\s*(?:\.(?:backup|save|clone)\s+\S|"
+    r"""vacuum\b\s*(?:\w+|"(?:[^"]|"")*"|'(?:[^']|'')*'|`(?:[^`]|``)*`|\[[^\]]*\])?\s*\binto\b)""", re.I)
 STATE_SQL_DUMP = re.compile(r"(?:^|[;\n])\s*\.dump\b", re.I)
+STATE_SQL_OUTPUT = re.compile(r"(?:^|[;\n])\s*\.(?:output|once)\s+\S", re.I)
 STATE_COMPRESSORS = {"gzip", "bzip2", "xz", "zstd"}
-STATE_STREAMS = {"cat", "dd", "tee", "pv"}
+STATE_STREAMS = {"cat", "dd", "tee", "pv", "tail"}
 STATE_COPY_CMDS = STATE_COMPRESSORS | STATE_STREAMS | {"cp", "ditto", "scp", "rsync", "install", "split", "cpio", "tar", "sqlite3"}
 # Keep option arguments out of flag clusters: the n in -eplink and the t in -oout are data.
 FLAG_ROWS.update({
@@ -2701,7 +2704,7 @@ def state_copy_rule(walk, ctx):
                                            and cmd.words[i - 1] not in {"--exclude", "--exclude-from"})):
             continue
         dump = name == "sqlite3" and any(STATE_SQL_DUMP.search(a) for a in args)
-        if dump and (_copy_output(cmd) or any(".dump>" in a.lower() for a in args)):
+        if dump and (_copy_output(cmd) or any(STATE_SQL_OUTPUT.search(a) or ".dump>" in a.lower() for a in args)):
             return Matched(STATE_COPY_REFUSED, name)
         if _is_copy_sink(name, args, cmd) or ((name in STATE_STREAMS or dump) and _copy_pipe_target(walk.cmds, index + 1)):
             return Matched(STATE_COPY_REFUSED, name)

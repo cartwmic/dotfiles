@@ -9,14 +9,13 @@ start, with HOME set to a temporary directory holding dot_zshenv as ~/.zshenv. N
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "tests/support"))
-import zsh_startup  # noqa: E402
+ZSHENV = ROOT / "dot_zshenv"
+ZPROFILE = ROOT / "dot_zprofile"
 SHIM = ROOT / ".texts/op-shim-connect"
 FAKE_TOKEN = "ops_fake-token-for-the-zshenv-test"
 ZSH = shutil.which("zsh")
@@ -27,7 +26,7 @@ class ZshenvOpToken(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp(prefix="zshenv-op-"))
         self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
-        (self.home / ".zshenv").write_text(zsh_startup.render("zshenv"))
+        shutil.copy(ZSHENV, self.home / ".zshenv")
         self.token_file = self.home / ".config/agent-harness/op-service-token"
         self.token_file.parent.mkdir(parents=True)
 
@@ -64,8 +63,8 @@ class ZshenvOpShim(unittest.TestCase):
     def test_fresh_zsh_resolves_op_to_the_shim_symlink(self):
         home = Path(tempfile.mkdtemp(prefix="zshenv-opshim-"))
         self.addCleanup(shutil.rmtree, home, ignore_errors=True)
-        (home / ".zshenv").write_text(zsh_startup.render("zshenv"))
-        (home / ".zprofile").write_text(zsh_startup.render("zprofile"))
+        shutil.copy(ZSHENV, home / ".zshenv")
+        shutil.copy(ZPROFILE, home / ".zprofile")
         # As chezmoi deploys it: the shim at ~/.pi/agent/bin/op and the symlink ~/.local/share/op-shim/op.
         (home / ".pi/agent/bin").mkdir(parents=True)
         shutil.copy(SHIM, home / ".pi/agent/bin/op")

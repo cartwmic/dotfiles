@@ -1281,7 +1281,7 @@ SAFE = frozenset("""
 if else end range with define block template break continue nil true false and or not eq ne lt le gt ge
 len index slice print printf println html js urlquery
 default empty coalesce ternary required fail
-string toString list dict get set unset hasKey keys values merge mergeOverwrite concat first last rest initial without
+string toString list dict get set hasKey keys values merge mergeOverwrite concat first last rest initial
 has hasPrefix hasSuffix contains lower upper title trim trimSuffix trimPrefix trimAll replace regexMatch
 regexReplaceAll regexReplaceAllLiteral regexFind regexSplit split splitList join quote squote cat nospace
 printf atoi int int64 float64 b64enc b64dec sha256sum sha1sum md5sum toJson fromJson toYaml fromYaml
@@ -1340,33 +1340,19 @@ _TOKEN = re.compile(r"""
   | (?P<ident>[A-Za-z_]\w*)
   | (?P<num>\d[\w.]*)
   | (?P<ws>\s+)
-  | (?P<end>}})
   | (?P<other>.)
 """, re.X | re.S)
+# A comment action ends at its `*/`, so a `}}` inside a comment is text, as in Go's template lexer.
+_ACTION = re.compile(r"\{\{((?:-?\s*/\*.*?\*/\s*-?)|.*?)\}\}", re.S)
 
 
-def _actions(text):
-    """Only a standalone }} ends an action. Strings and comments consume their own delimiters."""
-    actions = []
-    pos = 0
-    while (start := text.find("{{", pos)) != -1:
-        tokens = []
-        for m in _TOKEN.finditer(text, start + 2):
-            if m.lastgroup == "end":
-                pos = m.end()
-                break
-            if m.lastgroup not in ("comment", "ws"):
-                tokens.append((m.lastgroup, m.group()))
-        else:
-            return None
-        actions.append(tokens)
-    return actions
+def _tokens(body):
+    return [(m.lastgroup, m.group()) for m in _TOKEN.finditer(body)
+            if m.lastgroup not in ("comment", "ws")]
 
 
 def _scan(text, templates, seen):
-    actions = _actions(text)
-    if actions is None:
-        return True  # unterminated action: fail closed
+    actions = [_tokens(m.group(1)) for m in _ACTION.finditer(text)]
     defs = set()
     for toks in actions:
         for i, (kind, val) in enumerate(toks):

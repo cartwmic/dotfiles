@@ -16,8 +16,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
-import zsh_startup  # noqa: E402
 import gitcopy  # noqa: E402
+ZSHENV = ROOT / "dot_zshenv"
 ENV_FILE = ROOT / "dot_config/agent-scratch/workshop.env"
 SHIM = ROOT / "dot_local/share/agent-scratch/bin/executable_cargo"
 ZSH = shutil.which("zsh")
@@ -41,7 +41,7 @@ class CargoShimTest(unittest.TestCase):
         fake = self.home / ".cargo/bin/cargo"
         fake.write_text(FAKE_CARGO)
         fake.chmod(0o755)
-        (self.home / ".zshenv").write_text(zsh_startup.render("zshenv"))
+        shutil.copy(ZSHENV, self.home / ".zshenv")
         (self.home / ".config/agent-scratch").mkdir(parents=True)
         shutil.copy(ENV_FILE, self.home / ".config/agent-scratch/workshop.env")
         shim_dir = self.home / ".local/share/agent-scratch/bin"

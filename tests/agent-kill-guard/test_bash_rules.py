@@ -121,9 +121,10 @@ class StateCopy(unittest.TestCase):
             "cat statev2.sqlite | sudo rsync -a /dev/stdin /tmp/snapshot",
             "install -m 600 statev2.sqlite snapshot",
             "cat statev2.sqlite > snapshot",
+            "tail -c +1 statev2.sqlite > snapshot", "tail -c +1 statev2.sqlite | gzip > snapshot.gz",
             "pv statev2.sqlite > snapshot", "pv statev2.sqlite | gzip > snapshot.gz",
-            'sqlite3 statev2.sqlite ".clone /tmp/db"', 'sqlite3 statev2.sqlite ".output /tmp/db"',
-            'sqlite3 statev2.sqlite ".once /tmp/db"', "sqlite3 statev2.sqlite .dump > out",
+            'sqlite3 statev2.sqlite ".clone /tmp/db"', 'sqlite3 statev2.sqlite ".output /tmp/db" ".dump"',
+            'sqlite3 statev2.sqlite ".once /tmp/db" ".dump"', "sqlite3 statev2.sqlite .dump > out",
             'sqlite3 "file:$HOME/.t3/userdata/statev2.sqlite?mode=ro" ".dump" | gzip > out',
             'sqlite3 statev2.sqlite ".dump" | tee snapshot.sql', "sqlite3 statev2.sqlite .dump>out",
             "cat statev2.sqlite>>snapshot",
@@ -144,6 +145,8 @@ class StateCopy(unittest.TestCase):
             "tar -czf/tmp/db.tgz statev2.sqlite", "tar --exclude other -cf/tmp/db.tar statev2.sqlite",
             'sqlite3 "file:$HOME/.t3/userdata/statev2.sqlite?mode=ro" ".backup /tmp/db"',
             'sqlite3 statev2.sqlite "vacuum main into \'snapshot\'"',
+            *("sqlite3 statev2.sqlite " + shlex.quote(f"VACUUM {schema} INTO 'snapshot'")
+              for schema in ('"main"', "'main'", "[main]", "`main`")),
             'sqlite3 statev2.sqlite "VACUUM INTO \'/tmp/db\'"',
         ):
             with self.subTest(command=command):
@@ -156,6 +159,8 @@ class StateCopy(unittest.TestCase):
     def test_allows_queries_metadata_and_unrelated_copies(self):
         for command in (
             'sqlite3 "file:$HOME/.t3/userdata/statev2.sqlite?mode=ro" "SELECT 1" > result',
+            'sqlite3 "file:$HOME/.t3/userdata/statev2.sqlite?mode=ro" ".once result.txt" "SELECT 1"',
+            'sqlite3 statev2.sqlite ".output result.txt" "SELECT 1"', "tail -c 8 statev2.sqlite | wc -c",
             'sqlite3 statev2.sqlite "SELECT 1" | gzip > result', "sqlite3 statev2.sqlite .dump | wc -c > count",
             "sqlite3 statev2.sqlite .dump", "pv statev2.sqlite | wc -c",
             "ls -lh statev2.sqlite", "stat statev2.sqlite", "du -h statev2.sqlite",

@@ -17,12 +17,12 @@ from pathlib import Path
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
-import zsh_startup  # noqa: E402
 from old_suite import pruned  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "dot_local/bin/executable_agent-desktop"
 SESSION_LIB = REPO / "dot_local/share/agent-desktop/session.sh"
+ZSHENV = REPO / "dot_zshenv"
 ZSH = shutil.which("zsh")
 LINUX = Path("/proc").is_dir()   # session.sh decides liveness from /proc/<pid>
 TOOLS = ("hyprctl", "wlrctl", "wtype", "grim")
@@ -858,7 +858,7 @@ class ZshenvTest(unittest.TestCase):
         lib = self.home / ".local/share/agent-desktop"
         lib.mkdir(parents=True)
         self.runtime.mkdir()
-        (self.home / ".zshenv").write_text(zsh_startup.render("zshenv"))
+        shutil.copy(ZSHENV, self.home / ".zshenv")
         shutil.copy(SESSION_LIB, lib / "session.sh")
 
     def session(self, marker="T3CODE_THREAD_ID", **env):

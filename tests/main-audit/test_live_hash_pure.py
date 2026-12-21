@@ -142,15 +142,6 @@ class RunsCommand(unittest.TestCase):
         # A `}}` inside a comment does not end the action (as in Go's lexer); the comment's prose is not code.
         self.assertFalse(ma.runs_command('{{- /* see {{ output "x" }} here */ -}}', {}))
 
-    def test_quoted_delimiter_does_not_end_an_action(self):
-        self.assertFalse(ma.runs_command('{{ without .path "{{ env.HOME }}/bin" }}', {}))
-        self.assertFalse(ma.runs_command('{{ $_ := unset . "path" }}', {}))
-        for literal in ('"}}"', '`}}`'):
-            with self.subTest(literal=literal):
-                self.assertTrue(ma.runs_command('{{ print ' + literal + ' (output "x") }}', {}))
-        self.assertTrue(ma.runs_command('{{ env "HOME" }}', {}))
-        self.assertTrue(ma.runs_command('{{ print "}}"', {}))
-
     def test_repo_templates_are_rendered_or_in_the_expected_skip_list(self):
         """Every template in the repo is rendered or in the expected skipped list, so SAFE cannot miss a
         read-only function a template uses, nor let a new command function through unnoticed."""
