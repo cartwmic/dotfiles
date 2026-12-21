@@ -2598,24 +2598,17 @@ STATE_FILE = re.compile(r"(?:^file:|^|[/=<:])statev2\.sqlite(?:[?>*\[{]|$)")
 STATE_SQL_TOKEN = re.compile(
     r"""--[^\n]*|/\*.*?(?:\*/|\Z)|'(?:''|[^'])*(?:'|\Z)|"(?:""|[^"])*(?:"|\Z)|"""
     r"""`(?:``|[^`])*(?:`|\Z)|\[[^\]]*(?:\]|\Z)|\.\w+|\w+|\n|\S""", re.S)
-STATE_COMPRESSORS = {"gzip", "bzip2", "xz", "zstd"}
 STATE_STREAMS = {"cat", "dd", "tee", "pv", "head", "tail"}
-STATE_COPY_CMDS = STATE_COMPRESSORS | STATE_STREAMS | {"cp", "ditto", "scp", "rsync", "install", "split", "cpio", "tar", "zip", "sqlite3"}
-# Keep option arguments out of flag clusters: the n in -eplink and the t in -oout are data.
+STATE_WRITERS = {"cp", "scp", "ditto", "install", "split", "cpio", "zip"}
+STATE_COMPRESSORS = {"gzip", "bzip2", "xz", "zstd"}
 FLAG_ROWS.update({
-    # Value-taking client options from rsync --help. Even --list-only can be a format string.
-    ("rsync", ""): ("n:dry-run,list-only,e:rsh=,f:filter=,M:remote-option=,B:block-size=,T:temp-dir=,@:modify-window=,"
-                    "include=,include-from=,exclude=,exclude-from=,files-from=,info=,debug=,stderr=,outbuf=,out-format=,log-format=,log-file=,log-file-format=,"
-                    "backup-dir=,suffix=,confine-root=,chmod=,rsync-path=,max-delete=,max-size=,min-size=,max-alloc=,partial-dir=,usermap=,groupmap=,chown=,"
-                    "timeout=,contimeout=,compare-dest=,copy-dest=,link-dest=,checksum-choice=,cc=,compress-choice=,zc=,compress-level=,zl=,compress-threads=,zt=,"
-                    "skip-compress=,copy-as=,address=,port=,sockopts=,password-file=,early-input=,bwlimit=,stop-after=,stop-at=,write-batch=,only-write-batch=,"
-                    "read-batch=,protocol=,iconv=,checksum-seed="),
+    ("rsync", ""): ("n:dry-run,list-only,e:rsh=,f:filter=,include=,include-from=,files-from=,exclude=,exclude-from=,"
+                    "out-format=,log-file=,log-format=,rsync-path="),
+    ("tar", ""): "c:create,r:append,u:update,f:file=,exclude=,exclude-from=",
     ("tee", ""): "a:append,i:ignore-interrupts,p:,output-error?",
-    ("pv", ""): ("o:output=,N:name=,F:format=,s:size=,L:rate-limit=,B:buffer-size=,i:interval=,w:width=,H:height=,"
-                 "D:delay-start=,A:last-written=,m:average-rate-window=,P:pidfile=,R:remote=,d:watchfd="),
-    ("sqlite3", ""): ("readonly,cmd=,cmdline-edit=,escape=,init=,lookaside==,maxsize=,mmap=,newline=,nonce=,"
-                      "nullvalue=,pagecache==,screenwidth=,separator=,vfs="),
-    ("compress", "inspect"): "t:test,l:list,c:stdout,to-stdout",
+    ("pv", ""): "o:output=,N:name=,F:format=,s:size=,L:rate-limit=,B:buffer-size=,i:interval=,w:width=,H:height=",
+    ("sqlite3", ""): "cmd=,init=,separator=,newline=,nullvalue=,vfs=",
+    ("compress", "inspect"): "t:test,l:list",
     ("gzip", ""): "S:suffix=",
     ("bzip2", ""): "",
     ("xz", ""): "F:format=,C:check=,M:memlimit=,T:threads=,S:suffix=",
@@ -2625,78 +2618,6 @@ STATE_COPY_REFUSED = (
     'Copying the 27 GB statev2.sqlite can fill the root filesystem. Query it in place with '
     '`sqlite3 "file:$HOME/.t3/userdata/statev2.sqlite?mode=ro" "SELECT 1"`.'
 )
-
-
-def _copy_output(words):
-    return any(word.startswith((">", "1>", "&>")) or "statev2.sqlite>" in word for word in words[1:]) or ">" in words[0]
-
-
-def _rsync_copies(args, *, from_pipe):
-    flags = normalise([("rsync", "")], args)
-    if flags.has("dry-run") or flags.has("list-only"):
-        return False
-    selected = flags.values("include") + flags.values("include-from") + flags.values("files-from")
-    for rule in flags.values("filter"):
-        # A filter's rule and pattern are separated by a space or underscore.
-        if not re.match(r"^(?:-|exclude|H|hide|P|protect)(?:[, _]|$)", rule):
-            selected.append(re.sub(r"^[^ _]+[ _]", "", rule))
-    if not from_pipe and not any(STATE_FILE.search(arg) for arg in flags.positional + selected):
-        return False
-    # One source lists metadata, but statev2.sqlite{,.bak} expands to a source and destination.
-    return len(flags.positional) > 1 or any(len(_brace_variants(arg)) > 1 for arg in flags.positional)
-
-
-def _literal_escapes(text):
-    return re.sub(r"""\\(?:[abfnrtv\\'"]|[0-3][0-7]{2}|x[0-9a-fA-F]{2})""",
-                  lambda m: m[0].encode("ascii").decode("unicode_escape"), text)
-
-
-def _literal_printf(args):
-    """Repeat a literal printf format while it consumes arguments. Only %b expands escapes in a value."""
-    if args[0] == "--":
-        args = args[1:]
-    if not args:
-        return ""
-    parts = re.split(r"(%[sb%])", _literal_escapes(args[0]))
-    output, index = [], 1
-    while True:
-        start = index
-        for part in parts:
-            if part in ("%s", "%b"):
-                value = args[index] if index < len(args) else ""
-                output.append(_literal_escapes(value) if part == "%b" else value)
-                index += 1
-            else:
-                output.append("%" if part == "%%" else part)
-        if index == start or index >= len(args):
-            return "".join(output)
-
-
-def _literal_stdin(scan, index, stdin, tokens):
-    """Read literal input from this command's redirects or its pipe, without running the shell."""
-    if stdin == ("data",):
-        for i in reversed(range(len(tokens))):
-            if tokens[i] == "<<":
-                return scan.bodies.get(index, "")
-            if tokens[i] in ("<<<", "0<<<") and i + 1 < len(tokens):
-                value = tokens[i + 1]
-                # Scan strips the quotes from $'...' but leaves the dollar and escaped line breaks.
-                if value.startswith("$") and "$'" in scan.text:
-                    return _literal_escapes(value[1:])
-                return value
-    if stdin is not None or not index or _join(scan, index) not in PIPE_JOINS:
-        return ""
-    source, stdin, tokens = _scan_command(scan.commands[index - 1])
-    if not source:
-        return ""
-    name, args = _base(source[0]), source[1:]
-    if name == "cat" and not args and stdin in (None, ("data",)):
-        return _literal_stdin(scan, index - 1, stdin, tokens)
-    if name == "echo":
-        return " ".join(args)
-    if name == "printf" and args:
-        return _literal_printf(args)
-    return ""
 
 
 def _sqlite_statements(text):
@@ -2716,151 +2637,95 @@ def _sqlite_statements(text):
         yield statement
 
 
-def _sqlite_flags(args):
-    # SQLite accepts both -cmd and --cmd, including options after the database name.
-    return normalise([("sqlite3", "")], [re.sub(r"^-(?!-)", "--", a) for a in args])
-
-
-def _sqlite_copies(argv, words, pipeline, stdin=""):
-    """A backup writes its own file. A dump needs an output directive, a redirect or a pipeline that saves it."""
-    flags = _sqlite_flags(argv)
-    # Only SQL can consume .once, never the database filename or another option.
-    sql = flags.positional[1:] or [stdin]
-    dump = False
-    output = None
-    for text in flags.values("cmd") + sql:
-        for command, *args in _sqlite_statements(text):
-            if command == "vacuum" and "into" in args[:2]:  # Optional schema before INTO.
-                return True
-            if command in (".backup", ".save", ".clone") and args:
-                return True
+def _sqlite_transfer(args, literal):
+    """Distinguish a direct copy from a dump that only becomes a copy when saved."""
+    flags = normalise([("sqlite3", "")], [re.sub(r"^-(?!-)", "--", arg) for arg in args])
+    if not flags.positional or not STATE_FILE.search(flags.positional[0]):
+        return None
+    output = dump = None
+    for text in flags.values("cmd") + (flags.positional[1:] or [literal]):
+        for command, *values in _sqlite_statements(text):
+            if command == "vacuum" and "into" in values[:2]:
+                return "write"
+            if command in (".backup", ".save", ".clone") and values:
+                return "write"
             if command == ".dump":
-                dump = True
-                if output or (args and args[0] == ">"):  # Scan keeps .dump>file in one word.
-                    return True
+                if output or values[:1] == [">"]:  # Scan keeps .dump>file in one word.
+                    return "write"
+                dump = "stream"
             if command in (".output", ".once"):
-                output = command if args and args != ["stdout"] else None
+                output = command if values and values != ["stdout"] else None
             elif output == ".once":
                 output = None
-    return dump and (_copy_output(words) or _copy_pipe_target(pipeline, dump=True))
+    return dump
 
 
-def _sqlite_imports_dump(args):
-    """SQLite consumes the piped dump only when it has no SQL arguments after the database."""
-    flags = _sqlite_flags(args)
-    if flags.has("readonly") or len(flags.positional) != 1:
-        return False
-    db = flags.positional[0]
-    if db.startswith("file:"):
-        return db.partition("?")[0] != "file::memory:" and not re.search(r"[?&]mode=(?:memory|ro)(?:&|$)", db)
-    return db not in ("", ":memory:")
-
-
-def _scan_command(raw):
-    argv, stdin, _, tokens = _strip_redirects(raw)
-    argv = _command_words(argv)
-    while argv and _base(argv[0]) in WRAPPERS:
-        argv, _ = unwrap(_base(argv[0]), argv[1:])
-    return argv, stdin, tokens
-
-
-def _scan_pipe(scan, index):
-    while index < len(scan.commands) and _join(scan, index) in PIPE_JOINS:
-        argv, _, tokens = _scan_command(scan.commands[index])
-        if argv:
-            yield argv, argv + tokens
-        index += 1
-
-
-def _sqlite_stdin_copy(scan):
-    # Scan keeps the owner of each heredoc and pipe, even when Walk expands wrappers.
-    for index, raw in enumerate(scan.commands):
-        argv, stdin, tokens = _scan_command(raw)
-        if argv and _base(argv[0]) == "sqlite3" and any(STATE_FILE.search(a) for a in argv[1:]):
-            literal = _literal_stdin(scan, index, stdin, tokens)
-            if literal and _sqlite_copies(argv[1:], argv + tokens, _scan_pipe(scan, index + 1), literal):
-                return True
-    return False
-
-
-def _is_copy_sink(name, args, words, pipeline=()):
-    """Use the same write modes for a named database and for a stream of its bytes."""
-    if name not in STATE_COPY_CMDS:
-        return _copy_output(words)  # A pipeline stage can also redirect its output.
-    if name == "rsync":
-        return _rsync_copies(args, from_pipe=True)
-    if name == "tee":
-        return _copy_output(words) or bool(normalise([(name, "")], args).positional)
-    if name == "pv":
-        return _copy_output(words) or normalise([(name, "")], args).has("output")
+def _state_transfer(name, args, incoming, literal):
+    """Only known byte streams carry the database on to the next stage. A digest or count ends the stream."""
+    if name == "sqlite3":
+        return _sqlite_transfer(args, literal)
+    if name in ("rsync", "tar"):
+        flags = normalise([(name, "")], args)
+        selected = flags.positional + flags.values("include") + flags.values("include-from") + flags.values("files-from")
+        if not incoming and not any(STATE_FILE.search(arg) for arg in selected):
+            return None
+        if name == "tar":
+            return "write" if any(flags.has(mode) for mode in ("create", "append", "update")) else None
+        if flags.has("dry-run") or flags.has("list-only"):
+            return None
+        # With just a source rsync lists metadata.
+        if len(flags.positional) > 1 or any(len(_brace_variants(arg)) > 1 for arg in flags.positional):
+            return "write"
+        return None
+    if not incoming and not any(STATE_FILE.search(arg) for arg in args):
+        return None
+    if name in STATE_WRITERS:
+        return "write"
     if name in STATE_COMPRESSORS:
         flags = normalise([("compress", "inspect"), (name, "")], args)
-        inspect = flags.has("list") or flags.has("test")
-        return not inspect or flags.has("stdout") or flags.has("to-stdout") or _copy_output(words)
-    if name == "tar":
-        options = args[:args.index("--")] if "--" in args else args
-        # Traditional tar takes all flags first (fcz). With -cfPATH the rest of the word names the archive.
-        modes = set("cru")
-        if {"--create", "--append", "--update"}.intersection(options):
-            return True
-        if options and options[0].isalpha() and not set("xt").intersection(options[0]) and modes.intersection(options[0]):
-            return True
-        groups = (a.removeprefix("-").partition("f")[0] for i, a in enumerate(options) if i == 0 or a.startswith("-"))
-        return any(flags.isalpha() and modes.intersection(flags) for flags in groups)
-    if name == "sqlite3":
-        return _sqlite_copies(args, words, pipeline)
-    if name in STATE_STREAMS:
-        return _copy_output(words) or (name == "dd" and any(a.startswith("of=") for a in args))
-    return True
-
-
-def _walk_pipe(commands, index):
-    """Follow just this pipeline. Walk also emits each wrapper's inner command, sometimes with piped=False."""
-    while index < len(commands) and commands[index].piped:
-        cmd = commands[index]
-        argv = cmd.argv
-        index += 1
-        while argv and _base(argv[0]) in WRAPPERS:
-            argv, _ = unwrap(_base(argv[0]), argv[1:])
-            if index < len(commands) and commands[index].argv == tuple(argv):
-                index += 1
-        yield argv, cmd.words
-
-
-def _copy_pipe_target(pipeline, *, dump=False):
-    for argv, words in pipeline:
-        name = _base(argv[0].partition(">")[0]) if argv else ""
-        if name in {"wc", "stat", "du", "sha256sum", "shasum", "cksum"}:
-            return False  # Only metadata reaches this redirect or the rest of the pipeline.
-        if dump and name == "sqlite3":
-            return _sqlite_imports_dump(argv[1:])
-        if _is_copy_sink(name, argv[1:], words):
-            return True
-    return False
+        if flags.has("test") or flags.has("list"):
+            return None
+        return "write"
+    if name == "dd" and any(arg.startswith("of=") for arg in args):
+        return "write"
+    if name == "tee" and normalise([(name, "")], args).positional:
+        return "write"
+    if name == "pv" and normalise([(name, "")], args).has("output"):
+        return "write"
+    return "stream" if name in STATE_STREAMS else None
 
 
 def state_copy_rule(walk, ctx):
-    """Check literal file operands on each command separately so a query and an unrelated copy can share a shell line."""
+    """Follow literal operands, redirects and pipes once, using the shell scanner's command boundaries."""
     if "statev2.sqlite" not in walk.text:
         return None
-    if any(_sqlite_stdin_copy(scan) for scan in walk.scans):
-        return Matched(STATE_COPY_REFUSED, "sqlite3")
-    for index, cmd in enumerate(walk.cmds):
-        name, args = _base(cmd.argv[0]), cmd.argv[1:]
-        if name not in STATE_COPY_CMDS:
-            continue
-        if name == "rsync":
-            if _rsync_copies(args, from_pipe=False):
+    for scan in walk.scans:
+        stream, literal = False, ""
+        for index, raw in enumerate(scan.commands):
+            argv, stdin, _, redirects = _strip_redirects(raw)
+            argv = _command_words(argv)
+            while argv and _base(argv[0]) in WRAPPERS:
+                argv, _ = unwrap(_base(argv[0]), argv[1:])
+            if not argv or stdin is not None or _join(scan, index) not in PIPE_JOINS:
+                stream, literal = False, ""
+            if not argv:
+                continue
+            if stdin and stdin[0] == "file":
+                stream = bool(STATE_FILE.search(stdin[1]))
+            elif stdin == ("data",):
+                literal = scan.bodies.get(index, "")
+                for op, value in zip(redirects, redirects[1:]):
+                    if op in ("<<<", "0<<<"):
+                        literal = value
+            name, args = _base(argv[0].partition(">")[0]), argv[1:]
+            effect = _state_transfer(name, args, stream, literal)
+            stream = effect == "stream"
+            redirected = (any(token.startswith((">", "1>", "&>")) for token in redirects)
+                          or ">" in argv[0] or any("statev2.sqlite>" in arg for arg in args))
+            if effect == "write" or (stream and redirected):
                 return Matched(STATE_COPY_REFUSED, name)
-            continue
-        options = args[:args.index("--")] if "--" in args else args
-        if not any(STATE_FILE.search(word) for i, word in enumerate(cmd.words[1:], 1)
-                   if i > len(options) or (not word.startswith(("--exclude=", "--exclude-from="))
-                                           and cmd.words[i - 1] not in {"--exclude", "--exclude-from"})):
-            continue
-        pipeline = _walk_pipe(walk.cmds, index + 1)
-        if _is_copy_sink(name, args, cmd.words, pipeline) or (name in STATE_STREAMS and _copy_pipe_target(pipeline)):
-            return Matched(STATE_COPY_REFUSED, name)
+            if name != "cat" or args or redirected:
+                literal = " ".join(args) if name == "echo" and not redirected else ""
     return None
 # --- state-copy: personal only (end) ---
 

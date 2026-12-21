@@ -91,7 +91,15 @@ class PersonalRender(unittest.TestCase):
         return re.sub(r"  state-copy  \(personal only\).*\n", "", text)
 
     def test_the_personal_render_adds_only_the_two_guards(self):
-        self.assertIn("def state_copy_rule", self.personal)
+        for profile, code in (("personal", 2), ("axon-work-computer", 0)):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as home:
+                hook = hooks_render.hooks_dir(profile) / "refuse_pattern_kill.py"
+                result = subprocess.run([sys.executable, hook, "--command", "cp ~/.t3/userdata/statev2.sqlite /tmp/snapshot"],
+                                        cwd=home, env=dict(HOME=home, PATH="", AGENT_HARNESS_PROFILE=profile, AGENT_HARNESS_GUARD_LOG=os.devnull),
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, code, result.stderr)
+                if code:
+                    self.assertIn("statev2.sqlite?mode=ro", result.stderr)
         self.assertNotIn("state_copy_rule", self.work)
         self.assertNotIn("statev2.sqlite", self.work)
         self.assertIn("def shartifact_switch_rule", self.personal)
