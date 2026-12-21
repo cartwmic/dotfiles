@@ -667,7 +667,7 @@ function findOnPath(name: string): string {
 }
 
 // Raises each fault in `current` that was not alerted before and clears each key that is gone. Call it only after a good read: a failed read must not clear anything (a flapping read would alert again).
-function raiseFaults(map: Record<string, string>, current: Map<string, string>, onFresh?: (key: string) => void): string[] {
+export function raiseFaults(map: Record<string, string>, current: Map<string, string>, onFresh?: (key: string) => void): string[] {
   for (const key of Object.keys(map)) if (!current.has(key)) delete map[key];
   const fresh: string[] = [];
   for (const [key, detail] of current) {

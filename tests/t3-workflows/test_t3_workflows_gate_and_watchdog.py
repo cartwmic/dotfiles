@@ -164,13 +164,31 @@ same(identify('aa11bb22-1111'), a, 'same failure ID and fingerprint on repeat');
 console.log(JSON.stringify({ok:true}));
 """)
 
-    def test_stalled_thread_failure_ids_distinguish_runs_on_the_same_thread(self):
-        run_harness("watchdog-stalled-run-ids", WATCHDOG_FAILURE_IDS + r"""
-const stalled = runId => {
-  makeT3Db(t3DbFile, {threads:[{id:'chat-stuck',ago:45.5}], runs:[{id:runId,thread:'chat-stuck'}]});
-  return scan();
+    def test_raise_faults_reports_only_new_or_rearmed_keys(self):
+        run_harness("watchdog-raise-faults", r"""
+const {raiseFaults} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const alerted = {}, a = 'chat|run-a', b = 'chat|run-b';
+const observe = (...keys) => {
+  const fresh = [];
+  const details = raiseFaults(alerted, new Map(keys.map(key => [key,'stalled'])), key => fresh.push(key));
+  return [details,fresh];
 };
-distinctFailures('stalledThreads', await stalled('private-run-a'), await stalled('private-run-b'));
+same(observe(a), [['stalled'],[a]], 'new key');
+same(observe(a), [[],[]], 'unchanged key skips the callback');
+same(observe(a,b), [['stalled'],[b]], 'different run with the same description');
+same(observe(b), [[],[]], 'clearing a key raises nothing');
+same(observe(a,b), [['stalled'],[a]], 'only the cleared key fires again');
+console.log(JSON.stringify({ok:true}));
+""")
+
+    def test_stalled_thread_failure_ids_distinguish_runs_on_the_same_thread(self):
+        run_harness("watchdog-stalled-run-ids", WATCHDOG_SETUP + r"""
+reset();
+makeT3Db(t3DbFile, {threads:[{id:'chat-stuck',ago:45.5}],
+  runs:['private-run-a','private-run-b'].map(id => ({id,thread:'chat-stuck'}))});
+const tick = await watchdogMod.scanCandidates(Date.now());
+same([tick.stalledThreads,new Set(tick.failureIds).size], [2,2], 'one distinct ID per stalled run');
+same(JSON.stringify([tick,logRows(),sends()]).includes('private-'), false, 'run IDs stay private');
 """ + WATCHDOG_END)
 
     def test_liveness_failure_ids_distinguish_owner_evidence_and_destination(self):
@@ -476,7 +494,9 @@ fs.mkdirSync(opsDir, {recursive:true});
 fs.writeFileSync(path.join(opsDir,'watchdog-alerted.json'), JSON.stringify({deliveries}));
 const {result} = await runAsync(WD, {});
 same([result.outcome, result.candidateCount], ['receipt-unconfirmed',0], 'only the card diagnostic remains');
-same(script.journal['scan-recent-logs'].failureIds, [], 'a card receipt cannot change the alert fingerprint');
+const {details,failureIds} = script.journal['scan-recent-logs'];
+const fingerprint = watchdogMod.alertFingerprint;
+same(fingerprint('', details ? details.split('\n') : [], failureIds), fingerprint('', []), 'a card receipt cannot change the alert fingerprint');
 same([asks.length, sends().length-before, calls(triageCalls).length], [0,0,0], 'no stale retry or follow-up card');
 """ + WATCHDOG_END)
 
