@@ -106,8 +106,7 @@ function scanCandidates(now: number) {
 // A card's own missing receipt is diagnostic. Other missing receipts, failed sends
 // and even below-threshold agent-check errors rule out a timeout-only scan.
 export function onlyLedgerTimeouts(c: Candidates): boolean {
-  return c.sourceErrors >= 1 && c.details.length === c.sourceErrors &&
-    c.details.every(line => /^source-error thread-read ledger:.+: thread show timed out$/.test(line)) &&
+  return c.sourceErrors >= 1 && (c.ledgerTimeouts ?? 0) === c.sourceErrors &&
     !c.agentCheckErrors && !c.mainAlerts && !c.notifyFailures &&
     c.readbackFailures === c.cardReadbackFailures && c.cardNoticeFailures <= c.cardReadbackFailures &&
     candidateCountOf(c) === c.sourceErrors;
@@ -206,6 +205,7 @@ workflow(
           proof: Schema.optionalKey(Schema.Boolean),
           // Hard signals are optional so a run journaled before them still replays.
           sourceErrors: Schema.optionalKey(Schema.Number),
+          ledgerTimeouts: Schema.optionalKey(Schema.Number),
           livenessSources: Schema.optionalKey(Schema.Number),
           sourceStatus: Schema.optionalKey(Schema.String),
           livenessItems: Schema.optionalKey(Schema.Number),
@@ -244,6 +244,7 @@ workflow(
         const measures = {
           mainAlerts: found.mainAlerts,
           sourceErrors: found.sourceErrors,
+          ledgerTimeouts: found.ledgerTimeouts ?? 0,
           livenessSources: found.livenessSources,
           livenessItems: found.livenessItems,
           sourceStatus: found.sourceStatus,
@@ -388,6 +389,7 @@ workflow(
       quietLeft: [],
       // The hard-signal counts come from the scan step's own return (Trust 2.2a); spelled out so the Candidates type is complete.
       sourceErrors: check.sourceErrors ?? 0,
+      ledgerTimeouts: check.ledgerTimeouts ?? 0,
       livenessSources: check.livenessSources ?? 0,
       livenessItems: check.livenessItems ?? 0,
       livenessFlagged: check.livenessFlagged ?? 0,

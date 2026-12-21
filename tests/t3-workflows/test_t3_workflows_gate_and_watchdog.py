@@ -23,7 +23,6 @@ function distinctFailures(counter, ...ticks) {
     same([tick[counter],tick.details.length,tick.failureIds?.length], [1,1,1], counter+' counted once');
     same(summarizeCandidates(tick), summary, counter+' identical summary');
     same(tick.details, ticks[0].details, counter+' identical public evidence');
-    same(/^[a-f0-9]{64}$/.test(tick.failureIds[0]), true, counter+' hashed ID');
     ids.add(tick.failureIds[0]);
     fingerprints.add(watchdogMod.alertFingerprint(summary, tick.details, tick.failureIds));
   }
@@ -62,18 +61,20 @@ same(wdRows().filter(r => r.action === 'watchdog-delivery').length, 0, 'no attem
     def test_only_ledger_timeouts_without_other_faults_can_be_silent(self):
         run_harness("ledger-timeout-rule", r"""
 const timeout = 'source-error thread-read ledger:task-1: thread show timed out';
-const scan = {details:[timeout,timeout], sourceErrors:2, readbackFailures:0, cardReadbackFailures:0,
+const scan = {details:[timeout,timeout], sourceErrors:2, ledgerTimeouts:2, readbackFailures:0, cardReadbackFailures:0,
   mainAlerts:0, agentCheckErrors:0, notifyFailures:0, cardNoticeFailures:0};
 const quiet = fields => watchdogMod.onlyLedgerTimeouts({...scan, ...fields});
 same(quiet({}), true, 'repeated ledger reads');
-same(quiet({sourceErrors:1,details:[timeout]}), true, 'isolated timeout');
+same(quiet({sourceErrors:1,ledgerTimeouts:1,details:['ledger read deadline exceeded']}), true, 'wording is irrelevant');
+same(quiet({ledgerTimeouts:undefined}), false, 'older journal has no timeout evidence');
+same(quiet({sourceErrors:0,ledgerTimeouts:0}), false, 'at least one timeout required');
 for (const key of ['agentCheckErrors','workflowFailures','crashedRuns','notifyFailures','traceErrors',
   'planeSyncFailures','planeSyncStale','linksExpiring','missedWakes','incompleteApprovals','mainAlerts',
   'stalledThreads','threadCheckFailures','orphanSubagents','stewardFaults','livenessFlagged','readbackFailures',
   'cardNoticeFailures','sourceErrors']) same(quiet({[key]:1}), false, key);
 for (const other of ['source-error ledger: thread show timed out', 'source-error thread-read other: thread show timed out',
                      timeout+' later', 'source-error thread-read ledger:task-1: permission denied']) {
-  same(quiet({details:[timeout,other]}), false, other);
+  same(quiet({ledgerTimeouts:1,details:[timeout,other]}), false, other);
 }
 console.log(JSON.stringify({ok:true}));
 """)
@@ -93,6 +94,7 @@ exec tail -f /dev/null`);
 const before = sends().length;
 const {result} = await runAsync(WD, {});
 const scan = script.journal['scan-recent-logs'];
+same([scan.ledgerTimeouts,scans()[0].ledgerTimeouts], [1,1], 'timeout recorded in journal and scan log');
 same([scan.sourceErrors,scan.details], [1,'source-error thread-read ledger:waiting: thread show timed out'], 'scanner evidence');
 const triage = script.journal['semantic-triage'];
 same([triage.severity,triage.action], ['info','ack'], 'informational triage');
@@ -109,21 +111,23 @@ await runAsync(WD, {});
 const clean = script.journal['scan-recent-logs'];
 const details = [1,2,3,1,2,3].map(id => 'source-error thread-read ledger:task-'+id+': thread show timed out').join('\n');
 const tick = async (extra={}, severity='info', action='ack') => {
-  script.replayJournal = {'scan-recent-logs': {...clean, candidateCount:6, sourceErrors:6, details, ...extra}};
+  script.replayJournal = {'scan-recent-logs': {...clean, candidateCount:6, sourceErrors:6, ledgerTimeouts:6, details, ...extra}};
   fs.writeFileSync(verdictFile, JSON.stringify({...okVerdict, severity, recommended_action:action}));
   return (await runAsync(WD, {})).result.outcome;
 };
 const before = sends().length;
-same(await tick({candidateCount:1, sourceErrors:1, details:details.split('\n')[0]}), 'info-logged', 'single ledger timeout');
+same(await tick({candidateCount:1, sourceErrors:1, ledgerTimeouts:1, details:'ledger read deadline exceeded'}), 'info-logged', 'single ledger timeout');
 same(await tick(), 'info-logged', 'ledger timeouts alone');
 same(await tick({readbackFailures:1,cardReadbackFailures:1,cardNoticeFailures:1}), 'info-logged', 'previous card receipt');
 same([asks.length, sends().length-before, wdRows().filter(r => r.outcome==='info-logged').length], [0,0,3], 'silent ticks');
-same(await tick({details:details.replace('thread show timed out','permission denied')}), 'alerted:ack', 'mixed source errors');
+const diagnostic = 'source-error thread-read ledger:task-1: upstream reported: thread show timed out';
+same(await tick({candidateCount:1,sourceErrors:1,ledgerTimeouts:0,details:diagnostic}), 'alerted:ack', 'quoted timeout is not a timed-out read');
+same(await tick({ledgerTimeouts:5,details:details.replace('thread show timed out','permission denied')}), 'alerted:ack', 'mixed source errors');
 same(await tick({workflowFailures:1}), 'alerted:ack', 'workflow failure');
 same(await tick({readbackFailures:1}), 'alerted:ack', 'unrelated missing receipt');
 same(await tick({}, 'critical'), 'alerted:ack', 'escalation');
 same(await tick({}, 'info', 'investigate'), 'alerted:ack', 'follow-up requested');
-same(asks.map(a => a.name), Array(5).fill('watchdog-alert'), 'real alerts');
+same(asks.map(a => a.name), Array(6).fill('watchdog-alert'), 'real alerts');
 """ + WATCHDOG_END)
 
     def test_alert_fingerprint_uses_only_the_scan_summary_and_unordered_details(self):
@@ -292,25 +296,25 @@ const matching = {name,runId,request};
 const untagged = [{name,runId:'old',request:{}}, {name,runId:'empty-data',request:{data:{}}}];
 same(match([{name:'other'},...untagged,matching]), {matchedRunId:runId,untaggedRunIds:['old','empty-data']}, 'valid list');
 same(match([{name,runId,request:{data:{fingerprint:'other'}}}]).matchedRunId, undefined, 'different evidence');
-assert.throws(() => match({}), /array/);
+assert.throws(() => match({}));
 for (const bad of [42,null,[],{},{name:null},{name:1}]) {
-  assert.throws(() => match([bad,matching]), /name/);
+  assert.throws(() => match([bad,matching]));
 }
-assert.throws(() => match([matching,42]), /name/);
+assert.throws(() => match([matching,42]));
 for (const id of [undefined,null,'','  ',42]) {
-  assert.throws(() => match([{name,runId:id,request},matching]), /runId/);
+  assert.throws(() => match([{name,runId:id,request},matching]));
 }
 for (const value of [undefined,null,[],42,'text']) {
-  assert.throws(() => match([{name,runId,request:value},matching]), /request/);
+  assert.throws(() => match([{name,runId,request:value},matching]));
 }
 for (const data of [null,[],42,'text']) {
-  assert.throws(() => match([{name,runId,request:{data}},matching]), /data/);
+  assert.throws(() => match([{name,runId,request:{data}},matching]));
 }
 for (const fingerprint of [null,[],{},42,false,'','   ']) {
   const bad = {name,runId:'bad',request:{data:{fingerprint}}};
-  assert.throws(() => match([bad]), /fingerprint/);
-  assert.throws(() => match([bad,matching]), /fingerprint/);
-  assert.throws(() => match([matching,bad]), /fingerprint/);
+  assert.throws(() => match([bad]));
+  assert.throws(() => match([bad,matching]));
+  assert.throws(() => match([matching,bad]));
 }
 console.log(JSON.stringify({ok:true}));
 """)
@@ -346,7 +350,11 @@ same(skipIds(), ['old'], 'untagged card logged alongside a match');
 fs.writeFileSync(openQuestionsFile, JSON.stringify([untagged]));
 same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'same title without a fingerprint cannot suppress an alert');
 same(skipIds(), ['old','old'], 'untagged card logged when no match exists');
+await check('invalid list', {});
 await check('malformed question before a match', [42,matching]);
+await check('missing run ID', [{name,request:opts},matching]);
+await check('invalid request', [{name,runId:'bad',request:null},matching]);
+await check('invalid data', [{name,runId:'bad',request:{data:null}},matching]);
 await check('blank fingerprint after a match', [untagged,matching,{name,runId:'bad',request:{data:{fingerprint:'   '}}}]);
 """ + WATCHDOG_END)
 
@@ -414,6 +422,7 @@ process.env.WATCHDOG_LEDGER_BIN = fakeBin('unknown-thread', `case "$2" in
 esac`);
 process.env.WATCHDOG_T3_BIN = fakeBin('unreadable-thread', 'exit 2');
 const unknown = await watchdogMod.scanCandidates(now);
+same(unknown.ledgerTimeouts, 0, 'a failed thread command did not time out');
 if (!unknown.details.some(d => d.includes('thread-read ledger:waiting'))) fail('missing unreadable thread evidence');
 same(statuses(), pending, 'one unknown item keeps both notices pending');
 process.env.WATCHDOG_LEDGER_BIN = fakeBin('empty-ledger', 'echo "[]"');

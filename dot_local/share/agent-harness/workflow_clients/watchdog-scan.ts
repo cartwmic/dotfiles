@@ -66,6 +66,7 @@ export interface Candidates {
   quietItems: QuietItem[];
   quietLeft: QuietLeft[];
   sourceErrors: number;
+  ledgerTimeouts?: number;
   // Ledger workstreams: sources read, and items in them. Not a liveness flag.
   livenessSources: number;
   // I1 observability: each liveness source's status in this scan (ledger=ok|missing|error), or not-read when the switch is off.
@@ -1369,9 +1370,9 @@ async function ledgerWorkstreamsSource(ledgerBin: string): Promise<{ rows?: unkn
 
 
 // Reads `thread show` for one task: live when it has an active run, background tasks, a blocked thread wait or a pending request. A thread that is gone (the CLI says "is no longer available", as the scratch probe showed) is "missing", which counts toward the flag.
-async function threadLiveState(t3Bin: string, id: string): Promise<"live" | "idle" | "missing"> {
+async function threadLiveState(t3Bin: string, id: string): Promise<"live" | "idle" | "missing" | "timeout"> {
   const run = await runCommandResult(t3Bin, ["thread", "show", "--messages", "1", "--json", id], { timeout: LEDGER_TIMEOUT_MS });
-  if (run.timedOut) throw new Error("thread show timed out");
+  if (run.timedOut) return "timeout";
   let parsed: unknown = null;
   try {
     parsed = JSON.parse(run.stdout);
@@ -1395,7 +1396,7 @@ async function threadLiveState(t3Bin: string, id: string): Promise<"live" | "idl
 const STALL_FLAG_KINDS = new Set(["missing-handoff", "hold-expired"]);
 const evidenceHash = (evidence: string): string => createHash("sha256").update(evidence).digest("hex").slice(0, 16);
 // `dest` is the configured Coordinator thread (readThreadId), the destination a flag's notice is keyed to.
-async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnType<typeof watchdogPaths>, now: number, alerted: Alerted, askRefs: Set<string> = new Set(), dest = ""): Promise<{ open: string[]; unknown: Set<string>; fresh: string[]; cleared: string[]; errors: string[]; early: string[] }> {
+async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnType<typeof watchdogPaths>, now: number, alerted: Alerted, askRefs: Set<string> = new Set(), dest = ""): Promise<{ open: string[]; unknown: Set<string>; fresh: string[]; cleared: string[]; errors: string[]; ledgerTimeouts: number; early: string[] }> {
   const since = now - stallMinutes() * 60_000;
   const stallMs = stallMinutes() * 60_000;
   // Trust 2.2a liveness false alert: each stall flag still saved (open now, or cleared by this pass), with its tasks and alert time. The tasks come from the saved flag (`<kind>|<tasks>|coordinator`), read before this pass rewrites it.
@@ -1429,6 +1430,7 @@ async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnT
   const fresh: string[] = [];
   const unknown = new Set<string>();
   const errors: string[] = [];
+  let ledgerTimeouts = 0;
   // Keeps an item open. Its evidence is remembered, so the same flag raises one notice, not one per scan.
   // The key is `<kind>|<tasks>|<evidence hash>|<destination>`. The kind and tasks stay first (the episode lookup above reads them there), so a change of any part is a new notice.
   const flag = (id: string, evidence: string): void => {
@@ -1447,7 +1449,13 @@ async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnT
     for (const task of item.owner) {
       if (live) break;
       try {
-        live = (await threadLiveState(p.t3Bin, task)) === "live";
+        const state = await threadLiveState(p.t3Bin, task);
+        if (state === "timeout") {
+          ledgerTimeouts++;
+          readFailed = true;
+          errors.push(`thread-read ${item.id}: thread show timed out`);
+        }
+        live = state === "live";
       } catch (err) {
         readFailed = true;
         errors.push(`thread-read ${item.id}: ${String((err as Error).message ?? err).split("\n")[0]}`);
@@ -1468,7 +1476,7 @@ async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnT
     delete alerted.liveness[id];
     cleared.push(id);
   }
-  return { open, unknown, fresh, cleared, errors, early: [...early] };
+  return { open, unknown, fresh, cleared, errors, ledgerTimeouts, early: [...early] };
 }
 
 // Threads waiting at an open gate or decision are not stalled.
@@ -1853,6 +1861,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
         const live = await ledgerLiveness(items, holds.heldItems, p, now, alerted, askRefs, coordinatorNow);
         liveStanding = live.open; // Only escalate flags this scan could verify.
         found.livenessFlagged = live.fresh.length;
+        found.ledgerTimeouts = live.ledgerTimeouts;
         const freshWhy = new Map<string, string>();
         for (const id of live.fresh) {
           const kind = (alerted.liveness[id] ?? "").split("|")[0];
