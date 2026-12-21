@@ -65,31 +65,16 @@ process.env.WATCHDOG_LEDGER_BIN = fakeBin('ledger', `case "$2" in
   workstreams) echo '[{"name":"waiting","pane":"t3:slow"}]' ;;
   asks) echo '[]' ;;
   *) exit 1 ;; esac`);
-process.env.WATCHDOG_T3_BIN = fakeBin('slow-thread', `case "$1 $2 $6" in
-  "thread show slow") exec tail -f /dev/null ;;
-  "thread show coord-thread") echo '{"messages":[]}' ;;
-  *) exit 1 ;; esac`);
+process.env.WATCHDOG_T3_BIN = fakeBin('slow-thread', `[ "$1 $2 $6" = "thread show slow" ] || exit 1
+exec tail -f /dev/null`);
 const before = sends().length;
-for (const tick of [1,2,3]) {
-  if (tick === 3) fs.appendFileSync(wfLog, JSON.stringify({utc:iso(1000),workflow:'change',outcome:'turn-failed'})+'\n');
-  const started = performance.now();
-  const {result} = await runAsync(WD, {});
-  const elapsedMs = performance.now() - started;
-  if (elapsedMs < 14_000 || elapsedMs > 25_000) fail(`tick ${tick}: expected the 15s thread timeout, took ${elapsedMs} ms`);
-  const scan = script.journal['scan-recent-logs'];
-  same(scan.sourceErrors, 1, 'one thread timeout per tick');
-  same(scan.details.split('\n').includes('source-error thread-read ledger:waiting: thread show timed out'), true, 'scanner evidence');
-  const triage = script.journal['semantic-triage'];
-  same([triage.severity,triage.action], ['info','ack'], 'informational triage');
-  if (tick < 3) {
-    same(result.outcome, 'info-logged', 'timeout tick '+tick);
-    same([asks.length,sends().length-before], [0,0], 'no cards or notices for timeouts alone');
-  } else {
-    same([scan.workflowFailures,result.outcome], [1,'alerted:ack'], 'mixed failure alerts');
-    same(asks.map(a => a.name), ['watchdog-alert'], 'one card');
-    same(sends().slice(before).map(s => s.args[2]), ['coord-thread'], 'one Coordinator notice');
-  }
-}
+const {result} = await runAsync(WD, {});
+const scan = script.journal['scan-recent-logs'];
+same([scan.sourceErrors,scan.details], [1,'source-error thread-read ledger:waiting: thread show timed out'], 'scanner evidence');
+const triage = script.journal['semantic-triage'];
+same([triage.severity,triage.action], ['info','ack'], 'informational triage');
+same(result.outcome, 'info-logged', 'ledger timeout alone');
+same([asks.length,sends().length-before], [0,0], 'no cards or notices');
 """ + WATCHDOG_END)
 
     def test_ledger_timeout_ticks_log_info_but_mixed_and_escalated_scans_alert(self):
