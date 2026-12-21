@@ -11,4 +11,4 @@
 {{-     end }}
 {{-   end }}
 {{- end }}
-{{- dict "owned" $owned "wanted" (dict) | toJson }}
+{{- dict "owned" $owned | toJson }}
