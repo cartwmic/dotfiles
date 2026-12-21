@@ -65,32 +65,30 @@ process.env.WATCHDOG_LEDGER_BIN = fakeBin('ledger', `case "$2" in
   workstreams) echo '[{"name":"waiting","pane":"t3:slow"}]' ;;
   asks) echo '[]' ;;
   *) exit 1 ;; esac`);
-const t3 = fakeBin('slow-thread', `[ "$1 $2" = "thread show" ] || exit 1
-exec tail -f /dev/null`);
-process.env.WATCHDOG_T3_BIN = t3;
-// execFile owns this timer. Shorten only the stand-in's deadline and let Node kill the child.
-const cp = require('node:child_process');
-const execFile = cp.execFile;
+process.env.WATCHDOG_T3_BIN = fakeBin('slow-thread', `case "$1 $2 $6" in
+  "thread show slow") exec tail -f /dev/null ;;
+  "thread show coord-thread") echo '{"messages":[]}' ;;
+  *) exit 1 ;; esac`);
 const before = sends().length;
-try {
-  cp.execFile = (bin, args, opts, cb) => execFile(bin, args,
-    bin === t3 ? {...opts,timeout:Math.min(opts.timeout,100)} : opts, cb);
-  for (const tick of [1,2]) {
-    same((await runAsync(WD, {})).result.outcome, 'info-logged', 'timeout tick '+tick);
-    const scan = script.journal['scan-recent-logs'];
-    same([scan.sourceErrors,scan.details], [1,'source-error thread-read ledger:waiting: thread show timed out'], 'scanner evidence');
-  }
-  same([asks.length,sends().length-before], [0,0], 'no cards or notices for timeouts alone');
-  fs.appendFileSync(wfLog, JSON.stringify({utc:iso(1000),workflow:'change',outcome:'turn-failed'})+'\n');
-  same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'mixed failure alerts');
-  const mixed = script.journal['scan-recent-logs'];
+for (const tick of [1,2,3]) {
+  if (tick === 3) fs.appendFileSync(wfLog, JSON.stringify({utc:iso(1000),workflow:'change',outcome:'turn-failed'})+'\n');
+  const started = performance.now();
+  const {result} = await runAsync(WD, {});
+  const elapsedMs = performance.now() - started;
+  if (elapsedMs < 14_000 || elapsedMs > 25_000) fail(`tick ${tick}: expected the 15s thread timeout, took ${elapsedMs} ms`);
+  const scan = script.journal['scan-recent-logs'];
+  same(scan.sourceErrors, 1, 'one thread timeout per tick');
+  same(scan.details.split('\n').includes('source-error thread-read ledger:waiting: thread show timed out'), true, 'scanner evidence');
   const triage = script.journal['semantic-triage'];
-  same([triage.severity,triage.action], ['info','ack'], 'mixed failure alerts even with informational triage');
-  same([mixed.sourceErrors,mixed.workflowFailures], [1,1], 'timeout and workflow failure');
-  same(asks.map(a => a.name), ['watchdog-alert'], 'one card');
-  same(sends().slice(before).map(s => s.args[2]), ['coord-thread'], 'one Coordinator notice');
-} finally {
-  cp.execFile = execFile;
+  same([triage.severity,triage.action], ['info','ack'], 'informational triage');
+  if (tick < 3) {
+    same(result.outcome, 'info-logged', 'timeout tick '+tick);
+    same([asks.length,sends().length-before], [0,0], 'no cards or notices for timeouts alone');
+  } else {
+    same([scan.workflowFailures,result.outcome], [1,'alerted:ack'], 'mixed failure alerts');
+    same(asks.map(a => a.name), ['watchdog-alert'], 'one card');
+    same(sends().slice(before).map(s => s.args[2]), ['coord-thread'], 'one Coordinator notice');
+  }
 }
 """ + WATCHDOG_END)
 
