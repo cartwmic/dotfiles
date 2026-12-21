@@ -2,9 +2,10 @@
 """Bump the four Loop Engine tool pins to a release in one command: PR, merge, scoped apply on this machine.
 
     loop_engine_bump.py vX.Y.Z [--source DIR]
+    loop_engine_bump.py --mise-destination [--source DIR]   (read only, any profile)
 
-This is playbook rule 7c57de5a as one command. Personal profile only: it refuses on any other profile before it does
-anything. The steps, and the step a stop names:
+This is playbook rule 7c57de5a as one command. Only personal hosts can bump a release. A manual import can ask
+for the managed pin destination on any profile. The steps, and the step a stop names:
 
   profile  chezmoi's profile must be personal (read with dump-config, which runs no hook)
   settings repo-settings-check cartwmic/loop-engine; keeps one `repo-settings` issue in dotfiles in step with the answer: a difference opens or updates it
@@ -70,7 +71,7 @@ MISE_PERSONAL = "conf.d/00-personal.toml"
 # agent_kit_bump.py's two pin files (KIT, PIN_FILES there; tests/ci-main-status checks the copies match). One PR may carry both bumps
 # when two releases land close together: this script leaves these files to agent_kit_bump.py and still stops on any other outsider.
 AGENT_KIT_PINS = ("dot_local/share/agent-kit/package.json", "dot_local/share/agent-kit/package-lock.json")
-IMPORT_TOOL = "dot_local/user_scripts/executable_import_release_skills.py"
+IMPORT_TOOL = "scripts/import_release_skills.py"
 HARNESS_TOOL = "dot_local/user_scripts/executable_apply_harness_config.sh"
 # Container mode's run_onchange script (run_onchange_after_05_container_tools.sh.tmpl): its content embeds a hash of the mise pins, so a pin bump leaves it pending.
 CONTAINER_TOOLS = "05_container_tools.sh"
@@ -188,7 +189,7 @@ class Log:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(line) + "\n")
-        print("[%s] %s: %s" % (NAME, step, detail), flush=True)
+        print("[%s] %s: %s" % (NAME, step, detail), file=sys.stdout if self.tag else sys.stderr, flush=True)
 
 
 def run(cmd, step, cwd=None, env=None, check=True):
@@ -626,16 +627,23 @@ def apply(source, dest, sha, pr, version, log):
 def bump(args, log):
     config = chezmoi_config(Path(args.source), "profile")
     profile = (config.get("data") or {}).get("profile")
-    if profile != "personal":
-        raise Stop("profile", "profile is %r; this script runs only on personal, and nothing was done" % profile)
-    log.record("profile", "ok", "personal")
+    if not args.mise_destination:
+        if profile != "personal":
+            raise Stop("profile", "profile is %r; this script runs only on personal, and nothing was done" % profile)
+        log.record("profile", "ok", "personal")
     config.pop("hooks", None)
     config["persistentState"] = chezmoi_state_file(Path(args.source), config, "profile")
     with tempfile.TemporaryDirectory(prefix=NAME + "-") as tmp:
         HOOKLESS_CONFIG[:] = [Path(tmp) / "chezmoi.json"]
         HOOKLESS_CONFIG[0].write_text(json.dumps(config))
         try:
-            return bump_personal(args, Path(config["destDir"]), log)
+            dest = Path(config["destDir"])
+            if args.mise_destination:
+                path = mise_destination(Path(args.source), dest / ".config/mise/config.toml")
+                log.record("mise-destination", "ok", str(path))
+                print(path)
+                return 0
+            return bump_personal(args, dest, log)
         finally:
             HOOKLESS_CONFIG.clear()
             MISE_DESTINATIONS.clear()
@@ -675,13 +683,15 @@ def bump_personal(args, dest, log):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("tag", help="Loop Engine release tag, vX.Y.Z")
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("tag", nargs="?", help="Loop Engine release tag, vX.Y.Z")
+    action.add_argument("--mise-destination", action="store_true", help="print the one managed mise pin file and exit")
     parser.add_argument("--source", default=os.environ.get("CHEZMOI_SOURCE_DIR") or str(Path.home() / ".local/share/chezmoi"),
                         help="chezmoi source checkout (default: CHEZMOI_SOURCE_DIR, else ~/.local/share/chezmoi)")
     parser.add_argument("--poll", type=float, default=float(os.environ.get("LOOP_ENGINE_BUMP_POLL_SECONDS", "30")),
                         help="seconds between check polls (default 30)")
     args = parser.parse_args(argv)
-    if not TAG.match(args.tag):
+    if args.tag is not None and not TAG.match(args.tag):
         parser.error("tag must look like v1.2.3")
     log = Log(args.tag)
     try:

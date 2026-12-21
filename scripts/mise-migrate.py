@@ -70,7 +70,17 @@ def mode_of(path):
 def personal_digest():
     if not stat.S_ISREG(PERSONAL.lstat().st_mode):
         raise Refused(f"Inspect {PERSONAL} before retrying. Expected a regular file")
-    return hashlib.sha256(PERSONAL.read_bytes()).hexdigest()
+    # The drop-in depends only on the literal pin file. Render without the host's hooks or state lock.
+    source = Path(__file__).resolve().parents[1]
+    template = source / "dot_config/mise/conf.d/00-personal.toml.tmpl"
+    rendered = subprocess.run([os.environ.get("CHEZMOI_EXECUTABLE") or "chezmoi", "--source", source,
+                               "--config", os.devnull, "--config-format", "yaml", "execute-template"],
+                              input=template.read_bytes(), capture_output=True)
+    if rendered.returncode:
+        raise RuntimeError(f"Cannot render {template}: {rendered.stderr.decode(errors='replace').strip()}")
+    if PERSONAL.read_bytes() != rendered.stdout:
+        raise Refused(f"Inspect {PERSONAL} before retrying. It differs from the generated configuration")
+    return hashlib.sha256(rendered.stdout).hexdigest()
 
 
 def retire(path, record):

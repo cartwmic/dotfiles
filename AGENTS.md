@@ -124,7 +124,7 @@ Linux included (Michael, ask 845). The `private_` after `modify_` in the file na
 Agent harness: canonical skills and MCP live under
 `dot_local/share/agent-harness/`. Adapters project into Claude, Codex, and
 Pi. Keep harness-specific semantics in adapters. After canonical changes,
-follow the [apply and verify sequence](./dot_local/share/agent-harness/README.md#apply-and-verify):
+follow the [apply and verify sequence](./dot_local/share/agent-harness/README.md.tmpl#apply-and-verify):
 preview the current source, obtain approval, then deploy it. For skill changes,
 continue with the linked interactive skill sync using the same worktree source.
 For MCP changes, verify the generated output in each affected harness.

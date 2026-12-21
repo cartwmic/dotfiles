@@ -1,0 +1,10 @@
+{{- $script := include "scripts/import_release_skills.py" -}}
+{{- if eq .profile "personal" -}}
+{{- $script -}}
+{{- else -}}
+{{- /* Keep the original work instructions. Only the manual preview differs. */ -}}
+{{- $work := `    print("next: review git diff; chezmoi --source %s apply --dry-run --verbose ~/.local/share/agent-harness/canonical/skills ~/.config/mise/config.toml," % source)
+    print("      get approval, apply those targets, then run: import_release_skills.py verify-deployed --source %s" % source)
+` -}}
+{{- regexReplaceAll "(?ms)^    # Manual deployment preview.*?^    return 0" $script (print $work "    return 0") -}}
+{{- end -}}

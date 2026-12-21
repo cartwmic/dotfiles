@@ -330,8 +330,17 @@ def do_import(args):
     if pin_text is not None:
         write_atomic(source / MISE_CONFIG, pin_text.encode("utf-8"))
     print("applied to %s" % source)
-    print("next: review git diff; chezmoi --source %s apply --dry-run --verbose ~/.local/share/agent-harness/canonical/skills ~/.config/mise/config.toml," % source)
-    print("      get approval, apply those targets, then run: import_release_skills.py verify-deployed --source %s" % source)
+    # Manual deployment preview
+    import shlex
+    repo = shlex.quote(str(source))
+    preview = f'chezmoi --source {repo} apply --dry-run --verbose ~/.local/share/agent-harness/canonical/skills'
+    if args.pins:
+        lookup = f'python3 {repo}/dot_local/user_scripts/executable_loop_engine_bump.py --source {repo} --mise-destination'
+        preview = f'mise_pin=$({lookup}) && {preview} "$mise_pin"'
+    print("Review git diff, then preview the managed targets.")
+    print(preview)
+    print("After approval, apply the same targets and run:")
+    print(f"import_release_skills.py verify-deployed --source {repo}")
     return 0
 
 

@@ -4,6 +4,7 @@
 Fresh Bash and zsh processes with inherited kit and shim paths in a throwaway HOME: the source's own zsh startup files, mise config and the personal-only agent-kit.toml rendered by
 the real chezmoi, the complete zshrc and the real mise. Each case requires only the tools it runs.
 """
+import hashlib
 import json
 import os
 import shutil
@@ -190,7 +191,7 @@ class KitPath(unittest.TestCase):
 
     def restore(self):
         return subprocess.run([sys.executable, ROOT / "scripts/mise-migrate.py", "restore"],
-                              cwd=self.tmp, env=self.shell_env(), capture_output=True, text=True, timeout=60)
+                              cwd=self.tmp, env={**self.shell_env(), "CHEZMOI_EXECUTABLE": CHEZMOI}, capture_output=True, text=True, timeout=60)
 
     def test_restore_without_migration_keeps_unrelated_drop_in(self):
         personal = self.home / ".config/mise/conf.d/00-personal.toml"
@@ -204,6 +205,41 @@ class KitPath(unittest.TestCase):
         self.assertTrue(saved.exists())
         self.assertFalse((personal.parent.parent / "config.toml").exists())
         self.assert_log("absent", "restore-mise")
+
+    def test_hook_and_restore_never_claim_an_unrelated_drop_in(self):
+        config = self.home / ".config/mise"
+        old = config / "config.toml"
+        shared = (ROOT / "dot_config/mise/config.toml").read_bytes()
+        old.write_bytes(shared)
+        personal = config / "conf.d/00-personal.toml"
+        personal.write_text("# unrelated\n")
+        with self.assertRaisesRegex(AssertionError, "00-personal.toml"):
+            self.apply(self.home, [config / "conf.d/66_retire_shared_config.sh"], scripts=True)
+        refusal = self.assert_log("refused", "retire-shared-mise-config")
+        self.assertIn(str(personal), refusal["error"])
+        self.assertNotIn("personal_sha256", refusal)
+        self.assertEqual(self.restore().returncode, 0)
+        self.assert_log("absent", "restore-mise")
+        self.assertEqual(old.read_bytes(), shared)
+        self.assertEqual(personal.read_text(), "# unrelated\n")
+
+    def test_restore_rechecks_a_legacy_record_that_claimed_an_unrelated_file(self):
+        config = self.home / ".config/mise"
+        personal = config / "conf.d/00-personal.toml"
+        personal.write_text("# unrelated\n")
+        state = self.home / ".local/state/agent-harness"
+        saved = state / "backups/mise/config.toml.bak.20261221T010203.000000Z"
+        saved.parent.mkdir(parents=True)
+        shutil.copy(ROOT / "dot_config/mise/config.toml", saved)
+        action = "retire-shared-mise-config"
+        event = dict(action=action, outcome="backed-up", path=str(config / "config.toml"), backup=str(saved),
+                     personal_sha256=hashlib.sha256(personal.read_bytes()).hexdigest())
+        (state / (action + ".jsonl")).write_text(json.dumps(event) + "\n")
+        self.assertEqual(self.restore().returncode, 1)
+        self.assertIn(str(personal), self.assert_log("refused", "restore-mise")["error"])
+        self.assertEqual(personal.read_text(), "# unrelated\n")
+        self.assertTrue(saved.is_file())
+        self.assertFalse((config / "config.toml").exists())
 
     def test_restore_refuses_a_replaced_drop_in_before_moving_either_file(self):
         config = self.home / ".config/mise"
@@ -252,6 +288,7 @@ class KitPath(unittest.TestCase):
         script = "66_retire_shared_config.sh"
         (mise / "conf.d").mkdir()
         shutil.copy(ROOT / "dot_config/mise/conf.d" / ("run_once_after_" + script), mise / "conf.d")
+        shutil.copy(ROOT / "dot_config/mise/conf.d/00-personal.toml.tmpl", mise / "conf.d")
         self.apply(self.home, [config / "conf.d" / script], scripts=True, source=source)
         self.assertFalse(old.exists())
         backup = Path(self.assert_log("backed-up", "retire-shared-mise-config")["backup"])

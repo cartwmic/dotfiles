@@ -1,4 +1,4 @@
-"""Black-box tests for dot_local/user_scripts/executable_import_release_skills.py.
+"""Black-box tests for scripts/import_release_skills.py.
 
 Each test runs the real script as a subprocess against a throwaway chezmoi source tree, with a fake `gh` on PATH that serves
 a small made-up release (a tag, its tree listing and its archive). Nothing here reaches GitHub, the real chezmoi source,
@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -23,7 +24,7 @@ from old_suite import pruned  # noqa: E402
 import inproc  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "dot_local" / "user_scripts" / "executable_import_release_skills.py"
+SCRIPT = ROOT / "scripts/import_release_skills.py"
 SKILLS = Path("dot_local/share/agent-harness/canonical/skills")
 COMMIT = "a" * 40
 MOVED_COMMIT = "b" * 40
@@ -586,6 +587,46 @@ class PinsOnlyTests(Fixture):
         self.assertEqual(self.tree_state(), before)  # the canonical tree is unchanged and holds none of the retired names
         self.assertEqual(list(before), ["my-own-skill/SKILL.md"])
         self.assertEqual(self.config.read_text(), 'gh = "latest"\n' + self.PINS.replace('version = "0.9.0"', 'version = "1.0.0"'))
+
+    def test_manual_pin_preview_and_apply_follow_the_managed_file(self):
+        tools = self.source / "dot_local/user_scripts"
+        tools.mkdir(parents=True)
+        bump = "executable_loop_engine_bump.py"
+        shutil.copy(ROOT / "dot_local/user_scripts" / bump, tools / bump)
+        mise = self.source / "dot_config/mise"
+        (mise / "conf.d").mkdir()
+        shutil.copy(ROOT / "dot_config/mise/.chezmoiignore", mise)
+        shutil.copy(ROOT / "dot_config/mise/conf.d/00-personal.toml.tmpl", mise / "conf.d")
+        (mise / "conf.d/container.toml.tmpl").write_text('{{ include "dot_config/mise/config.toml" }}')
+        (self.source / ".chezmoiignore").write_text(
+            '{{ if (includeTemplate "container" . | fromJson).enabled }}\n.config/mise/config.toml\n'
+            '{{ else }}\n.config/mise/conf.d/container.toml\n{{ end }}\n')
+        shutil.copytree(ROOT / ".chezmoitemplates", self.source / ".chezmoitemplates")
+        for profile, pod, target in (("personal", False, "conf.d/00-personal.toml"),
+                                     ("personal", True, "conf.d/container.toml"),
+                                     ("axon-work-computer", False, "config.toml")):
+            if pod and sys.platform != "linux":
+                continue
+            with self.subTest(profile=profile, pod=pod):
+                home = self.dir / (profile + str(pod))
+                (home / ".config/mise/conf.d").mkdir(parents=True)
+                (home / ".local/share/agent-harness/canonical/skills").mkdir(parents=True)
+                config = home / ".config/chezmoi/chezmoi.json"
+                config.parent.mkdir(parents=True)
+                config.write_text(json.dumps({"data": {"profile": profile, "container": {"enabled": pod}}}))
+                env = {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"), "PATH": str(self.bin) + os.pathsep + os.environ["PATH"]}
+                result = self.run_tool("import", "v1.0.0", "--source", str(self.source), "--pins", "--apply", **env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                preview = next(line for line in result.stdout.splitlines() if "apply --dry-run" in line)
+                dest = home / ".config/mise" / target
+                for command in (preview, preview.replace(" --dry-run --verbose", "")):
+                    done = subprocess.run(["sh", "-ec", command], env=env, capture_output=True, text=True, timeout=60)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    if command == preview:
+                        self.assertIn(".config/mise/" + target, done.stdout)
+                        self.assertFalse(dest.exists())
+                self.assertIn("1.0.0", dest.read_text())
+                self.assertEqual(list((home / ".config/mise").rglob("*.toml")), [dest])
 
     def release_repo(self, files):
         repo = self.dir / "release-repo"
