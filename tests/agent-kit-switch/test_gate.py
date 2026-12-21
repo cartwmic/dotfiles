@@ -93,6 +93,14 @@ class ProfileGate(unittest.TestCase):
         if sys.platform == "linux":
             self.assertNotIn(script, managed("personal", "  container: {enabled: true}\n", kind="scripts"))
 
+    def test_no_shim_cleanup_when_the_kit_is_disabled(self):
+        # The root agent-events gate rejects a disabled personal kit. Exercise the mise gate itself.
+        cm = source_tree.ScratchChezmoi()
+        cm.config.write_text("data:\n  profile: personal\n  agentKit: {enabled: false}\n")
+        gate = (REPO / "dot_config/mise/.chezmoiignore").read_text()
+        ignored = cm.run("execute-template", gate, text=True, check=True).stdout.splitlines()
+        self.assertIn("67_retire_workflows_shim.sh", ignored)
+
     def test_the_work_profile_manages_none_of_them(self):
         self.assertEqual(KIT_FILES & managed("axon-work-computer", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items())), set())
 

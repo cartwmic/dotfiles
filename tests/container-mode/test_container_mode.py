@@ -354,7 +354,8 @@ class OffAndWrong(unittest.TestCase):
         config = tmp / "chezmoi.yaml"
         config.write_text("data:\n  profile: personal\n")
         managed = set(chezmoi(config, tmp / "home", "managed").stdout.split())
-        self.assertIn(".config/mise/config.toml", managed)
+        self.assertNotIn(".config/mise/config.toml", managed)
+        self.assertIn(".config/mise/conf.d/00-personal.toml", managed)
         self.assertNotIn(".config/mise/conf.d/container.toml", managed)
         self.assertNotIn("05_container_tools.sh", managed)
         self.assertTrue({"10_mise_bootstrap.sh", "99_report_pi_patch_failures.sh"} <= managed)

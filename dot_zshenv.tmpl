@@ -10,12 +10,6 @@ if [ -d "$HOME/.local/share/gh-wrapper/bin" ]; then
   path=("$HOME/.local/share/gh-wrapper/bin" ${path:#"$HOME/.local/share/gh-wrapper/bin"})
 fi
 {{ if eq .profile "personal" -}}
-{{ if not (dig "container" "enabled" false .) -}}
-# Leave conf.d discovery intact. Its first file has the shared pins without the provider PATH entry.
-if [[ -f "$HOME/.config/mise/conf.d/00-personal.toml" && ":${MISE_IGNORED_CONFIG_PATHS}:" != *":$HOME/.config/mise/config.toml:"* ]]; then
-  export MISE_IGNORED_CONFIG_PATHS="${MISE_IGNORED_CONFIG_PATHS:+$MISE_IGNORED_CONFIG_PATHS:}$HOME/.config/mise/config.toml"
-fi
-{{ end -}}
 # Keep the intent CLI in ~/.local/bin ahead of the kit's saved workflow provider.
 if [ -d "$HOME/.local/share/agent-kit/bin" ]; then
   path=(${path:#"$HOME/.local/share/agent-kit/bin"} "$HOME/.local/share/agent-kit/bin")

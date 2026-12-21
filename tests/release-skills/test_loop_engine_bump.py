@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -118,17 +119,20 @@ if args[0] == "pr":
 FAKE_GH_WITH_PRS = FAKE_GH.replace('if args[:2] == ["release", "view"]:', PR_GH + 'if args[:2] == ["release", "view"]:')
 
 FAKE_MISE = r'''#!/usr/bin/env python3
-import json, os, re, sys
+import json, os, sys, tomllib
 path = os.environ["FAKE_MISE_STATE"]
 state = json.load(open(path)) if os.path.exists(path) else {"calls": [], "installed": {}}
 args = sys.argv[1:]
 state["calls"].append(args)
 # As real mise: the global config is config.toml plus every conf.d/*.toml, whichever exist (the pod has only conf.d/container.toml).
-config = "".join(open(f).read() for f in (os.path.join(os.environ["HOME"], ".config/mise/config.toml"),
-                                           os.path.join(os.environ["HOME"], ".config/mise/conf.d/container.toml")) if os.path.exists(f))
+config = {}
+for name in ("config.toml", "conf.d/00-personal.toml", "conf.d/container.toml"):
+    file = os.path.join(os.environ["HOME"], ".config/mise", name)
+    if os.path.exists(file):
+        with open(file, "rb") as stream:
+            config.update(tomllib.load(stream))
 def configured(tool):
-    m = re.search(r'^%s = \{ version = "([^"]+)"' % re.escape(tool), config, re.M)
-    return m.group(1) if m else None
+    return config.get(tool, {}).get("version")
 if args[0] == "install":
     for tool in args[1:]:
         state["installed"].setdefault(tool, []).append(configured(tool))
@@ -522,14 +526,16 @@ class BumpTests(Fixture):
         self.assertIsNone(self.live(".config/mise/conf.d/container.toml"))
         self.assertIn("installed: loop-engine 1.0.0", result.stdout)
 
-    def test_a_desktop_pin_bump_updates_the_personal_zsh_config_too(self):
+    def test_a_desktop_pin_bump_updates_only_the_managed_personal_config(self):
         template = "dot_config/mise/conf.d/00-personal.toml.tmpl"
         self.seed[template] = (ROOT / template).read_text()
+        self.seed[".chezmoiignore"] += ".config/mise/config.toml\n"
         self.world()
         result = self.bump()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.live(".config/mise/conf.d/00-personal.toml"), 'gh = "latest"\n' + pins("1.0.0"))
-        self.assertEqual(self.live(".config/mise/config.toml"), self.live(".config/mise/conf.d/00-personal.toml"))
+        self.assertEqual(tomllib.loads(self.live(".config/mise/conf.d/00-personal.toml")), tomllib.loads('gh = "latest"\n' + pins("1.0.0")))
+        self.assertIsNone(self.live(".config/mise/config.toml"))
+        self.assertIsNone(self.live(".config/mise/conf.d/container.toml"))
 
     def test_d1_the_agent_host_pod_gets_the_pins_in_the_container_file_it_manages(self):
         """dotfiles#723: on the pod chezmoi does not manage ~/.config/mise/config.toml; the drift step stopped on 'not managed'."""

@@ -2595,9 +2595,10 @@ def shartifact_switch_rule(walk, ctx):
 
 # --- state-copy: personal only (begin) ---
 STATE_FILE = re.compile(r"(?:^file:|^|[/=<:])statev2\.sqlite(?:[?>*\[{]|$)")
-STATE_SQL_COPY = re.compile(r"(?:^|[;\n])\s*(?:\.(?:backup|save)\s+|vacuum\s+(?:\w+\s+)?into\b)", re.I)
+STATE_SQL_COPY = re.compile(r"(?:^|[;\n])\s*(?:\.(?:backup|save|clone|output|once)\s+\S|vacuum\s+(?:\w+\s+)?into\b)", re.I)
+STATE_SQL_DUMP = re.compile(r"(?:^|[;\n])\s*\.dump\b", re.I)
 STATE_COMPRESSORS = {"gzip", "bzip2", "xz", "zstd"}
-STATE_STREAMS = {"cat", "dd", "tee"}
+STATE_STREAMS = {"cat", "dd", "tee", "pv"}
 STATE_COPY_CMDS = STATE_COMPRESSORS | STATE_STREAMS | {"cp", "scp", "rsync", "install", "split", "cpio", "tar", "sqlite3"}
 # Keep option arguments out of flag clusters: the n in -eplink and the t in -oout are data.
 FLAG_ROWS.update({
@@ -2643,7 +2644,7 @@ def _is_copy_sink(name, args, cmd):
         return any(flags.isalpha() and modes.intersection(flags) for flags in groups)
     if name == "sqlite3":
         return any(STATE_SQL_COPY.search(a) for a in args)
-    if name in {"cat", "dd"}:
+    if name in STATE_STREAMS:
         return _copy_output(cmd) or (name == "dd" and any(a.startswith("of=") for a in args))
     return True
 
@@ -2679,7 +2680,10 @@ def state_copy_rule(walk, ctx):
                    if i > len(options) or (not word.startswith(("--exclude=", "--exclude-from="))
                                            and cmd.words[i - 1] not in {"--exclude", "--exclude-from"})):
             continue
-        if _is_copy_sink(name, args, cmd) or (name in STATE_STREAMS and _copy_pipe_target(walk.cmds, index + 1)):
+        dump = name == "sqlite3" and any(STATE_SQL_DUMP.search(a) for a in args)
+        if dump and (_copy_output(cmd) or any(".dump>" in a.lower() for a in args)):
+            return Matched(STATE_COPY_REFUSED, name)
+        if _is_copy_sink(name, args, cmd) or ((name in STATE_STREAMS or dump) and _copy_pipe_target(walk.cmds, index + 1)):
             return Matched(STATE_COPY_REFUSED, name)
     return None
 # --- state-copy: personal only (end) ---

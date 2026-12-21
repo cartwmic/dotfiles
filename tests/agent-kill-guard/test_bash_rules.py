@@ -115,6 +115,11 @@ class StateCopy(unittest.TestCase):
             "cat statev2.sqlite | sudo rsync -a /dev/stdin /tmp/snapshot",
             "install -m 600 statev2.sqlite snapshot",
             "cat statev2.sqlite > snapshot",
+            "pv statev2.sqlite > snapshot", "pv statev2.sqlite | gzip > snapshot.gz",
+            'sqlite3 statev2.sqlite ".clone /tmp/db"', 'sqlite3 statev2.sqlite ".output /tmp/db"',
+            'sqlite3 statev2.sqlite ".once /tmp/db"', "sqlite3 statev2.sqlite .dump > out",
+            'sqlite3 "file:$HOME/.t3/userdata/statev2.sqlite?mode=ro" ".dump" | gzip > out',
+            'sqlite3 statev2.sqlite ".dump" | tee snapshot.sql', "sqlite3 statev2.sqlite .dump>out",
             "cat statev2.sqlite>>snapshot",
             "cat ~/.t3/userdata/statev2.sqlite | tee /tmp/db",
             "cat statev2.sqlite | dd of=/tmp/db",
@@ -145,6 +150,8 @@ class StateCopy(unittest.TestCase):
     def test_allows_queries_metadata_and_unrelated_copies(self):
         for command in (
             'sqlite3 "file:$HOME/.t3/userdata/statev2.sqlite?mode=ro" "SELECT 1" > result',
+            'sqlite3 statev2.sqlite "SELECT 1" | gzip > result', "sqlite3 statev2.sqlite .dump | wc -c > count",
+            "sqlite3 statev2.sqlite .dump", "pv statev2.sqlite | wc -c",
             "ls -lh statev2.sqlite", "stat statev2.sqlite", "du -h statev2.sqlite",
             "dd if=statev2.sqlite count=1 | wc -c", "cat statev2.sqlite | wc -c", "stat statev2.sqlite && cp other /tmp/db",
             "cp statev2.sqlite-wal /tmp/wal", "echo 'cp statev2.sqlite /tmp/db'",

@@ -1,4 +1,14 @@
 #!/usr/bin/env node
+// The kit accepts a protocol request on stdin or one of its printed workflow commands.
+function providerCommand(command) {
+  if (command === undefined) return "protocol";
+  return ["setup", "verify", "intent-packet", "review-packet", "review-check", "outcome-map"].includes(command)
+    ? command : undefined;
+}
+
+module.exports = { providerCommand };
+if (require.main !== module) return;
+
 // Both deployed commands use the same record and action log.
 const fs = require("node:fs");
 const path = require("node:path");
@@ -6,7 +16,7 @@ const { execFileSync, spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const root = path.resolve(__dirname, "../share/agent-harness");
 const { appendAction, validateAction } = require(root + "/change/actionlog.ts");
-const { authorize, hashIntent, providerCommand, question, verifyIntent } = require(root + "/change/intent.ts");
+const { authorize, hashIntent, question, verifyIntent } = require(root + "/change/intent.ts");
 const started = Date.now();
 const change_id = randomUUID();
 // Loop Engine also uses this command for its stdin protocol and the steps printed by the provider.

@@ -1,4 +1,10 @@
-{{ if or (ne .profile "personal") (includeTemplate "container" . | fromJson).enabled -}}
+{{ $desktop := and (eq .profile "personal") (not (includeTemplate "container" . | fromJson).enabled) -}}
+{{ if $desktop -}}
+config.toml
+{{ else -}}
 conf.d/00-personal.toml
+66_retire_shared_config.sh
+{{ end -}}
+{{ if or (not $desktop) (not (includeTemplate "agent_kit_config" . | fromJson).enabled) -}}
 67_retire_workflows_shim.sh
 {{ end -}}

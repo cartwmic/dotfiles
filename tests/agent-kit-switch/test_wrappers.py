@@ -100,7 +100,7 @@ class Wrappers(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "the intent CLI requires Node")
     def test_command_routes_in_one_node_process(self):
-        module = REPO / "dot_local/share/agent-harness/change/intent.ts"
+        module = REPO / "dot_local/bin/executable_change"
         subprocess.run(["node", "-e", """
 const assert = require("node:assert/strict");
 const { providerCommand } = require(process.argv[1]);
