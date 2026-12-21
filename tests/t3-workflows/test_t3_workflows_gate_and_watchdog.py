@@ -11,6 +11,32 @@ import node_worker  # noqa: E402
 from harness_lib import WATCHDOG, WATCHDOG_SETUP, WATCHDOG_END, run_harness, workflow_source  # noqa: E402
 
 
+WATCHDOG_FAILURE_IDS = WATCHDOG_SETUP + r"""
+reset();
+const {summarizeCandidates} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const now = Date.now();
+const scan = () => watchdogMod.scanCandidates(now);
+function distinctFailures(counter, ...ticks) {
+  for (const tick of ticks) same([tick[counter],tick.details.length], [1,1], counter+' counted once');
+  distinctIdentities(counter, ...ticks);
+}
+function distinctIdentities(counter, ...ticks) {
+  const summary = summarizeCandidates(ticks[0]);
+  const ids = new Set(), fingerprints = new Set();
+  for (const tick of ticks) {
+    same(tick.failureIds?.length, 1, counter+' one failure ID');
+    same(summarizeCandidates(tick), summary, counter+' identical summary');
+    same(tick.details, ticks[0].details, counter+' identical public evidence');
+    ids.add(tick.failureIds[0]);
+    fingerprints.add(watchdogMod.alertFingerprint(summary, tick.details, tick.failureIds));
+  }
+  same(ids.size, ticks.length, counter+' distinct failure IDs');
+  same(fingerprints.size, ticks.length, counter+' distinct fingerprints');
+  same(JSON.stringify([ticks,logRows(),sends()]).includes('private-'), false, counter+' keeps hidden evidence private');
+}
+"""
+
+
 class T3WorkflowsTests(unittest.TestCase):
     # 35 s alone, one Node run of the whole watchdog scenario. CI's fast job sets FAST_LANE_SKIP_WATCHDOG=1 and skips it (dotfiles#1941); the full lane (scripts/ci-par.py, CRASH_ID) and a
     # direct run leave it unset and run it, and a PR that changes the watchdog's files runs it in its own ci.yml step.
@@ -34,6 +60,386 @@ script.replayJournal = {'scan-recent-logs': {...clean, candidateCount: 1, planRe
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'a replay with only standing flags');
 same([asks.length, sends().length - before, calls(triageCalls).length], [0, 0, 0], 'no cards, Coordinator wakes or triage');
 same(wdRows().filter(r => r.action === 'watchdog-delivery').length, 0, 'no attempted delivery');
+""" + WATCHDOG_END)
+
+    def test_only_ledger_timeouts_without_other_faults_can_be_silent(self):
+        run_harness("ledger-timeout-rule", r"""
+const timeout = 'source-error thread-read ledger:task-1: thread show timed out';
+const scan = {details:[timeout,timeout], sourceErrors:2, ledgerTimeouts:2, readbackFailures:0, cardReadbackFailures:0,
+  mainAlerts:0, agentCheckErrors:0, notifyFailures:0, cardNoticeFailures:0};
+const quiet = fields => watchdogMod.onlyLedgerTimeouts({...scan, ...fields});
+same(quiet({}), true, 'repeated ledger reads');
+same(quiet({sourceErrors:1,ledgerTimeouts:1,details:['ledger read deadline exceeded']}), true, 'wording is irrelevant');
+same(quiet({ledgerTimeouts:undefined}), false, 'older journal has no timeout evidence');
+same(quiet({sourceErrors:0,ledgerTimeouts:0}), false, 'at least one timeout required');
+for (const key of ['agentCheckErrors','workflowFailures','crashedRuns','notifyFailures','traceErrors',
+  'planeSyncFailures','planeSyncStale','linksExpiring','missedWakes','incompleteApprovals','mainAlerts',
+  'stalledThreads','threadCheckFailures','orphanSubagents','stewardFaults','livenessFlagged','readbackFailures',
+  'cardNoticeFailures','sourceErrors']) same(quiet({[key]:1}), false, key);
+for (const other of ['source-error ledger: thread show timed out', 'source-error thread-read other: thread show timed out',
+                     timeout+' later', 'source-error thread-read ledger:task-1: permission denied']) {
+  same(quiet({ledgerTimeouts:1,details:[timeout,other]}), false, other);
+}
+console.log(JSON.stringify({ok:true}));
+""")
+
+    def test_fresh_ledger_thread_timeouts_stay_quiet_until_a_workflow_fails(self):
+        run_harness("watchdog-ledger-thread-timeout", WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+fs.writeFileSync(verdictFile, JSON.stringify({...okVerdict,severity:'info',recommended_action:'ack'}));
+process.env.WATCHDOG_LEDGER_BIN = fakeBin('ledger', `case "$2" in
+  workstreams) echo '[{"name":"waiting","pane":"t3:slow"}]' ;;
+  asks) echo '[]' ;;
+  *) exit 1 ;; esac`);
+process.env.WATCHDOG_T3_BIN = fakeBin('slow-thread', `[ "$1 $2 $6" = "thread show slow" ] || exit 1
+exec tail -f /dev/null`);
+const before = sends().length;
+const {result} = await runAsync(WD, {});
+const scan = script.journal['scan-recent-logs'];
+same([scan.ledgerTimeouts,scans()[0].ledgerTimeouts], [1,1], 'timeout recorded in journal and scan log');
+same([scan.sourceErrors,scan.details], [1,'source-error thread-read ledger:waiting: thread show timed out'], 'scanner evidence');
+const triage = script.journal['semantic-triage'];
+same([triage.severity,triage.action], ['info','ack'], 'informational triage');
+same(result.outcome, 'info-logged', 'ledger timeout alone');
+same([asks.length,sends().length-before], [0,0], 'no cards or notices');
+""" + WATCHDOG_END)
+
+    def test_ledger_timeout_ticks_log_info_but_mixed_and_escalated_scans_alert(self):
+        run_harness("ledger-timeout-ticks", WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+await runAsync(WD, {});
+const clean = script.journal['scan-recent-logs'];
+const details = [1,2,3,1,2,3].map(id => 'source-error thread-read ledger:task-'+id+': thread show timed out').join('\n');
+const tick = async (extra={}, severity='info', action='ack') => {
+  script.replayJournal = {'scan-recent-logs': {...clean, candidateCount:6, sourceErrors:6, ledgerTimeouts:6, details, ...extra}};
+  fs.writeFileSync(verdictFile, JSON.stringify({...okVerdict, severity, recommended_action:action}));
+  return (await runAsync(WD, {})).result.outcome;
+};
+const before = sends().length;
+same(await tick({candidateCount:1, sourceErrors:1, ledgerTimeouts:1, details:'ledger read deadline exceeded'}), 'info-logged', 'single ledger timeout');
+same(await tick(), 'info-logged', 'ledger timeouts alone');
+same(await tick({readbackFailures:1,cardReadbackFailures:1,cardNoticeFailures:1}), 'info-logged', 'previous card receipt');
+same([asks.length, sends().length-before, wdRows().filter(r => r.outcome==='info-logged').length], [0,0,3], 'silent ticks');
+const diagnostic = 'source-error thread-read ledger:task-1: upstream reported: thread show timed out';
+same(await tick({candidateCount:1,sourceErrors:1,ledgerTimeouts:0,details:diagnostic}), 'alerted:ack', 'quoted timeout is not a timed-out read');
+same(await tick({ledgerTimeouts:5,details:details.replace('thread show timed out','permission denied')}), 'alerted:ack', 'mixed source errors');
+same(await tick({workflowFailures:1}), 'alerted:ack', 'workflow failure');
+same(await tick({readbackFailures:1}), 'alerted:ack', 'unrelated missing receipt');
+same(await tick({}, 'critical'), 'alerted:ack', 'escalation');
+same(await tick({}, 'info', 'investigate'), 'alerted:ack', 'follow-up requested');
+same(asks.map(a => a.name), Array(6).fill('watchdog-alert'), 'real alerts');
+""" + WATCHDOG_END)
+
+    def test_alert_fingerprint_uses_only_the_scan_summary_and_unordered_details(self):
+        run_harness("watchdog-fingerprint", r"""
+const key = watchdogMod.alertFingerprint;
+const original = key('2 source errors', ['a','b']);
+same(key('2 source errors', ['b','a']), original, 'order does not identify a fault');
+same(key('2 workflow failures', ['a','b']) === original, false, 'different signals');
+same(key('2 source errors', ['a','c']) === original, false, 'different evidence');
+same(key('2 source errors', ['a','b'], []), original, 'empty failure IDs preserve old fingerprints');
+same(key('two failures', [], ['x','y']), key('two failures', [], ['y','x']), 'failure order is irrelevant');
+same(key('one failure', ['a'], ['x']) === key('one failure', ['a'], ['y']), false, 'different failure ID');
+same(key('one failure', ['a'], ['x']) === key('one failure', ['a'], []), false, 'missing failure ID');
+console.log(JSON.stringify({ok:true}));
+""")
+
+    def test_failed_runs_with_the_same_id_prefix_have_distinct_stable_fingerprints(self):
+        run_harness("watchdog-run-id-prefix", r"""
+const {newStuckRuns} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const identify = id => {
+  const found = {crashedRuns:0, details:[]};
+  newStuckRuns([{id,name:'change',status:'failed',pauses:'1',detail:'same failure'}], {runs:{}}, found);
+  return {details:found.details, id:found.failureIds[0], fingerprint:watchdogMod.alertFingerprint('one failed run', found.details, found.failureIds)};
+};
+const a = identify('aa11bb22-1111'), b = identify('aa11bb22-2222');
+same(a.details, b.details, 'same public description');
+same(a.id === b.id, false, 'full run IDs distinguish failures');
+same(a.fingerprint === b.fingerprint, false, 'different cards');
+same(identify('aa11bb22-1111'), a, 'same failure ID and fingerprint on repeat');
+console.log(JSON.stringify({ok:true}));
+""")
+
+    def test_stalled_thread_failure_ids_distinguish_runs_on_the_same_thread(self):
+        run_harness("watchdog-stalled-run-ids", WATCHDOG_FAILURE_IDS + r"""
+const stalled = runId => {
+  makeT3Db(t3DbFile, {threads:[{id:'chat-stuck',ago:45.5}], runs:[{id:runId,thread:'chat-stuck'}]});
+  return scan();
+};
+distinctFailures('stalledThreads', await stalled('private-run-a'), await stalled('private-run-b'));
+""" + WATCHDOG_END)
+
+    def test_liveness_failure_ids_distinguish_owner_evidence_and_destination(self):
+        run_harness("watchdog-liveness-ids", WATCHDOG_FAILURE_IDS + r"""
+process.env.WATCHDOG_T3_BIN = fakeBin('idle-thread', `echo '{"thread":{"settled":true}}'`);
+const flagged = (owner, dest) => {
+  process.env.AGENT_COORDINATOR_THREAD_ID = dest;
+  process.env.WATCHDOG_LEDGER_BIN = fakeBin('ledger', `case "$2" in
+    workstreams) echo '[{"name":"waiting","pane":"t3:${owner}"}]' ;;
+    asks) echo '[]' ;;
+  esac`);
+  return scan();
+};
+distinctFailures('livenessFlagged', await flagged('private-a','coord-a'),
+  await flagged('private-b','coord-a'), await flagged('private-b','coord-b'));
+""" + WATCHDOG_END)
+
+    def test_trace_failure_ids_distinguish_span_and_time_for_the_same_name(self):
+        run_harness("watchdog-trace-ids", WATCHDOG_FAILURE_IDS + r"""
+const crash = (spanId, at) => {
+  fs.writeFileSync(tracePath, span(defectFailure, 1000, {spanId,endTimeUnixNano:String(BigInt(at)*1000000n)}));
+  return scan();
+};
+distinctFailures('traceErrors', await crash('private-a',now-1000),
+  await crash('private-b',now-1000), await crash('private-b',now-500));
+""" + WATCHDOG_END)
+
+    def test_unconfirmed_deliveries_have_distinct_ids_without_exposing_the_body(self):
+        run_harness("watchdog-readback-ids", WATCHDOG_FAILURE_IDS + r"""
+fs.mkdirSync(opsDir, {recursive:true});
+const failed = async (kind, dest, marker) => {
+  const delivery = {kind,dest,marker,sentAt:now-HOUR,attempt:2,anchor:'unknown',outcome:'pending',body:'private-'+marker};
+  fs.writeFileSync(path.join(opsDir,'watchdog-alerted.json'), JSON.stringify({deliveries:[delivery]}));
+  const tick = await scan();
+  same([tick.readbackFailures,tick.cardReadbackFailures,tick.details], [1,0,[]], 'one non-card receipt missing');
+  return tick;
+};
+distinctIdentities('readbackFailures',
+  await failed('quiet','coord-a','first'),
+  await failed('open-items','coord-a','first'),
+  await failed('quiet','coord-b','first'),
+  await failed('quiet','coord-a','second'));
+""" + WATCHDOG_END)
+
+    def test_scan_command_failures_distinguish_private_stderr_after_the_first_line(self):
+        run_harness("watchdog-scan-command-ids", WATCHDOG_FAILURE_IDS + r"""
+delete process.env.WATCHDOG_T3_LIST_FILE;
+process.env.WATCHDOG_T3_BIN = fakeBin('broken-list', 'echo "$TEST_REASON" >&2; exit 1');
+const failed = reason => {
+  process.env.TEST_REASON = reason;
+  return scan();
+};
+distinctFailures('crashedRuns', await failed('private-a'), await failed('private-b'));
+""" + WATCHDOG_END)
+
+    def test_failed_thread_reads_distinguish_owners_of_the_same_ledger_item(self):
+        run_harness("watchdog-thread-read-ids", WATCHDOG_FAILURE_IDS + r"""
+process.env.WATCHDOG_T3_BIN = fakeBin('unreadable-thread', 'exit 2');
+const failed = owner => {
+  process.env.WATCHDOG_LEDGER_BIN = fakeBin('ledger', `case "$2" in
+    workstreams) echo '[{"name":"waiting","pane":"t3:${owner}"}]' ;;
+    asks) echo '[]' ;;
+  esac`);
+  return scan();
+};
+distinctFailures('sourceErrors', await failed('private-a'), await failed('private-b'));
+""" + WATCHDOG_END)
+
+    def test_agent_check_spikes_distinguish_errors_beyond_the_first_example(self):
+        run_harness("watchdog-agent-check-ids", WATCHDOG_FAILURE_IDS + r"""
+const row = {utc:iso(1000),action:'stop',outcome:'error'};
+const spike = async rule => {
+  writeJsonl(acLog, [...Array(4).fill(row), {...row,rule}]);
+  const tick = await scan();
+  same(tick.agentCheckErrors, 5, 'new episode');
+  return tick;
+};
+const first = await spike('private-a');
+writeJsonl(acLog, []);
+await scan();
+distinctIdentities('agentCheckErrors', first, await spike('private-b'));
+""" + WATCHDOG_END)
+
+    def test_distinct_private_failure_details_open_separate_cards_while_waiting(self):
+        run_harness("watchdog-private-failures", WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+script.suspendAt = name => name === 'watchdog-alert';
+const before = sends().length;
+const failure = {workflow:'change',stage:'end',outcome:'turn-failed',utc:iso(1000)};
+writeJsonl(wfLog, [{...failure,detail:'private-first'}]);
+const first = await runUntilSuspended(WD, {});
+same(first.suspended, true, 'first failure waits');
+const firstScan = script.journal['scan-recent-logs'];
+const card = script.openCards[0];
+fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:first.runId,name:card.name,request:card.opts}]));
+fs.appendFileSync(wfLog, JSON.stringify({...failure,detail:'private-second'})+'\n');
+const second = await runUntilSuspended(WD, {});
+same(second.suspended, true, 'different failure also waits');
+same(scans().map(r => r.workflowFailures), [1,1], 'each failure counted once');
+same(script.openCards.map(c => c.name), ['watchdog-alert','watchdog-alert'], 'two cards');
+same(sends().slice(before).map(s => s.args[2]), ['coord-thread','coord-thread'], 'two notices');
+const other = script.openCards[1];
+same(other.opts.title, card.opts.title, 'same public description');
+same(other.opts.data.fingerprint === card.opts.data.fingerprint, false, 'different failure identities');
+const scan = script.journal['scan-recent-logs'];
+same([firstScan.failureIds.length,scan.failureIds.length], [1,1], 'one ID per counted failure');
+same(firstScan.failureIds[0] === scan.failureIds[0], false, 'different details have different IDs');
+const output = [script.openCards,firstScan,scan,logRows().filter(r => r.workflow === WD),sends().slice(before)];
+same(JSON.stringify(output).includes('private-'), false, 'watchdog output excludes private details');
+
+const later = Date.now() + 3*HOUR;
+fs.appendFileSync(wfLog, JSON.stringify({...failure,utc:new Date(later).toISOString(),detail:'private-second'})+'\n');
+same((await watchdogMod.scanCandidates(later)).failureIds, scan.failureIds, 'same ID after the failure re-arms');
+""" + WATCHDOG_END)
+
+    def test_changed_failed_run_opens_a_second_card_without_exposing_detail(self):
+        run_harness("watchdog-changed-run", WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+script.suspendAt = name => name === 'watchdog-alert';
+const before = sends().length;
+const tick = async detail => {
+  fs.writeFileSync(t3ListFile, JSON.stringify([{runId:'aa11bb22cc33',workflow:'change',status:'failed',pauses:1,detail}]));
+  const run = await runUntilSuspended(WD, {});
+  same(run.suspended, true, 'new run state waits for an answer');
+  const card = script.openCards.at(-1);
+  fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:run.runId,name:card.name,request:card.opts}]));
+  return script.journal['scan-recent-logs'];
+};
+const a = await tick('private-first'), b = await tick('private-second');
+same([a.details,b.details], Array(2).fill('run change aa11bb22 is failed'), 'identical public evidence');
+same(script.openCards.map(c => c.name), ['watchdog-alert','watchdog-alert'], 'two cards');
+const [first,second] = script.openCards;
+same(first.opts.data.fingerprint === second.opts.data.fingerprint, false, 'distinct states');
+same(sends().slice(before).map(s => s.args[2]), ['coord-thread','coord-thread'], 'two notices');
+same(JSON.stringify([a,b,script.openCards,logRows(),sends().slice(before)]).includes('private-'), false, 'private details stay local');
+""" + WATCHDOG_END)
+
+    def test_waiting_alert_suppresses_only_matching_wake_and_card_until_expiry(self):
+        run_harness("waiting-watchdog-alert", WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+await runAsync(WD, {});
+const scan = {...script.journal['scan-recent-logs'], candidateCount:1, sourceErrors:1, details:'source-error ledger: unavailable'};
+script.replayJournal = {'scan-recent-logs':scan};
+const before = sends().length;
+script.suspendAt = name => name === 'watchdog-alert';
+const first = await runUntilSuspended(WD, {});
+same(first.suspended, true, 'waiting');
+const journal = {...script.replayJournal, ...script.journal};
+const card = script.openCards[0];
+same(card.opts.timeout, '4 hours', 'bounded wait');
+script.suspendAt = null;
+fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:first.runId, name:card.name, request:card.opts}]));
+const verdict = journal['semantic-triage'];
+for (const change of [{}, {summary:'Reworded'}, {severity:'critical'}, {action:'ack'},
+                      {ok:false,detail:'triage timed out'}, {ok:false,detail:'triage returned an unusable verdict'}]) {
+  script.replayJournal = {'scan-recent-logs':scan, 'semantic-triage':{...verdict,...change}};
+  same((await runAsync(WD, {})).result.outcome, 'deduped', 'same evidence despite '+JSON.stringify(change));
+  const row = wdRows().at(-1);
+  same([row.outcome,row.matchedRunId,row.fingerprint], ['deduped',first.runId,card.opts.data.fingerprint], 'matching card logged');
+}
+same([asks.length, sends().length-before], [0,1], 'no repeated card or wake');
+script.replayJournal = {'scan-recent-logs':{...scan,details:'source-error coordinator: cannot read STATE.md'}};
+same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'different failure with identical counts');
+script.replayJournal = {'scan-recent-logs':{...scan,workflowFailures:1,candidateCount:2}};
+same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'different counts with identical details');
+same([asks.length, sends().length-before], [2,3], 'both distinct faults open cards and send notices');
+fs.writeFileSync(openQuestionsFile, '[]');
+script.replayJournal = journal;
+script.timeoutAsks.add(card.name);
+same((await runAsync(WD, {}, first.runId)).result.outcome, 'alert-timeout', 'expiry');
+same(wdRows().at(-1).outcome, 'alert-timeout', 'expiry logged');
+same(sends().length-before, 3, 'resuming does not resend');
+script.timeoutAsks.clear();
+fs.writeFileSync(verdictFile, JSON.stringify(okVerdict));
+script.replayJournal = {'scan-recent-logs':scan};
+same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'expired alert no longer blocks');
+same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'answered alert no longer blocks');
+fs.writeFileSync(openQuestionsFile, 'unavailable');
+same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'an unreadable list cannot silence an alert');
+const unavailable = () => wdRows().filter(r => r.outcome==='dedup-unavailable').at(-1).detail;
+same(/SyntaxError|JSON/.test(unavailable()), true, 'malformed question list diagnosed');
+fs.rmSync(openQuestionsFile);
+same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'missing list cannot silence an alert');
+same(/ENOENT/.test(unavailable()), true, 'file error distinguished from malformed JSON');
+""" + WATCHDOG_END)
+
+    def test_open_alerts_validate_the_entire_list_before_accepting_a_match(self):
+        run_harness("watchdog-open-alerts", r"""
+const assert = require('node:assert/strict');
+const match = questions => watchdogMod.matchOpenAlerts(questions, 'key');
+const name = 'watchdog-alert', runId = 'first', request = {data:{fingerprint:'key'}};
+const matching = {name,runId,request};
+const untagged = [{name,runId:'old',request:{}}, {name,runId:'empty-data',request:{data:{}}}];
+same(match([{name:'other'},...untagged,matching]), {matchedRunId:runId,untaggedRunIds:['old','empty-data']}, 'valid list');
+same(match([{name,runId,request:{data:{fingerprint:'other'}}}]).matchedRunId, undefined, 'different evidence');
+assert.throws(() => match({}));
+for (const bad of [42,null,[],{},{name:null},{name:1}]) {
+  assert.throws(() => match([bad,matching]));
+}
+assert.throws(() => match([matching,42]));
+for (const id of [undefined,null,'','  ',42]) {
+  assert.throws(() => match([{name,runId:id,request},matching]));
+}
+for (const value of [undefined,null,[],42,'text']) {
+  assert.throws(() => match([{name,runId,request:value},matching]));
+}
+for (const data of [null,[],42,'text']) {
+  assert.throws(() => match([{name,runId,request:{data}},matching]));
+}
+for (const fingerprint of [null,[],{},42,false,'','   ']) {
+  const bad = {name,runId:'bad',request:{data:{fingerprint}}};
+  assert.throws(() => match([bad]));
+  assert.throws(() => match([bad,matching]));
+  assert.throws(() => match([matching,bad]));
+}
+console.log(JSON.stringify({ok:true}));
+""")
+
+    def test_unreadable_alert_lookup_never_suppresses_a_card_or_coordinator_notice(self):
+        run_harness("watchdog-unreadable-alert", WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+await runAsync(WD, {});
+const scan = {...script.journal['scan-recent-logs'], candidateCount:1, workflowFailures:1, failureIds:['one'], details:'change end turn-failed'};
+script.replayJournal = {'scan-recent-logs':scan};
+await runAsync(WD, {});
+const {name,opts} = asks[0];
+const untagged = {name,runId:'old',request:{title:opts.title}};
+delete process.env.WATCHDOG_T3_QUESTIONS_FILE;
+process.env.WATCHDOG_T3_BIN = fakeBin('lookup', `[ "$*" = "workflow questions --json" ] || exit 1
+cat '${openQuestionsFile}'`);
+const check = async (label, questions, category) => {
+  fs.writeFileSync(openQuestionsFile, JSON.stringify(questions));
+  const rows = wdRows().length, sent = sends().length, opened = asks.length;
+  same((await runAsync(WD, {})).result.outcome, 'alerted:ack', label);
+  const diagnostics = wdRows().slice(rows).filter(r => r.outcome.startsWith('dedup'));
+  same(diagnostics.map(r => r.outcome), ['dedup-unavailable'], label+' logged');
+  same(diagnostics[0].detail.includes(category), true, label+' identifies '+category);
+  same(asks.slice(opened).map(a => a.name), ['watchdog-alert'], label+' card');
+  same(sends().slice(sent).map(s => s.args[2]), ['coord-thread'], label+' Coordinator notice');
+};
+const matching = {name,runId:'matching',request:opts};
+fs.writeFileSync(openQuestionsFile, JSON.stringify([untagged,matching]));
+const skipIds = () => wdRows().filter(r => r.outcome==='dedup-skip-untagged').map(r => r.untaggedRunId);
+same((await runAsync(WD, {})).result.outcome, 'deduped', 'valid match through the CLI');
+same(wdRows().at(-1).matchedRunId, 'matching', 'matching run logged');
+same(skipIds(), ['old'], 'untagged card logged alongside a match');
+fs.writeFileSync(openQuestionsFile, JSON.stringify([untagged]));
+same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'same title without a fingerprint cannot suppress an alert');
+same(skipIds(), ['old','old'], 'untagged card logged when no match exists');
+await check('invalid list', {}, 'array');
+await check('malformed question before a match', [42,matching], 'name');
+await check('missing run ID', [{name,request:opts},matching], 'runId');
+await check('invalid request', [{name,runId:'bad',request:'PRIVATE_REQUEST_TEXT'},matching], 'request');
+await check('invalid data', [{name,runId:'bad',request:{data:null}},matching], 'data');
+await check('blank fingerprint after a match', [untagged,matching,{name,runId:'bad',request:{data:{fingerprint:'   '}}}], 'fingerprint');
+same(fs.readFileSync(wfLog,'utf8').includes('PRIVATE_REQUEST_TEXT'), false, 'validation logs exclude request contents');
+process.env.WATCHDOG_T3_BIN = fakeBin('failed-lookup', `[ "$*" = "workflow questions --json" ] || exit 1
+echo SECRET_STDERR_TOKEN >&2
+exit 23`);
+await check('failed lookup command', [matching], '23');
+same(fs.readFileSync(wfLog,'utf8').includes('SECRET_STDERR_TOKEN'), false, 'private stderr stays out of the workflow log');
 """ + WATCHDOG_END)
 
     def test_retired_signals_are_silent(self):
@@ -70,6 +476,7 @@ fs.mkdirSync(opsDir, {recursive:true});
 fs.writeFileSync(path.join(opsDir,'watchdog-alerted.json'), JSON.stringify({deliveries}));
 const {result} = await runAsync(WD, {});
 same([result.outcome, result.candidateCount], ['receipt-unconfirmed',0], 'only the card diagnostic remains');
+same(script.journal['scan-recent-logs'].failureIds, [], 'a card receipt cannot change the alert fingerprint');
 same([asks.length, sends().length-before, calls(triageCalls).length], [0,0,0], 'no stale retry or follow-up card');
 """ + WATCHDOG_END)
 
@@ -100,6 +507,7 @@ process.env.WATCHDOG_LEDGER_BIN = fakeBin('unknown-thread', `case "$2" in
 esac`);
 process.env.WATCHDOG_T3_BIN = fakeBin('unreadable-thread', 'exit 2');
 const unknown = await watchdogMod.scanCandidates(now);
+same(unknown.ledgerTimeouts, 0, 'a failed thread command did not time out');
 if (!unknown.details.some(d => d.includes('thread-read ledger:waiting'))) fail('missing unreadable thread evidence');
 same(statuses(), pending, 'one unknown item keeps both notices pending');
 process.env.WATCHDOG_LEDGER_BIN = fakeBin('empty-ledger', 'echo "[]"');
