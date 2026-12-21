@@ -13,7 +13,17 @@ The agent harness (T3 Code) reads PATH once, at start, by running the login shel
 
 Full activation also put every tool's real folder ahead of `~/.zshenv`'s `op` shim, so the guard shim never ran in those sessions. In the command form `private_dot_zshrc.tmpl` puts the op shim and the gh wrapper first again, as `~/.zshenv` and `~/.zprofile` do. In a person's terminal `dot_config/mise/conf.d/op-shim.toml` does it (`_.path`, as `~/.config/mise/conf.d/gh-wrapper.toml` does for the wrapper), so an agent started from a terminal inherits the guard first too.
 
-On personal hosts, chezmoi installs the intent CLI as `~/.local/bin/change` and links `workflows` to the agent kit. Loop Engine still has its own `~/.local/share/agent-kit/bin/change`.
+On personal desktops, chezmoi generates `~/.config/mise/conf.d/00-personal.toml` from the shared pins and tasks. It removes the kit provider from the mise PATH list. Bash, zsh and direct mise calls all read this configuration and the remaining drop-ins. Work keeps the literal `~/.config/mise/config.toml`. The pod gets its lean configuration. Loop Engine bumps update only the file the host manages.
+
+On upgrade, chezmoi backs up the old desktop `config.toml` once the generated configuration is present. It accepts an exact match to the source or any earlier version of that file in the checkout's Git history. An unrecognized file stops the upgrade for inspection. With the kit enabled, the second hook backs up `shims/workflows` only when it links to mise and no installed tool version supplies that command.
+
+Both hooks record each attempt under `$XDG_STATE_HOME/agent-harness` (default `~/.local/state/agent-harness`) in `retire-shared-mise-config.jsonl` and `retire-workflows-shim.jsonl`. Records include the outcome, the timestamped path under `backups/mise/` for a move, and the cause of any failure.
+
+To roll back, run `python3 scripts/mise-migrate.py restore` from this checkout before reverting. The helper uses the most recent successful move recorded for each path. It backs up `conf.d/00-personal.toml` only when restoring the old config and only if its contents still match the digest logged at migration. If it changed, inspect and move it aside before retrying. The helper refuses to overwrite either restored destination. Check `restore-mise.jsonl` in the same state folder for the result.
+
+On personal desktops, zsh moves the kit directory behind `~/.local/bin`. Bare `change` runs the intent CLI. Saved runs can still call the kit's `bin/change` directly. The `~/.local/bin/workflows` link points to the kit wrapper.
+
+**Restart the harness after upgrading if it inherited a kit-first PATH.** Bash and other children inherit the order their parent saved. Removing the mise entry leaves that order alone. Restarting the harness captures the corrected login-shell PATH.
 
 ## What it costs and what it changes
 

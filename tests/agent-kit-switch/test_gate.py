@@ -85,6 +85,27 @@ class ProfileGate(unittest.TestCase):
         self.assertIn(script, managed("personal", kind="scripts"))
         self.assertNotIn(script, managed("axon-work-computer", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items()), kind="scripts"))
 
+    def test_workflows_shim_cleanup_only_runs_on_personal_desktops(self):
+        script = ".config/mise/conf.d/67_retire_workflows_shim.sh"
+        self.assertIn(script, managed("personal", kind="scripts"))
+        self.assertNotIn(script, managed("axon-work-computer", "  agentKit: {enabled: true}\n", kind="scripts"))
+        self.assertNotIn(script, managed("termux", kind="scripts"))
+        if sys.platform == "linux":
+            self.assertNotIn(script, managed("personal", "  container: {enabled: true}\n", kind="scripts"))
+
+    def test_no_shim_cleanup_when_the_kit_is_disabled(self):
+        # The root agent-events gate rejects a disabled personal kit. Exercise the mise gate itself.
+        cm = source_tree.ScratchChezmoi()
+        cm.config.write_text("data:\n  profile: personal\n  agentKit: {enabled: false}\n")
+        source = cm.root / "source"
+        shutil.copytree(REPO / "dot_config/mise", source / "dot_config/mise")
+        shutil.copytree(REPO / ".chezmoitemplates", source / ".chezmoitemplates")
+        listed = cm.run("--source", source, "managed", "--path-style=relative", text=True, check=True).stdout.splitlines()
+        self.assertIn(".config/mise/conf.d/66_retire_shared_config.sh", listed)
+        self.assertIn(".config/mise/conf.d/00-personal.toml", listed)
+        self.assertNotIn(".config/mise/config.toml", listed)
+        self.assertNotIn(".config/mise/conf.d/67_retire_workflows_shim.sh", listed)
+
     def test_the_work_profile_manages_none_of_them(self):
         self.assertEqual(KIT_FILES & managed("axon-work-computer", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items())), set())
 

@@ -11,11 +11,14 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import zsh_startup  # noqa: E402
 ZSH, MISE, CHEZMOI = shutil.which("zsh"), shutil.which("mise"), shutil.which("chezmoi")
 
 
@@ -44,8 +47,8 @@ class T3PathCapture(unittest.TestCase):
         self.data = self.tmp / "data"
         (self.home / ".config/mise").mkdir(parents=True)
         self.zdot.mkdir()
-        shutil.copy(ROOT / "dot_zshenv", self.zdot / ".zshenv")
-        shutil.copy(ROOT / "dot_zprofile", self.zdot / ".zprofile")
+        (self.zdot / ".zshenv").write_text(zsh_startup.render("zshenv"))
+        (self.zdot / ".zprofile").write_text(zsh_startup.render("zprofile"))
         # the folders an apply leaves: the shim (its own file, and the link in ~/.local/bin), and mise's shims with the real agy in them
         exe(self.home / ".local/share/agy-shim/bin/agy", "echo launch-shim")
         (self.home / ".local/bin").mkdir(parents=True)
