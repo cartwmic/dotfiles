@@ -71,7 +71,7 @@ FLEET_VIEW_NOW (clock, ISO 8601 UTC).
 
 Log: one JSON line per call in $XDG_STATE_HOME/agent-ops/fleet.jsonl (default ~/.local/state/agent-ops/): utc, id, action (`fleet-view`),
 door, outcome (`ok`, `partial` when any read failed, `failed`), duration_ms, needs_you, waiting, stuck, open, open_idle_48h,
-coordinator_runs, leads_outside_hq, leads_unscanned and projects_unread (both zero on a successful all-project read),
+coordinator_runs, leads_outside_hq, parked_count, parked_oldest_s (oldest parked age in whole seconds, null when none),
 source (sqlite), db_ms, show_all, closed_24h, merged_24h, refused_24h, displayed_refusals (one {repo, pr, change_id,
 failed_stage} per printed PR suffix, empty for --gate-measures), and the error for a failure. Gate fields:
   gate_missed          int    open-items --measures: owner gates Main's list misses
@@ -85,7 +85,7 @@ failed_stage} per printed PR suffix, empty for --gate-measures), and the error f
   card_item_duplicates int   open cards beyond the first on each item, from open-items --json: two cards on one item give 1. Blank or missing
                               items never count (null if `open-items --json` failed)
   open_items (its item count), open_items_unmatched_paused, open_items_orphan (when open-items.json reads cleanly), and open_items_error
-  (when it cannot be read). The old unmatched-gate field is gone.
+  (when it cannot be read). Both modes record actions_error when actions.jsonl cannot be read.
 Course-change checks, from these fields and utc: gate_missed_max_age_h at 12 or more in the first 7 days; gate_duplicates_top_block above 0
 after day 3; any gate_unmapped above 0; card_item_duplicates above 0 for more than one scan; any `null` in a gate field. The old open_items checks are unchanged. Never a title or message text.
 A failure to write the log never changes the outcome.
@@ -195,7 +195,7 @@ def lead_quote(text):
 
 def idle_state(thread):
     """The `idle` state of thread_state: not working, not waiting on an answer or a thread wait, and no helper or background task pending."""
-    return not (thread.get("status") == "waiting" or thread.get("status") in fs.WORKING_STATUSES or thread.get("blockedOnThreadWait") or thread.get("pendingBackgroundTasks"))
+    return fs.is_idle_thread(thread)
 
 
 def idle_reason(thread, text, now):
@@ -594,6 +594,7 @@ def build(data, now, needs_you_above=False, show_all=False):
 
     fresh = [t for t in open_leads if not t["parked"]]
     folded = [t for t in open_leads if t["parked"]]
+    oldest = now - min(updated(t) for t in folded) if folded else None
     displayed_refusals = []
     open_lines = []
     for thread in fresh:
@@ -646,8 +647,8 @@ def build(data, now, needs_you_above=False, show_all=False):
         "open_idle_48h": sum(1 for t in open_leads if now - updated(t) > IDLE_FLAG),
         "coordinator_runs": len(coordinator_runs),
         "leads_outside_hq": sum(1 for t in open_leads if not t["workspaceRoot"].rstrip("/").endswith("coordinator-workspace")),
-        "leads_unscanned": 0,
-        "projects_unread": 0,
+        "parked_count": len(folded),
+        "parked_oldest_s": int(oldest.total_seconds()) if oldest is not None else None,
         "refused_24h": len(actions["refused"]),
         "displayed_refusals": displayed_refusals,
         "closed_24h": len(closed),
@@ -670,13 +671,12 @@ def build(data, now, needs_you_above=False, show_all=False):
         out.append("- " + entry[0])
         out += ["  " + line for line in entry[1:]]
     if folded and not show_all:
-        oldest = fs.span(now - min(updated(t) for t in folded))
-        out.append("- Parked (>24h idle): %d lead%s — oldest %s; run `fleet-view --all` to list" % (len(folded), "" if len(folded) == 1 else "s", oldest))
+        out.append("- Parked (>24h idle): %d lead%s — oldest %s; run `fleet-view --all` to list" % (len(folded), "" if len(folded) == 1 else "s", fs.span(oldest)))
     else:
         for t in folded:
             reason = idle_reason(t, said.get(t["threadId"]), now)
             mark = ", finished, not closed" if finished_lead(open_items, t["threadId"]) else ""
-            out.append("- %s — idle %s%s%s" % (link(t.get("title"), t.get("link")), fs.span(now - updated(t)), " — " + reason if reason else "", mark))
+            out.append("- %s — %s%s%s" % (link(t.get("title"), t.get("link")), thread_state(t, now), " — " + reason if reason else "", mark))
     if not open_leads:
         out.append("Nothing.")
     out += ["", "**Reporting to the Coordinator (%d)**" % len(coordinator_runs)]
@@ -933,8 +933,8 @@ def workflow_rows_24h(now):
         try:
             row = json.loads(line)
             when = fs.parse_time(row.get("utc"))
-            if when.tzinfo is None:
-                when = when.replace(tzinfo=timezone.utc)
+            if when is None:
+                continue
             if when < cutoff or row.get("outcome") not in counts:
                 continue
         except (ValueError, TypeError, AttributeError):
@@ -962,8 +962,8 @@ def gates_cleared_24h(now):
         try:
             row = json.loads(line)
             when = fs.parse_time(row.get("utc"))
-            if when.tzinfo is None:
-                when = when.replace(tzinfo=timezone.utc)
+            if when is None:
+                continue
             if when < cutoff or row.get("outcome") != "open-cleared" or row.get("kind") != "gate":
                 continue
         except (ValueError, TypeError, AttributeError):
@@ -1045,24 +1045,15 @@ def main(argv=None):
         fields["workflow_rows_24h"], workflow_error = workflow_rows_24h(now)
         fields["gates_cleared_24h"], fields["gates_cleared_median_age_ms"], cleared_error = gates_cleared_24h(now)
         workflow_error = workflow_error or cleared_error
-    read_failed = bool(data.get("open_items_error") or data.get("actions_error") or read["json_error"] or read["measures_error"] or read["fold_errors"] or workflow_error)
-    if args.gate_measures:
-        sys.stdout.write(gate_measures_text(read, top_dups, fields))
+        text = gate_measures_text(read, top_dups, fields)
         if workflow_error:
             fields["workflow_rows_error"] = workflow_error
-        log_row({**row, "outcome": "partial" if read_failed else "ok", "duration_ms": int((time.monotonic() - started) * 1000), **counts, **fields})
-        return 1 if read_failed else 0
+    source_errors = {key: data[key] for key in ("open_items_error", "actions_error") if data.get(key)}
+    read_failed = bool(source_errors or read["json_error"] or read["measures_error"] or read["fold_errors"] or workflow_error)
     sys.stdout.write(text)
-    open_items_error = data.get("open_items_error")
-    actions_error = data.get("actions_error")
-    extra_log = {}
-    if open_items_error:
-        extra_log["open_items_error"] = open_items_error
-    if actions_error:
-        extra_log["actions_error"] = actions_error
-    outcome = "partial" if read_failed else "ok"
-    log_row({**row, "outcome": outcome, "duration_ms": int((time.monotonic() - started) * 1000), **counts, **extra_log, **fields})
-    return 0
+    log_row({**row, "outcome": "partial" if read_failed else "ok", "duration_ms": int((time.monotonic() - started) * 1000),
+             **counts, **source_errors, **fields})
+    return 1 if args.gate_measures and read_failed else 0
 
 
 if __name__ == "__main__":

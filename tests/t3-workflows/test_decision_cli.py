@@ -23,6 +23,9 @@ if str(SUPPORT) not in sys.path:
     sys.path.insert(0, str(SUPPORT))
 import inproc  # noqa: E402
 
+sys.path.insert(0, str(REPO / "tests/fleet-view"))
+from sqlite_fixture import make_db  # noqa: E402
+
 ANSWER = REPO / "dot_local/bin/executable_decision-answer"
 OPEN = REPO / "dot_local/bin/executable_decision-open"
 DIGEST = REPO / "dot_local/bin/executable_coordinator-digest"
@@ -378,15 +381,8 @@ class Digest(Base):
         self.env["AGENT_COORDINATOR_THREAD_ID"] = "coord-1"
 
     def test_deterministic_default_calls_no_t3_and_is_quiet_on_zero_signal(self):
-        import sqlite3
         empty_db = self.tmp / "empty.sqlite"
-        con = sqlite3.connect(str(empty_db))
-        con.executescript(
-            "CREATE TABLE fixture_rows (kind TEXT, data TEXT);"
-            "CREATE VIEW orchestration_v2_projection_threads AS SELECT data->>'$.thread_id' thread_id, data->>'$.project_id' project_id, data->>'$.title' title, data->>'$.provider_instance_id' provider_instance_id, data->>'$.created_at' created_at, data->>'$.updated_at' updated_at, data->>'$.archived_at' archived_at, data->>'$.deleted_at' deleted_at, data->>'$.payload_json' payload_json FROM fixture_rows WHERE kind='thread';"
-        )
-        con.commit()
-        con.close()
+        make_db(empty_db).close()
         missing_md = self.tmp / "none.md"
         r = self.run_cmd(DIGEST, [], env={
             "COORDINATOR_DIGEST_DB": str(empty_db),

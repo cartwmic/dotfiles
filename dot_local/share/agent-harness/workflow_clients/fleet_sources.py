@@ -157,13 +157,16 @@ def is_lead_thread(thread_id, payload, *, coordinator_id=None, steward_ids=froze
     return True
 
 
+def is_idle_thread(thread):
+    """A thread is idle only when no work or wait is pending."""
+    status = thread.get("status")
+    return not (status in WORKING_STATUSES or status == "waiting"
+                or thread.get("pendingBackgroundTasks") or thread.get("blockedOnThreadWait"))
+
+
 def is_parked_lead(thread, now, *, has_active_run=False, idle_fold=IDLE_FOLD):
     """True when an open lead has been idle past idle_fold with no active work, PR, or linked run."""
-    if has_active_run:
-        return False
-    if thread.get("status") in WORKING_STATUSES:
-        return False
-    if thread.get("pendingBackgroundTasks") or thread.get("blockedOnThreadWait"):
+    if has_active_run or not is_idle_thread(thread):
         return False
     if any(p.get("state") == "open" and p.get("number") for p in thread.get("pullRequests") or []) or thread.get("openPullRequestCount"):
         return False
@@ -233,14 +236,16 @@ def parse_unsent_fyis(state_md_text):
 def parse_actions_lines(lines, cutoff=None, *, include_refusals=True):
     """Count the newest valid result per (run, change_id, action), even when run is absent.
 
-    Both modes count refusals in the window. Only fleet-view needs unresolved
-    refusals from before the cutoff to annotate open PRs.
+    A merge wins a tie with a refusal. Both modes count refusals in the window.
+    Only fleet-view needs unresolved refusals from before the cutoff to annotate open PRs.
     """
     terminal = {}
     for line in lines:
+        if not isinstance(line, str) or '"result"' not in line:
+            continue
         try:
             row = json.loads(line)
-        except (ValueError, TypeError):
+        except ValueError:
             continue
         if not isinstance(row, dict) or row.get("stage") != "result":
             continue
@@ -253,7 +258,8 @@ def parse_actions_lines(lines, cutoff=None, *, include_refusals=True):
             continue
         run, change = str(row.get("run") or ""), str(row.get("change_id") or "")
         key = (run, change, action)
-        if key in terminal and terminal[key]["dt"] >= ts:
+        prev = terminal.get(key)
+        if prev and (prev["dt"], prev["outcome"] != "refused") >= (ts, outcome != "refused"):
             continue
         prs = row.get("prs")
         terminal[key] = {
@@ -422,12 +428,6 @@ def load_steward_ids(agent_ops_dir):
     return frozenset(v for v in data.values() if isinstance(v, str) and v)
 
 
-def _table_exists(con, name):
-    return con.execute(
-        "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?", (name,)
-    ).fetchone() is not None
-
-
 def _last_message_text(con, thread_id):
     row = con.execute(
         """
@@ -470,24 +470,18 @@ def _thread_link(env_id, thread_id):
     return "t3-thread://v2/%s/%s" % (env_id, thread_id) if env_id else ""
 
 
-def _thread_dict(thread_id, project_id, title, provider_instance_id, created_at, updated_at, payload, workspace_root, status, env_id=""):
-    settled_at = payload.get("settledAt")
+def _thread_dict(thread_id, title, created_at, updated_at, payload, workspace_root, status, env_id=""):
     prs = normalize_prs(payload.get("pullRequests"))
     count = payload.get("openPullRequestCount")
     if type(count) is not int or count < 0:
         count = 0
     return {
         "threadId": thread_id,
-        "projectId": project_id or "",
         "workspaceRoot": workspace_root or "",
         "title": title or payload.get("title") or thread_id,
         "link": _thread_link(env_id, thread_id),
         "status": status or "completed",
-        "providerInstanceId": provider_instance_id or payload.get("providerInstanceId") or "",
-        "parentThreadId": (payload.get("lineage") or {}).get("parentThreadId") if isinstance(payload.get("lineage"), dict) else None,
-        "createdBy": payload.get("createdBy") or "",
-        "settled": bool(settled_at),
-        "settledAt": settled_at,
+        "settledAt": payload.get("settledAt"),
         "pullRequests": prs,
         "openPullRequestCount": max(count, sum(1 for p in prs if p["state"] == "open")),
         "pendingBackgroundTasks": payload.get("pendingBackgroundTasks") or [],
@@ -497,17 +491,34 @@ def _thread_dict(thread_id, project_id, title, provider_instance_id, created_at,
     }
 
 
+def _workflow_result(result_json):
+    try:
+        result = json.loads(result_json) if result_json else None
+    except ValueError:
+        return None
+    return result if isinstance(result, dict) else None
+
+
 def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_ids=frozenset(), include_open=True, include_messages=True, include_runs=True, include_decisions=True):
-    """Read unsettled leads, recently settled leads, active workflow runs, questions, and decisions from statev2.sqlite?mode=ro."""
+    """Read leads, workflows, questions and decisions from statev2.sqlite in read-only mode.
+
+    Requires projection_projects, orchestration_v2_projection_threads,
+    orchestration_v2_projection_runs, orchestration_v2_projection_messages,
+    workflow_runs, workflow_steps and workflow_waits. Empty tables are valid.
+    A missing table raises sqlite3.OperationalError.
+    """
     t0 = time.monotonic()
     if cutoff is None:
         cutoff = now - IDLE_FOLD
     env_id = _environment_id(db_path)
     con = connect_ro(db_path)
     try:
-        has_projects = _table_exists(con, "projection_projects")
-        proj_sql = "LEFT JOIN projection_projects p ON p.project_id = t.project_id" if has_projects else ""
-        proj_col = "p.workspace_root" if has_projects else "NULL"
+        # Ask SQLite to resolve tables that the requested subsets or empty
+        # results could otherwise skip. LIMIT 0 reads no rows.
+        con.execute("""
+            SELECT 1 FROM orchestration_v2_projection_runs, orchestration_v2_projection_messages,
+                          workflow_runs, workflow_steps, workflow_waits LIMIT 0
+        """)
 
         # Match T3's active-shell expression index so SQLite can filter on
         # settledAt without decoding every thread payload on every check-in.
@@ -516,10 +527,10 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
         if include_open:
             unsettled_rows = con.execute(
                 f"""
-                SELECT t.thread_id, t.project_id, t.title, t.provider_instance_id,
-                       t.created_at, t.updated_at, t.payload_json, {proj_col}
+                SELECT t.thread_id, t.title,
+                       t.created_at, t.updated_at, t.payload_json, p.workspace_root
                 FROM orchestration_v2_projection_threads t
-                {proj_sql}
+                LEFT JOIN projection_projects p ON p.project_id = t.project_id
                 WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
                   AND ({settled_at}) IS NULL
                 ORDER BY t.updated_at DESC
@@ -529,10 +540,10 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
         cutoff_iso = cutoff.astimezone(timezone.utc).isoformat()
         settled_rows = con.execute(
             f"""
-            SELECT t.thread_id, t.project_id, t.title, t.provider_instance_id,
-                   t.created_at, t.updated_at, t.payload_json, {proj_col}
+            SELECT t.thread_id, t.title,
+                   t.created_at, t.updated_at, t.payload_json, p.workspace_root
             FROM orchestration_v2_projection_threads t
-            {proj_sql}
+            LEFT JOIN projection_projects p ON p.project_id = t.project_id
             WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
               AND julianday({settled_at}) >= julianday(?)
             ORDER BY julianday({settled_at}) DESC
@@ -540,16 +551,13 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
             (cutoff_iso,),
         ).fetchall()
 
-        has_runs_tbl = include_runs and _table_exists(con, "orchestration_v2_projection_runs")
-        has_msgs_tbl = include_messages and _table_exists(con, "orchestration_v2_projection_messages")
-
         threads = []
         closed_leads = []
         last_messages = {}
         other_threads = {}
 
         def ingest(rows, dest, want_status):
-            for tid, pid, title, prov, cat, uat, pj, wroot in rows:
+            for tid, title, cat, uat, pj, wroot in rows:
                 try:
                     payload = json.loads(pj or "{}")
                 except ValueError:
@@ -559,9 +567,9 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                         # A run can report to a non-lead. Keep its label without reading messages.
                         other_threads[tid] = {"title": title, "link": _thread_link(env_id, tid)}
                     continue
-                status = _latest_run_status(con, tid) if (want_status and has_runs_tbl) else "completed"
-                dest.append(_thread_dict(tid, pid, title, prov, cat, uat, payload, wroot, status, env_id=env_id))
-                if has_msgs_tbl:
+                status = _latest_run_status(con, tid) if want_status and include_runs else "completed"
+                dest.append(_thread_dict(tid, title, cat, uat, payload, wroot, status, env_id=env_id))
+                if include_messages:
                     last_messages[tid] = _last_message_text(con, tid)
 
         ingest(unsettled_rows, threads, True)
@@ -576,7 +584,7 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
         questions = []
         decisions_ended = []
 
-        if include_runs and _table_exists(con, "workflow_runs"):
+        if include_runs:
             for rid, wf, title, status, detail, result_json, started_at, ended_at in con.execute(
                 """
                 SELECT run_id, workflow, title, status, detail, result_json, started_at, ended_at
@@ -585,13 +593,10 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                 ORDER BY started_at DESC
                 """
             ).fetchall():
-                try:
-                    res = json.loads(result_json) if result_json else None
-                except ValueError:
-                    res = None
                 active_runs.append({
                     "runId": rid, "workflow": wf, "title": title or rid, "status": status,
-                    "detail": detail, "result": res, "startedAt": started_at, "endedAt": ended_at,
+                    "detail": detail, "result": _workflow_result(result_json),
+                    "startedAt": started_at, "endedAt": ended_at,
                 })
             for rid, wf, title, status, detail, result_json, started_at, ended_at in con.execute(
                 """
@@ -606,30 +611,22 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                 ended_dt = parse_time(ended_at)
                 if ended_dt is None or ended_dt < cutoff:
                     continue
-                try:
-                    res = json.loads(result_json) if result_json else None
-                except ValueError:
-                    res = None
                 changes_ended.append({
                     "runId": rid, "workflow": wf, "title": title or rid, "status": status,
-                    "detail": detail, "result": res, "startedAt": started_at, "endedAt": ended_at,
+                    "detail": detail, "result": _workflow_result(result_json),
+                    "startedAt": started_at, "endedAt": ended_at,
                 })
-            if _table_exists(con, "workflow_steps") and active_runs:
-                non_dec = [r["runId"] for r in active_runs if r["workflow"] != "decision"]
-                if non_dec:
-                    ph = ",".join("?" * len(non_dec))
-                    for rid, sres in con.execute(
-                        f"SELECT run_id, result_json FROM workflow_steps WHERE run_id IN ({ph}) AND name = 'resolve-thread'",
-                        non_dec,
-                    ).fetchall():
-                        try:
-                            obj = json.loads(sres or "{}")
-                        except ValueError:
-                            obj = {}
-                        if isinstance(obj, dict) and isinstance(obj.get("threadId"), str) and obj["threadId"]:
-                            run_threads[rid] = obj["threadId"]
+            non_dec = [r["runId"] for r in active_runs if r["workflow"] != "decision"]
+            if non_dec:
+                ph = ",".join("?" * len(non_dec))
+                for rid, sres in con.execute(
+                    f"SELECT run_id, result_json FROM workflow_steps WHERE run_id IN ({ph}) AND name = 'resolve-thread'",
+                    non_dec,
+                ).fetchall():
+                    thread_id = (_workflow_result(sres) or {}).get("threadId")
+                    if isinstance(thread_id, str) and thread_id:
+                        run_threads[rid] = thread_id
 
-        if include_runs and _table_exists(con, "workflow_waits"):
             for rid, name, wf, req_json, opened_at in con.execute(
                 """
                 SELECT run_id, name, workflow, request_json, opened_at
@@ -646,7 +643,7 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                     "runId": rid, "name": name, "kind": wf, "askedAt": opened_at, "request": req,
                 })
 
-        if include_decisions and _table_exists(con, "workflow_runs"):
+        if include_decisions:
             for rid, wf, title, status, result_json, ended_at in con.execute(
                 """
                 SELECT run_id, workflow, title, status, result_json, ended_at
@@ -660,12 +657,7 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                 ended_dt = parse_time(ended_at)
                 if ended_dt is None or ended_dt < cutoff:
                     continue
-                try:
-                    res = json.loads(result_json or "{}")
-                except ValueError:
-                    res = {}
-                if not isinstance(res, dict):
-                    res = {}
+                res = _workflow_result(result_json) or {}
                 decisions_ended.append({
                     "runId": rid,
                     "title": title or rid,
@@ -693,12 +685,9 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
 
 
 def read_actions(actions_path, cutoff=None, *, include_refusals=True):
-    """Read the digest window or the full history needed for open PR annotations."""
+    """Scan all receipts because in-window results can arrive out of order."""
     path = Path(actions_path)
     try:
-        if not include_refusals and cutoff is not None:
-            lines = _tail_lines(path, cutoff, ts_keys=("ts", "utc"))
-            return parse_actions_lines(lines, cutoff, include_refusals=False), None
         with path.open(encoding="utf-8") as lines:
             return parse_actions_lines(lines, cutoff, include_refusals=include_refusals), None
     except FileNotFoundError:
@@ -707,7 +696,7 @@ def read_actions(actions_path, cutoff=None, *, include_refusals=True):
         return parse_actions_lines([]), "actions.jsonl: %s" % error
 
 
-def _tail_lines(path, cutoff=None, chunk_size=262144, *, ts_keys=("utc", "ts")):
+def _tail_lines(path, cutoff=None, chunk_size=262144):
     """Read lines from an append-only UTC JSONL file, stopping once past cutoff."""
     with open(path, "rb") as handle:
         handle.seek(0, os.SEEK_END)
@@ -734,7 +723,7 @@ def _tail_lines(path, cutoff=None, chunk_size=262144, *, ts_keys=("utc", "ts")):
                     continue
                 if not isinstance(obj, dict):
                     continue
-                ts = parse_time(obj.get(ts_keys[0]) or obj.get(ts_keys[1]))
+                ts = parse_time(obj.get("utc") or obj.get("ts"))
                 if ts is not None:
                     if ts < cutoff:
                         out = []

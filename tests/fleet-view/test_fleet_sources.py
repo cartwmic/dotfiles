@@ -54,6 +54,18 @@ class FleetSourcesPure(unittest.TestCase):
         self.assertFalse(fs.is_lead_thread("mcp:user", {"createdBy": "user", "lineage": {"parentThreadId": None}}))
         self.assertFalse(fs.is_lead_thread("mcp:child", {"createdBy": "agent", "lineage": {"parentThreadId": "mcp:parent"}}))
 
+    def test_workflow_results_accept_only_json_objects(self):
+        self.assertEqual(fs._workflow_result('{"outcome":"completed"}'), {"outcome": "completed"})
+        for value in (None, "bad", "[1]", "true", "42", '"text"'):
+            self.assertIsNone(fs._workflow_result(value))
+
+    def test_idle_excludes_work_waits_and_pending_tasks(self):
+        self.assertTrue(fs.is_idle_thread({"status": "completed"}))
+        for status in ("starting", "preparing", "queued", "running", "waiting"):
+            self.assertFalse(fs.is_idle_thread({"status": status}))
+        self.assertFalse(fs.is_idle_thread({"blockedOnThreadWait": True}))
+        self.assertFalse(fs.is_idle_thread({"pendingBackgroundTasks": [{"kind": "agent"}]}))
+
     def test_is_parked_lead_keeps_active_running_open_pr_and_linked_run_leads_visible(self):
         old = "2026-12-17T10:00:00Z"
         self.assertTrue(fs.is_parked_lead({"updatedAt": old, "status": "completed", "pullRequests": []}, NOW))
@@ -68,7 +80,7 @@ class FleetSourcesPure(unittest.TestCase):
                 payload = {"openPullRequestCount": count}
                 for prs in ([], [pr_obj("o/r", 1)]):
                     payload["pullRequests"] = prs
-                    thread = fs._thread_dict("t", "p", "Lead", "codex", NOW_ISO, NOW_ISO, payload, "", "completed")
+                    thread = fs._thread_dict("t", "Lead", NOW_ISO, NOW_ISO, payload, "", "completed")
                     self.assertEqual(thread["openPullRequestCount"], max(expected, len(prs)))
 
     def test_actions_counts_land_and_override_receipts_and_clears_stale_refusal(self):
@@ -117,6 +129,17 @@ class FleetSourcesPure(unittest.TestCase):
             self.assertEqual([r["run"] for r in parsed["merged"]], ["final", ""])
             self.assertEqual([r["run"] for r in parsed["refused"]], ["retry"])
             self.assertEqual(parsed["latest_refusal"], {})
+
+    def test_merge_beats_refusal_at_the_same_instant_in_either_file_order(self):
+        receipt = dict(run="one", change_id="change", action="land", stage="result", repo="o/r", prs=[7])
+        refused = json.dumps(dict(receipt, ts="2026-12-20T13:00:00+01:00", outcome="refused"))
+        merged = json.dumps(dict(receipt, ts="2026-12-20T12:00:00Z", outcome="merged"))
+        for lines in ([refused, merged], [merged, refused]):
+            with self.subTest(first=lines[0]):
+                parsed = fs.parse_actions_lines(lines)
+                self.assertEqual([r["outcome"] for r in parsed["merged"]], ["merged"])
+                self.assertEqual(parsed["refused"], [])
+                self.assertEqual(parsed["latest_refusal"], {})
 
     def test_receipt_line_for_overrides_and_missing_pr_numbers(self):
         self.assertEqual(fs.format_receipt_line({"action": "owner-override", "repo": "o/r", "prs": [3, 4],
@@ -277,27 +300,33 @@ class EndToEnd(unittest.TestCase):
         db = fs.read_threads_db(self.db, NOW, include_messages=False)
         self.assertEqual(db["run_threads"], {"wf-active-1": "mcp:run-lead"})
 
-    def test_digest_tail_stops_at_old_chunk_and_skips_refusal_history(self):
+    def test_both_modes_include_out_of_order_receipts_only_fleet_tracks_refusals(self):
         path = self.tmp / "tail.jsonl"
 
         def receipt(change, ts, outcome):
             return json.dumps({"ts": ts, "change_id": change, "action": "land", "stage": "result",
                                "outcome": outcome, "repo": "o/r", "prs": [1]})
 
-        # An in-window sentinel beyond a full chunk of old rows detects a full scan.
+        # An in-window merge precedes more than a chunk of older receipts.
         old = receipt("old", "2026-12-17T10:00:00Z", "refused")
-        path.write_text("\n".join([receipt("sentinel", NOW_ISO, "merged"), *([old] * 3000),
+        path.write_text("\n".join([receipt("sentinel", "2026-12-20T14:00:30Z", "merged"), *([old] * 3000),
                                     receipt("ok", "2026-12-20T14:00:05Z", "merged"),
                                     receipt("no", NOW_ISO, "refused")]) + "\n", encoding="utf-8")
-        parsed, error = fs.read_actions(path, NOW - datetime.timedelta(minutes=1), include_refusals=False)
+        cutoff = NOW - datetime.timedelta(minutes=1)
+        fleet, error = fs.read_actions(path, cutoff, include_refusals=True)
         self.assertIsNone(error)
-        self.assertEqual([r["change_id"] for r in parsed["merged"]], ["ok"])
-        self.assertEqual([r["change_id"] for r in parsed["refused"]], ["no"])
-        self.assertEqual(parsed["latest_refusal"], {})
+        digest, error = fs.read_actions(path, cutoff, include_refusals=False)
+        self.assertIsNone(error)
+        self.assertEqual([r["change_id"] for r in fleet["merged"]], ["sentinel", "ok"])
+        self.assertEqual([r["change_id"] for r in fleet["refused"]], ["no"])
+        for key in ("merged", "refused"):
+            self.assertEqual(digest[key], fleet[key])
+        self.assertEqual(fleet["latest_refusal"][("o/r", 1)]["change_id"], "no")
+        self.assertEqual(digest["latest_refusal"], {})
 
     def test_old_refusal_is_logged_only_when_displayed(self):
         env = dict(self.env, FLEET_VIEW_NOW="2026-12-22T14:00:00Z")
-        result = subprocess.run([sys.executable, str(FLEET_VIEW)], env=env, capture_output=True, text=True, check=True)
+        result = subprocess.run([sys.executable, str(FLEET_VIEW)], env=env, capture_output=True, text=True, check=True, timeout=30)
         self.assertIn("land refused at review: astra extras", result.stdout)
         row = json.loads((self.ops / "fleet.jsonl").read_text())
         self.assertEqual(row["refused_24h"], 0)
@@ -339,7 +368,9 @@ class EndToEnd(unittest.TestCase):
         self.assertNotIn("run `fleet-view --all` to list", r_all.stdout)
 
         rows = [json.loads(l) for l in (self.ops / "fleet.jsonl").read_text(encoding="utf-8").splitlines()]
-        self.assertEqual((rows[0]["outcome"], rows[0]["projects_unread"], rows[0]["open"], rows[0]["merged_24h"], rows[0]["refused_24h"], rows[0]["closed_24h"], rows[0]["show_all"], rows[0]["source"]), ("ok", 0, 7, 1, 1, 2, False, "sqlite"))
+        self.assertEqual((rows[0]["outcome"], rows[0]["open"], rows[0]["merged_24h"], rows[0]["refused_24h"], rows[0]["closed_24h"], rows[0]["show_all"], rows[0]["source"]), ("ok", 7, 1, 1, 2, False, "sqlite"))
+        for row in rows:
+            self.assertEqual((row["parked_count"], row["parked_oldest_s"]), (1, 273650))
         self.assertEqual((rows[1]["show_all"], rows[1]["source"]), (True, "sqlite"))
 
     def test_coordinator_digest_is_deterministic_never_calls_t3_and_never_mutates_state_md(self):
@@ -376,7 +407,7 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(rec["counts"][key], 1)
             self.assertEqual(rec["ids"][key], [fs.fyi_id("Check backup job")])
 
-        quiet = subprocess.run([sys.executable, str(DIGEST), "--since", "1m"], env=env, capture_output=True, text=True, check=True)
+        quiet = subprocess.run([sys.executable, str(DIGEST), "--since", "1m"], env=env, capture_output=True, text=True, check=True, timeout=30)
         self.assertEqual(quiet.stdout, "Nothing new since 1m.\n")
         rec = json.loads((self.ops / "decision-cli.jsonl").read_text().splitlines()[-1])
         self.assertIs(rec["state_older_than_window"], True)
@@ -394,6 +425,33 @@ class EndToEnd(unittest.TestCase):
                                 env=env_no_db, capture_output=True, text=True, check=False, timeout=30)
         self.assertEqual(r_miss.returncode, 1)
         self.assertIn("missing", r_miss.stderr)
+
+    def test_empty_database_still_requires_tables_used_by_conditional_queries(self):
+        for table in ("projection_projects", "orchestration_v2_projection_runs", "orchestration_v2_projection_messages",
+                      "workflow_steps", "workflow_waits"):
+            with self.subTest(table=table):
+                db = self.tmp / (table + ".sqlite")
+                con = make_db(db)
+                con.execute("DROP VIEW " + table)
+                con.close()
+                with self.assertRaisesRegex(sqlite3.OperationalError, "no such table: " + table):
+                    fs.read_threads_db(db, NOW, include_open=False, include_messages=False, include_runs=False)
+
+    def test_missing_workflow_runs_fails_both_commands_and_names_the_source(self):
+        db = self.tmp / "incomplete.sqlite"
+        con = make_db(db)
+        con.execute("DROP VIEW workflow_runs")
+        con.close()
+        env = dict(self.env, COORDINATOR_DIGEST_DB=str(db), FLEET_VIEW_T3_DB=str(db))
+        error = "no such table: workflow_runs"
+        for command, args in ((DIGEST, ["--since", "1m"]), (FLEET_VIEW, [])):
+            with self.subTest(command=command.name):
+                result = subprocess.run([sys.executable, str(command), *args], env=env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(error, result.stderr)
+        self.assertIn(error, json.loads((self.ops / "decision-cli.jsonl").read_text())["source_errors"][0])
+        self.assertIn(error, json.loads((self.ops / "fleet.jsonl").read_text())["error"])
 
     def test_coordinator_digest_fails_closed_when_db_missing(self):
         env = dict(self.env, COORDINATOR_DIGEST_DB=str(self.tmp / "missing.sqlite"))

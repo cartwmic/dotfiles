@@ -238,7 +238,7 @@ class FleetView(FleetCase):
         (row,) = self.rows()
         self.assertEqual({k: row[k] for k in row if k not in ("utc", "id", "duration_ms", "db_ms", "card_item_duplicates") and not k.startswith("gate_")}, {
             "action": "fleet-view", "door": "main", "outcome": "ok", "source": "sqlite", "show_all": True, "needs_you": 2, "waiting": 1, "stuck": 0, "open": 5, "open_idle_48h": 2,
-            "coordinator_runs": 3, "leads_outside_hq": 1, "leads_unscanned": 0, "projects_unread": 0, "closed_24h": 1, "merged_24h": 7,
+            "coordinator_runs": 3, "leads_outside_hq": 1, "parked_count": 1, "parked_oldest_s": 259200, "closed_24h": 1, "merged_24h": 7,
             "refused_24h": 0, "displayed_refusals": [],
         })
         self.assertEqual((row["gate_missed"], row["gate_duplicates"], row["gate_duplicates_top_block"], row["gate_table_missing"], row["gate_fold_errors"]),
@@ -269,6 +269,13 @@ class FleetView(FleetCase):
         self.assertIn("0 leads closed · 0 merged · 0 refused · 0 built · 0 ended without finishing", done.stdout)
         self.assertNotIn("Reporting to another thread", done.stdout)
         self.assertEqual(self.rows()[0]["outcome"], "ok")
+        self.assertEqual((self.rows()[0]["parked_count"], self.rows()[0]["parked_oldest_s"]), (0, None))
+
+    def test_non_object_change_result_cannot_count_as_built(self):
+        self.add_run("array", "change", "bad result", status="completed", ended_at=NOW, result=[1])
+        done = self.view()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("0 built · 1 ended without finishing", done.stdout)
 
     def test_decisions_sent_to_main_while_the_inbox_was_off_get_a_notice_and_no_count(self):
         # decision.ts with the inbox off: the run sends Main a message and ends at once (`off`, or `off-undelivered` when the send failed); no card, nothing waiting
@@ -407,12 +414,12 @@ class FleetView(FleetCase):
         self.assertNotIn("Idle:", opened)
         self.assertNotIn("no idle reason given", opened)
 
-    def test_a_folded_lead_whose_last_message_could_not_be_read_claims_no_reason(self):
+    def test_missing_messages_table_fails_even_when_expanding_parked_leads(self):
         self.add_thread("mcp:gone", "Unread lead", "x", updated_at="2026-12-05T20:00:00Z")
         self.con.execute("DROP VIEW orchestration_v2_projection_messages")
         done = self.view("--all")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(self.section(done.stdout, "Open")[-1], "- [Unread lead](t3-thread://v2/env-test/mcp:gone) — idle 3d")
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertIn("no such table: orchestration_v2_projection_messages", done.stderr)
 
     def test_an_active_run_whose_thread_t3_does_not_give_is_still_shown(self):
         self.add_run("r1", "change", "no-thread", status="running", detail="agent plan")
@@ -484,6 +491,15 @@ class FleetView(FleetCase):
         ])
         self.assertEqual(self.rows()[0]["leads_outside_hq"], 1)
         self.assertEqual(self.section(done.stdout, "Reporting to the Coordinator")[1:], ["Nothing."])
+
+    def test_old_waiting_lead_stays_visible_and_expanded_parked_lead_retains_status(self):
+        old = "2026-12-05T20:00:00Z"
+        self.add_thread("mcp:w", "Needs an answer", "", run_status="waiting", updated_at=old)
+        self.add_thread("mcp:i", "Stopped", "", run_status="interrupted", updated_at=old)
+        opened = self.section(self.view().stdout, "Open")
+        self.assertIn("Needs an answer](t3-thread://v2/env-test/mcp:w) — waiting", opened[1])
+        self.assertIn("Parked (>24h idle): 1 lead — oldest 3d", opened[2])
+        self.assertIn("Stopped](t3-thread://v2/env-test/mcp:i) — interrupted, idle 3d", self.view("--all").stdout)
 
     def test_thread_states_say_what_the_lead_is_waiting_on(self):
         self.add_thread("mcp:a", "Helper out", "a", pendingBackgroundTasks=[{"taskId": "t", "kind": "agent"}])
@@ -821,6 +837,16 @@ class NeedsWaitingStuck(FleetCase):
         self.assertNotIn("[r-u:ask2]", done.stdout)
         self.assertEqual({k: self.rows()[1][k] for k in ("needs_you", "waiting", "stuck")}, plain_counts)
 
+    def test_gate_measures_logs_both_failed_sources(self):
+        self.write_items(raw=b"invalid")
+        (self.dir / "actions.jsonl").mkdir()
+        done = self.view("--gate-measures")
+        self.assertEqual(done.returncode, 1)
+        (row,) = self.rows()
+        self.assertEqual(row["outcome"], "partial")
+        self.assertIn("invalid JSON", row["open_items_error"])
+        self.assertIn("actions.jsonl", row["actions_error"])
+
     def test_gate_measures_writes_one_row_with_its_door_and_makes_no_fourth_call(self):
         self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "ask", "Owner?")])
         done = self.view("--gate-measures")
@@ -855,6 +881,7 @@ class NeedsWaitingStuck(FleetCase):
         rows = [{"utc": "2026-12-08T19:00:00.000000Z", "outcome": "dup-refused"},
                 {"utc": "2026-12-08T19:30:00Z", "outcome": "card-superseded"},
                 {"utc": "2026-12-08T19:31:00Z", "outcome": "gate-park-refused"},
+                {"utc": "bad", "outcome": "dup-refused"},
                 {"utc": "2026-12-06T19:00:00Z", "outcome": "dup-refused"},
                 {"utc": "2026-12-08T19:32:00Z", "outcome": "watchdog-something-failed"},
                 {"utc": "2026-12-08T19:33:00Z", "outcome": ["not", "a", "string"]}]
@@ -871,6 +898,7 @@ class NeedsWaitingStuck(FleetCase):
                 {"utc": "2026-12-08T19:10:00Z", "outcome": "open-cleared", "kind": "gate", "ageMs": 7200000},
                 {"utc": "2026-12-08T19:20:00Z", "outcome": "open-cleared", "kind": "gate"},
                 {"utc": "2026-12-08T19:30:00Z", "outcome": "open-cleared", "kind": "paused", "ageMs": 999999999},
+                {"outcome": "open-cleared", "kind": "gate", "ageMs": 2},
                 {"utc": "2026-12-06T19:00:00Z", "outcome": "open-cleared", "kind": "gate", "ageMs": 1}]
         (self.state / "workflows.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
         done = self.view("--gate-measures")
