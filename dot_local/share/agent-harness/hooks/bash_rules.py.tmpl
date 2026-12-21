@@ -143,7 +143,6 @@
 
 {{ if eq .profile "personal" }}  shartifact-switch (personal only)  a command that creates or changes `~/.config/agent-harness/disable-shartifact-vouch`, the operator's kill switch for the shartifacts vouch gate
               (a redirect to it, or any command naming it other than a read or `rm`). The Write and Edit tools are guarded by hooks/shartifact_vouch_gate.py.
-  state-copy  (personal only)  copying T3's statev2.sqlite can fill the root filesystem. Query the database in read-only mode.
 {{ end }}  apply       (both profiles)  a command that puts a dotfiles commit on this machine that no main run has tested: `chezmoi apply`, `chezmoi update`, `chezmoi init --apply`,
               `dotfiles-update`, a `run_*` script of the chezmoi source checkout run by hand (`sh <source>/run_once_...sh`), and git `pull`, `merge`, `checkout`, `reset` in that checkout (`git -C`, `cd`, `--git-dir`,
               `--work-tree`, `chezmoi git -- <one of them>`). The refusal on `personal` names `dotfiles-apply [--contains SHA] [PATH...]`, which moves the checkout to a tested commit and applies; on the work profile,
@@ -2593,200 +2592,6 @@ def shartifact_switch_rule(walk, ctx):
 # --- shartifact-switch: personal only (end) ---
 
 
-# --- state-copy: personal only (begin) ---
-STATE_FILE = re.compile(r"(?:^file:|^|[/=<:])statev2\.sqlite(?:[?>*\[{]|$)")
-STATE_SQL_TOKEN = re.compile(
-    r"(?im:^[ \t]*\.open[ \t]+(?:-+\w+[ \t]+)*(?P<database>[^\n]+))|"
-    r"""--[^\n]*|/\*.*?(?:\*/|\Z)|'(?:''|[^'])*(?:'|\Z)|"(?:""|[^"])*(?:"|\Z)|"""
-    r"""`(?:``|[^`])*(?:`|\Z)|\[[^\]]*(?:\]|\Z)|\.\w+|\w+|\n|\S""", re.S)
-STATE_STREAMS = {"cat", "dd", "tee", "pv", "head", "tail"}
-STATE_WRITERS = {"cp", "ditto", "split", "cpio", "zip"}
-STATE_COMPRESSORS = {"gzip", "bzip2", "xz", "zstd"}
-STATE_TOOLS = STATE_STREAMS | STATE_WRITERS | STATE_COMPRESSORS | {"rsync", "tar"}
-FLAG_ROWS.update({
-    ("rsync", ""): ("n:dry-run,list-only,e:rsh=,f:filter=,include=,include-from=,files-from=,exclude=,exclude-from=,"
-                    "out-format=,log-file=,log-format=,rsync-path="),
-    ("tar", ""): "c:create,r:append,u:update,f:file=,T:files-from=,exclude=,exclude-from=",
-    ("cpio", ""): "o:create,p:pass-through",
-    ("split", ""): "a:suffix-length=,b:bytes=,C:line-bytes=,l:lines=,n:number=,t:separator=,additional-suffix=,filter=",
-    ("zip", ""): "@:names-stdin",
-    ("head", ""): "c:bytes=,n:lines=",
-    ("tail", ""): "c:bytes=,n:lines=,s:sleep-interval=,pid=",
-    ("tee", ""): "a:append,i:ignore-interrupts,p:,output-error?",
-    ("pv", ""): "o:output=,N:name=,F:format=,s:size=,L:rate-limit=,B:buffer-size=,i:interval=,w:width=,H:height=",
-    ("sqlite3", ""): "readonly,cmd=,init=,separator=,newline=,nullvalue=,vfs=",
-    ("compress", "inspect"): "t:test,l:list,c:stdout,to-stdout",
-    ("gzip", ""): "S:suffix=",
-    ("bzip2", ""): "",
-    ("xz", ""): "F:format=,C:check=,M:memlimit=,T:threads=,S:suffix=",
-    ("zstd", ""): "o:output=,D:=,T:=,B:=,M:memory=",
-})
-STATE_COPY_REFUSED = (
-    'Copying the 27 GB statev2.sqlite can fill the root filesystem. Query it in place with '
-    '`sqlite3 "file:$HOME/.t3/userdata/statev2.sqlite?mode=ro" "SELECT 1"`.'
-)
-
-
-def _sqlite_statements(text):
-    """Quoted values are single tokens. SQL ends at a semicolon and SQLite dot-commands at a newline."""
-    statement = []
-    for match in STATE_SQL_TOKEN.finditer(text):
-        token = match[0]
-        if match["database"] is not None:  # Keep paths intact and .open --readonly out of SQL comment handling.
-            statement.extend((".open", match["database"].strip().strip("'\"")))
-            continue
-        if token.startswith(("--", "/*")):
-            continue
-        if token in (";", "\n"):
-            if statement and token == ("\n" if statement[0].startswith(".") else ";"):
-                yield statement
-                statement = []
-        else:
-            statement.append(token.lower())
-    if statement:
-        yield statement
-
-
-def _sqlite_transfer(args, incoming, literal):
-    """Distinguish a direct copy from a dump that only becomes a copy when saved."""
-    flags = normalise([("sqlite3", "")], [re.sub(r"^-(?!-)", "--", arg) for arg in args])
-    db = flags.positional[0] if flags.positional else ""
-    if incoming and len(flags.positional) == 1 and not flags.has("readonly"):
-        if db.startswith("file:") and (db.partition("?")[0] == "file::memory:" or re.search(r"[?&]mode=(memory|ro)(&|$)", db)):
-            return None
-        return "write" if db and db != ":memory:" else None
-    protected = bool(STATE_FILE.search(db))
-    output = dump = None
-    for text in flags.values("cmd") + (flags.positional[1:] or [literal]):
-        for command, *values in _sqlite_statements(text):
-            if command == ".open":
-                protected = any(STATE_FILE.search(path) for path in values)
-            if protected and command == "vacuum" and "into" in values[:2]:
-                return "write"
-            if protected and command in (".backup", ".save", ".clone") and values:
-                return "write"
-            if protected and command == ".dump":
-                if output or values[:1] == [">"]:  # Scan keeps .dump>file in one word.
-                    return "write"
-                dump = "stream"
-            if command in (".output", ".once"):
-                output = command if values and values != ["stdout"] else None
-            elif output == ".once":
-                output = None
-    return dump
-
-
-def _state_reads_stdin(name, files):
-    """Resolve stdin as a byte source before deciding where the bytes go."""
-    devices = ("/dev/stdin", "/dev/fd/0")
-    if name in ("tee", "cpio"):
-        return True
-    if name == "dd":
-        return all(arg[3:] in devices for arg in files if arg.startswith("if="))
-    if name == "zip":
-        sources = files[1:]  # zip ARCHIVE [FILE...]
-    elif name == "split":
-        sources = files[:1]  # split [FILE [PREFIX]]
-    elif name not in STATE_STREAMS and name not in STATE_COMPRESSORS:
-        return any(path in devices for path in files)
-    else:
-        sources = files
-    return not files or any(path in ("-", *devices) for path in sources)
-
-
-def _state_transfer(name, args, incoming, literal):
-    """Only known byte streams carry the database on to the next stage. A digest or count ends the stream."""
-    if name == "sqlite3":
-        return _sqlite_transfer(args, incoming, literal)
-    if name not in STATE_TOOLS:
-        return None
-    keys = [(name, "")] if (name, "") in FLAG_ROWS else []
-    if name in STATE_COMPRESSORS:
-        keys.append(("compress", "inspect"))
-    flags = normalise(keys, args)
-    incoming = incoming and _state_reads_stdin(name, flags.positional)
-    reads_names = ((name == "cpio" and (flags.has("create") or flags.has("pass-through")))
-                   or (name == "zip" and flags.has("names-stdin"))
-                   or (name in ("rsync", "tar") and "-" in flags.values("files-from")))
-    selected = flags.positional if name == "pv" else args
-    if name in ("rsync", "tar"):
-        selected = flags.positional + flags.values("include") + flags.values("include-from") + flags.values("files-from")
-    if name == "rsync":
-        for rule in flags.values("filter"):
-            include = re.match(r"(?:\+|include)(?:\s+|_)(.*)", rule)
-            if include:
-                selected.append(include[1])
-    if reads_names:
-        selected = selected + literal.replace("\0", "\n").splitlines()
-    if not incoming and not any(STATE_FILE.search(arg) for arg in selected):
-        return None
-    if name == "tar":
-        return "write" if any(flags.has(mode) for mode in ("create", "append", "update")) else None
-    if name == "rsync":
-        if flags.has("dry-run") or flags.has("list-only"):
-            return None
-        # With just a source rsync lists metadata.
-        if len(flags.positional) > 1 or any(len(_brace_variants(arg)) > 1 for arg in flags.positional):
-            return "write"
-        return None
-    if name in STATE_WRITERS:
-        return "write"
-    if name in STATE_COMPRESSORS:
-        if flags.has("test") or flags.has("list"):
-            return None
-        if flags.has("output"):
-            return "write"
-        return "stream" if incoming or flags.has("stdout") or flags.has("to-stdout") else "write"
-    if name == "dd" and any(arg.startswith("of=") for arg in args):
-        return "write"
-    if name == "tee" and flags.positional:
-        return "write"
-    if name == "pv" and flags.has("output"):
-        return "write"
-    return "stream" if name in STATE_STREAMS else None
-
-
-def state_copy_rule(walk, ctx):
-    """Follow literal operands, redirects and pipes once, using the shell scanner's command boundaries."""
-    if "statev2.sqlite" not in walk.text:
-        return None
-    for scan in walk.scans:
-        stream, literal = False, ""
-        for index, raw in enumerate(scan.commands):
-            argv, stdin, _, redirects = _strip_redirects(raw)
-            argv = _command_words(argv)
-            while argv and _base(argv[0]) in WRAPPERS:
-                argv, _ = unwrap(_base(argv[0]), argv[1:])
-            if not argv or stdin is not None or _join(scan, index) not in PIPE_JOINS:
-                stream, literal = False, ""
-            if not argv:
-                continue
-            if stdin and stdin[0] == "file":
-                stream = bool(STATE_FILE.search(stdin[1]))
-            elif stdin == ("data",):
-                literal = scan.bodies.get(index, "")
-                for op, value in zip(redirects, redirects[1:]):
-                    if op in ("<<<", "0<<<"):
-                        literal = value
-            name, args = _base(argv[0].partition(">")[0]), argv[1:]
-            effect = _state_transfer(name, args, stream, literal)
-            stream = effect == "stream"
-            redirected = (any(token.startswith((">", "1>", "&>")) for token in redirects)
-                          or ">" in argv[0] or any("statev2.sqlite>" in arg for arg in args))
-            if effect == "write" or (stream and redirected):
-                return Matched(STATE_COPY_REFUSED, name)
-            if name == "printf" and args and not redirected:
-                fmt = args[0].replace(r"\n", "\n").replace(r"\0", "\0")
-                values = iter(args[1:])
-                if fmt in ("%s", "%s\n", "%s\0"):
-                    fmt *= len(args) - 1
-                literal = re.sub(r"%%|%s", lambda m: "%" if m[0] == "%%" else next(values, ""), fmt)
-            elif name != "cat" or redirected or not _state_reads_stdin(name, args):
-                literal = " ".join(args) if name == "echo" and not redirected else ""
-    return None
-# --- state-copy: personal only (end) ---
-
-
 {{ end -}}
 def apply_rule(walk, ctx):
     if ctx.profile not in GATE_PROFILES:
@@ -2810,7 +2615,7 @@ def apply_rule(walk, ctx):
     return None
 
 
-RULES = (poll_rule, heredoc_rule, kube_rule, rollout_rule, raw_merge_rule, merge_rule, pr_body_rule, issue_body_rule, status_write_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, token_refresh_rule, live_git_rule, shartifacts_link_rule, credential_rule, home_search_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ else }}shartifact_switch_rule, state_copy_rule, {{ end }}apply_rule, door_rule)
+RULES = (poll_rule, heredoc_rule, kube_rule, rollout_rule, raw_merge_rule, merge_rule, pr_body_rule, issue_body_rule, status_write_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, token_refresh_rule, live_git_rule, shartifacts_link_rule, credential_rule, home_search_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ else }}shartifact_switch_rule, {{ end }}apply_rule, door_rule)
 
 
 def refusal(text, ctx):
