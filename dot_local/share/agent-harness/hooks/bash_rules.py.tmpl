@@ -2637,7 +2637,12 @@ def _rsync_copies(args, *, from_pipe):
     flags = normalise([("rsync", "")], args)
     if flags.has("dry-run") or flags.has("list-only"):
         return False
-    if not from_pipe and not any(STATE_FILE.search(arg) for arg in flags.positional):
+    selected = flags.values("include") + flags.values("include-from") + flags.values("files-from")
+    for rule in flags.values("filter"):
+        # A filter's rule and pattern are separated by a space or underscore.
+        if not re.match(r"^(?:-|exclude|H|hide|P|protect)(?:[, _]|$)", rule):
+            selected.append(re.sub(r"^[^ _]+[ _]", "", rule))
+    if not from_pipe and not any(STATE_FILE.search(arg) for arg in flags.positional + selected):
         return False
     # One source lists metadata, but statev2.sqlite{,.bak} expands to a source and destination.
     return len(flags.positional) > 1 or any(len(_brace_variants(arg)) > 1 for arg in flags.positional)
@@ -2663,7 +2668,7 @@ def _literal_stdin(scan, index, stdin, tokens):
     if not source:
         return ""
     name, args = _base(source[0]), source[1:]
-    if name == "cat" and not args and stdin == ("data",):
+    if name == "cat" and not args and stdin in (None, ("data",)):
         return _literal_stdin(scan, index - 1, stdin, tokens)
     if name == "echo":
         return " ".join(args)

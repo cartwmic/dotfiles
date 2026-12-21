@@ -241,7 +241,7 @@ schedules:
   t3-task-59e2f323-b96c-41ac-b6c7-75932fdf2080:
     kind: t3-task
     task_id: "scheduled-task:59e2f323-b96c-41ac-b6c7-75932fdf2080"
-    schedule: "weekly Mondays 09:00 America/Los_Angeles (next: 2026-12-21T17:00Z)"
+    schedule: "weekly Mondays 09:00 America/Los_Angeles"
     enabled: true
     hosts: [omarchy]
     approved_by: "michael (approved via Main, 2026-12-20, 'go leftovers')"

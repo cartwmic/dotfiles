@@ -160,8 +160,7 @@ class PersonalRender(unittest.TestCase):
 
             active = [rule for rule in bash_rules.RULES if rule not in (bash_rules.shartifacts_link_rule, bash_rules.door_rule)]
             self.assertEqual(refused_by, {rule.__name__.replace("_rule", "") for rule in active})
-            active.remove(bash_rules.state_copy_rule)
-            self.assertEqual(len(active), 19)
+            self.assertEqual(len(active), 20)
             self.assertNotIn("ledger", (bash_rules.__doc__ or "").lower())
 
 

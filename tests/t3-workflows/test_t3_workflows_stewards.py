@@ -1121,14 +1121,14 @@ class T3WorkflowsTests(unittest.TestCase):
             self.assertIn("    hosts: [budget-steward]\n", entry, name)
             self.assertIn('    approved_by: "michael (decision 2026-12-07: keep them)"\n', entry, name)
             self.assertIn('    approved_at: "2026-12-07"\n', entry, name)
-        # Use chezmoi's YAML reader. The next firing changes independently of the approved cadence.
+        # Use chezmoi's YAML reader to check the approved cadence.
         template = '{{ (include "%s" | fromYaml).schedules | toJson }}' % APPROVALS.relative_to(REPO)
         schedules = json.loads(source_tree.ScratchChezmoi().run("execute-template", template, check=True).stdout)
         for name, task_id in OMARCHY_T3_RECURRING.items():
             entry = schedules[name]
             self.assertEqual(entry["kind"], "t3-task")
             self.assertEqual(entry["task_id"], task_id)
-            self.assertEqual(entry["schedule"].partition(" (next:")[0], "weekly Mondays 09:00 America/Los_Angeles")
+            self.assertEqual(entry["schedule"], "weekly Mondays 09:00 America/Los_Angeles")
             self.assertIs(entry["enabled"], True)
             self.assertEqual(entry["hosts"], ["omarchy"])
             self.assertEqual(entry["approved_by"], "michael (approved via Main, 2026-12-20, 'go leftovers')")
