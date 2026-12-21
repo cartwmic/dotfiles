@@ -413,6 +413,14 @@ class Providers(unittest.TestCase):
         self.models["main"]["instanceId"] = "codex"
         del self.providers[CHAT]
         self.assertEqual(self.compare(linux=False), [])
+        self.providers["pi-lead"] = dict(driver="pi", enabled=True)
+        self.assertIn(("pi-lead", "retired"), self.compare(linux=False))
+        self.assertIn(("pi-lead", "retired"), self.compare(POD))
+        del self.providers["pi-lead"]
+
+    def test_short_flag_stops_previous_option_values(self):
+        self.providers["coordinator"]["config"]["launchArgs"] += " -v extra"
+        self.assertEqual(self.compare(), [])
 
     def test_special_settings(self):
         self.providers["coordinator"]["displayName"] = "hidden-name"

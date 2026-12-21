@@ -327,6 +327,8 @@ def launch_options(args):
                 options[current] = []
             if sep:
                 options[current].append(value)
+        elif token.startswith("-"):
+            current = None
         elif current:
             options[current].append(token)
     return options
@@ -416,7 +418,7 @@ def compare_t3_instances(profile, home, instances, models, coordinator, chat, se
     for key in sorted(instances):
         if key in required:
             continue
-        if key.startswith(("seat-", *ADAPTERS)) or key == JUDGE or (desktop_linux and key == "pi-lead"):
+        if key.startswith(("seat-", *ADAPTERS)) or key == JUDGE or key == "pi-lead":
             label = key if key in RETIRED | {CHAT, JUDGE, "pi-lead"} else "seat or adapter"
             check(False, label, "retired", "instance must be absent in this mode")
 
@@ -591,7 +593,7 @@ def inspect_t3(home, profile, deployment, required, row):
         return
     paths = (home / PROVIDERS, home / MODELS)
     # A home without T3 can still verify the CLI harnesses. A partial install always fails.
-    if not required and not any(path.exists() for path in paths):
+    if not required and not any(path.exists() or path.is_symlink() for path in paths):
         return
     providers = mapping(json_object(home / PROVIDERS)).get("providerInstances")
     models = json_object(home / MODELS)
