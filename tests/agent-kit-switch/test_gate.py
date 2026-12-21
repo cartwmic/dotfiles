@@ -85,6 +85,14 @@ class ProfileGate(unittest.TestCase):
         self.assertIn(script, managed("personal", kind="scripts"))
         self.assertNotIn(script, managed("axon-work-computer", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items()), kind="scripts"))
 
+    def test_workflows_shim_cleanup_only_runs_on_personal_desktops(self):
+        script = ".config/mise/67_retire_workflows_shim.sh"
+        self.assertIn(script, managed("personal", kind="scripts"))
+        self.assertNotIn(script, managed("axon-work-computer", "  agentKit: {enabled: true}\n", kind="scripts"))
+        self.assertNotIn(script, managed("termux", kind="scripts"))
+        if sys.platform == "linux":
+            self.assertNotIn(script, managed("personal", "  container: {enabled: true}\n", kind="scripts"))
+
     def test_the_work_profile_manages_none_of_them(self):
         self.assertEqual(KIT_FILES & managed("axon-work-computer", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items())), set())
 

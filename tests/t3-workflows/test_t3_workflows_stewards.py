@@ -1121,13 +1121,18 @@ class T3WorkflowsTests(unittest.TestCase):
             self.assertIn("    hosts: [budget-steward]\n", entry, name)
             self.assertIn('    approved_by: "michael (decision 2026-12-07: keep them)"\n', entry, name)
             self.assertIn('    approved_at: "2026-12-07"\n', entry, name)
+        # Use chezmoi's YAML reader. The next firing changes independently of the approved cadence.
+        template = '{{ (include "%s" | fromYaml).schedules | toJson }}' % APPROVALS.relative_to(REPO)
+        schedules = json.loads(source_tree.ScratchChezmoi().run("execute-template", template, check=True).stdout)
         for name, task_id in OMARCHY_T3_RECURRING.items():
-            entry = blocks[name]
-            self.assertTrue(entry.startswith(f'    kind: t3-task\n    task_id: "{task_id}"\n'), name)
-            self.assertIn('    schedule: "weekly Mondays 09:00 America/Los_Angeles (next: 2026-12-21T17:00Z)"\n', entry)
-            self.assertIn("    hosts: [omarchy]\n", entry)
-            self.assertIn('    approved_at: "2026-12-20"\n', entry)
-            self.assertIn("agent-check utility-sample", entry)
+            entry = schedules[name]
+            self.assertEqual(entry["kind"], "t3-task")
+            self.assertEqual(entry["task_id"], task_id)
+            self.assertEqual(entry["schedule"].partition(" (next:")[0], "weekly Mondays 09:00 America/Los_Angeles")
+            self.assertIs(entry["enabled"], True)
+            self.assertEqual(entry["hosts"], ["omarchy"])
+            self.assertEqual(entry["approved_at"], "2026-12-20")
+            self.assertIn("agent-check utility-sample", entry["notes"])
         # two one-off reminders in omarchy's own T3, approved by Michael via Main on 2026-12-06: a record, nothing reads them
         for (name, task_id), (title, fires) in zip(EXPECTED_T3_REMINDERS.items(), (("Reassess shartifacts vs Plane Pages (1-week check-in)", "2026-12-09T17:00"), ("Seedbox sweeper: 2-week dry-run review", "2026-12-20T17:00"))):
             entry = re.search(r"^  %s:\n((?:    .*\n)+)" % name, text, re.M).group(1)

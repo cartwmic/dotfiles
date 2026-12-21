@@ -1,3 +1,4 @@
-{{ if or (ne .profile "personal") (dig "container" "enabled" false .) -}}
+{{ if or (ne .profile "personal") (includeTemplate "container" . | fromJson).enabled -}}
 conf.d/00-personal.toml
+67_retire_workflows_shim.sh
 {{ end -}}

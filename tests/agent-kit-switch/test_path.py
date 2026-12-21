@@ -4,6 +4,7 @@
 Fresh zsh processes (empty environment) in a throwaway HOME: the source's own dot_zshenv, dot_zprofile, mise config and the personal-only agent-kit.toml rendered by
 the real chezmoi, the complete zshrc and the real mise. Skipped where zsh, mise or chezmoi is missing.
 """
+import json
 import os
 import shutil
 import subprocess
@@ -48,9 +49,10 @@ class KitPath(unittest.TestCase):
         return self.home / ".local/share/agent-kit/bin"
 
     @classmethod
-    def apply(cls, home, targets):
+    def apply(cls, home, targets, *, scripts=False, **env):
         done = subprocess.run([CHEZMOI, "--source", str(source_tree.source()), "--config", str(cls.root / "chezmoi.yaml"), "--config-format", "yaml", "--destination", str(home),
-                               "apply", "--exclude=scripts,externals", *map(str, targets)], capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=300)
+                               "apply", "--include=scripts" if scripts else "--exclude=scripts,externals", *map(str, targets)],
+                              capture_output=True, text=True, env=source_tree.chezmoi_env(home, **env), timeout=300)
         if done.returncode:
             raise AssertionError(done.stderr)
 
@@ -80,13 +82,16 @@ class KitPath(unittest.TestCase):
 
     def test_the_wrappers_resolve_first_in_every_shell_agents_use(self):
         self.install()
-        # Script 64 retires only lean-change. A stale workflows shim wins in a shims-first
-        # shell until mise reshim drops it. No configured tool provides workflows.
-        for name in ("workflows", "lean-change"):
+        # A stale workflows shim wins in a shims-first shell until the upgrade runs.
+        for name in ("workflows", "chezmoi"):
             (self.shims / name).symlink_to(MISE)
         self.assertEqual(self.zsh("-lic", "command -v workflows"), [str(self.shims / "workflows")])
-        self.zsh("-c", "mise reshim")
-        self.assertFalse((self.shims / "workflows").exists())
+        upgrade = self.home / ".config/mise/67_retire_workflows_shim.sh"
+        self.apply(self.home, [upgrade], scripts=True, MISE_DATA_DIR=str(self.shims.parent))
+        self.assertFalse(os.path.lexists(self.shims / "workflows"))
+        self.assertTrue((self.shims / "chezmoi").samefile(MISE))
+        record = self.home / ".local/state/agent-harness/retire-workflows-shim.jsonl"
+        self.assertEqual(json.loads(record.read_text())["event"], "workflows-shim-retired")
         provider = self.bin / "change"
         self.assertTrue(os.access(provider, os.X_OK))
         self.assertTrue((self.home / ".local/bin/workflows").samefile(self.bin / "workflows"))

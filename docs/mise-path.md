@@ -15,7 +15,7 @@ Full activation also put every tool's real folder ahead of `~/.zshenv`'s `op` sh
 
 On personal desktops, zsh excludes only the shared `~/.config/mise/config.toml` from mise discovery. Mise loads `~/.config/mise/conf.d/00-personal.toml` first, then the other files in that directory, including the op guard and tool exclusions. Chezmoi generates both from the same pins and tasks. The personal render omits the kit PATH entry, as does the pod's lean configuration. The work profile still gets the original configuration. Zsh leaves the kit directory after `~/.local/bin` without moving shims or changing PATH on each prompt. Bare `change` runs the intent CLI, which passes Loop Engine commands and no-argument protocol requests to the kit's `bin/change`. Saved runs still call that path directly. The `~/.local/bin/workflows` link points to the kit's `workflows` wrapper.
 
-No configured mise tool supplies `workflows`. If `command -v workflows` finds a stale mise shim ahead of the link, run `mise reshim` to rebuild the shims and check again. The retirement script removes only `lean-change`.
+No configured mise tool supplies `workflows`. On personal desktops with the kit enabled, chezmoi removes a stale `workflows` shim once on upgrade so the link wins even when shims come first. It leaves other shims alone and logs each removal in `$XDG_STATE_HOME/agent-harness/retire-workflows-shim.jsonl` (default `~/.local/state/agent-harness/`).
 
 ## What it costs and what it changes
 
