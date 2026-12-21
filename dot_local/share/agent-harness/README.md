@@ -332,7 +332,7 @@ inject comments or check them at write time. Artifact review stays on.
 
 ## Seat settings and models
 
-[`seats/CONTRACT.md`](seats/CONTRACT.md) describes how the harnesses use `seats/seats.json`. Claude Code reads tool denials, skill selections and advisor settings through `.chezmoitemplates/fleet_seat`. Pi reads model defaults and thinking levels through `.chezmoitemplates/pi_settings_desired`.
+[`seats/CONTRACT.md`](seats/CONTRACT.md) describes how the harnesses use `seats/seats.json`. T3 workers use their provider's default instance. The personal seed selects `claudeAgent` for Claude workers. The coordinator and homelab chat keep their own instances. Pi reads model defaults and thinking levels through `.chezmoitemplates/pi_settings_desired`.
 
 On personal hosts, chezmoi creates `~/.config/agent-harness/seat-models.json` once. Use `seat-models show` to list the configured seats and reviewers, and `seat-models check` to validate the table. Workflows read it through `seats/load-seat-models.ts`. The work profile has no seat model table.
 
@@ -358,17 +358,17 @@ jq -r 'select(.outcome=="info-logged" and (.crashedRuns>0 or .notifyFailures>0))
 
 ## Builder Stop hook
 
-A builder started a run-and-wake or kgate job, ended its session and handed off while the job still ran, so nobody read the result (Retro proposal 12, playbook rule 19e13f7b; alert-steward builders A and B1). The builder seat now refuses to stop while such a job is running.
+A Claude session that loads the builder fleet file refuses to stop while its own run-and-wake or kgate job is running. T3's default Claude provider does not load this file. Builders must wait for their jobs and read the results before handing off.
 
 | Piece | Source | Lands at |
 |---|---|---|
-| Stop hook entry, builder seat file only | `.chezmoitemplates/fleet_seat` (`seat-builder.json.tmpl` calls it) | `~/.claude/fleet/seat-builder.json`, read when a builder session starts |
+| Stop hook entry, builder seat file only | `.chezmoitemplates/fleet_seat` (`seat-builder.json.tmpl` calls it) | `~/.claude/fleet/seat-builder.json` |
 | The check | `dot_local/share/agent-harness/hooks/stop_running_jobs.py` | `~/.local/share/agent-harness/hooks/` |
 | The job's thread, recorded by kgate | `dot_local/bin/executable_kgate.tmpl` (`thread` in the `active/<id>.json` entry) | `~/.local/bin/kgate` |
 
 How it decides: the hook exits 2 (Claude keeps going and is told why) when a job whose recorded thread equals `T3CODE_THREAD_ID` is still running. It names each job, the command, a no-poll way to wait (for a run-and-wake job `run-and-wake --wait <job>`, which prints the result and makes the job's own wake message be dropped instead of arriving as a no-news turn; for a kgate job with no run-and-wake wrapper `tail --pid=<pid> -f /dev/null` on Linux or `caffeinate -w <pid>` on macOS, since BSD tail has no `--pid`; each in a background Bash call, then `t3_background_wait`) and where the result is. Sources: run-and-wake's `start` record already holds `thread`; the job counts while there is no `end` record, the boot is the same, the pid is alive and (Linux) the process carries `RUN_AND_WAKE_JOB=<job>`, so a recycled pid is not taken for it. kgate's registry had no thread, so `kgate` now writes `thread` in the entry (the smallest change; run-and-wake's wrapper and kgate's own client both inherit `T3CODE_THREAD_ID`); a kgate job counts while its client pid still has the entry's start time and command in the same pid namespace, the check `kgate cancel` uses. A kgate job run under run-and-wake is listed once, as the run-and-wake job. Another thread's jobs, ended jobs, jobs whose process is gone and entries written before the field existed never block. With no `T3CODE_THREAD_ID` (not a T3 session) or any read error it allows the stop. The unit tests are `tests/stop-running-jobs`.
 
-Profiles: the file and the hook land on both desktop profiles (the seat files do, `docs/profiles.md`), but only a T3 builder session reads the seat file, and the work profile has no T3 settings from this source, so it takes effect on personal. A new builder session picks it up. A job started before the kgate change (no `thread` in its entry) is not counted.
+Both desktop profiles receive the file and the hook. Jobs with no recorded thread do not block a stop.
 
 ## Agent browser
 

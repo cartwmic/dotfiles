@@ -41,20 +41,26 @@ and `SEAT_MODELS_LOG` to isolate all three files.
 
 ## Harness settings
 
-`seats.json` supplies template data for both desktop profiles. The Claude
-`fleet_seat` template renders native tool denials, skill selections, advisor
-settings and the seat environment. The work profile retains its existing fleet files.
-Scout keeps Bash for searches and must follow its read-only brief. Personal
-scouts also deny questions and push notifications. Builder keeps the running
-jobs stop hook. Homelab chat keeps its own allowlist. Lead turn-end runs
-from the global settings.
+Workers use their provider's default instance. The personal seed selects
+`claudeAgent` for Claude workers, `coordinator` for the coordinator and
+`antigravity` for Main and the Neon reviewer. Model and effort checks come
+from `seats.json` under `harnesses`. Neither reader accepts retired worker IDs.
 
-Pi reads its profile defaults from `pi_settings_desired`. Its work model
-settings remain profile-specific. T3 settings and picker preferences share
-`t3_adapter_seats` on personal desktops outside container mode. Only enabled
-adapters for the host OS generate instances. Pi carries the seat name in
-`--name seat:NAME` and Antigravity uses `T3_SEAT`. Ordinary Codex and
-Codex Hub use their existing settings.
+Before upgrading an existing table, let old workers finish. Use the installed
+`seat-models set` to move each old Claude worker to `claudeAgent`, preserving
+its model, effort and label. Both readers validate the whole table, so finish
+these changes before updating them. The personal settings and picker scripts
+remove only the retired IDs listed in `t3_adapter_seats` during cleanup.
+
+The Claude `fleet_seat` template still renders settings for both desktop
+profiles. Its skill filters, scout tool restrictions and builder Stop hook
+apply only when a caller loads that file. The default provider uses global
+settings, including the lead turn-end hook. Scouts must follow their
+read-only brief. Homelab chat keeps its own instance, tool allowlist and
+memory-only server list on personal Linux, including containers.
+
+Pi reads its profile defaults from `pi_settings_desired`. Work settings
+remain profile-specific.
 
 Check the readers in `tests/seat-models`, the generated settings in
 `tests/t3-hub` and profile boundaries in `tests/profiles`.

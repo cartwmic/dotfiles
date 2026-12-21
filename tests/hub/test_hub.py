@@ -584,9 +584,9 @@ class ApplyPathTest(unittest.TestCase):
         settled["idleCompaction"] = "beforeCacheExpires"
         settled["worktreesDirectory"] = "/Volumes/Workshop/macbook/t3-worktrees" if sys.platform == "darwin" else "%s/t3-worktrees" % self.home
         settled["workflowsEnabled"] = True  # the personal merge turns T3's workflows switch on (tests/t3-hub covers it)
-        # the five seat-* instances are there too (tests/t3-hub covers them); everything else is byte for byte what the hub-off script leaves
+        # Only Linux adds providers when the hub is off.
         no_seats = json.loads(baseline[".t3/userdata/settings.json"])
-        for sid in ("seat-lead", "seat-builder", "seat-reviewer", "seat-scout", "seat-computer") + (("pi", "seat-homelab-chat", "claude-judge") if sys.platform == "linux" else ()):
+        for sid in (("pi", "seat-homelab-chat", "claude-judge") if sys.platform == "linux" else ()):
             self.assertIn(sid, no_seats["providerInstances"])  # pi, seat-homelab-chat and claude-judge are the Linux-only instances
             del no_seats["providerInstances"][sid]
         self.assertEqual(json.dumps(no_seats, indent=2, ensure_ascii=False), json.dumps(settled, indent=2, ensure_ascii=False))

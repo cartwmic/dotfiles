@@ -50,44 +50,18 @@ WORKTREES = "/Volumes/Workshop/macbook/t3-worktrees"
 WINDOWS = {"claudeAgent": "300000", "coordinator": "200000"}  # T3's "Auto-compact after" (autoCompactWindow), strings; Michael's picks, 2026-11-13
 WINDOW_IDS = tuple(WINDOWS)
 IDLE = "beforeCacheExpires"  # T3's "Compact idle threads: Before the cache expires (beta)" (top-level idleCompaction)
-# One claudeAgent instance per agent seat: id, window, and whether the advisor tool is switched off. Restated here on purpose, not read from the template.
-SEAT_TABLE = (("seat-lead", "200000", False), ("seat-builder", "300000", True), ("seat-reviewer", "300000", False), ("seat-scout", "200000", False), ("seat-computer", "200000", False))
-# The seats whose helpers (sub-agents started with the Agent tool) default to Haiku 5.5 through CLAUDE_CODE_SUBAGENT_MODEL. Restated here on purpose.
-HELPER_SEATS = ("seat-lead", "seat-builder")
-HELPER_MODEL = {"name": "CLAUDE_CODE_SUBAGENT_MODEL", "sensitive": False, "value": "claude-haiku-5-5"}
-SEATS = tuple(i for i, _, _ in SEAT_TABLE)
+RETIRED_CLAUDE = {"seat-lead", "seat-builder", "seat-reviewer", "seat-scout", "seat-computer", "seat-planner"}
+RETIRED_LINUX = {"seat-lead-codex", "seat-builder-codex", "pi-lead"} | {
+    f"{provider}-seat-{role}"
+    for provider in ("agy", "pi", "codex", "cursor")
+    for role in ("lead", "builder", "reviewer", "scout", "computer", "planner")
+}
 # T3 interrupts a running session to deliver a message; Claude Code then reports a call it skipped as a user decline unless this variable is set (see the template header). Restated here on purpose.
 FIZZY = {"name": "CLAUDE_CODE_FIZZY_GROVE", "sensitive": False, "value": "1"}
-# Reviewer seat only (audit-1116 proposal 2.2): 5-minute prompt cache writes, and no T3 idle compaction (a 5-minute cache would make it fire about 3 minutes after a run). Restated here on purpose.
-FIVE_MIN = {"name": "FORCE_PROMPT_CACHING_5M", "sensitive": False, "value": "1"}
 # The durable lead that answers #homelab: a seat-like instance on personal Linux only (where the coordinator runs), with a hook-enforced tool list. Restated here on purpose.
 HOMELAB_CHAT = "seat-homelab-chat"
-FIZZY_IDS = ("claudeAgent", "coordinator", "claude-hub") + SEATS  # every Claude instance the template owns or finds
-# The builder, planner and reviewer seats load their user instructions from ~/.claude/fleet/worker (the same text without the hindsight guide; the canonical skill hindsight-memory has the guide and its fuller notes)
-# instead of ~/.claude/CLAUDE.md. The instance adds the folder and the variable that makes Claude Code read CLAUDE.md from an added folder; the seat file excludes CLAUDE.md.
+# Fleet files still exclude the global instructions for these roles.
 WORKER_SEATS = ("builder", "planner", "reviewer", "computer", "scout")
-WORKER_ENV = {"name": "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "sensitive": False, "value": "1"}
-
-
-def seat_instances(home):
-    """The five seat instances as the script writes them (key order is the template's: config, displayName, driver, enabled, environment; inside config the keys are alphabetical, because chezmoi's toJson sorts a dict)."""
-    out = {}
-    for sid, window, advisor in SEAT_TABLE:
-        fleet = "%s/.claude/fleet" % home
-        worker = sid.split("-", 1)[1] in WORKER_SEATS
-        inst = {"config": {"autoCompactWindow": window,
-                           "launchArgs": "--settings %s/%s.json %s--strict-mcp-config --mcp-config %s/%s.json" % (fleet, sid, "--add-dir %s/worker " % fleet if worker else "", fleet, {"seat-computer": "mcp-computer", "seat-scout": "mcp-scout"}.get(sid, "mcp"))},
-                "displayName": "Claude (%s)" % sid.split("-", 1)[1], "driver": "claudeAgent", "enabled": True}
-        inst["environment"] = ([] if advisor else [{"name": "CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "sensitive": False, "value": "1"}]) + [FIZZY]
-        if sid == "seat-reviewer":
-            inst["environment"].append(FIVE_MIN)
-            inst["config"] = {"autoCompactWindow": window, "idleCompaction": "off", "launchArgs": inst["config"]["launchArgs"]}  # alphabetical: idleCompaction sits before launchArgs
-        if worker:
-            inst["environment"].append(WORKER_ENV)
-        if sid in HELPER_SEATS:
-            inst["environment"].append(HELPER_MODEL)
-        out[sid] = inst
-    return out
 
 
 def with_window(data):
@@ -105,10 +79,8 @@ def with_window(data):
 SETTLED = json.dumps(with_window(json.loads(FIXTURE)), indent=2, ensure_ascii=False)
 
 
-def seated(home):
-    """SETTLED plus the five seat instances: what the settings file holds once the hub is off (the seats are not part of the hub switch)."""
+def hub_off_settings():
     data = json.loads(SETTLED)
-    data["providerInstances"].update(seat_instances(str(home)))
     data["workflowsEnabled"] = True  # the personal merge turns T3's workflows switch on, after the keys T3 wrote
     return json.dumps(data, indent=2, ensure_ascii=False)
 
@@ -256,7 +228,7 @@ class SettingsScriptTest(unittest.TestCase):
         data["providerInstances"] = {"claude-hub": {"driver": "claudeAgent", "displayName": "old"},
                                      **data["providerInstances"], "codex-hub": {"driver": "codex", "displayName": "old"}}
         out = json.loads(self.apply(json.dumps(data, indent=2)))["providerInstances"]
-        self.assertEqual(list(out), list(data["providerInstances"]) + list(SEATS))
+        self.assertEqual(list(out), list(data["providerInstances"]))
         self.assertEqual(out["claude-hub"]["displayName"], "Claude (hub)")
         self.assertEqual(out["codex-hub"]["displayName"], "Codex (hub)")
 
@@ -316,7 +288,7 @@ class ApplyPathTest(unittest.TestCase):
             self.assertFalse((env.home / CLAUDE_FILE).exists())
             env.chezmoi("apply", *self.targets(env))
             settings = json.loads((env.home / ".t3/userdata/settings.json").read_text())
-            self.assertEqual(list(settings["providerInstances"]), ["codex", "claudeAgent", "coordinator", *OURS, *SEATS])
+            self.assertEqual(list(settings["providerInstances"]), ["codex", "claudeAgent", "coordinator", *OURS])
             helper = json.loads((env.home / CLAUDE_FILE).read_text())
             self.assertEqual(list(helper), ["apiKeyHelper"])
             self.assertEqual(helper["apiKeyHelper"], "%s/.local/user_scripts/op_read_cached.sh '%s'" % (env.home, CLAUDE_REF))
@@ -342,12 +314,12 @@ class ApplyPathTest(unittest.TestCase):
             self.assertTrue((env.home / CLAUDE_FILE).exists())
             env.set_enabled(False)
             env.chezmoi("apply", *self.targets(env))
-            self.assertEqual((env.home / ".t3/userdata/settings.json").read_text(), seated(env.home))
+            self.assertEqual((env.home / ".t3/userdata/settings.json").read_text(), hub_off_settings())
             self.assertEqual(without_codex_guard((env.home / ".codex/config.toml").read_text()), CODEX_BASE)
             self.assertFalse((env.home / CLAUDE_FILE).exists())
             # Off is stable, and back on restores all three.
             env.chezmoi("apply", *self.targets(env))
-            self.assertEqual((env.home / ".t3/userdata/settings.json").read_text(), seated(env.home))
+            self.assertEqual((env.home / ".t3/userdata/settings.json").read_text(), hub_off_settings())
             env.set_enabled(True)
             env.chezmoi("apply", *self.targets(env))
             self.assertEqual(list(json.loads((env.home / ".t3/userdata/settings.json").read_text())["providerInstances"])[-2:], list(OURS))
@@ -549,10 +521,10 @@ class LinuxSettingsTest(unittest.TestCase):
             self.assertEqual([m for m in managed if m.startswith(".t3")], [".t3", ".t3/userdata", ".t3/userdata/settings.json"], os_name)
 
     def usage_input(self, ids):
-        """FIXTURE with a "usageAccess": "allowed" on each instance named in ids that it holds (T3 writes it per instance), and a seat-lead the apply owns."""
+        """Simulate T3's per-provider usage permissions, including on a managed provider."""
         data = json.loads(FIXTURE)
-        data["providerInstances"].update(seat_instances("/x"))
-        data["providerInstances"].update({"pi": {"driver": "pi", "enabled": True}})
+        data["providerInstances"].update({"pi": {"driver": "pi", "enabled": True},
+                                          HOMELAB_CHAT: {"driver": "claudeAgent", "enabled": True}})
         for i in ids:
             data["providerInstances"][i]["usageAccess"] = "allowed"
         return data
@@ -562,15 +534,16 @@ class LinuxSettingsTest(unittest.TestCase):
         for hub_enabled in (False, True):
             script, _ = self.render(chezmoi_os="darwin" if hub_enabled else "linux", hub_enabled=hub_enabled)
             self.assertEqual(("HUB_MODE='on'" in script), hub_enabled, "the render does not reach the codex on-assignment" if hub_enabled else "hub mode leaked")
-            data = self.usage_input(["claudeAgent", "coordinator", "codex", "pi", *[s for s in seat_instances("/x")]])
+            ids = ("claudeAgent", "coordinator", "codex", "pi", HOMELAB_CHAT)
+            data = self.usage_input(ids)
             out = json.loads(run_script(script, json.dumps(data)))["providerInstances"]
-            for i in ("claudeAgent", "coordinator", "codex", "pi", *seat_instances("/x")):
+            for i in ids:
                 self.assertEqual(out[i].get("usageAccess"), "allowed", "%s lost usageAccess (hub %s)" % (i, hub_enabled))
             if hub_enabled:
                 self.assertEqual(out["codex"]["config"]["setupMode"], "existing", "codex was not reassigned, so the test proves nothing")
             # the second apply on that output is stable: the key is still there
             again = json.loads(run_script(script, json.dumps({"providerInstances": out})))["providerInstances"]
-            self.assertTrue(all(again[i].get("usageAccess") == "allowed" for i in ("codex", "seat-lead")))
+            self.assertTrue(all(again[i].get("usageAccess") == "allowed" for i in ids))
 
     def test_the_codex_restore_keeps_usage_access(self):
         """Hub switched off after it was on: codex goes back to the managed original, and keeps "usageAccess"."""
@@ -587,10 +560,10 @@ class LinuxSettingsTest(unittest.TestCase):
         for hub_enabled in (False, True):
             script, _ = self.render(chezmoi_os="darwin" if hub_enabled else "linux", hub_enabled=hub_enabled)
             data = self.usage_input([])
-            data["providerInstances"]["seat-lead"]["usageAccess"] = "allowed"  # one instance has it, the rest do not
+            data["providerInstances"][HOMELAB_CHAT]["usageAccess"] = "allowed"
             out = json.loads(run_script(script, json.dumps(data)))["providerInstances"]
-            self.assertEqual(out["seat-lead"]["usageAccess"], "allowed")
-            self.assertEqual([i for i, v in out.items() if "usageAccess" in v], ["seat-lead"])
+            self.assertEqual(out[HOMELAB_CHAT]["usageAccess"], "allowed")
+            self.assertEqual([i for i, v in out.items() if "usageAccess" in v], [HOMELAB_CHAT])
 
     def test_the_mac_still_gets_workshop(self):
         script, _ = self.render("darwin")
@@ -1204,43 +1177,31 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
             base.mkdir()
             WorkModeTest.addClassCleanup(shutil.rmtree, base.parent, ignore_errors=True)  # the cache is WorkModeTest's: any class that asks for it must not delete it early
             subprocess.run("git -C " + str(REPO) + " archive origin/main | tar -x -C " + str(base), shell=True, check=True)
-            policy = base / "dot_local/share/agent-harness/seats/seats.json"  # the base is off on both sides of every flags-off comparison
-            data = json.loads(policy.read_text(encoding="utf-8"))
-            data["t3_adapters"]["codex"]["enabled"] = False
-            policy.write_text(json.dumps(data, indent=2), encoding="utf-8")
             WorkModeTest._base_dir = base
         return WorkModeTest._base_dir
 
     @staticmethod
-    def without_workflows_switch(script):
-        """The personal script minus the one line that turns T3's workflows switch on: that line is the change this guard knew was coming (the work mode never writes it)."""
-        script = script.replace("\n  | .workflowsEnabled = true", "")
-        # and the usageAccess carry-over (keep), the other change this guard knows about: put the merge base's three whole-instance writes back
-        script = re.sub(r"(?m)^  def keep\(\$before\):.*\n", "", script)
-        script = script.replace(".[$id] = ($want[$id] + keep(.[$id]))", ".[$id] = $want[$id]")
-        script = script.replace("= ($original + keep(.providerInstances.codex))", "= $original")
-        script = script.replace("= ({driver:", "= {driver:").replace("binaryPath: $bin}} + keep(.providerInstances.codex))", "binaryPath: $bin}}")
-        # and the retired pi-lead instance (the merge base still wants it; OWNED keeps its id so an apply deletes a deployed entry)
-        script = re.sub(r'"pi-lead":\{"config":\{"binaryPath":"[^"]*"\},"displayName":"Pi \(lead\)","driver":"pi","enabled":true\},', "", script)
-        # and the judge instance (claude-judge, personal Linux): the head wants it, the merge base does not yet
-        script = re.sub(r'"claude-judge":\{"config":\{"launchArgs":"[^"]*"\},"displayName":"Claude \(judge\)","driver":"claudeAgent","enabled":true\},', "", script)
-        # The retired planner remains owned so stale instances are removed.
-        def without_planner(match):
+    def without_retired_instances(script):
+        """Compare every other part of the personal script with main."""
+        def remove_workers(match):
             entries = json.loads(match.group(1))
-            entries.pop("seat-planner", None)
+            for name in RETIRED_CLAUDE:
+                entries.pop(name, None)
             return "WANT='" + json.dumps(entries, separators=(",", ":")) + "'"
-        return re.sub(r"(?m)^WANT='(.*)'$", without_planner, script)
+        return re.sub(r"(?m)^WANT='(.*)'$", remove_workers, script)
 
     @staticmethod
     def outcome(done):
-        """(return code, stdout, stderr) of a personal run, with the workflows switch the personal merge adds and the retired pi-lead instance taken out of a JSON answer."""
+        """Compare exit status, errors and all settings except the retired instances."""
         try:
             out = json.loads(done.stdout)
-            out.pop("workflowsEnabled", None)
-            if isinstance(out.get("providerInstances"), dict):
-                out["providerInstances"].pop("seat-planner", None)
-                out["providerInstances"].pop("pi-lead", None)  # the merge base still writes the retired instance
-                out["providerInstances"].pop("claude-judge", None)  # the merge base does not write the judge yet
+            providers = out.get("providerInstances")
+            if isinstance(providers, dict) and RETIRED_CLAUDE.intersection(providers):
+                for name in RETIRED_CLAUDE:
+                    providers.pop(name, None)
+                # On a fresh Mac the old script created this object solely for workers.
+                if not providers:
+                    del out["providerInstances"]
         except (ValueError, AttributeError):
             out = done.stdout
         return done.returncode, out, done.stderr
@@ -1249,17 +1210,6 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
     def owned_ids(script):
         """The ids on a personal script's OWNED= line."""
         return json.loads(re.search(r"(?m)^OWNED='(.*)'$", script).group(1))
-
-    def test_personal_ownership_matches_the_adapter_policy(self):
-        """Check the actual seat IDs even when origin/main is absent or already owns them."""
-        adapters = json.loads((REPO / "dot_local/share/agent-harness/seats/seats.json").read_text())["t3_adapters"]
-        for os_name in ("darwin", "linux"):
-            with self.subTest(os=os_name):
-                owned = self.owned_ids(self.render_personal(REPO, os_name))
-                actual = [name for name in owned if is_adapter_shaped(name)]
-
-                expected = adapter_ids(adapters, SeatInstanceFlagTest.SEATS, os_name)
-                self.assertCountEqual(actual, expected)
 
     def run_personal_over_malformed(self, script, bad='{"usageLimitSources": "x"}'):
         """Run a personal script over a malformed section and return the result."""
@@ -1272,22 +1222,16 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
         for os_name in ("darwin", "linux"):
             head = self.render_personal(REPO, os_name)
             base_script = self.render_personal(base, os_name)
-            self.assertNotIn("seat-planner", SeatInstanceFlagTest.want_of(head))
-            self.assertIn("seat-planner", self.owned_ids(head))
             self.assertIn("WANT=", head, os_name)  # sanity: this is the unrestricted personal script
             self.assertNotIn("Work mode (axon-work-computer)", head, os_name)
             marker = "\nset -eu\n"
             head_body = head[head.index(marker) + 1:]
             base_body = base_script[base_script.index(marker) + 1:]
             # Retired instance ids stay owned only for removing stale settings.
-            expected = {"seat-lead-codex", "seat-builder-codex"} if os_name == "linux" else set()
-            judge = {"claude-judge"} if os_name == "linux" else set()  # personal Linux only; absent from main before merge
-            base_owned, head_owned = set(self.owned_ids(base_script)), set(self.owned_ids(head))
-            self.assertIn(base_owned & expected, (set(), expected), os_name)
-            self.assertIn(base_owned & judge, (set(), judge), os_name)
-            self.assertEqual(head_owned, base_owned | expected | judge, os_name)
+            expected = RETIRED_LINUX if os_name == "linux" else set()
+            self.assertEqual(set(self.owned_ids(head)), set(self.owned_ids(base_script)) | expected, os_name)
             drop_owned = lambda body: re.sub(r"(?m)^OWNED='.*'\n", "", body)
-            self.assertEqual(self.without_workflows_switch(drop_owned(head_body)), self.without_workflows_switch(drop_owned(base_body)), os_name)
+            self.assertEqual(self.without_retired_instances(drop_owned(head_body)), self.without_retired_instances(drop_owned(base_body)), os_name)
             r = self.run_personal_over_malformed(head)
             base_r = self.run_personal_over_malformed(base_script)
             self.assertEqual(self.outcome(r), self.outcome(base_r), os_name)
@@ -1411,18 +1355,17 @@ class SkillRequiresTest(unittest.TestCase):
 
 
 class SeatInstanceTest(unittest.TestCase):
-    """The five seat instances in the settings script, on personal Linux and on the Mac."""
+    """Personal T3 settings after removing the old provider instances."""
 
     def script(self, chezmoi_os, enabled=True):
         return LinuxSettingsTest().render(chezmoi_os, enabled)
 
     @pruned
-    def test_switch_off_text_is_exactly_the_seated_settings(self):
-        """The byte-for-byte text of the Mac's file once the hub switch is off (what ApplyPathTest checks, but that one runs on macOS only): the seats stay, and their config keys come out alphabetical."""
-        script, home = self.script("darwin", enabled=False)
+    def test_switch_off_text_is_exactly_the_hub_off_settings(self):
+        script, _ = self.script("darwin", enabled=False)
         out = run_script(script, SETTLED)
-        self.assertEqual(json.loads(out), json.loads(seated(home)))
-        self.assertEqual(out.rstrip("\n"), seated(home).rstrip("\n"))
+        self.assertEqual(json.loads(out), json.loads(hub_off_settings()))
+        self.assertEqual(out.rstrip("\n"), hub_off_settings().rstrip("\n"))
 
 
 class FizzyGroveTest(unittest.TestCase):
@@ -2027,7 +1970,7 @@ class HomelabChatSeatTest(unittest.TestCase):
         self.assertEqual(out[HOMELAB_CHAT]["config"]["autoCompactWindow"], "200000")
         self.assertIn(HOMELAB_CHAT, json.loads(script.split("OWNED='")[1].split("'")[0]))
         self.assertFalse({"pi", "pi-lead"} & set(out), "Pi is not in the pod's tool set")
-        self.assertEqual(sorted(k for k in out if k.startswith("seat-")), sorted(["seat-%s" % s for s in ("lead", "builder", "reviewer", "scout", "homelab-chat")]))
+        self.assertEqual([k for k in out if k.startswith("seat-")], [HOMELAB_CHAT])
 
     def run_hook_command(self, command, payload, path=None, home=None):
         r = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload), capture_output=True, text=True, timeout=30,
@@ -2064,148 +2007,46 @@ class HomelabChatSeatTest(unittest.TestCase):
             env.close()
 
 
-_SCRATCH = {}  # flag set -> the scratch copy of this tree (module level: every class that asks gets a live copy, whichever classes run)
+class RetiredInstancesTest(unittest.TestCase):
+    def test_fresh_mac_with_hub_off_does_not_create_a_provider_table(self):
+        script = render_template(REPO, "modify_private_settings.json.tmpl", os_name="darwin")
+        self.assertNotIn("providerInstances", json.loads(run_modify(script, "{}")))
 
+    def test_upgrade_removes_only_retired_providers_and_preferences(self):
+        for os_name, container in (("linux", False), ("linux", True), ("darwin", False)):
+            with self.subTest(os=os_name, container=container):
+                settings = render_template(REPO, "modify_private_settings.json.tmpl", os_name=os_name, container=container)
+                client = render_template(REPO, "modify_client-settings.json.tmpl", os_name=os_name, container=container)
+                retired = RETIRED_CLAUDE | (RETIRED_LINUX if os_name == "linux" and not container else set())
+                old = {key: {"driver": "claudeAgent", "usageAccess": "allowed"} for key in retired}
+                foreign = {"seat-my-role", "pi-seat-extra", "agy-seat-coordinator", "cursor-seat-homelab-chat"}
+                foreign.update(RETIRED_LINUX - retired)
+                data = json.loads(FIXTURE)
+                data["providerInstances"].update({key: {"driver": "pi"} for key in foreign})
+                clean = run_modify(settings, json.dumps(data))
+                data["providerInstances"].update(old)
+                upgraded = run_modify(settings, json.dumps(data))
+                self.assertEqual(json.loads(upgraded), json.loads(clean))
+                providers = json.loads(upgraded)["providerInstances"]
+                self.assertFalse(retired.intersection(providers))
+                self.assertTrue(foreign.issubset(providers))
+                self.assertEqual(run_modify(settings, upgraded), upgraded)
 
-def scratch_source(**flags):
-    """A scratch copy of this tree with t3_adapters.<harness>.enabled set from flags (one copy per flag set). The copy leaves out .git and
-    tests/ (a render reads only the dot_ folders and the templates they include). Each copy is removed at module cleanup."""
-    key = tuple(sorted(flags.items()))
-    if key not in _SCRATCH:
-        tmp = Path(tempfile.mkdtemp()) / "src"
-        unittest.addModuleCleanup(_forget_scratch, key, tmp.parent)
-        shutil.copytree(REPO, tmp, ignore=lambda d, names: [n for n in names if n in (".git", "tests") and Path(d) == REPO])
-        policy = tmp / "dot_local/share/agent-harness/seats/seats.json"
-        data = json.loads(policy.read_text(encoding="utf-8"))
-        for harness, on in flags.items():
-            data["t3_adapters"][harness]["enabled"] = on
-        policy.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        _SCRATCH[key] = tmp
-    return _SCRATCH[key]
+                kept = {key: {"hiddenModels": ["custom"]} for key in providers}
+                prefs = {"providerModelPreferences": {**kept, **old}, "favorites": ["keep"]}
+                upgraded = run_modify(client, json.dumps(prefs))
+                self.assertEqual(json.loads(upgraded), {"providerModelPreferences": kept, "favorites": ["keep"]})
+                self.assertEqual(run_modify(client, upgraded), upgraded)
+                self.assertEqual(json.loads(run_modify(client, json.dumps({"providerModelPreferences": old}))), {})
 
-
-def _forget_scratch(key, root):
-    """Module cleanup: drop the cached copy for `key` and remove its directory, so no caller is handed a deleted path."""
-    _SCRATCH.pop(key, None)
-    shutil.rmtree(root, ignore_errors=True)
-
-
-def instance_of(block, harness, seat):
-    return block[harness]["prefix"] + seat
-
-
-def adapter_ids(block, seats, os_name):
-    """Generated instance ids and the exact Linux ids still owned for cleanup."""
-    ids = {instance_of(block, h, seat) for h, ad in block.items()
-           if ad["driver"] and os_name in ad["os"] for seat in seats}
-    if os_name == "linux":
-        ids.update(("seat-lead-codex", "seat-builder-codex", "codex-seat-planner", "pi-seat-planner", "agy-seat-planner"))
-        ids.update("codex-seat-" + seat for seat in seats)
-    return ids
-
-
-def carries_seat_name(seat_env):
-    return seat_env == "T3_SEAT" or str(seat_env).startswith("--")
-
-
-def is_adapter_shaped(name):
-    """An id an adapter harness can own: a legacy prefix (codex-seat-, agy-seat-, pi-seat-, cursor-seat-) or codex's seat-<seat>-codex pattern."""
-    return name.startswith(SeatInstanceFlagTest.ADAPTER_PREFIXES) or (name.startswith("seat-") and name.endswith("-codex"))
-
-
-class SeatInstanceFlagTest(unittest.TestCase):
-    """AGENT-41 run 3: the T3 seat instances for the adapter harnesses (t3_adapters in seats.json) are written only while their flag is on.
-    Each render is of a scratch copy of the source with one flag changed, so the live tree is never touched. Personal Linux only (every
-    adapter here lists linux, and the gate is the same in every OS)."""
-
-    SEATS = ["lead", "builder", "reviewer", "scout", "computer"]
-
-    @staticmethod
-    def want_of(script):
-        return json.loads(re.search(r"(?m)^WANT='(.*)'$", script).group(1))
-
-    def test_a_stale_codex_flag_creates_no_isolated_instance(self):
-        want = self.want_of(WorkModeTest.render_personal(scratch_source(codex=True), "linux"))
-        self.assertFalse(any(is_adapter_shaped(name) for name in want))
-
-    def test_legacy_codex_seat_ids_stay_owned_so_an_upgrade_removes_them(self):
-        owned = WorkModeTest.owned_ids(WorkModeTest.render_personal(REPO, "linux"))
-        for seat in self.SEATS:
-            self.assertIn(f"codex-seat-{seat}", owned, seat)
-
-    def test_all_flags_off_writes_no_adapter_instance(self):
-        want = self.want_of(WorkModeTest.render_personal(REPO, "linux"))
-        self.assertEqual([k for k in want if k.startswith(("codex-seat-", "agy-seat-", "pi-seat-"))], [])
-
-    def test_the_claude_entry_forced_on_generates_nothing(self):
-        off = set(self.want_of(WorkModeTest.render_personal(REPO, "linux")))
-        forced = set(self.want_of(WorkModeTest.render_personal(scratch_source(claude=True), "linux")))
-        self.assertEqual(forced, off)
-
-    ADAPTER_PREFIXES = ("codex-seat-", "agy-seat-", "pi-seat-", "cursor-seat-")
-
-    def test_container_mode_with_every_flag_on_renders_the_same_as_all_off(self):
-        """Container mode (the pod has only Claude) owns and writes nothing for the adapter harnesses, whatever the flags say."""
-        flagged = scratch_source(codex=True, antigravity=True, pi=True, cursor=True)
-        off = render_template(REPO, "modify_private_settings.json.tmpl", container=True)
-        self.assertEqual(render_template(flagged, "modify_private_settings.json.tmpl", container=True), off)
-        self.assertEqual([i for i in WorkModeTest.owned_ids(off) if i.startswith(self.ADAPTER_PREFIXES)], [])
-
-    def test_work_mode_with_every_flag_on_is_byte_identical(self):
-        """The work profile gets no seat instances: its render is the same script whatever the adapter flags are."""
-        flagged = scratch_source(codex=True, antigravity=True, pi=True, cursor=True)
-        work = {"profile": "axon-work-computer"}
-        self.assertEqual(render_template(flagged, "modify_private_settings.json.tmpl", **work), render_template(REPO, "modify_private_settings.json.tmpl", **work))
-
-    def test_macos_with_every_flag_on_writes_and_owns_no_adapter_instance(self):
-        """Every adapter lists linux only, so on macOS a flag changes nothing: no pi-seat-*, no codex-seat-*, no agy-seat-*."""
-        flagged = scratch_source(codex=True, antigravity=True, pi=True, cursor=True)
-        script = render_template(flagged, "modify_private_settings.json.tmpl", os_name="darwin")
-        self.assertEqual([k for k in self.want_of(script) if k.startswith(self.ADAPTER_PREFIXES)], [])
-        self.assertEqual([i for i in WorkModeTest.owned_ids(script) if i.startswith(self.ADAPTER_PREFIXES)], [])
-        self.assertEqual(script, render_template(REPO, "modify_private_settings.json.tmpl", os_name="darwin"))
-
-    def test_the_claude_entry_forced_on_owns_nothing_either(self):
-        off = WorkModeTest.owned_ids(WorkModeTest.render_personal(REPO, "linux"))
-        forced = WorkModeTest.owned_ids(WorkModeTest.render_personal(scratch_source(claude=True), "linux"))
-        self.assertEqual(forced, off)
-
-    SEED = REPO / "dot_config/private_agent-harness/create_seat-models.json"
-
-    def test_pi_flag_on_writes_one_instance_per_seat_carrying_the_seat_name_in_launch_args(self):
-        """The Pi instance needs only its seat name on the launch line."""
-        want = self.want_of(WorkModeTest.render_personal(scratch_source(pi=True), "linux"))
-        for seat in self.SEATS:
-            with self.subTest(seat=seat):
-                entry = want[f"pi-seat-{seat}"]
-                self.assertEqual((entry["driver"], entry["enabled"]), ("pi", True))
-                self.assertEqual(entry["config"], {"launchArgs": f"--name seat:{seat}"})
-                self.assertNotIn("environment", entry)
-        self.assertEqual([k for k in want if k.startswith("codex-seat-") or k.startswith("agy-seat-")], [])
-
-    def test_the_adapter_seat_map_covers_every_seed_seat_except_main_and_coordinator(self):
-        """Every seed seat's instance (seat-<x>, read from create_seat-models.json, lists included) is one of the adapter seats in the template, and
-        main and coordinator sit outside the map. The only hand-made id in the seed is antigravity (the Neon reviewer, on purpose); a new hand-made id fails here."""
-        seed = json.loads(self.SEED.read_text(encoding="utf-8"))
-        def instance_ids(value):
-            if isinstance(value, list):
-                return [i for v in value for i in instance_ids(v)]
-            if isinstance(value, dict):
-                return [value["instanceId"]] if "instanceId" in value else []
-            return []
-        seeded = {key: instance_ids(seed[key]) for key in seed if key not in ("version", "main", "coordinator")}
-        all_ids = {i for ids in seeded.values() for i in ids}
-        seat_names = {i[len("seat-"):] for i in all_ids if i.startswith("seat-")}
-        hand_made = all_ids - {f"seat-{s}" for s in seat_names}
-        self.assertEqual(seat_names, set(self.SEATS))
-        self.assertEqual(hand_made, {"antigravity"}, "a new hand-made id must be left out of the adapter map on purpose")
-        self.assertEqual((seed["main"]["instanceId"], seed["coordinator"]["instanceId"]), ("antigravity", "coordinator"))
-        want = self.want_of(WorkModeTest.render_personal(scratch_source(codex=True), "linux"))
-        owned = WorkModeTest.owned_ids(WorkModeTest.render_personal(REPO, "linux"))
-        self.assertFalse(any(is_adapter_shaped(name) for name in want))
-        for main_or_coordinator in ("main", "coordinator"):
-            self.assertNotIn(f"codex-seat-{main_or_coordinator}", owned)
-            self.assertNotIn(f"seat-{main_or_coordinator}-codex", owned)
+    def test_seed_uses_the_default_providers_except_for_coordinator(self):
+        seed = json.loads((REPO / "dot_config/private_agent-harness/create_seat-models.json").read_text())
+        self.assertEqual(seed["coordinator"]["instanceId"], "coordinator")
+        self.assertEqual(seed["main"]["instanceId"], "antigravity")
+        for seat in ("lead", "builder", "computer", "scout"):
+            self.assertEqual(seed[seat]["instanceId"], "claudeAgent")
+        self.assertEqual({r["name"]: r["instanceId"] for r in seed["reviewers"]},
+                         {"opus": "claudeAgent", "neon": "antigravity"})
 
     @staticmethod
     def run_script_over(script, text):
@@ -2213,9 +2054,7 @@ class SeatInstanceFlagTest(unittest.TestCase):
         return subprocess.run(["sh", "-c", script], input=text, capture_output=True, text=True,
                               timeout=30, env=dict(os.environ, HOME="/nonexistent-home-for-test"))
 
-    def test_flags_off_the_personal_script_answers_every_fixture_as_the_merge_base_does(self):
-        """With all flags off the settings the personal script writes are the merge base's, for every t3-hub fixture (stdout, stderr and
-        return code). The live file is checked by hand after apply (see the run's proof output), not here: this test is hermetic."""
+    def test_other_settings_match_the_merge_base_for_every_fixture(self):
         head = WorkModeTest.render_personal(REPO, "linux")
         base = WorkModeTest.render_personal(WorkModeTest.merge_base_source(self), "linux")
         fixtures = sorted((REPO / "tests/t3-hub").rglob("*.json"))
@@ -2226,61 +2065,6 @@ class SeatInstanceFlagTest(unittest.TestCase):
                 self.assertEqual(WorkModeTest.outcome(self.run_script_over(head, text)), WorkModeTest.outcome(self.run_script_over(base, text)))
 
     POLICY = REPO / "dot_local/share/agent-harness/seats/seats.json"
-    LOADER = REPO / "dot_local/share/agent-harness/seats/load-seat-models.ts"
-    NODE_HARNESS_OF = ('import { pathToFileURL } from "node:url";\n'
-                       '// This fixture is Linux, whatever host runs it: the linux-only adapters below are routed as on personal Linux (an isolated child process).\n'
-                       'Object.defineProperty(process, "platform", { value: "linux" });\n'
-                       'const mod = await import(pathToFileURL(process.argv[1]).href);\n'
-                       'console.log(JSON.stringify(process.argv.slice(2).map((id) => mod.harnessOfInstance(id))));')
-
-    def harness_of(self, instance_ids, policy=None):
-        """harnessOfInstance (load-seat-models.ts) for each id, run under node with `policy` (default: the repo's seats.json) as the policy."""
-        done = subprocess.run(["node", "--input-type=module", "-e", self.NODE_HARNESS_OF, str(self.LOADER), *instance_ids],
-                              env=dict(os.environ, SEATS_POLICY_PATH=str(policy or self.POLICY)), capture_output=True, text=True, timeout=120)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        return dict(zip(instance_ids, json.loads(done.stdout)))
-
-    def test_dispatch_proof_every_linux_adapter_seat_resolves_and_carries_its_seat_name(self):
-        """Resolution and render level (not a change or stewards run: that is not covered here). The adapters are read from seats.json:
-        every harness with a non-null driver that lists linux. Each <prefix><seat> resolves to its harness and the personal Linux render (every
-        flag on in a scratch copy) carries the seat name: in its environment as T3_SEAT (seat_env T3_SEAT, antigravity), or in its
-        launchArgs as "<flag> <seat>" (seat_env a launch-argument flag), and for Pi as "--name seat:<seat>". Hand-made ids (antigravity, pi, codex) carry no seat name and are
-        excluded. Claude: each seat-<seat> instance names seat-<seat>.json in its launchArgs."""
-        policy = json.loads(self.POLICY.read_text(encoding="utf-8"))
-        block = policy["t3_adapters"]
-        adapters = [h for h, e in block.items() if e["driver"] is not None and "linux" in e["os"]]
-        carried = [h for h in adapters if carries_seat_name(block[h]["seat_env"])]
-        self.assertEqual(sorted(carried), sorted(adapters), "every linux adapter needs a seat-name carrier")
-        self.assertTrue(carried, "no linux adapter with a seat-name carrier: the proof would pass vacuously")
-        want = self.want_of(WorkModeTest.render_personal(scratch_source(**{h: True for h in adapters}), "linux"))
-        cases = [(h, instance_of(block, h, seat), seat) for h in carried for seat in self.SEATS]
-        self.assertEqual(len(cases), sum(len(self.SEATS) for h in carried))
-        enabled_policy = scratch_source(**{h: True for h in adapters}) / "dot_local/share/agent-harness/seats/seats.json"
-        resolved = self.harness_of([iid for _, iid, _ in cases] + [f"seat-{s}" for s in self.SEATS] + ["antigravity", "pi", "codex"], policy=enabled_policy)
-        retired = [f"seat-{s}-codex" for s in self.SEATS]
-        self.assertEqual(list(self.harness_of(retired, policy=enabled_policy).values()), [None] * len(retired))
-        for harness, iid, seat in cases:
-            with self.subTest(instance=iid):
-                seat_env = block[harness]["seat_env"]
-                if seat_env == "T3_SEAT":
-                    self.assertEqual(want[iid]["environment"], [{"name": "T3_SEAT", "value": seat, "sensitive": False}])
-                else:
-                    expected = f"{seat_env} {seat}"
-                    if harness == "pi":
-                        expected = f"{seat_env} seat:{seat}"
-                    self.assertEqual(want[iid]["config"]["launchArgs"], expected)
-        for harness, iid, _ in cases:
-            with self.subTest(resolves=iid):
-                self.assertEqual(resolved[iid], harness)
-        for seat in self.SEATS:
-            with self.subTest(claude=seat):
-                self.assertEqual(resolved[f"seat-{seat}"], "claude")
-                self.assertIn(f"seat-{seat}.json", want[f"seat-{seat}"]["config"]["launchArgs"])
-        for hand_made in ("antigravity", "pi", "codex"):
-            with self.subTest(hand_made=hand_made):
-                self.assertNotIn("T3_SEAT", json.dumps(want.get(hand_made, {})))
-
-
 def render_template(source, name, profile="personal", os_name="linux", container=False):
     """The T3 template `name` (under dot_t3/private_userdata) rendered from `source` for one profile, OS and container switch. The scratch
     config holds only the data each mode needs, and every render shares one fixed home, so a render depends on the source alone."""
@@ -2313,67 +2097,24 @@ def run_modify(script, text):
         return r.stdout
 
 
-class PickerHidingTest(unittest.TestCase):
-    """AGENT-41 run 3: the picker hides the models of each adapter seat instance. T3 keeps that list per instance in client-settings.json
-    (providerModelPreferences[<instanceId>]), so modify_client-settings.json.tmpl owns the same ids as modify_private_settings.json.tmpl. These
-    tests render the template from scratch copies (flags on) and from the live tree (flags off)."""
-
-    POLICY = REPO / "dot_local/share/agent-harness/seats/seats.json"
+class PickerCleanupTest(unittest.TestCase):
     CLIENT = "modify_client-settings.json.tmpl"
-    SEATS = ["lead", "builder", "reviewer", "scout", "computer"]
 
-    def test_the_seat_list_is_the_seats_json_seats_that_run_on_a_harness(self):
-        """The templates derive the adapter seats from seats.json (.chezmoitemplates/t3_adapter_seats); SEATS must match that rule."""
-        seats = json.loads(self.POLICY.read_text(encoding="utf-8"))["seats"]
-        derived = sorted(name for name, seat in seats.items() if "variant_of" not in seat and seat["capability"] in ("lead", "worker", "read-only"))
-        self.assertEqual(sorted(self.SEATS), derived)
-
-    def test_a_flag_on_hides_each_seat_instances_models_per_instance(self):
-        block = json.loads(self.POLICY.read_text(encoding="utf-8"))["t3_adapters"]
-        drivers = [h for h, e in block.items() if e["driver"] is not None]
-        self.assertTrue(drivers, "no harness with a driver: the test would pass vacuously")
-        for harness in drivers:
-            with self.subTest(harness=harness):
-                script = render_template(scratch_source(**{harness: True}), self.CLIENT)
-                out = json.loads(run_modify(script, json.dumps({"favorites": [1], "providerModelPreferences": {"claude-hub": {"hiddenModels": ["x"], "modelOrder": []}}})))
-                prefs = out["providerModelPreferences"]
-                for seat in self.SEATS:
-                    iid = instance_of(block, harness, seat)
-                    self.assertEqual(prefs[iid], {"hiddenModels": block[harness]["hidden_models"], "modelOrder": []}, seat)
-                self.assertEqual(prefs["claude-hub"], {"hiddenModels": ["x"], "modelOrder": []}, "keys it does not own pass through")
-                self.assertEqual(out["favorites"], [1])
-
-    def test_all_flags_off_passes_every_fixture_and_the_live_copy_through_byte_for_byte(self):
+    def test_passes_unrelated_fixtures_through_byte_for_byte(self):
         script = render_template(REPO, self.CLIENT)
         inputs = sorted((REPO / "tests/t3-hub").glob("*.json"))
-        live = Path.home() / ".t3/userdata/client-settings.json"
-        if live.exists():
-            inputs.append(live)
         self.assertTrue(inputs, "no input to pass through")
         for path in inputs:
             with self.subTest(input=path.name):
                 text = path.read_text(encoding="utf-8")
                 self.assertEqual(run_modify(script, text), text)
 
-    def test_all_flags_off_passes_blank_input_through_unchanged(self):
+    def test_blank_input_passes_through_unchanged(self):
         """A fresh machine has no client-settings.json. With nothing hidden, zero bytes or whitespace only comes out as it went in (not {})."""
         script = render_template(REPO, self.CLIENT)
         for text in ("", " \n\t\n"):
             with self.subTest(text=repr(text)):
                 self.assertEqual(run_modify(script, text), text)
-
-    def test_a_flag_on_with_blank_input_still_writes_the_hidden_models(self):
-        block = json.loads(self.POLICY.read_text(encoding="utf-8"))["t3_adapters"]
-        drivers = [h for h, e in block.items() if e["driver"] is not None]
-        self.assertTrue(drivers, "no harness with a driver: the test would pass vacuously")
-        for harness in drivers:
-            for text in ("", " \n\t\n"):
-                with self.subTest(harness=harness, text=repr(text)):
-                    script = render_template(scratch_source(**{harness: True}), self.CLIENT)
-                    prefs = json.loads(run_modify(script, text))["providerModelPreferences"]
-                    for seat in self.SEATS:
-                        iid = instance_of(block, harness, seat)
-                        self.assertEqual(prefs[iid], {"hiddenModels": block[harness]["hidden_models"], "modelOrder": []}, seat)
 
     def test_the_rendered_script_emits_no_comment_lines_but_its_shebang(self):
         """Template notes are Go comments ({{- /* */}}), never emitted # lines: the only # line the script may print is its #!/bin/sh."""
@@ -2381,30 +2122,10 @@ class PickerHidingTest(unittest.TestCase):
         comments = [line for line in script.splitlines() if line.lstrip().startswith("#")]
         self.assertEqual(comments, ["#!/bin/sh"])
 
-    def test_turning_a_flag_off_again_removes_its_instances_hiding_and_keeps_the_rest(self):
+    def test_malformed_preferences_pass_through_unchanged(self):
         script = render_template(REPO, self.CLIENT)
-        text = json.dumps({"providerModelPreferences": {"codex-seat-builder": {"hiddenModels": ["gpt-6.2-sol"], "modelOrder": []}, "claude-hub": {"hiddenModels": [], "modelOrder": []}}})
-        out = json.loads(run_modify(script, text))
-        self.assertEqual(out, {"providerModelPreferences": {"claude-hub": {"hiddenModels": [], "modelOrder": []}}})
-
-    def test_container_mode_with_every_flag_on_renders_the_same_script_as_all_off(self):
-        flagged = scratch_source(codex=True, antigravity=True, pi=True, cursor=True)
-        self.assertEqual(render_template(flagged, self.CLIENT, container=True), render_template(REPO, self.CLIENT, container=True))
-
-    def test_macos_with_every_flag_on_hides_no_adapter_instance(self):
-        flagged = scratch_source(codex=True, antigravity=True, pi=True, cursor=True)
-        script = render_template(flagged, self.CLIENT, os_name="darwin")
-        self.assertEqual(script, render_template(REPO, self.CLIENT, os_name="darwin"))
-
-    def test_the_owned_ids_are_the_same_set_as_the_settings_script_owns(self):
-        """Both templates own the same <prefix><seat> ids, so an id is never hidden by one and left to the other."""
-        for source, os_name in ((scratch_source(codex=True, pi=True, antigravity=True), "linux"),
-                                (scratch_source(codex=True, pi=True, antigravity=True), "darwin")):
-            with self.subTest(os=os_name):
-                settings = WorkModeTest.owned_ids(render_template(source, "modify_private_settings.json.tmpl", os_name=os_name))
-                client = json.loads(re.search(r"(?m)^OWNED_PREFS='(.*)'$", render_template(source, self.CLIENT, os_name=os_name)).group(1))
-
-                self.assertEqual(sorted(i for i in settings if is_adapter_shaped(i)), sorted(client))
+        for text in ("not JSON", "[]", "null", '{"providerModelPreferences":["seat-builder"]}', '{} {}'):
+            self.assertEqual(run_modify(script, text), text)
 
 
 if __name__ == "__main__":
