@@ -2596,6 +2596,7 @@ def shartifact_switch_rule(walk, ctx):
 # --- state-copy: personal only (begin) ---
 STATE_FILE = re.compile(r"(?:^file:|^|[/=<:])statev2\.sqlite(?:[?>*\[{]|$)")
 STATE_SQL_TOKEN = re.compile(
+    r"(?im:^[ \t]*\.open[ \t]+(?:-+\w+[ \t]+)*(?P<database>[^\n]+))|"
     r"""--[^\n]*|/\*.*?(?:\*/|\Z)|'(?:''|[^'])*(?:'|\Z)|"(?:""|[^"])*(?:"|\Z)|"""
     r"""`(?:``|[^`])*(?:`|\Z)|\[[^\]]*(?:\]|\Z)|\.\w+|\w+|\n|\S""", re.S)
 STATE_STREAMS = {"cat", "dd", "tee", "pv", "head", "tail"}
@@ -2614,11 +2615,11 @@ FLAG_ROWS.update({
     ("tee", ""): "a:append,i:ignore-interrupts,p:,output-error?",
     ("pv", ""): "o:output=,N:name=,F:format=,s:size=,L:rate-limit=,B:buffer-size=,i:interval=,w:width=,H:height=",
     ("sqlite3", ""): "readonly,cmd=,init=,separator=,newline=,nullvalue=,vfs=",
-    ("compress", "inspect"): "t:test,l:list",
+    ("compress", "inspect"): "t:test,l:list,c:stdout,to-stdout",
     ("gzip", ""): "S:suffix=",
     ("bzip2", ""): "",
     ("xz", ""): "F:format=,C:check=,M:memlimit=,T:threads=,S:suffix=",
-    ("zstd", ""): "o:=,D:=,T:=,B:=,M:memory=",
+    ("zstd", ""): "o:output=,D:=,T:=,B:=,M:memory=",
 })
 STATE_COPY_REFUSED = (
     'Copying the 27 GB statev2.sqlite can fill the root filesystem. Query it in place with '
@@ -2631,6 +2632,9 @@ def _sqlite_statements(text):
     statement = []
     for match in STATE_SQL_TOKEN.finditer(text):
         token = match[0]
+        if match["database"] is not None:  # Keep paths intact and .open --readonly out of SQL comment handling.
+            statement.extend((".open", match["database"].strip().strip("'\"")))
+            continue
         if token.startswith(("--", "/*")):
             continue
         if token in (";", "\n"):
@@ -2651,16 +2655,17 @@ def _sqlite_transfer(args, incoming, literal):
         if db.startswith("file:") and (db.partition("?")[0] == "file::memory:" or re.search(r"[?&]mode=(memory|ro)(&|$)", db)):
             return None
         return "write" if db and db != ":memory:" else None
-    if not STATE_FILE.search(db):
-        return None
+    protected = bool(STATE_FILE.search(db))
     output = dump = None
     for text in flags.values("cmd") + (flags.positional[1:] or [literal]):
         for command, *values in _sqlite_statements(text):
-            if command == "vacuum" and "into" in values[:2]:
+            if command == ".open":
+                protected = any(STATE_FILE.search(path) for path in values)
+            if protected and command == "vacuum" and "into" in values[:2]:
                 return "write"
-            if command in (".backup", ".save", ".clone") and values:
+            if protected and command in (".backup", ".save", ".clone") and values:
                 return "write"
-            if command == ".dump":
+            if protected and command == ".dump":
                 if output or values[:1] == [">"]:  # Scan keeps .dump>file in one word.
                     return "write"
                 dump = "stream"
@@ -2712,7 +2717,7 @@ def _state_transfer(name, args, incoming, literal):
             if include:
                 selected.append(include[1])
     if reads_names:
-        selected = selected + literal.splitlines()
+        selected = selected + literal.replace("\0", "\n").splitlines()
     if not incoming and not any(STATE_FILE.search(arg) for arg in selected):
         return None
     if name == "tar":
@@ -2729,7 +2734,9 @@ def _state_transfer(name, args, incoming, literal):
     if name in STATE_COMPRESSORS:
         if flags.has("test") or flags.has("list"):
             return None
-        return "write"
+        if flags.has("output"):
+            return "write"
+        return "stream" if incoming or flags.has("stdout") or flags.has("to-stdout") else "write"
     if name == "dd" and any(arg.startswith("of=") for arg in args):
         return "write"
     if name == "tee" and flags.positional:
@@ -2769,9 +2776,9 @@ def state_copy_rule(walk, ctx):
             if effect == "write" or (stream and redirected):
                 return Matched(STATE_COPY_REFUSED, name)
             if name == "printf" and args and not redirected:
-                fmt = args[0].replace(r"\n", "\n")
+                fmt = args[0].replace(r"\n", "\n").replace(r"\0", "\0")
                 values = iter(args[1:])
-                if fmt in ("%s", "%s\n"):
+                if fmt in ("%s", "%s\n", "%s\0"):
                     fmt *= len(args) - 1
                 literal = re.sub(r"%%|%s", lambda m: "%" if m[0] == "%%" else next(values, ""), fmt)
             elif name != "cat" or redirected or not _state_reads_stdin(name, args):
