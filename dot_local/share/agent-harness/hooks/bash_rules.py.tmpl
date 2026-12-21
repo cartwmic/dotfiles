@@ -2701,8 +2701,8 @@ def _state_transfer(name, args, incoming, literal):
     flags = normalise(keys, args)
     incoming = incoming and _state_reads_stdin(name, flags.positional)
     reads_names = ((name == "cpio" and flags.has("create")) or (name == "zip" and flags.has("names-stdin"))
-                   or (name == "tar" and "-" in flags.values("files-from")))
-    selected = args
+                   or (name in ("rsync", "tar") and "-" in flags.values("files-from")))
+    selected = flags.positional if name == "pv" else args
     if name in ("rsync", "tar"):
         selected = flags.positional + flags.values("include") + flags.values("include-from") + flags.values("files-from")
     if reads_names:
@@ -2762,7 +2762,9 @@ def state_copy_rule(walk, ctx):
                           or ">" in argv[0] or any("statev2.sqlite>" in arg for arg in args))
             if effect == "write" or (stream and redirected):
                 return Matched(STATE_COPY_REFUSED, name)
-            if name != "cat" or args or redirected:
+            if name == "printf" and not redirected:
+                literal = " ".join(args).replace(r"\n", "\n")
+            elif name != "cat" or args or redirected:
                 literal = " ".join(args) if name == "echo" and not redirected else ""
     return None
 # --- state-copy: personal only (end) ---
