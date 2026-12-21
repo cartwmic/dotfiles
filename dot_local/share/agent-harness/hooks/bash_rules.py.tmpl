@@ -2613,6 +2613,8 @@ FLAG_ROWS.update({
                     "skip-compress=,copy-as=,address=,port=,sockopts=,password-file=,early-input=,bwlimit=,stop-after=,stop-at=,write-batch=,only-write-batch=,"
                     "read-batch=,protocol=,iconv=,checksum-seed="),
     ("tee", ""): "a:append,i:ignore-interrupts,p:,output-error?",
+    ("pv", ""): ("o:output=,N:name=,F:format=,s:size=,L:rate-limit=,B:buffer-size=,i:interval=,w:width=,H:height=,"
+                 "D:delay-start=,A:last-written=,m:average-rate-window=,P:pidfile=,R:remote=,d:watchfd="),
     ("compress", "inspect"): "t:test,l:list,c:stdout,to-stdout",
     ("gzip", ""): "S:suffix=",
     ("bzip2", ""): "",
@@ -2639,6 +2641,45 @@ def _rsync_copies(args, *, from_pipe):
     return len(flags.positional) > 1 or any(len(_brace_variants(arg)) > 1 for arg in flags.positional)
 
 
+def _literal_stdin(scan, index, stdin, tokens):
+    """Read literal input from this command's redirects or its pipe, without running the shell."""
+    if stdin == ("data",):
+        for i in reversed(range(len(tokens))):
+            if tokens[i] == "<<":
+                return scan.bodies.get(index, "")
+            if tokens[i] in ("<<<", "0<<<") and i + 1 < len(tokens):
+                return tokens[i + 1]
+    if stdin is not None or not index or _join(scan, index) not in PIPE_JOINS:
+        return ""
+    source, stdin, _, tokens = _strip_redirects(scan.commands[index - 1])
+    source = _command_words(source)
+    if not source:
+        return ""
+    name, args = _base(source[0]), source[1:]
+    if name == "cat" and not args and stdin == ("data",):
+        return _literal_stdin(scan, index - 1, stdin, tokens)
+    if name == "echo":
+        return " ".join(args)
+    if name == "printf" and args:
+        if args[0] in ("%s", "%s\n", r"%s\n"):
+            return "\n".join(args[1:])
+        return args[0].replace(r"\n", "\n")
+    return ""
+
+
+def _sqlite_stdin_copy(scan):
+    # Scan keeps the owner of each heredoc and pipe, even when Walk expands wrappers.
+    for index, raw in enumerate(scan.commands):
+        argv, stdin, _, tokens = _strip_redirects(raw)
+        argv = _command_words(argv)
+        while argv and _base(argv[0]) in WRAPPERS:
+            argv, _ = unwrap(_base(argv[0]), argv[1:])
+        if argv and _base(argv[0]) == "sqlite3" and any(STATE_FILE.search(a) for a in argv[1:]):
+            if STATE_SQL_COPY.search(_literal_stdin(scan, index, stdin, tokens)):
+                return True
+    return False
+
+
 def _is_copy_sink(name, args, cmd):
     """Use the same write modes for a named database and for a stream of its bytes."""
     if name not in STATE_COPY_CMDS:
@@ -2647,6 +2688,8 @@ def _is_copy_sink(name, args, cmd):
         return _rsync_copies(args, from_pipe=True)
     if name == "tee":
         return _copy_output(cmd) or bool(normalise([(name, "")], args).positional)
+    if name == "pv":
+        return _copy_output(cmd) or normalise([(name, "")], args).has("output")
     if name in STATE_COMPRESSORS:
         flags = normalise([("compress", "inspect"), (name, "")], args)
         inspect = flags.has("list") or flags.has("test")
@@ -2690,6 +2733,8 @@ def state_copy_rule(walk, ctx):
     """Check literal file operands on each command separately so a query and an unrelated copy can share a shell line."""
     if "statev2.sqlite" not in walk.text:
         return None
+    if any(_sqlite_stdin_copy(scan) for scan in walk.scans):
+        return Matched(STATE_COPY_REFUSED, "sqlite3")
     for index, cmd in enumerate(walk.cmds):
         name, args = _base(cmd.argv[0]), cmd.argv[1:]
         if name not in STATE_COPY_CMDS:
