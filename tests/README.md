@@ -148,7 +148,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/recap-proof/` | Drive proof.py's public scenario against a scripted external chezmoi. |
 | `tests/refusal-log/` | Black-box test for dot_local/bin/executable_agent-refuse, the one way a dotfiles shell command refuses. |
 | `tests/release-pins/` | `scripts/check-release-pins.py` and `agent_kit_bump.py`, the release-pin check and the bump that satisfies it. |
-| `tests/release-skills/` | Black-box tests for scripts/import_release_skills.py. |
+| `tests/release-skills/` | Black-box tests for dot_local/user_scripts/executable_import_release_skills.py. |
 | `tests/repo-settings-check/` | repo-settings-check, run as a person runs it, against a scripted `gh` that answers like GitHub does for a repository whose settings are all as expected. |
 | `tests/review-intent/` | Black-box test for dot_local/bin/executable_review-intent against a scripted ledger. |
 | `tests/reviewing-prs/` | The reviewing-prs skill. |

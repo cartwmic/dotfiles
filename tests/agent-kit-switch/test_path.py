@@ -7,6 +7,7 @@ the real chezmoi, the complete zshrc and the real mise. Each case requires only 
 import hashlib
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
@@ -25,6 +26,29 @@ import source_tree  # noqa: E402
 MISE = shutil.which("mise")
 ZSH = shutil.which("zsh")
 CHEZMOI = shutil.which("chezmoi")
+
+
+class BackupPolicy(unittest.TestCase):
+    def test_only_the_recorded_file_at_the_owned_path_can_move(self):
+        migrate = runpy.run_path(str(ROOT / "scripts/mise-migrate.py"))
+        check = migrate["check_backup"]
+        config, shim = migrate["SHARED"], migrate["SHIM"]
+        for target, identity in ((config, {"sha256": "abc"}), (shim, {"symlink": "/bin/mise"})):
+            saved = migrate["BACKUPS"] / (target.name + ".bak.20261221T010203.000000Z")
+            event = dict(path=str(target), backup=str(saved), identity=identity, personal_sha256="generated")
+            self.assertEqual(check(event, target, identity, False, "generated"), saved)
+            for edits, observed, occupied in (
+                    ({"path": "other"}, identity, False),
+                    ({"backup": str(saved.parent.parent / saved.name)}, identity, False),
+                    ({"backup": str(saved.with_name("unrelated"))}, identity, False),
+                    ({}, identity, True), ({}, None, False), ({"identity": None}, identity, False),
+                    ({}, {"symlink": "/bin/replaced"}, False), ({}, {"sha256": "changed"}, False)):
+                with self.subTest(target=target, edits=edits, observed=observed, occupied=occupied):
+                    with self.assertRaises(migrate["Refused"]):
+                        check({**event, **edits}, target, observed, occupied)
+            if target == config:
+                with self.assertRaises(migrate["Refused"]):
+                    check(event, target, identity, False, "edited")
 
 
 @unittest.skipUnless(CHEZMOI, "needs chezmoi")
@@ -99,8 +123,24 @@ class KitPath(unittest.TestCase):
         self.apply(self.home, [upgrade], scripts=True, MISE_DATA_DIR=str(self.shims.parent),
                    MISE_SYSTEM_CONFIG_DIR=str(self.tmp / "system"))
 
+    def events(self, action):
+        log = self.home / ".local/state/agent-harness" / (action + ".jsonl")
+        return [json.loads(line) for line in log.read_text().splitlines()]
+
     def assert_log(self, outcome, action="retire-workflows-shim"):
-        record = json.loads((self.home / ".local/state/agent-harness" / (action + ".jsonl")).read_text())
+        records = self.events(action)
+        record = records[-1]
+        if outcome in ("removed", "restored"):
+            pending = records[-2]
+            self.assertEqual(pending["outcome"], "pending")
+            self.assertEqual(pending["action_id"], record["action_id"])
+            self.assertEqual(pending["action"], action)
+            self.assertEqual(datetime.fromisoformat(pending["ts"]).utcoffset().total_seconds(), 0)
+            self.assertGreaterEqual(pending["duration_ms"], 0)
+            for move in pending.get("moves", [pending]):
+                self.assertIn("path", move)
+                self.assertIn("backup", move)
+                self.assertIn("identity", move)
         self.assertEqual(record["action"], action)
         self.assertEqual(record["outcome"], outcome, record.get("error"))
         UUID(record["action_id"])
@@ -118,7 +158,7 @@ class KitPath(unittest.TestCase):
         self.assertFalse(old.exists())
         self.assertTrue((config / "conf.d/00-personal.toml").is_file())
         self.home = home
-        self.assert_log("backed-up", "retire-shared-mise-config")
+        self.assert_log("removed", "retire-shared-mise-config")
         self.assert_log("absent")
 
     def test_upgrade_logs_absent_files(self):
@@ -188,6 +228,10 @@ class KitPath(unittest.TestCase):
             self.upgrade_shim()
         self.assertTrue(shim.samefile(MISE))
         self.assertIn("PermissionError", self.assert_log("error")["error"])
+        pending, failed = self.events("retire-workflows-shim")
+        self.assertEqual(pending["outcome"], "pending")
+        self.assertEqual(pending["action_id"], failed["action_id"])
+        self.assertEqual(pending["identity"], {"symlink": MISE})
 
     def restore(self):
         env = {**self.shell_env(), "CHEZMOI_EXECUTABLE": CHEZMOI}
@@ -250,7 +294,7 @@ class KitPath(unittest.TestCase):
         old = config / "config.toml"
         shutil.copy(ROOT / "dot_config/mise/config.toml", old)
         self.apply(self.home, [config / "conf.d/66_retire_shared_config.sh"], scripts=True)
-        saved = Path(self.assert_log("backed-up", "retire-shared-mise-config")["backup"])
+        saved = Path(self.assert_log("removed", "retire-shared-mise-config")["backup"])
         personal = config / "conf.d/00-personal.toml"
         personal.write_text("# replacement\n")
         self.assertEqual(self.restore().returncode, 1)
@@ -258,6 +302,88 @@ class KitPath(unittest.TestCase):
         self.assertEqual(personal.read_text(), "# replacement\n")
         self.assertFalse(old.exists())
         self.assertTrue(saved.is_file())
+
+    def interrupt_after_pending(self, action):
+        # Recreate the journal at a crash between the synced intent and the final log write.
+        log = self.home / ".local/state/agent-harness" / (action + ".jsonl")
+        pending, final = self.events(action)
+        self.assertEqual(pending["outcome"], "pending")
+        self.assertEqual(pending["action_id"], final["action_id"])
+        log.write_text(json.dumps(pending) + "\n")
+        return pending
+
+    def retire_config(self):
+        config = self.home / ".config/mise"
+        old = config / "config.toml"
+        shutil.copy(ROOT / "dot_config/mise/config.toml", old)
+        self.apply(self.home, [config / "conf.d/66_retire_shared_config.sh"], scripts=True)
+        return old
+
+    def test_restore_reconciles_both_completed_moves_without_a_final_log_entry(self):
+        old = self.retire_config()
+        action = "retire-shared-mise-config"
+        pending = self.interrupt_after_pending(action)
+        self.assertEqual(pending["identity"]["sha256"], hashlib.sha256(Path(pending["backup"]).read_bytes()).hexdigest())
+        self.assertEqual(self.restore().returncode, 0)
+        self.assertTrue(self.assert_log("removed", action)["reconciled"])
+        restored = self.interrupt_after_pending("restore-mise")
+        self.assertEqual(self.restore().returncode, 0)
+        self.assertTrue(self.assert_log("restored", "restore-mise")["reconciled"])
+        self.assertEqual(old.read_bytes(), (ROOT / "dot_config/mise/config.toml").read_bytes())
+        self.assertTrue(Path(restored["backup"]).is_file())
+
+    def test_restore_resumes_after_backing_up_only_the_drop_in(self):
+        old = self.retire_config()
+        self.assertEqual(self.restore().returncode, 0)
+        pending = self.interrupt_after_pending("restore-mise")
+        # The first rename happened, the second did not.
+        old.rename(pending["restored"][str(old)])
+        personal_backup = Path(pending["backup"])
+        original = personal_backup.read_bytes()
+        result = self.restore()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(old.read_bytes(), (ROOT / "dot_config/mise/config.toml").read_bytes())
+        self.assertEqual(personal_backup.read_bytes(), original)
+        self.assertIn("Interrupted after 1 of 2", self.events("restore-mise")[1]["error"])
+        self.assert_log("restored", "restore-mise")
+
+    def test_a_retry_before_the_first_rename_rechecks_local_edits(self):
+        old = self.retire_config()
+        action = "retire-shared-mise-config"
+        pending = self.interrupt_after_pending(action)
+        Path(pending["backup"]).rename(old)
+        old.write_text("# local edit\n")
+        result = self.restore()
+        self.assertEqual(result.returncode, 1)
+        self.assert_log("refused", "restore-mise")
+        self.assertEqual(old.read_text(), "# local edit\n")
+        self.assertTrue((old.parent / "conf.d/00-personal.toml").is_file())
+
+    @unittest.skipUnless(MISE, "needs mise")
+    def test_replaced_shim_backup_stops_restore_before_any_rename(self):
+        old = self.retire_config()
+        shim = self.shims / "workflows"
+        shim.symlink_to(MISE)
+        self.upgrade_shim()
+        event = self.assert_log("removed")
+        self.assertEqual(event["identity"], {"symlink": MISE})
+        saved = Path(event["backup"])
+        saved.unlink()
+        saved.write_text("unrelated")
+        for kind in ("regular", "symlink"):
+            with self.subTest(kind=kind):
+                if kind == "symlink":
+                    saved.unlink()
+                    saved.symlink_to("other-tool")
+                self.assertEqual(self.restore().returncode, 1)
+                self.assertIn(str(saved), self.assert_log("refused", "restore-mise")["error"])
+                self.assertFalse(os.path.lexists(shim))
+                self.assertFalse(old.exists())
+                self.assertTrue((old.parent / "conf.d/00-personal.toml").is_file())
+                if kind == "regular":
+                    self.assertEqual(saved.read_text(), "unrelated")
+                else:
+                    self.assertEqual(os.readlink(saved), "other-tool")
 
     def test_upgrade_keeps_local_mise_edits(self):
         config = self.home / ".config/mise/config.toml"
@@ -295,13 +421,13 @@ class KitPath(unittest.TestCase):
         shutil.copy(ROOT / "dot_config/mise/conf.d/00-personal.toml.tmpl", mise / "conf.d")
         self.apply(self.home, [config / "conf.d" / script], scripts=True, source=source)
         self.assertFalse(old.exists())
-        backup = Path(self.assert_log("backed-up", "retire-shared-mise-config")["backup"])
+        backup = Path(self.assert_log("removed", "retire-shared-mise-config")["backup"])
         self.assertEqual(backup.read_text(), prior)
         self.assertRegex(backup.name, r"^config\.toml\.bak\.\d{8}T\d{6}\.\d+Z$")
         shim = self.shims / "workflows"
         shim.symlink_to(MISE)
         self.upgrade_shim()
-        self.assertTrue(Path(self.assert_log("backed-up")["backup"]).is_symlink())
+        self.assertTrue(Path(self.assert_log("removed")["backup"]).is_symlink())
         self.assertFalse(shim.is_symlink())
         result = self.restore()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -323,7 +449,7 @@ class KitPath(unittest.TestCase):
             (self.shims / name).symlink_to(MISE)
         self.assertEqual(self.zsh("-lic", "command -v workflows"), [str(self.shims / "workflows")])
         self.upgrade_shim()
-        self.assertTrue(Path(self.assert_log("backed-up")["backup"]).samefile(MISE))
+        self.assertTrue(Path(self.assert_log("removed")["backup"]).samefile(MISE))
         self.assertFalse(os.path.lexists(self.shims / "workflows"))
         self.assertTrue((self.shims / "chezmoi").samefile(MISE))
         provider = self.bin / "change"
@@ -367,15 +493,19 @@ class KitPath(unittest.TestCase):
         shutil.copy(ROOT / "dot_config/mise/config.toml", old)
         self.apply(self.home, [config / "conf.d/66_retire_shared_config.sh"], scripts=True)
         self.assertFalse(old.exists())
-        env = self.shell_env()
-        # Like T3, inherit the PATH captured by a fresh login shell. Both providers must be present.
-        env["PATH"] = self.zsh("-ilc", "print -r -- $PATH")[-1]
-        inherited = env["PATH"].split(os.pathsep)
-        self.assertLess(inherited.index(str(local)), inherited.index(str(self.bin)))
-        command = 'eval "$(mise env -s bash)" && command -v op chezmoi change workflows'
-        bash = subprocess.run(["bash", "--noprofile", "--norc", "-c", command], cwd=self.tmp,
-                              env=env, text=True, capture_output=True, check=True, timeout=60)
-        self.assertEqual(bash.stdout.splitlines(), expected, bash.stderr)
+        # Bash inherits both providers directly. Mise must preserve their relative order,
+        # including the stale kit-first order that only a harness restart can correct.
+        command = 'printf "%s\\n" "$PATH"; eval "$(mise env -s bash)" && command -v op chezmoi change workflows'
+        for first, second in ((local, self.bin), (self.bin, local)):
+            with self.subTest(first=first):
+                env = self.shell_env()
+                env["PATH"] = env["PATH"].replace(str(self.bin), os.pathsep.join(map(str, (first, second))))
+                bash = subprocess.run(["bash", "--noprofile", "--norc", "-c", command], cwd=self.tmp,
+                                      env=env, text=True, capture_output=True, check=True, timeout=60)
+                inherited, *found = bash.stdout.splitlines()
+                self.assertEqual(inherited, env["PATH"])
+                self.assertIn(str(self.bin), inherited.split(os.pathsep))
+                self.assertEqual(found, list(map(str, (guard, pinned, first / "change", first / "workflows"))), bash.stderr)
 
     @unittest.skipUnless(ZSH and MISE, "needs zsh and mise")
     def test_where_the_wrapper_folder_is_absent_change_is_not_found_and_workflows_is_not_the_kits(self):

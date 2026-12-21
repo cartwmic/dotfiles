@@ -1,4 +1,4 @@
-"""Black-box tests for scripts/import_release_skills.py.
+"""Black-box tests for dot_local/user_scripts/executable_import_release_skills.py.
 
 Each test runs the real script as a subprocess against a throwaway chezmoi source tree, with a fake `gh` on PATH that serves
 a small made-up release (a tag, its tree listing and its archive). Nothing here reaches GitHub, the real chezmoi source,
@@ -26,7 +26,7 @@ import source_tree  # noqa: E402
 import work_data  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "scripts/import_release_skills.py"
+SCRIPT = ROOT / "dot_local" / "user_scripts" / "executable_import_release_skills.py"
 SKILLS = Path("dot_local/share/agent-harness/canonical/skills")
 COMMIT = "a" * 40
 MOVED_COMMIT = "b" * 40
@@ -592,7 +592,7 @@ class PinsOnlyTests(Fixture):
 
     def test_work_guide_runs_the_checkout_importer_on_linux_and_macos(self):
         work = source_tree.ScratchChezmoi("axon-work-computer")
-        tool = Path("dot_local/user_scripts/executable_import_release_skills.py")
+        tool = SCRIPT.relative_to(ROOT)
         (self.source / tool).parent.mkdir(parents=True)
         shutil.copy(ROOT / tool, self.source / tool)
         env = source_tree.chezmoi_env(self.home, REPO=str(self.source), FAKE_GH_STATE=str(self.state_path))
@@ -614,10 +614,7 @@ class PinsOnlyTests(Fixture):
                 self.assertIn("dry run: nothing written", result.stdout)
 
     def test_manual_pin_preview_and_apply_follow_the_managed_file(self):
-        tools = self.source / "dot_local/user_scripts"
-        tools.mkdir(parents=True)
-        bump = "executable_loop_engine_bump.py"
-        shutil.copy(ROOT / "dot_local/user_scripts" / bump, tools / bump)
+        guide = source_tree.ScratchChezmoi()
         mise = self.source / "dot_config/mise"
         (mise / "conf.d").mkdir()
         shutil.copy(ROOT / "dot_config/mise/.chezmoiignore", mise)
@@ -642,7 +639,16 @@ class PinsOnlyTests(Fixture):
                 env = {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"), "PATH": str(self.bin) + os.pathsep + os.environ["PATH"]}
                 result = self.run_tool("import", "v1.0.0", "--source", str(self.source), "--pins", "--apply", **env)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                preview = next(line for line in result.stdout.splitlines() if "apply --dry-run" in line)
+                if profile == "personal":
+                    data = json.dumps({"container": {"enabled": pod}})
+                    readme = guide.run("cat", "--override-data", data, guide.home / ".local/share/agent-harness/README.md", text=True, check=True)
+                    prefix = 'chezmoi --source "$REPO" apply --dry-run --verbose ~/.local/share/agent-harness/canonical/skills '
+                    preview, = [line.strip() for line in readme.stdout.splitlines() if line.strip().startswith(prefix)]
+                    self.assertEqual(preview, prefix + "~/.config/mise/" + target)
+                    env["REPO"] = str(self.source)
+                else:
+                    preview = next(line for line in result.stdout.splitlines() if "apply --dry-run" in line)
+                    preview = preview.split("; ")[1].removesuffix(",")
                 dest = home / ".config/mise" / target
                 for command in (preview, preview.replace(" --dry-run --verbose", "")):
                     done = subprocess.run(["sh", "-ec", command], env=env, capture_output=True, text=True, timeout=60)

@@ -24,7 +24,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from test_import_release_skills import SCRIPT as IMPORT_TOOL, FAKE_GH, GOOD_TREE, RESEARCH_BUNDLES, RETIRED_BUNDLES, UNIMPORTED_DOCS, Fixture, importer_text
+from test_import_release_skills import FAKE_GH, GOOD_TREE, RESEARCH_BUNDLES, RETIRED_BUNDLES, UNIMPORTED_DOCS, Fixture, importer_text
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
@@ -295,7 +295,7 @@ class BumpTests(Fixture):
 
     def world_key(self, profile, extra, container, unrelated_pending, real_importer=False):
         """Everything a world is built from: the arguments, the seed, the fakes on PATH, the copied tools, the git identity and the gate settings."""
-        tools = [IMPORT_TOOL.read_bytes(), (ROOT / "dot_local/user_scripts/executable_apply_harness_config.sh").read_bytes()]
+        tools = [(ROOT / "dot_local/user_scripts" / n).read_bytes() for n in ("executable_import_release_skills.py", "executable_apply_harness_config.sh")]
         return json.dumps([profile, extra, container, unrelated_pending, real_importer, self.seed, self.git_env, self.refuse, self.settings_out, self.settings_exit,
                            tree_digest(self.bin), hashlib.sha256(b"\0".join(tools)).hexdigest()], sort_keys=True)
 
@@ -332,9 +332,7 @@ class BumpTests(Fixture):
         tools.mkdir(parents=True, exist_ok=True)
         shutil.copy(ROOT / "dot_local/user_scripts/executable_apply_harness_config.sh", tools / "executable_apply_harness_config.sh")
         # The made-up bundles of GOOD_TREE are imported by a copy of the importer that switches them on; the real one imports none (real_importer).
-        importer = self.checkout / IMPORT_TOOL.relative_to(ROOT)
-        importer.parent.mkdir(exist_ok=True)
-        importer.write_text(IMPORT_TOOL.read_text() if real_importer else importer_text())
+        (tools / "executable_import_release_skills.py").write_text((ROOT / "dot_local/user_scripts/executable_import_release_skills.py").read_text() if real_importer else importer_text())
         self.sh("git", "-C", self.checkout, "add", "-A")
         self.sh("git", "-C", self.checkout, "commit", "-q", "-m", "seed")
         self.sh("git", "-C", self.checkout, "push", "-q", "origin", "main")

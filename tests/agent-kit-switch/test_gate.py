@@ -2,6 +2,7 @@
 
 The real chezmoi lists what it manages for each profile (`chezmoi managed`: no files written, no network). The gate is the `agent_kit_config.enabled` block of .chezmoiignore.
 """
+import json
 import os
 import shutil
 import subprocess
@@ -71,6 +72,20 @@ class ProfileGate(unittest.TestCase):
                 self.assertIn("the %s's old-versus-new check enforces failing-first" % command, run.stdout)
                 self.assertNotIn("using-change", run.stdout)
                 self.assertNotIn("using-lean-change-provider", run.stdout)
+
+    def test_work_mise_shells_and_guide_are_byte_identical_on_both_desktops(self):
+        work = source_tree.ScratchChezmoi("axon-work-computer")
+        for target in (".zshenv", ".zprofile", ".local/share/agent-harness/README.md", ".config/mise/config.toml"):
+            with self.subTest(target=target):
+                renders = {}
+                for system in ("linux", "darwin"):
+                    data = json.dumps({**WORK_DATA, "chezmoi": {"os": system}})
+                    renders[system] = work.run("cat", "--override-data", data, work.home / target, check=True).stdout
+                self.assertTrue(renders["linux"])
+                self.assertEqual(renders["linux"], renders["darwin"])
+                self.assertNotIn(b"00-personal.toml", renders["linux"])
+                if target == ".config/mise/config.toml":
+                    self.assertEqual(renders["linux"], (REPO / "dot_config/mise/config.toml").read_bytes())
 
     def test_the_work_profile_has_no_kit_so_it_keeps_the_shared_rust_pin_and_gets_no_mise_file(self):
         """The work profile has no kit: the new tool is installed on the personal profile only, so work keeps the Rust `lean-change` and the shared pin."""

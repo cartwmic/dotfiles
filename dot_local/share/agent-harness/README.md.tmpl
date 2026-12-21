@@ -499,7 +499,7 @@ The tier registry the owner set up on 2026-10-20 was retired on 2026-11-03 and r
 Dotfiles imports no Loop Engine skill any more: the four skill bundles the tag ships were retired on 2026-12-05, and the
 research crate's two skills were left out earlier, so a release bump moves the four tool pins and nothing else. All six
 are named in `SKIPPED_BUNDLES` in the script. `import_release_skills.py` (source:
-{{ if eq .profile "personal" }}[`scripts/import_release_skills.py`](../../../scripts/import_release_skills.py),{{ else }}[`dot_local/user_scripts/executable_import_release_skills.py`](../../user_scripts/executable_import_release_skills.py),{{ end }}
+[`dot_local/user_scripts/executable_import_release_skills.py`](../../user_scripts/executable_import_release_skills.py),
 tests: `tests/release-skills`) moves the pins and checks the tag. A tag whose every bundle is skipped is a success: it reports
 `0 bundles, 0 files`. A bundle the tag ships that the script neither skips nor imports (`IMPORTED_BUNDLES` is empty) stops `import`
 and `check`, naming it: a new skill would reach both profiles, the work Mac included, so the owner decides first (add its name to
@@ -528,7 +528,7 @@ By hand, the import alone:
 
 ```bash
 REPO="$(git rev-parse --show-toplevel)"
-{{ if eq .profile "personal" }}TOOL="$REPO/scripts/import_release_skills.py"{{ else }}TOOL="$REPO/dot_local/user_scripts/executable_import_release_skills.py"{{ end }}
+TOOL="$REPO/dot_local/user_scripts/executable_import_release_skills.py"
 python3 "$TOOL" import vX.Y.Z --source "$REPO" --pins               # preview: per-bundle added/changed/orphan files
 python3 "$TOOL" import vX.Y.Z --source "$REPO" --pins --apply        # refuses (exit 3) while orphan files exist
 python3 "$TOOL" import vX.Y.Z --source "$REPO" --pins --apply --prune  # after you inspected the orphans
@@ -548,12 +548,11 @@ python3 "$TOOL" import vX.Y.Z --source "$REPO" --pins --apply --prune  # after y
   replaced that provider with lean-change, so new machines do not install it. Copies already installed are kept, and
   runs started on it keep the installed version they name. `mise install` adds the new version and keeps the older ones, so
   runs frozen on an older tool version keep it. Do not `mise uninstall` them to tidy up.
-{{ if eq .profile "personal" }}- **Deploy** the targets printed by the importer. For a manual pin change, run the following preview from the checkout.
-  The lookup asks chezmoi which single pin file it manages and stops if the answer is ambiguous.
+{{ if eq .profile "personal" }}- **Deploy** from the checkout. The importer's printed preview assumes the work profile's `config.toml`.
+  On this host, preview the managed targets with the following command.
 
   ```sh
-  mise_pin=$(python3 "$REPO/dot_local/user_scripts/executable_loop_engine_bump.py" --source "$REPO" --mise-destination) &&
-    chezmoi --source "$REPO" apply --dry-run --verbose ~/.local/share/agent-harness/canonical/skills "$mise_pin"
+  chezmoi --source "$REPO" apply --dry-run --verbose ~/.local/share/agent-harness/canonical/skills ~/.config/mise/conf.d/{{ if (includeTemplate "container" . | fromJson).enabled }}container{{ else }}00-personal{{ end }}.toml
   ```
 
   Use the same targets for the approved deployment. Then run `mise install` and [Sync Skills](#sync-skills).
