@@ -127,60 +127,41 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function matchOpenAlerts(questions: unknown, fingerprint: string) {
   if (!Array.isArray(questions)) throw Error("expected an array of open questions");
   let matchedRunId: string | undefined;
-  const legacy: { runId: string; title: string }[] = [];
+  const untaggedRunIds: string[] = [];
   for (const q of questions) {
     if (!isRecord(q) || typeof q.name !== "string") throw Error("expected a question with a string name");
     if (q.name !== "watchdog-alert") continue;
     if (typeof q.runId !== "string" || !q.runId.trim()) throw Error("watchdog-alert requires a non-empty runId");
     if (!isRecord(q.request)) throw Error("watchdog-alert requires a request object");
-    const { data, title } = q.request;
+    const { data } = q.request;
     if (data !== undefined && !isRecord(data)) throw Error("watchdog-alert data must be an object");
     const key = data?.fingerprint;
-    if (key !== undefined && typeof key !== "string") throw Error("watchdog-alert fingerprint must be a string");
-    if (!key) {
-      if (typeof title !== "string") throw Error("expected a legacy watchdog-alert title");
-      legacy.push({ runId: q.runId, title });
+    if (key === undefined) {
+      untaggedRunIds.push(q.runId);
+    } else if (typeof key !== "string" || !key.trim()) {
+      throw Error("watchdog-alert fingerprint must be a non-empty string");
     } else if (key === fingerprint) {
       matchedRunId ??= q.runId;
     }
   }
-  return { matchedRunId, legacy };
-}
-
-function lookupFailure(source: string, err: unknown): void {
-  // JSON parser messages can quote private question text.
-  const reason = err instanceof SyntaxError ? "SyntaxError: malformed JSON" : String(err);
-  appendWorkflowLog("watchdog-hourly", "dedup-unavailable", `${source}: ${reason.slice(0, 200)}`);
+  return { matchedRunId, untaggedRunIds };
 }
 
 // T3 lists only unanswered questions. A failed lookup must never hide an alert.
-async function alertWaiting(fingerprint: string, deterministic: string): Promise<string | undefined> {
+async function alertWaiting(fingerprint: string): Promise<string | undefined> {
   const { t3Bin, t3QuestionsFile } = watchdogPaths();
   try {
     const text = t3QuestionsFile ? fs.readFileSync(t3QuestionsFile, "utf8")
       : await runText(t3Bin, ["workflow", "questions", "--json"], { timeout: 5_000 });
-    const { matchedRunId, legacy } = matchOpenAlerts(JSON.parse(text), fingerprint);
-    if (matchedRunId) return matchedRunId;
-
-    // A matching title can be truncated and its triage can differ. Check the full saved scan.
-    for (const { runId, title } of legacy) {
-      const prefix = title.match(/^(?:NOT NOTIFIED: )?Watchdog (?:\[[^\]]+\]|\(triage unavailable\)): /)?.[0];
-      let reason = "title mismatch";
-      if (prefix && title === (prefix + deterministic).slice(0, 280)) {
-        try {
-          const shown = await runText(t3Bin, ["workflow", "show", runId, "--json"], { timeout: 5_000 });
-          const skip = legacySkipReason(JSON.parse(shown), fingerprint);
-          if (!skip) return runId;
-          reason = skip;
-        } catch (err) {
-          lookupFailure(`cannot read run ${runId}`, err);
-          return undefined;
-        }
-      }
-      appendWorkflowLog("watchdog-hourly", "dedup-legacy-skip", reason, { legacyRunId: runId });
+    const { matchedRunId, untaggedRunIds } = matchOpenAlerts(JSON.parse(text), fingerprint);
+    for (const untaggedRunId of untaggedRunIds) {
+      appendWorkflowLog("watchdog-hourly", "dedup-skip-untagged", "missing alert fingerprint", { untaggedRunId });
     }
+    return matchedRunId;
   } catch (err) {
-    lookupFailure("cannot read open questions", err);
+    // JSON parser messages can quote private question text.
+    const reason = err instanceof SyntaxError ? "SyntaxError: malformed JSON" : String(err);
+    appendWorkflowLog("watchdog-hourly", "dedup-unavailable", `cannot read open questions: ${reason.slice(0, 200)}`);
   }
 }
 
@@ -511,7 +492,7 @@ workflow(
       "notify-coordinator-card",
       { returns: Schema.Struct({ ok: Schema.Boolean, matchedRunId: Schema.optionalKey(Schema.String) }) },
       Effect.gen(function* () {
-        const matchedRunId = yield* Effect.promise(() => alertWaiting(fingerprint, deterministic));
+        const matchedRunId = yield* Effect.promise(() => alertWaiting(fingerprint));
         if (matchedRunId) {
           appendWorkflowLog("watchdog-hourly", "deduped", title, { fingerprint, matchedRunId });
           return { ok: true, matchedRunId };
@@ -576,62 +557,3 @@ workflow(
     return { outcome, errorsLastHour: check.errorsLastHour, candidateCount: check.candidateCount, triage: triage.ok ? "ok" : "failed" };
   }),
 );
-
-// Only a readable waiting run with the same scan can stand in for a new alert.
-export function legacySkipReason(shown: unknown, fingerprint: string): string | undefined {
-  if (!isRecord(shown)) throw Error("expected a workflow response");
-  const { run, steps } = shown;
-  if (!isRecord(run)) throw Error("expected a run object");
-  if (typeof run.workflow !== "string" || !run.workflow.trim() ||
-      typeof run.status !== "string" || !run.status.trim()) throw Error("expected non-blank workflow and status");
-  if (!Array.isArray(steps)) throw Error("expected an array of steps");
-  if (run.workflow !== "watchdog-hourly") return "different workflow";
-  if (run.status !== "waiting") return "run no longer waiting";
-  const saved: unknown = steps.find(s => s?.name === "scan-recent-logs")?.result;
-  if (!isRecord(saved) || typeof saved.details !== "string") throw Error("missing scan details");
-  const { failureIds = [] } = saved;
-  if (!Array.isArray(failureIds) || failureIds.some(id => typeof id !== "string" || !id.trim())) {
-    throw Error("invalid scan failureIds");
-  }
-  // Older journals can omit optional counts. A present but invalid count makes the scan unreadable.
-  const count = (key: string, fallback?: number): number => {
-    const value = saved[key] === undefined ? fallback : saved[key];
-    if (typeof value !== "number" || !Number.isInteger(value) || value < 0) throw Error(`invalid scan count: ${key}`);
-    return value;
-  };
-  // These journal totals are not themselves signals.
-  count("candidateCount");
-  count("noticeCut", 0);
-  const found: Candidates = {
-    agentCheckErrors: count("errorsLastHour"),
-    workflowFailures: count("workflowFailures"),
-    crashedRuns: count("crashedRuns"),
-    notifyFailures: count("notifyFailures"),
-    traceErrors: count("traceErrors"),
-    planeSyncFailures: count("planeSyncFailures"),
-    planeSyncStale: count("planeSyncStale"),
-    linksExpiring: count("linksExpiring"),
-    missedWakes: count("missedWakes"),
-    incompleteApprovals: count("incompleteApprovals"),
-    mainAlerts: count("mainAlerts", 0),
-    stalledThreads: count("stalledThreads", 0),
-    threadCheckFailures: count("threadCheckFailures", 0),
-    orphanSubagents: count("orphanSubagents", 0),
-    stewardFaults: count("stewardFaults", 0),
-    sourceErrors: count("sourceErrors", 0),
-    livenessSources: count("livenessSources", 0),
-    livenessItems: count("livenessItems", 0),
-    livenessFlagged: count("livenessFlagged", 0),
-    readbackFailures: count("readbackFailures", 0),
-    cardReadbackFailures: count("cardReadbackFailures", 0),
-    cardNoticeFailures: count("cardNoticeFailures", 0),
-    details: saved.details ? saved.details.split("\n") : [],
-    threadCheckStreak: 0, threadsInfo: "", stewardsInfo: "", sourceStatus: "",
-    quietInfo: "", quietThreads: 0, quietToJudge: 0, quietItems: [], quietLeft: [],
-  };
-  if (saved.failureIds === undefined && found.workflowFailures > 0) {
-    throw Error("ambiguous-legacy-scan: legacy workflow failure scan lacks failureIds");
-  }
-  if (failureIds.length !== found.workflowFailures) throw Error("invalid scan failureIds count");
-  if (alertFingerprint(summarizeCandidates(found), found.details, failureIds) !== fingerprint) return "different scan";
-}
