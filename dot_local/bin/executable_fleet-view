@@ -71,7 +71,8 @@ FLEET_VIEW_NOW (clock, ISO 8601 UTC).
 
 Log: one JSON line per call in $XDG_STATE_HOME/agent-ops/fleet.jsonl (default ~/.local/state/agent-ops/): utc, id, action (`fleet-view`),
 door, outcome (`ok`, `partial` when any read failed, `failed`), duration_ms, needs_you, waiting, stuck, open, open_idle_48h,
-coordinator_runs, leads_outside_hq, parked_count, parked_oldest_s (oldest parked age in whole seconds, null when none),
+coordinator_runs, leads_outside_hq, parked_count, parked_ids (parked thread IDs, also with --all),
+parked_oldest_s (oldest parked age in whole seconds, null when none),
 source (sqlite), db_ms, show_all, closed_24h, merged_24h, refused_24h, displayed_refusals (one {repo, pr, change_id,
 failed_stage} per printed PR suffix, empty for --gate-measures), and the error for a failure. Gate fields:
   gate_missed          int    open-items --measures: owner gates Main's list misses
@@ -648,6 +649,7 @@ def build(data, now, needs_you_above=False, show_all=False):
         "coordinator_runs": len(coordinator_runs),
         "leads_outside_hq": sum(1 for t in open_leads if not t["workspaceRoot"].rstrip("/").endswith("coordinator-workspace")),
         "parked_count": len(folded),
+        "parked_ids": [t["threadId"] for t in folded],
         "parked_oldest_s": int(oldest.total_seconds()) if oldest is not None else None,
         "refused_24h": len(actions["refused"]),
         "displayed_refusals": displayed_refusals,

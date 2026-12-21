@@ -227,11 +227,11 @@ class FleetView(FleetCase):
             "**Closed, last 24 h**",
             "1 lead closed · 7 merged · 0 refused · 1 built · 2 ended without finishing",
             "- [Decision inbox](t3-thread://v2/env-test/mcp:lead-done): “Merged and proven live.”",
-            "- merged o/r #166",
-            "- merged o/r #165",
-            "- merged o/r #164",
-            "- merged o/r #163",
-            "- merged o/r #162",
+            "- merged o/r [#166](https://github.com/o/r/pull/166)",
+            "- merged o/r [#165](https://github.com/o/r/pull/165)",
+            "- merged o/r [#164](https://github.com/o/r/pull/164)",
+            "- merged o/r [#163](https://github.com/o/r/pull/163)",
+            "- merged o/r [#162](https://github.com/o/r/pull/162)",
         ])
         self.assertNotIn("Closed last week", out)
 
@@ -239,7 +239,7 @@ class FleetView(FleetCase):
         self.assertEqual({k: row[k] for k in row if k not in ("utc", "id", "duration_ms", "db_ms", "card_item_duplicates") and not k.startswith("gate_")}, {
             "action": "fleet-view", "door": "main", "outcome": "ok", "source": "sqlite", "show_all": True, "needs_you": 2, "waiting": 1, "stuck": 0, "open": 5, "open_idle_48h": 2,
             "coordinator_runs": 3, "leads_outside_hq": 1, "parked_count": 1, "parked_oldest_s": 259200, "closed_24h": 1, "merged_24h": 7,
-            "refused_24h": 0, "displayed_refusals": [],
+            "parked_ids": ["mcp:lead-old"], "refused_24h": 0, "displayed_refusals": [],
         })
         self.assertEqual((row["gate_missed"], row["gate_duplicates"], row["gate_duplicates_top_block"], row["gate_table_missing"], row["gate_fold_errors"]),
                          (0, 0, 0, False, 0))
@@ -270,6 +270,7 @@ class FleetView(FleetCase):
         self.assertNotIn("Reporting to another thread", done.stdout)
         self.assertEqual(self.rows()[0]["outcome"], "ok")
         self.assertEqual((self.rows()[0]["parked_count"], self.rows()[0]["parked_oldest_s"]), (0, None))
+        self.assertEqual(self.rows()[0]["parked_ids"], [])
 
     def test_non_object_change_result_cannot_count_as_built(self):
         self.add_run("array", "change", "bad result", status="completed", ended_at=NOW, result=[1])
@@ -437,6 +438,29 @@ class FleetView(FleetCase):
             "**Reporting to another thread (1)**",
             "- late-build: merge wait → [Decision inbox](t3-thread://v2/env-test/mcp:lead-done)",
         ])
+
+    def test_active_decision_keeps_an_idle_lead_visible_without_a_run_line(self):
+        self.add_thread("mcp:idle", "Idle lead", "Awaiting a choice.", updated_at="2026-12-05T20:00:00Z")
+        self.add_run("r-choice", "decision", "pending-choice", reports_to="mcp:idle")
+        done = self.view()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("[Idle lead](t3-thread://v2/env-test/mcp:idle)", "\n".join(self.section(done.stdout, "Open")))
+        self.assertNotIn("pending-choice", done.stdout)
+        self.assertNotIn("↳", done.stdout)
+        self.assertEqual(self.rows()[0]["parked_ids"], [])
+
+    def test_run_links_to_a_lead_settled_three_days_ago_without_reopening_it(self):
+        old = "2026-12-05T20:00:00Z"
+        self.add_thread("mcp:done", "Old lead", "Old message.", updated_at=old, settled_at=old)
+        self.add_run("r-late", "change", "late-build", status="running", reports_to="mcp:done")
+        done = self.view()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.section(done.stdout, "Reporting to another thread"), [
+            "**Reporting to another thread (1)**",
+            "- late-build: running → [Old lead](t3-thread://v2/env-test/mcp:done)",
+        ])
+        self.assertEqual(done.stdout.count("Old lead"), 1)
+        self.assertNotIn("Old message.", done.stdout)
 
     def test_old_active_runs_are_still_listed(self):
         self.add_thread("mcp:lead-a", "Garden dotfiles", "words")

@@ -1,5 +1,7 @@
 """Focused tests for workflow_clients/fleet_sources.py, SQLite fleet-view, and deterministic coordinator-digest."""
 import datetime
+import importlib.machinery
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -23,6 +25,9 @@ if str(WC) not in sys.path:
 import fleet_sources as fs  # noqa: E402
 
 FLEET_VIEW = REPO / "dot_local/bin/executable_fleet-view"
+loader = importlib.machinery.SourceFileLoader("fleet_view_mod", str(FLEET_VIEW))
+fleet_view_mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(fleet_view_mod)
 DIGEST = REPO / "dot_local/bin/executable_coordinator-digest"
 NOW = datetime.datetime(2026, 12, 20, 14, 0, 50, tzinfo=datetime.timezone.utc)
 NOW_ISO = "2026-12-20T14:00:50Z"
@@ -73,6 +78,14 @@ class FleetSourcesPure(unittest.TestCase):
         self.assertFalse(fs.is_parked_lead({"updatedAt": old, "status": "completed", "pullRequests": fs.normalize_prs([pr_obj("o/r", 1)])}, NOW))
         self.assertFalse(fs.is_parked_lead({"updatedAt": old, "status": "completed", "pullRequests": []}, NOW, has_active_run=True))
         self.assertFalse(fs.is_parked_lead({"updatedAt": "2026-12-20T13:00:00Z", "status": "completed", "pullRequests": []}, NOW))
+
+    def test_only_background_task_objects_keep_a_thread_busy(self):
+        agent = {"kind": "agent"}
+        for raw, expected in (([None], []), ("bad", []), ([agent], [agent]), ([None, agent], [agent])):
+            with self.subTest(raw=raw):
+                thread = fs._thread_dict("t", "Lead", NOW_ISO, NOW_ISO, {"pendingBackgroundTasks": raw}, "", "completed")
+                self.assertEqual(thread["pendingBackgroundTasks"], expected)
+                self.assertEqual(fs.is_idle_thread(thread), not expected)
 
     def test_open_count_accepts_only_nonnegative_integers_and_keeps_numbered_snapshots(self):
         for count, expected in ((True, 0), (-1, 0), ("3", 0), (2, 2), (None, 0)):
@@ -143,7 +156,10 @@ class FleetSourcesPure(unittest.TestCase):
 
     def test_receipt_line_for_overrides_and_missing_pr_numbers(self):
         self.assertEqual(fs.format_receipt_line({"action": "owner-override", "repo": "o/r", "prs": [3, 4],
-                                                 "merge_sha": "123456789"}), "- override o/r #3, #4 (`12345678`)")
+                                                 "merge_sha": "123456789"}),
+                         "- override o/r [#3](https://github.com/o/r/pull/3), [#4](https://github.com/o/r/pull/4) (`12345678`)")
+        self.assertEqual(fs.format_receipt_line({"action": "land", "repo": "", "prs": [3], "merge_sha": ""}),
+                         "- merged #3")
         self.assertEqual(fs.format_receipt_line({"action": "land", "repo": "", "prs": [], "merge_sha": "",
                                                  "change_id": "abcdefghij"}), "- merged abcdefgh")
 
@@ -183,7 +199,7 @@ class FleetSourcesPure(unittest.TestCase):
         self.assertNotIn("stale >12h", text)
         self.assertIn("unverified", text)
         self.assertIn(f"`[{fyis[0]['id']}]`", text)
-        header_match = re.search(r"\((\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\)", text.splitlines()[0])
+        header_match = re.search(r"\((\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z)\)", text.splitlines()[0])
         self.assertIsNotNone(header_match)
         next_cutoff = fs.parse_since(header_match.group(1), NOW)
         self.assertEqual(next_cutoff, NOW)
@@ -202,18 +218,23 @@ class FleetSourcesPure(unittest.TestCase):
         self.assertIn("→ ok", overflow)
         self.assertIn("- k11 → ok", overflow)
 
+    def test_pull_requests_links_and_refusals_are_repo_specific(self):
+        thread = {"pullRequests": fs.normalize_prs([pr_obj("o/r", 7), pr_obj("o/other", 7)])}
+        refusals = {("o/r", 7): {"change_id": "c", "failed_stage": "review", "reason": "missing proof"}}
+        self.assertEqual(fleet_view_mod.pull_requests(thread, refusals), (
+            "open PRs [#7](https://github.com/o/r/pull/7) (land refused at review: missing proof), "
+            "[#7](https://github.com/o/other/pull/7)",
+            [{"repo": "o/r", "pr": 7, "change_id": "c", "failed_stage": "review"}],
+        ))
+        self.assertEqual(fleet_view_mod.pull_requests({"openPullRequestCount": 2}, refusals), ("2 open PRs", []))
+
     def test_fleet_view_format_refusal_note(self):
-        import importlib.machinery, importlib.util
-        loader = importlib.machinery.SourceFileLoader("fleet_view_mod", str(FLEET_VIEW))
-        spec = importlib.util.spec_from_loader(loader.name, loader)
-        mod = importlib.util.module_from_spec(spec)
-        loader.exec_module(mod)
         long_reason = "Address review findings for #2064: " + "x" * 90
-        note = mod.format_refusal_note({"failed_stage": "review", "reason": long_reason})
+        note = fleet_view_mod.format_refusal_note({"failed_stage": "review", "reason": long_reason})
         self.assertTrue(note.startswith(" (land refused at review: xxx"))
         self.assertTrue(note.endswith("…)"))
         self.assertLessEqual(len(note), len(" (land refused at review: )") + 60)
-        self.assertEqual(mod.format_refusal_note({"failed_stage": "", "reason": ""}), " (land refused at land)")
+        self.assertEqual(fleet_view_mod.format_refusal_note({"failed_stage": "", "reason": ""}), " (land refused at land)")
 
 
 class EndToEnd(unittest.TestCase):
@@ -326,7 +347,8 @@ class EndToEnd(unittest.TestCase):
 
     def test_old_refusal_is_logged_only_when_displayed(self):
         env = dict(self.env, FLEET_VIEW_NOW="2026-12-22T14:00:00Z")
-        result = subprocess.run([sys.executable, str(FLEET_VIEW)], env=env, capture_output=True, text=True, check=True, timeout=30)
+        result = inproc.run_script(FLEET_VIEW, env=env, isolated=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("land refused at review: astra extras", result.stdout)
         row = json.loads((self.ops / "fleet.jsonl").read_text())
         self.assertEqual(row["refused_24h"], 0)
@@ -362,7 +384,7 @@ class EndToEnd(unittest.TestCase):
             self.assertNotIn(absent, out)
 
         # --all expands parked leads
-        r_all = subprocess.run([sys.executable, str(FLEET_VIEW), "--door", "test", "--all"], env=self.env, capture_output=True, text=True, check=False, timeout=30)
+        r_all = inproc.run_script(FLEET_VIEW, "--door", "test", "--all", env=self.env, isolated=False)
         self.assertEqual(r_all.returncode, 0, r_all.stderr)
         self.assertIn("Parked 3d lead", r_all.stdout)
         self.assertNotIn("run `fleet-view --all` to list", r_all.stdout)
@@ -370,6 +392,7 @@ class EndToEnd(unittest.TestCase):
         rows = [json.loads(l) for l in (self.ops / "fleet.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertEqual((rows[0]["outcome"], rows[0]["open"], rows[0]["merged_24h"], rows[0]["refused_24h"], rows[0]["closed_24h"], rows[0]["show_all"], rows[0]["source"]), ("ok", 7, 1, 1, 2, False, "sqlite"))
         for row in rows:
+            self.assertEqual(row["parked_ids"], ["mcp:parked-lead"])
             self.assertEqual((row["parked_count"], row["parked_oldest_s"]), (1, 273650))
         self.assertEqual((rows[1]["show_all"], rows[1]["source"]), (True, "sqlite"))
 
@@ -385,7 +408,7 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.state_md.read_text(encoding="utf-8"), original)
         self.assertEqual(self.state_md.stat().st_mtime_ns, before)
-        self.assertIn("merged cartwmic/dotfiles #2063", r.stdout)
+        self.assertIn("merged cartwmic/dotfiles [#2063](https://github.com/cartwmic/dotfiles/pull/2063)", r.stdout)
         self.assertIn("refused cartwmic/dotfiles #2064", r.stdout)
         self.assertIn("Closed lead", r.stdout)
         self.assertIn("Offset closed lead", r.stdout)
@@ -407,7 +430,8 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(rec["counts"][key], 1)
             self.assertEqual(rec["ids"][key], [fs.fyi_id("Check backup job")])
 
-        quiet = subprocess.run([sys.executable, str(DIGEST), "--since", "1m"], env=env, capture_output=True, text=True, check=True, timeout=30)
+        quiet = inproc.run_script(DIGEST, "--since", "1m", env=env, isolated=False)
+        self.assertEqual(quiet.returncode, 0, quiet.stderr)
         self.assertEqual(quiet.stdout, "Nothing new since 1m.\n")
         rec = json.loads((self.ops / "decision-cli.jsonl").read_text().splitlines()[-1])
         self.assertIs(rec["state_older_than_window"], True)
@@ -416,46 +440,69 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(rec["ids"]["fyis_read"], [fs.fyi_id("Check backup job")])
         self.assertEqual(rec["ids"]["fyis_displayed"], [])
 
+    def test_digest_header_excludes_an_earlier_receipt_in_the_same_second(self):
+        coord = self.tmp / "fractional"
+        coord.mkdir()
+        receipt = {"ts": "2026-12-20T14:00:50.100Z", "change_id": "recent", "action": "land",
+                   "stage": "result", "outcome": "merged", "repo": "o/r", "prs": [7]}
+        (coord / "actions.jsonl").write_text(json.dumps(receipt) + "\n")
+        env = dict(self.env, COORDINATOR_DIGEST_COORDINATOR_DIR=str(coord), COORDINATOR_DIGEST_NOW="2026-12-20T14:00:50.900Z")
+        first = inproc.run_script(DIGEST, "--since", "1m", env=env, isolated=False)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("merged o/r [#7](https://github.com/o/r/pull/7)", first.stdout)
+        header_ts = first.stdout.splitlines()[0].split("(")[1].rstrip(")")
+        self.assertEqual(header_ts, "2026-12-20T14:00:50.900000Z")
+        followup = inproc.run_script(DIGEST, "--since", header_ts, env=env, isolated=False)
+        self.assertEqual(followup.returncode, 0, followup.stderr)
+        self.assertEqual(followup.stdout, f"Nothing new since {header_ts}.\n")
+
     def test_fleet_view_fails_closed_on_missing_default_db(self):
         empty_home = self.tmp / "empty-home"
         empty_home.mkdir()
         env_no_db = {k: v for k, v in self.env.items() if k != "FLEET_VIEW_T3_DB"}
         env_no_db["HOME"] = str(empty_home)
-        r_miss = subprocess.run([sys.executable, str(FLEET_VIEW), "--door", "test"],
-                                env=env_no_db, capture_output=True, text=True, check=False, timeout=30)
+        r_miss = inproc.run_script(FLEET_VIEW, "--door", "test", env=env_no_db, isolated=False)
         self.assertEqual(r_miss.returncode, 1)
         self.assertIn("missing", r_miss.stderr)
 
-    def test_empty_database_still_requires_tables_used_by_conditional_queries(self):
-        for table in ("projection_projects", "orchestration_v2_projection_runs", "orchestration_v2_projection_messages",
-                      "workflow_steps", "workflow_waits"):
+    def test_empty_database_requires_only_tables_used_by_each_command(self):
+        shared = ("projection_projects", "orchestration_v2_projection_threads", "workflow_runs")
+        fleet_only = ("orchestration_v2_projection_runs", "orchestration_v2_projection_messages",
+                      "workflow_steps", "workflow_waits")
+        for table in shared + fleet_only:
             with self.subTest(table=table):
                 db = self.tmp / (table + ".sqlite")
                 con = make_db(db)
                 con.execute("DROP VIEW " + table)
                 con.close()
-                with self.assertRaisesRegex(sqlite3.OperationalError, "no such table: " + table):
-                    fs.read_threads_db(db, NOW, include_open=False, include_messages=False, include_runs=False)
+                env = dict(self.env, COORDINATOR_DIGEST_DB=str(db), FLEET_VIEW_T3_DB=str(db))
+                error = "no such table: " + table
+                fleet = inproc.run_script(FLEET_VIEW, env=env, isolated=False)
+                self.assertEqual((fleet.returncode, fleet.stdout), (1, ""))
+                self.assertIn(error, fleet.stderr)
+                self.assertIn(error, json.loads((self.ops / "fleet.jsonl").read_text().splitlines()[-1])["error"])
+                digest = inproc.run_script(DIGEST, "--since", "1m", env=env, isolated=False)
+                if table in shared:
+                    self.assertEqual((digest.returncode, digest.stdout), (1, ""))
+                    self.assertIn(error, digest.stderr)
+                    row = json.loads((self.ops / "decision-cli.jsonl").read_text().splitlines()[-1])
+                    self.assertIn(error, row["source_errors"][0])
+                else:
+                    self.assertEqual(digest.returncode, 0, digest.stderr)
+                    self.assertEqual(digest.stdout, "Nothing new since 1m.\n")
 
-    def test_missing_workflow_runs_fails_both_commands_and_names_the_source(self):
-        db = self.tmp / "incomplete.sqlite"
-        con = make_db(db)
-        con.execute("DROP VIEW workflow_runs")
-        con.close()
-        env = dict(self.env, COORDINATOR_DIGEST_DB=str(db), FLEET_VIEW_T3_DB=str(db))
-        error = "no such table: workflow_runs"
-        for command, args in ((DIGEST, ["--since", "1m"]), (FLEET_VIEW, [])):
-            with self.subTest(command=command.name):
-                result = subprocess.run([sys.executable, str(command), *args], env=env, capture_output=True, text=True, timeout=30)
-                self.assertEqual(result.returncode, 1)
-                self.assertEqual(result.stdout, "")
-                self.assertIn(error, result.stderr)
-        self.assertIn(error, json.loads((self.ops / "decision-cli.jsonl").read_text())["source_errors"][0])
-        self.assertIn(error, json.loads((self.ops / "fleet.jsonl").read_text())["error"])
+    def test_coordinator_digest_reports_unreadable_receipts_instead_of_quiet(self):
+        coord = self.tmp / "unreadable"
+        (coord / "actions.jsonl").mkdir(parents=True)
+        env = dict(self.env, COORDINATOR_DIGEST_COORDINATOR_DIR=str(coord))
+        result = inproc.run_script(DIGEST, "--since", "1m", env=env, isolated=False)
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertIn("actions.jsonl", result.stderr)
+        self.assertIn("actions.jsonl", json.loads((self.ops / "decision-cli.jsonl").read_text())["source_errors"][0])
 
     def test_coordinator_digest_fails_closed_when_db_missing(self):
         env = dict(self.env, COORDINATOR_DIGEST_DB=str(self.tmp / "missing.sqlite"))
-        r = subprocess.run([sys.executable, str(DIGEST)], env=env, capture_output=True, text=True, check=False, timeout=30)
+        r = inproc.run_script(DIGEST, env=env, isolated=False)
         self.assertEqual(r.returncode, 1)
         self.assertNotIn("Nothing new", r.stdout)
         rec = json.loads((self.ops / "decision-cli.jsonl").read_text(encoding="utf-8").splitlines()[-1])
@@ -463,7 +510,7 @@ class EndToEnd(unittest.TestCase):
         self.assertTrue(rec["source_errors"])
 
     def test_coordinator_digest_rejects_invalid_since_with_exit_64(self):
-        r = subprocess.run([sys.executable, str(DIGEST), "--since", "banana"], env=self.env, capture_output=True, text=True, check=False, timeout=30)
+        r = inproc.run_script(DIGEST, "--since", "banana", env=self.env, isolated=False)
         self.assertEqual(r.returncode, 64)
         self.assertIn("accepted:", r.stderr)
 

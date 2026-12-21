@@ -321,8 +321,10 @@ def parse_workflow_alerts(lines, cutoff=None):
 
 def format_receipt_line(rec):
     """One landed PR or approved override, shared by the two Markdown views."""
-    nums = ", ".join("#%d" % p for p in rec["prs"]) or rec["change_id"][:8]
-    label = rec["repo"] + " " if rec["repo"] else ""
+    repo = rec["repo"]
+    nums = ", ".join(f"[#{p}](https://github.com/{repo}/pull/{p})" if repo else f"#{p}"
+                     for p in rec["prs"]) or rec["change_id"][:8]
+    label = repo + " " if repo else ""
     sha = " (`%s`)" % rec["merge_sha"][:8] if rec["merge_sha"] else ""
     kind = "override" if rec["action"] == "owner-override" else "merged"
     return "- %s %s%s%s" % (kind, label, nums, sha)
@@ -341,7 +343,7 @@ def format_digest(since_label, cutoff, now, *, landed, refused, closed_leads, de
         return "Nothing new since %s.\n" % since_label
     mtime_dt = datetime.fromtimestamp(state_mtime, tz=timezone.utc) if state_mtime is not None else None
     state_older = mtime_dt is not None and mtime_dt < cutoff
-    header_ts = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    header_ts = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     out = ["**Digest since %s** (%s)" % (since_label, header_ts)]
     if landed or refused:
         out.append("")
@@ -472,6 +474,7 @@ def _thread_link(env_id, thread_id):
 
 def _thread_dict(thread_id, title, created_at, updated_at, payload, workspace_root, status, env_id=""):
     prs = normalize_prs(payload.get("pullRequests"))
+    raw_bg = payload.get("pendingBackgroundTasks")
     count = payload.get("openPullRequestCount")
     if type(count) is not int or count < 0:
         count = 0
@@ -484,7 +487,7 @@ def _thread_dict(thread_id, title, created_at, updated_at, payload, workspace_ro
         "settledAt": payload.get("settledAt"),
         "pullRequests": prs,
         "openPullRequestCount": max(count, sum(1 for p in prs if p["state"] == "open")),
-        "pendingBackgroundTasks": payload.get("pendingBackgroundTasks") or [],
+        "pendingBackgroundTasks": [x for x in raw_bg if isinstance(x, dict)] if isinstance(raw_bg, list) else [],
         "blockedOnThreadWait": bool(payload.get("blockedOnThreadWait")),
         "createdAt": created_at or payload.get("createdAt"),
         "updatedAt": updated_at or payload.get("updatedAt"),
@@ -502,10 +505,8 @@ def _workflow_result(result_json):
 def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_ids=frozenset(), include_open=True, include_messages=True, include_runs=True, include_decisions=True):
     """Read leads, workflows, questions and decisions from statev2.sqlite in read-only mode.
 
-    Requires projection_projects, orchestration_v2_projection_threads,
-    orchestration_v2_projection_runs, orchestration_v2_projection_messages,
-    workflow_runs, workflow_steps and workflow_waits. Empty tables are valid.
-    A missing table raises sqlite3.OperationalError.
+    Always reads threads and projects. A missing table used by the requested
+    subsets raises sqlite3.OperationalError even when there are no rows.
     """
     t0 = time.monotonic()
     if cutoff is None:
@@ -513,12 +514,13 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
     env_id = _environment_id(db_path)
     con = connect_ro(db_path)
     try:
-        # Ask SQLite to resolve tables that the requested subsets or empty
-        # results could otherwise skip. LIMIT 0 reads no rows.
-        con.execute("""
-            SELECT 1 FROM orchestration_v2_projection_runs, orchestration_v2_projection_messages,
-                          workflow_runs, workflow_steps, workflow_waits LIMIT 0
-        """)
+        # Only these reads can be skipped when there are no leads or active runs.
+        if include_open and include_runs:
+            con.execute("SELECT 1 FROM orchestration_v2_projection_runs LIMIT 0")
+        if include_messages:
+            con.execute("SELECT 1 FROM orchestration_v2_projection_messages LIMIT 0")
+        if include_runs:
+            con.execute("SELECT 1 FROM workflow_steps LIMIT 0")
 
         # Match T3's active-shell expression index so SQLite can filter on
         # settledAt without decoding every thread payload on every check-in.
@@ -616,16 +618,32 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                     "detail": detail, "result": _workflow_result(result_json),
                     "startedAt": started_at, "endedAt": ended_at,
                 })
-            non_dec = [r["runId"] for r in active_runs if r["workflow"] != "decision"]
-            if non_dec:
-                ph = ",".join("?" * len(non_dec))
+            active_ids = [r["runId"] for r in active_runs]
+            if active_ids:
+                ph = ",".join("?" * len(active_ids))
                 for rid, sres in con.execute(
                     f"SELECT run_id, result_json FROM workflow_steps WHERE run_id IN ({ph}) AND name = 'resolve-thread'",
-                    non_dec,
+                    active_ids,
                 ).fetchall():
                     thread_id = (_workflow_result(sres) or {}).get("threadId")
                     if isinstance(thread_id, str) and thread_id:
                         run_threads[rid] = thread_id
+
+            # A run can outlive the closed-lead window. Fetch only its target's label.
+            missing = set(run_threads.values()).difference(other_threads, (t["threadId"] for t in threads + closed_leads))
+            if missing:
+                ph = ",".join("?" * len(missing))
+                for tid, title, project_id, root in con.execute(
+                    f"""
+                    SELECT t.thread_id, t.title, t.project_id, p.workspace_root
+                    FROM orchestration_v2_projection_threads t
+                    LEFT JOIN projection_projects p ON p.project_id = t.project_id
+                    WHERE t.thread_id IN ({ph}) AND t.deleted_at IS NULL AND t.archived_at IS NULL
+                    """,
+                    tuple(missing),
+                ):
+                    other_threads[tid] = {"title": title, "link": _thread_link(env_id, tid),
+                                          "projectId": project_id, "workspaceRoot": root or ""}
 
             for rid, name, wf, req_json, opened_at in con.execute(
                 """
