@@ -41,9 +41,15 @@ class SkillTest(unittest.TestCase):
 
     def test_all_ideas_survive_comparison_and_reporting(self):
         second = self.body.split("## Round 2", 1)[1]
-        for term in ("every", "Round 1", "one reviewer", "final report", "kept", "consolidated", "deferred",
-                     "dropped", "evidence", "unify", "replace", "shared primitive", "incidental local defects"):
-            self.assertIn(term, second)
+        for pattern in (
+            r"(?i)every round 1 idea",
+            r"(?i)only one reviewer caught",
+            r"(?i)kept,\s*consolidated,\s*deferred\s+or\s+dropped\s+with\s+evidence",
+            r"(?i)unify\s+or\s+replace\s+overlapping\s+tools",
+            r"(?i)shared\s+primitive",
+            r"(?i)incidental\s+local\s+defects\s+a\s+separate\s+section",
+        ):
+            self.assertRegex(second, pattern)
 
 
 if __name__ == "__main__":

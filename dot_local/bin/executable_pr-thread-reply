@@ -90,10 +90,13 @@ def parse_args(argv):
 def assemble(body, viewer):
     header = f"> [!NOTE]\n> 🤖 Agent-assisted reply for @{viewer}"
     body = body.replace("\r\n", "\n").lstrip("\r\n")
-    lower = body.lower()
     header_lower = header.lower()
-    if lower == header_lower or lower.startswith(header_lower + "\n"):
-        body = body[len(header):].lstrip("\n")
+    while True:
+        lower = body.lower()
+        if lower == header_lower or lower.startswith(header_lower + "\n"):
+            body = body[len(header):].lstrip("\n")
+        else:
+            break
     if not body.strip():
         raise Stop("empty-body", "give non-empty text with --body-file")
     return header + "\n\n" + body
@@ -163,9 +166,10 @@ def valid_login(value):
     return isinstance(value, str) and bool(re.fullmatch(r"[\w.-]+(?:\[bot\])?", value, re.ASCII))
 
 
-def viewer_cache_key():
-    config = os.getenv("GH_CONFIG_DIR")
-    xdg = os.getenv("XDG_CONFIG_HOME")
+def viewer_cache_key(environ=None, binary=None):
+    env = os.environ if environ is None else environ
+    config = env.get("GH_CONFIG_DIR")
+    xdg = env.get("XDG_CONFIG_HOME")
     config_dir = Path(config) if config else (Path(xdg) / "gh" if xdg else Path.home() / ".config/gh")
     hosts = config_dir / "hosts.yml"
     try:
@@ -173,9 +177,10 @@ def viewer_cache_key():
         signature = (stat.st_mtime_ns, stat.st_size)
     except OSError:
         signature = None
-    digests = [hashlib.sha256(os.environ[name].encode()).hexdigest() if name in os.environ else None
+    digests = [hashlib.sha256(env[name].encode()).hexdigest() if name in env else None
                for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")]
-    return json.dumps([os.getenv("GH_HOST"), config, xdg, shutil.which(gh_bin()) or gh_bin(), digests, signature])
+    resolved = binary if binary is not None else (shutil.which(gh_bin()) or gh_bin())
+    return json.dumps([env.get("GH_HOST"), config, xdg, resolved, digests, signature])
 
 
 def viewer_login():
@@ -332,13 +337,42 @@ def find_thread(args):
     raise Stop("thread-missing", "check --reply-to, no matching review thread was found")
 
 
-def inline_fields(args):
+def inline_fields(args, record):
     if args.mode != "inline":
         return []
     sha = args.commit_id or api("head", f"repos/{args.repo}/pulls/{args.pr}", "--jq", ".head.sha")
     if not sha:
         raise Stop("missing-head", "could not read the pull request head. Give --commit-id SHA")
+    record.update(path=args.path, line=args.line, side=args.side, commit_id=sha)
     return ["-f", "path=" + args.path, "-F", f"line={args.line}", "-f", "side=" + args.side, "-f", "commit_id=" + sha]
+
+
+def has_matching_parent(payload, repo, pr, mode, host=None):
+    """Confirm an API-fallback comment receipt belongs to the target pull request."""
+    if not isinstance(payload, dict):
+        return False
+    html_url = payload.get("html_url")
+    comment_id = payload.get("id")
+    if html_url and valid_receipt_url(html_url, repo, pr, comment_id, mode, host=host):
+        return True
+    parent_key = "issue_url" if mode == "comment" else "pull_request_url"
+    parent_kind = "issues" if mode == "comment" else "pulls"
+    parent = payload.get(parent_key)
+    if not isinstance(parent, str):
+        return False
+    try:
+        parsed = urlparse(parent)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.params:
+        return False
+    raw_host = host if host is not None else (os.getenv("GH_HOST") or "github.com")
+    expected_host = (urlparse(raw_host).hostname if "://" in raw_host else urlparse("https://" + raw_host).hostname) or ""
+    actual_host = (parsed.hostname or "").lower()
+    expected_host = expected_host.lower()
+    if not expected_host or actual_host not in (expected_host, "api." + expected_host):
+        return False
+    return bool(re.fullmatch(f"(/api/v3)?/repos/(?i:{re.escape(repo)})/{parent_kind}/{pr}", parsed.path))
 
 
 def valid_receipt_url(url, repo, pr, comment_id, mode, host=None):
@@ -378,11 +412,15 @@ def post(args, root, fields, path, body, record):
     if not valid_receipt_url(url, args.repo, args.pr, comment_id, args.mode):
         raise Stop("invalid-receipt", "GitHub returned an unexpected comment URL. Inspect the PR")
     record["posted_url"] = url
-    if not matches(body, result.get("body")):
+    is_api_fallback = not bool(result.get("html_url"))
+    parent_ok = (not is_api_fallback) or has_matching_parent(result, args.repo, args.pr, args.mode)
+    if not matches(body, result.get("body")) or not parent_ok:
         kind = "issues" if args.mode == "comment" else "pulls"
         stored = api("readback", f"repos/{args.repo}/{kind}/comments/{comment_id}")
         if str(stored.get("id")) != str(comment_id) or not matches(body, stored.get("body")):
             raise Stop("body-mismatch", "stored comment differs. Inspect the posted comment")
+        if is_api_fallback and not parent_ok and not has_matching_parent(stored, args.repo, args.pr, args.mode):
+            raise Stop("invalid-receipt", "GitHub receipt does not confirm the target pull request. Inspect the PR")
     record["verified"] = True
 
 
@@ -407,7 +445,11 @@ def run(args, record):
             tmp = stack.enter_context(tempfile.NamedTemporaryFile(prefix="pr-thread-reply-"))
             body = assemble(text, viewer)
             check_body(args, body, tmp)
-        fields = inline_fields(args)
+        fields = inline_fields(args, record)
+        if args.mode == "comment":
+            number = api("pr", f"repos/{args.repo}/pulls/{args.pr}", "--jq", ".number")
+            if str(number) != str(args.pr):
+                raise Stop("not-a-pr", f"{args.repo}#{args.pr} is not a pull request")
         if args.thread_id or args.reply_to:
             thread, snapshot = find_thread(args)
             record["thread_id"] = thread
@@ -455,13 +497,15 @@ def main(argv):
     start = time.monotonic()
     record = dict(action_id=str(uuid.uuid4()), repo=None, pr=None, mode=None, viewer=None, outcome="failed",
                   thread_id=None, root_id=None, caller=None, resolve_requested=False,
+                  path=None, line=None, side=None, commit_id=None,
                   exit=2, posted_id=None, posted_url=None, verified=False, resolved=False, resolve_skipped_reason=None,
                   partial=False, participant_count=0, dry_run=False, error_code=None)
     try:
         args = parse_args(argv)
         record.update(repo=args.repo, pr=args.pr, mode=args.mode, dry_run=args.dry_run,
                       thread_id=args.thread_id, caller=args.caller,
-                      resolve_requested=bool(args.resolve or args.resolve_only))
+                      resolve_requested=bool(args.resolve or args.resolve_only),
+                      path=args.path, line=args.line, side=args.side, commit_id=args.commit_id)
         record.update(outcome=run(args, record), exit=0)
     except Exception as error:
         # Never copy subprocess output, input text or exception details into the log.

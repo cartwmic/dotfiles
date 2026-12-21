@@ -338,7 +338,7 @@ def shartifact_comments(page_id):
         if not isinstance(c, dict) or "id" not in c:
             raise Unreadable("a comment from %s has no id" % url)
         base_id, at = str(c["id"]), c.get("created_at") or ""
-        found.append({"id": base_id, "token": revision_token(base_id, c.get("updated_at") or at),
+        found.append({"id": base_id, "token": base_id,
                       "author": str(c.get("author", "?")), "at": str(at), "body": str(c.get("body") or "")})
     return found
 
@@ -401,44 +401,47 @@ def token_id(token):
     return token.partition("@")[0]
 
 
+def pick_revision(existing, candidates):
+    """Return the highest revision token for one base id without downgrading versioned seen tokens."""
+    pool = existing | candidates
+    versioned = [t for t in pool if "@" in t]
+    if versioned:
+        return max(versioned, key=lambda t: t.partition("@")[2])
+    return next(iter(candidates))
+
+
 def acknowledge(state, key, ids):
-    """Replace seen revisions for selected ids and remove only the acknowledged pending tokens."""
+    """Replace seen revisions via one per-base-id comparison and remove only acknowledged pending tokens."""
     seen = id_list(state, key)
     pending = id_list(state, PENDING_PREFIX + key)
     if ids is None:
         if not pending:
             raise Usage("nothing to ack on %s: run `comment-sync check` first (or pass --ids)" % key)
-        acked = pending
+        requested_tokens = pending
     else:
         requested = {i for i in ids.split(",") if i}
         if not requested:
             raise Usage("--ids needs at least one comment id")
-        matched = {token for token in pending if token_id(token) in requested}
-        unmatched = requested - {token_id(token) for token in matched}
-        # Never downgrade an already-seen versioned token when `ack --ids <base>` repeats or an older `id@rev` replays.
-        preserved = set()
-        drop_unmatched = set()
-        for item in unmatched:
-            base, sep, req_rev = item.partition("@")
-            existing = {token for token in seen if token_id(token) == base and "@" in token}
-            if not sep and existing:
-                preserved |= existing
-                drop_unmatched.add(item)
-            elif sep and existing:
-                older_or_same = all(req_rev <= t.partition("@")[2] for t in existing)
-                if older_or_same:
-                    preserved |= existing
-                    drop_unmatched.add(item)
-        acked = matched | preserved | (unmatched - drop_unmatched)
-    acked_ids = {token_id(token) for token in acked}
-    kept = {token for token in seen if token_id(token) not in acked_ids}
-    state[key] = sorted(kept | acked)
-    left = pending - acked
+        # A bare id expands to any matching pending revision(s); a full token selects itself.
+        requested_tokens = {token for token in pending if token_id(token) in requested}
+        matched_ids = {token_id(token) for token in requested_tokens}
+        requested_tokens |= {item for item in requested if item not in matched_ids}
+    by_base = {}
+    for token in requested_tokens:
+        by_base.setdefault(token_id(token), set()).add(token)
+    seen_by_base = {}
+    for token in seen:
+        seen_by_base.setdefault(token_id(token), set()).add(token)
+    for base, candidates in by_base.items():
+        chosen = pick_revision(seen_by_base.get(base, set()), candidates)
+        seen_by_base[base] = {chosen}
+    state[key] = sorted(t for tokens in seen_by_base.values() for t in tokens)
+    left = pending - requested_tokens
     if left:
         state[PENDING_PREFIX + key] = sorted(left)
     else:
         state.pop(PENDING_PREFIX + key, None)
-    return acked_ids
+    return set(by_base)
 
 
 def show_unread(key, unread):

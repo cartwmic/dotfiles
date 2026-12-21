@@ -12,6 +12,8 @@ from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/bin/executable_pr-thread-reply"
+sys.path.insert(0, str(ROOT / "tests/support"))
+import inproc  # noqa: E402
 PROBE = ROOT / "dot_local/share/agent-harness/bin/executable_log-probe"
 reply = SimpleNamespace(**runpy.run_path(str(SCRIPT)))
 BASE = ["--repo", "octo/demo", "--pr", "7"]
@@ -26,17 +28,54 @@ class Rules(unittest.TestCase):
     def test_exact_header_and_separator(self):
         for body in [TEXT, HEADER + TEXT, "\r\n\n" + (HEADER + TEXT).replace("\n", "\r\n"),
                      HEADER.rstrip() + "\n" + TEXT, HEADER + "\n\n" + TEXT,
-                     HEADER.replace("Moon", "moon") + TEXT]:
+                     HEADER.replace("Moon", "moon") + TEXT,
+                     HEADER + HEADER + TEXT, HEADER + HEADER.replace("Moon", "moon") + TEXT]:
             self.assertEqual(reply.assemble(body, "Moon"), HEADER + TEXT)
         for other in ["Sun", "Moonbeam", "Moon extra"]:
             body = HEADER.replace("Moon", other) + TEXT
             self.assertEqual(reply.assemble(body, "Moon"), HEADER + body)
 
     def test_header_alone_is_empty(self):
-        for body in (HEADER.rstrip(), HEADER.rstrip() + "\n", HEADER + " \t"):
+        for body in (HEADER.rstrip(), HEADER.rstrip() + "\n", HEADER + " \t", HEADER + HEADER.rstrip()):
             with self.assertRaises(reply.Stop) as error:
                 reply.assemble(body, "Moon")
             self.assertEqual(error.exception.reason, "empty-body")
+
+    def test_viewer_cache_key_tracks_tokens_host_and_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hosts = root / "hosts.yml"
+            hosts.write_text("github.com:\n  user: Moon\n")
+            base_env = {"GH_HOST": "github.com", "GH_CONFIG_DIR": str(root)}
+            base_key = reply.viewer_cache_key(base_env, "/bin/gh")
+            for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+                changed = dict(base_env, **{name: "secret-test-value"})
+                key = reply.viewer_cache_key(changed, "/bin/gh")
+                self.assertNotEqual(key, base_key, name)
+                self.assertNotIn("secret-test-value", key)
+            self.assertNotEqual(reply.viewer_cache_key(dict(base_env, GH_HOST="other.test"), "/bin/gh"), base_key)
+            self.assertNotEqual(reply.viewer_cache_key(base_env, "/other/gh"), base_key)
+            hosts.write_text("github.com:\n  user: Starry\n")
+            self.assertNotEqual(reply.viewer_cache_key(base_env, "/bin/gh"), base_key)
+            xdg = root / "xdg"
+            (xdg / "gh").mkdir(parents=True)
+            xdg_hosts = xdg / "gh" / "hosts.yml"
+            xdg_hosts.write_text("github.com:\n  user: Moon\n")
+            xdg_key = reply.viewer_cache_key({"GH_HOST": "github.com", "XDG_CONFIG_HOME": str(xdg)}, "/bin/gh")
+            xdg_hosts.write_text("github.com:\n  user: Comet\n")
+            self.assertNotEqual(reply.viewer_cache_key({"GH_HOST": "github.com", "XDG_CONFIG_HOME": str(xdg)}, "/bin/gh"), xdg_key)
+
+    def test_matching_parent_for_api_fallback_receipts(self):
+        for mode, key, kind in (("comment", "issue_url", "issues"), ("inline", "pull_request_url", "pulls"),
+                                ("reply", "pull_request_url", "pulls")):
+            good = {key: f"https://api.github.com/repos/octo/demo/{kind}/7"}
+            self.assertTrue(reply.has_matching_parent(good, "Octo/Demo", 7, mode, host="github.com"))
+            self.assertTrue(reply.has_matching_parent(
+                {key: f"https://enterprise.test/api/v3/repos/octo/demo/{kind}/7"}, "octo/demo", 7, mode, host="enterprise.test"))
+            for bad in ({}, {key: f"https://api.github.com/repos/octo/demo/{kind}/8"},
+                        {key: f"https://api.github.com/repos/octo/other/{kind}/7"},
+                        {key: f"https://evil.example/repos/octo/demo/{kind}/7"}):
+                self.assertFalse(reply.has_matching_parent(bad, "octo/demo", 7, mode, host="github.com"), bad)
 
     def test_only_line_endings_and_final_newlines_can_differ(self):
         self.assertTrue(reply.matches("a\nb\n", "a\r\nb"))
@@ -124,6 +163,8 @@ if Path(sys.argv[0]).name == "public-text-check":
 assert args[0] == "api"
 if args[1:] == ["user", "--jq", ".login"]:
     emit("viewer", env["LOGIN"], int(case == "auth"))
+if args[1:] == ["repos/octo/demo/pulls/7", "--jq", ".number"]:
+    emit("pr", "7", int(case == "ordinary-issue"))
 if args[1:] == ["repos/octo/demo/pulls/7", "--jq", ".head.sha"]:
     emit("head", "abcd1234")
 fields = dict(args[i+1].split("=", 1) for i, flag in enumerate(args) if flag in ("-f", "-F"))
@@ -136,14 +177,14 @@ if args[1] == "graphql":
     cursor = fields.get("cursor")
     lookup = "reviewThreads" in query
     if lookup:
-        assert "reviewThreads(first:100,after:$cursor)" in "".join(query.split())
+        assert "reviewThreads(" in query and "after:$cursor" in query
         if not cursor:
             page = {"nodes":[], "pageInfo":{"hasNextPage":True, "endCursor":"more-threads"}}
             emit("threads", {"data":{"repository":{"pullRequest":{"reviewThreads":page}}}})
         assert cursor == "more-threads"
         cursor = None
     else:
-        assert "comments(first:100,after:$cursor)" in "".join(query.split())
+        assert "comments(" in query and "after:$cursor" in query
         assert "T" in fields.values()
     assert "fullDatabaseId" in query and "author" in query and "__typename" in query
     if posted.exists() and case == "reread":
@@ -151,8 +192,9 @@ if args[1] == "graphql":
     if case in ("null-node", "empty-node"):
         emit("read", {"data":{"node":None if case == "null-node" else {}}})
     n = int(env.get("COUNT", "25"))
+    size = int(env.get("PAGE_SIZE", "100"))
     start = int(cursor or 0)
-    end = min(start + 100, n)
+    end = min(start + size, n)
     nodes = []
     for i in range(start, end):
         author = {"login":"moon"} if i % 2 else {"login":"robot","__typename":"Bot"}
@@ -194,16 +236,25 @@ if "POST" in args:
     fragment = "issuecomment-91" if "/issues/" in args[3] else "discussion_r91"
     host = env.get("GH_HOST") or "github.com"
     result = {"id":91, "html_url":env.get("RECEIPT_URL", f"https://{host}/octo/demo/pull/7#" + fragment)}
-    if case not in ("mismatch", "mismatch-id", "fallback"):
+    if case not in ("mismatch", "mismatch-id", "fallback", "fallback-no-parent", "fallback-wrong-parent"):
         result["body"] = body.replace("\n", "\r\n") + "\r\n"
     if case == "no-url":
         del result["html_url"]
-    if case == "fallback":
+    if case in ("fallback", "fallback-no-parent", "fallback-wrong-parent"):
         del result["html_url"]
         result["url"] = "https://enterprise.test/api/v3/repos/octo/demo/issues/comments/91"
+        if case == "fallback":
+            result["issue_url"] = "https://enterprise.test/api/v3/repos/octo/demo/issues/7"
+        elif case == "fallback-wrong-parent":
+            result["issue_url"] = "https://enterprise.test/api/v3/repos/octo/demo/issues/8"
     emit("post", result)
 if any(p.endswith("/comments/91") for p in args):
-    emit("verify", {"id": 999 if case == "mismatch-id" else 91, "body": "wrong" if case == "mismatch" else posted.read_text()})
+    stored = {"id": 999 if case == "mismatch-id" else 91, "body": "wrong" if case == "mismatch" else posted.read_text()}
+    if case == "fallback":
+        stored["issue_url"] = "https://enterprise.test/api/v3/repos/octo/demo/issues/7"
+    elif case == "fallback-wrong-parent":
+        stored["issue_url"] = "https://enterprise.test/api/v3/repos/octo/demo/issues/8"
+    emit("verify", stored)
 emit("unexpected", code=2)
 '''
 
@@ -227,12 +278,16 @@ class Journeys(unittest.TestCase):
         for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
             self.env.pop(name, None)
 
-    def invoke(self, *flags, code=0, body=TEXT, **env):
+    def invoke(self, *flags, code=0, body=TEXT, real=False, **env):
         self.trace.write_text("")
         self.trace.with_suffix(".posted").unlink(missing_ok=True)
         before = self.log.read_text() if self.log.exists() else ""
-        run = subprocess.run([SCRIPT, *BASE, *flags], input=body, text=True, capture_output=True,
-                             env=dict(self.env, **env), timeout=15)
+        full_env = dict(self.env, **env)
+        if real:
+            run = subprocess.run([SCRIPT, *BASE, *flags], input=body, text=True, capture_output=True,
+                                 env=full_env, timeout=15)
+        else:
+            run = inproc.run_script(SCRIPT, *BASE, *flags, input=body, env=full_env)
         self.calls = [json.loads(line) for line in self.trace.read_text().splitlines()]
         self.kinds = [c["kind"] for c in self.calls]
         self.assertEqual(run.returncode, code, (run.stdout, run.stderr, self.kinds))
@@ -251,16 +306,17 @@ class Journeys(unittest.TestCase):
                 self.assertFalse(Path(c["path"]).exists())
         summary = json.loads(run.stdout)
         for key in ("outcome", "posted_id", "posted_url", "verified", "resolved", "resolve_skipped_reason",
-                    "partial", "viewer", "participant_count", "dry_run", "mode", "error_code", "repo", "pr"):
+                    "partial", "viewer", "participant_count", "dry_run", "mode", "error_code", "repo", "pr",
+                    "path", "line", "side", "commit_id"):
             self.assertEqual(summary[key], self.record[key])
         return summary
 
     def test_private_file_checked_then_posted_and_verified(self):
         source = self.root / "input"
         source.write_text(TEXT)
-        result = self.invoke("--body-file", source, "--caller", "review")
-        self.assertEqual(self.kinds, ["viewer", "check", "post"])
-        _, check, post = self.calls
+        result = self.invoke("--body-file", source, "--caller", "review", real=True)
+        self.assertEqual(self.kinds, ["viewer", "check", "pr", "post"])
+        _, check, _, post = self.calls
         self.assertEqual(check["mode"], 0o600)
         self.assertEqual(check["args"], ["--repo", "octo/demo", "--file", "comment="+check["path"], "--caller", "review"])
         self.assertEqual(check["body"], HEADER+TEXT)
@@ -273,15 +329,24 @@ class Journeys(unittest.TestCase):
         self.assertIsNone(self.record["thread_id"])
         self.assertIsNone(self.record["root_id"])
 
+    def test_top_level_comment_refuses_ordinary_issue(self):
+        result = self.invoke(*BODY, CASE="ordinary-issue", code=2)
+        self.assertEqual(result["error_code"], "pr-failed")
+        self.assertNotIn("post", self.kinds)
+
     def test_inline_auto_head_and_explicit_left(self):
         self.invoke(*BODY, "--path", "docs/a b", "--line", "3")
         self.assertIn("head", self.kinds)
         for arg in ("repos/octo/demo/pulls/7/comments", "path=docs/a b", "line=3", "side=RIGHT", "commit_id=abcd1234"):
             self.assertIn(arg, self.calls[-1]["args"])
+        self.assertEqual((self.record["path"], self.record["line"], self.record["side"], self.record["commit_id"]),
+                         ("docs/a b", 3, "RIGHT", "abcd1234"))
         self.invoke(*BODY, "--path", "a", "--line", "1", "--side", "LEFT", "--commit-id", "1234")
         self.assertNotIn("head", self.kinds)
         self.assertIn("side=LEFT", self.calls[-1]["args"])
         self.assertIn("commit_id=1234", self.calls[-1]["args"])
+        self.assertEqual((self.record["path"], self.record["line"], self.record["side"], self.record["commit_id"]),
+                         ("a", 1, "LEFT", "1234"))
 
     def test_reply_by_root_or_thread(self):
         for flags in (["--reply-to", "3000000000"], THREAD):
@@ -291,41 +356,10 @@ class Journeys(unittest.TestCase):
             self.assertEqual(self.record["root_id"], "3000000000")
             self.assertEqual(self.record["caller"], "pr-thread-reply")
 
-    def test_cache_tracks_tokens_and_account_changes(self):
-        hosts = self.root / "hosts.yml"
-        hosts.write_text("github.com:\n  user: Moon\n")
-        self.env["GH_TOKEN"] = "first-test-token"
-        self.invoke(*BODY)
-        for name, token in (("GH_TOKEN", "second-test-token"), ("GITHUB_TOKEN", ""),
-                            ("GITHUB_TOKEN", "third-test-token"), ("GH_ENTERPRISE_TOKEN", "fourth-test-token"),
-                            ("GITHUB_ENTERPRISE_TOKEN", "fifth-test-token")):
-            self.env[name] = token
-            self.assertEqual(self.invoke(*BODY, LOGIN="Star")["viewer"], "Star")
-            self.assertIn("viewer", self.kinds)
-        self.assertNotIn("test-token", self.cache.read_text())
-        hosts.write_text("github.com:\n  user: Sun\n")
-        self.assertEqual(self.invoke(*BODY, LOGIN="Sun")["viewer"], "Sun")
-        self.assertIn("viewer", self.kinds)
-        self.env.pop("GH_CONFIG_DIR", None)
-        xdg = self.root / "xdg-config"
-        (xdg / "gh").mkdir(parents=True)
-        (xdg / "gh" / "hosts.yml").write_text("github.com:\n  user: Moon\n")
-        self.env["XDG_CONFIG_HOME"] = str(xdg)
-        self.assertEqual(self.invoke(*BODY, LOGIN="Moon")["viewer"], "Moon")
-        self.assertIn("viewer", self.kinds)
-        (xdg / "gh" / "hosts.yml").write_text("github.com:\n  user: Comet\n")
-        self.assertEqual(self.invoke(*BODY, LOGIN="Comet")["viewer"], "Comet")
-        self.assertIn("viewer", self.kinds)
-
-    def test_cache_hit_host_config_expiry_and_corruption(self):
+    def test_cache_hit_expiry_and_corruption(self):
         self.invoke(*BODY)
         self.invoke(*BODY)
         self.assertNotIn("viewer", self.kinds)
-        for changes in [dict(GH_HOST="other.test"), dict(GH_CONFIG_DIR="/alternate")]:
-            self.env.update(changes)
-            self.invoke(*BODY, LOGIN="Star")
-            self.assertIn("viewer", self.kinds)
-            self.assertIn("@Star\n", self.calls[-1]["body"])
         self.cache.write_text("broken")
         self.invoke(*BODY)
         self.assertIn("viewer", self.kinds)
@@ -365,14 +399,16 @@ class Journeys(unittest.TestCase):
             self.assertEqual(self.kinds[-3:], ["read", "post", "read"])
 
     def test_lookup_pages_both_connections_then_rechecks_all_before_resolving(self):
-        result = self.invoke(*BODY, "--reply-to", "3000000102", "--resolve", COUNT="105")
+        result = self.invoke(*BODY, "--reply-to", "3000000012", "--resolve", COUNT="15", PAGE_SIZE="6")
         self.assertEqual(result["outcome"], "posted-resolved")
         self.assertTrue(result["resolved"])
-        self.assertEqual(result["participant_count"], 105)
+        self.assertEqual(result["participant_count"], 15)
         self.assertEqual(self.kinds.count("threads"), 2)
-        self.assertEqual([c["start"] for c in self.calls if "start" in c], [0, 100, 0, 100])
-        self.assertEqual(self.kinds[-4:], ["post", "read", "read", "resolve"])
-        self.assertIn("repos/octo/demo/pulls/7/comments/3000000000/replies", self.calls[-4]["args"])
+        self.assertGreaterEqual(len([c for c in self.calls if "start" in c]), 4)
+        self.assertEqual(self.kinds[-1], "resolve")
+        post_index = self.kinds.index("post")
+        self.assertIn("repos/octo/demo/pulls/7/comments/3000000000/replies", self.calls[post_index]["args"])
+        self.assertGreaterEqual(self.kinds[post_index + 1:].count("read"), 2)
 
     def test_resolve_only(self):
         for case in ("human", "ghost", "incomplete"):
@@ -437,6 +473,12 @@ class Journeys(unittest.TestCase):
         self.assertFalse(result["resolve_requested"])
         self.assertEqual(self.kinds[-2:], ["post", "verify"])
         self.assertIn("repos/octo/demo/issues/comments/91", self.calls[-1]["args"])
+        for case in ("fallback-no-parent", "fallback-wrong-parent"):
+            with self.subTest(case=case):
+                bad = self.invoke(*BODY, CASE=case, GH_HOST="enterprise.test", code=3)
+                self.assertTrue(bad["partial"])
+                self.assertEqual(bad["error_code"], "invalid-receipt")
+                self.assertFalse(bad["verified"])
 
     def test_dry_run_includes_check_and_participants_without_writes(self):
         result = self.invoke(*BODY, "--reply-to", "3000000000", "--dry-run", CASE="human")

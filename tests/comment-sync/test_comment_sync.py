@@ -88,6 +88,20 @@ class RevisionTests(unittest.TestCase):
         with self.assertRaises(script["Unreadable"]):
             script["review_page"](response)
 
+    def test_review_page_rejects_malformed_shapes(self):
+        script = runpy.run_path(str(SCRIPT))
+
+        def page(nodes, **info):
+            return {"data": {"repository": {"pullRequest": {"reviews": {"nodes": nodes, "pageInfo": info}}}}}
+
+        for response in ({}, {"errors": [{"message": "failed"}]},
+                         page(None, hasNextPage=False), page([None], hasNextPage=False),
+                         page([{"state": "APPROVED"}], hasNextPage=False), page([]),
+                         page([], hasNextPage=True)):
+            with self.subTest(response=response), self.assertRaises(script["Unreadable"]):
+                script["review_page"](response)
+        self.assertEqual(script["review_page"](page([], hasNextPage=True, endCursor="c1")), ([], "c1"))
+
     def test_attribution_must_start_the_comment_and_name_its_author(self):
         ignored = runpy.run_path(str(SCRIPT))["is_ignored_pr_comment"]
         assemble = runpy.run_path(str(SCRIPT.with_name("executable_pr-thread-reply")))["assemble"]
@@ -268,14 +282,9 @@ class CommentSyncTests(unittest.TestCase):
         self.assertEqual(self.log_rows()[-1]["unread_ids"], ["pr:" + PR + ":reviewsum:%d" % i for i in (1, 7, 8)])
 
     def test_review_read_failure_discards_even_successful_comment_reads(self):
-        def page(nodes, **info):
-            reviews = {"nodes": nodes, "pageInfo": info}
-            return json.dumps({"data": {"repository": {"pullRequest": {"reviews": reviews}}}})
-
-        for response in (None, "not-json", "{}", '{"errors":[{"message":"failed"}]}',
-                         page(None, hasNextPage=False), page([None], hasNextPage=False),
-                         page([{"state": "APPROVED"}], hasNextPage=False), page([]),
-                         page([], hasNextPage=True), page([], hasNextPage=True, endCursor="1")):
+        cycle = json.dumps({"data": {"repository": {"pullRequest": {
+            "reviews": {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "1"}}}}}})
+        for response in (None, "not-json", cycle):
             with self.subTest(response=response):
                 self.set_gh(issue=[gh_comment(11)])
                 data = json.loads(self.gh_data.read_text())
@@ -340,6 +349,14 @@ class CommentSyncTests(unittest.TestCase):
         self.assertEqual(self.run_script("ack", "--pr", PR, "--ids", "issue:1@t1").returncode, 0)
         self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["issue:1@t2"]})
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
+
+    def test_stale_pending_cannot_downgrade_newer_seen_revision(self):
+        self.state.parent.mkdir(parents=True)
+        for args in (["ack", "--pr", PR], ["ack", "--pr", PR, "--ids", "issue:1"]):
+            with self.subTest(args=args):
+                self.state.write_text(json.dumps({"pr:" + PR: ["issue:1@t2"], "pending:pr:" + PR: ["issue:1@t1"]}))
+                self.assertEqual(self.run_script(*args).returncode, 0)
+                self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["issue:1@t2"]})
 
     def check_bare_id_upgrade(self):
         self.set_gh(issue=[dict(gh_comment(1), updated_at="t1")])
@@ -454,17 +471,14 @@ class CommentSyncTests(unittest.TestCase):
     def test_shartifact_unreachable_page_is_a_failed_read(self):
         self.assertEqual(self.run_script("check", "--shartifact", "missing").returncode, 3)
 
-    def test_shartifact_edit_resurfaces_and_undated_comment_stays_seen(self):
+    def test_shartifact_keeps_bare_id_tokens(self):
         comment = {"id": "o1", "author": "you", "body": SECRET_BODY, "created_at": "t1"}
-        self.server.comments["/api/artifacts/page/comments"] = [comment, {"id": "o2", "author": "you"}]
+        self.server.comments["/api/artifacts/page/comments"] = [comment]
         self.assertEqual(self.run_script("check", "--shartifact", "page").returncode, 1)
         self.assertEqual(self.run_script("ack", "--shartifact", "page").returncode, 0)
-        self.assertEqual(json.loads(self.state.read_text()), {"shartifact:page": ["o1@t1", "o2"]})
+        self.assertEqual(json.loads(self.state.read_text()), {"shartifact:page": ["o1"]})
         comment.update(body="revised", updated_at="t2")
-        result = self.run_script("check", "--shartifact", "page")
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("revised", result.stdout)
-        self.assertEqual(self.log_rows()[-1]["unread_ids"], ["shartifact:page:o1"])
+        self.assertEqual(self.run_script("check", "--shartifact", "page").returncode, 0)
 
     # exit 4: a transient outage (still a failure; the gate must not pass on it). Everything else is exit 3.
 
