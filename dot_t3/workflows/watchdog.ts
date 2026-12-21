@@ -113,8 +113,10 @@ export function onlyLedgerTimeouts(c: Candidates): boolean {
     candidateCountOf(c) === c.sourceErrors;
 }
 
-export function alertFingerprint(deterministic: string, details: string[]): string {
-  return createHash("sha256").update(JSON.stringify([deterministic, [...details].sort()])).digest("hex");
+export function alertFingerprint(deterministic: string, details: string[], failureIds: string[] = []): string {
+  const evidence = [deterministic, [...details].sort()];
+  if (failureIds.length) evidence.push([...failureIds].sort());
+  return createHash("sha256").update(JSON.stringify(evidence)).digest("hex");
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -211,6 +213,7 @@ workflow(
           incompleteApprovals: Schema.Number,
           candidateCount: Schema.Number,
           details: Schema.String,
+          failureIds: Schema.optionalKey(Schema.Array(Schema.String)),
           // Added with the thread and steward checks; optional so a run journaled before them still replays.
           mainAlerts: Schema.optionalKey(Schema.Number),
           stalledThreads: Schema.optionalKey(Schema.Number),
@@ -316,6 +319,7 @@ workflow(
           ...measures,
           candidateCount,
           details: found.details.join("\n"),
+          failureIds: found.failureIds ?? [],
           quietItems: found.quietItems,
           gates: gatesTracked,
         };
@@ -496,7 +500,7 @@ workflow(
       ? `Watchdog [${triage.severity}, suggests ${triage.action}]: ${deterministic}`
       : `Watchdog (triage unavailable): ${deterministic}`;
     // Equal counts can describe different faults. Keep the full evidence out of the card.
-    const fingerprint = alertFingerprint(deterministic, found.details);
+    const fingerprint = alertFingerprint(deterministic, found.details, check.failureIds);
     const thread = yield* watchdogHelpers.resolveThread();
     const watchdogOwner = { run: "watchdog-hourly", threadId: thread.threadId, threadSource: thread.source };
     // The Coordinator notice for this card goes through deliverNotice, the one notice path (Trust 2.2a, row A3). The card itself opens with notify: false, so there is one send and no second notice.
@@ -585,6 +589,10 @@ export function legacySkipReason(shown: unknown, fingerprint: string): string | 
   if (run.status !== "waiting") return "run no longer waiting";
   const saved: unknown = steps.find(s => s?.name === "scan-recent-logs")?.result;
   if (!isRecord(saved) || typeof saved.details !== "string") throw Error("missing scan details");
+  const { failureIds = [] } = saved;
+  if (!Array.isArray(failureIds) || failureIds.some(id => typeof id !== "string" || !id.trim())) {
+    throw Error("invalid scan failureIds");
+  }
   // Older journals can omit optional counts. A present but invalid count makes the scan unreadable.
   const count = (key: string, fallback?: number): number => {
     const value = saved[key] === undefined ? fallback : saved[key];
@@ -621,5 +629,5 @@ export function legacySkipReason(shown: unknown, fingerprint: string): string | 
     threadCheckStreak: 0, threadsInfo: "", stewardsInfo: "", sourceStatus: "",
     quietInfo: "", quietThreads: 0, quietToJudge: 0, quietItems: [], quietLeft: [],
   };
-  if (alertFingerprint(summarizeCandidates(found), found.details) !== fingerprint) return "different scan";
+  if (alertFingerprint(summarizeCandidates(found), found.details, failureIds) !== fingerprint) return "different scan";
 }

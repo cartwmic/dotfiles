@@ -88,8 +88,39 @@ const original = key('2 source errors', ['a','b']);
 same(key('2 source errors', ['b','a']), original, 'order does not identify a fault');
 same(key('2 workflow failures', ['a','b']) === original, false, 'different signals');
 same(key('2 source errors', ['a','c']) === original, false, 'different evidence');
+same(key('2 source errors', ['a','b'], []), original, 'empty failure IDs preserve old fingerprints');
+same(key('two failures', [], ['x','y']), key('two failures', [], ['y','x']), 'failure order is irrelevant');
 console.log(JSON.stringify({ok:true}));
 """)
+
+    def test_distinct_private_failure_details_open_separate_cards_while_waiting(self):
+        run_harness("watchdog-private-failures", WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+script.suspendAt = name => name === 'watchdog-alert';
+const before = sends().length;
+const failure = {workflow:'change',stage:'end',outcome:'turn-failed',utc:iso(1000)};
+writeJsonl(wfLog, [{...failure,detail:'private-first'}]);
+const first = await runUntilSuspended(WD, {});
+same(first.suspended, true, 'first failure waits');
+const card = script.openCards[0];
+fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:first.runId,name:card.name,request:card.opts}]));
+fs.appendFileSync(wfLog, JSON.stringify({...failure,detail:'private-second'})+'\n');
+const second = await runUntilSuspended(WD, {});
+same(second.suspended, true, 'different failure also waits');
+same(scans().map(r => r.workflowFailures), [1,1], 'each failure counted once');
+same(script.openCards.map(c => c.name), ['watchdog-alert','watchdog-alert'], 'two cards');
+same(sends().slice(before).map(s => s.args[2]), ['coord-thread','coord-thread'], 'two notices');
+const other = script.openCards[1];
+same(other.opts.title, card.opts.title, 'same public description');
+same(other.opts.data.fingerprint === card.opts.data.fingerprint, false, 'different failure identities');
+const scan = script.journal['scan-recent-logs'];
+same(scan.failureIds, [require('node:crypto').createHash('sha256').update('change|end|turn-failed|private-second').digest('hex')],
+  'only the newly counted failure is journaled');
+const output = [script.openCards,scan,logRows().filter(r => r.workflow === WD),sends().slice(before)];
+same(JSON.stringify(output).includes('private-'), false, 'watchdog output excludes private details');
+""" + WATCHDOG_END)
 
     def test_waiting_alert_suppresses_only_matching_wake_and_card_until_expiry(self):
         run_harness("waiting-watchdog-alert", WATCHDOG_SETUP + r"""
@@ -222,6 +253,11 @@ const original = {enabled:true, errorsLastHour:0, workflowFailures:1, crashedRun
 const fingerprint = watchdogMod.alertFingerprint('1 workflow failure in the latest watchdog scan', ['failure']);
 const compare = result => watchdogMod.legacySkipReason({run:waiting,steps:[{name:'scan-recent-logs',result}]}, fingerprint);
 same(compare(original), undefined, 'old scans omit optional counts');
+for (const failureIds of [undefined,[]]) same(compare({...original,failureIds}), undefined, 'no failure IDs');
+same(compare({...original,failureIds:['other']}), 'different scan', 'saved failure IDs affect matching');
+for (const failureIds of [null,'bad',{},[1],[''],['  ']]) {
+  assert.throws(() => compare({...original,failureIds}), /failureIds/);
+}
 for (const bad of [null,[],42,{...original,details:42}]) assert.throws(() => compare(bad), /scan details/);
 const required = Object.keys(original).filter(key => typeof original[key] === 'number');
 const optional = ['mainAlerts','stalledThreads','threadCheckFailures','orphanSubagents','stewardFaults',

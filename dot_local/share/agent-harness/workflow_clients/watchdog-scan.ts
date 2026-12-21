@@ -33,6 +33,7 @@ export interface Candidates {
   mainAlerts: number;
   agentCheckErrors: number;
   workflowFailures: number;
+  failureIds?: string[];
   crashedRuns: number;
   // Not sent to triage and not part of the candidate count (they are already in workflowFailures): a notice that could not be delivered, or a run with no Coordinator thread to tell. The `[info]` guard never silences these.
   notifyFailures: number;
@@ -270,9 +271,10 @@ function pruneFailures(alerted: Alerted, now: number): void {
 // What makes two failure rows the same failure: workflow, stage, outcome and detail, with no time and no run. A row with no detail therefore matches every run of that workflow with the same stage and outcome.
 const failureKey = (row: Record<string, unknown>): string => `${row.workflow ?? ""}|${row.stage ?? ""}|${row.outcome ?? ""}|${row.detail ?? ""}`;
 // With `once`, a row already counted by an earlier scan (its key is in `alerted.rows`) is skipped, so the overlap between two scans does not count it twice.
-function scanJsonl(file: string, cutoff: number, isCandidate: (row: Record<string, unknown>) => boolean, describe: (row: Record<string, unknown>) => string, once?: { alerted: Alerted; prefix: string; repeatKey?: (row: Record<string, unknown>) => string }): { count: number; details: string[] } {
+function scanJsonl(file: string, cutoff: number, isCandidate: (row: Record<string, unknown>) => boolean, describe: (row: Record<string, unknown>) => string, once?: { alerted: Alerted; prefix: string; repeatKey?: (row: Record<string, unknown>) => string }): { count: number; details: string[]; failureIds: string[] } {
   let count = 0;
   const details: string[] = [];
+  const failureIds: string[] = [];
   for (const line of readLines(file)) {
     let row: Record<string, unknown>;
     try {
@@ -284,16 +286,19 @@ function scanJsonl(file: string, cutoff: number, isCandidate: (row: Record<strin
     if (rowTime(row) >= cutoff && isCandidate(row)) {
       if (once && !firstSight(once.alerted, `${once.prefix}|${row.utc}|${row.workflow ?? ""}|${row.stage ?? ""}|${row.outcome ?? ""}|${row.detail ?? ""}`, rowTime(row))) continue;
       if (once?.repeatKey) {
-        const key = `${once.prefix}|${once.repeatKey(row)}`;
+        const identity = once.repeatKey(row);
+        const key = `${once.prefix}|${identity}`;
         const seen = once.alerted.failures[key];
         once.alerted.failures[key] = String(seen === undefined ? rowTime(row) : Math.max(Number(seen) || 0, rowTime(row)));
         if (seen !== undefined) continue; // the same failure as one already alerted: refreshed, not counted
+        // Preserve the scanner's distinction without copying private failure details into the journal.
+        failureIds.push(createHash("sha256").update(identity).digest("hex"));
       }
       count += 1;
       details.push(describe(row));
     }
   }
-  return { count, details };
+  return { count, details, failureIds: failureIds.sort() };
 }
 
 // A trace line's time in ms: T3's spans carry nanosecond timestamps; a plain ISO `utc`/`timestamp` is accepted too.
@@ -1951,6 +1956,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
         { alerted, prefix: "failure", repeatKey: failureKey },
       );
       found.workflowFailures = r.count;
+      if (r.failureIds.length) found.failureIds = r.failureIds;
       found.details.push(...r.details);
     }
   } catch (err) {
