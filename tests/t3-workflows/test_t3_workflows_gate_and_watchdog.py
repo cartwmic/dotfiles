@@ -11,6 +11,29 @@ import node_worker  # noqa: E402
 from harness_lib import WATCHDOG, WATCHDOG_SETUP, WATCHDOG_END, run_harness, workflow_source  # noqa: E402
 
 
+WATCHDOG_FAILURE_IDS = WATCHDOG_SETUP + r"""
+reset();
+const {summarizeCandidates} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const now = Date.now();
+const scan = () => watchdogMod.scanCandidates(now);
+function distinctFailures(counter, ...ticks) {
+  const summary = summarizeCandidates(ticks[0]);
+  const ids = new Set(), fingerprints = new Set();
+  for (const tick of ticks) {
+    same([tick[counter],tick.details.length,tick.failureIds?.length], [1,1,1], counter+' counted once');
+    same(summarizeCandidates(tick), summary, counter+' identical summary');
+    same(tick.details, ticks[0].details, counter+' identical public evidence');
+    same(/^[a-f0-9]{64}$/.test(tick.failureIds[0]), true, counter+' hashed ID');
+    ids.add(tick.failureIds[0]);
+    fingerprints.add(watchdogMod.alertFingerprint(summary, tick.details, tick.failureIds));
+  }
+  same(ids.size, ticks.length, counter+' distinct failure IDs');
+  same(fingerprints.size, ticks.length, counter+' distinct fingerprints');
+  same(JSON.stringify([ticks,logRows(),sends()]).includes('private-'), false, counter+' keeps hidden evidence private');
+}
+"""
+
+
 class T3WorkflowsTests(unittest.TestCase):
     # 35 s alone, one Node run of the whole watchdog scenario. CI's fast job sets FAST_LANE_SKIP_WATCHDOG=1 and skips it (dotfiles#1941); the full lane (scripts/ci-par.py, CRASH_ID) and a
     # direct run leave it unset and run it, and a PR that changes the watchdog's files runs it in its own ci.yml step.
@@ -112,8 +135,44 @@ same(key('2 workflow failures', ['a','b']) === original, false, 'different signa
 same(key('2 source errors', ['a','c']) === original, false, 'different evidence');
 same(key('2 source errors', ['a','b'], []), original, 'empty failure IDs preserve old fingerprints');
 same(key('two failures', [], ['x','y']), key('two failures', [], ['y','x']), 'failure order is irrelevant');
+same(key('one failure', ['a'], ['x']) === key('one failure', ['a'], ['y']), false, 'different failure ID');
+same(key('one failure', ['a'], ['x']) === key('one failure', ['a'], []), false, 'missing failure ID');
 console.log(JSON.stringify({ok:true}));
 """)
+
+    def test_stalled_thread_failure_ids_distinguish_runs_on_the_same_thread(self):
+        run_harness("watchdog-stalled-run-ids", WATCHDOG_FAILURE_IDS + r"""
+const stalled = runId => {
+  makeT3Db(t3DbFile, {threads:[{id:'chat-stuck',ago:45.5}], runs:[{id:runId,thread:'chat-stuck'}]});
+  return scan();
+};
+distinctFailures('stalledThreads', await stalled('private-run-a'), await stalled('private-run-b'));
+""" + WATCHDOG_END)
+
+    def test_liveness_failure_ids_distinguish_owner_evidence_and_destination(self):
+        run_harness("watchdog-liveness-ids", WATCHDOG_FAILURE_IDS + r"""
+process.env.WATCHDOG_T3_BIN = fakeBin('idle-thread', `echo '{"thread":{"settled":true}}'`);
+const flagged = (owner, dest) => {
+  process.env.AGENT_COORDINATOR_THREAD_ID = dest;
+  process.env.WATCHDOG_LEDGER_BIN = fakeBin('ledger', `case "$2" in
+    workstreams) echo '[{"name":"waiting","pane":"t3:${owner}"}]' ;;
+    asks) echo '[]' ;;
+  esac`);
+  return scan();
+};
+distinctFailures('livenessFlagged', await flagged('private-a','coord-a'),
+  await flagged('private-b','coord-a'), await flagged('private-b','coord-b'));
+""" + WATCHDOG_END)
+
+    def test_trace_failure_ids_distinguish_span_and_time_for_the_same_name(self):
+        run_harness("watchdog-trace-ids", WATCHDOG_FAILURE_IDS + r"""
+const crash = (spanId, at) => {
+  fs.writeFileSync(tracePath, span(defectFailure, 1000, {spanId,endTimeUnixNano:String(BigInt(at)*1000000n)}));
+  return scan();
+};
+distinctFailures('traceErrors', await crash('private-a',now-1000),
+  await crash('private-b',now-1000), await crash('private-b',now-500));
+""" + WATCHDOG_END)
 
     def test_distinct_private_failure_details_open_separate_cards_while_waiting(self):
         run_harness("watchdog-private-failures", WATCHDOG_SETUP + r"""
