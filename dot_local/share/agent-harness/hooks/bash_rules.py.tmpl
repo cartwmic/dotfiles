@@ -2646,6 +2646,32 @@ def _rsync_copies(args, *, from_pipe):
     return len(flags.positional) > 1 or any(len(_brace_variants(arg)) > 1 for arg in flags.positional)
 
 
+def _literal_escapes(text):
+    return re.sub(r"""\\(?:[abfnrtv\\'"]|[0-3][0-7]{2}|x[0-9a-fA-F]{2})""",
+                  lambda m: m[0].encode("ascii").decode("unicode_escape"), text)
+
+
+def _literal_printf(args):
+    """Repeat a literal printf format while it consumes arguments. Only %b expands escapes in a value."""
+    if args[0] == "--":
+        args = args[1:]
+    if not args:
+        return ""
+    parts = re.split(r"(%[sb%])", _literal_escapes(args[0]))
+    output, index = [], 1
+    while True:
+        start = index
+        for part in parts:
+            if part in ("%s", "%b"):
+                value = args[index] if index < len(args) else ""
+                output.append(_literal_escapes(value) if part == "%b" else value)
+                index += 1
+            else:
+                output.append("%" if part == "%%" else part)
+        if index == start or index >= len(args):
+            return "".join(output)
+
+
 def _literal_stdin(scan, index, stdin, tokens):
     """Read literal input from this command's redirects or its pipe, without running the shell."""
     if stdin == ("data",):
@@ -2656,8 +2682,7 @@ def _literal_stdin(scan, index, stdin, tokens):
                 value = tokens[i + 1]
                 # Scan strips the quotes from $'...' but leaves the dollar and escaped line breaks.
                 if value.startswith("$") and "$'" in scan.text:
-                    return re.sub(r"""\\(?:[abfnrtv\\'"]|[0-3][0-7]{2}|x[0-9a-fA-F]{2})""",
-                                  lambda m: m[0].encode("ascii").decode("unicode_escape"), value[1:])
+                    return _literal_escapes(value[1:])
                 return value
     if stdin is not None or not index or _join(scan, index) not in PIPE_JOINS:
         return ""
@@ -2670,9 +2695,7 @@ def _literal_stdin(scan, index, stdin, tokens):
     if name == "echo":
         return " ".join(args)
     if name == "printf" and args:
-        if args[0] in ("%s", "%s\n", r"%s\n"):
-            return "\n".join(args[1:])
-        return args[0].replace(r"\n", "\n")
+        return _literal_printf(args)
     return ""
 
 
@@ -2693,10 +2716,19 @@ def _sqlite_statements(text):
         yield statement
 
 
-def _sqlite_copies(sql, words, pipeline):
+def _sqlite_flags(args):
+    # SQLite accepts both -cmd and --cmd, including options after the database name.
+    return normalise([("sqlite3", "")], [re.sub(r"^-(?!-)", "--", a) for a in args])
+
+
+def _sqlite_copies(argv, words, pipeline, stdin=""):
     """A backup writes its own file. A dump needs an output directive, a redirect or a pipeline that saves it."""
-    dump = output = False
-    for text in sql:
+    flags = _sqlite_flags(argv)
+    # Only SQL can consume .once, never the database filename or another option.
+    sql = flags.positional[1:] or [stdin]
+    dump = False
+    output = None
+    for text in flags.values("cmd") + sql:
         for command, *args in _sqlite_statements(text):
             if command == "vacuum" and "into" in args[:2]:  # Optional schema before INTO.
                 return True
@@ -2704,17 +2736,18 @@ def _sqlite_copies(sql, words, pipeline):
                 return True
             if command == ".dump":
                 dump = True
-                if args and args[0] == ">":  # Scan keeps .dump>file in one word.
+                if output or (args and args[0] == ">"):  # Scan keeps .dump>file in one word.
                     return True
-            if command in (".output", ".once") and args:
-                output = True
-    return dump and (output or _copy_output(words) or _copy_pipe_target(pipeline, dump=True))
+            if command in (".output", ".once"):
+                output = command if args and args != ["stdout"] else None
+            elif output == ".once":
+                output = None
+    return dump and (_copy_output(words) or _copy_pipe_target(pipeline, dump=True))
 
 
 def _sqlite_imports_dump(args):
     """SQLite consumes the piped dump only when it has no SQL arguments after the database."""
-    # SQLite accepts both -cmd and --cmd, including options after the database name.
-    flags = normalise([("sqlite3", "")], [re.sub(r"^-(?!-)", "--", a) for a in args])
+    flags = _sqlite_flags(args)
     if flags.has("readonly") or len(flags.positional) != 1:
         return False
     db = flags.positional[0]
@@ -2745,7 +2778,7 @@ def _sqlite_stdin_copy(scan):
         argv, stdin, tokens = _scan_command(raw)
         if argv and _base(argv[0]) == "sqlite3" and any(STATE_FILE.search(a) for a in argv[1:]):
             literal = _literal_stdin(scan, index, stdin, tokens)
-            if literal and _sqlite_copies([*argv[1:], literal], argv + tokens, _scan_pipe(scan, index + 1)):
+            if literal and _sqlite_copies(argv[1:], argv + tokens, _scan_pipe(scan, index + 1), literal):
                 return True
     return False
 
