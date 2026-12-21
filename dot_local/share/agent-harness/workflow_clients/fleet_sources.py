@@ -178,7 +178,7 @@ def normalize_prs(raw_prs):
         if not isinstance(pr, dict):
             continue
         num = pr.get("number")
-        if not isinstance(num, int) or num <= 0:
+        if type(num) is not int or num <= 0:
             continue
         snap = pr.get("snapshot") if isinstance(pr.get("snapshot"), dict) else {}
         state = snap.get("state")
@@ -230,83 +230,55 @@ def parse_unsent_fyis(state_md_text):
     return items
 
 
-def parse_actions_lines(lines, cutoff=None):
-    """Parse coordinator/actions.jsonl terminal `stage=result` records.
+def parse_actions_lines(lines, cutoff=None, *, include_refusals=True):
+    """Count the newest valid result per (run, change_id, action), even when run is absent.
 
-    Counts `land` (`merged`/`refused`) and `owner-override` (`approved`) receipts once per
-    (change_id, action). Retains repo-qualified merge timestamps so an older refusal appearing
-    later in file order can never overwrite or restore a refusal cleared by a newer merge.
+    Both modes count refusals in the window. Only fleet-view needs unresolved
+    refusals from before the cutoff to annotate open PRs.
     """
-    merged = []
-    refused = []
-    latest_merge_dt = {}
-    latest_refusal = {}
-    seen_terminal = set()
+    terminal = {}
     for line in lines:
-        if not line:
-            continue
         try:
             row = json.loads(line)
-        except ValueError:
+        except (ValueError, TypeError):
             continue
         if not isinstance(row, dict) or row.get("stage") != "result":
             continue
-        action = row.get("action")
-        if action not in ("land", "owner-override"):
+        action, outcome = row.get("action"), row.get("outcome")
+        if not ((action == "land" and outcome in ("merged", "refused"))
+                or (action == "owner-override" and outcome == "approved")):
             continue
-        outcome = row.get("outcome")
-        key = (row.get("change_id"), action)
-        if key in seen_terminal:
-            continue
-        seen_terminal.add(key)
         ts = parse_time(row.get("ts"))
-        repo = str(row.get("repo") or "")
-        raw_prs = row.get("prs")
-        prs = [p for p in raw_prs if isinstance(p, int)] if isinstance(raw_prs, list) else []
-        rec = {
-            "ts": row.get("ts") or "",
-            "dt": ts,
-            "change_id": row.get("change_id") or "",
-            "run": row.get("run") or "",
-            "action": action,
-            "outcome": outcome or "",
-            "repo": repo,
-            "prs": prs,
+        if ts is None or (not include_refusals and cutoff is not None and ts < cutoff):
+            continue
+        run, change = str(row.get("run") or ""), str(row.get("change_id") or "")
+        key = (run, change, action)
+        if key in terminal and terminal[key]["dt"] >= ts:
+            continue
+        prs = row.get("prs")
+        terminal[key] = {
+            "ts": row["ts"], "dt": ts, "change_id": change, "run": run,
+            "action": action, "outcome": outcome, "repo": str(row.get("repo") or ""),
+            "prs": [p for p in prs if type(p) is int] if isinstance(prs, list) else [],
             "merge_sha": str(row.get("merge_sha") or ""),
             "failed_stage": str(row.get("failed_stage") or ""),
             "reason": str(row.get("reason") or ""),
         }
-        in_window = cutoff is None or (ts is not None and ts >= cutoff)
-        if (action == "land" and outcome == "merged") or (action == "owner-override" and outcome == "approved"):
-            if in_window:
-                merged.append(rec)
-            for pr in prs:
-                pr_key = (repo, pr)
-                prev_m = latest_merge_dt.get(pr_key)
-                if ts is not None and (prev_m is None or ts >= prev_m):
-                    latest_merge_dt[pr_key] = ts
-                prev_r = latest_refusal.get(pr_key)
-                if prev_r is not None and ts is not None and (prev_r["dt"] is None or ts >= prev_r["dt"]):
-                    latest_refusal.pop(pr_key, None)
-        elif action == "land" and outcome == "refused":
-            if in_window:
-                refused.append(rec)
-            for pr in prs:
-                pr_key = (repo, pr)
-                merge_dt = latest_merge_dt.get(pr_key)
-                if merge_dt is not None and (ts is None or ts <= merge_dt):
-                    continue
-                prev = latest_refusal.get(pr_key)
-                if prev is None or (ts is not None and (prev["dt"] is None or ts >= prev["dt"])):
+
+    merged, refused, latest_refusal = [], [], {}
+    # Replay chronologically, clearing a refusal when a merge has the same timestamp.
+    for rec in sorted(terminal.values(), key=lambda r: (r["dt"], r["outcome"] != "refused")):
+        is_refusal = rec["outcome"] == "refused"
+        if cutoff is None or rec["dt"] >= cutoff:
+            (refused if is_refusal else merged).append(rec)
+        if include_refusals:
+            for pr in rec["prs"]:
+                pr_key = (rec["repo"], pr)
+                if is_refusal:
                     latest_refusal[pr_key] = rec
-    epoch = datetime.min.replace(tzinfo=timezone.utc)
-    merged.sort(key=lambda r: r["dt"] or epoch, reverse=True)
-    refused.sort(key=lambda r: r["dt"] or epoch, reverse=True)
-    return {
-        "merged": merged,
-        "refused": refused,
-        "latest_refusal": latest_refusal,
-    }
+                else:
+                    latest_refusal.pop(pr_key, None)
+    return {"merged": merged[::-1], "refused": refused[::-1], "latest_refusal": latest_refusal}
 
 
 def parse_workflow_alerts(lines, cutoff=None):
@@ -341,24 +313,34 @@ def parse_workflow_alerts(lines, cutoff=None):
     return alerts
 
 
+def format_receipt_line(rec):
+    """One landed PR or approved override, shared by the two Markdown views."""
+    nums = ", ".join("#%d" % p for p in rec["prs"]) or rec["change_id"][:8]
+    label = rec["repo"] + " " if rec["repo"] else ""
+    sha = " (`%s`)" % rec["merge_sha"][:8] if rec["merge_sha"] else ""
+    kind = "override" if rec["action"] == "owner-override" else "merged"
+    return "- %s %s%s%s" % (kind, label, nums, sha)
+
+
+def digest_is_quiet(cutoff, *, landed, refused, closed_leads, decisions, alerts, fyis, state_mtime=None):
+    """Old notes alone never trigger a new digest."""
+    fresh_notes = fyis and (state_mtime is None or state_mtime >= cutoff.timestamp())
+    return not (landed or refused or closed_leads or decisions or alerts or fresh_notes)
+
+
 def format_digest(since_label, cutoff, now, *, landed, refused, closed_leads, decisions, alerts, fyis, state_mtime=None):
     """Format a concise, mobile-friendly deterministic digest. Quiet on zero signal."""
+    if digest_is_quiet(cutoff, landed=landed, refused=refused, closed_leads=closed_leads, decisions=decisions,
+                       alerts=alerts, fyis=fyis, state_mtime=state_mtime):
+        return "Nothing new since %s.\n" % since_label
     mtime_dt = datetime.fromtimestamp(state_mtime, tz=timezone.utc) if state_mtime is not None else None
     state_older = mtime_dt is not None and mtime_dt < cutoff
-    has_fresh_fyis = bool(fyis) and not state_older
-    if not (landed or refused or closed_leads or decisions or alerts or has_fresh_fyis):
-        return "Nothing new since %s.\n" % since_label
-    header_ts = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    header_ts = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     out = ["**Digest since %s** (%s)" % (since_label, header_ts)]
     if landed or refused:
         out.append("")
         out.append("**PRs (%d landed · %d refused)**" % (len(landed), len(refused)))
-        for rec in landed:
-            nums = ", ".join("#%d" % p for p in rec["prs"]) or rec["change_id"][:8]
-            label = rec["repo"] + " " if rec["repo"] else ""
-            sha = " (`%s`)" % rec["merge_sha"][:8] if rec["merge_sha"] else ""
-            kind = "override" if rec["action"] == "owner-override" else "merged"
-            out.append("- %s %s%s%s" % (kind, label, nums, sha))
+        out.extend(format_receipt_line(rec) for rec in landed)
         # Group repeated refusals by PR so one stuck PR does not hide others on mobile.
         grouped_refused = []
         seen_refused = {}
@@ -484,16 +466,22 @@ def _environment_id(db_path):
     return value if re.fullmatch(r"[A-Za-z0-9._:-]+", value) else ""
 
 
+def _thread_link(env_id, thread_id):
+    return "t3-thread://v2/%s/%s" % (env_id, thread_id) if env_id else ""
+
+
 def _thread_dict(thread_id, project_id, title, provider_instance_id, created_at, updated_at, payload, workspace_root, status, env_id=""):
     settled_at = payload.get("settledAt")
     prs = normalize_prs(payload.get("pullRequests"))
-    link = "t3-thread://v2/%s/%s" % (env_id, thread_id) if env_id else ""
+    count = payload.get("openPullRequestCount")
+    if type(count) is not int or count < 0:
+        count = 0
     return {
         "threadId": thread_id,
         "projectId": project_id or "",
         "workspaceRoot": workspace_root or "",
         "title": title or payload.get("title") or thread_id,
-        "link": link,
+        "link": _thread_link(env_id, thread_id),
         "status": status or "completed",
         "providerInstanceId": provider_instance_id or payload.get("providerInstanceId") or "",
         "parentThreadId": (payload.get("lineage") or {}).get("parentThreadId") if isinstance(payload.get("lineage"), dict) else None,
@@ -501,7 +489,7 @@ def _thread_dict(thread_id, project_id, title, provider_instance_id, created_at,
         "settled": bool(settled_at),
         "settledAt": settled_at,
         "pullRequests": prs,
-        "openPullRequestCount": sum(1 for p in prs if p["state"] == "open"),
+        "openPullRequestCount": max(count, sum(1 for p in prs if p["state"] == "open")),
         "pendingBackgroundTasks": payload.get("pendingBackgroundTasks") or [],
         "blockedOnThreadWait": bool(payload.get("blockedOnThreadWait")),
         "createdAt": created_at or payload.get("createdAt"),
@@ -521,6 +509,9 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
         proj_sql = "LEFT JOIN projection_projects p ON p.project_id = t.project_id" if has_projects else ""
         proj_col = "p.workspace_root" if has_projects else "NULL"
 
+        # Match T3's active-shell expression index so SQLite can filter on
+        # settledAt without decoding every thread payload on every check-in.
+        settled_at = "CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.settledAt') END"
         unsettled_rows = []
         if include_open:
             unsettled_rows = con.execute(
@@ -530,7 +521,7 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                 FROM orchestration_v2_projection_threads t
                 {proj_sql}
                 WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
-                  AND json_extract(t.payload_json, '$.settledAt') IS NULL
+                  AND ({settled_at}) IS NULL
                 ORDER BY t.updated_at DESC
                 """
             ).fetchall()
@@ -543,9 +534,8 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
             FROM orchestration_v2_projection_threads t
             {proj_sql}
             WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
-              AND json_extract(t.payload_json, '$.settledAt') IS NOT NULL
-              AND julianday(json_extract(t.payload_json, '$.settledAt')) >= julianday(?)
-            ORDER BY julianday(json_extract(t.payload_json, '$.settledAt')) DESC
+              AND julianday({settled_at}) >= julianday(?)
+            ORDER BY julianday({settled_at}) DESC
             """,
             (cutoff_iso,),
         ).fetchall()
@@ -556,6 +546,7 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
         threads = []
         closed_leads = []
         last_messages = {}
+        other_threads = {}
 
         def ingest(rows, dest, want_status):
             for tid, pid, title, prov, cat, uat, pj, wroot in rows:
@@ -564,6 +555,9 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                 except ValueError:
                     continue
                 if not is_lead_thread(tid, payload, coordinator_id=coordinator_id, steward_ids=steward_ids):
+                    if include_runs and want_status:
+                        # A run can report to a non-lead. Keep its label without reading messages.
+                        other_threads[tid] = {"title": title, "link": _thread_link(env_id, tid)}
                     continue
                 status = _latest_run_status(con, tid) if (want_status and has_runs_tbl) else "completed"
                 dest.append(_thread_dict(tid, pid, title, prov, cat, uat, payload, wroot, status, env_id=env_id))
@@ -632,7 +626,7 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                             obj = json.loads(sres or "{}")
                         except ValueError:
                             obj = {}
-                        if isinstance(obj, dict) and obj.get("threadId"):
+                        if isinstance(obj, dict) and isinstance(obj.get("threadId"), str) and obj["threadId"]:
                             run_threads[rid] = obj["threadId"]
 
         if include_runs and _table_exists(con, "workflow_waits"):
@@ -684,6 +678,7 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
 
         return {
             "threads": threads,
+            "other_threads": other_threads,
             "closed_leads": closed_leads,
             "active_runs": active_runs,
             "changes_ended": changes_ended,
@@ -697,19 +692,22 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
         con.close()
 
 
-def read_actions(actions_path, cutoff=None):
-    """Read actions.jsonl. Returns (parsed_dict, error_or_None). Missing file is empty; unreadable file returns an error."""
+def read_actions(actions_path, cutoff=None, *, include_refusals=True):
+    """Read the digest window or the full history needed for open PR annotations."""
     path = Path(actions_path)
     try:
-        text = path.read_text(encoding="utf-8")
+        if not include_refusals and cutoff is not None:
+            lines = _tail_lines(path, cutoff, ts_keys=("ts", "utc"))
+            return parse_actions_lines(lines, cutoff, include_refusals=False), None
+        with path.open(encoding="utf-8") as lines:
+            return parse_actions_lines(lines, cutoff, include_refusals=include_refusals), None
     except FileNotFoundError:
-        return parse_actions_lines([], cutoff), None
+        return parse_actions_lines([]), None
     except (OSError, UnicodeDecodeError) as error:
-        return parse_actions_lines([], cutoff), "actions.jsonl: %s" % error
-    return parse_actions_lines(text.splitlines(), cutoff), None
+        return parse_actions_lines([]), "actions.jsonl: %s" % error
 
 
-def _tail_lines(path, cutoff=None, chunk_size=262144):
+def _tail_lines(path, cutoff=None, chunk_size=262144, *, ts_keys=("utc", "ts")):
     """Read lines from an append-only UTC JSONL file, stopping once past cutoff."""
     with open(path, "rb") as handle:
         handle.seek(0, os.SEEK_END)
@@ -734,7 +732,9 @@ def _tail_lines(path, cutoff=None, chunk_size=262144):
                     obj = json.loads(raw)
                 except ValueError:
                     continue
-                ts = parse_time(obj.get("utc") or obj.get("ts")) if isinstance(obj, dict) else None
+                if not isinstance(obj, dict):
+                    continue
+                ts = parse_time(obj.get(ts_keys[0]) or obj.get(ts_keys[1]))
                 if ts is not None:
                     if ts < cutoff:
                         out = []

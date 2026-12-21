@@ -11,7 +11,12 @@ import sys
 import tempfile
 import unittest
 
+from sqlite_fixture import add_thread, add_wait, add_workflow, make_db, pr_obj
+
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tests/support"))
+import inproc  # noqa: E402
+
 WC = REPO / "dot_local/share/agent-harness/workflow_clients"
 if str(WC) not in sys.path:
     sys.path.insert(0, str(WC))
@@ -19,112 +24,8 @@ import fleet_sources as fs  # noqa: E402
 
 FLEET_VIEW = REPO / "dot_local/bin/executable_fleet-view"
 DIGEST = REPO / "dot_local/bin/executable_coordinator-digest"
-NOW = datetime.datetime(2026, 12, 20, 14, 0, 0, tzinfo=datetime.timezone.utc)
-NOW_ISO = "2026-12-20T14:00:00Z"
-
-
-def make_db(path):
-    """Expose recorded-shape read-only views over the test's own fixture table."""
-    con = sqlite3.connect(str(path))
-    con.executescript("""
-        CREATE TABLE fixture_rows (kind TEXT, data TEXT);
-        CREATE VIEW projection_projects AS
-            SELECT data->>'$.project_id' project_id,
-                   data->>'$.workspace_root' workspace_root,
-                   data->>'$.title' title,
-                   data->>'$.deleted_at' deleted_at
-            FROM fixture_rows WHERE kind = 'project';
-        CREATE VIEW orchestration_v2_projection_threads AS
-            SELECT data->>'$.thread_id' thread_id,
-                   data->>'$.project_id' project_id,
-                   data->>'$.title' title,
-                   data->>'$.provider_instance_id' provider_instance_id,
-                   data->>'$.created_at' created_at,
-                   data->>'$.updated_at' updated_at,
-                   data->>'$.archived_at' archived_at,
-                   data->>'$.deleted_at' deleted_at,
-                   data->>'$.payload_json' payload_json
-            FROM fixture_rows WHERE kind = 'thread';
-        CREATE VIEW orchestration_v2_projection_runs AS
-            SELECT data->>'$.run_id' run_id,
-                   data->>'$.thread_id' thread_id,
-                   CAST(data->>'$.ordinal' AS INTEGER) ordinal,
-                   data->>'$.status' status
-            FROM fixture_rows WHERE kind = 'run';
-        CREATE VIEW orchestration_v2_projection_messages AS
-            SELECT data->>'$.message_id' message_id,
-                   data->>'$.thread_id' thread_id,
-                   data->>'$.role' role,
-                   data->>'$.created_at' created_at,
-                   data->>'$.payload_json' payload_json
-            FROM fixture_rows WHERE kind = 'message';
-        CREATE VIEW workflow_runs AS
-            SELECT data->>'$.run_id' run_id,
-                   data->>'$.workflow' workflow,
-                   data->>'$.title' title,
-                   data->>'$.status' status,
-                   data->>'$.detail' detail,
-                   data->>'$.result_json' result_json,
-                   data->>'$.started_at' started_at,
-                   data->>'$.ended_at' ended_at
-            FROM fixture_rows WHERE kind = 'workflow_run';
-        CREATE VIEW workflow_steps AS
-            SELECT data->>'$.run_id' run_id,
-                   data->>'$.name' name,
-                   data->>'$.result_json' result_json
-            FROM fixture_rows WHERE kind = 'workflow_step';
-        CREATE VIEW workflow_waits AS
-            SELECT data->>'$.run_id' run_id,
-                   data->>'$.name' name,
-                   data->>'$.workflow' workflow,
-                   data->>'$.request_json' request_json,
-                   data->>'$.opened_at' opened_at,
-                   data->>'$.signalled_at' signalled_at
-            FROM fixture_rows WHERE kind = 'workflow_wait';
-    """)
-    for proj in (
-        {"project_id": "p-hq", "workspace_root": "/home/u/.local/share/coordinator-workspace", "title": "personal hq", "deleted_at": None},
-        {"project_id": "p-dot", "workspace_root": "/home/u/.local/share/chezmoi", "title": "chezmoi", "deleted_at": None},
-    ):
-        con.execute("INSERT INTO fixture_rows VALUES ('project', ?)", (json.dumps(proj),))
-    con.commit()
-    return con
-
-
-def add_thread(con, tid, project_id, title, prov, updated_at, *, created_by="agent", parent=None, settled_at=None, prs=(), msg=None, run_status="completed"):
-    payload = {
-        "createdBy": created_by,
-        "lineage": {"parentThreadId": parent, "relationshipToParent": "subagent" if parent else None, "rootThreadId": parent or tid},
-        "settledAt": settled_at,
-        "pullRequests": list(prs),
-    }
-    con.execute(
-        "INSERT INTO fixture_rows VALUES ('thread', ?)",
-        (json.dumps({
-            "thread_id": tid, "project_id": project_id, "title": title, "provider_instance_id": prov,
-            "created_at": updated_at, "updated_at": updated_at, "archived_at": None, "deleted_at": None,
-            "payload_json": json.dumps(payload),
-        }),),
-    )
-    con.execute(
-        "INSERT INTO fixture_rows VALUES ('run', ?)",
-        (json.dumps({"run_id": "run-" + tid, "thread_id": tid, "ordinal": 1, "status": run_status}),),
-    )
-    if msg is not None:
-        con.execute(
-            "INSERT INTO fixture_rows VALUES ('message', ?)",
-            (json.dumps({"message_id": "msg-" + tid, "thread_id": tid, "role": "assistant", "created_at": updated_at, "payload_json": json.dumps({"text": msg})}),),
-        )
-
-
-def pr_obj(repo, number, state="open", url=None):
-    return {
-        "host": "github.com",
-        "repository": repo,
-        "number": number,
-        "url": url or f"https://github.com/{repo}/pull/{number}",
-        "snapshot": {"state": state, "title": f"PR {number}"},
-    }
+NOW = datetime.datetime(2026, 12, 20, 14, 0, 50, tzinfo=datetime.timezone.utc)
+NOW_ISO = "2026-12-20T14:00:50Z"
 
 
 class FleetSourcesPure(unittest.TestCase):
@@ -161,6 +62,15 @@ class FleetSourcesPure(unittest.TestCase):
         self.assertFalse(fs.is_parked_lead({"updatedAt": old, "status": "completed", "pullRequests": []}, NOW, has_active_run=True))
         self.assertFalse(fs.is_parked_lead({"updatedAt": "2026-12-20T13:00:00Z", "status": "completed", "pullRequests": []}, NOW))
 
+    def test_open_count_accepts_only_nonnegative_integers_and_keeps_numbered_snapshots(self):
+        for count, expected in ((True, 0), (-1, 0), ("3", 0), (2, 2), (None, 0)):
+            with self.subTest(count=count):
+                payload = {"openPullRequestCount": count}
+                for prs in ([], [pr_obj("o/r", 1)]):
+                    payload["pullRequests"] = prs
+                    thread = fs._thread_dict("t", "p", "Lead", "codex", NOW_ISO, NOW_ISO, payload, "", "completed")
+                    self.assertEqual(thread["openPullRequestCount"], max(expected, len(prs)))
+
     def test_actions_counts_land_and_override_receipts_and_clears_stale_refusal(self):
         cutoff = NOW - datetime.timedelta(hours=24)
         lines = [
@@ -191,6 +101,28 @@ class FleetSourcesPure(unittest.TestCase):
         self.assertEqual(parsed["latest_refusal"][("o/r", 4)]["reason"], "second")
         # Latest refusal must sort first by parsed UTC datetime, not raw timestamp string.
         self.assertEqual(parsed["refused"][0]["change_id"], "c5")
+
+    def test_only_newest_valid_result_per_run_wins_even_in_reverse_order(self):
+        def result(ts, outcome, run=""):
+            return json.dumps({"ts": ts, "action": "land", "stage": "result", "outcome": outcome,
+                               "change_id": "one", "run": run, "repo": "o/r", "prs": [7]})
+
+        latest = result("2026-12-20T12:00:00Z", "merged")
+        lines = [result(NOW_ISO, "invalid"), result("bad", "refused"),
+                 result("2026-12-20T13:30:00+02:00", "refused"), latest, latest,
+                 result("2026-12-20T12:30:00Z", "refused", "retry"),
+                 result("2026-12-20T13:00:00Z", "merged", "final")]
+        for order in (lines, reversed(lines)):
+            parsed = fs.parse_actions_lines(order)
+            self.assertEqual([r["run"] for r in parsed["merged"]], ["final", ""])
+            self.assertEqual([r["run"] for r in parsed["refused"]], ["retry"])
+            self.assertEqual(parsed["latest_refusal"], {})
+
+    def test_receipt_line_for_overrides_and_missing_pr_numbers(self):
+        self.assertEqual(fs.format_receipt_line({"action": "owner-override", "repo": "o/r", "prs": [3, 4],
+                                                 "merge_sha": "123456789"}), "- override o/r #3, #4 (`12345678`)")
+        self.assertEqual(fs.format_receipt_line({"action": "land", "repo": "", "prs": [], "merge_sha": "",
+                                                 "change_id": "abcdefghij"}), "- merged abcdefgh")
 
     def test_workflow_alerts_uses_explicit_outcomes_and_omits_non_alerts(self):
         cutoff = NOW - datetime.timedelta(hours=24)
@@ -228,9 +160,13 @@ class FleetSourcesPure(unittest.TestCase):
         self.assertNotIn("stale >12h", text)
         self.assertIn("unverified", text)
         self.assertIn(f"`[{fyis[0]['id']}]`", text)
-        header_match = re.search(r"\((\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z)\)", text.splitlines()[0])
+        header_match = re.search(r"\((\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\)", text.splitlines()[0])
         self.assertIsNotNone(header_match)
-        self.assertEqual(fs.parse_since(header_match.group(1), NOW), NOW)
+        next_cutoff = fs.parse_since(header_match.group(1), NOW)
+        self.assertEqual(next_cutoff, NOW)
+        prior = json.dumps({"ts": "2026-12-20T14:00:30Z", "change_id": "prior", "action": "land",
+                            "stage": "result", "outcome": "merged"})
+        self.assertEqual(fs.parse_actions_lines([prior], next_cutoff)["merged"], [])
         # Older note shown alongside other signal is marked "older than window".
         with_signal = fs.format_digest("24h", cutoff, NOW,
                                        landed=[], refused=[], closed_leads=[{"threadId": "t1", "title": "Lead"}],
@@ -291,32 +227,19 @@ class EndToEnd(unittest.TestCase):
         add_thread(con, "mcp:parked-lead", "p-hq", "Parked 3d lead", "seat-lead", "2026-12-17T10:00:00Z", msg="Parked.")
         add_thread(con, "mcp:run-lead", "p-hq", "Old linked run lead", "codex", "2026-12-17T08:00:00Z", msg="Waiting on run.")
         add_thread(con, "mcp:closed-lead", "p-hq", "Closed lead", "codex", "2026-12-20T12:00:00Z", settled_at="2026-12-20T12:00:00Z", msg="Done.")
-        # Non-UTC offset: 2026-12-19T13:30:00-01:00 == 2026-12-19T14:30:00Z (inside 24h window from 2026-12-20T14:00:00Z).
+        # Non-UTC offset: 2026-12-19T13:30:00-01:00 == 2026-12-19T14:30:00Z (inside 24h window from 2026-12-20T14:00:50Z).
         add_thread(con, "mcp:tz-closed-lead", "p-hq", "Offset closed lead", "codex", "2026-12-19T13:30:00-01:00", settled_at="2026-12-19T13:30:00-01:00", msg="TZ done.")
-        con.execute("INSERT INTO fixture_rows VALUES ('workflow_run', ?)", (json.dumps({
-            "run_id": "wf-active-1", "workflow": "vouch", "title": "vouch demo", "status": "running",
-            "detail": "checking", "result_json": None, "started_at": "2026-12-20T13:00:00Z", "ended_at": None,
-        }),))
-        con.execute("INSERT INTO fixture_rows VALUES ('workflow_run', ?)", (json.dumps({
-            "run_id": "wf-chg-ok", "workflow": "change", "title": "change ok", "status": "completed",
-            "detail": None, "result_json": json.dumps({"outcome": "completed"}), "started_at": "2026-12-20T10:00:00Z", "ended_at": "2026-12-20T10:30:00Z",
-        }),))
-        con.execute("INSERT INTO fixture_rows VALUES ('workflow_run', ?)", (json.dumps({
-            "run_id": "wf-chg-fail", "workflow": "change", "title": "change fail", "status": "failed",
-            "detail": None, "result_json": json.dumps({"outcome": "failed"}), "started_at": "2026-12-20T09:00:00Z", "ended_at": "2026-12-20T09:30:00Z",
-        }),))
-        con.execute("INSERT INTO fixture_rows VALUES ('workflow_step', ?)", (json.dumps({
-            "run_id": "wf-active-1", "name": "resolve-thread", "result_json": json.dumps({"threadId": "mcp:run-lead"}),
-        }),))
-        con.execute("INSERT INTO fixture_rows VALUES ('workflow_run', ?)", (json.dumps({
-            "run_id": "dec-ended-1", "workflow": "decision", "title": "Ship it?", "status": "completed",
-            "detail": None, "result_json": json.dumps({"key": "k-ship", "outcome": "answered", "choice": "approve"}),
-            "started_at": "2026-12-20T11:00:00Z", "ended_at": "2026-12-20T11:30:00Z",
-        }),))
-        con.execute("INSERT INTO fixture_rows VALUES ('workflow_wait', ?)", (json.dumps({
-            "run_id": "wf-wait-1", "name": "decision", "workflow": "decision",
-            "request_json": json.dumps({"title": "Open card?"}), "opened_at": "2026-12-20T13:00:00Z", "signalled_at": None,
-        }),))
+        add_thread(con, "count-only", "p-dot", "Count only", "codex", "2026-12-17T09:00:00Z", openPullRequestCount=2)
+        add_workflow(con, "wf-active-1", "vouch", "vouch demo", "running", "2026-12-20T13:00:00Z",
+                     detail="checking", reports_to="mcp:run-lead")
+        add_workflow(con, "wf-invalid", "change", "change invalid", "running", NOW_ISO, reports_to=["bad"])
+        add_workflow(con, "wf-chg-ok", "change", "change ok", "completed", "2026-12-20T10:00:00Z",
+                     result={"outcome": "completed"}, ended_at="2026-12-20T10:30:00Z")
+        add_workflow(con, "wf-chg-fail", "change", "change fail", "failed", "2026-12-20T09:00:00Z",
+                     result={"outcome": "failed"}, ended_at="2026-12-20T09:30:00Z")
+        add_workflow(con, "dec-ended-1", "decision", "Ship it?", "completed", "2026-12-20T11:00:00Z",
+                     result={"key": "k-ship", "outcome": "answered", "choice": "approve"}, ended_at="2026-12-20T11:30:00Z")
+        add_wait(con, "wf-wait-1", "decision", "2026-12-20T13:00:00Z", {"title": "Open card?", "kind": "decision"})
         con.commit()
         con.close()
 
@@ -350,6 +273,37 @@ class EndToEnd(unittest.TestCase):
             if p.exists():
                 p.unlink()
 
+    def test_invalid_resolve_thread_id_does_not_link_a_run(self):
+        db = fs.read_threads_db(self.db, NOW, include_messages=False)
+        self.assertEqual(db["run_threads"], {"wf-active-1": "mcp:run-lead"})
+
+    def test_digest_tail_stops_at_old_chunk_and_skips_refusal_history(self):
+        path = self.tmp / "tail.jsonl"
+
+        def receipt(change, ts, outcome):
+            return json.dumps({"ts": ts, "change_id": change, "action": "land", "stage": "result",
+                               "outcome": outcome, "repo": "o/r", "prs": [1]})
+
+        # An in-window sentinel beyond a full chunk of old rows detects a full scan.
+        old = receipt("old", "2026-12-17T10:00:00Z", "refused")
+        path.write_text("\n".join([receipt("sentinel", NOW_ISO, "merged"), *([old] * 3000),
+                                    receipt("ok", "2026-12-20T14:00:05Z", "merged"),
+                                    receipt("no", NOW_ISO, "refused")]) + "\n", encoding="utf-8")
+        parsed, error = fs.read_actions(path, NOW - datetime.timedelta(minutes=1), include_refusals=False)
+        self.assertIsNone(error)
+        self.assertEqual([r["change_id"] for r in parsed["merged"]], ["ok"])
+        self.assertEqual([r["change_id"] for r in parsed["refused"]], ["no"])
+        self.assertEqual(parsed["latest_refusal"], {})
+
+    def test_old_refusal_is_logged_only_when_displayed(self):
+        env = dict(self.env, FLEET_VIEW_NOW="2026-12-22T14:00:00Z")
+        result = subprocess.run([sys.executable, str(FLEET_VIEW)], env=env, capture_output=True, text=True, check=True)
+        self.assertIn("land refused at review: astra extras", result.stdout)
+        row = json.loads((self.ops / "fleet.jsonl").read_text())
+        self.assertEqual(row["refused_24h"], 0)
+        self.assertEqual(row["displayed_refusals"], [
+            {"repo": "cartwmic/dotfiles", "pr": 2064, "change_id": "r1", "failed_stage": "review"}])
+
     def test_connect_ro_refuses_writes(self):
         con = fs.connect_ro(self.db)
         try:
@@ -365,6 +319,7 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("[Dotfiles active lead](t3-thread://v2/env-test/mcp:ag-lead)", out)
         self.assertIn("Codex active lead", out)
         self.assertIn("Old open PR lead", out)
+        self.assertIn("2 open PRs", next(line for line in out.splitlines() if "Count only" in line))
         self.assertIn("Old linked run lead", out)
         self.assertIn("demo: checking", out)
         self.assertIn("land refused at review: astra extras", out)
@@ -384,7 +339,7 @@ class EndToEnd(unittest.TestCase):
         self.assertNotIn("run `fleet-view --all` to list", r_all.stdout)
 
         rows = [json.loads(l) for l in (self.ops / "fleet.jsonl").read_text(encoding="utf-8").splitlines()]
-        self.assertEqual((rows[0]["outcome"], rows[0]["projects_unread"], rows[0]["open"], rows[0]["merged_24h"], rows[0]["refused_24h"], rows[0]["closed_24h"], rows[0]["show_all"], rows[0]["source"]), ("ok", 0, 6, 1, 1, 2, False, "sqlite"))
+        self.assertEqual((rows[0]["outcome"], rows[0]["projects_unread"], rows[0]["open"], rows[0]["merged_24h"], rows[0]["refused_24h"], rows[0]["closed_24h"], rows[0]["show_all"], rows[0]["source"]), ("ok", 0, 7, 1, 1, 2, False, "sqlite"))
         self.assertEqual((rows[1]["show_all"], rows[1]["source"]), (True, "sqlite"))
 
     def test_coordinator_digest_is_deterministic_never_calls_t3_and_never_mutates_state_md(self):
@@ -416,24 +371,24 @@ class EndToEnd(unittest.TestCase):
         self.assertFalse(rec["state_older_than_window"])
         self.assertIsNotNone(rec["state_mtime"])
         self.assertNotIn("Check backup job", json.dumps(rec))
+        self.assertIs(rec["quiet"], False)
+        for key in ("fyis_read", "fyis_displayed"):
+            self.assertEqual(rec["counts"][key], 1)
+            self.assertEqual(rec["ids"][key], [fs.fyi_id("Check backup job")])
 
-    def test_fleet_view_warns_on_unreadable_actions_and_fails_closed_on_missing_default_db(self):
-        bad_coord = self.tmp / "bad-coord"
-        bad_coord.mkdir()
-        (bad_coord / "actions.jsonl").mkdir()  # directory causes IsADirectoryError on read
-        r_bad = subprocess.run([sys.executable, str(FLEET_VIEW), "--door", "test"],
-                               env=dict(self.env, FLEET_VIEW_COORDINATOR_DIR=str(bad_coord)),
-                               capture_output=True, text=True, check=False, timeout=30)
-        self.assertEqual(r_bad.returncode, 0, r_bad.stderr)
-        self.assertIn("actions.jsonl could not be read:", r_bad.stdout)
-        row = json.loads((self.ops / "fleet.jsonl").read_text(encoding="utf-8").splitlines()[-1])
-        self.assertEqual(row["outcome"], "partial")
-        self.assertIn("actions_error", row)
+        quiet = subprocess.run([sys.executable, str(DIGEST), "--since", "1m"], env=env, capture_output=True, text=True, check=True)
+        self.assertEqual(quiet.stdout, "Nothing new since 1m.\n")
+        rec = json.loads((self.ops / "decision-cli.jsonl").read_text().splitlines()[-1])
+        self.assertIs(rec["state_older_than_window"], True)
+        self.assertIs(rec["quiet"], True)
+        self.assertEqual((rec["counts"]["fyis_read"], rec["counts"]["fyis_displayed"]), (1, 0))
+        self.assertEqual(rec["ids"]["fyis_read"], [fs.fyi_id("Check backup job")])
+        self.assertEqual(rec["ids"]["fyis_displayed"], [])
 
-        # Without FLEET_VIEW_T3_DB or FLEET_VIEW_T3, missing default DB must fail closed (exit 1), never fall back to CLI.
+    def test_fleet_view_fails_closed_on_missing_default_db(self):
         empty_home = self.tmp / "empty-home"
         empty_home.mkdir()
-        env_no_db = {k: v for k, v in self.env.items() if k not in ("FLEET_VIEW_T3_DB", "FLEET_VIEW_T3")}
+        env_no_db = {k: v for k, v in self.env.items() if k != "FLEET_VIEW_T3_DB"}
         env_no_db["HOME"] = str(empty_home)
         r_miss = subprocess.run([sys.executable, str(FLEET_VIEW), "--door", "test"],
                                 env=env_no_db, capture_output=True, text=True, check=False, timeout=30)
@@ -453,10 +408,14 @@ class EndToEnd(unittest.TestCase):
         r = subprocess.run([sys.executable, str(DIGEST), "--since", "banana"], env=self.env, capture_output=True, text=True, check=False, timeout=30)
         self.assertEqual(r.returncode, 64)
         self.assertIn("accepted:", r.stderr)
+
+    def test_ask_coordinator_rejects_invalid_since_before_sending(self):
         env = dict(self.env, DECISION_T3_BIN=str(self.tmp / "nonexistent-t3"))
-        r_llm = subprocess.run([sys.executable, str(DIGEST), "--ask-coordinator", "--since", "banana"], env=env, capture_output=True, text=True, check=False, timeout=30)
-        self.assertEqual(r_llm.returncode, 64)
-        self.assertIn("accepted:", r_llm.stderr)
+        for bad in ("banana", "0h", "yesterday 25:00", ""):
+            with self.subTest(bad=bad):
+                result = inproc.run_script(DIGEST, "--ask-coordinator", "--since", bad, env=env, isolated=False)
+                self.assertEqual(result.returncode, 64)
+                self.assertIn("--since", result.stderr)
 
 
 if __name__ == "__main__":

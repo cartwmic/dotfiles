@@ -17,7 +17,17 @@ relative phrases ("24 hours ago"), and "yesterday [HH:MM]". Invalid values exit 
 
 Exit codes: 0 ok, 1 cli-error, 124 timeout (--ask-coordinator only), 64 usage-error.
 Each call appends one telemetry JSON line to DECISION_CLI_LOG (default: agent-ops/decision-cli.jsonl
-under XDG_STATE_HOME). The line never holds the digest text and never clears or acks any FYI.
+under XDG_STATE_HOME). Each row has id, ts (UTC), cmd, action, mode, since, outcome, exit
+and duration_ms. LLM mode records t3_exit and t3_reply (status only). Deterministic reads add:
+  source_errors   array of read errors, empty on success
+  ids             landed/refused change IDs, closed_leads thread IDs, decisions run IDs,
+                  alerts as {workflow, outcome}, fyis_read and fyis_displayed as 8-hex note IDs
+  counts          integer length of each corresponding ids array
+  state_mtime     UTC ISO-8601 time of STATE.md, or null if unavailable
+  state_age_seconds, state_older_than_window   integer age and boolean before-cutoff flag,
+                  both null without mtime
+  quiet           true for the single "Nothing new" line, false for a full digest, null on error
+A quiet digest or failed read displays no FYIs. No digest text is logged or FYI acknowledged.
 """
 import argparse
 import datetime
@@ -36,21 +46,6 @@ EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_TIMEOUT = 0, 1, 64, 124
 PROG = "coordinator-digest"
 THREAD_ID = re.compile(r"[A-Za-z0-9._:-]{1,200}")
 TIMED_OUT = "Coordinator did not answer; nothing was posted."
-
-
-def _load_fleet_sources():
-    candidates = [
-        Path(__file__).resolve().parent.parent / "share/agent-harness/workflow_clients",
-        Path.home() / ".local/share/agent-harness/workflow_clients",
-    ]
-    for folder in candidates:
-        if (folder / "fleet_sources.py").is_file():
-            s = str(folder)
-            if s not in sys.path:
-                sys.path.insert(0, s)
-            import fleet_sources
-            return fleet_sources
-    raise ImportError("fleet_sources.py not found in " + ", ".join(str(p) for p in candidates))
 
 
 def xdg_state():
@@ -213,7 +208,7 @@ def do_deterministic_digest(call, args, fs, now, cutoff):
     else:
         source_errors.append("statev2.sqlite missing: %s" % t3_db)
 
-    actions, actions_err = fs.read_actions(fs.coordinator_dir("COORDINATOR_DIGEST_COORDINATOR_DIR") / "actions.jsonl", cutoff)
+    actions, actions_err = fs.read_actions(fs.coordinator_dir("COORDINATOR_DIGEST_COORDINATOR_DIR") / "actions.jsonl", cutoff, include_refusals=False)
     if actions_err:
         source_errors.append(actions_err)
     alerts, alerts_err = fs.read_workflow_alerts(ops / "workflows.jsonl", cutoff)
@@ -223,21 +218,18 @@ def do_deterministic_digest(call, args, fs, now, cutoff):
     if state_info["error"]:
         source_errors.append("STATE.md: %s" % state_info["error"])
 
-    counts = {
-        "landed": len(actions["merged"]),
-        "refused": len(actions["refused"]),
-        "closed_leads": len(closed_leads),
-        "decisions": len(decisions),
-        "alerts": len(alerts),
-        "fyis": len(state_info["fyis"]),
-    }
+    digest = dict(landed=actions["merged"], refused=actions["refused"], closed_leads=closed_leads,
+                  decisions=decisions, alerts=alerts, fyis=state_info["fyis"], state_mtime=state_info["mtime"])
+    quiet = None if source_errors else fs.digest_is_quiet(cutoff, **digest)
+    notes = [f["id"] for f in state_info["fyis"]]
     ids = {
         "landed": [r["change_id"] for r in actions["merged"]],
         "refused": [r["change_id"] for r in actions["refused"]],
         "closed_leads": [l["threadId"] for l in closed_leads],
         "decisions": [d["runId"] for d in decisions],
         "alerts": [{"workflow": a["workflow"], "outcome": a["outcome"]} for a in alerts],
-        "fyis": [f["id"] for f in state_info["fyis"]],
+        "fyis_read": notes,
+        "fyis_displayed": notes if quiet is False else [],
     }
     state_mtime = state_info["mtime"]
     state_mtime_iso = None
@@ -250,7 +242,8 @@ def do_deterministic_digest(call, args, fs, now, cutoff):
         state_older = mtime_dt < cutoff
     call.rec.update(
         source_errors=source_errors,
-        counts=counts,
+        counts={key: len(values) for key, values in ids.items()},
+        quiet=quiet,
         ids=ids,
         state_mtime=state_mtime_iso,
         state_age_seconds=state_age_seconds,
@@ -259,16 +252,7 @@ def do_deterministic_digest(call, args, fs, now, cutoff):
     if source_errors:
         return fail(call, "could not read digest sources: " + "; ".join(source_errors))
 
-    text = fs.format_digest(
-        args.since, cutoff, now,
-        landed=actions["merged"],
-        refused=actions["refused"],
-        closed_leads=closed_leads,
-        decisions=decisions,
-        alerts=alerts,
-        fyis=state_info["fyis"],
-        state_mtime=state_info["mtime"],
-    )
+    text = fs.format_digest(args.since, cutoff, now, **digest)
     sys.stdout.write(text)
     return call.finish(EXIT_OK, "ok")
 
@@ -314,8 +298,9 @@ def main(argv=None):
     except Usage as error:
         return usage(call, str(error))
     try:
-        fs = _load_fleet_sources()
-    except Exception as error:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "share/agent-harness/workflow_clients"))
+        import fleet_sources as fs
+    except ImportError as error:
         call.rec.update(action="digest", mode="llm" if args.ask_coordinator else "deterministic", since=args.since)
         call.rec["source_errors"] = ["fleet_sources: %s" % error]
         return fail(call, "could not load fleet_sources: %s" % error)
