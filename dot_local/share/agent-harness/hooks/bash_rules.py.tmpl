@@ -2599,14 +2599,14 @@ STATE_SQL_TOKEN = re.compile(
     r"""--[^\n]*|/\*.*?(?:\*/|\Z)|'(?:''|[^'])*(?:'|\Z)|"(?:""|[^"])*(?:"|\Z)|"""
     r"""`(?:``|[^`])*(?:`|\Z)|\[[^\]]*(?:\]|\Z)|\.\w+|\w+|\n|\S""", re.S)
 STATE_STREAMS = {"cat", "dd", "tee", "pv", "head", "tail"}
-STATE_WRITERS = {"cp", "scp", "ditto", "install", "split", "cpio", "zip"}
+STATE_WRITERS = {"cp", "ditto", "split", "cpio", "zip"}
 STATE_COMPRESSORS = {"gzip", "bzip2", "xz", "zstd"}
 STATE_TOOLS = STATE_STREAMS | STATE_WRITERS | STATE_COMPRESSORS | {"rsync", "tar"}
 FLAG_ROWS.update({
     ("rsync", ""): ("n:dry-run,list-only,e:rsh=,f:filter=,include=,include-from=,files-from=,exclude=,exclude-from=,"
                     "out-format=,log-file=,log-format=,rsync-path="),
     ("tar", ""): "c:create,r:append,u:update,f:file=,T:files-from=,exclude=,exclude-from=",
-    ("cpio", ""): "o:create",
+    ("cpio", ""): "o:create,p:pass-through",
     ("split", ""): "a:suffix-length=,b:bytes=,C:line-bytes=,l:lines=,n:number=,t:separator=,additional-suffix=,filter=",
     ("zip", ""): "@:names-stdin",
     ("head", ""): "c:bytes=,n:lines=",
@@ -2700,7 +2700,8 @@ def _state_transfer(name, args, incoming, literal):
         keys.append(("compress", "inspect"))
     flags = normalise(keys, args)
     incoming = incoming and _state_reads_stdin(name, flags.positional)
-    reads_names = ((name == "cpio" and flags.has("create")) or (name == "zip" and flags.has("names-stdin"))
+    reads_names = ((name == "cpio" and (flags.has("create") or flags.has("pass-through")))
+                   or (name == "zip" and flags.has("names-stdin"))
                    or (name in ("rsync", "tar") and "-" in flags.values("files-from")))
     selected = flags.positional if name == "pv" else args
     if name in ("rsync", "tar"):
@@ -2764,7 +2765,7 @@ def state_copy_rule(walk, ctx):
                 return Matched(STATE_COPY_REFUSED, name)
             if name == "printf" and not redirected:
                 literal = " ".join(args).replace(r"\n", "\n")
-            elif name != "cat" or args or redirected:
+            elif name != "cat" or redirected or not _state_reads_stdin(name, args):
                 literal = " ".join(args) if name == "echo" and not redirected else ""
     return None
 # --- state-copy: personal only (end) ---
