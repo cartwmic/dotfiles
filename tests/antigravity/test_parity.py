@@ -15,8 +15,10 @@ import sys
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from harness_parity import HARNESS_MANIFEST, expected_outputs  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from agy_apply import GEMINI_TMPL, HARNESS, Apply, access, canonical_skills, exclusions  # noqa: E402
+from agy_apply import GEMINI_TMPL, HARNESS, ROOT, Apply, access, canonical_skills, exclusions  # noqa: E402
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
@@ -24,9 +26,6 @@ import old_suite  # noqa: E402
 from old_suite import pruned  # noqa: E402
 
 INSTRUCTIONS = HARNESS / "canonical/instructions"
-# Which canonical instruction file the personal agent gets (the Cursor rule and the Codex block use the same set). A new file in canonical/instructions
-# fails test_every_canonical_instruction_file_is_accounted_for until it is placed here (and in dot_gemini/GEMINI.md.tmpl).
-INSTRUCTION_FILES = {"AGENTS.md": True, "hindsight-guidance.md": True, "profile-personal.md": True, "profile-work.md": False, "axon-playbook.md.tmpl": False}
 
 
 def missing_servers(servers):
@@ -160,18 +159,14 @@ class AntigravityParity(unittest.TestCase):
         self.assertEqual(sorted(n for n in left if left[n].startswith("secret-unavailable")), gone)
 
     def test_the_instructions_carry_every_canonical_file_on_personal(self):
-        rendered = access.chezmoi("personal", "execute-template", stdin=GEMINI_TMPL.read_text())
-        for name, wanted in INSTRUCTION_FILES.items():
-            p = INSTRUCTIONS / name
-            first = next(l for l in p.read_text().splitlines() if l.strip())
-            if wanted:
-                text = access.chezmoi("personal", "execute-template", stdin=p.read_text()) if name.endswith(".tmpl") else p.read_text()
-                self.assertIn(text.strip(), rendered, "%s is missing from GEMINI.md" % name)
-            else:
-                self.assertNotIn(first, rendered, "%s belongs to the work profile and is in GEMINI.md" % name)
+        def render(text):
+            return access.chezmoi("personal", "execute-template", stdin=text)
+
+        self.assertTrue(render(GEMINI_TMPL.read_text()) == expected_outputs(ROOT, "personal", render)["gemini"],
+                        "GEMINI.md differs from the canonical personal instructions")
 
     def test_every_canonical_instruction_file_is_accounted_for(self):
-        self.assertEqual(sorted(p.name for p in INSTRUCTIONS.iterdir()), sorted(INSTRUCTION_FILES))
+        self.assertEqual(sorted(p.name for p in INSTRUCTIONS.iterdir()), sorted(HARNESS_MANIFEST["instructions"]))
 
 
 

@@ -1,0 +1,699 @@
+"""Installation parity. Run with python3 -m unittest discover -s tests/harness-parity -v."""
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
+
+REPO = Path(os.environ.get("DOTFILES_ROOT", Path(__file__).resolve().parents[2]))
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts/harness_parity.py"
+sys.dont_write_bytecode = True
+sys.path[:0] = [str(SCRIPT.parent), str(REPO / "tests/support")]
+import harness_parity as hp
+import source_tree
+from work_data import WORK_DATA
+
+M = hp.HARNESS_MANIFEST
+WORK = "axon-work-computer"
+POD = "personal-pod"
+POINTER = "~/.local/share/agent-harness/seats/<seat>.md"
+RULE = "A single required rule.\n"
+SKILL = "hill-climb"
+MARKER = "antigravity-exclude.txt"
+
+
+class Core(unittest.TestCase):
+    def fixture(self, profile="personal"):
+        self.profile = profile
+        self.expected = {}
+        for variant in M["profiles"][profile]["variants"]:
+            body = RULE + "Second rule.\n"
+            if profile != WORK:
+                body += POINTER + "\n"
+            if variant == "codex":
+                body = hp.BEGIN + "\n" + body + hp.END + "\n"
+            if variant == "cursor":
+                body = "---\nalwaysApply: true\n---\n" + body
+            self.expected[variant] = body
+        self.actual = self.expected.copy()
+        names = set(M["skills"]) - set(M["profiles"][profile]["excluded_skills"])
+        self.targets = {name: "/canonical/" + name for name in M["skills"]}
+        self.roots = {
+            root: {name: hp.Skill(self.targets[name], True, True) for name in names}
+            for root in M["profiles"][profile]["skill_roots"]
+        }
+        self.roots["cursor-local"] = {}
+        self.skills = hp.Skills(self.targets, self.roots, profile != WORK, profile != WORK, True)
+        roster = {"builder": "builder.md", "lead": "lead.md", "homelab-chat": "none"}
+        briefs = {"builder.md": b"build", "lead.md": b"lead"}
+        self.seats = hp.Seats(roster, roster.copy(), briefs, briefs.copy())
+        self.listings = {"instructions": set(M["instructions"]), "skills": set(M["skill_files"]),
+                         "seats": set(briefs), "roster": roster}
+        self.assertEqual(self.compare(), [])
+        self.assertEqual(hp.check_manifest(M, self.listings), [])
+
+    def setUp(self):
+        self.fixture()
+
+    def compare(self):
+        return hp.compare_parity(M, self.profile, self.expected, self.actual, self.skills, self.seats)
+
+    def fault(self, kind, harness, item=None):
+        found = self.compare()
+        self.assertTrue(all(set(f) == {"profile", "harness", "item", "kind", "detail"} for f in found))
+        self.assertIn((kind, self.profile, harness, item or M["outputs"][harness]),
+                      [(f["kind"], f["profile"], f["harness"], f["item"]) for f in found])
+
+    def test_duplicate_rule(self):
+        self.actual["claude-worker"] += RULE
+        self.fault("instruction", "claude-worker")
+
+    def test_personal_leak_after_work_rule(self):
+        self.fixture(WORK)
+        self.actual["cursor"] += "Merging and deploying approved work is yours to do.\n"
+        self.fault("instruction", "cursor")
+
+    def test_duplicate_codex_pair(self):
+        self.actual["codex"] *= 2
+        self.fault("markers", "codex")
+
+    def test_unmatched_codex_marker(self):
+        for marker in (hp.BEGIN, hp.END):
+            with self.subTest(marker=marker):
+                self.actual["codex"] = self.expected["codex"] + marker
+                self.fault("markers", "codex")
+
+    def test_codex_ignores_user_text_but_not_a_missing_pointer(self):
+        self.actual["codex"] = POINTER + "\n" + self.actual["codex"] + "personal notes"
+        self.assertEqual(self.compare(), [])
+        self.actual["codex"] = self.actual["codex"].replace(POINTER + "\n" + hp.END, hp.END)
+        self.fault("pointer", "codex", POINTER)
+
+    def test_cursor_frontmatter(self):
+        for header in ("", "---\nalwaysApply: false\n---\n", "---\nalwaysApply: true\nalwaysApply: false\n---\n"):
+            self.actual["cursor"] = self.expected["cursor"] = header + RULE + POINTER
+            self.fault("frontmatter", "cursor")
+
+    def test_foreign_symlink(self):
+        self.roots["claude"][SKILL] = hp.Skill("/other", True, True)
+        self.fault("skill-target", "claude", SKILL)
+        self.fault("shadow", "cursor", SKILL)
+        self.skills = replace(self.skills, third_party=False)
+        self.assertEqual([f["harness"] for f in self.compare()], ["claude"])
+
+    def test_unreadable_skill(self):
+        self.roots["pi"][SKILL] = hp.Skill(self.targets[SKILL], True, False)
+        self.fault("unreadable", "pi", SKILL)
+
+    def test_cursor_local_conflict(self):
+        self.roots["cursor-local"][SKILL] = hp.Skill("/foreign", False, True)
+        self.fault("shadow", "cursor", SKILL)
+
+    def test_identical_imports_and_unrelated_extras(self):
+        self.roots["cursor-local"]["private"] = hp.Skill("/other", False, True)
+        self.roots["codex"]["extra"] = hp.Skill("/extra", True, True)
+        self.assertEqual(self.compare(), [])
+        self.roots["codex"][SKILL] = hp.Skill("/other", True, True)
+        self.fault("shadow", "cursor", SKILL)
+
+    def test_reverse_target_alias(self):
+        self.roots["pi"]["old-name"] = self.roots["pi"][SKILL]
+        self.fault("alias", "pi", "old-name")
+
+    def test_forbidden_skill(self):
+        for profile, name in ((WORK, "main-inbox"), (WORK, "creating-formal-verification"), (POD, "using-browse")):
+            self.fixture(profile)
+            self.roots["claude"][name] = hp.Skill(self.targets[name], True, True)
+            self.fault("forbidden", "claude", name)
+            self.roots["claude"]["renamed"] = self.roots["claude"].pop(name)
+            self.fault("forbidden", "claude", "renamed")
+
+    def test_dropped_brief(self):
+        del self.seats.installed["lead.md"]
+        self.fault("brief", "seats", "lead.md")
+
+    def test_swapped_playbook(self):
+        for roster in (self.seats.roster, self.seats.playbooks):
+            roster["builder"] = "lead.md"
+            self.fault("playbook", "seats", "builder")
+            roster["builder"] = "builder.md"
+
+    def test_brief_bytes(self):
+        self.seats.installed["lead.md"] += b"\r\n"
+        self.fault("brief", "seats", "lead.md")
+
+    def undeclared(self, group, name):
+        self.listings[group].add(name)
+        self.assertEqual([(f["kind"], f["item"]) for f in hp.check_manifest(M, self.listings)],
+                         [("undeclared", group + "/" + name)])
+
+    def test_undeclared_instruction(self):
+        self.undeclared("instructions", "new.md")
+
+    def test_undeclared_seat(self):
+        self.undeclared("seats", "obsolete.md")
+
+    def test_undeclared_skill(self):
+        self.undeclared("skills", "surprise/SKILL.md")
+
+    def test_missing_sources_and_unlisted_support_file(self):
+        self.undeclared("skills", "hill-climb/unknown.md")
+        for group in ("skills", "instructions", "seats"):
+            self.fixture()
+            name = self.listings[group].pop()
+            self.assertEqual([(f["kind"], f["item"]) for f in hp.check_manifest(M, self.listings)],
+                             [("missing", group + "/" + name)])
+
+    def test_stale_output(self):
+        self.actual["pi-append"] = self.actual["pi-append"].replace(RULE, "Older rule.\n")
+        self.fault("instruction", "pi-append")
+
+    def test_activation(self):
+        self.skills = replace(self.skills, enabled=False)
+        self.fault("stale-activation", "gemini", MARKER)
+        self.skills = replace(self.skills, marker=False)
+        del self.actual["gemini"], self.roots["gemini"]
+        self.assertEqual(self.compare(), [])
+
+    def test_missing_skill_and_nonlink(self):
+        del self.roots["agents"][SKILL]
+        self.fault("missing-skill", "agents", SKILL)
+        self.roots["agents"][SKILL] = hp.Skill(self.targets[SKILL], False, True)
+        self.fault("skill-target", "agents", SKILL)
+
+
+def drop_rule(profile, variant):
+    def test(self):
+        self.fixture(profile)
+        self.actual[variant] = self.actual[variant].replace(RULE, "", 1)
+        self.fault("instruction", variant)
+    return test
+
+
+for profile in ("personal", WORK):
+    for variant in M["profiles"][profile]["variants"]:
+        setattr(Core, f"test_drop_{profile}_{variant}".replace("-", "_"), drop_rule(profile, variant))
+
+
+WRAPPERS = {
+    "claude-main": "dot_claude/CLAUDE.md.tmpl",
+    "claude-worker": "dot_claude/fleet/worker/CLAUDE.md.tmpl",
+    "codex": "dot_codex/modify_AGENTS.md.tmpl",
+    "cursor": "dot_cursor/rules/agent-harness.mdc.tmpl",
+    "gemini": "dot_gemini/GEMINI.md.tmpl",
+    "pi-agents": "dot_pi/private_agent/literal_AGENTS.md.tmpl",
+    "pi-append": "dot_pi/private_agent/APPEND_SYSTEM.md.tmpl",
+}
+
+
+class Home:
+    """All effects go to a fresh disposable home. The shared offline source stays read-only."""
+    def __init__(self, root, profile="personal", source=None, enabled=True):
+        self.home = root
+        self.source = source or source_tree.source()
+        self.profile = profile
+        self.spec = M["profiles"][profile]
+        self.data = {"profile": "personal" if profile == POD else profile,
+                     "container": {"enabled": profile == POD}, "antigravity": {"enabled": enabled}}
+        if profile == WORK:
+            self.data.update(WORK_DATA)
+        self.config = root / ".config/chezmoi/chezmoi.json"
+        self.config.parent.mkdir(parents=True)
+        self.config.write_text(json.dumps({"data": self.data}))
+        self.env = source_tree.chezmoi_env(root, PYTHONDONTWRITEBYTECODE="1")
+        self.env.pop("OP_SERVICE_ACCOUNT_TOKEN", None)
+
+    def run(self, cmd, stdin="", env=None):
+        result = subprocess.run(cmd, cwd=self.home, env=env or self.env, input=stdin, text=True,
+                                capture_output=True, timeout=15)
+        if result.returncode:
+            raise AssertionError(result.stderr)
+        return result.stdout
+
+    def chezmoi(self, *args, stdin=""):
+        return self.run(["chezmoi", "--source", self.source, "--destination", self.home,
+                         "--config", self.config, *args], stdin)
+
+    def execute(self, text):
+        return self.chezmoi("execute-template", stdin=text)
+
+    def modify(self, script, content):
+        return self.run(["sh", "-c", script], content)
+
+    def templates(self, paths):
+        # One chezmoi start, independent template scopes, lossless whitespace.
+        request = "".join('{{ includeTemplate "' + path + '" . | toJson }}\n' for path in paths)
+        return [json.loads(line) for line in self.execute(request).splitlines()]
+
+    def outputs(self):
+        names = self.spec["variants"]
+        result = dict(zip(names, self.templates([WRAPPERS[key] for key in names]), strict=True))
+        if "codex" in result:
+            result["codex"] = self.modify(result["codex"], "")
+        return result
+
+    def install(self, action):
+        share = self.home / hp.SHARE
+        canonical = share / "canonical"
+        mcp = canonical / "mcp"
+        mcp.mkdir(parents=True)
+        (mcp / "servers.json").write_text(json.dumps({"mcpServers": {"fixture": {"command": "true"}}}))
+        (mcp / "cursor-exclude.txt").touch()
+        if self.profile != WORK:
+            (mcp / MARKER).touch()
+        source = self.source / hp.SOURCE
+        files = {}
+        for relative in sorted(M["skill_files"]):
+            path = Path(relative)
+            if path.parts[0] in self.spec["excluded_skills"]:
+                continue
+            dest = path.with_name(path.name.removeprefix("executable_").removesuffix(".tmpl"))
+            files[dest] = str(hp.SOURCE / "canonical/skills" / path)
+        templates = [file for file in files.values() if file.endswith(".tmpl")]
+        rendered = dict(zip(templates, self.templates(templates), strict=True))
+        for name, file in files.items():
+            path = canonical / "skills" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(rendered[file] if file in rendered else (self.source / file).read_text())
+        if self.profile != WORK:
+            shutil.copytree(source / "seats", share / "seats")
+        for name, text in self.outputs().items():
+            path = self.home / M["outputs"][name]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        for folder in ("adapters", "generated", "external-skills"):
+            (share / folder).mkdir()
+        env = dict(HOME=str(self.home), PATH=self.env["PATH"], AGENT_HARNESS_INLINE_SECRETS="0",
+                   AGENT_HARNESS_APPLY_CLAUDE_MCP="0", AGENT_HARNESS_ANTIGRAVITY_BRIDGE=str(share / "absent"),
+                   AGENT_HARNESS_CANONICAL_ROOT=str(canonical), AGENT_HARNESS_ADAPTERS_ROOT=str(share / "adapters"),
+                   AGENT_HARNESS_GENERATED_ROOT=str(share / "generated"),
+                   AGENT_HARNESS_EXTERNAL_ROOT=str(share / "external-skills"))
+        self.run(["sh", self.source / "dot_local/user_scripts/executable_apply_harness_config.sh", action], env=env)
+
+    def live(self, log, *flags):
+        return subprocess.run([sys.executable, SCRIPT, "--live", "--home", self.home, "--source", self.source,
+                               "--log", log, "--json", *flags], env=self.env, cwd=self.home, text=True,
+                              capture_output=True, timeout=10)
+
+
+CHAT = "seat-homelab-chat"
+JUDGE = "claude-judge"
+DENIES = ["AskUserQuestion", "Edit", "Write"]
+
+
+def t3_inputs(home):
+    fleet = home / ".claude/fleet"
+    providers = {name: dict(driver=name, enabled=True)
+                 for name in ("claudeAgent", "codex", "antigravity", "cursor", "pi")}
+    providers[JUDGE] = dict(driver="claudeAgent", enabled=True, config=dict(
+        launchArgs=f"--bare --settings {fleet}/judge.json --tools NoTools --disallowedTools mcp__t3-code "
+                   f"--strict-mcp-config --mcp-config {fleet}/mcp-scout.json --disable-slash-commands"))
+    for key, args in (
+        ("coordinator", f"--settings '{home}/external settings.json'"),
+        (CHAT, f"--settings {fleet}/{CHAT}.json --strict-mcp-config --mcp-config {fleet}/mcp-homelab-chat.json"),
+    ):
+        env = [{"name": "CLAUDE_CODE_FIZZY_GROVE", "value": "hidden-env"}]
+        if key == CHAT:
+            env.append({"name": "CLAUDE_CODE_DISABLE_ADVISOR_TOOL"})
+        providers[key] = dict(driver="claudeAgent", enabled=True, environment=env,
+                              displayName="Claude (coordinator)" if key == "coordinator" else "Claude (homelab-chat)",
+                              config=dict(autoCompactWindow="200000", launchArgs=args))
+    models = {name: {"instanceId": target} for name, target in (
+        ("main", "antigravity"), ("lead", "antigravity"), ("coordinator", "coordinator"),
+        ("builder", "codex"), ("computer", "codex"), ("scout", "claudeAgent"))}
+    models["reviewers"] = [{"name": "opus", "instanceId": "claudeAgent"},
+                           {"name": "neon", "instanceId": "antigravity"},
+                           {"name": "astra", "instanceId": "codex"}]
+    return providers, models
+
+
+class Providers(unittest.TestCase):
+    def setUp(self):
+        self.home = Path("/home/fixture")
+        self.providers, self.models = t3_inputs(self.home)
+        self.chat = {"permissions": {"allow": ["WebSearch"]},
+                     "hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "hidden-hook"}]}]}}
+        self.servers = {"hindsight": {"headers": {"Authorization": "hidden-header"}}}
+        self.coordinator = {"permissions": {"deny": DENIES + ["Artifact"]}}
+        self.assertEqual(self.compare(), [])
+
+    def compare(self, profile="personal", linux=True):
+        instances = {key: hp.provider_snapshot(value) for key, value in self.providers.items()}
+        failures = hp.compare_t3_instances(profile, self.home, instances, self.models, self.coordinator,
+                                           self.chat, self.servers, linux=linux)
+        self.assertNotIn("hidden-", json.dumps(failures))
+        return [(f["harness"], f["item"]) for f in failures]
+
+    def test_required_defaults_and_special_instances(self):
+        for key in list(self.providers):
+            with self.subTest(key=key):
+                value = self.providers.pop(key)
+                self.assertIn((key, "providerInstances"), self.compare())
+                self.providers[key] = dict(value, enabled=1, driver="hidden-driver")
+                self.assertIn((key, "enabled"), self.compare())
+                self.assertIn((key, "driver"), self.compare())
+                self.providers[key] = value
+
+    def test_every_retired_instance_fails_even_disabled(self):
+        for key in ("seat-lead", "seat-builder", "seat-computer", "seat-scout", "seat-reviewer", "seat-planner",
+                    "seat-lead-codex", "seat-builder-codex", "pi-lead", "seat-hidden-new", "agy-seat-hidden-x",
+                    "pi-seat-hidden-x", "cursor-seat-hidden-x", "codex-seat-hidden-x"):
+            with self.subTest(key=key):
+                self.providers[key] = {"enabled": False}
+                self.assertEqual([item for _, item in self.compare()], ["retired"])
+                del self.providers[key]
+
+    def test_all_ordinary_seats_and_reviewers_must_use_enabled_defaults(self):
+        self.providers["other"] = dict(driver="codex", enabled=True)
+        for seat in ("main", "lead", "scout", "builder", "computer"):
+            entry = self.models.pop(seat)
+            self.assertIn(("seat-models", seat), self.compare())
+            for target in ("other", "coordinator", CHAT, "agy-seat-x", "seat-" + seat):
+                self.models[seat] = {"instanceId": target}
+                self.assertIn(("seat-models", seat), self.compare())
+            self.models[seat] = entry
+        self.models["reviewers"].append({"name": "new", "instanceId": "cursor"})
+        self.models["lead"]["instanceId"] = "pi"
+        self.assertEqual(self.compare(), [])
+        self.providers["pi"]["enabled"] = False
+        self.providers["cursor"]["driver"] = "codex"
+        self.assertIn(("seat-models", "lead"), self.compare())
+        self.assertIn(("seat-models", "reviewers[3]"), self.compare())
+
+    def test_bad_coordinator_binding_and_invalid_reviewers(self):
+        self.models["coordinator"]["instanceId"] = "claudeAgent"
+        self.assertIn(("seat-models", "coordinator"), self.compare())
+        for entries in (None, [], [{}], [{"name": "hidden-x", "instanceId": "other"}],
+                        [self.models["reviewers"][0]] * 2):
+            self.models["reviewers"] = entries
+            self.assertTrue(any(item.startswith("reviewers") for _, item in self.compare()))
+
+    def test_isolated_judge(self):
+        self.models["reviewers"][0]["instanceId"] = JUDGE
+        self.assertIn(("seat-models", "reviewers.opus"), self.compare())
+        self.assertIn((JUDGE, "binding"), self.compare())
+        config = self.providers[JUDGE]["config"]
+        args = config["launchArgs"]
+        for token in args.split():
+            config["launchArgs"] = args.replace(token, "hidden-value")
+            self.assertIn((JUDGE, "launchArgs"), self.compare())
+
+    def test_platform_gates(self):
+        self.assertEqual(self.compare(WORK), [])
+        del self.providers["pi"], self.providers[JUDGE]
+        self.assertEqual(self.compare(POD), [])
+        self.models["main"]["instanceId"] = "pi"
+        self.assertIn(("seat-models", "main"), self.compare(POD))
+        self.models["main"]["instanceId"] = "codex"
+        del self.providers[CHAT]
+        self.assertEqual(self.compare(linux=False), [])
+
+    def test_special_settings(self):
+        self.providers["coordinator"]["displayName"] = "hidden-name"
+        self.assertIn(("coordinator", "displayName"), self.compare())
+        for key in ("coordinator", CHAT):
+            self.providers[key]["environment"] = []
+            self.providers[key]["config"]["autoCompactWindow"] = 200000
+            self.assertIn((key, "autoCompactWindow"), self.compare())
+            self.assertIn((key, "CLAUDE_CODE_FIZZY_GROVE"), self.compare())
+        self.assertIn((CHAT, "CLAUDE_CODE_DISABLE_ADVISOR_TOOL"), self.compare())
+
+    def test_each_coordinator_deny_is_required(self):
+        for tool in DENIES:
+            self.coordinator["permissions"]["deny"] = [name for name in DENIES if name != tool]
+            self.assertEqual(self.compare(), [("coordinator", "permissions.deny." + tool)])
+
+    def test_homelab_flags_and_settings(self):
+        config = self.providers[CHAT]["config"]
+        args = config["launchArgs"]
+        for flag in ("--settings", "--strict-mcp-config", "--mcp-config"):
+            config["launchArgs"] = args.replace(flag, "--other")
+            self.assertIn((CHAT, flag), self.compare())
+            config["launchArgs"] = args + " " + flag
+            self.assertIn((CHAT, flag), self.compare())
+        config["launchArgs"] = args.replace("homelab-chat", "hidden-other")
+        self.assertIn((CHAT, "--settings"), self.compare())
+        self.assertIn((CHAT, "--mcp-config"), self.compare())
+        self.chat["hooks"]["PreToolUse"] = [{"hooks": "hidden-invalid"}]
+        self.assertIn((CHAT, "PreToolUse"), self.compare())
+        self.chat["hooks"]["PreToolUse"] = []
+        self.chat["permissions"]["allow"] = []
+        self.assertIn((CHAT, "PreToolUse"), self.compare())
+        self.assertIn((CHAT, "permissions.allow"), self.compare())
+        for servers in ({}, {"hindsight": {}, "hidden-server": {}}, {"hidden-server": {}}):
+            self.servers = servers
+            self.assertIn((CHAT, "mcpServers"), self.compare())
+
+
+class Installation(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.scratch = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.scratch.cleanup)
+        cls.root = Path(cls.scratch.name).resolve()
+        cls.offline = source_tree.source()
+        source_tree.no_op_dir()
+        # source_tree may hardlink to the checkout. copytree's regular copies separate every inode.
+        cls.clean = cls.private_source("clean")
+
+        def prepare(profile, action, enabled=True):
+            home = cls.scratch_home(profile, cls.clean if profile != WORK else cls.offline, enabled)
+            home.install(action)
+            return home
+
+        pairs = [("personal", "skills"), ("personal", "all"), (WORK, "skills"), (POD, "all")]
+        with ThreadPoolExecutor(5) as pool:
+            stale = pool.submit(prepare, "personal", "all", False)
+            jobs = {pair: pool.submit(prepare, *pair) for pair in pairs}
+            cls.homes = {pair: job.result() for pair, job in jobs.items()}
+            cls.stale = stale.result()
+
+    @classmethod
+    def private_source(cls, name):
+        # Copy just the inputs of these renders. Managed-destination checks always use the full tree.
+        root = cls.root / name
+        for directory in (".chezmoitemplates", hp.SOURCE / "canonical", hp.SOURCE / "seats"):
+            shutil.copytree(cls.offline / directory, root / directory)
+        for file in (*WRAPPERS.values(), ".chezmoidata.toml", source_tree.EXTERNALS,
+                     "dot_local/user_scripts/executable_apply_harness_config.sh"):
+            (root / file).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(cls.offline / file, root / file)
+        return root
+
+    @classmethod
+    def scratch_home(cls, profile="personal", source=None, enabled=True):
+        return Home(Path(tempfile.mkdtemp(dir=cls.root)), profile, source, enabled)
+
+    def test_manifest_and_managed_destinations(self):
+        self.assertEqual(hp.check_manifest(M, hp.inventory(self.offline / hp.SOURCE)), [])
+        self.assertEqual(len(M["profiles"]["personal"]["variants"]), 7)
+        self.assertEqual(len(M["profiles"][WORK]["variants"]), 6)
+        self.assertIn("pi", M["profiles"][POD]["absent_consumers"])
+
+        def managed(profile):
+            home = self.scratch_home(profile)
+            paths = set(home.chezmoi("managed").splitlines())
+            self.assertTrue(paths.isdisjoint({"scripts/harness_parity.py", "tests/harness-parity/test_parity.py",
+                                              "tests/cursor/test_parity.py", "tests/antigravity/test_parity.py"}))
+            self.assertEqual({name for name, path in M["outputs"].items() if path in paths},
+                             set(home.spec["variants"]))
+            self.assertEqual(paths & {hp.APPLY, hp.REFRESH}, set(home.spec["scripts"]))
+            skills = {Path(p).parent.name for p in paths if p.startswith(str(hp.SHARE / "canonical/skills") + "/")
+                      and p.endswith("/SKILL.md")}
+            self.assertEqual(skills, set(M["skills"]) - set(home.spec["excluded_skills"]))
+            if profile == WORK:
+                self.assertFalse(any(p == ".gemini" or p.startswith(".gemini/") for p in paths))
+            if profile == POD:
+                self.assertFalse(any(p.split("/")[0] in {".codex", ".cursor"} for p in paths))
+                self.assertFalse(any("/canonical/skills/using-browse" in p for p in paths))
+            else:
+                self.assertIn(".codex/AGENTS.md", paths)
+        with ThreadPoolExecutor(3) as pool:
+            list(pool.map(managed, M["profiles"]))
+
+    def test_wrappers_and_changed_canonical_inputs(self):
+        private = self.private_source("changed")
+        directory = private / hp.SOURCE / "canonical/instructions"
+        probes = {name: "PROBE-" + name for name in M["instructions"]}
+        for name, marker in probes.items():
+            with (directory / name).open("a") as stream:
+                stream.write("\n" + marker + "\n")
+
+        def verify(pair):
+            profile, source = pair
+            home = self.scratch_home(profile, source)
+            expected = hp.expected_outputs(source, profile, home.execute)
+            actual = home.outputs()
+            for name, output in actual.items():
+                self.assertTrue(output == expected[name], (profile, name))
+                if source == private:
+                    consumed = {"AGENTS.md", "hindsight-guidance.md"}
+                    consumed.update({"profile-work.md", "axon-playbook.md.tmpl"} if profile == WORK
+                                    else {"profile-personal.md"})
+                    if name in ("claude-worker", "pi-agents"):
+                        consumed.remove("hindsight-guidance.md")
+                    if name == "pi-append":
+                        consumed = {"hindsight-guidance.md"}
+                    for fragment, marker in probes.items():
+                        self.assertEqual(output.count(marker), int(fragment in consumed), (profile, name, fragment))
+
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(verify, [(p, src) for p in ("personal", WORK) for src in (self.offline, private)]))
+        for name, marker in probes.items():
+            self.assertNotIn(marker, (self.offline / hp.SOURCE / "canonical/instructions" / name).read_text())
+
+    def test_modify_codex_preserves_surroundings_and_is_idempotent(self):
+        def verify(profile):
+            home = self.scratch_home(profile)
+            script = home.execute((self.offline / WRAPPERS["codex"]).read_text())
+            block = hp.expected_outputs(self.offline, profile, home.execute)["codex"]
+            for existing, expected in (("", block), ("before\n", "before\n\n" + block),
+                                       ("before\n" + hp.BEGIN + "\nold\n" + hp.END + "\nafter\n",
+                                        "before\n" + block + "after\n")):
+                result = home.modify(script, existing)
+                self.assertEqual(result, expected)
+                self.assertEqual(home.modify(script, result), expected)
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(verify, ("personal", WORK)))
+
+    def check_live(self, home, code):
+        log = home.home / (self._testMethodName + ".jsonl")
+        result = home.live(log)
+        self.assertEqual(result.returncode, code, result.stderr + result.stdout)
+        row = json.loads(result.stdout)
+        self.assertEqual(log.read_text().splitlines(), [result.stdout.strip()])
+        self.assertEqual(row["profile"], home.profile)
+        self.assertEqual(row["outcome"], ("pass", "fail", "error")[code])
+        self.assertEqual(set(row), {"ts", "id", "mode", "profile", "source_rev", "checked_variants",
+                                    "skipped_variants", "skills_digest", "briefs_digest", "outcome",
+                                    "failures", "duration_ms", "t3_checked"})
+        self.assertFalse(row["t3_checked"])
+        return row
+
+    def test_apply_paths_in_fresh_homes_and_live_pass(self):
+        def verify(pair):
+            profile, action = pair
+            home = self.homes[pair]
+            share = home.home / hp.SHARE
+            self.assertEqual((share / "generated/claude/setup-mcp.sh").exists(), action == "all")
+            row = self.check_live(home, 0)
+            self.assertEqual(row["checked_variants"], list(home.spec["variants"]))
+            self.assertEqual(set(row["skipped_variants"]), set(M["outputs"]) - set(home.spec["variants"]))
+            self.assertEqual(row["failures"], [])
+
+            def digest(files):
+                pairs = sorted((key, hashlib.sha256(path.read_bytes()).hexdigest()) for key, path in files)
+                return hashlib.sha256(json.dumps(pairs, separators=(",", ":")).encode()).hexdigest()
+
+            skills = [(root + "/" + name, share / "canonical/skills" / name / "SKILL.md")
+                      for root in home.spec["skill_roots"] for name in M["skills"]
+                      if name not in home.spec["excluded_skills"]]
+            briefs = [(p.name, p) for p in (share / "seats").glob("*.md") if p.name != "CONTRACT.md"]
+            self.assertEqual(row["skills_digest"], digest(skills))
+            self.assertEqual(row["briefs_digest"], digest(briefs))
+
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(verify, self.homes))
+
+    def test_live_named_fault_and_no_body_in_log(self):
+        home = self.homes["personal", "skills"]
+        path = home.home / M["outputs"]["cursor"]
+        self.addCleanup(path.write_bytes, path.read_bytes())
+        with path.open("a") as stream:
+            stream.write("private-local-body\n")
+        row = self.check_live(home, 1)
+        self.assertNotIn("private-local-body", json.dumps(row))
+        self.assertEqual([(f["profile"], f["harness"], f["item"], f["kind"]) for f in row["failures"]],
+                         [("personal", "cursor", ".cursor/rules/agent-harness.mdc", "instruction")])
+
+    def test_required_t3_inputs_and_work_exclusion(self):
+        for profile, code in (("personal", 1), (WORK, 0)):
+            fixture = self.homes[profile, "skills"]
+            log = fixture.home / "required.jsonl"
+            result = fixture.live(log, "--require-t3")
+            row = json.loads(result.stdout)
+            self.assertEqual(result.returncode, code, row["failures"])
+            self.assertFalse(row["t3_checked"])
+            self.assertEqual([f["kind"] for f in row["failures"]], ["t3"] if code else [])
+
+    def test_t3_launch_settings_and_log(self):
+        fixture = self.scratch_home()
+        fixture.install("skills")
+        home = fixture.home
+        providers, models = t3_inputs(home)
+        fleet = home / ".claude/fleet"
+        if not sys.platform.startswith("linux"):
+            for key in (CHAT, JUDGE, "pi"):
+                del providers[key]
+        (home / hp.MODELS).parent.mkdir(parents=True)
+        (home / hp.MODELS).write_text(json.dumps(models))
+        path = home / hp.PROVIDERS
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"providerInstances": providers}))
+        (fleet / (CHAT + ".json")).write_text(fixture.templates(["dot_claude/fleet/seat-homelab-chat.json.tmpl"])[0])
+        (fleet / "mcp-homelab-chat.json").write_text(json.dumps({
+            "mcpServers": {"hindsight": {"headers": {"Authorization": "hidden-header"}}}}))
+        external = home / "external settings.json"
+        external.write_text(json.dumps({"permissions": {"deny": DENIES}}))
+        log = home / "t3.jsonl"
+
+        def check(code):
+            result = fixture.live(log, "--require-t3")
+            self.assertEqual(result.returncode, code, result.stderr)
+            self.assertNotIn("hidden-", result.stdout + result.stderr + log.read_text())
+            self.assertEqual(log.read_text().splitlines()[-1], result.stdout.strip())
+            return json.loads(result.stdout)
+
+        self.assertTrue(check(0)["t3_checked"])
+        (fleet / "seat-coordinator.json").write_bytes(external.read_bytes())
+        external.write_text(json.dumps({"permissions": {"deny": ["hidden-tool"]}}))
+        self.assertEqual({f["item"] for f in check(1)["failures"]}, {"permissions.deny." + t for t in DENIES})
+        config = providers["coordinator"]["config"]
+        for args in (config["launchArgs"] + " --settings=hidden-path", "--settings 'hidden-open", "", "--settings /absent"):
+            config["launchArgs"] = args
+            path.write_text(json.dumps({"providerInstances": providers}))
+            self.assertIn("--settings", [f["item"] for f in check(1)["failures"]])
+        path.write_text("hidden-bad-json")
+        self.assertFalse(check(1)["t3_checked"])
+        path.unlink()
+        partial = fixture.live(log)
+        self.assertEqual(partial.returncode, 1)
+        self.assertEqual([f["kind"] for f in json.loads(partial.stdout)["failures"]], ["t3"])
+        self.assertEqual(len(log.read_text().splitlines()), 8)
+
+    def test_stale_auxiliary_file(self):
+        home = self.homes["personal", "skills"]
+        name = "hill-climb/references/helpers.md"
+        path = home.home / hp.SHARE / "canonical/skills" / name
+        self.addCleanup(path.write_bytes, path.read_bytes())
+        path.write_text("hidden-support")
+        row = self.check_live(home, 1)
+        self.assertEqual([(f["kind"], f["item"]) for f in row["failures"]], [("skill-file", name)])
+        self.assertNotIn("hidden-support", json.dumps(row))
+
+    def test_live_retained_marker(self):
+        home = self.stale
+        self.assertTrue((home.home / ".gemini/config/skills" / SKILL).is_symlink())
+        row = self.check_live(home, 1)
+        self.assertIn("gemini", row["skipped_variants"])
+        self.assertEqual([(f["kind"], f["item"]) for f in row["failures"]], [("stale-activation", MARKER)])
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read mode 000")
+    def test_real_unreadable_skill(self):
+        home = self.homes["personal", "all"]
+        path = home.home / hp.SHARE / "canonical/skills" / SKILL / "SKILL.md"
+        self.addCleanup(path.chmod, path.stat().st_mode)
+        path.chmod(0)
+        row = self.check_live(home, 1)
+        self.assertEqual(sorted((f["harness"], f["kind"], f["item"]) for f in row["failures"]),
+                         sorted((root, "unreadable", SKILL) for root in home.spec["skill_roots"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
