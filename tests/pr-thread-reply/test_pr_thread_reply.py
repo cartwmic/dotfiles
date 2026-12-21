@@ -42,28 +42,18 @@ class Rules(unittest.TestCase):
             self.assertEqual(error.exception.reason, "empty-body")
 
     def test_viewer_cache_key_tracks_tokens_host_and_config(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            hosts = root / "hosts.yml"
-            hosts.write_text("github.com:\n  user: Moon\n")
-            base_env = {"GH_HOST": "github.com", "GH_CONFIG_DIR": str(root)}
-            base_key = reply.viewer_cache_key(base_env, "/bin/gh")
-            for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
-                changed = dict(base_env, **{name: "secret-test-value"})
-                key = reply.viewer_cache_key(changed, "/bin/gh")
-                self.assertNotEqual(key, base_key, name)
-                self.assertNotIn("secret-test-value", key)
-            self.assertNotEqual(reply.viewer_cache_key(dict(base_env, GH_HOST="other.test"), "/bin/gh"), base_key)
-            self.assertNotEqual(reply.viewer_cache_key(base_env, "/other/gh"), base_key)
-            hosts.write_text("github.com:\n  user: Starry\n")
-            self.assertNotEqual(reply.viewer_cache_key(base_env, "/bin/gh"), base_key)
-            xdg = root / "xdg"
-            (xdg / "gh").mkdir(parents=True)
-            xdg_hosts = xdg / "gh" / "hosts.yml"
-            xdg_hosts.write_text("github.com:\n  user: Moon\n")
-            xdg_key = reply.viewer_cache_key({"GH_HOST": "github.com", "XDG_CONFIG_HOME": str(xdg)}, "/bin/gh")
-            xdg_hosts.write_text("github.com:\n  user: Comet\n")
-            self.assertNotEqual(reply.viewer_cache_key({"GH_HOST": "github.com", "XDG_CONFIG_HOME": str(xdg)}, "/bin/gh"), xdg_key)
+        base_env = {"GH_HOST": "github.com", "GH_CONFIG_DIR": "/cfg/a", "XDG_CONFIG_HOME": "/xdg/a"}
+        base_key = reply.viewer_cache_key(base_env, "/bin/gh", hosts_signature=(1, 10))
+        for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+            changed = dict(base_env, **{name: "secret-test-value"})
+            key = reply.viewer_cache_key(changed, "/bin/gh", hosts_signature=(1, 10))
+            self.assertNotEqual(key, base_key, name)
+            self.assertNotIn("secret-test-value", key)
+        self.assertNotEqual(reply.viewer_cache_key(dict(base_env, GH_HOST="other.test"), "/bin/gh", hosts_signature=(1, 10)), base_key)
+        self.assertNotEqual(reply.viewer_cache_key(dict(base_env, GH_CONFIG_DIR="/cfg/b"), "/bin/gh", hosts_signature=(1, 10)), base_key)
+        self.assertNotEqual(reply.viewer_cache_key(dict(base_env, XDG_CONFIG_HOME="/xdg/b"), "/bin/gh", hosts_signature=(1, 10)), base_key)
+        self.assertNotEqual(reply.viewer_cache_key(base_env, "/other/gh", hosts_signature=(1, 10)), base_key)
+        self.assertNotEqual(reply.viewer_cache_key(base_env, "/bin/gh", hosts_signature=(2, 10)), base_key)
 
     def test_matching_parent_for_api_fallback_receipts(self):
         for mode, key, kind in (("comment", "issue_url", "issues"), ("inline", "pull_request_url", "pulls"),
@@ -479,6 +469,12 @@ class Journeys(unittest.TestCase):
                 self.assertTrue(bad["partial"])
                 self.assertEqual(bad["error_code"], "invalid-receipt")
                 self.assertFalse(bad["verified"])
+        api_in_html = self.invoke(*BODY, *THREAD, "--resolve", code=3,
+                                  RECEIPT_URL="https://api.github.com/repos/octo/demo/pulls/comments/91")
+        self.assertTrue(api_in_html["partial"])
+        self.assertEqual(api_in_html["error_code"], "invalid-receipt")
+        self.assertFalse(api_in_html["resolved"])
+        self.assertNotIn("resolve", self.kinds)
 
     def test_dry_run_includes_check_and_participants_without_writes(self):
         result = self.invoke(*BODY, "--reply-to", "3000000000", "--dry-run", CASE="human")

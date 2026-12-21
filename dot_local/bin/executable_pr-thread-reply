@@ -166,17 +166,20 @@ def valid_login(value):
     return isinstance(value, str) and bool(re.fullmatch(r"[\w.-]+(?:\[bot\])?", value, re.ASCII))
 
 
-def viewer_cache_key(environ=None, binary=None):
+def viewer_cache_key(environ=None, binary=None, hosts_signature=None):
     env = os.environ if environ is None else environ
     config = env.get("GH_CONFIG_DIR")
     xdg = env.get("XDG_CONFIG_HOME")
-    config_dir = Path(config) if config else (Path(xdg) / "gh" if xdg else Path.home() / ".config/gh")
-    hosts = config_dir / "hosts.yml"
-    try:
-        stat = hosts.stat()
-        signature = (stat.st_mtime_ns, stat.st_size)
-    except OSError:
-        signature = None
+    if hosts_signature is None:
+        config_dir = Path(config) if config else (Path(xdg) / "gh" if xdg else Path.home() / ".config/gh")
+        hosts = config_dir / "hosts.yml"
+        try:
+            stat = hosts.stat()
+            signature = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            signature = None
+    else:
+        signature = hosts_signature
     digests = [hashlib.sha256(env[name].encode()).hexdigest() if name in env else None
                for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")]
     resolved = binary if binary is not None else (shutil.which(gh_bin()) or gh_bin())
@@ -347,13 +350,23 @@ def inline_fields(args, record):
     return ["-f", "path=" + args.path, "-F", f"line={args.line}", "-f", "side=" + args.side, "-f", "commit_id=" + sha]
 
 
+def is_web_pr_url(url, repo, pr):
+    if not isinstance(url, str):
+        return False
+    try:
+        path = urlparse(url).path
+    except ValueError:
+        return False
+    return bool(re.fullmatch(f"/(?i:{re.escape(repo)})/pull/{pr}", path))
+
+
 def has_matching_parent(payload, repo, pr, mode, host=None):
     """Confirm an API-fallback comment receipt belongs to the target pull request."""
     if not isinstance(payload, dict):
         return False
     html_url = payload.get("html_url")
     comment_id = payload.get("id")
-    if html_url and valid_receipt_url(html_url, repo, pr, comment_id, mode, host=host):
+    if is_web_pr_url(html_url, repo, pr) and valid_receipt_url(html_url, repo, pr, comment_id, mode, host=host):
         return True
     parent_key = "issue_url" if mode == "comment" else "pull_request_url"
     parent_kind = "issues" if mode == "comment" else "pulls"
@@ -412,7 +425,7 @@ def post(args, root, fields, path, body, record):
     if not valid_receipt_url(url, args.repo, args.pr, comment_id, args.mode):
         raise Stop("invalid-receipt", "GitHub returned an unexpected comment URL. Inspect the PR")
     record["posted_url"] = url
-    is_api_fallback = not bool(result.get("html_url"))
+    is_api_fallback = not is_web_pr_url(url, args.repo, args.pr)
     parent_ok = (not is_api_fallback) or has_matching_parent(result, args.repo, args.pr, args.mode)
     if not matches(body, result.get("body")) or not parent_ok:
         kind = "issues" if args.mode == "comment" else "pulls"

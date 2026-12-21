@@ -30,14 +30,21 @@ class SkillTest(unittest.TestCase):
 
     def test_independent_first_round_and_frozen_inputs(self):
         first = self.body.split("## Round 2", 1)[0]
-        for term in ("verbatim", "raw sources", "what the user gets", "inventory", "equivalents", "collisions"):
-            self.assertIn(term, first)
-        self.assertRegex(first, r"read-only.*until [^.]*round [^.]*finish")
+        for pattern in (
+            r"(?i)owner's question verbatim and the raw sources",
+            r"(?i)ask what the user gets and when",
+            r"(?i)save local inventory,\s*comparisons,\s*equivalents and collisions for round 2",
+            r"(?i)read-only.*wait until everyone in the round has finished before editing",
+        ):
+            self.assertRegex(first, pattern)
 
     def test_coverage_requires_matching_evidence(self):
-        self.assertRegex(self.body, r"(?i)covered[^.]*quote[^.]*path:line")
-        for term in ("same trigger", "same lifecycle stage", "merge", "readiness", "pre-review"):
-            self.assertIn(term, self.body)
+        for pattern in (
+            r"(?i)claim\s+.covered.\s+or\s+.already handled.,\s*quote the local line at\s+`path:line`",
+            r"(?i)same result at the same trigger and the same lifecycle stage",
+            r"(?i)a merge gate cannot establish readiness or replace a pre-review check",
+        ):
+            self.assertRegex(self.body, pattern)
 
     def test_all_ideas_survive_comparison_and_reporting(self):
         second = self.body.split("## Round 2", 1)[1]
