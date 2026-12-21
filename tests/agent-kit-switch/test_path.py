@@ -102,7 +102,7 @@ class KitPath(unittest.TestCase):
     def assert_log(self, outcome, action="retire-workflows-shim"):
         record = json.loads((self.home / ".local/state/agent-harness" / (action + ".jsonl")).read_text())
         self.assertEqual(record["action"], action)
-        self.assertEqual(record["outcome"], outcome)
+        self.assertEqual(record["outcome"], outcome, record.get("error"))
         UUID(record["action_id"])
         self.assertEqual(datetime.fromisoformat(record["ts"]).utcoffset().total_seconds(), 0)
         self.assertGreaterEqual(record["duration_ms"], 0)
@@ -190,8 +190,12 @@ class KitPath(unittest.TestCase):
         self.assertIn("PermissionError", self.assert_log("error")["error"])
 
     def restore(self):
+        env = {**self.shell_env(), "CHEZMOI_EXECUTABLE": CHEZMOI}
+        # CI's offline wrapper needs the real binary even on the isolated shell PATH.
+        if "CI_OFFLINE_REAL_CHEZMOI" in os.environ:
+            env["CI_OFFLINE_REAL_CHEZMOI"] = os.environ["CI_OFFLINE_REAL_CHEZMOI"]
         return subprocess.run([sys.executable, ROOT / "scripts/mise-migrate.py", "restore"],
-                              cwd=self.tmp, env={**self.shell_env(), "CHEZMOI_EXECUTABLE": CHEZMOI}, capture_output=True, text=True, timeout=60)
+                              cwd=self.tmp, env=env, capture_output=True, text=True, timeout=60)
 
     def test_restore_without_migration_keeps_unrelated_drop_in(self):
         personal = self.home / ".config/mise/conf.d/00-personal.toml"

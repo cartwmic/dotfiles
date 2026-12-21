@@ -22,6 +22,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
 import inproc  # noqa: E402
+import source_tree  # noqa: E402
+import work_data  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/import_release_skills.py"
@@ -587,6 +589,29 @@ class PinsOnlyTests(Fixture):
         self.assertEqual(self.tree_state(), before)  # the canonical tree is unchanged and holds none of the retired names
         self.assertEqual(list(before), ["my-own-skill/SKILL.md"])
         self.assertEqual(self.config.read_text(), 'gh = "latest"\n' + self.PINS.replace('version = "0.9.0"', 'version = "1.0.0"'))
+
+    def test_work_guide_runs_the_checkout_importer_on_linux_and_macos(self):
+        work = source_tree.ScratchChezmoi("axon-work-computer")
+        tool = Path("dot_local/user_scripts/executable_import_release_skills.py")
+        (self.source / tool).parent.mkdir(parents=True)
+        shutil.copy(ROOT / tool, self.source / tool)
+        env = source_tree.chezmoi_env(self.home, REPO=str(self.source), FAKE_GH_STATE=str(self.state_path))
+        env["PATH"] = str(self.bin) + os.pathsep + env["PATH"]
+        for system in ("linux", "darwin"):
+            with self.subTest(system=system):
+                data = json.dumps({**work_data.WORK_DATA, "chezmoi": {"os": system}})
+                guide = work.run("cat", "--override-data", data, work.home / ".local/share/agent-harness/README.md", text=True, check=True)
+                deployed = work.run("cat", "--override-data", data, work.home / ".local/user_scripts/import_release_skills.py", check=True)
+                self.assertEqual(deployed.stdout, (ROOT / tool).read_bytes())
+                lines = guide.stdout.splitlines()
+                index = lines.index(f'TOOL="$REPO/{tool}"')
+                preview = lines[index + 1].split("#")[0].strip()
+                self.assertEqual(preview, 'python3 "$TOOL" import vX.Y.Z --source "$REPO" --pins')
+                command = lines[index] + "\n" + preview.replace("vX.Y.Z", "v1.0.0")
+                result = subprocess.run(["sh", "-ec", command], cwd=self.source, env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("pins: 0.9.0 -> 1.0.0", result.stdout)
+                self.assertIn("dry run: nothing written", result.stdout)
 
     def test_manual_pin_preview_and_apply_follow_the_managed_file(self):
         tools = self.source / "dot_local/user_scripts"
