@@ -84,6 +84,36 @@ class FleetSourcesPure(unittest.TestCase):
         for raw in (123, True):
             self.assertEqual(fs.normalize_prs(raw), [])
 
+    def test_only_background_task_objects_keep_a_thread_busy(self):
+        agent = {"kind": "agent"}
+        for raw, expected in (([None], []), ("bad", []), ([agent], [agent]), ([None, agent], [agent])):
+            with self.subTest(raw=raw):
+                tasks = fs.normalize_background_tasks(raw)
+                self.assertEqual(tasks, expected)
+                self.assertEqual(fs.is_idle_thread({"pendingBackgroundTasks": tasks}), not expected)
+
+    def test_open_count_accepts_only_nonnegative_integers_and_keeps_numbered_snapshots(self):
+        for count, expected in ((True, 0), (-1, 0), ("3", 0), (2, 2), (None, 0)):
+            for prs in ([], [pr_obj("o/r", 1)]):
+                with self.subTest(count=count, prs=prs):
+                    self.assertEqual(fs.normalize_open_pr_count(fs.normalize_prs(prs), count), max(expected, len(prs)))
+        self.assertEqual(fs.normalize_open_pr_count(fs.normalize_prs([pr_obj("o/r", 1, "merged")]), 0), 0)
+
+    def test_workflow_results_accept_only_json_objects(self):
+        self.assertEqual(fs.normalize_workflow_result('{"outcome":"completed"}'), {"outcome": "completed"})
+        for raw in (None, "bad", "[1]", "true", "42", '"text"'):
+            with self.subTest(raw=raw):
+                self.assertIsNone(fs.normalize_workflow_result(raw))
+
+    def test_receipts_without_identifiers_preserve_independent_refusals(self):
+        receipt = dict(ts=NOW_ISO, action="land", stage="result", outcome="refused")
+        first = json.dumps(dict(receipt, repo="o/a", prs=[1], reason="review"))
+        second = json.dumps(dict(receipt, repo="o/b", prs=[2], reason="build"))
+        parsed = fs.parse_actions_lines([first, second, first])
+        self.assertEqual(len(parsed["refused"]), 2)
+        self.assertEqual({key: r["reason"] for key, r in parsed["latest_refusal"].items()},
+                         {("o/a", 1): "review", ("o/b", 2): "build"})
+
     def test_actions_counts_land_and_override_receipts_and_clears_stale_refusal(self):
         cutoff = NOW - datetime.timedelta(hours=24)
         lines = [
@@ -307,6 +337,7 @@ class EndToEnd(unittest.TestCase):
             "AGENT_COORDINATOR_THREAD_ID": "",
             "XDG_STATE_HOME": str(cls.tmp / "state"),
             "FLEET_VIEW_T3_DB": str(cls.db),
+            "FLEET_VIEW_HQ_ROOT": "/home/u/.local/share/coordinator-workspace",
             "FLEET_VIEW_STATE": str(cls.ops),
             "FLEET_VIEW_COORDINATOR_DIR": str(cls.coord),
             "FLEET_VIEW_OPEN_ITEMS": str(cls.oi),
@@ -337,37 +368,27 @@ class EndToEnd(unittest.TestCase):
             con.close()
             return fs.read_threads_db(path, NOW)["threads"][0]
 
-    def test_only_background_task_objects_keep_a_thread_busy(self):
+    def test_thread_filters_background_tasks(self):
         agent = {"kind": "agent"}
-        for raw, expected in (([None], []), ("bad", []), ([agent], [agent]), ([None, agent], [agent])):
-            with self.subTest(raw=raw):
-                thread = self.read_thread(pendingBackgroundTasks=raw)
-                self.assertEqual(thread["pendingBackgroundTasks"], expected)
-                self.assertEqual(fs.is_idle_thread(thread), not expected)
+        thread = self.read_thread(pendingBackgroundTasks=[None, agent])
+        self.assertEqual(thread["pendingBackgroundTasks"], [agent])
+        self.assertFalse(fs.is_idle_thread(thread))
 
-    def test_open_count_accepts_only_nonnegative_integers_and_keeps_numbered_snapshots(self):
-        for count, expected in ((True, 0), (-1, 0), ("3", 0), (2, 2), (None, 0)):
-            with self.subTest(count=count):
-                for prs in ([], [pr_obj("o/r", 1)]):
-                    thread = self.read_thread(openPullRequestCount=count, prs=prs)
-                    self.assertEqual(thread["openPullRequestCount"], max(expected, len(prs)))
+    def test_thread_counts_numbered_open_prs_despite_invalid_count(self):
+        thread = self.read_thread(openPullRequestCount="3", prs=[pr_obj("o/r", 1)])
+        self.assertEqual(thread["openPullRequestCount"], 1)
 
-    def test_workflow_results_accept_only_json_objects(self):
+    def test_workflow_and_decision_results_are_normalized(self):
         path = self.tmp / "results.sqlite"
         con = make_db(path)
-        values = ['{"outcome":"completed"}', None, "bad", "[1]", "true", "42", '"text"']
-        for i, value in enumerate(values):
-            con.execute("INSERT INTO fixture_rows VALUES ('workflow_run', ?)", (json.dumps({
-                "run_id": str(i), "workflow": "change", "status": "running", "result_json": value,
-            }),))
+        add_workflow(con, "active", "change", "Build", "running", NOW_ISO, result=[1])
         add_workflow(con, "bad", "decision", "Question", "completed", NOW_ISO, ended_at=NOW_ISO,
                      result={"key": ["bad"], "outcome": {"bad": True}, "choice": ["bad"]})
         con.commit()
         con.close()
         db = fs.read_threads_db(path, NOW)
-        results = {r["runId"]: r["result"] for r in db["active_runs"]}
-        self.assertEqual(results.pop("0"), {"outcome": "completed"})
-        self.assertEqual(results, {str(i): None for i in range(1, len(values))})
+        active, = db["active_runs"]
+        self.assertIsNone(active["result"])
         decision, = db["decisions_ended"]
         self.assertEqual((decision["key"], decision["outcome"], decision["choice"]), ("", "", ""))
 
@@ -491,6 +512,7 @@ class EndToEnd(unittest.TestCase):
         r = subprocess.run([sys.executable, str(FLEET_VIEW), "--door", "test"], env=self.env, capture_output=True, text=True, check=False, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         out = r.stdout
+        self.assertIn("**Open (7 leads, 3 active in the last day)**", out)
         self.assertIn("[Dotfiles active lead](t3-thread://v2/env-test/mcp:ag-lead)", out)
         self.assertIn("Codex active lead", out)
         self.assertIn("Old open PR lead", out)
@@ -516,6 +538,7 @@ class EndToEnd(unittest.TestCase):
         rows = [json.loads(l) for l in (self.ops / "fleet.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertEqual((rows[0]["outcome"], rows[0]["open"], rows[0]["merged_24h"], rows[0]["refused_24h"], rows[0]["closed_24h"], rows[0]["show_all"], rows[0]["source"]), ("ok", 7, 1, 1, 2, False, "sqlite"))
         for row in rows:
+            self.assertEqual(row["displayed_merges"], [{"change_id": "m1", "run": "merge-run", "action": "land"}])
             self.assertEqual(row["parked_ids"], ["mcp:parked-lead"])
             self.assertEqual((row["parked_count"], row["parked_oldest_s"]), (1, 273650))
         self.assertEqual((rows[1]["show_all"], rows[1]["source"]), (True, "sqlite"))
@@ -627,9 +650,27 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(r_miss.returncode, 1)
         self.assertIn("missing", r_miss.stderr)
 
+    def test_invalid_environment_id_cannot_break_digest_or_fleet(self):
+        folder = self.tmp / "invalid-environment"
+        folder.mkdir()
+        (folder / "environment-id").write_bytes(b"\xff")
+        db = folder / "statev2.sqlite"
+        con = make_db(db)
+        add_thread(con, "closed", "p-hq", "Finished", "codex", NOW_ISO, settled_at=NOW_ISO)
+        con.commit()
+        con.close()
+        env = dict(self.env, COORDINATOR_DIGEST_DB=str(db))
+        digest = inproc.run_script(DIGEST, env=env, isolated=False)
+        self.assertEqual(digest.returncode, 0, digest.stderr)
+        self.assertIn("**Closed leads (1)**\n- Finished", digest.stdout)
+        self.assertEqual(fs.read_threads_db(db, NOW)["closed_leads"][0]["link"], "")
+        summary = fs.read_threads_db(db, NOW, include_open=False, include_runs=False, include_messages=False)
+        self.assertEqual(summary["closed_leads"], [
+            {"threadId": "closed", "title": "Finished", "settledAt": NOW_ISO, "updatedAt": NOW_ISO}])
+
     def test_empty_database_requires_only_tables_used_by_each_command(self):
-        shared = ("projection_projects", "orchestration_v2_projection_threads", "workflow_runs")
-        fleet_only = ("orchestration_v2_projection_runs", "orchestration_v2_projection_messages",
+        shared = ("orchestration_v2_projection_threads", "workflow_runs")
+        fleet_only = ("projection_projects", "orchestration_v2_projection_runs", "orchestration_v2_projection_messages",
                       "workflow_steps", "workflow_waits")
         for table in shared + fleet_only:
             with self.subTest(table=table):

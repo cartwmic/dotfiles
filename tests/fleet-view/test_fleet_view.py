@@ -156,6 +156,7 @@ class FleetCase(unittest.TestCase):
         (self.dir / "oi.json").write_text(json.dumps(self.oi), encoding="utf-8")
         env = dict(os.environ, FLEET_VIEW_T3_DB=str(self.db), FLEET_VIEW_STATE=str(self.state), FLEET_VIEW_LOG=str(self.log),
                    FLEET_VIEW_NOW=NOW, FLEET_VIEW_COORDINATOR_DIR=str(self.dir), TZ="UTC",
+                   FLEET_VIEW_HQ_ROOT="/home/u/.local/share/coordinator-workspace",
                    FLEET_VIEW_OPEN_ITEMS=str(self.oi_bin), FAKE_OI_CONFIG=str(self.dir / "oi.json"), FAKE_OI_CALLS=str(self.oi_calls),
                    GATE_MOVERS_PATH=str(self.dir / "gate-movers.json"))
         env.update(extra)
@@ -253,7 +254,7 @@ class FleetView(FleetCase):
         self.assertEqual(self.section(out, "Stuck"), ["**Stuck (0)**", "Nothing."])
 
         opened = self.section(out, "Open")
-        self.assertEqual(opened[0], "**Open (5 leads, 4 active in the last day)**")
+        self.assertEqual(opened[0], "**Open (5 leads, 3 active in the last day)**")
         # newest activity first; a lead and its link, its state, age and each open pull request as a link; the run that reports to it with its Plane key; its last words whole
         self.assertEqual(opened[1], "- [Garden dotfiles](t3-thread://v2/env-test/mcp:lead-a) — idle 5m, started 1d ago, "
                                     "open PRs [#1600](https://github.com/o/r/pull/1600), [#1601](https://github.com/o/r/pull/1601)")
@@ -297,6 +298,7 @@ class FleetView(FleetCase):
             "needs_you_above": False, "closed_ids": ["mcp:lead-done"],
             "open_ids": ["mcp:lead-a", "mcp:lead-s", "mcp:lead-b", "mcp:lead-old-busy", "mcp:lead-old"],
             "parked_ids": ["mcp:lead-old"], "refused_24h": 0, "displayed_refusals": [],
+            "displayed_merges": [{"change_id": f"m{n}", "run": "", "action": "land"} for n in (6, 5, 4, 3, 2)],
         })
         self.assertEqual((row["gate_missed"], row["gate_duplicates"], row["gate_duplicates_top_block"], row["gate_table_missing"], row["gate_fold_errors"]),
                          (0, 0, 0, False, 0))
@@ -477,6 +479,15 @@ class FleetView(FleetCase):
             "  “words”",
         ])
         self.assertEqual(self.section(done.stdout, "Reporting to the Coordinator"), ["**Reporting to the Coordinator (1)**", "- old-kernel: revise: stopped"])
+
+    def test_similarly_named_workspace_is_outside_hq(self):
+        self.con.execute("INSERT INTO fixture_rows VALUES ('project', ?)", (json.dumps({
+            "project_id": "p-old", "workspace_root": "/work/old-coordinator-workspace",
+        }),))
+        self.add_thread("home", "Home lead", "")
+        self.add_thread("old", "Other lead", "", project="old")
+        self.assertEqual(self.view().returncode, 0)
+        self.assertEqual(self.rows()[0]["leads_outside_hq"], 1)
 
     def test_empty_home_does_not_miscount_leads_outside_it(self):
         self.add_thread("mcp:lead-s", "Scratch lead", "Working.", project="dot")
@@ -868,11 +879,16 @@ class NeedsWaitingStuck(FleetCase):
 
     def test_gate_measures_writes_one_row_with_its_door_and_makes_no_fourth_call(self):
         self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "ask", "Owner?")])
+        (self.dir / "actions.jsonl").write_text(json.dumps({
+            "ts": NOW, "change_id": "m1", "action": "land", "stage": "result", "outcome": "merged",
+        }))
         done = self.view("--gate-measures")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("Fleet view top block duplicates: 0", done.stdout)
         self.assertEqual(len(self.oi_calls_made()), 2)
         self.assertEqual(self.rows()[0]["door"], "gate-measures")
+        self.assertEqual(self.rows()[0]["merged_24h"], 1)
+        self.assertEqual(self.rows()[0]["displayed_merges"], [])
         self.assertEqual(len(self.rows()), 1)
         self.oi["measures"] = {"exit": 1, "stdout": ""}
         bad = self.view("--gate-measures")

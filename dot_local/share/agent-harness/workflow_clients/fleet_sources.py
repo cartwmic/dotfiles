@@ -14,7 +14,8 @@ import sqlite3
 import time
 
 DEFAULT_DB = Path.home() / ".t3/userdata/statev2.sqlite"
-DEFAULT_STATE_MD = Path.home() / ".local/share/coordinator-workspace/STATE.md"
+DEFAULT_HQ_ROOT = Path.home() / ".local/share/coordinator-workspace"
+DEFAULT_STATE_MD = DEFAULT_HQ_ROOT / "STATE.md"
 THREAD_ID = re.compile(r"[A-Za-z0-9._:-]{1,200}")
 REL_SHORT_RE = re.compile(r"^\s*(\d+)\s*([mhdw])\s*$", re.IGNORECASE)
 REL_AGO_RE = re.compile(r"^\s*(\d+)\s+(minute|minutes|min|mins|hour|hours|hr|hrs|day|days|week|weeks)\s+ago\s*$", re.IGNORECASE)
@@ -201,6 +202,23 @@ def normalize_prs(raw_prs):
     return out
 
 
+def normalize_background_tasks(raw):
+    return [task for task in raw if isinstance(task, dict)] if isinstance(raw, list) else []
+
+
+def normalize_open_pr_count(prs, raw_count):
+    count = raw_count if type(raw_count) is int and raw_count >= 0 else 0
+    return max(count, sum(1 for pr in prs if pr["state"] == "open"))
+
+
+def normalize_workflow_result(raw_json):
+    try:
+        result = json.loads(raw_json) if raw_json else None
+    except ValueError:
+        return None
+    return result if isinstance(result, dict) else None
+
+
 def parse_unsent_fyis(state_md_text):
     """Extract bullet items from `## Unsent FYIs` in STATE.md without mutating it.
 
@@ -237,8 +255,9 @@ def parse_unsent_fyis(state_md_text):
 
 
 def parse_actions_lines(lines, cutoff=None, *, include_refusals=True):
-    """Count the newest valid result per (run, change_id, action), even when run is absent.
+    """Count the newest valid result per (run, change_id, action).
 
+    Without either identifier, deduplicate only matching receipt details.
     A merge wins a tie with a refusal. Both modes count refusals in the window.
     Only fleet-view needs unresolved refusals from before the cutoff to annotate open PRs.
     """
@@ -260,12 +279,8 @@ def parse_actions_lines(lines, cutoff=None, *, include_refusals=True):
         if ts is None or (not include_refusals and cutoff is not None and ts < cutoff):
             continue
         run, change = str(row.get("run") or ""), str(row.get("change_id") or "")
-        key = (run, change, action)
-        prev = terminal.get(key)
-        if prev and (prev["dt"], prev["outcome"] != "refused") >= (ts, outcome != "refused"):
-            continue
         prs = row.get("prs")
-        terminal[key] = {
+        rec = {
             "ts": row["ts"], "dt": ts, "change_id": change, "run": run,
             "action": action, "outcome": outcome, "repo": str(row.get("repo") or ""),
             "prs": [p for p in prs if type(p) is int] if isinstance(prs, list) else [],
@@ -273,6 +288,12 @@ def parse_actions_lines(lines, cutoff=None, *, include_refusals=True):
             "failed_stage": str(row.get("failed_stage") or ""),
             "reason": str(row.get("reason") or ""),
         }
+        key = (run, change, action) if run or change else (
+            rec["repo"], tuple(rec["prs"]), action, ts, outcome, rec["failed_stage"], rec["reason"])
+        prev = terminal.get(key)
+        if prev and (prev["dt"], prev["outcome"] != "refused") >= (ts, outcome != "refused"):
+            continue
+        terminal[key] = rec
 
     merged, refused, latest_refusal = [], [], {}
     # Replay chronologically, clearing a refusal when a merge has the same timestamp.
@@ -488,7 +509,7 @@ def _environment_id(db_path):
     env_file = Path(db_path).resolve().parent / "environment-id"
     try:
         value = env_file.read_text(encoding="utf-8").strip()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return ""
     return value if re.fullmatch(r"[A-Za-z0-9._:-]+", value) else ""
 
@@ -497,34 +518,27 @@ def _thread_link(env_id, thread_id):
     return "t3-thread://v2/%s/%s" % (env_id, thread_id) if env_id else ""
 
 
-def _thread_dict(thread_id, title, created_at, updated_at, payload, workspace_root, status, env_id=""):
-    prs = normalize_prs(payload.get("pullRequests"))
-    raw_bg = payload.get("pendingBackgroundTasks")
-    count = payload.get("openPullRequestCount")
-    if type(count) is not int or count < 0:
-        count = 0
-    return {
+def _thread_dict(thread_id, title, created_at, updated_at, payload, workspace_root, status, env_id, *, fleet_details):
+    summary = {
         "threadId": thread_id,
-        "workspaceRoot": workspace_root or "",
         "title": title or payload.get("title") or thread_id,
-        "link": _thread_link(env_id, thread_id),
-        "status": status or "completed",
         "settledAt": payload.get("settledAt"),
-        "pullRequests": prs,
-        "openPullRequestCount": max(count, sum(1 for p in prs if p["state"] == "open")),
-        "pendingBackgroundTasks": [x for x in raw_bg if isinstance(x, dict)] if isinstance(raw_bg, list) else [],
-        "blockedOnThreadWait": bool(payload.get("blockedOnThreadWait")),
-        "createdAt": created_at or payload.get("createdAt"),
         "updatedAt": updated_at or payload.get("updatedAt"),
     }
-
-
-def _workflow_result(result_json):
-    try:
-        result = json.loads(result_json) if result_json else None
-    except ValueError:
-        return None
-    return result if isinstance(result, dict) else None
+    if not fleet_details:
+        return summary
+    prs = normalize_prs(payload.get("pullRequests"))
+    return {
+        **summary,
+        "workspaceRoot": workspace_root or "",
+        "link": _thread_link(env_id, thread_id),
+        "status": status or "completed",
+        "pullRequests": prs,
+        "openPullRequestCount": normalize_open_pr_count(prs, payload.get("openPullRequestCount")),
+        "pendingBackgroundTasks": normalize_background_tasks(payload.get("pendingBackgroundTasks")),
+        "blockedOnThreadWait": bool(payload.get("blockedOnThreadWait")),
+        "createdAt": created_at or payload.get("createdAt"),
+    }
 
 
 def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_ids=frozenset(), include_open=True,
@@ -532,13 +546,15 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                     connect=connect_ro):
     """Read leads, workflows, questions and decisions from statev2.sqlite in read-only mode.
 
-    Always reads threads and projects. A missing table used by the requested
-    subsets raises sqlite3.OperationalError even when there are no rows.
+    Only open leads and runs require project data and thread links.
+    A missing table used by the requested subsets raises sqlite3.OperationalError
+    even when there are no rows.
     """
     t0 = time.monotonic()
     if cutoff is None:
         cutoff = now - IDLE_FOLD
-    env_id = _environment_id(db_path)
+    fleet_details = include_open or include_runs
+    env_id = _environment_id(db_path) if fleet_details else ""
     con = connect(db_path)
     try:
         con.execute("BEGIN")
@@ -553,27 +569,23 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
         # Match T3's active-shell expression index so SQLite can filter on
         # settledAt without decoding every thread payload on every check-in.
         settled_at = "CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.settledAt') END"
+        project_join = "LEFT JOIN projection_projects p ON p.project_id = t.project_id" if fleet_details else ""
+        thread_query = f"""
+            SELECT t.thread_id, t.title, t.created_at, t.updated_at, t.payload_json,
+                   {"p.workspace_root" if fleet_details else "NULL"} AS workspace_root
+            FROM orchestration_v2_projection_threads t
+            {project_join}
+            WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
+        """
         unsettled_rows = []
         if include_open:
             unsettled_rows = con.execute(
-                f"""
-                SELECT t.thread_id, t.title,
-                       t.created_at, t.updated_at, t.payload_json, p.workspace_root
-                FROM orchestration_v2_projection_threads t
-                LEFT JOIN projection_projects p ON p.project_id = t.project_id
-                WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
-                  AND ({settled_at}) IS NULL
-                """
+                f"{thread_query} AND ({settled_at}) IS NULL"
             ).fetchall()
 
         cutoff_iso = cutoff.astimezone(timezone.utc).isoformat()
         settled_rows = con.execute(
-            f"""
-            SELECT t.thread_id, t.title,
-                   t.created_at, t.updated_at, t.payload_json, p.workspace_root
-            FROM orchestration_v2_projection_threads t
-            LEFT JOIN projection_projects p ON p.project_id = t.project_id
-            WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
+            f"""{thread_query}
               AND julianday({settled_at}) >= julianday(?)
             ORDER BY julianday({settled_at}) DESC
             """,
@@ -597,7 +609,7 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                         other_threads[tid] = {"title": title, "link": _thread_link(env_id, tid)}
                     continue
                 status = _latest_run_status(con, tid) if want_status and include_runs else "completed"
-                dest.append(_thread_dict(tid, title, cat, uat, payload, wroot, status, env_id=env_id))
+                dest.append(_thread_dict(tid, title, cat, uat, payload, wroot, status, env_id, fleet_details=fleet_details))
 
         ingest(unsettled_rows, threads, True)
         ingest(settled_rows, closed_leads, False)
@@ -622,7 +634,7 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
             ).fetchall():
                 active_runs.append({
                     "runId": rid, "workflow": wf, "title": title or rid, "status": status,
-                    "detail": detail, "result": _workflow_result(result_json),
+                    "detail": detail, "result": normalize_workflow_result(result_json),
                     "startedAt": started_at, "endedAt": ended_at,
                 })
             for rid, wf, title, status, detail, result_json, started_at, ended_at in con.execute(
@@ -640,7 +652,7 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                     continue
                 changes_ended.append({
                     "runId": rid, "workflow": wf, "title": title or rid, "status": status,
-                    "detail": detail, "result": _workflow_result(result_json),
+                    "detail": detail, "result": normalize_workflow_result(result_json),
                     "startedAt": started_at, "endedAt": ended_at,
                 })
             active_ids = [r["runId"] for r in active_runs]
@@ -650,7 +662,7 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                     f"SELECT run_id, result_json FROM workflow_steps WHERE run_id IN ({ph}) AND name = 'resolve-thread'",
                     active_ids,
                 ).fetchall():
-                    thread_id = (_workflow_result(sres) or {}).get("threadId")
+                    thread_id = (normalize_workflow_result(sres) or {}).get("threadId")
                     if isinstance(thread_id, str) and thread_id:
                         run_threads[rid] = thread_id
 
@@ -700,7 +712,7 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                 ended_dt = parse_time(ended_at)
                 if ended_dt is None or ended_dt < cutoff:
                     continue
-                res = _workflow_result(result_json) or {}
+                res = normalize_workflow_result(result_json) or {}
                 key, outcome, choice = res.get("key"), res.get("outcome"), res.get("choice")
                 decisions_ended.append({
                     "runId": rid,

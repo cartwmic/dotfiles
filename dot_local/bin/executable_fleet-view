@@ -67,15 +67,16 @@ whole: one notice line says so and the rest of the list prints.
 
 Environment: FLEET_VIEW_T3_DB (SQLite path), FLEET_VIEW_OPEN_ITEMS (open-items command), GATE_MOVERS_PATH (table path),
 FLEET_VIEW_STATE (agent-ops folder), FLEET_VIEW_COORDINATOR_DIR (receipt folder), FLEET_VIEW_LOG (log file),
-FLEET_VIEW_NOW (clock, ISO 8601 UTC).
+FLEET_VIEW_HQ_ROOT (Coordinator workspace path), FLEET_VIEW_NOW (clock, ISO 8601 UTC).
 
 Log: one JSON line per call in $XDG_STATE_HOME/agent-ops/fleet.jsonl (default ~/.local/state/agent-ops/): utc, id, action (`fleet-view`),
 door, outcome (`ok`, `partial` when any read failed, `failed`), duration_ms, needs_you, waiting, stuck, open, open_idle_48h,
 needs_you_above (effective pointer mode), open_ids (all open lead IDs including parked), closed_ids (last 24 h),
 coordinator_runs, leads_outside_hq, parked_count, parked_ids (parked thread IDs, also with --all),
 parked_oldest_s (oldest parked age in whole seconds, null when none),
-source (sqlite), db_ms, show_all, closed_24h, merged_24h, refused_24h, displayed_refusals (one {repo, pr, change_id,
-failed_stage} per printed PR suffix, empty for --gate-measures), and the error for a failure. Gate fields:
+source (sqlite), db_ms, show_all, closed_24h, merged_24h, refused_24h, displayed_merges (one {change_id, run, action}
+per printed receipt), displayed_refusals (one {repo, pr, change_id, failed_stage} per printed PR suffix), and the error
+for a failure. Both displayed lists are empty for --gate-measures. Gate fields:
   gate_missed          int    open-items --measures: owner gates Main's list misses
   gate_missed_max_age_h float  the oldest of those, in hours
   gate_unmapped        int    unmapped rows: log rows with no mover plus open gates with no table row
@@ -596,6 +597,7 @@ def build(data, now, needs_you_above=False, show_all=False):
     elsewhere = [(tid, rs) for tid, rs in under.items() if not (tid and tid == coordinator_id) and tid not in open_lead_ids]
 
     # 3. open
+    active_24h = sum(1 for t in open_leads if now - updated(t) <= WINDOW)
     fresh = [t for t in open_leads if not t["parked"]]
     folded = [t for t in open_leads if t["parked"]]
     oldest = now - min(updated(t) for t in folded) if folded else None
@@ -621,6 +623,7 @@ def build(data, now, needs_you_above=False, show_all=False):
         open_lines.append(entry)
     # 5. closed in the window
     merged = actions["merged"]
+    displayed_merges = merged[:NEWEST_MERGES]
     changes = data["changes_ended"]
     built = [r for r in changes if r.get("status") == "completed" and (r.get("result") or {}).get("outcome") == "completed"]
 
@@ -654,7 +657,7 @@ def build(data, now, needs_you_above=False, show_all=False):
         "closed_ids": [t["threadId"] for t in closed],
         "open_idle_48h": sum(1 for t in open_leads if now - updated(t) > IDLE_FLAG),
         "coordinator_runs": len(coordinator_runs),
-        "leads_outside_hq": sum(1 for t in open_leads if not t["workspaceRoot"].rstrip("/").endswith("coordinator-workspace")),
+        "leads_outside_hq": data["leads_outside_hq"],
         "parked_count": len(folded),
         "parked_ids": [t["threadId"] for t in folded],
         "parked_oldest_s": int(oldest.total_seconds()) if oldest is not None else None,
@@ -662,6 +665,8 @@ def build(data, now, needs_you_above=False, show_all=False):
         "displayed_refusals": displayed_refusals,
         "closed_24h": len(closed),
         "merged_24h": len(merged),
+        "displayed_merges": [{"change_id": r["change_id"], "run": r["run"], "action": r["action"]}
+                             for r in displayed_merges],
     }
     if data.get("open_items_present"):
         counts["open_items"] = len(open_items)
@@ -675,7 +680,7 @@ def build(data, now, needs_you_above=False, show_all=False):
 
     out = ["**What's moving** · %s" % now.astimezone().strftime("%a %-d %b, %H:%M"), ""]
     out += block
-    out += ["", "**Open (%d leads, %d active in the last day)**" % (len(open_leads), len(fresh))]
+    out += ["", "**Open (%d leads, %d active in the last day)**" % (len(open_leads), active_24h)]
     for entry in open_lines:
         out.append("- " + entry[0])
         out += ["  " + line for line in entry[1:]]
@@ -703,7 +708,7 @@ def build(data, now, needs_you_above=False, show_all=False):
     for thread in closed:
         quote = lead_quote(said.get(thread["threadId"]))
         out.append("- %s%s" % (link(thread.get("title"), thread.get("link")), ": “%s”" % quote if quote else ""))
-    out.extend(fs.format_receipt_line(rec) for rec in merged[:NEWEST_MERGES])
+    out.extend(fs.format_receipt_line(rec) for rec in displayed_merges)
     if data.get("open_items_error"):
         out += ["", "(open-items.json could not be read: %s; ages from it are not shown.)" % one_line(data["open_items_error"], 120)]
     if data.get("actions_error"):
@@ -757,8 +762,12 @@ def gather_sqlite(now, db_path, show_all=False):
         if claim.get("key"):
             keys[run["runId"]] = str(claim["key"])
     open_items, open_items_present, open_items_error = read_open_items(state_dir() / "open-items.json")
+    hq_root = Path(os.environ.get("FLEET_VIEW_HQ_ROOT") or fs.DEFAULT_HQ_ROOT).expanduser().resolve(strict=False)
+    roots = {t["workspaceRoot"] for t in db_res["threads"] if t["workspaceRoot"]}
+    hq_roots = {root for root in roots if Path(root).expanduser().resolve(strict=False) == hq_root}
     return {
         **db_res,
+        "leads_outside_hq": sum(1 for t in db_res["threads"] if t["workspaceRoot"] not in hq_roots),
         "actions": actions,
         "actions_error": actions_error,
         "stewards_error": stewards_error,
@@ -1043,6 +1052,7 @@ def main(argv=None):
     fields = gate_fields(read, top_dups)
     workflow_error = None
     if args.gate_measures:
+        counts["displayed_merges"] = []
         counts["displayed_refusals"] = []
         fields["needs_you_dupes"] = needs_dups
         fields["workflow_rows_24h"], workflow_error = workflow_rows_24h(now)
