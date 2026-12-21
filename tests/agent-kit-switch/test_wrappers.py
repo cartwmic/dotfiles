@@ -101,7 +101,6 @@ class Wrappers(unittest.TestCase):
         self.assertEqual(done.stderr, "provider diagnostic\n")
         self.assertEqual(lines, [FLAG, str(rig.dist / "change/main.js"), "verify", "--runner", "kgate", "stdin: {}"])
 
-    @unittest.skipUnless(shutil.which("node"), "the intent CLI requires Node")
     def test_kit_change_forwards_intent_commands_to_local_change(self):
         rig = Rig(self)
         env = rig.intent_env()
@@ -130,7 +129,6 @@ class Wrappers(unittest.TestCase):
         self.assertEqual(json.loads(replay), first)
         run("land", "1", 1)
 
-    @unittest.skipUnless(shutil.which("node"), "the intent CLI requires Node")
     def test_command_routes_in_one_node_process(self):
         module = REPO / "dot_local/bin/executable_change"
         subprocess.run(["node", "-e", """
@@ -143,7 +141,6 @@ for (const command of ["intent", "brief", "verify-intent", "replay", "land", "pr
   assert.equal(providerCommand(command), undefined);
 """, str(module)], check=True, timeout=60)
 
-    @unittest.skipUnless(shutil.which("node"), "the intent CLI requires Node")
     def test_forward_distinguishes_launch_failure_signal_and_exit_one(self):
         rig = Rig(self)
         env = rig.intent_env()
@@ -167,7 +164,6 @@ for (const command of ["intent", "brief", "verify-intent", "replay", "land", "pr
                 self.assertEqual({k: row[k] for k in ("signal", "error_code") if k in row}, reason)
         self.assertEqual(len(log.read_text().splitlines()), 3)
 
-    @unittest.skipUnless(shutil.which("node"), "the intent CLI requires Node")
     def test_forward_logs_one_result_per_request_without_arguments_or_stdin(self):
         rig = Rig(self)
         env = rig.intent_env()

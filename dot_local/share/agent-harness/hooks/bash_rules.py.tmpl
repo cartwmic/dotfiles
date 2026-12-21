@@ -2706,6 +2706,11 @@ def _state_transfer(name, args, incoming, literal):
     selected = flags.positional if name == "pv" else args
     if name in ("rsync", "tar"):
         selected = flags.positional + flags.values("include") + flags.values("include-from") + flags.values("files-from")
+    if name == "rsync":
+        for rule in flags.values("filter"):
+            include = re.match(r"(?:\+|include)(?:\s+|_)(.*)", rule)
+            if include:
+                selected.append(include[1])
     if reads_names:
         selected = selected + literal.splitlines()
     if not incoming and not any(STATE_FILE.search(arg) for arg in selected):
@@ -2763,8 +2768,12 @@ def state_copy_rule(walk, ctx):
                           or ">" in argv[0] or any("statev2.sqlite>" in arg for arg in args))
             if effect == "write" or (stream and redirected):
                 return Matched(STATE_COPY_REFUSED, name)
-            if name == "printf" and not redirected:
-                literal = " ".join(args).replace(r"\n", "\n")
+            if name == "printf" and args and not redirected:
+                fmt = args[0].replace(r"\n", "\n")
+                values = iter(args[1:])
+                if fmt in ("%s", "%s\n"):
+                    fmt *= len(args) - 1
+                literal = re.sub(r"%%|%s", lambda m: "%" if m[0] == "%%" else next(values, ""), fmt)
             elif name != "cat" or redirected or not _state_reads_stdin(name, args):
                 literal = " ".join(args) if name == "echo" and not redirected else ""
     return None
