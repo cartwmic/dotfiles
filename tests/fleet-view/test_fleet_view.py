@@ -8,12 +8,14 @@ Run directly: python3 tests/fleet-view/test_fleet_view.py
 import json
 import os
 import re
+import runpy
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from sqlite_fixture import add_thread, add_wait, add_workflow, make_db, pr_obj
 
@@ -22,6 +24,7 @@ sys.path.insert(0, str(ROOT / "tests/support"))
 import inproc  # noqa: E402
 
 SCRIPT = ROOT / "dot_local/bin/executable_fleet-view"
+fleet_view = SimpleNamespace(**runpy.run_path(str(SCRIPT)))
 REAL_OPEN_ITEMS = ROOT / "dot_local/bin/executable_open-items"
 NOW = "2026-12-08T20:00:00Z"
 COORDINATOR = "mcp:coordinator"
@@ -68,6 +71,58 @@ def item(kind, key, run_id, first_seen, **over):
 
 def keyed(*rows):
     return {row["key"]: row for row in rows}
+
+
+class FleetFormatting(unittest.TestCase):
+    def test_a_run_detail_cut_never_lands_inside_a_link(self):
+        url = "https://example.org/a/long/path/that/crosses/the/cut"
+        self.assertEqual(fleet_view.one_line("w " * 30 + url + " and more words after it", 80),
+                         ("w " * 30).strip() + "…")
+        self.assertEqual(fleet_view.one_line("see " + url + " now", 80), "see " + url + " now")
+
+    def test_a_last_message_longer_than_160_characters_prints_whole_with_no_ellipsis(self):
+        words = "Merged the slice and proved it on the live stack. Next comes the check-in. " * 3
+        self.assertEqual(fleet_view.lead_quote(words), words.strip())
+
+    def test_a_quote_past_800_characters_ends_at_a_sentence_with_more_in_the_thread(self):
+        sentences = ["Sentence %02d ends here." % n for n in range(1, 200)]
+        self.assertEqual(fleet_view.first_paragraph(" ".join(sentences)),
+                         " ".join(sentences[:34]) + " (more in the thread)")
+
+    def test_a_quote_past_800_characters_never_splits_a_link_or_a_word(self):
+        text = "word " * 150 + "https://example.org/" + "p" * 120 + " and the tail is here."
+        self.assertEqual(fleet_view.first_paragraph(text), " ".join(["word"] * 150) + " (more in the thread)")
+        huge = "https://example.org/" + "q" * 900
+        self.assertEqual(fleet_view.first_paragraph(huge), huge)
+
+    def test_a_cut_never_lands_inside_a_markdown_link_label(self):
+        text = "x " * 385 + "See [the fix. it here and more words](http://a.b) " + "y " * 100
+        self.assertEqual(fleet_view.first_paragraph(text), "x " * 385 + "See (more in the thread)")
+
+    def test_a_first_word_over_800_characters_is_cut_at_the_next_space(self):
+        text = "w" * 900 + " " + "tail words " * 50
+        self.assertEqual(fleet_view.first_paragraph(text), "w" * 900 + " (more in the thread)")
+
+    def test_a_later_paragraph_is_never_dropped_without_a_marker(self):
+        self.assertEqual(fleet_view.lead_quote("First paragraph.\n\nSecond paragraph with the detail."),
+                         "First paragraph. (more in the thread)")
+        self.assertEqual(fleet_view.lead_quote("Only paragraph."), "Only paragraph.")
+
+    def test_an_idle_lead_with_no_reason_says_so_only_after_an_hour(self):
+        now = fleet_view.fs.parse_time(NOW)
+        self.assertEqual(fleet_view.idle_reason({"updatedAt": "2026-12-08T19:00:00Z"}, "Stopped.", now), "")
+        old = {"updatedAt": "2026-12-08T18:30:00Z"}
+        self.assertEqual(fleet_view.idle_reason(old, "Stopped.", now), "no idle reason given")
+        lowercase = "idle: waiting on Kelsey"
+        self.assertEqual(fleet_view.idle_reason(old, lowercase, now), "no idle reason given")
+        self.assertEqual(fleet_view.lead_quote(lowercase), lowercase)
+
+    def test_a_working_lead_or_one_waiting_on_a_helper_shows_no_reason(self):
+        now = fleet_view.fs.parse_time(NOW)
+        for fields in ({"status": "running"}, {"pendingBackgroundTasks": [{"taskId": "t", "kind": "agent"}]}):
+            thread = {"updatedAt": "2026-12-08T10:00:00Z", **fields}
+            self.assertEqual(fleet_view.idle_reason(thread, "Building.\nIdle: should not show", now), "")
+            self.assertEqual(fleet_view.lead_quote("Building.\nIdle: should not show"), "Building.")
 
 
 class FleetCase(unittest.TestCase):
@@ -239,6 +294,8 @@ class FleetView(FleetCase):
         self.assertEqual({k: row[k] for k in row if k not in ("utc", "id", "duration_ms", "db_ms", "card_item_duplicates") and not k.startswith("gate_")}, {
             "action": "fleet-view", "door": "main", "outcome": "ok", "source": "sqlite", "show_all": True, "needs_you": 2, "waiting": 1, "stuck": 0, "open": 5, "open_idle_48h": 2,
             "coordinator_runs": 3, "leads_outside_hq": 1, "parked_count": 1, "parked_oldest_s": 259200, "closed_24h": 1, "merged_24h": 7,
+            "needs_you_above": False, "closed_ids": ["mcp:lead-done"],
+            "open_ids": ["mcp:lead-a", "mcp:lead-s", "mcp:lead-b", "mcp:lead-old-busy", "mcp:lead-old"],
             "parked_ids": ["mcp:lead-old"], "refused_24h": 0, "displayed_refusals": [],
         })
         self.assertEqual((row["gate_missed"], row["gate_duplicates"], row["gate_duplicates_top_block"], row["gate_table_missing"], row["gate_fold_errors"]),
@@ -251,6 +308,15 @@ class FleetView(FleetCase):
         # the log holds counts, never a title or a lead's words
         for text in ("Garden", "Planning", "proof-b", "qmd-slim"):
             self.assertNotIn(text, self.log.read_text(encoding="utf-8"))
+
+    def test_open_leads_are_ordered_by_instant_across_offsets_and_fractional_seconds(self):
+        self.add_thread("utc", "First update", "", updated_at="2026-12-08T14:00:00Z")
+        self.add_thread("offset", "Next update", "", updated_at="2026-12-08T13:30:00-01:00")
+        self.add_thread("micro", "Newest update", "", updated_at="2026-12-08T14:30:00.000001Z")
+        opened = self.section(self.view().stdout, "Open")
+        self.assertEqual([line.split("]")[0] for line in opened[1:]],
+                         ["- [Newest update", "- [Next update", "- [First update"])
+        self.assertEqual(self.rows()[0]["open_ids"], ["micro", "offset", "utc"])
 
     def test_view_leaves_its_inputs_unchanged(self):
         self.full_picture()
@@ -301,56 +367,6 @@ class FleetView(FleetCase):
         self.assertNotIn("seat-switch", done.stdout)
         self.assertNotIn("r-dec", done.stdout)
 
-    def test_a_run_detail_cut_never_lands_inside_a_link(self):
-        # step text keeps its own cut (80 characters): a link that crosses the cut is dropped whole, never split
-        url = "https://example.org/a/long/path/that/crosses/the/cut"
-        self.add_thread("mcp:a", "Link in the middle", "words")
-        self.add_run("r-cut", "change", "cut-link", detail="w " * 30 + url + " and more words after it", reports_to="mcp:a")
-        self.add_run("r-kept", "change", "whole-link", detail="see " + url + " now", reports_to="mcp:a")
-        opened = self.section(self.view().stdout, "Open")
-        self.assertIn("  ↳ cut-link: " + ("w " * 30).strip() + "…", opened)
-        self.assertIn("  ↳ whole-link: see " + url + " now", opened)
-
-    def test_a_last_message_longer_than_160_characters_prints_whole_with_no_ellipsis(self):
-        words = "Merged the slice and proved it on the live stack; the next step is the check-in. " * 3
-        self.add_thread("mcp:a", "Long words", words)
-        done = self.view()
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual([line for line in done.stdout.splitlines() if line.startswith("  “")], ["  “" + words.strip() + "”"])
-        self.assertNotIn("…", done.stdout)
-
-    def test_a_quote_past_800_characters_ends_at_a_sentence_with_more_in_the_thread(self):
-        sentences = ["Sentence %02d ends here." % n for n in range(1, 200)]  # 22 characters each: the 34th ends at 781, the 35th at 804
-        self.add_thread("mcp:a", "Many sentences", " ".join(sentences))
-        done = self.view()
-        quotes = [line for line in done.stdout.splitlines() if line.startswith("  “")]
-        self.assertEqual(quotes, ["  “" + " ".join(sentences[:34]) + " (more in the thread)”"])
-        self.assertNotIn("…", done.stdout)
-
-    def test_a_quote_past_800_characters_never_splits_a_link_or_a_word(self):
-        # no sentence end inside 800 characters: cut at the last space inside them, so the link that starts past the cut is left out whole
-        self.add_thread("mcp:a", "Link past the cut", "word " * 150 + "https://example.org/" + "p" * 120 + " and the tail is here.")
-        # one word longer than 800 characters is kept whole, and nothing is added when no text follows it
-        huge = "https://example.org/" + "q" * 900
-        self.add_thread("mcp:b", "Huge word", huge, updated_at="2026-12-08T19:54:00Z")
-        out = self.view().stdout
-        self.assertIn("  “" + " ".join(["word"] * 150) + " (more in the thread)”", out)
-        self.assertIn("  “" + huge + "”", out)
-        self.assertNotIn("https://example.org/" + "p", out)
-
-    def test_a_cut_never_lands_inside_a_markdown_link_label(self):
-        # a sentence end and spaces inside the label of a link that crosses the 800 cut are not cut points: the link is left out whole
-        text = "x " * 385 + "See [the fix. it here and more words](http://a.b) " + "y " * 100
-        self.add_thread("mcp:a", "Link label", text)
-        quote = [line for line in self.view().stdout.splitlines() if line.startswith("  “")][0]
-        self.assertEqual(quote, "  “" + "x " * 385 + "See (more in the thread)”")
-
-    def test_a_first_word_over_800_characters_is_cut_at_the_next_space(self):
-        text = "w" * 900 + " " + "tail words " * 50
-        self.add_thread("mcp:a", "Huge first word", text)
-        quote = [line for line in self.view().stdout.splitlines() if line.startswith("  “")][0]
-        self.assertEqual(quote, "  “" + "w" * 900 + " (more in the thread)”")
-
     def test_a_gate_question_is_its_first_line_cut_to_160_characters_and_a_card_shows_its_first_line_too(self):
         # the Needs you line holds the first line of the question, cut to 160 characters; later paragraphs are not on the line
         gaps = " ".join(["gap"] * 75)  # 299 characters, no sentence end
@@ -365,15 +381,6 @@ class FleetView(FleetCase):
             "2. [r-gate:ci-gate] Approve the plan? — rec: none — no link",
             "3. [card r-dec] Merge PR 12 or hold it? — rec: none — no link",
         ])
-
-    def test_a_later_paragraph_is_never_dropped_without_a_marker(self):
-        # a lead's words keep the first paragraph and say when a later one is left out
-        self.add_thread("mcp:a", "Two paragraphs", "First paragraph.\n\nSecond paragraph with the detail.")
-        self.add_thread("mcp:b", "One paragraph", "Only paragraph.", updated_at="2026-12-08T19:54:00Z")
-        out = self.view().stdout
-        self.assertIn("  “First paragraph. (more in the thread)”", out)
-        self.assertIn("  “Only paragraph.”", out)
-        self.assertNotIn("Second paragraph", out)
 
     def test_an_idle_reason_shows_on_the_header_in_full_and_is_not_printed_twice(self):
         reason = " ".join("step%02d" % n for n in range(40))  # over 160 characters: shown whole
@@ -391,29 +398,16 @@ class FleetView(FleetCase):
         self.assertEqual(done.stdout.count(reason), 1)
         self.assertNotIn(reason, self.log.read_text(encoding="utf-8"))
 
-    def test_an_idle_lead_with_no_reason_says_so_only_after_an_hour(self):
-        self.add_thread("mcp:just", "Just stopped", "Stopped.", updated_at="2026-12-08T19:00:00Z")
-        self.add_thread("mcp:late", "Stopped long ago", "Stopped.", updated_at="2026-12-08T18:30:00Z")
-        # `idle:` in lower case is not the line: it has no reason, so the lead says so
-        self.add_thread("mcp:lower", "Lower case", "idle: waiting on Kelsey", updated_at="2026-12-08T17:00:00Z")
-        self.assertEqual(self.section(self.view().stdout, "Open"), [
-            "**Open (3 leads, 3 active in the last day)**",
-            "- [Just stopped](t3-thread://v2/env-test/mcp:just) — idle 1h, started 1d ago",
-            "  “Stopped.”",
-            "- [Stopped long ago](t3-thread://v2/env-test/mcp:late) — idle 1h — no idle reason given, started 1d ago",
-            "  “Stopped.”",
-            "- [Lower case](t3-thread://v2/env-test/mcp:lower) — idle 3h — no idle reason given, started 1d ago",
-            "  “idle: waiting on Kelsey”",
-        ])
-
-    def test_a_working_lead_or_one_waiting_on_a_helper_shows_no_reason(self):
-        self.add_thread("mcp:work", "Working now", "Building.\nIdle: should not show", run_status="running", updated_at="2026-12-08T10:00:00Z")
-        self.add_thread("mcp:helper", "Helper pending", "Waiting.\nIdle: nope", updated_at="2026-12-08T10:00:00Z", pendingBackgroundTasks=[{"taskId": "t", "kind": "agent"}])
-        opened = "\n".join(self.section(self.view().stdout, "Open"))
-        self.assertIn("- [Working now](t3-thread://v2/env-test/mcp:work) — working, started 1d ago", opened)
-        self.assertIn("- [Helper pending](t3-thread://v2/env-test/mcp:helper) — waiting on a helper, started 1d ago", opened)
-        self.assertNotIn("Idle:", opened)
-        self.assertNotIn("no idle reason given", opened)
+    def test_only_expanding_a_parked_lead_reads_its_message(self):
+        self.add_thread("mcp:parked", "Idle lead", "old", updated_at="2026-12-05T20:00:00Z")
+        self.con.execute("""UPDATE fixture_rows SET data = json_set(data, '$.payload_json', '{')
+                            WHERE kind = 'message'""")
+        folded = self.view()
+        self.assertEqual(folded.returncode, 0, folded.stderr)
+        self.assertIn("Parked (>24h idle): 1 lead", folded.stdout)
+        expanded = self.view("--all")
+        self.assertEqual(expanded.returncode, 1)
+        self.assertIn("malformed JSON", expanded.stderr)
 
     def test_missing_messages_table_fails_even_when_expanding_parked_leads(self):
         self.add_thread("mcp:gone", "Unread lead", "x", updated_at="2026-12-05T20:00:00Z")
@@ -855,6 +849,7 @@ class NeedsWaitingStuck(FleetCase):
         plain_counts = {k: self.rows()[0][k] for k in ("needs_you", "waiting", "stuck")}
         done = self.view("--needs-you-above")
         parts = self.sections(done.stdout)
+        self.assertIs(self.rows()[1]["needs_you_above"], True)
         self.assertEqual(parts["Needs you"][1], "1 listed above by open-items.")
         self.assertIn("- 1 gate with mover unknown: listed above by open-items", parts["Stuck"])
         self.assertNotIn("[r-g:ask]", done.stdout)
@@ -1024,6 +1019,7 @@ class NeedsWaitingStuck(FleetCase):
         done = self.view("--needs-you-above")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertNotIn("listed above by open-items", done.stdout)
+        self.assertIs(self.rows()[0]["needs_you_above"], False)
         self.assertIn("- [r-g:ask] Owner? — rec: none — no link", self.sections(done.stdout)["Stuck"])
 
     def test_a_paused_run_with_a_12_hour_ladder_card_shows_once_and_is_no_orphan(self):

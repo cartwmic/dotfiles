@@ -8,10 +8,11 @@ It reads T3's statev2.sqlite strictly read-only, coordinator/actions.jsonl, agen
 and coordinator-workspace/STATE.md (annotated with mtime/age and marked unverified). When nothing
 new happened in the window it prints `Nothing new since <since>.` and exits 0.
 
---since defaults to "24 hours ago" and accepts ISO-8601, short durations (30m, 24h, 7d),
-relative phrases ("24 hours ago"), and "yesterday [HH:MM]". Invalid values exit 64.
+--since defaults to "24 hours ago". Deterministic mode accepts ISO-8601, short durations
+(30m, 24h, 7d), relative phrases ("24 hours ago"), and "yesterday [HH:MM]".
+Only deterministic mode validates --since and exits 64 for invalid values.
 
---ask-coordinator opts in to the legacy Coordinator LLM call: sends
+--ask-coordinator forwards --since as free text to the legacy Coordinator LLM. It sends
 `Digest please: your FYIs since <since>. Reply with one digest.` to
 `t3 thread send --wait --json <coordinator> -` (up to --timeout seconds, default 300).
 
@@ -20,7 +21,8 @@ Each call appends one telemetry JSON line to DECISION_CLI_LOG (default: agent-op
 under XDG_STATE_HOME). Each row has id, ts (UTC), cmd, action, mode, since, outcome, exit
 and duration_ms. LLM mode records t3_exit and t3_reply (status only). Deterministic reads add:
   source_errors   array of read errors, empty on success
-  ids             landed/refused change IDs, closed_leads thread IDs, decisions run IDs,
+  ids             landed/refused change IDs, closed_leads thread IDs,
+                  decisions as {runId, choice, outcome, status},
                   alerts as {workflow, outcome}, fyis_read and fyis_displayed as 8-hex note IDs
   counts          integer length of each corresponding ids array
   state_mtime     UTC ISO-8601 time of STATE.md, or null if unavailable
@@ -188,8 +190,10 @@ def kill_group(proc):
 def do_deterministic_digest(call, args, fs, now, cutoff):
     ops = Path(state_dir())
     cid = coordinator_thread_id() or None
-    stewards = fs.load_steward_ids(ops)
+    stewards, steward_err = fs.load_steward_ids(ops)
     source_errors = []
+    if steward_err:
+        source_errors.append(steward_err)
 
     closed_leads = []
     decisions = []
@@ -220,32 +224,25 @@ def do_deterministic_digest(call, args, fs, now, cutoff):
 
     digest = dict(landed=actions["merged"], refused=actions["refused"], closed_leads=closed_leads,
                   decisions=decisions, alerts=alerts, fyis=state_info["fyis"], state_mtime=state_info["mtime"])
-    quiet = None if source_errors else fs.digest_is_quiet(cutoff, **digest)
+    quiet = None if source_errors else fs.digest_is_quiet(cutoff, now, **digest)
     notes = [f["id"] for f in state_info["fyis"]]
     ids = {
         "landed": [r["change_id"] for r in actions["merged"]],
         "refused": [r["change_id"] for r in actions["refused"]],
         "closed_leads": [l["threadId"] for l in closed_leads],
-        "decisions": [d["runId"] for d in decisions],
+        "decisions": [{"runId": d["runId"], "choice": d["choice"], "outcome": d["outcome"], "status": d["status"]}
+                      for d in decisions],
         "alerts": [{"workflow": a["workflow"], "outcome": a["outcome"]} for a in alerts],
         "fyis_read": notes,
         "fyis_displayed": notes if quiet is False else [],
     }
-    state_mtime = state_info["mtime"]
-    state_mtime_iso = None
-    state_age_seconds = None
-    state_older = None
-    if state_mtime is not None:
-        mtime_dt = datetime.datetime.fromtimestamp(state_mtime, tz=datetime.timezone.utc)
-        state_mtime_iso = mtime_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-        state_age_seconds = max(0, int((now - mtime_dt).total_seconds()))
-        state_older = mtime_dt < cutoff
+    mtime_dt, state_age_seconds, state_older = fs.state_freshness(state_info["mtime"], cutoff, now)
     call.rec.update(
         source_errors=source_errors,
         counts={key: len(values) for key, values in ids.items()},
         quiet=quiet,
         ids=ids,
-        state_mtime=state_mtime_iso,
+        state_mtime=mtime_dt.strftime("%Y-%m-%dT%H:%M:%SZ") if mtime_dt is not None else None,
         state_age_seconds=state_age_seconds,
         state_older_than_window=state_older,
     )
@@ -297,11 +294,13 @@ def main(argv=None):
         args = build_parser().parse_args(argv)
     except Usage as error:
         return usage(call, str(error))
+    if args.ask_coordinator:
+        return do_llm_digest(call, args)
+    call.rec.update(action="digest", mode="deterministic", since=args.since)
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "share/agent-harness/workflow_clients"))
         import fleet_sources as fs
     except ImportError as error:
-        call.rec.update(action="digest", mode="llm" if args.ask_coordinator else "deterministic", since=args.since)
         call.rec["source_errors"] = ["fleet_sources: %s" % error]
         return fail(call, "could not load fleet_sources: %s" % error)
     fixed_now = os.environ.get("COORDINATOR_DIGEST_NOW")
@@ -312,9 +311,6 @@ def main(argv=None):
         cutoff = fs.parse_since(args.since, now)
     except ValueError as error:
         return usage(call, str(error))
-    if args.ask_coordinator:
-        return do_llm_digest(call, args)
-    call.rec.update(action="digest", mode="deterministic", since=args.since)
     return do_deterministic_digest(call, args, fs, now, cutoff)
 
 

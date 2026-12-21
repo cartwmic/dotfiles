@@ -176,8 +176,10 @@ def is_parked_lead(thread, now, *, has_active_run=False, idle_fold=IDLE_FOLD):
 
 def normalize_prs(raw_prs):
     """Normalize payload.pullRequests into fleet-view's pullRequests list shape."""
+    if not isinstance(raw_prs, list):
+        return []
     out = []
-    for pr in raw_prs or []:
+    for pr in raw_prs:
         if not isinstance(pr, dict):
             continue
         num = pr.get("number")
@@ -330,19 +332,26 @@ def format_receipt_line(rec):
     return "- %s %s%s%s" % (kind, label, nums, sha)
 
 
-def digest_is_quiet(cutoff, *, landed, refused, closed_leads, decisions, alerts, fyis, state_mtime=None):
+def state_freshness(state_mtime, cutoff, now):
+    """Use the same UTC precision for the note window, displayed age and log."""
+    if state_mtime is None:
+        return None, None, None
+    mtime_dt = datetime.fromtimestamp(state_mtime, tz=timezone.utc)
+    return mtime_dt, max(0, int((now - mtime_dt).total_seconds())), mtime_dt < cutoff
+
+
+def digest_is_quiet(cutoff, now, *, landed, refused, closed_leads, decisions, alerts, fyis, state_mtime=None):
     """Old notes alone never trigger a new digest."""
-    fresh_notes = fyis and (state_mtime is None or state_mtime >= cutoff.timestamp())
+    _, _, state_older = state_freshness(state_mtime, cutoff, now)
+    fresh_notes = fyis and not state_older
     return not (landed or refused or closed_leads or decisions or alerts or fresh_notes)
 
 
 def format_digest(since_label, cutoff, now, *, landed, refused, closed_leads, decisions, alerts, fyis, state_mtime=None):
     """Format a concise, mobile-friendly deterministic digest. Quiet on zero signal."""
-    if digest_is_quiet(cutoff, landed=landed, refused=refused, closed_leads=closed_leads, decisions=decisions,
+    if digest_is_quiet(cutoff, now, landed=landed, refused=refused, closed_leads=closed_leads, decisions=decisions,
                        alerts=alerts, fyis=fyis, state_mtime=state_mtime):
         return "Nothing new since %s.\n" % since_label
-    mtime_dt = datetime.fromtimestamp(state_mtime, tz=timezone.utc) if state_mtime is not None else None
-    state_older = mtime_dt is not None and mtime_dt < cutoff
     header_ts = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     out = ["**Digest since %s** (%s)" % (since_label, header_ts)]
     if landed or refused:
@@ -394,13 +403,13 @@ def format_digest(since_label, cutoff, now, *, landed, refused, closed_leads, de
     if fyis:
         out.append("")
         age_note = ""
-        if mtime_dt is not None:
-            delta = now - mtime_dt
+        _, age_seconds, state_older = state_freshness(state_mtime, cutoff, now)
+        if age_seconds is not None:
             flags = []
             if state_older:
                 flags.append("older than window")
             flags.append("unverified")
-            age_note = " · STATE.md %s ago, %s" % (span(delta), ", ".join(flags))
+            age_note = " · STATE.md %s ago, %s" % (span(timedelta(seconds=age_seconds)), ", ".join(flags))
         out.append("**Coordinator notes (%d%s)**" % (len(fyis), age_note))
         for item in fyis:
             out.append("- `[%s]` %s" % (item["id"], short_line(item["text"], 180)))
@@ -423,11 +432,13 @@ def load_steward_ids(agent_ops_dir):
     path = Path(agent_ops_dir) / "steward-threads.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return frozenset()
+    except FileNotFoundError:
+        return frozenset(), None
+    except (OSError, ValueError) as error:
+        return frozenset(), "steward-threads.json: %s" % error
     if not isinstance(data, dict):
-        return frozenset()
-    return frozenset(v for v in data.values() if isinstance(v, str) and v)
+        return frozenset(), "steward-threads.json: expected an object"
+    return frozenset(v for v in data.values() if isinstance(v, str) and v), None
 
 
 def _last_message_text(con, thread_id):
@@ -502,7 +513,9 @@ def _workflow_result(result_json):
     return result if isinstance(result, dict) else None
 
 
-def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_ids=frozenset(), include_open=True, include_messages=True, include_runs=True, include_decisions=True):
+def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_ids=frozenset(), include_open=True,
+                    include_messages=True, include_parked_messages=True, include_runs=True, include_decisions=True,
+                    connect=connect_ro):
     """Read leads, workflows, questions and decisions from statev2.sqlite in read-only mode.
 
     Always reads threads and projects. A missing table used by the requested
@@ -512,8 +525,9 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
     if cutoff is None:
         cutoff = now - IDLE_FOLD
     env_id = _environment_id(db_path)
-    con = connect_ro(db_path)
+    con = connect(db_path)
     try:
+        con.execute("BEGIN")
         # Only these reads can be skipped when there are no leads or active runs.
         if include_open and include_runs:
             con.execute("SELECT 1 FROM orchestration_v2_projection_runs LIMIT 0")
@@ -535,7 +549,7 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                 LEFT JOIN projection_projects p ON p.project_id = t.project_id
                 WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
                   AND ({settled_at}) IS NULL
-                ORDER BY t.updated_at DESC
+                ORDER BY julianday(t.updated_at) DESC
                 """
             ).fetchall()
 
@@ -571,8 +585,6 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                     continue
                 status = _latest_run_status(con, tid) if want_status and include_runs else "completed"
                 dest.append(_thread_dict(tid, title, cat, uat, payload, wroot, status, env_id=env_id))
-                if include_messages:
-                    last_messages[tid] = _last_message_text(con, tid)
 
         ingest(unsettled_rows, threads, True)
         ingest(settled_rows, closed_leads, False)
@@ -686,6 +698,17 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                     "endedAt": ended_at,
                 })
 
+        linked_threads = set(run_threads.values())
+        for thread in threads:
+            tid = thread["threadId"]
+            thread["parked"] = is_parked_lead(thread, now, has_active_run=tid in linked_threads)
+            if include_messages and (include_parked_messages or not thread["parked"]):
+                last_messages[tid] = _last_message_text(con, tid)
+        if include_messages:
+            for thread in closed_leads:
+                tid = thread["threadId"]
+                last_messages[tid] = _last_message_text(con, tid)
+
         return {
             "threads": threads,
             "other_threads": other_threads,
@@ -699,6 +722,10 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
             "elapsed_ms": (time.monotonic() - t0) * 1000.0,
         }
     finally:
+        try:
+            con.execute("ROLLBACK")
+        except Exception:
+            pass
         con.close()
 
 

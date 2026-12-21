@@ -71,6 +71,7 @@ FLEET_VIEW_NOW (clock, ISO 8601 UTC).
 
 Log: one JSON line per call in $XDG_STATE_HOME/agent-ops/fleet.jsonl (default ~/.local/state/agent-ops/): utc, id, action (`fleet-view`),
 door, outcome (`ok`, `partial` when any read failed, `failed`), duration_ms, needs_you, waiting, stuck, open, open_idle_48h,
+needs_you_above (effective pointer mode), open_ids (all open lead IDs including parked), closed_ids (last 24 h),
 coordinator_runs, leads_outside_hq, parked_count, parked_ids (parked thread IDs, also with --all),
 parked_oldest_s (oldest parked age in whole seconds, null when none),
 source (sqlite), db_ms, show_all, closed_24h, merged_24h, refused_24h, displayed_refusals (one {repo, pr, change_id,
@@ -86,7 +87,8 @@ failed_stage} per printed PR suffix, empty for --gate-measures), and the error f
   card_item_duplicates int   open cards beyond the first on each item, from open-items --json: two cards on one item give 1. Blank or missing
                               items never count (null if `open-items --json` failed)
   open_items (its item count), open_items_unmatched_paused, open_items_orphan (when open-items.json reads cleanly), and open_items_error
-  (when it cannot be read). Both modes record actions_error when actions.jsonl cannot be read.
+  (when it cannot be read). Both modes record actions_error when actions.jsonl cannot be read and stewards_error
+  when steward-threads.json exists but cannot be read or decoded. A missing steward registry is allowed.
 Course-change checks, from these fields and utc: gate_missed_max_age_h at 12 or more in the first 7 days; gate_duplicates_top_block above 0
 after day 3; any gate_unmapped above 0; card_item_duplicates above 0 for more than one scan; any `null` in a gate field. The old open_items checks are unchanged. Never a title or message text.
 A failure to write the log never changes the outcome.
@@ -554,7 +556,11 @@ def build(data, now, needs_you_above=False, show_all=False):
     """Render the classified SQLite rows, gate reads, and action receipts."""
     coordinator_id = data["coordinator"]
     actions = data["actions"]
-    open_leads = data["threads"]
+
+    def updated(thread):
+        return fs.parse_time(thread.get("updatedAt")) or now
+
+    open_leads = sorted(data["threads"], key=updated, reverse=True)
     closed = data["closed_leads"]
     by_id = {t["threadId"]: t for t in open_leads + closed}
     by_id.update(data["other_threads"])
@@ -590,9 +596,6 @@ def build(data, now, needs_you_above=False, show_all=False):
     elsewhere = [(tid, rs) for tid, rs in under.items() if not (tid and tid == coordinator_id) and tid not in open_lead_ids]
 
     # 3. open
-    def updated(thread):
-        return fs.parse_time(thread.get("updatedAt")) or now
-
     fresh = [t for t in open_leads if not t["parked"]]
     folded = [t for t in open_leads if t["parked"]]
     oldest = now - min(updated(t) for t in folded) if folded else None
@@ -633,7 +636,8 @@ def build(data, now, needs_you_above=False, show_all=False):
                 % (n, "" if n == 1 else "s", where, "Main for any still open" if outcome == "off" else "the Coordinator thread")
             )
 
-    block, top_dups, needs_dups = top_block(rows, now, ctx, notices, gate_read["table_missing"], gate_read["table_path"], needs_you_above and not json_failed, fallback)
+    needs_you_above = needs_you_above and not json_failed
+    block, top_dups, needs_dups = top_block(rows, now, ctx, notices, gate_read["table_missing"], gate_read["table_path"], needs_you_above, fallback)
     top_counts = {
         "needs_you": sum(1 for r in rows if r["section"] == "needs"),
         "waiting": sum(1 for r in rows if r["section"] == "waiting"),
@@ -644,7 +648,10 @@ def build(data, now, needs_you_above=False, show_all=False):
 
     counts = {
         **top_counts,
+        "needs_you_above": needs_you_above,
         "open": len(open_leads),
+        "open_ids": [t["threadId"] for t in open_leads],
+        "closed_ids": [t["threadId"] for t in closed],
         "open_idle_48h": sum(1 for t in open_leads if now - updated(t) > IDLE_FLAG),
         "coordinator_runs": len(coordinator_runs),
         "leads_outside_hq": sum(1 for t in open_leads if not t["workspaceRoot"].rstrip("/").endswith("coordinator-workspace")),
@@ -725,7 +732,7 @@ def read_open_items(path):
     return parse_open_items(raw)
 
 
-def gather_sqlite(now, db_path):
+def gather_sqlite(now, db_path, show_all=False):
     """Fast all-project read via workflow_clients/fleet_sources.py (statev2.sqlite?mode=ro + actions.jsonl)."""
     if not Path(db_path).is_file():
         raise Failure("statev2.sqlite missing: %s" % db_path)
@@ -734,18 +741,15 @@ def gather_sqlite(now, db_path):
         coordinator = (state_dir() / "coordinator-thread-id").read_text(encoding="utf-8").strip() or None
     except OSError:
         pass
-    steward_ids = fs.load_steward_ids(state_dir())
+    steward_ids, stewards_error = fs.load_steward_ids(state_dir())
     cutoff = now - WINDOW
     try:
         db_res = fs.read_threads_db(
             db_path, now, cutoff,
-            coordinator_id=coordinator, steward_ids=steward_ids,
+            coordinator_id=coordinator, steward_ids=steward_ids, include_parked_messages=show_all,
         )
     except Exception as error:
         raise Failure("statev2.sqlite: %s" % error) from error
-    linked_threads = {v for v in db_res["run_threads"].values() if isinstance(v, str)}
-    for t in db_res["threads"]:
-        t["parked"] = fs.is_parked_lead(t, now, has_active_run=t["threadId"] in linked_threads)
     coord = fs.coordinator_dir("FLEET_VIEW_COORDINATOR_DIR")
     actions, actions_error = fs.read_actions(coord / "actions.jsonl", cutoff)
     keys = {}
@@ -761,6 +765,7 @@ def gather_sqlite(now, db_path):
         **db_res,
         "actions": actions,
         "actions_error": actions_error,
+        "stewards_error": stewards_error,
         "plane_keys": keys,
         "coordinator": coordinator,
         "open_items": open_items,
@@ -1027,8 +1032,8 @@ def main(argv=None):
         now = fs.parse_time(fixed) if fixed else datetime.now(timezone.utc)
         if now is None:
             raise Failure("invalid FLEET_VIEW_NOW")
-        data = gather_sqlite(now, Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB))
-        text, counts = build(data, now, needs_you_above=args.needs_you_above and data["gate_read"]["entries"] is not None, show_all=args.all)
+        data = gather_sqlite(now, Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB), show_all=args.all)
+        text, counts = build(data, now, needs_you_above=args.needs_you_above and not args.gate_measures, show_all=args.all)
     except Failure as error:
         unread = {k: None for k in ("gate_missed", "gate_missed_max_age_h", "gate_unmapped", "gate_duplicates", "gate_duplicates_top_block",
                                     "gate_table_missing", "gate_measures_error", "card_item_duplicates", "needs_you_dupes")}
@@ -1050,7 +1055,9 @@ def main(argv=None):
         text = gate_measures_text(read, top_dups, fields)
         if workflow_error:
             fields["workflow_rows_error"] = workflow_error
-    source_errors = {key: data[key] for key in ("open_items_error", "actions_error") if data.get(key)}
+    if data.get("stewards_error"):
+        text += "\n(%s. Stewards may appear as leads.)\n" % one_line(data["stewards_error"], 120)
+    source_errors = {key: data[key] for key in ("open_items_error", "actions_error", "stewards_error") if data.get(key)}
     read_failed = bool(source_errors or read["json_error"] or read["measures_error"] or read["fold_errors"] or workflow_error)
     sys.stdout.write(text)
     log_row({**row, "outcome": "partial" if read_failed else "ok", "duration_ms": int((time.monotonic() - started) * 1000),

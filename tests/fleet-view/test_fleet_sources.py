@@ -87,6 +87,10 @@ class FleetSourcesPure(unittest.TestCase):
                 self.assertEqual(thread["pendingBackgroundTasks"], expected)
                 self.assertEqual(fs.is_idle_thread(thread), not expected)
 
+    def test_non_list_pull_requests_are_empty(self):
+        for raw in (123, True):
+            self.assertEqual(fs.normalize_prs(raw), [])
+
     def test_open_count_accepts_only_nonnegative_integers_and_keeps_numbered_snapshots(self):
         for count, expected in ((True, 0), (-1, 0), ("3", 0), (2, 2), (None, 0)):
             with self.subTest(count=count):
@@ -176,6 +180,24 @@ class FleetSourcesPure(unittest.TestCase):
         alerts = fs.parse_workflow_alerts(lines, cutoff)
         self.assertEqual(len(alerts), 1)
         self.assertEqual(alerts[0]["detail"], "2 faults")
+
+    def test_digest_groups_refusals_with_the_newest_stage_and_reason(self):
+        refused = [
+            {"repo": "o/r", "prs": [7], "failed_stage": "review", "reason": "missing proof"},
+            {"repo": "o/r", "prs": [7], "failed_stage": "build", "reason": "compile error"},
+        ]
+        text = fs.format_digest("24h", NOW - datetime.timedelta(days=1), NOW,
+                                landed=[], refused=refused, closed_leads=[], decisions=[], alerts=[], fyis=[])
+        self.assertEqual([line for line in text.splitlines() if line.startswith("- refused")],
+                         ["- refused o/r #7 (2×, latest at review): missing proof"])
+
+    def test_state_freshness_compares_at_datetime_precision(self):
+        cutoff = NOW - datetime.timedelta(minutes=1)
+        self.assertEqual(fs.state_freshness(None, cutoff, NOW), (None, None, None))
+        self.assertEqual(fs.state_freshness(cutoff.timestamp() - 0.00000025, cutoff, NOW),
+                         (cutoff, 60, False))
+        older = cutoff - datetime.timedelta(microseconds=1)
+        self.assertEqual(fs.state_freshness(older.timestamp(), cutoff, NOW), (older, 60, True))
 
     def test_format_digest_is_quiet_on_zero_signal_round_trips_header_and_notes_overflow(self):
         import re
@@ -317,6 +339,68 @@ class EndToEnd(unittest.TestCase):
             if p.exists():
                 p.unlink()
 
+    def test_settling_during_a_read_cannot_put_a_lead_in_both_lists(self):
+        path = self.tmp / "snapshot.sqlite"
+        writer = make_db(path)
+        self.addCleanup(writer.close)
+        writer.execute("PRAGMA journal_mode=WAL")
+        add_thread(writer, "lead", "p-dot", "In progress", "codex", NOW_ISO)
+        writer.commit()
+
+        # Commit on another connection as SQLite returns the original lead row.
+        def settle_on_read(cursor, row):
+            if "lead" in row:
+                writer.execute("""UPDATE fixture_rows SET data = json_set(data, '$.payload_json',
+                                  json_set(data->>'$.payload_json', '$.settledAt', ?)) WHERE kind = 'thread'""", (NOW_ISO,))
+                writer.commit()
+            return row
+
+        def connect(path):
+            reader = fs.connect_ro(path)
+            reader.row_factory = settle_on_read
+            return reader
+
+        first = fs.read_threads_db(path, NOW, connect=connect)
+        self.assertEqual([t["threadId"] for t in first["threads"]], ["lead"])
+        self.assertEqual(first["closed_leads"], [])
+        second = fs.read_threads_db(path, NOW)
+        self.assertEqual(second["threads"], [])
+        self.assertEqual([t["threadId"] for t in second["closed_leads"]], ["lead"])
+
+    def test_parked_messages_are_optional_but_linked_and_closed_leads_keep_theirs(self):
+        messages = fs.read_threads_db(self.db, NOW, include_parked_messages=False)["last_messages"]
+        self.assertNotIn("mcp:parked-lead", messages)
+        self.assertEqual(messages["mcp:run-lead"], "Waiting on run.")
+        self.assertEqual(messages["mcp:closed-lead"], "Done.")
+        expanded = fs.read_threads_db(self.db, NOW, include_parked_messages=True)
+        self.assertEqual(expanded["last_messages"]["mcp:parked-lead"], "Parked.")
+
+    def test_a_broken_steward_registry_fails_digest_and_marks_both_views_partial(self):
+        state = self.tmp / "bad-registry"
+        ops = state / "agent-ops"
+        ops.mkdir(parents=True)
+        registry = ops / "steward-threads.json"
+        self.assertEqual(fs.load_steward_ids(ops), (frozenset(), None))
+        registry.mkdir()
+        ids, error = fs.load_steward_ids(ops)
+        self.assertEqual(ids, frozenset())
+        self.assertIn("steward-threads.json", error)
+        registry.rmdir()
+        registry.write_text("{")
+        env = dict(self.env, XDG_STATE_HOME=str(state), FLEET_VIEW_STATE=str(ops))
+        digest = inproc.run_script(DIGEST, "--since", "1m", env=env, isolated=False)
+        self.assertEqual((digest.returncode, digest.stdout), (1, ""))
+        self.assertIn("steward-threads.json", digest.stderr)
+        row = json.loads((self.ops / "decision-cli.jsonl").read_text())
+        self.assertIn("steward-threads.json", row["source_errors"][0])
+        for args, code in (([], 0), (["--gate-measures"], 1)):
+            view = inproc.run_script(FLEET_VIEW, *args, env=env, isolated=False)
+            self.assertEqual(view.returncode, code, view.stderr)
+            self.assertIn("steward-threads.json", view.stdout)
+            row = json.loads((self.ops / "fleet.jsonl").read_text().splitlines()[-1])
+            self.assertEqual(row["outcome"], "partial")
+            self.assertIn("steward-threads.json", row["stewards_error"])
+
     def test_invalid_resolve_thread_id_does_not_link_a_run(self):
         db = fs.read_threads_db(self.db, NOW, include_messages=False)
         self.assertEqual(db["run_threads"], {"wf-active-1": "mcp:run-lead"})
@@ -420,7 +504,9 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual((rec["mode"], rec["outcome"], rec["exit"], rec["since"], rec["source_errors"]), ("deterministic", "ok", 0, "24 hours ago", []))
         self.assertEqual(rec["counts"]["landed"], 1)
         self.assertEqual(rec["ids"]["landed"], ["m1"])
-        self.assertEqual(rec["ids"]["decisions"], ["dec-ended-1"])
+        self.assertEqual(rec["ids"]["decisions"], [
+            {"runId": "dec-ended-1", "choice": "approve", "outcome": "answered", "status": "completed"}])
+        self.assertNotIn("Ship it?", json.dumps(rec))
         self.assertEqual(rec["state_age_seconds"], 7200)
         self.assertFalse(rec["state_older_than_window"])
         self.assertIsNotNone(rec["state_mtime"])
@@ -439,6 +525,21 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual((rec["counts"]["fyis_read"], rec["counts"]["fyis_displayed"]), (1, 0))
         self.assertEqual(rec["ids"]["fyis_read"], [fs.fyi_id("Check backup job")])
         self.assertEqual(rec["ids"]["fyis_displayed"], [])
+
+    def test_note_rounded_to_cutoff_is_displayed_and_logged_as_fresh(self):
+        self.state_md.write_text("## Unsent FYIs\n- Boundary note\n")
+        cutoff = NOW - datetime.timedelta(minutes=1)
+        ns = int(cutoff.timestamp()) * 1_000_000_000 - 250
+        os.utime(self.state_md, ns=(ns, ns))
+        self.assertLess(self.state_md.stat().st_mtime, cutoff.timestamp())
+        result = inproc.run_script(DIGEST, "--since", "1m", env=self.env, isolated=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Boundary note", result.stdout)
+        self.assertNotIn("older than window", result.stdout)
+        row = json.loads((self.ops / "decision-cli.jsonl").read_text())
+        self.assertIs(row["quiet"], False)
+        self.assertIs(row["state_older_than_window"], False)
+        self.assertEqual(row["state_age_seconds"], 60)
 
     def test_digest_header_excludes_an_earlier_receipt_in_the_same_second(self):
         coord = self.tmp / "fractional"
@@ -514,13 +615,17 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(r.returncode, 64)
         self.assertIn("accepted:", r.stderr)
 
-    def test_ask_coordinator_rejects_invalid_since_before_sending(self):
-        env = dict(self.env, DECISION_T3_BIN=str(self.tmp / "nonexistent-t3"))
-        for bad in ("banana", "0h", "yesterday 25:00", ""):
-            with self.subTest(bad=bad):
-                result = inproc.run_script(DIGEST, "--ask-coordinator", "--since", bad, env=env, isolated=False)
-                self.assertEqual(result.returncode, 64)
-                self.assertIn("--since", result.stderr)
+    def test_ask_coordinator_forwards_free_text_without_reading_the_deterministic_clock(self):
+        t3 = self.tmp / "t3"
+        t3.write_text("""#!/usr/bin/env python3
+import json, sys
+print(json.dumps({"status": "completed", "reply": sys.stdin.read()}))
+""")
+        t3.chmod(t3.stat().st_mode | stat.S_IXUSR)
+        env = dict(self.env, DECISION_T3_BIN=str(t3), COORDINATOR_DIGEST_NOW="invalid")
+        result = inproc.run_script(DIGEST, "--ask-coordinator", "--since", "last Friday", env=env, isolated=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "Digest please: your FYIs since last Friday. Reply with one digest.\n")
 
 
 if __name__ == "__main__":
