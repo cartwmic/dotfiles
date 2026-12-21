@@ -76,7 +76,6 @@ export function severity(used: number, shortByHours: number | null, warn: number
 export type Cycle = {
   resetsAt: number | null
   priorHigh: number
-  armed: boolean
   lastSeen: number
   maxAge: number
   highestLevel: number
@@ -114,7 +113,6 @@ export function observe(prev: Memory, r: Reading, now: number, warn: number) {
     lastSeen: now,
     maxAge,
     priorHigh: rearm ? used : Math.max(used, carry?.priorHigh ?? 0),
-    armed: rearm || (carry?.armed ?? true),
     highestLevel: rearm ? 0 : (carry?.highestLevel ?? 0),
     recipients: rearm ? {} : { ...carry?.recipients },
   }
@@ -134,7 +132,6 @@ export function delivered(memory: Memory, recipient: string, level: number, now:
     lastDeliveredAt: now,
     [field]: {
       ...cycle,
-      armed: false,
       highestLevel: Math.max(level, cycle.highestLevel),
       recipients: { ...cycle.recipients, [recipient]: level },
     },

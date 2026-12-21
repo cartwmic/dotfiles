@@ -2,24 +2,46 @@ import { execFileSync } from 'node:child_process'
 import { openSync, closeSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
 import { HOUR, type Point } from '../domain/evaluate.ts'
+import { numeric, object } from '../domain/report.ts'
 import type { State } from '../usecases/alert.ts'
 import type { Clean } from './log.ts'
+
+const retention = 14 * 24 * HOUR
 
 function read(file: string) {
   try {
     return readFileSync(file, 'utf8')
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return ''
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined
     throw e
   }
 }
 
 export function history(dir: string, now: number): Point[] {
-  return read(join(dir, 'history.jsonl'))
-    .split('\n')
-    .filter(Boolean)
-    .map((line) => JSON.parse(line))
-    .filter((p) => Date.parse(p.at) >= now - 14 * 24 * HOUR)
+  const points: Point[] = []
+  for (const line of (read(join(dir, 'history.jsonl')) ?? '').split('\n')) {
+    if (!line) continue
+    let point: unknown
+    try {
+      point = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (!object(point)) continue
+    const { account, at, resetsAt, usedPercent } = point
+    if (typeof at !== 'string') continue
+    const time = Date.parse(at)
+    if (
+      typeof account === 'string' &&
+      account.trim() &&
+      time >= now - retention &&
+      time <= now &&
+      (resetsAt === null || (typeof resetsAt === 'string' && Number.isFinite(Date.parse(resetsAt)))) &&
+      numeric(usedPercent)
+    )
+      points.push({ account, at, resetsAt, usedPercent })
+  }
+  return points
 }
 
 function atomic(file: string, data: string) {
@@ -40,7 +62,8 @@ export async function withState<T>(
     // Linux flock locks the shared open file description until our descriptor closes.
     execFileSync('flock', ['-n', '3'], { stdio: ['ignore', 'ignore', 'ignore', fd] })
     const file = join(dir, 'alerted.json')
-    const alerted = JSON.parse(read(file) || '{"windows":{},"notices":{}}')
+    const alerted = JSON.parse(read(file) ?? '{"windows":{},"notices":{}}')
+    if (!object(alerted.windows) || !object(alerted.notices)) throw Error('invalid alert state')
     const state: State = { history: history(dir, now), alerted }
     let savedHistory = false
     return await run(state, () => {
@@ -53,7 +76,13 @@ export async function withState<T>(
         )
         savedHistory = true
       }
-      atomic(file, JSON.stringify(clean(state.alerted)) + '\n')
+      // Tasks hold references to empty recipient maps until the first successful send.
+      const notices = Object.fromEntries(
+        Object.entries(state.alerted.notices).filter(([, sent]) =>
+          Object.values(sent).some((at) => at >= now - retention),
+        ),
+      )
+      atomic(file, JSON.stringify(clean({ ...state.alerted, notices })) + '\n')
     })
   } finally {
     closeSync(fd)

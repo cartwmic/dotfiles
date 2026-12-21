@@ -12,9 +12,27 @@ function origin(value: unknown) {
   }
 }
 
+function readSettings(base: string) {
+  return JSON.parse(readFileSync(join(base, 'userdata/settings.json'), 'utf8'))
+}
+
+export function instanceDrivers(base: string): Record<string, string> {
+  try {
+    const instances = readSettings(base).providerInstances
+    if (!object(instances)) return {}
+    return Object.fromEntries(
+      Object.entries(instances).flatMap(([id, instance]) =>
+        object(instance) && typeof instance.driver === 'string' ? [[id, instance.driver]] : [],
+      ),
+    )
+  } catch {
+    return {}
+  }
+}
+
 export function settings(base: string, guard: ReturnType<typeof scrubber>): Settings {
   try {
-    const raw = JSON.parse(readFileSync(join(base, 'userdata/settings.json'), 'utf8')).usageLimitSources ?? {}
+    const raw = readSettings(base).usageLimitSources ?? {}
     if (!object(raw) && !Array.isArray(raw)) throw Error()
     const sources = Object.entries(raw).map(([key, s]) => {
       if (!object(s)) throw Error()

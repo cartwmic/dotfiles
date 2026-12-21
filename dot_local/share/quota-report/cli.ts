@@ -7,7 +7,7 @@ import { status } from './usecases/status.ts'
 import { estimateRun } from './usecases/estimate_run.ts'
 import { append, scrubber } from './adapters/log.ts'
 import { client, digest, normalize, readUsage } from './adapters/t3_usage.ts'
-import { settings, threshold } from './adapters/t3_settings.ts'
+import { instanceDrivers, settings, threshold } from './adapters/t3_settings.ts'
 import { coordinator, notifier, validThread } from './adapters/t3_notify.ts'
 import { readRows } from './adapters/local_logs.ts'
 import { history, withState } from './adapters/state.ts'
@@ -28,6 +28,8 @@ const args = process.argv.slice(2)
 let action = 'invalid',
   mode = 'live'
 let step = 'arguments'
+
+const dollars = (value: number | null) => (value === null ? 'unknown' : '$' + value.toFixed(6))
 
 function printStatus(r: ReturnType<typeof status>) {
   const lines = ['Quota on ' + host + ' · T3 ' + r.status + ' · read ' + (r.readAt ?? 'unknown')]
@@ -100,10 +102,7 @@ function printStatus(r: ReturnType<typeof status>) {
           p.status +
           ' · ' +
           ('costUsd' in p
-            ? (p.costUsd == null ? 'unknown' : '$' + p.costUsd.toFixed(6)) +
-              ' · ' +
-              p.unpricedRecords +
-              ' unpriced'
+            ? dollars(p.costUsd) + ' · ' + p.unpricedRecords + ' unpriced'
             : JSON.stringify(p.totals)),
       )
   }
@@ -131,7 +130,7 @@ function printStatus(r: ReturnType<typeof status>) {
   return lines.join('\n')
 }
 
-function printEstimate(r: ReturnType<typeof estimateRun>) {
+export function printEstimate(r: ReturnType<typeof estimateRun>) {
   const { workflow, stage } = r.estimate_selector
   const count = (n: number | null) => (n === null ? 'unknown' : String(Number(n.toFixed(2))))
   const lines = [
@@ -153,12 +152,7 @@ function printEstimate(r: ReturnType<typeof estimateRun>) {
     )
     for (const [name, metrics] of Object.entries(r.estimate)) {
       lines.push(
-        name +
-          ' · $' +
-          metrics.cost_usd?.toFixed(6) +
-          ' · $' +
-          metrics.cost_total_usd?.toFixed(6) +
-          ' including advisor',
+        name + ' · ' + dollars(metrics.cost_usd) + ' · ' + dollars(metrics.cost_total_usd) + ' including advisor',
         '  Tokens · input ' +
           count(metrics.input_tokens) +
           ' · output ' +
@@ -273,7 +267,7 @@ async function execute(): Promise<{ result: Row; text: string }> {
   const snapshot = normalize(await limits)
   step = 'threshold'
   const warn = threshold(config)
-  const notify = notifier(t3, base, coordinator(ops), guard.clean)
+  const notify = notifier(t3, base, coordinator(ops), guard.clean, instanceDrivers(base))
   const now = Date.now()
   step = 'alert_state'
   const result = await withState(dir, now, guard.clean, (state, save) =>
@@ -291,39 +285,41 @@ async function execute(): Promise<{ result: Row; text: string }> {
   }
 }
 
-let result: Row, text: string
-try {
-  ;({ result, text } = await execute())
-} catch {
-  result = { outcome: 'error', error: step }
-  text = step === 'arguments' ? usage : 'Quota report failed during ' + step
+if (import.meta.main) {
+  let result: Row, text: string
+  try {
+    ;({ result, text } = await execute())
+  } catch {
+    result = { outcome: 'error', error: step }
+    text = step === 'arguments' ? usage : 'Quota report failed during ' + step
+  }
+  const record = guard.clean({
+    run_id: randomUUID(),
+    utc: iso(start),
+    host,
+    action,
+    mode,
+    trigger:
+      mode !== 'live'
+        ? mode
+        : action === 'alert' && invocation_id && !process.env.T3CODE_THREAD_ID
+          ? 'systemd-timer'
+          : 'manual',
+    invocation_id,
+    duration_ms: Date.now() - start,
+    providers: [],
+    alerts: [],
+    suppressions: [],
+    state_transitions: [],
+    ...result,
+  })
+  try {
+    append(ops, record, guard.clean)
+  } catch {
+    console.error('Could not append quota report action log')
+    process.exitCode = 1
+  }
+  if (['delivery-failed', 'partial-delivery', 'error'].includes(String(result.outcome)))
+    process.exitCode = step === 'arguments' ? 2 : 1
+  console.log(args.includes('--json') ? JSON.stringify(record) : guard.clean(text.split('\n')).join('\n'))
 }
-const record = guard.clean({
-  run_id: randomUUID(),
-  utc: iso(start),
-  host,
-  action,
-  mode,
-  trigger:
-    mode !== 'live'
-      ? mode
-      : action === 'alert' && invocation_id && !process.env.T3CODE_THREAD_ID
-        ? 'systemd-timer'
-        : 'manual',
-  invocation_id,
-  duration_ms: Date.now() - start,
-  providers: [],
-  alerts: [],
-  suppressions: [],
-  state_transitions: [],
-  ...result,
-})
-try {
-  append(ops, record, guard.clean)
-} catch {
-  console.error('Could not append quota report action log')
-  process.exitCode = 1
-}
-if (['delivery-failed', 'partial-delivery', 'error'].includes(String(result.outcome)))
-  process.exitCode = step === 'arguments' ? 2 : 1
-console.log(args.includes('--json') ? JSON.stringify(record) : guard.clean(text.split('\n')).join('\n'))

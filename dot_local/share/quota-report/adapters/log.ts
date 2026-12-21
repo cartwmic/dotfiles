@@ -9,14 +9,14 @@ export function scrubber() {
     if (typeof value === 'string' && value) secrets.add(value)
   }
   for (const [name, value] of Object.entries(process.env)) {
-    if (/(?:TOKEN|PASSWORD|API_KEY|SECRET|MANAGEMENT_KEY)$/i.test(name)) learn(value)
+    if (value && value.length >= 6 && /(?:TOKEN|PASSWORD|API_KEY|SECRET|MANAGEMENT_KEY)$/i.test(name)) learn(value)
   }
   function cleanString(text: string) {
     for (const secret of secrets) text = text.replaceAll(secret, '[redacted]')
     return text
       .replace(/[\p{Cc}\p{Cf}]/gu, ' ')
       .replace(
-        /authorization\s*:.*|(?:managementKey|password|accessToken|apiKey)\s*[:=]\s*\S+|bearer\s+\S+|op:\/\/\S+|\bsk-[\w.-]+/gi,
+        /["']?authorization["']?\s*:.*|["']?(?:managementKey|password|accessToken|apiKey)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S+)|bearer\s+\S+|op:\/\/\S+|\bsk-[\w.-]+/gi,
         '[redacted]',
       )
       .replace(/https?:\/\/[^\s/]*@[\w.:-]+/gi, '[redacted]')

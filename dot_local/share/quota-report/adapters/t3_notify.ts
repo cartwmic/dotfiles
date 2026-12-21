@@ -34,13 +34,14 @@ async function discover(t3: Client, base: string) {
     if (!Array.isArray(result)) throw Error()
     return rows(result)
   }
+  // CROSS JOIN keeps active threads first so SQLite looks up (thread_id, status).
+  // A running-only predicate cannot use T3's partial recovery index on its own.
   const sql = `SELECT t.thread_id AS threadId, r.status,
     coalesce(r.provider_instance_id, r.provider) AS providerInstanceId,
     json_extract(t.payload_json,'$.createdBy') AS createdBy, 0 AS waitingForInput
-    FROM orchestration_v2_projection_runs r
-    JOIN orchestration_v2_projection_threads t USING(thread_id)
-    WHERE r.status IN ('queued','preparing','starting','running','waiting')
-      AND r.status='running' AND t.archived_at IS NULL AND t.deleted_at IS NULL
+    FROM orchestration_v2_projection_threads t
+    CROSS JOIN orchestration_v2_projection_runs r USING(thread_id)
+    WHERE r.status='running' AND t.archived_at IS NULL AND t.deleted_at IS NULL
     UNION ALL
     SELECT thread_id, 'waiting', NULL, NULL, 1
     FROM orchestration_v2_projection_runtime_requests WHERE status='pending'`
@@ -52,7 +53,14 @@ async function discover(t3: Client, base: string) {
   return rows(JSON.parse(raw.trim() || '[]'))
 }
 
-export function notifier(t3: Client, base: string, coord: string, clean: Clean) {
+export function notifier(
+  t3: Client,
+  base: string,
+  coord: string,
+  clean: Clean,
+  drivers: Record<string, string> = {},
+) {
+  const driverOf = (name: string) => provider(drivers[name] ?? name)
   let listing: ReturnType<typeof discover> | undefined
   return {
     async targets(driver: string) {
@@ -70,8 +78,8 @@ export function notifier(t3: Client, base: string, coord: string, clean: Clean) 
             t.status === 'running' &&
             t.createdBy !== 'user' &&
             !t.settled &&
-            !t.waitingForInput &&
-            provider(str(t.providerInstanceId)) === provider(driver) &&
+            !pending.has(id) &&
+            driverOf(str(t.providerInstanceId)) === provider(driver) &&
             validThread(id)
           )
             ids.add(id)

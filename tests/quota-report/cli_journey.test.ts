@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync, existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { hostname, tmpdir } from 'node:os'
+import { instanceDrivers } from '../../dot_local/share/quota-report/adapters/t3_settings.ts'
 
 const launcher = resolve('dot_local/bin/executable_quota-report')
 function sandbox(t: TestContext) {
@@ -302,4 +303,125 @@ test('notice cooldown expires on the fixture clock, while stale and expired read
   )
   assert.ok(result.alerts.every((a: any) => a.level === 'provider-notice'))
   assert.equal(existsSync(home + '/calls'), false)
+})
+
+for (const mapped of [true, false]) {
+  test(`SQLite routes Claude alerts using ${mapped ? 'configured seats' : 'default instances'}`, (t) => {
+    const { home, base, env, read, run } = sandbox(t)
+    const userdata = join(base, 'userdata')
+    const sqlite = execFileSync('sh', ['-c', 'command -v sqlite3'], { encoding: 'utf8' }).trim()
+    symlinkSync(sqlite, home + '/sqlite3')
+    const providerInstances = mapped
+      ? {
+          'seat-builder': { driver: 'claudeAgent', apiKey: 'fixture-credential' },
+          'seat-pending': { driver: 'claudeAgent' },
+          'codex-seat': { driver: 'codex' },
+        }
+      : {}
+    const config = join(userdata, 'settings.json')
+    writeFileSync(config, JSON.stringify({ providerInstances }))
+    assert.deepEqual(
+      instanceDrivers(base),
+      mapped ? { 'seat-builder': 'claudeAgent', 'seat-pending': 'claudeAgent', 'codex-seat': 'codex' } : {},
+    )
+    const limits = JSON.parse(read(home + '/limits'))
+    limits.notices = []
+    if (!mapped) limits.accounts[0].driver = 'claude'
+    writeFileSync(home + '/limits', JSON.stringify(limits))
+
+    // Build only TEMP tables and save their snapshot inside the private sandbox.
+    const schema = `
+      CREATE TEMP TABLE orchestration_v2_projection_runs AS
+      WITH runs(thread_id, instance) AS (VALUES
+        ('builder','${mapped ? 'seat-builder' : 'claudeAgent'}'),
+        ('pending','${mapped ? 'seat-pending' : 'claudeAgent'}'),
+        ('archived','claudeAgent'), ('human','claudeAgent'), ('other','codex-seat'),
+        ('unmapped','seat-claude'))
+      SELECT thread_id, instance AS provider_instance_id, instance AS provider, 'running' AS status FROM runs;
+      CREATE TEMP TABLE orchestration_v2_projection_threads AS
+      SELECT thread_id, CASE WHEN thread_id='archived' THEN '2026-01-01' END AS archived_at,
+        NULL AS deleted_at, json_object('createdBy', CASE WHEN thread_id='human' THEN 'user' ELSE 'agent' END) AS payload_json
+      FROM orchestration_v2_projection_runs;
+      CREATE TEMP TABLE orchestration_v2_projection_runtime_requests AS
+      SELECT 'pending' AS thread_id, 'pending' AS status;
+    `
+    execFileSync('sqlite3', ['-readonly', ':memory:', schema, '.backup temp statev2.sqlite'], { cwd: userdata, env })
+    const output = execFileSync(launcher, ['alert', '--json'], { env, encoding: 'utf8' })
+    const { outcome, alerts } = JSON.parse(output)
+    assert.equal(outcome, 'alerted')
+    assert.deepEqual(alerts.map((a: any) => a.recipient).sort(), [
+      'a6ef7baf-c273-4a3e-91f8-535cef4d7aaf',
+      'builder',
+      'coord',
+    ])
+    assert.ok(alerts.every((a: any) => a.delivery_status === 'delivered' && !a.delivery_error))
+    assert.match(read(home + '/calls'), /thread send builder Quota advisory · claude(?:Agent)? /)
+    assert.doesNotMatch(read(home + '/calls'), /thread list/)
+    assert.doesNotMatch(output, /fixture-credential|waiting_for_input/)
+    if (mapped) {
+      env.AGENT_COORDINATOR_THREAD_ID = 'pending'
+      const blocked = run('alert')
+      assert.deepEqual(
+        blocked.alerts.map((a: any) => [a.recipient, a.delivery_error]),
+        [['pending', 'waiting_for_input']],
+      )
+      assert.doesNotMatch(read(home + '/calls'), /thread send pending/)
+    }
+  })
+}
+
+test('alerts salvage valid history and expire only notices without recent deliveries', (t) => {
+  const { home, now, run, read } = sandbox(t)
+  const dir = join(home, 'state/quota-report')
+  mkdirSync(dir)
+  const point = { account: 'valid', at: now, resetsAt: null, usedPercent: 20 }
+  const history = join(dir, 'history.jsonl')
+  writeFileSync(
+    history,
+    [
+      '{',
+      'null',
+      JSON.stringify(point),
+      JSON.stringify({ ...point, usedPercent: 'bad' }),
+      JSON.stringify({ ...point, resetsAt: 'bad' }),
+      JSON.stringify({ at: now }),
+    ].join('\n'),
+  )
+  const file = join(dir, 'alerted.json')
+  const old = Date.parse(now) - 15 * 86400000
+  const mixed = { previous: old, current: Date.parse(now) }
+  writeFileSync(file, JSON.stringify({ windows: {}, notices: { expired: { coord: old }, empty: {}, mixed } }))
+  writeFileSync(home + '/retry', '')
+  assert.equal(run('alert').outcome, 'alerted')
+  const points = read(history)
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+  assert.equal(points.length, 2)
+  assert.deepEqual(points[0], point)
+  const { notices } = JSON.parse(read(file))
+  assert.deepEqual(notices.mixed, mixed)
+  assert.equal(notices.expired, undefined)
+  assert.equal(notices.empty, undefined)
+  assert.equal(run('alert').outcome, 'quiet')
+  for (const broken of ['{', '']) {
+    writeFileSync(file, broken)
+    assert.equal(run('alert').error, 'alert_state')
+    assert.equal(read(file), broken)
+  }
+})
+
+test('quoted credentials are scrubbed without rewriting short environment values or emails', (t) => {
+  const { home, base, env, logs, read, run } = sandbox(t)
+  const config = join(base, 'userdata/settings.json')
+  writeFileSync(config, JSON.stringify({ usageLimitSources: { hub: { apiKey: 'tiny' } } }))
+  Object.assign(env, { DEBUG_TOKEN: '1', TEST_SECRET: 'abcdef' })
+  const limits = JSON.parse(read(home + '/limits'))
+  limits.notices = ['HTTP 401 a1@example.test tiny abcdef {"apiKey": "fake value", "managementKey":"fake-key"}']
+  writeFileSync(home + '/limits', JSON.stringify(limits))
+  const report = run('status')
+  for (const result of [report, logs()[0]]) {
+    assert.match(result.notices[0], /HTTP 401 a1@example\.test/)
+    assert.doesNotMatch(result.notices[0], /tiny|abcdef|fake|value/)
+  }
 })

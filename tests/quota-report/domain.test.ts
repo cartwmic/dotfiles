@@ -18,6 +18,7 @@ import {
   type Row,
   type Account,
 } from '../../dot_local/share/quota-report/domain/report.ts'
+import { printEstimate } from '../../dot_local/share/quota-report/cli.ts'
 import { estimate } from '../../dot_local/share/quota-report/domain/estimate.ts'
 
 const now = Date.parse('2026-03-01T10:00:00Z')
@@ -279,4 +280,17 @@ test('Claude reader repair excludes non-Claude and unknown-seat nulls from its d
     assert.equal(r.claude_seat_null_rate_status, 'unknown_denominator')
     assert.equal(r.coverage.includes('claude_null_rate_over_10pct_fix_reader'), n === 8)
   }
+})
+
+test('plain text estimates show unknown costs and format dollar amounts including zero', () => {
+  const report = calc([stage], 'build')
+  assert.ok(report.estimate)
+  report.estimate.median.cost_usd = null
+  report.estimate.p75.cost_total_usd = null
+  report.estimate.p90.cost_usd = 0
+  const text = printEstimate(report)
+  assert.ok(text.includes('median · unknown · $1.500000 including advisor'))
+  assert.ok(text.includes('p75 · $1.000000 · unknown including advisor'))
+  assert.ok(text.includes('p90 · $0.000000 · $1.500000 including advisor'))
+  assert.doesNotMatch(text, /undefined/)
 })
