@@ -64,44 +64,11 @@ class BackupPolicy(unittest.TestCase):
                     with self.assertRaises(migrate["Refused"]):
                         check({**event, **edits}, target, observed, occupied)
 
-    def test_recovery_checks_both_ends_of_a_partly_completed_restore(self):
-        migrate = runpy.run_path(str(ROOT / "scripts/mise-migrate.py"))
-        decide = migrate["recovery_decision"]
-        config, shim = migrate["SHARED"], migrate["SHIM"]
-        def move(path, identity):
-            return dict(path=str(path), backup=str(migrate["BACKUPS"] / (path.name + ".bak.1")), identity=identity)
-        old = move(config, {"sha256": "original"})
-        link = move(shim, {"symlink": "/bin/mise"})
-        first = (old, None, old["identity"])
-        last = (link, link["identity"], None)
-        outcome, details = decide("restore-mise", [first, last])
-        self.assertEqual(outcome, "error")
-        self.assertEqual(details["completed"], {str(config): old["backup"]})
-        self.assertIn("Interrupted after 1 of 2", details["error"])
-        self.assertEqual(decide("restore-mise", [first, (link, None, link["identity"])]),
-                         ("restored", {"reconciled": True}))
-        for source, dest in ((None, None), (link["identity"], link["identity"]), (None, {"symlink": "other"})):
-            with self.subTest(source=source, dest=dest), self.assertRaises(migrate["Refused"]):
-                decide("restore-mise", [first, (link, source, dest)])
 
-
-class ExclusiveMove(unittest.TestCase):
-    def test_exclusive_move_itself_cannot_replace_an_existing_destination(self):
-        migrate = runpy.run_path(str(ROOT / "scripts/mise-migrate.py"))
-        with tempfile.TemporaryDirectory() as directory:
-            source, dest = Path(directory) / "source", Path(directory) / "dest"
-            source.write_bytes(b"original")
-            dest.write_bytes(b"concurrent")
-            with self.assertRaisesRegex(migrate["Refused"], "overwrite"):
-                migrate["move_exclusive"](source, dest)
-            self.assertEqual(source.read_bytes(), b"original")
-            self.assertEqual(dest.read_bytes(), b"concurrent")
-            link = Path(directory) / "shim"
-            link.symlink_to("mise")
-            with self.assertRaisesRegex(migrate["Refused"], "overwrite"):
-                migrate["move_exclusive"](link, dest)
-            self.assertEqual(os.readlink(link), "mise")
-            self.assertEqual(dest.read_bytes(), b"concurrent")
+def commit_pins(source):
+    subprocess.run(["git", "add", "dot_config/mise/config.toml"], cwd=source, check=True)
+    subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.org",
+                    "-c", "commit.gpgsign=false", "commit", "-qm", "pin"], cwd=source, check=True)
 
 
 @unittest.skipUnless(CHEZMOI, "needs chezmoi")
@@ -110,6 +77,10 @@ class KitPath(unittest.TestCase):
     def setUpClass(cls):
         cls.root = Path(tempfile.mkdtemp(prefix="kp-")).resolve()
         cls.addClassCleanup(shutil.rmtree, cls.root, True)
+        # Give the offline source a real pin history without writing to the shared fixture.
+        cls.source = shutil.copytree(source_tree.source(), cls.root / "source", symlinks=True)
+        subprocess.run(["git", "init", "-q", cls.source], check=True)
+        commit_pins(cls.source)
         cls.home = cls.root / "home"
         (cls.root / "chezmoi.yaml").write_text("data:\n  profile: personal\n")
         targets = [cls.home / name for name in (".zshenv", ".zprofile", ".zshrc", ".config/mise")]
@@ -135,7 +106,7 @@ class KitPath(unittest.TestCase):
 
     @classmethod
     def apply(cls, home, targets, *, scripts=False, source=None, **env):
-        done = subprocess.run([CHEZMOI, "--source", str(source or source_tree.source()), "--config", str(cls.root / "chezmoi.yaml"), "--config-format", "yaml", "--destination", str(home),
+        done = subprocess.run([CHEZMOI, "--source", str(source or cls.source), "--config", str(cls.root / "chezmoi.yaml"), "--config-format", "yaml", "--destination", str(home),
                                "--persistent-state", str(home / ".chezmoi-state"), "apply",
                                "--exclude=externals" if scripts else "--exclude=scripts,externals", *map(str, targets)],
                               capture_output=True, text=True, env=source_tree.chezmoi_env(home, **env), timeout=300)
@@ -189,11 +160,7 @@ class KitPath(unittest.TestCase):
         if outcome in ("removed", "restored"):
             pending = records[-2]
             self.assertEqual(pending["outcome"], "pending")
-            if record.get("reconciled"):
-                self.assertEqual(pending["action_id"], record["reconciles_action_id"])
-                self.assertNotEqual(pending["action_id"], record["action_id"])
-            else:
-                self.assertEqual(pending["action_id"], record["action_id"])
+            self.assertEqual(pending["action_id"], record["action_id"])
             self.assertEqual(pending["action"], action)
             self.assertEqual(datetime.fromisoformat(pending["ts"]).utcoffset().total_seconds(), 0)
             self.assertGreaterEqual(pending["duration_ms"], 0)
@@ -228,25 +195,32 @@ class KitPath(unittest.TestCase):
         shutil.copy(ROOT / "dot_config/mise/conf.d/00-personal.toml.tmpl", mise / "conf.d")
         other = "{{ env.HOME }}/.local/tools"
         paths = ["{{ env.HOME }}/.local/share/agent-kit/bin", other]
-        (mise / "config.toml").write_text("[env]\n_.path = " + json.dumps(paths) + "\n")
+        task = "agent-kit/bin/workflows"
+        (mise / "config.toml").write_text("[env]\n_.path = " + json.dumps(paths) + f'\n[tasks]\ncheck = "{task}"\n')
         personal = self.home / ".config/mise/conf.d/00-personal.toml"
         self.apply(self.home, [personal], source=source)
-        self.assertEqual(tomllib.loads(personal.read_text()), {"env": {"_": {"path": [other]}}})
+        self.assertEqual(tomllib.loads(personal.read_text()), {"env": {"_": {"path": [other]}}, "tasks": {"check": task}})
 
-    def test_restore_accepts_a_fresh_render_after_a_pin_bump(self):
+    def pin_source(self):
         source = self.tmp / "source"
-        mise = source / "dot_config/mise"
-        shutil.copytree(ROOT / "dot_config/mise", mise)
+        shutil.copytree(ROOT / "dot_config/mise", source / "dot_config/mise")
         shutil.copytree(ROOT / ".chezmoitemplates", source / ".chezmoitemplates")
         (source / "scripts").mkdir()
         shutil.copy(ROOT / "scripts/mise-migrate.py", source / "scripts")
-        literal = mise / "config.toml"
+        subprocess.run(["git", "init", "-q", source], check=True)
+        return source
+
+    def test_restore_accepts_a_fresh_render_after_a_pin_bump(self):
+        source = self.pin_source()
+        literal = source / "dot_config/mise/config.toml"
+        commit_pins(source)
         old = self.home / ".config/mise/config.toml"
         shutil.copy(literal, old)
         personal = old.parent / "conf.d/00-personal.toml"
         self.apply(self.home, [old.parent / "conf.d/66_retire_shared_config.sh"], scripts=True, source=source)
         before = personal.read_bytes()
         literal.write_text(literal.read_text().replace('gh = "latest"', 'gh = "2.50.0"'))
+        commit_pins(source)
         self.apply(self.home, [personal], source=source)
         bumped = personal.read_bytes()
         self.assertNotEqual(before, bumped)
@@ -257,25 +231,22 @@ class KitPath(unittest.TestCase):
         self.assertFalse(personal.exists())
 
     @unittest.skipUnless(MISE, "needs mise")
-    def test_rollback_rearms_both_hooks_for_reapply_with_the_same_state(self):
+    def test_rollback_preserves_chezmoi_state(self):
         old = self.home / ".config/mise/config.toml"
         shutil.copy(ROOT / "dot_config/mise/config.toml", old)
         shim = self.shims / "workflows"
         shim.symlink_to(MISE)
-        personal = old.parent / "conf.d/00-personal.toml"
-        for attempt in (1, 2):
-            self.apply(self.home, [old.parent], scripts=True, MISE_DATA_DIR=str(self.shims.parent))
-            self.assertFalse(old.exists())
-            self.assertFalse(shim.is_symlink())
-            self.assertTrue(personal.is_file())
-            for action in ("retire-shared-mise-config", "retire-workflows-shim"):
-                self.assertEqual(sum(e["outcome"] == "removed" for e in self.events(action)), attempt)
-            if attempt == 1:
-                result = self.restore()
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertTrue(shim.samefile(MISE))
-                self.assertTrue(old.is_file())
-                self.assertFalse(personal.exists())
+        self.apply(self.home, [old.parent], scripts=True, MISE_DATA_DIR=str(self.shims.parent))
+        self.assertFalse(old.exists())
+        self.assertFalse(shim.is_symlink())
+        state = self.home / ".chezmoi-state"
+        before = state.read_bytes()
+        result = self.restore()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(state.read_bytes(), before)
+        self.assertTrue(shim.samefile(MISE))
+        self.assertTrue(old.is_file())
+        self.assertFalse((old.parent / "conf.d/00-personal.toml").exists())
 
     def test_upgrade_logs_absent_files(self):
         self.apply(self.home, [self.home / ".config/mise/conf.d/66_retire_shared_config.sh"], scripts=True)
@@ -435,15 +406,6 @@ class KitPath(unittest.TestCase):
         self.assertFalse(old.exists())
         self.assertTrue(saved.is_file())
 
-    def interrupt_after_pending(self, action):
-        # Recreate the journal at a crash between the synced intent and the final log write.
-        log = self.home / ".local/state/agent-harness" / (action + ".jsonl")
-        pending, final = self.events(action)
-        self.assertEqual(pending["outcome"], "pending")
-        self.assertEqual(pending["action_id"], final["action_id"])
-        log.write_text(json.dumps(pending) + "\n")
-        return pending
-
     def retire_config(self):
         config = self.home / ".config/mise"
         old = config / "config.toml"
@@ -451,51 +413,19 @@ class KitPath(unittest.TestCase):
         self.apply(self.home, [config / "conf.d/66_retire_shared_config.sh"], scripts=True)
         return old
 
-    def test_restore_reconciles_both_completed_moves_without_a_final_log_entry(self):
+    def test_retry_after_an_occupied_destination_logs_a_new_attempt(self):
         old = self.retire_config()
-        action = "retire-shared-mise-config"
-        pending = self.interrupt_after_pending(action)
-        self.assertEqual(pending["identity"]["sha256"], hashlib.sha256(Path(pending["backup"]).read_bytes()).hexdigest())
-        self.assertEqual(self.restore().returncode, 0)
-        self.assertTrue(self.assert_log("removed", action)["reconciled"])
-        restored = self.interrupt_after_pending("restore-mise")
-        self.assertEqual(self.restore().returncode, 0)
-        self.assertTrue(self.assert_log("restored", "restore-mise")["reconciled"])
-        for log in (action, "restore-mise"):
-            self.assertEqual(len({entry["action_id"] for entry in self.events(log)}), 2)
-        self.assertEqual(self.restore().returncode, 0)
-        self.assert_log("absent", "restore-mise")
-        self.assertEqual(old.read_bytes(), (ROOT / "dot_config/mise/config.toml").read_bytes())
-        self.assertTrue(Path(restored["backup"]).is_file())
-
-    def test_torn_tail_preserves_the_journal_and_recovers_the_synced_pending_move(self):
-        old = self.retire_config()
-        action = "retire-shared-mise-config"
-        self.interrupt_after_pending(action)
-        state = self.home / ".local/state/agent-harness"
-        journal = state / (action + ".jsonl")
-        torn = journal.read_bytes() + b'{"action":"retire-shared-mise-config","outcome":"remo'
-        journal.write_bytes(torn)
-        result = self.restore()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(self.assert_log("removed", action)["reconciled"])
-        archived, = (state / "backups/mise").glob(journal.name + ".bak.*")
-        self.assertEqual(archived.read_bytes(), torn)
-        self.assertEqual(old.read_bytes(), (ROOT / "dot_config/mise/config.toml").read_bytes())
-
-    def test_corrupt_interior_line_stops_restore_without_touching_the_journal(self):
-        old = self.retire_config()
-        action = "retire-shared-mise-config"
-        saved = Path(self.assert_log("removed", action)["backup"])
-        journal = self.home / ".local/state/agent-harness" / (action + ".jsonl")
-        corrupt = journal.read_bytes().replace(b"\n", b'\n{"action":\n', 1)
-        journal.write_bytes(corrupt)
+        old.write_text("# local edit\n")
         self.assertEqual(self.restore().returncode, 1)
-        self.assertIn("Corrupt journal", self.assert_log("refused", "restore-mise")["error"])
-        self.assertEqual(journal.read_bytes(), corrupt)
-        self.assertTrue(saved.exists())
-        self.assertFalse(old.exists())
-        self.assertTrue((old.parent / "conf.d/00-personal.toml").exists())
+        refused = self.assert_log("refused", "restore-mise")
+        self.assertIn("existing destination", refused["error"])
+        self.assertEqual(old.read_text(), "# local edit\n")
+        self.assertTrue((old.parent / "conf.d/00-personal.toml").is_file())
+        old.rename(self.tmp / "local.toml")
+        self.assertEqual(self.restore().returncode, 0)
+        restored = self.assert_log("restored", "restore-mise")
+        self.assertNotEqual(refused["action_id"], restored["action_id"])
+        self.assertEqual(old.read_bytes(), (ROOT / "dot_config/mise/config.toml").read_bytes())
 
     def test_a_missing_config_backup_is_not_a_completed_restore(self):
         old = self.retire_config()
@@ -531,51 +461,6 @@ class KitPath(unittest.TestCase):
                 hidden.rename(saved)
 
     @unittest.skipUnless(MISE, "needs mise")
-    def test_restore_resumes_after_the_config_has_already_returned(self):
-        old = self.retire_config()
-        shim = self.shims / "workflows"
-        shim.symlink_to(MISE)
-        self.upgrade_shim()
-        self.assertEqual(self.restore().returncode, 0)
-        pending = self.interrupt_after_pending("restore-mise")
-        shim.rename(pending["restored"][str(shim)])
-        result = self.restore()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(shim.samefile(MISE))
-        self.assertEqual(old.read_bytes(), (ROOT / "dot_config/mise/config.toml").read_bytes())
-        self.assertEqual(self.events("restore-mise")[1]["completed"], {str(old): pending["restored"][str(old)]})
-        self.assertEqual(self.assert_log("restored", "restore-mise")["restored"], {str(shim): pending["restored"][str(shim)]})
-        self.assertEqual(self.restore().returncode, 0)
-        self.assert_log("absent", "restore-mise")
-
-    def test_restore_resumes_after_backing_up_only_the_drop_in(self):
-        old = self.retire_config()
-        self.assertEqual(self.restore().returncode, 0)
-        pending = self.interrupt_after_pending("restore-mise")
-        # The first rename happened, the second did not.
-        old.rename(pending["restored"][str(old)])
-        personal_backup = Path(pending["backup"])
-        original = personal_backup.read_bytes()
-        result = self.restore()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(old.read_bytes(), (ROOT / "dot_config/mise/config.toml").read_bytes())
-        self.assertEqual(personal_backup.read_bytes(), original)
-        self.assertIn("Interrupted after 1 of 2", self.events("restore-mise")[1]["error"])
-        self.assert_log("restored", "restore-mise")
-
-    def test_a_retry_before_the_first_rename_rechecks_local_edits(self):
-        old = self.retire_config()
-        action = "retire-shared-mise-config"
-        pending = self.interrupt_after_pending(action)
-        Path(pending["backup"]).rename(old)
-        old.write_text("# local edit\n")
-        result = self.restore()
-        self.assertEqual(result.returncode, 1)
-        self.assert_log("refused", "restore-mise")
-        self.assertEqual(old.read_text(), "# local edit\n")
-        self.assertTrue((old.parent / "conf.d/00-personal.toml").is_file())
-
-    @unittest.skipUnless(MISE, "needs mise")
     def test_replaced_shim_backup_stops_restore_before_any_rename(self):
         old = self.retire_config()
         shim = self.shims / "workflows"
@@ -601,6 +486,19 @@ class KitPath(unittest.TestCase):
                 else:
                     self.assertEqual(os.readlink(saved), "other-tool")
 
+    def test_matching_uncommitted_source_and_live_edits_are_not_owned(self):
+        source = self.pin_source()
+        commit_pins(source)
+        literal = source / "dot_config/mise/config.toml"
+        edited = literal.read_bytes() + b"# uncommitted edit\n"
+        literal.write_bytes(edited)
+        old = self.home / ".config/mise/config.toml"
+        old.write_bytes(edited)
+        with self.assertRaisesRegex(AssertionError, "Check local edits"):
+            self.apply(self.home, [old.parent / "conf.d/66_retire_shared_config.sh"], scripts=True, source=source)
+        self.assertEqual(old.read_bytes(), edited)
+        self.assertIn("local edits", self.assert_log("refused", "retire-shared-mise-config")["error"])
+
     def test_upgrade_keeps_local_mise_edits(self):
         config = self.home / ".config/mise/config.toml"
         edited = (ROOT / "dot_config/mise/config.toml").read_text() + "# local edit\n"
@@ -612,10 +510,8 @@ class KitPath(unittest.TestCase):
 
     @unittest.skipUnless(MISE, "needs mise")
     def test_upgrade_from_a_prior_pin_and_restore_both_backups(self):
-        source = self.tmp / "source"
-        mise = source / "dot_config/mise"
-        mise.mkdir(parents=True)
-        shared = mise / "config.toml"
+        source = self.pin_source()
+        shared = source / "dot_config/mise/config.toml"
         config = self.home / ".config/mise"
         old = config / "config.toml"
         personal = config / "conf.d/00-personal.toml"
@@ -623,19 +519,10 @@ class KitPath(unittest.TestCase):
         prior = current.replace('gh = "latest"', 'gh = "2.50.0"')
         self.assertNotEqual(prior, current)
         old.write_text(prior)
-        subprocess.run(["git", "init", "-q", source], check=True)
         for version in (prior, current):
             shared.write_text(version)
-            subprocess.run(["git", "add", "dot_config/mise/config.toml"], cwd=source, check=True)
-            subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.org",
-                            "-c", "commit.gpgsign=false", "commit", "-qm", "pin"], cwd=source, check=True)
-        (source / "scripts").mkdir()
-        shutil.copy(ROOT / "scripts/mise-migrate.py", source / "scripts")
-        script = "66_retire_shared_config.sh"
-        (mise / "conf.d").mkdir()
-        shutil.copy(ROOT / "dot_config/mise/conf.d" / ("run_once_after_" + script), mise / "conf.d")
-        shutil.copy(ROOT / "dot_config/mise/conf.d/00-personal.toml.tmpl", mise / "conf.d")
-        self.apply(self.home, [config / "conf.d" / script], scripts=True, source=source)
+            commit_pins(source)
+        self.apply(self.home, [config / "conf.d/66_retire_shared_config.sh"], scripts=True, source=source)
         self.assertFalse(old.exists())
         backup = Path(self.assert_log("removed", "retire-shared-mise-config")["backup"])
         self.assertEqual(backup.read_text(), prior)

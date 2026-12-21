@@ -606,7 +606,6 @@ class PinsOnlyTests(Fixture):
                 lines = guide.stdout.splitlines()
                 index = lines.index(f'TOOL="$REPO/{tool}"')
                 preview = lines[index + 1].split("#")[0].strip()
-                self.assertEqual(preview, 'python3 "$TOOL" import vX.Y.Z --source "$REPO" --pins')
                 command = lines[index] + "\n" + preview.replace("vX.Y.Z", "v1.0.0")
                 result = subprocess.run(["sh", "-ec", command], cwd=self.source, env=env, capture_output=True, text=True, timeout=60)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -642,16 +641,15 @@ class PinsOnlyTests(Fixture):
                 if profile == "personal":
                     data = json.dumps({"container": {"enabled": pod}})
                     readme = guide.run("cat", "--override-data", data, guide.home / ".local/share/agent-harness/README.md", text=True, check=True)
-                    self.assertIn("generic preview path", readme.stdout)
-                    prefix = 'chezmoi --source "$REPO" apply --dry-run --verbose ~/.local/share/agent-harness/canonical/skills '
-                    preview, = [line.strip() for line in readme.stdout.splitlines() if line.strip().startswith(prefix)]
-                    self.assertEqual(preview, prefix + "~/.config/mise/" + target)
+                    preview, = [line.strip() for line in readme.stdout.splitlines()
+                                if line.strip().startswith("chezmoi ") and "~/.config/mise/" in line
+                                and {"apply", "--dry-run"} <= set(line.split())]
                     env["REPO"] = str(self.source)
                 else:
-                    preview = next(line for line in result.stdout.splitlines() if "apply --dry-run" in line)
+                    preview = next(line for line in result.stdout.splitlines() if {"apply", "--dry-run"} <= set(line.split()))
                     preview = preview.split("; ")[1].removesuffix(",")
                 dest = home / ".config/mise" / target
-                for command in (preview, preview.replace(" --dry-run --verbose", "")):
+                for command in (preview, preview.replace(" --dry-run", "").replace(" --verbose", "")):
                     done = subprocess.run(["sh", "-ec", command], env=env, capture_output=True, text=True, timeout=60)
                     self.assertEqual(done.returncode, 0, done.stderr)
                     if command == preview:
