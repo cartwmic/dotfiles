@@ -347,9 +347,26 @@ class Journeys(unittest.TestCase):
             self.assertEqual(self.record["caller"], "pr-thread-reply")
 
     def test_cache_hit_expiry_and_corruption(self):
+        hosts = self.root / "hosts.yml"
+        hosts.write_text("github.com:\n  user: Moon\n")
         self.invoke(*BODY)
         self.invoke(*BODY)
         self.assertNotIn("viewer", self.kinds)
+        hosts.write_text("github.com:\n  user: Starry\n")
+        self.assertEqual(self.invoke(*BODY, LOGIN="Star")["viewer"], "Star")
+        self.assertIn("viewer", self.kinds)
+        xdg = self.root / "xdg"
+        (xdg / "gh").mkdir(parents=True)
+        xdg_hosts = xdg / "gh" / "hosts.yml"
+        xdg_hosts.write_text("github.com:\n  user: Moon\n")
+        xdg_env = dict(self.env, XDG_CONFIG_HOME=str(xdg))
+        xdg_env.pop("GH_CONFIG_DIR", None)
+        self.env = xdg_env
+        self.assertEqual(self.invoke(*BODY, LOGIN="Moon")["viewer"], "Moon")
+        self.assertIn("viewer", self.kinds)
+        xdg_hosts.write_text("github.com:\n  user: Comet\n")
+        self.assertEqual(self.invoke(*BODY, LOGIN="Comet")["viewer"], "Comet")
+        self.assertIn("viewer", self.kinds)
         self.cache.write_text("broken")
         self.invoke(*BODY)
         self.assertIn("viewer", self.kinds)
