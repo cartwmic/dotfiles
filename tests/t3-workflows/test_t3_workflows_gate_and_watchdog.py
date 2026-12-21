@@ -144,6 +144,22 @@ same(key('one failure', ['a'], ['x']) === key('one failure', ['a'], []), false, 
 console.log(JSON.stringify({ok:true}));
 """)
 
+    def test_failed_runs_with_the_same_id_prefix_have_distinct_stable_fingerprints(self):
+        run_harness("watchdog-run-id-prefix", r"""
+const {newStuckRuns} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const identify = id => {
+  const found = {crashedRuns:0, details:[]};
+  newStuckRuns([{id,name:'change',status:'failed',pauses:'1',detail:'same failure'}], {runs:{}}, found);
+  return {details:found.details, id:found.failureIds[0], fingerprint:watchdogMod.alertFingerprint('one failed run', found.details, found.failureIds)};
+};
+const a = identify('aa11bb22-1111'), b = identify('aa11bb22-2222');
+same(a.details, b.details, 'same public description');
+same(a.id === b.id, false, 'full run IDs distinguish failures');
+same(a.fingerprint === b.fingerprint, false, 'different cards');
+same(identify('aa11bb22-1111'), a, 'same failure ID and fingerprint on repeat');
+console.log(JSON.stringify({ok:true}));
+""")
+
     def test_stalled_thread_failure_ids_distinguish_runs_on_the_same_thread(self):
         run_harness("watchdog-stalled-run-ids", WATCHDOG_FAILURE_IDS + r"""
 const stalled = runId => {

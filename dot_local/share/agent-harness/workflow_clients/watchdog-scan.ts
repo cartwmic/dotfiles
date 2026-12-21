@@ -242,7 +242,7 @@ const failureDigest = (key: string) => createHash("sha256").update(key).digest("
 
 // One alert per stuck run: a run already alerted at its current state is not counted again. Its id stays in `alerted.runs` while the failed run is listed, and is dropped when the run
 // leaves the list (resumed, cancelled, finished) or its status, pause count or failure detail changes, so the next stuck state alerts again.
-function newStuckRuns(rows: RunRow[], alerted: Alerted, found: Candidates): void {
+export function newStuckRuns(rows: RunRow[], alerted: Alerted, found: Candidates): void {
   const live = new Set(rows.map((r) => r.id));
   for (const id of Object.keys(alerted.runs)) if (!live.has(id)) delete alerted.runs[id];
   for (const r of rows) {
