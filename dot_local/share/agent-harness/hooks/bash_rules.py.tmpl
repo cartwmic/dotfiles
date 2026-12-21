@@ -2595,15 +2595,11 @@ def shartifact_switch_rule(walk, ctx):
 
 # --- state-copy: personal only (begin) ---
 STATE_FILE = re.compile(r"(?:^file:|^|[/=<:])statev2\.sqlite(?:[?>*\[{]|$)")
-STATE_SQL_SPACE = r"(?:\s|--[^\n]*\n|/\*(?:[^*]|\*(?!/))*\*/)*"
-STATE_SQL_COPY = re.compile(
-    r"(?:^|[;\n])\s*(?:\.(?:backup|save|clone)\s+\S|"
-    rf"vacuum\b{STATE_SQL_SPACE}"
-    rf"""(?:(?:\w+|"(?:[^"]|"")*"|'(?:[^']|'')*'|`(?:[^`]|``)*`|\[[^\]]*\]){STATE_SQL_SPACE})?\binto\b)""", re.I)
-STATE_SQL_DUMP = re.compile(r"(?:^|[;\n])\s*\.dump\b", re.I)
-STATE_SQL_OUTPUT = re.compile(r"(?:^|[;\n])\s*\.(?:output|once)\s+\S", re.I)
+STATE_SQL_TOKEN = re.compile(
+    r"""--[^\n]*|/\*.*?(?:\*/|\Z)|'(?:''|[^'])*(?:'|\Z)|"(?:""|[^"])*(?:"|\Z)|"""
+    r"""`(?:``|[^`])*(?:`|\Z)|\[[^\]]*(?:\]|\Z)|\.\w+|\w+|\n|\S""", re.S)
 STATE_COMPRESSORS = {"gzip", "bzip2", "xz", "zstd"}
-STATE_STREAMS = {"cat", "dd", "tee", "pv", "tail"}
+STATE_STREAMS = {"cat", "dd", "tee", "pv", "head", "tail"}
 STATE_COPY_CMDS = STATE_COMPRESSORS | STATE_STREAMS | {"cp", "ditto", "scp", "rsync", "install", "split", "cpio", "tar", "zip", "sqlite3"}
 # Keep option arguments out of flag clusters: the n in -eplink and the t in -oout are data.
 FLAG_ROWS.update({
@@ -2680,14 +2676,39 @@ def _literal_stdin(scan, index, stdin, tokens):
     return ""
 
 
+def _sqlite_statements(text):
+    """Quoted values are single tokens. SQL ends at a semicolon and SQLite dot-commands at a newline."""
+    statement = []
+    for match in STATE_SQL_TOKEN.finditer(text):
+        token = match[0]
+        if token.startswith(("--", "/*")):
+            continue
+        if token in (";", "\n"):
+            if statement and token == ("\n" if statement[0].startswith(".") else ";"):
+                yield statement
+                statement = []
+        else:
+            statement.append(token.lower())
+    if statement:
+        yield statement
+
+
 def _sqlite_copies(sql, words, pipeline):
     """A backup writes its own file. A dump needs an output directive, a redirect or a pipeline that saves it."""
-    if any(STATE_SQL_COPY.search(statement) for statement in sql):
-        return True
-    if not any(STATE_SQL_DUMP.search(statement) for statement in sql):
-        return False
-    return (_copy_output(words) or any(STATE_SQL_OUTPUT.search(s) or ".dump>" in s.lower() for s in sql)
-            or _copy_pipe_target(pipeline, dump=True))
+    dump = output = False
+    for text in sql:
+        for command, *args in _sqlite_statements(text):
+            if command == "vacuum" and "into" in args[:2]:  # Optional schema before INTO.
+                return True
+            if command in (".backup", ".save", ".clone") and args:
+                return True
+            if command == ".dump":
+                dump = True
+                if args and args[0] == ">":  # Scan keeps .dump>file in one word.
+                    return True
+            if command in (".output", ".once") and args:
+                output = True
+    return dump and (output or _copy_output(words) or _copy_pipe_target(pipeline, dump=True))
 
 
 def _sqlite_imports_dump(args):

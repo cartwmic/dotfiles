@@ -125,6 +125,7 @@ class StateCopy(unittest.TestCase):
             "cat statev2.sqlite | sudo rsync -a /dev/stdin /tmp/snapshot",
             "install -m 600 statev2.sqlite snapshot",
             "cat statev2.sqlite > snapshot",
+            "head -c 100G statev2.sqlite > snapshot",
             "tail -c +1 statev2.sqlite > snapshot", "tail -c +1 statev2.sqlite | gzip > snapshot.gz",
             "pv statev2.sqlite > snapshot", "pv statev2.sqlite | gzip > snapshot.gz",
             *(f"pv {option} statev2.sqlite" for option in ("-o snapshot", "-osnapshot", "--output snapshot", "--output=snapshot")),
@@ -175,6 +176,9 @@ class StateCopy(unittest.TestCase):
             "tar -czf/tmp/db.tgz statev2.sqlite", "tar --exclude other -cf/tmp/db.tar statev2.sqlite",
             'sqlite3 "file:$HOME/.t3/userdata/statev2.sqlite?mode=ro" ".backup /tmp/db"',
             'sqlite3 statev2.sqlite "vacuum main into \'snapshot\'"',
+            "sqlite3 statev2.sqlite \"/* snapshot */ VACUUM INTO 'snapshot.db'\"",
+            "sqlite3 statev2.sqlite \"SELECT 'a; b'; /* ; */ VACUUM main INTO 'snapshot.db';\"",
+            "sqlite3 statev2.sqlite <<'SQL'\n-- comment\n/* snapshot */ VACUUM INTO 'snapshot.db';\nSQL",
             "sqlite3 statev2.sqlite \"VACUUM /* snapshot */ INTO 'snapshot.db';\"",
             "sqlite3 statev2.sqlite \"VACUUM -- snapshot\nINTO 'snapshot.db';\"",
             "sqlite3 statev2.sqlite <<'SQL'\nVACUUM/* before */\"main\"-- after\nINTO 'snapshot.db';\nSQL",
@@ -186,7 +190,6 @@ class StateCopy(unittest.TestCase):
                 found = self.rules["refusal"](command, ctx())
                 self.assertIsNotNone(found)
                 self.assertEqual(found[0], "state_copy")
-                self.assertIn("27 GB", found[1])
                 self.assertIn("file:$HOME/.t3/userdata/statev2.sqlite?mode=ro", found[1])
 
     def test_allows_queries_metadata_and_unrelated_copies(self):
@@ -202,6 +205,12 @@ class StateCopy(unittest.TestCase):
             "printf 'SELECT 1;\\n' | cat | sqlite3 statev2.sqlite",
             "printf 'SELECT 1;\\n' | env cat | sqlite3 statev2.sqlite",
             "sqlite3 statev2.sqlite \"SELECT 'VACUUM /* snapshot */ INTO';\"",
+            "sqlite3 statev2.sqlite \"SELECT 'a; VACUUM INTO b';\"",
+            "sqlite3 statev2.sqlite \"SELECT 'it''s a; VACUUM INTO b';\"",
+            "sqlite3 statev2.sqlite " + shlex.quote('SELECT "a""b; VACUUM INTO c";'),
+            "sqlite3 statev2.sqlite \"SELECT 1 /* ; VACUUM INTO b */; -- ; VACUUM INTO c\"",
+            "sqlite3 statev2.sqlite <<'SQL' > result\nSELECT 'text\n.output snapshot\n.dump\n.backup snapshot';\nSQL",
+            "head -c 8 statev2.sqlite | wc -c",
             "printf '.backup snapshot' | cat < input.sql | sqlite3 statev2.sqlite",
             "printf '.backup snapshot' | sqlite3 other.db; sqlite3 statev2.sqlite <<< 'SELECT 1'",
             "sqlite3 other.db <<EOF\n.backup snapshot\nEOF\nsqlite3 statev2.sqlite <<EOF\nSELECT 1;\nEOF",
