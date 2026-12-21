@@ -20,6 +20,7 @@ FAKE_NODE = """#!/bin/sh
 if [ "$1" = "-p" ]; then echo 22.19.0; exit 0; fi
 { for a in "$@"; do echo "$a"; done; echo "stdin: $(cat)"; } > "$FAKE_NODE_LOG"
 echo '{"reply":"from provider"}'
+echo "provider diagnostic" >&2
 """
 
 
@@ -97,6 +98,7 @@ class Wrappers(unittest.TestCase):
         rig = Rig(self)
         done, lines = rig.run("change", "verify", "--runner", "kgate", stdin="{}")
         self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stderr, "provider diagnostic\n")
         self.assertEqual(lines, [FLAG, str(rig.dist / "change/main.js"), "verify", "--runner", "kgate", "stdin: {}"])
 
     @unittest.skipUnless(shutil.which("node"), "the intent CLI requires Node")
@@ -156,6 +158,8 @@ for (const command of ["intent", "brief", "verify-intent", "replay", "land", "pr
                 done = subprocess.run(["change", "verify", "private-arg"], input="private-input", capture_output=True,
                                       text=True, env=env, timeout=60)
                 self.assertEqual(done.returncode, status, done.stderr)
+                if script is not None:
+                    self.assertEqual(done.stderr, "provider diagnostic\n")
                 line = log.read_text().splitlines()[-1]
                 self.assertNotIn("private-", line)
                 row = json.loads(line)
@@ -175,6 +179,7 @@ for (const command of ["intent", "brief", "verify-intent", "replay", "land", "pr
             done = subprocess.run(["change", *args], input="private-input", capture_output=True, text=True, env=env, timeout=60)
             self.assertEqual(done.returncode, status, done.stderr)
             self.assertEqual(done.stdout, '{"reply":"from provider"}\n')
+            self.assertEqual(done.stderr, "provider diagnostic\n")
             self.assertEqual(rig.log.read_text().splitlines(), [FLAG, str(rig.dist / "change/main.js"), *args, "stdin: private-input"])
             rows = log.read_text().splitlines()
             self.assertEqual(len(rows), index)

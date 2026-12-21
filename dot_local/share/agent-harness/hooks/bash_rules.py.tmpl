@@ -2595,14 +2595,16 @@ def shartifact_switch_rule(walk, ctx):
 
 # --- state-copy: personal only (begin) ---
 STATE_FILE = re.compile(r"(?:^file:|^|[/=<:])statev2\.sqlite(?:[?>*\[{]|$)")
+STATE_SQL_SPACE = r"(?:\s|--[^\n]*\n|/\*(?:[^*]|\*(?!/))*\*/)*"
 STATE_SQL_COPY = re.compile(
     r"(?:^|[;\n])\s*(?:\.(?:backup|save|clone)\s+\S|"
-    r"""vacuum\b\s*(?:\w+|"(?:[^"]|"")*"|'(?:[^']|'')*'|`(?:[^`]|``)*`|\[[^\]]*\])?\s*\binto\b)""", re.I)
+    rf"vacuum\b{STATE_SQL_SPACE}"
+    rf"""(?:(?:\w+|"(?:[^"]|"")*"|'(?:[^']|'')*'|`(?:[^`]|``)*`|\[[^\]]*\]){STATE_SQL_SPACE})?\binto\b)""", re.I)
 STATE_SQL_DUMP = re.compile(r"(?:^|[;\n])\s*\.dump\b", re.I)
 STATE_SQL_OUTPUT = re.compile(r"(?:^|[;\n])\s*\.(?:output|once)\s+\S", re.I)
 STATE_COMPRESSORS = {"gzip", "bzip2", "xz", "zstd"}
 STATE_STREAMS = {"cat", "dd", "tee", "pv", "tail"}
-STATE_COPY_CMDS = STATE_COMPRESSORS | STATE_STREAMS | {"cp", "ditto", "scp", "rsync", "install", "split", "cpio", "tar", "sqlite3"}
+STATE_COPY_CMDS = STATE_COMPRESSORS | STATE_STREAMS | {"cp", "ditto", "scp", "rsync", "install", "split", "cpio", "tar", "zip", "sqlite3"}
 # Keep option arguments out of flag clusters: the n in -eplink and the t in -oout are data.
 FLAG_ROWS.update({
     # Value-taking client options from rsync --help. Even --list-only can be a format string.
@@ -2663,8 +2665,7 @@ def _literal_stdin(scan, index, stdin, tokens):
                 return value
     if stdin is not None or not index or _join(scan, index) not in PIPE_JOINS:
         return ""
-    source, stdin, _, tokens = _strip_redirects(scan.commands[index - 1])
-    source = _command_words(source)
+    source, stdin, tokens = _scan_command(scan.commands[index - 1])
     if not source:
         return ""
     name, args = _base(source[0]), source[1:]
