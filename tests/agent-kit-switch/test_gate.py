@@ -80,7 +80,6 @@ class ProfileGate(unittest.TestCase):
             ".zshenv": "9d937ce45b18f618172d9ff5d24eeefae96ecb1f736d13ca963c701a2a41b1d4",
             ".zprofile": "50402468bbb5000b0bed90aee00cc888f1852eaf128ffc6cbe1e16d7ad1eedd8",
             ".local/share/agent-harness/README.md": "d301b38753ed4d55f45bf424afa90bcf3d210a7757c401555a3acfecee453e71",
-            ".config/mise/config.toml": "c7012c58ae0e2c7befb053080952f8052deb921098cbc5d568bd7b173124ba2d",
         }
         golden = REPO / "tests/golden-effects/work-mac.jsonl"
         self.assertEqual(hashlib.sha256(golden.read_bytes()).hexdigest(),
@@ -92,8 +91,23 @@ class ProfileGate(unittest.TestCase):
                     data = json.dumps({**WORK_DATA, "chezmoi": {"os": system}})
                     rendered = work.run("cat", "--override-data", data, work.home / target, check=True).stdout
                     self.assertEqual(hashlib.sha256(rendered).hexdigest(), expected)
-                    if target == ".config/mise/config.toml":
-                        self.assertEqual(rendered, (REPO / "dot_config/mise/config.toml").read_bytes())
+
+        # Work always deploys the current literal pins. Keep a fixed example of the
+        # pre-split PATH independently of the versions changed by a release bump.
+        literal = "dot_config/mise/config.toml"
+        fixture = b'[env]\n_.path = ["{{ env.HOME }}/.local/share/agent-kit/bin"]\n[tools]\ngh = "2.50.0"\n'
+        source = work.root / "fixture"
+        (source / literal).parent.mkdir(parents=True)
+        (source / literal).write_bytes(fixture)
+        shutil.copy(REPO / "dot_config/mise/.chezmoiignore", source / "dot_config/mise")
+        shutil.copytree(REPO / ".chezmoitemplates", source / ".chezmoitemplates")
+        for system in ("linux", "darwin"):
+            data = json.dumps({**WORK_DATA, "chezmoi": {"os": system}})
+            for tree, expected in ((source, fixture), (source_tree.source(), (REPO / literal).read_bytes())):
+                with self.subTest(system=system, tree=tree):
+                    rendered = work.run("--source", tree, "cat", "--override-data", data,
+                                        work.home / ".config/mise/config.toml", check=True).stdout
+                    self.assertEqual(rendered, expected)
 
     def test_the_work_profile_has_no_kit_so_it_keeps_the_shared_rust_pin_and_gets_no_mise_file(self):
         """The work profile has no kit: the new tool is installed on the personal profile only, so work keeps the Rust `lean-change` and the shared pin."""

@@ -1,5 +1,7 @@
 """Back up the superseded personal mise files. Run with restore before reverting the migration."""
 import argparse
+import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -13,6 +15,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+SOURCE = Path(__file__).resolve().parents[1]
+CHEZMOI = os.environ.get("CHEZMOI_EXECUTABLE") or "chezmoi"
 HOME = Path.home()
 DATA = Path(os.getenv("XDG_DATA_HOME") or HOME / ".local/share")
 STATE = Path(os.getenv("XDG_STATE_HOME") or HOME / ".local/state") / "agent-harness"
@@ -30,7 +34,7 @@ class Refused(Exception):
 def query(*args):
     result = subprocess.run(args, cwd=HOME, text=True, capture_output=True, env={**os.environ, "MISE_OFFLINE": "1"})
     if result.returncode:
-        raise RuntimeError(f"{args[0]} exited {result.returncode}: {result.stderr.strip()}")
+        raise RuntimeError(f"{Path(args[0]).name} {args[1]} exited {result.returncode}: {result.stderr.strip()}")
     return result.stdout
 
 
@@ -54,9 +58,32 @@ def backup_path(path):
     return BACKUPS / f"{path.name}.bak.{stamp}"
 
 
+def move_exclusive(source, dest):
+    """One kernel rename, including for symlinks. Never fall back to a replacing rename or a copy."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    paths = os.fsencode(source), os.fsencode(dest)
+    if sys.platform == "linux" and hasattr(libc, "renameat2"):
+        # AT_FDCWD, RENAME_NOREPLACE (linux/fs.h).
+        libc.renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+        result = libc.renameat2(-100, paths[0], -100, paths[1], 1)
+    elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        libc.renamex_np.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+        result = libc.renamex_np(*paths, 0x00000004)  # RENAME_EXCL (stdio.h)
+    else:
+        raise Refused("This system has no exclusive rename operation")
+    if result:
+        code = ctypes.get_errno()
+        if code == errno.EEXIST:
+            raise Refused(f"Will not overwrite {dest} while moving {source}")
+        raise OSError(code, os.strerror(code), str(source), None, str(dest))
+
+
 def provides_workflows(mise):
     # A stale shim alone makes "mise which" report an inactive provider. Ask about every installed version.
-    installed = json.loads(query(mise, "ls", "--installed", "--json"))
+    try:
+        installed = json.loads(query(mise, "ls", "--installed", "--json"))
+    except json.JSONDecodeError as error:
+        raise RuntimeError(f"mise ls returned invalid JSON: {error}") from error
     tools = [f"{name}@{item['version']}" for name, versions in installed.items() for item in versions]
     return bool(tools) and "workflows" in query(mise, "bin-paths", "--bin-names", *tools).splitlines()
 
@@ -72,9 +99,8 @@ def personal_digest():
     if not stat.S_ISREG(PERSONAL.lstat().st_mode):
         raise Refused(f"Inspect {PERSONAL} before retrying. Expected a regular file")
     # The drop-in depends only on the literal pin file. Render without the host's hooks or state lock.
-    source = Path(__file__).resolve().parents[1]
-    template = source / "dot_config/mise/conf.d/00-personal.toml.tmpl"
-    rendered = subprocess.run([os.environ.get("CHEZMOI_EXECUTABLE") or "chezmoi", "--source", source,
+    template = SOURCE / "dot_config/mise/conf.d/00-personal.toml.tmpl"
+    rendered = subprocess.run([CHEZMOI, "--source", SOURCE,
                                "--config", os.devnull, "--config-format", "yaml", "execute-template"],
                               input=template.read_bytes(), capture_output=True)
     if rendered.returncode:
@@ -104,30 +130,55 @@ def log_event(record, outcome, start, **extra):
 
 
 def events(action):
+    """Read under the migration lock. Only an unterminated last write can be incomplete."""
+    path = STATE / f"{action}.jsonl"
     try:
-        lines = (STATE / f"{action}.jsonl").read_text(encoding="utf-8").splitlines()
+        data = path.read_bytes()
     except FileNotFoundError:
         return
-    for line in reversed(lines):
-        event = json.loads(line)
-        if event["action"] == action:
-            yield event
+    records = []
+    offset = 0
+    for number, line in enumerate(data.splitlines(keepends=True), 1):
+        try:
+            event = json.loads(line)
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            if offset + len(line) != len(data) or line.endswith(b"\n") or not line.startswith(b"{"):
+                raise Refused(f"Corrupt journal {path} at line {number}: {error}") from error
+            # Keep the exact original bytes before repairing the append boundary.
+            with backup_path(path).open("xb") as archive:
+                archive.write(data)
+                archive.flush()
+                os.fsync(archive.fileno())
+            with path.open("r+b") as journal:
+                journal.truncate(offset)
+                os.fsync(journal.fileno())
+            break
+        if not isinstance(event, dict) or event.get("action") != action or "outcome" not in event:
+            raise Refused(f"Unexpected journal entry in {path} at line {number}")
+        records.append(event)
+        offset += len(line)
+    else:
+        if data and not data.endswith(b"\n"):
+            with path.open("ab") as journal:
+                journal.write(b"\n")
+                journal.flush()
+                os.fsync(journal.fileno())
+    yield from reversed(records)
 
 
 def recorded_path(move, target):
     saved = Path(move["backup"])
-    if move["path"] != str(target) or saved.parent != BACKUPS or not saved.name.startswith(target.name + ".bak."):
+    if (target not in (SHARED, PERSONAL, SHIM) or move["path"] != str(target)
+            or saved.parent != BACKUPS or not saved.name.startswith(target.name + ".bak.")):
         raise Refused(f"Check the recorded backup for {target}")
     return saved
 
 
-def check_backup(move, target, observed, occupied, personal_sha256=None):
+def check_backup(move, target, observed, occupied):
     """Decide ownership from recorded and observed facts, without following a link or reading a file."""
     saved = recorded_path(move, target)
     if occupied:
         raise Refused(f"Move the existing destination aside before moving {target} and {saved}")
-    if target == SHARED and personal_sha256 is not None and personal_sha256 != move.get("personal_sha256"):
-        raise Refused(f"Move the changed {PERSONAL} aside before restoring {saved}")
     key = "symlink" if target == SHIM else "sha256"
     if not observed or key not in observed or observed != move.get("identity"):
         raise Refused(f"Inspect {saved} before retrying. The recorded identity of {target} does not match")
@@ -138,6 +189,26 @@ def endpoints(move, restoring):
     path = Path(move["path"])
     saved = recorded_path(move, path)
     return (saved, path) if restoring and path != PERSONAL else (path, saved)
+
+
+def recovery_decision(action, observations):
+    """Classify a pending plan using only the identities seen at each end of each move."""
+    completed = 0
+    returned = {}
+    for move, source, dest in observations:
+        target = Path(move["path"])
+        if target not in (SHARED, PERSONAL, SHIM) or (action != "restore-mise" and target != TARGETS[action]):
+            raise Refused(f"Unexpected migration target {target}")
+        moved = source is None
+        check_backup(move, target, dest if moved else source, not moved and dest is not None)
+        if moved:
+            completed += 1
+            if action == "restore-mise" and target != PERSONAL:
+                returned[str(target)] = move["backup"]
+    if completed == len(observations):
+        return ("restored" if action == "restore-mise" else "removed"), {"reconciled": True}
+    reason = f"Interrupted after {completed} of {len(observations)} moves. Rechecking remaining files"
+    return "error", {"completed": returned, "error": reason}
 
 
 def reconcile(action, start, attempt_id):
@@ -153,25 +224,14 @@ def reconcile(action, start, attempt_id):
         return False
     restoring = action == "restore-mise"
     moves = event["moves"] if restoring else [event]
-    completed = 0
-    returned = {}
+    observations = []
     for move in moves:
-        target = Path(move["path"])
-        if target not in (SHARED, PERSONAL, SHIM) or (not restoring and target != TARGETS[action]):
-            raise Refused(f"Unexpected migration target {target}")
         source, dest = endpoints(move, restoring)
-        moved = mode_of(source) is None
-        check_backup(move, target, identity(dest if moved else source), not moved and mode_of(dest) is not None)
-        completed += moved
-        if moved and restoring and target != PERSONAL:
-            returned[str(target)] = move["backup"]
+        observations.append((move, identity(source), identity(dest)))
+    outcome, details = recovery_decision(action, observations)
     retry = dict(event, action_id=attempt_id, reconciles_action_id=event["action_id"])
-    if completed == len(moves):
-        log_event(retry, "restored" if restoring else "removed", start, reconciled=True)
-        return True
-    log_event(retry, "error", start, completed=returned,
-              error=f"Interrupted after {completed} of {len(moves)} moves. Rechecking remaining files")
-    return False
+    log_event(retry, outcome, start, **details)
+    return outcome != "error"
 
 
 def retire(path, record, start):
@@ -203,11 +263,11 @@ def retire(path, record, start):
     record.update(backup=str(saved), identity=original)
     log_event(record, "pending", start)
     check_backup(record, path, identity(path), mode_of(saved) is not None)
-    path.rename(saved)
+    move_exclusive(path, saved)
     return "removed"
 
 
-def restore_decision(event, target, observed, occupied, completed, personal_sha256=None):
+def restore_decision(event, target, observed, occupied, completed):
     """Only a confirmed return of this particular backup makes a missing file safe."""
     saved = recorded_path(event, target)
     if completed:
@@ -216,7 +276,7 @@ def restore_decision(event, target, observed, occupied, completed, personal_sha2
         return None
     if observed is None:
         raise Refused(f"Missing recorded backup {saved} for {target}. No completed restore was logged")
-    check_backup(event, target, observed, occupied, personal_sha256)
+    check_backup(event, target, observed, occupied)
     return event
 
 
@@ -233,9 +293,12 @@ def latest_backup(action, target):
         observed = identity(saved)
         digest = None
         if observed is not None and target == SHARED and mode_of(PERSONAL) is not None:
+            # Pin bumps change the bytes. Check the current render, then pin that digest for this move.
             digest = personal_digest()
-        return restore_decision(event, target, observed, mode_of(target) is not None, completed, digest)
-    return None
+            if not event.get("personal_sha256"):
+                raise Refused(f"No recorded ownership of {PERSONAL}")
+        return restore_decision(event, target, observed, mode_of(target) is not None, completed), digest
+    return None, None
 
 
 def restore(record, start):
@@ -243,24 +306,34 @@ def restore(record, start):
     moves = []
     for action, target in TARGETS.items():
         reconcile(action, start, record["action_id"])
-        event = latest_backup(action, target)
+        event, digest = latest_backup(action, target)
         if event is not None:
-            if target == SHARED and mode_of(PERSONAL) is not None:
+            if digest is not None:
                 record["backup"] = str(backup_path(PERSONAL))
-                moves.append(dict(path=str(PERSONAL), backup=record["backup"], identity={"sha256": event["personal_sha256"]}))
+                moves.append(dict(path=str(PERSONAL), backup=record["backup"], identity={"sha256": digest}))
             moves.append({key: event[key] for key in ("path", "backup", "identity")})
     if not moves:
         return "absent"
     record["restored"] = {move["path"]: move["backup"] for move in moves if move["path"] != str(PERSONAL)}
     record["moves"] = moves
     log_event(record, "pending", start)
+    # Re-arm only the scripts being rolled back, before returning any file. Chezmoi keys
+    # run_once scripts by their rendered SHA-256. These two scripts are literal files.
+    for target, hook in ((SHARED, "66_retire_shared_config.sh"), (SHIM, "67_retire_workflows_shim.sh")):
+        if str(target) in record["restored"]:
+            script = SOURCE / "dot_config/mise/conf.d" / ("run_once_after_" + hook)
+            key = hashlib.sha256(script.read_bytes()).hexdigest()
+            query(CHEZMOI, "state", "delete", "--source", SOURCE, "--bucket", "scriptState", "--key", key)
+    if str(SHARED) in record["restored"]:
+        # Otherwise chezmoi treats the rolled-back drop-in as a local deletion and prompts on reapply.
+        query(CHEZMOI, "state", "delete", "--source", SOURCE, "--bucket", "entryState", "--key", PERSONAL)
     # A later rename may fail. Record exactly which backups already reached their targets.
     record["completed"] = {}
     for move in moves:
         source, dest = endpoints(move, restoring=True)
         dest.parent.mkdir(parents=True, exist_ok=True)
         check_backup(move, Path(move["path"]), identity(source), mode_of(dest) is not None)
-        source.rename(dest)
+        move_exclusive(source, dest)
         if dest == Path(move["path"]):
             record["completed"][str(dest)] = str(source)
     del record["completed"]
