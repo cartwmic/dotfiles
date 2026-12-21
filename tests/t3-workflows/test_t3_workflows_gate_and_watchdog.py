@@ -270,11 +270,17 @@ const original = {enabled:true, errorsLastHour:0, workflowFailures:0, crashedRun
   traceErrors:0, planeSyncFailures:0, planeSyncStale:0, linksExpiring:0, missedWakes:0, incompleteApprovals:0,
   candidateCount:1, details:'failure'};
 const fingerprint = watchdogMod.alertFingerprint('1 crashed run in the latest watchdog scan', ['failure']);
-const compare = result => watchdogMod.legacySkipReason({run:waiting,steps:[{name:'scan-recent-logs',result}]}, fingerprint);
+const compare = (result, expected=fingerprint) => watchdogMod.legacySkipReason({run:waiting,steps:[{name:'scan-recent-logs',result}]}, expected);
 same(compare(original), undefined, 'old scans omit optional counts');
 assert.throws(() => compare({...original,workflowFailures:1}), /ambiguous-legacy-scan/);
 for (const failureIds of [undefined,[]]) same(compare({...original,failureIds}), undefined, 'no failure IDs');
-same(compare({...original,failureIds:['other']}), 'different scan', 'saved failure IDs affect matching');
+const failure = {...original,crashedRuns:0,workflowFailures:1};
+const expected = watchdogMod.alertFingerprint('1 workflow failure in the latest watchdog scan', ['failure'], ['one']);
+same(compare({...failure,failureIds:['one']}, expected), undefined, 'same failure ID');
+same(compare({...failure,failureIds:['other']}, expected), 'different scan', 'saved failure IDs affect matching');
+for (const [workflowFailures,failureIds] of [[1,[]],[0,['other']],[2,['one']]]) {
+  assert.throws(() => compare({...failure,workflowFailures,candidateCount:workflowFailures,failureIds}), /invalid scan failureIds count/);
+}
 for (const failureIds of [null,'bad',{},[1],[''],['  ']]) {
   assert.throws(() => compare({...original,failureIds}), /failureIds/);
 }
@@ -303,7 +309,7 @@ reset();
 setSendMode('ok');
 process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
 await runAsync(WD, {});
-const scan = {...script.journal['scan-recent-logs'], candidateCount:1, sourceErrors:1, details:'source-error ledger: unavailable'};
+const scan = {...script.journal['scan-recent-logs'], candidateCount:1, workflowFailures:1, failureIds:['one'], details:'change end turn-failed'};
 script.replayJournal = {'scan-recent-logs':scan};
 await runAsync(WD, {});
 const {name,opts} = asks[0];
@@ -320,7 +326,7 @@ const check = async (label, questions) => {
   fs.writeFileSync(openQuestionsFile, JSON.stringify(questions));
   const rows = wdRows().length, sent = sends().length, opened = asks.length;
   same((await runAsync(WD, {})).result.outcome, 'alerted:ack', label);
-  same(wdRows().slice(rows).filter(r => r.outcome==='dedup-unavailable').length, 1, label+' logged');
+  same(wdRows().slice(rows).map(r => r.outcome).filter(o => o.startsWith('dedup')), ['dedup-unavailable'], label+' logged');
   same(asks.slice(opened).map(a => a.name), ['watchdog-alert'], label+' card');
   same(sends().slice(sent).map(s => s.args[2]), ['coord-thread'], label+' Coordinator notice');
 };
@@ -333,6 +339,8 @@ const pair = [legacy('first'),legacy('matching')];
 await check('failed first lookup before a match', pair);
 fs.writeFileSync(showFile, JSON.stringify({...saved,steps:[{name:'scan-recent-logs',result:{...scan,mainAlerts:null}}]}));
 await check('null mainAlerts before a match', pair);
+fs.writeFileSync(showFile, JSON.stringify({...saved,steps:[{name:'scan-recent-logs',result:{...scan,failureIds:[]}}]}));
+await check('empty failure IDs before a match', pair);
 for (const run of [{workflow:' ',status:'waiting'},{workflow:WD,status:''}]) {
   fs.writeFileSync(showFile, JSON.stringify({...saved,run}));
   await check('blank run field before a match '+JSON.stringify(run), pair);

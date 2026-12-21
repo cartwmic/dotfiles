@@ -632,5 +632,6 @@ export function legacySkipReason(shown: unknown, fingerprint: string): string | 
   if (saved.failureIds === undefined && found.workflowFailures > 0) {
     throw Error("ambiguous-legacy-scan: legacy workflow failure scan lacks failureIds");
   }
+  if (failureIds.length !== found.workflowFailures) throw Error("invalid scan failureIds count");
   if (alertFingerprint(summarizeCandidates(found), found.details, failureIds) !== fingerprint) return "different scan";
 }
