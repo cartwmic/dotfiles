@@ -122,23 +122,26 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+// Only static validation messages are safe to log. Never include question values.
+class OpenAlertsValidationError extends Error {}
+
 // Validate the whole list before accepting a match, including entries after it.
 export function matchOpenAlerts(questions: unknown, fingerprint: string) {
-  if (!Array.isArray(questions)) throw Error("expected an array of open questions");
+  if (!Array.isArray(questions)) throw new OpenAlertsValidationError("expected an array of open questions");
   let matchedRunId: string | undefined;
   const untaggedRunIds: string[] = [];
   for (const q of questions) {
-    if (!isRecord(q) || typeof q.name !== "string") throw Error("expected a question with a string name");
+    if (!isRecord(q) || typeof q.name !== "string") throw new OpenAlertsValidationError("expected a question with a string name");
     if (q.name !== "watchdog-alert") continue;
-    if (typeof q.runId !== "string" || !q.runId.trim()) throw Error("watchdog-alert requires a non-empty runId");
-    if (!isRecord(q.request)) throw Error("watchdog-alert requires a request object");
+    if (typeof q.runId !== "string" || !q.runId.trim()) throw new OpenAlertsValidationError("watchdog-alert requires a non-empty runId");
+    if (!isRecord(q.request)) throw new OpenAlertsValidationError("watchdog-alert requires a request object");
     const { data } = q.request;
-    if (data !== undefined && !isRecord(data)) throw Error("watchdog-alert data must be an object");
+    if (data !== undefined && !isRecord(data)) throw new OpenAlertsValidationError("watchdog-alert data must be an object");
     const key = data?.fingerprint;
     if (key === undefined) {
       untaggedRunIds.push(q.runId);
     } else if (typeof key !== "string" || !key.trim()) {
-      throw Error("watchdog-alert fingerprint must be a non-empty string");
+      throw new OpenAlertsValidationError("watchdog-alert fingerprint must be a non-empty string");
     } else if (key === fingerprint) {
       matchedRunId ??= q.runId;
     }
@@ -160,7 +163,8 @@ async function alertWaiting(fingerprint: string): Promise<string | undefined> {
   } catch (err) {
     // Parser messages can quote question text and execFile errors can include private stderr.
     let reason = "lookup failed";
-    if (isRecord(err)) {
+    if (err instanceof OpenAlertsValidationError) reason = err.message;
+    else if (isRecord(err)) {
       if (err.name === "SyntaxError") reason = "SyntaxError: malformed JSON";
       else if (err.killed === true) reason = "timed out";
       else if (typeof err.code === "number") reason = `exit ${err.code}`;

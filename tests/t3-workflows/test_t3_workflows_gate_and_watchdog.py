@@ -409,11 +409,13 @@ const untagged = {name,runId:'old',request:{title:opts.title}};
 delete process.env.WATCHDOG_T3_QUESTIONS_FILE;
 process.env.WATCHDOG_T3_BIN = fakeBin('lookup', `[ "$*" = "workflow questions --json" ] || exit 1
 cat '${openQuestionsFile}'`);
-const check = async (label, questions) => {
+const check = async (label, questions, category) => {
   fs.writeFileSync(openQuestionsFile, JSON.stringify(questions));
   const rows = wdRows().length, sent = sends().length, opened = asks.length;
   same((await runAsync(WD, {})).result.outcome, 'alerted:ack', label);
-  same(wdRows().slice(rows).map(r => r.outcome).filter(o => o.startsWith('dedup')), ['dedup-unavailable'], label+' logged');
+  const diagnostics = wdRows().slice(rows).filter(r => r.outcome.startsWith('dedup'));
+  same(diagnostics.map(r => r.outcome), ['dedup-unavailable'], label+' logged');
+  same(diagnostics[0].detail.includes(category), true, label+' identifies '+category);
   same(asks.slice(opened).map(a => a.name), ['watchdog-alert'], label+' card');
   same(sends().slice(sent).map(s => s.args[2]), ['coord-thread'], label+' Coordinator notice');
 };
@@ -426,18 +428,18 @@ same(skipIds(), ['old'], 'untagged card logged alongside a match');
 fs.writeFileSync(openQuestionsFile, JSON.stringify([untagged]));
 same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'same title without a fingerprint cannot suppress an alert');
 same(skipIds(), ['old','old'], 'untagged card logged when no match exists');
-await check('invalid list', {});
-await check('malformed question before a match', [42,matching]);
-await check('missing run ID', [{name,request:opts},matching]);
-await check('invalid request', [{name,runId:'bad',request:null},matching]);
-await check('invalid data', [{name,runId:'bad',request:{data:null}},matching]);
-await check('blank fingerprint after a match', [untagged,matching,{name,runId:'bad',request:{data:{fingerprint:'   '}}}]);
+await check('invalid list', {}, 'array');
+await check('malformed question before a match', [42,matching], 'name');
+await check('missing run ID', [{name,request:opts},matching], 'runId');
+await check('invalid request', [{name,runId:'bad',request:'PRIVATE_REQUEST_TEXT'},matching], 'request');
+await check('invalid data', [{name,runId:'bad',request:{data:null}},matching], 'data');
+await check('blank fingerprint after a match', [untagged,matching,{name,runId:'bad',request:{data:{fingerprint:'   '}}}], 'fingerprint');
+same(fs.readFileSync(wfLog,'utf8').includes('PRIVATE_REQUEST_TEXT'), false, 'validation logs exclude request contents');
 process.env.WATCHDOG_T3_BIN = fakeBin('failed-lookup', `[ "$*" = "workflow questions --json" ] || exit 1
 echo SECRET_STDERR_TOKEN >&2
 exit 23`);
-await check('failed lookup command', [matching]);
+await check('failed lookup command', [matching], '23');
 same(fs.readFileSync(wfLog,'utf8').includes('SECRET_STDERR_TOKEN'), false, 'private stderr stays out of the workflow log');
-same(wdRows().filter(r => r.outcome==='dedup-unavailable').at(-1).detail.includes('23'), true, 'exit status retained');
 """ + WATCHDOG_END)
 
     def test_retired_signals_are_silent(self):
