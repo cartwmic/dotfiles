@@ -208,7 +208,11 @@ const failed = async (kind, dest, marker) => {
   same([tick.readbackFailures,tick.cardReadbackFailures,tick.details], [1,0,[]], 'one non-card receipt missing');
   return tick;
 };
-distinctIdentities('readbackFailures', await failed('quiet','coord-a','first'), await failed('open-items','coord-b','second'));
+distinctIdentities('readbackFailures',
+  await failed('quiet','coord-a','first'),
+  await failed('open-items','coord-a','first'),
+  await failed('quiet','coord-b','first'),
+  await failed('quiet','coord-a','second'));
 """ + WATCHDOG_END)
 
     def test_scan_command_failures_distinguish_private_stderr_after_the_first_line(self):
@@ -428,6 +432,12 @@ await check('missing run ID', [{name,request:opts},matching]);
 await check('invalid request', [{name,runId:'bad',request:null},matching]);
 await check('invalid data', [{name,runId:'bad',request:{data:null}},matching]);
 await check('blank fingerprint after a match', [untagged,matching,{name,runId:'bad',request:{data:{fingerprint:'   '}}}]);
+process.env.WATCHDOG_T3_BIN = fakeBin('failed-lookup', `[ "$*" = "workflow questions --json" ] || exit 1
+echo SECRET_STDERR_TOKEN >&2
+exit 23`);
+await check('failed lookup command', [matching]);
+same(fs.readFileSync(wfLog,'utf8').includes('SECRET_STDERR_TOKEN'), false, 'private stderr stays out of the workflow log');
+same(wdRows().filter(r => r.outcome==='dedup-unavailable').at(-1).detail.includes('23'), true, 'exit status retained');
 """ + WATCHDOG_END)
 
     def test_retired_signals_are_silent(self):

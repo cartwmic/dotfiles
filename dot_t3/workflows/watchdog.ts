@@ -158,9 +158,16 @@ async function alertWaiting(fingerprint: string): Promise<string | undefined> {
     }
     return matchedRunId;
   } catch (err) {
-    // JSON parser messages can quote private question text.
-    const reason = err instanceof SyntaxError ? "SyntaxError: malformed JSON" : String(err);
-    appendWorkflowLog("watchdog-hourly", "dedup-unavailable", `cannot read open questions: ${reason.slice(0, 200)}`);
+    // Parser messages can quote question text and execFile errors can include private stderr.
+    let reason = "lookup failed";
+    if (isRecord(err)) {
+      if (err.name === "SyntaxError") reason = "SyntaxError: malformed JSON";
+      else if (err.killed === true) reason = "timed out";
+      else if (typeof err.code === "number") reason = `exit ${err.code}`;
+      else if (typeof err.code === "string") reason = err.code;
+      else if (typeof err.signal === "string") reason = `signal ${err.signal}`;
+    }
+    appendWorkflowLog("watchdog-hourly", "dedup-unavailable", `cannot read open questions: ${reason}`);
   }
 }
 
