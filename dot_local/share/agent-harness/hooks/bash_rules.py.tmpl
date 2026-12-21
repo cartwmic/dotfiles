@@ -2605,9 +2605,12 @@ FLAG_ROWS.update({
     ("rsync", ""): ("n:dry-run,list-only,e:rsh=,f:filter=,include=,include-from=,files-from=,exclude=,exclude-from=,"
                     "out-format=,log-file=,log-format=,rsync-path="),
     ("tar", ""): "c:create,r:append,u:update,f:file=,exclude=,exclude-from=",
+    ("cpio", ""): "o:create",
+    ("split", ""): "a:suffix-length=,b:bytes=,C:line-bytes=,l:lines=,n:number=,t:separator=,additional-suffix=,filter=",
+    ("zip", ""): "",
     ("tee", ""): "a:append,i:ignore-interrupts,p:,output-error?",
     ("pv", ""): "o:output=,N:name=,F:format=,s:size=,L:rate-limit=,B:buffer-size=,i:interval=,w:width=,H:height=",
-    ("sqlite3", ""): "cmd=,init=,separator=,newline=,nullvalue=,vfs=",
+    ("sqlite3", ""): "readonly,cmd=,init=,separator=,newline=,nullvalue=,vfs=",
     ("compress", "inspect"): "t:test,l:list",
     ("gzip", ""): "S:suffix=",
     ("bzip2", ""): "",
@@ -2637,10 +2640,15 @@ def _sqlite_statements(text):
         yield statement
 
 
-def _sqlite_transfer(args, literal):
+def _sqlite_transfer(args, incoming, literal):
     """Distinguish a direct copy from a dump that only becomes a copy when saved."""
     flags = normalise([("sqlite3", "")], [re.sub(r"^-(?!-)", "--", arg) for arg in args])
-    if not flags.positional or not STATE_FILE.search(flags.positional[0]):
+    db = flags.positional[0] if flags.positional else ""
+    if incoming and len(flags.positional) == 1 and not flags.has("readonly"):
+        if db.startswith("file:") and (db.partition("?")[0] == "file::memory:" or re.search(r"[?&]mode=(memory|ro)(&|$)", db)):
+            return None
+        return "write" if db and db != ":memory:" else None
+    if not STATE_FILE.search(db):
         return None
     output = dump = None
     for text in flags.values("cmd") + (flags.positional[1:] or [literal]):
@@ -2663,7 +2671,16 @@ def _sqlite_transfer(args, literal):
 def _state_transfer(name, args, incoming, literal):
     """Only known byte streams carry the database on to the next stage. A digest or count ends the stream."""
     if name == "sqlite3":
-        return _sqlite_transfer(args, literal)
+        return _sqlite_transfer(args, incoming, literal)
+    if name == "cpio":
+        if literal and normalise([(name, "")], args).has("create"):
+            return "write" if any(STATE_FILE.search(path) for path in literal.splitlines()) else None
+    elif incoming and name in ("split", "zip"):
+        files = normalise([(name, "")], args).positional
+        sources = files[1:] if name == "zip" else files[:1]  # zip ARCHIVE [FILE...], split [FILE [PREFIX]]
+        incoming = not files or any(path in ("-", "/dev/stdin", "/dev/fd/0") for path in sources)
+    elif incoming and (name in STATE_WRITERS or name in ("rsync", "tar")):
+        incoming = "/dev/stdin" in args or "/dev/fd/0" in args
     if name in ("rsync", "tar"):
         flags = normalise([(name, "")], args)
         selected = flags.positional + flags.values("include") + flags.values("include-from") + flags.values("files-from")
