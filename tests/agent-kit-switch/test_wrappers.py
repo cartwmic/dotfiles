@@ -52,7 +52,7 @@ class Rig:
         (local / "change").chmod(0o755)
         log = self.home / ".local/share/agent-harness/change/actionlog.ts"
         log.parent.mkdir(parents=True)
-        for module in ("actionlog.ts", "intent.ts"):
+        for module in ("actionlog.ts", "intent.ts", "override.ts"):
             shutil.copy(REPO / "dot_local/share/agent-harness/change" / module, log.parent)
         return {"XDG_STATE_HOME": str(self.root / "state"), "HOME": str(self.home), "AGENT_KIT_NODE": str(self.node), "FAKE_NODE_LOG": str(self.log),
                 "PATH": os.pathsep.join([str(local), str(self.base / "bin"), os.environ["PATH"]])}
@@ -98,18 +98,34 @@ class Wrappers(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(lines, [FLAG, str(rig.dist / "change/main.js"), "verify", "--runner", "kgate", "stdin: {}"])
 
+    @unittest.skipUnless(shutil.which("node"), "the intent CLI requires Node")
     def test_kit_change_forwards_intent_commands_to_local_change(self):
         rig = Rig(self)
-        local = rig.home / ".local/bin/change"
-        local.parent.mkdir(parents=True)
-        local.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\ncat\nexit 17\n')
-        local.chmod(0o755)
-        for command in ("intent", "brief", "verify-intent", "replay", "land"):
-            with self.subTest(command=command):
-                result, node = rig.run("change", command, "two words", "--flag", stdin="request")
-                self.assertEqual(result.returncode, 17, result.stderr)
-                self.assertEqual(result.stdout.splitlines(), [command, "two words", "--flag", "request"])
-                self.assertEqual(node, [])
+        env = rig.intent_env()
+        local = rig.home / ".local/bin"
+        # Kit first, with real Node but no gh or t3: land must stop before any external action.
+        (local / "node").symlink_to(shutil.which("node"))
+        env["PATH"] = os.pathsep.join([str(rig.base / "bin"), str(local)])
+        log = rig.root / "state/coordinator/actions.jsonl"
+        intent = rig.root / "two words.json"
+
+        def run(command, arg, status):
+            result = subprocess.run(["change", command, arg], cwd=rig.root, env=env, capture_output=True,
+                                    text=True, timeout=60, stdin=subprocess.DEVNULL)
+            self.assertEqual(result.returncode, status, result.stderr)
+            row = json.loads(log.read_text().splitlines()[-1])
+            self.assertEqual(row["action"], "change-" + command)
+            self.assertFalse(rig.log.exists())
+            return row, result.stdout
+
+        first, _ = run("intent", intent, 0)
+        self.assertTrue(first["template"])
+        self.assertTrue(intent.is_file())
+        run("brief", intent, 1)  # The empty template has no approved intent.
+        run("verify-intent", intent, 1)
+        _, replay = run("replay", first["change_id"], 0)
+        self.assertEqual(json.loads(replay), first)
+        run("land", "1", 1)
 
     @unittest.skipUnless(shutil.which("node"), "the intent CLI requires Node")
     def test_command_routes_in_one_node_process(self):

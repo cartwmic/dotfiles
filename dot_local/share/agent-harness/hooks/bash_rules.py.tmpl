@@ -2627,8 +2627,8 @@ STATE_COPY_REFUSED = (
 )
 
 
-def _copy_output(cmd):
-    return any(word.startswith((">", "1>", "&>")) or "statev2.sqlite>" in word for word in cmd.words[1:]) or ">" in cmd.argv[0]
+def _copy_output(words):
+    return any(word.startswith((">", "1>", "&>")) or "statev2.sqlite>" in word for word in words[1:]) or ">" in words[0]
 
 
 def _rsync_copies(args, *, from_pipe):
@@ -2667,33 +2667,57 @@ def _literal_stdin(scan, index, stdin, tokens):
     return ""
 
 
+def _sqlite_copies(sql, words, pipeline):
+    """A backup writes its own file. A dump needs an output directive, a redirect or a pipeline that saves it."""
+    if any(STATE_SQL_COPY.search(statement) for statement in sql):
+        return True
+    if not any(STATE_SQL_DUMP.search(statement) for statement in sql):
+        return False
+    return (_copy_output(words) or any(STATE_SQL_OUTPUT.search(s) or ".dump>" in s.lower() for s in sql)
+            or _copy_pipe_target(pipeline))
+
+
+def _scan_command(raw):
+    argv, stdin, _, tokens = _strip_redirects(raw)
+    argv = _command_words(argv)
+    while argv and _base(argv[0]) in WRAPPERS:
+        argv, _ = unwrap(_base(argv[0]), argv[1:])
+    return argv, stdin, tokens
+
+
+def _scan_pipe(scan, index):
+    while index < len(scan.commands) and _join(scan, index) in PIPE_JOINS:
+        argv, _, tokens = _scan_command(scan.commands[index])
+        if argv:
+            yield argv, argv + tokens
+        index += 1
+
+
 def _sqlite_stdin_copy(scan):
     # Scan keeps the owner of each heredoc and pipe, even when Walk expands wrappers.
     for index, raw in enumerate(scan.commands):
-        argv, stdin, _, tokens = _strip_redirects(raw)
-        argv = _command_words(argv)
-        while argv and _base(argv[0]) in WRAPPERS:
-            argv, _ = unwrap(_base(argv[0]), argv[1:])
+        argv, stdin, tokens = _scan_command(raw)
         if argv and _base(argv[0]) == "sqlite3" and any(STATE_FILE.search(a) for a in argv[1:]):
-            if STATE_SQL_COPY.search(_literal_stdin(scan, index, stdin, tokens)):
+            literal = _literal_stdin(scan, index, stdin, tokens)
+            if literal and _sqlite_copies([*argv[1:], literal], argv + tokens, _scan_pipe(scan, index + 1)):
                 return True
     return False
 
 
-def _is_copy_sink(name, args, cmd):
+def _is_copy_sink(name, args, words, pipeline=()):
     """Use the same write modes for a named database and for a stream of its bytes."""
     if name not in STATE_COPY_CMDS:
-        return _copy_output(cmd)  # A pipeline stage can also redirect its output.
+        return _copy_output(words)  # A pipeline stage can also redirect its output.
     if name == "rsync":
         return _rsync_copies(args, from_pipe=True)
     if name == "tee":
-        return _copy_output(cmd) or bool(normalise([(name, "")], args).positional)
+        return _copy_output(words) or bool(normalise([(name, "")], args).positional)
     if name == "pv":
-        return _copy_output(cmd) or normalise([(name, "")], args).has("output")
+        return _copy_output(words) or normalise([(name, "")], args).has("output")
     if name in STATE_COMPRESSORS:
         flags = normalise([("compress", "inspect"), (name, "")], args)
         inspect = flags.has("list") or flags.has("test")
-        return not inspect or flags.has("stdout") or flags.has("to-stdout") or _copy_output(cmd)
+        return not inspect or flags.has("stdout") or flags.has("to-stdout") or _copy_output(words)
     if name == "tar":
         options = args[:args.index("--")] if "--" in args else args
         # Traditional tar takes all flags first (fcz). With -cfPATH the rest of the word names the archive.
@@ -2705,13 +2729,13 @@ def _is_copy_sink(name, args, cmd):
         groups = (a.removeprefix("-").partition("f")[0] for i, a in enumerate(options) if i == 0 or a.startswith("-"))
         return any(flags.isalpha() and modes.intersection(flags) for flags in groups)
     if name == "sqlite3":
-        return any(STATE_SQL_COPY.search(a) for a in args)
+        return _sqlite_copies(args, words, pipeline)
     if name in STATE_STREAMS:
-        return _copy_output(cmd) or (name == "dd" and any(a.startswith("of=") for a in args))
+        return _copy_output(words) or (name == "dd" and any(a.startswith("of=") for a in args))
     return True
 
 
-def _copy_pipe_target(commands, index):
+def _walk_pipe(commands, index):
     """Follow just this pipeline. Walk also emits each wrapper's inner command, sometimes with piped=False."""
     while index < len(commands) and commands[index].piped:
         cmd = commands[index]
@@ -2721,10 +2745,15 @@ def _copy_pipe_target(commands, index):
             argv, _ = unwrap(_base(argv[0]), argv[1:])
             if index < len(commands) and commands[index].argv == tuple(argv):
                 index += 1
+        yield argv, cmd.words
+
+
+def _copy_pipe_target(pipeline):
+    for argv, words in pipeline:
         name = _base(argv[0].partition(">")[0]) if argv else ""
         if name in {"wc", "stat", "du", "sha256sum", "shasum", "cksum"}:
             return False  # Only metadata reaches this redirect or the rest of the pipeline.
-        if _is_copy_sink(name, argv[1:], cmd):
+        if _is_copy_sink(name, argv[1:], words):
             return True
     return False
 
@@ -2748,10 +2777,8 @@ def state_copy_rule(walk, ctx):
                    if i > len(options) or (not word.startswith(("--exclude=", "--exclude-from="))
                                            and cmd.words[i - 1] not in {"--exclude", "--exclude-from"})):
             continue
-        dump = name == "sqlite3" and any(STATE_SQL_DUMP.search(a) for a in args)
-        if dump and (_copy_output(cmd) or any(STATE_SQL_OUTPUT.search(a) or ".dump>" in a.lower() for a in args)):
-            return Matched(STATE_COPY_REFUSED, name)
-        if _is_copy_sink(name, args, cmd) or ((name in STATE_STREAMS or dump) and _copy_pipe_target(walk.cmds, index + 1)):
+        pipeline = _walk_pipe(walk.cmds, index + 1)
+        if _is_copy_sink(name, args, cmd.words, pipeline) or (name in STATE_STREAMS and _copy_pipe_target(pipeline)):
             return Matched(STATE_COPY_REFUSED, name)
     return None
 # --- state-copy: personal only (end) ---
