@@ -63,6 +63,17 @@ def load_command():
 
 
 class RouteTest(unittest.TestCase):
+    def test_only_missing_models_inherit_the_harness_efforts(self):
+        cli = load_command()
+        policy = {"t3_adapters": {"claude": {
+            "effort_values": ["medium"],
+            "effort_values_by_model": {"restricted": ["low"], "disabled": []},
+        }}}
+        for model, expected in (("new", ["medium"]), ("restricted", ["low"]), ("disabled", [])):
+            with self.subTest(model=model):
+                allowed, _ = cli.allowed_efforts(policy, "claude", model)
+                self.assertEqual(allowed, expected)
+
     def test_retired_instances_cannot_be_selected_even_with_legacy_rows(self):
         cli = load_command()
         policy = json.loads(REPO_POLICY.read_text())
@@ -227,11 +238,10 @@ class CommandTest(ScratchFile):
         self.assertEqual(main["label"], "Neon high")
 
     def test_set_refuses_an_effort_the_model_does_not_allow_and_writes_nothing(self):
-        # Test-edit (AGENT-41 run 4, Slice 3): the hardcoded level list is gone. The policy's per-model list decides, and model "m" allows none.
         before = self.file.read_bytes()
-        r = run_cli(["set", "lead", "--model", "m", "--instance", "seat-lead", "--effort", "max", "--label", "Test label"], self.file)
+        r = run_cli(["set", "lead", "--model", "claude-haiku-4-5", "--instance", "seat-lead", "--effort", "max", "--label", "Test label"], self.file)
         self.assertEqual(r.returncode, 1)
-        self.assertIn('effort "max" is not allowed on claude model m (allowed: none)', r.stderr)
+        self.assertIn('effort "max" is not allowed on claude model claude-haiku-4-5 (allowed: none)', r.stderr)
         self.assertEqual(self.file.read_bytes(), before)
         self.assertFalse(self.file.with_name("seat-models.json.bak").exists())
 
@@ -580,8 +590,16 @@ class SharedCorpusTest(ScratchFile):
          "lead " + EFFORTS_SONNET),
         ("a wrong effort on a reviewer", "off", lambda o: o["reviewers"][0]["options"].__setitem__(0, {"id": "effort", "value": "ultra"}),
          'reviewers[0] effort "ultra" is not allowed on claude model claude-opus-5-5 (allowed: low, medium, high, xhigh, max, ultrathink)'),
-        ("a model missing from the effort map", "off", lambda o: o["builder"].update(model="claude-unlisted-9"),
-         'builder effort "xhigh" is not allowed on claude model claude-unlisted-9 (allowed: none)'),
+        ("Opus 5.6 accepts xhigh", "off", lambda o: o["builder"].update(model="claude-opus-5-6"), None),
+        ("Opus 5.6 lists its six efforts", "off",
+         lambda o: o["lead"].update(model="claude-opus-5-6", options=[{"id": "effort", "value": "ultra"}]),
+         'lead effort "ultra" is not allowed on claude model claude-opus-5-6 (allowed: low, medium, high, xhigh, max, ultrathink)'),
+        ("an unlisted Claude model accepts high", "off", lambda o: o["lead"].update(model="claude-opus-5-7-fake"), None),
+        ("an alias accepts high", "off", lambda o: o["lead"].update(model="latest"), None),
+        ("an unlisted model rejects xhigh", "off", lambda o: o["builder"].update(model="claude-unlisted-9"),
+         'builder effort "xhigh" is not allowed on claude model claude-unlisted-9 (allowed: low, medium, high, max)'),
+        ("an empty override rejects high", "off", lambda o: o["lead"].update(model="claude-haiku-4-5"),
+         'lead effort "high" is not allowed on claude model claude-haiku-4-5 (allowed: none)'),
         ("the effort option is missing", "off", lambda o: o["lead"].update(options=[]), "lead needs the effort option"),
         # Generated prefix routes (antigravity agy-seat-, pi pi-seat-): admitted only while the adapter is on and the seat is generated.
         ("an antigravity-shaped id while its adapter is off", "off", lambda o: o["lead"].update(instanceId="agy-seat-lead"),
