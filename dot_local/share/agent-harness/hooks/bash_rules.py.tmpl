@@ -2601,13 +2601,16 @@ STATE_SQL_TOKEN = re.compile(
 STATE_STREAMS = {"cat", "dd", "tee", "pv", "head", "tail"}
 STATE_WRITERS = {"cp", "scp", "ditto", "install", "split", "cpio", "zip"}
 STATE_COMPRESSORS = {"gzip", "bzip2", "xz", "zstd"}
+STATE_TOOLS = STATE_STREAMS | STATE_WRITERS | STATE_COMPRESSORS | {"rsync", "tar"}
 FLAG_ROWS.update({
     ("rsync", ""): ("n:dry-run,list-only,e:rsh=,f:filter=,include=,include-from=,files-from=,exclude=,exclude-from=,"
                     "out-format=,log-file=,log-format=,rsync-path="),
-    ("tar", ""): "c:create,r:append,u:update,f:file=,exclude=,exclude-from=",
+    ("tar", ""): "c:create,r:append,u:update,f:file=,T:files-from=,exclude=,exclude-from=",
     ("cpio", ""): "o:create",
     ("split", ""): "a:suffix-length=,b:bytes=,C:line-bytes=,l:lines=,n:number=,t:separator=,additional-suffix=,filter=",
-    ("zip", ""): "",
+    ("zip", ""): "@:names-stdin",
+    ("head", ""): "c:bytes=,n:lines=",
+    ("tail", ""): "c:bytes=,n:lines=,s:sleep-interval=,pid=",
     ("tee", ""): "a:append,i:ignore-interrupts,p:,output-error?",
     ("pv", ""): "o:output=,N:name=,F:format=,s:size=,L:rate-limit=,B:buffer-size=,i:interval=,w:width=,H:height=",
     ("sqlite3", ""): "readonly,cmd=,init=,separator=,newline=,nullvalue=,vfs=",
@@ -2668,46 +2671,64 @@ def _sqlite_transfer(args, incoming, literal):
     return dump
 
 
+def _state_reads_stdin(name, files):
+    """Resolve stdin as a byte source before deciding where the bytes go."""
+    devices = ("/dev/stdin", "/dev/fd/0")
+    if name in ("tee", "cpio"):
+        return True
+    if name == "dd":
+        return all(arg[3:] in devices for arg in files if arg.startswith("if="))
+    if name == "zip":
+        sources = files[1:]  # zip ARCHIVE [FILE...]
+    elif name == "split":
+        sources = files[:1]  # split [FILE [PREFIX]]
+    elif name not in STATE_STREAMS and name not in STATE_COMPRESSORS:
+        return any(path in devices for path in files)
+    else:
+        sources = files
+    return not files or any(path in ("-", *devices) for path in sources)
+
+
 def _state_transfer(name, args, incoming, literal):
     """Only known byte streams carry the database on to the next stage. A digest or count ends the stream."""
     if name == "sqlite3":
         return _sqlite_transfer(args, incoming, literal)
-    if name == "cpio":
-        if literal and normalise([(name, "")], args).has("create"):
-            return "write" if any(STATE_FILE.search(path) for path in literal.splitlines()) else None
-    elif incoming and name in ("split", "zip"):
-        files = normalise([(name, "")], args).positional
-        sources = files[1:] if name == "zip" else files[:1]  # zip ARCHIVE [FILE...], split [FILE [PREFIX]]
-        incoming = not files or any(path in ("-", "/dev/stdin", "/dev/fd/0") for path in sources)
-    elif incoming and (name in STATE_WRITERS or name in ("rsync", "tar")):
-        incoming = "/dev/stdin" in args or "/dev/fd/0" in args
+    if name not in STATE_TOOLS:
+        return None
+    keys = [(name, "")] if (name, "") in FLAG_ROWS else []
+    if name in STATE_COMPRESSORS:
+        keys.append(("compress", "inspect"))
+    flags = normalise(keys, args)
+    incoming = incoming and _state_reads_stdin(name, flags.positional)
+    reads_names = ((name == "cpio" and flags.has("create")) or (name == "zip" and flags.has("names-stdin"))
+                   or (name == "tar" and "-" in flags.values("files-from")))
+    selected = args
     if name in ("rsync", "tar"):
-        flags = normalise([(name, "")], args)
         selected = flags.positional + flags.values("include") + flags.values("include-from") + flags.values("files-from")
-        if not incoming and not any(STATE_FILE.search(arg) for arg in selected):
-            return None
-        if name == "tar":
-            return "write" if any(flags.has(mode) for mode in ("create", "append", "update")) else None
+    if reads_names:
+        selected = selected + literal.splitlines()
+    if not incoming and not any(STATE_FILE.search(arg) for arg in selected):
+        return None
+    if name == "tar":
+        return "write" if any(flags.has(mode) for mode in ("create", "append", "update")) else None
+    if name == "rsync":
         if flags.has("dry-run") or flags.has("list-only"):
             return None
         # With just a source rsync lists metadata.
         if len(flags.positional) > 1 or any(len(_brace_variants(arg)) > 1 for arg in flags.positional):
             return "write"
         return None
-    if not incoming and not any(STATE_FILE.search(arg) for arg in args):
-        return None
     if name in STATE_WRITERS:
         return "write"
     if name in STATE_COMPRESSORS:
-        flags = normalise([("compress", "inspect"), (name, "")], args)
         if flags.has("test") or flags.has("list"):
             return None
         return "write"
     if name == "dd" and any(arg.startswith("of=") for arg in args):
         return "write"
-    if name == "tee" and normalise([(name, "")], args).positional:
+    if name == "tee" and flags.positional:
         return "write"
-    if name == "pv" and normalise([(name, "")], args).has("output"):
+    if name == "pv" and flags.has("output"):
         return "write"
     return "stream" if name in STATE_STREAMS else None
 
