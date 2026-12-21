@@ -104,6 +104,7 @@ const failure = {workflow:'change',stage:'end',outcome:'turn-failed',utc:iso(100
 writeJsonl(wfLog, [{...failure,detail:'private-first'}]);
 const first = await runUntilSuspended(WD, {});
 same(first.suspended, true, 'first failure waits');
+const firstScan = script.journal['scan-recent-logs'];
 const card = script.openCards[0];
 fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:first.runId,name:card.name,request:card.opts}]));
 fs.appendFileSync(wfLog, JSON.stringify({...failure,detail:'private-second'})+'\n');
@@ -116,10 +117,28 @@ const other = script.openCards[1];
 same(other.opts.title, card.opts.title, 'same public description');
 same(other.opts.data.fingerprint === card.opts.data.fingerprint, false, 'different failure identities');
 const scan = script.journal['scan-recent-logs'];
-same(scan.failureIds, [require('node:crypto').createHash('sha256').update('change|end|turn-failed|private-second').digest('hex')],
-  'only the newly counted failure is journaled');
-const output = [script.openCards,scan,logRows().filter(r => r.workflow === WD),sends().slice(before)];
+same([firstScan.failureIds.length,scan.failureIds.length], [1,1], 'one ID per counted failure');
+same(firstScan.failureIds[0] === scan.failureIds[0], false, 'different details have different IDs');
+const output = [script.openCards,firstScan,scan,logRows().filter(r => r.workflow === WD),sends().slice(before)];
 same(JSON.stringify(output).includes('private-'), false, 'watchdog output excludes private details');
+
+// Replay against a pre-upgrade card with the same public description but no saved failure IDs.
+const oldScan = {...firstScan};
+delete oldScan.failureIds;
+const saved = {run:{workflow:WD,status:'waiting'},steps:[{name:'scan-recent-logs',result:oldScan}]};
+process.env.WATCHDOG_T3_BIN = fakeBin('show-old-failure', `echo '${JSON.stringify(saved)}'`);
+fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:first.runId,name:card.name,request:{title:card.opts.title}}]));
+script.replayJournal = {'scan-recent-logs':scan};
+const rows = wdRows().length;
+same((await runUntilSuspended(WD, {})).suspended, true, 'ambiguous legacy failure opens a card');
+same([script.openCards.length,sends().length-before], [3,3], 'one additional card and notice');
+const lookup = wdRows().slice(rows).filter(r => r.outcome.startsWith('dedup'));
+same(lookup.map(r => r.outcome), ['dedup-unavailable'], 'ambiguity stops the lookup');
+same(lookup[0].detail.includes('ambiguous-legacy-scan'), true, 'upgrade reason logged');
+
+const later = Date.now() + 3*HOUR;
+fs.appendFileSync(wfLog, JSON.stringify({...failure,utc:new Date(later).toISOString(),detail:'private-second'})+'\n');
+same((await watchdogMod.scanCandidates(later)).failureIds, scan.failureIds, 'same ID after the failure re-arms');
 """ + WATCHDOG_END)
 
     def test_waiting_alert_suppresses_only_matching_wake_and_card_until_expiry(self):
@@ -247,12 +266,13 @@ for (const steps of [undefined,null,{}]) assert.throws(() => skip({run:waiting,s
 assert.throws(() => skip({run:waiting,steps:[]}), /scan details/);
 same(skip({run:{...waiting,workflow:'other'},steps:[]}), 'different workflow', 'unrelated run');
 same(skip({run:{...waiting,status:'completed'},steps:[]}), 'run no longer waiting', 'completed run');
-const original = {enabled:true, errorsLastHour:0, workflowFailures:1, crashedRuns:0, notifyFailures:0,
+const original = {enabled:true, errorsLastHour:0, workflowFailures:0, crashedRuns:1, notifyFailures:0,
   traceErrors:0, planeSyncFailures:0, planeSyncStale:0, linksExpiring:0, missedWakes:0, incompleteApprovals:0,
   candidateCount:1, details:'failure'};
-const fingerprint = watchdogMod.alertFingerprint('1 workflow failure in the latest watchdog scan', ['failure']);
+const fingerprint = watchdogMod.alertFingerprint('1 crashed run in the latest watchdog scan', ['failure']);
 const compare = result => watchdogMod.legacySkipReason({run:waiting,steps:[{name:'scan-recent-logs',result}]}, fingerprint);
 same(compare(original), undefined, 'old scans omit optional counts');
+assert.throws(() => compare({...original,workflowFailures:1}), /ambiguous-legacy-scan/);
 for (const failureIds of [undefined,[]]) same(compare({...original,failureIds}), undefined, 'no failure IDs');
 same(compare({...original,failureIds:['other']}), 'different scan', 'saved failure IDs affect matching');
 for (const failureIds of [null,'bad',{},[1],[''],['  ']]) {
@@ -270,7 +290,7 @@ for (const key of required) {
 }
 for (const key of optional) same(compare({...original,[key]:undefined}), undefined, key+' defaults to zero');
 for (const key of [...required,...optional]) {
-  for (const value of [null,'1',true,NaN,Infinity,{},[]]) {
+  for (const value of [null,'1',true,-1,1.5,NaN,Infinity,{},[]]) {
     assert.throws(() => compare({...original,[key]:value}), new RegExp(key));
   }
 }

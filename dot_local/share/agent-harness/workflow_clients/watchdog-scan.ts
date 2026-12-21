@@ -298,7 +298,7 @@ function scanJsonl(file: string, cutoff: number, isCandidate: (row: Record<strin
       details.push(describe(row));
     }
   }
-  return { count, details, failureIds: failureIds.sort() };
+  return { count, details, failureIds };
 }
 
 // A trace line's time in ms: T3's spans carry nanosecond timestamps; a plain ISO `utc`/`timestamp` is accepted too.

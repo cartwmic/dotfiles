@@ -596,7 +596,7 @@ export function legacySkipReason(shown: unknown, fingerprint: string): string | 
   // Older journals can omit optional counts. A present but invalid count makes the scan unreadable.
   const count = (key: string, fallback?: number): number => {
     const value = saved[key] === undefined ? fallback : saved[key];
-    if (typeof value !== "number" || !Number.isFinite(value)) throw Error(`invalid scan count: ${key}`);
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 0) throw Error(`invalid scan count: ${key}`);
     return value;
   };
   // These journal totals are not themselves signals.
@@ -629,5 +629,8 @@ export function legacySkipReason(shown: unknown, fingerprint: string): string | 
     threadCheckStreak: 0, threadsInfo: "", stewardsInfo: "", sourceStatus: "",
     quietInfo: "", quietThreads: 0, quietToJudge: 0, quietItems: [], quietLeft: [],
   };
+  if (saved.failureIds === undefined && found.workflowFailures > 0) {
+    throw Error("ambiguous-legacy-scan: legacy workflow failure scan lacks failureIds");
+  }
   if (alertFingerprint(summarizeCandidates(found), found.details, failureIds) !== fingerprint) return "different scan";
 }
