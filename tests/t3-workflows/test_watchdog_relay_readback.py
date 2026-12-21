@@ -1,0 +1,117 @@
+"""Watchdog receipts for a Coordinator reached through a pod-local relay."""
+import unittest
+
+from harness_lib import WATCHDOG_END, WATCHDOG_SETUP, run_harness
+
+
+SETUP = WATCHDOG_SETUP + r"""
+reset();
+fs.mkdirSync(opsDir, {recursive:true});
+const dest = 'mcp:coord-thread';
+process.env.AGENT_COORDINATOR_THREAD_ID = dest;
+process.env.RELAY_FAIL = '0';
+fs.writeFileSync(path.join(opsDir, 'coordinator-thread-id'), dest);
+const relay = path.join(opsDir, 'coordinator-relay-thread-id');
+const config = 'relay-thread\nenv-remote\n';
+const state = path.join(opsDir, 'watchdog-alerted.json');
+const receipts = () => JSON.parse(fs.readFileSync(state, 'utf8')).deliveries;
+const events = () => wdRows().filter(r => r.action === 'watchdog-delivery');
+const commands = path.join(tmpRoot, 'thread-commands');
+const {deliverNotice} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+process.env.WATCHDOG_T3_BIN = process.env.ASK_OWNER_T3_BIN = fakeBin('t3', `
+[ "$1" = thread ] || exit 1
+echo "$2 $3" >> '${commands}'
+case "$2 $3" in
+  "show --messages") echo '{"messages":[]}' ;;
+  "send --wait")
+    nonce=$(sed -n 's/^NONCE: //p')
+    [ "$RELAY_FAIL" = 1 ] && exit 130
+    printf '{"output":{"status":"relayed","error":"","nonce":"%s"}}' "$nonce" ;;
+  "send ${dest}") cat >/dev/null ;;
+  *) exit 1 ;;
+esac`);
+"""
+
+
+def scenario(name, body):
+    run_harness(name, SETUP + body + WATCHDOG_END)
+
+
+class WatchdogRelayReadback(unittest.TestCase):
+    def test_only_the_configured_coordinator_matches(self):
+        scenario("relay-target", r"""
+const {isRelayTarget} = globals.__loadHarnessFile('workflow_clients/ask-owner.ts');
+same(isRelayTarget(dest), false, 'missing relay');
+fs.writeFileSync(relay, 'relay-thread\n');
+same(isRelayTarget(dest), false, 'missing environment');
+fs.writeFileSync(relay, config);
+same([dest, 'coord-thread', 'other', 'mcp:'].map(id => isRelayTarget(id)),
+     [true, true, false, false], 'only the Coordinator, with or without the prefix');
+""")
+
+    def test_nonce_confirmed_relay_needs_no_local_receipt(self):
+        scenario("relay-delivered", r"""
+fs.writeFileSync(relay, config);
+await deliverNotice('liveness', dest, 'still waiting');
+same(calls(commands), ['send --wait'], 'one relay send and no local thread read');
+same(receipts().map(d => [d.outcome, d.anchor, d.body]), [['sent', 'off', '']], 'settled receipt');
+same(events().map(r => [r.outcome, r.route, r.anchor, r.notifyFailures]),
+     [['sent', 'relay', 'off', 0]], 'delivery log');
+""")
+
+    def test_relay_exit_130_keeps_the_card_failure_visible(self):
+        scenario("relay-card-failed", r"""
+fs.writeFileSync(relay, config);
+process.env.RELAY_FAIL = '1';
+fs.writeFileSync(t3ListFile, 'f0e1d2c3b4a5  failed  change  change run\n');
+await runAsync(WD, {});
+same(calls(commands), ['send --wait'], 'no local read before or after exit 130');
+same(receipts().map(d => [d.outcome, d.anchor, d.body]), [['not-sent', 'off', '']], 'failed receipt');
+same(events().map(r => [r.outcome, r.route, r.anchor, r.notifyFailures, r.cardNoticeFailures]),
+     [['not-sent', 'relay', 'off', 1, 1]], 'card failure log');
+same(events()[0].detail.includes('relay t3 exit 130'), true, 'relay exit recorded');
+same(asks.map(a => a.opts.title.startsWith('NOT NOTIFIED: ')), [true], 'card warning');
+""")
+
+    def test_relay_disappears_before_the_direct_send(self):
+        scenario("relay-disappears", r"""
+// The writer unlinks the open pipe before the first read completes. The next read sees no relay.
+execFileSync('mkfifo', [relay]);
+const writer = require('node:child_process').spawn('sh', ['-c',
+  'exec > "$1" && rm "$1" && printf "%s" "$2"', 'writer', relay, config]);
+try {
+  await deliverNotice('liveness', dest, 'still waiting');
+} finally {
+  writer.kill();
+}
+same(calls(commands), ['send ' + dest], 'direct send without a pre-send read');
+same(receipts().map(d => [d.outcome, d.anchor]), [['pending', 'unknown']], 'missing direct boundary');
+""")
+
+    def test_legacy_pending_relay_is_superseded_without_retry(self):
+        scenario("relay-legacy", r"""
+fs.writeFileSync(relay, config);
+const old = {kind:'liveness', marker:'old', dest, attempt:1, anchor:'unknown',
+             outcome:'pending', sentAt:Date.now()-HOUR, body:'still waiting'};
+const recent = {...old, marker:'recent', sentAt:Date.now()};
+fs.writeFileSync(state, JSON.stringify({deliveries:[old, recent]}));
+const {result} = await runAsync(WD, {});
+same(calls(commands), [], 'no thread read or retry');
+same(receipts().map(d => [d.outcome, d.body]), [['superseded', ''], ['superseded', '']],
+     'settle both before and after the retry deadline');
+same(wdRows().filter(r => r.action === 'watchdog-readback').map(r => [r.outcome, r.kind, r.detail]),
+     Array(2).fill(['superseded', 'liveness', 'relay destination cannot be read back locally']), 'readback log');
+same(result.outcome, 'healthy', 'no false alert');
+""")
+
+    def test_direct_send_still_takes_an_anchor(self):
+        scenario("relay-absent", r"""
+await deliverNotice('liveness', dest, 'still waiting');
+same(calls(commands), ['show --messages', 'send ' + dest], 'read before direct send');
+same(receipts().map(d => [d.outcome, d.anchor, d.body]),
+     [['pending', 'empty', 'still waiting']], 'direct receipt retains retry text');
+""")
+
+
+if __name__ == "__main__":
+    unittest.main()

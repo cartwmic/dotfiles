@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { runCommand as runIntentCommand } from "../agent_check/intent-check.ts";
-import { appendWorkflowRow, readThreadId, sendToThread } from "./ask-owner.ts";
+import { appendWorkflowRow, isRelayTarget, readThreadId, sendToThread } from "./ask-owner.ts";
 import { trackGates } from "./stalled-items.ts";
 import { loadK8sStewards, stewardState } from "./k8s-stewards.ts";
 import type { K8sStewardSpec, StewardState } from "./k8s-stewards.ts";
@@ -1582,6 +1582,12 @@ async function readbackPass(found: Candidates, deliveries: DeliveryRecord[], unr
         row.body = "";
       }
     });
+    // Older relay sends waited for a receipt from a thread in another environment.
+    if (d.anchor === "unknown" && isRelayTarget(d.dest)) {
+      set("superseded");
+      appendWorkflowLog("watchdog-hourly", "superseded", "relay destination cannot be read back locally", { action: "watchdog-readback", kind: d.kind, marker: d.marker });
+      continue;
+    }
     // Old delivery records can outlive their scan, or refer to a park that has since been confirmed.
     const retired = !WATCHDOG_KINDS.has(d.kind) && d.kind !== "coordinator-reply";
     const tracksLiveness = d.kind === "liveness" || d.kind === "main-escalation";
@@ -1659,8 +1665,9 @@ async function deliverNotice(kind: string, dest: string, text: string, attempt =
   const p = commonPaths();
   const readback = !watchdogCheckOff("STEWARD_WATCHDOG_READBACK");
   const w130 = WATCHDOG_KINDS.has(kind); // only Watchdog's own kinds read back a 130 exit
-  // An empty destination (no Coordinator thread pinned) has no thread to read, and nothing is sent to it.
-  const pre = readback && dest !== "" ? await preSendAnchor(p.t3Bin, dest) : null; // taken before the send, so the send cannot be its own anchor
+  // The relay verifies delivery with a nonce. Its Coordinator thread cannot be read locally.
+  const relayTarget = dest !== "" && isRelayTarget(dest);
+  const pre = readback && dest !== "" && !relayTarget ? await preSendAnchor(p.t3Bin, dest) : null;
   const marker = `wd-${kind}-${watchdogNow().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const suffix = `\n\n[${marker}]`;
   let cutBody = text;
@@ -1688,10 +1695,11 @@ async function deliverNotice(kind: string, dest: string, text: string, attempt =
   const runner = anchoredRunner(p.t3Bin, dest, attempt, pre !== null, anchors, exits);
   const sent: SendResult = dest === "" ? { ok: false, detail: "no Coordinator thread id; the notice was not sent", route: "direct" } : await sendToThread(runner, dest, `${cutBody}${suffix}`);
   // The thread the text landed on: a suggested id only when the send succeeded there. Its boundary is the anchor read for that thread before its own send. For `dest` that is `pre`, read before any send.
-  // A relay send lands on `dest` and keeps the Coordinator's boundary. Without a boundary for the landed id the anchor is unknown, and the send fails closed.
+  // Routing can change after the pre-send check. A direct send without its boundary stays unconfirmed.
+  const localReadback = readback && sent.route !== "relay";
   const landed = sent.ok && typeof sent.threadIdUsed === "string" && sent.threadIdUsed !== "" ? sent.threadIdUsed : dest;
-  const boundary: PreSend | null = pre === null ? null : landed === dest ? pre : (anchors.get(landed) ?? null);
-  const anchorKind: DeliveryAnchor = pre === null ? "off" : boundary === null ? "unknown" : boundary.anchor;
+  const boundary = !localReadback ? null : landed === dest ? pre : (anchors.get(landed) ?? null);
+  const anchorKind: DeliveryAnchor = localReadback && dest !== "" ? boundary?.anchor ?? "unknown" : "off";
   const anchorRunId = boundary === null ? "" : boundary.runId;
   const anchorSha = boundary === null ? "" : boundary.sha;
   // Exit 130 on a direct send to the saved destination: the send may have been delivered. One read-back at that destination, after its own pre-send anchor, decides.
@@ -1709,7 +1717,7 @@ async function deliverNotice(kind: string, dest: string, text: string, attempt =
   const confirmed = exit130 && rb === "confirmed";
   // A confirmed send is a delivered send: no failure, and the card has no NOT NOTIFIED prefix. The underlying flag is not cleared here.
   const res: SendResult = confirmed ? { ...sent, ok: true, detail: "t3 exit 130; delivery confirmed by read-back" } : sent;
-  const outcome: DeliveryRecord["outcome"] = confirmed ? "confirmed" : !res.ok ? "not-sent" : readback ? "pending" : "sent";
+  const outcome: DeliveryRecord["outcome"] = confirmed ? "confirmed" : !res.ok ? "not-sent" : localReadback ? "pending" : "sent";
   mutateDeliveries(p.alertedPath, (list) => {
     list.push({ kind, dest: landed, marker, sentAt, attempt, outcome, anchor: anchorKind, anchorRunId, anchorSha, body: outcome === "pending" && attempt === 1 && kind !== "watchdog-alert" ? text : "", noticeCut, fullPath, counted: !inScan, cutCounted: false, items: extra.items ?? [], ...(exit130 ? { exitCode: 130, readback: rb } : {}) });
   });
