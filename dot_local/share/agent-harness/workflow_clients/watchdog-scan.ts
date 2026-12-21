@@ -236,20 +236,22 @@ function stuckRuns(text: string): RunRow[] {
   return parseRuns(text).filter((r) => r.id && r.status === "failed");
 }
 const describeRun = (r: RunRow) => `run ${r.name} ${r.id.slice(0, 8)} is ${r.status}`;
+// Preserve distinctions omitted from public descriptions without journaling private details.
+const failureDigest = (key: string) => createHash("sha256").update(key).digest("hex");
 
 // One alert per stuck run: a run already alerted at its current state is not counted again. Its id stays in `alerted.runs` while the failed run is listed, and is dropped when the run
 // leaves the list (resumed, cancelled, finished) or its status, pause count or failure detail changes, so the next stuck state alerts again.
-function newStuckRuns(rows: RunRow[], alerted: Alerted): string[] {
+function newStuckRuns(rows: RunRow[], alerted: Alerted, found: Candidates): void {
   const live = new Set(rows.map((r) => r.id));
   for (const id of Object.keys(alerted.runs)) if (!live.has(id)) delete alerted.runs[id];
-  const fresh: string[] = [];
   for (const r of rows) {
     const state = `${r.status}|${r.pauses}|${r.detail}`;
     if (alerted.runs[r.id] === state) continue;
     alerted.runs[r.id] = state;
-    fresh.push(describeRun(r));
+    found.crashedRuns += 1;
+    (found.failureIds ??= []).push(failureDigest(`run|${r.id}|${state}`));
+    found.details.push(describeRun(r));
   }
-  return fresh;
 }
 
 // Counts each log row once across overlapping scans. `key` identifies a row; the keys of rows older than the cutoff are dropped.
@@ -291,8 +293,7 @@ function scanJsonl(file: string, cutoff: number, isCandidate: (row: Record<strin
         const seen = once.alerted.failures[key];
         once.alerted.failures[key] = String(seen === undefined ? rowTime(row) : Math.max(Number(seen) || 0, rowTime(row)));
         if (seen !== undefined) continue; // the same failure as one already alerted: refreshed, not counted
-        // Preserve the scanner's distinction without copying private failure details into the journal.
-        failureIds.push(createHash("sha256").update(identity).digest("hex"));
+        failureIds.push(failureDigest(identity));
       }
       count += 1;
       details.push(describe(row));
@@ -662,12 +663,13 @@ function findOnPath(name: string): string {
 }
 
 // Raises each fault in `current` that was not alerted before and clears each key that is gone. Call it only after a good read: a failed read must not clear anything (a flapping read would alert again).
-function raiseFaults(map: Record<string, string>, current: Map<string, string>): string[] {
+function raiseFaults(map: Record<string, string>, current: Map<string, string>, onFresh?: (key: string) => void): string[] {
   for (const key of Object.keys(map)) if (!current.has(key)) delete map[key];
   const fresh: string[] = [];
   for (const [key, detail] of current) {
     if (map[key] !== undefined) continue;
     map[key] = detail;
+    onFresh?.(key);
     fresh.push(detail);
   }
   return fresh;
@@ -762,7 +764,9 @@ async function scanThreads(dbPath: string, sqliteBin: string, alerted: Alerted, 
     const active = (await sqliteRows(bin, dbPath, ACTIVE_THREADS_SQL))[0] ?? {};
     const stalledNow = new Map<string, string>(stalled.map((r) => [`${r.thread_id}|${r.run_id}`, `stalled thread ${String(r.thread_id)} "${String(r.title ?? "")}": run ${r.run_status} with no update for ${r.age_min} min, no ask and no live child`]));
     const orphansNow = new Map<string, string>(orphans.map((r) => [String(r.subagent_id), `orphaned subagent ${String(r.subagent_id)} (${r.origin}) still running ${r.age_min} min after its last update; parent thread ${String(r.parent_thread_id)} has no open run`]));
-    const stalledFresh = raiseFaults(alerted.threads, stalledNow); // `unavailable` is not in `stalledNow`, so a good read re-arms it
+    const stalledFresh = raiseFaults(alerted.threads, stalledNow, (key) => {
+      (found.failureIds ??= []).push(failureDigest(`thread|${key}`));
+    }); // `unavailable` is not in `stalledNow`, so a good read re-arms it
     const orphanFresh = raiseFaults(alerted.orphans, orphansNow);
     alerted.threadFailStreak = 0; found.threadCheckStreak = 0; // every query above succeeded: a good read ends the streak
     found.stalledThreads += stalledFresh.length;
@@ -1854,6 +1858,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
           const kind = (alerted.liveness[id] ?? "").split("|")[0];
           const why = kind === "hold-expired" ? "its hold deadline has passed" : `no task or owner thread of its own is working or has logged in the last ${stallMinutes()} minutes`;
           freshWhy.set(id, why);
+          (found.failureIds ??= []).push(failureDigest(`liveness|${id}|${alerted.liveness[id]}`));
           found.details.push(`liveness ${kind} ${id}: ${why}`);
           appendWorkflowLog("watchdog-liveness", kind, id, { action: "watchdog-liveness", item: id, reason: why, detectMinutes: stallMinutes(), scanUtc: new Date(now).toISOString() });
         }
@@ -1956,7 +1961,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
         { alerted, prefix: "failure", repeatKey: failureKey },
       );
       found.workflowFailures = r.count;
-      if (r.failureIds.length) found.failureIds = r.failureIds;
+      if (r.failureIds.length) (found.failureIds ??= []).push(...r.failureIds);
       found.details.push(...r.details);
     }
   } catch (err) {
@@ -1966,10 +1971,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
   // 3. live T3 workflow runs: a failed run is stuck and counted here. A paused run is an open item (processOpenItems), not counted here. If the list itself cannot be had, that is a crash.
   try {
     const text = p.t3ListFile ? fs.readFileSync(p.t3ListFile, "utf8") : await runText(p.t3Bin, ["workflow", "list", "--json"], { timeout: 5_000 });
-    for (const detail of newStuckRuns(stuckRuns(text), alerted)) {
-      found.crashedRuns += 1;
-      found.details.push(detail);
-    }
+    newStuckRuns(stuckRuns(text), alerted, found);
   } catch (err) {
     crash("`t3 workflow list` failed", err);
   }
@@ -1985,7 +1987,9 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
           continue; // a half-written or foreign line has no time, so it cannot be placed in the window
         }
         if (!isTraceCrash(row) || !(traceTime(row) >= cutoff)) continue;
-        if (!firstSight(alerted, `trace|${traceTime(row)}|${String((row as Record<string, unknown>).name ?? "")}|${String((row as Record<string, unknown>).spanId ?? "")}`, traceTime(row))) continue;
+        const key = `trace|${traceTime(row)}|${String((row as Record<string, unknown>).name ?? "")}|${String((row as Record<string, unknown>).spanId ?? "")}`;
+        if (!firstSight(alerted, key, traceTime(row))) continue;
+        (found.failureIds ??= []).push(failureDigest(key));
         found.traceErrors += 1;
         if (found.traceErrors === 1) found.details.push(`server trace: ${String((row as Record<string, unknown>).name ?? "?")}`);
       }

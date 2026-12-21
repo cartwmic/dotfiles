@@ -149,6 +149,30 @@ fs.appendFileSync(wfLog, JSON.stringify({...failure,utc:new Date(later).toISOStr
 same((await watchdogMod.scanCandidates(later)).failureIds, scan.failureIds, 'same ID after the failure re-arms');
 """ + WATCHDOG_END)
 
+    def test_changed_failed_run_opens_a_second_card_without_exposing_detail(self):
+        run_harness("watchdog-changed-run", WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+script.suspendAt = name => name === 'watchdog-alert';
+const before = sends().length;
+const tick = async detail => {
+  fs.writeFileSync(t3ListFile, JSON.stringify([{runId:'aa11bb22cc33',workflow:'change',status:'failed',pauses:1,detail}]));
+  const run = await runUntilSuspended(WD, {});
+  same(run.suspended, true, 'new run state waits for an answer');
+  const card = script.openCards.at(-1);
+  fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:run.runId,name:card.name,request:card.opts}]));
+  return script.journal['scan-recent-logs'];
+};
+const a = await tick('private-first'), b = await tick('private-second');
+same([a.details,b.details], Array(2).fill('run change aa11bb22 is failed'), 'identical public evidence');
+same(script.openCards.map(c => c.name), ['watchdog-alert','watchdog-alert'], 'two cards');
+const [first,second] = script.openCards;
+same(first.opts.data.fingerprint === second.opts.data.fingerprint, false, 'distinct states');
+same(sends().slice(before).map(s => s.args[2]), ['coord-thread','coord-thread'], 'two notices');
+same(JSON.stringify([a,b,script.openCards,logRows(),sends().slice(before)]).includes('private-'), false, 'private details stay local');
+""" + WATCHDOG_END)
+
     def test_waiting_alert_suppresses_only_matching_wake_and_card_until_expiry(self):
         run_harness("waiting-watchdog-alert", WATCHDOG_SETUP + r"""
 reset();
