@@ -75,8 +75,9 @@ class ReadingReviewSkillTests(unittest.TestCase):
     def test_the_coordinator_is_sent_to_the_launch_rule_it_cannot_load_as_a_skill(self):
         # the coordinator picks the lead's model and instance before any lead can read the skill
         text = (ROOT / "dot_local/share/agent-harness/seats/coordinator.md").read_text(encoding="utf-8")
-        self.assertIn("“Who runs it” in `~/.local/share/agent-harness/canonical/skills/reading-review/SKILL.md`", text)
-        self.assertIn("In Claude Code this means a reviewer's model on the lead instance. Pi and Cursor launch their own way.", text)
+        bullets = [b for b in re.split(r"\n(?=- )", text) if re.search(r"reading.review", b, re.I)]
+        self.assertEqual(len(bullets), 1, bullets)  # a second bullet could contradict the pointer
+        self.assertIn("“Who runs it” in `~/.local/share/agent-harness/canonical/skills/reading-review/SKILL.md`", bullets[0])
         self.assertIn("\n## Who runs it\n", render("personal"))
 
 
