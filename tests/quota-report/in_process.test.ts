@@ -233,6 +233,10 @@ test('when the thread lookup fails, the standing threads are still warned unless
 
 test('a row still being written is ignored, and a damaged row makes the log unavailable', (t) => {
   const file = join(scratch(t), 'log.jsonl')
+  writeFileSync(file, '')
+  assert.deepEqual(readRows(file), [])
+  writeFileSync(file, '{')
+  assert.equal(readRows(file), null, 'broken text alone is not an empty log')
   writeFileSync(file, '{"n":1}\n{"n":2}')
   assert.deepEqual(readRows(file), [{ n: 1 }, { n: 2 }])
   appendFileSync(file, '\n{"n":')

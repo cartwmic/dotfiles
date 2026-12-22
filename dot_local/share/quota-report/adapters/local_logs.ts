@@ -17,6 +17,8 @@ export function readRows(file: string, workflow?: string): Row[] | null {
     // Text after the last newline may be a row another process is still writing.
     const tail = lines.pop()!
     if (complete(tail)) lines.push(tail)
+    // With no finished row before it, nothing shows this is a log at all.
+    else if (tail.trim() && !lines.length) return null
     for (const line of lines) {
       if (!line.trim()) continue
       const row = JSON.parse(line)
