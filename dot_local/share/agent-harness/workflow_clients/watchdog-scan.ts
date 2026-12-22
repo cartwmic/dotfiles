@@ -83,17 +83,29 @@ export interface Candidates {
   cardNoticeFailures: number;
   details: string[];
   // The lines that name one thing that stopped, or is about to, and that nothing else reports: a stalled thread, an orphaned subagent, a missed wake, a refused schedule, a steward that is down,
-  // a board sync that stopped, a T3 link about to expire, a notice nobody got, a thread check that cannot read T3. Each is new in this scan. The Coordinator gets them as one message.
+  // a board sync that stopped, a T3 link about to expire, a notice nobody got, a failed T3 run, a check or a source of this watchdog that does not work. Each is new in this scan. The Coordinator gets them as one message.
   stuck: string[];
+  // What the Coordinator should have been told and was not: one line per thing named in a liveness or stuck-work notice that was not sent, or was not confirmed after its one retry.
+  // The owner gets them on a card at once. Another message would only be lost the same way.
+  lostNotices: string[];
 }
 
 function emptyCandidates(): Candidates {
-  return { mainAlerts: 0, sourceStatus: "ledger=not-read", livenessSources: 0, livenessItems: 0, livenessFlagged: 0, readbackFailures: 0, cardReadbackFailures: 0, cardNoticeFailures: 0, sourceErrors: 0, agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, stalledThreads: 0, threadCheckFailures: 0, threadCheckStreak: 0, orphanSubagents: 0, stewardFaults: 0, threadsInfo: "", stewardsInfo: "", quietInfo: "", quietThreads: 0, quietToJudge: 0, quietItems: [], quietLeft: [], details: [], stuck: [] };
+  return { mainAlerts: 0, sourceStatus: "ledger=not-read", livenessSources: 0, livenessItems: 0, livenessFlagged: 0, readbackFailures: 0, cardReadbackFailures: 0, cardNoticeFailures: 0, sourceErrors: 0, agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, stalledThreads: 0, threadCheckFailures: 0, threadCheckStreak: 0, orphanSubagents: 0, stewardFaults: 0, threadsInfo: "", stewardsInfo: "", quietInfo: "", quietThreads: 0, quietToJudge: 0, quietItems: [], quietLeft: [], details: [], stuck: [], lostNotices: [] };
 }
 
 function noteStuck(found: Candidates, ...lines: string[]): void {
   found.details.push(...lines);
   found.stuck.push(...lines);
+}
+
+// The notices that name stopped work. The others are not listed: a card about a card would loop, and the quiet, open-items and Main notices repeat what is told elsewhere.
+const STOPPED_WORK_KINDS = new Set(["liveness", "stuck-work"]);
+function noteLostNotice(found: Candidates, kind: string, items: string[]): void {
+  if (!STOPPED_WORK_KINDS.has(kind)) return;
+  const lines = items.length === 0 ? [`a ${kind} notice`] : items.map((item) => (kind === "liveness" ? `${item} stalled or is past its hold` : item));
+  found.lostNotices.push(...lines);
+  found.details.push(...lines.map((line) => `not received by the Coordinator: ${line}`));
 }
 
 const PLANE_SYNC_SOURCES = ["github", "ticktick"];
@@ -261,7 +273,7 @@ export function newStuckRuns(rows: RunRow[], alerted: Alerted, found: Candidates
     alerted.runs[r.id] = state;
     found.crashedRuns += 1;
     (found.failureIds ??= []).push(failureDigest(`run|${r.id}|${state}`));
-    found.details.push(describeRun(r));
+    noteStuck(found, describeRun(r));
   }
 }
 
@@ -281,8 +293,11 @@ function pruneFailures(alerted: Alerted, now: number): void {
   for (const [key, at] of Object.entries(alerted.failures)) if (!(Number(at) >= now - FAILURE_REARM_MS)) delete alerted.failures[key];
 }
 
+// A run whose notice went to nobody. It may be waiting unseen.
+const isLostNotice = (row: Record<string, unknown>): boolean => row.outcome === "notify-thread-failed" || (row.stage === "ask-owner" && row.outcome === "notify-failed");
 // What makes two failure rows the same failure: workflow, stage, outcome and detail, with no time and no run. A row with no detail therefore matches every run of that workflow with the same stage and outcome.
-const failureKey = (row: Record<string, unknown>): string => `${row.workflow ?? ""}|${row.stage ?? ""}|${row.outcome ?? ""}|${row.detail ?? ""}`;
+// A lost notice also has its run: each run waits on its own, so telling one must not hide another.
+const failureKey = (row: Record<string, unknown>): string => `${row.workflow ?? ""}|${row.stage ?? ""}|${row.outcome ?? ""}|${row.detail ?? ""}${isLostNotice(row) ? `|${row.run ?? ""}` : ""}`;
 // With `once`, a row already counted by an earlier scan (its key is in `alerted.rows`) is skipped, so the overlap between two scans does not count it twice.
 function scanJsonl(file: string, cutoff: number, isCandidate: (row: Record<string, unknown>) => boolean, describe: (row: Record<string, unknown>) => string, once?: { alerted: Alerted; prefix: string; repeatKey?: (row: Record<string, unknown>) => string }): { count: number; details: string[]; failureIds: string[] } {
   let count = 0;
@@ -297,7 +312,7 @@ function scanJsonl(file: string, cutoff: number, isCandidate: (row: Record<strin
     }
     if (!row || typeof row !== "object") continue;
     if (rowTime(row) >= cutoff && isCandidate(row)) {
-      if (once && !firstSight(once.alerted, `${once.prefix}|${row.utc}|${row.workflow ?? ""}|${row.stage ?? ""}|${row.outcome ?? ""}|${row.detail ?? ""}`, rowTime(row))) continue;
+      if (once && !firstSight(once.alerted, `${once.prefix}|${row.utc}|${failureKey(row)}`, rowTime(row))) continue;
       if (once?.repeatKey) {
         const identity = once.repeatKey(row);
         const key = `${once.prefix}|${identity}`;
@@ -360,6 +375,8 @@ function isTraceCrash(row: unknown): boolean {
 // A fault that clears removes its key, so the next one alerts again. The scan row is still logged on every scan.
 interface Alerted {
   sourceErrors: Record<string, string>;
+  // A check of this watchdog that does not work -> its error when it was told. Told once until the check works again.
+  crashes: Record<string, string>;
   main: Record<string, string>;
   plane: Record<string, string>;
   planeStale: string;
@@ -417,7 +434,7 @@ interface DeliveryRecord {
   counted?: boolean;
   // false until the next scan counts the cut notice (sweepDeliveries). With no such field, it counts only while `counted` is false (a record from before this field).
   cutCounted?: boolean;
-  // The items the notice names (a liveness flag, or a main escalation): how a driver matches the notice to its items.
+  // The items the notice names (a liveness flag, a main escalation, or a stuck-work line): how a driver matches the notice to its items.
   items?: string[];
   // Set only on a Watchdog send that exited 130: the exit code, and the one read-back at the saved destination ("off" when read-back is disabled). Absent on every other send.
   exitCode?: number;
@@ -432,7 +449,7 @@ function isoMap(v: unknown): Record<string, string> {
 }
 
 function readAlerted(file: string): Alerted {
-  const empty: Alerted = { sourceErrors: {}, main: {}, liveness: {}, holdAnchor: {}, liveSince: {}, mainEscalated: {}, plane: {}, planeStale: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, failures: {}, quiet: {}, quietTries: {}, liveFalse: {} };
+  const empty: Alerted = { sourceErrors: {}, crashes: {}, main: {}, liveness: {}, holdAnchor: {}, liveSince: {}, mainEscalated: {}, plane: {}, planeStale: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, failures: {}, quiet: {}, quietTries: {}, liveFalse: {} };
   try {
     const raw = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return empty;
@@ -441,7 +458,7 @@ function readAlerted(file: string): Alerted {
       if (v && typeof v === "object" && !Array.isArray(v)) for (const [k, x] of Object.entries(v)) if (typeof x === "string") out[k] = x;
       return out;
     };
-    return { ...raw, sourceErrors: map(raw.sourceErrors), main: map(raw.main), liveness: map(raw.liveness), holdAnchor: map(raw.holdAnchor), liveSince: map(raw.liveSince), mainEscalated: map(raw.mainEscalated), deliveries: Array.isArray(raw.deliveries) ? raw.deliveries : [], liveFalse: isoMap(raw.liveFalse), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), quiet: quietMap(raw.quiet), quietTries: triesMap(raw.quietTries) };
+    return { ...raw, sourceErrors: map(raw.sourceErrors), crashes: map(raw.crashes), main: map(raw.main), liveness: map(raw.liveness), holdAnchor: map(raw.holdAnchor), liveSince: map(raw.liveSince), mainEscalated: map(raw.mainEscalated), deliveries: Array.isArray(raw.deliveries) ? raw.deliveries : [], liveFalse: isoMap(raw.liveFalse), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), quiet: quietMap(raw.quiet), quietTries: triesMap(raw.quietTries) };
   } catch {
     return empty; // no file yet, or a damaged one: nothing is remembered, so the worst case is one repeated alert
   }
@@ -1431,10 +1448,12 @@ async function threadLiveState({ sqliteBin, t3Db, t3Bin }: Pick<ReturnType<typeo
 // Returns the items still open, the ones new or changed since the last alert (alerted.liveness keeps item -> evidence, so an unchanged flag raises no second notice), and the items cleared since.
 // A failed thread read is a named error, and that item is neither flagged nor cleared on it.
 // `askRefs` (L6) are the threads an open ask points at: an item waiting on its owner is not stalled.
+const threadReadKey = (item: string, task: string): string => `thread-read|${item}|${task}`;
+const NAMED_THREADS = 5;
 const STALL_FLAG_KINDS = new Set(["missing-handoff", "hold-expired"]);
 const evidenceHash = (evidence: string): string => createHash("sha256").update(evidence).digest("hex").slice(0, 16);
 // `dest` is the configured Coordinator thread (readThreadId), the destination a flag's notice is keyed to.
-async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnType<typeof watchdogPaths>, now: number, alerted: Alerted, askRefs: Set<string> = new Set(), dest = ""): Promise<{ open: string[]; unknown: Set<string>; fresh: string[]; cleared: string[]; errors: { key: string; detail: string }[]; ledgerTimeouts: number; early: string[] }> {
+async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnType<typeof watchdogPaths>, now: number, alerted: Alerted, askRefs: Set<string> = new Set(), dest = ""): Promise<{ open: string[]; unknown: Set<string>; fresh: string[]; cleared: string[]; errors: { key: string; detail: string }[]; threadsRead: Set<string>; threadsWanted: Set<string>; ledgerTimeouts: number; early: string[] }> {
   const since = now - stallMinutes() * 60_000;
   const stallMs = stallMinutes() * 60_000;
   // Trust 2.2a liveness false alert: each stall flag still saved (open now, or cleared by this pass), with its tasks and alert time. The tasks come from the saved flag (`<kind>|<tasks>|coordinator`), read before this pass rewrites it.
@@ -1468,6 +1487,9 @@ async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnT
   const fresh: string[] = [];
   const unknown = new Set<string>();
   const errors: { key: string; detail: string }[] = [];
+  // The owner threads of the items that are still open, and the ones really read in this pass, both by the key their read error is saved under.
+  const threadsWanted = new Set(items.flatMap((item) => item.owner.map((task) => threadReadKey(item.id, task))));
+  const threadsRead = new Set<string>();
   let ledgerTimeouts = 0;
   // Keeps an item open. Its evidence is remembered, so the same flag raises one notice, not one per scan.
   // The key is `<kind>|<tasks>|<evidence hash>|<destination>`. The kind and tasks stay first (the episode lookup above reads them there), so a change of any part is a new notice.
@@ -1491,12 +1513,14 @@ async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnT
         if (state === "timeout") {
           ledgerTimeouts++;
           readFailed = true;
-          errors.push({ key: `thread-read|${item.id}|${task}`, detail: `thread-read ${item.id}: thread show timed out` });
+          errors.push({ key: threadReadKey(item.id, task), detail: `thread-read ${item.id}: thread show timed out` });
+        } else {
+          threadsRead.add(threadReadKey(item.id, task));
         }
         live = state === "live";
       } catch (err) {
         readFailed = true;
-        errors.push({ key: `thread-read|${item.id}|${task}`, detail: `thread-read ${item.id}: ${String((err as Error).message ?? err).split("\n")[0]}` });
+        errors.push({ key: threadReadKey(item.id, task), detail: `thread-read ${item.id}: ${String((err as Error).message ?? err).split("\n")[0]}` });
       }
     }
     if (readFailed) {
@@ -1514,7 +1538,7 @@ async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnT
     delete alerted.liveness[id];
     cleared.push(id);
   }
-  return { open, unknown, fresh, cleared, errors, ledgerTimeouts, early: [...early] };
+  return { open, unknown, fresh, cleared, errors, threadsRead, threadsWanted, ledgerTimeouts, early: [...early] };
 }
 
 // Threads waiting at an open gate or decision are not stalled.
@@ -1670,7 +1694,12 @@ async function readbackPass(found: Candidates, deliveries: DeliveryRecord[], unr
       appendWorkflowLog("watchdog-hourly", "readback-failed", `${d.kind} not read back in its destination`, { action: "watchdog-readback", kind: d.kind, destination: d.dest, marker: d.marker, attempt: d.attempt, anchor: d.anchor, items: d.items ?? [] });
       // The one retry: a fresh marker and the same full text, in the same destination. Only a first attempt that kept its text retries; a second failure stays open.
       // A card's own missing receipt is diagnostic only. Retrying it would wake a quiet Coordinator.
-      if (d.kind !== "watchdog-alert" && d.attempt === 1 && d.body !== "") await deliverNotice(d.kind, d.dest, d.body, 2, { items: d.items ?? [] });
+      if (d.kind === "watchdog-alert") continue;
+      const again = d.attempt === 1 && d.body !== "";
+      // Nobody looks at a stuck-work line again before the retry, so the text says how old it is. A liveness notice whose flags are gone was dropped above.
+      const body = d.kind === "stuck-work" ? `First sent ${new Date(d.sentAt).toISOString()} and not confirmed, so this may have cleared since.\n${d.body}` : d.body;
+      const retried = again && (await deliverNotice(d.kind, d.dest, body, 2, { items: d.items ?? [] })).ok;
+      if (!retried) noteLostNotice(found, d.kind, d.items ?? []);
     }
   }
 }
@@ -1838,11 +1867,14 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
   const alerted = readAlerted(p.alertedPath);
   const alertedBefore = JSON.stringify(alerted);
   pruneFailures(alerted, now); // before the scans, outside every file check: a key with no log is pruned too, and a pruned key is not refreshed by the row that re-arms it
+  const broken = new Map<string, string>();
   const crash = (what: string, err: unknown) => {
     found.crashedRuns += 1;
     const message = String((err as Error).message ?? err);
     if (message.includes("\n")) (found.failureIds ??= []).push(failureDigest(`crash|${what}|${message}`));
-    found.details.push(`${what}: ${message.split("\n")[0]}`);
+    const line = `${what}: ${message.split("\n")[0]}`;
+    found.details.push(line);
+    broken.set(what, line);
   };
 
   const alerts = await mainCheck(now, alerted.main);
@@ -1858,6 +1890,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
   let liveStanding: string[] = [];
   // Only a completed scan can establish absence. Unknown threads keep their receipts, without escalating.
   let unresolved: Set<string> | undefined;
+  let threads: { threadsRead: Set<string>; threadsWanted: Set<string> } | undefined;
   const ledgerSrc = await ledgerWorkstreamsSource(p.ledgerBin);
   let state: string | undefined = "";
   try {
@@ -1923,12 +1956,14 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
           appendWorkflowLog("watchdog-liveness", "cleared", id, { action: "watchdog-liveness", item: id });
         }
         for (const { key, detail } of live.errors) readErrors.set(key, detail);
+        threads = live;
         const nowIso = new Date(now).toISOString();
         for (const id of live.open) if (alerted.liveSince[id] === undefined) alerted.liveSince[id] = nowIso;
         // One Coordinator notice per scan for the new or changed flags, each named with its reason. Each was marked when attempted (ledgerLiveness), so an unchanged tick sends nothing.
         if (live.fresh.length > 0) {
           const lines = live.fresh.map((id) => `- ${id}: ${freshWhy.get(id) ?? ""}`);
-          await deliverNotice("liveness", coordinatorNow, `Watchdog liveness: ${live.fresh.length} new or changed flag(s).\n${lines.join("\n")}\nNothing was restarted, answered or sent to a busy owner.`, 1, { items: live.fresh });
+          const sent = await deliverNotice("liveness", coordinatorNow, `Watchdog liveness: ${live.fresh.length} new or changed flag(s).\n${lines.join("\n")}\nNothing was restarted, answered or sent to a busy owner.`, 1, { items: live.fresh });
+          if (!sent.ok) noteLostNotice(found, "liveness", live.fresh);
         }
         if (!asksRead.failed && !gates.error) unresolved = new Set([...live.open, ...live.unknown]);
       } catch (err) {
@@ -1943,6 +1978,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
     if (key === "open-gates") return gates !== undefined;
     if (key === "ledger") return livenessOn && ledgerSrc.status === "ok";
     if (key === "ledger-asks") return ledgerSrc.status === "ok" && ownerWaits?.failed === false;
+    if (key.startsWith("thread-read|") && threads?.threadsWanted.has(key)) return threads.threadsRead.has(key); // still wanted: only reading that thread clears it
     return unresolved !== undefined;
   };
   for (const [key, detail] of Object.entries(alerted.sourceErrors)) if (!readErrors.has(key) && !reread(key)) readErrors.set(key, detail);
@@ -1952,6 +1988,14 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
   found.sourceErrors = freshErrors.length;
   found.ongoingSourceErrors = readErrors.size;
   found.details.push(...freshErrors.map((detail) => `source-error ${detail}`));
+  // A source that cannot be read hides stuck work, so it is told, once like the row. The threads share one line.
+  const isThread = (detail: string) => detail.startsWith("thread-read ");
+  const unreadThreads = freshErrors.filter(isThread).map((detail) => detail.slice("thread-read ".length));
+  found.stuck.push(...freshErrors.filter((detail) => !isThread(detail)).map((detail) => `the watchdog cannot read a source, so stuck work there is not seen: ${detail}`));
+  if (unreadThreads.length > 0) {
+    const more = unreadThreads.length > NAMED_THREADS ? `; and ${unreadThreads.length - NAMED_THREADS} more in the log` : "";
+    found.stuck.push(`the watchdog cannot read ${unreadThreads.length} owner thread${unreadThreads.length === 1 ? "" : "s"}, so a stall there is not seen: ${unreadThreads.slice(0, NAMED_THREADS).join("; ")}${more}`);
+  }
 
   // Check only earlier sends, once this scan knows which liveness flags still stand.
   if (!watchdogCheckOff("STEWARD_WATCHDOG_READBACK")) {
@@ -2014,10 +2058,12 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
         (row) => typeof row.outcome === "string" && isWorkflowFailureOutcome(row.outcome) && !own(row),
         (row) => {
           // Count a lost notice only when its workflow failure survives the same two-hour suppression.
-          if (row.outcome === "notify-thread-failed" || (row.stage === "ask-owner" && row.outcome === "notify-failed")) {
+          if (isLostNotice(row)) {
             found.notifyFailures++;
             found.stuck.push(`a notice was not delivered, so a run may be waiting unseen: ${row.workflow ?? "?"} run ${row.run ?? "?"} (${row.outcome})`);
           }
+          // The Coordinator's own clear keeps being skipped. This row exists only to say so.
+          if (row.outcome === "coordinator-clear-stalled-failed") found.stuck.push(`the Coordinator's scheduled clear is stuck: ${row.consecutiveSkips ?? "?"} skips in a row (last reason: ${row.reason ?? "?"})`);
           return `${row.workflow ?? "?"} ${row.stage ? row.stage + " " : ""}${row.outcome}`;
         },
         { alerted, prefix: "failure", repeatKey: failureKey },
@@ -2093,6 +2139,9 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
   await collectQuiet(now, p.t3Db, p.sqliteBin, p.ledgerBin, alerted, found, ownerWaits, holds.threads).catch((err) => {
     found.quietInfo = `failed: ${String((err as Error).message ?? err).split("\n")[0].slice(0, 160)}`;
   });
+
+  // Every check has run by now, so one that is not in `broken` works. A broken one stays a candidate on every scan and is told once.
+  found.stuck.push(...raiseFaults(alerted.crashes, broken).map((line) => `a watchdog check does not work: ${line}`));
 
   pruneRows(alerted, cutoff);
   // Each failed send and each cut notice made since the last scan is counted once here (sweepDeliveries writes the count into the file first).

@@ -113,6 +113,17 @@ export function stuckNotice(lines: string[]): string {
   return ["Watchdog: this looks stuck. Nothing was changed; this only flags it.", ...lines.map((l) => `- ${l}`)].join("\n");
 }
 
+// As many whole lines as fit a card title, and how many were left out.
+export function firstLines(lines: string[], room = 160): string {
+  let text = "";
+  for (const [i, line] of lines.entries()) {
+    const next = text === "" ? line.slice(0, room) : `${text}; ${line}`;
+    if (next.length > room) return `${text}; and ${lines.length - i} more`;
+    text = next;
+  }
+  return text;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -202,6 +213,7 @@ workflow(
           failureIds: Schema.optionalKey(Schema.Array(Schema.String)),
           // The stuck-work lines. A run journaled before this field had its card open for any signal, and keeps it.
           stuck: Schema.optionalKey(Schema.Array(Schema.String)),
+          lostNotices: Schema.optionalKey(Schema.Array(Schema.String)),
           // Added with the thread and steward checks; optional so a run journaled before them still replays.
           mainAlerts: Schema.optionalKey(Schema.Number),
           stalledThreads: Schema.optionalKey(Schema.Number),
@@ -313,6 +325,7 @@ workflow(
           details: found.details.join("\n"),
           failureIds: found.failureIds ?? [],
           stuck: found.stuck,
+          lostNotices: found.lostNotices,
           quietItems: found.quietItems,
           gates: gatesTracked,
         };
@@ -411,6 +424,7 @@ workflow(
       sourceStatus: check.sourceStatus ?? "ledger=not-read",
       details: check.details ? check.details.split("\n") : [],
       stuck: [...(check.stuck ?? [])],
+      lostNotices: [...(check.lostNotices ?? [])],
     };
     // Recheck the actual signals at the notification boundary. A stale journal total or
     // a standing (already delivered) flag must never trigger triage, an info card or its wake.
@@ -476,7 +490,7 @@ workflow(
         "flag-stuck-work",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
-          const sent = yield* Effect.promise(() => deliverNotice("stuck-work", coordinatorId, stuckNotice(found.stuck)));
+          const sent = yield* Effect.promise(() => deliverNotice("stuck-work", coordinatorId, stuckNotice(found.stuck), 1, { items: found.stuck }));
           return { ok: sent.ok === true };
         }),
       );
@@ -484,8 +498,9 @@ workflow(
     }
 
     // The owner gets a card only for main: a merge with no record, a red main, or a main that cannot be read. Everything else is a log row, with the triage verdict on it.
-    // Stuck work that could not be sent still opens the card, so it is not lost.
-    const carded = found.mainAlerts > 0 || !flagged || check.stuck === undefined;
+    // Stuck work the Coordinator was not told about still opens the card, so it is not lost.
+    const untold = [...found.lostNotices, ...(flagged ? [] : found.stuck)];
+    const carded = found.mainAlerts > 0 || untold.length > 0 || check.stuck === undefined;
     if (!carded) {
       yield* step(
         "log-info-stop",
@@ -507,9 +522,12 @@ workflow(
     }
 
     // Both delivery paths use the scan's evidence. Triage only supplies severity and a suggested action.
+    // The title is cut to fit the card, so what the owner must act on comes first: the fault on main, then the stopped work.
+    const named = untold.length > 0 ? `the Coordinator was not told: ${firstLines(untold)}` : "";
+    const what = (found.mainAlerts > 0 ? [deterministic, named] : [named, deterministic]).filter((part) => part !== "").join(". ");
     const title = triage.ok
-      ? `Watchdog [${triage.severity}, suggests ${triage.action}]: ${deterministic}`
-      : `Watchdog (triage unavailable): ${deterministic}`;
+      ? `Watchdog [${triage.severity}, suggests ${triage.action}]: ${what}`
+      : `Watchdog (triage unavailable): ${what}`;
     // Equal counts can describe different faults. Keep the full evidence out of the card.
     const fingerprint = alertFingerprint(deterministic, found.details, check.failureIds);
     const thread = yield* watchdogHelpers.resolveThread();

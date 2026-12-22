@@ -1,0 +1,229 @@
+"""What the watchdog does when its own message, or one of its own checks or sources, fails: it is told, and told once."""
+import unittest
+
+from harness_lib import WATCHDOG_END, WATCHDOG_SETUP, run_harness
+
+
+SETUP = WATCHDOG_SETUP + r"""
+reset();
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+fs.mkdirSync(opsDir, {recursive:true});
+setSendMode('ok');
+// T3 answers, holds no runs, and shows a Coordinator thread that never holds the watchdog's message.
+const T3_WORKS = `case "$1:$2" in
+  thread:show) echo '{"thread":{"id":"coord-thread","status":"idle"},"messages":[{"id":"m0","role":"user","text":"hello"}]}' ;;
+  workflow:*) : ;;
+  *) echo '[]' ;;
+esac`;
+const t3 = (body = T3_WORKS) => { process.env.WATCHDOG_T3_BIN = fakeBin('t3-'+Math.random(), body); };
+t3();
+const ledger = (streams, asks = "echo '[]'") => { process.env.WATCHDOG_LEDGER_BIN = fakeBin('ledger-'+Math.random(), `case "$2" in
+  workstreams) ${streams} ;;
+  asks) ${asks} ;;
+esac`); };
+ledger("echo '[]'");
+const stateFile = path.join(opsDir, 'watchdog-alerted.json');
+// Every notice sent so far is now older than the 30 minutes the watchdog waits for it to show up.
+const age = () => {
+  const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  for (const d of state.deliveries) d.sentAt -= 31 * 60_000;
+  fs.writeFileSync(stateFile, JSON.stringify(state));
+};
+// One scan: the titles of the cards it opened, and the messages the Coordinator's thread got.
+const scan = async () => {
+  const [cards, sent] = [asks.length, sends().length];
+  await runAsync(WD, {});
+  return {cards: asks.slice(cards).map(a => a.opts.title), messages: sends().slice(sent).filter(s => s.args[2] === 'coord-thread').map(s => s.stdin)};
+};
+const quiet = async (what, scans = 3) => {
+  for (let i = 1; i <= scans; i++) same(await scan(), {cards:[], messages:[]}, `${what}: scan ${i} after it says nothing`);
+};
+const has = (what, text, ...parts) => { for (const part of parts) if (!String(text).includes(part)) fail(`${what}: no ${JSON.stringify(part)} in ${JSON.stringify(text)}`); };
+const oneCard = (what, seen, ...parts) => { same(seen.cards.length, 1, `${what}: ${JSON.stringify(seen)}`); has(what, seen.cards[0], ...parts); };
+const oneMessage = (what, seen, ...parts) => { same([seen.cards.length, seen.messages.length], [0, 1], `${what}: ${JSON.stringify(seen)}`); has(what, seen.messages[0], ...parts); };
+// A thread that ended five hours ago and still owns an open ledger item.
+const idleOwner = (...items) => {
+  const db = path.join(tmpRoot, 'idle.sqlite');
+  if (!fs.existsSync(db)) makeT3Db(db, {threads:[{id:'idle-owner', ago:300}]});
+  process.env.WATCHDOG_T3_DB = db;
+  ledger(`echo '${JSON.stringify(items.map(name => ({name, pane:'t3:idle-owner'})))}'`);
+};
+const failedRun = (id) => fs.appendFileSync(t3ListFile, `${id}  failed  change  change x\n`);
+"""
+
+
+def scenario(name, body):
+    run_harness(name, SETUP + body + WATCHDOG_END)
+
+
+class LostNotices(unittest.TestCase):
+    def test_an_unsent_liveness_notice_opens_one_card(self):
+        scenario("lost-liveness", r"""
+idleOwner('parser-work');
+setSendMode('fail');
+oneCard('not sent', await scan(), 'the Coordinator was not told: ', 'parser-work stalled or is past its hold');
+await quiet('sends still fail');
+setSendMode('ok');
+await quiet('sends work again');
+idleOwner('parser-work', 'second-item');
+oneMessage('a new flag, sent', await scan(), 'second-item');
+setSendMode('fail');
+idleOwner('parser-work', 'second-item', 'third-item');
+oneCard('a new flag, not sent', await scan(), 'third-item stalled or is past its hold');
+""")
+
+    def test_an_unconfirmed_notice_is_sent_once_more_and_then_opens_one_card(self):
+        scenario("lost-unconfirmed", r"""
+failedRun('f0e1d2c3b4a5');
+oneMessage('sent', await scan(), 'run change f0e1d2c3 is failed');
+await quiet('inside the wait');
+age();
+const again = await scan();
+oneMessage('not confirmed', again, 'run change f0e1d2c3 is failed', 'not confirmed, so this may have cleared since');
+if (!/First sent \d{4}-\d\d-\d\dT[\d:.]+Z and not confirmed/.test(again.messages[0])) fail('the second message does not say when the first was sent: '+again.messages[0]);
+await quiet('inside the second wait');
+age();
+oneCard('not confirmed twice', await scan(), 'the Coordinator was not told: ', 'run change f0e1d2c3 is failed');
+age();
+await quiet('after the card');
+failedRun('aa11bb22cc33');
+oneMessage('another run', await scan(), 'run change aa11bb22 is failed');
+""")
+
+    def test_an_unconfirmed_liveness_notice_opens_a_card_only_while_the_item_is_stalled(self):
+        for name, still in (("standing", True), ("cleared", False)):
+            with self.subTest(name):
+                scenario("lost-liveness-" + name, r"""
+idleOwner('parser-work');
+oneMessage('sent', await scan(), 'parser-work');
+age();
+oneMessage('sent again', await scan(), 'parser-work');
+if (!STILL) ledger("echo '[]'");
+age();
+const last = await scan();
+if (STILL) oneCard('not confirmed twice', last, 'parser-work stalled or is past its hold');
+else same(last, {cards:[], messages:[]}, 'the item is gone');
+await quiet('after it');
+""".replace("STILL", str(still).lower()))
+
+    def test_a_retry_that_cannot_be_sent_opens_the_card_at_once(self):
+        scenario("lost-retry", r"""
+failedRun('f0e1d2c3b4a5');
+await scan();
+age();
+setSendMode('fail');
+oneCard('the retry was not sent', await scan(), 'run change f0e1d2c3 is failed');
+age();
+await quiet('after the card');
+""")
+
+    def test_an_unconfirmed_card_notice_opens_nothing(self):
+        """A card about a card would loop."""
+        scenario("lost-card-notice", r"""
+await runWithMainFault();
+age();
+await quiet('the card notice was not confirmed');
+""")
+
+    def test_a_card_names_the_main_fault_first_and_the_unsent_lines_after(self):
+        scenario("lost-with-main", r"""
+setSendMode('fail');
+await runWithMainFault({stuck:['stalled thread one']});
+const {title} = asks.at(-1).opts;
+has('card', title, MAIN_FAULT, 'the Coordinator was not told: stalled thread one');
+same(title.indexOf(MAIN_FAULT) < title.indexOf('stalled thread one'), true, 'the main fault comes first');
+""")
+
+    def test_a_card_title_keeps_whole_lines_and_counts_the_rest(self):
+        run_harness("first-lines", r"""
+runScenario(async () => {
+  const {firstLines} = watchdogMod;
+  for (const [lines, want] of [
+    [['one', 'two'], 'one; two'],
+    [['a'.repeat(100), 'b'.repeat(100), 'c'], 'a'.repeat(100) + '; and 2 more'],
+    [['a'.repeat(200)], 'a'.repeat(160)],
+    [['a'.repeat(200), 'b'], 'a'.repeat(160) + '; and 1 more'],
+  ]) same(firstLines(lines), want, lines.map(l => l.length).join('+'));
+  console.log(JSON.stringify({ok:true}));
+});
+""")
+
+
+class BrokenWatchdog(unittest.TestCase):
+    def test_a_broken_check_is_told_once_until_it_works_again(self):
+        scenario("broken-check", r"""
+await quiet('all checks work', 1);
+for (const round of ['first failure', 'failure after a good read']) {
+  process.env.WATCHDOG_T3_LIST_FILE = path.join(tmpRoot, 'absent-list');
+  oneMessage(round, await scan(), 'a watchdog check does not work: `t3 workflow list` failed');
+  await quiet(round);
+  process.env.WATCHDOG_T3_LIST_FILE = t3ListFile;
+  await quiet('the check works again', 1);
+}
+""")
+
+    def test_a_source_that_cannot_be_read_is_told_once_until_it_can(self):
+        scenario("broken-source", r"""
+for (const round of ['first failure', 'failure after a good read']) {
+  ledger('exit 1');
+  oneMessage(round, await scan(), 'the watchdog cannot read a source, so stuck work there is not seen: ledger');
+  await quiet(round);
+  ledger("echo '[]'");
+  await quiet('the source is back', 1);
+}
+""")
+
+    def test_many_unreadable_threads_are_one_line_and_a_skipped_one_is_not_told_again(self):
+        scenario("broken-threads", r"""
+process.env.WATCHDOG_T3_DB = path.join(tmpRoot, 'absent.sqlite'); // no database: each thread is read with `thread show`
+process.env.STEWARD_WATCHDOG_THREADS = '0'; // the stall check reads only the database
+const unreadable = (test) => t3(`[ "$1:$2" = thread:show ] && { ${test}; } && exit 2; ` + T3_WORKS);
+const own = (...items) => ledger(`echo '${JSON.stringify(items.map(([name, ...threads]) => ({name, pane:'t3:'+threads[0], conversation:threads[1] ?? threads[0]})))}'`);
+unreadable('true');
+own(...[1,2,3,4,5,6,7].map(n => ['item-'+n, 'owner-'+n]));
+const seven = await scan();
+oneMessage('seven threads', seven, 'the watchdog cannot read 7 owner threads', 'item-1:', 'item-5:', '; and 2 more in the log');
+same(seven.messages[0].includes('item-6'), false, 'only five are named');
+await quiet('the same seven');
+own(['item-1', 'owner-1']);
+await quiet('the other items are gone');
+// Its second thread is live, so the scan never gets to the unreadable one: nothing was learned about it.
+t3(`case "$*" in *owner-live*) echo '{"thread":{"id":"owner-live","activeRunId":"r"}}'; exit 0 ;; *owner-1*) exit 2 ;; esac; ` + T3_WORKS);
+own(['item-1', 'owner-live', 'owner-1']);
+await quiet('the unreadable thread was not tried', 2);
+own(['item-1', 'owner-1']);
+await quiet('and is still unreadable');
+own(['item-2', 'owner-1']);
+oneMessage('the same thread for another item', await scan(), 'the watchdog cannot read 1 owner thread,', 'item-2:');
+own();
+await quiet('the item is gone', 1);
+own(['item-2', 'owner-1']);
+oneMessage('the item is back', await scan(), 'item-2:');
+""")
+
+    def test_a_scheduled_clear_that_keeps_being_skipped_is_told_once(self):
+        scenario("clear-stalled", r"""
+const row = (ago, skips) => ({utc:iso(ago), workflow:'coordinator-clear', run:'r'+skips, outcome:'coordinator-clear-stalled-failed', consecutiveSkips:skips, reason:'busy', detail:`${skips} consecutive coordinator-clear skips without a clear (last reason: busy)`});
+writeJsonl(wfLog, [row(5000, 3)]);
+oneMessage('three skips', await scan(), "the Coordinator's scheduled clear is stuck: 3 skips in a row (last reason: busy)");
+await quiet('the same row');
+fs.appendFileSync(wfLog, JSON.stringify({utc:iso(1000), workflow:'change', run:'r9', stage:'build', outcome:'turn-failed'}) + '\n');
+await quiet('any other failed row stays in the log', 1);
+""")
+
+
+class MainFaultCard(unittest.TestCase):
+    def test_the_scan_is_on_disk_before_the_card_and_the_card_offers_its_three_choices(self):
+        scenario("main-fault-card", r"""
+let seenAtAsk;
+script.answer = () => { seenAtAsk = scans().map(r => r.outcome); return 'ack'; };
+await runWithMainFault();
+same(seenAtAsk.length > 0, true, 'a scan row is on disk when the owner is asked');
+const {choices} = asks[0].opts;
+same(choices.map(c => c.value), ['ack', 'investigate', 'disable-all'], 'choices');
+same(choices.filter(c => c.requireReason === true).map(c => c.value), ['investigate'], 'investigate needs a reason');
+""")
+
+
+if __name__ == "__main__":
+    unittest.main()

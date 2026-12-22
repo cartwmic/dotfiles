@@ -84,7 +84,8 @@ same([scan.sourceErrors,scan.details], [1,'source-error thread-read ledger:waiti
 const triage = script.journal['semantic-triage'];
 same([triage.severity,triage.action], ['info','ack'], 'informational triage');
 same(result.outcome, 'info-logged', 'ledger timeout alone');
-same([asks.length,sends().length-before], [0,0], 'no cards or notices');
+told('ledger timeout alone', 'cannot read 1 owner thread, so a stall there is not seen: ledger:waiting: thread show timed out');
+same([asks.length,sends().length-before], [0,1], 'one message and no card');
 """ + WATCHDOG_END)
 
     def test_alert_fingerprint_uses_only_the_scan_summary_and_unordered_details(self):
@@ -105,7 +106,7 @@ console.log(JSON.stringify({ok:true}));
         run_harness("watchdog-run-id-prefix", r"""
 const {newStuckRuns} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
 const identify = id => {
-  const found = {crashedRuns:0, details:[]};
+  const found = {crashedRuns:0, details:[], stuck:[]};
   newStuckRuns([{id,name:'change',status:'failed',pauses:'1',detail:'same failure'}], {runs:{}}, found);
   return {details:found.details, id:found.failureIds[0], fingerprint:watchdogMod.alertFingerprint('one failed run', found.details, found.failureIds)};
 };
@@ -214,10 +215,12 @@ runScenario(async () => {
   const {watchdogPaths} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
   const paths = watchdogPaths('', '');
   fs.mkdirSync(path.dirname(paths.alertedPath), {recursive:true});
-  const scan = async (fresh, ongoing, why) => {
+  const scan = async (fresh, ongoing, why, source) => {
     const found = await watchdogMod.scanCandidates(Date.now());
     const told = found.details.filter(d => d.startsWith('source-error ')).length;
     same([found.sourceErrors, told, found.ongoingSourceErrors], [fresh, fresh, ongoing], why);
+    const lines = found.stuck.map(line => /^the watchdog cannot read (?:a source|\d+ owner threads?), so .*?: (\S+)/.exec(line)?.[1]).filter(Boolean);
+    same(lines, fresh ? [source] : [], why+': what the Coordinator is told');
   };
   const ledger = body => { process.env.WATCHDOG_LEDGER_BIN = fakeBin('ledger-'+Math.random(), body); };
   const owner = `case "$2" in
@@ -227,24 +230,24 @@ runScenario(async () => {
   process.env.WATCHDOG_T3_DB = path.join(tmpRoot, 'broken.sqlite');
   fs.writeFileSync(process.env.WATCHDOG_T3_DB, 'not a database');
   ledger(owner);
-  await scan(1, 1, 'one thread under two names is one error');
+  await scan(1, 1, 'one thread under two names is one error', 'ledger:work:');
   await scan(0, 1, 'the same error again');
   ledger('exit 1');
-  await scan(1, 2, 'a failed ledger is new, and hides the thread without clearing it');
+  await scan(1, 2, 'a failed ledger is new, and hides the thread without clearing it', 'ledger:');
   ledger(owner);
   await scan(0, 1, 'the ledger is back, the thread is still unreadable');
   ledger('[ "$2" = workstreams ] || exit 1; echo "[]"');
-  await scan(1, 2, 'failed asks clear nothing');
+  await scan(1, 2, 'failed asks clear nothing', 'ledger-asks:');
   fs.writeFileSync(paths.openItemsPath, '{');
   ledger('echo "[]"');
-  await scan(1, 2, 'failed gates clear only what was read');
+  await scan(1, 2, 'failed gates clear only what was read', 'open-gates:');
   process.env.STEWARD_WATCHDOG_LIVENESS = '0';
   await scan(0, 2, 'a check that is off clears nothing');
   delete process.env.STEWARD_WATCHDOG_LIVENESS;
   fs.writeFileSync(paths.openItemsPath, '{"items":{}}');
   await scan(0, 0, 'a good read clears them');
   ledger(owner);
-  await scan(1, 1, 'and the next failure is told again');
+  await scan(1, 1, 'and the next failure is told again', 'ledger:work:');
   console.log(JSON.stringify({ok:true}));
 });
 """)
@@ -345,7 +348,7 @@ const tick = async (fields, severity='critical', action='investigate') => {
   return {outcome:result.outcome, cards:asks.length-opened, sent:sends().slice(sent), row:wdRows().slice(rows).at(-1)};
 };
 // Vague signals: a row with the verdict on it, however bad triage thinks it is.
-const vague = {workflowFailures:1, crashedRuns:1, traceErrors:1, errorsLastHour:9, sourceErrors:1, readbackFailures:1, planeSyncFailures:1};
+const vague = {workflowFailures:1, crashedRuns:1, traceErrors:1, errorsLastHour:9, sourceErrors:1, readbackFailures:1, livenessFlagged:1};
 for (const [field, count] of Object.entries(vague)) for (const severity of ['info','warn','critical']) {
   const t = await tick({[field]:count, details:field+' fault'}, severity);
   same([t.outcome,t.cards,t.sent.length], ['info-logged',0,0], field+' '+severity);
@@ -436,7 +439,8 @@ const tick = async detail => {
 const a = await tick('private-first'), b = await tick('private-second');
 same([a.details,b.details], Array(2).fill('run change aa11bb22 is failed'), 'identical public evidence');
 same(a.failureIds[0] === b.failureIds[0], false, 'distinct states');
-same([asks.length,sends().length-before], [0,0], 'no card and no notice');
+same([a.stuck,b.stuck], Array(2).fill(['run change aa11bb22 is failed']), 'each state is told');
+same([asks.length,sends().length-before], [0,2], 'one message per state and no card');
 same(JSON.stringify([a,b,logRows(),sends().slice(before)]).includes('private-'), false, 'private details stay local');
 """ + WATCHDOG_END)
 
