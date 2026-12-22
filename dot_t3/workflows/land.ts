@@ -51,7 +51,7 @@ function clients(p: Payload) {
     const record = readRecord(p.repo, item.pr);
     const reasons = openReasons(record, item.head, item.intent.sha256, loadSeatModels().reviewers);
     if (!record) return reasons;
-    for (const [id, mark] of Object.entries(record.marks)) if (mark.card) {
+    for (const [id, mark] of Object.entries(record.marks)) if (mark.card && mark.mark !== "fixed") {
       await approved(mark.card, markQuestion(record, id, mark)).catch(error => reasons.push(id + ": " + error.message));
     }
     // The owner approved this work, so only the owner can say it still fits. The lead does on personal work.

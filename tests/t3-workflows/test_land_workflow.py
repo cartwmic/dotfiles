@@ -711,7 +711,7 @@ assert.equal(one.sends.length,1); assert.equal(one.sends[0].thread,'lead-thread'
 assert.match(one.sends[0].body,new RegExp('1 findings to mark, 1 serious\\. Not finished: '+second.name+'.*change settle 7'));
 assert.equal(fs.statSync(path.join(dir,'reviews',repo.replace('/','-')+'-7.json')).mode&0o777,0o600);
 const brief=one.agents[0].brief;
-for(const text of ['line-2: 2. Include the second file.','exclusion-1: No renames.','diff '+base+' '+head,'It may break one of the owner']) assert(brief.includes(text),text);
+for(const text of ['replace those in your seat file and in the shared reviewer brief','line-2: 2. Include the second file.','exclusion-1: No renames.','diff '+base+' '+head,'It may break one of the owner']) assert(brief.includes(text),text);
 assert(brief.indexOf('what would break for a user')<brief.indexOf('what could be deleted')&&brief.indexOf('what could be deleted')<brief.indexOf('3. rows'));
 await reject('',new RegExp(second.name+' has not finished; 1-'+first.name+'-1 is not marked'),[7],'',{change:null});
 // Again: only the reviewer that did not finish.
@@ -727,7 +727,26 @@ assert.match(cli('settle','7',id,'declined','It is meant to.'),/Add --owner[^]*i
 assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
 assert.match(cli('settle','7',id,'declined','It is meant to.','--owner'),/Asked the owner: card risk/);
 await reject('',/Await owner decision risk/,[7],'',{change:null});
-decision('risk',JSON.parse(fs.readFileSync(file('decision'))),'approve','yes');
+const ask=JSON.parse(fs.readFileSync(file('decision')));
+decision('risk',ask,'reject','no');
+// The owner's "no" stands until the finding is fixed or the owner says yes.
+for(const kind of ['declined','follow-up']) assert.throws(()=>cli('settle','7',id,kind,'It is meant to.'),/The owner was asked about .*--owner/);
+await reject('',/answered owner card/,[7],'',{change:null});
+sql("DELETE FROM transcript WHERE event->>'$.id'='risk'");
+decision('risk',ask,'approve','yes');
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+""")
+
+    def test_a_finding_the_owner_refused_can_be_fixed(self):
+        self.journey(r"""
+reviewed(7,marked('declined',{card:'risk'}));
+const id='1-'+first.name+'-1';
+decision('risk',R.markQuestion(readRecord(repo,7),id,mark('declined')),'reject','no');
+await reject('',/answered owner card/,[7],'',{change:null});
+cli('settle','7',id,'fixed');
+await reject('',/marked fixed but not rechecked/,[7],'',{change:null});
+assert.throws(()=>cli('settle','7',id,'declined','It is meant to.'),/The owner was asked about .*--owner/,'fixed does not forget the card');
+assert.equal((await review()).outcome,'reviewed');
 assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
 """)
 

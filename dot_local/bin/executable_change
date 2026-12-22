@@ -88,7 +88,7 @@ function settle() {
   const [id, mark, reason = "", ...extra] = rest.filter(word => word !== "--owner");
   if (id) {
     if (extra.length || (owner && mark === "fixed")) throw Error('Use change settle <pr> <finding-id> fixed|declined|follow-up ["reason"] [--owner]');
-    const given = { mark, reason, at: new Date().toISOString(), card: "" };
+    const given = { mark, reason, at: new Date().toISOString(), card: owner ? "asking" : "" };
     // Check the mark before a card opens for it.
     addMark(record, id, given);
     if (owner) {

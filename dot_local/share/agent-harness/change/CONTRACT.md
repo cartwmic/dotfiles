@@ -67,7 +67,9 @@ starts the `review` workflow for that exact head.
 `change settle 42 <finding-id> fixed`, or with `declined "<reason>"` or
 `follow-up "<reason>"`. Add `--owner` when a declined or follow-up finding
 is a serious risk or changes something the owner approved. That opens an
-owner card, and `land` waits for its approval.
+owner card, and `land` waits for its approval. From then on, declining that
+finding or leaving it for a follow-up always needs `--owner`. Marking it
+`fixed` does not, because a fix is rechecked.
 
 After a fix, run `change review 42` again. Reviewers that finished an
 earlier round under the same approved text read only the diff since then

@@ -4,6 +4,7 @@ import type { Intent } from "./intent.ts";
 
 export type Marking = "fixed" | "declined" | "follow-up";
 // `round` is the number of rounds there were when the lead marked it. A fix needs a later round.
+// `card` is the last owner card for the finding. A fix keeps it but does not wait for its answer.
 export type Mark = { mark: Marking; reason: string; at: string; round: number; card: string };
 export type Finding = {
   id: string; round: number; reviewer: string; key: string; where: string; breaks: string; serious: boolean;
@@ -71,7 +72,9 @@ export function addMark(record: ReviewRecord, id: string, mark: Omit<Mark, "roun
   if (!record.findings.some(item => item.id === id)) throw Error("No finding " + id);
   if (!["fixed", "declined", "follow-up"].includes(mark.mark)) throw Error("Mark " + id + " fixed, declined or follow-up");
   if (mark.mark !== "fixed" && !mark.reason.trim()) throw Error("Give a reason to mark " + id + " " + mark.mark);
-  return { ...record, marks: { ...record.marks, [id]: { ...mark, round: record.rounds.length } } };
+  const asked = record.marks[id]?.card;
+  if (asked && !mark.card && mark.mark !== "fixed") throw Error("The owner was asked about " + id + ". Mark it fixed, or add --owner to ask again");
+  return { ...record, marks: { ...record.marks, [id]: { ...mark, card: mark.card || asked || "", round: record.rounds.length } } };
 }
 
 // Every reason the review is not complete for this head. What the reviewers thought of the work is not one.
