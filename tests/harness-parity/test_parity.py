@@ -584,11 +584,11 @@ class Providers(unittest.TestCase):
         self.providers["hidden-text with spaces"] = claude
         self.assertEqual(self.compare(), [("a set-up with an unusual name", "separate set-up")])
 
-    def test_other_harnesses_and_the_macs_proxy_set_up_are_not_separate_claude_set_ups(self):
+    def test_another_codex_is_fine_and_the_retired_proxy_set_up_is_not(self):
         self.providers["my-codex"] = {"driver": "codex"}
         self.providers["claude-hub"] = {"driver": "claudeAgent"}
-        self.assertEqual(self.compare(linux=False), [])
-        self.assertEqual(self.compare(), [("claude-hub", "separate set-up")])
+        for profile, linux in (("personal", True), ("personal", False), (POD, True)):
+            self.assertEqual(self.compare(profile, linux), [("claude-hub", "separate set-up")], (profile, linux))
 
     def test_all_ordinary_seats_and_reviewers_must_use_enabled_defaults(self):
         self.providers["other"] = dict(driver="codex", enabled=True)
@@ -740,8 +740,7 @@ class Installation(unittest.TestCase):
         """What the pull request check says about the settings that `source` writes into T3 on one kind of machine."""
         home = self.scratch_home(POD if pod else "personal", source)
         script = home.chezmoi("execute-template", "--override-data", json.dumps({"chezmoi": {"os": system}}), stdin=(source / SETTINGS).read_text())
-        linux = system == "linux"
-        return [(f["harness"], f["item"]) for f in hp.set_up_failures(home.profile, hp.written_set_ups(script), linux=linux)]
+        return [(f["harness"], f["item"]) for f in hp.set_up_failures(home.profile, hp.written_set_ups(script))]
 
     def test_example_7_a_separate_claude_set_up_fails_the_pull_request_check_and_is_named(self):
         """Someone adds a separate Claude set-up again, and the check of the pull request fails."""

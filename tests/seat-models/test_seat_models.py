@@ -235,7 +235,7 @@ class CommandTest(ScratchFile):
         before = self.file.read_bytes()
         for args in (["--model", "claude-opus-5-5", "--instance", "claudeAgent", "--effort", "high"],    # model changes
                      ["--model", "claude-sonnet-5-5", "--instance", "claudeAgent", "--effort", "xhigh"],  # effort changes
-                     ["--model", "claude-sonnet-5-5", "--instance", "claude-hub", "--effort", "high"]):  # instance changes
+                     ["--model", "claude-sonnet-5-5", "--instance", "codex", "--effort", "high"]):  # instance changes
             with self.subTest(args):
                 r = run_cli(["set", "lead"] + args, self.file)
                 self.assertEqual(r.returncode, 1, r.stdout)

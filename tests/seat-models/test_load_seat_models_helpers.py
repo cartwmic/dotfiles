@@ -51,13 +51,13 @@ class HelpersWithTheRealPolicyTest(unittest.TestCase):
         return run_calls([{"fn": fn, "args": list(args)} for fn, *args in calls], POLICY)
 
     def test_every_hand_made_instance_maps_to_its_harness(self):
-        cases = [("harnessOfInstance", i) for i in ["claudeAgent", "claude-hub", "codex", "codex-hub", "pi", "antigravity"]]
+        cases = [("harnessOfInstance", i) for i in ["claudeAgent", "codex", "codex-hub", "pi", "antigravity"]]
         got = [r["ok"] for r in self.call(*cases)]
-        self.assertEqual(got, ["claude", "claude", "codex", "codex", "pi", "antigravity"])
+        self.assertEqual(got, ["claude", "codex", "codex", "pi", "antigravity"])
 
     def test_retired_instances_have_no_harness(self):
         retired = ("seat-lead", "seat-reviewer", "seat-builder", "seat-computer",
-                   "coordinator", "seat-scout", "seat-homelab-chat", "claude-judge",
+                   "coordinator", "seat-scout", "seat-homelab-chat", "claude-judge", "claude-hub",
                    "agy-seat-lead", "pi-seat-builder", "codex-seat-scout", "cursor-seat-reviewer",
                    "seat-lead-codex", "seat-builder-codex")
         got = self.call(*[("harnessOfInstance", instance) for instance in retired])

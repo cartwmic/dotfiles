@@ -236,7 +236,6 @@ def compare_parity(manifest, profile, expected, actual, skills, seats):
 
 
 CLAUDE = "claudeAgent"  # the one Claude set-up in T3
-HUB = "claude-hub"  # the personal Mac's Claude over the proxy: a test switch of its own (t3Hub), so no second set-up of a role
 PROVIDERS = ".t3/userdata/settings.json"
 MODELS = ".config/agent-harness/seat-models.json"
 FLEET = Path(".claude/fleet")  # settings files of the separate Claude set-ups; only the work computer still has them
@@ -257,15 +256,15 @@ def provider_snapshot(provider):
                 window=config.get("autoCompactWindow"), setup_mode=config.get("setupMode"), env=names)
 
 
-def separate_set_ups(instances, *, linux):
+def separate_set_ups(instances):
     """The names of the set-ups that must not exist: every Claude one besides the shared one, and the old ones of any harness."""
     return [name for name, inst in sorted(instances.items())
-            if name != CLAUDE and (OLD_SET_UP.fullmatch(name) or inst["driver"] == CLAUDE and (linux or name != HUB))]
+            if name != CLAUDE and (OLD_SET_UP.fullmatch(name) or inst["driver"] == CLAUDE)]
 
 
-def set_up_failures(profile, instances, *, linux):
+def set_up_failures(profile, instances):
     """Name each one, so a person can find it. An odd name could hold anything, so it is not copied into the record."""
-    for name in separate_set_ups(instances, linux=linux):
+    for name in separate_set_ups(instances):
         label = name if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) else "a set-up with an unusual name"
         yield failure("t3", profile, label, "separate set-up", "T3 has one Claude set-up, claudeAgent; take this one out")
 
@@ -338,7 +337,7 @@ def compare_t3_instances(profile, instances, models, *, linux):
         elif key == "codex":
             # T3 uses the existing home when setupMode is omitted.
             check(inst["setup_mode"] != "managed", key, "setupMode", "managed Codex ignores ~/.codex")
-    failures.extend(set_up_failures(profile, instances, linux=linux))
+    failures.extend(set_up_failures(profile, instances))
     return failures
 
 

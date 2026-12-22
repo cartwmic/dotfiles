@@ -130,7 +130,6 @@ export function isLeadJob(workflow: string): boolean {
 // HandMadeAgreementTest keeps the supported instances in sync with the command.
 const HAND_MADE: Map<string, string> = new Map([
   ["claudeAgent", "claude"],
-  ["claude-hub", "claude"],
   ["codex", "codex"],
   ["codex-hub", "codex"],
   ["pi", "pi"],
