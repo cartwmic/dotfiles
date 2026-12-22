@@ -31,6 +31,32 @@ LOCATION = {
     "create_issue": ("scope", "projectId"),
     "comment_on_issue": ("url", "key", "projectId"),
 }
+NO_WAY = 'has no logged way past: say it in other words, or ask a person to start the harness with T3_TEXT_LEAK_OFF="reason".'
+COMMENT = "public-text-check --repo {0} --file comment=F && gh %s comment N --repo {0} --body-file F"
+# tool: what to do about a false hit, and the command for it. The shell rules (bash_rules.py) let the command run, and its skip is logged. {0} is the repository.
+RETRY = {
+    "pull_request_create": ("T is the title and F a file with the body, not empty. In the checkout of the branch, with --base and --draft added if the call had them, run",
+                            "pr-open --repo {0} --title T --body-file F"),
+    "pull_request_update": ("Send labels, reviewers and state on their own. The title or body of a closed or merged pull request " + NO_WAY + " For an open one, T is the title "
+                            "and F a file with the body, both as they should be after the edit, not empty. Run", "pr-open --edit N --repo {0} --title T --body-file F"),
+    "pull_request_respond": ("If the call had `resolved`, send it again without the text. Then post the text from a file F as a comment; for a review thread, name its file and line in the text. Run",
+                             COMMENT % "pr"),
+    "pull_request_review": ("Send the review again without the blocked text: the verdict, the other line comments, and a neutral summary if none is left (GitHub wants one unless you approve). "
+                            "Leave that out if the text was all there was to a plain comment. Then post the text from a file F as a comment; for a line comment, name its file and line in the text. Run",
+                            COMMENT % "pr"),
+    "create_issue": ("T is the title and F a file with the body, not empty. With --label and --assignee added if the call had them, run", "issue-open --repo {0} --title T --body-file F"),
+    "comment_on_issue": ("F is a file with the text. Run", COMMENT % "issue"),
+}
+
+
+def way_past(call, repo):
+    """What the agent does about a false hit."""
+    if call.tool == "pull_request_create" and call.args.get("private"):
+        return "A false hit: a private pull request " + NO_WAY
+    what, command = RETRY[call.tool]
+    if repo == UNKNOWN_REPO:
+        what, repo = "text for any place but GitHub " + NO_WAY + " On GitHub: " + what, "OWNER/REPO"
+    return 'A false hit: %s\n  PUBLIC_TEXT_SKIP="reason" %s' % (what, command.format(repo))
 
 
 def slug_of(address):
@@ -103,6 +129,6 @@ def check(call):
     if status != 1:
         raise CheckBroken("public-text-check could not check the text (exit %d; its log says why)" % status)
     hits = [origins[surface][int(number) - 1] + (name,) for surface, number, name in re.findall(r"^  (commit|comment):(\d+): (.+)$", err, re.M)]
-    refusal = ("It would be public and holds a private detail or a key:\n%s\nfix: take the key out, or say it in plain words, and send it again. A false hit: post it with "
-               "`pr-open`, `issue-open` or `gh` and PUBLIC_TEXT_SKIP=\"reason\", which is logged." % "\n".join("  %s line %d: %s" % hit for hit in hits))
+    refusal = "It would be public and holds a private detail or a key:\n%s\nfix: take the key out, or say it in plain words, and send it again.\n%s" % (
+        "\n".join("  %s line %d: %s" % hit for hit in hits), way_past(call, repo))
     return refusal, {**details, "matched": [{"field": f, "line": n, "class": c} for f, n, c in hits]}

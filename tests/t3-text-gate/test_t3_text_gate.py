@@ -18,6 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
+import hooks_render  # noqa: E402
 import public_text_table  # noqa: E402
 import source_slice  # noqa: E402
 
@@ -152,7 +153,7 @@ class Refusals(Gate):
                         args = with_text(args, field, "First line.\r\nThe key is %s here." % KEY)
                     for refusal in self.call(harness, tool, args):
                         self.assertEqual(re.findall(r"^  (.+) line 2: key or token$", refusal, re.M), fields)
-                        self.assertRegex(refusal, r"A false hit: post it with `pr-open`, `issue-open` or `gh` and PUBLIC_TEXT_SKIP=.*reason.*, which is logged")
+                        self.assertRegex(refusal, r'A false hit: .+\n  PUBLIC_TEXT_SKIP="reason" \S')
                         row = self.rows()[-1]
                         self.assertEqual((row["action"], row["rule"], row["tool"], row["harness"]), ("refuse", "t3-text-leak", tool, harness))
                         self.assertEqual(row["matched"], [{"field": field, "line": 2, "class": "key or token"} for field in fields])
@@ -270,6 +271,135 @@ class OffSwitch(Gate):
         self.assertEqual(self.call("claude", "create_issue", {"title": CLEAN}, T3_TEXT_HEADER_OFF="x"), [None])
         both = self.call("claude", "create_issue", {"title": KEY})[0]
         self.assertTrue("t3-text-leak" in both and "t3-text-header" in both)
+
+
+# A stand-in for GitHub that writes down each post: the words of the command, with the text of a file in place of its name. pr-open and issue-open post through it too.
+POSTING_GH = """#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+if ".private" in args:
+    print("false")
+elif args[:2] == ["repo", "view"]:
+    print("main")
+elif args[-2:] == ["--jq", '.state + " " + (.merged | tostring) + " " + .head.sha']:
+    print("open false abc")
+else:
+    words = [open(w).read() if before == "--body-file" else "body=" + open(w[6:]).read() if w.startswith("body=@") else w for before, w in zip([""] + args, args)]
+    with open(os.path.join(os.environ["HOME"], "posts"), "a") as f:
+        f.write(json.dumps(words) + "\\n")
+    print("https://github.com/acme/public/%s/5" % ("issues" if args[0] == "issue" else "pull"))
+"""
+
+
+class Retry(Gate):
+    """The command a refusal gives for a false hit is taken from the refusal, filled in, and run through the real shell hook, the real pr-open or issue-open and the real checker."""
+
+    WORD = "AsiaPacificTimeZones".upper()  # not a key; it is as long as an AWS key id and all capitals
+    TITLE, TEXT, OTHER = "Rename " + WORD, "Why " + WORD + " is renamed.", "The description as it is now."
+
+    def setUp(self):
+        super().setUp()
+        self.remote("https://github.com/acme/public.git")
+        git = lambda *a: subprocess.run(["git", "-C", str(self.work), "-c", "user.name=a", "-c", "user.email=a@example.test", *a], check=True, capture_output=True)
+        subprocess.run(["git", "init", "-q", "--bare", str(self.home / "remote.git")], check=True)
+        git("config", "url.%s.pushInsteadOf" % (self.home / "remote.git"), "https://github.com/acme/public.git")
+        git("checkout", "-q", "-b", "main")
+        git("commit", "-q", "--allow-empty", "-m", "base")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+        git("checkout", "-q", "-b", "topic")
+        git("commit", "-q", "--allow-empty", "-m", "topic")
+        for name, text in (("gh", POSTING_GH), ("known-limits-check", "#!/bin/sh\nexit 0\n"), ("claims", '#!/bin/sh\ncat "$2"\n'),
+                           ("pr-body-check", '#!/bin/sh\nwhile [ $# -gt 0 ]; do case $1 in --body-file) f=$2;; --claims-out) cat "$f" > "$2";; esac; shift; done\n')):
+            (self.home / "bin" / name).write_text(text)
+            (self.home / "bin" / name).chmod(0o755)
+        for name in ("pr-open", "issue-open"):
+            shutil.copy(ROOT / "dot_local/bin" / ("executable_" + name), self.home / "bin" / name)
+        shutil.copy(self.checker, self.home / "bin/public-text-check")
+        self.rules = self.home / "shell-hooks"
+        shutil.copytree(hooks_render.hooks_dir("personal"), self.rules)
+        (self.rules / "profile").write_text("personal\n")
+        (self.rules / "container").write_text("true\n")  # with a claims command, so that the rule for a new issue is on
+        (self.home / "coordinator/src/claims").mkdir(parents=True)
+        (self.home / "coordinator/src/claims/cli.ts").write_text("")
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_TEXT_", "PUBLIC_TEXT_", "XDG_", "AGENT_HARNESS_", "GH_", "LAND_"))}
+        self.env.update(HOME=str(self.home), PATH="%s:%s" % (self.home / "bin", os.environ["PATH"]), KNOWN_LIMITS_CHECK=str(self.home / "bin/known-limits-check"),
+                        AGENT_HARNESS_COORDINATOR_REPO=str(self.home / "coordinator"))
+
+    def shell_refusal(self, command):
+        payload = json.dumps({"tool_name": "Bash", "cwd": str(self.work), "tool_input": {"command": command}})
+        done = subprocess.run([sys.executable, str(self.rules / "refuse_pattern_kill.py")], input=payload, capture_output=True, text=True, env=self.env, cwd=self.work, timeout=60)
+        self.assertIn(done.returncode, (0, 2), done.stderr)
+        return done.stderr if done.returncode == 2 else None
+
+    def lines(self, path):
+        return [json.loads(line) for line in (self.home / path).read_text().splitlines()] if (self.home / path).exists() else []
+
+    def retry(self, tool, args, text, title=None, more=""):
+        """Send the call, take the command from its refusal, fill it in, run it. Returns the words of the one post."""
+        for path in ("posts", ".local/state/public-text-check/log.jsonl"):
+            (self.home / path).unlink(missing_ok=True)
+        (self.refusal,) = self.call("claude", tool, args)
+        commands = re.findall(r"^  (PUBLIC_TEXT_SKIP=.+)$", self.refusal, re.M)
+        self.assertEqual(len(commands), 1, "the refusal gives no command: " + self.refusal)
+        (self.home / "text").write_text(text)
+        command = commands[0] + more
+        for word, value in (("N", "5"), ("F", str(self.home / "text")), ("T", "'%s'" % title)):
+            command = re.sub(r"(?<![\w-])%s(?!\w)" % word, lambda _: value, command)
+        self.assertIsNone(self.shell_refusal(command), command)
+        self.assertEqual(self.lines("posts"), [])
+        done = subprocess.run(["sh", "-c", command], capture_output=True, text=True, env=self.env, cwd=self.work, timeout=60)
+        self.assertEqual(done.returncode, 0, command + done.stderr)
+        self.assertEqual([r["outcome"] for r in self.lines(".local/state/public-text-check/log.jsonl")], ["refused", "skipped"])  # the T3 call, then the retry
+        (post,) = self.lines("posts")
+        return post
+
+    def test_a_pull_request_and_an_issue(self):
+        post = self.retry("pull_request_create", {"title": self.TITLE, "body": self.TEXT, "draft": True, "base": "main"}, self.TEXT, self.TITLE, " --base main --draft")
+        self.assertIn("with --base and --draft added if the call had them", self.refusal)
+        self.assertEqual(post, ["pr", "create", "--repo", "acme/public", "--base", "main", "--head", "topic", "--title", self.TITLE, "--body-file", self.TEXT, "--draft"])
+        for args in ({"title": self.TITLE}, {"title": self.TITLE, "body": self.TEXT}):
+            post = self.retry("create_issue", {**args, "labels": ["bug"]}, args.get("body", self.OTHER), self.TITLE, " --label bug")
+            self.assertEqual(post, ["issue", "create", "--repo", "acme/public", "--title", self.TITLE, "--body-file", args.get("body", self.OTHER), "--label", "bug"])
+
+    def test_an_edit_of_the_title_the_body_or_both(self):
+        for args in ({"title": self.TITLE}, {"body": self.TEXT}, {"title": self.TITLE, "body": self.TEXT}):
+            title, body = args.get("title", "The title as it is"), args.get("body", self.OTHER)
+            post = self.retry("pull_request_update", {"number": 5, **args}, body, title)
+            self.assertEqual(post[:4] + [w for w in post if w.startswith(("body=", "title="))], ["api", "-X", "PATCH", "repos/acme/public/pulls/5", "body=" + body, "title=" + title])
+
+    def test_a_comment_a_thread_reply_and_a_review_go_out_as_one_comment_and_the_rest_passes_without_the_text(self):
+        fine = {"path": "a.py", "line": 7, "body": CLEAN}
+        blocked = {"path": "b.py", "line": 9, "body": self.TEXT}
+        at_line = "b.py line 9: " + self.TEXT
+        for tool, args, text, rest in (
+                ("pull_request_respond", {"body": self.TEXT}, self.TEXT, None),
+                ("pull_request_respond", {"reviewThreadId": "t", "resolved": True, "body": self.TEXT}, at_line, {"reviewThreadId": "t", "resolved": True}),
+                ("pull_request_review", {"verdict": "approve", "expectedHeadSha": "abc", "body": self.TEXT}, self.TEXT, {"verdict": "approve", "expectedHeadSha": "abc"}),
+                ("pull_request_review", {"verdict": "request-changes", "body": self.TEXT}, self.TEXT, {"verdict": "request-changes", "body": "See my comment."}),
+                ("pull_request_review", {"verdict": "comment", "body": CLEAN, "comments": [fine, blocked]}, at_line, {"verdict": "comment", "body": CLEAN, "comments": [fine]}),
+                ("comment_on_issue", {"key": "#5", "body": self.TEXT}, self.TEXT, None)):
+            with self.subTest(tool=tool, args=args):
+                kind = "issue" if tool == "comment_on_issue" else "pr"
+                self.assertEqual(self.retry(tool, args, text), [kind, "comment", "5", "--repo", "acme/public", "--body-file", text])
+                self.assertEqual("name its file and line in the text" in self.refusal, kind == "pr")
+                if rest:
+                    self.assertRegex(self.refusal, "again without the (blocked )?text")
+                    self.assertIsNone(self.call("claude", tool, rest)[0])
+
+    def test_a_skip_in_front_of_gh_itself_is_refused_by_the_shell_hook(self):
+        for command in ("gh pr comment 5", "gh issue comment 5", "gh pr review 5 --comment"):
+            self.assertIn("nothing has checked this text", self.shell_refusal('PUBLIC_TEXT_SKIP="reason" %s --repo acme/public --body-file F' % command))
+
+    def test_where_no_way_is_logged_the_refusal_says_so_and_what_to_do(self):
+        no_way = ' has no logged way past: say it in other words, or ask a person to start the harness with T3_TEXT_LEAK_OFF="reason".'
+        (private,) = self.call("claude", "pull_request_create", {"title": self.TITLE, "body": self.TEXT, "private": True})
+        self.assertIn("a private pull request" + no_way, private)
+        self.assertNotIn("PUBLIC_TEXT_SKIP", private)
+        self.assertIn("The title or body of a closed or merged pull request" + no_way, self.call("claude", "pull_request_update", {"title": self.TITLE})[0])
+        for tool, args in (("create_issue", {"projectId": "x", "title": self.TITLE}), ("comment_on_issue", {"key": "ABC-7", "body": self.TEXT}), ("pull_request_respond", {"environmentId": "x", "body": self.TEXT})):
+            (refusal,) = self.call("claude", tool, args)
+            self.assertIn("text for any place but GitHub" + no_way, refusal)
+            self.assertIn("--repo OWNER/REPO ", refusal)
 
 
 class Repository(Gate):

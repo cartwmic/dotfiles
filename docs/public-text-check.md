@@ -23,11 +23,20 @@ T3's server posts these texts itself, so no command on this machine sees them. A
 
 The repository is the one the call names, in an argument that tool really has (`pull_request_create` has none), else the git remote of the working folder. When it cannot be told, the text is checked as public. If the check breaks, is missing or takes over 25 seconds, a call that carries text is refused and the message says what broke. If the hook file itself is missing, a call that names another server still passes. Cursor's direct calls (`MCP:create_issue`) name no server, so there another server's tool of the same name is checked, and refused when the check cannot run. With the hook file missing, Cursor can also refuse an unrelated call whose text mentions one of these tools: the stand-in is plain shell and cannot read JSON.
 
-Off switch: start the harness with `T3_TEXT_LEAK_OFF="reason"`. Each call it lets through is logged. `PUBLIC_TEXT_SKIP` has no effect here. For a false hit, post the text with `pr-open`, `issue-open` or `gh`, where it works; the refusal says so.
+Off switch: start the harness with `T3_TEXT_LEAK_OFF="reason"`. Each call it lets through is logged. `PUBLIC_TEXT_SKIP` has no effect here. For a false hit, the refusal gives the command that posts the text and logs the skip:
+
+| T3 call | Command, after `PUBLIC_TEXT_SKIP="reason"` |
+|---|---|
+| `pull_request_create` | `pr-open --repo R --title T --body-file F` |
+| `pull_request_update` | `pr-open --edit N --repo R --title T --body-file F` |
+| `create_issue` | `issue-open --repo R --title T --body-file F` |
+| `pull_request_respond`, `pull_request_review`, `comment_on_issue` | `public-text-check --repo R --file comment=F && gh pr comment N --repo R --body-file F` (`gh issue comment` for an issue) |
+
+A reply in a review thread and a line comment go out as a plain comment that names the file and line; the rest of the call is sent again without the text. A private pull request, the title or body of a closed or merged one, and anything not on GitHub have no logged way: the refusal says so, and the text has to be reworded.
 
 To switch it off for good, set `CHECKS = ()` in `hooks/t3_text_gate.py` and apply. A revert is not enough: the installers merge into the live settings files and leave the hook registered, and chezmoi leaves its files in place.
 
-Log: one row per call in `~/.local/state/agent-harness/guard.jsonl` with rule `t3-text-leak` and action `allow`, `refuse`, `error` or `off`. These rows hold the refusals, right or wrong. The false ones are counted in the log of `public-text-check` itself (Measure, below): the agent posts the text again with `PUBLIC_TEXT_SKIP="reason"`, and that row says `skipped`. Two false refusals are the number that changes course: fix the pattern, or switch the check off.
+Log: one row per call in `~/.local/state/agent-harness/guard.jsonl` with rule `t3-text-leak` and action `allow`, `refuse`, `error` or `off`. These rows hold the refusals, right or wrong. The false ones are counted in the log of `public-text-check` itself (Measure, below): the agent posts the text with the command in the refusal, and that row says `skipped`. Two false refusals are the number that changes course: fix the pattern, or switch the check off.
 
 To add another check of the same text, write `hooks/t3_text_NAME.py` and add NAME to `CHECKS` in `t3_text_gate.py`, whose header has the contract.
 
