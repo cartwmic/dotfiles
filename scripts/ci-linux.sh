@@ -645,7 +645,7 @@ python3 scripts/ci-par.py \
   tests/promise-tests || status=1
 unset CI_POOL_SHARD
 # promise tests: start. Main's copy of a few key tests, run on this code, on one leg (docs/promise-tests.md, which also has the way back).
-case "$ci_pool_shard" in
+case "${ci_pool_shard-unset}" in
   ""|5/11) scripts/ci-promise-tests.sh & ci_wait promise-tests $! "$(date +%s)" ;;
 esac
 # promise tests: end
