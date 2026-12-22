@@ -22,7 +22,8 @@ import unittest
 from pathlib import Path
 
 from test_fizzy_grove_binary import find_binary
-from test_t3_hub import EVERY_TOOL_SEATS, FIXTURE, UNUSED_TOOLS, LinuxSettingsTest, denies_unused, fleet_env, run_script, seats_for
+import test_t3_hub as hub  # a module import, so its test classes are not collected a second time here
+from test_t3_hub import EVERY_TOOL_SEATS, FIXTURE, UNUSED_TOOLS, denies_unused, fleet_env, run_script, seats_for
 
 # A login that exists nowhere, and the name T3 gives its sessions. Claude Code offers Artifact only to a session with both that also reaches Anthropic's own
 # address; an API key, a plain `claude -p` or another base URL never gets it.
@@ -155,7 +156,7 @@ class BundledSkillsBinaryTest(unittest.TestCase):
         denied = offered_tools(first_request(binary, '{"permissions": {"deny": ["Artifact", "WebFetch"]}}', login=True))
         self.assertEqual(everything - denied, {"Artifact", "WebFetch"})
         self.assertIn("advisor", everything, "Claude Code %s offers no Advisor to a run with an advisor model, so this test cannot tell which role lost it" % binary)
-        script, _ = LinuxSettingsTest().render()
+        script, _ = hub.LinuxSettingsTest().render()
         instances = json.loads(run_script(script, FIXTURE))["providerInstances"]
         env = fleet_env("personal")
         try:
