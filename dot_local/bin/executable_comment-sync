@@ -58,7 +58,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 DEFAULT_SHARTIFACTS = "https://shartifacts.internal.cartwmic.com/api/artifacts"
@@ -68,6 +68,7 @@ PENDING_PREFIX = "pending:"
 PR_COMMENT_ID = re.compile(r"(?:issue|review|reviewsum):[0-9]+")  # the ids `check` prints for a pull request
 COMMENT_TOKEN = re.compile(r"[A-Za-z0-9._:@+-]{1,128}")  # every token saved or logged has this shape, so none can hold a sentence
 REVISION_FORMAT = "%Y-%m-%dT%H:%M:%SZ"  # how GitHub writes a time; these sort in time order as plain text
+EDIT_GRACE = timedelta(seconds=2)
 UNSAFE_SEGMENTS = (".", "..")  # a dot segment would climb out of repos/OWNER/REPO/ in the API path
 EXCERPT = 100
 TIMEOUT_SECONDS = 30
@@ -314,12 +315,25 @@ def gh_reviews(owner, repo, number):
 AGENT_COMMENT_MARKERS = ("<!-- agent-comment -->", "<!-- comment-sync:agent -->", "<!-- merge-gate-review -->")
 
 
+def was_edited(comment):
+    """GitHub also moves `updated_at` for other reasons, by a second on a new inline comment. A longer gap counts as an edit: a needless ack is cheaper than missed words."""
+    posted, updated = comment.get("submitted_at") or comment.get("created_at"), comment.get("updated_at")
+    if not posted or not updated or posted == updated:
+        return False
+    try:
+        return datetime.strptime(updated, REVISION_FORMAT) - datetime.strptime(posted, REVISION_FORMAT) > EDIT_GRACE
+    except (TypeError, ValueError):
+        return True
+
+
 def is_ignored_pr_comment(comment):
     user = comment.get("user") or {}
     login = str(user.get("login") or "")
     user_type = str(user.get("type", "")).lower()
     if user_type == "bot" or login.endswith("[bot]"):
         return True
+    if was_edited(comment):  # an agent's note may now hold a person's words
+        return False
     body = str(comment.get("body") or "").replace("\r\n", "\n").lstrip("\r\n")
     if login:
         prefix = ("> [!NOTE]\n> 🤖 Agent-assisted reply for @%s" % login).lower()

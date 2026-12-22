@@ -229,6 +229,28 @@ class CommentSyncTests(unittest.TestCase):
         self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
 
+    def test_an_agents_note_is_skipped_but_never_what_a_person_adds(self):
+        for turn, body in enumerate(("> [!NOTE]\n> 🤖 Agent-assisted reply for @octo\n\nWhy is this here?", "Why is this here?\n<!-- agent-comment -->")):
+            note = gh_comment(30, "octo", body) | {"updated_at": "2026-12-03T01:02:04Z"}
+            self.set_gh(review=[note])
+            self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0, "GitHub moves the time of a new inline comment by a second")
+            reply = gh_comment(31 + turn, "octo", "do not merge yet") | {"in_reply_to_id": 30}
+            self.set_gh(review=[note, reply])
+            unread = self.run_script("check", "--pr", PR)
+            self.assertEqual(unread.returncode, 1, "a person's reply under the note counts")
+            self.assertIn("review:%d" % (31 + turn), unread.stdout)
+            self.assertNotIn("review:30", unread.stdout)
+            self.run_script("ack", "--pr", PR)
+            self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
+            for updated in ("2026-12-03T01:02:06Z", "soon"):
+                self.set_gh(review=[note | {"updated_at": updated, "body": body.replace("Why is this here?", "do not merge yet")}, reply])
+                self.assertNotEqual(self.run_script("check", "--pr", PR).returncode, 0, "a note edited later may hold a person's words")
+        summary = gh_review(33, "COMMENTED", note["body"])
+        self.set_gh(reviews=[summary])
+        self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
+        self.set_gh(reviews=[summary | {"updatedAt": T1}])
+        self.assertEqual(self.run_script("check", "--pr", PR).returncode, 1, "an edited review summary counts too")
+
     def test_a_new_comment_after_ack_is_the_only_one_listed(self):
         self.set_gh(issue=[gh_comment(11, body="first one")])
         self.run_script("check", "--pr", PR)
