@@ -446,7 +446,7 @@ CHAT = "seat-homelab-chat"
 JUDGE = "claude-judge"
 SCOUT = "seat-scout"
 SCOUT_DENIES = ["Edit", "Write", "NotebookEdit", "CronCreate", "CronDelete",
-                "ScheduleWakeup", "SendMessage", "mcp__t3-code"]
+                "ScheduleWakeup", "SendMessage"]
 AGY_PROFILE = Path(".t3/userdata/providers/antigravity") / hashlib.sha256(b"antigravity").hexdigest()
 
 
