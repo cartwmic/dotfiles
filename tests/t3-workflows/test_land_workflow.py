@@ -152,12 +152,12 @@ script.reply=(name,opts)=>{
  }
  if (name.startsWith('semantic-compose-')) return {compatible:!['semantic','semantic-blank'].includes(data.fault),reason:data.fault==='semantic-blank'?'   ':'compared with main'};
  if (name.startsWith('rule-')){
-   assert.match(opts.brief,/F1/);
+   assert.match(opts.brief,/\bF1\b/);  // a whole word: a random folder name in the brief can contain F1
    assert(log().some(r=>r.run===curRunId&&r.outcome==='written'));
    if(data.fault==='late'){ data.fault='unread'; flush(); }
    return {rulings:[{id:'F1',ruling:data.fault==='finding'?'confirmed-new':'dismissed',reason:'checked original'}]};
  }
- assert(!opts.brief.includes('F1'));
+ assert.doesNotMatch(opts.brief,/\bF1\b/);
  const ledger=rows();
  if(name.startsWith('ledger-8-'))ledger[1].hunks=[];
  if(data.fault==='missing')ledger.splice(1,1);
