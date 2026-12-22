@@ -585,7 +585,7 @@ class PlanRecordOnTheCard(Base):
         """`change intent --ask` starts its card itself, for a design that was reviewed too: nothing new is asked of it."""
         intent = self.tmp / "intent.json"
         intent.write_text(json.dumps({"repo": "octo/shop", "source": "message-1", "lines": ["1. Keep it small."], "exclusions": [], "plane": "Plane: SHOP-7",
-                                      "design": "design: reviewed abc", "exceptions": []}), encoding="utf-8")
+                                      "examples": ["You open the shop page and it loads in one screen."], "design": "design: reviewed abc", "exceptions": []}), encoding="utf-8")
         env = {**self.env, **self.replies(json.dumps({"runId": "card-1"})), "PATH": f"{self.tmp}{os.pathsep}{os.environ['PATH']}"}
         r = subprocess.run(["node", str(CHANGE), "intent", str(intent), "--ask"], capture_output=True, text=True, env=env, timeout=120)
         self.assertEqual(r.returncode, 0, r.stderr)
