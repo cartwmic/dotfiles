@@ -37,8 +37,6 @@ OUTPUTS = {
 }
 ROOTS = {"claude": ".claude/skills", "codex": ".codex/skills", "pi": ".pi/agent/skills",
          "agents": ".agents/skills", "gemini": ".gemini/config/skills"}
-APPLY = "20_apply_harness_config.sh"
-REFRESH = "21_link_skills_and_refresh_seat_files.sh"
 
 HARNESS_MANIFEST = {
     "outputs": OUTPUTS,
@@ -47,16 +45,13 @@ HARNESS_MANIFEST = {
                      "profile-work.md", "axon-playbook.md.tmpl"),
     "exempt_seats": ("homelab-chat",),
     "profiles": {
-        "personal": dict(variants=tuple(OUTPUTS), skill_roots=tuple(ROOTS), excluded_skills=(),
-                         scripts=(APPLY, REFRESH), absent_consumers=()),
+        "personal": dict(variants=tuple(OUTPUTS), skill_roots=tuple(ROOTS), excluded_skills=()),
         WORK: dict(variants=tuple(k for k in OUTPUTS if k != "gemini"),
                    skill_roots=tuple(k for k in ROOTS if k != "gemini"),
-                   excluded_skills=("main-inbox", "creating-formal-verification"),
-                   scripts=(APPLY, REFRESH), absent_consumers=("gemini",)),
+                   excluded_skills=("main-inbox", "creating-formal-verification")),
         # Script 20 alone still links skills, including Pi's, even without the Pi binary.
         POD: dict(variants=("claude-main", "claude-worker", "gemini", "pi-agents", "pi-append"),
-                  skill_roots=("claude", "agents", "pi", "gemini"), excluded_skills=("using-browse",),
-                  scripts=(APPLY,), absent_consumers=("codex", "cursor", "pi")),
+                  skill_roots=("claude", "agents", "pi", "gemini"), excluded_skills=("using-browse",)),
     },
 }
 
@@ -225,7 +220,6 @@ FIZZY = "CLAUDE_CODE_FIZZY_GROVE"
 ADVISOR_OFF = "CLAUDE_CODE_DISABLE_ADVISOR_TOOL"
 PROVIDERS = ".t3/userdata/settings.json"
 MODELS = ".config/agent-harness/seat-models.json"
-ACTIVE = ("main", "lead", "builder", "computer", "scout", "coordinator")
 RETIRED = {"seat-lead", "seat-builder", "seat-reviewer", "seat-computer",
            "seat-planner", "seat-lead-codex", "seat-builder-codex"}
 ADAPTERS = ("agy-seat-", "pi-seat-", "codex-seat-", "cursor-seat-")
@@ -288,8 +282,14 @@ def check_bindings(check, models, instances, defaults):
         check(valid and instance.get("enabled") is True, "seat-models", label, detail)
         check(target != JUDGE, JUDGE, "binding", "judge must remain unbound")
 
-    for name in ACTIVE:
-        binding(name, models.get(name))
+    required = {"main", "lead", "computer", "coordinator"}
+    for name in sorted(required - models.keys()):
+        binding(name, None)
+    for index, (name, entry) in enumerate(models.items()):
+        if name in required or name in ("scout", "builder"):
+            binding(name, entry)
+        elif "instanceId" in mapping(entry):
+            binding(f"row[{index}]", entry)
     reviewers = models.get("reviewers")
     if not isinstance(reviewers, list) or not reviewers:
         check(False, "seat-models", "reviewers", "expected at least one reviewer")
@@ -422,14 +422,17 @@ def read_roster(directory):
     return {name: spec.get("playbook") for name, spec in seats.items()}
 
 
+def bundle_files(folder):
+    return {str(p.relative_to(folder)) for p in folder.rglob("*")
+            if "__pycache__" not in p.parts and p.suffix != ".pyc"
+            and (p.is_file() or p.is_symlink())}
+
+
 def inventory(base):
     listings = {"roster": read_roster(base / "seats"),
                 "seats": {p.name for p in (base / "seats").glob("*.md") if p.is_file()}}
     for group, key in (("instructions", "instructions"), ("skills", "skill_files")):
-        folder = base / "canonical" / group
-        listings[key] = {str(p.relative_to(folder)) for p in folder.rglob("*")
-                         if "__pycache__" not in p.parts and p.suffix != ".pyc"
-                         and (p.is_file() or p.is_symlink())}
+        listings[key] = bundle_files(base / "canonical" / group)
     skills = base / "canonical/skills"
     listings["skills"] = {p.name for p in skills.iterdir() if p.is_dir() and p.name != "__pycache__"}
     return listings
@@ -558,8 +561,10 @@ def check_skill_files(source, home, profile, files, execute):
                       for p in templates)
     rendered = map(json.loads, execute(request).splitlines()) if templates else []
     contents = dict(zip(templates, rendered, strict=True))
+    expected_files = set()
     for path in paths:
         dest = path.with_name(path.name.removeprefix("executable_").removesuffix(".tmpl"))
+        expected_files.add(str(dest))
         actual = read_bytes(home / SHARE / folder / dest)
         if actual is None and dest.parts[1:] == ("SKILL.md",):
             # Each consuming root already reports its missing or unreadable entry point.
@@ -567,6 +572,11 @@ def check_skill_files(source, home, profile, files, execute):
         expected = contents[path].encode() if path in contents else (source / SOURCE / folder / path).read_bytes()
         if actual != expected:
             yield failure("skill-file", profile, "canonical", str(dest), "missing or different installed bytes")
+
+    for name in sorted({p.parts[0] for p in paths if len(p.parts) > 1}):
+        for file in sorted(bundle_files(home / SHARE / folder / name)):
+            if f"{name}/{file}" not in expected_files:
+                yield failure("stale-file", profile, "canonical", f"{name}/{file}", "removed from skill source")
 
 
 def digest(pairs):

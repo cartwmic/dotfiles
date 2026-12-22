@@ -393,7 +393,8 @@ class Providers(unittest.TestCase):
         self.providers["other"] = dict(driver="codex", enabled=True)
         for seat in ("main", "lead", "builder", "computer"):
             entry = self.models.pop(seat)
-            self.assertIn(("seat-models", seat), self.compare())
+            if seat != "builder":
+                self.assertIn(("seat-models", seat), self.compare())
             for target in ("other", "coordinator", CHAT, SCOUT, "agy-seat-x", "seat-" + seat):
                 self.models[seat] = {"instanceId": target}
                 self.assertIn(("seat-models", seat), self.compare())
@@ -405,6 +406,25 @@ class Providers(unittest.TestCase):
         self.providers["cursor"]["driver"] = "codex"
         self.assertIn(("seat-models", "lead"), self.compare())
         self.assertIn(("seat-models", "reviewers[3]"), self.compare())
+
+    def test_all_model_rows_are_checked_without_logging_unknown_names(self):
+        for name in ("planner", "builder_small", "swarm_workers", "swarm_synthesis", "hidden-row"):
+            for target in ("seat-planner", "seat-builder", JUDGE, SCOUT):
+                with self.subTest(name=name, target=target):
+                    self.models[name] = {"instanceId": target}
+                    failures = self.compare()
+                    self.assertTrue(any(h == "seat-models" and i.startswith("row[") for h, i in failures))
+                    self.assertEqual((JUDGE, "binding") in failures, target == JUDGE)
+            self.models[name] = {"instanceId": "codex"}
+        self.assertEqual(self.compare(), [])
+
+    def test_optional_rows_do_not_control_scout_protection(self):
+        del self.models["builder"], self.models["scout"]
+        self.assertEqual(self.compare(), [])
+        self.scout["permissions"]["deny"].remove("Write")
+        self.assertEqual(self.compare(), [(SCOUT, "permissions.deny.Write")])
+        del self.providers[SCOUT]
+        self.assertEqual(self.compare(), [(SCOUT, "providerInstances")])
 
     def test_scout_binding_is_exclusive(self):
         self.models["coordinator"]["instanceId"] = SCOUT
@@ -549,9 +569,6 @@ class Installation(unittest.TestCase):
     def test_manifest_and_managed_destinations(self):
         listings = hp.inventory(self.offline / hp.SOURCE)
         self.assertEqual(hp.check_manifest(M, listings), [])
-        self.assertEqual(len(M["profiles"]["personal"]["variants"]), 7)
-        self.assertEqual(len(M["profiles"][WORK]["variants"]), 6)
-        self.assertIn("pi", M["profiles"][POD]["absent_consumers"])
 
         def managed(profile):
             home = self.scratch_home(profile)
@@ -560,7 +577,8 @@ class Installation(unittest.TestCase):
                                               "tests/cursor/test_parity.py", "tests/antigravity/test_parity.py"}))
             self.assertEqual({name for name, path in M["outputs"].items() if path in paths},
                              set(home.spec["variants"]))
-            self.assertEqual(paths & {hp.APPLY, hp.REFRESH}, set(home.spec["scripts"]))
+            self.assertIn("20_apply_harness_config.sh", paths)
+            self.assertEqual("21_link_skills_and_refresh_seat_files.sh" in paths, profile != POD)
             skills = {Path(p).parent.name for p in paths if p.startswith(str(hp.SHARE / "canonical/skills") + "/")
                       and p.endswith("/SKILL.md")}
             self.assertEqual(skills, listings["skills"] - set(home.spec["excluded_skills"]))
@@ -827,6 +845,12 @@ class Installation(unittest.TestCase):
             return [(f["kind"], f["harness"], f["item"]) for f in row["failures"]]
 
         self.assertEqual(check(0), [])
+        cache = installed / "__pycache__"
+        cache.mkdir()
+        (cache / "run.pyc").touch()
+        (script.parent / "removed.py").touch()
+        self.assertEqual(check(1), [("stale-file", "canonical", "new-skill/scripts/removed.py")])
+        (script.parent / "removed.py").unlink()
         script.unlink()
         self.assertEqual(check(1), [("skill-file", "canonical", "new-skill/scripts/run.py")])
         script.write_text("print(42)")
