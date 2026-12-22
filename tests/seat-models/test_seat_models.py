@@ -89,7 +89,7 @@ class RouteTest(unittest.TestCase):
         table.update(planner={}, builder_small={}, swarm_workers={}, swarm_synthesis={})
         cli.validate(table, policy)
         for instance in ("seat-planner", "seat-builder_small", "seat-lead-codex", "seat-builder-codex",
-                         "seat-lead", "seat-builder", "seat-scout", "seat-computer", "seat-reviewer",
+                         "seat-lead", "seat-builder", "seat-computer", "seat-reviewer",
                          "agy-seat-lead", "pi-seat-scout", "codex-seat-builder", "cursor-seat-computer"):
             with self.subTest(instance=instance):
                 table["builder"]["instanceId"] = instance

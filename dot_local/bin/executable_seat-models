@@ -92,7 +92,8 @@ def _check_seat(where, seat):
 
 
 HAND_MADE = {
-    "claudeAgent": "claude", "claude-hub": "claude", "coordinator": "claude", "seat-homelab-chat": "claude",
+    "claudeAgent": "claude", "claude-hub": "claude", "coordinator": "claude",
+    "seat-scout": "claude", "seat-homelab-chat": "claude",
     "codex": "codex", "codex-hub": "codex",
     "pi": "pi", "antigravity": "antigravity", "cursor": "cursor",
 }

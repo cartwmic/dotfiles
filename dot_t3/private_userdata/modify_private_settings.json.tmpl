@@ -10,6 +10,8 @@
 # pi          Linux only, outside the hub switch: {"driver":"pi","enabled":true}, T3's Pi provider (the default `pi` instance is off, and a thread on
 #               it fails with 'Provider instance "pi" is disabled'). Retro and the steward run as T3 threads on it. Every config key has a default
 #               (binaryPath resolves `pi`). T3 reads a change to this file without a restart. The Mac does not own pi: it is left as it is there.
+# seat-scout   Personal desktops and containers. Scheduled read-only jobs load the tool denials in seat-scout.json,
+#               instructions from the worker folder and an empty MCP configuration. Window 200000, advisor off.
 # seat-homelab-chat  Linux only, in container mode too (the personal Mac and the work Mac get none; the pod's T3 hosts the lead). The durable lead that answers
 #               #homelab, with a fixed tool list held by configuration: launchArgs `--settings <home>/.claude/fleet/seat-homelab-chat.json --strict-mcp-config
 #               --mcp-config <home>/.claude/fleet/mcp-homelab-chat.json`; the settings file registers a PreToolUse hook (hooks/homelab_chat_allowlist.py)
@@ -54,8 +56,8 @@
 #   and threads that are archived, settled, snoozed, deleted or sub-agents; it fires once per finished run, so a big thread nobody returns to is still
 #   compacted once. Applies on every apply, hub switch on or off; to change it, edit IDLE_COMPACTION; '' leaves the key as T3 has it. Source of the
 #   values: T3's settings contract (IDLE_COMPACTION_MODES), checked in the installed 0.1.10 nightly.
-# Workers use the default provider. Keep their old ids only for cleanup in both T3 settings files.
-# CLAUDE_CODE_FIZZY_GROVE=1 on claudeAgent, coordinator, claude-hub and seat-homelab-chat (merged by name):
+# Leads, builders, reviewers and computer use run on the default provider. Keep their old ids only for cleanup in both T3 settings files.
+# CLAUDE_CODE_FIZZY_GROVE=1 on claudeAgent, coordinator, claude-hub, seat-scout and seat-homelab-chat (merged by name):
 #               T3 delivers a message to a running session as an interrupt (priority "now"). When it lands while Claude Code is still running a
 #               PreToolUse hook, that call is skipped, and Claude Code 2.1.322/323 reports it as "The user doesn't want to take this action right now. STOP
 #               what you are doing and wait for the user to tell you how to proceed." (three false declines in the coordinator session, 2026-11-12/13). With this
@@ -354,6 +356,11 @@ fi
 {{- $retired := includeTemplate "t3_adapter_seats" . | fromJson }}
 {{- $owned := concat (list "claude-hub" "codex-hub") $retired.owned }}
 {{- $fleet := printf "%s/.claude/fleet" $home }}
+{{- $scout := dict "driver" "claudeAgent" "displayName" "Claude (scout)" "enabled" true
+      "environment" (list (dict "name" "CLAUDE_CODE_DISABLE_ADVISOR_TOOL" "value" "1" "sensitive" false) $fizzy (dict "name" "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD" "value" "1" "sensitive" false))
+      "config" (dict "autoCompactWindow" "200000" "launchArgs" (printf "--settings %s/seat-scout.json --add-dir %s/worker --strict-mcp-config --mcp-config %s/mcp-scout.json" $fleet $fleet $fleet)) }}
+{{- $want = set $want "seat-scout" $scout }}
+{{- $owned = append $owned "seat-scout" }}
 {{- if eq $hub "on" }}
 {{- $want = set (set $want "claude-hub" $claude) "codex-hub" $codex }}
 {{- end }}

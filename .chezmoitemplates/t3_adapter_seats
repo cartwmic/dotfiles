@@ -1,7 +1,7 @@
 {{- /* Only previously managed ids belong here. Future seats must never expand cleanup. */ -}}
 {{- $owned := list }}
 {{- if eq .profile "personal" }}
-{{-   $owned = list "seat-lead" "seat-builder" "seat-reviewer" "seat-scout" "seat-computer" "seat-planner" }}
+{{-   $owned = list "seat-lead" "seat-builder" "seat-reviewer" "seat-computer" "seat-planner" }}
 {{-   if and (eq .chezmoi.os "linux") (not (includeTemplate "container" . | fromJson).enabled) }}
 {{-     $owned = concat $owned (list "seat-lead-codex" "seat-builder-codex" "pi-lead") }}
 {{-     range $prefix := list "agy-seat-" "pi-seat-" "codex-seat-" "cursor-seat-" }}

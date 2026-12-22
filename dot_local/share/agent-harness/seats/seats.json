@@ -158,6 +158,7 @@
     "scout": {
       "playbook": "scout.md",
       "capability": "read-only",
+      "instance": "seat-scout",
       "model": "haiku-xhigh",
       "instructions": "worker",
       "deny_tool_classes": ["artifact", "unused_orchestration", "file_write", "notebook_write", "worktree", "schedule", "agent_control", "design_sync", "t3_orchestration"],

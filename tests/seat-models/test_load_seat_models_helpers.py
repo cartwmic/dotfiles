@@ -56,7 +56,7 @@ class HelpersWithTheRealPolicyTest(unittest.TestCase):
         self.assertEqual(got, ["claude", "claude", "claude", "codex", "codex", "pi", "antigravity"])
 
     def test_retired_instances_have_no_harness(self):
-        retired = ("seat-lead", "seat-reviewer", "seat-builder", "seat-computer", "seat-scout",
+        retired = ("seat-lead", "seat-reviewer", "seat-builder", "seat-computer",
                    "agy-seat-lead", "pi-seat-builder", "codex-seat-scout", "cursor-seat-reviewer",
                    "seat-lead-codex", "seat-builder-codex")
         got = self.call(*[("harnessOfInstance", instance) for instance in retired])

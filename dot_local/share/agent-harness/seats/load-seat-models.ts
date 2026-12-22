@@ -126,6 +126,7 @@ const HAND_MADE: Map<string, string> = new Map([
   ["claudeAgent", "claude"],
   ["claude-hub", "claude"],
   ["coordinator", "claude"],
+  ["seat-scout", "claude"],
   ["seat-homelab-chat", "claude"],
   ["codex", "codex"],
   ["codex-hub", "codex"],

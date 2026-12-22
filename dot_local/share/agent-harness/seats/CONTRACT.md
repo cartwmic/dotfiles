@@ -41,23 +41,28 @@ and `SEAT_MODELS_LOG` to isolate all three files.
 
 ## Harness settings
 
-Workers use their provider's default instance. The personal seed selects
-`claudeAgent` for Claude workers, `coordinator` for the coordinator and
-`antigravity` for Main and the Neon reviewer. Model and effort checks come
-from `seats.json` under `harnesses`. Neither reader accepts retired worker IDs.
+The personal seed uses the harness default for leads, builders, reviewers
+and computer use. Claude Code uses `claudeAgent`. Main and the Neon reviewer
+use `antigravity`. The coordinator uses `coordinator`. Scheduled read-only jobs
+use `seat-scout`, whose launch arguments load the tool restrictions in
+`~/.claude/fleet/seat-scout.json`. Homelab chat keeps its own instance, tool
+allowlist and memory-only server list on personal Linux, including containers.
+Both model readers check model and effort against `seats.json` under
+`harnesses` and reject retired instance IDs anywhere in the table.
 
-Before upgrading an existing table, let old workers finish. Use the installed
-`seat-models set` to move each old Claude worker to `claudeAgent`, preserving
-its model, effort and label. Both readers validate the whole table, so finish
-these changes before updating them. The personal settings and picker scripts
-remove only the retired IDs listed in `t3_adapter_seats` during cleanup.
+Before upgrading, make sure fleet view can find leads on the default instance.
+Use the installed `seat-models set` to move the lead, builder and
+`reviewers.opus` rows to `claudeAgent`, preserving model, effort and label.
+Leave the scout row on `seat-scout`. Verify that land reads the reviewers and
+a scheduled read-only job finishes with its tool restrictions. Move any
+remaining threads off retired instances or let them finish before merging
+and applying. Repeat both checks after applying. The settings and picker
+scripts remove the retired IDs listed in `t3_adapter_seats`.
 
-The Claude `fleet_seat` template still renders settings for both desktop
-profiles. Its skill filters, scout tool restrictions and builder Stop hook
-apply only when a caller loads that file. The default provider uses global
-settings, including the lead turn-end hook. Scouts must follow their
-read-only brief. Homelab chat keeps its own instance, tool allowlist and
-memory-only server list on personal Linux, including containers.
+The default Claude provider uses global settings, including the lead
+turn-end hook where enabled. The Claude `fleet_seat` template still renders
+files for both desktop profiles. Its skill filters and builder Stop hook
+apply only to sessions that load the corresponding file.
 
 Pi reads its profile defaults from `pi_settings_desired`. Work settings
 remain profile-specific.

@@ -8,6 +8,7 @@ import copy
 import difflib
 import json
 import re
+import shlex
 import shutil
 import stat
 import os
@@ -50,7 +51,7 @@ WORKTREES = "/Volumes/Workshop/macbook/t3-worktrees"
 WINDOWS = {"claudeAgent": "300000", "coordinator": "200000"}  # T3's "Auto-compact after" (autoCompactWindow), strings; Michael's picks, 2026-11-13
 WINDOW_IDS = tuple(WINDOWS)
 IDLE = "beforeCacheExpires"  # T3's "Compact idle threads: Before the cache expires (beta)" (top-level idleCompaction)
-RETIRED_CLAUDE = {"seat-lead", "seat-builder", "seat-reviewer", "seat-scout", "seat-computer", "seat-planner"}
+RETIRED_CLAUDE = {"seat-lead", "seat-builder", "seat-reviewer", "seat-computer", "seat-planner"}
 RETIRED_LINUX = {"seat-lead-codex", "seat-builder-codex", "pi-lead"} | {
     f"{provider}-seat-{role}"
     for provider in ("agy", "pi", "codex", "cursor")
@@ -79,8 +80,16 @@ def with_window(data):
 SETTLED = json.dumps(with_window(json.loads(FIXTURE)), indent=2, ensure_ascii=False)
 
 
-def hub_off_settings():
+def hub_off_settings(home):
     data = json.loads(SETTLED)
+    fleet = f"{home}/.claude/fleet"
+    data["providerInstances"]["seat-scout"] = {
+        "config": {"autoCompactWindow": "200000",
+                   "launchArgs": f"--settings {fleet}/seat-scout.json --add-dir {fleet}/worker --strict-mcp-config --mcp-config {fleet}/mcp-scout.json"},
+        "displayName": "Claude (scout)", "driver": "claudeAgent", "enabled": True,
+        "environment": [{"name": "CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "sensitive": False, "value": "1"}, FIZZY,
+                        {"name": "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "sensitive": False, "value": "1"}],
+    }
     data["workflowsEnabled"] = True  # the personal merge turns T3's workflows switch on, after the keys T3 wrote
     return json.dumps(data, indent=2, ensure_ascii=False)
 
@@ -228,7 +237,7 @@ class SettingsScriptTest(unittest.TestCase):
         data["providerInstances"] = {"claude-hub": {"driver": "claudeAgent", "displayName": "old"},
                                      **data["providerInstances"], "codex-hub": {"driver": "codex", "displayName": "old"}}
         out = json.loads(self.apply(json.dumps(data, indent=2)))["providerInstances"]
-        self.assertEqual(list(out), list(data["providerInstances"]))
+        self.assertEqual(list(out), [*data["providerInstances"], "seat-scout"])
         self.assertEqual(out["claude-hub"]["displayName"], "Claude (hub)")
         self.assertEqual(out["codex-hub"]["displayName"], "Codex (hub)")
 
@@ -288,7 +297,7 @@ class ApplyPathTest(unittest.TestCase):
             self.assertFalse((env.home / CLAUDE_FILE).exists())
             env.chezmoi("apply", *self.targets(env))
             settings = json.loads((env.home / ".t3/userdata/settings.json").read_text())
-            self.assertEqual(list(settings["providerInstances"]), ["codex", "claudeAgent", "coordinator", *OURS])
+            self.assertEqual(list(settings["providerInstances"]), ["codex", "claudeAgent", "coordinator", *OURS, "seat-scout"])
             helper = json.loads((env.home / CLAUDE_FILE).read_text())
             self.assertEqual(list(helper), ["apiKeyHelper"])
             self.assertEqual(helper["apiKeyHelper"], "%s/.local/user_scripts/op_read_cached.sh '%s'" % (env.home, CLAUDE_REF))
@@ -314,12 +323,12 @@ class ApplyPathTest(unittest.TestCase):
             self.assertTrue((env.home / CLAUDE_FILE).exists())
             env.set_enabled(False)
             env.chezmoi("apply", *self.targets(env))
-            self.assertEqual((env.home / ".t3/userdata/settings.json").read_text(), hub_off_settings())
+            self.assertEqual((env.home / ".t3/userdata/settings.json").read_text(), hub_off_settings(env.home))
             self.assertEqual(without_codex_guard((env.home / ".codex/config.toml").read_text()), CODEX_BASE)
             self.assertFalse((env.home / CLAUDE_FILE).exists())
             # Off is stable, and back on restores all three.
             env.chezmoi("apply", *self.targets(env))
-            self.assertEqual((env.home / ".t3/userdata/settings.json").read_text(), hub_off_settings())
+            self.assertEqual((env.home / ".t3/userdata/settings.json").read_text(), hub_off_settings(env.home))
             env.set_enabled(True)
             env.chezmoi("apply", *self.targets(env))
             self.assertEqual(list(json.loads((env.home / ".t3/userdata/settings.json").read_text())["providerInstances"])[-2:], list(OURS))
@@ -1199,9 +1208,6 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
             if isinstance(providers, dict) and RETIRED_CLAUDE.intersection(providers):
                 for name in RETIRED_CLAUDE:
                     providers.pop(name, None)
-                # On a fresh Mac the old script created this object solely for workers.
-                if not providers:
-                    del out["providerInstances"]
         except (ValueError, AttributeError):
             out = done.stdout
         return done.returncode, out, done.stderr
@@ -1362,10 +1368,10 @@ class SeatInstanceTest(unittest.TestCase):
 
     @pruned
     def test_switch_off_text_is_exactly_the_hub_off_settings(self):
-        script, _ = self.script("darwin", enabled=False)
+        script, home = self.script("darwin", enabled=False)
         out = run_script(script, SETTLED)
-        self.assertEqual(json.loads(out), json.loads(hub_off_settings()))
-        self.assertEqual(out.rstrip("\n"), hub_off_settings().rstrip("\n"))
+        self.assertEqual(json.loads(out), json.loads(hub_off_settings(home)))
+        self.assertEqual(out.rstrip("\n"), hub_off_settings(home).rstrip("\n"))
 
 
 class FizzyGroveTest(unittest.TestCase):
@@ -1970,7 +1976,7 @@ class HomelabChatSeatTest(unittest.TestCase):
         self.assertEqual(out[HOMELAB_CHAT]["config"]["autoCompactWindow"], "200000")
         self.assertIn(HOMELAB_CHAT, json.loads(script.split("OWNED='")[1].split("'")[0]))
         self.assertFalse({"pi", "pi-lead"} & set(out), "Pi is not in the pod's tool set")
-        self.assertEqual([k for k in out if k.startswith("seat-")], [HOMELAB_CHAT])
+        self.assertEqual([k for k in out if k.startswith("seat-")], ["seat-scout", HOMELAB_CHAT])
 
     def run_hook_command(self, command, payload, path=None, home=None):
         r = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload), capture_output=True, text=True, timeout=30,
@@ -2008,9 +2014,30 @@ class HomelabChatSeatTest(unittest.TestCase):
 
 
 class RetiredInstancesTest(unittest.TestCase):
-    def test_fresh_mac_with_hub_off_does_not_create_a_provider_table(self):
+    def test_fresh_mac_with_hub_off_adds_only_scout(self):
         script = render_template(REPO, "modify_private_settings.json.tmpl", os_name="darwin")
-        self.assertNotIn("providerInstances", json.loads(run_modify(script, "{}")))
+        self.assertEqual(set(json.loads(run_modify(script, "{}"))["providerInstances"]), {"seat-scout"})
+
+    def test_scheduled_scout_loads_the_write_lock(self):
+        env = Env("personal", enabled=False)
+        self.addCleanup(env.close)
+        seed = json.loads(env.chezmoi("cat", str(env.home / ".config/agent-harness/seat-models.json")))
+        script = env.render("dot_t3/private_userdata/modify_private_settings.json.tmpl")
+        providers = json.loads(run_script(script, FIXTURE))["providerInstances"]
+        instance = providers[seed["scout"]["instanceId"]]
+        args = shlex.split(instance["config"].get("launchArgs", ""))
+        self.assertIn("--settings", args)
+        settings = json.loads(env.chezmoi("cat", args[args.index("--settings") + 1]))
+        self.assertLessEqual(set(SCOUT_DENY), set(settings["permissions"].get("deny", [])))
+
+    def test_scout_matches_main_on_desktops_and_in_the_container(self):
+        base = WorkModeTest.merge_base_source(self)
+        for os_name, container in (("linux", False), ("linux", True), ("darwin", False)):
+            with self.subTest(os=os_name, container=container):
+                def scout(source):
+                    script = render_template(source, "modify_private_settings.json.tmpl", os_name=os_name, container=container)
+                    return json.loads(run_modify(script, FIXTURE))["providerInstances"]["seat-scout"]
+                self.assertEqual(scout(REPO), scout(base))
 
     def test_upgrade_removes_only_retired_providers_and_preferences(self):
         for os_name, container in (("linux", False), ("linux", True), ("darwin", False)):
@@ -2028,6 +2055,7 @@ class RetiredInstancesTest(unittest.TestCase):
                 upgraded = run_modify(settings, json.dumps(data))
                 self.assertEqual(json.loads(upgraded), json.loads(clean))
                 providers = json.loads(upgraded)["providerInstances"]
+                self.assertIn("seat-scout", providers)
                 self.assertFalse(retired.intersection(providers))
                 self.assertTrue(foreign.issubset(providers))
                 self.assertEqual(run_modify(settings, upgraded), upgraded)
@@ -2039,11 +2067,12 @@ class RetiredInstancesTest(unittest.TestCase):
                 self.assertEqual(run_modify(client, upgraded), upgraded)
                 self.assertEqual(json.loads(run_modify(client, json.dumps({"providerModelPreferences": old}))), {})
 
-    def test_seed_uses_the_default_providers_except_for_coordinator(self):
+    def test_seed_uses_the_default_providers_except_for_coordinator_and_scout(self):
         seed = json.loads((REPO / "dot_config/private_agent-harness/create_seat-models.json").read_text())
         self.assertEqual(seed["coordinator"]["instanceId"], "coordinator")
         self.assertEqual(seed["main"]["instanceId"], "antigravity")
-        for seat in ("lead", "builder", "computer", "scout"):
+        self.assertEqual(seed["scout"]["instanceId"], "seat-scout")
+        for seat in ("lead", "builder", "computer"):
             self.assertEqual(seed[seat]["instanceId"], "claudeAgent")
         self.assertEqual({r["name"]: r["instanceId"] for r in seed["reviewers"]},
                          {"opus": "claudeAgent", "neon": "antigravity"})

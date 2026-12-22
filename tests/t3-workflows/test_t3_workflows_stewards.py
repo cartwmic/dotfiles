@@ -966,7 +966,7 @@ console.log(JSON.stringify({ summary: run.result.summary }));
 
 class T3WorkflowsTests(unittest.TestCase):
     def test_a_steward_dispatches_on_the_selected_provider(self):
-        run_harness("steward-scout-dispatch", STEWARD_SCOUT_DISPATCH, extra=("claudeAgent",))
+        run_harness("steward-scout-dispatch", STEWARD_SCOUT_DISPATCH, extra=("seat-scout",))
         for instance in ("antigravity", "pi", "codex"):
             with self.subTest(instance=instance), tempfile.TemporaryDirectory() as td:
                 models = json.loads(MODELS.read_text(encoding="utf-8"))
@@ -976,7 +976,7 @@ class T3WorkflowsTests(unittest.TestCase):
                 run_harness("steward-scout-dispatch", STEWARD_SCOUT_DISPATCH, models=path, extra=(instance,))
 
     def test_retired_instances_stop_the_steward_before_dispatch(self):
-        for instance in ("seat-scout", "agy-seat-scout", "pi-seat-scout", "seat-builder-codex"):
+        for instance in ("seat-reviewer", "agy-seat-scout", "pi-seat-scout", "seat-builder-codex"):
             with self.subTest(instance=instance), tempfile.TemporaryDirectory() as td:
                 models = json.loads(MODELS.read_text(encoding="utf-8"))
                 models["scout"]["instanceId"] = instance
