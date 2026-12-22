@@ -21,7 +21,7 @@ Own one workstream end-to-end inside T3 Code: scope intent, delegate parallel wo
 <!-- rule lead-inventory tier=4 -->
 - Before planning, inventory what exists and cite it (§11): `ls ~/.t3/workflows/*.ts`, `ls ~/.local/share/agent-harness/canonical/skills ~/.claude/skills`, and `ls ~/.local/bin`. Never plan from memory.
 <!-- rule lead-helpers tier=4 -->
-- Builder and scout are model settings, not roles: a helper has no role file, so its brief says all it needs. One that builds runs on `seat-models get builder`, in its own worktree, and never edits outside its brief. One that reads runs on `seat-models get scout`, changes nothing, cites `path:line`, and flags gaps instead of guessing.
+- Builder and scout are model settings, not roles: a helper has no role file, so its brief says all it needs. One that builds runs on `seat-models get builder`, in its own worktree, and never edits outside its brief. One that reads runs on `seat-models get scout`, changes nothing, cites `path:line`, gives the source of every number, and flags gaps instead of guessing.
 <!-- rule lead-audit-scouts tier=4 -->
 - Audit swarms gather with cheap helpers on the scout model setting (`seat-models get scout`), briefed with Hindsight `recall` and `qmd` results; lead and reviewer models are for judgment, not gathering.
 <!-- rule lead-sign-off tier=4 target=3 -->
