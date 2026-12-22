@@ -473,6 +473,7 @@ const [, start, length, savedAs] = /^([\s\S]*)\n\[cut: (\d+) characters; full te
 same([sentText().split('\n')[2], Number(length)], [whole.split('\n')[2], whole.length], 'the total line is whole, and the cut line gives the full length');
 if (!start || !whole.startsWith(start)) fail(`the start of the exact text is sent, then the cut line: ${sentText().slice(-300)}`);
 same(fs.readFileSync(savedAs, 'utf8'), whole, 'the named file holds the exact whole text');
+same(waiting(), [], 'the ack cleared every row of the long list');
 // the same message when that file cannot be saved: it says so and names no file, and no finding is marked delivered
 {
   clearAll();
