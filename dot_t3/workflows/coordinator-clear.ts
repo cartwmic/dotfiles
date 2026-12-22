@@ -4,6 +4,7 @@
 // is at most 60 lines, and that no other turn started after it; (3) sends a fresh-context turn to the same thread (`t3_thread_send` with `freshContext: true`, from a Haiku builder helper,
 // because the `t3` command line has no such flag); (4) checks in code that the fresh turn landed AND that T3 recorded it as fresh (`freshContext = 1` in the run's payload); then logs one row.
 // Any failed check logs `coordinator-clear-skipped` with the reason and stops. Nothing clears without a fresh note.
+// Unsent notices: unless Main ran coordinator-digest since the last note, step (1) lists every one of them and step (2) puts back any the new note lost (one `notice-check` row each run).
 //
 // Mechanism is in code: the approval, the env switch, the model, the waits, the checks, the verification and the logging. The helper only sends the one message.
 // Every row carries `run` and `duration_ms`. The update turn's timeout comes from observed Coordinator turns (tests/t3-workflows/test_coordinator_clear.py quotes the numbers).
@@ -119,6 +120,75 @@ export function mtimeOf(filePath: string): number {
   } catch {
     return 0;
   }
+}
+
+// The public Main thread id, matching MAIN_THREAD_ID in decision.ts and watchdog-scan.ts.
+const MAIN_THREAD_ID = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf";
+type NoticeCheck = { brief: string; status: "none" | "digest-asked" | "no-digest" | "read-failed"; keep: string[]; detail: string };
+
+// The bullets of the note's `## Unsent FYIs` section, one line each. The Coordinator usually adds words to that heading, such as "(for next digest)".
+export function parseUnsentFyis(note: string): string[] {
+  const bullets: string[] = [];
+  let inside = false;
+  for (const line of note.split(/\r?\n/)) {
+    if (/^##\s/.test(line)) {
+      inside = /^##\s+Unsent\s+FYIs\b/i.test(line);
+      continue;
+    }
+    if (!inside) continue;
+    const bullet = /^\s*[-*+]\s+(.*)$/.exec(line);
+    if (bullet) bullets.push(bullet[1]);
+    else if (bullets.length) bullets[bullets.length - 1] += " " + line;
+  }
+  return bullets.map((text) => text.trim().replace(/\s+/g, " ")).filter((text) => text && !/^(none|nothing|n\/a)\.*$/i.test(text));
+}
+
+// True when the shell command runs coordinator-digest, not when it only names it (`cat`, `command -v`, a search).
+export function runsDigest(command: string): boolean {
+  return /(?:(?:^|;|&&|\|\||[({])\s*|\s-l?c\s+['"])coordinator-digest(?=$|[\s;&|)'"])/m.test(command);
+}
+
+// Puts back the notices missing from the rewritten note, under its own heading or a new one.
+export function restoreNotices(note: string, keep: string[]): { note: string; restored: number } {
+  const present = new Set(parseUnsentFyis(note));
+  const missing = keep.filter((text) => !present.has(text)).map((text) => `- ${text}`);
+  if (!missing.length) return { note, restored: 0 };
+  const lines = note.replace(/\n*$/, "").split("\n");
+  const at = lines.findIndex((line) => /^##\s+Unsent\s+FYIs\b/i.test(line));
+  if (at >= 0) lines.splice(at + 1, 0, ...missing);
+  else lines.push("## Unsent FYIs", ...missing);
+  return { note: lines.join("\n") + "\n", restored: missing.length };
+}
+
+// Main tells the owner the notices when it runs coordinator-digest, in its own words, so the wording of its reply proves nothing. A digest run anywhere else reached nobody.
+async function mainAskedForDigest(sinceMs: number): Promise<boolean> {
+  const sql = `SELECT json_extract(payload_json, '$.input') AS command
+    FROM orchestration_v2_projection_turn_items
+    WHERE thread_id = '${MAIN_THREAD_ID}' AND type = 'command_execution' AND status = 'completed'
+      AND julianday(updated_at) > julianday('${new Date(sinceMs).toISOString()}')
+      AND payload_json LIKE '%coordinator-digest%';`;
+  const result = await readProjection(sql, ["-json"]);
+  if (result.code !== 0) throw new Error(`sqlite3 exited ${result.code ?? "null"}`);
+  const rows: Array<{ command: unknown }> = result.stdout.trim() ? JSON.parse(result.stdout) : [];
+  return rows.some((row) => runsDigest(String(row.command ?? "")));
+}
+
+async function checkNotices(statePath: string, runKey: string, beforeMtimeMs: number): Promise<NoticeCheck> {
+  let keep: string[] = [];
+  let status: NoticeCheck["status"] = "none";
+  let detail = "";
+  try {
+    keep = beforeMtimeMs ? parseUnsentFyis(fs.readFileSync(statePath, "utf8")) : [];
+    if (keep.length) {
+      status = (await mainAskedForDigest(beforeMtimeMs)) ? "digest-asked" : "no-digest";
+      if (status === "digest-asked") keep = [];
+    }
+  } catch (err) {
+    // Unknown is not delivered: every notice read so far is kept.
+    status = "read-failed";
+    detail = String((err as Error).message ?? err).split("\n")[0];
+  }
+  return { brief: buildUpdateBrief(statePath, runKey, keep), status, keep, detail };
 }
 
 // ---- the thread, as `t3 thread show --messages N --json` gives it ----
@@ -237,14 +307,15 @@ export function updateMarker(runKey: string): string {
   return `[coordinator-clear:${runKey}]`;
 }
 
-export function buildUpdateBrief(statePath: string, runKey: string): string {
+export function buildUpdateBrief(statePath: string, runKey: string, keep: string[] = []): string {
   const tmp = `${statePath}.tmp`;
   return [
     `${updateMarker(runKey)} Scheduled context clear: write your hand-over note now, before the clear.`,
     `Write ${statePath} in one Bash call, atomically: cat <<'STATE_EOF' > ${shQuote(tmp)} && mv ${shQuote(tmp)} ${shQuote(statePath)}`,
     `then the note, then STATE_EOF on its own line. The note is at most ${MAX_STATE_LINES} lines and holds only what T3 does not:`,
     "1. standing instructions Michael gave you in chat;",
-    "2. unsent FYIs not yet delivered in a coordinator-digest reply (drop every FYI already delivered);",
+    "2. unsent FYIs, as bullets under `## Unsent FYIs`. Drop one only when a digest that Main asked for has shown it;",
+    ...(keep.length ? ["No digest that Main asked for is on record since your last note, so treat all of these as unsent. Copy each one word for word; the workflow puts back any that is missing:", ...keep.map((text) => `- ${text}`)] : []),
     "3. conversations in flight.",
     "No open items: those live in open-items.json and in T3. If all three sections are empty, write `# Coordinator State` and `None.`, never a blank file.",
     "Then reply with one line: `STATE updated: <line count> lines`.",
@@ -279,13 +350,17 @@ export function readThreadState(threadId: string, messageLimit: number): Promise
   });
 }
 
+function readProjection(sql: string, options: string[] = []) {
+  const db = process.env.COORDINATOR_CLEAR_DB || path.join(os.homedir(), ".t3/userdata/statev2.sqlite");
+  return runIntentCommand("sqlite3", ["-readonly", "-cmd", ".timeout 3000", ...options, db, sql], { timeout: 20_000 });
+}
+
 // The `freshContext` flag T3 wrote on the run: "1" for a fresh-context run, "" for a run without it, "unreadable" when the database cannot be read. Read-only.
 // It waits up to 3 s for a write lock to clear, as stewards.ts's live reads of statev2.sqlite do (`.timeout 3000`); the turn has just started, so T3 may be writing.
 export function freshFlag(runId: string): Promise<string> {
   if (!/^[A-Za-z0-9%:._-]{1,300}$/.test(runId)) return Promise.resolve("unreadable");
-  const db = process.env.COORDINATOR_CLEAR_DB || path.join(os.homedir(), ".t3/userdata/statev2.sqlite");
   const sql = `SELECT coalesce(json_extract(payload_json,'$.freshContext'),'') FROM orchestration_v2_projection_runs WHERE run_id = '${runId}';`;
-  return runIntentCommand("sqlite3", ["-readonly", "-cmd", ".timeout 3000", db, sql], { timeout: 20_000 }).then((res: { code: number | null; stdout: string }) => (res.code !== 0 ? "unreadable" : res.stdout.trim()));
+  return readProjection(sql).then((res) => (res.code !== 0 ? "unreadable" : res.stdout.trim()));
 }
 
 // ---- the workflow ----
@@ -294,6 +369,7 @@ const GateS = Schema.Struct({ proceed: Schema.Boolean, runKey: Schema.String, st
 const ModelS = Schema.Struct({ ok: Schema.Boolean, label: Schema.String, modelJson: Schema.String, detail: Schema.String });
 const TargetS = Schema.Struct({ ok: Schema.Boolean, threadId: Schema.String, statePath: Schema.String });
 const IdleS = Schema.Struct({ ok: Schema.Boolean, reason: Schema.String, beforeMtimeMs: Schema.Number });
+const NoticesS = Schema.Struct({ brief: Schema.String, status: Schema.String, keep: Schema.Array(Schema.String), detail: Schema.String });
 const CheckS = Schema.Struct({ ok: Schema.Boolean, outcome: Schema.String, lines: Schema.Number, runCount: Schema.Number });
 const VerdictS = Schema.Struct({ outcome: Schema.String });
 
@@ -380,7 +456,10 @@ workflow(
 
     const marker = updateMarker(runKey);
     const freshMessage = buildFreshContextMessage(statePath, runKey);
-    const updated = yield* agent.try("update-state", { thread: { threadId }, brief: buildUpdateBrief(statePath, runKey), timeout: UPDATE_TIMEOUT });
+    const notices = yield* step("prepare-update-brief", { returns: NoticesS }, Effect.gen(function* () {
+      return yield* Effect.promise(() => checkNotices(statePath, runKey, idle.beforeMtimeMs));
+    }));
+    const updated = yield* agent.try("update-state", { thread: { threadId }, brief: notices.brief, timeout: UPDATE_TIMEOUT });
 
     const check = yield* step("check-state-file", { returns: CheckS }, Effect.gen(function* () {
       if (updated.outcome !== "done") {
@@ -392,6 +471,12 @@ workflow(
         recordSkip(threadId, file.reason, { lines: file.lines });
         return { ok: false, outcome: "coordinator-clear-skipped", lines: file.lines, runCount: 0 };
       }
+      const kept = restoreNotices(fs.readFileSync(statePath, "utf8"), notices.keep);
+      if (kept.restored) {
+        fs.writeFileSync(`${statePath}.tmp`, kept.note);
+        fs.renameSync(`${statePath}.tmp`, statePath);
+      }
+      appendWorkflowRow({ workflow: NAME, action: "notice-check", run: runKey, outcome: notices.status, duration_ms: Date.now() - startedAtMs, kept: notices.keep.length, restored: kept.restored, ...(notices.detail ? { detail: notices.detail } : {}) });
       const st = yield* Effect.promise(() => readThreadState(threadId, READ_MESSAGES));
       if (!st.ok) {
         recordSkip(threadId, "thread-read-failed", { lines: file.lines });

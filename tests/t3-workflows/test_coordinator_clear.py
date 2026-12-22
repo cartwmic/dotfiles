@@ -19,8 +19,27 @@ from harness_lib import REPO, run_harness
 
 WORKFLOW = REPO / "dot_t3/workflows/coordinator-clear.ts"
 
+FIXTURE_JS = r"""
+function clearDatabase(db, flags, items = []) {
+  const rows = [
+    ...Object.entries(flags).map(([run, on]) => on ? {run, freshContext:true} : {run}),
+    ...items,
+  ];
+  execFileSync('sqlite3', ['-bail', db, `
+    CREATE TABLE fixture_rows(event TEXT);
+    INSERT INTO fixture_rows SELECT value FROM json_each(${sqlq(JSON.stringify(rows))});
+    CREATE VIEW orchestration_v2_projection_runs AS
+      SELECT event->>'$.run' run_id, event payload_json FROM fixture_rows WHERE event->>'$.run' IS NOT NULL;
+    CREATE VIEW orchestration_v2_projection_turn_items AS
+      SELECT event->>'$.thread' thread_id, event->>'$.type' type, event->>'$.status' status, event->>'$.at' updated_at,
+             event payload_json FROM fixture_rows
+      WHERE event->>'$.thread' IS NOT NULL;
+  `]);
+}
+"""
+
 # The pure helpers: the busy rule, the prompt and note checks, the scratch bypass, the skip count, the brief and the flag reader.
-HELPERS_JS = r"""
+HELPERS_JS = FIXTURE_JS + r"""
 runScenario(async () => {
   const { spawn } = require('node:child_process');
   const C = coordinatorClearMod;
@@ -111,7 +130,7 @@ runScenario(async () => {
 
   // the flag reader: read-only, and a run id that is not a plain id is refused before any query
   const db = path.join(dir, 'runs.sqlite');
-  execFileSync('sqlite3', [db, "CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, payload_json TEXT); INSERT INTO orchestration_v2_projection_runs VALUES ('run-3', '{\"freshContext\":true}'); INSERT INTO orchestration_v2_projection_runs VALUES ('run-4', '{}');"]);
+  clearDatabase(db, {'run-3':true, 'run-4':false});
   process.env.COORDINATOR_CLEAR_DB = db;
   same(await C.freshFlag('run-3'), '1', 'a fresh-context run reads 1');
   same(await C.freshFlag('run-4'), '', 'a run without the flag reads empty');
@@ -136,7 +155,7 @@ runScenario(async () => {
 """
 
 # The workflow, run through the stand-in. Each case is one run of the workflow against a fresh scripted thread and note.
-CASES_JS = r"""
+CASES_JS = FIXTURE_JS + r"""
 runScenario(async () => {
   const CO = 'mcp:test-coordinator';
   const WF = 'coordinator-clear';
@@ -161,11 +180,9 @@ runScenario(async () => {
     const bin = path.join(dir, 't3');
     fs.writeFileSync(bin, `#!/bin/sh\nCOORD_FAKE_DIR='${dir}' exec '${process.execPath}' '${path.join(dir, 't3.js')}'\n`, { mode: 0o755 });
     const db = path.join(dir, 'runs.sqlite');
-    const runRows = Object.entries(c.flags ?? {}).map(([id, on]) => `INSERT INTO orchestration_v2_projection_runs VALUES ('${id}', '${on ? '{"freshContext":true}' : '{}'}');`).join(' ');
-    execFileSync('sqlite3', [db, `CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, payload_json TEXT); ${runRows}`]);
-
+    clearDatabase(db, c.flags ?? {}, c.items);
     process.env.ASK_OWNER_T3_BIN = bin;
-    process.env.COORDINATOR_CLEAR_DB = db;
+    process.env.COORDINATOR_CLEAR_DB = c.unreadable ? db + '.absent' : db;
     process.env.STEWARD_HOSTNAME = c.host ?? 'omarchy';
     if (c.switchOff) process.env.STEWARD_COORDINATOR_CLEAR = '0';
     else delete process.env.STEWARD_COORDINATOR_CLEAR;
@@ -213,13 +230,13 @@ runScenario(async () => {
     const r = await runAsync(WF, payload);
     const rows = logRows().slice(before).filter((x) => x.workflow === WF);
     const reads = JSON.parse(fs.readFileSync(path.join(dir, 'script.json'), 'utf8')).i;
-    return { outcome: r.result.outcome, calls: r.calls, rows, reads, runId: r.runId };
+    return { outcome: r.result.outcome, calls: r.calls, rows: rows.filter((x) => x.action !== 'notice-check'), notices: rows.filter((x) => x.action === 'notice-check').map((x) => [x.outcome, x.kept, x.restored]), note: fs.existsSync(statePath) ? fs.readFileSync(statePath, 'utf8') : '', reads, runId: r.runId };
   }
 
   const LINES = (n) => Array.from({ length: n }, (_, i) => `line ${i + 1}`).join('\n') + '\n';
   const NOTE = '# Coordinator State\n- Michael: standing rule\n- None.\n';
   const names = (r) => r.calls.map((x) => x.name);
-  const outcomes = (r) => r.rows.map((x) => x.outcome);
+  const outcomes = (r) => r.rows.filter((x) => x.action === 'scheduled-run').map((x) => x.outcome);
   // why a run stopped: the reason on its first skip row, else the outcome of its first row (a failure, a config failure, a disabled run, a clear)
   const reasonOf = (r) => { const skip = r.rows.find((x) => x.outcome === 'coordinator-clear-skipped'); return skip ? skip.reason : (r.rows[0] ? r.rows[0].outcome : ''); };
   let cases = 0;
@@ -310,6 +327,26 @@ runScenario(async () => {
   const otherHost = await runCase({ host: 'agent-host', note: NOTE }); cases += 1;
   same([otherHost.outcome, names(otherHost)], ['skipped-disabled', []], 'a host the approval does not list runs nothing');
 
+  // A notice leaves the note only after Main ran a digest. The heading carries the words the Coordinator really adds.
+  const MAIN = 'a6ef7baf-c273-4a3e-91f8-535cef4d7aaf';
+  const oldNote = '## Unsent FYIs (for next digest)\n- A small update.\n- Another update.\n';
+  const lostOne = '## Conversations\n- None.\n## Unsent FYIs (since the last digest)\n- Another update.\n- A new one.\n';
+  const digest = { thread: MAIN, type: 'command_execution', status: 'completed', at: new Date(Date.now() + 1000).toISOString(), input: "/usr/bin/zsh -lc 'coordinator-digest --since \"1 hour ago\"'" };
+  const notDelivered = [{ ...digest, thread: 'other' }, { ...digest, status: 'failed' }, { ...digest, at: '2020-01-01T00:00:00Z' }, { ...digest, input: 'command -v coordinator-digest' }];
+  const flags = { 'run-3': true };
+  const kept = await runCase({ oldNote, items: notDelivered, note: lostOne, flags });
+  same([kept.outcome, kept.notices], ['coordinator-cleared', [['no-digest', 2, 1]]], 'a lost notice is put back and the clear goes on');
+  same(kept.note, lostOne.replace('digest)\n', 'digest)\n- A small update.\n'), 'only the lost notice is added, under the heading in use');
+  same(kept.calls[0].opts.brief.includes('word for word') && kept.calls[0].opts.brief.includes('\n- A small update.\n- Another update.\n'), true, 'the Coordinator is given the notices to copy');
+  const asked = await runCase({ oldNote, items: [...notDelivered, digest], note: lostOne, flags });
+  same([asked.outcome, asked.notices, asked.note], ['coordinator-cleared', [['digest-asked', 0, 0]], lostOne], 'after a digest in Main the Coordinator may drop notices');
+  same(asked.calls[0].opts.brief.includes('word for word'), false, 'and is not told to keep them');
+  const blind = await runCase({ oldNote, items: [digest], note: NOTE, flags, unreadable: true });
+  same(blind.notices, [['read-failed', 2, 2]], 'a database that cannot be read proves no digest');
+  same(blind.note, NOTE + '## Unsent FYIs\n- A small update.\n- Another update.\n', 'a note that lost the whole section gets it back');
+  const noNotices = await runCase({ oldNote: '## Unsent FYIs\n- None.\n', note: NOTE, flags });
+  same([noNotices.notices, noNotices.note], [[['none', 0, 0]], NOTE], 'no notices, nothing to keep');
+
   script.reply = savedReply;
   script.fails = savedFails;
   process.env.ASK_OWNER_T3_BIN = savedBin;
@@ -344,6 +381,18 @@ runScenario(async () => {
 
 
 class CoordinatorClearTests(unittest.TestCase):
+    def test_unsent_notices_and_digest_commands_are_read_as_written(self):
+        result = run_harness("clear-notices", r"""
+const {parseUnsentFyis, runsDigest} = coordinatorClearMod;
+same(parseUnsentFyis('- outside\n## Unsent FYIs (since 06:16Z digest)\n- A   small\n  update.\n* Another update.\n## More\n- outside'), ['A small update.', 'Another update.'], 'one line for each bullet');
+same(parseUnsentFyis('## Unsent FYIs\n- None.'), [], 'no notices');
+// Commands Main ran in December 2026.
+for (const c of ['coordinator-digest', "/usr/bin/zsh -lc 'coordinator-digest --since \"2026-12-13T01:52:00Z\"'", 'open-items; echo "===DIGEST==="; coordinator-digest', '(coordinator-digest || true)', 'coordinator-digest > /tmp/d.txt; echo "RC=$?"']) same(runsDigest(c), true, c);
+for (const c of ['command -v coordinator-digest', 'command -v open-items coordinator-digest fleet-view', 'tail -55 ~/.local/bin/coordinator-digest |cut -c1-230', 'head -100 "$(command -v coordinator-digest)"', "rg -n 'check|coordinator-digest' x"]) same(runsDigest(c), false, c);
+console.log(JSON.stringify({ok:true}));
+""")
+        self.assertTrue(result["ok"])
+
     def test_the_checks_that_decide_a_clear(self):
         data = run_harness("coordinator-clear-helpers", HELPERS_JS)
         self.assertTrue(data["ok"])
