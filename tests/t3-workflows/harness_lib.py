@@ -2438,8 +2438,8 @@ same((await runAsync(WD, {})).result.outcome, 'healthy', 'the pod stewards are n
 reset();
 writeJsonl(wfLog, [{ utc: iso(1000), workflow: WD, action: 'scheduled-run', outcome: 'precheck-quiet' }]);
 seenLongAgo(['steward-obligations'], 27 * HOUR);
-same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'steward-obligations silent for 27 hours on omarchy');
-if (!scans().pop().detail.includes('missed wake: steward-obligations')) fail('the omarchy steward miss must be named');
+alertsNow('steward-obligations silent for 27 hours on omarchy', await runAsync(WD, {}));
+told('steward-obligations silent for 27 hours on omarchy', 'missed wake: steward-obligations has not logged');
 process.env.STEWARD_HOSTNAME = 'agent-host';
 // a damaged state file is the same as none: no crash, the worst case is one repeated alert
 reset();
