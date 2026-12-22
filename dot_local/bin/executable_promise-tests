@@ -6,23 +6,32 @@ the merge base's version of the listed test files over it in a clean temporary f
 It is read from the merge base too, so a branch cannot take a promise off the list and pass. A base with no list yet is judged by the branch's own.
 Take this script from the merge base as well when the repo holds a copy of it. docs/promise-tests.md has the list format and the line for a repo's CI.
 
-Prints one JSON line per promise: `promise-tests: {"promise": ..., "tests_run": N, "result": "passed" or "failed", "seconds": S}`.
 Exit 0 when every promise holds or there is nothing to compare, 1 when one is broken, 2 when the check could not run.
+
+Record: one JSON line per run in ${XDG_STATE_HOME:-~/.local/state}/promise-tests/log.jsonl, written on every exit path and printed after `promise-tests: `:
+{utc, run, repo, head, base, outcome (kept|broken|nothing-to-compare|could-not-run), exit, promises [{promise, tests_run, result (passed|failed), seconds}],
+ reason (only when it could not run), duration_s}. Never a test's output. --help writes none.
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import time
 import tomllib
+import traceback
+import uuid
 
-# Runs one test file's listed tests as `python3 FILE` would import them, and writes what happened to a file: the tests' own output cannot pass for it.
+# Runs one test file's listed tests, and writes what happened to a file: the tests' own output cannot pass for it. It loads that exact file, never another
+# module of the same name; the file's folder comes last on the path, so a file beside it cannot stand in for a library.
 RUNNER = """
-import importlib, json, os, sys, unittest
+import importlib.util, json, os, sys, unittest
 path, out, *names = sys.argv[1:]
-sys.path.insert(0, os.path.dirname(os.path.abspath(path)))
-module = importlib.import_module(os.path.basename(path).removesuffix(".py"))
+sys.path.append(os.path.dirname(os.path.abspath(path)))
+spec = importlib.util.spec_from_file_location(os.path.basename(path).removesuffix(".py"), os.path.abspath(path))
+module = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
 answers = []
 for name in names:
     loader = unittest.TestLoader()
@@ -55,19 +64,23 @@ def git(repo, *args, stdin=None, env=None):
 
 
 def read_list(text, where):
-    """The promises of a list, each with `says`, `files` and either `tests` or `command` with `expect`."""
+    """The promises of a list: `says`, with either `tests` or `command` and `expect`; and `files`, to which the files that `tests` names are added."""
     try:
         promises = tomllib.loads(text)["promise"]
+        if not (isinstance(promises, list) and promises):
+            raise ValueError("it holds no [[promise]]")
         for p in promises:
-            strings = [p["says"], *p["files"], *(p["tests"] if "tests" in p else [p["command"], *p["expect"]])]
-            if not all(isinstance(s, str) and s for s in strings) or not p["files"] or not (p.get("tests") or p.get("expect")):
-                raise ValueError("a promise needs `says`, `files`, and `tests` or `command` with `expect`")
-            if any("::" not in t for t in p.get("tests", [])):
-                raise ValueError("a test is FILE::CLASS or FILE::CLASS.METHOD")
+            if set(p) - {"files"} not in ({"says", "tests"}, {"says", "command", "expect"}) or not (p.get("tests") or p.get("files")):
+                raise ValueError("a promise has `says`, and either `tests`, or `command` with `expect` and `files`")
+            for key, value in p.items():
+                kind = str if key in ("says", "command") else list
+                if not isinstance(value, kind) or not value or not all(isinstance(v, str) and v.strip() for v in value if kind is list):
+                    raise ValueError("`%s` must be %s" % (key, "a text" if kind is str else "a list of texts"))
+            if not all(re.fullmatch(r"[^:]+\.py::\w+(\.\w+)?", t) for t in p.get("tests", [])):
+                raise ValueError("a test is FILE.py::CLASS or FILE.py::CLASS.METHOD")
+            p["files"] = sorted({f.rstrip("/") for f in p.get("files", [])} | {t.partition("::")[0] for t in p.get("tests", [])})
     except (tomllib.TOMLDecodeError, KeyError, TypeError, ValueError) as e:
         raise CannotRun("the list %s cannot be read: %s: %s" % (where, type(e).__name__, e)) from None
-    if not promises:
-        raise CannotRun("the list %s holds no promise" % where)
     return promises
 
 
@@ -92,9 +105,13 @@ def run_python(tree, tests, scratch):
     ran, wrong = 0, []
     for path, names in by_file.items():
         out = os.path.join(scratch, "answers.json")
-        done = subprocess.run([sys.executable, "-P", "-c", RUNNER, path, out, *names], cwd=tree, stderr=subprocess.STDOUT)
+        # The cache folder is moved away, so a compiled file committed on the branch is never loaded for a source file.
+        done = subprocess.run([sys.executable, "-P", "-X", "pycache_prefix=" + os.path.join(scratch, "pycache"), "-c", RUNNER, path, out, *names],
+                              cwd=tree, stderr=subprocess.STDOUT)
+        if done.returncode:
+            wrong.append("%s exited %d" % (path, done.returncode))
         if not os.path.exists(out):  # it died on the way: an import error, or an exit from inside the code under test
-            wrong.append("%s stopped before its tests finished (exit %d)" % (path, done.returncode))
+            wrong.append("%s stopped before its tests finished" % path)
             continue
         with open(out) as f:
             answers = json.load(f)
@@ -124,19 +141,25 @@ def check(promise, absent, judge, tree, scratch):
     return run_command(tree, promise["command"], promise["expect"])
 
 
-def main(argv):
-    if argv in (["-h"], ["--help"]):
-        print(__doc__)
-        return 0
+def repo_name(repo):
+    """OWNER/REPO from the origin's address, which may hold a password; with no origin, the folder's name."""
+    done = subprocess.run(["git", "-C", repo, "remote", "get-url", "origin"], capture_output=True, text=True)
+    name = re.search(r"([^/:@]+/[^/:@]+?)(\.git)?/?$", done.stdout.strip())
+    return name.group(1) if name else os.path.basename(repo)
+
+
+def judge_head(argv, record):
+    """Fills `record` as it learns things, so a run that stops half-way still says how far it came."""
     if len(argv) != 3:
         raise CannotRun("usage: promise-tests REPO BASE_REF LIST")
     repo, base_ref, list_path = argv
     repo = git(repo, "rev-parse", "--show-toplevel").decode().rstrip("\n")
-    head = git(repo, "rev-parse", "HEAD").decode().strip()
-    judge = git(repo, "merge-base", base_ref, "HEAD").decode().strip()
+    record["repo"] = repo_name(repo)
+    record["head"] = head = git(repo, "rev-parse", "HEAD").decode().strip()
+    record["base"] = judge = git(repo, "merge-base", base_ref, "HEAD").decode().strip()
     if judge == head:
         print("promise-tests: %s is already in %s, so there is nothing to compare" % (head[:9], base_ref))
-        return 0
+        return "nothing-to-compare"
     if git(repo, "ls-tree", judge, "--", list_path):
         print("promise-tests: %s's copy at %s judges %s" % (base_ref, judge[:9], head[:9]))
     else:
@@ -144,30 +167,57 @@ def main(argv):
         judge = head
     promises = read_list(git(repo, "show", "%s:%s" % (judge, list_path)).decode(), "%s at %s" % (list_path, judge[:9]))
     files = {f for p in promises for f in p["files"]}
-    absent = {f for f in files if not git(repo, "ls-tree", judge, "--", f.rstrip("/"))}
+    absent = {f for f in files if not git(repo, "ls-tree", judge, "--", f)}
     broken = []
     with tempfile.TemporaryDirectory(prefix="promise-tests-") as scratch:
-        tree = copy_tree(repo, judge, sorted(f.rstrip("/") for f in files - absent), scratch)
+        tree = copy_tree(repo, judge, sorted(files - absent), scratch)
         for promise in promises:
             print("promise-tests: checking: %s" % promise["says"], flush=True)
             started = time.monotonic()
             ran, wrong = check(promise, absent, judge, tree, scratch)
             if wrong:
                 broken.append((promise["says"], wrong))
-            print("promise-tests: " + json.dumps({"promise": promise["says"], "tests_run": ran, "result": "failed" if wrong else "passed",
-                                                  "seconds": round(time.monotonic() - started, 1)}), flush=True)
+            record["promises"].append({"promise": promise["says"], "tests_run": ran, "result": "failed" if wrong else "passed",
+                                       "seconds": round(time.monotonic() - started, 1)})
     for says, wrong in broken:
         print("\npromise-tests: BROKEN PROMISE: %s" % says)
         for line in wrong:
             print("  " + line)
         print("  These are %s's tests, run on this branch's code. Fix the code so they pass.\n"
               "  A real change to this promise needs the owner's answer: ask before you go on." % base_ref)
-    return 1 if broken else 0
+    return "broken" if broken else "kept"
+
+
+def main(argv):
+    if argv in (["-h"], ["--help"]):
+        print(__doc__)
+        return 0
+    started = time.monotonic()
+    record = {"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "run": uuid.uuid4().hex, "repo": None, "head": None, "base": None,
+              "outcome": "could-not-run", "exit": 2, "promises": []}
+    try:
+        record["outcome"] = judge_head(argv, record)
+        record["exit"] = 1 if record["outcome"] == "broken" else 0
+    except CannotRun as e:
+        record["reason"] = str(e)
+    except Exception as e:  # a fault of this command is not a broken promise
+        traceback.print_exc()
+        record["reason"] = "%s: %s" % (type(e).__name__, e)
+    finally:
+        record["duration_s"] = round(time.monotonic() - started, 1)
+        line = json.dumps(record)
+        if "reason" in record:
+            print("promise-tests: could not run: %s" % record["reason"], file=sys.stderr, flush=True)
+        print("promise-tests: " + line, flush=True)
+        try:
+            folder = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "promise-tests")
+            os.makedirs(folder, exist_ok=True)
+            with open(os.path.join(folder, "log.jsonl"), "a") as f:
+                f.write(line + "\n")
+        except OSError as e:  # a log that cannot be written never changes the answer
+            print("promise-tests: the log was not written: %s" % e)
+    return record["exit"]
 
 
 if __name__ == "__main__":
-    try:
-        sys.exit(main(sys.argv[1:]))
-    except CannotRun as e:
-        print("promise-tests: could not run: %s" % e, file=sys.stderr)
-        sys.exit(2)
+    sys.exit(main(sys.argv[1:]))

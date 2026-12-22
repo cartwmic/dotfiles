@@ -5,7 +5,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 command=dot_local/bin/executable_promise-tests
-from=$(git merge-base origin/main HEAD)
+from=$(git merge-base origin/main HEAD) || from=HEAD   # the command finds no base either: it says so, records it and exits 2
 if [ -z "$(git ls-tree "$from" -- "$command")" ]; then
   echo "promise-tests: main has no $command yet, so this branch's own copy runs"
   from=HEAD

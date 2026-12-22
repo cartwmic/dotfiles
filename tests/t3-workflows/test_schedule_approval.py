@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""workflow_clients/schedule-approval.ts: every row of tests/support/schedule_approval_cases.json, and the env kill switch read from the process env and watchdog.env.
+"""workflow_clients/schedule-approval.ts: every row of tests/support/schedule_approval_cases.json, the env kill switch read from the process env and watchdog.env,
+and the workflows themselves: one with no approved row starts nothing.
 
 The helper is loaded through ts_loader.js (the same loader the workflows' tests use), in one node process, so the rows are checked against the TypeScript the workflows import.
 
@@ -15,6 +16,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+from harness_lib import run_harness
 
 REPO = Path(__file__).resolve().parents[2]
 TS_LOADER = REPO / "tests/t3-workflows/ts_loader.js"
@@ -66,6 +69,39 @@ class ScheduleApprovalCases(unittest.TestCase):
         mismatches = [(g, c["id"]) for g, c in zip(got, table) if (g["ok"], g["reason"]) != (c["ok"], c["reason"])]
         self.assertEqual(mismatches, [], "helper answers that differ from the shared table")
         self.assertEqual([g["id"] for g in got], [c["id"] for c in table])
+
+
+# Every workflow with a schedule, run with no row for any of them. What a run starts: an agent, a message, a card, the triage model, the link renewal.
+NO_ROW = r"""
+runScenario(async () => {
+  const renewed = path.join(tmpRoot, 'renewed');
+  process.env.STEWARD_LINK_RENEW_BIN = fakeBin('link-renew', `echo x >> '${renewed}'\necho '{}'`);
+  fs.writeFileSync(t3ListFile, 'f0e1d2c3b4a5  failed  change  change x\n');   // a failed run, so the watchdog has something to report
+  const file = path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml');
+  const rows = (names) => fs.writeFileSync(file, 'version: 1\nschedules:\n' + names.map((n) => `  ${n}:\n    kind: t3-workflow\n    enabled: true\n    approved_by: someone\n    approved_at: "2026-01-02"\n`).join(''));
+  const size = (f) => (fs.existsSync(f) ? fs.statSync(f).size : 0);
+  const started = async (name) => {
+    const before = [sends().length, asks.length, size(triageCalls), size(renewed)];
+    const run = await runAsync(name, {});
+    const after = [sends().length, asks.length, size(triageCalls), size(renewed)];
+    return run.calls.length > 0 || JSON.stringify(before) !== JSON.stringify(after);
+  };
+  const scheduled = registered.filter((w) => (w.opts.triggers || []).length).map((w) => w.name);
+  rows([]);
+  for (const name of scheduled) if (await started(name)) fail(`${name} has no approved row and ran`);
+  rows(scheduled);
+  const stewards = scheduled.filter((n) => n.startsWith('steward-'));
+  let one = false;
+  for (const name of stewards) one = one || (await started(name));
+  if (!one) fail(`no steward started with its row approved, so this test shows nothing: ${stewards}`);
+  console.log(JSON.stringify({ scheduled }));
+});
+"""
+
+
+class NoApprovedRow(unittest.TestCase):
+    def test_no_scheduled_workflow_starts_anything_without_its_row(self):
+        self.assertTrue(run_harness("no-approved-row", NO_ROW)["scheduled"])
 
 
 class KillSwitch(unittest.TestCase):

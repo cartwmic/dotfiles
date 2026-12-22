@@ -16,7 +16,7 @@ It prints the promise in plain words and the test that failed. Fix the code. If 
 [[promise]]
 says = "A schedule with no approved row does not run."
 tests = ["tests/schedules/test_approval.py::ApprovalCases"]
-files = ["tests/schedules", "tests/support"]
+files = ["tests/support"]
 
 [[promise]]
 says = "The engine never merges a change nobody approved."
@@ -26,11 +26,13 @@ files = ["tests/merge.rs"]
 ```
 
 - `says`: the promise, in a sentence the owner would recognise.
-- `tests`: Python unittest names, `FILE::CLASS` or `FILE::CLASS.METHOD`.
-- `command` with `expect`: any other test runner. It must exit 0 and print a line holding each expected text. Name each test there, so one that is gone or skipped fails. The folder is a fresh copy with no `.git` and nothing installed, so the command installs what it needs.
-- `files`: what the tests need from main: the test files, their helpers and their data. Name whole folders where you can: then a branch cannot add a module beside a test that replaces one the test imports.
+- `tests`: Python unittest names, `FILE::CLASS` or `FILE::CLASS.METHOD`. Each FILE comes from main and is loaded by its path, so nothing else with its name can run instead.
+- `command` with `expect`, in place of `tests`: any other test runner. It must exit 0 and print a line holding each expected text. Name each test there, so one that is gone or skipped fails. The folder is a fresh copy with no `.git` and nothing installed, so the command installs what it needs.
+- `files`: what else the tests need from main: helpers and data, and with `command` the test files too. A helper that is not listed is the branch's. Name whole folders where you can: then a branch cannot add a module beside a helper that replaces it.
 
-Keep the list short, and pick tests that check what a caller sees. A test that reads internals blocks honest changes.
+A misspelled key, a text where a list belongs, or `tests` and `command` together stops the check.
+
+Keep the list short, and pick tests that check what a caller sees. A test that reads internals, or the exact words of a message, blocks honest changes.
 
 ## In another repo
 
@@ -43,21 +45,32 @@ promise-tests . origin/main tests/promises.toml
 A CI machine has no installed copy. Commit the command to the repo, for example as `scripts/promise-tests`, and run main's copy of it (Python 3.11 or newer, and a checkout with full history):
 
 ```sh
-git show "$(git merge-base origin/main HEAD):scripts/promise-tests" > /tmp/promise-tests && python3 -I /tmp/promise-tests . origin/main tests/promises.toml
+promise_script=$(mktemp)
+trap 'rm -f "$promise_script"' EXIT
+git show "$(git merge-base origin/main HEAD):scripts/promise-tests" > "$promise_script"
+python3 -I "$promise_script" . origin/main tests/promises.toml
 ```
 
-That line works from the second pull request on: the first one has to put the command on main.
+Put these lines in a script of their own that starts with `set -eu`. They work from the second pull request on: the first one has to put the command on main.
 
 ## Count the false blocks
 
-Each run prints one line per promise: `promise-tests: {"promise": ..., "tests_run": ..., "result": ..., "seconds": ...}`. To list the pull request runs it failed:
+Each run writes one JSON line to `~/.local/state/promise-tests/log.jsonl` (under `$XDG_STATE_HOME` when it is set) and prints the same line after `promise-tests: `. It holds the UTC time, an id for the run, the repo, the head and base commits, the outcome, the exit code, each promise with its result and seconds, and the duration. The outcome is `kept`, `broken`, `nothing-to-compare` or `could-not-run`, and the last one has a `reason`. A test's output is never in it.
+
+The runs on this machine that stopped someone:
+
+```sh
+grep -hE '"outcome": "(broken|could-not-run)"' ~/.local/state/promise-tests/log.jsonl
+```
+
+A CI machine is thrown away after its run, so read the same line from the CI log:
 
 ```sh
 gh run list --workflow ci.yml --event pull_request --status failure --limit 100 --json databaseId --jq '.[].databaseId' |
-  while read -r id; do gh run view "$id" --log-failed | grep -h 'promise-tests: {.*"result": "failed"' | sed "s/^/$id /"; done
+  while read -r id; do gh run view "$id" --log-failed | grep -hE 'promise-tests: \{.*"outcome": "(broken|could-not-run)"' | sed "s/^/$id /"; done
 ```
 
-A false block is a failure on a change that kept the promise. After two of them, change course: narrow the test or take it off the list.
+A false block is either of these on a change that kept the promise. After two of them, change course: narrow the test or take it off the list.
 
 Way back: delete the `promise` lines of `scripts/ci-linux.sh`.
 
