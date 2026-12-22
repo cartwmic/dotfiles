@@ -1,13 +1,31 @@
 #!/usr/bin/env python3
 """Local GitHub CLI transcript backed by real Git objects. No network or credentials."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 args = sys.argv[1:]
+
+
+def hold():
+    """Never answer, unless the test names this stop in "go": T3 was killed while this command ran."""
+    stop = json.loads(Path("cut").read_text())["id"]
+    Path("cut").rename("held")
+    parent = os.getppid()
+    while not Path("go-" + stop).exists() and os.getppid() == parent:
+        time.sleep(0.02)
+
+
 with open("calls", "a") as out:
     print(json.dumps(args), file=out)
+if Path(sys.argv[0]).name in ("gh", "t3") and Path("cut").exists():
+    cut = json.loads(Path("cut").read_text())
+    seen = sum(any(cut["text"] in arg for arg in json.loads(line)) for line in Path("calls").read_text().splitlines())
+    if any(cut["text"] in arg for arg in args) and seen == cut["count"] and not cut["after"]:
+        hold()
 
 
 def git(*argv):
@@ -34,6 +52,9 @@ if Path(sys.argv[0]).name == "t3":
         emit({"runId": "landing"})
     # A run no test listed in "runs" has ended. None is a run T3 does not know.
     if args[:2] == ["workflow", "show"]:
+        data = json.loads(Path("snapshot").read_text())
+        if data["fault"] == "taken" and "reviewed" in data:
+            Path(data["take"]).write_text(data["entry"])
         run = json.loads(Path("runs").read_text()).get(args[2], {"status": "completed", "endedAt": "then"})
         emit({"run": run}) if run else sys.exit(1)
     assert args[:3] == ["workflow", "start", "decision"]
@@ -53,6 +74,8 @@ if args[:2] == ["repo", "view"]:
     print("cartwmic/dotfiles")
     sys.exit()
 data = json.loads(Path("snapshot").read_text())
+if data["fault"] == "down" and Path(sys.argv[0]).name == "gh":
+    sys.exit(1)
 if Path(sys.argv[0]).name == "plane-item":
     if args == ["exists", "AGENT-467"]:
         sys.exit(1 if data["fault"] == "plane" else 0)
@@ -78,8 +101,6 @@ if args[0] == "api":
         emit([])
     route = args[1].split("/", 3)[-1]
     if route == "commits/main":
-        if data["fault"] == "taken" and "reviewed" in data:
-            Path(data["take"]).write_text('{"type": "lock", "run": "other"}')
         if data["fault"] == "move":
             original = data["base"]
             data["base"] = data["moved"]
@@ -185,13 +206,17 @@ if args[:2] == ["pr", "create"]:
     print("https://github.com/cartwmic/dotfiles/pull/9")
     sys.exit()
 if args[:2] == ["pr", "merge"]:
+    if data["fault"] == "merge-refused":
+        sys.exit(1)
     target = data[args[2]]
     head = target["head"]["sha"]
     assert data.get("reviewed") == (None if "--admin" in args else head)
     assert head == args[args.index("--match-head-commit") + 1]
     assert "--squash" in args or "--merge" in args
     merged = git("commit-tree", git("rev-parse", head + "^{tree}"), "-p", data["base"], "-m", "merged")
-    target.update(merged=True, merge_commit_sha=merged)
+    target.update(merged=True, merge_commit_sha=merged, state="closed")
     Path("snapshot").write_text(json.dumps(data))
-    sys.exit()
+    if Path("cut").exists() and json.loads(Path("cut").read_text())["after"]:
+        hold()
+    sys.exit(data["fault"] == "merge-error")
 raise ValueError(args)

@@ -19,6 +19,8 @@ export type ReviewRecord = {
   repo: string; pr: number; rounds: Round[]; findings: Finding[]; marks: Record<string, Mark>;
   // The T3 run that last took the PR. A mark clears it, so a run that stood still while the lead marked starts again.
   lock?: string;
+  // Every run that ever took it. A run that had the PR and lost it never gets it back.
+  runs: string[];
 };
 export type Seat = { name: string; model: string };
 type Found = Omit<Finding, "id" | "round" | "reviewer">;
@@ -30,9 +32,9 @@ export type Entry =
 
 // The entries were checked when they were added, so none is checked again and a later rule cannot make an old record unreadable.
 export function replay(repo: string, pr: number, entries: Entry[]): ReviewRecord {
-  let record: ReviewRecord = { repo, pr, rounds: [], findings: [], marks: {} };
+  let record: ReviewRecord = { repo, pr, rounds: [], findings: [], marks: {}, runs: [] };
   for (const entry of entries) {
-    if (entry.type === "lock") record = { ...record, lock: entry.run };
+    if (entry.type === "lock") record = { ...record, lock: entry.run, runs: [...record.runs, entry.run] };
     else if (entry.type === "round") record = openRound(record, entry);
     else if (entry.type === "answer") record = addReview(record, entry.round, entry.reviewer, entry.findings);
     else record = { ...putMark(record, entry.id, entry.mark), lock: undefined };

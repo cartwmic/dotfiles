@@ -84,7 +84,8 @@ function logStopped(p: Payload, runId: string | undefined, outcome: string, reas
   }
 }
 
-function saveAnswer(p: Payload, run: string, at: { head: string; intent: string }, round: number, reviewer: Reviewed, findings: Omit<Finding, "id" | "round" | "reviewer">[]) {
+async function saveAnswer(io: ReturnType<typeof landIo>, p: Payload, run: string, at: { head: string; intent: string }, round: number, reviewer: Reviewed, findings: Omit<Finding, "id" | "round" | "reviewer">[]) {
+  await io.mustGo(run);
   addEntry(p.repo, p.pr, record => {
     if (!askedRound(record, round, at)) throw Error("The answer of " + reviewer.name + " was dropped, because the review of " + at.head.slice(0, 9) + " it was for is gone");
     mustHold(record, p.pr, run);
@@ -153,7 +154,7 @@ workflow("review", {
       const { from, same } = await diffSince(since?.head);
       if (!since && same) throw Error("Nothing to review");
       if (before && same && !fixed.length) {
-        saveAnswer(p, run.id, at, round, { ...before, kind: "unchanged" }, []);
+        await saveAnswer(io, p, run.id, at, round, { ...before, kind: "unchanged" }, []);
         log("review", "unchanged", start, { reviewer: seat.name, head: item.head, round, covers, fits: before.fits, reason: "nothing changed since this reviewer last finished" });
       } else jobs.push({ seat, kind: since ? "fixes" : "full", from, fixed, before });
     }
@@ -216,7 +217,7 @@ workflow("review", {
         // On shared work the owner answers this on a card. land opens it.
         ...(!fits && item.bar === "personal" ? [{ key: "fits", where: "", breaks: "It does not fit the approved request: " + fitsReason, serious: false }] : []),
       ];
-      saveAnswer(p, run.id, at, round, { name: seat.name, model: seat.model, executedModel,
+      await saveAnswer(io, p, run.id, at, round, { name: seat.name, model: seat.model, executedModel,
         kind: job.kind, covered: keys.filter(key => !skipped.includes(key)), skipped, fits, fitsReason }, found);
       log("review", skipped.length ? "incomplete" : "recorded", start, { reviewer: seat.name, model: executedModel, head: item.head, round, kind: job.kind, covers, findings: found.length, skipped, fits });
       return skipped.length ? seat.name + " skipped " + skipped.join(", ") : "";

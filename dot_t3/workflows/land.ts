@@ -1,4 +1,4 @@
-// Manual T3 workflow. Every mutation is in a journaled step.
+// Manual T3 workflow. Everything up to the merge is one step that does its work only once. The steps after it are journaled.
 // It checks that the review is complete for the exact head. It never judges what the reviewers said.
 import * as path from "node:path";
 import * as timers from "node:timers/promises";
@@ -9,13 +9,13 @@ import { fitsQuestion, leftOpen, markQuestion, misfits, mustHold, openReasons, w
 import { loadSeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
-import { actionLines, field, landIo, readRecord, sha, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
+import { actionLines, field, landIo, logged, readRecord, sha, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import type { Loaded, Pin } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
 
 const { workflow, step } = T3;
 type Payload = {
-  repo: string; project: string; projectPath: string; prs: number[]; override: string; change_id: string;
+  repo: string; project: string; projectPath: string; prs: number[]; heads: string[]; override: string; change_id: string;
   notifyThreadId?: string;
 };
 type Protection = { names: string[]; strict: boolean } | null;
@@ -185,8 +185,10 @@ function clients(p: Payload) {
     return { base, head, tree };
   };
   const remote = "https://github.com/" + p.repo + ".git";
-  const cleanup = async (runId: string, head: string) => {
+  const cleanup = async (runId: string, tested?: string) => {
     const ref = "refs/heads/land/" + runId;
+    const head = tested ?? (await git("ls-remote", remote, ref)).split("\t")[0];
+    if (!head) return;
     // Delete only the temporary ref we pushed. A moved ref belongs to someone else.
     await git("push", "--force-with-lease=" + ref + ":" + head, remote, ":" + ref);
   };
@@ -212,57 +214,65 @@ function clients(p: Payload) {
     if (target.head !== combined.head) throw Error("Integration head changed");
     return target;
   };
-  const premerge = async (target: Pin, combined: Combined, pins: Pin[], override: boolean) => {
-    for (const before of [...pins, ...(pins.some(item => item.pr === target.pr) ? [] : [target])]) {
-      const after = await pin(before.pr);
-      if (before.head !== after.head || before.body !== after.body || before.title !== after.title) throw Error("PR changed. Restart land " + before.pr);
-      const pr = String(before.pr);
-      await run(path.join(home, ".local/bin/public-text-check"), ["--repo", p.repo, "--pr", pr, "--caller", "land"]);
-      await run("python3", ["-IB", path.join(harness, "hooks/pr_plane_key.py"), "gate", p.repo, pr])
+  const premerge = async (target: Pin, combined: Combined, pins: Pin[], override: boolean, personal: boolean, required: Protection) => {
+    const all = [...pins, ...(pins.some(item => item.pr === target.pr) ? [] : [target])];
+    for (const { pr } of all) {
+      await run(path.join(home, ".local/bin/public-text-check"), ["--repo", p.repo, "--pr", String(pr), "--caller", "land"]);
+      await run("python3", ["-IB", path.join(harness, "hooks/pr_plane_key.py"), "gate", p.repo, String(pr)])
         .catch(() => { throw Error("Plane check failed for #" + pr + ". Check the work item and Plane access."); });
     }
-    if (!pins.some(item => item.pr === target.pr)) await comments(target.pr);
+    const latest = await protection(personal);
+    if (latest?.strict !== required?.strict || JSON.stringify(latest?.names) !== JSON.stringify(required?.names)) {
+      throw Error("Main protection changed. Restart land to compose and test again.");
+    }
+    if (all.length > pins.length) await comments(target.pr);
     await admit(pins, combined.base, override);
-    if (await current() !== combined.base) throw Error("main moved. Restart land to compose and test again.");
+    for (const before of all) {
+      const after = await pin(before.pr);
+      if (before.head !== after.head || before.body !== after.body || before.title !== after.title) throw Error("PR changed. Restart land " + before.pr);
+    }
   };
-  const merge = async (target: Pin, combined: Combined, pins: Pin[], override: ReturnType<typeof overrideTarget> | null, hold: () => void) => {
+  const merge = async (target: Pin, combined: Combined, pins: Pin[], override: ReturnType<typeof overrideTarget> | null, hold: (sending: object) => Promise<void>) => {
     if (override && (p.repo !== override.repo || target.pr !== override.pr || target.head !== override.head)) {
       throw Error("Override does not authorize this merge target");
     }
     if (await current() !== combined.base) throw Error("main moved. Restart land to compose and test again.");
-    hold();
+    await hold({ ...combined, pr: target.pr });
+    let failed: Error | undefined;
     await gh("pr", "merge", String(target.pr), "--match-head-commit", target.head,
-      pins.length > 1 || target.pr !== pins[0].pr ? "--merge" : "--squash", ...(override ? ["--admin"] : []));
+      pins.length > 1 || target.pr !== pins[0].pr ? "--merge" : "--squash", ...(override ? ["--admin"] : [])).catch(error => { failed = error; });
+    // gh can fail after GitHub merged.
+    return confirm(target, combined).catch(error => { throw failed ?? error; });
+  };
+  const confirm = async (target: { pr: number; head: string }, combined: Combined): Promise<string> => {
     // GitHub can acknowledge the merge before the PR read model catches up.
     // Repeat only the read. Never retry the merge or accept a different head.
     const deadline = Date.now() + (Number(process.env.MERGE_GATE_READBACK_MS) || 25_000);
     const poll = Number(process.env.MERGE_GATE_MERGE_RETRY_MS ?? 1000);
-    let merged;
     for (;;) {
-      merged = await api("pulls/" + target.pr);
-      if (merged.head.sha !== target.head) throw Error("Pinned merge could not be verified");
-      if (merged.merged === true && merged.merge_commit_sha) break;
+      const merged = await api("pulls/" + target.pr).catch(() => null);
+      if (merged && merged.head.sha !== target.head) throw Error("Pinned merge could not be verified");
+      const commit = merged?.merged === true && merged.merge_commit_sha && await api("commits/" + sha(merged.merge_commit_sha)).catch(() => null);
+      if (commit) {
+        if (commit.sha === merged.merge_commit_sha && commit.parents?.[0]?.sha === combined.base && commit.commit?.tree?.sha === combined.tree) return commit.sha;
+        const key = "land-fix-" + merged.merge_commit_sha;
+        const decision = "Fix forward " + p.repo + "@" + merged.merge_commit_sha + "? Expected parent " + combined.base +
+          " and tree " + combined.tree + ". Read back " + commit.parents?.[0]?.sha + " and " + commit.commit?.tree?.sha;
+        await openCard({ key, decision, recommendation: "Inspect the mismatch and fix forward immediately.", choices: ["fix-forward", "hold"], urgent: true } as Question);
+        throw Error("Merge readback mismatch. Fix-forward card " + key);
+      }
       const remaining = deadline - Date.now();
-      if (remaining <= 0) throw Error("Pinned merge could not be verified before timeout");
+      if (remaining <= 0) throw Error("Pinned merge could not be verified before timeout. It is not known whether it merged");
       if (poll > 0) await timers.setTimeout(Math.min(poll, remaining));
     }
-    const commit = await api("commits/" + sha(merged.merge_commit_sha));
-    if (commit.sha !== merged.merge_commit_sha || commit.parents?.[0]?.sha !== combined.base || commit.commit?.tree?.sha !== combined.tree) {
-      const key = "land-fix-" + merged.merge_commit_sha;
-      const decision = "Fix forward " + p.repo + "@" + merged.merge_commit_sha + "? Expected parent " + combined.base +
-        " and tree " + combined.tree + ". Read back " + commit.parents?.[0]?.sha + " and " + commit.commit?.tree?.sha;
-      await openCard({ key, decision, recommendation: "Inspect the mismatch and fix forward immediately.", choices: ["fix-forward", "hold"], urgent: true } as Question);
-      throw Error("Merge readback mismatch. Fix-forward card " + key);
-    }
-    return commit.sha;
   };
-  return { ...io, admit, protection, ci, compose, integrate, cleanup, premerge, merge };
+  return { ...io, admit, protection, ci, compose, integrate, cleanup, premerge, merge, confirm };
 }
 
 export type MergeLookup = { status: "merged" | "unmerged" | "unknown"; detail?: string };
 
 export function mergeStatusFromLines(lines: string[], runId: string): MergeLookup {
-  let corrupt = false;
+  let corrupt = false, sent = false;
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i];
     if (!line || !line.includes(runId)) continue;
@@ -277,6 +287,7 @@ export function mergeStatusFromLines(lines: string[], runId: string): MergeLooku
     }
     const row = parsed as Record<string, unknown>;
     if (row.run !== runId) continue;
+    sent ||= row.outcome === "sending";
     const validSha = typeof row.merge_sha === "string" && /^[a-f0-9]{40}$/.test(row.merge_sha);
     if (row.action === "land" && row.stage === "merge" && row.outcome === "ok" && row.step === "merge") {
       return { status: "merged" };
@@ -288,7 +299,7 @@ export function mergeStatusFromLines(lines: string[], runId: string): MergeLooku
       return { status: "merged" };
     }
   }
-  return corrupt ? { status: "unknown", detail: "corrupt-action-log-line" } : { status: "unmerged" };
+  return corrupt || sent ? { status: "unknown", detail: corrupt ? "corrupt-action-log-line" : "the merge was sent" } : { status: "unmerged" };
 }
 
 // This run and every other one started for any of these PRs. The launcher logs each start, so a run T3
@@ -365,7 +376,7 @@ workflow("land", {
   version: 5,
   payload: Schema.Struct({
     repo: Schema.String, project: Schema.String, projectPath: Schema.String,
-    prs: Schema.Array(Schema.Number), override: Schema.String, change_id: Schema.String,
+    prs: Schema.Array(Schema.Number), heads: Schema.Array(Schema.String), override: Schema.String, change_id: Schema.String,
     notifyThreadId: Schema.optionalKey(Schema.String),
   }),
   returns: Schema.Struct({ outcome: Schema.String, summary: Schema.String }),
@@ -384,23 +395,40 @@ workflow("land", {
     duration_ms: Math.max(0, Date.now() - start), run: run.id, repo: p.repo, prs: p.prs, ...extra,
   });
   const attempt = steps(T3, { Effect, Schema }, log);
+  const check = async <R>(name: string, stage: string, task: () => Promise<R>): Promise<R> => {
+    const start = Date.now();
+    const { value, reason } = await logged(log, name, stage, task);
+    if (reason === undefined) return value!;
+    log("result", "refused", start, { failed_stage: stage, reason });
+    throw Error(reason);
+  };
+  const rows = () => actionLines().flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } }).filter(row => row.run === run.id);
+  const cleanup = (head?: string) => logged(log, "cleanup", "cleanup", () => io.cleanup(run.id, head));
+  const approvedOverride = async () => p.override ? overrideTarget(await io.evidence("card", p.override), p.override) : null;
   // land takes every PR in `load` and has it until T3 says this run ended. No other run can add an answer or a mark meanwhile.
-  const hold = () => { for (const pr of p.prs) mustHold(readRecord(p.repo, pr), pr, run.id); };
-  let failure = "";
-  const check = (name: string, stage: string, task: () => Promise<unknown>) => Effect.gen(function* () {
-    const result = yield* attempt(name, stage, async () => {
-      if (name !== "load") hold();
-      return task();
-    }, (reason, start) => log("result", "refused", start, { failed_stage: stage, reason }));
-    failure = result.reason || "";
-    return result.value;
+  const hold = async (sending: object) => {
+    await io.mustGo(run.id);
+    log("merge", "sending", Date.now(), sending);
+    for (const pr of p.prs) mustHold(readRecord(p.repo, pr), pr, run.id);
+  };
+  // T3 runs a step that was cut off again from its start. Then this only asks GitHub what became of the merge.
+  const interrupted = () => check("merge", "merge", async () => {
+    try {
+      const sent = rows().find(row => row.outcome === "sending");
+      if (!sent) throw Error("No merge is on record");
+      const merged = await io.confirm(sent, sent);
+      return { merged, pins: await Promise.all(p.prs.map(pr => io.pin(pr, false))), override: await approvedOverride(), start: Date.parse(sent.ts) };
+    } catch (error) { throw Error("Interrupted. " + (error as Error).message + ". Check GitHub, then run land again"); }
+    finally { await cleanup(); }
   });
-  const refused = () => ({ outcome: "refused", summary: failure });
-  const body = Effect.gen(function* () {
-    const loaded = yield* check("load", "load", async () => {
-      const start = Date.now();
+  const land = async () => {
+    const start = Date.now();
+    const loaded = await check("load", "load", async () => {
+      if (p.prs.some(pr => readRecord(p.repo, pr)?.runs.includes(run.id))) return null;
       const { pins, base } = await io.pinAll(p.prs);
-      const override = p.override ? overrideTarget(await io.evidence("card", p.override), p.override) : null;
+      const moved = pins.find((item, i) => item.head !== p.heads[i]);
+      if (moved) throw Error("#" + moved.pr + " has another head than when land was started. Run land again");
+      const override = await approvedOverride();
       if (override && (pins.length !== 1 || override.repo !== p.repo || override.pr !== pins[0].pr || override.head !== pins[0].head)) {
         throw Error("Override must name the exact repository, PR and head");
       }
@@ -408,65 +436,55 @@ workflow("land", {
       // In order, so of two batches with the same PRs one gets them all.
       for (const pr of p.prs.toSorted((a, b) => a - b)) await io.take(pr, run.id);
       const admitted = await io.admit(pins, base, !!override);
-      return { pins, override, personal: admitted.every(item => item.bar === "personal"), base, start };
+      return { pins, override, personal: admitted.every(item => item.bar === "personal"), base };
     });
-    if (failure) return refused();
-    const { pins, override, start } = loaded;
-    const required: Protection = yield* check("protection", "compose", () => io.protection(loaded.personal));
-    if (failure) return refused();
-    const combined: Combined = yield* check("compose", "compose", () => io.compose(pins, required, override ? loaded.base : undefined));
-    if (failure) return refused();
-    const temporary = pins.length > 1 || combined.head !== pins[0].head;
-    let merged: string;
+    if (!loaded) return interrupted();
+    const { pins, override, personal, base } = loaded;
+    const required = await check("protection", "compose", () => io.protection(personal));
+    const combined = await check("compose", "compose", () => io.compose(pins, required, override ? base : undefined));
     try {
-      const target = yield* check("integration", "compose", async () => {
+      const target = await check("integration", "compose", async () => {
         if (override) {
           if (combined.head !== override.head) throw Error("Override cannot authorize an integration head");
           return pins[0];
         }
         return io.integrate(combined, pins, run.id);
       });
-      if (failure) return refused();
-      yield* check("full-ci", "compose", async () => {
+      await check("full-ci", "compose", async () => {
         await io.ci(target, required, pins);
         log("compose", "tested", start, { ...combined, pr: target.pr });
       });
-      if (failure) return refused();
-      yield* check("premerge", "merge", async () => {
-        await io.premerge(target, combined, pins, !!override);
-        const latest = await io.protection(loaded.personal);
-        if (latest?.strict !== required?.strict || JSON.stringify(latest?.names) !== JSON.stringify(required?.names)) {
-          throw Error("Main protection changed. Restart land to compose and test again.");
-        }
-      });
-      if (failure) return refused();
-      if (!override) {
-        yield* check("publish-status", "merge", () =>
-          io.api("statuses/" + target.head, "-f", "context=land/reviewed", "-f", "state=success"));
-        if (failure) return refused();
-      }
-      merged = yield* check("merge", "merge", () => io.merge(target, combined, pins, override, hold));
-      if (failure) return refused();
+      await check("premerge", "merge", () => io.premerge(target, combined, pins, !!override, personal, required));
+      if (!override) await check("publish-status", "merge", () => io.api("statuses/" + target.head, "-f", "context=land/reviewed", "-f", "state=success"));
+      const merged = await check("merge", "merge", () => io.merge(target, combined, pins, override, hold));
+      return { merged, pins, override, start };
     } finally {
-      if (temporary) {
-        yield* attempt("cleanup", "cleanup", () => io.cleanup(run.id, combined.head));
-      }
+      if (pins.length > 1 || combined.head !== pins[0].head) await cleanup(combined.head);
     }
+  };
+  const body = Effect.gen(function* () {
+    const landed = yield* attempt("land", "land", land);
+    if (landed.reason) return { outcome: "refused", summary: landed.reason };
+    const { merged, pins, override, start }: Awaited<ReturnType<typeof land>> = landed.value;
     // The merge stands whatever happens here. Each step logs its own row.
     const link = (item: Pin) => "https://github.com/" + p.repo + "/pull/" + item.pr;
     const ownerRun = (bin: string, args: string[], opts: { timeout: number; input?: string }) => runCommand(bin, args, { ...opts, cwd: p.projectPath });
+    // The log knows of a step that ended just before T3 stopped and could not save it.
+    const once = (name: string, task: () => Promise<unknown>) => attempt(name, "after-merge", async () => {
+      if (!rows().some(row => row.step === name && row.outcome === "ok")) await task();
+    });
     // One row for each serious finding the lead declined, for the digest.
-    yield* attempt("serious-declined", "after-merge", async () => {
-      for (const { pr, head } of pins as Pin[]) {
-        const record = readRecord(p.repo, pr);
+    yield* once("serious-declined", async () => {
+      for (const { pr, head } of pins) {
+        const record = readRecord(p.repo, pr, run.id);
         for (const { id, reviewer, serious, breaks, reason } of record ? withMark(record, "declined") : []) {
           if (serious) log("after-merge", "declined", Date.now(), { action: "serious-declined", pr, head, reviewer, finding: id, text: breaks, reason });
         }
       }
     });
-    for (const key of new Set<string>(pins.map((item: Pin) => field(item.body, "Plane")))) {
-      yield* attempt("plane-" + key, "after-merge", async () => {
-        const cited: Pin[] = pins.filter((item: Pin) => field(item.body, "Plane") === key);
+    for (const key of new Set<string>(pins.map(item => field(item.body, "Plane")))) {
+      yield* once("plane-" + key, async () => {
+        const cited = pins.filter(item => field(item.body, "Plane") === key);
         const left = cited.flatMap(item => /^Remaining: *(\S.*)$/m.exec(item.body)?.[1].trim() ?? []);
         const plane = makePlaneClient(ownerRun, planeItemBin(undefined));
         const noted = await plane.comment(key, "Merged " + cited.map(link).join(", ") + " as " + merged + "." +
@@ -475,14 +493,14 @@ workflow("land", {
         if (!noted || !moved.ok) throw Error("Plane " + key + ": comment " + (noted ? "added" : "failed") + ", state " + (moved.ok ? "moved" : moved.detail));
       });
     }
-    yield* attempt("tell-main", "after-merge", async () => {
+    yield* once("tell-main", async () => {
       // An override needs no review, but the owner still hears what a review found.
-      const records = pins.flatMap((item: Pin) => readRecord(p.repo, item.pr) ?? []);
+      const records = pins.flatMap(item => readRecord(p.repo, item.pr, run.id) ?? []);
       const declined = leftOpen(records, "declined");
       const later = leftOpen(records, "follow-up");
       const unmarked = leftOpen(records);
       const sent = await sendToThread(ownerRun, await io.evidence("main"), [
-        "Merged " + pins.map((item: Pin) => item.title + " " + link(item)).join(", ") + (override ? (records.some(record => record.rounds.length) ? "" : " without a review") + ", by the owner's override." : "."),
+        "Merged " + pins.map(item => item.title + " " + link(item)).join(", ") + (override ? (records.some(record => record.rounds.length) ? "" : " without a review") + ", by the owner's override." : "."),
         ...(declined.length ? ["Findings left as they are:", ...declined] : []),
         ...(later.length ? ["Findings for a follow-up:", ...later] : []),
         ...(unmarked.length ? ["Findings nobody marked:", ...unmarked] : []),

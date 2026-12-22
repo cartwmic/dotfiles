@@ -7,7 +7,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { authorize, verifyIntent } from "../change/intent.ts";
 import type { RecordFile } from "../change/intent.ts";
-import { replay } from "../change/review.ts";
+import { mustHold, replay } from "../change/review.ts";
 import type { Entry, ReviewRecord } from "../change/review.ts";
 import { loadBars, normalizeRemote, resolveBarWithPaths } from "../seats/load-bars.ts";
 
@@ -49,8 +49,10 @@ function readEntries(dir: string): Entry[] {
   });
 }
 
-export function readRecord(repo: string, pr: number): ReviewRecord | null {
-  const entries = readEntries(recordDir(repo, pr));
+// With `run`, the record as it was when that run took the PR. Nothing can be added until the run ends or loses it.
+export function readRecord(repo: string, pr: number, run?: string): ReviewRecord | null {
+  const all = readEntries(recordDir(repo, pr));
+  const entries = run ? all.slice(0, all.findIndex(entry => entry.type === "lock" && entry.run === run) + 1) : all;
   return entries.length ? replay(repo, pr, entries) : null;
 }
 
@@ -138,9 +140,9 @@ export function landIo(p: { repo: string; projectPath: string }) {
     run("python3", ["-IB", path.join(harness, "workflow_clients/land-" + name + ".py"), ...args], JSON.stringify(input)).then(JSON.parse);
   const evidence = (...args: string[]) => helper("evidence", args);
   const current = async () => sha((await api("commits/main")).sha);
-  const pin = async (pr: number): Promise<Pin> => {
+  const pin = async (pr: number, open = true): Promise<Pin> => {
     const info = await api("pulls/" + pr);
-    if (info.state !== "open" || info.draft || info.base.ref !== "main" || info.head.repo.full_name !== p.repo) {
+    if ((open && info.state !== "open") || info.draft || info.base.ref !== "main" || info.head.repo.full_name !== p.repo) {
       throw Error("Expected an open same-repo PR to main");
     }
     return { pr, head: sha(info.head.sha), title: info.title, body: info.body || "" };
@@ -153,7 +155,7 @@ export function landIo(p: { repo: string; projectPath: string }) {
     if (!/^[\w-]+\/[\w.-]+$/.test(p.repo) || normalizeRemote(await git("config", "--get", "remote.origin.url")) !== "github.com/" + p.repo.toLowerCase()) {
       throw Error("Repository mismatch");
     }
-    const pins = await Promise.all(prs.map(pin));
+    const pins = await Promise.all(prs.map(pr => pin(pr)));
     const base = await current();
     await git("fetch", "--no-tags", "origin", base, ...pins.map(item => item.head));
     return { pins, base };
@@ -176,17 +178,20 @@ export function landIo(p: { repo: string; projectPath: string }) {
     }
     return { ...item, intent, bar: bar.bar, fork };
   };
-  // Add an entry unless another run has the PR. A run has it from its lock entry until T3 says that it ended, so nothing
-  // has to give it back. A crashed run, which T3 lists as paused, does not have it, nor does one whose workflow version is gone.
+  // A run has a PR from its lock entry until T3 says that it ended, so nothing has to give it back.
+  // A crashed run, which T3 lists as paused, does not have it, nor does one whose workflow version is gone.
+  const going = async (id: string): Promise<boolean> => {
+    const { status, endedAt, retired } = await run("t3", ["workflow", "show", id, "--json"]).then(text => JSON.parse(text).run)
+      .catch(() => { throw Error("T3 cannot say whether run " + id + " has ended. Check t3 workflow show " + id + ", then try again"); });
+    return !endedAt && !retired && status !== "paused";
+  };
+  // T3 lets the step of a cancelled run go on to its end, so a run asks about itself before it saves an answer or merges.
+  const mustGo = async (self: string) => { if (!await going(self)) throw Error("T3 ended or paused this run. It stops here"); };
+  // Add an entry unless another run has the PR.
   const addUnlessHeld = async (pr: number, next: (record: ReviewRecord) => Entry | null, self = ""): Promise<ReviewRecord> => {
     for (;;) {
       const holder = readRecord(p.repo, pr)?.lock;
-      if (holder && holder !== self) {
-        const show = "t3 workflow show " + holder;
-        const { status, endedAt, retired } = await run("t3", ["workflow", "show", holder, "--json"]).then(text => JSON.parse(text).run)
-          .catch(() => { throw Error("T3 cannot say whether run " + holder + ", which has #" + pr + ", has ended. Check " + show + ", then try again"); });
-        if (!endedAt && !retired && status !== "paused") throw Error("Run " + holder + " has #" + pr + ". Try again when it ends: " + show);
-      }
+      if (holder && holder !== self && await going(holder)) throw Error("Run " + holder + " has #" + pr + ". Try again when it ends: t3 workflow show " + holder);
       // Another run can take the PR while T3 answers. Then ask again, about that run.
       let taken = false;
       const record = addEntry(p.repo, pr, now => {
@@ -197,29 +202,35 @@ export function landIo(p: { repo: string; projectPath: string }) {
     }
   };
   // review and land both take a PR before they read its record.
-  const take = (pr: number, self: string) => addUnlessHeld(pr, now => now.lock === self ? null : { type: "lock", run: self }, self);
-  return { home, harness, run, git, api, helper, evidence, current, pin, pinAll, load, addUnlessHeld, take };
+  const take = (pr: number, self: string) => addUnlessHeld(pr, now => {
+    if (!now.runs.includes(self)) return { type: "lock", run: self };
+    mustHold(now, pr, self);
+    return null;
+  }, self);
+  return { home, harness, run, git, api, helper, evidence, current, pin, pinAll, load, mustGo, addUnlessHeld, take };
 }
 
-// Run a task once inside a journaled step and log how it ended. A refusal is a value,
-// so resuming a run never repeats a side effect or turns an error into an approval.
-export function steps(T3: any, deps: { Effect: any; Schema: any }, log: (stage: string, outcome: string, start: number, extra?: object) => void) {
+type Log = (stage: string, outcome: string, start: number, extra?: object) => void;
+
+// Run a task and log how it ended. A refusal is a value.
+export function logged<T>(log: Log, name: string, stage: string, task: () => Promise<T>): Promise<{ value?: T; reason?: string }> {
+  const start = Date.now();
+  return task().then(value => {
+    log(stage, "ok", start, { step: name });
+    return { value };
+  }).catch(error => {
+    const reason = error instanceof SyntaxError ? "Invalid JSON" : String(error.message);
+    log(stage, "refused", start, { step: name, reason });
+    return { reason };
+  });
+}
+
+// The same inside a journaled step, so resuming a run never repeats a finished one or turns an error into an approval.
+export function steps(T3: any, deps: { Effect: any; Schema: any }, log: Log) {
   const { Effect, Schema } = deps;
-  return (name: string, stage: string, task: () => Promise<unknown>, onRefusal = (_reason: string, _start: number) => {}) => Effect.gen(function* () {
+  return (name: string, stage: string, task: () => Promise<unknown>) => Effect.gen(function* () {
     const json = yield* T3.step(name, { returns: Schema.String }, Effect.gen(function* () {
-      return yield* Effect.promise(async () => {
-        const start = Date.now();
-        try {
-          const value = await task();
-          log(stage, "ok", start, { step: name });
-          return JSON.stringify({ value });
-        } catch (error) {
-          const reason = error instanceof SyntaxError ? "Invalid JSON" : String((error as Error).message);
-          log(stage, "refused", start, { step: name, reason });
-          onRefusal(reason, start);
-          return JSON.stringify({ reason });
-        }
-      });
+      return yield* Effect.promise(async () => JSON.stringify(await logged(log, name, stage, task)));
     }));
     return JSON.parse(json) as { value?: any; reason?: string };
   });

@@ -121,6 +121,7 @@ const saved=path.join(dir,'intents',record.sha256+'.json');
 const log=()=>fs.readFileSync(path.join(dir,'actions.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
 const pin=sha=>({state:'open',title:'Price',head:{sha,repo:{full_name:repo}},base:{ref:'main'},body:[record.plane,'Builder: gpt-4','Intent: '+record.sha256].join('\n')});
 let data={base,7:pin(head),8:pin(member),fault:''};
+const heads=prs=>prs.map(pr=>data[pr].head.sha);
 const flush=()=>fs.writeFileSync(file('snapshot'),JSON.stringify(data));
 // What T3 says about these runs. Any other run has ended, and null is one it does not know.
 const t3Runs=states=>fs.writeFileSync(file('runs'),JSON.stringify(states));
@@ -166,27 +167,52 @@ async function review(pr=7,env={}){
  execFileSync(kit,['review',String(pr)],{cwd:projectPath,env:{...process.env,...env}});
  fs.rmSync(t3SendLog,{force:true});
  const payload=JSON.parse(fs.readFileSync(file('launch')));
- const out=await runAsync('review',payload,'review-'+(++seq));
+ const out=await going('review',payload,'review-'+(++seq));
  return {...out.result,agents:out.calls.map(c=>({name:c.name,...c.opts})),sends:threadSends(),trace:log().filter(r=>r.change_id===payload.change_id),record:readRecord(repo,pr)};
 }
 let seq=0;
+// Run a workflow. T3 lists it as running meanwhile, unless the test says otherwise.
+async function going(name,payload,id){
+ const list=change=>{ const all=JSON.parse(fs.readFileSync(file('runs'))); change(all); t3Runs(all); };
+ list(all=>all[id]??={status:'running'});
+ const out=await runAsync(name,payload,id);
+ list(all=>{ if(all[id]?.status==='running') delete all[id]; });
+ return out;
+}
+// Where a kill can cut land off: before this gh call, counted from the start, or right after it.
+const cuts={taking:['show',1],load:['/issues/',1],compose:['commits/main',2],integration:['--head',1],'full-ci':['check-runs',1],'publish-status':['statuses/',1],merge:['commits/main',3],sent:['merge',1,true]};
 // Start a run that stops at this step or reviewer, as T3 then lists it. `resume` lets it go on from there.
-async function stopAt(name,workflow,prs=[7]){
- flush(); script.replayJournal=null; script.suspendAt=script.suspendStepAt=at=>at===name;
+// Inside land's one step the stop is a gh or t3 call that never answers, unless `answer` lets it: what a killed T3 leaves.
+async function stopAt(name,workflow,prs=[7],extra={}){
+ flush(); script.replayJournal=null;
+ if(workflow==='land'&&cuts[name]){
+  const id='cut-'+(++seq), [text,count,after]=cuts[name];
+  const payload={project:'p',projectPath,repo,change_id:id,notifyThreadId:'lead-thread',prs,heads:heads(prs),override:'',...extra};
+  fs.writeFileSync(file('calls'),''); fs.rmSync(file('held'),{force:true});
+  fs.writeFileSync(file('cut'),JSON.stringify({id,text,count,after:!!after}));
+  const rest=going('land',payload,id);
+  let watch;
+  const reached=new Promise(done=>{ watch=fs.watch(path.dirname(file('held')),()=>{ if(fs.existsSync(file('held'))) done(true); }); });
+  try { assert(await Promise.race([reached,rest.then(()=>fs.existsSync(file('held')))]),name+' was not reached'); } finally { watch.close(); }
+  return {workflow,payload,id,journal:{},answer:()=>{ fs.writeFileSync(file('go-'+id),''); return rest; }};
+ }
+ script.suspendAt=script.suspendStepAt=at=>at===name;
  const change_id='stopped-'+(++seq);
- const payload={project:'p',projectPath,repo,change_id,notifyThreadId:'lead-thread',...(workflow==='land'?{prs,override:''}:{pr:prs[0]})};
- const run=await runUntilSuspended(workflow,payload);
- assert(run.suspended,JSON.stringify(run));
+ const payload={project:'p',projectPath,repo,change_id,notifyThreadId:'lead-thread',...(workflow==='land'?{prs,heads:heads(prs),override:'',...extra}:{pr:prs[0]})};
+ const run=await going(workflow,payload,change_id).catch(error=>{ if(!error?.suspended) throw error; });
+ assert(!run,JSON.stringify(run));
  script.suspendAt=script.suspendStepAt=null;
- t3Runs({[run.runId]:{status:'waiting'}});
- return {workflow,payload,id:run.runId,journal:script.journal};
+ t3Runs({[change_id]:{status:'waiting'}});
+ return {workflow,payload,id:change_id,journal:script.journal};
 }
 async function resume(run){
  script.replayJournal=run.journal; fs.writeFileSync(file('calls'),''); fs.rmSync(t3SendLog,{force:true});
- const {result}=await runAsync(run.workflow,run.payload,run.id);
+ const {result}=await going(run.workflow,run.payload,run.id);
  script.replayJournal=null;
  return {...result,sends:threadSends(),trace:log().filter(r=>r.change_id===run.payload.change_id)};
 }
+// Change what GitHub has while a run stands still.
+const github=change=>{ const all=JSON.parse(fs.readFileSync(file('snapshot'))); change(all); fs.writeFileSync(file('snapshot'),JSON.stringify(all)); };
 const calls=()=>fs.readFileSync(file('calls'),'utf8').split('\n').filter(Boolean).map(JSON.parse);
 const plane=()=>fs.existsSync(file('plane'))?fs.readFileSync(file('plane'),'utf8').trim().split('\n').map(JSON.parse):[];
 const threadSends=()=>sends().map(s=>({thread:s.args[2],body:s.stdin}));
@@ -195,11 +221,11 @@ async function land(fault='',prs=[7],override='',{change=r=>r,...extra}={}){
  data.fault=fault; flush(); fs.writeFileSync(file('calls'),''); fs.rmSync(t3SendLog,{force:true}); fs.rmSync(file('plane'),{force:true});
  if(change) for(const pr of prs) reviewed(pr,change);
  const id='attempt-'+(++seq);
- const out=await runAsync('land',{project:'p',projectPath,repo,prs,override,change_id:id,...extra},id);
+ const out=await going('land',{project:'p',projectPath,repo,prs,heads:heads(prs),override,change_id:id,...extra},id);
  const trace=log().filter(r=>r.change_id===id);
  assert.equal(trace.filter(r=>r.stage==='result').length,1,JSON.stringify(trace));
  assert.equal(out.calls.length,0,'land asks no model');
- if (out.result.outcome==='refused' && !['race','merge-timeout'].includes(fault)) assert(!calls().some(args=>args[1]==='merge'));
+ if (out.result.outcome==='refused' && !['race','merge-timeout','merge-refused'].includes(fault)) assert(!calls().some(args=>args[1]==='merge'));
  return { ...out.result,trace,sends:threadSends() };
 }
 const reject=async(fault,match,prs,override,extra)=>{
@@ -417,9 +443,9 @@ const events=calls();
 assert(events.some(a=>a[1]==='create' && a.includes('--head')));
 assert(events.some(a=>a[1]==='merge' && a.includes('--merge')));
 const firstCI=events.findIndex(a=>a[1]?.includes('/check-runs'));
-const beforeStatus=events.slice(firstCI,events.findIndex(a=>a.includes('context=land/reviewed')));
+const beforeMerge=events.slice(firstCI,events.findIndex(a=>a[1]==='merge'));
 for (const route of ['commits/main','pulls/7','pulls/8','pulls/9']) {
- assert(beforeStatus.some(a=>a[1]?.endsWith('/'+route)),route);
+ assert(beforeMerge.some(a=>a[1]?.endsWith('/'+route)),route);
 }
 """)
 
@@ -455,6 +481,7 @@ for(const fault of ['non-strict','missing-strict','strict']){
         self.journey(r"""
 const checkout=path.join(tmpRoot,'worktree');
 git('worktree','add','-q','--detach',checkout,head);
+flush(); fs.copyFileSync(file('snapshot'),path.join(checkout,'snapshot'));
 execFileSync(path.join(bin,'land'),['7'],{cwd:checkout});
 const launch=JSON.parse(fs.readFileSync(path.join(checkout,'launch')));
 assert.equal(launch.project,'p');
@@ -503,8 +530,8 @@ await reject('',/owner's comments.*#7 .*Resolve any thread/);
 
     def test_combined_tree(self):
         self.journey(r"""
-command(path.join(bin,'land'),'--batch','7','8');
-assert.deepEqual(JSON.parse(fs.readFileSync(file('launch'))).prs,[7,8]);
+flush(); command(path.join(bin,'land'),'--batch','7','8');
+const batch=JSON.parse(fs.readFileSync(file('launch'))); assert.deepEqual([batch.prs,batch.heads],[[7,8],[head,member]]);
 await reject('red',/ci-ok/,[7,8]);
 const failed=await reject('race',/Fix-forward/,[7,8]);
 assert.match(JSON.parse(fs.readFileSync(file('decision'))).key,/^land-fix-/);
@@ -558,6 +585,7 @@ assert.equal(git('ls-remote','origin','refs/heads/land/*'),'');
 
     def test_executable_change_forwards_notify_thread_id(self):
         self.journey(r"""
+flush();
 execFileSync(path.join(bin, 'land'), ['7'], {
   cwd: projectPath,
   env: { ...process.env, T3CODE_THREAD_ID: 'lead-thread-123' },
@@ -578,6 +606,9 @@ assert.equal(mergeStatusFromLines([JSON.stringify({ run: 'r1', action: 'owner-ov
 assert.equal(mergeStatusFromLines([JSON.stringify({ run: 'r1', action: 'land', stage: 'result', outcome: 'approved', merge_sha: fullSha })], 'r1').status, 'unmerged');
 assert.equal(mergeStatusFromLines([JSON.stringify({ run: 'r1', action: 'owner-override', stage: 'result', outcome: 'approved', merge_sha: 'short' })], 'r1').status, 'unmerged');
 assert.equal(mergeStatusFromLines([JSON.stringify({ run: 'r1', action: 'land', stage: 'result', outcome: 'merged' })], 'r1').status, 'unmerged');
+const sending = JSON.stringify({ run: 'r1', action: 'land', stage: 'merge', outcome: 'sending' });
+assert.equal(mergeStatusFromLines([sending], 'r1').status, 'unknown');
+assert.equal(mergeStatusFromLines([mergeStep, sending], 'r1').status, 'merged');
 assert.equal(mergeStatusFromLines(['{broken r1'], 'r1').status, 'unknown');
 assert.equal(mergeStatusFromLines(['"r1"'], 'r1').status, 'unknown');
 assert.equal(mergeStatusFromLines(['{broken other'], 'r1').status, 'unmerged');
@@ -605,10 +636,10 @@ console.log(JSON.stringify({ok:true}));
 
     def test_suspend_does_not_send_cancel_notice_and_real_end_does(self):
         self.journey(r"""
-const payload = { project: 'p', projectPath, repo, prs: [7], override: '', change_id: 'susp-1', notifyThreadId: 'lead-thread-susp' };
+const payload = { project: 'p', projectPath, repo, prs: [7], heads: [head], override: '', change_id: 'susp-1', notifyThreadId: 'lead-thread-susp' };
 flush(); fs.writeFileSync(file('calls'), ''); fs.rmSync(t3SendLog, { force: true });
 reviewed(7);
-script.suspendStepAt = name => name === 'full-ci';
+script.suspendStepAt = name => name === 'land';
 const suspended = await runUntilSuspended('land', payload);
 assert.equal(suspended.suspended, true);
 assert(suspended.runId, 'expected generated runId');
@@ -629,11 +660,9 @@ assert.equal(threadSends().length, 1);
 assert.equal(threadSends()[0].thread, 'lead-thread-susp');
 assert.match(threadSends()[0].body, /ended: failed/);
 // Drive a real land run through merge and suspend before receipt; cancel/fail must send zero retry notices.
-script.suspendStepAt = name => name === 'receipt';
 fs.writeFileSync(file('calls'), ''); fs.rmSync(t3SendLog, { force: true });
-const postMerge = await runUntilSuspended('land', { ...payload, change_id: 'pm-1' });
-assert.equal(postMerge.suspended, true);
-assert(postMerge.runId);
+const receipt = await stopAt('receipt', 'land');
+const postMerge = { runId: receipt.id };
 const pmTrace = log().filter(r => r.run === postMerge.runId);
 assert(pmTrace.some(r => r.action === 'land' && r.stage === 'merge' && r.outcome === 'ok' && r.step === 'merge'));
 assert(!pmTrace.some(r => r.stage === 'result'));
@@ -701,9 +730,12 @@ decision('risk',R.markQuestion(readRecord(repo,7),id,mark('declined')),'approve'
 assert.equal((await land('',[7],'',{change:risky})).outcome,'merged');
 await reject('',/does not match/,[7],'',{change:marked('declined',{card:'risk',reason:'Something else.'})});
 // The review is read again just before the merge.
-script.suspendStepAt=name=>{ if(name==='premerge') addEntry(repo,7,r=>({type:'answer',round:1,reviewer:r.rounds[0].reviewers[0],findings:[note()]})); return false; };
-const late=await reject('',/is not marked/);
-assert.equal(late.trace.find(r=>r.stage==='result').failed_stage,'merge');
+reviewed(7);
+const testing=await stopAt('full-ci','land');
+addEntry(repo,7,r=>({type:'answer',round:1,reviewer:r.rounds[0].reviewers[0],findings:[note()]}));
+const {result}=await testing.answer();
+assert.match(result.summary,/is not marked/);
+assert.equal(log().findLast(r=>r.stage==='result').failed_stage,'merge');
 """)
 
     def test_a_declined_complaint_merges_and_the_owner_is_told_once(self):
@@ -775,6 +807,12 @@ assert(down.trace.some(r=>r.stage==='after-merge'&&r.outcome==='refused'&&/comme
 flush();
 cli('land','7'); cli('land','8'); cli('land','--batch','7','8');
 assert.throws(()=>cli('land','x'));
+// The launcher refuses a PR that cannot merge. No run starts, so that is no attempt.
+for(const patch of [{state:'closed'},{draft:true}]){
+ github(all=>Object.assign(all[7],patch)); fs.rmSync(file('launch'));
+ assert.throws(()=>cli('land','7'),/Expected an open same-repo PR to main/); assert(!fs.existsSync(file('launch')));
+ flush(); fs.writeFileSync(file('launch'),'');
+}
 const row=(await land()).trace.at(-1);
 assert.deepEqual([row.action,row.stage,row.outcome,row.prs,row.attempts],['land','result','merged',[7],3]);
 assert.match(row.merge_sha,/^[a-f0-9]{40}$/);
@@ -943,7 +981,7 @@ const has=run=>new RegExp('Run '+run.id+' has #7\\. Try again when it ends: t3 w
 await refused(has(reading));
 // T3 does not know the run.
 t3Runs({[reading.id]:null});
-await refused(new RegExp('T3 cannot say whether run '+reading.id+', which has #7, has ended'));
+await refused(new RegExp('T3 cannot say whether run '+reading.id+' has ended'));
 // A batch that cannot have one of its PRs does not keep the other.
 t3Runs({[reading.id]:{status:'running'}});
 await reject('',/#8: there is no review/,[8],'',{change:null});
@@ -967,7 +1005,7 @@ fs.renameSync(path.join(bin,'t3-aside','t3'),path.join(bin,'t3')); t3Runs({});
 // A merge has it, from before it reads the review.
 const merging=await stopAt('full-ci','land');
 await refused(has(merging));
-const done=await resume(merging);
+const done=(await merging.answer()).result;
 assert.equal(done.outcome,'merged',JSON.stringify(done));
 """)
 
@@ -991,6 +1029,7 @@ assert.equal(fs.readdirSync(recordDir(7)).length,2);
     def test_a_run_that_stopped_does_not_keep_its_pr(self):
         self.journey(r"""
 const lost=/This run no longer has #7: another run took it, or a finding was marked/;
+const cutOff=/^Interrupted\. No merge is on record\. Check GitHub, then run land again$/;
 for(const [state,at] of [[ended,'compose'],[crashed,'publish-status'],[retired,'merge']]){
  fs.rmSync(path.join(dir,'reviews'),{recursive:true,force:true});
  // A review stops while a reviewer answers. Its round alone is not a review.
@@ -1001,8 +1040,9 @@ for(const [state,at] of [[ended,'compose'],[crashed,'publish-status'],[retired,'
  assert.equal((await review()).outcome,'reviewed');
  // T3 lets the old run go on. Its answer is not saved, so it cannot stop the merge.
  says=()=>({findings:[note()]});
+ if(state===crashed) t3Runs({[half.id]:{status:'running'}});
  const late=await resume(half);
- assert(late.trace.some(r=>r.step==='record-'+first.name&&lost.test(r.reason)),JSON.stringify(late));
+ assert(late.trace.some(r=>r.step==='record-'+first.name&&(state===crashed?lost:/T3 ended or paused this run/).test(r.reason)),JSON.stringify(late));
  same(readRecord(repo,7).findings,[]);
  // A merge that stops before its last steps does not keep the PR either.
  const stuck=await stopAt(at,'land');
@@ -1011,7 +1051,7 @@ for(const [state,at] of [[ended,'compose'],[crashed,'publish-status'],[retired,'
  assert.equal(next.outcome,'merged',JSON.stringify(next));
  // Tried again after the PR merged: nothing is sent to GitHub and Main hears of one merge.
  const retry=await resume(stuck);
- assert.equal(retry.outcome,'refused'); assert.match(retry.summary,lost);
+ assert.equal(retry.outcome,'refused'); assert.match(retry.summary,cutOff);
  assert(!calls().some(args=>args[0]==='pr'||args[1]?.includes('/statuses/')),at+JSON.stringify(calls()));
  assert(!retry.sends.some(sent=>/^Merged/.test(sent.body)));
 }
@@ -1020,24 +1060,187 @@ reviewed(8);
 const batch=await stopAt('integration','land',[7,8]);
 t3Runs({[batch.id]:crashed});
 assert.equal((await land('',[8],'',{change:null})).outcome,'merged');
-assert.match((await resume(batch)).summary,/no longer has #8/);
+assert.match((await resume(batch)).summary,cutOff);
 assert(!calls().some(args=>args[1]==='create'));
+assert.equal(git('ls-remote','origin','refs/heads/land/*'),'','the branch it left is gone');
 // A mark made while a merge stood still was not there when it checked.
 reviewed(7,marked('declined'));
 const stood=await stopAt('merge','land');
 t3Runs({[stood.id]:crashed});
 cli('settle','7','1-'+first.name+'-1','fixed');
-assert.match((await resume(stood)).summary,lost);
+t3Runs({[stood.id]:{status:'running'}});
+assert.match((await stood.answer()).result.summary,lost);
 assert(!calls().some(args=>args[1]==='merge'));
 """)
 
     def test_the_merge_asks_last_whether_it_still_has_the_pr(self):
         self.journey(r"""
-// Another run takes the PR while the merge step reads main.
-data.take=path.join(recordDir(7),'4.json');
-const result=await reject('taken',/no longer has #7/);
-assert(fs.existsSync(data.take));
-assert.equal(result.trace.find(r=>r.stage==='result').failed_stage,'merge');
+assert.equal((await land()).outcome,'merged');
+const before=calls().slice(0,calls().findIndex(c=>c[1]==='merge'));
+const last=text=>before.findLastIndex(c=>c.some(arg=>arg.includes(text)));
+const order=['/check-runs','/issues/','repos/'+repo+'/pulls/7','/statuses/'+head,'/commits/main'].map(last);
+same(order,[...order].sort((a,b)=>a-b),'comments, head and text, main');
+assert.equal(before.at(-1)[1],'show','nothing comes between this question to T3 and the merge');
+// While T3 answers, another run takes the PR, or the record breaks.
+for(const [entry,why] of [['{"type":"lock","run":"other"}',/no longer has #7/],['{"type":',/4\.json cannot be read/]]){
+ Object.assign(data,{take:path.join(recordDir(7),'4.json'),entry});
+ const result=await reject('taken',why);
+ assert(fs.existsSync(data.take));
+ assert.equal(result.trace.find(r=>r.stage==='result').failed_stage,'merge');
+ assert.match(result.sends[0].body,/merge status unknown \(the merge was sent\).*check GitHub/);
+}
+// main moves after the tests passed.
+reviewed(7);
+const slow=await stopAt('publish-status','land');
+github(all=>all.base=member);
+assert.match((await slow.answer()).result.summary,/^main moved\. Restart land/);
+assert(!calls().some(c=>c[1]==='merge'));
+""")
+
+    def test_a_cancelled_run_saves_and_merges_nothing(self):
+        self.journey(r"""
+// T3 lets the step of a cancelled run go on to its end.
+reviewed(7);
+for(const at of ['full-ci','merge']) for(const state of [ended,crashed,retired]){
+ const run=await stopAt(at,'land');
+ t3Runs({[run.id]:state});
+ const {result}=await run.answer();
+ assert.match(result.summary,/T3 ended or paused this run/);
+ assert(!calls().some(c=>c[1]==='merge'));
+}
+t3Runs({});
+says=()=>{ t3Runs({['review-'+seq]:ended}); return {findings:[note()]}; };
+const cancelled=await review();
+assert.equal(cancelled.agents.length,0,'the finished answer still counts');
+fs.rmSync(recordDir(7),{recursive:true});
+const late=await review();
+assert.equal(late.outcome,'incomplete'); same(late.record.findings,[]);
+assert(late.trace.some(r=>r.step==='record-'+first.name&&/T3 ended or paused this run/.test(r.reason)));
+// The same when nothing changed and no reviewer is asked.
+reviewed(7);
+const main=commit('main-moved',base,{unrelated:'other\n'});
+data.base=main; git('switch','-q','price'); git('merge','-q','--no-edit',main); git('push','-q','origin','price'); data[7]=pin(git('rev-parse','HEAD'));
+t3Runs({['review-'+(seq+1)]:ended});
+const unchanged=await review();
+assert.equal(unchanged.outcome,'refused'); same(unchanged.record.rounds.at(-1).reviewers,[]);
+""")
+
+    def test_land_merges_only_the_head_it_was_started_for(self):
+        self.journey(r"""
+await reject('',/#7 has another head than when land was started/,[7],'',{heads:[member]});
+assert.equal(readRecord(repo,7).lock,undefined);
+reviewed(8);
+await reject('',/#8 has another head/,[7,8],'',{heads:[head,head],change:null});
+""")
+
+    def test_a_run_that_was_cut_off_does_no_work_twice(self):
+        self.journey(r"""
+const cutOff=/^Interrupted\. No merge is on record\. Check GitHub, then run land again$/;
+const none=()=>assert(!calls().some(c=>['merge','create'].includes(c[1])||c[1]?.includes('/statuses/')),JSON.stringify(calls()));
+// The owner writes while the run stands still, at each place where it can.
+for(const at of ['load','compose','full-ci','publish-status','merge']){
+ reviewed(7);
+ const run=await stopAt(at,'land');
+ github(all=>all.comments=[{id:4,body:'please stop',user:{login:repo.split('/')[0]}}]);
+ const retry=await resume(run);
+ assert.equal(retry.outcome,'refused'); assert.match(retry.summary,cutOff); none();
+ assert.match(retry.sends[0].body,/Interrupted.*retry land/); assert.equal(retry.sends[0].thread,'lead-thread');
+}
+// Stopped after it took the PR. A newer head is reviewed meanwhile.
+reviewed(7);
+const old=await stopAt('load','land');
+assert.equal(readRecord(repo,7).lock,old.id);
+t3Runs({[old.id]:crashed});
+data[7]=pin(commit('newer',head,{'price.py':"print('new work')\n"}));
+assert.equal((await review()).outcome,'reviewed');
+const lock=readRecord(repo,7).lock;
+assert.match((await resume(old)).summary,cutOff); none();
+assert.equal(readRecord(repo,7).lock,lock,'it does not take the PR back');
+// Stopped between the first and the second PR of a batch. A new land takes both.
+t3Runs({}); addEntry(repo,7,()=>({type:'mark',id:'x',mark:mark('fixed')})); reviewed(7); reviewed(8);
+addEntry(repo,8,()=>({type:'lock',run:'old'}));
+const batch=await stopAt('taking','land',[7,8]);
+same([7,8].map(pr=>readRecord(repo,pr).lock),[batch.id,'old']);
+assert.match((await resume(batch)).summary,cutOff); none();
+assert.equal((await land('',[7,8],'',{change:null})).outcome,'merged');
+""")
+
+    def test_a_review_that_was_cut_off_goes_on_only_with_its_pr(self):
+        self.journey(r"""
+const run=await stopAt('review-'+first.name,'review');
+delete run.journal.load;
+assert.equal((await resume(run)).outcome,'reviewed','nobody else took it');
+fs.rmSync(recordDir(7),{recursive:true});
+const late=await stopAt('review-'+first.name,'review');
+delete late.journal.load;
+t3Runs({[late.id]:crashed});
+const next=await review();
+t3Runs({[late.id]:{status:'running'}});
+const retry=await resume(late);
+assert.equal(retry.outcome,'refused'); assert.match(retry.summary,/no longer has #7/);
+assert.equal(readRecord(repo,7).lock,'review-'+seq);
+""")
+
+    def test_a_merge_that_was_cut_off_is_told_once(self):
+        self.journey(r"""
+const id='1-'+first.name+'-1';
+const told=/Merged Price .*\nFindings left as they are:\n#7 \(serious\): It loses a space\. \(It is meant to\.\)$/;
+// T3 stops right after the merge was sent. The lead marks the finding before the run is tried again.
+reviewed(7,marked('declined',{},{serious:true}));
+const run=await stopAt('sent','land');
+t3Runs({[run.id]:crashed}); cli('settle','7',id,'fixed'); t3Runs({[run.id]:{status:'running'}});
+const retry=await resume(run);
+assert.equal(retry.outcome,'merged',JSON.stringify(retry));
+assert(!calls().some(c=>c[1]==='merge'));
+assert.equal(retry.sends.length,1); assert.match(retry.sends[0].body,told);
+assert.equal(retry.trace.filter(r=>r.action==='serious-declined').length,1);
+const row=retry.trace.at(-1);
+same([row.action,row.outcome,row.merge_sha],['land','merged',JSON.parse(fs.readFileSync(file('snapshot')))[7].merge_commit_sha]);
+assert.equal(plane().length,2);
+// T3 stops after a later step ended, before it saved that. The log has it.
+const journal={land:script.journal.land};
+const again=await resume({...run,journal});
+assert.equal(again.outcome,'merged'); assert.equal(again.sends.length,0); assert.equal(plane().length,2);
+assert.equal(again.trace.filter(r=>r.action==='serious-declined').length,1);
+// A mark between the merge and the message.
+reviewed(7,marked('declined',{},{serious:true}));
+const between=await stopAt('serious-declined','land');
+t3Runs({[between.id]:crashed}); cli('settle','7',id,'fixed'); t3Runs({[between.id]:{status:'running'}});
+assert.match((await resume(between)).sends[0].body,told);
+// A batch: the PR of the combined commit is the one that merged.
+reviewed(7); reviewed(8);
+const batch=await stopAt('sent','land',[7,8]);
+const both=await resume(batch);
+assert.equal(both.outcome,'merged',JSON.stringify(both));
+assert.equal(both.summary,JSON.parse(fs.readFileSync(file('snapshot')))[9].merge_commit_sha);
+assert.match(both.sends[0].body,/pull\/7, Price .*pull\/8\./);
+assert.equal(git('ls-remote','origin','refs/heads/land/*'),'');
+// By the owner's override.
+const target=repo+'#7@'+head;
+decision('right',{key:'land-override:'+target,decision:'Override review for '+target+'?',choices:['override','hold']},'override','please override','incident');
+fs.rmSync(recordDir(7),{recursive:true});
+const forced=await resume(await stopAt('sent','land',[7],{override:'right'}));
+assert.match(forced.sends[0].body,/without a review, by the owner's override\.$/); assert.equal(forced.trace.at(-1).action,'owner-override');
+""")
+
+    def test_an_unknown_merge_is_never_called_unmerged(self):
+        self.journey(r"""
+process.env.MERGE_GATE_READBACK_MS='1';
+const unknown=result=>{
+ assert.equal(result.outcome,'refused');
+ assert.match(result.sends[0].body,/merge status unknown \(the merge was sent\) . check GitHub before retrying/);
+ assert.doesNotMatch(result.sends[0].body,/no merge|not merged|did not/i);
+};
+// It merged, T3 was stopped, and GitHub does not answer afterwards.
+reviewed(7);
+const run=await stopAt('sent','land');
+github(all=>all.fault='down');
+const silent=await resume(run);
+unknown(silent); assert.match(silent.summary,/^Interrupted\..*It is not known whether it merged\. Check GitHub/);
+// gh fails. Only GitHub says whether it merged.
+assert.equal((await land('merge-error')).outcome,'merged');
+const failed=await land('merge-refused',[7],'',{change:r=>r});
+unknown(failed); assert.match(failed.summary,/gh pr failed/);
 """)
 
     def test_the_first_answer_is_kept_before_the_second_ask(self):
@@ -1146,7 +1349,7 @@ assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/It drops li
         self.journey(r"""
 says=(name,brief,again)=>again?{fits:false,fitsReason:'It drops line 2.'}:{rows:[]};
 flush();
-const {result}=await runAsync('review',{project:'p',projectPath,repo,pr:7,change_id:'personal'});
+const {result}=await going('review',{project:'p',projectPath,repo,pr:7,change_id:'personal'},'personal');
 assert.equal(result.outcome,'reviewed',JSON.stringify(result));
 same(readRecord(repo,7).findings.map(f=>[f.key,f.breaks]),[['fits','It does not fit the approved request: It drops line 2.']]);
 """, repo='cartwmic/scratch')

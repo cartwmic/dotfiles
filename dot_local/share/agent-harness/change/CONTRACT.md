@@ -89,10 +89,10 @@ which is how it lists a crashed one, or as retired does not have it. Any other
 `review`, `land` or `change settle` mark for that PR stops at the start and
 names the run to wait for. If T3 cannot say whether the run ended, it stops too.
 A mark, or another run that takes the PR, ends the hold of a run that stood
-still. A run checks that it still has the PR in the same step that saves an
-answer, before every step of `land`, and last of all before the merge call. A
-`land` cancelled after that call can still complete the merge: it had passed
-every check. If T3 restarts while a reviewer answers, run `change review` again.
+still, and that run never gets the PR back. T3 lets a cancelled run finish the
+step it is in. So a run asks T3 whether it was ended, and checks that it still
+has the PR, just before it saves an answer and last of all before the merge
+call. If T3 restarts while a reviewer answers, run `change review` again.
 
 A finding stays serious once any reviewer called it serious. A repeat of it
 counts as serious, and so does a recheck's finding that it, or a repeat of it,
@@ -146,7 +146,19 @@ prints the workflow and change IDs. Read the run with
 change's log records in append order. `land` starts no model and judges
 no finding.
 
-1. Load pins open, same-repository PRs targeting main and checks their
+Everything up to the merge is one T3 step, and it does its work only once. If
+T3 stops during it, T3 runs the step again after it starts. The step sees that
+it already took a PR and carries nothing on. It only looks up what became of
+the merge:
+
+- No merge is on record: the run is refused with "Interrupted" and the
+  temporary branch is deleted. Look at GitHub, then run `land` again.
+- The merge was sent and GitHub shows it: the run goes on with step 5.
+- The merge was sent and GitHub does not show it or does not answer: the
+  notice says that the merge status is unknown. Look at GitHub first.
+
+1. Load pins open, same-repository PRs targeting main. Each must still have
+   the head it had when `land` was started. It then takes the PRs and checks their
    hashes, approvals and protected paths. A match in `shared_paths` raises
    the bar to shared. Declared reserved actions need an owner decision for
    the intent, PR and exact head. The owner's comments must be answered:
@@ -169,8 +181,9 @@ no finding.
    instead. Pending checks wait and failures block. Exclude `land/reviewed`.
 4. Recheck each PR's head, title and body, public text and live Plane keys
    on every source and integration PR, then everything in steps 1 and 2.
-   Stop on any error or movement of main. Then publish
-   `land/reviewed=success` on the target head and make the pinned merge.
+   Stop on any error. Then publish `land/reviewed=success` on the target
+   head, stop if main moved, log a `merge` row with outcome `sending`, and
+   make the pinned merge. If that row cannot be written, no merge is sent.
    Read back the first parent and tree. A mismatch opens an urgent
    fix-forward card. Record a merge receipt only after successful readback.
 5. After the merge, comment on each cited Plane item and move it to Done,
@@ -180,11 +193,14 @@ no finding.
    each declined serious finding as one `serious-declined` row. After an
    override, the message also names findings nobody marked. It says there
    was no review only when the PR has no review record.
-   A failure here is logged and never changes the merge result.
+   A failure here is logged and never changes the merge result. The message
+   and the rows use the marks as they were when `land` took the PR. After a
+   restart, a part that the action log shows as done is not done again.
 
 If a run ends without a merge, one notice goes to the thread that started
 it, or to the Coordinator. It checks the action log for a merge by that run
-first. When the log cannot be read, the notice says to check GitHub.
+first. When the log cannot be read, or shows that a merge was sent but not that
+it went through, the notice says to check GitHub.
 
 To override review, `land --override <card-id>` requires decision key
 `land-override:OWNER/REPO#N@HEAD` and question

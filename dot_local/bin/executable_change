@@ -62,7 +62,7 @@ function start(name, repo, request) {
   console.log("Started. Read t3 workflow show " + id + " and change replay " + change_id);
   return { run: id, repo };
 }
-function launch() {
+async function launch() {
   const override = arg === "--override" ? rest[0] : "";
   if (arg === "--override" && (!override || rest.length !== 1)) throw Error("Use land --override <card-id>");
   const prs = override && rest.length === 1 ? [String(overrideTarget(evidence("card", override), override).pr)]
@@ -70,7 +70,11 @@ function launch() {
   if (!prs.length || prs.some(n => !/^[1-9]\d*$/.test(n)) || (arg !== "--batch" && prs.length !== 1)) {
     throw Error("Use land <pr>, land --batch N M or land --override <card-id>");
   }
-  return { ...start("land", here(), { prs: prs.map(Number), override }), prs };
+  const repo = here();
+  // Read past the cached gh. land merges these heads and no later one.
+  const { pin } = require(root + "/workflow_clients/land-io.ts").landIo({ repo, projectPath: process.cwd() });
+  const heads = (await Promise.all(prs.map(pr => pin(Number(pr))))).map(item => item.head);
+  return { ...start("land", repo, { prs: prs.map(Number), heads, override }), prs };
 }
 function review() {
   if (rest.length || !/^[1-9]\d*$/.test(arg)) throw Error("Use change review <pr>");
