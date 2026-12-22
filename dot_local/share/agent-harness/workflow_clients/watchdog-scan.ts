@@ -1809,7 +1809,8 @@ function anchoredRunner(t3Bin: string, dest: string, attempt: number, readAnchor
 const WATCHDOG_KINDS = new Set(["watchdog-alert", "stuck-work", "liveness", "quiet", "main-escalation", "open-items"]);
 
 // Every send is saved (a failed one at once, counted once by sweepDeliveries). `extra.items` names the flags or items the notice is about.
-async function deliverNotice(kind: string, dest: string, text: string, attempt = 1, extra: { items?: string[]; subject?: DeliveryRecord["subject"]; repeats?: string; told?: (saved: Alerted) => void } = {}): Promise<SendResult> {
+// `textLost` in the answer: the notice was cut and its full text could not be saved, so what is past the cut reached nobody. The notice says so.
+async function deliverNotice(kind: string, dest: string, text: string, attempt = 1, extra: { items?: string[]; subject?: DeliveryRecord["subject"]; repeats?: string; told?: (saved: Alerted) => void } = {}): Promise<SendResult & { textLost: boolean }> {
   const p = commonPaths();
   const readback = !watchdogCheckOff("STEWARD_WATCHDOG_READBACK");
   const w130 = WATCHDOG_KINDS.has(kind); // only Watchdog's own kinds read back a 130 exit
@@ -1820,18 +1821,19 @@ async function deliverNotice(kind: string, dest: string, text: string, attempt =
   let cutBody = text;
   let noticeCut = 0;
   let fullPath = "";
+  let textLost = false;
   if (text.length + suffix.length > NOTICE_CAP) {
     noticeCut = 1;
     const dir = path.join(path.dirname(LOG_PATH), "watchdog-notices");
     const full = path.join(dir, `${marker}.txt`);
-    fullPath = full;
     try {
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(full, text);
+      fullPath = full;
     } catch {
-      // The cut notice still goes out; the full text is what could not be saved.
+      textLost = true; // the cut notice still goes out
     }
-    const tail = `\n[cut: ${text.length} characters; full text at ${full}]`;
+    const tail = `\n[cut: ${text.length} characters; ${textLost ? "the full text could not be saved" : `full text at ${full}`}]`;
     cutBody = text.slice(0, NOTICE_CAP - suffix.length - tail.length) + tail;
   }
   const sentAt = watchdogNow();
@@ -1888,7 +1890,7 @@ async function deliverNotice(kind: string, dest: string, text: string, attempt =
     cardNoticeFailures: kind === "watchdog-alert" ? failed : 0,
     ...(exit130 ? { exitCode: 130, readback: rb, stderr130: exits?.get(dest)?.stderr130 ?? "" } : {}),
   });
-  return res;
+  return { ...res, textLost };
 }
 
 // Counts, once each, the failed sends not yet counted (counted false: a card's failed send is counted apart) and the cut notices not yet counted (cutCounted false). The scan calls it at its end, so a send made in the scan is counted in that scan,
