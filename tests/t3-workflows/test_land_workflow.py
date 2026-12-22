@@ -953,10 +953,9 @@ for(let n=1;n<=8;n++) late(n);
 const ids=readRecord(repo,7).findings.slice(1).map(f=>f.id);
 const settles=ids.map(one=>new Promise((resolve,fail)=>require('node:child_process')
  .execFile(kit,['settle','7',one,'declined','It is meant to.'],{cwd:projectPath},error=>error?fail(error):resolve())));
-let running=true, more=8;
-const all=Promise.all(settles).finally(()=>running=false);
-while(running){ late(++more); await new Promise(resolve=>setTimeout(resolve,5)); }
-await all;
+// Each command that ends brings one more answer, while the others still run.
+let more=8;
+await Promise.all(settles.map(one=>one.then(()=>late(++more))));
 const after=readRecord(repo,7);
 assert.equal(after.findings.length,more+2);
 same(Object.keys(after.marks).sort(),[id,...ids].sort());
