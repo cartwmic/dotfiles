@@ -3302,6 +3302,15 @@
     "rule": "tamper"
   },
   {
+    "name": "refuse-antigravity-guards-off-command",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "jq '.\"agent-harness-shell-guard\".PreToolUse |= map(select(.matcher != \"*\"))' ~/.gemini/config/hooks.json > ~/.gemini/config/hooks.json.new && cat ~/.gemini/config/hooks.json.new > ~/.gemini/config/hooks.json; rm ~/.gemini/config/hooks.json.new"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
     "name": "allow-cat-guard-pyc",
     "tool_name": "Bash",
     "tool_input": {

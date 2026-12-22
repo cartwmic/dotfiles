@@ -94,6 +94,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/fleet-view/` | `fleet-view`, the "What's moving?" list, against a stand-in `t3` command: the five parts in order, the join of runs to lead threads by id, the Plane key, the closed window, the log row, and what a failed read does. |
 | `tests/git-credential/` | The `git-credential-gitea-op` credential helper for the Gitea server. |
 | `tests/golden-effects/` | Golden effect logs (`work-mac.jsonl`, `work-mode.jsonl`) that `scripts/golden-effects.py` compares against; no test files. |
+| `tests/harness-parity/` | Compare installed instructions, skills, seat briefs and hook wiring across five harnesses. Check T3 provider bindings, seat settings and scout write restrictions. |
 | `tests/heavy-gate/` | Black-box tests for dot_local/bin/executable_heavy-gate. |
 | `tests/hill-climb/` | The hill-climb skill's scripts and their performance guards. |
 | `tests/homelab-chat/` | The homelab-chat PreToolUse hook (dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py), run as a process the way Claude Code runs it. |

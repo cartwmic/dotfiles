@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Map Cursor, Antigravity, Pi and Codex calls to the artifact gate and translate its denial."""
+"""Map Cursor, Antigravity, Pi and Codex calls to the artifact gate and translate its denial.
+
+A call that cannot be judged is refused and leaves a row in guard.jsonl. Antigravity runs this for every tool, the other harnesses only for the tools
+the gate judges, so there a named tool that cannot publish is not refused for a fault here.
+"""
 import argparse
 import json
 import os
@@ -18,6 +22,25 @@ def _reject_constant(token):
     raise ValueError(f"invalid JSON number: {token}")
 
 
+def antigravity_payload(name, args, cwd):
+    """The mapping in browse_only_antigravity.py, compiled from the file beside this one so no planted module or cached copy can stand in for it."""
+    path = os.path.join(HERE, "browse_only_antigravity.py")
+    scope = {"__name__": "browse_only_antigravity", "__file__": path}
+    with open(path, "rb") as handle:
+        exec(compile(handle.read(), path, "exec"), scope)
+    return scope["core_payload"](name, args, cwd)
+
+
+def cannot_publish(harness, raw):
+    """Whether this is an Antigravity call to a named tool, other than the shell, that says nothing of a publication tool. Such a call passes when it cannot be judged."""
+    try:
+        call = json.loads(raw)["toolCall"]
+        named = isinstance(call["name"], str) and call["name"].strip() not in ("", "run_command")
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return False
+    return harness == "antigravity" and named and not any(word in json.dumps(call) for word in ("artifact", "deploy_app", "plane"))
+
+
 def parse_payload(harness, raw):
     """Return a mapped call, or None only for an unrelated tool. Invalid input raises ValueError."""
     data = json.loads(raw, parse_constant=_reject_constant)
@@ -29,7 +52,12 @@ def parse_payload(harness, raw):
         if not isinstance(call, dict) or not isinstance(call.get("name"), str) or not call["name"].strip():
             raise ValueError("missing tool call")
         if call["name"] != "run_command":
-            return None
+            mapped = antigravity_payload(call["name"], call.get("args"), cwd)
+            if not mapped or mapped["tool_name"] not in ("Write", "Edit", "mcp__plane__page", *ARTIFACT_TOOLS):
+                return None
+            if not isinstance(mapped["tool_input"], dict):
+                raise ValueError("invalid tool arguments")
+            return dict(mapped, cwd=cwd)
         args = call.get("args")
         command = args.get("CommandLine") if isinstance(args, dict) else None
         if not isinstance(command, str) or not command.strip():
@@ -116,20 +144,28 @@ def gate(harness, raw):
         payload = parse_payload(harness, raw)
     except (ValueError, KeyError, RecursionError) as exc:
         log_failure(harness, "could not map the payload (%s)" % type(exc).__name__)
+        if cannot_publish(harness, raw):
+            return "{}", 0
         return answer_gate(harness, "Vouch check refused the call. Retry with a complete JSON tool call.")
-    return answer_gate(harness, run_gate(harness, payload) if payload else None)
+    refusal = run_gate(harness, payload) if payload else None
+    if harness == "antigravity" and not refusal and not (payload and payload["tool_name"] == "Bash"):
+        return "{}", 0  # no decision, so agy's own approval rules still apply; "allow" is only for a shell command
+    return answer_gate(harness, refusal)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="vouch_adapter.py")
     parser.add_argument("--harness", required=True, choices=("cursor", "antigravity", "pi", "codex"))
     args = parser.parse_args(argv)
+    raw = ""
     try:
         raw = sys.stdin.read()
         text, code = gate(args.harness, raw)
     except Exception as exc:
         log_failure(args.harness, "adapter crashed (%s)" % type(exc).__name__)
         text, code = answer_gate(args.harness, "Vouch check failed. Restore vouch_adapter.py from dotfiles and retry.")
+        if cannot_publish(args.harness, raw):
+            text = "{}"
     if text:
         print(text)
     return code
