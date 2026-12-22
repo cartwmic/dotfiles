@@ -71,9 +71,6 @@ export function addReview(record: ReviewRecord, number: number, result: Reviewed
   };
 }
 
-// Marks that leave a serious risk in place, so the owner has to see it first.
-const ownerMarks: Marking[] = ["follow-up"];
-
 export function addMark(record: ReviewRecord, id: string, mark: Omit<Mark, "round">): ReviewRecord {
   const finding = record.findings.find(item => item.id === id);
   if (!finding) throw Error("No finding " + id);
@@ -81,8 +78,9 @@ export function addMark(record: ReviewRecord, id: string, mark: Omit<Mark, "roun
   if (mark.mark !== "fixed" && !mark.reason.trim()) throw Error("Give a reason to mark " + id + " " + mark.mark);
   const asked = record.marks[id]?.card;
   if (asked && !mark.card && mark.mark !== "fixed") throw Error("The owner was asked about " + id + ". Mark it fixed, or add --owner to ask again");
-  if (finding.serious && !mark.card && ownerMarks.includes(mark.mark)) {
-    throw Error("The reviewer called " + id + " serious. Add --owner to mark it " + mark.mark + ", so the owner sees the risk before the merge");
+  // A follow-up leaves a real risk in place. Declined says the risk is not real, and the owner reads that after the merge.
+  if (finding.serious && !mark.card && mark.mark === "follow-up") {
+    throw Error("The reviewer called " + id + " serious. Add --owner to leave it for a follow-up, so the owner sees the risk before the merge");
   }
   return { ...record, marks: { ...record.marks, [id]: { ...mark, card: mark.card || asked || "", round: record.rounds.length } } };
 }
@@ -129,9 +127,16 @@ export function fitsQuestion(record: ReviewRecord) {
     "Approve only if this is still the work you want.");
 }
 
-export function leftOpen(record: ReviewRecord, mark: Marking): string[] {
-  return record.findings.filter(({ id }) => record.marks[id]?.mark === mark)
-    .map(({ id, breaks }) => "#" + record.pr + ": " + breaks + " (" + record.marks[id].reason + ")");
+// The findings the lead gave this mark, with the reason.
+export function withMark({ pr, findings, marks }: ReviewRecord, mark: Marking) {
+  return findings.filter(({ id }) => marks[id]?.mark === mark).map(finding => ({ ...finding, pr, reason: marks[finding.id].reason }));
+}
+
+// What the owner reads after the merge, serious findings first.
+export function leftOpen(records: ReviewRecord[], mark: Marking): string[] {
+  return records.flatMap(record => withMark(record, mark))
+    .toSorted((a, b) => Number(b.serious) - Number(a.serious))
+    .map(({ pr, serious, breaks, reason }) => "#" + pr + (serious ? " (serious)" : "") + ": " + breaks + " (" + reason + ")");
 }
 
 // Antigravity reports the selected effort as a suffix on Gemini model IDs.

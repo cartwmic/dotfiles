@@ -101,7 +101,8 @@ function settle() {
     record = addMark(readRecord(repo, record.pr), id, given);
     saveRecord(record);
     if (!owner && mark !== "fixed" && record.findings.find(item => item.id === id).serious) {
-      console.log("The reviewer called " + id + " serious. Add --owner to ask the owner before the merge.");
+      console.log("The reviewer called " + id + " serious. The reason must name what you checked: a code line, a test or a run. " +
+        "If you cannot show it or are not sure, the risk is real: fix it, or add --owner to ask the owner before the merge.");
     }
   } else {
     for (const item of record.findings) {

@@ -67,11 +67,17 @@ starts the `review` workflow for that exact head.
 `change settle 42 <finding-id> fixed`, or with `declined "<reason>"` or
 `follow-up "<reason>"`. Declined says the risk is not real, and why. A
 follow-up says it is real and stays for now, so a finding the reviewer
-called serious needs `--owner` for that mark. Add `--owner` to any other
-declined or follow-up finding that changes something the owner approved.
-It opens an owner card, and `land` waits for its approval. From then on,
-declining that finding or leaving it for a follow-up always needs
-`--owner`. Marking it `fixed` does not, because a fix is rechecked.
+called serious needs `--owner` for that mark. Declining a serious finding
+needs no card, but the reason must name what was checked: a code line, a
+test or a run. If the lead cannot show it or is not sure, the risk counts
+as real: fix it, or ask the owner with `--owner`. The code checks only that
+a reason is there.
+
+Also add `--owner` to any declined or follow-up finding that changes
+something the owner approved. It opens an owner card, and `land` waits for
+its approval. From then on, declining that finding or leaving it for a
+follow-up always needs `--owner`. Marking it `fixed` does not, because a
+fix is rechecked.
 
 After a fix, run `change review 42` again. Reviewers that finished an
 earlier round under the same approved text read only the diff since then
@@ -121,7 +127,9 @@ no finding.
    fix-forward card. Record a merge receipt only after successful readback.
 5. After the merge, comment on each cited Plane item and move it to Done,
    or to In Progress when a PR body has a `Remaining: <what is left>` line.
-   Send Main one message that names the declined and follow-up findings.
+   Send Main one message that names the declined and follow-up findings,
+   the ones a reviewer called serious first and marked as serious. Log
+   each declined serious finding as one `serious-declined` row.
    A failure here is logged and never changes the merge result.
 
 If a run ends without a merge, one notice goes to the thread that started
@@ -187,7 +195,13 @@ duplicate terminal row needs investigation. A confirmed merge has
 `action=land`, `outcome=merged` or `action=owner-override`,
 `outcome=approved` with the card and reason. Both carry the full 40-digit
 `merge_sha` and `attempts`: every run started for any of its PRs, counted
-from the `change-land` rows, so a cancelled run counts too. A launch alone gives no merge receipt.
+from the `change-land` rows, so a cancelled run counts too. A launch
+alone gives no merge receipt.
+
+`action=serious-declined` is one serious finding the lead declined on a PR
+that merged. It has `pr`, `head` (the PR's own head), `reviewer`,
+`finding` (the id `change settle` shows), `text` and `reason`. Count these
+rows to see how many declined risks turned out to be real.
 
 Investigate any readback mismatch or missed seeded fault immediately.
 Change course if the receipts average more than two attempts per merge

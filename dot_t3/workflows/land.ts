@@ -6,7 +6,7 @@ import * as timers from "node:timers/promises";
 import { appendAction } from "../../.local/share/agent-harness/change/actionlog.ts";
 import { answered, reservedQuestion } from "../../.local/share/agent-harness/change/intent.ts";
 import { overrideTarget, receipt } from "../../.local/share/agent-harness/change/override.ts";
-import { fitsQuestion, leftOpen, markQuestion, misfits, openReasons } from "../../.local/share/agent-harness/change/review.ts";
+import { fitsQuestion, leftOpen, markQuestion, misfits, openReasons, withMark } from "../../.local/share/agent-harness/change/review.ts";
 import { loadSeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
@@ -454,6 +454,15 @@ workflow("land", {
     // The merge stands whatever happens here. Each step logs its own row.
     const link = (item: Pin) => "https://github.com/" + p.repo + "/pull/" + item.pr;
     const ownerRun = (bin: string, args: string[], opts: { timeout: number; input?: string }) => runCommand(bin, args, { ...opts, cwd: p.projectPath });
+    // One row for each serious finding the lead declined, so a digest can count how many turned out to be real.
+    yield* attempt("serious-declined", "after-merge", async () => {
+      for (const { pr, head } of pins as Pin[]) {
+        const record = readRecord(p.repo, pr);
+        for (const { id, reviewer, serious, breaks, reason } of record ? withMark(record, "declined") : []) {
+          if (serious) log("after-merge", "declined", Date.now(), { action: "serious-declined", pr, head, reviewer, finding: id, text: breaks, reason });
+        }
+      }
+    });
     for (const key of new Set<string>(pins.map((item: Pin) => field(item.body, "Plane")))) {
       yield* attempt("plane-" + key, "after-merge", async () => {
         const cited: Pin[] = pins.filter((item: Pin) => field(item.body, "Plane") === key);
@@ -467,8 +476,8 @@ workflow("land", {
     }
     yield* attempt("tell-main", "after-merge", async () => {
       const records = override ? [] : pins.map((item: Pin) => readRecord(p.repo, item.pr)!);
-      const declined = records.flatMap((record: any) => leftOpen(record, "declined"));
-      const later = records.flatMap((record: any) => leftOpen(record, "follow-up"));
+      const declined = leftOpen(records, "declined");
+      const later = leftOpen(records, "follow-up");
       const sent = await sendToThread(ownerRun, await io.evidence("main"), [
         "Merged " + pins.map((item: Pin) => item.title + " " + link(item)).join(", ") + (override ? " without a review, by the owner's override." : "."),
         ...(declined.length ? ["Findings left as they are:", ...declined] : []),

@@ -502,6 +502,8 @@ assert.match(row.merge_sha,/^[a-f0-9]{40}$/);
 assert(calls().some(args=>args[1]==='merge'&&args[2]==='7'&&args.includes('--admin')&&args.includes(head)));
 assert(!calls().some(args=>args[1]?.includes('statuses/')));
 assert(!result.trace.some(row=>row.step==='publish-status'));
+const risky=await land('',[7],'right',{change:marked('declined',{},{serious:true})});
+assert.equal(risky.trace.filter(row=>row.action==='serious-declined').length,1,'an override merge logs what the lead declined');
 data.moved=commit('new-main',base,{'unrelated':'other'});
 await reject('move',/Override requires/,[7],'right');
 assert(!calls().some(a=>a[1]==='create'));
@@ -649,6 +651,15 @@ assert.equal(result.sends[0].thread,'a6ef7baf-c273-4a3e-91f8-535cef4d7aaf');
 assert.match(result.sends[0].body,/^Merged Keep the spaces https:\/\/github\.com\/.*\/pull\/7\./);
 assert.match(result.sends[0].body,/left as they are:\n#7: It loses a space\. \(It is meant to\.\)/);
 assert.match(result.sends[0].body,/follow-up:\n#7: The name is odd\. \(Rename it later\.\)/);
+// Serious declines come first across the batch, whichever PR and order they were found in.
+const batch=await land('',[7,8],'',{change:r=>r.pr===7?marked('declined')(r):marked('declined',{reason:'Nobody reads it.'},{serious:true,breaks:'It can lose a price.'})(r)});
+assert.equal(batch.outcome,'merged',JSON.stringify(batch));
+assert.match(batch.sends[0].body,/left as they are:\n#8 \(serious\): It can lose a price\. \(Nobody reads it\.\)\n#7: It loses a space\./);
+const risks=batch.trace.filter(r=>r.action==='serious-declined');
+same(risks.map(({ts,duration_ms,...row})=>row),[{change_id:risks[0].change_id,action:'serious-declined',stage:'after-merge',outcome:'declined',run:risks[0].run,repo,prs:[7,8],
+ pr:8,head:member,reviewer:first.name,finding:'1-'+first.name+'-1',text:'It can lose a price.',reason:'Nobody reads it.'}]);
+const later=await land('',[7],'',{change:marked('follow-up',{card:'risk'},{serious:true})});
+assert.equal(later.outcome,'refused'); assert(!later.trace.some(r=>r.action==='serious-declined'),'only a merge logs it');
 setSendMode('fail');
 const quiet=await land();
 assert.equal(quiet.outcome,'merged','a message that does not arrive undoes nothing');
@@ -729,15 +740,15 @@ assert.match(cli('settle','7'),new RegExp(id+' \\| NOT MARKED \\| serious'));
 assert.throws(()=>cli('settle','7',id,'declined'),/Give a reason/);
 assert.throws(()=>cli('settle','7',id,'fixed','--owner'),/Use change settle/);
 // The lead can say a serious risk is not real. Leaving a real one for later is the owner's call.
-assert.throws(()=>cli('settle','7',id,'follow-up','Fix it next week.'),/serious\. Add --owner to mark it follow-up/);
-assert.match(cli('settle','7'),new RegExp(id+' \\| NOT MARKED'));
+assert.throws(()=>cli('settle','7',id,'follow-up','Fix it next week.'),/serious\. Add --owner to leave it for a follow-up/);
+await reject('',new RegExp(id+' is not marked'),[7],'',{change:null});
 // A refusal saves nothing.
 const seats=process.env.SEAT_MODELS_PATH;
 process.env.SEAT_MODELS_PATH=file('none.json');
 assert.throws(()=>cli('settle','7',id,'fixed'));
 process.env.SEAT_MODELS_PATH=seats;
 assert.equal(readRecord(repo,7).marks[id],undefined);
-assert.match(cli('settle','7',id,'declined','It is meant to.'),/Add --owner[^]*is complete/);
+assert.match(cli('settle','7',id,'declined','It is meant to.'),/must name what you checked: a code line, a test or a run\.[^]*is complete/);
 assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
 assert.match(cli('settle','7',id,'follow-up','Fix it next week.','--owner'),/Asked the owner: card risk/);
 assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/left for a follow-up/);
@@ -978,7 +989,7 @@ assert.notEqual(ask.key,R.markQuestion(record,'1-astra-1',{...mark('declined'),a
 const fits=R.fitsQuestion(record);
 assert(fits.key.endsWith('@'+'a'.repeat(40)));
 assert.match(fits.decision,/astra: It drops line 2\./);
-same(R.leftOpen(R.addMark(record,'1-astra-1',mark('declined')),'declined'),['#7: It loses a space. (because)']);
+same(R.leftOpen([R.addMark(record,'1-astra-1',mark('declined'))],'declined'),['#7: It loses a space. (because)']);
 """)
 
 
