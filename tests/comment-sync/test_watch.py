@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT / "tests/support"))
 import inproc  # noqa: E402
 import old_suite  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_comment_sync import CREATED, FAKE_GH as FAKE_API, SCRIPT, Shartifacts, gh_comment, gh_review  # noqa: E402
+from test_comment_sync import CREATED, FAKE_GH as FAKE_API, SCRIPT, GitHubData, Shartifacts, gh_comment, gh_review  # noqa: E402
 
 _WATCH_CONTRACT_RAN = False
 PAGE = "6f1c2a9e-0000-4000-8000-000000000001"
@@ -52,7 +52,7 @@ if sys.argv[1:3] == ["pr", "view"]:
 
 FAKE_GH_SLOW = FAKE_GH.replace('if sys.argv[1:3] == ["pr", "view"]:', FAKE_GH_SLOW_BLOCK + 'if sys.argv[1:3] == ["pr", "view"]:', 1)
 
-class Base(unittest.TestCase):
+class Base(GitHubData, unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -69,13 +69,6 @@ class Base(unittest.TestCase):
         self.set_gh()
         self.work = self.dir / "work"
         self.work.mkdir()
-
-    def set_gh(self, issue=None, review=None, reviews=None):
-        self.gh_data.write_text(json.dumps({
-            "repos/octo/repo/issues/7/comments": issue or [],
-            "repos/octo/repo/pulls/7/comments": review or [],
-            "reviews": reviews or [],
-        }))
 
     def env(self, **extra):
         env = {"PATH": os.environ["PATH"], "HOME": self.tmp.name, "COMMENT_SYNC_STATE_PATH": str(self.state), "COMMENT_SYNC_WATCHES_PATH": str(self.watches),
@@ -125,8 +118,10 @@ class RetiredPlanePages(Base):
         self.assertEqual(sorted(json.loads(self.watches.read_text())[str(self.work.resolve())]["targets"]), ["pr:" + PR])
         stale_rows = [row for row in self.log_rows() if row["outcome"] == "dropped-stale"]
         self.assertEqual(len(stale_rows), 1)
+        self.assertEqual({row["action_id"] for row in self.log_rows()}, {stale_rows[0]["action_id"]}, "both lines of the run share its id")
         self.run_script("check-all", "--cwd", str(self.work))
         self.assertEqual(len([row for row in self.log_rows() if row["outcome"] == "dropped-stale"]), 1, "dropped once, not logged again")
+        self.assertEqual(len({row["action_id"] for row in self.log_rows()}), 2, "each run has its own id")
 
     def test_a_stale_state_key_is_dropped_and_a_live_key_kept(self):
         self.seed_watches(self.work.resolve())
@@ -150,7 +145,7 @@ class RetiredPlanePages(Base):
 
 
 class PlantedWords(Base):
-    """Words planted in everything the command reads reach neither its log nor a saved file, and the good entries of a saved file stay.
+    """Words planted in everything the command reads never reach its log, and words from GitHub, a page or an argument never reach a saved file either.
 
     The cases follow the list of read places in the pull request's review record: saved files, fetched comments, arguments, settings and helper output.
     """
@@ -195,40 +190,61 @@ class PlantedWords(Base):
                           ("pending token", {"pending:pr:" + PR: self.GOOD["pending:pr:" + PR] + ["issue:3@" + words]}),
                           ("nested token", {"pr:" + PR: self.GOOD["pr:" + PR] + [{"id": words}]}),
                           ("page token", {"shartifact:other": ["o1", words]}), ("target", {"pr:" + words: ["issue:3"]}),
-                          ("kind", {words + ":x": ["issue:3"]}), ("page id", {"pending:shartifact:" + words: ["o1"]}),
-                          ("retired page", {"plane-page:x": [words]}), ("not a list", {"shartifact:page": words})):
+                          ("kind", {words + ":x": ["issue:3"]}), ("not a list", {"shartifact:page": words})):
             with self.subTest(name):
-                self.seed(state={**self.GOOD, **bad})
+                seed = {**self.GOOD, **bad}
+                self.seed(state=seed)
                 r = self.run_script("ack", "--pr", PR)
-                self.assert_no_words()
                 self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertRegex(r.stderr, r"^comment-sync: skipped 1 unusable entries in the state file")
-                self.assertEqual(self.log_rows()[-1]["skipped_state"], 1)
-                self.assertNotIn(words, r.stderr)
-                state = self.saved()[0]
-                self.assertEqual((state["pr:" + PR], state["shartifact:other"]), (["9", "issue:1@" + CREATED, "issue:2@" + CREATED], ["o1"]))
+                self.assertNotIn(words, self.log.read_text() + r.stdout + r.stderr)
+                state, handled = self.saved()[0], ("pr:" + PR, "pending:pr:" + PR)
+                self.assertLessEqual({"9", "issue:1@" + CREATED, "issue:2@" + CREATED}, set(state["pr:" + PR]))
+                self.assertEqual({k: v for k, v in state.items() if k not in handled}, {k: v for k, v in seed.items() if k not in handled}, "every other entry stays as it was")
+        self.seed(state={**self.GOOD, "pr:" + PR: words})
+        r = self.run_script("ack", "--pr", PR)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(self.log_rows()[-1]["error"], "state for pr:%s is not a list" % PR)
 
-    def test_a_saved_watches_file(self):
-        words = self.WORDS
-        self.server.comments["/api/planted%20words/comments"] = [{"id": "o1", "author": "you", "body": "hi", "created_at": CREATED}]
-        targets = self.watch()
-        for name, folder in (("page id", {"targets": {**targets, **self.watch("shartifact", words)}}), ("pull request", {"targets": {**targets, **self.watch("pr", PR + words)}}),
-                             ("kind", {"targets": {**targets, **self.watch(words, "x")}}), ("another key", {"targets": {**targets, words: targets["pr:" + PR]}}),
-                             ("time", {"targets": {**targets, **self.watch("shartifact", "x", at=words)}}), ("extra field", {"targets": {**targets, **self.watch("shartifact", "x", note=words)}}),
-                             ("not a target", {"targets": {**targets, "pr:o/r#1": words}}), ("branch", {"targets": targets, "discover": {words: self.now}}),
-                             ("branch time", {"targets": targets, "discover": {"x": words}}), ("not a branch list", {"targets": targets, "discover": words}),
-                             ("extra part", {"targets": targets, "note": words}), ("folder", None), ("not a folder", None)):
-            seed = {**self.good_watches(), **({self.root: folder} if folder else {words: {"targets": targets}} if name == "folder" else {"/x": words})}
+    def test_a_watch_with_an_extra_field_is_checked_and_kept(self):
+        self.server.comments["/api/page/comments"] = [{"id": "o1", "author": "you", "body": "hi", "created_at": CREATED}]
+        watches = self.good_watches()
+        watches[self.root]["targets"].update(self.watch("shartifact", "page", note=self.WORDS))
+        watches["/other"]["note"] = self.WORDS
+        self.seed(watches=watches)
+        r = self.run_script("check-all", "--cwd", self.root)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("1 unread comment(s) on shartifact:page", r.stdout)
+        self.assertEqual(self.saved()[1], watches)
+        self.assertEqual(self.run_script("watch", "--shartifact", "new").returncode, 0)
+        saved = self.saved()[1]
+        del saved[self.root]["targets"]["shartifact:new"]
+        self.assertEqual(saved, watches, "a save adds the target and changes nothing else")
+        self.assertNotIn(self.WORDS, self.log.read_text())
+
+    def test_a_watch_that_cannot_be_read_fails_the_run_and_stays(self):
+        for kind, ref, name in (("pr", PR + self.WORDS, "pr"), ("pr", 7, "pr"), ("shartifact", self.WORDS, "shartifact")):
+            with self.subTest(kind=kind, ref=ref):
+                watches = self.good_watches()
+                watches[self.root]["targets"].update(self.watch(kind, ref))
+                self.seed(watches=watches)
+                r = self.run_script("check-all", "--cwd", self.root)
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                self.assertIn("could not check %s:%s" % (kind, ref), r.stdout)
+                self.assertEqual([failure["target"] for failure in self.log_rows()[-1]["failed_targets"]], [name + ":(invalid)"])
+                self.assertNotIn(self.WORDS, self.log.read_text())
+                self.assertEqual(self.saved()[1], watches)
+
+    def test_a_watches_file_of_the_wrong_form_stops_the_run_and_stays(self):
+        for text in ("not json " + self.WORDS, json.dumps([self.WORDS]), json.dumps({**self.good_watches(), "/x": self.WORDS})):
             for args in (["check-all", "--cwd", self.root], ["watch", "--pr", PR]):
-                with self.subTest(name, args=args):
-                    self.seed(watches=seed)
+                with self.subTest(text, args=args):
+                    self.seed()
+                    self.watches.write_text(text)
                     r = self.run_script(*args)
-                    self.assert_no_words()
-                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                    self.assertRegex(r.stderr, r"^comment-sync: skipped 1 unusable entries in the watches file")
-                    self.assertEqual(self.log_rows()[-1]["skipped_watches"], 1)
-                    self.assertNotIn(words, r.stdout + r.stderr)
-                    self.assertEqual({root: list(entry["targets"]) for root, entry in self.saved()[1].items()}, {self.root: ["pr:" + PR], "/other": ["shartifact:other"]})
+                    self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                    self.assertIn("watches file", self.log_rows()[-1]["error"])
+                    self.assertNotIn(self.WORDS, self.log.read_text())
+                    self.assertEqual(self.watches.read_text(), text)
 
     def test_fetched_comments(self):
         words = self.WORDS
@@ -291,14 +307,12 @@ class PlantedWords(Base):
         self.addCleanup(os.environ.clear)  # runs first
         os.environ.update(self.env())
         script["log_record"]({"command": "check", "target": "pr:" + words, "error": script["Unreadable"]("read %s: %s, %d", words, ValueError, 7),
-                              "unread_ids": [("pr:" + PR, words), ("pr:" + words, "issue:1"), ("pr:" + PR, "issue:1")]})
-        for name, data in (("write_state", {"pr:" + PR: [words]}), ("write_watches", {self.root: {"targets": self.watch("pr", words), "discover": {}}})):
-            with self.subTest(name), self.assertRaisesRegex(script["Unreadable"], "not written"):
-                script[name](data)
+                              "unread_ids": [("pr:" + PR, words), ("pr:" + words, "issue:1"), ("pr:" + PR, "issue:1")],
+                              "failed_targets": [("pr:" + words, script["Problem"]("no answer within %s seconds", 1.5)), ("pr:" + PR, script["Problem"]("%s", words))]})
         row = self.log_rows()[0]
         self.assertEqual((row["target"], row["error"], row["unread_ids"]),
                          ("pr:(invalid)", "read (not logged): ValueError, 7", ["(not logged)", "(not logged)", "pr:%s:issue:1" % PR]))
-        self.assertEqual((self.state.exists(), self.watches.exists()), (False, False))
+        self.assertEqual(row["failed_targets"], [{"target": "pr:(invalid)", "error": "no answer within 1.5 seconds"}, {"target": "pr:" + PR, "error": "(not logged)"}])
 
 
 class Watches(Base):
@@ -390,6 +404,9 @@ class CheckAll(Base):
         self.assertEqual(r.returncode, 1)
         self.assertIn("read me", r.stdout)
         self.assertIn("could not check shartifact", r.stdout)
+        row = self.log_rows()[-1]
+        self.assertEqual((row["outcome"], row["unread"], [failure["target"] for failure in row["failed_targets"]]), ("unread", 1, ["shartifact:" + PAGE]))
+        self.assertIn("failed: URLError", row["failed_targets"][0]["error"])
 
     def test_a_slow_target_times_out_with_a_visible_notice_inside_the_budget(self):
         (self.dir / "gh").write_text(FAKE_GH_SLOW)

@@ -12,8 +12,9 @@ posting or resolving. --caller NAME identifies the caller to public-text-check.
 Resolution requires a bot to start the thread and only bots or the viewer to reply.
 Otherwise --resolve and --resolve-only refuse, also with --dry-run. --resolve
 refuses before posting: get the owner's approval of the exact text, then send it
-without --resolve. If someone else joins after the post, the reply stays and the
-thread is left open.
+without --resolve. After the post the thread is read again. If someone else joined,
+the reply stays and the thread is left open. If the new reply is not in that read,
+the thread is left open too, with exit 3.
 
 Exit 0 on success (including a posted reply left open), 1 on refusal, 2 on
 failure, 3 after posting if verification or resolution failed. Never repost
@@ -197,6 +198,10 @@ def unsafe_reason(comments, viewer, complete):
         if login.lower() != viewer.lower():
             return "human participant" if login else "unknown author"
     return None
+
+
+def has_comment(comments, comment_id):
+    return any(str(comment.get("fullDatabaseId")) == str(comment_id) for comment in comments)
 
 
 def post_path(args, root_id):
@@ -425,7 +430,7 @@ def find_thread(args):
             comments, complete = read_comments(args, thread["id"], thread["comments"])
             if not complete:
                 raise Stop("incomplete", "could not read all comments to find the thread")
-            if any(str(c["fullDatabaseId"]) == args.reply_to for c in comments):
+            if has_comment(comments, args.reply_to):
                 return thread["id"], (comments, complete)
     raise Stop("thread-missing", "check --reply-to, no matching review thread was found")
 
@@ -577,7 +582,9 @@ def run(args, record):
             post(args, root, fields, tmp.name, body, record)
             if not args.resolve:
                 return "posted"
-            inspect_thread(args, read_comments(args, thread), record)
+            comments = inspect_thread(args, read_comments(args, thread), record)
+            if not has_comment(comments, record["posted_id"]):  # an old read can also miss a person who just joined
+                raise Stop("reply-not-seen", "The thread was left open: GitHub does not show the reply in it yet. Look at the thread before you resolve it")
 
     if record["resolve_skipped_reason"]:
         print("pr-thread-reply: resolve skipped: " + record["resolve_skipped_reason"], file=sys.stderr)

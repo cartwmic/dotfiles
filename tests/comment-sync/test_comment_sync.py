@@ -30,7 +30,7 @@ SECRET_BODY = "please rename the flag before you merge, token-looking-text-ghp_N
 FAKE_GH = """#!/usr/bin/env python3
 import json, os, sys
 sys.path.insert(0, "@SUPPORT@")
-from graphql_fields import answer, pages_after_cursor
+from graphql_fields import answer, page_cursor
 data = json.load(open(os.environ["FAKE_GH_DATA"]))
 if os.environ.get("FAKE_GH_FAIL"):
     sys.exit(4)
@@ -44,14 +44,15 @@ if sys.argv[1:3] == ["api", "graphql"]:
     fields = dict(arg.split("=", 1) for arg in sys.argv[4::2])
     assert fields["owner"] == "octo" and fields["name"] == "repo" and fields["number"] == "7"
     assert sys.argv[sys.argv.index("number=7") - 1] == "-F"
-    assert pages_after_cursor(fields["query"], "reviews")
+    paged_by = page_cursor(fields["query"], "reviews")
+    assert paged_by
     if "graphql" in data:
         print(data["graphql"])
         sys.exit(0)
     if "reviews" not in data:
         sys.exit("HTTP 404")
     items = data["reviews"]
-    start = int(fields.get("cursor", "0"))
+    start = int(fields.get(paged_by, "0"))
     end = start + 2 if os.environ.get("FAKE_GH_PAGES") else len(items)
     info = {"hasNextPage": end < len(items), "endCursor": str(end)}
     reviews = {"nodes": items[start:end], "pageInfo": info}
@@ -80,6 +81,17 @@ def gh_comment(cid, login="reviewer", body=SECRET_BODY):
 def gh_review(cid, state, body=SECRET_BODY, **fields):
     return {"fullDatabaseId": str(cid), "state": state, "body": body, "submittedAt": CREATED, "updatedAt": CREATED,
             "author": {"login": "reviewer", "__typename": "User"}, **fields}
+
+
+class GitHubData:
+    """For a test that keeps the stand-in's answers in self.gh_data."""
+
+    def set_gh(self, issue=None, review=None, reviews=None):
+        self.gh_data.write_text(json.dumps({
+            "repos/octo/repo/issues/7/comments": issue or [],
+            "repos/octo/repo/pulls/7/comments": review or [],
+            "reviews": reviews or [],
+        }))
 
 
 class RevisionTests(unittest.TestCase):
@@ -122,6 +134,8 @@ class RevisionTests(unittest.TestCase):
         self.assertTrue(ignored(gh_comment(1, "Octo-Owner", "\r\n" + reply.replace("\n", "\r\n"))))
         self.assertTrue(ignored(gh_comment(1, "octo-owner", reply.split("\n\n")[0])))
         self.assertEqual([rule(kind, gh_comment(1, "octo-owner", reply)) for kind in ("issue", "review", "reviewsum")], [True, True, False])
+        for updated in (CREATED, "2026-12-03T01:02:06Z", T1):  # GitHub moves the time for its own reasons
+            self.assertTrue(ignored(gh_comment(1, "octo-owner", reply) | {"updated_at": updated}))
 
     def test_upgrade_is_saved_even_when_pending_already_matches(self):
         decide = runpy.run_path(str(SCRIPT))["decide"]
@@ -164,11 +178,9 @@ class RevisionTests(unittest.TestCase):
     def test_a_bare_id_is_trusted_only_for_a_comment_with_one_time(self):
         script = runpy.run_path(str(SCRIPT))
         posted, soon, late = "2026-12-03T01:02:03Z", "2026-12-03T01:02:04Z", "2026-12-03T01:02:06Z"
-        for updated, one_time, edited in ((posted, True, False), (None, True, False), (soon, False, False), (late, False, True), ("no time", False, True)):
+        for updated, one_time in ((posted, True), (None, True), (soon, False), (late, False)):
             with self.subTest(updated):
                 comment = gh_comment(1, "alice", "Rename foo.") | {"created_at": posted, "updated_at": updated}
-                self.assertEqual(script["times"](comment), (posted, updated))
-                self.assertEqual(script["was_edited"](comment), edited)
                 item = script["pr_comment"]("issue", comment)
                 self.assertEqual(item["one_time"], one_time)
                 state = {"pr:x": ["issue:1"]}
@@ -185,6 +197,31 @@ class RevisionTests(unittest.TestCase):
             self.assertEqual(state["pr:x"], [first["token"]])
             self.assertEqual(script["decide"](state, "pr:x", [edited]), ([edited], True))
 
+    def test_a_bare_id_never_covers_an_edited_comment_however_it_was_saved(self):
+        """Old files hold bare ids, and so does an ack of a comment no check has seen. Neither says which text was read."""
+        script = runpy.run_path(str(SCRIPT))
+        decide, acknowledge = script["decide"], script["acknowledge"]
+        note, late, soon = "> [!NOTE]\n> 🤖 Agent-assisted reply for @octo\n\nFixed.", "2026-12-03T05:00:00Z", "2026-12-03T01:02:04Z"  # soon: one second after CREATED
+
+        def read(**fields):
+            item = script["pr_comment"]("issue", gh_comment(12, "octo") | fields)
+            return [item] if item else []
+
+        for before, updated in ((note, late), (note, soon), ("Rename foo.", late), ("Rename foo.", soon)):
+            for saved_by_ack, checks_before_the_edit in ((False, 0), (False, 1), (True, 0), (True, 1)):
+                with self.subTest(before=before, updated=updated, saved_by_ack=saved_by_ack, checks_before_the_edit=checks_before_the_edit):
+                    state = {} if saved_by_ack else {"pr:x": ["issue:12"]}
+                    if saved_by_ack:
+                        acknowledge(state, "pr:x", "issue:12")
+                    for _ in range(checks_before_the_edit):
+                        self.assertEqual(decide(state, "pr:x", read(body=before))[0], [])
+                    edited = read(body="Stop, do not merge.", updated_at=updated)
+                    for _ in range(2):
+                        self.assertEqual(decide(state, "pr:x", edited)[0], edited)
+                    acknowledge(state, "pr:x", None)
+                    self.assertEqual(decide(state, "pr:x", edited)[0], [])
+                    self.assertEqual(state["pr:x"], ["issue:12@" + updated])
+
     def test_a_marker_never_hides_a_comment_of_any_kind(self):
         """comment-sync once skipped any comment holding one of these, and so hid a person's review that showed one."""
         ignored = runpy.run_path(str(SCRIPT))["is_ignored_pr_comment"]
@@ -200,17 +237,6 @@ class RevisionTests(unittest.TestCase):
         for existing, candidates, kept in (({new}, {old}, new), ({old}, {new}, new), ({new}, {"issue:1"}, new), ({"issue:1"}, {old}, old), (set(), {"issue:1"}, "issue:1"), (set(), {old, new}, new)):
             with self.subTest(existing=existing, candidates=candidates):
                 self.assertEqual(pick(existing, candidates), kept)
-
-    def test_only_usable_saved_entries_are_kept_and_the_others_counted(self):
-        script = runpy.run_path(str(SCRIPT))
-        good = {"pr:" + PR: ["issue:1", "issue:2@2026-01-01T09:30:00Z"], "pending:shartifact:page": ["o1"]}
-        self.assertEqual(script["clean_state"](good), (good, 0))
-        self.assertEqual(script["clean_state"]({**good, "pr:planted words": ["issue:1"], "pr:o/r#1": ["issue:1@planted words", "issue:3"], "shartifact:x": "planted"}),
-                         ({**good, "pr:o/r#1": ["issue:3"]}, 3))
-        target = {"pr:" + PR: {"kind": "pr", "ref": PR, "at": 5}}
-        kept = {"/a": {"targets": target, "discover": {"topic": 5}}}
-        self.assertEqual(script["clean_watches"](kept), (kept, 0))
-        self.assertEqual(script["clean_watches"]({"/a": {"targets": {**target, "pr:o/r#1": "planted"}, "discover": {"topic": 5, "planted words": 5}, "note": "planted"}, "planted": {}}), (kept, 4))
 
     def test_the_log_shows_a_target_but_never_a_setting(self):
         script = runpy.run_path(str(SCRIPT))
@@ -241,7 +267,7 @@ class Shartifacts(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
 
-class CommentSyncTests(unittest.TestCase):
+class CommentSyncTests(GitHubData, unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -258,13 +284,6 @@ class CommentSyncTests(unittest.TestCase):
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(self.server.shutdown)
         self.addCleanup(self.server.server_close)
-
-    def set_gh(self, issue=None, review=None, reviews=None):
-        self.gh_data.write_text(json.dumps({
-            "repos/octo/repo/issues/7/comments": issue or [],
-            "repos/octo/repo/pulls/7/comments": review or [],
-            "reviews": reviews or [],
-        }))
 
     def env(self, **extra):
         env = {"PATH": os.environ["PATH"], "HOME": self.tmp.name, "COMMENT_SYNC_STATE_PATH": str(self.state), "COMMENT_SYNC_LOG": str(self.log),
@@ -296,9 +315,9 @@ class CommentSyncTests(unittest.TestCase):
 
     def test_an_agents_note_is_skipped_but_never_what_a_person_adds(self):
         body = "> [!NOTE]\n> 🤖 Agent-assisted reply for @octo\n\nWhy is this here?"
-        note = gh_comment(30, "octo", body) | {"updated_at": "2026-12-03T01:02:04Z"}
+        note = gh_comment(30, "octo", body) | {"updated_at": "2026-12-03T01:02:06Z"}
         self.set_gh(review=[note])
-        self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0, "GitHub moves the time of a new inline comment by a second")
+        self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0, "a moved time alone does not show it")
         reply = gh_comment(31, "octo", "do not merge yet") | {"in_reply_to_id": 30}
         self.set_gh(review=[note, reply])
         unread = self.run_script("check", "--pr", PR)
@@ -307,11 +326,6 @@ class CommentSyncTests(unittest.TestCase):
         self.assertNotIn("review:30", unread.stdout)
         self.run_script("ack", "--pr", PR)
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
-        for updated, code, shown in (("2026-12-03T01:02:06Z", 1, "review:30"), ("soon", 3, "not in the usual form")):
-            self.set_gh(review=[note | {"updated_at": updated, "body": body.replace("Why is this here?", "do not merge yet")}, reply])
-            edited = self.run_script("check", "--pr", PR)
-            self.assertEqual(edited.returncode, code, "a note edited later may hold a person's words")
-            self.assertIn(shown, edited.stdout + edited.stderr)
 
     def test_a_review_is_shown_even_when_it_starts_with_its_authors_own_note(self):
         """The note marks an agent's comment or reply. A review can hold a verdict, so nobody's is skipped for it."""
@@ -326,30 +340,15 @@ class CommentSyncTests(unittest.TestCase):
                 self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0, "it is shown once")
 
     def test_an_id_saved_without_a_time_never_covers_an_edited_comment(self):
-        """Old files hold bare ids, and so does an ack of a comment no check has seen. Neither says which text was read."""
-        note = "> [!NOTE]\n> 🤖 Agent-assisted reply for @octo\n\nFixed."
-        self.state.parent.mkdir(parents=True, exist_ok=True)
-        late, soon = "2026-12-03T05:00:00Z", "2026-12-03T01:02:04Z"  # soon: one second after CREATED
-        for before, after, updated in ((note, note + "\n\nStop, do not merge.", late), (note, "Stop, do not merge.", late), (note, "Stop, do not merge.", soon),
-                                       ("Rename foo.", "Rename foo. Stop, do not merge.", late), ("Rename foo.", "Rename foo. Stop, do not merge.", soon)):
-            comment = gh_comment(12, "octo", before)
-            edited = comment | {"updated_at": updated, "body": after}
-            for saved_by_ack, checks_before_the_edit in ((False, 0), (False, 1), (True, 0), (True, 1)):
-                with self.subTest(after=after, updated=updated, saved_by_ack=saved_by_ack, checks_before_the_edit=checks_before_the_edit):
-                    self.state.write_text(json.dumps({} if saved_by_ack else {"pr:" + PR: ["issue:12"]}))
-                    if saved_by_ack:
-                        self.assertEqual(self.run_script("ack", "--pr", PR, "--ids", "issue:12").returncode, 0)
-                    self.set_gh(issue=[comment])
-                    for _ in range(checks_before_the_edit):
-                        self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
-                    self.set_gh(issue=[edited])
-                    for _ in range(2):
-                        unread = self.run_script("check", "--pr", PR)
-                        self.assertEqual(unread.returncode, 1, unread.stdout)
-                        self.assertIn("issue:12", unread.stdout)
-                    self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
-                    self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
-                    self.assertEqual(json.loads(self.state.read_text())["pr:" + PR], ["issue:12@" + updated])
+        edited = "2026-12-03T01:02:04Z"
+        self.assertEqual(self.run_script("ack", "--pr", PR, "--ids", "issue:12").returncode, 0)
+        self.set_gh(issue=[gh_comment(12, body="Stop, do not merge.") | {"updated_at": edited}])
+        unread = self.run_script("check", "--pr", PR)
+        self.assertEqual(unread.returncode, 1, unread.stdout)
+        self.assertIn("issue:12", unread.stdout)
+        self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
+        self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
+        self.assertEqual(json.loads(self.state.read_text())["pr:" + PR], ["issue:12@" + edited])
 
     def test_a_marker_never_hides_a_comment(self):
         self.set_gh(issue=[gh_comment(5, body=MARKERS[0])], review=[gh_comment(6, body=MARKERS[1])], reviews=[gh_review(7, "CHANGES_REQUESTED", MARKERS[2])])

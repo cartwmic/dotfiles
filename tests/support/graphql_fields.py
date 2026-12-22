@@ -42,6 +42,7 @@ def answer(query, data):
     return {"data": pick(requested(query), data)}
 
 
-def pages_after_cursor(query, connection):
-    """Whether the query pages this connection with its $cursor, whatever the spacing."""
-    return bool(re.search(r"\b%s\s*\([^)]*\bafter\s*:\s*\$cursor\b" % connection, query))
+def page_cursor(query, connection):
+    """The name of the variable the query pages this connection with, else None."""
+    found = re.search(r"\b%s\s*\([^)]*\bafter\s*:\s*\$(\w+)" % connection, query)
+    return found and found.group(1)

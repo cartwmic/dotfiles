@@ -94,6 +94,13 @@ class Rules(unittest.TestCase):
         for comments in ([viewer], [viewer, *safe]):
             self.assertEqual(reply.unsafe_reason(comments, "Moon", True), "not a bot thread")
 
+    def test_a_comment_is_found_by_its_number_only(self):
+        comments = [{"fullDatabaseId": "3000000000"}, {"fullDatabaseId": "91"}, {}]
+        for comment_id, found in ((91, True), ("91", True), (9, False), (None, False)):
+            self.assertEqual(reply.has_comment(comments[:2], comment_id), found)
+        self.assertFalse(reply.has_comment([], 91))
+        self.assertFalse(reply.has_comment(comments[2:], 91))
+
     def test_receipt_url_matches_target_and_mode(self):
         for mode in ("comment", "inline", "reply"):
             web = URL.replace("discussion_r", "issuecomment-") if mode == "comment" else URL
@@ -208,7 +215,7 @@ BACKEND = r'''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
 sys.path.insert(0, "@SUPPORT@")
-from graphql_fields import answer, pages_after_cursor
+from graphql_fields import answer, page_cursor
 
 env = os.environ
 trace = Path(env["TRACE"])
@@ -243,30 +250,32 @@ if args[1] == "graphql":
         assert "T" in fields.values()
         emit("resolve", answer(query, {"resolveReviewThread":{"thread":{"isResolved":True}}}),
              int(case == "mutation"))
-    cursor = fields.get("cursor")
     lookup = "reviewThreads" in query
+    paged_by = page_cursor(query, "reviewThreads" if lookup else "comments")
+    assert paged_by
+    cursor = fields.get(paged_by)
     if lookup:
-        assert pages_after_cursor(query, "reviewThreads")
         if not cursor:
             page = {"nodes":[], "pageInfo":{"hasNextPage":True, "endCursor":"more-threads"}}
             emit("threads", answer(query, {"repository":{"pullRequest":{"reviewThreads":page}}}))
         assert cursor == "more-threads"
         cursor = None
     else:
-        assert pages_after_cursor(query, "comments")
         assert "T" in fields.values()
     if posted.exists() and case == "reread":
         emit("read", code=1)
     if case in ("null-node", "empty-node"):
         emit("read", {"data":{"node":None if case == "null-node" else {}}})
     n = int(env.get("COUNT", "25"))
+    reply_shown = posted.exists() and case not in ("reply-not-seen", "late-reply-not-seen")
+    n += reply_shown
     size = int(env.get("PAGE_SIZE", "100"))
     start = int(cursor or 0)
     end = min(start + size, n)
     nodes = []
     for i in range(start, end):
         author = {"login":"moon"} if i % 2 else {"login":"robot","__typename":"Bot"}
-        if (case == "human" or (case == "late" and posted.exists())
+        if (case == "human" or (case in ("late", "late-reply-not-seen") and posted.exists())
                 or (case == "gone" and not posted.exists())) and i == 1:
             author = {"login":"human"}
         if case == "human-past-20" and i == 21:
@@ -275,6 +284,9 @@ if args[1] == "graphql":
             author = None
         if case == "viewer-only":
             author = {"login":"Moon", "__typename":"User"}
+        if reply_shown and i == n - 1:
+            nodes.append({"fullDatabaseId":"91", "author":{"login":env["LOGIN"], "__typename":"User"}})
+            continue
         nodes.append({"fullDatabaseId":str(3000000000+i), "author":author})
     info = {"hasNextPage":end<n, "endCursor":str(end)}
     if case == "incomplete":
@@ -619,10 +631,21 @@ class Journeys(unittest.TestCase):
 
     def test_participant_who_appears_after_the_post_keeps_thread_open(self):
         result = self.invoke(*BODY, *THREAD, "--resolve", CASE="late")
-        self.assertEqual(result["comment_count"], 25)
+        self.assertEqual(result["comment_count"], 26)
         self.assertEqual(result["outcome"], "posted-left-open")
         self.assertIn("resolve skipped: " + result["resolve_skipped_reason"], self.stderr)
         self.assertEqual(self.kinds[-3:], ["read", "post", "read"])
+
+    def test_a_thread_that_does_not_show_the_new_reply_stays_open(self):
+        for case, reason in (("reply-not-seen", None), ("late-reply-not-seen", "human participant")):
+            with self.subTest(case=case):
+                result = self.invoke(*BODY, *THREAD, "--resolve", CASE=case, code=3)
+                self.assertEqual((result["outcome"], result["error_code"], result["posted_id"], result["verified"], result["resolved"]),
+                                 ("partial", "reply-not-seen", 91, True, False))
+                self.assertEqual(result["resolve_skipped_reason"], reason)
+                self.assertEqual(self.kinds[-3:], ["read", "post", "read"], "it neither posts again nor closes the thread")
+                self.assertIn("DO NOT retry posting", self.stderr)
+                self.assertIn("left open", self.stderr)
 
     def test_approved_reply_without_resolve_posts_on_a_human_thread(self):
         for case in ("human", "ghost", "viewer-only"):
@@ -635,7 +658,7 @@ class Journeys(unittest.TestCase):
         result = self.invoke(*BODY, "--reply-to", "3000000012", "--resolve", COUNT="15", PAGE_SIZE="6")
         self.assertEqual(result["outcome"], "posted-resolved")
         self.assertTrue(result["resolved"])
-        self.assertEqual(result["comment_count"], 15)
+        self.assertEqual(result["comment_count"], 16)
         self.assertEqual(self.kinds.count("threads"), 2)
         self.assertGreaterEqual(len([c for c in self.calls if "start" in c]), 4)
         self.assertEqual(self.kinds[-1], "resolve")

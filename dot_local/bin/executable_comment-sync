@@ -9,7 +9,7 @@ usage: comment-sync check --pr OWNER/REPO#N | --shartifact ID
 `check` reads pull request conversation comments (issue:<id>) and inline comments (review:<id>) through GitHub REST. It reads submitted reviews
 (reviewsum:<id>) through GraphQL so `updatedAt` tracks edits to review summaries. Both use `gh api`. It also reads comments on a shartifacts page
 (https://shartifacts.internal.cartwmic.com/api/artifacts/<id>/comments). It skips bots, an agent's comments and thread replies (they start with
-the note of pr-thread-reply and name their own author), drafts and empty COMMENTED reviews. Every other review is shown, also one without text or one that starts with the note. Unread items appear on stdout (id, author, time, excerpt) and the exit is 1.
+the note of pr-thread-reply and name their own author; words a person later edits into one are not shown), drafts and empty COMMENTED reviews. Every other review is shown, also one without text or one that starts with the note. Unread items appear on stdout (id, author, time, excerpt) and the exit is 1.
 None unread: exit 0.
 
 `check` saves all observed items as pending, including read items. On a pull request each token is id@rev, where rev is the update time or, failing that,
@@ -36,12 +36,10 @@ A failed read never passes the gate: if the comments cannot be fetched or unders
 
 State: ${XDG_STATE_HOME:-~/.local/state}/agent-ops/comment-sync-state.json (COMMENT_SYNC_STATE_PATH replaces the path), written to a temporary file and
 renamed over the old one, so a crash never leaves half a file. It holds only the tokens above per target (`<target>`: seen; `pending:<target>`: what the last `check` saw).
-Both saved files are checked at every read and every save. An entry that is not in the usual form is skipped: a line on stderr says how many, never what they held, and
-the next save leaves them out. All other entries stay.
 Environment (the tests use these): COMMENT_SYNC_GH_BIN (the gh binary), COMMENT_SYNC_SHARTIFACTS_URL (the page's comments URL; the page id is
 added as <url>/<id>/comments, default https://shartifacts.internal.cartwmic.com/api/artifacts), COMMENT_SYNC_WATCHES_PATH, COMMENT_SYNC_LOG (another log file).
 Log: one JSON line per run in ${XDG_STATE_HOME:-~/.local/state}/agent-harness/comment-sync.jsonl: time, command, target, outcome (`clean`, `unread`,
-`acked`, `watched`, `failed`, `dropped-stale`), the counts of comments seen (or acked) and unread, the tokens of the unread comments (`unread_ids`, `<target>:<id@rev>`, a bare id when no revision is known, on `check` and `check-all`) or the tokens this run acked (`acked_ids`, `<target>:<id@rev>`, a bare id when no revision is known, on `ack`; a revision named in full is logged as given, even when a newer one stays seen), how many unusable saved entries it skipped (`skipped_state`, `skipped_watches`, only when there were any), duration in milliseconds and, on a failure, the reason. A path or address from a setting is shown on stderr only; the log has `(not logged)` in its place.
+`acked`, `watched`, `failed`, `dropped-stale`), the counts of comments seen (or acked) and unread, the tokens of the unread comments (`unread_ids`, `<target>:<id@rev>`, a bare id when no revision is known, on `check` and `check-all`) or the tokens this run acked (`acked_ids`, `<target>:<id@rev>`, a bare id when no revision is known, on `ack`; a revision named in full is logged as given, even when a newer one stays seen), duration in milliseconds and, on a failure, the reason. `check-all` names every target it could not check with the reason, whatever the exit code (`failed_targets`). All lines of one run share an `action_id`. A path or address from a setting is shown on stderr only; the log has `(not logged)` in its place.
 Never a comment's text, author or an excerpt (those go to stdout only) and never a credential. The tokens are what lets a replay tell a comment, or an edit of it, that reached the agent from one that did not. A failure to write the log never changes the outcome.
 Exit 0 clean (check) or recorded (ack, watch), 1 unread comments, 2 bad arguments or nothing to ack, 3 the comments could not be read, 4 the service could not be reached (a transient outage, `check` only).
 """
@@ -58,7 +56,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_SHARTIFACTS = "https://shartifacts.internal.cartwmic.com/api/artifacts"
@@ -68,19 +67,19 @@ PENDING_PREFIX = "pending:"
 PR_COMMENT_ID = re.compile(r"(?:issue|review|reviewsum):[0-9]+")  # the ids `check` prints for a pull request
 COMMENT_TOKEN = re.compile(r"[A-Za-z0-9._:@+-]{1,128}")  # every token saved or logged has this shape, so none can hold a sentence
 REVISION_FORMAT = "%Y-%m-%dT%H:%M:%SZ"  # how GitHub writes a time; these sort in time order as plain text
-EDIT_GRACE = timedelta(seconds=2)
 UNSAFE_SEGMENTS = (".", "..")  # a dot segment would climb out of repos/OWNER/REPO/ in the API path
 EXCERPT = 100
 TIMEOUT_SECONDS = 30
 AGENT_AUTHOR = "agent"  # a shartifacts comment the agent itself wrote
 LIVE_KINDS = ("pr", "shartifact")  # the target kinds that exist; a retired one (plane-page) found in a state file is dropped
-RETIRED_PREFIX = "plane-page:"
+RETIRED_PREFIXES = ("plane-page:", PENDING_PREFIX + "plane-page:")
 WATCH_DAYS = 14
 WATCH_MAX = 5  # targets one check-all looks at
 DISCOVER_RECHECK = 300  # seconds before a branch with no pull request is asked about again
 DEFAULT_BUDGET = 8
 CALL_TIMEOUT = 120  # seconds one fetch may take; check-all lowers it to its budget
-LOG_EXTRA = {}  # more fields of this run's log row: the (target key, token) pairs unread_ids and acked_ids, and how many saved entries a read skipped
+ACTION_ID = str(uuid.uuid4())  # on every log row of this run
+LOG_EXTRA = {}  # more fields of this run's log row: unread_ids and acked_ids, each (target key, token), and failed_targets, each (target key, Problem)
 API_PATH = re.compile(r"repos/[\w.%-]+/[\w.%-]+/(?:issues|pulls)/[0-9]+/comments|graphql reviews", re.ASCII)
 DEFAULT_BRANCHES = ("main", "master", "")
 PR_URL = re.compile(r"https?://[^/]+/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)")
@@ -104,7 +103,7 @@ def log_word(value):
         return value.__name__
     if isinstance(value, Setting):
         return "(not logged)"
-    return value if isinstance(value, int) or is_live_key(value) or API_PATH.fullmatch(value) else "(not logged)"
+    return value if isinstance(value, (int, float)) or is_live_key(value) or API_PATH.fullmatch(value) else "(not logged)"
 
 
 class Unreadable(Problem):
@@ -123,35 +122,30 @@ def state_path():
     return Path(os.environ.get("COMMENT_SYNC_STATE_PATH") or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-ops/comment-sync-state.json")
 
 
-def read_saved(path, name, clean):
-    """A saved file's usable entries. The others are skipped with a count on stderr. A file that cannot be read at all is a failure."""
+def read_state(path):
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return {}
     except OSError as exc:
-        raise Unreadable(name + " unreadable: %s", type(exc))
+        raise Unreadable("state file unreadable: %s", type(exc))
+    try:
+        state = json.loads(text)
     except ValueError:
-        raise Unreadable(name + " is not JSON: %s. Move it away to start again", Setting(path))
-    if not isinstance(data, dict):
-        raise Unreadable(name + " is not a JSON object: %s. Move it away to start again", Setting(path))
-    data, skipped = clean(data)
-    if skipped:
-        LOG_EXTRA["skipped_" + name.partition(" ")[0]] = skipped
-        print("comment-sync: skipped %d unusable entries in the %s; the next save leaves them out" % (skipped, name), file=sys.stderr)
-    return data
+        raise Unreadable("state file is not JSON (%s): move it away to start again", Setting(path))
+    if not isinstance(state, dict):
+        raise Unreadable("state file is not a JSON object (%s)", Setting(path))
+    return state
 
 
-def write_saved(path, name, clean, data):
-    """A temporary file in the same folder, then an atomic rename over the old file. Data with an entry a read would skip is not saved."""
-    if clean(data)[1]:
-        raise Unreadable(name + " not written: a value is not in the usual form")
+def write_state(path, state):
+    """A temporary file in the same folder, then an atomic rename over the old file."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(data, handle, indent=1, sort_keys=True)
+                json.dump(state, handle, indent=1, sort_keys=True)
                 handle.write("\n")
             os.replace(tmp, path)
         except BaseException:
@@ -161,28 +155,7 @@ def write_saved(path, name, clean, data):
                 pass
             raise
     except OSError as exc:
-        raise Unreadable(name + " not written: %s", type(exc))
-
-
-def clean_state(data):
-    """(the usable entries of a state file, how many are not)."""
-    kept, skipped = {}, 0
-    for key, tokens in data.items():
-        of = key.removeprefix(PENDING_PREFIX)
-        if not isinstance(tokens, list) or not (is_live_key(of) or is_retired(of)):
-            skipped += 1
-            continue
-        kept[key] = [str(t) for t in tokens if is_token(of, str(t))]
-        skipped += len(tokens) - len(kept[key])
-    return kept, skipped
-
-
-def read_state():
-    return read_saved(state_path(), "state file", clean_state)
-
-
-def write_state(state):
-    write_saved(state_path(), "state file", clean_state, state)
+        raise Unreadable("state file not written: %s", type(exc))
 
 
 def json_values(text):
@@ -319,21 +292,6 @@ def gh_reviews(owner, repo, number):
         cursors.add(cursor)
 
 
-def times(comment):
-    return comment.get("submitted_at") or comment.get("created_at"), comment.get("updated_at")
-
-
-def was_edited(comment):
-    """GitHub also moves `updated_at` for other reasons, by a second on a new inline comment. A longer gap counts as an edit: a needless ack is cheaper than missed words."""
-    posted, updated = times(comment)
-    if not posted or not updated or posted == updated:
-        return False
-    try:
-        return datetime.strptime(updated, REVISION_FORMAT) - datetime.strptime(posted, REVISION_FORMAT) > EDIT_GRACE
-    except (TypeError, ValueError):
-        return True
-
-
 def is_bot(comment):
     user = comment.get("user") or {}
     return str(user.get("type", "")).lower() == "bot" or str(user.get("login") or "").endswith("[bot]")
@@ -347,9 +305,8 @@ def is_agent_note(comment):
 
 
 def is_ignored_pr_comment(kind, comment):
-    """A bot's comment, or an agent's comment or thread reply. A review is never skipped for its note: it can hold a verdict.
-    An agent's comment that was edited is not skipped either: it may now hold a person's words."""
-    return is_bot(comment) or (kind != "reviewsum" and is_agent_note(comment) and not was_edited(comment))
+    """A bot's comment, or an agent's comment or thread reply. A review is never skipped for its note: it can hold a verdict."""
+    return is_bot(comment) or (kind != "reviewsum" and is_agent_note(comment))
 
 
 def revision_token(base_id, revision):
@@ -367,7 +324,7 @@ def pr_comment(kind, c):
             return None
         body = "[%s] %s" % (state, body.strip() or "(no text)")
         at = c.get("submitted_at") or c.get("updated_at") or at
-    posted, updated = times(c)
+    posted, updated = c.get("submitted_at") or c.get("created_at"), c.get("updated_at")
     base_id = "%s:%s" % (kind, c["id"])
     return {"id": base_id, "token": revision_token(base_id, c.get("updated_at") or at),
             "author": str((c.get("user") or {}).get("login", "?")), "at": str(at), "body": body, "one_time": not updated or updated == posted}
@@ -421,7 +378,10 @@ def excerpt(body):
 
 
 def id_list(state, key):
-    return set(state.get(key, []))
+    ids = state.get(key, [])
+    if not isinstance(ids, list):
+        raise Unreadable("state for %s is not a list", key)
+    return {str(i) for i in ids}
 
 
 def target(args):
@@ -446,13 +406,9 @@ def is_live_key(key):
     return kind in LIVE_KINDS and ref_problem(kind, ref) is None
 
 
-def is_retired(key):
-    return key.startswith(RETIRED_PREFIX) and bool(COMMENT_TOKEN.fullmatch(key))
-
-
 def is_token(key, text):
-    """Whether text is a comment token of the target. Files from before ids named their endpoint hold bare numbers for pull requests; those stay."""
-    return is_pr_token(text) or bool(re.fullmatch("[0-9]+", text)) if key.startswith("pr:") else bool(COMMENT_TOKEN.fullmatch(text))
+    """Whether text is a comment token of the target."""
+    return is_pr_token(text) if key.startswith("pr:") else bool(COMMENT_TOKEN.fullmatch(text))
 
 
 def key_of(kind, ref):
@@ -483,7 +439,8 @@ def decide(state, key, comments):
     if upgrades:
         state[key] = sorted((seen - {token_id(key, token) for token in upgrades}) | upgrades)
         changed = True
-    return [c for c in comments if c["token"] not in seen | upgrades], changed
+    known = seen | upgrades
+    return [c for c in comments if c["token"] not in known], changed
 
 
 def token_id(key, token):
@@ -574,79 +531,64 @@ def root_of(directory):
     return os.path.realpath(directory)
 
 
-def is_time(value):
-    return isinstance(value, (int, float)) and 0 <= value < 1e11
-
-
-def is_watch(key, watch):
-    if not isinstance(watch, dict) or set(watch) != {"kind", "ref", "at"} or not is_time(watch["at"]) or not isinstance(watch["ref"], str):
-        return False
-    if is_retired(key):  # its reference named a workspace too
-        return is_retired(RETIRED_PREFIX + watch["ref"]) and watch["kind"] == RETIRED_PREFIX[:-1]
-    return is_live_key(key) and key == "%s:%s" % (watch["kind"], watch["ref"])
-
-
-def is_discovery(branch, asked):
-    return bool(re.fullmatch(r"\S+", branch, re.ASCII)) and is_time(asked)  # git allows no space in a branch name
-
-
-def clean_watches(data):
-    """(the usable entries of a watches file, how many are not). Every folder kept has both parts."""
-    kept, skipped = {}, 0
-    for root, entry in data.items():
-        if not root.startswith("/") or not isinstance(entry, dict):
-            skipped += 1
-            continue
-        kept[root] = {}
-        for part, usable in (("targets", is_watch), ("discover", is_discovery)):
-            found = entry.get(part, {})
-            found = found if isinstance(found, dict) else {"": found}
-            kept[root][part] = {k: v for k, v in found.items() if usable(k, v)}
-            skipped += len(found) - len(kept[root][part])
-        skipped += len(set(entry) - set(kept[root]))
-    return kept, skipped
-
-
-def read_watches():
-    return read_saved(watches_path(), "watches file", clean_watches)
-
-
-def write_watches(watches):
-    write_saved(watches_path(), "watches file", clean_watches, watches)
-
-
-def folder_entry(watches, root):
-    return watches.setdefault(root, {"targets": {}, "discover": {}})
+def read_watches(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        raise Unreadable("watches file unreadable or not JSON (%s): move it away to start again", Setting(path))
+    if not isinstance(data, dict) or not all(isinstance(v, dict) for v in data.values()):
+        raise Unreadable("watches file is not the expected shape (%s)", Setting(path))
+    return data
 
 
 def prune(watches, now):
-    for root, entry in list(watches.items()):
-        entry["targets"] = {k: v for k, v in entry["targets"].items() if now - v["at"] < WATCH_DAYS * 86400}
-        entry["discover"] = {b: t for b, t in entry["discover"].items() if now - t < DISCOVER_RECHECK}
-        if not entry["targets"] and not entry["discover"]:
+    for root in list(watches):
+        entry = watches[root]
+        targets = {k: v for k, v in (entry.get("targets") or {}).items() if isinstance(v, dict) and now - v.get("at", 0) < WATCH_DAYS * 86400}
+        entry["targets"] = targets
+        entry["discover"] = {b: t for b, t in (entry.get("discover") or {}).items() if isinstance(t, (int, float)) and now - t < DISCOVER_RECHECK}
+        if not targets and not entry["discover"]:
             del watches[root]
 
 
-def drop_retired(entries):
-    """Drops the entries of a retired kind (`plane-page`, from before Plane Pages were retired); returns how many."""
-    retired = [k for k in entries if is_retired(k.removeprefix(PENDING_PREFIX))]
-    for key in retired:
-        del entries[key]
-    return len(retired)
+def drop_stale_watches(watches):
+    """Drops targets of a retired kind (a `plane-page` entry from before Plane Pages were retired) from every folder; returns how many."""
+    dropped = 0
+    for entry in watches.values():
+        targets = entry.get("targets") or {}
+        for key in [k for k, v in targets.items() if not isinstance(v, dict) or v.get("kind") not in LIVE_KINDS]:
+            del targets[key]
+            dropped += 1
+    return dropped
+
+
+def drop_stale_state(state):
+    """Drops state keys of a retired kind; returns how many."""
+    stale = [k for k in state if k.startswith(RETIRED_PREFIXES)]
+    for key in stale:
+        del state[key]
+    return len(stale)
 
 
 def log_stale(count):
     log_record({"command": "check-all", "target": "stale", "outcome": "dropped-stale", "seen": count, "unread": 0, "duration_ms": 0, "error": Problem("dropped %d retired plane-page entries", count)})
 
 
-def register(kind, ref):
-    """Remembers the target for the working folder's toplevel. Returns the failure, if any; only `watch` fails on it."""
+def save_watches(path, watches):
+    write_state(path, watches)
+
+
+def register(kind, ref, directory=None):
+    """Remembers the target for the folder's toplevel. A failure here is never the command's failure (the log says so)."""
     try:
-        now = time.time()
-        watches = read_watches()
-        folder_entry(watches, root_of(os.getcwd()))["targets"][key_of(kind, ref)] = {"kind": kind, "ref": ref, "at": int(now)}
+        path, now = watches_path(), time.time()
+        watches = read_watches(path)
+        entry = watches.setdefault(root_of(directory or os.getcwd()), {})
+        entry.setdefault("targets", {})[key_of(kind, ref)] = {"kind": kind, "ref": ref, "at": int(now)}
         prune(watches, now)
-        write_watches(watches)
+        save_watches(path, watches)
         return None
     except Unreadable as exc:
         return exc
@@ -655,7 +597,8 @@ def register(kind, ref):
 def run(args):
     """Returns (exit code, outcome, seen count, unread count)."""
     kind, ref, key = target(args)
-    state = read_state()
+    path = state_path()
+    state = read_state(path)
     if args.command == "watch":
         failed = register(kind, ref)
         if failed:
@@ -664,13 +607,13 @@ def run(args):
     if args.command == "ack":
         acked = acknowledge(state, key, args.ids)
         LOG_EXTRA["acked_ids"] = [(key, token) for token in sorted(acked)]
-        write_state(state)
+        write_state(path, state)
         register(kind, ref)
         return 0, "acked", len({token_id(key, token) for token in acked}), 0
     comments = fetch(kind, ref)
     unread, changed = decide(state, key, comments)
     if changed:
-        write_state(state)
+        write_state(path, state)
     register(kind, ref)
     if not unread:
         return 0, "clean", len(comments), 0
@@ -706,45 +649,44 @@ def check_all(directory, budget):
     global CALL_TIMEOUT
     start = time.monotonic()
     CALL_TIMEOUT = budget
-    root, now = root_of(directory), time.time()
-    watches = read_watches()
+    root, path, now = root_of(directory), watches_path(), time.time()
+    watches = read_watches(path)
     prune(watches, now)
-    stale = sum(drop_retired(entry["targets"]) for entry in watches.values())
-    entry = watches.get(root) or {"targets": {}, "discover": {}}
-    targets = sorted(entry["targets"].values(), key=lambda t: -t["at"])
+    stale = drop_stale_watches(watches)
+    entry = watches.get(root, {})
+    targets = sorted((entry.get("targets") or {}).values(), key=lambda t: -t.get("at", 0))
+    recent = entry.get("discover") or {}
     found, branch = (None, "")
     if os.path.isdir(directory):
         cur = current_branch(directory)
-        if cur and cur not in DEFAULT_BRANCHES and now - entry["discover"].get(cur, 0) >= DISCOVER_RECHECK:
+        if cur and cur not in DEFAULT_BRANCHES and now - recent.get(cur, 0) >= DISCOVER_RECHECK:
             found, branch = branch_pr(directory, budget / 2, branch=cur)
     if found:
-        entry = folder_entry(watches, root)
-        entry["targets"][key_of("pr", found)] = {"kind": "pr", "ref": found, "at": int(now)}
-        targets = sorted(entry["targets"].values(), key=lambda t: -t["at"])
+        entry = watches.setdefault(root, entry)
+        entry.setdefault("targets", {})[key_of("pr", found)] = {"kind": "pr", "ref": found, "at": int(now)}
+        targets = sorted(entry["targets"].values(), key=lambda t: -t.get("at", 0))
     elif branch:
-        folder_entry(watches, root)["discover"][branch] = now
+        watches.setdefault(root, entry).setdefault("discover", {})[branch] = now
     targets = targets[:WATCH_MAX]
-    state, notes = read_state(), []
-    stale += drop_retired(state)
+    state = read_state(state_path())
+    stale += drop_stale_state(state)
     changed_stale = stale > 0
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(targets)))
     futures = {pool.submit(fetch, t["kind"], t["ref"]): t for t in targets}
     remaining = max(0.1, budget - (time.monotonic() - start))
     done, late = concurrent.futures.wait(list(futures), timeout=remaining)
     pool.shutdown(wait=False, cancel_futures=True)
-    changed, seen_total, unread_total, bad = changed_stale, 0, 0, 0
+    changed, seen_total, unread_total, failed = changed_stale, 0, 0, []
     for future in done:
         t = futures[future]
         key = key_of(t["kind"], t["ref"])
         try:
             comments = future.result()
         except Unreadable as exc:
-            notes.append("comment-sync could not check %s: %s" % (key, exc))
-            bad += 1
+            failed.append((key, exc))
             continue
         except Exception as exc:  # a bug in one fetch must not hide the others
-            notes.append("comment-sync could not check %s: %s" % (key, type(exc).__name__))
-            bad += 1
+            failed.append((key, Problem("%s", type(exc))))
             continue
         unread, did = decide(state, key, comments)
         changed = changed or did
@@ -755,20 +697,21 @@ def check_all(directory, budget):
             LOG_EXTRA.setdefault("unread_ids", []).extend((key, c["token"]) for c in unread)
     for future in late:
         t = futures[future]
-        notes.append("comment-sync could not check %s: no answer within %s seconds" % (key_of(t["kind"], t["ref"]), budget))
-        bad += 1
-    for line in notes:
-        print(line)
+        failed.append((key_of(t["kind"], t["ref"]), Problem("no answer within %s seconds", budget)))
+    for key, problem in failed:
+        print("comment-sync could not check %s: %s" % (key, problem))
+    if failed:
+        LOG_EXTRA["failed_targets"] = failed
     if changed:
-        write_state(state)
+        write_state(state_path(), state)
     if stale:
         log_stale(stale)
     if stale or root in watches:
         try:
-            write_watches(watches)
+            save_watches(path, watches)
         except Unreadable:
             pass
-    return (1 if unread_total else (3 if bad else 0)), seen_total, unread_total
+    return (1 if unread_total else (3 if failed else 0)), seen_total, unread_total
 
 
 def log(args, started, outcome, seen, unread, error):
@@ -788,12 +731,16 @@ def log_ids(pairs):
     return ["%s:%s" % (key, token) if is_live_key(key) and is_token(key, token) else "(not logged)" for key, token in pairs]
 
 
-LOG_FORMS = {"target": log_target, "unread_ids": log_ids, "acked_ids": log_ids, "error": lambda problem: problem.for_log}  # each other field is a number or a fixed word
+def log_failures(pairs):
+    return [{"target": log_target(key), "error": problem.for_log} for key, problem in pairs]
+
+
+LOG_FORMS = {"target": log_target, "unread_ids": log_ids, "acked_ids": log_ids, "failed_targets": log_failures, "error": lambda problem: problem.for_log}  # each other field is a number or a fixed word
 
 
 def log_record(fields):
     path = Path(os.environ.get("COMMENT_SYNC_LOG") or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-harness/comment-sync.jsonl")
-    record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "script": "comment-sync"}
+    record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "script": "comment-sync", "action_id": ACTION_ID}
     for name, value in fields.items():
         record[name] = LOG_FORMS[name](value) if name in LOG_FORMS and value is not None else value
     try:
