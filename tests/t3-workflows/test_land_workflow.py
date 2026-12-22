@@ -1679,6 +1679,9 @@ const refusedFor=async(kind,match)=>{
  assert.equal(got.outcome,'incomplete',kind); assert.equal(got.record.rounds[0].reviewers.length,0,kind);
  assert(got.trace.some(r=>r.outcome==='refused'&&match.test(r.reason)),JSON.stringify(got.trace));
 };
+script.fails=()=>'it timed out';
+await refusedFor('',new RegExp('^'+first.name+' did not finish$'));
+script.fails=()=>'';
 await refusedFor('missing-model',new RegExp('Missing executedModel for '+first.name));
 // Only Gemini model names carry the effort.
 await refusedFor('effort',new RegExp('Another model ran for '+first.name));
@@ -1726,6 +1729,10 @@ assert.equal(refused.outcome,'refused'); assert.match(refused.sends[0].body,/inc
 const [{change_id,run}]=refused.trace;
 await endOfRun('review',{...payload,change_id},'cancelled',run);
 assert.equal(last(change_id).filter(r=>r.action==='review').length,1,'a run that logged its result gets no second one');
+// main already has everything the PR has.
+data[7].body=body; data.base=head;
+const nothing=await review();
+assert.equal(nothing.outcome,'refused'); assert.match(nothing.summary,/Nothing to review/); assert.equal(nothing.agents.length,0);
 """)
 
 
@@ -1848,6 +1855,92 @@ const claims=body=>R.claimedLines(body,7);
 same(claims('Closes #1\r\nCovers: 1, 5,7\r\nPlane: A-1'),[1,5,7]);
 for(const body of ['','Covers:','Covers: 8','Covers: 0, 1','Covers: 1, 99','Covers: 1 and 5','Covers: 1, 5.','Covers: 1,,5','Covers: line 1','Covers: 1\nCovers: 2','Covers: 1\nCovers: words','It Covers: 1'])
  same(claims(body),[],body);
+""")
+
+    def test_which_model_name_counts_as_the_configured_one(self):
+        self.check(r"""
+const gemini='gemini-3-pro', other='gpt-6';
+for(const [model,executed,want] of [
+ [other,other,true],[gemini,gemini,true],...['low','medium','high','xhigh'].map(effort=>[gemini,gemini+'-'+effort,true]),
+ [other,other+'-high',false],[gemini,gemini+'-max',false],[gemini,'gemini-3-flash',false],[gemini,'gemini-3-flash-high',false],[gemini,'',false],[other,'',false],
+]) assert.equal(R.matchesExecution(model,executed),want,model+' ran as '+executed);
+""")
+
+    def test_entries_add_up_to_the_record(self):
+        self.check(r"""
+const entries=[{type:'lock',run:'one'},{type:'round',...at('a')},{type:'answer',round:1,reviewer:done(a),findings:[found]},{type:'lock',run:'two'}];
+const round={...at('a'),reviewers:[done(a)]}, finding={id:'1-astra-1',round:1,reviewer:'astra',...found};
+same(R.replay(intent.repo,7,[]),{...empty,runs:[]});
+const held=R.replay(intent.repo,7,entries);
+assert.equal(held.lock,'two');
+same([held.repo,held.pr,held.rounds,held.findings,held.marks,held.runs],[intent.repo,7,[round],[finding],{},['one','two']]);
+const marked=R.replay(intent.repo,7,[...entries,{type:'mark',id:'1-astra-1',mark:mark('declined')}]);
+assert.equal(marked.lock,undefined,'a mark ends the hold');
+same([marked.rounds,marked.findings,marked.marks,marked.runs],[[round],[finding],{'1-astra-1':{...mark('declined'),round:1}},['one','two']]);
+""")
+
+    def test_only_the_run_that_has_the_pr_may_go_on(self):
+        self.check(r"""
+R.mustHold({...empty,lock:'mine'},7,'mine');
+for(const record of [{...empty,lock:'other'},empty,null]) assert.throws(()=>R.mustHold(record,7,'mine'),/no longer has #7/);
+""")
+
+    def test_only_the_last_round_says_whether_the_work_fits(self):
+        self.check(r"""
+const no=(seat,why)=>done(seat,{fits:false,fitsReason:why});
+const first=R.addReview(R.addReview(R.newRound(empty,at('a')),1,no(a,'It drops line 2.'),[]),1,done(b),[]);
+same(R.misfits(empty),[]);
+same(R.misfits(first),[no(a,'It drops line 2.')]);
+const second=R.addReview(R.newRound(first,at('b')),2,done(a),[]);
+same(R.misfits(second),[]);
+same(R.misfits(R.addReview(second,2,no(b,'It adds a page.'),[])).map(x=>x.name),['nova']);
+""")
+
+    def test_the_owner_reads_every_open_finding_and_serious_ones_first(self):
+        self.check(r"""
+const record=(pr,...rows)=>rows.reduce((r,[,,kind,reason],i)=>kind?R.addMark(r,'1-astra-'+(i+1),mark(kind,reason,'card')):r,
+ R.addReview(R.newRound({...empty,pr},at('a')),1,done(a),rows.map(([breaks,serious])=>({...found,breaks,serious}))));
+same(R.leftOpen([record(7,['Fixed.',true,'fixed','done'])]),[]);
+same(R.leftOpen([
+ record(7,['Small.',false,'declined','fine'],['Leak.',true,'follow-up','later'],['Unread.',false],['Loss.',true,'declined','checked']),
+ record(8,['Cost.',true],['Slow.',false,'declined','rare'],['Typo.',false,'follow-up','next']),
+]),[
+ 'Findings left as they are:','#7 (serious): Loss. (checked)',
+ 'Findings for a follow-up:','#7 (serious): Leak. (later)',
+ 'Findings nobody marked:','#8 (serious): Cost.',
+ 'Findings left as they are:','#7: Small. (fine)','#8: Slow. (rare)',
+ 'Findings for a follow-up:','#8: Typo. (next)',
+ 'Findings nobody marked:','#7: Unread.',
+]);
+""")
+
+    def test_what_a_reviewer_is_told(self):
+        self.check(r"""
+const {brief}=loadScenarioTs(path.join(wfDir,'review.ts'));
+const sent=(job={},hints=[],covers=[])=>brief({repo:intent.repo,projectPath:'/a repo',pr:7},{head:'h1',bar:'shared',intent},
+ {seat:{...a,label:'Astra'},kind:'full',from:'f1',conflict:false,fixed:[],...job},['line-1','line-2','exclusion-1','principle-1','principle-2'],'/rules.md',hints,covers);
+const has=(text,...parts)=>{ for(const part of parts) assert(text.includes(part),part+' is missing in:\n'+text); };
+const lacks=(text,...parts)=>{ for(const part of parts) assert(!text.includes(part),part+' is in:\n'+text); };
+const again='This change was reviewed before.', only='Judge only the fixes: this diff', whole='with a conflict, so read the whole diff';
+const claim='The author says this PR covers', hint='Look at price.py.', last='Last time you said it does not fit:';
+const fixed=[{id:'1-astra-1',...found,serious:true},{id:'1-astra-2',...found,where:'other:2',breaks:'It is slow.'}];
+const full=sent({},[hint]);
+has(full,'Seat: Reviewer Astra','Bar: cartwmic/scratch = shared','#7 at h1.','git -C "/a repo" diff f1 h1','line-2: 2. Two.','exclusion-1: None.',
+ 'principle-1, principle-2: the numbered sections of /rules.md','what would break for a user','one for every key above','Hints from a small model. They may be wrong.\n'+hint);
+lacks(full,again,claim,last,'the ID of a listed finding');
+lacks(sent(),'Hints');
+const fixes=sent({kind:'fixes',fixed},[hint]);
+has(fixes,again+' '+only+' and the findings below, which the author marked fixed.','\n1-astra-1: price.py:1 It loses a space. (serious)\n1-astra-2: other:2 It is slow.\n',
+ 'the ID of a listed finding','one for each finding ID listed here');
+lacks(fixes,'Hints',hint,'one for every key above',whole);
+has(sent({kind:'fixes'}),again+' '+only+'.');
+const conflict=sent({kind:'fixes',fixed,conflict:true});
+has(conflict,again+' Main was merged in since then '+whole+' and the findings below'); lacks(conflict,only);
+has(sent({},[],[1,2]),claim+' approved line-1, line-2. This is a claim, not a fact.');
+for(const kind of ['full','fixes']){
+ has(sent({kind,before:done(a,{fits:false,fitsReason:'It drops line 2.'})}),last+' It drops line 2.');
+ lacks(sent({kind,before:done(a)}),last);
+}
 """)
 
     def test_writes_at_the_same_time_are_all_kept(self):

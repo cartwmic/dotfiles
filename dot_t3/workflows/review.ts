@@ -23,7 +23,7 @@ const Answer = Schema.Struct({
   rows: Schema.Array(Schema.Struct({ key: Schema.String, checked: Schema.String })), fits: Schema.Boolean, fitsReason: Schema.String,
 });
 
-function brief(p: Payload, item: Loaded, job: Job, all: string[], principles: string, hints: string[], covers: number[]): string {
+export function brief(p: Payload, item: Loaded, job: Job, all: string[], principles: string, hints: string[], covers: number[]): string {
   const git = "git -C " + JSON.stringify(p.projectPath);
   const { lines, exclusions } = item.intent;
   const wrong = "Each finding has: key (" + (job.kind === "fixes" ? "the ID of a listed finding that is not really fixed, otherwise " : "") +
