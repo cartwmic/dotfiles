@@ -168,6 +168,11 @@ def load_requests(db, files, since, until):
     return reqs
 
 
+def newest_request(db):
+    """The time of the newest request in the database, or None when it holds none: how old its data is."""
+    return db.execute('select max(ts) from requests').fetchone()[0]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--since', default=COMPLETE_FROM)

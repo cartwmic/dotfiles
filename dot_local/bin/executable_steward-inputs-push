@@ -1,29 +1,26 @@
 #!/usr/bin/env python3
-"""steward-inputs-push: copy the files that exist only on this desktop, and that the stewards on the agent-host pod read, into that pod.
+"""steward-inputs-push: copy the files that are written only on this desktop, and that the stewards on the agent-host pod read, into one folder there.
 
-    steward-inputs-push [--dry-run]
+    steward-inputs-push [--dry-run]      (--dry-run: say what would be sent; write nothing on the pod, and no receipt)
 
 The last step of the daily session-cost.service (08:00 UTC), after the snapshot; it has no timer of its own. Personal Linux only (docs/profiles.md).
-Why: the stewards run on the pod, but the usage database, the review log and the approved intents are written here. Without this copy they report from old or missing data.
 
-What goes where (ITEMS below). To the same path as here, for the readers that look there:
-  the usage database and its daily snapshots, the approved intents, the change records, the review folders.
-To ~/omarchy-state/ on the pod, because the pod appends to its own file of the same name:
-  the token-efficiency log and the workflows, agent-check, vouch, decision-cli and plane-sync logs.
-
-How: rsync over kubectl (pod-rsh.sh, shared with agent-session-copy). rsync writes a file beside the old one and renames it into place when it is complete, so a copy that
-is cut off leaves the old file whole. The usage database is sent from a copy made with SQLite's own backup. A pod file newer than ours is kept, an intent the pod has is
-never replaced, and nothing on the pod is deleted. The pod writes change records and reviews of its own: one that ours replaces is moved to
-~/omarchy-state/replaced/<UTC day>/ first. One run at a time. --dry-run names what would be replaced and writes nothing on the pod, not even a folder.
-
+Where: ~/omarchy-state/ on the pod, laid out like ~/.local/state/ here (ITEMS below). Nothing else writes those files, so the desktop's copy always wins. This command writes nowhere else on
+the pod and deletes nothing. The weekly intent replay keeps its own log in ~/omarchy-state/review-intent/, which is not in ITEMS.
+How: rsync over kubectl (pod-rsh.sh, shared with agent-session-copy). A file is renamed into place when it is complete, so a copy that is cut off leaves the old one whole. The usage database
+is sent from a copy made with SQLite's own backup. One run at a time.
+Receipt: ~/omarchy-state/steward-inputs-receipt.json, sent last: {written, items: {<path in the folder>: {copied, newest_request?}}}. `copied` is when the last good copy of that input began; an
+input that failed keeps its earlier time. `newest_request` is the last request in the usage database that was sent. The stewards judge the age of their inputs by it (inputProblems in
+stewards.ts). Our own copy of it is in ~/.local/state/agent-ops/.
 Record: one JSON line per run in ~/.local/state/agent-ops/steward-inputs-push.jsonl:
-{ts, run, action, dry_run, outcome (ok|failed|unreachable|busy), seconds, error?, items: [{name, outcome, new, replaced, kept, seconds, error?}]}.
+{ts, run, action, dry_run, outcome (ok|failed|unreachable|busy), seconds, error?, items: [{name, outcome, files, bytes, copied, newest_request?, seconds, error?}]}.
 Settings: AGENT_HOST_HOME (the pod's home, default /home/agent) and pod-rsh.sh's own.
-Exit: 0 copied, or another run is busy; 1 an input failed (the others were still sent); 69 the pod cannot be reached.
+Exit: 0 copied, or another run is busy; 1 an input failed (the others were still sent); 64 AGENT_HOST_HOME is not a full path; 69 the pod cannot be reached.
 """
 import argparse
 import contextlib
 import fcntl
+import glob
 import json
 import os
 import sqlite3
@@ -35,52 +32,43 @@ from datetime import datetime, timezone
 
 HOME = os.path.expanduser("~")
 POD_HOME = os.environ.get("AGENT_HOST_HOME") or "/home/agent"
-RSH = "sh " + os.path.join(os.path.dirname(os.path.realpath(__file__)), "../share/agent-host-copy/pod-rsh.sh")
-RECORD = os.path.join(HOME, ".local/state/agent-ops/steward-inputs-push.jsonl")
-def only(pattern):
-    return ["--include=" + pattern, "--exclude=*"]
-
-
-def set_aside(name):
-    """The pod writes in this folder too, so a file there that ours replaces may hold rows only the pod had: rsync moves it here first."""
-    return ["--backup", "--backup-dir=%s/omarchy-state/replaced/%s/%s" % (POD_HOME, datetime.now(timezone.utc).strftime("%Y-%m-%d"), name)]
-
-
-# name, folder here, folder on the pod, which files (rsync arguments; none: all of them). Folders are relative to each home.
-ITEMS = [
-    ("usage-db", ".local/state/token-efficiency", ".local/state/token-efficiency", only("/usage.sqlite")),
-    ("usage-log", ".local/state/token-efficiency", "omarchy-state/token-efficiency", only("/log.jsonl")),
-    ("snapshots", ".local/share/token-efficiency-snapshots", ".local/share/token-efficiency-snapshots", only("/*.json")),
-    ("intents", ".local/state/coordinator/intents", ".local/state/coordinator/intents", ["--ignore-existing", *only("/*.json")]),   # named by the hash of what they promise
-    ("change-records", ".local/state/agent-ops/change-records", ".local/state/agent-ops/change-records", [*set_aside("change-records"), *only("/*.json")]),
-    ("reviews", ".local/share/agent-traces/emitted/review", ".local/share/agent-traces/emitted/review", [*set_aside("reviews"), "--checksum"]),   # both sides regenerate report.json: compare content, not file times
-    *[(name, ".local/state/agent-ops", "omarchy-state/agent-ops", only("/%s.jsonl" % name)) for name in ("workflows", "agent-check", "vouch", "decision-cli", "plane-sync")],
-]
+POD_RSH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "../share/agent-host-copy/pod-rsh.sh")
+OPS = os.path.join(HOME, ".local/state/agent-ops")
+STATE, SHARE = ".local/state", ".local/share"
+USAGE = "token-efficiency/usage.sqlite"
+# path in ~/omarchy-state: (the folder here that holds the same path, which of its files: None for a path that is one file)
+ITEMS = {
+    USAGE: (STATE, None),
+    "token-efficiency/log.jsonl": (STATE, None),
+    "token-efficiency-snapshots": (SHARE, "*.json"),
+    "coordinator/intents": (STATE, "*.json"),
+    "agent-ops/change-records": (STATE, "*.json"),
+    "agent-traces/emitted/review": (SHARE, "*"),
+    **{"agent-ops/%s.jsonl" % name: (STATE, None) for name in ("workflows", "agent-check", "vouch", "decision-cli", "plane-sync")},
+}
 
 
 def log(level, message):
     print("[steward-inputs-push] %s: %s" % (level, message), file=sys.stderr if level == "ERROR" else sys.stdout, flush=True)
 
 
-def reason(stderr):
-    """The first line a failed command printed: the cause. rsync's own summary comes after it."""
+def utc(seconds):
+    return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def reason(stderr):   # the first line a failed command printed is the cause; rsync's own summary comes after it
     return next((line.strip()[:300] for line in stderr.splitlines() if line.strip()), "no message")
 
 
-def tally(listing):
-    """What rsync did, from its --out-format='%i %n' lines and its notes on skipped files: files new on the pod, replaced there, and kept because the pod's is newer."""
-    lines = listing.splitlines()
-    sent = [line for line in lines if line.startswith("<f")]
-    new = sum(line.startswith("<f+++") for line in sent)
-    return dict(new=new, replaced=len(sent) - new, kept=sum(line.endswith(" is newer") for line in lines))
-
-
 def backup(source, target):
-    """A whole copy of a SQLite file, even while something writes to it, with the source's file time (rsync compares that)."""
+    """A whole copy of the usage database, even while something writes to it, with the source's file time (rsync compares that). Returns the time of its newest request.
+    The file time is read first: a database that is replaced meanwhile then counts as changed on the next run."""
+    st = os.stat(source)
     with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % source, uri=True)) as src, contextlib.closing(sqlite3.connect(target)) as dst:
         src.backup(dst)
-    st = os.stat(source)
+        newest = dst.execute("select max(ts) from requests").fetchone()[0]
     os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
+    return newest
 
 
 def run(argv, limit):
@@ -88,33 +76,35 @@ def run(argv, limit):
     return subprocess.run(["timeout", "-k", "10", str(limit), *argv], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
 
 
-def send(source, dest, extra, dry_run):
-    """One rsync. -rt without --partial: a file is renamed into place only when it is complete. --update keeps a newer pod file."""
-    argv = ["rsync", "-rt", "--omit-dir-times", "--no-perms", "--no-owner", "--no-group", "--update", "--mkpath", "--timeout=300",
-            "--info=skip1", "--out-format=%i %n", *(["--dry-run"] if dry_run else []), *extra, "-e", RSH, source + "/", "pod:" + dest + "/"]
+def send(source, dest, dry_run, pattern="*"):
+    """One rsync into ~/omarchy-state/<dest>. -rt without --partial: a file is renamed into place only when it is complete. Returns how many files it sent and their size."""
+    argv = ["rsync", "-rt", "--omit-dir-times", "--no-perms", "--no-owner", "--no-group", "--mkpath", "--timeout=300", "--out-format=%i %l", *(["--dry-run"] if dry_run else []),
+            *([] if pattern == "*" else ["--include=/" + pattern, "--exclude=*"]), "-e", "sh '%s'" % POD_RSH.replace("'", "''"), source, "pod:%s/omarchy-state/%s" % (POD_HOME, dest)]
     r = run(argv, 1800)
     if r.returncode:
         raise RuntimeError("rsync exited %d: %s" % (r.returncode, reason(r.stderr)))
-    if dry_run:   # name what would change on the pod, so a person can judge it before the first real copy
-        for line in r.stdout.splitlines():
-            if line.startswith("<f") and not line.startswith("<f+++"):
-                print("  would replace " + line, flush=True)
-    return tally(r.stdout)
+    sizes = [int(line.split()[1]) for line in r.stdout.splitlines() if line.startswith("<f")]
+    return dict(files=len(sizes), bytes=sum(sizes))
 
 
-def push_item(item, scratch, dry_run):
-    name, here, there, extra = item
-    source, started = os.path.join(HOME, here), time.time()
-    row = dict(name=name, outcome="failed", new=0, replaced=0, kept=0)
+def said(row, dry_run):
+    return "%s %d file%s, %.1f MB" % ("would send" if dry_run else "sent", row["files"], "" if row["files"] == 1 else "s", row["bytes"] / 1e6)
+
+
+def push_item(name, scratch, dry_run):
+    root, pattern = ITEMS[name]
+    source, started = os.path.join(HOME, root, name), time.time()
+    row = dict(name=name, outcome="failed", files=0, bytes=0)
     try:
-        if not os.path.exists(source):
-            raise RuntimeError("%s does not exist here" % source)
-        if name == "usage-db" and not dry_run:
-            backup(os.path.join(source, "usage.sqlite"), os.path.join(scratch, "usage.sqlite"))
-            source = scratch
-        row.update(send(source, os.path.join(POD_HOME, there), extra, dry_run), outcome="ok")
-        log("INFO", "%s: %s %d new, %s %d, %d kept because the pod's is newer" % (
-            name, "would send" if dry_run else "sent", row["new"], "replace" if dry_run else "replaced", row["replaced"], row["kept"]))
+        if not (os.path.isfile(source) if pattern is None else glob.glob(os.path.join(glob.escape(source), pattern))):
+            raise RuntimeError("%s is not here, or holds nothing to send" % source)
+        if name == USAGE:
+            copy = os.path.join(scratch, os.path.basename(name))
+            row["newest_request"] = backup(source, copy)
+            source = copy
+        row.update(send(source, os.path.dirname(name) + "/", dry_run) if pattern is None else send(source + "/", name + "/", dry_run, pattern))
+        row.update(outcome="ok", copied=utc(started))
+        log("INFO", "%s: %s" % (name, said(row, dry_run)))
     except (RuntimeError, OSError, sqlite3.Error) as e:
         row["error"] = str(e)
         log("ERROR", "%s was not copied: %s" % (name, e))
@@ -122,35 +112,66 @@ def push_item(item, scratch, dry_run):
     return row
 
 
+def receipt_items(before, rows):
+    """The receipt's items after a run: an input that was copied gets its new time, one that failed keeps what it had (nothing, if it was never copied)."""
+    return {**before, **{r["name"]: {k: r[k] for k in ("copied", "newest_request") if k in r} for r in rows if r["outcome"] == "ok"}}
+
+
+def send_receipt(rows):
+    path = os.path.join(OPS, "steward-inputs-receipt.json")
+    try:
+        with open(path) as fh:
+            before = dict(json.load(fh)["items"])
+    except (OSError, ValueError, KeyError, TypeError):   # the first run, or a damaged file: an input that fails now has no time, which the stewards call old
+        before = {}
+    with open(path + ".new", "w") as fh:
+        json.dump(dict(written=utc(time.time()), items=receipt_items(before, rows)), fh, indent=1)
+    os.replace(path + ".new", path)
+    send(path, "", False)
+
+
 def push(record):
     """Fill in the run's record; return the exit code."""
-    lock = open(os.path.join(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir(), "steward-inputs-push.lock"), "w")
-    with lock:
+    dry_run = record["dry_run"]
+    if not os.path.isabs(POD_HOME):
+        record["error"] = "AGENT_HOST_HOME must be a full path, not %r" % POD_HOME
+        log("ERROR", record["error"])
+        return 64
+    with open(os.path.join(OPS, "steward-inputs-push.lock"), "w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             record["outcome"] = "busy"
             log("INFO", "another copy is running; skipping this one")
             return 0
-        probe = run([*RSH.split(" ", 1), "pod", "true"], 120)
+        probe = run(["sh", POD_RSH, "pod", "true"], 120)
         if probe.returncode:
             record.update(outcome="unreachable", error=reason(probe.stderr))
             log("ERROR", "cannot reach the pod: %s. Nothing was copied" % record["error"])
             return 69
+        rows = record["items"]
         with tempfile.TemporaryDirectory(prefix="steward-inputs-push.") as scratch:
-            for item in ITEMS:
-                record["items"].append(push_item(item, scratch, record["dry_run"]))
-        failed = [i["name"] for i in record["items"] if i["outcome"] != "ok"]
-        record["outcome"] = "failed" if failed else "ok"
-        return 1 if failed else 0
+            for name in ITEMS:
+                rows.append(push_item(name, scratch, dry_run))
+        log("INFO", "total: " + said(dict(files=sum(r["files"] for r in rows), bytes=sum(r["bytes"] for r in rows)), dry_run))
+        try:
+            if not dry_run:
+                send_receipt(rows)
+        except (RuntimeError, OSError) as e:
+            record["error"] = "the receipt was not sent: %s" % e
+            log("ERROR", record["error"])
+            return 1
+        record["outcome"] = "ok" if all(r["outcome"] == "ok" for r in rows) else "failed"
+        return int(record["outcome"] == "failed")
 
 
 def main():
-    ap = argparse.ArgumentParser(prog="steward-inputs-push", description="Copy the steward inputs that exist only on this desktop into the agent-host pod.")
+    ap = argparse.ArgumentParser(prog="steward-inputs-push", description="Copy the steward inputs that are written only on this desktop into the agent-host pod.")
     ap.add_argument("--dry-run", action="store_true", help="say what would be copied; write nothing on the pod")
     dry_run = ap.parse_args().dry_run
     started = time.time()
-    record = dict(ts=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), run=os.urandom(6).hex(), action="steward-inputs-push", dry_run=dry_run, outcome="failed", items=[])
+    record = dict(ts=utc(started), run=os.urandom(6).hex(), action="steward-inputs-push", dry_run=dry_run, outcome="failed", items=[])
+    os.makedirs(OPS, exist_ok=True)
     try:
         return push(record)
     except BaseException as e:   # say why in the record, then let the failure go on as it was
@@ -158,8 +179,7 @@ def main():
         raise
     finally:
         record["seconds"] = round(time.time() - started, 1)
-        os.makedirs(os.path.dirname(RECORD), exist_ok=True)
-        with open(RECORD, "a") as fh:
+        with open(os.path.join(OPS, "steward-inputs-push.jsonl"), "a") as fh:
             fh.write(json.dumps(record) + "\n")
 
 

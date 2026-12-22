@@ -278,13 +278,13 @@ class SessionCopyScriptTest(unittest.TestCase):
         (self.tmp / "codex-archived/rollout-3.jsonl.zst").write_bytes(b"\x28\xb5\x2f\xfd zst2")
         (self.tmp / "codex-archived/notes.txt").write_text("not a transcript")
 
-    def run_copy(self, *args, **env):
+    def run_copy(self, *args, root=REPO, **env):
         e = dict(os.environ, XDG_RUNTIME_DIR=str(self.tmp), AGENT_SESSION_COPY_KUBECTL=str(self.tmp / "kubectl.sh"),
                  AGENT_SESSION_COPY_DEST=str(self.tmp / "dest"), AGENT_SESSION_COPY_CLAUDE_SRC=str(self.tmp / "claude"),
                  AGENT_SESSION_COPY_PI_SRC=str(self.tmp / "pi"),
                  AGENT_SESSION_COPY_CODEX_SRC=str(self.tmp / "codex"),
                  AGENT_SESSION_COPY_CODEX_ARCHIVED_SRC=str(self.tmp / "codex-archived"), **env)
-        return subprocess.run(["sh", str(REPO / "dot_local/bin/executable_agent-session-copy"), *args], capture_output=True, text=True, env=e, timeout=60)
+        return subprocess.run(["sh", str(root / "dot_local/bin/executable_agent-session-copy"), *args], capture_output=True, text=True, env=e, timeout=60)
 
     def test_copies_jsonl_with_the_same_bytes_and_only_what_changed_afterwards(self):
         r = self.run_copy()
@@ -343,6 +343,14 @@ class SessionCopyScriptTest(unittest.TestCase):
         self.c.unlink()
         self.run_copy()
         self.assertTrue((self.tmp / "dest/claude/-home-x/s1.jsonl").exists())  # removed here, kept there
+
+    def test_it_runs_from_a_path_with_a_space(self):
+        for part in ("dot_local/bin/executable_agent-session-copy", "dot_local/share/agent-host-copy/pod-rsh.sh"):
+            (self.tmp / "a b" / part).parent.mkdir(parents=True)
+            shutil.copy(REPO / part, self.tmp / "a b" / part)
+        r = self.run_copy(root=self.tmp / "a b")
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout)
+        self.assertTrue((self.tmp / "dest/claude/-home-x/s1.jsonl").exists())
 
     def test_an_unreachable_pod_exits_69_with_the_reason(self):
         r = self.run_copy(STUB_FAIL="1")

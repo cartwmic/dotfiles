@@ -55,10 +55,10 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/agent-session-copy.XXXXXX")
 trap 'rm -rf "$work"' EXIT INT TERM HUP
 
 # rsync's remote shell, and the way every command reaches the pod (shared with steward-inputs-push).
-RSH="sh $(dirname "$0")/../share/agent-host-copy/pod-rsh.sh"
+POD_RSH="$(dirname "$0")/../share/agent-host-copy/pod-rsh.sh"
 export AGENT_HOST_NAMESPACE="$NS" AGENT_HOST_TARGET="$TARGET" AGENT_HOST_CONTAINER="$CONTAINER" AGENT_HOST_KUBECTL="$KUBECTL"
 
-pod() { $RSH pod "$@"; }
+pod() { sh "$POD_RSH" pod "$@"; }
 
 if ! pod mkdir -p "$DEST/claude" "$DEST/pi" "$DEST/codex" "$DEST/codex-archived" </dev/null >"$work/mkdir.log" 2>&1; then
   log ERROR "cannot reach $TARGET (container $CONTAINER) in namespace $NS: $(tr '\n' ' ' <"$work/mkdir.log" | cut -c1-300)"
@@ -73,7 +73,7 @@ copy() { # name source [zst]: a third argument also sends *.jsonl.zst
   # --partial: a cut connection resumes; --timeout: a stalled link fails the run instead of hanging the timer.
   if ! rsync -rt --no-perms --no-owner --no-group --partial --timeout=300 $dry \
         "$@" --exclude='*' --prune-empty-dirs \
-        --out-format='%n' -e "$RSH" "$src/" "pod:$DEST/$name/" >"$work/$name.sent"; then
+        --out-format='%n' -e "sh '$POD_RSH'" "$src/" "pod:$DEST/$name/" >"$work/$name.sent"; then
     log ERROR "$name: rsync from $src failed"
     return 1
   fi

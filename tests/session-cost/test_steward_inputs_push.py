@@ -2,10 +2,10 @@
 Also which profiles get the command, and that session-cost.service runs it last without letting it fail the unit.
 Run: python3 -m unittest discover -s tests/session-cost
 """
-import fcntl
 import json
 import os
 import re
+import runpy
 import shutil
 import sqlite3
 import subprocess
@@ -21,21 +21,26 @@ import source_tree  # noqa: E402  (the repo's source with its archive URLs point
 
 COMMAND = REPO / "dot_local/bin/executable_steward-inputs-push"
 FILES = {".local/bin/steward-inputs-push", ".local/share/agent-host-copy/pod-rsh.sh"}
-STATE, SHARE = ".local/state", ".local/share"
-DB = STATE + "/token-efficiency/usage.sqlite"
-REVIEW = SHARE + "/agent-traces/emitted/review"
-RECORDS = STATE + "/agent-ops/change-records"
-INTENTS = STATE + "/coordinator/intents"
-LOGS = ("workflows", "agent-check", "vouch", "decision-cli", "plane-sync")
+STATE, SHARE, DESK = ".local/state/", ".local/share/", "omarchy-state/"
+DB, REVIEW, INTENT = "token-efficiency/usage.sqlite", "agent-traces/emitted/review", "coordinator/intents/" + "a" * 64 + ".json"
+RECEIPT = "steward-inputs-receipt.json"
+# Each input file here -> its place under ~/omarchy-state on the pod.
+INPUTS = {STATE + "token-efficiency/log.jsonl": "token-efficiency/log.jsonl", SHARE + "token-efficiency-snapshots/2026-12-21.json": "token-efficiency-snapshots/2026-12-21.json",
+          STATE + INTENT: INTENT, STATE + "agent-ops/change-records/one.json": "agent-ops/change-records/one.json",
+          SHARE + REVIEW + "/repo#1/findings.jsonl": REVIEW + "/repo#1/findings.jsonl", SHARE + REVIEW + "/agent-3:x/round-1/REVIEW.md": REVIEW + "/agent-3:x/round-1/REVIEW.md",
+          **{STATE + "agent-ops/%s.jsonl" % n: "agent-ops/%s.jsonl" % n for n in ("workflows", "agent-check", "vouch", "decision-cli", "plane-sync")}}
 
-# Runs the command after "--" here, as the pod would. STUB_CUT=N passes only the first N bytes to the receiving side of the usage.sqlite copy, then hangs up.
+# Runs the command after "--" here, as the pod would, and notes it in calls. STUB_CUT=N passes only the first N bytes of the usage database, then hangs up. STUB_HOLD=FIFO waits for a line on it first.
 STUB = """#!/bin/sh
 [ -n "${STUB_FAIL:-}" ] && { echo "stub: pod unreachable" >&2; exit 1; }
+[ -n "${STUB_HOLD:-}" ] && [ -e "$STUB_HOLD" ] && { echo up > "$STUB_HOLD.up"; read -r _ < "$STUB_HOLD"; rm -f "$STUB_HOLD"; }
 while [ "$1" != "--" ]; do shift; done
 shift
-case "${STUB_CUT:-}:$*" in
+echo "$*" >> "$(dirname "$0")/calls"
+n=$(grep -c 'rsync.*/token-efficiency/$' "$(dirname "$0")/calls")
+case "${STUB_CUT:-}:$n:$*" in
   :*) exec "$@" ;;
-  */.local/state/token-efficiency/*) dd bs=1 count="$STUB_CUT" status=none | "$@" ;;
+  *:1:*/token-efficiency/) dd bs=1 count="$STUB_CUT" status=none | "$@" ;;
   *) exec "$@" ;;
 esac
 """
@@ -46,16 +51,6 @@ def write(path, text, mtime=None):
     path.write_text(text)
     if mtime is not None:
         os.utime(path, (mtime, mtime))
-
-
-def database(path, rows, mtime=1_800_000_000):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path)
-    db.execute("create table requests(msgid text, ts text, pad text)")
-    db.executemany("insert into requests values(?, '2026-12-21T07:00:00.000Z', ?)", [("m%d" % i, os.urandom(200).hex()) for i in range(rows)])
-    db.commit()
-    db.close()
-    os.utime(path, (mtime, mtime))
 
 
 def count(path):
@@ -71,160 +66,167 @@ def tree(root):
     return {str(p.relative_to(root)): (p.stat().st_mtime_ns, p.read_bytes()) for p in sorted(root.rglob("*")) if p.is_file()}
 
 
+class ReceiptTest(unittest.TestCase):
+    """The receipt on its own: no files, no clock."""
+
+    def test_an_input_that_was_copied_gets_its_new_time_and_one_that_was_not_keeps_the_old_one(self):
+        merged = runpy.run_path(str(COMMAND))["receipt_items"](
+            {"a": {"copied": "T1"}, "b": {"copied": "T1"}, DB: {"copied": "T1", "newest_request": "R1"}},
+            [dict(name="a", outcome="ok", copied="T2", files=3), dict(name="b", outcome="failed", error="x"), dict(name=DB, outcome="ok", copied="T2", newest_request="R2"),
+             dict(name="c", outcome="failed")])
+        self.assertEqual(merged, {"a": {"copied": "T2"}, "b": {"copied": "T1"}, DB: {"copied": "T2", "newest_request": "R2"}})
+
+
 @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("rsync"), "Linux and rsync needed")
 class PushTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):   # one prepared home; each test gets a copy
+        cls.base = Path(tempfile.mkdtemp())
+        cls.addClassCleanup(shutil.rmtree, cls.base)
+        home = cls.base / "home"
+        for here in INPUTS:
+            write(home / here, '{"from":"%s"}\n' % here)
+        (home / STATE / DB).parent.mkdir(exist_ok=True)
+        db = sqlite3.connect(home / STATE / DB)
+        db.execute("create table requests(msgid text, ts text, pad text)")
+        db.executemany("insert into requests values(?, '2026-12-21T07:00:00.000Z', ?)", [("m%d" % i, os.urandom(200).hex()) for i in range(2000)])
+        db.commit()
+        db.close()
+        for never in (STATE + "agent-ops/quota-report.jsonl", ".claude/projects/p/s.jsonl", ".t3/userdata/statev2.sqlite"):
+            write(home / never, "never sent\n")
+        for part in ("dot_local/bin/executable_steward-inputs-push", "dot_local/share/agent-host-copy/pod-rsh.sh"):   # a path with a space: rsync splits its remote shell on spaces
+            (cls.base / "a b" / part).parent.mkdir(parents=True)
+            shutil.copy(REPO / part, cls.base / "a b" / part)
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
-        self.home, self.pod = self.tmp / "home", self.tmp / "pod"
+        self.home, self.pod, self.desk = self.tmp / "home", self.tmp / "pod", self.tmp / "pod" / DESK
+        shutil.copytree(self.base / "home", self.home)
         self.pod.mkdir()
         write(self.tmp / "kubectl.sh", STUB)
-        database(self.home / DB, 2000)
-        write(self.home / STATE / "token-efficiency/log.jsonl", '{"host":"desk"}\n')
-        write(self.home / SHARE / "token-efficiency-snapshots/2026-12-21.json", "{}\n")
-        write(self.home / INTENTS / ("a" * 64 + ".json"), '{"lines":[]}\n')
-        write(self.home / RECORDS / "one.json", '{"outcome":"completed"}\n')
-        write(self.home / REVIEW / "repo#1/findings.jsonl", '{"round":1}\n')
-        write(self.home / REVIEW / "agent-3:x/round-1/REVIEW.md", "VERDICT: PASS\n")
-        for name in LOGS:
-            write(self.home / STATE / "agent-ops" / (name + ".jsonl"), '{"log":"%s"}\n' % name)
-        # never sent
-        write(self.home / STATE / "agent-ops/quota-report.jsonl", "{}\n")
-        write(self.home / ".claude/projects/p/s.jsonl", "{}\n")
-        write(self.home / ".t3/userdata/statev2.sqlite", "x")
 
-    def push(self, *args, **env):
+    def start(self, *args, **env):
         e = {k: v for k, v in os.environ.items() if not k.startswith(("XDG_", "AGENT_", "STEWARD_"))}
-        e.update(HOME=str(self.home), XDG_RUNTIME_DIR=str(self.tmp), AGENT_HOST_KUBECTL=str(self.tmp / "kubectl.sh"), AGENT_HOST_HOME=str(self.pod), **env)
-        return subprocess.run([sys.executable, str(COMMAND), *args], capture_output=True, text=True, env=e, timeout=30)
+        e.update({"HOME": str(self.home), "AGENT_HOST_KUBECTL": str(self.tmp / "kubectl.sh"), "AGENT_HOST_HOME": str(self.pod), **env})
+        return subprocess.Popen([sys.executable, str(self.base / "a b/dot_local/bin/executable_steward-inputs-push"), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=e)
 
-    def rows(self):
-        return [json.loads(x) for x in (self.home / STATE / "agent-ops/steward-inputs-push.jsonl").read_text().splitlines()]
+    def push(self, *args, want=0, **env):
+        p = self.start(*args, **env)
+        p.out, p.err = p.communicate(timeout=30)
+        self.assertEqual(p.returncode, want, p.out + p.err)
+        return p
 
-    def item(self, name, row=-1):
-        return next(i for i in self.rows()[row]["items"] if i["name"] == name)
+    def row(self):
+        return json.loads((self.home / STATE / "agent-ops/steward-inputs-push.jsonl").read_text().splitlines()[-1])
 
-    def test_first_copy_sends_each_input_to_its_place_and_nothing_else(self):
-        r = self.push()
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(count(self.pod / DB), 2000)
-        same = [SHARE + "/token-efficiency-snapshots/2026-12-21.json", INTENTS + "/" + "a" * 64 + ".json", RECORDS + "/one.json",
-                REVIEW + "/repo#1/findings.jsonl", REVIEW + "/agent-3:x/round-1/REVIEW.md"]
-        moved = {"omarchy-state/token-efficiency/log.jsonl": STATE + "/token-efficiency/log.jsonl",
-                 **{"omarchy-state/agent-ops/%s.jsonl" % n: STATE + "/agent-ops/%s.jsonl" % n for n in LOGS}}
-        got = tree(self.pod)
-        self.assertEqual(set(got), {DB, *same, *moved})
-        for there, here in {**{p: p for p in same}, **moved}.items():
-            self.assertEqual(got[there][1], (self.home / here).read_bytes(), there)
-        row = self.rows()[-1]
-        self.assertEqual((row["action"], row["outcome"], row["dry_run"]), ("steward-inputs-push", "ok", False))
-        self.assertEqual(self.item("reviews")["new"], 2)
+    def item(self, name):
+        return next(i for i in self.row()["items"] if i["name"] == name)
 
-    def test_an_unchanged_second_copy_sends_nothing(self):
-        self.push()
+    def receipt(self):
+        here, there = (self.home / STATE / "agent-ops" / RECEIPT).read_text(), (self.desk / RECEIPT).read_text()
+        self.assertEqual(here, there)
+        return json.loads(there)["items"]
+
+    def test_every_input_lands_in_the_one_folder_and_nothing_else_on_the_pod_is_touched(self):
+        for own in (STATE + DB, STATE + INTENT, SHARE + REVIEW + "/repo#1/findings.jsonl", DESK + "review-intent/log.jsonl"):
+            write(self.pod / own, "the pod's own")
         before = tree(self.pod)
-        r = self.push()
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(tree(self.pod), before)
-        self.assertEqual([(i["new"], i["replaced"]) for i in self.rows()[-1]["items"]], [(0, 0)] * len(self.rows()[-1]["items"]))
-
-    def test_a_changed_file_is_sent_again_and_a_file_deleted_here_stays_there(self):
         self.push()
-        write(self.home / REVIEW / "repo#1/findings.jsonl", '{"round":1}\n{"round":2}\n')
-        (self.home / RECORDS / "one.json").unlink()
+        got = tree(self.pod)
+        self.assertEqual({p: got[p] for p in before}, before)
+        self.assertEqual(set(got) - set(before), {DESK + p for p in (*INPUTS.values(), DB, RECEIPT)})
+        for here, there in INPUTS.items():
+            self.assertEqual(got[DESK + there][1], (self.home / here).read_bytes(), there)
+        self.assertEqual(count(self.desk / DB), 2000)
+        row = self.row()
+        self.assertEqual((row["action"], row["outcome"], row["dry_run"], self.item(REVIEW)["files"]), ("steward-inputs-push", "ok", False, 2))
+        receipt = self.receipt()
+        self.assertEqual(set(receipt), {i["name"] for i in row["items"]})
+        self.assertEqual(receipt[DB]["newest_request"], "2026-12-21T07:00:00.000Z")
+        self.assertRegex(receipt[DB]["copied"], r"^20\d\d-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertTrue((self.tmp / "calls").read_text().splitlines()[-1].endswith("/" + DESK))   # the receipt goes last
+
+    def test_the_desktops_copy_wins_unchanged_files_are_not_sent_and_nothing_is_deleted(self):
         self.push()
-        self.assertIn('"round":2', (self.pod / REVIEW / "repo#1/findings.jsonl").read_text())
-        self.assertTrue((self.pod / RECORDS / "one.json").exists())
-        self.assertEqual((self.item("reviews")["new"], self.item("reviews")["replaced"]), (0, 1))
-
-    def test_a_newer_pod_file_is_kept_and_counted(self):
-        for rel in (DB, RECORDS + "/one.json", REVIEW + "/repo#1/findings.jsonl"):
-            write(self.pod / rel, "the pod's own", mtime=4_000_000_000)
-        r = self.push()
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        for rel in (DB, RECORDS + "/one.json", REVIEW + "/repo#1/findings.jsonl"):
-            self.assertEqual((self.pod / rel).read_text(), "the pod's own", rel)
-        self.assertEqual([self.item(n)["kept"] for n in ("usage-db", "change-records", "reviews")], [1, 1, 1])
-
-    def test_an_older_pod_file_that_is_replaced_is_set_aside_first(self):
-        for rel in (RECORDS + "/one.json", REVIEW + "/repo#1/findings.jsonl"):
-            write(self.pod / rel, "only the pod had this", mtime=1)
-        self.assertEqual(self.push().returncode, 0)
-        self.assertEqual((self.pod / RECORDS / "one.json").read_text(), '{"outcome":"completed"}\n')
-        kept = {str(p.relative_to(self.pod / "omarchy-state/replaced")).split("/", 1)[1]: p.read_text() for p in (self.pod / "omarchy-state/replaced").rglob("*") if p.is_file()}
-        self.assertEqual(kept, {"change-records/one.json": "only the pod had this", "reviews/repo#1/findings.jsonl": "only the pod had this"})
-
-    def test_a_review_file_that_differs_only_in_time_is_not_replaced(self):
-        write(self.pod / REVIEW / "repo#1/findings.jsonl", '{"round":1}\n', mtime=1)
+        write(self.desk / "agent-ops/vouch.jsonl", "changed there", mtime=4_000_000_000)
+        write(self.home / SHARE / REVIEW / "repo#1/findings.jsonl", "round 2\n")
+        (self.home / STATE / "agent-ops/change-records/one.json").rename(self.home / STATE / "agent-ops/change-records/two.json")
         self.push()
-        self.assertEqual((self.item("reviews")["new"], self.item("reviews")["replaced"]), (1, 0))
+        self.assertEqual((self.desk / "agent-ops/vouch.jsonl").read_bytes(), (self.home / STATE / "agent-ops/vouch.jsonl").read_bytes())
+        self.assertEqual((self.desk / REVIEW / "repo#1/findings.jsonl").read_text(), "round 2\n")
+        self.assertEqual({p.name for p in (self.desk / "agent-ops/change-records").iterdir()}, {"one.json", "two.json"})
+        self.assertEqual({i["name"]: i["files"] for i in self.row()["items"] if i["files"]}, {"agent-ops/vouch.jsonl": 1, REVIEW: 1, "agent-ops/change-records": 1})
 
-    def test_an_intent_the_pod_already_has_is_never_replaced(self):
-        write(self.pod / INTENTS / ("a" * 64 + ".json"), "the pod's own", mtime=1)
-        self.push()
-        self.assertEqual((self.pod / INTENTS / ("a" * 64 + ".json")).read_text(), "the pod's own")
-
-    def test_an_older_usage_database_is_replaced_with_a_consistent_copy_while_the_source_is_open(self):
-        database(self.pod / DB, 5, mtime=1_700_000_000)
-        writer = sqlite3.connect(self.home / DB)   # committed rows that sit beside the main file: copying that file alone would lose them
+    def test_the_database_copy_is_whole_while_something_writes_to_it(self):
+        writer = sqlite3.connect(self.home / STATE / DB)   # committed rows that sit beside the main file: copying that file alone would lose them
         self.addCleanup(writer.close)
         writer.execute("pragma journal_mode=wal")
         writer.executemany("insert into requests values(?, '2026-12-21T07:30:00.000Z', '')", [("w%d" % i,) for i in range(10)])
         writer.commit()
-        r = self.push()
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(count(self.pod / DB), 2010)
+        self.push()
+        self.assertEqual(count(self.desk / DB), 2010)
+        self.assertEqual(self.receipt()[DB]["newest_request"], "2026-12-21T07:30:00.000Z")
 
-    def test_a_cut_off_copy_leaves_the_old_database_whole_and_sends_the_rest(self):
-        database(self.pod / DB, 5, mtime=1_700_000_000)
-        before = (self.pod / DB).read_bytes()
-        r = self.push(STUB_CUT="200000")
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertEqual((self.pod / DB).read_bytes(), before)
-        self.assertEqual([p.name for p in (self.pod / DB).parent.iterdir()], ["usage.sqlite"])   # no half file left behind
-        self.assertIn("ERROR: usage-db", r.stderr)
-        self.assertEqual((self.rows()[-1]["outcome"], self.item("usage-db")["outcome"], self.item("reviews")["outcome"]), ("failed", "failed", "ok"))
-        self.assertTrue(self.item("usage-db")["error"])
-        self.assertEqual(self.push().returncode, 0)   # the next run repairs it
-        self.assertEqual(count(self.pod / DB), 2000)
+    def test_a_cut_off_copy_leaves_the_old_database_whole_sends_the_rest_and_keeps_its_old_time(self):
+        self.push()
+        receipt = self.home / STATE / "agent-ops" / RECEIPT
+        write(receipt, re.sub(r'"copied": "[^"]*"', '"copied": "2026-12-01T08:00:00Z"', receipt.read_text()))
+        before = (self.desk / DB).read_bytes()
+        db = sqlite3.connect(self.home / STATE / DB)
+        db.execute("update requests set pad = hex(randomblob(200))")
+        db.commit()
+        db.close()
+        (self.tmp / "calls").unlink()
+        r = self.push(STUB_CUT="200000", want=1)
+        self.assertEqual((self.desk / DB).read_bytes(), before)
+        self.assertEqual({p.name for p in (self.desk / DB).parent.iterdir()}, {"usage.sqlite", "log.jsonl"})   # no half file left behind
+        self.assertIn("ERROR: " + DB, r.err)
+        self.assertEqual((self.row()["outcome"], self.item(DB)["outcome"], bool(self.item(DB)["error"]), self.item(REVIEW)["outcome"]), ("failed", "failed", True, "ok"))
+        self.assertEqual(self.receipt()[DB]["copied"], "2026-12-01T08:00:00Z")
+        self.assertGreater(self.receipt()[REVIEW]["copied"], "2026-12-22")
 
-    def test_an_unreachable_pod_is_loud_and_leaves_a_row(self):
-        r = self.push(STUB_FAIL="1")
-        self.assertEqual(r.returncode, 69)
-        self.assertIn("ERROR: cannot reach the pod: stub: pod unreachable", r.stderr)
-        self.assertEqual((self.rows()[-1]["outcome"], self.rows()[-1]["error"]), ("unreachable", "stub: pod unreachable"))
+    def test_an_input_that_is_not_here_is_a_failure_the_others_survive(self):
+        (self.home / STATE / "agent-ops/vouch.jsonl").unlink()   # one log of five: its folder is still there
+        shutil.rmtree(self.home / STATE / "coordinator/intents")
+        r = self.push(want=1)
+        self.assertEqual([i["name"] for i in self.row()["items"] if i["outcome"] != "ok"], ["coordinator/intents", "agent-ops/vouch.jsonl"])
+        self.assertIn("vouch.jsonl", r.err)
+        self.assertFalse({"coordinator/intents", "agent-ops/vouch.jsonl"} & set(self.receipt()))
+        self.assertTrue((self.desk / "agent-ops/workflows.jsonl").exists())
 
-    def test_dry_run_writes_nothing_on_the_pod_and_says_what_it_would_do(self):
-        write(self.pod / RECORDS / "one.json", "older", mtime=1)
-        before = tree(self.pod), sorted(self.pod.rglob("*"))
+    def test_a_pod_that_cannot_be_reached_or_has_a_relative_home_is_loud_and_leaves_a_row(self):
+        for env, code, outcome, why in ((dict(STUB_FAIL="1"), 69, "unreachable", "stub: pod unreachable"), (dict(AGENT_HOST_HOME="home/agent"), 64, "failed", "AGENT_HOST_HOME must be a full path, not 'home/agent'")):
+            r = self.push(want=code, **env)
+            self.assertIn(why, r.err)
+            self.assertEqual((self.row()["outcome"], self.row()["error"], (self.tmp / "calls").exists()), (outcome, why, False))
+
+    def test_a_dry_run_writes_nothing_on_the_pod_and_no_receipt_and_says_the_total(self):
         r = self.push("--dry-run")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual((tree(self.pod), sorted(self.pod.rglob("*"))), before)   # no file and no folder
-        self.assertRegex(r.stdout, r"change-records: would send 0 new, replace 1")
-        self.assertRegex(r.stdout, r"would replace <f\S+ one.json")
-        self.assertIs(self.rows()[-1]["dry_run"], True)
+        self.assertEqual(list(self.pod.iterdir()), [])
+        self.assertFalse((self.home / STATE / "agent-ops" / RECEIPT).exists())
+        self.assertRegex(r.out, r"agent-ops/change-records: would send 1 file")
+        self.assertRegex(r.out, r"total: would send 12 files, [\d.]+ MB")
+        self.assertIs(self.row()["dry_run"], True)
 
-    def test_a_second_run_at_the_same_time_steps_aside(self):
-        with open(self.tmp / "steward-inputs-push.lock", "w") as fh:
-            fcntl.flock(fh, fcntl.LOCK_EX)
-            r = self.push()
-        self.assertEqual(r.returncode, 0)
-        self.assertEqual((self.rows()[-1]["outcome"], list(self.pod.iterdir())), ("busy", []))
-
-    def test_a_missing_input_is_a_failure_the_others_survive(self):
-        shutil.rmtree(self.home / INTENTS)
-        r = self.push()
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("intents", r.stderr)
-        self.assertEqual(self.item("intents")["outcome"], "failed")
-        self.assertTrue((self.pod / RECORDS / "one.json").exists())
+    def test_of_two_copies_at_the_same_time_the_second_steps_aside(self):
+        hold = self.tmp / "hold"
+        os.mkfifo(hold)
+        os.mkfifo(str(hold) + ".up")
+        first = self.start(STUB_HOLD=str(hold))
+        (self.tmp / "hold.up").read_text()   # the first one has the lock and waits for the pod
+        self.push(XDG_RUNTIME_DIR=str(self.tmp))   # as from the service; the first is as from a shell without that folder
+        self.assertEqual((self.row()["outcome"], list(self.pod.iterdir())), ("busy", []))
+        hold.write_text("go\n")
+        self.assertEqual((first.communicate(timeout=30)[1], first.returncode), ("", 0))
+        self.assertEqual(self.row()["outcome"], "ok")
 
 
 class ServiceTest(unittest.TestCase):
     def test_the_push_is_the_last_step_and_its_failure_does_not_fail_the_unit(self):
         steps = re.findall(r"^ExecStart=(.*)$", (REPO / "dot_config/systemd/user/session-cost.service").read_text(), re.M)
-        self.assertEqual([s.split("/")[-1] for s in steps], ["collect.py", "session_cost.py --snapshot", "steward-inputs-push"])
-        self.assertEqual([s.startswith("-") for s in steps], [False, False, True])
+        self.assertEqual([s[0] for s in steps], ["/", "/", "-"])
+        self.assertEqual(steps[-1], "-%h/.local/bin/steward-inputs-push")
 
 
 def managed(profile, extra=""):
