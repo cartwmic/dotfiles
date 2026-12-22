@@ -239,7 +239,7 @@ class BumpTests(Fixture):
         for gate, text in (("ci-main-status", FAKE_GATE), ("pr-body-check", FAKE_GATE), ("kgate", FAKE_KGATE)):
             (self.bin / gate).write_text(text)
             (self.bin / gate).chmod(0o755)
-        for name in ("dotfiles-apply", "dotfiles-update"):  # the real commands: the bump tools apply through them
+        for name in ("dotfiles-apply", "dotfiles-update", "dotfiles-undo"):  # the real commands: the bump tools apply through them
             (self.bin / name).write_text('#!/bin/sh\nexec python3 "%s" "$@"\n' % (ROOT / "dot_local/bin" / ("executable_" + name)))  # git keeps dotfiles-update at mode 644: run it by its interpreter
             (self.bin / name).chmod(0o755)
         (self.bin / "pr-record").write_text(FAKE_PR_RECORD)

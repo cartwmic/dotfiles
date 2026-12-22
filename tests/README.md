@@ -88,6 +88,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/designing-the-smallest-version/` | design_matrix.py checks, classifies and renders an Axiomatic Design matrix, run through its real CLI. |
 | `tests/disposition-check/` | Black-box test for dot_local/share/agent-harness/bin/executable_disposition-check. |
 | `tests/distilling-requirements/` | The distilling-requirements skill's scripts (`check_truth.py`, `check_shape.py`, `surface_coverage.py`, `history_signals.py`), its output-shape rules, the owner rows and the run log. |
+| `tests/dotfiles-undo/` | `dotfiles-undo`: puts the last installed setup back, and forward again, with no network and no AI. |
 | `tests/dotfiles-apply/` | `dotfiles-apply`: puts dotfiles on a machine only from a commit the CI gate has approved. |
 | `tests/dotfiles-update/` | `dotfiles-update`: updates a machine from the source with no TTY and a stated policy for local edits. |
 | `tests/fleet-view/` | `fleet-view`, the "What's moving?" list, against a stand-in `t3` command: the five parts in order, the join of runs to lead threads by id, the Plane key, the closed window, the log row, and what a failed read does. |

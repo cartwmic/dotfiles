@@ -204,7 +204,7 @@ class AgentKitBumpTests(unittest.TestCase):
         for name, text in (("gh", FAKE_GH), ("npm", FAKE_NPM), ("ci-main-status", FAKE_GATE), ("pr-body-check", FAKE_GATE), ("kgate", FAKE_KGATE), ("pr-record", FAKE_PR_RECORD)):
             (self.bin / name).write_text(text, encoding="utf-8")
             (self.bin / name).chmod(0o755)
-        for name in ("dotfiles-apply", "dotfiles-update"):  # the real commands: the bump tools apply through them
+        for name in ("dotfiles-apply", "dotfiles-update", "dotfiles-undo"):  # the real commands: the bump tools apply through them
             (self.bin / name).write_text('#!/bin/sh\nexec python3 "%s" "$@"\n' % (ROOT / "dot_local/bin" / ("executable_" + name)))  # git keeps dotfiles-update at mode 644: run it by its interpreter
             (self.bin / name).chmod(0o755)
         self.home = self.dir / "home"
