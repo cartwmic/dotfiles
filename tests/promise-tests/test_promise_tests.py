@@ -327,11 +327,12 @@ class PromiseTests(unittest.TestCase):
         (block,) = re.findall(r"^# promise tests: start.*?^# promise tests: end", script, re.S | re.M)
         self.assertNotIn("ci-promise-tests.sh", script.replace(block, ""))
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        (legs, count), = re.findall(r"shard: \[([\d, ]+)\](?:(?!shard: \[).)*?matrix\.shard \}\}/(\d+)", workflow, re.S)
+        (legs,) = re.findall(r"shard: \[([\d, ]+)\](?:(?!shard: \[).)*?CI_POOL_SHARD: \$\{\{ matrix\.shard \}\}/\$\{\{ strategy\.job-total \}\}", workflow, re.S)
+        legs = re.findall(r"\d+", legs)
         self.write("scripts/ci-promise-tests.sh", "#!/bin/sh\necho ran\n")
         (self.repo / "scripts/ci-promise-tests.sh").chmod(0o755)
-        starts = [subprocess.run(["sh", "-euc", "ci_wait() { wait \"$2\"; }\nci_pool_shard=$1\n" + block, "sh", leg and leg + "/" + count],
-                                 cwd=self.repo, capture_output=True, text=True, check=True).stdout.count("ran") for leg in re.findall(r"\d+", legs) + [""]]
+        starts = [subprocess.run(["sh", "-euc", "ci_wait() { wait \"$2\"; }\nci_pool_shard=$1\n" + block, "sh", leg and "%s/%d" % (leg, len(legs))],
+                                 cwd=self.repo, capture_output=True, text=True, check=True).stdout.count("ran") for leg in legs + [""]]
         self.assertEqual((sum(starts[:-1]), starts[-1]), (1, 1), "once on one leg, and once in a run without legs")
 # promise tests: end
 
