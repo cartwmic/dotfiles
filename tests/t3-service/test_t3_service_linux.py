@@ -173,17 +173,9 @@ class AgentFence(unittest.TestCase):
     """dot_config/systemd/user/app-t3code.slice.d/40-agent-fence.conf: the default limits for the agents' parent slice. This file may only throttle; systemd-oomd can still end a session."""
     DROPIN = ROOT / "dot_config/systemd/user/app-t3code.slice.d/40-agent-fence.conf"
 
-    def settings(self):
-        return dict(line.split("=", 1) for line in self.DROPIN.read_text().splitlines() if re.match(r"^[A-Za-z]+=", line))
-
-    def test_it_throttles_with_a_memory_high_and_a_low_cpu_weight(self):
-        s = self.settings()
-        self.assertRegex(s.get("MemoryHigh", ""), r"^\d+[KMGT]?$")
-        self.assertLess(int(s["CPUWeight"]), 100)
-
-    def test_it_sets_nothing_that_ends_a_process_itself(self):
-        # MemoryMax, MemorySwapMax, TasksMax and an OOM policy can end an agent; T3 owns its own MemoryMax on the child slice and this file must not add to it.
-        self.assertEqual(set(self.settings()), {"MemoryHigh", "CPUWeight"}, "this drop-in only throttles: use MemoryHigh and CPUWeight")
+    def test_it_sets_exactly_the_default_memory_limit_and_a_low_cpu_weight(self):
+        # Nothing here ends a process: MemoryMax, MemorySwapMax, TasksMax and an OOM policy can. T3 owns its own MemoryMax on the child slice and this file must not add to it.
+        self.assertEqual(parse(self.DROPIN), [("Slice", "MemoryHigh", "12G"), ("Slice", "CPUWeight", "10")])
 
     def test_its_name_sorts_before_the_values_a_person_saves(self):
         self.assertLess(self.DROPIN.name, "50-MemoryHigh.conf")   # `agent-limits` saves with set-property, which writes 50-*.conf; the later name wins at each reload
