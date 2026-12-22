@@ -33,6 +33,7 @@ DEPENDENCIES = {
     "units.ts": set(),
     "review.ts": {"./intent.ts", "./units.ts"},
     "override.ts": {"./intent.ts"},
+    "closeout.ts": {"./intent.ts"},
     "actionlog.ts": {"node:fs", "node:os", "node:path"},
     "actionlog.py": {"datetime", "decimal", "json", "os", "pathlib", "re", "sys"},
 }
