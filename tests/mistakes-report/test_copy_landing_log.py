@@ -35,7 +35,9 @@ WRITTEN = land("review", "written", pr=7)
 OVERRIDE = {**MERGED, "action": "owner-override", "outcome": "approved", "card": RUN, "reason": "given"}
 ROUND = review("review", "recorded", round=2)
 HINT = review("hint", "checked", cost_usd=0.25, positive=True)
-ROWS = [MERGED, REFUSED, WRITTEN, OVERRIDE, ROUND, HINT]          # each is its own copy: nothing in them has to go
+FLAG = land("flag", "checked", cost_usd=0.5)
+RULING = {**BASE, "action": "flag-ruling", "stage": "review", "outcome": "confirmed-new", "prs": [7], "pr": 7, "id": "F1"}
+ROWS = [MERGED, REFUSED, WRITTEN, OVERRIDE, ROUND, HINT, FLAG, RULING]          # each is its own copy: nothing in them has to go
 
 
 def copy(*rows):
@@ -48,7 +50,7 @@ class WhatLeaves(unittest.TestCase):
         self.assertEqual(copy(*ROWS), (ROWS, 0))
 
     def test_an_unknown_field_is_left_out(self):
-        for name in ("note", "findings", "reviewer", "model", "hunks", "head", "fitsReason"):
+        for name in ("note", "findings", "reviewer", "model", "hunks", "head", "fitsReason", "ruling"):
             self.assertEqual(copy(*({**r, name: PROSE} for r in ROWS)), (ROWS, 0), name)
 
     def test_a_field_is_kept_only_on_its_own_rows(self):
@@ -68,8 +70,13 @@ class WhatLeaves(unittest.TestCase):
             self.assertEqual(copy({**MERGED, name: PROSE}), ([], 1), name)
         self.assertEqual(copy({**HINT, "change_id": PROSE, "cost_usd": PROSE}), ([{k: v for k, v in HINT.items() if k not in ("change_id", "cost_usd")}], 0))
 
+    @unittest.skipUnless((SCRIPT.parent / "process_week.py").exists(), "the page's own part is not here yet")
+    def test_the_copy_keeps_every_row_the_page_reads(self):
+        import process_week
+        self.assertEqual(cll.KEEP, process_week.LANDED)
+
     def test_another_action_is_not_copied_and_not_counted(self):
-        self.assertEqual(copy({**MERGED, "action": "flag-ruling"}, {**MERGED, "action": PROSE}, {"kind": "tick"}), ([], 0))
+        self.assertEqual(copy({**MERGED, "action": "vouch"}, {**MERGED, "action": PROSE}, {"kind": "tick"}), ([], 0))
 
     def test_an_unknown_stage_or_outcome_is_dropped_and_counted(self):
         self.assertEqual(copy({**MERGED, "stage": "new"}, {**MERGED, "outcome": "new"}, {**MERGED, "outcome": "reviewed"}, {**MERGED, "stage": None}), ([], 4))
@@ -140,7 +147,7 @@ class TheCommand(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual([json.loads(line) for line in self.pod.read_text().splitlines()], ROWS)
         self.assertEqual({k: run[k] for k in ("outcome", "dry_run", "rows", "dropped", "bytes", "error")},
-                         {"outcome": "ok", "dry_run": False, "rows": 6, "dropped": 0, "bytes": self.pod.stat().st_size, "error": ""})
+                         {"outcome": "ok", "dry_run": False, "rows": 8, "dropped": 0, "bytes": self.pod.stat().st_size, "error": ""})
         self.assertTrue((self.home / "calls").read_text().startswith("-n agent-host exec -i deploy/agent-host -c t3 -- "))
 
     def test_the_first_copy_makes_the_folder(self):
@@ -170,10 +177,10 @@ class TheCommand(unittest.TestCase):
 
     def test_a_dry_run_contacts_nothing_and_prints_no_value(self):
         code, out, run = self.run_it("--dry-run")
-        self.assertEqual((code, run["outcome"], run["dry_run"], run["rows"]), (0, "ok", True, 6))
+        self.assertEqual((code, run["outcome"], run["dry_run"], run["rows"]), (0, "ok", True, 8))
         self.assertFalse((self.home / "calls").exists())
         self.assertEqual(self.pod.read_text(), OLD)
-        self.assertIn("land: 3 rows kept", out)
+        self.assertIn("land: 4 rows kept", out)
         self.assertIn("merge_sha", out)
         for value in (RUN, CHANGE, SHA, "owner/name", "2026-12-20", "0.25", "compose", "given"):
             self.assertNotIn(value, out)

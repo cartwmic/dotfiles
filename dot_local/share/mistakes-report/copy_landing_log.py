@@ -28,11 +28,11 @@ NAMESPACE = os.environ.get("AGENT_SESSION_COPY_NAMESPACE") or "agent-host"
 TARGET = os.environ.get("AGENT_SESSION_COPY_TARGET") or "deploy/agent-host"
 CONTAINER = os.environ.get("AGENT_SESSION_COPY_CONTAINER") or "t3"
 
-# action/stage -> the outcomes that are copied: the rows the page reads (LANDED in process_week.py), without flag-ruling.
+# action/stage -> the outcomes that are copied: the rows the page reads. A test holds it equal to LANDED in process_week.py.
 STEP = ("ok", "refused")
 KEEP = {"land/load": (*STEP, "started"), "land/flag": (*STEP, "checked", "abstain"), "land/review": (*STEP, "written", "cache-miss", "reused"), "land/adjudication": STEP,
         "land/compose": (*STEP, "tested"), "land/merge": (*STEP, "sending"), "land/cleanup": (*STEP, "deleted", "failed"), "land/land": STEP, "land/after-merge": STEP,
-        "land/result": ("merged", "refused"), "owner-override/result": ("approved",),
+        "land/result": ("merged", "refused"), "owner-override/result": ("approved",), "flag-ruling/review": ("confirmed-new", "duplicate", "dismissed"),
         "review/load": STEP, "review/hint": (*STEP, "checked", "abstain"), "review/review": (*STEP, "recorded", "incomplete", "unchanged"), "review/finish": STEP,
         "review/result": ("reviewed", "incomplete", "refused", "failed", "cancelled")}
 ACTIONS = {kind.split("/")[0] for kind in KEEP}
@@ -49,7 +49,7 @@ def whole(v):
 
 ident = matches(r"[0-9a-f]{8}(-?[0-9a-f]{4}){3}-?[0-9a-f]{12}|unknown")          # a uuid with or without dashes; land writes "unknown" for a run it cannot name
 SHAPES = {"ts": matches(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?(Z|[+-][0-9]{2}:[0-9]{2})"), "run": ident, "change_id": ident, "card": ident,
-          "repo": matches(r"[A-Za-z0-9._-]{1,40}/[A-Za-z0-9._-]{1,100}"), "merge_sha": matches(r"[0-9a-f]{40}"), "pr": whole, "duration_ms": whole, "round": whole,
+          "repo": matches(r"[A-Za-z0-9._-]{1,40}/[A-Za-z0-9._-]{1,100}"), "merge_sha": matches(r"[0-9a-f]{40}"), "pr": whole, "duration_ms": whole, "round": whole, "id": matches(r"[A-Z][0-9]{1,4}"),
           "prs": lambda v: isinstance(v, list) and all(map(whole, v)), "positive": lambda v: type(v) is bool,
           "cost_usd": lambda v: type(v) in (int, float) and math.isfinite(v) and v >= 0}
 SPARE = ("change_id", "cost_usd")             # the page can count the row without these
@@ -58,6 +58,7 @@ SPARE = ("change_id", "cost_usd")             # the page can count the row witho
 def fields(action, stage, outcome):
     """The fields with a shape that this kind of row keeps."""
     return ["ts", "run", "change_id", "repo", "duration_ms", *(["pr", "round"] if action == "review" else ["prs"]), *(["pr"] if (action, stage) == ("land", "review") else []),
+            *(["pr", "id"] if action == "flag-ruling" else []), *(["cost_usd"] if (action, stage) == ("land", "flag") else []),
             *(["merge_sha"] if outcome in ("merged", "approved") else []), *(["card"] if action == "owner-override" else []), *(["cost_usd", "positive"] if (action, stage) == ("review", "hint") else [])]
 
 
