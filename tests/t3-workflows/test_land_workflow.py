@@ -870,7 +870,7 @@ await review();
 mergeMain({unrelated:'two\n'});
 const clean=await review();
 assert.equal(clean.agents.length,0); assert.equal(clean.outcome,'reviewed');
-assert.deepEqual(clean.record.rounds.at(-1).reviewers.map(x=>[x.kind,x.fits]),[['unchanged',false],['unchanged',true]]);
+same(clean.record.rounds.at(-1).reviewers.map(x=>[x.kind,x.fits]),[['unchanged',false],['unchanged',true]]);
 same(clean.trace.filter(r=>r.outcome==='unchanged').map(r=>r.reason),Array(2).fill('nothing changed since this reviewer last finished'));
 await reject('',/1-.*-1 is not marked/,[7],'',{change:null});
 cli('settle','7','1-'+first.name+'-1','declined','It is right.');
