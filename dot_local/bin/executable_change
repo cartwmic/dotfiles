@@ -16,7 +16,7 @@ const { execFileSync, spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const root = path.resolve(__dirname, "../share/agent-harness");
 const { appendAction, validateAction } = require(root + "/change/actionlog.ts");
-const { authorize, checkCloseout, closeoutTemplate, hashIntent, question, verifyIntent } = require(root + "/change/intent.ts");
+const { authorize, checkCloseout, closeoutTemplate, declaresTest, hashIntent, question, verifyIntent } = require(root + "/change/intent.ts");
 const started = Date.now();
 const change_id = randomUUID();
 // Loop Engine also uses this command for its stdin protocol and the steps printed by the provider.
@@ -52,7 +52,7 @@ function write(file, record, flag = "w") {
   fs.writeFileSync(file, JSON.stringify(record, null, 2) + "\n", { mode: 0o600, flag });
 }
 function onMain(file, name) {
-  try { return execFileSync("git", ["show", "origin/main:" + file], { encoding: "utf8", stdio: "pipe", maxBuffer: 1 << 26 }).includes(name); }
+  try { return declaresTest(execFileSync("git", ["show", "origin/main:" + file], { encoding: "utf8", stdio: "pipe", maxBuffer: 1 << 26 }), name); }
   catch { return false; }
 }
 /** One closeout per intent: check it, keep it, then put its friction in the log every repository shares. */

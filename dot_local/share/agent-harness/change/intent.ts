@@ -114,7 +114,7 @@ export function authorize(record: RecordFile, card: Card): void {
 export type Result = { proof: string; not_done: string };
 export type Closeout = {
   intent: string;
-  ask: (Result & { words: string })[];
+  asked: (Result & { words: string })[];
   lines: (Result & { line: string })[];
   examples: (Result & { example: string; test: string })[];
   friction: string;
@@ -124,7 +124,7 @@ export function closeoutTemplate(record: RecordFile): Closeout {
   const blank = { proof: "", not_done: "" };
   return {
     intent: record.sha256,
-    ask: [{ words: "", ...blank }],
+    asked: [{ words: "", ...blank }],
     lines: record.lines.map(line => ({ line, ...blank })),
     examples: (record.examples ?? []).map(example => ({ example, test: "", ...blank })),
     friction: "",
@@ -145,12 +145,19 @@ function sameItems(actual: unknown, expected: string[], field: string): void {
   }
 }
 
+/** Whether the source declares this test: a function (Python, Go, Rust, shell, JS), or test("name") / it("name"). A comment or a longer name does not count. */
+export function declaresTest(source: string, name: string): boolean {
+  const n = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp("^[ \\t]*(?:(?:\\w+[ \\t]+)*(?:def|func|fn|function)[ \\t]+" + n + "(?!\\w)|" + n + "[ \\t]*\\(\\)[ \\t]*\\{|"
+    + "(?:await[ \\t]+)?(?:\\w+\\.)*(?:test|it)(?:\\.\\w+)*\\(\\s*([\"'`])" + n + "\\1)", "m").test(source);
+}
+
 /** Refuse a gap. `landed` says whether `path::name` is in a test on main. */
 export function checkCloseout(record: RecordFile, input: Closeout, landed: (path: string, name: string) => boolean) {
   if (input.intent !== record.sha256) throw Error("This closeout is for another intent");
-  if (!Array.isArray(input.ask) || !input.ask.length) throw Error("Copy each thing the owner asked for, in the owner's words, into ask");
-  for (const part of input.ask) {
-    requireText(part?.words, "the owner's words in ask");
+  if (!Array.isArray(input.asked) || !input.asked.length) throw Error("Copy each thing the owner asked for, in the owner's words, into asked");
+  for (const part of input.asked) {
+    requireText(part?.words, "the owner's words in asked");
     checkResult(part, part.words);
   }
   sameItems(input.lines?.map(row => row.line), record.lines, "lines");
@@ -165,7 +172,7 @@ export function checkCloseout(record: RecordFile, input: Closeout, landed: (path
   }
   requireText(input.friction, 'friction: one line on what slowed the work, or "none"');
   const rows = [
-    ...input.ask.map(row => ({ text: row.words, ...row })),
+    ...input.asked.map(row => ({ text: row.words, ...row })),
     ...input.lines.map(row => ({ text: row.line, ...row })),
     ...input.examples.map(row => ({ text: row.example, ...row })),
   ];

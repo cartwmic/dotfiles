@@ -57,9 +57,9 @@ run the command again.
 
 | Field | Required value |
 | --- | --- |
-| `ask` | Each thing the owner asked for, as `words` copied from the owner's own messages |
+| `asked` | Each thing the owner asked for, as `words` copied from the owner's own messages |
 | `lines`, `examples` | Prefilled from the intent, in order |
-| `test` | For each example shown working, `path::name` of its test on `origin/main` |
+| `test` | For each example shown working, `path::name` of its test, declared in that file on `origin/main` |
 | `proof` or `not_done` | On every row, exactly one: what was seen working, or why it was not done and where it went |
 | `friction` | One line on what slowed the work, or `none` |
 

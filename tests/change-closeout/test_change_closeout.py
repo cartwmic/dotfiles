@@ -38,8 +38,9 @@ class ChangeCloseout(unittest.TestCase):
                     "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
                     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
         self.git("init", "-q")
-        (self.repo / "test_refund.py").write_text("def test_text(): pass\ndef test_date(): pass\n")
-        self.git("add", "test_refund.py")
+        (self.repo / "test_refund.py").write_text("def test_text(): pass\nclass Dates:\n    async def test_date(self): pass\n# test_planned: def test_planned() comes later\n")
+        (self.repo / "refund.test.ts").write_text('  it("shows the refund date", () => {});\n// test("is planned", () => {});\n')
+        self.git("add", ".")
         self.git("commit", "-qm", "tests")
 
     def git(self, *args):
@@ -74,7 +75,7 @@ class ChangeCloseout(unittest.TestCase):
         self.change("intent")
         self.change("closeout")
         out = self.read("closeout.json")
-        out["ask"] = [{"words": "let me text for a refund", "proof": "Sent a text, got the refund", "not_done": ""}]
+        out["asked"] = [{"words": "let me text for a refund", "proof": "Sent a text, got the refund", "not_done": ""}]
         out["lines"][0]["proof"] = "Sent a text, got the refund"
         for row, name in zip(out["examples"], ("test_text", "test_date")):
             row.update(test="test_refund.py::" + name, proof="Read the reply")
@@ -122,14 +123,16 @@ class ChangeCloseout(unittest.TestCase):
         good = self.filled()
         self.land()
         cases = {
-            "owner's words": lambda o: o["ask"][0].update(words=""),
-            "into ask": lambda o: o.update(ask=[]),
+            "owner's words": lambda o: o["asked"][0].update(words=""),
+            "into asked": lambda o: o.update(asked=[]),
             "exactly one of proof": lambda o: o["lines"][0].update(proof=""),
-            "exactly one of": lambda o: o["ask"][0].update(not_done="also not done"),
+            "exactly one of": lambda o: o["asked"][0].update(not_done="also not done"),
             "lines must repeat": lambda o: o.update(lines=[]),
             "examples must repeat": lambda o: o["examples"].pop(),
             "path::name": lambda o: o["examples"][0].update(test="test_refund.py"),
             "No test test_refund.py::test_gone": lambda o: o["examples"][0].update(test="test_refund.py::test_gone"),
+            "No test test_refund.py::test_te ": lambda o: o["examples"][0].update(test="test_refund.py::test_te"),
+            "No test test_refund.py::test_planned": lambda o: o["examples"][0].update(test="test_refund.py::test_planned"),
             "friction": lambda o: o.update(friction=" "),
             "another intent": lambda o: o.update(intent="0" * 64),
         }
@@ -145,6 +148,16 @@ class ChangeCloseout(unittest.TestCase):
         self.save("closeout.json", self.filled())
         self.assertIn("origin/main", self.change("closeout", ok=False))
         self.land()
+        self.assertIn("Not done: 0", self.change("closeout"))
+
+    def test_a_named_test_in_another_language_counts_and_a_commented_one_does_not(self):
+        out = self.filled()
+        self.land()
+        out["examples"][1]["test"] = "refund.test.ts::is planned"
+        self.save("closeout.json", out)
+        self.assertIn("No test refund.test.ts::is planned", self.change("closeout", ok=False))
+        out["examples"][1]["test"] = "refund.test.ts::shows the refund date"
+        self.save("closeout.json", out)
         self.assertIn("Not done: 0", self.change("closeout"))
 
     def test_a_closeout_whose_friction_cannot_be_logged_is_not_kept(self):

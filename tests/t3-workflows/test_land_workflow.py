@@ -235,7 +235,7 @@ for (const [source,text] of [['mobile','all approved'],['web','[Assistant quote]
  const ownerMessage='reply-'+source;
  const cards=[];
  for (const n of [1,2]) {
-   fs.writeFileSync(file('intent.json'),JSON.stringify({...record,source:source+n}));
+   fs.writeFileSync(file('intent.json'),JSON.stringify({...record,source:source+n,examples:['You approve both cards with one message.']}));
    cli('intent','intent.json','--ask');
    const intent=JSON.parse(fs.readFileSync(file('intent.json')));
    cards.push(intent);
