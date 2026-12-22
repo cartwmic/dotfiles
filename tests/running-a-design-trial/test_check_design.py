@@ -8,6 +8,7 @@ Run: python3 tests/running-a-design-trial/test_check_design.py
 import support  # first: keeps the run out of the real logs
 import concurrent.futures
 import unittest
+from collections import Counter
 
 from test_shoot import setup
 from real_path import real_path  # tests/support is on sys.path once support is imported above
@@ -75,6 +76,17 @@ VALID_WHEN_RUN = {
     "a page that asks for nothing": "<p>Plain.</p>",
     "a paint worklet": "<script>if (window.CSS && CSS.paintWorklet) CSS.paintWorklet.addModule(URL.createObjectURL(new Blob(['registerPaint(\"x\", class { paint() {} })'], {type: 'text/javascript'})));</script>",
 }
+
+
+def write_review_pages():
+    """Write every review page to a scratch folder. Return ({name: path} for the pages that load from outside, the same for the valid ones)."""
+    folder = support.scratch_dir()
+    loads, valid = {}, {}
+    for prefix, bodies, paths in (("load", RUNS_AND_LOADS, loads), ("valid", VALID_WHEN_RUN, valid)):
+        for n, (name, body) in enumerate(bodies.items()):
+            paths[name] = folder / f"{prefix}-{n}.html"
+            paths[name].write_text(page(body), encoding="utf-8")
+    return loads, valid
 
 
 class CheckDesignTest(unittest.TestCase):
@@ -229,18 +241,23 @@ class CheckDesignTest(unittest.TestCase):
         self.assertIn("--structural-only", line["unchecked_why"])
         self.assertEqual(line["unchecked_designs"][0]["why"], line["unchecked_why"])
 
+    def test_one_run_over_every_review_page_gives_each_page_exactly_one_verdict(self):
+        """The real-browser test below splits these pages over four runs, so this is the run that shows one checker gets through the whole list.
+        The stand-in browser runs no page script, so which pages pass is not asserted here."""
+        _, _, browser, env, _ = setup()
+        loads, valid = write_review_pages()
+        pages = [str(path) for path in (*loads.values(), *valid.values())]
+        self.assertEqual(len(pages), 26, "a review page was added or removed: change this count and the summary line below with it")
+        r = support.run("check_design.py", *pages, "--browser", browser, "--idle-ms", "1", env=env)
+        lines = r.stdout.splitlines()
+        self.assertEqual(Counter(line.split()[1] for line in lines[:-1]), Counter(pages), r.stdout + r.stderr)
+        self.assertRegex(lines[-1], r"^check-design: \d+ of 26 pass$", "every page must be checked in the browser or fail on structure")
+
     @real_path
     def test_with_a_real_browser_every_load_found_in_review_fails_and_every_valid_page_passes(self):
         real = {"HOME": support.REAL_HOME}
         support.require_browser(self)
-        folder = support.scratch_dir()
-        loads, valid = {}, {}
-        for n, (name, body) in enumerate(RUNS_AND_LOADS.items()):
-            loads[name] = folder / f"load-{n}.html"
-            loads[name].write_text(page(body), encoding="utf-8")
-        for n, (name, body) in enumerate(VALID_WHEN_RUN.items()):
-            valid[name] = folder / f"valid-{n}.html"
-            valid[name].write_text(page(body), encoding="utf-8")
+        loads, valid = write_review_pages()
         all_pages = [*loads.values(), *valid.values()]
         batches = [all_pages[i::4] for i in range(4) if all_pages[i::4]]
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(batches)) as pool:
