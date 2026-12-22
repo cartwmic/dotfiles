@@ -14,7 +14,7 @@ dot_local/share/agent-harness/
     refuse_pattern_kill.py   # the pkill/killall classifier that Claude's hook, Codex's hook and Pi's extension run (see "Pattern-kill guard")
     guard_deadline.py        # the time limit of the three checks: one that hangs refuses the call (see "When a check runs out of time")
     caller_limits.py         # personal: which T3 thread makes a tool call and what it may use, in Claude and Antigravity (see "Who may use what")
-    stop_running_jobs.py     # the Stop hook of every T3 thread in Claude Code (personal): refuses to stop while a run-and-wake or kgate job this thread started still runs (see "Builder Stop hook")
+    stop_running_jobs.py     # the builder's Stop hook in Claude Code: refuses to stop while a run-and-wake or kgate job this thread started still runs (see "Builder Stop hook")
     bash_rules.py            # the seventeen extra refusals it calls (and the door rule, the eighteenth, which tells a playbook rule at a command): sleep-poll, heredoc, kube context, kubectl rollout restart of agent-host, merge, PR body, issue body, local docker, heavy jobs (in the agent host pod, and outside the pod on Linux unless run through `heavy-gate`), a search rooted at the home directory, git stash, a token-usage refresh (`session-cost --refresh`, the token-efficiency `collect.py`), git in the live coordinator checkout, credential config, a hand-typed Loop Engine write, an apply of an untested dotfiles commit, a commit status written with `gh api`
     gh_surface.py            # the one allow table the merge, PR-body and issue-body rules ask what a gh command does to a pull request or an issue (copied beside bash_rules.py everywhere the hooks go)
     door.json                # rendered from door.json.tmpl, per profile: the coordinator's renderer command and state directory, read by bash_rules' door rule (see "Door delivery")
@@ -431,7 +431,7 @@ jq -r 'select(.outcome=="info-logged" and (.crashedRuns>0 or .notifyFailures>0))
 
 ## Builder Stop hook
 
-A builder started a run-and-wake or kgate job, ended its session and handed off while the job still ran, so nobody read the result (Retro proposal 12, playbook rule 19e13f7b; alert-steward builders A and B1). The builder seat now refuses to stop while such a job is running, and so does every other T3 thread in Claude Code on the personal profile.
+A builder started a run-and-wake or kgate job, ended its session and handed off while the job still ran, so nobody read the result (Retro proposal 12, playbook rule 19e13f7b; alert-steward builders A and B1). The builder seat now refuses to stop while such a job is running, and on the personal profile so does a thread in the shared Claude set-up whose first message names the Builder seat. Every other thread stops as before, and so does a builder whose first message cannot be read.
 
 | Piece | Source | Lands at |
 |---|---|---|

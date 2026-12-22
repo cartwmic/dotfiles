@@ -139,11 +139,11 @@ SHARTIFACT_VOUCH_MCP_COMMAND='g="$HOME/.local/share/agent-harness/hooks/shartifa
 SHARTIFACT_VOUCH_BASH_COMMAND='g="$HOME/.local/share/agent-harness/hooks/shartifact_vouch_gate.py"; if [ ! -r "$g" ]; then echo "shartifact-vouch gate: $g is missing, so raw shartifacts writes are not checked" >&2; exit 0; fi; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0'
 SHARTIFACT_VOUCH_MARKER='hooks/shartifact_vouch_gate.py'
 
-# Personal only: which T3 thread calls and what it may use (hooks/caller_limits.py), its role lines again after a shortened history, and no stop while the thread's own jobs run.
+# Personal only: which T3 thread calls and what it may use (hooks/caller_limits.py), its role lines again after a shortened history, and no stop for a builder while its own jobs run.
 CALLER_COMMAND={{ includeTemplate "shquote" (includeTemplate "caller_limits_command" "claude") }}
 CALLER_MARKER='hooks/caller_limits.py'
 REMIND_COMMAND='g="$HOME/.local/share/agent-harness/hooks/caller_limits.py"; [ -r "$g" ] || exit 0; /usr/bin/python3 -I "$g" --remind; exit 0'
-JOBS_STOP_COMMAND='g="$HOME/.local/share/agent-harness/hooks/stop_running_jobs.py"; [ -r "$g" ] || exit 0; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0'
+JOBS_STOP_COMMAND='h="$HOME/.local/share/agent-harness"; [ -r "$h/hooks/stop_running_jobs.py" ] || exit 0; /usr/bin/python3 -I "$h/hooks/caller_limits.py" --is-builder 2>/dev/null || exit 0; python3 "$h/hooks/stop_running_jobs.py"; [ $? -eq 2 ] && exit 2; exit 0'
 JOBS_STOP_MARKER='hooks/stop_running_jobs.py'
 # Personal only: tools no Claude session gets. To give one back, remove its line. Pages go on shartifacts, not Artifact; the other four were used once in three weeks.
 DENY_TOOLS='

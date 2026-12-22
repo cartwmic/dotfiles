@@ -305,6 +305,36 @@ class Reminder(Home):
         self.assertEqual(self.remind("Hello."), "")
 
 
+class StopWithRunningJobs(Home):
+    """The shared Stop hook, with a job of thread `t` that really runs."""
+    def setUp(self):
+        super().setUp()
+        shutil.copy(SOURCE / "hooks/stop_running_jobs.py", self.home / HARNESS / "hooks/stop_running_jobs.py")
+        job = subprocess.Popen(["sleep", "120"], env={**os.environ, "RUN_AND_WAKE_JOB": "job-1"})
+        self.addCleanup(job.wait)
+        self.addCleanup(job.kill)
+        self.write(".local/state/run-and-wake/log.jsonl", {"event": "start", "job": "job-1", "thread": "t", "pid": job.pid, "cmd": ["sleep", "120"]})
+        self.stop = next(h["command"] for g in apps.rendered("claude")["hooks"]["Stop"] for h in g["hooks"] if "stop_running_jobs.py" in h["command"])
+
+    def stops(self, brief):
+        self.thread("t", brief)
+        done = self.run_command(self.stop, "t", "{}")
+        return done.returncode, "job-1" in done.stderr
+
+    def test_a_builder_is_held(self):
+        self.assertEqual(self.stops("Seat: Builder · a model\nDo this."), (2, True))
+
+    def test_a_lead_ends(self):
+        self.assertEqual(self.stops("Seat: Lead · a model\nDo this."), (0, False))
+
+    def test_a_brief_that_names_no_seat_ends(self):
+        self.assertEqual(self.stops("Do this."), (0, False))
+
+    def test_a_builder_whose_record_cannot_be_read_ends(self):
+        self.hide_record()
+        self.assertEqual(self.run_command(self.stop, "t", "{}").returncode, 0)
+
+
 class Wiring(unittest.TestCase):
     def test_personal(self):
         settings = apps.rendered("claude")
