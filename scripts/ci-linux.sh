@@ -445,6 +445,7 @@ node_tests() {
     dot_pi/private_agent/extensions/learnings-monitor/store.test.mjs \
     tests/quota-report/cli_journey.test.ts \
     tests/quota-report/domain.test.ts \
+    tests/quota-report/in_process.test.ts \
     tests/quota-report/policy_fence.test.ts \
     dot_pi/private_agent/extensions/standing-reminder/index.test.ts || node_rc=1
   wait "$iso_pid" || node_rc=1
