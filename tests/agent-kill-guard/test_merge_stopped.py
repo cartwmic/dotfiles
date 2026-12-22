@@ -129,7 +129,9 @@ class MergeStopped(unittest.TestCase):
         self.assertEqual(rendered.returncode, 0, rendered.stderr)
         script = self.home / "install"
         script.write_text(rendered.stdout)
-        return self.run_in_home("sh", str(script)).stdout
+        done = self.run_in_home("sh", str(script))
+        self.assertEqual(done.returncode, 0, done.stderr)  # an installer that dies prints nothing, and nothing looks like no switch
+        return done.stdout
 
     def assert_stops(self, harness, payload, stops):
         settings = json.loads(self.installed(harness.template))
