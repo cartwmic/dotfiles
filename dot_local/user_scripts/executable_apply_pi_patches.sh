@@ -14,13 +14,27 @@
 # `pi update --extension <source>` for each source in $PI_PATCH_EXTENSIONS (default: that one). A refresh that fails
 # (offline, for example) is a WARN: the installed copy is used and the patch itself says whether it still fits.
 #
+# It also keeps a record beside that marker, patched-versions: one line per installed Pi that has every patch, "<version> <patch> <patch> ...".
+# A version gets its line only after each patch's own --check passed on it, once all of them were applied; a run that skipped (no node, no
+# patches, no Pi) or that has no PI_CHEZMOI_PROFILE (the desktop patches skip themselves) writes none. The pi-patch-guard extension warns when
+# the Pi it runs in has no line, and update_pi.sh does not move Pi to a version without one: exit 0 alone is not proof.
+#
+# update_pi.sh uses this script to try the patches on a Pi that is not live yet: PI_PATCH_HOME is the home folder the patches see and the place
+# for the record and the marker, so a trial leaves the live receipts alone.
+#
 # See: ~/.local/share/chezmoi/dot_local/share/pi-patches/<patch>/README.md
 
 set -eu
 
 SCRIPT_NAME="apply_pi_patches"
 PATCHES_ROOT="${PI_PATCHES_ROOT:-$HOME/.local/share/chezmoi/dot_local/share/pi-patches}"
-FAILURE_MARKER="${PI_PATCH_FAILURE_MARKER:-${XDG_STATE_HOME:-$HOME/.local/state}/pi-patches/failed}"
+if [ -n "${PI_PATCH_HOME:-}" ]; then
+  STATE_DIR="$PI_PATCH_HOME/.local/state/pi-patches"
+else
+  STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/pi-patches"
+fi
+FAILURE_MARKER="${PI_PATCH_FAILURE_MARKER:-$STATE_DIR/failed}"
+VERSION_RECORD="$STATE_DIR/patched-versions"
 
 log() {
   echo "[$SCRIPT_NAME] $1"
@@ -43,13 +57,37 @@ fi
 # One Pi-installed check, the same locator every patch uses (pi-root.mjs). With no Pi, the
 # "applying patch" line is left out, so a skipped patch prints exactly its own notice line.
 # If the check itself cannot run, keep the line; the patches then fail or report as they always did.
-pi_present=$(node --input-type=module -e 'import { pathToFileURL } from "node:url"; const { piCodingAgentRoot } = await import(pathToFileURL(process.argv[1]).href); process.stdout.write(piCodingAgentRoot() ? "yes" : "no");' "$PATCHES_ROOT/pi-root.mjs") || pi_present=unknown
+# It prints Pi's folder and version, or nothing.
+pi_present=yes
+pi_found=$(node --input-type=module -e 'import { readFileSync } from "node:fs"; import { pathToFileURL } from "node:url"; const { piCodingAgentRoot } = await import(pathToFileURL(process.argv[1]).href); const root = piCodingAgentRoot(); if (root) console.log(JSON.parse(readFileSync(root + "/package.json", "utf8")).version + " " + root);' "$PATCHES_ROOT/pi-root.mjs") || pi_present=unknown
+[ -n "$pi_found" ] || [ "$pi_present" = unknown ] || pi_present=no
+pi_version=${pi_found%% *}
+pi_root=${pi_found#* }
+# The real node, not a mise shim: a shim finds no version once PI_PATCH_HOME changes HOME.
+NODE=$(node -p process.execPath)
+
+run_patch() { HOME="${PI_PATCH_HOME:-$HOME}" "$NODE" "$@"; }
+
+# record_version "<patch> <patch> ...": the patches that Pi verified with, or nothing when it does not have them all. Versions that are no
+# longer installed leave the record.
+record_version() {
+  releases=${pi_root%"/$pi_version/node_modules/"*}
+  mkdir -p "$STATE_DIR" && {
+    if [ -f "$VERSION_RECORD" ]; then
+      while read -r version names; do
+        if [ "$version" != "$pi_version" ] && [ -d "$releases/$version" ]; then echo "$version $names"; fi
+      done < "$VERSION_RECORD"
+    fi
+    if [ -n "$1" ]; then echo "$pi_version $1"; fi
+  } > "$VERSION_RECORD.new" && mv -f "$VERSION_RECORD.new" "$VERSION_RECORD"
+}
 
 # Refresh the Pi extensions whose code the patches delegate to. The sources are the exact strings in Pi's settings packages list
 # (.chezmoitemplates/pi_settings_desired), the same on both desktop profiles. Pinned `git:...@sha` sources are not listed here.
 # A new response-visibility checkout cannot recognise a Pi tree that the previous checkout patched (the patch text changes between
 # helper revisions), so when the refresh moves the checkout, the old checkout's own helper first rolls its patch back (old=pre-refresh
-# HEAD, extracted with git archive); the loop below then applies the new one.
+# HEAD, extracted with git archive); the loop below then applies the new one. When the new checkout already recognises the tree there is
+# nothing to roll back, and doing it anyway would leave Pi without the patch for a moment.
 PI_AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 refresh_extension() {
   extension="$1"
@@ -63,7 +101,8 @@ refresh_extension() {
   new=$(git -C "$dir" rev-parse HEAD 2>/dev/null || true)
   case "$extension" in
     */pi-response-visibility)
-      if [ -n "$old" ] && [ "$old" != "$new" ] && [ -f "$PATCHES_ROOT/response-visibility/patch.mjs" ]; then
+      if [ -n "$old" ] && [ "$old" != "$new" ] && [ -f "$PATCHES_ROOT/response-visibility/patch.mjs" ] &&
+        ! node "$PATCHES_ROOT/response-visibility/patch.mjs" --check >/dev/null 2>&1; then
         log "response-visibility helper moved ${old%"${old#???????}"} -> ${new%"${new#???????}"}; rolling back its patch with the old helper first"
         old_dir=$(mktemp -d)
         if git -C "$dir" archive "$old" | tar -x -C "$old_dir" &&
@@ -102,12 +141,31 @@ for patch_dir in "$PATCHES_ROOT"/*/; do
   if [ "$pi_present" != no ]; then
     log "applying patch: $patch_name"
   fi
-  if ! node "$patch_script"; then
+  if ! run_patch "$patch_script"; then
     log_error "patch $patch_name failed — see diagnostic above"
     exit_code=1
     failed_patches="$failed_patches $patch_name"
   fi
 done
+
+# Every patch ran; now ask each one whether it is in place, after all of them, because several edit the same files.
+if [ "$pi_present" = yes ]; then
+  verified=""
+  for patch_dir in "$PATCHES_ROOT"/*/; do
+    [ -f "${patch_dir}patch.mjs" ] || continue
+    patch_name=$(basename "$patch_dir")
+    case " $failed_patches " in *" $patch_name "*) continue ;; esac
+    if run_patch "${patch_dir}patch.mjs" --check >/dev/null; then
+      verified="${verified:+$verified }$patch_name"
+    else
+      log_error "patch $patch_name ran but does not verify — see diagnostic above"
+      exit_code=1
+      failed_patches="$failed_patches $patch_name"
+    fi
+  done
+  if [ "$exit_code" -ne 0 ] || [ -z "${PI_CHEZMOI_PROFILE:-}" ]; then verified=""; fi
+  record_version "$verified" || log "WARN: could not write $VERSION_RECORD"
+fi
 
 if [ "$exit_code" -ne 0 ]; then
   log_error "failed patches:$failed_patches — fix them, then run: mise run apply-pi-patches"
