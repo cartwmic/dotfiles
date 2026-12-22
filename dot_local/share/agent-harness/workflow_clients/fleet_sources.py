@@ -222,11 +222,13 @@ def normalize_workflow_result(raw_json):
 def parse_unsent_fyis(state_md_text):
     """Extract bullet items from `## Unsent FYIs` in STATE.md without mutating it.
 
+    The heading may have words after it, such as `(for next digest)`.
+
     Returns a list of {"id": 8-hex-sha256, "text": normalized-bullet}.
     """
     if not isinstance(state_md_text, str) or not state_md_text.strip():
         return []
-    match = re.search(r"^##\s+Unsent\s+FYIs\s*$\n(.*?)(?=^##\s|\Z)", state_md_text, re.MULTILINE | re.DOTALL | re.IGNORECASE)
+    match = re.search(r"^##\s+Unsent\s+FYIs\b[^\n]*\n(.*?)(?=^##\s|\Z)", state_md_text, re.MULTILINE | re.DOTALL | re.IGNORECASE)
     if not match:
         return []
     items = []

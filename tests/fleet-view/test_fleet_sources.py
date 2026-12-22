@@ -249,6 +249,13 @@ class FleetSourcesPure(unittest.TestCase):
         older = cutoff - datetime.timedelta(microseconds=1)
         self.assertEqual(fs.state_freshness(older.timestamp(), cutoff, NOW), (older, 60, True))
 
+    def test_unsent_fyis_are_read_when_the_heading_has_words_after_it(self):
+        for suffix in ("", " (for next digest)", " (since 2026-12-14 06:00 UTC)", ": since Monday"):
+            with self.subTest(suffix=suffix):
+                text = f"# State\n## Conversations\n- Not this\n## Unsent FYIs{suffix}\n- First\n- Second\n  goes on\n## Next\n- Nor this\n"
+                self.assertEqual([item["text"] for item in fs.parse_unsent_fyis(text)], ["First", "Second goes on"])
+        self.assertEqual(fs.parse_unsent_fyis("## Unsent FYIsmore\n- Other section\n"), [])
+
     def test_format_digest_is_quiet_on_zero_signal_round_trips_header_and_notes_overflow(self):
         import re
         cutoff = NOW - datetime.timedelta(hours=24)
