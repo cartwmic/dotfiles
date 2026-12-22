@@ -1126,6 +1126,28 @@ class Installation(unittest.TestCase):
             (config / name).symlink_to(home / ".gemini/config" / name)
         return fixture, providers
 
+    def test_the_live_check_names_what_the_move_left_and_is_clean_after_the_apply(self):
+        """A machine that still has the old set-ups, rows and files, then this checkout's settings script and the moved table."""
+        fixture, providers = self.t3_home()
+        settings, models, old_file = (fixture.home / path for path in (hp.PROVIDERS, hp.MODELS, ".claude/fleet/seat-lead.json"))
+        moved = models.read_text()
+        old = ("claude-judge", "coordinator", "seat-builder", "seat-computer", "seat-homelab-chat", "seat-lead", "seat-reviewer", "seat-scout")
+        settings.write_text(json.dumps({"providerInstances": {**providers, **{name: {"driver": "claudeAgent", "enabled": True} for name in old}}}))
+        models.write_text(json.dumps({**json.loads(moved), "lead": {"instanceId": "seat-lead"}}))
+        old_file.parent.mkdir(parents=True)
+        old_file.write_text("{}")
+        log = fixture.home / "move.jsonl"
+        result = fixture.live(log, "--require-t3")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual([(f["harness"], f["item"]) for f in json.loads(result.stdout)["failures"]],
+                         [("claude", ".claude/fleet/seat-lead.json"), *((name, "separate set-up") for name in old), ("seat-models", "lead")])
+
+        settings.write_text(fixture.modify(fixture.execute((fixture.source / SETTINGS).read_text()), settings.read_text()))
+        models.write_text(moved)
+        old_file.unlink()  # .chezmoiremove does it on an apply: tests/instances/test_retired_claude_files.py
+        result = fixture.live(log, "--require-t3")
+        self.assertEqual((result.returncode, json.loads(result.stdout)["failures"]), (0, []), result.stderr)
+
     def test_a_missing_antigravity_profile_reaches_the_live_result(self):
         fixture, _ = self.t3_home()
         (fixture.home / AGY_PROFILE).rename(fixture.home / "saved")
