@@ -64,7 +64,7 @@ ALLOWLIST = {
     "dot_local/share/agent-harness/bin/executable_log-probe": "reads the coordinator's logs",
     "dot_local/share/agent-harness/public-text-classes.json": "a private-detail pattern list, not a read",
     "dot_local/share/agent-harness/reviewer-brief.md": "text for reviewers",
-    "dot_local/share/agent-harness/README.md": "documentation",
+    "dot_local/share/agent-harness/README.md.tmpl": "documentation",
     "dot_local/share/agent-alert/core/executable_agent-alert": "still writes coordinator/inbox.jsonl; do not re-route callers until it moves",
     "dot_local/share/agent-alert/README.md": "documentation",
     "dot_local/share/agent-alert/SPEC.md": "documentation",
@@ -79,8 +79,7 @@ ALLOWLIST = {
     "dot_pi/private_agent/extensions/coordinator-helper-gate/README.md": "a coordinator extension",
     "dot_pi/private_agent/extensions/lead-turn-end/config.json.tmpl": "a coordinator extension",
     "dot_pi/private_agent/extensions/lead-turn-end/README.md": "a coordinator extension",
-    # T3 project-path lookup and read-only state files; reads the T3 CLI and runs no coordinator code
-    "dot_local/bin/executable_fleet-view": "names the T3 personal hq project path ~/.local/share/coordinator-workspace for t3 thread list --project; reads T3 and the agent-ops state files (open-items.json, the Coordinator thread id) and runs no coordinator code",
+    "dot_local/share/agent-harness/workflow_clients/fleet_sources.py": "reads statev2.sqlite?mode=ro and local coordinator state files (actions.jsonl, STATE.md) read-only for fleet-view and coordinator-digest; runs no coordinator code and writes nothing",
     # vouch waive checks the owner's answer in the ledger; it opens the file read-only and runs no coordinator code
     "dot_local/share/vouch/vouch/vouch_ledger.py": "vouch waive reads one owner-answered ask from coordinator/ledger.sqlite under the data folder, opened read-only (mode=ro); it runs no coordinator code and writes nothing there",
     "dot_local/share/vouch/vouch/CONTRACT.md": "documents the ledger path vouch_ledger.py reads read-only for vouch waive",

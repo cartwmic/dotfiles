@@ -846,7 +846,7 @@ const Effect = {
 };
 const allCalls = [];
 // Literals and Array keep what they were given, so `returns` can really reject a reply (decodeReply below); Struct is its plain field map.
-const Schema = { Struct: (x) => x, Unknown: 'unknown', String: 'string', Boolean: 'boolean', Number: 'number', Literals: (x) => ({ _lits: x }), NullOr: (x) => x, optionalKey: (x) => ({ _opt: x }), Array: (x) => ({ _arr: x }), Record: (x) => ({ _rec: x }), middlewareEncoding: () => (s) => s };
+const Schema = { Struct: (x) => x, Unknown: 'unknown', String: 'string', Boolean: 'boolean', Number: 'number', Literals: (x) => ({ _lits: x }), NullOr: (x) => x, optionalKey: (x) => ({ _opt: x }), Array: (x) => ({ _arr: x }), Union: (x) => ({ _union: x }), Record: (x) => ({ _rec: x }), middlewareEncoding: () => (s) => s };
 
 let inStep = false;
 const registered = [];
@@ -939,7 +939,7 @@ function checkAgent(name, opts) {
 }
 
 // `returns` is real: T3 decodes the agent's reply against the schema and, on a misfit, asks the agent again twice; after that agent() pauses the run and agent.try() gives `failed`.
-// decodeReply checks a value against the stand-in Schema (a type name, `_lits`, `_arr` or a field map) and throws what does not fit.
+// decodeReply checks a value against the stand-in Schema (a type name, `_lits`, `_union`, `_arr` or a field map) and throws what does not fit.
 function decodeReply(schema, v, where) {
   const fail1 = (m) => { throw new Error(`${where}: ${m}`); };
   if (schema === 'string') { if (typeof v !== 'string') fail1(`expected a string, got ${typeof v}`); return v; }
@@ -947,10 +947,17 @@ function decodeReply(schema, v, where) {
   if (schema === 'number') { if (typeof v !== 'number') fail1('expected a number'); return v; }
   if (schema && schema._lits) { if (!schema._lits.includes(v)) fail1(`expected one of ${JSON.stringify(schema._lits)}, got ${JSON.stringify(v)}`); return v; }
   if (schema && schema._opt !== undefined) { if (v === undefined) return undefined; return decodeReply(schema._opt, v, where); } // Schema.optionalKey: the key may be missing
+  if (schema && schema._union) { // Schema.Union: the first member that fits
+    const misfits = [];
+    for (const member of schema._union) { try { return decodeReply(member, v, where); } catch (err) { misfits.push(err.message); } }
+    fail1(`fits no member of the union (${misfits.join('; ')})`);
+  }
   if (schema && schema._arr) { if (!Array.isArray(v)) fail1('expected an array'); return v.map((x, i) => decodeReply(schema._arr, x, `${where}[${i}]`)); }
   if (schema && schema._rec) { if (!v || typeof v !== 'object' || Array.isArray(v)) fail1('expected a record object'); const out = {}; for (const k of Object.keys(v)) { out[k] = decodeReply(schema._rec.value, v[k], `${where}[${k}]`); } return out; }
   if (schema && typeof schema === 'object') {
     if (!v || typeof v !== 'object' || Array.isArray(v)) fail1(`expected an object, got ${Array.isArray(v) ? 'an array' : typeof v}`);
+    const extra = Object.keys(v).filter((k) => !Object.hasOwn(schema, k)); // T3 refuses a field it was not told about when the agent hands its reply over
+    if (extra.length) fail1(`unexpected ${extra.join(', ')}`);
     const out = {};
     for (const k of Object.keys(schema)) { const d = decodeReply(schema[k], v[k], `${where}.${k}`); if (d !== undefined || !(schema[k] && schema[k]._opt !== undefined)) out[k] = d; }
     return out;
@@ -1027,7 +1034,7 @@ function runAgent(name, opts) {
       value = decodeReply(opts.returns, textToStruct(opts.returns, value), 'reply');
     } catch (err) {
       agentCalls[agentCalls.length - 1].misfit = true;
-      return { outcome: 'failed', reason: `the reply did not match \`returns\` after 2 re-asks: ${err.message}` };
+      return { outcome: 'failed', reason: `the agent's result did not fit: ${err.message}`, thread: { threadId: opts.thread ? opts.thread.threadId : `thr-${++threadSeq}` } };
     }
   }
   const finished = { outcome: 'done', value, thread: { threadId: opts.thread ? opts.thread.threadId : `thr-${++threadSeq}` } };
