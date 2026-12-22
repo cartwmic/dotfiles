@@ -677,6 +677,21 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(row["counts"]["alerts"], 2)
         self.assertNotIn("private detail", json.dumps(row))
 
+    def test_a_note_without_the_fyi_heading_says_so_in_the_digest_and_the_log(self):
+        missing = "**Coordinator notes: not read.** STATE.md has no `## Unsent FYIs` heading."
+        env = dict(self.env, COORDINATOR_DIGEST_NOW="2030-01-01T00:00:00Z")
+        for text, found in (("# State\n## Waiting notes\n- Hidden note\n", False),
+                            ("# State\n## Unsent FYIs (for next digest)\n- None.\n", True)):
+            with self.subTest(text=text):
+                self.state_md.write_text(text)
+                result = inproc.run_script(DIGEST, "--since", "1m", env=env, isolated=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(missing in result.stdout, not found, result.stdout)
+                self.assertEqual("Nothing new since 1m." in result.stdout, found, result.stdout)
+                row = json.loads((self.ops / "decision-cli.jsonl").read_text().splitlines()[-1])
+                self.assertIs(row["state_heading_found"], found)
+                self.assertIs(row["quiet"], found)
+
     def test_note_rounded_to_cutoff_is_displayed_and_logged_as_fresh(self):
         self.state_md.write_text("## Unsent FYIs\n- Boundary note\n")
         cutoff = NOW - datetime.timedelta(minutes=1)

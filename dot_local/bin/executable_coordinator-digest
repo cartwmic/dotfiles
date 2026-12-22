@@ -30,6 +30,7 @@ and duration_ms. LLM mode records t3_exit and t3_reply (status only). Determinis
   state_mtime     UTC ISO-8601 time of STATE.md, or null if unavailable
   state_age_seconds, state_older_than_window   integer age and boolean before-cutoff flag,
                   both null without mtime
+  state_heading_found   false when STATE.md was read and has no "## Unsent FYIs" heading
   quiet           true for the single "Nothing new" line, false for a full digest, null on error
 A quiet digest or failed read displays no FYIs. No digest text is logged or FYI acknowledged.
 """
@@ -206,7 +207,8 @@ def do_deterministic_digest(call, args, fs, now, cutoff):
         source_errors.append("STATE.md: %s" % state_info["error"])
 
     digest = dict(landed=actions["merged"], refused=actions["refused"], closed_leads=closed_leads,
-                  decisions=decisions, alerts=alerts, fyis=state_info["fyis"], state_mtime=state_info["mtime"])
+                  decisions=decisions, alerts=alerts, fyis=state_info["fyis"], state_mtime=state_info["mtime"],
+                  heading_found=state_info["heading_found"])
     quiet = None if source_errors else fs.digest_is_quiet(cutoff, now, **digest)
     notes = [f["id"] for f in state_info["fyis"]]
     ids = {
@@ -229,6 +231,7 @@ def do_deterministic_digest(call, args, fs, now, cutoff):
         state_mtime=mtime_dt.strftime("%Y-%m-%dT%H:%M:%SZ") if mtime_dt is not None else None,
         state_age_seconds=state_age_seconds,
         state_older_than_window=state_older,
+        state_heading_found=state_info["heading_found"],
     )
     if source_errors:
         return fail(call, "could not read digest sources: " + "; ".join(source_errors))
