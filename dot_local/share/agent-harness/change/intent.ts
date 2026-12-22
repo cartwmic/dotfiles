@@ -116,7 +116,7 @@ export type Closeout = {
   intent: string;
   asked: (Result & { words: string })[];
   lines: (Result & { line: string })[];
-  examples: (Result & { example: string; test: string })[];
+  examples: (Result & { example: string; test: string; not_run: string })[];
   friction: string;
 };
 
@@ -126,7 +126,7 @@ export function closeoutTemplate(record: RecordFile): Closeout {
     intent: record.sha256,
     asked: [{ words: "", ...blank }],
     lines: record.lines.map(line => ({ line, ...blank })),
-    examples: (record.examples ?? []).map(example => ({ example, test: "", ...blank })),
+    examples: (record.examples ?? []).map(example => ({ example, test: "", ...blank, not_run: "" })),
     friction: "",
   };
 }
@@ -145,15 +145,22 @@ function sameItems(actual: unknown, expected: string[], field: string): void {
   }
 }
 
-/** Whether the source declares this test: a function (Python, Go, Rust, shell, JS), or test("name") / it("name"). A comment or a longer name does not count. */
-export function declaresTest(source: string, name: string): boolean {
-  const n = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp("^[ \\t]*(?:(?:\\w+[ \\t]+)*(?:def|func|fn|function)[ \\t]+" + n + "(?!\\w)|" + n + "[ \\t]*\\(\\)[ \\t]*\\{|"
-    + "(?:await[ \\t]+)?(?:\\w+\\.)*(?:test|it)(?:\\.\\w+)*\\(\\s*([\"'`])" + n + "\\1)", "m").test(source);
+/** How to run one named test, and the output that says it ran and passed. Zero tests and a skipped test both exit 0, and Node counts a file with no
+ * match as a pass, so the output must name the test. */
+export function namedTest(file: string, name: string): { command: string[]; passed: RegExp } {
+  const literal = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (/\.py$/.test(file) && /^\w+$/.test(name)) {
+    return { command: ["python3", "-B", file, "-v", "-k", "*." + name], passed: /^Ran [1-9]\d* tests? in .*\n\nOK$/m };
+  }
+  if (/\.[cm]?[jt]s$/.test(file)) {
+    return { command: ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "^" + literal(name) + "$", file],
+      passed: new RegExp("^ *ok \\d+ - " + literal(name.replace(/[\\#]/g, "\\$&")) + "$[^]*^# pass [1-9]\\d*$[^]*^# skipped 0\n# todo 0$", "m") };
+  }
+  throw Error("Cannot run " + file + "::" + name + " by name. Say why in not_run");
 }
 
-/** Refuse a gap. `landed` says whether `path::name` is in a test on main. */
-export function checkCloseout(record: RecordFile, input: Closeout, landed: (path: string, name: string) => boolean) {
+/** Refuse a gap. `runTest` runs one test from main and throws unless it ran and passed. */
+export function checkCloseout(record: RecordFile, input: Closeout, runTest: (path: string, name: string) => void) {
   if (input.intent !== record.sha256) throw Error("This closeout is for another intent");
   if (!Array.isArray(input.asked) || !input.asked.length) throw Error("Copy each thing the owner asked for, in the owner's words, into asked");
   for (const part of input.asked) {
@@ -163,21 +170,25 @@ export function checkCloseout(record: RecordFile, input: Closeout, landed: (path
   sameItems(input.lines?.map(row => row.line), record.lines, "lines");
   input.lines.forEach(row => checkResult(row, row.line));
   sameItems(input.examples?.map(row => row.example), record.examples ?? [], "examples");
+  requireText(input.friction, 'friction: one line on what slowed the work, or "none"');
   for (const row of input.examples) {
     checkResult(row, row.example);
     if (!row.proof.trim()) continue;
     const [path, name, extra] = (row.test ?? "").split("::");
     if (!path || !name || extra !== undefined) throw Error("Name the test as path::name for: " + row.example);
-    if (!landed(path, name)) throw Error("No test " + row.test + " on origin/main. Land it, or run git fetch, for: " + row.example);
+    if (row.not_run?.trim()) requireText(row.not_run, "one line of not_run (why its test cannot run here) for: " + row.example);
+    else runTest(path, name);
   }
-  requireText(input.friction, 'friction: one line on what slowed the work, or "none"');
-  const rows = [
-    ...input.asked.map(row => ({ text: row.words, ...row })),
-    ...input.lines.map(row => ({ text: row.line, ...row })),
-    ...input.examples.map(row => ({ text: row.example, ...row })),
-  ];
+  const line = (text: string, row: Result) => (row.proof.trim() ? "Done: " : "NOT DONE: ") + text + "\n  " + (row.proof.trim() || row.not_done.trim());
+  const notRun = input.examples.filter(row => row.proof.trim() && row.not_run?.trim());
   return {
-    notDone: rows.filter(row => row.not_done.trim()).length,
-    report: rows.map(row => (row.proof.trim() ? "Done: " : "NOT DONE: ") + row.text + "\n  " + (row.proof.trim() || row.not_done.trim())),
+    notDone: [...input.asked, ...input.lines, ...input.examples].filter(row => row.not_done.trim()).length,
+    notRun: notRun.length,
+    report: [
+      ...input.asked.map(row => line(row.words, row)),
+      ...input.lines.map(row => line(row.line, row)),
+      ...input.examples.map(row => notRun.includes(row) ? "NOT PROVEN, its test was not run: " + row.example + "\n  Test: " + row.test + "\n  Why it was not run: " + row.not_run.trim() + "\n  Seen by hand: " + row.proof.trim()
+        : line(row.example, row) + (row.proof.trim() && "\n  " + row.test + " ran and passed on main")),
+    ],
   };
 }

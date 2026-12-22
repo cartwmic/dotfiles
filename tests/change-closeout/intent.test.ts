@@ -1,7 +1,11 @@
-// The pure checks in change/intent.ts: the examples an intent carries, the closeout form, what a closeout refuses, and which lines declare a test.
+// The pure checks in change/intent.ts: the examples an intent carries, the closeout form, what a closeout refuses, and how one named test is run.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { checkCloseout, closeoutTemplate, declaresTest, hashIntent } from "../../dot_local/share/agent-harness/change/intent.ts";
+import { checkCloseout, closeoutTemplate, hashIntent, namedTest } from "../../dot_local/share/agent-harness/change/intent.ts";
 import type { Closeout, Intent, RecordFile } from "../../dot_local/share/agent-harness/change/intent.ts";
 
 const EXAMPLES = ["You can ask for a refund by text.", "You see the refund date."];
@@ -11,7 +15,7 @@ const INTENT: Intent = {
 };
 const RECORD: RecordFile = { ...INTENT, sha256: hashIntent(INTENT), card: "" };
 const LANDED = ["test_refund.py::test_text", "test_refund.py::test_date"];
-const landed = (path: string, name: string) => LANDED.includes(path + "::" + name);
+const landed = (path: string, name: string) => { if (!LANDED.includes(path + "::" + name)) throw Error("did not run and pass: " + name); };
 
 function filled(): Closeout {
   const out = closeoutTemplate(RECORD);
@@ -34,7 +38,7 @@ test("the form repeats the intent and leaves every answer empty", () => {
   const blank = { proof: "", not_done: "" };
   assert.deepEqual(closeoutTemplate(RECORD), {
     intent: RECORD.sha256, asked: [{ words: "", ...blank }], lines: [{ line: "1. Refunds by text.", ...blank }],
-    examples: EXAMPLES.map(example => ({ example, test: "", ...blank })), friction: "",
+    examples: EXAMPLES.map(example => ({ example, test: "", ...blank, not_run: "" })), friction: "",
   });
   const { examples: _, ...before } = RECORD;
   assert.deepEqual(closeoutTemplate(before).examples, []);
@@ -42,10 +46,10 @@ test("the form repeats the intent and leaves every answer empty", () => {
 
 test("a full closeout reports every row", () => {
   const out = filled();
-  assert.deepEqual(checkCloseout(RECORD, out, landed), { notDone: 0, report: [
+  assert.deepEqual(checkCloseout(RECORD, out, landed), { notDone: 0, notRun: 0, report: [
     "Done: let me text for a refund\n  Sent a text, got the refund",
     "Done: 1. Refunds by text.\n  Sent a text, got the refund",
-    ...EXAMPLES.map(example => "Done: " + example + "\n  Read the reply"),
+    ...EXAMPLES.map((example, i) => "Done: " + example + "\n  Read the reply\n  " + LANDED[i] + " ran and passed on main"),
   ] });
 });
 
@@ -71,7 +75,8 @@ const GAPS: [string, (out: Closeout) => unknown][] = [
   ["path::name", out => { out.examples[0].test = ""; }],
   ["path::name", out => { out.examples[0].test = "test_refund.py"; }],
   ["path::name", out => { out.examples[0].test = "test_refund.py::Dates::test_date"; }],
-  ["No test test_refund.py::test_gone on origin/main", out => { out.examples[0].test = "test_refund.py::test_gone"; }],
+  ["did not run and pass: test_gone", out => { out.examples[0].test = "test_refund.py::test_gone"; }],
+  ["one line of not_run", out => { out.examples[0].not_run = "two\nlines"; }],
   ["friction", out => { out.friction = " "; }],
   ["another intent", out => { out.intent = "0".repeat(64); }],
 ];
@@ -83,39 +88,55 @@ test("a closeout with a gap is refused", () => {
   }
 });
 
-const DECLARED: [string, string, string][] = [
-  ["Python", "def test_text(): pass", "test_text"],
-  ["Python, async in a class", "class Dates:\n    async def test_date(self): pass", "test_date"],
-  ["Go", "func TestRefund(t *testing.T) {", "TestRefund"],
-  ["Rust", "#[test]\nfn refunds_by_text() {", "refunds_by_text"],
-  ["Rust, public and async", "    pub async fn refunds_by_text() {", "refunds_by_text"],
-  ["shell", "test_refund() {", "test_refund"],
-  ["shell, spaced", "test_refund () {", "test_refund"],
-  ["function keyword", "function test_refund {", "test_refund"],
-  ["function keyword, exported", "export async function testRefund() {", "testRefund"],
-  ["JavaScript test", 'test("shows the date", () => {});', "shows the date"],
-  ["JavaScript it, single quotes", "  it('shows the date', () => {});", "shows the date"],
-  ["JavaScript test, backquotes, next line", "test(\n  `shows the date`, () => {});", "shows the date"],
-  ["JavaScript modifier and await", 'await t.test.only("shows the date", () => {});', "shows the date"],
-  ["a name with pattern characters", 'it("costs $5 (or more)?", () => {});', "costs $5 (or more)?"],
+const TESTS: Record<string, string> = {
+  "a.test.ts": `import { describe, it, test } from "node:test";
+test("costs $5 (or #1)?", () => {});
+describe("group", () => { it("nested", () => {}); });
+test("fails", () => { throw Error("no"); });
+test.skip("skipped", () => {});
+test("skips itself", t => t.skip("later"));
+test.todo("planned");
+describe("only skipped inside", () => { it.skip("x", () => {}); });
+/*
+test("commented", () => {});
+*/
+`,
+  "test_a.py": `import unittest
+class A(unittest.TestCase):
+    def test_text(self): pass
+    def test_fails(self): self.fail()
+    @unittest.skip("no")
+    def test_skipped(self): pass
+    @unittest.expectedFailure
+    def test_known_bad(self): self.fail()
+    # def test_commented(self): pass
+unittest.main()
+`,
+};
+const RUNS: [string, string[], string[]][] = [
+  ["a.test.ts", ["costs $5 (or #1)?", "nested"], ["fails", "skipped", "skips itself", "planned", "only skipped inside", "commented", "gone", "nest", "costs ."]],
+  ["test_a.py", ["test_text"], ["test_fails", "test_skipped", "test_known_bad", "test_commented", "test_gone", "test_te", "text"]],
 ];
-test("each supported form declares a test", () => {
-  for (const [form, source, name] of DECLARED) assert.equal(declaresTest("// first line\n" + source + "\n", name), true, form);
+test("only a test that ran, passed and was not skipped counts", () => {
+  const dir = mkdtempSync(join(tmpdir(), "named-test-"));
+  try {
+    for (const [file, source] of Object.entries(TESTS)) writeFileSync(join(dir, file), source);
+    for (const [file, good, bad] of RUNS) {
+      for (const name of [...good, ...bad]) {
+        const { command: [bin, ...args], passed } = namedTest(file, name);
+        const { status, stdout, stderr } = spawnSync(bin, args, { cwd: dir, encoding: "utf8", env: { ...process.env, NODE_TEST_CONTEXT: undefined } });
+        assert.equal(status === 0 && passed.test(stdout + "\n" + stderr), good.includes(name), file + "::" + name + "\n" + stdout + stderr);
+      }
+    }
+  } finally { rmSync(dir, { recursive: true }); }
 });
 
-const NOT_DECLARED: [string, string, string][] = [
-  ["the start of a longer name", "def test_text(): pass", "test_te"],
-  ["the end of a longer name", "def test_text(): pass", "text"],
-  ["a longer Go name", "func TestRefundDate(t *testing.T) {", "TestRefund"],
-  ["a longer shell name", "my_test_refund() {", "test_refund"],
-  ["part of a JavaScript title", 'it("shows the date", () => {});', "shows"],
-  ["a Python comment", "# test_text: def test_text() comes later", "test_text"],
-  ["a commented Python test", "# def test_text(): pass", "test_text"],
-  ["a commented JavaScript test", '// test("is planned", () => {});', "is planned"],
-  ["a call", "test_refund\ntest_text()", "test_text"],
-  ["another JavaScript call", 'describe("shows the date", () => {});', "shows the date"],
-  ["a pattern", 'it("costs 5", () => {});', "costs ."],
-];
-test("a comment, a call or a similar name declares no test", () => {
-  for (const [form, source, name] of NOT_DECLARED) assert.equal(declaresTest(source + "\n", name), false, form);
+test("a test this command cannot run by name needs not_run", () => {
+  for (const file of ["refund_test.go", "test_refund.sh"]) assert.throws(() => namedTest(file, "TestRefund"), /not_run/);
+  assert.throws(() => namedTest("test_a.py", "*"), /not_run/);
+  const out = filled();
+  Object.assign(out.examples[0], { test: "refund_test.go::TestRefund", not_run: "needs the live phone line" });
+  const { notDone, notRun, report } = checkCloseout(RECORD, out, landed);
+  assert.deepEqual([notDone, notRun], [0, 1]);
+  assert.equal(report[2], "NOT PROVEN, its test was not run: You can ask for a refund by text.\n  Test: refund_test.go::TestRefund\n  Why it was not run: needs the live phone line\n  Seen by hand: Read the reply");
 });

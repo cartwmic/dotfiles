@@ -52,28 +52,41 @@ undeclared exceptions.
 ## Closing out
 
 When the last PR for an intent is live, run `change closeout intent.json` from
-the repository checkout. The first run writes a form named for the intent,
-`closeout-<first 12 of the sha256>.json`. Fill it in and run the command again.
+a checkout of the intent's repository. The first run writes a form and prints
+its path: `coordinator/closeouts/<sha256>.json` in the state folder, outside
+the checkout, because it holds the owner's words. Fill it in and run the
+command again.
 
 | Field | Required value |
 | --- | --- |
 | `asked` | Each thing the owner asked for, as `words` copied from the owner's own messages |
 | `lines`, `examples` | Prefilled from the intent, in order |
-| `test` | For each example shown working, `path::name` of its test, declared in that file on `origin/main` |
+| `test` | For each example shown working, `path::name` of its test on `origin/main` |
+| `not_run` | Empty, or why that test cannot run here |
 | `proof` or `not_done` | On every row, exactly one: what was seen working, or why it was not done and where it went |
 | `friction` | One line on what slowed the work, or `none` |
 
-The command refuses an unfilled row, a changed line or example, a test that is
-not declared on `origin/main` and a second closeout of the same intent. When
-git itself fails it refuses with git's own error. It does not notice an ask
-that was left out of `asked`: copying every one is up to the lead. Whether a
-proof is true is for the lead and the owner.
+The command runs each named test once in a clean copy of `origin/main`. It
+counts only if it ran, passed and was not skipped; no matching test is a
+refusal. It can run a Python file that calls `unittest.main()` and a file of
+Node tests. For any other test, and one that needs a browser, a live system or
+another computer, write the reason in `not_run`: the report lists that example
+as not proven, with the test and the reason, and never as done. Whether a test proves its sentence is for the reviewer
+of its PR.
 
-It prints the report, sends the friction line to `agent-report`, the one log
-every repository shares (`agent-harness/agent-reports.jsonl`, stage
-`closeout`), and last keeps the record under
-`coordinator/closeouts/<sha256>.json`. If it is stopped before that, run it
-again: a friction line already in the log is not sent twice.
+The command refuses a checkout of another repository, an unfilled row, a
+changed line or example, and a second closeout of the same intent. When git
+itself fails it refuses with git's own error. It does not notice an ask that
+was left out of `asked`: copying every one is up to the lead. Whether a proof
+is true is for the lead and the owner.
+
+It then sends one line to `agent-report`, the one log every repository shares
+(`agent-harness/agent-reports.jsonl`, stage `closeout`): the repository and
+the friction, or `none`. That line is what closes the intent. The command looks
+for it afterwards, so a log that is switched off or cannot be written leaves
+the intent open. If it is stopped at any point, run it again. Two closeouts at
+the same moment cannot both log: the second is refused. Last, it prints the
+report.
 
 An ask the owner finds dropped is logged with
 `agent-report <Plane key> dropped-ask owner "<words>"`. One such row is the

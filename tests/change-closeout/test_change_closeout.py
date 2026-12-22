@@ -17,31 +17,41 @@ EXAMPLES = ["You can ask for a refund by text.", "You see the refund date."]
 
 
 class ChangeCloseout(unittest.TestCase):
-    def setUp(self):
-        self.dir = Path(tempfile.mkdtemp(prefix="change-closeout-test-"))
-        self.addCleanup(shutil.rmtree, self.dir, True)
-        self.bin = self.dir / ".local/bin"
-        self.bin.mkdir(parents=True)
+    @classmethod
+    def setUpClass(cls):
+        """One home with the commands and one repository; each test works in its own copy."""
+        cls.base = Path(tempfile.mkdtemp(prefix="change-closeout-base-"))
+        cls.addClassCleanup(shutil.rmtree, cls.base, True)
+        cls.place(cls, cls.base)
+        cls.bin.mkdir(parents=True)
         for name in ("change", "agent-report", "agent-refuse"):
-            shutil.copy2(ROOT / f"dot_local/bin/executable_{name}", self.bin / name)
-        kit = self.dir / "kit-bin"  # the agent-kit wrapper comes first on PATH and must pass each command on
+            shutil.copy2(ROOT / f"dot_local/bin/executable_{name}", cls.bin / name)
+        kit = cls.base / "kit-bin"  # the agent-kit wrapper comes first on PATH and must pass each command on
         kit.mkdir()
         shutil.copy2(ROOT / "dot_local/share/agent-kit/bin/executable_change", kit / "change")
         (kit / "change").chmod(0o755)  # chezmoi sets this from the executable_ prefix; the source file does not have it
-        harness = self.dir / ".local/share/agent-harness"
+        harness = cls.base / ".local/share/agent-harness"
         harness.parent.mkdir()
         harness.symlink_to(ROOT / "dot_local/share/agent-harness")
-        self.repo = self.dir / "repo"
-        self.repo.mkdir()
-        self.state = self.dir / "state"
-        self.env = {"PATH": f"{kit}:{self.bin}:{os.environ['PATH']}", "HOME": str(self.dir), "XDG_STATE_HOME": str(self.state),
+        cls.repo.mkdir()
+        cls.git(cls, "init", "-q")
+        cls.git(cls, "remote", "add", "origin", "https://github.com/cartwmic/scratch.git")
+        (cls.repo / "test_refund.py").write_text("import unittest\nclass Refund(unittest.TestCase):\n    def test_text(self): pass\n    def test_date(self): pass\nunittest.main()\n")
+        (cls.repo / "refund.test.ts").write_text('import { test } from "node:test";\ntest("shows the refund date", () => {});\n/*\ntest("is planned", () => {});\n*/\n')
+        cls.git(cls, "add", ".")
+        cls.git(cls, "commit", "-qm", "tests")
+
+    def setUp(self):
+        home = Path(tempfile.mkdtemp(prefix="change-closeout-test-"))
+        self.addCleanup(shutil.rmtree, home, True)
+        shutil.copytree(self.base, home, symlinks=True, dirs_exist_ok=True)
+        self.place(home)
+
+    def place(self, home):
+        self.dir, self.bin, self.repo, self.state = home, home / ".local/bin", home / "repo", home / "state"
+        self.env = {"PATH": f"{home}/kit-bin:{self.bin}:{os.environ['PATH']}", "HOME": str(home), "XDG_STATE_HOME": str(self.state),
                     "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
                     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
-        self.git("init", "-q")
-        (self.repo / "test_refund.py").write_text("def test_text(): pass\nclass Dates:\n    async def test_date(self): pass\n# test_planned: def test_planned() comes later\n")
-        (self.repo / "refund.test.ts").write_text('  it("shows the refund date", () => {});\n// test("is planned", () => {});\n')
-        self.git("add", ".")
-        self.git("commit", "-qm", "tests")
 
     def git(self, *args):
         subprocess.run(["git", *args], cwd=self.repo, env=self.env, check=True, capture_output=True, timeout=30)
@@ -71,10 +81,10 @@ class ChangeCloseout(unittest.TestCase):
         self.save("intent.json", {key: value for key, value in record.items() if value is not None})
 
     def closed_intent(self, source="owner-1"):
-        """An intent and its filled form: returns the form's file name and its content."""
+        """An intent and its filled form: returns what the form says."""
         self.intent(source=source)
         self.change("intent")
-        self.assertIn(self.form(), self.change("closeout"))
+        self.assertIn(str(self.form()), self.change("closeout"))
         out = self.read(self.form())
         out["asked"] = [{"words": "let me text for a refund", "proof": "Sent a text, got the refund", "not_done": ""}]
         out["lines"][0]["proof"] = "Sent a text, got the refund"
@@ -85,7 +95,8 @@ class ChangeCloseout(unittest.TestCase):
         return out
 
     def form(self):
-        return "closeout-%s.json" % self.read("intent.json")["sha256"][:12]
+        """Outside the checkout, because it holds the owner's words."""
+        return self.state / "coordinator/closeouts" / (self.read("intent.json")["sha256"] + ".json")
 
     def friction(self):
         return [(row["run"], row["stage"], row["message"]) for row in self.rows("agent-harness/agent-reports.jsonl")]
@@ -122,48 +133,79 @@ class ChangeCloseout(unittest.TestCase):
             self.assertIn("already closed out", self.change("closeout", ok=False))
             self.assertEqual(self.friction()[-1], (out["intent"], "closeout", "cartwmic/scratch: the refund sandbox was down"))
         self.assertEqual(len(self.friction()), 2)
+        self.assertEqual(sorted(path.name for path in self.repo.iterdir()), [".git", "intent.json", "refund.test.ts", "test_refund.py"])
         closed = [row for row in self.rows("coordinator/actions.jsonl") if row["action"] == "change-closeout"]
         self.assertEqual([row["outcome"] for row in closed], ["ok", "ok", "refused"] * 2)
         self.assertEqual(closed[1]["not_done"], 1)
 
-    def test_a_closeout_killed_around_its_friction_line_is_finished_by_a_retry(self):
+    def test_a_closeout_killed_around_its_log_line_can_be_run_again(self):
         self.land()
         report = self.bin / "agent-report"
         real = report.read_text()
         shutil.copy2(report, self.bin / "real-report")
-        for n, kill in enumerate(("kill -9 $PPID", '"${0%/*}/real-report" "$@"; kill -9 $PPID')):  # before the line is logged, and after it
-            with self.subTest(kill):
-                out = self.closed_intent("owner-%d" % n)
+        for source, kill in (("before the line", "kill -9 $PPID"), ("after the line", '"${0%/*}/real-report" "$@"; kill -9 $PPID')):
+            with self.subTest(source):
+                out = self.closed_intent(source)
                 report.write_text("#!/bin/sh\n" + kill + "\n")
                 killed = subprocess.run(["change", "closeout"], cwd=self.repo, env=self.env, capture_output=True, timeout=60)
                 self.assertNotIn(killed.returncode, (0, 1))
-                self.assertEqual(len(self.friction()), 2 * n)
                 report.write_text(real)
-                self.assertIn("Not done: 0", self.change("closeout"))
-                self.assertEqual([run for run, *_ in self.friction()].count(out["intent"]), 1)
+                if source == "before the line":
+                    self.assertIn("Not done: 0", self.change("closeout"))
                 self.assertIn("already closed out", self.change("closeout", ok=False))
+                self.assertEqual([run for run, *_ in self.friction()].count(out["intent"]), 1)
+
+    def test_a_second_closeout_at_the_same_moment_is_refused(self):
+        self.land()
+        self.closed_intent()
+        shutil.copy2(self.bin / "agent-report", self.bin / "real-report")
+        # the second closeout runs in full while the first one is about to log; only the first may do so
+        (self.bin / "agent-report").write_text('#!/bin/sh\ncp "${0%/*}/real-report" "$0.new"; mv "$0.new" "$0"\nchange closeout > "$HOME/second" 2>&1\nexec "${0%/*}/real-report" "$@"\n')
+        self.assertIn("Not done: 0", self.change("closeout"))
+        self.assertIn("Another closeout is running", (self.dir / "second").read_text())
+        self.assertEqual(len(self.friction()), 1)
+
+    def test_a_checkout_of_another_repository_is_refused(self):
+        self.land()
+        self.closed_intent()
+        self.git("remote", "set-url", "origin", "git@github.com:cartwmic/other.git")
+        self.assertIn("This intent is for cartwmic/scratch and this checkout is cartwmic/other", self.change("closeout", ok=False))
+        self.assertEqual(self.friction(), [])
+        self.git("remote", "set-url", "origin", "git@github.com:Cartwmic/scratch.git")
+        self.assertIn("Not done: 0", self.change("closeout"))
 
     def test_a_missing_test_and_a_git_failure_are_told_apart(self):
         out = self.closed_intent()
-        self.assertIn("git ls-tree failed: fatal: Not a valid object name origin/main", self.change("closeout", ok=False))
-        self.assertIn("Not a valid object name origin/main", self.rows("coordinator/actions.jsonl")[-1]["reason"])
+        self.assertIn("git cat-file failed: fatal: invalid object name 'origin/main'", self.change("closeout", ok=False))
+        self.assertIn("invalid object name 'origin/main'", self.rows("coordinator/actions.jsonl")[-1]["reason"])
         self.land()
-        for test in ("gone.py::test_text", "refund.test.ts::is planned"):
+        (self.repo / "later.py").write_text((self.repo / "test_refund.py").read_text())  # passes here, but is not on main
+        for test, message in (("later.py::test_text", "path 'later.py' exists on disk, but not in 'origin/main'"),
+                              (str(self.repo / "later.py") + "::test_text", "git cat-file failed"),
+                              ("refund.test.ts::is planned", "refund.test.ts::is planned did not run and pass on origin/main")):
             out["examples"][1]["test"] = test
             self.save(self.form(), out)
-            self.assertIn("No test " + test + " on origin/main", self.change("closeout", ok=False))
+            self.assertIn(message, self.change("closeout", ok=False))
         self.assertEqual(self.friction(), [])
         out["examples"][1]["test"] = "refund.test.ts::shows the refund date"
         self.save(self.form(), out)
-        self.assertIn("Not done: 0", self.change("closeout"))
+        self.assertIn("refund.test.ts::shows the refund date ran and passed on main", self.change("closeout"))
+        copies = subprocess.run(["git", "worktree", "list"], cwd=self.repo, env=self.env, capture_output=True, text=True).stdout
+        self.assertEqual(len(copies.splitlines()), 1, copies)
 
-    def test_a_closeout_whose_friction_cannot_be_logged_is_not_kept(self):
-        self.closed_intent()
+    def test_a_closeout_that_logs_nothing_stays_open(self):
+        out = self.closed_intent()
+        out["friction"] = "none"
+        self.save(self.form(), out)
         self.land()
-        (self.state / "agent-harness").mkdir()
-        (self.state / "agent-harness/agent-reports.jsonl").symlink_to(self.dir / "missing/log")
-        self.assertIn("agent-report", self.change("closeout", ok=False))
-        self.assertFalse((self.state / "coordinator/closeouts").exists())
+        logs = self.state / "agent-harness"
+        logs.mkdir()
+        for block, message in ((logs / "agent-report.off", "agent-report wrote no line"), (logs / "agent-reports.jsonl", "agent-report")):
+            block.symlink_to(self.dir / "repo" if block.suffix == ".off" else self.dir / "missing/log")
+            self.assertIn(message, self.change("closeout", ok=False))
+            block.unlink()
+        self.assertIn("Not done: 0", self.change("closeout"))
+        self.assertEqual(self.friction(), [(out["intent"], "closeout", "cartwmic/scratch: none")])
 
 
 if __name__ == "__main__":
