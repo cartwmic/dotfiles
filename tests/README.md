@@ -93,6 +93,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/fleet-view/` | `fleet-view`, the "What's moving?" list, against a stand-in `t3` command: the five parts in order, the join of runs to lead threads by id, the Plane key, the closed window, the log row, and what a failed read does. |
 | `tests/git-credential/` | The `git-credential-gitea-op` credential helper for the Gitea server. |
 | `tests/golden-effects/` | Golden effect logs (`work-mac.jsonl`, `work-mode.jsonl`) that `scripts/golden-effects.py` compares against; no test files. |
+| `tests/guard-deadline/` | A safety check that hangs refuses the call in each of the five agent apps, a slow one still passes, every limit is longer than the ones inside it, and the guard log names each time-out. The README's stop and repair commands are refused to an agent in all five. `test_live.py` shows it in the real Claude Code, Codex, Pi and Antigravity; it is skipped unless `GUARD_DEADLINE_LIVE=1`. |
 | `tests/harness-parity/` | Compare installed instructions, skills, seat briefs and hook wiring across five harnesses. Check T3 provider bindings, seat settings and scout write restrictions. |
 | `tests/heavy-gate/` | Black-box tests for dot_local/bin/executable_heavy-gate. |
 | `tests/hill-climb/` | The hill-climb skill's scripts and their performance guards. |

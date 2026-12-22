@@ -9,7 +9,7 @@ Answer, always one JSON object on stdout and exit 0:
   refused                       {"decision": "deny", "reason": <the guard's message>}
   a run_command that passes     {"decision": "allow"}
   anything else that passes     {}: no decision, so agy's own approval rules still apply to a write, a read or an MCP call.
-Like antigravity_guard.py beside it, it lets a call run that it cannot read: garbage input, a missing hook or an error here.
+A hook still running after GUARD_LIMIT_S is a refusal. Like antigravity_guard.py beside it, it lets a call run that it cannot read: garbage input, a missing hook or an error here.
 
 The mapping covers the tools seen in real sessions (agy 1.6.1): run_command, write_file, edit_file, read_file, call_mcp_tool, and
 mcp_<server>_<tool>, the form of a server that T3 hands to the session. The program also names browser tools of its own. No real session was seen
@@ -18,10 +18,12 @@ from every other profile.
 """
 import json
 import os
+import runpy
 import subprocess
 import sys
 
 HOOK = "browse_only_hook.py"
+GUARD_LIMIT_S = 25  # longer than the hook's own 15 s, for one that is slow to start
 FILE_TOOLS = {"write_file": "Write", "edit_file": "Edit", "read_file": "Read"}
 BROWSER_TOOLS = frozenset("""
     browser_subagent invoke_browser_subagent open_browser_url read_browser_page list_browser_pages execute_browser_javascript capture_browser_screenshot
@@ -67,10 +69,14 @@ def core_payload(name, args, cwd=None):
 def refusal(call, cwd):
     """The shared guard's message when it refuses the call, else None."""
     payload = core_payload(call["name"], call.get("args"), cwd)
-    hook = os.path.join(os.path.dirname(os.path.abspath(__file__)), HOOK)
+    here = os.path.dirname(os.path.abspath(__file__))
+    hook = os.path.join(here, HOOK)
     if payload is None or not os.path.isfile(hook):
         return None  # python exits 2 for a file it cannot open, which would read as a refusal
-    result = subprocess.run([sys.executable, "-I", "-X", "pycache_prefix=/var/empty", hook, "--harness", "antigravity"], input=json.dumps(payload), capture_output=True, text=True, timeout=20)
+    try:
+        result = subprocess.run([sys.executable, "-I", "-X", "pycache_prefix=/var/empty", hook, "--harness", "antigravity"], input=json.dumps(payload), capture_output=True, text=True, timeout=GUARD_LIMIT_S)
+    except subprocess.TimeoutExpired:
+        return runpy.run_path(os.path.join(here, "guard_deadline.py"))["expired"]("browse-only check", GUARD_LIMIT_S, "antigravity")
     return result.stderr.strip() if result.returncode == 2 else None
 
 
