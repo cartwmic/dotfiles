@@ -295,9 +295,13 @@ function pruneFailures(alerted: Alerted, now: number): void {
 
 // A run whose notice went to nobody. It may be waiting unseen.
 const isLostNotice = (row: Record<string, unknown>): boolean => row.outcome === "notify-thread-failed" || (row.stage === "ask-owner" && row.outcome === "notify-failed");
+const CLEAR_STALLED = "coordinator-clear-stalled-failed";
 // What makes two failure rows the same failure: workflow, stage, outcome and detail, with no time and no run. A row with no detail therefore matches every run of that workflow with the same stage and outcome.
-// A lost notice also has its run: each run waits on its own, so telling one must not hide another.
-const failureKey = (row: Record<string, unknown>): string => `${row.workflow ?? ""}|${row.stage ?? ""}|${row.outcome ?? ""}|${row.detail ?? ""}${isLostNotice(row) ? `|${row.run ?? ""}` : ""}`;
+// Two kinds are told to the Coordinator and have a name that lasts, so their detail (an error text, a count) is left out: a lost notice is its run and question, since each run waits on its own; a stuck clear is one thing.
+const failureKey = (row: Record<string, unknown>): string => {
+  const what = isLostNotice(row) ? `${row.run ?? ""}|${row["ask"] ?? ""}` : row.outcome === CLEAR_STALLED ? "" : row.detail ?? "";
+  return `${row.workflow ?? ""}|${row.stage ?? ""}|${row.outcome ?? ""}|${what}`;
+};
 // With `once`, a row already counted by an earlier scan (its key is in `alerted.rows`) is skipped, so the overlap between two scans does not count it twice.
 function scanJsonl(file: string, cutoff: number, isCandidate: (row: Record<string, unknown>) => boolean, describe: (row: Record<string, unknown>) => string, once?: { alerted: Alerted; prefix: string; repeatKey?: (row: Record<string, unknown>) => string }): { count: number; details: string[]; failureIds: string[] } {
   let count = 0;
@@ -436,6 +440,8 @@ interface DeliveryRecord {
   cutCounted?: boolean;
   // The items the notice names (a liveness flag, a main escalation, or a stuck-work line): how a driver matches the notice to its items.
   items?: string[];
+  // How it was sent. Absent on a record from before this field.
+  route?: SendResult["route"];
   // Set only on a Watchdog send that exited 130: the exit code, and the one read-back at the saved destination ("off" when read-back is disabled). Absent on every other send.
   exitCode?: number;
   readback?: "confirmed" | "pending" | "incomplete" | "off";
@@ -640,7 +646,8 @@ function scanIncompleteApprovals(raw: string, host: string, entries: string[], a
 
 // The watchdog's own entry is the one nobody else watches: when it is enabled on this host but incomplete, the watchdog does not run its scans, but it still says so, once (the same alert, the same dedupe).
 // It reads and alerts only: nothing else it would do runs.
-function scanOwnIncompleteApproval(): Candidates {
+// Its notice is read back like any other, or a watchdog that stopped could go unseen.
+async function scanOwnIncompleteApproval(): Promise<Candidates> {
   const found = emptyCandidates();
   try {
     const raw = fs.readFileSync(approvalsPath(), "utf8");
@@ -656,6 +663,7 @@ function scanOwnIncompleteApproval(): Candidates {
   } catch {
     // no readable approvals file: nothing to alert about
   }
+  if (!watchdogCheckOff("STEWARD_WATCHDOG_READBACK")) await readbackPass(found, readAlerted(commonPaths().alertedPath).deliveries ?? [], undefined);
   return found;
 }
 
@@ -1648,6 +1656,7 @@ function mutateDeliveries(file: string, fn: (list: DeliveryRecord[]) => void): v
 }
 
 // Later scans: each pending send is read back. Not confirmed after 30 minutes: log readback-failed, count it, and retry once with a fresh marker.
+// A notice about stopped work ends in one of three ways: it is seen, the work is no longer stopped, or it is told again (the retry, then the owner's card). It is never dropped for its age.
 async function readbackPass(found: Candidates, deliveries: DeliveryRecord[], unresolved: ReadonlySet<string> | undefined): Promise<void> {
   const p = commonPaths();
   const now = watchdogNow();
@@ -1662,7 +1671,7 @@ async function readbackPass(found: Candidates, deliveries: DeliveryRecord[], unr
       }
     });
     // Older relay sends waited for a receipt from a thread in another environment.
-    if (d.anchor === "unknown" && isRelayTarget(d.dest)) {
+    if (d.route === undefined && d.anchor === "unknown" && isRelayTarget(d.dest)) {
       set("superseded");
       appendWorkflowLog("watchdog-hourly", "superseded", "relay destination cannot be read back locally", { action: "watchdog-readback", kind: d.kind, marker: d.marker });
       continue;
@@ -1670,8 +1679,10 @@ async function readbackPass(found: Candidates, deliveries: DeliveryRecord[], unr
     // Old delivery records can outlive their scan, or refer to a park that has since been confirmed.
     const retired = !WATCHDOG_KINDS.has(d.kind) && d.kind !== "coordinator-reply";
     const tracksLiveness = d.kind === "liveness" || d.kind === "main-escalation";
-    const resolved = tracksLiveness && unresolved !== undefined && d.items?.length && d.items.every(id => !unresolved.has(id));
-    const expired = !tracksLiveness && now - d.sentAt >= DELIVERY_KEEP_MS;
+    const items = d.items ?? [];
+    const standing = tracksLiveness && unresolved !== undefined ? items.filter((id) => unresolved.has(id)) : items;
+    const resolved = items.length > 0 && standing.length === 0;
+    const expired = !tracksLiveness && !STOPPED_WORK_KINDS.has(d.kind) && now - d.sentAt >= DELIVERY_KEEP_MS;
     if (retired || resolved || expired) {
       set("superseded");
       appendWorkflowLog("watchdog-hourly", "superseded", d.marker, { action: "watchdog-readback", kind: d.kind });
@@ -1696,10 +1707,11 @@ async function readbackPass(found: Candidates, deliveries: DeliveryRecord[], unr
       // A card's own missing receipt is diagnostic only. Retrying it would wake a quiet Coordinator.
       if (d.kind === "watchdog-alert") continue;
       const again = d.attempt === 1 && d.body !== "";
-      // Nobody looks at a stuck-work line again before the retry, so the text says how old it is. A liveness notice whose flags are gone was dropped above.
-      const body = d.kind === "stuck-work" ? `First sent ${new Date(d.sentAt).toISOString()} and not confirmed, so this may have cleared since.\n${d.body}` : d.body;
-      const retried = again && (await deliverNotice(d.kind, d.dest, body, 2, { items: d.items ?? [] })).ok;
-      if (!retried) noteLostNotice(found, d.kind, d.items ?? []);
+      // Nobody looks at a stuck-work line again before the retry, so the text says how old it is. A liveness item is looked at in every scan, so the text names those that cleared.
+      const cleared = items.filter((id) => !standing.includes(id));
+      const age = !STOPPED_WORK_KINDS.has(d.kind) ? "" : `First sent ${new Date(d.sentAt).toISOString()} and not confirmed, so this may have cleared since.\n${cleared.length > 0 ? `No longer stalled: ${cleared.join(", ")}.\n` : ""}`;
+      const retried = again && (await deliverNotice(d.kind, d.dest, `${age}${d.body}`, 2, { items: standing })).ok;
+      if (!retried) noteLostNotice(found, d.kind, standing);
     }
   }
 }
@@ -1802,7 +1814,7 @@ async function deliverNotice(kind: string, dest: string, text: string, attempt =
   const res: SendResult = confirmed ? { ...sent, ok: true, detail: "t3 exit 130; delivery confirmed by read-back" } : sent;
   const outcome: DeliveryRecord["outcome"] = confirmed ? "confirmed" : !res.ok ? "not-sent" : localReadback ? "pending" : "sent";
   mutateDeliveries(p.alertedPath, (list) => {
-    list.push({ kind, dest: landed, marker, sentAt, attempt, outcome, anchor: anchorKind, anchorRunId, anchorSha, body: outcome === "pending" && attempt === 1 && kind !== "watchdog-alert" ? text : "", noticeCut, fullPath, counted: !inScan, cutCounted: false, items: extra.items ?? [], ...(exit130 ? { exitCode: 130, readback: rb } : {}) });
+    list.push({ kind, dest: landed, marker, sentAt, attempt, outcome, anchor: anchorKind, anchorRunId, anchorSha, body: outcome === "pending" && attempt === 1 && kind !== "watchdog-alert" ? text : "", noticeCut, fullPath, counted: !inScan, cutCounted: false, items: extra.items ?? [], route: res.route, ...(exit130 ? { exitCode: 130, readback: rb } : {}) });
   });
   // The failure is counted on this row at once. In a scan the same failure is also counted in that scan (sweepDeliveries), once.
   const failed = res.ok ? 0 : 1;
@@ -2063,7 +2075,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
             found.stuck.push(`a notice was not delivered, so a run may be waiting unseen: ${row.workflow ?? "?"} run ${row.run ?? "?"} (${row.outcome})`);
           }
           // The Coordinator's own clear keeps being skipped. This row exists only to say so.
-          if (row.outcome === "coordinator-clear-stalled-failed") found.stuck.push(`the Coordinator's scheduled clear is stuck: ${row.consecutiveSkips ?? "?"} skips in a row (last reason: ${row.reason ?? "?"})`);
+          if (row.outcome === CLEAR_STALLED) found.stuck.push(`the Coordinator's scheduled clear is stuck: ${row.consecutiveSkips ?? "?"} skips in a row (last reason: ${row.reason ?? "?"})`);
           return `${row.workflow ?? "?"} ${row.stage ? row.stage + " " : ""}${row.outcome}`;
         },
         { alerted, prefix: "failure", repeatKey: failureKey },

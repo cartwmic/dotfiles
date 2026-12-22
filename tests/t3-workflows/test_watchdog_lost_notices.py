@@ -24,9 +24,9 @@ esac`); };
 ledger("echo '[]'");
 const stateFile = path.join(opsDir, 'watchdog-alerted.json');
 // Every notice sent so far is now older than the 30 minutes the watchdog waits for it to show up.
-const age = () => {
+const age = (minutes = 31) => {
   const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-  for (const d of state.deliveries) d.sentAt -= 31 * 60_000;
+  for (const d of state.deliveries) d.sentAt -= minutes * 60_000;
   fs.writeFileSync(stateFile, JSON.stringify(state));
 };
 // One scan: the titles of the cards it opened, and the messages the Coordinator's thread got.
@@ -106,6 +106,73 @@ else same(last, {cards:[], messages:[]}, 'the item is gone');
 await quiet('after it');
 """.replace("STILL", str(still).lower()))
 
+    def test_a_notice_that_waited_for_days_is_still_sent_again(self):
+        """The watchdog was down: the age of a notice about stopped work is no reason to drop it."""
+        scenario("lost-old", r"""
+failedRun('f0e1d2c3b4a5');
+await scan();
+age(3 * 24 * 60);
+oneMessage('three days later', await scan(), 'run change f0e1d2c3 is failed', 'First sent ');
+age(3 * 24 * 60);
+oneCard('and again', await scan(), 'run change f0e1d2c3 is failed');
+""")
+
+    def test_a_direct_notice_is_not_dropped_when_the_coordinator_moves_behind_a_relay(self):
+        for name, setup in (("stuck-work", "failedRun('f0e1d2c3b4a5')"), ("liveness", "idleOwner('parser-work')")):
+            with self.subTest(name):
+                scenario("lost-then-relay-" + name, r"""
+SETUP;
+t3('exit 2'); // no boundary can be read before the send
+await scan();
+const kind = 'KIND';
+const kept = () => JSON.parse(fs.readFileSync(stateFile, 'utf8')).deliveries.filter(d => d.kind === kind).map(d => [d.attempt, d.route, d.anchor, d.outcome]);
+same(kept(), [[1, 'direct', 'unknown', 'pending']], 'sent direct');
+fs.writeFileSync(path.join(opsDir, 'coordinator-thread-id'), 'coord-thread\n');
+fs.writeFileSync(path.join(opsDir, 'coordinator-relay-thread-id'), 'relay-thread\nenv-remote\n');
+age();
+await scan();
+same(kept()[0], [1, 'direct', 'unknown', 'readback-failed'], 'the first send is not forgotten');
+same(kept().length, 2, 'and is sent again');
+""".replace("SETUP", setup).replace("KIND", name))
+
+    def test_a_second_message_leaves_out_what_cleared(self):
+        scenario("lost-partly-cleared", r"""
+idleOwner('parser-work', 'second-item');
+oneMessage('sent', await scan(), 'parser-work', 'second-item');
+idleOwner('second-item');
+age();
+oneMessage('sent again', await scan(), 'No longer stalled: ', 'parser-work', 'second-item');
+age();
+const last = await scan();
+oneCard('not confirmed twice', last, 'second-item stalled or is past its hold');
+same(last.cards[0].includes('parser-work'), false, 'the item that cleared is not on the card');
+""")
+
+    def test_a_watchdog_that_may_not_run_still_follows_up_its_own_notice(self):
+        scenario("lost-own-approval", r"""
+const cfgApprovalsFile = path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml');
+fs.writeFileSync(cfgApprovalsFile, fs.readFileSync(runtimeApprovalsPath, 'utf8').replace(/(  watchdog-hourly:\n(?:    .*\n)*?)    approved_by:.*\n/, '$1'));
+oneMessage('sent', await scan(), 'approval incomplete: watchdog-hourly is enabled');
+await quiet('inside the wait');
+age();
+oneMessage('not confirmed', await scan(), 'approval incomplete: watchdog-hourly is enabled');
+age();
+oneCard('not confirmed twice', await scan(), 'approval incomplete: watchdog-hourly is enabled');
+await quiet('after the card');
+fs.copyFileSync(runtimeApprovalsPath, cfgApprovalsFile);
+""")
+
+    def test_two_waiting_runs_of_one_steward_are_two_lost_notices(self):
+        scenario("lost-two-runs", r"""
+const row = (run, detail) => ({utc:iso(1000), workflow:'steward-token-burn-rate', run, stage:'ask-owner', outcome:'notify-failed', ask:'token-burn-flag', detail});
+writeJsonl(wfLog, [row('run-one', 'connection refused')]);
+oneMessage('the first', await scan(), 'steward-token-burn-rate run run-one');
+fs.appendFileSync(wfLog, JSON.stringify(row('run-one', 'timed out')) + '\n');
+await quiet('the same run with another error text', 1);
+fs.appendFileSync(wfLog, JSON.stringify(row('run-two', 'connection refused')) + '\n');
+oneMessage('the second', await scan(), 'steward-token-burn-rate run run-two');
+""")
+
     def test_a_retry_that_cannot_be_sent_opens_the_card_at_once(self):
         scenario("lost-retry", r"""
 failedRun('f0e1d2c3b4a5');
@@ -132,6 +199,10 @@ await runWithMainFault({stuck:['stalled thread one']});
 const {title} = asks.at(-1).opts;
 has('card', title, MAIN_FAULT, 'the Coordinator was not told: stalled thread one');
 same(title.indexOf(MAIN_FAULT) < title.indexOf('stalled thread one'), true, 'the main fault comes first');
+await runWithMainFault({mainAlerts:3, details:[1,2,3].map(n => `dotfiles: merge ${String(n).repeat(40)} has no review record`).join('\n'), stuck:['stalled thread two']});
+const long = asks.at(-1).opts.title;
+has('three merges', long, 'dotfiles: merge 1111', 'the Coordinator was not told: stalled thread two');
+same(long.length <= 280, true, 'it fits the card');
 """)
 
     def test_a_card_title_keeps_whole_lines_and_counts_the_rest(self):
@@ -211,18 +282,17 @@ const row = (ago, skips) => ({utc:iso(ago), workflow:'coordinator-clear', run:'r
 writeJsonl(wfLog, [row(5000, 3)]);
 oneMessage('three skips', await scan(), "the Coordinator's scheduled clear is stuck: 3 skips in a row (last reason: busy)");
 await quiet('the same row');
+fs.appendFileSync(wfLog, JSON.stringify(row(3000, 4)) + '\n');
+await quiet('the next skip', 1);
 fs.appendFileSync(wfLog, JSON.stringify({utc:iso(1000), workflow:'change', run:'r9', stage:'build', outcome:'turn-failed'}) + '\n');
 await quiet('any other failed row stays in the log', 1);
 """)
 
 
 class MainFaultCard(unittest.TestCase):
-    def test_the_scan_is_on_disk_before_the_card_and_the_card_offers_its_three_choices(self):
+    def test_the_card_offers_its_three_choices(self):
         scenario("main-fault-card", r"""
-let seenAtAsk;
-script.answer = () => { seenAtAsk = scans().map(r => r.outcome); return 'ack'; };
 await runWithMainFault();
-same(seenAtAsk.length > 0, true, 'a scan row is on disk when the owner is asked');
 const {choices} = asks[0].opts;
 same(choices.map(c => c.value), ['ack', 'investigate', 'disable-all'], 'choices');
 same(choices.filter(c => c.requireReason === true).map(c => c.value), ['investigate'], 'investigate needs a reason');

@@ -245,9 +245,9 @@ workflow(
         if (!watchdogApproval.ok) {
           appendWorkflowLog("watchdog-hourly", "skipped-disabled", approvalSkipDetail(watchdogApproval.reason, stewardHostname()));
           // An incomplete approval of the watchdog itself is alerted (once), because no other workflow watches it.
-          const own = watchdogApproval.reason === "approval-incomplete" ? scanOwnIncompleteApproval() : undefined;
+          const own = watchdogApproval.reason === "approval-incomplete" ? yield* Effect.promise(() => scanOwnIncompleteApproval()) : undefined;
           if (own && candidateCountOf(own) > 0) {
-            return { enabled: true, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: own.incompleteApprovals, candidateCount: candidateCountOf(own), details: own.details.join("\n"), stuck: own.stuck };
+            return { enabled: true, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: own.incompleteApprovals, candidateCount: candidateCountOf(own), readbackFailures: own.readbackFailures, details: own.details.join("\n"), stuck: own.stuck, lostNotices: own.lostNotices };
           }
           return { enabled: false, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, candidateCount: 0, details: "" };
         }
@@ -523,11 +523,16 @@ workflow(
 
     // Both delivery paths use the scan's evidence. Triage only supplies severity and a suggested action.
     // The title is cut to fit the card, so what the owner must act on comes first: the fault on main, then the stopped work.
-    const named = untold.length > 0 ? `the Coordinator was not told: ${firstLines(untold)}` : "";
-    const what = (found.mainAlerts > 0 ? [deterministic, named] : [named, deterministic]).filter((part) => part !== "").join(". ");
-    const title = triage.ok
-      ? `Watchdog [${triage.severity}, suggests ${triage.action}]: ${what}`
-      : `Watchdog (triage unavailable): ${what}`;
+    const verdict = triage.ok ? `Watchdog [${triage.severity}, suggests ${triage.action}]: ` : "Watchdog (triage unavailable): ";
+    const titleOf = (fault: string, lines: number) => {
+      const named = untold.length > 0 ? `the Coordinator was not told: ${firstLines(untold, lines)}` : "";
+      return verdict + (found.mainAlerts > 0 ? [fault, named] : [named, fault]).filter((part) => part !== "").join(". ");
+    };
+    const title = titleOf(deterministic, 160);
+    // Many faults on main would push the stopped work off the card, so there each gets a share of the room.
+    const cardTitle = found.mainAlerts > 0 && untold.length > 0 && title.length > 260
+      ? titleOf(deterministic.length > 90 ? `${deterministic.slice(0, 89)}…` : deterministic, 80)
+      : title;
     // Equal counts can describe different faults. Keep the full evidence out of the card.
     const fingerprint = alertFingerprint(deterministic, found.details, check.failureIds);
     const thread = yield* watchdogHelpers.resolveThread();
@@ -555,7 +560,7 @@ workflow(
     const choiceOpt = yield* watchdogHelpers.askOwner(
       "watchdog-alert",
       {
-        title: ((cardNotified ? "" : "NOT NOTIFIED: ") + title).slice(0, 280),
+        title: ((cardNotified ? "" : "NOT NOTIFIED: ") + cardTitle).slice(0, 280),
         timeout: "4 hours",
         data: { fingerprint },
         notify: false,

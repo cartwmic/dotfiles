@@ -477,9 +477,9 @@ for (const spec of STEWARDS) {
       returns: Schema.Struct({ outcome: Schema.String, summary: Schema.String }),
       triggers: [spec.trigger],
     },
-    Effect.fn(function* () {
+    Effect.fn(function* (_payload: object, run?: { id?: string }) {
       // Per run, never shared between runs: a thread id cached in the module would outlive a replaced id.
-      const getOwner = ownerGetter(helpers, spec.name);
+      const getOwner = ownerGetter(helpers, run?.id ?? spec.name);
       // Every way the run can end goes through here: a failure is told to the Coordinator thread, a routine end sends nothing.
       const end = (result: { outcome: string; summary: string }) =>
         Effect.gen(function* () {
@@ -770,9 +770,9 @@ workflow(
     returns: Schema.Struct({ outcome: Schema.String, summary: Schema.String }),
     triggers: [daily("05:15")],
   },
-  Effect.fn(function* () {
+  Effect.fn(function* (_payload: object, run?: { id?: string }) {
     const name = "link-renew-daily";
-    const linkOwner = ownerGetter(linkHelpers, name);
+    const linkOwner = ownerGetter(linkHelpers, run?.id ?? name);
     const gate = yield* step(
       "check-approval",
       { returns: Schema.Struct({ enabled: Schema.Boolean }) },

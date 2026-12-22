@@ -1961,11 +1961,11 @@ for (const outcome of ['turn-failed', 'worktree-failed', 'config-failed', 'verif
   same([scans()[0].workflowFailures, scans()[0].candidateCount], [1, 1], `${outcome}: scan counts`);
   same(calls(triageCalls), ['triage'], `${outcome}: triage calls`);
 }
-// 4b. The same failure is one alert, not one per retry: the key is workflow + stage + outcome + detail (no time, no run; a lost notice adds its run, because each run waits on its own). It is re-armed only after 2 hours with no sighting.
+// 4b. The same failure is one alert, not one per retry: the key is workflow + stage + outcome + detail (no time, no run). A lost notice has its run and question in place of the detail: each run waits on its own, and T3 words the same refusal in more than one way. It is re-armed only after 2 hours with no sighting.
 {
   const failedAlerted = path.join(opsDir, 'watchdog-alerted.json');
   const notice = (ago, extra = {}) => ({ utc: iso(ago), workflow: 'vouch', run: 'r1', stage: 'ask-owner', outcome: 'notify-failed', detail: 't3 exit 1: Thread abc was not found', ...extra });
-  const KEY = 'failure|vouch|ask-owner|notify-failed|t3 exit 1: Thread abc was not found|r1';
+  const KEY = 'failure|vouch|ask-owner|notify-failed|r1|';
   // 1. the same failure written at two different times: the first tick alerts, the retry does not
   reset();
   writeJsonl(wfLog, [notice(10 * 60_000)]);
@@ -1981,8 +1981,12 @@ for (const outcome of ['turn-failed', 'worktree-failed', 'config-failed', 'verif
   alertsNow('a failed turn', await runAsync(WD, {}));
   writeJsonl(wfLog, [turn(28_000, 'r2')]);
   same((await runAsync(WD, {})).result.outcome, 'healthy', 'the same failure on another run is not alerted again');
-  // 2. a different detail, outcome or stage is a different failure
-  for (const [what, extra] of Object.entries({ detail: { detail: 't3 exit 1: another thread' }, outcome: { outcome: 'turn-failed' }, stage: { stage: 'end' }, workflow: { workflow: 'change' } })) {
+  // 2. a different detail, outcome or stage is a different failure; the same lost notice refused in other words is not
+  writeJsonl(wfLog, [notice(25_000, { detail: 't3 exit 1: another thread' })]);
+  same((await runAsync(WD, {})).result.outcome, 'healthy', 'the same lost notice refused in other words is not alerted again');
+  writeJsonl(wfLog, [{ ...turn(24_000, 'r2'), detail: 'another reason' }]);
+  alertsNow('a failure with a different detail', await runAsync(WD, {}));
+  for (const [what, extra] of Object.entries({ outcome: { outcome: 'turn-failed' }, stage: { stage: 'end' }, workflow: { workflow: 'change' } })) {
     writeJsonl(wfLog, [notice(20_000, extra)]);
     alertsNow(`a failure with a different ${what}`, await runAsync(WD, {}));
   }

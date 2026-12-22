@@ -62,7 +62,8 @@ Not covered by the config, on purpose: the work Mac's link (the "AM" link). Pair
 
 ## What the watchdog now alerts on
 
-Each of these is one message to the Coordinator thread, headed "this looks stuck". The owner gets a card only for a fault on main: a merge with no record, a red main, or a main that cannot be read. Failure counts and source errors are rows in `workflows.jsonl`.
+Each of these is one message to the Coordinator thread, headed "this looks stuck". So is a check that does not work and a source that cannot be read, each once until it works again. Other failure counts are rows in `workflows.jsonl`.
+The owner gets a card for a fault on main (a merge with no record, a red main, or a main that cannot be read), and when a message about stopped work could not be sent, or was sent twice and not seen in the thread.
 
 All three run inside the 10-minute scan (`scanCandidates` in `stewards.ts`), count once per fault, and clear when it clears. State is in `~/.local/state/agent-ops/watchdog-alerted.json`.
 
