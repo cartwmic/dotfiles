@@ -94,10 +94,10 @@ class ScoutT3ToolsBinaryTest(unittest.TestCase):
         finally:
             env.close()
 
-    def check(self, settings, blocked, through_helper=False, refuse=None):
+    def check(self, settings, blocked, through_helper=False, stalled=False):
         """One session with full access under SETTINGS finishes, the server gets every call but the BLOCKED ones, and the model is told those failed.
 
-        REFUSE is the body of a stand-in for agent-refuse, the command the hook runs; without one it is missing."""
+        The hook's command, agent-refuse, is missing, or when STALLED never returns: it reads a pipe nobody writes to."""
         api = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Api)
         api.through_helper, api.failed = through_helper, {}
         threading.Thread(target=api.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
@@ -106,10 +106,11 @@ class ScoutT3ToolsBinaryTest(unittest.TestCase):
                 home = Path(tmp)
                 record = home / "calls"
                 record.touch()
-                if refuse:
+                if stalled:
+                    os.mkfifo(home / "silent")
                     command = home / ".local/bin/agent-refuse"
                     command.parent.mkdir(parents=True)
-                    command.write_text("#!/bin/sh\n%s\n" % refuse)
+                    command.write_text('#!/bin/sh\nexec cat "$HOME/silent"\n')
                     command.chmod(0o755)
                 (home / "seat.json").write_text(json.dumps(settings))
                 (home / "mcp.json").write_text(json.dumps({"mcpServers": {"t3-code": {"command": sys.executable, "args": ["-c", SERVER, str(record), *TOOLS]}}}))
@@ -136,10 +137,10 @@ class ScoutT3ToolsBinaryTest(unittest.TestCase):
         seat = copy.deepcopy(self.seat)
         (guard,) = seat["hooks"]["PreToolUse"]
         (hook,) = guard["hooks"]
-        hook["timeout"] = 1   # the command below outlasts it
-        self.check(seat, TOOLS[1:], refuse="exec sleep 20")
+        hook["timeout"] = 1
+        self.check(seat, TOOLS[1:], stalled=True)
         del hook["onFailure"]
-        self.check(seat, (), refuse="exec sleep 20")   # what Claude Code does by default: the calls go ahead
+        self.check(seat, (), stalled=True)   # what Claude Code does by default: the calls go ahead
 
 
 if __name__ == "__main__":
