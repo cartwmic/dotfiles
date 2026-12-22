@@ -434,6 +434,22 @@ class UpdatePi(unittest.TestCase):
             r, _ = self.assert_stays("EHELPER", "failed", f"Run: git -C '{live}' log --oneline HEAD --not --remotes")
             self.assertNotIn("downloading", r.stdout)
 
+    def test_the_helper_checkout_that_an_update_moved_does_not_stop_the_next_one(self):
+        """The commit an update moved it to came from its remote, so it is not local work. A commit made there afterwards is."""
+        head = self.helper()
+        live, remote = self.agent / HELPER, self.t / "helper-remote"
+        commit = lambda where: subprocess.run(["git", "-C", str(where), "commit", "-q", "--allow-empty", "-m", "next"], env=self.env, check=True)
+        for version in ("1.2.0", "1.3.0", "1.4.0"):
+            with self.subTest(version):
+                self.publish(version)
+                r = self.script()
+                self.assertEqual((r.returncode, self.current(), head()), (0, version, head(remote)), r.stdout + r.stderr)
+                commit(remote)
+        with self.subTest("a commit made there after that"):
+            self.publish("1.5.0")
+            commit(live)
+            self.assert_stays("EHELPER", "failed", f"Run: git -C '{live}' log --oneline HEAD --not --remotes")
+
     def test_a_new_file_in_the_helper_checkout_stays_and_is_not_written_over(self):
         """Pi's own npm install leaves a package-lock.json there, so a file git does not know is no reason to refuse; losing it would be."""
         head = self.helper()

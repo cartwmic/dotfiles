@@ -216,7 +216,9 @@ run same_launcher || hold ELAUNCHER "the update to $new also changes Pi's launch
 
 helper_can_follow() {
   [ -e "$live_helper/.git" ] || return 0
-  fitting=$(git -C "$trial_agent/$helper" rev-parse HEAD) && git -C "$live_helper" fetch -q "$trial_agent/$helper" HEAD &&
+  # With what its remote has: else the next update takes the commit this one moved it to for local work, and refuses.
+  fitting=$(git -C "$trial_agent/$helper" rev-parse HEAD) &&
+    git -C "$live_helper" fetch -q "$trial_agent/$helper" HEAD '+refs/remotes/*:refs/remotes/*' '^refs/remotes/*/HEAD' &&
     git -C "$live_helper" merge-base --is-ancestor HEAD "$fitting" && git -C "$live_helper" update-index -q --refresh &&
     git -C "$live_helper" read-tree -n -m -u HEAD "$fitting"
 }
