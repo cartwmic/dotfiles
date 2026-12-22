@@ -344,7 +344,7 @@ if sys.argv[1] == 'ack':
     sys.exit(standing.cli(sys.argv[1:], {}) if open(${JSON.stringify(standingAck)}).read() == 'ok' else 7)
 mode = open(${JSON.stringify(standingMode)}).read()
 if sys.argv[1] == 'inputs' and not mode.startswith('exit:'):
-    import json, os, re
+    import json, os, re, shutil
     settle = open(${JSON.stringify(standingSettle)}).read()
     if '--run-id' in sys.argv:
         run_id = sys.argv[sys.argv.index('--run-id') + 1]
@@ -355,6 +355,12 @@ if sys.argv[1] == 'inputs' and not mode.startswith('exit:'):
             ledger, found = re.subn(old, new, ledger, count=1, flags=re.S)
             assert found, old
         open(standing.ledger_path(), 'w').write(ledger)
+        run_folder = os.path.join(standing.state_dir(), 'runs', run_id)
+        shutil.rmtree(run_folder, ignore_errors=True)
+        os.makedirs(run_folder)
+        reasons = [r for r in left['rows'] if r.get('reason')]
+        if reasons:
+            standing.write_table(os.path.join(run_folder, 'NEW.tsv'), standing.NEW_COLUMNS, reasons)
         for name, text in left['files'].items():
             file = os.path.join(standing.state_dir(), name)
             os.makedirs(os.path.dirname(file), exist_ok=True)
@@ -369,7 +375,7 @@ print(mode)
 `);
 const setStanding = (out) => fs.writeFileSync(standingMode, typeof out === 'string' ? out : JSON.stringify(out));
 const setStandingAck = (m) => fs.writeFileSync(standingAck, m);
-// What settle leaves for the message: the ledger rows ({id, state?, pending?, ...}), other files by name, and `damage`: [regular expression, replacement] pairs, each made once in the ledger after it is written. RUNID stands for the run's id.
+// What settle leaves for the message: the ledger rows ({id, state?, pending?, reason?, ...}; the ones with a reason are also in NEW.tsv), other files by name, and `damage`: [regular expression, replacement] pairs, each made once in the ledger after it is written. RUNID stands for the run's id.
 const setReport = (rows, { files = {}, damage = [] } = {}) => fs.writeFileSync(standingReport, JSON.stringify({ rows: rows.map((r) => ({ state: 'open', pending: 'RUNID', ...r })), files, damage }));
 const setSettle = (m) => fs.writeFileSync(standingSettle, m);
 const standingCalls = () => (fs.existsSync(standingLog) ? fs.readFileSync(standingLog, 'utf8').trim().split('\n').filter(Boolean) : []);

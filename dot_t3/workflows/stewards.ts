@@ -84,16 +84,30 @@ sys.path.insert(0, sys.argv[1])
 import standing
 header, rows = standing.read_ledger()
 print(json.dumps({"settled": header.get("run_id", ""), "rows": [r for r in rows if r["pending"] == sys.argv[2]]}))`;
-type LedgerRow = { id: string; first_seen: string; words: string; target: string; verdict: string; evidence: string };
+type LedgerRow = { id: string; first_seen: string; words: string; target: string; verdict: string; evidence: string; reason?: string };
+// Why settle sends each finding, by id, from the text of its NEW.tsv. Empty when that is not the table settle writes. It never decides what is sent: the ledger does.
+export function sendReasons(newTsv: string): Map<string, string> {
+  const [columns, ...rows] = newTsv.split("\n").map((line) => line.split("\t"));
+  const [id, reason] = [columns.indexOf("id"), columns.indexOf("reason")];
+  return new Map(id < 0 || reason < 0 ? [] : rows.map((cells) => [cells[id], cells[reason] ?? ""]));
+}
+// settle's reasons in the words of its own summary line. One this code does not know is shown as it is.
+function reasonWords(reason = ""): string {
+  if (reason.startsWith("resend")) return "re-sent";
+  return reason === "redeliver" ? "redelivered" : reason || "reason not known";
+}
+function countBy(words: string[]): string {
+  return [...new Set(words)].map((w) => `${words.filter((x) => x === w).length} ${w}`).join(", ");
+}
 // The message for the rows a settled run has to send, or HEALTHY when there are none. `first_seen` is the day the finding got its verdict: standing.py moves it when the verdict changes.
 export function findingsMessage(send: LedgerRow[], checkText: string, notRead: string[], ledgerFile: string): string {
   if (!send.length) return "HEALTHY";
-  const verdicts = [...new Set(send.map((r) => r.verdict))].map((v) => `${send.filter((r) => r.verdict === v).length} ${v}`).join(", ");
+  const counts = `${countBy(send.map((r) => reasonWords(r.reason)))}; ${countBy(send.map((r) => r.verdict))}`;
   const cost = Number(/^prev_cost_usd: ([\d.]+)$/m.exec(checkText)?.[1] ?? NaN);
   const costText = Number.isNaN(cost) ? "not known" : `$${cost.toFixed(2)}${cost > 40 ? ", over $40" : ""}`;
   return [
-    `Findings: ${send.length} (${verdicts}). List price for everything on this machine during the previous run, an upper bound: ${costText}. Not read: ${notRead.length}. Every open finding: ${ledgerFile}`,
-    ...send.map((r) => `\n${r.id} ${r.verdict} since ${r.first_seen}: ${r.target}\nasked: ${r.words}\nfound: ${r.evidence}`),
+    `Findings: ${send.length} (${counts}). List price for everything on this machine during the previous run, an upper bound: ${costText}. Not read: ${notRead.length}. Every open finding: ${ledgerFile}`,
+    ...send.map((r) => `\n${r.id} ${reasonWords(r.reason)}, ${r.verdict} since ${r.first_seen}: ${r.target}\nasked: ${r.words}\nfound: ${r.evidence}`),
     ...(notRead.length ? [`\nNot read:\n${notRead.join("\n")}`] : []),
   ].join("\n");
 }
@@ -106,8 +120,14 @@ async function settledReport(skill: string, runId: string, checkText: string): P
   if (r.code !== 0) throw new Error(lastLineOf(r.stderr) || `the ledger reader exited ${r.code}`);
   const { settled, rows } = JSON.parse(r.stdout);
   if (settled !== runId) throw new Error(`${ledgerFile} was not last settled by run ${runId}`);
+  // A run folder without a readable NEW.tsv still sends: the message then says the reason is not known.
+  let newTsv = "";
+  try {
+    newTsv = fs.readFileSync(path.join(dir, "runs", runId, "NEW.tsv"), "utf8");
+  } catch {}
+  const reasons = sendReasons(newTsv);
   const notReadFile = path.join(dir, "runs", runId, "NOT-READ.txt");
-  return findingsMessage(rows, checkText, fs.existsSync(notReadFile) ? readLines(notReadFile) : [], ledgerFile);
+  return findingsMessage(rows.map((r: LedgerRow) => ({ ...r, reason: reasons.get(r.id) })), checkText, fs.existsSync(notReadFile) ? readLines(notReadFile) : [], ledgerFile);
 }
 // Where a skill's script runs from: the canonical skills folder dotfiles deploys. STEWARD_SKILLS_DIR replaces it (the tests).
 function stewardSkillsDir(): string {
