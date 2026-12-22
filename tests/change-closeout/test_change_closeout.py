@@ -11,7 +11,6 @@ import shutil
 import signal
 import subprocess
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
@@ -199,10 +198,9 @@ class ChangeCloseout(unittest.TestCase):
         out = self.closed_intent()
         with self.pipe_for("coordinator/actions.jsonl"):  # nobody opens the other end, so the closeout cannot end
             first = self.start()
-            late = time.monotonic() + 20
-            while not self.friction():
-                self.assertLess(time.monotonic(), late, "the closeout never logged its line")
-                time.sleep(0.01)
+            while not first.stdout.readline().startswith("Not done:"):  # its last words, printed after the line is logged
+                self.assertIsNone(first.poll(), "the closeout ended before it logged its line")
+            self.assertEqual(len(self.friction()), 1)
             self.kill(first)
         self.closed_once(out)
 
