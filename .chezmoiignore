@@ -26,6 +26,7 @@
 .pi/agent/extensions/agent-check/*.test.*
 .pi/agent/extensions/browse-only/*.test.*
 .pi/agent/extensions/shartifact-vouch/*.test.*
+.pi/agent/extensions/t3-text-gate/*.test.*
 .local/share/passage-review/__pycache__
 .local/share/passage-review/__pycache__/**
 # Python bytecode caches that tests and the CLIs leave inside the source packages: never deployed, never prompted on at apply.
@@ -168,6 +169,11 @@ bin/**
 .local/bin/shartifact-publish
 .local/share/agent-harness/hooks/shartifact_vouch_gate.py
 .local/share/agent-harness/hooks/vouch_adapter.py
+# The check of public text in T3's own pull request and issue tools (it reuses vouch_adapter.py).
+.local/share/agent-harness/hooks/t3_text_gate.py
+.local/share/agent-harness/hooks/t3_text_leak.py
+.pi/agent/extensions/t3-text-gate
+.pi/agent/extensions/t3-text-gate/**
 {{- end }}
 
 {{- if ne .profile "personal" }}

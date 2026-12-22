@@ -12,6 +12,7 @@ CMD={{ includeTemplate "shquote" (includeTemplate "codex_guard_command" .) }}
 # Personal profile only: the agent-check Stop hook (dot_codex/modify_hooks.json.tmpl) is trusted the same way. The work render has none of this.
 STOP_CMD={{ includeTemplate "shquote" (includeTemplate "codex_agent_check_stop_command" .) }}
 VOUCH_CMD={{ includeTemplate "shquote" (includeTemplate "codex_vouch_command" .) }}
+T3_TEXT_CMD={{ includeTemplate "shquote" (includeTemplate "t3_text_gate_command" (dict "harness" "codex")) }}
 {{- end }}
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 script="$HOME/.local/user_scripts/codex_trust_hooks.py"
@@ -31,6 +32,10 @@ fi
 if [ -f "$stop_script" ]; then
   if ! python3 "$stop_script" --command "$VOUCH_CMD" --event preToolUse --label "vouch gate"; then
     echo "[codex_hook_trust] ERROR: the Codex vouch gate hook is not confirmed trusted. Next step: read the WARN line above, then run dotfiles-update again; this script runs again and trusts the hook."
+    failed=1
+  fi
+  if ! python3 "$stop_script" --command "$T3_TEXT_CMD" --event preToolUse --label "T3 text gate"; then
+    echo "[codex_hook_trust] ERROR: the Codex T3 text gate hook is not confirmed trusted, so Codex skips it. Next step: read the WARN line above, then run dotfiles-update again; this script runs again and trusts the hook."
     failed=1
   fi
 fi
