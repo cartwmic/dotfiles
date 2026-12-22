@@ -43,6 +43,20 @@ class ModelServer(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps({"model": body["model"], "answers": answers, "usage": {"input_tokens": 100, "output_tokens": 0, "cost": 0.001}}).encode())
 
 
+class ByCode(unittest.TestCase):
+    def test_code_decides_alone_when_it_can(self):
+        for rounds, verdict in [
+            ([rnd(["a"]), rnd([])], "progress"),
+            ([rnd(["a", "b"]), rnd(["c"]), rnd(["b ", "a"])], "churn"),  # the same findings as round 1, in another order
+            ([rnd(["a", "b"]), rnd(["c"])], "progress"),
+            ([rnd(["a", "b"]), rnd(["c"]), rnd(["d"]), rnd(["e", "f"])], "churn"),  # two rounds without a new low
+            ([rnd(["a", "b", "c"]), rnd(["d", "e"]), rnd(["f", "g"]), rnd(["h"])], "progress"),  # a new low after a stall
+            ([rnd(["a"]), rnd(["b"])], None),  # one round without a new low: the model is asked
+        ]:
+            result = churn.by_code(churn.parse_churn_input({"rounds": rounds}))
+            self.assertEqual(result and result.verdict, verdict, rounds)
+
+
 class Churn(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -70,16 +84,9 @@ class Churn(unittest.TestCase):
         self.assertEqual(code, 0, err)
         return json.loads(out)
 
-    def test_code_decides_alone_when_it_can(self):
-        for rounds, verdict in [
-            ([rnd(["a"]), rnd([])], "progress"),
-            ([rnd(["a", "b"]), rnd(["c"]), rnd(["b ", "a"])], "churn"),  # the same findings as round 1, in another order
-            ([rnd(["a", "b"]), rnd(["c"])], "progress"),
-            ([rnd(["a", "b"]), rnd(["c"]), rnd(["d"]), rnd(["e", "f"])], "churn"),  # two rounds without a new low
-            ([rnd(["a", "b", "c"]), rnd(["d", "e"]), rnd(["f", "g"]), rnd(["h"])], "progress"),  # a new low after a stall
-        ]:
-            self.assertEqual(self.judge(*rounds)["verdict"], verdict, rounds)
-        self.assertEqual(ModelServer.texts, [])  # no model call is needed
+    def test_the_command_asks_no_model_when_code_decides(self):
+        self.assertEqual(self.judge(rnd(["a"]), rnd(["a"]))["verdict"], "churn")
+        self.assertEqual(ModelServer.texts, [])
 
     def test_the_two_questions(self):
         for repeat, oscillate in itertools.product([False, True], repeat=2):

@@ -983,6 +983,24 @@ const five=await review();
 assert.equal(five.outcome,'reviewed'); assert.deepEqual(circles(five).map(r=>r.outcome),['refused']);
 """)
 
+    def test_a_changed_request_starts_the_comparison_over_and_a_lost_version_does_not_stop_it(self):
+        self.journey(r"""
+const circles=run=>run.trace.filter(r=>r.stage==='circles'&&r.outcome!=='ok').map(r=>r.outcome);
+const change=text=>{ git('switch','-q','price'); fs.writeFileSync(file('price.py'),text); git('commit','-qam','again'); git('push','-q','origin','price'); data[7]=pin(git('rev-parse','HEAD')); };
+copy(path.join(repoRoot,'dot_local/bin/executable_agent-check'),path.join(bin,'agent-check'));
+says=()=>({findings:[note()]});
+await review();
+const records=recordDir(7);
+const edit=fn=>{ for(const name of fs.readdirSync(records,{recursive:true}).filter(n=>n.endsWith('.json'))) { const at=path.join(records,name), entry=JSON.parse(fs.readFileSync(at,'utf8')); if(entry.type==='round') { fn(entry); fs.writeFileSync(at,JSON.stringify(entry)); } } };
+edit(entry=>{ entry.head='0'.repeat(40); });
+change("print('a b c')\n");
+assert.deepEqual(circles(await review()),['churn'],'the same finding, and the version before is gone');
+edit(entry=>{ entry.intent='0'.repeat(64); });
+change("print('a b')\n");
+const fresh=await review();
+assert.equal(fresh.outcome,'reviewed'); assert.deepEqual(circles(fresh),[],'the first review of a changed request');
+""")
+
     def test_a_clean_merge_of_main_does_not_count_as_a_round_without_findings(self):
         self.journey(r"""
 const circles=run=>run.trace.filter(r=>r.stage==='circles'&&r.outcome!=='ok').map(r=>r.outcome);

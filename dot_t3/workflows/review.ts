@@ -231,19 +231,24 @@ workflow("review", {
     return both.reason ?? both.value;
   })), { concurrency: "unbounded" });
 
-  // Is this PR going in circles? A small model says so to the lead here and to the watchdog in the log. It never stops a review or a merge.
+  // Is this PR going in circles? agent-check says so to the lead here and to the watchdog in the log. It never stops a review or a merge.
   let circles = "";
   if (jobs.length && round > 1) {
     const judged = yield* attempt("circles", "circles", async () => {
       const { rounds, findings } = readRecord(p.repo, p.pr)!;
       if (reviewers.some(seat => !finished(rounds[round - 1], seat))) return "";
-      // A round that nobody read, such as a clean merge of main, says nothing about progress.
-      const read = rounds.map((item, i) => ({ ...item, number: i + 1 })).filter(item => item.reviewers.some(({ kind }) => kind !== "unchanged"));
+      // A round that nobody read, such as a clean merge of main, says nothing about progress. A changed request starts over.
+      const read = rounds.map((item, i) => ({ ...item, number: i + 1 }))
+        .filter(item => item.intent === at.intent && item.reviewers.some(({ kind }) => kind !== "unchanged"));
       if (read.length < 2) return "";
       const input = await Promise.all(read.map(async ({ number, head, fork }, i) => {
-        const { from } = await io.diffSince({ fork, head }, read[i - 1]?.head);
+        const diffs = async () => {
+          const { from } = await io.diffSince({ fork, head }, read[i - 1]?.head);
+          return { diff: await io.git("diff", "--no-ext-diff", "--no-textconv", from, head), diffStat: await io.git("diff", "--stat", from, head) };
+        };
+        // An old version can be gone after a rebase. Its findings still count.
         return { findings: findings.filter(finding => finding.round === number).map(({ where, breaks }) => where + " " + breaks),
-          diff: await io.git("diff", "--no-ext-diff", "--no-textconv", from, head), diffStat: await io.git("diff", "--stat", from, head) };
+          ...await diffs().catch(() => ({ diff: "(not available)", diffStat: "(not available)" })) };
       }));
       const result = await runCommand(agentCheckBin(undefined), ["churn"], { timeout: 60_000, cwd: p.projectPath, input: JSON.stringify({ rounds: input }) });
       if (result.code !== 0) throw Error("agent-check churn failed");
@@ -265,7 +270,7 @@ workflow("review", {
       ...(waiting.length ? ["Not finished: " + waiting.join(", ") + "."] : []),
       ...left.filter(Boolean).map(reason => reason + "."),
       ...(waiting.length ? ["Run change review " + p.pr + " again."] : []),
-      ...(circles ? ["A small model thinks this is going in circles: " + circles + "."] : []),
+      ...(circles ? ["This looks like it is going in circles: " + circles + "."] : []),
       ...(open.length ? ["Read and mark them with change settle " + p.pr + "."] : []),
     ].join(" ") };
   });

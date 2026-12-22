@@ -50,7 +50,7 @@ def parse_churn_input(obj: object) -> Tuple[ChurnRound, ...]:
     return tuple(rounds)
 
 
-def _by_code(rounds: Tuple[ChurnRound, ...]) -> Optional[ChurnResult]:
+def by_code(rounds: Tuple[ChurnRound, ...]) -> Optional[ChurnResult]:
     *earlier, current = rounds
     if not current.findings:
         return ChurnResult("progress", "nothing new was found")
@@ -103,7 +103,7 @@ def run_churn(
     """A model failure is "uncertain", never raised. `get_classifier` is called only when code cannot decide, so that needs no key."""
     t0, utc = now_ms(), now_utc()
     usage = BatchUsage()
-    result, error = _by_code(rounds), None
+    result, error = by_code(rounds), None
     if result is None:
         try:
             classifier, text, limit = get_classifier(), _model_text(rounds), route.batch_limit

@@ -187,7 +187,7 @@ for another reason, those reviewers read the PR's whole diff again, even when
 nothing is left of it. A hand edit in a clean merge counts as a change.
 
 Once every reviewer finished a later round, `agent-check churn` compares the
-rounds. If it thinks they go in circles, the end notice says so, a `circles`
+rounds of the same request. If it thinks they go in circles, the end notice says so, a `circles`
 row is logged and the watchdog flags it to the Coordinator. It never blocks a
 review or a merge, and a check that fails is only logged.
 
