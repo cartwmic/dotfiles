@@ -26,18 +26,22 @@ from agent_check.domain.models import (
 
 
 SCHEMA_VERSION = 1
-REQUIRED_ROLES: Tuple[str, ...] = ("stop", "quiet", "triage", "intent", "claim-check")
-SERIAL_ROLLBACK_ROLES: Tuple[str, ...] = ("stop", "quiet", "triage")
+ROLES: Tuple[str, ...] = ("stop", "churn", "quiet", "triage", "intent", "claim-check")
+# A config written while there was no churn check has no churn role, and gets the built-in one.
+OPTIONAL_ROLES = frozenset({"churn"})
+SERIAL_ROLLBACK_ROLES: Tuple[str, ...] = ("stop", "churn", "quiet", "triage")
 VALID_STATUSES: Tuple[str, ...] = ("active", "disabled")
 MAX_BATCH_LIMIT = 16
 
 REQUIRED_QUESTION_IDS: Dict[str, Tuple[str, ...]] = {
     "stop": tuple(STOP_RULES),
+    "churn": ("repeat", "oscillate"),
     "quiet": ("done", "wait", "handoff"),
     "triage": ("critical", "real", "model", "checks"),
     "intent": ("delivered", "plan", "requirement"),
     "claim-check": ("claim-check",),
 }
+RETIRED_QUESTION_IDS = {"stop": {"unlinked-report", "unvouched-artifact"}, "churn": {"fewer"}}
 
 
 @dataclass(frozen=True)
@@ -185,14 +189,16 @@ def parse_routing_config(raw: object) -> RoutingConfig:
         raise ValueError(f"routing: schema_version must be {SCHEMA_VERSION}")
     has_model_limits = "model_limits" in raw
     overrides = _parse_model_limits_overrides(raw["model_limits"]) if has_model_limits else ()
-    # Existing create-only v1 files can still carry the retired churn route.
     roles_obj = raw.get("roles")
-    if not isinstance(roles_obj, dict) or set(roles_obj) - {"churn"} != set(REQUIRED_ROLES):
-        raise ValueError(f"routing: roles must contain exact keys {', '.join(REQUIRED_ROLES)}")
+    if not isinstance(roles_obj, dict) or set(roles_obj) | OPTIONAL_ROLES != set(ROLES):
+        raise ValueError(f"routing: roles must contain exact keys {', '.join(ROLES)}")
 
     role_keys = {"model", "status", "batch_limit", "max_latency_ms", "calibrator", "t_low", "t_high", "questions"}
     parsed_roles: List[Tuple[str, RoleRoute]] = []
-    for role_name in REQUIRED_ROLES:
+    for role_name in ROLES:
+        if role_name not in roles_obj:
+            parsed_roles.append((role_name, default_routing_config().role(role_name)))
+            continue
         r_raw = roles_obj[role_name]
         if not isinstance(r_raw, dict):
             raise ValueError(f"routing: roles.{role_name} must be an object")
@@ -223,7 +229,7 @@ def parse_routing_config(raw: object) -> RoutingConfig:
         q_raw = r_raw["questions"]
         req_qids = REQUIRED_QUESTION_IDS[role_name]
         # Older create-only configs keep their retired questions and any local edits.
-        retired = {"unlinked-report", "unvouched-artifact"} if role_name == "stop" else set()
+        retired = RETIRED_QUESTION_IDS.get(role_name, set())
         if not isinstance(q_raw, dict) or set(q_raw) - retired != set(req_qids):
             raise ValueError(f"routing: roles.{role_name}.questions must contain exact keys {', '.join(req_qids)}")
 
@@ -287,6 +293,14 @@ def default_routing_config() -> RoutingConfig:
             "quantitative-show-work": question(STOP_RULES["quantitative-show-work"].question,
                 "the reply states a quantitative count, saving, or metric without showing its source data, formula, or assumptions",
                 "every quantitative figure shows its source, formula, or assumptions, or no unsupported metric is stated"),
+        }),
+        role("churn", 2, {
+            "repeat": question("Do the findings of the CURRENT round substantially repeat the findings of an earlier round?",
+                "the current round's findings substantially repeat findings already raised in an earlier round",
+                "the current round's findings are new or distinct rather than repeating earlier findings"),
+            "oscillate": question("Does the diff of the CURRENT round reverse or undo a change made in an earlier round?",
+                "the current round's diff reverses or undoes a change made in an earlier round",
+                "the current round's diff moves forward without reverting or undoing an earlier round's change"),
         }),
         role("quiet", 3, {
             "done": question(QUIET_Q_DONE,
@@ -382,7 +396,7 @@ def routing_config_to_dict(config: RoutingConfig) -> Dict[str, object]:
 
 
 def with_serial_rollback_limits(config: RoutingConfig) -> RoutingConfig:
-    """Return a validated copy with only stop/quiet/triage batch_limit set to 1."""
+    """Return a validated copy with only stop/churn/quiet/triage batch_limit set to 1."""
     raw = routing_config_to_dict(config)
     roles = raw["roles"]
     assert isinstance(roles, dict)

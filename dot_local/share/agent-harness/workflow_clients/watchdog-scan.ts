@@ -45,6 +45,8 @@ export interface Candidates {
   linksExpiring: number;
   // A scheduled workflow approved on this host whose last row in workflows.jsonl is older than its period plus slack.
   missedWakes: number;
+  // A pull request whose latest recheck the review workflow logged as going in circles.
+  churnAlerts: number;
   // A schedule this host would run (`enabled: true`, on the host list) whose approval has no `approved_by` or no `approved_at` date: it is refused, and says so here, not as a silent off switch.
   incompleteApprovals: number;
   // T3's own state: a non-workflow thread whose run is open and silent with nothing explaining the wait, a subagent still "running" whose parent has no open run,
@@ -90,10 +92,27 @@ export interface Candidates {
   lostNotices: string[];
   // The `stuck` and `lostNotices` lines that an earlier scan found and nobody was told, because that scan stopped (see Untold).
   carriedOver?: number;
+  // A new gap between merges (see mergeGapLine). Not a candidate: it is one line for the Coordinator, so no model judges it and the owner gets no card.
+  mergeGap?: MergeGap;
+}
+
+// The watchdog tells the Coordinator when this many pull requests are open and not drafts, and nothing has merged for this many hours. Both settings are here.
+const MERGE_GAP = { hours: 3, openPullRequests: 3 };
+export interface MergeGap { line: string; lastMerge: string }
+export interface MergeFacts { open: number; lastMerge: string }
+// `told` is the last merge before the gap that was told last. The same gap is told once; a later merge starts a new one.
+export function mergeGapDue(facts: MergeFacts, now: number, told = ""): boolean {
+  const last = Date.parse(facts.lastMerge);
+  return facts.open >= MERGE_GAP.openPullRequests && now - last >= MERGE_GAP.hours * 3_600_000 && !(Date.parse(told) >= last);
+}
+export function mergeGapLine(facts: MergeFacts, now: number, lastTry: string): string {
+  const at = (iso: string) => `${iso.slice(0, 16).replace("T", " ")} UTC`;
+  const hours = ((now - Date.parse(facts.lastMerge)) / 3_600_000).toFixed(1);
+  return `nothing has merged in dotfiles since ${at(facts.lastMerge)} (${hours} hours), and ${facts.open} pull requests are open and not drafts. The last test run, review or merge attempt was at ${at(lastTry)}. Write what holds them up at the top of the table of open pull requests: fix it or accept it, with the reason.`;
 }
 
 function emptyCandidates(): Candidates {
-  return { mainAlerts: 0, sourceStatus: "ledger=not-read", livenessSources: 0, livenessItems: 0, livenessFlagged: 0, readbackFailures: 0, cardReadbackFailures: 0, cardNoticeFailures: 0, sourceErrors: 0, agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, stalledThreads: 0, threadCheckFailures: 0, threadCheckStreak: 0, orphanSubagents: 0, stewardFaults: 0, threadsInfo: "", stewardsInfo: "", quietInfo: "", quietThreads: 0, quietToJudge: 0, quietItems: [], quietLeft: [], details: [], stuck: [], lostNotices: [] };
+  return { mainAlerts: 0, sourceStatus: "ledger=not-read", livenessSources: 0, livenessItems: 0, livenessFlagged: 0, readbackFailures: 0, cardReadbackFailures: 0, cardNoticeFailures: 0, sourceErrors: 0, agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, churnAlerts: 0, incompleteApprovals: 0, stalledThreads: 0, threadCheckFailures: 0, threadCheckStreak: 0, orphanSubagents: 0, stewardFaults: 0, threadsInfo: "", stewardsInfo: "", quietInfo: "", quietThreads: 0, quietToJudge: 0, quietItems: [], quietLeft: [], details: [], stuck: [], lostNotices: [] };
 }
 
 function noteStuck(found: Candidates, ...lines: string[]): void {
@@ -118,6 +137,7 @@ const PLANE_SYNC_SOURCES = ["github", "ticktick"];
 const PLANE_SYNC_FAILURE_STREAK = 2;
 const PLANE_SYNC_STALE_MS = 6 * 3_600_000;
 const PLANE_SYNC_TAIL_BYTES = 512 * 1024;
+const ACTION_LOG_TAIL_BYTES = 512 * 1024;
 const LINK_EXPIRY_ALERT_MS = 5 * 86_400_000;
 
 // Gate tracking (gate mover B1): records every open gate in open-items.json and sends nothing. Run inside scan-recent-logs; the result is the optional `gates` field.
@@ -514,6 +534,10 @@ function takeUntold(alerted: Alerted, found: Candidates): void {
 
 export function dropUntold(saved: Alerted, told: Partial<Untold>): void {
   for (const key of ["main", "stuck", "lostNotices"] as const) saved.untold[key] = saved.untold[key].filter((line) => !told[key]?.includes(line));
+}
+// The Coordinator has the line, so this gap is not told again. Set only by a send that worked: a failed one is tried again at the next scan.
+export function markMergeGapTold(saved: Alerted, gap: MergeGap): void {
+  saved.main.mergeGapTold = gap.lastMerge;
 }
 // Every line of a scan is in the Coordinator's message or on the owner's card.
 export function noteTold(told: Untold): void {
@@ -1810,8 +1834,9 @@ function anchoredRunner(t3Bin: string, dest: string, attempt: number, readAnchor
 const WATCHDOG_KINDS = new Set(["watchdog-alert", "stuck-work", "liveness", "quiet", "main-escalation", "open-items"]);
 
 // Every send is saved (a failed one at once, counted once by sweepDeliveries). `extra.items` names the flags or items the notice is about.
+// `extra.once` is a line of the notice that is said once: it is on the log row, but not in the retry. `rest` is the notice without it; with no rest, nothing is read back.
 // `textLost` in the answer: the notice was cut and its full text could not be saved, so what is past the cut reached nobody. The notice says so.
-async function deliverNotice(kind: string, dest: string, text: string, attempt = 1, extra: { items?: string[]; subject?: DeliveryRecord["subject"]; repeats?: string; told?: (saved: Alerted) => void } = {}): Promise<SendResult & { textLost: boolean }> {
+async function deliverNotice(kind: string, dest: string, text: string, attempt = 1, extra: { items?: string[]; once?: { line: string; rest: string }; subject?: DeliveryRecord["subject"]; repeats?: string; told?: (saved: Alerted) => void } = {}): Promise<SendResult & { textLost: boolean }> {
   const p = commonPaths();
   const readback = !watchdogCheckOff("STEWARD_WATCHDOG_READBACK");
   const w130 = WATCHDOG_KINDS.has(kind); // only Watchdog's own kinds read back a 130 exit
@@ -1867,11 +1892,11 @@ async function deliverNotice(kind: string, dest: string, text: string, attempt =
   const confirmed = exit130 && rb === "confirmed";
   // A confirmed send is a delivered send: no failure, and the card has no NOT NOTIFIED prefix. The underlying flag is not cleared here.
   const res: SendResult = confirmed ? { ...sent, ok: true, detail: "t3 exit 130; delivery confirmed by read-back" } : sent;
-  const outcome: DeliveryRecord["outcome"] = confirmed ? "confirmed" : !res.ok ? "not-sent" : localReadback ? "pending" : "sent";
+  const outcome: DeliveryRecord["outcome"] = confirmed ? "confirmed" : !res.ok ? "not-sent" : localReadback && extra.once?.rest !== "" ? "pending" : "sent";
   mutateDeliveries(p.alertedPath, (list, saved) => {
     if (res.ok) extra.told?.(saved);
     if (res.ok && extra.repeats !== undefined) settle(list, [extra.repeats], "readback-failed");
-    list.push({ kind, dest: landed, marker, sentAt, attempt, outcome, anchor: anchorKind, anchorRunId, anchorSha, body: outcome === "pending" && attempt === 1 && kind !== "watchdog-alert" ? text : "", noticeCut, fullPath, counted: !inScan, cutCounted: false, items: extra.items ?? [], ...(extra.subject ? { subject: extra.subject } : {}), route: res.route, ...(exit130 ? { exitCode: 130, readback: rb } : {}) });
+    list.push({ kind, dest: landed, marker, sentAt, attempt, outcome, anchor: anchorKind, anchorRunId, anchorSha, body: outcome === "pending" && attempt === 1 && kind !== "watchdog-alert" ? extra.once?.rest ?? text : "", noticeCut, fullPath, counted: !inScan, cutCounted: false, items: extra.items ?? [], ...(extra.subject ? { subject: extra.subject } : {}), route: res.route, ...(exit130 ? { exitCode: 130, readback: rb } : {}) });
   });
   // The failure is counted on this row at once. In a scan the same failure is also counted in that scan (sweepDeliveries), once.
   const failed = res.ok ? 0 : 1;
@@ -1885,7 +1910,7 @@ async function deliverNotice(kind: string, dest: string, text: string, attempt =
     destination: landed,
     time: new Date(sentAt).toISOString(),
     anchor: anchorKind,
-    items: extra.items ?? [],
+    items: [...(extra.items ?? []), ...(extra.once ? [extra.once.line] : [])],
     countedIn: inScan ? "scan" : "event",
     notifyFailures: failed,
     cardNoticeFailures: kind === "watchdog-alert" ? failed : 0,
@@ -1920,16 +1945,17 @@ function sweepDeliveries(file: string): { notify: number; card: number; cut: num
 
 // The scan's own sends are counted by this scan: scanActive is on from the start until the sweep, and off again even if the scan throws.
 type MainCheck = (now: number, state: Record<string, string>) => Promise<string[]>;
-async function scanCandidates(now: number, paths: ReturnType<typeof watchdogPaths>, mainCheck: MainCheck): Promise<Candidates> {
+type MergeGapCheck = (now: number, told?: string) => Promise<MergeGap | undefined>;
+async function scanCandidates(now: number, paths: ReturnType<typeof watchdogPaths>, mainCheck: MainCheck, mergeGapCheck?: MergeGapCheck): Promise<Candidates> {
   scanActive = true;
   try {
-    return await scanCandidatesBody(now, paths, mainCheck);
+    return await scanCandidatesBody(now, paths, mainCheck, mergeGapCheck);
   } finally {
     scanActive = false;
   }
 }
 
-async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPaths>, mainCheck: MainCheck): Promise<Candidates> {
+async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPaths>, mainCheck: MainCheck, mergeGapCheck?: MergeGapCheck): Promise<Candidates> {
   scanNoticeCuts = 0;
   const cutoff = now - WATCHDOG_WINDOW_MS;
   const found = emptyCandidates();
@@ -1950,6 +1976,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
   found.mainAlerts = alerts.length;
   found.details.push(...alerts);
   takeUntold(alerted, found);
+  found.mergeGap = await mergeGapCheck?.(now, alerted.main.mergeGapTold);
 
   const readErrors = new Map<string, string>();
   const livenessOn = !watchdogCheckOff("STEWARD_WATCHDOG_LIVENESS");
@@ -2154,6 +2181,20 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
     crash("cannot read workflows.jsonl", err);
   }
 
+  // Reviews that are going in circles, from the review workflow's own rows in the action log.
+  try {
+    const log = path.join(path.dirname(LOG_PATH), "../coordinator/actions.jsonl");
+    for (const row of fs.existsSync(log) ? readJsonlRows(log, ACTION_LOG_TAIL_BYTES) : []) {
+      const at = Date.parse(String(row.ts));
+      if (row.action !== "review" || row.stage !== "circles" || row.outcome !== "churn" || !(at >= cutoff)) continue;
+      if (!firstSight(alerted, `circles|${row.run}`, at)) continue;
+      found.churnAlerts += 1;
+      noteStuck(found, `going in circles: ${row.repo}#${row.pr}, review round ${row.round}: ${row.reason}`);
+    }
+  } catch (err) {
+    crash("cannot read actions.jsonl", err);
+  }
+
   // 3. live T3 workflow runs: a failed run is stuck and counted here. A paused run is an open item (processOpenItems), not counted here. If the list itself cannot be had, that is a crash.
   try {
     const text = p.t3ListFile ? fs.readFileSync(p.t3ListFile, "utf8") : await runText(p.t3Bin, ["workflow", "list", "--json"], { timeout: 5_000 });
@@ -2273,6 +2314,7 @@ function firedSignals(c: Candidates): [number, string][] {
     [c.planeSyncStale, "stale plane-sync log"],
     [c.linksExpiring, "T3 link within 5 days of expiry", "T3 links within 5 days of expiry"],
     [c.missedWakes, "missed scheduled wake"],
+    [c.churnAlerts, "review going in circles", "reviews going in circles"],
     [c.incompleteApprovals, "incomplete schedule approval"],
     [c.stalledThreads, "stalled T3 thread"],
     [c.threadCheckFailures, "T3 thread check failure"],
@@ -2304,9 +2346,9 @@ async function runTriage(c: Candidates): Promise<{ ok: boolean; severity: string
     const { triageBin } = commonPaths();
     // Only the counters understood by agent-check triage belong in its input.
     const { agentCheckErrors, workflowFailures, crashedRuns, traceErrors, planeSyncFailures, planeSyncStale,
-      linksExpiring, missedWakes, incompleteApprovals, stalledThreads, threadCheckFailures, orphanSubagents, stewardFaults } = c;
+      linksExpiring, missedWakes, churnAlerts, incompleteApprovals, stalledThreads, threadCheckFailures, orphanSubagents, stewardFaults } = c;
     const forTriage = { agentCheckErrors, workflowFailures, crashedRuns, traceErrors, planeSyncFailures, planeSyncStale,
-      linksExpiring, missedWakes, incompleteApprovals, stalledThreads, threadCheckFailures, orphanSubagents, stewardFaults };
+      linksExpiring, missedWakes, churnAlerts, incompleteApprovals, stalledThreads, threadCheckFailures, orphanSubagents, stewardFaults };
     const out = await runText(triageBin, ["triage"], { input: JSON.stringify({ ...forTriage, details: c.details.slice(0, MAX_DETAIL_LINES) }), timeout: 30_000 });
     const verdict = JSON.parse(out);
     if (!TRIAGE_SEVERITIES.includes(verdict?.severity) || !TRIAGE_ACTIONS.includes(verdict?.recommended_action) || typeof verdict?.summary !== "string" || !verdict.summary.trim()) {
