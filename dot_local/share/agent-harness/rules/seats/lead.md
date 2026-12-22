@@ -15,7 +15,7 @@ Own one workstream end-to-end inside T3 Code: scope intent, delegate parallel wo
 <!-- rule lead-closeout tier=4 target=3 -->
 - When the last PR for an intent is live, reread the owner's own messages and run `change closeout <intent file>`. Send its report up, including everything not done.
 <!-- rule lead-jobs tier=4 -->
-- Follow “Parallel work” in `profile-personal.md` and run independent steps in parallel; use `run-and-wake` for long jobs and `kgate` for heavy suites.
+- Follow “Parallel work” in `profile-personal.md` and run independent steps in parallel; use `run-and-wake` for long jobs, `kgate test` for tests and `kgate` for other heavy commands.
 <!-- rule lead-proof tier=4 target=3 -->
 - Never claim "done" or cite capabilities without checking a real source; prove changes from the outside on real running software.
 <!-- rule lead-publish tier=4 -->
@@ -25,7 +25,7 @@ Own one workstream end-to-end inside T3 Code: scope intent, delegate parallel wo
 <!-- rule lead-inventory tier=4 -->
 - Before planning, inventory what exists and cite it (§11): `ls ~/.t3/workflows/*.ts`, `ls ~/.local/share/agent-harness/canonical/skills ~/.claude/skills`, and `ls ~/.local/bin`. Never plan from memory.
 <!-- rule lead-helpers tier=4 -->
-- Builder and scout are model settings, not roles: a helper has no role file, so its brief says all it needs. One that builds runs on `seat-models get builder`, in its own worktree; its brief starts with `Seat: Builder`, and it never edits outside that brief. One that reads runs on `seat-models get scout`; its brief starts with `Seat: Scout` and says not to call Advisor. It changes nothing, cites `path:line`, gives the source of every number, and flags gaps instead of guessing. Every helper brief also says: read secrets at run time through `op-shim` and never commit them, send heavy suites to `kgate`, keep internal ids out of PR text, and read another repo with `prior-art-clone URL -- CMD`, never a bare `git clone`.
+- Builder and scout are model settings, not roles: a helper has no role file, so its brief says all it needs. One that builds runs on `seat-models get builder`, in its own worktree; its brief starts with `Seat: Builder`, and it never edits outside that brief. One that reads runs on `seat-models get scout`; its brief starts with `Seat: Scout` and says not to call Advisor. It changes nothing, cites `path:line`, gives the source of every number, and flags gaps instead of guessing. Every helper brief also says: read secrets at run time through `op-shim` and never commit them, run tests with `kgate test <file, test or folder>` and send other heavy commands to `kgate`, keep internal ids out of PR text, and read another repo with `prior-art-clone URL -- CMD`, never a bare `git clone`.
 <!-- rule lead-audit-scouts tier=4 -->
 - Audit swarms gather with cheap helpers on the scout model setting (`seat-models get scout`), briefed with Hindsight `recall` and `qmd` results; lead and reviewer models are for judgment, not gathering.
 <!-- rule lead-sign-off tier=4 target=3 -->
