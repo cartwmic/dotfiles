@@ -308,6 +308,7 @@ for (const [text, want] of [['id\treason\tthread\nA\tnew\tt\nB\tresend-3\tt', { 
 same(report([]), 'HEALTHY', 'nothing to send is the all-clear');
 // the cost of the previous run, and the pages not read
 for (const [check, cost] of [['prev_cost_usd: 40', '$40.00'], ['prev_cost_usd: 40.01', '$40.01, over $40'], ['window: [a, b)', 'not known']]) same(report([row('A')], { check }), `${head('1 (1 new; 1 DROPPED)', cost)}${block('A')}`, `cost from ${check}`);
+same(stewardsMod.findingsMessage([row('A')], 'prev_cost_usd: 1.5', undefined, 'LEDGER'), `${head('1 (1 new; 1 DROPPED)', '$1.50', 'not known')}${block('A')}`, 'what was not read is not known: never 0');
 same(report([row('A')], { notRead: ['one page', 'two page'] }), `${head('1 (1 new; 1 DROPPED)', '$1.50', 2)}${block('A')}\n\nNot read:\none page\ntwo page`, 'the pages not read are counted and listed');
 console.log(JSON.stringify({ ok: true }));
 });
@@ -464,13 +465,13 @@ same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], '
 same(sentText(), `${HEADER}\n\nFindings: 2 (1 new, 1 re-sent; 1 DROPPED, 1 PARTIAL). List price for everything on this machine during the previous run, an upper bound: $72.00, over $40. Not read: 1. Every open finding: ${ledgerFile}\n\n${ONE}\n\nF20300103-2 re-sent, PARTIAL since 2029-12-31: the import job\nasked: move the export first\nfound: no such job\n\nNot read:\none page: no access`, 'exactly the rows waiting for this run');
 const waiting = () => { const [, columns, ...rows] = fs.readFileSync(ledgerFile, 'utf8').trim().split('\n').map((l) => l.split('\t')); return rows.filter((l) => l[columns.indexOf('pending')]).map((l) => l[columns.indexOf('id')]); };
 same(waiting(), ['OTHER', 'LONGER', 'LONGER-AT-THE-START', 'SHORTER'], 'the ack cleared the rows that were sent and no other');
-// settle's own list of reasons is gone: the finding is still sent, and says its reason is not known
+// the run's list of reasons and its list of what was not read are both gone: the finding is still sent, and says that neither is known
 clearAll();
 setStanding(woke);
-setReport([{ ...ROW, reason: '' }]);
+setReport([{ ...ROW, reason: '' }], { files: { 'runs/RUNID/NOT-READ.txt': null } });
 r = await runAsync(NAME, {});
 same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'a finding without a reason is sent');
-if (!sentText().includes('Findings: 1 (1 reason not known; 1 DROPPED)') || !sentText().endsWith(ONE.replace(' new,', ' reason not known,'))) fail(`the message says the reason is not known: ${sentText()}`);
+if (!sentText().includes('Findings: 1 (1 reason not known; 1 DROPPED)') || !sentText().includes(' Not read: not known. ') || !sentText().endsWith(ONE.replace(' new,', ' reason not known,'))) fail(`the message says what is not known: ${sentText()}`);
 // the whole path with the real script: the turn runs the real settle on the list an earlier run left, the run sends what that settle marked, and the real ack clears it
 {
   clearAll();
@@ -515,7 +516,7 @@ same(waiting(), [], 'the ack cleared every row of the long list');
 {
   clearAll();
   setStanding(woke);
-  setReport(many);
+  setReport(many.slice(0, 200));  // enough to be cut
   const notices = path.dirname(savedAs);
   fs.rmSync(notices, { recursive: true });
   fs.writeFileSync(notices, 'a file where the folder should be');

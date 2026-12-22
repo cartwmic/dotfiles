@@ -361,10 +361,11 @@ if sys.argv[1] == 'inputs' and not mode.startswith('exit:'):
         reasons = [r for r in left['rows'] if r.get('reason')]
         if reasons:
             standing.write_table(os.path.join(run_folder, 'NEW.tsv'), standing.NEW_COLUMNS, reasons)
+        open(os.path.join(run_folder, 'NOT-READ.txt'), 'w').close()
         for name, text in left['files'].items():
             file = os.path.join(standing.state_dir(), name)
             os.makedirs(os.path.dirname(file), exist_ok=True)
-            open(file, 'w').write(text)
+            os.remove(file) if text is None else open(file, 'w').write(text)
         if settle in ('ok', 'refused'):
             open(${JSON.stringify(settleLog)}, 'a').write(json.dumps({'action': 'standing-settle', 'outcome': settle, 'run_id': run_id}) + '\\n')
 if mode.startswith('exit:'):
@@ -375,7 +376,7 @@ print(mode)
 `);
 const setStanding = (out) => fs.writeFileSync(standingMode, typeof out === 'string' ? out : JSON.stringify(out));
 const setStandingAck = (m) => fs.writeFileSync(standingAck, m);
-// What settle leaves for the message: the ledger rows ({id, state?, pending?, reason?, ...}; the ones with a reason are also in NEW.tsv), other files by name, and `damage`: [regular expression, replacement] pairs, each made once in the ledger after it is written. RUNID stands for the run's id.
+// What settle leaves for the message: the ledger rows ({id, state?, pending?, reason?, ...}; the ones with a reason are also in NEW.tsv), an empty NOT-READ.txt as the real script does, other files by name (null removes one), and `damage`: [regular expression, replacement] pairs, each made once in the ledger after it is written. RUNID stands for the run's id.
 const setReport = (rows, { files = {}, damage = [] } = {}) => fs.writeFileSync(standingReport, JSON.stringify({ rows: rows.map((r) => ({ state: 'open', pending: 'RUNID', ...r })), files, damage }));
 const setSettle = (m) => fs.writeFileSync(standingSettle, m);
 const standingCalls = () => (fs.existsSync(standingLog) ? fs.readFileSync(standingLog, 'utf8').trim().split('\n').filter(Boolean) : []);
