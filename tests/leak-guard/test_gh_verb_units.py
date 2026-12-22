@@ -70,7 +70,7 @@ class Verb(Units):
 
     def test_every_group_that_has_verbs_is_refused_when_a_word_follows_and_no_verb_is_found(self):
         for group in sorted(W.BUILTIN):
-            for words in (["", "frobnicate"], ["", "new", "--body", TEXT], ["", "view", "5"], ["--draft=true", "", "new", "--body", TEXT], ["--draft=true", "-R", "", "new", "--body", TEXT]):
+            for words in (["", "frobnicate"], ["", "new", "--body", TEXT], ["", "view", "5"], ["--draft=true", "", "new", "--body", TEXT], ["--draft=true", "-R", "", "new", "--body", TEXT], ["", "--body=" + TEXT], ["--body=" + TEXT, ""]):
                 with self.subTest(group=group, words=words):
                     self.refused(group, *words)
 
@@ -79,7 +79,8 @@ class Verb(Units):
         self.refused("", "api", COMMENTS, "-f", "body=" + TEXT, repo="x/y")      # the endpoint names the repository
 
     def test_other_calls_that_do_not_start_with_the_group_run_when_they_are_aimed_elsewhere(self):
-        for args in (["-R", "x/y", "pr", "list", "--search", "comment"], ["-R", "x/y", "pr", "list", "--search", "pr", "--label", "close"], ["-R", "x/y", "pr", "comment", "5", "--body", "issue comment"]):
+        for args in (["-R", "x/y", "pr", "list", "--search", "comment"], ["-R", "x/y", "pr", "list", "--search", "pr", "--label", "close"], ["-R", "x/y", "pr", "comment", "5", "--body", "issue comment"],
+                     ["-R", "x/y", "pr", "list", "-SPR o/r"]):
             with self.subTest(args):
                 self.assertEqual(self.outcome(*args, repo="x/y"), ("as is",))
 
@@ -87,6 +88,9 @@ class Verb(Units):
         for args, want in ((["-dRo/r"], ["o/r"]), (["-dR=o/r"], ["o/r"]), (["-dsRo/R"], ["o/R"]), (["-Ro/r"], ["o/r"]), (["-R=o/r"], ["o/r"]), (["-R", "o/r"], ["o/r"]), (["--repo=o/r"], ["o/r"]), (["--Ro/r", "-d", "R", "-R"], [])):
             with self.subTest(args):
                 self.assertEqual(W.raw_repo_flags(args), want)
+        for flag in ("-dRo/r", "-dR=o/r", "-dRgithub.com/o/r", "-dRhttps://github.com/o/r"):
+            with self.subTest(flag=flag):
+                self.refused(flag, "pr", "close", "5", "--comment", TEXT, repo="x/y")
         for words in (["pr", "", "close", "5"], ["pr", "--frob", "close", "5"]):
             for flag in ("-dRo/r", "-dR=o/r", "-dRgithub.com/o/r", "-dRhttps://github.com/o/r"):
                 with self.subTest(words=words, flag=flag):
@@ -94,7 +98,6 @@ class Verb(Units):
                         self.assertEqual(self.outcome(*words, flag, "--comment", TEXT, repo="x/y"), ("help", ["pr", "--help"] if "" in words else ["pr", "close", "--help"]))
                     else:
                         self.refused(*words, flag, "--comment", TEXT, repo="x/y")
-                    self.refused(flag, "pr", "close", "5", "--comment", TEXT, repo="x/y")
             self.assertEqual(self.outcome(*words, "-dRx/y", "--comment", TEXT, repo="x/y"), ("as is",))
 
     def test_plain_help_and_commands_with_no_verb_run_as_they_are(self):

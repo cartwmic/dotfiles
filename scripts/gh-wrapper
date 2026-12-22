@@ -363,7 +363,7 @@ def raw_repo_flags(args):
             out.append(args[i + 1])
         elif a.startswith("--repo="):
             out.append(a[len("--repo="):])
-        elif re.match(r"-[^-R]*R.", a):      # `-Rx/y`, `-R=x/y`, and the same behind other short flags (`-dRx/y`)
+        elif re.match(r"-R.|-[A-QS-Za-z]+R\S", a):      # `-Rx/y`, `-R=x/y`, and the same behind other short flags (`-dRx/y`), but not the text of `-S"PR x/y"`
             out.append(a.partition("R")[2].lstrip("="))
     return out
 
@@ -865,8 +865,10 @@ def decide(args, repos, texts=None, real=None, depth=0):
     args = normalize_group_flags(args) or args      # the group's own flags move behind the subcommand, as gh reads them
     group, verb, ambiguous = split_command(args)
     name = command_name(args)
-    # every group here has verbs, so while a word is left that could be the verb, a call whose command words cannot be placed is ambiguous, not help
-    ambiguous = (ambiguous or words_first(args) is None) and any(a and not a.startswith("-") for a in args[1:])
+    # every group here has verbs, so a call whose command words cannot be placed is ambiguous, not help, while a word is left that could be the verb, or an empty word stands
+    # where the verb belongs and more than a help flag comes with it
+    left = [a for a in args[1:] if a not in ("", "-h", "--help")]
+    ambiguous = (ambiguous or words_first(args) is None) and (any(not a.startswith("-") for a in left) or ("" in args and left != []))
     if not verb and not ambiguous:      # a bare built-in group (`gh pr`) is help
         return "", None, []
     if ambiguous and any(t in repos for t in raw_targets(args)):
