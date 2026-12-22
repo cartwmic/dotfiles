@@ -137,7 +137,7 @@ QUOTA_REFUSAL = re.compile(r'^Error from server \(Forbidden\): (?:error when cre
 CACHE_BUSY_S = 10  # a cache_pvc pod Pending this long on the ReadWriteOncePod conflict runs without the cache
 HOLD_QUOTA = "kgate-hold"   # the homelab's `scripts/kgate/hold.sh` holds new jobs with a quota of this name; the wait for it does not count against --wait (Job.hold_s, Job.wait_deadline())
 QUOTA_FIRST_DELAY, QUOTA_MAX_DELAY = 5, 60  # seconds between create retries while the namespace quota is full: 5, 10, 20, 40, 60, 60, ...
-QUEUE_QUOTA_MAX_DELAY = 10  # the same on the homelab, where only the first job in the local queue asks: a freed place stays empty at most this long, and no other machine's fresh job gets six tries to its one
+QUEUE_QUOTA_MAX_DELAY = 10  # the same on the homelab, from one ask to the next, where only the first job in the local queue asks: a freed place stays empty at most this long, and no other machine's fresh job gets six tries to its one
 WAIT_S = 10800  # --wait: with three places, eight full suites of 20 to 30 minutes ahead of a job take about an hour and a quarter
 # What the cluster records when it takes a pod away on purpose (the node autoscaler's consolidation, the taint manager, the scheduler's preemption).
 # Only these events, or the pod's own status saying the same, make kgate rerun a lost pod. An explicit list: the node autoscaler's DisruptionBlocked and the
@@ -2241,7 +2241,8 @@ class Job:
         self.kcfg = None
         self.receipt_refused = False
         self.create_tried = False   # set before the first create: a create that errored may still have made the pod
-        self.cmd_started = False   # CMD started, or may have: execute() holds it True until the pod's output has ended and shows that it did not
+        self.cmd_started = False   # CMD started, or may have: True from the exec on, and False again only when the pod says it refused to start CMD (start_refusal)
+        self.cmd_ended = False     # CMD's own end line was read
         self.pod_left = False       # a pod may exist: set with create_tried, cleared only when its delete is confirmed. The registry entry stays while it is set.
         self.t_pod = time.time()
         self.pod = self.id      # the pod's name: the job id, and "<id>-r2" for the rerun after an eviction (the pod side's paths and markers keep the job id)
@@ -2552,6 +2553,7 @@ class Job:
         with open(os.path.join(queue, ".lock"), "a") as lock:
             try:
                 while True:
+                    looked = time.time()
                     why, pause = self.queued_behind(queue, mine), None
                     if not why:
                         try:
@@ -2590,7 +2592,8 @@ class Job:
                         self.rec["queue_wait_s"] = round(time.time() - t_wait, 1)
                     if time.time() >= self.wait_deadline():
                         raise quota.timeout() if pause or (last or "").startswith("waiting for quota") else Unavailable("pod did not start within %s: Unschedulable (queued, %s)" % (wait_limit(self.o.wait, self.hold_s), last or why))
-                    time.sleep(max(0, min(pause or (QUEUE_LOCAL_POLL_S if local else QUEUE_POLL_S), self.wait_deadline() - time.time())))
+                    rest = max(0, looked + pause - time.time()) if pause else QUEUE_LOCAL_POLL_S if local else QUEUE_POLL_S   # the quota pause is from one ask to the next: the delete above is part of it
+                    time.sleep(max(0, min(rest, self.wait_deadline() - time.time())))
             finally:
                 forget(ticket)
         quota.made()
@@ -2795,9 +2798,9 @@ class Job:
         """One exec: unpack, verify, run. Returns (markers, transport exit)."""
         script = self.cluster.exec_script(self.id)
         read, write = os.pipe()
+        before, self.cmd_started = self.cmd_started, True   # a stop or a lost pod can hide CMD's start line from us, so nobody may say it never ran until the pod says so
         proc = self.cluster.popen(["exec", "-i", self.pod] + self.job_container() + ["--", "sh", "-c", script], stdin=subprocess.PIPE, stdout=write)
         os.close(write)
-        before, self.cmd_started = self.cmd_started, True   # a stop can cut the loop below between CMD's start and our reading of it, so until the end nobody may say it never ran
         feeder = threading.Thread(target=lambda: self._send(proc, tar_bytes), daemon=True)
         feeder.start()
         markers = Markers(self.id)
@@ -2816,9 +2819,11 @@ class Job:
                         break
                     self.emit(chunk)
                     markers.feed(chunk)
+                    self.cmd_ended = "end" in markers.seen
             self.flush()
             markers.close()
-            self.cmd_started = before or "running" in markers.seen
+            self.cmd_ended = "end" in markers.seen
+            self.cmd_started = before or not start_refusal(markers.seen, markers.tail)
             feeder.join()
             self.exec_tail = markers.tail
             if self.cut:   # the pod is deleted at the end of the job, and that ends what CMD left behind
@@ -2990,16 +2995,9 @@ class Job:
         got = re.fullmatch(r"(hit|miss|none) ([0-9.]+)", seen.get("install", ""))
         if got:   # what the cached npm ci did in the pod (INSTALL_SH): none when the command never ran it
             self.rec["install"], self.rec["install_s"] = got.group(1), float(got.group(2))
-        if "hash" in seen and seen["hash"].startswith("MISMATCH"):
-            raise Unavailable("tree hash differs: " + seen["hash"].replace("MISMATCH", "").strip() + " (CMD not run)")
-        if seen.get("image", "").startswith("FAILED"):
-            raise Unavailable(seen["image"][len("FAILED"):].strip() + " (CMD not run)")
-        if not seen and re.search(r'exec: "sh": executable file not found', getattr(self, "exec_tail", "")):
-            raise Unavailable("image lacks sh; kgate's pod side needs git, tar and sh (CMD not run)")
-        if seen.get("commit", "").startswith("FAILED"):
-            raise Unavailable(seen["commit"][len("FAILED"):].strip() + " (CMD not run)")
-        if seen.get("preflight", "").startswith("FAILED"):
-            raise Unavailable("tool version differs: " + seen["preflight"][len("FAILED"):].strip() + " (CMD not run)")
+        refusal = start_refusal(seen, self.exec_tail)
+        if refusal:
+            raise Unavailable(refusal + " (CMD not run)")
         m = re.fullmatch(r"\d+ exit (\d+)", seen.get("end", ""))
         if "running" not in seen or not m:
             raise Lost("lost the pod before CMD finished (kubectl exit %d); the result is unknown and the job is not rerun" % transport)
@@ -3152,12 +3150,30 @@ class Job:
         self.note("exit %d%s node=%s peak=%s log=%s" % (code, " (" + reason + ")" if reason else "", self.rec["node"],
                                                         self.rec["peak_bytes"], self.logpath))
         if reason:   # kgate ended the job, not CMD: the last line says which of the two it was, in words nobody can read as a test result
-            self.note(verdict(self.cmd_started, reason))
+            self.note(verdict(self.cmd_started, self.cmd_ended, reason))
 
 
-def verdict(started, reason):
-    """The last line of a job that kgate ended itself, for a reader who sees only the end of the output."""
-    return "%s (neither a pass nor a fail): %s" % ("DID NOT FINISH" if started else "NEVER RAN", reason.splitlines()[0])
+def start_refusal(seen, tail):
+    """Why the pod did not start CMD, from its marker lines and the last of its output, or None when it does not say. None is not proof that CMD ran: the pod can be lost first."""
+    def failed(marker):
+        return seen[marker][len("FAILED"):].strip() if seen.get(marker, "").startswith("FAILED") else None
+    if seen.get("hash", "").startswith("MISMATCH"):
+        return "tree hash differs: " + seen["hash"].replace("MISMATCH", "").strip()
+    if failed("image") is not None:
+        return failed("image")
+    if not seen and re.search(r'exec: "sh": executable file not found', tail):
+        return "image lacks sh; kgate's pod side needs git, tar and sh"
+    if failed("commit") is not None:
+        return failed("commit")
+    if failed("preflight") is not None:
+        return "tool version differs: " + failed("preflight")
+    return None
+
+
+def verdict(started, ended, reason):
+    """The last line of a job that kgate ended itself, for a reader who sees only the end of the output. CMD can be over (`ended`) and still give no result: kgate was
+    stopped before it had read all of it, or does not trust it."""
+    return "%s (neither a pass nor a fail): %s" % ("NO RESULT" if ended else "DID NOT FINISH" if started else "NEVER RAN", reason.splitlines()[0])
 
 
 def parse_args(argv):
@@ -3965,20 +3981,25 @@ def main(argv):
         raise KeyboardInterrupt(signal.Signals(signum).name, signum)
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
+
+    def ignore_stops():
+        """The outcome is decided: no later stop may cut the cleanup, the record or the last line short (children started from here on ignore the signals too)."""
+        for each in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(each, signal.SIG_IGN)
     try:
         code, reason, started = UNAVAILABLE, None, False
         try:
             job.register()
             code = job.run()
+            ignore_stops()
             started = True
         except Unavailable as e:
+            ignore_stops()
             reason = str(e)
             code = e.code
-            job.cmd_started = job.cmd_started or isinstance(e, Lost)   # the pod was lost and CMD's start may not have reached us: do not claim it never ran
             job.note("%s; exit %d, CMD was not run on this Mac" % (reason, code))
         except KeyboardInterrupt as e:
-            for each in (signal.SIGTERM, signal.SIGINT):   # the job has the stop: no later one may cut the cleanup short (children started from here on ignore them too)
-                signal.signal(each, signal.SIG_IGN)
+            ignore_stops()
             by = e.args[0] if e.args else "SIGINT"
             if by == "SIGTERM" and os.path.exists(job.cancel_marker):
                 reason = CANCELLED
@@ -3988,6 +4009,7 @@ def main(argv):
             job.note(reason)
             code = 128 + (e.args[1] if len(e.args) > 1 else signal.SIGINT)
         except Exception as e:  # a bug in kgate itself must not turn into a Mac run or a silent pass
+            ignore_stops()
             reason = "kgate error: %s: %s" % (type(e).__name__, e)
             job.note(reason)
         finally:
