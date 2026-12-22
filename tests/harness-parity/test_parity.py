@@ -632,6 +632,8 @@ class Providers(unittest.TestCase):
     def test_short_flag_stops_previous_option_values(self):
         self.assertEqual(hp.launch_options(["--settings", "one", "-v", "extra", "--tools=NoTools"]),
                          {"--settings": ["one"], "--tools": ["NoTools"]})
+        self.providers["coordinator"]["config"]["launchArgs"] += " -v extra"
+        self.assertEqual(self.compare(), [])
 
     def test_special_settings(self):
         self.providers["coordinator"]["displayName"] = "hidden-name"
@@ -851,10 +853,13 @@ class Installation(unittest.TestCase):
 
     def test_text_output_and_an_unwritable_log(self):
         home = self.homes["personal", "skills"]
+        log = home.home / "text.jsonl"
         for code, flags in ((0, []), (1, ["--require-t3"])):
-            result = home.live(home.home / "text.jsonl", *flags, as_json=False)
+            result = home.live(log, *flags, as_json=False)
             self.assertEqual(result.returncode, code, result.stderr)
             self.assertIn(("pass", "fail")[code], result.stdout)
+            row = json.loads(log.read_text().splitlines()[-1])
+            self.assertEqual(bool(row["failures"]), bool(code))
         result = home.live(home.home)  # A directory cannot be opened for append.
         self.assertEqual(result.returncode, 2)
         self.assertIn("--log", result.stderr)
@@ -1085,6 +1090,10 @@ class Installation(unittest.TestCase):
                              [("t3", "antigravity", "config/" + name) for name in items])
 
         check()
+        saved = config.parent.rename(home / "saved")
+        with self.subTest(fault="missing profile"):
+            check(*names)
+        saved.rename(config.parent)
         for name in names:
             link = config / name
             link.unlink()
