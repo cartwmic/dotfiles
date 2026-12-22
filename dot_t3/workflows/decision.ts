@@ -33,7 +33,7 @@ import { appendWorkflowRow, bareId, deliverToThread, makeAskOwner, messageRecord
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
 const { workflow, step } = T3;
-// The one way this workflow asks the owner (workflow_clients/ask-owner.ts). This workflow passes `notify: false`: the Coordinator starts it and opens the card itself, so a notice to its own thread would only wake it for nothing.
+// The one way this workflow asks the owner (workflow_clients/ask-owner.ts). This workflow passes `notify: false`, because its own `log-opened` step already posts each new card once in the Coordinator's thread; a second notice would show the card twice.
 // A bare T3 `ask` is refused by tests/t3-workflows/test_ask_owner.py.
 const { askOwner, resolveThread } = makeAskOwner(T3, { Effect, Schema, runCommand }, { workflow: "decision" });
 
