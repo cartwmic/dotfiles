@@ -8,6 +8,7 @@ prevents, so each test is shown to bite.
 
     python3 -m unittest discover -s tests/prior-art-clone -v
 """
+import errno
 import json
 import os
 import shutil
@@ -85,6 +86,14 @@ def alive(pid):
     except ProcessLookupError:
         return False
     return True
+
+
+def kill(pid, sig=signal.SIGKILL):
+    """Stop `pid`, which may already have exited: a check first leaves a gap for it to exit in."""
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        pass
 
 
 class Harness(unittest.TestCase):
@@ -166,9 +175,7 @@ class Harness(unittest.TestCase):
         finally:
             cmdpid = self.stub / "cmdpid"
             if cmdpid.exists():
-                pid = int(cmdpid.read_text())
-                if alive(pid):
-                    os.kill(pid, signal.SIGKILL)
+                kill(int(cmdpid.read_text()))
 
     def signal_during_kill_group(self):
         """Runs the real main() on a CMD that stays running while the size read fails in a way nobody planned for (so no signal has set the closing flag), with
@@ -258,7 +265,7 @@ class Harness(unittest.TestCase):
                  "mod.SizeWatch.bytes, mod.kill_group = read, kill_group\n")
         self.done = self.run_patched(patch, ["file:///x/one", "--", "sh", "-c", 'echo $$ > "$STUB_DIR/cmdpid"; touch "$STUB_DIR/arm"; exec tail -f /dev/null >/dev/null 2>&1'])
         pid = int((self.stub / "cmdpid").read_text())
-        self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
+        self.addCleanup(kill, pid)
         return pid
 
     def run_with_a_signal_as_a_capped_run_is_stopped(self):
@@ -272,7 +279,7 @@ class Harness(unittest.TestCase):
         cmd = 'echo $$ > "$STUB_DIR/cmdpid"; touch "$STUB_DIR/arm"; dd if=/dev/zero of=big bs=1048576 count=3 2>/dev/null; exec tail -f /dev/null >/dev/null 2>&1'
         self.done = self.run_patched(patch, ["file:///x/one", "--", "sh", "-c", cmd], STUB_MIB="0", PRIOR_ART_CAP_MIB="1")
         pid = int((self.stub / "cmdpid").read_text())
-        self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
+        self.addCleanup(kill, pid)
         return pid
 
     def run_with_an_unlockable_parent(self):
@@ -317,6 +324,25 @@ class Harness(unittest.TestCase):
         done = subprocess.run([sys.executable, "-c", driver, str(self.script), "file:///x/one", "--", "true"], env=self.env, text=True, capture_output=True,
                               timeout=60)
         return done.returncode
+
+
+class Kill(unittest.TestCase):
+    """The cleanup the tests below share."""
+
+    def test_a_live_process_is_stopped(self):
+        proc = subprocess.Popen(["tail", "-f", "/dev/null"])
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        kill(proc.pid)
+        self.assertEqual(proc.wait(timeout=60), -signal.SIGKILL)
+
+    def test_a_process_that_is_gone_is_not_an_error(self):
+        kill(2**31 - 1)  # above every system's highest pid
+
+    def test_any_other_error_still_raises(self):
+        with self.assertRaises(OSError) as raised:
+            kill(os.getpid(), 999)  # no system has this signal, so nothing is sent
+        self.assertEqual(raised.exception.errno, errno.EINVAL)
 
 
 class PriorArtClone(Harness):
@@ -401,7 +427,7 @@ class PriorArtClone(Harness):
                  "subprocess.Popen._execute_child = start\n")
         done = self.run_patched(patch, ["file:///x/one", "--", "sh", "-c", "exec tail -f /dev/null >/dev/null 2>&1"], STUB_MIB="0")
         pid = int((self.stub / "cmdpid").read_text())
-        self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
+        self.addCleanup(kill, pid)
         self.assertEqual(done.returncode, 143)
         self.assertFalse(alive(pid))
         self.assertEqual(self.folders(), [])
@@ -471,7 +497,7 @@ class PriorArtClone(Harness):
         code, _out, _err = self.run_to_end(["file:///x/one", "--", "sh", "-c", f"tail -f /dev/null >/dev/null 2>&1 & echo $! > {pidfile}"])
         self.assertEqual(code, 0)
         pid = int(pidfile.read_text())
-        self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
+        self.addCleanup(kill, pid)
         self.assertFalse(alive(pid))
         self.assertEqual(self.folders(), [])
 
@@ -560,7 +586,7 @@ class PriorArtClone(Harness):
         code, _out, _err = self.run_to_end(["file:///x/one", "--", "sh", "-c", 'tail -f /dev/null >/dev/null 2>&1 & echo $! > "$STUB_DIR/bgpid"'],
                                            PRIOR_ART_DU=str(du), PRIOR_ART_POLL_SECONDS="60")
         pid = int((self.stub / "bgpid").read_text())
-        self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
+        self.addCleanup(kill, pid)
         self.assertEqual(code, 0)
         self.assertIn((self.stub / "du_sees").read_text().split()[0], ("gone", "Z"))  # the first read after CMD ended came after the stop (a zombie awaits its reaper)
 
@@ -792,7 +818,7 @@ class RedControls(Harness):
         pidfile = self.stub / "bgpid"
         self.run_to_end(["file:///x/one", "--", "sh", "-c", f"tail -f /dev/null >/dev/null 2>&1 & echo $! > {pidfile}"])
         pid = int(pidfile.read_text())
-        self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
+        self.addCleanup(kill, pid)
         self.assertTrue(alive(pid))
 
     def test_without_the_early_group_kill_a_background_process_is_alive_for_the_final_read(self):

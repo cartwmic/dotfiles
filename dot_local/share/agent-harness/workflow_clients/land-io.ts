@@ -1,0 +1,247 @@
+// What the review and land workflows and `change settle` share: git, GitHub, T3 evidence and the review records.
+// Never use the caller's checkout as a workspace or run code from the proposed tree.
+import * as fs from "node:fs";
+import * as path from "node:path";
+import * as os from "node:os";
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { authorize, verifyIntent } from "../change/intent.ts";
+import type { RecordFile } from "../change/intent.ts";
+import { mustHold, replay } from "../change/review.ts";
+import type { Entry, ReviewRecord } from "../change/review.ts";
+import { loadBars, normalizeRemote, resolveBarWithPaths } from "../seats/load-bars.ts";
+
+export type Pin = { pr: number; head: string; title: string; body: string };
+export type Loaded = Pin & { intent: RecordFile; bar: "personal" | "shared"; fork: string };
+type Tolerated = "protection" | "workflows";
+
+function stateDir(): string {
+  return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "coordinator");
+}
+
+// Only a file or folder that is not there is empty. Anything else that stops a read is an error.
+function unlessMissing<T>(read: () => T, empty: T): T {
+  try { return read(); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return empty;
+    throw error;
+  }
+}
+
+// The change action log.
+export function actionLines(): string[] {
+  return unlessMissing(() => fs.readFileSync(path.join(stateDir(), "actions.jsonl"), "utf8").split("\n"), []);
+}
+
+// One folder per PR, one file per entry: 1.json, 2.json and so on.
+function recordDir(repo: string, pr: number): string {
+  if (!/^[\w-]+\/[\w.-]+$/.test(repo) || !Number.isSafeInteger(pr) || pr <= 0) throw Error("Expected owner/repo and a PR number");
+  return path.join(stateDir(), "reviews", repo.replace("/", "-") + "-" + pr);
+}
+
+// A gap in the numbers is an error too.
+function readEntries(dir: string): Entry[] {
+  const names = unlessMissing(() => fs.readdirSync(dir), []).filter(name => /^\d+\.json$/.test(name));
+  return names.map((_, i) => {
+    const file = path.join(dir, i + 1 + ".json");
+    try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch (error) {
+      throw Error("The review record " + file + " cannot be read: " + (error as Error).message);
+    }
+  });
+}
+
+// With `run`, the record as it was when that run took the PR. Nothing can be added until the run ends or loses it.
+export function readRecord(repo: string, pr: number, run?: string): ReviewRecord | null {
+  const all = readEntries(recordDir(repo, pr));
+  const entries = run ? all.slice(0, all.findIndex(entry => entry.type === "lock" && entry.run === run) + 1) : all;
+  return entries.length ? replay(repo, pr, entries) : null;
+}
+
+// Add one entry and return the record up to it. `next` checks the record and gives the entry, or null for none.
+// Nothing is ever overwritten: a link fails when its number is taken, and `next` then sees the entry that came first.
+// An entry is complete before its link exists, so no reader sees half of one.
+export function addEntry(repo: string, pr: number, next: (record: ReviewRecord) => Entry | null): ReviewRecord {
+  const dir = recordDir(repo, pr);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  for (;;) {
+    const entries = readEntries(dir);
+    const record = replay(repo, pr, entries);
+    const entry = next(record);
+    if (!entry) return record;
+    const temporary = path.join(dir, "." + randomUUID());
+    try {
+      fs.writeFileSync(temporary, JSON.stringify(entry) + "\n", { mode: 0o600 });
+      fs.linkSync(temporary, path.join(dir, entries.length + 1 + ".json"));
+      return replay(repo, pr, [...entries, entry]);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    } finally { fs.rmSync(temporary, { force: true }); }
+  }
+}
+
+export function sha(text: string): string {
+  if (!/^[a-f0-9]{40}$/.test(text)) throw Error("Expected full commit or tree SHA");
+  return text;
+}
+
+export function field(body: string, label: string): string {
+  const matches = body.split(/\r?\n/).filter(line => line.startsWith(label + ": "));
+  if (matches.length !== 1) throw Error("Use change brief and include one " + label + " line");
+  return matches[0].slice(label.length + 2);
+}
+
+// The managed gh caches reads and rejects integration PRs. Give the workflows and
+// their helpers the same uncached CLI without changing the workflow host.
+function githubEnv(home: string) {
+  const wrappers = [".local/bin/gh", ".local/share/gh-wrapper/bin/gh"].map(name => path.join(home, name));
+  for (const dir of (process.env.PATH || "").split(path.delimiter)) {
+    if (!path.isAbsolute(dir)) continue;
+    const bin = path.join(dir, "gh");
+    try {
+      if (wrappers.includes(bin) || wrappers.includes(fs.realpathSync(bin)) || !fs.statSync(bin).isFile()) continue;
+      fs.accessSync(bin, fs.constants.X_OK);
+      // Match scripts/gh-wrapper's marker for copies installed elsewhere.
+      const fd = fs.openSync(bin, "r");
+      try {
+        const header = Buffer.alloc(4096);
+        fs.readSync(fd, header);
+        if (header.includes("gh wrapper (managed by chezmoi")) continue;
+      } finally { fs.closeSync(fd); }
+    } catch { continue; }
+    return { ...process.env, PATH: dir + path.delimiter + process.env.PATH, COMMENT_SYNC_GH_BIN: bin, PR_BODY_CHECK_GH: bin };
+  }
+  throw Error("Cannot find GitHub CLI outside the managed gh wrapper");
+}
+
+export function landIo(p: { repo: string; projectPath: string }) {
+  const home = os.homedir();
+  const harness = path.join(home, ".local/share/agent-harness");
+  let env: ReturnType<typeof githubEnv>;
+  const run = (bin: string, args: string[], input = "", tolerate?: Tolerated) => new Promise<string>((resolve, reject) => {
+    env ??= githubEnv(home);
+    const child = execFile(bin, args, { cwd: p.projectPath, env, encoding: "buffer", maxBuffer: Infinity }, (err, data, stderr) => {
+      // Never copy stderr, private comments or the command's input into the log.
+      if (err && (tolerate === "protection" || tolerate === "workflows")) {
+        const message = stderr.toString();
+        if (/\bHTTP 404\b/.test(message) || (tolerate === "protection" && /\bHTTP 403\b/.test(message) &&
+            /\bUpgrade to GitHub Pro\b/i.test(message + data.toString()))) return resolve("null");
+      }
+      if (err) return reject(Error(path.basename(bin) + " " + args[0] + " failed (" + err.code + ")"));
+      const text = data.toString("utf8");
+      if (!Buffer.from(text).equals(data)) return reject(Error("Non-UTF8 output. Cannot review exact bytes."));
+      resolve(text);
+    });
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(input);
+  });
+  const git = (...args: string[]) => run("git", args).then(s => s.trimEnd());
+  const api = (endpoint: string, ...args: string[]) => run("gh", ["api", "repos/" + p.repo + "/" + endpoint, ...args]).then(JSON.parse);
+  const helper = (name: string, args: string[], input = {}) =>
+    run("python3", ["-IB", path.join(harness, "workflow_clients/land-" + name + ".py"), ...args], JSON.stringify(input)).then(JSON.parse);
+  const evidence = (...args: string[]) => helper("evidence", args);
+  const current = async () => sha((await api("commits/main")).sha);
+  const pin = async (pr: number): Promise<Pin> => {
+    const info = await api("pulls/" + pr);
+    if (info.state !== "open" || info.draft || info.base.ref !== "main" || info.head.repo.full_name !== p.repo) {
+      throw Error("Expected an open same-repo PR to main");
+    }
+    return { pr, head: sha(info.head.sha), title: info.title, body: info.body || "" };
+  };
+  // Pin the PRs and main, and have their commits here.
+  const pinAll = async (prs: number[]) => {
+    if (!prs.length || prs.some(n => !Number.isSafeInteger(n) || n <= 0) || new Set(prs).size !== prs.length) {
+      throw Error("Use land --batch with distinct PR numbers");
+    }
+    if (!/^[\w-]+\/[\w.-]+$/.test(p.repo) || normalizeRemote(await git("config", "--get", "remote.origin.url")) !== "github.com/" + p.repo.toLowerCase()) {
+      throw Error("Repository mismatch");
+    }
+    const pins = await Promise.all(prs.map(pr => pin(pr)));
+    const base = await current();
+    await git("fetch", "--no-tags", "origin", base, ...pins.map(item => item.head));
+    return { pins, base };
+  };
+  // The approved text, the bar and, on shared work, the owner's approval of that text.
+  const load = async (item: Pin, base: string): Promise<Loaded> => {
+    const digest = field(item.body, "Intent");
+    if (!/^[a-f0-9]{64}$/.test(digest)) throw Error("Run change verify-intent <file> and cite its SHA-256");
+    const intent: RecordFile = JSON.parse(fs.readFileSync(path.join(stateDir(), "intents", digest + ".json"), "utf8"));
+    verifyIntent(intent, digest);
+    if (intent.repo !== p.repo || intent.plane !== "Plane: " + field(item.body, "Plane")) throw Error("Intent repo or Plane key mismatch");
+    field(item.body, "Builder");
+    const fork = sha(await git("merge-base", base, item.head));
+    const files = (await run("git", ["diff", "--name-only", "--no-renames", "-z", fork, item.head])).split("\0").filter(Boolean);
+    const bar = resolveBarWithPaths(loadBars(), "github.com/" + p.repo, files);
+    if (!bar || bar.invalidPath) throw Error("Resolve repository bar before landing");
+    if (bar.bar === "shared") {
+      if (!intent.card) throw Error("Shared work requires an approved intent. Run change intent <file> --ask");
+      authorize(intent, await evidence("card", intent.card));
+    }
+    return { ...item, intent, bar: bar.bar, fork };
+  };
+  // What a reviewer that last finished `head` has to read. That head is put on the new base first, so a merge
+  // of main is not something to review. If git cannot do that, or it never finished, it reads the whole change.
+  const diffSince = async (item: { fork: string; head: string }, head?: string) => {
+    const merged = head && await git("merge-tree", "--write-tree", head, item.fork).then(sha).catch(() => "");
+    const from = merged || item.fork, conflict = merged === "";
+    return { from, conflict, same: !conflict && !await git("diff", "--name-only", from, item.head) };
+  };
+  // A run has a PR from its lock entry until T3 says that it ended, so nothing has to give it back.
+  // A crashed run, which T3 lists as paused, does not have it, nor does one whose workflow version is gone.
+  const going = async (id: string): Promise<boolean> => {
+    const { status, endedAt, retired } = await run("t3", ["workflow", "show", id, "--json"]).then(text => JSON.parse(text).run)
+      .catch(() => { throw Error("T3 cannot say whether run " + id + " has ended. Check t3 workflow show " + id + ", then try again"); });
+    return !endedAt && !retired && status !== "paused";
+  };
+  // T3 lets the step of a cancelled run go on to its end, so a run asks about itself before it saves an answer or merges.
+  const mustGo = async (self: string) => { if (!await going(self)) throw Error("T3 ended or paused this run. It stops here"); };
+  const mustHave = async (prs: number[], self: string) => {
+    await mustGo(self);
+    for (const pr of prs) mustHold(readRecord(p.repo, pr), pr, self);
+  };
+  // Add an entry unless another run has the PR.
+  const addUnlessHeld = async (pr: number, next: (record: ReviewRecord) => Entry | null, self = ""): Promise<ReviewRecord> => {
+    for (;;) {
+      const holder = readRecord(p.repo, pr)?.lock;
+      if (holder && holder !== self && await going(holder)) throw Error("Run " + holder + " has #" + pr + ". Try again when it ends: t3 workflow show " + holder);
+      // Another run can take the PR while T3 answers. Then ask again, about that run.
+      let taken = false;
+      const record = addEntry(p.repo, pr, now => {
+        taken = now.lock !== holder;
+        return taken ? null : next(now);
+      });
+      if (!taken) return record;
+    }
+  };
+  // review and land both take a PR before they read its record.
+  const take = (pr: number, self: string) => addUnlessHeld(pr, now => {
+    if (!now.runs.includes(self)) return { type: "lock", run: self };
+    mustHold(now, pr, self);
+    return null;
+  }, self);
+  return { home, harness, run, git, api, helper, evidence, current, pin, pinAll, load, diffSince, mustGo, mustHave, addUnlessHeld, take };
+}
+
+type Log = (stage: string, outcome: string, start: number, extra?: object) => void;
+
+// Run a task and log how it ended. A refusal is a value.
+export function logged<T>(log: Log, name: string, stage: string, task: () => Promise<T>): Promise<{ value?: T; reason?: string }> {
+  const start = Date.now();
+  return task().then(value => {
+    log(stage, "ok", start, { step: name });
+    return { value };
+  }).catch(error => {
+    const reason = error instanceof SyntaxError ? "Invalid JSON" : String(error.message);
+    log(stage, "refused", start, { step: name, reason });
+    return { reason };
+  });
+}
+
+// The same inside a journaled step, so resuming a run never repeats a finished one or turns an error into an approval.
+export function steps(T3: any, deps: { Effect: any; Schema: any }, log: Log) {
+  const { Effect, Schema } = deps;
+  return (name: string, stage: string, task: () => Promise<unknown>) => Effect.gen(function* () {
+    const json = yield* T3.step(name, { returns: Schema.String }, Effect.gen(function* () {
+      return yield* Effect.promise(async () => JSON.stringify(await logged(log, name, stage, task)));
+    }));
+    return JSON.parse(json) as { value?: any; reason?: string };
+  });
+}
