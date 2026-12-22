@@ -235,7 +235,7 @@ class ClaudeTest(unittest.TestCase):
         for case in ("off", "work", "off_linux"):
             self.assertEqual(self.modify(case, mine)["env"], self.expected_env(case, mine["env"]), case)
             self.assertEqual(self.modify(case, mine)["apiKeyHelper"], "/bin/my-helper", case)
-            self.assertEqual(self.modify(case, {"env": {}})["env"], self.expected_env(case, {}), case)
+            self.assertEqual(self.modify(case, {"env": {}}).get("env", {}), self.expected_env(case, {}), case)
 
     def test_work_sets_code_mode_to_one_and_keeps_every_other_key(self):
         self.assertEqual(self.modify("work", "{}")["env"], {CODE_MODE: "1"})
@@ -561,7 +561,7 @@ class ApplyPathTest(unittest.TestCase):
         self.set_switch(True)
         self.apply(*self.targets())
         claude = json.loads((self.home / ".claude/settings.json").read_text())
-        self.assertEqual(claude["env"], {"FOO": "bar", "ANTHROPIC_BASE_URL": URL})
+        self.assertEqual(without_guard(claude)["env"], {"FOO": "bar", "ANTHROPIC_BASE_URL": URL})
         self.assertEqual(claude["apiKeyHelper"], "%s/.local/user_scripts/op_read_cached.sh '%s'" % (self.home, CLAUDE_REF))
         toml = tomllib.loads(without_codex_guard((self.home / ".codex/config.toml").read_text()))
         self.assertEqual((toml["model"], toml["model_provider"]), ("gpt-6", "cliproxy"))
