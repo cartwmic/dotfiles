@@ -745,7 +745,7 @@ const got = toThread(MAIN).map((c) => c.stdin);
 same(got.length, 1, 'one message to Main');
 const lines = got[0].split('\n');
 same(lines.slice(0, 5), ['New decision: Merge PR 12?', 'Recommendation: merge', 'Choices: pick; merge (needs a reason); other (needs a reason) — None of these: say what you want', 'Link — PR: https://example.test/pr/12', ''], 'the decision first, in the caller\'s words');
-for (const want of ['never choose', 'send nothing until Michael answers', `runId ${s.runId}, name decision`]) if (!lines[5].includes(want)) fail(`the note for the agent lacks "${want}": ${lines[5]}`);
+for (const want of ['never choose', 'answer no card until Michael answers', `runId ${s.runId}, name decision`]) if (!lines[5].includes(want)) fail(`the note for the agent lacks "${want}": ${lines[5]}`);
 if (/\(answered by/.test(got[0])) fail('the notice looks like an answer');
 
 // Main cannot be reached: the card still opens, the row says so and the Coordinator hears it

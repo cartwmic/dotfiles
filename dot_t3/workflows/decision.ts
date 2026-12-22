@@ -211,7 +211,7 @@ export function mainNoticeText(p: { key: string; runId: string; decision: string
     `Choices: ${choicesLine(p.choices)}`,
     ...p.links.map((l) => `Link — ${l.label}: ${l.url}`),
     "",
-    `(For the agent in Main: reply with this decision and its recommendation in one to three plain sentences, then ask which choice. This message is not an answer: never choose, and send nothing until Michael answers in this chat. Then answer the card with the main-inbox skill. Card ${p.key}, runId ${p.runId}, name decision.)`,
+    `(For the agent in Main: reply with this decision and its recommendation in one to three plain sentences, then ask which choice. This message is not an answer: never choose, and answer no card until Michael answers in this chat. Then answer the card with the main-inbox skill. Card ${p.key}, runId ${p.runId}, name decision.)`,
   ].join("\n");
 }
 

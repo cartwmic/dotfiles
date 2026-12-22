@@ -88,6 +88,14 @@ class Measures(unittest.TestCase):
         self.assertTrue(measure(base)["change_course"], "one lost answer is enough")
         more = [d(utc="2026-12-22T10:00:00Z", run="again", key="again", outcome="timeout")]
         self.assertTrue(measure(base + more, "--since", "2026-12-22")["change_course"], "2 of 8 is above 1 in 5")
+        stuck = {**d(utc="2026-12-22T10:30:00Z", run="r2", key="k2", outcome="card-answer-forward-failed", detail="gate"), "stage": "forward-gate"}
+        out = measure(base + [stuck], "--since", "2026-12-22")
+        self.assertEqual(([x["key"] for x in out["m8_lost_answers"]], out["change_course"]), (["k2"], True), "an answer that never reached its gate is lost too")
+        for since in ("2026-12-22 10:15", "2026-12-22T11:15+01:00", "2026-12-22T10:15Z"):
+            out = measure(base, "--since", since)
+            self.assertEqual((out["answered"], out["timeouts"], out["opened"]), (0, 0, 0), f"{since} is a time in UTC, not a text to compare")
+        self.assertEqual(measure(base, "--since", "2026-12-22 09:30")["answered"], 4)
+        self.assertEqual(run("--log", str(self.log), "--since", "yesterday").returncode, 2)
 
     def test_m2_checks_any_20_answers_not_just_the_first_20(self):
         rows = [d(run=f"r{i}", key=f"k{i}", outcome="answered", choice="pick", choiceValid=True, answeredBy="Main") for i in range(20)]

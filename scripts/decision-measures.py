@@ -10,8 +10,9 @@ M6  bad answers that got past T3: `answered` rows with choiceValid:false or reas
     at signal time (exit 1, nothing reaches the workflow; proved on T3 0.1.16), so the workflow's own checks only see an answer that got past that.
     What was probed: a bad choice, a missing required reason, a non-JSON value. That T3 refuses a bare string, null or array answer is an ASSUMPTION, not probed. A quiet M6 is therefore not a sign that P-26 is followed
     (a refused signal leaves no row); there is no change-course number for it, and any non-zero count means T3's check changed: look at that row.
-M7  cards merely dismissed: they ended with no answer, and neither a newer card (`card-superseded`) nor `decision-close` (`card-closed`) ended them. Above 1 in 5 of the ended cards: change course.
-M8  lost answers: `reply-undelivered` rows (handedOver says the Coordinator was asked to pass it on). One is enough to change course.
+M7  cards merely dismissed: they ended with no answer, and neither a newer card (`card-superseded`) nor `decision-close` (`card-closed`) ended them.
+    A card an agent withdrew by hand (`t3 workflow withdraw`) counts too, so the share can only read too high. Above 1 in 5 of the ended cards: change course.
+M8  lost answers: `reply-undelivered` rows (handedOver says the Coordinator was asked to pass it on) and `card-answer-forward-failed` rows (the answer did not reach the gate the card stood for). One is enough to change course.
 M9  cards whose message did not reach Main: `opened` rows with mainNotified:false.
 M4  Coordinator messages in Main per day: text starts `Coordinator:` or `Coordinator,` (exact case) and not `Coordinator: URGENT:`.
 M5  urgent messages per day: text starts `URGENT:` or `Coordinator: URGENT:` (exact case; Michael's own lowercase chat is not counted). Above 3 a day: tighten the urgent rule. M4 and M5 never count a message twice.
@@ -20,6 +21,7 @@ M4 and M5 come from T3's own database (the CLI has no timestamps). If T3 changes
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import sqlite3
@@ -28,6 +30,15 @@ import sys
 from pathlib import Path
 
 MAIN_THREAD = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf"
+
+
+def utc_time(text: str) -> str:
+    """A date or time as the log writes it (UTC). A time without a zone is UTC."""
+    try:
+        at = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a date or time: {text!r} (use 2026-12-22 or 2026-12-22T10:00Z)")
+    return (at if at.tzinfo else at.replace(tzinfo=datetime.timezone.utc)).astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
 
 
 def default_log() -> Path:
@@ -53,7 +64,7 @@ def decision_rows(log: Path, since: str = "", settled: set[str] | None = None) -
             continue
         if settled is not None and row.get("outcome") in ("card-superseded", "card-closed"):
             settled.add(str(row.get("card")))
-        if not (row.get("workflow") == "decision" and row.get("stage") == "decision"):
+        if not (row.get("workflow") == "decision" and (row.get("stage") == "decision" or row.get("outcome") == "card-answer-forward-failed")):
             continue
         if str(row.get("key") or "").startswith("proof-"):  # the live proof card (decision-open proof-cli-...), not a real decision
             continue
@@ -66,7 +77,7 @@ def change_course(rows: list[dict], settled: set[str]) -> dict:
     unanswered = [r for r in rows if r.get("outcome") == "timeout"]
     dismissed = [str(r.get("key")) for r in unanswered if str(r.get("run")) not in settled]
     ended = len(unanswered) + sum(1 for r in rows if r.get("outcome") == "answered")
-    lost = [{"key": r.get("key"), "detail": r.get("detail"), "handedOver": r.get("handedOver")} for r in rows if r.get("outcome") == "reply-undelivered"]
+    lost = [{"key": r.get("key"), "detail": r.get("detail"), "handedOver": r.get("handedOver")} for r in rows if r.get("outcome") in ("reply-undelivered", "card-answer-forward-failed")]
     return {
         "m7_dismissed": dismissed,
         "m7_dismissed_share": round(len(dismissed) / ended, 3) if ended else None,
@@ -130,10 +141,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--db", type=Path, default=default_db())
     ap.add_argument("--main-thread", default=MAIN_THREAD)
     ap.add_argument("--first", type=int, default=20)
-    ap.add_argument("--since", default="", help="only log rows from this UTC time on, as an ISO date or time")
+    ap.add_argument("--since", type=utc_time, help="only log rows from this UTC time on, as an ISO date or time")
     args = ap.parse_args(argv)
     settled: set[str] = set()
-    rows = decision_rows(args.log, args.since, settled)
+    rows = decision_rows(args.log, args.since or "", settled)
     out = {**answer_measures(rows, args.first), **change_course(rows, settled)}
     out["m4_m5_per_day"] = day_counts(args.db, args.main_thread) if args.db.is_file() else "no T3 database at " + str(args.db)
     print(json.dumps(out, indent=2, sort_keys=True))
