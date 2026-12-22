@@ -1,9 +1,12 @@
 """Back up the superseded personal mise files. Run with restore before reverting the migration."""
 import argparse
+import ctypes
+import errno
 import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -22,11 +25,29 @@ BACKUPS = STATE / "backups/mise"
 SHARED = HOME / ".config/mise/config.toml"
 PERSONAL = SHARED.parent / "conf.d/00-personal.toml"
 SHIM = Path(os.getenv("MISE_DATA_DIR") or DATA / "mise") / "shims/workflows"
+PINS = "dot_config/mise/config.toml"
+TEMPLATE = "dot_config/mise/conf.d/00-personal.toml.tmpl"
 TARGETS = {"retire-shared-mise-config": SHARED, "retire-workflows-shim": SHIM}
 
 
 class Refused(Exception):
     """A file needs inspection before it can be moved."""
+
+
+def fault_location(message):
+    """The settings file a failed command blames, and its line. Returns only a file that exists and a line it has."""
+    roots = [Path(os.getenv("XDG_CONFIG_HOME") or HOME / ".config"), HOME / ".config", SOURCE, Path("/etc")]
+    location = None
+    # Git writes "line 3 in file PATH", mise "PATH:3:10" and chezmoi "PATH: [3:10]".
+    for found in re.finditer(r"""(?:line (\d+) in file )?((?:~/|/)[^\s:'"\[\]]+)(?::(?: \[)?(\d+):\d+)?""", message):
+        path = Path(found[2].rstrip(".,")).expanduser()
+        if not os.path.isfile(path) or not (path.parent == HOME or any(path.is_relative_to(root) for root in roots)):
+            continue
+        line = int(found[1] or found[3] or 0)
+        if line and line <= len(path.read_bytes().splitlines()):
+            return f"{path}, line {line}"
+        location = location or str(path)
+    return location
 
 
 def query(purpose, *args, **options):
@@ -35,7 +56,9 @@ def query(purpose, *args, **options):
                             **{"cwd": HOME, "text": True, **options})
     if result.returncode:
         # Chezmoi, mise and git all quote a setting they reject, and it can hold a secret. Errors are logged.
-        raise RuntimeError(f"{Path(args[0]).name} {args[1]} exited {result.returncode} while {purpose}. "
+        location = fault_location(os.fsdecode(result.stderr))
+        blamed = f"It blames {location}" if location else "Its message names no settings file this script knows"
+        raise RuntimeError(f"{Path(args[0]).name} {args[1]} exited {result.returncode} while {purpose}. {blamed}. "
                            "Its message can quote your settings, so it is not logged. Run it by hand to see it")
     return result.stdout
 
@@ -56,15 +79,17 @@ def require_kit_desktop():
         raise Refused("Only a personal desktop with agentKit.enabled retires these files. Nothing was moved")
 
 
-def known_config():
-    path = "dot_config/mise/config.toml"
+def uncommitted(files):
+    """Which of these files match no committed version of the source path each is paired with."""
     if not (SOURCE / ".git").exists():
-        return False
-    # Check the exact blob at this path, including older pins, without checking out any revisions.
-    blob = query(f"hashing {SHARED}", "git", "hash-object", "--no-filters", SHARED, cwd=SOURCE).strip()
-    history = query(f"listing the committed versions of {path}",
-                    "git", "log", "--format=", "--raw", "--no-abbrev", "--no-renames", "--", path, cwd=SOURCE)
-    return any(line.split()[3] == blob for line in history.splitlines() if line.startswith(":"))
+        return list(files)
+    # Check the exact blob at each path, including older pins, without checking out any revisions.
+    blobs = query("hashing the mise files", "git", "hash-object", "--no-filters", *files, cwd=SOURCE).split()
+    history = query("listing the committed versions of the mise files",
+                    "git", "log", "--format=", "--raw", "--no-abbrev", "--no-renames", "--", *files.values(), cwd=SOURCE)
+    # Each line is ":<old mode> <new mode> <old blob> <new blob> <status>", a tab and the path.
+    known = {(line.split()[3], line.split("\t")[1]) for line in history.splitlines() if line.startswith(":")}
+    return [file for (file, path), blob in zip(files.items(), blobs, strict=True) if (blob, path) not in known]
 
 
 def backup_path(path):
@@ -91,16 +116,25 @@ def mode_of(path):
         return None
 
 
-def personal_digest():
+def personal_digest(recorded=None):
+    """The digest of the drop-in, once it is shown to be generated: the recorded bytes, or a render of committed files."""
     if not stat.S_ISREG(PERSONAL.lstat().st_mode):
         raise Refused(f"Inspect {PERSONAL} before retrying. Expected a regular file")
+    content = PERSONAL.read_bytes()
+    digest = hashlib.sha256(content).hexdigest()
+    if digest == recorded:
+        return digest
     # The drop-in depends only on the literal pin file. Render without the host's hooks or state lock.
-    template = SOURCE / "dot_config/mise/conf.d/00-personal.toml.tmpl"
+    template = SOURCE / TEMPLATE
     rendered = query(f"rendering {template}", CHEZMOI, "execute-template", "--source", SOURCE,
                      "--config", os.devnull, "--config-format", "yaml", input=template.read_bytes(), text=False)
-    if PERSONAL.read_bytes() != rendered:
+    if content != rendered:
         raise Refused(f"Inspect {PERSONAL} before retrying. It differs from the generated configuration")
-    return hashlib.sha256(rendered).hexdigest()
+    # The same edit made in the checkout and at home also matches, and it exists nowhere else.
+    edited = uncommitted({SOURCE / path: path for path in (PINS, TEMPLATE)})
+    if edited:
+        raise Refused(f"Inspect {PERSONAL} before retrying. It matches uncommitted edits in {', '.join(map(str, edited))}")
+    return digest
 
 
 def identity(path):
@@ -176,6 +210,32 @@ def check_backup(move, target, observed, occupied):
     return saved
 
 
+def move_failure(code, source, dest):
+    """The error for a move the system turned down: a refusal when moving could overwrite, else the system's own error."""
+    if code == errno.EEXIST:
+        return Refused(f"Move the existing destination {dest} aside before moving {source}")
+    if code in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP):
+        return Refused(f"Left {source} in place. This disk or system cannot move it without the risk of overwriting {dest}")
+    return OSError(code, os.strerror(code), str(source), None, str(dest))
+
+
+def move_file(source, dest):
+    """Rename a file or link in one step that fails if the destination exists, so nothing is ever overwritten."""
+    names = os.fsencode(source), os.fsencode(dest)
+    # os.rename replaces a file created since the last check, and a link and unlink could be cut off with both names present.
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if sys.platform == "darwin":
+            failed = libc.renamex_np(*names, 4)  # RENAME_EXCL
+        else:
+            failed = libc.renameat2(-100, names[0], -100, names[1], 1)  # AT_FDCWD, RENAME_NOREPLACE
+        code = ctypes.get_errno()
+    except AttributeError:  # The C library is too old to have the call.
+        failed, code = True, errno.ENOSYS
+    if failed:
+        raise move_failure(code, source, dest)
+
+
 def retire(path, record, start):
     record["path"] = str(path)
     require_kit_desktop()
@@ -188,8 +248,8 @@ def retire(path, record, start):
         if not stat.S_ISREG(mode):
             raise Refused(f"Expected a regular file at {path}")
         original = identity(path)
-        if not known_config():
-            raise Refused(f"Check local edits in {path} against dot_config/mise/config.toml before retrying")
+        if uncommitted({path: PINS}):
+            raise Refused(f"Check local edits in {path} against {PINS} before retrying")
         record["personal_sha256"] = personal_digest()
     else:
         if not stat.S_ISLNK(mode):
@@ -205,8 +265,8 @@ def retire(path, record, start):
     saved = backup_path(path)
     record.update(backup=str(saved), identity=original)
     log_event(record, "pending", start)
-    check_backup(record, path, identity(path), mode_of(saved) is not None)
-    path.rename(saved)
+    check_backup(record, path, identity(path), occupied=False)  # move_file refuses an occupied destination.
+    move_file(path, saved)
     return "removed"
 
 
@@ -256,8 +316,9 @@ def latest_backup(action, target, record):
                 continue
         digest = None
         if observed is not None and target == SHARED and mode_of(PERSONAL) is not None:
-            # Pin bumps change the bytes. Check the current render, then pin that digest for this move.
-            digest = personal_digest()
+            # Pin bumps change the recorded bytes. Whichever bytes are accepted, pin their digest for this move.
+            # A record with no identity is from a version that did not check the drop-in before recording it.
+            digest = personal_digest(event.get("personal_sha256") if event.get("identity") else None)
             if not event.get("personal_sha256"):
                 raise Refused(f"No recorded ownership of {PERSONAL}")
         return restore_decision(event, target, observed, current is not None, completed), digest
@@ -283,8 +344,8 @@ def restore(record, start):
         target, saved = Path(move["path"]), Path(move["backup"])
         source, dest = (target, saved) if target == PERSONAL else (saved, target)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        check_backup(move, target, identity(source), mode_of(dest) is not None)
-        source.rename(dest)
+        check_backup(move, target, identity(source), occupied=False)  # move_file refuses an occupied destination.
+        move_file(source, dest)
         if dest == target:
             record["restored"][str(target)] = str(saved)
     return "restored"

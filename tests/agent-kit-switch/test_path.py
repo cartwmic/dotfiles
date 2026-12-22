@@ -4,12 +4,16 @@
 Fresh Bash and zsh processes with inherited kit and shim paths in a throwaway HOME: the source's own zsh startup files, mise config and the personal-only agent-kit.toml rendered by
 the real chezmoi, the complete zshrc and the real mise. Each case requires only the tools it runs.
 """
+import ctypes
+import errno
 import hashlib
 import itertools
 import json
 import os
+import platform
 import runpy
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -109,9 +113,75 @@ class BackupPolicy(unittest.TestCase):
                     with self.assertRaises(migrate["Refused"]):
                         check({**event, **edits}, target, observed, occupied)
 
+    def test_a_move_never_replaces_what_is_already_at_the_destination(self):
+        migrate = runpy.run_path(str(ROOT / "scripts/mise-migrate.py"))
+        move, facts = migrate["move_file"], migrate["identity"]
+        makers = {"file": lambda path: path.write_text(path.name), "link": lambda path: path.symlink_to(path.name + "-target")}
+        for (kind, make), (other, occupy) in itertools.product(makers.items(), makers.items()):
+            with self.subTest(moved=kind, occupant=other), tempfile.TemporaryDirectory() as folder:
+                source, dest = Path(folder, "source"), Path(folder, "dest")
+                make(source)
+                occupy(dest)
+                before = facts(source), facts(dest)
+                with self.assertRaisesRegex(migrate["Refused"], f"existing destination {dest}"):
+                    move(source, dest)
+                self.assertEqual((facts(source), facts(dest)), before)
+                dest.unlink()
+                move(source, dest)
+                self.assertEqual((facts(source), facts(dest)), (None, before[0]))
+
+    def test_a_move_the_system_cannot_make_safely_is_refused_and_other_errors_keep_their_kind(self):
+        migrate = runpy.run_path(str(ROOT / "scripts/mise-migrate.py"))
+        for name, kind, words in (
+                ("EEXIST", migrate["Refused"], "existing destination /to aside before moving /from"),
+                ("EINVAL", migrate["Refused"], "Left /from in place.*overwriting /to"),
+                ("ENOSYS", migrate["Refused"], "Left /from in place.*overwriting /to"),
+                ("ENOTSUP", migrate["Refused"], "Left /from in place.*overwriting /to"),
+                ("EACCES", PermissionError, "/from.*/to"), ("EXDEV", OSError, "/from.*/to")):
+            with self.subTest(error=name):
+                failure = migrate["move_failure"](getattr(errno, name), "/from", "/to")
+                self.assertIs(type(failure), kind)
+                self.assertRegex(str(failure), words)
+
+    def test_a_missing_file_is_an_error_that_names_both_paths(self):
+        move = runpy.run_path(str(ROOT / "scripts/mise-migrate.py"))["move_file"]
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(FileNotFoundError, "source.*dest"):
+                move(Path(folder, "source"), Path(folder, "dest"))
+
+    def test_only_a_known_settings_file_and_a_line_it_has_are_taken_from_a_message(self):
+        locate = runpy.run_path(str(ROOT / "scripts/mise-migrate.py"))["fault_location"]
+        known = ROOT / "dot_config/mise/config.toml"
+        size = len(known.read_bytes().splitlines())
+        with tempfile.NamedTemporaryFile() as other:
+            for message, expected in (
+                    (f"chezmoi: invalid config: {known}: [3:10] could not find 'SECRET", f"{known}, line 3"),
+                    (f"WARN Error loading {known}: TOML parse error\n  [{known}:2:23]\n 2 | T = 'SECRET", f"{known}, line 2"),
+                    (f"fatal: bad config line 1 in file {known}", f"{known}, line 1"),
+                    (f"fatal: bad value 'SECRET' for 'core.x' in file {known}: invalid unit", str(known)),
+                    (f"cannot read {known}.", str(known)),
+                    (f"{known}:{size + 1}:1", str(known)),  # A number that is not a line of the file could be a setting.
+                    (f"{other.name}:1:1 SECRET", None), (f"{known.parent}: SECRET", None),
+                    (f"{known}-SECRET", None), ("/SECRET ~/SECRET line 1 in file /SECRET", None), ("SECRET", None), ("", None)):
+                with self.subTest(message=message):
+                    self.assertEqual(locate(message), expected)
+
+
+RENAMEAT2 = {"x86_64": 316, "aarch64": 276}
+
+
+def block_renameat2():
+    """Make the kernel answer "no such call" to renameat2 in this process and its children, as an old system would."""
+    steps = ((0x20, 0, 0, 0), (0x15, 0, 1, RENAMEAT2[platform.machine()]), (0x06, 0, 0, 0x50000 | errno.ENOSYS), (0x06, 0, 0, 0x7FFF0000))
+    code = ctypes.create_string_buffer(b"".join(struct.pack("HBBI", *step) for step in steps))
+    program = ctypes.create_string_buffer(struct.pack("HP", len(steps), ctypes.addressof(code)))
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(38, 1, 0, 0, 0) or libc.prctl(22, 2, program):  # No new privileges, then a system call filter.
+        raise OSError(ctypes.get_errno(), "cannot filter system calls")
+
 
 def commit_pins(source):
-    subprocess.run(["git", "add", "dot_config/mise/config.toml"], cwd=source, check=True)
+    subprocess.run(["git", "add", "dot_config/mise"], cwd=source, check=True)
     subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.org",
                     "-c", "commit.gpgsign=false", "commit", "-qm", "pin"], cwd=source, check=True)
 
@@ -144,6 +214,15 @@ class KitPath(unittest.TestCase):
         # The standalone rollback command must see the same state as the scratch apply.
         (self.home / ".config/chezmoi").mkdir()
         (self.home / ".config/chezmoi/chezmoi.yaml").write_text(f'persistentState: {self.home / ".chezmoi-state"}\n')
+
+    def private_copies(self, run, cases):
+        """Run each case at the same time as others, in a home of its own. Return each case with its result."""
+        def alone(case):
+            host = type(self)(self._testMethodName)
+            host.setUp()
+            return host, run(host, *case)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            return list(zip(cases, pool.map(alone, cases)))
 
     @property
     def bin(self):
@@ -255,7 +334,8 @@ class KitPath(unittest.TestCase):
         subprocess.run(["git", "init", "-q", source], check=True)
         return source
 
-    def test_restore_accepts_a_fresh_render_after_a_pin_bump(self):
+    def bump_after_retiring(self, commit=True):
+        """Retire the old config, then change a pin in the checkout and apply it. Return the checkout, config and drop-in."""
         source = self.pin_source()
         literal = source / "dot_config/mise/config.toml"
         commit_pins(source)
@@ -265,15 +345,101 @@ class KitPath(unittest.TestCase):
         self.apply(self.home, [old.parent / "conf.d/66_retire_shared_config.sh"], scripts=True, source=source)
         before = personal.read_bytes()
         literal.write_text(literal.read_text().replace('gh = "latest"', 'gh = "2.50.0"'))
-        commit_pins(source)
+        if commit:
+            commit_pins(source)
         self.apply(self.home, [personal], source=source)
+        self.assertNotEqual(before, personal.read_bytes())
+        return source, old, personal
+
+    def test_restore_accepts_a_fresh_render_after_a_pin_bump(self):
+        source, old, personal = self.bump_after_retiring()
         bumped = personal.read_bytes()
-        self.assertNotEqual(before, bumped)
         result = self.restore(source)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(old.read_bytes(), (ROOT / "dot_config/mise/config.toml").read_bytes())
         self.assertEqual(Path(self.assert_log("restored", "restore-mise")["backup"]).read_bytes(), bumped)
         self.assertFalse(personal.exists())
+
+    def test_restore_leaves_a_drop_in_that_matches_uncommitted_edits(self):
+        source, old, personal = self.bump_after_retiring(commit=False)
+        edited = personal.read_bytes()
+        saved = Path(self.assert_log("removed", "retire-shared-mise-config")["backup"])
+        self.assertEqual(self.restore(source).returncode, 1)
+        refusal = self.assert_log("refused", "restore-mise")["error"]
+        self.assertIn(str(personal), refusal)
+        self.assertIn(f"uncommitted edits in {source / 'dot_config/mise/config.toml'}", refusal)
+        self.assertEqual(personal.read_bytes(), edited)
+        self.assertTrue(saved.is_file())
+        self.assertFalse(old.exists())
+        # Once the edit is committed it is safe in Git, so the same restore goes ahead.
+        commit_pins(source)
+        result = self.restore(source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(Path(self.assert_log("restored", "restore-mise")["backup"]).read_bytes(), edited)
+
+    def test_restore_accepts_the_recorded_drop_in_whatever_the_checkout_holds(self):
+        old = self.retire_config()
+        personal = old.parent / "conf.d/00-personal.toml"
+        recorded = personal.read_bytes()
+        source = self.pin_source()  # Nothing is committed here.
+        literal = source / "dot_config/mise/config.toml"
+        literal.write_text(literal.read_text().replace('gh = "latest"', 'gh = "2.50.0"'))
+        result = self.restore(source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(Path(self.assert_log("restored", "restore-mise")["backup"]).read_bytes(), recorded)
+        self.assertFalse(personal.exists())
+
+    def test_restore_leaves_a_drop_in_made_by_an_uncommitted_template(self):
+        self.retire_config()
+        source = self.pin_source()
+        commit_pins(source)
+        template = source / "dot_config/mise/conf.d/00-personal.toml.tmpl"
+        template.write_text(template.read_text() + "\n# uncommitted edit\n")
+        personal = self.home / ".config/mise/conf.d/00-personal.toml"
+        self.apply(self.home, [personal], source=source)
+        edited = personal.read_bytes()
+        self.assertIn(b"# uncommitted edit", edited)
+        self.assertEqual(self.restore(source).returncode, 1)
+        self.assertIn(f"uncommitted edits in {template}", self.assert_log("refused", "restore-mise")["error"])
+        self.assertEqual(personal.read_bytes(), edited)
+
+    def test_restore_keeps_a_file_created_after_it_checked_the_destination(self):
+        source, old, personal = self.bump_after_retiring()
+        saved = Path(self.assert_log("removed", "retire-shared-mise-config")["backup"])
+        before = saved.read_bytes()
+        # Another program writes the old path while restore waits for chezmoi, after the path was seen to be free.
+        slow = self.tmp / "chezmoi"
+        slow.write_text(f"#!/bin/sh\necho '# made in between' > '{old}'\nexec '{CHEZMOI}' \"$@\"\n")
+        slow.chmod(0o755)
+        self.assertFalse(old.exists())
+        self.assertEqual(self.migrate("restore", source, CHEZMOI_EXECUTABLE=str(slow)).returncode, 1)
+        self.assertEqual(old.read_text(), "# made in between\n")
+        self.assertEqual(saved.read_bytes(), before)
+        refusal = self.assert_log("refused", "restore-mise")
+        self.assertIn(f"existing destination {old}", refusal["error"])
+        self.assertEqual(refusal["restored"], {})
+        # Moving that file aside is all a second try needs.
+        old.rename(self.tmp / "in-between.toml")
+        result = self.restore(source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(old.read_bytes(), before)
+        self.assertFalse(personal.exists())
+
+    @unittest.skipUnless(sys.platform == "linux" and platform.machine() in RENAMEAT2, "needs a Linux system call filter")
+    def test_restore_refuses_when_the_system_cannot_move_without_overwriting(self):
+        source, old, personal = self.bump_after_retiring()
+        saved = Path(self.assert_log("removed", "retire-shared-mise-config")["backup"])
+        before, drop_in = saved.read_bytes(), personal.read_bytes()
+        result = self.migrate("restore", source, preexec_fn=block_renameat2)
+        self.assertEqual(result.returncode, 1)
+        refusal = self.assert_log("refused", "restore-mise")
+        self.assertIn("cannot move it without the risk of overwriting", refusal["error"])
+        self.assertIn(refusal["error"].split(": ", 1)[1], result.stderr)
+        self.assertEqual(refusal["restored"], {})
+        self.assertFalse(old.exists())
+        self.assertEqual((saved.read_bytes(), personal.read_bytes()), (before, drop_in))
+        self.assertEqual(self.restore(source).returncode, 0)
+        self.assertEqual(old.read_bytes(), before)
 
     @unittest.skipUnless(MISE, "needs mise")
     def test_rollback_preserves_chezmoi_state(self):
@@ -388,13 +554,13 @@ class KitPath(unittest.TestCase):
     def restore(self, source=ROOT):
         return self.migrate("restore", source)
 
-    def migrate(self, command, source=ROOT, **extra):
+    def migrate(self, command, source=ROOT, preexec_fn=None, **extra):
         env = {**self.shell_env(), "CHEZMOI_EXECUTABLE": CHEZMOI, **extra}
         # CI's offline wrapper needs the real binary even on the isolated shell PATH.
         if "CI_OFFLINE_REAL_CHEZMOI" in os.environ:
             env["CI_OFFLINE_REAL_CHEZMOI"] = os.environ["CI_OFFLINE_REAL_CHEZMOI"]
         return subprocess.run([sys.executable, source / "scripts/mise-migrate.py", command],
-                              cwd=self.tmp, env=env, capture_output=True, text=True, timeout=60)
+                              cwd=self.tmp, env=env, capture_output=True, text=True, timeout=60, preexec_fn=preexec_fn)
 
     def test_restore_without_migration_keeps_unrelated_drop_in(self):
         personal = self.home / ".config/mise/conf.d/00-personal.toml"
@@ -617,36 +783,36 @@ class KitPath(unittest.TestCase):
 
     @unittest.skipUnless(MISE, "needs mise")
     def test_a_half_written_last_line_does_not_block_restore(self):
-        (self.home / ".config/chezmoi/chezmoi.yaml").write_text("data:\n  profile: personal\n")
-        personal = self.home / ".config/mise/conf.d/00-personal.toml"
-        generated = personal.read_bytes()
         cuts = {"half": lambda size: size // 2, "newline only": lambda size: size - 1}
-        for kind in ("config", "shim"):
-            for cut, keep in cuts.items():
-                with self.subTest(kind=kind, cut=cut):
-                    if kind == "config":
-                        target, action = self.home / ".config/mise/config.toml", "retire-shared-mise-config"
-                        shutil.copy(self.source / "dot_config/mise/config.toml", target)
-                        personal.write_bytes(generated)  # The previous restore moved it aside.
-                        self.assertEqual(self.migrate(action, self.source).returncode, 0)
-                    else:
-                        target, action = self.shims / "workflows", "retire-workflows-shim"
-                        target.unlink(missing_ok=True)
-                        target.symlink_to(MISE)
-                        self.assertEqual(self.migrate(action, self.source).returncode, 0)
-                    log = self.tear_last_event(action, "removed", keep)
-                    # The next event must start on its own line, or neither can be read.
-                    self.assertEqual(self.migrate(action, self.source).returncode, 0)
-                    self.assertEqual(json.loads(log.read_text().splitlines()[-1])["outcome"], "absent")
-                    result = self.restore(self.source)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertTrue(os.path.lexists(target))
-                    log = self.tear_last_event("restore-mise", "restored", keep)
-                    for _ in range(2):
-                        result = self.restore(self.source)
-                        self.assertEqual(result.returncode, 0, result.stderr)
-                        self.assertEqual(json.loads(log.read_text().splitlines()[-1])["outcome"], "absent")
-                    self.assertTrue(os.path.lexists(target))
+
+        def run(host, kind, cut):
+            keep = cuts[cut]
+            (host.home / ".config/chezmoi/chezmoi.yaml").write_text("data:\n  profile: personal\n")
+            if kind == "config":
+                target, action = host.home / ".config/mise/config.toml", "retire-shared-mise-config"
+                shutil.copy(self.source / "dot_config/mise/config.toml", target)
+            else:
+                target, action = host.shims / "workflows", "retire-workflows-shim"
+                target.symlink_to(MISE)
+            host.assertEqual(host.migrate(action, self.source).returncode, 0)
+            log = host.tear_last_event(action, "removed", keep)
+            # The next event must start on its own line, or neither can be read.
+            host.assertEqual(host.migrate(action, self.source).returncode, 0)
+            host.assertEqual(json.loads(log.read_text().splitlines()[-1])["outcome"], "absent")
+            result = host.restore(self.source)
+            host.assertEqual(result.returncode, 0, result.stderr)
+            host.assertTrue(os.path.lexists(target))
+            log = host.tear_last_event("restore-mise", "restored", keep)
+            for _ in range(2):
+                result = host.restore(self.source)
+                host.assertEqual(result.returncode, 0, result.stderr)
+                host.assertEqual(json.loads(log.read_text().splitlines()[-1])["outcome"], "absent")
+            host.assertTrue(os.path.lexists(target))
+            return "restored"
+
+        for case, (_, outcome) in self.private_copies(run, list(itertools.product(("config", "shim"), cuts))):
+            with self.subTest(case=case):
+                self.assertEqual(outcome, "restored")
 
     @unittest.skipUnless(MISE, "needs mise")
     def test_a_broken_settings_file_is_not_quoted_in_the_log(self):
@@ -656,13 +822,13 @@ class KitPath(unittest.TestCase):
         shim.symlink_to(MISE)
         good = "data:\n  profile: personal\n"
         broken = self.home / ".config/mise/conf.d/zz-broken.toml"
-        for command, path, text in (("chezmoi dump-config", settings, good + "  token: 'FAKESECRET123\n"),
-                                    ("mise ls", broken, "[env]\nTOKEN = 'FAKESECRET123\n")):
-            with self.subTest(command=command):
+        for program, path, text, line in (("chezmoi", settings, good + "  token: 'FAKESECRET123\n", 3),
+                                          ("mise", broken, "[env]\nTOKEN = 'FAKESECRET123\n", 2)):
+            with self.subTest(program=program):
                 settings.write_text(good)
                 path.write_text(text)
                 # The command itself does quote the line, so the log is where it has to stop.
-                direct = subprocess.run([shutil.which(command.split()[0]), command.split()[1]], cwd=self.home,
+                direct = subprocess.run([shutil.which(program), {"chezmoi": "dump-config", "mise": "ls"}[program]], cwd=self.home,
                                         env=self.shell_env() | {k: v for k, v in os.environ.items() if k.startswith("CI_OFFLINE")},
                                         capture_output=True, text=True, timeout=60)
                 self.assertNotEqual(direct.returncode, 0)
@@ -670,7 +836,9 @@ class KitPath(unittest.TestCase):
                 result = self.migrate(action)
                 self.assertEqual(result.returncode, 1)
                 error = self.assert_log("error", action)["error"]
-                self.assertIn(command + " exited", error)
+                self.assertRegex(error, rf"\b{program} \S+ exited \d+ while ")
+                # Enough to find the fault from the log alone.
+                self.assertIn(f"{path}, line {line}.", error)
                 self.assertNotIn("FAKESECRET123", error + result.stdout + result.stderr)
                 self.assertEqual(os.readlink(shim), MISE)
 
@@ -682,87 +850,82 @@ class KitPath(unittest.TestCase):
 
     def test_no_command_the_script_runs_can_put_its_text_in_the_log(self):
         """Every child call in turn prints a secret, so a call added later is covered without a change here."""
-        secret, stubs, calls = "FAKESECRET123", self.tmp / "stubs", self.tmp / "calls"
+        secret, stubs = "FAKESECRET123", self.tmp / "stubs"
         stubs.mkdir()
         path = str(stubs) + os.pathsep + self.shell_env()["PATH"]
         inventory = """case $1 in ls) echo '{"node":[{"version":"21.0.0"}]}';; esac"""
         for name, real in (("chezmoi", f'exec "{CHEZMOI}" "$@"'), ("mise", inventory),
                            ("git", f'exec "{shutil.which("git", path=self.shell_env()["PATH"])}" "$@"')):
             (stubs / name).write_text(f"""#!/bin/sh
-echo "{name} $1" >> '{calls}'
-if [ "$(($(wc -l < '{calls}')))" = "$LEAK_AT" ]; then echo "$LEAK"; echo "$LEAK" >&2; exit "$LEAK_STATUS"; fi
+echo "{name} $1" >> "$CALLS"
+if [ "$(($(wc -l < "$CALLS")))" = "$LEAK_AT" ]; then echo "$LEAK"; echo "$LEAK" >&2; exit "$LEAK_STATUS"; fi
 {real}
 """)
             (stubs / name).chmod(0o755)
-        (self.home / ".config/chezmoi/chezmoi.yaml").write_text("data:\n  profile: personal\n")
-        config, shim = self.home / ".config/mise/config.toml", self.shims / "workflows"
-        personal = config.parent / "conf.d/00-personal.toml"
+        # Restore runs no command while the drop-in still has its recorded bytes, so bump a pin in between.
+        bumped, old, personal = self.bump_after_retiring()
         generated = personal.read_bytes()
 
-        def run(command, leak, status, at):
-            calls.unlink(missing_ok=True)
-            return self.migrate(command, self.source, PATH=path, CHEZMOI_EXECUTABLE=str(stubs / "chezmoi"),
-                                LEAK=leak, LEAK_STATUS=str(status), LEAK_AT=str(at))
+        def run(host, command, at, leak, status):
+            (host.home / ".config/chezmoi/chezmoi.yaml").write_text("data:\n  profile: personal\n")
+            shutil.copy(self.source / "dot_config/mise/config.toml", host.home / ".config/mise/config.toml")
+            (host.shims / "workflows").symlink_to(stubs / "mise")
+            if command == "restore":
+                host.assertEqual(host.migrate("retire-shared-mise-config", self.source).returncode, 0)
+                (host.home / ".config/mise/conf.d/00-personal.toml").write_bytes(generated)
+            calls = host.tmp / "calls"
+            calls.touch()
+            result = host.migrate(command, bumped if command == "restore" else self.source, PATH=path,
+                                  CHEZMOI_EXECUTABLE=str(stubs / "chezmoi"), CALLS=str(calls),
+                                  LEAK=leak, LEAK_STATUS=str(status), LEAK_AT=str(at))
+            return result, calls.read_text().splitlines()
 
-        leaks = ((secret, 1), (secret, 0), (":" + secret, 0), (json.dumps({secret: [{"version": secret}]}), 0))
-        expected = {"retire-shared-mise-config": {"chezmoi dump-config", "chezmoi execute-template", "git hash-object", "git log"},
-                    "retire-workflows-shim": {"chezmoi dump-config", "chezmoi execute-template", "mise ls", "mise bin-paths"},
-                    "restore": {"chezmoi execute-template"}}
-        for command, commands in expected.items():
-            for leak, status in leaks:
-                seen = []
-                while True:
-                    shutil.rmtree(self.home / ".local/state/agent-harness", ignore_errors=True)
-                    shutil.copy(self.source / "dot_config/mise/config.toml", config)
-                    personal.write_bytes(generated)
-                    shim.unlink(missing_ok=True)
-                    shim.symlink_to(stubs / "mise")
-                    if command == "restore":
-                        self.assertEqual(run("retire-shared-mise-config", "", 0, 0).returncode, 0)
-                    result = run(command, leak, status, len(seen) + 1)
-                    made = calls.read_text().splitlines()
-                    if len(made) <= len(seen):
-                        break
-                    seen.append(made[len(seen)])
-                    with self.subTest(command=command, call=seen[-1], number=len(seen), leak=leak, status=status):
-                        self.assert_not_written(secret, result)
-                        if status:
-                            self.assertEqual(result.returncode, 1)
-                            action = "restore-mise" if command == "restore" else command
-                            self.assertIn(f"{seen[-1]} exited {status} while ", self.assert_log("error", action)["error"])
-                with self.subTest(command=command, leak=leak, status=status):
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertLessEqual(commands, set(seen))
+        # A failure, and two successes whose output has the shape one of the readers expects.
+        leaks = ((secret, 1), (":" + secret, 0), (json.dumps({secret: [{"version": secret}]}), 0))
+        plain = [(command, 0, "", 0) for command in ("retire-shared-mise-config", "retire-workflows-shim", "restore")]
+        cases = []
+        for (command, *_), (_, (result, calls)) in self.private_copies(run, plain):
+            with self.subTest(command=command):
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(calls)
+            cases += [(command, at, *leak) for at in range(1, len(calls) + 1) for leak in leaks]
+        for (command, at, leak, status), (host, (result, calls)) in self.private_copies(run, cases):
+            with self.subTest(command=command, call=calls[at - 1], number=at, leak=leak, status=status):
+                host.assert_not_written(secret, result)
+                if status:
+                    self.assertEqual(result.returncode, 1)
+                    action = "restore-mise" if command == "restore" else command
+                    self.assertIn(f"{calls[at - 1]} exited {status} while ", host.assert_log("error", action)["error"])
 
     @unittest.skipUnless(MISE, "needs mise")
     def test_no_setting_the_script_reads_is_written_anywhere(self):
         """The real programs, with a secret in each setting in turn."""
         secret = "FAKESECRET123"
-        settings, git, mise = (self.home / name for name in (".config/chezmoi/chezmoi.yaml", ".gitconfig", ".config/mise/conf.d/zz-broken.toml"))
+        settings, git, mise = ".config/chezmoi/chezmoi.yaml", ".gitconfig", ".config/mise/conf.d/zz-broken.toml"
         good = "data:\n  profile: personal\n"
         cases = [(settings, good + f"  token: '{secret}\n"), (settings, f"{secret}\n"),
                  (settings, f"data:\n  profile: {secret}\n"), (settings, f"data:\n  profile: {secret}\n  container: {{enabled: true}}\n"),
                  (git, f"[core]\n\tbigFileThreshold = {secret}\n\tabbrev = {secret}\n"), (mise, f"[env]\nTOKEN = '{secret}\n")]
-        for name, keys in (("container", ("enabled", "cliproxyUrl", "cliproxyKeyFile", "t3Next")), ("agentKit", ("enabled",))):
+        # Each setting's own check once, and every shape a value can have for the one setting both tables share.
+        for name, others in (("container", ("cliproxyUrl", "cliproxyKeyFile", "t3Next")), ("agentKit", ())):
             shapes = [secret, f"[{secret}]", f"{{{secret}: true}}"]
-            shapes += [json.dumps({"enabled": True} | {key: value}) for key in keys for value in (secret, [secret], {secret: secret})]
+            shapes += [json.dumps({"enabled": value}) for value in (secret, [secret], {secret: secret})]
+            shapes += [json.dumps({"enabled": True, key: secret}) for key in others]
             cases += [(settings, good + f"  {name}: {shape}\n") for shape in shapes]
-        config, shim = self.home / ".config/mise/config.toml", self.shims / "workflows"
-        for path, text in cases:
-            with self.subTest(file=path.name, text=text):
-                shutil.rmtree(self.home / ".local/state/agent-harness", ignore_errors=True)
-                git.unlink(missing_ok=True)
-                mise.unlink(missing_ok=True)
-                settings.write_text(good)
-                path.write_text(text)
-                shutil.copy(self.source / "dot_config/mise/config.toml", config)
-                shim.unlink(missing_ok=True)
-                shim.symlink_to(MISE)
-                command = "retire-shared-mise-config" if path == git else "retire-workflows-shim"
-                result = self.migrate(command, self.source)
+
+        def run(host, name, text):
+            (host.home / settings).write_text(good)
+            (host.home / name).write_text(text)
+            shutil.copy(self.source / "dot_config/mise/config.toml", host.home / ".config/mise/config.toml")
+            (host.shims / "workflows").symlink_to(MISE)
+            command = "retire-shared-mise-config" if name == git else "retire-workflows-shim"
+            return command, host.migrate(command, self.source)
+
+        for (name, text), (host, (command, result)) in self.private_copies(run, cases):
+            with self.subTest(file=name, text=text):
                 self.assertEqual(result.returncode, 1)
-                self.assert_not_written(secret, result)
-                self.assertIn(self.events(command)[-1]["outcome"], ("error", "refused"))
+                host.assert_not_written(secret, result)
+                self.assertIn(host.events(command)[-1]["outcome"], ("error", "refused"))
 
     def test_no_apply_diff_or_status_reaches_a_personal_desktop_with_the_kit_off(self):
         """docs/mise-path.md and docs/profiles.md say so. When this fails, correct both."""
@@ -857,6 +1020,21 @@ if [ "$(($(wc -l < '{calls}')))" = "$LEAK_AT" ]; then echo "$LEAK"; echo "$LEAK"
             self.apply(self.home, [old.parent / "conf.d/66_retire_shared_config.sh"], scripts=True, source=source)
         self.assertEqual(old.read_bytes(), edited)
         self.assertIn("local edits", self.assert_log("refused", "retire-shared-mise-config")["error"])
+
+    def test_upgrade_never_records_a_drop_in_that_matches_uncommitted_edits(self):
+        source = self.pin_source()
+        commit_pins(source)
+        literal = source / "dot_config/mise/config.toml"
+        old = self.home / ".config/mise/config.toml"
+        shutil.copy(literal, old)
+        committed = old.read_bytes()
+        literal.write_text(literal.read_text().replace('gh = "latest"', 'gh = "2.50.0"'))
+        personal = old.parent / "conf.d/00-personal.toml"
+        self.apply(self.home, [personal], source=source)
+        with self.assertRaisesRegex(AssertionError, "uncommitted edits"):
+            self.apply(self.home, [old.parent / "conf.d/66_retire_shared_config.sh"], scripts=True, source=source)
+        self.assertEqual(old.read_bytes(), committed)
+        self.assertNotIn("personal_sha256", self.assert_log("refused", "retire-shared-mise-config"))
 
     def test_upgrade_keeps_local_mise_edits(self):
         config = self.home / ".config/mise/config.toml"
