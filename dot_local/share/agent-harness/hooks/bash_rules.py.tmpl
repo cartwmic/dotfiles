@@ -307,7 +307,7 @@ DOCKER = (
 )
 
 
-ONE_TEST = "One Python test while editing is fine here: `python3 tests/<folder>/test_x.py Class.test_m` (the file run directly), `python3 -m unittest pkg.module.Class.test_name`, `pytest path.py::test_x` or `pytest -k expr`."
+ONE_TEST = {{ if eq .profile "personal" }}"To run a test, type `kgate test <file> [Class.test_m]` or `kgate test <folder>`: one named test runs here for up to a minute, the rest on the cluster (for a long run: `run-and-wake -- kgate test <folder>`)."{{ else }}"One Python test while editing is fine here: `python3 tests/<folder>/test_x.py Class.test_m` (the file run directly), `python3 -m unittest pkg.module.Class.test_name`, `pytest path.py::test_x` or `pytest -k expr`."{{ end }}
 
 HEAVY = (
     "`%s` is refused in agent sessions in the agent host pod: the pod is shared by every agent and the coordinator, and heavy jobs (tests, journeys, stress runs) run on the cluster (playbook 83fbe006). "

@@ -12,6 +12,9 @@ heavy-gate's command line (`--wait SECONDS -- CMD`) plus the profile and a few o
     kgate cluster-setup NAME --from-context CTX   write a one-context kubeconfig and a cluster-file skeleton (once, for a profile with cluster = "NAME")
     kgate report [--days N] [--repo NAME] [--all] [--json]   read-only: per repo and command, the job log's runs, times, cores, memory and jobs that did not run
     kgate prune [--delete]                    retention for <state>/kgate-<epoch>-<pid>.out/: a dry run unless --delete (docs/kgate.md, "Prune")
+{{- if eq .profile "personal" }}
+    kgate test FILE [NAME] | FOLDER           run a test: one named test here for up to a minute, everything else on the cluster (docs/kgate.md, "kgate test")
+{{- end }}
 
 `cancel` is the only supported way to stop a job: it signals that job's one client and nothing else. Never pkill.
 
@@ -3147,6 +3150,9 @@ class Job:
         end = time.time()
         reason = self.mask(reason) if reason else reason
         self.rec.update({"end": utc(end), "duration_s": round(end - self.t0, 3), "exit": code, "reason": reason})
+{{- if eq .profile "personal" }}
+        self.rec["agents_cpu"] = agents_cpu()
+{{- end }}
         with open(os.path.join(self.state, "log.jsonl"), "a") as f:
             f.write(json.dumps(self.rec) + "\n")
         self.note("exit %d%s node=%s peak=%s log=%s" % (code, " (" + reason + ")" if reason else "", self.rec["node"],
@@ -3158,6 +3164,410 @@ class Job:
 def verdict(started, reason):
     """The last line of a job that kgate ended itself, for a reader who sees only the end of the output."""
     return "%s (neither a pass nor a fail): %s" % ("DID NOT FINISH" if started else "NEVER RAN", reason.splitlines()[0])
+{{- if eq .profile "personal" }}
+
+
+# ---------------------------------------------------------------- kgate test
+# One command for a test (docs/kgate.md, "kgate test"). The *_plan functions decide what to run and only read files; run_here is the only thing that runs it on this computer.
+TEST_LOCK = "/tmp/omarchy-tests.lock"   # every test run on this computer takes this lock, so there is one at a time (tests/README.md)
+TEST_LIMIT_S = 60     # how long one named test may take here, the wait for the lock included, before it goes to the cluster
+TEST_TICK_S = 0.2     # how often a wait here looks at the clock and at a stop
+TEST_TAIL = 65536     # how much of the end of the output is kept to read the number of skipped tests from
+HERE_LOG = "here.jsonl"   # one record for each `kgate test` answered on this computer. Not log.jsonl: its readers take a record there for a cluster job, and the merge gate takes a green one for a receipt
+TEST_FORMS = "`kgate test tests/x/test_y.py Class.test_z`, `kgate test tests/x/test_y.py`, `kgate test tests/x` or `kgate test src/a.test.ts`"
+PY_TEST = re.compile(r"test.*\.py|.*_test\.py")
+JS_TEST = re.compile(r".+\.(?:test|spec)\.[cm]?[jt]sx?")
+PY_NAME = re.compile(r"(\w+(?:(?:\.|::)\w+)*)(\[.*\])?")   # Class.test_z, Class::test_z, test_z[param]
+USES_PYTEST = re.compile(r"^\s*(?:import|from)\s+pytest\b", re.M)
+JS_RUNNER = re.compile(r"""(?:from|import|require\()\s*["'](vitest|node:test|bun:test)["']""")
+SUMMARIES = (   # the line each runner ends with: `count` is the number of skipped tests, `words` the text that names it when there are any
+    re.compile(r"^Ran \d+ tests? in .*\n\n(?:OK|FAILED|NO TESTS RAN)(?P<words>.*)$", re.M),                                                   # unittest
+    re.compile(r"^(?:=+ )?(?P<words>(?:\d+ [a-z]+(?:, )?)+|no tests ran) in [\d.]+s\b", re.M),                                               # pytest
+    re.compile(r"^(?:#|\u2139) skipped (?P<count>\d+)$", re.M),                                                                              # node --test
+    re.compile(r"^ *Tests  +(?P<words>.*)\(\d+\)$", re.M),                                                                                   # vitest
+    re.compile(r"^ *\d+ pass\n(?: *(?P<count>\d+) skip\n)?", re.M))                                                                          # bun test
+
+
+class Refused(Exception):
+    """`kgate test` cannot place what was typed. The message says what to type instead."""
+
+
+def test_ask(args):
+    """(path, name) from what was typed: FILE, FILE NAME, FILE::NAME or FOLDER."""
+    if not args or len(args) > 2 or any(a.startswith("-") for a in args):
+        raise Refused("type one file or folder and at most one test name, with no flags: " + TEST_FORMS)
+    path, _, name = args[0].partition("::")
+    if len(args) == 2:
+        if name or os.path.exists(args[1]):
+            raise Refused("one file or folder at a time: type one `kgate test` for each")
+        name = args[1]
+    return path, name
+
+
+def read_text(path):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def up_from(folder, root):
+    """The folder and each one above it, up to root."""
+    while True:
+        yield folder
+        if folder == root or os.path.dirname(folder) == folder:
+            return
+        folder = os.path.dirname(folder)
+
+
+def nearest(folder, root, *names):
+    """The first folder from `folder` up to root that holds one of the names, or None."""
+    return next((d for d in up_from(folder, root) if any(os.path.exists(os.path.join(d, n)) for n in names)), None)
+
+
+def test_files(folder, pattern):
+    found = []
+    for base, folders, names in os.walk(folder):
+        folders[:] = sorted(d for d in folders if d != "node_modules" and not d.startswith("."))
+        found += [os.path.join(base, n) for n in sorted(names) if pattern.fullmatch(n)]
+    return found
+
+
+def python_plan(path, files, name, root):
+    """(folder to run in, command, one named test?, what to say) for Python: pytest where the repo sets it up, else unittest."""
+    folder = path if os.path.isdir(path) else os.path.dirname(path)
+    got = PY_NAME.fullmatch(name) if name else None
+    if name and not got:
+        raise Refused("%s is not the name of a Python test: type `kgate test %s Class.test_z`" % (name, os.path.relpath(path)))
+    parts = re.split(r"::|\.", got[1]) if got else []
+    if parts[:1] == [os.path.splitext(os.path.basename(path))[0]]:   # test_y.Class.test_z
+        parts = parts[1:]
+    one = bool(parts) and parts[-1].startswith("test")
+    param = (got[2] or "") if got else ""
+    setup = next((d for d in up_from(folder, root) if os.path.exists(os.path.join(d, "pytest.ini")) or "[tool.pytest" in read_text(os.path.join(d, "pyproject.toml"))), None)
+    if setup or nearest(folder, root, "conftest.py") or any(USES_PYTEST.search(read_text(f)) for f in files):
+        cwd = setup or root
+        uv = ["uv", "run"] if os.path.exists(os.path.join(cwd, "uv.lock")) else []
+        return cwd, uv + ["python3", "-m", "pytest", "::".join([os.path.relpath(path, cwd)] + parts) + param], one, None
+    run = ["python3", "-m", "unittest", "discover", "-s", os.path.relpath(folder, root)]
+    if folder != path:
+        run += ["-p", os.path.basename(path)]
+        if parts:
+            run += ["-k", "*." + ".".join(parts) + param + ("" if one else ".*")]
+        return root, run, one, None
+    # unittest finds test*.py in the folder and in the packages below it, and says nothing about the rest
+    missed = sorted({os.path.dirname(f) for f in files if any(not os.path.exists(os.path.join(d, "__init__.py")) for d in up_from(os.path.dirname(f), folder) if d != folder)})
+    if missed and len(missed) == len({os.path.dirname(f) for f in files}):
+        raise Refused("%s has its tests in the folders below it: type one of them, for example `kgate test %s`" % (os.path.relpath(path), shlex.quote(os.path.relpath(missed[0]))))
+    return root, run, False, "not run, name them to run them: " + ", ".join(os.path.relpath(d) for d in missed) if missed else None
+
+
+def js_runner(path, root):
+    """The runner the test file imports, else vitest when the nearest package.json names it, else None."""
+    got = JS_RUNNER.search(read_text(path))
+    if got:
+        return got[1]
+    home = nearest(os.path.dirname(path), root, "package.json")
+    return "vitest" if home and '"vitest"' in read_text(os.path.join(home, "package.json")) else None
+
+
+def js_plan(path, files, name, root):
+    """The same for JavaScript and TypeScript. The name is matched as text, not as a pattern."""
+    runners = sorted({js_runner(f, root) or "" for f in files})
+    if "" in runners:
+        raise Refused("%s imports none of vitest, node:test and bun:test: run it with its own command, `run-and-wake -- kgate -- CMD`" % os.path.relpath(next(f for f in files if not js_runner(f, root))))
+    if len(runners) > 1:
+        raise Refused("%s has tests for %s: type one file at a time" % (os.path.relpath(path), " and ".join(runners)))
+    cwd = nearest(path if os.path.isdir(path) else os.path.dirname(path), root, "package.json") or root
+    text = re.sub(r"[\\^$.*+?()\[\]{}|/]", r"\\\g<0>", name)
+    if runners == ["node:test"]:
+        types = ["--experimental-strip-types"] if any(re.search(r"\.[cm]?tsx?$", f) for f in files) else []
+        return cwd, ["node", *types, "--test", *(["--test-name-pattern", text] if name else []), *(os.path.relpath(f, cwd) for f in files)], bool(name), None
+    run = ["npx", "vitest", "run"] if runners == ["vitest"] else ["bun", "test"]
+    return cwd, run + ["./" + os.path.relpath(path, cwd) if run[0] == "bun" else os.path.relpath(path, cwd)] + (["-t", text] if name else []), bool(name), None
+
+
+def test_plan(args):
+    """(folder to run in, command, one named test?, what to say, has cluster settings?) for what was typed, or Refused."""
+    asked, name = test_ask(args)
+    path = os.path.abspath(asked)
+    path = os.path.realpath(path) if os.path.isdir(path) else os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+    if not os.path.exists(path):
+        raise Refused("there is no %s in %s: type the path of a test file or folder, for example %s" % (asked, os.getcwd(), TEST_FORMS))
+    folder = path if os.path.isdir(path) else os.path.dirname(path)
+    try:
+        root = os.path.realpath(git(folder, "rev-parse", "--show-toplevel").decode().strip())
+    except Unavailable:
+        root = None
+    if folder == path:
+        python, js = test_files(path, PY_TEST), test_files(path, JS_TEST)
+        if name:
+            raise Refused("a test name needs its file: type `kgate test FILE NAME`")
+        if python and js:
+            raise Refused("%s has Python and JavaScript tests: type one file at a time, or `run-and-wake -- kgate -- python3 -m unittest discover -s %s` for its Python tests" % (asked, shlex.quote(os.path.relpath(path, root or os.getcwd()))))
+    else:
+        python, js = ([path] if pattern.fullmatch(os.path.basename(path)) else [] for pattern in (PY_TEST, JS_TEST))
+    if not python and not js:
+        raise Refused("%s has no test file (test_*.py, *_test.py, *.test.ts and the like): for any other command type `run-and-wake -- kgate -- CMD`" % asked)
+    plan = (python_plan if python else js_plan)(path, python or js, name, root or folder)
+    return (*plan, bool(root) and os.path.exists(os.path.join(root, "kgate.toml")))
+
+
+def plain(text):
+    return re.sub(r"\x1b\[[\d;]*m", "", text)
+
+
+def skipped_tests(text):
+    """How many tests the runner says it skipped, read from its last summary; None when there is none."""
+    last = max((m for rx in SUMMARIES for m in rx.finditer(plain(text))), key=lambda m: m.start(), default=None)
+    if last is None:
+        return None
+    got = last.groupdict()
+    if "count" in got:
+        return int(got["count"] or 0)
+    words = re.search(r"\bskipped=(\d+)|\b(\d+) skipped", got["words"])
+    return int(words[1] or words[2]) if words else 0
+
+
+def no_test_ran(text):
+    """Did node or vitest run no test at all? Both exit 0 when a name matches nothing (node counts the file itself as one that passed); unittest and pytest exit 5."""
+    text = plain(text)
+    node, vitest = re.findall(r"^(?:#|\u2139) tests (\d+)$", text, re.M), re.findall(r"^ *Tests  +(.*)\(\d+\)$", text, re.M)
+    if node:
+        return len(re.findall(r"^(?:\u2714|ok \d+ -) \S+\.[cm]?[jt]sx?(?: \(.*\))?$", text, re.M)) >= int(node[-1])
+    return bool(vitest) and not re.search("passed|failed", vitest[-1])
+
+
+def test_line(where, code, text):
+    """The last line of a test that ran to its end."""
+    skipped = skipped_tests(text)
+    return "ran %s, exit %d, %s%s" % (where, code, "skips unknown" if skipped is None else "%d skipped" % skipped, ". NO TEST RAN: check the name" if no_test_ran(text) else "")
+
+
+def below(pid, pairs):
+    """Every process under pid, from (pid, parent) pairs."""
+    children, found, todo = {}, set(), [pid]
+    for child, parent in pairs:
+        children.setdefault(parent, []).append(child)
+    while todo:
+        new = [c for c in children.get(todo.pop(), []) if c not in found]
+        found.update(new)
+        todo += new
+    return found
+
+
+def processes_below_me():
+    ps = subprocess.Popen(["ps", "-A", "-o", "pid=", "-o", "ppid="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    text = ps.communicate()[0].decode()
+    return below(os.getpid(), [tuple(map(int, line.split())) for line in text.splitlines()]) - {ps.pid}
+
+
+def adopt_orphans(on):
+    """On Linux a process whose parent ended becomes a child of this one while this is on, so stop_all finds a test's process even when it moved to a session of its own and its parent is gone.
+    A Mac has no such call."""
+    if sys.platform.startswith("linux"):
+        import ctypes
+        ctypes.CDLL(None).prctl(36, int(on), 0, 0, 0)   # PR_SET_CHILD_SUBREAPER
+
+
+def stop_all(before):
+    """Kill every process below this one that was not there before, and wait for each, until none is left."""
+    while True:
+        left = processes_below_me() - before
+        if not left:
+            return
+        for pid in left:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:   # another user's (a sudo): not ours to stop
+                before.add(pid)
+        for pid in left - before:
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:   # its parent waits for it, or it comes to this process next
+                pass
+
+
+def run_child(cmd, over, show):
+    """Run cmd at low priority until it ends or over() is true, give its output to show(), and leave no process of it behind. Its exit code, or None when it was stopped."""
+    adopt_orphans(True)
+    before = processes_below_me()
+    child = subprocess.Popen(["nice", "-n", "19", *cmd], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        pipes = [child.stdout.fileno()]
+        while not over():
+            code = child.poll()
+            if select.select(pipes, [], [], 0 if code is not None else TEST_TICK_S)[0]:
+                data = os.read(pipes[0], 65536)
+                pipes = pipes if data else []
+                show(data)
+            elif code is not None:   # it ended and its output is read; something it left running may hold the pipe open
+                return code if code >= 0 else 128 - code
+        return None
+    finally:
+        stop_all(before)
+        adopt_orphans(False)
+        child.poll()
+        child.stdout.close()
+
+
+def take_turn(over, say):
+    """The lock every test on this computer takes, as an open file that holds it, or None when over() came first. The wait is a blocking flock on a thread: a look every so often would lose
+    each turn to the callers of flock(1), which are woken the moment it is free."""
+    lock = os.open(TEST_LOCK, os.O_RDWR | os.O_CREAT, 0o666)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return lock
+    except BlockingIOError:
+        say("waiting: another test is running here")
+    got, left, both = threading.Event(), threading.Event(), threading.Lock()
+
+    def wait():
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with both:
+            if left.is_set():   # nobody waits for it any more
+                os.close(lock)
+            else:
+                got.set()
+    threading.Thread(target=wait, daemon=True).start()
+    while not got.wait(TEST_TICK_S):
+        with both:
+            if over() and not got.is_set():
+                left.set()
+                return None
+    return lock
+
+
+def run_here(cmd, deadline, show, say):
+    """Run cmd on this computer when its turn comes. (started, exit code or None, the signal that stopped kgate or None); no code and no signal: not done at the deadline."""
+    stops = []
+    over = lambda: bool(stops) or (deadline is not None and time.monotonic() >= deadline)
+    old = {s: signal.signal(s, lambda number, frame: stops.append(number)) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP) if signal.getsignal(s) is not signal.SIG_IGN}   # nohup ignores SIGHUP: it stays ignored
+    try:
+        lock = take_turn(over, say)
+        if lock is None:
+            return False, None, stops[0] if stops else None
+        try:
+            code = run_child(cmd, over, show)
+        finally:
+            os.close(lock)
+        return True, code, stops[0] if stops and code is None else None
+    finally:
+        for number, handler in old.items():
+            signal.signal(number, handler)
+
+
+def test_main(args):
+    """kgate test. (exit code, None) when the answer is from this computer, (None, the arguments of a kgate job) when the test goes to the cluster."""
+    t0, deadline, rec = time.time(), time.monotonic() + TEST_LIMIT_S, {}
+    TestJob.ask = "test-%d-%d" % (t0, os.getpid())
+
+    def say(text):
+        print("kgate: " + text, file=sys.stderr, flush=True)
+
+    def done(outcome, code, **more):
+        os.makedirs(state_dir(), exist_ok=True)
+        with open(os.path.join(state_dir(), HERE_LOG), "a") as f:
+            f.write(json.dumps({"id": TestJob.ask, "job": os.environ.get("RUN_AND_WAKE_JOB"), "thread": os.environ.get("T3CODE_THREAD_ID"), "start": utc(t0), "end": utc(),
+                                "duration_s": round(time.time() - t0, 3), "asked": args, **rec, "outcome": outcome, "exit": code, **more, "agents_cpu": agents_cpu()}) + "\n")
+        return code, None
+
+    try:
+        cwd, cmd, one, note, settings = test_plan(args)
+    except Refused as e:
+        say("refused: %s" % e)
+        return done("refused", USAGE, reason=str(e))
+    rec = {"cwd": cwd, "cmd": shlex.join(cmd)}
+    os.chdir(cwd)
+    if note:
+        say(note)
+    # the cluster gets no ignored file, so no node_modules: the test's own packages are installed there first
+    away = ["--", "sh", "-c", "npm ci && " + shlex.join(cmd)] if cmd[0] in ("npx", "node", "bun") and os.path.exists("package-lock.json") else ["--", *cmd]
+    if settings and not one:
+        say("on the cluster, in %s: %s" % (cwd, rec["cmd"]))
+        return None, away
+    say("here, in %s: %s" % (cwd, rec["cmd"]))
+    held, tail = [], [b""]
+
+    def show(data):
+        tail[0] = (tail[0] + data)[-TEST_TAIL:]
+        if settings:   # it may still go to the cluster: nothing of this run is shown before it is known to count
+            held.append(data)
+        else:
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+
+    started, code, stop = run_here(cmd, deadline if settings else None, show, say)
+    if stop:
+        why = "interrupted (%s)" % signal.Signals(stop).name
+        say(verdict(started, why))
+        return done("stopped", 128 + stop, reason=why)
+    if code is None:
+        say(("not done after %d s here, so it was stopped" if started else "no turn here after %d s, so it did not start") % TEST_LIMIT_S + "; it runs on the cluster now, and only that result counts")
+        done("moved", None)
+        return None, away
+    sys.stdout.buffer.write(b"".join(held))
+    sys.stdout.buffer.flush()
+    text = tail[0].decode(errors="replace")
+    say(test_line("here", code, text))
+    return done("done", code, skipped=skipped_tests(text))
+
+
+class TestJob(Job):
+    """The cluster job of a `kgate test`: stdout has the test's own output, and every line of kgate (its notes and the pod side's markers) goes to stderr."""
+    ask = None    # the id of the `kgate test` that made it
+    part = b""    # the end of the output so far, when it is not a whole line
+
+    def _put(self, data):
+        self.log.write(data)
+        *lines, self.part = (self.part + data).split(b"\n")
+        for line in lines:
+            self.show(line + b"\n")
+
+    def flush(self):
+        super().flush()
+        part, self.part = self.part, b""
+        self.show(part)
+
+    def note(self, text):
+        self.flush()
+        line = self.mask(("kgate: " + text + "\n").encode())
+        self.log.write(line)
+        self.show(line, sys.stderr)
+
+    def show(self, line, to=None):
+        to = to or (sys.stderr if line.startswith(b"kgate[%s]: " % self.id.encode()) else sys.stdout)
+        if self.console:
+            try:
+                to.buffer.write(line)
+                to.buffer.flush()
+            except BrokenPipeError:
+                self.console = False
+
+    def finish(self, code, reason):
+        text = read_text(self.logpath)[-TEST_TAIL:]
+        self.rec.update(test=self.ask, skipped=None if reason else skipped_tests(text))
+        super().finish(code, reason)
+        if not reason:   # with a reason the last line is the verdict
+            self.note(test_line("on the cluster", code, text))
+
+
+AGENTS_SLICE = "/sys/fs/cgroup/user.slice/user-%d.slice/user@%d.service/app.slice/app-t3code.slice"   # the group every agent session of this computer is in
+
+
+def agents_cpu(folder=None):
+    """The processor counters of the agents' group, with the boot they count from; None where there is no such group (a Mac, a pod)."""
+    folder = folder or AGENTS_SLICE % (os.getuid(), os.getuid())
+    try:
+        stat_now = dict(line.split() for line in read_text(os.path.join(folder, "cpu.stat")).splitlines())
+        counters = {key: int(stat_now[key]) for key in ("usage_usec", "nr_throttled", "nr_periods")}
+        return {"boot": read_text("/proc/sys/kernel/random/boot_id").strip(), "period_usec": int(read_text(os.path.join(folder, "cpu.max")).split()[1]), **counters}
+    except (KeyError, ValueError, IndexError):
+        return None
+{{- end }}
 
 
 def parse_args(argv):
@@ -3193,6 +3603,9 @@ USAGE_TEXT = "usage: kgate [--profile FILE] [--wait SECONDS] [--cpu N] [--mem SI
              "       kgate cluster-setup NAME --from-context CTX [--namespace NS]   write a one-context kubeconfig and a cluster-file skeleton (profiles with cluster = NAME)\n" \
              "       kgate report [--days N] [--repo NAME] [--all] [--json]   read-only summary of the job log, per repo and command (docs/kgate.md)\n" \
              "       kgate prune [--delete]   dry run by default: the job output folders it would remove, a total and the bytes it would free (docs/kgate.md, \"Prune\")\n" \
+{{- if eq .profile "personal" }}
+             "       kgate test FILE [NAME] | FOLDER   run a test: one named test here for up to a minute, everything else on the cluster (docs/kgate.md, \"kgate test\")\n" \
+{{- end }}
              "cpu (--cpu or the profile) is rounded up to whole 4-cpu slots on the homelab (1-3 -> 4, 6 -> 8); the client prints a line when it does.\n" \
              "exit: CMD's code; 64 bad command line; 69 could not run on the cluster (kgate never runs CMD on this Mac); 75 pod still Unschedulable after --sched-wait (default 1800 s, env KGATE_SCHED_WAIT). See docs/kgate.md."
 
@@ -3562,6 +3975,75 @@ def report_text(rows, since, days, repo, jobs, bad, path, top=None):
             "peak %% limit = the worst job's peak memory as a share of that job's own limit. SLOW = median wall over %d s, listed first."
             % REPORT_SLOW_WALL_S]
     return out
+{{- if eq .profile "personal" }}
+
+
+def report_epoch(rec, key):
+    try:
+        return datetime.datetime.strptime(rec[key], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def report_days(records, here, live, now, days, tz=None):
+    """One row per day (this computer's own days, or tz's) since the first record of the last `days` days. `records` are the cluster jobs, `here` the runs on this computer, `live` the agents'
+    counters now. The counters only grow within one boot, so what was used between two records of the same boot is their difference; a difference that crosses midnight is split by time."""
+    end_of = [(report_epoch(r, "end"), r) for r in records + here if isinstance(r, dict)]
+    samples = {t: r["agents_cpu"] for t, r in end_of if t is not None and r.get("agents_cpu")}
+    if live:
+        samples[now.timestamp()] = live
+    times = sorted(samples)
+    pairs = [(a, b, samples[a], samples[b]) for a, b in zip(times, times[1:]) if samples[a]["boot"] == samples[b]["boot"] and samples[a]["usage_usec"] <= samples[b]["usage_usec"]]
+    jobs = [(report_epoch(r, "start"), report_epoch(r, "end"), r) for r in records if isinstance(r, dict)]
+    jobs = [(s, e, r) for s, e, r in jobs if s is not None and e is not None]
+    since = (now - datetime.timedelta(days=days)).timestamp()
+    first = min((t for t, _ in end_of if t is not None and t >= since), default=None)
+    rows = []
+    if first is None:
+        return rows
+    day = datetime.datetime.fromtimestamp(first, tz).date()
+    while day <= now.astimezone(tz).date():
+        after = day + datetime.timedelta(days=1)
+        start, end = (datetime.datetime(d.year, d.month, d.day, tzinfo=tz).timestamp() for d in (day, after))
+        end = min(end, now.timestamp())
+        used = held = periods = measured = 0.0
+        for a, b, old, new in pairs:
+            both = min(b, end) - max(a, start)
+            if both > 0:
+                part = both / (b - a)
+                measured += both
+                used += part * (new["usage_usec"] - old["usage_usec"])
+                held += part * (new["nr_throttled"] - old["nr_throttled"]) * new["period_usec"]
+                periods += part * (new["nr_periods"] - old["nr_periods"])
+        busy, reached = 0.0, start
+        for a, b in sorted((s + (r.get("queue_wait_s") or 0), e) for s, e, r in jobs if r.get("node")):   # the time in which at least one job had its place
+            a, b = max(a, reached), min(b, end)
+            if b > a:
+                busy, reached = busy + b - a, b
+        waits = sorted((r.get("queue_wait_s") or 0) for s, _, r in jobs if start <= s < end and (r.get("node") or r.get("queue_wait_s") is not None))
+        length = max(end - start, 1.0)
+        rows.append({
+            "day": day.isoformat(), "records": sum(t is not None and start <= t < end for t, _ in end_of), "measured_pct": round(100 * measured / length),
+            "agents_cpu_h": round(used / 3.6e9, 2) if measured else None,
+            "held_h": round(held / 3.6e9, 2) if measured and periods else None,   # no period was counted: no limit was set
+            "no_job_pct": round(100 * (1 - busy / length)),
+            "jobs": len(waits), "wait_median_s": round(statistics.median(waits), 1) if waits else None, "wait_p90_s": round(report_p90(waits), 1) if waits else None,
+        })
+        day = after
+    return rows
+
+
+def report_days_text(rows):
+    if not rows:
+        return []
+    head = ["day", "agents cpu h", "held h", "no job", "jobs", "wait med s", "wait p90 s", "note"]
+    body = [[r["day"], report_fmt(r["agents_cpu_h"], 1), report_fmt(r["held_h"], 2), "%d%%" % r["no_job_pct"], str(r["jobs"]), report_fmt(r["wait_median_s"], 0), report_fmt(r["wait_p90_s"], 0),
+             "" if r["measured_pct"] >= 99 and r["records"] else "incomplete: %sprocessor use measured for %d%% of the day" % ("" if r["records"] else "no records, ", r["measured_pct"])] for r in rows]
+    widths = [max(len(cell) for cell in col) for col in zip(head, *body)]
+    return ["", "per day, this computer (its own time zone):"] + ["  ".join(cell.ljust(w) for cell, w in zip(line, widths)).rstrip() for line in [head] + body] + [
+        "agents cpu h = processor hours all agent sessions used here, from the counters each record stores; - where there are none. held h = how long they were held at their processor limit; - when no limit was set.",
+        "no job = the share of the day in which no job from this computer had a place on the cluster. wait = how long a job waited for a place."]
+{{- end }}
 
 
 def read_job_log(path):
@@ -3612,11 +4094,18 @@ def report_main(argv):
     since = now - datetime.timedelta(days=o.days)
     rows = report_rows(records, now, o.days, o.repo)
     jobs = sum(r["runs"] for r in rows)
+{{- if eq .profile "personal" }}
+    here, _, _ = read_job_log(os.path.join(state_dir(), HERE_LOG))
+    daily = [] if o.repo else report_days(records, here, agents_cpu(), now, o.days)   # a day is the whole computer's, so --repo leaves it out
+{{- end }}
     if o.json:
-        print(json.dumps({"repo": o.repo, "window_days": o.days, "since": since.isoformat(), "jobs": jobs, "unreadable_lines": bad,
+        print(json.dumps({"repo": o.repo, "window_days": o.days, "since": since.isoformat(), "jobs": jobs, "unreadable_lines": bad,{{ if eq .profile "personal" }} "per_day": daily,{{ end }}
                           "slow_wall_s": REPORT_SLOW_WALL_S, "rows": rows}, indent=2))
     else:
         print("\n".join(report_text(rows, since, o.days, o.repo, jobs, bad, path, None if o.all else REPORT_TOP_ROWS)))
+{{- if eq .profile "personal" }}
+        print("\n".join(report_days_text(daily)))
+{{- end }}
     return 0
 
 
@@ -3932,6 +4421,14 @@ def main(argv):
         return report_main(argv[1:])
     if argv[:1] == ["prune"]:
         return prune_main(argv[1:])
+{{- if eq .profile "personal" }}
+    kind = Job
+    if argv[:1] == ["test"]:
+        code, argv = test_main(argv[1:])
+        if argv is None:
+            return code
+        kind = TestJob
+{{- end }}
     try:
         opts = parse_args(argv)
     except SystemExit as e:
@@ -3946,7 +4443,7 @@ def main(argv):
         print("kgate: refused: %s is outside the worktree %s; the pod gets only the worktree. Put the script in the worktree or run the command inline (sh -c '...')." % (stray, root),
               file=sys.stderr)
         return USAGE
-    job = Job(opts)
+    job = {{ if eq .profile "personal" }}kind{{ else }}Job{{ end }}(opts)
 
     last_raised = None
 

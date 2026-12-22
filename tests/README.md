@@ -13,6 +13,13 @@ A test file CI cannot run is named, with the reason, in `scripts/ci-not-run.txt`
 
 ## How to run
 
+One test, a file or a suite: `kgate test` finds the runner and the place (personal profile; `docs/kgate.md`, "kgate test"). One named test is answered here within a minute; the rest runs on the cluster, so put `run-and-wake --` in front of a long one.
+
+```sh
+kgate test tests/profiles/test_x.py Class.test_y
+run-and-wake -- kgate test tests/profiles
+```
+
 Heavy suites go through kgate (the homelab cluster runner, `docs/kgate.md`), not bare on a laptop. Each command below is the form the repo uses.
 
 Everything CI's `tests` job runs, in the sized form `docs/kgate.md` gives:
