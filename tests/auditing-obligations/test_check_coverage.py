@@ -140,9 +140,9 @@ class VouchVerifyTest(unittest.TestCase):
         fx.tsv(d / "VERDICTS.tsv", fx.VERDICT_COLUMNS, fx.good_verdicts())
         (d / "REPORT.md").write_text(fx.report_for(fx.REGISTER, fx.good_verdicts()))
         report = str(d / "REPORT.md")
-        receipt = json.loads(subprocess.check_output(["vouch", "check", report, "--json", "--by", "author", "--writer-model", "opus"], env=env))
-        answers = {role: dict(reader=role, model="gemini-4-neon", file_sha256=receipt["sha256"], verdict="pass",
-                              sources=[], cleared=list(receipt["sections"]), findings=[]) for role in ("precision", "recall")}
+        reviewer = dict(name="neon", model="gemini-4-neon")
+        receipt = json.loads(subprocess.check_output(["vouch", "check", report, "--json", "--by", "author", "--reviewers", json.dumps([reviewer])], env=env))
+        answers = {"neon": dict(reader="thread", model=reviewer["model"], file_sha256=receipt["sha256"], unread=[], findings=[])}
         subprocess.run(["vouch", "judge", report, "--submission", receipt["submission"]],
                        input=json.dumps(answers), text=True, env=env, check=True)
         r = support.run("check_coverage.py", d / "OBLIGATIONS.tsv", d / "VERDICTS.tsv", "--report", d / "REPORT.md", "--vouch-verify", d / "REPORT.md", "--helpers", "7", "--rounds", "2", "--started", "2020-01-01T00:00:00Z", env=env)

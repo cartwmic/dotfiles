@@ -1,4 +1,4 @@
-"""Run the workflow and installed-form CLI against real files. Only judge replies are scripted."""
+"""Run the workflow and installed-form CLI against real files. Only the reviewers' replies are scripted."""
 import unittest
 
 from harness_lib import run_harness
@@ -20,8 +20,15 @@ function verify() {
   return JSON.parse(r.stdout);
 }
 const submit = (overrides = {}) => runAsync('vouch', {...payload, ...overrides});
-const pass = () => ({ verdict: 'pass', file_sha256: digest(), cleared: ['1', '3'], sources: [source], findings: [] });
-script.reply = pass;
+const pass = (...findings) => ({ file_sha256: digest(), unread: [], findings });
+script.reply = () => pass();
+const NAMES = ['opus', 'neon', 'astra'];
+process.env.SEAT_MODELS_PATH = seatFile(m => m.reviewers.push({...m.reviewers[1], name: 'astra', label: 'Astra', instanceId: 'codex', model: 'gpt-6.3-astra', options: [{id: 'reasoningEffort', value: 'high'}]}));
+const risk = {kind: 'hidden-risk', section: '3', detail: 'Existing parallelism omitted', misleads: 'Would buy runners that are not needed'};
+const falseClaim = {kind: 'false-claim', section: '3', detail: 'Headline contradicts the 5.3x gap', misleads: 'Thinks CI is as fast'};
+const clumsy = {kind: 'note', section: '3', detail: 'Clumsy sentence'};
+// The last workflow row of vouch.jsonl.
+const logged = () => fs.readFileSync(log,'utf8').trim().split('\n').map(JSON.parse).filter(x => x.action === 'workflow').at(-1);
 """
 END = """
 console.log(JSON.stringify({ok: true}));
@@ -42,28 +49,66 @@ for (const missing of [{sources:undefined}, {sources:[]}, {sources:[' ']}, {sour
 }
 """)
 
-    def test_exclude_writer_by_name_model_or_family_without_matching_substrings(self):
+    def test_every_configured_reviewer_reads_whoever_wrote_the_page(self):
         self.replay(r"""
-const [opus,neon] = seatModels.reviewers;
-for (const writer of [' OPUS ', opus.model, 'anthropic/CLAUDE-SONNET-5-5', 'claude',
-                      'lead', 'coordinator', 'builder', 'foo (opus 5.5)', 'trust 2.2 planner (opus 5.5)']) {
+for (const writer of ['opus', 'gpt-6.3-astra', 'planner (opus 5.5)', 'an unknown writer']) {
   const r = await submit({writer});
-  same(r.calls.map(c => c.opts.model.model), [neon.model,neon.model], 'independent reader threads');
-  same(r.result.passed, true, 'valid review');
+  same(r.calls.map(c => [c.name, c.opts.model.model]),
+    [['review-opus','claude-opus-5-5'], ['review-neon','gemini-4-neon'], ['review-astra','gpt-6.3-astra']], writer);
+  same(allCalls.at(-1), {n:3,concurrency:'unbounded'}, 'parallel');
+  same(r.calls.map(c => c.opts.interactionMode), ['plan','plan','plan'], 'read only');
+  same([r.result.passed, logged().reviewers], [true, 3], 'signed');
 }
-fs.appendFileSync(file, 'Changed.\n');
-const main = await submit({writer:'main'});
-same(main.calls.map(c => c.opts.model.model), [opus.model,opus.model], 'main uses Gemini');
-same(main.result.passed, true, 'main sign-off');
-fs.appendFileSync(file, 'Another edit.\n');
-const r = await submit({writer:'opusdoc', writerModel:'openai/gpt-6.3-astra'});
-same(r.calls.map(c => c.opts.model.model), [opus.model,neon.model], 'explicit writer model');
-same(r.result.passed, true, 'unrelated name');
-for (const writer of ['opusdoc', 'unknown', 'author (opus and gemini)']) {
-  const refused = await submit({writer});
-  same([refused.calls.length,refused.result.passed,verify().sign_off], [0,false,false], 'unresolved author');
-  if (!refused.result.summary.includes('writerModel')) fail('missing instructions to resolve writer');
+""")
+
+    def test_a_page_with_only_notes_signs_off_and_lists_them(self):
+        self.replay(r"""
+script.reply = () => pass(clumsy);
+const {result} = await submit();
+same([result.passed,result.outcome,verify().sign_off], [true,'passed',true], 'a clumsy sentence passes');
+same(result.findings, NAMES.map(reviewer => ({...clumsy, reviewer, line: 3, column: 0})), 'notes listed');
+if (!result.summary.startsWith('Signed off ') || !result.summary.includes('Clumsy sentence')) fail(result.summary);
+const row = logged();
+same([row.notes,row.checks,row.round,row.retried], [3,[],1,0], 'logged');
+same(row.page, require('node:crypto').createHash('sha256').update(file).digest('hex').slice(0,12), 'page');
+""")
+
+    def test_one_reviewer_finding_something_misleading_blocks(self):
+        self.replay(r"""
+for (const [name, finding, failed] of [['review-astra', risk, 'recall'], ['review-opus', falseClaim, 'precision']]) {
+  script.reply = n => n === name ? pass(finding) : pass(clumsy);
+  const {result} = await submit();
+  same([result.passed,result.outcome,result.rounds,result.verifyExit], [false,'blocked',1,1], finding.kind);
+  same([verify().sign_off,verify().failed], [false,[failed]], 'not signed off');
+  if (!result.summary.includes('Misleads: ' + finding.misleads)) fail(result.summary);
+  same([logged().checks,logged().notes], [[finding.kind],2], 'logged');
 }
+""")
+
+    def test_a_reviewer_that_does_not_finish_is_asked_once_more(self):
+        self.replay(r"""
+const {misleads, ...unexplained} = risk;
+const broken = [{}, {...pass(), file_sha256:'wrong'}, {...pass(), unread:[source]}, pass(unexplained), pass({...risk, misleads:' '}),
+                pass({...risk, section:'99'}), pass({...risk, kind:'style'})];
+for (const reply of broken) {
+  script.reply = name => name === 'review-neon' ? reply : pass();
+  const r = await submit();
+  same(r.calls.map(c => c.name), ['review-opus','review-neon','review-neon-retry','review-astra'], 'one fresh thread more');
+  same([r.result.passed,verify().sign_off,logged().retried], [true,true,1], 'the retry signs off');
+}
+fs.appendFileSync(file, 'Edited.\n');
+for (const reply of broken) {
+  script.reply = name => name.startsWith('review-neon') ? reply : pass(risk);
+  const r = await submit();
+  same([r.calls.length,r.result.passed,r.result.outcome,r.result.rounds,verify().sign_off], [4,false,'reviewer-failed',0,false], 'failed twice');
+  same(r.result.findings.map(f => [f.kind,f.reviewer]), [['hidden-risk','opus'],['reviewer-failed','neon'],['hidden-risk','astra']], 'names the reviewer');
+}
+script.reply = () => pass();
+script.fails = name => name.startsWith('review-astra') ? 'timeout' : null;
+const {result} = await submit();
+same([result.outcome,result.findings[0].detail,verify().sign_off], ['reviewer-failed','Failed twice. timeout',false], 'reason');
+script.fails = () => null;
+same([(await submit()).result.passed,logged().round], [true,1], 'none of these was a round on the page');
 """)
 
     def test_mechanical_errors_stop_before_models(self):
@@ -71,38 +116,39 @@ for (const writer of ['opusdoc', 'unknown', 'author (opus and gemini)']) {
 fs.writeFileSync(file, 'scripts/tier0-preflight.py:1\n');
 const bad = await submit();
 same([bad.calls.length, bad.result.rounds, bad.result.passed], [0,0,false], 'zero readers');
-same(bad.result.findings.map(x => [x.check, x.line]), [['missing-path',1], ['source-omitted',1]], 'exact errors');
+same(bad.result.findings.map(x => [x.kind, x.line]), [['missing-path',1], ['source-omitted',1]], 'exact errors');
 same(verify().sign_off, false, 'no sign-off');
 same(fs.readFileSync(file,'utf8'), 'scripts/tier0-preflight.py:1\n', 'unchanged');
-const rows = fs.readFileSync(log,'utf8').trim().split('\n').map(JSON.parse);
-same(rows.filter(x => x.action === 'workflow').map(x => [x.rounds,x.outcome]), [[0,'check-failed']], 'logged');
+same([logged().rounds,logged().round,logged().outcome], [0,0,'check-failed'], 'logged');
 """)
 
-    def test_ci_speed_precision_and_recall_then_author_resubmits(self):
+    def test_the_author_resubmits_until_nothing_misleads(self):
         self.replay(r"""
-script.reply = name => ({...pass(), verdict: 'fail', cleared: ['1'], findings: [
-  {section: '3', detail: name === 'precision' ? 'Headline contradicts the 5.3x gap' : 'Existing parallelism omitted'}]});
-const bad = await submit();
-same(bad.calls.map(c => c.name), ['precision','recall'], 'one fresh pair');
-same(allCalls.at(-1), {n:2,concurrency:'unbounded'}, 'parallel');
-same(bad.calls.map(c => c.opts.interactionMode), ['plan','plan'], 'read only');
-same(bad.result.findings.map(f => f.detail), ['Headline contradicts the 5.3x gap','Existing parallelism omitted'], 'both findings survive');
-same([bad.result.rounds,bad.result.verifyExit,verify().sign_off], [1,1,false], 'refused');
-same(fs.readFileSync(file,'utf8'), report, 'no repairs');
-const corrected = report.replace('The tests are not slower on CI.', 'Full suite 5.3x slower. Parallel runs already exist.');
-fs.writeFileSync(file, corrected);
-script.reply = (name, opts) => {
-  if (!opts.brief.includes('Review sections: ["3"]')) fail('cached section was sent back for local review');
-  return {...pass(), cleared: ['3']};
-};
-const good = await submit();
-same([good.result.passed, good.result.cached, verify().sign_off], [true,['1'],true], 'author fix signed');
-same(fs.readFileSync(file,'utf8'), corrected, 'still read-only');
+const texts = [report, report + 'Edited.\n', report.replace('The tests are not slower on CI.', 'Full suite 5.3x slower. Parallel runs already exist.')];
+const rounds = [];
+for (const [i, text] of texts.entries()) {
+  fs.writeFileSync(file, text);
+  script.reply = (name, opts) => {
+    if (i && !opts.brief.includes('Review sections: ["3"]')) fail('cached section was sent back for local review');
+    return i < 2 && name === 'review-neon' ? pass(risk) : pass();
+  };
+  const {result} = await submit();
+  same([result.passed,result.cached], [i === 2, i ? ['1'] : []], `round ${i + 1}`);
+  same(fs.readFileSync(file,'utf8'), text, 'the page is never edited');
+  rounds.push(logged().round);
+}
+same(rounds, [1,2,3], 'fail, fail, pass');
 const signOff = loadScenarioTs(path.join(harnessDir, 'workflow_clients/vouch-sign-off.ts'));
 const {runCommand} = loadScenarioTs(path.join(harnessDir, 'agent_check/intent-check.ts'));
 same(await signOff.vouchSignOff(runCommand, bin, file), true, 'actual sign-off client');
 fs.appendFileSync(file, 'late edit');
 same(await signOff.vouchSignOff(runCommand, bin, file), false, 'edited report');
+const contract = fs.readFileSync(path.resolve(wfDir, '../../dot_local/share/vouch/vouch/CONTRACT.md'), 'utf8');
+const measure = /```\n(jq [\s\S]*?)\n```/.exec(contract)[1].replace('~/.local/state/agent-ops/vouch.jsonl', log);
+fs.appendFileSync(log, 'torn\n{"action":"workflow","page":"old"}\n' + [['a',1],['b',1],['a',2],['a',1],['c',0]].map(([page,round]) =>
+  JSON.stringify({action:'workflow',page,round})).join('\n') + '\n');
+const out = require('node:child_process').execFileSync('sh', ['-c', measure], {encoding:'utf8'});
+same(JSON.parse(out), {pages: 4, average_rounds: 1.75}, 'pages of 3, 1, 2 and 1 rounds; rows with no review are left out');
 """)
 
     def test_source_and_scope_invalidate_all_sections(self):
@@ -120,29 +166,23 @@ same(verify().sign_off, false, 'deleted source');
 same((await submit()).calls.length, 0, 'no judges on unreadable evidence');
 """)
 
-    def test_malformed_incomplete_conflicting_or_failed_judge_cannot_sign(self):
+    def test_a_later_failure_withdraws_the_sign_off(self):
         self.replay(r"""
-for (const invalid of [{}, {file_sha256:'wrong'}, {sources:[]}, {cleared:[]}, {verdict:'fail'}]) {
-  script.reply = name => name !== 'precision' ? pass() : !Object.keys(invalid).length ? {} : {...pass(), ...invalid};
-  const r = await submit();
-  same([r.result.passed,verify().sign_off,r.calls.length], [false,false,2], 'invalid reply');
-}
-script.reply = pass;
 same((await submit()).result.passed, true, 'initial sign-off');
-script.fails = name => name === 'recall' ? 'timeout' : null;
-const failed = await submit({instructions:'changed'});
-same([failed.result.passed,verify().sign_off,failed.result.findings[0].detail], [false,false,'timeout'], 'no stale pass');
+script.fails = () => 'timeout';
+same([(await submit({instructions:'changed'})).result.passed,verify().sign_off], [false,false], 'no stale pass');
 """)
 
     def test_changed_during_review_and_journal_replay(self):
         self.replay(r"""
 script.reply = name => {
-  if (name === 'recall') fs.appendFileSync(source,'more evidence');
+  if (name === 'review-astra') fs.appendFileSync(source,'more evidence');
   return pass();
 };
-same((await submit()).result.passed, false, 'mid-review mutation');
+const changed = (await submit()).result;
+same([changed.passed,changed.outcome,changed.rounds], [false,'check-failed',0], 'mid-review mutation');
 same(verify().sign_off, false, 'stale sources refused');
-script.reply = pass;
+script.reply = () => pass();
 const first = await submit();
 same(first.result.passed, true, 'fresh pass');
 script.replayJournal = script.journal;

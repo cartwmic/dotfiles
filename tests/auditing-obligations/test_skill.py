@@ -15,7 +15,7 @@ from pathlib import Path
 import obligfix as fx
 
 SKILL, SCRIPTS = support.SKILL, support.SCRIPTS
-MD = (SKILL / "SKILL.md").read_text()
+MD = support.source("SKILL.md").read_text()
 CLI = sorted(p.name for p in SCRIPTS.glob("*.py") if '__name__ == "__main__"' in p.read_text())
 FIX = Path(__file__).resolve().parent / "fixtures" / "inputs"
 
@@ -48,14 +48,14 @@ class SkillFolderTest(unittest.TestCase):
         self.assertLess(len(MD.splitlines()), 500)
         linked = set(links())
         for target in linked:
-            self.assertTrue((SKILL / target).is_file(), target)
-        shipped = {f"references/{p.name}" for p in (SKILL / "references").glob("*.md")} | {f"scripts/{n}" for n in CLI}
+            self.assertTrue(support.source(target).is_file(), target)
+        shipped = {f"references/{p.name}".removesuffix(".tmpl") for p in (SKILL / "references").iterdir()} | {f"scripts/{n}" for n in CLI}
         self.assertEqual(shipped - linked, set())
         self.assertEqual(CLI, ["adapt_inputs.py", "check_coverage.py", "cut_window.py", "merge_obligations.py", "shard_obligations.py", "standing.py"])
 
     def test_the_old_skill_is_gone_and_no_script_or_reference_depends_on_the_retired_ledger(self):
         self.assertFalse((SKILL.parent / "auditing-dropped-asks").exists())
-        for p in list(SCRIPTS.rglob("*.py")) + list((SKILL / "references").glob("*.md")) + [SKILL / "SKILL.md"]:
+        for p in list(SCRIPTS.rglob("*.py")) + list((SKILL / "references").iterdir()) + [support.source("SKILL.md")]:
             text = p.read_text()
             self.assertNotRegex(text, r"ledger_join|ledger_dump|\bledger (decide|open|owe|list)\b", p.name)
             self.assertNotIn("auditing-dropped-asks", text, p.name)

@@ -15,7 +15,7 @@ Own one workstream end-to-end inside T3 Code: scope intent, delegate parallel wo
 <!-- rule lead-proof tier=4 target=3 -->
 - Never claim "done" or cite capabilities without checking a real source; prove changes from the outside on real running software.
 <!-- rule lead-publish tier=4 -->
-- Publish reviewable designs, audits, and outcome maps only on shartifacts (`shartifact-publish --title <title> --sign-off FILE` or the shartifacts MCP tool); Plane is Work Items & Boards only. Never ask Michael to review local markdown files.
+- Publish pages for review only on shartifacts (`shartifact-publish --title <title>` or the shartifacts MCP tool). Designs and plans go out with `--draft FILE` and are not put through the `vouch` check; audits, closeouts and other final pages need `--sign-off FILE`. Plane is Work Items & Boards only. Never ask Michael to review local markdown files.
 <!-- rule lead-stop tier=4 -->
 - On `Stop X`, commit/push clean WIP and write a durable handoff summary before parking.
 <!-- rule lead-inventory tier=4 -->

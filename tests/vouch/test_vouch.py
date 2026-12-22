@@ -27,6 +27,7 @@ VOUCH = REPO / "dot_local/bin/executable_vouch"
 PKG = REPO / "dot_local/share/vouch/vouch"
 KIT = Path.home() / ".local/share/agent-kit/node_modules/@cartwmic/agent-kit/dist/vouch"
 FAKE_CHECK = "sh -c 'exit 0'"
+REVIEWERS = [dict(name="opus", model="claude-opus-5-5"), dict(name="neon", model="gemini-4-neon"), dict(name="astra", model="gpt-6.3-astra")]
 
 
 class Base(unittest.TestCase):
@@ -53,18 +54,23 @@ class Base(unittest.TestCase):
     def log_rows(self):
         return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines() if line.strip()]
 
+    def submit(self, f, *more, writer="alice", reviewers=REVIEWERS):
+        return json.loads(self.vouch("check", f, "--by", writer, "--reviewers", json.dumps(reviewers), "--json", *more).stdout)
+
     def reviewed(self, writer="writer"):
         f = self.write("r.md")
-        receipt = json.loads(self.vouch("check", f, "--by", writer, "--writer-model", "opus", "--json").stdout)
-        self.assertEqual(self.judge(f, receipt).returncode, 0)
+        self.assertEqual(self.judge(f, self.submit(f, writer=writer)).returncode, 0)
         return f
 
-    def judge(self, f, receipt, reader="reviewer"):
-        answers = {role: dict(reader=reader if role == "precision" else "other", model="gemini-4-neon", verdict="pass",
-                              file_sha256=receipt["sha256"], sources=[], cleared=["1"], findings=[])
-                   for role in ("precision", "recall")}
-        return inproc.run(VOUCH, "judge", f, "--submission", receipt["submission"], input=json.dumps(answers),
+    def judge(self, f, receipt, drop=None, **changed):
+        """Every reviewer in the receipt replies with no findings, except what `changed` says under its name."""
+        replies = {r["name"]: {**dict(reader="thread-" + r["name"], model=r["model"], file_sha256=receipt["sha256"], unread=[], findings=[]),
+                               **changed.pop(r["name"], {})} for r in receipt["reviewers"] if r["name"] != drop}
+        return inproc.run(VOUCH, "judge", f, "--submission", receipt["submission"], input=json.dumps({**replies, **changed}),
                           env=self.env, cwd=self.work, isolated=False)
+
+    def signed_off(self, f):
+        return json.loads(self.vouch("verify", "--json", f).stdout)["sign_off"]
 
     def legacy_checks(self, name="r.md", checks=("recall", "precision", "facts")):
         f = self.write(name)
@@ -196,14 +202,20 @@ README:2
         self.assertEqual([(e["line"], e["kind"]) for e in self.check(doc, "out/run.md")["errors"]],
                          [(4, "line-bounds")])
 
-    def test_only_sections_passed_by_both_readers_survive(self):
-        from vouch.vouch_check import cached_sections
-        previous = dict(scope="A", sources={"file": "old"}, sections={"1": "same", "2": "changed", "3": "same"})
-        replies = {"precision": {"cleared": ["1", "2"]}, "recall": {"cleared": ["1", "2", "3"]}}
-        current = dict(previous, sections={"1": "same", "2": "new", "3": "same"})
-        self.assertEqual(cached_sections(current, previous, replies), ["1"])
-        self.assertEqual(cached_sections(dict(current, scope="B"), previous, replies), [])
-        self.assertEqual(cached_sections(dict(current, sources={"file": "new"}), previous, replies), [])
+    def test_a_section_found_misleading_is_not_reused(self):
+        f = self.write("r.md", "# One\nx\n# Two\ny\n# Three\nz\n")
+        risk = lambda section: dict(findings=[dict(kind="hidden-risk", section=section, detail="No undo", misleads="Thinks it can be undone")])
+        self.assertEqual(self.judge(f, self.submit(f), neon=risk("3"), opus=dict(
+            findings=[dict(kind="note", section="1", detail="Clumsy")])).returncode, 0)
+        self.assertEqual(self.submit(f, "--scope", "other")["cached"], [])
+        self.assertEqual(self.judge(f, self.submit(f), neon=risk("3")).returncode, 0)
+        self.assertEqual(self.submit(f, reviewers=REVIEWERS[:2])["cached"], [])
+        self.assertEqual(self.judge(f, self.submit(f), neon=risk("3")).returncode, 0)
+        Path(f).write_text("# One\nx\n# Two\ny\n# Three\nchanged\n")
+        receipt = self.submit(f)
+        self.assertEqual(receipt["cached"], ["1"])
+        self.assertEqual(self.judge(f, receipt, astra=risk("global")).returncode, 0)
+        self.assertEqual(self.submit(f)["cached"], [], "a risk about the whole report clears nothing")
 
     def test_markdown_totals_and_breakdown(self):
         from vouch.vouch_check import arithmetic
@@ -215,88 +227,70 @@ README:2
 
 
 class AddRunVerify(Base):
-    def test_judgment_compares_writer_to_model_separately_from_thread(self):
-        from vouch.vouch_check import validate_judgments
-        receipt = dict(sha256="fp", submission="sub", writer_model="opus", sources={}, sections={"1": "digest"}, cached=[])
-        replies = {role: dict(reader="thread-" + role, model="openai/gpt-6.3-astra", verdict="pass",
-                              file_sha256="fp", sources=[], cleared=["1"], findings=[])
-                   for role in ("precision", "recall")}
-        for writer in (" ASTRA ", "gpt-6.3-astra", "codex", "openai/gpt-5", "Thread-Recall"):
-            with self.assertRaises(ValueError, msg=writer):
-                list(validate_judgments(receipt, replies, [writer]))
-        rows = list(validate_judgments(receipt, replies, ["astral", "claude-opus-5-5"]))
-        self.assertEqual([r["by"] for r in rows], ["thread-precision", "thread-recall"])
+    def test_only_a_misleading_page_fails(self):
+        note = dict(kind="note", section="1", detail="Clumsy sentence")
+        false = dict(kind="false-claim", section="1", detail="It costs 9, not 5", misleads="Thinks it costs 5")
+        risk = dict(kind="hidden-risk", section="global", detail="No undo", misleads="Thinks it can be undone")
+        for finding, failed in ((note, []), (false, ["precision"]), (risk, ["recall"])):
+            f = self.write("r.md", finding["kind"])
+            self.assertEqual(self.judge(f, self.submit(f), astra=dict(findings=[finding])).returncode, 0)
+            verdict = json.loads(self.vouch("verify", "--json", f).stdout)
+            self.assertEqual((verdict["sign_off"], verdict["failed"], verdict["lacking"]), (not failed, failed, []))
+            for row in self.records()[-2:]:
+                self.assertEqual(row["findings"], [dict(finding, reviewer="astra")])
+                self.assertEqual(row["readers"], [dict(r, thread="thread-" + r["name"]) for r in REVIEWERS])
 
-    def test_judgment_source_coverage_rules(self):
-        from vouch.vouch_check import validate_judgments
-        receipt = dict(sha256="fp", submission="sub", writer_model="opus",
-                       sources={"a.md": "ha", "b.md": "hb"}, sections={"1": "digest"}, cached=[])
-        def make_replies(precision_sources, recall_sources=None):
-            return {
-                role: dict(
-                    reader="r-" + role,
-                    model="gemini-4-neon",
-                    verdict="pass",
-                    file_sha256="fp",
-                    sources=precision_sources if role == "precision" else (recall_sources if recall_sources is not None else ["a.md", "b.md"]),
-                    cleared=["1"],
-                    findings=[],
-                )
-                for role in ("precision", "recall")
-            }
-        # Extra sources and reordered lists pass when every receipt source is present.
-        rows = list(validate_judgments(receipt, make_replies(["a.md", "b.md", "r.md", "/tmp/transcript-chunk-1.txt"], ["r.md", "b.md", "a.md"]), ["alice"]))
-        self.assertEqual([r["passed"] for r in rows], [True, True])
-        # Missing source, non-string element, or non-list container (including a dict/tuple with all required keys) fail.
-        for bad_sources in (["a.md"], ["a.md", "r.md"], ["a.md", "b.md", 123], ["a.md", "b.md", {"path": "r.md"}],
-                            {"a.md": "ha", "b.md": "hb"}, ("a.md", "b.md")):
-            with self.assertRaisesRegex(ValueError, "incomplete source coverage", msg=repr(bad_sources)):
-                list(validate_judgments(receipt, make_replies(bad_sources), ["alice"]))
-
-    def test_judge_accepts_extra_sources_end_to_end(self):
-        a = self.write("a.md", "fact A\n")
-        b = self.write("b.md", "fact B\n")
-        f = self.write("r.md", "See a.md:1 and b.md:1\n")
-        receipt = json.loads(self.vouch("check", f, "--sources", a, b, "--by", "alice", "--writer-model", "opus", "--json").stdout)
-        replies = {
-            "precision": dict(reader="r-precision", model="gemini-4-neon", verdict="pass", file_sha256=receipt["sha256"],
-                              sources=[a, b, f, "/tmp/transcript-chunk-1.txt"], cleared=list(receipt["sections"]), findings=[]),
-            "recall": dict(reader="r-recall", model="gemini-4-neon", verdict="pass", file_sha256=receipt["sha256"],
-                           sources=[f, b, a], cleared=list(receipt["sections"]), findings=[]),
-        }
-        r = inproc.run(VOUCH, "judge", f, "--submission", receipt["submission"], input=json.dumps(replies),
-                       env=self.env, cwd=self.work, isolated=False)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue(json.loads(self.vouch("verify", "--json", f).stdout)["sign_off"])
-
-    def test_writer_and_reader_families_must_be_known_and_different(self):
-        from vouch.vouch_check import model_family, validate_judgments
-        for label, expected in (("foo (opus 5.5)", "anthropic"), ("OpenAI/GPT-6.3-astra", "openai"),
-                                ("trust 2.2 planner (neon)", "google"), ("hydrogen", "google"),
-                                ("neonatal", None), ("opusdoc", None), ("opus vs gpt", None)):
-            self.assertEqual(model_family(label), expected, label)
-        receipt = dict(sha256="fp", submission="sub", sources={}, sections={"1":"digest"}, cached=[])
-        for writer, reviewer in (("opaque", "opus"), ("foo (opus 5.5)", "claude-haiku"), ("astra", "opaque")):
-            replies = {role: dict(reader=role, model=reviewer, file_sha256="fp", sources=[], cleared=["1"],
-                                  verdict="pass", findings=[]) for role in ("precision", "recall")}
-            with self.assertRaises(ValueError):
-                list(validate_judgments(dict(receipt, writer_model=writer), replies, ["alice"]))
-        f = self.write("unknown.md")
-        check = self.vouch("check", f, "--by", "unresolved", "--json")
-        self.assertEqual(check.returncode, 1)
-        self.assertEqual(json.loads(check.stdout)["errors"][0]["kind"], "writer-model")
-
-    def test_sign_off_requires_one_complete_independent_submission(self):
+    def test_every_reviewer_must_reply_in_full_from_its_own_thread(self):
         f = self.write("r.md")
-        start = lambda: json.loads(self.vouch("check", f, "--by", "alice", "--writer-model", "opus", "--json").stdout)
-        old, current = start(), start()
-        self.assertEqual(self.judge(f, old).returncode, 1)
-        self.assertEqual(self.judge(f, current, "ALICE").returncode, 1)
-        self.assertEqual(self.judge(f, current, "other").returncode, 1)
-        self.assertFalse(json.loads(self.vouch("verify", "--json", f).stdout)["sign_off"])
-        self.assertEqual(self.judge(f, current).returncode, 0)
-        self.assertTrue(json.loads(self.vouch("verify", "--json", f).stdout)["sign_off"])
-        self.assertEqual(self.judge(f, current).returncode, 1)
+        superseded, receipt = self.submit(f), self.submit(f)
+        blocking = dict(kind="hidden-risk", section="1", detail="No undo", misleads="Thinks it can be undone")
+        refused = [
+            (superseded, {}), (receipt, dict(drop="neon")), (receipt, dict(extra=dict(reader="thread-x"))),
+            (receipt, dict(neon=dict(reader="ALICE"))), (receipt, dict(neon=dict(reader="Thread-Opus"))), (receipt, dict(neon=dict(reader=" "))),
+            (receipt, dict(neon=dict(model="gpt-6.3-astra"))), (receipt, dict(neon=dict(file_sha256="other"))),
+            (receipt, dict(neon=dict(unread=["facts.md"]))), (receipt, dict(neon=dict(unread=None))),
+            *((receipt, dict(neon=dict(findings=[{**blocking, **bad}]))) for bad in
+              (dict(misleads=" "), dict(misleads=None), dict(detail=""), dict(section="9"), dict(kind="style"))),
+        ]
+        for sent, changed in refused:
+            self.assertEqual(self.judge(f, sent, **changed).returncode, 1, changed)
+        self.assertFalse(self.signed_off(f))
+        self.assertEqual(self.judge(f, receipt).returncode, 0)
+        self.assertTrue(self.signed_off(f))
+        self.assertEqual(self.judge(f, receipt).returncode, 1, "a submission is judged once")
+
+    def test_a_submission_names_its_writer_and_reviewers(self):
+        f = self.write("r.md")
+        for args in (["--by", "alice"], ["--reviewers", json.dumps(REVIEWERS)],
+                     *(["--by", "alice", "--reviewers", bad] for bad in
+                       ("[]", "x", "{}", '["opus"]', '[{"name":"a"}]', '[{"name":"a","model":" "}]',
+                        json.dumps(REVIEWERS + REVIEWERS[:1])))):
+            self.assertEqual(self.vouch("check", f, *args).returncode, 2, args)
+        self.assertFalse((self.work / ".vouch/records.jsonl").exists())
+        self.assertEqual(self.submit(f, writer="opus")["reviewers"], REVIEWERS, "a reviewer's seat may have written the page")
+
+    def test_rounds_count_recorded_reviews_since_the_last_sign_off(self):
+        f = self.write("r.md")
+        risk = dict(findings=[dict(kind="hidden-risk", section="1", detail="No undo", misleads="Thinks it can be undone")])
+        rounds = []
+        for changed in (dict(neon=risk), dict(neon=risk), {}, dict(neon=risk), {}):
+            self.submit(f)  # a submission nobody judged is not a round
+            judged = self.judge(f, self.submit(f), **changed)
+            rounds.append(json.loads(judged.stdout)["round"])
+        self.assertEqual(rounds, [1, 2, 3, 1, 2])
+        other = self.write("other.md")
+        self.assertEqual(json.loads(self.judge(other, self.submit(other)).stdout), {"round": 1})
+
+    def test_a_page_signed_by_two_readers_before_this_release_stays_signed(self):
+        old = Path(__file__).parent / "fixtures/two-reader-records.jsonl"
+        f, source = self.write("old.md", "# Costs\nSee facts.md:1\n"), self.write("facts.md", "Costs 5.\n")
+        (self.work / ".vouch").mkdir()
+        (self.work / ".vouch/records.jsonl").write_text(old.read_text().replace("@DIR@", str(self.work)))
+        self.assertTrue(self.signed_off(f))
+        receipt = self.submit(f, "--sources", source)
+        self.assertEqual(receipt["cached"], [])
+        self.assertEqual(json.loads(self.judge(f, receipt).stdout), {"round": 1})
+        self.assertTrue(self.signed_off(f))
 
     def test_exit_zero_commands_cannot_create_sign_off(self):
         f = self.legacy_checks(checks=("recall", "precision"))

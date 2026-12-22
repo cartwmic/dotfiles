@@ -1,13 +1,14 @@
 """Mechanical evidence checks. All inputs are text or bytes supplied by the caller."""
 from __future__ import annotations
 
+import json
 import re
 from collections import Counter
 from decimal import Decimal
 from html.parser import HTMLParser
 from pathlib import PurePath
 
-from vouch.vouch_rules import fingerprint, same_person
+from vouch.vouch_rules import Usage, fingerprint, same_person
 
 CITE = re.compile(r"(?<![\w:/.-])([~\w./@+-]+):(\d+)(?:[-–](\d+))?(?!\w)")
 QUOTE = re.compile(r'"([^"\n]+)"|“([^”\n]+)”')
@@ -252,7 +253,7 @@ def inspect_document(raw, declared, paths, evidence, root):
 
 
 def cached_sections(receipt, previous, judgments):
-    """Only carry positive decisions common to both readers of the preceding submission."""
+    """Only carry sections that no reader of the preceding submission found misleading."""
     if not previous or any(previous.get(k) != receipt[k] for k in ("sources", "scope")):
         return []
     if set(judgments) != {"precision", "recall"}:
@@ -264,55 +265,51 @@ def cached_sections(receipt, previous, judgments):
             if i in eligible and previous["sections"][i] == digest]
 
 
-_FAMILIES = {
-    "openai": re.compile(r"\b(?:openai|gpt|codex|astra|o[0-9]+)\b"),
-    "anthropic": re.compile(r"\b(?:anthropic|claude|opus|sonnet|haiku)\b"),
-    "google": re.compile(r"\b(?:google|gemini|neon|hydrogen)\b"),
-}
+def reviewer_list(text):
+    """The reviewers every submission must hear from, as [{name, model}]."""
+    try:
+        items = [dict(name=r["name"], model=r["model"]) for r in json.loads(text)]
+        named = {r["name"].strip() for r in items if r["model"].strip()} - {""}
+    except (ValueError, TypeError, KeyError, AttributeError):
+        named = items = []
+    if not items or len(named) != len(items):
+        raise Usage('--reviewers needs a JSON list of {"name", "model"}, each name once')
+    return items
 
 
-def model_family(value):
-    """A model ID or free-form label must identify exactly one family."""
-    label = same_person(value)
-    families = [name for name, pattern in _FAMILIES.items() if pattern.search(label)]
-    return families[0] if len(families) == 1 else None
+# The finding kind that fails each check. A note fails neither.
+BLOCKING = {"precision": "false-claim", "recall": "hidden-risk"}
 
 
-def independent_models(writer_model, writers, candidates):
-    author = model_family(writer_model)
-    if not author:
-        return []
-    excluded = {author, None} | {model_family(w) for w in writers}
-    return [model for model in candidates if model_family(model) not in excluded]
-
-
-def validate_judgments(receipt, judgments, writers):
-    if not isinstance(judgments, dict) or set(judgments) != {"precision", "recall"}:
-        raise ValueError("Expected precision and recall")
-    readers = {same_person(w) for w in writers}
-    for name, j in judgments.items():
-        reader = same_person(j["reader"])
-        model = same_person(j.get("model"))
-        if not independent_models(receipt.get("writer_model"), writers, [model]):
-            raise ValueError(f"{name}: choose a reviewer outside the writer's model family")
-        if not reader or reader in readers or j["file_sha256"] != receipt["sha256"]:
-            raise ValueError(f"{name}: reader or reviewed bytes do not match")
-        readers.add(reader)
-        findings = j["findings"]
-        if not isinstance(findings, list) or j["verdict"] != ("fail" if findings else "pass"):
-            raise ValueError(f"{name}: verdict disagrees with findings")
-        if (not isinstance(j["sources"], list) or not all(isinstance(s, str) for s in j["sources"])
-                or not set(receipt["sources"]) <= set(j["sources"])):
-            raise ValueError(f"{name}: incomplete source coverage")
-        if not isinstance(j["cleared"], list) or not set(j["cleared"]) <= set(receipt["sections"]):
-            raise ValueError(f"{name}: unknown section")
-        cleared = set(j["cleared"]) | set(receipt["cached"])
-        for item in findings:
-            if not item["detail"].strip() or item["section"] not in (*receipt["sections"], "global"):
-                raise ValueError(f"{name}: missing finding or invalid location")
-            cleared.discard(item["section"])
-        if not findings and cleared != set(receipt["sections"]):
-            raise ValueError(f"{name}: incomplete report coverage")
-        yield dict(t="check", kind="judgment", check=name, passed=not findings,
-                   by=reader, model=model, fp=receipt["sha256"], submission=receipt["submission"],
-                   cleared=sorted(cleared), findings=findings)
+def judge_replies(receipt, replies, writers):
+    """Turn one complete reply from every reviewer in the receipt into the precision and recall records."""
+    if not isinstance(replies, dict) or set(replies) != {r["name"] for r in receipt["reviewers"]}:
+        raise ValueError("Expected one reply from each of " + ", ".join(r["name"] for r in receipt["reviewers"]))
+    used = {same_person(w) for w in writers}
+    readers, findings = [], []
+    for name, model in ((r["name"], r["model"]) for r in receipt["reviewers"]):
+        reply = replies[name]
+        thread = same_person(reply["reader"])
+        if reply["model"] != model:
+            raise ValueError(f"{name}: expected model {model}")
+        if not thread or thread in used:
+            raise ValueError(f"{name}: the reader thread wrote this file or already read it")
+        if reply["file_sha256"] != receipt["sha256"] or reply["unread"] != []:
+            raise ValueError(f"{name}: did not read these exact bytes in full")
+        used.add(thread)
+        readers.append(dict(name=name, model=model, thread=thread))
+        for item in reply["findings"]:
+            blocks = item["kind"] in BLOCKING.values()
+            if not blocks and item["kind"] != "note":
+                raise ValueError(f"{name}: unknown finding kind")
+            if item["section"] not in (*receipt["sections"], "global"):
+                raise ValueError(f"{name}: unknown section")
+            if not item["detail"].strip() or (blocks and not item["misleads"].strip()):
+                raise ValueError(f"{name}: a finding needs its detail, and a blocking one how it misleads")
+            findings.append(dict(item, reviewer=name))
+    for check, kind in BLOCKING.items():
+        faulty = {f["section"] for f in findings if f["kind"] == kind}
+        # A blocking finding about the whole report clears nothing.
+        cleared = [] if "global" in faulty else [i for i in receipt["sections"] if i not in faulty]
+        yield dict(t="check", kind="judgment", check=check, passed=not faulty, by="vouch judge", readers=readers,
+                   fp=receipt["sha256"], submission=receipt["submission"], cleared=cleared, findings=findings)

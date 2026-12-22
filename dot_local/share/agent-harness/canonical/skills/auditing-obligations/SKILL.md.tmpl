@@ -19,7 +19,7 @@ An audit asks one question of every obligation: is it true in the world now? Scr
 | Disjoint slices by shared target for cheap read-only workers | [scripts/shard_obligations.py](scripts/shard_obligations.py), [references/workers.md](references/workers.md) |
 | `DONE` needs a live read; unchecked is `UNVERIFIED`; a closeout is never proof | [references/workers.md](references/workers.md), [scripts/check_coverage.py](scripts/check_coverage.py) |
 | Every id in the report with a verdict, zero silent drops, counts made by script, each audit logged | [scripts/check_coverage.py](scripts/check_coverage.py) |
-| Mechanical checks and two read-only judges | [references/checks.md](references/checks.md), [references/repair.md](references/repair.md) |
+| Mechanical checks and {{ if eq .profile "personal" }}a read-only review by every configured reviewer{{ else }}two read-only judges{{ end }} | [references/checks.md](references/checks.md), [references/repair.md](references/repair.md) |
 | `vouch verify` passes at sign-off before anything is published | [scripts/check_coverage.py](scripts/check_coverage.py), [references/checks.md](references/checks.md) |
 
 ## Steps

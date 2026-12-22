@@ -25,7 +25,7 @@ An omission or missing input belongs to the whole report and points to line 1.
   occur in a cited span on that line or, without a local citation, in a declared
   or cited source. A quote without supporting evidence fails.
 - Name every declared input, including excluded ones. Explain exclusions for the
-  recall reader. Use snapshots for web evidence and include scope files as sources.
+  reviewers. Use snapshots for web evidence and include scope files as sources.
 - Equations use multiplication and division before addition and subtraction.
   Mark a count breakdown with a total or repeat the unit in each part.
   For Markdown or HTML table totals use Total, Sum, Grand
@@ -41,37 +41,41 @@ the evidence paths in `sources` and optional `instructions`, `projectPath` (root
 and `notifyThreadId`. Both `scope` and `sources` must be non-empty. Legacy `contextPaths` adds one file per line to the declared sources. Project ID
 syntax is checked locally. T3 resolves the project when starting a reader.
 
-Identify the author with `writer`. Supply `writerModel` for a custom label or to
-name the model that actually wrote the file. Otherwise the workflow looks up
-the writer in all configured seats and reviewers, then checks the label for a
-whole model name such as `opus` in `trust 2.2 planner (opus 5.5)`. A missing or
-ambiguous family stops sign-off before review. Reviewers must have a known
-family outside the families that wrote these bytes.
+A page fails only for something misleading: a false claim, or a hidden risk or
+omission that would change the reader's decision. Everything else a reviewer
+says is a note. Notes are listed and never block. Designs and plans go out as
+drafts and do not come here.
 
-1. The workflow adds `--by WRITER` and `--writer-model MODEL` to the check
-   and supplies the candidate IDs as a JSON list in `--reviewer-models`.
-   The receipt records the writer model and lists eligible reviewer models.
-   Direct callers can omit the writer model when the writer label identifies
-   one family. Both judgments must include the reviewer’s `model` and `reader` ID.
-   Errors stop it before either reader starts.
-2. Two independent read-only threads run in parallel. Precision reads from the
-   report to the evidence, checking claims, attribution, units and headlines.
-   Recall reads from the evidence to the report, looking for missing constraints,
-   counterexamples and contradictions. Each returns the reviewed digest, source
-   paths, cleared section IDs, findings and a verdict.
-3. The workflow excludes the writer’s reviewer name, model and model family. It passes both results, reviewer models and thread IDs to
-   `vouch judge FILE --submission ID` on stdin. This local interface trusts the
-   workflow and local record store. It refuses incomplete passes, conflicting
-   verdicts, duplicate readers, writers, stale inputs and repeat submissions.
-   A recorded failure still needs the author to fix the report and resubmit.
+1. The workflow adds `--by WRITER` and `--reviewers JSON` to the check: the name
+   and model of every reviewer in the seat table, whoever wrote the page.
+   Mechanical errors stop it before any reader starts.
+2. One fresh read-only thread per reviewer runs in parallel. Each answers both
+   questions: is anything false, and is a risk, constraint or contrary evidence
+   hidden or left out? It returns `file_sha256`, `unread` (what it could not read)
+   and `findings`. A finding has `kind` (`false-claim`, `hidden-risk` or `note`),
+   `section` and `detail`. The two blocking kinds also need `misleads`: what a
+   reader would wrongly believe or decide.
+3. A reader that fails, times out, returns `unread` or names another digest is
+   asked once more in a fresh thread. If that fails too, the outcome is
+   `reviewer-failed`, naming the reviewer and the reason. The page is not signed
+   off, and it is not a round on the page.
+4. The workflow passes the replies, by reviewer name and with each `model` and
+   `reader` thread ID, to `vouch judge FILE --submission ID` on stdin. This local
+   interface trusts the workflow and local record store. It refuses a missing or
+   extra reviewer, another model, a thread that wrote the file or already read it,
+   stale inputs and repeat submissions. It prints `{"round": N}`: the recorded
+   reviews of this path since it last signed off, this one included.
 
-The result includes `passed`, `outcome`, `rounds` (zero or one), `findings`,
-`cached`, `summary` and `verifyExit` (-1 when verification did not run).
-Only sections cleared by both readers in the preceding submission can be reused.
+The result includes `passed`, `outcome` (`passed`, `blocked`, `reviewer-failed` or
+`check-failed`), `rounds` (one when a review was recorded, else zero), `findings`,
+`cached`, `summary` and `verifyExit` (-1 when verification did not run). A passed
+run lists its notes in `findings` and `summary`.
+A section with no blocking finding in the preceding submission can be reused. A
+blocking finding about the whole report (`global`) clears no section.
 Section IDs are first line numbers, split at Markdown or HTML headings. The
 start line and section bytes must match. Any change to a cited or declared source
-hash, source inventory, root, writer, writer model, project, bar, scope text or instructions
-invalidates the cache. Both readers still check the report as a whole.
+hash, source inventory, root, writer, reviewers, project, bar, scope text or instructions
+invalidates the cache. Every reader still checks the report as a whole.
 
 ## Delivery
 
@@ -144,15 +148,27 @@ The ledgers are never written. Any read, decode, payload, or log-corroboration f
 The append-only `<dir>/.vouch/records.jsonl` defaults to the report folder.
 Content, command and lowering records retain the kit format. Mechanical checks
 record evidence and scope hashes, section hashes, errors and the submission ID.
-Judgment records add cleared sections and findings. A torn final line is ignored
+`judge` appends one `precision` record, failed by any false claim, and one `recall`
+record, failed by any hidden risk. Both hold the readers (name, model, thread),
+the cleared sections and every finding, notes included. A torn final line is ignored
 with a warning and removed on append. Other malformed JSON fails closed.
 
 Each command and workflow writes to
 `${XDG_STATE_HOME:-~/.local/state}/agent-ops/vouch.jsonl` (override with
-`VOUCH_LOG`). Workflow rows include elapsed time, document name, submission,
-rounds, outcome, finding types and reused section count. They also go to
-`workflows.jsonl`. Revisit the design if fewer than 90% of at least ten distinct
-documents pass within two submissions, median duration exceeds five minutes,
-or one confirmed false claim or material omission escapes sign-off.
+`VOUCH_LOG`). Workflow rows include elapsed time, document name, `page` (the first
+12 hex digits of the SHA-256 of its absolute path), submission, outcome, blocking
+finding kinds, `notes`, reused section count, `reviewers`, `retried`, and `round`
+(0 when no review was recorded). They also go to `workflows.jsonl`.
+
+Change course if one misleading page passes, or if checks take more than 2 rounds
+on average over 10 pages. This prints that average. A page counts once each time it
+goes through the check, with its last round. Rows without a review are left out.
+
+```
+jq -nR '[inputs | fromjson? | select(.action == "workflow" and .round > 0)] as $r
+  | [range($r | length) as $i | first($r[$i+1:][] | select(.page == $r[$i].page)) // {round: 1}
+     | select(.round == 1) | $r[$i].round][-10:]
+  | {pages: length, average_rounds: (if length > 0 then add / length else null end)}' ~/.local/state/agent-ops/vouch.jsonl
+```
 
 To undo, revert the merge with `git revert -m 1 MERGE_COMMIT`.

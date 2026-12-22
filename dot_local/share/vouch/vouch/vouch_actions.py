@@ -446,6 +446,17 @@ def latest_submission(records, path):
     return next((r for r in reversed(records) if r.get("kind") == "mechanical" and r.get("file") == path), None)
 
 
+def review_round(records, path):
+    """How many recorded reviews this path has had since it last signed off, the latest one included."""
+    count, signed = 0, False
+    for check in [r for r in records if r.get("kind") == "mechanical" and r.get("file") == path]:
+        review = [r for r in records if r.get("submission") == check["submission"] and r is not check]
+        if review:
+            count = 1 if signed else count + 1
+            signed = any(r["t"] == "waive" for r in review) or all(r["passed"] for r in review)
+    return count
+
+
 def inputs_current(ports, receipt):
     try:
         return all(d.fingerprint(ports.files.read(p)) == digest for p, digest in receipt["sources"].items())

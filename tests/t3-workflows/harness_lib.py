@@ -783,7 +783,7 @@ const Effect = {
 };
 const allCalls = [];
 // Literals and Array keep what they were given, so `returns` can really reject a reply (decodeReply below); Struct is its plain field map.
-const Schema = { Struct: (x) => x, Unknown: 'unknown', String: 'string', Boolean: 'boolean', Number: 'number', Literals: (x) => ({ _lits: x }), NullOr: (x) => x, optionalKey: (x) => ({ _opt: x }), Array: (x) => ({ _arr: x }), Record: (x) => ({ _rec: x }), middlewareEncoding: () => (s) => s };
+const Schema = { Struct: (x) => x, Unknown: 'unknown', String: 'string', Boolean: 'boolean', Number: 'number', Literals: (x) => ({ _lits: x }), NullOr: (x) => x, optionalKey: (x) => ({ _opt: x }), Array: (x) => ({ _arr: x }), Union: (x) => ({ _union: x }), Record: (x) => ({ _rec: x }), middlewareEncoding: () => (s) => s };
 
 let inStep = false;
 const registered = [];
@@ -876,7 +876,7 @@ function checkAgent(name, opts) {
 }
 
 // `returns` is real: T3 decodes the agent's reply against the schema and, on a misfit, asks the agent again twice; after that agent() pauses the run and agent.try() gives `failed`.
-// decodeReply checks a value against the stand-in Schema (a type name, `_lits`, `_arr` or a field map) and throws what does not fit.
+// decodeReply checks a value against the stand-in Schema (a type name, `_lits`, `_union`, `_arr` or a field map) and throws what does not fit.
 function decodeReply(schema, v, where) {
   const fail1 = (m) => { throw new Error(`${where}: ${m}`); };
   if (schema === 'string') { if (typeof v !== 'string') fail1(`expected a string, got ${typeof v}`); return v; }
@@ -884,6 +884,11 @@ function decodeReply(schema, v, where) {
   if (schema === 'number') { if (typeof v !== 'number') fail1('expected a number'); return v; }
   if (schema && schema._lits) { if (!schema._lits.includes(v)) fail1(`expected one of ${JSON.stringify(schema._lits)}, got ${JSON.stringify(v)}`); return v; }
   if (schema && schema._opt !== undefined) { if (v === undefined) return undefined; return decodeReply(schema._opt, v, where); } // Schema.optionalKey: the key may be missing
+  if (schema && schema._union) { // Schema.Union: the first member that fits
+    const misfits = [];
+    for (const member of schema._union) { try { return decodeReply(member, v, where); } catch (err) { misfits.push(err.message); } }
+    fail1(`fits no member of the union (${misfits.join('; ')})`);
+  }
   if (schema && schema._arr) { if (!Array.isArray(v)) fail1('expected an array'); return v.map((x, i) => decodeReply(schema._arr, x, `${where}[${i}]`)); }
   if (schema && schema._rec) { if (!v || typeof v !== 'object' || Array.isArray(v)) fail1('expected a record object'); const out = {}; for (const k of Object.keys(v)) { out[k] = decodeReply(schema._rec.value, v[k], `${where}[${k}]`); } return out; }
   if (schema && typeof schema === 'object') {
