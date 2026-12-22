@@ -36,7 +36,7 @@ kgate-split check RUN_DIR
 kgate-split durations [--profile FILE] [--runs N]
 ```
 
-`--pods` and `--lanes` override the profile (`--pods 1 --lanes 1` is the way to get an exactly reproducible order). Arguments after `--` go to every kgate job (for example `--node cartwmic-g14-wsl`).
+`--pods` and `--lanes` override the profile (`--pods 1 --lanes 1` is the way to get an exactly reproducible order). Arguments after `--` go to every kgate job (for example `--node NAME`).
 
 ### `run`
 
@@ -84,7 +84,7 @@ The pod kills a test at `max(10 x its recorded median, 120 s)`. An id with no re
 kgate-split run split-1795...-1234: repo 0123abcd4567
 seed: 101
 plan: 20 tests, 2 pods x 3 lanes, median 1 s, 20 with a recorded time, queue at http://10.19.1.200:47390
-pod 1/2: kgate-... exit 0 node cartwmic-g14-wsl: 11 tests, 37 est s, took 38 s
+pod 1/2: kgate-... exit 0 node worker-1: 11 tests, 37 est s, took 38 s
 ...
 FAIL stuck.sh: killed after 120 s; its recorded time is 1 s (pod 2)
 VERDICT: FAILED: 19 PASS, 1 FAIL of 20 (131 s)
