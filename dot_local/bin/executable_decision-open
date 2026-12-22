@@ -239,16 +239,31 @@ def supersede(call, item, key, run_id):
                      detail=one_line(err or out) or "t3 workflow withdraw exited %s" % code)
 
 
-PLAN_RECORD_HELP = """this card asks for approval of a shartifacts page, so its JSON must say what the page is:
+PLAN_RECORD_HELP = """this card reads as asking the owner to approve a plan or design, so its JSON must say what it is:
   a plan:      "planRecord": "<path of the record>"   (start one with `plan-record draft --help`; `plan-record check FILE` must pass)
   not a plan:  "planRecord": "not a plan: <why>"      (the reason is shown on the card)"""
+PLAN = re.compile(r"\b(plan|design|proposal|blueprint|roadmap)s?\b(?![- ]principle)", re.I)
+APPROVE = re.compile(r"\b(approv(e|al|ing)|sign(ing)?[- ]?off|accept|adopt|agree|endorse|go(ing)? (ahead|with))\b", re.I)
+YES = re.compile(r"^\W*(yes|ok|okay|go)\b", re.I)
+BUY = re.compile(r"\b(buy|buying|purchase|order)\b", re.I)
 
 
-def asks_to_approve_a_page(payload):
-    """Whether a choice starts with `approve`, read as the card shows it (lower case, no leading marks), and any text links a shartifacts page."""
+def asks_to_approve_a_plan(payload):
+    """Whether the card's words ask for approval of a plan or design: one sentence of the question or recommendation says both; or a choice
+    approves or says yes and the question names a plan; or a choice approves and a link is labelled as a plan. The last two do not count on a
+    purchase. It reads words, so a plan the card never calls one is missed; the coordinator's rule covers that."""
+    question = str(payload.get("decision") or "")
     choices = payload.get("choices") if isinstance(payload.get("choices"), list) else []
-    values = [str(choice.get("value") if isinstance(choice, dict) else choice) for choice in choices]
-    return any(re.sub(r"[\W_]+", "", value.lower()).startswith("approve") for value in values) and "//shartifacts." in json.dumps(payload).lower()
+    choices = [" ".join(str(c.get(k) or "") for k in ("value", "id", "label", "description")) if isinstance(c, dict) else str(c) for c in choices]
+    links = payload.get("links") if isinstance(payload.get("links"), list) else []
+    sentences = re.split(r"(?<=[.?!])\s+|\n", question + "\n" + str(payload.get("recommendation") or ""))
+    if any(PLAN.search(sentence) and APPROVE.search(sentence) for sentence in sentences):
+        return True
+    if BUY.search(question):
+        return False
+    approves = any(APPROVE.search(choice.replace("_", " ")) for choice in choices)
+    named = any(PLAN.search(str(link.get("label"))) for link in links if isinstance(link, dict))
+    return bool((approves or any(YES.search(choice) for choice in choices)) and PLAN.search(question)) or (approves and named)
 
 
 def plan_record(call, given):
@@ -259,10 +274,12 @@ def plan_record(call, given):
         call.rec["plan_record"] = "not a plan: " + one_line(reason)
         return "Not a plan, so it has no plan record: " + one_line(reason), None
     if not given or label.strip().lower() == "not a plan":
+        call.rec["plan_record"] = "missing"
         return None, PLAN_RECORD_HELP
-    call.rec["plan_record"] = "record"
-    code, out, err = run_bin([sibling_bin("plan-record", "PLAN_RECORD_BIN"), "check", os.path.expanduser(given), "--caller", "%s:%s" % (PROG, call.rec["id"])], "")
-    if code == 0 and out.strip():
+    path = os.path.abspath(os.path.expanduser(given))   # absolute, so a value like `--help` is a file name and never an option
+    call.rec["plan_record"] = path
+    code, out, err = run_bin([sibling_bin("plan-record", "PLAN_RECORD_BIN"), "check", path, "--caller", "%s:%s" % (PROG, call.rec["id"])], "")
+    if code == 0 and out.startswith("Plan record: "):
         return out.strip(), None
     return None, "the plan record %s does not pass, so the card is not opened.\n%s" % (given, err.strip() or "plan-record gave no reason (exit %s)" % code)
 
@@ -313,7 +330,7 @@ def do_open(call, separate=False):
     item = payload.get("item") if isinstance(payload.get("item"), str) else None
 
     given = payload.pop("planRecord", None)
-    if given is not None or asks_to_approve_a_page(payload):
+    if given is not None or asks_to_approve_a_plan(payload):
         line, refusal = plan_record(call, given)
         if refusal is not None:
             print("%s: %s" % (PROG, refusal), file=sys.stderr)
@@ -374,8 +391,8 @@ Notes:
   - Put a requesting lead's thread id in replyThreadId; keep your own for a run gate.
   - Choice values are short ids (letters, digits, hyphens); human text goes in description.
   - Links need a non-blank label and an http or https url.
-  - A card with an approve choice and a shartifacts link needs "planRecord": the path of a plan record (`plan-record --help`), or
-    "not a plan: <why>". The record's summary or the reason is added to the recommendation, so the card shows it.
+  - A card whose words ask for approval of a plan or design needs "planRecord": the path of a plan record (`plan-record --help`), or
+    "not a plan: <why>". The record's summary and lists, or the reason, are added to the recommendation, so the card shows them.
   - For a paused run/gate from a watchdog notice, copy its Item: line into "item".
 
 Exit codes:

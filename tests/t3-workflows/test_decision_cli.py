@@ -372,7 +372,7 @@ class Open(Base):
 
 
 class PlanRecordOnTheCard(Base):
-    """A card that asks to approve a shartifacts page says what the page is. The real plan-record runs, on a scratch T3 store."""
+    """A card that asks the owner to approve a plan comes with a plan record. The real plan-record runs, on a scratch T3 store."""
     PLAN = {**PAYLOAD, "decision": "Approve the plan?", "recommendation": "approve", "choices": ["approve", "reject"],
             "links": [{"label": "Plan", "url": "https://shartifacts.example.test/a/abc"}]}
 
@@ -414,6 +414,8 @@ class PlanRecordOnTheCard(Base):
             with self.subTest(fault=fault):
                 self.refused(self.PLAN, fault, planRecord=str(fx.record(self.tmp / f"plan-{n}", **change)))
         self.refused(self.PLAN, "the record cannot be read", planRecord=str(self.tmp / "gone.json"))
+        self.assertEqual(self.last()["plan_record"], str(self.tmp / "gone.json"))
+        self.refused(self.PLAN, "the record cannot be read", planRecord="--help")
         self.env["T3CODE_HOME"] = str(self.tmp / "nowhere")
         self.refused(self.PLAN, "no T3 store", planRecord=str(fx.record(self.tmp / "plan")))
         self.env["PLAN_RECORD_BIN"] = str(self.tmp / "missing")
@@ -429,21 +431,32 @@ class PlanRecordOnTheCard(Base):
     def test_without_the_field_or_a_reason_no_card_opens_and_the_message_says_what_to_add(self):
         both = ('"planRecord": "<path of the record>"', '"planRecord": "not a plan: <why>"')
         self.refused(self.PLAN, *both)
+        self.assertEqual(self.last()["plan_record"], "missing")
         for value in ("", "  ", "not a plan", "not a plan: ", 7):
             with self.subTest(value=value):
                 self.refused(self.PLAN, *both, planRecord=value)
 
-    def test_every_way_the_card_can_show_an_approve_choice_or_the_page_is_seen(self):
-        for change in ({"choices": [{"value": "approve-plan", "description": "go"}]}, {"choices": ["Approve plan", "no"]}, {"choices": ["- APPROVE", "no"]},
-                       {"links": [], "decision": "Approve https://shartifacts.example.test/view/abc ?"}):
+    def test_a_card_that_asks_for_approval_of_a_plan_is_seen_however_it_is_written(self):
+        plain = {**PAYLOAD, "recommendation": "", "choices": ["yes", "no"], "links": []}
+        report = [{"label": "Findings", "url": "https://shartifacts.example.test/a/abc"}]
+        for change in ({"decision": "Approve the plan for the export job?"}, {"decision": "Do you sign off the new dashboard design?"},
+                       {"decision": "The export plan is ready. OK to build it?"}, {"decision": "Move the export?", "recommendation": "Adopt the plan."},
+                       {"decision": "Export job: go ahead with the proposal?", "choices": ["now", "later"]},
+                       {"decision": "The export design is done.", "choices": [{"id": "approve", "label": "Approve"}, {"id": "no", "label": "No"}]},
+                       {"decision": "Switch the export back on?", "choices": ["approve_all", "stop"], "links": [{**report[0], "label": "Plan and findings"}]}):
             with self.subTest(change=change):
-                self.refused(self.PLAN, "planRecord", **change)
+                self.refused({**plain, **change}, "planRecord")
 
     def test_other_cards_open_as_before(self):
-        page = self.PLAN["links"]
-        for n, card in enumerate(({**PAYLOAD, "decision": "Buy the disk?", "choices": ["approve", "reject"], "links": [{"label": "Shop", "url": "https://shop.example.test/1"}]},
-                                  {**PAYLOAD, "links": page}, {**PAYLOAD, "choices": [{"label": "approve"}, {"value": None}], "links": page})):
+        page = {"url": "https://shartifacts.example.test/a/abc"}
+        for n, change in enumerate(({"decision": "Buy the disk?", "choices": ["approve", "reject"], "links": [{**page, "label": "Price comparison"}]},
+                                    {"decision": "Buy the disk? It is in the server plan.", "choices": ["yes", "no"], "links": [{**page, "label": "Server plan"}]},
+                                    {"decision": "The report on last week is done. Is it good enough to close?", "choices": ["approve", "keep-open"], "links": [{**page, "label": "Report"}]},
+                                    {"decision": "Approve the wording of the design-principles rule?", "choices": ["approve", "revise"], "links": [{**page, "label": "Rule"}]},
+                                    {"decision": "Merge PR 12? It is step 3 of the plan.", "choices": ["merge", "hold"], "links": [{**page, "label": "Plan"}]},
+                                    {"choices": [{"label": "later"}, {"value": None}], "links": [page, "x"]})):
             with self.subTest(card=n):
+                card = {**PAYLOAD, "recommendation": "", **change}
                 r = self.open(card)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(json.loads(self.t3_calls()[-1]["argv"][7]), card)

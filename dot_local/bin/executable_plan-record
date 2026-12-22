@@ -4,20 +4,21 @@
     plan-record draft --plan PLAN.html --threads ID [ID ...] --since TIME --until TIME > RECORD.json
     plan-record check RECORD.json
 
-`check` exits 0 and prints one summary line, or exits 1 and lists every fault. RECORD.json holds:
+`check` exits 0 and prints one line, a summary with both lists in full, or exits 1 and lists every fault. RECORD.json holds:
   plan           the plan page file, HTML or Markdown, relative to the record or absolute
   threads        the T3 threads the owner wrote in about this plan
   since, until   the time window, both ends included (UTC when no zone is given)
   messages       {message id: "in: <where in the plan>", "out: <a leaves_out item, exact text>" or "no ask: <why>"}
   deletes        what the plan deletes, a list of texts; [] says "nothing"
   leaves_out     what the owner asked for that the plan leaves out, a list of texts; [] says "nothing"
-Each deletes and leaves_out item must stand in the page's visible text. A message id is <thread id>@<UTC time the message was made>.
+Each deletes and leaves_out item must stand in the page's text. The check cannot see styling that hides text, so its line (which
+`decision-open` puts on the card) carries both lists for the owner to read there. A message id is <thread id>@<UTC time the message was made>.
 `draft` prints a record to fill in, with each message's text under `text`, which `check` ignores.
 The command cannot know whether the threads and the window are the right ones, so its summary line shows them for the owner to judge.
 
 Who wrote a message comes from T3's store through the auditing-obligations skill (authors.py); T3CODE_HOME moves the store. A store, thread or
-file that cannot be read, or a message in the window with no known author, is a refusal. Each run appends one JSON line (time, caller, outcome,
-counts, duration; never message text) to agent-ops/plan-record.jsonl under XDG_STATE_HOME.
+file that cannot be read, or a message in the window with no known author, is a refusal. Each run appends one JSON line (time, caller, record,
+outcome, counts, faults, duration; never an owner message's text) to agent-ops/plan-record.jsonl under XDG_STATE_HOME.
 """
 import argparse
 import datetime
@@ -56,7 +57,7 @@ def read(path, what):
 
 
 def page_text(path):
-    """The page's visible text, flattened. In Markdown only comments are dropped, so `<name>` in an item still matches."""
+    """The page's text without comments, scripts, styles and titles, flattened. In Markdown only comments are dropped, so `<name>` in an item still matches."""
     seen = UNSEEN.sub("", read(path, "the plan page"))
     return flat(seen if path.lower().endswith((".md", ".markdown")) else html.unescape(TAG.sub("", seen)))
 
@@ -113,10 +114,10 @@ def check(path, counts):
         raise Refused(*faults, *error.args)
     faults += ["no owner message in these threads and this window has the id %s" % key for key in record["messages"] if key not in owner]
     kinds = dict.fromkeys(KINDS, 0)
-    for key, text in owner.items():
+    for key in owner:
         kind, _, detail = str(record["messages"].get(key)).partition(":")
         if kind not in KINDS or not detail.strip():
-            faults.append('no answer for owner message %s ("%s"): write "in: <where>", "out: <leaves_out item>" or "no ask: <why>"' % (key, " ".join(text.split())[:60]))
+            faults.append('no answer for owner message %s (`plan-record draft` shows its text): write "in: <where>", "out: <leaves_out item>" or "no ask: <why>"' % key)
         elif kind == "out" and detail.strip() not in [item.strip() for item in record["leaves_out"]]:
             faults.append("message %s is out, but leaves_out has no item with this exact text: %s" % (key, detail.strip()))
         else:
@@ -125,9 +126,9 @@ def check(path, counts):
     if faults:
         raise Refused(*faults)
     window = " to ".join(authors.parse(record[end]).strftime("%Y-%m-%d %H:%M") for end in ("since", "until"))
-    return "Plan record: %d owner message%s from %d thread%s, %s UTC: %s. Deletes %d, leaves out %d." % (
+    return "Plan record: %d owner message%s from %d thread%s, %s UTC: %s. Deletes %s. Leaves out %s." % (
         len(owner), "" if len(owner) == 1 else "s", counts["threads"], "" if counts["threads"] == 1 else "s", window,
-        ", ".join("%d %s" % (kinds[kind], words) for kind, words in KINDS.items()), counts["deletes"], counts["leaves_out"])
+        ", ".join("%d %s" % (kinds[kind], words) for kind, words in KINDS.items()), *(("%d: %s" % (len(record[name]), "; ".join(" ".join(item.split()) for item in record[name])) if record[name] else "nothing") for name in ("deletes", "leaves_out")))
 
 
 def draft(args, counts):
@@ -147,10 +148,20 @@ def log(row):
         print("plan-record: could not write the log (%s); the exit code is unchanged" % error, file=sys.stderr)
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        log({"ts": stamp(), "outcome": "usage-error", "exit": 2, "faults": [message]})
+        super().error(message)
+
+
+def stamp():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def main():
     started, counts = time.monotonic(), {}
-    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    parser = argparse.ArgumentParser(prog="plan-record", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    now = stamp()
+    parser = Parser(prog="plan-record", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     checking = commands.add_parser("check")
     checking.add_argument("record")
@@ -164,9 +175,9 @@ def main():
     try:
         print(check(args.record, counts) if args.command == "check" else draft(args, counts))
     except Refused as error:
-        code, outcome, counts["faults"] = 1, "refused", len(error.args)
+        code, outcome, counts["faults"] = 1, "refused", list(error.args)
         print("plan-record: refused:", *("- " + fault for fault in error.args), sep="\n", file=sys.stderr)
-    log({"ts": now, "command": args.command, "caller": getattr(args, "caller", "shell"), "outcome": outcome, "exit": code, **counts,
+    log({"ts": now, "command": args.command, "caller": getattr(args, "caller", "shell"), "record": args.record if args.command == "check" else args.plan, "outcome": outcome, "exit": code, **counts,
          "duration_ms": int((time.monotonic() - started) * 1000)})
     return code
 

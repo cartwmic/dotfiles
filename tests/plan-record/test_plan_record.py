@@ -54,11 +54,14 @@ class PlanRecord(unittest.TestCase):
         row, = self.rows()
         self.assertLessEqual({"ts", "duration_ms"}, set(row))
         self.assertEqual({k: v for k, v in row.items() if k not in ("ts", "duration_ms")},
-                         {"command": "check", "caller": "someone", "outcome": "ok", "exit": 0, "messages": 3, "threads": 2, "in": 1, "out": 1, "no_ask": 1, "deletes": 1, "leaves_out": 1})
+                         {"command": "check", "caller": "someone", "outcome": "ok", "exit": 0, "messages": 3, "threads": 2, "in": 1, "out": 1, "no_ask": 1, "deletes": 1, "leaves_out": 1,
+                          "record": str(self.tmp / "plan/record.json")})
 
-    def test_a_missing_message_is_refused_and_named_and_its_text_stays_out_of_the_log(self):
-        self.refused('no answer for owner message %s ("Please move the export first")' % fx.MOVE, messages={k: v for k, v in ALL.items() if k != fx.MOVE})
-        self.assertEqual((self.rows()[0]["outcome"], self.rows()[0]["exit"], self.rows()[0]["faults"]), ("refused", 1, 1))
+    def test_a_missing_message_is_refused_and_named_and_the_log_says_why_without_its_text(self):
+        self.refused("no answer for owner message %s" % fx.MOVE, messages={k: v for k, v in ALL.items() if k != fx.MOVE})
+        row, = self.rows()
+        self.assertEqual((row["outcome"], row["exit"], len(row["faults"]), row["record"]), ("refused", 1, 1, str(self.tmp / "plan/record.json")))
+        self.assertIn("no answer for owner message %s" % fx.MOVE, row["faults"][0])
         self.assertNotIn("move the export", self.log.read_text(encoding="utf-8"))
 
     def test_an_empty_or_unknown_answer_does_not_count(self):
@@ -79,12 +82,19 @@ class PlanRecord(unittest.TestCase):
         self.refused("deletes must be a list of texts", deletes=[" "])
         r = self.check(deletes=[], leaves_out=[], messages={**ALL, fx.COLOUR: "in: x"})
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("Deletes 0, leaves out 0.", r.stdout)
+        self.assertIn("Deletes nothing. Leaves out nothing.", r.stdout)
 
-    def test_an_item_must_be_in_the_text_the_owner_sees(self):
+    def test_an_item_must_be_in_the_text_of_the_page(self):
         for item in ("The new job", "only in a comment", "only in the script", "only-in-the-style", "only in the title", "only in an attribute"):
             with self.subTest(item=item):
                 self.refused("the plan page does not show this deletes item: " + item, deletes=[item])
+
+    def test_the_line_shows_every_item_even_one_the_page_hides(self):
+        """Styling can hide text the check finds, so the line, which goes on the card, carries both lists in full."""
+        page = fx.PAGE.replace("<ul>", '<p hidden>The nightly report</p><p style="display:none">A dark theme</p><ul>')
+        r = self.check(page=page, deletes=["The nightly report"], leaves_out=["Colours on the dashboard", "A dark\n theme"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Deletes 1: The nightly report. Leaves out 2: Colours on the dashboard; A dark theme.", r.stdout)
 
     def test_a_markdown_page_works_and_its_comments_do_not_count(self):
         page = "# Plan\n- The old `export` job\n  & its timer for <name>\n- Colours on the **dashboard**\n<!-- hidden -->\n"
@@ -101,6 +111,12 @@ class PlanRecord(unittest.TestCase):
         self.refused("the record must be one JSON object", messages=None)
         r = self.run_cmd("check", self.tmp / "gone.json")
         self.assertEqual((r.returncode, "the record cannot be read" in r.stderr), (1, True))
+        self.assertIn("the record cannot be read", self.rows()[-1]["faults"][0])
+
+    def test_a_call_with_the_wrong_arguments_leaves_a_row_that_says_so(self):
+        self.assertEqual(self.run_cmd("check").returncode, 2)
+        row, = self.rows()
+        self.assertEqual((row["outcome"], row["exit"], row["faults"]), ("usage-error", 2, ["the following arguments are required: record"]))
 
     def test_a_window_with_no_owner_message_is_refused(self):
         self.refused("the owner wrote nothing", since="2030-02-01T00:00:00Z", until="2030-02-02T00:00:00Z")

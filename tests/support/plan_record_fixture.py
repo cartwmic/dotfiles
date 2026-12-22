@@ -13,7 +13,7 @@ TURNS = (   # (thread, time, author, text)
 )
 MOVE, COLOUR, THANKS = "thread-1@2030-01-01T10:00:00.000Z", "thread-1@2030-01-01T10:02:00.500Z", "thread-2@2030-01-02T10:00:00.000Z"
 SUMMARY = ("Plan record: 3 owner messages from 2 threads, 2030-01-01 09:00 to 2030-01-02 11:00 UTC: 1 in the plan, 1 left out, 1 with no ask. "
-           "Deletes 1, leaves out 1.")
+           "Deletes 1: The old export job & its timer. Leaves out 1: Colours on the dashboard.")
 PAGE = """<html><head><title>only in the title</title><style>.only-in-the-style {}</style></head><body><!-- only in a comment -->
 <h1>Plan</h1><p title="only in an attribute > here">Move the export.</p><ul><li>The old <code>export</code>
  job &amp; its timer</li><li>Colours on the dashboard</li></ul><script>only in the script</script></body></html>"""
