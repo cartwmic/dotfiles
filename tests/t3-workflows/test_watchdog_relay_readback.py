@@ -37,16 +37,32 @@ def scenario(name, body):
     run_harness(name, SETUP + body + WATCHDOG_END)
 
 
+class RelayTarget(unittest.TestCase):
+    def test_only_the_relays_coordinator_matches(self):
+        """The relay is passed in, so no setting is read from disk."""
+        run_harness("relay-target", r"""
+const {isRelayTarget} = globals.__loadHarnessFile('workflow_clients/ask-owner.ts');
+const relayTo = coordinatorThreadId => ({relayThreadId: 'relay-thread', environmentId: 'env-remote', coordinatorThreadId});
+const ids = ['mcp:coord-thread', 'coord-thread', 'other', '', 'mcp:'];
+for (const [relay, expected, what] of [
+  [relayTo('mcp:coord-thread'), [true, true, false, false, false], 'prefixed Coordinator'],
+  [relayTo('coord-thread'), [true, true, false, false, false], 'bare Coordinator'],
+  [relayTo('mcp:'), [false, false, false, false, false], 'an empty id never matches'],
+  [null, [false, false, false, false, false], 'no relay'],
+]) same(ids.map(id => isRelayTarget(id, relay)), expected, what);
+console.log(JSON.stringify({ok: true}));
+""")
+
+
 class WatchdogRelayReadback(unittest.TestCase):
-    def test_only_the_configured_coordinator_matches(self):
-        scenario("relay-target", r"""
+    def test_an_incomplete_relay_file_matches_nothing(self):
+        scenario("relay-incomplete", r"""
 const {isRelayTarget} = globals.__loadHarnessFile('workflow_clients/ask-owner.ts');
 same(isRelayTarget(dest), false, 'missing relay');
 fs.writeFileSync(relay, 'relay-thread\n');
 same(isRelayTarget(dest), false, 'missing environment');
 fs.writeFileSync(relay, config);
-same([dest, 'coord-thread', 'other', 'mcp:'].map(id => isRelayTarget(id)),
-     [true, true, false, false], 'only the Coordinator, with or without the prefix');
+same(isRelayTarget(dest), true, 'complete relay file');
 """)
 
     def test_nonce_confirmed_relay_needs_no_local_receipt(self):
