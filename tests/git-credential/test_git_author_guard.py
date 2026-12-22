@@ -93,18 +93,29 @@ class Scratch(unittest.TestCase):
 
     def bare_repo(self, name):
         bare = self.home / name
+        if bare.exists():
+            return bare
         self.assertEqual(self.git("init", "-q", "--bare", "-b", "main", str(bare)).returncode, 0)
         return bare
 
     def head(self, repo):
         return self.git("rev-parse", "HEAD", cwd=repo).stdout.strip()
 
-    def run_guard(self, repo, sha, env=None, remote_sha=ZERO, older=None, url=None):
+    def run_guard(self, repo, sha, env=None, remote_sha=ZERO, older=None, url=None, timeout=60):
         """Run the guard as a push of `sha` to `url` does (default: an empty remote). `older` is the tip of a second branch in the same push, listed first."""
         url = url or self.bare_repo("empty.git")
         stdin = f"refs/heads/older {older} refs/heads/older {ZERO}\n" if older else ""
         stdin += f"refs/heads/main {sha} refs/heads/main {remote_sha}\n"
-        return subprocess.run([str(self.bin / "git-author-guard"), "origin", str(url)], cwd=repo, env=env or self.env, input=stdin, capture_output=True, text=True, timeout=60)
+        return subprocess.run([str(self.bin / "git-author-guard"), "origin", str(url)], cwd=repo, env=env or self.env, input=stdin, capture_output=True, text=True, timeout=timeout)
+
+    def run_repair(self, repo, refusal):
+        """Run the repair command for several commits exactly as the refusal text prints it, as a person with a real identity in their git settings."""
+        for key, value in (("user.name", "Real Person"), ("user.email", REAL_EMAIL)):
+            self.assertEqual(self.git("config", "--global", key, value).returncode, 0)
+        commands = [line.strip() for line in refusal.splitlines() if " filter-branch " in line]
+        self.assertEqual(len(commands), 1, refusal)
+        fixed = subprocess.run(["sh", "-c", commands[0]], cwd=repo, env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(fixed.returncode, 0, fixed.stderr)
 
     def commit_file(self, repo, name, email):
         """A commit that adds a file, so it survives a rebase and `git commit --amend` (which refuses an empty commit)."""
@@ -167,7 +178,7 @@ class AskingTheRemote(Scratch):
     def test_a_remote_that_never_answers_is_a_refusal_not_a_hang(self):
         url, server = self.silent_server()
         repo = self.work_repo("work", "Real Person", NO_DOT_EMAIL)
-        r = self.run_guard(repo, self.head(repo), url=url)  # a guard that waits for ever fails here, on run_guard's timeout
+        r = self.run_guard(repo, self.head(repo), url=url, timeout=10)  # a guard that waits longer than this fails here
         self.assert_refused_unasked(r)
         server.accept()[0].close()  # raises if the guard never asked
 
@@ -179,11 +190,52 @@ class AskingTheRemote(Scratch):
         with self.assertRaises(BlockingIOError):
             server.accept()
 
+    def test_a_remote_with_none_of_the_commits_has_answered(self):
+        repo, other = self.work_repo("work", "Real Person", NO_DOT_EMAIL), self.work_repo("other", "Someone Else", REAL_EMAIL)
+        for name, url in (("an empty remote", self.bare_repo("empty.git")), ("a remote with another history", other)):
+            with self.subTest(name):
+                r = self.run_guard(repo, self.head(repo), url=url)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertNotIn("The remote did not say", r.stderr)
+                self.assertNotIn(self.UNASKED, self.log_rows()[-1]["reason"])
+
+    def test_a_push_that_passes_because_the_remote_was_asked_leaves_one_log_row_with_the_time_it_took(self):
+        repo, bare = self.work_repo("work", "Real Person", NO_DOT_EMAIL), self.bare_repo("remote.git")
+        self.assertEqual(self.push(repo, bare).returncode, 0)
+        self.commit_file(repo, "good", REAL_EMAIL)
+        r = self.run_guard(repo, self.head(repo), env={**self.env, "T3CODE_THREAD_ID": "thread-1"}, url=bare)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        (row,) = self.log_rows()
+        self.assertEqual((row["action"], row["tool"], row["rule"], row["exit"], row["session"]), ("allow", "git-author-guard", "placeholder-author", 0, "thread-1"))
+        self.assertGreater(row["duration_ms"], 0)
+
+    def test_only_the_new_bad_commits_are_refused_when_the_remote_has_old_ones_on_several_branches(self):
+        repo, bare = self.work_repo("work", "Real Person", REAL_EMAIL), self.bare_repo("remote.git")
+        for branch in ("one", "two"):
+            self.git("switch", "-q", "-c", branch, "main", cwd=repo)
+            for n in range(20):  # more than git offers the remote in one go
+                self.commit_file(repo, f"{branch}{n}", NO_DOT_EMAIL)
+            self.assertEqual(self.git("push", "-q", str(bare), branch, cwd=repo).returncode, 0)
+        m = self.git("merge", "-q", "--no-edit", "one", cwd=repo, env=self.identity_env("Real Person", REAL_EMAIL))
+        self.assertEqual(m.returncode, 0, m.stderr)
+        new = []
+        for n in range(20):
+            self.commit_file(repo, f"new{n}", NO_DOT_EMAIL)
+            new.append(self.head(repo)[:8])
+        r = self.run_guard(repo, self.head(repo), url=bare)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(sorted(re.findall(r"commit (\w+): author email", r.stderr)), sorted(new))
+
+    def test_a_push_that_only_deletes_a_branch_passes_in_silence(self):
+        repo = self.work_repo("work", "Real Person", NO_DOT_EMAIL)
+        r = self.run_guard(repo, ZERO, remote_sha=self.head(repo))
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+
     def test_an_unreadable_answer_is_a_refusal(self):
         repo = self.work_repo("work", "Real Person", NO_DOT_EMAIL)
         stub = self.home / "stub"
         stub.mkdir()
-        (stub / "git").write_text(f'#!/bin/sh\n[ "$1" = ls-remote ] && {{ echo "Welcome to the login page"; exit 0; }}\nexec {shutil.which("git")} "$@"\n')
+        (stub / "git").write_text(f'#!/bin/sh\ncase " $* " in *" fetch "*) echo "Welcome to the login page"; exit 0 ;; esac\nexec {shutil.which("git")} "$@"\n')
         (stub / "git").chmod(0o755)
         r = self.run_guard(repo, self.head(repo), env={**self.env, "PATH": f"{stub}:{self.env['PATH']}"})
         self.assert_refused_unasked(r)
@@ -355,11 +407,7 @@ class Refusal(Scratch):
         refused = self.run_guard(repo, self.head(repo))
         self.assertEqual(refused.returncode, 1, refused.stderr)
         self.assertEqual(refused.stderr.count(f"author email is a placeholder ({NO_DOT_EMAIL})"), 3, refused.stderr)
-        # The command comes from the refusal text, so a wrong command there fails here.
-        commands = [line.strip() for line in refused.stderr.splitlines() if line.strip().startswith("git rebase ")]
-        self.assertEqual(len(commands), 1, refused.stderr)
-        fixed = subprocess.run(["sh", "-c", commands[0]], cwd=repo, env=env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(fixed.returncode, 0, fixed.stderr)
+        self.run_repair(repo, refused.stderr)
         self.assertEqual(self.git("log", "--format=%s %ae %ce", "origin/main..HEAD", cwd=repo).stdout.splitlines(),
                          [f"empty old3 {REAL_EMAIL} {REAL_EMAIL}", f"add old2 {REAL_EMAIL} {REAL_EMAIL}", f"add old1 {REAL_EMAIL} {REAL_EMAIL}"])
         r = self.run_guard(repo, self.head(repo))
@@ -368,8 +416,10 @@ class Refusal(Scratch):
     def test_the_refusal_text_covers_several_commits_and_the_force_push_after_a_rebase(self):
         repo = self.work_repo("work", "Real Person", NO_DOT_EMAIL)
         text = self.run_guard(repo, self.head(repo)).stderr
-        self.assertIn("rewrites every commit since origin/main", text)
-        self.assertIn("Then push as usual. Only if the rebase rewrote commits you had already pushed to your own branch: git push --force-with-lease\n", text)
+        self.assertIn("For several commits, or one that is not the last", text)
+        self.assertIn("makes you the author of the commits named above", text)
+        self.assertNotIn("no force push is needed", text)
+        self.assertIn("Then push as usual. Only if the repair rewrote commits you had already pushed to your own branch: git push --force-with-lease\n", text)
         self.assertEqual(text.count("--force-with-lease"), 1, text)
         self.assertIn("Never force-push main.", text)
 
@@ -379,13 +429,36 @@ class Refusal(Scratch):
         self.assertEqual(self.git("push", "-q", "origin", "main", cwd=repo).returncode, 0)
         self.commit_file(repo, "a", NO_DOT_EMAIL)
         self.commit_file(repo, "b", NO_DOT_EMAIL)
-        text = self.run_guard(repo, self.head(repo)).stderr
-        command = next(line.strip() for line in text.splitlines() if line.strip().startswith("git rebase "))
-        fixed = subprocess.run(["sh", "-c", command], cwd=repo, env=self.identity_env("Real Person", REAL_EMAIL), capture_output=True, text=True, timeout=60)
-        self.assertEqual(fixed.returncode, 0, fixed.stderr)
+        self.run_repair(repo, self.run_guard(repo, self.head(repo)).stderr)
+        self.assertEqual(self.run_script().returncode, 0)  # the guard is on for the last push (on a git that runs config hooks)
         pushed = self.git("push", "-q", "origin", "main", cwd=repo)
         self.assertEqual(pushed.returncode, 0, pushed.stderr)
         self.assertEqual(self.git("rev-parse", "origin/main", cwd=repo).stdout.strip(), self.head(repo))
+
+    def test_the_repair_keeps_merges_files_and_other_authors_and_needs_no_origin_main(self):
+        repo, bare = self.work_repo("work", "Real Person", REAL_EMAIL), self.bare_repo("remote.git")
+        self.assertEqual(self.push(repo, bare).returncode, 0)  # by path, so there is no origin/main
+        base = self.head(repo)
+        self.git("switch", "-q", "-c", "side", cwd=repo)
+        self.commit_file(repo, "side", "someone@else.dev")
+        side = self.head(repo)
+        self.git("switch", "-q", "main", cwd=repo)
+        self.commit_file(repo, "bad", NO_DOT_EMAIL)
+        self.assertEqual(self.git("merge", "-q", "--no-commit", "--no-ff", "side", cwd=repo, env=self.identity_env("Real Person", REAL_EMAIL)).returncode, 0)
+        self.commit_file(repo, "made-in-the-merge", NO_DOT_EMAIL)
+        self.commit_file(repo, "later", "someone@else.dev")
+        tree = lambda: self.git("rev-parse", "HEAD^{tree}", cwd=repo).stdout
+        before = tree()
+        refused = self.run_guard(repo, self.head(repo), remote_sha=base, url=bare)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        (repo / "sub").mkdir()
+        self.run_repair(repo / "sub", refused.stderr)
+        self.assertEqual(tree(), before)
+        self.assertEqual(self.git("log", "--first-parent", "--format=%s %ae %ce", cwd=repo).stdout.splitlines(), [
+            "add later someone@else.dev someone@else.dev", f"add made-in-the-merge {REAL_EMAIL} {REAL_EMAIL}", f"add bad {REAL_EMAIL} {REAL_EMAIL}", f"x {REAL_EMAIL} {REAL_EMAIL}"])
+        self.assertEqual(self.git("rev-parse", "HEAD~1^2", "HEAD~3", cwd=repo).stdout.split(), [side, base])
+        r = self.run_guard(repo, self.head(repo), remote_sha=base, url=bare)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
 
 
 class WireScript(Scratch):
@@ -535,6 +608,23 @@ class RealPush(Scratch):
             self.assertNotIn("The remote did not say", r.stderr)
             self.assertEqual(remote_has("bad"), "")
         self.assertEqual(self.git("for-each-ref", "refs/remotes", cwd=repo).stdout, "", "this test must run with no tracking ref")
+
+    def test_an_old_commit_is_not_judged_again_whatever_the_remote_calls_it(self):
+        for name in ("tags/v1", "pull/1/head", "heads/moved-on"):
+            with self.subTest(name):
+                self.git("config", "--global", "--unset-all", "hook.authorguard.event")
+                repo, bare = self.work_repo(f"work-{name[:4]}", "Real Person", NO_DOT_EMAIL), self.bare_repo(f"{name[:4]}.git")
+                self.assertEqual(self.git("push", "-q", str(bare), f"HEAD:refs/{name}", cwd=repo).returncode, 0)
+                if name == "heads/moved-on":  # another checkout has since pushed a commit that this repo does not have
+                    other = self.home / "other"
+                    self.assertEqual(self.git("clone", "-q", "-b", "moved-on", str(bare), str(other)).returncode, 0)
+                    self.commit_file(other, "ahead", REAL_EMAIL)
+                    self.assertEqual(self.git("push", "-q", "origin", "moved-on", cwd=other).returncode, 0)
+                    self.assertNotEqual(self.git("cat-file", "-e", self.head(other), cwd=repo).returncode, 0)
+                self.wire()
+                self.commit_file(repo, "good", REAL_EMAIL)
+                r = self.git("push", "-q", str(bare), "HEAD:refs/heads/topic", cwd=repo)
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
 
     def test_a_push_with_a_real_identity_is_allowed(self):
         self.wire()
