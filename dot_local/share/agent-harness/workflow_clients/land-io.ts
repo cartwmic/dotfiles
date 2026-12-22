@@ -60,21 +60,20 @@ export function readRecord(repo: string, pr: number): ReviewRecord | null {
 export function addEntry(repo: string, pr: number, next: (record: ReviewRecord) => Entry | null): ReviewRecord {
   const dir = recordDir(repo, pr);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const temporary = path.join(dir, "." + randomUUID());
-  try {
-    for (;;) {
-      const entries = readEntries(dir);
-      const record = replay(repo, pr, entries);
-      const entry = next(record);
-      if (!entry) return record;
+  for (;;) {
+    const entries = readEntries(dir);
+    const record = replay(repo, pr, entries);
+    const entry = next(record);
+    if (!entry) return record;
+    const temporary = path.join(dir, "." + randomUUID());
+    try {
       fs.writeFileSync(temporary, JSON.stringify(entry) + "\n", { mode: 0o600 });
-      try { fs.linkSync(temporary, path.join(dir, entries.length + 1 + ".json")); } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
-        throw error;
-      }
+      fs.linkSync(temporary, path.join(dir, entries.length + 1 + ".json"));
       return replay(repo, pr, [...entries, entry]);
-    }
-  } finally { fs.rmSync(temporary, { force: true }); }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    } finally { fs.rmSync(temporary, { force: true }); }
+  }
 }
 
 export function sha(text: string): string {
