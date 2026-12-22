@@ -13,6 +13,9 @@ import formats  # noqa: E402
 sys.path.insert(0, str(support.SCRIPTS))
 import readers  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import t3_store  # noqa: E402
+
 WINDOW = ("--from", "2030-01-01T09:00:00Z", "--to", "2030-01-01T11:00:00Z")
 THREAD = "thread-1"
 QUOTE_LINK = "[Assistant quote](t3-citation://v1/env/thread-1/message-9)"
@@ -23,19 +26,8 @@ def new_dir():
     return Path(tempfile.mkdtemp(dir=support.SCRATCH))
 
 
-def store(rows, columns="message_id, thread_id, role, created_at, payload_json", table="orchestration_v2_projection_messages"):
-    home = new_dir()
-    (home / "userdata").mkdir()
-    db = sqlite3.connect(home / "userdata" / "statev2.sqlite")
-    db.execute(f"create table {table} ({columns})")
-    for n, (thread, at, by, text) in enumerate(rows):
-        if "payload_json" in columns:
-            db.execute(f"insert into {table} values (?, ?, 'user', ?, ?)", (f"m{n}", thread, at, json.dumps({"createdBy": by, "text": text})))
-        else:
-            db.execute(f"insert into {table} values (?, ?, 'user', ?)", (f"m{n}", thread, at))
-    db.commit()
-    db.close()
-    return home
+def store(rows, **shape):
+    return t3_store.make(new_dir(), rows, **shape)
 
 
 def record(turns):

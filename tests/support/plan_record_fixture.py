@@ -1,6 +1,7 @@
 """A made-up T3 store, plan page and plan record, for the tests of plan-record and decision-open. All text and ids are made up."""
 import json
-import sqlite3
+
+import t3_store
 
 WINDOW = {"since": "2030-01-01T09:00:00Z", "until": "2030-01-02T11:00:00Z"}
 TURNS = (   # (thread, time, author, text)
@@ -20,14 +21,7 @@ PAGE = """<html><head><title>only in the title</title><style>.only-in-the-style 
 
 def store(home, turns=TURNS):
     """A T3 home whose store holds the turns. Pass it as T3CODE_HOME."""
-    (home / "userdata").mkdir(parents=True)
-    db = sqlite3.connect(home / "userdata" / "statev2.sqlite")
-    db.execute("create table orchestration_v2_projection_messages (message_id, thread_id, role, created_at, payload_json)")
-    db.executemany("insert into orchestration_v2_projection_messages values (?, ?, 'user', ?, ?)",
-                   [(f"m{n}", thread, at, json.dumps({"createdBy": by, "text": text})) for n, (thread, at, by, text) in enumerate(turns)])
-    db.commit()
-    db.close()
-    return home
+    return t3_store.make(home, turns)
 
 
 def record(folder, page=PAGE, name="plan.html", **changes):
