@@ -1,7 +1,7 @@
 """The check of public text in T3's own pull request and issue tools (hooks/t3_text_gate.py), before a call leaves this machine.
 
 Each case sends one harness's own hook payload to the hook command that harness's installer renders, in a scratch HOME laid out as deployed, with the real
-`public-text-check` and class table. Only `gh` is a stand-in. Class Functions calls the functions directly instead. The keys are made up and put together here, so no scanner sees one in the repository.
+`public-text-check` and class table. Only `gh` is a stand-in. Class Functions calls the functions directly instead, with small scratch programs where they start `git` or the checker. The keys are made up and put together here, so no scanner sees one in the repository.
 
     python3 tests/t3-text-gate/test_t3_text_gate.py
 """
@@ -16,7 +16,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
@@ -42,6 +41,20 @@ NO_TEXT = [("pull_request_update", {"number": 5, "ready": True, "addLabels": ["b
 FAKE_GH = """#!/bin/sh
 echo "$2" >> "$HOME/gh-asked"
 case $2 in repos/acme/private) echo true;; repos/acme/public) echo false;; *) exit 1;; esac
+"""
+# The program class Functions puts where public-text-check belongs. Its first line, which sets home, status and stderr, is added there.
+CHECKER = """
+import json, os, sys
+from pathlib import Path
+files = [word.split("=", 1) for flag, word in zip(sys.argv, sys.argv[1:]) if flag == "--file"]
+texts = {surface: Path(path).read_bytes().decode() for surface, path in files}
+Path(home, "asked.json").write_text(json.dumps({"args": sys.argv[1:], "texts": texts, "paths": [path for _, path in files], "skip": os.environ.get("PUBLIC_TEXT_SKIP")}))
+hits = ["  %s:%d: made up" % (surface, n) for surface, text in texts.items() for n, line in enumerate(text.split("\\n"), 1) if "HIT" in line]
+sys.stderr.write("\\n".join(["refused:", *hits, ""]) if stderr is None else stderr)
+sys.stderr.flush()
+if status < 0:
+    os.kill(os.getpid(), -status)
+sys.exit(status)
 """
 
 
@@ -472,11 +485,12 @@ class Functions(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         """Load the files as the hook does: under the names they import each other by. The import path and the loaded modules are put back afterwards."""
-        for patch in (mock.patch.dict(sys.modules), mock.patch.object(sys, "path", list(sys.path)), mock.patch.object(sys, "dont_write_bytecode", True)):
-            patch.start()
-            cls.addClassCleanup(patch.stop)
+        for name, value in (("path", list(sys.path)), ("dont_write_bytecode", sys.dont_write_bytecode)):
+            cls.addClassCleanup(setattr, sys, name, value)
+        sys.dont_write_bytecode = True
         for name, file in (("vouch_adapter", "executable_vouch_adapter.py"), ("t3_text_gate", "t3_text_gate.py"), ("t3_text_leak", "t3_text_leak.py")):
             spec = importlib.util.spec_from_file_location(name, HOOKS / file)
+            cls.addClassCleanup(sys.modules.pop, name, None)
             sys.modules[name] = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(sys.modules[name])
         cls.gate, cls.leak = sys.modules["t3_text_gate"], sys.modules["t3_text_leak"]
@@ -488,9 +502,13 @@ class Functions(unittest.TestCase):
         self.log = self.home / "guard.jsonl"
         env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_TEXT_", "PUBLIC_TEXT_", "XDG_", "GIT_"))}
         env.update(HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / ".config"), AGENT_HARNESS_GUARD_LOG=str(self.log))
-        patch = mock.patch.dict(os.environ, env, clear=True)
-        patch.start()
-        self.addCleanup(patch.stop)
+        self.addCleanup(self.set_environment, dict(os.environ))
+        self.set_environment(env)
+
+    @staticmethod
+    def set_environment(env):
+        os.environ.clear()
+        os.environ.update(env)
 
     def a_call(self, tool, args=None, texts=(), cwd=None):
         return self.gate.Call("claude", tool, list(texts), args or {}, cwd)
@@ -628,8 +646,14 @@ class Functions(unittest.TestCase):
         for tool, args, want in table:
             with self.subTest(tool=tool, args=args):
                 self.assertEqual(self.leak.repo_of(self.a_call(tool, args, cwd=str(work))), want)
-        for error in (FileNotFoundError("git"), subprocess.TimeoutExpired("git", 5)):
-            with self.subTest(git=error), mock.patch.object(self.leak.subprocess, "run", side_effect=error):
+        # git is missing, fails, or does not finish (this one takes the 5 s of the time limit). The last two do print an address, which must not count.
+        os.environ["PATH"] = str(self.home / "bin")
+        (self.home / "bin").mkdir()
+        for git in (None, "exit 1", "exec /bin/sleep 8"):
+            with self.subTest(git=git):
+                if git:
+                    (self.home / "bin/git").write_text("#!/bin/sh\necho https://github.com/acme/public.git\n%s\n" % git)
+                    (self.home / "bin/git").chmod(0o755)
                 self.assertEqual(self.leak.repo_of(self.a_call("create_issue", cwd=str(work))), unknown)
 
     def test_way_past(self):
@@ -657,22 +681,32 @@ class Functions(unittest.TestCase):
 
     def test_run_check(self):
         broke = "t3-text-made: create_issue was not sent, because the check broke: %s. A person can switch it off: start the harness with T3_TEXT_MADE_OFF=\"reason\"."
-        checked = mock.Mock()
+        app = '{"repo": "acme/app"}'
         table = [  # what the check does, the switch, the refusal, the row in the log, whether the check ran
-            ({"return_value": (None, {"repo": "acme/app"})}, None, None, {"action": "allow", "repo": "acme/app"}, True),
-            ({"return_value": ("Say why.", {"repo": "acme/app"})}, None, "t3-text-made: create_issue was not sent. Say why.", {"action": "refuse", "repo": "acme/app"}, True),
-            ({"side_effect": RuntimeError("SECRET")}, None, broke % "RuntimeError", {"action": "error", "reason": "RuntimeError"}, True),
-            ({"side_effect": UnicodeError("SECRET")}, None, broke % "UnicodeError", {"action": "error", "reason": "UnicodeError"}, True),
-            ({"side_effect": self.gate.CheckBroken("the table is missing")}, None, broke % "the table is missing", {"action": "error", "reason": "the table is missing"}, True),
-            ({"return_value": ("Say why.", {})}, "a false hit", None, {"action": "off", "reason": "a false hit"}, False),
-            ({"return_value": ("Say why.", {})}, "  ", "t3-text-made: create_issue was not sent. Say why.", {"action": "refuse"}, True)]
+            ("return None, " + app, None, None, {"action": "allow", "repo": "acme/app"}, True),
+            ("return 'Say why.', " + app, None, "t3-text-made: create_issue was not sent. Say why.", {"action": "refuse", "repo": "acme/app"}, True),
+            ("raise RuntimeError('SECRET')", None, broke % "RuntimeError", {"action": "error", "reason": "RuntimeError"}, True),
+            ("raise UnicodeError('SECRET')", None, broke % "UnicodeError", {"action": "error", "reason": "UnicodeError"}, True),
+            ("raise CheckBroken('the table is missing')", None, broke % "the table is missing", {"action": "error", "reason": "the table is missing"}, True),
+            ("return 'Say why.', {}", "a false hit", None, {"action": "off", "reason": "a false hit"}, False),
+            ("return 'Say why.', {}", "  ", "t3-text-made: create_issue was not sent. Say why.", {"action": "refuse"}, True)]
         call = self.a_call("create_issue", texts=[("title", "SECRET")], cwd="/work")
+        sys.path.insert(0, str(self.home))
+        self.addCleanup(sys.path.remove, str(self.home))
+        self.addCleanup(sys.modules.pop, "t3_text_made", None)
         for does, switch, want, row, ran in table:
-            with self.subTest(does=does, switch=switch), mock.patch.dict(sys.modules, t3_text_made=checked), mock.patch.dict(os.environ, {} if switch is None else {"T3_TEXT_MADE_OFF": switch}):
+            with self.subTest(does=does, switch=switch):
                 self.log.unlink(missing_ok=True)
-                checked.check = mock.Mock(**does)
+                # a check as the gate finds one: a file on its import path. It keeps the calls it gets.
+                (self.home / "t3_text_made.py").write_text("from t3_text_gate import CheckBroken\ncalls = []\n\n\ndef check(call):\n    calls.append(call)\n    %s\n" % does)
+                sys.modules.pop("t3_text_made", None)
+                importlib.invalidate_caches()
+                os.environ.pop("T3_TEXT_MADE_OFF", None)
+                if switch is not None:
+                    os.environ["T3_TEXT_MADE_OFF"] = switch
                 self.assertEqual(self.gate.run_check("made", call), want)
-                self.assertEqual(checked.check.call_args_list, [mock.call(call)] if ran else [])
+                made = sys.modules.get("t3_text_made")
+                self.assertEqual(made.calls if made else [], [call] if ran else [])
                 self.assert_one_row({"rule": "t3-text-made", "tool": "create_issue", "harness": "claude", "cwd": "/work", **row})
         self.log.unlink()
         self.assertEqual(self.gate.run_check("nowhere", call), broke.replace("made", "nowhere").replace("MADE", "NOWHERE") % "ModuleNotFoundError")
@@ -686,13 +720,31 @@ class Functions(unittest.TestCase):
         self.assertEqual(row, want)
 
     def checker(self, status, stderr=None):
-        """A stand-in for run_checker that keeps what it was given. With no STDERR it names each line that holds HIT, in the words of public-text-check."""
-        def run(repo, files):
-            self.asked = repo, {surface: Path(path).read_bytes().decode() for surface, path in files}
-            self.paths = [Path(path) for _, path in files]
-            hits = ["  %s:%d: made up" % (surface, n) for surface, text in self.asked[1].items() for n, line in enumerate(text.split("\n"), 1) if "HIT" in line]
-            return status, "\n".join(["refused:", *hits, ""]) if stderr is None else stderr
-        return mock.patch.object(self.leak, "run_checker", run)
+        """Put a small program where public-text-check belongs. It writes down what it was given and ends with STATUS (below 0: by that signal). With no STDERR it names
+        each line that holds HIT, in the words of public-text-check."""
+        program = self.home / ".local/bin/public-text-check"
+        program.parent.mkdir(parents=True, exist_ok=True)
+        program.write_text("home, status, stderr = %r, %r, %r\n" % (str(self.home), status, stderr) + CHECKER)
+        (self.home / "asked.json").unlink(missing_ok=True)
+
+    def asked(self):
+        return json.loads((self.home / "asked.json").read_text())
+
+    def test_run_checker(self):
+        files = [("commit", str(self.home / "one")), ("comment", str(self.home / "two"))]
+        for _, path in files:
+            Path(path).write_text("a\nHIT\n")
+        with self.assertRaises(self.gate.CheckBroken) as raised:
+            self.leak.run_checker("acme/app", files)
+        self.assertEqual(str(raised.exception), "public-text-check is missing (apply the dotfiles)")
+        os.environ["PUBLIC_TEXT_SKIP"] = "a false hit"
+        for given in (files, files[:1]):
+            for status in (0, 1, 2, 3, -9):
+                with self.subTest(given=given, status=status):
+                    self.checker(status, "two\nlines\n")
+                    self.assertEqual(self.leak.run_checker("acme/app", given), (status, "two\nlines\n"))
+                    self.assertEqual(self.asked()["args"], ["--repo", "acme/app", "--caller", "t3-tools", *(word for surface, path in given for word in ("--file", surface + "=" + path))])
+                    self.assertIsNone(self.asked()["skip"])  # the skip of the other doors does not reach it
 
     def test_check_maps_a_hit_back_to_its_field_and_line(self):
         table = [  # the texts, with | for a line end; the hits; the files the checker gets
@@ -705,30 +757,33 @@ class Functions(unittest.TestCase):
              [("comments[0].body", 1), ("comments[1].body", 3), ("comments[4].body", 2)], {"comment": "b\n\nHIT\nc\nd\nHIT\n\nHIT"})]
         for texts, hits, files in table:
             for end in ("\n", "\r\n", "\r"):
-                with self.subTest(texts=texts, end=end), self.checker(1):
+                with self.subTest(texts=texts, end=end):
+                    self.checker(1)
                     call = self.a_call("pull_request_review", {"repository": "acme/app"}, [(field, text.replace("|", end)) for field, text in texts])
                     refusal, details = self.leak.check(call)
-                    self.assertEqual(self.asked, ("acme/app", files))
+                    self.assertEqual((self.asked()["args"][:2], self.asked()["texts"]), (["--repo", "acme/app"], files))
                     self.assertEqual(re.findall(r"^  (\S+) line (\d+): made up$", refusal, re.M), [(field, str(line)) for field, line in hits])
                     self.assertEqual(details["matched"], [{"field": field, "line": line, "class": "made up"} for field, line in hits])
                     self.assertEqual(details["repo"], "acme/app")
                     self.assertNotIn("HIT", refusal + json.dumps(details))
                     self.assertTrue(refusal.endswith(self.leak.way_past(call, "acme/app")))
-                    self.assertFalse(any(path.exists() for path in self.paths))
+                    self.assertEqual([path for path in self.asked()["paths"] if Path(path).exists()], [])
 
     def test_check_reads_the_exit_status(self):
         call = self.a_call("comment_on_issue", {"key": "acme/app#7"}, [("body", "HIT")])
-        with self.checker(0):
-            refusal, details = self.leak.check(call)
+        self.checker(0)
+        refusal, details = self.leak.check(call)
         self.assertIsNone(refusal)
         self.assertEqual((details["repo"], sorted(details)), ("acme/app", ["duration_s", "repo"]))
-        with self.checker(1):
-            self.assertIn("  body line 1: made up\n", self.leak.check(call)[0])
+        self.checker(1)
+        self.assertIn("  body line 1: made up\n", self.leak.check(call)[0])
         for status in (2, 3, -9):
-            with self.subTest(status=status), self.checker(status, "SECRET"), self.assertRaises(self.gate.CheckBroken) as raised:
-                self.leak.check(call)
-            self.assertEqual(str(raised.exception), "public-text-check could not check the text (exit %d; its log says why)" % status)
-            self.assertFalse(any(path.exists() for path in self.paths))
+            with self.subTest(status=status):
+                self.checker(status, "SECRET")
+                with self.assertRaises(self.gate.CheckBroken) as raised:
+                    self.leak.check(call)
+                self.assertEqual(str(raised.exception), "public-text-check could not check the text (exit %d; its log says why)" % status)
+                self.assertEqual([path for path in self.asked()["paths"] if Path(path).exists()], [])
 
 
 class Installers(unittest.TestCase):
