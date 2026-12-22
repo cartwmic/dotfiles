@@ -27,6 +27,7 @@ class ChangeCloseout(unittest.TestCase):
         kit = self.dir / "kit-bin"  # the agent-kit wrapper comes first on PATH and must pass each command on
         kit.mkdir()
         shutil.copy2(ROOT / "dot_local/share/agent-kit/bin/executable_change", kit / "change")
+        (kit / "change").chmod(0o755)  # chezmoi sets this from the executable_ prefix; the source file does not have it
         harness = self.dir / ".local/share/agent-harness"
         harness.parent.mkdir()
         harness.symlink_to(ROOT / "dot_local/share/agent-harness")
