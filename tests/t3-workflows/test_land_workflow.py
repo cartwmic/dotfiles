@@ -849,6 +849,29 @@ assert(!bigReason.brief.includes('r'.repeat(1000)));
 console.log(JSON.stringify({ ok: true }));
 """)["ok"])
 
+    def test_adjudication_prompt_states_the_evidence_rule(self):
+        self.assertTrue(run_harness(self._testMethodName, r"""
+const assert = require('node:assert/strict');
+const { adjudicationPrompt } = loadScenarioTs(path.join(wfDir, 'land.ts'));
+const input = {
+  scope: 'pr-7', repo: 'cartwmic/dotfiles', bar: 'shared', model: 'lead-model', projectPath: '/repo',
+  pinnedHead: 'a'.repeat(40), pinsSummary: 'PR #7', intentsText: '1. Keep',
+  principles: '', diffText: 'H1', ledgersJson: '{}', findings: [], uncheckedClaims: '', packetFile: '/packet',
+};
+const inline = adjudicationPrompt(input);
+const staged = adjudicationPrompt({ ...input, principles: 'x'.repeat(81000) });
+assert.equal(inline.packet, undefined);
+assert(staged.packet);
+for (const { brief } of [inline, staged]) {
+  const rule = brief.split('\n').find(line => /every evidence entry/i.test(line));
+  assert(rule, 'evidence rule missing');
+  assert.match(rule, /only a hunk ID \(H3\).*intent or exclusion key \(intent-1\).*path:line \(src\/a\.py:12\)/i);
+  assert.match(rule, /nothing else in the entry/i);
+  assert.match(rule, /searches, quotes and explanations go in reason/i);
+}
+console.log(JSON.stringify({ ok: true }));
+""")["ok"])
+
     def test_clean_pass_skips_adjudication_and_infra_refuses_before_adjudication(self):
         self.journey(r"""
 const clean = await land();
@@ -979,6 +1002,49 @@ assert(adjRows.some(r => r.row_kind === 'flag' && r.key === 'F1'));
 // Dismissed failure must NOT be saved as a cached pass.
 assert(!fs.existsSync(path.join(dir, 'reviews', record.sha256 + '-7-' + first.name + '.json')));
 assert.equal(merged.sends.length, 0);
+""")
+
+    def test_invalid_dismissal_evidence_refusal_shows_every_ruling(self):
+        self.journey(r"""
+const baseReply = script.reply;
+script.reply = (name, opts) => {
+  const res = baseReply(name, opts);
+  if (name === 'ledger-7-' + first.name) { res.rows[0].verdict = 'fail'; res.rows[0].reason = 'claimed spaces changed'; }
+  return res;
+};
+// The bad dismissal comes first, so the fix is a ruling the checker never reached.
+const prose = 'git grep -n spaces at the pinned head: no matches';
+const dismissReason = 'the spaces are unchanged ' + 'x'.repeat(700);
+let dismissed, fix;
+customAdjudicate = (name, opts, findings) => {
+  [dismissed, fix] = ['row', 'flag'].map(kind => findings.find(f => f.kind === kind));
+  const ruling = (f, disposition, reason, evidence) => ({ id: f.id, reviewer: f.reviewer, key: f.key, disposition, reason, evidence });
+  return {
+    rulings: [
+      ruling(dismissed, 'dismiss', dismissReason, ['intent-1', 'H1', prose]),
+      ruling(fix, 'fix', 'must repair the real defect', []),
+    ],
+    question: '', recommendation: '',
+  };
+};
+const refused = await reject('finding', /not accepted/, [7], '', { notifyThreadId: 'lead-thread-9' });
+const text = refused.summary;
+const error = 'Invalid dismissal evidence for ' + dismissed.id + ': ' + prose;
+const fixLine = fix.id + ': fix: must repair the real defect';
+const dismissLine = dismissed.id + ': dismiss: ' + dismissReason;
+assert(text.startsWith(error), text);
+assert(text.includes(fixLine), text);
+assert(text.includes(dismissLine), text);
+assert.equal(refused.trace.find(r => r.stage === 'result').reason, text);
+assert(refused.trace.find(r => r.action === 'end-notice').summary.includes(text));
+assert(!refused.trace.some(r => r.action === 'adjudication'), 'refused rulings must not be logged as accepted');
+// The sent notice is cut at 600 characters: the whole fix and the start of the dismissal survive.
+assert.equal(refused.sends.length, 1, JSON.stringify(refused.sends));
+const notice = refused.sends[0].body;
+assert(notice.includes(error), notice);
+assert(notice.includes(fixLine), notice);
+assert(notice.includes(dismissed.id + ': dismiss: the spaces are unchanged'), notice);
+assert(!notice.includes(dismissReason), 'the notice cut no longer applies');
 """)
 
     def test_adjudication_fix_and_unsure_escalate_and_notify(self):
