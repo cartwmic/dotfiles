@@ -107,20 +107,21 @@ async function settle() {
     record = await addUnlessHeld(record.pr, checked);
     if (!owner && mark !== "fixed" && record.findings.find(item => item.id === id).serious) {
       console.log("The reviewer called " + id + " serious. The reason must name what you checked: a code line, a test or a run. " +
-        "If you cannot show it or are not sure, the risk is real: fix it, or add --owner to ask the owner before the merge.");
+        "If it can happen here and you want to leave it in, add --owner to ask the owner before the merge.");
     }
   } else {
     for (const item of record.findings) {
       const given = record.marks[item.id];
       console.log([item.id, given ? given.mark + (given.reason ? " (" + given.reason + ")" : "") : "NOT MARKED", ...(item.serious ? ["serious"] : []),
-        ...(given?.card ? ["owner card " + given.card] : []), item.key, item.where, item.breaks].filter(Boolean).join(" | "));
+        ...(given?.card ? ["owner card " + given.card] : []), item.key, item.where, item.breaks,
+        item.happens && "occurs when: " + item.happens].filter(Boolean).join(" | "));
     }
     for (const item of misfits(record)) console.log(item.name + " says it does not fit what was approved: " + item.fitsReason);
   }
   const last = record.rounds.at(-1);
   const open = openReasons(record, last.head, last.intent, reviewers);
   console.log(open.length ? "Still open for " + last.head.slice(0, 9) + ": " + open.join("; ") : "The review of " + last.head.slice(0, 9) + " is complete.");
-  return { repo, pr: record.pr, open: open.length, ...(id ? { finding: id, mark, reason, owner } : {}) };
+  return { repo, pr: record.pr, open: open.length, ...(id ? { finding: id, mark, reason, owner, trigger: !!record.findings.find(item => item.id === id).happens } : {}) };
 }
 function main() {
   if (command === "land") return launch();

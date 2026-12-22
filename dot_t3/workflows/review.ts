@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { appendAction } from "../../.local/share/agent-harness/change/actionlog.ts";
 import { intentBody } from "../../.local/share/agent-harness/change/intent.ts";
-import { askedRound, assignment, claimedLines, finished, lineKeys, matchesExecution, mustHold, newRound, withMark } from "../../.local/share/agent-harness/change/review.ts";
+import { askedRound, assignment, claimedLines, finished, lineKeys, madeUp, matchesExecution, mustHold, newRound, withMark } from "../../.local/share/agent-harness/change/review.ts";
 import type { Finding, Reviewed } from "../../.local/share/agent-harness/change/review.ts";
 import { chunks, hunks, unitText } from "../../.local/share/agent-harness/change/units.ts";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
@@ -19,7 +19,7 @@ type Payload = { repo: string; project: string; projectPath: string; pr: number;
 // What one reviewer reads in this round: the diff from `from` to the head, and the fixes to recheck.
 type Job = { seat: Reviewer; kind: "full" | "fixes"; from: string; conflict: boolean; fixed: Finding[]; before?: Reviewed };
 const Answer = Schema.Struct({
-  findings: Schema.Array(Schema.Struct({ key: Schema.String, where: Schema.String, breaks: Schema.String, serious: Schema.Boolean })),
+  findings: Schema.Array(Schema.Struct({ key: Schema.String, where: Schema.String, breaks: Schema.String, happens: Schema.String, serious: Schema.Boolean })),
   rows: Schema.Array(Schema.Struct({ key: Schema.String, checked: Schema.String })), fits: Schema.Boolean, fitsReason: Schema.String,
 });
 
@@ -28,7 +28,10 @@ export function brief(p: Payload, item: Loaded, job: Job, all: string[], princip
   const { lines, exclusions } = item.intent;
   const wrong = "Each finding has: key (" + (job.kind === "fixes" ? "the ID of a listed finding that is not really fixed, otherwise " : "") +
     "the line it breaks, or \"none\"), where (file:line), breaks (one plain sentence a user would understand), " +
-    "serious (true only if it can lose data, leak something private, cost money or stop the main use).";
+    "happens (what somebody does in normal use so that it occurs), " +
+    "serious (true only if it can lose data, leak something private, cost money or stop the main use). " +
+    "Leave happens empty if it occurs only when forced with stand-ins, needs a thing we do not have, or needs a reply nobody has seen. " +
+    "Empty means dropped: nobody will act on that finding.";
   const fits = "Set fits to false only if the work does not fit what the owner approved, and say why in fitsReason." +
     (job.before && !job.before.fits ? " Last time you said it does not fit: " + job.before.fitsReason : "");
   const asked = job.kind === "full" ? [
@@ -39,8 +42,8 @@ export function brief(p: Payload, item: Loaded, job: Job, all: string[], princip
     "4. " + fits,
   ] : [
     "This change was reviewed before. " + (job.conflict ? "Main was merged in since then with a conflict, so read the whole diff" : "Judge only the fixes: this diff") + (job.fixed.length ? " and the findings below, which the author marked fixed." : "."),
-    ...job.fixed.map(finding => finding.id + ": " + finding.where + " " + finding.breaks + (finding.serious ? " (serious)" : "")),
-    "1. findings: what is not really fixed, and anything this diff breaks. " + wrong,
+    ...job.fixed.map(finding => finding.id + ": " + finding.where + " " + finding.breaks + (finding.serious ? " (serious)" : "") + (finding.happens ? " It occurs when: " + finding.happens : "")),
+    "1. findings: what is not really fixed, and anything this diff breaks. For one that is not really fixed, fill in happens again. " + wrong,
     "2. rows: one for each finding ID listed here, saying what you checked. Skip none.",
     "3. " + fits,
   ];
@@ -213,7 +216,7 @@ workflow("review", {
       ];
       await saveAnswer(io, p, run.id, at, round, { name: seat.name, model: seat.model, executedModel,
         kind: job.kind, covered: keys.filter(key => !skipped.includes(key)), skipped, fits, fitsReason }, found);
-      log("review", skipped.length ? "incomplete" : "recorded", start, { reviewer: seat.name, model: executedModel, head: item.head, round, kind: job.kind, covers, findings: found.length, skipped, fits });
+      log("review", skipped.length ? "incomplete" : "recorded", start, { reviewer: seat.name, model: executedModel, head: item.head, round, kind: job.kind, covers, findings: found.length, dropped: found.filter(madeUp).length, skipped, fits });
       return skipped.length ? seat.name + " skipped " + skipped.join(", ") : "";
     });
     // Saved before it is asked again, so a run that stops there keeps what it said.
