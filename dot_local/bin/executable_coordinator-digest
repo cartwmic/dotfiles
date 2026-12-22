@@ -21,7 +21,8 @@ Each call appends one telemetry JSON line to DECISION_CLI_LOG (default: agent-op
 under XDG_STATE_HOME). Each row has id, ts (UTC), cmd, action, mode, since, outcome, exit
 and duration_ms. LLM mode records t3_exit and t3_reply (status only). Deterministic reads add:
   source_errors   array of read errors, empty on success
-  ids             landed/refused as {change_id, run, action}, closed_leads thread IDs,
+  ids             landed/refused as {change_id, run, action} (plus repo, prs, ts and merge_sha
+                  when a receipt has neither ID), closed_leads thread IDs,
                   decisions as {runId, choice, outcome, status},
                   alerts as {ts, workflow, action, outcome},
                   fyis_read and fyis_displayed as 8-hex note IDs
@@ -209,8 +210,8 @@ def do_deterministic_digest(call, args, fs, now, cutoff):
     quiet = None if source_errors else fs.digest_is_quiet(cutoff, now, **digest)
     notes = [f["id"] for f in state_info["fyis"]]
     ids = {
-        "landed": [{"change_id": r["change_id"], "run": r["run"], "action": r["action"]} for r in actions["merged"]],
-        "refused": [{"change_id": r["change_id"], "run": r["run"], "action": r["action"]} for r in actions["refused"]],
+        "landed": [fs.receipt_ids(r) for r in actions["merged"]],
+        "refused": [fs.receipt_ids(r) for r in actions["refused"]],
         "closed_leads": [l["threadId"] for l in closed_leads],
         "decisions": [{"runId": d["runId"], "choice": d["choice"], "outcome": d["outcome"], "status": d["status"]}
                       for d in decisions],

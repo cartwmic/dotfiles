@@ -76,9 +76,11 @@ def keyed(*rows):
 class FleetFormatting(unittest.TestCase):
     def test_a_run_detail_cut_never_lands_inside_a_link(self):
         url = "https://example.org/a/long/path/that/crosses/the/cut"
-        self.assertEqual(fleet_view.one_line("w " * 30 + url + " and more words after it", 80),
-                         ("w " * 30).strip() + "…")
-        self.assertEqual(fleet_view.one_line("see " + url + " now", 80), "see " + url + " now")
+        for detail, expected in (("w " * 30 + url + " and more words after it", ("w " * 30).strip() + "…"),
+                                 ("see " + url + " now", "see " + url + " now")):
+            with self.subTest(detail=detail):
+                run = {"runId": "r1", "workflow": "change", "title": "change Build", "status": "running", "detail": detail}
+                self.assertEqual(fleet_view.run_line(run, {}), "Build: " + expected)
 
     def test_a_last_message_longer_than_160_characters_prints_whole_with_no_ellipsis(self):
         words = "Merged the slice and proved it on the live stack. Next comes the check-in. " * 3
