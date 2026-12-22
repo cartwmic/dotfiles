@@ -78,9 +78,8 @@ def write_csv(out, name, header, rows):
 
 
 # ------------------------------------------------------------------ seat labels
-INST_SEAT = {"seat-lead": "lead", "seat-builder": "builder", "seat-planner": "planner", "seat-reviewer": "reviewer",
-             "coordinator": "coordinator-inst", "claudeAgent": "default-inst", "pi": "pi", "pi-lead": "pi-lead", "codex": "codex"}
-SEAT_RE = re.compile(r"Seat:\s*([A-Za-z]+)")
+# A thread's seat comes from the snapshot (thread_seats.py's rule). A thread with none is listed under its instance.
+INST_SEAT = {"claudeAgent": "default-inst"}
 KNOWN_SEATS = {"coordinator", "lead", "planner", "reviewer", "builder", "browser"}
 
 
@@ -118,17 +117,10 @@ def analyze(args, snap, tr, prs, scan):
     threads = snap["threads"]
     msgs = snap["msgs"]
 
-    # first brief per thread -> seat by Seat: line; else instance
-    first_msg = {}
-    for mid, m in msgs.items():
-        t = first_msg.get(m["tid"])
-        if t is None or m["created"] < t["created"]:
-            first_msg[m["tid"]] = m
     seat_method = collections.Counter()
 
     def thread_seat(tid):
         th = threads.get(tid) or {}
-        fm = first_msg.get(tid)
         # delegate_task children: thread:delegated-task:*; in-session Agent-tool children: thread:subagent:* / thread:provider:*
         if tid.startswith("thread:delegated-task:"):
             pre = "dt:"
@@ -136,24 +128,16 @@ def analyze(args, snap, tr, prs, scan):
             pre = "agent-tool:"
         else:
             pre = ""
-        if th.get("inst") in ("pi", "pi-lead", "codex"):
-            return pre + th["inst"]
-        if fm:
-            m = SEAT_RE.search(fm["head"][:600])
-            if m and m.group(1).lower() in KNOWN_SEATS:
-                return pre + m.group(1).lower()
-        return pre + INST_SEAT.get(th.get("inst"), th.get("inst") or "unknown")
+        return pre + (th.get("seat") or INST_SEAT.get(th.get("inst"), th.get("inst") or "unknown"))
 
     tseat = {}
     for tid in threads:
         tseat[tid] = thread_seat(tid)
     for tid, th in threads.items():
-        fm = first_msg.get(tid)
-        m = SEAT_RE.search(fm["head"][:600]) if fm else None
         if tid.startswith(("thread:delegated-task:", "thread:subagent:", "thread:provider:")):
             seat_method["child_thread"] += 1
-        elif m and m.group(1).lower() in KNOWN_SEATS:
-            seat_method["seat_line"] += 1
+        elif th.get("seat"):
+            seat_method["thread_rule"] += 1
         else:
             seat_method["instance"] += 1
 
@@ -329,7 +313,7 @@ def analyze(args, snap, tr, prs, scan):
             P("%-26s %7d %9s %9s %9s %11.1f" % (trig, len(v), hm(med(v)), hm(pct(v, 90)), hm(max(v)), sum(v) / 3600))
             gap_rows.append([label, "ALL", trig, len(v), round(med(v)), round(pct(v, 90)), round(max(v)), round(sum(v) / 3600, 2)])
         gaps_by_trig[label] = g
-        for seat in ("coordinator", "coordinator-inst", "lead", "builder", "reviewer", "planner", "default-inst"):
+        for seat in ("coordinator", "lead", "builder", "reviewer", "planner", "default-inst"):
             if seat not in g_seat:
                 continue
             tt = sum(sum(v) for v in g_seat[seat].values()) / 3600
@@ -509,7 +493,7 @@ def analyze(args, snap, tr, prs, scan):
             turn_rows.append([label, lab, a["n"], round(med(a["d"]), 1), round(pct(a["d"], 90), 1), round(a["dur"] / 3600, 2),
                               round(a["mod"] / 3600, 2), round(a["tool"] / 3600, 2), round((a["dur"] - a["busy"]) / 3600, 2), round(a["wait"] / 3600, 2), a["req"]])
         # tool classes per seat, top by seconds
-        for lab in ("coordinator", "lead", "builder", "reviewer", "planner", "coordinator-inst", "default-inst", "agent-tool-subagent"):
+        for lab in ("coordinator", "lead", "builder", "reviewer", "planner", "default-inst", "agent-tool-subagent"):
             if lab not in tool_agg:
                 continue
             top = sorted(tool_agg[lab].items(), key=lambda kv: -kv[1][1])[:7]

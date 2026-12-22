@@ -36,6 +36,9 @@ from collections import Counter, defaultdict
 from zoneinfo import ZoneInfo
 
 sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from lead_rule import INSTANCE_SEAT, Seats  # noqa: E402
+
 HOME = os.path.expanduser("~")
 PROJECTS = os.path.join(HOME, ".claude", "projects")
 PI_ROOT = os.path.join(HOME, ".pi", "agent", "sessions")
@@ -155,8 +158,6 @@ def brief_seat(first_prompt, seat_line, human_turns):
     return 'unattributed'
 
 
-INSTANCE_SEAT = {"seat-lead": "lead", "seat-builder": "builder", "seat-planner": "planner", "seat-reviewer": "reviewer",
-                 "coordinator": "coordinator", "pi-lead": "lead"}
 # seat table in ~/.claude/CLAUDE.md "Agent seats and models"
 SEAT_TABLE = {
     "coordinator": ({"claude-opus-5-5"}, {"medium"}),
@@ -224,11 +225,11 @@ class T3:
             nid = (p.get("nativeThreadRef") or {}).get("nativeId")
             if nid and tid in self.th:
                 self.native.setdefault(nid, (tid, inst))
-        c.close()
+        self.seats = Seats(c)
 
 
 def workstream_of(t3, ws, tid):
-    """Walk parentThreadId up from the thread: the coordinator's own thread -> 'coordinator'; else nearest seat-lead ancestor's title; else 'unmapped:<root title>'.
+    """Walk parentThreadId up from the thread: the coordinator's own thread -> 'coordinator'; else nearest lead ancestor's title; else 'unmapped:<root title>'.
     `ws` maps a thread id to a workstream name; it is empty now that no ledger is read."""
     seen, cur, lead_title, root = set(), tid, None, None
     while cur and cur not in seen:
@@ -240,7 +241,7 @@ def workstream_of(t3, ws, tid):
             break
         if d["instance"] == "coordinator":
             return "coordinator", "coordinator-thread"
-        if d["instance"] == "seat-lead" and lead_title is None:
+        if lead_title is None and t3.seats.is_lead(cur):
             lead_title = d["title"]
         root = d
         cur = d["parent"]
@@ -562,21 +563,23 @@ def main():
         sm = SEAT_RE.search((fp or "")[:6000])
         own_brief = brief_seat(fp, sm.group(1).strip().lower() if sm else None, human)
         tid = inst = None
+        t3_seat = ""
         title = ""
         if hit:
             tid, inst = hit
             title = t3.th[tid]["title"]
             inst = inst or t3.th[tid]["instance"]
+            t3_seat = t3.seats.seat_of(tid, inst)
         if harness == "claude" and fm["is_sub"]:
             # a Task subagent runs inside its parent: seat = "subagent of <parent seat>"; thread = the parent's thread
             psm = SEAT_RE.search((pfp or "")[:6000])
             pbrief = brief_seat(pfp, psm.group(1).strip().lower() if psm else None, phuman)
-            pseat = INSTANCE_SEAT.get(inst) or (pbrief if pbrief not in ("unattributed",) else "no-seat")
+            pseat = t3_seat or (pbrief if pbrief not in ("unattributed",) else "no-seat")
             seat = "subagent of " + pseat
             brief = own_brief if own_brief != "unattributed" else "helper of " + pbrief   # baseline rule
             instance_seat = "subagent of " + (INSTANCE_SEAT.get(inst) or "?")
         else:
-            seat = INSTANCE_SEAT.get(inst) or own_brief
+            seat = t3_seat or own_brief
             brief = own_brief
             instance_seat = INSTANCE_SEAT.get(inst) or ("(%s)" % inst if inst else "(no thread)")
         if tid:
@@ -585,7 +588,7 @@ def main():
             wsname, how = "no-thread:" + ("pi" if harness == "pi" else (fm.get("entrypoint") or "?")), "none"
         kind = classify_kind(seat, title, fp)
         return dict(unit=fm.get("unit") or fm["path"], session=sess or fm["path"], harness=harness, is_sub=int(bool(fm.get("is_sub"))),
-                    seat=seat, seat_inst=instance_seat, seat_brief=brief, instance=inst or "", seat_src="instance" if INSTANCE_SEAT.get(inst) else "brief",
+                    seat=seat, seat_inst=instance_seat, seat_brief=brief, instance=inst or "", seat_src="instance" if INSTANCE_SEAT.get(inst) else "thread" if t3_seat else "brief",
                     thread=tid or "", title=title[:90], workstream=wsname, ws_how=how, kind=kind, cwd=fm.get("cwd") or "",
                     entrypoint=fm.get("entrypoint") or "", first_ts=None, brief_head=(fp or "")[:160].replace("\n", " "))
 
@@ -786,7 +789,7 @@ def out_tables(db, rows, ustat, a, start_s, end_s, st, pi_other, cdx, cdx_files,
     # ---- by seat, by seat_brief, by model, by kind, by day
     for w in ("7d", "complete"):
         sfx = "a" if w == "7d" else "b"
-        O.q("q03" + sfx, "By seat (T3 instance seat where the thread is known, else brief Seat line; Task subagents as 'subagent of <seat>')", agg("seat", w), ["seat"] + H_AGG, WN[w], money=("cost",), pct=("share",))
+        O.q("q03" + sfx, "By seat (the T3 thread's seat where the thread is known, else brief Seat line; Task subagents as 'subagent of <seat>')", agg("seat", w), ["seat"] + H_AGG, WN[w], money=("cost",), pct=("share",))
         O.q("q04" + sfx, "By model", agg("model", w), ["model"] + H_AGG, WN[w], money=("cost",), pct=("share",))
     for w in ("7d", "complete", "baseline-rerun"):
         sfx = {"7d": "a", "complete": "b", "baseline-rerun": "c"}[w]
@@ -813,7 +816,7 @@ def out_tables(db, rows, ustat, a, start_s, end_s, st, pi_other, cdx, cdx_files,
             post=lambda rs: [r + [(seat_conforms(r[0], r[1], r[2]) if r[0] in SEAT_TABLE else "n/a")] for r in rs], limit=45)
     for w in ("7d", "complete"):
         sfx = "a" if w == "7d" else "b"
-        O.q("q08" + sfx, "By workstream (top 15 by cost). Workstream = the nearest seat-lead ancestor's title, found by walking parentThreadId up", agg("workstream", w) , ["workstream"] + H_AGG, WN[w], money=("cost",), pct=("share",), limit=15)
+        O.q("q08" + sfx, "By workstream (top 15 by cost). Workstream = the nearest lead ancestor's title, found by walking parentThreadId up", agg("workstream", w) , ["workstream"] + H_AGG, WN[w], money=("cost",), pct=("share",), limit=15)
         O.q("q09" + sfx, "By kind of work", agg("kind", w), ["kind"] + H_AGG, WN[w], money=("cost",), pct=("share",))
     O.q("q09c", "Kind of work x seat (cost, 7d)", "select kind, seat, count(*), round(sum(cost),2) from req where %s group by 1,2 order by 4 desc" % W["7d"], ["kind", "seat", "req", "cost"], WN["7d"], money=("cost",), limit=40)
     def conf_post(rs):
@@ -959,8 +962,8 @@ def out_tables(db, rows, ustat, a, start_s, end_s, st, pi_other, cdx, cdx_files,
         "select b.seat_brief, b.c, round(1000.0*b.c/b.n,2), a.c, round(1000.0*a.c/a.n,2) from (select r.seat_brief, count(*) n, (select count(*) from comp c where c.seat_brief=r.seat_brief and %s) c from req r where %s group by r.seat_brief) b join (select r.seat_brief, count(*) n, (select count(*) from comp c where c.seat_brief=r.seat_brief and %s) c from req r where %s group by r.seat_brief) a on a.seat_brief=b.seat_brief where b.seat_brief in ('lead','builder','coordinator','planner','reviewer') order by a.c desc"
         % (W["baseline-rerun"].replace("ts", "c.ts"), W["baseline-rerun"].replace("ts", "r.ts"), "(substr(c.ts,1,19) >= '%s' and substr(c.ts,1,19) <= '%s')" % (NEW_COHORT_START, E), "(substr(r.ts,1,19) >= '%s' and substr(r.ts,1,19) <= '%s')" % (NEW_COHORT_START, E)),
         ["seat (brief)", "baseline compactions", "per 1000 req", "after compactions", "per 1000 req "], "baseline vs 11-13T07:15:44..end")
-    O.q("q23b", "Seats' model mix after the instances went live (instance seats only, requests from units started >= #373)", 
-        "select seat, model, effort, count(*), round(sum(cost),2) from req where seat in ('lead','builder','planner','reviewer','coordinator') and seat_src='instance' and substr(unit_start,1,19) >= '%s' and %s group by 1,2,3 order by 1, 5 desc" % (NEW_COHORT_START, W["7d"]),
+    O.q("q23b", "Seats' model mix after the instances went live (seats of T3 threads only, requests from units started >= #373)", 
+        "select seat, model, effort, count(*), round(sum(cost),2) from req where seat in ('lead','builder','planner','reviewer','coordinator') and seat_src in ('instance','thread') and substr(unit_start,1,19) >= '%s' and %s group by 1,2,3 order by 1, 5 desc" % (NEW_COHORT_START, W["7d"]),
         ["seat", "model", "effort", "req", "cost"], "7d, units started after #373", money=("cost",))
 
     with open(os.path.join(a.out, "tables.md"), "w") as fh:
@@ -969,8 +972,8 @@ def out_tables(db, rows, ustat, a, start_s, end_s, st, pi_other, cdx, cdx_files,
     with open(os.path.join(a.out, "queries.md"), "w") as fh:
         fh.write("# queries\n\nCommand: `nice -n 10 python3 -I scripts/spend_map.py --start %sZ --end %sZ --out data` (from the A-spend-map folder). Output: data/requests.jsonl.gz, data/requests.sqlite, data/tables.md, data/summary.json.\n\n"
                  "Definitions: request = deduped assistant message id (baseline rules); ctx = fresh input + cache write + cache read of one forward pass (the largest single `message` iteration if a response has several); "
-                 "cost = list-rate API equivalent of the main-thread usage; seat = T3 provider-instance seat when the session maps to a T3 thread, else the brief's Seat line (baseline rule); "
-                 "seat_brief = the baseline's rule on the brief only; workstream = the nearest seat-lead ancestor's title; kind = rule in KIND_RULES of scripts/spend_map.py (ordered regex on thread title, then seat); "
+                 "cost = list-rate API equivalent of the main-thread usage; seat = the T3 thread's seat when the session maps to a T3 thread (its instance, else its first message, else the lead rule in thread_seats.py), else the brief's Seat line (baseline rule); "
+                 "seat_brief = the baseline's rule on the brief only; workstream = the nearest lead ancestor's title; kind = rule in KIND_RULES of scripts/spend_map.py (ordered regex on thread title, then seat); "
                  "PST day = ts - 8h; p50/p90 nearest-rank. Tables are SQL on requests.sqlite unless marked Python.\n\n" % (S, E))
         fh.write("\n\n".join(O.queries) + "\n")
     with open(os.path.join(a.out, "summary.json"), "w") as fh:

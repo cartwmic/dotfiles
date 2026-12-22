@@ -26,6 +26,9 @@ import argparse, csv, datetime as dt, json, os, re, sqlite3, statistics, subproc
 from collections import Counter, defaultdict
 
 sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from lead_rule import Seats  # noqa: E402
+
 HOME = os.path.expanduser("~")
 PROJECTS = os.path.join(HOME, ".claude", "projects")
 PI_ROOT = os.path.join(HOME, ".pi", "agent", "sessions")
@@ -106,13 +109,16 @@ class T3:
             nid = (p.get("nativeThreadRef") or {}).get("nativeId")
             if nid and tid in self.th:
                 self.native.setdefault(nid, (tid, p.get("providerInstanceId")))
-        c.close()
+        self.seats = Seats(c)
 
     def seat(self, sid):
+        """(seat, thread id, title). The seat keeps the old instance spelling (seat-lead), whatever instance the thread runs on; a thread with no seat is listed under its instance."""
         h = self.native.get(sid)
         if not h:
             return None
-        return h[1] or self.th[h[0]]["instance"], h[0], self.th[h[0]]["title"]
+        seat = self.seats.seat_of(*h)
+        label = seat if seat in ("", "coordinator") else "seat-" + seat
+        return label or h[1] or self.th[h[0]]["instance"], h[0], self.th[h[0]]["title"]
 
 
 # ---------------------------------------------------------------- Claude Code scan

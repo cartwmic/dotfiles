@@ -10,6 +10,7 @@ import gzip
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -275,6 +276,104 @@ class CompleteWindowDefault(unittest.TestCase):
             doc = json.loads((out / "instructions" / "compliance.json").read_text())
             # recall's project: tag is a filter, not a retain tag: it is not counted
             self.assertEqual(doc, {"lead": {"hindsight:recall": 1, "hindsight:retain": 3, "hindsight:retain_project_tagged": 2, "hindsight:sync_retain": 1}})
+
+
+LEAD, NO_SEAT = "Seat: Lead · model x\nOwn the export. " + "x" * 800, "Own the export and report back. " + "x" * 800
+# thread id: (title, instance, thread payload, first message, the seat every report gives its work)
+SEATED = {
+    "lead-claudeAgent": ("Lead one", "claudeAgent", {"createdBy": "agent"}, LEAD, "lead"),
+    "lead-codex": ("Lead two", "codex", {"createdBy": "agent"}, LEAD, "lead"),
+    "lead-antigravity": ("Lead three", "antigravity", {"createdBy": "agent"}, LEAD, "lead"),
+    "lead-cursor": ("Lead four", "cursor", {"createdBy": "agent"}, LEAD, "lead"),
+    "lead-pi": ("Lead five", "pi", {"createdBy": "agent"}, LEAD, "lead"),
+    "lead-old": ("Lead six", "seat-lead", {}, "Seat: scout", "lead"),
+    "lead-no-seat": ("Lead seven", "claudeAgent", {"createdBy": "agent"}, NO_SEAT, "lead"),
+    "builder-old": ("Export part one", "seat-builder", {"createdBy": "agent"}, NO_SEAT, "builder"),
+    "builder": ("Export part two", "claudeAgent", {"createdBy": "agent"}, "Seat: Builder, x\n" + NO_SEAT, "builder"),
+    "reviewer": ("Export check", "codex", {"createdBy": "agent"}, "Seat: Reviewer astra, x\n" + NO_SEAT, "reviewer"),
+    "planner": ("Export outline", "claudeAgent", {"createdBy": "agent"}, "Seat: planner. Model: x\n" + NO_SEAT, "planner"),
+    "helper": ("A helper", "claudeAgent", {"createdBy": "agent", "lineage": {"relationshipToParent": "subagent", "parentThreadId": "lead-no-seat"}}, NO_SEAT, None),
+    "scheduled": ("A scheduled job", "claudeAgent", {"createdBy": "agent"}, NO_SEAT, None),
+}
+
+
+class SeatsFromT3(unittest.TestCase):
+    """Work is reported under the seat of its T3 thread: the instance when it names one, else the seat in the first message, else the shared lead rule."""
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.tmp = Path(tmp.name)
+        home = cls.tmp / "home"
+        make_home(home)
+        con = sqlite3.connect(home / ".t3" / "userdata" / "statev2.sqlite")
+        table = "insert into orchestration_v2_projection_%s values (%s)"
+        for tid, (title, inst, payload, brief, _) in SEATED.items():
+            message = {"createdBy": "agent", "text": brief, **({"scheduledTaskId": "scheduled-task:1"} if tid == "scheduled" else {})}
+            con.execute(table % ("threads", "?,?,'2026-11-20T10:00:00.000Z',null,null,?,?"), (tid, title, inst, json.dumps({"providerInstanceId": inst, **payload})))
+            con.execute(table % ("messages", "?,?,?,'2026-11-20T10:00:00.000Z','user',?"), ("m1-" + tid, tid, "r0-" + tid, json.dumps(message)))
+            # inside the window, a later message quotes another seat's line: only the first message names the thread's own seat
+            con.execute(table % ("messages", "?,?,?,'2026-12-03T10:00:00.000Z','user',?"), ("m2-" + tid, tid, "r1-" + tid, json.dumps({"createdBy": "agent", "text": "Seat: reviewer\nquoted"})))
+            con.execute(table % ("provider_threads", "?,?,?"), (tid, inst, json.dumps({"providerInstanceId": inst, "nativeThreadRef": {"nativeId": "s-" + tid}})))
+            con.execute(table % ("runs", "?,?,'failed','2026-12-03T10:00:00.000Z','2026-12-03T10:10:00.000Z',?,?"),
+                        ("r1-" + tid, tid, inst, json.dumps({"startedAt": "2026-12-03T10:00:01.000Z", "userMessageId": "m2-" + tid, "providerInstanceId": inst})))
+            # the transcript opens with a line that names no seat, so a seat in a report can only come from T3
+            records = [{"type": "user", "uuid": "u-" + tid, "timestamp": "2026-12-03T10:00:00.000Z", "sessionId": "s-" + tid, "cwd": "/work/example", "entrypoint": "cli",
+                        "message": {"role": "user", "content": NO_SEAT}},
+                       {**assistant("a-" + tid, "msg-" + tid, "2026-12-03T10:00:05.000Z", "claude-sonnet-5-5", usage(100, 4000, 0, 300), [{"type": "text", "text": "ok"}]), "sessionId": "s-" + tid}]
+            (home / ".claude" / "projects" / "-work-example" / ("s-%s.jsonl" % tid)).write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in records))
+        con.commit()
+        con.close()
+        cls.env = dict(os.environ, HOME=str(home), AUDIT_OUT=str(cls.tmp / "out"), AUDIT_OWNER_NAME=OWNER, PYTHONDONTWRITEBYTECODE="1")
+        for k in ("AUDIT_COMPLETE_FROM", "XDG_STATE_HOME"):
+            cls.env.pop(k, None)
+
+    def run_piece(self, script, folder):
+        p = subprocess.run([sys.executable, "-I", str(AUDIT / script), "--start", START, "--end", END], env=self.env, cwd=self.tmp, capture_output=True, text=True, timeout=300)
+        self.assertEqual(p.returncode, 0, p.stdout[-1500:] + p.stderr[-1500:])
+        return self.tmp / "out" / folder
+
+    def want(self, unseated):
+        return {tid: row[4] or unseated for tid, row in SEATED.items()}
+
+    def test_spend_map_names_each_threads_seat_and_the_lead_above_a_helper(self):
+        d = self.run_piece("A-spend-map/spend_map.py", "spend-map")
+        rows = {r["thread"]: r for r in map(json.loads, gzip.open(d / "requests.jsonl.gz", "rt")) if r["thread"]}
+        self.assertEqual({tid: r["seat"] for tid, r in rows.items()}, self.want("unattributed"))
+        self.assertEqual({tid: r["workstream"] for tid, r in rows.items() if r["workstream"].startswith("lead:")},
+                         {**{tid: "lead:" + row[0] for tid, row in SEATED.items() if row[4] == "lead"}, "helper": "lead:Lead seven"})
+        mix = json.loads((d / "summary.json").read_text())["q23b"]["rows"]
+        self.assertEqual({r[0]: r[3] for r in mix}, {"lead": 7, "builder": 2, "reviewer": 1, "planner": 1})
+
+    def test_rework_names_each_threads_seat_and_counts_its_failed_builder_runs(self):
+        d = self.run_piece("B-rework/rework_run.py", "rework")
+        totals = json.loads(next(d.rglob("totals_by_seat.json")).read_text())["full"]
+        self.assertEqual({k: v["n"] for k, v in totals.items() if k in ("lead", "builder", "reviewer", "planner", "unseated")},
+                         {"lead": 7, "builder": 2 + 2, "reviewer": 1, "planner": 1, "unseated": 2})   # make_home adds a two-request builder session outside T3
+
+    def test_time_map_names_each_threads_seat(self):
+        d = self.run_piece("C-time/time_map.py", "time-map")
+        section = (d / "time_map_report.txt").read_text().split("== 1. T3 runs per seat")[1].split("-- window: complete")[0]
+        runs = {m.group(1): int(m.group(2)) for m in re.finditer(r"^(\S+) +(\d+) +\d+ ", section, re.M)}
+        runs.pop("ALL", None)
+        self.assertEqual(runs, {"lead": 7, "builder": 2, "reviewer": 1, "planner": 1, "default-inst": 2})
+
+    def test_instruction_load_names_each_threads_seat_and_samples_their_briefs(self):
+        d = self.run_piece("D-instructions/instruction_load.py", "instructions")
+        labels = {s["thread"]: s["seat_label"] for s in map(json.loads, (d / "sessions.jsonl").read_text().splitlines()) if s["thread"]}
+        self.assertEqual(labels, {tid: "seat-" + row[4] if row[4] else row[1] for tid, row in SEATED.items()})
+        self.assertEqual({k: v["n"] for k, v in json.loads((d / "brief_sizes.json").read_text()).items()}, {"seat-lead": 7, "seat-builder": 2, "seat-reviewer": 1, "seat-planner": 1})
+
+    def test_a_missing_rule_file_stops_every_script_and_is_named(self):
+        alone = self.tmp / "share" / "steward-checks" / "audit-1116"
+        shutil.copytree(AUDIT, alone)
+        for script in ("A-spend-map/spend_map.py", "B-rework/rework_run.py", "C-time/time_map.py", "D-instructions/instruction_load.py"):
+            with self.subTest(script=script):
+                p = subprocess.run([sys.executable, "-I", str(alone / script), "--start", START, "--end", END, "--out", str(self.tmp / "none")], env=self.env, cwd=self.tmp, capture_output=True, text=True, timeout=300)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("thread_seats.py is missing", p.stderr)
+                self.assertNotIn("Traceback", p.stderr)
 
 
 if __name__ == "__main__":
