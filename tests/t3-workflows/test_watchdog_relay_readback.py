@@ -135,6 +135,26 @@ same(wdRows().filter(r => r.action === 'watchdog-readback').map(r => [r.outcome,
 same(result.outcome, 'healthy', 'no false alert');
 """)
 
+    def test_direct_notice_is_still_confirmed_after_the_relay_appears(self):
+        """A known anchor means the notice went direct, so it is read back even though its destination now has a relay."""
+        scenario("relay-known-anchor", r"""
+fs.writeFileSync(relay, config);
+const before = {role:'user', runId:'run-before', text:'the message before the notice'};
+const messages = path.join(tmpRoot, 'messages.json');
+fs.writeFileSync(messages, JSON.stringify({messages:[before, {role:'user', runId:'run-notice', text:'still waiting direct-1'}]}));
+process.env.WATCHDOG_T3_BIN = process.env.ASK_OWNER_T3_BIN = fakeBin('t3-with-messages', `
+echo "$2 $3" >> '${commands}'
+[ "$1 $2 $3" = "thread show --messages" ] && cat '${messages}'`);
+fs.writeFileSync(state, JSON.stringify({deliveries:[{kind:'liveness', marker:'direct-1', dest, attempt:1,
+  anchor:'anchor', anchorRunId:before.runId, anchorSha:require('node:crypto').createHash('sha256').update(before.text).digest('hex'),
+  outcome:'pending', sentAt:Date.now(), body:'still waiting'}]}));
+await runAsync(WD, {});
+same(receipts().map(d => [d.outcome, d.body]), [['confirmed', '']], 'direct notice confirmed');
+same(calls(commands), ['show --messages'], 'one read and no send');
+same(wdRows().filter(r => r.action === 'watchdog-readback').map(r => [r.outcome, r.marker, r.anchor]),
+     [['confirmed', 'direct-1', 'anchor']], 'readback log');
+""")
+
     def test_direct_send_still_takes_an_anchor(self):
         scenario("relay-absent", r"""
 await deliverNotice('liveness', dest, 'still waiting');
