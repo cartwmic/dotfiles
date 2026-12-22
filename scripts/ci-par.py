@@ -337,9 +337,15 @@ def linux_pools(specs):
     pools = {n: list(DEDICATED.get(n, ())) for n in range(1, LINUX_LEGS + 1)}
     pinned = {s for group in pools.values() for s in group}
     rest = [s for s in specs if s not in pinned and s != SHARD_DIR]
+    # Deal the heaviest 48 ordinary suites across 9/10/11 first; leg 6 already carries
+    # seat-models (4 parts), ci-par (3 shards) and rules (~81s summed in separate pools),
+    # so sharing only the light tail avoids 3-pool CPU thrashing on 4 cores.
     order = (9, 10, 11)
+    shared = (9, 10, 11, 6)
+    heavy_first = 16 * len(order)
     for i, spec in enumerate(rest):
-        pools[order[i % len(order)]].append(spec)
+        target = order[i % len(order)] if i < heavy_first else shared[(i - heavy_first) % len(shared)]
+        pools[target].append(spec)
     if sorted(s for group in pools.values() for s in group) != sorted(set(specs) - {SHARD_DIR}):
         raise ValueError("Linux pool assignment does not cover the suite list exactly once")
     return pools
@@ -421,7 +427,7 @@ def _run_packed(names, ids_by_name, slots):
     return rc, text
 
 
-def run_workflow_shard(n):
+def run_workflow_shard(n, emit=print):
     """Check the whole partition locally, then prove this leg ran precisely its share."""
     files = module_ids(SHARD_DIR)
     discovered = [tid for ids in files.values() for tid in ids]
@@ -441,11 +447,11 @@ def run_workflow_shard(n):
         raise ShardFail("missing, extra or repeated workflow job")
     for r in records:
         name = r["suite"]
-        print(f"{name}: {r['secs']:.1f}s")
+        emit(f"{name}: {r['secs']:.1f}s")
         problem = _change_record_problem(r, assigned[name])
         if problem:
             raise ShardFail(f"{name}: failed or unexpected test outcomes ({problem}).\n{r['out']}")
-    print(f"workflow shard {n}/2: {sum(map(len, assigned.values()))} of {len(discovered)} ids verified")
+    emit(f"workflow shard {n}/2: {sum(map(len, assigned.values()))} of {len(discovered)} ids verified")
 
 
 def _change_record_problem(r, ids):
@@ -572,17 +578,21 @@ def main():
         ap.error("--split N must be a positive integer")
     if args.shards and not (args.shards[0].isdigit() and int(args.shards[0]) > 0):
         ap.error("--shards N must be a positive integer")
+    wf_lines = []
+    wf_exec = None
+    wf_future = None
     if pool_shard:
         if change or pool_shard not in {f"{n}/{LINUX_LEGS}" for n in range(1, LINUX_LEGS + 1)}:
             ap.error(f"invalid CI_POOL_SHARD: {pool_shard}")
         leg = int(pool_shard.split("/")[0])
         try:
             args.suites = linux_pools(args.suites)[leg]
-            if leg in WORKFLOW_LEGS:
-                run_workflow_shard(WORKFLOW_LEGS[leg])
-        except (ValueError, ShardFail, RuntimeError) as exc:
+        except ValueError as exc:
             print(f"FAIL {SHARD_DIR}: {exc}")
             return 1
+        if leg in WORKFLOW_LEGS:
+            wf_exec = cf.ThreadPoolExecutor(max_workers=1)
+            wf_future = wf_exec.submit(run_workflow_shard, WORKFLOW_LEGS[leg], wf_lines.append)
         if leg != 1:
             args.per_test = []
             # Browser tests create their scratch log at import. Use fresh interpreters
@@ -595,7 +605,20 @@ def main():
             args.split = [(str(HOSTED_PARTS[spec]), spec) for spec in args.suites if spec in HOSTED_PARTS]
             args.suites = [spec for spec in args.suites if spec not in HOSTED_PARTS]
         print(f"Linux shard {pool_shard}: {args.suites}, split {args.split}", flush=True)
-    return _run_pool(args, change)
+    wf_exc = None
+    try:
+        pool_rc = _run_pool(args, change)
+    finally:
+        if wf_exec is not None:
+            wf_exec.shutdown(wait=True)
+            wf_exc = wf_future.exception()
+            for line in wf_lines:
+                print(line)
+            if wf_exc is not None:
+                print(f"FAIL {SHARD_DIR}: {type(wf_exc).__name__}: {wf_exc}")
+    if wf_exc is not None:
+        return 1
+    return pool_rc
 
 
 def _run_pool(args, change):
