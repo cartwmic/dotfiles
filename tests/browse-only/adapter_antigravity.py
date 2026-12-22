@@ -1,14 +1,12 @@
-"""The hooks.json chezmoi renders for Antigravity runs the shared browse-only guard beside the shell guard, on the personal profile only.
+"""The hooks.json chezmoi renders for Antigravity runs the shared browse-only guard on every tool, on the personal profile only.
 
 Real chezmoi renders dot_gemini/config/modify_hooks.json.tmpl (personal profile) and the .chezmoiignore gate that withholds every Antigravity
 file from the work profile, and the exact command string of the browse-only entry runs through 'sh -c' in a scratch HOME that holds the adapter
 and the shared hook CLI and core copied from the clone, with a scratch XDG_STATE_HOME so a refusal log lands in the scratch, never in the real
-state dir. Payloads have the shape agy 1.5.20 sends (camelCase, toolCall.args.CommandLine). The refusal cases come from tests/browse-only/cases.json,
-the one cases file every adapter runs (c7): a JSON list of {"name": str, "tool_name": str, "tool_input": {...}, "expect": "refuse" | "allow"}.
-Only its Bash cases reach an Antigravity hook (agy shows a hook run_command alone), so the rest are skipped here and said so. Until that file
-and the shared hook (B1) exist the cases test skips and says so. No real Antigravity
-session is available: whether agy runs every hook of a PreToolUse array and blocks on the first exit 2 is taken from the shape its documented
-hooks.json uses (the shell guard relies on the same), and is not proven here.
+state dir. Payloads have the shapes agy sends (camelCase, toolCall.name and toolCall.args; 1.6.1 for the file and MCP tools). The cases come from
+tests/browse-only/cases.json, the one cases file every adapter runs (c7): a JSON list of {"name": str, "tool_name": str, "tool_input": {...},
+"expect": "refuse" | "allow"}. Each case is sent as the agy call for that tool; agy has no MultiEdit or NotebookEdit, so those two are left out.
+Until that file and the shared hook (B1) exist the cases test skips and says so. No real Antigravity session runs here.
 
     python3 tests/browse-only/adapter_antigravity.py -v
 """
@@ -39,10 +37,40 @@ NAME = "agent-harness-shell-guard"
 MARK = "browse_only_antigravity.py"
 
 
-def payload(command, tool="run_command", cwd="/tmp"):
-    return json.dumps({"hookEventName": "PreToolUse", "toolCall": {"id": "toolu_01", "name": tool, "args": {"CommandLine": command, "WaitMsBeforeAsync": 5000,
-                       "toolSummary": "x"}}, "cwd": cwd, "workspacePaths": [cwd], "lastUserInput": "run it", "modelName": "auto",
+FILE_ARGS = {"write_file": {"Content": "x", "Overwrite": True}, "edit_file": {"Edits": [{"Target": "a", "Replacement": "b"}]}, "read_file": {}}
+
+
+def call_payload(tool, args, cwd="/tmp"):
+    return json.dumps({"hookEventName": "PreToolUse", "toolCall": {"id": "toolu_01", "name": tool, "args": args}, "cwd": cwd,
+                       "workspacePaths": [cwd], "lastUserInput": "run it", "modelName": "auto",
                        "conversationId": "c-1", "transcriptPath": "/tmp/t.jsonl", "stepIdx": 3})
+
+
+def payload(command, tool="run_command", cwd="/tmp"):
+    return call_payload(tool, {"CommandLine": command, "WaitMsBeforeAsync": 5000, "toolSummary": "x"}, cwd)
+
+
+def file_payload(tool, path, cwd="/tmp"):
+    return call_payload(tool, dict(FILE_ARGS[tool], Path=path), cwd)
+
+
+def case_payloads(case):
+    """The agy calls for a shared case: every form agy has for an MCP call, and none for a tool agy does not have."""
+    tool, args = case["tool_name"], case["tool_input"]
+    names = {"Write": "write_file", "Edit": "edit_file", "Read": "read_file"}
+    if tool == "Bash":
+        return [payload(args["command"])]
+    if tool in names:
+        return [file_payload(names[tool], args["file_path"])]
+    if not tool.startswith("mcp__"):
+        return []
+    server, name = tool.split("__", 2)[1:]
+    calls = [call_payload("call_mcp_tool", {"ServerName": server, "ToolName": name, "Arguments": args})]
+    if "_" not in server:  # agy joins the two with "_", so such a server's direct name cannot be split for certain
+        calls.append(call_payload("mcp_%s_%s" % (server, name), args))
+    if server == "t3-code":
+        calls.append(call_payload("mcp_t3-code_tool_call", {"name": name, "arguments": args}))
+    return calls
 
 
 def render_hooks():
@@ -59,12 +87,9 @@ def ignored(profile):
 def load_cases():
     """The shared cases file, in the shape adapter_claude.py documents: {"name", "tool_name", "tool_input", "expect"}.
 
-    Returns the Bash cases (the only ones an Antigravity hook can see), or None when the file is not there yet, so the caller skips and says which.
+    None when the file is not there yet, so the caller skips and says which.
     """
-    if not CASES.is_file():
-        return None
-    cases = json.loads(CASES.read_text())
-    return [c for c in cases if isinstance(c, dict) and c.get("tool_name") == "Bash" and isinstance(c.get("tool_input", {}).get("command"), str)]
+    return json.loads(CASES.read_text()) if CASES.is_file() else None
 
 
 @unittest.skipUnless(shutil.which("chezmoi") and shutil.which("jq"), "chezmoi and jq needed")
@@ -79,8 +104,8 @@ class AntigravityBrowseOnly(unittest.TestCase):
             if (HOOKS / name).exists():
                 shutil.copy(HOOKS / name, hooks / name)
         entry = json.loads(render_hooks())[NAME]
-        cls.commands = [h["command"] for h in entry["PreToolUse"][0]["hooks"]]
-        cls.command = next(c for c in cls.commands if MARK in c)
+        cls.groups = {group["matcher"]: [h["command"] for h in group["hooks"]] for group in entry["PreToolUse"]}
+        cls.command = next(c for commands in cls.groups.values() for c in commands if MARK in c)
         cls.state = Path(tempfile.mkdtemp(prefix="agy-browse-state-"))
         spec = importlib.util.spec_from_file_location("_browse_only_agy_inproc", hooks / MARK)
         cls._agy_mod = importlib.util.module_from_spec(spec)
@@ -100,16 +125,13 @@ class AntigravityBrowseOnly(unittest.TestCase):
         def fake_run(cmd, input="", **kw):
             return _runner.run_hook_inproc(input, harness="antigravity", home=self.home, state=self.state)
         with mock.patch.object(self._agy_mod.subprocess, "run", side_effect=fake_run):
-            try:
-                return self._agy_mod.decide(raw)
-            except Exception:
-                return {"decision": "allow"}
+            return self._agy_mod.decide(raw)
 
-    def test_the_rendered_entry_sits_beside_the_shell_guard_on_run_command(self):
-        group = json.loads(render_hooks())[NAME]["PreToolUse"][0]
-        self.assertEqual(group["matcher"], "run_command")
-        self.assertIn("antigravity_guard.py", self.commands[0])
-        self.assertIn(MARK, self.commands[1])
+    def test_the_guard_sees_every_tool_once_and_the_shell_guard_only_commands(self):
+        self.assertEqual(list(self.groups), ["run_command", "*"])
+        self.assertEqual(len(self.groups["run_command"]), 1)
+        self.assertIn("antigravity_guard.py", self.groups["run_command"][0])
+        self.assertEqual([MARK in c for c in self.groups["*"]].count(True), 1)
         self.assertIn("python3 -I", self.command)
         self.assertIn("$HOME/.local/share/agent-harness/hooks/", self.command)
 
@@ -119,11 +141,26 @@ class AntigravityBrowseOnly(unittest.TestCase):
             self.assertIn(path, work, path)
             self.assertNotIn(path, personal, path)
 
-    def test_garbage_another_tool_and_a_missing_command_are_allowed(self):
-        self.assertEqual(self.guard("not json"), {"decision": "allow"})
-        self.assertEqual(self.guard("{}"), {"decision": "allow"})
+    def test_a_call_that_cannot_be_judged_is_not_blocked(self):
         self.assertEqual(self.guard(json.dumps({"toolCall": {"name": "run_command", "args": {}}})), {"decision": "allow"})
-        self.assertEqual(self.guard(payload("pkill -f x", tool="view_file")), {"decision": "allow"})
+        for raw in ("", "not json", "{}", "[]", json.dumps({"toolCall": {"name": "write_file"}}), call_payload("write_file", {"Path": 7}),
+                    call_payload("call_mcp_tool", {"ToolName": "x"}), call_payload("mcp_", {}), payload("pkill -f x", tool="manage_task")):
+            with self.subTest(raw=raw[:60]):
+                self.assertEqual(self.guard(raw, force_subprocess=False), {})
+
+    def test_a_relative_path_is_judged_from_the_working_folder(self):
+        hooks = ".local/share/agent-harness/hooks"
+        for tool in ("write_file", "edit_file"):
+            for path, cwd, refused in (("~/%s/browse_only.py" % hooks, "/tmp", True), ("browse_only.py", str(self.home / hooks), True),
+                                       ("browse_only.py", "/tmp/clone", False)):
+                with self.subTest(tool=tool, path=path, cwd=cwd):
+                    out = self.guard(file_payload(tool, path, cwd), force_subprocess=False)
+                    self.assertEqual(out.get("decision"), "deny" if refused else None)
+
+    def test_mcp_arguments_sent_as_json_text(self):
+        for name, expected in (("preview_open", "deny"), ("t3_thread_send", None)):
+            raw = call_payload("mcp_t3-code_tool_call", {"name": name, "arguments": '{"url": "x"}'})
+            self.assertEqual(self.guard(raw, force_subprocess=False).get("decision"), expected)
 
     def test_a_missing_shared_hook_fails_open(self):
         bare = Path(tempfile.mkdtemp(prefix="agy-browse-bare-"))
@@ -138,18 +175,20 @@ class AntigravityBrowseOnly(unittest.TestCase):
         cases = load_cases()
         if cases is None:
             self.skipTest("tests/browse-only/cases.json not written yet")
-        self.assertTrue(cases, "cases.json holds no Bash case; an Antigravity hook sees run_command alone")
-        seen_expect = set()
+        self.assertEqual({c["tool_name"] for c in cases if not case_payloads(c)}, {"MultiEdit", "NotebookEdit"})
+        seen = set()  # the first refusal and the first pass of each kind of tool go through the rendered command, the rest in process
         for case in cases:
-            with self.subTest(name=case.get("name", case["tool_input"]["command"])):
-                first = case["expect"] not in seen_expect
-                seen_expect.add(case["expect"])
-                out = self.guard(payload(case["tool_input"]["command"]), force_subprocess=first)
-                if case["expect"] == "refuse":
-                    self.assertEqual(out["decision"], "deny", case)
-                    self.assertIn("Browse", out["reason"], case)
-                else:
-                    self.assertEqual(out, {"decision": "allow"}, case)
+            for raw in case_payloads(case):
+                with self.subTest(name=case["name"], tool=json.loads(raw)["toolCall"]["name"]):
+                    kind = (case["tool_name"].split("__")[0], case["expect"])
+                    first = kind not in seen
+                    seen.add(kind)
+                    out = self.guard(raw, force_subprocess=first)
+                    if case["expect"] == "refuse":
+                        self.assertEqual(out.get("decision"), "deny", case)
+                        self.assertIn("Browse", out["reason"], case)
+                    else:
+                        self.assertEqual(out, {"decision": "allow"} if case["tool_name"] == "Bash" else {}, case)
 
 
 if __name__ == "__main__":
