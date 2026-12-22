@@ -243,6 +243,7 @@ class HomelabChat(Home):
         for name, text in (("check", (SOURCE / "hooks/caller_limits.py").read_text()), ("claude", command("claude")), ("antigravity", command("antigravity"))):
             with self.subTest(name):
                 self.assertEqual(re.findall(r"""[^\s"'=]*homelab-chat\.json""", text), [HOMELAB_FILE])
+        self.assertIn('\nHOMELAB_FILE = "%s"  #' % HOMELAB_FILE, (SOURCE / "hooks/caller_limits.py").read_text())  # the path and nothing else, for example no environment variable
 
     def test_a_thread_nobody_can_identify_gets_no_tool(self):
         self.hide_record()
