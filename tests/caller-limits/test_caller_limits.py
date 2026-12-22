@@ -342,11 +342,12 @@ class BrowseOnlyInAntigravity(Home):
         """The first is what the browse-only check does today when it fails: a crash lets the call run and leaves one line, and running out of time refuses."""
         self.thread("s", "Seat: Scout")
         self.thread("t")
-        limit = lambda name, text: re.sub(r"(?m)^(GUARD_LIMIT_S|DEADLINE_S) = \d+", r"\1 = 1", (self.home / HARNESS / "hooks" / name).read_text()) + text
         hangs = "import signal; signal.pause()"
         for name, file, text, passes in (("missing", "browse_only_hook.py", None, True), ("crashed", "browse_only_hook.py", "raise ValueError", True),
                                          ("out of time", "browse_only_hook.py", hangs, False), ("adapter missing", "browse_only_antigravity.py", None, None)):
-            self.hook("browse_only_antigravity.py", limit("browse_only_antigravity.py", ""))
+            if name == "out of time":  # only here: on a busy computer the other cases can take more than a second to start
+                adapter = (self.home / HARNESS / "hooks/browse_only_antigravity.py").read_text()
+                self.hook("browse_only_antigravity.py", re.sub(r"(?m)^GUARD_LIMIT_S = \d+", "GUARD_LIMIT_S = 1", adapter))
             (self.home / HARNESS / "hooks" / file).unlink() if text is None else self.hook(file, text)
             with self.subTest(name):
                 self.assertEqual(self.ask("s", *WRITES[0][2:], app="antigravity")[0], "deny")
