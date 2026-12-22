@@ -491,6 +491,9 @@ same([problem({ status: 'failed', error: '' }), problem({})], ['relay reply: sta
 const queued = { nonce: 'n1', sentAt: '2026-12-22T15:01:30.000Z', relayThreadId: 'relay' };
 same(lostNotice({ detail: 'late', queued }), ['relay-queued-timeout', { detail: 'late', ...queued }], 'the wait ran out');
 same(lostNotice({ detail: 'broken' }), ['notify-failed', { detail: 'broken' }], 'a real failure');
+const early = { nonce: 'n1', waitMs: 180000, earlyRead: 'answered' };
+same(lostNotice({ detail: 'broken', early }), ['notify-failed', { detail: 'broken', ...early }], 'a failure the early read found');
+same([{}, { reply: { status: 'failed' } }, { readError: 'locked' }].map(aoMod.earlyReadResult), ['none', 'answered', 'failed: locked'], 'what the early read gave');
 """)
 
     def test_a_relay_wait_that_runs_out_is_queued_and_not_failed(self):

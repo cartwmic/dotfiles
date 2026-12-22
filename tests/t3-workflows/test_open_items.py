@@ -696,6 +696,22 @@ class Measures(unittest.TestCase):
         self.assertEqual(b["owner_open_over_4h"], 3, "change-open and the merge-gate PR ask stay open, not read as ended; so does change-o")
         self.assertEqual(b["omitted_by_old_list"], 1, "only plan-blockers-o1 is not an old-list name")
 
+    def test_baseline_ends_a_run_at_its_queued_notice_and_not_when_the_watchdog_settles_it(self):
+        # Run A ends and its notice is queued. Run B has the same name and asks. Then the relay's answer about A arrives.
+        def row(utc_hours, **fields):
+            return dict({"utc": ago(utc_hours), "workflow": "steward-x", "run": "steward-x", "stage": "ask-owner"}, **fields)
+        env = self.workflows([
+            row(6, outcome="ask-notified", ask="of-run-a", mover="owner"),
+            row(5.5, outcome="relay-queued-timeout", runOutcome="completed", nonce="n1"),
+            row(5, outcome="ask-notified", ask="of-run-b", mover="owner"),
+            row(4.9, outcome="run-end-notified", runOutcome="completed", nonce="n1", loggedBy="watchdog"),
+        ])
+        self.fixture_with(all_items=[])
+        r = self.run_open_items(args=["--measures", "--baseline", "--json"], env_extra=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        b = json.loads(r.stdout)["baseline"]
+        self.assertEqual((b["ended_without_answer"], b["owner_open_over_4h"]), (1, 1), "A's question ended with A; B's stays open")
+
     def test_argument_combinations_that_do_not_make_sense_are_usage_errors(self):
         for args in (["--days", "3"], ["--baseline"], ["--match", "--json"], ["--measures", "--baseline", "--days", "0"]):
             r = self.run_open_items(args=args)

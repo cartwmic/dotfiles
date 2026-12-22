@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { runCommand as runIntentCommand } from "../agent_check/intent-check.ts";
+import type { RelayRead } from "./ask-owner.ts";
 import { appendWorkflowRow, isRelayTarget, readThreadId, relayReplyProblem, relayReplySql, sendToThread, sqlQuote, sqliteBin, t3DbPath } from "./ask-owner.ts";
 import { trackGates } from "./stalled-items.ts";
 import { loadK8sStewards, stewardState } from "./k8s-stewards.ts";
@@ -573,7 +574,7 @@ function scanMissedWakes(now: number, alerted: Alerted, found: Candidates): void
       try {
         const row = JSON.parse(line);
         const at = rowTime(row);
-        if (row && typeof row.workflow === "string" && !Number.isNaN(at) && at > (last[row.workflow] ?? 0)) last[row.workflow] = at;
+        if (row && typeof row.workflow === "string" && !isByWatchdog(row) && !Number.isNaN(at) && at > (last[row.workflow] ?? 0)) last[row.workflow] = at;
       } catch {
         // not a row
       }
@@ -741,31 +742,31 @@ async function sqliteRows(bin: string, db: string, sql: string): Promise<Record<
 // The later check of a relay notice (ask-owner.ts) whose reply had not come when the 180 s wait ran out: its `relay-queued-timeout` row is open until a settling row carries the same nonce.
 // It only reads. The relay thread is local, and T3 keeps the reply on the run that made it.
 const RELAY_REPLY_WAIT_MS = 30 * 60_000;
-// A read that fails says nothing about the notice, so it is logged as `relay-read-error`, the notice stays open and the next scan reads again. A read that never works is reported by the 12th failure: about two hours
-// of scans, the time after which an unresolved flag is escalated too (MAIN_ESCALATE_MS). It counts failed reads, not hours, so one bad read after a long stop of the watchdog never fails a notice.
-// A database nobody can read has its own alert sooner (scanThreads, the second failure in a row).
+// A read that fails says nothing about the notice, so it is logged as `relay-read-error`, the notice stays open and the next scan reads again, however many failed. The 12th failed read of a notice (about two hours of
+// scans, the time after which an unresolved flag is escalated too, MAIN_ESCALATE_MS) is reported as a fault of the watchdog itself.
 const RELAY_READ_TRIES = 12;
-type RelayRead = { reply?: { status?: unknown; error?: unknown }; readError?: string };
+// Every row the later check writes carries this field. The row has today's time and the name of the workflow that sent the notice, but that workflow did not run or end now: a reader that takes a row for a sign of life
+// skips it (scanMissedWakes, and `open-items --baseline`).
+const BY_WATCHDOG = { loggedBy: "watchdog" };
+const isByWatchdog = (row: Record<string, unknown>): boolean => row.loggedBy === BY_WATCHDOG.loggedBy;
 
-/** The open notices in the log's rows, by nonce, each with its failed reads so far. */
+/** The open notices in the log's rows, by nonce, each with its failed reads so far. Only a row of the later check settles one. */
 export function openQueuedRelays(rows: Record<string, unknown>[]): Map<string, { row: Record<string, unknown>; failedReads: number }> {
   const open = new Map<string, { row: Record<string, unknown>; failedReads: number }>();
   for (const row of rows) {
     if (row.stage !== "ask-owner" || typeof row.nonce !== "string") continue;
     const known = open.get(row.nonce);
     if (row.outcome === "relay-queued-timeout") open.set(row.nonce, { row, failedReads: 0 });
+    else if (!isByWatchdog(row)) continue;
     else if (row.outcome !== "relay-read-error") open.delete(row.nonce);
     else if (known) known.failedReads += 1;
   }
   return open;
 }
 
-/** What one read says about an open notice. `failedReads` counts the failed reads before this one. */
-export function queuedRelayVerdict(read: RelayRead, waitMs: number, failedReads: number): { state: "relayed" | "failed" | "read-error" | "open"; detail: string } {
-  if (read.readError !== undefined) {
-    const last = failedReads + 1 >= RELAY_READ_TRIES;
-    return { state: last ? "failed" : "read-error", detail: `the relay's reply could not be read${last ? ` in ${RELAY_READ_TRIES} tries` : ""}: ${read.readError}` };
-  }
+/** What one read says about an open notice. A failed read never makes it failed. */
+export function queuedRelayVerdict(read: RelayRead, waitMs: number): { state: "relayed" | "failed" | "read-error" | "open"; detail: string } {
+  if (read.readError !== undefined) return { state: "read-error", detail: `the relay's reply could not be read: ${read.readError}` };
   if (read.reply) {
     const problem = relayReplyProblem(read.reply);
     return { state: problem ? "failed" : "relayed", detail: problem };
@@ -774,27 +775,31 @@ export function queuedRelayVerdict(read: RelayRead, waitMs: number, failedReads:
 }
 
 /**
- * Settles the open notices: `relayed` writes the row a prompt reply would have led to (`run-end-notified` for a run end, `relay-confirmed` for an ask, which already has its `ask-notified` row), anything else `notify-failed`.
- * The log's last 4 MB is enough: on 2026-12-22 the host's log was 4.6 MB and that tail went back 13 days, against about two hours a notice can stay open.
+ * Settles the open notices: `relayed` writes the row a prompt reply would have led to (`run-end-notified` for a run end, `relay-confirmed` for an ask, which already has its `ask-notified` row), an error or no reply in time `notify-failed`.
+ * Returns the reason of a read fault to report, or "": the first time an open notice reaches its 12th failed read. While that notice stays open no other one reports the same fault again.
  */
-export function settleQueuedRelays(now: number, dbPath: string, sqliteBin: string): Promise<void> {
-  const openNow = () => (fs.existsSync(LOG_PATH) ? openQueuedRelays(readJsonlRows(LOG_PATH, PENDING_TAIL_BYTES)) : new Map() as ReturnType<typeof openQueuedRelays>);
+export function settleQueuedRelays(now: number, dbPath: string, sqliteBin: string): Promise<string> {
+  const openNow = () => openQueuedRelays(fs.existsSync(LOG_PATH) ? readJsonlRows(LOG_PATH) : []);
   return (async () => {
+    let unreadable = "";
     for (const [nonce, { row }] of openNow()) {
       const read: RelayRead = await sqliteRows(sqliteBin, dbPath, relayReplySql(String(row.relayThreadId), nonce)).then(
         ([reply]) => ({ reply }),
         (err) => ({ readError: String((err as Error).message ?? err).split("\n")[0] }),
       );
       // Another scan can have settled it during the read. All scans run on T3's one event loop, so with no await from this look to the append below, only one of them writes.
-      const still = openNow().get(nonce);
+      const open = openNow();
+      const still = open.get(nonce);
       if (!still) continue;
       const waitMs = now - Date.parse(String(row.sentAt));
-      const { state, detail } = queuedRelayVerdict(read, waitMs, still.failedReads);
+      const { state, detail } = queuedRelayVerdict(read, waitMs);
       if (state === "open") continue;
+      if (read.readError !== undefined && still.failedReads + 1 >= RELAY_READ_TRIES && ![...open.values()].some((o) => o.failedReads >= RELAY_READ_TRIES)) unreadable = read.readError;
       const { workflow, run, stage, route, runOutcome } = row;
       const outcome = state === "read-error" ? "relay-read-error" : state === "failed" ? "notify-failed" : runOutcome === undefined ? "relay-confirmed" : "run-end-notified";
-      appendWorkflowRow({ workflow, run, stage, outcome, ...(runOutcome === undefined ? { ["ask"]: row["ask"] } : { runOutcome }), route, nonce, waitMs, ...(detail ? { detail: detail.slice(0, 300) } : {}) });
+      appendWorkflowRow({ workflow, run, stage, outcome, ...(runOutcome === undefined ? { ["ask"]: row["ask"] } : { runOutcome }), route, nonce, waitMs, ...BY_WATCHDOG, ...(detail ? { detail: detail.slice(0, 300) } : {}) });
     }
+    return unreadable;
   })();
 }
 
@@ -2027,7 +2032,8 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
 
   // Before the failures below are read, so a notice that is now known to be lost is counted by this scan.
   try {
-    await settleQueuedRelays(now, p.t3Db, p.sqliteBin);
+    const unreadable = await settleQueuedRelays(now, p.t3Db, p.sqliteBin);
+    if (unreadable) crash("cannot read the relay's replies", new Error(unreadable));
   } catch (err) {
     crash("cannot settle the queued relay notices", err);
   }
