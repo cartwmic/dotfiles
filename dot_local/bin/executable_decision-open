@@ -13,9 +13,9 @@ If so it starts nothing: it logs the gate's line as the recommendation (gate-rec
 `--separate` skips that check, for a question that is really a different one; the card is then never folded onto the gate.
 If the check itself fails, the card opens anyway and a dup-check-error row says so (not a -failed name: the watchdog counts those as failures).
 
-A card that asks for approval of a page (a choice starting with `approve`, and a shartifacts link) must say what the page is, in `planRecord`:
-the path of a plan record, which `plan-record check` must pass, or `not a plan: <why>`. The record's summary line or the reason goes on the
-card, at the end of the recommendation; the field itself is not passed on. Without it, or with a record that fails, no card opens (exit 64).
+A card whose words ask for approval of a plan or design must say what it is about, in `planRecord`: the path of a plan record, which
+`plan-record check` must pass, or `not a plan: <why>`. The record's summary line or the reason goes on the card, at the end of the
+recommendation; the field itself is not passed on. Without it, or with a record that fails, no card opens (exit 64).
 The script cannot see a plan sent another way (in chat, or as an intent card): there only the written rule holds.
 
 After a card opens (outcome ok), it withdraws each other open decision card with the same non-empty `item` (exact after trimming), with
@@ -241,17 +241,16 @@ def supersede(call, item, key, run_id):
 
 PLAN_RECORD_HELP = """this card reads as asking the owner to approve a plan or design, so its JSON must say what it is:
   a plan:      "planRecord": "<path of the record>"   (start one with `plan-record draft --help`; `plan-record check FILE` must pass)
-  not a plan:  "planRecord": "not a plan: <why>"      (the reason is shown on the card)"""
+  not a plan:  "planRecord": "not a plan: <why>"      (for example "not a plan: a purchase"; the reason is shown on the card)"""
 PLAN = re.compile(r"\b(plan|design|proposal|blueprint|roadmap)s?\b(?![- ]principle)", re.I)
 APPROVE = re.compile(r"\b(approv(e|al|ing)|sign(ing)?[- ]?off|accept|adopt|agree|endorse|go(ing)? (ahead|with))\b", re.I)
 YES = re.compile(r"^\W*(yes|ok|okay|go)\b", re.I)
-BUY = re.compile(r"\b(buy|buying|purchase|order)\b", re.I)
 
 
 def asks_to_approve_a_plan(payload):
     """Whether the card's words ask for approval of a plan or design: one sentence of the question or recommendation says both; or a choice
-    approves or says yes and the question names a plan; or a choice approves and a link is labelled as a plan. The last two do not count on a
-    purchase. It reads words, so a plan the card never calls one is missed; the coordinator's rule covers that."""
+    approves or says yes and the question names a plan; or a choice approves and a link is labelled as a plan. It reads words, so a report or a
+    purchase it catches says `not a plan: <why>`, and a plan the card never calls one is missed; the coordinator's rule covers that."""
     question = str(payload.get("decision") or "")
     choices = payload.get("choices") if isinstance(payload.get("choices"), list) else []
     choices = [" ".join(str(c.get(k) or "") for k in ("value", "id", "label", "description")) if isinstance(c, dict) else str(c) for c in choices]
@@ -259,8 +258,6 @@ def asks_to_approve_a_plan(payload):
     sentences = re.split(r"(?<=[.?!])\s+|\n", question + "\n" + str(payload.get("recommendation") or ""))
     if any(PLAN.search(sentence) and APPROVE.search(sentence) for sentence in sentences):
         return True
-    if BUY.search(question):
-        return False
     approves = any(APPROVE.search(choice.replace("_", " ")) for choice in choices)
     named = any(PLAN.search(str(link.get("label"))) for link in links if isinstance(link, dict))
     return bool((approves or any(YES.search(choice) for choice in choices)) and PLAN.search(question)) or (approves and named)
@@ -281,6 +278,9 @@ def plan_record(call, given):
     code, out, err = run_bin([sibling_bin("plan-record", "PLAN_RECORD_BIN"), "check", path, "--caller", "%s:%s" % (PROG, call.rec["id"])], "")
     if code == 0 and out.startswith("Plan record: "):
         return out.strip(), None
+    if code is None or "plan-record: refused:" not in err:   # a refusal has its own row in plan-record.jsonl; a checker that is missing or broke has none
+        call.rec["error"] = "plan-record could not start: %s" % one_line(err) if code is None else (
+            "plan-record broke (exit %s): %s" % (code, one_line(err.strip().rpartition("\n")[2].partition(":")[0]) or "it said nothing"))
     return None, "the plan record %s does not pass, so the card is not opened.\n%s" % (given, err.strip() or "plan-record gave no reason (exit %s)" % code)
 
 

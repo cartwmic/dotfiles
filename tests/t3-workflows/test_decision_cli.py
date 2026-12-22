@@ -421,6 +421,20 @@ class PlanRecordOnTheCard(Base):
         self.env["PLAN_RECORD_BIN"] = str(self.tmp / "missing")
         self.refused(self.PLAN, "does not pass", planRecord=str(fx.record(self.tmp / "plan")))
 
+    def test_the_log_tells_a_missing_or_broken_checker_from_a_record_that_fails(self):
+        record = str(fx.record(self.tmp / "plan", deletes=None))
+        self.refused(self.PLAN, "deletes must be a list", planRecord=record)
+        self.assertNotIn("error", self.last(), "the checker's own row holds the faults")
+        self.env["PLAN_RECORD_BIN"] = str(self.tmp / "missing")
+        self.refused(self.PLAN, "does not pass", planRecord=record)
+        self.assertIn("plan-record could not start: [Errno 2]", self.last()["error"])
+        broken = self.tmp / "broken"
+        broken.write_text("#!/usr/bin/env python3\nimport no_such_module\n", encoding="utf-8")
+        broken.chmod(0o755)
+        self.env["PLAN_RECORD_BIN"] = str(broken)
+        self.refused(self.PLAN, "no_such_module", planRecord=record)
+        self.assertEqual(self.last()["error"], "plan-record broke (exit 1): ModuleNotFoundError")
+
     def test_not_a_plan_opens_the_card_with_the_reason_on_it_and_in_the_log(self):
         r = self.open(self.PLAN, planRecord="not a plan: a report on last week")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -441,6 +455,7 @@ class PlanRecordOnTheCard(Base):
         report = [{"label": "Findings", "url": "https://shartifacts.example.test/a/abc"}]
         for change in ({"decision": "Approve the plan for the export job?"}, {"decision": "Do you sign off the new dashboard design?"},
                        {"decision": "The export plan is ready. OK to build it?"}, {"decision": "Move the export?", "recommendation": "Adopt the plan."},
+                       {"decision": "Should we build the migration plan in this order?", "choices": ["approve", "revise"]},
                        {"decision": "Export job: go ahead with the proposal?", "choices": ["now", "later"]},
                        {"decision": "The export design is done.", "choices": [{"id": "approve", "label": "Approve"}, {"id": "no", "label": "No"}]},
                        {"decision": "Switch the export back on?", "choices": ["approve_all", "stop"], "links": [{**report[0], "label": "Plan and findings"}]}):
@@ -450,7 +465,6 @@ class PlanRecordOnTheCard(Base):
     def test_other_cards_open_as_before(self):
         page = {"url": "https://shartifacts.example.test/a/abc"}
         for n, change in enumerate(({"decision": "Buy the disk?", "choices": ["approve", "reject"], "links": [{**page, "label": "Price comparison"}]},
-                                    {"decision": "Buy the disk? It is in the server plan.", "choices": ["yes", "no"], "links": [{**page, "label": "Server plan"}]},
                                     {"decision": "The report on last week is done. Is it good enough to close?", "choices": ["approve", "keep-open"], "links": [{**page, "label": "Report"}]},
                                     {"decision": "Approve the wording of the design-principles rule?", "choices": ["approve", "revise"], "links": [{**page, "label": "Rule"}]},
                                     {"decision": "Merge PR 12? It is step 3 of the plan.", "choices": ["merge", "hold"], "links": [{**page, "label": "Plan"}]},
@@ -461,6 +475,16 @@ class PlanRecordOnTheCard(Base):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(json.loads(self.t3_calls()[-1]["argv"][7]), card)
                 self.assertNotIn("plan_record", self.last())
+
+    def test_a_purchase_that_reads_like_a_plan_opens_once_it_says_so(self):
+        for decision in ("Approve buying the annual hosting plan?", "Buy the disk? It is in the server plan."):
+            with self.subTest(decision=decision):
+                self.calls.unlink(missing_ok=True)
+                card = {**self.PLAN, "decision": decision}
+                self.refused(card, '"not a plan: a purchase"')
+                r = self.open(card, planRecord="not a plan: a purchase")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(self.sent()["recommendation"], "approve (Not a plan, so it has no plan record: a purchase)")
 
     def test_a_pull_request_intent_card_opens_with_no_plan_record(self):
         """`change intent --ask` starts its card itself, for a design that was reviewed too: nothing new is asked of it."""

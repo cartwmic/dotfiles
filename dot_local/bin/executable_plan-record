@@ -18,7 +18,8 @@ The command cannot know whether the threads and the window are the right ones, s
 
 Who wrote a message comes from T3's store through the auditing-obligations skill (authors.py); T3CODE_HOME moves the store. A store, thread or
 file that cannot be read is a refusal. A message T3 names no author for may be the owner's, so it needs an answer too and the summary counts it. Each run appends one JSON line (time, caller, record,
-outcome, counts, faults, duration; never an owner message's text) to agent-ops/plan-record.jsonl under XDG_STATE_HOME.
+outcome, counts, faults, duration) to agent-ops/plan-record.jsonl under XDG_STATE_HOME. A value from the record can be a copy of an owner's
+message, so the log never holds one, only the paths and the caller as given; the printed fault does show it.
 """
 import argparse
 import datetime
@@ -40,7 +41,12 @@ TAG = re.compile(r"""</?[a-z](?:"[^"]*"|'[^']*'|[^'">])*>|<![^>]*>""", re.I)
 
 
 class Refused(Exception):
-    """Every fault found, one text each."""
+    """Every fault found: one text each, or (text for the log, text to print) when the printed text shows a value from the record."""
+
+
+def quoting(text, value):
+    """A fault that shows a value from the record: the log gets only its first part."""
+    return text, "%s: %s" % (text, value)
 
 
 def flat(text):
@@ -53,7 +59,7 @@ def read(path, what):
         with open(path, encoding="utf-8") as handle:
             return handle.read()
     except (OSError, ValueError) as error:
-        raise Refused("%s cannot be read: %s" % (what, error))
+        raise Refused(quoting("%s cannot be read (%s)" % (what, type(error).__name__), error))
 
 
 def page_text(path):
@@ -71,11 +77,12 @@ def owner_messages(threads, since, until):
     except (AttributeError, ValueError):
         raise Refused("since and until must be ISO times, like 2030-01-01T09:00:00Z")
     faults, found, unnamed = [], {}, 0
-    for thread in dict.fromkeys(threads):
+    for number, thread in enumerate(dict.fromkeys(threads), 1):
         try:
             turns, _ = authors.read_t3(thread, None, READ_SECONDS)
         except authors.Unavailable as error:
-            faults += [str(error)] if str(error) not in faults else []   # a missing store is one fault, not one per thread
+            fault = str(error).replace(thread, "number %d" % number), str(error)
+            faults += [fault] if fault not in faults else []   # a missing store is one fault, not one per thread
             continue
         for at, who, text in turns:
             if not start <= at <= end or who == authors.AGENT:
@@ -105,20 +112,20 @@ def check(path, counts):
         if not isinstance(record.get(name), list) or not all(isinstance(item, str) and flat(item) for item in record[name]):
             faults.append('%s must be a list of texts ("%s": [] says nothing)' % (name, name))
             record[name] = []
-        faults += ["the plan page does not show this %s item: %s" % (name, item) for item in record[name] if flat(item) not in page]
+        faults += [quoting("the plan page does not show this %s item" % name, item) for item in record[name] if flat(item) not in page]
         counts[name] = len(record[name])
     try:
         owner, unnamed = owner_messages(record.get("threads"), record.get("since"), record.get("until"))
     except Refused as error:
         raise Refused(*faults, *error.args)
-    faults += ["no owner message in these threads and this window has the id %s" % key for key in record["messages"] if key not in owner]
+    faults += [quoting("no owner message in these threads and this window has the id", key) for key in record["messages"] if key not in owner]
     kinds = dict.fromkeys(KINDS, 0)
     for key in owner:
         kind, _, detail = str(record["messages"].get(key)).partition(":")
         if kind not in KINDS or not detail.strip():
             faults.append('no answer for owner message %s (`plan-record draft` shows its text): write "in: <where>", "out: <leaves_out item>" or "no ask: <why>"' % key)
         elif kind == "out" and detail.strip() not in [item.strip() for item in record["leaves_out"]]:
-            faults.append("message %s is out, but leaves_out has no item with this exact text: %s" % (key, detail.strip()))
+            faults.append(quoting("message %s is out, but leaves_out has no item with this exact text" % key, detail.strip()))
         else:
             kinds[kind] += 1
     counts.update(messages=len(owner), unnamed=unnamed, threads=len(set(record["threads"])), **{kind.replace(" ", "_"): n for kind, n in kinds.items()})
@@ -149,7 +156,7 @@ def log(row):
 
 class Parser(argparse.ArgumentParser):
     def error(self, message):
-        log({"ts": stamp(), "outcome": "usage-error", "exit": 2, "faults": [message]})
+        log({"ts": stamp(), "outcome": "usage-error", "exit": 2, "faults": [re.sub(r"(unrecognized arguments|invalid choice|ambiguous option).*", r"\1", message, flags=re.S)]})
         super().error(message)
 
 
@@ -174,8 +181,9 @@ def main():
     try:
         print(check(args.record, counts) if args.command == "check" else draft(args, counts))
     except Refused as error:
-        code, outcome, counts["faults"] = 1, "refused", list(error.args)
-        print("plan-record: refused:", *("- " + fault for fault in error.args), sep="\n", file=sys.stderr)
+        faults = [fault if isinstance(fault, tuple) else (fault, fault) for fault in error.args]
+        code, outcome, counts["faults"] = 1, "refused", [logged for logged, _ in faults]
+        print("plan-record: refused:", *("- " + shown for _, shown in faults), sep="\n", file=sys.stderr)
     log({"ts": now, "command": args.command, "caller": getattr(args, "caller", "shell"), "record": args.record if args.command == "check" else args.plan, "outcome": outcome, "exit": code, **counts,
          "duration_ms": int((time.monotonic() - started) * 1000)})
     return code

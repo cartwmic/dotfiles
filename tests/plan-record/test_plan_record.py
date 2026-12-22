@@ -70,7 +70,7 @@ class PlanRecord(unittest.TestCase):
                 self.refused("no answer for owner message %s" % fx.MOVE, messages={**ALL, fx.MOVE: answer})
 
     def test_an_agents_message_is_not_asked_for_and_cannot_be_named(self):
-        self.refused("no owner message in these threads and this window has the id thread-1@2030-01-01T10:01:00.000Z",
+        self.refused("no owner message in these threads and this window has the id: thread-1@2030-01-01T10:01:00.000Z",
                      messages={**ALL, "thread-1@2030-01-01T10:01:00.000Z": "in: somewhere"})
 
     def test_out_must_name_a_leaves_out_item(self):
@@ -112,6 +112,19 @@ class PlanRecord(unittest.TestCase):
         r = self.run_cmd("check", self.tmp / "gone.json")
         self.assertEqual((r.returncode, "the record cannot be read" in r.stderr), (1, True))
         self.assertIn("the record cannot be read", self.rows()[-1]["faults"][0])
+
+    def test_the_log_never_holds_a_value_from_the_record(self):
+        """A planner can paste an owner's message anywhere in the record. The printed fault shows it; the log does not."""
+        said = "Please move the export first"
+        for change in ({"messages": {**ALL, fx.COLOUR: "out: " + said}}, {"messages": {**ALL, fx.COLOUR: said}}, {"messages": {**ALL, said: "in: x"}},
+                       {"deletes": [said]}, {"leaves_out": [said]}, {"threads": ["thread-1", said]}, {"plan": said}, {"since": said}):
+            with self.subTest(change=change):
+                self.assertEqual(self.check(**change).returncode, 1)
+                self.assertTrue(self.rows()[-1]["faults"])
+                self.assertNotIn(said, self.log.read_text(encoding="utf-8"))
+        for args in ((said,), ("check", "a.json", said)):
+            self.assertEqual(self.run_cmd(*args).returncode, 2)
+            self.assertNotIn(said, self.log.read_text(encoding="utf-8"))
 
     def test_a_call_with_the_wrong_arguments_leaves_a_row_that_says_so(self):
         self.assertEqual(self.run_cmd("check").returncode, 2)
