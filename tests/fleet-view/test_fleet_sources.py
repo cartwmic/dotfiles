@@ -335,6 +335,9 @@ class FleetSourcesPure(unittest.TestCase):
                                   ("stalled-items.ts", "outcome"), ("stalled-items.ts", "action"), ("ask-owner.ts", "outcome")})
         kinds = re.search(r"STALL_FLAG_KINDS = new Set\(\[(.*?)\]\)", (clients / "watchdog-scan.ts").read_text(encoding="utf-8"))[1]
         written |= set(re.findall(r'"([^"]+)"', kinds))
+        # The later check of a relay notice writes its row under the workflow that sent the notice, which can be a watchdog or a steward.
+        settled = re.search(r"const settledAs = (.+);", (clients / "watchdog-scan.ts").read_text(encoding="utf-8"))[1]
+        written |= outcome_words("", 0, settled)
 
         self.assertEqual(written - fs.ROUTINE_OUTCOMES, self.SHOWN_OUTCOMES, "sort each new outcome: routine in fleet_sources.py, or shown here")
         self.assertEqual(fs.ROUTINE_OUTCOMES - written, set(), "a routine outcome that nobody writes")

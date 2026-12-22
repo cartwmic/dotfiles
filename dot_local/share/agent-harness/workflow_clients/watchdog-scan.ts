@@ -812,8 +812,8 @@ export function settleQueuedRelays(now: number, dbPath: string, sqliteBin: strin
       if (state === "open") continue;
       if (read.readError !== undefined) unreadable = read.readError;
       const { workflow, run, stage, route, runOutcome } = row;
-      const outcome = state === "read-error" ? "relay-read-error" : state === "failed" ? "notify-failed" : runOutcome === undefined ? "relay-confirmed" : "run-end-notified";
-      appendWorkflowRow({ workflow, run, stage, outcome, ...(runOutcome === undefined ? { ["ask"]: row["ask"] } : { runOutcome }), route, nonce, waitMs, ...BY_WATCHDOG, ...(detail ? { detail: detail.slice(0, 300) } : {}) });
+      const settledAs = state === "read-error" ? "relay-read-error" : state === "failed" ? "notify-failed" : runOutcome === undefined ? "relay-confirmed" : "run-end-notified";
+      appendWorkflowRow({ workflow, run, stage, outcome: settledAs, ...(runOutcome === undefined ? { ["ask"]: row["ask"] } : { runOutcome }), route, nonce, waitMs, ...BY_WATCHDOG, ...(detail ? { detail: detail.slice(0, 300) } : {}) });
     }
     const queued = lookAtLog();
     return unreadable && relayFaultDue(queued) ? { reason: unreadable, open: [...queued.open.keys()] } : undefined;
