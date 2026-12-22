@@ -44,6 +44,8 @@ ROUTINE_OUTCOMES = frozenset({
     "dedup-skip-untagged", "dedup-unavailable", "owner-lookup-error",
     # The relay's reply could not be read this time: the next scan reads again, and the watchdog reports the fault itself when it lasts.
     "relay-read-error",
+    # The relay had not answered in time. The watchdog settles the notice later: a lost one then gets its own row, which is shown.
+    "relay-queued-timeout",
 })
 QUOTE_CAP = 800  # a first paragraph longer than this is cut after its last full sentence inside it
 LINK_SPAN = re.compile(r"\[[^\]]*\]\([^)]*\)|\S*://\S*")  # a Markdown link or a bare URL: no cut lands inside one

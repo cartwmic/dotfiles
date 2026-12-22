@@ -338,9 +338,18 @@ class FleetSourcesPure(unittest.TestCase):
         # The later check of a relay notice writes its row under the workflow that sent the notice, which can be a watchdog or a steward.
         settled = re.search(r"const settledAs = (.+);", (clients / "watchdog-scan.ts").read_text(encoding="utf-8"))[1]
         written |= outcome_words("", 0, settled)
+        # A notice with no receipt takes its outcome from lostNotice.
+        lost = re.search(r"function lostNotice\(.*?\n}", (clients / "ask-owner.ts").read_text(encoding="utf-8"), re.S)[0]
+        written |= set(re.findall(r'\["([^"]+)", \{', lost))
 
         self.assertEqual(written - fs.ROUTINE_OUTCOMES, self.SHOWN_OUTCOMES, "sort each new outcome: routine in fleet_sources.py, or shown here")
         self.assertEqual(fs.ROUTINE_OUTCOMES - written, set(), "a routine outcome that nobody writes")
+
+    def test_a_late_notice_is_shown_only_when_it_was_lost(self):
+        for settled, shown in (("run-end-notified", []), ("relay-confirmed", []), ("notify-failed", ["notify-failed"])):
+            with self.subTest(settled=settled):
+                rows = [{"utc": NOW_ISO, "workflow": "steward-x", "outcome": outcome, "nonce": "n1"} for outcome in ("relay-queued-timeout", settled)]
+                self.assertEqual([a["outcome"] for a in fs.parse_workflow_alerts([json.dumps(row) for row in rows])], shown)
 
     def test_an_outcome_nobody_has_sorted_is_shown(self):
         rows = [{"utc": NOW_ISO, "workflow": "watchdog-hourly", "outcome": outcome} for outcome in

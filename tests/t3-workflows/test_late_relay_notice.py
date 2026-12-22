@@ -235,14 +235,13 @@ OUTAGE = r"""
 const failedRead = (nonce) => ({...queued(nonce, 0, RUN_END), outcome: 'relay-read-error', loggedBy: 'watchdog'});
 const opened = (nonce, about, failed) => [queued(nonce, 2 * HOUR, about), ...Array(failed).fill(failedRead(nonce))];
 const append = (rows) => fs.appendFileSync(wfLog, rows.map(r => JSON.stringify(r) + '\n').join(''));
-// One scan that cannot read the replies. Its scan row and cards: [the notices it names, crashed runs, a reason in the details, cards, lost notices]; then the new failed reads of each notice.
+// One scan that cannot read the replies: [the notices its row names, crashed runs, a reason in the details, messages to the Coordinator about it, lost notices]; then the new failed reads of each notice.
 const outage = async (nonces) => {
   process.env.WATCHDOG_T3_DB = path.join(tmpRoot, 'no-such.sqlite');
-  asks.length = 0;
-  const before = logRows().length;
+  const [before, sentBefore] = [logRows().length, sends().length];
   const row = await scan();
   const fresh = logRows().slice(before).filter(r => r.outcome === 'relay-read-error');
-  return [[[row.relayUnreadable ?? []].flat().sort(), row.crashedRuns, /cannot read the relay's replies: \S/.test(row.detail), asks.filter(a => a.opts.title.includes('1 crashed run')).length, row.notifyFailures],
+  return [[[row.relayUnreadable ?? []].flat().sort(), row.crashedRuns, /cannot read the relay's replies: \S/.test(row.detail), sends().slice(sentBefore).filter(m => String(m.stdin).includes("a watchdog check does not work: cannot read the relay's replies: ")).length, row.notifyFailures],
     nonces.map(n => fresh.filter(r => r.nonce === n).length)];
 };
 """
