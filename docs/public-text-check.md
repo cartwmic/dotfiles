@@ -25,6 +25,8 @@ The repository is the one the call names, else the git remote of the working fol
 
 Off switch: start the harness with `T3_TEXT_LEAK_OFF="reason"`. Each call it lets through is logged. `PUBLIC_TEXT_SKIP` has no effect here. For a false hit, post the text with `pr-open`, `issue-open` or `gh`, where it works.
 
+To switch it off for good, set `CHECKS = ()` in `hooks/t3_text_gate.py` and apply. A revert is not enough: the installers merge into the live settings files and leave the hook registered, and chezmoi leaves its files in place.
+
 Log: one row per call in `~/.local/state/agent-harness/guard.jsonl` with rule `t3-text-leak` and action `allow`, `refuse`, `error` or `off`. Two false refusals are the number that changes course: fix the pattern, or switch the check off.
 
 To add another check of the same text, write `hooks/t3_text_NAME.py` and add NAME to `CHECKS` in `t3_text_gate.py`, whose header has the contract.

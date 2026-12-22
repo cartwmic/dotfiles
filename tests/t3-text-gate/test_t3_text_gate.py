@@ -251,6 +251,14 @@ class OffSwitch(Gate):
     def test_the_skip_of_the_other_doors_does_not_open_this_one(self):
         self.assertIn("key or token", self.call("codex", "pull_request_respond", {"body": KEY}, PUBLIC_TEXT_SKIP="left over")[0])
 
+    def test_an_empty_list_of_checks_lets_every_harness_send(self):
+        gate = self.hooks / "t3_text_gate.py"
+        gate.write_text(gate.read_text().replace('CHECKS = ("leak",)', "CHECKS = ()"))
+        for harness in self.HARNESSES:
+            tool_name, args = shell_names(harness, "pull_request_respond", {"number": 5, "body": KEY})[0]
+            with self.subTest(harness=harness):
+                self.assertIsNone(self.run_hook(harness, tool_name, args))
+
     def test_a_second_check_is_a_file_and_one_name_with_its_own_switch_and_rows(self):
         gate = self.hooks / "t3_text_gate.py"
         gate.write_text(gate.read_text().replace('CHECKS = ("leak",)', 'CHECKS = ("leak", "header")'))
