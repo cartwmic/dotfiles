@@ -57,12 +57,10 @@ A finding is **blocking** only when it has all four:
 
 - **obligation**: the intent criterion or constraint you can quote, the principle section, or the repo rule it breaks.
 - **evidence**: a file:line, or a run and its result.
-- **consequence**: what someone would hit in ordinary use: at `personal`, ordinary single-user use; at `shared`, ordinary use by the repo's users and by the next person who changes it.
+- **consequence**: what the owner would lose in ordinary use. The rule for what may stop work is in section 12 of `~/.local/share/agent-harness/design-principles.md`.
 - **component**: the part of the system it is in (a module, command or feature), in your own words.
 
 Judge each finding against the change's stated intent and scope. A problem outside it, especially one that existed before the change, is a note that starts "for a follow-up:". It never blocks.
-
-Data loss, corruption or a broken promised outcome in what the change touches or promises always blocks, however narrow the trigger.
 
 A PR description that is hard for a reader with no context to digest, wrong about what the diff does or how it was checked, or carries ledger, plan or task ids, agent bookkeeping or noise is a blocking finding (playbook 5a05bfe8). A "Proven" section written as plain prose stays in the description (playbook f5a367b5); a table in it, and any job id, belong in the agent record. On both desktop profiles a `Decisions:` line in the description is a finding (it belongs in the agent record); only on a machine with no `pr-record` is a `Decisions:` line in the handoff expected. The obligation of this finding is that rule, and its consequence is that a reader of the PR is misled or cannot follow it. A description that says what a script selects ("every", "each", "from N on", "N of M") is checked against the script: a script that selects items prints its selection rule and counts, and the description quotes that output, not a paraphrase. Run the script and compare the quoted rule and counts with what it prints; a paraphrase of a selection is a blocking finding with the same obligation, whether or not it differs from the output. If the script prints no rule, that is a finding too; compare the description with the selecting line in the code.
 
