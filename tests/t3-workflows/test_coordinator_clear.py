@@ -354,8 +354,15 @@ runScenario(async () => {
   const command = (input, from = 120, to = 60, over = {}) => ({ thread: MAIN, type: 'command_execution', status: 'completed', at: when(to), startedAt: when(from), completedAt: when(to), input, ...over });
   const digestRow = (outcome, from = 118, seconds = 40) => ({ cmd: 'coordinator-digest', ts: when(from).slice(0, 19) + 'Z', duration_ms: seconds * 1000, outcome });
   const asks = "/usr/bin/zsh -lc 'coordinator-digest --since \"1 hour ago\"'";
+  // T3's start of the command, so many ms after the second the digest logged.
+  const second = Math.floor(Date.now() / 1000) * 1000 - 120_000;
+  const startsLate = (ms) => command(asks, 120, 60, { startedAt: new Date(second + ms).toISOString() });
+  const at = (row, ms = 0) => ({ ...row, ts: new Date(second + ms).toISOString().slice(0, 19) + 'Z' });
   for (const [name, items, digests, proven] of [
     ['a digest that succeeded in Main', [command(asks)], [digestRow('ok')], true],
+    ['a digest whose command T3 recorded 1.04 s late', [startsLate(1040)], [at(digestRow('ok'))], true],
+    ['a digest that began more than 3 s before the command', [startsLate(3001)], [at(digestRow('ok'))], false],
+    ['a failed digest within those 3 s, and one that succeeded after it', [startsLate(2900)], [at(digestRow('cli-error', 118, 1)), at(digestRow('ok'), 3000)], false],
     ['a failed digest inside a command that succeeded', [command('(coordinator-digest || true)')], [digestRow('cli-error')], false],
     ['a failed digest, and one that succeeded elsewhere meanwhile', [command('(coordinator-digest || true)')], [digestRow('timeout'), digestRow('ok')], false],
     ['a command whose digest logged nothing', [command('false && coordinator-digest; true')], [digestRow('ok', 600)], false],

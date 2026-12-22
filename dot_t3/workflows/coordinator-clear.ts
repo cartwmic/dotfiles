@@ -192,10 +192,10 @@ async function mainGotDigest(noteMs: number): Promise<boolean> {
   if (!commands.length) return false;
   const digests = readRows(process.env.DECISION_CLI_LOG || path.join(path.dirname(workflowLogPath()), "decision-cli.jsonl")).filter((row) => row.cmd === "coordinator-digest");
   return commands.some((command: { startedAt: string; completedAt: string }) => {
-    // The log's `ts` has whole seconds.
+    // The log's `ts` has whole seconds, and T3 can record the command's start a second late (up to 1.04 s in Main's 12 digests of 12-21 December 2026), so a digest up to 3 s earlier is this command's.
     const during = digests.filter((row) => {
       const at = Date.parse(String(row.ts));
-      return at >= noteMs && at + 1000 > Date.parse(command.startedAt) && at + Number(row.duration_ms) <= Date.parse(command.completedAt);
+      return at >= noteMs && at + 3000 > Date.parse(command.startedAt) && at + Number(row.duration_ms) <= Date.parse(command.completedAt);
     });
     return during.length > 0 && during.every((row) => row.outcome === "ok");
   });
