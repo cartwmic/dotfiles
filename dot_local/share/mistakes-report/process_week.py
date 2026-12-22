@@ -71,7 +71,7 @@ WHAT = {
 OUTCOMES = {"refused": "refused", "let-through": "passed", **dict.fromkeys(("counted", "churn", "warn", "critical", "reassess"), "flagged"),
             **dict.fromkeys(("pass", "pass-retry", "pass-vouched", "progress", "clear", "info"), "clean"),
             **dict.fromkeys(("error", "error-let-through", "verify-error-let-through", "uncertain", "over-limit", "invalid-arg"), "")}
-SORTER = "quiet"                                                     # this action sorts; it neither refuses nor flags
+SORTER, STUCK = "quiet", "handoff"                                   # this action sorts silent threads and never refuses; this answer raises a flag: the thread is stuck
 UPKEEP = {"bench", "prepare-rollback", "eval-bridge"}                # not checks
 UNNAMED = {"triage": "watchdog-triage"}                              # an action that can leave its rule out -> the rule
 ANSWERS = {"refused", "flagged", "passed", "clean", "sorted"}
@@ -149,7 +149,7 @@ def pick_check(r):
     elif outcome.startswith("skipped-"):
         kind = "skipped"
     elif action == SORTER and outcome != "error":
-        kind = "sorted"
+        kind = "flagged" if outcome == STUCK else "sorted"
     else:
         kind = OUTCOMES[outcome]
     if kind == "mode" and not mode:
@@ -190,8 +190,8 @@ def pick_land(r):
     if type(positive) is not bool and (positive is not None or (kind, outcome) == HINTS[1]):
         raise ValueError("an answer that does not say whether it flagged")
     result = ""
-    if stage == "result":
-        if action in ("land", "owner-override") and not shared_reader().has_evidence(r):          # the shared reader would leave it out without a word
+    if stage == "result" and action != "review":
+        if not shared_reader().has_evidence(r):          # the shared reader would leave it out without a word
             raise ValueError("a landing without its merge hash, or an override without its card and reason")
         failed = text(r, "failed_stage")
         result = json.dumps({"ts": t.isoformat(), "action": action, "stage": stage, "outcome": outcome, "run": run, "change_id": text(r, "change_id"), "repo": repo, "prs": prs or [],
@@ -487,7 +487,7 @@ def total_cost(costs, wins):
 def guardrails(logs, wins):
     """-> (one row per guardrail and small model that any log names, the cost of all the small models). seen, catches, and samples are what verdict() needs."""
     guard, models, public, samples, land = (logs[key] for key in ("guard", "models", "public", "samples", "land"))
-    this, out = wins["this"], []
+    out = []
 
     def add(name, sources, state, caught=(), flagged=None, passed=None, small=False, sorts="", **extra):
         """sources: the logs that hold its refusals; the first has its rows. state(row) -> (off, answered) for its own rows, else None.
@@ -496,18 +496,22 @@ def guardrails(logs, wins):
         every = [x for rows in seen.values() for x in rows]
         each = small or name == PUBLIC
 
-        def weeks(times, sources):
+        def weeks(times, sources, instead=""):
             cells = {}
             for week, w in wins.items():
                 n, ran = sum(inside(t, w) for t in times), any(ok and inside(t, w) for t, _, ok in every)
                 gap = "" if n or ran else "it gave no answer in that time" if each else "no record before %s" % day(min(every)[0]) if min(every)[0] >= w[1] else ""
-                cells[week] = figure(cell(None if gap else sorts or n, gap), sources, w)
+                cells[week] = figure(cell(None if gap else instead or n, gap), sources, w)
             return cells
         off = [p.where for p in sources[0].parts if seen[p.machine] and seen[p.machine][-1][1]]
-        out.append({"name": name, "what": WHAT.get(name, ""), "small": small, "sorts": bool(sorts), "caught": weeks(caught, sources),
+        out.append({"name": name, "what": WHAT.get(name, ""), "small": small, "sorts": bool(sorts), "caught": weeks(caught, sources, sorts),
                     "flagged": None if flagged is None else weeks(flagged, sources[:1]), "passed": None if passed is None else weeks(passed, sources[:1]),
                     "catches": [*caught, *(flagged or ()), *(passed or ())], "logs": sources, "seen": seen, "each": each, "refusals": [[] for _ in samples.parts], "right": "", "cost": None,
                     "off": "switched off" + ("" if len(off) == sum(map(bool, seen.values())) else " and".join(off)) if off else "", **extra})
+
+    def costs(rows, log, note=""):
+        """What the calls of each week cost. The note holds for both weeks and is said once."""
+        return {week: spent([r.cost for r in rows if inside(r.t, w)], log, w, note if week == "this" else "") for week, w in wins.items()}
 
     # agent-check writes each refusal to both logs. One that has its twin (same rule, time and session) in the small-model log is the same event.
     twins = Counter((r.name, r.t, r.session) for r in models.rows if r.kind == "refused")
@@ -534,16 +538,16 @@ def guardrails(logs, wins):
     called = [r for r in models.rows if r.kind not in ("mode", "skipped")]
     for name, rows in checks.items():
         stop = any(r.action == "stop" for r in rows)
-        mine = [r.cost for r in called if inside(r.t, this) and (r.action == "stop" if stop else r.name == name)]
+        mine = [r for r in called if (r.action == "stop" if stop else r.name == name)]
         add(name, [models, guard], lambda r, n=name: (r.off, r.kind in ANSWERS) if r.name == n else None, *([r.t for r in rows if r.kind == kind] for kind in ("refused", "flagged", "passed")),
-            small=True, refusals=[[r.t for r in rows if r.kind == "refused" and (r.name, r.t, r.session) in mine] for mine in held], sorts="it sorts, it does not refuse" if any(r.kind == "sorted" for r in rows) else "", cost=spent(mine, models, this, "shared by all the reply checks" if stop else ""))
+            small=True, refusals=[[r.t for r in rows if r.kind == "refused" and (r.name, r.t, r.session) in mine] for mine in held], sorts="it sorts, it does not refuse" if any(r.action == SORTER for r in rows) else "", cost=costs(mine, models, "shared by all the reply checks" if stop else ""))
 
     asked = [r for r in land.rows if (r.kind, r.outcome) in HINTS]
     if asked:                                                          # land wrote a ruling on each flag; the review command writes the flag itself, in its hint row
         flags = {(r.repo, r.pr, r.run, r.id): r.t for r in reversed(land.rows) if r.kind == "flag-ruling/review"}
         cut = any(r.kind == "land/flag" and r.cost is None and wins["last"][0] <= r.t for r in asked)      # a copy without prices has no rulings either
         add(FLAGGER, [land], lambda r: (False, True) if (r.kind, r.outcome) in HINTS else None, flagged=None if cut else [*flags.values(), *(r.t for r in asked if r.positive)], small=True,
-            cost=spent([r.cost for r in asked if inside(r.t, this)], land, this), right="not measured")
+            cost=costs(asked, land), right="not measured")
 
     for row in out:
         got = {}                                                       # the newest sample on each machine, chosen before a shared one is counted once
@@ -557,7 +561,7 @@ def guardrails(logs, wins):
         row["catches"] += sum(held, [])
         row["refusals"] = [logged + sampled for logged, sampled in zip(row["refusals"], held)]
     if samples.rows:
-        add(GRADER, [samples], lambda r: (False, True), small=True, sorts="it grades, it does not refuse", cost=spent([r.cost for r in samples.rows if inside(r.t, this)], samples, this))
+        add(GRADER, [samples], lambda r: (False, True), small=True, sorts="it grades, it does not refuse", cost=costs(samples.rows, samples))
     count = lambda c: c["value"] if isinstance(c["value"], int) else 0  # noqa: E731
     return sorted(out, key=lambda r: (-count(r["caught"]["this"]), -count(r["caught"]["last"]), r["name"])), total_cost([(models, called), (samples, samples.rows), (land, asked)], wins)
 
@@ -693,20 +697,20 @@ def both_weeks(weeks):
     if weeks is None:
         return "not measured"
     this, last = show(weeks["this"]), show(weeks["last"])
-    return this if weeks["this"]["gap"] and this == last or isinstance(weeks["this"]["value"], str) else '%s<br><span class="small">last week:</span> %s' % (this, last)
+    return this if weeks["this"]["gap"] and this == last else '%s<br><span class="small">last week:</span> %s' % (this, last)
 
 
 def guard_table(rows, small):
     out = ['<div class="wrap"><table><tr><th>Guardrail</th><th>Refused</th>%s<th>Let through</th>%s</tr>'
-           % (("<th>Flags sent for review</th>", "<th>How many refusals were right</th><th>Estimated cost this week</th>") if small else ("", ""))]
+           % (("<th>Flags sent for review</th>", "<th>How many refusals were right</th><th>Estimated cost</th>") if small else ("", ""))]
     for r in rows:
         name = "%s<code>%s</code>%s" % ("%s<br>" % escape(r["what"][0].upper() + r["what"][1:]) if r["what"] else "", escape(r["name"]), " · " + escape(r["off"]) if r["off"] else "")
-        cells = [name, both_weeks(r["caught"])]
+        cells = [name, show(r["caught"]["this"]) if r["sorts"] else both_weeks(r["caught"])]
         if small:
-            cells += [both_weeks(r["flagged"])] if not r["sorts"] else ["—"]
+            cells += ["—" if r["sorts"] and r["flagged"] is None else both_weeks(r["flagged"])]
         cells += [both_weeks(r["passed"])] if not r["sorts"] else ["—"]
         if small:
-            cells += [escape(r["right"] or "no sample"), show(r["cost"])]
+            cells += [escape(r["right"] or "no sample"), both_weeks(r["cost"])]
         out.append("<tr>%s</tr>" % "".join("<td>%s</td>" % c for c in cells))
     return "".join(out) + "</table></div>"
 

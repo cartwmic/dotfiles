@@ -329,12 +329,12 @@ class NewMergeToolTest(unittest.TestCase):
                  review(at(1), "abstain", "v1", 7, stage="hint"), {k: v for k, v in review(at(1), "abstain", "v1", 7, stage="hint", reason="oversized", hunks=["a.py"]).items() if k not in ("positive", "cost_usd")}]
         p, _ = section({"land": [*self.OLD, *hints]})
         row = rail(p, pw.FLAGGER)
-        self.assertEqual((counts(p, pw.FLAGGER), row["cost"], row["right"]), ((0, 1, None), pw.cell("$0.50"), "not measured"))
+        self.assertEqual((counts(p, pw.FLAGGER), row["cost"]["this"], row["right"]), ((0, 1, None), pw.cell("$0.50"), "not measured"))
         self.assertEqual(change(p, "Cost of the small models")["this"]["value"], "$0.50")
         p, _ = section({**full_logs(), "land": full_logs()["land"] + hints})
-        self.assertEqual((counts(p, pw.FLAGGER), rail(p, pw.FLAGGER)["cost"], rail(p, pw.FLAGGER)["right"]), ((0, 2, None), pw.cell("$1.00"), "not measured"))
+        self.assertEqual((counts(p, pw.FLAGGER), rail(p, pw.FLAGGER)["cost"]["this"], rail(p, pw.FLAGGER)["right"]), ((0, 2, None), pw.cell("$1.00"), "not measured"))
         p, _ = section({"land": [*self.OLD, review(at(1), "checked", "v1", 7, stage="hint")]})
-        self.assertEqual(rail(p, pw.FLAGGER)["cost"]["gap"], "no price logged for 1 call")      # the command writes 0 when it has no price
+        self.assertEqual(rail(p, pw.FLAGGER)["cost"]["this"]["gap"], "no price logged for 1 call")      # the command writes 0 when it has no price
 
     def test_a_row_without_what_it_counts_by_is_skipped(self):
         for row in (review(at(1), "recorded", "v1", 7), review(at(1), "recorded", "v1", 7, 1.5), review(at(1), "recorded", "v1", None, 1), review(at(1), "written", "v1", 7, 1), review(at(1), "looked", "v1", 7, stage="hint"),
@@ -375,7 +375,7 @@ class GapTest(unittest.TestCase):
         logs = full_logs()
         del logs["models"]
         row = rail(section(logs)[0], "unverified-assertion")
-        self.assertEqual((row["caught"]["this"]["value"], row["small"], row["cost"]["value"], row["flagged"]["this"]["value"]), (1, True, None, None))
+        self.assertEqual((row["caught"]["this"]["value"], row["small"], row["cost"]["this"]["value"], row["flagged"]["this"]["value"]), (1, True, None, None))
 
     def test_a_broken_line_is_counted_and_the_rest_still_read(self):
         logs = full_logs()
@@ -424,11 +424,11 @@ class GuardrailTest(unittest.TestCase):
         row = rail(self.p, "unverified-assertion")
         self.assertEqual(row["caught"]["this"]["value"], 1)                                        # in both logs, counted once
         self.assertEqual(sum(r["name"] == "unverified-assertion" for r in self.p["guardrails"]), 1)
-        self.assertEqual((row["right"], row["cost"]), ("10 of 40, from 7 Nov to 14 Nov", pw.cell("$0.25", note="shared by all the reply checks")))
+        self.assertEqual((row["right"], row["cost"]["this"]), ("10 of 40, from 7 Nov to 14 Nov", pw.cell("$0.25", note="shared by all the reply checks")))
         self.assertEqual(rail(self.p, "unlinked-report")["off"], "switched off")
         self.assertEqual(rail(self.p, "quiet-judge")["caught"]["this"]["value"], "it sorts, it does not refuse")
         flagger = rail(self.p, pw.FLAGGER)
-        self.assertEqual((counts(self.p, pw.FLAGGER), flagger["right"], flagger["cost"]["value"]), ((0, 1, None), "not measured", "$0.50"))
+        self.assertEqual((counts(self.p, pw.FLAGGER), flagger["right"], flagger["cost"]["this"]["value"]), ((0, 1, None), "not measured", "$0.50"))
         self.assertNotIn("all", [r["name"] for r in self.p["guardrails"]])
 
     def test_every_outcome_the_small_models_log_has_its_own_count(self):
@@ -439,11 +439,29 @@ class GuardrailTest(unittest.TestCase):
         self.assertEqual({r["name"]: counts(p, r["name"]) for r in p["guardrails"]}, {"a": (1, 2, 1), "churn-judge": (0, 1, 0), "watchdog-triage": (0, 2, 0),
                                                                                        "pragmatism": (0, 1, 0), "intent-preservation": (1, 1, 0)})
 
+    def test_the_sorter_of_silent_threads_shows_how_many_it_called_stuck(self):
+        p, html = section({"models": [check(at(20), "quiet", "quiet-judge", "done"), check(at(9), "quiet", "quiet-judge", "handoff"),
+                                      *(check(at(2, i), "quiet", "quiet-judge", outcome) for i, outcome in enumerate(("handoff", "handoff", "done", "waiting", "unclear", "error")))]})
+        row = rail(p, "quiet-judge")
+        self.assertEqual((row["flagged"], row["caught"]["this"]["value"]), ({"this": pw.cell(2), "last": pw.cell(1)}, "it sorts, it does not refuse"))
+        self.assertIn('<td>it sorts, it does not refuse</td><td>2<br><span class="small">last week:</span> 1</td><td>—</td>', html)
+        only = section({"models": [check(at(d), "quiet", "quiet-judge", "handoff") for d in (20, 9, 2)]})[0]        # a week of nothing but stuck threads is still sorting
+        self.assertEqual((rail(only, "quiet-judge")["caught"]["this"]["value"], only["proposed"]), ("it sorts, it does not refuse", []))
+
+    def test_the_cost_of_each_small_model_is_shown_for_both_weeks(self):
+        p, html = section({"models": [check(at(20), "stop", "a", "pass"), check(at(9), "stop", "a", "pass", 0.5), check(at(2), "stop", "a", "pass", 0.25)],
+                           "samples": [sample(at(20), "a", 40, 0.9), {**sample(at(9), "a", 40, 0.9), "cost_usd": 0.75}, {**sample(at(2), "a", 40, 0.9), "cost_usd": 1}],
+                           "land": [land(at(20), "load", "ok", "r0", 1), *(review(at(d), "checked", "v%d" % d, 7, stage="hint", cost_usd=cost) for d, cost in ((9, 2), (2, 3)))]})
+        for name, note, this, last in (("a", "shared by all the reply checks", "$0.25", "$0.50"), (pw.GRADER, "", "$1.00", "$0.75"), (pw.FLAGGER, "", "$3.00", "$2.00")):
+            self.assertEqual(rail(p, name)["cost"], {"this": pw.cell(this, note=note), "last": pw.cell(last)}, name)
+        self.assertIn('<td>$3.00<br><span class="small">last week:</span> $2.00</td>', html)
+        self.assertIn("<th>Estimated cost</th>", html)
+
     def test_a_switch_is_read_and_never_counted_as_a_check(self):
         logs = full_logs()
         logs["models"].append(check(at(0, -2), "mode", "unverified-assertion", "mode-updated", 5, "off"))
         p, html = section(logs)
-        self.assertEqual((rail(p, "unverified-assertion")["off"], proposed(p), rail(p, "unverified-assertion")["cost"]["value"]), ("switched off", [], "$0.25"))
+        self.assertEqual((rail(p, "unverified-assertion")["off"], proposed(p), rail(p, "unverified-assertion")["cost"]["this"]["value"]), ("switched off", [], "$0.25"))
         self.assertEqual(change(p, "Cost of the small models")["this"]["value"], "$0.76")          # 0.25 + 0.01 and 0 of checks, 0.50 of the flagger, 0.004 of samples
         self.assertIn("unverified-assertion</code> · switched off", html)
         logs["models"].append(check(at(0, -1), "mode", "unverified-assertion", "mode-reset", 0, "once"))
@@ -461,15 +479,15 @@ class GuardrailTest(unittest.TestCase):
         one, two = check(at(1), "intent", "a", "pass", 0.25), check(at(1), "intent", "a", "pass", None)
         del two["cost_usd"]
         p, html = section({"models": [two]})
-        self.assertEqual(rail(p, "a")["cost"], pw.cell(gap="no price logged for 1 call"))
+        self.assertEqual(rail(p, "a")["cost"]["this"], pw.cell(gap="no price logged for 1 call"))
         self.assertIn("no price logged for 1 call", change(p, "Cost of the small models")["this"]["gap"])
         self.assertNotIn("$0.00", html)
         p, html = section({"models": [check(at(8), "intent", "a", "pass"), one, two, two]})
-        self.assertEqual(rail(p, "a")["cost"], pw.cell("$0.25", note="2 calls had no price"))
+        self.assertEqual(rail(p, "a")["cost"]["this"], pw.cell("$0.25", note="2 calls had no price"))
         self.assertIn("the small-model log: 2 calls had no price", change(p, "Cost of the small models")["this"]["note"])
         self.assertIn("Estimated cost", html)
         p, _ = section({"models": [one]})
-        self.assertEqual(rail(p, "a")["cost"], pw.cell("$0.25", note="since 14 Nov, when this log starts"))       # a log that starts in the week gives part of the total
+        self.assertEqual(rail(p, "a")["cost"]["this"], pw.cell("$0.25", note="since 14 Nov, when this log starts"))       # a log that starts in the week gives part of the total
         self.assertIn("not all of it: the small-model log: since 14 Nov, when this log starts", change(p, "Cost of the small models")["this"]["note"])
 
 
@@ -782,14 +800,14 @@ class FormTest(unittest.TestCase):
         switch, skipped = check(at(1), "mode", "a", "mode-updated", 0, "off"), check(at(1), "stop", "a", "skipped-off", 0, "off")
         call = check(at(1), "stop", "a", "pass", None)
         p, html = section({"models": [check(at(8), "stop", "a", "pass"), switch, skipped, call]})
-        self.assertEqual((rail(p, "a")["cost"]["gap"], change(p, "Cost of the small models")["this"]["value"]), ("no price logged for 1 call", None))
+        self.assertEqual((rail(p, "a")["cost"]["this"]["gap"], change(p, "Cost of the small models")["this"]["value"]), ("no price logged for 1 call", None))
         self.assertNotIn("$0.00", html.split("What each guardrail")[0].split("Last week")[0])
         p, _ = section({"models": [check(at(20), "stop", "a", "pass"), check(at(8), "stop", "a", "pass"), switch, skipped]})
         self.assertEqual((rail(p, "a")["caught"]["this"]["gap"], rail(p, "a")["caught"]["last"]), ("it gave no answer in that time", pw.cell(0)))       # off for the week is not "refused nothing"
 
     def test_a_small_amount_is_not_shown_as_nothing(self):
         for cost, shown in ((0.004, "under $0.01"), (0.0099, "under $0.01"), (0.01, "$0.01"), (0, "$0.00")):
-            self.assertEqual(rail(section({"models": [check(at(8), "stop", "a", "pass"), check(at(1), "stop", "a", "pass", cost)]})[0], "a")["cost"]["value"], shown)
+            self.assertEqual(rail(section({"models": [check(at(8), "stop", "a", "pass"), check(at(1), "stop", "a", "pass", cost)]})[0], "a")["cost"]["this"]["value"], shown)
 
     def test_a_zero_from_a_stale_copy_is_not_a_zero(self):
         logs = {"guard": [refuse(at(40), "stash"), refuse(at(9), "apply"), refuse(at(5), "poll")]}
@@ -830,15 +848,15 @@ class TwoMachinesTest(unittest.TestCase):
         self.assertEqual([change(p, "PRs merged by land")[w] for w in ("this", "last")], [pw.cell(3), pw.cell(1)])
         self.assertEqual(change(p, "Tries at landing that were refused")["this"], pw.cell(2))
         self.assertEqual([rail(p, n)["caught"]["this"] for n in ("apply", "unverified-assertion", pw.PUBLIC)], [pw.cell(2)] * 3)
-        self.assertEqual(rail(p, "unverified-assertion")["cost"], pw.cell("$0.75", note="shared by all the reply checks"))
-        self.assertEqual(rail(p, pw.FLAGGER)["cost"]["value"], "$0.75")
+        self.assertEqual(rail(p, "unverified-assertion")["cost"]["this"], pw.cell("$0.75", note="shared by all the reply checks"))
+        self.assertEqual(rail(p, pw.FLAGGER)["cost"]["this"]["value"], "$0.75")
         self.assertEqual(rail(p, "unverified-assertion")["right"], "10 of 40, from 7 Nov to 14 Nov on the pod; 5 of 10, from 7 Nov to 14 Nov on omarchy")
         self.assertNotIn("only</span>", html)
         self.assertEqual(p["missing"], [])
         self.assertIn("The logs of the pod run up to 10 min ago. The logs of omarchy run up to 7 h ago.", html)
         same, _ = section(logs, copy=logs, copy_clock=at(0))
         numbers = lambda p: ([weeks[w]["value"] for _, _, weeks in p["changes"] for w in weeks],  # noqa: E731
-                             [(r["name"], [c and [x["value"] for x in c.values()] for c in (r["caught"], r["flagged"], r["passed"])], r["cost"] and r["cost"]["value"]) for r in p["guardrails"]])
+                             [(r["name"], [c and [x["value"] for x in c.values()] for c in (r["caught"], r["flagged"], r["passed"])], r["cost"] and [x["value"] for x in r["cost"].values()]) for r in p["guardrails"]])
         self.assertEqual(numbers(same), numbers(alone))
 
     def test_equal_rows_within_one_file_are_all_kept(self):
@@ -855,7 +873,7 @@ class TwoMachinesTest(unittest.TestCase):
         for pod, copy in ((full, cut), (cut, full)):
             p = section({"land": pod}, copy={"land": copy})[0]
             row = rail(p, "land-flagger")
-            self.assertEqual((row["flagged"]["this"], row["cost"], change(p, "Tries at landing that were refused")["this"]), (pw.cell(1), pw.cell("$1.00"), pw.cell(1)))
+            self.assertEqual((row["flagged"]["this"], row["cost"]["this"], change(p, "Tries at landing that were refused")["this"]), (pw.cell(1), pw.cell("$1.00"), pw.cell(1)))
 
     def test_two_events_that_look_alike_on_two_machines_are_two(self):
         """The public-text log has no ids and its time has no fraction: here only a field the page does not use tells the two apart."""
@@ -867,7 +885,7 @@ class TwoMachinesTest(unittest.TestCase):
             logs = {**full_logs(), key: [json.dumps(dict(reversed(r.items()))) + "\n" for r in rows]}
             p, _ = section(full_logs(), copy=logs, copy_clock=at(0))
             alone, _ = section(full_logs())
-            self.assertEqual([(counts(p, r["name"]), r["cost"] and r["cost"]["value"]) for r in p["guardrails"]], [(counts(alone, r["name"]), r["cost"] and r["cost"]["value"]) for r in alone["guardrails"]], key)
+            self.assertEqual([(counts(p, r["name"]), r["cost"] and [x["value"] for x in r["cost"].values()]) for r in p["guardrails"]], [(counts(alone, r["name"]), r["cost"] and [x["value"] for x in r["cost"].values()]) for r in alone["guardrails"]], key)
         one = {**check(at(1), "stop", "a", "refused"), "action_id": "7"}
         self.assertEqual(rail(section({"models": [one]}, copy={"models": [{**one, "extra": 1}]})[0], "a")["caught"]["this"]["value"], 1)
 
@@ -891,7 +909,7 @@ class TwoMachinesTest(unittest.TestCase):
         self.assertEqual(len(p["missing"]), 4)
         self.assertEqual(change(p, "PRs merged by land")["this"], pw.cell(2, note="the pod only"))
         self.assertEqual(rail(p, "apply")["caught"]["this"], pw.cell(1, note="the pod only"))
-        self.assertEqual(rail(p, pw.FLAGGER)["cost"], pw.cell("$0.50", note="the pod only"))
+        self.assertEqual(rail(p, pw.FLAGGER)["cost"]["this"], pw.cell("$0.50", note="the pod only"))
         self.assertIn("the landing log: the pod only", change(p, "Cost of the small models")["this"]["note"])
         self.assertNotIn("stash", [n for n, _ in p["proposed"]])              # omarchy may have caught some: no proposal from half the picture
         self.assertIn("omarchy: not read", html)
@@ -904,9 +922,9 @@ class TwoMachinesTest(unittest.TestCase):
         p, html = section(own, copy={**own, "land": cut}, copy_clock=at(0))
         for label in ("PRs merged by land", "PRs merged by the owner's override", "Review rounds per merged PR", "Time to merge", "Tries at landing that were refused", "— " + pw.STAGES["review"]):
             self.assertEqual([change(p, label)[w]["value"] for w in ("this", "last")], [change(whole, label)[w]["value"] for w in ("this", "last")], label)
-        self.assertEqual((rail(p, pw.FLAGGER)["cost"]["gap"], rail(p, pw.FLAGGER)["flagged"]), ("no price logged for 1 call", None))              # not measured, never $0 and 0
+        self.assertEqual((rail(p, pw.FLAGGER)["cost"]["this"]["gap"], rail(p, pw.FLAGGER)["flagged"]), ("no price logged for 1 call", None))              # not measured, never $0 and 0
         p, _ = section(full_logs(), copy={**full_logs(), "land": [{**r, "run": "c" + r["run"]} for r in cut]}, copy_clock=at(0))
-        self.assertEqual((rail(p, pw.FLAGGER)["flagged"], rail(p, pw.FLAGGER)["cost"]), (None, pw.cell("$0.50", note="1 call had no price")))
+        self.assertEqual((rail(p, pw.FLAGGER)["flagged"], rail(p, pw.FLAGGER)["cost"]["this"]), (None, pw.cell("$0.50", note="1 call had no price")))
 
     def test_refusals_with_no_stage_or_another_one_read_plainly(self):
         logs = full_logs()
