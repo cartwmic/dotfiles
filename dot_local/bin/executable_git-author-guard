@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Pre-push guard: refuse to push commits with a blank author/committer name
-# or a placeholder email (t@e.x, *@example.*, *.invalid, t@t).
+# or a placeholder email: t@e.x, *@example.*, *.invalid, or no dot after the @
+# (t@t, proof@local). *@localhost passes: agents and tests use it on purpose.
 # Depends on `agent-refuse` (same bin dir) to log each refusal to guard.jsonl and exit 1.
 # Installed as a config-based hook (git >= 2.5x):
 #   git config hook.authorguard.event pre-push
@@ -10,14 +11,14 @@
 # shared .git/config, so every StoryCraft worktree committed as "t <t@e.x>".
 set -euo pipefail
 
-bad_email_re='^(t@e\.x|t@t|.*@example\.(com|org|net)|.*\.invalid)$'
+bad_email_re='^(t@e\.x|.*@[^.@]*|.*@example\.(com|org|net)|.*\.invalid)$'
 fail=0
 
 check_ident() { # $1 label, $2 name, $3 email, $4 where
   if [[ -z "${2// /}" || "$2" == "t" ]]; then
     echo "git-author-guard: $4: $1 name is blank or a placeholder ('$2')" >&2; fail=1
   fi
-  if [[ "$3" =~ $bad_email_re ]]; then
+  if [[ "$3" =~ $bad_email_re && "$3" != *@localhost ]]; then
     echo "git-author-guard: $4: $1 email is a placeholder ($3)" >&2; fail=1
   fi
 }
@@ -34,10 +35,12 @@ done
 
 if (( fail )); then
   cat >&2 <<'EOF'
-git-author-guard: push refused. Fix the identity, then amend or recommit the
-new commits (they are not on the remote yet, so no force push is needed):
+git-author-guard: push refused. Fix the identity, then the new commits:
   git config --unset user.email; git config --unset user.name   # drop a repo-level override
   git commit --amend --reset-author --no-edit                   # for the last commit
+  git rebase origin/main --exec 'git commit --amend --reset-author --no-edit'   # for several commits
+The rebase rewrites every commit since origin/main and makes you their author.
+If the branch was pushed before, a rebase needs: git push --force-with-lease
 Never run plain `git config user.*` in a shared repo or worktree; use `git -c user.name=... -c user.email=...` for test commits.
 EOF
   PATH="${0%/*}:$PATH" exec agent-refuse git-author-guard placeholder-author 1 "push refused: a new commit has a blank or placeholder author or committer"
