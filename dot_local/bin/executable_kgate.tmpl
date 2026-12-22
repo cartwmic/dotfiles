@@ -36,7 +36,7 @@ Contract
   no host socket; every container has a disk request and limit, and the data root's sizeLimit is the job's ephemeral_storage_limit, default 24Gi/40Gi with docker) and the job container, which stays unprivileged and keeps /cache, gets DOCKER_HOST. The pod runs in the
   `kgate-docker` PriorityClass and counts against the `kgate-docker` quota; priority_class together with docker is refused.
   A sidecar that does not become ready is exit 69 with its log tail and CMD not run. A sidecar that dies after CMD started
-  leaves CMD's exit code alone, prints a note and records `docker_sidecar`; `docker_peak` is its peak memory. Docs: "Docker jobs".
+  leaves CMD's exit code alone, prints a note and records `docker_sidecar`; `docker_peak` is its peak memory, `docker_disk_write_bytes` what it wrote to disk. Docs: "Docker jobs".
 - Exit status: CMD's own exit code when CMD ran to its end. 64 for a bad command line, or a CMD element that names a local file outside the worktree (the pod would not have it; nothing is submitted). 69 when the job could not
   start or finish on the cluster: unreachable, bad or missing profile, secret unreadable, pod never started, tree hash
   differs, tool version differs, the connection to a started pod was lost. 75 when the pod was still Unschedulable (PodScheduled=False)
@@ -180,6 +180,9 @@ SCOPED_QUOTAS = {DOCKER_CLASS: DOCKER_CLASS}
 # A sidecar's own peak memory, read inside it after CMD ends: /sys/fs/cgroup is the sidecar's own cgroup, so its memory.peak counts everything in it (for dind, every container the job ran: see
 # DOCKER_SIDECAR_COMMAND). $1 is the cgroup mount, for the tests.
 SIDECAR_PEAK_SH = 'root=${1:-/sys/fs/cgroup}; cat "$root/memory.peak" 2>/dev/null || cat "$root/memory.current" 2>/dev/null'
+# The io.stat lines of the sidecar's own cgroup, read the same way, without the devices that are layers on a disk (real_disk says why). $2 is the kernel's list of block devices, for the tests.
+SIDECAR_DISK_SH = ('while read -r dev rest; do case "$(readlink "${2:-/sys/dev/block}/$dev")" in */devices/virtual/*) ;; *) echo "$dev $rest";; esac; done '
+                   '< "${1:-/sys/fs/cgroup}/io.stat" 2>/dev/null')
 # What starts the dind sidecar: its own cgroup is bind-mounted over /sys/fs/cgroup, in a private mount namespace, before the image's entrypoint runs. The sidecar is privileged, so it shares
 # the NODE's cgroup namespace, and the image's `dind` script then works on the node's root cgroup: it makes /init there, moves the root's processes into it, and writes the root's
 # subtree_control, and dockerd (cgroupfs driver) puts every container under /docker/<id> of the node root: outside the pod, so outside its memory limit and `docker_peak`. With the
@@ -2931,6 +2934,13 @@ class Job:
             self.rec[SIDECARS[self.sidecar]["peak"]] = int(value)
             self.note("peak %s %s cgroup" % (self.sidecar, value))
 
+    def docker_disk(self):
+        """The bytes the Docker daemon and its containers wrote to disk, read after CMD ends: the job container's own count does not hold them. Best effort, like sidecar_peak."""
+        read = self.cluster.run(["exec", self.pod, "-c", "dind", "--", "sh", "-c", SIDECAR_DISK_SH])
+        if read.returncode == 0:
+            self.rec["docker_disk_write_bytes"] = disk_write_bytes(read.stdout.decode(errors="replace"), lambda dev: True)
+            self.note("disk dind %d bytes written" % self.rec["docker_disk_write_bytes"])
+
     def sidecar_cpu(self):
         """CPU time of the sidecar's own cgroup (cpu.stat usage_usec), read after CMD ends. Best effort: null in the record when it cannot be read."""
         read = self.cluster.run(["exec", self.pod, "-c", "mssql", "--", "sh", "-c", "cat /sys/fs/cgroup/cpu.stat 2>/dev/null"])
@@ -3132,6 +3142,8 @@ class Job:
         restarted = self.sidecar == "dind" and "running" in seen and self.docker_ended(seen)   # a job whose CMD never started has no daemon death to report
         if self.sidecar and not restarted:   # after a restart the cgroup is the new container's, and its peak says nothing about the job
             self.sidecar_peak()
+            if self.sidecar == "dind":
+                self.docker_disk()
         if self.mssql:
             self.sidecar_cpu()
         self.rec["ran"] = self.rec["ran"] or "running" in seen     # CMD started in some attempt
@@ -3680,8 +3692,15 @@ def report_row(key, recs):
     }
 
 
+def report_node(rec):
+    """The machine of a homelab job, since those differ in speed; "other" for any machine of a kubectl cluster. A record from before the `cluster` key is the homelab's."""
+    if rec.get("node") is None:
+        return "unplaced"
+    return rec["node"] if rec.get("cluster", "homelab") == "homelab" else "other"
+
+
 def report_rows(records, now, days, repo=None):
-    """One row per (repo, command, node class) for jobs started in the last `days` days. Rows over REPORT_SLOW_WALL_S come
+    """One row per (repo, command, report_node) for jobs started in the last `days` days. Rows over REPORT_SLOW_WALL_S come
     first, then the rest; within each, the most total wall time first, so a gate that runs often outranks a one-off."""
     since = now - datetime.timedelta(days=days)
     groups = {}
@@ -3689,7 +3708,7 @@ def report_rows(records, now, days, repo=None):
         when = report_when(rec)
         if when is None or when < since or (repo is not None and rec.get("repo") != repo):
             continue
-        key = (rec.get("repo") or "(no repo)", report_command(rec.get("cmd") or ""), rec.get("node") or "unplaced")   # by machine: they differ in speed
+        key = (rec.get("repo") or "(no repo)", report_command(rec.get("cmd") or ""), report_node(rec))
         groups.setdefault(key, []).append(rec)
     rows = [report_row(key, recs) for key, recs in groups.items()]
     rows.sort(key=lambda r: (not r["slow"], -(r["total_wall_s"] or 0), r["repo"], r["cmd"], r["node"]))
@@ -3731,7 +3750,7 @@ def report_text(rows, since, days, repo, jobs, bad, path, top=None):
     if len(shown) < len(rows):
         out.append("%d more rows not shown; --all lists every row" % (len(rows) - len(shown)))
     out += ["",
-            "node: the machine the jobs ran on; unplaced = the job never got one.",
+            "node: the homelab machine the jobs ran on; other = any machine of another cluster; unplaced = the job never got one.",
             "not run: exit 69 or 75, or killed (137, 143). Timings, CPU and memory use only the jobs that ran.",
             "wall = duration_s - pod_start_s; med = median; p90 = nearest rank (nine runs in ten finish within it); total h = all wall time.",
             "cpu-s and cores use only records that have cpu_usec. cores used = CPU-s / run_s over those jobs; cores asked = median cpu request.",

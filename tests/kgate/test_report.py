@@ -93,6 +93,13 @@ class ReportRows(unittest.TestCase):
         self.assertIsNone(r["wall_median_s"])
         self.assertFalse(r["slow"])
 
+    def test_only_the_homelab_has_a_row_for_each_machine(self):
+        def rec(node, **kw):
+            return dict(quick("make gate", "r", node, 60), **kw)
+        rows = K.report_rows([rec("a", cluster="homelab"), rec("b", cluster="homelab"), rec("b"), rec(None, cluster="homelab"),   # the third is from before the `cluster` key
+                              rec("c", cluster="work"), rec("d", cluster="work"), rec(None, cluster="work")], NOW, 7)
+        self.assertEqual({r["node"]: r["runs"] for r in rows}, {"a": 1, "b": 2, "other": 2, "unplaced": 2})
+
     def test_slow_rows_come_first_then_most_total_wall(self):
         rows = K.report_rows(fixture_records(), NOW, 7)
         self.assertEqual([(r["node"], r["slow"]) for r in rows],

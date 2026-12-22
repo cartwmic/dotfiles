@@ -248,6 +248,15 @@ class SidecarPeak(unittest.TestCase):
     def test_nothing_readable_prints_nothing(self):
         self.assertEqual(self.read({}), "")
 
+    def test_the_disk_lines_leave_out_the_layers_on_a_disk_and_nothing_is_not_zero(self):
+        with tempfile.TemporaryDirectory() as d:
+            for dev, at in (("8:0", "pci0/block/sda"), ("253:0", "virtual/block/dm-0")):
+                Path(d, dev).symlink_to("../../devices/" + at)
+            Path(d, "io.stat").write_text("8:0 rbytes=1 wbytes=700 rios=1\n253:0 rbytes=1 wbytes=700 rios=1\n9:9 wbytes=5\n7:1\n")
+            run = lambda root: subprocess.run(["sh", "-c", K.SIDECAR_DISK_SH, "sh", root, d], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            self.assertEqual(K.disk_write_bytes(run(d).stdout.decode(), lambda dev: True), 705, "a device the kernel does not list counts as a disk")
+            self.assertNotEqual(run(d + "/none").returncode, 0)
+
 
 class DockerJobs(unittest.TestCase):
     """One Docker job from the client to its exit, against the fake cluster."""
@@ -297,6 +306,7 @@ class DockerJobs(unittest.TestCase):
         self.assertIn("peak dind 734003200 cgroup", done.stdout)
         rec = self.records()[-1]
         self.assertEqual((rec["exit"], rec["services"], rec["priority_class"], rec["docker_peak"]), (0, ["docker"], "kgate-docker", 734003200))
+        self.assertEqual(rec["docker_disk_write_bytes"], 5 << 30, "the daemon's own count: the job container's does not hold it")
         self.assertNotIn("docker_sidecar", rec)
         self.assertNotIn("restarted", done.stdout)
         calls = [c["kubectl"] for c in self.calls() if "kubectl" in c and c["kubectl"][0] == "exec"]
@@ -331,6 +341,7 @@ class DockerJobs(unittest.TestCase):
         rec = self.records()[-1]
         self.assertEqual((rec["exit"], rec["reason"], rec["ran"], rec["docker_sidecar"]), (3, None, True, {"restarts": 1, "exit": 137, "reason": "OOMKilled"}))
         self.assertNotIn("docker_peak", rec, "the cgroup the peak is read from is the new container's: unknown, not a small number")
+        self.assertNotIn("docker_disk_write_bytes", rec)
         logs = [c["kubectl"] for c in self.calls() if c.get("kubectl", [""])[0] == "logs"]
         self.assertTrue(logs and "--previous" in logs[0], "the log of the container that died")
 

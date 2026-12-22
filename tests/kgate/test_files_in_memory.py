@@ -30,7 +30,8 @@ def space(blocks, free, size=4096):
 @contextlib.contextmanager
 def small_space(where, mib=16):
     """(a folder that is a real small memory space, its MiB): a tmpfs in a mount namespace of its own (seen from here through /proc), else one that sudo mounts, else, in a kgate
-    pod, which may mount nothing, the pod's own /dev/shm."""
+    pod, which may mount nothing, a folder of its own in the pod's /dev/shm. Other suites keep semaphores in that /dev/shm (Python's multiprocessing), so the test that fills it is
+    in timing-bound.txt: it runs after them."""
     size = "%dM" % mib
     where.mkdir()
     holder = subprocess.Popen(["unshare", "-Urm", "sh", "-c", 'mount -t tmpfs -o size="$2" tmpfs "$1" && echo up && exec cat', "sh", str(where), size],
@@ -43,7 +44,8 @@ def small_space(where, mib=16):
         done = subprocess.run(["sudo", "-n", "mount", "-t", "tmpfs", "-o", "size=%s,mode=1777" % size, "tmpfs", str(where)], capture_output=True, text=True) if shutil.which("sudo") else None
         shm = os.statvfs("/dev/shm")
         if (done is None or done.returncode) and shm.f_blocks * shm.f_frsize <= 512 << 20:
-            yield Path("/dev/shm"), shm.f_blocks * shm.f_frsize >> 20
+            with tempfile.TemporaryDirectory(prefix="kgate-fill-", dir="/dev/shm") as own:   # so a run can never write or remove another run's file
+                yield Path(own), shm.f_blocks * shm.f_frsize >> 20
             return
         if done is None or done.returncode:
             raise AssertionError("no way here to make a small memory space: unshare: %s; sudo mount: %s" % (said.strip(), done.stderr.strip() if done else "no sudo"))

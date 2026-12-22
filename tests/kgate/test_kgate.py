@@ -918,7 +918,7 @@ if a[:2] == ["get", "pod"]:
 if a[0] == "logs":   # the sidecar's log: what the failing daemon printed
     print("fake dockerd log: line one\nfake dockerd log: cannot start"); sys.exit(0)
 if a[0] == "exec" and "-c" in a and a[a.index("-c") + 1] == "dind":   # the sidecar's cgroup, read after CMD
-    print("734003200"); sys.exit(0)
+    print("8:0 rbytes=1 wbytes=5368709120 rios=1" if "io.stat" in a[-1] else "734003200"); sys.exit(0)
 if a[0] == "exec" and "-i" in a:
     job = a[2]
     data = sys.stdin.buffer.read()
