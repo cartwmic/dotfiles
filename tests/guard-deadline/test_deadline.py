@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from contextlib import redirect_stderr
 from pathlib import Path
 
@@ -63,9 +64,9 @@ class LogCase(unittest.TestCase):
 
 
 class Deadline(LogCase):
-    def hanging(self):
-        """A process whose check never ends, with a limit of a tenth of a second and an `except Exception` around the check."""
-        code = "import sys\nsys.path.insert(0, %r)\nimport guard_deadline\nguard_deadline.arm('page check', 0.1)\ntry:\n    exec(%r)\nexcept Exception:\n    pass\n" % (str(RENDERED), SLOW % FOREVER)
+    def hanging(self, first="pass"):
+        """A process whose check never ends, with a limit of a tenth of a second and an `except Exception` around the check. It runs `first` before."""
+        code = "import os, sys\n%s\nsys.path.insert(0, %r)\nimport guard_deadline\nguard_deadline.arm('page check', 0.1)\ntry:\n    exec(%r)\nexcept Exception:\n    pass\n" % (first, str(RENDERED), SLOW % FOREVER)
         process = subprocess.Popen([sys.executable, "-c", code], stderr=subprocess.PIPE, text=True)
         self.addCleanup(process.stderr.close)
         self.addCleanup(process.wait, 60)
@@ -87,6 +88,10 @@ class Deadline(LogCase):
         self.assertEqual(process.stderr.readline(), guard_deadline.refusal("page check", 0.1) + "\n")
         self.assertEqual(json.loads(self.log.read_text())["check"], "page check")
         self.assertEqual(process.wait(50), 2)
+
+    def test_the_call_is_refused_and_logged_when_the_refusal_cannot_be_written(self):
+        self.assertEqual(self.hanging("os.close(2)").wait(50), 2)
+        self.assertEqual([l["check"] for l in self.lines()], ["page check"])
 
     def test_the_words_say_what_happened_and_what_to_do(self):
         text = guard_deadline.refusal("page check", 35)
@@ -113,7 +118,7 @@ class Deadline(LogCase):
 @unittest.skipUnless(shutil.which("chezmoi") and shutil.which("jq"), "chezmoi and jq needed")
 class LimitOrder(unittest.TestCase):
     """Each limit must be longer than the ones inside it. An inner one that runs out later than the outer one never answers, and in Cursor and Antigravity the call then runs."""
-    SHELL = {"refuse_pattern_kill.py", "browse_only_hook.py"}
+    START_S = 5  # room for one check or adapter to start; the slowest seen on a busy computer took 4.5 s with its work
 
     def own(self, name):
         return number(RENDERED / name, "DEADLINE_S")
@@ -139,11 +144,11 @@ class LimitOrder(unittest.TestCase):
                                         self.adapter(extensions + "browse-only/index.ts", "GUARD_LIMIT_MS")],
                 "shartifact_vouch_gate.py": [self.adapter(hooks + "executable_vouch_adapter.py", "GATE_TIMEOUT_S")]}.items():
             for limit in adapters:
-                self.assertGreater(limit, self.own(check), check)
-        self.assertGreater(self.adapter(extensions + "shartifact-vouch/index.ts", "TIMEOUT_MS"), self.adapter(hooks + "executable_vouch_adapter.py", "GATE_TIMEOUT_S"))
+                self.assertGreaterEqual(limit, self.own(check) + self.START_S, check)
+        self.assertGreaterEqual(self.adapter(extensions + "shartifact-vouch/index.ts", "TIMEOUT_MS"), self.adapter(hooks + "executable_vouch_adapter.py", "GATE_TIMEOUT_S") + self.START_S)
 
     def test_each_app_waits_longer_than_what_its_entry_runs_and_refuses_after_that_where_it_can(self):
-        """The rendered entries. An entry that runs several checks one after the other must outlast their sum. Cursor's two shell entries have no limit in the file: Cursor's own holds."""
+        """The rendered entries. An entry that runs several checks one after the other must outlast their sum, and the start of each. Cursor's two shell entries have no limit in the file: Cursor's own holds."""
         inner = {name: self.own(name) for name in ("refuse_pattern_kill.py", "browse_only_hook.py", "shartifact_vouch_gate.py")}
         hooks = ROOT / HOOKS.replace(".local", "dot_local", 1)
         inner["antigravity_guard.py"] = number(hooks / "executable_antigravity_guard.py", "GUARD_LIMIT_S")
@@ -161,7 +166,7 @@ class LimitOrder(unittest.TestCase):
                     if not names:
                         continue  # another hook of the harness, not one of the three checks
                     with self.subTest(app=app, profile=profile, names=names):
-                        self.assertGreater(handler["timeout"], sum(inner[name] for name in names))
+                        self.assertGreaterEqual(handler["timeout"], sum(inner[name] + self.START_S for name in names))
                         self.assertEqual(handler.get("onFailure"), "block" if app in ("claude", "codex") else None)
                     seen.append((app, profile, *names))
         for app, shell in (("claude", [("refuse_pattern_kill.py",), ("browse_only_hook.py",)]), ("codex", [("browse_only_hook.py", "refuse_pattern_kill.py")])):
@@ -267,6 +272,14 @@ class PageLookups(unittest.TestCase):
                     one.connect_ex(server.getsockname())
                 self.assertRaises(self.gate.TimedOut, self.gate.effective, {"id": "a"})
         self.assertRaises(self.gate.Deny, self.gate.effective, {"id": "a"})
+
+    def test_an_older_python_that_has_its_own_socket_time_out_counts_it_too(self):
+        """Python 3.9, as on macOS: socket.timeout is an OSError there, not a TimeoutError."""
+        self.addCleanup(setattr, socket, "timeout", socket.timeout)
+        socket.timeout = type("timeout", (OSError,), {})
+        for slow in (socket.timeout("read"), urllib.error.URLError(socket.timeout("connect"))):
+            self.assertTrue(self.gate.is_slow(slow))
+        self.assertFalse(self.gate.is_slow(urllib.error.URLError(ConnectionRefusedError())))
 
 
 class MergeLookup(LogCase):

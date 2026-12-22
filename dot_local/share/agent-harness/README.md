@@ -234,11 +234,11 @@ The refusal was hit 868 times in 397 sessions in the week of 2026-11-09 (retro, 
 Three checks judge an agent's tool calls: the shell command check (`refuse_pattern_kill.py`), the [browse-only](#browse-only) check (`browse_only_hook.py`) and, on the personal profile, the page check (`shartifact_vouch_gate.py`). A check that has not answered in time
 **refuses** the call. The agent reads that the check did not finish and that the call did not run; it runs the call once more, and stops and tells its lead if it is refused again. A check that is missing, or that crashes, is another case and still behaves as described above.
 
-Each limit is longer than the ones inside it, so the innermost one answers. The outer ones are for a check that is slow to start. `tests/guard-deadline` reads the rendered files and fails when the order breaks.
+Each limit is longer than the one inside it, so the innermost one answers. The outer ones are for a check that is slow to start and leave at least 5 s for that. `tests/guard-deadline` reads the rendered files and fails when the order breaks. Each lookup is shorter than its check, but several in one command can add up to more than the shell command check has; the command is then refused.
 
 | | Shell command check, browse-only check | Page check |
 |---|---|---|
-| Lookups inside the check | 5 s (does GitHub allow this merge) and 10 s | 15 s each, at most two |
+| Each lookup inside the check | 5 s (does GitHub allow this merge) or 10 s | 15 s, at most two |
 | The check itself (`guard_deadline.py`) | 15 s | 35 s |
 | Claude Code (`timeout` with `onFailure: "block"`) | 30 s | 60 s |
 | Codex (the same two keys) | 45 s for both checks together | adapter 45 s, Codex 90 s |

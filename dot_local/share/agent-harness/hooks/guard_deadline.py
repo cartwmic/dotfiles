@@ -42,9 +42,13 @@ def arm(check, seconds):
     """Refuse the call (exit 2, the reason on stderr) if this process is still running in `seconds`. Uses an alarm, which macOS has too (it has no `timeout` program).
     The answer goes out before the log line, so a disk that hangs cannot hold it back. os._exit skips every `except` and cleanup in the hanging check."""
     def on_alarm(signum, frame):
-        os.write(2, (refusal(check, seconds) + "\n").encode())
-        log(check, seconds, "check")
-        os._exit(2)
+        try:
+            try:
+                os.write(2, (refusal(check, seconds) + "\n").encode())
+            finally:
+                log(check, seconds, "check")
+        finally:  # whatever fails above, or the hanging check could catch it and let the call through
+            os._exit(2)
 
     signal.signal(signal.SIGALRM, on_alarm)
     signal.setitimer(signal.ITIMER_REAL, seconds)

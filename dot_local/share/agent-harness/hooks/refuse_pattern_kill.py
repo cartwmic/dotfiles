@@ -30,7 +30,7 @@ import subprocess
 import sys
 
 CHECK = "shell command check"
-DEADLINE_S = 15  # the slowest honest run seen on a busy computer took 4.5 s; every lookup below and in bash_rules.py has a shorter limit
+DEADLINE_S = 15  # the slowest honest run seen on a busy computer took 4.5 s. Each lookup below and in bash_rules.py has a shorter limit; several in one command can add up to more, and then the command is refused
 DOOR_LOOKUP_S = 10
 LAND_REVIEW_LOOKUP_S = 5
 REFUSED = ("pkill", "killall")

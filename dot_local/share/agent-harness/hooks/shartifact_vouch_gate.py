@@ -11,6 +11,7 @@ import urllib.request
 import json
 import os
 import re
+import socket
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -99,6 +100,11 @@ def check_content(content):
     return True, "vouched"
 
 
+def is_slow(exc):
+    """Whether a failed request ran out of time. urlopen wraps a slow connection, not a slow answer; before Python 3.10 (macOS has 3.9) socket.timeout is not a TimeoutError."""
+    return isinstance(getattr(exc, "reason", exc), (TimeoutError, socket.timeout))
+
+
 def fetch_artifact(artifact_id):
     """{title, kind, content, version} of the latest revision. Unreadable on any failure."""
     if not ID.fullmatch(artifact_id or ""):
@@ -111,8 +117,7 @@ def fetch_artifact(artifact_id):
         exc.close()
         raise Unreadable("GET %s answered %d" % (url, exc.code))
     except (urllib.error.URLError, OSError, ValueError) as exc:
-        slow = isinstance(getattr(exc, "reason", exc), TimeoutError)  # urlopen wraps a slow connection, not a slow answer
-        raise (TimedOut if slow else Unreadable)("GET %s failed (%s)" % (url, type(exc).__name__))
+        raise (TimedOut if is_slow(exc) else Unreadable)("GET %s failed (%s)" % (url, type(exc).__name__))
     revisions = data.get("revisions") if isinstance(data, dict) else None
     if not isinstance(revisions, list) or not revisions or not isinstance(revisions[-1], dict):
         raise Unreadable("GET %s did not answer a revision" % url)
