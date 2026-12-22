@@ -85,7 +85,7 @@ class Log:
         if self.first >= w[1]:
             return "%s starts on %s" % (self.name, day(self.first))
         if self.last < w[0]:
-            return "nothing was written to %s after %s" % (self.name, day(self.last))
+            return "%s stopped on %s" % (self.name, day(self.last))
         return ""
 
     def within(self, w):

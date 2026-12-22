@@ -181,7 +181,7 @@ class GapTest(unittest.TestCase):
         self.assertEqual((got["last"]["value"], got["last"]["gap"]), (None, "the landing log starts on 12 Nov"))
         self.assertEqual((got["this"]["value"], got["this"]["note"]), (2, "since 12 Nov, when this log starts"))
         logs["land"] = [r for r in full_logs()["land"] if r["ts"] < at(8)]
-        self.assertEqual(change(section(logs)[0], "PRs merged")["this"]["gap"], "nothing was written to the landing log after 6 Nov")
+        self.assertEqual(change(section(logs)[0], "PRs merged")["this"]["gap"], "the landing log stopped on 6 Nov")
 
 
 class GuardrailTest(unittest.TestCase):
