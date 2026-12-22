@@ -4,9 +4,10 @@ Each of three tests failed only now and then. This file shows each failure force
 
 - Old tests: commit `7bfc41f48`. Fixed tests: commit `4427a824b13f4d51328f5ce7a2dd6c97ee121683`.
 - Run on 2026-12-22 by the landing reviewer, who did not build the fixes, one case after another on a Linux desktop. All 16 came out as expected.
+- All 16 came from the one command below. The command under each case repeats only that case.
 - `PROOF` stands for the folder that held the scripts and replaces a personal path. Spaces at line ends are removed. Nothing else in the output is changed.
 
-To repeat it, save the three scripts at the end of this file in one folder with an empty `raw` folder beside them. Run the command below from a checkout as a normal user, with that folder in place of `PROOF`. It exits 0 only if every case comes out as expected. Add a case name to run one case.
+To repeat it on Linux, save the three scripts at the end of this file in one folder with an empty `raw` folder beside them. Run the command below from a checkout as a normal user, with that folder in place of `PROOF`. It exits 0 only if every case comes out as expected. Add a case name to run one case.
 
 ````sh
 python3 PROOF/forced.py . 7bfc41f48 4427a824b13f4d51328f5ce7a2dd6c97ee121683
