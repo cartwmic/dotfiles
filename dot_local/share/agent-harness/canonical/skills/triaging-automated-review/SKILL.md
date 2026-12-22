@@ -1,69 +1,78 @@
 ---
 name: triaging-automated-review
-description: Use when pull request feedback needs working through, whether it comes from bots such as Claude Code Review or Cursor Bugbot or from people, or when the owner asks you to carry a PR through automated review. It waits for the bots, tests every finding for being real, useful, maintainable and in scope, then fixes it, defers it to a follow-up or declines it with the failed test named. It answers and resolves bot threads, drafts replies to people for the owner to approve, asks the bots to look again, finishes with a reviewing-prs pass on the final head, and stops when a round brings nothing new.
+description: Use when the owner asks you to work through pull request feedback from bots or people, or to watch a PR through checks and automated review.
 ---
 
 # Triaging automated review
 
-The aim is a PR where each finding, whether a bot, a person or your own review
-raised it, ended up fixed, deferred or declined, with a reason that holds. The
-bots' threads are answered and closed, the people's findings are triaged with
-drafted replies waiting for the owner, and the head you hand over has been
-through `reviewing-prs`.
+Fix, defer or decline each finding with a reason. Review the final head
+with `reviewing-prs`.
 
 ## Before you start
 
 - Work only on a PR the owner asked you to take through review. That covers
   pushing fixes to its branch, answering and resolving bot threads, and posting
-  a bot's re-run command. Requesting reviewers, marking it ready, approving and
-  merging are the owner's.
+  a bot's re-run command. Requesting reviewers, marking ready, approving and
+  merging need separate authority. Existing grants to merge approved work on
+  personal repos still apply.
 - Findings from people count too, but you write drafts only. A reply to a person goes
   out under the owner's name, so the owner has to approve that exact text before
-  each send. Until then it stays in your report. Their threads are theirs to
-  resolve unless the owner says otherwise.
+  each send. Until then it stays in your report. Leave their threads open.
 - Find out what the PR is for and what larger change it belongs to: the body,
   the linked ticket or plan, any sibling PRs.
 - **Local overlays.** For each
   `~/.local/share/agent-harness/external-skills/*/skills/triaging-automated-review/SKILL.md`
-  that exists, read it. It names the bots, check names, hosts, preflight and
-  repo rules for the repos it covers. Where it applies to the PR's remote,
-  follow it. Where it conflicts with this file, it wins. If none exists, skip
-  silently.
+  that exists, read it. Follow the one for this remote. It names the checks,
+  hosts, preflight and repo rules and can mark bots `gating` or `advisory`.
+  Where it conflicts with this file, it wins. Skip absent overlays silently.
+- Read the repo's bot configuration before replying. For Macroscope, read
+  `.macroscope/check-run-agents/*.md` if present.
+
+## Waiting
+
+Handle current checks and comments first. If required checks or gating bots
+are still pending, use `watch_pull_request` where available and end the turn.
+On seats without a native watcher, use `run-and-wake` or
+`gh run watch RUN_ID --exit-status --interval 60`. Never poll by hand.
+
+If a wake requires no action, end the turn silently. Never post “still waiting”.
+End an active watch with `unwatch_pull_request` before asking the owner a
+question, handing off the PR or reporting that you're blocked.
 
 ## Loop
 
-1. **Let the bots finish.** Run `gh pr checks NUMBER --repo OWNER/REPO` and
-   hold while any bot check is pending, because a half-posted review gives you
-   half the findings. A check that only waits for a person is not a bot check.
+1. **Read current checks.** Run `gh pr checks NUMBER --repo OWNER/REPO`.
+   Work through available feedback now. Never wait for advisory bots.
+   Fix real bugs they find under the same rules as any other finding.
 2. **List the unresolved threads** with the query under [Commands](#commands),
    from bots and people alike. Read people's top-level reviews and comments too.
-   A thread marked outdated (`isOutdated`, `line: null`) still has an
-   `originalLine`; compare it with the current code before you decide.
+   Include threads from before the latest push. For an outdated thread
+   (`isOutdated`, `line: null`), compare `originalLine` with the current code.
 3. **Triage.** Open the code each finding points at, apply the
    [four tests](#the-four-tests), and note the verdict, with the failed test for
    anything you defer or decline.
 4. **Fix, test, lint, push.** Commit each fix small, on the PR's own branch, and
    run the checks the repo has for what you changed before you push.
-5. **Answer and resolve.** In each bot thread you triaged, post one reply:
-   "Fixed in `<sha>`: <what changed>", "Declined (<test>): <true reason>" or
-   "Deferred, outside this PR: <follow-up>". Then resolve it. **Before you
-   resolve a bot thread, read every reply in it.** If any reply's author is
-   neither a bot nor the owner (the `viewer` login), treat the thread as a human
-   finding: draft the reply for the owner and leave the thread open. Your own
-   replies post as the owner and do not count. Replies for people's threads are
-   drafts, sent only once the owner approves the exact text. For a person's
-   top-level review or comment, draft a single PR comment that covers each
-   finding in it. Use the `no-ai-slop` skill for every reply: brief, and
-   sounding like the owner.
-6. **Pushed? Return to step 1.** The push may trigger another bot pass.
+5. **Answer and resolve.** Follow `leaving-pr-comments` for every comment.
+   Use `pr-thread-reply` to post and, for clear bot threads, resolve.
+   Give the fix and commit, the failed test and reason, or the follow-up.
+   **Before you resolve a bot thread, read every reply in it.**
+   If any reply's author is neither a bot nor the owner (the `viewer` login),
+   treat the thread as a human finding: draft the reply for the owner and
+   leave the thread open. Your own replies post as the owner and do not count.
+   Treat unknown authors as human. `--resolve` refuses to post on such a thread,
+   so send the approved reply without it.
+   For a person's top-level review or comment, draft one PR comment covering
+   all their findings.
+6. **Pushed? Return to step 1.** Otherwise, if required checks or gating bots
+   are pending, follow [Waiting](#waiting). Recheck the head on each wake.
 7. **Re-request or re-run the bot reviews.** Once nothing is left to fix, or
-   only declines and deferrals remain, send each bot its re-run command, or
-   re-request its review, where it has one. Wait for it (step 1) and triage
-   what it adds. If there is no re-run, or it brings no new applicable finding,
-   go to step 8.
-8. **Run the `reviewing-prs` skill on the final head**, as an extra pair of
-   eyes. (That skill is meant for other people's work; the owner asked for it
-   here.)
+   only declines and deferrals remain, use `leaving-pr-comments` and
+   `pr-thread-reply` for bot re-run comments or re-request the bot's review
+   directly if it supports that. Wait only for gating bots and triage new
+   feedback. If no re-run is available or nothing new applies, go to step 8.
+8. **Run the `reviewing-prs` skill on the final head** for the requested
+   self-review.
 9. **Triage what it finds** by the same four tests, fix what passes and push.
    Its findings have no threads, so put declines and deferrals in the report.
    A finding whose return carries a `repro` first gets `agent-traces review
@@ -74,6 +83,15 @@ through `reviewing-prs`.
     review, review just the new commits (`<last reviewed sha>..HEAD`).
 
 Write any PR body text with the `no-ai-slop` skill as well.
+
+## Before handoff or merge
+
+Before calling a PR ready or merging, run `git fetch` and check the current
+head for conflicts and `BEHIND`. Native watches report conflicts but can miss
+`BEHIND`. Compare `git diff --name-only <merge-base>..origin/<base>` with
+the PR's files. Inspect any overlap for changes that invalidate the fix even
+if Git can merge cleanly. Recheck affected behavior and repeat the loop on
+any updated head.
 
 ## The four tests
 
@@ -112,16 +130,18 @@ old reason again and reuse it only if it still holds. After fixing a helper,
 
 ## Stop
 
-Stop and report to the owner when:
+Stop and check with the owner as soon as review fixes materially grow the PR,
+even if the number of findings continues to fall. If the PR is obsolete,
+unwatch it. On `shared` repos, escalate before closing it.
 
-- nothing applies to the current head. Report the rounds, each fix with its SHA,
-  each decline with the failed test and reason, each deferral with where it
-  goes, where the bots and the self-review stand, and the drafted replies to
-  people that wait for approval;
-- a finding calls for a scope or product decision. Ask, and say what you
-  recommend; or
-- round after round brings the same kind of finding and the count is not
-  falling. Say what keeps coming back rather than looping again.
+Stop for a scope or product decision and give your recommendation. If the
+same kind of finding keeps coming back and the count holds steady or rises,
+stop and report what recurs.
+
+When nothing applies to the current head, report the rounds, fixes with
+commit SHAs, declines with the failed test and reason, and deferrals with
+their destinations. Include bot and self-review status and any draft replies
+awaiting approval.
 
 ## Commands
 
@@ -129,23 +149,21 @@ Stop and report to the owner when:
 # unresolved threads, plus who "the owner" is (owner, repo, number)
 gh api graphql -f query='
 query($o:String!,$r:String!,$n:Int!){viewer{login} repository(owner:$o,name:$r){pullRequest(number:$n){
-  reviewThreads(first:100){nodes{id isResolved isOutdated path line originalLine
-    root:comments(first:1){nodes{databaseId}}
-    comments(last:20){totalCount nodes{author{login __typename} body}}}}}}}' \
+  reviewThreads(first:100){pageInfo{hasNextPage endCursor} nodes{id isResolved isOutdated path line originalLine
+    root:comments(first:1){nodes{fullDatabaseId}}
+    comments(last:20){totalCount nodes{author{login __typename} body} pageInfo{hasPreviousPage startCursor}}}}}}}' \
   -F o=OWNER -F r=REPO -F n=NUMBER
 
-# answer in a thread (the root comment's databaseId, `root` above)
-gh api repos/OWNER/REPO/pulls/NUMBER/comments/COMMENT_ID/replies -f body="$(cat reply.md)"
-
-# close a thread (its id from the query)
-gh api graphql -f query='mutation($t:ID!){resolveReviewThread(input:{threadId:$t}){thread{isResolved}}}' -F t=THREAD_ID
+# reply to a clear bot thread using the root comment's fullDatabaseId
+pr-thread-reply --repo OWNER/REPO --pr NUMBER --reply-to COMMENT_ID --body-file reply.md --resolve
 
 # ask a bot that listens for PR comments to run again
-gh pr comment NUMBER --repo OWNER/REPO --body "<the bot's re-run command>"
+pr-thread-reply --repo OWNER/REPO --pr NUMBER --body-file rerun.md
 ```
 
-With more than 100 threads, page through them with
-`reviewThreads(first:100, after:$cursor)`. A comment is a bot's when its
-author's `__typename` is `Bot`, and the owner's when its login is the `viewer`
-login; GraphQL gives a bot's login bare where REST adds `[bot]`. If a thread's
-`totalCount` is over 20, page back before you resolve it.
+For more than 100 threads, page forward by passing `endCursor` as `after`.
+Whenever `pageInfo.hasPreviousPage` is true (including 20 replies plus the root),
+page back in that thread by passing `startCursor` as `before` until
+`hasPreviousPage` is false so you read every comment before drafting or sending. A bot's `__typename` is `Bot`.
+The owner's login matches `viewer`. GraphQL gives a bot's login bare where
+REST adds `[bot]`.
