@@ -379,12 +379,17 @@ runScenario(async () => {
   const doneTurn = { status: 'completed', from: '2026-12-22T17:16:02.380Z', to: '2026-12-22T17:16:05.323Z' };
   process.env.COORDINATOR_CLEAR_DB = made;
   same(await C.turnsSince('made-done', Date.parse('2026-12-22T17:00:00Z')), [doneTurn], 'the turn as T3 wrote it');
-  same(await C.saveNotices(noteFile, 'made-done'), { status: 'none', keep: [] }, 'no note yet');
-  same(await saveWith('made-done', '2026-12-22T17:16:02Z', made), { status: 'digest-asked', keep: [] }, 'a digest in a turn that ended frees the notices');
-  same(await saveWith('made-running', '2026-12-22T17:16:05Z', made), { status: 'no-digest', keep: two }, 'a digest in a turn that still runs does not');
-  same(await saveWith('made-done', '2026-12-22T17:16:02Z', path.join(noteDir, 'missing.sqlite')), { status: 'no-digest', keep: two }, 'when T3 cannot be read, every notice is kept');
+  same(await C.saveNotices(noteFile, 'made-done'), { status: 'none', keep: [], shown: [] }, 'no note yet');
+  same(await saveWith('made-done', '2026-12-22T17:16:02Z', made), { status: 'digest-asked', keep: [], shown: two }, 'a digest in a turn that ended frees the notices');
+  same(await saveWith('made-running', '2026-12-22T17:16:05Z', made), { status: 'no-digest', keep: two, shown: [] }, 'a digest in a turn that still runs does not');
+  same(await saveWith('made-done', '2026-12-22T17:16:02Z', path.join(noteDir, 'missing.sqlite')), { status: 'no-digest', keep: two, shown: [] }, 'when T3 cannot be read, every notice is kept');
   // That last call saved both notices. They stay saved after a later digest: it may have been made from a note without them.
-  same(await saveWith('made-done', '2026-12-22T17:16:02Z', made), { status: 'digest-asked', keep: two }, 'a digest does not free notices an earlier run saved');
+  same(await saveWith('made-done', '2026-12-22T17:16:02Z', made), { status: 'digest-asked', keep: two, shown: [] }, 'a digest does not free notices an earlier run saved');
+
+  const said = (keep, shown) => C.buildUpdateBrief(noteFile, 't3run-9', keep, shown).split('\n').filter((line) => /^- |^A digest|^No digest/.test(line)).map((line) => line.slice(0, 18));
+  same(said([], two), ['A digest that Main', '- A small update.', '- Another update.'], 'the Coordinator is told what the digest showed');
+  same(said(two, []), ['No digest that Mai', '- A small update.', '- Another update.'], 'and what it must copy');
+  same(said([], []), [], 'and nothing when there are no notices');
 
   const got = await runCase({ oldNote, digests: [digest()], note: lostOne, flags });
   same([got.outcome, got.notices, got.note, got.saved], ['coordinator-cleared', [['no-digest', 2, 1, 0]], putBack, null], 'the lost notice is put back');

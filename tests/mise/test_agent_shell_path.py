@@ -11,11 +11,14 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import zsh_startup  # noqa: E402
 MISE = shutil.which("mise")
 ZSH = shutil.which("zsh")
 
@@ -47,8 +50,8 @@ class AgentShellPath(unittest.TestCase):
         self.cfg = self.home / ".config" / "mise"
         for d in (self.home, self.zdot, self.cfg / "conf.d"):
             d.mkdir(parents=True)
-        shutil.copy(ROOT / "dot_zshenv", self.zdot / ".zshenv")
-        shutil.copy(ROOT / "dot_zprofile", self.zdot / ".zprofile")
+        (self.zdot / ".zshenv").write_text(zsh_startup.render("zshenv"))
+        (self.zdot / ".zprofile").write_text(zsh_startup.render("zprofile"))
         (self.zdot / ".zshrc").write_text(mise_block())
         shutil.copy(ROOT / "dot_config" / "mise" / "conf.d" / "op-shim.toml", self.cfg / "conf.d" / "op-shim.toml")
         # the guard shim and the gh wrapper, as the dotfiles put them

@@ -198,7 +198,7 @@ export function turnsSince(threadId: string, sinceMs: number): Promise<Turn[]> {
 }
 
 // Saves the notices the new note must hold: those an earlier run could not settle, and those in STATE.md now, unless a digest showed them.
-export function saveNotices(statePath: string, mainThread: string = MAIN_THREAD_ID): Promise<{ status: typeof NoticesS.Type["status"]; keep: string[] }> {
+export function saveNotices(statePath: string, mainThread: string = MAIN_THREAD_ID): Promise<{ status: typeof NoticesS.Type["status"]; keep: string[]; shown: string[] }> {
   const noteMs = mtimeOf(statePath);
   const digests = process.env.DECISION_CLI_LOG || path.join(path.dirname(workflowLogPath()), "decision-cli.jsonl");
   return turnsSince(mainThread, noteMs).then((turns) => {
@@ -207,7 +207,7 @@ export function saveNotices(statePath: string, mainThread: string = MAIN_THREAD_
     const status = !now.length ? "none" : digestShown(readRows(digests), turns, mainThread, noteMs) ? "digest-asked" : "no-digest";
     const keep = [...new Set([...parseUnsentFyis(readIfThere(saved)), ...(status === "no-digest" ? now : [])])];
     if (keep.length) replaceFile(saved, addNotices("", keep));
-    return { status, keep };
+    return { status, keep, shown: now.filter((text) => !keep.includes(text)) };
   });
 }
 
@@ -339,7 +339,7 @@ export function updateMarker(runKey: string): string {
   return `[coordinator-clear:${runKey}]`;
 }
 
-export function buildUpdateBrief(statePath: string, runKey: string, keep: readonly string[] = []): string {
+export function buildUpdateBrief(statePath: string, runKey: string, keep: readonly string[] = [], shown: readonly string[] = []): string {
   const tmp = `${statePath}.tmp`;
   return [
     `${updateMarker(runKey)} Scheduled context clear: write your hand-over note now, before the clear.`,
@@ -348,6 +348,8 @@ export function buildUpdateBrief(statePath: string, runKey: string, keep: readon
     "1. standing instructions Michael gave you in chat;",
     "2. unsent FYIs, as bullets under `## Unsent FYIs`. Drop one only when a digest that Main asked for has shown it;",
     ...(keep.length ? ["No digest that Main asked for is known to have shown these, so copy each one word for word; the workflow puts back any that is missing:", ...keep.map((text) => `- ${text}`)] : []),
+    // The digest does not go through the Coordinator, so nobody else tells it what was shown.
+    ...(shown.length ? ["A digest that Main asked for has shown these, so drop them:", ...shown.map((text) => `- ${text}`)] : []),
     "3. conversations in flight.",
     "No open items: those live in open-items.json and in T3. If all three sections are empty, write `# Coordinator State` and `None.`, never a blank file.",
     "Then reply with one line: `STATE updated: <line count> lines`.",
@@ -488,7 +490,7 @@ workflow(
     const freshMessage = buildFreshContextMessage(statePath, runKey);
     const notices = yield* step("prepare-update-brief", { returns: NoticesS }, Effect.gen(function* () {
       return yield* Effect.promise(() => saveNotices(statePath).then(
-        ({ status, keep }) => ({ ok: true, brief: buildUpdateBrief(statePath, runKey, keep), status, keep }),
+        ({ status, keep, shown }) => ({ ok: true, brief: buildUpdateBrief(statePath, runKey, keep, shown), status, keep }),
         (err) => {
           recordSkip(threadId, "notices-not-saved", { detail: errorLine(err) });
           return { ok: false, brief: "", status: "none" as const, keep: [] as string[] };

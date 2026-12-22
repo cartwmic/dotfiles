@@ -23,6 +23,9 @@ if str(SUPPORT) not in sys.path:
     sys.path.insert(0, str(SUPPORT))
 import inproc  # noqa: E402
 
+sys.path.insert(0, str(REPO / "tests/fleet-view"))
+from sqlite_fixture import make_db  # noqa: E402
+
 ANSWER = REPO / "dot_local/bin/executable_decision-answer"
 OPEN = REPO / "dot_local/bin/executable_decision-open"
 DIGEST = REPO / "dot_local/bin/executable_coordinator-digest"
@@ -68,7 +71,8 @@ class Base(unittest.TestCase):
         self.log = self.tmp / "decision-cli.jsonl"
         self.calls = self.tmp / "t3-calls.jsonl"
         self.env = {k: v for k, v in os.environ.items()
-                    if k not in ("DECISION_T3_BIN", "T3CODE_CLI_PATH", "AGENT_COORDINATOR_THREAD_ID", "DECISION_CLI_LOG", "XDG_STATE_HOME")}
+                    if k not in ("DECISION_T3_BIN", "T3CODE_CLI_PATH", "AGENT_COORDINATOR_THREAD_ID", "DECISION_CLI_LOG", "XDG_STATE_HOME")
+                    and not k.startswith("COORDINATOR_DIGEST_")}
         self.env.update(DECISION_CLI_LOG=str(self.log), XDG_STATE_HOME=str(self.tmp / "state"), FAKE_T3_LOG=str(self.calls))
         self.t3 = self.fake_t3(FAKE_REPLY)
         self.env["DECISION_T3_BIN"] = str(self.t3)
@@ -371,11 +375,25 @@ class Open(Base):
 
 class Digest(Base):
     def digest(self, *args, env=None, real=False):
-        return self.run_cmd(DIGEST, list(args), env=env, real=real)
+        return self.run_cmd(DIGEST, ["--ask-coordinator", *args], env=env, real=real)
 
     def setUp(self):
         super().setUp()
         self.env["AGENT_COORDINATOR_THREAD_ID"] = "coord-1"
+
+    def test_deterministic_default_calls_no_t3_and_is_quiet_on_zero_signal(self):
+        empty_db = self.tmp / "empty.sqlite"
+        make_db(empty_db).close()
+        state_md = self.tmp / "STATE.md"
+        state_md.write_text("# Coordinator State\n\nNone.\n", encoding="utf-8")
+        r = self.run_cmd(DIGEST, [], env={
+            "COORDINATOR_DIGEST_DB": str(empty_db),
+            "COORDINATOR_DIGEST_STATE_MD": str(state_md),
+            "COORDINATOR_DIGEST_COORDINATOR_DIR": str(self.tmp / "coord"),
+        }, real=True)
+        self.assertEqual((r.returncode, r.stdout), (0, "Nothing new since 24 hours ago.\n"), r.stderr)
+        self.assertEqual(self.t3_calls(), [])
+        self.assertEqual((self.last()["mode"], self.last()["outcome"]), ("deterministic", "ok"))
 
     def test_it_sends_the_digest_request_to_the_coordinator_and_prints_the_reply(self):
         r = self.digest(env=self.replies(json.dumps({"status": "completed", "reply": "FYI one\nFYI two\n"})), real=True)
@@ -390,7 +408,8 @@ class Digest(Base):
         ok = self.replies(json.dumps({"status": "completed", "reply": "x"}))
         self.digest(env=dict(ok, T3CODE_THREAD_ID="main-1"))
         self.digest(env=dict(ok, T3CODE_THREAD_ID=None))
-        self.assertEqual([r["thread"] for r in self.records()], ["main-1", None])
+        self.run_cmd(DIGEST, [], env={"T3CODE_THREAD_ID": "main-1"})  # the default mode, which asks nobody
+        self.assertEqual([(r["mode"], r["thread"]) for r in self.records()], [("llm", "main-1"), ("llm", None), ("deterministic", "main-1")])
 
     def test_the_since_text_goes_into_the_request(self):
         self.digest("--since", "yesterday 09:00", env=self.replies(json.dumps({"status": "completed", "reply": "x"})))
@@ -436,7 +455,7 @@ class Digest(Base):
                 r = self.digest(env=env)
                 self.assertEqual((r.returncode, r.stdout), (1, ""))
                 self.assertIn("nothing was posted", r.stderr)
-                self.assertEqual(self.last()["outcome"], "cli-error")
+                self.assertEqual((self.last()["outcome"], self.last()["error"]), ("cli-error", "the Coordinator gave no reply; nothing was posted."))
 
     def test_a_coordinator_that_never_answers_times_out_with_124_and_t3_group_is_killed(self):
         # t3 starts a child that holds its stdout and stderr open, then both block reading a FIFO nobody writes to.
@@ -451,6 +470,7 @@ class Digest(Base):
             fifo.unlink()
         self.assertEqual(r.returncode, 124, r.stderr)
         self.assertEqual(r.stderr.strip(), "Coordinator did not answer; nothing was posted.")
+        self.assertEqual(self.last()["error"], "Coordinator did not answer; nothing was posted.")
         self.assertEqual((self.last()["outcome"], self.last()["exit"]), ("timeout", 124))
 
     def test_a_grandchild_that_left_the_group_cannot_hold_the_digest_past_the_timeout(self):
