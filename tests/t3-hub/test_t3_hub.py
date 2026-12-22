@@ -1335,17 +1335,23 @@ def seats_for(profile):
     return KEEP if profile == "axon-work-computer" else {k: v for k, v in KEEP.items() if k != "planner"}
 
 
-# The tools every seat file but the homelab chat seat's denies (restated from .chezmoitemplates/fleet_seat). The coordinator lost them in dotfiles#807 and the lead in ask #1549 (no session of either called one).
+# The roles that can use every tool on personal: their files deny none. The work profile's files keep the denials they had.
+EVERY_TOOL_SEATS = {"lead", "coordinator", "reviewer", "computer"}
 UNUSED_TOOLS = {"ListAgents", "ReportFindings", "ScheduleWakeup", "Workflow"}
-UNUSED_TOOL_SEATS = {"lead", "coordinator", "builder", "planner", "reviewer", "computer", "scout"}
+
+
+def denies_unused(seat, profile):
+    """Whether this seat file denies UNUSED_TOOLS (restated from seats/seats.json)."""
+    return seat != "homelab-chat" and (profile != "personal" or seat not in EVERY_TOOL_SEATS)
+
+
 # What the scout seat file denies on top of the four tools above: the tools that write files or start or change work (restated from .chezmoitemplates/fleet_seat). Bash stays: searching runs through it.
 SCOUT_DENY = ["Edit", "Write", "NotebookEdit", "EnterWorktree", "ExitWorktree", "CronCreate", "CronDelete", "SendMessage", "TaskStop", "DesignSync", "mcp__t3-code"]
-# What the coordinator seat file denies on top of the four tools above: it changes no file (decision #6154). It keeps task_status and task_cancel: its seat text tracks and stops its delegates with them.
-# AskUserQuestion is denied: playbook rule 8c5b8ab2 says the coordinator never uses the question tool (it blocks every inbox event); asks go through the ledger.
+# What the work profile's coordinator file denies on top of the four tools above.
 COORDINATOR_DENY = ["AskUserQuestion", "Edit", "Write"]
-# What the coordinator keeps of the tools its measured window never called.
+# What no coordinator file may deny, on either profile.
 COORDINATOR_KEEPS = ["Agent", "Read", "Skill", "mcp__t3-code__request_secret", "mcp__t3-code__task_status", "mcp__t3-code__task_cancel"]
-# Claude Code's bundled skills that every seat file turns off (restated from .chezmoitemplates/fleet_seat). workflow-authoring stays on only for the homelab chat seat, and is off for the seats that deny the Workflow tool.
+# Claude Code's bundled skills that every seat file turns off (restated from .chezmoitemplates/fleet_seat). workflow-authoring is off only for the seats that deny the Workflow tool.
 BUNDLED_OFF = {"artifact-design", "artifact-diagramming", "claude-api", "code-review", "dataviz", "fewer-permission-prompts", "init", "keybindings-help", "loop",
                "plugin-authoring", "run", "security-review", "simplify", "update-config"}
 INSTALLED = sorted({s for k in KEEP.values() for s in k} | {"omarchy-app", "writing-skills"})
@@ -1644,7 +1650,7 @@ class FleetFilesTest(unittest.TestCase):
         return json.loads(env.render("dot_claude/fleet/%s.tmpl" % source))
 
     @pruned
-    def test_every_seat_file_denies_artifact_trims_skills_and_keeps_only_its_list(self):
+    def test_every_seat_file_denies_its_tools_trims_skills_and_keeps_only_its_list(self):
         for profile in ("personal", "axon-work-computer"):
             env = fleet_env(profile)
             try:
@@ -1657,19 +1663,19 @@ class FleetFilesTest(unittest.TestCase):
                                      | ({"autoCompactWindow"} if seat == "coordinator" else set()), (profile, seat))
                     if seat == "coordinator":
                         self.assertEqual(f["autoCompactWindow"], 200000, profile)
-                    # every seat but homelab-chat also denies the four tools nobody calls
-                    self.assertEqual(f["permissions"], {"deny": ["Artifact"] + (sorted(UNUSED_TOOLS) if seat in UNUSED_TOOL_SEATS else []) + (SCOUT_DENY + (["AskUserQuestion", "PushNotification"] if profile == "personal" else []) if seat == "scout" else []) + (COORDINATOR_DENY if seat == "coordinator" else [])}, (profile, seat))
+                    every_tool = profile == "personal" and seat in EVERY_TOOL_SEATS
+                    self.assertEqual(f["permissions"], {"deny": [] if every_tool else ["Artifact"] + (sorted(UNUSED_TOOLS) if denies_unused(seat, profile) else []) + (SCOUT_DENY + (["AskUserQuestion", "PushNotification"] if profile == "personal" else []) if seat == "scout" else []) + (COORDINATOR_DENY if seat == "coordinator" else [])}, (profile, seat))
                     for tool in COORDINATOR_KEEPS:
                         self.assertNotIn(tool, f["permissions"]["deny"], (profile, seat, tool))
                     self.assertIs(f["syncClaudeAiSkills"], False)
                     # bundled skills stay on so the Workflow tool keeps its short text (workflow-authoring carries the reference); every other bundled skill is off
                     self.assertIs(f["disableBundledSkills"], False)
                     self.assertEqual(set(f["skillOverrides"].values()), {"off"})
-                    # a seat that denies the Workflow tool has no use for workflow-authoring, so it is off there; the homelab chat seat keeps both
-                    self.assertEqual("workflow-authoring" in f["skillOverrides"], seat in UNUSED_TOOL_SEATS, (profile, seat))
+                    # a seat that denies the Workflow tool has no use for workflow-authoring, so it is off there; every other seat keeps both
+                    self.assertEqual("workflow-authoring" in f["skillOverrides"], denies_unused(seat, profile), (profile, seat))
                     # main-inbox is personal only: the work seat files do not name it (.chezmoitemplates/fleet_seat)
                     canonical = set(CANONICAL) - (set() if profile == "personal" else {"main-inbox"})
-                    self.assertEqual(set(f["skillOverrides"]), ((set(INSTALLED) | canonical | FROM_SOURCE) - keep) | BUNDLED_OFF | ({"workflow-authoring"} if seat in UNUSED_TOOL_SEATS else set()), (profile, seat))
+                    self.assertEqual(set(f["skillOverrides"]), ((set(INSTALLED) | canonical | FROM_SOURCE) - keep) | BUNDLED_OFF | ({"workflow-authoring"} if denies_unused(seat, profile) else set()), (profile, seat))
                     self.assertNotIn("synced", f["skillOverrides"])
             finally:
                 env.close()
@@ -1726,14 +1732,15 @@ class FleetFilesTest(unittest.TestCase):
             self.assertIn('seat builder keeps "loop"', str(raised.exception))
             # the same copy renders for a seat that does not keep "loop": the failure is the clash, not the copy
             self.assertEqual(set(json.loads(env.chezmoi("execute-template", stdin=define + call % "reviewer"))["skillOverrides"]) >= BUNDLED_OFF, True)
-            # workflow-authoring is off for every seat that denies the Workflow tool, so the refusal covers the builder and the lead (and not the homelab chat seat, which keeps the tool and the skill listed)
-            wfdef = with_keep(**{"builder": ["workflow-authoring"], "lead": ["workflow-authoring"], "homelab-chat": ["workflow-authoring"]})
-            for seat in ("builder", "lead"):
+            # workflow-authoring is off for every seat that denies the Workflow tool, so the refusal covers the builder and the scout (and not the lead or the homelab chat seat, which have the tool and the skill listed)
+            wfdef = with_keep(**{"builder": ["workflow-authoring"], "scout": ["workflow-authoring"], "lead": ["workflow-authoring"], "homelab-chat": ["workflow-authoring"]})
+            for seat in ("builder", "scout"):
                 with self.assertRaises(AssertionError) as raised:
                     env.chezmoi("execute-template", stdin=wfdef + call % seat)
                 self.assertIn('seat %s keeps "workflow-authoring"' % seat, str(raised.exception))
-            homelab = json.loads(env.chezmoi("execute-template", stdin=wfdef + call % "homelab-chat"))
-            self.assertNotIn("workflow-authoring", homelab["skillOverrides"])
+            for seat in ("lead", "homelab-chat"):
+                rendered = json.loads(env.chezmoi("execute-template", stdin=wfdef + call % seat))
+                self.assertNotIn("workflow-authoring", rendered["skillOverrides"], seat)
         finally:
             env.close()
 
