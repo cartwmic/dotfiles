@@ -3,10 +3,12 @@ with the real change and agent-report commands. The repository is personal, so n
 
     python3 tests/change-closeout/test_change_closeout.py -v
 """
+import contextlib
 import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -36,9 +38,7 @@ class ChangeCloseout(unittest.TestCase):
         cls.repo.mkdir()
         cls.git(cls, "init", "-q")
         cls.git(cls, "remote", "add", "origin", "https://github.com/cartwmic/scratch.git")
-        (cls.repo / "test_refund.py").write_text("import unittest\nclass Refund(unittest.TestCase):\n    def test_text(self): pass\n    def test_date(self): pass\nunittest.main()\n")
-        (cls.repo / "refund.test.ts").write_text('import { test } from "node:test";\ntest("shows the refund date", () => {});\n/*\ntest("is planned", () => {});\n*/\ntest.skip("is skipped", () => {});\ntest("fails", () => { throw Error("no"); });\n')
-        (cls.repo / "own_name.py").write_text("import sys, unittest\nclass A(unittest.TestCase):\n    def test_other(self): pass\nunittest.main(argv=[sys.argv[0], '-v'])\n")
+        (cls.repo / "test_refund.py").write_text("def test_text(): ...\ndef test_date(): ...\n")
         cls.git(cls, "add", ".")
         cls.git(cls, "commit", "-qm", "tests")
 
@@ -134,24 +134,41 @@ class ChangeCloseout(unittest.TestCase):
             self.assertIn("already closed out", self.change("closeout", ok=False))
             self.assertEqual(self.friction()[-1], (out["intent"], "closeout", "cartwmic/scratch: the refund sandbox was down"))
         self.assertEqual(len(self.friction()), 2)
-        self.assertEqual(sorted(path.name for path in self.repo.iterdir()), [".git", "intent.json", "own_name.py", "refund.test.ts", "test_refund.py"])
+        self.assertEqual(sorted(path.name for path in self.repo.iterdir()), [".git", "intent.json", "test_refund.py"])
         closed = [row for row in self.rows("coordinator/actions.jsonl") if row["action"] == "change-closeout"]
         self.assertEqual([row["outcome"] for row in closed], ["ok", "ok", "refused"] * 2)
         self.assertEqual(closed[1]["not_done"], 1)
 
-    def at_the_log_line(self, script):
-        """Run one closeout with this JavaScript in place of the write of its log line; write() does the real one."""
-        hook = self.dir / "hook.js"
-        hook.write_text("const fs = require('node:fs'); const real = fs.appendFileSync; delete process.env.NODE_OPTIONS;\n"
-                        "fs.appendFileSync = (...args) => { const write = () => real(...args); " + script + " };\n")
-        return subprocess.run(["change", "closeout"], cwd=self.repo, env={**self.env, "NODE_OPTIONS": f"--require={hook}"}, capture_output=True, text=True, timeout=60)
+    @contextlib.contextmanager
+    def stopped_at(self, log, flags):
+        """One closeout, stopped where it opens this log, because a pipe stands in for the file. Opening our end returns once the closeout is there."""
+        path = self.state / log
+        path.parent.mkdir(exist_ok=True)
+        kept = path.read_bytes() if path.exists() else None
+        path.unlink(missing_ok=True)
+        os.mkfifo(path)
+        first = subprocess.Popen(["change", "closeout"], cwd=self.repo, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(first.kill)
+        def never(*_):
+            raise TimeoutError(f"the closeout never opened {log}")
+        signal.signal(signal.SIGALRM, never)
+        signal.alarm(20)
+        end = os.open(path, flags)
+        signal.alarm(0)
+        yield first
+        path.unlink()
+        if kept is not None:
+            path.write_bytes(kept)
+        os.close(end)
 
     def test_a_closeout_killed_around_its_log_line_can_be_run_again(self):
         self.land()
-        for source, script in (("before the line", "process.kill(process.pid, 'SIGKILL');"), ("after the line", "write(); process.kill(process.pid, 'SIGKILL');")):
+        for source, log, flags in (("before the line", "agent-harness/agent-reports.jsonl", os.O_WRONLY), ("after the line", "coordinator/actions.jsonl", os.O_RDONLY)):
             with self.subTest(source):
                 out = self.closed_intent(source)
-                self.assertNotIn(self.at_the_log_line(script).returncode, (0, 1))
+                with self.stopped_at(log, flags) as first:
+                    first.kill()
+                    first.communicate()
                 if source == "before the line":
                     self.assertIn("Not done: 0", self.change("closeout"))
                 self.assertIn("already closed out", self.change("closeout", ok=False))
@@ -160,10 +177,9 @@ class ChangeCloseout(unittest.TestCase):
     def test_a_second_closeout_at_the_same_moment_is_refused(self):
         self.land()
         self.closed_intent()
-        # the second closeout runs in full while the first one is about to log; only the first may do so
-        first = self.at_the_log_line("""require('node:child_process').execSync('change closeout > "$HOME/second" 2>&1 || true'); write();""")
-        self.assertIn("Not done: 0", first.stdout, first.stderr)
-        self.assertIn("Another closeout is running", (self.dir / "second").read_text())
+        with self.stopped_at("agent-harness/agent-reports.jsonl", os.O_WRONLY) as first:
+            self.assertIn("Another closeout is running", self.change("closeout", ok=False))
+        self.assertIn("Not done: 0", first.communicate(timeout=60)[0])
         self.assertEqual(len(self.friction()), 1)
 
     def test_the_friction_is_logged_once_even_if_a_log_helper_outlives_the_closeout(self):
@@ -189,51 +205,24 @@ class ChangeCloseout(unittest.TestCase):
         self.git("remote", "set-url", "origin", "git@github.com:Cartwmic/scratch.git")
         self.assertIn("Not done: 0", self.change("closeout"))
 
-    def test_a_missing_test_and_a_git_failure_are_told_apart(self):
+    def test_a_named_test_must_be_on_main_and_no_test_is_reported_as_proven(self):
         out = self.closed_intent()
-        self.assertIn("git cat-file failed: fatal: invalid object name 'origin/main'", self.change("closeout", ok=False))
-        self.assertIn("invalid object name 'origin/main'", self.rows("coordinator/actions.jsonl")[-1]["reason"])
+        self.assertIn("git show failed: fatal: invalid object name 'origin/main'", self.change("closeout", ok=False))
         self.land()
-        main = subprocess.run(["git", "rev-parse", "--short", "origin/main"], cwd=self.repo, env=self.env, capture_output=True, text=True, check=True).stdout.strip()
-        (self.repo / "later.py").write_text((self.repo / "test_refund.py").read_text())  # passes here, but is not on main
-        for test, message in (("later.py::test_text", "path 'later.py' exists on disk, but not in 'origin/main'"),
-                              (str(self.repo / "later.py") + "::test_text", "git cat-file failed"),
-                              ("refund.test.ts::is planned", f"refund.test.ts::is planned is not proven on origin/main at {main}: missing."),
-                              ("refund.test.ts::is skipped", "skipped."), ("refund.test.ts::fails", "failed."), ("own_name.py::test_removed", "missing."),
-                              ("refund.test.ts::refund.test.ts", "missing.")):
+        (self.repo / "later.py").write_text("")  # here, but not on main
+        for test, message in (("later.py::test_text", "path 'later.py' exists on disk, but not in 'origin/main'"), (str(self.repo / "later.py") + "::test_text", "git show failed"), ("test_refund.py::test_removed", "The name test_removed is not in test_refund.py on origin/main")):
             out["examples"][1]["test"] = test
             self.save(self.form(), out)
-            with self.subTest(test):
-                self.assertIn(message, self.change("closeout", ok=False))
-                row = self.rows("coordinator/actions.jsonl")[-1]  # the log alone says which request, test and commit, and what happened
-                self.assertIn(message, row["reason"])
-                self.assertEqual(row["sha256"], out["intent"])
+            self.assertIn(message, self.change("closeout", ok=False))
+            row = self.rows("coordinator/actions.jsonl")[-1]  # the log alone says which request and what happened
+            self.assertIn(message, row["reason"])
+            self.assertEqual(row["sha256"], out["intent"])
         self.assertEqual(self.friction(), [])
-        out["examples"][1]["test"] = "refund.test.ts::shows the refund date"
-        self.save(self.form(), out)
-        self.assertIn("refund.test.ts::shows the refund date ran and passed on main", self.change("closeout"))
-        copies = subprocess.run(["git", "worktree", "list"], cwd=self.repo, env=self.env, capture_output=True, text=True).stdout
-        self.assertEqual(len(copies.splitlines()), 1, copies)
-
-    def test_a_pytest_or_go_test_is_never_counted_as_proven(self):
-        tests = {"test_pytest.py": "def test_text(): pass\n", "refund_test.go": 'package refund\n\nimport "testing"\n\nfunc TestDate(t *testing.T) {}\n'}
-        for name, source in tests.items():
-            (self.repo / name).write_text(source)
-        self.git("add", *tests)
-        self.git("commit", "-qm", "tests in other runners")
-        self.land()
-        out = self.closed_intent()
-        for row, test in zip(out["examples"], ("test_pytest.py::test_text", "refund_test.go::TestDate")):
-            row["test"] = test
-            self.save(self.form(), out)
-            self.assertIn("ay why in not_run", self.change("closeout", ok=False))
-            row["not_run"] = "the closeout does not start this runner"
+        out["examples"][1]["test"] = "test_refund.py::test_date"
         self.save(self.form(), out)
         report = self.change("closeout")
-        self.assertEqual(report.splitlines()[-1], "Not done: 0. Not proven, test not run: 2")
-        for example in EXAMPLES:
-            self.assertIn("NOT PROVEN, its test was not run: " + example, report)
-        self.assertNotIn("ran and passed", report)
+        self.assertIn("Read the reply\n  Test named, not run: test_refund.py::test_date", report)
+        self.assertEqual(report.splitlines()[-1], "Not done: 0. Tests named, not run: 2")
         self.assertEqual(self.rows("coordinator/actions.jsonl")[-1]["not_run"], 2)
 
     def test_a_closeout_that_logs_nothing_stays_open(self):

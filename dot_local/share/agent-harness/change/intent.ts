@@ -116,7 +116,7 @@ export type Closeout = {
   intent: string;
   asked: (Result & { words: string })[];
   lines: (Result & { line: string })[];
-  examples: (Result & { example: string; test: string; not_run: string })[];
+  examples: (Result & { example: string; test: string })[];
   friction: string;
 };
 
@@ -126,7 +126,7 @@ export function closeoutTemplate(record: RecordFile): Closeout {
     intent: record.sha256,
     asked: [{ words: "", ...blank }],
     lines: record.lines.map(line => ({ line, ...blank })),
-    examples: (record.examples ?? []).map(example => ({ example, test: "", ...blank, not_run: "" })),
+    examples: (record.examples ?? []).map(example => ({ example, test: "", ...blank })),
     friction: "",
   };
 }
@@ -142,66 +142,42 @@ function checkResult(result: Result, what: string, more: string[] = []): void {
   requireText(done ? result.proof : result.not_done, "one line of proof or not_done for: " + what);
 }
 
-function sameItems(actual: unknown, expected: string[], field: string): void {
-  if (!Array.isArray(actual) || JSON.stringify(actual) !== JSON.stringify(expected)) {
-    throw Error("Closeout " + field + " must repeat the approved intent exactly, in order");
-  }
+function sameItems(rows: unknown, expected: string[], field: string, key: string): void {
+  if (!Array.isArray(rows)) throw Error("Add the field " + field);
+  rows.forEach((row, i) => {
+    if (typeof row?.[key] !== "string") throw Error("Add the field " + key + " to row " + (i + 1) + " of " + field);
+  });
+  if (JSON.stringify(rows.map(row => row[key])) !== JSON.stringify(expected)) throw Error("Closeout " + field + " must repeat the approved intent exactly, in order");
 }
 
-const SAID: [string, RegExp][] = [["failed", /^(not ok|FAIL|ERROR|expected failure)/], ["skipped", /^(# (SKIP|TODO)|skipped)/], ["unclear", /^(?!ok$)/]];
-
-/** How to run one named test, and how to read the result. One rule: it passed only if the runner's own list has a test of exactly that name and says it
- * passed. Exit code 0 proves nothing, because runners also use it for a skipped test and for no test at all. */
-export function namedTest(file: string, name: string) {
-  const reader = (row: RegExp) => (status: number | null, output: string) => {
-    const said = [...output.matchAll(row)].map(([, verdict, mark]) => mark?.trim() || verdict);
-    if (!said.length) return status === 0 || status === 5 ? "missing" : "unclear"; // Python exits 5 when no test ran
-    return SAID.find(([, words]) => said.some(text => words.test(text)))?.[0] ?? (status === 0 ? "passed" : "unclear");
-  };
-  const literal = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  if (/\.py$/.test(file) && /^\w+$/.test(name)) {
-    return { command: ["python3", "-B", file, "-v", "-k", "*." + name],
-      // "name (module.Class.name) ... ok", with the docstring's first line in between if it has one
-      result: reader(RegExp("^" + name + " \\([\\w.<>]*\\)(?:\\n.*)? \\.\\.\\. (.*)$", "gm")) };
-  }
-  if (/\.[cm]?[jt]s$/.test(file)) {
-    return { command: ["node", "--test-reporter=tap", "--test-name-pattern", "^" + literal(name) + "$", file],
-      // "ok 1 - name", then its type; a group of tests has the type suite
-      result: reader(RegExp("^ *((?:not )?ok) \\d+ - " + literal(name.replace(/[\\#]/g, "\\$&")) + "( # .*)?\\n *---\\n *duration_ms: .*\\n *type: 'test'$", "gm")) };
-  }
-  throw Error("Cannot run " + file + "::" + name + " by name. Say why in not_run");
-}
-
-/** Refuse a gap. `runTest` runs one test from main and throws unless it ran and passed. */
-export function checkCloseout(record: RecordFile, input: Closeout, runTest: (path: string, name: string) => void) {
+/** Refuse a gap. `onMain` gives the text of a file on main and throws if main has no such file. No test is run here, so none is reported as proven. */
+export function checkCloseout(record: RecordFile, input: Closeout, onMain: (path: string) => string) {
   if (input?.intent !== record.sha256) throw Error("This closeout is for another intent");
   if (!Array.isArray(input.asked) || !input.asked.length) throw Error("Copy each thing the owner asked for, in the owner's words, into asked");
   for (const part of input.asked) {
     requireText(part?.words, "words: the owner's words, on every row of asked");
     checkResult(part, part.words);
   }
-  sameItems(input.lines?.map(row => row?.line), record.lines, "lines");
+  sameItems(input.lines, record.lines, "lines", "line");
   input.lines.forEach(row => checkResult(row, row.line));
-  sameItems(input.examples?.map(row => row?.example), record.examples ?? [], "examples");
+  sameItems(input.examples, record.examples ?? [], "examples", "example");
   requireText(input.friction, 'friction: one line on what slowed the work, or "none"');
   for (const row of input.examples) {
-    checkResult(row, row.example, ["test", "not_run"]);
+    checkResult(row, row.example, ["test"]);
     if (!row.proof.trim()) continue;
     const [path, name, extra] = row.test.split("::");
     if (!path || !name || extra !== undefined) throw Error("Name the test as path::name for: " + row.example);
-    if (row.not_run.trim()) requireText(row.not_run, "one line of not_run (why its test cannot run here) for: " + row.example);
-    else runTest(path, name);
+    const whole = RegExp("(?<!\\w)" + name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?!\\w)"); // test_old_text is not test_old
+    if (!whole.test(onMain(path))) throw Error("The name " + name + " is not in " + path + " on origin/main");
   }
   const line = (text: string, row: Result) => (row.proof.trim() ? "Done: " : "NOT DONE: ") + text + "\n  " + (row.proof.trim() || row.not_done.trim());
-  const notRun = input.examples.filter(row => row.proof.trim() && row.not_run.trim());
   return {
     notDone: [...input.asked, ...input.lines, ...input.examples].filter(row => row.not_done.trim()).length,
-    notRun: notRun.length,
+    notRun: input.examples.filter(row => row.proof.trim()).length,
     report: [
       ...input.asked.map(row => line(row.words, row)),
       ...input.lines.map(row => line(row.line, row)),
-      ...input.examples.map(row => notRun.includes(row) ? "NOT PROVEN, its test was not run: " + row.example + "\n  Test: " + row.test + "\n  Why it was not run: " + row.not_run.trim() + "\n  Seen by hand: " + row.proof.trim()
-        : line(row.example, row) + (row.proof.trim() && "\n  " + row.test + " ran and passed on main")),
+      ...input.examples.map(row => line(row.example, row) + (row.proof.trim() && "\n  Test named, not run: " + row.test)),
     ],
   };
 }

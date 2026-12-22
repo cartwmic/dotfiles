@@ -16,7 +16,7 @@ const { execFileSync, spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const root = path.resolve(__dirname, "../share/agent-harness");
 const { appendAction, validateAction } = require(root + "/change/actionlog.ts");
-const { authorize, checkCloseout, closeoutTemplate, hashIntent, namedTest, question, verifyIntent } = require(root + "/change/intent.ts");
+const { authorize, checkCloseout, closeoutTemplate, hashIntent, question, verifyIntent } = require(root + "/change/intent.ts");
 const started = Date.now();
 const change_id = randomUUID();
 // Loop Engine also uses this command for its stdin protocol and the steps printed by the provider.
@@ -56,21 +56,6 @@ function git(...args) {
   if (error || status !== 0) throw Error("git " + args[0] + " failed: " + (error?.message || stderr.trim() || "exit " + status));
   return stdout;
 }
-/** Run one test in a clean copy of main. A git failure keeps git's words; a test's own output goes to the screen and not to the log. */
-function runOnMain(file, name) {
-  const { command: [bin, ...args], result } = namedTest(file, name);
-  git("cat-file", "-e", "origin/main:" + file);
-  const main = git("rev-parse", "--short", "origin/main").trim();
-  const copy = path.join(require("node:os").tmpdir(), "closeout-" + randomUUID());
-  git("worktree", "add", "--quiet", "--detach", copy, main);
-  try {
-    const { error, status, stdout, stderr } = spawnSync(bin, args, { cwd: copy, encoding: "utf8", maxBuffer: 1 << 26, timeout: 600_000 });
-    const said = error ? "unclear (" + error.code + ")" : result(status, stdout + "\n" + stderr);
-    if (said === "passed") return;
-    console.error([stdout, stderr, error?.message].join("\n").trim().split("\n").slice(-20).join("\n"));
-    throw Error(file + "::" + name + " is not proven on origin/main at " + main + ": " + said + ". Fix it or run git fetch. If it cannot run here, or its runner does not list each test by name, say why in not_run");
-  } finally { git("worktree", "remove", "--force", copy); }
-}
 const reports = path.join(path.dirname(state), "agent-harness");
 const log = process.env.AGENT_HARNESS_REPORT_LOG || path.join(reports, "agent-reports.jsonl");
 function closed(sha256) {
@@ -100,7 +85,7 @@ function fillOrClose(record, file) {
     return { template: true, sha256: record.sha256 };
   }
   const input = JSON.parse(fs.readFileSync(file, "utf8"));
-  const { notDone, notRun, report } = checkCloseout(record, input, runOnMain);
+  const { notDone, notRun, report } = checkCloseout(record, input, file => git("show", "origin/main:" + file));
   const off = path.join(reports, "agent-report.off");
   if (fs.existsSync(off)) throw Error("The feedback log is switched off, so this is not closed. Remove " + off + " and run this again");
   const { T3CODE_THREAD_ID, CODEX_THREAD_ID, CLAUDE_CODE_SESSION_ID, COORDINATOR_SEAT } = process.env;
@@ -109,7 +94,7 @@ function fillOrClose(record, file) {
   fs.appendFileSync(log, JSON.stringify({ ts: new Date().toISOString().slice(0, 19) + "Z", run: record.sha256, stage: "closeout", seat: COORDINATOR_SEAT || "lead",
     message: record.repo + ": " + input.friction.trim(), session: T3CODE_THREAD_ID || CODEX_THREAD_ID || CLAUDE_CODE_SESSION_ID || null }) + "\n");
   if (!closed(record.sha256)) throw Error("The feedback log " + log + " did not keep the line, so this is not closed. Run this again");
-  console.log([...report, "Not done: " + notDone + ". Not proven, test not run: " + notRun].join("\n"));
+  console.log([...report, "Not done: " + notDone + ". Tests named, not run: " + notRun].join("\n"));
   return { sha256: record.sha256, not_done: notDone, not_run: notRun };
 }
 function launch() {

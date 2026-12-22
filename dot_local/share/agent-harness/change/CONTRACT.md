@@ -62,21 +62,14 @@ command again.
 | `asked` | Each thing the owner asked for, as `words` copied from the owner's own messages |
 | `lines`, `examples` | Prefilled from the intent, in order |
 | `test` | For each example shown working, `path::name` of its test on `origin/main` |
-| `not_run` | Empty, or why that test cannot run here |
 | `proof` or `not_done` | On every row, exactly one: what was seen working, or why it was not done and where it went |
 | `friction` | One line on what slowed the work, or `none` |
 
-The command runs each named test once in a clean copy of `origin/main`. It
-counts as passed only if the runner's own list has a test of exactly that name
-and says it passed. Exit code 0 alone proves nothing. Anything else is refused,
-and the log says which: `failed`, `skipped`, `missing` or `unclear` (the
-runner's list has no plain answer), with the test, the commit and the intent.
-It can run a Python file that calls `unittest.main()` and a file of Node tests.
-For any other runner, one that does not list each test by name, and a test that
-needs a browser, a live system or another computer, write the reason in
-`not_run`: the report lists that example as not proven, with the test and the
-reason, and never as done. Whether a test proves its sentence is for the
-reviewer of its PR.
+The command does not run the tests, and the report says so for each one: `Test
+named, not run`. It checks that the file is on `origin/main` and has the exact
+name in its text, and otherwise refuses with both. A name that is only in a
+comment passes. Whether a test passes is for GitHub's checks, and whether it
+proves its sentence is for the reviewer of its PR.
 
 The command refuses a checkout of another repository, an unfilled row, a
 changed line or example, a missing field, and a second closeout of the same
