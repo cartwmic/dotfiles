@@ -140,6 +140,13 @@ has the PR, just before it saves an answer, before it publishes the status and
 last of all before the merge call. If T3 restarts while a reviewer answers, run
 `change review` again.
 
+Each finding says in `happens` what somebody does in normal use so that it
+occurs. If the reviewer leaves it empty, the finding is dropped: it gets no ID,
+mark, recheck, owner card or line in the message after the merge. The stored
+answer keeps it, and the review's log row counts it as `dropped`. T3 turns back
+an answer in which a finding lacks the field, so it never counts as dropped. A
+finding saved before the field existed is kept, and so is one the tool adds.
+
 A finding stays serious once any reviewer called it serious. A repeat of it
 counts as serious, and so does a recheck's finding that it, or a repeat of it,
 is not really fixed. If a repeat is the first to call it serious, it is a finding of its
@@ -162,9 +169,9 @@ card must account for every line no PR has covered. No code checks that.
 follow-up says it is real and stays for now, so a finding the reviewer
 called serious needs `--owner` for that mark. Declining a serious finding
 needs no card, but the reason must name what was checked: a code line, a
-test or a run. If the lead cannot show it or is not sure, the risk counts
-as real: fix it, or ask the owner with `--owner`. The code checks only that
-a reason is there.
+test or a run. A serious finding that can happen here and that the lead wants
+to leave in goes to the owner with `--owner`. The code checks only that a
+reason is there.
 
 A serious risk the lead finds itself, which no reviewer reported, also
 reaches the owner before the merge: fix it, or send it up before `land` is

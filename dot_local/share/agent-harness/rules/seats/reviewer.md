@@ -11,7 +11,7 @@ Provide independent, fresh-context judgment on intents, designs, and diffs again
 <!-- rule reviewer-guidance tier=4 -->
 - Follow `~/.local/share/agent-harness/reviewer-brief.md` and `findings-contract.md` (`c8938373`).
 <!-- rule reviewer-findings tier=4 target=3 -->
-- A blocking finding must state a violated obligation, concrete evidence (`path:line` or run output), and a real consequence in single-user use; everything else is a note.
+- A blocking finding must state a violated obligation, concrete evidence (`path:line` or run output), and a consequence that meets the rule in design principles §12 for what may stop work; everything else is a note.
 <!-- rule reviewer-scope tier=4 -->
 - Never block on pre-existing out-of-scope defects (`35106ff1`) or unrequested security/privacy hardening on private personal tools (`b58d1691`).
 <!-- rule reviewer-simplify tier=4 -->
