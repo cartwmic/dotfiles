@@ -133,7 +133,7 @@ def l1_missed_handoff(s):
     actual = [r["item"] for r in first.rows if r.get("action") == "watchdog-liveness"
               and r.get("outcome") == "missing-handoff"]
     assert sorted(actual) == sorted(L1_ITEMS), "only Pi and Cursor should be flagged"
-    first.acked()
+    first.no_card()
     sent, = _deliveries(first.rows, "liveness")
     assert (sent["outcome"], sent["destination"], sent["attempt"]) == ("sent", s.coord, 1)
     marker = sent["marker"]
@@ -233,8 +233,8 @@ def l1_ledger_and_repeat(s):
                 n["outcome"] != "sent" or n["destination"] != s.coord or sorted(n["items"]) != fresh
                 for n in notices):
             problems.append(f"scan {index}: wrong liveness delivery")
-        if len(_deliveries(tick.rows, "watchdog-alert")) != int(bool(fresh)):
-            problems.append(f"scan {index}: wrong alert card count")
+        if _deliveries(tick.rows, "watchdog-alert"):
+            problems.append(f"scan {index}: unexpected alert card")
         escalations = _deliveries(tick.rows, "main-escalation")
         if len(escalations) != int(index == 3) or any(
                 n["outcome"] != "sent" or sorted(n["items"]) != [idle, nothread] for n in escalations):

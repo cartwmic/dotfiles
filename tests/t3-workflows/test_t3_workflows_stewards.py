@@ -240,7 +240,7 @@ process.env.SEAT_MODELS_PATH = '/nonexistent/models.json';
 const noSeats = await runAsync('steward-token-efficiency', {});
 if (noSeats.result.outcome !== 'config-failed' || noSeats.calls.length !== 0) fail(`no seat file: ${JSON.stringify(noSeats)}`);
 const wd = await runAsync('watchdog-hourly', {});
-if (!['healthy', 'skipped-disabled'].includes(wd.result.outcome) && !String(wd.result.outcome).startsWith('alerted')) fail(`watchdog broke without a seat file: ${JSON.stringify(wd.result)}`);
+if (!['healthy', 'skipped-disabled', 'info-logged'].includes(wd.result.outcome) && !String(wd.result.outcome).startsWith('alerted')) fail(`watchdog broke without a seat file: ${JSON.stringify(wd.result)}`);
 process.env.SEAT_MODELS_PATH = modelsPath;
 
 // a steward switched off in schedule-approvals.yaml starts nothing
