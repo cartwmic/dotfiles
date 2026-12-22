@@ -68,7 +68,8 @@ drafts and do not come here.
    changes or the owner waives it. A new submission of the same text is refused before any reader
    starts, with the finding, and a later or parallel review of it cannot overrule the
    finding. This covers a copy under another name whose records are in the same folder,
-   and the same evidence kept in another place.
+   and the same evidence kept in another place or named by another path. A copy checked in
+   another folder has its own records, so there every reader reads it afresh.
    An unreadable reply does not hold: submit the same text again, and every reader reads
    it again in full. The first readable review decides, so asking again cannot remove a
    finding. Read the unreadable reply too: a risk only it names is not carried over.
@@ -78,11 +79,12 @@ drafts and do not come here.
    interface trusts the workflow and local record store. It refuses a missing or
    extra reviewer, another model, a thread that wrote the file or already read it, a
    reader asked again after it replied, and a submission already judged. When the file or
-   its evidence changed during the review it records what was found and exits 1.
+   its evidence changed or went missing during the review it records what was found and exits 1.
    It prints `findings`, `incomplete` and `retried` (reviewer, thread and reason) and
    `round`: the counted reviews of this path since it last signed off, this one included.
    A review counts when every reader finished or one of them found something misleading.
-   `round` is 0 when this one does not count.
+   `round` is 0 when this one does not count. A clean review of a submission that was
+   already replaced by a newer one signs nothing, so the count carries on.
 
 The result includes `passed`, `outcome` (`passed`; `blocked`, a reader found something
 blocking; `reviewer-failed`, nobody did but the review is incomplete; or `check-failed`),
@@ -131,7 +133,7 @@ Command checks can satisfy precision at `answer` level. They cannot grant
 `vouch waive FILE --by owner --decision ASK_ID --reason "..."` appends one `waive` record: `{"t":"waive","fp","submission","decision","reason","answer_sha","by":"owner","at"}`.
 It is refused (exit 1, or 2 for a missing `--decision`/`--reason`, nothing written) when:
 - `--by` is not `owner`, or names a writer of the bytes;
-- the file has no `sign-off` content record for its current bytes, or any of its checks has not run on those bytes;
+- the file has no `sign-off` content record for its current bytes, or its latest submission has no counted review: a review nobody finished cannot be waived, and an earlier one does not stand in for it;
 - the ask does not hold Michael's own answer (`ownerAnswerFault` in the coordinator's `04-owner-answer.ts`, with an absent or null `answered_by` refused too): its state is not `answered`, `relayed` or `decided`, it has no answer time or words, `answered_by` is not exactly `michael` (or, for a native 32-hex T3 decision card, not `Main` or `owner`), or `closed_by` starts with `t3:`;
 - the owner's answer itself does not contain the file's full SHA-256 (or, for a native T3 decision card, a bounded 32–64 hex prefix of it in the picked choice slug, such as `waive-<34-hex>`): the option he picked (its title or consequence), his Other text, or his answer. The question, the summary or an option he did not pick naming it is not enough, so a "no" to a question that names the SHA-256 does not waive;
 - the owner's choice is a refusal: the picked option's title, his Other text or his answer starts with a negative key (`no`, `reject`, `deny`, `stop`, `hold` or `cancel`; the first word, lower-cased, punctuation removed; for native T3 choice slugs, the segment before the first `-` is read, so authors must name choice keys plainly), even when it names the SHA-256. The picked option's consequence is not read for this;
@@ -141,7 +143,7 @@ It is refused (exit 1, or 2 for a missing `--decision`/`--reason`, nothing writt
 
 `answer_sha` is the SHA-256 of the answer words (the picked option, the Other text, the answer, and any native T3 `reason` stored as `detail` — which is bound against tampering without affecting choice matching or `other_affirmed`), each written as its UTF-8 byte length, a colon, the bytes and a newline.
 
-`verify` counts a `waive` record only for the current submission with unchanged evidence when every one of these holds at each verify: its `fp` is the file's current SHA-256; the level is `sign-off`; `by` is `owner` and no writer is the owner; every check the level needs has run on these bytes; and a fresh read of the ask passes the same owner-answer rule, is not a negative answer, names the SHA-256 in an affirmative choice, has Other text (if any) that starts with an affirmative key, and gives the same `answer_sha`.
+`verify` counts a `waive` record only for the current submission with unchanged evidence when every one of these holds at each verify: its `fp` is the file's current SHA-256; the level is `sign-off`; `by` is `owner` and no writer is the owner; that submission has a counted review; and a fresh read of the ask passes the same owner-answer rule, is not a negative answer, names the SHA-256 in an affirmative choice, has Other text (if any) that starts with an affirmative key, and gives the same `answer_sha`.
 Otherwise the file is not signed off. A waived file lists its failed checks as before. Changing one byte makes the file `bytes-changed`.
 
 ### Ledger port

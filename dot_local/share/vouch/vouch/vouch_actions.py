@@ -22,7 +22,7 @@ class RunResult:
 
 class Store(Protocol):
     def records(self) -> List[Record]: ...
-    def append(self, record: Record) -> None: ...
+    def append(self, *records: Record) -> None: ...
 
 
 class Files(Protocol):
@@ -307,8 +307,7 @@ def waive_file(ports: Ports, path: str, by: str, decision: str, reason: str) -> 
     if d.level_of(records, fp) != d.SIGN_OFF_LEVEL:
         raise WaiveRefused(f"{path}: only a file recorded at level {d.SIGN_OFF_LEVEL} can be waived", "not-sign-off")
     records = signed_records(ports, path, records, fp)
-    ran = d.checks_run(d.independent_checks(records, fp), fp)
-    missing = [c for c in d.needs_of(d.SIGN_OFF_LEVEL) if c not in ran]
+    missing = not_run(d.independent_checks(records, fp), path)
     if missing:
         raise WaiveRefused(f"{path}: these checks have not run on these bytes: {', '.join(missing)}", "not-run")
     try:
@@ -335,7 +334,7 @@ def waive_file(ports: Ports, path: str, by: str, decision: str, reason: str) -> 
     return record
 
 
-def _waiver(ports: Ports, stored: Sequence[Record], records: Sequence[Record], fp: str, level: str) -> Tuple[Optional[Record], Optional[str], Optional[str]]:
+def _waiver(ports: Ports, path: str, stored: Sequence[Record], records: Sequence[Record], fp: str, level: str) -> Tuple[Optional[Record], Optional[str], Optional[str]]:
     """The last waive record for these bytes, when it still counts, plus a safe rejection cause and decision id when a waive record is rejected."""
     waives = [r for r in stored if r.get("t") == "waive" and r.get("fp") == fp]
     if not waives:
@@ -347,8 +346,7 @@ def _waiver(ports: Ports, stored: Sequence[Record], records: Sequence[Record], f
         return None, "wrong-level", decision_id
     if waive.get("by") != "owner" or d.same_person("owner") in d.writers(stored, fp):
         return None, "self-vouch", decision_id
-    ran = d.checks_run(records, fp)
-    if any(c not in ran for c in d.needs_of(d.SIGN_OFF_LEVEL)):
+    if not_run(records, path):
         return None, "checks-missing", decision_id
     try:
         row = _ask_or_none(ports, str(waive.get("decision", "")))
@@ -432,7 +430,7 @@ def verify_file(ports: Ports, path: str) -> Verdict:
         passed = (len(needs) > 0 or low is not None) and len(missing) == 0 and (low is None or len(failed) == 0)
         if passed:
             return Verdict(True, d.PASSED, fp, level, missing, failed, low, state="lowered" if low is not None else "passed")
-        waive, waive_fault, waive_decision = _waiver(ports, stored, records, fp, level)
+        waive, waive_fault, waive_decision = _waiver(ports, path, stored, records, fp, level)
         if waive is not None:
             return Verdict(True, d.WAIVED, fp, level, missing, failed, None, state="waived", waive=waive)
         return Verdict(False, d.NOT_PASSED, fp, level, missing, failed, low, state="failed",
@@ -448,8 +446,16 @@ def latest_submission(records, path):
 
 def counted(review):
     """A review counts once both its records are there, unless a reviewer did not finish and nobody found anything misleading."""
-    judgments = [r for r in review if r["t"] == "check"]
+    judgments = [r for r in review if r.get("kind") == "judgment"]
     return {"precision", "recall"} <= {r["check"] for r in judgments} and any(not r.get("incomplete") or d.misleading(r) for r in judgments)
+
+
+def not_run(records, path):
+    """The sign-off checks the latest submission of this path has not had. A review that does not count has run neither of its two."""
+    latest = latest_submission(records, path)
+    review = [r for r in records if latest and r.get("t") == "check" and r.get("submission") == latest["submission"]]
+    ran = {r["check"] for r in review if counted(review) or r.get("kind") == "mechanical"}
+    return [c for c in d.needs_of(d.SIGN_OFF_LEVEL) if c not in ran]
 
 
 def review_round(records, path):
@@ -461,13 +467,15 @@ def review_round(records, path):
         if counted(review):
             count = 1 if signed else count + 1
             signed = any(r["t"] == "waive" for r in review) or (
-                all(r["passed"] for r in review) and not d.standing(records[:places[-1]], check["fp"], check["sources"]))
+                all(r["passed"] for r in review) and latest_submission(records[:places[-1]], path) is check
+                and not d.standing(records[:places[-1]], check["fp"], check["sources"]))
     return count
 
 
-def inputs_current(ports, receipt):
+def inputs_current(ports, receipt, path):
+    """Are the page and its evidence still what this submission read? A file that cannot be read has changed."""
     try:
-        return all(d.fingerprint(ports.files.read(p)) == digest for p, digest in receipt["sources"].items())
+        return all(d.fingerprint(ports.files.read(p)) == digest for p, digest in [(path, receipt["fp"]), *receipt["sources"].items()])
     except VouchError:
         return False
 
@@ -478,7 +486,7 @@ def signed_records(ports, path, stored, fp):
     other = [r for r in stored if r.get("t") not in ("check", "waive")]
     if not review or review["fp"] != fp:
         return other
-    if not inputs_current(ports, review):
+    if not inputs_current(ports, review, path):
         return other + [dict(review, passed=False)]
     # The standing ones come last, so they are the latest word on their check.
     return other + [r for r in stored if r.get("submission") == review["submission"]] + d.standing(stored, fp, review["sources"])

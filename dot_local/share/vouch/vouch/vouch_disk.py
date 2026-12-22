@@ -46,7 +46,8 @@ class FileStore:
         self._warned = True
         self._warn(f"vouch: {self.path} ends with a half-written line (a crash during an append); {what}")
 
-    def append(self, record: Record) -> None:
+    def append(self, *records: Record) -> None:
+        """Add the records in one write."""
         os.makedirs(os.path.join(self._dir, ".vouch"), exist_ok=True)
         if os.path.exists(self.path):
             with open(self.path, "rb") as fh:
@@ -61,7 +62,7 @@ class FileStore:
                     with open(self.path, "r+b") as fh:
                         fh.truncate(start)
         with open(self.path, "ab") as fh:
-            fh.write((dumps(record) + "\n").encode("utf-8", errors="replace"))
+            fh.write("".join(dumps(record) + "\n" for record in records).encode("utf-8", errors="replace"))
 
     def records(self) -> List[Record]:
         if not os.path.exists(self.path):

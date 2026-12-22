@@ -327,11 +327,14 @@ def cmd_judge(call: Call) -> int:
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise VouchError(f"Invalid judgment: {exc}") from exc
     findings, incomplete, retried = (rows[0][k] for k in ("findings", "incomplete", "retried"))
-    changed = current["fp"] != d.fingerprint(ports.files.read(path)) or not u.inputs_current(ports, current)
+    changed = not u.inputs_current(ports, current, path)
     for row in rows:
+        row["at"] = ports.clock.now()
         if changed:  # It cannot sign, but what it found stays true of the submitted text.
             row.update(passed=False, cleared=[], incomplete=[*incomplete, dict(reviewer="", thread="", reason="Report or evidence changed during review")])
-        ports.store.append(dict(row, at=ports.clock.now()))
+    # A misleading finding goes first, so a save that is cut off keeps it or keeps nothing.
+    rows.sort(key=lambda row: not d.misleading(row))
+    ports.store.append(*rows)
     counted = u.counted(rows)
     call.out(json.dumps({"round": u.review_round(ports.store.records(), path) if counted else 0,
                          "findings": findings, "incomplete": incomplete, "retried": retried}, ensure_ascii=False))

@@ -127,6 +127,14 @@ class Mechanical(Base):
         Path(doc).write_text(bad.replace("393", "392.8").replace("424.5", "424.6"))
         self.check(doc, ok=True)
 
+    def test_markdown_totals_and_breakdown(self):
+        from vouch.vouch_check import arithmetic
+        self.assertEqual(arithmetic("392.8 / 73.8 = 5.3 and 2 * 3 = 6"), [])
+        self.assertEqual(len(arithmetic("392.8 / 73.8 = 5.2 and 7 - 2 = 3")), 2)
+        bad = "| Job | A | B | Total |\n|---|---|---|---|\n|CI|1|2|4|\n|Local|1|1|2|\n|**Total**|2|4|5|\n55 missing (22 homelab, 27 dotfiles)"
+        self.assertEqual({e["kind"] for e in arithmetic(bad)}, {"column-sum", "row-sum", "arithmetic"})
+        self.assertEqual(arithmetic(bad.replace("2|4|5", "2|3|5").replace("1|2|4", "1|2|3").replace("55", "49")), [])
+
     def test_intent_22a(self):
         a, b = self.write("ask.md", "tasks end at 16:00Z"), self.write("PLAN-2.2.md", "Only the owner approves renewal")
         doc = self.write("intent-2.2a.md", 'ask.md:1 "tasks end at 16:00Z"\n')
@@ -373,12 +381,13 @@ class AddRunVerify(Base):
         for before, stands in ((review("x"), False), (review("x", "note"), False), (review("x", "unreadable-reply"), False), (review("x", "hidden-risk"), True),
                                (review("x", "false-claim"), True), (review("x", "unreadable-reply", "hidden-risk"), True), (review("x", "hidden-risk", fp="other"), False),
                                (review("x", "hidden-risk", sources={"a/facts.md": "other"}), False), (review("x", "hidden-risk", sources={}), False),
-                               (review("x", "hidden-risk", sources={"b/facts.md": fingerprint(facts)}), True), (review("x", "hidden-risk", file="copy.md"), True)):
+                               (review("x", "hidden-risk", sources={"b/facts.md": fingerprint(facts)}), True),
+                               (review("x", "hidden-risk", sources={"a/facts.md": fingerprint(facts), "a/../a/facts.md": fingerprint(facts)}), True), (review("x", "hidden-risk", file="copy.md"), True)):
             records = [*before, *clean]
             held = standing(records, fingerprint(text), {"a/facts.md": fingerprint(facts)})
             self.assertEqual([r["submission"] for r in held], ["x"] * stands, before)
             for now, passes in ((facts, not stands), (b"changed", False)):
-                ports = SimpleNamespace(files=SimpleNamespace(read=lambda path: now))
+                ports = SimpleNamespace(files=SimpleNamespace(read=lambda path: text if path == "r.md" else now))
                 latest = {r["check"]: r["passed"] for r in signed_records(ports, "r.md", records, fingerprint(text))}
                 self.assertEqual(all(latest.get(c) for c in ("mechanical", *kinds)), passes, (before, now))
 
@@ -416,16 +425,45 @@ class AddRunVerify(Base):
         self.assertEqual(self.resubmit(f), ["already-failed"])
 
     def test_a_finding_is_kept_when_the_page_changed_during_the_review(self):
-        for found, errors, rounds in (({}, [], 0), (RISK, ["already-failed"], 1)):
+        for found, errors, rounds, change in (({}, [], 0, "changed\n"), ({}, [], 0, None), (RISK, ["already-failed"], 1, None), (RISK, ["already-failed"], 1, "changed\n")):
+            if errors:
+                (self.work / ".vouch/records.jsonl").unlink()
             f = self.write("r.md")
             receipt = self.submit(f)
-            self.write("r.md", "changed\n")
+            if change is None:
+                Path(f).unlink()
+            else:
+                self.write("r.md", change)
             judged = self.judge(f, receipt, neon=found)
             self.assertEqual((judged.returncode, json.loads(judged.stdout)["round"]), (1, rounds))
             self.assertIn("changed during review", judged.stderr)
             self.write("r.md")
             self.assertFalse(self.signed_off(f), "it cannot sign the page off")
             self.assertEqual(self.resubmit(f), errors)
+
+    def test_which_reviews_an_owner_may_waive(self):
+        from vouch.vouch_actions import not_run
+        def submitted(name, *judged, passed=True, **more):
+            yield dict(t="check", kind="mechanical", check="mechanical", passed=passed, file="r.md", submission=name, fp="fp", sources={})
+            yield from (dict(more, t="check", kind="judgment", check=c, passed=False, submission=name) for c in judged)
+        both, late = ("precision", "recall"), [dict(reviewer="neon")]
+        found = [dict(kind="false-claim")]
+        for records, missing in (([], ["mechanical", *both]), (submitted("a", passed=False), both), (submitted("a"), both), (submitted("a", "precision"), both),
+                                 (submitted("a", *both), []), (submitted("a", *both, incomplete=late), both), (submitted("a", *both, incomplete=late, findings=found), []),
+                                 ([*submitted("a", *both, findings=found), *submitted("b")], both), ([*submitted("a"), *submitted("b", *both)], [])):
+            records = list(records)
+            self.assertEqual(sorted(not_run(records, "r.md")), sorted(missing), records)
+            self.assertEqual(len(not_run(records, "other.md")), 3)
+
+    def test_the_reviewer_list_is_whole_and_names_each_once(self):
+        from vouch.vouch_check import reviewer_list
+        from vouch.vouch_rules import Usage
+        self.assertEqual(reviewer_list(json.dumps([dict(REVIEWERS[0], seat="x"), REVIEWERS[1]])), REVIEWERS[:2])
+        a = dict(name="a", model="one")
+        for bad in ("x", "3", "null", "{}", "[]", '["a"]', *(json.dumps(r) for r in (
+                [dict(name="a")], [dict(model="one")], [dict(a, model=" ")], [dict(a, name=" ")], [dict(a, name=1)], [dict(a, model=None)], [a, a], [a, dict(a, name=" a ")]))):
+            with self.assertRaises(Usage, msg=bad):
+                reviewer_list(bad)
 
     def test_a_submission_names_its_writer_and_reviewers(self):
         f = self.write("r.md")
@@ -464,6 +502,20 @@ class AddRunVerify(Base):
         waived = [*records(bad), dict(t="waive", submission="r.md0"), dict(t="check", kind="mechanical", file="r.md", submission="n", fp="n", sources={}),
                   *(dict(t="check", kind="judgment", check=c, passed=False, submission="n") for c in ok)]
         self.assertEqual(review_round(waived, "r.md"), 1, "a waived page starts again")
+        (first, *first_read), (second, *second_read), third = (list(records(r)) for r in (ok, found, bad))
+        for n, rows in enumerate(([first, *first_read], [second, *second_read], third)):
+            for r in rows:
+                r["submission"] = f"s{n}"
+        self.assertEqual(review_round([first, second, *first_read, *second_read, *third], "r.md"), 3, "a clean review signs nothing once the page was submitted again")
+        self.assertEqual(review_round([first, *first_read, second, *second_read, *third], "r.md"), 2)
+
+    def test_a_save_that_is_cut_off_keeps_the_finding_or_nothing(self):
+        for kind in ("hidden-risk", "false-claim"):
+            f = self.write(f"{kind}.md", kind)
+            self.assertEqual(self.judge(f, self.submit(f), neon=dict(findings=[dict(RISK["findings"][0], kind=kind)])).returncode, 0)
+            path = self.work / ".vouch/records.jsonl"
+            path.write_text("".join(path.read_text().splitlines(True)[:-1]) + '{"t":"che')
+            self.assertEqual([e["kind"] for e in self.submit(f)["errors"]], ["already-failed"], kind)
 
     def test_a_review_cut_off_between_its_two_records_is_not_a_round(self):
         f = self.write("r.md")

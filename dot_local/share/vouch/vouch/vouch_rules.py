@@ -232,5 +232,5 @@ def standing(records: Sequence[Record], fp: str, sources: Dict[str, str]) -> Lis
     """The judgments that found this exact text, with this exact evidence, misleading. They hold until the text or its evidence changes,
     whatever a later review of the same text says and whatever paths the text and its evidence have."""
     same = {r["submission"] for r in records if r.get("kind") == "mechanical" and r.get("fp") == fp
-            and sorted(r.get("sources", {}).values()) == sorted(sources.values())}
+            and set(r.get("sources", {}).values()) == set(sources.values())}
     return [r for r in records if r.get("kind") == "judgment" and r.get("submission") in same and misleading(r)]
