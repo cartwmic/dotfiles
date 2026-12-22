@@ -9,7 +9,7 @@ import unittest
 
 class GuaranteesTest(unittest.TestCase):
     def test_ten_guarantee_rows_each_name_an_existing_script_or_reference(self):
-        md = (support.SKILL / "SKILL.md").read_text()
+        md = support.source("SKILL.md").read_text()
         table = md.split("## What the owner required", 1)[1].split("\n## ", 1)[0]
         rows = [l for l in table.splitlines() if l.startswith("|") and not l.startswith("| Guarantee") and not l.startswith("|---")]
         self.assertEqual(len(rows), 8)
@@ -17,7 +17,7 @@ class GuaranteesTest(unittest.TestCase):
             targets = re.findall(r"\]\(([^)]+)\)", row.split("|")[2])
             self.assertTrue(targets, row)
             for t in targets:
-                self.assertTrue((support.SKILL / t).is_file(), (row, t))
+                self.assertTrue(support.source(t).is_file(), (row, t))
 
 
 if __name__ == "__main__":

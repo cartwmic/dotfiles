@@ -316,28 +316,59 @@ setCheck('burn-check.ts', { wake: true, text: 'BURN-TEXT-SENTINEL', result: { ke
 process.env.STEWARD_CHECKS_DIR = checksDir;
 process.env.STEWARD_NODE_BIN = process.execPath;
 // A skill's script, as a steward's `skill-script` precheck and its ack step run it: STEWARD_SKILLS_DIR holds a stand-in standing.py (run by the real python3 -I, as in production) that logs its
-// arguments and, for `inputs`, prints what the mode file says (`exit:N` makes it fail). `ack` exits as the ack-mode file says: `ok`, or `fail`.
+// arguments and, for `inputs`, prints what the mode file says (`exit:N` makes it fail). `ack` is the real ack, unless the ack-mode file says `fail`. The real script also writes and reads the ledger.
 const skillsDir = path.join(tmpRoot, 'skills');
 const standingScripts = path.join(skillsDir, 'auditing-obligations', 'scripts');
 fs.mkdirSync(standingScripts, { recursive: true });
 const standingLog = path.join(tmpRoot, 'standing-calls.log');
 const standingMode = path.join(tmpRoot, 'standing.mode');
 const standingAck = path.join(tmpRoot, 'standing-ack.mode');
-// `inputs` also stands in for the model running `standing.py settle`: it appends the settle row the real script writes (action, outcome, run_id as a string) to the skill's log.
+const standingReport = path.join(tmpRoot, 'standing-report.mode');
+// `inputs` also stands in for the model running `standing.py settle`: it appends the settle row the real script writes (action, outcome, run_id as a string) to the skill's log, and writes the ledger and files of setReport.
 // The settle-mode file says which: `ok` (default), `refused` (an outcome `refused` row), or `none` (no row).
 const standingSettle = path.join(tmpRoot, 'standing-settle.mode');
 const settleLog = path.join(tmpState, 'auditing-obligations', 'log.jsonl');
-fs.writeFileSync(path.join(standingScripts, 'standing.py'), `import sys
+const realStanding = path.resolve(path.dirname(process.argv[3]), '../..', 'dot_local/share/agent-harness/canonical/skills/auditing-obligations/scripts');
+const standingStandIn = path.join(standingScripts, 'stand_in.py');
+fs.writeFileSync(path.join(standingScripts, 'standing.py'), `import os, runpy, sys
+sys.dont_write_bytecode = True
+if __name__ == '__main__':
+    runpy.run_path(${JSON.stringify(standingStandIn)}, run_name='__main__')
+else:
+    globals().update(runpy.run_path(os.path.join(${JSON.stringify(realStanding)}, 'standing.py')))
+`);
+fs.writeFileSync(standingStandIn, `import sys
+sys.path.insert(0, ${JSON.stringify(realStanding)})
+import standing
 open(${JSON.stringify(standingLog)}, 'a').write(' '.join(sys.argv[1:]) + '\\n')
 if sys.argv[1] == 'ack':
-    sys.exit(0 if open(${JSON.stringify(standingAck)}).read() == 'ok' else 7)
+    sys.exit(standing.cli(sys.argv[1:], {}) if open(${JSON.stringify(standingAck)}).read() == 'ok' else 7)
 mode = open(${JSON.stringify(standingMode)}).read()
 if sys.argv[1] == 'inputs' and not mode.startswith('exit:'):
-    import json, os
+    import json, os, re, shutil
     settle = open(${JSON.stringify(standingSettle)}).read()
-    if settle in ('ok', 'refused') and '--run-id' in sys.argv:
-        os.makedirs(os.path.dirname(${JSON.stringify(settleLog)}), exist_ok=True)
-        open(${JSON.stringify(settleLog)}, 'a').write(json.dumps({'action': 'standing-settle', 'outcome': settle, 'run_id': sys.argv[sys.argv.index('--run-id') + 1]}) + '\\n')
+    if '--run-id' in sys.argv:
+        run_id = sys.argv[sys.argv.index('--run-id') + 1]
+        left = json.loads(open(${JSON.stringify(standingReport)}).read().replace('RUNID', run_id))
+        standing.write_ledger({'window_end': '2030-01-02T00:00:00.000Z', 'run_id': run_id, 'settled_at': '2030-01-03T00:00:00.000Z'}, left['rows'])
+        ledger = open(standing.ledger_path()).read()
+        for old, new in left['damage']:
+            ledger, found = re.subn(old, new, ledger, count=1, flags=re.S)
+            assert found, old
+        open(standing.ledger_path(), 'w').write(ledger)
+        run_folder = os.path.join(standing.state_dir(), 'runs', run_id)
+        shutil.rmtree(run_folder, ignore_errors=True)
+        os.makedirs(run_folder)
+        reasons = [r for r in left['rows'] if r.get('reason')]
+        if reasons:
+            standing.write_table(os.path.join(run_folder, 'NEW.tsv'), standing.NEW_COLUMNS, reasons)
+        open(os.path.join(run_folder, 'NOT-READ.txt'), 'w').close()
+        for name, text in left['files'].items():
+            file = os.path.join(standing.state_dir(), name)
+            os.makedirs(os.path.dirname(file), exist_ok=True)
+            os.remove(file) if text is None else open(file, 'w').write(text)
+        if settle in ('ok', 'refused'):
+            open(${JSON.stringify(settleLog)}, 'a').write(json.dumps({'action': 'standing-settle', 'outcome': settle, 'run_id': run_id}) + '\\n')
 if mode.startswith('exit:'):
     sys.stderr.write('stand-in standing.py failed\\n')
     sys.exit(int(mode[5:]))
@@ -346,10 +377,13 @@ print(mode)
 `);
 const setStanding = (out) => fs.writeFileSync(standingMode, typeof out === 'string' ? out : JSON.stringify(out));
 const setStandingAck = (m) => fs.writeFileSync(standingAck, m);
+// What settle leaves for the message: the ledger rows ({id, state?, pending?, reason?, ...}; the ones with a reason are also in NEW.tsv), an empty NOT-READ.txt as the real script does, other files by name (null removes one), and `damage`: [regular expression, replacement] pairs, each made once in the ledger after it is written. RUNID stands for the run's id.
+const setReport = (rows, { files = {}, damage = [] } = {}) => fs.writeFileSync(standingReport, JSON.stringify({ rows: rows.map((r) => ({ state: 'open', pending: 'RUNID', ...r })), files, damage }));
 const setSettle = (m) => fs.writeFileSync(standingSettle, m);
 const standingCalls = () => (fs.existsSync(standingLog) ? fs.readFileSync(standingLog, 'utf8').trim().split('\n').filter(Boolean) : []);
 setStanding({ wake: false, text: 'nothing new' });
 setStandingAck('ok');
+setReport([]);
 setSettle('ok');
 process.env.STEWARD_SKILLS_DIR = skillsDir;
 const mistakesMode = path.join(tmpRoot, 'mistakes.mode');
@@ -787,7 +821,7 @@ const Effect = {
 };
 const allCalls = [];
 // Literals and Array keep what they were given, so `returns` can really reject a reply (decodeReply below); Struct is its plain field map.
-const Schema = { Struct: (x) => x, Unknown: 'unknown', String: 'string', Boolean: 'boolean', Number: 'number', Literals: (x) => ({ _lits: x }), NullOr: (x) => x, optionalKey: (x) => ({ _opt: x }), Array: (x) => ({ _arr: x }), Record: (x) => ({ _rec: x }), middlewareEncoding: () => (s) => s };
+const Schema = { Struct: (x) => x, Unknown: 'unknown', String: 'string', Boolean: 'boolean', Number: 'number', Literals: (x) => ({ _lits: x }), NullOr: (x) => x, optionalKey: (x) => ({ _opt: x }), Array: (x) => ({ _arr: x }), Union: (x) => ({ _union: x }), Record: (x) => ({ _rec: x }), middlewareEncoding: () => (s) => s };
 
 let inStep = false;
 const registered = [];
@@ -880,7 +914,7 @@ function checkAgent(name, opts) {
 }
 
 // `returns` is real: T3 decodes the agent's reply against the schema and, on a misfit, asks the agent again twice; after that agent() pauses the run and agent.try() gives `failed`.
-// decodeReply checks a value against the stand-in Schema (a type name, `_lits`, `_arr` or a field map) and throws what does not fit.
+// decodeReply checks a value against the stand-in Schema (a type name, `_lits`, `_union`, `_arr` or a field map) and throws what does not fit.
 function decodeReply(schema, v, where) {
   const fail1 = (m) => { throw new Error(`${where}: ${m}`); };
   if (schema === 'string') { if (typeof v !== 'string') fail1(`expected a string, got ${typeof v}`); return v; }
@@ -888,10 +922,17 @@ function decodeReply(schema, v, where) {
   if (schema === 'number') { if (typeof v !== 'number') fail1('expected a number'); return v; }
   if (schema && schema._lits) { if (!schema._lits.includes(v)) fail1(`expected one of ${JSON.stringify(schema._lits)}, got ${JSON.stringify(v)}`); return v; }
   if (schema && schema._opt !== undefined) { if (v === undefined) return undefined; return decodeReply(schema._opt, v, where); } // Schema.optionalKey: the key may be missing
+  if (schema && schema._union) { // Schema.Union: the first member that fits
+    const misfits = [];
+    for (const member of schema._union) { try { return decodeReply(member, v, where); } catch (err) { misfits.push(err.message); } }
+    fail1(`fits no member of the union (${misfits.join('; ')})`);
+  }
   if (schema && schema._arr) { if (!Array.isArray(v)) fail1('expected an array'); return v.map((x, i) => decodeReply(schema._arr, x, `${where}[${i}]`)); }
   if (schema && schema._rec) { if (!v || typeof v !== 'object' || Array.isArray(v)) fail1('expected a record object'); const out = {}; for (const k of Object.keys(v)) { out[k] = decodeReply(schema._rec.value, v[k], `${where}[${k}]`); } return out; }
   if (schema && typeof schema === 'object') {
     if (!v || typeof v !== 'object' || Array.isArray(v)) fail1(`expected an object, got ${Array.isArray(v) ? 'an array' : typeof v}`);
+    const extra = Object.keys(v).filter((k) => !Object.hasOwn(schema, k)); // T3 refuses a field it was not told about when the agent hands its reply over
+    if (extra.length) fail1(`unexpected ${extra.join(', ')}`);
     const out = {};
     for (const k of Object.keys(schema)) { const d = decodeReply(schema[k], v[k], `${where}.${k}`); if (d !== undefined || !(schema[k] && schema[k]._opt !== undefined)) out[k] = d; }
     return out;
@@ -968,7 +1009,7 @@ function runAgent(name, opts) {
       value = decodeReply(opts.returns, textToStruct(opts.returns, value), 'reply');
     } catch (err) {
       agentCalls[agentCalls.length - 1].misfit = true;
-      return { outcome: 'failed', reason: `the reply did not match \`returns\` after 2 re-asks: ${err.message}` };
+      return { outcome: 'failed', reason: `the agent's result did not fit: ${err.message}`, thread: { threadId: opts.thread ? opts.thread.threadId : `thr-${++threadSeq}` } };
     }
   }
   const finished = { outcome: 'done', value, thread: { threadId: opts.thread ? opts.thread.threadId : `thr-${++threadSeq}` } };
@@ -2343,10 +2384,15 @@ same((await runAsync(WD, {})).result.outcome, 'healthy', 'a disabled schedule is
 fs.copyFileSync(runtimeApprovalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
 reset();
 process.env.STEWARD_HOSTNAME = 'omarchy';
-// A disabled schedule must not raise a missed wake on its former host.
-writeJsonl(wfLog, [{ utc: iso(1000), workflow: WD, action: 'scheduled-run', outcome: 'precheck-quiet' }]);
+// ...the pod's stewards are not expected on omarchy; the one steward pinned to omarchy is, and a missed wake of it alerts there and nowhere else
+writeJsonl(wfLog, [{ utc: iso(1000), workflow: WD, action: 'scheduled-run', outcome: 'precheck-quiet' }, { utc: iso(1000), workflow: 'steward-obligations', action: 'scheduled-run', outcome: 'precheck-quiet' }]);
 seenLongAgo([...everyWake.filter((n) => n !== WD), 'steward-obligations'], 40 * HOUR);
-same((await runAsync(WD, {})).result.outcome, 'healthy', 'no missed wake for a disabled schedule or another host');
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'the pod stewards are not expected to wake on omarchy');
+reset();
+writeJsonl(wfLog, [{ utc: iso(1000), workflow: WD, action: 'scheduled-run', outcome: 'precheck-quiet' }]);
+seenLongAgo(['steward-obligations'], 27 * HOUR);
+same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'steward-obligations silent for 27 hours on omarchy');
+if (!scans().pop().detail.includes('missed wake: steward-obligations')) fail('the omarchy steward miss must be named');
 process.env.STEWARD_HOSTNAME = 'agent-host';
 // a damaged state file is the same as none: no crash, the worst case is one repeated alert
 reset();
@@ -3613,13 +3659,13 @@ WATCHDOG_PLANE_LOG_ONLY = WATCHDOG_SETUP + WATCHDOG_PLANE_LOG + WATCHDOG_REAL_PL
 HANG_GUARD = 300
 
 
-def run_harness(scenario, body, models=MODELS, extra=(), policy=None, approvals=None):
-    """Run one scenario. `policy` (AGENT-41 run 4): a seats.json to read instead of the shipped one, for an enabled-route proof. `approvals`: a schedule-approvals.yaml to read instead of the shipped one, for a row the shipped file keeps off."""
+def run_harness(scenario, body, models=MODELS, extra=(), policy=None):
+    """Run one scenario. `policy` (AGENT-41 run 4): a seats.json to read instead of the shipped one, for an enabled-route proof."""
     with tempfile.TemporaryDirectory() as td:
         # A private TMPDIR: a scenario that counts the temp files its client left must not count another run's (a run killed on its timeout leaves its own)
         private_tmp = Path(td) / "tmp"
         private_tmp.mkdir()
-        r = node_worker.run_node(PRELUDE + body, [str(WF_DIR), str(approvals or APPROVALS), str(TS_LOADER), str(models), scenario, *extra], HANG_GUARD, {"XDG_STATE_HOME": td, "SEATS_POLICY_PATH": str(policy or SEATS / "seats.json"), "TMPDIR": str(private_tmp), "GATE_MOVERS_PATH": str(REPO / "dot_local/share/agent-harness/workflow_clients/gate-movers.json")})
+        r = node_worker.run_node(PRELUDE + body, [str(WF_DIR), str(APPROVALS), str(TS_LOADER), str(models), scenario, *extra], HANG_GUARD, {"XDG_STATE_HOME": td, "SEATS_POLICY_PATH": str(policy or SEATS / "seats.json"), "TMPDIR": str(private_tmp), "GATE_MOVERS_PATH": str(REPO / "dot_local/share/agent-harness/workflow_clients/gate-movers.json")})
     if r.returncode != 0:
         raise AssertionError(f"{scenario} harness failed:\nSTDOUT: {r.stdout}\nSTDERR: {r.stderr}")
     return json.loads(r.stdout.strip().splitlines()[-1])

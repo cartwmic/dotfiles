@@ -127,6 +127,8 @@ def seat_proofs(policy, seats, profile):
     covered = set()
     for seat, definition in policy["seats"].items():
         classes = set(definition["deny_tool_classes"])
+        if profile == "axon-work-computer":
+            classes = set(definition.get("work_deny_tool_classes", classes))
         if seat == "scout" and profile == "personal":
             classes.update(("user_question", "notify"))
         expected = set()
