@@ -354,6 +354,22 @@ class DockerJobs(unittest.TestCase):
         self.assertIn("the docker daemon restarted during the job", done.stdout)
         self.assertEqual(self.reads_after_cmd(), 5, "four reads said nothing, the fifth said restarted")
 
+    def test_a_stop_after_the_command_ended_keeps_its_exit_code(self):
+        # The daemon's status is read for a while after a failed CMD. The result is known by then, so a stop during those reads must not replace it.
+        self.launcher = lambda: TK.stub_launcher(self.tmp, "docker_launch_real_clock.py", SHORT_WINDOW)
+        self.use_docker()
+        proc = self.kgate_popen("--", "sh", "-c", "exit 3", env={"FAKE_DOCKER": "ready"})
+        self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.wait(), proc.stdout.close()))
+        end = time.monotonic() + 60
+        while not self.reads_after_cmd() and time.monotonic() < end:
+            time.sleep(0.02)
+        proc.send_signal(signal.SIGTERM)
+        out = proc.stdout.read()
+        self.assertEqual(proc.wait(timeout=60), 3, out)
+        self.assertNotIn("neither a pass nor a fail", out)
+        rec = self.records()[-1]
+        self.assertEqual((rec["exit"], rec["reason"], rec["cleanup"]), (3, None, True))
+
     @pruned
     def test_a_failed_command_with_a_healthy_daemon_ends_its_rereads_by_the_real_clock(self):
         self.launcher = lambda: TK.stub_launcher(self.tmp, "docker_launch_real_clock.py", SHORT_WINDOW)
