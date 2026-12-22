@@ -220,7 +220,7 @@ A review needs the header on its main text, also when it has only line comments.
 
 **Turn it off** when it refuses any post by the merge tools, or when three refusals in a week leave an agent with no way to post. `echo off > ~/.config/gh-wrapper/policy` turns it off at once, together with the work rules above.
 
-Tests: `python3 tests/leak-guard/test_gh_comment.py`.
+Tests: `python3 tests/leak-guard/test_gh_comment.py` (whole calls) and `python3 tests/leak-guard/test_gh_comment_units.py` (one function at a time).
 
 ## Profiles
 

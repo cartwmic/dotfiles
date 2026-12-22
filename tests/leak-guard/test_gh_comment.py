@@ -536,6 +536,11 @@ class Switch(Comments):
             self.passed(self.run_gh(*calls[0], env=AGENT), calls[0])
         self.assertEqual(self.policy_log(), [])
 
+    def test_with_the_policy_off_a_short_switch_with_a_value_changes_no_call(self):
+        self.switch("off")
+        (self.home / ".config" / "gh-wrapper" / "budget").write_text("on\n")
+        self.passed(self.run_gh("api", "-i=true", "user", env=AGENT), ["api", "-i=true", "user"])
+
 
 class Log(Comments):
     def test_every_covered_call_is_one_line_with_its_outcome_reason_and_marker_and_never_the_text(self):

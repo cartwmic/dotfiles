@@ -463,11 +463,12 @@ def flag_table(group, verb):
     return longs, shorts
 
 
-def parse_flags(args, group, verb):
+def parse_flags(args, group, verb, switch_values=False):
     """Parse the arguments after the group with the command's own flag table, following gh's flag library for these forms: `--name value`, `--name=value`, `-x value`,
     `-xvalue`, `-x=value`, clusters of switches (`-dw`), a value flag taking the next argument whatever it looks like, and `--` ending the flags.
     Returns ([(long name, value or None)], [positional arguments], unknown, missing): `unknown` is the position of the first flag the table does not
-    list (parsing stops there, since nothing tells whether it takes a value), `missing` the position of a value flag with no value."""
+    list (parsing stops there, since nothing tells whether it takes a value), `missing` the position of a value flag with no value. A short switch with a
+    value (`-d=true`) is unknown unless `switch_values`: the leak-guard check refuses it, and only the layers read it, where the work rules are on."""
     longs, shorts = flag_table(group, verb)
     flags, positionals, unknown, missing, i = [], [], None, None, 0
     while i < len(args) and unknown is None and missing is None:
@@ -504,7 +505,7 @@ def parse_flags(args, group, verb):
                     else:
                         missing = i
                     break
-                if a[j + 1:j + 2] == "=":      # `-a=false`: gh reads a switch's value here too. For `-h=false` this is stricter than gh, which has no -h flag and shows help for any `-h`
+                if a[j + 1:j + 2] == "=" and (switch_values or name == "help"):      # for `-h=false` this is stricter than gh, which has no -h flag and shows help for any `-h`
                     flags.append((name, a[j + 2:]))
                     break
                 flags.append((name, None))
@@ -697,7 +698,7 @@ def clear_read(args):
     """True when a call whose `api` does not come first can only read: `api` stands in it once, every flag is in the table, and it asks for help (last_help: `--help
     --help=false` does not), or the method is GET or HEAD and there is one endpoint, not GraphQL, and no field or --input."""
     at = args.index("api")
-    read = parse_flags(args[:at] + args[at + 1:], "api", "")
+    read = parse_flags(args[:at] + args[at + 1:], "api", "", True)
     method, endpoint, fields, inputs, _, helped, unknown, missing = read_api(read)
     if args.count("api") > 1 or unknown is not None or missing is not None:
         return False
@@ -997,9 +998,9 @@ def exempt(args):
     return bool(args) and (args[0] in EXEMPT_GROUPS or args == ["--version"])
 
 
-def layers_on():
+def layers_on(switch="budget"):
     try:
-        with open(home(".config", "gh-wrapper", "budget")) as f:
+        with open(home(".config", "gh-wrapper", switch)) as f:
             return f.read().strip() == "on"
     except OSError:
         return False
@@ -1038,7 +1039,7 @@ def main(argv):
         name = name or "unrecognised"
         group, _, verb = name.partition(" ")
         read = group == "search" or verb in READ.get(group, ())
-        parsed = parse_flags(named[1:], *FOR_LAYERS[name]) if name in FOR_LAYERS and named else None      # the one parse of the call's flags: the classification and the layers share it
+        parsed = parse_flags(named[1:], *FOR_LAYERS[name], layers_on("policy")) if name in FOR_LAYERS and named else None      # the one parse of the call's flags: the classification and the layers share it
         layered = layer_flags(parsed) if parsed else None
         call = gh_layers.Call(args, gh_classify.classify(name, read, api_facts(args, parsed) if name == "api" and named else None), budget_on=on,
                               parsed=layered, real=real)
