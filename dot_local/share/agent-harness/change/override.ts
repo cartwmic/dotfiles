@@ -1,7 +1,7 @@
 import { answered, requireText } from "./intent.ts";
 import type { Card } from "./intent.ts";
 
-export function overrideTarget(card: Card, id: string) {
+export function overrideTarget(card: Card & { answeredAt?: string }, id: string) {
   const match = /^land-override:([\w-]+\/[\w.-]+)#([1-9]\d*)@([0-9a-f]{40})$/.exec(card.key);
   if (!match) throw Error("Expected land-override:OWNER/REPO#N@HEAD card");
   const [, repo, pr, head] = match;
@@ -10,7 +10,7 @@ export function overrideTarget(card: Card, id: string) {
     throw Error("Owner must approve this exact PR head");
   }
   requireText(card.reason, "owner override reason");
-  return { repo, pr: Number(pr), head, reason: card.reason, card: id };
+  return { repo, pr: Number(pr), head, reason: card.reason, card: id, answeredAt: card.answeredAt };
 }
 
 export function receipt(merge_sha: string, override?: ReturnType<typeof overrideTarget>) {

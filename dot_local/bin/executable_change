@@ -100,6 +100,29 @@ function fillOrClose(record, file) {
 function here() {
   return run("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner");
 }
+/** What the plan record says, for the card, or "" for a request whose design was skipped. A reviewed design is a plan the owner is asked to approve,
+ * so it comes with a record like any other plan. A fault can quote the owner, so it is printed and never put in the action log. */
+function planRecord(record, file) {
+  const given = typeof record.planRecord === "string" ? record.planRecord.trim() : "";
+  if (!given && !record.design.startsWith("design: reviewed ")) return "";
+  const help = 'Put "planRecord": "<path of the record>" in ' + file + ". Start one with plan-record draft --help; plan-record check must pass";
+  if (!given) throw Error("This request builds on a reviewed design, so it needs a plan record. " + help);
+  const target = path.resolve(path.dirname(file), given.replace(/^~(?=\/)/, require("node:os").homedir()));
+  // Beside this command, installed or in the source tree.
+  const beside = ["plan-record", "executable_plan-record"].map(name => path.join(__dirname, name)).find(name => fs.existsSync(name));
+  const { status, stdout, stderr, error } = spawnSync(beside || "plan-record", ["check", target, "--caller", "change-intent:" + change_id],
+    { encoding: "utf8", timeout: 300_000 });
+  if (status === 0 && stdout.startsWith("Plan record: ")) return stdout.trim();
+  console.error(error?.message || stderr.trim() || "plan-record gave no reason (exit " + status + ")");
+  throw Error("The plan record does not pass, so no card opens. " + help);
+}
+/** T3 gives back the card that is already open for the same request text, with the record it was opened with. So a corrected record would never be seen. */
+function refuseOlderRecord(ask) {
+  const open = JSON.parse(run("t3", "workflow", "questions", "--kind", "decision", "--json")).find(card => card.request?.data?.key === ask.key);
+  if (!open || open.request.data.recommendation === ask.recommendation) return;
+  throw Error("The card that is open for this request shows an older plan record. Withdraw it: t3 workflow withdraw --run " + open.runId +
+    " --wait decision --reason 'corrected plan record'. Then change a line or an example in the request, because the same text gets the same card, and run this again");
+}
 function start(name, repo, request) {
   const projectPath = run("git", "rev-parse", "--show-toplevel");
   const notifyThreadId = (process.env.T3CODE_THREAD_ID || "").trim();
@@ -190,7 +213,7 @@ function main() {
   if (command === "intent") {
     if (rest.length && (rest.length !== 1 || rest[0] !== "--ask")) throw Error("Use change intent [file] [--ask]");
     if (!fs.existsSync(file)) {
-      write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [], examples: [""] });
+      write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [], examples: [""], planRecord: "" });
       console.log("Fill " + file + " with the verbatim owner lines and, in examples, a few plain sentences on what the owner will be able to do. Run change intent " + file + " (add --ask for shared work).");
       return { template: true };
     }
@@ -200,7 +223,11 @@ function main() {
     if (record.sha256 !== sha256) record.card = "";
     record.sha256 = sha256;
     if (rest.length) {
-      const ask = question(record);
+      const ask = question(record), summary = planRecord(record, file);
+      if (summary) {
+        ask.recommendation += " (" + summary + ")";
+        refuseOlderRecord(ask);
+      }
       record.card = workflow("decision", ask.key, ask);
     }
     write(file, record);

@@ -203,10 +203,12 @@ export function withMark({ pr, findings, marks }: ReviewRecord, mark?: Marking) 
   return findings.filter(({ id }) => marks[id]?.mark === mark).map(finding => ({ ...finding, pr, reason: marks[finding.id]?.reason }));
 }
 
-// What the owner reads after the merge: every finding that was not fixed, all serious ones first.
-export function leftOpen(records: ReviewRecord[]): string[] {
+// What the Coordinator reads after the merge: every finding that was not fixed, all serious ones first.
+// The owner reads only the serious ones that were declined or that nobody marked.
+export function leftOpen(records: ReviewRecord[], toOwner = false): string[] {
   const titles: [string, Marking?][] = [["Findings left as they are:", "declined"], ["Findings for a follow-up:", "follow-up"], ["Findings nobody marked:"]];
-  return titles.flatMap(([title, mark]) => records.flatMap(record => withMark(record, mark)).map(finding => ({ ...finding, title })))
+  return titles.flatMap(([title, mark]) => records.flatMap(record => withMark(record, mark)).map(finding => ({ ...finding, mark, title })))
+    .filter(({ serious, mark }) => !toOwner || (serious && mark !== "follow-up"))
     .toSorted((a, b) => Number(b.serious) - Number(a.serious))
     .flatMap(({ title, pr, serious, breaks, reason }, i, all) => [...(all[i - 1]?.title === title ? [] : [title]),
       "#" + pr + (serious ? " (serious)" : "") + ": " + breaks + (reason ? " (" + reason + ")" : "")]);
