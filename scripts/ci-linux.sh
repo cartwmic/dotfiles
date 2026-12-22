@@ -1,8 +1,8 @@
 #!/bin/sh
 # Linux checks for this repo, the same command the CI `tests` job runs: the node tests, then every
 # Linux Python suite through scripts/ci-par.py (the --per-test suites one test per process, the --split ones in forked parts, 4 or 16 of them, the rest one
-# discover process per suite), and tests/kgate and tests/pi-mcp-lazy in that same pool (the timing-bound kgate tests of tests/kgate/timing-bound.txt, which only run
-# with CI_OLD_SUITE=1, each in a process of their own after it).
+# discover process per suite), and tests/kgate and tests/pi-mcp-lazy in that same pool (the kgate tests of tests/kgate/timing-bound.txt, most of which
+# only run with CI_OLD_SUITE=1, each in a process of their own after it).
 #
 # CI_POOL_SHARD selects one partition of the same list. Only leg 1 runs Node/Bun, held tests and one-off checks.
 # The full run installs bun (scripts/ci-install-tool.sh, pinned in scripts/ci-tool-pins.txt) unless it is on PATH already, and the Pi SDK from npm (pinned below); both go into folders it removes when it ends, except that the Pi SDK is also kept in ${XDG_CACHE_HOME:-~/.cache}/dotfiles-ci and reused while its version and node's version are the same. It assumes these are on PATH: npm, chezmoi (the render tests), zsh, lsof and rsync (the
@@ -657,8 +657,8 @@ python3 scripts/ci-par.py \
 unset CI_POOL_SHARD
 if [ "${is_secondary_pool:-0}" -eq 1 ]; then exit "$status"; fi
 
-# tests/kgate/timing-bound.txt holds the kgate tests that wait on the clock with a deadline of a few seconds and fail under load. Today every line of it is a pruned test,
-# which is defined (and held out of the shards) only with CI_OLD_SUITE=1; with none held this block starts nothing. They run here, after the pool, each in a process of their
+# tests/kgate/timing-bound.txt holds the kgate tests that wait on the clock with a deadline of a few seconds and fail under load. Today each of those is a pruned test,
+# which is defined (and held out of the shards) only with CI_OLD_SUITE=1. It also holds the one that fills a memory space other suites may use. They run here, after the pool, each in a process of their
 # own and all at once, so nothing loads them. Each streams into its own log file, which stays on disk, so a hang or a cancel still leaves what each one printed.
 kgate_timing_ids=$(cat "$kgate_timing")
 started=$(date +%s)

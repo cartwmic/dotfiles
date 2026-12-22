@@ -113,7 +113,7 @@ When the writer exists, the file is append-only and nothing prunes it. No code m
 
 ## Run list and nodes (part 1)
 
-- `kgate nodes` (read-only) prints the cluster's nodes kgate may use, one per line. It reads `get nodes -o json` and keeps a node only if it is Ready, not unschedulable, amd64 (the pod's arch rule), and has no NoSchedule or NoExecute taint other than `homelab.cartwmic.com/optional` (the pod's toleration). It then drops `NEVER_NODES`, `OVERFLOW_NODES` and `PINNED_ONLY_NODES`. omarchy is arm64 with a `homelab.cartwmic.com/omarchy` NoSchedule taint, so it is left out. A failed read, or no node left, exits 69.
+- `kgate nodes` (read-only) prints the cluster's nodes kgate may use, one per line. It reads `get nodes -o json` and keeps a node only if it is Ready, not unschedulable, amd64 (the pod's arch rule), and has no NoSchedule or NoExecute taint other than `homelab.cartwmic.com/optional` (the pod's toleration). Of those it keeps the ones labelled `homelab.cartwmic.com/kgate=yes` (docs/kgate.md, "Which machines take jobs"). A failed read, or no node left, exits 69.
 - The Linux run list is `dot_local/share/test-ledger/runlist.py` `linux_suites(text, tree_root)`. It reads every `python3 scripts/ci-par.py ... || status=1` command and every `unittest discover -s` line of the head's `scripts/ci-linux.sh` text. Flags and their values are never suites. A name that is not a folder, an unknown flag, or a command without `|| status=1` raises. `scripts/check-ci-coverage.py` uses the same module.
 - `js_runs(text)` in the same module gives the JS test files of `ci-linux.sh`: 42 files in 3 commands (`node --test` 12 and 28, `bun test` 2). A `--suites` run runs the ones under each of its folders.
 

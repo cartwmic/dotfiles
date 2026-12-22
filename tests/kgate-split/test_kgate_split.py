@@ -353,8 +353,8 @@ class Runs(Base):
     def shard_flags(self):
         return [json.loads(line) for line in (self.state / "kgate" / "argv.jsonl").read_text().splitlines()]
 
-    def test_a_shard_is_started_unpinned_so_kgate_keeps_it_off_the_g14_unless_the_caller_pins_it(self):
-        # kgate-split makes no pod itself: each shard is one `kgate ... -- CMD` job, and kgate adds the NotIn for cartwmic-g14-wsl to an unpinned pod (tests/kgate: PodSpec)
+    def test_a_shard_is_started_unpinned_unless_the_caller_pins_it(self):
+        # kgate-split makes no pod itself: each shard is one `kgate ... -- CMD` job, and kgate keeps an unpinned pod off a machine labelled `pinned` (tests/kgate: PodSpec)
         repo = write_repo(self.tmp / "a", {f"t{i}.sh": "exit 0\n" for i in range(4)}, "pods = 2\nlanes = 1\n")
         done = self.run_split(repo, "run")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
