@@ -463,16 +463,24 @@ def host_and_port(parsed):
     return parsed.netloc.lower().removesuffix(":443" if parsed.scheme == "https" else ":80")
 
 
-def parse_receipt(url, host=None):
-    """Return a receipt URL's parts, its host and the host GitHub should answer from, or None if either is unusable.
+def github_host():
+    """The host `gh` posts to. Without GH_HOST that is its only login, which can be an Enterprise host. The link to its own account names it."""
+    if os.getenv("GH_HOST"):
+        return os.environ["GH_HOST"]
+    try:
+        return host_and_port(urlparse(api("host", "user", "--jq", ".html_url")))
+    except ValueError:
+        raise Stop("host-missing", "nothing posted: gh api user returned no usable account link. Check gh auth status")
 
-    Without GH_HOST, `gh` picks the host: the only one it is logged in to, which can be an Enterprise host. The receipt then names it."""
+
+def parse_receipt(url, host=None):
+    """Return a receipt URL's parts, its host and the host GitHub should answer from, or None if either is unusable."""
     if not isinstance(url, str) or re.search("[^!-~]|[?]", url):  # urlparse drops spaces and line breaks, the log would keep them
         return None
+    raw_host = host if host is not None else (os.getenv("GH_HOST") or "github.com")
     try:
         parsed = urlparse(url)
         receipt_host = host_and_port(parsed)
-        raw_host = host if host is not None else (os.getenv("GH_HOST") or receipt_host.removeprefix("api."))
         expected_host = host_and_port(urlparse(raw_host if "://" in raw_host else "https://" + raw_host))
     except ValueError:
         return None
@@ -516,6 +524,7 @@ def valid_receipt_url(url, repo, pr, comment_id, mode, host=None):
 
 
 def post(args, root, fields, path, body, record):
+    host = record["host"] = github_host()  # not a field, so it is never printed or logged
     result = api("post", "-X", "POST", post_path(args, root), "-F", "body=@" + path, *fields, record=record)
     comment_id = result.get("id")
     url = result.get("html_url") or result.get("url")
@@ -523,17 +532,17 @@ def post(args, root, fields, path, body, record):
         record["posted_id"] = int(comment_id)
     if not record["posted_id"] or not url:
         raise Stop("missing-receipt", "GitHub returned an incomplete comment receipt. Check the PR")
-    if not valid_receipt_url(url, args.repo, args.pr, comment_id, args.mode):
+    if not valid_receipt_url(url, args.repo, args.pr, comment_id, args.mode, host):
         raise Stop("invalid-receipt", "GitHub returned an unexpected comment URL. Inspect the PR")
     record["posted_url"] = url
     is_api_fallback = not is_web_pr_url(url, args.repo, args.pr)
-    parent_ok = (not is_api_fallback) or has_matching_parent(result, args.repo, args.pr, args.mode)
+    parent_ok = (not is_api_fallback) or has_matching_parent(result, args.repo, args.pr, args.mode, host)
     if not matches(body, result.get("body")) or not parent_ok:
         kind = "issues" if args.mode == "comment" else "pulls"
         stored = api("readback", f"repos/{args.repo}/{kind}/comments/{comment_id}")
         if str(stored.get("id")) != str(comment_id) or not matches(body, stored.get("body")):
             raise Stop("body-mismatch", "stored comment differs. Inspect the posted comment")
-        if is_api_fallback and not parent_ok and not has_matching_parent(stored, args.repo, args.pr, args.mode):
+        if is_api_fallback and not parent_ok and not has_matching_parent(stored, args.repo, args.pr, args.mode, host):
             raise Stop("invalid-receipt", "GitHub receipt does not confirm the target pull request. Inspect the PR")
     record["verified"] = True
 
@@ -617,7 +626,7 @@ FIELDS = dict(
     error_code=fits(re.compile("[a-z-]{1,40}")), repo=fits(REPO), pr=number, mode=one_of("comment", "inline", "reply", "resolve-only"),
     caller=fits(CALLER), viewer=lambda value, record: valid_login(value), reply_to=fits(DIGITS), thread_id=fits(THREAD_ID), root_id=fits(DIGITS),
     path=lambda value, record: number(record["posted_id"], record), line=number, side=one_of("LEFT", "RIGHT"), commit_id=fits(COMMIT_ID),
-    posted_id=number, posted_url=lambda value, record: valid_receipt_url(value, record["repo"], record["pr"], record["posted_id"], record["mode"]),
+    posted_id=number, posted_url=lambda value, record: valid_receipt_url(value, record["repo"], record["pr"], record["posted_id"], record["mode"], record.get("host")),
     resolve_skipped_reason=one_of("incomplete pagination", "empty thread", "not a bot thread", "human participant", "unknown author"),
     comment_count=number, verified=number, resolved=number, partial=number, resolve_requested=number, dry_run=number)
 

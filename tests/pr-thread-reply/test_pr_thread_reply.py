@@ -239,6 +239,8 @@ if Path(sys.argv[0]).name == "public-text-check":
 assert args[0] == "api"
 if args[1:] == ["user", "--jq", ".login"]:
     emit("viewer", env["LOGIN"], int(case == "auth"))
+if args[1:] == ["user", "--jq", ".html_url"]:
+    emit("host", env.get("ACCOUNT_URL", "https://github.com/Moon"))
 if args[1:] == ["repos/octo/demo/pulls/7", "--jq", ".number"]:
     emit("pr", "7", int(case == "ordinary-issue"))
 if args[1:] == ["repos/octo/demo/pulls/7", "--jq", ".head.sha"]:
@@ -750,15 +752,22 @@ class Journeys(unittest.TestCase):
         self.assertFalse(api_in_html["resolved"])
         self.assertNotIn("resolve", self.kinds)
 
-    def test_without_a_host_setting_the_receipt_names_the_host_gh_picked(self):
+    def test_without_a_host_setting_the_link_must_be_on_the_host_of_ghs_own_account(self):
         """`gh` uses its only login when GH_HOST is unset. That can be an Enterprise host."""
         link = URL.replace("github.com", "enterprise.test")
-        done = self.invoke(*BODY, *THREAD, "--resolve", GH_HOST="", RECEIPT_URL=link)
+        enterprise = dict(GH_HOST="", ACCOUNT_URL="https://enterprise.test/Moon")
+        done = self.invoke(*BODY, *THREAD, "--resolve", RECEIPT_URL=link, **enterprise)
         self.assertEqual((done["posted_url"], done["verified"], done["resolved"]), (link, True, True))
-        self.assertTrue(self.invoke(*BODY, GH_HOST="", CASE="fallback")["verified"])
-        for bad in (link.replace("/7", "/8"), link.replace("enterprise.test", "api.enterprise.test"), link.replace("https", "ftp")):
-            self.assertEqual(self.invoke(*BODY, *THREAD, "--resolve", GH_HOST="", RECEIPT_URL=bad, code=3)["error_code"], "invalid-receipt")
-        self.invoke(*BODY, GH_HOST="github.com", RECEIPT_URL=link, code=3)
+        self.assertLess(self.kinds.index("host"), self.kinds.index("post"))
+        self.assertTrue(self.invoke(*BODY, CASE="fallback", **enterprise)["verified"])
+        self.assertTrue(self.invoke(*BODY, GH_HOST="")["verified"])
+        for env in (dict(enterprise), dict(GH_HOST="", RECEIPT_URL=link)):
+            wrong = self.invoke(*BODY, *THREAD, "--resolve", code=3, **env)
+            self.assertEqual((wrong["error_code"], wrong["posted_url"]), ("invalid-receipt", None))
+            self.assertNotIn("resolve", self.kinds)
+        self.assertEqual(self.invoke(*BODY, GH_HOST="", ACCOUNT_URL="planted words", code=2)["error_code"], "host-missing")
+        self.assertNotIn("post", self.kinds)
+        self.assertNotIn("planted", self.log.read_text() + self.stderr)
 
     def test_extra_text_in_the_host_setting_never_reaches_the_log(self):
         for host in ("user:planted-words@github.com", "github.com;planted-words"):
