@@ -41,7 +41,7 @@ The seat models live in `~/.config/agent-harness/seat-models.json`. Read them wi
 <!-- rule personal-brief tier=4 target=3 -->
 - Every brief's first line names the seat and the model.
 <!-- rule personal-builder tier=4 -->
-- The builder executes a plan on its seat model (`seat-models get builder`); there is no larger builder fallback. Opus coordinates, plans, synthesizes swarms and reviews; it does not build.
+- A helper that builds runs on the builder model setting (`seat-models get builder`). No model is barred from building, Opus included.
 <!-- rule personal-computer tier=4 -->
 - Computer use runs through my cli proxy, like the other seats.
 <!-- rule personal-scout tier=4 -->
