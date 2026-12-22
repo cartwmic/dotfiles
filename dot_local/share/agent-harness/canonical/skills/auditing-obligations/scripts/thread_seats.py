@@ -16,7 +16,7 @@ INSTANCE_SEAT = {"seat-lead": "lead", "pi-lead": "lead", "seat-builder": "builde
 NOT_LEAD_INSTANCES = {"seat-builder", "seat-reviewer", "seat-planner", "seat-computer", "seat-scout", "claude-judge", "seat-homelab-chat", "coordinator"}
 SEAT_WORDS = {"lead": "lead", "builder": "builder", "build": "builder", "implementation": "builder", "reviewer": "reviewer", "review": "reviewer",
               "planner": "planner", "plan": "planner", "coordinator": "coordinator"}
-SEAT_LINE = re.compile(r"[\s>#*_-]*seat\s*:[\s*_]*([a-z][a-z /-]*)", re.I)
+SEAT_LINE = re.compile(r"[\s#*_-]*seat\s*:[\s*_]*([a-z][a-z /-]*)", re.I)
 NAME_ENDS = re.compile(r"\s-\s|\s(?:for|to|on|of|at|via|with|from|model|under|by|in|and)\s", re.I)
 
 Thread = collections.namedtuple("Thread", "instance by_agent top_level scheduled brief")
@@ -41,10 +41,14 @@ def is_lead(thread):
 
 
 def seat_of(thread, session_instance=None):
-    """lead, builder, reviewer, planner or coordinator; '' when the thread has none of these seats. The instance says it, else the first message, else the lead rule.
+    """lead, builder, reviewer, planner or coordinator; '' when the thread has none of these seats. The instance says it, else the lead rule, else the first message.
+    A first message cannot make a lead of a helper or an automatic run.
     `session_instance` is where one session of the thread ran: a thread can move, and its older sessions keep the seat they ran under."""
+    by_instance = INSTANCE_SEAT.get(session_instance) or INSTANCE_SEAT.get(thread.instance)
+    if by_instance or is_lead(thread):
+        return by_instance or "lead"
     named = named_seat(thread.brief)
-    return INSTANCE_SEAT.get(session_instance) or INSTANCE_SEAT.get(thread.instance) or (named if named in SEAT_WORDS else "lead" if is_lead(thread) else "")
+    return named if named in SEAT_WORDS and named != "lead" else ""
 
 
 def as_thread(instance, payload, first_message):

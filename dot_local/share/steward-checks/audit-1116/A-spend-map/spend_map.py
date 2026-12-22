@@ -229,7 +229,10 @@ class T3:
 
 
 def unit_seat(t3_seat, instance, own_brief, parent_brief=None):
-    """(seat, where it came from) of one transcript. parent_brief is given for a Task subagent, which runs inside its parent: its seat is "subagent of <parent seat>"."""
+    """(seat, where it came from) of one transcript. parent_brief is given for a Task subagent, which runs inside its parent: its seat is "subagent of <parent seat>".
+    t3_seat is None when T3 does not know the thread. When it does and says the thread is no lead, the brief cannot make it one."""
+    if t3_seat is not None:
+        own_brief, parent_brief = ("unattributed" if seat == "lead" else seat for seat in (own_brief, parent_brief))
     source = "instance" if INSTANCE_SEAT.get(instance) else "thread" if t3_seat else "brief"
     if parent_brief is None:
         return t3_seat or own_brief, source
@@ -571,7 +574,7 @@ def main():
         sm = SEAT_RE.search((fp or "")[:6000])
         own_brief = brief_seat(fp, sm.group(1).strip().lower() if sm else None, human)
         tid = inst = None
-        t3_seat = ""
+        t3_seat = None
         title = ""
         if hit:
             tid, inst = hit
@@ -979,7 +982,7 @@ def out_tables(db, rows, ustat, a, start_s, end_s, st, pi_other, cdx, cdx_files,
     with open(os.path.join(a.out, "queries.md"), "w") as fh:
         fh.write("# queries\n\nCommand: `nice -n 10 python3 -I scripts/spend_map.py --start %sZ --end %sZ --out data` (from the A-spend-map folder). Output: data/requests.jsonl.gz, data/requests.sqlite, data/tables.md, data/summary.json.\n\n"
                  "Definitions: request = deduped assistant message id (baseline rules); ctx = fresh input + cache write + cache read of one forward pass (the largest single `message` iteration if a response has several); "
-                 "cost = list-rate API equivalent of the main-thread usage; seat = the T3 thread's seat when the session maps to a T3 thread (its instance, else its first message, else the lead rule in thread_seats.py), else the brief's Seat line (baseline rule); "
+                 "cost = list-rate API equivalent of the main-thread usage; seat = the T3 thread's seat when the session maps to a T3 thread (its instance, else the lead rule in thread_seats.py, else its first message), else the brief's Seat line (baseline rule); "
                  "seat_brief = the baseline's rule on the brief only; workstream = the nearest lead ancestor's title; kind = rule in KIND_RULES of scripts/spend_map.py (ordered regex on thread title, then seat); "
                  "PST day = ts - 8h; p50/p90 nearest-rank. Tables are SQL on requests.sqlite unless marked Python.\n\n" % (S, E))
         fh.write("\n\n".join(O.queries) + "\n")

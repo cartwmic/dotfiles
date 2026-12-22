@@ -90,9 +90,10 @@ SEAT_RE = re.compile(r"Seat:\s*\**\s*([A-Za-z]+)")
 
 
 def seat_label(t3_seat, inst, head):
+    """The seat of one session. t3_seat is None when T3 does not know its thread; only then does the session's own Seat: line count."""
     if t3_seat:
         return t3_seat
-    m = SEAT_RE.search(head or "")
+    m = SEAT_RE.search(head or "") if t3_seat is None else None
     if m and m.group(1).lower() in SEAT_WORDS:
         return SEAT_WORDS[m.group(1).lower()]
     if inst in ("pi", "codex"):

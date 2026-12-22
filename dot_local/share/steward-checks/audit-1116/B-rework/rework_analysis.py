@@ -93,7 +93,7 @@ def run(a, start_s, end_s, dbp):
         f["t3model"] = t["model"] if t else None
         inst = t["instance"] if t else None
         head = main_head.get(sid) or f["head"]
-        f["seat"] = seat_label(t3_seats.seat_of(tid, inst) if t else "", inst, head)
+        f["seat"] = seat_label(t3_seats.seat_of(tid, inst) if t else None, inst, head)
         f["seat_how"] = "t3" if t else ("brief" if SEAT_RE_OK(head) else "none")
         if not f["title"]:
             f["title"] = (head or "")[:60].replace("\n", " ")

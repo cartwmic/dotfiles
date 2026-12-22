@@ -1,5 +1,5 @@
 """thread_seats.py: the rule for which threads are leads, and the seat a thread's work is reported under. Pure functions and plain values: no database.
-The daily check's own query is in test_standing.py.
+The daily check's own query is in test_standing_threads.py.
 
 Run: python3 tests/auditing-obligations/test_thread_seats.py
 """
@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, str(support.SCRIPTS))
 import standing  # noqa: E402
-from thread_seats import Thread, as_thread, is_lead, seat_of  # noqa: E402
+from thread_seats import Thread, as_thread, is_lead, named_seat, seat_of  # noqa: E402
 
 LEAD, NO_SEAT = "Seat: Lead · model x\nOwn the export.", "Own the export and report back."
 AGENT = {"createdBy": "agent"}
@@ -36,9 +36,20 @@ class Rule(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(seat_of(value), want)
 
-    def test_a_helper_told_it_is_a_lead_is_reported_as_one_but_is_not_a_lead(self):
-        helper = thread("codex", LEAD, top_level=False)
-        self.assertEqual((seat_of(helper), is_lead(helper)), ("lead", False))
+    def test_only_a_lead_is_reported_as_one_whatever_its_first_message_says(self):
+        for name, value in (("a helper", thread("codex", LEAD, top_level=False)), ("an automatic run", thread("antigravity", LEAD, by_agent=False)), ("a scheduled job", thread("claudeAgent", LEAD, scheduled=True))):
+            with self.subTest(name):
+                self.assertEqual((seat_of(value), is_lead(value)), ("", False))
+        self.assertEqual(seat_of(thread("codex", LEAD, top_level=False), "seat-lead"), "lead")   # the old lead instance says it by itself
+        self.assertEqual(seat_of(thread("codex", "Seat: Builder, x", top_level=False)), "builder")
+
+    def test_the_seat_a_brief_names(self):
+        for brief, seat in (("Seat: lead. Model: x", "lead"), ("Seat: lead — Model: x", "lead"), ("Seat: Lead (model: x)", "lead"), ("Seat: Fast-Ship Lead (model: x)", "lead"), ("**Seat:** Lead\nBar: y", "lead"),
+                            ("Read your brief.\n\nSeat: Lead, x", "lead"), ("Seat: Builder · model x", "builder"), ("Seat: builder - the lead is t-1", "builder"), ("Seat: Builder under the lead", "builder"), ("Seat: Reviewer astra, x", "reviewer"),
+                            ("Seat: review", "reviewer"), ("Seat: Planner — x", "planner"), ("Seat: Coordinator — x", "coordinator"), ("Seat: helper to the export lead", "helper"), ("Seat: Computer use, x", "computer use"),
+                            ("> Seat: Builder, x", ""), ("> Seat: Builder, x\nSeat: Lead, x", "lead"), ("", ""), ("Lead, x (seat-lead). Brief from the owner", ""), ("The seat: builder is not named here", ""), ("One\nTwo\nThree\nSeat: builder", "")):
+            with self.subTest(brief=brief):
+                self.assertEqual(named_seat(brief), seat)
 
     def test_a_session_keeps_the_seat_of_the_instance_it_ran_on(self):
         moved = thread("claudeAgent", LEAD)
@@ -46,9 +57,9 @@ class Rule(unittest.TestCase):
 
 
 class DailyCheck(unittest.TestCase):
-    def test_main_the_coordinator_and_leads_are_read(self):
-        for title, value, want in (("Main", thread("claudeAgent", "hello", by_agent=False), True), ("Export", thread("codex", LEAD), True), ("Work", thread("coordinator", NO_SEAT), True), ("Work", thread("claudeAgent", "Seat: Coordinator, x"), True),
-                                   ("Export", thread("claudeAgent", "Seat: Builder, x"), False), ("Export", thread("codex", LEAD, top_level=False), False), ("A chat", thread("claudeAgent", "hello", by_agent=False), False)):
+    def test_main_and_the_coordinator_are_read_and_the_owners_other_chats_are_not(self):
+        for title, value, want in (("Main", thread("claudeAgent", "hello", by_agent=False), True), ("Work", thread("coordinator", NO_SEAT), True), ("Work", thread("claudeAgent", "Seat: Coordinator, x"), True),
+                                   ("A chat", thread("claudeAgent", "hello", by_agent=False), False)):
             with self.subTest(title=title, thread=value):
                 self.assertEqual(standing.is_read(title, value), want)
 

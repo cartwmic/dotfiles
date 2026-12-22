@@ -89,6 +89,18 @@ def thread_seat(tid, th):
     return pre + (th.get("seat") or INST_SEAT.get(th.get("inst"), th.get("inst") or "unknown"))
 
 
+def session_seat(s, native, tseat):
+    """(label, how it is known) of one transcript session. A thread T3 knows is listed as in the tables of its runs; the session's own Seat: line counts only without one."""
+    if s["sub"]:
+        return "agent-tool-subagent", "subagent_file"
+    if s["sid"] in native:
+        tid, inst = native[s["sid"]]
+        return tseat.get(tid) or INST_SEAT.get(inst, inst), "t3_native"
+    if s["seat_line"] in KNOWN_SEATS:
+        return s["seat_line"], "seat_line"
+    return "unknown", "none"
+
+
 def lacks_seats(snap):
     """Whether a snapshot is from before threads had a seat in it. A new one gives a seat, maybe an empty one, to every thread that ran or has a pull request."""
     ran = {r["tid"] for r in snap["runs"]}
@@ -441,21 +453,8 @@ def analyze(args, snap, tr, prs, scan):
     meth = collections.Counter()
     sess_seat = {}
     for s in tr["sessions"]:
-        sid = s["sid"]
-        if s["sub"]:
-            lab = "agent-tool-subagent"
-            meth["subagent_file"] += 1
-        elif s["seat_line"] in KNOWN_SEATS:
-            lab = s["seat_line"]
-            meth["seat_line"] += 1
-        elif sid in native:
-            tid = native[sid][0]
-            lab = tseat.get(tid) or INST_SEAT.get(native[sid][1], native[sid][1])
-            meth["t3_native"] += 1
-        else:
-            lab = "unknown"
-            meth["none"] += 1
-        sess_seat[sid] = lab
+        sess_seat[s["sid"]], how = session_seat(s, native, tseat)
+        meth[how] += 1
     P("seat attribution of transcript sessions: " + ", ".join("%s=%d" % kv for kv in meth.items()) + " | scan stats: " + json.dumps(tr["stats"]))
     res["seat_method_tr"] = dict(meth)
     res["scan_stats"] = tr["stats"]

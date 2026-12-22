@@ -81,9 +81,10 @@ class RuleFile(unittest.TestCase):
 
 class Labels(unittest.TestCase):
     def test_spend_map_takes_the_seat_from_the_thread_then_the_brief_and_says_which(self):
-        for args, want in ((("lead", "seat-lead", "builder"), ("lead", "instance")), (("lead", "codex", "builder"), ("lead", "thread")), (("", "codex", "builder"), ("builder", "brief")), (("", None, "unattributed"), ("unattributed", "brief")),
+        for args, want in ((("lead", "seat-lead", "builder"), ("lead", "instance")), (("lead", "codex", "builder"), ("lead", "thread")), (("", "codex", "builder"), ("builder", "brief")), ((None, None, "unattributed"), ("unattributed", "brief")),
+                           ((None, None, "lead"), ("lead", "brief")), (("", "claudeAgent", "lead"), ("unattributed", "brief")), ((None, None, "builder", "lead"), ("subagent of lead", "brief")), (("", "claudeAgent", "builder", "lead"), ("subagent of no-seat", "brief")),
                            (("lead", "codex", "builder", "planner"), ("subagent of lead", "thread")), (("reviewer", "seat-reviewer", "builder", "planner"), ("subagent of reviewer", "instance")),
-                           (("", None, "builder", "planner"), ("subagent of planner", "brief")), (("", None, "builder", "unattributed"), ("subagent of no-seat", "brief"))):
+                           ((None, None, "builder", "planner"), ("subagent of planner", "brief")), ((None, None, "builder", "unattributed"), ("subagent of no-seat", "brief"))):
             with self.subTest(args=args):
                 self.assertEqual(spend_map.unit_seat(*args), want)
 
@@ -100,12 +101,19 @@ class Labels(unittest.TestCase):
             with self.subTest(thread=tid):
                 self.assertEqual(spend_map.workstream_of(threads, {"top", "lead", "led"}.__contains__, {}, tid)[0], want)
 
-    def test_rework_uses_the_threads_seat_then_the_session_s_own_seat_line(self):
-        for t3_seat, instance, head, want in (("lead", "codex", "Seat: builder", "lead"), ("", None, "Seat: **Builder**", "builder"), ("", None, "Seat: build", "builder"), ("", None, "Seat: implementation", "builder"),
-                                              ("", None, "Seat: Review", "reviewer"), ("", None, "Seat: plan", "planner"), ("", None, "Seat: Lead", "lead"), ("", None, "Seat: Coordinator", "coordinator"),
-                                              ("", "codex", "Seat: scout", "codex"), ("", "pi", "", "pi"), ("", "claudeAgent", None, "unseated")):
+    def test_rework_uses_the_session_s_own_seat_line_only_without_a_thread(self):
+        for t3_seat, instance, head, want in (("lead", "codex", "Seat: builder", "lead"), (None, None, "Seat: **Builder**", "builder"), (None, None, "Seat: build", "builder"), (None, None, "Seat: implementation", "builder"),
+                                              (None, None, "Seat: Review", "reviewer"), (None, None, "Seat: plan", "planner"), (None, None, "Seat: Lead", "lead"), (None, None, "Seat: Coordinator", "coordinator"),
+                                              ("", "codex", "Seat: Lead", "codex"), ("", "antigravity", "Seat: Lead", "unseated"), ("", "codex", "Seat: scout", "codex"), ("", "pi", "", "pi"), ("", "claudeAgent", None, "unseated")):
             with self.subTest(t3_seat=t3_seat, instance=instance, head=head):
                 self.assertEqual(rework_common.seat_label(t3_seat, instance, head), want)
+
+    def test_time_map_uses_a_session_s_own_seat_line_only_without_a_thread(self):
+        native, tseat = {"known": ["t-lead", "codex"], "helper": ["t-helper", "claudeAgent"], "gone": ["t-gone", "claudeAgent"]}, {"t-lead": "lead", "t-helper": "default-inst"}
+        for sid, sub, line, want in (("known", False, "builder", ("lead", "t3_native")), ("helper", False, "lead", ("default-inst", "t3_native")), ("gone", False, "lead", ("default-inst", "t3_native")),
+                                     ("no thread", False, "lead", ("lead", "seat_line")), ("no thread", False, "scout", ("unknown", "none")), ("known", True, "lead", ("agent-tool-subagent", "subagent_file"))):
+            with self.subTest(session=sid, sub=sub, line=line):
+                self.assertEqual(time_map.session_seat({"sid": sid, "sub": sub, "seat_line": line}, native, tseat), want)
 
     def test_time_map_marks_child_threads_and_lists_a_thread_with_no_seat_under_its_instance(self):
         for tid, row, want in (("t", {"seat": "lead", "inst": "codex"}, "lead"), ("t", {"seat": "", "inst": "claudeAgent"}, "default-inst"), ("t", {"inst": "codex"}, "codex"), ("t", {}, "unknown"),
