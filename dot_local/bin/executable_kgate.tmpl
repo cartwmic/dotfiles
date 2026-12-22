@@ -8,7 +8,7 @@ heavy-gate's command line (`--wait SECONDS -- CMD`) plus the profile and a few o
 
     kgate cancel [--wait SECONDS] JOB_ID      stop that one job (kgate's id or the run-and-wake id; exact match only)
     kgate cancel --list                       the jobs that are running now
-    kgate nodes                               read-only: the cluster's schedulable nodes kgate may use, one per line (NEVER/OVERFLOW/PINNED_ONLY left out)
+    kgate nodes [--all]                       read-only: the machines that take ordinary jobs, one per line; --all: every machine, its label, and why it takes none
     kgate cluster-setup NAME --from-context CTX   write a one-context kubeconfig and a cluster-file skeleton (once, for a profile with cluster = "NAME")
     kgate report [--days N] [--repo NAME] [--all] [--json]   read-only: per repo and command, the job log's runs, times, cores, memory and jobs that did not run
     kgate prune [--delete]                    retention for <state>/kgate-<epoch>-<pid>.out/: a dry run unless --delete (docs/kgate.md, "Prune")
@@ -21,10 +21,12 @@ Contract
   (On a kubectl cluster no .git is shipped: the pod builds a one-commit repo from the files, and the Mac's HEAD is in $KGATE_HEAD.)
 - Tree hash: the git tree hash of the shipped files is computed here and again in the pod after unpacking. A
   difference fails the job before CMD runs.
-- Profile (kgate.toml at the worktree root, or --profile FILE): image (pinned by digest), cpu (homelab: rounded up to whole 4-CPU slots, 1-3 -> 4, 6 -> 8; the client says so when it does), memory (the request),
-  memory_limit (optional: the limit, default equal to memory), ephemeral_storage (the disk request, default 4Gi; ephemeral_storage_limit optional, default 12Gi or the request if larger), cpu_limit (optional, at least cpu; the pod's CPU limit, default cpu: a pod never uses more than the slot it booked),
-  workers_per_cpu (default 1: VITEST_MAX_WORKERS and CI_PAR_JOBS are the pod's CPUs times this), scratch_tmpfs (optional size, e.g. 256Mi: a memory-backed folder, TMPDIR points at it; counts toward the memory limit; unset on the homelab, a quarter of the limit between 256Mi and 1Gi is added on top of the memory; false: none),
-  tmp_tmpfs (optional size, e.g. 2Gi: /tmp itself is memory-backed, for a suite that names /tmp in code; counts toward the memory limit),
+- Profile (kgate.toml at the worktree root, or --profile FILE): image (pinned by digest), cpu (homelab: rounded up to whole 4-CPU slots, 1-3 -> 4, 6 -> 8, unless cpu_limit is set; the client says so when it does), memory (the request),
+  memory_limit (optional: the limit, default equal to memory), ephemeral_storage (the disk request, default 4Gi; ephemeral_storage_limit optional, default 12Gi or the request if larger), cpu_limit (optional, at least cpu; the pod's CPU limit, default cpu: a pod never uses more than the slot it booked. Set, a homelab pod books exactly cpu and may use up to cpu_limit when the node has CPU free; the worker counts follow cpu_limit),
+  workers_per_cpu (default 1: VITEST_MAX_WORKERS and CI_PAR_JOBS are the pod's CPUs times this), scratch_tmpfs (read only with files_on_disk or on a kubectl cluster; optional size, e.g. 256Mi: a memory-backed folder, TMPDIR points at it; counts toward the memory limit; unset with files_on_disk, a quarter of the limit between 256Mi and 1Gi is added on top of the memory; false: none),
+  tmp_tmpfs (read in the same two cases; optional size, e.g. 2Gi: /tmp itself is memory-backed, for a suite that names /tmp in code; counts toward the memory limit),
+  files_in_memory (homelab, optional size, default 3Gi for each 4 CPUs booked: one memory-backed space holds the work tree, the shared git folder, /tmp (TMPDIR) and /var/tmp, so the job's files are not written to the node's disk; its size is added to the pod's memory request and limit. A job that fills it is 69 and names it. scratch_tmpfs and tmp_tmpfs then do nothing),
+  files_on_disk (homelab, optional: the reason this job's files cannot be in memory; they are then on the node's disk, and scratch_tmpfs and tmp_tmpfs count again),
   shm (optional size, default 256Mi: /dev/shm is memory-backed at that size, not the container's 64 MiB; unlike the two above, its size is added to the pod's memory request and limit),
   priority_class (homelab, optional: kgate, kgate-first or kgate-main; env KGATE_PRIORITY_CLASS overrides it), the exact tool
   versions the gate needs, 1Password references for its secrets. The pod checks the versions before CMD; a mismatch
@@ -34,7 +36,7 @@ Contract
   no host socket; every container has a disk request and limit, and the data root's sizeLimit is the job's ephemeral_storage_limit, default 24Gi/40Gi with docker) and the job container, which stays unprivileged and keeps /cache, gets DOCKER_HOST. The pod runs in the
   `kgate-docker` PriorityClass and counts against the `kgate-docker` quota; priority_class together with docker is refused.
   A sidecar that does not become ready is exit 69 with its log tail and CMD not run. A sidecar that dies after CMD started
-  leaves CMD's exit code alone, prints a note and records `docker_sidecar`; `docker_peak` is its peak memory. Docs: "Docker jobs".
+  leaves CMD's exit code alone, prints a note and records `docker_sidecar`; `docker_peak` is its peak memory, `docker_disk_write_bytes` what it wrote to disk. Docs: "Docker jobs".
 - Exit status: CMD's own exit code when CMD ran to its end. 64 for a bad command line, or a CMD element that names a local file outside the worktree (the pod would not have it; nothing is submitted). 69 when the job could not
   start or finish on the cluster: unreachable, bad or missing profile, secret unreadable, pod never started, tree hash
   differs, tool version differs, the connection to a started pod was lost. 75 when the pod was still Unschedulable (PodScheduled=False)
@@ -106,12 +108,17 @@ def _default_host():
 
 HOSTS = parse_hosts(os.environ.get("KGATE_SSH")) or parse_hosts(_default_host())
 KEY = os.environ.get("KGATE_SSH_KEY", os.path.expanduser("~/.ssh/homelab"))
-# cartwmic-g14-wsl is schedulable again (2026-11-06). Its clock steps were fixed by homelab#101 (9f6ef66, 2026-11-05). It now follows the Windows clock, which slews up to 8% for ~15 s about every 9 h, and it reads up to ~2 s ahead of other nodes.
-# ubuntu-server-k8s-agent-4 is the GPU node (frigate and the GPU services run there) and a gate bursts to 8 to 16 cores,
-# so it takes kgate jobs only as overflow: eligible, but it scores lowest. 2026-11-08, Michael, ask 742.
-# ubuntu-server-k8s-agent-3 is the GitHub CI runners' node: kgate pods reserved the CPU the runners need and stalled CI (coordinator decision #3311).
-NEVER_NODES = ("ubuntu-server-k8s-master-1", "mac-mini-worker", "ubuntu-server-k8s-agent-3")
-OVERFLOW_NODES = ("ubuntu-server-k8s-agent-4",)
+# Which machines take kgate jobs is the cluster's own setting: this label on a node. No machine is named in this file.
+#   yes     ordinary jobs
+#   last    ordinary jobs, but only when the `yes` machines are full; no job can name it with --node
+#   pinned  only a job that names it with --node
+# A machine without the label, or with another value, takes no kgate job. The pod's own node affinity does the choosing (node_match).
+NODE_LABEL = "homelab.cartwmic.com/kgate"
+ORDINARY = ("yes", "last")
+PINNABLE = ("yes", "pinned")
+# Ordinary jobs are spread over the machines by a soft rule. The scheduler gives the spread the same weight as "prefer `yes`", so at a skew of 1 an empty `last` machine ties with
+# `yes` machines that hold a job each. A higher skew makes the counts matter less: at 3 a `last` machine stays behind, and of two `yes` machines the one with fewer jobs still wins.
+SPREAD_SKEW = 3
 # The homelab pod's PriorityClass (homelab repo `k8s/kgate/priorityclass.yaml`, value -100, preemptionPolicy Never): below every app and system pod, so a pending app pod
 # may preempt a job and a kgate pod never preempts anything. It orders scheduling, preemption and eviction only; it gives a pod no CPU share at run time.
 PRIORITY_CLASS = "kgate"
@@ -119,16 +126,10 @@ PRIORITY_CLASS = "kgate"
 # It never evicts a running job. Opt-in per profile (coordinator decision #2874); the default stays PRIORITY_CLASS.
 # `kgate-main` (homelab#440, value -40, preemptionPolicy Never) sits ahead of both: the coordinator's main run asks for it with KGATE_PRIORITY_CLASS (decision #3034).
 PRIORITY_CLASSES = (PRIORITY_CLASS, "kgate-first", "kgate-main")
-# What a kgate pod's own scheduling rules accept (pod_manifests and pod_can_take share these, so they cannot drift): arch amd64, and a
+# What a kgate pod's own scheduling rules accept (pod_manifests and node_reason share these, so they cannot drift): arch amd64, and a
 # toleration for the homelab's optional taint only.
 POD_ARCH = "amd64"
 POD_TOLERATED_TAINT_KEYS = ("homelab.cartwmic.com/optional",)
-# The G14 takes a job only when the caller pins it by its full name (`--node cartwmic-g14-wsl`). It runs the same gate about twice as fast as the agents, and the coordinator holds a
-# lock around its scored timings (g14-timing.lock): an unpinned job or a kgate-split shard landing there spoiled three timed runs on 2026-12-01. So every unpinned pod carries a required
-# `NotIn` for it (the same rule as NEVER_NODES), and a pinned pod replaces that rule with its pin. The way back is to empty this tuple: the node is then eligible for unpinned jobs again.
-# (Before 2026-12-01 the G14 was preferred instead, with a weight-100 term; Michael, ask 765, 2026-11-08.)
-G14_NODE = "cartwmic-g14-wsl"
-PINNED_ONLY_NODES = (G14_NODE,)
 # image registries that need a pull credential: host -> (user, 1Password reference of the token)
 PULL = {"ghcr.io": ("cartwmic", "op://developer/kgate-github-packages-read/password")}
 # The API server's ResourceQuota admission: `Error from server (Forbidden): ... pods "x" is forbidden: exceeded quota: NAME, requested: ..., used: ..., limited: ...`.
@@ -179,6 +180,9 @@ SCOPED_QUOTAS = {DOCKER_CLASS: DOCKER_CLASS}
 # A sidecar's own peak memory, read inside it after CMD ends: /sys/fs/cgroup is the sidecar's own cgroup, so its memory.peak counts everything in it (for dind, every container the job ran: see
 # DOCKER_SIDECAR_COMMAND). $1 is the cgroup mount, for the tests.
 SIDECAR_PEAK_SH = 'root=${1:-/sys/fs/cgroup}; cat "$root/memory.peak" 2>/dev/null || cat "$root/memory.current" 2>/dev/null'
+# The io.stat lines of the sidecar's own cgroup, read the same way, without the devices that are layers on a disk (real_disk says why). $2 is the kernel's list of block devices, for the tests.
+SIDECAR_DISK_SH = ('while read -r dev rest; do case "$(readlink "${2:-/sys/dev/block}/$dev")" in */devices/virtual/*) ;; *) echo "$dev $rest";; esac; done '
+                   '< "${1:-/sys/fs/cgroup}/io.stat" 2>/dev/null')
 # What starts the dind sidecar: its own cgroup is bind-mounted over /sys/fs/cgroup, in a private mount namespace, before the image's entrypoint runs. The sidecar is privileged, so it shares
 # the NODE's cgroup namespace, and the image's `dind` script then works on the node's root cgroup: it makes /init there, moves the root's processes into it, and writes the root's
 # subtree_control, and dockerd (cgroupfs driver) puts every container under /docker/<id> of the node root: outside the pod, so outside its memory limit and `docker_peak`. With the
@@ -189,7 +193,7 @@ DOCKER_SIDECAR_COMMAND = ["unshare", "--mount", "--propagation", "private", "sh"
                           'mount --bind "/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)" /sys/fs/cgroup && exec dockerd-entrypoint.sh "$@"', "sh"]
 # The sidecars kgate starts: the container's name -> what the messages call it and the record key for its peak memory.
 SIDECARS = {"mssql": {"label": "SQL Server", "peak": "service_peak_bytes"}, "dind": {"label": "docker", "peak": "docker_peak"}}
-SLOT_CPU = 4                 # the nodes' CPU is split into slots of this many CPUs (homelab ask 1187; the runners' share of it moved to agent-3, which kgate never uses: decision #3311). A homelab pod's CPU request is a whole number of slots
+SLOT_CPU = 4                 # the nodes' CPU is split into slots of this many CPUs (homelab ask 1187). A homelab pod's CPU request is a whole number of slots
 MSSQL_PORT = 1433
 MSSQL_UID = 10001            # the SQL Server image's own user
 SERVICE_READY_S = 300        # how long a sidecar has to pass its startup probe
@@ -325,7 +329,7 @@ def parse_profile(text):
         raw = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise Unavailable("profile is not valid TOML: %s" % e)
-    known = {"image", "cpu", "memory", "memory_limit", "user", "prefer_nodes", "tools", "secrets", "services", "cluster", "ephemeral_storage", "ephemeral_storage_limit", "cpu_limit", "priority_class", "cache_pvc", "mssql", "docker", "image_volumes", "local_hostnames", "github_ci", "install", "scratch_tmpfs", "tmp_tmpfs", "shm", "workers_per_cpu"}
+    known = {"image", "cpu", "memory", "memory_limit", "user", "prefer_nodes", "tools", "secrets", "services", "cluster", "ephemeral_storage", "ephemeral_storage_limit", "cpu_limit", "priority_class", "cache_pvc", "mssql", "docker", "image_volumes", "local_hostnames", "github_ci", "install", "scratch_tmpfs", "tmp_tmpfs", "files_in_memory", "files_on_disk", "shm", "workers_per_cpu"}
     if set(raw) - known - {"split"}:   # [split] is kgate-split's table in the same file (docs/kgate-split.md); kgate ignores it
         raise Unavailable("profile has unknown keys: " + ", ".join(sorted(set(raw) - known - {"split"})))
     tools = {}
@@ -346,7 +350,7 @@ def parse_profile(text):
     cluster_name = raw.get("cluster", "homelab")
     if cluster_name != "homelab" and set(services) - set(SERVICES):
         raise Unavailable("profile services %s are not offered: a kubectl cluster takes %s" % (", ".join(sorted(set(services) - set(SERVICES))), ", ".join(SERVICES)))
-    prefer = raw.get("prefer_nodes", True)    # no effect since the G14 became pin-only (PINNED_ONLY_NODES); still read so the profiles that set it (the coordinator's journeys and replay) keep parsing
+    prefer = raw.get("prefer_nodes", True)    # no effect: a node's label says who takes jobs (NODE_LABEL); still read so the profiles that set it (the coordinator's journeys and replay) keep parsing
     if not isinstance(prefer, bool):
         raise Unavailable("profile prefer_nodes must be true or false, got %r" % (prefer,))
     cluster = raw.get("cluster", "homelab")
@@ -416,12 +420,20 @@ def parse_profile(text):
     github_ci = parse_github_ci(raw.get("github_ci"))
     scratch = False if raw.get("scratch_tmpfs") is False else tmpfs_size(raw, "scratch_tmpfs")   # false opts out of the default TMPDIR folder; unset (None) takes it
     tmp = tmpfs_size(raw, "tmp_tmpfs")
+    files = tmpfs_size(raw, "files_in_memory")
+    on_disk = raw.get("files_on_disk")
+    if cluster != "homelab" and (files or on_disk is not None):
+        raise Unavailable("profile files_in_memory and files_on_disk are for the homelab only")
+    if on_disk is not None and (not isinstance(on_disk, str) or not on_disk.strip()):
+        raise Unavailable('profile files_on_disk must say why the job cannot keep its files in memory, such as "builds container images, 20 GiB", got %r' % (on_disk,))
+    if files and on_disk:
+        raise Unavailable("profile sets both files_in_memory and files_on_disk: a job's files are in one place, so keep one of them")
     shm = tmpfs_size(raw, "shm")
     per_cpu = raw.get("workers_per_cpu", 1)
     if not isinstance(per_cpu, int) or isinstance(per_cpu, bool) or per_cpu < 1:
         raise Unavailable("profile workers_per_cpu must be a whole number of at least 1, got %r" % (per_cpu,))
     install = parse_install(raw.get("install"))
-    return {"install": install, "scratch_tmpfs": scratch, "tmp_tmpfs": tmp, "shm": shm, "workers_per_cpu": per_cpu, "image": raw.get("image"), "cpu": raw.get("cpu"), "memory": raw.get("memory"), "github_ci": github_ci,
+    return {"install": install, "scratch_tmpfs": scratch, "tmp_tmpfs": tmp, "files_in_memory": files, "files_on_disk": on_disk, "shm": shm, "workers_per_cpu": per_cpu, "image": raw.get("image"), "cpu": raw.get("cpu"), "memory": raw.get("memory"), "github_ci": github_ci,
             "memory_limit": raw.get("memory_limit"), "user": user, "prefer_nodes": prefer,
             "tools": tools, "secrets": secrets, "services": services, "cluster": cluster, "ephemeral_storage": ephemeral, "ephemeral_storage_limit": ephemeral_limit, "cpu_limit": cpu_limit, "priority_class": priority_class, "cache_pvc": cache_pvc,
             "mssql": mssql, "docker": docker, "image_volumes": volumes, "local_hostnames": hostnames}
@@ -611,8 +623,9 @@ def pod_shape(pod):
 def blocks(ahead, mine):
     """True when a pod of shape `ahead` that cannot be placed means `mine` cannot be placed either, and it would be placed first once room appears: it asks no more
     of any resource, it is pinned to no node or to the node `mine` is pinned to, and its priority is at least `mine`'s (a lower one is placed after `mine`).
-    An unpinned pod competes for the nodes that take unpinned pods, and a pin-only node (PINNED_ONLY_NODES) is not one of them: so it does not block a pod pinned to one."""
-    if ahead["pin"] is None and mine["pin"] in PINNED_ONLY_NODES:
+    An unpinned pod competes for the nodes that take unpinned pods, and a node labelled `pinned` is not one of them: so it does not block a pod pinned to one
+    (admit() sets `pin_only` on `mine` from the node's label)."""
+    if ahead["pin"] is None and mine.get("pin_only"):
         return False
     return (ahead["priority"] >= mine["priority"] and ahead["pin"] in (None, mine["pin"])
             and all(ahead[k] <= mine[k] for k in ("cpu", "mem", "disk")))
@@ -686,25 +699,34 @@ def slot_cpu(cpu, service_cpu=0):
     return -(-total // SLOT_CPU) * SLOT_CPU - service_cpu
 
 
+def standard_files(cpu):
+    """files_in_memory of a homelab job whose profile sets neither it nor files_on_disk (or that has no profile). `cpu` is what the whole pod books. A job that books more slots does
+    more at once and writes more, and a machine then holds the same number of slots whichever jobs fill them. A part of a slot counts as one."""
+    return "%dGi" % (-(-cpu // SLOT_CPU) * FILES_GIB_PER_SLOT)
+
+
 SCRATCH_PATH = "/kgate-scratch"   # where a profile's scratch_tmpfs is mounted; TMPDIR points here
 TMP_PATH = "/tmp"                 # where a profile's tmp_tmpfs is mounted; TMPDIR stays unset
+VAR_TMP_PATH = "/var/tmp"         # in memory only with files_in_memory: the compile caches below are here
 SHM_PATH = "/dev/shm"             # where a profile's shm is mounted: the container default is 64 MiB, and tests that keep their scratch here fill it (ENOSPC)
+FILES_GIB_PER_SLOT = 3            # the space for a job's files, for each slot of CPUs it books (standard_files)
+DOCKER_DATA_ON_DISK = "images, layers and volumes are tens of GiB"   # why the docker sidecar's data root stays on disk while the job's own files are in memory
 DEFAULT_SHM = "256Mi"             # the /dev/shm size of a profile that sets no shm
 DEFAULT_SCRATCH_MIN, DEFAULT_SCRATCH_MAX = "256Mi", "1Gi"   # the TMPDIR folder of a profile that sets neither scratch_tmpfs nor tmp_tmpfs: a quarter of the memory limit, between these
 PYCACHE_DIR = "/var/tmp/kgate-pycache"       # the compile caches are on the pod's disk on purpose (large), and /var/tmp is not /tmp, which tmp_tmpfs can put in memory
 NODE_CACHE_DIR = "/var/tmp/kgate-node-cache"
 
 
-def tuning_env(cpu, per_cpu=1, scratch=None, taken=()):
+def tuning_env(cpu, per_cpu=1, scratch=None, taken=(), scratch_at=SCRATCH_PATH):
     """The env entries every pod gets so a repo's tests start fast and size their pools from the pod, not the node: the compile caches
     (NODE_COMPILE_CACHE, PYTHONPYCACHEPREFIX), KGATE_CPUS with the worker counts VITEST_MAX_WORKERS and CI_PAR_JOBS (cpu * per_cpu), and TMPDIR
-    when the profile has a scratch_tmpfs. A name in `taken` (the profile already sets it, as a secret) is left out. CMD's own assignment wins
+    (`scratch_at`) when scratch files have a memory-backed place. A name in `taken` (the profile already sets it, as a secret) is left out. CMD's own assignment wins
     over all of them, because CMD starts after the pod's env is in place."""
     workers = str(cpu * per_cpu)
     entries = [("NODE_COMPILE_CACHE", NODE_CACHE_DIR), ("PYTHONPYCACHEPREFIX", PYCACHE_DIR), ("KGATE_CPUS", str(cpu)),
                ("VITEST_MAX_WORKERS", workers), ("CI_PAR_JOBS", workers)]
     if scratch:
-        entries.append(("TMPDIR", SCRATCH_PATH))
+        entries.append(("TMPDIR", scratch_at))
     return [{"name": k, "value": v} for k, v in entries if k not in taken]
 
 
@@ -712,6 +734,28 @@ def tmpfs_volumes(scratch=None, tmp=None, shm=None):
     """The memory-backed folders for a profile's scratch_tmpfs (at SCRATCH_PATH), tmp_tmpfs (at /tmp) and shm (at /dev/shm): [(volume, mount), ...]. Each size counts toward the container's memory cgroup, so toward the pod's memory limit."""
     return [({"name": name, "emptyDir": {"medium": "Memory", "sizeLimit": size}}, {"name": name, "mountPath": path})
             for name, size, path in (("scratch", scratch, SCRATCH_PATH), ("tmp", tmp, TMP_PATH), ("shm", shm, SHM_PATH)) if size]
+
+
+def files_volume(size, own):
+    """The one memory-backed space of a profile's files_in_memory: (volume, mounts). It is mounted at /tmp, at /var/tmp and at each folder in `own` (the work tree, and the shared git folder
+    when that is elsewhere), each a sub-folder of the same space, so there is one size to set and one to watch. A folder already inside a mounted one needs no mount."""
+    mounts = [("tmp", TMP_PATH), ("var-tmp", VAR_TMP_PATH)]
+    for name, path in zip(("tree", "git"), own):
+        if not any(path == at or path.startswith(at + "/") for _, at in mounts):
+            mounts.append((name, path))
+    return ({"name": "files", "emptyDir": {"medium": "Memory", "sizeLimit": size}},
+            [{"name": "files", "mountPath": path, "subPath": name} for name, path in mounts])
+
+
+def files_trouble(size, memory_limit, full, killed, peak=None):
+    """What went wrong with a job whose files are in memory, or None: the space of `size` was `full` at some moment, or the kernel `killed` a process because the pod reached its
+    `memory_limit`. Tests report either as a failure of their own (a missing file, a cut-off output), so the text says it is not one."""
+    if full:
+        return ("files_in_memory is full: the %s of memory for the work tree, the git folder, /tmp and /var/tmp ran out. This is not a test failure: set files_in_memory in kgate.toml to more than %s" % (size, size))
+    if killed:
+        used = "" if peak is None else ", %.2f GiB used at most" % (peak / 2**30)
+        return ("out of memory: the kernel killed a process at the pod's memory limit of %s, which includes files_in_memory (%s%s). This is not a test failure: raise memory_limit in kgate.toml" % (memory_limit, size, used))
+    return None
 
 
 def default_scratch(memory_limit):
@@ -729,15 +773,15 @@ def plus_mem(size, extra):
 
 def shm_resources(memory, memory_limit, shm, scratch_extra=None):
     """The memory request and limit of a pod whose /dev/shm is `shm` (a memory-backed folder): both carry its full size, so the scheduler places the pod for the memory it may fill and the limit
-    leaves the job its own. `scratch_extra` is the default TMPDIR folder (default_scratch), which rides on top the same way. Unset (a caller that has neither), both are as given."""
+    leaves the job its own. `scratch_extra` is the default TMPDIR folder (default_scratch) or the space of files_in_memory, which rides on top the same way. Unset (a caller that has neither), both are as given."""
     extra = plus_mem(scratch_extra, shm) if scratch_extra else shm
     return plus_mem(memory, extra), plus_mem(memory_limit or memory, extra)
 
 
-def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, memory_limit=None, ephemeral=EPHEMERAL_DEFAULT, ephemeral_limit=None, priority_class=PRIORITY_CLASS, cpu_limit=None, scratch=None, per_cpu=1, tmp=None, docker=None, shm=None, scratch_extra=None):
+def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, memory_limit=None, ephemeral=EPHEMERAL_DEFAULT, ephemeral_limit=None, priority_class=PRIORITY_CLASS, cpu_limit=None, scratch=None, per_cpu=1, tmp=None, docker=None, shm=None, scratch_extra=None, files=None):
     """The Secrets and the Pod for one job, as one List. job = the id (also the pod's name). `ephemeral` is the pod's ephemeral-storage request (with `docker`, the pod's total: the sidecar's share is taken out for the job container);
     `ephemeral_limit` is the limit (the kubelet evicts a pod that writes past it); unset, it is EPHEMERAL_LIMIT_DEFAULT, or the request when that is larger.
-    `priority_class` is the pod's PriorityClass; `cpu_limit` is the CPU limit, default `cpu` (the request). `docker` is the profile's [docker] table: the pod then has a
+    `priority_class` is the pod's PriorityClass; `cpu_limit` is the CPU limit, default `cpu` (the request). `files` is {"size", "own"} for a profile's files_in_memory (files_volume). `docker` is the profile's [docker] table: the pod then has a
     privileged dind sidecar and the job container finds its daemon (docker_container)."""
     labels = {"app": "kgate", "kgate-job": job}
     items = []
@@ -750,19 +794,20 @@ def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, mem
         items.append({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": job + "-pull", "labels": labels},
                       "type": "kubernetes.io/dockerconfigjson",
                       "data": {".dockerconfigjson": base64.b64encode(config).decode()}})
+    usable = cpu if cpu_limit is None else cpu_limit   # what the pod may use: its CPU limit, and what the worker counts are sized from
     env = [{"name": "KGATE_OUT", "value": "/out"}, {"name": "CI", "value": "1"},
            {"name": "npm_config_cache", "value": "/cache/npm"},
            {"name": "KGATE_NODE", "valueFrom": {"fieldRef": {"fieldPath": "spec.nodeName"}}},
-           {"name": "CARGO_BUILD_JOBS", "value": str(cpu)}, {"name": "RAYON_NUM_THREADS", "value": str(cpu)},
-           {"name": "MAKEFLAGS", "value": "-j%d" % cpu}] + tuning_env(cpu, per_cpu, scratch, taken=secret_env or ())
+           {"name": "CARGO_BUILD_JOBS", "value": str(usable)}, {"name": "RAYON_NUM_THREADS", "value": str(usable)},
+           {"name": "MAKEFLAGS", "value": "-j%d" % usable}] + tuning_env(usable, per_cpu, scratch or files, taken=secret_env or (), scratch_at=TMP_PATH if files else SCRATCH_PATH)
     if docker:
         env.append({"name": "DOCKER_HOST", "value": DOCKER_HOST})
-    memory, memory_limit = shm_resources(memory, memory_limit, shm, scratch_extra)
+    memory, memory_limit = shm_resources(memory, memory_limit, shm, files["size"] if files else scratch_extra)
     limits = {"memory": memory_limit}
     limits["ephemeral-storage"] = disk_limit = ephemeral_limit or max(EPHEMERAL_LIMIT_DEFAULT, ephemeral, key=mem_bytes)
     if docker:   # the profile's disk is the pod's total: the sidecar's share comes out of it, and the job container gets the rest
         ephemeral, limits["ephemeral-storage"] = size_minus(ephemeral, DOCKER_SIDECAR_DISK), size_minus(disk_limit, DOCKER_SIDECAR_DISK_LIMIT)
-    limits["cpu"] = str(cpu if cpu_limit is None else cpu_limit)   # always set: a pod never uses more CPU than the slot it asked for
+    limits["cpu"] = str(usable)   # always set: with no cpu_limit a pod never uses more CPU than the slot it asked for
     container = {"name": "job", "image": image, "imagePullPolicy": "IfNotPresent",
                  "command": ["tini", "--", "sleep", "infinity"], "env": env,
                  "resources": {"requests": {"cpu": str(cpu), "memory": memory, "ephemeral-storage": ephemeral}, "limits": limits},
@@ -771,21 +816,28 @@ def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, mem
     if secret_env:
         container["envFrom"] = [{"secretRef": {"name": job + "-env"}}]
     match = [{"key": "kubernetes.io/arch", "operator": "In", "values": [POD_ARCH]},
-             {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": list(NEVER_NODES + PINNED_ONLY_NODES)}]
+             {"key": NODE_LABEL, "operator": "In", "values": list(PINNABLE if node else ORDINARY)}]
     if node:
-        match = [match[0], {"key": "kubernetes.io/hostname", "operator": "In", "values": [node]}]
+        match.append({"key": "kubernetes.io/hostname", "operator": "In", "values": [node]})
     pod = {"restartPolicy": "Never", "terminationGracePeriodSeconds": 1, "activeDeadlineSeconds": MAX_RUN_S, "priorityClassName": priority_class,
            "affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
                "nodeSelectorTerms": [{"matchExpressions": match}]},
                "preferredDuringSchedulingIgnoredDuringExecution": [{"weight": 100, "preference": {"matchExpressions": [
-                   {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": list(OVERFLOW_NODES)}]}}]}},
+                   {"key": NODE_LABEL, "operator": "In", "values": ["yes"]}]}}]}},
            "tolerations": [{"key": key, "operator": "Exists", "effect": "NoSchedule"} for key in POD_TOLERATED_TAINT_KEYS],
            "volumes": [{"name": "cache", "hostPath": {"path": "/var/lib/kgate/cache", "type": "DirectoryOrCreate"}},
                        {"name": "out", "emptyDir": {}}],
            "containers": [container]}
+    if not node:   # the machines get about as many jobs each; soft, so a job still starts when they cannot
+        pod["topologySpreadConstraints"] = [{"maxSkew": SPREAD_SKEW, "topologyKey": "kubernetes.io/hostname", "whenUnsatisfiable": "ScheduleAnyway",
+                                             "labelSelector": {"matchLabels": {"app": "kgate"}}}]
     for volume, mount in tmpfs_volumes(scratch, tmp, shm):
         pod["volumes"].append(volume)
         container["volumeMounts"].append(mount)
+    if files:
+        volume, mounts = files_volume(files["size"], files["own"])
+        pod["volumes"].append(volume)
+        container["volumeMounts"] += mounts
     if docker:
         pod["initContainers"] = [docker_container(docker)]
         pod["volumes"].append({"name": "docker-data", "emptyDir": {"sizeLimit": disk_limit}})   # the data root can never outgrow the pod's limit
@@ -1280,7 +1332,7 @@ exit "$code"
 """
 
 
-MARKER = r"kgate\[%s\]: (start|running|peak|cpu|clock|end|hash|commit|image|preflight|install)\b(.*)"
+MARKER = r"kgate\[%s\]: (start|running|peak|cpu|disk|files|clock|end|hash|commit|image|preflight|install)\b(.*)"
 
 
 class Markers:
@@ -1338,6 +1390,32 @@ def read_cpu_usec(base="/sys/fs/cgroup"):
         return None
 
 
+def disk_write_bytes(text, real):
+    """The bytes written to disk in the text of a cgroup's io.stat: `wbytes` summed over the devices `real(MAJ:MIN)` says are disks. A layer on top of a disk (encryption, LVM) has a line
+    of its own with the same bytes, so counting it too would double them. A device with nothing to say has a line with no fields."""
+    total = 0
+    for line in text.splitlines():
+        dev, *fields = line.split() or [""]
+        written = next((f[len("wbytes="):] for f in fields if f.startswith("wbytes=")), "")
+        if written.isdigit() and real(dev):
+            total += int(written)
+    return total
+
+
+def real_disk(dev):
+    """Is the block device MAJ:MIN a disk, and not a layer the kernel made (dm, loop, zram, md)? One this kernel does not list counts as a disk."""
+    return "/devices/virtual/" not in os.path.realpath("/sys/dev/block/" + dev)
+
+
+def read_disk_writes(base="/sys/fs/cgroup"):
+    """The bytes this container has written to disk so far, from the cgroup's io.stat; None when it cannot be read."""
+    try:
+        with open(base + "/io.stat") as f:
+            return disk_write_bytes(f.read(), real_disk)
+    except OSError:
+        return None
+
+
 class PeakMeter:
     """Peak memory of this container's cgroup: memory.peak when the kernel has it, else the highest memory.current sampled."""
 
@@ -1359,6 +1437,49 @@ class PeakMeter:
             return read_int(self.base + "/memory.peak"), "cgroup"
         self.peak = max(self.peak, read_int(self.base + "/memory.current") or 0)
         return (self.peak or None), "sampled"
+
+
+def read_oom_kills(base="/sys/fs/cgroup"):
+    """How many processes of this container the kernel killed because its memory ran out (memory.events); 0 when it cannot be read."""
+    try:
+        with open(base + "/memory.events") as f:
+            return next((int(line.split()[1]) for line in f if line.startswith("oom_kill ")), 0)
+    except (OSError, IndexError, ValueError):
+        return 0
+
+
+SPACE_POLL_S = 0.005   # filling 512 MiB of memory and emptying it at once was seen 15 times in 15 at this pace, 12 at 20 ms and never at the 0.5 s of PeakMeter; a look costs under a microsecond
+
+
+class SpaceMeter:
+    """The highest use of the space `path` is on, and whether it was ever full. Looked at all the time, because a test cleans up after itself and often hides the write that failed, so
+    nothing is left to see at the end. `on_full(self)` is called once, at the moment the space fills."""
+
+    def __init__(self, path, on_full, statvfs=None):
+        self.path, self.on_full, self.statvfs = path, on_full, statvfs or os.statvfs
+        self.peak, self.size, self.full = 0, 0, False
+        self.stop_flag, self.thread = threading.Event(), None
+
+    def sample(self):
+        st = self.statvfs(self.path)
+        self.size = st.f_blocks * st.f_frsize
+        self.peak = max(self.peak, (st.f_blocks - st.f_bfree) * st.f_frsize)
+        if st.f_bfree == 0 and not self.full:
+            self.full = True
+            self.on_full(self)
+
+    def start(self):
+        def watch():
+            while not self.stop_flag.wait(SPACE_POLL_S):
+                self.sample()
+        self.sample()
+        self.thread = threading.Thread(target=watch, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_flag.set()
+        self.thread.join()
+        self.sample()
 
 
 def cache_entries(root):
@@ -1469,6 +1590,14 @@ def prepare_user(job, euid=None, chown=os.lchown, root=""):
     return {"user": uid, "group": gid, "extra_groups": []}, {"HOME": home, "npm_config_cache": cache + "/npm", "CARGO_HOME": cache + "/cargo"}
 
 
+def files_modes(own, root=""):
+    """The folders of files_in_memory get the modes they have without it: the kubelet makes each one 0777, and git and ssh refuse or warn about a tree anyone may write."""
+    for path in (TMP_PATH, VAR_TMP_PATH):
+        os.chmod(root + path, 0o1777)
+    for path in own:
+        os.chmod(path, 0o755)
+
+
 def install_setup(base, root, cache_dir, path):
     """[install] npm = true, pod side: a folder with INSTALL_SH as `npm` and a file the job user can write, in `base` (the job's own folder). Returns (env additions, result file);
     nothing when the image has no npm."""
@@ -1506,6 +1635,11 @@ def pod_main(jobfile):
     tag = "kgate[%s]" % job["id"]
     out = lambda text: (sys.stdout.write(text.replace("kgate:", tag + ":", 1)), sys.stdout.flush())
     out("kgate: start %d node=%s cpus=%d\n" % (time.time(), os.environ.get("KGATE_NODE", "?"), os.cpu_count() or 0))
+    cgroup = os.environ.get("KGATE_CGROUP") or "/sys/fs/cgroup"
+    files_line = lambda m: out("\nkgate: files %d %s %d\n" % (m.peak, "full" if m.full else "ok", read_oom_kills(cgroup)))
+    space = SpaceMeter(TMP_PATH, files_line) if job.get("files_in_memory") else None   # one look at /tmp is a look at the whole space
+    if space:
+        space.start()
     found = tree_hash(job["root"], job["files"])
     if found != job["tree"]:
         out("kgate: hash MISMATCH expected=%s found=%s\n" % (job["tree"], found))
@@ -1513,6 +1647,8 @@ def pod_main(jobfile):
     out("kgate: hash ok %s\n" % found)
     cache = job.get("cache")
     cache_lock = hold_cache(cache["root"], cache["cap"], out) if cache else None   # held until this process exits, which lets go of it: nothing runs after the end line (dotfiles#493)
+    if space and os.geteuid() == 0:
+        files_modes(job["own"])
     as_user, env_user = prepare_user(job)
     env = {**os.environ, **env_user}
     for name, (version, cmd) in job["tools"].items():
@@ -1539,10 +1675,14 @@ def pod_main(jobfile):
         out("kgate: cannot start %s: %s\n" % (job["argv"][0], e))
         code = 127
     t1 = time.monotonic()
-    cpu = read_cpu_usec(os.environ.get("KGATE_CGROUP") or "/sys/fs/cgroup")
+    cpu, disk = read_cpu_usec(cgroup), read_disk_writes(cgroup)
     peak, source = meter.stop()
     out("\nkgate: peak %s %s\n" % (peak if peak is not None else "unknown", source))
     out("kgate: cpu %s\n" % (cpu if cpu is not None else "unknown"))
+    out("kgate: disk %s\n" % (disk if disk is not None else "unknown"))
+    if space:
+        space.stop()
+        files_line(space)
     out("kgate: clock %.3f %.3f\n" % (t0, t1))
     out("kgate: install %s\n" % install_result(result))
     out("kgate: end %d exit %d\n" % (time.time(), code if code >= 0 else 128 - code))
@@ -2232,11 +2372,13 @@ class Job:
         self.console = True
         self.rec = {"id": self.id, "job": os.environ.get("RUN_AND_WAKE_JOB"), "start": utc(self.t0), "cwd": os.getcwd(),
                     "cmd": shlex.join(opts.command), "cluster": "homelab", "repo": None, "head": None, "tree": None, "node": None, "image": None,
-                    "profile": None, "cpu": None, "mem": None, "mem_limit": None, "peak_bytes": None, "peak_source": None, "cpu_usec": None, "run_s": None, "install": None, "install_s": None, "ran": False,
+                    "profile": None, "cpu": None, "mem": None, "mem_limit": None, "peak_bytes": None, "peak_source": None, "cpu_usec": None, "disk_write_bytes": None, "files_in_memory": None, "files_on_disk": None, "files_peak_bytes": None, "files_full": None, "run_s": None, "install": None, "install_s": None, "ran": False,
                     "exit": None, "reason": None, "out_files": 0, "cleanup": None, "output": self.id + ".log", "priority_class": None}
         self.cluster = Cluster(HOSTS, KEY)
         self.kcfg = None
         self.receipt_refused = False
+        self.seen = {}              # the marker lines of the last pod's exec
+        self.pin_only = False       # --node names a machine that takes only such jobs (check_nodes)
         self.create_tried = False   # set before the first create: a create that errored may still have made the pod
         self.pod_left = False       # a pod may exist: set with create_tried, cleared only when its delete is confirmed. The registry entry stays while it is set.
         self.t_pod = time.time()
@@ -2309,7 +2451,7 @@ class Job:
         o = self.o
         path = o.profile or os.path.join(wt, "kgate.toml")
         prof = {"image": None, "cpu": None, "memory": None, "memory_limit": None, "user": "1000:1000", "prefer_nodes": True, "tools": {}, "secrets": {},
-                "services": [], "cluster": "homelab", "github_ci": None, "install": {"npm": False}, "ephemeral_storage": None, "ephemeral_storage_limit": None, "cpu_limit": None, "priority_class": None, "mssql": None, "docker": None, "image_volumes": [], "local_hostnames": [], "scratch_tmpfs": None, "tmp_tmpfs": None, "shm": None, "workers_per_cpu": 1}
+                "services": [], "cluster": "homelab", "github_ci": None, "install": {"npm": False}, "ephemeral_storage": None, "ephemeral_storage_limit": None, "cpu_limit": None, "priority_class": None, "mssql": None, "docker": None, "image_volumes": [], "local_hostnames": [], "scratch_tmpfs": None, "tmp_tmpfs": None, "files_in_memory": None, "files_on_disk": None, "shm": None, "workers_per_cpu": 1}
         if os.path.exists(path):
             with open(path) as f:
                 prof = parse_profile(f.read())
@@ -2331,10 +2473,13 @@ class Job:
         mem_limit = o.mem_limit or prof["memory_limit"] or mem
         check_settings(image, cpu, mem, mem_limit)
         prof["scratch_extra"] = None
+        in_memory = not self.kcfg and not prof["files_on_disk"]   # the homelab default
+        if in_memory:   # the space is /tmp and scratch too, so a profile's (or an old commit's) scratch_tmpfs and tmp_tmpfs have nothing left to do
+            prof["scratch_tmpfs"] = prof["tmp_tmpfs"] = None
         if prof["scratch_tmpfs"] is False:   # scratch_tmpfs = false: no TMPDIR folder at all
             prof["scratch_tmpfs"] = None
-        elif prof["scratch_tmpfs"] is None and prof["tmp_tmpfs"] is None and not self.kcfg:
-            # the homelab default: TMPDIR is memory-backed. The folder rides on top of the memory request and limit like /dev/shm (an explicit size counts inside the limit), so the job keeps all of
+        elif prof["scratch_tmpfs"] is None and prof["tmp_tmpfs"] is None and not in_memory and not self.kcfg:
+            # files on disk: TMPDIR is memory-backed all the same. The folder rides on top of the memory request and limit like /dev/shm (an explicit size counts inside the limit), so the job keeps all of
             # its own memory. A profile that asks for tmp_tmpfs already has memory-backed temp files; a kubectl cluster has its own quota, so it takes no default.
             prof["scratch_tmpfs"] = prof["scratch_extra"] = default_scratch(mem_limit)
         check_tmpfs(mem_limit, scratch_tmpfs=None if prof["scratch_extra"] else prof["scratch_tmpfs"], tmp_tmpfs=prof["tmp_tmpfs"])
@@ -2351,20 +2496,23 @@ class Job:
             self.use_kubectl(image, prof, cpu)
         else:
             sidecar_cpu = prof["docker"]["cpu"] if prof["docker"] else 0
-            asked, cpu = cpu, slot_cpu(cpu, sidecar_cpu)
+            asked = cpu
+            if prof["cpu_limit"] is None:
+                cpu = slot_cpu(cpu, sidecar_cpu)
+            elif o.cpu is not None and o.cpu > prof["cpu_limit"]:   # --cpu asks for more than the profile may use: a booking the job could not use helps no one
+                self.note("cpu limit raised from %d to %d, the --cpu asked for" % (prof["cpu_limit"], cpu))
+                prof["cpu_limit"] = cpu
             if cpu != asked:
                 self.note("cpu request raised from %d to %d: a homelab pod takes whole %d-cpu slots%s" % (asked, cpu, SLOT_CPU, " (with the docker sidecar's %d)" % sidecar_cpu if sidecar_cpu else ""))
             check_cpu_limit(prof, cpu)
+            if in_memory:
+                prof["files_in_memory"] = prof["files_in_memory"] or standard_files(cpu + sidecar_cpu)
             self.rec["priority_class"] = prof["priority_class"] or PRIORITY_CLASS   # the class the pod runs in; a kubectl cluster's own policy decides there, so the record stays null
             self.rec["cpu_limit"] = prof["cpu_limit"] or cpu   # the effective limit: the profile's, else the (rounded-up) request
         unoffered = sorted(set(prof["services"]) - set(HOMELAB_SERVICES))
         if unoffered and not self.kcfg:     # a kubectl cluster offers SERVICES (checked when the profile is read); the homelab offers HOMELAB_SERVICES
             raise Unavailable("the gate needs %s, which kgate cannot provide; this gate cannot run on kgate" % ", ".join(unoffered))
-        if o.node in NEVER_NODES:
-            raise Unavailable("node %s is excluded from kgate" % o.node)
-        if o.node in OVERFLOW_NODES:
-            raise Unavailable("node %s only takes kgate overflow; it cannot be pinned" % o.node)
-        self.rec.update(image=image, cpu=cpu, mem=mem, mem_limit=mem_limit, scratch_tmpfs=prof["scratch_tmpfs"])
+        self.rec.update(image=image, cpu=cpu, mem=mem, mem_limit=mem_limit, scratch_tmpfs=prof["scratch_tmpfs"], files_in_memory=prof["files_in_memory"], files_on_disk=prof["files_on_disk"])
         return image, cpu, mem, mem_limit, prof
 
     def github_receipt(self, wt, table):
@@ -2442,24 +2590,31 @@ class Job:
         if len(getattr(self.cluster, "hosts", ())) > 1:
             self.note("control plane %s" % self.cluster.host)
 
-    def check_pin(self):
-        """A pinned --node must be a node the cluster has. A pod pinned to a name that matches no node is never scheduled: it sits Pending, holds its CPU in the quota and
-        starves every other job until --sched-wait ends it (two pods pinned to `agent-2`, which is not a node name, did this on 2026-12-01). The names come from the cluster, so a
-        node added later needs no change here. The check runs once the cluster has answered, over the same path the pod is made by: a lookup that fails or lists nothing refuses
-        the job too, because a name that cannot be checked must never make a pod. (A kubectl cluster refuses --node in settings().)"""
-        if not self.o.node:
+    def check_nodes(self):
+        """Homelab: refuse a job no machine can take before its pod is made. A pod that matches no node is never scheduled: it sits Pending, holds its CPU in the quota and
+        starves every other job until --sched-wait ends it (two pods pinned to `agent-2`, which is not a node name, did this on 2026-12-01). The names and labels come from
+        the cluster, so a machine that joins or leaves needs no change here. A pinned job is refused too when the nodes cannot be read, because a name that cannot be checked
+        must never make a pod; an unpinned job then goes on, and its pod's own affinity decides."""
+        if self.cluster.kind == "kubectl":
             return
+        pin = self.o.node
         try:
-            done = self.cluster.run(["get", "nodes", "-o", "name"], timeout=60)
-        except (OSError, subprocess.TimeoutExpired) as e:
-            raise Unavailable("cannot check --node %s: the list of nodes could not be read (%s)" % (self.o.node, e))
-        listed = [line.split("/", 1)[-1] for line in done.stdout.decode(errors="replace").split()]
-        if done.returncode != 0 or not listed:
-            why = (done.stderr.decode(errors="replace").strip().splitlines() or ["no node listed"])[-1]
-            raise Unavailable("cannot check --node %s: the list of nodes could not be read (%s)" % (self.o.node, why))
-        if self.o.node not in listed:
-            ok = [n for n in listed if n not in NEVER_NODES and n not in OVERFLOW_NODES]
-            raise Unavailable("--node %s is not a node of the cluster, and a pod pinned to it would wait for ever; the nodes a pin can name are: %s" % (self.o.node, ", ".join(ok)))
+            nodes = read_nodes(self.cluster)
+        except Unavailable as e:
+            if pin:
+                raise Unavailable("cannot check --node %s: %s" % (pin, e))
+            return
+        labels = {n["metadata"]["name"]: node_label(n) for n in nodes}
+        if not pin:
+            if not set(labels.values()) & set(ORDINARY):
+                raise Unavailable("no machine of the cluster takes kgate jobs: none carries the label %s=yes (or =last); `kgate nodes --all` lists them" % NODE_LABEL)
+            return
+        can = ", ".join(sorted(n for n, label in labels.items() if label in PINNABLE)) or "none"
+        if pin not in labels:
+            raise Unavailable("--node %s is not a node of the cluster, and a pod pinned to it would wait for ever; the nodes a pin can name are: %s" % (pin, can))
+        if labels[pin] not in PINNABLE:
+            raise Unavailable("--node %s cannot be pinned: its label %s is %s, not yes or pinned; the nodes a pin can name are: %s" % (pin, NODE_LABEL, labels[pin] or "not set", can))
+        self.pin_only = labels[pin] == "pinned"
 
     def reap(self):
         try:
@@ -2536,7 +2691,7 @@ class Job:
         waits for (a 12-CPU job waited out its whole --wait behind 4-CPU jobs that retry every 3 s). The `kgate-docker` quota counts only Docker jobs, so a Docker job it refuses holds
         back only later Docker jobs and not the ordinary ones (coordinator decision #5350). The flock is still let go for the sleep, so a job ordered before it
         (a higher priority, or an earlier one) is placed meanwhile, and nobody sleeps holding it."""
-        mine = pod_shape(next(i for i in manifests["items"] if i["kind"] == "Pod"))
+        mine = {**pod_shape(next(i for i in manifests["items"] if i["kind"] == "Pod")), "pin_only": self.pin_only}
         queue = os.path.join(self.state, "queue")
         os.makedirs(queue, exist_ok=True)
         ticket = os.path.join(queue, self.id + ".json")
@@ -2779,6 +2934,13 @@ class Job:
             self.rec[SIDECARS[self.sidecar]["peak"]] = int(value)
             self.note("peak %s %s cgroup" % (self.sidecar, value))
 
+    def docker_disk(self):
+        """The bytes the Docker daemon and its containers wrote to disk, read after CMD ends: the job container's own count does not hold them. Best effort, like sidecar_peak."""
+        read = self.cluster.run(["exec", self.pod, "-c", "dind", "--", "sh", "-c", SIDECAR_DISK_SH])
+        if read.returncode == 0:
+            self.rec["docker_disk_write_bytes"] = disk_write_bytes(read.stdout.decode(errors="replace"), lambda dev: True)
+            self.note("disk dind %d bytes written" % self.rec["docker_disk_write_bytes"])
+
     def sidecar_cpu(self):
         """CPU time of the sidecar's own cgroup (cpu.stat usage_usec), read after CMD ends. Best effort: null in the record when it cannot be read."""
         read = self.cluster.run(["exec", self.pod, "-c", "mssql", "--", "sh", "-c", "cat /sys/fs/cgroup/cpu.stat 2>/dev/null"])
@@ -2879,6 +3041,9 @@ class Job:
                "own": [wt] + ([common] if not common.startswith(wt + "/") else []),
                "head": self.rec["head"], "tools": {k: list(v) for k, v in prof["tools"].items()},
                "cache": {"root": CACHE_ROOT, "cap": CACHE_CAP}}
+        memory_files = {"size": prof["files_in_memory"], "own": job["own"]} if prof["files_in_memory"] else None
+        if memory_files:
+            job["files_in_memory"] = memory_files["size"]
         install_repo = re.sub(r"[^A-Za-z0-9._-]", "_", self.rec["repo"] or "repo").lstrip(".") or "repo"   # one cache folder per repo, the same for every clone of it
         if prof["install"]["npm"] and self.cluster.kind != "kubectl":
             job["install"] = {"repo": install_repo}
@@ -2898,7 +3063,7 @@ class Job:
         self.note("%s %s tree %s, %d files, %.1f MB" % (self.rec["repo"], (self.rec["head"] or "no HEAD")[:12], tree[:12], len(files), len(tar_bytes) / 1e6))
         self.wait_for_brake()
         self.reachable()
-        self.check_pin()
+        self.check_nodes()
         self.reap()
         self.sweep()
         secret_env = {k: op_read(ref) for k, ref in prof["secrets"].items()}
@@ -2906,13 +3071,17 @@ class Job:
         pull = None
         if host in PULL and self.cluster.kind != "kubectl":
             pull = (host, PULL[host][0], op_read(PULL[host][1]))
-        req, req_limit = shm_resources(mem, mem_limit, prof["shm"], prof["scratch_extra"])   # what the pod asks for: the profile's memory, /dev/shm and the default TMPDIR folder
+        req, req_limit = shm_resources(mem, mem_limit, prof["shm"], prof["files_in_memory"] or prof["scratch_extra"])   # what the pod asks for: the profile's memory, /dev/shm and the default TMPDIR folder or files_in_memory
+        self.pod_memory = req_limit
         limit = "" if req_limit == req else ", %s limit" % req_limit
         if prof["cpu_limit"] is not None:
             limit += ", %d cpu limit" % prof["cpu_limit"]
         if self.rec["priority_class"]:
             limit += ", priority class %s" % self.rec["priority_class"]
         self.note("pod %s on %s: image %s, %d cpu, %s memory request%s" % (self.id, o.node or "any node", image.split("@")[0], cpu, req, limit))
+        if self.cluster.kind != "kubectl":
+            self.note("files: %s%s" % ("%s in memory" % prof["files_in_memory"] if prof["files_in_memory"] else "on disk (%s)" % prof["files_on_disk"],
+                                       "; the docker sidecar's data is on disk (%s)" % DOCKER_DATA_ON_DISK if prof["docker"] else ""))
         cold = make = None
         if self.cluster.kind == "kubectl":
             args = (self.kcfg, self.id, image, cpu, mem, mem_limit, prof["ephemeral_storage"] or "10Gi", job["uid"], job["gid"], tree_roots_for(self.kcfg, wt), prof["cpu_limit"])
@@ -2935,7 +3104,7 @@ class Job:
             manifests = pod_manifests(self.id, image, cpu, mem, o.node, secret_env, pull, job["uid"], memory_limit=mem_limit,
                                       ephemeral=prof["ephemeral_storage"] or EPHEMERAL_DEFAULT, ephemeral_limit=prof["ephemeral_storage_limit"],
                                       priority_class=prof["priority_class"] or PRIORITY_CLASS, cpu_limit=prof["cpu_limit"],
-                                      scratch=prof["scratch_tmpfs"], tmp=prof["tmp_tmpfs"], shm=prof["shm"], per_cpu=prof["workers_per_cpu"], docker=prof["docker"], scratch_extra=prof["scratch_extra"])
+                                      scratch=prof["scratch_tmpfs"], tmp=prof["tmp_tmpfs"], shm=prof["shm"], per_cpu=prof["workers_per_cpu"], docker=prof["docker"], scratch_extra=prof["scratch_extra"], files=memory_files)
             if prof["docker"]:
                 self.sidecar = "dind"
                 self.rec["services"] = ["docker"]
@@ -2948,7 +3117,12 @@ class Job:
                     gone = self.evicted()
                     if gone:   # read before cleanup deletes the pod; the result is still unknown (CMD may have had effects), so exit 69 and no rerun
                         raise Unavailable("evicted: " + gone)
-                    raise Lost(str(lost) + self.end_reason_text())
+                    why = self.end_reason_text()
+                    trouble = self.files_reason("OOMKilled" in why or "oom_kill" in why)
+                    if trouble:   # part of why the pod went, so the record's lost_pod says it too
+                        self.rec["lost_pod"] = "; ".join(filter(None, (self.rec.get("lost_pod"), trouble)))
+                        why = "; pod end reason: " + self.rec["lost_pod"]
+                    raise Lost(str(lost) + why)
                 why = self.eviction()
                 if not why:
                     raise Lost(str(lost) + self.end_reason_text())   # no sign that the cluster took the pod: the result is unknown and CMD may have had effects, so it is not rerun
@@ -2964,9 +3138,12 @@ class Job:
         self.note("pod running on %s" % self.rec["node"])
         self.register()  # again, now that the node is known (kgate cancel --list shows it)
         seen, transport = self.execute(tar_bytes)
+        self.seen = seen
         restarted = self.sidecar == "dind" and "running" in seen and self.docker_ended(seen)   # a job whose CMD never started has no daemon death to report
         if self.sidecar and not restarted:   # after a restart the cgroup is the new container's, and its peak says nothing about the job
             self.sidecar_peak()
+            if self.sidecar == "dind":
+                self.docker_disk()
         if self.mssql:
             self.sidecar_cpu()
         self.rec["ran"] = self.rec["ran"] or "running" in seen     # CMD started in some attempt
@@ -2975,6 +3152,8 @@ class Job:
             self.rec["peak_bytes"], self.rec["peak_source"] = int(peak[0]), (peak[1] if len(peak) > 1 else None)
         if seen.get("cpu", "").isdigit():
             self.rec["cpu_usec"] = int(seen["cpu"])
+        if seen.get("disk", "").isdigit():
+            self.rec["disk_write_bytes"] = int(seen["disk"])
         clock = seen.get("clock", "").split()
         if len(clock) == 2:   # two readings of one monotonic clock in the pod, taken just before CMD started and just after it ended
             try:
@@ -2984,6 +3163,9 @@ class Job:
         got = re.fullmatch(r"(hit|miss|none) ([0-9.]+)", seen.get("install", ""))
         if got:   # what the cached npm ci did in the pod (INSTALL_SH): none when the command never ran it
             self.rec["install"], self.rec["install_s"] = got.group(1), float(got.group(2))
+        trouble = self.files_reason()
+        if trouble and "running" not in seen:
+            raise Unavailable(trouble + " (CMD not run)")
         if "hash" in seen and seen["hash"].startswith("MISMATCH"):
             raise Unavailable("tree hash differs: " + seen["hash"].replace("MISMATCH", "").strip() + " (CMD not run)")
         if seen.get("image", "").startswith("FAILED"):
@@ -3000,7 +3182,25 @@ class Job:
         code = int(m.group(1))
         if transport != code and not self.cut:   # a cut stream ends with kubectl terminated: CMD's own end line is the result
             raise Unavailable("kubectl exited %d but CMD reported %d; not trusted" % (transport, code))
+        if trouble and (code != 0 or self.rec["files_full"]):   # a full space fails the job even when CMD passed: something it wrote is missing, so its green is not to be trusted
+            raise Unavailable("%s; CMD itself exited %d" % (trouble, code))
+        if trouble:
+            self.note(trouble + "; CMD itself exited 0, so the job passes")
         return code
+
+    def files_reason(self, killed=False):
+        """files_trouble for this job, with what the pod said about the space put in the record; None without files_in_memory. `killed`: the pod's end already names a memory kill.
+        When the files do not fit at the start, tar fails before the pod side can say anything, and only its own message is left."""
+        size = self.rec["files_in_memory"]
+        if not size:
+            return None
+        mark = re.fullmatch(r"(\d+) (full|ok) (\d+)", self.seen.get("files", ""))
+        if mark:
+            self.rec["files_peak_bytes"], self.rec["files_full"] = int(mark.group(1)), mark.group(2) == "full"
+            killed = killed or int(mark.group(3)) > 0
+        elif not self.seen and "No space left on device" in getattr(self, "exec_tail", ""):
+            self.rec["files_full"] = True
+        return files_trouble(size, self.pod_memory, self.rec["files_full"], killed, self.rec["files_peak_bytes"])
 
     def end_reason_text(self):
         """"; pod end reason: ..." for a pod that was lost, or "" when nothing could be read. Read from the cluster before the pod is deleted: the pod's status and the
@@ -3180,7 +3380,7 @@ USAGE_TEXT = "usage: kgate [--profile FILE] [--wait SECONDS] [--cpu N] [--mem SI
              "       kgate cluster-setup NAME --from-context CTX [--namespace NS]   write a one-context kubeconfig and a cluster-file skeleton (profiles with cluster = NAME)\n" \
              "       kgate report [--days N] [--repo NAME] [--all] [--json]   read-only summary of the job log, per repo and command (docs/kgate.md)\n" \
              "       kgate prune [--delete]   dry run by default: the job output folders it would remove, a total and the bytes it would free (docs/kgate.md, \"Prune\")\n" \
-             "cpu (--cpu or the profile) is rounded up to whole 4-cpu slots on the homelab (1-3 -> 4, 6 -> 8); the client prints a line when it does.\n" \
+             "cpu (--cpu or the profile) is rounded up to whole 4-cpu slots on the homelab (1-3 -> 4, 6 -> 8) unless the profile sets cpu_limit; the client prints a line when it does.\n" \
              "exit: CMD's code; 64 bad command line; 69 could not run on the cluster (kgate never runs CMD on this Mac); 75 pod still Unschedulable after --sched-wait (default 1800 s, env KGATE_SCHED_WAIT). See docs/kgate.md."
 
 
@@ -3444,12 +3644,6 @@ def report_command(cmd):
     return shlex.join(words) if words else cmd
 
 
-def report_node_class(node):
-    if node is None:
-        return "unplaced"  # the job never got a node
-    return "g14" if node == G14_NODE else "other"
-
-
 def report_when(rec):
     try:
         return datetime.datetime.strptime(rec["start"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
@@ -3462,6 +3656,12 @@ def report_p90(xs):
     return xs[-(-len(xs) * 9 // 10) - 1] if xs else None
 
 
+def report_limit(rec):
+    """The memory a job could use, in bytes, or None: its limit, and the space of files_in_memory that is added on top (its use is part of the peak)."""
+    limit = parse_qty(rec.get("mem_limit") or "")
+    return limit and limit + (parse_qty(rec.get("files_in_memory") or "") or 0)
+
+
 def report_row(key, recs):
     repo, cmd, node = key
     ran = [r for r in recs if r.get("exit") not in REPORT_NOT_RAN_EXITS]
@@ -3471,8 +3671,9 @@ def report_row(key, recs):
     cpu_s = [r["cpu_usec"] / 1e6 for r in counted]
     run_total = sum(r["run_s"] for r in counted)
     asked = [r["cpu"] for r in timed if r.get("cpu") is not None]
-    peaks = [(r["peak_bytes"], parse_qty(r.get("mem_limit") or "")) for r in timed if r.get("peak_bytes") is not None]
+    peaks = [(r["peak_bytes"], report_limit(r)) for r in timed if r.get("peak_bytes") is not None]
     shares = [100.0 * peak / limit for peak, limit in peaks if limit]
+    written = [r["disk_write_bytes"] for r in timed if r.get("disk_write_bytes") is not None]   # newer homelab records only
     wall_median = statistics.median(walls) if walls else None
     return {
         "repo": repo, "cmd": cmd, "node": node,
@@ -3486,12 +3687,20 @@ def report_row(key, recs):
         "peak_max_bytes": max(peak for peak, _ in peaks) if peaks else None,
         "limit_max_bytes": max(limit for _, limit in peaks if limit) if shares else None,
         "peak_pct_of_limit_max": round(max(shares), 1) if shares else None,  # the worst job's peak as a share of its limit
+        "disk_write_median_bytes": round(statistics.median(written)) if written else None,
         "slow": wall_median is not None and wall_median > REPORT_SLOW_WALL_S,
     }
 
 
+def report_node(rec):
+    """The machine of a homelab job, since those differ in speed; "other" for any machine of a kubectl cluster. A record from before the `cluster` key is the homelab's."""
+    if rec.get("node") is None:
+        return "unplaced"
+    return rec["node"] if rec.get("cluster", "homelab") == "homelab" else "other"
+
+
 def report_rows(records, now, days, repo=None):
-    """One row per (repo, command, node class) for jobs started in the last `days` days. Rows over REPORT_SLOW_WALL_S come
+    """One row per (repo, command, report_node) for jobs started in the last `days` days. Rows over REPORT_SLOW_WALL_S come
     first, then the rest; within each, the most total wall time first, so a gate that runs often outranks a one-off."""
     since = now - datetime.timedelta(days=days)
     groups = {}
@@ -3499,7 +3708,7 @@ def report_rows(records, now, days, repo=None):
         when = report_when(rec)
         if when is None or when < since or (repo is not None and rec.get("repo") != repo):
             continue
-        key = (rec.get("repo") or "(no repo)", report_command(rec.get("cmd") or ""), report_node_class(rec.get("node")))
+        key = (rec.get("repo") or "(no repo)", report_command(rec.get("cmd") or ""), report_node(rec))
         groups.setdefault(key, []).append(rec)
     rows = [report_row(key, recs) for key, recs in groups.items()]
     rows.sort(key=lambda r: (not r["slow"], -(r["total_wall_s"] or 0), r["repo"], r["cmd"], r["node"]))
@@ -3541,7 +3750,7 @@ def report_text(rows, since, days, repo, jobs, bad, path, top=None):
     if len(shown) < len(rows):
         out.append("%d more rows not shown; --all lists every row" % (len(rows) - len(shown)))
     out += ["",
-            "node: g14 = cartwmic-g14-wsl; other = any other node; unplaced = the job never got a node.",
+            "node: the homelab machine the jobs ran on; other = any machine of another cluster; unplaced = the job never got one.",
             "not run: exit 69 or 75, or killed (137, 143). Timings, CPU and memory use only the jobs that ran.",
             "wall = duration_s - pod_start_s; med = median; p90 = nearest rank (nine runs in ten finish within it); total h = all wall time.",
             "cpu-s and cores use only records that have cpu_usec. cores used = CPU-s / run_s over those jobs; cores asked = median cpu request.",
@@ -3854,52 +4063,70 @@ def prune_main(argv):
     return 0
 
 
-def pod_can_take(node):
-    """True if a kgate pod can be scheduled on this node: Ready, amd64, and no NoSchedule/NoExecute taint the pod does not tolerate.
-    A node the cluster lists but a pod cannot land on (omarchy: arm64, tainted homelab.cartwmic.com/omarchy) is left out of `kgate nodes`."""
-    labels = (node.get("metadata") or {}).get("labels") or {}
-    spec = node.get("spec") or {}
-    ready = any(c.get("type") == "Ready" and c.get("status") == "True" for c in (node.get("status") or {}).get("conditions") or [])
-    if not ready or spec.get("unschedulable") or labels.get("kubernetes.io/arch") != POD_ARCH:
-        return False
-    for taint in spec.get("taints") or []:
-        if taint.get("effect") in ("NoSchedule", "NoExecute") and taint.get("key") not in POD_TOLERATED_TAINT_KEYS:
-            return False
-    return True
-
-
-def nodes_main(argv):
-    """kgate nodes: print the cluster's nodes a kgate pod may run on, one per line. Read-only: it asks the cluster and changes nothing.
-
-    The list is the cluster's own nodes (the same `get nodes` that check_pin reads, as JSON) minus the ones a kgate pod cannot land on
-    (pod_can_take: not Ready, not amd64, unschedulable, or an untolerated NoSchedule/NoExecute taint), NEVER_NODES, OVERFLOW_NODES and
-    PINNED_ONLY_NODES. A failed or empty read exits 69 (UNAVAILABLE), as check_pin refuses."""
-    if argv:
-        print("usage: kgate nodes      (takes no arguments; prints the schedulable nodes, one per line)", file=sys.stderr)
-        return USAGE
-    cluster = Cluster(HOSTS, KEY)
+def read_nodes(cluster):
+    """The cluster's nodes, as `get nodes -o json` lists them. Raises Unavailable when they cannot be read, or when none is listed."""
     try:
         done = cluster.run(["get", "nodes", "-o", "json"], timeout=60)
     except (OSError, subprocess.TimeoutExpired) as e:
-        print("kgate nodes: the list of nodes could not be read (%s)" % e, file=sys.stderr)
-        return UNAVAILABLE
+        raise Unavailable("the list of nodes could not be read (%s)" % e)
     if done.returncode != 0:
-        why = (done.stderr.decode(errors="replace").strip().splitlines() or ["no node listed"])[-1]
-        print("kgate nodes: the list of nodes could not be read (%s)" % why, file=sys.stderr)
-        return UNAVAILABLE
+        raise Unavailable("the list of nodes could not be read (%s)" % (done.stderr.decode(errors="replace").strip().splitlines() or ["no node listed"])[-1])
     try:
-        items = json.loads(done.stdout.decode(errors="replace")).get("items") or []
+        nodes = [n for n in json.loads(done.stdout.decode(errors="replace")).get("items") or [] if (n.get("metadata") or {}).get("name")]
     except (ValueError, AttributeError):
-        print("kgate nodes: the list of nodes could not be read (the cluster's answer is not a node list)", file=sys.stderr)
+        raise Unavailable("the list of nodes could not be read (the cluster's answer is not a node list)")
+    if not nodes:
+        raise Unavailable("the list of nodes could not be read (no node listed)")
+    return nodes
+
+
+def node_label(node):
+    """The node's NODE_LABEL value, or None."""
+    return (node["metadata"].get("labels") or {}).get(NODE_LABEL)
+
+
+def node_reason(node):
+    """The one reason this node takes no ordinary kgate job, or None when it takes them. The label comes first: it is what the owner of the cluster sets."""
+    label, spec = node_label(node), node.get("spec") or {}
+    if label == "pinned":
+        return "takes only a job that names it with --node"
+    if label not in ORDINARY:
+        return "no label" if label is None else "the label is not yes, last or pinned"
+    arch = (node["metadata"].get("labels") or {}).get("kubernetes.io/arch")
+    if arch != POD_ARCH:
+        return "not %s (%s)" % (POD_ARCH, arch)
+    if spec.get("unschedulable"):
+        return "cordoned"
+    if not any(c.get("type") == "Ready" and c.get("status") == "True" for c in (node.get("status") or {}).get("conditions") or []):
+        return "not ready"
+    for taint in spec.get("taints") or []:
+        if taint.get("effect") in ("NoSchedule", "NoExecute") and taint.get("key") not in POD_TOLERATED_TAINT_KEYS:
+            return "taint %s" % taint.get("key")
+    return None
+
+
+def nodes_main(argv):
+    """kgate nodes: print the machines that take ordinary kgate jobs (label `yes`, and no reason against it), one per line. With --all, print every machine, its label and
+    the one reason it takes no ordinary job. Read-only: it asks the cluster and changes nothing. A failed or empty answer exits 69."""
+    if argv not in ([], ["--all"]):
+        print("usage: kgate nodes [--all]      (prints the machines that take ordinary jobs, one per line; --all: every machine, its label, and why it takes none)", file=sys.stderr)
+        return USAGE
+    try:
+        nodes = read_nodes(Cluster(HOSTS, KEY))
+    except Unavailable as e:
+        print("kgate nodes: %s" % e, file=sys.stderr)
         return UNAVAILABLE
-    excluded = set(NEVER_NODES) | set(OVERFLOW_NODES) | set(PINNED_ONLY_NODES)
-    listed = [(item.get("metadata") or {}).get("name") for item in items if pod_can_take(item)]
-    chosen = [name for name in listed if name and name not in excluded]
+    if argv:
+        rows = [(n["metadata"]["name"], node_label(n) or "-", node_reason(n) or ("takes jobs when the others are full" if node_label(n) == "last" else "takes jobs")) for n in nodes]
+        widths = [max(len(row[i]) for row in rows) for i in (0, 1)]
+        for name, label, why in sorted(rows):
+            print("%s  %s  %s" % (name.ljust(widths[0]), label.ljust(widths[1]), why))
+        return 0
+    chosen = [n["metadata"]["name"] for n in nodes if node_label(n) == "yes" and not node_reason(n)]
     if not chosen:
-        print("kgate nodes: the list of nodes could not be read (no node a kgate pod can take)", file=sys.stderr)
+        print("kgate nodes: no machine takes ordinary jobs: none that can take a pod carries the label %s=yes; `kgate nodes --all` says why for each" % NODE_LABEL, file=sys.stderr)
         return UNAVAILABLE
-    for name in chosen:
-        print(name)
+    print("\n".join(chosen))
     return 0
 
 
