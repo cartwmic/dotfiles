@@ -19,7 +19,7 @@ when this pod's own CPU use (its cgroup's cpu.stat) over the last tick is half a
 one a tick and at most 2 x JOBS at once (class Admission). Where the counter cannot be read there are never more than JOBS.
 The files of a packed directory occupy at most min(JOBS, 4) slots together. Other suites can still use spare capacity.
 Prints one JSON list on stdout, in the order of the suites:
-{"suite", "rc", "out", "secs", "cpu", "start", "end"}, where out is what `python3 -m unittest discover ... -v` would have printed, and cpu is the
+{"suite", "ids", "rc", "out", "secs", "cpu", "start", "end"}, where ids are the test ids found in the suite before it ran and out is what `python3 -m unittest discover ... -v` would have printed, and cpu is the
 child's user+system CPU seconds with its own children's. start and end are when the child started and when its result was read, on
 time.monotonic(), a clock every process on the machine shares (scripts/ci-par.py uses them to time a measured suite). The parent's own start and imports are paid once for all the suites.
 """
@@ -65,6 +65,7 @@ def _preimport_stdlib():
 START_ENV = dict(os.environ)
 START_CWD = os.getcwd()
 IDFILES = {}   # a SUITE:FILE spec -> the file of test ids it runs, one id a line (set by --ids=SPEC=FILE): run by name, with an event per id
+IDS_SUFFIX = ".ids"   # the ids a suite's child found, one a line, written beside its output before the first test runs
 EVENTS_SUFFIX = ".events"   # the child's record of each id's outcome, written beside its output, read back by the parent
 TICK = 0.25   # seconds: how often the pool looks at the CPU use, and the shortest window one reading covers
 IDLE_TO_ADMIT = 0.5   # CPUs below JOBS that the pod must have been using for one more suite to start (1.0 left 9 of 10 busy)
@@ -173,6 +174,14 @@ def run_listed(spec, out_path):
     return 0 if result.wasSuccessful() else 1
 
 
+def test_ids(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from test_ids(test)
+        else:
+            yield test.id()
+
+
 def run_suite(spec, out_path, resultclass=None):
     """In the child: send stdout and stderr to out_path, run the suite as `python3 -m unittest discover` would, and exit with its status.
     resultclass, if given, is the TextTestResult subclass the runner uses (the climb check records each test id's outcome with it)."""
@@ -193,8 +202,15 @@ def run_suite(spec, out_path, resultclass=None):
                 rc = run_listed(spec, out_path)
             else:
                 sys.argv = child_argv(spec)
-                runner = type("Runner", (unittest.TextTestRunner,), {"resultclass": resultclass}) if resultclass else None   # a class: unittest.main passes it -v
-                unittest.main(module=None, argv=sys.argv, testRunner=runner)  # preserve unittest exit 5 for empty discovery
+
+                class Runner(unittest.TextTestRunner):   # a class: unittest.main passes it -v
+                    def run(self, test):
+                        with open(out_path + IDS_SUFFIX, "w", encoding="utf-8") as f:
+                            f.writelines(tid + "\n" for tid in test_ids(test))
+                        return super().run(test)
+
+                Runner.resultclass = resultclass or Runner.resultclass
+                unittest.main(module=None, argv=sys.argv, testRunner=Runner)  # preserve unittest exit 5 for empty discovery
     except SystemExit as e:   # unittest's own exit: its code, as the new process would exit
         rc = e.code if isinstance(e.code, int) else 1
     except BaseException as e:   # anything else is a failure, as a crash of `python3 -m unittest` would be
@@ -221,6 +237,10 @@ def main():
     # the output files live in a folder made with os.mkdir, not tempfile: tempfile would cache its choice of folder in every child
     outdir = os.path.join(os.environ.get("TMPDIR") or "/tmp", f"ci-par-suites-{os.getpid()}-{time.monotonic_ns()}")
     os.mkdir(outdir, 0o700)
+
+    def out_file(i):   # named for its suite: scripts/ci-package-stand-ins.sh reads the caller's name from it
+        return os.path.join(outdir, f"{i}.{specs[i].replace('/', '=')}")
+
     if len(specs) >= 8:
         _preimport_stdlib()
     pending = list(enumerate(specs))
@@ -246,7 +266,7 @@ def main():
             if pid == 0:
                 for fd in pidfds.values():   # the other children's descriptors are not this suite's
                     os.close(fd)
-                run_suite(spec, os.path.join(outdir, str(i)))
+                run_suite(spec, out_file(i))
             running[pid] = (i, time.monotonic())
             if can_watch:
                 pidfds[pid] = os.pidfd_open(pid)
@@ -269,14 +289,18 @@ def main():
                     os.close(pidfds.pop(pid))
                 i, started = running.pop(pid)
                 rc = os.waitstatus_to_exitcode(status)
-                with open(os.path.join(outdir, str(i)), encoding="utf-8", errors="replace") as f:
+                with open(out_file(i), encoding="utf-8", errors="replace") as f:
                     out = f.read()
-                os.unlink(os.path.join(outdir, str(i)))
+                os.unlink(out_file(i))
                 ended = time.monotonic()
                 done[i] = {"suite": specs[i], "rc": rc if rc >= 0 else 128 - rc, "out": out, "secs": ended - started,
                            "cpu": ru.ru_utime + ru.ru_stime, "start": started, "end": ended}
+                if os.path.exists(out_file(i) + IDS_SUFFIX):
+                    with open(out_file(i) + IDS_SUFFIX, encoding="utf-8") as f:
+                        done[i]["ids"] = f.read().splitlines()
+                    os.unlink(out_file(i) + IDS_SUFFIX)
                 if specs[i] in IDFILES:   # one [id, outcome] line per id the child ran; a missing or partial file is a missing id to the parent
-                    events_path = os.path.join(outdir, str(i) + EVENTS_SUFFIX)
+                    events_path = out_file(i) + EVENTS_SUFFIX
                     events = []
                     if os.path.exists(events_path):
                         with open(events_path, encoding="utf-8", errors="replace") as f:
