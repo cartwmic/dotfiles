@@ -4,6 +4,8 @@
 // is at most 60 lines, and that no other turn started after it; (3) sends a fresh-context turn to the same thread (`t3_thread_send` with `freshContext: true`, from a Haiku builder helper,
 // because the `t3` command line has no such flag); (4) checks in code that the fresh turn landed AND that T3 recorded it as fresh (`freshContext = 1` in the run's payload); then logs one row.
 // Any failed check logs `coordinator-clear-skipped` with the reason and stops. Nothing clears without a fresh note.
+// Unsent notices for the owner survive the rewrite. Before (1) they are saved in STATE.md.unsent, except those a digest in Main has shown in a turn that ended normally. Before (3) any that the new note lost are put back.
+// STATE.md.unsent is deleted only when STATE.md holds every notice in it. Until then the next run keeps them. A run that saves or checks notices writes a `notice-check` row; its `unsettled` counts the notices that still wait in that file.
 //
 // Mechanism is in code: the approval, the env switch, the model, the waits, the checks, the verification and the logging. The helper only sends the one message.
 // Every row carries `run` and `duration_ms`. The update turn's timeout comes from observed Coordinator turns (tests/t3-workflows/test_coordinator_clear.py quotes the numbers).
@@ -19,6 +21,7 @@ import * as timers from "node:timers/promises";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { appendWorkflowRow, readThreadId, t3Bin, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { MAIN_THREAD_ID } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
 import { approvalSkipDetail, isEnvSwitchOff, scheduleApprovalNow, stewardHostname } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
 
 const { workflow, step, agent, daily } = T3;
@@ -121,6 +124,106 @@ export function mtimeOf(filePath: string): number {
   }
 }
 
+// ---- the unsent notices ----
+
+const NoticesS = Schema.Struct({ ok: Schema.Boolean, brief: Schema.String, status: Schema.Literals(["none", "digest-asked", "no-digest"]), keep: Schema.Array(Schema.String) });
+
+const UNSENT_HEADING = /^##\s+Unsent\s+FYIs\b/i;
+const HEADING = /^##?\s/;
+const BULLET = /^\s*(?:[-*+]|\d+[.)])\s+/;
+const saysNone = (line: string): boolean => /^(?:none|nothing|n\/a)\.*$/i.test(line.replace(BULLET, "").trim());
+
+// The entries of the note's `## Unsent FYIs` section, one line each: bullets, numbered items, or lines with no bullet. An indented line continues the entry above it. The Coordinator usually adds words to that heading, such as "(for next digest)".
+export function parseUnsentFyis(note: string): string[] {
+  const entries: string[] = [];
+  let inside = false;
+  for (const line of note.split(/\r?\n/)) {
+    if (HEADING.test(line)) inside = UNSENT_HEADING.test(line);
+    else if (!inside) continue;
+    else if (BULLET.test(line)) entries.push(line.replace(BULLET, ""));
+    else if (/^\s/.test(line) && entries.length) entries[entries.length - 1] += " " + line;
+    else entries.push(line);
+  }
+  return entries.map((text) => text.trim().replace(/\s+/g, " ")).filter((text) => text && !saysNone(text));
+}
+
+// The notices in `keep` that the note does not hold word for word.
+export function lostNotices(note: string, keep: readonly string[]): string[] {
+  const present = new Set(parseUnsentFyis(note));
+  return keep.filter((text) => !present.has(text));
+}
+
+// The note with these notices added at the end of its unsent section, or in a new section. A section that holds notices is kept word for word; one that says only "None." is emptied first.
+export function addNotices(note: string, notices: readonly string[]): string {
+  const lines = note.trimEnd().split("\n");
+  let start = lines.findIndex((line) => UNSENT_HEADING.test(line));
+  if (start < 0) start = lines.push("## Unsent FYIs") - 1;
+  const next = lines.findIndex((line, i) => i > start && HEADING.test(line));
+  const end = next < 0 ? lines.length : next;
+  const section = parseUnsentFyis(lines.slice(start, end).join("\n")).length ? lines.slice(start + 1, end) : [];
+  while (section.length && !section[section.length - 1].trim()) section.pop();
+  return [...lines.slice(0, start + 1), ...section, ...notices.map((text) => `- ${text}`), ...lines.slice(end)].join("\n") + "\n";
+}
+
+export function savedNoticesPath(statePath: string): string {
+  return `${statePath}.unsent`;
+}
+
+function readIfThere(filePath: string): string {
+  return fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : "";
+}
+
+function replaceFile(filePath: string, text: string): void {
+  fs.writeFileSync(`${filePath}.new`, text);
+  fs.renameSync(`${filePath}.new`, filePath);
+}
+
+// One turn of a thread as T3 records it. `to` is "" while it runs.
+export type Turn = { status: string; from: string; to: string };
+
+// Main tells the owner the notices when it runs coordinator-digest. The tool logs its caller's thread, its start in whole seconds, and `ok` once it has printed a digest, which is before Main replies.
+// So a digest counts only when it started after `noteMs` (when the note was last written: an earlier one says nothing about what the note holds now) and in a turn that T3 recorded as completed, not one that still runs, was stopped or failed.
+export function digestShown(rows: ReadonlyArray<Record<string, unknown>>, turns: readonly Turn[], mainThread: string, noteMs: number): boolean {
+  return rows.some((row) => {
+    const ms = Date.parse(String(row.ts));
+    if (row.cmd !== "coordinator-digest" || row.outcome !== "ok" || row.thread !== mainThread || !(ms >= noteMs)) return false;
+    return turns.some((turn) => turn.status === "completed" && Date.parse(turn.from) < ms + 1000 && Date.parse(turn.to) >= ms);
+  });
+}
+
+// The thread's turns that ended after `sinceMs`. None when T3's record cannot be read, so that no digest counts and every notice is kept.
+export function turnsSince(threadId: string, sinceMs: number): Promise<Turn[]> {
+  return queryT3(`SELECT status, requested_at, completed_at FROM orchestration_v2_projection_runs WHERE thread_id = '${threadId}' AND completed_at >= '${new Date(sinceMs).toISOString()}';`)
+    .then((out) => out.split("\n").map((line) => line.split("|")).filter((cells) => cells.length === 3).map(([status, from, to]) => ({ status, from, to })));
+}
+
+// Saves the notices the new note must hold: those an earlier run could not settle, and those in STATE.md now, unless a digest showed them.
+export function saveNotices(statePath: string, mainThread: string = MAIN_THREAD_ID): Promise<{ status: typeof NoticesS.Type["status"]; keep: string[]; shown: string[] }> {
+  const noteMs = mtimeOf(statePath);
+  const digests = process.env.DECISION_CLI_LOG || path.join(path.dirname(workflowLogPath()), "decision-cli.jsonl");
+  return turnsSince(mainThread, noteMs).then((turns) => {
+    const saved = savedNoticesPath(statePath);
+    const now = parseUnsentFyis(readIfThere(statePath));
+    const status = !now.length ? "none" : digestShown(readRows(digests), turns, mainThread, noteMs) ? "digest-asked" : "no-digest";
+    const keep = [...new Set([...parseUnsentFyis(readIfThere(saved)), ...(status === "no-digest" ? now : [])])];
+    if (keep.length) replaceFile(saved, addNotices("", keep));
+    return { status, keep, shown: now.filter((text) => !keep.includes(text)) };
+  });
+}
+
+// Puts the lost notices back when the clear goes on (`write`), and deletes the saved copy once STATE.md holds them all. When the clear stops, STATE.md is left alone: the Coordinator still has its context.
+function settleNotices(statePath: string, keep: readonly string[], write: boolean): { restored: number; unsettled: number } {
+  if (!keep.length) return { restored: 0, unsettled: 0 };
+  const note = readIfThere(statePath);
+  const lost = lostNotices(note, keep);
+  if (lost.length && write) replaceFile(statePath, addNotices(note, lost));
+  const unsettled = lostNotices(readIfThere(statePath), keep).length;
+  if (!unsettled) fs.rmSync(savedNoticesPath(statePath), { force: true });
+  return { restored: lost.length - unsettled, unsettled };
+}
+
+const errorLine = (err: unknown): string => String((err as Error)?.message ?? err).split("\n")[0];
+
 // ---- the thread, as `t3 thread show --messages N --json` gives it ----
 
 export interface ThreadMessage {
@@ -190,8 +293,7 @@ export function freshRunId(s: ThreadState, freshMessage: string, afterUpdateRunC
 
 // ---- the log: the rows this workflow wrote, for the consecutive-skip count and the turns since the last clear ----
 
-export function readRows(): Array<Record<string, unknown>> {
-  const file = workflowLogPath();
+export function readRows(file: string = workflowLogPath()): Array<Record<string, unknown>> {
   if (!fs.existsSync(file)) return [];
   const rows: Array<Record<string, unknown>> = [];
   for (const line of fs.readFileSync(file, "utf8").split("\n")) {
@@ -237,14 +339,17 @@ export function updateMarker(runKey: string): string {
   return `[coordinator-clear:${runKey}]`;
 }
 
-export function buildUpdateBrief(statePath: string, runKey: string): string {
+export function buildUpdateBrief(statePath: string, runKey: string, keep: readonly string[] = [], shown: readonly string[] = []): string {
   const tmp = `${statePath}.tmp`;
   return [
     `${updateMarker(runKey)} Scheduled context clear: write your hand-over note now, before the clear.`,
     `Write ${statePath} in one Bash call, atomically: cat <<'STATE_EOF' > ${shQuote(tmp)} && mv ${shQuote(tmp)} ${shQuote(statePath)}`,
     `then the note, then STATE_EOF on its own line. The note is at most ${MAX_STATE_LINES} lines and holds only what T3 does not:`,
     "1. standing instructions Michael gave you in chat;",
-    "2. unsent FYIs not yet delivered in a coordinator-digest reply (drop every FYI already delivered);",
+    "2. unsent FYIs, as bullets under `## Unsent FYIs`. Drop one only when a digest that Main asked for has shown it;",
+    ...(keep.length ? ["No digest that Main asked for is known to have shown these, so copy each one word for word; the workflow puts back any that is missing:", ...keep.map((text) => `- ${text}`)] : []),
+    // The digest does not go through the Coordinator, so nobody else tells it what was shown.
+    ...(shown.length ? ["A digest that Main asked for has shown these, so drop them:", ...shown.map((text) => `- ${text}`)] : []),
     "3. conversations in flight.",
     "No open items: those live in open-items.json and in T3. If all three sections are empty, write `# Coordinator State` and `None.`, never a blank file.",
     "Then reply with one line: `STATE updated: <line count> lines`.",
@@ -279,13 +384,16 @@ export function readThreadState(threadId: string, messageLimit: number): Promise
   });
 }
 
-// The `freshContext` flag T3 wrote on the run: "1" for a fresh-context run, "" for a run without it, "unreadable" when the database cannot be read. Read-only.
-// It waits up to 3 s for a write lock to clear, as stewards.ts's live reads of statev2.sqlite do (`.timeout 3000`); the turn has just started, so T3 may be writing.
+// One read of T3's database, or "unreadable". It waits up to 3 s for a write lock to clear, as stewards.ts's live reads of statev2.sqlite do (`.timeout 3000`).
+function queryT3(sql: string): Promise<string> {
+  const db = process.env.COORDINATOR_CLEAR_DB || path.join(os.homedir(), ".t3/userdata/statev2.sqlite");
+  return runIntentCommand("sqlite3", ["-readonly", "-cmd", ".timeout 3000", db, sql], { timeout: 20_000 }).then((res: { code: number | null; stdout: string }) => (res.code !== 0 ? "unreadable" : res.stdout.trim()));
+}
+
+// The `freshContext` flag T3 wrote on the run: "1" for a fresh-context run, "" for a run without it, "unreadable" when the database cannot be read. The turn has just started, so T3 may be writing.
 export function freshFlag(runId: string): Promise<string> {
   if (!/^[A-Za-z0-9%:._-]{1,300}$/.test(runId)) return Promise.resolve("unreadable");
-  const db = process.env.COORDINATOR_CLEAR_DB || path.join(os.homedir(), ".t3/userdata/statev2.sqlite");
-  const sql = `SELECT coalesce(json_extract(payload_json,'$.freshContext'),'') FROM orchestration_v2_projection_runs WHERE run_id = '${runId}';`;
-  return runIntentCommand("sqlite3", ["-readonly", "-cmd", ".timeout 3000", db, sql], { timeout: 20_000 }).then((res: { code: number | null; stdout: string }) => (res.code !== 0 ? "unreadable" : res.stdout.trim()));
+  return queryT3(`SELECT coalesce(json_extract(payload_json,'$.freshContext'),'') FROM orchestration_v2_projection_runs WHERE run_id = '${runId}';`);
 }
 
 // ---- the workflow ----
@@ -380,36 +488,43 @@ workflow(
 
     const marker = updateMarker(runKey);
     const freshMessage = buildFreshContextMessage(statePath, runKey);
-    const updated = yield* agent.try("update-state", { thread: { threadId }, brief: buildUpdateBrief(statePath, runKey), timeout: UPDATE_TIMEOUT });
+    const notices = yield* step("prepare-update-brief", { returns: NoticesS }, Effect.gen(function* () {
+      return yield* Effect.promise(() => saveNotices(statePath).then(
+        ({ status, keep, shown }) => ({ ok: true, brief: buildUpdateBrief(statePath, runKey, keep, shown), status, keep }),
+        (err) => {
+          recordSkip(threadId, "notices-not-saved", { detail: errorLine(err) });
+          return { ok: false, brief: "", status: "none" as const, keep: [] as string[] };
+        },
+      ));
+    }));
+    if (!notices.ok) return { outcome: "coordinator-clear-skipped" };
+    const updated = yield* agent.try("update-state", { thread: { threadId }, brief: notices.brief, timeout: UPDATE_TIMEOUT });
 
     const check = yield* step("check-state-file", { returns: CheckS }, Effect.gen(function* () {
-      if (updated.outcome !== "done") {
-        recordSkip(threadId, "update-turn-failed");
-        return { ok: false, outcome: "coordinator-clear-skipped", lines: 0, runCount: 0 };
+      const file = updated.outcome === "done" ? checkStateFile(statePath, idle.beforeMtimeMs, MAX_STATE_LINES) : undefined;
+      const lines = file?.lines ?? 0;
+      let runCount = 0;
+      let reason: string = !file ? "update-turn-failed" : file.ok ? "" : file.reason;
+      if (!reason) {
+        const st = yield* Effect.promise(() => readThreadState(threadId, READ_MESSAGES));
+        if (st.ok) runCount = st.state.runCount;
+        if (!st.ok) reason = "thread-read-failed";
+        else if (isThreadBusy(st.state)) reason = "busy";
+        else if (!noTurnAfterNote(st.state, marker)) reason = "turn-after-note";
+        else if (input.dryRun === true) reason = "dry-run";
       }
-      const file = checkStateFile(statePath, idle.beforeMtimeMs, MAX_STATE_LINES);
-      if (!file.ok) {
-        recordSkip(threadId, file.reason, { lines: file.lines });
-        return { ok: false, outcome: "coordinator-clear-skipped", lines: file.lines, runCount: 0 };
+      let settled = { restored: 0, unsettled: notices.keep.length };
+      let detail = "";
+      try {
+        // An update turn that failed or timed out may still write the note later, so what the note holds now settles nothing.
+        if (updated.outcome === "done") settled = settleNotices(statePath, notices.keep, !reason);
+      } catch (err) {
+        detail = errorLine(err);
       }
-      const st = yield* Effect.promise(() => readThreadState(threadId, READ_MESSAGES));
-      if (!st.ok) {
-        recordSkip(threadId, "thread-read-failed", { lines: file.lines });
-        return { ok: false, outcome: "coordinator-clear-skipped", lines: file.lines, runCount: 0 };
-      }
-      if (isThreadBusy(st.state)) {
-        recordSkip(threadId, "busy", { lines: file.lines });
-        return { ok: false, outcome: "coordinator-clear-skipped", lines: file.lines, runCount: st.state.runCount };
-      }
-      if (!noTurnAfterNote(st.state, marker)) {
-        recordSkip(threadId, "turn-after-note", { lines: file.lines });
-        return { ok: false, outcome: "coordinator-clear-skipped", lines: file.lines, runCount: st.state.runCount };
-      }
-      if (input.dryRun === true) {
-        recordSkip(threadId, "dry-run", { lines: file.lines });
-        return { ok: false, outcome: "coordinator-clear-skipped", lines: file.lines, runCount: st.state.runCount };
-      }
-      return { ok: true, outcome: "", lines: file.lines, runCount: st.state.runCount };
+      if (!reason && (detail || settled.unsettled)) reason = "notices-not-put-back";
+      appendWorkflowRow({ workflow: NAME, action: "notice-check", run: runKey, outcome: notices.status, duration_ms: Date.now() - startedAtMs, kept: notices.keep.length, ...settled, ...(detail ? { detail } : {}) });
+      if (reason) recordSkip(threadId, reason, { lines, ...(detail ? { detail } : {}) });
+      return { ok: !reason, outcome: reason ? "coordinator-clear-skipped" : "", lines, runCount };
     }));
     if (!check.ok) return { outcome: check.outcome };
 
