@@ -15,7 +15,7 @@ WATCHDOG_FAILURE_IDS = WATCHDOG_SETUP + r"""
 reset();
 const {summarizeCandidates} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
 const now = Date.now();
-const scan = () => watchdogMod.scanCandidates(now);
+const scan = () => scanAndTell(now);
 function distinctFailures(counter, ...ticks) {
   for (const tick of ticks) same([tick[counter],tick.details.length], [1,1], counter+' counted once');
   distinctIdentities(counter, ...ticks);
@@ -80,11 +80,11 @@ const before = sends().length;
 const {result} = await runAsync(WD, {});
 const scan = script.journal['scan-recent-logs'];
 same([scan.ledgerTimeouts,scans()[0].ledgerTimeouts], [1,1], 'timeout recorded in journal and scan log');
-same([scan.sourceErrors,scan.details], [1,'source-error thread-read ledger:waiting: thread show timed out'], 'scanner evidence');
+same([scan.sourceErrors,scan.details], [1,'source-error thread-read ledger:waiting (thread slow): thread show timed out'], 'scanner evidence');
 const triage = script.journal['semantic-triage'];
 same([triage.severity,triage.action], ['info','ack'], 'informational triage');
 same(result.outcome, 'info-logged', 'ledger timeout alone');
-told('ledger timeout alone', 'cannot read 1 owner thread, so a stall there is not seen: ledger:waiting: thread show timed out');
+told('ledger timeout alone', 'cannot read 1 owner thread, so a stall there is not seen: ledger:waiting (thread slow): thread show timed out');
 same([asks.length,sends().length-before], [0,1], 'one message and no card');
 """ + WATCHDOG_END)
 
@@ -216,10 +216,10 @@ runScenario(async () => {
   const paths = watchdogPaths('', '');
   fs.mkdirSync(path.dirname(paths.alertedPath), {recursive:true});
   const scan = async (fresh, ongoing, why, source) => {
-    const found = await watchdogMod.scanCandidates(Date.now());
+    const found = await scanAndTell(Date.now());
     const told = found.details.filter(d => d.startsWith('source-error ')).length;
     same([found.sourceErrors, told, found.ongoingSourceErrors], [fresh, fresh, ongoing], why);
-    const lines = found.stuck.map(line => /^the watchdog cannot read (?:a source|\d+ owner threads?), so .*?: (\S+)/.exec(line)?.[1]).filter(Boolean);
+    const lines = found.stuck.map(line => /^the watchdog cannot read (?:a source|\d+ owner threads?), so .*?: (\S+?):? /.exec(line)?.[1]).filter(Boolean);
     same(lines, fresh ? [source] : [], why+': what the Coordinator is told');
   };
   const ledger = body => { process.env.WATCHDOG_LEDGER_BIN = fakeBin('ledger-'+Math.random(), body); };
@@ -230,24 +230,24 @@ runScenario(async () => {
   process.env.WATCHDOG_T3_DB = path.join(tmpRoot, 'broken.sqlite');
   fs.writeFileSync(process.env.WATCHDOG_T3_DB, 'not a database');
   ledger(owner);
-  await scan(1, 1, 'one thread under two names is one error', 'ledger:work:');
+  await scan(1, 1, 'one thread under two names is one error', 'ledger:work');
   await scan(0, 1, 'the same error again');
   ledger('exit 1');
-  await scan(1, 2, 'a failed ledger is new, and hides the thread without clearing it', 'ledger:');
+  await scan(1, 2, 'a failed ledger is new, and hides the thread without clearing it', 'ledger');
   ledger(owner);
   await scan(0, 1, 'the ledger is back, the thread is still unreadable');
   ledger('[ "$2" = workstreams ] || exit 1; echo "[]"');
-  await scan(1, 2, 'failed asks clear nothing', 'ledger-asks:');
+  await scan(1, 2, 'failed asks clear nothing', 'ledger-asks');
   fs.writeFileSync(paths.openItemsPath, '{');
   ledger('echo "[]"');
-  await scan(1, 2, 'failed gates clear only what was read', 'open-gates:');
+  await scan(1, 2, 'failed gates clear only what was read', 'open-gates');
   process.env.STEWARD_WATCHDOG_LIVENESS = '0';
   await scan(0, 2, 'a check that is off clears nothing');
   delete process.env.STEWARD_WATCHDOG_LIVENESS;
   fs.writeFileSync(paths.openItemsPath, '{"items":{}}');
   await scan(0, 0, 'a good read clears them');
   ledger(owner);
-  await scan(1, 1, 'and the next failure is told again', 'ledger:work:');
+  await scan(1, 1, 'and the next failure is told again', 'ledger:work');
   console.log(JSON.stringify({ok:true}));
 });
 """)
@@ -320,7 +320,9 @@ const failed = owner => {
   esac`);
   return scan();
 };
-distinctFailures('sourceErrors', await failed('private-a'), await failed('private-b'));
+const ticks = [await failed('owner-a'), await failed('owner-b')];
+same(ticks.map(tick => tick.details.map(line => /\(thread (\S+)\)/.exec(line)?.[1])), [['owner-a'],['owner-b']], 'the line names the thread');
+same(new Set(ticks.map(tick => watchdogMod.alertFingerprint(summarizeCandidates(tick), tick.details, tick.failureIds))).size, 2, 'two threads are two faults');
 """ + WATCHDOG_END)
 
     def test_agent_check_spikes_distinguish_errors_beyond_the_first_example(self):

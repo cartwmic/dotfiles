@@ -1536,6 +1536,12 @@ globals.__loadHarnessFile = (rel) => loadScenarioTs(path.resolve(harnessDir, rel
 const loadModule = require(process.argv[3]).scenarioLoader(globals);
 const stewardsMod = loadScenarioTs(path.join(wfDir, 'stewards.ts'));
 const watchdogMod = loadScenarioTs(path.join(wfDir, 'watchdog.ts'));
+// One scan whose lines all reached somebody, as after a full run, so the next scan does not carry them over.
+async function scanAndTell(now) {
+  const found = await watchdogMod.scanCandidates(now);
+  globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts').noteTold({ main: found.details.slice(0, found.mainAlerts), stuck: found.stuck, lostNotices: found.lostNotices });
+  return found;
+}
 loadScenarioTs(path.join(wfDir, 'vouch.ts'));
 loadScenarioTs(path.join(wfDir, 'decision.ts'));
 loadScenarioTs(path.join(wfDir, 'land.ts'));
