@@ -7,7 +7,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple
+from typing import Any, ContextManager, Dict, List, Optional, Protocol, Sequence, Tuple
 
 from vouch import vouch_rules as d
 from vouch.vouch_rules import LedgerError, LowerRefused, Record, SelfVouch, Usage, VouchError, WaiveRefused
@@ -22,7 +22,8 @@ class RunResult:
 
 class Store(Protocol):
     def records(self) -> List[Record]: ...
-    def append(self, record: Record) -> None: ...
+    def append(self, *records: Record) -> None: ...
+    def locked(self) -> ContextManager[None]: ...
 
 
 class Files(Protocol):
@@ -446,19 +447,43 @@ def latest_submission(records, path):
     return next((r for r in reversed(records) if r.get("kind") == "mechanical" and r.get("file") == path), None)
 
 
-def inputs_current(ports, receipt):
+def counted(judgments):
+    """A review counts unless a reviewer did not finish and nobody found anything misleading."""
+    return any(not r.get("incomplete") or d.misleading(r) for r in judgments)
+
+
+def next_round(records, path):
+    """The number the next counted review of this path gets: one more than the last one saved, or 1 when that one signed the page off or
+    the owner has waived it since. A review saved without a number counts as nothing."""
+    own = {r["submission"] for r in records if r.get("kind") == "mechanical" and r.get("file") == path}
+    last = next((r for r in reversed(records) if r.get("submission") in own and (r.get("t") == "waive" or "round" in r)), {"signed": True})
+    return 1 if last.get("t") == "waive" or last["signed"] else last["round"] + 1
+
+
+def signs(ports, path, stored, fp):
+    """Do these records sign this text off, with no waiver?"""
+    return not d.lacking(d.independent_checks(signed_records(ports, path, stored, fp), fp), fp, d.needs_of(d.SIGN_OFF_LEVEL))
+
+
+def inputs_current(ports, receipt, path):
+    """Are the page and its evidence still what this submission read? A file that cannot be read has changed."""
     try:
-        return all(d.fingerprint(ports.files.read(p)) == digest for p, digest in receipt["sources"].items())
+        return all(d.fingerprint(ports.files.read(p)) == digest for p, digest in [(path, receipt["fp"]), *receipt["sources"].items()])
     except VouchError:
         return False
 
 
 def signed_records(ports, path, stored, fp):
-    """Only the most recent submission of this path may sign it. Never mix two rounds."""
+    """Only the most recent submission of this path may sign it, and never over a review that found the same text misleading. While a
+    reviewer has not finished it, or left a reply nobody could read, its checks have not run: nobody can sign it off or waive it."""
     review = latest_submission(stored, path)
     other = [r for r in stored if r.get("t") not in ("check", "waive")]
     if not review or review["fp"] != fp:
         return other
-    if not inputs_current(ports, review):
+    if not inputs_current(ports, review, path):
         return other + [dict(review, passed=False)]
-    return other + [r for r in stored if r.get("submission") == review["submission"]]
+    own = [r for r in stored if r.get("submission") == review["submission"]
+           and not (r.get("incomplete") or any(f.get("kind") == d.UNREADABLE for f in r.get("findings", ())))]
+    if any(c not in d.checks_run(own, fp) for c in d.needs_of(d.SIGN_OFF_LEVEL)):
+        return other + own
+    return other + own + d.standing(stored, fp, review["sources"])  # last, so they are the latest word on their check

@@ -78,10 +78,33 @@ def write_csv(out, name, header, rows):
 
 
 # ------------------------------------------------------------------ seat labels
-INST_SEAT = {"seat-lead": "lead", "seat-builder": "builder", "seat-planner": "planner", "seat-reviewer": "reviewer",
-             "coordinator": "coordinator-inst", "claudeAgent": "default-inst", "pi": "pi", "pi-lead": "pi-lead", "codex": "codex"}
-SEAT_RE = re.compile(r"Seat:\s*([A-Za-z]+)")
+# A thread's seat comes from the snapshot (thread_seats.py's rule). A thread with none is listed under its instance.
+INST_SEAT = {"claudeAgent": "default-inst"}
 KNOWN_SEATS = {"coordinator", "lead", "planner", "reviewer", "builder", "browser"}
+
+
+def thread_seat(tid, th):
+    """The label a thread's runs are listed under. delegate_task children (thread:delegated-task:*) and in-session Agent-tool children (thread:subagent:*, thread:provider:*) get a prefix."""
+    pre = "dt:" if tid.startswith("thread:delegated-task:") else "agent-tool:" if tid.startswith(("thread:subagent:", "thread:provider:")) else ""
+    return pre + (th.get("seat") or INST_SEAT.get(th.get("inst"), th.get("inst") or "unknown"))
+
+
+def session_seat(s, native, tseat):
+    """(label, how it is known) of one transcript session. A thread T3 knows is listed as in the tables of its runs; the session's own Seat: line counts only without one."""
+    if s["sub"]:
+        return "agent-tool-subagent", "subagent_file"
+    if s["sid"] in native:
+        tid, inst = native[s["sid"]]
+        return tseat.get(tid) or INST_SEAT.get(inst, inst), "t3_native"
+    if s["seat_line"] in KNOWN_SEATS:
+        return s["seat_line"], "seat_line"
+    return "unknown", "none"
+
+
+def lacks_seats(snap):
+    """Whether a snapshot is from before threads had a seat in it. A new one gives a seat, maybe an empty one, to every thread that ran or has a pull request."""
+    ran = {r["tid"] for r in snap["runs"]}
+    return any("seat" not in th for tid, th in snap["threads"].items() if tid in ran or th["prs"])
 
 
 def classify_prompt(head, scan):
@@ -118,42 +141,16 @@ def analyze(args, snap, tr, prs, scan):
     threads = snap["threads"]
     msgs = snap["msgs"]
 
-    # first brief per thread -> seat by Seat: line; else instance
-    first_msg = {}
-    for mid, m in msgs.items():
-        t = first_msg.get(m["tid"])
-        if t is None or m["created"] < t["created"]:
-            first_msg[m["tid"]] = m
     seat_method = collections.Counter()
 
-    def thread_seat(tid):
-        th = threads.get(tid) or {}
-        fm = first_msg.get(tid)
-        # delegate_task children: thread:delegated-task:*; in-session Agent-tool children: thread:subagent:* / thread:provider:*
-        if tid.startswith("thread:delegated-task:"):
-            pre = "dt:"
-        elif tid.startswith(("thread:subagent:", "thread:provider:")):
-            pre = "agent-tool:"
-        else:
-            pre = ""
-        if th.get("inst") in ("pi", "pi-lead", "codex"):
-            return pre + th["inst"]
-        if fm:
-            m = SEAT_RE.search(fm["head"][:600])
-            if m and m.group(1).lower() in KNOWN_SEATS:
-                return pre + m.group(1).lower()
-        return pre + INST_SEAT.get(th.get("inst"), th.get("inst") or "unknown")
-
     tseat = {}
-    for tid in threads:
-        tseat[tid] = thread_seat(tid)
     for tid, th in threads.items():
-        fm = first_msg.get(tid)
-        m = SEAT_RE.search(fm["head"][:600]) if fm else None
+        tseat[tid] = thread_seat(tid, th)
+    for tid, th in threads.items():
         if tid.startswith(("thread:delegated-task:", "thread:subagent:", "thread:provider:")):
             seat_method["child_thread"] += 1
-        elif m and m.group(1).lower() in KNOWN_SEATS:
-            seat_method["seat_line"] += 1
+        elif th.get("seat"):
+            seat_method["thread_rule"] += 1
         else:
             seat_method["instance"] += 1
 
@@ -225,7 +222,7 @@ def analyze(args, snap, tr, prs, scan):
         P("%-20s %6d %8s %9.1f %9s %9s %9s %9s %9.1f" % ("TOTAL", tot[0], "", tot[2], "", "", "", "", tot[3]))
     write_csv(out, "t3_runs_by_seat.csv", ["window", "seat", "runs", "threads", "active_hours", "dur_median_s", "dur_p90_s", "queue_median_s", "queue_p90_s", "queue_hours", "failed"], seat_rows)
     q("q1", "T3 runs per seat: runs, active hours, run duration and queue time (requestedAt->startedAt)",
-      "time_map.py stage t3 (t3_snapshot.py: SELECT ... FROM orchestration_v2_projection_runs WHERE requested_at<=end AND (completed_at IS NULL OR completed_at>=start); seat = Seat: line of the thread's first brief, else provider instance) -> analyze()", "t3_runs_by_seat.csv; printed table 1")
+      "time_map.py stage t3 (t3_snapshot.py: SELECT ... FROM orchestration_v2_projection_runs WHERE requested_at<=end AND (completed_at IS NULL OR completed_at>=start); seat = the thread's seat in the snapshot (thread_seats.py), else its instance) -> analyze()", "t3_runs_by_seat.csv; printed table 1")
     qc = res["queue_cause"]
     P("queue > 5s: %d runs waited because the same thread's previous run was still active (%.1f h total); %d for other reasons, i.e. start-up/capacity (%.1f h)" % (
         qc["prev_run_still_active"], qc["busy_hours"], qc["other"], qc["other_hours"]))
@@ -329,7 +326,7 @@ def analyze(args, snap, tr, prs, scan):
             P("%-26s %7d %9s %9s %9s %11.1f" % (trig, len(v), hm(med(v)), hm(pct(v, 90)), hm(max(v)), sum(v) / 3600))
             gap_rows.append([label, "ALL", trig, len(v), round(med(v)), round(pct(v, 90)), round(max(v)), round(sum(v) / 3600, 2)])
         gaps_by_trig[label] = g
-        for seat in ("coordinator", "coordinator-inst", "lead", "builder", "reviewer", "planner", "default-inst"):
+        for seat in ("coordinator", "lead", "builder", "reviewer", "planner", "default-inst"):
             if seat not in g_seat:
                 continue
             tt = sum(sum(v) for v in g_seat[seat].values()) / 3600
@@ -456,21 +453,8 @@ def analyze(args, snap, tr, prs, scan):
     meth = collections.Counter()
     sess_seat = {}
     for s in tr["sessions"]:
-        sid = s["sid"]
-        if s["sub"]:
-            lab = "agent-tool-subagent"
-            meth["subagent_file"] += 1
-        elif s["seat_line"] in KNOWN_SEATS:
-            lab = s["seat_line"]
-            meth["seat_line"] += 1
-        elif sid in native:
-            tid = native[sid][0]
-            lab = tseat.get(tid) or INST_SEAT.get(native[sid][1], native[sid][1])
-            meth["t3_native"] += 1
-        else:
-            lab = "unknown"
-            meth["none"] += 1
-        sess_seat[sid] = lab
+        sess_seat[s["sid"]], how = session_seat(s, native, tseat)
+        meth[how] += 1
     P("seat attribution of transcript sessions: " + ", ".join("%s=%d" % kv for kv in meth.items()) + " | scan stats: " + json.dumps(tr["stats"]))
     res["seat_method_tr"] = dict(meth)
     res["scan_stats"] = tr["stats"]
@@ -509,7 +493,7 @@ def analyze(args, snap, tr, prs, scan):
             turn_rows.append([label, lab, a["n"], round(med(a["d"]), 1), round(pct(a["d"], 90), 1), round(a["dur"] / 3600, 2),
                               round(a["mod"] / 3600, 2), round(a["tool"] / 3600, 2), round((a["dur"] - a["busy"]) / 3600, 2), round(a["wait"] / 3600, 2), a["req"]])
         # tool classes per seat, top by seconds
-        for lab in ("coordinator", "lead", "builder", "reviewer", "planner", "coordinator-inst", "default-inst", "agent-tool-subagent"):
+        for lab in ("coordinator", "lead", "builder", "reviewer", "planner", "default-inst", "agent-tool-subagent"):
             if lab not in tool_agg:
                 continue
             top = sorted(tool_agg[lab].items(), key=lambda kv: -kv[1][1])[:7]
@@ -833,6 +817,8 @@ def main():
     if args.fresh or not os.path.exists(snap_p):
         load_mod("t3_snapshot").snapshot(args.start, args.end, args.out)
     snap = json.load(open(snap_p))
+    if lacks_seats(snap):
+        sys.exit("%s is from before threads had a seat in it, so every lead would get an old label. Delete it and run this again." % snap_p)
     scan = load_mod("scan_transcripts")
     tr_p = os.path.join(args.out, "transcripts.json")
     if args.fresh or not os.path.exists(tr_p):

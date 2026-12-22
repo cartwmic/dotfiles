@@ -331,6 +331,7 @@ jobs:
           python3 -m unittest discover -s tests/agent-browser -p test_wrapper.py -v
           python3 -m unittest discover -s tests/t3-hub -p test_bundled_skills_binary.py -v
           python3 -m unittest discover -s tests/t3-hub -p test_seat_env_binary.py -v
+          python3 -m unittest discover -s tests/t3-hub -p test_scout_t3_tools_binary.py -v
           python3 -m unittest discover -s tests/spotlight-workshop -v
           python3 -m unittest discover -s tests/t3-hub -p test_fizzy_grove_binary.py -v
           python3 -m unittest discover -s tests/t3-hub -p test_force_5m_cache_binary.py -v
