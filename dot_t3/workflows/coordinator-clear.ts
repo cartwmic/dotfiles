@@ -4,8 +4,9 @@
 // is at most 60 lines, and that no other turn started after it; (3) sends a fresh-context turn to the same thread (`t3_thread_send` with `freshContext: true`, from a Haiku builder helper,
 // because the `t3` command line has no such flag); (4) checks in code that the fresh turn landed AND that T3 recorded it as fresh (`freshContext = 1` in the run's payload); then logs one row.
 // Any failed check logs `coordinator-clear-skipped` with the reason and stops. Nothing clears without a fresh note.
-// Unsent notices: unless Main ran coordinator-digest since the last note, step (1) lists every one of them and step (2) puts back any the new note lost,
-// even past 60 lines, and logs one `notice-check` row. A run that stops before that logs only why it stopped.
+// Unsent notices: unless Main ran coordinator-digest since the last note, step (1) lists every one of them. A note that is there but cannot be read stops the run before the update turn.
+// Step (2) first puts back any notice the turn's note lost, also when the turn failed or the note is refused, and logs one `notice-check` row (`failed` names a file operation that failed; the run then stops).
+// The 60 lines are judged on the Coordinator's own text.
 //
 // Mechanism is in code: the approval, the env switch, the model, the waits, the checks, the verification and the logging. The helper only sends the one message.
 // Every row carries `run` and `duration_ms`. The update turn's timeout comes from observed Coordinator turns (tests/t3-workflows/test_coordinator_clear.py quotes the numbers).
@@ -125,7 +126,11 @@ export function mtimeOf(filePath: string): number {
 
 // The public Main thread id, matching MAIN_THREAD_ID in decision.ts and watchdog-scan.ts.
 const MAIN_THREAD_ID = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf";
-type NoticeCheck = { brief: string; status: "none" | "digest-asked" | "no-digest" | "read-failed"; keep: string[]; detail: string };
+// `status` read-failed: T3's record could not be read, so no digest is proven. `ok` false: the note itself could not be read, so its notices are unknown.
+const NoticesS = Schema.Struct({ ok: Schema.Boolean, brief: Schema.String, status: Schema.Literals(["none", "digest-asked", "no-digest", "read-failed"]), keep: Schema.Array(Schema.String), detail: Schema.String });
+type NoticeCheck = typeof NoticesS.Type;
+
+const UNSENT_HEADING = /^##\s+Unsent\s+FYIs\b/i;
 
 // The bullets of the note's `## Unsent FYIs` section, one line each. The Coordinator usually adds words to that heading, such as "(for next digest)".
 export function parseUnsentFyis(note: string): string[] {
@@ -133,7 +138,7 @@ export function parseUnsentFyis(note: string): string[] {
   let inside = false;
   for (const line of note.split(/\r?\n/)) {
     if (/^##\s/.test(line)) {
-      inside = /^##\s+Unsent\s+FYIs\b/i.test(line);
+      inside = UNSENT_HEADING.test(line);
       continue;
     }
     if (!inside) continue;
@@ -149,13 +154,17 @@ export function runsDigest(command: string): boolean {
   return /(?:(?:^|;|&&|\|\||[({])\s*|\s-l?c\s+['"])coordinator-digest(?!\s+(?:-h|--help)\b)(?=$|[\s;&|)'"])/m.test(command);
 }
 
-// Puts back the notices missing from the rewritten note, under its own heading or a new one.
-export function restoreNotices(note: string, keep: string[]): { note: string; restored: number } {
-  const present = new Set(parseUnsentFyis(note));
+// Puts back the notices missing from the rewritten note, under its own heading or a new one, and takes out that section's "None." line.
+export function restoreNotices(note: string, keep: readonly string[]): { note: string; restored: number } {
+  let inside = false;
+  const lines = note.trim() === "" ? [] : note.replace(/\n*$/, "").split("\n").filter((line) => {
+    if (/^##\s/.test(line)) inside = UNSENT_HEADING.test(line);
+    return !(inside && /^(?:\s*[-*+]\s+)?(?:none|nothing|n\/a)\.*\s*$/i.test(line));
+  });
+  const present = new Set(parseUnsentFyis(lines.join("\n")));
   const missing = keep.filter((text) => !present.has(text)).map((text) => `- ${text}`);
   if (!missing.length) return { note, restored: 0 };
-  const lines = note.replace(/\n*$/, "").split("\n");
-  const at = lines.findIndex((line) => /^##\s+Unsent\s+FYIs\b/i.test(line));
+  const at = lines.findIndex((line) => UNSENT_HEADING.test(line));
   if (at >= 0) lines.splice(at + 1, 0, ...missing);
   else lines.push("## Unsent FYIs", ...missing);
   return { note: lines.join("\n") + "\n", restored: missing.length };
@@ -174,22 +183,49 @@ async function mainAskedForDigest(sinceMs: number): Promise<boolean> {
   return rows.some((row) => runsDigest(String(row.command ?? "")));
 }
 
+const errorLine = (err: unknown): string => String((err as Error)?.message ?? err).split("\n")[0];
+
 async function checkNotices(statePath: string, runKey: string, beforeMtimeMs: number): Promise<NoticeCheck> {
   let keep: string[] = [];
+  try {
+    keep = parseUnsentFyis(fs.readFileSync(statePath, "utf8"));
+  } catch (err) {
+    if ((err as { code?: string }).code !== "ENOENT") return { ok: false, brief: "", status: "read-failed", keep, detail: errorLine(err) };
+  }
   let status: NoticeCheck["status"] = "none";
   let detail = "";
-  try {
-    keep = beforeMtimeMs ? parseUnsentFyis(fs.readFileSync(statePath, "utf8")) : [];
-    if (keep.length) {
+  if (keep.length) {
+    try {
       status = (await mainAskedForDigest(beforeMtimeMs)) ? "digest-asked" : "no-digest";
       if (status === "digest-asked") keep = [];
+    } catch (err) {
+      // Unknown is not delivered: every notice is kept.
+      status = "read-failed";
+      detail = errorLine(err);
     }
-  } catch (err) {
-    // Unknown is not delivered: every notice read so far is kept.
-    status = "read-failed";
-    detail = String((err as Error).message ?? err).split("\n")[0];
   }
-  return { brief: buildUpdateBrief(statePath, runKey, keep), status, keep, detail };
+  return { ok: true, brief: buildUpdateBrief(statePath, runKey, keep), status, keep, detail };
+}
+
+// Judges the note the update turn left, then puts lost notices back in it, whatever the verdict. A note the turn did not touch still holds them.
+function settleNote(statePath: string, beforeMtimeMs: number, keep: readonly string[]): { file: StateCheck; restored: number; failed: string; detail: string } {
+  let file: StateCheck = { ok: false, reason: "missing", lines: 0 };
+  let operation = "read";
+  try {
+    file = checkStateFile(statePath, beforeMtimeMs, MAX_STATE_LINES);
+    const now = mtimeOf(statePath);
+    if (!keep.length || now === beforeMtimeMs) return { file, restored: 0, failed: "", detail: "" };
+    const kept = restoreNotices(now ? fs.readFileSync(statePath, "utf8") : "", keep);
+    if (kept.restored) {
+      operation = "write";
+      fs.writeFileSync(`${statePath}.tmp`, kept.note);
+      operation = "rename";
+      fs.renameSync(`${statePath}.tmp`, statePath);
+    }
+    return { file, restored: kept.restored, failed: "", detail: "" };
+  } catch (err) {
+    return { file, restored: 0, failed: operation, detail: errorLine(err) };
+  }
 }
 
 // ---- the thread, as `t3 thread show --messages N --json` gives it ----
@@ -308,7 +344,7 @@ export function updateMarker(runKey: string): string {
   return `[coordinator-clear:${runKey}]`;
 }
 
-export function buildUpdateBrief(statePath: string, runKey: string, keep: string[] = []): string {
+export function buildUpdateBrief(statePath: string, runKey: string, keep: readonly string[] = []): string {
   const tmp = `${statePath}.tmp`;
   return [
     `${updateMarker(runKey)} Scheduled context clear: write your hand-over note now, before the clear.`,
@@ -370,7 +406,6 @@ const GateS = Schema.Struct({ proceed: Schema.Boolean, runKey: Schema.String, st
 const ModelS = Schema.Struct({ ok: Schema.Boolean, label: Schema.String, modelJson: Schema.String, detail: Schema.String });
 const TargetS = Schema.Struct({ ok: Schema.Boolean, threadId: Schema.String, statePath: Schema.String });
 const IdleS = Schema.Struct({ ok: Schema.Boolean, reason: Schema.String, beforeMtimeMs: Schema.Number });
-const NoticesS = Schema.Struct({ brief: Schema.String, status: Schema.String, keep: Schema.Array(Schema.String), detail: Schema.String });
 const CheckS = Schema.Struct({ ok: Schema.Boolean, outcome: Schema.String, lines: Schema.Number, runCount: Schema.Number });
 const VerdictS = Schema.Struct({ outcome: Schema.String });
 
@@ -458,26 +493,29 @@ workflow(
     const marker = updateMarker(runKey);
     const freshMessage = buildFreshContextMessage(statePath, runKey);
     const notices = yield* step("prepare-update-brief", { returns: NoticesS }, Effect.gen(function* () {
-      return yield* Effect.promise(() => checkNotices(statePath, runKey, idle.beforeMtimeMs));
+      const found = yield* Effect.promise(() => checkNotices(statePath, runKey, idle.beforeMtimeMs));
+      if (!found.ok) recordSkip(threadId, "note-read-failed", { detail: found.detail });
+      return found;
     }));
+    if (!notices.ok) return { outcome: "coordinator-clear-skipped" };
     const updated = yield* agent.try("update-state", { thread: { threadId }, brief: notices.brief, timeout: UPDATE_TIMEOUT });
 
     const check = yield* step("check-state-file", { returns: CheckS }, Effect.gen(function* () {
+      const { file, restored, failed, detail } = settleNote(statePath, idle.beforeMtimeMs, notices.keep);
+      const why = detail || notices.detail;
+      appendWorkflowRow({ workflow: NAME, action: "notice-check", run: runKey, outcome: notices.status, duration_ms: Date.now() - startedAtMs, kept: notices.keep.length, restored, ...(failed ? { failed } : {}), ...(why ? { detail: why } : {}) });
+      if (failed) {
+        recordSkip(threadId, `note-${failed}-failed`, { lines: file.lines, detail });
+        return { ok: false, outcome: "coordinator-clear-skipped", lines: file.lines, runCount: 0 };
+      }
       if (updated.outcome !== "done") {
         recordSkip(threadId, "update-turn-failed");
         return { ok: false, outcome: "coordinator-clear-skipped", lines: 0, runCount: 0 };
       }
-      const file = checkStateFile(statePath, idle.beforeMtimeMs, MAX_STATE_LINES);
       if (!file.ok) {
         recordSkip(threadId, file.reason, { lines: file.lines });
         return { ok: false, outcome: "coordinator-clear-skipped", lines: file.lines, runCount: 0 };
       }
-      const kept = restoreNotices(fs.readFileSync(statePath, "utf8"), notices.keep);
-      if (kept.restored) {
-        fs.writeFileSync(`${statePath}.tmp`, kept.note);
-        fs.renameSync(`${statePath}.tmp`, statePath);
-      }
-      appendWorkflowRow({ workflow: NAME, action: "notice-check", run: runKey, outcome: notices.status, duration_ms: Date.now() - startedAtMs, kept: notices.keep.length, restored: kept.restored, ...(notices.detail ? { detail: notices.detail } : {}) });
       const st = yield* Effect.promise(() => readThreadState(threadId, READ_MESSAGES));
       if (!st.ok) {
         recordSkip(threadId, "thread-read-failed", { lines: file.lines });
