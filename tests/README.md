@@ -158,7 +158,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/schedules-check/` | The retired schedules-check timer. |
 | `tests/seat-context/` | `seat-context`: what Claude Code loads for a seat in a folder. |
 | `tests/seed-op-connect-token/` | Seeding the Connect token (dot_local/user_scripts/executable_seed_op_connect_token.sh). |
-| `tests/session-cost/` | `session-cost`: the `sessionCost.enabled` gate, the collector and command end to end, the worker and pool sizes, and `session-cost workstreams`. |
+| `tests/session-cost/` | `session-cost`: the `sessionCost.enabled` gate, the collector and command end to end, the worker and pool sizes, `session-cost workstreams`, and `steward-inputs-push` against a stand-in pod. |
 | `tests/session-keepalive/` | Black-box tests for dot_local/bin/executable_session-keepalive. |
 | `tests/shartifact-vouch/` | The shartifacts vouch gate (lock 3). |
 | `tests/shx/` | How an agent reaches shartifacts: the MCP entry, picture command and skill as chezmoi renders them for both profiles, the thread header, `shx-note-image`, `shx-waiting` and the core dependency gate. |

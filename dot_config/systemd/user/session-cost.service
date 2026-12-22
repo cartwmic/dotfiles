@@ -1,5 +1,5 @@
 # Daily: rebuild the usage database from the Claude Code logs (collect.py), then write today's dated snapshot
-# (~/.local/share/token-efficiency-snapshots/YYYY-MM-DD.json, PST day). Started by session-cost.timer. Output goes to the journal:
+# (~/.local/share/token-efficiency-snapshots/YYYY-MM-DD.json, PST day), then copy what the stewards on the agent-host pod read into that pod (steward-inputs-push). Started by session-cost.timer. Output goes to the journal:
 # journalctl --user -u session-cost. Personal Linux only (.chezmoiignore).
 [Unit]
 Description=session-cost daily snapshot (Claude Code usage, list price per agent seat)
@@ -9,3 +9,5 @@ Type=oneshot
 Nice=10
 ExecStart=/usr/bin/python3 %h/.local/share/token-efficiency/collect.py
 ExecStart=/usr/bin/python3 %h/.local/share/token-efficiency/session_cost.py --snapshot
+# The leading "-": a copy that fails (the pod is down) is logged and recorded, but does not fail this unit. A failed snapshot still does, and stops it before the copy.
+ExecStart=-%h/.local/bin/steward-inputs-push

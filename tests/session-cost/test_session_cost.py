@@ -22,6 +22,7 @@ logs are complete from 2026-11-11T18:00Z, so the prior window is cut there):
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -158,6 +159,31 @@ class SessionCostTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.count("no requests counted"), 2)
 
+    def test_old_data_prints_a_stale_line_and_logs_it_and_fresh_data_does_not(self):
+        # The newest request is 2026-11-16T10:00Z. The file itself was written a moment ago, so its own time would never call it stale.
+        out = {}
+        for now in ("2026-11-17T22:00:00Z", "2026-11-17T23:00:00Z"):   # 36 hours, then 37
+            for how, args in (("table", []), ("snapshot", ["--snapshot", str(self.tmp / "snaps-stale")]),
+                              ("workstreams", ["workstreams", "--no-collect", "--since", "2026-11-15", "--until", now, "--t3-db", str(self.t3_db())])):
+                r = run([sys.executable, str(SHARE / "session_cost.py"), *(args if how == "workstreams" else ["--now", now, *args])], self.home)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                out[how, now] = [line for line in r.stdout.splitlines() if line.startswith("STALE: ")]
+                if how == "table":
+                    row = json.loads((self.db.parent / "log.jsonl").read_text().splitlines()[-1])
+                    self.assertEqual((row["action"], row["outcome"], row["stale"]), ("report", "ok", now.endswith("23:00:00Z")))
+        self.assertEqual((out["table", "2026-11-17T22:00:00Z"], out["snapshot", "2026-11-17T22:00:00Z"]), ([], []))
+        line = "STALE: the usage data is 37 hours old (newest request 2026-11-16T10:00Z; the limit is 36 hours). The numbers below miss everything since then."
+        self.assertEqual((out["table", "2026-11-17T23:00:00Z"], out["snapshot", "2026-11-17T23:00:00Z"]), ([line], [line]))
+        self.assertEqual(len(out["workstreams", "2026-11-17T23:00:00Z"]), 1)   # measured against the real clock, so always stale here
+
+    def t3_db(self):
+        path = self.tmp / "t3.sqlite"
+        db = sqlite3.connect(path)
+        db.executescript("create table if not exists orchestration_v2_projection_threads(thread_id text, title text, payload_json text);"
+                         "create table if not exists orchestration_v2_projection_provider_threads(provider_thread_id text, thread_id text, driver text, payload_json text);")
+        db.close()
+        return path
+
     def test_single_window_for_a_baseline(self):
         r = run([sys.executable, str(SHARE / "session_cost.py"), "--since", "2026-11-15T10:00:00Z", "--until", "2026-11-15T11:30:00Z"], self.home)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -225,6 +251,24 @@ class SessionCostTest(unittest.TestCase):
         r = run(["sh", str(COMMAND), "--refresh", "--now", NOW], home)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("$3.65", r.stdout)
+
+
+class StaleLineTest(unittest.TestCase):
+    """The rule on its own: no files, no clock."""
+
+    def setUp(self):
+        sys.path.insert(0, str(SHARE))
+        from analyze import parse_ts
+        from session_cost import stale_line
+        self.line = lambda newest, now: stale_line(newest, parse_ts(now))
+
+    def test_the_limit_is_36_hours_after_the_newest_request(self):
+        self.assertIsNone(self.line("2026-12-20T00:00:00.000Z", "2026-12-21T12:00:00Z"))
+        self.assertIn("36 hours old", self.line("2026-12-20T00:00:00.000Z", "2026-12-21T12:00:01Z"))
+        self.assertIn("13 days old", self.line("2026-12-08T00:00:00.000Z", "2026-12-21T05:00:00Z"))
+
+    def test_a_database_with_no_requests_is_stale(self):
+        self.assertIn("no requests", self.line(None, "2026-12-21T12:00:00Z"))
 
 
 PROBE = """import contextlib, io, runpy, sys

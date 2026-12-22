@@ -39,6 +39,7 @@ def default_ledger():
     state = os.environ.get('COORDINATOR_STATE_DIR')
     return os.path.join(state, 'ledger.sqlite') if state else None
 
+STALE_AFTER = timedelta(hours=36)   # the daily timer runs every 24 hours: past this, a run was missed
 PST = timedelta(hours=8)   # the harness counts days in PST (UTC-8), all year
 
 
@@ -49,6 +50,27 @@ def iso(dt):
 
 def short(ts):
     return ts[:16] + 'Z'
+
+
+def stale_line(newest, now):
+    """The STALE line for data whose newest request is at `newest` (None: no requests), or None when it is fresh. The age is the data's own: a copy of the file has a new file time."""
+    if newest is None:
+        return 'STALE: the usage database holds no requests.'
+    age = now - parse_ts(newest)
+    if age <= STALE_AFTER:
+        return None
+    hours = age.total_seconds() / 3600
+    return ('STALE: the usage data is %s old (newest request %s; the limit is %d hours). The numbers below miss everything since then.'
+            % ('%d hours' % hours if hours < 72 else '%d days' % (hours // 24), short(newest), STALE_AFTER.total_seconds() // 3600))
+
+
+def print_if_stale(db_path, now):
+    """Print the STALE line when the database is old; return whether it was."""
+    with contextlib.closing(sqlite3.connect(db_path)) as db:
+        line = stale_line(db.execute('select max(ts) from requests').fetchone()[0], now)
+    if line:
+        print(line)
+    return line is not None
 
 
 def pst_day(dt):
@@ -212,7 +234,7 @@ def workstreams_main(argv):
     collect.add_workers_argument(ap)
     a = ap.parse_args(argv)
     state_dir = os.path.dirname(os.path.abspath(a.db))
-    run_id, started, outcome, rep, error = uuid.uuid4().hex[:12], time.time(), 'failed', None, None
+    run_id, started, outcome, rep, error, stale = uuid.uuid4().hex[:12], time.time(), 'failed', None, None, None
     try:
         if not a.no_collect:
             with contextlib.redirect_stdout(sys.stderr):   # collect prints its own counts; keep stdout for the report
@@ -224,6 +246,7 @@ def workstreams_main(argv):
         until = when(a.until) if a.until else iso(datetime.now(timezone.utc))
         rep = workstreams.build(a.db, workstreams.load_t3(a.t3_db), workstreams.load_ledger(a.ledger) if a.ledger else {}, since, until)
         mtime = datetime.fromtimestamp(os.path.getmtime(a.db), timezone.utc).strftime('%Y-%m-%dT%H:%MZ')
+        stale = print_if_stale(a.db, datetime.now(timezone.utc))
         print(workstreams.render(rep, a.db, mtime))
         outcome = 'ok'
     except BaseException as e:   # say why in the log, then let the failure go on as it was
@@ -236,7 +259,7 @@ def workstreams_main(argv):
             record['error'] = error
         if rep:
             record.update(since=rep['since'], until=rep['until'], sessions=rep['sessions'], requests=rep['total']['requests'],
-                          list_usd=round(rep['total']['usd'], 2), unmapped_share=round(workstreams.unmapped_share(rep), 4))
+                          list_usd=round(rep['total']['usd'], 2), unmapped_share=round(workstreams.unmapped_share(rep), 4), stale=stale)
         collect.log_action(state_dir, record)
 
 THREAD_NULL_REASONS = ('provider-not-claude', 'no-thread', 'no-session-file', 'db-unreadable')
@@ -403,13 +426,16 @@ def main(argv=None):
         collect.main(os.path.dirname(os.path.abspath(a.db)), a.workers)
     if not os.path.exists(a.db):
         sys.exit('session-cost: no usage database at %s. Run collect.py (the daily timer does), or pass --refresh.' % a.db)
-    now = parse_ts(a.now) if a.now else datetime.now(timezone.utc)
+    now, started = parse_ts(a.now) if a.now else datetime.now(timezone.utc), time.time()
     rep = build_report(a.db, now, a.days, a.since, a.until)
+    stale = print_if_stale(a.db, now)
     if a.snapshot:
         print('wrote', write_snapshot(rep, a.snapshot))
     else:
         mtime = datetime.fromtimestamp(os.path.getmtime(a.db), timezone.utc).strftime('%Y-%m-%dT%H:%MZ')
         print(render(rep, mtime))
+    collect.log_action(os.path.dirname(os.path.abspath(a.db)), dict(ts=iso(datetime.now(timezone.utc)), run=os.urandom(6).hex(), action='snapshot' if a.snapshot else 'report',
+                                                                    outcome='ok', seconds=round(time.time() - started, 1), stale=stale))
 
 
 if __name__ == '__main__':
