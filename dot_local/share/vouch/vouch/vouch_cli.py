@@ -485,7 +485,7 @@ def cmd_waive(call: Call) -> int:
         if error.cause is not None:
             extra["cause"] = error.cause
         _note(call, path, _file_fp(path), outcome="refused", why=error.why, **extra)
-        return call.stop(str(error), 1, (check_next if error.why == "not-run" else waive_next)(call.typed()))
+        return call.stop(str(error), 1, waive_next(call.typed()))
     _note(call, path, record["fp"], outcome="waived", decision=record["decision"])
     call.out(f"{path}: waived at level {d.SIGN_OFF_LEVEL} by owner (decision {record['decision']}); verify still lists the failed checks")
     return 0

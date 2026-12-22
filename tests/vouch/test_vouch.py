@@ -379,7 +379,7 @@ class AddRunVerify(Base):
         def review(name, *found, fp=fingerprint(text), sources=None, file="r.md"):
             sources = {"a/facts.md": fingerprint(facts)} if sources is None else sources
             return [dict(t="check", kind="mechanical", check="mechanical", passed=True, file=file, submission=name, fp=fp, sources=sources),
-                    *(dict(t="check", kind="judgment", check=c, passed=not found, submission=name, findings=[dict(kind=k) for k in found]) for c in kinds)]
+                    *(dict(t="check", kind="judgment", check=c, passed=not found, submission=name, fp=fp, findings=[dict(kind=k) for k in found]) for c in kinds)]
         clean = review("clean")
         for before, stands in ((review("x"), False), (review("x", "note"), False), (review("x", "unreadable-reply"), False), (review("x", "hidden-risk"), True),
                                (review("x", "false-claim"), True), (review("x", "unreadable-reply", "hidden-risk"), True), (review("x", "hidden-risk", fp="other"), False),
@@ -399,7 +399,8 @@ class AddRunVerify(Base):
         judged = json.loads(self.judge(f, self.submit(f), neon=dict(findings="No undo")).stdout)
         self.assertEqual((judged["round"], [x["kind"] for x in judged["findings"]], judged["incomplete"]), (1, ["unreadable-reply"], []))
         self.assertIn("No undo", judged["findings"][0]["detail"])
-        self.assertEqual(json.loads(self.vouch("verify", "--json", f).stdout)["failed"], ["recall", "precision"])
+        verdict = json.loads(self.vouch("verify", "--json", f).stdout)
+        self.assertEqual((verdict["state"], verdict["lacking"]), ("failed", ["recall", "precision"]))
         again = self.submit(f)
         self.assertEqual((again["errors"], again["cached"]), ([], []), "the same text goes to every reviewer again, in full")
         self.assertFalse(self.signed_off(f), "asking again clears nothing by itself")
@@ -444,72 +445,39 @@ class AddRunVerify(Base):
             self.assertFalse(self.signed_off(f), "it cannot sign the page off")
             self.assertEqual(self.resubmit(f), errors)
 
-    def test_only_a_review_every_reviewer_finished_may_be_waived(self):
-        from vouch.vouch_actions import unfinished
-        names = ["opus", "neon"]
-        def submitted(name, *judged, passed=True, **more):
-            yield dict(t="check", kind="mechanical", check="mechanical", passed=passed, file="r.md", submission=name, fp="fp", sources={}, reviewers=[dict(name=n) for n in names])
-            yield from (dict(more, t="check", kind="judgment", check=c, passed=False, submission=name) for c in judged)
-        both, late, found = ("precision", "recall"), [dict(reviewer="neon")], [dict(kind="false-claim", reviewer="opus")]
-        for records, waiting in ((submitted("a", passed=False), names), (submitted("a"), names), (submitted("a", "precision"), names), (submitted("a", *both), []),
-                                 (submitted("a", *both, findings=found), []), (submitted("a", *both, incomplete=late), ["neon"]),
-                                 (submitted("a", *both, incomplete=late, findings=found), ["neon"]),
-                                 (submitted("a", *both, findings=[*found, dict(kind="unreadable-reply", reviewer="neon")]), ["neon"]),
-                                 ([*submitted("a", *both, findings=found), *submitted("b")], names), ([*submitted("a"), *submitted("b", *both)], [])):
-            records = list(records)
-            self.assertEqual(unfinished(records, "r.md"), waiting, records)
-            self.assertEqual(unfinished(records, "other.md"), ["every reviewer"])
-        self.assertIn("changed during the review", *unfinished([*submitted("a", *both, incomplete=[dict(reviewer="")])], "r.md"))
-
-    def test_a_refused_waiver_names_who_has_not_finished_and_what_to_do(self):
-        f = self.write("r.md")
-        waive = ("waive", f, "--by", "owner", "--decision", "1", "--reason", "known")
-        for said in (dict(neon=dict(unread=["facts.md"])), dict(neon=dict(unread=["facts.md"]), opus=RISK)):
-            self.judge(f, self.submit(f), **said)
-            before, refused = self.records(), self.vouch(*waive)
-            self.assertEqual((refused.returncode, self.records()), (1, before))
-            for says in ("evidence: neon. Send the page through the check again", "vouch check"):
-                self.assertIn(says, refused.stderr)
-        self.write("r.md", "There is an undo\n")
-        self.judge(f, self.submit(f), opus=RISK)
-        self.assertNotIn("not finished", self.vouch(*waive).stderr, "now only the owner's answer is missing")
-
-    def waiving(self, f, meanwhile):
-        """The waiver and the sign-off check of f in this process; `meanwhile` runs while the owner's answer is read."""
+    def test_an_unfinished_review_counts_as_not_run(self):
+        """So it can neither sign the page off nor be waived: both need every check to have run."""
         from types import SimpleNamespace
-        from vouch import vouch_actions as u
-        from vouch.vouch_disk import FileStore
-        from vouch.vouch_rules import fingerprint
-        answer = u.AskRow(id="1", state="answered", answered_at="now", answered_by="michael", answer="waive " + fingerprint(b"a report\n"))
-        ports = SimpleNamespace(store=FileStore(str(self.work)), files=SimpleNamespace(read=lambda path: Path(path).read_bytes()), clock=SimpleNamespace(now=lambda: "now"),
-                                ledger=SimpleNamespace(ask=lambda decision: meanwhile() or answer))
-        return lambda: u.waive_file(ports, f, "owner", "1", "known"), lambda: u.verify_file(ports, f)
+        from vouch.vouch_actions import signed_records
+        from vouch.vouch_rules import checks_run, fingerprint
+        fp, both, risk, unreadable = fingerprint(b"text"), ("precision", "recall"), dict(kind="hidden-risk"), dict(kind="unreadable-reply")
+        ports = SimpleNamespace(files=SimpleNamespace(read=lambda path: b"text"))
+        def submitted(name, *judged, found=(), late=()):
+            return [dict(t="check", kind="mechanical", check="mechanical", passed=True, file="r.md", submission=name, fp=fp, sources={}),
+                    *(dict(t="check", kind="judgment", check=c, passed=not found and not late, submission=name, fp=fp, findings=list(found), incomplete=list(late)) for c in judged)]
+        held = submitted("a", *both, found=[risk])
+        for records, ran in ((submitted("b"), []), (submitted("b", "precision"), ["precision"]), (submitted("b", *both), [*both]),
+                             (submitted("b", *both, found=[risk]), [*both]), (submitted("b", *both, found=[dict(kind="note")]), [*both]),
+                             (submitted("b", *both, late=["neon"]), []), (submitted("b", *both, found=[risk], late=["neon"]), []),
+                             (submitted("b", *both, found=[unreadable]), []), (submitted("b", *both, found=[risk, unreadable]), []),
+                             ([*held, *submitted("b")], []), ([*held, *submitted("b", "recall")], ["recall"]), ([*held, *submitted("b", *both, late=["neon"])], []),
+                             ([*held, *submitted("b", *both)], [*both]), ([*submitted("a", *both, late=["neon"]), *submitted("b", *both)], [*both])):
+            self.assertEqual(checks_run(signed_records(ports, "r.md", records, fp), fp), ["mechanical", *ran], records)
 
-    def test_a_finding_saved_while_the_waiver_is_made_refuses_it(self):
-        from vouch.vouch_rules import WaiveRefused
-        f, late = self.write("r.md"), []
-        slow, latest = self.submit(f), self.submit(f)
-        self.judge(f, latest, neon=RISK)
-        waive, verify = self.waiving(f, lambda: late and self.judge(f, late.pop(), opus=RISK) and None)
-        late.append(slow)
-        with self.assertRaisesRegex(WaiveRefused, "recorded about this page while"):
-            waive()
-        self.assertEqual(verify().state, "failed")
-        waive()
-        self.assertEqual(verify().state, "waived", "saved before the waiver, the finding is covered by it")
-
-    def test_a_finding_saved_after_the_waiver_is_not_covered_by_it(self):
-        f = self.write("r.md")
-        early, slow, latest = self.submit(f), self.submit(f), self.submit(f)
-        waive, verify = self.waiving(f, lambda: None)
-        self.judge(f, latest, neon=RISK)
-        self.judge(f, early, opus=RISK)
-        waive()
-        self.assertEqual(verify().state, "waived", "saved before the waiver, both findings are covered by it")
-        self.judge(f, slow, astra=RISK)
-        self.assertEqual((verify().state, verify().waive_fault), ("failed", "new-finding"))
-        waive()
-        self.assertEqual(verify().state, "waived", "the owner answered again")
+    def test_the_average_of_the_last_ten_pages(self):
+        """The command in the contract, on made-up log rows of (page, round)."""
+        command = re.search(r"```\n(jq [\s\S]*?)\n```", (PKG / "CONTRACT.md").read_text(encoding="utf-8"))[1]
+        ten = [(f"p{i}", 1) for i in range(9)]
+        for what, rows, pages, average in (
+                ("nothing logged yet", [], 0, None), ("overlapping reviews, logged out of order", [("a", 1), ("a", 3), ("a", 2)], 1, 3),
+                ("the last review logged first", [("a", 3), ("a", 1), ("a", 2)], 1, 3), ("two pages mixed", [("a", 1), ("b", 1), ("a", 2), ("b", 2), ("a", 3)], 2, 2.5),
+                ("signed off or waived, then again", [("a", 1), ("a", 2), ("a", 3), ("a", 1)], 2, 2), ("signed off twice at once", [("a", 1), ("a", 1)], 2, 1),
+                ("no review counted", [("a", 0), ("a", 1), ("b", 0)], 1, 1), ("ten pages, one slow", [("slow", 1), *ten, ("slow", 11)], 10, 2),
+                ("its first round is older than the last ten pages", [("slow", 1), *ten, ("p9", 1), ("slow", 11)], 10, 1)):
+            self.log.parent.mkdir(exist_ok=True)
+            self.log.write_text("".join(json.dumps(dict(action="workflow", page=page, round=n)) + "\n" for page, n in rows), encoding="utf-8")
+            out = subprocess.run(["sh", "-c", command.replace("~/.local/state/agent-ops/vouch.jsonl", str(self.log))], capture_output=True, text=True, check=True).stdout
+            self.assertEqual(json.loads(out), dict(pages=pages, average_rounds=average, only_unreadable=0), what)
 
     def test_the_reviewer_list_is_whole_and_names_each_once(self):
         from vouch.vouch_check import reviewer_list

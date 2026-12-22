@@ -291,7 +291,7 @@ def _ask_or_none(ports: Ports, decision: str) -> Optional[AskRow]:
 def waive_file(ports: Ports, path: str, by: str, decision: str, reason: str) -> Record:
     """Record the owner's waiver of this file's failed checks: one `waive` record, appended to the file's vouch records. Every failed check
     stays where it is. Refused, and nothing written, unless `by` is `owner` and not a writer of the bytes, the file is at level sign-off with
-    every reviewer finished with its latest submission, and the ask `decision` holds Michael's own answer, not a refusal, whose
+    every check run on these bytes, and the ask `decision` holds Michael's own answer, not a refusal, whose
     affirmative choice (starting waive, yes, accept or approve) names the file's full SHA-256."""
     if by != "owner":
         raise WaiveRefused(f"{path}: only the owner can waive a failed check (--by owner), not {by.strip() or 'nobody'}", "by")
@@ -300,7 +300,7 @@ def waive_file(ports: Ports, path: str, by: str, decision: str, reason: str) -> 
     if reason.strip() == "":
         raise Usage("waive needs --reason TEXT, why the owner accepts the failed checks")
     fp = d.fingerprint(ports.files.read(path))
-    stored = records = ports.store.records()
+    records = ports.store.records()
     if not any(r.get("fp") == fp for r in d.contents(records)):
         raise WaiveRefused(f"{path}: not recorded; record it at level sign-off and run its checks first", "not-recorded")
     if d.same_person(by) in d.writers(records, fp):
@@ -308,10 +308,10 @@ def waive_file(ports: Ports, path: str, by: str, decision: str, reason: str) -> 
     if d.level_of(records, fp) != d.SIGN_OFF_LEVEL:
         raise WaiveRefused(f"{path}: only a file recorded at level {d.SIGN_OFF_LEVEL} can be waived", "not-sign-off")
     records = signed_records(ports, path, records, fp)
-    waiting = unfinished(d.independent_checks(records, fp), path)
-    if waiting:
-        raise WaiveRefused(f"{path}: not finished with this text and its evidence: {', '.join(waiting)}. Send the page through the check again and waive "
-                           "once every reviewer has finished. While a finding holds for this exact text, change the page or its evidence first", "not-run")
+    ran = d.checks_run(d.independent_checks(records, fp), fp)
+    missing = [c for c in d.needs_of(d.SIGN_OFF_LEVEL) if c not in ran]
+    if missing:
+        raise WaiveRefused(f"{path}: these checks have not run on these bytes: {', '.join(missing)}", "not-run")
     try:
         row = _ask_or_none(ports, decision.strip())
     except LedgerError as error:
@@ -332,14 +332,11 @@ def waive_file(ports: Ports, path: str, by: str, decision: str, reason: str) -> 
     record: Record = {"t": "waive", "fp": fp, "decision": decision.strip(), "reason": reason.strip(), "answer_sha": answer_sha(row),
                       "by": "owner", "at": ports.clock.now()}
     record["submission"] = latest_submission(records, path)["submission"]
-    with ports.store.locked():
-        if any(r.get("fp") == fp or r.get("file") == path for r in ports.store.records()[len(stored):]):
-            raise WaiveRefused(f"{path}: something was recorded about this page while the owner's answer was read; look at it, then waive again", "changed")
-        ports.store.append(record)
+    ports.store.append(record)
     return record
 
 
-def _waiver(ports: Ports, path: str, raw: Sequence[Record], stored: Sequence[Record], records: Sequence[Record], fp: str, level: str) -> Tuple[Optional[Record], Optional[str], Optional[str]]:
+def _waiver(ports: Ports, stored: Sequence[Record], records: Sequence[Record], fp: str, level: str) -> Tuple[Optional[Record], Optional[str], Optional[str]]:
     """The last waive record for these bytes, when it still counts, plus a safe rejection cause and decision id when a waive record is rejected."""
     waives = [r for r in stored if r.get("t") == "waive" and r.get("fp") == fp]
     if not waives:
@@ -351,11 +348,9 @@ def _waiver(ports: Ports, path: str, raw: Sequence[Record], stored: Sequence[Rec
         return None, "wrong-level", decision_id
     if waive.get("by") != "owner" or d.same_person("owner") in d.writers(stored, fp):
         return None, "self-vouch", decision_id
-    if unfinished(records, path):
+    ran = d.checks_run(records, fp)
+    if any(c not in ran for c in d.needs_of(d.SIGN_OFF_LEVEL)):
         return None, "checks-missing", decision_id
-    # The owner answered for what was found by then. A review that was still running may find more.
-    if any(r in raw[len(raw) - raw[::-1].index(waive):] for r in d.standing(raw, fp, latest_submission(raw, path)["sources"])):
-        return None, "new-finding", decision_id
     try:
         row = _ask_or_none(ports, str(waive.get("decision", "")))
     except LedgerError as error:
@@ -421,7 +416,7 @@ def verify_file(ports: Ports, path: str) -> Verdict:
     a writer of these bytes does not count. A level that needs no check is a pass only when it was reached by lowering. A lowered file is not a pass while any check ran and found faults.
     A failed file is waived when the owner's waive record still counts (`_waiver`); a passed file never opens the ledger."""
     fp = d.fingerprint(ports.files.read(path))
-    raw = stored = ports.store.records()
+    stored = ports.store.records()
     files = d.contents(stored)
     records = d.independent_checks(stored, fp)
     if any(r.get("fp") == fp for r in files):
@@ -438,7 +433,7 @@ def verify_file(ports: Ports, path: str) -> Verdict:
         passed = (len(needs) > 0 or low is not None) and len(missing) == 0 and (low is None or len(failed) == 0)
         if passed:
             return Verdict(True, d.PASSED, fp, level, missing, failed, low, state="lowered" if low is not None else "passed")
-        waive, waive_fault, waive_decision = _waiver(ports, path, raw, stored, records, fp, level)
+        waive, waive_fault, waive_decision = _waiver(ports, stored, records, fp, level)
         if waive is not None:
             return Verdict(True, d.WAIVED, fp, level, missing, failed, None, state="waived", waive=waive)
         return Verdict(False, d.NOT_PASSED, fp, level, missing, failed, low, state="failed",
@@ -455,17 +450,6 @@ def latest_submission(records, path):
 def counted(judgments):
     """A review counts unless a reviewer did not finish and nobody found anything misleading."""
     return any(not r.get("incomplete") or d.misleading(r) for r in judgments)
-
-
-def unfinished(records, path):
-    """The reviewers who have not finished with the latest submission of this path. A reply nobody could read is not finished: it may hold
-    a risk the owner has not seen."""
-    latest = latest_submission(records, path)
-    judged = [r for r in records if latest and r.get("kind") == "judgment" and r.get("submission") == latest["submission"]]
-    if not {"precision", "recall"} <= {r["check"] for r in judged}:
-        return [r["name"] for r in (latest or {}).get("reviewers", ())] or ["every reviewer"]
-    late = [x["reviewer"] for r in judged for x in (*r.get("incomplete", ()), *(f for f in r.get("findings", ()) if f.get("kind") == d.UNREADABLE))]
-    return list(dict.fromkeys(name or "every reviewer (the page or its evidence changed during the review)" for name in late))
 
 
 def next_round(records, path):
@@ -490,12 +474,16 @@ def inputs_current(ports, receipt, path):
 
 
 def signed_records(ports, path, stored, fp):
-    """Only the most recent submission of this path may sign it, and never over a review that found the same text misleading."""
+    """Only the most recent submission of this path may sign it, and never over a review that found the same text misleading. While a
+    reviewer has not finished it, or left a reply nobody could read, its checks have not run: nobody can sign it off or waive it."""
     review = latest_submission(stored, path)
     other = [r for r in stored if r.get("t") not in ("check", "waive")]
     if not review or review["fp"] != fp:
         return other
     if not inputs_current(ports, review, path):
         return other + [dict(review, passed=False)]
-    # The standing ones come last, so they are the latest word on their check.
-    return other + [r for r in stored if r.get("submission") == review["submission"]] + d.standing(stored, fp, review["sources"])
+    own = [r for r in stored if r.get("submission") == review["submission"]
+           and not (r.get("incomplete") or any(f.get("kind") == d.UNREADABLE for f in r.get("findings", ())))]
+    if any(c not in d.checks_run(own, fp) for c in d.needs_of(d.SIGN_OFF_LEVEL)):
+        return other + own
+    return other + own + d.standing(stored, fp, review["sources"])  # last, so they are the latest word on their check

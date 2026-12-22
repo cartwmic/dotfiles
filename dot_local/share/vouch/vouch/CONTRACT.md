@@ -62,8 +62,9 @@ drafts and do not come here.
    that holds it. The same goes for a reader whose turn ended with nothing T3 accepted.
 4. A readable reply with another digest, or with something in `unread`, leaves the review
    incomplete, and so does a reader that never started or was cut short twice. (After the
-   first time it is asked once more, in a fresh thread.) An incomplete review never signs
-   the page off. What its readers did find still counts.
+   first time it is asked once more, in a fresh thread.) What its readers did find still counts.
+   After an incomplete review or an unreadable reply the page's checks count as not run: it can
+   be neither signed off nor waived.
 5. A false claim or hidden risk holds for that exact text and evidence until one of them
    changes or the owner waives it. A new submission of the same text is refused before any reader
    starts, with the finding, and a later or parallel review of it cannot overrule the
@@ -137,8 +138,7 @@ Command checks can satisfy precision at `answer` level. They cannot grant
 `vouch waive FILE --by owner --decision ASK_ID --reason "..."` appends one `waive` record: `{"t":"waive","fp","submission","decision","reason","answer_sha","by":"owner","at"}`.
 It is refused (exit 1, or 2 for a missing `--decision`/`--reason`, nothing written) when:
 - `--by` is not `owner`, or names a writer of the bytes;
-- the file has no `sign-off` content record for its current bytes, or a reviewer has not finished with its latest submission. The refusal names each one. A reply nobody could read is not finished, and an earlier review does not stand in for the latest. Send the page through the check again and waive once every reviewer has finished; while a finding holds for this exact text, change the page or its evidence first;
-- something was recorded about the page while the owner's answer was read;
+- the file has no `sign-off` content record for its current bytes, or any of its checks has not run on those bytes;
 - the ask does not hold Michael's own answer (`ownerAnswerFault` in the coordinator's `04-owner-answer.ts`, with an absent or null `answered_by` refused too): its state is not `answered`, `relayed` or `decided`, it has no answer time or words, `answered_by` is not exactly `michael` (or, for a native 32-hex T3 decision card, not `Main` or `owner`), or `closed_by` starts with `t3:`;
 - the owner's answer itself does not contain the file's full SHA-256 (or, for a native T3 decision card, a bounded 32–64 hex prefix of it in the picked choice slug, such as `waive-<34-hex>`): the option he picked (its title or consequence), his Other text, or his answer. The question, the summary or an option he did not pick naming it is not enough, so a "no" to a question that names the SHA-256 does not waive;
 - the owner's choice is a refusal: the picked option's title, his Other text or his answer starts with a negative key (`no`, `reject`, `deny`, `stop`, `hold` or `cancel`; the first word, lower-cased, punctuation removed; for native T3 choice slugs, the segment before the first `-` is read, so authors must name choice keys plainly), even when it names the SHA-256. The picked option's consequence is not read for this;
@@ -148,7 +148,7 @@ It is refused (exit 1, or 2 for a missing `--decision`/`--reason`, nothing writt
 
 `answer_sha` is the SHA-256 of the answer words (the picked option, the Other text, the answer, and any native T3 `reason` stored as `detail` — which is bound against tampering without affecting choice matching or `other_affirmed`), each written as its UTF-8 byte length, a colon, the bytes and a newline.
 
-`verify` counts a `waive` record only for the current submission with unchanged evidence when every one of these holds at each verify: its `fp` is the file's current SHA-256; the level is `sign-off`; `by` is `owner` and no writer is the owner; every reviewer finished with that submission; no finding about this text and evidence was recorded after the waiver; and a fresh read of the ask passes the same owner-answer rule, is not a negative answer, names the SHA-256 in an affirmative choice, has Other text (if any) that starts with an affirmative key, and gives the same `answer_sha`.
+`verify` counts a `waive` record only for the current submission with unchanged evidence when every one of these holds at each verify: its `fp` is the file's current SHA-256; the level is `sign-off`; `by` is `owner` and no writer is the owner; every check the level needs has run on these bytes; and a fresh read of the ask passes the same owner-answer rule, is not a negative answer, names the SHA-256 in an affirmative choice, has Other text (if any) that starts with an affirmative key, and gives the same `answer_sha`.
 Otherwise the file is not signed off. A waived file lists its failed checks as before. Changing one byte makes the file `bytes-changed`.
 
 ### Ledger port
@@ -192,14 +192,15 @@ and `round` (0 when no review counted). They also go to `workflows.jsonl`.
 
 Change course if one misleading page passes, or if checks take more than 2 rounds
 on average over 10 pages. This prints the average and how many runs were blocked by nothing
-but a reply nobody could read; their findings hold the replies. A page counts once each time it goes through the check, with its last round. Runs without a
-review are left out of the average.
+but a reply nobody could read; their findings hold the replies. A page counts once each time it goes through the check, with its highest round. A number
+it already had starts a new time through. Reviews that overlap may be logged in any order. The ten
+are those whose first review is newest. Runs without a review are left out of the average.
 
 ```
-jq -nR '[inputs | fromjson?] as $all
-  | [$all[] | select(.action == "workflow" and .round > 0)] as $r
-  | [range($r | length) as $i | first($r[$i+1:][] | select(.page == $r[$i].page)) // {round: 1}
-     | select(.round == 1) | $r[$i].round][-10:]
+jq -nR '[inputs | fromjson? | select(.action == "workflow" and .round > 0)] as $r
+  | reduce $r[] as $x ([]; ([.[].page] | rindex($x.page)) as $i
+      | if $i == null or (.[$i].rounds | index($x.round)) then . + [{page: $x.page, rounds: [$x.round]}] else .[$i].rounds += [$x.round] end)
+  | [.[-10:][].rounds | max]
   | {pages: length, average_rounds: (if length > 0 then add / length else null end),
      only_unreadable: [$r[] | select(.checks // [] | length > 0 and all(. == "unreadable-reply"))] | length}' ~/.local/state/agent-ops/vouch.jsonl
 ```
