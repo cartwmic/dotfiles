@@ -67,7 +67,8 @@ drafts and do not come here.
 5. A false claim or hidden risk holds for that exact text and evidence until one of them
    changes or the owner waives it. A new submission of the same text is refused before any reader
    starts, with the finding, and a later or parallel review of it cannot overrule the
-   finding. This covers a copy under another name whose records are in the same folder.
+   finding. This covers a copy under another name whose records are in the same folder,
+   and the same evidence kept in another place.
    An unreadable reply does not hold: submit the same text again, and every reader reads
    it again in full. The first readable review decides, so asking again cannot remove a
    finding. Read the unreadable reply too: a risk only it names is not carried over.

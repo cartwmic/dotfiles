@@ -340,6 +340,9 @@ class AddRunVerify(Base):
         self.assertEqual([(e["kind"], "neon" in e["detail"], "No undo" in e["detail"]) for e in refused], [("already-failed", True, True)])
         self.assertEqual(self.resubmit(f), ["already-failed"])
         self.assertEqual(self.resubmit(self.write("copy.md", text)), ["already-failed"], "the same text under another name")
+        (self.work / "elsewhere").mkdir()
+        self.write("elsewhere/facts.md", facts)
+        self.assertEqual(self.resubmit(f, "--root", str(self.work / "elsewhere")), ["already-failed"], "the same evidence in another folder")
         self.write("facts.md", facts + "There is no undo.\n")
         self.assertEqual(self.judge(f, self.submit(f)).returncode, 0)
         self.assertTrue(self.signed_off(f), "other evidence")
@@ -350,6 +353,34 @@ class AddRunVerify(Base):
         self.assertTrue(self.signed_off(f), "other text")
         self.write("r.md", text)
         self.assertEqual(self.resubmit(f), ["already-failed"], "the old text again")
+
+    def test_which_findings_stand_and_who_may_sign(self):
+        from types import SimpleNamespace
+        from vouch.vouch_actions import signed_records
+        from vouch.vouch_rules import fingerprint, misleading, standing
+        kinds = {"precision": "false-claim", "recall": "hidden-risk"}
+        for check in kinds:
+            for kind in ("note", "unreadable-reply", *kinds.values()):
+                found = dict(kind=kind)
+                self.assertEqual(misleading(dict(check=check, findings=[found])), [found] if kind == kinds[check] else [], (check, kind))
+        self.assertEqual(misleading(dict(check="recall")), [], "a record from before findings had kinds")
+        text, facts = b"text", b"facts"
+        def review(name, *found, fp=fingerprint(text), sources=None, file="r.md"):
+            sources = {"a/facts.md": fingerprint(facts)} if sources is None else sources
+            return [dict(t="check", kind="mechanical", check="mechanical", passed=True, file=file, submission=name, fp=fp, sources=sources),
+                    *(dict(t="check", kind="judgment", check=c, passed=not found, submission=name, findings=[dict(kind=k) for k in found]) for c in kinds)]
+        clean = review("clean")
+        for before, stands in ((review("x"), False), (review("x", "note"), False), (review("x", "unreadable-reply"), False), (review("x", "hidden-risk"), True),
+                               (review("x", "false-claim"), True), (review("x", "unreadable-reply", "hidden-risk"), True), (review("x", "hidden-risk", fp="other"), False),
+                               (review("x", "hidden-risk", sources={"a/facts.md": "other"}), False), (review("x", "hidden-risk", sources={}), False),
+                               (review("x", "hidden-risk", sources={"b/facts.md": fingerprint(facts)}), True), (review("x", "hidden-risk", file="copy.md"), True)):
+            records = [*before, *clean]
+            held = standing(records, fingerprint(text), {"a/facts.md": fingerprint(facts)})
+            self.assertEqual([r["submission"] for r in held], ["x"] * stands, before)
+            for now, passes in ((facts, not stands), (b"changed", False)):
+                ports = SimpleNamespace(files=SimpleNamespace(read=lambda path: now))
+                latest = {r["check"]: r["passed"] for r in signed_records(ports, "r.md", records, fingerprint(text))}
+                self.assertEqual(all(latest.get(c) for c in ("mechanical", *kinds)), passes, (before, now))
 
     def test_a_reply_nobody_can_read_blocks_until_the_page_is_read_again(self):
         f = self.write("r.md")
