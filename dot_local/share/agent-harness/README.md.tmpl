@@ -239,12 +239,12 @@ In Antigravity one program answers for this check and the [browse-only](#browse-
 | Thread | May use |
 |---|---|
 | Read-only: a reading helper (`Seat: Scout`), or a scheduled job that is not in `lead_jobs` of `seats.json` | `READ_ONLY_TOOLS` in the script. A tool or connection added later is refused until it is put on that list. |
-| The homelab chat's T3 project | What `homelab_chat_allowlist.py` allows. The project ids are in `~/.config/agent-harness/homelab-chat.json` (`{"projectIds": ["..."]}`), only on the machine that runs the chat. |
+| The homelab chat's T3 project | What `homelab_chat_allowlist.py` allows. The project ids are in `/etc/agent-harness/homelab-chat.json` (`{"projectIds": ["..."]}`), only on the machine that runs the chat. |
 | Every other thread | Everything; the script says nothing. |
 
 A helper inside a thread, or a `claude -p` it starts, has the thread's limits. The shell stays open to a read-only thread, so this is a lock on tools and not on everything a shell can write.
 
-A thread that was taken for read-only by mistake: start a new one whose brief says what it is on the first line (`Seat: Builder`). The answer is fixed at a thread's first call and saved in `~/.local/state/agent-harness/callers`. A change of `seats.json` (add a job that has to write to `lead_jobs`) or of `homelab-chat.json` reaches a running thread at its next call; when T3's record cannot be read then, the saved answer stands.
+A thread that was taken for read-only by mistake: start a new one whose brief says what it is on the first line (`Seat: Builder`). The answer is fixed at a thread's first call and saved in `~/.local/state/agent-harness/callers`. A change of `seats.json` (add a job that has to write to `lead_jobs`) or of `/etc/agent-harness/homelab-chat.json` reaches a running thread at its next call; when T3's record cannot be read then, the saved answer stands.
 
 After T3 shortens a thread's history, the same script prints the top of its first message again and tells it to read its role file (`--remind`). `t3_pin_check.py` runs `--check-record` before it proposes a new T3 version.
 

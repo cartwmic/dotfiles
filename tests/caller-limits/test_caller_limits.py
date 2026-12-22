@@ -23,7 +23,7 @@ from sqlite_fixture import add_thread, make_db  # noqa: E402
 HARNESS = ".local/share/agent-harness"
 SOURCE = ROOT / "dot_local/share/agent-harness"
 CHECK = HARNESS + "/hooks/caller_limits.py"
-HOMELAB_FILE = ".config/agent-harness/homelab-chat.json"
+HOMELAB_FILE = "/etc/agent-harness/homelab-chat.json"
 SCOUT_MODEL = "scout-model"
 FILES = {"hooks/caller_limits.py": "hooks/caller_limits.py", "hooks/guard_deadline.py": "hooks/guard_deadline.py", "hooks/homelab_chat_allowlist.py": "hooks/homelab_chat_allowlist.py",
          "hooks/executable_browse_only_antigravity.py": "hooks/browse_only_antigravity.py", "hooks/browse_only_hook.py": "hooks/browse_only_hook.py", "hooks/browse_only.py": "hooks/browse_only.py",
@@ -55,10 +55,17 @@ class Home(unittest.TestCase):
             path = self.home / HARNESS / target
             path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(SOURCE / source, path)
+        self.homelab = self.home / "homelab-chat.json"
+        (self.home / CHECK).write_text(self.in_scratch((self.home / CHECK).read_text()))
         self.models(builder="builder-model")
         self.db = self.home / ".t3/userdata/statev2.sqlite"
         self.db.parent.mkdir(parents=True)
         make_db(self.db).close()
+
+    def in_scratch(self, text):
+        """The check or its command with the homelab chat's file in the scratch home. The real path is fixed, so only a changed copy can name another."""
+        self.assertEqual(text.count(HOMELAB_FILE), 1)
+        return text.replace(HOMELAB_FILE, str(self.homelab))
 
     def write(self, rel, value):
         path = self.home / rel
@@ -83,7 +90,7 @@ class Home(unittest.TestCase):
     def ask(self, thread_id, tool, value, app="claude"):
         """(`allow`, `deny` or `` for no opinion, the reason)."""
         call = {"tool_name": tool, "tool_input": value} if app == "claude" else {"toolCall": {"name": tool, "args": value}, "cwd": "/"}
-        done = self.run_command(command(app), thread_id, json.dumps(call))
+        done = self.run_command(self.in_scratch(command(app)), thread_id, json.dumps(call))
         if done.returncode == 2 and app == "claude":
             return "deny", done.stderr
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -192,14 +199,14 @@ class Callers(Home):
         self.assertEqual([job for job in jobs if job not in names], [])
 
     def test_a_session_t3_did_not_start(self):
-        self.write(HOMELAB_FILE, {"projectIds": ["chat"]})
+        self.write(self.homelab, {"projectIds": ["chat"]})
         self.assertEqual(self.answers("", READS + WRITES), {""})
 
 
 class HomelabChat(Home):
     def setUp(self):
         super().setUp()
-        self.file = self.write(HOMELAB_FILE, {"projectIds": ["chat"]})
+        self.write(self.homelab, {"projectIds": ["chat"]})
 
     def test_example_1_the_homelab_chat_has_only_its_list_and_an_explicit_allow(self):
         chat = self.thread("chat", project="chat", brief="Seat: Lead", made_by="user")
@@ -212,15 +219,30 @@ class HomelabChat(Home):
         self.assertEqual(self.answers(self.thread("other"), READS + WRITES), {""})
 
     def test_a_thread_that_ran_before_the_file_was_there(self):
-        self.file.unlink()
+        self.homelab.unlink()
         self.thread("early", project="chat")
         self.assertEqual(self.ask("early", "Write", {})[0], "")
-        self.write(HOMELAB_FILE, {"projectIds": ["chat"]})
-        os.utime(self.file, (2e9, 2e9))
+        self.write(self.homelab, {"projectIds": ["chat"]})
+        os.utime(self.homelab, (2e9, 2e9))
         self.hide_record()
         self.assertEqual(self.ask("early", "Write", {})[0], "")
         self.db.with_suffix(".hidden").rename(self.db)
         self.assertEqual(self.ask("early", "Write", {})[0], "deny")
+
+    def test_a_missing_an_empty_and_a_broken_file(self):
+        """A file that is there says this machine runs the chat, whatever is in it: a thread the check cannot place gets no tool, and one it already knows goes on."""
+        self.homelab.unlink()
+        self.assertEqual(self.ask(self.thread("known"), "Write", {})[0], "")
+        for name, text in (("empty", ""), ("broken", '{"projectIds": ['), ("no ids", "{}")):
+            with self.subTest(name):
+                self.homelab.write_text(text)
+                os.utime(self.homelab, (2e9, 2e9))
+                self.assertEqual([self.ask(thread, *READS[0][:2])[0] for thread in (self.thread("new " + name), "known")], ["deny", ""])
+
+    def test_the_check_and_its_command_name_one_fixed_file(self):
+        for name, text in (("check", (SOURCE / "hooks/caller_limits.py").read_text()), ("claude", command("claude")), ("antigravity", command("antigravity"))):
+            with self.subTest(name):
+                self.assertEqual(re.findall(r"""[^\s"'=]*homelab-chat\.json""", text), [HOMELAB_FILE])
 
     def test_a_thread_nobody_can_identify_gets_no_tool(self):
         self.hide_record()
@@ -250,7 +272,7 @@ class Relay(Home):
             self.assertEqual(self.ask("mcp:new", *self.SEND)[0], "deny", lines)
 
     def test_it_sends_the_alert_about_a_record_or_a_check_that_does_not_work(self):
-        self.write(HOMELAB_FILE, {"projectIds": ["chat"]})
+        self.write(self.homelab, {"projectIds": ["chat"]})
         self.relay_file("mcp:relay", "env")
         self.hide_record()
         self.assertEqual([self.ask(thread, *self.SEND)[0] for thread in ("mcp:relay", "mcp:other")], ["", "deny"])
@@ -318,7 +340,7 @@ class NoAnswer(Home):
             self.assertEqual(self.ask(thread, *READS[0][:2])[0], "")
         for homelab in (False, True):
             if homelab:
-                self.write(HOMELAB_FILE, {"projectIds": ["chat"]})
+                self.write(self.homelab, {"projectIds": ["chat"]})
             for text in ("raise ValueError", None):
                 (self.home / CHECK).write_text(text) if text else (self.home / CHECK).unlink()
                 for app in ("claude", "antigravity"):
@@ -398,10 +420,10 @@ class BrowseOnlyInAntigravity(Home):
             with self.subTest(tool):
                 call = json.dumps({"toolCall": {"name": tool, "args": value}, "cwd": "/"})
                 alone = self.run_command('/usr/bin/python3 -I "$HOME/%s/hooks/browse_only_antigravity.py"' % HARNESS, "t", call)
-                self.assertEqual(self.run_command(command("antigravity"), "t", call).stdout, alone.stdout)
+                self.assertEqual(self.run_command(self.in_scratch(command("antigravity")), "t", call).stdout, alone.stdout)
 
     def test_the_homelab_chat_gets_its_allow_only_when_both_pass(self):
-        self.write(HOMELAB_FILE, {"projectIds": ["chat"]})
+        self.write(self.homelab, {"projectIds": ["chat"]})
         call = ("run_command", {"CommandLine": BOT["command"]}, "antigravity")
         self.assertEqual(self.ask(self.thread("c", project="chat"), *call)[0], "allow")
         self.hook("browse_only_hook.py", "import sys; sys.stderr.write('no page'); sys.exit(2)")
