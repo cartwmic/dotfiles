@@ -52,10 +52,10 @@ def read(path):
         return f.read()
 
 
-def available_cpus(cgroup="/sys/fs/cgroup"):
+def available_cpus(cgroup="/sys/fs/cgroup", env=os.environ):
     """CI_PAR_JOBS (a positive integer) wins. Otherwise the CPUs this process may use: the smallest of the cgroup CPU quota (rounded up), the affinity mask and os.cpu_count().
     In a pod os.cpu_count() is the node's CPUs, not the pod's limit, and a kgate pod has a CPU request but no limit, so set CI_PAR_JOBS there. No quota or no cgroup file: no cap from that source."""
-    forced = os.environ.get("CI_PAR_JOBS", "")
+    forced = env.get("CI_PAR_JOBS", "")
     if forced.isdigit() and int(forced) > 0:
         return int(forced)
     n = os.cpu_count() or 1
@@ -261,6 +261,13 @@ def counts(output):
     return int(ran[-1]), int(skipped.group(1)) if skipped else 0
 
 
+def ids_run(output, planned):
+    """The planned test ids that `python3 -m unittest -v` names in its output (`test_a (module.Class.test_a) ... ok`, or the docstring on the next
+    line), in planned order. A test can echo a verbose child run, so a name that was not planned is not this run's test."""
+    named = {tid for _, tid in re.findall(r"^(\w+) \(((?:\w+\.)+\1)\)", output, re.M)}
+    return [tid for tid in planned if tid in named]
+
+
 SHARD_DIR = "tests/t3-workflows"
 SHARD_CRASH_JOB = "tests/t3-workflows:test_t3_workflows_gate_and_watchdog.py#crash"
 CRASH_ID = "test_t3_workflows_gate_and_watchdog.T3WorkflowsTests.test_watchdog_is_crash_aware_logs_every_scan_first_and_triages_only_on_candidates"
@@ -302,17 +309,30 @@ SHARD_JOB_SECONDS = {
 
 # Spread the seat-models tests across the existing fork pool.
 # Leg 1 has Node/Bun and the explicit --split, --shards and --per-test work.
-# Leg 3 warms Chromium for shx. Leg 7 installs PowerShell for agent-desktop.
+# Leg 3 warms Chromium for shx. Leg 7 installs PowerShell for agent-desktop, and the system packages.
+# The count is written here, in ci.yml's matrix, in ci-reuse.py and in README.md; tests/ci-par fails when they differ.
 LINUX_LEGS = 11
 WORKFLOW_LEGS = {4: 1, 2: 2}
+PACKAGE_LEG = 7   # the one leg where ci.yml installs zsh, lsof, rsync, sshd and bwrap. A call on another leg fails it (scripts/ci-package-stand-ins.sh)
+PACKAGE_SUITES = ("tests/agent-desktop", "tests/agent-browser", "tests/agent-docker", "tests/agent-host", "tests/agent-scratch", "tests/le-verify-clean",
+                  "tests/omarchy-remote-unlock", "tests/ssh-probe", "tests/worktree-reap", "tests/zshenv-op-token")
+BROWSER_DIR = "tests/running-a-design-trial"
 DEDICATED = {
-    2: ("tests/agent-check",),
+    2: ("tests/rules",),
     3: ("tests/shx",),
     4: ("tests/release-skills",),
-    5: ("tests/run-and-wake",),
-    6: ("tests/seat-models", "tests/ci-par", "tests/rules"),
-    7: ("tests/agent-desktop", "tests/agent-kill-guard"),
-    8: ("tests/running-a-design-trial", "tests/fleet-view"),
+    5: ("tests/run-and-wake", "tests/agent-check"),
+    6: ("tests/seat-models", "tests/ci-par", "tests/t3-hook", "tests/session-cost"),
+    PACKAGE_LEG: (*PACKAGE_SUITES, "tests/agent-kill-guard"),
+    8: (BROWSER_DIR, "tests/fleet-view"),
+}
+# Leg -> (parts, directory, the parts this leg runs). The page loads are part 1 of BROWSER_DIR (fresh_parts), the longest job of the run, so leg 8
+# runs them without the other browser tests. Those run on leg 3.
+SHARDED = {
+    3: (4, BROWSER_DIR, (2, 3, 4)),
+    5: (4, "tests/agent-check", (1, 2, 3, 4)),
+    6: (3, "tests/ci-par", (1, 2, 3)),
+    8: (4, BROWSER_DIR, (1,)),
 }
 HOSTED_PARTS = {"tests/seat-models": 4}
 PAGE_LOAD_TEST = ("test_check_design.CheckDesignTest."
@@ -330,15 +350,30 @@ def fresh_parts(ids, n):
     return first + [ids[k::n] for k in range(n)]
 
 
-def linux_pools(specs):
-    """Deal the slowest-first list once. Each runner computes the same partition."""
-    if len(specs) != len(set(specs)) or specs.count(SHARD_DIR) != 1:
-        raise ValueError("expected unique suite names including " + SHARD_DIR)
-    pools = {n: list(DEDICATED.get(n, ())) for n in range(1, LINUX_LEGS + 1)}
+def check_parts(ids, parts, n):
+    """Refuse a split that is not n parts (a part past n is on no leg) with every id in exactly one of them. A part may be empty."""
+    if len(parts) != n or sorted(i for part in parts for i in part) != sorted(ids):
+        raise RuntimeError(f"the split is not {n} parts with each of the {len(ids)} tests in exactly one: "
+                           f"{len(parts)} parts with {sum(map(len, parts))} tests")
+
+
+def linux_pools(specs, flagged=(), dedicated=DEDICATED, sharded=SHARDED, workflow=WORKFLOW_LEGS):
+    """Deal the slowest-first list once. Each runner computes the same partition. `flagged` are the suites given with a flag, which leg 1 runs."""
+    named = [*flagged, *specs]
+    folders = [s.partition(":")[0] for s in named]
+    twice = {s for s in named if named.count(s) > 1 or (s in folders and folders.count(s) > 1)}   # a folder whole, and again whole or in part
+    if twice:
+        raise ValueError(f"given more than once, so its tests would run twice: {', '.join(sorted(twice))}")
+    if SHARD_DIR not in specs:
+        raise ValueError("expected suite names including " + SHARD_DIR)
+    for leg in (*dedicated, *sharded, *workflow):   # leg 1 and a leg that does not exist never read these tables
+        if leg not in range(2, LINUX_LEGS + 1):
+            raise ValueError(f"DEDICATED, SHARDED and WORKFLOW_LEGS take legs 2 to {LINUX_LEGS}, not {leg}")
+    pools = {n: list(dedicated.get(n, ())) for n in range(1, LINUX_LEGS + 1)}
     pinned = {s for group in pools.values() for s in group}
     rest = [s for s in specs if s not in pinned and s != SHARD_DIR]
     # Deal the heaviest 48 ordinary suites across 9/10/11 first; leg 6 already carries
-    # seat-models (4 parts), ci-par (3 shards) and rules (~81s summed in separate pools),
+    # seat-models (4 parts) and ci-par (3 shards) in separate pools,
     # so sharing only the light tail avoids 3-pool CPU thrashing on 4 cores.
     order = (9, 10, 11)
     shared = (9, 10, 11, 6)
@@ -348,6 +383,13 @@ def linux_pools(specs):
         pools[target].append(spec)
     if sorted(s for group in pools.values() for s in group) != sorted(set(specs) - {SHARD_DIR}):
         raise ValueError("Linux pool assignment does not cover the suite list exactly once")
+    for d in {d for _, d, _ in sharded.values()}:
+        rows = {leg: (n, ks) for leg, (n, dd, ks) in sharded.items() if dd == d}
+        counts_of = {n for n, _ in rows.values()}
+        if len(counts_of) != 1 or not all(ks for _, ks in rows.values()) or sorted(k for _, ks in rows.values() for k in ks) != list(range(1, counts_of.pop() + 1)):
+            raise ValueError(f"the Linux legs do not run each part of {d} exactly once, or one has no part")
+        if not any(d in dedicated.get(leg, ()) for leg in rows):
+            raise ValueError(f"{d} is in SHARDED, but no leg with a part of it has it in DEDICATED, so a leg would run it whole as well")
     return pools
 
 
@@ -451,6 +493,7 @@ def run_workflow_shard(n, emit=print):
         problem = _change_record_problem(r, assigned[name])
         if problem:
             raise ShardFail(f"{name}: failed or unexpected test outcomes ({problem}).\n{r['out']}")
+        emit(f"ids run {name}: {' '.join(assigned[name])}")
     emit(f"workflow shard {n}/2: {sum(map(len, assigned.values()))} of {len(discovered)} ids verified")
 
 
@@ -544,6 +587,22 @@ def format_task_timings(results, wall):
     return lines
 
 
+def arg_parser():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--per-test", action="append", default=[], metavar="DIR")
+    ap.add_argument("--split", nargs=2, action="append", default=[], metavar=("N", "DIR"))
+    ap.add_argument("--shards", nargs=2, action="append", default=[], metavar=("N", "DIR"))
+    ap.add_argument("--hold", action="append", default=[], metavar="ID")
+    ap.add_argument("--hold-file", metavar="FILE")
+    ap.add_argument("--change-path", action="append", metavar="DIR", help="run every test in tests/t3-workflows alone")
+    ap.add_argument("suites", nargs="*", metavar="SUITE[:PATTERN]")
+    return ap
+
+
+def flagged_suites(args):
+    return [*args.per_test, *(spec for _, spec in args.split), *(d for _, d in args.shards)]
+
+
 def main():
     # Taken before any child starts, so no child (or nested ci-par run) inherits a shard name. Unsharded runs set none, so they pop nothing.
     pool_shard = os.environ.pop("CI_POOL_SHARD", "")
@@ -553,15 +612,13 @@ def main():
             print("FAILED (--change-shard takes exactly 1/2 or 2/2 and tests/t3-workflows, nothing else)")
             return 2
         return run_change_shard(int(argv[1][0]))
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--per-test", action="append", default=[], metavar="DIR")
-    ap.add_argument("--split", nargs=2, action="append", default=[], metavar=("N", "DIR"))
-    ap.add_argument("--shards", nargs=2, metavar=("N", "DIR"))
-    ap.add_argument("--hold", action="append", default=[], metavar="ID")
-    ap.add_argument("--hold-file", metavar="FILE")
-    ap.add_argument("--change-path", action="append", metavar="DIR", help="run every test in tests/t3-workflows alone")
-    ap.add_argument("suites", nargs="*", metavar="SUITE[:PATTERN]")
+    ap = arg_parser()
     args = ap.parse_args()
+    if len(args.shards) > 1:
+        ap.error(f"--shards takes one folder, not {len(args.shards)}: {' '.join(d for _, d in args.shards)}")
+    flagged = flagged_suites(args)
+    args.shards = args.shards[0] if args.shards else None
+    args.parts = None   # with --shards: the parts to run (None: all of them); a Linux leg's SHARDED row sets it
     change = args.change_path is not None
     if change:
         if args.change_path != ["tests/t3-workflows"] or args.suites or args.per_test or args.split or args.shards or args.hold or args.hold_file is not None:
@@ -576,6 +633,9 @@ def main():
         ap.error("--hold and --hold-file need --shards")
     if any(not (n.isdigit() and int(n) > 0) for n, _ in args.split):
         ap.error("--split N must be a positive integer")
+    split_dirs = [spec.partition(":")[0] for _, spec in args.split]
+    if len(split_dirs) != len(set(split_dirs)):
+        ap.error(f"--split names a folder twice, so its tests would run twice: {' '.join(split_dirs)}")
     if args.shards and not (args.shards[0].isdigit() and int(args.shards[0]) > 0):
         ap.error("--shards N must be a positive integer")
     wf_lines = []
@@ -586,7 +646,7 @@ def main():
             ap.error(f"invalid CI_POOL_SHARD: {pool_shard}")
         leg = int(pool_shard.split("/")[0])
         try:
-            args.suites = linux_pools(args.suites)[leg]
+            args.suites = linux_pools(args.suites, flagged)[leg]
         except ValueError as exc:
             print(f"FAIL {SHARD_DIR}: {exc}")
             return 1
@@ -597,11 +657,11 @@ def main():
             args.per_test = []
             # Browser tests create their scratch log at import. Use fresh interpreters
             # so concurrent groups cannot read one another's log entries.
-            args.shards = {2: ("4", "tests/agent-check"), 6: ("3", "tests/ci-par"),
-                           8: ("4", "tests/running-a-design-trial")}.get(leg)
-            if args.shards:
-                args.suites.remove(args.shards[1])
-            args.hold = []
+            args.shards, args.hold = None, []
+            if leg in SHARDED:
+                n, d, args.parts = SHARDED[leg]
+                args.shards = (str(n), d)
+                args.suites = [spec for spec in args.suites if spec != d]
             args.split = [(str(HOSTED_PARTS[spec]), spec) for spec in args.suites if spec in HOSTED_PARTS]
             args.suites = [spec for spec in args.suites if spec not in HOSTED_PARTS]
         print(f"Linux shard {pool_shard}: {args.suites}, split {args.split}", flush=True)
@@ -670,6 +730,7 @@ def _run_pool(args, change):
     start = time.monotonic()
     expected_parts = {}
     results = []   # (name, rc, output, secs)
+    planned = dict(change_spec_ids)   # a result's name -> the ids its process was given or found
     events_by_spec = {}   # a change-path spec -> [[id, outcome]] the child reported, one per id it ran
     with cf.ThreadPoolExecutor(TEST_PROCESSES) as tests_pool, cf.ThreadPoolExecutor(SUITE_PROCESSES) as suite_pool, cf.ThreadPoolExecutor(1) as suites_pool:
         pending = {}
@@ -706,22 +767,28 @@ def _run_pool(args, change):
                 ids = list_tests(d)   # the shards are separate `python3 -m unittest` processes (kgate's tests fail forked from one that imported them all), so this listing is theirs alone
                 if [h for h in args.hold if h not in ids]:
                     raise RuntimeError(f"--hold names tests that {d} does not hold: {[h for h in args.hold if h not in ids]}")
+                if args.parts and d == BROWSER_DIR and PAGE_LOAD_TEST not in ids:
+                    raise RuntimeError(f"no test in {d} is named {PAGE_LOAD_TEST}, which runs alone on its own leg: update PAGE_LOAD_TEST in scripts/ci-par.py")
+                listed, ids = len(ids), [i for i in ids if i not in args.hold]
+                parts = fresh_parts(ids, n)
+                check_parts(ids, parts, n)
             except RuntimeError as e:
                 failures.append((d, 0.0, str(e)))
             else:
-                listed = len(ids)
-                ids = [i for i in ids if i not in args.hold]
-                parts = fresh_parts(ids, n)
                 method = "with the page loads isolated" if n > 1 and PAGE_LOAD_TEST in ids else "round-robin"
                 print(f"{d}: {listed} ids, {len(args.hold)} held, the other {len(ids)} dealt {method} to {n} parts: "
-                      + ", ".join(str(len(part)) for part in parts), flush=True)
-                shard_parts = []
+                      + ", ".join(str(len(part)) for part in parts) + (f"; this leg runs {', '.join(map(str, args.parts))}" if args.parts else ""), flush=True)
+                shard_parts, shard_ids = [], 0
                 for k, part in enumerate(parts):
+                    if args.parts and k + 1 not in args.parts:
+                        continue
+                    shard_ids += len(part)
                     if part:   # no ids would make unittest discover everything in DIR
                         pname = f"{d} [part {k + 1} of {n}]"
                         shard_parts.append(pname)
+                        planned[pname] = part
                         submit(pname, [sys.executable, "-m", "unittest", "-v", *part], d, "suite", d)
-                expected_parts[d] = (len(ids), shard_parts)
+                expected_parts[d] = (shard_ids, shard_parts)
         expect.update(change_expect)
         expect.update(full_expect)   # full mode's listing, made before the jobs were cut
         for d in measured:   # the listing each file's count is checked against (a directory whose listing failed was reported above)
@@ -748,6 +815,7 @@ def _run_pool(args, change):
                         if not r["rc"] and not counts(r["out"])[0]:
                             failures.append((r["suite"], r["secs"], "ran 0 tests"))
                     results += [(r["suite"], r["rc"], r["out"], r["secs"], group_of.get(r["suite"], r["suite"])) for r in records]
+                    planned.update({r["suite"]: r["ids"] for r in records if "ids" in r})
                     events_by_spec.update({r["suite"]: r["events"] for r in records if "events" in r})
                     for r in records:
                         d = group_of.get(r["suite"])
@@ -766,6 +834,7 @@ def _run_pool(args, change):
                     continue
                 test_count += answer["listed"]
                 results += [(r["name"], r["rc"], r["out"], r["secs"], group) for r in answer["results"]]
+                planned.update({r["name"]: r["ids"] for r in answer["results"]})
                 parts = [r["name"] for r in answer["results"]]
                 ran = [counts(r["out"])[0] for r in answer["results"]]
                 expected = min(requested or answer["listed"], answer["listed"])
@@ -838,7 +907,9 @@ def _run_pool(args, change):
     print("suite counts (ran, skipped):")
     for key in sorted(totals):
         print(f"  {key}: {totals[key][0]} ran, {totals[key][1]} skipped")
-    if not change:   # full mode: the identity of each skip that a job's event record reports (a job with no record shows only its count above)
+    if not change:   # full mode: every id run, so the lists of two runs can be compared (`grep "ids run"` over a run's Linux logs), then the identity of each skip that a job's event record reports (a job with no record shows only its count above)
+        for name, _, output, _, _ in results:
+            print(f"ids run {name}: {' '.join(ids_run(output, planned.get(name, ())))}")
         for spec in sorted(events_by_spec):
             for tid, outcome in events_by_spec[spec]:
                 if outcome == "skip":

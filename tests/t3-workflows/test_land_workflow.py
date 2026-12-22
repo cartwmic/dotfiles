@@ -137,7 +137,7 @@ const reviewed=(pr,change=r=>r)=>{
  for(const seat of reviewers()) result=R.addReview(result,1,{name:seat.name,model:seat.model,executedModel:seat.model,kind:'full',covered:[],skipped:[],fits:true,fitsReason:''},[]);
  saveRecord(change(result));
 };
-const note=(extra={})=>({key:'line-1',where:'price.py:1',breaks:'It loses a space.',serious:false,...extra});
+const note=(extra={})=>({key:'line-1',where:'price.py:1',breaks:'It loses a space.',happens:'Somebody prices a name with two spaces.',serious:false,...extra});
 const mark=(kind,extra={})=>({mark:kind,reason:'It is meant to.',at:'2026-12-22T00:00:00Z',card:'',...extra});
 // The last round again, with one finding from the first reviewer.
 const withFinding=(extra={},fits=true)=>r=>{
@@ -1593,6 +1593,52 @@ same(recheck.record.findings.slice(2).map(f=>[f.breaks,f.serious]),[['It still d
 await reject('',/2-.*-1 is not marked/,[7],'',{change:null});
 """)
 
+    def test_a_finding_that_never_happens_in_normal_use_is_dropped(self):
+        self.journey(r"""
+const id='1-'+first.name+'-1', made='The log is lost.';
+fs.rmSync(file('decision'),{force:true});
+says=()=>({findings:[note({breaks:made,happens:' ',serious:true}),note()]});
+const result=await review();
+assert.equal(result.outcome,'reviewed'); assert.match(result.sends[0].body,/: 1 findings to mark\. /);
+same(result.record.findings.map(f=>[f.id,f.breaks]),[[id,note().breaks]]);
+const stored=fs.readdirSync(recordDir(7)).map(name=>JSON.parse(fs.readFileSync(path.join(recordDir(7),name)))).find(entry=>entry.type==='answer');
+same(stored.findings.map(f=>[f.breaks,f.happens]),[[made,' '],[note().breaks,note().happens]],'the raw answer is kept');
+const row=result.trace.find(r=>r.outcome==='recorded');
+same([row.findings,row.dropped],[2,1]);
+const list=cli('settle','7');
+assert(list.includes('occurs when: '+note().happens)); assert(!list.includes(made));
+await reject('',new RegExp('complete\\. #7: '+id+' is not marked\\. '),[7],'',{change:null});
+// The lead says it does not happen either, in one command.
+assert.match(cli('settle','7',id,'declined','No name has two spaces.'),/is complete/);
+const merged=await land('',[7],'',{change:null});
+assert.equal(merged.outcome,'merged',JSON.stringify(merged));
+assert(merged.sends[0].body.includes(note().breaks)); assert(!merged.sends[0].body.includes(made));
+assert(!fs.existsSync(file('decision')),'no owner card');
+same(log().filter(r=>r.action==='serious-declined'),[]);
+same(log().filter(r=>r.action==='change-settle'&&r.finding).map(r=>[r.finding,r.mark,r.trigger]),[[id,'declined',true]]);
+// A reviewer that says it is not really fixed sees when it occurs, and is asked to say so again.
+cli('settle','7',id,'fixed');
+says=(name,brief)=>{ assert(brief.includes(id+': price.py:1 It loses a space. It occurs when: '+note().happens)); assert(brief.includes('fill in happens again'));
+ return {findings:[note({key:id,breaks:'It still does.'})]}; };
+data[7]=pin(commit('price-again',head,{'price.py':"print('a  b')\n"}));
+same((await review()).record.findings.slice(1).map(f=>f.breaks),['It still does.']);
+await reject('',/2-.*-1 is not marked/,[7],'',{change:null});
+""")
+
+    def test_an_answer_that_does_not_say_when_a_finding_occurs_is_turned_back(self):
+        self.journey(r"""
+const {happens,...without}=note({serious:true});
+says=()=>({findings:[without]});
+const one=await review();
+assert.equal(one.outcome,'incomplete'); assert.match(one.summary,new RegExp(first.name+' did not finish'));
+same([one.record.rounds[0].reviewers,one.record.findings],[[],[]]);
+await reject('',new RegExp(first.name+' has not finished'),[7],'',{change:null});
+says=()=>({findings:[{...without,happens}]});
+const two=await review();
+assert.match(two.agents[0].brief,/Answer in this order/); assert.equal(two.outcome,'reviewed');
+same(two.record.findings.map(f=>f.happens),[happens]);
+""")
+
     def test_the_brief_says_which_lines_the_pr_claims(self):
         self.journey(r"""
 const whole=await review();
@@ -1859,6 +1905,19 @@ same(all(add(named,b,{...found,key:'1-astra-1',breaks:'Not fixed.'})).slice(2),[
 same(all(add(later,b,found,{...found,key:'1-astra-1',breaks:'Not fixed.'},{...found,breaks:'New.'})).slice(1),[['2-nova-1',true],['2-nova-2',true],['2-nova-3',false]]);
 """)
 
+    def test_only_an_empty_answer_to_when_it_occurs_drops_a_finding(self):
+        self.check(r"""
+const rows=[{},{happens:''},{happens:' \n'},{happens:'Somebody saves twice.'}].map((extra,i)=>({...found,breaks:'Finding '+i+'.',serious:true,...extra}));
+same(rows.map(R.madeUp),[false,true,true,false]);
+const record=R.replay(intent.repo,7,[{type:'round',...at('a')},{type:'answer',round:1,reviewer:done(a),findings:rows}]);
+same(record.findings.map(f=>[f.id,f.breaks]),[['1-astra-1','Finding 0.'],['1-astra-2','Finding 3.']]);
+same(open(record,'a','text',[a]),['1-astra-1 is not marked','1-astra-2 is not marked']);
+same(R.leftOpen([record]),['Findings nobody marked:','#7 (serious): Finding 0.','#7 (serious): Finding 3.']);
+// It says so later, or takes it back later: what counts once stays.
+const later=R.addReview(record,1,done(a),[{...rows[1],happens:'Somebody saves an empty file.'},{...rows[3],happens:''}]);
+same(later.findings.map(f=>f.breaks),['Finding 0.','Finding 3.','Finding 1.']);
+""")
+
     def test_claimed_lines(self):
         self.check(r"""
 const claims=body=>R.claimedLines(body,7);
@@ -1935,6 +1994,7 @@ const again='This change was reviewed before.', only='Judge only the fixes: this
 const claim='The author says this PR covers', hint='Look at price.py.', last='Last time you said it does not fit:';
 const fixed=[{id:'1-astra-1',...found,serious:true},{id:'1-astra-2',...found,where:'other:2',breaks:'It is slow.'}];
 const full=sent({},[hint]);
+has(full,'happens (what somebody does in normal use so that it occurs)','Empty means dropped','stand-ins','a thing we do not have','a reply nobody has seen');
 has(full,'Seat: Reviewer Astra','Bar: cartwmic/scratch = shared','#7 at h1.','git -C "/a repo" diff f1 h1','line-2: 2. Two.','exclusion-1: None.',
  'principle-1, principle-2: the numbered sections of /rules.md','what would break for a user','one for every key above','Hints from a small model. They may be wrong.\n'+hint);
 lacks(full,again,claim,last,'the ID of a listed finding');

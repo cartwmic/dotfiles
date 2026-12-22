@@ -89,7 +89,7 @@ Every test you keep must pass two imagined edits. Break the behaviour it covers 
 
 A claim of done or passing that comes from an earlier session, another agent or a summary is not proof. Re-prove it on the real path before anything relies on it.
 
-A blocking review finding must identify the violated obligation, supporting evidence and concrete consequence. Reviewers should also identify machinery that can be removed while preserving required behavior. Preferences and hypothetical improvements remain suggestions. Revalidate affected work and preserve applicable evidence.
+Nothing may stop work unless it can happen in normal use and the owner would lose something they notice; one named lead decides. A blocking review finding must identify the violated obligation, supporting evidence and concrete consequence. Reviewers should also identify machinery that can be removed while preserving required behavior. Preferences remain suggestions. Revalidate affected work and preserve applicable evidence.
 
 **Plan from the proof.** Before cutting work into pieces, name what will prove it is done, from the outside. If that proof already exists, as the old system's journeys do for a port, a migration or a rewrite, it is the plan's first piece: run it against the new code, watch it fail, and build until it passes. If none exists, write it first. The pieces are whatever turns it green; none needs its own goal or sign-off. Every plan states what it delivers and its cost in sign-offs, pages and check rounds. Report progress as proof steps passing out of the total, not as activity.
 
