@@ -47,7 +47,10 @@ settings and the seat environment. On personal, coordinator, lead, reviewer and
 computer deny no tool. The work profile keeps the denials it had, listed in
 `work_deny_tool_classes`.
 Scout keeps Bash for searches and must follow its read-only brief. Personal
-scouts also deny questions and push notifications. Builder keeps the running
+scouts also deny questions and push notifications. A tool class with `except`
+blocks its whole MCP server but that one tool: Claude Code gets it as a
+PreToolUse hook, and `scripts/rules.py check` compares the hook's matcher and
+settings and runs its command. Builder keeps the running
 jobs stop hook. Homelab chat keeps its own allowlist. Lead turn-end runs
 from the global settings.
 

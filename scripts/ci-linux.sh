@@ -638,6 +638,9 @@ python3 scripts/ci-par.py \
   tests/warm-chromium \
   tests/spotlight-workshop \
   tests/triaging-automated-review \
+  tests/pr-thread-reply \
+  tests/leaving-pr-comments \
+  tests/council \
   tests/pnpm-store \
   tests/omarchy-remote-unlock \
   tests/reading-review \

@@ -43,7 +43,7 @@ class SeatRules(unittest.TestCase):
         self.need("coordinator", ("lead.md", "vouch verify --json"))
 
     def test_reviewer_knows_how_to_be_a_vouch_reader(self):
-        self.need("reviewer", ("vouch", "never the writer", "file-sha256", "FAIL"))
+        self.need("reviewer", ("vouch", "never the writer", "file-sha256", "`hidden-risk`", "`misleads`", "`note`"))
 
     def test_the_dedupe_pointers_carry_their_rule(self):
         self.need("lead", ("“Parallel work” in `profile-personal.md`",))
