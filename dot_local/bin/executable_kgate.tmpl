@@ -137,7 +137,7 @@ QUOTA_REFUSAL = re.compile(r'^Error from server \(Forbidden\): (?:error when cre
 CACHE_BUSY_S = 10  # a cache_pvc pod Pending this long on the ReadWriteOncePod conflict runs without the cache
 HOLD_QUOTA = "kgate-hold"   # the homelab's `scripts/kgate/hold.sh` holds new jobs with a quota of this name; the wait for it does not count against --wait (Job.hold_s, Job.wait_deadline())
 QUOTA_FIRST_DELAY, QUOTA_MAX_DELAY = 5, 60  # seconds between create retries while the namespace quota is full: 5, 10, 20, 40, 60, 60, ...
-QUEUE_QUOTA_MAX_DELAY = 8   # the same on the homelab, counted from the last ask, where only the first job in the local queue asks. The looks at the queue come before each ask, so 8 keeps two asks within 10 s of each other: a freed place does not stay empty, and no other machine's fresh job gets six tries to its one
+QUEUE_QUOTA_MAX_DELAY = 8   # the same on the homelab, counted from the last ask, where only the first job in the local queue asks: a freed place does not stay empty for a minute
 WAIT_S = 10800  # --wait: with three places, eight full suites of 20 to 30 minutes ahead of a job take about an hour and a quarter
 # What the cluster records when it takes a pod away on purpose (the node autoscaler's consolidation, the taint manager, the scheduler's preemption).
 # Only these events, or the pod's own status saying the same, make kgate rerun a lost pod. An explicit list: the node autoscaler's DisruptionBlocked and the
@@ -2971,9 +2971,6 @@ class Job:
         self.register()  # again, now that the node is known (kgate cancel --list shows it)
         markers, transport = self.execute(tar_bytes)
         seen = markers.seen
-        code, failure = result(markers, transport, self.cut)
-        if not isinstance(failure, Lost) or self.cluster.kind != "kubectl":   # decided, whatever the reads below say; only a pod lost on the second kind of cluster may still be rerun
-            ignore_stops()
         restarted = self.sidecar == "dind" and "running" in seen and self.docker_ended(seen)   # a job whose CMD never started has no daemon death to report
         if self.sidecar and not restarted:   # after a restart the cgroup is the new container's, and its peak says nothing about the job
             self.sidecar_peak()
@@ -2994,8 +2991,15 @@ class Job:
         got = re.fullmatch(r"(hit|miss|none) ([0-9.]+)", seen.get("install", ""))
         if got:   # what the cached npm ci did in the pod (INSTALL_SH): none when the command never ran it
             self.rec["install"], self.rec["install_s"] = got.group(1), float(got.group(2))
-        if failure:
-            raise failure
+        refusal = start_refusal(seen, markers.tail)
+        if refusal:
+            raise Unavailable(refusal + " (CMD not run)")
+        m = re.fullmatch(r"\d+ exit (\d+)", seen.get("end", ""))
+        if "running" not in seen or not m:
+            raise Lost(("CMD ended, but its result did not arrive whole" if ended(seen) else "lost the pod before CMD finished") + " (kubectl exit %d); the result is unknown and the job is not rerun" % transport)
+        code = int(m.group(1))
+        if transport != code and not self.cut:   # a cut stream ends with kubectl terminated: CMD's own end line is the result
+            raise Unavailable("kubectl exited %d but CMD reported %d; not trusted" % (transport, code))
         return code
 
     def end_reason_text(self):
@@ -3147,51 +3151,33 @@ class Job:
 
 def start_refusal(seen, tail):
     """Why the pod did not start CMD, from its marker lines and the last of its output, or None when it does not say. None is not proof that CMD ran: the pod can be lost first."""
-    def failed(marker):
-        return seen[marker][len("FAILED"):].strip() if seen.get(marker, "").startswith("FAILED") else None
+    def failed(marker):   # never empty: the line can be cut off after the word
+        return seen[marker][len("FAILED"):].strip() or marker + " failed" if seen.get(marker, "").startswith("FAILED") else None
     if seen.get("hash", "").startswith("MISMATCH"):
         return "tree hash differs: " + seen["hash"].replace("MISMATCH", "").strip()
-    if failed("image") is not None:
+    if failed("image"):
         return failed("image")
     if not seen and re.search(r'exec: "sh": executable file not found', tail):
         return "image lacks sh; kgate's pod side needs git, tar and sh"
-    if failed("commit") is not None:
+    if failed("commit"):
         return failed("commit")
-    if failed("preflight") is not None:
+    if failed("preflight"):
         return "tool version differs: " + failed("preflight")
     return None
 
 
-def result(markers, transport, cut):
-    """What one finished exec says about CMD: (its exit code, None), or (None, the error that says why there is no exit code to trust)."""
-    seen = markers.seen
-    refusal = start_refusal(seen, markers.tail)
-    if refusal:
-        return None, Unavailable(refusal + " (CMD not run)")
-    if "end" not in seen:
-        return None, Lost("lost the pod before CMD finished (kubectl exit %d); the result is unknown and the job is not rerun" % transport)
-    end = re.fullmatch(r"\d+ exit (\d+)", seen["end"])
-    if not end or "running" not in seen:
-        return None, Unavailable("CMD ended, but its %s line did not arrive whole; its exit code is not trusted" % ("start" if end else "end"))
-    code = int(end.group(1))
-    if transport != code and not cut:   # a cut stream ends with kubectl terminated: CMD's own end line is the result
-        return None, Unavailable("kubectl exited %d but CMD reported %d; not trusted" % (transport, code))
-    return code, None
+def ended(seen):
+    """Whether CMD had ended: the pod side prints these lines only after it, and the stream can be lost between any two of them."""
+    return any(marker in seen for marker in ("peak", "cpu", "clock", "install", "end"))
 
 
 def progress(execs):
     """How far CMD got, from the Markers of every exec of a job that kgate ended itself: the first words of its last line, for a reader who sees only the end of the output.
     Never ran: no exec, or each one said it refused to start CMD. An exec that did not say so may have started it. CMD that ended has no result here: kgate was stopped
-    before it had read all of it, or does not trust it."""
-    if any("end" in m.seen for m in execs):
+    before it had read all of it, lost the rest, or does not trust it."""
+    if any(ended(m.seen) for m in execs):
         return "NO RESULT"
     return "NEVER RAN" if all(start_refusal(m.seen, m.tail) for m in execs) else "DID NOT FINISH"
-
-
-def ignore_stops():
-    """The outcome is decided: no later stop may cut the cleanup, the record or the last line short (children started from here on ignore the signals too)."""
-    for each in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(each, signal.SIG_IGN)
 
 
 def parse_args(argv):
@@ -3999,21 +3985,19 @@ def main(argv):
         raise KeyboardInterrupt(signal.Signals(signum).name, signum)
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
-
     try:
         code, reason, started = UNAVAILABLE, None, False
         try:
             job.register()
             code = job.run()
-            ignore_stops()
             started = True
         except Unavailable as e:
-            ignore_stops()
             reason = str(e)
             code = e.code
             job.note("%s; exit %d, CMD was not run on this Mac" % (reason, code))
         except KeyboardInterrupt as e:
-            ignore_stops()
+            for each in (signal.SIGTERM, signal.SIGINT):   # the job has the stop: no later one may cut the cleanup short (children started from here on ignore them too)
+                signal.signal(each, signal.SIG_IGN)
             by = e.args[0] if e.args else "SIGINT"
             if by == "SIGTERM" and os.path.exists(job.cancel_marker):
                 reason = CANCELLED
@@ -4023,7 +4007,6 @@ def main(argv):
             job.note(reason)
             code = 128 + (e.args[1] if len(e.args) > 1 else signal.SIGINT)
         except Exception as e:  # a bug in kgate itself must not turn into a Mac run or a silent pass
-            ignore_stops()
             reason = "kgate error: %s: %s" % (type(e).__name__, e)
             job.note(reason)
         finally:
