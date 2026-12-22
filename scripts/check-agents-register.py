@@ -752,7 +752,7 @@ def build_ctx(args, excluded_k8s=()):
     seats = read_json(args.seats, "seats.json")
     if not isinstance(seats, dict) or not isinstance(seats.get("seats"), dict) or not seats["seats"]:
         raise InputError("seats.json: no `seats` object")
-    ctx["seats"] = set(seats["seats"])
+    ctx["seats"] = {*seats["seats"], *seats.get("helper_settings", {})}
     ctx["k8s_dirs"] = tree_k8s_dirs(args.k8s_dir) if args.k8s_dir else list(pinned.get("k8s_steward_dirs", []))
     ctx["k8s_workloads"] = tree_k8s_workloads(args.k8s_dir, excluded_k8s) if args.k8s_dir else dict(pinned.get("k8s_workloads", {}))
     ctx["lead_types"] = tree_lead_types(args.leads_dir) if args.leads_dir else dict(pinned.get("lead_types", {}))

@@ -166,11 +166,14 @@ function adapterIn(policy: Policy | null, harness: string | null): Adapter | nul
   return a && typeof a === "object" ? (a as Adapter) : null;
 }
 
+// Every row that can have an instance: the roles, and builder and scout, which are model settings. Mirrors rows_of in seat-models.
+function rowsOf(policy: Policy | null): [string, any][] {
+  return [policy?.seats, policy?.helper_settings].flatMap(rows => rows && typeof rows === "object" ? Object.entries(rows) : []);
+}
+
 // The seats that have a Claude Code seat file: the only names a seat-<name> instance may use. A missing policy gives none. Mirrors claude_seat_names.
 function claudeSeatNamesIn(policy: Policy | null): string[] {
-  const seats = policy?.seats;
-  if (!seats || typeof seats !== "object") return [];
-  return Object.entries(seats)
+  return rowsOf(policy)
     .filter(([, d]: [string, any]) => !!d && typeof d === "object" && !("variant_of" in d) && (d.harnesses?.claude?.seat_file ?? true) !== false)
     .map(([name]) => name);
 }
@@ -188,9 +191,7 @@ const NOT_A_ROUTE = "which is not a route (retired, its harness is disabled, or 
 
 // The seats a generated instance is made for. Mirrors generated_seat_names.
 function generatedSeatNamesIn(policy: Policy | null): string[] {
-  const seats = policy?.seats;
-  if (!seats || typeof seats !== "object") return [];
-  return Object.entries(seats)
+  return rowsOf(policy)
     .filter(([name, d]: [string, any]) => !!d && typeof d === "object" && !("variant_of" in d)
       && GENERATED_CAPABILITIES.includes(d.capability) && (name !== "computer" || process.platform === "darwin" || process.platform === "linux"))
     .map(([name]) => name);
