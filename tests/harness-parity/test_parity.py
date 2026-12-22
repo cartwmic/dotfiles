@@ -347,7 +347,7 @@ class Home:
         config = path.with_name("config.toml")
         with config.open("w") as stream:
             for event, groups in json.loads(path.read_bytes())["hooks"].items():
-                name = {"PreToolUse": "pre_tool_use", "Stop": "stop"}[event]
+                name = hp.codex_trust_event(event)
                 for i, group in enumerate(groups):
                     for j, _ in enumerate(group["hooks"]):
                         stream.write(f'[hooks.state."{path}:{name}:{i}:{j}"]\ntrusted_hash = "sha256:fixture"\n')
@@ -798,6 +798,25 @@ class Installation(unittest.TestCase):
         self.assertNotIn("hidden-", json.dumps(row))
         self.assertEqual({f["item"] for f in row["failures"] if f["kind"] == "hook-file"}, set(files))
         self.assertIn(("pi", "browse-only"), [(f["harness"], f["item"]) for f in row["failures"]])
+
+    def test_codex_user_prompt_submit_requires_its_own_trust_record(self):
+        source = self.private_source("prompt-hook")
+        home = self.scratch_home(source=source)
+        home.install("skills")
+        modifier = source / "dot_codex/modify_hooks.json.tmpl"
+        extra = '.hooks.UserPromptSubmit = [{hooks: [{type: "command", command: "true"}]}]'
+        modifier.write_text(f"(\n{modifier.read_text()}\n) | jq '{extra}'\n")
+        path = home.home / ".codex/hooks.json"
+        path.write_text(home.run(["jq", extra], path.read_text()))
+        config = path.with_name("config.toml")
+        original = config.read_text()
+        config.write_text(original + f'[hooks.state."{path}:user_prompt_submit:0:0"]\ntrusted_hash = "sha256:prompt"\n')
+        self.assertEqual(self.check_live(home, 0)["failures"], [])
+        config.write_text(original)
+        result = home.live(home.home / "missing-prompt-trust.jsonl")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual([(f["kind"], f["item"]) for f in json.loads(result.stdout)["failures"]],
+                         [("hook-trust", "UserPromptSubmit")])
 
     def test_codex_trust_is_at_the_installed_position(self):
         home = self.homes[WORK, "skills"]

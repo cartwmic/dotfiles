@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -665,6 +666,11 @@ def normalized(groups):
             for event, entries in groups.items() if isinstance(entries, list) and entries}
 
 
+def codex_trust_event(event):
+    """Codex stores PascalCase hook events as snake_case in hooks.state."""
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", event).lower()
+
+
 def codex_trust(home):
     # Codex computes the hashes itself. Check for trust records in place, never start its server.
     try:
@@ -714,7 +720,7 @@ def check_wiring(home, profile, harness, script, scripts, guards):
                 drift = True
                 continue
             if harness == "codex":
-                name = {"PreToolUse": "pre_tool_use", "Stop": "stop"}[event]
+                name = codex_trust_event(event)
                 for index in range(len(group["hooks"])):
                     if f"{path}:{name}:{entries.index(group)}:{index}" not in trust:
                         yield failure("hook-trust", profile, harness, event, "missing Codex trust entry")
