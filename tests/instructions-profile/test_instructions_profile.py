@@ -39,7 +39,7 @@ SEAT_ROWS = {
         "| Computer use | Sonnet 5.5 high, Claude Code (claude-sonnet-5-5) |",
     ),
 }
-BUILDER_RULE = "- The builder executes a plan on its seat model (`seat-models get builder`); there is no larger builder fallback. Opus coordinates, plans, synthesizes swarms and reviews; it does not build."
+BUILDER_RULE = "- A helper that builds runs on the builder model setting (`seat-models get builder`). No model is barred from building, Opus included."
 MAIN_RULE = ("- The `main` seat in the file is the model my own main session is meant to run. The harness defaults (Claude Code, Pi) are set separately; "
              "the file does not switch them.")
 OLD_MAIN_RULE = "Sessions I open myself are not covered by this table."
@@ -348,6 +348,7 @@ class InstructionProfileTests(unittest.TestCase):
                     self.assertNotIn(gone, text)
                 self.assertNotIn("Sonnet 5.5 high for anything long", text)
                 self.assertEqual(text.count(BUILDER_RULE), 1)
+                self.assertNotIn("it does not build", text)  # the owner dropped the rule that Opus may not build
                 self.assertNotIn("| Browser work |", text)
                 self.assertNotIn("Terra", text)
                 self.assertEqual(text.count(CLI_PROXY_LINE), 1)

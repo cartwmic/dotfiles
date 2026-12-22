@@ -114,6 +114,15 @@ async function sendOnce(run: OwnerRunner, threadId: string, message: string, max
   return { ok: true, detail: "", firstLine: "" };
 }
 
+/** Gives a saved thread this model for its next turns: T3 continues a thread on the model it started with. `detail` says why it failed. */
+export function setThreadModel(run: OwnerRunner, threadId: string, to: { instanceId: string; model: string; options: { id: string; value: string | boolean }[] }): Promise<{ ok: boolean; detail: string }> {
+  const options = to.options.flatMap((o) => ["--option", `${o.id}=${o.value}`]);
+  const args = ["thread", "configure", threadId, "--provider", to.instanceId, "--model", to.model, ...options];
+  return run(t3Bin(), args, { timeout: DIRECT_TIMEOUT_MS }).then((res) =>
+    res.code === 0 ? { ok: true, detail: "" } : { ok: false, detail: `t3 exit ${res.code}: ${String(res.stderr).trim().split("\n")[0].slice(0, 200)}` },
+  );
+}
+
 /** The id t3 suggests in its error (`Did you mean \`mcp:<id>\`?`), or "" when there is none, it equals `threadId`, or it does not look like a thread id. */
 function suggestedThreadId(firstLine: string, threadId: string): string {
   const m = /Did you mean `([^`]+)`\?/.exec(firstLine);

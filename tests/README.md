@@ -139,7 +139,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/pi-patches/` | The Pi patch scripts: select, apply, refresh and verify, and the version-specific patches. |
 | `tests/pi-settings-modify/` | dot_pi/private_agent/modify_private_settings.json.tmpl merges the Pi settings this repository wants into the live ~/.pi/agent/settings.json and keeps everything Pi writes. |
 | `tests/pi-settings-render/` | Render dot_pi/private_agent/private_models.json.tmpl with the real chezmoi and a stand-in op. |
-| `tests/plan-record/` | `plan-record`, against a scratch T3 store: a complete record passes with its summary line; a message with no answer, a missing list, an item the page does not show and a store that cannot be read are each refused; no message text in the log. The cards it guards are in `tests/t3-workflows/test_decision_cli.py`. |
+| `tests/plan-record/` | `plan-record`, against a scratch T3 store: a complete record passes with its summary line; a message with no answer, a missing list, an item the page does not show and a store that cannot be read are each refused; no message text in the log. The cards and requests it guards are in `tests/t3-workflows/test_decision_cli.py`. |
 | `tests/plane-page/` | The `plane` MCP server reaches every personal harness and no work, termux or container one. |
 | `tests/plane-sync/` | `plane-sync`, against fake Plane, `gh` and TickTick: the engine and its runs, the TickTick adapter, personal-only isolation, read-only upstream, the log probe, the timer gate and the `schedule-approvals.yaml` reader. |
 | `tests/pnpm-store/` | pnpm's store directory on the Workshop volume. |
@@ -176,7 +176,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/standing-reminder/` | The standing-reminder Pi extension (behaviour is in its README). |
 | `tests/steward-checks/` | TypeScript tests for the steward burn-rate and burn-check scripts. |
 | `tests/steward-checks-audit/` | The audit-1116 scripts under dot_local/share/steward-checks/audit-1116 run, on a fixture home, and print what they should. |
-| `tests/stop-running-jobs/` | The builder seat's Stop hook (dot_local/share/agent-harness/hooks/stop_running_jobs.py) and its place in the seat file. |
+| `tests/stop-running-jobs/` | The Stop hook in the builder settings (dot_local/share/agent-harness/hooks/stop_running_jobs.py) and its place in the seat file. |
 | `tests/suite-receipt/` | `suite-receipt`, which skips a suite that already passed for the same tree. |
 | `tests/support/` | Shared test helpers (`source_tree.py`, `gitcopy.py`, ...) and their own tests. |
 | `tests/sync-harness-skills/` | apply_harness_config.sh links canonical skills first, and a canonical skill wins a name collision with an external one. |

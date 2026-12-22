@@ -30,8 +30,10 @@
 {{-   $keep := list "correcting-repeated-mistakes" "designing-the-smallest-version" "hindsight-memory" "no-ai-slop" "research-method" -}}
 {{-   $_ := set $policy.seats .seat (dict "instructions" "worker" "deny_tool_classes" (list "artifact" "unused_orchestration") "skills" (dict "keep" $keep)) -}}
 {{- end -}}
-{{- if not (hasKey $policy.seats .seat) -}}{{ fail (printf "fleet_seat: unknown seat %q" .seat) }}{{- end -}}
-{{- $def := get $policy.seats .seat -}}
+{{- /* helper_settings (builder, scout) are model settings, not roles: they have a settings file and a model row, and no playbook. */ -}}
+{{- $defs := merge (dict) $policy.seats $policy.helper_settings -}}
+{{- if not (hasKey $defs .seat) -}}{{ fail (printf "fleet_seat: unknown seat %q" .seat) }}{{- end -}}
+{{- $def := get $defs .seat -}}
 {{- if or (hasKey $def "variant_of") (not (dig "harnesses" "claude" "seat_file" true $def)) -}}{{ fail (printf "fleet_seat: seat %q has no Claude Code seat file" .seat) }}{{- end -}}
 {{- $denyClasses := $def.deny_tool_classes -}}
 {{- $keep := $def.skills.keep -}}

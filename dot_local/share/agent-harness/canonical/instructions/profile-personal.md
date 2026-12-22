@@ -24,13 +24,13 @@ In Main (the Antigravity chat thread), for any inbox, status or check-in questio
 
 ## Agent seats and models
 
-Each agent seat has a model and a per-seat playbook in `~/.local/share/agent-harness/seats/<seat>.md`.
+Each agent role (main, coordinator, lead, reviewer, computer) has a model and a playbook in `~/.local/share/agent-harness/seats/<seat>.md`. Builder and scout are model settings for helpers: they have a model and no playbook.
 
 The seat models live in `~/.config/agent-harness/seat-models.json`. Read them with `seat-models show` (the table) or `seat-models get <seat>`. Never copy a model id into a rule, a brief or a reply from memory. If the file is missing, ask the lead or coordinator.
 
 - Always prefer Claude Code Anthropic models first before using any Anthropic models via Antigravity.
 - Every brief's first line names the seat and the model.
-- The builder executes a plan on its seat model (`seat-models get builder`); there is no larger builder fallback. Opus coordinates, plans, synthesizes swarms and reviews; it does not build.
+- A helper that builds runs on the builder model setting (`seat-models get builder`). No model is barred from building, Opus included.
 - Computer use runs through my cli proxy, like the other seats.
 - A scout is for wide reading and searching that needs no judgment. It reports what it found and changes nothing.
 - The `main` seat in the file is the model my own main session is meant to run. The harness defaults (Claude Code, Pi) are set separately; the file does not switch them.
