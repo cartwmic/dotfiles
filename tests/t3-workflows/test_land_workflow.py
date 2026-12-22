@@ -35,7 +35,9 @@ copy(path.join(repoRoot,'tests/t3-workflows/land_backend.py'),path.join(ghDirFor
 for (const name of ['t3','plane-item']) copy(path.join(repoRoot,'tests/t3-workflows/land_backend.py'),path.join(bin,name));
 for (const name of ['comment-sync','change','land','public-text-check','ci-main-status','agent-refuse']) copy(path.join(repoRoot,'dot_local/bin/executable_'+name),path.join(bin,name));
 for (const name of ['change','agent_check','design-principles.md']) fs.cpSync(path.join(harnessDir,name),path.join(installed,name),{recursive:true});
-for (const name of ['hooks/pr_plane_key.py','seats/load-bars.ts','public-text-classes.json']) copy(path.join(harnessDir,name),path.join(installed,name));
+for (const name of ['hooks/pr_plane_key.py','seats/load-bars.ts']) copy(path.join(harnessDir,name),path.join(installed,name));
+// the personal render of the table: every class, so only the template marks go
+fs.writeFileSync(path.join(installed,'public-text-classes.json'),fs.readFileSync(path.join(harnessDir,'public-text-classes.json.tmpl'),'utf8').replace(/\{\{.*?\}\}/g,''));
 copy(path.join(wfDir,'decision.ts'),path.join(scratchHome,'.t3/workflows/decision.ts'));
 for (const name of ['land-evidence.py','land-flag.py']) copy(path.join(harnessDir,'workflow_clients',name),path.join(clients,name));
 Object.assign(process.env,{PATH:bin+':'+ghDirForLand+':'+process.env.PATH,

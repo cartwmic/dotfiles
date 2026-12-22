@@ -63,7 +63,7 @@ def without_guard(settings):
             else:
                 del settings["hooks"]["Stop"]
     pre = [g for g in settings.get("hooks", {}).get("PreToolUse", [])
-           if not any("refuse_pattern_kill.py" in h.get("command", "") or "shartifact_vouch_gate.py" in h.get("command", "") or "browse_only_hook.py" in h.get("command", "") for h in g.get("hooks", []))]
+           if not any("refuse_pattern_kill.py" in h.get("command", "") or "shartifact_vouch_gate.py" in h.get("command", "") or "t3_text_gate.py" in h.get("command", "") or "browse_only_hook.py" in h.get("command", "") for h in g.get("hooks", []))]
     prompt = settings.get("hooks", {}).get("UserPromptSubmit", [])
     if "hooks" in settings:
         if prompt:

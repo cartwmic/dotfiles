@@ -137,6 +137,10 @@ VOUCH_WANT=false
 SHARTIFACT_VOUCH_MCP_COMMAND='g="$HOME/.local/share/agent-harness/hooks/shartifact_vouch_gate.py"; [ -r "$g" ] || { echo "shartifact-vouch gate: $g is missing, so this shartifacts or Plane page write is refused: apply the dotfiles" >&2; exit 2; }; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0'
 SHARTIFACT_VOUCH_BASH_COMMAND='g="$HOME/.local/share/agent-harness/hooks/shartifact_vouch_gate.py"; if [ ! -r "$g" ]; then echo "shartifact-vouch gate: $g is missing, so raw shartifacts writes are not checked" >&2; exit 0; fi; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0'
 SHARTIFACT_VOUCH_MARKER='hooks/shartifact_vouch_gate.py'
+{{- if eq .profile "personal" }}
+# Personal profile only: hooks/t3_text_gate.py checks the public text in T3's own pull request and issue tools (.chezmoitemplates/t3_text_tools) before a call is sent.
+T3_TEXT_COMMAND={{ includeTemplate "shquote" (includeTemplate "t3_text_gate_command" (dict "harness" "claude")) }}
+{{- end }}
 
 {{- $container := includeTemplate "container" . | fromJson }}
 {{ if or $container.enabled (eq (includeTemplate "hub" .) "on") -}}
@@ -183,7 +187,7 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
   --argjson leadwant "$LEAD_STOP_WANT" --arg leadcmd "$LEAD_STOP_COMMAND" --arg leadmarker "$LEAD_STOP_MARKER" \
   --argjson acwant "$AGENT_CHECK_STOP_WANT" --arg accmd "$AGENT_CHECK_STOP_COMMAND" --arg acmarker "$AGENT_CHECK_STOP_MARKER" \
   --argjson svwant "$VOUCH_WANT" \
-  --arg svmcpcmd "$SHARTIFACT_VOUCH_MCP_COMMAND" --arg svbashcmd "$SHARTIFACT_VOUCH_BASH_COMMAND" --arg svmarker "$SHARTIFACT_VOUCH_MARKER" '
+  --arg svmcpcmd "$SHARTIFACT_VOUCH_MCP_COMMAND" --arg svbashcmd "$SHARTIFACT_VOUCH_BASH_COMMAND" --arg svmarker "$SHARTIFACT_VOUCH_MARKER" {{ if eq .profile "personal" }}--arg t3textcmd "$T3_TEXT_COMMAND" {{ end }}'
   def ours: (.command? // "") | contains($marker);
   def count_ours: [.hooks.SessionStart[]?.hooks[]? | select(ours)] | length;
   def strip_ours:
@@ -286,7 +290,7 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
     | (if $leadwant then .hooks.Stop = ((.hooks.Stop // []) + [{hooks: [{type: "command", command: $leadcmd}]}]) else . end)
     | (if $acwant then .hooks.Stop = ((.hooks.Stop // []) + [{hooks: [{type: "command", command: $accmd}]}]) else . end);
   # Remove retired handlers even when they share a group with user hooks.
-  def cs_ours: (.command? // "") | (test("hooks/comment_sync_(gate|inject)[.]py") or contains($svmarker));
+  def cs_ours: (.command? // "") | (test("hooks/comment_sync_(gate|inject)[.]py") or contains($svmarker){{ if eq .profile "personal" }} or contains("hooks/t3_text_gate.py"){{ end }});
   def cs_group_has: type == "object" and (.hooks // [] | any(cs_ours));
   def cs_strip($event):
     if (.hooks[$event] | type) == "array" and (.hooks[$event] | any(cs_group_has)) then
@@ -301,6 +305,10 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
     if $svwant then
         .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page", hooks: [{type: "command", command: $svmcpcmd}]}, {matcher: "Bash|Write|Edit|NotebookEdit", hooks: [{type: "command", command: $svbashcmd}]}])
       else . end;
+{{- if eq .profile "personal" }}
+  def ensure_t3_text:
+    .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "^mcp__t3[-_]code__({{ includeTemplate "t3_text_tools" . }})$", hooks: [{type: "command", command: $t3textcmd, timeout: 60}]}]);
+{{- end }}
   def ensure_hub:
     if $hubwant then
       .env.ANTHROPIC_BASE_URL = $huburl | .apiKeyHelper = $hubhelper
@@ -340,4 +348,7 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
   | ensure_browse
   | ensure_lead_stop
   | ensure_vouch
+{{- if eq .profile "personal" }}
+  | ensure_t3_text
+{{- end }}
 '

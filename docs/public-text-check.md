@@ -11,14 +11,29 @@
 | `issue-open` (also `--dry-run`) | title and expanded description | `dot_local/bin/executable_issue-open` |
 | `pr-body-check REPO PR` (the merge form) | the description, title and commit messages of the PR as it stands | `dot_local/bin/executable_pr-body-check.tmpl` |
 | Bash hook: `gh pr comment`, `gh issue comment`, `gh pr review` with a body | comment text must be checked earlier in the same `&&` list, and the post must run on the check's success (not after `!`, `||`, `;`, `&` or a pipe) | `dot_local/share/agent-harness/hooks/bash_rules.py` (`public_comment_rule`) |
+| T3's own pull request and issue tools (personal profile) | title, body and review comments, by a hook before the call is sent | `dot_local/share/agent-harness/hooks/t3_text_gate.py` |
 
 The gh wrapper (`scripts/gh-wrapper`) already reads every gh text path, but the agent pod does not install it, so the checks sit at the doors an agent passes here.
 
 Not covered: the direct forms the hook still accepts for a pull request, `pr-body-check --body-file F [--title T] && gh pr create|edit ...`, `pr-body-check --title T && gh pr edit N --title T` and a `gh api` PATCH of a title (`pr-open` is the checked path, and it needs a body file, so a title-only rename has no checked path; the merge form reads the title afterwards); `gh api` comment posts, `gh issue edit` or `close --comment`, `gh pr merge --body/--subject`, bodies on stdin, and a `git commit` made after the last `pr-open` and before the merge form (the merge form reads the commits again). The old text in `main` is not rewritten.
 
+## T3's own tools
+
+T3's server posts these texts itself, so no command on this machine sees them. A hook in Claude Code, Codex, Cursor and Pi reads the call first: `pull_request_create`, `pull_request_update`, `pull_request_respond`, `pull_request_review`, `create_issue` and `comment_on_issue`. Every other tool call is left alone, and so is a call to one of these that carries no text. A hit is refused with the field, the line in it and the class.
+
+The repository is the one the call names, else the git remote of the working folder. When it cannot be told, the text is checked as public. If the check breaks, is missing or takes over 25 seconds, a call that carries text is refused and the message says what broke.
+
+Off switch: start the harness with `T3_TEXT_LEAK_OFF="reason"`. Each call it lets through is logged. `PUBLIC_TEXT_SKIP` has no effect here. For a false hit, post the text with `pr-open`, `issue-open` or `gh`, where it works.
+
+Log: one row per call in `~/.local/state/agent-harness/guard.jsonl` with rule `t3-text-leak` and action `allow`, `refuse`, `error` or `off`. Two false refusals are the number that changes course: fix the pattern, or switch the check off.
+
+To add another check of the same text, write `hooks/t3_text_NAME.py` and add NAME to `CHECKS` in `t3_text_gate.py`, whose header has the contract.
+
+Not covered: Antigravity, which has no hook for MCP tools; the messages of the commits that `pull_request_create` pushes; T3's feedback tool; a call made by T3 itself or from its own screens.
+
 ## The classes
 
-One table: `dot_local/share/agent-harness/public-text-classes.json`, installed at `~/.local/share/agent-harness/public-text-classes.json` (`PUBLIC_TEXT_CLASSES_FILE` names another). Key `classes`; each row has `name`, `pattern` and optionally `surfaces` (`title`, `body`, `commit`; none means all three). Every pattern is in the subset that JavaScript (flags `iu`) and Python share, runs on one line at a time, and a test compiles each one in node. A comment is read with the rules of a body. The classes go beyond a plain list of paths: `runner log line` (a `kgate` log line in a body) is there because such lines carry pod names, and they are not meant to be public.
+One table: `dot_local/share/agent-harness/public-text-classes.json.tmpl`, installed at `~/.local/share/agent-harness/public-text-classes.json` (`PUBLIC_TEXT_CLASSES_FILE` names another). Key `classes`; each row has `name`, `pattern` and optionally `surfaces` (`title`, `body`, `commit`; none means all three). Every pattern is in the subset that JavaScript (flags `iu`) and Python share, runs on one line at a time, and a test compiles each one in node. A comment is read with the rules of a body. The classes go beyond a plain list of paths: `runner log line` (a `kgate` log line in a body) is there because such lines carry pod names, and they are not meant to be public. `key or token` (personal profile only) knows the shapes of GitHub, AWS, Anthropic, OpenAI, Slack, Google, GitLab and 1Password service tokens and of private key blocks, each with a length.
 
 What a class lets pass on purpose: a placeholder user name in a home path (alice, bob, you, user, username, example, me, name); in the email class `git@`, an `@address` placeholder, `@example.`, `@users.noreply.github.com` and `@anthropic.com` (the attribution lines); in the runner-log class `user@address`.
 

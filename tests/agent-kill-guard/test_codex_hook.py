@@ -39,6 +39,10 @@ STOP_COMMAND = (ROOT / ".chezmoitemplates/codex_agent_check_stop_command").read_
 STOP_GROUP = {"hooks": [{"type": "command", "command": STOP_COMMAND, "timeout": 60}]}  # the personal profile's agent-check Stop group
 GATE_COMMAND = (ROOT / ".chezmoitemplates/codex_vouch_command").read_text()
 GATE_GROUP = {"matcher": "^(Bash|mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page)$", "hooks": [{"type": "command", "command": GATE_COMMAND, "timeout": 90}]}
+with tempfile.TemporaryDirectory() as _home:  # the check of public text in T3's own tools (tests/t3-text-gate covers it)
+    T3_TEXT_COMMAND = subprocess.run(["chezmoi", "--source", str(source_slice.source_for('{{ includeTemplate "t3_text_gate_command" . }}')), "execute-template"], input='{{ includeTemplate "t3_text_gate_command" (dict "harness" "codex") }}',
+                                     capture_output=True, text=True, check=True, env=dict(os.environ, HOME=_home)).stdout
+T3_TEXT_GROUP = {"matcher": "^mcp__t3[-_]code__(%s)$" % (ROOT / ".chezmoitemplates/t3_text_tools").read_text(), "hooks": [{"type": "command", "command": T3_TEXT_COMMAND, "timeout": 60}]}
 OWNER_GROUP = {"matcher": "^Bash$", "hooks": [{"type": "command", "command": "echo someone-elses-hook", "timeout": 5}]}
 OURS = {"matcher": "^Bash$", "hooks": [{"type": "command", "command": COMMAND, "timeout": 20}]}
 PERSONAL_HUB = {"profile": "personal", "hub": {"enabled": True}, "t3Hub": {"enabled": False}}
@@ -51,8 +55,8 @@ def stop_groups(profile):
 
 
 def adapter_pre(profile):
-    """The adapter's PreToolUse group the personal profile appends after the guard's; the work profile gets none."""
-    return [GATE_GROUP] if profile == "personal" else []
+    """The PreToolUse groups the personal profile appends after the guard's; the work profile gets none."""
+    return [GATE_GROUP, T3_TEXT_GROUP] if profile == "personal" else []
 
 
 _RENDER_CACHE = {}
@@ -333,7 +337,7 @@ class Trust(unittest.TestCase):
         self.assertEqual(after["hooks"]["state"], before["hooks"]["state"])
         self.assertEqual(self.trust("--check").returncode, 0)
         groups = json.loads((self.home / "hooks.json").read_text())["hooks"]["PreToolUse"]
-        self.assertEqual(groups, [OWNER_GROUP, OURS, GATE_GROUP])
+        self.assertEqual(groups, [OWNER_GROUP, OURS, GATE_GROUP, T3_TEXT_GROUP])
 
     def test_a_hooks_json_without_our_hook_is_a_loud_failure_not_a_silent_one(self):
         (self.home / "config.toml").write_text(modify(self.config_script, 'model = "x"\n'))
@@ -435,7 +439,8 @@ for line in sys.stdin:
                 "currentHash": "h", "trustStatus": "trusted"}
         stop = dict(hook, command=os.environ.get("STOP_COMMAND", ""), eventName="stop", key="k2")
         gate = dict(hook, command=os.environ.get("GATE_COMMAND", ""), key="k3")
-        result = {"data": [{"hooks": [hook, stop, gate]}]}
+        t3_text = dict(gate, command=os.environ.get("T3_TEXT_COMMAND", ""), key="k4")
+        result = {"data": [{"hooks": [hook, stop, gate, t3_text]}]}
     else:
         result = {}
     print(json.dumps({"id": msg["id"], "result": result}), flush=True)
@@ -457,7 +462,7 @@ class Wrapper(unittest.TestCase):
         self.wrapper = self.home / "wrapper.sh"
         self.wrapper.write_text(self.script)
         self.fake = self.home / "fake-codex"
-        self.env = dict(os.environ, HOME=str(self.home), GUARD_COMMAND=COMMAND, STOP_COMMAND=STOP_COMMAND, GATE_COMMAND=GATE_COMMAND)
+        self.env = dict(os.environ, HOME=str(self.home), GUARD_COMMAND=COMMAND, STOP_COMMAND=STOP_COMMAND, GATE_COMMAND=GATE_COMMAND, T3_TEXT_COMMAND=T3_TEXT_COMMAND)
 
     def tearDown(self):
         shutil.rmtree(self.home, ignore_errors=True)
@@ -487,7 +492,8 @@ class Wrapper(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("ERROR", r.stdout)
         self.assertIn("Codex guard hook trusted", r.stdout)
-        self.assertIn("Codex agent-check Stop hook trusted", r.stdout)  # personal: both are confirmed
+        self.assertIn("Codex agent-check Stop hook trusted", r.stdout)  # personal: all are confirmed
+        self.assertIn("Codex T3 text gate hook trusted", r.stdout)
 
     def test_the_work_wrapper_has_no_stop_hook_step_at_all(self):
         work = render(WRAPPER_TMPL, WORK)
@@ -496,7 +502,7 @@ class Wrapper(unittest.TestCase):
         self.assertIn("codex_trust_stop_hook.py", self.script)
 
     def test_a_missing_stop_hook_fails_the_wrapper_loudly_but_the_guard_is_still_confirmed_first(self):
-        r = self.run_wrapper(FAKE_TRUSTED.replace('[hook, stop, gate]', '[hook, gate]'))
+        r = self.run_wrapper(FAKE_TRUSTED.replace('[hook, stop, gate, t3_text]', '[hook, gate, t3_text]'))
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("Codex guard hook trusted", r.stdout)  # the guard step ran and passed before the Stop step failed
         self.assertIn("no agent-check Stop hook", r.stdout)

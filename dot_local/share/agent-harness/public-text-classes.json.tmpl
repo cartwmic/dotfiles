@@ -38,6 +38,10 @@
     {
       "name": "email address or secret reference",
       "pattern": "\\bop://[A-Za-z0-9_-]+/\\S|\\b(?!git@)[\\w.+-]+@(?!address\\b|example\\.|users\\.noreply\\.github\\.com\\b|anthropic\\.com\\b)[\\w-]+\\.[\\w.-]+\\b"
-    }
+    }{{ if eq .profile "personal" }},
+    {
+      "name": "key or token",
+      "pattern": "\\b(?:gh[pousr]_[a-z0-9]{36,}|github_pat_[a-z0-9_]{60,}|(?:AKIA|ASIA)[A-Z0-9]{16}\\b|sk-(?:ant|proj|svcacct|admin)-[a-z0-9_-]{32,}|sk-[a-z0-9]{48}\\b|xox[abeoprs]-[a-z0-9-]{24,}|xapp-\\d-[a-z0-9-]{24,}|AIza[a-z0-9_-]{35}|glpat-[a-z0-9_-]{20,}|ops_eyJ[a-z0-9+/=_-]{60,})|-----BEGIN (?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?-----"
+    }{{ end }}
   ]
 }

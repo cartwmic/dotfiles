@@ -19,7 +19,10 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/bin/executable_public-text-check"
 sys.path.insert(0, str(ROOT / "tests/support"))
 import inproc  # noqa: E402  the first run of the script is a real start, later runs in this process as `python script` (tests/support/inproc.py)
-TABLE = ROOT / "dot_local/share/agent-harness/public-text-classes.json"
+import public_text_table  # noqa: E402
+TABLE_DIR = tempfile.TemporaryDirectory(prefix="public-text-table-")
+TABLE = Path(TABLE_DIR.name) / "public-text-classes.json"
+TABLE.write_text(public_text_table.render())  # the personal render: every class
 
 FAKE_GH = r'''#!/usr/bin/env python3
 import json, os, sys
@@ -48,6 +51,7 @@ SAMPLES = {
     "session folder": "saved under .t3/scratch/2026-01-01-demo-ab12cd34",
     "ledger or rule id": "approved in decision #1234",
     "email address or secret reference": "fetch op://vault/item/field",
+    "key or token": "the token is ghp_" + "aB3" * 12,
     "owner name": "Pat Example said yes",
 }
 
@@ -62,7 +66,19 @@ MORE = [
     ("session folder", "~/.claude/projects/-home-pat-demo"), ("session folder", "~/.local/share/coordinator/state"), ("session folder", "workstreams/some-sweep"),
     ("ledger or rule id", "rule 0a1b2c3d says no"), ("ledger or rule id", "see Ask #4321"), ("ledger or rule id", "Retro #12"),
     ("email address or secret reference", "write to pat@corp.test"), ("email address or secret reference", "op://vault/item"),
+    # Made-up keys, put together here so that no scanner sees one in the repository.
+    *(("key or token", key) for key in (
+        *("gh%s_" % kind + "aB3" * 12 for kind in "opusr"), "github_pat_" + "aB3_" * 20,
+        "AKIA" + "ABCD2345" * 2, "ASIA" + "ABCD2345" * 2,
+        *("sk-%s-" % kind + "aB3_-" * 8 for kind in ("ant", "proj", "svcacct", "admin")), "sk-" + "aB3d" * 12,
+        *("xox%s-" % kind + "123456789012-abcDEF" * 2 for kind in "abeoprs"), "xapp-1-" + "A1B2C3" * 5,
+        "AIza" + "aB3_-" * 7, "glpat-" + "aB3_-" * 4, "ops_eyJ" + "aB3d" * 20,
+        *("-----BEGIN %sPRIVATE KEY%s-----" % ends for ends in (("", ""), ("RSA ", ""), ("OPENSSH ", ""), ("EC ", ""), ("PGP ", " BLOCK"))))),
 ]
+# Text that looks a little like a key and is not one.
+NOT_KEYS = ["ghp_ is the prefix of a classic token", "github_pat_ tokens", "the AKIA prefix", "sk-ant-api03 keys", "sk-learn-like-names-are-fine", "a risk-ant-colony", "xoxb-token", "glpat-example",
+            "AIza keys", "ops_eyJ starts one", "BEGIN PRIVATE KEY", "-----BEGIN CERTIFICATE-----", "-----BEGIN PUBLIC KEY-----", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "asiapacificregionaldata", "desk-" + "abcd" * 12]
 
 
 class PublicTextCheck(unittest.TestCase):
@@ -100,7 +116,7 @@ class PublicTextCheck(unittest.TestCase):
                 result = self.run_check(*self.body("first line is clean\n" + sample + "\n"))
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn("body:2: " + name, result.stderr)
-                for piece in ("/home/someone", "10.0.0.9", "internal.example", "0a1b2c3d4", "kgate[", "user agent", "2026-01-01", "#1234", "op://", "Pat Example"):
+                for piece in ("/home/someone", "10.0.0.9", "internal.example", "0a1b2c3d4", "kgate[", "user agent", "2026-01-01", "#1234", "op://", "ghp_", "Pat Example"):
                     self.assertNotIn(piece, result.stdout + result.stderr)
                 (rec,) = self.records()[-1:]
                 self.assertEqual((rec["outcome"], rec["exit"]), ("refused", 1))
@@ -128,6 +144,15 @@ class PublicTextCheck(unittest.TestCase):
         import re
         py = [[bool(re.compile(r["pattern"], re.M | re.I).search(x)) for r in rows] for x in lines]
         self.assertEqual(py, js)
+
+    def test_text_that_only_resembles_a_key_passes(self):
+        result = self.run_check(*self.body("\n".join(NOT_KEYS + [line.upper() for line in NOT_KEYS if "BEGIN" not in line]) + "\n"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_the_work_render_is_the_table_without_the_key_class(self):
+        work, personal = (json.loads(public_text_table.render(profile))["classes"] for profile in ("axon-work-computer", "personal"))
+        self.assertEqual(work, [row for row in personal if row["name"] != "key or token"])
+        self.assertEqual(len(work), len(personal) - 1)
 
     def test_clean_text_passes_and_a_runner_line_in_a_title_is_a_scope_prefix_not_a_hit(self):
         self.assertEqual(self.run_check(*self.body("Closes #12. Nothing private here.\n")).returncode, 0)

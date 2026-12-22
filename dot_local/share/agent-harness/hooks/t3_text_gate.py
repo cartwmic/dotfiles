@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Check the public text in T3's own pull request and issue tools before the call leaves this machine. Personal profile only.
+
+    t3_text_gate.py --harness claude|codex|cursor|pi        (the harness's hook payload on stdin)
+
+T3's server posts these texts itself, so `pr-open`, `issue-open` and the Bash hook never see them. TEXT_TOOLS names the tools and the fields that hold text. A call
+to any other tool, or one with no text (only a label, only `resolved`), passes with nothing read. Antigravity has no hook for MCP tools, so it is not covered.
+
+Checks. CHECKS lists them by name. The check NAME is the file t3_text_NAME.py beside this one, with one function:
+
+    check(call) -> (refusal, details)     refusal: None to pass, else the text the agent reads. details: a dict for the log row.
+
+To add a check: write its file and add its name to CHECKS. `call` is a Call (below). A check that raises, or whose file is missing, refuses the call: nothing is
+sent unchecked. A check bounds its own run time; all of them together must stay under the 60 s the harnesses give this hook.
+Off switch: T3_TEXT_NAME_OFF="reason" in the environment the harness starts with (T3_TEXT_LEAK_OFF for `leak`). Each call it lets through is logged.
+
+Log: one row per check and call in the guard log (vouch_adapter.log_row): {ts, action (allow|refuse|error|off), rule: "t3-text-NAME", tool, harness, cwd, reason,
+...details}. No row and no refusal holds the text.
+
+Exit status: 10 the call may go; 2 refused, with the reason on stderr; for Cursor a refusal is its JSON answer with exit 0. Any other status means this script did
+not run, and the hook command (.chezmoitemplates/t3_text_gate_command) or the Pi extension then refuses the calls that carry text.
+"""
+import importlib
+import os
+import sys
+from collections import namedtuple
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I leaves it out
+import vouch_adapter  # noqa: E402
+
+CHECKS = ("leak",)
+PASS = 10
+SERVER = "t3-code"
+# tool: the fields that hold text other people will read. `comments[].body` is the body of each entry of `comments`.
+TEXT_TOOLS = {
+    "pull_request_create": ("title", "body"),
+    "pull_request_update": ("title", "body"),
+    "pull_request_respond": ("body",),
+    "pull_request_review": ("body", "comments[].body"),
+    "create_issue": ("title", "body"),
+    "comment_on_issue": ("body",),
+}
+
+# tool: a TEXT_TOOLS name. texts: [(field, text)], never empty, e.g. ("comments[0].body", "..."). args: the tool's arguments as sent. cwd: the harness's folder.
+Call = namedtuple("Call", "harness tool texts args cwd")
+
+
+def find_texts(tool, args):
+    """[(field, text)] for the non-empty text fields. ValueError when a text field does not hold text: it cannot be read, so it cannot be passed."""
+    found = []
+    for field in TEXT_TOOLS[tool]:
+        outer, listed, inner = field.partition("[].")
+        if listed:
+            entries = args.get(outer) or []
+            if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
+                raise ValueError("%s is not a list of comments" % outer)
+            found += [("%s[%d].%s" % (outer, i, inner), entry.get(inner)) for i, entry in enumerate(entries)]
+        else:
+            found.append((field, args.get(field)))
+    if not all(text is None or isinstance(text, str) for _, text in found):
+        raise ValueError("a text field does not hold text")
+    return [(field, text) for field, text in found if text]
+
+
+def read_call(harness, raw):
+    """The Call, or None when there is no public text in it. ValueError when a T3 text call cannot be read."""
+    try:
+        payload = vouch_adapter.parse_payload(harness, raw, dict.fromkeys(TEXT_TOOLS, SERVER))
+    except (ValueError, RecursionError):
+        if any(tool in raw for tool in TEXT_TOOLS):
+            raise ValueError("the hook payload is not a complete JSON tool call")
+        return None
+    prefix, _, tool = (payload or {}).get("tool_name", "").rpartition("__")
+    if tool not in TEXT_TOOLS or prefix.replace("_", "-") != "mcp--" + SERVER:  # Codex writes the server as t3_code
+        return None
+    texts = find_texts(tool, payload["tool_input"])
+    return Call(harness, tool, texts, payload["tool_input"], payload.get("cwd")) if texts else None
+
+
+def run_check(name, call):
+    """The refusal text, or None. Always writes one log row."""
+    rule, switch = "t3-text-" + name, "T3_TEXT_%s_OFF" % name.upper()
+    row = {"rule": rule, "tool": call.tool, "harness": call.harness, "cwd": call.cwd}
+    off = os.environ.get(switch, "").strip()
+    if off:
+        vouch_adapter.log_row({"action": "off", **row, "reason": off})
+        return None
+    try:
+        refusal, details = importlib.import_module("t3_text_" + name).check(call)
+    except Exception as exc:  # a check that breaks refuses. Only the kind of error is told: its message could hold the text.
+        why = str(exc) if isinstance(exc, CheckBroken) else type(exc).__name__
+        vouch_adapter.log_row({"action": "error", **row, "reason": why})
+        return "%s: %s was not sent, because the check broke: %s. A person can switch it off: start the harness with %s=\"reason\"." % (rule, call.tool, why, switch)
+    vouch_adapter.log_row({"action": "refuse" if refusal else "allow", **row, **details})
+    return "%s: %s was not sent. %s" % (rule, call.tool, refusal) if refusal else None
+
+
+class CheckBroken(Exception):
+    """A check could not run. Its message is shown and logged, so it never holds the text."""
+
+
+def decide(harness, raw):
+    try:
+        call = read_call(harness, raw)
+    except ValueError as exc:
+        vouch_adapter.log_row({"action": "error", "rule": "t3-text-gate", "tool": None, "harness": harness, "cwd": None, "reason": str(exc)})
+        return "t3-text-gate: the call was not sent, because its text could not be read: %s. Send it again with plain text in the title and body fields." % exc
+    if call is None:
+        return None
+    return "\n".join(filter(None, (run_check(name, call) for name in CHECKS))) or None
+
+
+def main(argv):
+    harness = argv[argv.index("--harness") + 1]
+    refusal = decide(harness, sys.stdin.buffer.read().decode("utf-8", "replace"))
+    if not refusal:
+        return PASS
+    text, code = vouch_adapter.answer_gate(harness, refusal)
+    if text:
+        print(text)
+    return code
+
+
+if __name__ == "__main__":
+    sys.modules["t3_text_gate"] = sys.modules["__main__"]  # one CheckBroken for this script and the checks that import it
+    sys.exit(main(sys.argv[1:]))
