@@ -360,8 +360,7 @@ class DockerJobs(unittest.TestCase):
         self.use_docker()
         proc = self.kgate_popen("--", "sh", "-c", "exit 3", env={"FAKE_DOCKER": "ready"})
         self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.wait(), proc.stdout.close()))
-        end = time.monotonic() + 60
-        while not self.reads_after_cmd() and time.monotonic() < end:
+        while proc.poll() is None and not self.reads_after_cmd():
             time.sleep(0.02)
         proc.send_signal(signal.SIGTERM)
         out = proc.stdout.read()
