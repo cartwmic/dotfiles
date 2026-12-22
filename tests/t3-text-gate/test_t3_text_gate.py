@@ -111,7 +111,7 @@ class Gate(unittest.TestCase):
         self.home = Path(tmp.name)
         self.hooks = self.home / ".local/share/agent-harness/hooks"
         self.hooks.mkdir(parents=True)
-        for name in ("t3_text_gate.py", "t3_text_leak.py"):
+        for name in ("t3_text_gate.py", "t3_text_leak.py", "guard_deadline.py"):
             shutil.copy(HOOKS / name, self.hooks / name)
         shutil.copy(HOOKS / "executable_vouch_adapter.py", self.hooks / "vouch_adapter.py")
         (self.hooks.parent / "public-text-classes.json").write_text(public_text_table.render())
@@ -280,6 +280,17 @@ class Broken(Gate):
             adapter = self.hooks / "vouch_adapter.py"
             adapter.unlink() if text is None else adapter.write_text(text)
             self.refused_only_with_text("the check of its public text did not run")
+
+    def test_a_gate_still_running_at_its_limit_refuses_in_every_harness(self):
+        gate = self.hooks / "t3_text_gate.py"
+        gate.write_text(gate.read_text().replace("DEADLINE_S = 40", "DEADLINE_S = 1"))
+        (self.hooks / "t3_text_leak.py").write_text("import signal\n\n\ndef check(call):\n    signal.pause()\n")
+        for harness in self.HARNESSES:
+            with self.subTest(harness=harness):
+                before = len(self.rows())
+                refusal = self.call(harness, "pull_request_respond", {"body": CLEAN})[0]
+                self.assertIn("did not run" if harness == "cursor" else "the T3 text check did not finish in 1 seconds", refusal)  # for Cursor the hook command answers
+                self.assertEqual([self.rows()[before].get(key) for key in ("rule", "check", "timed_out_s")], ["timed-out", "T3 text check", 1])
 
     def test_a_checker_that_hangs_is_stopped_with_everything_it_started(self):
         leak = self.hooks / "t3_text_leak.py"

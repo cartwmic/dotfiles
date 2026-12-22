@@ -12,14 +12,15 @@ Checks. CHECKS lists them by name. The check NAME is the file t3_text_NAME.py be
     check(call) -> (refusal, details)     refusal: None to pass, else the text the agent reads. details: a dict for the log row.
 
 To add a check: write its file and add its name to CHECKS. `call` is a Call (below). A check that raises, or whose file is missing, refuses the call: nothing is
-sent unchecked. A check bounds its own run time; all of them together must stay under the 60 s the harnesses give this hook.
+sent unchecked. A check bounds its own run time; all of them together must stay under DEADLINE_S, after which the call is refused (guard_deadline.py), and that
+under the 60 s the harnesses give this hook.
 Off switch: T3_TEXT_NAME_OFF="reason" in the environment the harness starts with (T3_TEXT_LEAK_OFF for `leak`). Each call it lets through is logged.
 
 Log: one row per check and call in the guard log (vouch_adapter.log_row): {ts, action (allow|refuse|error|off), rule: "t3-text-NAME", tool, harness, cwd, duration_s,
 reason, ...details}. A call that cannot be read is one row with rule "t3-text-gate". No row and no refusal holds the text.
 
-Exit status: 10 the call may go; 2 refused, with the reason on stderr; for Cursor a refusal is its JSON answer with exit 0. Any other status means this script did
-not run, and the hook command (.chezmoitemplates/t3_text_gate_command) or the Pi extension then refuses the calls that carry text, each with
+Exit status: 10 the call may go; 2 refused, with the reason on stderr; for Cursor a refusal is its JSON answer with exit 0. Any other status, and for Cursor also
+the 2 of a run past DEADLINE_S, means this script did not finish, and the hook command (.chezmoitemplates/t3_text_gate_command) or the Pi extension then refuses the calls that carry text, each with
 one row: action "error", rule "t3-text-gate", reason "did not run".
 """
 import importlib
@@ -29,9 +30,11 @@ import time
 from collections import namedtuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I leaves it out
+import guard_deadline  # noqa: E402
 import vouch_adapter  # noqa: E402
 
 PASS = 10
+DEADLINE_S = 40  # one check: 5 s to ask git for the repository, then 25 s for public-text-check (t3_text_leak.py)
 # Reverted: a revert puts the older vouch_adapter.py back but leaves this file and its registration, so with the older file every call may go. The older file has
 # log_failure and no log_row; an empty or cut-off file has neither, and is refused like any other failure.
 if hasattr(vouch_adapter, "log_failure") and not hasattr(vouch_adapter, "log_row"):
@@ -123,6 +126,7 @@ def decide(harness, raw):
 
 
 def main(argv):
+    guard_deadline.arm("T3 text check", DEADLINE_S)
     harness = argv[argv.index("--harness") + 1]
     refusal = decide(harness, sys.stdin.buffer.read().decode("utf-8", "replace"))
     if not refusal:
