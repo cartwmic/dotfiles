@@ -81,9 +81,9 @@
 {{-   $class := get $policy.tool_classes $cls -}}
 {{-   if hasKey $class "except" -}}
 {{-     range $server := $class.harnesses.claude -}}
-{{- /* The matcher leaves out the one tool, so a tool the server adds later is blocked too. Only exit 2 blocks a call, so the command ends in it whatever becomes of the helper, which says and logs the refusal. */ -}}
+{{- /* The matcher leaves out the one tool, so a tool the server adds later is blocked too. The helper says and logs the refusal; the command ends in exit 2, which blocks the call, so a helper that is missing or exits 0 still blocks. A hook that times out lets the call through unless onFailure is block (needs Claude Code 2.1.295; tests/t3-hub/test_scout_t3_tools_binary.py shows both). */ -}}
 {{-       $command := printf `"$HOME/.local/bin/agent-refuse" %s-seat t3-tool 2 "of the T3 tools the %s seat may call only %s; say in your result what you needed another one for"; exit 2` $.seat $.seat $class.except -}}
-{{-       $guards = append $guards (dict "matcher" (printf "^%s__(?!%s$)" $server $class.except) "hooks" (list (dict "type" "command" "command" $command))) -}}
+{{-       $guards = append $guards (dict "matcher" (printf "^%s__(?!%s$)" $server $class.except) "hooks" (list (dict "type" "command" "command" $command "onFailure" "block" "timeout" 10))) -}}
 {{-     end -}}
 {{-   else -}}
 {{-     $deny = concat $deny $class.harnesses.claude -}}

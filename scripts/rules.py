@@ -122,20 +122,23 @@ def report(rules, coverage):
     return "\n".join(lines)
 
 
-def check_exception(label, hooks, server, tool):
-    """Of SERVER's tools the rendered PreToolUse hooks let only TOOL through, and the command that stops the others exits 2 whatever its helper does.
+def check_exception(label, seat, server, tool):
+    """The rendered SEAT file blocks SERVER's tools but TOOL, with the one form of PreToolUse hook that is known to.
 
-    Exit 2 is the only code Claude Code blocks on, and a tool the server adds later must be stopped without anyone naming it here."""
-    def commands(name):
-        return [hook["command"] for group in hooks if re.search(group["matcher"], f"{server}__{name}") for hook in group["hooks"]]
-
-    if commands(tool):
-        raise ValueError(f"{label}: {tool} is stopped")
-    stops = set()
-    for other in ("t3_thread_send", "t3_thread_list", "delegate_task", "schedule_task", "a_tool_added_later", tool + "_x", "x_" + tool):
-        if not (found := commands(other)):
-            raise ValueError(f"{label}: {other} is not stopped")
-        stops.update(found)
+    One group with one handler and these settings is the only form accepted. Another may block just as well, but whether it does depends on how
+    Claude Code combines groups and reads each setting, so a person should look at it and change this check with it."""
+    if seat.get("disableAllHooks"):
+        raise ValueError(f"{label}: the seat turns hooks off")
+    groups = seat.get("hooks", {}).get("PreToolUse", [])
+    if len(groups) != 1 or len(groups[0]["hooks"]) != 1:
+        raise ValueError(f"{label}: needs one group with one handler")
+    (group,), (handler,) = groups, groups[0]["hooks"]
+    # Compared as text: trying tool names would miss a second one let through.
+    if (found := group.get("matcher")) != (matcher := f"^{server}__(?!{tool}$)"):
+        raise ValueError(f"{label}: the matcher is {found}, not {matcher}")
+    # No other key: `async` and `asyncRewake` run the hook beside the call, and `if` can keep it from running.
+    if handler.keys() != {"type", "command", "onFailure", "timeout"} or handler["type"] != "command" or handler["onFailure"] != "block" or not handler["timeout"]:
+        raise ValueError(f"{label}: the handler must be a command with onFailure block and a timeout, and nothing else")
     for helper in (None, "exit 0", "exit 1"):
         with tempfile.TemporaryDirectory() as home:
             if helper:
@@ -143,11 +146,10 @@ def check_exception(label, hooks, server, tool):
                 path.parent.mkdir(parents=True)
                 path.write_text(f"#!/bin/sh\n{helper}\n")
                 path.chmod(0o755)
-            for command in sorted(stops):
-                code = subprocess.run(["/bin/sh", "-c", command], input="{}", text=True, capture_output=True, timeout=30,
-                                      env={"PATH": os.environ["PATH"], "HOME": home}).returncode
-                if code != 2:
-                    raise ValueError(f"{label}: the hook exits {code}, not 2, when its helper is {helper or 'missing'}")
+            code = subprocess.run(["/bin/sh", "-c", handler["command"]], input="{}", text=True, capture_output=True, timeout=30,
+                                  env={"PATH": os.environ["PATH"], "HOME": home}).returncode
+            if code != 2:
+                raise ValueError(f"{label}: the hook exits {code}, not 2, when its helper is {helper or 'missing'}")
 
 
 def seat_proofs(policy, seats, profile):
@@ -165,7 +167,7 @@ def seat_proofs(policy, seats, profile):
                 raise ValueError(f"{name}: empty tool class")
             if "except" in tool_class:
                 for server in tools:
-                    check_exception(f"{profile}/{seat}/{name}", seats[seat].get("hooks", {}).get("PreToolUse", []), server, tool_class["except"])
+                    check_exception(f"{profile}/{seat}/{name}", seats[seat], server, tool_class["except"])
             else:
                 expected.update(tools)
         actual = set(seats[seat]["permissions"]["deny"])

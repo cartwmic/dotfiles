@@ -47,7 +47,8 @@ settings and the seat environment. The work profile retains its existing fleet f
 Scout keeps Bash for searches and must follow its read-only brief. Personal
 scouts also deny questions and push notifications. A tool class with `except`
 blocks its whole MCP server but that one tool: Claude Code gets it as a
-PreToolUse hook, and `scripts/rules.py check` runs the hook. Builder keeps the running
+PreToolUse hook, and `scripts/rules.py check` compares the hook's matcher and
+settings and runs its command. Builder keeps the running
 jobs stop hook. Homelab chat keeps its own allowlist. Lead turn-end runs
 from the global settings.
 
