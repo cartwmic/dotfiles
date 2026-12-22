@@ -1616,12 +1616,12 @@ assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
     def test_a_reviewer_is_shown_what_the_owner_will_be_able_to_do(self):
         self.journey(r"""
 assert.doesNotMatch((await review()).agents[0].brief,/no test proving it/);
-const wished={...record,examples:['You type a price and its spaces stay.']};
-wished.sha256=hashIntent(wished);
+const wished={...record,examples:['You type a price and its spaces stay.'],card:'wished'};
+wished.sha256=hashIntent(wished); decision('wished',question(wished),'approve','approve');
 fs.writeFileSync(path.join(dir,'intents',wished.sha256+'.json'),JSON.stringify(wished));
 data[7].body=data[7].body.replace(record.sha256,wished.sha256);
 assert.match((await review()).agents[0].brief,/Report a sentence this PR should deliver that has no test proving it:\nYou type a price and its spaces stay\./);
-""", "cartwmic/scratch")
+""")
 
     def test_a_reviewer_that_skips_a_line_has_not_finished(self):
         self.journey(r"""
