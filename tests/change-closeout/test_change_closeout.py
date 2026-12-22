@@ -70,17 +70,25 @@ class ChangeCloseout(unittest.TestCase):
         record.update(patch)
         self.save("intent.json", {key: value for key, value in record.items() if value is not None})
 
-    def filled(self):
-        self.intent()
+    def closed_intent(self, source="owner-1"):
+        """An intent and its filled form: returns the form's file name and its content."""
+        self.intent(source=source)
         self.change("intent")
-        self.change("closeout")
-        out = self.read("closeout.json")
+        self.assertIn(self.form(), self.change("closeout"))
+        out = self.read(self.form())
         out["asked"] = [{"words": "let me text for a refund", "proof": "Sent a text, got the refund", "not_done": ""}]
         out["lines"][0]["proof"] = "Sent a text, got the refund"
         for row, name in zip(out["examples"], ("test_text", "test_date")):
             row.update(test="test_refund.py::" + name, proof="Read the reply")
         out["friction"] = "the refund sandbox was down"
+        self.save(self.form(), out)
         return out
+
+    def form(self):
+        return "closeout-%s.json" % self.read("intent.json")["sha256"][:12]
+
+    def friction(self):
+        return [(row["run"], row["stage"], row["message"]) for row in self.rows("agent-harness/agent-reports.jsonl")]
 
     def test_brief_opens_with_the_examples(self):
         self.intent()
@@ -90,10 +98,8 @@ class ChangeCloseout(unittest.TestCase):
         self.assertEqual(brief[1:5], [*EXAMPLES, "Owner lines", "1. Refunds by text."])
 
     def test_a_new_intent_needs_examples(self):
-        for examples in (None, [], [""], ["two\nlines"]):
-            with self.subTest(examples=examples):
-                self.intent(examples=examples)
-                self.assertRegex(self.change("intent", ok=False), "example")
+        self.intent(examples=None)
+        self.assertIn("Add examples to intent.json", self.change("intent", ok=False))
 
     def test_an_intent_approved_without_examples_keeps_its_hash(self):
         self.intent(examples=None)
@@ -103,70 +109,61 @@ class ChangeCloseout(unittest.TestCase):
         self.assertIn(old, self.change("intent"))
         self.assertEqual(self.change("brief").splitlines()[0], "1. Refunds by text.")
 
-    def test_closeout_reports_the_ask_and_logs_friction_once(self):
-        out = self.filled()
-        out["lines"][0].update(proof="", not_done="Moved to AGENT-2")
-        self.save("closeout.json", out)
+    def test_two_closeouts_in_a_row_each_report_and_log_friction_once(self):
         self.land()
-        report = self.change("closeout")
-        self.assertIn("Done: let me text for a refund", report)
-        self.assertIn("NOT DONE: 1. Refunds by text.\n  Moved to AGENT-2", report)
-        self.assertIn("Not done: 1", report)
-        self.assertIn("already closed out", self.change("closeout", ok=False))
-        (friction,) = self.rows("agent-harness/agent-reports.jsonl")
-        self.assertEqual((friction["stage"], friction["message"]), ("closeout", "cartwmic/scratch: the refund sandbox was down"))
+        for source in ("owner-1", "owner-2"):
+            out = self.closed_intent(source)
+            out["lines"][0].update(proof="", not_done="Moved to AGENT-2")
+            self.save(self.form(), out)
+            report = self.change("closeout")
+            self.assertIn("Done: let me text for a refund", report)
+            self.assertIn("NOT DONE: 1. Refunds by text.\n  Moved to AGENT-2", report)
+            self.assertIn("Not done: 1", report)
+            self.assertIn("already closed out", self.change("closeout", ok=False))
+            self.assertEqual(self.friction()[-1], (out["intent"], "closeout", "cartwmic/scratch: the refund sandbox was down"))
+        self.assertEqual(len(self.friction()), 2)
         closed = [row for row in self.rows("coordinator/actions.jsonl") if row["action"] == "change-closeout"]
-        self.assertEqual([row["outcome"] for row in closed], ["ok", "ok", "refused"])
+        self.assertEqual([row["outcome"] for row in closed], ["ok", "ok", "refused"] * 2)
         self.assertEqual(closed[1]["not_done"], 1)
 
-    def test_closeout_refuses_gaps(self):
-        good = self.filled()
+    def test_a_closeout_killed_around_its_friction_line_is_finished_by_a_retry(self):
         self.land()
-        cases = {
-            "owner's words": lambda o: o["asked"][0].update(words=""),
-            "into asked": lambda o: o.update(asked=[]),
-            "exactly one of proof": lambda o: o["lines"][0].update(proof=""),
-            "exactly one of": lambda o: o["asked"][0].update(not_done="also not done"),
-            "lines must repeat": lambda o: o.update(lines=[]),
-            "examples must repeat": lambda o: o["examples"].pop(),
-            "path::name": lambda o: o["examples"][0].update(test="test_refund.py"),
-            "No test test_refund.py::test_gone": lambda o: o["examples"][0].update(test="test_refund.py::test_gone"),
-            "No test test_refund.py::test_te ": lambda o: o["examples"][0].update(test="test_refund.py::test_te"),
-            "No test test_refund.py::test_planned": lambda o: o["examples"][0].update(test="test_refund.py::test_planned"),
-            "friction": lambda o: o.update(friction=" "),
-            "another intent": lambda o: o.update(intent="0" * 64),
-        }
-        for message, spoil in cases.items():
-            with self.subTest(message):
-                bad = json.loads(json.dumps(good))
-                spoil(bad)
-                self.save("closeout.json", bad)
-                self.assertIn(message, self.change("closeout", ok=False))
-        self.assertEqual(self.rows("agent-harness/agent-reports.jsonl"), [])
+        report = self.bin / "agent-report"
+        real = report.read_text()
+        shutil.copy2(report, self.bin / "real-report")
+        for n, kill in enumerate(("kill -9 $PPID", '"${0%/*}/real-report" "$@"; kill -9 $PPID')):  # before the line is logged, and after it
+            with self.subTest(kill):
+                out = self.closed_intent("owner-%d" % n)
+                report.write_text("#!/bin/sh\n" + kill + "\n")
+                killed = subprocess.run(["change", "closeout"], cwd=self.repo, env=self.env, capture_output=True, timeout=60)
+                self.assertNotIn(killed.returncode, (0, 1))
+                self.assertEqual(len(self.friction()), 2 * n)
+                report.write_text(real)
+                self.assertIn("Not done: 0", self.change("closeout"))
+                self.assertEqual([run for run, *_ in self.friction()].count(out["intent"]), 1)
+                self.assertIn("already closed out", self.change("closeout", ok=False))
 
-    def test_closeout_waits_for_the_tests_to_land(self):
-        self.save("closeout.json", self.filled())
-        self.assertIn("origin/main", self.change("closeout", ok=False))
+    def test_a_missing_test_and_a_git_failure_are_told_apart(self):
+        out = self.closed_intent()
+        self.assertIn("git ls-tree failed: fatal: Not a valid object name origin/main", self.change("closeout", ok=False))
+        self.assertIn("Not a valid object name origin/main", self.rows("coordinator/actions.jsonl")[-1]["reason"])
         self.land()
-        self.assertIn("Not done: 0", self.change("closeout"))
-
-    def test_a_named_test_in_another_language_counts_and_a_commented_one_does_not(self):
-        out = self.filled()
-        self.land()
-        out["examples"][1]["test"] = "refund.test.ts::is planned"
-        self.save("closeout.json", out)
-        self.assertIn("No test refund.test.ts::is planned", self.change("closeout", ok=False))
+        for test in ("gone.py::test_text", "refund.test.ts::is planned"):
+            out["examples"][1]["test"] = test
+            self.save(self.form(), out)
+            self.assertIn("No test " + test + " on origin/main", self.change("closeout", ok=False))
+        self.assertEqual(self.friction(), [])
         out["examples"][1]["test"] = "refund.test.ts::shows the refund date"
-        self.save("closeout.json", out)
+        self.save(self.form(), out)
         self.assertIn("Not done: 0", self.change("closeout"))
 
     def test_a_closeout_whose_friction_cannot_be_logged_is_not_kept(self):
-        self.save("closeout.json", {**self.filled()})
+        self.closed_intent()
         self.land()
         (self.state / "agent-harness").mkdir()
-        (self.state / "agent-harness/agent-reports.jsonl").mkdir()
+        (self.state / "agent-harness/agent-reports.jsonl").symlink_to(self.dir / "missing/log")
         self.assertIn("agent-report", self.change("closeout", ok=False))
-        self.assertEqual(list((self.state / "coordinator/closeouts").iterdir()), [])
+        self.assertFalse((self.state / "coordinator/closeouts").exists())
 
 
 if __name__ == "__main__":

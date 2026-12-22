@@ -23,8 +23,8 @@ fields in order as compact UTF-8 JSON with SHA-256.
 | `exclusions` | One string per exclusion, or `[]` |
 | `plane` | `Plane: PROJ-N` |
 | `design` | `design: reviewed <id>` or `design: skipped <one reversible sentence>` |
-| `examples` | A few plain sentences on what the owner will be able to do. Each one becomes a test |
 | `exceptions` | Any of `spend`, `protected-paths`, `one-way-door`, `work-machine`, or `[]` |
+| `examples` | A few plain sentences on what the owner will be able to do. Each one becomes a test |
 
 `examples` is hashed last and only when present, so an intent approved before
 the field existed keeps its hash. `change intent` refuses a new or edited
@@ -52,8 +52,8 @@ undeclared exceptions.
 ## Closing out
 
 When the last PR for an intent is live, run `change closeout intent.json` from
-the repository checkout. The first run writes `closeout.json`. Fill it in and
-run the command again.
+the repository checkout. The first run writes a form named for the intent,
+`closeout-<first 12 of the sha256>.json`. Fill it in and run the command again.
 
 | Field | Required value |
 | --- | --- |
@@ -63,11 +63,17 @@ run the command again.
 | `proof` or `not_done` | On every row, exactly one: what was seen working, or why it was not done and where it went |
 | `friction` | One line on what slowed the work, or `none` |
 
-The command refuses a gap and a second closeout of the same intent. It prints
-the report, keeps the record under `coordinator/closeouts/<sha256>.json` and
-sends the friction line to `agent-report`, the one log every repository
-shares (`agent-harness/agent-reports.jsonl`, stage `closeout`). It checks that
-nothing is missing. Whether a proof is true is for the lead and the owner.
+The command refuses an unfilled row, a changed line or example, a test that is
+not declared on `origin/main` and a second closeout of the same intent. When
+git itself fails it refuses with git's own error. It does not notice an ask
+that was left out of `asked`: copying every one is up to the lead. Whether a
+proof is true is for the lead and the owner.
+
+It prints the report, sends the friction line to `agent-report`, the one log
+every repository shares (`agent-harness/agent-reports.jsonl`, stage
+`closeout`), and last keeps the record under
+`coordinator/closeouts/<sha256>.json`. If it is stopped before that, run it
+again: a friction line already in the log is not sent twice.
 
 An ask the owner finds dropped is logged with
 `agent-report <Plane key> dropped-ask owner "<words>"`. One such row is the
