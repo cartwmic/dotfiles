@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Check installed files, hook wiring and settings. Never starts an agent or runs an apply script.
+"""Check installed files, hook wiring and settings. Never starts an agent session or runs an apply script.
 
 The pure checks take relative source inventories and snapshots of installed files.
 They return failures with kind/profile/harness/item/detail, never file contents.
 Every difference we detect in those files, wiring or settings goes in failures, so an empty list means none was found.
 --live appends one record to harness-parity.jsonl. Exit 0/1/2 = pass/drift/error.
+
+The checker itself writes only that record and changes no setting. Only Codex can say whether it trusts a hook, so --live
+starts `codex app-server` in the checked home. That program keeps its own files in ~/.codex: databases (*.sqlite),
+installation_id, skills/.system and .tmp (its plugin catalogue). It leaves config.toml and hooks.json alone.
 """
 import argparse
 import hashlib
@@ -16,11 +20,15 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+
+sys.dont_write_bytecode = True  # leave no cache beside the scripts chezmoi installs
+sys.path.append(str(Path(__file__).resolve().parents[1] / "dot_local/user_scripts"))
+import executable_codex_trust_hooks as codex_hooks  # noqa: E402
 
 SHARE = Path(".local/share/agent-harness")
 SOURCE = Path("dot_local/share/agent-harness")
@@ -30,8 +38,6 @@ POINTER = "~/.local/share/agent-harness/seats/<seat>.md"
 MARKER = "antigravity-exclude.txt"
 WORK = "axon-work-computer"
 POD = "personal-pod"
-KNOWN_LIMIT = ("Antigravity exposes only run_command to these guards. Its browse-only and artifact "
-               "vouch guards cannot see MCP calls or file writes.")
 OUTPUTS = {
     "claude-main": ".claude/CLAUDE.md",
     "claude-worker": ".claude/fleet/worker/CLAUDE.md",
@@ -86,6 +92,19 @@ class Seats:
     playbooks: dict[str, str]  # installed playbooks
     rendered: dict[str, bytes]
     installed: dict[str, bytes]
+
+
+FAULTS = (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, subprocess.SubprocessError)
+
+
+@contextmanager
+def step(name, target):
+    """Name the step a fault came from. The innermost step wins. Both names are fixed text, safe to log."""
+    try:
+        yield
+    except FAULTS as exc:
+        exc.step = getattr(exc, "step", (name, target))
+        raise
 
 
 def failure(kind, profile, harness, item, detail):
@@ -282,11 +301,12 @@ def check_bindings(check, models, instances, defaults):
         check(valid and instance.get("enabled") is True, "seat-models", label, detail)
         check(target != JUDGE, JUDGE, "binding", "judge must remain unbound")
 
-    required = {"main", "lead", "computer", "coordinator"}
+    # Builder and scout stay as model settings even when the roster has no playbook for them.
+    required = {"main", "lead", "computer", "coordinator", "builder", "scout"}
     for name in sorted(required - models.keys()):
         binding(name, None)
     for index, (name, entry) in enumerate(models.items()):
-        if name in required or name in ("scout", "builder"):
+        if name in required:
             binding(name, entry)
         elif "instanceId" in mapping(entry):
             binding(f"row[{index}]", entry)
@@ -431,8 +451,8 @@ def inventory(base):
     return listings
 
 
-def expected_outputs(source, profile, execute):
-    """Assemble canonical bytes in declared order. Only take static prose from wrapper sources."""
+def expected_outputs(source, profile, execute, variants):
+    """Assemble canonical bytes in declared order. Only take static prose from the wrapper of a requested output."""
     directory = source / SOURCE / "canonical/instructions"
     agents = (directory / "AGENTS.md").read_text()
     guide = (directory / "hindsight-guidance.md").read_text()
@@ -445,23 +465,32 @@ def expected_outputs(source, profile, execute):
         policy = (directory / "profile-personal.md").read_text()
         pi_policy = policy.removesuffix("\n")
     common = agents + "\n" + guide + "\n" + policy
-    # These sections contain no template actions, and are outside the canonical fragments.
-    claude = (source / ".chezmoitemplates/claude_instructions").read_text()
-    intro = claude.split("*/ -}}\n", 1)[1].split("{{", 1)[0]
     pi = source / "dot_pi/private_agent"
-    notes = (pi / "APPEND_SYSTEM.md.tmpl").read_text().split("{{", 1)[0]
-    authority = (pi / "literal_AGENTS.md.tmpl").read_text().split("\n## Authority\n", 1)[1]
-    header = (source / "dot_cursor/rules/agent-harness.mdc.tmpl").read_text().split("\n---\n", 1)[0]
-    return {
-        "claude-main": intro + common,
-        "claude-worker": intro + agents + "\n\n" + policy,
-        "codex": BEGIN + "\n" + common + END + "\n",
-        "cursor": header + "\n---\n\n" + common + "\n",
-        "gemini": common,
-        "pi-agents": "# Home agent instructions (Pi global)\n\n" + agents + "\n\n" + pi_policy
-                     + "\n\n## Authority\n" + authority,
-        "pi-append": notes + guide,
+
+    # These sections contain no template actions, and are outside the canonical fragments.
+    def claude():
+        text = (source / ".chezmoitemplates/claude_instructions").read_text()
+        return re.sub(r"\{\{(?:- )?/\*.*?\*/(?:\}\}| -\}\}\s*)", "", text, flags=re.S).split("{{", 1)[0]
+
+    def cursor():
+        header = (source / "dot_cursor/rules/agent-harness.mdc.tmpl").read_text().split("\n---\n", 1)[0]
+        return header + "\n---\n\n" + common + "\n"
+
+    def pi_agents():
+        authority = (pi / "literal_AGENTS.md.tmpl").read_text().split("\n## Authority\n", 1)[1]
+        return ("# Home agent instructions (Pi global)\n\n" + agents + "\n\n" + pi_policy
+                + "\n\n## Authority\n" + authority)
+
+    build = {
+        "claude-main": lambda: claude() + common,
+        "claude-worker": lambda: claude() + agents + "\n\n" + policy,
+        "codex": lambda: BEGIN + "\n" + common + END + "\n",
+        "cursor": cursor,
+        "gemini": lambda: common,
+        "pi-agents": pi_agents,
+        "pi-append": lambda: (pi / "APPEND_SYSTEM.md.tmpl").read_text().split("{{", 1)[0] + guide,
     }
+    return {variant: build[variant]() for variant in variants}
 
 
 def read_bytes(path):
@@ -663,14 +692,26 @@ def codex_trust_event(event):
 
 
 def codex_trust(home):
-    # Codex computes the hashes itself. Check for trust records in place, never start its server.
-    try:
-        with (home / ".codex/config.toml").open("rb") as stream:
-            state = mapping(mapping(tomllib.load(stream).get("hooks")).get("state"))
-    except (OSError, ValueError):
-        return set()
-    return {key for key, entry in state.items() if isinstance(mapping(entry).get("trusted_hash"), str)
-            and entry["trusted_hash"].strip()}
+    """Ask Codex which hooks it will run: {hook key: trusted}. None when no Codex program answers."""
+    env = dict(os.environ, HOME=str(home), CODEX_HOME=str(home / ".codex"))
+    for program in codex_hooks.codex_candidates():
+        try:
+            server = codex_hooks.Server(program, env)
+        except (OSError, ValueError, RuntimeError):
+            continue
+        try:
+            answer = server.call("hooks/list", {"cwds": [str(home)]})
+            return {hook["key"]: hook["trustStatus"] in ("trusted", "managed") and hook.get("enabled") is not False
+                    for entry in answer["data"] for hook in entry["hooks"]}
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            continue
+        finally:
+            server.close()
+    return None
+
+
+# Antigravity shows a hook every tool call, so a guard that also judges files and MCP calls must listen to all of them.
+EVERY_TOOL = {"browse-only", "shartifact-vouch"}
 
 
 def commands(harness, event, group):
@@ -681,7 +722,7 @@ def commands(harness, event, group):
                     yield from commands("nested", key, entry)
         return
     for handler in group.get("hooks", [group]):
-        yield event.lower(), handler.get("command", "")
+        yield event.lower(), handler.get("command", ""), group.get("matcher")
 
 
 def check_wiring(home, profile, harness, script, scripts, guards):
@@ -693,7 +734,8 @@ def check_wiring(home, profile, harness, script, scripts, guards):
     # The empty install supplies exact matchers and commands. Replaying over the installed
     # entries catches obsolete hooks removed by the installer, while preserving user additions.
     hooks = doc if harness == "gemini" else {"hooks": doc.get("hooks", {})}
-    expected = hook_groups(harness, modify_hooks(script, {}))
+    with step("run the hook installer", HOOK_MODIFIERS[harness][0]):
+        expected = hook_groups(harness, modify_hooks(script, {}))
     if not expected:
         raise ValueError("empty hook render")
     actual = hook_groups(harness, hooks)
@@ -703,20 +745,24 @@ def check_wiring(home, profile, harness, script, scripts, guards):
         yield failure("hooks", profile, harness, "wiring", "invalid installed hooks")
         return
     drift = normalized(updated) != normalized(actual)
-    trust = codex_trust(home) if harness == "codex" else set()
+    trust = codex_trust(home) if harness == "codex" else {}
+    if trust is None:
+        yield failure("hook-trust", profile, harness, "trust", "could not be confirmed: no Codex program answered")
     for event, groups in expected.items():
         entries = actual.get(event)
         for group in groups:
             if not isinstance(entries, list) or entries.count(group) != 1:
                 drift = True
                 continue
-            if harness == "codex":
+            if harness == "codex" and trust is not None:
                 name = codex_trust_event(event)
                 for index in range(len(group["hooks"])):
-                    if f"{path}:{name}:{entries.index(group)}:{index}" not in trust:
-                        yield failure("hook-trust", profile, harness, event, "missing Codex trust entry")
-            for action, command in commands(harness, event, group):
+                    if not trust.get(f"{path}:{name}:{entries.index(group)}:{index}"):
+                        yield failure("hook-trust", profile, harness, event, "Codex does not trust the installed hook, so it skips it")
+            for action, command, matcher in commands(harness, event, group):
                 for guard, (target, markers) in GUARDS.items():
+                    if harness == "gemini" and guard in EVERY_TOOL and matcher != "*":
+                        continue
                     if action == target and any("/" + name in command and Path(name).name in scripts
                                                 for name in markers):
                         guards.add(guard)
@@ -728,7 +774,7 @@ def guard_failures(profile, table):
     required = set().union(*table.values())
     for harness, guards in table.items():
         for guard in sorted(required - guards):
-            yield failure("guard", profile, harness, guard, "missing guard installed on another default")
+            yield failure("guard", profile, harness, guard, "guard of another default is missing or does not see every tool it judges")
 
 
 def check_hooks(source, home, profile, variants, execute):
@@ -761,16 +807,20 @@ def digest(pairs):
 
 def inspect_installation(args, row):
     source, home = args.source.resolve(), args.home.resolve()
-    if not source.is_dir() or not home.is_dir():
-        raise FileNotFoundError
+    for name, folder in (("--source", source), ("--home", home)):
+        with step("open the folder", name):
+            if not folder.is_dir():
+                raise FileNotFoundError
     rev = subprocess.run(["git", "-C", source, "rev-parse", "--verify", "HEAD"], capture_output=True)
     if rev.returncode == 0:
         row["source_rev"] = rev.stdout.decode().strip()
-    profile, enabled, imports, deployment = settings(source, home, args.profile)
+    with step("read the profile", "chezmoi configuration"):
+        profile, enabled, imports, deployment = settings(source, home, args.profile)
     row["profile"] = profile
     manifest = HARNESS_MANIFEST
     base = source / SOURCE
-    listings = inventory(base)
+    with step("list the source", str(SOURCE)):
+        listings = inventory(base)
     row["failures"] = check_manifest(manifest, listings)
     if row["failures"]:
         row["skipped_variants"] = dict.fromkeys(OUTPUTS, "invalid source inventory")
@@ -780,7 +830,8 @@ def inspect_installation(args, row):
     def execute(text):
         return render(source, home, text, {"profile": "personal" if profile == POD else profile})
 
-    expected = expected_outputs(source, profile, execute)
+    with step("render the instructions", str(SOURCE / "canonical/instructions")):
+        expected = expected_outputs(source, profile, execute, variants)
     actual = {}
     for variant in variants:
         data = read_bytes(home / OUTPUTS[variant])
@@ -798,9 +849,12 @@ def inspect_installation(args, row):
                briefs_digest=digest((name, hashlib.sha256(data).hexdigest())
                                     for name, data in seats.installed.items() if data is not None),
                failures=compare_parity(manifest, profile, expected, actual, skills, seats))
-    row["failures"].extend(check_skill_files(source, home, profile, listings["skill_files"], execute))
-    row["failures"].extend(check_hooks(source, home, profile, variants, execute))
-    inspect_t3(home, profile, deployment, args.require_t3, row, execute)
+    with step("check the skills", str(SOURCE / "canonical/skills")):
+        row["failures"].extend(check_skill_files(source, home, profile, listings["skill_files"], execute))
+    with step("check the hooks", str(SOURCE / "hooks")):
+        row["failures"].extend(check_hooks(source, home, profile, variants, execute))
+    with step("check T3", PROVIDERS):
+        inspect_t3(home, profile, deployment, args.require_t3, row, execute)
 
 
 def main():
@@ -818,15 +872,15 @@ def main():
     started = time.monotonic()
     row = dict(ts=datetime.now(timezone.utc).isoformat(), id=uuid.uuid4().hex, mode="live",
                profile=args.profile, source_rev=None, checked_variants=[], skipped_variants={},
-               skills_digest=digest([]), briefs_digest=digest([]), failures=[], t3_checked=False,
-               known_limit=KNOWN_LIMIT)
+               skills_digest=digest([]), briefs_digest=digest([]), failures=[], t3_checked=False)
     try:
         inspect_installation(args, row)
         code = int(bool(row["failures"]))
-    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
+    except FAULTS as exc:
         # Tool errors may contain resolved work data. Do not echo messages or stderr.
-        row["failures"].append(failure("runtime", row["profile"], "installation", type(exc).__name__,
-                                       "check source, home, profile and local chezmoi configuration"))
+        name, target = getattr(exc, "step", ("compare the installation", "installed files"))
+        row["failures"].append(failure("runtime", row["profile"], target, name,
+                                       type(exc).__name__ + "; run this step by hand to see its message"))
         code = 2
     row.update(duration_ms=round((time.monotonic() - started) * 1000), outcome=("pass", "fail", "error")[code])
     line = json.dumps(row, sort_keys=True)
@@ -836,13 +890,11 @@ def main():
             stream.write(line + "\n")
     except OSError:
         print("Cannot append installation record. Supply a writable --log path.", file=sys.stderr)
-        print(f"Known limit: {KNOWN_LIMIT}", file=sys.stderr)
         return 2
     if args.json:
         print(line)
     else:
         print(f"Installation only ({row['profile']}): {row['outcome']}")
-        print(f"Known limit: {KNOWN_LIMIT}")
         for problem in row["failures"]:
             print("{harness} {item} ({kind}): {detail}".format(**problem))
     return code

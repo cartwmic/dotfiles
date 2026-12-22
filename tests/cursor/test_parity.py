@@ -65,7 +65,7 @@ class CursorParity(unittest.TestCase):
 
                 rule = render(RULE.read_text())
                 self.assertTrue(re.match(r"---\n(?:.*\n)*?alwaysApply: true\n(?:.*\n)*?---\n", rule), "an always-apply rule: Cursor loads it into every session")
-                self.assertTrue(rule == expected_outputs(ROOT, profile, render)["cursor"],
+                self.assertTrue(rule == expected_outputs(ROOT, profile, render, ["cursor"])["cursor"],
                                 f"Cursor instructions differ on {profile}")
 
     def test_every_canonical_instruction_file_is_accounted_for(self):

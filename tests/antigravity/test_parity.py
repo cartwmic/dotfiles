@@ -162,7 +162,7 @@ class AntigravityParity(unittest.TestCase):
         def render(text):
             return access.chezmoi("personal", "execute-template", stdin=text)
 
-        self.assertTrue(render(GEMINI_TMPL.read_text()) == expected_outputs(ROOT, "personal", render)["gemini"],
+        self.assertTrue(render(GEMINI_TMPL.read_text()) == expected_outputs(ROOT, "personal", render, ["gemini"])["gemini"],
                         "GEMINI.md differs from the canonical personal instructions")
 
     def test_every_canonical_instruction_file_is_accounted_for(self):
