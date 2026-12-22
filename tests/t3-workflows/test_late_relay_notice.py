@@ -10,11 +10,9 @@ import json
 import sys
 import unittest
 from pathlib import Path
-from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import harness_lib  # noqa: E402
-from harness_lib import PRELUDE, REPO, WATCHDOG_END, WATCHDOG_SETUP, run_harness  # noqa: E402
+from harness_lib import REPO, WATCHDOG_END, WATCHDOG_SETUP, run_harness  # noqa: E402
 
 SETUP = WATCHDOG_SETUP + r"""
 reset();
@@ -53,13 +51,19 @@ const scan = async () => { await runAsync(WD, {}); return scans().pop(); };
 """
 
 
-def scenario(name, body):
-    run_harness(name, SETUP + body + WATCHDOG_END)
+class LateNotice(unittest.TestCase):
+    broken = ""  # BrokenOnPurpose sets this: JS that serves one source file with one rule broken
+
+    def pure(self, name, body):
+        run_harness(name, body, before=self.broken)
+
+    def scenario(self, name, body):
+        self.pure(name, SETUP + body + WATCHDOG_END)
 
 
-class LateReply(unittest.TestCase):
+class LateReply(LateNotice):
     def test_a_late_relayed_reply_clears_the_notice_once(self):
-        scenario("late-relayed", r"""
+        self.scenario("late-relayed", r"""
 relayRuns([RELAY, undefined], [RELAY, REAL], [RELAY, reply({nonce: 'n-gate'})]);
 writeJsonl(wfLog, [queued(NONCE, 31 * MIN, RUN_END), queued('n-gate', 4 * MIN, GATE)]);
 const row = await scan();
@@ -72,7 +76,7 @@ same(settling().length, 2, 'settled once');
 """)
 
     def test_an_error_reply_is_a_failure_at_once(self):
-        scenario("late-error", r"""
+        self.scenario("late-error", r"""
 relayRuns([RELAY, reply({status: 'failed', error: 'Thread not found'})]);
 writeJsonl(wfLog, [queued(NONCE, 4 * MIN, RUN_END)]);
 const row = await scan();
@@ -81,7 +85,7 @@ same(row.notifyFailures, 1, 'counted by the same scan');
 """)
 
     def test_no_reply_is_a_failure_after_30_minutes_and_not_before(self):
-        scenario("late-none", r"""
+        self.scenario("late-none", r"""
 // None of these is this notice's reply: a turn with no reply, another nonce, and the right nonce in another thread.
 relayRuns([RELAY, undefined], [RELAY, REAL], ['chat-live', reply({nonce: 'n-gate'})]);
 writeJsonl(wfLog, [queued('n-gate', 29 * MIN, GATE)]);
@@ -96,7 +100,7 @@ same(settling().length, 1, 'settled once');
 """)
 
     def test_a_notice_is_settled_however_much_was_logged_after_it(self):
-        scenario("late-long-log", r"""
+        self.scenario("late-long-log", r"""
 relayRuns([RELAY, REAL]);
 writeJsonl(wfLog, [queued(NONCE, 31 * MIN, RUN_END), ...Array(4300).fill({utc: iso(20 * MIN), workflow: 'other', stage: 'x', outcome: 'done', detail: 'd'.repeat(1000)})]);
 if (fs.statSync(wfLog).size < 4.2 * 1024 * 1024) fail('the log is too short for this test');
@@ -106,7 +110,7 @@ same(settling().map(r => [r.outcome, r.nonce]), [['run-end-notified', NONCE]], '
 
     def test_settling_a_notice_does_not_hide_a_missed_wake(self):
         """A schedule of every 30 minutes that logged last 50 minutes ago is overdue (the limit is 45), whatever the watchdog writes about its notice now."""
-        scenario("late-missed-wake", r"""
+        self.scenario("late-missed-wake", r"""
 process.env.STEWARD_HOSTNAME = 'agent-host';
 const name = 'steward-token-burn-rate';
 const last = {...queued(NONCE, 53 * MIN, RUN_END), workflow: name};
@@ -169,11 +173,11 @@ const land = async (id, store) => {
 """
 
 
-class EarlyRead(unittest.TestCase):
+class EarlyRead(LateNotice):
     """The reply is already stored when the wait runs out, because the relay's turn is still running."""
 
     def test_a_stored_relayed_reply_counts_as_sent(self):
-        scenario("early-relayed", EARLY + r"""
+        self.scenario("early-relayed", EARLY + r"""
 const store = (n) => relayRuns([RELAY, REAL], [RELAY, reply({nonce: n}), true]);
 same(await ask(store), [[['ask-notified', true, 'relay']], 'Approve X?'], 'an ask: sent, and the card does not say NOT NOTIFIED');
 same(early(), [['ask-notified', 'answered', true, true]], 'an ask: the row says how');
@@ -182,7 +186,7 @@ same(early(), [['run-end-notified', 'answered', true, true]], 'landing: the row 
 """)
 
     def test_a_stored_error_reply_fails_at_once(self):
-        scenario("early-error", EARLY + r"""
+        self.scenario("early-error", EARLY + r"""
 const store = (n) => relayRuns([RELAY, reply({nonce: n, status: 'failed', error: 'Thread not found'}), true]);
 same((await ask(store))[0], [['notify-failed', 'relay reply: Thread not found', 'relay'], ['ask-notified', false, 'relay']], 'an ask');
 same(early(), [['notify-failed', 'answered', true, true]], 'an ask: the row says how');
@@ -190,7 +194,7 @@ same(await land('land-early-2', store), [false, ['notify-failed'], 'send-not-ok'
 """)
 
     def test_no_stored_reply_or_a_failed_read_stays_open_for_the_later_check(self):
-        scenario("early-none", EARLY + r"""
+        self.scenario("early-none", EARLY + r"""
 const missing = path.join(tmpRoot, 'no-such.sqlite');
 for (const [what, store, found] of [
   ['no reply', () => relayRuns([RELAY, undefined], [RELAY, REAL]), /^none$/],
@@ -205,9 +209,9 @@ same(fs.existsSync(missing), false, 'the read does not create a database');
 """)
 
 
-class WholeWay(unittest.TestCase):
+class WholeWay(LateNotice):
     def test_what_the_sender_queued_is_settled_by_the_scan_when_the_reply_comes(self):
-        scenario("late-whole-way", EARLY + r"""
+        self.scenario("late-whole-way", EARLY + r"""
 const {sendRunEndNotice} = globals.__loadHarnessFile('workflow_clients/ask-owner.ts');
 const none = () => relayRuns([RELAY, REAL]);
 await askOnce(none);
@@ -242,9 +246,9 @@ const outage = async (nonces) => {
 """
 
 
-class FailedRead(unittest.TestCase):
+class FailedRead(LateNotice):
     def test_a_failed_read_leaves_the_notice_open_and_a_later_read_clears_it(self):
-        scenario("late-read-error", r"""
+        self.scenario("late-read-error", r"""
 const missing = path.join(tmpRoot, 'no-such.sqlite');
 process.env.WATCHDOG_T3_DB = missing;
 writeJsonl(wfLog, [queued(NONCE, 31 * MIN, RUN_END)]);
@@ -258,7 +262,7 @@ same(settling().map(r => r.outcome), ['relay-read-error', 'run-end-notified'], '
 """)
 
     def test_reads_that_keep_failing_alert_once_in_each_outage(self):
-        scenario("late-unreadable", OUTAGE + r"""
+        self.scenario("late-unreadable", OUTAGE + r"""
 const [a, b, c, d] = [NONCE, 'n-gate', 'n-later', 'n-last'];
 const opened = (nonce, about, failed) => [queued(nonce, 2 * HOUR, about), ...Array(failed).fill(failedRead(nonce))];
 const none = [[false, false, 0, 0], [1, 1]];
@@ -279,17 +283,17 @@ same(second, [none, alert, none, none, none], 'the second outage alerts again, o
 
     def test_a_stop_after_the_12th_failed_read_does_not_lose_the_alert(self):
         """The watchdog stopped after it logged the 12th failed read and before its scan row, so nobody was told."""
-        scenario("late-restart", OUTAGE + r"""
+        self.scenario("late-restart", OUTAGE + r"""
 writeJsonl(wfLog, [queued(NONCE, 2 * HOUR, RUN_END), ...Array(12).fill(failedRead(NONCE))]);
 const scansAfter = [await outage([NONCE]), await outage([NONCE])];
 same(scansAfter, [[[true, true, 1, 0], [1]], [[false, false, 0, 0], [1]]], 'the scan after the stop alerts, and the one after it does not');
 """)
 
 
-class OverlappingScans(unittest.TestCase):
+class OverlappingScans(LateNotice):
     def test_two_scans_at_once_settle_a_notice_once(self):
         """Both calls list the open notice before either has read the reply."""
-        scenario("late-overlap", r"""
+        self.scenario("late-overlap", r"""
 const {settleQueuedRelays} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
 relayRuns([RELAY, REAL]);
 writeJsonl(wfLog, [queued(NONCE, 4 * MIN, RUN_END), queued('n-lost', 31 * MIN, GATE)]);
@@ -298,11 +302,11 @@ same(settling().map(r => [r.nonce, r.outcome]).sort(), [[NONCE, 'run-end-notifie
 """)
 
 
-class Rules(unittest.TestCase):
+class Rules(LateNotice):
     """The decisions on their own: no file, database or command."""
 
     def test_what_one_read_says_about_an_open_notice(self):
-        run_harness("late-verdict", r"""
+        self.pure("late-verdict", r"""
 const {queuedRelayVerdict: verdict} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
 const MIN = 60_000;
 const failed = (detail) => ({state: 'failed', detail});
@@ -320,7 +324,7 @@ console.log(JSON.stringify({ok: true}));
 """)
 
     def test_when_a_read_fault_is_due(self):
-        run_harness("late-due", r"""
+        self.pure("late-due", r"""
 const {relayFaultDue: due} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
 const open = (...failed) => new Map(failed.map((failedReads, i) => [String(i), {row: {}, failedReads}]));
 for (const [notices, reported, expected, what] of [
@@ -334,7 +338,7 @@ console.log(JSON.stringify({ok: true}));
 """)
 
     def test_what_the_log_says_about_an_earlier_report(self):
-        run_harness("late-reported", r"""
+        self.pure("late-reported", r"""
 const {foldQueuedRelays: fold} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
 const told = {action: 'watchdog-scan', relayUnreadable: true};
 const row = (outcome, by = {loggedBy: 'watchdog'}) => ({stage: 'ask-owner', nonce: 'n', outcome, ...by});
@@ -350,7 +354,7 @@ console.log(JSON.stringify({ok: true}));
 """)
 
     def test_which_notices_in_the_log_are_open(self):
-        run_harness("late-open", r"""
+        self.pure("late-open", r"""
 const {foldQueuedRelays} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
 const row = (nonce, outcome, stage = 'ask-owner') => ({stage, outcome, nonce, ...(outcome === 'relay-queued-timeout' ? {} : {loggedBy: 'watchdog'})});
 const {open} = foldQueuedRelays([
@@ -421,7 +425,6 @@ class BrokenOnPurpose(unittest.TestCase):
         for rule, file, text, wrong, guard, check in BREAKS:
             with self.subTest(rule):
                 self.assertEqual(file.read_text().count(text), 1, f"the text of this rule moved: update BREAKS ({file.name})")
-                # Before the prelude, which loads the source files.
                 broken = f"""{{
 const fs = require('node:fs');
 const readFile = fs.readFileSync;
@@ -430,8 +433,10 @@ fs.readFileSync = (file, ...rest) => file === {json.dumps(str(file))} ? readFile
 }}
 """
                 case, method = guard.__qualname__.split(".")
-                with mock.patch.object(harness_lib, "PRELUDE", broken + PRELUDE), self.assertRaises(AssertionError) as failed:
-                    globals()[case](method).debug()
+                test = globals()[case](method)
+                test.broken = broken
+                with self.assertRaises(AssertionError) as failed:
+                    test.debug()
                 self.assertIn(f"Error: {check}: expected ", str(failed.exception))
 
 

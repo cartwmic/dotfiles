@@ -36,8 +36,6 @@ export interface Candidates {
   workflowFailures: number;
   failureIds?: string[];
   crashedRuns: number;
-  // This scan reports that the relay's replies cannot be read (counted in crashedRuns). On the scan row it keeps the next scans from reporting it again.
-  relayUnreadable?: true;
   // Not sent to triage and not part of the candidate count (they are already in workflowFailures): a notice that could not be delivered, or a run with no Coordinator thread to tell. The `[info]` guard never silences these.
   notifyFailures: number;
   traceErrors: number;
@@ -70,6 +68,8 @@ export interface Candidates {
   quietLeft: QuietLeft[];
   sourceErrors: number;
   ledgerTimeouts?: number;
+  // This scan reports that the relay's replies cannot be read (counted in crashedRuns). On the scan row it keeps the next scans from reporting it again.
+  relayUnreadable?: true;
   // Ledger workstreams: sources read, and items in them. Not a liveness flag.
   livenessSources: number;
   // I1 observability: each liveness source's status in this scan (ledger=ok|missing|error), or not-read when the switch is off.

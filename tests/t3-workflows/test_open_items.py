@@ -17,7 +17,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 SUPPORT = REPO / "tests/support"
@@ -108,6 +107,8 @@ MERGE_CHOICES = [{"value": "merge", "description": "Checks passed; merge now."},
 
 
 class OpenItems(unittest.TestCase):
+    script = OPEN_ITEMS  # BrokenOnPurpose points this at a copy with one rule broken
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="open-items-test-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -137,8 +138,8 @@ class OpenItems(unittest.TestCase):
             else:
                 env[key] = value
         if real:
-            return subprocess.run([sys.executable, str(OPEN_ITEMS), *args], input=stdin, capture_output=True, text=True, env=env, timeout=120)
-        return inproc.run(OPEN_ITEMS, *args, input=stdin, env=env, timeout=120, isolated=False, bytecode=False)
+            return subprocess.run([sys.executable, str(self.script), *args], input=stdin, capture_output=True, text=True, env=env, timeout=120)
+        return inproc.run(self.script, *args, input=stdin, env=env, timeout=120, isolated=False, bytecode=False)
 
     def log_rows(self):
         return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -597,6 +598,7 @@ class Measures(unittest.TestCase):
     setUp = OpenItems.setUp
     fixture_with = OpenItems.fixture_with
     run_open_items = OpenItems.run_open_items
+    script = OpenItems.script
     log_rows = OpenItems.log_rows
 
     def aged(self, question, hours):
@@ -733,8 +735,10 @@ class BrokenOnPurpose(unittest.TestCase):
                 self.assertEqual(source.count(text), 1, "the text of this rule moved: update this test")
                 copy = Path(d) / "open-items"
                 copy.write_text(source.replace(text, wrong))
-                with mock.patch.object(sys.modules[__name__], "OPEN_ITEMS", copy), self.assertRaises(AssertionError) as failed:
-                    Measures("test_baseline_ends_a_run_at_its_queued_notice_and_not_when_the_watchdog_settles_it").debug()
+                test = Measures("test_baseline_ends_a_run_at_its_queued_notice_and_not_when_the_watchdog_settles_it")
+                test.script = copy
+                with self.assertRaises(AssertionError) as failed:
+                    test.debug()
                 self.assertIn("A's question ended with A; B's stays open", str(failed.exception))
 
 
