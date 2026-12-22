@@ -114,6 +114,34 @@ class FleetSourcesPure(unittest.TestCase):
         self.assertEqual({key: r["reason"] for key, r in parsed["latest_refusal"].items()},
                          {("o/a", 1): "review", ("o/b", 2): "build"})
 
+    def test_merges_without_identifiers_that_differ_only_by_hash_both_count_and_can_be_told_apart(self):
+        receipt = dict(ts=NOW_ISO, action="land", stage="result", outcome="merged", repo="o/r", prs=[1])
+        lines = [json.dumps(dict(receipt, merge_sha=sha)) for sha in ("a" * 40, "b" * 40, "a" * 40)]
+        merged = fs.parse_actions_lines(lines)["merged"]
+        self.assertEqual({r["merge_sha"] for r in merged}, {"a" * 40, "b" * 40})
+        self.assertEqual(len(merged), 2)
+        for rec in merged:
+            self.assertEqual(fs.receipt_ids(rec), {"change_id": "", "run": "", "action": "land", "repo": "o/r", "prs": [1],
+                                                   "ts": NOW_ISO, "merge_sha": rec["merge_sha"]})
+
+    def test_a_receipt_with_an_identifier_logs_only_its_identifiers(self):
+        rec = {"action": "land", "repo": "o/r", "prs": [1], "ts": NOW_ISO, "merge_sha": "a" * 40}
+        for ids in ({"change_id": "c", "run": ""}, {"change_id": "", "run": "r"}):
+            with self.subTest(**ids):
+                self.assertEqual(fs.receipt_ids(dict(rec, **ids)), dict(ids, action="land"))
+
+    def test_thread_records_are_a_summary_or_the_full_fleet_record(self):
+        payload = {"title": "From payload", "settledAt": NOW_ISO, "pullRequests": [pr_obj("o/r", 7)], "blockedOnThreadWait": True,
+                   "pendingBackgroundTasks": [{"kind": "agent"}, None], "createdAt": "2026-12-19T00:00:00Z"}
+        args = ("t1", "", None, NOW_ISO, payload, "/w", None, "env")
+        summary = {"threadId": "t1", "title": "From payload", "settledAt": NOW_ISO, "updatedAt": NOW_ISO}
+        self.assertEqual(fs._thread_dict(*args, fleet_details=False), summary)
+        self.assertEqual(fs._thread_dict(*args, fleet_details=True), {
+            **summary, "workspaceRoot": "/w", "link": "t3-thread://v2/env/t1", "status": "completed",
+            "pullRequests": fs.normalize_prs(payload["pullRequests"]), "openPullRequestCount": 1,
+            "pendingBackgroundTasks": [{"kind": "agent"}], "blockedOnThreadWait": True, "createdAt": "2026-12-19T00:00:00Z",
+        })
+
     def test_actions_counts_land_and_override_receipts_and_clears_stale_refusal(self):
         cutoff = NOW - datetime.timedelta(hours=24)
         lines = [
@@ -272,12 +300,20 @@ class FleetSourcesPure(unittest.TestCase):
         ))
         self.assertEqual(fleet_view_mod.pull_requests({"openPullRequestCount": 2}, refusals), ("2 open PRs", []))
 
-    def test_fleet_view_format_refusal_note(self):
-        long_reason = "Address review findings for #2064: " + "x" * 90
-        note = fleet_view_mod.format_refusal_note({"failed_stage": "review", "reason": long_reason})
-        self.assertTrue(note.startswith(" (land refused at review: xxx"))
-        self.assertTrue(note.endswith("…)"))
-        self.assertLessEqual(len(note), len(" (land refused at review: )") + 60)
+    def test_a_refusal_note_keeps_the_whole_link_and_the_finding(self):
+        finding = "See [the review](https://github.com/o/r/pull/2064#pullrequestreview-%s). The proof is missing." % ("9" * 60)
+        for prefix in ("Address review findings for #2064: ", "Address review findings for pr-2064: ", ""):
+            with self.subTest(prefix=prefix):
+                note = fleet_view_mod.format_refusal_note({"failed_stage": "review", "reason": prefix + finding, "change_id": "c1"})
+                self.assertEqual(note, " (land refused at review: %s)" % finding)
+
+    def test_a_refusal_note_that_leaves_text_out_says_where_the_rest_is(self):
+        reason = "The proof is missing. " + "More detail follows here. " * 200
+        for change_id, where in (("c1", "`change replay c1`"), ("", "the action log")):
+            with self.subTest(change_id=change_id):
+                note = fleet_view_mod.format_refusal_note({"failed_stage": "review", "reason": reason, "change_id": change_id})
+                self.assertTrue(note.startswith(" (land refused at review: The proof is missing. "))
+                self.assertTrue(note.endswith("follows here. (more in %s))" % where))
         self.assertEqual(fleet_view_mod.format_refusal_note({"failed_stage": "", "reason": ""}), " (land refused at land)")
 
 
@@ -375,6 +411,22 @@ class EndToEnd(unittest.TestCase):
             con.commit()
             con.close()
             return fs.read_threads_db(path, NOW)["threads"][0]
+
+    def test_last_message_ties_within_a_millisecond_go_to_the_finer_time_then_the_id(self):
+        early, late = "2026-12-20T13:00:00.123100Z", "2026-12-20T15:00:00.123200+02:00"
+        for name, rows, expected in (
+            ("finer time", [("m9", early, "Earlier."), ("m1", late, "Later.")], "Later."),
+            ("same time", [("m1", early, "First ID."), ("m2", early, "Second ID.")], "Second ID."),
+        ):
+            for order in (rows, rows[::-1]):
+                with self.subTest(name=name, first=order[0][0]), tempfile.TemporaryDirectory() as tmp:
+                    con = make_db(Path(tmp) / "ties.sqlite")
+                    con.executemany("INSERT INTO fixture_rows VALUES ('message', ?)", [(json.dumps({
+                        "message_id": mid, "thread_id": "t", "role": "assistant", "created_at": at,
+                        "payload_json": json.dumps({"text": text}),
+                    }),) for mid, at, text in order])
+                    self.assertEqual(fs._last_message_text(con, "t"), expected)
+                    con.close()
 
     def test_thread_filters_background_tasks(self):
         agent = {"kind": "agent"}

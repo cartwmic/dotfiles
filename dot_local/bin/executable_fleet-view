@@ -75,7 +75,7 @@ needs_you_above (effective pointer mode), open_ids (all open lead IDs including 
 coordinator_runs, leads_outside_hq, parked_count, parked_ids (parked thread IDs, also with --all),
 parked_oldest_s (oldest parked age in whole seconds, null when none),
 source (sqlite), db_ms, show_all, closed_24h, merged_24h, refused_24h, displayed_merges (one {change_id, run, action}
-per printed receipt), displayed_refusals (one {repo, pr, change_id, failed_stage} per printed PR suffix), and the error
+per printed receipt, plus repo, prs, ts and merge_sha when it has neither ID), displayed_refusals (one {repo, pr, change_id, failed_stage} per printed PR suffix), and the error
 for a failure. Both displayed lists are empty for --gate-measures. Gate fields:
   gate_missed          int    open-items --measures: owner gates Main's list misses
   gate_missed_max_age_h float  the oldest of those, in hours
@@ -152,16 +152,16 @@ def one_line(text, limit=QUOTE_CHARS):
     return kept + "…" if len(kept) < len(flat) else kept
 
 
-def first_paragraph(text):
+def first_paragraph(text, more=MORE):
     """The first paragraph of a text (up to its first blank line), whitespace folded onto one line. At most QUOTE_CAP characters is
-    printed whole. Longer: cut after the last full sentence that ends within QUOTE_CAP characters, then MORE. With no sentence end inside that
+    printed whole. Longer: cut after the last full sentence that ends within QUOTE_CAP characters, then `more`. With no sentence end inside that
     limit, cut at the last space inside it. A first word longer than the limit is kept whole and the cut is at the next space after it. A
-    sentence end or a space inside a Markdown link or a bare URL is never a cut point, so a link is never split. MORE is added whenever text is
+    sentence end or a space inside a Markdown link or a bare URL is never a cut point, so a link is never split. `more` is added whenever text is
     left out, a later paragraph included, and only then. Nothing is cut with an ellipsis."""
     body = str(text or "").strip()
     first, _, rest = re.sub(r"\n[ \t]*\n\s*", "\n\n", body).partition("\n\n")
     flat = " ".join(first.split())
-    left_out = MORE if rest.strip() else ""
+    left_out = more if rest.strip() else ""
     if len(flat) <= QUOTE_CAP:
         return flat + left_out
     spans = [(m.start(), m.end()) for m in LINK_SPAN.finditer(flat)]
@@ -171,12 +171,12 @@ def first_paragraph(text):
 
     ends = [m.end() for m in SENTENCE_END.finditer(flat) if m.end() <= QUOTE_CAP and not inside(m.start()) and not inside(m.end())]
     if ends:
-        return flat[: ends[-1]] + MORE
+        return flat[: ends[-1]] + more
     spaces = [at for at, char in enumerate(flat) if char == " " and not inside(at)]
     before = [at for at in spaces if at <= QUOTE_CAP]
     after = [at for at in spaces if at > QUOTE_CAP]
     cut = before[-1] if before else (after[0] if after else None)
-    return flat + left_out if cut is None else flat[:cut] + MORE
+    return flat + left_out if cut is None else flat[:cut] + more
 
 
 def idle_line(text):
@@ -243,12 +243,12 @@ def thread_state(thread, now):
 
 
 def format_refusal_note(ref):
-    """Format a land refusal record into a short inline suffix for an open PR."""
+    """A land refusal as an inline suffix for an open PR: the reason, cut like a lead's quote so its links and findings stay readable."""
     if not isinstance(ref, dict):
         return ""
     stage = ref.get("failed_stage") or "land"
-    raw_why = re.sub(r"^Address review findings for #\d+[:\s]+", "", ref.get("reason") or "")
-    why = one_line(raw_why, 60)
+    raw_why = re.sub(r"^Address review findings for (?:#|pr-)\d+[:\s]+", "", ref.get("reason") or "")
+    why = first_paragraph(raw_why, " (more in `change replay %s`)" % ref["change_id"] if ref.get("change_id") else " (more in the action log)")
     return " (land refused at %s%s)" % (stage, ": " + why if why else "")
 
 
@@ -665,8 +665,7 @@ def build(data, now, needs_you_above=False, show_all=False):
         "displayed_refusals": displayed_refusals,
         "closed_24h": len(closed),
         "merged_24h": len(merged),
-        "displayed_merges": [{"change_id": r["change_id"], "run": r["run"], "action": r["action"]}
-                             for r in displayed_merges],
+        "displayed_merges": [fs.receipt_ids(r) for r in displayed_merges],
     }
     if data.get("open_items_present"):
         counts["open_items"] = len(open_items)

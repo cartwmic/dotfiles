@@ -289,7 +289,7 @@ def parse_actions_lines(lines, cutoff=None, *, include_refusals=True):
             "reason": str(row.get("reason") or ""),
         }
         key = (run, change, action) if run or change else (
-            rec["repo"], tuple(rec["prs"]), action, ts, outcome, rec["failed_stage"], rec["reason"])
+            rec["repo"], tuple(rec["prs"]), action, ts, outcome, rec["merge_sha"], rec["failed_stage"], rec["reason"])
         prev = terminal.get(key)
         if prev and (prev["dt"], prev["outcome"] != "refused") >= (ts, outcome != "refused"):
             continue
@@ -351,6 +351,14 @@ def parse_workflow_alerts(lines, cutoff=None):
         })
     alerts.sort(key=lambda r: r["dt"], reverse=True)
     return alerts
+
+
+def receipt_ids(rec):
+    """What a log needs to say which receipt was shown. Without a run or change ID, the receipt's own details name it."""
+    ids = {"change_id": rec["change_id"], "run": rec["run"], "action": rec["action"]}
+    if not (rec["change_id"] or rec["run"]):
+        ids.update(repo=rec["repo"], prs=rec["prs"], ts=rec["ts"], merge_sha=rec["merge_sha"])
+    return ids
 
 
 def format_receipt_line(rec):
@@ -486,12 +494,13 @@ def load_steward_ids(agent_ops_dir):
 
 
 def _last_message_text(con, thread_id):
+    """The newest assistant message. julianday() handles offsets but stops at milliseconds, so ties go to the finer fraction, then the ID."""
     row = con.execute(
         """
         SELECT json_extract(payload_json, '$.text')
         FROM orchestration_v2_projection_messages
         WHERE thread_id = ? AND role = 'assistant'
-        ORDER BY julianday(created_at) DESC
+        ORDER BY julianday(created_at) DESC, CAST('0' || substr(created_at, 20) AS REAL) DESC, message_id DESC
         LIMIT 1
         """,
         (thread_id,),
