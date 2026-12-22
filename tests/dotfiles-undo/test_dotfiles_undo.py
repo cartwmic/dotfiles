@@ -262,10 +262,10 @@ class DotfilesUndo(unittest.TestCase):
             self.ok()
             self.same(want, but=() if want is self.two else OWNER)
 
-    def fails(self, *args, code=1):
+    def fails(self, *args, code=1, **options):
         """A refused run changes nothing outside the store and is logged. Returns its outcome."""
         before = self.picture()
-        done = self.undo(*args)
+        done = self.undo(*args, **options)
         self.assertEqual(code, done.returncode, done.stdout + done.stderr)
         self.assertEqual(before, self.picture())
         self.assertEqual(code, self.log()[-1]["exit"])
@@ -410,36 +410,42 @@ class DotfilesUndo(unittest.TestCase):
                 self.assertLessEqual({"~/.gitconfig", "~/.local/state/pi-mcp-lazy/mine", "~/.claude/skills/two"}, set(self.log()[-1]["left_alone"]))
 
     def test_what_is_behind_a_link_that_replaced_a_folder_is_never_touched(self):
-        """A new folder (.new/dir), one both versions have (systemd's), and one no version tracks (gh-wrapper's), each moved away and linked to the owner's own."""
+        """A new folder (.new/dir), one both versions have (systemd's), and one no version tracks (gh-wrapper's), each moved away and linked to the owner's own. The links stay."""
+        self.third()
+        self.apply()
         mine = self.home / "personal"
         for folder, name in ((".new/dir", "file"), (".config/systemd/user", "a.service"), (".config/gh-wrapper", "policy")):
             (self.home / folder).rename(self.home / ("moved-" + name))
             write(mine / name, "mine\n")
             os.symlink(mine, self.home / folder)
-        for args in ((), ("--forward",)):
+        for args in ((), (), ("--forward",), ("--forward",)):
             self.ok(*args)
             self.assertEqual(["mine\n"] * 3, [(mine / name).read_text() for name in ("file", "a.service", "policy")])
-            if not args:
-                self.assertIn("~/.config/gh-wrapper/policy", self.log()[-1]["left_alone"])
-                self.assertEqual("one\n", (self.home / ".config/systemd/user/a.service").read_text())
-                self.assertFalse(os.path.lexists(self.home / ".new"))
-        self.assertEqual([str(mine)] * 3, [os.readlink(self.home / folder) for folder in (".new/dir", ".config/systemd/user", ".config/gh-wrapper")])
+            self.assertEqual([str(mine)] * 3, [os.readlink(self.home / folder) for folder in (".new/dir", ".config/systemd/user", ".config/gh-wrapper")])
+            for path in (".new/dir/file", ".config/systemd/user/a.service", ".config/gh-wrapper/policy"):
+                self.assertIn("~/" + path, self.log()[-1]["left_alone"])
 
-    def test_a_folder_that_was_a_link_when_the_version_was_installed_works(self):
-        elsewhere = self.home / "elsewhere"
-        (self.home / ".config/gh-wrapper").rename(elsewhere)
-        os.symlink(elsewhere, self.home / ".config/gh-wrapper")
-        self.third(SETUP.replace("VERSION", "three"))
-        self.apply()
-        for version in ("four", "five"):
-            write(self.src / "run_onchange_after_20_setup.sh", SETUP.replace("VERSION", version))
-            self.commit("Version " + version)
-            self.apply()
-        self.ok()
-        self.assertEqual("four\n", (elsewhere / "policy").read_text())
-        self.ok("--forward")
-        self.assertEqual("five\n", (elsewhere / "policy").read_text())
-        self.assertNotIn("~/.config/gh-wrapper/policy", self.log()[-1]["left_alone"])
+    def test_nothing_a_link_leads_to_is_touched_whoever_made_it_and_whenever(self):
+        """A link at a folder, a folder further up, a file, and Claude's and chezmoi's own files, there before the last install or made after it."""
+        state = str(self.work / "cfg/chezmoistate.boltdb")
+        for place, named in ((".config/gh-wrapper", "~/.config/gh-wrapper/policy"), (".local/share/agent-harness/generated", None), (".config", "~/.config/gh-wrapper/policy"), (".changed", None),
+                             (".claude.json", "~/.claude.json"), (state, state), (str(self.work / "cfg"), state)):
+            for installed in (False, True):
+                with self.subTest(place=place, installed=installed):
+                    self.setUp()
+                    link, mine = self.home / place, self.home / "mine"
+                    link.rename(mine)
+                    link.symlink_to(mine)
+                    if installed:
+                        self.third(SETUP.replace("VERSION", "three"))
+                        self.apply()
+                    there = {path: path.read_bytes() for path in (mine, *mine.rglob("*")) if path.is_file()}
+                    for args in ((), ("--forward",)):
+                        self.ok(*args)
+                        self.assertEqual(there, {path: path.read_bytes() for path in (mine, *mine.rglob("*")) if path.is_file()})
+                        if place != ".config" or not installed:   # that install made it a real folder again, so the undo gives the link back
+                            self.assertEqual(bool(named), named in self.log()[-1]["left_alone"])
+                    self.assertEqual("three\n" if installed else "two\n", (self.home / ".changed").read_text())
 
     def test_a_file_with_a_name_like_a_temporary_one_stays(self):
         names = ["..changed.dotfiles-undo", ".dotfiles-undo-mine"]
@@ -601,6 +607,30 @@ class DotfilesUndo(unittest.TestCase):
         self.ok()
         self.same(self.one)
 
+    def test_an_update_by_hand_that_stopped_part_way_is_named_and_the_installed_version_can_be_asked_for(self):
+        """dotfiles-update holds back a file the owner edited, writes the others and runs no script, so nothing was saved."""
+        real = {"PATH": self.env["PATH"]}
+        write(self.home / ".claude/settings.json", "edited\n")
+        for name in ("dot_claude/settings.json", "dot_newer/file"):
+            write(self.src / name, "three\n")
+        three = self.third()
+        self.ok("--dry-run", **real)
+        self.assertEqual(self.v1, self.log()[-1]["target"])   # the checkout has only moved
+        self.update_by_hand(code=3)
+        half, copies = self.picture(), self.copies()
+        for args in (("--dry-run",), ()):
+            self.assertEqual("half-written", self.fails(*args, **real))
+            self.assertIn("files of %s are here, but %s is the version installed last" % (three[:12], self.v2[:12]), self.log()[-1]["reason"])
+            self.assertIn("dotfiles-undo --to " + self.v2[:12], self.log()[-1]["reason"])
+        self.ok("--to", self.v2[:12], "--dry-run", **real)
+        self.assertEqual((half, copies), (self.picture(), self.copies()))
+        self.ok("--to", self.v2[:12], **real)
+        self.same(self.two, but=())
+        self.ok("--forward", **real)
+        self.same(half, but=())
+        self.ok(**real)
+        self.same(self.two, but=())
+
     # --- which version is good ----------------------------------------------------------------------------------------------------------------
 
     def test_a_version_whose_setup_script_failed_is_gone_past(self):
@@ -761,6 +791,16 @@ class DotfilesUndo(unittest.TestCase):
         self.assertEqual(11, len(self.copies()))
         self.ok()
         self.same(self.one)
+
+    def test_clean_up_counts_only_finished_versions_among_the_ten(self):
+        good = json.loads((self.store / "copies" / self.copies()[0]).read_text())
+        (self.store / "copies" / self.copies()[0]).unlink()
+        names = ["20200101T0000%02d.000000Z" % second for second in range(12)]
+        for name in names:
+            write(self.store / "copies" / (name + ".json"), json.dumps({**good, "finished": name != names[8]}))
+        write(self.store / "state.json", json.dumps({**self.state(), "back": names}))
+        self.save("--applied")
+        self.assertEqual([name + ".json" for name in names[1:]], self.copies())
 
     def test_the_store_is_private_and_every_run_is_logged(self):
         write(self.home / ".settings", "made-up-secret-91\n")

@@ -84,10 +84,14 @@ class LastGood(unittest.TestCase):
         self.assertIsNone(undo.last_good([], {}.get))
 
 
-class Parents(unittest.TestCase):
-    def test_the_folders_above_the_highest_first(self):
-        self.assertEqual([".a", ".a/b"], undo.parents(".a/b/c"))
-        self.assertEqual([], undo.parents(".a"))
+class FromChezmoi(unittest.TestCase):
+    def test_what_is_there_is_chezmois_when_it_is_what_chezmoi_says_it_wrote(self):
+        link = {"type": "symlink", "contentsSHA256": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"}   # of "x"
+        file, folder = {"type": "file", "mode": 0o600, "contentsSHA256": "new"}, {"type": "dir", "mode": (1 << 31) + 0o755}
+        for want, entry, at in ((True, NEW, file), (False, MINE, file), (False, ["file", 0o644, "new"], file), (False, NO, file), (True, FOLDER, folder), (False, FOLDER, file),
+                                (True, ["link", "x"], link), (False, ["link", "y"], link), (False, ["link", "x"], file), (False, NO, {"type": "remove"})):
+            with self.subTest(entry=entry, at=at):
+                self.assertIs(want, undo.from_chezmoi(entry, at))
 
 
 if __name__ == "__main__":

@@ -3,7 +3,9 @@
 # A setup script that fails stops chezmoi before this one, and that version is then never called good. Its name must stay last (tests/dotfiles-undo).
 # It runs once for each source commit, because this line changes with it: {{ output "sh" "-c" "git -C \"$1\" rev-parse HEAD 2>/dev/null || true" "sh" .chezmoi.sourceDir | trim }}
 # With --keep-going chezmoi comes here after a failure too, so then nothing is said.
+# dotfiles-apply says it itself, after its own check that nothing is still pending.
 set -eu
+[ -z "${DOTFILES_APPLY_MARKS_INSTALLED:-}" ] || exit 0
 case " ${CHEZMOI_ARGS:-} " in *" --keep-going "* | *" -k "* | *" --keep-going=true "*)
   echo "[undo_installed] --keep-going: a failed script cannot be seen from here, so this version is not marked as good for dotfiles-undo." >&2
   exit 0 ;;

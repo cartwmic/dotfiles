@@ -351,6 +351,15 @@ def undo_copy(source, *args):
     return "dotfiles-undo save exited %d (above)" % code if code else None
 
 
+def never_finished():
+    """Whether dotfiles-undo's record says that the install of the version in use began and did not finish."""
+    try:
+        with open(os.path.join(os.path.dirname(state_dir()), "dotfiles-undo/state.json")) as handle:
+            return json.load(handle)["installed"]["finished"] is False
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def always_runs(path):
     """True for a run_after_ or run_before_ script: chezmoi lists it after every apply because it runs on every apply, so it is not a pending change. The two scripts
     that call dotfiles-undo are no change either: chezmoi lists them at every new commit, and this command makes the same two calls itself."""
@@ -406,8 +415,6 @@ def apply_paths(named, entries, leave=(), guard=None):
 def apply_whole(entries, guard=None):
     """Everything pending, by `dotfiles-update --no-pull`: it applies what loses nothing, runs the scripts last, and holds back a path edited here. `guard` is
     called with the pending paths before anything is shown or applied."""
-    if not entries:
-        return []
     if guard:
         guard([path for _, path in entries])
     print(chezmoi("diff", "--no-pager", "--exclude=scripts", check=False).stdout, end="")
@@ -459,9 +466,11 @@ def apply(args, record, home, source, argv):
             raise Stop("undo-copy", "no copy of the present files could be kept for dotfiles-undo, so nothing was applied: %s\n"
                        "To apply without a way back, run this again with --no-undo-copy." % problem)
 
-    applied = apply_whole(entries, guard) if record["whole"] else apply_paths(named, entries, leave, guard)
+    os.environ["DOTFILES_APPLY_MARKS_INSTALLED"] = "1"   # for the last run script: this command says that the install finished, after its own check
+    again = record["whole"] and not entries and never_finished()   # nothing is pending any more, but the install that left something never got to its end
+    applied = apply_paths(named, entries, leave, guard) if not record["whole"] else apply_whole(entries, guard) if entries or again else []
     record["paths"] = [path.replace(home, "~", 1) if path.startswith(home + os.sep) else path for path in applied]
-    if not applied:
+    if not applied and not again:
         record["outcome"] = "nothing-to-do"
         print("dotfiles-apply: nothing to do: tested commit %s (%s) is in place and everything asked for is already current" % (commit[:12], run))
         return 0

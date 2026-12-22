@@ -860,10 +860,13 @@ When a new version of the setup breaks this machine, one command puts the last g
 - It keeps a copy of everything it replaces in `~/.local/state/dotfiles-undo` (private to you: a copy can hold a key). A file you or a program changed since the install is
   put back too, and named: the output gives the path of your version, under `~/.local/state/dotfiles-undo/blobs`. A token replaced since is the old one again until you copy it back.
 - It starts, stops and restarts no service. When a systemd unit file changed, it runs `systemctl --user daemon-reload`, so systemd reads the unit files again.
-- "Good" means that its install finished: the last step of an apply says so. A version whose setup script failed is gone past, and named; `--list` marks it and `--to` still goes there.
+- "Good" means that its install finished: the last step of an apply says so. A version whose setup script failed is gone past, and named; `--list` marks it and `--to` still goes there
+  (but not when `dotfiles-update` installed both it and the version after it by hand: then no copy of it was made).
+- When `dotfiles-update` stopped part-way by hand (it holds back a file you edited, writes the others and runs no script), a plain `dotfiles-undo` changes nothing, names both versions and
+  says which `--to` goes back to the installed one.
 - It leaves alone, names and counts apart: an `authorized_keys` that differs (an old copy could take a key away); files that are yours once they exist; a file where only setup scripts
-  write that was not there when the last install finished, and a skill link that points somewhere else (yours, or another program's); and everything behind a link that stands where the
-  setup had a folder.
+  write that was not there when the last install finished, and a skill link that points somewhere else (yours, or another program's); and whatever a link leads to: everything behind a
+  folder that is a link (a link you put where the setup had a folder stays), and `~/.claude.json` or chezmoi's state when that is a link itself.
 - Saved content is checked before the first change. If some is damaged, nothing is changed and the files are named.
 - It holds the next `dotfiles-apply` with the stop file until you go forward or remove that file. A pod applies the newest tested version again when it restarts.
 - It does not restore programs (mise, system packages, T3), whether a service is running, `/etc`, or anything on GitHub. Open T3 runs are listed as a warning. An older version puts the

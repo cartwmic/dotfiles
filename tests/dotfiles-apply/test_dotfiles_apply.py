@@ -1017,6 +1017,40 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
                 self.assertIn("This goes past", self.undo())
                 self.assertEqual(self.read(".a"), "one\n")
 
+    def test_a_version_this_command_rejected_is_good_only_after_an_apply_that_ends_well(self):
+        """Every script ran, the last one too, and something was still pending. Put right by hand, nothing is pending: a whole apply then runs again and says it finished."""
+        for again, back_at in ((False, "one"), (True, "two")):
+            with self.subTest(again=again):
+                self.setUp()
+                self.write("dot_a", "two\n")
+                self.write("run_onchange_after_10_mark.sh", '#!/bin/sh\necho bad > "$HOME/.a"\n')
+                two = self.commit("two")
+                self.set_green(two)
+                self.assertEqual((1, "still-pending"), (self.apply("--contains", two, "--whole-commit").returncode, self.log()[-1]["outcome"]))
+                (self.home / ".a").write_text("two\n")
+                if again:
+                    self.assertEqual((0, "applied"), (self.apply("--contains", two, "--whole-commit").returncode, self.log()[-1]["outcome"]))
+                    self.assertEqual((0, "nothing-to-do"), (self.apply("--contains", two, "--whole-commit").returncode, self.log()[-1]["outcome"]))
+                self.write("dot_a", "three\n")
+                self.write("run_onchange_after_10_mark.sh", "#!/bin/sh\nexit 0\n")
+                three = self.commit("three")
+                self.set_green(three)
+                self.assertEqual(0, self.apply("--contains", three, "--whole-commit").returncode)
+                self.undo()
+                self.assertEqual(back_at + "\n", self.read(".a"))
+
+    def test_a_version_whose_every_time_script_fails_is_not_good_the_second_time_either(self):
+        self.write("run_after_20_always.sh", "#!/bin/sh\nexit 1\n")
+        change = self.commit("change")
+        self.set_green(change)
+        for _ in range(2):
+            self.apply("--contains", change, "--whole-commit")
+        self.write("dot_a", "two\n")
+        change = self.commit("two")
+        self.set_green(change)
+        for _ in range(2):
+            self.assertEqual((1, "failed"), (self.apply("--contains", change, "--whole-commit").returncode, self.log()[-1]["outcome"]))
+
     def test_no_copy_means_no_apply_unless_it_is_asked_for(self):
         self.write("dot_a", "two\n")
         change = self.commit("change")
