@@ -66,6 +66,11 @@ const GAPS: [string, (out: Closeout) => unknown][] = [
   ["the owner's words", out => { out.asked[0].words = ""; }],
   ["into asked", out => { out.asked = []; }],
   ["exactly one of proof", out => { out.lines[0].proof = ""; }],
+  ["words: the owner's words", out => { out.asked.push({ proof: "It came", not_done: "" } as Closeout["asked"][0]); }],
+  ["Add the field not_done", out => { out.asked.push({ words: "and deliver it", proof: "It came" } as Closeout["asked"][0]); }],
+  ["Add the field proof", out => { out.asked.push({ words: "and deliver it", not_done: "Moved to AGENT-2" } as Closeout["asked"][0]); }],
+  ["Add the field not_run", out => { delete (out.examples[0] as Partial<Closeout["examples"][0]>).not_run; }],
+  ["Add the field test", out => { delete (out.examples[0] as Partial<Closeout["examples"][0]>).test; }],
   ["exactly one of proof", out => { out.asked[0].not_done = "also not done"; }],
   ["one line of proof", out => { out.lines[0].proof = "two\nlines"; }],
   ["lines must repeat", out => { out.lines = []; }],
@@ -97,6 +102,7 @@ test.skip("skipped", () => {});
 test("skips itself", t => t.skip("later"));
 test.todo("planned");
 describe("only skipped inside", () => { it.skip("x", () => {}); });
+describe("one of two", () => { it("twice", () => {}); it.skip("twice", () => {}); });
 /*
 test("commented", () => {});
 */
@@ -110,22 +116,41 @@ class A(unittest.TestCase):
     @unittest.expectedFailure
     def test_known_bad(self): self.fail()
     # def test_commented(self): pass
+    def test_docstring(self): "Sends the text."
+    def test_talks(self): print("on stderr", file=__import__("sys").stderr)
+    def test_exits(self): __import__("atexit").register(__import__("os")._exit, 3)
 unittest.main()
 `,
+  // Runners that ignore the name they are given: they exit 0 and list another test, or no name at all.
+  "other.py": `import sys, unittest
+class A(unittest.TestCase):
+    def test_text(self): pass
+    # def test_removed(self): pass
+unittest.main(argv=[sys.argv[0], "-v"])
+`,
+  "quiet.py": `import sys, unittest
+class A(unittest.TestCase):
+    def test_text(self): pass
+unittest.main(argv=[sys.argv[0]])
+`,
 };
-const RUNS: [string, string[], string[]][] = [
-  ["a.test.ts", ["costs $5 (or #1)?", "nested"], ["fails", "skipped", "skips itself", "planned", "only skipped inside", "commented", "gone", "nest", "costs ."]],
-  ["test_a.py", ["test_text"], ["test_fails", "test_skipped", "test_known_bad", "test_commented", "test_gone", "test_te", "text"]],
+const RUNS: [string, Record<string, string[]>][] = [
+  ["a.test.ts", { passed: ["costs $5 (or #1)?", "nested"], failed: ["fails"], skipped: ["skipped", "skips itself", "planned", "twice"],
+    missing: ["a.test.ts", "group", "only skipped inside", "commented", "gone", "nest", "costs ."] }],
+  ["test_a.py", { passed: ["test_text", "test_docstring"], failed: ["test_fails", "test_known_bad"], skipped: ["test_skipped"],
+    missing: ["test_commented", "test_gone", "test_te", "text"], unclear: ["test_talks", "test_exits"] }],
+  ["other.py", { passed: ["test_text"], missing: ["test_removed"] }],
+  ["quiet.py", { missing: ["test_text"] }],
 ];
-test("only a test that ran, passed and was not skipped counts", () => {
+test("only a test the runner itself lists as passed counts", () => {
   const dir = mkdtempSync(join(tmpdir(), "named-test-"));
   try {
     for (const [file, source] of Object.entries(TESTS)) writeFileSync(join(dir, file), source);
-    for (const [file, good, bad] of RUNS) {
-      for (const name of [...good, ...bad]) {
-        const { command: [bin, ...args], passed } = namedTest(file, name);
+    for (const [file, results] of RUNS) {
+      for (const [expected, name] of Object.entries(results).flatMap(([expected, names]) => names.map(name => [expected, name]))) {
+        const { command: [bin, ...args], result } = namedTest(file, name);
         const { status, stdout, stderr } = spawnSync(bin, args, { cwd: dir, encoding: "utf8", env: { ...process.env, NODE_TEST_CONTEXT: undefined } });
-        assert.equal(status === 0 && passed.test(stdout + "\n" + stderr), good.includes(name), file + "::" + name + "\n" + stdout + stderr);
+        assert.equal(result(status, stdout + "\n" + stderr), expected, file + "::" + name + "\n" + stdout + stderr);
       }
     }
   } finally { rmSync(dir, { recursive: true }); }

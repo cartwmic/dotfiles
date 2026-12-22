@@ -58,25 +58,29 @@ function git(...args) {
 }
 /** Run one test in a clean copy of main. A git failure keeps git's words; a test's own output goes to the screen and not to the log. */
 function runOnMain(file, name) {
-  const { command: [bin, ...args], passed } = namedTest(file, name);
+  const { command: [bin, ...args], result } = namedTest(file, name);
   git("cat-file", "-e", "origin/main:" + file);
+  const main = git("rev-parse", "--short", "origin/main").trim();
   const copy = path.join(require("node:os").tmpdir(), "closeout-" + randomUUID());
-  git("worktree", "add", "--quiet", "--detach", copy, "origin/main");
+  git("worktree", "add", "--quiet", "--detach", copy, main);
   try {
     const { error, status, stdout, stderr } = spawnSync(bin, args, { cwd: copy, encoding: "utf8", maxBuffer: 1 << 26, timeout: 600_000 });
-    if (status === 0 && passed.test(stdout + "\n" + stderr)) return;
+    const said = error ? "unclear (" + error.code + ")" : result(status, stdout + "\n" + stderr);
+    if (said === "passed") return;
     console.error([stdout, stderr, error?.message].join("\n").trim().split("\n").slice(-20).join("\n"));
-    throw Error(file + "::" + name + " did not run and pass on origin/main (a skipped test does not count). Fix it or run git fetch. If it cannot run here, say why in not_run");
+    throw Error(file + "::" + name + " is not proven on origin/main at " + main + ": " + said + ". Fix it or run git fetch. If it cannot run here, or its runner does not list each test by name, say why in not_run");
   } finally { git("worktree", "remove", "--force", copy); }
 }
+const reports = path.join(path.dirname(state), "agent-harness");
+const log = process.env.AGENT_HARNESS_REPORT_LOG || path.join(reports, "agent-reports.jsonl");
 function closed(sha256) {
-  const log = process.env.AGENT_HARNESS_REPORT_LOG || path.join(path.dirname(state), "agent-harness/agent-reports.jsonl");
   return fs.existsSync(log) && fs.readFileSync(log, "utf8").split("\n").some(line => {
     try { const row = JSON.parse(line); return row.run === sha256 && row.stage === "closeout"; } catch { return false; }
   });
 }
 /** One closeout per intent. Its line in the log every repository shares is the single write that closes it, so a run stopped at any point can be
- * repeated. The lock is a SQLite transaction because the system drops it when the process dies; a second closeout at the same moment is refused. */
+ * repeated. This process writes the line itself: a helper could outlive it and write after the lock is gone. The lock is a SQLite transaction because
+ * the system drops it when the process dies; a second closeout at the same moment is refused. */
 function closeout(record) {
   const { repoSlug } = require(root + "/seats/load-bars.ts");
   const origin = repoSlug(git("remote", "get-url", "origin").trim());
@@ -97,8 +101,14 @@ function fillOrClose(record, file) {
   }
   const input = JSON.parse(fs.readFileSync(file, "utf8"));
   const { notDone, notRun, report } = checkCloseout(record, input, runOnMain);
-  run(path.join(__dirname, "agent-report"), record.sha256, "closeout", process.env.COORDINATOR_SEAT || "lead", record.repo + ": " + input.friction.trim());
-  if (!closed(record.sha256)) throw Error("agent-report wrote no line, so this is not closed. Is agent-report.off in the agent-harness state folder? Remove it and run this again");
+  const off = path.join(reports, "agent-report.off");
+  if (fs.existsSync(off)) throw Error("The feedback log is switched off, so this is not closed. Remove " + off + " and run this again");
+  const { T3CODE_THREAD_ID, CODEX_THREAD_ID, CLAUDE_CODE_SESSION_ID, COORDINATOR_SEAT } = process.env;
+  fs.mkdirSync(path.dirname(log), { recursive: true });
+  // The same fields as a line from agent-report.
+  fs.appendFileSync(log, JSON.stringify({ ts: new Date().toISOString().slice(0, 19) + "Z", run: record.sha256, stage: "closeout", seat: COORDINATOR_SEAT || "lead",
+    message: record.repo + ": " + input.friction.trim(), session: T3CODE_THREAD_ID || CODEX_THREAD_ID || CLAUDE_CODE_SESSION_ID || null }) + "\n");
+  if (!closed(record.sha256)) throw Error("The feedback log " + log + " did not keep the line, so this is not closed. Run this again");
   console.log([...report, "Not done: " + notDone + ". Not proven, test not run: " + notRun].join("\n"));
   return { sha256: record.sha256, not_done: notDone, not_run: notRun };
 }
@@ -158,6 +168,7 @@ function main() {
   }
   if (!["brief", "verify-intent", "closeout"].includes(command) || rest.length) throw Error("Use change intent, brief, verify-intent, closeout <file> or replay <id>");
   const record = JSON.parse(fs.readFileSync(file, "utf8"));
+  intent = record.sha256;
   verifyIntent(record);
   const { loadBars, resolveBarWithPaths } = require(root + "/seats/load-bars.ts");
   const bar = resolveBarWithPaths(loadBars(), "github.com/" + record.repo, []);
@@ -181,13 +192,13 @@ function main() {
   console.log("Intent: " + record.sha256);
   return { sha256: record.sha256, card: record.card || null, owner_message: card?.ownerMessage || null };
 }
-let result;
+let result, intent;
 try { result = { outcome: "ok", ...main() }; }
 catch (err) {
   process.exitCode = 1;
   const reason = err instanceof SyntaxError ? "Invalid JSON" : err.message;
   console.error(reason);
-  result = { outcome: "refused", reason };
+  result = { outcome: "refused", reason, ...(intent && { sha256: intent }) };
 }
 appendAction({ ts: new Date().toISOString(), duration_ms: Date.now() - started, change_id,
   action: "change-" + (["intent","brief","verify-intent","closeout","replay","land"].includes(command) ? command : "usage"), stage: "result", ...result });

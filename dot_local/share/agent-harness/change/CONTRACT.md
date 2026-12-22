@@ -67,24 +67,29 @@ command again.
 | `friction` | One line on what slowed the work, or `none` |
 
 The command runs each named test once in a clean copy of `origin/main`. It
-counts only if it ran, passed and was not skipped; no matching test is a
-refusal. It can run a Python file that calls `unittest.main()` and a file of
-Node tests. For any other test, and one that needs a browser, a live system or
-another computer, write the reason in `not_run`: the report lists that example
-as not proven, with the test and the reason, and never as done. Whether a test proves its sentence is for the reviewer
-of its PR.
+counts as passed only if the runner's own list has a test of exactly that name
+and says it passed. Exit code 0 alone proves nothing. Anything else is refused,
+and the log says which: `failed`, `skipped`, `missing` or `unclear` (the
+runner's list has no plain answer), with the test, the commit and the intent.
+It can run a Python file that calls `unittest.main()` and a file of Node tests.
+For any other runner, one that does not list each test by name, and a test that
+needs a browser, a live system or another computer, write the reason in
+`not_run`: the report lists that example as not proven, with the test and the
+reason, and never as done. Whether a test proves its sentence is for the
+reviewer of its PR.
 
 The command refuses a checkout of another repository, an unfilled row, a
-changed line or example, and a second closeout of the same intent. When git
-itself fails it refuses with git's own error. It does not notice an ask that
+changed line or example, a missing field, and a second closeout of the same
+intent. When git itself fails it refuses with git's own error. It does not notice an ask that
 was left out of `asked`: copying every one is up to the lead. Whether a proof
 is true is for the lead and the owner.
 
-It then sends one line to `agent-report`, the one log every repository shares
-(`agent-harness/agent-reports.jsonl`, stage `closeout`): the repository and
-the friction, or `none`. That line is what closes the intent. The command looks
-for it afterwards, so a log that is switched off or cannot be written leaves
-the intent open. If it is stopped at any point, run it again. Two closeouts at
+It then adds one line to the one log every repository shares
+(`agent-harness/agent-reports.jsonl`, the log `agent-report` writes, stage
+`closeout`): the repository and the friction, or `none`. That line is what
+closes the intent, so a log that is switched off or cannot be written leaves
+the intent open. The command writes it itself, while it holds a lock, so no
+helper can write it later. If it is stopped at any point, run it again. Two closeouts at
 the same moment cannot both log: the second is refused. Last, it prints the
 report.
 

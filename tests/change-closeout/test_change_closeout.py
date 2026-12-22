@@ -37,7 +37,8 @@ class ChangeCloseout(unittest.TestCase):
         cls.git(cls, "init", "-q")
         cls.git(cls, "remote", "add", "origin", "https://github.com/cartwmic/scratch.git")
         (cls.repo / "test_refund.py").write_text("import unittest\nclass Refund(unittest.TestCase):\n    def test_text(self): pass\n    def test_date(self): pass\nunittest.main()\n")
-        (cls.repo / "refund.test.ts").write_text('import { test } from "node:test";\ntest("shows the refund date", () => {});\n/*\ntest("is planned", () => {});\n*/\n')
+        (cls.repo / "refund.test.ts").write_text('import { test } from "node:test";\ntest("shows the refund date", () => {});\n/*\ntest("is planned", () => {});\n*/\ntest.skip("is skipped", () => {});\ntest("fails", () => { throw Error("no"); });\n')
+        (cls.repo / "own_name.py").write_text("import sys, unittest\nclass A(unittest.TestCase):\n    def test_other(self): pass\nunittest.main(argv=[sys.argv[0], '-v'])\n")
         cls.git(cls, "add", ".")
         cls.git(cls, "commit", "-qm", "tests")
 
@@ -133,23 +134,24 @@ class ChangeCloseout(unittest.TestCase):
             self.assertIn("already closed out", self.change("closeout", ok=False))
             self.assertEqual(self.friction()[-1], (out["intent"], "closeout", "cartwmic/scratch: the refund sandbox was down"))
         self.assertEqual(len(self.friction()), 2)
-        self.assertEqual(sorted(path.name for path in self.repo.iterdir()), [".git", "intent.json", "refund.test.ts", "test_refund.py"])
+        self.assertEqual(sorted(path.name for path in self.repo.iterdir()), [".git", "intent.json", "own_name.py", "refund.test.ts", "test_refund.py"])
         closed = [row for row in self.rows("coordinator/actions.jsonl") if row["action"] == "change-closeout"]
         self.assertEqual([row["outcome"] for row in closed], ["ok", "ok", "refused"] * 2)
         self.assertEqual(closed[1]["not_done"], 1)
 
+    def at_the_log_line(self, script):
+        """Run one closeout with this JavaScript in place of the write of its log line; write() does the real one."""
+        hook = self.dir / "hook.js"
+        hook.write_text("const fs = require('node:fs'); const real = fs.appendFileSync; delete process.env.NODE_OPTIONS;\n"
+                        "fs.appendFileSync = (...args) => { const write = () => real(...args); " + script + " };\n")
+        return subprocess.run(["change", "closeout"], cwd=self.repo, env={**self.env, "NODE_OPTIONS": f"--require={hook}"}, capture_output=True, text=True, timeout=60)
+
     def test_a_closeout_killed_around_its_log_line_can_be_run_again(self):
         self.land()
-        report = self.bin / "agent-report"
-        real = report.read_text()
-        shutil.copy2(report, self.bin / "real-report")
-        for source, kill in (("before the line", "kill -9 $PPID"), ("after the line", '"${0%/*}/real-report" "$@"; kill -9 $PPID')):
+        for source, script in (("before the line", "process.kill(process.pid, 'SIGKILL');"), ("after the line", "write(); process.kill(process.pid, 'SIGKILL');")):
             with self.subTest(source):
                 out = self.closed_intent(source)
-                report.write_text("#!/bin/sh\n" + kill + "\n")
-                killed = subprocess.run(["change", "closeout"], cwd=self.repo, env=self.env, capture_output=True, timeout=60)
-                self.assertNotIn(killed.returncode, (0, 1))
-                report.write_text(real)
+                self.assertNotIn(self.at_the_log_line(script).returncode, (0, 1))
                 if source == "before the line":
                     self.assertIn("Not done: 0", self.change("closeout"))
                 self.assertIn("already closed out", self.change("closeout", ok=False))
@@ -158,12 +160,25 @@ class ChangeCloseout(unittest.TestCase):
     def test_a_second_closeout_at_the_same_moment_is_refused(self):
         self.land()
         self.closed_intent()
-        shutil.copy2(self.bin / "agent-report", self.bin / "real-report")
         # the second closeout runs in full while the first one is about to log; only the first may do so
-        (self.bin / "agent-report").write_text('#!/bin/sh\ncp "${0%/*}/real-report" "$0.new"; mv "$0.new" "$0"\nchange closeout > "$HOME/second" 2>&1\nexec "${0%/*}/real-report" "$@"\n')
-        self.assertIn("Not done: 0", self.change("closeout"))
+        first = self.at_the_log_line("""require('node:child_process').execSync('change closeout > "$HOME/second" 2>&1 || true'); write();""")
+        self.assertIn("Not done: 0", first.stdout, first.stderr)
         self.assertIn("Another closeout is running", (self.dir / "second").read_text())
         self.assertEqual(len(self.friction()), 1)
+
+    def test_the_friction_is_logged_once_even_if_a_log_helper_outlives_the_closeout(self):
+        """A helper that stops its closeout and writes later must not add a second line. The closeout has none: it writes the line itself."""
+        self.land()
+        out = self.closed_intent()
+        shutil.copy2(self.bin / "agent-report", self.bin / "real-report")
+        (self.bin / "agent-report").write_text('#!/bin/sh\nmkfifo "$HOME/go" "$HOME/wrote"; kill -9 $PPID; read x < "$HOME/go"; "${0%/*}/real-report" "$@"; echo > "$HOME/wrote"\n')
+        subprocess.run(["change", "closeout"], cwd=self.repo, env=self.env, capture_output=True, timeout=60)
+        if (self.dir / "go").exists():  # only when a helper was started: finish the closeout first, then let it write
+            (self.bin / "real-report").replace(self.bin / "agent-report")
+            self.change("closeout")
+            shutil.copy2(self.bin / "agent-report", self.bin / "real-report")
+            subprocess.run(["sh", "-c", 'echo > "$HOME/go"; read x < "$HOME/wrote"'], env=self.env, timeout=30)
+        self.assertEqual(self.friction(), [(out["intent"], "closeout", "cartwmic/scratch: the refund sandbox was down")])
 
     def test_a_checkout_of_another_repository_is_refused(self):
         self.land()
@@ -179,13 +194,20 @@ class ChangeCloseout(unittest.TestCase):
         self.assertIn("git cat-file failed: fatal: invalid object name 'origin/main'", self.change("closeout", ok=False))
         self.assertIn("invalid object name 'origin/main'", self.rows("coordinator/actions.jsonl")[-1]["reason"])
         self.land()
+        main = subprocess.run(["git", "rev-parse", "--short", "origin/main"], cwd=self.repo, env=self.env, capture_output=True, text=True, check=True).stdout.strip()
         (self.repo / "later.py").write_text((self.repo / "test_refund.py").read_text())  # passes here, but is not on main
         for test, message in (("later.py::test_text", "path 'later.py' exists on disk, but not in 'origin/main'"),
                               (str(self.repo / "later.py") + "::test_text", "git cat-file failed"),
-                              ("refund.test.ts::is planned", "refund.test.ts::is planned did not run and pass on origin/main")):
+                              ("refund.test.ts::is planned", f"refund.test.ts::is planned is not proven on origin/main at {main}: missing."),
+                              ("refund.test.ts::is skipped", "skipped."), ("refund.test.ts::fails", "failed."), ("own_name.py::test_removed", "missing."),
+                              ("refund.test.ts::refund.test.ts", "missing.")):
             out["examples"][1]["test"] = test
             self.save(self.form(), out)
-            self.assertIn(message, self.change("closeout", ok=False))
+            with self.subTest(test):
+                self.assertIn(message, self.change("closeout", ok=False))
+                row = self.rows("coordinator/actions.jsonl")[-1]  # the log alone says which request, test and commit, and what happened
+                self.assertIn(message, row["reason"])
+                self.assertEqual(row["sha256"], out["intent"])
         self.assertEqual(self.friction(), [])
         out["examples"][1]["test"] = "refund.test.ts::shows the refund date"
         self.save(self.form(), out)
@@ -221,8 +243,8 @@ class ChangeCloseout(unittest.TestCase):
         self.land()
         logs = self.state / "agent-harness"
         logs.mkdir()
-        for block, message in ((logs / "agent-report.off", "agent-report wrote no line"), (logs / "agent-reports.jsonl", "agent-report")):
-            block.symlink_to(self.dir / "repo" if block.suffix == ".off" else self.dir / "missing/log")
+        for block, message in ((logs / "agent-report.off", "The feedback log is switched off"), (logs / "agent-reports.jsonl", "ENOENT"), (logs / "agent-reports.jsonl", "did not keep the line")):
+            block.symlink_to({"ENOENT": self.dir / "missing/log", "did not keep the line": "/dev/null"}.get(message, self.dir / "repo"))
             self.assertIn(message, self.change("closeout", ok=False))
             block.unlink()
         self.assertIn("Not done: 0", self.change("closeout"))
