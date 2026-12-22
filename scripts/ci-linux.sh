@@ -613,6 +613,7 @@ python3 scripts/ci-par.py \
   tests/public-text-check \
   tests/repo-settings-check \
   tests/decisions-scan \
+  tests/plan-record \
   tests/recap-proof \
   tests/codex-merge \
   tests/stop-running-jobs \
