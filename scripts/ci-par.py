@@ -350,12 +350,11 @@ def fresh_parts(ids, n):
     return first + [ids[k::n] for k in range(n)]
 
 
-def deal(ids, held, n, split=fresh_parts):
-    """The ids that are not held, in n parts. Every listed id must be held or in exactly one part."""
-    parts = split([i for i in ids if i not in held], n)
-    if sorted([i for part in parts for i in part] + [i for i in ids if i in held]) != sorted(ids):
-        raise RuntimeError("the parts are not exactly the tests that were found")
-    return parts
+def check_parts(ids, parts, n):
+    """Refuse a split that is not n parts (a part past n is on no leg) with every id in exactly one of them. A part may be empty."""
+    if len(parts) != n or sorted(i for part in parts for i in part) != sorted(ids):
+        raise RuntimeError(f"the split is not {n} parts with each of the {len(ids)} tests in exactly one: "
+                           f"{len(parts)} parts with {sum(map(len, parts))} tests")
 
 
 def linux_pools(specs, flagged=(), dedicated=DEDICATED, sharded=SHARDED, workflow=WORKFLOW_LEGS):
@@ -770,12 +769,12 @@ def _run_pool(args, change):
                     raise RuntimeError(f"--hold names tests that {d} does not hold: {[h for h in args.hold if h not in ids]}")
                 if args.parts and d == BROWSER_DIR and PAGE_LOAD_TEST not in ids:
                     raise RuntimeError(f"no test in {d} is named {PAGE_LOAD_TEST}, which runs alone on its own leg: update PAGE_LOAD_TEST in scripts/ci-par.py")
-                parts = deal(ids, args.hold, n)
+                listed, ids = len(ids), [i for i in ids if i not in args.hold]
+                parts = fresh_parts(ids, n)
+                check_parts(ids, parts, n)
             except RuntimeError as e:
                 failures.append((d, 0.0, str(e)))
             else:
-                listed = len(ids)
-                ids = [i for i in ids if i not in args.hold]
                 method = "with the page loads isolated" if n > 1 and PAGE_LOAD_TEST in ids else "round-robin"
                 print(f"{d}: {listed} ids, {len(args.hold)} held, the other {len(ids)} dealt {method} to {n} parts: "
                       + ", ".join(str(len(part)) for part in parts) + (f"; this leg runs {', '.join(map(str, args.parts))}" if args.parts else ""), flush=True)

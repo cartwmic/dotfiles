@@ -18,8 +18,9 @@ import textwrap
 import threading
 import time
 import unittest
-from unittest import mock
+from collections import Counter
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 RUNNER = REPO / "scripts" / "ci-par.py"
@@ -466,12 +467,13 @@ class LinuxPoolsTest(unittest.TestCase):
 
     def test_a_split_that_loses_or_repeats_a_test_is_refused(self):
         mod = load_runner()
-        ids = ["a", "b", "c", "d"]
-        self.assertEqual(mod.deal(ids, ["b"], 2), [["a", "d"], ["c"]])
-        for name, split in (("loses one", lambda ids, n: mod.fresh_parts(ids[:-1], n)), ("repeats one", lambda ids, n: mod.fresh_parts([*ids, ids[0]], n)),
-                            ("runs a held one in place of another", lambda ids, n: mod.fresh_parts(["b", *ids[1:]], n))):
-            with self.subTest(name), self.assertRaises(RuntimeError):
-                mod.deal(ids, ["b"], 2, split)
+        ids = ["a", "c", "d"]
+        mod.check_parts(ids, mod.fresh_parts(ids, 2), 2)
+        mod.check_parts(ids, mod.fresh_parts(ids, 5), 5)   # fewer tests than parts: the last parts are empty
+        for name, parts in (("loses one", [["a"], ["c"]]), ("repeats one", [["a", "d"], ["c", "a"]]), ("another test in place of one", [["b", "d"], ["c"]]),
+                            ("a part too many, which no leg runs", [["a"], ["c"], ["d"]]), ("a part too few", [["a", "c", "d"]])):
+            with self.subTest(name), self.assertRaisesRegex(RuntimeError, "not 2 parts with each of the 3 tests"):
+                mod.check_parts(ids, parts, 2)
 
     def test_every_place_that_writes_the_number_of_legs_agrees(self):
         mod = load_runner()
@@ -491,8 +493,9 @@ class LinuxPoolsTest(unittest.TestCase):
         mod = load_runner()
         workflow = (REPO / ".github/workflows/ci.yml").read_text()
         steps = workflow.split("\n  tests:\n")[1].split("\n  release-pins:\n")[0].split("\n      - ")
-        where = lambda command: next(i for i, step in enumerate(steps) if re.search(rf"^        run: (.* )?{re.escape(command)}$", step, re.M))
-        put, tests, check = (where(command) for command in ("scripts/ci-package-stand-ins.sh install", "scripts/ci-linux.sh", "scripts/ci-package-stand-ins.sh check"))
+        where = lambda command: next(i for i, step in enumerate(steps) if f"\n        run: {command}\n" in f"{step}\n")
+        put, tests, check = (where(command) for command in ("scripts/ci-package-stand-ins.sh install",
+                             "mkdir -p /dev/shm/ci-tmp && TMPDIR=/dev/shm/ci-tmp scripts/ci-linux.sh", "scripts/ci-package-stand-ins.sh check"))
         self.assertTrue(put < tests < check, (put, tests, check))
         self.assertIn(f"        if: ${{{{ matrix.shard != {mod.PACKAGE_LEG} }}}}\n", steps[put])
         self.assertIn(f"        if: ${{{{ !cancelled() && matrix.shard != {mod.PACKAGE_LEG} }}}}\n", steps[check])   # after a failed test too
@@ -515,7 +518,18 @@ class LinuxPoolsTest(unittest.TestCase):
         args = mod.arg_parser().parse_args(words)
         flagged, ordinary = mod.flagged_suites(args), [s for s in args.suites if s != mod.SHARD_DIR]
         self.assertEqual(len(args.shards), 1)
-        self.assertCountEqual([*flagged, *args.suites], runlist.par_suites(words))
+        specs = runlist.par_suites(words)
+        self.assertCountEqual([*flagged, *args.suites], specs)
+        spec = importlib.util.spec_from_file_location("check_ci_coverage", repo / "scripts" / "check-ci-coverage.py")
+        coverage = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(coverage)
+
+        def files_twice(specs):
+            seen = Counter(f for d, _, pattern in (s.partition(":") for s in specs) for f in coverage.discover(repo, d, pattern or "test*.py"))
+            return sorted(f for f, times in seen.items() if times > 1)
+
+        self.assertEqual(files_twice(specs), [])
+        self.assertEqual(files_twice([*specs, "dot_local/share/session-recap:test_timezone.py"]), ["dot_local/share/session-recap/test_timezone.py"])
         pools = mod.linux_pools(args.suites, flagged)
         self.assertCountEqual([s for group in pools.values() for s in group], ordinary)
         self.assertTrue(all(pools[n] for n in pools if n != 1))
