@@ -1,6 +1,6 @@
 // Run: node --test dot_pi/private_agent/extensions/browse-only/index.test.ts
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 // The hook logs refusals under XDG_STATE_HOME; point it at a scratch dir so the real state log is never touched.
 process.env.XDG_STATE_HOME = mkdtempSync(join(tmpdir(), "browse-only-state-"));
@@ -51,6 +51,22 @@ test("fails open: a missing script, a missing python3 and an erroring script all
 	writeFileSync(broken, "import sys\nsys.stderr.write('boom')\nsys.exit(1)\n");
 	chmodSync(broken, 0o644);
 	assert.equal(refuse({ tool_name: "Bash", tool_input: { command: "open -a Chrome" } }, broken), undefined);
+});
+
+test("a hook that hangs refuses the call, with a line in the guard log", () => {
+	const dir = mkdtempSync(join(tmpdir(), "browse-only-hang-"));
+	const hang = join(dir, "hang.py");
+	writeFileSync(hang, "import time\ntime.sleep(60)\n");
+	const before = process.env.AGENT_HARNESS_GUARD_LOG;
+	process.env.AGENT_HARNESS_GUARD_LOG = join(dir, "guard.jsonl");
+	try {
+		assert.ok(refuse({ tool_name: "Bash", tool_input: { command: "echo hello" } }, hang, 300)?.includes("the browse-only check did not finish in 0.3 seconds"));
+		const line = JSON.parse(readFileSync(join(dir, "guard.jsonl"), "utf8"));
+		assert.deepEqual([line.rule, line.check, line.limit, line.timed_out_s], ["timed-out", "browse-only check", "pi", 0.3]);
+	} finally {
+		if (before === undefined) delete process.env.AGENT_HARNESS_GUARD_LOG;
+		else process.env.AGENT_HARNESS_GUARD_LOG = before;
+	}
 });
 
 test("the tool_call handler blocks only a covered call the hook refuses", () => {
