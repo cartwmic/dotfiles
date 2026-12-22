@@ -26,7 +26,9 @@
  * the record too. No record yet, or a release that is gone from disk: quiet.
  *
  * Scope decisions (intentional, keep it minimal):
- *   - Warn only. No disk writes, no `node` spawns, no subagent protection.
+ *   - Warn only: it changes no patch, spawns no `node` and gives subagents no protection. The one thing it
+ *     writes is a line in ~/.local/state/agent-ops/pi-patch-guard.jsonl the first time a session finds itself
+ *     on an unpatched Pi: the running and the installed version, nothing of the conversation.
  *   - Interactive only (`ctx.hasUI`) — headless/subagent runs stay silent.
  *   - Fires on `session_start` (before you type) and `agent_end` (after the
  *     agent responds), and re-checks disk every time — so the reminder
@@ -63,8 +65,10 @@ interface WatchedPatch {
 }
 
 const STATE_DIR = path.join(os.homedir(), ".local", "state", "chezmoi-pi-patches");
+const STATE_HOME = process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state");
 /** Not in STATE_DIR: every *.json there is read as a patch. */
-const PATCHED_VERSIONS = path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"), "pi-patches", "patched-versions");
+const PATCHED_VERSIONS = path.join(STATE_HOME, "pi-patches", "patched-versions");
+const LOG = path.join(STATE_HOME, "agent-ops", "pi-patch-guard.jsonl");
 
 /**
  * Auto-discover every chezmoi-pi-patch from its state file, instead of a
@@ -307,10 +311,35 @@ export function unpatchedVersion(distDir: string | undefined, record: string = P
 	}
 }
 
+/** The version Pi's managed install starts now, or "" when there is none to read. A session keeps the one it started on. */
+function installedVersion(): string {
+	try {
+		const agentDir = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
+		return fs.readFileSync(path.join(agentDir, "install", "current-version"), "utf-8").trim();
+	} catch {
+		return "";
+	}
+}
+
+/** One line for "this session runs unpatched". Returns what to add to the warning when it cannot be written. */
+function logUnpatched(running: string): string {
+	try {
+		fs.mkdirSync(path.dirname(LOG), { recursive: true });
+		const line = { time: new Date().toISOString(), action: "unpatched-pi-warning", running, installed: installedVersion() };
+		fs.appendFileSync(LOG, `${JSON.stringify(line)}\n`);
+		return "";
+	} catch {
+		return ` (This could not be logged in ${LOG}.)`;
+	}
+}
+
 export default function (pi: ExtensionAPI): void {
 	const cfg = loadConfig(extensionDir());
 	/** Found once, at the start: this session keeps running this release after Pi moves on. */
 	const distDir = resolvePiDistDir();
+
+	/** Set once this session's first warning is logged, so that one session is one line. */
+	let unlogged: string | undefined;
 
 	/** Warn when this session's Pi is not one that every patch was verified on. */
 	const warnOnUnpatchedPi = (ctx: any): void => {
@@ -318,8 +347,9 @@ export default function (pi: ExtensionAPI): void {
 			if (!cfg.enabled || !ctx?.hasUI) return;
 			const version = unpatchedVersion(distDir);
 			if (!version) return;
+			unlogged ??= logUnpatched(version);
 			ctx.ui.notify(
-				`⚠ This session runs on Pi ${version} without our patches (some or all are missing). Run: mise run apply-pi-patches, then restart pi.`,
+				`⚠ This session runs on Pi ${version} without our patches (some or all are missing). Run: mise run apply-pi-patches, then restart pi.${unlogged}`,
 				"warning",
 			);
 		} catch {

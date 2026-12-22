@@ -75,7 +75,7 @@
 {{- end }}
 {{- end }}
   ],
-{{- if .piPatchedUpdate.enabled }}
+{{- if dig "piPatchedUpdate" "enabled" true . }}
   "selfUpdateCommand": ["env", "PI_CHEZMOI_PROFILE={{ .profile }}", "sh", {{ joinPath .chezmoi.homeDir ".local/user_scripts/update_pi.sh" | toJson }}],
 {{- end }}
   "defaultTools": ["+codemode"],

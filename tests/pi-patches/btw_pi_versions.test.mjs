@@ -105,7 +105,11 @@ describe("btw-native-session on published Pi", { concurrency: VERSIONS.length },
 		before(async () => {
 			work = mkdtempSync(join(tmpdir(), "btw-pi-install-"));
 			from = await install(version, work);
-			await withCopy(from, (s) => { original = tree(s.scope); });
+			await withCopy(from, (s) => {
+				// The package under test, wherever it came from: two versions can pick the same payload, so nothing else would show a wrong one.
+				assert.equal(JSON.parse(readFileSync(join(s.root, "package.json"), "utf8")).version, version);
+				original = tree(s.scope);
+			});
 		});
 		after(() => rmSync(work, { recursive: true, force: true }));
 

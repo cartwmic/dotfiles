@@ -40,7 +40,7 @@ function sandbox() {
 	mkdirSync(home); mkdirSync(agent);
 	const env = {
 		HOME: home, PATH: [dirname(process.execPath), "/usr/bin", "/bin"].join(":"), PI_CODING_AGENT_DIR: agent, PI_PATCHES_ROOT: PATCHES,
-		PI_ROOT: join(scope, "pi-coding-agent"), PI_CHEZMOI_PROFILE: "personal", PI_RESPONSE_VISIBILITY_HELPER: HELPER,
+		PI_ROOT: join(scope, "pi-coding-agent"), PI_PATCH_HOME: home, PI_CHEZMOI_PROFILE: "personal", PI_RESPONSE_VISIBILITY_HELPER: HELPER,
 	};
 	return { dir, scope, env, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
@@ -91,7 +91,7 @@ test("Pi 1.5.2 installed: all patches apply (response-visibility aside), second 
 		mkdirSync(home); mkdirSync(agent);
 		const env = {
 			HOME: home, PATH: [dirname(process.execPath), "/usr/bin", "/bin"].join(":"), PI_CODING_AGENT_DIR: agent, PI_PATCHES_ROOT: PATCHES,
-			PI_ROOT: join(scope, "pi-coding-agent"), PI_CHEZMOI_PROFILE: "personal", PI_PATCH_FAILURE_MARKER: marker,
+			PI_ROOT: join(scope, "pi-coding-agent"), PI_PATCH_HOME: home, PI_CHEZMOI_PROFILE: "personal", PI_PATCH_FAILURE_MARKER: marker,
 			PI_RESPONSE_VISIBILITY_HELPER: HELPER ?? join(dir, "no-helper.mjs"),
 		};
 		const first = apply(env);

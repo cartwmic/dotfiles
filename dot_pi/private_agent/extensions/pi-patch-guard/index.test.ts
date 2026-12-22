@@ -337,7 +337,10 @@ test("unpatchedVersion: a record that cannot be read, or no Pi found ⇒ undefin
  * What a session on Pi `version` shows, the way a managed Pi really starts: node runs releases/<version>/node_modules/.bin/pi, a link to
  * dist/cli.js. The stand-in cli.js loads the guard, fires both events and prints each warning. Own HOME, own process.
  */
-function warningsOn(version: string, opts: { record?: string; hasUI?: boolean; removed?: boolean; receipts?: Record<string, unknown> } = {}): string[] {
+function warningsOn(
+	version: string,
+	opts: { record?: string; hasUI?: boolean; removed?: boolean; receipts?: Record<string, unknown>; installed?: string; logBlocked?: boolean; log?: string[] } = {},
+): string[] {
 	const home = tmp();
 	const modules = path.join(home, ".pi/agent/install/releases", version, "node_modules");
 	const pkg = path.join(modules, "@earendil-works/pi-coding-agent");
@@ -364,11 +367,16 @@ await handlers.agent_end({}, ctx);
 	for (const [name, receipt] of Object.entries(opts.receipts ?? {})) {
 		fs.writeFileSync(path.join(state, "chezmoi-pi-patches", `${name}.json`), JSON.stringify(receipt));
 	}
+	if (opts.installed) fs.writeFileSync(path.join(home, ".pi/agent/install/current-version"), `${opts.installed}\n`);
+	if (opts.logBlocked) fs.writeFileSync(path.join(state, "agent-ops"), "a file where the folder should be");
 	const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, GUARD: new URL("./index.ts", import.meta.url).href };
 	delete env.XDG_STATE_HOME;
+	delete env.PI_CODING_AGENT_DIR;
 	delete env.NODE_TEST_CONTEXT;
 	if (opts.removed) env.REMOVED = path.join(home, ".pi/agent/install/releases", version);
 	const r = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", path.join(modules, ".bin/pi")], { env, encoding: "utf-8" });
+	const log = path.join(state, "agent-ops/pi-patch-guard.jsonl");
+	if (fs.existsSync(log)) opts.log?.push(...fs.readFileSync(log, "utf-8").trim().split("\n"));
 	fs.rmSync(home, { recursive: true });
 	assert.equal(r.status, 0, r.stderr);
 	return r.stdout.split("\n").filter(Boolean);
@@ -378,6 +386,24 @@ test("a session on a Pi that is not in the record of patched versions warns, at 
 	const shown = warningsOn("1.11.0", { record: "1.9.1 alpha beta\n1.10.0 alpha beta\n" });
 	assert.equal(shown.length, 2, shown.join("\n"));
 	for (const line of shown) assert.match(line, /Pi 1\.11\.0 .*without our patches.*mise run apply-pi-patches/);
+});
+
+test("a session on an unpatched Pi leaves one line in the log, with the running and the installed version and nothing else", () => {
+	const log: string[] = [];
+	warningsOn("1.11.0", { record: "1.10.0 alpha\n", installed: "1.12.0", log });
+	assert.equal(log.length, 1, log.join("\n"));
+	const { time, ...line } = JSON.parse(log[0]);
+	assert.match(time, /^\d{4}-\d\d-\d\dT/);
+	assert.deepEqual(line, { action: "unpatched-pi-warning", running: "1.11.0", installed: "1.12.0" });
+	const quiet: string[] = [];
+	warningsOn("1.10.0", { record: "1.10.0 alpha\n", log: quiet });
+	assert.deepEqual(quiet, [], "a patched Pi logs nothing");
+});
+
+test("a log that cannot be written is said in the warning, which still shows", () => {
+	const shown = warningsOn("1.11.0", { record: "1.10.0 alpha\n", logBlocked: true });
+	assert.equal(shown.length, 2, shown.join("\n"));
+	for (const line of shown) assert.match(line, /without our patches.*could not be logged in .*pi-patch-guard\.jsonl/);
 });
 
 test("the new release's receipts do not hide a session on an unpatched Pi", () => {

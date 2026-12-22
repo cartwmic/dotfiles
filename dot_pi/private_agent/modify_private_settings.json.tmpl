@@ -15,8 +15,8 @@
 #     packages (an entry of ours replaces yours with the same source, so a pin bump arrives; a package you installed stays),
 #     enabledModels (ours are always present; a model you added stays; one of ours you removed comes back).
 #   OURS UNLESS YOU SET YOUR OWN:
-#     selfUpdateCommand (the command Pi runs to update itself: our update_pi.sh). A command that does not run update_pi.sh is yours and stays.
-#     With piPatchedUpdate off (.chezmoidata.toml), ours is removed and Pi updates itself again.
+#     selfUpdateCommand (the command Pi runs to update itself: our update_pi.sh). Any other command is yours and stays, one that
+#     wraps our script too. With piPatchedUpdate off (.chezmoidata.toml), ours is removed and Pi updates itself again.
 #   Every other key is left exactly as it is, including deviceId and any key a newer Pi adds.
 #
 # The output ends with a newline exactly when the file on disk does, so an unchanged file stays byte-for-byte unchanged.
@@ -36,7 +36,10 @@ out=$(printf '%s' "$input" | jq -s --argjson want "$WANT" '
   # The identity of a package entry: its source with a trailing @ref (a git sha or an npm version) removed.
   def pkgid: (if type == "object" then .source else . end) | sub("@[^@/]+$"; "");
   def union_by($ours; id): $ours + [ .[] | select((id) as $i | ($ours | map(id) | index($i)) == null) ];
-  def runs_update_pi: type == "array" and any(.[]; type == "string" and endswith("/.local/user_scripts/update_pi.sh"));
+  # The command pi_settings_desired writes, for either desktop profile and any home folder. It never wrote another form.
+  def ours: type == "array" and length == 4 and .[0] == "env" and .[2] == "sh"
+    and (.[1] == "PI_CHEZMOI_PROFILE=personal" or .[1] == "PI_CHEZMOI_PROFILE=axon-work-computer")
+    and (.[3] | type == "string" and endswith("/.local/user_scripts/update_pi.sh"));
   if length == 0 then {}
   elif length == 1 and (.[0] | type) == "object" then .[0]
   else error("~/.pi/agent/settings.json must be a JSON object")
@@ -48,7 +51,7 @@ out=$(printf '%s' "$input" | jq -s --argjson want "$WANT" '
   | .codemode = $want.codemode
   | .compaction = $want.compaction
   | (if $want.subagents then .subagents = $want.subagents else . end)
-  | (if .selfUpdateCommand != null and (.selfUpdateCommand | runs_update_pi | not) then .
+  | (if .selfUpdateCommand != null and (.selfUpdateCommand | ours | not) then .
      elif $want.selfUpdateCommand then .selfUpdateCommand = $want.selfUpdateCommand
      else del(.selfUpdateCommand) end)
   | .defaultThinkingLevel //= $want.defaultThinkingLevel

@@ -70,7 +70,9 @@ reload; a fresh process reads the re-patched file).
 
 ## Scope (intentional)
 
-- Warn only — no disk writes, no `node` spawns.
+- Warn only — it changes no patch and spawns no `node`. The one thing it writes: the first time a session finds
+  itself on an unpatched Pi, a line in `~/.local/state/agent-ops/pi-patch-guard.jsonl` with the time, the running
+  and the installed version, and nothing of the conversation.
 - Interactive only (`ctx.hasUI`) — headless / subagent runs stay silent.
 - Re-checks the disk at session start and after each answer, and warns each time until it is right again.
 - Never throws into a turn (all paths wrapped).

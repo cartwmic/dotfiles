@@ -569,9 +569,9 @@ def mechanics(root, unpatched):
         shutil.copytree(PATCHES / name, patches / name)
     for shared in ['pi-root.mjs', 'pi-select.mjs']:  # every patch imports ../pi-root.mjs; patch.mjs dispatches via ../pi-select.mjs
         shutil.copy2(PATCHES / shared, patches / shared)
-    # No extension refresh (it runs `pi update`), and the failure marker stays out of the real state folder.
-    helper_env = {**os.environ, 'HOME': str(root / 'helper-home'), 'PI_PATCHES_ROOT': str(patches), 'PI_CHEZMOI_PROFILE': 'personal',
-                  'PI_PATCH_EXTENSIONS': '', 'PI_PATCH_FAILURE_MARKER': str(root / 'helper-home/failed'),
+    # No extension refresh (it runs `pi update`). PI_PATCH_HOME makes this a private run: record, marker and log stay in helper-home.
+    helper_env = {**os.environ, 'HOME': str(root / 'helper-home'), 'PI_PATCH_HOME': str(root / 'helper-home'), 'PI_PATCHES_ROOT': str(patches),
+                  'PI_CHEZMOI_PROFILE': 'personal', 'PI_PATCH_EXTENSIONS': '',
                   **{var: str(package) for var in SIBLINGS.values()}}
     subprocess.run(['sh', str(ROOT / 'dot_local/user_scripts/executable_apply_pi_patches.sh')], env=helper_env, cwd=ROOT, check=True, capture_output=True)
     run_patch('prompt-start-race', package, check=True)

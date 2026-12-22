@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,7 +33,7 @@ function sandbox() {
 }
 
 for (const profile of ["personal", "axon-work-computer"]) {
-	test(`apply with Pi absent (${profile}): exit 0, one skip notice per patch, nothing written under HOME`, () => {
+	test(`apply with Pi absent (${profile}): exit 0, one skip notice per patch, nothing written under HOME but the run's log line`, () => {
 		const s = sandbox();
 		try {
 			const r = spawnSync("/bin/sh", [SCRIPT], { encoding: "utf8", env: { ...s.env, PI_CHEZMOI_PROFILE: profile } });
@@ -50,7 +50,10 @@ for (const profile of ["personal", "axon-work-computer"]) {
 				assert.match(hits[0], /not installed|skipped|nothing to patch/, name);
 			}
 			assert.doesNotMatch(r.stdout, /ERROR/);
-			assert.deepEqual(files(s.home), [], "no file written under the throwaway HOME");
+			const log = join(s.home, ".local/state/agent-ops/pi-patches.jsonl");
+			assert.deepEqual(files(s.home), [log], "no other file written under the throwaway HOME");
+			const { time, ...run } = JSON.parse(readFileSync(log, "utf8"));
+			assert.deepEqual(run, { action: "apply-pi-patches", version: "", result: "skipped", failed: [], why: "Pi is not installed" });
 		} finally { s.cleanup(); }
 	});
 }

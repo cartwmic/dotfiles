@@ -281,7 +281,7 @@ def main():
         for name in ['headless-extension-drain','prompt-start-race','standing-reminder-origin','settlement-abort']:
             shutil.copytree(ROOT/f'dot_local/share/pi-patches/{name}',patches/name)
         for shared in ['pi-root.mjs','pi-select.mjs']: shutil.copyfile(ROOT/f'dot_local/share/pi-patches/{shared}',patches/shared)
-        helper_env={**os.environ,'HOME':str(root/'helper-home'),'PI_PATCHES_ROOT':str(patches),'PI_CHEZMOI_PROFILE':'personal','PI_HEADLESS_PATCH_PACKAGE':str(package),'PI_PROMPT_START_RACE_PACKAGE':str(package),'PI_STANDING_REMINDER_ORIGIN_PACKAGE':str(package),'PI_SETTLEMENT_ABORT_PACKAGE':str(package)}
+        helper_env={**os.environ,'HOME':str(root/'helper-home'),'PI_PATCH_HOME':str(root/'helper-home'),'PI_PATCHES_ROOT':str(patches),'PI_CHEZMOI_PROFILE':'personal','PI_HEADLESS_PATCH_PACKAGE':str(package),'PI_PROMPT_START_RACE_PACKAGE':str(package),'PI_STANDING_REMINDER_ORIGIN_PACKAGE':str(package),'PI_SETTLEMENT_ABORT_PACKAGE':str(package)}
         for repeat in range(2):
             for name in ['headless-extension-drain','prompt-start-race','standing-reminder-origin']:
                 subprocess.run(['node',str(patches/name/'patch.mjs'),'--check'],env=helper_env,cwd=ROOT,check=True,capture_output=True)

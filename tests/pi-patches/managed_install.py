@@ -112,6 +112,8 @@ def main():
             tools = base / "tools"
             home.mkdir()
             tools.mkdir()
+            # Where the patch looks by itself: the scripts under test let no variable point it at another helper.
+            shutil.copytree(helper.parents[1], home / ".pi/agent/git/github.com/cartwmic/pi-response-visibility", symlinks=True)
             (tools / "node").symlink_to(node)
             (tools / "mise").symlink_to(mise)
             (tools / "jq").symlink_to(shutil.which("jq"))
@@ -124,7 +126,7 @@ def main():
                        XDG_CACHE_HOME=str(home / ".cache"), XDG_STATE_HOME=str(home / ".local/state"),
                        MISE_YES="1", MISE_TASK_RUN_AUTO_INSTALL="false",
                        PI_INSTALLER_API_BASE=f"http://127.0.0.1:{server.server_port}",
-                       PI_CHEZMOI_PROFILE="personal", PI_RESPONSE_VISIBILITY_HELPER=str(helper),
+                       PI_CHEZMOI_PROFILE="personal",
                        FIXTURE_STOCK=str(stock), FIXTURE_INSTALLER=str(installer),
                        FIXTURE_EVENTS=str(base / "events"), FIXTURE_CURL=curl,
                        FIXTURE_PREFIX=str(base / "legacy"))

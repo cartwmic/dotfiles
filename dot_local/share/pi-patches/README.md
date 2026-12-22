@@ -63,17 +63,22 @@ and the `custom()` declaration in `extensions/types.d.ts` now carries upstream's
 
 Pi moves to a new version only when every patch here fits it. `pi update`, the Update button in T3 and `mise run update-pi` all run
 [update_pi.sh](../../user_scripts/executable_update_pi.sh): the first two because Pi's `selfUpdateCommand` setting names it. It installs the newest Pi in a trial
-folder beside the live releases, patches it there, checks each patch, and only then replaces `current-version`. When a patch does not fit, Pi stays on its version,
-patched as it was; the command exits 1 and its last line names the patches to port. Sessions that are open during a move keep the release they started on.
+folder beside the live releases, patches it there, checks each patch, starts it once, checks the patches that edit live files outside the release, and only then
+replaces `current-version`. When a patch does not fit, Pi stays on its version, patched as it was; the command exits 1 and its last line names the patches to port
+and the command that helps. It also refuses, before the download, while the live `pi-response-visibility` checkout has changes that are not committed or commits its
+remote does not have, because a move takes that checkout forward. If a patch is missing after the switch, Pi has moved and the command still exits 1 and names it. Sessions that are open during a move keep the release they started on.
 
 - What the last attempt ran and printed: `~/.local/state/pi-patches/update.log`.
-- One line per attempt (old and new version; `moved`, `held`, `current`, `busy` or `failed`; the patches that did not fit; seconds): `~/.local/state/agent-ops/pi-update.jsonl`.
+- Two lines per attempt with one id, `start` and `end` (old and new version; `moved`, `held`, `current`, `busy` or `failed`; the patches that did not fit; seconds):
+  `~/.local/state/agent-ops/pi-update.jsonl`. A start without an end was killed.
+- One line per run of the patch script (version; `applied`, `failed` or `skipped`; the patches that failed; why): `~/.local/state/agent-ops/pi-patches.jsonl`.
 - Off: `enabled = false` under `[piPatchedUpdate]` in `.chezmoidata.toml`, then `chezmoi apply ~/.pi/agent/settings.json`. `pi update` and T3 then use Pi's own updater,
-  and the new Pi has no patches until `mise run apply-pi-patches`. `mise run update-pi` keeps using the script. A `selfUpdateCommand` you set yourself is never replaced or removed.
+  and the new Pi has no patches until `mise run apply-pi-patches`. `mise run update-pi` keeps using the script. A `selfUpdateCommand` you set yourself stays, one that wraps our script too; only the exact command we write is replaced or removed.
 - A new machine installs the newest Pi (`mise run install-pi`) and then patches it; a patch that does not fit is reported, and the newest Pi stays.
 
 `apply_pi_patches.sh` keeps the record of which versions have every patch: `~/.local/state/pi-patches/patched-versions`, one line per installed version,
-`<version> <patch> <patch> ...`, written only after each patch's own `--check` passed. The
+`<version> <patch> <patch> ...`, written only on a desktop profile and after each patch's own `--check` passed with nothing left to do. It speaks of the live Pi only:
+a live run clears `PI_ROOT` and every `PI_*_PACKAGE`. To patch another Pi, set `PI_PATCH_HOME` to a folder of its own; the record, the marker and the log then go there. The
 [pi-patch-guard](../../../dot_pi/private_agent/extensions/pi-patch-guard/README.md) extension warns in a session whose Pi has no line there.
 
 ## When a patch fails

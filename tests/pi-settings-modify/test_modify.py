@@ -140,7 +140,7 @@ class ModifyScript(unittest.TestCase):
                 self.assertEqual(ours[:3], ["env", "PI_CHEZMOI_PROFILE=" + profile, "sh"])
                 self.assertRegex(ours[3], r"^/.*/\.local/user_scripts/update_pi\.sh$")  # Pi starts it without a shell: no ~ or $HOME
                 self.assertEqual(len(ours), 4)
-                stale = ["sh", "/old/home/.local/user_scripts/update_pi.sh"]
+                stale = ["env", "PI_CHEZMOI_PROFILE=personal", "sh", "/old/home/.local/user_scripts/update_pi.sh"]
                 self.assertEqual(self.modify(profile, {"selfUpdateCommand": stale})["selfUpdateCommand"], ours)
 
         def off(live):
@@ -148,7 +148,9 @@ class ModifyScript(unittest.TestCase):
         on = self.modify("personal", {"theme": "light"})
         self.assertEqual(off(on), {k: v for k, v in on.items() if k != "selfUpdateCommand"})
         self.assertNotIn("selfUpdateCommand", off({}))
-        for mine in (["brew", "upgrade", "pi"], ["sh", "/home/me/my_update_pi.sh"]):
+        script = on["selfUpdateCommand"][3]
+        for mine in (["brew", "upgrade", "pi"], ["sh", "/home/me/my_update_pi.sh"], ["nice", "sh", script], ["sh", script], ["nice", *on["selfUpdateCommand"]],
+                     ["env", "PI_CHEZMOI_PROFILE=mine", "sh", script], ["env", "PI_CHEZMOI_PROFILE=personal", "cat", script], [*on["selfUpdateCommand"], "--mine"]):
             with self.subTest(mine=mine):
                 self.assertEqual(self.modify("personal", {"selfUpdateCommand": mine})["selfUpdateCommand"], mine)
                 self.assertEqual(off({"selfUpdateCommand": mine})["selfUpdateCommand"], mine)

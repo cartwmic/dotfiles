@@ -345,7 +345,7 @@ into whatever is on disk, and never collides:
 | owned, set on every apply | `defaultProvider`, `defaultModel`, `tuiMode`, `defaultTools`, `codemode`, `compaction`, and `subagents` (the default sub-agent model; work also the thinking switch) |
 | seeded, set only while absent (a choice made in Pi is kept) | `defaultThinkingLevel`, `theme`, `hideThinkingBlock`, `lastChangelogVersion`, and each `modelThinkingLevels` entry on its own |
 | unioned (ours first, yours kept) | `packages` (an entry of ours replaces yours with the same source, so a pin bump arrives), `enabledModels` |
-| ours unless you set your own | `selfUpdateCommand` (Pi updates through our `update_pi.sh`, which moves Pi only when every patch fits the new version; a command that does not run that script is yours and stays) |
+| ours unless you set your own | `selfUpdateCommand` (Pi updates through our `update_pi.sh`, which moves Pi only when every patch fits the new version; any other command is yours and stays, one that wraps that script too) |
 | untouched | everything else, including `deviceId` and any key a newer Pi adds |
 
 To change a seeded default on a machine that already has it, change it in Pi (or edit the file); the source value only reaches a machine that has none.

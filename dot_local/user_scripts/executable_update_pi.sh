@@ -8,16 +8,19 @@
 # .chezmoidata.toml, then apply; Pi then updates itself as it ships.
 #
 # How: in a trial folder beside the live releases, a copy of the current release runs Pi's own updater, and apply_pi_patches.sh patches what
-# it installed, with its receipts, its failure marker and its response-visibility checkout in the trial folder too. Only when all of that
-# passes does the new release move next to the live ones and current-version get replaced, by one rename. A kill at any point therefore
-# leaves current-version naming a release that has every patch. The new and the previous release are kept, older ones are removed, as Pi does.
+# it installed, with its receipts, its failure marker and its response-visibility checkout in the trial folder too. The patched trial must
+# start, and what the patches need outside the release must be in order on the live files. Only then does the new release move next to the live
+# ones and current-version get replaced, by one rename. A kill at any point therefore leaves current-version naming a release that has every
+# patch. The new and the previous release are kept, older ones are removed, as Pi does.
 #
 # Needs PI_CHEZMOI_PROFILE (personal or axon-work-computer): the desktop patches skip themselves, and pass, without it.
 #
-# Output: short progress lines on stdout. A refusal ends stderr with one line "ECODE: plain words", which is the line T3 shows when an update
-# fails (it looks for that shape, and shows an npm error line instead if it sees one, so npm's output goes to the log file only).
+# Output: short progress lines on stdout. A refusal ends stderr with one line "ECODE: plain words. Run: the command that helps", which is the
+# line T3 shows when an update fails (it looks for that shape, and shows an npm error line instead if it sees one, so npm's output goes to the
+# log file only).
 #   ~/.local/state/pi-patches/update.log       everything the last attempt ran and printed
-#   ~/.local/state/agent-ops/pi-update.jsonl   one line per attempt: time, old, new, result (moved, held, current, busy, failed), code, patches, seconds
+#   ~/.local/state/agent-ops/pi-update.jsonl   two lines per attempt, with one id: "start" and "end". The end line has old, new, result (moved,
+#                                              held, current, busy, failed), code, patches, seconds. A start without an end: it was killed.
 set -eu
 
 agent="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
@@ -29,36 +32,37 @@ record="$state/pi-patches/patched-versions"
 package=node_modules/@earendil-works/pi-coding-agent
 trial="$install/patch-trial"
 trial_agent="$trial/.pi/agent"
-# What the patches use outside Pi's release: the checkout the response-visibility patch runs from, and the package ask-user-question-render edits.
+# The checkout the response-visibility patch runs from. It is not part of Pi's release.
 helper=git/github.com/cartwmic/pi-response-visibility
-question=npm/node_modules/@juicesharp/rpiv-ask-user-question
+live_helper="$agent/$helper"
 
-# Pi's updater must not come back here, and no caller may point the patches at another Pi.
-unset PI_SELF_UPDATE_COMMAND PI_ROOT
+# Pi's updater must not come back here, and no caller may point the patches at another package, helper or state folder.
+for override in $(env | sed -n 's/^\(PI_[A-Z0-9_]*_PACKAGE\)=.*/\1/p') PI_RESPONSE_VISIBILITY_HELPER PI_ROOT PI_PATCH_HOME PI_PATCH_FAILURE_MARKER \
+  PI_SELF_UPDATE_COMMAND; do unset "$override"; done
 # A T3 service has a short PATH. What the caller has wins; these are the places our other scripts and Pi's launcher look.
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
 PATH="$PATH:$data/pi-node/current/bin:$data/mise/shims:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 export PATH
 
 started=$(date +%s)
-old='' new='' result=failed code='' misfits='' locked='' log=/dev/null
+id="$started-$$" attempts="$state/agent-ops/pi-update.jsonl"
+old='' new='' result=failed code='' misfits='' locked='' unlogged='' log=/dev/null
 
 say() { echo "[update_pi] $1"; }
 stays() { [ -z "$old" ] || printf ' Pi stays on %s.' "$old"; }
-# refuse CODE "why": the last thing a failed attempt prints.
+# helps ["command"]: the command to print with a refusal. The log is what helps when there is no better one, or shows the details when there is.
+helps() { if [ "$log" = /dev/null ]; then echo "${1:-mise run update-pi}"; else echo "${1:+$1 (details: }less '$log'${1:+)}"; fi; }
+# refuse CODE "why" ["command that helps"]: the last thing a failed attempt prints.
 refuse() {
   code=$1
-  [ "$log" = /dev/null ] || set -- "$1" "$2 Details: $log"
-  echo "$1: $2" >&2
+  echo "$1: $2 Run: $(helps "${3:-}")" >&2
   exit 1
 }
 
-write_attempt() {
-  names=
-  for name in $misfits; do names="$names${names:+,}\"$name\""; done
-  mkdir -p "$state/agent-ops" &&
-    printf '{"time":"%s","old":"%s","new":"%s","result":"%s","code":"%s","patches":[%s],"seconds":%s}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-      "$old" "$new" "$result" "$code" "$names" "$(($(date +%s) - started))" >> "$state/agent-ops/pi-update.jsonl"
+# log_event '"start"' or '"end",<more fields>'
+log_event() {
+  (mkdir -p "$state/agent-ops" && printf '{"time":"%s","id":"%s","event":%s}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$id" "$1" >> "$attempts") 2> /dev/null ||
+    [ -n "$unlogged" ] || { unlogged=1; say "note: this attempt cannot be logged in $attempts"; }
 }
 finish() {
   status=$?
@@ -66,42 +70,50 @@ finish() {
   trap '' HUP INT TERM
   if [ "$status" -ne 0 ] && [ -z "$code" ]; then
     code=EFAILED
-    echo "EFAILED: the Pi update stopped on an unexpected error.$(stays) Details: $log" >&2
+    echo "EFAILED: the Pi update stopped on an unexpected error.$(stays) Run: $(helps)" >&2
   fi
   [ -z "$locked" ] || rm -rf "$trial" 2>/dev/null || :
-  (write_attempt) 2>/dev/null || :
+  names=
+  for name in $misfits; do names="$names${names:+,}\"$name\""; done
+  log_event "$(printf '"end","old":"%s","new":"%s","result":"%s","code":"%s","patches":[%s],"seconds":%s' \
+    "$old" "$new" "$result" "$code" "$names" "$(($(date +%s) - started))")" || :
   exit "$status"
 }
 trap finish EXIT
-trap 'refuse EINTR "the Pi update was stopped before it finished.$(stays)"' HUP INT TERM
+trap 'refuse EINTR "the Pi update was stopped before it finished.$(stays)" "mise run update-pi"' HUP INT TERM
+log_event '"start"'
 
 free_kb() { df -Pk "$install" 2>/dev/null | awk 'NR == 2 { print $4 }'; }
-# refuse_step CODE "why": for a step that failed. A full disk or a dead network is the reason worth showing, whichever step met it.
+# refuse_step: as refuse, for a step that failed. A full disk or a dead network is the reason worth showing, whichever step met it.
 refuse_step() {
   free=$(free_kb) || free=
   if [ "${free:-1024}" -lt 1024 ] || grep -Eqi 'ENOSPC|no space left' "$log"; then
-    refuse ENOSPC "the disk is full, so the new Pi could not be prepared.$(stays)"
+    refuse ENOSPC "the disk is full, so the new Pi could not be prepared.$(stays)" "df -h '$install'"
   fi
   if [ "$1" = EDOWNLOAD ] && grep -Eq 'ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT|fetch failed|Could not determine latest' "$log"; then
-    refuse ENETWORK "could not reach pi.dev or npm to get the new Pi.$(stays)"
+    refuse ENETWORK "could not reach pi.dev or npm to get the new Pi.$(stays) Try again later." "mise run update-pi"
   fi
-  refuse "$1" "$2"
+  refuse "$@"
 }
 run() { "$@" >> "$log" 2>&1; }
 
 case "${PI_CHEZMOI_PROFILE:-}" in
   personal | axon-work-computer) export PI_CHEZMOI_PROFILE ;;
-  *) refuse EPROFILE "PI_CHEZMOI_PROFILE must be personal or axon-work-computer, so that no patch is skipped. Run: mise run update-pi" ;;
+  *) refuse EPROFILE "PI_CHEZMOI_PROFILE must be personal or axon-work-computer, so that no patch is skipped." "mise run update-pi" ;;
 esac
+case $PI_CHEZMOI_PROFILE in personal) apply_dotfiles=dotfiles-apply ;; *) apply_dotfiles="chezmoi update" ;; esac
 if [ -f "$install/managed-install.json" ] && [ -x "$agent/bin/pi" ]; then
   old=$(cat "$install/current-version" 2>/dev/null) || old=
 fi
 case "$old" in '' | .* | *[!0-9A-Za-z._+-]*) old= ;; esac
 [ -n "$old" ] && [ -f "$install/releases/$old/$package/package.json" ] ||
-  { old=; refuse ENOTMANAGED "Pi is not a managed install in $install. Run: mise run install-pi"; }
+  { old=; refuse ENOTMANAGED "Pi is not a managed install in $install." "mise run install-pi"; }
 for tool in node npm perl; do
   # Run it: a mise shim is on PATH even when mise has no version to give it.
-  "$tool" --version > /dev/null 2>&1 || refuse ENOTOOL "$tool was not found on PATH or does not start.$(stays) Run: mise install"
+  "$tool" --version > /dev/null 2>&1 && continue
+  get="mise install"
+  if [ "$tool" = perl ]; then get="sudo apt-get install perl"; ! command -v pacman > /dev/null 2>&1 || get="sudo pacman -S perl"; fi
+  refuse ENOTOOL "$tool was not found on PATH or does not start.$(stays)" "$get"
 done
 # The patches a new Pi must have, by name. The patch script exits 0 when it finds nothing to do, so an empty list must stop here.
 wanted=
@@ -112,41 +124,53 @@ for patch in "$patches"/*/patch.mjs; do
 done
 if [ -z "$wanted" ] || [ ! -f "$apply" ]; then
   result=held
-  refuse ENOPATCHES "there are no patches to put on a new Pi ($patches, $apply).$(stays) Apply the dotfiles first."
+  refuse ENOPATCHES "there are no patches to put on a new Pi ($patches, $apply).$(stays)" "$apply_dotfiles"
 fi
 
 # One attempt at a time. The kernel holds this lock for as long as this shell or a command it started has file 9 open, so a killed attempt
 # leaves nothing to clean up. macOS has no flock command; perl is on both systems.
-(: >> "$install/patch-trial.lock") 2> /dev/null || refuse_step EWRITE "cannot write in $install.$(stays)"
+(: >> "$install/patch-trial.lock") 2> /dev/null || refuse_step EWRITE "cannot write in $install.$(stays)" "ls -ld '$install'"
 exec 9>> "$install/patch-trial.lock"
 lock=0
 perl -MFcntl=:flock -we 'open(my $lock, ">>&=", 9) or exit 2; flock($lock, LOCK_EX | LOCK_NB) or exit($!{EWOULDBLOCK} ? 1 : 2)' || lock=$?
 case $lock in
   0) ;;
-  1) result=busy; refuse EBUSY "another Pi update is already running. Wait for it to finish." ;;
-  *) refuse ELOCK "could not lock $install/patch-trial.lock.$(stays)" ;;
+  1) result=busy; refuse EBUSY "another Pi update is already running. Wait for it to finish." "tail -f '$state/pi-patches/update.log'" ;;
+  *) refuse ELOCK "could not lock $install/patch-trial.lock.$(stays)" "ls -l '$install/patch-trial.lock'" ;;
 esac
 locked=1
 # The one that held the lock until now may have moved Pi.
 old=$(cat "$install/current-version")
 mkdir -p "$state/pi-patches" 2> /dev/null || :
-if (: > "$state/pi-patches/update.log") 2> /dev/null; then log="$state/pi-patches/update.log"; fi
+if (: > "$state/pi-patches/update.log") 2> /dev/null; then
+  log="$state/pi-patches/update.log"
+else
+  say "note: what this attempt runs cannot be logged in $state/pi-patches/update.log"
+fi
+
+# The live helper checkout has to follow the one that patches the new Pi. It only ever moves forward, over nothing of its owner's.
+if [ -e "$live_helper/.git" ]; then
+  { changed=$(git --no-optional-locks -C "$live_helper" status --porcelain --untracked-files=no) &&
+    unpushed=$(git -C "$live_helper" log --format=%h HEAD --not --remotes); } 2>> "$log" ||
+    refuse EHELPER "git cannot read $live_helper.$(stays)" "git -C '$live_helper' status"
+  [ -z "$changed" ] || refuse EHELPER "$live_helper has changes that are not committed, and an update would move it.$(stays)" "git -C '$live_helper' status"
+  [ -z "$unpushed" ] ||
+    refuse EHELPER "$live_helper has commits its remote does not have.$(stays)" "git -C '$live_helper' log --oneline HEAD --not --remotes"
+fi
 
 say "Pi is on $old; preparing a trial copy"
 prepare_trial() {
   # A killed attempt leaves its trial behind.
   rm -rf "$trial" &&
-    mkdir -p "$trial_agent/bin" "$trial_agent/install/releases" "$trial_agent/${helper%/*}" "$trial_agent/${question%/*}" &&
+    mkdir -p "$trial_agent/bin" "$trial_agent/install/releases" "$trial_agent/${helper%/*}" &&
     cp -p "$agent/bin/pi" "$trial_agent/bin/pi" &&
     cp -p "$install/managed-install.json" "$install/current-version" "$trial_agent/install/" &&
     cp -RPp "$install/releases/$old" "$trial_agent/install/releases/$old" || return 1
-  for used in "$helper" "$question"; do
-    [ ! -d "$agent/$used" ] || cp -RPp "$agent/$used" "$trial_agent/$used" || return 1
-  done
+  [ ! -d "$live_helper" ] || cp -RPp "$live_helper" "$trial_agent/$helper" || return 1
   # Only what `pi update --extension` needs to refresh the helper copy. No selfUpdateCommand here: this Pi must use its own updater.
   printf '{"packages":["https://%s"]}\n' "${helper#git/}" > "$trial_agent/settings.json"
 }
-run prepare_trial || refuse_step EWRITE "could not prepare a trial copy of Pi.$(stays)"
+run prepare_trial || refuse_step EWRITE "could not prepare a trial copy of Pi.$(stays)" "ls -ld '$install'"
 
 # Look now: npm can fill the disk without an error, and Pi's updater then removes the broken result, so afterwards the disk looks free again.
 # A new Pi is about as large as this one; the half on top is for npm's own cache and the patches' backups (Pi 1.10.0: 169 MB, its cache 27 MB).
@@ -154,7 +178,7 @@ free=$(free_kb) || free=
 size=$(du -sk "$trial_agent/install/releases/$old" 2> /dev/null | awk '{ print $1 }') || size=
 need=$((${size:-0} * 3 / 2))
 if [ "${free:-$need}" -lt "$need" ]; then
-  refuse ENOSPC "the disk is too full: $((free / 1024)) MB free, and a new Pi needs about $((need / 1024)) MB.$(stays)"
+  refuse ENOSPC "the disk is too full: $((free / 1024)) MB free, and a new Pi needs about $((need / 1024)) MB.$(stays)" "df -h '$install'"
 fi
 
 say "downloading the newest Pi into the trial copy"
@@ -183,6 +207,29 @@ if ! run patch_trial || ! grep -qxF "$new$wanted" "$trial/.local/state/pi-patche
   refuse_step EHELD "$(stays | sed 's/^ //') $new does not fit these patches: $(echo "$misfits" | sed 's/ /, /g')."
 fi
 
+# hold: the new Pi has its patches, but cannot be made live as it is.
+hold() { result=held; refuse_step "$@"; }
+starts() { version=$(PI_CODING_AGENT_DIR="$trial_agent" "$trial_agent/bin/pi" --version) && echo "$version" && [ "$version" = "$new" ]; }
+run starts || hold ESTART "Pi $new does not start with the patches on it.$(stays)"
+same_launcher() { diff "$agent/bin/pi" "$trial_agent/bin/pi" && diff "$install/managed-install.json" "$trial_agent/install/managed-install.json"; }
+run same_launcher || hold ELAUNCHER "the update to $new also changes Pi's launcher, which this script does not carry over.$(stays)"
+
+helper_can_follow() {
+  [ -e "$live_helper/.git" ] || return 0
+  fitting=$(git -C "$trial_agent/$helper" rev-parse HEAD) && git -C "$live_helper" fetch -q "$trial_agent/$helper" HEAD &&
+    git -C "$live_helper" merge-base --is-ancestor HEAD "$fitting" && git -C "$live_helper" update-index -q --refresh &&
+    git -C "$live_helper" read-tree -n -m -u HEAD "$fitting"
+}
+run helper_can_follow || hold EHELPER "$live_helper cannot move forward to the version that fits $new.$(stays)" "git -C '$live_helper' status"
+
+# A patch may edit a live file outside the release, which the trial's own home folder cannot show (ask-user-question-render does). So ask every
+# patch once more, on the new release but with the live home folder.
+on_live_files() { name=$1; shift; PI_CODING_AGENT_DIR="$trial_agent" PI_ROOT="$trial_agent/install/releases/$new/$package" node "$patches/$name/patch.mjs" "$@"; }
+for name in $wanted; do
+  run on_live_files "$name" --check || { run on_live_files "$name" && run on_live_files "$name" --check; } || misfits="$misfits${misfits:+ }$name"
+done
+[ -z "$misfits" ] || hold EHELD "$(stays | sed 's/^ //') $new does not fit these patches: $(echo "$misfits" | sed 's/ /, /g')."
+
 say "every patch fits; switching Pi to $new"
 trap '' HUP INT TERM
 switch() {
@@ -190,19 +237,27 @@ switch() {
   # the last line below, or of an update that did not come through this script.
   rm -rf "$install/releases/$new" &&
     mv "$trial_agent/install/releases/$new" "$install/releases/$new" &&
-    { grep -v "^$new " "$record" 2> /dev/null; echo "$new$wanted"; } > "$record.new" && grep -qxF "$new$wanted" "$record.new" &&
-    mv -f "$record.new" "$record" &&
+    { grep -v "^$new " "$record" 2> /dev/null; echo "$new$wanted"; } > "$record.update" && grep -qxF "$new$wanted" "$record.update" &&
+    mv -f "$record.update" "$record" &&
     mv -f "$trial_agent/install/current-version" "$install/current-version"
 }
 if ! run switch; then
-  rm -rf "$install/releases/$new"
-  # No line for a version that is not installed: Pi's own updater could put it there later, without our patches.
-  if grep -q "^$new " "$record" 2> /dev/null; then sed "/^$new /d" "$record" > "$record.new" && mv -f "$record.new" "$record" || :; fi
-  refuse_step EWRITE "could not put Pi $new in place.$(stays)"
+  # The rename can have worked although mv reports a failure, so what current-version says decides.
+  live=$(cat "$install/current-version" 2> /dev/null) || live=
+  case $live in
+    "$new") ;;
+    "$old")
+      rm -rf "$install/releases/$new"
+      # No line for a version that is not installed: Pi's own updater could put it there later, without our patches.
+      if grep -q "^$new " "$record" 2> /dev/null; then sed "/^$new /d" "$record" > "$record.update" && mv -f "$record.update" "$record" || :; fi
+      refuse_step EWRITE "could not put Pi $new in place.$(stays)" "ls -ld '$install'"
+      ;;
+    *) refuse EUNSURE "the switch from Pi $old to $new broke off and it is not clear which one is live. Nothing was removed." "cat '$install/current-version'" ;;
+  esac
 fi
 result=moved
 
-# Pi has moved and has every patch. The rest is upkeep; the next dotfiles apply does it again if it does not finish here.
+# Pi has moved and has every patch. The rest is upkeep.
 for release in "$install"/releases/*; do
   case "${release##*/}" in
     "$old" | "$new") ;;
@@ -210,12 +265,13 @@ for release in "$install"/releases/*; do
   esac
 done
 upkeep() {
-  # The live helper checkout follows the one that patched this release, or the patch script could not recognise its own work.
-  if [ -d "$agent/$helper/.git" ] && [ "$(git -C "$agent/$helper" rev-parse HEAD)" != "$(git -C "$trial_agent/$helper" rev-parse HEAD)" ]; then
-    git -C "$agent/$helper" fetch -q "$trial_agent/$helper" HEAD && git -C "$agent/$helper" reset -q --hard FETCH_HEAD || return 1
-  fi
-  # Every patch is in place, so this only writes the live receipts and clears an old failure marker.
-  PI_CODING_AGENT_DIR="$agent" PI_PATCHES_ROOT="$patches" PI_PATCH_EXTENSIONS="" PI_ROOT="$install/releases/$new/$package" sh "$apply"
+  # The live helper checkout follows the one that patched this release. If it does not, the run below fails and names response-visibility.
+  [ ! -e "$live_helper/.git" ] || git -C "$live_helper" merge -q --ff-only "$fitting" || :
+  # Every patch is in place, so this writes the live receipts, clears an old failure marker, and checks them all once more where they now are.
+  PI_CODING_AGENT_DIR="$agent" PI_PATCHES_ROOT="$patches" PI_PATCH_EXTENSIONS="" sh "$apply"
 }
-run upkeep || say "note: the patch receipts could not be written; run: mise run apply-pi-patches (details: $log)"
+if ! run upkeep; then
+  misfits=$(sed 's/^ *//' "$state/pi-patches/failed" 2> /dev/null) || misfits=
+  refuse ELIVE "Pi moved from $old to $new, but these patches are not in place: $(echo "${misfits:-not known}" | sed 's/ /, /g')." "mise run apply-pi-patches"
+fi
 say "Pi moved from $old to $new with every patch applied"

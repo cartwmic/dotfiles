@@ -38,7 +38,7 @@ const own = JSON.parse(fs.readFileSync(path.join(__dirname, "../package.json"), 
 const stop = (why) => { console.error("Error: " + why); process.exit(1); };
 if (args.startsWith("update --extension")) {
   const helper = path.join(agent, "git/github.com/cartwmic/pi-response-visibility");
-  if (fs.existsSync(helper)) spawnSync("git", ["-C", helper, "pull", "-q", "--ff-only"], { stdio: "inherit" });
+  if (fs.existsSync(helper)) for (const step of ["fetch -q", "reset -q --hard @{upstream}", "clean -qfdx"]) spawnSync("git", ["-C", helper, ...step.split(" ")], { stdio: "inherit" });
   process.exit(0);
 }
 if (args !== "update --self") { console.log(own); process.exit(0); }
@@ -83,6 +83,25 @@ const receipts = join(homedir(), ".local/state/chezmoi-pi-patches");
 mkdirSync(receipts, { recursive: true });
 writeFileSync(join(receipts, "NAME.json"), JSON.stringify({ patchName: "NAME", status: "patched", target }));
 """
+
+
+# A patch on a file outside Pi's release, found through HOME, as ask-user-question-render has it.
+OUTSIDE = """import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+const target = join(homedir(), ".pi/agent/npm/outside.js");
+if (!existsSync(target)) process.exit(0);
+const text = readFileSync(target, "utf8"), there = text.includes("chezmoi-pi-patch:gamma");
+if (process.argv[2] === "--check") process.exit(there ? 0 : 1);
+if (!there && !text.includes("anchor")) { console.error("[pi-patch:gamma] ERROR: anchor found 0 times"); process.exit(1); }
+if (!there) writeFileSync(target, text + "// chezmoi-pi-patch:gamma\\n");
+"""
+
+
+def overrides():
+    """Every variable that points a patch at another package or helper: all PI_ names the patches read, but for the ones that point nowhere else."""
+    read = {name for f in (ROOT / "dot_local/share/pi-patches").rglob("*.mjs") for name in re.findall(r"\b(?:env\.|[\"'`])(PI_[A-Z0-9_]+)\b", f.read_text())}
+    return sorted(read - {"PI_CHEZMOI_PROFILE", "PI_CODING_AGENT_DIR", "PI_STREAM_IDLE_TIMEOUT_MS", "PI_AI_SUBPATHS"})
 
 
 def executable(path, text):
@@ -170,6 +189,27 @@ class UpdatePi(unittest.TestCase):
         git(remote, "commit", "-q", "--allow-empty", "-m", "two")
         return lambda where=live: git(where, "rev-parse", "HEAD")
 
+    def outside(self, text="// anchor\n"):
+        """Adds the patch gamma and the live file it edits. Returns that file."""
+        (self.patches / "gamma").mkdir()
+        (self.patches / "gamma/patch.mjs").write_text(OUTSIDE)
+        target = self.agent / "npm/outside.js"
+        target.parent.mkdir()
+        target.write_text(text)
+        return target
+
+    def when_mv_replaces_current_version(self, then):
+        """`then` runs in place of that one mv, with mv's own arguments."""
+        executable(self.bin / "mv", f'#!/bin/sh\nfor to; do :; done\ncase "$to" in */my\\ home/.pi/agent/install/current-version) {then} ;; esac\nexec /bin/mv "$@"\n')
+
+    def apply_patches(self, **env):
+        """apply_pi_patches.sh on the live Pi, as a dotfiles apply runs it."""
+        return subprocess.run(["sh", str(self.home / ".local/user_scripts/apply_pi_patches.sh")], cwd=self.t, capture_output=True, text=True, timeout=60,
+                              env={**self.env, "PI_PATCHES_ROOT": str(self.patches), "PI_PATCH_EXTENSIONS": "", **env})
+
+    def recorded(self):
+        return (self.state / "pi-patches/patched-versions").read_text()
+
     def script(self, **env):
         return subprocess.run(["sh", str(self.home / ".local/user_scripts/update_pi.sh")], env={**self.env, **env}, cwd=self.t, capture_output=True, text=True, timeout=60)
 
@@ -199,16 +239,21 @@ class UpdatePi(unittest.TestCase):
         return [n for n in ("alpha", "beta") if f"chezmoi-pi-patch:{n}" not in (dist / f"{n}.js").read_text()]
 
     def machine(self):
-        """Every file an attempt that holds Pi back must leave alone, with content and time: all of HOME but the two logs and the lock file."""
-        logs = {self.state / "pi-patches/update.log", self.state / "agent-ops/pi-update.jsonl", self.install / "patch-trial.lock"}
+        """Every file an attempt that holds Pi back must leave alone, with content and time: all of HOME but the logs and the lock file."""
+        logs = {self.state / "agent-ops/pi-patches.jsonl", self.state / "pi-patches/update.log", self.state / "agent-ops/pi-update.jsonl", self.install / "patch-trial.lock"}
         return {str(p.relative_to(self.home)): (p.lstat().st_mtime_ns, os.readlink(p) if p.is_symlink() else p.read_bytes())
                 for p in self.home.rglob("*") if (p.is_symlink() or p.is_file()) and p not in logs}
 
-    def attempts(self):
+    def log(self):
         return [json.loads(line) for line in (self.state / "agent-ops/pi-update.jsonl").read_text().splitlines()]
 
+    def attempts(self):
+        """The end line of each attempt that got to its end."""
+        return [line for line in self.log() if line["event"] == "end"]
+
     def assert_stays(self, code, result, text, *, press=False, before=None, **env):
-        """Run one attempt: exit 1, nothing on the machine changed, one readable last line that is also what T3 shows, one line in the attempt log."""
+        """Run one attempt: exit 1, nothing on the machine changed, one readable last line that is also what T3 shows and that gives a command, and the end line
+        in the attempt log."""
         before = before or self.machine()
         r = self.pi_update() if press else self.script(**env)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
@@ -218,6 +263,7 @@ class UpdatePi(unittest.TestCase):
         shown = t3_shows(r.stdout, r.stderr)
         self.assertTrue(shown.startswith(code + ": "), shown)
         self.assertIn(text, shown)
+        self.assertRegex(shown, r" Run: \S")
         self.assertNotIn("npm error", r.stdout + r.stderr)
         self.assertLess(len(r.stdout + r.stderr), 2500)
         last = self.attempts()[-1]
@@ -241,7 +287,8 @@ class UpdatePi(unittest.TestCase):
         self.assertEqual(live(), live(self.t / "helper-remote"), "the live helper is the one that patched the new Pi")
         self.assertEqual(sorted(p.name for p in self.install.iterdir()), ["current-version", "managed-install.json", "patch-trial.lock", "releases"])
         self.assertIn("Pi moved from 1.1.0 to 1.2.0 with every patch applied", r.stdout)
-        (attempt,) = self.attempts()
+        start, attempt = self.log()
+        self.assertEqual((start["event"], attempt["event"], start["id"]), ("start", "end", attempt["id"]))
         self.assertEqual({k: attempt[k] for k in ("old", "new", "result", "code", "patches")}, {"old": "1.1.0", "new": "1.2.0", "result": "moved", "code": "", "patches": []})
         self.assertRegex(attempt["time"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         self.assertIsInstance(attempt["seconds"], int)
@@ -259,18 +306,20 @@ class UpdatePi(unittest.TestCase):
         # A trial folder, a half-copied release under the new name, and the record's temporary file.
         (self.install / "patch-trial/.pi/agent/install/releases/9.9.9").mkdir(parents=True)
         (self.install / f"releases/1.2.0/{PACKAGE}").mkdir(parents=True)
-        (self.state / "pi-patches/patched-versions.new").write_text("1.2.0 al")
+        (self.state / "pi-patches/patched-versions.update").write_text("1.2.0 al")
         r = self.script()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual((self.current(), self.unpatched(), self.releases()), ("1.2.0", [], ["1.1.0", "1.2.0"]))
         self.assertFalse((self.install / "patch-trial").exists())
-        self.assertFalse((self.state / "pi-patches/patched-versions.new").exists())
+        self.assertFalse((self.state / "pi-patches/patched-versions.update").exists())
 
     def test_a_log_that_cannot_be_written_does_not_change_the_result(self):
         (self.state / "agent-ops").write_text("a file where the folder should be")
         (self.state / "pi-patches/update.log").mkdir()
         r = self.script()
         self.assertEqual((r.returncode, self.current(), self.unpatched()), (0, "1.2.0", []), r.stdout + r.stderr)
+        self.assertEqual(len(re.findall("note: this attempt cannot be logged in .*/pi-update.jsonl", r.stdout)), 1, r.stdout)
+        self.assertRegex(r.stdout, "note: what this attempt runs cannot be logged in .*/update.log")
 
     # Held
 
@@ -288,10 +337,12 @@ class UpdatePi(unittest.TestCase):
         with self.subTest("an empty folder"):
             for name in ("alpha", "beta"):
                 shutil.rmtree(self.patches / name)
-            self.assert_stays("ENOPATCHES", "held", "there are no patches")
-        with self.subTest("no folder"):
+            r, _ = self.assert_stays("ENOPATCHES", "held", "there are no patches")
+            self.assertRegex(r.stderr, r"Run: dotfiles-apply\n$")
+        with self.subTest("no folder, on the work computer"):
             shutil.rmtree(self.patches)
-            self.assert_stays("ENOPATCHES", "held", "there are no patches")
+            r, _ = self.assert_stays("ENOPATCHES", "held", "there are no patches", PI_CHEZMOI_PROFILE="axon-work-computer")
+            self.assertRegex(r.stderr, r"Run: chezmoi update\n$")
 
     def test_node_gone_when_the_patches_run_is_held(self):
         (self.bin / "node").unlink()
@@ -355,10 +406,157 @@ class UpdatePi(unittest.TestCase):
         after = self.machine()
         self.assertEqual({k for k in before.keys() | after.keys() if before.get(k) != after.get(k)}, {".local/state/pi-patches/patched-versions"})
 
-    def test_missing_npm(self):
+    def test_the_last_step_works_but_reports_a_failure(self):
+        self.when_mv_replaces_current_version('/bin/mv "$@"; kill -9 $$')
+        r = self.script()
+        self.assertEqual((r.returncode, self.current(), self.releases(), self.unpatched()), (0, "1.2.0", ["1.1.0", "1.2.0"], []), r.stdout + r.stderr)
+        self.assertEqual(self.attempts()[-1]["result"], "moved")
+
+    def test_the_last_step_fails_and_nobody_can_tell_which_pi_is_live(self):
+        self.when_mv_replaces_current_version('/bin/rm "$to"; exit 1')
+        r = self.script()
+        self.assertEqual(r.returncode, 1)
+        self.assertRegex(r.stderr.splitlines()[-1], r"^EUNSURE: .*Nothing was removed\..* Run: cat '.*/current-version'")
+        self.assertNotIn("stays on", r.stderr)
+        self.assertEqual(self.releases(), ["1.0.0", "1.1.0", "1.2.0"])
+
+    def test_local_work_in_the_helper_checkout_is_never_lost(self):
+        self.helper()
+        live = self.agent / HELPER
+        git = lambda *args: subprocess.run(["git", "-C", str(live), *args], env=self.env, check=True, capture_output=True, text=True)
+        (live / "mine.txt").write_text("work in progress\n")
+        git("add", "mine.txt")
+        with self.subTest("a change that is not committed"):
+            r, _ = self.assert_stays("EHELPER", "failed", f"Run: git -C '{live}' status")
+            self.assertNotIn("downloading", r.stdout)
+        with self.subTest("a commit its remote does not have"):
+            git("commit", "-q", "--allow-empty", "-m", "mine")
+            r, _ = self.assert_stays("EHELPER", "failed", f"Run: git -C '{live}' log --oneline HEAD --not --remotes")
+            self.assertNotIn("downloading", r.stdout)
+
+    def test_a_new_file_in_the_helper_checkout_stays_and_is_not_written_over(self):
+        """Pi's own npm install leaves a package-lock.json there, so a file git does not know is no reason to refuse; losing it would be."""
+        head = self.helper()
+        live, remote = self.agent / HELPER, self.t / "helper-remote"
+        (live / "package-lock.json").write_text("Pi's\n")
+        with self.subTest("the newer helper has a file of that name"):
+            was = head()
+            (remote / "package-lock.json").write_text("theirs\n")
+            for args in (["add", "-A"], ["commit", "-q", "-m", "three"]):
+                subprocess.run(["git", "-C", str(remote), *args], env=self.env, check=True)
+            r = self.script()
+            self.assertEqual((r.returncode, self.current(), self.releases(), head()), (1, "1.1.0", ["1.0.0", "1.1.0"], was), r.stdout + r.stderr)
+            self.assertIn(f"Run: git -C '{live}' status", r.stderr.splitlines()[-1])
+        with self.subTest("it does not"):
+            subprocess.run(["git", "-C", str(remote), "rm", "-q", "package-lock.json"], env=self.env, check=True)
+            subprocess.run(["git", "-C", str(remote), "commit", "-q", "-m", "four"], env=self.env, check=True)
+            r = self.script()
+            self.assertEqual((r.returncode, self.current(), head()), (0, "1.2.0", head(remote)), r.stdout + r.stderr)
+        self.assertEqual((live / "package-lock.json").read_text(), "Pi's\n")
+
+    def test_a_patch_outside_the_release_is_in_place_before_pi_moves(self):
+        target = self.outside()
+        with self.subTest("it cannot be put there: held, and named"):
+            (self.t / "on-download").write_text('echo reworked > "$HOME/.pi/agent/npm/outside.js"\n')
+            r = self.script()
+            self.assertEqual((r.returncode, self.current(), self.releases()), (1, "1.1.0", ["1.0.0", "1.1.0"]), r.stdout + r.stderr)
+            self.assertIn("EHELD: Pi stays on 1.1.0. 1.2.0 does not fit these patches: gamma.", r.stderr.splitlines()[-1])
+            self.assertEqual(self.attempts()[-1]["patches"], ["gamma"])
+        with self.subTest("it is missing: put there before the switch"):
+            (self.t / "on-download").write_text('echo "// anchor" > "$HOME/.pi/agent/npm/outside.js"\n')
+            self.when_mv_replaces_current_version(f'grep -q chezmoi-pi-patch:gamma "{target}" && echo in place > "$T/seen"; exec /bin/mv "$@"')
+            r = self.script()
+            self.assertEqual((r.returncode, self.current(), (self.t / "seen").read_text()), (0, "1.2.0", "in place\n"), r.stdout + r.stderr)
+
+    def test_a_patch_lost_after_the_switch_is_an_error_that_names_it(self):
+        target = self.outside()
+        self.when_mv_replaces_current_version(f'/bin/mv "$@"; echo reworked > "{target}"; exit 0')
+        r = self.script()
+        self.assertEqual((r.returncode, self.current(), self.releases()), (1, "1.2.0", ["1.1.0", "1.2.0"]), r.stdout + r.stderr)
+        self.assertRegex(r.stderr.splitlines()[-1], r"^ELIVE: Pi moved from 1\.1\.0 to 1\.2\.0, but these patches are not in place: gamma\. Run: mise run apply-pi-patches")
+        self.assertNotIn("every patch applied", r.stdout)
+        attempt = self.attempts()[-1]
+        self.assertEqual((attempt["result"], attempt["code"], attempt["patches"]), ("moved", "ELIVE", ["gamma"]))
+
+    def test_no_variable_points_a_patch_at_another_package(self):
+        """A new override in a patch is found here by its name, and this fails until both scripts clear it."""
+        names = overrides()
+        self.assertTrue({"PI_ROOT", "PI_RESPONSE_VISIBILITY_HELPER", "PI_PROMPT_START_RACE_PACKAGE", "PI_ASK_USER_QUESTION_PACKAGE"} <= set(names), names)
+        spy = 'import { appendFileSync } from "node:fs";\nfor (const [name, value] of Object.entries(process.env)) if (value.startsWith("/elsewhere")) appendFileSync(process.env.T + "/leaks", name + "\\n");\n'
+        for name in ("alpha", "beta"):
+            (self.patches / name / "patch.mjs").write_text(spy + PATCH.replace("NAME", name))
+        away = {name: "/elsewhere/" + name for name in names}
+        leaks = lambda: sorted(set((self.t / "leaks").read_text().split())) if (self.t / "leaks").exists() else []
+        with self.subTest("the update"):
+            r = self.script(**away, PI_PATCH_HOME="/elsewhere/home", PI_PATCH_FAILURE_MARKER="/elsewhere/failed")
+            self.assertEqual((r.returncode, self.current(), self.unpatched(), leaks()), (0, "1.2.0", [], []), r.stdout + r.stderr)
+        with self.subTest("the patch script on the live Pi"):
+            r = self.apply_patches(**away)
+            self.assertEqual((r.returncode, leaks()), (0, []), r.stdout + r.stderr)
+            self.assertIn("1.2.0 alpha beta\n", self.recorded())
+
+    def test_a_private_patch_run_leaves_the_live_record_alone(self):
+        before = self.recorded()
+        private = self.t / "private"
+        self.release(private / "pi", "9.9.9")
+        r = self.apply_patches(PI_PATCH_HOME=str(private), PI_ROOT=str(private / "pi" / PACKAGE))
+        self.assertEqual((r.returncode, self.recorded()), (0, before), r.stdout + r.stderr)
+        self.assertEqual((private / ".local/state/pi-patches/patched-versions").read_text(), "9.9.9 alpha beta\n")
+
+    def test_the_patch_script_logs_each_run(self):
+        runs = lambda: [json.loads(line) for line in (self.state / "agent-ops/pi-patches.jsonl").read_text().splitlines()]
+        self.apply_patches()
+        self.apply_patches(PI_PATCHES_ROOT="/absent")
+        (self.install / f"releases/1.1.0/{PACKAGE}/dist/beta.js").write_text("// reworked\n")
+        self.apply_patches()
+        self.apply_patches(PI_CHEZMOI_PROFILE="termux")
+        self.assertEqual([(r["version"], r["result"], r["failed"], r["why"]) for r in runs()], [
+            ("1.1.0", "applied", [], ""), ("", "skipped", [], "no patches folder"), ("1.1.0", "failed", ["beta"], ""),
+            ("1.1.0", "failed", ["beta"], "not a desktop profile, so not in the record")])
+        self.assertRegex(runs()[0]["time"], r"^\d{4}-\d\d-\d\dT")
+        shutil.rmtree(self.state / "agent-ops")
+        (self.state / "agent-ops").write_text("a file where the folder should be")
+        r = self.apply_patches(PI_PATCHES_ROOT="/absent")
+        self.assertEqual(r.returncode, 0)
+        self.assertRegex(r.stdout, "WARN: this run could not be logged in .*/pi-patches.jsonl")
+
+    def test_a_check_that_passes_with_files_still_to_patch_is_not_proof(self):
+        (self.patches / "delta").mkdir()
+        (self.patches / "delta/patch.mjs").write_text('if (process.argv[2] === "--check") console.log(JSON.stringify({ patch: "delta", check: true, pendingFiles: 21 }));\n')
+        self.assert_stays("EHELD", "held", "does not fit these patches: delta.")
+        r = self.apply_patches()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("patch delta ran but does not verify", r.stderr)
+        self.assertNotIn("1.1.0 ", self.recorded())
+        (self.patches / "delta/patch.mjs").write_text('if (process.argv[2] === "--check") console.log(JSON.stringify({ patch: "delta", check: true, pendingFiles: 0 }));\n')
+        self.assertEqual(self.apply_patches().returncode, 0)
+        self.assertIn("1.1.0 alpha beta delta\n", self.recorded())
+
+    def test_only_a_desktop_profile_gets_a_line_in_the_record(self):
+        for profile, line in (("typo", False), ("", False), ("termux", False), ("personal", True), ("axon-work-computer", True)):
+            with self.subTest(profile=profile):
+                self.assertEqual(self.apply_patches(PI_CHEZMOI_PROFILE=profile).returncode, 0)
+                self.assertEqual("1.1.0 alpha beta\n" in self.recorded(), line)
+
+    def test_a_new_pi_that_does_not_start_is_held(self):
+        (self.t / "newest/node_modules/.bin/pi").unlink()
+        self.assert_stays("ESTART", "held", "Pi 1.2.0 does not start")
+
+    def test_an_updater_that_also_changes_the_launcher_is_held(self):
+        for name in ("bin/pi", "install/managed-install.json"):
+            with self.subTest(name):
+                (self.t / "on-download").write_text(f'echo "# new" >> "$HOME/.pi/agent/install/patch-trial/.pi/agent/{name}"\n')
+                self.assert_stays("ELAUNCHER", "held", "changes Pi's launcher")
+
+    def test_missing_npm_or_perl(self):
         # A mise shim is on PATH even when mise has no version to give it.
         executable(self.bin / "npm", '#!/bin/sh\necho "mise ERROR No version is set for shim: npm" >&2\nexit 1\n')
-        self.assert_stays("ENOTOOL", "failed", "npm was not found on PATH or does not start. Pi stays on 1.1.0.")
+        self.assert_stays("ENOTOOL", "failed", "npm was not found on PATH or does not start. Pi stays on 1.1.0. Run: mise install")
+        (self.bin / "npm").unlink()
+        executable(self.bin / "npm", NPM)
+        executable(self.bin / "perl", "#!/bin/sh\nexit 127\n")
+        r, _ = self.assert_stays("ENOTOOL", "failed", "perl was not found on PATH or does not start.")
+        self.assertRegex(r.stderr, r"Run: sudo (pacman -S|apt-get install) perl\n$")  # mise does not have perl
 
     def test_not_a_managed_install_or_no_profile(self):
         with self.subTest("no profile"):
@@ -394,6 +592,9 @@ class UpdatePi(unittest.TestCase):
         out, err = first.communicate(timeout=60)
         self.assertEqual((first.returncode, self.current(), self.unpatched()), (0, "1.2.0", []), out + err)
         self.assertEqual([a["result"] for a in self.attempts()], ["busy", "moved"])
+        first_start, second_start, second_end, first_end = self.log()
+        self.assertEqual((first_start["id"], second_start["id"]), (first_end["id"], second_end["id"]))
+        self.assertNotEqual(first_start["id"], second_start["id"])
 
     def test_stopped_by_a_signal_it_says_so_and_cleans_up(self):
         before = self.machine()
@@ -404,6 +605,13 @@ class UpdatePi(unittest.TestCase):
         self.assertRegex(err.splitlines()[-1], r"^EINTR: .*Pi stays on 1\.1\.0\.")
         self.assertEqual(self.machine(), before)
         self.assertEqual(self.attempts()[0]["code"], "EINTR")
+
+    def test_a_killed_attempt_shows_in_the_log_as_a_start_without_an_end(self):
+        attempt = self.stand_still()
+        os.killpg(attempt.pid, signal.SIGKILL)
+        attempt.communicate(timeout=60)
+        (killed,) = self.log()
+        self.assertEqual((killed["event"], set(killed)), ("start", {"time", "id", "event"}))
 
     def test_killed_before_any_step_pi_is_whole_and_the_next_attempt_moves_it(self):
         """The commands that change files are replaced by ones that kill the whole attempt at the Nth call, for every N until one attempt gets through."""

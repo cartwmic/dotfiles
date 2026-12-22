@@ -25,7 +25,7 @@ function sandbox() {
 	copyFileSync(join(ROOT, "dot_local/share/pi-patches/pi-root.mjs"), join(patches, "pi-root.mjs"));
 	writeFileSync(join(pi, "package.json"), JSON.stringify({ version: "1.2.0" }));
 	const addPatch = (name, body) => { mkdirSync(join(patches, name), { recursive: true }); writeFileSync(join(patches, name, "patch.mjs"), body); };
-	const env = { HOME: dir, PI_PATCHES_ROOT: patches, PI_PATCH_FAILURE_MARKER: join(dir, "failed"), PI_CODING_AGENT_DIR: agent, PI_ROOT: pi, PI_CHEZMOI_PROFILE: "personal", FAKE_LOG: log, PATH: `${bin}:${process.env.PATH}` };
+	const env = { HOME: dir, PI_PATCHES_ROOT: patches, PI_PATCH_FAILURE_MARKER: join(dir, "failed"), PI_CODING_AGENT_DIR: agent, PI_ROOT: pi, PI_PATCH_HOME: dir, PI_CHEZMOI_PROFILE: "personal", FAKE_LOG: log, PATH: `${bin}:${process.env.PATH}` };
 	// A PATH with node and the system tools but no `pi` (node's own bin dir can hold a global pi).
 	const nodeOnly = join(dir, "node-only"); mkdirSync(nodeOnly); symlinkSync(process.execPath, join(nodeOnly, "node"));
 	return { nodeOnly, dir, patches, bin, agent, log, env, addPatch, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
