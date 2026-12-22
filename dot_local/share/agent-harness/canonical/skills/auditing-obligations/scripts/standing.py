@@ -6,7 +6,7 @@ Usage: standing.py inputs [--now ISO] [--run-id ID] [--t3-home DIR]
        standing.py settle --out OUT [--register F] [--verdicts F] [--empty] [--now ISO]
        standing.py ack --run-id ID
        standing.py close ID --why TEXT [--false] [--miss]
-inputs  gives the window [start, end) (end is 24 hours before now, start is the last settled end), the T3 threads (Main, the Coordinator, lead seat) with a real
+inputs  gives the window [start, end) (end is 24 hours before now, start is the last settled end), the T3 threads (Main, the Coordinator, every lead: thread_seats.py) with a real
         message in it, and their records, cut into OUT. The last line it prints is JSON: {"wake": bool, "text": str, ...}. It is the steward's model-free check: "wake": false
         (and nothing written) when there is no new message, no finding due for a re-send and nothing sent but not acknowledged.
 carry   writes OUT/carry.tsv: the open and tracked findings as register rows, to be merged with the extract output by merge_obligations.py.
@@ -36,6 +36,7 @@ sys.dont_write_bytecode = True
 import authors  # noqa: E402
 import obligations  # noqa: E402
 import runlog  # noqa: E402
+import thread_seats  # noqa: E402
 from logged import logged  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -47,7 +48,7 @@ MILLIS = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.000Z$")
 HEADER = re.compile(r"^# window_end=(\S*) run_id=(\S*) settled_at=(\S*)$")
 NO_TIME = {"no time", "see headings"}
 REAL = "{a}.streaming = 0 AND json_type({a}.payload_json,'$.notification') IS NULL AND json_type({a}.payload_json,'$.delegatedCompletion') IS NULL AND COALESCE(json_extract({a}.payload_json,'$.text'),'') <> ''"
-SCOPE_SQL = """SELECT thread_id, title, seat, n FROM (
+CANDIDATES_SQL = """SELECT thread_id, title, seat, n FROM (
   SELECT t.thread_id AS thread_id, substr(t.title,1,80) AS title, COALESCE(t.provider_instance_id,'') AS seat,
     (SELECT count(*) FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND %s AND m.created_at >= ? AND m.created_at < ?) AS n
   FROM orchestration_v2_projection_threads t
@@ -55,7 +56,6 @@ SCOPE_SQL = """SELECT thread_id, title, seat, n FROM (
     AND json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NULL
     AND json_type(t.payload_json,'$.delegatedFrom') IS NULL
     AND t.title NOT LIKE 'steward-%%'
-    AND (t.title = 'Main' OR t.provider_instance_id IN ('coordinator','seat-lead'))
 ) WHERE n > 0 ORDER BY thread_id""" % REAL.format(a="m")
 EXPORT_SQL = ("SELECT m.created_at, COALESCE(json_extract(m.payload_json,'$.createdBy'),''), json_extract(m.payload_json,'$.text') FROM orchestration_v2_projection_messages m "
               "WHERE m.thread_id = ? AND %s AND m.created_at >= ? AND m.created_at < ? ORDER BY m.created_at, m.message_id" % REAL.format(a="m"))
@@ -190,6 +190,17 @@ def open_store(t3_home):
     return db
 
 
+def is_read(title, thread):
+    """Whether the daily check reads a thread: Main, the Coordinator and every lead."""
+    return title == "Main" or thread_seats.is_lead(thread) or thread_seats.seat_of(thread) == "coordinator"
+
+
+def threads_in(db, start, end):
+    """(thread_id, title, instance, messages) of Main, the Coordinator and every lead with a real message in [start, end)."""
+    seats = thread_seats.Seats(db)
+    return [row for row in db.execute(CANDIDATES_SQL, (start, end)).fetchall() if is_read(row[1], seats.thread(row[0]))]
+
+
 def safe(name):
     return re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-")[:80] or "thread"
 
@@ -283,7 +294,7 @@ def cmd_inputs(a, stats):
     prev_cost = cost_of(header)
     db = open_store(a.t3_home)
     try:
-        threads = db.execute(SCOPE_SQL, (start, end)).fetchall() if start < end else []
+        threads = threads_in(db, start, end) if start < end else []
         due = [r["id"] for r in rows if due_step(r, today)]
         unacked = [r["id"] for r in rows if r["state"] in ("open", "tracked") and r["pending"] and r["pending"] != run_id]
         stats.update(threads=len(threads), due=len(due), unacked=len(unacked), run_id=run_id)
