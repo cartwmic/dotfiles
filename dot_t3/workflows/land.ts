@@ -21,6 +21,7 @@ type Payload = {
 type Protection = { names: string[]; strict: boolean } | null;
 type Combined = { base: string; head: string; tree: string };
 type Question = { key: string; decision: string };
+type Override = ReturnType<typeof overrideTarget> | null;
 // What the steps after the merge need of a PR, as it was when the merge was sent.
 const noteOf = ({ pr, head, title, body }: Pin) => ({ pr, head, title, plane: field(body, "Plane"), left: /^Remaining: *(\S.*)$/m.exec(body)?.[1].trim() ?? "" });
 
@@ -40,6 +41,11 @@ function clients(p: Payload) {
     answered(card, id, request.key, "approve");
     if (card.decision !== request.decision) throw Error("Owner decision " + id + " does not match this request");
   };
+  // An override wins over a missing answer and over an earlier "no". Only a "no" after it, or without a time, stops the merge.
+  const laterNo = async (key: string, override: NonNullable<Override>) => {
+    const card = await evidence("answer", key);
+    if (card && card.choice !== "approve" && !(Date.parse(card.answeredAt) < Date.parse(override.answeredAt!))) answered(card, card.id, card.key, "approve");
+  };
   const comments = async (pr: number) => {
     const target = p.repo + "#" + pr;
     const from = p.repo.split("/")[0];
@@ -47,36 +53,36 @@ function clients(p: Payload) {
     catch { throw Error("The owner's comments are open or could not be read. Run comment-sync check --pr " + target + " --from " + from +
       ", reply, then run comment-sync ack --pr " + target + ". Resolve any thread it names."); }
   };
-  // Every reason the review does not allow this merge.
-  const reviewOpen = async (item: Loaded): Promise<string[]> => {
+  // Every reason the review does not allow this merge. With an override that is only the owner's later "no", and no card is opened.
+  const reviewOpen = async (item: Loaded, override: Override): Promise<string[]> => {
     const record = readRecord(p.repo, item.pr);
-    const reasons = openReasons(record, item.head, item.intent.sha256, loadSeatModels().reviewers);
+    const reasons = override ? [] : openReasons(record, item.head, item.intent.sha256, loadSeatModels().reviewers);
     if (!record) return reasons;
-    for (const [id, mark] of Object.entries(record.marks)) if (mark.card && mark.mark !== "fixed") {
-      await approved(mark.card, markQuestion(record, id, mark)).catch(error => reasons.push(id + ": " + error.message));
+    for (const [id, mark] of Object.entries(record.marks)) if ((mark.card || override) && mark.mark !== "fixed") {
+      // The key ends with the time of the mark. Without it, it finds the answer given before the lead marked it again.
+      await (override ? laterNo(markQuestion(record, id, { ...mark, at: "" }).key, override) : approved(mark.card, markQuestion(record, id, mark))).catch(error => reasons.push(id + ": " + error.message));
     }
     // The owner approved this work, so only the owner can say it still fits. The lead does on personal work.
     if (!reasons.length && item.bar === "shared" && misfits(record).length) {
       const request = fitsQuestion(record);
-      await approved(await openCard(request), request).catch(error => reasons.push("a reviewer says it does not fit what the owner approved. " + error.message));
+      await (override ? laterNo(request.key, override) : approved(await openCard(request), request)).catch(error => reasons.push("a reviewer says it does not fit what the owner approved. " + error.message));
     }
     return reasons;
   };
   // Owner comments, approval and review. Checked before the tests and again just before the merge.
-  const admit = async (pins: Pin[], base: string, override: boolean): Promise<Loaded[]> => {
+  const admit = async (pins: Pin[], base: string, override: Override): Promise<Loaded[]> => {
     for (const item of pins) await comments(item.pr);
     const loaded = await Promise.all(pins.map(item => io.load(item, base)));
     for (const { intent, pr, head } of loaded) if (intent.exceptions.length) {
       const request = reservedQuestion(intent, pr, head);
       await approved(await openCard(request), request);
     }
-    if (override) return loaded;
     const open: string[] = [];
     for (const item of loaded) {
-      const reasons = await reviewOpen(item);
+      const reasons = await reviewOpen(item, override);
       if (reasons.length) open.push("#" + item.pr + ": " + reasons.join("; "));
     }
-    if (open.length) throw Error("The review is not complete. " + open.join(". ") + ". See change settle <pr>, or run change review <pr>.");
+    if (open.length) throw Error((override ? "The override does not answer this. " : "The review is not complete. ") + open.join(". ") + ". See change settle <pr>, or run change review <pr>.");
     return loaded;
   };
   const protection = async (personal: boolean): Promise<Protection> => {
@@ -216,7 +222,7 @@ function clients(p: Payload) {
     if (target.head !== combined.head) throw Error("Integration head changed");
     return target;
   };
-  const premerge = async (target: Pin, combined: Combined, pins: Pin[], override: boolean, personal: boolean, required: Protection) => {
+  const premerge = async (target: Pin, combined: Combined, pins: Pin[], override: Override, personal: boolean, required: Protection) => {
     const all = [...pins, ...(pins.some(item => item.pr === target.pr) ? [] : [target])];
     for (const { pr } of all) {
       await run(path.join(home, ".local/bin/public-text-check"), ["--repo", p.repo, "--pr", String(pr), "--caller", "land"]);
@@ -234,7 +240,7 @@ function clients(p: Payload) {
       if (before.head !== after.head || before.body !== after.body || before.title !== after.title) throw Error("PR changed. Restart land " + before.pr);
     }
   };
-  const merge = async (target: Pin, combined: Combined, pins: Pin[], override: ReturnType<typeof overrideTarget> | null, hold: (sending: object) => Promise<void>) => {
+  const merge = async (target: Pin, combined: Combined, pins: Pin[], override: Override, hold: (sending: object) => Promise<void>) => {
     if (override && (p.repo !== override.repo || target.pr !== override.pr || target.head !== override.head)) {
       throw Error("Override does not authorize this merge target");
     }
@@ -446,7 +452,7 @@ workflow("land", {
       if (override) log("load", "authorized", Date.now(), { action: "override-check", ...override });
       // In order, so of two batches with the same PRs one gets them all.
       for (const pr of p.prs.toSorted((a, b) => a - b)) await io.take(pr, run.id);
-      const admitted = await io.admit(pins, base, !!override);
+      const admitted = await io.admit(pins, base, override);
       return { pins, override, personal: admitted.every(item => item.bar === "personal"), base };
     });
     const required = await check("protection", "compose", () => io.protection(personal));
@@ -467,7 +473,7 @@ workflow("land", {
         await io.mustHave(p.prs, run.id);
         await io.api("statuses/" + target.head, "-f", "context=land/reviewed", "-f", "state=success");
       });
-      await check("premerge", "merge", () => io.premerge(target, combined, pins, !!override, personal, required));
+      await check("premerge", "merge", () => io.premerge(target, combined, pins, override, personal, required));
       const merged = await check("merge", "merge", () => io.merge(target, combined, pins, override, hold));
       return { merged, pins: pins.map(noteOf), override, start };
     } finally {

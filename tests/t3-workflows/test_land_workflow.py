@@ -616,6 +616,59 @@ await reject('',/exact repository/,[7,8],'right');
 assert.equal(git('ls-remote','origin','refs/heads/land/*'),'');
 """)
 
+    def test_only_a_later_no_from_the_owner_beats_an_override(self):
+        self.journey(r"""
+const id='1-'+first.name+'-1', got={}, want={}, before='2026-12-19T00:02:30Z', after='2026-12-19T00:04:00Z', later='2026-12-19T00:05:00Z';
+// The override is answered at 00:03.
+const override=sha=>{
+ const target=repo+'#7@'+sha, card='override-'+sha.slice(0,7);
+ decision(card,{key:'land-override:'+target,decision:'Override review for '+target+'?',choices:['override','hold']},'override','please override','incident');
+ return card;
+};
+const forget=()=>sql("DELETE FROM transcript WHERE event->>'$.id' LIKE 'card-%'");
+const answer=(card,ask,choice,answeredAt)=>decision('card-'+card,ask,choice,choice,'',{answer:{answeredAt}});
+const tried=async(name,expected,sha=data[7].head.sha)=>{
+ fs.rmSync(file('decision'),{force:true});
+ const {outcome,summary}=await land('',[7],override(sha),{change:null});
+ got[name]=outcome==='merged'?outcome:summary; want[name]=expected;
+ assert(!fs.existsSync(file('decision')),name+': an override opens no card');
+};
+const stops=why=>'The override does not answer this. #7: '+why+'An answered owner card for this exact request is required. See change settle <pr>, or run change review <pr>.';
+const risk=(extra={},kind='follow-up')=>{ reviewed(7,marked(kind,{card:'card-risk',...extra},{serious:true})); return R.markQuestion(readRecord(repo,7),id,mark(kind,extra)); };
+const unfit=()=>{ reviewed(7,marked('declined',{},{},false)); return R.fitsQuestion(readRecord(repo,7)); };
+for(const [kind,ask,why] of [['risk',risk,id+': '],['unfit',unfit,'a reviewer says it does not fit what the owner approved. ']]){
+ for(const [name,choice,at,expected] of [['no, later','reject',after,stops(why)],['no, at the same time','reject','2026-12-19T00:03:00Z',stops(why)],['no, without a time','reject',null,stops(why)],
+  ['no, earlier','reject',before,'merged'],['yes, later','approve',after,'merged'],['no answer',null,null,'merged']]){
+  forget(); const asked=ask(); if(choice) answer('risk',asked,choice,at);
+  await tried(kind+': '+name,expected);
+ }
+}
+// The owner said no, and then the lead asked again or declined it. A new yes from the owner does undo it.
+for(const [name,extra,yes,expected] of [['asked again',{card:'card-again'},false,stops(id+': ')],['declined instead',{card:''},false,stops(id+': ')],['asked again, yes',{card:'card-again'},true,'merged']]){
+ forget(); answer('risk',risk(),'reject',after);
+ const again=risk({at:'2026-12-22T01:00:00Z',...extra},extra.card?'follow-up':'declined'); if(yes) answer('again',again,'approve',later);
+ await tried(name,expected);
+}
+// A no without a time may be the newest answer.
+forget(); answer('risk',risk(),'reject',null); answer('again',risk({at:'2026-12-22T01:00:00Z',card:'card-again'}),'approve',later);
+await tried('no without a time, then yes',stops(id+': '));
+// A later yes that nobody can prove is not a no.
+forget(); decision('card-risk',risk(),'approve',null,'',{answer:{answeredAt:after,answeredBy:'client',answeredBySession:'gone',ownerMessage:undefined}});
+await tried('yes, not proven','merged');
+// Fixed after the no. The answer about another finding, 1-<name>-10, is not this one's.
+forget(); const asked=risk(); answer('risk',asked,'reject',after);
+addEntry(repo,7,()=>({type:'mark',id,mark:mark('fixed')})); await tried('no, then fixed','merged');
+forget(); risk(); answer('other',{...asked,key:asked.key.replace(id+'-',id+'0-')},'reject',after); await tried('no, about another finding','merged');
+// Without an override an unanswered card and an earlier no still stop the merge.
+forget(); risk(); await reject('',/The review is not complete\. .*Await owner decision card-risk/,[7],'',{change:null});
+answer('risk',asked,'reject',before); await reject('',/The review is not complete\. .*An answered owner card/,[7],'',{change:null});
+// A newer head that nobody reviewed.
+forget(); risk(); answer('risk',asked,'reject',after);
+data[7]=pin(commit('newer',head,{'price.py':"print('a  b')\n"}));
+await tried('no, on an older head',stops(id+': '));
+same(got,want);
+""")
+
     def test_executable_change_forwards_notify_thread_id(self):
         self.journey(r"""
 flush();

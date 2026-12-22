@@ -242,6 +242,12 @@ To override review, `land --override <card-id>` requires decision key
 that PR only. It never publishes a review status or creates an integration
 PR. A moved base or a head that needs recomposition blocks the override.
 Intent, public text, owner comments, Plane, CI, pinning and readback still apply.
+An override also wins over a missing or earlier answer about the review. It
+opens no card about a finding or about work that does not fit. Only the owner's
+later "no" stops it: the newest answer about a finding that is not marked
+`fixed`, or about whether shared work fits, is not `approve` and came after the
+override, or has no readable time. Asking again or marking the finding again
+does not undo that "no". Reserved actions still need their own card.
 
 ## Action log v1
 
