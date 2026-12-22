@@ -178,6 +178,11 @@ class WorkstreamsTest(unittest.TestCase):
         self.assertAlmostEqual(rec["list_usd"], 14.30)
         self.assertAlmostEqual(rec["unmapped_share"], 0.60 / 14.30, places=3)
 
+    def test_old_data_prints_a_stale_line_and_the_log_says_so(self):   # the fixture's requests are from November 2026; this command's clock is the real one
+        self.assertRegex(self.result.stdout, r"(?m)^STALE: the usage data is \d+ days old \(newest request 2026-11-")
+        lines = (self.home / ".local/state/token-efficiency/log.jsonl").read_text().splitlines()
+        self.assertIs(next(r for r in map(json.loads, lines) if r["action"] == "workstreams")["stale"], True)
+
     def test_a_missing_database_fails_the_run_and_the_log_says_so(self):
         r = run(self.args[:-2] + ["--ledger", str(self.tmp / "nope.sqlite"), "--no-collect"], self.home)
         self.assertNotEqual(r.returncode, 0)

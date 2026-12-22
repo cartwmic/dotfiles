@@ -22,7 +22,6 @@ logs are complete from 2026-11-11T18:00Z, so the prior window is cut there):
 import json
 import os
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -163,9 +162,8 @@ class SessionCostTest(unittest.TestCase):
         # The newest request is 2026-11-16T10:00Z. The file itself was written a moment ago, so its own time would never call it stale.
         out = {}
         for now in ("2026-11-17T22:00:00Z", "2026-11-17T23:00:00Z"):   # 36 hours, then 37
-            for how, args in (("table", []), ("snapshot", ["--snapshot", str(self.tmp / "snaps-stale")]),
-                              ("workstreams", ["workstreams", "--no-collect", "--since", "2026-11-15", "--until", now, "--t3-db", str(self.t3_db())])):
-                r = run([sys.executable, str(SHARE / "session_cost.py"), *(args if how == "workstreams" else ["--now", now, *args])], self.home)
+            for how, args in (("table", []), ("snapshot", ["--snapshot", str(self.tmp / "snaps-stale")])):
+                r = run([sys.executable, str(SHARE / "session_cost.py"), "--now", now, *args], self.home)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 out[how, now] = [line for line in r.stdout.splitlines() if line.startswith("STALE: ")]
                 if how == "table":
@@ -174,15 +172,6 @@ class SessionCostTest(unittest.TestCase):
         self.assertEqual((out["table", "2026-11-17T22:00:00Z"], out["snapshot", "2026-11-17T22:00:00Z"]), ([], []))
         line = "STALE: the usage data is 37 hours old (newest request 2026-11-16T10:00Z; the limit is 36 hours). The numbers below miss everything since then."
         self.assertEqual((out["table", "2026-11-17T23:00:00Z"], out["snapshot", "2026-11-17T23:00:00Z"]), ([line], [line]))
-        self.assertEqual(len(out["workstreams", "2026-11-17T23:00:00Z"]), 1)   # measured against the real clock, so always stale here
-
-    def t3_db(self):
-        path = self.tmp / "t3.sqlite"
-        db = sqlite3.connect(path)
-        db.executescript("create table if not exists orchestration_v2_projection_threads(thread_id text, title text, payload_json text);"
-                         "create table if not exists orchestration_v2_projection_provider_threads(provider_thread_id text, thread_id text, driver text, payload_json text);")
-        db.close()
-        return path
 
     def test_single_window_for_a_baseline(self):
         r = run([sys.executable, str(SHARE / "session_cost.py"), "--since", "2026-11-15T10:00:00Z", "--until", "2026-11-15T11:30:00Z"], self.home)
