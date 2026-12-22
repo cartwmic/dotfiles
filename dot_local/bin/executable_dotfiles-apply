@@ -64,6 +64,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -338,11 +339,13 @@ def check_open_runs(allow_ids, argv, record):
         raise Stop("open-runs", format_open_runs_stop(blocked, argv))
 
 
-def undo_copy(*args):
-    """Run `dotfiles-undo save` for the same source and destination; None when it worked, else why not."""
+def undo_copy(source, *args):
+    """Run `dotfiles-undo save` for the same source and destination; None when it worked, else why not. The apply that first brings the command finds none
+    installed, so the source checkout's copy runs."""
     env = dict(os.environ, DOTFILES_UNDO_CHEZMOI_ARGS=os.environ.get("DOTFILES_APPLY_CHEZMOI_ARGS", ""))
     try:
-        code = subprocess.run(["dotfiles-undo", "save", *args], stdin=subprocess.DEVNULL, env=env).returncode
+        command = ["dotfiles-undo"] if shutil.which("dotfiles-undo") else [sys.executable, os.path.join(source, "dot_local/bin/executable_dotfiles-undo")]
+        code = subprocess.run([*command, "save", *args], stdin=subprocess.DEVNULL, env=env).returncode
     except OSError as error:
         return "cannot run dotfiles-undo: %s" % error
     return "dotfiles-undo save exited %d (above)" % code if code else None
@@ -451,7 +454,7 @@ def apply(args, record, home, source, argv):
     def guard(dests):   # a workflow file already pending (the checkout was at the tested commit, or it was left pending earlier) is checked too
         if not checked and workflow_paths_from_pending(dests, home):
             check_open_runs(args.allow_open_run, argv, record)
-        problem = None if args.no_undo_copy else undo_copy("--from", here)
+        problem = None if args.no_undo_copy else undo_copy(source, "--from", here)
         if problem:
             raise Stop("undo-copy", "no copy of the present files could be kept for dotfiles-undo, so nothing was applied: %s\n"
                        "To apply without a way back, run this again with --no-undo-copy." % problem)
@@ -465,7 +468,7 @@ def apply(args, record, home, source, argv):
     left = [path for _, path in pending() if record["whole"] or path in applied]
     if left:
         raise Stop("still-pending", "still pending after the apply:\n  %s" % "\n  ".join(left))
-    problem = undo_copy("--applied")
+    problem = undo_copy(source, "--applied")
     if problem:
         print("dotfiles-apply: the files were not recorded as installed, so an undo cannot say which changed since: %s" % problem)
     record["outcome"] = "applied"

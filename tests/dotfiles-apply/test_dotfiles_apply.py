@@ -972,6 +972,18 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r.stdout
 
+    def test_the_apply_that_first_brings_the_undo_command_uses_the_sources_copy_of_it(self):
+        (self.bin / "dotfiles-undo").unlink()
+        rest = [folder for folder in os.environ["PATH"].split(os.pathsep) if not os.path.exists(os.path.join(folder, "dotfiles-undo"))]
+        self.env["PATH"] = os.pathsep.join([str(self.bin), *rest])
+        self.write("dot_a", "two\n")
+        change = self.commit("change")
+        self.set_green(change)
+        r = self.apply("--contains", change, ".a")
+        self.assertEqual((r.returncode, self.log()[-1]["outcome"], self.read(".a")), (0, "applied", "two\n"), r.stdout + r.stderr)
+        rows = [json.loads(line) for line in (self.home / ".local/state/dotfiles-undo/log.jsonl").read_text().splitlines()]
+        self.assertEqual([("save", "saved"), ("save", "recorded")], [(row["action"], row["outcome"]) for row in rows][-2:])
+
     def test_an_apply_keeps_a_copy_first_and_an_undo_holds_the_next_apply_until_forward(self):
         for route in ((".a",), ("--whole-commit",)):
             with self.subTest(route=route):

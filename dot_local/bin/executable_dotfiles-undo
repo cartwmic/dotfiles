@@ -23,7 +23,7 @@ A version installed without a copy (`dotfiles-update` by hand, `dotfiles-apply -
 
 Store: ~/.local/state/dotfiles-undo (0700, files 0600; copies can hold keys): copies/<time>.json is one saved version, blobs/<sha256> a file's content,
 dotfiles-undo this command as it was at the last save (run it with /usr/bin/python3 if the installed one is broken or gone). Saves older than 14 days are
-pruned, never the newest 10 and never a copy an undo or a forward made.
+pruned, never the newest 10, a copy an undo or a forward made, or one that the next ten undos or a forward still need.
 Log: log.jsonl there, one line per run: ts, action (save, undo, forward, list, prune), outcome, exit, reason, left, restored, skipped (versions gone past
 that had no copy), compared, changed, mismatched, paths, guards (the hook files and hook settings among them), edited, left_alone, copy, open_runs, dry_run, caller, duration_ms. Never what is in a file.
 Exit 0: done, or nothing to do. 1: refused, failed, or a file is not back. 2: wrong usage. Tests: tests/dotfiles-undo.
@@ -306,15 +306,19 @@ class Store:
         path = self.path(rel)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         if rel in JSON_KEY:
-            path, data, mode = os.path.realpath(path), {}, 0o600
-            if os.path.exists(path):
+            path, data, mode, value = os.path.realpath(path), {}, 0o600, None
+            if want != ABSENT:
+                with open(self.blob(want[1]), "rb") as handle:
+                    value = json.load(handle)
+            if os.path.exists(path):   # read now, not when the run began: a program that is running writes this file too
                 mode = stat.S_IMODE(os.stat(path).st_mode)
                 with open(path, "rb") as handle:
                     data = json.load(handle)
+            if data.get(JSON_KEY[rel]) == value:
+                return
             data.pop(JSON_KEY[rel], None)
-            if want != ABSENT:
-                with open(self.blob(want[1]), "rb") as handle:
-                    data[JSON_KEY[rel]] = json.load(handle)
+            if value is not None:
+                data[JSON_KEY[rel]] = value
             write(path, json.dumps(data, indent=2, ensure_ascii=False).encode(), mode)
         elif want[0] == "dir":
             os.makedirs(path, exist_ok=True)
@@ -347,9 +351,11 @@ class Store:
                 print("  could not put back %s: %s" % (shown(rel), type(error).__name__))
 
     def prune(self):
-        """Drop saves older than 14 days, never the newest 10 or a copy an undo or a forward made; then the contents nothing refers to."""
+        """Drop saves older than 14 days, never the newest 10, a copy an undo or a forward made, or one that the next undos need, also after a forward; then the
+        contents nothing refers to."""
+        needed = {*self.state["back"][-KEEP_NEWEST:], *(copy for step in self.state["forward"] for copy in step["back"])}
         cutoff = stamp(datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=KEEP_DAYS))
-        old = [copy for copy in self.copies()[:-KEEP_NEWEST] if copy < cutoff and self.read_copy(copy)["why"] == "save"]
+        old = [copy for copy in self.copies()[:-KEEP_NEWEST] if copy < cutoff and copy not in needed and self.read_copy(copy)["why"] == "save"]
         if not old:
             return 0
         self.state["back"] = [copy for copy in self.state["back"] if copy not in old]
@@ -439,7 +445,9 @@ def choose(store, to, action):
         if not target:
             raise Stop("no-copy", "no saved version is called %s; `dotfiles-undo --list` shows them" % to if to
                        else "there is no older version to go back to: the first one is saved when the next version is installed")
-        after = {"back": [copy for copy in state["back"] if copy < target], "forward": [*state["forward"], {"copy": None, "back": state["back"], "target": target}]}
+        # By place, not by time: after a forward the copy of an older version can be the newer file.
+        older = state["back"][:state["back"].index(target)] if target in state["back"] else [copy for copy in state["back"] if copy < target]
+        after = {"back": older, "forward": [*state["forward"], {"copy": None, "back": state["back"], "target": target}]}
     found = store.read_copy(target)
     return target, {**after, "installed": {"version": found["version"], "subject": found["subject"]}}
 

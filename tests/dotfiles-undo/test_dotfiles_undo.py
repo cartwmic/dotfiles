@@ -13,9 +13,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
@@ -253,6 +253,9 @@ class DotfilesUndo(unittest.TestCase):
         self.same(three, but=())
         self.assertEqual("nothing-ahead", self.fails("--forward"))
         self.assertIn("Version one", self.ok("--list"))
+        for want in (self.two, self.one):   # the jump and the way back lose no step
+            self.ok()
+            self.same(want, but=() if want is self.two else OWNER)
 
     def fails(self, *args, code=1):
         """A refused run changes nothing outside the store and is logged. Returns its outcome."""
@@ -310,6 +313,32 @@ class DotfilesUndo(unittest.TestCase):
         self.assertEqual("/somewhere/mine", os.readlink(self.home / ".claude/skills/mine"))
         after = json.loads((self.home / ".claude.json").read_text())
         self.assertEqual((2, "one"), (after["sessions"], after["mcpServers"]["memory"]["url"]))
+
+    def test_a_session_that_writes_claudes_file_during_an_undo_keeps_its_data(self):
+        """The stop file is a pipe here: the undo reads it after it has looked at every file and before it writes one, and waits there until the session has written."""
+        claude = self.home / ".claude.json"
+        for servers in ("two", "one"):
+            with self.subTest(servers):
+                self.setUp()
+                text = json.dumps({"sessions": 7, "mcpServers": {"memory": {"url": servers}}})
+
+                self.stop.parent.mkdir(parents=True, exist_ok=True)
+                os.mkfifo(self.stop)
+
+                def session():
+                    with open(self.stop, "w") as pipe:   # opens when the undo does
+                        claude.write_text(text)
+                        pipe.write("the owner's\n")
+
+                other = threading.Thread(target=session, daemon=True)
+                other.start()
+                self.ok(real=True)
+                other.join(10)
+                self.assertFalse(other.is_alive())
+                after = json.loads(claude.read_text())
+                self.assertEqual((7, "one"), (after["sessions"], after["mcpServers"]["memory"]["url"]))
+                if servers == "one":
+                    self.assertEqual(text, claude.read_text(), "the list was right already, so the file is not written")
 
     def test_a_create_file_stays_the_owners_when_a_version_drops_it_or_makes_it_a_normal_one(self):
         write(self.home / ".owner", "mine\n")
@@ -405,19 +434,13 @@ class DotfilesUndo(unittest.TestCase):
 
     def test_a_new_folder_that_cannot_be_removed_is_a_file_not_back(self):
         """Only a folder that is not empty is left as the owner's. Any other error is a path that is not restored."""
-        real = os.rmdir
-
-        def refuse(path, **options):
-            if str(path).endswith(".new/dir"):
-                raise PermissionError(13, "made up", str(path))
-            return real(path, **options)
-
-        with mock.patch("os.rmdir", refuse):
-            done = self.undo()
+        (self.home / ".new").chmod(0o555)   # nothing can be taken out of it
+        done = self.undo()
         row = self.log()[-1]
         self.assertEqual((1, "mismatched", 2), (done.returncode, row["outcome"], row["mismatched"]))
         self.assertIn("2 files are not back:\n  ~/.new\n  ~/.new/dir\n", done.stderr)   # the folder above it holds only what the setup wrote
         self.assertEqual(["~/.owner2"], list(row["left_alone"]))
+        (self.home / ".new").chmod(0o755)
         self.ok()
         self.same(self.one)
 
@@ -545,6 +568,33 @@ class DotfilesUndo(unittest.TestCase):
         self.ok()
         self.ok()
         self.same(self.two, but=())
+
+    def test_clean_up_keeps_what_the_next_undo_and_a_forward_need(self):
+        yesterday = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)).strftime("%Y%m%d")
+        for undone in (False, True):
+            with self.subTest(undone=undone):
+                self.setUp()
+                self.third()
+                self.apply()
+                three, saves = self.picture(), self.copies()
+                if undone:   # and the source taken back to the version the undo put back, so an apply there keeps the way forward
+                    self.ok("--to", self.v1)
+                    subprocess.run(["git", "-C", str(self.src), "checkout", "-q", self.v1], check=True)
+                for day, save in enumerate(saves, 1):
+                    old = "2020010%dT000000.000000Z" % day
+                    text = (self.store / "copies" / save).read_text()
+                    (self.store / "copies" / save).rename(self.store / "copies" / (old + ".json"))
+                    write(self.store / "state.json", (self.store / "state.json").read_text().replace(save[:-5], old))
+                for second in range(12):   # so that it is not among the newest 10 copies
+                    write(self.store / "copies" / ("%sT0000%02d.000000Z.json" % (yesterday, second)), text)
+                self.save("--applied")
+                if undone:
+                    self.ok("--forward")
+                    self.same(three, but=())
+                self.ok()
+                self.same(self.two, but=())
+                self.ok()
+                self.same(self.one)
 
     def test_the_store_is_private_and_every_run_is_logged(self):
         write(self.home / ".settings", "made-up-secret-91\n")
