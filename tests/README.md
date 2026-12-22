@@ -133,6 +133,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/pi-patches/` | The Pi patch scripts: select, apply, refresh and verify, and the version-specific patches. |
 | `tests/pi-settings-modify/` | dot_pi/private_agent/modify_private_settings.json.tmpl merges the Pi settings this repository wants into the live ~/.pi/agent/settings.json and keeps everything Pi writes. |
 | `tests/pi-settings-render/` | Render dot_pi/private_agent/private_models.json.tmpl with the real chezmoi and a stand-in op. |
+| `tests/plan-record/` | `plan-record`, against a scratch T3 store: a complete record passes with its summary line; a message with no answer, a missing list, an item the page does not show and a store that cannot be read are each refused; no message text in the log. The cards it guards are in `tests/t3-workflows/test_decision_cli.py`. |
 | `tests/plane-page/` | The `plane` MCP server reaches every personal harness and no work, termux or container one. |
 | `tests/plane-sync/` | `plane-sync`, against fake Plane, `gh` and TickTick: the engine and its runs, the TickTick adapter, personal-only isolation, read-only upstream, the log probe, the timer gate and the `schedule-approvals.yaml` reader. |
 | `tests/pnpm-store/` | pnpm's store directory on the Workshop volume. |

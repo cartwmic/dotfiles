@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""plan-record: a plan sent to the owner for approval comes with a record of what became of each of the owner's messages.
+
+    plan-record draft --plan PLAN.html --threads ID [ID ...] --since TIME --until TIME > RECORD.json
+    plan-record check RECORD.json
+
+`check` exits 0 and prints one summary line, or exits 1 and lists every fault. RECORD.json holds:
+  plan           the plan page file, HTML or Markdown, relative to the record or absolute
+  threads        the T3 threads the owner wrote in about this plan
+  since, until   the time window, both ends included (UTC when no zone is given)
+  messages       {message id: "in: <where in the plan>", "out: <a leaves_out item, exact text>" or "no ask: <why>"}
+  deletes        what the plan deletes, a list of texts; [] says "nothing"
+  leaves_out     what the owner asked for that the plan leaves out, a list of texts; [] says "nothing"
+Each deletes and leaves_out item must stand in the page's visible text. A message id is <thread id>@<UTC time the message was made>.
+`draft` prints a record to fill in, with each message's text under `text`, which `check` ignores.
+The command cannot know whether the threads and the window are the right ones, so its summary line shows them for the owner to judge.
+
+Who wrote a message comes from T3's store through the auditing-obligations skill (authors.py); T3CODE_HOME moves the store. A store, thread or
+file that cannot be read, or a message in the window with no known author, is a refusal. Each run appends one JSON line (time, caller, outcome,
+counts, duration; never message text) to agent-ops/plan-record.jsonl under XDG_STATE_HOME.
+"""
+import argparse
+import datetime
+import html
+import json
+import os
+import re
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "../share/agent-harness/canonical/skills/auditing-obligations/scripts"))
+sys.dont_write_bytecode = True
+import authors  # noqa: E402
+
+READ_SECONDS = 60   # one thread of 10,000 messages takes about 5 s to read
+KINDS = {"in": "in the plan", "out": "left out", "no ask": "with no ask"}
+UNSEEN = re.compile(r"<!--.*?-->|<(script|style|title|template)\b.*?</\1\s*>", re.S | re.I)
+TAG = re.compile(r"""</?[a-z](?:"[^"]*"|'[^']*'|[^'">])*>|<![^>]*>""", re.I)
+
+
+class Refused(Exception):
+    """Every fault found, one text each."""
+
+
+def flat(text):
+    """Text for comparing: spaces and Markdown marks dropped, so a line break or `code` in the page does not hide an item."""
+    return re.sub(r"[\s*_`]+", "", text)
+
+
+def read(path, what):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+    except (OSError, ValueError) as error:
+        raise Refused("%s cannot be read: %s" % (what, error))
+
+
+def page_text(path):
+    """The page's visible text, flattened. In Markdown only comments are dropped, so `<name>` in an item still matches."""
+    seen = UNSEEN.sub("", read(path, "the plan page"))
+    return flat(seen if path.lower().endswith((".md", ".markdown")) else html.unescape(TAG.sub("", seen)))
+
+
+def owner_messages(threads, since, until):
+    """{message id: text} of what the owner wrote in the threads in the window. Anything that leaves this unsure is a refusal."""
+    if not isinstance(threads, list) or not threads or not all(isinstance(t, str) and t for t in threads):
+        raise Refused("threads must be a list of T3 thread ids")
+    try:
+        start, end = authors.parse(since), authors.parse(until)
+    except (AttributeError, ValueError):
+        raise Refused("since and until must be ISO times, like 2030-01-01T09:00:00Z")
+    faults, found = [], {}
+    for thread in dict.fromkeys(threads):
+        try:
+            turns, _ = authors.read_t3(thread, None, READ_SECONDS)
+        except authors.Unavailable as error:
+            faults += [str(error)] if str(error) not in faults else []   # a missing store is one fault, not one per thread
+            continue
+        for at, who, text in turns:
+            if not start <= at <= end or who == authors.AGENT:
+                continue
+            key = "%s@%s" % (thread, at.isoformat(timespec="milliseconds").replace("+00:00", "Z"))
+            if who != authors.OWNER:
+                faults.append("T3 does not say whether the owner or an agent wrote %s: choose a window or threads without it" % key)
+            elif key in found:
+                faults.append("two owner messages share the id %s" % key)
+            found[key] = text
+    if not faults and not found:
+        faults.append("the owner wrote nothing in these threads in this window: check threads, since and until")
+    if faults:
+        raise Refused(*faults)
+    return found
+
+
+def check(path, counts):
+    try:
+        record = json.loads(read(path, "the record"))
+    except ValueError as error:
+        raise Refused("the record is not JSON: %s" % error)
+    if not isinstance(record, dict) or not isinstance(record.get("plan"), str) or not isinstance(record.get("messages"), dict):
+        raise Refused("the record must be one JSON object with plan (a file) and messages (an object from message id to what became of it)")
+    page = page_text(os.path.join(os.path.dirname(os.path.abspath(path)), os.path.expanduser(record["plan"])))
+    faults = []
+    for name in ("deletes", "leaves_out"):
+        if not isinstance(record.get(name), list) or not all(isinstance(item, str) and flat(item) for item in record[name]):
+            faults.append('%s must be a list of texts ("%s": [] says nothing)' % (name, name))
+            record[name] = []
+        faults += ["the plan page does not show this %s item: %s" % (name, item) for item in record[name] if flat(item) not in page]
+        counts[name] = len(record[name])
+    try:
+        owner = owner_messages(record.get("threads"), record.get("since"), record.get("until"))
+    except Refused as error:
+        raise Refused(*faults, *error.args)
+    faults += ["no owner message in these threads and this window has the id %s" % key for key in record["messages"] if key not in owner]
+    kinds = dict.fromkeys(KINDS, 0)
+    for key, text in owner.items():
+        kind, _, detail = str(record["messages"].get(key)).partition(":")
+        if kind not in KINDS or not detail.strip():
+            faults.append('no answer for owner message %s ("%s"): write "in: <where>", "out: <leaves_out item>" or "no ask: <why>"' % (key, " ".join(text.split())[:60]))
+        elif kind == "out" and detail.strip() not in [item.strip() for item in record["leaves_out"]]:
+            faults.append("message %s is out, but leaves_out has no item with this exact text: %s" % (key, detail.strip()))
+        else:
+            kinds[kind] += 1
+    counts.update(messages=len(owner), threads=len(set(record["threads"])), **{kind.replace(" ", "_"): n for kind, n in kinds.items()})
+    if faults:
+        raise Refused(*faults)
+    window = " to ".join(authors.parse(record[end]).strftime("%Y-%m-%d %H:%M") for end in ("since", "until"))
+    return "Plan record: %d owner message%s from %d thread%s, %s UTC: %s. Deletes %d, leaves out %d." % (
+        len(owner), "" if len(owner) == 1 else "s", counts["threads"], "" if counts["threads"] == 1 else "s", window,
+        ", ".join("%d %s" % (kinds[kind], words) for kind, words in KINDS.items()), counts["deletes"], counts["leaves_out"])
+
+
+def draft(args, counts):
+    owner = owner_messages(args.threads, args.since, args.until)
+    counts.update(messages=len(owner), threads=len(set(args.threads)))
+    return json.dumps({"plan": os.path.abspath(args.plan), "threads": args.threads, "since": args.since, "until": args.until, "deletes": None,
+                       "leaves_out": None, "messages": dict.fromkeys(owner, ""), "text": owner}, indent=2, ensure_ascii=False)
+
+
+def log(row):
+    folder = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "agent-ops")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "plan-record.jsonl"), "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, sort_keys=True) + "\n")
+    except OSError as error:
+        print("plan-record: could not write the log (%s); the exit code is unchanged" % error, file=sys.stderr)
+
+
+def main():
+    started, counts = time.monotonic(), {}
+    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    parser = argparse.ArgumentParser(prog="plan-record", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    checking = commands.add_parser("check")
+    checking.add_argument("record")
+    checking.add_argument("--caller", default="shell", help="who runs the check, for the log")
+    drafting = commands.add_parser("draft")
+    drafting.add_argument("--threads", required=True, nargs="+")
+    for name in ("--plan", "--since", "--until"):
+        drafting.add_argument(name, required=True)
+    args = parser.parse_args()
+    code, outcome = 0, "ok"
+    try:
+        print(check(args.record, counts) if args.command == "check" else draft(args, counts))
+    except Refused as error:
+        code, outcome, counts["faults"] = 1, "refused", len(error.args)
+        print("plan-record: refused:", *("- " + fault for fault in error.args), sep="\n", file=sys.stderr)
+    log({"ts": now, "command": args.command, "caller": getattr(args, "caller", "shell"), "outcome": outcome, "exit": code, **counts,
+         "duration_ms": int((time.monotonic() - started) * 1000)})
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

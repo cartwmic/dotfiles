@@ -22,10 +22,12 @@ SUPPORT = REPO / "tests/support"
 if str(SUPPORT) not in sys.path:
     sys.path.insert(0, str(SUPPORT))
 import inproc  # noqa: E402
+import plan_record_fixture as fx  # noqa: E402
 
 ANSWER = REPO / "dot_local/bin/executable_decision-answer"
 OPEN = REPO / "dot_local/bin/executable_decision-open"
 DIGEST = REPO / "dot_local/bin/executable_coordinator-digest"
+CHANGE = REPO / "dot_local/bin/executable_change"
 
 # What a fake t3 does: it logs its argv and stdin as one JSON line, then prints FAKE_REPLY (stdout), FAKE_ERR (stderr) and exits FAKE_EXIT.
 FAKE_HEADER = """#!{python}
@@ -367,6 +369,98 @@ class Open(Base):
         self.assertEqual((rec["cmd"], rec["action"], rec["key"], rec["run_id"], rec["t3_reply"], rec["outcome"], rec["exit"]),
                          ("decision-open", "open", "k1", "run-1", "waiting", "ok", 0))
         self.assertNotIn("Merge PR 12", self.log.read_text(encoding="utf-8"))
+
+
+class PlanRecordOnTheCard(Base):
+    """A card that asks to approve a shartifacts page says what the page is. The real plan-record runs, on a scratch T3 store."""
+    PLAN = {**PAYLOAD, "decision": "Approve the plan?", "recommendation": "approve", "choices": ["approve", "reject"],
+            "links": [{"label": "Plan", "url": "https://shartifacts.example.test/a/abc"}]}
+
+    def setUp(self):
+        super().setUp()
+        self.env["T3CODE_HOME"] = str(fx.store(self.tmp / "t3-home"))
+        self.env.pop("PLAN_RECORD_BIN", None)
+
+    def open(self, card, real=False, **fields):
+        opened = self.replies(json.dumps({"id": "run-1", "status": "waiting", "endedAt": None}))
+        return self.run_cmd(OPEN, stdin=json.dumps({**card, **fields}), env=opened, real=real)
+
+    def sent(self):
+        call, = self.t3_calls()
+        return json.loads(call["argv"][7])
+
+    def refused(self, card, *said, **fields):
+        r = self.open(card, **fields)
+        self.assertEqual((r.returncode, self.t3_calls()), (64, []), r.stderr)
+        for text in said:
+            self.assertIn(text, r.stderr)
+        self.assertEqual((self.last()["outcome"], self.last()["exit"]), ("refused-plan-record", 64))
+
+    def checks(self):
+        path = Path(self.env["XDG_STATE_HOME"]) / "agent-ops/plan-record.jsonl"
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+    def test_a_record_that_passes_opens_the_card_with_its_summary(self):
+        r = self.open(self.PLAN, real=True, planRecord=str(fx.record(self.tmp / "plan")))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.sent(), {**self.PLAN, "recommendation": "approve (" + fx.SUMMARY + ")"}, "planRecord itself is not passed on")
+        check, = self.checks()
+        self.assertEqual((check["outcome"], check["caller"]), ("ok", "decision-open:" + self.last()["id"]), "one id ties the card's row to the check's")
+
+    def test_a_record_that_fails_opens_no_card_and_names_the_fault(self):
+        cases = {"no answer for owner message %s" % fx.MOVE: {"messages": {fx.COLOUR: "out: Colours on the dashboard", fx.THANKS: "no ask: x"}},
+                 "deletes must be a list": {"deletes": None}, "leaves_out must be a list": {"leaves_out": None}, "does not show this deletes item: Another": {"deletes": ["Another"]}}
+        for n, (fault, change) in enumerate(cases.items()):
+            with self.subTest(fault=fault):
+                self.refused(self.PLAN, fault, planRecord=str(fx.record(self.tmp / f"plan-{n}", **change)))
+        self.refused(self.PLAN, "the record cannot be read", planRecord=str(self.tmp / "gone.json"))
+        self.env["T3CODE_HOME"] = str(self.tmp / "nowhere")
+        self.refused(self.PLAN, "no T3 store", planRecord=str(fx.record(self.tmp / "plan")))
+        self.env["PLAN_RECORD_BIN"] = str(self.tmp / "missing")
+        self.refused(self.PLAN, "does not pass", planRecord=str(fx.record(self.tmp / "plan")))
+
+    def test_not_a_plan_opens_the_card_with_the_reason_on_it_and_in_the_log(self):
+        r = self.open(self.PLAN, planRecord="not a plan: a report on last week")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.sent(), {**self.PLAN, "recommendation": "approve (Not a plan, so it has no plan record: a report on last week)"})
+        self.assertEqual(self.last()["plan_record"], "not a plan: a report on last week")
+        self.assertEqual(self.checks(), [])
+
+    def test_without_the_field_or_a_reason_no_card_opens_and_the_message_says_what_to_add(self):
+        both = ('"planRecord": "<path of the record>"', '"planRecord": "not a plan: <why>"')
+        self.refused(self.PLAN, *both)
+        for value in ("", "  ", "not a plan", "not a plan: ", 7):
+            with self.subTest(value=value):
+                self.refused(self.PLAN, *both, planRecord=value)
+
+    def test_every_way_the_card_can_show_an_approve_choice_or_the_page_is_seen(self):
+        for change in ({"choices": [{"value": "approve-plan", "description": "go"}]}, {"choices": ["Approve plan", "no"]}, {"choices": ["- APPROVE", "no"]},
+                       {"links": [], "decision": "Approve https://shartifacts.example.test/view/abc ?"}):
+            with self.subTest(change=change):
+                self.refused(self.PLAN, "planRecord", **change)
+
+    def test_other_cards_open_as_before(self):
+        page = self.PLAN["links"]
+        for n, card in enumerate(({**PAYLOAD, "decision": "Buy the disk?", "choices": ["approve", "reject"], "links": [{"label": "Shop", "url": "https://shop.example.test/1"}]},
+                                  {**PAYLOAD, "links": page}, {**PAYLOAD, "choices": [{"label": "approve"}, {"value": None}], "links": page})):
+            with self.subTest(card=n):
+                r = self.open(card)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(json.loads(self.t3_calls()[-1]["argv"][7]), card)
+                self.assertNotIn("plan_record", self.last())
+
+    def test_a_pull_request_intent_card_opens_with_no_plan_record(self):
+        """`change intent --ask` starts its card itself, for a design that was reviewed too: nothing new is asked of it."""
+        intent = self.tmp / "intent.json"
+        intent.write_text(json.dumps({"repo": "octo/shop", "source": "message-1", "lines": ["1. Keep it small."], "exclusions": [], "plane": "Plane: SHOP-7",
+                                      "design": "design: reviewed abc", "exceptions": []}), encoding="utf-8")
+        env = {**self.env, **self.replies(json.dumps({"runId": "card-1"})), "PATH": f"{self.tmp}{os.pathsep}{os.environ['PATH']}"}
+        r = subprocess.run(["node", str(CHANGE), "intent", str(intent), "--ask"], capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Card: card-1", r.stdout)
+        call, = self.t3_calls()
+        self.assertEqual(call["argv"][:3], ["workflow", "start", "decision"])
+        self.assertEqual((self.checks(), self.records()), ([], []))
 
 
 class Digest(Base):

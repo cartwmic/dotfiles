@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""plan-record, black box, against a scratch T3 store. Each refusal is one change to a complete record.
+
+    python3 tests/plan-record/test_plan_record.py
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tests/support"))
+import inproc  # noqa: E402
+import plan_record_fixture as fx  # noqa: E402
+
+SCRIPT = REPO / "dot_local/bin/executable_plan-record"
+ALL = {fx.MOVE: "in: the first line", fx.COLOUR: "out: Colours on the dashboard", fx.THANKS: "no ask: a thank you"}
+
+
+class PlanRecord(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="plan-record-")
+        self.addCleanup(scratch.cleanup)
+        self.tmp = Path(scratch.name)
+        self.log = self.tmp / "state/agent-ops/plan-record.jsonl"
+        self.home = fx.store(self.tmp / "t3")
+
+    def run_cmd(self, *args, home=None, real=False):
+        env = {**os.environ, "XDG_STATE_HOME": str(self.tmp / "state"), "T3CODE_HOME": str(home or self.home)}
+        if real:
+            return subprocess.run([str(SCRIPT), *map(str, args)], capture_output=True, text=True, env=env, timeout=120)
+        return inproc.run(SCRIPT, *map(str, args), env=env, timeout=120, isolated=False, bytecode=False)
+
+    def check(self, home=None, **changes):
+        return self.run_cmd("check", fx.record(self.tmp / "plan", **changes), home=home)
+
+    def refused(self, *faults, **changes):
+        r = self.check(**changes)
+        self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
+        for fault in faults:
+            self.assertIn(fault, r.stderr)
+        self.assertEqual(r.stderr.count("\n- "), len(faults), r.stderr)
+        return r
+
+    def rows(self):
+        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+
+    def test_a_complete_record_passes_with_one_summary_line_and_one_log_row_without_text(self):
+        r = self.run_cmd("check", fx.record(self.tmp / "plan"), "--caller", "someone", real=True)
+        self.assertEqual((r.returncode, r.stdout), (0, fx.SUMMARY + "\n"), r.stderr)
+        row, = self.rows()
+        self.assertLessEqual({"ts", "duration_ms"}, set(row))
+        self.assertEqual({k: v for k, v in row.items() if k not in ("ts", "duration_ms")},
+                         {"command": "check", "caller": "someone", "outcome": "ok", "exit": 0, "messages": 3, "threads": 2, "in": 1, "out": 1, "no_ask": 1, "deletes": 1, "leaves_out": 1})
+
+    def test_a_missing_message_is_refused_and_named_and_its_text_stays_out_of_the_log(self):
+        self.refused('no answer for owner message %s ("Please move the export first")' % fx.MOVE, messages={k: v for k, v in ALL.items() if k != fx.MOVE})
+        self.assertEqual((self.rows()[0]["outcome"], self.rows()[0]["exit"], self.rows()[0]["faults"]), ("refused", 1, 1))
+        self.assertNotIn("move the export", self.log.read_text(encoding="utf-8"))
+
+    def test_an_empty_or_unknown_answer_does_not_count(self):
+        for answer in ("", "in:", "in: ", "no ask", "done: yes", 7, None):
+            with self.subTest(answer=answer):
+                self.refused("no answer for owner message %s" % fx.MOVE, messages={**ALL, fx.MOVE: answer})
+
+    def test_an_agents_message_is_not_asked_for_and_cannot_be_named(self):
+        self.refused("no owner message in these threads and this window has the id thread-1@2030-01-01T10:01:00.000Z",
+                     messages={**ALL, "thread-1@2030-01-01T10:01:00.000Z": "in: somewhere"})
+
+    def test_out_must_name_a_leaves_out_item(self):
+        self.refused("leaves_out has no item with this exact text: Colours", messages={**ALL, fx.COLOUR: "out: Colours"})
+
+    def test_both_lists_are_required_and_an_empty_list_says_nothing(self):
+        self.refused("deletes must be a list of texts", deletes=None)
+        self.refused("leaves_out must be a list of texts", leaves_out=None, messages={**ALL, fx.COLOUR: "no ask: x"})
+        self.refused("deletes must be a list of texts", deletes=[" "])
+        r = self.check(deletes=[], leaves_out=[], messages={**ALL, fx.COLOUR: "in: x"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Deletes 0, leaves out 0.", r.stdout)
+
+    def test_an_item_must_be_in_the_text_the_owner_sees(self):
+        for item in ("The new job", "only in a comment", "only in the script", "only-in-the-style", "only in the title", "only in an attribute"):
+            with self.subTest(item=item):
+                self.refused("the plan page does not show this deletes item: " + item, deletes=[item])
+
+    def test_a_markdown_page_works_and_its_comments_do_not_count(self):
+        page = "# Plan\n- The old `export` job\n  & its timer for <name>\n- Colours on the **dashboard**\n<!-- hidden -->\n"
+        r = self.check(page=page, name="plan.md", deletes=["The old export job & its timer for <name>"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.refused("does not show this deletes item: hidden", page=page, name="plan.md", deletes=["hidden"])
+
+    def test_what_cannot_be_read_is_refused(self):
+        self.refused("no T3 store", home=self.tmp / "nowhere")
+        self.refused("holds no user messages for thread thread-9", threads=["thread-1", "thread-9"])
+        self.refused("the plan page cannot be read", plan="gone.html")
+        self.refused("threads must be a list", threads=[])
+        self.refused("since and until must be ISO times", since="yesterday")
+        self.refused("the record must be one JSON object", messages=None)
+        r = self.run_cmd("check", self.tmp / "gone.json")
+        self.assertEqual((r.returncode, "the record cannot be read" in r.stderr), (1, True))
+
+    def test_a_window_with_no_owner_message_is_refused(self):
+        self.refused("the owner wrote nothing", since="2030-02-01T00:00:00Z", until="2030-02-02T00:00:00Z")
+
+    def test_a_message_with_no_known_author_or_a_shared_id_is_refused(self):
+        for who, why in (("system", "T3 does not say whether"), ("user", "two owner messages share the id")):
+            with self.subTest(who=who):
+                home = fx.store(self.tmp / who, (*fx.TURNS, ("thread-1", "2030-01-01T10:00:00.000Z", who, "Another")))
+                self.refused(why, home=home)
+
+    def test_a_draft_lists_every_owner_message_and_is_refused_until_it_is_filled_in(self):
+        page = fx.record(self.tmp / "plan").with_name("plan.html")
+        r = self.run_cmd("draft", "--plan", page, "--threads", "thread-1", "thread-2", "--since", fx.WINDOW["since"], "--until", fx.WINDOW["until"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        made = json.loads(r.stdout)
+        self.assertEqual(made["messages"], {fx.MOVE: "", fx.COLOUR: "", fx.THANKS: ""})
+        self.assertEqual(made["text"][fx.MOVE], "Please move the export first")
+        path = self.tmp / "draft.json"
+        path.write_text(r.stdout, encoding="utf-8")
+        self.assertEqual(self.run_cmd("check", path).returncode, 1)
+        path.write_text(json.dumps({**made, "deletes": [], "leaves_out": ["Colours on the dashboard"], "messages": ALL}), encoding="utf-8")
+        done = self.run_cmd("check", path)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("move the export", self.log.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()
