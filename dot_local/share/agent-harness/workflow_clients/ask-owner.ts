@@ -153,10 +153,9 @@ export function readRelay(): { relayThreadId: string; environmentId: string; coo
   }
 }
 
-/** The relay when `threadId` is the Coordinator's own thread and a relay is set up, else null. */
-function relayFor(threadId: string): ReturnType<typeof readRelay> {
-  const relay = readRelay();
-  return relay && bareId(threadId) !== "" && bareId(threadId) === bareId(relay.coordinatorThreadId) ? relay : null;
+export function isRelayTarget(threadId: string, relay = readRelay()): boolean {
+  const id = bareId(threadId);
+  return relay !== null && id !== "" && id === bareId(relay.coordinatorThreadId);
 }
 
 /** The message the relay thread receives. It carries the instruction, but the relay thread only accepts it when it was created with the standing first prompt (docs/container-mode.md); the notice body follows the first BODY line byte for byte. */
@@ -253,8 +252,8 @@ export function sendToThread(
   return (async () => {
     let route: "relay" | "direct" = "direct";
     try {
-      const relay = relayFor(threadId);
-      if (relay) {
+      const relay = readRelay();
+      if (relay && isRelayTarget(threadId, relay)) {
         route = "relay";
         return await sendViaRelay(run, relay, message);
       }
@@ -281,7 +280,7 @@ export function sendToThread(
  * It reads the database because `t3 thread show` leaves out a message that waits behind a busy turn. Read-only. The text goes over stdin as hex: it stays off the process list, and sqlite3 cannot change its line ends.
  */
 async function messageRecord(run: OwnerRunner, threadId: string, message: string): Promise<string> {
-  if (!THREAD_ID_SHAPE.test(threadId) || relayFor(threadId)) return "unreadable";
+  if (!THREAD_ID_SHAPE.test(threadId) || isRelayTarget(threadId)) return "unreadable";
   const db = process.env.ASK_OWNER_T3_DB || path.join(os.homedir(), ".t3/userdata/statev2.sqlite");
   const ids = `('${bareId(threadId)}', 'mcp:${bareId(threadId)}')`;
   const text = `cast(x'${Buffer.from(message.trim(), "utf8").toString("hex")}' as text)`;
@@ -317,6 +316,8 @@ export function deliverToThread(run: OwnerRunner, threadId: string, message: str
           const res = await sendToThread(run, threadId, message);
           if (res.ok) return { state: "delivered", detail };
           detail = res.detail;
+          // The thread is on another machine: no record here will ever show the message, so there is nothing to wait for.
+          if (res.route === "relay") return { state: "unknown", detail };
           if ((await messageRecord(run, threadId, message)) === "no-thread") return { state: "absent", detail };
         }
         await timers.setTimeout(wait);

@@ -401,17 +401,21 @@ await withT3({}, async (calls) => {
 }, relayedReply);
 """)
 
-    def test_a_relayed_message_with_no_confirmation_is_sent_once_and_reported_as_unknown(self):
-        # The Coordinator is on another machine, so T3's record here cannot show whether it arrived. Local tables that show no such thread must not be taken for proof.
+    def test_a_relayed_message_with_no_confirmation_is_sent_once_and_reported_as_unknown_at_once(self):
+        # The Coordinator is on another machine, so T3's record here cannot show whether it arrived. It is not read, and nothing waits for it: the waits here outlast the test's own time limit.
         scenario("relay-unknown", r"""
 resetAll();
 setRelay(GOOD_RELAY);
 process.env.ASK_OWNER_T3_DB = t3DbFile;
-process.env.ASK_OWNER_DELIVERY_WAITS = '0,0,0';
-await withT3({}, async (calls) => {
-  same(await aoMod.deliverToThread(runCommand, 'mcp:coord-thread', 'hello'), { state: 'unknown', detail: 'relay reply empty' }, 'state');
-  same(calls().length, 1, 'one send');
-}, { code: 0, stdout: '' });
+process.env.ASK_OWNER_DELIVERY_WAITS = '600000,600000,600000';
+for (const [reply, state] of [[{ code: 0, stdout: '' }, { state: 'unknown', detail: 'relay reply empty' }], [relayedReply, { state: 'delivered', detail: '' }]]) {
+  await withT3({}, async (calls) => {
+    const ran = [];
+    const run = (bin, args, opts) => { ran.push(path.basename(bin)); return runCommand(bin, args, opts); };
+    same(await aoMod.deliverToThread(run, 'mcp:coord-thread', 'hello'), state, 'state');
+    same([ran.length, ran.includes('sqlite3'), calls().length], [1, false, 1], state.state + ': one send, and the record here is not read');
+  }, reply);
+}
 """)
 
     def test_rows_of_a_relayed_notice_say_route_relay(self):
