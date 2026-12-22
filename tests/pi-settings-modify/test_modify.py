@@ -74,6 +74,14 @@ class ModifyScript(unittest.TestCase):
                 else:
                     self.assertEqual(s["modelThinkingLevels"]["claude-compat/claude-opus-5-5"], "medium")
 
+    def test_a_fresh_machine_gets_these_settings_and_no_others(self):
+        # The whole list, so a key added by the template is always seen here: add its name when you add a setting.
+        for profile in self.scripts:
+            with self.subTest(profile=profile):
+                self.assertEqual(sorted(self.modify(profile, {})), [
+                    "codemode", "compaction", "defaultModel", "defaultProvider", "defaultThinkingLevel", "defaultTools", "enabledModels",
+                    "hideThinkingBlock", "lastChangelogVersion", "modelThinkingLevels", "packages", "subagents", "theme", "tuiMode"])
+
     def test_an_empty_file_is_a_fresh_machine_and_the_final_newline_follows_the_file(self):
         for profile in self.scripts:
             with self.subTest(profile=profile):
