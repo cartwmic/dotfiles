@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(os.environ.get("DOTFILES_ROOT", Path(__file__).resolve().parents[2]))
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/harness_parity.py"
@@ -478,6 +479,158 @@ def t3_inputs(home):
     return providers, models
 
 
+class Wiring(unittest.TestCase):
+    """The hook decisions with a stand-in installer: `script` is a function here, called with the installed hooks."""
+    OURS = {"hooks": [{"command": "/hooks/browse_only_hook.py"}, {"command": "second"}]}
+    USERS = {"hooks": [{"command": "a user's own"}]}
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.home = Path(scratch.name).resolve()
+        stub = mock.patch.object(hp, "modify_hooks", lambda script, hooks: script(hooks))
+        stub.start()
+        self.addCleanup(stub.stop)
+
+    def installs(self, *replayed):
+        """An installer that writes OURS into an empty file, and leaves an installed file alone or answers `replayed` for it."""
+        def script(hooks):
+            if hooks == {}:
+                return {"hooks": {"PreToolUse": [self.OURS]}}
+            return {"hooks": {"PreToolUse": list(replayed)}} if replayed else hooks
+        return script
+
+    def check(self, groups, script=None, harness="claude", **settings):
+        path = self.home / hp.HOOK_MODIFIERS[harness][1]
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(dict(settings, hooks={"PreToolUse": groups})))
+        guards = set()
+        found = list(hp.check_wiring(self.home, "personal", harness, script or self.installs(), {"browse_only_hook.py"}, guards))
+        return [(f["kind"], f["item"], f["detail"]) for f in found], guards
+
+    def test_each_managed_group_must_be_installed_exactly_once(self):
+        drift = [("hooks", "wiring", "managed hooks missing, stale or changed")]
+        for groups, expected, counted in (([self.OURS], [], True), ([self.USERS, self.OURS], [], True), ([self.USERS], drift, False),
+                                          ([self.OURS, self.OURS], drift, False), (None, drift, False)):
+            with self.subTest(groups=groups):
+                self.assertEqual(self.check(groups), (expected, {"browse-only"} if counted else set()))
+
+    def test_a_group_the_installer_would_remove_or_cannot_read_is_a_fault(self):
+        self.assertEqual(self.check([self.USERS, self.OURS], self.installs(self.OURS))[0], [("hooks", "wiring", "managed hooks missing, stale or changed")])
+        self.assertEqual(self.check([self.USERS, self.OURS], self.installs(self.OURS, self.USERS))[0], [])  # another order is no change
+
+        def refuses(hooks):
+            if hooks:
+                raise subprocess.CalledProcessError(1, "installer")
+            return self.installs()(hooks)
+
+        self.assertEqual(self.check([self.OURS], refuses), ([("hooks", "wiring", "invalid installed hooks")], set()))
+        with self.assertRaisesRegex(ValueError, "empty hook render"):
+            self.check([self.OURS], lambda hooks: {})
+
+    def test_hooks_switched_off_or_unreadable_count_for_nothing(self):
+        off = [("hooks", "wiring", "missing, unreadable or disabled")]
+        self.assertEqual(self.check([self.OURS], disableAllHooks=True), (off, set()))
+        self.assertEqual(self.check([self.OURS], disableAllHooks=False), ([], {"browse-only"}))
+        (self.home / hp.HOOK_MODIFIERS["claude"][1]).write_text("{")
+        guards = set()
+        found = list(hp.check_wiring(self.home, "personal", "claude", self.installs(), set(), guards))
+        self.assertEqual(([f["detail"] for f in found], guards), ([off[0][2]], set()))
+
+    def test_codex_must_trust_every_handler_at_its_installed_position(self):
+        key = f"{self.home}/.codex/hooks.json:pre_tool_use:"
+        untrusted = ("hook-trust", "PreToolUse", "Codex does not trust the installed hook, so it skips it")
+        for trusted, expected in (({"1:0", "1:1"}, []), ({"0:0", "0:1"}, [untrusted] * 2), ({"1:0"}, [untrusted]), (set(), [untrusted] * 2)):
+            answer = {key + place: place in trusted for place in ("0:0", "0:1", "1:0", "1:1")}
+            with self.subTest(trusted=trusted), mock.patch.object(hp, "codex_trust", return_value=answer):
+                self.assertEqual(self.check([self.USERS, self.OURS], harness="codex"), (expected, {"browse-only"}))
+                self.assertEqual(self.check([self.USERS, self.OURS])[0], [])  # no other harness has a trust record
+        with mock.patch.object(hp, "codex_trust", return_value=None):
+            self.assertEqual(self.check([self.OURS], harness="codex")[0],
+                             [("hook-trust", "trust", "could not be confirmed: no Codex program answered")])
+
+    def test_the_name_codex_gives_an_event(self):
+        for event, name in (("PreToolUse", "pre_tool_use"), ("UserPromptSubmit", "user_prompt_submit"), ("Stop", "stop")):
+            self.assertEqual(hp.codex_trust_event(event), name)
+
+    def test_which_installed_files_count_as_a_guard(self):
+        extension, script = hp.PI_EXTENSIONS / "browse-only/index.ts", hp.SOURCE / "hooks/executable_guard.py"
+        files = {extension: Path(".pi/agent/extensions/browse-only/index.ts"), script: hp.SHARE / "hooks/guard.py"}
+        source, seen = self.home / "source", []
+        for src, dest in files.items():
+            for path in (source / src, self.home / dest):
+                write_program(path, "same")
+
+        def wiring(home, profile, harness, script, scripts, guards):
+            seen.append((harness, set(scripts)))
+            guards.add("browse-only")
+            return ()
+
+        def check(*variants):
+            seen.clear()
+            with mock.patch.multiple(hp, hook_files=lambda *_: files, check_wiring=wiring, render_files=lambda paths, _: dict.fromkeys(paths, "")):
+                return [(f["kind"], f["harness"], f["item"]) for f in hp.check_hooks(source, self.home, "personal", variants, None)]
+
+        self.assertEqual(check("cursor"), [])
+        self.assertEqual(seen, [("claude", {"guard.py"}), ("cursor", {"guard.py"})])
+        (self.home / files[extension]).write_text("changed")
+        self.assertEqual(check(), [("hook-file", "pi", str(files[extension])), ("guard", "pi", "browse-only")])
+        self.assertEqual(seen, [("claude", {"guard.py"})])
+        (self.home / files[extension]).write_text("same")
+        (self.home / files[script]).chmod(0o600)
+        self.assertEqual(check(), [("hook-file", "hooks", str(files[script]))])
+        self.assertEqual(seen, [("claude", set())])
+        (self.home / files[script]).chmod(0o700)
+        (self.home / ".pi/agent/settings.json").write_text('{"extensions": ["-extensions/browse-only/index.ts"]}')
+        self.assertEqual(check(), [("guard", "pi", "browse-only")])
+
+    def test_when_pi_settings_switch_an_extension_off(self):
+        path = self.home / ".pi/agent/extensions/browse-only/index.ts"
+        path.parent.mkdir(parents=True)
+        exact = "extensions/browse-only/index.ts"
+        for entries, off in (
+            (None, False), ([], False), (["/other", exact, "+" + exact, 7, ""], False), (["-extensions/other/index.ts", "!extensions/other/**"], False),
+            (["-" + exact], True), (["-./" + exact], True), ([f"-{path}"], True), (["-~/.pi/agent/" + exact], True),
+            (["!extensions/**"], True), (["!index.ts"], True), (["!**/{browse-only,other}/*.ts"], True), (["!~/.pi/agent/extensions/browse-only/*"], True)):
+            with self.subTest(entries=entries):
+                (self.home / ".pi/agent/settings.json").write_text(json.dumps({"extensions": entries}))
+                self.assertIs(hp.pi_switched_off(self.home, path), off)
+        (self.home / ".pi/agent/settings.json").unlink()
+        self.assertFalse(hp.pi_switched_off(self.home, path))
+
+    def test_when_t3_is_checked(self):
+        coordinated = []
+
+        def inspect(profile="personal", deployment="personal", required=False):
+            row = dict(failures=[], t3_checked=False)
+            hp.inspect_t3(self.home, profile, dict(profile=deployment, os="linux"), required, row, None)
+            return [f["item"] for f in row["failures"]], row["t3_checked"]
+
+        def compare(*_, linux, **flags):
+            coordinated.append(flags["coordinated"])
+            return []
+
+        partial = (["providerInstances"], False)
+        settings, models, coordinator = (self.home / name for name in (hp.PROVIDERS, hp.MODELS, hp.COORDINATOR))
+        for path in (settings, models, coordinator):
+            path.parent.mkdir(parents=True)
+        with mock.patch.multiple(hp, compare_t3_instances=compare, render_files=lambda paths, _: dict.fromkeys(paths, "{}")):
+            self.assertEqual(inspect(), ([], False))
+            self.assertEqual(inspect(required=True), partial)
+            settings.write_text('{"providerInstances": {}}')
+            self.assertEqual(inspect(), partial)
+            settings.rename(self.home / "saved")
+            models.write_text("{}")
+            self.assertEqual(inspect(), partial)
+            (self.home / "saved").rename(settings)
+            self.assertEqual(inspect(), ([], True))
+            coordinator.write_text("{}")
+            self.assertEqual(inspect(), ([], True))
+            self.assertEqual(coordinated, [False, True])
+            for work in (dict(profile=WORK), dict(deployment=WORK)):
+                self.assertEqual(inspect(**work, required=True), ([], False))
+
+
 class Providers(unittest.TestCase):
     def setUp(self):
         self.home = Path("/home/fixture")
@@ -491,10 +644,10 @@ class Providers(unittest.TestCase):
         self.expected = deepcopy(self.installed)
         self.assertEqual(self.compare(), [])
 
-    def compare(self, profile="personal", linux=True):
+    def compare(self, profile="personal", linux=True, coordinated=True):
         instances = {key: hp.provider_snapshot(value) for key, value in self.providers.items()}
         failures = hp.compare_t3_instances(profile, self.home, instances, self.models, self.coordinator,
-                                           self.installed, self.expected, self.servers, linux=linux)
+                                           self.installed, self.expected, self.servers, linux=linux, coordinated=coordinated)
         self.assertNotIn("hidden-", json.dumps(failures))
         return [(f["harness"], f["item"]) for f in failures]
 
@@ -628,6 +781,36 @@ class Providers(unittest.TestCase):
         self.assertIn(("pi-lead", "retired"), self.compare(linux=False))
         self.assertIn(("pi-lead", "retired"), self.compare(POD))
         del self.providers["pi-lead"]
+
+    def test_a_computer_without_the_coordinators_files_needs_no_such_instance(self):
+        saved = self.providers.pop("coordinator")
+        self.assertEqual(self.compare(), [("seat-models", "coordinator"), ("coordinator", "providerInstances")])
+        self.assertEqual(self.compare(coordinated=False), [])
+        for target in ("claudeAgent", None):  # another binding is wrong with or without the files
+            self.models["coordinator"]["instanceId"] = target
+            self.assertEqual(self.compare(coordinated=False), [("seat-models", "coordinator")])
+        self.models["coordinator"]["instanceId"] = "coordinator"
+        self.models["lead"]["instanceId"] = "coordinator"
+        self.assertEqual(self.compare(coordinated=False), [("seat-models", "lead")])
+        self.models["lead"]["instanceId"] = "antigravity"
+        self.providers["coordinator"] = dict(saved, enabled=False)  # an instance that exists is checked as everywhere else
+        self.assertEqual(self.compare(coordinated=False), [("seat-models", "coordinator"), ("coordinator", "enabled")])
+
+    def test_the_pod_needs_no_codex_or_cursor_instance(self):
+        del self.providers["pi"], self.providers[JUDGE], self.providers["cursor"]
+        for key in ("builder", "computer"):
+            self.models[key]["instanceId"] = "antigravity"
+        self.models["reviewers"].pop()
+        self.providers["codex"]["enabled"] = False
+        self.assertEqual(self.compare(POD), [])
+        del self.providers["codex"]
+        self.assertEqual(self.compare(POD), [])
+        self.assertIn(("codex", "providerInstances"), self.compare(linux=False))
+        self.assertIn(("cursor", "providerInstances"), self.compare(linux=False))
+        self.models["builder"]["instanceId"] = "codex"  # a seat still needs the instance it names
+        self.assertEqual(self.compare(POD), [("seat-models", "builder")])
+        del self.providers["antigravity"]
+        self.assertIn(("antigravity", "providerInstances"), self.compare(POD))
 
     def test_short_flag_stops_previous_option_values(self):
         self.assertEqual(hp.launch_options(["--settings", "one", "-v", "extra", "--tools=NoTools"]),
@@ -885,6 +1068,15 @@ class Installation(unittest.TestCase):
                           ("runtime", "dot_gemini/config/modify_hooks.json.tmpl", "run the hook installer"),
                           ("runtime", str(hp.SOURCE / "canonical/instructions"), "render the instructions")])
         self.assertNotIn("hidden-", log.read_text())
+
+    def test_json_nested_too_deeply_is_a_fault_with_a_record(self):
+        home = self.homes["personal", "skills"]
+        path = home.home / ".claude/settings.json"
+        self.addCleanup(path.write_bytes, path.read_bytes())
+        path.write_text("[" * 200_000)
+        row = self.check_live(home, 2)
+        self.assertEqual([(f["kind"], f["item"]) for f in row["failures"]], [("runtime", "check the hooks")])
+        self.assertTrue(row["failures"][0]["detail"].startswith("RecursionError"))
 
     def test_guard_missing_even_when_installer_agrees(self):
         source = self.private_source("no-browse")

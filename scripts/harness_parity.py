@@ -11,6 +11,7 @@ starts `codex app-server` in the checked home. That program keeps its own files 
 installation_id, skills/.system and .tmp (its plugin catalogue). It leaves config.toml and hooks.json alone.
 """
 import argparse
+import fnmatch
 import hashlib
 import json
 import os
@@ -94,7 +95,7 @@ class Seats:
     installed: dict[str, bytes]
 
 
-FAULTS = (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, subprocess.SubprocessError)
+FAULTS = (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError, subprocess.SubprocessError)
 
 
 @contextmanager
@@ -243,6 +244,8 @@ FIZZY = "CLAUDE_CODE_FIZZY_GROVE"
 ADVISOR_OFF = "CLAUDE_CODE_DISABLE_ADVISOR_TOOL"
 PROVIDERS = ".t3/userdata/settings.json"
 MODELS = ".config/agent-harness/seat-models.json"
+# `coordinator t3 setup` writes this file and the instance that names it, so a computer without the file needs no such instance.
+COORDINATOR = ".local/share/coordinator/t3/settings.json"
 RETIRED = {"seat-lead", "seat-builder", "seat-reviewer", "seat-computer",
            "seat-planner", "seat-lead-codex", "seat-builder-codex"}
 ADAPTERS = ("agy-seat-", "pi-seat-", "codex-seat-", "cursor-seat-")
@@ -286,9 +289,11 @@ def provider_snapshot(provider):
                 window=config.get("autoCompactWindow"), setup_mode=config.get("setupMode"), args=args, env=names)
 
 
-def check_bindings(check, models, instances, defaults):
+def check_bindings(check, models, instances, defaults, coordinated):
     def binding(label, entry):
         target = mapping(entry).get("instanceId")
+        if label == target == "coordinator" and not coordinated:
+            return
         target = target if isinstance(target, str) else None
         instance = instances.get(target, {})
         if label in ("coordinator", "scout"):
@@ -335,7 +340,7 @@ def check_homelab(check, fleet, instance, servers):
     check(set(servers) == {"hindsight"}, CHAT, "mcpServers", "expected only hindsight")
 
 
-def compare_t3_instances(profile, home, instances, models, coordinator, installed, expected, servers, *, linux):
+def compare_t3_instances(profile, home, instances, models, coordinator, installed, expected, servers, *, linux, coordinated):
     """Compare installed snapshots only. Diagnostics use fixed names, never observed values."""
     failures = []
     if profile == WORK:
@@ -349,9 +354,12 @@ def compare_t3_instances(profile, home, instances, models, coordinator, installe
     defaults = {CLAUDE, "codex", "antigravity", "cursor"}
     if desktop_linux:
         defaults.add("pi")
-    check_bindings(check, models, instances, defaults)
-    required = {name: name for name in sorted(defaults)}
-    required["coordinator"] = CLAUDE
+    coordinated = coordinated or "coordinator" in instances
+    check_bindings(check, models, instances, defaults, coordinated)
+    # The pod installs neither Codex nor Cursor. A seat bound to one of them still needs it enabled.
+    required = {name: name for name in sorted(defaults - ({"codex", "cursor"} if profile == POD else set()))}
+    if coordinated:
+        required["coordinator"] = CLAUDE
     required[SCOUT] = CLAUDE
     if linux:
         required[CHAT] = CLAUDE
@@ -585,7 +593,8 @@ def inspect_t3(home, profile, deployment, required, row, execute):
     paths = {f"dot_claude/fleet/{key}.json.tmpl": key for key in seats}
     expected = {paths[path]: json.loads(text) for path, text in render_files(paths, execute).items()}
     row["failures"].extend(compare_t3_instances(profile, home, instances, models, coordinator_settings(instances),
-                                               installed, expected, mapping(mcp.get("mcpServers")), linux=linux))
+                                               installed, expected, mapping(mcp.get("mcpServers")), linux=linux,
+                                               coordinated=(home / COORDINATOR).is_file()))
 
 
 def render_files(paths, execute):
@@ -660,6 +669,15 @@ def hook_files(source, profile, variants):
         for name in ("index.ts", "config.json.tmpl") if extension == "lead-turn-end" else ("index.ts",):
             files[PI_EXTENSIONS / extension / name] = Path(".pi/agent/extensions") / extension / name.removesuffix(".tmpl")
     return files
+
+
+def pi_switched_off(home, path):
+    """Whether a `-path` or `!glob` in Pi's settings names this extension file. A doubtful glob, or one that a `+path` undoes, counts too."""
+    base = home / ".pi/agent"
+    entries = mapping(json_object(base / "settings.json")).get("extensions") or ()
+    patterns = [re.sub(r"\{.*?\}", "*", re.sub("^~", str(home), entry[1:])).removeprefix("./")
+                for entry in entries if isinstance(entry, str) and entry[:1] in ("!", "-")]
+    return any(fnmatch.fnmatchcase(str(name), pattern) for pattern in patterns for name in (path, path.relative_to(base), path.name))
 
 
 def modify_hooks(script, installed):
@@ -800,6 +818,8 @@ def check_hooks(source, home, profile, variants, execute):
                           str(dest), "missing, changed or not executable")
         elif PI_EXTENSIONS in src.parents and src.parent.name in GUARDS:
             table["pi"].add(src.parent.name)
+            if pi_switched_off(home, home / dest):
+                yield failure("guard", profile, "pi", src.parent.name, "switched off by extensions in ~/.pi/agent/settings.json")
         else:
             scripts.add(dest.name)
     for harness, src in modifiers.items():
