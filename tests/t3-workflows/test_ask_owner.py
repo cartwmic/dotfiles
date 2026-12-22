@@ -401,6 +401,19 @@ await withT3({}, async (calls) => {
 }, relayedReply);
 """)
 
+    def test_a_relayed_message_with_no_confirmation_is_sent_once_and_reported_as_unknown(self):
+        # The Coordinator is on another machine, so T3's record here cannot show whether it arrived. Local tables that show no such thread must not be taken for proof.
+        scenario("relay-unknown", r"""
+resetAll();
+setRelay(GOOD_RELAY);
+process.env.ASK_OWNER_T3_DB = t3DbFile;
+process.env.ASK_OWNER_DELIVERY_WAITS = '0,0,0';
+await withT3({}, async (calls) => {
+  same(await aoMod.deliverToThread(runCommand, 'mcp:coord-thread', 'hello'), { state: 'unknown', detail: 'relay reply empty' }, 'state');
+  same(calls().length, 1, 'one send');
+}, { code: 0, stdout: '' });
+""")
+
     def test_rows_of_a_relayed_notice_say_route_relay(self):
         scenario("relay-rows", r"""
 resetAll();

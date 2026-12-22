@@ -16,6 +16,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as timers from "node:timers/promises";
 
 export interface OwnerRunner {
   (bin: string, args: string[], opts: { timeout: number; input?: string }): Promise<{ code: number | null; stdout: string; stderr: string }>;
@@ -131,7 +132,7 @@ const RELAY_SCHEMA = JSON.stringify(
 ) + "\n";
 
 /** Strips one leading `mcp:` so a bare id and its `mcp:` form compare equal. */
-function bareId(id: string): string {
+export function bareId(id: string): string {
   return id.trim().replace(/^mcp:/, "");
 }
 
@@ -150,6 +151,12 @@ export function readRelay(): { relayThreadId: string; environmentId: string; coo
   } catch {
     return null;
   }
+}
+
+/** The relay when `threadId` is the Coordinator's own thread and a relay is set up, else null. */
+function relayFor(threadId: string): ReturnType<typeof readRelay> {
+  const relay = readRelay();
+  return relay && bareId(threadId) !== "" && bareId(threadId) === bareId(relay.coordinatorThreadId) ? relay : null;
 }
 
 /** The message the relay thread receives. It carries the instruction, but the relay thread only accepts it when it was created with the standing first prompt (docs/container-mode.md); the notice body follows the first BODY line byte for byte. */
@@ -246,8 +253,8 @@ export function sendToThread(
   return (async () => {
     let route: "relay" | "direct" = "direct";
     try {
-      const relay = readRelay();
-      if (relay && bareId(threadId) !== "" && bareId(threadId) === bareId(relay.coordinatorThreadId)) {
+      const relay = relayFor(threadId);
+      if (relay) {
         route = "relay";
         return await sendViaRelay(run, relay, message);
       }
@@ -266,6 +273,58 @@ export function sendToThread(
     } catch (err) {
       return { ok: false, detail: String((err as Error)?.message ?? err).slice(0, 160), route };
     }
+  })();
+}
+
+/**
+ * What T3's own record says about `message` in `threadId`: "here", "missing", "no-thread" (no such thread), or "unreadable" (the database cannot be read, or the thread is on another machine).
+ * It reads the database because `t3 thread show` leaves out a message that waits behind a busy turn. Read-only. The text goes over stdin as hex: it stays off the process list, and sqlite3 cannot change its line ends.
+ */
+async function messageRecord(run: OwnerRunner, threadId: string, message: string): Promise<string> {
+  if (!THREAD_ID_SHAPE.test(threadId) || relayFor(threadId)) return "unreadable";
+  const db = process.env.ASK_OWNER_T3_DB || path.join(os.homedir(), ".t3/userdata/statev2.sqlite");
+  const ids = `('${bareId(threadId)}', 'mcp:${bareId(threadId)}')`;
+  const text = `cast(x'${Buffer.from(message.trim(), "utf8").toString("hex")}' as text)`;
+  const sql = `select case
+    when exists (select 1 from orchestration_v2_projection_messages where thread_id in ${ids} and role = 'user' and substr(json_extract(payload_json, '$.text'), 1, length(${text})) = ${text}) then 'here'
+    when exists (select 1 from orchestration_v2_projection_threads where thread_id in ${ids} and deleted_at is null) then 'missing'
+    else 'no-thread' end;`;
+  const res = await run("sqlite3", ["-readonly", "-cmd", ".timeout 3000", db], { timeout: 20_000, input: sql });
+  return (res.code === 0 && res.stdout.trim()) || "unreadable";
+}
+
+// How long to wait before each new look, about 15 minutes in all: long enough for a restart of T3 or a thread that waits on a question. ASK_OWNER_DELIVERY_WAITS (comma-separated ms) is for tests.
+function deliveryWaits(): number[] {
+  return (process.env.ASK_OWNER_DELIVERY_WAITS || "60000,120000,240000,480000").split(",").map(Number);
+}
+
+/**
+ * Sends `message` until T3 confirms it or T3's own record shows it, and never sends it again once it is there. Never throws. For a message that must arrive, and arrive once.
+ * It looks before every send, so a step that a restart interrupted does not send twice. A send that timed out cannot arrive after the next one: stopping `t3 thread send` ends its session, and T3 refuses the late request.
+ * `state`: "delivered"; "absent" (the record does not show it after the last try, or the thread does not exist); "unknown" (sent once, not confirmed, and the record cannot be read, so it is not sent again).
+ */
+export function deliverToThread(run: OwnerRunner, threadId: string, message: string): Promise<{ state: "delivered" | "absent" | "unknown"; detail: string }> {
+  return (async () => {
+    let detail = "";
+    let sent = false;
+    try {
+      for (const wait of [...deliveryWaits(), null]) {
+        const record = await messageRecord(run, threadId, message);
+        if (record === "here") return { state: "delivered", detail };
+        if (wait === null) return { state: record === "unreadable" ? "unknown" : "absent", detail };
+        if (!sent || record !== "unreadable") {
+          sent = true;
+          const res = await sendToThread(run, threadId, message);
+          if (res.ok) return { state: "delivered", detail };
+          detail = res.detail;
+          if ((await messageRecord(run, threadId, message)) === "no-thread") return { state: "absent", detail };
+        }
+        await timers.setTimeout(wait);
+      }
+    } catch (err) {
+      detail = String((err as Error)?.message ?? err).slice(0, 160);
+    }
+    return { state: "unknown", detail };
   })();
 }
 

@@ -10,11 +10,11 @@ M6  bad answers that got past T3: `answered` rows with choiceValid:false or reas
     at signal time (exit 1, nothing reaches the workflow; proved on T3 0.1.16), so the workflow's own checks only see an answer that got past that.
     What was probed: a bad choice, a missing required reason, a non-JSON value. That T3 refuses a bare string, null or array answer is an ASSUMPTION, not probed. A quiet M6 is therefore not a sign that P-26 is followed
     (a refused signal leaves no row); there is no change-course number for it, and any non-zero count means T3's check changed: look at that row.
-M7  cards merely dismissed: they ended with no answer, and neither a newer card (`card-superseded`) nor `decision-close` (`card-closed`) ended them.
-    A card an agent withdrew by hand (`t3 workflow withdraw`) counts too, so the share can only read too high. Above 1 in 5 of the ended cards: change course.
-M8  lost answers, confirmed: T3 refused the answer (`reply-undelivered`) and T3's own record does not show it in the waiting thread since, or it did not reach the gate its card stood for (`card-answer-forward-failed`).
-    One is enough to change course. An answer passed on to a different thread than the one that refused it still counts.
-    m8_check: answers that may have arrived (`reply-unconfirmed`, or a forward with uncertain:true) and that T3's record does not show. Someone looks at each one; they never change course by themselves.
+M7  cards he merely dismissed: `answered` rows with dismissed:true (Main answers such a card `other`, with a reason that starts with "dismissed"). A card that expired or that an agent withdrew is not one.
+    Above 1 in 5 of the answered cards: change course.
+M8  lost answers: a failed reply (`reply-undelivered`, `reply-unconfirmed`) or a failed forward to a gate (`card-answer-forward-failed`) that T3's own record still does not show an hour later. One is enough to change course.
+    An answer someone passed on within the hour is in the record, so it is not lost. A failed row of a run with no `answered` row was a notice, not an answer, and is not counted.
+    m8_check: failures less than an hour old, forwards with uncertain:true (nobody knows whether the card stood for a gate), and every failure when there is no T3 database. Look at each one; they do not change course.
 M9  cards whose message in Main T3 did not confirm: `opened` rows with mainNotified:false. coordinatorTold says whether the warning reached the Coordinator.
 M4  Coordinator messages in Main per day: text starts `Coordinator:` or `Coordinator,` (exact case) and not `Coordinator: URGENT:`.
 M5  urgent messages per day: text starts `URGENT:` or `Coordinator: URGENT:` (exact case; Michael's own lowercase chat is not counted). Above 3 a day: tighten the urgent rule. M4 and M5 never count a message twice.
@@ -31,7 +31,8 @@ import statistics
 import sys
 from pathlib import Path
 
-REPLY_FAILED = ("reply-undelivered", "reply-unconfirmed")
+FORWARD_FAILED = "card-answer-forward-failed"
+ANSWER_FAILED = ("reply-undelivered", "reply-unconfirmed", FORWARD_FAILED)
 MAIN_THREAD = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf"
 
 
@@ -53,8 +54,8 @@ def default_db() -> Path:
     return Path.home() / ".t3/userdata/statev2.sqlite"
 
 
-def decision_rows(log: Path, since: str = "", settled: set[str] | None = None) -> list[dict]:
-    """The rows of real cards from `since` on. The run ids of cards that a newer card or decision-close ended are added to `settled`."""
+def decision_rows(log: Path, since: str = "") -> list[dict]:
+    """The rows of real cards from `since` on."""
     rows: list[dict] = []
     if not log.is_file():
         return rows
@@ -65,9 +66,7 @@ def decision_rows(log: Path, since: str = "", settled: set[str] | None = None) -
             continue
         if not isinstance(row, dict) or str(row.get("utc") or "") < since:
             continue
-        if settled is not None and row.get("outcome") in ("card-superseded", "card-closed"):
-            settled.add(str(row.get("card")))
-        if not (row.get("workflow") == "decision" and (row.get("stage") == "decision" or row.get("outcome") == "card-answer-forward-failed")):
+        if not (row.get("workflow") == "decision" and (row.get("stage") == "decision" or row.get("outcome") == FORWARD_FAILED)):
             continue
         if str(row.get("key") or "").startswith("proof-"):  # the live proof card (decision-open proof-cli-...), not a real decision
             continue
@@ -75,23 +74,24 @@ def decision_rows(log: Path, since: str = "", settled: set[str] | None = None) -
     return rows
 
 
-def change_course(rows: list[dict], settled: set[str], arrived: set[str] = frozenset()) -> dict:
-    """M7 to M9. A card counts once it has ended: an open card is neither answered nor dismissed. `arrived` holds the run ids whose answer is in the waiting thread after all."""
-    unanswered = [r for r in rows if r.get("outcome") == "timeout"]
-    dismissed = [str(r.get("key")) for r in unanswered if str(r.get("run")) not in settled]
-    ended = len(unanswered) + sum(1 for r in rows if r.get("outcome") == "answered")
+def change_course(rows: list[dict], arrived: set[int] | None, hour_ago: str) -> dict:
+    """M7 to M9. `arrived` holds the places in `rows` of the failures whose answer is in T3's record after all; None when there is no record to read."""
+    answered = [r for r in rows if r.get("outcome") == "answered"]
+    answered_runs = {r.get("run") for r in answered}
+    dismissed = [str(r.get("key")) for r in answered if r.get("dismissed") is True]
     lost, check = [], []
-    for r in rows:
-        if r.get("outcome") == "card-answer-forward-failed" or (r.get("outcome") in REPLY_FAILED and str(r.get("run")) not in arrived):
-            uncertain = r.get("outcome") == "reply-unconfirmed" or r.get("uncertain") is True
-            (check if uncertain else lost).append({"key": r.get("key"), "detail": r.get("detail"), "told": r.get("told")})
+    for i, r in enumerate(rows):
+        if r.get("outcome") not in ANSWER_FAILED or r.get("run") not in answered_runs or i in (arrived or ()):
+            continue
+        wait = arrived is None or r.get("uncertain") is True or str(r.get("utc") or "") > hour_ago
+        (check if wait else lost).append({"key": r.get("key"), "detail": r.get("detail"), "told": r.get("told")})
     return {
         "m7_dismissed": dismissed,
-        "m7_dismissed_share": round(len(dismissed) / ended, 3) if ended else None,
+        "m7_dismissed_share": round(len(dismissed) / len(answered), 3) if answered else None,
         "m8_lost_answers": lost,
         "m8_check": check,
         "m9_not_shown_in_main": [str(r.get("key")) for r in rows if r.get("outcome") == "opened" and r.get("mainNotified") is False],
-        "change_course": bool(lost) or len(dismissed) * 5 > ended,
+        "change_course": bool(lost) or len(dismissed) * 5 > len(answered),
     }
 
 
@@ -134,18 +134,19 @@ def t3_rows(db: Path, queries: list[tuple[str, tuple]]) -> list[list[tuple]]:
         con.close()
 
 
-def arrived_answers(db: Path, rows: list[dict]) -> set[str]:
-    """The run ids of failed replies whose answer is in the waiting thread after all: a late arrival, or passed on by hand. The answer text starts `Decision <key>: `."""
-    failed = [r for r in rows if r.get("outcome") in REPLY_FAILED and r.get("thread")]
+def arrived_answers(db: Path, rows: list[dict]) -> set[int]:
+    """The places in `rows` of the failures whose message is in T3's record after all: a late arrival, or passed on by hand. A row that names no thread is looked for in every thread."""
+    failed = [(i, r) for i, r in enumerate(rows) if r.get("outcome") in ANSWER_FAILED]
     sql = (
-        "select 1 from orchestration_v2_projection_messages where role='user' and thread_id in (?, ?) "
+        "select 1 from orchestration_v2_projection_messages where role='user' and (? = '' or thread_id in (?, ?)) "
         "and substr(coalesce(json_extract(payload_json,'$.text'),''), 1, length(?)) = ? limit 1"
     )
     queries = []
-    for r in failed:
-        bare, start = str(r["thread"]).removeprefix("mcp:"), f"Decision {r.get('key')}: "
-        queries.append((sql, (bare, f"mcp:{bare}", start, start)))
-    return {str(r.get("run")) for r, found in zip(failed, t3_rows(db, queries)) if found}
+    for _, r in failed:
+        bare = str(r.get("thread") or "").removeprefix("mcp:")
+        start = f"Card {r.get('run')} answers gate " if r["outcome"] == FORWARD_FAILED else f"Decision {r.get('key')}: "
+        queries.append((sql, (bare, bare, f"mcp:{bare}", start, start)))
+    return {i for (i, _), found in zip(failed, t3_rows(db, queries)) if found}
 
 
 def day_counts(db: Path, thread: str) -> list[dict]:
@@ -167,11 +168,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--first", type=int, default=20)
     ap.add_argument("--since", type=utc_time, help="only log rows from this UTC time on, as an ISO date or time")
     args = ap.parse_args(argv)
-    settled: set[str] = set()
-    rows = decision_rows(args.log, args.since or "", settled)
+    rows = decision_rows(args.log, args.since or "")
     has_db = args.db.is_file()
-    arrived = arrived_answers(args.db, rows) if has_db else set()
-    out = {**answer_measures(rows, args.first), **change_course(rows, settled, arrived)}
+    arrived = arrived_answers(args.db, rows) if has_db else None
+    hour_ago = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S")
+    out = {**answer_measures(rows, args.first), **change_course(rows, arrived, hour_ago)}
     out["m4_m5_per_day"] = day_counts(args.db, args.main_thread) if has_db else "no T3 database at " + str(args.db)
     print(json.dumps(out, indent=2, sort_keys=True))
     return 0

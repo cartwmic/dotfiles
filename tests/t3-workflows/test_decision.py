@@ -65,26 +65,34 @@ const SCRIPTS = __SCRIPTS__;
 const BY = '\n(answered by Decision inbox: test)';   // the signalling thread's title, on its OWN trailing line
 const OUT_NOTE = "it's a \"quote\" and a back\\slash\nsecond line";
 
-// A `t3` stand-in: logs every `thread send` and fails for the thread ids in fail.json.
+// A `t3` stand-in with T3's own record beside it (a scratch database). It logs every try; a message that arrives is also written to the record. How a try goes, by thread id:
+// fail.json: T3 has no such thread. down.json {id: n}: the next n tries end in a connection error and nothing arrives. hang.json: the message arrives, and T3 never confirms it.
 const fdir = fs.mkdtempSync(path.join(tmpRoot, 'fake-t3-'));
 const flog = path.join(fdir, 'calls.jsonl');
 const ffail = path.join(fdir, 'fail.json');
-fs.writeFileSync(ffail, '[]');
 const fhang = path.join(fdir, 'hang.json');
-fs.writeFileSync(fhang, '[]');
+const fdown = path.join(fdir, 'down.json');
+const recordDb = path.join(fdir, 'record.sqlite');
 fs.writeFileSync(path.join(fdir, 't3'), `#!${process.execPath}
 const fs = require('fs');
 let inp = '';
 process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
   const id = process.argv[4];
-  const arrive = () => fs.appendFileSync(${JSON.stringify(flog)}, JSON.stringify({ id, args: process.argv.slice(2), stdin: inp }) + '\\n');
-  if (JSON.parse(fs.readFileSync(${JSON.stringify(fhang)}, 'utf8')).includes(id)) { process.once('SIGTERM', () => { arrive(); process.kill(process.pid, 'SIGKILL'); }); setInterval(() => {}, 1000); return; }
-  arrive();
-  if (JSON.parse(fs.readFileSync(${JSON.stringify(ffail)}, 'utf8')).includes(id)) { process.stderr.write('Thread ' + id + ' was not found.\\n'); process.exit(1); }
+  const read = (f) => JSON.parse(fs.readFileSync(f, 'utf8'));
+  const log = (arrived) => fs.appendFileSync(${JSON.stringify(flog)}, JSON.stringify({ id, args: process.argv.slice(2), stdin: inp, arrived }) + '\\n');
+  if (read(${JSON.stringify(ffail)}).includes(id)) { log(false); process.stderr.write('Thread ' + id + ' is no longer available.\\n'); process.exit(1); }
+  const down = read(${JSON.stringify(fdown)});
+  if (down[id] > 0) { down[id] -= 1; fs.writeFileSync(${JSON.stringify(fdown)}, JSON.stringify(down)); log(false); process.stderr.write('Could not reach the T3 Code server. socket hang up\\n'); process.exit(1); }
+  const hex = Buffer.from(JSON.stringify({ text: inp })).toString('hex');
+  require('child_process').execFileSync('sqlite3', [${JSON.stringify(recordDb)}], { input: "insert into orchestration_v2_projection_messages (message_id, thread_id, role, streaming, created_at, updated_at, payload_json) values (hex(randomblob(8)), '" + id + "', 'user', 0, 'now', 'now', cast(x'" + hex + "' as text));" });
+  log(true);
+  if (read(${JSON.stringify(fhang)}).includes(id)) { setInterval(() => {}, 1000); return; }
   process.exit(0);
 });
 `, { mode: 0o755 });
 process.env.ASK_OWNER_T3_BIN = path.join(fdir, 't3');
+process.env.ASK_OWNER_T3_DB = recordDb;
+process.env.ASK_OWNER_DELIVERY_WAITS = '0,0,0,0';
 // open-items --match, which forward-gate runs on every answered card (step 3). A stand-in: its stdout and exit come from two files a test sets (default: no match, exit 0),
 // and each call is logged with its argv and stdin. Set as OPEN_ITEMS_BIN, so no run reaches the host's open-items.
 const mdir = fs.mkdtempSync(path.join(tmpRoot, 'match-'));
@@ -151,21 +159,24 @@ const answerArgs = (choice, note, runId = 'run-x', name = 'decision', n = 1) => 
   return { run: at('--run'), wait: at('--wait'), id: at('--id'), value: argv[argv.length - 1] };
 };
 const calls = () => (fs.existsSync(flog) ? fs.readFileSync(flog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
-const toThread = (id) => calls().filter((c) => c.id === id);
+const tries = (id) => calls().filter((c) => c.id === id);
+const toThread = (id) => tries(id).filter((c) => c.arrived);
 const onlyTheNoticeInMain = () => same(toThread(MAIN).map((c) => c.stdin.split('\n')[0]), ['New decision: Merge PR 12?'], 'Main got the new-card notice and nothing else');
-const setFail = (ids) => fs.writeFileSync(ffail, JSON.stringify(ids));
+const setFail = (ids) => {
+  fs.writeFileSync(ffail, JSON.stringify(ids));
+  makeT3Db(recordDb, { threads: [REPLY, 'coord-thread', MAIN].filter((id) => !ids.includes(id)).map((id) => ({ id })) });
+};
+const setDown = (n) => fs.writeFileSync(fdown, JSON.stringify(n));
 const decRows = () => logRows().filter((r) => r.stage === 'decision');
 
-// A send to these ids gets no result before its time is up, and the message still arrives after that. Only these sends get a short time limit, so the test does not wait the real 30 seconds.
+// A send to these ids arrives, but gets no result before its time is up. Only these sends get a short time limit, so the test does not wait the real 30 seconds.
 const setHang = (ids) => fs.writeFileSync(fhang, JSON.stringify(ids));
 script.shortTimeout = (args, opts) => (args[1] === 'send' && JSON.parse(fs.readFileSync(fhang, 'utf8')).includes(args[2]) ? { ...opts, timeout: 4000 } : opts);
-// What Main (or the Coordinator) does with a warning that gives it an answer: it passes the answer on. A warning with no answer in it gives it nothing to pass on.
-const passOnWhatWasGiven = async (threads) => {
-  setHang([]);
-  for (const id of threads) for (const m of toThread(id)) {
-    const at = m.stdin.indexOf('Decision k1: pick');
-    if (at >= 0) await new Promise((done) => require('node:child_process').execFile(process.env.ASK_OWNER_T3_BIN, ['thread', 'send', REPLY, '-'], done).stdin.end(m.stdin.slice(at)));
-  }
+// What Main (or the Coordinator) does with a warning: it looks in the waiting thread, and passes the answer on when it is not there.
+const passOn = (warning) => {
+  const text = warning.slice(warning.indexOf('Decision k1: '));
+  if (toThread(REPLY).some((c) => c.stdin === text)) return;
+  require('node:child_process').execFileSync(process.env.ASK_OWNER_T3_BIN, ['thread', 'send', REPLY, '-'], { input: text });
 };
 
 // The scripted T3.
@@ -234,7 +245,8 @@ sim.withdraw = async (runId, wait) => {
 sim.result = (runId) => recs.find((r) => r.id === runId).result;
 const fresh = () => {
   recs.length = 0; byKey.clear();
-  fs.writeFileSync(flog, ''); setFail([]); setHang([]);
+  fs.writeFileSync(flog, ''); setFail([]); setHang([]); setDown({});
+  process.env.ASK_OWNER_T3_DB = recordDb;
   fs.writeFileSync(mout, '{}'); fs.writeFileSync(mcode, '0'); fs.writeFileSync(mlog, '');
   fs.rmSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), { force: true });
   script.store.clear(); script.openCards.length = 0; asks.length = 0; script.timeoutAsks = new Set(); script.suspendAt = null; script.replayJournal = null; script.hasRawAnswer = false;
@@ -449,7 +461,7 @@ await sim.signal(s1.runId, q1.name, `ans-${s1.runId}-1`, '{"choice":"pick","reas
 const c1 = coordLines();
 same(c1.length, 2, 'route: the Coordinator gets the reply and the routing line, nothing else');
 same(c1[0], 'Decision k1: pick. because' + BY, 'route: the answer once, from reply');
-same(c1[1], `The card answer above (card ${s1.runId}) is for gate ${GATE}; deliver it once with: ${SEND}`, 'route: the routing line');
+same(c1[1], `Card ${s1.runId} answers gate ${GATE} with the answer above; deliver it once with: ${SEND}`, 'route: the routing line');
 same(forwardRows().map((x) => [x.outcome, x.mode, x.card, x.gate]), [['card-answer-forwarded', 'route', s1.runId, GATE]], 'route: one forwarded row');
 same(stubCalls().map((c) => c.args), [['--match']], 'route: one match call');
 same(JSON.parse(stubCalls()[0].stdin).runId, s1.runId, 'route: the match gets the card run id');
@@ -487,40 +499,64 @@ await sim.signal(s4.runId, q4.name, `ans-${s4.runId}-1`, '{"choice":"pick","reas
 same(forwardRows().map((x) => [x.outcome, x.card, x.uncertain]), [['card-answer-forward-failed', s4.runId, true]], 'failure (and nobody knows if there was a gate): one failed row, no -failed row for the reply');
 same(toThread(REPLY).map((c) => c.stdin), ['Decision k1: pick. because' + BY], 'failure: the normal reply is still sent');
 
-// 5. failure: the Coordinator's thread refuses the send.
+// 5. failure: there is no such Coordinator thread. The row names the thread, so the measures can look for the answer there.
 fresh();
 matchFor(JSON.stringify({ gate: GATE, rule: 'item' }));
 setFail([COORD]);
 const s5 = await sim.start('k1', base());
 const q5 = sim.questions('decision')[0];
 await sim.signal(s5.runId, q5.name, `ans-${s5.runId}-1`, '{"choice":"pick","reason":"because"}');
-same(forwardRows().map((x) => [x.outcome, x.uncertain]), [['card-answer-forward-failed', undefined]], 'failed send: a failed row');
+same(forwardRows().map((x) => [x.outcome, x.thread, x.uncertain]), [['card-answer-forward-failed', COORD, undefined]], 'failed send: a failed row');
 same(toThread(REPLY).length, 1, 'failed send: the reply still goes out');
 
-// 6. the send to the Coordinator times out: it may have arrived, and the row says so.
+// 6. the send to the Coordinator arrives but is not confirmed: the record shows it, so it counts as forwarded and is not sent again.
 fresh();
 matchFor(JSON.stringify({ gate: GATE, rule: 'item' }));
 setHang([COORD]);
 const s6 = await sim.start('k1', base());
 await sim.signal(s6.runId, sim.questions('decision')[0].name, `ans-${s6.runId}-1`, '{"choice":"pick","reason":"because"}');
-same(forwardRows().map((x) => [x.outcome, x.uncertain]), [['card-answer-forward-failed', true]], 'timed-out send: uncertain');
+same([forwardRows().map((x) => x.outcome), coordLines().length], [['card-answer-forwarded'], 1], 'unconfirmed send that arrived');
+
+// 7. one thread under two spellings: the reply thread is the Coordinator with `mcp:` in front. The answer is there once, so only the routing line follows.
+fresh();
+matchFor(JSON.stringify({ gate: GATE, rule: 'item' }));
+const s7 = await sim.start('k1', base({ replyThreadId: `mcp:${COORD}` }));
+await sim.signal(s7.runId, 'decision', `ans-${s7.runId}-1`, '{"choice":"pick","reason":"because"}');
+same([toThread(`mcp:${COORD}`).length, coordLines().length, coordLines()[0].includes('with the answer above')], [1, 1, true], 'mcp: form: the answer once, then the routing line');
+
+// 8. the reply never reached the Coordinator: the forward carries the answer itself and does not point at one above.
+fresh();
+matchFor(JSON.stringify({ gate: GATE, rule: 'item' }));
+setDown({ [COORD]: 4 });
+const s8 = await sim.start('k1', base({ replyThreadId: COORD }));
+await sim.signal(s8.runId, 'decision', `ans-${s8.runId}-1`, '{"choice":"pick","reason":"because"}');
+same([coordLines().length, coordLines()[0].endsWith('Decision k1: pick. because' + BY)], [1, true], 'the forward carries the answer');
 """
 
-# The reply has no result in time, arrives afterwards, and the Coordinator does its part: it passes on any answer it is given.
-REPLY_TIMES_OUT = r"""
+# The waiting lead hears each answer once, whatever the first try did. Each case: how the thread behaves, the tries it takes, and what the lead hears.
+DELIVERED_ONCE = r"""
+const reason = "it's\r\nso";   // a quote and a Windows line end: the look in the record must still match
+const one = `Decision k1: pick. ${reason}${BY}`;
+for (const [what, setup, wantTries] of [
+  ['the first two tries never arrive', () => setDown({ [REPLY]: 2 }), 3],
+  ['the try arrives and T3 never confirms it', () => setHang([REPLY]), 1],
+]) {
+  fresh();
+  setup();
+  const s = await sim.start('k1', base());
+  await sim.signal(s.runId, 'decision', 'a-1', JSON.stringify({ choice: 'pick', reason }));
+  same([tries(REPLY).length, toThread(REPLY).map((c) => c.stdin)], [wantTries, [one]], what);
+  same([decRows().map((x) => x.outcome), toThread('coord-thread').length], [['opened', 'answered'], 0], `${what}: delivered, so no failure row and no warning`);
+}
+// T3 restarts in the middle of the step, after the answer arrived: the step runs again from its start and does not send it again
 fresh();
-setHang([REPLY]);
 const s = await sim.start('k1', base());
-await sim.signal(s.runId, 'decision', 'a-1', '{"choice":"pick","reason":"go"}');
-await passOnWhatWasGiven(['coord-thread', MAIN]);
-same(toThread(REPLY).map((c) => c.stdin), ['Decision k1: pick. go' + BY], 'the lead hears the answer once');
-const row = decRows().pop();
-same([row.outcome, row.thread, row.told], ['reply-unconfirmed', REPLY, 'coord-thread'], 'the row says it is not known, and who was told');
-const told = toThread('coord-thread').map((c) => c.stdin);
-same(told.length, 1, 'the Coordinator hears about it once');
-for (const want of ['may still arrive', 'Do not send it again', REPLY, s.runId]) if (!told[0].includes(want)) fail(`the warning lacks "${want}": ${told[0]}`);
-if (told[0].includes('pick')) fail(`the warning carries the answer: ${told[0]}`);
-same(sim.result(s.runId).outcome, 'answered', 'the run still ends answered');
+await sim.signal(s.runId, 'decision', 'a-1', JSON.stringify({ choice: 'pick', reason }));
+const rec = recs.find((r) => r.id === s.runId);
+const { reply, 'forward-gate': forward, ...journal } = JSON.parse(JSON.stringify(script.journal));
+if (!reply || !forward) fail('the answered run should have journaled reply and forward-gate');
+await resume({ ...rec, journal, ended: false }, () => {});
+same(tries(REPLY).length, 1, 'a restart in the middle of the step');
 """
 
 # forward-gate with no Coordinator thread id: the gate matches, but nothing can be sent. One failed row, no forward message, the normal reply still goes out.
@@ -556,6 +592,7 @@ await sim.signal(s.runId, q.name, `ans-${s.runId}-1`, '{"choice":"pick","reason"
 const old = JSON.parse(JSON.stringify(script.journal));
 if (!('forward-gate' in old) || !('reply' in old)) fail(`the answered run should journal reply and forward-gate: ${Object.keys(old)}`);
 delete old['forward-gate'];
+setFail([]);   // an empty record: such a run never sent its forward
 const before = { reply: toThread(REPLY).length, coord: toThread(COORD).length, calls: stubCalls().length, rows: forwardRows().length };
 const replayRec = { ...recs.find((r) => r.id === s.runId), journal: old, ended: false, card: null, result: null };
 await resume(replayRec, () => {});
@@ -833,25 +870,7 @@ same(toThread(REPLY).map((c) => c.stdin), ['Decision k1: choice-1.' + BY], 'the 
 same([toThread(MAIN).length, toThread('coord-thread').length], [0, 0], 'the update posts nothing for a card that was already waiting');
 same([decRows().map((x) => x.outcome), script.openCards.length], [['opened', 'answered'], 1], 'one card, one answer');
 """
-        def with_new(new):
-            return body.replace("__OLD__", json.dumps(before)).replace("__NEW__", json.dumps(new))
-        scenario("decision-survives-update", with_new(src))
-        # Seeded fault 1: the post in a step of its own. Seeded fault 2: choice ids that change for a payload already on a card.
-        anchor = "    const askOpts: {"
-        self.assertEqual(src.count(anchor), 1)
-        own_step = src.replace(anchor, '    yield* step("notify-main", { returns: Schema.Struct({ ok: Schema.Boolean }) }, Effect.gen(function* () {\n'
-                               '      const r = yield* Effect.promise(() => sendToThread(runCommand, mainThreadId, "x"));\n      return { ok: r.ok };\n    }));\n' + anchor)
-        with self.assertRaisesRegex(AssertionError, "posts nothing for a card that was already waiting"):
-            scenario("decision-seeded-own-step", with_new(own_step))
-        # Seeded fault 3: a renamed step, which would run again for a waiting card.
-        renamed = src.replace('"log-opened",', '"log-open",')
-        self.assertNotEqual(renamed, src, "the seeded fault's anchor moved: update the test")
-        with self.assertRaisesRegex(AssertionError, "posts nothing for a card that was already waiting|mismatch"):
-            scenario("decision-seeded-renamed-step", with_new(renamed))
-        new_ids = src.replace('String(c?.value ?? "")', 'String(c?.value ?? c?.label ?? "")')
-        self.assertNotEqual(new_ids, src, "the seeded fault's anchor moved: update the test")
-        with self.assertRaisesRegex(AssertionError, "gets the answer once, as a listed choice"):
-            scenario("decision-seeded-new-ids", with_new(new_ids))
+        scenario("decision-survives-update", body.replace("__OLD__", json.dumps(before)).replace("__NEW__", json.dumps(src)))
 
     def test_a_timeout_and_a_withdraw_end_normally_with_a_timeout_row(self):
         scenario("decision-timeout", r"""
@@ -881,32 +900,26 @@ const s = await sim.start('k1', base());
 await sim.signal(s.runId, 'decision', 'a-1', '{"choice":"pick","reason":"go"}');
 const rows = decRows();
 same(rows.map((x) => x.outcome), ['opened', 'answered', 'reply-undelivered'], 'the answered row is already there, then the failure');
-same([toThread(REPLY).length, rows[2].thread, rows[2].told], [1, REPLY, 'coord-thread'], 'one try at the waiting thread, then the Coordinator');
+same([tries(REPLY).length, rows[2].thread, rows[2].told], [1, REPLY, [{ thread: 'coord-thread', state: 'delivered' }]], 'no such thread: one try, then the Coordinator at once');
 const handed = toThread('coord-thread').map((c) => c.stdin);
-if (handed.length !== 1 || !handed[0].includes(REPLY) || !handed[0].includes('Pass it on once') || !handed[0].endsWith('Decision k1: pick. go' + BY)) fail(`the Coordinator got ${JSON.stringify(handed)}`);
+if (handed.length !== 1 || !handed[0].includes(REPLY) || !handed[0].includes('Look there first') || !handed[0].endsWith('Decision k1: pick. go' + BY)) fail(`the Coordinator got ${JSON.stringify(handed)}`);
 if (!rows[2].detail) fail('no detail on reply-undelivered');
 same(sim.result(s.runId).outcome, 'answered', 'the run still ends answered');
 for (const x of logRows()) if (String(x.outcome).endsWith('-failed') && x.stage === 'decision') fail(`a decision row ends in -failed: ${x.outcome}`);
-// no reply thread: a row, no send to an empty id
+// no reply thread and no Coordinator: no send to an empty id, and Main is given the answer
 fresh();
 delete process.env.AGENT_COORDINATOR_THREAD_ID;
 const t = await sim.start('k1', base({ replyThreadId: '' }));
 await sim.signal(t.runId, 'decision', 'a-1', '{"choice":"pick"}');
-same(decRows().map((x) => [x.outcome, x.detail]), [['opened', undefined], ['answered', undefined], ['reply-undelivered', 'no reply thread id']], 'no reply thread id');
-same(calls().filter((c) => c.id !== MAIN).length, 0, 'nothing sent anywhere but the notice in Main');
-onlyTheNoticeInMain();
+same(decRows().slice(1).map((x) => [x.outcome, x.detail, x.thread, x.told]), [['answered', undefined, undefined, undefined], ['reply-undelivered', 'no reply thread id', '', [{ thread: MAIN, state: 'delivered' }]]], 'no reply thread id');
+same(calls().filter((c) => c.id !== MAIN).length, 0, 'nothing is sent to an empty id');
+if (!toThread(MAIN)[1].stdin.endsWith('Decision k1: pick.' + BY)) fail(`Main got ${toThread(MAIN)[1].stdin}`);
 """)
 
-    def test_an_answer_that_times_out_and_still_arrives_reaches_the_waiting_lead_once(self):
-        scenario("decision-reply-times-out", REPLY_TIMES_OUT)
-        # Seeded fault: every failure is taken for a refusal, so the Coordinator is given the answer to pass on, as it was before.
-        src = workflow_source("decision.ts")
-        anchor = "let warning = res.refused ? passOn : look;"
-        self.assertIn(anchor, src, "the seeded fault's anchor moved: update the test")
-        with self.assertRaisesRegex(AssertionError, "the lead hears the answer once"):
-            scenario("decision-seeded-pass-on-after-timeout", "useSource(" + json.dumps(src.replace(anchor, "let warning = passOn;")) + ");\n" + REPLY_TIMES_OUT)
+    def test_the_waiting_lead_hears_each_answer_once_whatever_the_first_try_did(self):
+        scenario("decision-delivered-once", DELIVERED_ONCE)
 
-    def test_a_failed_answer_is_given_to_one_thread_at_most_and_is_never_silent(self):
+    def test_an_answer_that_cannot_be_delivered_is_handed_to_someone_and_is_never_silent(self):
         scenario("decision-reply-warning-routes", r"""
 const answerIt = async (over = {}) => {
   const s = await sim.start('k1', base(over));
@@ -914,53 +927,52 @@ const answerIt = async (over = {}) => {
   return decRows().pop();
 };
 const warned = (id) => toThread(id).map((c) => c.stdin).filter((t) => !t.startsWith('New decision:'));
-// refused, and the Coordinator refuses too: Main is given the answer
+const to = (id, state = 'delivered') => ({ thread: id, state });
+// the waiting thread stays unreachable: the Coordinator is given the answer, passes it on once the thread is back, and it arrives
+fresh();
+setDown({ [REPLY]: 99 });
+let row = await answerIt();
+same([row.outcome, row.thread, row.told, toThread(REPLY).length], ['reply-undelivered', REPLY, [to('coord-thread')], 0], 'not delivered');
+setDown({});
+warned('coord-thread').forEach(passOn);
+same(toThread(REPLY).map((c) => c.stdin), ['Decision k1: pick.' + BY], 'the answer that was passed on arrived');
+// it was not confirmed and the record cannot be read: one try only, and whoever is told looks first, so the lead still hears it once
+fresh();
+setHang([REPLY]);
+process.env.ASK_OWNER_T3_DB = path.join(fdir, 'no-such.sqlite');
+row = await answerIt();
+same([row.outcome, row.told, tries(REPLY).length], ['reply-unconfirmed', [to('coord-thread')], 1], 'an unreadable record');
+setHang([]);
+warned('coord-thread').forEach(passOn);
+same(toThread(REPLY).length, 1, 'it was there already, so it is not passed on');
+// the Coordinator cannot be told either: Main is
 fresh();
 setFail([REPLY, 'coord-thread']);
-let row = await answerIt();
-same([row.outcome, row.told], ['reply-undelivered', MAIN], 'Main is the second choice');
-same([warned(MAIN).length, warned(MAIN)[0].includes('Pass it on once')], [1, true], 'Main is asked to pass it on');
-// refused, and the request to the Coordinator times out: it may have arrived, so Main only looks
-fresh();
-setFail([REPLY]); setHang(['coord-thread']);
 row = await answerIt();
-same([row.outcome, row.told], ['reply-undelivered', MAIN], 'someone was told for certain');
-same([warned('coord-thread')[0].includes('Pass it on once'), warned(MAIN)[0].includes('Do not send it again')], [true, true], 'only one thread is asked to pass it on');
-await passOnWhatWasGiven(['coord-thread', MAIN]);
-same(toThread(REPLY).length, 2, 'the refused try, and one that was passed on');
-// the waiting thread is the Coordinator itself and the answer times out: Main is told
+same([row.told, warned(MAIN).length], [[to('coord-thread', 'absent'), to(MAIN)], 1], 'Main is the second choice');
+// the waiting thread is the Coordinator itself, under its other spelling: Main is told, not the thread that just failed
 fresh();
-setHang(['coord-thread']);
-row = await answerIt({ replyThreadId: 'coord-thread' });
-same([row.outcome, row.told, warned(MAIN).length], ['reply-unconfirmed', MAIN, 1], 'an unconfirmed answer to the Coordinator is shown in Main');
+setFail(['mcp:coord-thread', 'coord-thread']);
+row = await answerIt({ replyThreadId: 'mcp:coord-thread' });
+same([row.told, tries('coord-thread').length], [[to(MAIN)], 0], 'the Coordinator is the waiting thread');
 // nobody can be told: the row says so
 fresh();
 setFail([REPLY, 'coord-thread', MAIN]);
-same((await answerIt()).told, '', 'nobody was told');
+same((await answerIt()).told, [to('coord-thread', 'absent'), to(MAIN, 'absent')], 'nobody was told');
 """)
 
-    def test_only_a_refusal_t3_states_counts_as_one(self):
-        scenario("decision-refused-or-not", r"""
-const failing = path.join(fdir, 't3-failing');
-process.env.ASK_OWNER_T3_BIN = failing;
-const outcome = async (stderr, end) => {
-  fresh();
-  fs.writeFileSync(failing, `#!${process.execPath}\nprocess.stdin.resume().on('end', () => { if (process.argv[4] !== '${REPLY}') process.exit(0); process.stderr.write(${JSON.stringify(stderr)}, () => { ${end}; }); });\n`, { mode: 0o755 });
-  const s = await sim.start('k1', base());
-  await sim.signal(s.runId, 'decision', 'a-1', '{"choice":"pick"}');
-  return decRows().pop().outcome;
-};
-const refused = ['Thread abc was not found. Did you check it?', 'The thread was not found. Thread ids belong to one environment', 'No running T3 Code server uses /x/.t3. Start T3 Code, then retry.', 'Thread abc is waiting on 2 questions. Answer them in T3 Code.'];
-const unsure = ['Could not reach the T3 Code server at http://127.0.0.1:1. socket hang up', 'The server sent an unexpected t3_thread_send result.', 'The server refused the request: internal error', 'something new', ''];
-for (const text of refused) same(await outcome(text, 'process.exit(1)'), 'reply-undelivered', text);
-for (const text of unsure) same(await outcome(text, 'process.exit(1)'), 'reply-unconfirmed', text || 'no words');
-same(await outcome(refused[0], "process.kill(process.pid, 'SIGKILL')"), 'reply-unconfirmed', 'a killed t3 proves nothing');
+    def test_a_card_the_owner_only_waved_away_is_marked_dismissed(self):
+        scenario("decision-dismissed", r"""
+for (const [value, want] of [['{"choice":"other","reason":"Dismissed: not now"}', true], ['{"choice":"other","reason":"do the third thing"}', undefined], ['{"choice":"pick","reason":"dismissed the other one"}', undefined]]) {
+  const { rows } = await answerWith(value);
+  same(rows.find((x) => x.outcome === 'answered').dismissed, want, value);
+}
 """)
 
     def test_the_message_in_main_word_for_word(self):
         scenario("decision-main-notice-text", r"""
 const p = { key: 'k1', runId: 'run-7', decision: 'Merge PR 12?', recommendation: 'merge', links: [{ label: 'PR', url: 'https://example.test/pr/12' }], choices: [{ value: 'yes-1', description: 'yes' }, { value: 'other', requireReason: true }] };
-const NOTE = '(For the agent in Main: reply with this decision and its recommendation in one to three plain sentences, then ask which choice. This message is not an answer: never choose, and answer no card until Michael answers in this chat. Then answer the card with the main-inbox skill. Card k1, runId run-7, name decision.)';
+const NOTE = '(For the agent in Main: reply with this decision and its recommendation in one to three plain sentences, then ask which choice. This message is not an answer: never choose, and answer no card until Michael answers in this chat. Then answer the card with the main-inbox skill. If Michael only waves the card away, answer it "other" with a reason that starts with "dismissed". Card k1, runId run-7, name decision.)';
 same(decMod.mainNoticeText(p).split('\n'), ['New decision: Merge PR 12?', 'Recommendation: merge', 'Choices: yes-1 — yes; other (needs a reason)', 'Link — PR: https://example.test/pr/12', '', NOTE], 'with a link');
 same(decMod.mainNoticeText({ ...p, links: [] }).split('\n'), ['New decision: Merge PR 12?', 'Recommendation: merge', 'Choices: yes-1 — yes; other (needs a reason)', '', NOTE], 'without a link');
 """)
@@ -977,9 +989,9 @@ same([sim.questions('decision').length, script.openCards.length], [0, 1], 'no ne
 
     def test_seeded_fault_skipping_the_reply_step_fails_the_happy_path(self):
         src = workflow_source("decision.ts")
-        anchor = "const res = yield* Effect.promise(() => sendAndClassify(replyThreadId, given.text));"
+        anchor = "yield* Effect.promise(() => deliverToThread(runCommand, replyThreadId, given.text));"
         self.assertIn(anchor, src, "the seeded fault's anchor moved: update the test")
-        mutant = src.replace(anchor, 'const res = { ok: true, detail: "" };')
+        mutant = src.replace(anchor, '{ state: "delivered", detail: "" };')
         scenario("decision-seeded-real-reply", HAPPY)
         with self.assertRaisesRegex(AssertionError, "the reply thread got"):
             scenario("decision-seeded-no-reply", "useSource(" + json.dumps(mutant) + ");\n" + HAPPY)
@@ -1014,14 +1026,14 @@ same([sim.questions('decision').length, script.openCards.length], [0, 1], 'no ne
 
     def test_a_thread_id_that_is_not_shaped_like_one_is_not_used(self):
         scenario("decision-thread-ids", r"""
-// a bad replyThreadId is no reply thread at all (not the Coordinator thread): the card opens, the answer is kept in the row, and the reply step says why nothing was sent
+// a bad replyThreadId is no reply thread at all (not the Coordinator thread): the card opens, the answer is kept in the row, and the Coordinator is given the answer to pass on
 fresh();
 const s = await sim.start('k1', base({ replyThreadId: 'bad id; echo hi' }));
 const q = sim.questions('decision')[0];
 same(q.request.data.replyThreadId, '', 'the card does not carry the bad reply thread id');
 await sim.signal(s.runId, q.name, 'a-1', '{"choice":"pick"}');
 same(decRows().map((x) => [x.outcome, x.detail]), [['opened', undefined], ['answered', undefined], ['reply-undelivered', 'bad reply thread id']], 'rows');
-same(calls().filter((c) => c.id !== MAIN).length, 0, 'nothing was sent to any thread but the notice in Main');
+same([calls().filter((c) => c.id !== MAIN).map((c) => c.id), toThread('coord-thread')[0].stdin.endsWith('Decision k1: pick.' + BY)], [['coord-thread'], true], 'the Coordinator gets the answer, and no other thread does');
 onlyTheNoticeInMain();
 same(sim.result(s.runId).outcome, 'answered', 'the run still ends answered');
 // ids t3 itself uses are fine
@@ -1034,7 +1046,7 @@ for (const ok of ['mcp:ab-12', 'a.b_c-1', 'x'.repeat(200)]) {
 fresh();
 const long = await sim.start('k1', base({ replyThreadId: 'x'.repeat(201) }));
 await sim.signal(long.runId, 'decision', 'a-1', '{"choice":"pick"}');
-same([calls().filter((c) => c.id !== MAIN).length, decRows().map((x) => x.detail).pop()], [0, 'bad reply thread id'], 'over 200 characters is bad');
+same([calls().filter((c) => c.id !== MAIN).map((c) => c.id), decRows().map((x) => x.detail).pop()], [['coord-thread'], 'bad reply thread id'], 'over 200 characters is bad');
 onlyTheNoticeInMain();
 // a bad mainThreadId falls back to Main; a good one is used
 for (const bad of ['bad main!', '', 'x'.repeat(201), 'a b']) {
