@@ -313,3 +313,124 @@ export function deriveAdjudicationOutcome(adjudication: Adjudication): DerivedAd
     : "dismiss";
   return { outcome, fixes, unsures, dismissed };
 }
+
+// ---- The review record: who reviewed which head, what they found and what the lead did about it.
+// Pure. workflow_clients/land-io.ts stores it and CONTRACT.md describes it.
+export type Marking = "fixed" | "declined" | "follow-up";
+// `round` is the number of rounds there were when the lead marked it. A fix needs a later round.
+export type Mark = { mark: Marking; reason: string; at: string; round: number; card: string };
+export type ReviewFinding = {
+  id: string; round: number; reviewer: string; key: string; where: string; breaks: string; serious: boolean;
+};
+export type Reviewed = {
+  name: string; model: string; executedModel: string; kind: "full" | "fixes" | "unchanged";
+  covered: string[]; fits: boolean; fitsReason: string;
+};
+export type Round = { head: string; fork: string; intent: string; run: string; reviewers: Reviewed[] };
+export type ReviewRecord = {
+  repo: string; pr: number; rounds: Round[]; findings: ReviewFinding[]; marks: Record<string, Mark>;
+};
+export type Seat = { name: string; model: string };
+
+export function lineKeys(intent: Intent): string[] {
+  return [
+    ...intent.lines.map((_, i) => "line-" + (i + 1)),
+    ...intent.exclusions.map((_, i) => "exclusion-" + (i + 1)),
+    ...Array.from({ length: 16 }, (_, i) => "principle-" + (i + 1)),
+  ];
+}
+
+export function finished(round: Round, seat: Seat): Reviewed | undefined {
+  return round.reviewers.find(item => item.name === seat.name && item.model === seat.model);
+}
+
+// Fixes marked since round `from` and before round `to`.
+function fixesBetween(record: ReviewRecord, from: number, to: number): ReviewFinding[] {
+  return record.findings.filter(({ id }) => {
+    const mark = record.marks[id];
+    return mark?.mark === "fixed" && mark.round >= from && mark.round < to;
+  });
+}
+
+// Stay in the last round when it is for this head and intent and no fix is waiting for a recheck.
+export function newRound(record: ReviewRecord, at: { head: string; fork: string; intent: string; run: string }): ReviewRecord {
+  const last = record.rounds.at(-1);
+  if (last?.head === at.head && last.intent === at.intent && !fixesBetween(record, record.rounds.length, Infinity).length) return record;
+  return { ...record, rounds: [...record.rounds, { ...at, reviewers: [] }] };
+}
+
+// What one reviewer still has to read in the last round. `since` is the last round it finished under this
+// intent. With none it reads the whole change, so a reviewer that never finished cannot skip to the fixes.
+export function assignment(record: ReviewRecord, seat: Seat): { since?: Round; before?: Reviewed; fixed: ReviewFinding[] } {
+  const count = record.rounds.length;
+  const index = record.rounds.slice(0, -1).findLastIndex(round => round.intent === record.rounds[count - 1].intent && !!finished(round, seat));
+  const since = record.rounds[index];
+  return { since, before: since && finished(since, seat), fixed: fixesBetween(record, index + 1, count) };
+}
+
+export function addReview(record: ReviewRecord, number: number, result: Reviewed, found: Omit<ReviewFinding, "id" | "round" | "reviewer">[]): ReviewRecord {
+  const round = record.rounds[number - 1];
+  if (finished(round, result)) return record;
+  const start = record.findings.filter(item => item.round === number && item.reviewer === result.name).length;
+  return {
+    ...record,
+    rounds: record.rounds.with(number - 1, { ...round, reviewers: [...round.reviewers.filter(item => item.name !== result.name), result] }),
+    findings: [...record.findings, ...found.map((item, i) => ({
+      id: [number, result.name, start + i + 1].join("-"), round: number, reviewer: result.name, ...item,
+    }))],
+  };
+}
+
+export function addMark(record: ReviewRecord, id: string, mark: Omit<Mark, "round">): ReviewRecord {
+  if (!record.findings.some(item => item.id === id)) throw Error("No finding " + id);
+  if (!["fixed", "declined", "follow-up"].includes(mark.mark)) throw Error("Mark " + id + " fixed, declined or follow-up");
+  if (mark.mark !== "fixed" && !mark.reason.trim()) throw Error("Give a reason to mark " + id + " " + mark.mark);
+  return { ...record, marks: { ...record.marks, [id]: { ...mark, round: record.rounds.length } } };
+}
+
+// Every reason the review is not complete for this head. What the reviewers thought of the work is not one.
+export function openReasons(record: ReviewRecord | null, head: string, intent: string, reviewers: Seat[]): string[] {
+  const last = record?.rounds.at(-1);
+  if (!record || !last) return ["there is no review"];
+  const reasons: string[] = [];
+  if (last.head !== head) reasons.push("the last review is for " + last.head.slice(0, 9) + ", not " + head.slice(0, 9));
+  if (last.intent !== intent) reasons.push("the last review is for an earlier approved text");
+  for (const seat of reviewers) if (!finished(last, seat)) reasons.push(seat.name + " has not finished");
+  for (const { id } of record.findings) {
+    const mark = record.marks[id];
+    if (!mark) reasons.push(id + " is not marked");
+    else if (mark.mark !== "fixed" && !mark.reason.trim()) reasons.push(id + " is " + mark.mark + " without a reason");
+    else if (mark.mark === "fixed" && mark.round >= record.rounds.length) reasons.push(id + " is marked fixed but not rechecked");
+  }
+  return reasons;
+}
+
+function ownerQuestion(key: string, decision: string, recommendation: string) {
+  return { key, decision: decision.replace(/\s+/g, " "), recommendation, choices: ["approve", "reject"] };
+}
+
+export function markQuestion(record: ReviewRecord, id: string, mark: Pick<Mark, "mark" | "reason" | "at">) {
+  const finding = record.findings.find(item => item.id === id)!;
+  return ownerQuestion(["land-finding", record.repo + "#" + record.pr, id, mark.at].join("-"),
+    "Merge " + record.repo + "#" + record.pr + " with this risk " + (mark.mark === "declined" ? "left as it is" : "left for a follow-up") +
+      "? The reviewer says: " + finding.breaks + " The lead says: " + mark.reason,
+    "Approve only if you accept this risk.");
+}
+
+export function misfits(record: ReviewRecord): Reviewed[] {
+  return record.rounds.at(-1)!.reviewers.filter(item => !item.fits);
+}
+
+export function fitsQuestion(record: ReviewRecord) {
+  const { head, intent } = record.rounds.at(-1)!;
+  const target = record.repo + "#" + record.pr + "@" + head;
+  return ownerQuestion("land-fits-" + intent + "-" + target,
+    "Merge " + target + " although a reviewer says it does not fit what you approved? " +
+      misfits(record).map(item => item.name + ": " + item.fitsReason).join(" "),
+    "Approve only if this is still the work you want.");
+}
+
+export function leftOpen(record: ReviewRecord, mark: Marking): string[] {
+  return record.findings.filter(({ id }) => record.marks[id]?.mark === mark)
+    .map(({ id, breaks }) => "#" + record.pr + ": " + breaks + " (" + record.marks[id].reason + ")");
+}

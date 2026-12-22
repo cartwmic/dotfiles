@@ -1226,5 +1226,95 @@ try {
 """)
 
 
+class ReviewRecord(unittest.TestCase):
+    """The pure functions of change/review.ts. No workflow, repository or model."""
+
+    def pure(self, code):
+        self.assertTrue(run_harness(self._testMethodName, r"""
+const assert=require('node:assert/strict');
+const R=globals.__loadHarnessFile('change/review.ts');
+const intent={repo:'cartwmic/scratch',source:'owner',lines:['1. One.','2. Two.'],exclusions:['None.'],
+ plane:'Plane: AGENT-467',design:'design: reviewed design-1',exceptions:[]};
+const [a,b]=[{name:'astra',model:'m1'},{name:'nova',model:'m2'}];
+const empty={repo:intent.repo,pr:7,rounds:[],findings:[],marks:{}};
+const at=(head,text='text')=>({head:head.repeat(40),fork:'f'.repeat(40),intent:text,run:'run-'+head});
+const done=(seat,extra={})=>({...seat,executedModel:seat.model,kind:'full',covered:[],fits:true,fitsReason:'yes',...extra});
+const found={key:'line-1',where:'price.py:1',breaks:'It loses a space.',serious:false};
+const mark=(kind,reason='because',card='')=>({mark:kind,reason,at:'2026-12-22T00:00:00Z',card});
+const open=(record,head='a',text='text',seats=[a,b])=>R.openReasons(record,head.repeat(40),text,seats);
+""" + code + "\nconsole.log(JSON.stringify({ok:true}));")["ok"])
+
+    def test_a_record_is_complete_only_when_every_reviewer_finished_and_every_finding_is_marked(self):
+        self.pure(r"""
+same(open(null),['there is no review']);
+let record=R.newRound(empty,at('a'));
+same(open(record),['astra has not finished','nova has not finished']);
+record=R.addReview(record,1,done(a),[found,found]);
+same(record.findings.map(f=>f.id),['1-astra-1','1-astra-2']);
+assert.equal(R.addReview(record,1,done(a),[found]),record,'a repeated answer adds nothing');
+same(open(record),['nova has not finished','1-astra-1 is not marked','1-astra-2 is not marked']);
+record=R.addReview(record,1,done(b,{fits:false,fitsReason:'no'}),[]);
+record=R.addMark(record,'1-astra-1',mark('declined'));
+record=R.addMark(record,'1-astra-2',mark('follow-up'));
+same(open(record),[],'what a reviewer thinks of the work is not a reason');
+assert.match(open(record,'b')[0],/last review is for a{9}, not b{9}/);
+assert.match(open(record,'a','other')[0],/earlier approved text/);
+same(open(record,'a','text',[a,{...b,model:'m3'}]),['nova has not finished'],'another model has not reviewed');
+record.marks['1-astra-1'].reason=' ';
+same(open(record),['1-astra-1 is declined without a reason']);
+for(const [id,bad] of [['9-astra-1',mark('declined')],['1-astra-1',mark('ignored')],['1-astra-1',mark('declined',' ')],['1-astra-1',mark('follow-up','')]])
+ assert.throws(()=>R.addMark(record,id,bad));
+""")
+
+    def test_a_fix_needs_a_later_round(self):
+        self.pure(r"""
+let record=R.addReview(R.addReview(R.newRound(empty,at('a')),1,done(a),[found]),1,done(b),[]);
+assert.equal(R.newRound(record,at('a')),record,'nothing new to review on this head');
+record=R.addMark(record,'1-astra-1',mark('fixed',''));
+same(open(record),['1-astra-1 is marked fixed but not rechecked']);
+record=R.newRound(record,at('b'));
+for(const seat of [a,b]){
+ const todo=R.assignment(record,seat);
+ assert.equal(todo.since.head,'a'.repeat(40));
+ same(todo.fixed.map(f=>f.id),['1-astra-1']);
+}
+record=R.addReview(record,2,done(a,{kind:'fixes'}),[]);
+same(open(record,'b'),['nova has not finished']);
+record=R.addReview(record,2,done(b,{kind:'fixes'}),[{...found,breaks:'Still broken.'}]);
+same(open(record,'b'),['2-nova-1 is not marked']);
+// Marked fixed without a new commit: the same head gets another round.
+record=R.newRound(R.addMark(record,'2-nova-1',mark('fixed','')),at('b'));
+assert.equal(record.rounds.length,3);
+same(R.assignment(record,a).fixed.map(f=>f.id),['2-nova-1']);
+""")
+
+    def test_a_reviewer_that_never_finished_reads_the_whole_change(self):
+        self.pure(r"""
+let record=R.addReview(R.newRound(empty,at('a')),1,done(a),[found]);
+record=R.newRound(R.addMark(record,'1-astra-1',mark('fixed','')),at('b'));
+assert.equal(R.assignment(record,a).since.head,'a'.repeat(40));
+assert.equal(R.assignment(record,b).since,undefined);
+same(R.assignment(record,b).fixed.map(f=>f.id),['1-astra-1']);
+// A changed intent starts everyone again.
+record=R.newRound(R.addReview(record,2,done(a),[]),at('b','new'));
+assert.equal(R.assignment(record,a).since,undefined);
+same(R.lineKeys(intent).slice(0,4),['line-1','line-2','exclusion-1','principle-1']);
+assert.equal(R.lineKeys(intent).at(-1),'principle-16');
+""")
+
+    def test_owner_questions_name_the_exact_risk(self):
+        self.pure(r"""
+let record=R.addReview(R.newRound(empty,at('a')),1,done(a,{fits:false,fitsReason:'It drops\nline 2.'}),[found]);
+const ask=R.markQuestion(record,'1-astra-1',mark('declined'));
+assert.match(ask.key,/^land-finding-cartwmic\/scratch#7-1-astra-1-2026/);
+assert.match(ask.decision,/It loses a space\. The lead says: because/);
+assert.notEqual(ask.key,R.markQuestion(record,'1-astra-1',{...mark('declined'),at:'2026-12-22T00:00:01Z'}).key,'asking again is a new card');
+const fits=R.fitsQuestion(record);
+assert(fits.key.endsWith('@'+'a'.repeat(40)));
+assert.match(fits.decision,/astra: It drops line 2\./);
+same(R.leftOpen(R.addMark(record,'1-astra-1',mark('declined')),'declined'),['#7: It loses a space. (because)']);
+""")
+
+
 if __name__ == "__main__":
     unittest.main()
