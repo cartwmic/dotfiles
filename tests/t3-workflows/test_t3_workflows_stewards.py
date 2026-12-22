@@ -210,9 +210,12 @@ for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-
     if (st === 'steward-x-list-audit' && !(/x-chrome ensure/.test(brief) && /main\.ts audit-read/.test(brief) && /never run `pass`, `phrase-block`, `phrase-decline`, `enable-blocking` or `import-session`/.test(brief) && /tail --pid/.test(brief) && /must not end/.test(brief) && /bare word HEALTHY/.test(brief))) fail(`${st} must tell the scout to run x-chrome ensure and audit-read, and wait with tail --pid, and say it must not end the turn, and reply with the bare word HEALTHY: ${brief}`);
     if (st === 'steward-token-efficiency' && !(/never run `session-cost --refresh`/.test(brief) && /tail --pid/.test(brief) && /must not end/.test(brief))) fail(`${st} must forbid session-cost --refresh, wait with tail --pid, and say it must not end the turn: ${brief}`);
     if (st === 'steward-x-list-audit' && r.calls[0].opts.timeout !== '30 minutes') fail(`${st} needs a 30-minute turn for 40 profile reads: ${r.calls[0].opts.timeout}`);
-    if (st === 'steward-retro-token-audit' && !/audit-1116/.test(brief)) fail(`${st} must rerun the audit-1116 scripts: ${brief}`);
-    if (st === 'steward-retro-token-audit' && (!/~\/\.local\/share\/steward-checks\/audit-1116\//.test(brief) || /coordinator-workspace/.test(brief))) fail(`${st} must run the audit scripts from steward-checks, not the coordinator workspace: ${brief}`);
+    if (st === 'steward-retro-token-audit' && !/audit-1116/.test(brief)) fail(`${st} must name the audit-1116 scripts it does not run: ${brief}`);
+    if (st === 'steward-retro-token-audit' && (!/~\/\.local\/share\/steward-checks\/audit-1116\//.test(brief) || /coordinator-workspace/.test(brief))) fail(`${st} must name the audit scripts in steward-checks, not the coordinator workspace: ${brief}`);
     if (st === 'steward-retro-token-audit' && !/before/.test(brief)) fail(`${st} must say what "before" is: ${brief}`);
+    if (st === 'steward-retro-token-audit' && !(/Use `session-cost`/.test(brief) && /Do not run the audit-1116 scripts/.test(brief) && /first line of the page and of your reply: the numbers come from `session-cost`/.test(brief))) fail(`${st} must use session-cost and say so: ${brief}`);
+    if (st === 'steward-retro-intent-replay' && !/If any PR exits 2, never reply NONE/.test(brief)) fail(`${st} must not answer NONE over an unchecked PR: ${brief}`);
+    if (st === 'steward-token-efficiency' && !/~\/omarchy-state\/token-efficiency\/log\.jsonl/.test(brief)) fail(`${st} must read the desktop's token log: ${brief}`);
     if (st === 'steward-retro-intent-replay' && !(/review-intent/.test(brief) && /fresh Opus reviewer/.test(brief) && /merged head/.test(brief))) fail(`${st} must run review-intent and a fresh Opus reviewer on the merged head: ${brief}`);
     // the report line: the steward's own name, stage run-steward and its seat word (never the model label)
     const rep = brief.match(/agent-report '([^']*)' 'run-steward' (\w+) "one line"/);
@@ -1193,6 +1196,102 @@ class T3WorkflowsTests(unittest.TestCase):
 
             # termux gets no workflows (tests/t3-hub checks the rest of .t3 there and leaves the workflows to this test)
             self.assertEqual([p for p in managed("termux") if p == ".t3/workflows" or p.startswith(".t3/workflows/")], [])
+
+
+# What a steward does when a file it needs is missing or old, and when the PRs it was to check could not be checked.
+STEWARD_INPUTS = r"""
+runScenario(async () => {
+const USAGE = '~/.local/state/token-efficiency/usage.sqlite';
+const TOKEN_LOG = '~/omarchy-state/token-efficiency/log.jsonl';
+const DESKTOP_LOG = '~/omarchy-state/agent-ops/workflows.jsonl';
+const INTENTS = '~/.local/state/coordinator/intents';
+const aged = (p, hours) => { const t = new Date(Date.now() - hours * 3_600_000 - 60_000); fs.utimesSync(stewardInput(p), t, t); };
+const inputRows = (name) => logRows().filter((r) => r.workflow === name && /^inputs-/.test(r.outcome)).map((r) => [r.outcome, r.detail]);
+const clear = () => { fs.rmSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), { force: true }); asks.length = 0; };
+const run = async (name) => { clear(); const r = await runAsync(name, {}); same(r.calls.length, 1, `${name}: the model runs`); return { ...r, brief: r.calls[0].opts.brief, rows: inputRows(name) }; };
+Date.prototype.getDay = () => 1;
+script.reply = () => 'HEALTHY';
+
+// everything there and new
+let r = await run('steward-token-efficiency');
+same([r.result.outcome, r.rows, r.brief.includes('Input check')], ['healthy', [], false], 'good inputs change nothing');
+aged(USAGE, 35);
+r = await run('steward-token-efficiency');
+same([r.result.outcome, r.rows], ['healthy', []], '35 hours is not stale');
+
+// stale: the row, the brief and the report say so, and HEALTHY does not hide it
+aged(USAGE, 40);
+const stale = `inputs stale (40 hours): ${USAGE}`;
+r = await run('steward-token-efficiency');
+same([r.result.outcome, r.rows], ['flagged', [['inputs-stale', stale]]], 'stale');
+same(r.result.summary, stale, 'the all-clear is replaced');
+if (!r.brief.includes(stale)) fail(`the model is told: ${r.brief}`);
+same(asks.map((a) => a.name), ['steward-flag'], 'one card');
+
+// missing as well; a finding of the model's own stays, below the lines
+fs.rmSync(stewardInput(TOKEN_LOG));
+const missing = `inputs missing: ${TOKEN_LOG}`;
+script.reply = () => 'lead spend doubled';
+r = await run('steward-token-efficiency');
+same(r.rows, [['inputs-missing', missing], ['inputs-stale', stale]], 'both rows');
+same(r.result.summary, `${missing}\n${stale}\nlead spend doubled`, 'the lines come first');
+if (!logRows().every((row) => !/^inputs-.*-failed$/.test(row.outcome))) fail('not a failed run to the watchdog');
+r = await run('steward-retro-token-audit');
+same(r.rows.map((row) => row[0]), ['inputs-missing', 'inputs-stale'], 'the token audit checks the same files');
+// an empty file is no input
+writeStewardInput(USAGE, '');
+writeStewardInput(TOKEN_LOG);
+r = await run('steward-token-efficiency');
+same(r.rows, [['inputs-missing', `inputs missing: ${USAGE}`]], 'an empty file');
+writeStewardInput(USAGE);
+
+script.reply = () => 'NONE';
+r = await run('steward-retro');
+same([r.result.outcome, r.rows], ['healthy', []], 'retro with good inputs');
+aged(DESKTOP_LOG, 50);
+fs.rmSync(stewardInput('~/omarchy-state/agent-ops/vouch.jsonl'));
+r = await run('steward-retro');
+same([r.result.outcome, r.result.summary], ['flagged', `inputs missing: ~/omarchy-state/agent-ops/vouch.jsonl\ninputs stale (50 hours): ${DESKTOP_LOG}`], 'retro');
+writeStewardInput(DESKTOP_LOG);
+
+// a folder with nothing in it is missing; one that has not changed for a week is not stale
+aged(INTENTS, 24 * 7);
+r = await run('steward-retro-intent-replay');
+same([r.result.outcome, r.rows], ['healthy', []], 'an old folder is no problem by itself');
+fs.rmSync(stewardInput(`${INTENTS}/one.json`));
+r = await run('steward-retro-intent-replay');
+same([r.result.outcome, r.result.summary], ['flagged', `inputs missing: ${INTENTS}`], 'an empty folder');
+writeStewardInput(`${INTENTS}/one.json`);
+
+// a steward with no declared inputs
+fs.rmSync(stewardInput(USAGE));
+script.reply = () => 'HEALTHY';
+r = await run('steward-x-list');
+same([r.result.outcome, r.rows], ['healthy', []], 'x-list declares none');
+writeStewardInput(USAGE);
+
+// NONE while review-intent exited 2. `checks` are the rows that tool writes while the model works.
+const reviewLog = '~/.local/state/review-intent/log.jsonl';
+const check = (pr, exit, reason, ago = 0) => JSON.stringify({ ts: new Date(Date.now() - ago).toISOString().replace(/\.\d+Z$/, 'Z'), pr, exit, reason });
+const replay = async (reply, ...checks) => {
+  script.reply = () => { fs.appendFileSync(stewardInput(reviewLog), checks.map((c) => c + '\n').join('')); return reply; };
+  return await run('steward-retro-intent-replay');
+};
+same((await run('steward-retro-intent-replay')).result.outcome, 'healthy', 'no review-intent log yet');
+writeStewardInput(reviewLog, check('dotfiles#1', 2, 'last week', 7 * 86_400_000) + '\n');
+same((await replay('NONE', check('dotfiles#2', 0, 'ok'))).result.outcome, 'healthy', 'every PR checked: NONE stands, and an old exit 2 is not this run\'s');
+r = await replay('NONE', check('dotfiles#3', 2, 'no intent record'), check('dotfiles#4', 2, 'first try'), check('dotfiles#4', 0, 'ok'));
+same([r.result.outcome, r.result.summary], ['flagged', '1 PR(s) could not be checked (review-intent exit 2):\n- dotfiles#3: no intent record'], 'NONE is replaced; a PR checked on a second try is not listed');
+r = await replay('PR 5 departs from its intent', check('dotfiles#5', 2, 'no intent record'));
+same(r.result.summary, 'PR 5 departs from its intent', 'a report that is no all-clear is left alone');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
+class StewardInputs(unittest.TestCase):
+    def test_missing_or_stale_inputs_and_unchecked_prs_are_said_and_an_all_clear_cannot_hide_them(self):
+        run_harness("steward-inputs", STEWARD_INPUTS)
 
 
 # The parked rule in the steward-board-grooming brief. One harness run builds both board briefs through runAsync, the real path, and prints them as the last line.

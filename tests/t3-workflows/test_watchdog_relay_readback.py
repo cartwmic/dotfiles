@@ -204,5 +204,76 @@ same(wdRows().filter(r => r.action === 'watchdog-readback').map(r => [r.outcome,
 """)
 
 
+QUEUED = r"""
+const MIN = 60_000;
+// A notice ask-owner stopped waiting for `ago` ms ago.
+const queued = (nonce, ago, about) => ({utc: iso(ago - 3 * MIN), workflow: 'change', run: 'r1', stage: 'ask-owner', outcome: 'relay-queued-timeout',
+  detail: 'no relay reply within 180 s; the notice may still arrive', nonce, sentAt: iso(ago), relayThreadId: 'relay-thread', route: 'relay', ...about});
+const RUN_END = {runOutcome: 'completed'};
+const GATE = {['ask']: 'approve-x'};
+const answer = (nonce, status, error = '', thread = 'relay-thread') => ({id: 'run-' + nonce, thread, status: 'completed', done: true, payload: {output: {status, error, nonce}}});
+const relayRuns = (...runs) => makeT3Db(t3DbFile, {...healthyDbRows(), runs: [...healthyDbRows().runs, ...runs]});
+const settled = () => logRows().filter(r => r.stage === 'ask-owner' && r.workflow === 'change' && r.outcome !== 'relay-queued-timeout');
+const scan = async () => { await runAsync(WD, {}); return scans().pop(); };
+"""
+
+
+def queued(name, body):
+    scenario(name, QUEUED + body)
+
+
+class QueuedRelay(unittest.TestCase):
+    """The later check of a notice whose relay had not replied within the 180 s wait."""
+
+    def test_a_late_relayed_reply_clears_it_once(self):
+        queued("queued-relayed", r"""
+relayRuns(answer('n-end', 'relayed'), answer('n-gate', 'relayed'));
+writeJsonl(wfLog, [queued('n-end', 4 * MIN, RUN_END), queued('n-gate', 4 * MIN, GATE)]);
+const first = await scan();
+same(settled().map(r => [r.outcome, r.nonce, r.run, r.route, r.runOutcome, r['ask'], r.detail]),
+     [['run-end-notified', 'n-end', 'r1', 'relay', 'completed', undefined, undefined], ['relay-confirmed', 'n-gate', 'r1', 'relay', undefined, 'approve-x', undefined]], 'both cleared');
+same(settled().every(r => r.waitMs >= 4 * MIN && r.waitMs < 30 * MIN), true, 'the wait is measured from the send');
+same([first.notifyFailures ?? 0, first.workflowFailures ?? 0], [0, 0], 'nothing counted as failed');
+await scan();
+same(settled().length, 2, 'settled once');
+same(calls(commands), [], 'read-only: no message sent and no thread read');
+""")
+
+    def test_a_late_error_reply_is_a_failure_at_once(self):
+        queued("queued-error", r"""
+relayRuns(answer('n-end', 'failed', 'Thread not found'));
+writeJsonl(wfLog, [queued('n-end', 4 * MIN, RUN_END)]);
+const row = await scan();
+same(settled().map(r => [r.outcome, r.nonce, r.runOutcome, r.detail]), [['notify-failed', 'n-end', 'completed', 'relay reply: Thread not found']], 'failed before the 30 minutes');
+same(row.notifyFailures, 1, 'counted by the same scan');
+""")
+
+    def test_no_reply_is_a_failure_after_30_minutes_and_not_before(self):
+        queued("queued-lost", r"""
+// Replies that are not this notice's: another nonce, and the right nonce in another thread.
+relayRuns(answer('n-other', 'relayed'), answer('n-gate', 'relayed', '', 'chat-live'));
+writeJsonl(wfLog, [queued('n-gate', 29 * MIN, GATE)]);
+await scan();
+same(settled(), [], 'still open at 29 minutes');
+writeJsonl(wfLog, [queued('n-gate', 31 * MIN, GATE)]);
+const row = await scan();
+same(settled().map(r => [r.outcome, r.nonce, r['ask'], r.detail]), [['notify-failed', 'n-gate', 'approve-x', 'no relay reply within 30 minutes']], 'failed at 31 minutes');
+same(row.notifyFailures, 1, 'counted by the same scan');
+await scan();
+same(settled().length, 1, 'settled once');
+""")
+
+    def test_a_reply_that_cannot_be_read_waits_and_then_says_so(self):
+        queued("queued-unreadable", r"""
+process.env.WATCHDOG_T3_DB = path.join(tmpRoot, 'no-such.sqlite');
+writeJsonl(wfLog, [queued('n-end', 5 * MIN, RUN_END)]);
+await scan();
+same(settled(), [], 'an unreadable database settles nothing early');
+writeJsonl(wfLog, [queued('n-end', 31 * MIN, RUN_END)]);
+await scan();
+same(settled().map(r => [r.outcome, r.detail.startsWith("the relay's reply could not be read: ")]), [['notify-failed', true]], 'the row says why');
+""")
+
+
 if __name__ == "__main__":
     unittest.main()
