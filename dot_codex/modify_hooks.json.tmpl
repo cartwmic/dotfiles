@@ -11,8 +11,11 @@
 #   no file or an empty one     a new document holding only our group
 #   a previous command present  that group is replaced in place with the new one; the other groups keep position and trust
 #   ours already present        the input, byte for byte
+#   our command, other settings our handler is replaced where it is (a changed timeout, for example); Codex then wants it trusted again, as for a new command
 #   otherwise                   our group is APPENDED (never inserted, so the groups the owner trusted keep their positions and their trust)
 #   not a JSON object, no jq    the input unchanged and a warning: the guard is then not installed, and codex_trust_hooks.py says so
+# Each handler carries `onFailure: "block"`: without it Codex runs the call when the timeout runs out. Each timeout is longer than the limits of the checks inside it: the
+# guard runs two, one after the other (agent-harness README, "When a check runs out of time").
 # Codex keeps the trust of a hook in ~/.codex/config.toml (see modify_private_config.toml.tmpl); codex_trust_hooks.py grants it.
 set -eu
 {{- if eq .profile "personal" }}
@@ -43,14 +46,16 @@ if [ -z "${CODEX_HOOKS_GUARD_ONLY:-}" ]; then
     printf '%s' "$out"
     exit 0
   fi
-  if printf '%s' "$out" | jq -e --arg stop "$STOP_CMD" --arg gate "$VOUCH_CMD" '
+  gate='{type: "command", command: $gate, timeout: 90, onFailure: "block"}'
+  if printf '%s' "$out" | jq -e --arg stop "$STOP_CMD" --arg gate "$VOUCH_CMD" "$gate as \$gate |"'
        def hascmd($c): [(. // [])[]? | (.hooks // [])[]? | select(.command == $c)] | length > 0;
-       (.hooks.Stop | hascmd($stop)) and (.hooks.PreToolUse | hascmd($gate))
+       def ours: [(.hooks.PreToolUse // [])[]? | (.hooks // [])[]? | select(.command == $gate.command)];
+       (.hooks.Stop | hascmd($stop)) and (ours | length > 0 and all(. == $gate))
        and ([(.hooks.PreToolUse // [])[]?, (.hooks.UserPromptSubmit // [])[]? | (.hooks // [])[]? | .command as $c | select((($c // "") | contains("hooks/comment_sync_adapter.py")))] | length == 0)' >/dev/null 2>&1; then
     printf '%s' "$out"
     exit 0
   fi
-  res=$(printf '%s' "$out" | jq --arg stop "$STOP_CMD" --arg gate "$VOUCH_CMD" '
+  res=$(printf '%s' "$out" | jq --arg stop "$STOP_CMD" --arg gate "$VOUCH_CMD" "$gate as \$gate |"'
        def hascmd($c): [(. // [])[]? | (.hooks // [])[]? | select(.command == $c)] | length > 0;
        def strip: map(if (.hooks | type) == "array" then
          .hooks |= map(select((.command // "" | contains("hooks/comment_sync_adapter.py")) | not))
@@ -58,7 +63,8 @@ if [ -z "${CODEX_HOOKS_GUARD_ONLY:-}" ]; then
        (if (.hooks.PreToolUse | type) == "array" then .hooks.PreToolUse |= strip else . end)
        | (if (.hooks.UserPromptSubmit | type) == "array" then .hooks.UserPromptSubmit |= strip else . end)
        | (if (.hooks.Stop | hascmd($stop)) then . else .hooks.Stop = ((.hooks.Stop // []) + [{hooks: [{type: "command", command: $stop, timeout: 60}]}]) end)
-       | (if (.hooks.PreToolUse | hascmd($gate)) then . else .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "^(Bash|mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page)$", hooks: [{type: "command", command: $gate, timeout: 90}]}]) end)' 2>/dev/null) \
+       | (if (.hooks.PreToolUse | hascmd($gate.command)) then .hooks.PreToolUse |= map(if (.hooks | type) == "array" then .hooks |= map(if .command == $gate.command then $gate else . end) else . end)
+          else .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "^(Bash|mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page)$", hooks: [$gate]}]) end)' 2>/dev/null) \
     || { echo "[modify_hooks.json] WARN: ~/.codex/hooks.json has an unexpected shape; the agent-check Stop hook and the artifact gate were not added" >&2; printf '%s' "$out"; exit 0; }
   printf '%s' "$res"
   [ -z "$end_nl" ] || printf '\n'
@@ -77,7 +83,8 @@ case $input in *"$nl") end_nl=1 ;; *) end_nl= ;; esac
 warn() { echo "[modify_hooks.json] WARN: $1" >&2; }
 keep() { printf '%s' "$input"; exit 0; }
 
-ours='{matcher: "^Bash$", hooks: [{type: "command", command: $cmd, timeout: 20}]}'
+handler='{type: "command", command: $cmd, timeout: 45, onFailure: "block"}'
+ours="{matcher: \"^Bash\$\", hooks: [$handler]}"
 
 if [ -z "$(printf '%s' "$input" | tr -d '[:space:]')" ]; then
   command -v jq >/dev/null 2>&1 || { warn "jq not found; ~/.codex/hooks.json was not written"; keep; }
@@ -91,12 +98,12 @@ printf '%s' "$input" | jq -e 'type == "object"' >/dev/null 2>&1 || { warn "~/.co
 PREV_TEXT={{ includeTemplate "shquote" (includeTemplate "codex_guard_command_previous") }}
 PREVS=$(printf '%s' "$PREV_TEXT" | jq -Rs '[rtrimstr("\n") | split("\n")[] | select(length > 0)]')
 if printf '%s' "$input" | jq -e --argjson prevs "$PREVS" '[(.hooks.PreToolUse // [])[]? | (.hooks // [])[]? | .command as $c | select(($prevs | index($c)) != null)] | length > 0' >/dev/null 2>&1; then
-  out=$(printf '%s' "$input" | jq --arg cmd "$CMD" --argjson prevs "$PREVS" '
+  out=$(printf '%s' "$input" | jq --arg cmd "$CMD" --argjson prevs "$PREVS" "$ours as \$ours |"'
     ([(.hooks.PreToolUse // [])[]? | (.hooks // [])[]? | select(.command == $cmd)] | length > 0) as $hasnew
     | [(.hooks.PreToolUse // []) | to_entries[] | select((.value.hooks // []) | any(.command as $c | ($prevs | index($c)) != null)) | .key] as $old
     | .hooks.PreToolUse = (
         [ (.hooks.PreToolUse // []) | to_entries[] | . as $e
-          | if $e.key == $old[0] then (if $hasnew then empty else {matcher: "^Bash$", hooks: [{type: "command", command: $cmd, timeout: 20}]} end)
+          | if $e.key == $old[0] then (if $hasnew then empty else $ours end)
             elif ($old[1:] | index($e.key)) != null then empty
             else $e.value end ])
   ' 2>/dev/null) \
@@ -105,10 +112,15 @@ if printf '%s' "$input" | jq -e --argjson prevs "$PREVS" '[(.hooks.PreToolUse //
   [ -z "$end_nl" ] || printf '\n'
   exit 0
 fi
-if printf '%s' "$input" | jq -e --arg cmd "$CMD" '[(.hooks.PreToolUse // [])[]? | (.hooks // [])[]? | select(.command == $cmd)] | length > 0' >/dev/null 2>&1; then
-  keep
+present=$(printf '%s' "$input" | jq -r --arg cmd "$CMD" "$handler as \$handler |"'
+  [(.hooks.PreToolUse // [])[]? | (.hooks // [])[]? | select(.command == $cmd)] | if length == 0 then "no" elif all(. == $handler) then "same" else "stale" end' 2>/dev/null) || present=no
+[ "$present" != same ] || keep
+if [ "$present" = stale ]; then
+  change="$handler as \$handler |"' .hooks.PreToolUse |= map(if (.hooks | type) == "array" then .hooks |= map(if .command == $cmd then $handler else . end) else . end)'
+else
+  change=".hooks.PreToolUse = ((.hooks.PreToolUse // []) + [$ours])"
 fi
-out=$(printf '%s' "$input" | jq --arg cmd "$CMD" ".hooks.PreToolUse = ((.hooks.PreToolUse // []) + [$ours])" 2>/dev/null) \
+out=$(printf '%s' "$input" | jq --arg cmd "$CMD" "$change" 2>/dev/null) \
   || { warn "~/.codex/hooks.json has an unexpected shape; left as it is, so the guard hook is not installed"; keep; }
 printf '%s' "$out"
 [ -z "$end_nl" ] || printf '\n'

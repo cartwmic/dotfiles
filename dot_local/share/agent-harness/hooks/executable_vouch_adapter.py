@@ -7,12 +7,13 @@ the gate judges, so there a named tool that cannot publish is not refused for a 
 import argparse
 import json
 import os
+import runpy
 import subprocess
 import sys
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-GATE_TIMEOUT_S = 40
+GATE_TIMEOUT_S = 45  # longer than the gate's own 35 s, for one that is slow to start
 ARTIFACT_TOOLS = ("mcp__shartifacts__create_artifact", "mcp__shartifacts__update_artifact", "mcp__shartifacts__deploy_app")
 # Cursor names a direct MCP call `MCP:<tool>` without the server. These tool names are the ones of the shartifacts and Plane MCP servers this adapter cares about.
 SERVER_OF = {"create_artifact": "shartifacts", "update_artifact": "shartifacts", "deploy_app": "shartifacts", "page": "plane"}
@@ -113,7 +114,9 @@ def run_gate(harness, payload):
     try:
         done = subprocess.run([sys.executable, "-I", "-X", "pycache_prefix=/var/empty", script], input=body, capture_output=True, text=True, timeout=GATE_TIMEOUT_S,
                               cwd=payload.get("cwd") if isinstance(payload.get("cwd"), str) and os.path.isdir(payload["cwd"]) else None)
-    except (subprocess.TimeoutExpired, OSError) as exc:
+    except subprocess.TimeoutExpired:
+        return runpy.run_path(os.path.join(HERE, "guard_deadline.py"))["expired"]("page check", GATE_TIMEOUT_S, harness)
+    except OSError as exc:
         log_failure(harness, "%s %s" % (name, type(exc).__name__))
         if payload.get("tool_name") in ARTIFACT_TOOLS:
             return "shartifact-vouch gate: the check did not finish (%s); the shartifacts publish is refused." % type(exc).__name__
