@@ -252,7 +252,7 @@ After T3 shortens a thread's history, the same script prints the top of its firs
 
 **Way back, one command.** `touch ~/.config/agent-harness/caller-limits.off` in a plain terminal. From the next tool call this check is off in both apps, in running threads too; every other check stays on. It needs no apply, no T3 and no readable record. Read-only threads and the homelab chat then have no list, and a homelab chat call waits for a person's approval. Remove the file to put the check back.
 
-**To take it out for good,** revert the pull request and apply. The five tools it denies stay denied in `~/.claude/settings.json` until their lines are gone from `permissions.deny`: remove them from `DENY_TOOLS` in `dot_claude/modify_settings.json.tmpl` and apply before you revert.
+**To take it out for good,** switch off, apply, then revert, apply. Set `CALLER_LIMITS=false` in `dot_claude/modify_settings.json.tmpl` and apply on every computer: that takes this check, the reminder, the Stop hook for running jobs, the five denied tools and the advisor value out of `~/.claude/settings.json` and leaves every other entry. Then revert that edit together with the pull request, and apply. A revert alone leaves all five there, because the older script does not know them. In Antigravity a revert alone takes the check out.
 
 ### When a check runs out of time
 

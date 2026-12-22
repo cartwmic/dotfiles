@@ -448,6 +448,24 @@ class Wiring(unittest.TestCase):
         every = next(g for g in apps.rendered("antigravity")["agent-harness-shell-guard"]["PreToolUse"] if g["matcher"] == "*")
         self.assertEqual(["caller_limits.py" in h["command"] for h in every["hooks"] if "browse_only_antigravity.py" in h["command"]], [True])  # one entry for both
 
+    def test_the_switch_takes_out_all_five_and_nothing_else(self):
+        """The way out before a revert: the script of before knows none of these entries and would leave them. Switched off, it leaves what a computer that never had them gets."""
+        on = apps.access.chezmoi("personal", "execute-template", stdin=(ROOT / apps.TEMPLATES["claude"]).read_text())
+        switch = "\nCALLER_LIMITS=%s\n"
+        self.assertEqual(on.count(switch % "true"), 1)
+        off = on.replace(switch % "true", switch % "false")
+        apply = lambda script, settings: json.loads(subprocess.run(["sh", "-c", script], input=json.dumps(settings), capture_output=True, text=True, check=True, timeout=30).stdout)
+        mine = {event: {"matcher": "x", "hooks": [{"type": "command", "command": "mine"}]} for event in ("PreToolUse", "SessionStart", "Stop")}
+        for start in ({}, {"hooks": {event: [group] for event, group in mine.items()}, "permissions": {"deny": ["Mine"]}, "env": {"MINE": "1"}}):
+            with self.subTest(start=start):
+                added, never = apply(on, start), apply(off, start)
+                self.assertEqual(apply(off, added), never)
+                for ours in ("caller_limits.py", "stop_running_jobs.py", "CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "Artifact", "Workflow"):
+                    self.assertIn(ours, json.dumps(added))
+                    self.assertNotIn(ours, json.dumps(never))
+        self.assertEqual((never["permissions"], never["env"]["MINE"]), (start["permissions"], "1"))
+        self.assertEqual([group in never["hooks"][event] for event, group in mine.items()], [True] * 3)
+
     def test_the_work_profile_has_none_of_it(self):
         settings = apps.rendered("claude", "axon-work-computer")
         self.assertNotIn("permissions", settings)
