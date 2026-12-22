@@ -1,0 +1,114 @@
+"""The way back of the README ("The checks protect their own files"), pasted as it is written in a scratch home with real git and real chezmoi.
+
+The change lands there as it does here: a commit, a merge "Compose #N" and another commit after it. The files of before the change are made up, or, with
+WAY_BACK_BEFORE=COMMIT, are the ones of that commit; then the test also prints what it saw.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import work_data  # noqa: E402
+
+README = "dot_local/share/agent-harness/README.md.tmpl"
+HOOKS = "dot_local/share/agent-harness/hooks/"
+UNITS = "dot_config/systemd/user/check-files."
+KEEP = (".chezmoiignore", ".chezmoidata.toml", ".chezmoitemplates/", ".texts/", HOOKS, UNITS, README)
+BEFORE = os.environ.get("WAY_BACK_BEFORE")
+
+
+def git_out(*args):
+    return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, check=True).stdout
+
+
+@unittest.skipUnless(shutil.which("chezmoi"), "chezmoi needed")
+class WayBack(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp(prefix="way-back-")).resolve()
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.src, self.hooks = self.home / ".local/share/chezmoi", self.home / ".local/share/agent-harness/hooks"
+        for folder in ("bin", ".local/share/agent-harness", ".config/systemd/user"):
+            (self.home / folder).mkdir(parents=True)
+        (self.home / "bin/systemctl").write_text('#!/bin/sh\necho "$*" >> "$HOME/systemctl.calls"\n')
+        (self.home / "bin/systemctl").chmod(0o755)
+        (self.home / ".config/chezmoi").mkdir(parents=True)
+        (self.home / ".config/chezmoi/chezmoi.yaml").write_text(json.dumps({"data": dict(work_data.data_for("personal"), profile="personal")}))
+        (self.home / ".gitconfig").write_text("[user]\n\tname = test\n\temail = test@localhost\n[init]\n\tdefaultBranch = main\n")
+        self.env = {"HOME": str(self.home), "PATH": "%s:%s" % (self.home / "bin", os.environ["PATH"]), "GIT_CONFIG_NOSYSTEM": "1", "LANG": "C.UTF-8"}
+
+    def shell(self, command):
+        done = subprocess.run(["sh", "-c", command], cwd=self.home, env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, command + "\n" + done.stdout + done.stderr)
+        return done.stdout.strip()
+
+    def git(self, *args):
+        done = subprocess.run(["git", "-C", str(self.src), *args], env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.strip()
+
+    def fill(self, files):
+        for old in self.src.iterdir():
+            if old.name != ".git":
+                shutil.rmtree(old) if old.is_dir() else old.unlink()
+        for name, data in files.items():
+            (self.src / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.src / name).write_bytes(data)
+        self.git("add", "-A")
+
+    def now(self):
+        return {n: (ROOT / n).read_bytes() for n in git_out("ls-files", "-coz", "--exclude-standard").decode().split("\0") if n.startswith(KEEP) and (ROOT / n).is_file()}
+
+    def before(self):
+        if BEFORE:
+            return {n: git_out("show", "%s:%s" % (BEFORE, n)) for n in git_out("ls-tree", "-rz", "--name-only", BEFORE).decode().split("\0") if n.startswith(KEEP)}
+        files = {n: b for n, b in self.now().items() if not n.startswith((HOOKS + "check_files", UNITS))}
+        files[HOOKS + "browse_only.py"] = b"# the rules of before\n"
+        return files
+
+    def installed(self):
+        return {p.name: p.read_bytes() for p in self.hooks.iterdir() if p.is_file()}
+
+    def test_the_pasted_command_brings_the_checks_of_before_back(self):
+        section = (ROOT / README).read_text().split("\n### The checks protect their own files\n")[1].split("\n### ")[0]
+        block, = re.findall(r"```sh\n(.*?)```", section, re.S)
+        number = re.search(r"\^Compose #(\w+)\$", block).group(1)
+        self.src.mkdir(parents=True)
+        self.git("init", "-q")
+        self.fill(self.before())
+        self.git("commit", "-qm", "before")
+        self.shell("chezmoi apply --force ~/.local/share/agent-harness/hooks")
+        before = self.installed()
+        self.git("switch", "-q", "-c", "change")
+        self.fill(self.now())
+        self.git("commit", "-qm", "the change")
+        self.git("switch", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "Compose #" + number, "change")
+        self.git("commit", "-q", "--allow-empty", "-m", "another change")
+        self.shell("chezmoi apply --force ~/.local/share/agent-harness/hooks ~/.config/systemd/user/check-files.service ~/.config/systemd/user/check-files.timer")
+        after = self.installed()
+        self.assertNotEqual(after["browse_only.py"], before["browse_only.py"])
+
+        self.shell(block)
+
+        back = self.installed()
+        self.assertEqual({n: back.get(n) for n in before}, before)
+        left = sorted(set(back) - set(before))
+        self.assertEqual(left, ["check_files.json", "check_files.py", "check_files_watch.py"])
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        look = self.shell("/usr/bin/python3 -I ~/.local/share/agent-harness/hooks/check_files_watch.py")
+        self.assertIn("no longer manages this look; stopping its timer", look)
+        self.assertEqual(self.shell("cat systemctl.calls"), "--user disable --now check-files.timer")
+        if BEFORE:
+            print("\n$ %s\nchanged by the change: %s\nas before %s again: all %d files of the hooks folder\nleft behind: %s\nthe next look: %s\nsystemctl was asked: %s" % (
+                block.strip(), ", ".join(n for n in sorted(before) if before[n] != after[n]), BEFORE[:9], len(before), ", ".join(left), look, self.shell("cat systemctl.calls")))
+
+
+if __name__ == "__main__":
+    unittest.main()

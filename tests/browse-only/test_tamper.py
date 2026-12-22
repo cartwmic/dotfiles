@@ -234,9 +234,9 @@ class TamperCases(HookCase):
         for flags in ("-n", "-E"):
             self.assert_allowed(self.run_command("sed %s 's/a/b/' ~/.claude/settings.json" % flags), flags)
 
-    def test_chezmoi_apply_of_a_live_path_is_refused(self):
-        self.assert_refused(self.run_command("chezmoi apply ~/.claude/settings.json"),
-                            "chezmoi apply")
+    def test_chezmoi_apply_puts_a_file_back_and_is_allowed_and_destroy_is_not(self):
+        self.assert_allowed(self.run_command("chezmoi apply ~/.claude/settings.json"), "an apply installs what is in the dotfiles repo")
+        self.assert_refused(self.run_command("chezmoi destroy ~/.claude/settings.json"), "chezmoi destroy")
 
 
 if __name__ == "__main__":

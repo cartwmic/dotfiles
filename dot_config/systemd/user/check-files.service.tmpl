@@ -1,0 +1,15 @@
+{{- $home := .chezmoi.homeDir | replace "%" "%%" -}}
+# check-files: one look at the files of the safety checks (hooks/check_files_watch.py says what it does). No model. Started by check-files.timer.
+# Personal Linux only (.chezmoiignore). Last lines: journalctl --user -u check-files.
+[Unit]
+Description=check-files (are the files of the safety checks still what chezmoi wrote?)
+
+[Service]
+Type=oneshot
+Nice=10
+# More than two chezmoi calls of 150 s and two sends of 30 s.
+TimeoutStartSec=420
+WorkingDirectory=%h
+# Same PATH as main-audit: a user service has no shell PATH.
+Environment=PATH={{ $home }}/.local/share/gh-wrapper/bin:{{ $home }}/.local/share/op-shim:{{ $home }}/.local/share/mise/shims:{{ $home }}/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -I -X pycache_prefix=/var/empty %h/.local/share/agent-harness/hooks/check_files_watch.py
