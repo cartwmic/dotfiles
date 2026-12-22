@@ -7,8 +7,8 @@ import { appendWorkflowRow, makeAskOwner, readThreadId } from "../../.local/shar
 import { gateSendsOn, processOpenItems } from "../../.local/share/agent-harness/workflow_clients/stalled-items.ts";
 import { scheduleApprovalNow, approvalSkipDetail, stewardHostname, readWatchdogEnv as watchdogEnvFile, isEnvSwitchOff as watchdogCheckOff } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
 import { LOG_PATH, appendWorkflowLog, checkPath, runCommandResult } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
-import type { Candidates } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
-import { candidateCountOf, dropUntold, noteTold, readJsonlRows, scanCandidates as scanSystem, scanThreadsProof as scanProof, judgeQuiet, quietSteps, quietStepOf, watchdogNow, watchdogPaths as resolvePaths, deliverNotice, pendingAsks, trackGatesNow, scanOwnIncompleteApproval, summarizeCandidates, runTriage, runText, noticeCuts } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
+import type { Candidates, MergeFacts, MergeGap } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
+import { candidateCountOf, dropUntold, markMergeGapTold, mergeGapDue, mergeGapLine, noteTold, readJsonlRows, scanCandidates as scanSystem, scanThreadsProof as scanProof, judgeQuiet, quietSteps, quietStepOf, watchdogNow, watchdogPaths as resolvePaths, deliverNotice, pendingAsks, trackGatesNow, scanOwnIncompleteApproval, summarizeCandidates, runTriage, runText, noticeCuts } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
 
 const { workflow, step, every } = T3;
 const SCAN_DETAIL_MAX = 4000;
@@ -88,6 +88,35 @@ async function scanMain(now: number, state: Record<string, string>): Promise<str
   return fresh.concat(await scanMainMerges(now, state));
 }
 
+// How many pull requests are open and not drafts, and when one last merged into main.
+const MERGE_FACTS_QUERY = `query{repository(owner:"cartwmic",name:"dotfiles"){
+  open:pullRequests(states:OPEN,first:100){nodes{isDraft}}
+  merged:pullRequests(states:MERGED,baseRefName:"main",first:20,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{mergedAt}}}}`;
+const MERGE_FACTS_JQ = "{open:([.data.repository.open.nodes[]|select(.isDraft|not)]|length),lastMerge:([.data.repository.merged.nodes[].mergedAt]|max)}";
+
+async function scanMergeGap(now: number, told?: string): Promise<MergeGap | undefined> {
+  if (stewardHostname() !== "omarchy") return undefined; // one host has the owner's GitHub login
+  const gh = async (...args: string[]) => {
+    const result = await runCommandResult("gh", ["api", ...args], { timeout: 30_000, env: { ...process.env, PATH: checkPath() } });
+    if (result.code !== 0) throw Error(result.stderr.trim().split("\n")[0] || `gh exited ${result.code}`);
+    return result.stdout.trim();
+  };
+  try {
+    const facts = JSON.parse(await gh("graphql", "-f", `query=${MERGE_FACTS_QUERY}`, "--jq", MERGE_FACTS_JQ)) as MergeFacts;
+    if (!Number.isFinite(Date.parse(facts.lastMerge))) throw Error("GitHub names no merge into main");
+    if (!mergeGapDue(facts, now, told)) return undefined;
+    const testRun = await gh("repos/cartwmic/dotfiles/actions/runs?per_page=1", "--jq", ".workflow_runs[0].created_at");
+    const actions = readJsonlRows(path.join(path.dirname(LOG_PATH), "../coordinator/actions.jsonl"), 4 * 1024 * 1024);
+    const tries = actions.filter(row => row.repo === "cartwmic/dotfiles" && (row.action === "review" || row.action === "land")).map(row => String(row.ts));
+    const lastTry = [testRun, ...tries].filter(at => Number.isFinite(Date.parse(at))).sort().at(-1) ?? facts.lastMerge;
+    return { line: mergeGapLine(facts, now, lastTry), lastMerge: facts.lastMerge };
+  } catch (err) {
+    // GitHub that cannot be read is already told by the check of main. The next scan tries again.
+    appendWorkflowLog("watchdog-hourly", "unavailable", String((err as Error).message ?? err), { action: "merge-gap" });
+    return undefined;
+  }
+}
+
 function watchdogPaths() {
   return resolvePaths(
     path.join(os.homedir(), ".local/share/coordinator/pane-bin/ledger"),
@@ -100,7 +129,7 @@ function scanThreadsProof(proof: { t3Db: string; alertedPath: string }, now = wa
 }
 
 function scanCandidates(now: number) {
-  return scanSystem(now, watchdogPaths(), scanMain);
+  return scanSystem(now, watchdogPaths(), scanMain, scanMergeGap);
 }
 
 export function onlyLedgerTimeouts(c: Candidates): boolean {
@@ -222,6 +251,7 @@ workflow(
           stuck: Schema.optionalKey(Schema.Array(Schema.String)),
           lostNotices: Schema.optionalKey(Schema.Array(Schema.String)),
           carriedOver: Schema.optionalKey(Schema.Number),
+          mergeGap: Schema.optionalKey(Schema.Struct({ line: Schema.String, lastMerge: Schema.String })),
           // Set when the scan came from scanOwnIncompleteApproval.
           ownApproval: Schema.optionalKey(Schema.Boolean),
           // Added with the thread and steward checks; optional so a run journaled before them still replays.
@@ -286,6 +316,7 @@ workflow(
           cardNoticeFailures: found.cardNoticeFailures,
           noticeCut: noticeCuts(),
           carriedOver: found.carriedOver ?? 0,
+          ...(found.mergeGap ? { mergeGap: found.mergeGap } : {}),
         };
         // Logged here, inside the scan, so a run that later pauses or waits on a question has still left its record. With no candidates the row never says quiet after a failure:
         // a failed read-back gives receipt-unconfirmed (it wins when both counts are set, as in the return below), and a failed send gives notice-unsent. Both totals stay on the row.
@@ -443,6 +474,28 @@ workflow(
     const deterministic = summarizeCandidates(found);
     const actionable = check.candidateCount > 0 && deterministic !== "";
 
+    // The gap between merges is one more line in the stuck-work message, and never a reason for one of the steps below: no model call and no card.
+    const flagStuck = () => step(
+      "flag-stuck-work",
+      { returns: Schema.Struct({ ok: Schema.Boolean }) },
+      Effect.gen(function* () {
+        const gap = check.mergeGap;
+        const lines = gap ? [...found.stuck, gap.line] : found.stuck;
+        const sent = yield* Effect.promise(() => deliverNotice("stuck-work", coordinatorId, stuckNotice(lines), 1, {
+          items: found.stuck,
+          once: gap ? { line: gap.line, rest: found.stuck.length ? stuckNotice(found.stuck) : "" } : undefined,
+          subject: check.ownApproval ? "approval" : undefined,
+          told: (saved) => {
+            dropUntold(saved, { stuck: found.stuck });
+            if (gap) markMergeGapTold(saved, gap);
+          },
+        }));
+        return { ok: sent.ok === true };
+      }),
+    );
+    const coordinatorId = readThreadId().threadId;
+    if (!actionable && check.mergeGap) yield* flagStuck();
+
     // Only a card's own read-back failed (it is not a candidate, so it opens no card about itself). That is still no healthy tick: the row says so, and nothing is triaged or carded.
     // The outcome does not end in "-failed", so the watchdog does not count its own row as a workflow failure.
     if (!actionable && (check.readbackFailures ?? 0) > 0) {
@@ -495,23 +548,8 @@ workflow(
       }),
     );
 
-    const coordinatorId = readThreadId().threadId;
     let flagged = true;
-    if (found.stuck.length > 0) {
-      const flag = yield* step(
-        "flag-stuck-work",
-        { returns: Schema.Struct({ ok: Schema.Boolean }) },
-        Effect.gen(function* () {
-          const sent = yield* Effect.promise(() => deliverNotice("stuck-work", coordinatorId, stuckNotice(found.stuck), 1, {
-            items: found.stuck,
-            subject: check.ownApproval ? "approval" : undefined,
-            told: (saved) => dropUntold(saved, { stuck: found.stuck }),
-          }));
-          return { ok: sent.ok === true };
-        }),
-      );
-      flagged = flag.ok;
-    }
+    if (found.stuck.length > 0 || check.mergeGap) flagged = (yield* flagStuck()).ok;
 
     // The owner gets a card only for main: a merge with no record, a red main, or a main that cannot be read. Everything else is a log row, with the triage verdict on it.
     // Stuck work the Coordinator was not told about still opens the card, so it is not lost.
