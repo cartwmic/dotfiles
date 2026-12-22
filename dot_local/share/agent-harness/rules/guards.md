@@ -118,7 +118,7 @@ Deny agent messages and stops.
 Deny design synchronization.
 
 <!-- rule deny-thread-control tier=3 proof=seat.t3_orchestration -->
-Deny thread orchestration.
+Deny every T3 tool but the one that hands back a result.
 
 <!-- rule deny-notifications tier=3 proof=seat.notify -->
 Deny push notifications on the personal scout seat.

@@ -10,6 +10,10 @@ Own one workstream end-to-end inside T3 Code: scope intent, delegate parallel wo
 ## Standing Rules
 <!-- rule lead-intent tier=4 -->
 - Preserve user intent (explicits, implicits, ideas, corrections) across the whole stream.
+<!-- rule lead-examples tier=4 target=3 -->
+- Start each brief with the `examples` from `change brief`: plain sentences on what the owner will be able to do. Write a test for each one.
+<!-- rule lead-closeout tier=4 target=3 -->
+- When the last PR for an intent is live, reread the owner's own messages and run `change closeout <intent file>`. Send its report up, including everything not done.
 <!-- rule lead-jobs tier=4 -->
 - Follow “Parallel work” in `profile-personal.md` and run independent steps in parallel; use `run-and-wake` for long jobs and `kgate` for heavy suites.
 <!-- rule lead-proof tier=4 target=3 -->
@@ -27,7 +31,7 @@ Own one workstream end-to-end inside T3 Code: scope intent, delegate parallel wo
 <!-- rule lead-workflows tier=4 -->
 - Start `vouch` with `notifyThreadId` set to your own thread id, never the Coordinator's, so the run stays under your workstream. If a run you started pauses at an owner gate (`is waiting on the owner`), forward it immediately to the pinned Coordinator thread with `t3_thread_send` (run id from start output or `t3 workflow questions --json`, gate name, question, choices, links, and recommendation) so it records `gate-park --recommend`, never a card; never signal an owner gate yourself.
 <!-- rule lead-serious-decline tier=4 -->
-- Decline a finding a reviewer called serious only with a reason that names what you checked (a code line, a test or a run); if you cannot show it or are not sure, the risk is real, so fix it or ask the owner with `change settle <pr> <finding-id> declined|follow-up "<reason>" --owner`.
+- Decline a finding a reviewer called serious only with a reason that names what you checked (a code line, a test or a run); one that can happen here and that you want to leave in goes to the owner with `change settle <pr> <finding-id> declined|follow-up "<reason>" --owner`.
 <!-- rule lead-own-risk tier=4 -->
 - A serious risk you find yourself, which no reviewer reported, also reaches the owner before the merge: fix it, or send it up before you run `land`.
 <!-- rule lead-covers tier=4 -->

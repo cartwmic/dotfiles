@@ -16,7 +16,7 @@ const { execFileSync, spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const root = path.resolve(__dirname, "../share/agent-harness");
 const { appendAction, validateAction } = require(root + "/change/actionlog.ts");
-const { authorize, hashIntent, question, verifyIntent } = require(root + "/change/intent.ts");
+const { authorize, checkCloseout, closeoutTemplate, hashIntent, question, verifyIntent } = require(root + "/change/intent.ts");
 const started = Date.now();
 const change_id = randomUUID();
 // Loop Engine also uses this command for its stdin protocol and the steps printed by the provider.
@@ -50,6 +50,52 @@ function workflow(name, key, payload) {
 }
 function write(file, record) {
   fs.writeFileSync(file, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
+}
+function git(...args) {
+  const { error, status, stdout, stderr } = spawnSync("git", args, { encoding: "utf8", maxBuffer: 1 << 26 });
+  if (error || status !== 0) throw Error("git " + args[0] + " failed: " + (error?.message || stderr.trim() || "exit " + status));
+  return stdout;
+}
+const reports = path.join(path.dirname(state), "agent-harness");
+const log = process.env.AGENT_HARNESS_REPORT_LOG || path.join(reports, "agent-reports.jsonl");
+function closed(sha256) {
+  return fs.existsSync(log) && fs.readFileSync(log, "utf8").split("\n").some(line => {
+    try { const row = JSON.parse(line); return row.run === sha256 && row.stage === "closeout"; } catch { return false; }
+  });
+}
+/** One closeout per intent. Its line in the log every repository shares is the single write that closes it, so a run stopped at any point can be
+ * repeated. This process writes the line itself: a helper could outlive it and write after the lock is gone. The lock is a SQLite transaction because
+ * the system drops it when the process dies; a second closeout at the same moment is refused. */
+function closeout(record) {
+  const { repoSlug } = require(root + "/seats/load-bars.ts");
+  const origin = repoSlug(git("remote", "get-url", "origin").trim());
+  if (origin !== record.repo.toLowerCase()) throw Error("This intent is for " + record.repo + " and this checkout is " + origin + ". Run it from a checkout of " + record.repo);
+  const dir = path.join(state, "closeouts");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const { DatabaseSync } = require("node:sqlite");
+  const lock = new DatabaseSync(path.join(dir, "lock"));
+  try { lock.exec("BEGIN EXCLUSIVE"); } catch { throw Error("Another closeout is running. Run this again when it ends"); }
+  try { return fillOrClose(record, path.join(dir, record.sha256 + ".json")); } finally { lock.close(); }
+}
+function fillOrClose(record, file) {
+  if (closed(record.sha256)) throw Error("This intent is already closed out: " + file);
+  if (!fs.existsSync(file)) {
+    write(file, closeoutTemplate(record));
+    console.log("Source: " + record.source + "\nReread the owner's own messages, not a summary. Fill " + file + " and run the command again.");
+    return { template: true, sha256: record.sha256 };
+  }
+  const input = JSON.parse(fs.readFileSync(file, "utf8"));
+  const { notDone, notRun, report } = checkCloseout(record, input, file => git("cat-file", "blob", "origin/main:" + file));
+  const off = path.join(reports, "agent-report.off");
+  if (fs.existsSync(off)) throw Error("The feedback log is switched off, so this is not closed. Remove " + off + " and run this again");
+  const { T3CODE_THREAD_ID, CODEX_THREAD_ID, CLAUDE_CODE_SESSION_ID, COORDINATOR_SEAT } = process.env;
+  fs.mkdirSync(path.dirname(log), { recursive: true });
+  // The same fields as a line from agent-report.
+  fs.appendFileSync(log, JSON.stringify({ ts: new Date().toISOString().slice(0, 19) + "Z", run: record.sha256, stage: "closeout", seat: COORDINATOR_SEAT || "lead",
+    message: record.repo + ": " + input.friction.trim(), session: T3CODE_THREAD_ID || CODEX_THREAD_ID || CLAUDE_CODE_SESSION_ID || null }) + "\n");
+  if (!closed(record.sha256)) throw Error("The feedback log " + log + " did not keep the line, so this is not closed. Run this again");
+  console.log([...report, "Not done: " + notDone + ". Tests named, not run: " + notRun].join("\n"));
+  return { sha256: record.sha256, not_done: notDone, not_run: notRun };
 }
 function here() {
   return run("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner");
@@ -107,20 +153,21 @@ async function settle() {
     record = await addUnlessHeld(record.pr, checked);
     if (!owner && mark !== "fixed" && record.findings.find(item => item.id === id).serious) {
       console.log("The reviewer called " + id + " serious. The reason must name what you checked: a code line, a test or a run. " +
-        "If you cannot show it or are not sure, the risk is real: fix it, or add --owner to ask the owner before the merge.");
+        "If it can happen here and you want to leave it in, add --owner to ask the owner before the merge.");
     }
   } else {
     for (const item of record.findings) {
       const given = record.marks[item.id];
       console.log([item.id, given ? given.mark + (given.reason ? " (" + given.reason + ")" : "") : "NOT MARKED", ...(item.serious ? ["serious"] : []),
-        ...(given?.card ? ["owner card " + given.card] : []), item.key, item.where, item.breaks].filter(Boolean).join(" | "));
+        ...(given?.card ? ["owner card " + given.card] : []), item.key, item.where, item.breaks,
+        item.happens && "occurs when: " + item.happens].filter(Boolean).join(" | "));
     }
     for (const item of misfits(record)) console.log(item.name + " says it does not fit what was approved: " + item.fitsReason);
   }
   const last = record.rounds.at(-1);
   const open = openReasons(record, last.head, last.intent, reviewers);
   console.log(open.length ? "Still open for " + last.head.slice(0, 9) + ": " + open.join("; ") : "The review of " + last.head.slice(0, 9) + " is complete.");
-  return { repo, pr: record.pr, open: open.length, ...(id ? { finding: id, mark, reason, owner } : {}) };
+  return { repo, pr: record.pr, open: open.length, ...(id ? { finding: id, mark, reason, owner, trigger: !!record.findings.find(item => item.id === id).happens } : {}) };
 }
 function main() {
   if (command === "land") return launch();
@@ -143,12 +190,13 @@ function main() {
   if (command === "intent") {
     if (rest.length && (rest.length !== 1 || rest[0] !== "--ask")) throw Error("Use change intent [file] [--ask]");
     if (!fs.existsSync(file)) {
-      write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [] });
-      console.log("Fill " + file + " with the verbatim owner lines. Run change intent " + file + " (add --ask for shared work).");
+      write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [], examples: [""] });
+      console.log("Fill " + file + " with the verbatim owner lines and, in examples, a few plain sentences on what the owner will be able to do. Run change intent " + file + " (add --ask for shared work).");
       return { template: true };
     }
     const record = JSON.parse(fs.readFileSync(file, "utf8"));
     const sha256 = hashIntent(record);
+    if (!record.examples && record.sha256 !== sha256) throw Error('Add examples to ' + file + ': a few plain sentences on what the owner will be able to do, each one something a test can check. Sample:\n  "examples": ["You run undo and the last change is gone from every machine.", "You open the page on your phone and see today\'s runs."]');
     if (record.sha256 !== sha256) record.card = "";
     record.sha256 = sha256;
     if (rest.length) {
@@ -159,8 +207,9 @@ function main() {
     console.log("Intent: " + sha256 + (record.card ? "\nCard: " + record.card : ""));
     return { sha256 };
   }
-  if (!["brief", "verify-intent"].includes(command) || rest.length) throw Error("Use change intent, brief, verify-intent <file>, review <pr>, settle <pr> or replay <id>");
+  if (!["brief", "verify-intent", "closeout"].includes(command) || rest.length) throw Error("Use change intent, brief, verify-intent, closeout <file>, review <pr>, settle <pr> or replay <id>");
   const record = JSON.parse(fs.readFileSync(file, "utf8"));
+  intent = record.sha256;
   verifyIntent(record);
   const { loadBars, resolveBarWithPaths } = require(root + "/seats/load-bars.ts");
   const bar = resolveBarWithPaths(loadBars(), "github.com/" + record.repo, []);
@@ -172,8 +221,10 @@ function main() {
   const dir = path.join(state, "intents");
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   write(path.join(dir, record.sha256 + ".json"), record);
+  if (command === "closeout") return closeout(record);
   if (command === "brief") {
-    console.log([...record.lines, "Exclusions", ...record.exclusions, record.design,
+    const examples = record.examples ? ["What the owner will be able to do. Write a test for each sentence:", ...record.examples, "Owner lines"] : [];
+    console.log([...examples, ...record.lines, "Exclusions", ...record.exclusions, record.design,
       "Run git diff --check and run-and-wake -- kgate -- scripts/test-changed.",
       "Builder: check your diff against each approved line above and fix what does not hold. Then the lead does the same.",
       "Only then run change review <pr>. Mark every finding with change settle <pr> <finding-id> fixed|declined|follow-up, and run change review <pr> again after a fix.",
@@ -184,10 +235,11 @@ function main() {
   console.log("Intent: " + record.sha256);
   return { sha256: record.sha256, card: record.card || null, owner_message: card?.ownerMessage || null };
 }
+let intent;
 (async () => main())().then(done => ({ outcome: "ok", ...done }), err => {
   process.exitCode = 1;
   const reason = err instanceof SyntaxError ? "Invalid JSON" : err.message;
   console.error(reason);
-  return { outcome: "refused", reason };
+  return { outcome: "refused", reason, ...(intent && { sha256: intent }) };
 }).then(result => appendAction({ ts: new Date().toISOString(), duration_ms: Date.now() - started, change_id,
-  action: "change-" + (["intent","brief","verify-intent","replay","land","review","settle"].includes(command) ? command : "usage"), stage: "result", ...result }));
+  action: "change-" + (["intent","brief","verify-intent","closeout","replay","land","review","settle"].includes(command) ? command : "usage"), stage: "result", ...result }));

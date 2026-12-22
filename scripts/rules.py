@@ -122,8 +122,38 @@ def report(rules, coverage):
     return "\n".join(lines)
 
 
+def check_exception(label, seat, server, tool):
+    """The rendered SEAT file blocks SERVER's tools but TOOL, with the one form of PreToolUse hook that is known to.
+
+    One group with one handler and these settings is the only form accepted. Another may block just as well, but whether it does depends on how
+    Claude Code combines groups and reads each setting, so a person should look at it and change this check with it."""
+    if seat.get("disableAllHooks"):
+        raise ValueError(f"{label}: the seat turns hooks off")
+    groups = seat.get("hooks", {}).get("PreToolUse", [])
+    if len(groups) != 1 or len(groups[0]["hooks"]) != 1:
+        raise ValueError(f"{label}: needs one group with one handler")
+    (group,), (handler,) = groups, groups[0]["hooks"]
+    # Compared as text: trying tool names would miss a second one let through.
+    if (found := group.get("matcher")) != (matcher := f"^{server}__(?!{tool}$)"):
+        raise ValueError(f"{label}: the matcher is {found}, not {matcher}")
+    # No other key: `async` and `asyncRewake` run the hook beside the call, and `if` can keep it from running.
+    if handler != {"type": "command", "command": handler.get("command"), "onFailure": "block", "timeout": 10}:
+        raise ValueError(f"{label}: the handler must be a command with onFailure block and a timeout of 10, and nothing else")
+    for helper in (None, "exit 0", "exit 1", "kill -9 $$", "if"):  # the last is one the shell cannot parse
+        with tempfile.TemporaryDirectory() as home:
+            if helper:
+                path = Path(home) / ".local/bin/agent-refuse"
+                path.parent.mkdir(parents=True)
+                path.write_text(f"#!/bin/sh\n{helper}\n")
+                path.chmod(0o755)
+            code = subprocess.run(["/bin/sh", "-c", handler["command"]], input="{}", text=True, capture_output=True, timeout=30,
+                                  env={"PATH": os.environ["PATH"], "HOME": home}).returncode
+            if code != 2:
+                raise ValueError(f"{label}: the hook exits {code}, not 2, when its helper is {helper or 'missing'}")
+
+
 def seat_proofs(policy, seats, profile):
-    """Check both omissions and extra denials against the rendered Claude settings."""
+    """Check omissions, extra denials and the one-tool exceptions against the rendered Claude settings."""
     covered = set()
     for seat, definition in policy["seats"].items():
         classes = set(definition["deny_tool_classes"])
@@ -133,10 +163,15 @@ def seat_proofs(policy, seats, profile):
             classes.update(("user_question", "notify"))
         expected = set()
         for name in classes:
-            tools = policy["tool_classes"][name]["harnesses"]["claude"]
+            tool_class = policy["tool_classes"][name]
+            tools = tool_class["harnesses"]["claude"]
             if not tools:
                 raise ValueError(f"{name}: empty tool class")
-            expected.update(tools)
+            if "except" in tool_class:
+                for server in tools:
+                    check_exception(f"{profile}/{seat}/{name}", seats[seat], server, tool_class["except"])
+            else:
+                expected.update(tools)
         actual = set(seats[seat]["permissions"]["deny"])
         if expected != actual:
             raise ValueError(f"{profile}/{seat}: wrong denials {sorted(expected ^ actual)}")
