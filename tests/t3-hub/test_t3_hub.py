@@ -1317,6 +1317,16 @@ def fleet_env(profile):
     return env
 
 
+def binary_seat_file(env, seat):
+    """Render the work-only planner in its own scratch home. All other probes use personal settings."""
+    path = env.home / f"seat-{seat}.json"
+    if seat == "planner":
+        path.write_text(fleet_chezmoi("axon-work-computer", "cat", "~/.claude/fleet/seat-planner.json"))
+    else:
+        path.write_text(env.render(f"dot_claude/fleet/seat-{seat}.json.tmpl"))
+    return path
+
+
 _FLEET_OUT = {}  # (profile, args) -> chezmoi's stdout in a fleet_env(profile) home
 
 

@@ -19,7 +19,7 @@ import unittest
 from pathlib import Path
 
 from test_fizzy_grove_binary import find_binary
-from test_t3_hub import KEEP, UNUSED_TOOLS, UNUSED_TOOL_SEATS, fleet_env
+from test_t3_hub import KEEP, SCOUT_DENY, UNUSED_TOOLS, UNUSED_TOOL_SEATS, binary_seat_file, fleet_env
 
 LIST_HEAD = "The following skills are available for use with the Skill tool:"
 EVENTS = [("message_start", {"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant", "model": "x", "content": [], "stop_reason": None, "usage": {"input_tokens": 1, "output_tokens": 1}}}),
@@ -89,8 +89,7 @@ class BundledSkillsBinaryTest(unittest.TestCase):
         env = fleet_env("personal")
         try:
             for seat in sorted(KEEP):
-                seat_file = env.home / ("seat-%s.json" % seat)
-                seat_file.write_text(env.render("dot_claude/fleet/seat-%s.json.tmpl" % seat))
+                seat_file = binary_seat_file(env, seat)
                 request = first_request(binary, seat_file)
                 names, workflow_chars = listed_skills(request)
                 # the throwaway HOME has no personal skills, so whatever is listed is a bundled (or built-in) skill
@@ -102,6 +101,9 @@ class BundledSkillsBinaryTest(unittest.TestCase):
                 if seat not in UNUSED_TOOL_SEATS:
                     self.assertIn("workflow-authoring", names, "workflow-authoring must stay listed: without it the Workflow tool carries its whole 20K-char reference (seat %s)" % seat)
                 tools = {t["name"] for t in request["tools"]}
+                if seat == "scout":
+                    self.assertLessEqual(set(SCOUT_DENY), set(json.loads(seat_file.read_text())["permissions"]["deny"]))
+                    self.assertFalse(set(SCOUT_DENY) & tools, "Claude offered a denied tool to the scout")
                 if seat in UNUSED_TOOL_SEATS:
                     self.assertEqual(sorted(tools & UNUSED_TOOLS), [], "seat %s still has tools nobody calls in the first request; the seat file denies them" % seat)
                     if seat == "coordinator":
