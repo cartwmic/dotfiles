@@ -211,6 +211,47 @@ class Rest(Comments):
                 self.assertEqual(self.run_gh(*args, env={}).returncode, 0)
 
 
+class FlagBeforeApi(Comments):
+    """`gh -X GET api user`: gh runs `api` with the flags given before it. A call that can only read passes as it was typed; every other one is refused."""
+    READS = (["-X", "GET", "api", "user"], ["--hostname", "github.com", "api", "user"], ["-XGET", "--hostname=github.com", "api", "user"], ["--method", "head", "api", "user"],
+             ["--jq", ".login", "api", "-X", "GET", "user"], ["-X", "POST", "api", "user", "-X", "GET"], ["--paginate=true", "api", ISSUE_COMMENTS], ["--cache", "1h", "api", "user"])
+
+    def test_a_clear_read_passes_as_it_was_typed_and_is_not_logged_as_a_comment(self):
+        for args in self.READS:
+            with self.subTest(args):
+                self.passed(self.run_gh(*args), args)
+        self.assertEqual(self.policy_log(), [])
+
+    def test_the_rewrite_and_budget_layers_leave_it_alone(self):
+        """gh_rewrite adds `--cache 15s` to an `api` read and gh_budget looks for its --hostname, both only when `api` comes first. The first call shows the rewrite is on."""
+        d = self.home / ".config" / "gh-wrapper"
+        (d / "budget").write_text("on\n")
+        self.assertIn("--cache", self.api_calls(["api", "user"])[-1])
+        for args in self.READS:
+            with self.subTest(args):
+                self.assertEqual(self.api_calls(args), [args])
+
+    def api_calls(self, args):
+        """What reached gh, without the budget layer's own `api rate_limit` read."""
+        done = self.run_gh(*args)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return [c["argv"] for c in self.real_calls() if c["argv"][:2] != ["api", "rate_limit"]]
+
+    def test_a_call_that_may_post_or_cannot_be_read_is_refused(self):
+        body = self.doc({"body": BARE})
+        for lead in (["-X", "GET"], ["--hostname", "github.com"]):
+            for more in (["-X", "POST"], ["--method=PATCH"], ["-f", "body=" + BARE], ["-F", "body=@" + self.body(BARE)], ["--input", body], ["--frobnicate"], ["-X"], ["extra"]):
+                with self.subTest(lead=lead, more=more):
+                    self.refused(self.run_gh(*lead, "api", ISSUE_COMMENTS, *more), "method and path cannot be told", "Put `api` right after `gh`")
+        for args in (["-X", "POST", "api", "user"], ["-f", "body=" + BARE, "api", ISSUE_COMMENTS], ["--input", body, "api", ISSUE_COMMENTS], ["--frobnicate", "x", "api", "user"],
+                     ["--frobnicate=x", "api", "user"], ["-X", "GET", "--frobnicate", "x", "api", "user"], ["-X", "api", "api", "user"], ["-X", "GET", "api"],
+                     ["--hostname", "github.com", "api", "graphql", "-f", "query=" + mutation("addComment")], ["--hostname", "github.com", "api", "graphql", "-f", "query={ viewer { login } }"],
+                     ["-X", "GET", "api", "/GraphQL?query=x"]):
+            with self.subTest(args):
+                self.refused(self.run_gh(*args), "method and path cannot be told", "Put `api` right after `gh`")
+                self.assertEqual(self.last(), ("agent-header", "refused", "unreadable-call", True))
+
+
 class GraphQL(Comments):
     def graphql(self, query, *more):
         return ["api", "graphql", "-f", "query=" + query, *more]

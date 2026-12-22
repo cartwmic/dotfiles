@@ -690,20 +690,32 @@ def leading_flags(args):
 
 
 def flags_then_api(args):
-    """True for `gh <flags> api ...`. gh skips the flags before the group: one without `=` takes the next word with it, except `--help` and a cluster of switches."""
+    """The arguments `api` gets in `gh <flags> api ...`, the leading flags first, as gh passes them on; None for another call. gh skips the flags before the group: one
+    without `=` takes the next word with it, except `--help` and a cluster of switches."""
     i = 0
     while i < len(args) and args[i].startswith("-") and args[i] not in ("-", "--", "--help"):
         a = args[i]
         i += 1 if "=" in a or (not a.startswith("--") and len(a) > 2) else 2
-    return args[i:i + 1] == ["api"]
+    return args[:i] + args[i + 1:] if args[i:i + 1] == ["api"] else None
+
+
+def clear_read(args):
+    """True when a call with these `gh api` arguments can only read: every flag is in the table, the method is GET or HEAD, and there is one endpoint and no field or
+    --input. A GraphQL call never is: gh sends it as a POST, and only its query says what it does."""
+    read = parse_flags(args, "api", "")
+    method, endpoint, fields, inputs, _, _, unknown, missing = read_api(read)
+    return (unknown is None and missing is None and (method or "GET").upper() in ("GET", "HEAD") and len(read[1]) == 1 and not fields and not inputs
+            and endpoint_path(endpoint).partition("?")[0].lower() not in ("graphql", "api/graphql"))
 
 
 def rule_command(args):
     """(command name, the arguments with the group first and the leading flags after it, parsed or not) of a call whose first argument is a flag, when it is one of
     RULE_COMMANDS: read exactly when the leading flags are clear, else guessed from the words of the call and left unparsed, so a layer refuses it. None otherwise.
-    `gh -X POST api ...` is `api`, always left unparsed: gh_rewrite edits an `api` call by position, which holds only when `api` comes first."""
-    if flags_then_api(args):
-        return "api", args, False
+    `gh -X POST api ...` is `api`, always left unparsed: gh_rewrite edits an `api` call by position, which holds only when `api` comes first. For the same reason a
+    clear read in this form (`gh -X GET api user`) is None and not `api`: no layer edits or refuses it, and gh gets it as it was typed."""
+    api = flags_then_api(args)
+    if api is not None:
+        return None if clear_read(api) else ("api", args, False)
     read = leading_flags(args)
     if read:
         lead, rest = read
