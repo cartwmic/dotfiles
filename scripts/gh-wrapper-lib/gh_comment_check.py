@@ -115,8 +115,8 @@ def put(doc, key, val):
         doc[names[-1]] = val
 
 
-def sent_documents(flags, endpoint):
-    """What the call sends, as dicts: the fields, each --input file, and the query string. gh applies raw fields first, then typed ones, and the last value of a key stays."""
+def sent_parts(flags, endpoint):
+    """What the call sends: (the fields, the query string, [each --input file]), all dicts. gh itself refuses a field given twice."""
     fields, query = {}, {}
     for name in ("raw-field", "field"):
         for kv in gh_policy.values(flags, name):
@@ -124,7 +124,7 @@ def sent_documents(flags, endpoint):
             put(fields, key, FileValue(val[1:]) if name == "field" and val.startswith("@") else val)
     for key, val in parse_qsl(endpoint.partition("?")[2], keep_blank_values=True):
         put(query, key, val)
-    documents = [fields, query]
+    documents = []
     for path in gh_policy.values(flags, "input"):
         try:
             document = json.loads(file_text("api", path))
@@ -133,7 +133,12 @@ def sent_documents(flags, endpoint):
         if not isinstance(document, dict):
             raise Unreadable("api", "unreadable-text", "its --input file is not a JSON object")
         documents.append(document)
-    return [d for d in documents if d]
+    return fields, query, documents
+
+
+def sent_documents(flags, endpoint):
+    fields, query, inputs = sent_parts(flags, endpoint)
+    return [d for d in (fields, query, *inputs) if d]
 
 
 def as_text(kind, val):
@@ -298,6 +303,8 @@ class Reader:
             if kind != "word":
                 raise ValueError("not a name")
             self.take(":")
+            if name in found:      # GitHub decides which of the two counts, or refuses both
+                raise ValueError("a name given twice")
             found[name] = self.value()
         self.take(CLOSES[opener])
         return found
@@ -341,32 +348,45 @@ def filled(val, variables):
     return val
 
 
-def graphql_posts(flags, endpoint):
+def graphql_sent(method, flags, endpoint):
+    """[(document, the variables GitHub reads with it)], one for each place the call gives GraphQL in.
+
+    Only for the endpoint `graphql`, spelled so, does gh move every field but `query` and `operationName` under `variables`: `-f variables[body]=x` is then part of a
+    variable that is itself named `variables`. For another spelling (`/graphql`, a full URL) it sends the fields as they are, and there, as in an --input file and the
+    query string, the variables are what `variables` holds."""
+    fields, query, inputs = sent_parts(flags, endpoint)
+    sent = [(d, d.get("variables")) for d in (query, *inputs) if d]
+    if fields and endpoint == "graphql" and method != "GET" and not inputs:
+        sent.append((fields, {name: val for name, val in fields.items() if name not in ("query", "operationName")}))
+    elif fields:
+        sent.append((fields, fields.get("variables")))
+    return sent
+
+
+def graphql_posts(method, flags, endpoint):
     try:
-        documents = sent_documents(flags, endpoint)
-        texts = [as_text("api", d["query"]) for d in documents if d.get("query") is not None]
+        sent = graphql_sent(method, flags, endpoint)
+        texts = [as_text("api", document["query"]) for document, _ in sent if document.get("query") is not None]
     except Unreadable:
-        documents = texts = [""]
-    if not documents:
+        sent = texts = [""]
+    if not sent:
         return []      # nothing is sent, so nothing runs
     if not texts or not all(text.strip() for text in texts):
         raise no_call("the GraphQL operation cannot be told: its query is missing or cannot be read before gh runs. Give it with `-f query='...'` or `-F query=@FILE`")
-    variables = {}
-    for document in documents:
-        inner = document.get("variables")
-        for source in (document, inner if isinstance(inner, dict) else {}):
-            variables.update(source)
+    if not any(re.search(r"\bmutation\b", text) for text in texts):
+        return []      # no document runs a mutation without this word
+    if len(sent) > 1:
+        raise no_call("the GraphQL operation cannot be told: the call gives it in more than one place, and nothing here says which one GitHub reads. "
+                      "Give the query and its variables all as fields, or all in one --input file")
+    variables = sent[0][1] if isinstance(sent[0][1], dict) else {}
+    try:
+        fields = Reader(texts[0]).mutation_fields()
+    except ValueError:
+        raise no_call("the GraphQL operation cannot be told from its query text. Name each mutation as a plain field, without a fragment, and each argument once")
     found = []
-    for text in texts:
-        if not re.search(r"\bmutation\b", text):
-            continue      # no document runs a mutation without this word
-        try:
-            fields = Reader(text).mutation_fields()
-        except ValueError:
-            raise no_call("the GraphQL operation cannot be told from its query text. Name each mutation as a plain field, without a fragment")
-        for name, arguments in fields:
-            if name in MUTATIONS:
-                found += mutation_posts(MUTATIONS[name], filled(arguments, variables).get("input", UNKNOWN))
+    for name, arguments in fields:
+        if name in MUTATIONS:
+            found += mutation_posts(MUTATIONS[name], filled(arguments, variables).get("input", UNKNOWN))
     return found
 
 
@@ -387,9 +407,10 @@ def api_posts(call):
     flags, positionals = call.parsed
     endpoint = positionals[0] if positionals else ""
     path = rest_path(endpoint)
-    if path in ("graphql", "api/graphql"):
-        return graphql_posts(flags, endpoint)
-    return rest_posts(call.klass.split(" ")[1], path, flags, endpoint)
+    method = call.klass.split(" ")[1]
+    if path.lower() in ("graphql", "api/graphql"):
+        return graphql_posts(method, flags, endpoint)
+    return rest_posts(method, path, flags, endpoint)
 
 
 def posts(call):

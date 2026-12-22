@@ -108,6 +108,17 @@ class CommandLine(Comments):
                 self.passed(self.run_gh(*args), args)
         self.assertEqual(self.policy_log(), [])
 
+    def test_help_passes_on_every_covered_command_and_help_switched_off_is_a_post(self):
+        for args in (["pr", "comment"], ["issue", "comment"], ["pr", "review"], ["pr", "close"], ["pr", "reopen"], ["issue", "close"], ["issue", "reopen"], ["api", ISSUE_COMMENTS]):
+            text = ["-f", "body=" + BARE] if args[0] == "api" else ["5", "--comment", BARE] if args[1] in ("close", "reopen") and args != ["issue", "close"] else \
+                ["5", "--reason", "not planned", "--comment", BARE] if args[1] == "close" else ["5", "--body", BARE]
+            for asked in (["-h"], ["--help"], [*text, "-h"], [*text, "--help=false", "--help"]):
+                with self.subTest(args=args, asked=asked):
+                    self.passed(self.run_gh(*args, *asked), [*args, *asked])
+            for off in (["--help=false"], ["-h=false"], ["--help", "--help=0"]):
+                with self.subTest(args=args, off=off):
+                    self.refused(self.run_gh(*args, *text, *off))
+
     def test_text_the_wrapper_cannot_read_is_refused_and_standard_input_is_left_alone(self):
         fifo = str(self.files / "fifo")
         os.mkfifo(fifo)      # opening it would hang: nothing writes to it
@@ -245,6 +256,42 @@ class GraphQL(Comments):
                      self.graphql(mutation("addComment", args="")), self.graphql("mutation { addComment { id } }")):
             with self.subTest(args):
                 self.refused(self.run_gh(*args), "-F body=@FILE")
+
+    def test_a_variable_is_read_from_where_gh_puts_it(self):
+        """For the endpoint `graphql` gh puts every field but query and operationName under `variables`, so `variables[body]` is part of a variable named `variables`.
+        For any other spelling of the endpoint, and in an --input file, `variables` is the object that holds them."""
+        two = "mutation($body: String!, $variables: X!) { a: addComment(input: {subjectId: \"I\", body: $body}) { id } b: addComment(input: $variables) { id } }"
+        for body, inner in ((BARE, GOOD), (GOOD, BARE)):
+            with self.subTest(body=body):
+                self.refused(self.run_gh(*self.graphql(two, "-f", "body=" + body, "-F", "variables[body]=@" + self.body(inner), "-f", "variables[subjectId]=I")), TOOL)
+        args = self.graphql(two, "-f", "body=" + GOOD, "-f", "variables[body]=" + GOOD)
+        self.passed(self.run_gh(*args), args)
+        one = mutation("addComment", "body: $body")
+        self.refused(self.run_gh(*self.graphql(one, "-f", "body=" + BARE, "-f", "variables[body]=" + GOOD)), TOOL)
+        for endpoint in ("/graphql", "graphql?x=1", "https://api.github.com/graphql", "GraphQL"):
+            with self.subTest(endpoint):
+                for more in (["-f", "variables[body]=" + BARE], ["-f", "body=" + GOOD], ["-f", "body=" + GOOD, "-f", "variables[body]=" + BARE]):
+                    self.refused(self.run_gh("api", endpoint, "-f", "query=" + one, *more))
+        args = ["api", "/graphql", "-f", "query=" + one, "-f", "variables[body]=" + GOOD]
+        self.passed(self.run_gh(*args), args)
+        self.refused(self.run_gh(*self.graphql(mutation("addComment", "body: $operationName"), "-f", "operationName=" + GOOD)), TOOL)      # gh sends it, but not as a variable
+
+    def test_a_mutation_given_in_more_than_one_place_is_refused_and_a_read_is_not(self):
+        one = mutation("addComment", "body: $body")
+        good = self.doc({"query": one, "variables": {"body": GOOD}})
+        self.assertEqual(self.run_gh("api", "graphql", "--input", good).returncode, 0)
+        for args in (["graphql", "--input", good, "-f", "body=" + GOOD], ["graphql", "--input", good, "--input", good], ["graphql?body=x", "-f", "query=" + one, "-f", "variables[body]=" + GOOD]):
+            with self.subTest(args):
+                self.refused(self.run_gh("api", *args), "more than one place")
+        args = ["api", "graphql?x=1", "-f", "query={ viewer { login } }"]
+        self.passed(self.run_gh(*args), args)
+
+    def test_a_name_given_twice_in_a_mutation_is_refused(self):
+        for given in ("input: {body: %s, body: %s}", "input: {body: %s}, input: {body: %s}"):
+            for texts in ((BARE, GOOD), (GOOD, BARE)):
+                with self.subTest(given=given, texts=texts):
+                    query = "mutation { addComment(%s) { id } }" % (given % tuple(json.dumps(t) for t in texts))
+                    self.refused(self.run_gh(*self.graphql(query)), "GraphQL operation cannot be told")
 
     def test_every_mutation_of_a_document_counts(self):
         query = 'mutation A { a: resolveReviewThread(input: {threadId: "T"}) @include(if: true) { thread { id } } b: addComment(input: {subjectId: "I", body: "%s"}) { id } }' % "bare"
