@@ -80,6 +80,7 @@ class ReadingReviewSkillTests(unittest.TestCase):
         bullets = [b for b in re.split(r"\n(?=- )", text) if re.search(r"reading.review", b, re.I)]
         self.assertEqual(len(bullets), 1, bullets)  # a second bullet could contradict the pointer
         self.assertIn("“Who runs it” in `~/.local/share/agent-harness/canonical/skills/reading-review/SKILL.md`", bullets[0])
+        self.assertIn("Pi and Cursor launch their own way.", bullets[0])  # the skill gives its instance rule with no harness limit
 
 
 if __name__ == "__main__":
