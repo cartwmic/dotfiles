@@ -470,7 +470,7 @@ class PlanRecordOnTheCard(Base):
                 self.refused(self.PLAN, fault, planRecord=str(fx.record(self.tmp / f"plan-{n}", **change)))
         self.refused(self.PLAN, "the record cannot be read", planRecord=str(self.tmp / "gone.json"))
         self.assertEqual(self.last()["plan_record"], str(self.tmp / "gone.json"))
-        self.refused(self.PLAN, "the record cannot be read", planRecord="--help")
+        self.refused(self.PLAN, "the record cannot be read", planRecord="--caller")
         self.env["T3CODE_HOME"] = str(self.tmp / "nowhere")
         self.refused(self.PLAN, "no T3 store", planRecord=str(fx.record(self.tmp / "plan")))
         self.env["PLAN_RECORD_BIN"] = str(self.tmp / "missing")
@@ -541,7 +541,7 @@ class PlanRecordOnTheCard(Base):
                                     {"decision": "The report on last week is done. Is it good enough to close?", "choices": ["approve", "keep-open"], "links": [{**page, "label": "Report"}]},
                                     {"decision": "Approve the wording of the design-principles rule?", "choices": ["approve", "revise"], "links": [{**page, "label": "Rule"}]},
                                     {"decision": "Merge PR 12?", "choices": ["merge", "hold"], "links": [{**page, "label": "Plan"}]},
-                                    {"choices": [{"label": "later"}, {"value": None}], "links": [page, "x"]})):
+                                    {"choices": ["later"], "links": [page, "x"]})):
             with self.subTest(card=n):
                 card = {**PAYLOAD, "recommendation": "", **change}
                 r = self.open(card)
