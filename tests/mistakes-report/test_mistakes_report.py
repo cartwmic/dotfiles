@@ -329,6 +329,11 @@ class ToolErrorTest(Base):
         self.assertEqual(sorted((t, m.split(":")[0]) for _, t, m in failures),
                          [("Bash", "Exit code 1"), ("Bash", "PreToolUse"), ("Bash", "PreToolUse"), ("bash", "Error")])   # t1 once, not twice; the decoy and the success not at all
 
+    def test_a_session_file_that_is_gone_when_it_is_opened_is_skipped(self):
+        (self.sessions / "p/gone.jsonl").symlink_to(self.sessions / "deleted")      # listed, but opening it finds no file
+        _, stats = mr.scan_tool_errors(str(self.sessions))
+        self.assertEqual((stats["files"], stats["results"]), (2, 5))
+
     def test_the_table_groups_by_tool_and_error_start_and_sets_exit_codes_aside(self):
         r = self.run_at(NOW)["model"]
         rows = {(x["tool"]): x for x in r["tools"]}

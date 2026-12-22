@@ -108,8 +108,12 @@ def scan_tool_errors(sessions_dir):
     A result counts once per tool_use_id: the files repeat records per content block and hold copies of resumed sessions."""
     tools, results, files = {}, {}, 0
     for path in glob.glob(os.path.join(sessions_dir, "**", "*.jsonl"), recursive=True):
+        try:
+            fh = open(path, errors="replace")
+        except FileNotFoundError:         # a session file can be deleted while the scan runs
+            continue
         files += 1
-        with open(path, errors="replace") as fh:
+        with fh:
             for line in fh:
                 if '"tool_use"' not in line and '"tool_result"' not in line:
                     continue
