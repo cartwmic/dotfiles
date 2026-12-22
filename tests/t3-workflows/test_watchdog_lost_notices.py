@@ -169,6 +169,35 @@ oneCard('a stop before the card', await scan(), 'run change f0e1d2c3 is failed')
 await quiet('after the card');
 """)
 
+    def test_a_scan_that_stops_after_a_first_liveness_notice_does_not_tell_it_again(self):
+        scenario("lost-first-liveness", r"""
+idleOwner('thing-one');
+// Every state file the scan leaves, in order: the first with a delivery record is the one written right after the send.
+const written = [], rename = fs.renameSync;
+fs.renameSync = (from, to) => { rename(from, to); if (to === stateFile) written.push(fs.readFileSync(stateFile, 'utf8')); };
+oneMessage('the first notice', await scan(), 'thing-one');
+fs.renameSync = rename;
+same(written.length > 1, true, 'the scan writes again after the send');
+fs.writeFileSync(stateFile, written.find(text => JSON.parse(text).deliveries.length > 0));
+await quiet('a stop just after the send', 1);
+""")
+
+    def test_a_failure_is_known_by_what_it_is(self):
+        scenario("failure-key", r"""
+const {failureKey} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const lost = {workflow:'change', stage:'ask-owner', outcome:'notify-failed', run:'run-one', ask:'approve-plan', detail:'connection refused'};
+const other = {workflow:'change', stage:'end', outcome:'turn-failed', run:'run-one', detail:'one'};
+const clear = {workflow:'coordinator-clear', stage:'end', outcome:'coordinator-clear-stalled-failed', detail:'3 skips'};
+for (const [what, row, change, alike] of [
+  ['one question whose error text changes', lost, {detail:'timed out'}, true],
+  ['two questions of one run', lost, {ask:'approve-merge'}, false],
+  ['one question of two runs', lost, {run:'run-two'}, false],
+  ['one failure of two runs', other, {run:'run-two'}, true],
+  ['two failures of one run', other, {detail:'two'}, false],
+  ['a stuck clear with another count', clear, {detail:'4 skips'}, true],
+]) same(failureKey(row) === failureKey({...row, ...change}), alike, what);
+""")
+
     def test_a_watchdog_that_may_not_run_still_follows_up_its_own_notice(self):
         scenario("lost-own-approval", r"""
 const cfgApprovalsFile = path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml');

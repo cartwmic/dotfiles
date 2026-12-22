@@ -299,10 +299,10 @@ const isLostNotice = (row: Record<string, unknown>): boolean => row.outcome === 
 const CLEAR_STALLED = "coordinator-clear-stalled-failed";
 // What makes two failure rows the same failure: workflow, stage, outcome and detail, with no time and no run. A row with no detail therefore matches every run of that workflow with the same stage and outcome.
 // Two kinds are told to the Coordinator and have a name that lasts, so their detail (an error text, a count) is left out: a lost notice is its run and question, since each run waits on its own; a stuck clear is one thing.
-const failureKey = (row: Record<string, unknown>): string => {
+export function failureKey(row: Record<string, unknown>): string {
   const what = isLostNotice(row) ? `${row.run ?? ""}|${row["ask"] ?? ""}` : row.outcome === CLEAR_STALLED ? "" : row.detail ?? "";
   return `${row.workflow ?? ""}|${row.stage ?? ""}|${row.outcome ?? ""}|${what}`;
-};
+}
 // With `once`, a row already counted by an earlier scan (its key is in `alerted.rows`) is skipped, so the overlap between two scans does not count it twice.
 function scanJsonl(file: string, cutoff: number, isCandidate: (row: Record<string, unknown>) => boolean, describe: (row: Record<string, unknown>) => string, once?: { alerted: Alerted; prefix: string; repeatKey?: (row: Record<string, unknown>) => string }): { count: number; details: string[]; failureIds: string[] } {
   let count = 0;
@@ -1418,14 +1418,17 @@ async function ledgerWorkstreamsSource(ledgerBin: string): Promise<{ rows?: unkn
 
 
 // Reads T3's database read-only, because `thread show` failed or timed out in many scans and a thread that cannot be read is never flagged. Falls back to `thread show` only when sqlite3 or the database is absent: live when it has an active run, background tasks, a blocked thread wait or a pending request. A thread that is gone (the CLI says "is no longer available", as the scratch probe showed) is "missing", which counts toward the flag.
+// T3 keeps a helper "running" until its result reaches the parent, also when that never happens. So a helper counts only while its own thread has an open run; the item of type "subagent" repeats that record and is not read.
 async function threadLiveState({ sqliteBin, t3Db, t3Bin }: Pick<ReturnType<typeof watchdogPaths>, "sqliteBin" | "t3Db" | "t3Bin">, id: string): Promise<"live" | "idle" | "missing" | "timeout"> {
   const bin = findOnPath(sqliteBin);
   if (bin && fs.existsSync(t3Db)) {
     const [row] = await sqliteRows(bin, t3Db, `
       SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents s
-                     WHERE s.thread_id = t.thread_id AND s.status = 'running')
+                     WHERE s.thread_id = t.thread_id AND s.status = 'running'
+                       AND (s.child_thread_id IS NULL OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r
+                                                                 WHERE r.thread_id = s.child_thread_id AND ${OPEN_RUN_SQL})))
           OR EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items i
-                     WHERE i.thread_id = t.thread_id AND i.type IN ('command_execution','dynamic_tool','subagent')
+                     WHERE i.thread_id = t.thread_id AND i.type IN ('command_execution','dynamic_tool')
                        AND i.status IN ('pending','running','waiting'))
           OR EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_threads w
                      WHERE w.provider_thread_id = t.active_provider_thread_id
@@ -1654,11 +1657,11 @@ async function readbackOnce(t3Bin: string, d: DeliveryRecord): Promise<"confirme
   return "incomplete";
 }
 
-// Read-modify-write of the delivery list in watchdog-alerted.json. Records older than a day are dropped unless still pending.
-function mutateDeliveries(file: string, fn: (list: DeliveryRecord[]) => void): void {
+// Read-modify-write of the delivery list in watchdog-alerted.json. `fn` also gets the saved state, for a mark that must be saved together with its delivery record. Records older than a day are dropped unless still pending.
+function mutateDeliveries(file: string, fn: (list: DeliveryRecord[], saved: Alerted) => void): void {
   const alerted = readAlerted(file);
   const list = alerted.deliveries ?? [];
-  fn(list);
+  fn(list, alerted);
   const now = watchdogNow();
   alerted.deliveries = list.filter((d) => d.outcome === "pending" || now - d.sentAt < DELIVERY_KEEP_MS);
   writeAlerted(file, alerted);
@@ -1764,7 +1767,7 @@ function anchoredRunner(t3Bin: string, dest: string, attempt: number, readAnchor
 const WATCHDOG_KINDS = new Set(["watchdog-alert", "stuck-work", "liveness", "quiet", "main-escalation", "open-items"]);
 
 // Every send is saved (a failed one at once, counted once by sweepDeliveries). `extra.items` names the flags or items the notice is about.
-async function deliverNotice(kind: string, dest: string, text: string, attempt = 1, extra: { items?: string[]; repeats?: string } = {}): Promise<SendResult> {
+async function deliverNotice(kind: string, dest: string, text: string, attempt = 1, extra: { items?: string[]; repeats?: string; told?: (saved: Alerted) => void } = {}): Promise<SendResult> {
   const p = commonPaths();
   const readback = !watchdogCheckOff("STEWARD_WATCHDOG_READBACK");
   const w130 = WATCHDOG_KINDS.has(kind); // only Watchdog's own kinds read back a 130 exit
@@ -1820,7 +1823,8 @@ async function deliverNotice(kind: string, dest: string, text: string, attempt =
   // A confirmed send is a delivered send: no failure, and the card has no NOT NOTIFIED prefix. The underlying flag is not cleared here.
   const res: SendResult = confirmed ? { ...sent, ok: true, detail: "t3 exit 130; delivery confirmed by read-back" } : sent;
   const outcome: DeliveryRecord["outcome"] = confirmed ? "confirmed" : !res.ok ? "not-sent" : localReadback ? "pending" : "sent";
-  mutateDeliveries(p.alertedPath, (list) => {
+  mutateDeliveries(p.alertedPath, (list, saved) => {
+    if (res.ok) extra.told?.(saved);
     if (res.ok && extra.repeats !== undefined) settle(list, [extra.repeats], "readback-failed");
     list.push({ kind, dest: landed, marker, sentAt, attempt, outcome, anchor: anchorKind, anchorRunId, anchorSha, body: outcome === "pending" && attempt === 1 && kind !== "watchdog-alert" ? text : "", noticeCut, fullPath, counted: !inScan, cutCounted: false, items: extra.items ?? [], route: res.route, ...(exit130 ? { exitCode: 130, readback: rb } : {}) });
   });
@@ -1982,7 +1986,14 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
         // One Coordinator notice per scan for the new or changed flags, each named with its reason. Each was marked when attempted (ledgerLiveness), so an unchanged tick sends nothing.
         if (live.fresh.length > 0) {
           const lines = live.fresh.map((id) => `- ${id}: ${freshWhy.get(id) ?? ""}`);
-          const sent = await deliverNotice("liveness", coordinatorNow, `Watchdog liveness: ${live.fresh.length} new or changed flag(s).\n${lines.join("\n")}\nNothing was restarted, answered or sent to a busy owner.`, 1, { items: live.fresh });
+          // Saved with the delivery record, so a scan that stops after the send does not tell the same flags again as a second first notice.
+          const told = (saved: Alerted) => {
+            for (const id of live.fresh) {
+              saved.liveness[id] = alerted.liveness[id];
+              saved.liveSince[id] = alerted.liveSince[id];
+            }
+          };
+          const sent = await deliverNotice("liveness", coordinatorNow, `Watchdog liveness: ${live.fresh.length} new or changed flag(s).\n${lines.join("\n")}\nNothing was restarted, answered or sent to a busy owner.`, 1, { items: live.fresh, told });
           if (!sent.ok) noteLostNotice(found, "liveness", live.fresh);
         }
         if (!asksRead.failed && !gates.error) unresolved = new Set([...live.open, ...live.unknown]);

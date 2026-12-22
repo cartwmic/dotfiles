@@ -258,10 +258,10 @@ runScenario(async () => {
   const {threadLiveState} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
   const db = path.join(tmpRoot, 'ledger #1?.sqlite');
   const openRuns = ['running','queued','starting','preparing','waiting'];
-  const activeItems = ['command_execution','dynamic_tool','subagent'].flatMap(type =>
+  const activeItems = ['command_execution','dynamic_tool'].flatMap(type =>
     ['pending','running','waiting'].map(status => ({thread:type+'-'+status, type, status})));
-  const live = [...openRuns, ...activeItems.map(i => i.thread), 'child','link','ask','background','watching'];
-  const idle = ['done','finished-running','empty','settled-link','unrelated','background-done','old-session','watch-ended'];
+  const live = [...openRuns, ...activeItems.map(i => i.thread), 'child','child-less','link','ask','background','watching'];
+  const idle = ['done','finished-running','empty','settled-link','unrelated','background-done','old-session','watch-ended','left-over'];
   const more = {watching:{payload:{pullRequests:[{number:1},{number:2, watch:{passed:false}}]}},
     'watch-ended':{payload:{pullRequests:[{number:1, watch:null, endedWatch:{passed:true}}]}}};
   makeT3Db(db, {
@@ -271,11 +271,15 @@ runScenario(async () => {
       {id:'finished', thread:'finished-running', status:'running', done:true},
       {id:'done', thread:'done', status:'completed', done:true},
       {id:'gone', thread:'gone', status:'running'},
+      {id:'helper-busy', thread:'helper-busy', status:'running'},
+      {id:'helper-done', thread:'helper-done', status:'completed', done:true},
     ],
     requests: [{thread:'ask', status:'pending'}, {thread:'done', status:'answered'}],
     sqlFile: 'ledger-live-sessions.sql',
     subagents: [
-      {id:'active', thread:'child', status:'running'},
+      {id:'active', thread:'child', child:'helper-busy', status:'running'},
+      {id:'native', thread:'child-less', child:null, status:'running'},
+      {id:'left-over', thread:'left-over', child:'helper-done', status:'running'},   // its helper finished, but T3 still says "running"
       {id:'inactive', thread:'done', status:'idle'},
     ],
     items: [
@@ -283,6 +287,7 @@ runScenario(async () => {
       {thread:'link', type:'link_request', status:'waiting'},
       {thread:'settled-link', type:'link_request', status:'completed'},
       {thread:'unrelated', type:'message', status:'waiting'},
+      {thread:'left-over', type:'subagent', status:'running'},
       ...['command_execution','dynamic_tool','subagent'].map(type => ({thread:'done', type, status:'completed'})),
     ],
   });
@@ -383,21 +388,29 @@ setSendMode('ok');
 reset();
 setSendMode('ok');
 process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
-await runAsync(WD, {});
-const {stuck, ...old} = script.journal['scan-recent-logs'];
-// What a run waiting since before the change has in its journal: a vague fault, no stuck list, its notice sent and its card open.
-script.replayJournal = {'scan-recent-logs': {...old, candidateCount:1, workflowFailures:1, details:'change end turn-failed'}};
+// What the workflow before this change (main at 7bfc41f48) recorded for one failed turn, up to its open card. Recorded by running that code on this same bench.
+const zero = Object.fromEntries(['errorsLastHour','crashedRuns','notifyFailures','traceErrors','planeSyncFailures','planeSyncStale','linksExpiring','missedWakes','incompleteApprovals','stalledThreads','threadCheckFailures','orphanSubagents',
+  'stewardFaults','mainAlerts','sourceErrors','ledgerTimeouts','livenessSources','livenessItems','livenessFlagged','readbackFailures','cardReadbackFailures','cardNoticeFailures','noticeCut'].map(k => [k, 0]));
+script.replayJournal = {
+  'scan-recent-logs': {...zero, enabled:true, workflowFailures:1, candidateCount:1, sourceStatus:'ledger=missing', details:'change end turn-failed',
+    failureIds:['6637cc58ab32e8f79b0c73de5d2a3ef1a51a1e0524a7c296b6a5fe1dcba4ecd4'], quietItems:[], gates:{ran:true, ok:false, trackedAt:'2026-12-22T15:45:10.770Z', waitingThreads:[]}},
+  'process-open-items': {ok:true, detail:'', tracked:0, sent:0, carded:0, cleared:0},
+  'semantic-triage': {ok:true, severity:'warn', summary:'1 workflow failure in the latest watchdog scan', action:'investigate', detail:''},
+  'resolve-thread': {ok:true, threadId:'coord-thread', source:'env'},
+  'notify-coordinator-card': {ok:true},
+  'notify-watchdog-alert': {notified:false, startedAtMs:1797954310914, reason:'', mover:'owner'},
+};
+const sent = sends().length;
 script.suspendAt = name => name === 'watchdog-alert';
 const waiting = await runUntilSuspended(WD, {});
 same(waiting.suspended, true, 'the old card is open');
 const card = script.openCards[0];
+same([card.opts.title, card.opts.data.fingerprint], ['Watchdog [warn, suggests investigate]: 1 workflow failure in the latest watchdog scan', '604299d8a737886cd666c3127da6850e734c59cf84cfec956304d4eb3f882dad'], 'the same card as before the change');
 same(card.opts.choices.map(c => c.value), ['ack','investigate','disable-all'], 'the answers a waiting card was opened with');
-const before = sends().length;
 script.suspendAt = null;
-script.replayJournal = {...script.replayJournal, ...script.journal};
 const {result} = await runAsync(WD, {}, waiting.runId);
 same(result.outcome, 'alerted:ack', 'the answer still ends the run');
-same(sends().length-before, 0, 'nothing is sent twice');
+same(sends().length-sent, 0, 'nothing is sent again');
 """ + WATCHDOG_END)
 
     def test_distinct_private_failure_details_are_two_logged_faults(self):
