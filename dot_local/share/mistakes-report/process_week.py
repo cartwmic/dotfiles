@@ -127,9 +127,16 @@ def rule_name(name):
     return name if NAME.fullmatch(name) else "other"
 
 
+def may_hold(s):
+    """Whether a sample holds a refusal, graded or not. A number it does not give is unknown, and unknown is not none."""
+    return s.n > 0 or s.unmatched != 0 or s.errors != 0
+
+
 def pick_guard(r):
     kind = {"refuse": "refused", "deny": "refused", "override": "passed", "allow": "clean", "error": ""}[text(r, "action")]
     row = Guard(when(r["ts"]), rule_name(text(r, "rule").split(":")[0]), kind, text(r, "tool") == "agent-check", text(r, "session"))
+    if row.model and kind != "refused":
+        raise ValueError("agent-check writes only refusals here")
     return row if kind else None          # the guardrail itself broke: not a refusal
 
 
@@ -145,6 +152,8 @@ def pick_check(r):
         kind = "sorted"
     else:
         kind = OUTCOMES[outcome]
+    if kind == "mode" and not mode:
+        raise ValueError("a switch that does not say its position")
     return Check(when(r["utc"]), rule_name(rule or UNNAMED.get(action, action if kind != "mode" else "")), action, kind, number(r, "cost_usd"), one_of(mode, MODES) == "off", text(r, "session"))
 
 
@@ -172,6 +181,10 @@ def pick_land(r):
         raise ValueError("prs")
     if not (run and repo) or outcome not in LANDED.get(kind, ()) or outcome in ("merged", "approved", "sending") and not prs:
         raise ValueError("a row that does not say what landed")
+    if not prs and pr is None and (kind, outcome) != ("land/result", "refused"):          # a refused try counts by itself; any other row counts for its PRs
+        raise ValueError("a row that names no PR")
+    if r.get("duration_ms") is None:
+        raise ValueError("a step that does not say when it began")
     if kind == "review/review" and outcome in ("recorded", "incomplete") and round_ is None:
         raise ValueError("a review that does not say its round")
     if kind == "flag-ruling/review" and (pr is None or not flag):
@@ -183,7 +196,7 @@ def pick_land(r):
         failed = text(r, "failed_stage")
         result = json.dumps({"ts": t.isoformat(), "action": action, "stage": stage, "outcome": outcome, "run": run, "change_id": text(r, "change_id"), "repo": repo, "prs": prs or [],
                   "failed_stage": failed if failed in STAGES else "other"})
-    return Land(t, kind, outcome, run, repo, tuple(prs or ()), pr if stage == "review" else None, t - timedelta(milliseconds=number(r, "duration_ms") or 0), cost or (None if action == "review" else cost), flag, round_, positive, result)        # the review command writes 0 for a call with no price
+    return Land(t, kind, outcome, run, repo, tuple(prs or ()), pr if stage == "review" else None, t - timedelta(milliseconds=number(r, "duration_ms")), cost or (None if action == "review" else cost), flag, round_, positive, result)        # the review command writes 0 for a call with no price
 
 
 PICKS = {"land": pick_land, "guard": pick_guard, "models": pick_check, "samples": pick_sample, "public": pick_public}
@@ -370,15 +383,15 @@ def merged_prs(results):
     return out
 
 
-def median_cell(merged, values, w, unit, note=""):
-    """The median over the PRs merged in the window that have a value. note: what the values leave out."""
+def median_cell(merged, values, w, unit, lost, note=""):
+    """The median over the PRs merged in the window that have a value. lost: the merges that may be missing, in words. note: what else the values leave out."""
     prs = [k for k, t in merged.items() if inside(t, w)]
     known = [values[k] for k in prs if k in values]
     if not prs:
-        return cell("no PR merged")
+        return cell(gap=lost) if lost else cell("no PR merged")
     if not known:
-        return cell(gap=joined("the logs do not have it for any of the %d merged PRs" % len(prs), note))
-    return cell(unit(median(known)), note=joined("" if len(known) == len(prs) else "%d of %d PRs; the logs do not have the others" % (len(known), len(prs)), note))
+        return cell(gap=joined("the logs do not have it for any of the %d merged PRs" % len(prs), lost, note))
+    return cell(unit(median(known)), note=joined("" if len(known) == len(prs) else "%d of %d PRs; the logs do not have the others" % (len(known), len(prs)), lost, note))
 
 
 def fmt_minutes(minutes):
@@ -430,9 +443,9 @@ def changes(land, review, wins):
     rows = [("PRs merged by land", "land is the command that tests a PR and merges it", merges(False)),
             ("PRs merged by the owner's override", "the owner let them merge past the review", merges(True)),
             ("Review rounds per merged PR", "median; a round is one round of the review command, or, before that was its own command, one try at landing in which a reviewer wrote a new review. Rounds in the review log count too",
-             by_week(lambda n, w: median_cell(merged, rounds, w, "{:g}".format, left_out(w)))),
+             by_week(lambda n, w: median_cell(merged, rounds, w, "{:g}".format, unknown(w), left_out(w)))),
             ("Time to merge", "median; from the start of the first review or the first try at landing, whichever came first, to the merge, by land or by override. How long the PR was open before that is not in these logs",
-             by_week(lambda n, w: median_cell(merged, minutes, w, fmt_minutes))),
+             by_week(lambda n, w: median_cell(merged, minutes, w, fmt_minutes, unknown(w)))),
             ("Tries at landing that were refused", "one PR can be refused several times", by_week(lambda n, w: cell(sum(stages[n].values()))))]
     for stage in sorted(set().union(*stages.values()), key=lambda s: (-stages["this"][s], -stages["last"][s], s)):
         rows.append(("— " + STAGES[stage], "", by_week(lambda n, w, s=stage: cell(stages[n][s]))))
@@ -492,7 +505,7 @@ def guardrails(logs, wins):
         off = [p.where for p in sources[0].parts if seen[p.machine] and seen[p.machine][-1][1]]
         out.append({"name": name, "what": WHAT.get(name, ""), "small": small, "sorts": bool(sorts), "caught": weeks(caught, sources),
                     "flagged": None if flagged is None else weeks(flagged, sources[:1]), "passed": None if passed is None else weeks(passed, sources[:1]),
-                    "catches": [*caught, *(flagged or ()), *(passed or ())], "logs": sources, "seen": seen, "each": each, "right": "", "cost": None,
+                    "catches": [*caught, *(flagged or ()), *(passed or ())], "logs": sources, "seen": seen, "each": each, "refusals": [[] for _ in samples.parts], "right": "", "cost": None,
                     "off": "switched off" + ("" if len(off) == sum(map(bool, seen.values())) else " and".join(off)) if off else "", **extra})
 
     # agent-check writes each refusal to both logs. One that has its twin (same rule, time and session) in the small-model log is the same event.
@@ -539,7 +552,9 @@ def guardrails(logs, wins):
                     got[p.machine] = (key, r, p.where)
         row["right"] = row["right"] or "; ".join(sample_text(r, where) for _, r, where in {x[0]: x for x in got.values()}.values())
         row["samples"] = {m: r for m, (_, r, _) in got.items()}
-        row["catches"] += [r.t for r in samples.rows if r.name == row["name"] and r.n]                  # there was something to sample
+        held = [[s.t for s in p.rows if s.name == row["name"] and may_hold(s)] for p in samples.parts]       # a sample can hold refusals that no log shows
+        row["catches"] += sum(held, [])
+        row["refusals"] = [logged + sampled for logged, sampled in zip(row["refusals"], held)]
     if samples.rows:
         add(GRADER, [samples], lambda r: (False, True), small=True, sorts="it grades, it does not refuse", cost=spent([r.cost for r in samples.rows if inside(r.t, this)], samples, this))
     count = lambda c: c["value"] if isinstance(c["value"], int) else 0  # noqa: E731
@@ -548,7 +563,7 @@ def guardrails(logs, wins):
 
 def sample_text(r, where=""):
     if not r.n or r.rate is None:
-        return "nothing graded on %s%s" % (day(r.t), where)
+        return "%s on %s%s" % ("%d graded, but not how many were right," % r.n if r.n else "nothing graded", day(r.t), where)
     dates = "sampled on %s" % day(r.t) if r.days is None else "from %s to %s" % (day(r.t - timedelta(days=r.days)), day(r.t))
     return "%d of %d, %s%s" % (round(r.n * r.rate), r.n, dates, where)
 
@@ -592,7 +607,7 @@ def sample_fault(s, p, now):
     """Why the newest sample of one machine cannot be used, or "". p: that machine's part of the sample log."""
     since = (s.t if s else now - SAMPLE_AGE, now)
     return p.gap(since) or "; ".join(p.doubts(since)) or ("it has no sample from the last 2 weeks" + p.where if not s or now - s.t > SAMPLE_AGE else
-        "its newest sample holds fewer than %d refusals%s" % (MIN_SAMPLE, p.where) if s.n < MIN_SAMPLE else
+        "its newest sample holds fewer than %d graded refusals%s" % (MIN_SAMPLE, p.where) if s.n < MIN_SAMPLE else
         "its newest sample does not say how it was chosen" + p.where if None in (s.rate, s.days, s.unmatched, s.errors) else "")
 
 
@@ -607,11 +622,12 @@ def mostly_wrong(r, samples, now):
     missing = lacking(r, start, now, r["logs"][:1])
     if missing:
         return "", missing
-    for i, (s, p, fault) in enumerate(zip(newest, samples.parts, faults)):
+    for i, (p, fault) in enumerate(zip(samples.parts, faults)):
         if fault:
-            n = max(sum(t >= start for t in r["refusals"][i]), s.n if s and s.t >= start else 0)        # a sample can hold refusals that the log does not show
-            if n:
-                return "", "no usable sample covers its %d refusal%s since %s: %s" % (n, "" if n == 1 else "s", day(start), fault)
+            if any(t >= start for t in r["refusals"][i]):
+                return "", "no usable sample covers its refusals since %s: %s" % (day(start), fault)
+            if p.doubts((start, now)):                     # a sample that could not be read can hold refusals
+                return "", joined(*p.doubts((start, now)))
             empty = ". It refused nothing%s since %s, so there was nothing to sample" % (p.where, day(start))
     if any(round(s.n * s.rate) * 2 >= s.n for s in good):
         return "", "at least half of the refusals in its newest sample were right"
@@ -624,7 +640,8 @@ def verdict(r, samples, now):
         return "", "no log says whether its flags were right" if r["name"] == FLAGGER else ""
     if any(t >= now - QUIET for t in r["catches"]):
         return mostly_wrong(r, samples, now) if r["samples"] and r["small"] else ("", CAUGHT)
-    missing = lacking(r, now - QUIET, now, r["logs"]) or ("" if r["each"] else SILENT)
+    unread = joined(*(d for p in samples.parts for d in p.doubts((now - QUIET, now)))) if r["small"] else ""         # the same
+    missing = lacking(r, now - QUIET, now, r["logs"]) or unread or ("" if r["each"] else SILENT)
     return ("", missing) if missing else ("nothing refused, flagged or let through in 4 weeks", "")
 
 
@@ -712,7 +729,7 @@ def render(p):
     if p["silent"]:
         out.append("<p>Caught nothing in 4 weeks, but not proposed: %s. Their log gets a row only when they stop something, so it cannot show that they ran.</p>" % ", ".join("<code>%s</code>" % h(n) for n in p["silent"]))
     out.append('<p class="small">These are proposals. Nothing is removed unless you decide it. The rule: propose a guardrail that logs each check when it refused, flagged and let through nothing in 4 weeks, '
-               "or when its newest weekly sample holds at least %d refusals and fewer than half were right. "
+               "and no weekly sample from that time holds a refusal, or when its newest weekly sample holds at least %d graded refusals and fewer than half were right. "
                "The evidence must be complete on every machine: logs that are up to date, fully readable and start before that time, and an answer in every week with no time off. A machine where the check refused nothing needs no sample. "
                "A guardrail against a rare but serious mistake can be worth keeping with no catch.</p>" % MIN_SAMPLE)
     if p["thin"]:

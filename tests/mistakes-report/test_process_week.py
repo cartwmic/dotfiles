@@ -250,6 +250,30 @@ class NewMergeToolTest(unittest.TestCase):
         self.assertEqual(change(p, "PRs merged by land")["this"], pw.cell(gap="nothing found, but 1 row of the landing log could not be read", note=note))
         self.assertIn("could not be read; " + note, html)
 
+    def test_no_pr_merged_is_said_only_when_the_count_is_a_clean_zero(self):
+        lost, week = "for 1 more PR a merge was sent", (NOW - timedelta(days=7), NOW)
+        for merged, values, sent, want in (({}, {}, "", pw.cell("no PR merged")), ({}, {}, lost, pw.cell(gap=lost)), ({7: week[0]}, {7: 2}, lost, pw.cell("2", note=lost)), ({7: week[0]}, {7: 2}, "", pw.cell("2")),
+                                           ({7: week[0]}, {}, lost, pw.cell(gap="the logs do not have it for any of the 1 merged PRs; " + lost))):
+            self.assertEqual(pw.median_cell(merged, values, week, "{:g}".format, sent), want)
+        sent = [*self.OLD, land(at(1, 5), "merge", "sending", "l1", 7), land(at(1, 6), "merge", "ok", "l1", 7, step="merge")]
+        p = section({"land": sent})[0]
+        reason = change(p, "PRs merged by land")["this"]["note"]
+        for label in ("Review rounds per merged PR", "Time to merge"):
+            self.assertEqual((change(p, label)["this"], change(p, label)["last"]), (pw.cell(gap=reason), pw.cell("no PR merged")))
+
+    def test_a_landing_row_that_counts_for_nothing_is_skipped(self):
+        """No PR: it counts for none and dates none. No duration: when it began is unknown, not "at its end"."""
+        batch = {**land(at(1), "review", "written", "l1", 7), "prs": [7, 8]}
+        for row, ok in ((land(at(1), "review", "written", "l1", 7, prs=None), False), (land(at(1), "review", "written", "l1", 7, prs=[]), False), (land(at(1), "load", "ok", "l1", 7, prs=None), False), (land(at(1), "flag", "checked", "l1", 7, prs=None), False),
+                        (land(at(1), "review", "written", "l1", 7, prs=None, pr=7), True), (batch, True), (land(at(1), "result", "refused", "l1", 7, prs=None), True),
+                        (land(at(1), "load", "ok", "l1", 7, duration_ms=None), False), (review(at(1), "ok", "v1", 7, duration_ms=None), False), (review(at(1), "ok", "v1", 7), True)):
+            got = pw.Part("a log", "omarchy")
+            pw.parse([json.dumps(row)], pw.pick_land, got, NOW)
+            self.assertEqual((len(got.rows), len(got.bad)), (1, 0) if ok else (0, 1), row)
+        p = section({"land": [land(at(3), "review", "written", "old", 7, prs=None), *new_round(2, "v1", 7, 1), *new_land(1, "l1", 7)]})[0]
+        rounds = change(p, "Review rounds per merged PR")["this"]
+        self.assertEqual((p["bad"], rounds["value"], "1 row of the landing log could not be read" in rounds["note"]), (["the landing log: 1"], "1", True))
+
     def test_every_row_the_tools_write_is_known_and_any_other_is_skipped(self):
         """The step rows of land (before and since #2122) and of the review command."""
         steps = {"load": "started", "flag": "abstain", "review": "reused cache-miss", "adjudication": "", "compose": "tested", "merge": "", "cleanup": "deleted failed", "land": "", "after-merge": ""}
@@ -474,6 +498,13 @@ class CleaningTest(unittest.TestCase):
                 self.assertIn(p["bad"], ([], ["%s: 1" % pw.LOGS[key][1]]))
                 self.assertEqual((p["guardrails"], p["proposed"]), ([], []))
 
+    def test_a_row_the_page_could_not_count_or_would_have_to_guess_at_is_skipped(self):
+        switch, refusal = check(at(1), "mode", "a", "mode-updated", 0, "off"), refuse(at(1), "a:1", tool="agent-check")
+        for pick, row in ((pw.pick_check, switch), (pw.pick_guard, refusal), (pw.pick_guard, {**refusal, "action": "deny"}), (pw.pick_guard, refuse(at(1), "a", "override"))):
+            self.assertIsNotNone(pick(row), row)
+        for pick, row in ((pw.pick_check, {**switch, "mode": ""}), (pw.pick_check, {k: v for k, v in switch.items() if k != "mode"}), *((pw.pick_guard, {**refusal, "action": action}) for action in ("override", "allow", "error"))):
+            self.assertRaises(ValueError, pick, row)
+
     def test_a_row_from_the_future_does_not_make_a_stopped_log_look_fresh(self):
         p, _ = section({"guard": [refuse(at(40), "stash"), refuse(at(10), "apply"), refuse(at(-300), "apply")]})
         self.assertEqual((p["bad"], proposed(p)), (["the refusal log: 1"], []))
@@ -501,10 +532,10 @@ class SampleTest(unittest.TestCase):
 
     def test_a_check_whose_sample_holds_refusals_did_not_catch_nothing(self):
         for got, reason in ((sample(at(1), "wrong", 40, 0.9), "at least half of the refusals in its newest sample were right"),
-                            (sample(at(1), "wrong", 5, 0.9), "its newest sample holds fewer than 20 refusals"), (sample(at(20), "wrong", 40, 0.9), "it has no sample from the last 2 weeks")):
+                            (sample(at(1), "wrong", 5, 0.9), "its newest sample holds fewer than 20 graded refusals"), (sample(at(20), "wrong", 40, 0.9), "it has no sample from the last 2 weeks")):
             p = section({**self.quiet_logs(), "samples": [got]})[0]
             self.assertEqual((proposed(p).count("wrong"), why_not(p, "wrong")), (0, reason))
-        for got in (sample(at(1), "wrong", 0, None), sample(at(30), "wrong", 40, 0.9)):                                     # nothing to grade, or too long ago
+        for got in ({**sample(at(1), "wrong", 0, None), "unmatched": 0}, sample(at(30), "wrong", 40, 0.9)):                                     # nothing to grade, or too long ago
             self.assertIn("nothing refused", dict(section({**self.quiet_logs(), "samples": [got]})[0]["proposed"])["wrong"])
 
     def test_a_row_of_the_sample_log_that_is_no_sample_is_skipped_and_counted(self):
@@ -520,17 +551,42 @@ class SampleTest(unittest.TestCase):
         for logs in (self.quiet_logs(), evidence()):                                    # its log shows none, or one
             p = section({**logs, "samples": [sample(at(1), "wrong", 5, 0.2)]}, copy=evidence())[0]
             self.assertNotIn("wrong", proposed(p))
-            self.assertIn("no usable sample covers its 5 refusals since 7 Nov: its newest sample holds fewer than 20 refusals on the pod", why_not(p, "wrong"))
+            self.assertIn("no usable sample covers its refusals since 7 Nov: its newest sample holds fewer than 20 graded refusals on the pod", why_not(p, "wrong"))
 
-    def test_the_refusals_no_sample_covers_are_those_the_page_counts(self):
-        """One refusal is in both logs, one only in the small-model log and one only in the refusal log."""
-        logs = self.quiet_logs()
-        del logs["samples"]
-        logs["models"] += [check(at(3), "stop", "wrong", "refused"), check(at(4), "stop", "wrong", "refused")]
-        logs["guard"] = [*logs["guard"], *(refuse(at(d), "wrong:1", tool="agent-check") for d in (3, 2))]
-        p = section(logs, copy={**self.quiet_logs(), "samples": evidence()["samples"]})[0]
-        self.assertEqual(rail(p, "wrong")["caught"]["this"], pw.cell(3))
-        self.assertIn("no usable sample covers its 3 refusals", why_not(p, "wrong"))
+    def test_a_sample_holds_every_refusal_it_saw_graded_or_not(self):
+        """Each row once as the only sample, where it decides "caught nothing", and once on a machine beside one with a usable sample, where it decides whether there was nothing to sample."""
+        for graded, unmatched, errors, held in ((0, 0, 0, False), (3, 0, 0, True), (0, 2, 0, True), (0, 0, 1, True), (0, None, 0, True), (0, 0, None, True), (0, 30, 0, True)):
+            row = {**sample(at(1), "wrong", graded, 0.2 if graded else None), "unmatched": unmatched, "errors": errors}
+            self.assertEqual(pw.may_hold(pw.pick_sample(row)), held, row)
+            missing = {k: v for k, v in row.items() if v is not None}                                                  # no field at all is the same as null
+            for samples in ([row], [missing], [row, {**sample(at(0, -60), "wrong", 0, None), "unmatched": 0}]):          # an empty newer one does not hide it
+                alone = section({**self.quiet_logs(), "samples": samples})[0]
+                self.assertEqual("wrong" in proposed(alone), not held, samples)
+                beside = section({**self.quiet_logs(), "samples": samples}, copy=evidence())[0]
+                self.assertEqual(("wrong" in proposed(beside), why_not(beside, "wrong")), (not held, "no usable sample covers its refusals since 7 Nov: its newest sample holds fewer than 20 graded refusals on the pod" if held else None), samples)
+
+    def test_a_sample_that_could_not_be_read_is_not_an_empty_one(self):
+        bad = {"samples": [sample(at(30), "quiet", 40, 0.9), "{broken"]}
+        for logs, copy, name, reason in (({**evidence(), **bad}, None, "quiet", "1 row of the weekly sample log could not be read"), ({**self.quiet_logs(), **bad}, evidence(), "wrong", "1 row of the weekly sample log could not be read on the pod")):
+            p = section(logs, copy=copy)[0]
+            self.assertEqual((name in proposed(p), why_not(p, name)), (False, reason))
+
+    def test_what_a_sample_says_of_the_refusals_it_graded(self):
+        for n, rate, said in ((40, 0.1, "4 of 40, from 7 Nov to 14 Nov"), (0, None, "nothing graded on 14 Nov"), (40, None, "40 graded, but not how many were right, on 14 Nov")):
+            self.assertEqual(pw.sample_text(pw.pick_sample(sample(at(1), "wrong", n, rate))), said)
+
+    def test_a_refusal_belongs_to_the_machine_whose_log_holds_it(self):
+        """One refusal is in both logs, one only in the small-model log and one only in the refusal log. Any of them, on the machine without a sample, stops the proposal."""
+        both = (check(at(3), "stop", "wrong", "refused"), refuse(at(3), "wrong:1", tool="agent-check"))
+        for models, guard in (([both[0]], [both[1]]), ([both[0]], []), ([], [both[1]])):
+            quiet = self.quiet_logs()
+            del quiet["samples"]
+            more = {**quiet, "models": quiet["models"] + models, "guard": quiet["guard"] + guard}
+            p, html = section(more, copy=evidence())
+            self.assertIn("<li>wrong: no usable sample covers its refusals since 7 Nov: ", html)
+            self.assertEqual((proposed(p).count("wrong"), why_not(p, "wrong")), (0, "no usable sample covers its refusals since 7 Nov: the weekly sample log is missing on the pod"))
+            p = section(quiet, copy={**more, "samples": evidence()["samples"]})[0]
+            self.assertIn("It refused nothing on the pod since 7 Nov", dict(p["proposed"])["wrong"])
 
 
 class ProposalTest(unittest.TestCase):
@@ -575,7 +631,9 @@ class ProposalTest(unittest.TestCase):
             self.stopped({**evidence(), key: []}, names, log + " has no rows for this on omarchy")
             self.stopped(self.changed(key, lambda rows: rows[:1] + ["{broken\n"] + rows[:1] + rows[1:]), (), "")                                            # skipped before the period
         for bad in (["{broken\n"], ['{"ts": "2026-11-1']):
-            self.stopped(self.changed("samples", lambda rows: rows + bad), ("wrong",), "no usable sample covers its 40 refusals since 7 Nov: 1 row of the weekly sample log could not be read on omarchy")      # noqa: B023
+            p = section(evidence(), copy=self.changed("samples", lambda rows: rows + bad))[0]                   # noqa: B023
+            unread = "1 row of the weekly sample log could not be read on omarchy"                             # it may have been a sample of either check
+            self.assertEqual((set(proposed(p) + p["silent"]), why_not(p, "quiet"), why_not(p, "wrong")), (CLAIMS - {"quiet", "wrong"}, unread, "no usable sample covers its refusals since 7 Nov: " + unread))
         for key, start, names in (("guard", 14, ("stash", "quiet")), ("models", 5, ("quiet", "wrong")), ("public", 5, (pw.PUBLIC,))):
             late = self.changed(key, lambda rows: [r for r in rows if r.get("ts", r.get("utc")) >= at(start)])                                             # noqa: B023
             first = pw.day(pw.when(late[key][0].get("ts", late[key][0].get("utc"))))
@@ -615,15 +673,14 @@ class ProposalTest(unittest.TestCase):
 
     def test_a_sample_is_recent_large_and_says_how_it_was_chosen(self):
         old, new = sample(at(13), "wrong", 40, 0.1), sample(at(1), "wrong", 40, 0.1)
-        none, few, how = "it has no sample from the last 2 weeks", "its newest sample holds fewer than 20 refusals", "its newest sample does not say how it was chosen"
-        one, many = "1 refusal", "%d refusals"                                         # its log shows one; a sample from that time can hold more
-        for rows, reason, held in (([sample(at(14, -1), "wrong", 40, 0.1)], none, one), ([sample(at(1), "quiet", 40, 0.1)], none, one), ([], "the weekly sample log has no rows for this", one),
-                             ([old, sample(at(1), "wrong", 19, 0.0)], few, many % 19), ([old, sample(at(1), "wrong", 0, None)], few, one), (None, "the weekly sample log is not copied from omarchy", one),
-                             *(([old, {k: v for k, v in new.items() if k != field}], how, many % 40) for field in ("window_days", "unmatched", "errors", "upheld_rate"))):
+        none, few, how = "it has no sample from the last 2 weeks", "its newest sample holds fewer than 20 graded refusals", "its newest sample does not say how it was chosen"
+        for rows, reason in (([sample(at(14, -1), "wrong", 40, 0.1)], none), ([sample(at(1), "quiet", 40, 0.1)], none), ([], "the weekly sample log has no rows for this"),
+                             ([old, sample(at(1), "wrong", 19, 0.0)], few), ([old, sample(at(1), "wrong", 0, None)], few), (None, "the weekly sample log is not copied from omarchy"),
+                             *(([old, {k: v for k, v in new.items() if k != field}], how) for field in ("window_days", "unmatched", "errors", "upheld_rate"))):
             samples = {} if rows is None else {"samples": rows}
             on = "" if rows is None else " on omarchy"
             rest = {k: v for k, v in evidence().items() if k != "samples"}
-            self.stopped({**rest, **samples}, ("wrong",), "no usable sample covers its %s since 7 Nov: %s" % (held, reason + on))       # omarchy refused, and has no sample that counts
+            self.stopped({**rest, **samples}, ("wrong",), "no usable sample covers its refusals since 7 Nov: " + reason + on)       # omarchy refused, and has no sample that counts
             p, _ = section(rest, copy={**rest, **samples})
             if rows and rows[0]["rule"] == "wrong":
                 self.assertEqual(why_not(p, "wrong"), "the weekly sample log is missing on the pod; " + reason + on)                # no machine has one that counts
@@ -644,14 +701,14 @@ class ProposalTest(unittest.TestCase):
         self.assertIn("wrong", proposed(section({**quiet, "samples": [sample(at(30), "wrong", 40, 0.1)]}, copy=evidence())[0]))       # an old sample there takes nothing away
         half = section({**quiet, "samples": [sample(at(9), "wrong", 40, 0.9)]}, copy=evidence())[0]
         self.assertEqual(why_not(half, "wrong"), "at least half of the refusals in its newest sample were right")
-        for rows, reason in (([check(at(8, 1), "stop", "wrong", "refused")], "no usable sample covers its 1 refusal since 7 Nov: the weekly sample log is missing on the pod"),
-                             ([check(at(3), "stop", "wrong", "refused"), check(at(2), "stop", "wrong", "refused")], "no usable sample covers its 2 refusals since 7 Nov: the weekly sample log is missing on the pod"),
+        for rows, reason in (([check(at(8, 1), "stop", "wrong", "refused")], "no usable sample covers its refusals since 7 Nov: the weekly sample log is missing on the pod"),
+                             ([check(at(3), "stop", "wrong", "refused"), check(at(2), "stop", "wrong", "refused")], "no usable sample covers its refusals since 7 Nov: the weekly sample log is missing on the pod"),
                              ([check(at(3), "mode", "wrong", "mode-updated", 0, "off")], "it was off for some or all of that time on the pod"), (["{cut off"], "1 row of the small-model log could not be read on the pod")):
             p, _ = section({**quiet, "models": quiet["models"] + rows}, copy=evidence())
             self.assertEqual((why_not(p, "wrong"), "wrong" in proposed(p)), (reason, False))
         for action in ("refuse", "deny"):                                                                          # a refusal that only the refusal log has
             p, _ = section({**quiet, "guard": quiet["guard"] + [refuse(at(1), "wrong:1", action, tool="agent-check")]}, copy=evidence())
-            self.assertEqual(why_not(p, "wrong"), "no usable sample covers its 1 refusal since 7 Nov: the weekly sample log is missing on the pod")
+            self.assertEqual(why_not(p, "wrong"), "no usable sample covers its refusals since 7 Nov: the weekly sample log is missing on the pod")
         p, _ = section({**quiet, "models": [r for r in quiet["models"] if r["rule"] != "wrong"]}, copy=evidence())
         self.assertEqual(why_not(p, "wrong"), "it has no record before 1 Nov on the pod")
 
