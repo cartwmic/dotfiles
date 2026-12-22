@@ -24,13 +24,16 @@ class ChangeCloseout(unittest.TestCase):
         self.bin.mkdir(parents=True)
         for name in ("change", "agent-report", "agent-refuse"):
             shutil.copy2(ROOT / f"dot_local/bin/executable_{name}", self.bin / name)
+        kit = self.dir / "kit-bin"  # the agent-kit wrapper comes first on PATH and must pass each command on
+        kit.mkdir()
+        shutil.copy2(ROOT / "dot_local/share/agent-kit/bin/executable_change", kit / "change")
         harness = self.dir / ".local/share/agent-harness"
         harness.parent.mkdir()
         harness.symlink_to(ROOT / "dot_local/share/agent-harness")
         self.repo = self.dir / "repo"
         self.repo.mkdir()
         self.state = self.dir / "state"
-        self.env = {"PATH": f"{self.bin}:{os.environ['PATH']}", "HOME": str(self.dir), "XDG_STATE_HOME": str(self.state),
+        self.env = {"PATH": f"{kit}:{self.bin}:{os.environ['PATH']}", "HOME": str(self.dir), "XDG_STATE_HOME": str(self.state),
                     "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
                     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
         self.git("init", "-q")
