@@ -62,7 +62,9 @@ scripts remove the retired IDs listed in `t3_adapter_seats`.
 The default Claude provider uses global settings, including the lead
 turn-end hook where enabled. The Claude `fleet_seat` template still renders
 files for both desktop profiles. Its skill filters and builder Stop hook
-apply only to sessions that load the corresponding file.
+apply only to sessions that load the corresponding file. On personal,
+coordinator, lead, reviewer and computer deny no tool. The work profile keeps
+the denials it had, listed in `work_deny_tool_classes`.
 
 Pi reads its profile defaults from `pi_settings_desired`. Work settings
 remain profile-specific.

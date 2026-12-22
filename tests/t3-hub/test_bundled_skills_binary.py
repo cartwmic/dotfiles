@@ -1,4 +1,4 @@
-"""What the installed Claude Code lists to the model under each seat file: only workflow-authoring may be a bundled skill (the homelab chat seat, which keeps the Workflow tool; every other seat lists none), and the four unused tools are absent from every seat but the homelab chat seat.
+"""What the installed Claude Code lists to the model under each personal seat file: the only bundled skill is workflow-authoring, on the seats that have the Workflow tool, and the four roles have every tool.
 
 .chezmoitemplates/fleet_seat keeps Claude Code's bundled skills on (with disableBundledSkills true the Workflow tool carries its whole 20K-char
 authoring reference in every request) and turns every bundled skill but workflow-authoring off by name, because skillOverrides has no wildcard.
@@ -19,7 +19,7 @@ import unittest
 from pathlib import Path
 
 from test_fizzy_grove_binary import find_binary
-from test_t3_hub import KEEP, SCOUT_DENY, UNUSED_TOOLS, UNUSED_TOOL_SEATS, binary_seat_file, fleet_env
+from test_t3_hub import KEEP, SCOUT_DENY, UNUSED_TOOLS, binary_seat_file, denies_unused, fleet_env
 
 LIST_HEAD = "The following skills are available for use with the Skill tool:"
 EVENTS = [("message_start", {"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant", "model": "x", "content": [], "stop_reason": None, "usage": {"input_tokens": 1, "output_tokens": 1}}}),
@@ -89,29 +89,27 @@ class BundledSkillsBinaryTest(unittest.TestCase):
         env = fleet_env("personal")
         try:
             for seat in sorted(KEEP):
+                profile = "axon-work-computer" if seat == "planner" else "personal"  # as binary_seat_file renders it
                 seat_file = binary_seat_file(env, seat)
                 request = first_request(binary, seat_file)
                 names, workflow_chars = listed_skills(request)
                 # the throwaway HOME has no personal skills, so whatever is listed is a bundled (or built-in) skill
-                # the homelab chat seat keeps the Workflow tool, so workflow-authoring stays listed for it; every other seat denies the tool and turns the skill off
-                allowed = set() if seat in UNUSED_TOOL_SEATS else {"workflow-authoring"}
+                # a seat with the Workflow tool keeps workflow-authoring listed; a seat that denies the tool turns the skill off
+                allowed = set() if denies_unused(seat, profile) else {"workflow-authoring"}
                 extra = sorted(set(names) - allowed)
                 self.assertEqual(extra, [], "Claude Code %s lists %s to a %s seat. Add each to $bundledOff in .chezmoitemplates/fleet_seat and to BUNDLED_OFF in "
                                  "tests/t3-hub/test_t3_hub.py (a bundled skill nobody turned off is a listing in every request of every seat)." % (binary, extra, seat))
-                if seat not in UNUSED_TOOL_SEATS:
+                if not denies_unused(seat, profile):
                     self.assertIn("workflow-authoring", names, "workflow-authoring must stay listed: without it the Workflow tool carries its whole 20K-char reference (seat %s)" % seat)
                 tools = {t["name"] for t in request["tools"]}
                 if seat == "scout":
                     self.assertLessEqual(set(SCOUT_DENY), set(json.loads(seat_file.read_text())["permissions"]["deny"]))
                     self.assertFalse(set(SCOUT_DENY) & tools, "Claude offered a denied tool to the scout")
-                if seat in UNUSED_TOOL_SEATS:
+                if denies_unused(seat, profile):
                     self.assertEqual(sorted(tools & UNUSED_TOOLS), [], "seat %s still has tools nobody calls in the first request; the seat file denies them" % seat)
-                    if seat == "coordinator":
-                        # the built-in tools of the coordinator's extra deny list go; the ones it keeps stay. (The T3 MCP tools come from the T3 instance, not this file. `claude -p` lists no AskUserQuestion, so test_t3_hub is what checks that one is denied.)
-                        self.assertEqual(sorted(tools & {"Edit", "Write"}), [], "the coordinator seat still carries Edit or Write")
-                        self.assertTrue({"Agent", "Read", "Skill"} <= tools, "the coordinator lost a tool it keeps: %s" % sorted({"Agent", "Read", "Skill"} - tools))
                 else:
-                    self.assertTrue(UNUSED_TOOLS <= tools, "seat %s lost %s: only the homelab chat seat keeps them" % (seat, sorted(UNUSED_TOOLS - tools)))
+                    self.assertTrue(UNUSED_TOOLS <= tools, "seat %s lost %s" % (seat, sorted(UNUSED_TOOLS - tools)))
+                    self.assertTrue({"Agent", "Edit", "Read", "Skill", "Write"} <= tools, "seat %s has no %s" % (seat, sorted({"Agent", "Edit", "Read", "Skill", "Write"} - tools)))
                     self.assertIsNotNone(workflow_chars, "no Workflow tool in the first request of seat %s: has Claude Code dropped it?" % seat)
                     self.assertLess(workflow_chars, 6000, "the Workflow tool description is %d chars on seat %s: the authoring reference is inline again" % (workflow_chars, seat))
         finally:
