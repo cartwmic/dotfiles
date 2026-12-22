@@ -136,7 +136,7 @@ PULL = {"ghcr.io": ("cartwmic", "op://developer/kgate-github-packages-read/passw
 QUOTA_REFUSAL = re.compile(r'^Error from server \(Forbidden\): (?:error when creating "[^"]*": )?pods "[^"]*" is forbidden: exceeded quota: [^\s,]+, requested: .+, used: .+, limited: .+$', re.M)
 CACHE_BUSY_S = 10  # a cache_pvc pod Pending this long on the ReadWriteOncePod conflict runs without the cache
 HOLD_QUOTA = "kgate-hold"   # the homelab's `scripts/kgate/hold.sh` holds new jobs with a quota of this name; the wait for it does not count against --wait (Job.hold_s, Job.wait_deadline())
-WAIT_S = 10800  # --wait: with three places, eight full suites of 20 to 30 minutes ahead of a job take about an hour and a quarter
+WAIT_S = 10800  # --wait: the cluster runs only a few jobs at once and a full suite takes 20 to 30 minutes, so a queue of eight of them can take more than an hour
 QUOTA_FIRST_DELAY, QUOTA_MAX_DELAY = 5, 60  # seconds between create retries while the namespace quota is full: 5, 10, 20, 40, 60, 60, ...
 # What the cluster records when it takes a pod away on purpose (the node autoscaler's consolidation, the taint manager, the scheduler's preemption).
 # Only these events, or the pod's own status saying the same, make kgate rerun a lost pod. An explicit list: the node autoscaler's DisruptionBlocked and the
@@ -2239,7 +2239,6 @@ class Job:
         self.kcfg = None
         self.receipt_refused = False
         self.create_tried = False   # set before the first create: a create that errored may still have made the pod
-        self.handed_over = False    # a pod may have been given CMD: set before the first exec and never cleared, so a stop at any moment finds it right (last_line)
         self.pod_left = False       # a pod may exist: set with create_tried, cleared only when its delete is confirmed. The registry entry stays while it is set.
         self.t_pod = time.time()
         self.pod = self.id      # the pod's name: the job id, and "<id>-r2" for the rerun after an eviction (the pod side's paths and markers keep the job id)
@@ -2793,7 +2792,6 @@ class Job:
         """One exec: unpack, verify, run. Returns (markers, transport exit)."""
         script = self.cluster.exec_script(self.id)
         read, write = os.pipe()
-        self.handed_over = True
         proc = self.cluster.popen(["exec", "-i", self.pod] + self.job_container() + ["--", "sh", "-c", script], stdin=subprocess.PIPE, stdout=write)
         os.close(write)
         feeder = threading.Thread(target=lambda: self._send(proc, tar_bytes), daemon=True)
@@ -3148,14 +3146,6 @@ class Job:
             f.write(json.dumps(self.rec) + "\n")
         self.note("exit %d%s node=%s peak=%s log=%s" % (code, " (" + reason + ")" if reason else "", self.rec["node"],
                                                         self.rec["peak_bytes"], self.logpath))
-        if reason:   # kgate ended the job, not CMD
-            self.note(last_line(reason, self.handed_over, self.rec.get("attempts", 1)))
-
-
-def last_line(reason, handed_over, attempts):
-    """What a reader who sees only the end of the output must know about a job that kgate ended itself: it is no test result. NEVER RAN only when no pod was given CMD.
-    After that kgate does not say how far CMD got: a pod can be lost at any moment, with its last words."""
-    return "%s (neither a pass nor a fail): %s%s" % ("NO RESULT" if handed_over else "NEVER RAN", "on the second try, after the cluster took the first pod away: " if attempts > 1 else "", reason.splitlines()[0])
 
 
 def parse_args(argv):

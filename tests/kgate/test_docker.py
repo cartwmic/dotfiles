@@ -276,7 +276,6 @@ class DockerJobs(unittest.TestCase):
         self.assertIn("the docker sidecar did not become ready (exit 127, 1 restarts); its last log lines:", done.stdout)
         self.assertIn("fake dockerd log: cannot start", done.stdout)
         self.assertIn("(CMD not run)", done.stdout)
-        self.assertEqual(done.stdout.splitlines()[-1], "kgate: NEVER RAN (neither a pass nor a fail): the docker sidecar did not become ready (exit 127, 1 restarts); its last log lines:")   # one line, though the reason has more
         self.assertNotIn("should-not-run", done.stdout)
         rec = self.records()[-1]
         self.assertEqual((rec["exit"], rec["ran"], rec["cleanup"]), (69, False, True))
