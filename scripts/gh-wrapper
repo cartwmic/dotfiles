@@ -363,8 +363,8 @@ def raw_repo_flags(args):
             out.append(args[i + 1])
         elif a.startswith("--repo="):
             out.append(a[len("--repo="):])
-        elif a.startswith("-R") and len(a) > 2 and not a.startswith("--"):
-            out.append(a[2:].lstrip("="))
+        elif re.match(r"-R.|-[A-QS-Za-z]+R\S", a):      # `-Rx/y`, `-R=x/y`, and the same behind other short flags (`-dRx/y`), but not the text of `-S"PR x/y"`
+            out.append(a.partition("R")[2].lstrip("="))
     return out
 
 
@@ -828,11 +828,12 @@ def decide(args, repos, texts=None, real=None, depth=0):
     texts = texts if texts is not None else Texts()
     if not args or args in (["-h"], ["--help"], ["--version"]):
         return "", None, []
-    if args[0].startswith("-"):
+    if args[0][:1] in ("", "-"):
         # gh accepts flags before the command group (`gh -R <repo> pr comment ...`), and the subcommand then parses the whole command line. Which command
         # that is cannot be told from here, so the any-target rule decides: refused when any target is guarded, run untouched when none is.
         if any(t in repos for t in raw_targets(args) + [r for a in args for r in api_targets(a)]):
-            raise Refuse("a flag comes before the command group, so what gh runs cannot be told. Put the command group first, e.g. `gh pr comment ... -R ...`")
+            raise Refuse("the command words do not come first, so what gh runs cannot be told. Put the command group first, right after `gh`, "
+                         "e.g. `gh pr comment ... -R ...`")
         return "", None, []
     group = args[0]
     if group == "api":
@@ -864,13 +865,17 @@ def decide(args, repos, texts=None, real=None, depth=0):
     args = normalize_group_flags(args) or args      # the group's own flags move behind the subcommand, as gh reads them
     group, verb, ambiguous = split_command(args)
     name = command_name(args)
-    if not verb:      # a bare built-in group (`gh pr`) is help
+    # every group here has verbs, so a call whose command words cannot be placed is ambiguous, not help, while a word is left that could be the verb, or an empty word stands
+    # where the verb belongs and more than a help flag comes with it
+    left = [a for a in args[1:] if a not in ("", "-h", "--help")]
+    ambiguous = (ambiguous or words_first(args) is None) and (any(not a.startswith("-") for a in left) or ("" in args and left != []))
+    if not verb and not ambiguous:      # a bare built-in group (`gh pr`) is help
         return "", None, []
     if ambiguous and any(t in repos for t in raw_targets(args)):
         if help_token(args):
             raise Help(help_args(group, verb))
-        raise Refuse("a flag that is not one of `gh %s`'s own stands between it and its subcommand, so a flag's value could be taken for the subcommand and what gh "
-                     "runs cannot be told. Put the subcommand right after `gh %s`" % (group, group))
+        raise Refuse("the subcommand of `gh %s` cannot be told, so neither can what gh runs. "
+                     "Put the command words first, right after `gh`, and the flags after them" % group)
     if (group, verb) in TEXT:
         found, repo, positionals, refusal, unparsed, helped = parse_text(args[1:], group, verb)
         named = all_targets(repo + (raw_repo_flags(args) if unparsed else []), positionals + (args if unparsed else []))
