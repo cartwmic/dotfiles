@@ -59,6 +59,10 @@ if sys.argv[1:3] == ["api", "graphql"]:
     print(json.dumps(answer(fields["query"], {"repository": {"pullRequest": {"reviews": reviews}}})))
     sys.exit(0)
 path = sys.argv[-1]
+if path == "graphql":
+    query = next(arg for arg in sys.argv if arg.startswith("query="))
+    print(json.dumps(answer(query[6:], data["threads"])))
+    sys.exit(0)
 if os.environ.get("FAKE_GH_PAGES") and data.get(path):
     items = data[path]
     for i in range(0, len(items) if "--paginate" in sys.argv else 2, 2):  # --paginate prints one array per page, back to back
@@ -356,6 +360,86 @@ class CommentSyncTests(GitHubData, unittest.TestCase):
         self.set_gh(issue=[gh_comment(5, body=MARKERS[0])], review=[gh_comment(6, body=MARKERS[1])], reviews=[gh_review(7, "CHANGES_REQUESTED", MARKERS[2])])
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 1)
         self.assertEqual(len(self.log_rows()[-1]["unread_ids"]), 3)
+
+    def test_from_lists_only_that_persons_comments_and_their_open_threads(self):
+        def thread(cid, login, body="why this?", resolved=False):
+            return {"isResolved": resolved, "comments": {"nodes": [{"databaseId": cid, "createdAt": CREATED, "body": body, "author": login and {"login": login}}]}}
+
+        def answer(comments, threads, reviews=()):
+            self.gh_data.write_text(json.dumps({
+                "repos/octo/repo/issues/7/comments": comments, "repos/octo/repo/pulls/7/comments": [], "reviews": list(reviews),
+                "threads": {"repository": {"pullRequest": {"reviewThreads": {"nodes": threads, "pageInfo": {"hasNextPage": False}}}}}}))
+
+        note = "> [!NOTE]\n> 🤖 Agent-assisted reply for @octo\n\ndone"
+        others = [thread(20, "other"), thread(21, None), thread(22, "octo", resolved=True), thread(23, "octo", note)]
+        answer([gh_comment(11), gh_comment(12, "octo[bot]"), gh_comment(13, "Octo", note)], others, [gh_review(15, "APPROVED")])
+        self.assertEqual(self.run_script("check", "--pr", PR, "--from", "octo").returncode, 0)
+        answer([gh_comment(11), gh_comment(14, "Octo", "please wait")], others + [thread(24, "Octo")])
+        refused = self.run_script("check", "--pr", PR, "--from", "octo")
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        self.assertIn("issue:14", refused.stdout)
+        self.assertIn("review:24", refused.stdout)
+        self.assertEqual(self.log_rows()[-1]["unread_ids"], ["pr:%s:issue:14@%s" % (PR, CREATED), "pr:%s:review:24@%s" % (PR, CREATED)])
+        self.assertEqual(self.log_rows()[-1]["from"], "octo")
+        self.run_script("ack", "--pr", PR)
+        still = self.run_script("check", "--pr", PR, "--from", "octo")
+        self.assertEqual(still.returncode, 1, "an open thread is resolved on GitHub, not acked")
+        self.assertNotIn("issue:14", still.stdout)
+        self.assertIn("issue:11", self.run_script("check", "--pr", PR).stdout, "without --from every person's comments count")
+        self.assertIsNone(self.log_rows()[-1]["from"])
+        own = gh_review(16, "COMMENTED", "please split this", author={"login": "octo", "__typename": "User"})
+        answer([], [], [own])
+        self.assertIn("reviewsum:16", self.run_script("check", "--pr", PR, "--from", "octo").stdout, "that person's review summary counts too")
+        words = "planted words"
+        self.assertEqual(self.run_script("check", "--pr", PR, "--from", words).returncode, 0)
+        self.assertEqual(self.log_rows()[-1]["from"], "(invalid)")
+        for bad in (thread("planted words", "octo"), thread(26, "octo") | {"comments": {"nodes": [{"databaseId": 26, "createdAt": words, "body": "why?", "author": {"login": "octo"}}]}}):
+            answer([], [bad])
+            self.assertEqual(self.run_script("check", "--pr", PR, "--from", "octo").returncode, 3, "a thread without a usable id and time never passes")
+        self.assertNotIn("planted", self.log.read_text() + self.state.read_text())
+        answer([], [{"isResolved": False}])
+        self.assertEqual(self.run_script("check", "--pr", PR, "--from", "octo").returncode, 3, "a thread it cannot read never passes")
+        self.assertEqual(self.run_script("check", "--shartifact", "page", "--from", "octo").returncode, 2)
+
+    def test_from_skips_an_agents_note_but_never_a_persons_reply_under_it(self):
+        note = gh_comment(30, "octo", "> [!NOTE]\n> 🤖 Agent-assisted reply for @octo\n\nWhy is this here?")
+        thread = {"databaseId": 30, "createdAt": CREATED, "body": note["body"], "author": {"login": "octo"}}
+
+        def check(*replies, resolved=False):
+            self.gh_data.write_text(json.dumps({
+                "repos/octo/repo/issues/7/comments": [], "repos/octo/repo/pulls/7/comments": [note, *replies], "reviews": [],
+                "threads": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [{"isResolved": resolved, "comments": {"nodes": [thread]}}], "pageInfo": {"hasNextPage": False}}}}}}))
+            return self.run_script("check", "--pr", PR, "--from", "octo")
+
+        self.assertEqual(check().returncode, 0, "the agent's own open thread never blocks")
+        reply = gh_comment(31, "octo", "do not merge yet") | {"in_reply_to_id": 30}
+        for resolved in (False, True):
+            blocked = check(reply, resolved=resolved)
+            self.assertEqual(blocked.returncode, 1, "a person's reply under the note blocks, resolved thread or not")
+            self.assertIn("review:31", blocked.stdout)
+            self.assertNotIn("review:30", blocked.stdout)
+        self.run_script("ack", "--pr", PR)
+        self.assertEqual(check(reply).returncode, 0, "handled")
+
+    def test_from_stops_on_a_bare_verdict_and_on_a_comment_edited_after_it_was_read(self):
+        no_threads = {"repository": {"pullRequest": {"reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": False}}}}}
+
+        def check(comments=(), reviews=()):
+            self.gh_data.write_text(json.dumps({
+                "repos/octo/repo/issues/7/comments": list(comments), "repos/octo/repo/pulls/7/comments": [], "reviews": list(reviews), "threads": no_threads}))
+            return self.run_script("check", "--pr", PR, "--from", "octo")
+
+        verdict = gh_review(40, "CHANGES_REQUESTED", "", author={"login": "octo", "__typename": "User"})
+        blocked = check(reviews=[verdict])
+        self.assertEqual(blocked.returncode, 1, blocked.stdout + blocked.stderr)
+        self.assertIn("reviewsum:40", blocked.stdout)
+        read = gh_comment(41, "octo", "looks fine") | {"updated_at": CREATED}
+        self.assertEqual(check([read]).returncode, 1)
+        self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
+        self.assertEqual(check([read]).returncode, 0, "read and acknowledged")
+        edited = check([read | {"body": "do not merge", "updated_at": T1}])
+        self.assertEqual(edited.returncode, 1, "the edit counts as unread")
+        self.assertIn("issue:41", edited.stdout)
 
     def test_a_new_comment_after_ack_is_the_only_one_listed(self):
         self.set_gh(issue=[gh_comment(11, body="first one")])

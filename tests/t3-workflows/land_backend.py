@@ -1,13 +1,31 @@
 #!/usr/bin/env python3
 """Local GitHub CLI transcript backed by real Git objects. No network or credentials."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 args = sys.argv[1:]
+
+
+def hold():
+    """Never answer, unless the test names this stop in "go": T3 was killed while this command ran."""
+    stop = json.loads(Path("cut").read_text())["id"]
+    Path("cut").rename("held")
+    parent = os.getppid()
+    while not Path("go-" + stop).exists() and os.getppid() == parent:
+        time.sleep(0.02)
+
+
 with open("calls", "a") as out:
     print(json.dumps(args), file=out)
+if Path(sys.argv[0]).name in ("gh", "t3") and Path("cut").exists():
+    cut = json.loads(Path("cut").read_text())
+    seen = sum(any(cut["text"] in arg for arg in json.loads(line)) for line in Path("calls").read_text().splitlines())
+    if any(cut["text"] in arg for arg in args) and seen == cut["count"] and not cut["after"]:
+        hold()
 
 
 def git(*argv):
@@ -25,18 +43,26 @@ if Path(sys.argv[0]).name == "land_backend.py":
     if fault == "projected":
         turn.update(activeAttemptId="attempt", providerModel=requested)
     elif fault != "missing-model":
-        turn.update(executedModel=requested + "-other" if fault == "wrong-model" else requested)
+        turn.update(executedModel=requested + {"wrong-model": "-other", "effort": "-xhigh"}.get(fault, ""))
     emit(turn)
 
 if Path(sys.argv[0]).name == "t3":
-    if args[:3] == ["workflow", "start", "land"]:
+    if args[:3] in (["workflow", "start", "land"], ["workflow", "start", "review"]):
         Path("launch").write_text(args[args.index("--input") + 1])
         emit({"runId": "landing"})
+    # A run no test listed in "runs" has ended. None is a run T3 does not know.
+    if args[:2] == ["workflow", "show"]:
+        data = json.loads(Path("snapshot").read_text())
+        if data["fault"] == "taken" and "reviewed" in data:
+            Path(data["take"]).write_text(data["entry"])
+        run = json.loads(Path("runs").read_text()).get(args[2], {"status": "completed", "endedAt": "then"})
+        emit({"run": run}) if run else sys.exit(1)
     assert args[:3] == ["workflow", "start", "decision"]
     Path("decision").write_text(args[args.index("--input") + 1])
     key = args[args.index("--key") + 1]
-    if key.startswith("land-intent-reserved-"):
-        emit({"runId": "reserved"})
+    for prefix, card in (("land-intent-reserved-", "reserved"), ("land-fits-", "fits"), ("land-finding-", "risk")):
+        if key.startswith(prefix):
+            emit({"runId": card})
     # Each distinct intent opens its own card, even for a batch answer.
     ids = Path("decision-ids")
     cards = json.loads(ids.read_text()) if ids.exists() else {}
@@ -48,27 +74,37 @@ if args[:2] == ["repo", "view"]:
     print("cartwmic/dotfiles")
     sys.exit()
 data = json.loads(Path("snapshot").read_text())
+if Path(sys.argv[0]).name == "gh":
+    # "failRead" is the one GitHub call that fails, counted from the start.
+    asked = sum(json.loads(line)[0] in ("api", "pr") for line in Path("calls").read_text().splitlines())
+    if data["fault"] == "down" or asked == data.get("failRead"):
+        sys.exit(1)
 if Path(sys.argv[0]).name == "plane-item":
-    assert args == ["exists", "AGENT-467"]
-    sys.exit(1 if data["fault"] == "plane" else 0)
+    if args == ["exists", "AGENT-467"]:
+        sys.exit(1 if data["fault"] == "plane" else 0)
+    assert args[1] == "AGENT-467" and args[0] in ("comment", "transition")
+    with open("plane", "a") as out:
+        print(json.dumps([*args, sys.stdin.read() if args[0] == "comment" else ""]), file=out)
+    sys.exit(1 if data["fault"] == "plane-down" else 0)
 if args[:2] == ["pr", "view"]:
     emit(data[args[2]])
 if args[0] == "api":
     if args[1] == "graphql":
-        if "reviews(" in " ".join(args):
-            emit({"data": {"repository": {"pullRequest": {"reviews": {
-                "nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}})
-        assert "reviewThreads" in " ".join(args)
-        if data["fault"] == "threads-unavailable":
-            emit({"errors": [{"message": "failed"}]})
-        blocked = data["fault"] == "threads" or (data["fault"] == "integration-threads" and "pr=9" in args)
-        emit({"data": {"repository": {"pullRequest": {"reviewThreads": {
-            "nodes": [{"isResolved": not blocked}], "pageInfo": {"hasNextPage": False}}}}}})
+        assert "reviews(" in " ".join(args)
+        emit({"data": {"repository": {"pullRequest": {"reviews": {
+            "nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}})
     if args[-1] == ".private":
         emit(False)
     if args[1] == "--paginate":
-        if "/issues/" in args[2] and data["fault"] == "unread":
-            emit([{"id": 5, "body": "please read", "user": {"login": "owner"}}])
+        if args[-1] == "graphql":
+            nodes = [{"isResolved": False, "comments": {"nodes": [{"databaseId": n, "createdAt": "2026-01-01T00:00:00Z", "body": "why?", "author": {"login": login}}]}}
+                     for n, login in enumerate(data.get("threads", []) + (data.get("integrationThreads", []) if "pr=9" in args else []))]
+            if data["fault"] == "threads-unreadable":
+                emit({"data": {"repository": None}})
+            emit({"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": nodes, "pageInfo": {"hasNextPage": False}}}}}})
+        # "late" is a comment that arrives while the checks run. "commentsOn" is the only PR that has them.
+        if "/issues/%s" % data.get("commentsOn", "") in args[-1] and (data["fault"] != "late" or data.get("reads")):
+            emit(data.get("comments", []))
         emit([])
     route = args[1].split("/", 3)[-1]
     if route == "commits/main":
@@ -177,13 +213,17 @@ if args[:2] == ["pr", "create"]:
     print("https://github.com/cartwmic/dotfiles/pull/9")
     sys.exit()
 if args[:2] == ["pr", "merge"]:
+    if data["fault"] == "merge-refused":
+        sys.exit(1)
     target = data[args[2]]
     head = target["head"]["sha"]
     assert data.get("reviewed") == (None if "--admin" in args else head)
     assert head == args[args.index("--match-head-commit") + 1]
     assert "--squash" in args or "--merge" in args
     merged = git("commit-tree", git("rev-parse", head + "^{tree}"), "-p", data["base"], "-m", "merged")
-    target.update(merged=True, merge_commit_sha=merged)
+    target.update(merged=True, merge_commit_sha=merged, state="closed")
     Path("snapshot").write_text(json.dumps(data))
-    sys.exit()
+    if Path("cut").exists() and json.loads(Path("cut").read_text())["after"]:
+        hold()
+    sys.exit(data["fault"] == "merge-error")
 raise ValueError(args)

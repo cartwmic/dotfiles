@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """comment-sync: check and acknowledge unread comments on a pull request or artifact.
 
-usage: comment-sync check --pr OWNER/REPO#N | --shartifact ID
+usage: comment-sync check --pr OWNER/REPO#N [--from LOGIN] | --shartifact ID
        comment-sync ack   --pr OWNER/REPO#N | --shartifact ID [--ids ID,ID,...]
        comment-sync watch  --pr OWNER/REPO#N | --shartifact ID
        comment-sync check-all [--cwd DIR] [--timeout SECONDS]
@@ -15,6 +15,7 @@ None unread: exit 0.
 `check` saves all observed items as pending, including read items. On a pull request each token is id@rev, where rev is the update time or, failing that,
 the submission or creation time. Without a timestamp the token is the bare id. A bare seen id does not say which text was
 read: the first check upgrades it to the comment's revision when GitHub gives the comment one time only, and shows a comment whose update time differs once more. Later edits are unread. On a shartifacts page the token is always the bare id, so an edit to a comment already read is not detected.
+With `--from LOGIN`, `check` lists and saves only that person's comments and reviews, and also lists the review threads that person started and nobody resolved. `ack` does not clear a thread: resolve it on GitHub.
 `ack` never fetches. It replaces older seen revisions with the pending tokens from the last check, leaving later edits for the next check.
 With `--ids`, a full token selects that revision unless a newer revision is already seen; a bare id selects its pending revisions, or preserves an existing versioned seen revision, else selects the bare id itself.
 On a pull request `--ids` takes only ids as `check` prints them (issue:123, review:123, reviewsum:123), alone or with @rev, a GitHub time such as 2026-01-31T09:30:00Z. Anything else is refused with exit 2, and nothing is saved.
@@ -29,7 +30,7 @@ replaces it; ids only, never text). `check` and `ack` register their target too.
 `check-all` checks, for the working folder's toplevel, up to 5 registered targets plus the pull request of the checked-out branch (found with `gh pr view`; a branch with no pull request
 is not asked again for 5 minutes), fetching in parallel within one time budget (--timeout, default 8 seconds). It prints what `check` prints for each target, and for each target it
 could not read or that ran out of time a line `comment-sync could not check <target>: <reason>`. It never stays silent on a failure. No registered target and no branch pull request: no output, no network call.
-Exit 1 when any target has unread comments, else 3 when any could not be checked, else 0. Land calls `check` before review and again at merge.
+Exit 1 when any target has unread comments, else 3 when any could not be checked, else 0. Land calls `check --from <repo owner>` before the tests and again at merge.
 
 A failed read never passes the gate: if the comments cannot be fetched or understood, `check` exits 3 and saves nothing; an unreadable or unwritable state file makes `check` and `ack` exit 3.
 `check` exits 4 when the read failed for a transient reason (a network error or timeout, a 5xx or 429 from gh or shartifacts): the service is down, not the input. It is still a failure, and no caller may pass on it. Anything else stays 3.
@@ -80,7 +81,8 @@ DEFAULT_BUDGET = 8
 CALL_TIMEOUT = 120  # seconds one fetch may take; check-all lowers it to its budget
 ACTION_ID = str(uuid.uuid4())  # on every log row of this run
 LOG_EXTRA = {}  # more fields of this run's log row: unread_ids and acked_ids, each (target key, token), and failed_targets, each (target key, Problem)
-API_PATH = re.compile(r"repos/[\w.%-]+/[\w.%-]+/(?:issues|pulls)/[0-9]+/comments|graphql reviews", re.ASCII)
+API_PATH = re.compile(r"repos/[\w.%-]+/[\w.%-]+/(?:issues|pulls)/[0-9]+/comments|graphql review(?:s| threads)", re.ASCII)
+LOGIN = re.compile(r"[A-Za-z0-9_-]{1,39}(?:\[bot\])?")
 DEFAULT_BRANCHES = ("main", "master", "")
 PR_URL = re.compile(r"https?://[^/]+/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)")
 
@@ -215,16 +217,20 @@ def gh_api(path, *args):
     return stdout
 
 
-def gh_list(path):
-    stdout = gh_api(path, "--paginate", path)
+def gh_pages(path, *args):
+    """Every JSON document `gh api --paginate` prints, one per page."""
     try:
-        pages = json_values(stdout)
+        pages = json_values(gh_api(path, "--paginate", *args))
     except ValueError:
         raise Unreadable("gh api %s did not answer JSON", path)
     if not pages:
         raise Unreadable("gh api %s returned no JSON", path)
+    return pages
+
+
+def gh_list(path):
     comments = []
-    for page in pages:
+    for page in gh_pages(path, path):
         if not isinstance(page, list):
             raise Unreadable("gh api %s answered something that is not a list", path)
         if any(not isinstance(c, dict) or c.get("id") in (None, "") for c in page):
@@ -330,7 +336,7 @@ def pr_comment(kind, c):
             "author": str((c.get("user") or {}).get("login", "?")), "at": str(at), "body": body, "one_time": not updated or updated == posted}
 
 
-def pr_comments(ref):
+def pr_comments(ref, login=None):
     owner, repo, number = PR_REF.fullmatch(ref).groups()
     base = "repos/%s/%s" % (urllib.parse.quote(owner, safe=""), urllib.parse.quote(repo, safe=""))
     found = []
@@ -339,10 +345,39 @@ def pr_comments(ref):
                            ("review", gh_list("%s/pulls/%s/comments" % (base, number))),
                            ("reviewsum", gh_reviews(owner, repo, number))):
         for c in comments:
+            if login and not is_from(c, login):
+                continue
             comment = pr_comment(kind, c)
             if comment is not None:
                 found.append(comment)
     return found
+
+
+THREADS_QUERY = """query($owner: String!, $name: String!, $pr: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $pr) { reviewThreads(first: 100, after: $endCursor) {
+    pageInfo { hasNextPage endCursor }
+    nodes { isResolved comments(first: 1) { nodes { databaseId createdAt body author { login } } } } } } } }"""
+
+
+def open_threads(ref, login):
+    """The first comment of every unresolved review thread that `login` started."""
+    owner, repo, number = PR_REF.fullmatch(ref).groups()
+    found = []
+    for page in gh_pages("graphql review threads", "-f", "query=" + THREADS_QUERY, "-f", "owner=" + owner, "-f", "name=" + repo, "-F", "pr=" + number, "graphql"):
+        try:
+            for thread in page["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]:
+                first = thread["comments"]["nodes"][0]
+                comment = {"id": first["databaseId"], "user": first["author"], "body": first["body"], "created_at": first["createdAt"]}
+                item = pr_comment("review", comment)  # None for an agent's own note
+                if item and not thread["isResolved"] and is_from(comment, login):
+                    found.append(item)
+        except (KeyError, IndexError, TypeError):
+            raise Unreadable("the review threads of %s could not be read", key_of("pr", ref))
+    return checked(ref, found)
+
+
+def is_from(comment, login):
+    return str((comment.get("user") or {}).get("login", "")).lower() == login.lower()
 
 
 def shartifact_comments(page_id):
@@ -417,12 +452,15 @@ def key_of(kind, ref):
     return "shartifact:%s" % ref
 
 
-def fetch(kind, ref):
+def fetch(kind, ref, login=None):
     if kind != "pr":
         return [c for c in shartifact_comments(ref) if c["author"] != AGENT_AUTHOR]
-    comments = pr_comments(ref)
+    return checked(ref, pr_comments(ref, login))
+
+
+def checked(ref, comments):
     if not all(is_pr_token(c["token"]) for c in comments):
-        raise Unreadable("a comment on %s has an id or a time that is not in the usual form", key_of(kind, ref))
+        raise Unreadable("a comment on %s has an id or a time that is not in the usual form", key_of("pr", ref))
     return comments
 
 
@@ -612,16 +650,26 @@ def run(args):
         write_state(path, state)
         register(kind, ref)
         return 0, "acked", len({token_id(key, token) for token in acked}), 0
-    comments = fetch(kind, ref)
+    login = getattr(args, "login", None)
+    if login and kind != "pr":
+        raise Usage("--from needs --pr")
+    comments = fetch(kind, ref, login)
+    threads = open_threads(ref, login) if login else []
     unread, changed = decide(state, key, comments)
     if changed:
         write_state(path, state)
     register(kind, ref)
-    if not unread:
+    if not unread and not threads:
         return 0, "clean", len(comments), 0
-    show_unread(key, unread)
-    LOG_EXTRA["unread_ids"] = [(key, token) for token in sorted(c["token"] for c in unread)]
-    return 1, "unread", len(comments), len(unread)
+    if unread:
+        show_unread(key, unread)
+    if threads:
+        print("comment-sync: %d open review thread(s) from %s on %s; answer and resolve them on GitHub:" % (len(threads), login, key))
+        for c in threads:
+            print("  %s  %s  %s" % (c["id"], c["at"], excerpt(c["body"])))
+    waiting = {c["id"]: c["token"] for c in threads + unread}
+    LOG_EXTRA["unread_ids"] = [(key, token) for token in sorted(waiting.values())]
+    return 1, "unread", len(comments), len(waiting)
 
 
 def current_branch(directory):
@@ -717,7 +765,7 @@ def check_all(directory, budget):
 
 def log(args, started, outcome, seen, unread, error):
     name = "check-all:%s" % args.cwd if args.command == "check-all" else target(args)[2]
-    log_record({"command": args.command, "target": name, "outcome": outcome, "seen": seen, "unread": unread,
+    log_record({"command": args.command, "target": name, "from": getattr(args, "login", None), "outcome": outcome, "seen": seen, "unread": unread,
                 "duration_ms": round((time.monotonic() - started) * 1000), "error": error, **LOG_EXTRA})
 
 
@@ -736,7 +784,7 @@ def log_failures(pairs):
     return [{"target": log_target(key), "error": problem.for_log} for key, problem in pairs]
 
 
-LOG_FORMS = {"target": log_target, "unread_ids": log_ids, "acked_ids": log_ids, "failed_targets": log_failures, "error": lambda problem: problem.for_log}  # each other field is a number or a fixed word
+LOG_FORMS = {"target": log_target, "from": lambda login: login if LOGIN.fullmatch(login) else "(invalid)", "unread_ids": log_ids, "acked_ids": log_ids, "failed_targets": log_failures, "error": lambda problem: problem.for_log}  # each other field is a number or a fixed word
 
 
 def log_record(fields):
@@ -763,6 +811,7 @@ def parser():
     sub = top.add_subparsers(dest="command", required=True)
     for name in ("check", "ack", "watch"):
         add_target(sub.add_parser(name))
+    sub.choices["check"].add_argument("--from", dest="login", metavar="LOGIN", help="with --pr: only this person's comments, and the review threads they started that are still open")
     sub.choices["ack"].add_argument("--ids", metavar="ID,ID", help="ack pending revisions by id, or exact revisions by id@rev (rev is a GitHub time)")
     every = sub.add_parser("check-all")
     every.add_argument("--cwd", default=None, help="the working folder (default: the current one)")
