@@ -5,8 +5,15 @@ path=("$HOME/.local/share/op-shim" ${path:#"$HOME/.local/share/op-shim"})
 if [ -d "$HOME/.local/share/gh-wrapper/bin" ]; then
   path=("$HOME/.local/share/gh-wrapper/bin" ${path:#"$HOME/.local/share/gh-wrapper/bin"})
 fi
+{{ if and (eq .profile "personal") (not (includeTemplate "container" . | fromJson).enabled) -}}
+# Keep the intent CLI in ~/.local/bin ahead of the kit's saved workflow provider.
+if [ -d "$HOME/.local/share/agent-kit/bin" ]; then
+  path=(${path:#"$HOME/.local/share/agent-kit/bin"} "$HOME/.local/share/agent-kit/bin")
+fi
+{{ else -}}
 # The kit's wrappers (see ~/.zshenv) go ahead of the Rust `lean-change` shim again after path_helper.
 if [ -d "$HOME/.local/share/agent-kit/bin" ]; then
   path=("$HOME/.local/share/agent-kit/bin" ${path:#"$HOME/.local/share/agent-kit/bin"})
 fi
+{{ end -}}
 export PATH

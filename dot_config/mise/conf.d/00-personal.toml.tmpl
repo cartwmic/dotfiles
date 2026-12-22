@@ -1,0 +1,15 @@
+{{- /* Pin and bump scripts edit dot_config/mise/config.toml directly as literal TOML. Work deploys it verbatim. */ -}}
+{{- $config := include "dot_config/mise/config.toml" | fromToml -}}
+{{- with (dig "env" "_" dict $config) -}}
+{{-   $paths := without .path "{{ env.HOME }}/.local/share/agent-kit/bin" -}}
+{{-   range $paths -}}
+{{-     if contains "agent-kit/bin" . }}{{ fail "agent-kit/bin stayed in env._.path" }}{{ end -}}
+{{-   end -}}
+{{-   if $paths -}}
+{{-     $_ := set . "path" $paths -}}
+{{-   else -}}
+{{-     $_ := unset . "path" -}}
+{{-     if not . -}}{{- $_ := unset $config.env "_" -}}{{- end -}}
+{{-   end -}}
+{{- end -}}
+{{- $config | toToml -}}

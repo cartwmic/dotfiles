@@ -7,6 +7,7 @@ mise or a mise-managed gh is missing.
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,6 +15,8 @@ from pathlib import Path
 from test_gh_installer import DATA, render, run_script
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import zsh_startup  # noqa: E402
 ACTIVATE = 'eval "$(mise activate zsh)"'
 MISE = shutil.which("mise")
 ZSH = shutil.which("zsh")
@@ -40,8 +43,7 @@ class GhPath(unittest.TestCase):
         self.home.mkdir()
         self.zdot = self.tmp / "zdot"
         self.zdot.mkdir()
-        shutil.copy(ROOT / "dot_zshenv", self.zdot / ".zshenv")
-        shutil.copy(ROOT / "dot_zprofile", self.zdot / ".zprofile")
+        self.startup("axon-work-computer")
         self.assertIn(ACTIVATE, (ROOT / "private_dot_zshrc.tmpl").read_text())     # the line this test stands in for
         (self.zdot / ".zshrc").write_text(ACTIVATE + "\n")
         self.mise_cfg = self.home / ".config" / "mise"
@@ -52,7 +54,12 @@ class GhPath(unittest.TestCase):
         (self.proj / "bin").mkdir(parents=True)
         (self.proj / "mise.toml").write_text('[env]\n_.path = ["%s"]\n' % (self.proj / "bin"))
 
+    def startup(self, profile):
+        for name in ("zshenv", "zprofile"):
+            (self.zdot / ("." + name)).write_text(zsh_startup.render(name, profile))
+
     def install(self, profile="axon-work-computer", data=DATA):
+        self.startup(profile)
         ran = run_script(self.tmp, render(self.tmp, data, profile=profile, home=self.home).stdout, self.home)
         self.assertEqual(ran.returncode, 0, ran.stderr)
         self.assertTrue(self.wrapper.exists())
