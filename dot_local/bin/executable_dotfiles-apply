@@ -359,7 +359,8 @@ def normalize(path, home):
 
 
 def tell_codex(paths, home):
-    """When one of these paths is Codex's, run the script that makes Codex trust its hooks; it fails when Codex could not be told."""
+    """When one of these paths is Codex's, run the script that makes Codex trust its hooks; it fails when Codex could not be told. The caller passes what was asked for,
+    not only what was pending: an earlier run may have put the files there and then failed to tell Codex."""
     trust = os.path.join(home, CODEX_TRUST)
     if any((path + os.sep).startswith(os.path.join(home, ".codex", "")) for path in paths) and always_runs(trust):
         chezmoi("apply", "--include=scripts", trust)
@@ -381,7 +382,6 @@ def apply_paths(named, entries, home, leave=(), guard=None):
         raise Stop("other-pending", "these are also pending, and you did not name them, so nothing was applied:\n  %s\n"
                    "Name them too, or pass --whole-commit to take everything pending." % "\n  ".join(others))
     if not todo:
-        tell_codex(named, home)  # the files are current, but the run that put them there may have failed to tell Codex
         return []
     if guard:
         guard(todo)
@@ -394,7 +394,6 @@ def apply_paths(named, entries, home, leave=(), guard=None):
         chezmoi("apply", "--recursive=false", "--exclude=scripts", *files)
     for path in scripts:
         chezmoi("apply", "--include=scripts", path)
-    tell_codex(files, home)
     return parents + todo
 
 
@@ -452,6 +451,10 @@ def apply(args, record, home, source, argv):
 
     applied = apply_whole(entries, guard) if record["whole"] else apply_paths(named, entries, home, leave, guard)
     record["paths"] = [path.replace(home, "~", 1) if path.startswith(home + os.sep) else path for path in applied]
+    if not record["whole"]:
+        tell_codex(named + applied, home)
+    elif not applied:   # with something pending, dotfiles-update has just run every script itself
+        tell_codex([os.path.join(home, ".codex")], home)
     if not applied:
         record["outcome"] = "nothing-to-do"
         print("dotfiles-apply: nothing to do: tested commit %s (%s) is in place and everything asked for is already current" % (commit[:12], run))

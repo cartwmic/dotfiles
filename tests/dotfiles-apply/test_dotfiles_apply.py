@@ -575,10 +575,18 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
             r = self.apply("--contains", change, ".codex/hooks.json")
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
             self.assertEqual(self.log()[-1]["outcome"], "failed")
+        r = self.apply("--contains", change, "--whole-commit")  # a whole install that finds nothing pending asks Codex too
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.write("dot_a", "three\n")
+        change = self.commit("another file")
+        self.set_green(change)
+        r = self.apply("--contains", change, ".codex/hooks.json", ".a")  # another file is pending and the Codex file is not
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.read(".a"), "three\n")
         (self.home / "no-codex").unlink()
         r = self.apply("--contains", change, ".codex/hooks.json")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.read("trust-ran"), "trusted\n" * 4)
+        self.assertEqual(self.read("trust-ran"), "trusted\n" * 6)
 
     def test_a_script_you_did_not_name_is_other_pending(self):
         self.write("dot_a", "two\n")
