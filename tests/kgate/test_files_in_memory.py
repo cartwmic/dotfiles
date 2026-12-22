@@ -245,8 +245,11 @@ class Jobs(unittest.TestCase):
     def test_a_job_that_really_fills_a_small_space_ends_as_69_with_the_message(self):
         with small_space(self.tmp / "small") as (real, mib):
             self.profile(extra='files_in_memory = "%dMi"' % mib)
-            cmd = 'dd if=/dev/zero of="$FAKE_SPACE/kgate-fill" bs=1M count=%d; sleep 0.1; rm "$FAKE_SPACE/kgate-fill"; echo the test says it passed; exit 0' % (mib + 1)
-            done, rec = self.run_job("--", "sh", "-c", cmd, FAKE_SPACE=str(real))
+            cmd = 'dd if=/dev/zero of="$FAKE_SPACE/kgate-fill" bs=1M count=%d; echo the test says it passed; exit 0' % (mib + 1)
+            try:
+                done, rec = self.run_job("--", "sh", "-c", cmd, FAKE_SPACE=str(real))
+            finally:
+                (real / "kgate-fill").unlink(missing_ok=True)
         self.assertIn("No space left on device", done.stdout)
         self.assertIn("the test says it passed", done.stdout)
         self.assertEqual((done.returncode, rec["files_full"], rec["files_peak_bytes"]), (69, True, mib << 20), done.stdout)
