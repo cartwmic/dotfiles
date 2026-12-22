@@ -15,11 +15,39 @@ Two things use it:
 
 ## What stopped on 2026-12-22 on the personal profile
 
-- **The two-minute agent-events timer.** Its default is now off, and its files are removed. The Pi database it filled stays, and `agent-events status` still answers by hand. To run the timer on one machine again, set `agentEvents.enabled: true` in that machine's chezmoi data and apply.
+- **The two-minute agent-events timer.** Its default is now off, and its files are removed. The Pi database it filled stays, and `agent-events status` still answers by hand. To run it on one machine again, see [Turning the timer on again](#turning-the-timer-on-again).
 - **The version bump script**, `agent_kit_bump.py`. `scripts/check-release-pins.py` now checks the Loop Engine pins only.
 - **The unused `workflows` command**, its link and its settings file. The catalog it wrote, `~/.local/share/workflows`, stays.
 
-To undo all three, revert the commit that added this page and apply once. Pi numbers for the time in between may be missing.
+## The way back
+
+Revert the pull request that added this page. Once the revert is on main, run this once:
+
+```sh
+dotfiles-update \
+  --take-source ~/.config/systemd/user/agent-events.service \
+  --take-source ~/.config/systemd/user/agent-events.timer \
+  --take-source ~/.config/workflows/workflows.toml \
+  --take-source ~/.local/bin/workflows \
+  --take-source ~/.local/share/agent-kit/bin/workflows \
+  --take-source ~/.local/user_scripts/agent_kit_bump.py
+```
+
+It brings the six files back and starts the timer. Pi numbers for the time in between may be missing.
+
+The flags are needed because `dotfiles-update` cannot tell that the retirement removed these files: it takes them for files you deleted, leaves them out, and runs no script, so the timer stays off.
+
+## Turning the timer on again
+
+Set `agentEvents.enabled: true` in that machine's chezmoi data, then run this once, with the flags for the same reason:
+
+```sh
+dotfiles-update --no-pull \
+  --take-source ~/.config/systemd/user/agent-events.service \
+  --take-source ~/.config/systemd/user/agent-events.timer
+```
+
+Both commands were tried on Linux, in a scratch home. On a Mac the timer is one file, `~/Library/LaunchAgents/local.agent-events.plist`: name that in place of the two units. This was not tried on a Mac.
 
 ## What would let it go
 
