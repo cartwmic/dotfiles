@@ -44,7 +44,11 @@ Not covered: Antigravity (our notes have it running hooks for shell commands onl
 
 To stop only this check, set `CHECKS = ()` in `hooks/t3_text_gate.py` and apply. The hook still runs and still refuses a call it cannot read, and the `key or token` class stays on at the other doors.
 
-To remove all of it, do these steps on each personal machine. A person pastes the commands: the browse-only guard refuses an agent that edits these settings files. A revert alone is not enough: the hook and its files stay, but not the code they need, so every T3 call with text is refused, clean or not, until step 3.
+To take all of it back, revert the pull request that added it and run `dotfiles-update` on each personal machine. That stops this check there and takes the key class out of the other doors. What stays is harmless: the hook's registration, three files, and one start of the script for each call to these tools. The script sees the older `vouch_adapter.py` beside it and lets every call go.
+
+#### To remove the leftovers too
+
+Optional, after the revert. A person pastes these commands: the browse-only guard refuses an agent that edits these settings files.
 
 1. Save the four settings files. For an exact return, do this before the check is first installed.
 
@@ -52,8 +56,7 @@ To remove all of it, do these steps on each personal machine. A person pastes th
 (umask 077; tar -C ~ -cf ~/t3-text-copy.tar .claude/settings.json .codex/hooks.json .codex/config.toml .cursor/hooks.json)
 ```
 
-2. Revert the pull request that added the check and run `dotfiles-update`. This takes the key class out of the other doors.
-3. Take this hook's entries out, with its Codex trust entry, and delete its files. Every other change to the settings files stays.
+2. Take this hook's entries out, with its Codex trust entry, and delete its files. Every other change to the settings files stays.
 
 ```sh
 n=$(jq '[.hooks.PreToolUse[] | tojson | contains("hooks/t3_text_gate.py")] | index(true)' ~/.codex/hooks.json)
@@ -65,9 +68,9 @@ done
 rm -r ~/.pi/agent/extensions/t3-text-gate ~/.local/share/agent-harness/hooks/t3_text_gate.py ~/.local/share/agent-harness/hooks/t3_text_leak.py
 ```
 
-4. Restart open agent sessions: they may still hold the old hook. If you added a Codex hook after this one, trust it again with `/hooks` in Codex, because its position changed.
+3. Restart open agent sessions: they may still hold the old hook, and with its files gone it refuses every call with text. If you added a Codex hook after this one, trust it again with `/hooks` in Codex, because its position changed.
 
-If step 3 goes wrong, put the whole copy back, then run its last line. This loses every change made to the four files since the copy.
+If step 2 goes wrong, put the whole copy back, then run its last line. This loses every change made to the four files since the copy.
 
 ```sh
 tar -C ~ -xpf ~/t3-text-copy.tar
@@ -97,6 +100,6 @@ To see the false-hit rate on a sample of recent merged descriptions: `scripts/pu
 
 ## Way back
 
-Revert the commit that added it. The doors refuse when the command is not on PATH, so the revert removes the calls and the command in one step; the table and the hook rule go with it. The check of T3's own tools needs more steps: "Way back" in its section above.
+Revert the commit that added it. The doors refuse when the command is not on PATH, so the revert removes the calls and the command in one step; the table and the hook rule go with it. The check of T3's own tools leaves harmless files behind: "Way back" in its section above.
 
 Exit status: 0 pass, not checked or skipped; 1 refused; 2 could not check (bad table, terms or gh failure): nothing passes then.

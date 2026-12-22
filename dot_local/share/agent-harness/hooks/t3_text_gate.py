@@ -29,8 +29,13 @@ from collections import namedtuple
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I leaves it out
 import vouch_adapter  # noqa: E402
 
-CHECKS = ("leak",)
 PASS = 10
+# Reverted: a revert puts the older vouch_adapter.py back but leaves this file and its registration, so with the older file every call may go. The older file has
+# log_failure and no log_row; an empty or cut-off file has neither, and is refused like any other failure.
+if hasattr(vouch_adapter, "log_failure") and not hasattr(vouch_adapter, "log_row"):
+    sys.exit(PASS)
+
+CHECKS = ("leak",)
 SERVER = "t3-code"
 # tool: the fields that hold text other people will read. `comments[].body` is the body of each entry of `comments`.
 TEXT_TOOLS = {
