@@ -297,7 +297,7 @@ echo '{"thread":{"activeRunId":"active"}}'`);
   for (const id of idle) same(await threadLiveState(paths, id), 'idle', id);
   for (const id of ['gone','absent']) same(await threadLiveState(paths, id), 'missing', id);
   const made = {...paths, t3Db: t3MadeDb()};
-  for (const [id, state] of [['made-running','live'], ['made-background','live'], ['made-background-done','idle'], ['made-done','idle'], ['absent','missing']]) same(await threadLiveState(made, id), state, `${id} in T3's own database`);
+  for (const [id, state] of [['made-running','live'], ['made-background','live'], ['made-second-session','live'], ['made-background-done','idle'], ['made-done','idle'], ['absent','missing']]) same(await threadLiveState(made, id), state, `${id} in T3's own database`);
   same(await threadLiveState({...paths, t3Db: db+'.absent'}, 'absent'), 'live', 'no database');
   same(await threadLiveState({...paths, sqliteBin:'/nonexistent/sqlite3'}, 'absent'), 'live', 'no sqlite');
   const broken = path.join(tmpRoot, 'broken.sqlite');

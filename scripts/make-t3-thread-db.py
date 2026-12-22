@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Make tests/t3-workflows/fixtures/t3-made.sqlite.gz: a database that T3 itself wrote, for the tests of the watchdog's "is this thread working?" read.
 
-A scratch T3 server runs four threads with the real `claude` program, which talks to a stand-in model in this process. Nothing is read from this user's T3, and no real model is called.
+A scratch T3 server runs five threads with the real `claude` program, which talks to a stand-in model in this process. Nothing is read from this user's T3, and no real model is called.
   made-done             its run is over
   made-running          its run is still in a command
   made-background       its run is over, and a command it started still runs in the background
   made-background-done  its run is over, and so is its background command
+  made-second-session   it has two sessions: the old one is idle, and a command of the active one runs in the background
+T3 is also asked to start a second session in made-background. It must refuse, because that would end the command. So background work is only ever in a thread's active session, and the watchdog reads only that one.
 The server's sign-in rows are left out of the file. The committed file was made with T3 0.1.18-nightly.20261221.6587. Make it again when T3 changes how it stores provider threads:
 
   python3 scripts/make-t3-thread-db.py T3_PROGRAM CLAUDE_PROGRAM [OUT.sqlite.gz]
@@ -33,6 +35,7 @@ COMMANDS = {
     "running": {"command": "sleep 900", "timeout": 600000, "description": "wait"},
     "background": {"command": "sleep 900", "run_in_background": True, "description": "wait"},
     "background-done": {"command": "sleep 2", "run_in_background": True, "description": "wait"},
+    "second-session": {"command": "sleep 900", "run_in_background": True, "description": "wait"},
 }
 STATE_SQL = """
 SELECT t.thread_id, (SELECT group_concat(status) FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id),
@@ -102,13 +105,18 @@ def free_port():
         return probe.getsockname()[1]
 
 
+def finished(db, thread):
+    with sqlite3.connect(db, uri=True) as conn:
+        return conn.execute("SELECT group_concat(status) FROM orchestration_v2_projection_runs WHERE thread_id = ?", (thread,)).fetchone()[0] == "completed"
+
+
 def settled(db):
     with sqlite3.connect(db, uri=True) as conn:
         state = {thread: (runs, pending) for thread, runs, pending in conn.execute(STATE_SQL)}
     runs = {thread: set(str(states).split(",")) for thread, (states, _) in state.items()}
     pending = {thread: count for thread, (_, count) in state.items()}
-    return (runs["made-done"] == runs["made-background"] == runs["made-background-done"] == {"completed"} and runs["made-running"] == {"running"}
-            and pending["made-background"] == 1 and pending["made-background-done"] == 0)
+    return (runs["made-done"] == runs["made-background"] == runs["made-background-done"] == runs["made-second-session"] == {"completed"} and runs["made-running"] == {"running"}
+            and pending["made-background"] == pending["made-second-session"] == 1 and pending["made-background-done"] == 0)
 
 
 def make(t3, claude, out, work):
@@ -141,17 +149,30 @@ def make(t3, claude, out, work):
         until("the server", lambda: run([t3, "workflow", "list", "--json", "--base-dir", str(base)]).returncode == 0)
         project_id = re.search(r"Added project (\S+)", cli("project", "add", str(project), "--title", "scratch")).group(1)
         token = cli("auth", "session", "issue", "--ttl", "5m", "--scope", "orchestration:read", "--scope", "orchestration:operate", "--token-only").strip()
+
+        def dispatch(kind, case, **fields):
+            payload = {"type": kind, "createdBy": "agent", "creationSource": "mcp", "commandId": str(uuid.uuid4()), "threadId": f"made-{case}", **fields}
+            return run([node, "-e", DISPATCH_JS], json.dumps({"token": token, "payload": payload, "port": port}))
+
+        def second_session(case):
+            return dispatch("message.dispatch", case, messageId=str(uuid.uuid4()), text=f"scratch case {case}.", attachments=[], freshContext=True, dispatchMode={"type": "start_immediately"})
+
         for case in COMMANDS:
-            payload = {"type": "thread.create", "createdBy": "agent", "creationSource": "mcp", "commandId": str(uuid.uuid4()), "threadId": f"made-{case}",
-                       "projectId": project_id, "title": case, "modelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-5-5"},
-                       "runtimeMode": "full-access", "interactionMode": "default", "branch": None, "worktreePath": None}
-            done = run([node, "-e", DISPATCH_JS], json.dumps({"token": token, "payload": payload, "port": port}))
+            done = dispatch("thread.create", case, projectId=project_id, title=case, modelSelection={"instanceId": "claudeAgent", "model": "claude-haiku-5-5"},
+                            runtimeMode="full-access", interactionMode="default", branch=None, worktreePath=None)
             if done.returncode:
                 raise SystemExit(f"could not make thread {case}: {done.stdout}{done.stderr}")
         for case in COMMANDS:
-            cli("thread", "send", f"made-{case}", "-", text=f"scratch case {case}.")
+            cli("thread", "send", f"made-{case}", "-", text="hello" if case == "second-session" else f"scratch case {case}.")
         db = f"file:{base / 'userdata/statev2.sqlite'}?mode=ro"
-        until("the four threads", lambda: settled(db))
+        until("the first session", lambda: finished(db, "made-second-session"))
+        done = second_session("second-session")
+        if done.returncode:
+            raise SystemExit(f"no second session: {done.stdout}{done.stderr}")
+        until("the five threads", lambda: settled(db))
+        refused = second_session("background")
+        if "a fresh session would end them" not in refused.stdout:
+            raise SystemExit(f"T3 no longer refuses a second session while a command runs in the background: {refused.stdout}{refused.stderr}")
         copy = work / "made.sqlite"
         with sqlite3.connect(db, uri=True) as conn:
             conn.execute("VACUUM INTO ?", (str(copy),))

@@ -236,6 +236,52 @@ noteTold({main:['m1'], stuck:['s1','s2'], lostNotices:[]});
 same(JSON.parse(fs.readFileSync(stateFile, 'utf8')).untold, {main:['m2'], stuck:[], lostNotices:['l1']}, 'and in the file');
 """)
 
+    def test_a_scan_keeps_what_an_overlapping_scan_saved(self):
+        """Both scans have read the state file. One saves what it found and stops, then the other saves, in either order."""
+        overlap = r"""
+const {scanCandidates, watchdogPaths, noteTold} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const save = (mainCheck) => scanCandidates(Date.now(), watchdogPaths(), mainCheck); // one scan up to its save: it reads the file, asks about main, and sends nothing
+const overlap = (laterMain, meanwhile = () => {}) => save(async () => { await save(async () => laterMain); meanwhile(); return []; }); // the scan that started first saves last
+const untold = () => JSON.parse(fs.readFileSync(stateFile, 'utf8')).untold;
+"""
+        with self.subTest("overlap-main"):
+            scenario("overlap-main", overlap + r"""
+const earlier = await overlap([MAIN_FAULT]);
+same(earlier.mainAlerts, 0, 'the earlier scan did not find it');
+oneCard('the next scan', await scan(), MAIN_FAULT);
+await quiet('after the card');
+""")
+        with self.subTest("overlap-main-other-order"):
+            scenario("overlap-main-other-order", overlap + r"""
+let firstSaved, second;
+const first = new Promise((done) => { firstSaved = done; });
+await save(async () => { second = save(async () => { await first; return []; }); return [MAIN_FAULT]; });
+same(untold().main, [MAIN_FAULT], 'the first scan saved it and stopped');
+firstSaved();
+same((await second).mainAlerts, 0, 'the second scan did not find it');
+oneCard('the next scan', await scan(), MAIN_FAULT);
+await quiet('after the card');
+""")
+        with self.subTest("overlap-notice"):
+            scenario("overlap-notice", overlap + r"""
+failedRun('f0e1d2c3b4a5');
+await scan();
+age();
+await scan();
+const earlier = await save(async () => { age(); await save(async () => []); return []; });
+same([earlier.lostNotices.length, untold().lostNotices.length], [0, 1], 'only the later scan gave up on the notice');
+oneCard('the next scan', await scan(), 'the Coordinator was not told: ', 'run change f0e1d2c3 is failed');
+await quiet('after the card');
+""")
+        with self.subTest("overlap-told"):
+            scenario("overlap-told", overlap + r"""
+await overlap([MAIN_FAULT], () => noteTold({main:[MAIN_FAULT], stuck:[], lostNotices:[]}));
+same(untold().main, [], 'what the later scan told does not come back');
+await overlap([MAIN_FAULT]);
+await overlap([]);
+same(untold().main, [MAIN_FAULT], 'a line that both scans started with is there once');
+""")
+
     def test_a_failure_is_known_by_what_it_is(self):
         scenario("failure-key", r"""
 const {failureKey} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');

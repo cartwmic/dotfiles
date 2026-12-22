@@ -377,7 +377,7 @@ function isTraceCrash(row: unknown): boolean {
 }
 
 // Lines a scan found that are not yet in a message or on a card. The marks in Alerted are saved before anything is sent, so a scan that stops in between would leave them told to nobody.
-// They are saved in the same write as the marks (saveScan), the next scan takes them again (takeUntold), and they go once they were sent or are on the card (dropUntold). A stop can repeat a line. It cannot lose one.
+// They are saved in the same write as the marks (saveScan), the next scan takes them again (takeUntold), and they go once they were sent or are on the card (dropUntold). A stop can repeat a line. It cannot lose one, also when another scan saves in between.
 interface Untold {
   main: string[];
   stuck: string[];
@@ -519,11 +519,14 @@ export function noteTold(told: Untold): void {
   mutateDeliveries(commonPaths().alertedPath, (_, saved) => dropUntold(saved, told));
 }
 
-// The scan's last write. The send and read-back records live in the file, so what they wrote is kept. `unseen` are the notices this scan gave up on: they are settled together with the lines that now carry them.
+// The scan's last write. The send and read-back records live in the file, so what they wrote is kept. So are the lines that another scan added since this one started (`before`): nobody else holds them if that scan stopped. `unseen` are the notices this scan gave up on: they are settled together with the lines that now carry them.
 function saveScan(file: string, alerted: Alerted, before: string, found: Candidates, unseen: string[]): string {
-  alerted.deliveries = readAlerted(file).deliveries;
+  const saved = readAlerted(file);
+  alerted.deliveries = saved.deliveries;
   settle(alerted.deliveries ?? [], unseen, "readback-failed");
   alerted.untold = { main: found.details.slice(0, found.mainAlerts), stuck: [...found.stuck], lostNotices: [...found.lostNotices] };
+  dropUntold(saved, (JSON.parse(before) as Alerted).untold); // `found` already has the lines this scan started with
+  for (const key of ["main", "stuck", "lostNotices"] as const) alerted.untold[key].push(...saved.untold[key].filter((line) => !alerted.untold[key].includes(line)));
   return JSON.stringify(alerted) === before ? "" : writeAlerted(file, alerted);
 }
 
