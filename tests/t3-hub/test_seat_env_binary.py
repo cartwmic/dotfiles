@@ -15,7 +15,7 @@ from pathlib import Path
 
 from test_bundled_skills_binary import StandIn
 from test_fizzy_grove_binary import find_binary
-from test_t3_hub import KEEP, binary_seat_file, fleet_env
+from test_t3_hub import fleet_env, seats_for
 
 
 def hook_sees(binary, seat_file):
@@ -50,8 +50,9 @@ class SeatEnvBinaryTest(unittest.TestCase):
             self.skipTest("no claude binary found (set CLAUDE_BINARY to check one)")
         env = fleet_env("personal")
         try:
-            for seat in sorted(KEEP) + ["homelab-chat"]:
-                seat_file = binary_seat_file(env, seat)
+            for seat in sorted(seats_for("personal")) + ["homelab-chat"]:
+                seat_file = env.home / ("seat-%s.json" % seat)
+                seat_file.write_text(env.render("dot_claude/fleet/seat-%s.json.tmpl" % seat))
                 self.assertEqual(hook_sees(binary, seat_file), seat, "Claude Code %s: a SessionStart hook under seat file %s does not see COORDINATOR_SEAT=%s" % (binary, seat_file.name, seat))
         finally:
             env.close()

@@ -122,7 +122,7 @@ class SeatComputerFilesTest(unittest.TestCase):
                 self.assertEqual(set(off.values()), {"off"}, profile)
                 self.assertFalse(KEEP & set(off), profile)
                 self.assertTrue({"no-ai-slop", "hill-climb", "omarchy"} <= set(off), profile)
-                self.assertEqual(f["permissions"], {"deny": ["Artifact", "ListAgents", "ReportFindings", "ScheduleWakeup", "Workflow"]}, profile)
+                self.assertEqual(f["permissions"], {"deny": [] if profile == "personal" else ["Artifact", "ListAgents", "ReportFindings", "ScheduleWakeup", "Workflow"]}, profile)
                 self.assertEqual(f["claudeMdExcludes"], ["%s/.claude/CLAUDE.md" % h.home], profile)
                 hooks = f["hooks"]["SessionStart"]
                 self.assertEqual(len(hooks), 1, profile)

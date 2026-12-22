@@ -107,8 +107,9 @@ MUTATIONS = [
     ("codex: the hub block is written with both switches off", 'elif os.environ.get("HUB_HOME"):', "elif True:", C),
     # seat-file template
     ("fleet: Artifact is not denied", '"claude": ["Artifact"]', '"claude": ["Artifacts"]', S),
-    ("fleet: the lead keeps the four unused tools", '"capability": "lead",\n      "instructions": "full",\n      "deny_tool_classes": ["artifact", "unused_orchestration"],',
-     '"capability": "lead",\n      "instructions": "full",\n      "deny_tool_classes": ["artifact"],', S),
+    ("fleet: a role loses a tool on personal", '"deny_tool_classes": [],\n      "work_deny_tool_classes": ["artifact", "unused_orchestration", "user_question", "file_write"]',
+     '"deny_tool_classes": ["file_write"],\n      "work_deny_tool_classes": ["artifact", "unused_orchestration", "user_question", "file_write"]', S),
+    ("fleet: the work profile loses its denials", '(eq .ctx.profile "axon-work-computer") (hasKey $def "work_deny_tool_classes")', "false", F),
     ("fleet: the builder has no advisor model", ', "model": "opus-medium" }', " }", S),
     ("fleet: the lead excludes ~/.claude/CLAUDE.md", '"capability": "lead",\n      "instructions": "full"', '"capability": "lead",\n      "instructions": "worker"', S),
     ("fleet: COORDINATOR_SEAT is not the seat", '(dict "COORDINATOR_SEAT" .seat)', '(dict "COORDINATOR_SEAT" "seat")', F),
