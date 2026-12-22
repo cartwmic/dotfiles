@@ -123,6 +123,8 @@ Both profiles, by decision (no row, because no profile is left out): the shartif
 
 ## Agent seat instances
 
+Builder and scout are model settings, not roles (`helper_settings` in `seats/seats.json`): each has a row in the model table and a settings file, and no role file.
+
 On personal desktops, use `seat-models show` to find each model and instance. Leads, builders, reviewers and computer use run on the default instance for their harness. Claude Code uses `claudeAgent` with global instructions, skills, hooks and cache settings. The reviewer has no separate cache lifetime or idle compaction setting. The coordinator, scheduled read-only jobs and homelab chat use the instances below. The work profile creates no T3 instances.
 
 The personal settings script removes old worker instances and their picker preferences on apply. Follow the [upgrade order](../dot_local/share/agent-harness/seats/CONTRACT.md#harness-settings) before merging. An existing model table keeps its entries until you change them with `seat-models set`.

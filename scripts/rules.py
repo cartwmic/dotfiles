@@ -22,9 +22,9 @@ GLOBAL = "canonical/instructions/AGENTS.md"
 PERSONAL = "canonical/instructions/profile-personal.md"
 OUTPUTS = (GLOBAL, PERSONAL, "canonical/instructions/profile-work.md", "design-principles.md",
            "canonical/skills/main-inbox/SKILL.md",
-           *(f"seats/{seat}.md" for seat in ("builder", "computer", "coordinator", "lead", "main", "reviewer", "scout")))
+           *(f"seats/{seat}.md" for seat in ("computer", "coordinator", "lead", "main", "reviewer")))
 REQUIRED_AUDITS = {
-    "R16": ("seats/scout.md", "**Model:** `seat-models get scout`"),
+    "R16": ("seats/lead.md", "scout model setting (`seat-models get scout`)"),
     "L22": (GLOBAL, "harness's question tool"),
     "L23": (GLOBAL, "about 120 words"),
 }
@@ -125,7 +125,7 @@ def report(rules, coverage):
 def seat_proofs(policy, seats, profile):
     """Check both omissions and extra denials against the rendered Claude settings."""
     covered = set()
-    for seat, definition in policy["seats"].items():
+    for seat, definition in {**policy["seats"], **policy.get("helper_settings", {})}.items():
         classes = set(definition["deny_tool_classes"])
         if profile == "axon-work-computer":
             classes = set(definition.get("work_deny_tool_classes", classes))
@@ -163,15 +163,16 @@ def evidence():
 
     policy = json.loads((HARNESS / "seats/seats.json").read_text())
     coverage = {"seat." + name: {} for name in policy["tool_classes"]}
+    names = [*policy["seats"], *policy["helper_settings"]]
     template = "\n".join('{{ includeTemplate "fleet_seat" (dict "seat" "' + seat + '" "ctx" .) | fromJson | toJson }}'
-                         for seat in policy["seats"])
+                         for seat in names)
     for profile in PROFILES:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             hook = execute((HARNESS / "hooks/bash_rules.py.tmpl").read_text(), profile, home)
             for name, status in bash_proofs(profile, home, hook).items():
                 coverage.setdefault("bash." + name, {})[profile] = status
-            seats = dict(zip(policy["seats"], map(json.loads, execute(template, profile, home).splitlines()), strict=True))
+            seats = dict(zip(names, map(json.loads, execute(template, profile, home).splitlines()), strict=True))
             for name in seat_proofs(policy, seats, profile):
                 coverage["seat." + name][profile] = "yes"
     sys.path.insert(0, str(ROOT / "tests/agent-check"))
