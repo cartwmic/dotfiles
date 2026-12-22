@@ -296,6 +296,8 @@ def judge_replies(receipt, replies, writers):
             raise ValueError(f"{name}: the reader thread wrote this file or already read it")
         if reply["file_sha256"] != receipt["sha256"] or reply["unread"] != []:
             raise ValueError(f"{name}: did not read these exact bytes in full")
+        if not isinstance(reply["findings"], list):
+            raise ValueError(f"{name}: findings must be a list")
         used.add(thread)
         readers.append(dict(name=name, model=model, thread=thread))
         for item in reply["findings"]:

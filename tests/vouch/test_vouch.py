@@ -249,6 +249,7 @@ class AddRunVerify(Base):
             (receipt, dict(neon=dict(reader="ALICE"))), (receipt, dict(neon=dict(reader="Thread-Opus"))), (receipt, dict(neon=dict(reader=" "))),
             (receipt, dict(neon=dict(model="gpt-6.3-astra"))), (receipt, dict(neon=dict(file_sha256="other"))),
             (receipt, dict(neon=dict(unread=["facts.md"]))), (receipt, dict(neon=dict(unread=None))),
+            (receipt, dict(neon=dict(findings={}))),
             *((receipt, dict(neon=dict(findings=[{**blocking, **bad}]))) for bad in
               (dict(misleads=" "), dict(misleads=None), dict(detail=""), dict(section="9"), dict(kind="style"))),
         ]
@@ -280,6 +281,16 @@ class AddRunVerify(Base):
         self.assertEqual(rounds, [1, 2, 3, 1, 2])
         other = self.write("other.md")
         self.assertEqual(json.loads(self.judge(other, self.submit(other)).stdout), {"round": 1})
+
+    def test_a_review_cut_off_between_its_two_records_is_not_a_round(self):
+        f = self.write("r.md")
+        risk = dict(findings=[dict(kind="hidden-risk", section="1", detail="No undo", misleads="Thinks it can be undone")])
+        self.assertEqual(json.loads(self.judge(f, self.submit(f), neon=risk).stdout), {"round": 1})
+        self.assertEqual(self.judge(f, self.submit(f)).returncode, 0)
+        path = self.work / ".vouch/records.jsonl"
+        path.write_text("".join(path.read_text().splitlines(True)[:-1]))
+        self.assertFalse(self.signed_off(f))
+        self.assertEqual(json.loads(self.judge(f, self.submit(f)).stdout), {"round": 2})
 
     def test_a_page_signed_by_two_readers_before_this_release_stays_signed(self):
         old = Path(__file__).parent / "fixtures/two-reader-records.jsonl"

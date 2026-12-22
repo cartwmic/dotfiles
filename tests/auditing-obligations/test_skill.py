@@ -53,6 +53,14 @@ class SkillFolderTest(unittest.TestCase):
         self.assertEqual(shipped - linked, set())
         self.assertEqual(CLI, ["adapt_inputs.py", "check_coverage.py", "cut_window.py", "merge_obligations.py", "shard_obligations.py", "standing.py"])
 
+    def test_the_personal_text_names_every_reviewer_and_blocks_on_no_note(self):
+        """The work computer keeps the two-reader text, so each place that differs is a template branch."""
+        personal = "".join(re.sub(r'{{ if eq \.profile "personal" -?}}(.*?){{-? else -?}}.*?{{-? end }}', r"\1", support.source(name).read_text(), flags=re.S)
+                           for name in ("SKILL.md", "references/checks.md", "references/repair.md"))
+        self.assertNotIn("{{", personal)
+        self.assertIn("Every configured reviewer returns findings to you", personal)
+        self.assertNotRegex(personal, r"(?i)two (independent|read-only)|both (readers|reviewers|sets)|resolve all findings|addresses findings")
+
     def test_the_old_skill_is_gone_and_no_script_or_reference_depends_on_the_retired_ledger(self):
         self.assertFalse((SKILL.parent / "auditing-dropped-asks").exists())
         for p in list(SCRIPTS.rglob("*.py")) + list((SKILL / "references").iterdir()) + [support.source("SKILL.md")]:

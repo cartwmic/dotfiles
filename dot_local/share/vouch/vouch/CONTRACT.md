@@ -53,11 +53,13 @@ drafts and do not come here.
    questions: is anything false, and is a risk, constraint or contrary evidence
    hidden or left out? It returns `file_sha256`, `unread` (what it could not read)
    and `findings`. A finding has `kind` (`false-claim`, `hidden-risk` or `note`),
-   `section` and `detail`. The two blocking kinds also need `misleads`: what a
-   reader would wrongly believe or decide.
-3. A reader that fails, times out, returns `unread` or names another digest is
-   asked once more in a fresh thread. A blocking finding from its first reply on
-   the right bytes still counts. If the retry fails too, the outcome is
+   `section` and `detail`. The two blocking kinds also say in `misleads` what a
+   reader would wrongly believe or decide. A gap loses nothing: an unknown section
+   becomes `global`, and a blocking finding with no `misleads` still blocks.
+3. A reader that fails, times out, returns `unread`, names another digest or uses
+   an unknown kind is asked once more in a fresh thread. Every finding in its first
+   reply on the right bytes still counts, notes included, and one of an unknown kind
+   that fills `misleads` blocks. If the retry fails too, the outcome is
    `reviewer-failed`, naming the reviewer and the reason. The page is not signed
    off, and it is not a round on the page.
 4. The workflow passes the replies, by reviewer name and with each `model` and
@@ -65,7 +67,8 @@ drafts and do not come here.
    interface trusts the workflow and local record store. It refuses a missing or
    extra reviewer, another model, a thread that wrote the file or already read it,
    stale inputs and repeat submissions. It prints `{"round": N}`: the recorded
-   reviews of this path since it last signed off, this one included.
+   reviews of this path since it last signed off, this one included. A review cut
+   off before both its records were written does not count.
 
 The result includes `passed`, `outcome` (`passed`, `blocked`, `reviewer-failed` or
 `check-failed`), `rounds` (one when a review was recorded, else zero), `findings`,
@@ -158,8 +161,9 @@ Each command and workflow writes to
 `${XDG_STATE_HOME:-~/.local/state}/agent-ops/vouch.jsonl` (override with
 `VOUCH_LOG`). Workflow rows include elapsed time, document name, `page` (the first
 12 hex digits of the SHA-256 of its absolute path), submission, outcome, blocking
-finding kinds, `notes`, reused section count, `reviewers`, `retried`, and `round`
-(0 when no review was recorded). They also go to `workflows.jsonl`.
+finding kinds, `notes`, reused section count, `reviewers`, `failures` (each try that
+did not finish: `reviewer` and `reason`), `error` (why the workflow itself stopped)
+and `round` (0 when no review was recorded). They also go to `workflows.jsonl`.
 
 Change course if one misleading page passes, or if checks take more than 2 rounds
 on average over 10 pages. This prints that average. A page counts once each time it

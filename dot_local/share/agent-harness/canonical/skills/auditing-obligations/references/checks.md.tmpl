@@ -12,4 +12,4 @@ Give the writer’s configured seat name or a label containing a model name, suc
 Precision checks the report against the sources, including headlines, units, comparisons, attribution and time windows. Recall reads the sources and request for missed obligations, constraints, counterexamples and contradictions. Both readers return structured findings in one pass.
 {{- end }}
 
-The author addresses findings together using the [checklist](repair.md). After resubmission the readers may reuse passed sections only while the sources and scope match. Require `vouch verify --json FILE` to exit zero with `sign_off` true before final delivery. An unreviewed draft carries the visible `[UNVOUCHED]` prefix.
+{{ if eq .profile "personal" }}The author fixes the blocking findings together using the [checklist](repair.md).{{ else }}The author addresses findings together using the [checklist](repair.md).{{ end }} After resubmission the readers may reuse passed sections only while the sources and scope match. Require `vouch verify --json FILE` to exit zero with `sign_off` true before final delivery. An unreviewed draft carries the visible `[UNVOUCHED]` prefix.

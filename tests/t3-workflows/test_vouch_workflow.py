@@ -69,7 +69,7 @@ same([result.passed,result.outcome,verify().sign_off], [true,'passed',true], 'a 
 same(result.findings, NAMES.map(reviewer => ({...clumsy, reviewer, line: 3, column: 0})), 'notes listed');
 if (!result.summary.startsWith('Signed off ') || !result.summary.includes('Clumsy sentence')) fail(result.summary);
 const row = logged();
-same([row.notes,row.checks,row.round,row.retried], [3,[],1,0], 'logged');
+same([row.notes,row.checks,row.round,row.failures,row.error], [3,[],1,[],undefined], 'logged');
 same(row.page, require('node:crypto').createHash('sha256').update(file).digest('hex').slice(0,12), 'page');
 """)
 
@@ -87,38 +87,73 @@ for (const [name, finding, failed] of [['review-astra', risk, 'recall'], ['revie
 
     def test_a_reviewer_that_does_not_finish_is_asked_once_more(self):
         self.replay(r"""
-const {misleads, ...unexplained} = risk;
-const broken = [{}, {...pass(), file_sha256:'wrong'}, {...pass(), unread:[source]}, pass(unexplained), pass({...risk, misleads:' '}),
-                pass({...risk, section:'99'}), pass({...risk, kind:'style'})];
-for (const reply of broken) {
+const broken = [[{}, 'did not match'], [{...pass(), file_sha256:'wrong'}, 'Read other bytes'], [{...pass(), unread:[source]}, 'Could not read ' + source],
+                [pass({...clumsy, kind:'style'}), 'unknown finding kind: style']];
+const why = () => logged().failures.map(f => f.reviewer);
+for (const [reply, reason] of broken) {
   script.reply = name => name === 'review-neon' ? reply : pass();
   const r = await submit();
-  same(r.calls.map(c => c.name), ['review-opus','review-neon','review-neon-retry','review-astra'], 'one fresh thread more');
-  same([r.result.passed,verify().sign_off,logged().retried], [true,true,1], 'the retry signs off');
+  same(r.calls.map(c => c.name), ['review-opus','review-neon','retry-neon','review-astra'], 'one fresh thread more');
+  same([r.result.passed,verify().sign_off,why()], [true,true,['neon']], 'the retry signs off');
+  if (!logged().failures[0].reason.includes(reason)) fail(JSON.stringify(logged()));
 }
 fs.appendFileSync(file, 'Edited.\n');
-for (const reply of broken) {
-  script.reply = name => name.startsWith('review-neon') ? reply : pass(risk);
+for (const [reply] of broken) {
+  script.reply = name => name.endsWith('-neon') ? reply : pass(risk);
   const r = await submit();
   same([r.calls.length,r.result.passed,r.result.outcome,r.result.rounds,verify().sign_off], [4,false,'reviewer-failed',0,false], 'failed twice');
-  same(r.result.findings.map(f => [f.kind,f.reviewer]), [['hidden-risk','opus'],['reviewer-failed','neon'],['hidden-risk','astra']], 'names the reviewer');
+  same(r.result.findings.filter(f => f.kind !== 'note').map(f => [f.kind,f.reviewer]),
+    [['hidden-risk','opus'],['reviewer-failed','neon'],['hidden-risk','astra']], 'names the reviewer');
 }
 script.reply = () => pass();
-script.fails = name => name.startsWith('review-astra') ? 'timeout' : null;
+script.fails = name => name.endsWith('-astra') ? 'timeout' : null;
 const {result} = await submit();
 same([result.outcome,result.findings[0].detail,verify().sign_off], ['reviewer-failed','Failed twice. timeout',false], 'reason');
+same(logged().failures, [{reviewer:'astra',reason:'timeout'},{reviewer:'astra',reason:'timeout'}], 'the log names who failed and why');
 script.fails = () => null;
-same([(await submit()).result.passed,logged().round], [true,1], 'none of these was a round on the page');
+same([(await submit()).result.passed,logged().round,logged().failures], [true,1,[]], 'none of these was a round on the page');
 """)
 
-    def test_a_retry_keeps_what_the_first_reply_found_misleading(self):
+    def test_a_retry_adds_to_what_the_first_reply_found(self):
         self.replay(r"""
 script.reply = name => name === 'review-neon' ? {...pass(risk, clumsy), unread:[source]} : pass();
 const {result} = await submit();
 same([result.passed,result.outcome,verify().failed], [false,'blocked',['recall']], 'the retry found nothing');
-same(result.findings.map(f => [f.kind,f.reviewer]), [['hidden-risk','neon']], 'listed once');
+same(result.findings.map(f => [f.kind,f.reviewer]), [['hidden-risk','neon'],['note','neon']], 'both listed');
+script.reply = name => name === 'review-neon' ? {...pass(clumsy), unread:[source]} : pass();
+const noted = await submit();
+same([noted.result.passed,noted.result.findings.map(f => f.kind),logged().notes], [true,['note'],1], 'a note from the first try is listed and does not block');
 script.reply = name => name === 'review-neon' ? {...pass(risk), file_sha256:'wrong'} : pass();
 same((await submit()).result.passed, true, 'a finding on other bytes does not count');
+""")
+
+    def test_a_badly_filled_finding_never_loses_a_risk(self):
+        self.replay(r"""
+const {misleads, ...unexplained} = risk;
+const cases = {
+  'a risk next to a note on an unknown section': [risk, {...clumsy, section:'99'}],
+  'a risk next to a finding of an unknown kind': [risk, {...clumsy, kind:'style'}],
+  'a risk on an unknown section': [{...risk, section:'99'}],
+  'a risk of an unknown kind': [{...risk, kind:'omission'}],
+  'a risk that does not say how it misleads': [unexplained],
+  'a risk with blank texts': [{...risk, detail:' ', misleads:' '}],
+};
+for (const [what, findings] of Object.entries(cases)) {
+  script.reply = name => name === 'review-neon' ? pass(...findings) : pass();
+  const {result} = await submit();
+  same([result.passed,result.outcome,verify().failed], [false,'blocked',['recall']], what);
+}
+script.reply = name => name === 'review-neon' ? pass({...clumsy, section:'constructor', misleads:'nothing'}) : pass();
+const {result} = await submit();
+same([result.passed,result.findings.map(f => [f.kind,f.section])], [true,[['note','global']]], 'a note stays a note');
+""")
+
+    def test_reviewer_names_cannot_clash_with_a_retry(self):
+        self.replay(r"""
+process.env.SEAT_MODELS_PATH = seatFile(m => ['neon-retry', 'retry-neon'].forEach(name => m.reviewers.push({...m.reviewers[1], name})));
+script.fails = name => name.startsWith('review-') ? 'timeout' : null;
+const {calls, result} = await submit();
+same([new Set(calls.map(c => c.name)).size,result.passed], [2 * logged().reviewers,true], 'every try has its own name');
 """)
 
     def test_mechanical_errors_stop_before_models(self):
@@ -130,6 +165,8 @@ same(bad.result.findings.map(x => [x.kind, x.line]), [['missing-path',1], ['sour
 same(verify().sign_off, false, 'no sign-off');
 same(fs.readFileSync(file,'utf8'), 'scripts/tier0-preflight.py:1\n', 'unchanged');
 same([logged().rounds,logged().round,logged().outcome], [0,0,'check-failed'], 'logged');
+await submit({scope:' '});
+same(logged().error, 'Supply a writer, non-empty sources and a scope for sign-off', 'the log says why it stopped');
 """)
 
     def test_the_author_resubmits_until_nothing_misleads(self):

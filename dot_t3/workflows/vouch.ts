@@ -46,17 +46,14 @@ const FindingSchema = Schema.Struct({
   kind: Schema.String, reviewer: Schema.optionalKey(Schema.String), section: Schema.String,
   line: Schema.Number, column: Schema.Number, detail: Schema.String, misleads: Schema.optionalKey(Schema.String),
 });
-// The schema refuses a blocking finding that does not say how it misleads, and a section the report does not have.
-function replySchema(receipt: Receipt) {
-  const section = Schema.Literals([...Object.keys(receipt.sections), "global"]);
-  return Schema.Struct({
-    file_sha256: Schema.String, unread: Schema.Array(Schema.String),
-    findings: Schema.Array(Schema.Union([
-      Schema.Struct({ kind: Schema.Literals(["false-claim", "hidden-risk"]), section, detail: Schema.String, misleads: Schema.String }),
-      Schema.Struct({ kind: Schema.Literals(["note"]), section, detail: Schema.String }),
-    ])),
-  });
-}
+// Loose on purpose: a reply that does not fit is thrown away whole, so one bad field would lose the risk listed next to it.
+const ReplySchema = Schema.Struct({
+  file_sha256: Schema.String, unread: Schema.Array(Schema.String),
+  findings: Schema.Array(Schema.Struct({
+    kind: Schema.String, section: Schema.String, detail: Schema.String, misleads: Schema.optionalKey(Schema.String),
+  })),
+});
+const BLOCKING = ["false-claim", "hidden-risk"];
 
 // Why this reader did not complete its review, or "" when it did.
 function incomplete(reply: any, receipt: Receipt): string {
@@ -64,7 +61,22 @@ function incomplete(reply: any, receipt: Receipt): string {
   const { file_sha256, unread, findings } = reply.value;
   if (file_sha256 !== receipt.sha256) return "Read other bytes than the submitted ones: " + file_sha256;
   if (unread.length) return "Could not read " + unread.join(", ");
-  return findings.some((f: any) => !f.detail.trim() || f.misleads?.trim() === "") ? "Returned a finding with no text" : "";
+  const unknown = findings.find((f: any) => f.kind !== "note" && !BLOCKING.includes(f.kind));
+  return unknown ? "Returned an unknown finding kind: " + unknown.kind : "";
+}
+
+// Every finding a reply holds about the submitted bytes, with the gaps filled so that none is lost. Whatever a reader calls misleading blocks.
+function findingsOf(reply: any, receipt: Receipt) {
+  if (reply.outcome !== "done" || reply.value.file_sha256 !== receipt.sha256) return [];
+  return reply.value.findings.map((f: any) => {
+    const misleads = f.kind === "note" ? "" : f.misleads?.trim();
+    const found = {
+      kind: BLOCKING.includes(f.kind) ? f.kind : misleads ? "hidden-risk" : "note",
+      section: Object.hasOwn(receipt.sections, f.section) ? f.section : "global",
+      detail: f.detail.trim() || misleads || "The reviewer gave no detail",
+    };
+    return found.kind === "note" ? found : { ...found, misleads: misleads || "The reviewer did not say" };
+  });
 }
 
 function brief(seat: Reviewer, p: Payload, file: string, receipt: Receipt): string {
@@ -151,29 +163,29 @@ workflow("vouch", {
   }
   const seats: Reviewer[] = start.seats ? JSON.parse(start.seats) : [];
   let round = 0;
-  let retried = 0;
+  const failures: { reviewer: string; reason: string }[] = [];
   let unfinished = false;
   let verifyExit = -1;
   let signed = false;
   if (receipt && !findings.length) {
-    const returns = replySchema(receipt);
     const reviews = yield* Effect.all(seats.map((seat) => Effect.gen(function* () {
       const review = (name: string) => agent.try(name, {
         project: p.project, model: modelOf(seat), title: "Vouch " + seat.name + ": " + p.name,
-        interactionMode: "plan", timeout: "20 minutes", returns, brief: brief(seat, p, file, receipt),
+        interactionMode: "plan", timeout: "20 minutes", returns: ReplySchema, brief: brief(seat, p, file, receipt),
       });
       const first = yield* review("review-" + seat.name);
-      if (!incomplete(first, receipt)) return { seat, reply: first, retry: false, kept: [] };
-      // A retry never drops something misleading that the first reader already found on these bytes.
-      const kept = first.outcome === "done" && first.value.file_sha256 === receipt.sha256
-        ? first.value.findings.filter((f: any) => f.detail.trim() && f.misleads?.trim()) : [];
-      return { seat, reply: yield* review("review-" + seat.name + "-retry"), retry: true, kept };
+      if (!incomplete(first, receipt)) return { seat, tries: [first] };
+      // A prefix, not a suffix: reviewers named x and x-retry may both be configured.
+      return { seat, tries: [first, yield* review("retry-" + seat.name)] };
     })), { concurrency: "unbounded" });
     const replies: Record<string, unknown> = {};
-    for (const { seat, reply, retry, kept } of reviews) {
-      if (retry) retried += 1;
-      const reason = incomplete(reply, receipt);
-      const found = [...kept, ...(reason ? [] : reply.value.findings)];
+    for (const { seat, tries } of reviews) {
+      const reply = tries.at(-1)!;
+      const reasons = tries.map((r) => incomplete(r, receipt));
+      failures.push(...reasons.filter(Boolean).map((why) => ({ reviewer: seat.name, reason: why.slice(0, 500) })));
+      const reason = reasons.at(-1)!;
+      // The retry adds to what the first try found on these bytes. It never replaces it.
+      const found = tries.flatMap((r) => findingsOf(r, receipt));
       for (const item of found) {
         findings.push({ ...item, reviewer: seat.name, line: Number(item.section) || 0, column: 0 });
       }
@@ -215,7 +227,8 @@ workflow("vouch", {
     const row = { workflow: "vouch", run: p.name, id: run.id, stage: "end", outcome, rounds, passed,
       duration_ms: Date.now() - start.started, file: path.basename(file), submission: receipt?.submission,
       checks: blocking.map((f) => f.kind), notes: notes.length, cached: cached.length, verify_exit: verifyExit,
-      page: createHash("sha256").update(file).digest("hex").slice(0, 12), round, reviewers: seats.length, retried };
+      page: createHash("sha256").update(file).digest("hex").slice(0, 12), round, reviewers: seats.length,
+      failures, error: blocking.find((f) => f.kind === "workflow")?.detail.slice(0, 500) };
     appendWorkflowRow(row);
     const log = process.env.VOUCH_LOG || path.join(path.dirname(workflowLogPath()), "vouch.jsonl");
     fs.mkdirSync(path.dirname(log), { recursive: true });
