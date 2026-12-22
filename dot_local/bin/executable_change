@@ -1,19 +1,40 @@
 #!/usr/bin/env node
+// The kit accepts a protocol request on stdin or one of its printed workflow commands.
+function providerCommand(command) {
+  if (command === undefined) return "protocol";
+  return ["setup", "verify", "intent-packet", "review-packet", "review-check", "outcome-map"].includes(command)
+    ? command : undefined;
+}
+
+module.exports = { providerCommand };
+if (require.main !== module) return;
+
 // Both deployed commands use the same record and action log.
 const fs = require("node:fs");
 const path = require("node:path");
-const { execFileSync } = require("node:child_process");
+const { execFileSync, spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const root = path.resolve(__dirname, "../share/agent-harness");
 const { appendAction, validateAction } = require(root + "/change/actionlog.ts");
 const { authorize, hashIntent, question, verifyIntent } = require(root + "/change/intent.ts");
-const { overrideTarget } = require(root + "/change/override.ts");
-const { addMark, markQuestion, misfits, openReasons } = require(root + "/change/review.ts");
-const { readRecord, saveRecord } = require(root + "/workflow_clients/land-io.ts");
-const state = path.join(process.env.XDG_STATE_HOME || path.join(require("node:os").homedir(), ".local/state"), "coordinator");
-const [command, arg, ...rest] = process.argv.slice(2);
 const started = Date.now();
 const change_id = randomUUID();
+// Loop Engine also uses this command for its stdin protocol and the steps printed by the provider.
+const [command, arg, ...rest] = process.argv.slice(2);
+const forward = providerCommand(command);
+if (forward) {
+  const provider = path.resolve(__dirname, "../share/agent-kit/bin/change");
+  const child = spawnSync(provider, process.argv.slice(2), { stdio: "inherit" });
+  if (child.error) console.error("Cannot start the Loop Engine provider at " + provider + ". Apply the agent kit.");
+  const exit = child.status ?? 1;
+  appendAction({ ts: new Date().toISOString(), duration_ms: Date.now() - started, change_id,
+    action: "forward", command: forward, outcome: exit === 0 ? "ok" : "error", exit,
+    ...(child.signal && { signal: child.signal }), ...(child.error?.code && { error_code: child.error.code }) });
+  if (child.signal) process.kill(process.pid, child.signal);
+  process.exit(exit);
+}
+const { overrideTarget } = require(root + "/change/override.ts");
+const state = path.join(process.env.XDG_STATE_HOME || path.join(require("node:os").homedir(), ".local/state"), "coordinator");
 function run(bin, ...args) {
   try { return execFileSync(bin, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim(); }
   catch { throw Error(bin + " " + args[0] + " failed. Check the repository, login and T3 service."); }
@@ -59,6 +80,8 @@ function review() {
 function settle() {
   const repo = here();
   const { loadSeatModels } = require(root + "/seats/load-seat-models.ts");
+  const { addMark, markQuestion, misfits, openReasons } = require(root + "/change/review.ts");
+  const { readRecord, saveRecord } = require(root + "/workflow_clients/land-io.ts");
   let record = readRecord(repo, Number(arg));
   if (!record) throw Error("There is no review of #" + arg + ". Run change review " + arg);
   const owner = rest.includes("--owner");
