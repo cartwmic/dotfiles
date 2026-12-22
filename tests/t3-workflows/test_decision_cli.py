@@ -361,6 +361,25 @@ class Open(Base):
                 self.assertEqual(self.last()["outcome"], "usage-error")
         self.assertEqual(self.t3_calls(), [])
 
+    def test_a_choice_written_with_label_gets_its_value_and_one_with_neither_is_refused(self):
+        ok = self.replies(json.dumps({"run": {"id": "run-1", "status": "waiting", "endedAt": None}}))
+        choices = [{"label": "approve", "description": "go"}, {"value": "hold", "label": "Hold it"}, "no"]
+        r = self.open(stdin=json.dumps(dict(PAYLOAD, choices=choices)), env=ok)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        sent = json.loads(self.t3_calls()[0]["argv"][7])["choices"]
+        self.assertEqual(sent, [{"value": "approve", "description": "go"}, {"value": "hold", "label": "Hold it"}, "no"])
+        for bad in ({"description": "go"}, {"value": " "}, "***", 3, None):
+            with self.subTest(choice=bad):
+                r = self.open(stdin=json.dumps(dict(PAYLOAD, choices=["yes", bad])), env=ok)
+                self.assertEqual(r.returncode, 64)
+                self.assertIn("choice 2 has no value", r.stderr)
+        self.assertEqual(len(self.t3_calls()), 1, "a refused card never reaches t3")
+
+    def test_a_reply_thread_that_is_not_a_thread_id_is_refused_because_the_answer_would_be_lost(self):
+        r = self.open(stdin=json.dumps(dict(PAYLOAD, replyThreadId="bad id")))
+        self.assertEqual((r.returncode, self.t3_calls()), (64, []))
+        self.assertIn("the answer would be lost", r.stderr)
+
     def test_the_log_line_has_the_key_and_status_but_no_card_text(self):
         self.open(env=self.replies(json.dumps({"run": {"id": "run-1", "status": "waiting", "endedAt": None}})))
         rec = self.last()

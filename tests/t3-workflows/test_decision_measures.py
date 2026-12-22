@@ -69,6 +69,26 @@ class Measures(unittest.TestCase):
         first2 = json.loads(run("--log", str(self.log), "--db", str(self.dir / "none.sqlite"), "--first", "2").stdout)
         self.assertEqual((first2["window"], first2["m3_answered_by"]), (2, {"Main": 1, "Michael": 1}))
 
+    def test_a_dismissed_card_is_told_apart_from_a_replaced_and_a_closed_one(self):
+        def closed(card, outcome):
+            return {"utc": "2026-12-22T11:00:00Z", "workflow": "decision-open", "stage": "decision-open", "outcome": outcome, "card": card}
+        old = [d(utc="2026-12-01T00:00:00Z", run="old", key="old", outcome="reply-undelivered", detail="x")]
+        ended = [d(utc="2026-12-22T10:00:00Z", run=f"r{i}", key=f"k{i}", outcome="answered", choice="pick", choiceValid=True) for i in range(4)]
+        ended += [d(utc="2026-12-22T10:00:00Z", run=r, key=r, outcome="timeout") for r in ("replaced", "closed", "dismissed")]
+        shown = [d(utc="2026-12-22T09:00:00Z", run="r0", key="k0", outcome="opened", mainNotified=True),
+                 d(utc="2026-12-22T09:00:00Z", run="r1", key="k1", outcome="opened", mainNotified=False)]
+        base = old + shown + ended + [closed("replaced", "card-superseded"), closed("closed", "card-closed")]
+
+        def measure(rows, *args):
+            self.write_log(rows)
+            return json.loads(run("--log", str(self.log), "--db", str(self.dir / "none.sqlite"), *args).stdout)
+        out = measure(base, "--since", "2026-12-22")
+        self.assertEqual((out["m7_dismissed"], out["m7_dismissed_share"], out["m8_lost_answers"], out["m9_not_shown_in_main"], out["change_course"]),
+                         (["dismissed"], 0.143, [], ["k1"], False))
+        self.assertTrue(measure(base)["change_course"], "one lost answer is enough")
+        more = [d(utc="2026-12-22T10:00:00Z", run="again", key="again", outcome="timeout")]
+        self.assertTrue(measure(base + more, "--since", "2026-12-22")["change_course"], "2 of 8 is above 1 in 5")
+
     def test_m2_checks_any_20_answers_not_just_the_first_20(self):
         rows = [d(run=f"r{i}", key=f"k{i}", outcome="answered", choice="pick", choiceValid=True, answeredBy="Main") for i in range(20)]
         rows += [d(run=f"o{i}", key=f"o{i}", outcome="answered", choice="other", choiceValid=True, answeredBy="Main") for i in range(15)]

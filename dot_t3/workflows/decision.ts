@@ -3,9 +3,13 @@
 // Started with `t3 workflow start decision --key <short-name> --json --input '{...}'`; the same key is the same run, so a double start opens no second card.
 //
 // Payload: `key` (the same string as `--key`), `decision` (one sentence), `recommendation`, `choices` (strings or { value, description?, requireReason? }), `links`, `replyThreadId` (where the answer goes,
-// default the Coordinator thread), `urgent`, `mainThreadId` (default Main; used only when the switch is off), `notifyThreadId` (the Coordinator thread; where the run-level thread is looked up, since the card itself sends no notice), `timeout` (none by default).
+// default the Coordinator thread), `urgent`, `mainThreadId` (default Main; gets the new-decision message, or the question itself when the switch is off), `notifyThreadId` (the Coordinator thread; where the run-level thread is looked up, since the card itself sends no notice), `timeout` (none by default).
 // The card title is `<key>: <decision> Recommendation: <recommendation>`; `request.data` carries key, decision, recommendation, replyThreadId, urgent and the choices, so Main can list the card from `t3 workflow questions --kind decision --json`.
 // Two doors answer one card: T3's Workflows page, and Main's chat turn (`t3 workflow signal --run <id> --wait decision --id <id> '{"choice":...,"reason":...}'`).
+//
+// Main hears about every new card: the `log-opened` step also posts one short message there (`mainNoticeText`), so a phone shows the decision without asking. The card stays the record, and the answer goes through it.
+// That post lives INSIDE `log-opened`, not in a step of its own, on purpose: T3 replays a waiting run on the current code, so a new step before the ask would run when an already waiting card is answered.
+// For the same reason the choice ids below must not change for a payload that is already on a card. Fix the input in decision-open instead.
 //
 // Choices: every caller choice becomes a safe id ([a-z0-9-], at most 40 characters; the original text moves to `description`), duplicates and a caller `other` are dropped, and `other` (requireReason) is always last.
 // T3 itself refuses a signal at signal time (exit 1, nothing reaches this workflow) when the choice is not on the card or a choice marked requireReason has no reason (proved on T3 0.1.16). The checks here are
@@ -17,8 +21,8 @@
 // `droppedLinks: n`. Thread ids (`replyThreadId`, `mainThreadId`) must match /^[A-Za-z0-9._:-]{1,200}$/: a bad `replyThreadId` is treated as no reply thread (row `reply-undelivered`, "bad reply thread id"), a bad `mainThreadId` falls back to Main.
 //
 // The way back: `t3 workflow store set decision-inbox '"off"'`. With it set the run sends the question to Main as a chat message (never to the reply thread) and ends: outcome `off`.
-// Rows (workflows.jsonl, stage `decision`, every row has workflow, run and key): `opened` {urgent}; `answered` {choice, choiceValid, reasonMissing, hasReason, waitMs, answeredBy, rawChoice when invalid};
-// `timeout` {waitMs} (a timeout or `t3 workflow withdraw`); `off` {delivered, detail}; `reply-undelivered` {detail}. No outcome ends in `-failed` except `card-answer-forward-failed` (the forward-gate step: a forward that did not reach its gate's run): off, timeout and answered are normal ends.
+// Rows (workflows.jsonl, stage `decision`, every row has workflow, run and key): `opened` {urgent, mainNotified, mainDetail when it was not}; `answered` {choice, choiceValid, reasonMissing, hasReason, waitMs, answeredBy, rawChoice when invalid};
+// `timeout` {waitMs} (a timeout or `t3 workflow withdraw`); `off` {delivered, detail}; `reply-undelivered` {detail, handedOver when the Coordinator was asked to pass the answer on}. No outcome ends in `-failed` except `card-answer-forward-failed` (the forward-gate step: a forward that did not reach its gate's run): off, timeout and answered are normal ends.
 // The `answered` row is written BEFORE the reply is sent, so a failed reply adds a row and loses nothing.
 // Every side effect is inside a journaled step, so a replay (a signal resumes the run) never sends a second message or writes a second row.
 import { URL } from "node:url";
@@ -199,6 +203,18 @@ function choicesLine(choices: DecisionChoice[]): string {
   return choices.map((c) => `${c.value}${c.requireReason ? " (needs a reason)" : ""}${c.description ? ` — ${c.description}` : ""}`).join("; ");
 }
 
+/** The message Main gets when a card opens. The person reads it as it stands, so the decision comes first and the note for the agent comes last. */
+export function mainNoticeText(p: { key: string; runId: string; decision: string; recommendation: string; links: Array<{ label: string; url: string }>; choices: DecisionChoice[] }): string {
+  return [
+    `New decision: ${p.decision}`,
+    `Recommendation: ${p.recommendation}`,
+    `Choices: ${choicesLine(p.choices)}`,
+    ...p.links.map((l) => `Link — ${l.label}: ${l.url}`),
+    "",
+    `(For the agent in Main: reply with this decision and its recommendation in one to three plain sentences, then ask which choice. This message is not an answer: never choose, and send nothing until Michael answers in this chat. Then answer the card with the main-inbox skill. Card ${p.key}, runId ${p.runId}, name decision.)`,
+  ].join("\n");
+}
+
 /** The question as one chat message for Main (the off switch), with the command that forwards Main's answer to the reply thread. */
 export function offNoticeText(p: { key: string; decision: string; recommendation: string; replyThreadId: string; links: Array<{ label: string; url: string }>; choices: DecisionChoice[] }): string {
   const lines = [
@@ -306,7 +322,13 @@ workflow(
       "log-opened",
       { returns: Schema.Struct({ startedAtMs: Schema.Number }) },
       Effect.gen(function* () {
-        row({ outcome: "opened", urgent, ...(droppedLinks > 0 ? { droppedLinks } : {}), ...(itemKey !== "" ? { item: itemKey } : {}) });
+        // Main first, then the card: a failed post never stops the card. The Coordinator is told, because the phone will not show this one.
+        const text = mainNoticeText({ key, runId, decision: payload.decision, recommendation: payload.recommendation, links, choices: normChoices });
+        const sent = yield* Effect.promise(() => sendToThread(runCommand, mainThreadId, text));
+        if (!sent.ok && thread.threadId !== "") {
+          yield* Effect.promise(() => sendToThread(runCommand, thread.threadId, `Decision ${key} is open, but its message did not reach Main: ${payload.decision}`));
+        }
+        row({ outcome: "opened", urgent, mainNotified: sent.ok, ...(sent.ok ? {} : { mainDetail: sent.detail }), ...(droppedLinks > 0 ? { droppedLinks } : {}), ...(itemKey !== "" ? { item: itemKey } : {}) });
         return { startedAtMs: Date.now() };
       }),
     );
@@ -358,7 +380,15 @@ workflow(
           return { ok: false };
         }
         const res = yield* Effect.promise(() => sendToThread(runCommand, replyThreadId, given.text));
-        if (!res.ok) row({ outcome: "reply-undelivered", detail: res.detail });
+        if (!res.ok) {
+          // No second send to the same thread: a send that timed out may have arrived, and the waiting lead must resume once. The Coordinator checks and passes it on.
+          let handedOver = false;
+          if (thread.threadId !== "" && thread.threadId !== replyThreadId) {
+            const told = yield* Effect.promise(() => sendToThread(runCommand, thread.threadId, `This answer may not have reached thread ${replyThreadId}. Read that thread, and pass the answer on only if it is missing:\n${given.text}`));
+            handedOver = told.ok;
+          }
+          row({ outcome: "reply-undelivered", detail: res.detail, handedOver });
+        }
         return { ok: res.ok };
       }),
     );

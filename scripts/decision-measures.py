@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """decision-measures: the numbers that say whether the decision inbox (dot_t3/workflows/decision.ts, AGENT-146) works. Read-only.
 
-    python3 scripts/decision-measures.py [--log workflows.jsonl] [--db statev2.sqlite] [--main-thread ID] [--first 20]
+    python3 scripts/decision-measures.py [--log workflows.jsonl] [--db statev2.sqlite] [--main-thread ID] [--first 20] [--since 2026-12-22]
 
 M1  wait per decision: stage `decision` rows `answered` (waitMs, per key).
 M2  share of answers that are `other` (a listed `other`, not a bad choice): the most in any 20 answers in a row (all of them when fewer than 20). Above 8: the cards are the wrong shape.
@@ -10,6 +10,9 @@ M6  bad answers that got past T3: `answered` rows with choiceValid:false or reas
     at signal time (exit 1, nothing reaches the workflow; proved on T3 0.1.16), so the workflow's own checks only see an answer that got past that.
     What was probed: a bad choice, a missing required reason, a non-JSON value. That T3 refuses a bare string, null or array answer is an ASSUMPTION, not probed. A quiet M6 is therefore not a sign that P-26 is followed
     (a refused signal leaves no row); there is no change-course number for it, and any non-zero count means T3's check changed: look at that row.
+M7  cards merely dismissed: they ended with no answer, and neither a newer card (`card-superseded`) nor `decision-close` (`card-closed`) ended them. Above 1 in 5 of the ended cards: change course.
+M8  lost answers: `reply-undelivered` rows (handedOver says the Coordinator was asked to pass it on). One is enough to change course.
+M9  cards whose message did not reach Main: `opened` rows with mainNotified:false.
 M4  Coordinator messages in Main per day: text starts `Coordinator:` or `Coordinator,` (exact case) and not `Coordinator: URGENT:`.
 M5  urgent messages per day: text starts `URGENT:` or `Coordinator: URGENT:` (exact case; Michael's own lowercase chat is not counted). Above 3 a day: tighten the urgent rule. M4 and M5 never count a message twice.
 M4 and M5 come from T3's own database (the CLI has no timestamps). If T3 changes that table, this prints "schema changed" and exits 1.
@@ -36,7 +39,8 @@ def default_db() -> Path:
     return Path.home() / ".t3/userdata/statev2.sqlite"
 
 
-def decision_rows(log: Path) -> list[dict]:
+def decision_rows(log: Path, since: str = "", settled: set[str] | None = None) -> list[dict]:
+    """The rows of real cards from `since` on. The run ids of cards that a newer card or decision-close ended are added to `settled`."""
     rows: list[dict] = []
     if not log.is_file():
         return rows
@@ -45,12 +49,31 @@ def decision_rows(log: Path) -> list[dict]:
             row = json.loads(line)
         except ValueError:
             continue
-        if not (isinstance(row, dict) and row.get("workflow") == "decision" and row.get("stage") == "decision"):
+        if not isinstance(row, dict) or str(row.get("utc") or "") < since:
+            continue
+        if settled is not None and row.get("outcome") in ("card-superseded", "card-closed"):
+            settled.add(str(row.get("card")))
+        if not (row.get("workflow") == "decision" and row.get("stage") == "decision"):
             continue
         if str(row.get("key") or "").startswith("proof-"):  # the live proof card (decision-open proof-cli-...), not a real decision
             continue
         rows.append(row)
     return rows
+
+
+def change_course(rows: list[dict], settled: set[str]) -> dict:
+    """M7 to M9. A card counts once it has ended: an open card is neither answered nor dismissed."""
+    unanswered = [r for r in rows if r.get("outcome") == "timeout"]
+    dismissed = [str(r.get("key")) for r in unanswered if str(r.get("run")) not in settled]
+    ended = len(unanswered) + sum(1 for r in rows if r.get("outcome") == "answered")
+    lost = [{"key": r.get("key"), "detail": r.get("detail"), "handedOver": r.get("handedOver")} for r in rows if r.get("outcome") == "reply-undelivered"]
+    return {
+        "m7_dismissed": dismissed,
+        "m7_dismissed_share": round(len(dismissed) / ended, 3) if ended else None,
+        "m8_lost_answers": lost,
+        "m9_not_shown_in_main": [str(r.get("key")) for r in rows if r.get("outcome") == "opened" and r.get("mainNotified") is False],
+        "change_course": bool(lost) or len(dismissed) * 5 > ended,
+    }
 
 
 def answer_measures(rows: list[dict], first: int) -> dict:
@@ -107,8 +130,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--db", type=Path, default=default_db())
     ap.add_argument("--main-thread", default=MAIN_THREAD)
     ap.add_argument("--first", type=int, default=20)
+    ap.add_argument("--since", default="", help="only log rows from this UTC time on, as an ISO date or time")
     args = ap.parse_args(argv)
-    out = answer_measures(decision_rows(args.log), args.first)
+    settled: set[str] = set()
+    rows = decision_rows(args.log, args.since, settled)
+    out = {**answer_measures(rows, args.first), **change_course(rows, settled)}
     out["m4_m5_per_day"] = day_counts(args.db, args.main_thread) if args.db.is_file() else "no T3 database at " + str(args.db)
     print(json.dumps(out, indent=2, sort_keys=True))
     return 0

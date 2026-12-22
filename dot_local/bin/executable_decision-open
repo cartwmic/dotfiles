@@ -29,6 +29,7 @@ import argparse
 import datetime
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -38,6 +39,7 @@ EXIT_OK, EXIT_ERROR, EXIT_ALREADY_ENDED, EXIT_DUPLICATE, EXIT_USAGE = 0, 1, 2, 3
 PROG = "decision-open"
 ENDED_STATUSES = ("completed", "stopped", "skipped", "cancelled")
 OPEN_STATUSES = ("waiting", "running")
+THREAD_ID_SHAPE = re.compile(r"[A-Za-z0-9._:-]{1,200}")  # the same shape as THREAD_ID_SHAPE in decision.ts
 
 
 def state_dir():
@@ -269,6 +271,22 @@ def read_input():
     return payload, key
 
 
+def fix_choices(payload):
+    """Give every choice object the `value` the workflow reads: `label` is taken when `value` is missing. Returns what is wrong, or None.
+    Without this the card showed `choice-1`, `choice-2`. It is done here and not in decision.ts, whose choice ids must stay the same for cards that are already waiting."""
+    choices = payload.get("choices")
+    for number, choice in enumerate(choices if isinstance(choices, list) else [], 1):
+        if isinstance(choice, dict) and not has_text(choice.get("value")) and has_text(choice.get("label")):
+            choice["value"] = choice.pop("label")
+        if not has_text(choice.get("value") if isinstance(choice, dict) else choice):
+            return 'choice %d has no value: write a string or {"value":"<short-id>","description":"..."}' % number
+    return None
+
+
+def has_text(value):
+    return isinstance(value, str) and re.search(r"[A-Za-z0-9]", value) is not None
+
+
 # ---- the command ----
 
 def do_open(call, separate=False):
@@ -276,6 +294,12 @@ def do_open(call, separate=False):
     if payload is None:
         return usage(call, "stdin must be one JSON object with a non-empty string key (use a quoted heredoc)")
     call.rec.update(action="open", key=key)
+    problem = fix_choices(payload)
+    reply = payload.get("replyThreadId")
+    if problem is None and reply not in (None, "") and not (isinstance(reply, str) and THREAD_ID_SHAPE.fullmatch(reply.strip())):
+        problem = "replyThreadId is not a thread id, so the answer would be lost"
+    if problem is not None:
+        return usage(call, problem)
     item = payload.get("item") if isinstance(payload.get("item"), str) else None
     if not separate:
         gate, rule, detail = match_gate(payload)
@@ -329,7 +353,8 @@ stdin JSON (quoted heredoc):
 Notes:
   - key is unique forever (<short-name>-<yyyymmdd>-<n>, n starts at 1).
   - Put a requesting lead's thread id in replyThreadId; keep your own for a run gate.
-  - Choice values are short ids (letters, digits, hyphens); human text goes in description.
+  - A choice is a string or {"value":"<short-id>","description":"...","requireReason":true}. Values are short ids (letters, digits, hyphens).
+  - The decision and the recommendation are posted in Main as you write them, to be read on a phone: one or two plain sentences each.
   - Links need a non-blank label and an http or https url.
   - For a paused run/gate from a watchdog notice, copy its Item: line into "item".
 

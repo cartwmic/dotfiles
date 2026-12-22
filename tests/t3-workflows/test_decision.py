@@ -279,11 +279,12 @@ same([r.code, r.stdout], [0, 'Delivered.'], 'signal');
 const lines = toThread(REPLY).map((c) => c.stdin);
 if (lines.length !== 1 || lines[0] !== 'Decision k1: pick. because' + BY) fail(`the reply thread got ${JSON.stringify(lines)}`);
 same(toThread('coord-thread').length, 0, 'the resume replayed the journal: still no notice');
+same(toThread(MAIN).length, 1, 'Main is told once: when the card opens, not again on the answer');
 same(sim.questions('decision').length, 0, 'the card is closed');
 const rows = decRows();
 same(rows.map((x) => x.outcome), ['opened', 'answered'], 'row order');
 for (const x of rows) { same(x.workflow, 'decision', 'workflow'); same(x.run, s.runId, 'run'); same(x.key, 'k1', 'key'); }
-same(rows[0].urgent, false, 'urgent on opened');
+same([rows[0].urgent, rows[0].mainNotified, 'mainDetail' in rows[0]], [false, true, false], 'urgent and mainNotified on opened');
 const a = rows[1];
 same([a.choice, a.choiceValid, a.reasonMissing, a.hasReason, a.answeredBy], ['pick', true, false, true, 'Decision inbox: test'], 'answered row');
 if (typeof a.waitMs !== 'number' || a.waitMs < 0) fail('waitMs');
@@ -732,9 +733,64 @@ for (const v of [undefined, 'on', 'OFF', 1]) {
   if (v !== undefined) script.store.set('decision-inbox', v);
   await sim.start('k1', base());
   same(sim.questions('decision').length, 1, `switch ${JSON.stringify(v)}: a card`);
-  same(toThread(MAIN).length, 0, `switch ${JSON.stringify(v)}: nothing to Main`);
+  same(toThread(MAIN).map((c) => c.stdin.split('\n')[0]), ['New decision: Merge PR 12?'], `switch ${JSON.stringify(v)}: Main gets the notice, not the off question`);
 }
 """)
+
+    def test_a_new_card_is_posted_in_main_as_a_message_a_person_can_read(self):
+        scenario("decision-main-notice", r"""
+fresh();
+const s = await sim.start('k1', base());
+const got = toThread(MAIN).map((c) => c.stdin);
+same(got.length, 1, 'one message to Main');
+const lines = got[0].split('\n');
+same(lines.slice(0, 5), ['New decision: Merge PR 12?', 'Recommendation: merge', 'Choices: pick; merge (needs a reason); other (needs a reason) — None of these: say what you want', 'Link — PR: https://example.test/pr/12', ''], 'the decision first, in the caller\'s words');
+for (const want of ['never choose', 'send nothing until Michael answers', `runId ${s.runId}, name decision`]) if (!lines[5].includes(want)) fail(`the note for the agent lacks "${want}": ${lines[5]}`);
+if (/\(answered by/.test(got[0])) fail('the notice looks like an answer');
+
+// Main cannot be reached: the card still opens, the row says so and the Coordinator hears it
+fresh();
+setFail([MAIN]);
+await sim.start('k1', base());
+same(sim.questions('decision').length, 1, 'the card opens anyway');
+const row = decRows()[0];
+same([row.outcome, row.mainNotified, typeof row.mainDetail], ['opened', false, 'string'], 'the row');
+same(toThread('coord-thread').map((c) => c.stdin), ['Decision k1 is open, but its message did not reach Main: Merge PR 12?'], 'the Coordinator is told');
+""")
+
+    def test_a_card_that_waited_through_the_update_is_answered_once_and_not_posted_again(self):
+        # The journal has the steps the version before the notice wrote. Its `log-opened` is done, so the current code must not post to Main, open a second card or change a choice id.
+        src = workflow_source("decision.ts")
+        start, end = "        // Main first, then the card:", "        row({ outcome: \"opened\", urgent, "
+        before = src[:src.index(start)] + src[src.index(end):]
+        before = before.replace("mainNotified: sent.ok, ...(sent.ok ? {} : { mainDetail: sent.detail }), ", "")
+        self.assertNotIn("sent.ok ? {} : { mainDetail", before, "the seeded fault's anchor moved: update the test")
+        body = r"""
+useSource(__OLD__);
+fresh();
+const s = await sim.start('k1', base({ choices: [{ label: 'approve' }, 'hold'] }));
+const card = sim.questions('decision')[0];
+same([toThread(MAIN).length, card.request.choices.map((c) => c.value)], [0, ['choice-1', 'hold', 'other']], 'the old code: no message in Main, and the old choice id');
+useSource(__NEW__);
+await sim.signal(s.runId, 'decision', 'a-1', '{"choice":"choice-1"}');
+same(toThread(REPLY).map((c) => c.stdin), ['Decision k1: choice-1.' + BY], 'the waiting lead gets the answer once, as a listed choice');
+same([toThread(MAIN).length, toThread('coord-thread').length], [0, 0], 'the update posts nothing for a card that was already waiting');
+same([decRows().map((x) => x.outcome), script.openCards.length], [['opened', 'answered'], 1], 'one card, one answer');
+"""
+        def with_new(new):
+            return body.replace("__OLD__", json.dumps(before)).replace("__NEW__", json.dumps(new))
+        scenario("decision-survives-update", with_new(src))
+        # Seeded fault 1: the post in a step of its own. Seeded fault 2: choice ids that change for a payload already on a card.
+        anchor = "    const askOpts: {"
+        self.assertEqual(src.count(anchor), 1)
+        own_step = src.replace(anchor, '    yield* step("notify-main", { returns: Schema.Struct({ ok: Schema.Boolean }) }, Effect.gen(function* () {\n'
+                               '      const r = yield* Effect.promise(() => sendToThread(runCommand, mainThreadId, "x"));\n      return { ok: r.ok };\n    }));\n' + anchor)
+        with self.assertRaisesRegex(AssertionError, "posts nothing for a card that was already waiting"):
+            scenario("decision-seeded-own-step", with_new(own_step))
+        new_ids = src.replace('String(c?.value ?? "")', 'String(c?.value ?? c?.label ?? "")')
+        self.assertNotEqual(new_ids, src, "the seeded fault's anchor moved: update the test")
+        with self.assertRaisesRegex(AssertionError, "gets the answer once, as a listed choice"):
+            scenario("decision-seeded-new-ids", with_new(new_ids))
 
     def test_a_timeout_and_a_withdraw_end_normally_with_a_timeout_row(self):
         scenario("decision-timeout", r"""
@@ -764,6 +820,9 @@ const s = await sim.start('k1', base());
 await sim.signal(s.runId, 'decision', 'a-1', '{"choice":"pick","reason":"go"}');
 const rows = decRows();
 same(rows.map((x) => x.outcome), ['opened', 'answered', 'reply-undelivered'], 'the answered row is already there, then the failure');
+same([toThread(REPLY).length, rows[2].handedOver], [1, true], 'one try at the waiting thread, then the Coordinator');
+const handed = toThread('coord-thread').map((c) => c.stdin);
+if (handed.length !== 1 || !handed[0].includes(REPLY) || !handed[0].includes('only if it is missing') || !handed[0].endsWith('Decision k1: pick. go' + BY)) fail(`the Coordinator got ${JSON.stringify(handed)}`);
 if (!rows[2].detail) fail('no detail on reply-undelivered');
 same(sim.result(s.runId).outcome, 'answered', 'the run still ends answered');
 for (const x of logRows()) if (String(x.outcome).endsWith('-failed') && x.stage === 'decision') fail(`a decision row ends in -failed: ${x.outcome}`);
@@ -773,7 +832,7 @@ delete process.env.AGENT_COORDINATOR_THREAD_ID;
 const t = await sim.start('k1', base({ replyThreadId: '' }));
 await sim.signal(t.runId, 'decision', 'a-1', '{"choice":"pick"}');
 same(decRows().map((x) => [x.outcome, x.detail]), [['opened', undefined], ['answered', undefined], ['reply-undelivered', 'no reply thread id']], 'no reply thread id');
-same(calls().length, 0, 'nothing sent anywhere');
+same(calls().filter((c) => c.id !== MAIN).length, 0, 'nothing sent anywhere but the notice in Main');
 """)
 
     def test_the_same_key_is_the_same_run_also_after_it_ended(self):
@@ -832,7 +891,7 @@ const q = sim.questions('decision')[0];
 same(q.request.data.replyThreadId, '', 'the card does not carry the bad reply thread id');
 await sim.signal(s.runId, q.name, 'a-1', '{"choice":"pick"}');
 same(decRows().map((x) => [x.outcome, x.detail]), [['opened', undefined], ['answered', undefined], ['reply-undelivered', 'bad reply thread id']], 'rows');
-same(calls().length, 0, 'nothing was sent to any thread');
+same(calls().filter((c) => c.id !== MAIN).length, 0, 'nothing was sent to any thread but the notice in Main');
 same(sim.result(s.runId).outcome, 'answered', 'the run still ends answered');
 // ids t3 itself uses are fine
 for (const ok of ['mcp:ab-12', 'a.b_c-1', 'x'.repeat(200)]) {
@@ -844,7 +903,7 @@ for (const ok of ['mcp:ab-12', 'a.b_c-1', 'x'.repeat(200)]) {
 fresh();
 const long = await sim.start('k1', base({ replyThreadId: 'x'.repeat(201) }));
 await sim.signal(long.runId, 'decision', 'a-1', '{"choice":"pick"}');
-same([calls().length, decRows().map((x) => x.detail).pop()], [0, 'bad reply thread id'], 'over 200 characters is bad');
+same([calls().filter((c) => c.id !== MAIN).length, decRows().map((x) => x.detail).pop()], [0, 'bad reply thread id'], 'over 200 characters is bad');
 // a bad mainThreadId falls back to Main; a good one is used
 for (const bad of ['bad main!', '', 'x'.repeat(201), 'a b']) {
   fresh();
