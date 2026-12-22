@@ -119,8 +119,13 @@ class Rules(unittest.TestCase):
                 (URL.replace("github.com", "ghe.test"), "ghe.test:8443", False),
                 (URL.replace("github.com", "ghe.test:8444"), "ghe.test:8443", False)):
             self.assertEqual(reply.valid_receipt_url(url, "octo/demo", 7, 91, "reply", host=host), valid, (url, host))
-        parent = {"pull_request_url": "https://api.github.com:8443/repos/octo/demo/pulls/7"}
-        self.assertFalse(reply.has_matching_parent(parent, "octo/demo", 7, "reply", host="github.com"))
+        for url in ("https://api.github.com:8443/repos/octo/demo/pulls/7", "https://api.github.com/repos/octo/demo/pulls/7#words"):
+            self.assertFalse(reply.has_matching_parent({"pull_request_url": url}, "octo/demo", 7, "reply", host="github.com"), url)
+
+    def test_receipt_url_holds_no_text_beyond_the_link(self):
+        api = "https://api.github.com/repos/octo/demo/pulls/comments/91"
+        for bad in (api + "#some-words", api + "#", URL + "-some-words", URL + "#", "\n" + api, api + " ", URL.replace("discussion", "discus\nsion")):
+            self.assertFalse(reply.valid_receipt_url(bad, "octo/demo", 7, 91, "reply", host="github.com"), bad)
 
     def test_modes_and_paths(self):
         for flags, mode, path in [
@@ -144,12 +149,37 @@ class Rules(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(reply.Stop):
                 reply.parse_args(args)
 
+    def test_each_argument_refusal_has_its_own_code_and_names_the_argument(self):
+        found = dict(repo="octo/demo", pr=7)
+        inline = ["--path", "a", "--line", "1"]
+        for args, code, names, known in (
+                ([], "missing-repo", "--repo", {}), (["--repo", "x y"], "bad-repo", "--repo", {}),
+                (BASE[:2], "missing-pr", "--pr", dict(repo="octo/demo")), ([*BASE[:2], "--pr", "x y"], "bad-pr", "--pr", dict(repo="octo/demo")),
+                ([*BASE, "--pr"], "bad-flag-value", "--pr", {}), ([*BASE, "--resolve=x"], "bad-flag-value", "--resolve", {}),
+                ([*BASE, *BODY, "--extra"], "unknown-argument", "--extra", found), ([*BASE, *BODY, "x y"], "unknown-argument", "arguments", found),
+                ([*BASE, *BODY, "--reply-to", "x y"], "bad-reply-to", "--reply-to", found), ([*BASE, *BODY, "--line", "x y"], "bad-line", "--line", found),
+                ([*BASE, *BODY, "--caller", "x y"], "bad-caller", "--caller", found), ([*BASE, *BODY, "--thread-id", "x y"], "bad-thread-id", "--thread-id", found),
+                ([*BASE, *BODY, *inline, "--commit-id", "x y"], "bad-commit-id", "--commit-id", found),
+                ([*BASE, *BODY, *THREAD, "--reply-to", "3"], "two-reply-targets", "--reply-to", found),
+                ([*BASE, *BODY, "--path", "a"], "bad-inline-target", "--line", found), ([*BASE, *BODY, *inline, "--side", "x y"], "bad-side", "--side", found),
+                ([*BASE, "--resolve-only"], "bad-resolve-only", "--resolve-only", found),
+                (BASE, "missing-body-file", "--body-file", dict(found, mode="comment")), ([*BASE, *inline], "missing-body-file", "--body-file", dict(found, mode="inline")),
+                ([*BASE, *BODY, "--resolve"], "resolve-without-thread", "--resolve", dict(found, mode="comment"))):
+            record = {}
+            with self.subTest(args=args):
+                with self.assertRaises(reply.Stop) as error:
+                    reply.parse_args(args, record)
+                self.assertEqual((error.exception.reason, error.exception.code, record), (code, 2, known))
+                self.assertIn(names, str(error.exception))
+
 
 # The two connections have independent cursors. The second snapshot may
 # change after the POST. Record the external commands in a scratch directory.
 BACKEND = r'''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
+sys.path.insert(0, "@SUPPORT@")
+from graphql_fields import answer, pages_after_cursor
 
 env = os.environ
 trace = Path(env["TRACE"])
@@ -182,21 +212,20 @@ if args[1] == "graphql":
     query = fields["query"]
     if "resolveReviewThread" in query:
         assert "T" in fields.values()
-        emit("resolve", {"data":{"resolveReviewThread":{"thread":{"isResolved":True}}}},
+        emit("resolve", answer(query, {"resolveReviewThread":{"thread":{"isResolved":True}}}),
              int(case == "mutation"))
     cursor = fields.get("cursor")
     lookup = "reviewThreads" in query
     if lookup:
-        assert "reviewThreads(" in query and "after:$cursor" in query
+        assert pages_after_cursor(query, "reviewThreads")
         if not cursor:
             page = {"nodes":[], "pageInfo":{"hasNextPage":True, "endCursor":"more-threads"}}
-            emit("threads", {"data":{"repository":{"pullRequest":{"reviewThreads":page}}}})
+            emit("threads", answer(query, {"repository":{"pullRequest":{"reviewThreads":page}}}))
         assert cursor == "more-threads"
         cursor = None
     else:
-        assert "comments(" in query and "after:$cursor" in query
+        assert pages_after_cursor(query, "comments")
         assert "T" in fields.values()
-    assert "fullDatabaseId" in query and "author" in query and "__typename" in query
     if posted.exists() and case == "reread":
         emit("read", code=1)
     if case in ("null-node", "empty-node"):
@@ -223,12 +252,12 @@ if args[1] == "graphql":
         info = {"hasNextPage":True, "endCursor":None}
     thread = {"id":"T", "pullRequest":{"number":8 if case=="wrong" else 7},
               "repository":{"nameWithOwner":"octo/demo"},
-              "comments":{"nodes":nodes, "totalCount":n, "pageInfo":info}}
+              "comments":{"nodes":nodes, "totalCount":n + (case == "miscount"), "pageInfo":info}}
     event["start"] = start
     if lookup:
         page = {"nodes":[thread], "pageInfo":{"hasNextPage":False}}
-        emit("threads", {"data":{"repository":{"pullRequest":{"reviewThreads":page}}}})
-    emit("read", {"data":{"node":thread}})
+        emit("threads", answer(query, {"repository":{"pullRequest":{"reviewThreads":page}}}))
+    emit("read", answer(query, {"node":thread}))
 if "POST" in args:
     index = next(i for i, arg in enumerate(args) if arg.startswith("body=@"))
     assert args[index-1] == "-F"
@@ -268,7 +297,7 @@ if any(p.endswith("/comments/91") for p in args):
         stored["issue_url"] = "https://enterprise.test/api/v3/repos/octo/demo/issues/8"
     emit("verify", stored)
 emit("unexpected", code=2)
-'''
+'''.replace("@SUPPORT@", str(ROOT / "tests/support"))
 
 
 class Journeys(unittest.TestCase):
@@ -414,6 +443,37 @@ class Journeys(unittest.TestCase):
             self.invoke(*BODY, code=2, **env)
             self.assertEqual(self.kinds, ["viewer"])
 
+    def test_input_text_reaches_neither_the_log_nor_the_cache(self):
+        words = "sentinel words"
+        inline = ["--path", words, "--line", "1"]
+        for flags, code in ((["--caller", words], "bad-caller"), (["--thread-id", words], "bad-thread-id"), (["--reply-to", words], "bad-reply-to"),
+                            ([*inline, "--commit-id", words], "bad-commit-id"), ([*inline, "--side", words], "bad-side"),
+                            (["--line", words], "bad-line"), ([words], "unknown-argument"), (["--repo", words], "bad-repo"), (["--pr", words], "bad-pr"),
+                            (["--resolve=" + words], "bad-flag-value"), ([*inline, "--dry-run"], None)):
+            with self.subTest(flags=flags):
+                result = self.invoke(*BODY, *flags, code=2 if code else 0)
+                self.assertEqual(result["error_code"], code)
+                if code not in ("bad-repo", "bad-pr", "bad-flag-value"):
+                    self.assertEqual((result["repo"], result["pr"]), ("octo/demo", 7))
+                self.assertNotIn(words, self.log.read_text())
+        self.assertNotIn(words, self.cache.read_text())
+        self.assertNotIn("post", self.kinds)
+
+    def test_link_with_extra_text_reaches_neither_the_log_nor_the_cache(self):
+        for url in ("https://api.github.com/repos/octo/demo/pulls/comments/91#sentinel-words", URL + "-sentinel-words"):
+            with self.subTest(url=url):
+                result = self.invoke(*BODY, *THREAD, RECEIPT_URL=url, code=3)
+                self.assertEqual((result["error_code"], result["posted_id"], result["posted_url"]), ("invalid-receipt", 91, None))
+                self.assertNotIn("sentinel-words", self.log.read_text() + self.cache.read_text())
+
+    def test_help_explains_every_field_outcome_and_empty_value(self):
+        result = self.invoke(*BODY)
+        described = reply.__doc__.split("The summary always has every field below.")[1]
+        for name in [*result, "posted", "posted-resolved", "posted-left-open", "resolved", "dry-run", "refused", "failed", "partial"]:
+            self.assertRegex(described, r"(?<![\w-])%s(?![\w-])" % name)
+        empty = [name for name, value in result.items() if value is None]
+        self.assertEqual(empty, ["reply_to", "thread_id", "root_id", "path", "line", "side", "commit_id", "resolve_skipped_reason", "error_code"])
+
     def test_header_without_comment_never_posts(self):
         result = self.invoke(*BODY, body=HEADER.rstrip() + "\n", code=2)
         self.assertEqual(result["error_code"], "empty-body")
@@ -450,6 +510,13 @@ class Journeys(unittest.TestCase):
                 self.assertEqual([c["start"] for c in self.calls if "start" in c], [0, 10, 20])
                 self.assertEqual(result["outcome"], "refused")
                 self.assertEqual(result["resolve_skipped_reason"], "human participant")
+                self.assertNotIn("post", self.kinds)
+                self.assertNotIn("resolve", self.kinds)
+
+    def test_a_thread_with_fewer_comments_than_github_counts_is_incomplete(self):
+        for flags, code in (([*BODY, *THREAD, "--resolve"], 1), ([*THREAD, "--resolve-only"], 1), ([*BODY, "--reply-to", "3000000000"], 2)):
+            with self.subTest(flags=flags):
+                self.assertEqual(self.invoke(*flags, CASE="miscount", code=code)["error_code"], "incomplete")
                 self.assertNotIn("post", self.kinds)
                 self.assertNotIn("resolve", self.kinds)
 

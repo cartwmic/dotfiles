@@ -20,6 +20,35 @@ failure, 3 after posting if verification or resolution failed. Never repost
 after exit 3. The JSON summary also goes to the action log under
 $XDG_STATE_HOME/pr-thread-reply/log.jsonl. No comment text is logged. A failed
 log write prints a warning and changes neither the exit code nor the summary.
+
+The summary always has every field below. A field is null when its value is not known.
+  action_id, utc, duration_ms   this run; never null
+  exit                          the exit code; never null
+  outcome                       never null, one of:
+    exit 0: posted, posted-resolved, posted-left-open (--resolve was given but someone
+            else joined after the post), resolved, dry-run
+    exit 1: refused    exit 2: failed    exit 3: partial (posted, then a check failed)
+  error_code                    a fixed code for the refusal or failure; null on exit 0
+  repo, pr, mode                null until each is checked; mode is comment, inline, reply
+                                or resolve-only
+  caller                        null when the arguments were refused
+  viewer                        the login that posts; null until gh gives it
+  reply_to, thread_id           the given target, else null; with --reply-to, thread_id is
+                                filled in once the thread is found
+  root_id                       the thread's first comment; null without a thread
+  line, side, commit_id         the place of an inline comment, else null; commit_id is also
+                                null until the head is read
+  path                          the file of an inline comment; null until GitHub accepts the
+                                comment, because a path can hold any text
+  posted_id                     null until GitHub returns a numeric ID for the post
+  posted_url                    null until GitHub's link is checked against the target. On
+                                exit 3 either can be null: then look on the pull request
+  resolve_skipped_reason        why the thread may not be resolved, else null
+  comment_count                 the thread comments read, else 0
+  verified                      true once the stored text matches what was sent
+  resolved                      true once GitHub confirms it
+  partial                       true only on exit 3
+  resolve_requested, dry_run    the flags given; false when the arguments were refused
 """
 import argparse
 import hashlib
@@ -37,6 +66,12 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 
+# Each of these values is written to the log, so its shape is checked first. None can hold a sentence.
+CALLER = re.compile(r"[\w.:@/-]{1,64}", re.ASCII)
+THREAD_ID = re.compile(r"[\w=+/-]{1,200}", re.ASCII)
+COMMIT_ID = re.compile("[0-9a-fA-F]{4,64}")
+
+
 class Stop(Exception):
     def __init__(self, reason, message, code=2):
         super().__init__(message)
@@ -46,36 +81,52 @@ class Stop(Exception):
 
 class Parser(argparse.ArgumentParser):
     def error(self, message):
-        raise Stop("bad-arguments", message + ". See pr-thread-reply --help")
+        self.refuse("bad-flag-value", message)
+
+    def refuse(self, reason, message):
+        """Refuse the arguments. The reason goes to the log, so it is a fixed code; the message can hold input."""
+        raise Stop(reason, message + ". See pr-thread-reply --help")
 
 
-def parse_args(argv):
+def parse_args(argv, record=None):
+    """Return the checked arguments. Fill record with repo, pr and mode as each passes, so a later refusal can be traced."""
+    record = {} if record is None else record
     parser = Parser(prog="pr-thread-reply", allow_abbrev=False, add_help=False)
-    for name in ("repo", "pr"):
-        parser.add_argument("--" + name, required=True)
-    for name in ("body-file", "path", "line", "side", "commit-id", "reply-to", "thread-id", "caller"):
+    for name in ("repo", "pr", "body-file", "path", "line", "side", "commit-id", "reply-to", "thread-id", "caller"):
         parser.add_argument("--" + name)
     for name in ("resolve", "resolve-only", "dry-run"):
         parser.add_argument("--" + name, action="store_true")
-    args = parser.parse_args(argv)
-    args.caller = args.caller or "pr-thread-reply"
+    args, unknown = parser.parse_known_args(argv)
+    if args.repo is None:
+        parser.refuse("missing-repo", "give --repo OWNER/REPO")
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", args.repo, re.ASCII) or set(args.repo.split("/")) & {".", ".."}:
-        parser.error("--repo takes OWNER/REPO")
-    for name in ("pr", "reply_to", "line"):
-        value = getattr(args, name)
+        parser.refuse("bad-repo", "--repo takes OWNER/REPO")
+    record["repo"] = args.repo
+    if args.pr is None:
+        parser.refuse("missing-pr", "give --pr N")
+    if not re.fullmatch("[0-9]+", args.pr):
+        parser.refuse("bad-pr", "--pr takes digits")
+    args.pr = record["pr"] = int(args.pr)
+    if unknown:
+        parser.refuse("unknown-argument", "unrecognized arguments: " + " ".join(unknown))
+    for name in ("reply-to", "line"):
+        value = getattr(args, name.replace("-", "_"))
         if value is not None and not re.fullmatch("[0-9]+", value):
-            parser.error("--" + name.replace("_", "-") + " takes digits")
-    args.pr = int(args.pr)
-    if args.thread_id is not None and not args.thread_id.strip():
-        parser.error("--thread-id needs a thread ID")
+            parser.refuse("bad-" + name, "--" + name + " takes digits")
+    args.caller = args.caller or "pr-thread-reply"
+    for name, shape, takes in (("caller", CALLER, "a name without spaces"), ("thread-id", THREAD_ID, "the thread's ID from GitHub"),
+                               ("commit-id", COMMIT_ID, "a commit SHA")):
+        value = getattr(args, name.replace("-", "_"))
+        if value is not None and not shape.fullmatch(value):
+            parser.refuse("bad-" + name, "--" + name + " takes " + takes)
     if args.reply_to and args.thread_id:
-        parser.error("give only one of --thread-id or --reply-to")
+        parser.refuse("two-reply-targets", "give only one of --thread-id or --reply-to")
     inline = any(v is not None for v in (args.path, args.line, args.side, args.commit_id))
     if inline:
         if args.thread_id or args.reply_to or not args.path or not args.line or int(args.line) < 1:
-            parser.error("inline comments need --path and a positive --line, without a reply target")
+            parser.refuse("bad-inline-target", "inline comments need --path and a positive --line, without a reply target")
         if args.side is not None and args.side not in ("LEFT", "RIGHT"):
-            parser.error("--side takes LEFT or RIGHT")
+            parser.refuse("bad-side", "--side takes LEFT or RIGHT")
         args.side = args.side or "RIGHT"
         args.line = int(args.line)
     args.mode = "inline" if inline else "comment"
@@ -83,12 +134,13 @@ def parse_args(argv):
         args.mode = "reply"
     if args.resolve_only:
         if not args.thread_id or args.resolve or args.body_file is not None:
-            parser.error("use --resolve-only with --thread-id and without --body-file or --resolve")
+            parser.refuse("bad-resolve-only", "use --resolve-only with --thread-id and without --body-file or --resolve")
         args.mode = "resolve-only"
-    elif not args.body_file:
-        parser.error("give --body-file FILE or --body-file -")
-    elif args.resolve and args.mode != "reply":
-        parser.error("--resolve needs --thread-id or --reply-to")
+    record["mode"] = args.mode
+    if args.mode != "resolve-only" and not args.body_file:
+        parser.refuse("missing-body-file", "give --body-file FILE or --body-file -")
+    if args.resolve and args.mode != "reply":
+        parser.refuse("resolve-without-thread", "--resolve needs --thread-id or --reply-to")
     return args
 
 
@@ -340,6 +392,8 @@ def find_thread(args):
             comments, complete = read_comments(args, thread["id"], thread["comments"])
             if not complete:
                 raise Stop("incomplete", "could not read all comments to find the thread")
+            if not THREAD_ID.fullmatch(str(thread["id"])):
+                raise Stop("bad-thread", "GitHub returned a thread without a usable ID. Inspect the pull request")
             if any(str(c["fullDatabaseId"]) == args.reply_to for c in comments):
                 return thread["id"], (comments, complete)
     raise Stop("thread-missing", "check --reply-to, no matching review thread was found")
@@ -349,9 +403,9 @@ def inline_fields(args, record):
     if args.mode != "inline":
         return []
     sha = args.commit_id or api("head", f"repos/{args.repo}/pulls/{args.pr}", "--jq", ".head.sha")
-    if not sha:
+    if not COMMIT_ID.fullmatch(sha):
         raise Stop("missing-head", "could not read the pull request head. Give --commit-id SHA")
-    record.update(path=args.path, line=args.line, side=args.side, commit_id=sha)
+    record["commit_id"] = sha
     return ["-f", "path=" + args.path, "-F", f"line={args.line}", "-f", "side=" + args.side, "-f", "commit_id=" + sha]
 
 
@@ -372,7 +426,7 @@ def host_and_port(parsed):
 
 def parse_receipt(url, host=None):
     """Return a receipt URL's parts, its host and the host GitHub should answer from, or None if either is unusable."""
-    if not isinstance(url, str) or "?" in url:
+    if not isinstance(url, str) or re.search("[^!-~]|[?]", url):  # urlparse drops spaces and line breaks, the log would keep them
         return None
     raw_host = host if host is not None else (os.getenv("GH_HOST") or "github.com")
     try:
@@ -399,7 +453,7 @@ def has_matching_parent(payload, repo, pr, mode, host=None):
     if receipt is None:
         return False
     parsed, receipt_host, expected_host = receipt
-    if receipt_host not in (expected_host, "api." + expected_host):
+    if receipt_host not in (expected_host, "api." + expected_host) or "#" in payload[parent_key]:
         return False
     return bool(re.fullmatch(f"(/api/v3)?/repos/(?i:{re.escape(repo)})/{parent_kind}/{pr}", parsed.path))
 
@@ -415,12 +469,13 @@ def valid_receipt_url(url, repo, pr, comment_id, mode, host=None):
         return receipt_host == expected_host and parsed.fragment == f"{prefix}{comment_id}"
     kind = "issues" if mode == "comment" else "pulls"
     if re.fullmatch(f"(/api/v3)?/repos/{repo_pattern}/{kind}/comments/{comment_id}", parsed.path):
-        return receipt_host in (expected_host, "api." + expected_host)
+        return receipt_host in (expected_host, "api." + expected_host) and "#" not in url
     return False
 
 
 def post(args, root, fields, path, body, record):
     result = api("post", "-X", "POST", post_path(args, root), "-F", "body=@" + path, *fields, record=record)
+    record["path"] = args.path  # GitHub took it, so it names a file in the pull request and is not any text
     comment_id = result.get("id")
     url = result.get("html_url") or result.get("url")
     if re.fullmatch("[0-9]+", str(comment_id)):
@@ -522,11 +577,11 @@ def main(argv):
                   exit=2, posted_id=None, posted_url=None, verified=False, resolved=False, resolve_skipped_reason=None,
                   partial=False, comment_count=0, dry_run=False, error_code=None)
     try:
-        args = parse_args(argv)
+        args = parse_args(argv, record)
         record.update(repo=args.repo, pr=args.pr, mode=args.mode, dry_run=args.dry_run,
                       reply_to=args.reply_to, thread_id=args.thread_id, caller=args.caller,
                       resolve_requested=bool(args.resolve or args.resolve_only),
-                      path=args.path, line=args.line, side=args.side, commit_id=args.commit_id)
+                      line=args.line, side=args.side, commit_id=args.commit_id)
         record.update(outcome=run(args, record), exit=0)
     except Exception as error:
         # Never copy subprocess output, input text or exception details into the log.

@@ -16,7 +16,9 @@ None unread: exit 0.
 the submission or creation time. Without a timestamp the token is the bare id. The first check with a timestamp upgrades a bare seen id to that revision
 without marking it unread. Later edits are unread. On a shartifacts page the token is always the bare id, so an edit to a comment already read is not detected.
 `ack` never fetches. It replaces older seen revisions with the pending tokens from the last check, leaving later edits for the next check.
-With `--ids`, a full token selects that revision unless a newer revision is already seen (a rev that is not a GitHub time such as 2026-01-31T09:30:00Z is refused with exit 2, and nothing is saved); a bare id selects its pending revisions, or preserves an existing versioned seen revision, else selects the bare id itself.
+With `--ids`, a full token selects that revision unless a newer revision is already seen; a bare id selects its pending revisions, or preserves an existing versioned seen revision, else selects the bare id itself.
+On a pull request `--ids` takes only ids as `check` prints them (issue:123, review:123, reviewsum:123), alone or with @rev, a GitHub time such as 2026-01-31T09:30:00Z. Anything else is refused with exit 2, and nothing is saved.
+On a shartifacts page each item is a whole id, also when it holds an `@`; an item that cannot be an id (a space, for example) is refused the same way.
 With no saved `check` and no `--ids`, `ack` records nothing and exits 2.
 Run `check`, read and answer, then `ack`.
 
@@ -61,6 +63,8 @@ DEFAULT_SHARTIFACTS = "https://shartifacts.internal.cartwmic.com/api/artifacts"
 PR_REF = re.compile(r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#([0-9]+)")
 SHARTIFACT_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 PENDING_PREFIX = "pending:"
+PR_COMMENT_ID = re.compile(r"(?:issue|review|reviewsum):[0-9]+")  # the ids `check` prints for a pull request
+COMMENT_TOKEN = re.compile(r"[A-Za-z0-9._:@+-]{1,128}")  # every token saved or logged has this shape, so none can hold a sentence
 REVISION_FORMAT = "%Y-%m-%dT%H:%M:%SZ"  # how GitHub writes a time; these sort in time order as plain text
 UNSAFE_SEGMENTS = (".", "..")  # a dot segment would climb out of repos/OWNER/REPO/ in the API path
 EXCERPT = 100
@@ -360,15 +364,27 @@ def id_list(state, key):
 
 def target(args):
     """(kind, ref, state key) of the target the arguments name."""
-    if getattr(args, "pr", None):
+    if args.pr is not None:
         return "pr", args.pr, "pr:%s" % args.pr
     return "shartifact", args.shartifact, "shartifact:%s" % args.shartifact
 
 
+def ref_problem(kind, ref):
+    """What is wrong with a target's reference, else None. It never repeats the reference: the message goes to the log."""
+    if kind == "shartifact":
+        return None if SHARTIFACT_ID.fullmatch(ref) else "--shartifact must be a page id (letters, digits, - or _)"
+    found = PR_REF.fullmatch(ref)
+    if not found:
+        return "--pr must look like OWNER/REPO#123"
+    return "--pr owner and repo must not be . or .." if set(found.groups()[:2]) & set(UNSAFE_SEGMENTS) else None
+
+
 def target_key(args):
+    """The run's target for its log row. A reference or folder that is not usable is not repeated there."""
     if args.command == "check-all":
-        return "check-all:%s" % args.cwd
-    return target(args)[2]
+        return "check-all:%s" % (args.cwd if os.path.isdir(args.cwd) else "(no such folder)")
+    kind, ref, key = target(args)
+    return "%s:(invalid)" % kind if ref_problem(kind, ref) else key
 
 
 def key_of(kind, ref):
@@ -378,9 +394,10 @@ def key_of(kind, ref):
 
 
 def fetch(kind, ref):
-    if kind == "pr":
-        return pr_comments(ref)
-    return [c for c in shartifact_comments(ref) if c["author"] != AGENT_AUTHOR]
+    comments = pr_comments(ref) if kind == "pr" else [c for c in shartifact_comments(ref) if c["author"] != AGENT_AUTHOR]
+    if not all(COMMENT_TOKEN.fullmatch(c["token"]) for c in comments):
+        raise Unreadable("a comment on %s has an id or a time that is not in the usual form" % key_of(kind, ref))
+    return comments
 
 
 def decide(state, key, comments):
@@ -395,13 +412,14 @@ def decide(state, key, comments):
             state.pop(PENDING_PREFIX + key, None)
     upgrades = {c["token"] for c in comments if c["id"] in seen and c["token"] != c["id"]}
     if upgrades:
-        state[key] = sorted((seen - {token_id(token) for token in upgrades}) | upgrades)
+        state[key] = sorted((seen - {token_id(key, token) for token in upgrades}) | upgrades)
         changed = True
     return [c for c in comments if c["id"] not in seen and c["token"] not in seen], changed
 
 
-def token_id(token):
-    return token.partition("@")[0]
+def token_id(key, token):
+    """The comment id in a token. Only pull request tokens carry a revision; a shartifact token is the id, and that id may hold an `@`."""
+    return token.partition("@")[0] if key.startswith("pr:") else token
 
 
 def is_revision(text):
@@ -409,6 +427,11 @@ def is_revision(text):
         return datetime.strptime(text, REVISION_FORMAT).strftime(REVISION_FORMAT) == text
     except ValueError:
         return False
+
+
+def is_pr_token(text):
+    comment_id, at, revision = text.partition("@")
+    return bool(PR_COMMENT_ID.fullmatch(comment_id)) and (not at or is_revision(revision))
 
 
 def pick_revision(existing, candidates):
@@ -432,19 +455,21 @@ def acknowledge(state, key, ids):
         requested = {i for i in ids.split(",") if i}
         if not requested:
             raise Usage("--ids needs at least one comment id")
-        if any("@" in item and not is_revision(item.partition("@")[2]) for item in requested):
+        if key.startswith("pr:") and not all(map(is_pr_token, requested)):
             # Do not repeat the text: this message goes to the log.
-            raise Usage("--ids takes ID or ID@REVISION, where REVISION is a GitHub time such as 2026-01-31T09:30:00Z")
+            raise Usage("--ids on a pull request takes ID or ID@REVISION, where ID is as `check` prints it, such as issue:123, and REVISION is a GitHub time such as 2026-01-31T09:30:00Z")
+        if not all(map(COMMENT_TOKEN.fullmatch, requested)):
+            raise Usage("--ids on a shartifacts page takes comment ids, without spaces")
         # A bare id expands to any matching pending revision(s); a full token selects itself.
-        requested_tokens = {token for token in pending if token_id(token) in requested}
-        matched_ids = {token_id(token) for token in requested_tokens}
+        requested_tokens = {token for token in pending if token_id(key, token) in requested}
+        matched_ids = {token_id(key, token) for token in requested_tokens}
         requested_tokens |= {item for item in requested if item not in matched_ids}
     by_base = {}
     for token in requested_tokens:
-        by_base.setdefault(token_id(token), set()).add(token)
+        by_base.setdefault(token_id(key, token), set()).add(token)
     seen_by_base = {}
     for token in seen:
-        seen_by_base.setdefault(token_id(token), set()).add(token)
+        seen_by_base.setdefault(token_id(key, token), set()).add(token)
     acked = set()
     for base, candidates in by_base.items():
         chosen = pick_revision(seen_by_base.get(base, set()), candidates)
@@ -559,7 +584,7 @@ def run(args):
         LOG_IDS["acked_ids"] = sorted("%s:%s" % (key, i) for i in acked)
         write_state(path, state)
         register(kind, ref)
-        return 0, "acked", len({token_id(token) for token in acked}), 0
+        return 0, "acked", len({token_id(key, token) for token in acked}), 0
     comments = fetch(kind, ref)
     unread, changed = decide(state, key, comments)
     if changed:
@@ -713,13 +738,9 @@ def main(argv=None):
             sys.stdout.flush()
             kill_children()
             os._exit(code)  # a fetch that ran past the budget is a thread still waiting on its own timeout: do not wait for it
-        if getattr(args, "pr", None):
-            if not PR_REF.fullmatch(args.pr):
-                raise Usage("--pr must look like OWNER/REPO#123, not %r" % args.pr)
-            if any(part in UNSAFE_SEGMENTS for part in PR_REF.fullmatch(args.pr).groups()[:2]):
-                raise Usage("--pr owner and repo must not be . or .. (%r)" % args.pr)
-        if getattr(args, "shartifact", None) and not SHARTIFACT_ID.fullmatch(args.shartifact):
-            raise Usage("--shartifact must be a page id (letters, digits, - or _), not %r" % args.shartifact)
+        problem = ref_problem(*target(args)[:2])
+        if problem:
+            raise Usage(problem)
         code, outcome, seen, unread = run(args)
         log(args, started, outcome, seen, unread, None)
         return code

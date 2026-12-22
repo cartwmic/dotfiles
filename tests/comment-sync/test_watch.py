@@ -148,6 +148,13 @@ class RetiredPlanePages(Base):
 
 
 class Watches(Base):
+    def test_check_all_does_not_log_a_folder_that_does_not_exist(self):
+        self.run_script("check-all", "--cwd", str(self.work / "private note"))
+        self.assertEqual(self.log_rows()[-1]["target"], "check-all:(no such folder)")
+        self.run_script("check-all", "--cwd", str(self.work))
+        self.assertEqual(self.log_rows()[-1]["target"], "check-all:%s" % self.work)
+        self.assertNotIn("private note", self.log.read_text())
+
     def test_ack_alone_registers_the_target(self):
         self.run_script("ack", "--pr", PR, "--ids", "issue:1")
         self.assertIn("pr:" + PR, self.watches.read_text())

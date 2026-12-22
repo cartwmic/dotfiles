@@ -27,6 +27,8 @@ SECRET_BODY = "please rename the flag before you merge, token-looking-text-ghp_N
 
 FAKE_GH = """#!/usr/bin/env python3
 import json, os, sys
+sys.path.insert(0, "@SUPPORT@")
+from graphql_fields import answer, pages_after_cursor
 data = json.load(open(os.environ["FAKE_GH_DATA"]))
 if os.environ.get("FAKE_GH_FAIL"):
     sys.exit(4)
@@ -40,7 +42,7 @@ if sys.argv[1:3] == ["api", "graphql"]:
     fields = dict(arg.split("=", 1) for arg in sys.argv[4::2])
     assert fields["owner"] == "octo" and fields["name"] == "repo" and fields["number"] == "7"
     assert sys.argv[sys.argv.index("number=7") - 1] == "-F"
-    assert all(field in fields["query"] for field in ("reviews", "fullDatabaseId", "updatedAt", "pageInfo"))
+    assert pages_after_cursor(fields["query"], "reviews")
     if "graphql" in data:
         print(data["graphql"])
         sys.exit(0)
@@ -51,7 +53,7 @@ if sys.argv[1:3] == ["api", "graphql"]:
     end = start + 2 if os.environ.get("FAKE_GH_PAGES") else len(items)
     info = {"hasNextPage": end < len(items), "endCursor": str(end)}
     reviews = {"nodes": items[start:end], "pageInfo": info}
-    print(json.dumps({"data": {"repository": {"pullRequest": {"reviews": reviews}}}}))
+    print(json.dumps(answer(fields["query"], {"repository": {"pullRequest": {"reviews": reviews}}})))
     sys.exit(0)
 path = sys.argv[-1]
 if os.environ.get("FAKE_GH_PAGES") and data.get(path):
@@ -63,7 +65,7 @@ elif path in data:
 else:
     sys.stderr.write("404 " + path)
     sys.exit(1)
-"""
+""".replace("@SUPPORT@", str(ROOT / "tests/support"))
 
 
 def gh_comment(cid, login="reviewer", body=SECRET_BODY):
@@ -377,11 +379,51 @@ class CommentSyncTests(unittest.TestCase):
                 self.assertIn("GitHub time", result.stderr)
                 self.assertEqual(self.state.read_text(), before)
                 self.assertNotIn("private note", result.stderr + self.log.read_text())
+        self.assertNotIn("private note", self.state.read_text())
         later = "2099-01-02T09:30:00Z"
         self.set_gh(issue=[dict(gh_comment(11), updated_at=later)])
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 1)
         self.assertEqual(self.run_script("ack", "--pr", PR, "--ids", "issue:11@" + later).returncode, 0)
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
+
+    def test_ack_refuses_text_that_is_not_an_id_and_saves_and_logs_none_of_it(self):
+        self.set_gh(issue=[gh_comment(11)])
+        self.server.comments["/api/artifacts/page/comments"] = [{"id": "o1", "author": "you", "body": SECRET_BODY, "created_at": "t1"}]
+        targets = (["--pr", PR], ["--shartifact", "page"])
+        for target in targets:
+            self.assertEqual(self.run_script("check", *target).returncode, 1)
+        before = self.state.read_text()
+        cases = [(targets[0], bad) for bad in ("private note", "private-note", "issue:private-note", "issue:", "11", "issue:11 private note", "note:11", "issue:1\u0661")]
+        for target, bad in [*cases, (targets[1], "private note"), (targets[1], "o1@private note")]:
+            for ids in (bad, "issue:11," + bad):
+                with self.subTest(target=target, ids=ids):
+                    result = self.run_script("ack", *target, "--ids", ids)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn("--ids", result.stderr)
+                    self.assertEqual(self.state.read_text(), before)
+                    self.assertNotRegex(result.stderr + self.log.read_text(), "private.note")
+                    self.assertNotIn("acked_ids", self.log_rows()[-1])
+
+    def test_a_bad_target_is_named_but_its_text_is_not_logged(self):
+        for flag, bad in (("--pr", "private note"), ("--pr", "private-note/..#1"), ("--pr", ""), ("--shartifact", "private note"), ("--shartifact", "")):
+            for command in ("check", "ack", "watch"):
+                with self.subTest(flag=flag, bad=bad, command=command):
+                    result = self.run_script(command, flag, bad)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn("comment-sync: %s " % flag, result.stderr)
+                    row = self.log_rows()[-1]
+                    self.assertEqual((row["target"], row["error"]), (flag[2:] + ":(invalid)", result.stderr[len("comment-sync: "):].strip()))
+        self.assertNotRegex(self.log.read_text(), "private.note")
+        self.assertFalse(self.state.exists())
+
+    def test_an_id_or_time_that_is_not_in_the_usual_form_is_a_failed_read(self):
+        self.server.comments["/api/artifacts/page/comments"] = [{"id": "private note", "author": "you", "body": "x", "created_at": "t1"}]
+        self.set_gh(issue=[dict(gh_comment(11), updated_at="private note")])
+        for target in (["--pr", PR], ["--shartifact", "page"]):
+            with self.subTest(target=target):
+                self.assertEqual(self.run_script("check", *target).returncode, 3)
+                self.assertFalse(self.state.exists())
+        self.assertNotIn("private note", self.log.read_text())
 
     def test_the_log_tells_an_edited_unread_comment_from_the_first_version(self):
         for revision in ("t1", "t2"):
@@ -517,6 +559,18 @@ class CommentSyncTests(unittest.TestCase):
         self.assertEqual(self.run_script("ack", "--shartifact", "page").returncode, 0)
         self.assertEqual(json.loads(self.state.read_text()), {"shartifact:page": ["o1"]})
         comment.update(body="revised", updated_at="t2")
+        self.assertEqual(self.run_script("check", "--shartifact", "page").returncode, 0)
+
+    def test_shartifact_id_with_an_at_sign_is_one_whole_id(self):
+        ids = ["o1", "o1@local", "o1@other"]
+        self.server.comments["/api/artifacts/page/comments"] = [{"id": i, "author": "you", "body": "hello", "created_at": "t1"} for i in ids]
+        self.assertEqual(self.run_script("check", "--shartifact", "page").returncode, 1)
+        result = self.run_script("ack", "--shartifact", "page", "--ids", "o1@local")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(self.state.read_text()), {"shartifact:page": ["o1@local"], "pending:shartifact:page": ["o1", "o1@other"]})
+        self.assertIn("2 unread", self.run_script("check", "--shartifact", "page").stdout)
+        self.assertEqual(self.run_script("ack", "--shartifact", "page").returncode, 0)
+        self.assertEqual((json.loads(self.state.read_text()), self.log_rows()[-1]["seen"]), ({"shartifact:page": ids}, 3))
         self.assertEqual(self.run_script("check", "--shartifact", "page").returncode, 0)
 
     # exit 4: a transient outage (still a failure; the gate must not pass on it). Everything else is exit 3.
