@@ -315,7 +315,7 @@ class Command(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("ONE", out)
         self.assertNotIn("kgate:", out)
-        self.assertEqual(self.last(err), "kgate: ran here, exit 0, 0 skipped")
+        self.assertEqual(self.last(err), "ran here, exit 0, 0 skipped")
         self.assertEqual((self.calls(), self.records()), ([], []), "no cluster job")
         self.assertEqual([(r["outcome"], r["exit"], r["skipped"]) for r in self.here()], [("done", 0, 0)])
 
@@ -326,7 +326,7 @@ class Command(unittest.TestCase):
         self.assertEqual((code, here.returncode), (1, 1), out + err)
         self.assertRegex(out, r"(?s)FAIL: test_c .*FAILED \(failures=1, skipped=1\)")
         self.assertNotRegex(out, r"(?m)^kgate")
-        self.assertEqual(self.last(err), "kgate: ran on the cluster, exit 1, 1 skipped")
+        self.assertEqual(self.last(err), "ran on the cluster, exit 1, 1 skipped")
         self.assertEqual([(r["exit"], r["skipped"], r["node"]) for r in self.records()], [(1, 1, "fake-node")])
         self.assertEqual(self.here(), [])
 
@@ -338,7 +338,7 @@ class Command(unittest.TestCase):
         self.assertIn("THE CLUSTER RAN IT", out)
         self.assertNotIn("PASSED HERE", out + err)
         self.assertRegex(err, r"(?m)^kgate: not done after 2 s here, so it was stopped; it runs on the cluster now, and only that result counts$")
-        self.assertEqual(self.last(err), "kgate: ran on the cluster, exit 1, 0 skipped")
+        self.assertEqual(self.last(err), "ran on the cluster, exit 1, 0 skipped")
         self.assertEqual([r["outcome"] for r in self.here()], ["moved"])
         self.assertEqual(self.records()[0]["test"], self.here()[0]["id"])
         self.assertNothingLeft()
@@ -351,14 +351,14 @@ class Command(unittest.TestCase):
         self.assertEqual(code, 0, out + err)
         self.assertIn("waiting: another test is running here", err)
         self.assertIn("no turn here after 1 s, so it did not start", err)
-        self.assertEqual(self.last(err), "kgate: ran on the cluster, exit 0, 0 skipped")
+        self.assertEqual(self.last(err), "ran on the cluster, exit 0, 0 skipped")
 
     def test_a_full_cluster_says_never_ran(self):
         """The cluster has no free place, and the last line says NEVER RAN, not that the tests passed."""
         (self.fake / "quota-full").write_text("12")
         code, out, err = self.ask("tests/x y", FAKE_QUOTA_CPU="12")
         self.assertNotEqual(code, 0)
-        self.assertRegex(self.last(err), r"^kgate: NEVER RAN \(neither a pass nor a fail\): ")
+        self.assertRegex(self.last(err), r"^NEVER RAN \(neither a pass nor a fail\): ")
         self.assertRegex(err, r"(?i)kgate: .*(wait|queue)")
         self.assertEqual(out, "")
         self.assertEqual(self.here(), [], "nothing falls back to this computer")
@@ -370,7 +370,7 @@ class Command(unittest.TestCase):
         code, out, err = self.ask("tests/slow/test_s.py", "C.test_slow", FAKE_QUOTA_CPU="12")
         self.assertEqual((code, out), (69, ""), err)
         self.assertIn("not done after 2 s here, so it was stopped", err)
-        self.assertRegex(self.last(err), r"^kgate: NEVER RAN on the cluster \(neither a pass nor a fail\): it got no place there; .* it ran here .* was stopped, .*: quota not available ")
+        self.assertRegex(self.last(err), r"^NEVER RAN on the cluster \(neither a pass nor a fail\): it got no place there; .* it ran here .* was stopped, .*: quota not available ")
         self.assertNothingLeft()
 
     def test_without_cluster_settings_it_runs_here_with_no_limit(self):
@@ -379,13 +379,13 @@ class Command(unittest.TestCase):
         code, out, err = self.ask("tests/x y")
         self.assertEqual(code, 1)
         self.assertIn("BAD", out)
-        self.assertEqual(self.last(err), "kgate: ran here, exit 1, 1 skipped")
+        self.assertEqual(self.last(err), "ran here, exit 1, 1 skipped")
         self.assertEqual(self.calls(), [])
 
     def test_a_test_that_exits_69_by_itself_is_a_result(self):
         for typed, where in ((["tests/code/test_e.py", "C.test_exit"], "here"), (["tests/code/test_e.py"], "on the cluster")):
             code, _, err = self.ask(*typed)
-            self.assertEqual((code, self.last(err)), (69, "kgate: ran %s, exit 69, skips unknown" % where))
+            self.assertEqual((code, self.last(err)), (69, "ran %s, exit 69, skips unknown" % where))
 
     def test_a_file_that_does_not_exist_is_refused(self):
         code, out, err = self.ask("tests/x y/test_nope.py")
@@ -402,15 +402,15 @@ class Command(unittest.TestCase):
         proc.send_signal(signal.SIGTERM)
         rest = proc.communicate(timeout=30)[0]
         self.assertEqual(proc.returncode, 143, rest)
-        self.assertEqual(rest.splitlines()[-1], "kgate: NO RESULT (neither a pass nor a fail): interrupted (SIGTERM)")
+        self.assertEqual(rest.splitlines()[-1], "NO RESULT (neither a pass nor a fail): interrupted (SIGTERM)")
         self.assertNothingLeft()
 
     def test_a_lost_connection_or_a_stop_on_the_cluster_never_reads_as_a_result(self):
         """The cluster runs the test, but kgate does not get the answer: the last line says NO RESULT, and no line says it ran."""
-        last = "kgate: NO RESULT (neither a pass nor a fail): "
+        last = "NO RESULT (neither a pass nor a fail): "
         code, _, err = self.ask("tests/x y/test_a.py", FAKE_DIE="1")
         self.assertEqual((code, self.last(err)[:len(last)]), (69, last), err)
-        self.assertNotIn("kgate: ran ", err)
+        self.assertNotRegex(err, r"(?m)^ran ")
         self.assertNotIn("before", self.last(err), "the test can have finished: only its answer is missing")
         self.assertEqual((self.records()[-1]["skipped"], self.records()[-1]["reason"][:34]), (None, "lost the pod before CMD finished ("), "the record keeps the words other tools read")
         write(self.repo, {"tests/hold/test_h.py": "import signal, unittest\nclass C(unittest.TestCase):\n    def test_hold(self):\n        signal.alarm(60)\n        signal.pause()\n"})
@@ -420,7 +420,7 @@ class Command(unittest.TestCase):
         proc.send_signal(signal.SIGTERM)
         rest = proc.communicate(timeout=30)[0]
         self.assertEqual((proc.returncode, rest.splitlines()[-1]), (143, last + "interrupted (SIGTERM)"), rest)
-        self.assertNotIn("kgate: ran ", rest)
+        self.assertNotRegex(rest, r"(?m)^ran ")
 
     def test_the_report_shows_the_days_hours_as_a_number(self):
         """You run `kgate report` and read how many processor hours agents used here that day, as a number."""

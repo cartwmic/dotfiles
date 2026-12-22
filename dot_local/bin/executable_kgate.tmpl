@@ -3463,8 +3463,8 @@ def test_main(args):
     t0, deadline, rec = time.time(), time.monotonic() + TEST_LIMIT_S, {}
     TestJob.ask = "test-%d-%d" % (t0, os.getpid())
 
-    def say(text):
-        print("kgate: " + text, file=sys.stderr, flush=True)
+    def say(text, head="kgate: "):
+        print(head + text, file=sys.stderr, flush=True)
 
     def done(outcome, code, **more):
         os.makedirs(state_dir(), exist_ok=True)
@@ -3501,7 +3501,7 @@ def test_main(args):
     started, code, stop = run_here(cmd, deadline if settings else None, show, say)
     if stop:
         why = "interrupted (%s)" % signal.Signals(stop).name
-        say(no_result(why, started))
+        say(no_result(why, started), head="")
         return done("stopped", 128 + stop, reason=why)
     if code is None:
         say(("not done after %d s here, so it was stopped" if started else "no turn here after %d s, so it did not start") % TEST_LIMIT_S + "; it runs on the cluster now, and only that result counts")
@@ -3511,7 +3511,7 @@ def test_main(args):
     sys.stdout.buffer.write(b"".join(held))
     sys.stdout.buffer.flush()
     text = tail[0].decode(errors="replace")
-    say(test_line("here", code, text))
+    say(test_line("here", code, text), head="")
     return done("done", code, skipped=skipped_tests(text))
 
 
@@ -3545,9 +3545,9 @@ class TestJob(Job):
         part, self.part = self.part, b""
         self.show(part)
 
-    def note(self, text):
+    def note(self, text, head="kgate: "):
         self.flush()
-        line = self.mask(("kgate: " + text + "\n").encode())
+        line = self.mask((head + text + "\n").encode())
         self.log.write(line)
         self.show(line, sys.stderr)
 
@@ -3564,7 +3564,7 @@ class TestJob(Job):
         text = read_text(self.logpath)[-TEST_TAIL:]
         self.rec.update(test=self.ask, skipped=None if reason else skipped_tests(text))
         super().finish(code, reason)
-        self.note(no_result(reason, self.given, self.lost, self.ran_here) if reason else test_line("on the cluster", code, text))
+        self.note(no_result(reason, self.given, self.lost, self.ran_here) if reason else test_line("on the cluster", code, text), head="")   # no "kgate: ": the last line starts with NEVER RAN, NO RESULT or ran
 
 
 AGENTS_SLICE = "/sys/fs/cgroup/user.slice/user-%d.slice/user@%d.service/app.slice/app-t3code.slice"   # the group every agent session of this computer is in

@@ -15,7 +15,7 @@ Own one workstream end-to-end inside T3 Code: scope intent, delegate parallel wo
 <!-- rule lead-closeout tier=4 target=3 -->
 - When the last PR for an intent is live, reread the owner's own messages and run `change closeout <intent file>`. Send its report up, including everything not done.
 <!-- rule lead-jobs tier=4 -->
-- Follow “Parallel work” in `profile-personal.md` and run independent steps in parallel; use `run-and-wake` for long jobs and `kgate` for heavy suites.
+- Follow “Parallel work” in `profile-personal.md` and run independent steps in parallel; use `run-and-wake` for long jobs, `kgate test` for tests and `kgate` for other heavy commands.
 <!-- rule lead-proof tier=4 target=3 -->
 - Never claim "done" or cite capabilities without checking a real source; prove changes from the outside on real running software.
 <!-- rule lead-publish tier=4 -->
