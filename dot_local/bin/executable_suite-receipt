@@ -27,7 +27,8 @@ Refusals exit 64 and are logged: a `run` that is not `kgate [flags] -- CMD` (so 
 invalid --suite, a folder that is not in a git repo, a bad SUITE_RECEIPT_LOCK_WAIT.
 
 Environment: SUITE_RECEIPT_RUN (the change run's name, for the log; --run wins), SUITE_RECEIPT_DISABLE=1 (run, write and read nothing: the way back),
-SUITE_RECEIPT_LOCK_WAIT (seconds to wait for another run's lock, default 1800), SUITE_RECEIPT_LOCK_POLL (seconds between tries, default 0.5),
+SUITE_RECEIPT_LOCK_WAIT (seconds to wait for another run's lock, default 14400: the three hours kgate waits for a place, and an hour to run),
+SUITE_RECEIPT_LOCK_POLL (seconds between tries, default 0.5),
 SUITE_RECEIPT_KGATE_MODULE (the kgate script to load; the tests only, default the real path of `kgate` on PATH).
 
 State, under ${XDG_STATE_HOME:-~/.local/state}/agent-ops/: suite-receipts/<key>.json (pruned after 3 days), suite-receipts/locks/<key>.lock (never removed
@@ -374,7 +375,7 @@ def cmd_run(args):
     if not in_git_repo():
         return refuse("run", "not inside a git repo", **base)
     try:
-        lock_wait = float(os.environ.get("SUITE_RECEIPT_LOCK_WAIT") or 1800)
+        lock_wait = float(os.environ.get("SUITE_RECEIPT_LOCK_WAIT") or 14400)
         lock_poll = float(os.environ.get("SUITE_RECEIPT_LOCK_POLL") or 0.5)
         if lock_wait < 0 or lock_poll <= 0:
             raise ValueError

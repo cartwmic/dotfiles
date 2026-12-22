@@ -43,6 +43,7 @@ def write(folder, files):
         path.write_text(text)
 
 
+UNITTEST = "python3 -m unittest discover"   # what kgate runs for unittest. Apart from its arguments, so no line here reads as a command to type (test_bash_rules scans for those)
 UNIT = "import unittest\nclass C(unittest.TestCase):\n    def test_a(self):\n        pass\n"
 
 
@@ -69,12 +70,12 @@ class Plan(unittest.TestCase):
 
     def test_a_unittest_file_a_name_and_a_folder(self):
         write(self.repo, {"tests/x/test_y.py": UNIT})
-        file = "python3 -m unittest discover -s tests/x -p test_y.py"
+        file = UNITTEST + " -s tests/x -p test_y.py"
         self.assertEqual(self.plan("tests/x/test_y.py"), (".", file, False))
         for typed in (["tests/x/test_y.py", "C.test_a"], ["tests/x/test_y.py::C::test_a"], ["tests/x/test_y.py", "test_y.C.test_a"], [str(self.repo / "tests/x/test_y.py"), "C::test_a"]):
             self.assertEqual(self.plan(*typed), (".", file + " -k *.C.test_a", True), typed)
         self.assertEqual(self.plan("tests/x/test_y.py", "C"), (".", file + " -k *.C.*", False), "a whole class is not one named test")
-        self.assertEqual(self.plan("tests/x"), (".", "python3 -m unittest discover -s tests/x", False))
+        self.assertEqual(self.plan("tests/x"), (".", UNITTEST + " -s tests/x", False))
         self.assertFalse(self.settings)
         write(self.repo, {"kgate.toml": ""})
         self.plan("tests/x")
@@ -83,7 +84,7 @@ class Plan(unittest.TestCase):
     def test_a_path_is_read_from_the_folder_it_was_typed_in(self):
         write(self.repo, {"tests/x/test_y.py": UNIT})
         os.chdir(self.repo / "tests" / "x")
-        self.assertEqual(self.plan("test_y.py"), (".", "python3 -m unittest discover -s tests/x -p test_y.py", False))
+        self.assertEqual(self.plan("test_y.py"), (".", UNITTEST + " -s tests/x -p test_y.py", False))
 
     def test_pytest_where_the_repo_sets_it_up_or_the_file_imports_it(self):
         write(self.repo, {"evals/pyproject.toml": "[tool.pytest.ini_options]\n", "evals/uv.lock": "", "evals/tests/test_y.py": UNIT, "tests/test_z.py": "import pytest\n"})

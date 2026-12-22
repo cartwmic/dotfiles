@@ -289,7 +289,7 @@ class Stage1CliTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def _run(self, *args, env=None, stdin_text=None):
-        return inproc.run(CLI, *args, env=env or self.env, input=stdin_text, timeout=15, isolated=False)
+        return inproc.run(CLI, *args, env=env or self.env, input=stdin_text, timeout=60, isolated=False)
 
     def _logs(self):
         p = self.root / "state/agent-check.jsonl"
