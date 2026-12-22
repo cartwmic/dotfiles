@@ -156,7 +156,7 @@ class FleetCase(unittest.TestCase):
     def env(self, **extra):
         self.con.commit()
         (self.dir / "oi.json").write_text(json.dumps(self.oi), encoding="utf-8")
-        env = dict(os.environ, FLEET_VIEW_T3_DB=str(self.db), FLEET_VIEW_STATE=str(self.state), FLEET_VIEW_LOG=str(self.log),
+        env = dict(os.environ, AGENT_COORDINATOR_THREAD_ID="", FLEET_VIEW_T3_DB=str(self.db), FLEET_VIEW_STATE=str(self.state), FLEET_VIEW_LOG=str(self.log),
                    FLEET_VIEW_NOW=NOW, FLEET_VIEW_COORDINATOR_DIR=str(self.dir), TZ="UTC",
                    FLEET_VIEW_HQ_ROOT="/home/u/.local/share/coordinator-workspace",
                    FLEET_VIEW_OPEN_ITEMS=str(self.oi_bin), FAKE_OI_CONFIG=str(self.dir / "oi.json"), FAKE_OI_CALLS=str(self.oi_calls),

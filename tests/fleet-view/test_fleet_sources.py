@@ -427,13 +427,16 @@ class EndToEnd(unittest.TestCase):
         ):
             for order in (rows, rows[::-1]):
                 with self.subTest(name=name, first=order[0][0]), tempfile.TemporaryDirectory() as tmp:
-                    con = make_db(Path(tmp) / "ties.sqlite")
+                    path = Path(tmp) / "ties.sqlite"
+                    con = make_db(path)
+                    add_thread(con, "t", "p-hq", "Lead", "codex", NOW_ISO)
                     con.executemany("INSERT INTO fixture_rows VALUES ('message', ?)", [(json.dumps({
                         "message_id": mid, "thread_id": "t", "role": "assistant", "created_at": at,
                         "payload_json": json.dumps({"text": text}),
                     }),) for mid, at, text in order])
-                    self.assertEqual(fs._last_message_text(con, "t"), expected)
+                    con.commit()
                     con.close()
+                    self.assertEqual(fs.read_threads_db(path, NOW)["last_messages"], {"t": expected})
 
     def test_thread_filters_background_tasks(self):
         agent = {"kind": "agent"}
