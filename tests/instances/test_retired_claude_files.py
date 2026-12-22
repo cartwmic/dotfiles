@@ -59,7 +59,7 @@ class RetiredClaudeFilesTest(unittest.TestCase):
     def test_the_work_computer_keeps_its_files_and_its_copy_of_the_live_check(self):
         for os_name in ("darwin", "linux"):
             with self.subTest(os=os_name):
-                self.home.mkdir(exist_ok=True)
+                (self.home / ".claude").mkdir(parents=True)
                 self.apply({"profile": "axon-work-computer"}, os_name, "--exclude=scripts,externals", str(self.home / FLEET))
                 before = self.files()
                 self.assertEqual(set(before), WORK_FILES)
