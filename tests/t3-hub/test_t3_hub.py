@@ -2330,7 +2330,8 @@ class PickerHidingTest(unittest.TestCase):
 
     def test_the_seat_list_is_the_seats_json_seats_that_run_on_a_harness(self):
         """The templates derive the adapter seats from seats.json (.chezmoitemplates/t3_adapter_seats); SEATS must match that rule."""
-        seats = json.loads(self.POLICY.read_text(encoding="utf-8"))["seats"]
+        policy = json.loads(self.POLICY.read_text(encoding="utf-8"))
+        seats = {**policy["seats"], **policy["helper_settings"]}
         derived = sorted(name for name, seat in seats.items() if "variant_of" not in seat and seat["capability"] in ("lead", "worker", "read-only"))
         self.assertEqual(sorted(self.SEATS), derived)
 

@@ -348,6 +348,7 @@ class InstructionProfileTests(unittest.TestCase):
                     self.assertNotIn(gone, text)
                 self.assertNotIn("Sonnet 5.5 high for anything long", text)
                 self.assertEqual(text.count(BUILDER_RULE), 1)
+                self.assertNotIn("it does not build", text)  # the owner dropped the rule that Opus may not build
                 self.assertNotIn("| Browser work |", text)
                 self.assertNotIn("Terra", text)
                 self.assertEqual(text.count(CLI_PROXY_LINE), 1)

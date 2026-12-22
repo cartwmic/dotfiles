@@ -84,6 +84,7 @@ class SeatRules(unittest.TestCase):
             self.assertNotIn("playbook", setting)
             self.assertIn(name, seed)  # the owner still picks what helpers and scheduled reads run on
             self.assertIn(f"seat-models get {name}", rules("lead"))
+        self.assertIn("starts with `Seat: Scout`", rules("lead"))  # the scheduled reads start the same way
 
     def test_no_invented_playbook_ids_were_added_for_the_new_rules(self):
         # The new bullets cite no playbook id (`ecd63156`-style): an id must come from the playbook, not from a builder.
