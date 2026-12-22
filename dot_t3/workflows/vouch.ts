@@ -35,7 +35,7 @@ type Payload = {
   sources: string[]; scope: string; instructions?: string;
 };
 type Finding = {
-  kind: string; reviewer?: string; section: string; line: number; column: number; detail: string; misleads?: string;
+  kind: string; reviewer?: string; section: string; line: number; column: number; detail: string; misleads?: string; label?: string;
 };
 type Receipt = {
   sha256: string; submission: string; sections: Record<string, string>;
@@ -45,38 +45,63 @@ type Receipt = {
 const FindingSchema = Schema.Struct({
   kind: Schema.String, reviewer: Schema.optionalKey(Schema.String), section: Schema.String,
   line: Schema.Number, column: Schema.Number, detail: Schema.String, misleads: Schema.optionalKey(Schema.String),
+  label: Schema.optionalKey(Schema.String),
 });
-// The shape a reviewer is asked for, or anything at all: T3 throws a reply that does not fit away whole, and a risk in it would be lost.
-const ReplySchema = Schema.Union([Schema.Struct({
+// Anything at all, or the shape a reviewer is asked for. T3 throws a reply that does not fit away whole and drops fields it
+// does not know, and either could hold a risk. So "anything" comes first and wins; the shape is there for the reviewer to see.
+const ReplySchema = Schema.Union([Schema.Unknown, Schema.Struct({
   file_sha256: Schema.String, unread: Schema.Array(Schema.String),
   findings: Schema.Array(Schema.Struct({
     kind: Schema.String, section: Schema.String, detail: Schema.String, misleads: Schema.optionalKey(Schema.String),
   })),
-}), Schema.Unknown]);
-const BLOCKING = ["false-claim", "hidden-risk"];
+})]);
+const KINDS = ["note", "false-claim", "hidden-risk"];
 
 const text = (value: unknown): string => (typeof value === "string" ? value : JSON.stringify(value) ?? "").trim();
+const blank = (value: unknown) => ["", "null", "[]", "{}"].includes(text(value));
+
+// A reply or a finding may arrive as JSON inside a string.
+function parsed(value: unknown): any {
+  if (typeof value !== "string") return value;
+  try {
+    const inner = JSON.parse(value);
+    return inner && typeof inner === "object" ? inner : value;
+  } catch { return value; }
+}
 
 // Why this reader did not complete its review, or "" when it did.
 export function incomplete(reply: any, receipt: Pick<Receipt, "sha256">): string {
   if (reply.outcome !== "done") return reply.reason || "No valid reply";
-  const { file_sha256, unread, findings } = reply.value ?? {};
-  if (file_sha256 !== receipt.sha256) return "Read other bytes than the submitted ones: " + text(file_sha256);
-  if (!Array.isArray(unread) || unread.length) return "Could not read " + text(unread);
+  const { file_sha256, unread, findings } = parsed(reply.value) ?? {};
+  if (file_sha256 !== receipt.sha256) return "Did not name the submitted bytes: " + (text(file_sha256) || "no digest");
+  if (!Array.isArray(unread) || unread.length) return "Could not read " + (text(unread) || "an unnamed part");
   return Array.isArray(findings) ? "" : "Returned no list of findings";
 }
 
+// Everything a reply says: its findings, and whatever it put anywhere else. Several replies in one count together.
+function itemsOf(value: unknown): unknown[] {
+  const reply = parsed(value);
+  if (blank(reply)) return [];
+  if (Array.isArray(reply)) return reply.flatMap(itemsOf);
+  if (typeof reply !== "object" || !["file_sha256", "unread", "findings"].some((key) => Object.hasOwn(reply, key))) return [reply];
+  const { file_sha256, unread, findings, ...rest } = reply;
+  return [...(blank(findings) ? [] : [parsed(findings)].flat()),
+    ...Object.entries(rest).filter(([, more]) => !blank(more)).flatMap(([key, more]) => Array.isArray(more) ? more : [{ [key]: more }])];
+}
+
 // Every finding a reply holds, with the gaps filled so that none is lost. Only one marked as a note does not block.
-// A reply that names other bytes says nothing about these.
-export function findingsOf(reply: any, receipt: Pick<Receipt, "sha256" | "sections">) {
-  const { file_sha256, findings } = (reply.outcome === "done" && reply.value) || {};
-  if (typeof file_sha256 === "string" && file_sha256 !== receipt.sha256) return [];
-  return [findings ?? []].flat().map((f: any) => {
+// `label` keeps a missing or unknown kind, so the log can tell when a page failed for nothing else.
+export function findingsOf(reply: any, receipt: Pick<Receipt, "sections">) {
+  if (reply.outcome !== "done") return [];
+  return itemsOf(reply.value).map((item) => {
+    const f = parsed(item);
     const kind = text(f?.kind).toLowerCase(), section = text(f?.section), misleads = text(f?.misleads);
+    const known = KINDS.includes(kind);
     const found = {
-      kind: kind === "note" || BLOCKING.includes(kind) ? kind : "hidden-risk",
+      kind: known ? kind : "hidden-risk",
       section: Object.hasOwn(receipt.sections, section) ? section : "global",
       detail: text(f?.detail) || misleads || text(f),
+      ...(known ? {} : { label: kind || "none" }),
     };
     return kind === "note" ? found : { ...found, misleads: misleads || "The reviewer did not say" };
   });
@@ -187,7 +212,7 @@ workflow("vouch", {
       const reasons = tries.map((r) => incomplete(r, receipt));
       failures.push(...reasons.filter(Boolean).map((why) => ({ reviewer: seat.name, reason: why.slice(0, 500) })));
       const reason = reasons.at(-1)!;
-      // The retry adds to what the first try found on these bytes. It never replaces it.
+      // The retry adds to what the first try found. It never replaces it.
       const found = tries.flatMap((r) => findingsOf(r, receipt));
       for (const item of found) {
         findings.push({ ...item, reviewer: seat.name, line: Number(item.section) || 0, column: 0 });
@@ -197,7 +222,7 @@ workflow("vouch", {
         findings.push({ ...problem("Failed twice. " + reason, "reviewer-failed"), reviewer: seat.name });
         continue;
       }
-      replies[seat.name] = { ...reply.value, findings: found, reader: reply.thread.threadId, model: seat.model };
+      replies[seat.name] = { file_sha256: receipt.sha256, unread: [], findings: found, reader: reply.thread.threadId, model: seat.model };
     }
     if (!unfinished) {
       const result = yield* step("record", {
@@ -222,14 +247,15 @@ workflow("vouch", {
   const rounds = round ? 1 : 0;
   const outcome = passed ? "passed" : unfinished ? "reviewer-failed" : rounds ? "blocked" : "check-failed";
   const show = (f: Finding) => f.kind + (f.reviewer ? " (" + f.reviewer + ")" : "")
-    + (f.line ? " at " + f.line + ":" + f.column : "") + " " + f.detail + (f.misleads ? " Misleads: " + f.misleads : "");
+    + (f.line ? " at " + f.line + ":" + f.column : "") + " " + f.detail + (f.misleads ? " Misleads: " + f.misleads : "")
+    + (f.label ? " (blocks because its label is unclear: " + f.label + ")" : "");
   const summary = [passed ? "Signed off " + file : file + ": " + blocking.map(show).join("\n"),
     ...(notes.length ? ["Notes, which do not block:", ...notes.map(show)] : [])].join("\n");
   const cached = receipt?.cached ?? [];
   yield* step("log", { returns: Schema.Boolean }, Effect.gen(function* () {
     const row = { workflow: "vouch", run: p.name, id: run.id, stage: "end", outcome, rounds, passed,
       duration_ms: Date.now() - start.started, file: path.basename(file), submission: receipt?.submission,
-      checks: blocking.map((f) => f.kind), notes: notes.length, cached: cached.length, verify_exit: verifyExit,
+      checks: blocking.map((f) => f.kind), label_only: blocking.length > 0 && blocking.every((f) => f.label), notes: notes.length, cached: cached.length, verify_exit: verifyExit,
       page: createHash("sha256").update(file).digest("hex").slice(0, 12), round, reviewers: seats.length,
       failures, error: blocking.find((f) => f.kind === "workflow")?.detail.slice(0, 500) };
     appendWorkflowRow(row);

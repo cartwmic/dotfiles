@@ -87,7 +87,7 @@ for (const [name, finding, failed] of [['review-astra', risk, 'recall'], ['revie
 
     def test_a_reviewer_that_does_not_finish_is_asked_once_more(self):
         self.replay(r"""
-const broken = [[{}, 'Read other bytes'], ['All good', 'Read other bytes'], [null, 'Read other bytes'], [{...pass(), file_sha256:'wrong'}, 'Read other bytes'],
+const broken = [[{}, 'no digest'], ['', 'no digest'], [null, 'no digest'], [{...pass(), file_sha256:'wrong'}, 'Did not name the submitted bytes: wrong'],
                 [{...pass(), unread:[source]}, 'Could not read ["' + source], [{...pass(), unread:undefined}, 'Could not read'], [{...pass(), findings:undefined}, 'no list of findings']];
 const why = () => logged().failures.map(f => f.reviewer);
 for (const [reply, reason] of broken) {
@@ -123,8 +123,6 @@ same(result.findings.map(f => [f.kind,f.reviewer]), [['hidden-risk','neon'],['no
 script.reply = name => name === 'review-neon' ? {...pass(clumsy), unread:[source]} : pass();
 const noted = await submit();
 same([noted.result.passed,noted.result.findings.map(f => f.kind),logged().notes], [true,['note'],1], 'a note from the first try is listed and does not block');
-script.reply = name => name === 'review-neon' ? {...pass(risk), file_sha256:'wrong'} : pass();
-same((await submit()).result.passed, true, 'a finding on other bytes does not count');
 """)
 
     def test_a_badly_filled_finding_never_loses_a_risk(self):
@@ -146,16 +144,49 @@ for (const [what, findings] of Object.entries(cases)) {
   const {result} = await submit();
   same([result.passed,result.outcome,verify().failed], [false,'blocked',['recall']], what);
 }
-for (const lost of [{unread:undefined}, {file_sha256:undefined}, {unread:'nothing'}, {findings:risk}]) {
-  script.reply = name => name === 'review-neon' ? {...pass(risk), ...lost} : pass();
-  const {calls, result} = await submit();
-  same([calls.length,result.passed,result.outcome], [4,false,'blocked'], 'a clean retry does not erase the risk: ' + JSON.stringify(lost));
+const asked = {
+  'a reply cut off after its findings': () => ({file_sha256:digest(), findings:[risk]}),
+  'a reply with no digest': () => ({...pass(risk), file_sha256:undefined}),
+  'a reply that miscopied the digest': () => ({...pass(risk), file_sha256:digest().replace(/^./, 'x')}),
+  'a reply that says unread in words': () => ({...pass(risk), unread:'nothing'}),
+  'a risk that is not in a list': () => ({...pass(), findings:risk}),
+  'two replies in one': () => [pass(clumsy), pass(risk)],
+  'a bare list of findings': () => [clumsy, risk],
+  'a bare finding': () => risk,
+  'plain text': () => 'Existing parallelism omitted',
+};
+const kept = {
+  'a risk outside the list': () => ({...pass(clumsy), risks:[risk]}),
+  'a risk in a field of its own': () => ({...pass(), hidden_risk:'Existing parallelism omitted'}),
+  'a reply that is JSON inside a string': () => JSON.stringify(pass(clumsy, risk)),
+  'a list that is JSON inside a string': () => ({...pass(), findings:[JSON.stringify(risk)]}),
+};
+for (const [calls, replies] of [[4, asked], [3, kept]]) for (const [what, reply] of Object.entries(replies)) {
+  script.reply = name => name === 'review-neon' ? reply() : pass();
+  const r = await submit();
+  same([r.calls.length,r.result.passed,r.result.outcome,verify().failed], [calls,false,'blocked',['recall']], what);
 }
 for (const [note, at] of [[{...clumsy, section:'constructor', misleads:'nothing'}, 'global'], [unplaced, 'global'], [{...clumsy, section:3}, '3']]) {
   script.reply = name => name === 'review-neon' ? pass(note) : pass();
   const {calls, result} = await submit();
   same([calls.length,result.passed,result.findings.map(f => [f.kind,f.section])], [3,true,[['note',at]]], 'a note stays a note');
 }
+""")
+
+    def test_the_log_says_when_a_page_failed_only_on_a_label(self):
+        self.replay(r"""
+const {kind, ...unlabelled} = clumsy;
+const cases = [[[unlabelled], true], [[{...clumsy, kind:'style'}], true], [[{...clumsy, kind:'style'}, unlabelled, clumsy], true],
+               [[{...clumsy, kind:'style'}, risk], false], [[risk], false], [[clumsy], false], [[{...clumsy, kind:' NOTE '}], false]];
+for (const [findings, only] of cases) {
+  script.reply = name => name === 'review-neon' ? pass(...findings) : pass();
+  const {result} = await submit();
+  same([logged().label_only,result.outcome], [only, only || findings.includes(risk) ? 'blocked' : 'passed'], JSON.stringify(findings));
+  if (only && !result.summary.includes('its label is unclear: ')) fail(result.summary);
+}
+script.reply = name => name === 'review-neon' ? pass(unlabelled) : pass();
+script.fails = name => name.endsWith('-astra') ? 'timeout' : null;
+same([(await submit()).result.outcome,logged().label_only], ['reviewer-failed',false], 'a reviewer failed as well');
 """)
 
     def test_reading_a_reply_is_a_plain_function(self):
@@ -168,14 +199,21 @@ same(incomplete(done(full), receipt), '', 'complete');
 same(incomplete({outcome:'failed', reason:'timeout'}, receipt), 'timeout', 'failed');
 for (const value of [undefined, null, 'text', 7, [], {...full, file_sha256:7}, {...full, unread:['a.md']}, {...full, unread:{}}, {...full, findings:null}])
   if (!incomplete(done(value), receipt)) fail('complete: ' + JSON.stringify(value));
-const read = (findings, more) => findingsOf(done({...full, findings, ...more}), receipt);
-const unsaid = 'The reviewer did not say';
-same(read([risk, {kind:'Note', section:1, detail:'x', misleads:'y'}]), [risk, {kind:'note', section:'1', detail:'x'}], 'kept in order');
-same(read([{kind:'omission', section:3, detail:7}, 'No undo', null, {}]), [
-  {kind:'hidden-risk', section:'3', detail:'7', misleads:unsaid}, {kind:'hidden-risk', section:'global', detail:'No undo', misleads:unsaid},
-  {kind:'hidden-risk', section:'global', detail:'null', misleads:unsaid}, {kind:'hidden-risk', section:'global', detail:'{}', misleads:unsaid}], 'not marked as a note');
-same([read(risk), read([risk], {file_sha256:undefined}), read([risk], {file_sha256:'other'}), read(undefined)], [[risk],[risk],[],[]], 'other bytes say nothing');
-for (const reply of [{outcome:'failed'}, done(null), done('text')]) same(findingsOf(reply, receipt), [], 'nothing found');
+const read = value => findingsOf(done(value), receipt);
+const odd = (label, detail, section = 'global') => ({kind:'hidden-risk', section, detail, label, misleads:'The reviewer did not say'});
+const plain = {...clumsy, section:'1'};
+const cases = [
+  ['in order, any case', {...full, findings:[risk, {kind:'Note', section:1, detail:' Clumsy sentence ', misleads:'y'}]}, [risk, plain]],
+  ['unknown or missing kind', {...full, findings:[{kind:'Omission', section:3, detail:7}, 'No undo', null, {}]},
+    [odd('omission','7','3'), odd('none','No undo'), odd('none','null'), odd('none','{}')]],
+  ['outside the list', {...full, findings:[plain], risks:[risk], extra:'No undo', nothing:'', none:null, empty:[]}, [plain, risk, odd('none','{"extra":"No undo"}')]],
+  ['two replies', [{...full, findings:[plain]}, {file_sha256:'other', findings:[risk]}], [plain, risk]],
+  ['JSON in a string', JSON.stringify({...full, findings:JSON.stringify([risk])}), [risk]],
+  ['a bare finding', risk, [risk]], ['text', 'No undo', [odd('none','No undo')]], ['cut-off JSON', '{"findings":[', [odd('none','{"findings":[')]],
+  ...[undefined, null, '', ' ', [], {}, full, {...full, findings:null}, {...full, findings:'[]'}].map(v => ['empty: ' + JSON.stringify(v), v, []]),
+];
+for (const [what, value, expected] of cases) same(read(value), expected, what);
+same(findingsOf({outcome:'failed', reason:'timeout'}, receipt), [], 'no reply');
 """)
 
     def test_reviewer_names_cannot_clash_with_a_retry(self):
@@ -223,9 +261,9 @@ same(await signOff.vouchSignOff(runCommand, bin, file), false, 'edited report');
 const contract = fs.readFileSync(path.resolve(wfDir, '../../dot_local/share/vouch/vouch/CONTRACT.md'), 'utf8');
 const measure = /```\n(jq [\s\S]*?)\n```/.exec(contract)[1].replace('~/.local/state/agent-ops/vouch.jsonl', log);
 fs.appendFileSync(log, 'torn\n{"action":"workflow","page":"old"}\n' + [['a',1],['b',1],['a',2],['a',1],['c',0]].map(([page,round]) =>
-  JSON.stringify({action:'workflow',page,round})).join('\n') + '\n');
+  JSON.stringify({action:'workflow',page,round,label_only:page === 'a'})).join('\n') + '\n');
 const out = require('node:child_process').execFileSync('sh', ['-c', measure], {encoding:'utf8'});
-same(JSON.parse(out), {pages: 4, average_rounds: 1.75}, 'pages of 3, 1, 2 and 1 rounds; rows with no review are left out');
+same(JSON.parse(out), {pages: 4, average_rounds: 1.75, failed_on_label_only: 3}, 'pages of 3, 1, 2 and 1 rounds; rows with no review are left out');
 """)
 
     def test_source_and_scope_invalidate_all_sections(self):

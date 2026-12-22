@@ -55,11 +55,12 @@ drafts and do not come here.
    and `findings`. A finding has `kind` (`false-claim`, `hidden-risk` or `note`),
    `section` and `detail`. The two blocking kinds also say in `misleads` what a
    reader would wrongly believe or decide. A badly filled reply loses nothing: an
-   unknown section becomes `global`, and any finding not marked `note` blocks.
+   unknown section becomes `global`, whatever stands outside `findings` counts as a
+   finding, and any finding not marked `note` blocks. One with a missing or unknown
+   kind becomes a `hidden-risk` whose `label` says what the reviewer wrote.
 3. A reader that fails, times out, returns `unread`, does not name this digest or
    gives no list of findings is asked once more in a fresh thread. Every finding in
-   its first reply still counts, notes included, unless that reply names another
-   digest. If the retry fails too, the outcome is
+   its first reply still counts, notes included. If the retry fails too, the outcome is
    `reviewer-failed`, naming the reviewer and the reason. The page is not signed
    off, and it is not a round on the page.
 4. The workflow passes the replies, by reviewer name and with each `model` and
@@ -161,19 +162,22 @@ Each command and workflow writes to
 `${XDG_STATE_HOME:-~/.local/state}/agent-ops/vouch.jsonl` (override with
 `VOUCH_LOG`). Workflow rows include elapsed time, document name, `page` (the first
 12 hex digits of the SHA-256 of its absolute path), submission, outcome, blocking
-finding kinds, `notes`, reused section count, `reviewers`, `failures` (each try that
+finding kinds, `label_only` (true when the page failed only because of missing or
+unknown labels), `notes`, reused section count, `reviewers`, `failures` (each try that
 did not finish: `reviewer` and `reason`), `error` (why the workflow itself stopped)
 and `round` (0 when no review was recorded). They also go to `workflows.jsonl`.
 
 Change course if one misleading page passes, or if checks take more than 2 rounds
-on average over 10 pages. This prints that average. A page counts once each time it
+on average over 10 pages. If pages often fail on a label alone, correct the brief the
+reviewers get. This prints the average and how many reviews failed on a label alone. A page counts once each time it
 goes through the check, with its last round. Rows without a review are left out.
 
 ```
 jq -nR '[inputs | fromjson? | select(.action == "workflow" and .round > 0)] as $r
   | [range($r | length) as $i | first($r[$i+1:][] | select(.page == $r[$i].page)) // {round: 1}
      | select(.round == 1) | $r[$i].round][-10:]
-  | {pages: length, average_rounds: (if length > 0 then add / length else null end)}' ~/.local/state/agent-ops/vouch.jsonl
+  | {pages: length, average_rounds: (if length > 0 then add / length else null end),
+     failed_on_label_only: [$r[] | select(.label_only)] | length}' ~/.local/state/agent-ops/vouch.jsonl
 ```
 
 To undo, revert the merge with `git revert -m 1 MERGE_COMMIT`.
