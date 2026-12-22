@@ -16,12 +16,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts/decision-measures.py"
 MAIN = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf"
 HOUR_AGO = "2026-12-22T10:00:00"
+STATE = tempfile.TemporaryDirectory()  # each run of the script writes a line to its own log: never to the real one
 
 
 _spec = importlib.util.spec_from_file_location("decision_measures", SCRIPT)
@@ -30,7 +30,7 @@ _spec.loader.exec_module(MEASURES)
 
 
 def run(*args: str):
-    return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, timeout=60)
+    return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, timeout=60, env={**os.environ, "XDG_STATE_HOME": STATE.name})
 
 
 def d(**kw):
@@ -42,19 +42,14 @@ class Measures(unittest.TestCase):
         self.td = tempfile.TemporaryDirectory()
         self.dir = Path(self.td.name)
         self.addCleanup(self.td.cleanup)
-        env = mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.td.name})   # each run writes its own log line: never the real one
-        env.start()
-        self.addCleanup(env.stop)
         self.log = self.dir / "workflows.jsonl"
         self.db = self.dir / "statev2.sqlite"
 
     def write_log(self, rows):
         self.log.write_text("".join(json.dumps(r) + "\n" for r in rows) + "not json\n", encoding="utf-8")
 
-    def write_db(self, messages, table="orchestration_v2_projection_messages", threads=()):
+    def write_db(self, messages, table="orchestration_v2_projection_messages"):
         con = sqlite3.connect(self.db)
-        con.execute("create table orchestration_v2_projection_threads (thread_id text)")
-        con.executemany("insert into orchestration_v2_projection_threads values (?)", [(t,) for t in threads])
         con.execute(f"create table {table} (thread_id text, role text, created_at text, payload_json text)")
         for thread, role, at, text in messages:
             con.execute(f"insert into {table} values (?,?,?,?)", (thread, role, at, json.dumps({"text": text})))
@@ -133,12 +128,12 @@ class Measures(unittest.TestCase):
             ("mcp:lead", "assistant", "2026-12-22T10:05:00Z", "Decision unseen: not a message to the thread"),
             ("other", "user", "2026-12-22T10:05:00Z", "Decision unseen: another thread"),
             ("coord", "user", "2026-12-22T10:05:00Z", "Card gate answers gate run-9:ask (ask ask):\nx"),
-        ], threads=("mcp:lead", "other", "coord"))
+        ])
         r = run("--log", str(self.log), "--db", str(self.db), "--since", "2026-12-22")
         self.assertEqual(r.returncode, 0, r.stderr)
         out = json.loads(r.stdout)
         self.assertEqual(([x["key"] for x in out["m8_lost_answers"]], [x["key"] for x in out["m8_check"]], out["change_course"]), (["unseen"], ["no-thread", "just-now", "elsewhere"], True))
-        logged = json.loads((self.dir / "decision-measures/log.jsonl").read_text(encoding="utf-8"))
+        logged = json.loads((Path(STATE.name) / "decision-measures/log.jsonl").read_text(encoding="utf-8").splitlines()[-1])
         self.assertEqual([logged[k] for k in ("outcome", "since", "answered", "m7_dismissed", "m8_lost_answers", "m8_check")], ["change-course", "2026-12-22T00:00:00", 7, 0, 1, 3])
         self.assertEqual(run("--log", str(self.log), "--since", "yesterday").returncode, 2)
 

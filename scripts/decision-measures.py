@@ -153,7 +153,7 @@ def look_for_answers(db: Path, rows: list[dict]) -> dict[int, bool]:
     """For the place in `rows` of each failure whose thread is in T3's record: does a message to that thread hold the answer? It may stand inside another message: a warning that was passed on, or a gate's forward."""
     failed = [(i, r, str(r.get("thread") or "").removeprefix("mcp:")) for i, r in enumerate(rows) if r.get("outcome") in ANSWER_FAILED]
     sql = (
-        "select exists (select 1 from orchestration_v2_projection_threads where thread_id in (?1, ?2)), "
+        "select exists (select 1 from orchestration_v2_projection_messages where thread_id in (?1, ?2)), "
         "exists (select 1 from orchestration_v2_projection_messages where role='user' and thread_id in (?1, ?2) and instr(json_extract(payload_json,'$.text'), ?3))"
     )
     queries = [(sql, (bare, f"mcp:{bare}", f"Card {r.get('run')} answers gate " if r["outcome"] == FORWARD_FAILED else f"Decision {r.get('key')}: ")) for _, r, bare in failed]
