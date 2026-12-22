@@ -8,6 +8,8 @@ const root = path.resolve(__dirname, "../share/agent-harness");
 const { appendAction, validateAction } = require(root + "/change/actionlog.ts");
 const { authorize, hashIntent, question, verifyIntent } = require(root + "/change/intent.ts");
 const { overrideTarget } = require(root + "/change/override.ts");
+const { addMark, markQuestion, misfits, openReasons } = require(root + "/change/review.ts");
+const { readRecord, saveRecord } = require(root + "/workflow_clients/land-io.ts");
 const state = path.join(process.env.XDG_STATE_HOME || path.join(require("node:os").homedir(), ".local/state"), "coordinator");
 const [command, arg, ...rest] = process.argv.slice(2);
 const started = Date.now();
@@ -28,10 +30,18 @@ function workflow(name, key, payload) {
 function write(file, record) {
   fs.writeFileSync(file, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
 }
-function launch() {
-  const repo = run("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner");
+function here() {
+  return run("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner");
+}
+function start(name, repo, request) {
   const projectPath = run("git", "rev-parse", "--show-toplevel");
-  const project = evidence("project", projectPath);
+  const notifyThreadId = (process.env.T3CODE_THREAD_ID || "").trim();
+  const id = workflow(name, change_id, { repo, project: evidence("project", projectPath), projectPath, ...request, change_id,
+    ...(notifyThreadId ? { notifyThreadId } : {}) });
+  console.log("Started. Read t3 workflow show " + id + " and change replay " + change_id);
+  return { run: id, repo };
+}
+function launch() {
   const override = arg === "--override" ? rest[0] : "";
   if (arg === "--override" && (!override || rest.length !== 1)) throw Error("Use land --override <card-id>");
   const prs = override && rest.length === 1 ? [String(overrideTarget(evidence("card", override), override).pr)]
@@ -39,15 +49,52 @@ function launch() {
   if (!prs.length || prs.some(n => !/^[1-9]\d*$/.test(n)) || (arg !== "--batch" && prs.length !== 1)) {
     throw Error("Use land <pr>, land --batch N M or land --override <card-id>");
   }
-  const notifyThreadId = (process.env.T3CODE_THREAD_ID || "").trim();
-  const payload = { repo, project, projectPath, prs: prs.map(Number), override, change_id,
-    ...(notifyThreadId ? { notifyThreadId } : {}) };
-  const id = workflow("land", change_id, payload);
-  console.log("Started. Read t3 workflow show " + id + " and change replay " + change_id);
-  return { run: id, repo, prs };
+  return { ...start("land", here(), { prs: prs.map(Number), override }), prs };
+}
+function review() {
+  if (rest.length || !/^[1-9]\d*$/.test(arg)) throw Error("Use change review <pr>");
+  return start("review", here(), { pr: Number(arg) });
+}
+// List a PR's findings, or say what was done about one.
+function settle() {
+  const repo = here();
+  const { loadSeatModels } = require(root + "/seats/load-seat-models.ts");
+  let record = readRecord(repo, Number(arg));
+  if (!record) throw Error("There is no review of #" + arg + ". Run change review " + arg);
+  const owner = rest.includes("--owner");
+  const [id, mark, reason = "", ...extra] = rest.filter(word => word !== "--owner");
+  if (id) {
+    if (extra.length || (owner && mark === "fixed")) throw Error('Use change settle <pr> <finding-id> fixed|declined|follow-up ["reason"] [--owner]');
+    const given = { mark, reason, at: new Date().toISOString(), card: "" };
+    // Check the mark before a card opens for it.
+    addMark(record, id, given);
+    if (owner) {
+      const ask = markQuestion(record, id, given);
+      given.card = workflow("decision", ask.key, ask);
+      console.log("Asked the owner: card " + given.card);
+    }
+    record = addMark(readRecord(repo, record.pr), id, given);
+    saveRecord(record);
+    if (!owner && mark !== "fixed" && record.findings.find(item => item.id === id).serious) {
+      console.log("The reviewer called " + id + " serious. Add --owner to ask the owner before the merge.");
+    }
+  } else {
+    for (const item of record.findings) {
+      const given = record.marks[item.id];
+      console.log([item.id, given ? given.mark + (given.reason ? " (" + given.reason + ")" : "") : "NOT MARKED", ...(item.serious ? ["serious"] : []),
+        ...(given?.card ? ["owner card " + given.card] : []), item.key, item.where, item.breaks].filter(Boolean).join(" | "));
+    }
+    for (const item of misfits(record)) console.log(item.name + " says it does not fit what was approved: " + item.fitsReason);
+  }
+  const last = record.rounds.at(-1);
+  const open = openReasons(record, last.head, last.intent, loadSeatModels().reviewers);
+  console.log(open.length ? "Still open for " + last.head.slice(0, 9) + ": " + open.join("; ") : "The review of " + last.head.slice(0, 9) + " is complete.");
+  return { repo, pr: record.pr, open: open.length, ...(id ? { finding: id, mark, reason, owner } : {}) };
 }
 function main() {
   if (command === "land") return launch();
+  if (command === "review") return review();
+  if (command === "settle") return settle();
   if (command === "replay" && arg && !rest.length) {
     let count = 0;
     for (const line of fs.readFileSync(path.join(state, "actions.jsonl"), "utf8").split("\n")) {
@@ -81,7 +128,7 @@ function main() {
     console.log("Intent: " + sha256 + (record.card ? "\nCard: " + record.card : ""));
     return { sha256 };
   }
-  if (!["brief", "verify-intent"].includes(command) || rest.length) throw Error("Use change intent, brief, verify-intent <file> or replay <id>");
+  if (!["brief", "verify-intent"].includes(command) || rest.length) throw Error("Use change intent, brief, verify-intent <file>, review <pr>, settle <pr> or replay <id>");
   const record = JSON.parse(fs.readFileSync(file, "utf8"));
   verifyIntent(record);
   const { loadBars, resolveBarWithPaths } = require(root + "/seats/load-bars.ts");
@@ -97,8 +144,9 @@ function main() {
   if (command === "brief") {
     console.log([...record.lines, "Exclusions", ...record.exclusions, record.design,
       "Run git diff --check and run-and-wake -- kgate -- scripts/test-changed.",
-      "land checks unread comments twice, independent review of every line, exclusion, principle and hunk, semantic composition and full CI.",
-      "Include these lines in the PR body and replace the builder placeholder with your model ID.",
+      "Then run change review <pr>. Mark every finding with change settle <pr> <finding-id> fixed|declined|follow-up, and run change review <pr> again after a fix.",
+      "land merges when the review is complete, the owner's comments are answered and the tests pass on the exact combined commit.",
+      "Include these lines in the PR body and replace the builder placeholder with your model ID. Add a line 'Remaining: <what is left>' if the Plane item is not finished by this PR.",
       record.plane, "Builder: <model>"].join("\n"));
   }
   console.log("Intent: " + record.sha256);
@@ -113,4 +161,4 @@ catch (err) {
   result = { outcome: "refused", reason };
 }
 appendAction({ ts: new Date().toISOString(), duration_ms: Date.now() - started, change_id,
-  action: "change-" + (["intent","brief","verify-intent","replay","land"].includes(command) ? command : "usage"), stage: "result", ...result });
+  action: "change-" + (["intent","brief","verify-intent","replay","land","review","settle"].includes(command) ? command : "usage"), stage: "result", ...result });

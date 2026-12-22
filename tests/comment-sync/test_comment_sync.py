@@ -119,6 +119,33 @@ class CommentSyncTests(unittest.TestCase):
         self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
 
+    def test_from_lists_only_that_persons_comments_and_their_open_threads(self):
+        def thread(cid, login, body="why this?", resolved=False):
+            return {"isResolved": resolved, "comments": {"nodes": [{"databaseId": cid, "createdAt": "t", "body": body, "author": login and {"login": login}}]}}
+
+        def answer(comments, threads):
+            self.gh_data.write_text(json.dumps({
+                "repos/octo/repo/issues/7/comments": comments, "repos/octo/repo/pulls/7/comments": [],
+                "graphql": {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": threads, "pageInfo": {"hasNextPage": False}}}}}}}))
+
+        others = [thread(20, "other"), thread(21, None), thread(22, "octo", resolved=True), thread(23, "octo", "done <!-- agent-comment -->")]
+        answer([gh_comment(11), gh_comment(12, "octo[bot]"), gh_comment(13, "Octo", "agent <!-- agent-comment -->")], others)
+        self.assertEqual(self.run_script("check", "--pr", PR, "--from", "octo").returncode, 0)
+        answer([gh_comment(11), gh_comment(14, "Octo", "please wait")], others + [thread(24, "Octo")])
+        refused = self.run_script("check", "--pr", PR, "--from", "octo")
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        self.assertIn("issue:14", refused.stdout)
+        self.assertIn("review:24", refused.stdout)
+        self.assertEqual(self.log_rows()[-1]["unread_ids"], ["pr:%s:issue:14" % PR, "pr:%s:review:24" % PR])
+        self.run_script("ack", "--pr", PR)
+        still = self.run_script("check", "--pr", PR, "--from", "octo")
+        self.assertEqual(still.returncode, 1, "an open thread is resolved on GitHub, not acked")
+        self.assertNotIn("issue:14", still.stdout)
+        self.assertIn("issue:11", self.run_script("check", "--pr", PR).stdout, "without --from every person's comments count")
+        answer([], [{"isResolved": False}])
+        self.assertEqual(self.run_script("check", "--pr", PR, "--from", "octo").returncode, 3, "a thread it cannot read never passes")
+        self.assertEqual(self.run_script("check", "--shartifact", "page", "--from", "octo").returncode, 2)
+
     def test_a_new_comment_after_ack_is_the_only_one_listed(self):
         self.set_gh(issue=[gh_comment(11, body="first one")])
         self.run_script("check", "--pr", PR)

@@ -29,14 +29,15 @@ if Path(sys.argv[0]).name == "land_backend.py":
     emit(turn)
 
 if Path(sys.argv[0]).name == "t3":
-    if args[:3] == ["workflow", "start", "land"]:
+    if args[:3] in (["workflow", "start", "land"], ["workflow", "start", "review"]):
         Path("launch").write_text(args[args.index("--input") + 1])
         emit({"runId": "landing"})
     assert args[:3] == ["workflow", "start", "decision"]
     Path("decision").write_text(args[args.index("--input") + 1])
     key = args[args.index("--key") + 1]
-    if key.startswith("land-intent-reserved-"):
-        emit({"runId": "reserved"})
+    for prefix, card in (("land-intent-reserved-", "reserved"), ("land-fits-", "fits"), ("land-finding-", "risk")):
+        if key.startswith(prefix):
+            emit({"runId": card})
     # Each distinct intent opens its own card, even for a batch answer.
     ids = Path("decision-ids")
     cards = json.loads(ids.read_text()) if ids.exists() else {}
@@ -49,23 +50,25 @@ if args[:2] == ["repo", "view"]:
     sys.exit()
 data = json.loads(Path("snapshot").read_text())
 if Path(sys.argv[0]).name == "plane-item":
-    assert args == ["exists", "AGENT-467"]
-    sys.exit(1 if data["fault"] == "plane" else 0)
+    if args == ["exists", "AGENT-467"]:
+        sys.exit(1 if data["fault"] == "plane" else 0)
+    assert args[1] == "AGENT-467" and args[0] in ("comment", "transition")
+    with open("plane", "a") as out:
+        print(json.dumps([*args, sys.stdin.read() if args[0] == "comment" else ""]), file=out)
+    sys.exit(1 if data["fault"] == "plane-down" else 0)
 if args[:2] == ["pr", "view"]:
     emit(data[args[2]])
 if args[0] == "api":
-    if args[1] == "graphql":
-        assert "reviewThreads" in " ".join(args)
-        if data["fault"] == "threads-unavailable":
-            emit({"errors": [{"message": "failed"}]})
-        blocked = data["fault"] == "threads" or (data["fault"] == "integration-threads" and "pr=9" in args)
-        emit({"data": {"repository": {"pullRequest": {"reviewThreads": {
-            "nodes": [{"isResolved": not blocked}], "pageInfo": {"hasNextPage": False}}}}}})
     if args[-1] == ".private":
         emit(False)
     if args[1] == "--paginate":
-        if "/issues/" in args[2] and data["fault"] == "unread":
-            emit([{"id": 5, "body": "please read", "user": {"login": "owner"}}])
+        if args[-1] == "graphql":
+            nodes = [{"isResolved": False, "comments": {"nodes": [{"databaseId": n, "createdAt": "", "body": "why?", "author": {"login": login}}]}}
+                     for n, login in enumerate(data.get("threads", []))]
+            emit({"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": nodes, "pageInfo": {"hasNextPage": False}}}}}})
+        # "late" is a comment that arrives while the checks run.
+        if "/issues/" in args[-1] and (data["fault"] != "late" or data.get("reads")):
+            emit(data.get("comments", []))
         emit([])
     route = args[1].split("/", 3)[-1]
     if route == "commits/main":
