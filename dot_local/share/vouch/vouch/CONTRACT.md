@@ -83,8 +83,12 @@ drafts and do not come here.
    It prints `findings`, `incomplete` and `retried` (reviewer, thread and reason) and
    `round`: the counted reviews of this path since it last signed off, this one included.
    A review counts when every reader finished or one of them found something misleading.
-   `round` is 0 when this one does not count. A clean review of a submission that was
-   already replaced by a newer one signs nothing, so the count carries on.
+   `round` is 0 when this one does not count. The number is saved with the review: one more
+   than the last number saved for this path, or 1 when that review left the page signed off or
+   the owner has waived it since. Overlapping reviews are numbered in the order they finish.
+   Reading the last number and saving the next one is one step under a lock, so two reviews
+   never share a number. Reviews saved before numbers were stored count as nothing: the
+   first review of a page after that is round 1.
 
 The result includes `passed`, `outcome` (`passed`; `blocked`, a reader found something
 blocking; `reviewer-failed`, nobody did but the review is incomplete; or `check-failed`),
@@ -133,7 +137,8 @@ Command checks can satisfy precision at `answer` level. They cannot grant
 `vouch waive FILE --by owner --decision ASK_ID --reason "..."` appends one `waive` record: `{"t":"waive","fp","submission","decision","reason","answer_sha","by":"owner","at"}`.
 It is refused (exit 1, or 2 for a missing `--decision`/`--reason`, nothing written) when:
 - `--by` is not `owner`, or names a writer of the bytes;
-- the file has no `sign-off` content record for its current bytes, or its latest submission has no counted review: a review nobody finished cannot be waived, and an earlier one does not stand in for it;
+- the file has no `sign-off` content record for its current bytes, or a reviewer has not finished with its latest submission. The refusal names each one. A reply nobody could read is not finished, and an earlier review does not stand in for the latest. Send the page through the check again and waive once every reviewer has finished; while a finding holds for this exact text, change the page or its evidence first;
+- something was recorded about the page while the owner's answer was read;
 - the ask does not hold Michael's own answer (`ownerAnswerFault` in the coordinator's `04-owner-answer.ts`, with an absent or null `answered_by` refused too): its state is not `answered`, `relayed` or `decided`, it has no answer time or words, `answered_by` is not exactly `michael` (or, for a native 32-hex T3 decision card, not `Main` or `owner`), or `closed_by` starts with `t3:`;
 - the owner's answer itself does not contain the file's full SHA-256 (or, for a native T3 decision card, a bounded 32–64 hex prefix of it in the picked choice slug, such as `waive-<34-hex>`): the option he picked (its title or consequence), his Other text, or his answer. The question, the summary or an option he did not pick naming it is not enough, so a "no" to a question that names the SHA-256 does not waive;
 - the owner's choice is a refusal: the picked option's title, his Other text or his answer starts with a negative key (`no`, `reject`, `deny`, `stop`, `hold` or `cancel`; the first word, lower-cased, punctuation removed; for native T3 choice slugs, the segment before the first `-` is read, so authors must name choice keys plainly), even when it names the SHA-256. The picked option's consequence is not read for this;
@@ -143,7 +148,7 @@ It is refused (exit 1, or 2 for a missing `--decision`/`--reason`, nothing writt
 
 `answer_sha` is the SHA-256 of the answer words (the picked option, the Other text, the answer, and any native T3 `reason` stored as `detail` — which is bound against tampering without affecting choice matching or `other_affirmed`), each written as its UTF-8 byte length, a colon, the bytes and a newline.
 
-`verify` counts a `waive` record only for the current submission with unchanged evidence when every one of these holds at each verify: its `fp` is the file's current SHA-256; the level is `sign-off`; `by` is `owner` and no writer is the owner; that submission has a counted review; and a fresh read of the ask passes the same owner-answer rule, is not a negative answer, names the SHA-256 in an affirmative choice, has Other text (if any) that starts with an affirmative key, and gives the same `answer_sha`.
+`verify` counts a `waive` record only for the current submission with unchanged evidence when every one of these holds at each verify: its `fp` is the file's current SHA-256; the level is `sign-off`; `by` is `owner` and no writer is the owner; every reviewer finished with that submission; no finding about this text and evidence was recorded after the waiver; and a fresh read of the ask passes the same owner-answer rule, is not a negative answer, names the SHA-256 in an affirmative choice, has Other text (if any) that starts with an affirmative key, and gives the same `answer_sha`.
 Otherwise the file is not signed off. A waived file lists its failed checks as before. Changing one byte makes the file `bytes-changed`.
 
 ### Ledger port
@@ -166,13 +171,15 @@ The ledgers are never written. Any read, decode, payload, or log-corroboration f
 
 ## Records and measures
 
-The append-only `<dir>/.vouch/records.jsonl` defaults to the report folder.
+The append-only `<dir>/.vouch/records.jsonl` defaults to the report folder. One command writes to it at a time.
 Content, command and lowering records retain the kit format. Mechanical checks
 record evidence and scope hashes, section hashes, errors and the submission ID.
 `judge` appends one `precision` record, failed by any false claim, and one `recall`
 record, failed by any hidden risk. An unreadable reply or an incomplete review fails both.
 Both hold the readers (name, model, thread), the cleared sections, every finding, notes
-included, and the `incomplete` and `retried` reviewers. A torn final line is ignored
+included, and the `incomplete` and `retried` reviewers. The second of the two also holds
+`round` and `signed` (the page was signed off once this was saved) when the review counts,
+so a save that is cut off has no number. A torn final line is ignored
 with a warning and removed on append. Other malformed JSON fails closed.
 
 Each command and workflow writes to

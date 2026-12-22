@@ -275,7 +275,7 @@ def cmd_check(call: Call) -> int:
     result["file"] = path
     result["scope"] = d.fingerprint(json.dumps([str(root), sorted(declared), call.values.get("scope", ""), writer, reviewers]).encode())
     found = [] if writer is None else d.standing(ports.store.records(), result["sha256"], result["sources"])
-    for f in {json.dumps(f, sort_keys=True): f for r in found for f in d.misleading(r)}.values():
+    for f in {json.dumps(f, sort_keys=True): f for r in found for f in r["findings"] if f["kind"] in d.BLOCKING.values()}.values():
         result["errors"].append(check.error(int(f["section"]) if f["section"] in result["sections"] else 1, "already-failed",
                                             f"{f['reviewer']}'s finding about this exact text still stands. Change the page or its evidence. {f['kind']}: {f['detail']}"))
     result["verdict"] = "fail" if result["errors"] else "pass"
@@ -312,31 +312,35 @@ def cmd_judge(call: Call) -> int:
 
     path = os.path.abspath(_one_file("judge", call.positionals))
     ports = _ports(call, path)
-    records = ports.store.records()
     token = call.values.get("submission")
     # Not only the latest: what a review found holds for its text, also when the page was submitted again meanwhile.
-    current = next((r for r in records if r.get("kind") == "mechanical" and r["submission"] == token and r["file"] == path and r["passed"]), None)
+    current = next((r for r in ports.store.records() if r.get("kind") == "mechanical" and r["submission"] == token and r["file"] == path and r["passed"]), None)
     if not current:
         raise VouchError("No matching successful mechanical check")
-    if any(r.get("submission") == token and r.get("kind") == "judgment" for r in records):
-        raise VouchError("This submission was already judged")
-    writers = [*d.writers(records, current["fp"]),
-               *(r.get("writer") for r in records if r.get("kind") == "mechanical" and r.get("fp") == current["fp"])]
-    try:
-        rows = judge_replies(current, json.load(sys.stdin), writers)
-    except (ValueError, KeyError, TypeError, AttributeError) as exc:
-        raise VouchError(f"Invalid judgment: {exc}") from exc
-    findings, incomplete, retried = (rows[0][k] for k in ("findings", "incomplete", "retried"))
-    changed = not u.inputs_current(ports, current, path)
-    for row in rows:
-        row["at"] = ports.clock.now()
-        if changed:  # It cannot sign, but what it found stays true of the submitted text.
-            row.update(passed=False, cleared=[], incomplete=[*incomplete, dict(reviewer="", thread="", reason="Report or evidence changed during review")])
-    # A misleading finding goes first, so a save that is cut off keeps it or keeps nothing.
-    rows.sort(key=lambda row: not d.misleading(row))
-    ports.store.append(*rows)
-    counted = u.counted(rows)
-    call.out(json.dumps({"round": u.review_round(ports.store.records(), path) if counted else 0,
+    replies = sys.stdin.read()
+    with ports.store.locked():  # One step: a review saved at the same moment cannot take the same number or be judged twice.
+        records = ports.store.records()
+        if any(r.get("submission") == token and r.get("kind") == "judgment" for r in records):
+            raise VouchError("This submission was already judged")
+        writers = [*d.writers(records, current["fp"]),
+                   *(r.get("writer") for r in records if r.get("kind") == "mechanical" and r.get("fp") == current["fp"])]
+        try:
+            rows = judge_replies(current, json.loads(replies), writers)
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise VouchError(f"Invalid judgment: {exc}") from exc
+        findings, incomplete, retried = (rows[0][k] for k in ("findings", "incomplete", "retried"))
+        changed = not u.inputs_current(ports, current, path)
+        for row in rows:
+            row["at"] = ports.clock.now()
+            if changed:  # It cannot sign, but what it found stays true of the submitted text.
+                row.update(passed=False, cleared=[], incomplete=[*incomplete, dict(reviewer="", thread="", reason="Report or evidence changed during review")])
+        # A misleading finding goes first, so a save that is cut off keeps it or keeps nothing.
+        rows.sort(key=lambda row: not d.misleading(row))
+        counted = u.counted(rows)
+        if counted:  # On the last record only, so a save that is cut off has no number.
+            rows[-1].update(round=u.next_round(records, path), signed=u.signs(ports, path, [*records, *rows], current["fp"]))
+        ports.store.append(*rows)
+    call.out(json.dumps({"round": rows[-1].get("round", 0),
                          "findings": findings, "incomplete": incomplete, "retried": retried}, ensure_ascii=False))
     if changed:
         raise VouchError("Report or evidence changed during review")
@@ -481,7 +485,7 @@ def cmd_waive(call: Call) -> int:
         if error.cause is not None:
             extra["cause"] = error.cause
         _note(call, path, _file_fp(path), outcome="refused", why=error.why, **extra)
-        return call.stop(str(error), 1, waive_next(call.typed()))
+        return call.stop(str(error), 1, (check_next if error.why == "not-run" else waive_next)(call.typed()))
     _note(call, path, record["fp"], outcome="waived", decision=record["decision"])
     call.out(f"{path}: waived at level {d.SIGN_OFF_LEVEL} by owner (decision {record['decision']}); verify still lists the failed checks")
     return 0

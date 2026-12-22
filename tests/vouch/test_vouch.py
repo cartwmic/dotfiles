@@ -9,12 +9,15 @@ directions and through its own store conformance suite. Those cases skip when th
 from __future__ import annotations
 
 import ast
+import fcntl
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -441,19 +444,72 @@ class AddRunVerify(Base):
             self.assertFalse(self.signed_off(f), "it cannot sign the page off")
             self.assertEqual(self.resubmit(f), errors)
 
-    def test_which_reviews_an_owner_may_waive(self):
-        from vouch.vouch_actions import not_run
+    def test_only_a_review_every_reviewer_finished_may_be_waived(self):
+        from vouch.vouch_actions import unfinished
+        names = ["opus", "neon"]
         def submitted(name, *judged, passed=True, **more):
-            yield dict(t="check", kind="mechanical", check="mechanical", passed=passed, file="r.md", submission=name, fp="fp", sources={})
+            yield dict(t="check", kind="mechanical", check="mechanical", passed=passed, file="r.md", submission=name, fp="fp", sources={}, reviewers=[dict(name=n) for n in names])
             yield from (dict(more, t="check", kind="judgment", check=c, passed=False, submission=name) for c in judged)
-        both, late = ("precision", "recall"), [dict(reviewer="neon")]
-        found = [dict(kind="false-claim")]
-        for records, missing in (([], ["mechanical", *both]), (submitted("a", passed=False), both), (submitted("a"), both), (submitted("a", "precision"), both),
-                                 (submitted("a", *both), []), (submitted("a", *both, incomplete=late), both), (submitted("a", *both, incomplete=late, findings=found), []),
-                                 ([*submitted("a", *both, findings=found), *submitted("b")], both), ([*submitted("a"), *submitted("b", *both)], [])):
+        both, late, found = ("precision", "recall"), [dict(reviewer="neon")], [dict(kind="false-claim", reviewer="opus")]
+        for records, waiting in ((submitted("a", passed=False), names), (submitted("a"), names), (submitted("a", "precision"), names), (submitted("a", *both), []),
+                                 (submitted("a", *both, findings=found), []), (submitted("a", *both, incomplete=late), ["neon"]),
+                                 (submitted("a", *both, incomplete=late, findings=found), ["neon"]),
+                                 (submitted("a", *both, findings=[*found, dict(kind="unreadable-reply", reviewer="neon")]), ["neon"]),
+                                 ([*submitted("a", *both, findings=found), *submitted("b")], names), ([*submitted("a"), *submitted("b", *both)], [])):
             records = list(records)
-            self.assertEqual(sorted(not_run(records, "r.md")), sorted(missing), records)
-            self.assertEqual(len(not_run(records, "other.md")), 3)
+            self.assertEqual(unfinished(records, "r.md"), waiting, records)
+            self.assertEqual(unfinished(records, "other.md"), ["every reviewer"])
+        self.assertIn("changed during the review", *unfinished([*submitted("a", *both, incomplete=[dict(reviewer="")])], "r.md"))
+
+    def test_a_refused_waiver_names_who_has_not_finished_and_what_to_do(self):
+        f = self.write("r.md")
+        waive = ("waive", f, "--by", "owner", "--decision", "1", "--reason", "known")
+        for said in (dict(neon=dict(unread=["facts.md"])), dict(neon=dict(unread=["facts.md"]), opus=RISK)):
+            self.judge(f, self.submit(f), **said)
+            before, refused = self.records(), self.vouch(*waive)
+            self.assertEqual((refused.returncode, self.records()), (1, before))
+            for says in ("evidence: neon. Send the page through the check again", "vouch check"):
+                self.assertIn(says, refused.stderr)
+        self.write("r.md", "There is an undo\n")
+        self.judge(f, self.submit(f), opus=RISK)
+        self.assertNotIn("not finished", self.vouch(*waive).stderr, "now only the owner's answer is missing")
+
+    def waiving(self, f, meanwhile):
+        """The waiver and the sign-off check of f in this process; `meanwhile` runs while the owner's answer is read."""
+        from types import SimpleNamespace
+        from vouch import vouch_actions as u
+        from vouch.vouch_disk import FileStore
+        from vouch.vouch_rules import fingerprint
+        answer = u.AskRow(id="1", state="answered", answered_at="now", answered_by="michael", answer="waive " + fingerprint(b"a report\n"))
+        ports = SimpleNamespace(store=FileStore(str(self.work)), files=SimpleNamespace(read=lambda path: Path(path).read_bytes()), clock=SimpleNamespace(now=lambda: "now"),
+                                ledger=SimpleNamespace(ask=lambda decision: meanwhile() or answer))
+        return lambda: u.waive_file(ports, f, "owner", "1", "known"), lambda: u.verify_file(ports, f)
+
+    def test_a_finding_saved_while_the_waiver_is_made_refuses_it(self):
+        from vouch.vouch_rules import WaiveRefused
+        f, late = self.write("r.md"), []
+        slow, latest = self.submit(f), self.submit(f)
+        self.judge(f, latest, neon=RISK)
+        waive, verify = self.waiving(f, lambda: late and self.judge(f, late.pop(), opus=RISK) and None)
+        late.append(slow)
+        with self.assertRaisesRegex(WaiveRefused, "recorded about this page while"):
+            waive()
+        self.assertEqual(verify().state, "failed")
+        waive()
+        self.assertEqual(verify().state, "waived", "saved before the waiver, the finding is covered by it")
+
+    def test_a_finding_saved_after_the_waiver_is_not_covered_by_it(self):
+        f = self.write("r.md")
+        early, slow, latest = self.submit(f), self.submit(f), self.submit(f)
+        waive, verify = self.waiving(f, lambda: None)
+        self.judge(f, latest, neon=RISK)
+        self.judge(f, early, opus=RISK)
+        waive()
+        self.assertEqual(verify().state, "waived", "saved before the waiver, both findings are covered by it")
+        self.judge(f, slow, astra=RISK)
+        self.assertEqual((verify().state, verify().waive_fault), ("failed", "new-finding"))
+        waive()
+        self.assertEqual(verify().state, "waived", "the owner answered again")
 
     def test_the_reviewer_list_is_whole_and_names_each_once(self):
         from vouch.vouch_check import reviewer_list
@@ -485,29 +541,70 @@ class AddRunVerify(Base):
         other = self.write("other.md")
         self.assertEqual(json.loads(self.judge(other, self.submit(other)).stdout), {"round": 1, "findings": [], "incomplete": [], "retried": []})
 
-    def test_counting_rounds_from_records(self):
-        from vouch.vouch_actions import review_round
-        def records(*reviews, file="r.md"):
-            for i, results in enumerate(reviews):
-                more = {k: results[k] for k in ("incomplete", "findings") if k in results}
-                yield dict(t="check", kind="mechanical", file=file, submission=f"{file}{i}", fp=results.get("fp", f"{file}{i}"), sources={})
-                yield from (dict(more, t="check", kind="judgment", check=c, passed=results[c], submission=f"{file}{i}") for c in ("precision", "recall") if c in results)
-        ok, bad = dict(precision=True, recall=True), dict(precision=True, recall=False)
-        lost = dict(precision=False, recall=False, incomplete=[dict(reviewer="neon")])
-        found = dict(bad, findings=[dict(kind="hidden-risk")])
-        for reviews, count in (((), 0), (({},), 0), ((ok,), 1), ((bad, bad), 2), ((bad, bad, ok), 3), ((bad, ok, bad), 1),
-                               ((bad, dict(precision=True), bad), 2), ((bad, {}, ok, {}), 2), ((bad, lost), 1), ((bad, dict(lost, findings=found["findings"])), 2),
-                               ((dict(found, fp="same"), dict(ok, fp="same"), bad), 3), ((dict(ok, fp="same"), dict(found, fp="same")), 1)):
-            self.assertEqual(review_round([*records(*reviews), *records(bad, bad, file="other.md")], "r.md"), count, reviews)
-        waived = [*records(bad), dict(t="waive", submission="r.md0"), dict(t="check", kind="mechanical", file="r.md", submission="n", fp="n", sources={}),
-                  *(dict(t="check", kind="judgment", check=c, passed=False, submission="n") for c in ok)]
-        self.assertEqual(review_round(waived, "r.md"), 1, "a waived page starts again")
-        (first, *first_read), (second, *second_read), third = (list(records(r)) for r in (ok, found, bad))
-        for n, rows in enumerate(([first, *first_read], [second, *second_read], third)):
-            for r in rows:
-                r["submission"] = f"s{n}"
-        self.assertEqual(review_round([first, second, *first_read, *second_read, *third], "r.md"), 3, "a clean review signs nothing once the page was submitted again")
-        self.assertEqual(review_round([first, *first_read, second, *second_read, *third], "r.md"), 2)
+    def test_the_next_round_follows_the_last_saved_number(self):
+        from vouch.vouch_actions import next_round
+        sent = [dict(kind="mechanical", file=file, submission=name) for file, name in (("r.md", "a"), ("r.md", "b"), ("other.md", "c"))]
+        saved = lambda name, n, signed=False: dict(t="check", kind="judgment", submission=name, round=n, signed=signed)
+        old, waived = dict(t="check", kind="judgment", submission="a"), dict(t="waive", submission="a")
+        for records, number in (((), 1), ((old, old), 1), ((saved("a", 1),), 2), ((saved("b", 2), saved("a", 3)), 4), ((saved("a", 3, True),), 1), ((saved("a", 3), waived), 1),
+                                ((waived, saved("b", 1)), 2), ((saved("a", 1), saved("c", 7)), 2), ((saved("a", 1), dict(waived, submission="c")), 2), ((saved("a", 1), old), 2)):
+            self.assertEqual(next_round([*sent, *records], "r.md"), number, records)
+
+    def rounds(self, f, *reviews):
+        """The numbers these reviews get, saved in this order. A str is a new text, submitted once and found clean."""
+        out = []
+        for review in reviews:
+            if isinstance(review, str):
+                self.write(Path(f).name, review)
+                review = (self.submit(f), {})
+            out.append(json.loads(self.judge(f, review[0], **review[1]).stdout)["round"])
+        return out
+
+    def test_overlapping_reviews_are_numbered_in_the_order_they_finish(self):
+        found = dict(neon=RISK)
+        for i, (order, numbers) in enumerate((
+                (((1, {}), (2, found), (0, {})), [1, 1, 2, 3]),  # the page signs off, then a finding and a late clean review
+                (((0, {}), (1, {}), (2, {})), [1, 2, 3, 1]), (((2, {}), (1, {}), (0, {})), [1, 1, 1, 1]),
+                (((0, found), (2, {})), [1, 2, 3]), (((2, {}), (0, found)), [1, 1, 2]))):
+            f = self.write(f"r{i}.md", f"text {i}\n")
+            sent = [self.submit(f) for _ in range(3)] if i else [self.submit(f), self.submit(f)]
+            if not i:  # the second one finishes before the third is submitted
+                first = self.rounds(f, (sent[1], {}))
+                self.assertEqual([*first, *self.rounds(f, (self.submit(f), found), (sent[0], {}), "edited\n")], numbers)
+                continue
+            self.assertEqual(self.rounds(f, *((sent[n], said) for n, said in order), f"edited {i}\n"), numbers, order)
+
+    def test_two_reviews_saved_at_the_same_moment_both_count(self):
+        f, facts, records = self.write("r.md", "It costs 5 (facts.md:1).\n"), self.write("facts.md", "Costs 5.\n"), self.work / ".vouch/records.jsonl"
+        sent = [self.submit(f, "--sources", facts) for _ in range(2)]
+        self.assertEqual([r["errors"] for r in sent], [[], []])
+        def judge(receipt):
+            replies = self.write("replies.json", json.dumps({r["name"]: dict(model=r["model"], tries=[dict(
+                reader=r["name"], reply=dict(RISK, file_sha256=receipt["sha256"], unread=[]))]) for r in REVIEWERS}))
+            with open(replies) as said:
+                review = subprocess.Popen([VOUCH, "judge", f, "--submission", receipt["submission"]], env=self.env, stdin=said, stdout=subprocess.PIPE, text=True)
+            self.addCleanup(review.kill)
+            return review
+        real = os.rename(facts, facts + ".real") or facts + ".real"
+        os.mkfifo(facts)
+        first = judge(sent[0])
+        # A review that dies before it reads its evidence must fail this test, not leave it waiting.
+        threading.Thread(target=lambda: first.wait() and os.close(os.open(facts, os.O_RDONLY | os.O_NONBLOCK)), daemon=True).start()
+        with open(facts, "w") as pipe:  # opens when the first review reads its evidence: it knows the last number and has not saved its own
+            pipe.write("Costs 5.\n")
+            os.replace(real, facts)
+            with open(records, "ab") as other, self.assertRaises(BlockingIOError, msg="another review could take the same number now"):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            second = judge(sent[1])
+        self.assertEqual([json.loads(review.communicate(timeout=60)[0])["round"] for review in (first, second)], [1, 2])
+        self.assertEqual(sorted(r["submission"] for r in self.records() if r.get("kind") == "judgment"), sorted(2 * [r["submission"] for r in sent]), "no record is lost")
+
+    def test_reviews_saved_before_rounds_were_stored_count_as_nothing(self):
+        f = self.write("r.md")
+        self.assertEqual(self.rounds(f, (self.submit(f), dict(neon=dict(findings="?"))), (self.submit(f), dict(neon=RISK))), [1, 2])
+        path = self.work / ".vouch/records.jsonl"
+        path.write_text("".join(json.dumps({k: v for k, v in r.items() if k not in ("round", "signed")}) + "\n" for r in self.records()))
+        self.assertEqual(self.rounds(f, "edited\n"), [1])
 
     def test_a_save_that_is_cut_off_keeps_the_finding_or_nothing(self):
         for kind in ("hidden-risk", "false-claim"):
@@ -516,6 +613,12 @@ class AddRunVerify(Base):
             path = self.work / ".vouch/records.jsonl"
             path.write_text("".join(path.read_text().splitlines(True)[:-1]) + '{"t":"che')
             self.assertEqual([e["kind"] for e in self.submit(f)["errors"]], ["already-failed"], kind)
+        f = self.write("both.md")
+        both = [dict(RISK["findings"][0], kind=kind, detail=kind) for kind in ("hidden-risk", "false-claim")]
+        self.judge(f, self.submit(f), neon=dict(findings=both))
+        path.write_text("".join(path.read_text().splitlines(True)[:-1]))
+        shown = " ".join(e["detail"] for e in self.submit(f)["errors"])
+        self.assertTrue("hidden-risk" in shown and "false-claim" in shown, "one saved record is enough to show both findings")
 
     def test_a_review_cut_off_between_its_two_records_is_not_a_round(self):
         f = self.write("r.md")
