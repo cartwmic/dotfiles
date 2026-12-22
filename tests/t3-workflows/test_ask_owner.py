@@ -420,6 +420,7 @@ for (const [reply, state] of [[{ code: 0, stdout: '' }, { state: 'unknown', deta
     def test_a_message_that_must_not_arrive_twice_is_sent_at_most_once(self):
         scenario("deliver-once", r"""
 resetAll();
+for (const [record, noAnswer, state] of [['here', false, 'delivered'], ['here', true, 'delivered'], ['missing', false, 'absent'], ['missing', true, 'unknown'], ['unreadable', false, 'unknown'], ['unreadable', true, 'unknown']]) same(aoMod.failedSendState(record, noAnswer), state, `${record}, noAnswer ${noAnswer}`);
 for (const [before, mayBeSent, sendOk, after, state, sends] of [
   ['here', false, true, null, 'delivered', 0],
   ['here', true, true, null, 'delivered', 0],
@@ -447,7 +448,7 @@ for (const [before, mayBeSent, sendOk, after, state, sends] of [
 // T3's record itself, read by the real sqlite3: the same thread under both spellings, a quote and a Windows line end, and only a message someone sent to the thread
 process.env.ASK_OWNER_T3_DB = path.join(tmpRoot, 'deliver.sqlite');
 const text = "it's\r\nso";
-for (const [message, state] of [[{ thread: 'mcp:lead', role: 'user', text }, 'delivered'], [{ thread: 'lead', role: 'user', text: `${text}\nand more` }, 'delivered'], [{ thread: 'lead', role: 'assistant', text }, 'absent'], [{ thread: 'other', role: 'user', text }, 'absent']]) {
+for (const [message, state] of [[{ thread: 'mcp:lead', role: 'user', text }, 'delivered'], [{ thread: 'lead', role: 'user', text: `${text}\nand more` }, 'delivered'], [{ thread: 'lead', role: 'user', text: `Passed on:\n${text}` }, 'delivered'], [{ thread: 'lead', role: 'assistant', text }, 'absent'], [{ thread: 'other', role: 'user', text }, 'absent']]) {
   makeT3Db(process.env.ASK_OWNER_T3_DB, { messages: [{ id: 'm1', at: Date.now(), ...message }] });
   await withT3({ lead: 'socket hang up' }, async (calls) => {
     same([(await aoMod.deliverToThread(runCommand, 'lead', text)).state, calls().length], [state, state === 'delivered' ? 0 : 1], JSON.stringify(message));

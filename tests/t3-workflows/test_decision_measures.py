@@ -99,6 +99,9 @@ class Measures(unittest.TestCase):
         for name, rows, found, lost, check in (
             ("it did not arrive", [answered, absent], {1: False}, 1, 0),
             ("it timed out", [answered, unsure], {1: False}, 1, 0),
+            ("a restart ran the step again and wrote a second row", [answered, unsure, {**absent, "detail": "again"}], {1: False, 2: False}, 1, 0),
+            ("the second row is the one that counts", [answered, absent, {**unsure, "utc": young}], {1: False, 2: False}, 0, 1),
+            ("it reached neither the lead nor its gate", [answered, unsure, {**forward, "thread": "t"}], {1: False, 2: False}, 2, 0),
             ("it never reached its gate", [answered, forward], {1: False}, 1, 0),
             ("it is in the thread: late, or passed on", [answered, unsure], {1: True}, 0, 0),
             ("the hour is not over", [answered, {**unsure, "utc": young}], {1: False}, 0, 1),
@@ -109,7 +112,7 @@ class Measures(unittest.TestCase):
         ):
             with self.subTest(name):
                 out = MEASURES.change_course(rows, found, HOUR_AGO)
-                self.assertEqual((len(out["m8_lost_answers"]), len(out["m8_check"]), out["change_course"]), (lost, check, lost == 1))
+                self.assertEqual((len(out["m8_lost_answers"]), len(out["m8_check"]), out["change_course"]), (lost, check, lost > 0))
 
     def test_a_time_without_a_zone_is_utc(self):
         for text, want in (("2026-12-22", "2026-12-22T00:00:00"), ("2026-12-22 10:15", "2026-12-22T10:15:00"), ("2026-12-22T11:15+01:00", "2026-12-22T10:15:00"), ("2026-12-22T10:15Z", "2026-12-22T10:15:00")):

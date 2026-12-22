@@ -19,7 +19,7 @@ M9  cards whose message in Main T3 did not confirm: `opened` rows with mainNotif
 M4  Coordinator messages in Main per day: text starts `Coordinator:` or `Coordinator,` (exact case) and not `Coordinator: URGENT:`.
 M5  urgent messages per day: text starts `URGENT:` or `Coordinator: URGENT:` (exact case; Michael's own lowercase chat is not counted). Above 3 a day: tighten the urgent rule. M4 and M5 never count a message twice.
 M4 and M5 come from T3's own database (the CLI has no timestamps). If T3 changes that table, this prints "schema changed" and exits 1.
-A restart in the middle of a step writes that step's row again, so `opened`, `answered` and `timeout` count once per run.
+A restart in the middle of a step writes that step's row again, so `opened`, `answered` and `timeout` count once per run, and a failure once per run and thread (its last row).
 Every run appends one JSON line to $XDG_STATE_HOME/decision-measures/log.jsonl (default ~/.local/state): the UTC time, `outcome` (ok, change-course, or failed when T3's database cannot be read), since, the counts of answered, M7 and M8, and duration_ms.
 """
 from __future__ import annotations
@@ -105,9 +105,10 @@ def change_course(rows: list[dict], found: dict[int, bool], hour_ago: str) -> di
     answered = once_per_run(rows, "answered")
     answered_runs = {r.get("run") for r in answered}
     dismissed = [str(r.get("key")) for r in answered if r.get("choice") == "dismissed"]
+    failures = {(r.get("run"), r["outcome"] == FORWARD_FAILED, r.get("thread")): (i, r) for i, r in enumerate(rows) if r.get("outcome") in ANSWER_FAILED and r.get("run") in answered_runs}
     lost, check = [], []
-    for i, r in enumerate(rows):
-        if r.get("outcome") not in ANSWER_FAILED or r.get("run") not in answered_runs or found.get(i):
+    for i, r in failures.values():
+        if found.get(i):
             continue
         judged = (i in found or reached_nobody(r)) and str(r.get("utc") or "") <= hour_ago
         (lost if judged else check).append({"key": r.get("key"), "detail": r.get("detail"), "told": r.get("told")})

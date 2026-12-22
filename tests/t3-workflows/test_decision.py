@@ -512,6 +512,7 @@ same([coordLines(), forwardRows().length], [['Decision k1: dismissed.' + BY], 0]
 RESTART = r"""
 for (const [what, recordIs, sends, warned] of [
   ['the record shows the answer', () => record(toThread(REPLY)), 1, 0],
+  ['the record shows the answer inside a message that somebody passed on', () => record(toThread(REPLY).map((c) => ({ ...c, stdin: `Passed on by the Coordinator:\n${c.stdin}` }))), 1, 0],
   ['the record does not show it', () => {}, 2, 0],
   ['the record cannot be read: not sent again, and one thread is told to look', () => { process.env.ASK_OWNER_T3_DB = path.join(fdir, 'no-such.sqlite'); }, 1, 1],
 ]) {
@@ -536,11 +537,37 @@ const { reply: _r, 'forward-gate': _f, ...mjournal } = JSON.parse(JSON.stringify
 const warnings = toThread(MAIN).slice(1);
 same(warnings.length, 1, 'before the restart Main was told');
 record(warnings.map((c) => ({ ...c, stdin: c.stdin.replace(/ \(.*?\)\. /, ' (another reason). ') })));
-setFail([REPLY]);
-const coordBefore = toThread('coord-thread').length;
+setFail([]);
+const sentBefore = [REPLY, 'coord-thread', MAIN].map((id) => toThread(id).length);
 await resume({ ...mrec, journal: mjournal, ended: false }, () => {});
-same([toThread('coord-thread').length - coordBefore, toThread(MAIN).length], [0, 2], 'after the restart nobody else is told');
-same(decRows().filter((x) => x.outcome === 'reply-undelivered').map((x) => x.told.filter((t) => t.state === 'delivered')), [[{ thread: MAIN, state: 'delivered' }], [{ thread: MAIN, state: 'delivered' }]], 'both rows name Main');
+same([REPLY, 'coord-thread', MAIN].map((id) => toThread(id).length), sentBefore, 'after the restart nobody hears it again: not the waiting thread, which can be reached now, and nobody else');
+same(decRows().filter((x) => x.outcome.startsWith('reply-')).map((x) => [x.outcome, x.told.filter((t) => t.state === 'delivered')]), [['reply-undelivered', [{ thread: MAIN, state: 'delivered' }]], ['reply-unconfirmed', [{ thread: MAIN, state: 'delivered' }]]], 'both rows name Main');
+
+// The restart comes while the card opens, after T3 took the message for Main and before the step was saved.
+for (const [what, failing, recordIs, posts] of [
+  ['the record shows the message', [], () => record([...toThread(MAIN), ...toThread('coord-thread')]), [1, 0]],
+  ['the record cannot be read, so it is posted again', [], () => { process.env.ASK_OWNER_T3_DB = path.join(fdir, 'no-such.sqlite'); }, [2, 0]],
+  ['Main could not be reached and the Coordinator was told', [MAIN], () => record(toThread('coord-thread')), [2, 1]],
+]) {
+  fresh();
+  setFail(failing);
+  const s = await sim.start('k1', base());
+  await sim.signal(s.runId, 'decision', 'a-1', '{"choice":"pick"}');
+  const rec = recs.find((r) => r.id === s.runId);
+  const { 'log-opened': opened, ...journal } = JSON.parse(JSON.stringify({ ...rec.journal, ...script.journal }));
+  if (!opened) fail('the run should have journaled log-opened');
+  recordIs();
+  await resume({ ...rec, journal, ended: false }, () => {});
+  same([toThread(MAIN).length, toThread('coord-thread').length], posts, `log-opened: ${what}`);
+}
+// The same with the inbox off: the question is one chat message, and Main forwards the answer.
+fresh();
+script.store.set('decision-inbox', 'off');
+const off = await sim.start('k1', base());
+const offRec = recs.find((r) => r.id === off.runId);
+record(toThread(MAIN));
+await resume({ ...offRec, journal: {}, ended: false }, () => {});
+same(toThread(MAIN).length, 1, 'off: the question is posted once');
 """
 
 # forward-gate with no Coordinator thread id: the gate matches, but nothing can be sent. One failed row, no forward message, the normal reply still goes out.

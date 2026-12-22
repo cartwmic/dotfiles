@@ -378,7 +378,7 @@ const sinceText = (iso: string): string => {
 // The card for Michael: what is stopped, since when, who was told and how often, and the choices. Resume once more, cancel, or other (needs a reason; decision.ts adds it).
 // No "leave it" of its own: decision.ts adds "dismissed" to every card. The "how often" is the ladder in the items file, read from the item alone (the log is not read at card time), so it counts what the ladder sent, not each delivery.
 // `ownerTitle` is the lead thread's title ("" when it has none, or the Coordinator owns the run). `replyThreadId` is the machine field decision.ts answers to: the owner's thread,
-// or the Coordinator's when the Coordinator owns the run, or "" when no Coordinator thread is known. An empty one is said on the card: the answer stays in decision-answer list.
+// or the Coordinator's when the Coordinator owns the run, or "" when no Coordinator thread is known. An empty one is said on the card: decision.ts then gives the answer to Main.
 export function stalledCardPayload(
   item: { workflow: string | null; runId: string | null; key: string; detail: string; firstSeen: string; owner: string },
   ageMs: number,
@@ -393,7 +393,7 @@ export function stalledCardPayload(
     decision: `Paused run ${item.workflow ?? "?"} ${item.runId ?? ""} is stopped at ${item.detail}. Since ${sinceText(item.firstSeen)} (${hours(ageMs)} ago), it has paused ${pauses} ${times(pauses)}. ${toldLine(item, counts, ownerTitle)}`,
     recommendation:
       replyThreadId === ""
-        ? "Resume it once more, or cancel it. No Coordinator thread is known, so the answer is not sent to any thread: it stays in decision-answer list."
+        ? "Resume it once more, or cancel it. No Coordinator thread is known, so Main gets the answer and is asked to pass it on."
         : "Resume it once more, or cancel it. The answer goes to the thread the run is reported to (the Coordinator when no owner is known).",
     choices: [
       { value: "resume", description: "Resume the run once more" },

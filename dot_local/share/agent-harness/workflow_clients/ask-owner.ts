@@ -277,7 +277,7 @@ export function sendToThread(
 }
 
 /**
- * What T3's own record says about a message that starts with `message` in `threadId`: "here", "missing" (also for a thread this machine has no record of), or "unreadable" (the database cannot be read, or the Coordinator is reached through a relay).
+ * What T3's own record says about a message that holds `message` in `threadId`, alone or passed on inside another text: "here", "missing" (also for a thread this machine has no record of), or "unreadable" (the database cannot be read, or the Coordinator is reached through a relay).
  * It reads the database because `t3 thread show` leaves out a message that waits behind a busy turn. Read-only. The text goes over stdin as hex: it stays off the process list, and sqlite3 cannot change its line ends.
  */
 export function messageRecord(run: OwnerRunner, threadId: string, message: string): Promise<string> {
@@ -286,10 +286,16 @@ export function messageRecord(run: OwnerRunner, threadId: string, message: strin
     const db = process.env.ASK_OWNER_T3_DB || path.join(os.homedir(), ".t3/userdata/statev2.sqlite");
     const text = `cast(x'${Buffer.from(message.trim(), "utf8").toString("hex")}' as text)`;
     const sql = `select case when exists (select 1 from orchestration_v2_projection_messages where thread_id in ('${bareId(threadId)}', 'mcp:${bareId(threadId)}') and role = 'user'
-      and substr(json_extract(payload_json, '$.text'), 1, length(${text})) = ${text}) then 'here' else 'missing' end;`;
+      and instr(json_extract(payload_json, '$.text'), ${text})) then 'here' else 'missing' end;`;
     const res = await run("sqlite3", ["-readonly", "-cmd", ".timeout 3000", db], { timeout: 20_000, input: sql });
     return (res.code === 0 && res.stdout.trim()) || "unreadable";
   })();
+}
+
+/** What a send that T3 did not confirm came to. `record`: what `messageRecord` says afterwards. `noAnswer`: T3 gave no answer in time, so the message may still arrive. */
+export function failedSendState(record: string, noAnswer: boolean): "delivered" | "absent" | "unknown" {
+  if (record === "here") return "delivered";
+  return record === "missing" && !noAnswer ? "absent" : "unknown";
 }
 
 /**
@@ -311,8 +317,7 @@ export function deliverToThread(run: OwnerRunner, threadId: string, message: str
       };
       const { ok, detail } = await sendToThread(watched, threadId, message);
       if (ok) return { state: "delivered", detail };
-      const after = await messageRecord(run, threadId, message);
-      return { state: after === "here" ? "delivered" : after === "missing" && !noAnswer ? "absent" : "unknown", detail };
+      return { state: failedSendState(await messageRecord(run, threadId, message), noAnswer), detail };
     } catch (err) {
       return { state: "unknown", detail: String((err as Error)?.message ?? err).slice(0, 160) };
     }
