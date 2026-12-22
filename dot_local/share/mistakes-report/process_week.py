@@ -75,12 +75,12 @@ class Machine:
     copied: bool = False
 
 
-def machines(logs_root, copy_root=None):
+def machines(logs_root, copy_root=None, env=os.environ):
     """The machine this runs on, then the copy of omarchy's logs. On omarchy itself the local logs are the real ones, so there is no copy unless one is named."""
-    here = (os.environ.get("STEWARD_HOSTNAME") or os.uname().nodename).split(".")[0].lower()
+    here = (env.get("STEWARD_HOSTNAME") or os.uname().nodename).split(".")[0].lower()
     if here == "omarchy" and not copy_root:
         return [Machine("omarchy", str(logs_root))]
-    return [Machine("the pod", str(logs_root)), Machine("omarchy", str(copy_root or Path.home() / "omarchy-state"), True)]
+    return [Machine("the pod", str(logs_root)), Machine("omarchy", str(copy_root or Path(env.get("HOME") or Path.home()) / "omarchy-state"), True)]
 
 
 @dataclass

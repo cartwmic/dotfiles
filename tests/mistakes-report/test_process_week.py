@@ -12,7 +12,6 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 REPORT = REPO / "dot_local/share/mistakes-report"
@@ -364,11 +363,10 @@ class TwoMachinesTest(unittest.TestCase):
         self.assertFalse(rail(section(full_logs(), copy={"models": [check(at(3), "stop", "unlinked-report", "refused")]})[0], "unlinked-report")["off"])
 
     def test_the_copy_is_skipped_only_on_omarchy_and_only_by_default(self):
-        with mock.patch.dict(os.environ, {"STEWARD_HOSTNAME": "omarchy"}):
-            self.assertEqual([m.name for m in pw.machines("/own")], ["omarchy"])
-            self.assertEqual([(m.name, m.root) for m in pw.machines("/own", "/copy")], [("the pod", "/own"), ("omarchy", "/copy")])
-        with mock.patch.dict(os.environ, {"STEWARD_HOSTNAME": "agent-host", "HOME": "/h"}):
-            self.assertEqual([(m.name, m.root, m.copied) for m in pw.machines("/own")], [("the pod", "/own", False), ("omarchy", "/h/omarchy-state", True)])
+        desktop, pod = {"STEWARD_HOSTNAME": "omarchy", "HOME": "/h"}, {"STEWARD_HOSTNAME": "agent-host", "HOME": "/h"}
+        self.assertEqual([m.name for m in pw.machines("/own", env=desktop)], ["omarchy"])
+        self.assertEqual([(m.name, m.root) for m in pw.machines("/own", "/copy", desktop)], [("the pod", "/own"), ("omarchy", "/copy")])
+        self.assertEqual([(m.name, m.root, m.copied) for m in pw.machines("/own", env=pod)], [("the pod", "/own", False), ("omarchy", "/h/omarchy-state", True)])
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "the report is installed on Linux only")
