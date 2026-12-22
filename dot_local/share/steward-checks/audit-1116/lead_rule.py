@@ -10,4 +10,4 @@ if not os.path.isfile(os.path.join(RULE_DIR, "thread_seats.py")):
     sys.exit("%s is missing: it holds the rule for which threads are leads. Apply the dotfiles to install the auditing-obligations skill." % os.path.join(RULE_DIR, "thread_seats.py"))
 sys.dont_write_bytecode = True
 sys.path.insert(0, RULE_DIR)
-from thread_seats import INSTANCE_SEAT, Seats  # noqa: E402,F401
+from thread_seats import INSTANCE_SEAT, SEAT_WORDS, Seats  # noqa: E402,F401

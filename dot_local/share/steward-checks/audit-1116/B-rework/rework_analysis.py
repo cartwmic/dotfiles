@@ -617,6 +617,19 @@ def title_tokens(t):
     return {w for w in re.findall(r"[a-z0-9]+", t) if w not in STOP_TITLE and len(w) > 1}
 
 
+def builder_runs_not_completed(th, runs, seat_of, start_s, end_s):
+    """{(window, status): runs of builder threads that failed or were cancelled or interrupted}. seat_of takes a thread id and the instance that thread runs on."""
+    counts = collections.Counter()
+    for tid, rl in runs.items():
+        bad = [(req, st) for req, _, st, _ in rl if start_s <= (req or "")[:19] <= end_s and st in ("failed", "cancelled", "interrupted")]
+        if bad and seat_of(tid, (th.get(tid) or {}).get("instance")) == "builder":
+            for req, st in bad:
+                counts[("full", st)] += 1
+                if req[:19] >= COMPLETE_FROM:
+                    counts[("complete", st)] += 1
+    return counts
+
+
 def analyse_sessions(a, start_s, end_s, db, files, by_session, subs_of, th, t3_seats, native, runs, seqs, seqinfo, cancel_calls, delegate_calls, launch_calls, send_calls, interrupt_calls,
                      pr_close, turn_src, ql, S, failed):
     out = a.out
@@ -723,14 +736,7 @@ def analyse_sessions(a, start_s, end_s, db, files, by_session, subs_of, th, t3_s
                 esc_threads.append(t_["title"][:70])
                 break
     # builder runs that failed or were interrupted/cancelled (T3 status), counted in window
-    bad_builder = collections.Counter()
-    for tid_, rl_ in runs.items():
-        bad_ = [(req_, st_) for req_, _, st_, _ in rl_ if start_s <= (req_ or "")[:19] <= end_s and st_ in ("failed", "cancelled", "interrupted")]
-        if bad_ and t3_seats.seat_of(tid_, t_.get("instance")) == "builder":
-            for req_, st_ in bad_:
-                bad_builder[("full", st_)] += 1
-                if req_[:19] >= COMPLETE_FROM:
-                    bad_builder[("complete", st_)] += 1
+    bad_builder = builder_runs_not_completed(th, runs, t3_seats.seat_of, start_s, end_s)
     json.dump(cancels, open(os.path.join(out, "task_cancels.json"), "w"), indent=1)
     # cancelled threads that also relaunched count as redone
     cancelled_units = set()

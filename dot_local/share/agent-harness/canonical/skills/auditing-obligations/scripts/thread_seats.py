@@ -17,7 +17,7 @@ NOT_LEAD_INSTANCES = {"seat-builder", "seat-reviewer", "seat-planner", "seat-com
 SEAT_WORDS = {"lead": "lead", "builder": "builder", "build": "builder", "implementation": "builder", "reviewer": "reviewer", "review": "reviewer",
               "planner": "planner", "plan": "planner", "coordinator": "coordinator"}
 SEAT_LINE = re.compile(r"[\s>#*_-]*seat\s*:[\s*_]*([a-z][a-z /-]*)", re.I)
-NAME_ENDS = re.compile(r"\s-\s|\s(?:for|to|on|of|at|via|with|from|model)\s", re.I)
+NAME_ENDS = re.compile(r"\s-\s|\s(?:for|to|on|of|at|via|with|from|model|under|by|in|and)\s", re.I)
 
 Thread = collections.namedtuple("Thread", "instance by_agent top_level scheduled brief")
 UNKNOWN = Thread("", False, False, False, "")
@@ -40,10 +40,17 @@ def is_lead(thread):
     return thread.by_agent and thread.top_level and not thread.scheduled and thread.instance not in NOT_LEAD_INSTANCES and named_seat(thread.brief) in ("", "lead")
 
 
-def seat_of(thread):
-    """lead, builder, reviewer, planner or coordinator; '' when the thread has none of these seats. The instance says it, else the first message, else the lead rule."""
+def seat_of(thread, session_instance=None):
+    """lead, builder, reviewer, planner or coordinator; '' when the thread has none of these seats. The instance says it, else the first message, else the lead rule.
+    `session_instance` is where one session of the thread ran: a thread can move, and its older sessions keep the seat they ran under."""
     named = named_seat(thread.brief)
-    return INSTANCE_SEAT.get(thread.instance) or (named if named in SEAT_WORDS else "lead" if is_lead(thread) else "")
+    return INSTANCE_SEAT.get(session_instance) or INSTANCE_SEAT.get(thread.instance) or (named if named in SEAT_WORDS else "lead" if is_lead(thread) else "")
+
+
+def as_thread(instance, payload, first_message):
+    """The Thread a stored thread row and the payload of its first user message describe. `first_message` is {} when it has none."""
+    helper = (payload.get("lineage") or {}).get("relationshipToParent") or payload.get("delegatedFrom")
+    return Thread(instance or payload.get("providerInstanceId") or "", payload.get("createdBy") == "agent", not helper, bool(first_message.get("scheduledTaskId")), first_message.get("text") or "")
 
 
 class Seats:
@@ -61,15 +68,11 @@ class Seats:
         row = self.db.execute("SELECT provider_instance_id, payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?", (thread_id,)).fetchone()
         if row is None:
             return UNKNOWN
-        payload = json.loads(row[1])
         first = self.db.execute("SELECT payload_json FROM orchestration_v2_projection_messages WHERE thread_id = ? AND role = 'user' ORDER BY created_at, message_id LIMIT 1", (thread_id,)).fetchone()
-        message = json.loads(first[0]) if first else {}
-        helper = (payload.get("lineage") or {}).get("relationshipToParent") or payload.get("delegatedFrom")
-        return Thread(row[0] or payload.get("providerInstanceId") or "", payload.get("createdBy") == "agent", not helper, bool(message.get("scheduledTaskId")), message.get("text") or "")
+        return as_thread(row[0], json.loads(row[1]), json.loads(first[0]) if first else {})
 
     def is_lead(self, thread_id):
         return is_lead(self.thread(thread_id))
 
     def seat_of(self, thread_id, session_instance=None):
-        """`session_instance` is where one session of the thread ran: a thread can move, and its older sessions keep the seat they ran under."""
-        return INSTANCE_SEAT.get(session_instance) or seat_of(self.thread(thread_id))
+        return seat_of(self.thread(thread_id), session_instance)

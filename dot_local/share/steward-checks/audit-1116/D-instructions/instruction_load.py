@@ -112,13 +112,16 @@ class T3:
         self.seats = Seats(c)
 
     def seat(self, sid):
-        """(seat, thread id, title). The seat keeps the old instance spelling (seat-lead), whatever instance the thread runs on; a thread with no seat is listed under its instance."""
+        """(seat label, thread id, title)"""
         h = self.native.get(sid)
         if not h:
             return None
-        seat = self.seats.seat_of(*h)
-        label = seat if seat in ("", "coordinator") else "seat-" + seat
-        return label or h[1] or self.th[h[0]]["instance"], h[0], self.th[h[0]]["title"]
+        return thread_label(self.seats.seat_of(*h), h[1] or self.th[h[0]]["instance"]), h[0], self.th[h[0]]["title"]
+
+
+def thread_label(seat, instance):
+    """The seat in the old instance spelling (seat-lead), whatever instance the thread runs on; a thread with no seat is listed under its instance."""
+    return instance if not seat else seat if seat == "coordinator" else "seat-" + seat
 
 
 # ---------------------------------------------------------------- Claude Code scan

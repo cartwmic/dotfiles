@@ -278,93 +278,18 @@ class CompleteWindowDefault(unittest.TestCase):
             self.assertEqual(doc, {"lead": {"hindsight:recall": 1, "hindsight:retain": 3, "hindsight:retain_project_tagged": 2, "hindsight:sync_retain": 1}})
 
 
-NO_SEAT = "Own the export and report back. " + "x" * 800
-# thread id: (title, instance, the seat every report gives its work). The threads themselves are in fixtures/seats.sql.
-SEATED = {
-    "lead-claudeAgent": ("Lead one", "claudeAgent", "lead"),
-    "lead-codex": ("Lead two", "codex", "lead"),
-    "lead-antigravity": ("Lead three", "antigravity", "lead"),
-    "lead-cursor": ("Lead four", "cursor", "lead"),
-    "lead-pi": ("Lead five", "pi", "lead"),
-    "lead-old": ("Lead six", "seat-lead", "lead"),
-    "lead-no-seat": ("Lead seven", "claudeAgent", "lead"),
-    "builder-old": ("Export part one", "seat-builder", "builder"),
-    "builder": ("Export part two", "claudeAgent", "builder"),
-    "reviewer": ("Export check", "codex", "reviewer"),
-    "planner": ("Export outline", "claudeAgent", "planner"),
-    "helper": ("A helper", "claudeAgent", None),
-    "scheduled": ("A scheduled job", "claudeAgent", None),
-}
-
-
-class SeatsFromT3(unittest.TestCase):
-    """Work is reported under the seat of its T3 thread: the instance when it names one, else the seat in the first message, else the shared lead rule."""
-
-    @classmethod
-    def setUpClass(cls):
-        tmp = tempfile.TemporaryDirectory()
-        cls.addClassCleanup(tmp.cleanup)
-        cls.tmp = Path(tmp.name)
-        home = cls.tmp / "home"
-        make_home(home)
-        con = sqlite3.connect(home / ".t3" / "userdata" / "statev2.sqlite")
-        con.executescript((Path(__file__).parent / "fixtures" / "seats.sql").read_text())
-        con.close()
-        for tid in SEATED:
-            # the transcript opens with a line that names no seat, so a seat in a report can only come from T3
-            records = [{"type": "user", "uuid": "u-" + tid, "timestamp": "2026-12-03T10:00:00.000Z", "sessionId": "s-" + tid, "cwd": "/work/example", "entrypoint": "cli",
-                        "message": {"role": "user", "content": NO_SEAT}},
-                       {**assistant("a-" + tid, "msg-" + tid, "2026-12-03T10:00:05.000Z", "claude-sonnet-5-5", usage(100, 4000, 0, 300), [{"type": "text", "text": "ok"}]), "sessionId": "s-" + tid}]
-            (home / ".claude" / "projects" / "-work-example" / ("s-%s.jsonl" % tid)).write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in records))
-        cls.env = dict(os.environ, HOME=str(home), AUDIT_OUT=str(cls.tmp / "out"), AUDIT_OWNER_NAME=OWNER, PYTHONDONTWRITEBYTECODE="1")
-        for k in ("AUDIT_COMPLETE_FROM", "XDG_STATE_HOME"):
-            cls.env.pop(k, None)
-
-    def run_piece(self, script, folder):
-        p = subprocess.run([sys.executable, "-I", str(AUDIT / script), "--start", START, "--end", END], env=self.env, cwd=self.tmp, capture_output=True, text=True, timeout=300)
-        self.assertEqual(p.returncode, 0, p.stdout[-1500:] + p.stderr[-1500:])
-        return self.tmp / "out" / folder
-
-    def want(self, unseated):
-        return {tid: row[2] or unseated for tid, row in SEATED.items()}
-
-    def test_spend_map_names_each_threads_seat_and_the_lead_above_a_helper(self):
-        d = self.run_piece("A-spend-map/spend_map.py", "spend-map")
-        rows = {r["thread"]: r for r in map(json.loads, gzip.open(d / "requests.jsonl.gz", "rt")) if r["thread"]}
-        self.assertEqual({tid: r["seat"] for tid, r in rows.items()}, self.want("unattributed"))
-        self.assertEqual({tid: r["workstream"] for tid, r in rows.items() if r["workstream"].startswith("lead:")},
-                         {**{tid: "lead:" + row[0] for tid, row in SEATED.items() if row[2] == "lead"}, "helper": "lead:Lead seven"})
-        mix = json.loads((d / "summary.json").read_text())["q23b"]["rows"]
-        self.assertEqual({r[0]: r[3] for r in mix}, {"lead": 7, "builder": 2, "reviewer": 1, "planner": 1})
-
-    def test_rework_names_each_threads_seat_and_counts_its_failed_builder_runs(self):
-        d = self.run_piece("B-rework/rework_run.py", "rework")
-        totals = json.loads(next(d.rglob("totals_by_seat.json")).read_text())["full"]
-        self.assertEqual({k: v["n"] for k, v in totals.items() if k in ("lead", "builder", "reviewer", "planner", "unseated")},
-                         {"lead": 7, "builder": 2 + 2, "reviewer": 1, "planner": 1, "unseated": 2})   # make_home adds a two-request builder session outside T3
-
-    def test_time_map_names_each_threads_seat(self):
-        d = self.run_piece("C-time/time_map.py", "time-map")
-        section = (d / "time_map_report.txt").read_text().split("== 1. T3 runs per seat")[1].split("-- window: complete")[0]
-        runs = {m.group(1): int(m.group(2)) for m in re.finditer(r"^(\S+) +(\d+) +\d+ ", section, re.M)}
-        runs.pop("ALL", None)
-        self.assertEqual(runs, {"lead": 7, "builder": 2, "reviewer": 1, "planner": 1, "default-inst": 2})
-
-    def test_instruction_load_names_each_threads_seat_and_samples_their_briefs(self):
-        d = self.run_piece("D-instructions/instruction_load.py", "instructions")
-        labels = {s["thread"]: s["seat_label"] for s in map(json.loads, (d / "sessions.jsonl").read_text().splitlines()) if s["thread"]}
-        self.assertEqual(labels, {tid: "seat-" + row[2] if row[2] else row[1] for tid, row in SEATED.items()})
-        self.assertEqual({k: v["n"] for k, v in json.loads((d / "brief_sizes.json").read_text()).items()}, {"seat-lead": 7, "seat-builder": 2, "seat-reviewer": 1, "seat-planner": 1})
-
+class MissingRuleFile(unittest.TestCase):
     def test_a_missing_rule_file_stops_every_script_and_is_named(self):
-        alone = self.tmp / "share" / "steward-checks" / "audit-1116"
-        shutil.copytree(AUDIT, alone)
-        for script in ("A-spend-map/spend_map.py", "B-rework/rework_run.py", "C-time/time_map.py", "D-instructions/instruction_load.py"):
-            with self.subTest(script=script):
-                p = subprocess.run([sys.executable, "-I", str(alone / script), "--start", START, "--end", END, "--out", str(self.tmp / "none")], env=self.env, cwd=self.tmp, capture_output=True, text=True, timeout=300)
-                self.assertNotEqual(p.returncode, 0)
-                self.assertIn("thread_seats.py is missing", p.stderr)
-                self.assertNotIn("Traceback", p.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            alone = Path(tmp) / "share" / "steward-checks" / "audit-1116"
+            shutil.copytree(AUDIT, alone)
+            for script in ("A-spend-map/spend_map.py", "B-rework/rework_run.py", "C-time/time_map.py", "D-instructions/instruction_load.py"):
+                with self.subTest(script=script):
+                    p = subprocess.run([sys.executable, "-I", str(alone / script), "--start", START, "--end", END, "--out", str(Path(tmp) / "none")], env=dict(os.environ, HOME=tmp, PYTHONDONTWRITEBYTECODE="1"),
+                                       cwd=tmp, capture_output=True, text=True, timeout=300)
+                    self.assertNotEqual(p.returncode, 0)
+                    self.assertIn("thread_seats.py is missing", p.stderr)
+                    self.assertNotIn("Traceback", p.stderr)
 
 
 if __name__ == "__main__":

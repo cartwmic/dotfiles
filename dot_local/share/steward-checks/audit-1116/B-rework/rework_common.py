@@ -26,7 +26,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import rework_scan as scan  # noqa: E402
-from lead_rule import Seats  # noqa: E402
+from lead_rule import SEAT_WORDS, Seats  # noqa: E402
 
 HOME = os.path.expanduser("~")
 T3_DB = os.path.join(HOME, ".t3", "userdata", "statev2.sqlite")
@@ -93,10 +93,8 @@ def seat_label(t3_seat, inst, head):
     if t3_seat:
         return t3_seat
     m = SEAT_RE.search(head or "")
-    if m:
-        w = m.group(1).lower()
-        if w in ("lead", "builder", "reviewer", "review", "planner", "plan", "coordinator", "build", "implementation"):
-            return {"review": "reviewer", "plan": "planner", "build": "builder", "implementation": "builder"}.get(w, w)
+    if m and m.group(1).lower() in SEAT_WORDS:
+        return SEAT_WORDS[m.group(1).lower()]
     if inst in ("pi", "codex"):
         return inst
     return "unseated"

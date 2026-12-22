@@ -83,6 +83,12 @@ INST_SEAT = {"claudeAgent": "default-inst"}
 KNOWN_SEATS = {"coordinator", "lead", "planner", "reviewer", "builder", "browser"}
 
 
+def thread_seat(tid, th):
+    """The label a thread's runs are listed under. delegate_task children (thread:delegated-task:*) and in-session Agent-tool children (thread:subagent:*, thread:provider:*) get a prefix."""
+    pre = "dt:" if tid.startswith("thread:delegated-task:") else "agent-tool:" if tid.startswith(("thread:subagent:", "thread:provider:")) else ""
+    return pre + (th.get("seat") or INST_SEAT.get(th.get("inst"), th.get("inst") or "unknown"))
+
+
 def classify_prompt(head, scan):
     c = scan.prompt_class(head)
     if c != "other_user":
@@ -119,20 +125,9 @@ def analyze(args, snap, tr, prs, scan):
 
     seat_method = collections.Counter()
 
-    def thread_seat(tid):
-        th = threads.get(tid) or {}
-        # delegate_task children: thread:delegated-task:*; in-session Agent-tool children: thread:subagent:* / thread:provider:*
-        if tid.startswith("thread:delegated-task:"):
-            pre = "dt:"
-        elif tid.startswith(("thread:subagent:", "thread:provider:")):
-            pre = "agent-tool:"
-        else:
-            pre = ""
-        return pre + (th.get("seat") or INST_SEAT.get(th.get("inst"), th.get("inst") or "unknown"))
-
     tseat = {}
-    for tid in threads:
-        tseat[tid] = thread_seat(tid)
+    for tid, th in threads.items():
+        tseat[tid] = thread_seat(tid, th)
     for tid, th in threads.items():
         if tid.startswith(("thread:delegated-task:", "thread:subagent:", "thread:provider:")):
             seat_method["child_thread"] += 1

@@ -228,7 +228,7 @@ class T3:
         self.seats = Seats(c)
 
 
-def workstream_of(t3, ws, tid):
+def workstream_of(threads, is_lead, ws, tid):
     """Walk parentThreadId up from the thread: the coordinator's own thread -> 'coordinator'; else nearest lead ancestor's title; else 'unmapped:<root title>'.
     `ws` maps a thread id to a workstream name; it is empty now that no ledger is read."""
     seen, cur, lead_title, root = set(), tid, None, None
@@ -236,12 +236,12 @@ def workstream_of(t3, ws, tid):
         seen.add(cur)
         if cur in ws:
             return ws[cur], "mapped"
-        d = t3.th.get(cur)
+        d = threads.get(cur)
         if d is None:
             break
         if d["instance"] == "coordinator":
             return "coordinator", "coordinator-thread"
-        if lead_title is None and t3.seats.is_lead(cur):
+        if lead_title is None and is_lead(cur):
             lead_title = d["title"]
         root = d
         cur = d["parent"]
@@ -583,7 +583,7 @@ def main():
             brief = own_brief
             instance_seat = INSTANCE_SEAT.get(inst) or ("(%s)" % inst if inst else "(no thread)")
         if tid:
-            wsname, how = workstream_of(t3, ws, tid)
+            wsname, how = workstream_of(t3.th, t3.seats.is_lead, ws, tid)
         else:
             wsname, how = "no-thread:" + ("pi" if harness == "pi" else (fm.get("entrypoint") or "?")), "none"
         kind = classify_kind(seat, title, fp)
