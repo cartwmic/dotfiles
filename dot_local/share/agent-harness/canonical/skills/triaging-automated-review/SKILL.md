@@ -60,7 +60,8 @@ question, handing off the PR or reporting that you're blocked.
    If any reply's author is neither a bot nor the owner (the `viewer` login),
    treat the thread as a human finding: draft the reply for the owner and
    leave the thread open. Your own replies post as the owner and do not count.
-   Treat unknown authors as human.
+   Treat unknown authors as human. `--resolve` refuses to post on such a thread,
+   so send the approved reply without it.
    For a person's top-level review or comment, draft one PR comment covering
    all their findings.
 6. **Pushed? Return to step 1.** Otherwise, if required checks or gating bots

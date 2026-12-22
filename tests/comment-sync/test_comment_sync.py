@@ -318,7 +318,8 @@ class CommentSyncTests(unittest.TestCase):
         self.assertIn("submitted", result.stdout)
         self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
         self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: [i + "@t2" for i in ids]})
-        self.assertEqual(self.log_rows()[-1]["acked_ids"], ["pr:" + PR + ":" + i for i in ids])
+        acks = [row["acked_ids"] for row in self.log_rows() if row["command"] == "ack"]
+        self.assertEqual(acks, [["pr:" + PR + ":" + i + rev for i in ids] for rev in ("@t1", "@t2")])
         self.assertNotIn("edited", self.log.read_text())
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
 
@@ -443,7 +444,7 @@ class CommentSyncTests(unittest.TestCase):
         self.run_script("check", "--pr", PR)
         self.assertEqual(self.run_script("ack", "--pr", PR, "--ids", "issue:1").returncode, 0)
         self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["issue:1@" + CREATED], "pending:pr:" + PR: ["issue:2@" + CREATED]})
-        self.assertEqual(self.log_rows()[-1]["acked_ids"], ["pr:" + PR + ":issue:1"])
+        self.assertEqual(self.log_rows()[-1]["acked_ids"], ["pr:" + PR + ":issue:1@" + CREATED])
         again = self.run_script("check", "--pr", PR)
         self.assertEqual(again.returncode, 1)
         self.assertIn("1 unread", again.stdout)

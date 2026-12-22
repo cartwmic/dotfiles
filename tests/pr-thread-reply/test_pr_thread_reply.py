@@ -397,13 +397,36 @@ class Journeys(unittest.TestCase):
             self.assertEqual(result["outcome"], "refused" if code == 1 else "failed")
             self.assertNotIn("post", self.kinds)
 
-    def test_first_human_reply_ghost_or_changed_participation_keeps_thread_open(self):
-        for case in ("human", "ghost", "late", "gone"):
-            result = self.invoke(*BODY, *THREAD, "--resolve", CASE=case)
-            self.assertEqual(result["participant_count"], 25)
-            self.assertEqual(result["outcome"], "posted-left-open")
-            self.assertIn("resolve skipped: " + result["resolve_skipped_reason"], self.stderr)
-            self.assertEqual(self.kinds[-3:], ["read", "post", "read"])
+    def test_resolve_refuses_an_ineligible_thread_before_posting(self):
+        for case, count, reason in (("human", 25, "human participant"), ("gone", 25, "human participant"),
+                                    ("ghost", 25, "not a bot thread"), ("viewer-only", 1, "not a bot thread"),
+                                    ("empty", 0, "empty thread")):
+            for dry_run in ([], ["--dry-run"]):
+                with self.subTest(case=case, dry_run=dry_run):
+                    result = self.invoke(*BODY, *THREAD, "--resolve", *dry_run, CASE=case, COUNT=str(count), code=1)
+                    self.assertEqual(self.kinds[-1], "read")
+                    self.assertNotIn("post", self.kinds)
+                    self.assertEqual(result["outcome"], "refused")
+                    self.assertEqual(result["error_code"], "ineligible")
+                    self.assertEqual(result["resolve_skipped_reason"], reason)
+                    self.assertEqual(result["participant_count"], count)
+                    self.assertFalse(result["partial"])
+                    self.assertIn(reason, self.stderr)
+                    self.assertRegex(self.stderr, r"owner's approval of the exact text[^.]*without --resolve")
+
+    def test_participant_who_appears_after_the_post_keeps_thread_open(self):
+        result = self.invoke(*BODY, *THREAD, "--resolve", CASE="late")
+        self.assertEqual(result["participant_count"], 25)
+        self.assertEqual(result["outcome"], "posted-left-open")
+        self.assertIn("resolve skipped: " + result["resolve_skipped_reason"], self.stderr)
+        self.assertEqual(self.kinds[-3:], ["read", "post", "read"])
+
+    def test_approved_reply_without_resolve_posts_on_a_human_thread(self):
+        for case in ("human", "ghost", "viewer-only"):
+            with self.subTest(case=case):
+                result = self.invoke(*BODY, *THREAD, CASE=case)
+                self.assertEqual(result["outcome"], "posted")
+                self.assertEqual(self.kinds[-2:], ["read", "post"])
 
     def test_lookup_pages_both_connections_then_rechecks_all_before_resolving(self):
         result = self.invoke(*BODY, "--reply-to", "3000000012", "--resolve", COUNT="15", PAGE_SIZE="6")
@@ -428,13 +451,10 @@ class Journeys(unittest.TestCase):
         self.assertEqual(self.record["root_id"], "3000000000")
 
     def test_viewer_only_thread_is_never_resolved(self):
-        for flags, code, outcome in [([*BODY, "--resolve"], 0, "posted-left-open"),
-                                     (["--resolve-only"], 1, "refused")]:
-            result = self.invoke(*THREAD, *flags, CASE="viewer-only", COUNT="1", code=code)
-            self.assertEqual(result["resolve_skipped_reason"], "not a bot thread")
-            self.assertEqual(result["outcome"], outcome)
-            self.assertEqual(self.kinds.count("post"), int(code == 0))
-            self.assertNotIn("resolve", self.kinds)
+        result = self.invoke(*THREAD, "--resolve-only", CASE="viewer-only", COUNT="1", code=1)
+        self.assertEqual(result["resolve_skipped_reason"], "not a bot thread")
+        self.assertEqual(result["outcome"], "refused")
+        self.assertNotIn("resolve", self.kinds)
 
     def test_thread_must_belong_to_requested_pr(self):
         for case in ("wrong", "null-node", "empty-node"):
@@ -501,12 +521,29 @@ class Journeys(unittest.TestCase):
         self.invoke(*THREAD, "--resolve-only", "--dry-run", CASE="human")
         self.assertEqual(self.kinds, ["read"])
 
-    def test_help_writes_nothing_and_log_errors_do_not_change_result(self):
-        for flags in (["--help"], BODY):
-            run = subprocess.run([SCRIPT, *BASE, *flags], input=TEXT, text=True, capture_output=True,
-                                 env=dict(self.env, PR_THREAD_REPLY_LOG=str(self.root) if flags == BODY else str(self.log)))
-            self.assertEqual(run.returncode, 0, run.stderr)
-            self.assertFalse(self.log.exists())
+    def test_help_writes_nothing(self):
+        run = subprocess.run([SCRIPT, *BASE, "--help"], text=True, capture_output=True, env=self.env)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertFalse(self.log.exists())
+
+    def test_failed_log_write_warns_without_changing_the_result(self):
+        for flags, env, code in ((BODY, {}, 0), ([*BODY, *THREAD, "--resolve"], dict(CASE="human"), 1),
+                                 (BODY, dict(CASE="no-url"), 3)):
+            with self.subTest(code=code):
+                logged = self.invoke(*flags, code=code, **env)
+                stderr = self.stderr
+                self.assertNotIn("action log", stderr)
+                run = subprocess.run([SCRIPT, *BASE, *flags], input=TEXT, text=True, capture_output=True,
+                                     env=dict(self.env, PR_THREAD_REPLY_LOG=str(self.root), **env))
+                self.assertEqual(run.returncode, code, run.stderr)
+                unlogged = json.loads(run.stdout)
+                for summary in (logged, unlogged):
+                    for key in ("action_id", "utc", "duration_ms"):
+                        del summary[key]
+                self.assertEqual(unlogged, logged)
+                self.assertTrue(run.stderr.startswith(stderr), run.stderr)
+                self.assertRegex(run.stderr[len(stderr):], r"\Apr-thread-reply: the action log was not written[^\n]*\n\Z")
+                self.assertNotIn(TEXT, run.stderr)
 
     def test_log_survives_terminal(self):
         env = {k:v for k,v in self.env.items() if k not in ("PR_THREAD_REPLY_LOG", "PR_THREAD_REPLY_VIEWER_CACHE")}

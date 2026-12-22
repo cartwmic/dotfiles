@@ -12,9 +12,9 @@ usage: comment-sync check --pr OWNER/REPO#N | --shartifact ID
 empty COMMENTED reviews. Other review states are shown even without text. Unread items appear on stdout (id, author, time, excerpt) and the exit is 1.
 None unread: exit 0.
 
-`check` saves all observed items as pending, including read items. Each token is id@rev, where rev is the update time or, failing that, the submission
-or creation time. Without a timestamp the token is the bare id. The first check with a timestamp upgrades a bare seen id to that revision without
-marking it unread. Later edits are unread.
+`check` saves all observed items as pending, including read items. On a pull request each token is id@rev, where rev is the update time or, failing that,
+the submission or creation time. Without a timestamp the token is the bare id. The first check with a timestamp upgrades a bare seen id to that revision
+without marking it unread. Later edits are unread. On a shartifacts page the token is always the bare id, so an edit to a comment already read is not detected.
 `ack` never fetches. It replaces older seen revisions with the pending tokens from the last check, leaving later edits for the next check.
 With `--ids`, a full token selects that revision unless a newer revision is already seen; a bare id selects its pending revisions, or preserves an existing versioned seen revision, else selects the bare id itself.
 With no saved `check` and no `--ids`, `ack` records nothing and exits 2.
@@ -33,12 +33,12 @@ A failed read never passes the gate: if the comments cannot be fetched or unders
 `check` exits 4 when the read failed for a transient reason (a network error or timeout, a 5xx or 429 from gh or shartifacts): the service is down, not the input. It is still a failure, and no caller may pass on it. Anything else stays 3.
 
 State: ${XDG_STATE_HOME:-~/.local/state}/agent-ops/comment-sync-state.json (COMMENT_SYNC_STATE_PATH replaces the path), written to a temporary file and
-renamed over the old one, so a crash never leaves half a file. It holds only revision tokens per target (`<target>`: seen; `pending:<target>`: what the last `check` saw).
+renamed over the old one, so a crash never leaves half a file. It holds only the tokens above per target (`<target>`: seen; `pending:<target>`: what the last `check` saw).
 Environment (the tests use these): COMMENT_SYNC_GH_BIN (the gh binary), COMMENT_SYNC_SHARTIFACTS_URL (the page's comments URL; the page id is
 added as <url>/<id>/comments, default https://shartifacts.internal.cartwmic.com/api/artifacts), COMMENT_SYNC_WATCHES_PATH, COMMENT_SYNC_LOG (another log file).
 Log: one JSON line per run in ${XDG_STATE_HOME:-~/.local/state}/agent-harness/comment-sync.jsonl: time, command, target, outcome (`clean`, `unread`,
-`acked`, `watched`, `failed`, `dropped-stale`), the counts of comments seen (or acked) and unread, the ids of the unread comments (`unread_ids`, `<target>:<id>`, on `check` and `check-all`) or the acked ones (`acked_ids`, on `ack`), duration in milliseconds and, on a failure, the reason.
-Never a comment's text, author or an excerpt (those go to stdout only) and never a token. The ids are what lets a replay tell a comment that reached the agent from one that did not. A failure to write the log never changes the outcome.
+`acked`, `watched`, `failed`, `dropped-stale`), the counts of comments seen (or acked) and unread, the ids of the unread comments (`unread_ids`, `<target>:<id>`, on `check` and `check-all`) or the tokens this run acked (`acked_ids`, `<target>:<id@rev>`, a bare id when no revision is known, on `ack`), duration in milliseconds and, on a failure, the reason.
+Never a comment's text, author or an excerpt (those go to stdout only) and never a credential. The ids are what lets a replay tell a comment that reached the agent from one that did not. A failure to write the log never changes the outcome.
 Exit 0 clean (check) or recorded (ack, watch), 1 unread comments, 2 bad arguments or nothing to ack, 3 the comments could not be read, 4 the service could not be reached (a transient outage, `check` only).
 """
 import argparse
@@ -72,7 +72,7 @@ WATCH_MAX = 5  # targets one check-all looks at
 DISCOVER_RECHECK = 300  # seconds before a branch with no pull request is asked about again
 DEFAULT_BUDGET = 8
 CALL_TIMEOUT = 120  # seconds one fetch may take; check-all lowers it to its budget
-LOG_IDS = {}  # comment ids of this run for its log row: unread_ids (`<target>:<id>`) on check and check-all, acked_ids on ack. Ids only, never text.
+LOG_IDS = {}  # comment ids of this run for its log row: unread_ids (`<target>:<id>`) on check and check-all, acked_ids (`<target>:<id@rev>`) on ack. Ids and revisions only, never text.
 DEFAULT_BRANCHES = ("main", "master", "")
 PR_URL = re.compile(r"https?://[^/]+/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)")
 
@@ -411,7 +411,7 @@ def pick_revision(existing, candidates):
 
 
 def acknowledge(state, key, ids):
-    """Replace seen revisions via one per-base-id comparison and remove only acknowledged pending tokens."""
+    """Replace seen revisions via one per-base-id comparison, remove only acknowledged pending tokens and return those acknowledged."""
     seen = id_list(state, key)
     pending = id_list(state, PENDING_PREFIX + key)
     if ids is None:
@@ -441,7 +441,7 @@ def acknowledge(state, key, ids):
         state[PENDING_PREFIX + key] = sorted(left)
     else:
         state.pop(PENDING_PREFIX + key, None)
-    return set(by_base)
+    return requested_tokens
 
 
 def show_unread(key, unread):
@@ -544,7 +544,7 @@ def run(args):
         LOG_IDS["acked_ids"] = sorted("%s:%s" % (key, i) for i in acked)
         write_state(path, state)
         register(kind, ref)
-        return 0, "acked", len(acked), 0
+        return 0, "acked", len({token_id(token) for token in acked}), 0
     comments = fetch(kind, ref)
     unread, changed = decide(state, key, comments)
     if changed:

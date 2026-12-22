@@ -28,6 +28,9 @@ class SkillTest(unittest.TestCase):
             self.assertIn(term, self.body)
         self.assertRegex(self.body, r"Never [^.]*gh pr comment[^.]*gh api")
 
+    def test_owner_approves_the_exact_reply_to_a_person_before_it_is_sent(self):
+        self.assertRegex(self.body, r"For a reply to a person, show the owner the final text[^.]*approval[^.]*exact reply before sending\.")
+
     def test_attribution_comes_from_the_helper(self):
         self.assertEqual(self.text.count("> [!NOTE]\n> 🤖 Agent-assisted reply for @<login>"), 1)
         self.assertIn("active `gh` login", self.body)

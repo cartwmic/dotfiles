@@ -10,11 +10,15 @@ Use --repo OWNER/REPO --pr N with one of
 FILE may be - for stdin. --dry-run performs the reads and text check without
 posting or resolving. --caller NAME identifies the caller to public-text-check.
 Resolution requires a bot to start the thread and only bots or the viewer to reply.
+Otherwise --resolve refuses before posting, also with --dry-run: get the owner's
+approval of the exact text, then send it without --resolve. If someone else joins
+after the post, the reply stays and the thread is left open.
 
 Exit 0 on success (including a posted reply left open), 1 on refusal, 2 on
 failure, 3 after posting if verification or resolution failed. Never repost
 after exit 3. The JSON summary also goes to the action log under
-$XDG_STATE_HOME/pr-thread-reply/log.jsonl. No comment text is logged.
+$XDG_STATE_HOME/pr-thread-reply/log.jsonl. No comment text is logged. A failed
+log write prints a warning and changes neither the exit code nor the summary.
 """
 import argparse
 import hashlib
@@ -360,6 +364,21 @@ def is_web_pr_url(url, repo, pr):
     return bool(re.fullmatch(f"/(?i:{re.escape(repo)})/pull/{pr}", path))
 
 
+def parse_receipt(url, host=None):
+    """Return a receipt URL's parts and the host GitHub should answer from, or None if either is unusable."""
+    if not isinstance(url, str):
+        return None
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.params:
+        return None
+    raw_host = host if host is not None else (os.getenv("GH_HOST") or "github.com")
+    expected_host = urlparse(raw_host if "://" in raw_host else "https://" + raw_host).hostname
+    return (parsed, expected_host) if expected_host else None
+
+
 def has_matching_parent(payload, repo, pr, mode, host=None):
     """Confirm an API-fallback comment receipt belongs to the target pull request."""
     if not isinstance(payload, dict):
@@ -370,52 +389,32 @@ def has_matching_parent(payload, repo, pr, mode, host=None):
         return True
     parent_key = "issue_url" if mode == "comment" else "pull_request_url"
     parent_kind = "issues" if mode == "comment" else "pulls"
-    parent = payload.get(parent_key)
-    if not isinstance(parent, str):
+    receipt = parse_receipt(payload.get(parent_key), host)
+    if receipt is None:
         return False
-    try:
-        parsed = urlparse(parent)
-    except ValueError:
-        return False
-    if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.params:
-        return False
-    raw_host = host if host is not None else (os.getenv("GH_HOST") or "github.com")
-    expected_host = (urlparse(raw_host).hostname if "://" in raw_host else urlparse("https://" + raw_host).hostname) or ""
-    actual_host = (parsed.hostname or "").lower()
-    expected_host = expected_host.lower()
-    if not expected_host or actual_host not in (expected_host, "api." + expected_host):
+    parsed, expected_host = receipt
+    if parsed.hostname not in (expected_host, "api." + expected_host):
         return False
     return bool(re.fullmatch(f"(/api/v3)?/repos/(?i:{re.escape(repo)})/{parent_kind}/{pr}", parsed.path))
 
 
 def valid_receipt_url(url, repo, pr, comment_id, mode, host=None):
-    if not isinstance(url, str):
+    receipt = parse_receipt(url, host)
+    if receipt is None:
         return False
-    try:
-        parsed = urlparse(url)
-    except ValueError:
-        return False
-    if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.params:
-        return False
-    raw_host = host if host is not None else (os.getenv("GH_HOST") or "github.com")
-    expected_host = (urlparse(raw_host).hostname if "://" in raw_host else urlparse("https://" + raw_host).hostname) or ""
-    actual_host = (parsed.hostname or "").lower()
-    expected_host = expected_host.lower()
-    if not expected_host:
-        return False
+    parsed, expected_host = receipt
     repo_pattern = f"(?i:{re.escape(repo)})"
     if re.fullmatch(f"/{repo_pattern}/pull/{pr}", parsed.path):
         prefix = "issuecomment-" if mode == "comment" else "discussion_r"
-        return actual_host == expected_host and parsed.fragment == f"{prefix}{comment_id}"
+        return parsed.hostname == expected_host and parsed.fragment == f"{prefix}{comment_id}"
     kind = "issues" if mode == "comment" else "pulls"
     if re.fullmatch(f"(/api/v3)?/repos/{repo_pattern}/{kind}/comments/{comment_id}", parsed.path):
-        return actual_host in (expected_host, "api." + expected_host)
+        return parsed.hostname in (expected_host, "api." + expected_host)
     return False
 
 
 def post(args, root, fields, path, body, record):
     result = api("post", "-X", "POST", post_path(args, root), "-F", "body=@" + path, *fields, record=record)
-    record["outcome"] = "posted"  # Even an incomplete receipt must prevent a retry.
     comment_id = result.get("id")
     url = result.get("html_url") or result.get("url")
     if re.fullmatch("[0-9]+", str(comment_id)):
@@ -442,7 +441,7 @@ def inspect_thread(args, snapshot, record):
     record["participant_count"] = len(comments)
     reason = unsafe_reason(comments, record["viewer"], complete)
     if args.resolve or args.resolve_only:
-        record["resolve_skipped_reason"] = record["resolve_skipped_reason"] or reason
+        record["resolve_skipped_reason"] = reason
     if not complete or (record["verified"] and not comments):
         prefix = "resolve skipped: " if (args.resolve or args.resolve_only) else "incomplete thread: "
         raise Stop("incomplete", prefix + reason, 1)
@@ -467,6 +466,9 @@ def run(args, record):
             thread, snapshot = find_thread(args)
             record["thread_id"] = thread
             comments = inspect_thread(args, snapshot, record)
+            if args.resolve and record["resolve_skipped_reason"]:
+                raise Stop("ineligible", f"nothing posted: {record['resolve_skipped_reason']}. Get the "
+                           "owner's approval of the exact text, then send it without --resolve", 1)
             root = str(comments[0].get("fullDatabaseId")) if comments else ""
             if re.fullmatch("[0-9]+", root):
                 record["root_id"] = root
@@ -499,8 +501,9 @@ def write_record(record):
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as log:
             log.write(json.dumps(record) + "\n")
-    except OSError:
-        pass
+    except OSError as error:
+        print(f"pr-thread-reply: the action log was not written ({error.strerror}). "
+              "The result is unchanged", file=sys.stderr)
 
 
 def main(argv):
