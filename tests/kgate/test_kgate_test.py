@@ -7,6 +7,7 @@ import datetime
 import fcntl
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -348,6 +349,26 @@ class Command(unittest.TestCase):
         self.assertEqual(proc.returncode, 143, rest)
         self.assertEqual(rest.splitlines()[-1], "kgate: DID NOT FINISH (neither a pass nor a fail): interrupted (SIGTERM)")
         self.assertNothingLeft()
+
+    def test_a_lost_connection_or_a_stop_on_the_cluster_never_reads_as_a_result(self):
+        """The test passes on the cluster, but kgate does not get the whole answer: the last line says how far it got, and no line says it ran."""
+        ran = re.compile(r"(?m)^kgate: ran ")
+        for env, words in (({"FAKE_DIE": "1"}, "DID NOT FINISH"), ({"FAKE_CUT_AFTER": "]: peak "}, "NO RESULT")):
+            with self.subTest(env):
+                code, _, err = self.ask("tests/x y/test_a.py", **env)
+                self.assertEqual(code, 69, err)
+                self.assertRegex(self.last(err), r"^kgate: %s \(neither a pass nor a fail\): " % words)
+                self.assertNotRegex(err, ran)
+                self.assertIsNone(self.records()[-1]["skipped"])
+        for line, words in (("]: running", "DID NOT FINISH"), ("]: peak ", "NO RESULT")):
+            with self.subTest(line):
+                proc = self.kgate_popen("test", "tests/x y/test_a.py", env={"KGATE_OUT": "", "FAKE_HOLD_AFTER": line})
+                self.addCleanup(lambda proc=proc: (proc.poll() is None and os.killpg(proc.pid, 9), proc.wait(), proc.stdout.close()))
+                self.assertTrue(any(line in shown for shown in proc.stdout), "it ended before the line came")
+                proc.send_signal(signal.SIGTERM)
+                rest = proc.communicate(timeout=30)[0]
+                self.assertEqual((proc.returncode, rest.splitlines()[-1]), (143, "kgate: %s (neither a pass nor a fail): interrupted (SIGTERM)" % words), rest)
+                self.assertNotRegex(rest, ran)
 
     def test_the_report_shows_the_days_hours_as_a_number(self):
         """You run `kgate report` and read how many processor hours agents used here that day, as a number."""

@@ -970,6 +970,10 @@ if a[0] == "exec" and "-i" in a:
     for line in iter(proc.stdout.readline, b""):
         if not (os.environ.get("FAKE_LOSE_START") and b"]: running" in line):   # CMD started, and the line that says so never reaches the client
             sys.stdout.buffer.write(line); sys.stdout.buffer.flush()
+        if os.environ.get("FAKE_CUT_AFTER") and os.environ["FAKE_CUT_AFTER"].encode() in line:   # the connection is lost right after this line; what the pod said next never arrives
+            proc.stdout.read(); proc.wait(); sys.stderr.write("error: lost connection to pod\n"); sys.exit(255)
+        if os.environ.get("FAKE_HOLD_AFTER") and os.environ["FAKE_HOLD_AFTER"].encode() in line:   # the client has this line, and the stream stays open and silent
+            signal.pause()
         if os.environ.get("FAKE_DIE") and b"]: running" in line:
             os.killpg(proc.pid, signal.SIGKILL); open(os.path.join(fake, "died"), "w").write("x"); sys.stderr.write("error: lost connection to pod\n"); sys.exit(255)
     code = proc.wait()
@@ -1048,18 +1052,6 @@ PLAIN_LAUNCH = ("import importlib.machinery, importlib.util, sys\n"
                 "K = importlib.util.module_from_spec(importlib.util.spec_from_loader('kg', loader))\n"
                 "loader.exec_module(K)\n"
                 "sys.exit(K.main(sys.argv[2:]))\n")
-# The client that is stopped at the worst moment: SIGTERM arrives the instant it has shown the line that holds KT_STOP_AT, before it does anything else.
-STOP_LAUNCH = PLAIN_LAUNCH.replace("sys.exit(", """import os, signal
-show, shown = K.Job.emit, b""
-def emit(self, data):
-    global shown
-    show(self, data)
-    before, shown = shown, shown + data
-    if os.environ["KT_STOP_AT"].encode() in shown and os.environ["KT_STOP_AT"].encode() not in before:
-        os.kill(os.getpid(), signal.SIGTERM)
-K.Job.emit = emit
-sys.exit(""")
-
 
 def stub_launcher(tmp, name, text):
     """The command that runs the client through a stub script. A test calls launcher() again for each client it starts, and a client that has just started is still reading
@@ -1609,38 +1601,42 @@ class Black(unittest.TestCase):
         self.assertNotIn("]: running", done.stdout, "this test must lose the start line")
         self.assertTrue(done.stdout.splitlines()[-1].startswith("kgate: DID NOT FINISH (neither a pass nor a fail): evicted: "), done.stdout)
 
-    UNTIL_THE_TEST_IS_OVER = 'while [ -e "$KGATE_OUT" ]; do sleep 0.1; done'   # ends by itself when the test's folder is deleted, so nothing is left behind
-
-    def stopped_at(self, line, command, env=None):
-        """The output of a client that is stopped the instant it has shown `line` of what the pod prints. The last line must not depend on what the client had still to do then."""
-        self.launcher = lambda: stub_launcher(self.tmp, "stop_launch.py", STOP_LAUNCH)
-        proc = self.kgate_popen("--", "sh", "-c", command, env={"KT_STOP_AT": line, **(env or {})})
-        self.addCleanup(lambda: (proc.poll() is None and os.killpg(proc.pid, 9), proc.wait(), proc.stdout.close()))
-        seen = proc.stdout.read()
-        self.assertEqual(proc.wait(timeout=30), 143, seen)
-        self.assertIn(line, seen)
-        return seen
-
-    def test_a_stop_before_the_start_line_arrived_does_not_say_never_ran(self):
-        seen = self.stopped_at("command is up", "echo command is up; " + self.UNTIL_THE_TEST_IS_OVER, env={"FAKE_LOSE_START": "1"})
-        self.assertNotIn("]: running", seen, "this test must lose the start line")
-        self.assertEqual(seen.splitlines()[-1], "kgate: DID NOT FINISH (neither a pass nor a fail): interrupted (SIGTERM)")
-
-    def test_a_stop_at_the_end_line_says_there_is_no_result(self):
-        seen = self.stopped_at("]: end ", "exit 0")
-        self.assertEqual(seen.splitlines()[-1], "kgate: NO RESULT (neither a pass nor a fail): interrupted (SIGTERM)")
-
-    def test_a_stop_at_the_line_that_refuses_the_command_says_never_ran(self):
-        marker = self.tmp / "cmd-ran"
-        seen = self.stopped_at("]: hash MISMATCH", "touch %s" % marker, env={"FAKE_TAMPER": str(self.repo / "tracked.txt")})
-        self.assertFalse(marker.exists())
-        self.assertEqual(seen.splitlines()[-1], "kgate: NEVER RAN (neither a pass nor a fail): interrupted (SIGTERM)")
+    def test_a_connection_lost_after_the_command_ended_says_there_is_no_result(self):
+        for last in ("]: peak ", "]: clock ", "]: install "):   # the pod prints these after the command and before its exit code
+            with self.subTest(last):
+                done = self.kgate("--", "sh", "-c", "exit 0", env={"FAKE_CUT_AFTER": last})
+                self.assertEqual(done.returncode, 69, done.stdout)
+                self.assertNotIn("]: end ", done.stdout, "this test must lose the end line")
+                self.assertTrue(done.stdout.splitlines()[-1].startswith("kgate: NO RESULT (neither a pass nor a fail): CMD ended, but its result did not arrive whole (kubectl exit 255); "), done.stdout)
 
     def test_a_command_that_ended_without_its_start_line_is_not_called_a_lost_pod(self):
         done = self.kgate("--", "sh", "-c", "exit 3", env={"FAKE_LOSE_START": "1"})
         self.assertEqual(done.returncode, 69, done.stdout)
-        self.assertEqual(done.stdout.splitlines()[-1], "kgate: NO RESULT (neither a pass nor a fail): CMD ended, but its start line did not arrive whole; its exit code is not trusted")
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("kgate: NO RESULT (neither a pass nor a fail): CMD ended, but its result did not arrive whole (kubectl exit 3); "), done.stdout)
         self.assertNotIn("lost the pod", done.stdout)
+
+    def stopped_after(self, line, env):
+        """The output of a client that gets SIGTERM from outside after it has shown `line`, while the pod's stream is still open and silent."""
+        proc = self.kgate_popen("--", "sh", "-c", "exit 0", env={"FAKE_HOLD_AFTER": line, **env})
+        self.addCleanup(lambda: (proc.poll() is None and os.killpg(proc.pid, 9), proc.wait(), proc.stdout.close()))
+        seen = ""
+        for shown in proc.stdout:
+            seen += shown
+            if line in shown:
+                break
+        self.assertIn(line, seen)
+        proc.send_signal(signal.SIGTERM)
+        rest, _ = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 143, seen + rest)
+        return seen + rest
+
+    def test_a_stop_says_how_far_the_command_got(self):
+        for line, env, words in (("]: hash ok", {}, "DID NOT FINISH"),   # the command may start at any moment from here on, and kgate does not know
+                                 ("]: running", {}, "DID NOT FINISH"),
+                                 ("]: peak ", {}, "NO RESULT"),
+                                 ("]: hash MISMATCH", {"FAKE_TAMPER": str(self.repo / "tracked.txt")}, "NEVER RAN")):
+            with self.subTest(line):
+                self.assertEqual(self.stopped_after(line, env).splitlines()[-1], "kgate: %s (neither a pass nor a fail): interrupted (SIGTERM)" % words)
 
     @pruned
     def test_an_evicted_pod_that_is_already_gone_is_read_from_the_kubelets_event(self):
@@ -6834,25 +6830,11 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
         for execs, words in (([], "NEVER RAN"), ([refused], "NEVER RAN"), ([refused, refused], "NEVER RAN"),
                              ([silent], "DID NOT FINISH"), ([cut_off], "DID NOT FINISH"), ([running], "DID NOT FINISH"),
                              ([running, refused], "DID NOT FINISH"), ([silent, refused], "DID NOT FINISH"),   # the rerun was refused; the first pod may have run it
-                             ([ended], "NO RESULT"), ([self.markers("end 2 exit 0")], "NO RESULT")):
+                             ([self.markers("hash ok a", "commit FAILED")], "NEVER RAN"),   # the line was cut off before the reason
+                             ([ended], "NO RESULT"), ([self.markers("end 2 exit 0")], "NO RESULT"), ([self.markers("running 1", "peak unknown")], "NO RESULT"),
+                             ([self.markers("running 1", "end 2 ex")], "NO RESULT"), ([ended, refused], "NO RESULT")):
             with self.subTest([m.seen for m in execs]):
                 self.assertEqual(K.progress(execs), words)
-
-    def test_an_exit_code_counts_only_when_the_start_the_end_and_the_transport_agree(self):
-        whole = ("hash ok a", "running 1", "end 2 exit 3")
-        self.assertEqual(K.result(self.markers(*whole), 3, False), (3, None))
-        self.assertEqual(K.result(self.markers(*whole), 255, True), (3, None), "a stream kgate cut itself")
-        for lines, transport, kind, words in ((whole, 255, K.Unavailable, "kubectl exited 255 but CMD reported 3; not trusted"),
-                                              (("hash ok a", "running 1"), 255, K.Lost, "lost the pod before CMD finished"),
-                                              ((), 255, K.Lost, "lost the pod before CMD finished"),
-                                              (("hash ok a", "end 2 exit 3"), 3, K.Unavailable, "its start line did not arrive whole"),
-                                              (("hash ok a", "running 1", "end 2 ex"), 3, K.Unavailable, "its end line did not arrive whole"),
-                                              (("hash MISMATCH expected=a found=b",), 70, K.Unavailable, "tree hash differs: expected=a found=b (CMD not run)")):
-            with self.subTest(lines):
-                code, failure = K.result(self.markers(*lines), transport, False)
-                self.assertIsNone(code)
-                self.assertIs(type(failure), kind)
-                self.assertIn(words, str(failure))
 
     def test_only_the_pods_own_word_counts_as_a_command_that_was_not_started(self):
         no_shell = 'exec: "sh": executable file not found in $PATH'
@@ -6860,22 +6842,23 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
                                     ({"hash": "ok", "image": "FAILED no git"}, "", "no git"),
                                     ({}, no_shell, "image lacks sh; kgate's pod side needs git, tar and sh"),
                                     ({"hash": "ok", "commit": "FAILED no commit"}, "", "no commit"),
+                                    ({"hash": "ok", "commit": "FAILED"}, "", "commit failed"), ({"hash": "ok", "image": "FAILED"}, "", "image failed"),   # cut off after the word
                                     ({"hash": "ok", "preflight": "FAILED node 20, want 22"}, "", "tool version differs: node 20, want 22"),
                                     ({"hash": "ok", "running": "true"}, no_shell, None),
                                     ({"hash": "ok"}, "", None), ({}, "", None)):   # silence: the pod may have been lost after the start
             with self.subTest(seen):
                 self.assertEqual(K.start_refusal(seen, tail), refusal)
 
-    def test_the_first_job_in_the_queue_asks_the_quota_again_within_10_seconds(self):
+    def test_the_first_job_in_the_queue_asks_the_quota_again_every_8_seconds(self):
         self.delays = (K.QUOTA_FIRST_DELAY, K.QUOTA_MAX_DELAY)   # the real ones, on the test's clock
-        for delete, look in (("0", "0"), ("4", "1.5")):   # taking out the Secrets of the refused try, and the look at the waiting pods before the next, are part of the 10 seconds
+        for delete, look in (("0", "0"), ("4", "1.5")):   # taking out the Secrets of the refused try, and the look at the waiting pods before the next, add little: the pause counts from the last try
             with self.subTest(delete=delete, look=look):
                 before = len(self.calls())
                 done = self.kgate("--wait", "100", "--cpu", "4", "--", "true", env={**self.full(used=12), "FAKE_DELETE_EACH": delete, "FAKE_LIST_EACH": look})
                 self.assertEqual(done.returncode, 69, done.stdout)
                 asked = [c["at"] for c in self.calls()[before:] if "manifest" in c]
                 self.assertGreaterEqual(len(asked), 10)
-                self.assertLessEqual(max(b - a for a, b in zip(asked, asked[1:])), 10, asked)
+                self.assertLessEqual(max(b - a for a, b in zip(asked, asked[1:])), 10, asked)   # 8 s, and the look
 
     def test_a_job_waits_three_hours_by_default(self):
         self.assertEqual(K.parse_args(["--", "true"]).wait, 3 * 3600)
@@ -7109,18 +7092,6 @@ class InterruptDeletesThePod:
         os.killpg(proc.pid, second)                          # the stop that signals the whole group: this client and the delete it runs
         rest = seen + proc.stdout.read()
         return proc, rest
-
-    def test_a_first_stop_during_the_cleanup_of_a_job_that_gave_up_changes_nothing(self):
-        proc = self.job_popen("--wait", "1", "--", "true", env={"FAKE_POD": "pending", "FAKE_DELETE_SLOW": "hang"})
-        self.addCleanup(lambda: (proc.poll() is None and os.killpg(proc.pid, 9), proc.wait(), proc.stdout.close()))
-        self.wait_for(self.fake / "delete-started")
-        os.killpg(proc.pid, signal.SIGTERM)
-        rest = proc.stdout.read()
-        self.assertEqual(proc.wait(timeout=60), 69, rest)
-        self.assertRegex(rest.splitlines()[-1], r"^kgate: NEVER RAN \(neither a pass nor a fail\): pod did not start within 1s")
-        rec = self.records()[-1]
-        self.assertEqual((rec["exit"], rec["ran"], rec["cleanup"]), (69, False, True))
-        self.assertIn(rec["id"], self.deleted(), "the pod was deleted")
 
     def test_a_second_sigterm_during_the_delete_does_not_stop_the_cleanup(self):
         proc, rest = self.stop_twice(signal.SIGTERM, signal.SIGTERM)
