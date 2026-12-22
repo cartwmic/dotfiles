@@ -297,13 +297,16 @@ def compare_parity(manifest, profile, expected, actual, skills, seats):
 
 CLAUDE = "claudeAgent"
 CHAT = "seat-homelab-chat"
+SCOUT = "seat-scout"
+SCOUT_DENIES = ("Edit", "Write", "NotebookEdit", "CronCreate", "CronDelete",
+                "ScheduleWakeup", "SendMessage", "mcp__t3-code")
 JUDGE = "claude-judge"
 FIZZY = "CLAUDE_CODE_FIZZY_GROVE"
 ADVISOR_OFF = "CLAUDE_CODE_DISABLE_ADVISOR_TOOL"
 PROVIDERS = ".t3/userdata/settings.json"
 MODELS = ".config/agent-harness/seat-models.json"
 ACTIVE = ("main", "lead", "builder", "computer", "scout", "coordinator")
-RETIRED = {"seat-lead", "seat-builder", "seat-reviewer", "seat-scout", "seat-computer",
+RETIRED = {"seat-lead", "seat-builder", "seat-reviewer", "seat-computer",
            "seat-planner", "seat-lead-codex", "seat-builder-codex"}
 ADAPTERS = ("agy-seat-", "pi-seat-", "codex-seat-", "cursor-seat-")
 
@@ -355,9 +358,10 @@ def check_bindings(check, models, instances, defaults):
         target = mapping(entry).get("instanceId")
         target = target if isinstance(target, str) else None
         instance = instances.get(target, {})
-        if label == "coordinator":
-            valid = target == "coordinator" and instance.get("driver") == CLAUDE
-            detail = "expected the enabled coordinator instance"
+        if label in ("coordinator", "scout"):
+            required = SCOUT if label == "scout" else "coordinator"
+            valid = target == required and instance.get("driver") == CLAUDE
+            detail = f"expected the enabled {required} instance"
         else:
             valid = target in defaults and instance.get("driver") == target
             detail = "expected an enabled default instance matching its driver"
@@ -396,7 +400,17 @@ def check_homelab(check, fleet, instance, settings, servers):
     check(strings(allow) and any(tool.strip() for tool in allow), CHAT, "permissions.allow")
 
 
-def compare_t3_instances(profile, home, instances, models, coordinator, chat, servers, *, linux):
+def check_scout(check, fleet, instance, settings):
+    paths = launch_options(instance["args"]).get("--settings")
+    if paths != [str(fleet / "seat-scout.json")] or settings is None:
+        check(False, SCOUT, "--settings", "expected the installed seat-scout.json")
+        return
+    deny = mapping(settings.get("permissions")).get("deny")
+    for tool in SCOUT_DENIES:
+        check(strings(deny) and tool in deny, SCOUT, "permissions.deny." + tool, "required denial missing")
+
+
+def compare_t3_instances(profile, home, instances, models, coordinator, chat, servers, *, scout, linux):
     """Compare installed snapshots only. Diagnostics use fixed names, never observed values."""
     failures = []
     if profile == WORK:
@@ -413,6 +427,7 @@ def compare_t3_instances(profile, home, instances, models, coordinator, chat, se
     check_bindings(check, models, instances, defaults)
     required = {name: name for name in sorted(defaults)}
     required["coordinator"] = CLAUDE
+    required[SCOUT] = CLAUDE
     if linux:
         required[CHAT] = CLAUDE
     if desktop_linux:
@@ -438,6 +453,8 @@ def compare_t3_instances(profile, home, instances, models, coordinator, chat, se
         if key == "coordinator":
             check(inst["name"] == "Claude (coordinator)", key, "displayName")
             check(coordinator is not None, key, "--settings", "expected one readable settings file")
+        elif key == SCOUT:
+            check_scout(check, fleet, inst, scout)
         elif key == CHAT:
             check_homelab(check, fleet, inst, chat, servers)
         elif key == JUDGE:
@@ -605,7 +622,8 @@ def inspect_t3(home, profile, deployment, required, row):
     mcp = mapping(json_object(fleet / "mcp-homelab-chat.json")) if linux else {}
     row["t3_checked"] = True
     row["failures"].extend(compare_t3_instances(profile, home, instances, models, coordinator_settings(instances),
-                                               chat, mapping(mcp.get("mcpServers")), linux=linux))
+                                               chat, mapping(mcp.get("mcpServers")),
+                                               scout=json_object(fleet / "seat-scout.json"), linux=linux))
 
 
 def check_support(source, home, profile, execute):
