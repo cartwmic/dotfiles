@@ -1,4 +1,4 @@
-"""Installation parity. Run with python3 -m unittest discover -s tests/harness-parity -v."""
+"""Installed files, wiring and settings. Run with python3 -m unittest discover -s tests/harness-parity -v."""
 import hashlib
 import json
 import os
@@ -75,6 +75,13 @@ class Core(unittest.TestCase):
     def test_duplicate_rule(self):
         self.actual["claude-worker"] += RULE
         self.fault("instruction", "claude-worker")
+
+    def test_only_guards_wired_somewhere_are_required_everywhere(self):
+        table = {"claude": set(), "pi": set()}
+        self.assertEqual(list(hp.guard_failures(WORK, table)), [])
+        table["pi"].add("browse-only")
+        self.assertEqual([(f["harness"], f["item"]) for f in hp.guard_failures(WORK, table)],
+                         [("claude", "browse-only")])
 
     def test_personal_leak_after_work_rule(self):
         self.fixture(WORK)
@@ -310,10 +317,44 @@ class Home:
                    AGENT_HARNESS_GENERATED_ROOT=str(share / "generated"),
                    AGENT_HARNESS_EXTERNAL_ROOT=str(share / "external-skills"))
         self.run(["sh", self.source / "dot_local/user_scripts/executable_apply_harness_config.sh", action], env=env)
+        self.install_hooks()
 
-    def live(self, log, *flags):
+    def install_hooks(self):
+        files = hp.hook_files(self.source, self.profile, self.spec["variants"])
+        modifiers = [(src, dest) for name, (src, dest) in hp.HOOK_MODIFIERS.items()
+                     if name == "claude" or name in self.spec["variants"]]
+        templates = [str(p) for p in files if p.suffix == ".tmpl"] + [src for src, _ in modifiers]
+        rendered = dict(zip(templates, self.templates(templates), strict=True))
+        for src, dest in files.items():
+            path = self.home / dest
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if src.suffix == ".tmpl":
+                path.write_text(rendered[str(src)])
+            else:
+                shutil.copyfile(self.source / src, path)
+            if src.name.startswith("executable_"):
+                path.chmod(0o700)
+        for src, dest in modifiers:
+            modifier = self.home / "modify.sh"
+            modifier.write_text(rendered[src])
+            path = self.home / dest
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(self.run(["sh", modifier], "{}"))
+            if dest == ".codex/hooks.json":
+                self.trust_codex(path)
+
+    def trust_codex(self, path):
+        config = path.with_name("config.toml")
+        with config.open("w") as stream:
+            for event, groups in json.loads(path.read_bytes())["hooks"].items():
+                name = {"PreToolUse": "pre_tool_use", "Stop": "stop"}[event]
+                for i, group in enumerate(groups):
+                    for j, _ in enumerate(group["hooks"]):
+                        stream.write(f'[hooks.state."{path}:{name}:{i}:{j}"]\ntrusted_hash = "sha256:fixture"\n')
+
+    def live(self, log, *flags, as_json=True):
         return subprocess.run([sys.executable, SCRIPT, "--live", "--home", self.home, "--source", self.source,
-                               "--log", log, "--json", *flags], env=self.env, cwd=self.home, text=True,
+                               "--log", log, *(["--json"] if as_json else []), *flags], env=self.env, cwd=self.home, text=True,
                               capture_output=True, timeout=10)
 
 
@@ -554,9 +595,13 @@ class Installation(unittest.TestCase):
     def private_source(cls, name):
         # Copy just the inputs of these renders. Managed-destination checks always use the full tree.
         root = cls.root / name
-        for directory in (".chezmoitemplates", hp.SOURCE / "canonical", hp.SOURCE / "seats"):
+        for directory in (".chezmoitemplates", hp.SOURCE / "canonical", hp.SOURCE / "seats",
+                          hp.SOURCE / "hooks", "dot_cursor/hooks",
+                          *(hp.PI_EXTENSIONS / name for name in (*hp.GUARDS, "lead-turn-end"))):
             shutil.copytree(cls.offline / directory, root / directory)
         for file in (*WRAPPERS.values(), ".chezmoidata.toml", source_tree.EXTERNALS,
+                     *(src for src, _ in hp.HOOK_MODIFIERS.values()), "dot_local/bin/executable_agent-check",
+                     "dot_claude/fleet/seat-scout.json.tmpl", "dot_claude/fleet/seat-homelab-chat.json.tmpl",
                      "dot_local/user_scripts/executable_apply_harness_config.sh"):
             (root / file).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(cls.offline / file, root / file)
@@ -577,6 +622,14 @@ class Installation(unittest.TestCase):
                                               "tests/cursor/test_parity.py", "tests/antigravity/test_parity.py"}))
             self.assertEqual({name for name, path in M["outputs"].items() if path in paths},
                              set(home.spec["variants"]))
+            hook_files = hp.hook_files(self.offline, profile, home.spec["variants"])
+            expected = {str(p) for p in hook_files.values()}
+            all_files = hp.hook_files(self.offline, "personal", M["profiles"]["personal"]["variants"])
+            self.assertEqual(expected, paths.intersection(map(str, all_files.values())))
+            self.assertEqual({p for p in paths if p.startswith((".local/share/agent-harness/hooks/", ".cursor/hooks/"))},
+                             {p for p in expected if p.startswith((".local/share/agent-harness/hooks/", ".cursor/hooks/"))})
+            for harness, (_, dest) in hp.HOOK_MODIFIERS.items():
+                self.assertEqual(dest in paths, harness == "claude" or harness in home.spec["variants"])
             self.assertIn("20_apply_harness_config.sh", paths)
             self.assertEqual("21_link_skills_and_refresh_seat_files.sh" in paths, profile != POD)
             skills = {Path(p).parent.name for p in paths if p.startswith(str(hp.SHARE / "canonical/skills") + "/")
@@ -647,7 +700,10 @@ class Installation(unittest.TestCase):
         self.assertEqual(row["outcome"], ("pass", "fail", "error")[code])
         self.assertEqual(set(row), {"ts", "id", "mode", "profile", "source_rev", "checked_variants",
                                     "skipped_variants", "skills_digest", "briefs_digest", "outcome",
-                                    "failures", "duration_ms", "t3_checked"})
+                                    "failures", "duration_ms", "t3_checked", "known_limit"})
+        self.assertEqual(row["known_limit"], hp.KNOWN_LIMIT)
+        for word in ("Antigravity", "run_command", "browse-only", "artifact vouch", "MCP calls", "file writes"):
+            self.assertIn(word, row["known_limit"])
         self.assertFalse(row["t3_checked"])
         return row
 
@@ -674,6 +730,92 @@ class Installation(unittest.TestCase):
 
         with ThreadPoolExecutor(4) as pool:
             list(pool.map(verify, self.homes))
+
+    def test_text_reports_the_same_limit_on_pass_and_failure(self):
+        home = self.homes["personal", "skills"]
+        log = home.home / "text.jsonl"
+        for code, flags in ((0, []), (1, ["--require-t3"])):
+            result = home.live(log, *flags, as_json=False)
+            self.assertEqual(result.returncode, code, result.stderr)
+            row = json.loads(log.read_text().splitlines()[-1])
+            self.assertEqual(row["known_limit"], hp.KNOWN_LIMIT)
+            self.assertIn(row["known_limit"], result.stdout)
+            self.assertEqual(bool(row["failures"]), bool(code))
+
+    def test_guard_missing_even_when_installer_agrees(self):
+        source = self.private_source("no-browse")
+        modifier = source / "dot_cursor/modify_hooks.json.tmpl"
+        modifier.write_text(modifier.read_text().replace("| add_browse_guard", ""))
+        fixture = self.scratch_home(source=source)
+        fixture.install("skills")
+        row = self.check_live(fixture, 1)
+        self.assertEqual([(f["kind"], f["harness"], f["item"]) for f in row["failures"]],
+                         [("guard", "cursor", "browse-only")])
+
+    def test_user_hooks_are_preserved_without_running_them(self):
+        home = self.homes["personal", "skills"]
+        path = home.home / ".claude/settings.json"
+        self.addCleanup(path.write_bytes, path.read_bytes())
+        doc = json.loads(path.read_bytes())
+        marker = home.home / "hidden-command"
+        doc["hooks"]["PreToolUse"].append({"hooks": [{"type": "command", "command": f"touch {marker}"}]})
+        doc["env"] = {"TOKEN": "hidden-token"}
+        data = json.dumps(doc).encode()
+        path.write_bytes(data)
+        self.assertEqual(self.check_live(home, 0)["failures"], [])
+        self.assertEqual(path.read_bytes(), data)
+        self.assertFalse(marker.exists())
+
+    def test_removed_stale_and_changed_hooks(self):
+        home = self.homes["personal", "skills"]
+        for name in (".gemini/config/hooks.json", ".cursor/hooks.json", ".codex/hooks.json"):
+            path = home.home / name
+            self.addCleanup(path.write_bytes, path.read_bytes())
+            doc = json.loads(path.read_bytes())
+            if name.startswith(".gemini"):
+                del doc["agent-check-stop"]
+            elif name.startswith(".cursor"):
+                doc["hooks"]["preToolUse"].append({"command": "hidden-/hooks/comment_sync_adapter.py"})
+            else:
+                doc["hooks"]["PreToolUse"][0]["matcher"] = "hidden-matcher"
+            path.write_text(json.dumps(doc))
+        row = self.check_live(home, 1)
+        self.assertNotIn("hidden-", json.dumps(row))
+        failures = {(f["kind"], f["harness"], f["item"]) for f in row["failures"]}
+        self.assertIn(("guard", "gemini", "agent-check"), failures)
+        for name in ("gemini", "cursor", "codex"):
+            self.assertIn(("hooks", name, "wiring"), failures)
+
+    def test_script_and_pi_extension_drift(self):
+        home = self.homes["personal", "skills"]
+        files = [".pi/agent/extensions/browse-only/index.ts", ".local/share/agent-harness/hooks/bash_rules.py",
+                 ".cursor/hooks/shell_guard.py", ".pi/agent/extensions/lead-turn-end/config.json"]
+        for name in files:
+            path = home.home / name
+            self.addCleanup(path.write_bytes, path.read_bytes())
+            path.write_text("hidden-content")
+        row = self.check_live(home, 1)
+        self.assertNotIn("hidden-", json.dumps(row))
+        self.assertEqual({f["item"] for f in row["failures"] if f["kind"] == "hook-file"}, set(files))
+        self.assertIn(("pi", "browse-only"), [(f["harness"], f["item"]) for f in row["failures"]])
+
+    def test_codex_trust_is_at_the_installed_position(self):
+        home = self.homes[WORK, "skills"]
+        path = home.home / ".codex/hooks.json"
+        config = path.with_name("config.toml")
+        self.addCleanup(path.write_bytes, path.read_bytes())
+        self.addCleanup(config.write_bytes, config.read_bytes())
+        doc = json.loads(path.read_bytes())
+        doc["hooks"]["PreToolUse"].insert(0, {"hooks": [{"type": "command", "command": "hidden-command"}]})
+        path.write_text(json.dumps(doc))
+        row = self.check_live(home, 1)
+        self.assertEqual([(f["kind"], f["item"]) for f in row["failures"]], [("hook-trust", "PreToolUse")])
+        data = config.read_text().replace(":0:0", ":1:0")
+        config.write_text('token = "hidden-value"\n' + data)
+        result = home.live(home.home / "trust.jsonl")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("hidden-", result.stdout + result.stderr + json.dumps(row))
+
 
     def test_live_named_fault_and_no_body_in_log(self):
         home = self.homes["personal", "skills"]
@@ -742,9 +884,29 @@ class Installation(unittest.TestCase):
         (fixture.home / hp.PROVIDERS).write_text(json.dumps({"providerInstances": providers}))
         self.assertEqual(check(1), [(SCOUT, "--settings")])
 
+    def test_installed_seat_settings_must_match_the_full_policy(self):
+        fixture, _ = self.t3_home()
+        fleet = fixture.home / ".claude/fleet"
+        seats = [SCOUT, CHAT] if sys.platform.startswith("linux") else [SCOUT]
+        for name in seats:
+            path = fleet / (name + ".json")
+            policy = json.loads(path.read_bytes())
+            policy["permissions"]["allow"] = ["*"]
+            if name == CHAT:
+                policy["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = "true"
+            path.write_text(json.dumps(policy))
+        result = fixture.live(fixture.home / "policies.jsonl")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual([(f["harness"], f["item"]) for f in json.loads(result.stdout)["failures"]],
+                         [(name, "settings") for name in seats])
+
+
     def test_removing_builder_and_scout_briefs_keeps_their_model_rows(self):
         fixture, _ = self.t3_home()
         fixture.source = self.private_source("reduced-roster")
+        # The retained scout policy now stands on its own, independent of the removed playbook.
+        (fixture.source / "dot_claude/fleet/seat-scout.json.tmpl").write_bytes(
+            (fixture.home / ".claude/fleet/seat-scout.json").read_bytes())
         models = json.loads((fixture.home / hp.MODELS).read_bytes())
         self.assertTrue({"builder", "scout"} <= models.keys())
         source = fixture.source / hp.SOURCE / "seats"

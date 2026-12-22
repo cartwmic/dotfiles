@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Read-only installation parity. Never starts an agent or runs an apply script.
+"""Check installed files, hook wiring and settings. Never starts an agent or runs an apply script.
 
 The pure checks take relative source inventories and snapshots of installed files.
 They return failures with kind/profile/harness/item/detail, never file contents.
+Every difference we detect in those files, wiring or settings goes in failures, so an empty list means none was found.
 --live appends one record to harness-parity.jsonl. Exit 0/1/2 = pass/drift/error.
 """
 import argparse
@@ -12,7 +13,9 @@ import os
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
+import tomllib
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -26,6 +29,8 @@ POINTER = "~/.local/share/agent-harness/seats/<seat>.md"
 MARKER = "antigravity-exclude.txt"
 WORK = "axon-work-computer"
 POD = "personal-pod"
+KNOWN_LIMIT = ("Antigravity exposes only run_command to these guards. Its browse-only and artifact "
+               "vouch guards cannot see MCP calls or file writes.")
 OUTPUTS = {
     "claude-main": ".claude/CLAUDE.md",
     "claude-worker": ".claude/fleet/worker/CLAUDE.md",
@@ -527,7 +532,7 @@ def coordinator_settings(instances):
     return None
 
 
-def inspect_t3(home, profile, deployment, required, row):
+def inspect_t3(home, profile, deployment, required, row, execute):
     if profile == WORK or deployment["profile"] == WORK:
         return
     paths = (home / PROVIDERS, home / MODELS)
@@ -545,22 +550,34 @@ def inspect_t3(home, profile, deployment, required, row):
     fleet = home / ".claude/fleet"
     chat = mapping(json_object(fleet / "seat-homelab-chat.json")) if linux else {}
     mcp = mapping(json_object(fleet / "mcp-homelab-chat.json")) if linux else {}
+    scout = json_object(fleet / "seat-scout.json")
     row["t3_checked"] = True
     row["failures"].extend(compare_t3_instances(profile, home, instances, models, coordinator_settings(instances),
                                                chat, mapping(mcp.get("mcpServers")),
-                                               scout=json_object(fleet / "seat-scout.json"), linux=linux))
+                                               scout=scout, linux=linux))
+    installed = {SCOUT: scout}
+    if linux:
+        installed[CHAT] = chat
+    # Keep the more specific diagnostics above for missing files, flags and write locks.
+    paths = {f"dot_claude/fleet/{key}.json.tmpl": key for key in installed
+             if not any(f["harness"] == key for f in row["failures"])}
+    for path, text in render_files(paths, execute).items():
+        key = paths[path]
+        if installed[key] != json.loads(text):
+            row["failures"].append(failure("t3", profile, key, "settings", "installed policy differs from source"))
+
+
+def render_files(paths, execute):
+    request = "".join('{{ includeTemplate ' + json.dumps(str(p)) + ' . | toJson }}\n' for p in paths)
+    return dict(zip(paths, map(json.loads, execute(request).splitlines()), strict=True)) if request else {}
 
 
 def check_skill_files(source, home, profile, files, execute):
     """Render templates together, then compare each skill and its supporting files byte for byte."""
     excluded = HARNESS_MANIFEST["profiles"][profile]["excluded_skills"]
     paths = [Path(name) for name in sorted(files) if name.partition("/")[0] not in excluded]
-    templates = [p for p in paths if p.suffix == ".tmpl"]
     folder = Path("canonical/skills")
-    request = "".join('{{ includeTemplate ' + json.dumps(str(SOURCE / folder / p)) + ' . | toJson }}\n'
-                      for p in templates)
-    rendered = map(json.loads, execute(request).splitlines()) if templates else []
-    contents = dict(zip(templates, rendered, strict=True))
+    contents = render_files([SOURCE / folder / p for p in paths if p.suffix == ".tmpl"], execute)
     expected_files = set()
     for path in paths:
         dest = path.with_name(path.name.removeprefix("executable_").removesuffix(".tmpl"))
@@ -569,7 +586,8 @@ def check_skill_files(source, home, profile, files, execute):
         if actual is None and dest.parts[1:] == ("SKILL.md",):
             # Each consuming root already reports its missing or unreadable entry point.
             continue
-        expected = contents[path].encode() if path in contents else (source / SOURCE / folder / path).read_bytes()
+        src = SOURCE / folder / path
+        expected = contents[src].encode() if src in contents else (source / src).read_bytes()
         if actual != expected:
             yield failure("skill-file", profile, "canonical", str(dest), "missing or different installed bytes")
 
@@ -577,6 +595,166 @@ def check_skill_files(source, home, profile, files, execute):
         for file in sorted(bundle_files(home / SHARE / folder / name)):
             if f"{name}/{file}" not in expected_files:
                 yield failure("stale-file", profile, "canonical", f"{name}/{file}", "removed from skill source")
+
+
+HOOK_MODIFIERS = {
+    "claude": ("dot_claude/modify_settings.json.tmpl", ".claude/settings.json"),
+    "codex": ("dot_codex/modify_hooks.json.tmpl", ".codex/hooks.json"),
+    "cursor": ("dot_cursor/modify_hooks.json.tmpl", ".cursor/hooks.json"),
+    "gemini": ("dot_gemini/config/modify_hooks.json.tmpl", ".gemini/config/hooks.json"),
+}
+# Lead turn-end belongs to a role, so check its installation but never require it across defaults.
+# Pi extension -> (event, script names in the other harnesses' managed commands).
+GUARDS = {
+    "refuse-pattern-kill": ("pretooluse", ("refuse_pattern_kill.py", "shell_guard.py", "antigravity_guard.py")),
+    "browse-only": ("pretooluse", ("browse_only_hook.py", "browse_only_guard.py", "browse_only_antigravity.py")),
+    "shartifact-vouch": ("pretooluse", ("shartifact_vouch_gate.py", "vouch_adapter.py")),
+    "agent-check": ("stop", ("bin/agent-check", "cursor_agent_check.py", "antigravity_agent_check.py")),
+}
+PI_EXTENSIONS = Path("dot_pi/private_agent/extensions")
+
+
+def hook_files(source, profile, variants):
+    """Source -> installed path. The profile gates are checked against chezmoi managed."""
+    files = {}
+    excluded = set()
+    if "gemini" not in variants:
+        excluded.update(("antigravity_guard.py", "browse_only_antigravity.py", "antigravity_agent_check.py"))
+    if profile == WORK:
+        excluded.update(("pr_plane_key.py", "shartifact_vouch_gate.py", "vouch_adapter.py"))
+    if profile in (WORK, POD):
+        excluded.add("cursor_agent_check.py")
+    for name in sorted(bundle_files(source / SOURCE / "hooks")):
+        dest = name.removeprefix("executable_").removesuffix(".tmpl")
+        if dest not in excluded:
+            files[SOURCE / "hooks" / name] = SHARE / "hooks" / dest
+    if "cursor" in variants:
+        for path in sorted((source / "dot_cursor/hooks").glob("executable_*.py")):
+            files[path.relative_to(source)] = Path(".cursor/hooks") / path.name.removeprefix("executable_")
+    if profile != WORK:
+        files[Path("dot_local/bin/executable_agent-check")] = Path(".local/bin/agent-check")
+    for extension in (*GUARDS, "lead-turn-end"):
+        if profile == WORK and extension in ("agent-check", "shartifact-vouch"):
+            continue
+        for name in ("index.ts", "config.json.tmpl") if extension == "lead-turn-end" else ("index.ts",):
+            files[PI_EXTENSIONS / extension / name] = Path(".pi/agent/extensions") / extension / name.removesuffix(".tmpl")
+    return files
+
+
+def modify_hooks(script, installed):
+    """Run only the repository's JSON transformer in scratch space. Never run installed commands."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "modify.sh"
+        path.write_text(script)
+        env = dict(HOME=tmp, TMPDIR=tmp, PATH=os.environ["PATH"])
+        result = subprocess.run(["sh", path], input=json.dumps(installed).encode(), capture_output=True,
+                                cwd=tmp, env=env, timeout=10, check=True)
+        return json.loads(result.stdout)
+
+
+def hook_groups(harness, doc):
+    if harness == "gemini":
+        # Antigravity owns whole named entries, including their enabled flags.
+        return {name: [entry] for name, entry in doc.items()}
+    return mapping(doc.get("hooks"))
+
+
+def normalized(groups):
+    # Installers can move a user's group past our groups without changing any wiring.
+    return {event: sorted(json.dumps(g, sort_keys=True) for g in entries)
+            for event, entries in groups.items() if isinstance(entries, list) and entries}
+
+
+def codex_trust(home):
+    # Codex computes the hashes itself. Check for trust records in place, never start its server.
+    try:
+        with (home / ".codex/config.toml").open("rb") as stream:
+            state = mapping(mapping(tomllib.load(stream).get("hooks")).get("state"))
+    except (OSError, ValueError):
+        return set()
+    return {key for key, entry in state.items() if isinstance(mapping(entry).get("trusted_hash"), str)
+            and entry["trusted_hash"].strip()}
+
+
+def commands(harness, event, group):
+    if harness == "gemini":
+        if group.get("enabled") is True:
+            for key in ("PreToolUse", "Stop"):
+                for entry in group.get(key, []):
+                    yield from commands("nested", key, entry)
+        return
+    for handler in group.get("hooks", [group]):
+        yield event.lower(), handler.get("command", "")
+
+
+def check_wiring(home, profile, harness, script, scripts, guards):
+    path = home / HOOK_MODIFIERS[harness][1]
+    doc = json_object(path)
+    if doc is None or doc.get("disableAllHooks"):
+        yield failure("hooks", profile, harness, "wiring", "missing, unreadable or disabled")
+        return
+    # The empty install supplies exact matchers and commands. Replaying over the installed
+    # entries catches obsolete hooks removed by the installer, while preserving user additions.
+    hooks = doc if harness == "gemini" else {"hooks": doc.get("hooks", {})}
+    expected = hook_groups(harness, modify_hooks(script, {}))
+    if not expected:
+        raise ValueError("empty hook render")
+    actual = hook_groups(harness, hooks)
+    try:
+        updated = hook_groups(harness, modify_hooks(script, hooks))
+    except subprocess.CalledProcessError:
+        yield failure("hooks", profile, harness, "wiring", "invalid installed hooks")
+        return
+    drift = normalized(updated) != normalized(actual)
+    trust = codex_trust(home) if harness == "codex" else set()
+    for event, groups in expected.items():
+        entries = actual.get(event)
+        for group in groups:
+            if not isinstance(entries, list) or entries.count(group) != 1:
+                drift = True
+                continue
+            if harness == "codex":
+                name = {"PreToolUse": "pre_tool_use", "Stop": "stop"}[event]
+                for index in range(len(group["hooks"])):
+                    if f"{path}:{name}:{entries.index(group)}:{index}" not in trust:
+                        yield failure("hook-trust", profile, harness, event, "missing Codex trust entry")
+            for action, command in commands(harness, event, group):
+                for guard, (target, markers) in GUARDS.items():
+                    if action == target and any("/" + name in command and Path(name).name in scripts
+                                                for name in markers):
+                        guards.add(guard)
+    if drift:
+        yield failure("hooks", profile, harness, "wiring", "managed hooks missing, stale or changed")
+
+
+def guard_failures(profile, table):
+    required = set().union(*table.values())
+    for harness, guards in table.items():
+        for guard in sorted(required - guards):
+            yield failure("guard", profile, harness, guard, "missing guard installed on another default")
+
+
+def check_hooks(source, home, profile, variants, execute):
+    files = hook_files(source, profile, variants)
+    modifiers = {name: src for name, (src, _) in HOOK_MODIFIERS.items()
+                 if name == "claude" or name in variants}
+    rendered = render_files([*modifiers.values(), *(p for p in files if p.suffix == ".tmpl")], execute)
+    table = {"pi": set()}
+    scripts = set()
+    for src, dest in files.items():
+        expected = rendered[src].encode() if src in rendered else (source / src).read_bytes()
+        executable = src.name.startswith("executable_")
+        if read_bytes(home / dest) != expected or (executable and not os.access(home / dest, os.X_OK)):
+            yield failure("hook-file", profile, "pi" if PI_EXTENSIONS in src.parents else "hooks",
+                          str(dest), "missing, changed or not executable")
+        elif PI_EXTENSIONS in src.parents and src.parent.name in GUARDS:
+            table["pi"].add(src.parent.name)
+        else:
+            scripts.add(dest.name)
+    for harness, src in modifiers.items():
+        table[harness] = set()
+        yield from check_wiring(home, profile, harness, rendered[src], scripts, table[harness])
+    yield from guard_failures(profile, table)
 
 
 def digest(pairs):
@@ -624,11 +802,12 @@ def inspect_installation(args, row):
                                     for name, data in seats.installed.items() if data is not None),
                failures=compare_parity(manifest, profile, expected, actual, skills, seats))
     row["failures"].extend(check_skill_files(source, home, profile, listings["skill_files"], execute))
-    inspect_t3(home, profile, deployment, args.require_t3, row)
+    row["failures"].extend(check_hooks(source, home, profile, variants, execute))
+    inspect_t3(home, profile, deployment, args.require_t3, row, execute)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Check installed instructions, skill links, briefs and T3 settings.")
+    parser = argparse.ArgumentParser(description="Check installed instructions, skills, briefs, hooks and T3 settings.")
     parser.add_argument("--require-t3", action="store_true", help="fail if personal T3 inputs are absent")
     parser.add_argument("--live", action="store_true", required=True, help="read installed files without applying")
     parser.add_argument("--home", type=Path, default=Path.home())
@@ -642,7 +821,8 @@ def main():
     started = time.monotonic()
     row = dict(ts=datetime.now(timezone.utc).isoformat(), id=uuid.uuid4().hex, mode="live",
                profile=args.profile, source_rev=None, checked_variants=[], skipped_variants={},
-               skills_digest=digest([]), briefs_digest=digest([]), failures=[], t3_checked=False)
+               skills_digest=digest([]), briefs_digest=digest([]), failures=[], t3_checked=False,
+               known_limit=KNOWN_LIMIT)
     try:
         inspect_installation(args, row)
         code = int(bool(row["failures"]))
@@ -664,6 +844,7 @@ def main():
         print(line)
     else:
         print(f"Installation only ({row['profile']}): {row['outcome']}")
+        print(f"Known limit: {KNOWN_LIMIT}")
         for problem in row["failures"]:
             print("{harness} {item} ({kind}): {detail}".format(**problem))
     return code
