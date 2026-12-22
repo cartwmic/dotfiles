@@ -693,19 +693,22 @@ def flags_then_api(args):
     """The arguments `api` gets in `gh <flags> api ...`, the leading flags first, as gh passes them on; None for another call. gh skips the flags before the group: one
     without `=` takes the next word with it, except `--help` and a cluster of switches."""
     i = 0
-    while i < len(args) and args[i].startswith("-") and args[i] not in ("-", "--", "--help"):
+    while i < len(args) and args[i].startswith("-") and args[i] not in ("-", "--"):
         a = args[i]
-        i += 1 if "=" in a or (not a.startswith("--") and len(a) > 2) else 2
+        i += 1 if "=" in a or a == "--help" or (not a.startswith("--") and len(a) > 2) else 2
     return args[:i] + args[i + 1:] if args[i:i + 1] == ["api"] else None
 
 
 def clear_read(args):
-    """True when a call with these `gh api` arguments can only read: every flag is in the table, the method is GET or HEAD, and there is one endpoint and no field or
-    --input. A GraphQL call never is: gh sends it as a POST, and only its query says what it does."""
+    """True when a call with these `gh api` arguments can only read: every flag is in the table, and it asks for help (last_help: `--help --help=false` does not), or
+    the method is GET or HEAD and there is one endpoint and no field or --input. A GraphQL call never is, unless it asks for help: gh sends it as a POST, and only its
+    query says what it does."""
     read = parse_flags(args, "api", "")
-    method, endpoint, fields, inputs, _, _, unknown, missing = read_api(read)
-    return (unknown is None and missing is None and (method or "GET").upper() in ("GET", "HEAD") and len(read[1]) == 1 and not fields and not inputs
-            and endpoint_path(endpoint).partition("?")[0].lower() not in ("graphql", "api/graphql"))
+    method, endpoint, fields, inputs, _, helped, unknown, missing = read_api(read)
+    if unknown is not None or missing is not None:
+        return False
+    return helped or ((method or "GET").upper() in ("GET", "HEAD") and len(read[1]) == 1 and not fields and not inputs
+                      and endpoint_path(endpoint).partition("?")[0].lower() not in ("graphql", "api/graphql"))
 
 
 def rule_command(args):

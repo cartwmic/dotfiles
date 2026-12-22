@@ -251,6 +251,19 @@ class FlagBeforeApi(Comments):
                 self.refused(self.run_gh(*args), "method and path cannot be told", "Put `api` right after `gh`")
                 self.assertEqual(self.last(), ("agent-header", "refused", "unreadable-call", True))
 
+    def test_help_switched_off_again_is_a_post_and_help_still_passes(self):
+        """gh keeps the last help value, so `gh --help --help=false api ...` runs the call."""
+        post = ["api", ISSUE_COMMENTS, "-f", "body=" + BARE]
+        for off in (["--help", "--help=false"], ["--help", "-h=false"], ["-h", "--help=false"], ["--help", "--help", "--help=0"], ["--help=true", "--help=false"],
+                    ["-X", "POST", "--help", "--help=false"], ["--help", "-X", "POST", "--help=false"]):
+            with self.subTest(off):
+                self.refused(self.run_gh(*off, *post), "method and path cannot be told")
+        self.refused(self.run_gh("--help", *post, "--help=false"), "method and path cannot be told")
+        for args in (["--help"], ["api", "--help"], ["pr", "comment", "--help"], ["--help", "api"], ["--help", *post], ["--help=false", "--help", *post],
+                     ["--help", "--help=false", "api", "user"]):
+            with self.subTest(args):
+                self.passed(self.run_gh(*args), args)
+
 
 class GraphQL(Comments):
     def graphql(self, query, *more):
