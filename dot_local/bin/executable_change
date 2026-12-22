@@ -77,29 +77,30 @@ function review() {
   return start("review", here(), { pr: Number(arg) });
 }
 // List a PR's findings, or say what was done about one.
-function settle() {
+async function settle() {
   const repo = here();
   const { loadSeatModels } = require(root + "/seats/load-seat-models.ts");
   const { addMark, markQuestion, misfits, openReasons } = require(root + "/change/review.ts");
-  const { addEntry, readRecord } = require(root + "/workflow_clients/land-io.ts");
+  const { landIo, readRecord } = require(root + "/workflow_clients/land-io.ts");
   // Load before anything is saved, so a refusal in the log always means nothing changed.
   const { reviewers } = loadSeatModels();
   let record = readRecord(repo, Number(arg));
-  if (!record) throw Error("There is no review of #" + arg + ". Run change review " + arg);
+  if (!record?.rounds.length) throw Error("There is no review of #" + arg + ". Run change review " + arg);
   const owner = rest.includes("--owner");
   const [id, mark, reason = "", ...extra] = rest.filter(word => word !== "--owner");
   if (id) {
     if (extra.length || (owner && mark === "fixed")) throw Error('Use change settle <pr> <finding-id> fixed|declined|follow-up ["reason"] [--owner]');
     const given = { mark, reason, at: new Date().toISOString(), card: owner ? "asking" : "" };
     const checked = current => { addMark(current, id, given); return { type: "mark", id, mark: given }; };
-    // Check the mark before a card opens for it.
-    checked(record);
+    const { addUnlessHeld } = landIo({ repo, projectPath: process.cwd() });
+    // Check the mark, and that no run has the PR, before a card opens for it.
+    await addUnlessHeld(record.pr, current => checked(current) && null);
     if (owner) {
       const ask = markQuestion(record, id, given);
       given.card = workflow("decision", ask.key, ask);
       console.log("Asked the owner: card " + given.card);
     }
-    record = addEntry(repo, record.pr, checked);
+    record = await addUnlessHeld(record.pr, checked);
     if (!owner && mark !== "fixed" && record.findings.find(item => item.id === id).serious) {
       console.log("The reviewer called " + id + " serious. The reason must name what you checked: a code line, a test or a run. " +
         "If you cannot show it or are not sure, the risk is real: fix it, or add --owner to ask the owner before the merge.");
@@ -179,13 +180,10 @@ function main() {
   console.log("Intent: " + record.sha256);
   return { sha256: record.sha256, card: record.card || null, owner_message: card?.ownerMessage || null };
 }
-let result;
-try { result = { outcome: "ok", ...main() }; }
-catch (err) {
+(async () => main())().then(done => ({ outcome: "ok", ...done }), err => {
   process.exitCode = 1;
   const reason = err instanceof SyntaxError ? "Invalid JSON" : err.message;
   console.error(reason);
-  result = { outcome: "refused", reason };
-}
-appendAction({ ts: new Date().toISOString(), duration_ms: Date.now() - started, change_id,
-  action: "change-" + (["intent","brief","verify-intent","replay","land","review","settle"].includes(command) ? command : "usage"), stage: "result", ...result });
+  return { outcome: "refused", reason };
+}).then(result => appendAction({ ts: new Date().toISOString(), duration_ms: Date.now() - started, change_id,
+  action: "change-" + (["intent","brief","verify-intent","replay","land","review","settle"].includes(command) ? command : "usage"), stage: "result", ...result }));

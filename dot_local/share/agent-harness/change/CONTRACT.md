@@ -63,8 +63,8 @@ starts the `review` workflow for that exact head.
    what could be deleted, what it checked for every line, exclusion and
    numbered design principle, and whether the work fits what the owner
    approved. A reviewer that skips a key is asked once more, in the
-   same form, and both answers count. If it skips a key again, it has not
-   finished: its findings are kept, the notice names the reviewer and the
+   same form, and both answers count. The first is saved before it is asked
+   again. If it skips a key again, it has not finished: its findings are kept, the notice names the reviewer and the
    keys, and `change review` runs it again. This checks only that there is
    a row for the key, never what the row says. The model that ran comes
    from T3's own record.
@@ -72,16 +72,31 @@ starts the `review` workflow for that exact head.
    state directory. Each opened round, each answer and each mark is a file of
    its own, `1.json`, `2.json` and so on, and none is ever overwritten. Two
    commands that write at once both keep what they wrote. `readRecord` adds
-   the entries up to `rounds`, `findings` and `marks`. A missing or damaged
-   entry, or a folder that cannot be read, is an error and stops `land`.
+   the entries up to `rounds`, `findings` and `marks`. A gap in the numbers,
+   a damaged entry or a folder that cannot be read is an error and stops
+   `land`. Losing the newest file is not noticed. Nothing in this setup
+   deletes these files.
    An answer counts only for the head and approved text it
    was asked about. If the record no longer has that round, the answer is
    dropped, and the log and the notice say so. The end notice says how many
    findings are left to mark.
 
+One run at a time has a PR. `review` and `land` each take it with an entry in
+the same folder, and `land` takes every PR of its batch before it reads their
+reviews. The run has the PR until T3 says that it ended, so nothing has to give
+it back after a crash, a cancel or a restart. A run that T3 lists as paused,
+which is how it lists a crashed one, or as retired does not have it. Any other
+`review`, `land` or `change settle` mark for that PR stops at the start and
+names the run to wait for. If T3 cannot say whether the run ended, it stops too.
+A mark, or another run that takes the PR, ends the hold of a run that stood
+still. A run checks that it still has the PR in the same step that saves an
+answer, before every step of `land`, and last of all before the merge call. A
+`land` cancelled after that call can still complete the merge: it had passed
+every check. If T3 restarts while a reviewer answers, run `change review` again.
+
 A finding stays serious once any reviewer called it serious. A repeat of it
-counts as serious, and so does a recheck's finding that it is not really
-fixed. If a repeat is the first to call it serious, it is a finding of its
+counts as serious, and so does a recheck's finding that it, or a repeat of it,
+is not really fixed. If a repeat is the first to call it serious, it is a finding of its
 own that needs its own mark.
 
 A PR that covers only some of the approved lines can say so in its body, on

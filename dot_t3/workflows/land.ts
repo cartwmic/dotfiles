@@ -5,7 +5,7 @@ import * as timers from "node:timers/promises";
 import { appendAction } from "../../.local/share/agent-harness/change/actionlog.ts";
 import { answered, reservedQuestion } from "../../.local/share/agent-harness/change/intent.ts";
 import { overrideTarget, receipt } from "../../.local/share/agent-harness/change/override.ts";
-import { fitsQuestion, leftOpen, markQuestion, misfits, openReasons, withMark } from "../../.local/share/agent-harness/change/review.ts";
+import { fitsQuestion, leftOpen, markQuestion, misfits, mustHold, openReasons, withMark } from "../../.local/share/agent-harness/change/review.ts";
 import { loadSeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
@@ -225,11 +225,12 @@ function clients(p: Payload) {
     await admit(pins, combined.base, override);
     if (await current() !== combined.base) throw Error("main moved. Restart land to compose and test again.");
   };
-  const merge = async (target: Pin, combined: Combined, pins: Pin[], override: ReturnType<typeof overrideTarget> | null) => {
+  const merge = async (target: Pin, combined: Combined, pins: Pin[], override: ReturnType<typeof overrideTarget> | null, hold: () => void) => {
     if (override && (p.repo !== override.repo || target.pr !== override.pr || target.head !== override.head)) {
       throw Error("Override does not authorize this merge target");
     }
     if (await current() !== combined.base) throw Error("main moved. Restart land to compose and test again.");
+    hold();
     await gh("pr", "merge", String(target.pr), "--match-head-commit", target.head,
       pins.length > 1 || target.pr !== pins[0].pr ? "--merge" : "--squash", ...(override ? ["--admin"] : []));
     // GitHub can acknowledge the merge before the PR read model catches up.
@@ -383,9 +384,14 @@ workflow("land", {
     duration_ms: Math.max(0, Date.now() - start), run: run.id, repo: p.repo, prs: p.prs, ...extra,
   });
   const attempt = steps(T3, { Effect, Schema }, log);
+  // land takes every PR in `load` and has it until T3 says this run ended. No other run can add an answer or a mark meanwhile.
+  const hold = () => { for (const pr of p.prs) mustHold(readRecord(p.repo, pr), pr, run.id); };
   let failure = "";
   const check = (name: string, stage: string, task: () => Promise<unknown>) => Effect.gen(function* () {
-    const result = yield* attempt(name, stage, task, (reason, start) => log("result", "refused", start, { failed_stage: stage, reason }));
+    const result = yield* attempt(name, stage, async () => {
+      if (name !== "load") hold();
+      return task();
+    }, (reason, start) => log("result", "refused", start, { failed_stage: stage, reason }));
     failure = result.reason || "";
     return result.value;
   });
@@ -399,6 +405,8 @@ workflow("land", {
         throw Error("Override must name the exact repository, PR and head");
       }
       if (override) log("load", "authorized", Date.now(), { action: "override-check", ...override });
+      // In order, so of two batches with the same PRs one gets them all.
+      for (const pr of p.prs.toSorted((a, b) => a - b)) await io.take(pr, run.id);
       const admitted = await io.admit(pins, base, !!override);
       return { pins, override, personal: admitted.every(item => item.bar === "personal"), base, start };
     });
@@ -437,7 +445,7 @@ workflow("land", {
           io.api("statuses/" + target.head, "-f", "context=land/reviewed", "-f", "state=success"));
         if (failure) return refused();
       }
-      merged = yield* check("merge", "merge", () => io.merge(target, combined, pins, override));
+      merged = yield* check("merge", "merge", () => io.merge(target, combined, pins, override, hold));
       if (failure) return refused();
     } finally {
       if (temporary) {
@@ -447,7 +455,7 @@ workflow("land", {
     // The merge stands whatever happens here. Each step logs its own row.
     const link = (item: Pin) => "https://github.com/" + p.repo + "/pull/" + item.pr;
     const ownerRun = (bin: string, args: string[], opts: { timeout: number; input?: string }) => runCommand(bin, args, { ...opts, cwd: p.projectPath });
-    // One row for each serious finding the lead declined, so a digest can count how many turned out to be real.
+    // One row for each serious finding the lead declined, for the digest.
     yield* attempt("serious-declined", "after-merge", async () => {
       for (const { pr, head } of pins as Pin[]) {
         const record = readRecord(p.repo, pr);
@@ -474,7 +482,7 @@ workflow("land", {
       const later = leftOpen(records, "follow-up");
       const unmarked = leftOpen(records);
       const sent = await sendToThread(ownerRun, await io.evidence("main"), [
-        "Merged " + pins.map((item: Pin) => item.title + " " + link(item)).join(", ") + (override ? (records.length ? "" : " without a review") + ", by the owner's override." : "."),
+        "Merged " + pins.map((item: Pin) => item.title + " " + link(item)).join(", ") + (override ? (records.some(record => record.rounds.length) ? "" : " without a review") + ", by the owner's override." : "."),
         ...(declined.length ? ["Findings left as they are:", ...declined] : []),
         ...(later.length ? ["Findings for a follow-up:", ...later] : []),
         ...(unmarked.length ? ["Findings nobody marked:", ...unmarked] : []),

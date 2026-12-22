@@ -17,10 +17,13 @@ export type Reviewed = {
 export type Round = { head: string; fork: string; intent: string; run: string; reviewers: Reviewed[] };
 export type ReviewRecord = {
   repo: string; pr: number; rounds: Round[]; findings: Finding[]; marks: Record<string, Mark>;
+  // The T3 run that last took the PR. A mark clears it, so a run that stood still while the lead marked starts again.
+  lock?: string;
 };
 export type Seat = { name: string; model: string };
 type Found = Omit<Finding, "id" | "round" | "reviewer">;
 export type Entry =
+  | { type: "lock"; run: string }
   | { type: "round"; head: string; fork: string; intent: string; run: string }
   | { type: "answer"; round: number; reviewer: Reviewed; findings: Found[] }
   | { type: "mark"; id: string; mark: Omit<Mark, "round"> };
@@ -29,11 +32,17 @@ export type Entry =
 export function replay(repo: string, pr: number, entries: Entry[]): ReviewRecord {
   let record: ReviewRecord = { repo, pr, rounds: [], findings: [], marks: {} };
   for (const entry of entries) {
-    if (entry.type === "round") record = openRound(record, entry);
+    if (entry.type === "lock") record = { ...record, lock: entry.run };
+    else if (entry.type === "round") record = openRound(record, entry);
     else if (entry.type === "answer") record = addReview(record, entry.round, entry.reviewer, entry.findings);
-    else record = putMark(record, entry.id, entry.mark);
+    else record = { ...putMark(record, entry.id, entry.mark), lock: undefined };
   }
   return record;
+}
+
+// T3 can go on with a step of a cancelled run, and can retry a crashed one after another run took the PR.
+export function mustHold(record: ReviewRecord | null, pr: number, run: string): void {
+  if (record?.lock !== run) throw Error("This run no longer has #" + pr + ": another run took it, or a finding was marked. It stops here");
 }
 
 // `principles` is the text of the design principles. Each numbered heading is one key.
@@ -95,7 +104,7 @@ export function assignment(record: ReviewRecord, seat: Seat): { since?: Round; b
 
 // A reviewer can answer a round more than once. New findings and a "does not fit" add up, and a later
 // answer never undoes a finished one. Once anyone called a finding serious, a repeat of it is serious too, and
-// so is a finding that names it as not really fixed. A repeat that is newly serious is a finding of its own.
+// so is a finding that names it, or a repeat of it, as not really fixed. A repeat that is newly serious is a finding of its own.
 export function addReview(record: ReviewRecord, number: number, result: Reviewed, found: Found[]): ReviewRecord {
   const round = record.rounds[number - 1];
   const before = round.reviewers.find(item => item.name === result.name);
@@ -103,8 +112,9 @@ export function addReview(record: ReviewRecord, number: number, result: Reviewed
   const entry = { ...(finished(round, result) ?? result), ...(unfit.length ? { fits: false, fitsReason: [...new Set(unfit)].join(" ") } : {}) };
   const mine = record.findings.filter(item => item.round === number && item.reviewer === result.name);
   const same = (old: Found, item: Found) => old.key === item.key && old.where === item.where && old.breaks === item.breaks;
+  const copy = (old: Found, item: Found) => same(old, item) || record.findings.some(named => named.id === item.key && same(old, named));
   const added = found
-    .map(item => ({ ...item, serious: item.serious || record.findings.some(old => old.serious && (old.id === item.key || same(old, item))) }))
+    .map(item => ({ ...item, serious: item.serious || record.findings.some(old => old.serious && copy(old, item)) }))
     .filter(item => !mine.some(old => same(old, item) && old.serious === item.serious));
   return {
     ...record,

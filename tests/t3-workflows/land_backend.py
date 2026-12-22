@@ -32,6 +32,10 @@ if Path(sys.argv[0]).name == "t3":
     if args[:3] in (["workflow", "start", "land"], ["workflow", "start", "review"]):
         Path("launch").write_text(args[args.index("--input") + 1])
         emit({"runId": "landing"})
+    # A run no test listed in "runs" has ended. None is a run T3 does not know.
+    if args[:2] == ["workflow", "show"]:
+        run = json.loads(Path("runs").read_text()).get(args[2], {"status": "completed", "endedAt": "then"})
+        emit({"run": run}) if run else sys.exit(1)
     assert args[:3] == ["workflow", "start", "decision"]
     Path("decision").write_text(args[args.index("--input") + 1])
     key = args[args.index("--key") + 1]
@@ -74,6 +78,8 @@ if args[0] == "api":
         emit([])
     route = args[1].split("/", 3)[-1]
     if route == "commits/main":
+        if data["fault"] == "taken" and "reviewed" in data:
+            Path(data["take"]).write_text('{"type": "lock", "run": "other"}')
         if data["fault"] == "move":
             original = data["base"]
             data["base"] = data["moved"]

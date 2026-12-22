@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { appendAction } from "../../.local/share/agent-harness/change/actionlog.ts";
 import { intentBody } from "../../.local/share/agent-harness/change/intent.ts";
-import { askedRound, assignment, claimedLines, finished, lineKeys, matchesExecution, newRound, withMark } from "../../.local/share/agent-harness/change/review.ts";
+import { askedRound, assignment, claimedLines, finished, lineKeys, matchesExecution, mustHold, newRound, withMark } from "../../.local/share/agent-harness/change/review.ts";
 import type { Finding, Reviewed } from "../../.local/share/agent-harness/change/review.ts";
 import { chunks, hunks, unitText } from "../../.local/share/agent-harness/change/units.ts";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
@@ -26,7 +26,8 @@ const Answer = Schema.Struct({
 function brief(p: Payload, item: Loaded, job: Job, all: string[], principles: string, hints: string[], covers: number[]): string {
   const git = "git -C " + JSON.stringify(p.projectPath);
   const { lines, exclusions } = item.intent;
-  const wrong = "Each finding has: key (the line it breaks, or \"none\"), where (file:line), breaks (one plain sentence a user would understand), " +
+  const wrong = "Each finding has: key (" + (job.kind === "fixes" ? "the ID of a listed finding that is not really fixed, otherwise " : "") +
+    "the line it breaks, or \"none\"), where (file:line), breaks (one plain sentence a user would understand), " +
     "serious (true only if it can lose data, leak something private, cost money or stop the main use).";
   const fits = "Set fits to false only if the work does not fit what the owner approved, and say why in fitsReason." +
     (job.before && !job.before.fits ? " Last time you said it does not fit: " + job.before.fitsReason : "");
@@ -39,7 +40,7 @@ function brief(p: Payload, item: Loaded, job: Job, all: string[], principles: st
   ] : [
     "This change was reviewed before. Judge only the fixes: this diff" + (job.fixed.length ? " and the findings below, which the author marked fixed." : "."),
     ...job.fixed.map(finding => finding.id + ": " + finding.where + " " + finding.breaks + (finding.serious ? " (serious)" : "")),
-    "1. findings: a finding that is not really fixed, with its ID as the key, and anything the fixes break. " + wrong,
+    "1. findings: what is not really fixed, and anything the fixes break. " + wrong,
     "2. rows: one for each finding ID listed here, saying what you checked. Skip none.",
     "3. " + fits,
   ];
@@ -83,9 +84,10 @@ function logStopped(p: Payload, runId: string | undefined, outcome: string, reas
   }
 }
 
-function saveAnswer(p: Payload, at: { head: string; intent: string }, round: number, reviewer: Reviewed, findings: Omit<Finding, "id" | "round" | "reviewer">[]) {
+function saveAnswer(p: Payload, run: string, at: { head: string; intent: string }, round: number, reviewer: Reviewed, findings: Omit<Finding, "id" | "round" | "reviewer">[]) {
   addEntry(p.repo, p.pr, record => {
     if (!askedRound(record, round, at)) throw Error("The answer of " + reviewer.name + " was dropped, because the review of " + at.head.slice(0, 9) + " it was for is gone");
+    mustHold(record, p.pr, run);
     return { type: "answer", round, reviewer, findings };
   });
 }
@@ -129,6 +131,7 @@ workflow("review", {
     const { pins, base } = await io.pinAll([p.pr]);
     const item = await io.load(pins[0], base);
     const all = lineKeys(item.intent, fs.readFileSync(principles, "utf8"));
+    await io.take(p.pr, run.id);
     const covers = claimedLines(item.body, item.intent.lines.length);
     const { reviewers } = loadSeatModels();
     // What a reviewer that last finished `head` has to read. That head is put on the new base first, so a merge
@@ -139,7 +142,10 @@ workflow("review", {
     };
     // The round opens before git runs, so a fix marked from here on waits for the next round.
     const at = { head: item.head, fork: item.fork, intent: item.intent.sha256, run: run.id };
-    const record = addEntry(p.repo, p.pr, now => newRound(now, at) === now ? null : { type: "round", ...at });
+    const record = addEntry(p.repo, p.pr, now => {
+      mustHold(now, p.pr, run.id);
+      return newRound(now, at) === now ? null : { type: "round", ...at };
+    });
     const round = record.rounds.length;
     const jobs: Job[] = [];
     for (const seat of reviewers.filter(seat => !finished(record.rounds[round - 1], seat))) {
@@ -147,7 +153,7 @@ workflow("review", {
       const { from, same } = await diffSince(since?.head);
       if (!since && same) throw Error("Nothing to review");
       if (before && same && !fixed.length) {
-        saveAnswer(p, at, round, { ...before, kind: "unchanged" }, []);
+        saveAnswer(p, run.id, at, round, { ...before, kind: "unchanged" }, []);
         log("review", "unchanged", start, { reviewer: seat.name, head: item.head, round, covers, fits: before.fits, reason: "nothing changed since this reviewer last finished" });
       } else jobs.push({ seat, kind: since ? "fixes" : "full", from, fixed, before });
     }
@@ -203,28 +209,30 @@ workflow("review", {
       title: "Review " + p.repo + "#" + p.pr + " " + seat.name, brief: brief(p, item, job, all, principles, hints, covers), returns: Answer, timeout: "20 minutes" });
     const ran = yield* attempt("check-" + seat.name, "review", () => observed(answer, name, seat));
     if (ran.reason) return ran.reason;
-    // T3 continuations inherit the project, the model and plan mode.
-    const again = missing(answer.value.rows).length ? yield* agent.try(name + "-again", { thread: { threadId: answer.thread.threadId },
-      brief: "You skipped some keys. Read the change for them and answer in the same form: a row for each saying what you checked, " +
-        "every finding you have not given yet, and fits and fitsReason for the whole change. The keys: " + missing(answer.value.rows).join(", "),
-      returns: Answer, timeout: "20 minutes" }) : null;
-    const saved = yield* attempt("record-" + seat.name, "review", async () => {
-      const more = again && await observed(again, name + "-again", seat).then(() => [again.value], () => []);
-      const answers = [answer.value, ...(more ?? [])];
-      const skipped = missing(answers.flatMap(one => one.rows));
-      const unfit = answers.filter(one => !one.fits).map(one => one.fitsReason);
-      const fits = !unfit.length;
-      const fitsReason = fits ? answer.value.fitsReason : unfit.join(" ");
-      const found = [...answers.flatMap(one => one.findings),
+    // `rows` are all the rows it gave so far. What the answers say adds up in the record.
+    const save = (step: string, executedModel: string, { findings, fits, fitsReason }: typeof answer.value, rows: { key: string }[]) => attempt(step, "review", async () => {
+      const skipped = missing(rows);
+      const found = [...findings,
         // On shared work the owner answers this on a card. land opens it.
         ...(!fits && item.bar === "personal" ? [{ key: "fits", where: "", breaks: "It does not fit the approved request: " + fitsReason, serious: false }] : []),
       ];
-      saveAnswer(p, at, round, { name: seat.name, model: seat.model, executedModel: ran.value,
+      saveAnswer(p, run.id, at, round, { name: seat.name, model: seat.model, executedModel,
         kind: job.kind, covered: keys.filter(key => !skipped.includes(key)), skipped, fits, fitsReason }, found);
-      log("review", skipped.length ? "incomplete" : "recorded", start, { reviewer: seat.name, model: ran.value, head: item.head, round, kind: job.kind, covers, findings: found.length, skipped, fits });
+      log("review", skipped.length ? "incomplete" : "recorded", start, { reviewer: seat.name, model: executedModel, head: item.head, round, kind: job.kind, covers, findings: found.length, skipped, fits });
       return skipped.length ? seat.name + " skipped " + skipped.join(", ") : "";
     });
-    return saved.reason ?? saved.value;
+    // Saved before it is asked again, so a run that stops there keeps what it said.
+    const saved = yield* save("record-" + seat.name, ran.value, answer.value, answer.value.rows);
+    if (!saved.value) return saved.reason ?? "";
+    // T3 continuations inherit the project, the model and plan mode.
+    const again = yield* agent.try(name + "-again", { thread: { threadId: answer.thread.threadId },
+      brief: "You skipped some keys. Read the change for them and answer in the same form: a row for each saying what you checked, " +
+        "every finding you have not given yet, and fits and fitsReason for the whole change. The keys: " + missing(answer.value.rows).join(", "),
+      returns: Answer, timeout: "20 minutes" });
+    const reran = yield* attempt("check-" + seat.name + "-again", "review", () => observed(again, name + "-again", seat));
+    if (reran.reason) return saved.value;
+    const both = yield* save("record-" + seat.name + "-again", reran.value, again.value, [...answer.value.rows, ...again.value.rows]);
+    return both.reason ?? both.value;
   })), { concurrency: "unbounded" });
 
   return yield* end(start, () => {

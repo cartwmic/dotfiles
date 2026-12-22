@@ -176,7 +176,29 @@ export function landIo(p: { repo: string; projectPath: string }) {
     }
     return { ...item, intent, bar: bar.bar, fork };
   };
-  return { home, harness, run, git, api, helper, evidence, current, pin, pinAll, load };
+  // Add an entry unless another run has the PR. A run has it from its lock entry until T3 says that it ended, so nothing
+  // has to give it back. A crashed run, which T3 lists as paused, does not have it, nor does one whose workflow version is gone.
+  const addUnlessHeld = async (pr: number, next: (record: ReviewRecord) => Entry | null, self = ""): Promise<ReviewRecord> => {
+    for (;;) {
+      const holder = readRecord(p.repo, pr)?.lock;
+      if (holder && holder !== self) {
+        const show = "t3 workflow show " + holder;
+        const { status, endedAt, retired } = await run("t3", ["workflow", "show", holder, "--json"]).then(text => JSON.parse(text).run)
+          .catch(() => { throw Error("T3 cannot say whether run " + holder + ", which has #" + pr + ", has ended. Check " + show + ", then try again"); });
+        if (!endedAt && !retired && status !== "paused") throw Error("Run " + holder + " has #" + pr + ". Try again when it ends: " + show);
+      }
+      // Another run can take the PR while T3 answers. Then ask again, about that run.
+      let taken = false;
+      const record = addEntry(p.repo, pr, now => {
+        taken = now.lock !== holder;
+        return taken ? null : next(now);
+      });
+      if (!taken) return record;
+    }
+  };
+  // review and land both take a PR before they read its record.
+  const take = (pr: number, self: string) => addUnlessHeld(pr, now => now.lock === self ? null : { type: "lock", run: self }, self);
+  return { home, harness, run, git, api, helper, evidence, current, pin, pinAll, load, addUnlessHeld, take };
 }
 
 // Run a task once inside a journaled step and log how it ended. A refusal is a value,
