@@ -35,6 +35,13 @@ const scan = async () => {
   await runAsync(WD, {});
   return {cards: asks.slice(cards).map(a => a.opts.title), messages: sends().slice(sent).filter(s => s.args[2] === 'coord-thread').map(s => s.stdin)};
 };
+// The outcome each saved notice about stuck work has while the rest of the scan runs: what a stop there would leave behind.
+const midScan = path.join(tmpRoot, 'mid-scan.json');
+const watchMidScan = () => {
+  process.env.WATCHDOG_T3_ENV_LIST_FILE = ''; // so the scan asks T3 for its links, which it does after the read-back
+  t3(T3_WORKS.replace('  workflow:*)', `  environment:*) cp '${stateFile}' '${midScan}'; echo '[]' ;;\n  workflow:*)`));
+};
+const leftBehind = () => JSON.parse(fs.readFileSync(midScan, 'utf8')).deliveries.filter(d => d.kind === 'stuck-work').map(d => d.outcome);
 const quiet = async (what, scans = 3) => {
   for (let i = 1; i <= scans; i++) same(await scan(), {cards:[], messages:[]}, `${what}: scan ${i} after it says nothing`);
 };
@@ -135,22 +142,37 @@ same(kept()[0], [1, 'direct', 'unknown', 'readback-failed'], 'the first send is 
 same(kept().length, 2, 'and is sent again');
 """.replace("SETUP", setup).replace("KIND", name))
 
-    def test_a_second_message_leaves_out_what_cleared(self):
+    def test_a_second_message_and_the_card_say_that_it_may_have_cleared(self):
         scenario("lost-partly-cleared", r"""
 idleOwner('parser-work', 'second-item');
 oneMessage('sent', await scan(), 'parser-work', 'second-item');
 idleOwner('second-item');
 age();
-oneMessage('sent again', await scan(), 'No longer stalled: ', 'parser-work', 'second-item');
+oneMessage('sent again', await scan(), 'may have cleared since', 'parser-work', 'second-item');
 age();
-const last = await scan();
-oneCard('not confirmed twice', last, 'second-item stalled or is past its hold');
-same(last.cards[0].includes('parser-work'), false, 'the item that cleared is not on the card');
+oneCard('not confirmed twice', await scan(), 'sent and never seen, so it may have cleared since: ', 'parser-work', 'second-item');
+""")
+
+    def test_a_scan_that_stops_halfway_loses_no_notice(self):
+        scenario("lost-halfway", r"""
+failedRun('f0e1d2c3b4a5');
+await scan();
+watchMidScan();
+age();
+await scan();
+same(leftBehind(), ['pending', 'pending'], 'after the second message was sent');
+age();
+oneCard('not confirmed twice', await scan(), 'run change f0e1d2c3 is failed');
+same(leftBehind(), ['readback-failed', 'pending'], 'before the card is sure');
+await quiet('after the card');
+same(leftBehind(), ['readback-failed', 'readback-failed'], 'and settled with it');
 """)
 
     def test_a_watchdog_that_may_not_run_still_follows_up_its_own_notice(self):
         scenario("lost-own-approval", r"""
 const cfgApprovalsFile = path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml');
+failedRun('f0e1d2c3b4a5');
+oneMessage('another notice, left alone from here on', await scan(), 'run change f0e1d2c3 is failed');
 fs.writeFileSync(cfgApprovalsFile, fs.readFileSync(runtimeApprovalsPath, 'utf8').replace(/(  watchdog-hourly:\n(?:    .*\n)*?)    approved_by:.*\n/, '$1'));
 oneMessage('sent', await scan(), 'approval incomplete: watchdog-hourly is enabled');
 await quiet('inside the wait');
@@ -162,15 +184,15 @@ await quiet('after the card');
 fs.copyFileSync(runtimeApprovalsPath, cfgApprovalsFile);
 """)
 
-    def test_two_waiting_runs_of_one_steward_are_two_lost_notices(self):
+    def test_two_waiting_runs_of_one_workflow_are_two_lost_notices(self):
         scenario("lost-two-runs", r"""
-const row = (run, detail) => ({utc:iso(1000), workflow:'steward-token-burn-rate', run, stage:'ask-owner', outcome:'notify-failed', ask:'token-burn-flag', detail});
+const row = (run, detail) => ({utc:iso(1000), workflow:'change', run, stage:'ask-owner', outcome:'notify-failed', ask:'approve-plan', detail});
 writeJsonl(wfLog, [row('run-one', 'connection refused')]);
-oneMessage('the first', await scan(), 'steward-token-burn-rate run run-one');
+oneMessage('the first', await scan(), 'change run run-one');
 fs.appendFileSync(wfLog, JSON.stringify(row('run-one', 'timed out')) + '\n');
 await quiet('the same run with another error text', 1);
 fs.appendFileSync(wfLog, JSON.stringify(row('run-two', 'connection refused')) + '\n');
-oneMessage('the second', await scan(), 'steward-token-burn-rate run run-two');
+oneMessage('the second', await scan(), 'change run run-two');
 """)
 
     def test_a_retry_that_cannot_be_sent_opens_the_card_at_once(self):
@@ -276,7 +298,7 @@ unreadable('true');
 oneMessage('and fails again', await scan(), 'item-2:');
 """)
 
-    def test_a_scheduled_clear_that_keeps_being_skipped_is_told_once(self):
+    def test_a_scheduled_clear_that_keeps_being_skipped_is_told_once_at_each_later_skip(self):
         scenario("clear-stalled", r"""
 const row = (ago, skips) => ({utc:iso(ago), workflow:'coordinator-clear', run:'r'+skips, outcome:'coordinator-clear-stalled-failed', consecutiveSkips:skips, reason:'busy', detail:`${skips} consecutive coordinator-clear skips without a clear (last reason: busy)`});
 writeJsonl(wfLog, [row(5000, 3)]);
@@ -286,6 +308,11 @@ fs.appendFileSync(wfLog, JSON.stringify(row(3000, 4)) + '\n');
 await quiet('the next skip', 1);
 fs.appendFileSync(wfLog, JSON.stringify({utc:iso(1000), workflow:'change', run:'r9', stage:'build', outcome:'turn-failed'}) + '\n');
 await quiet('any other failed row stays in the log', 1);
+const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+for (const key of Object.keys(state.failures)) state.failures[key] = String(Number(state.failures[key]) - 12 * 3_600_000);
+fs.writeFileSync(stateFile, JSON.stringify(state));
+fs.appendFileSync(wfLog, JSON.stringify(row(500, 5)) + '\n');
+oneMessage('the skip twelve hours later', await scan(), '5 skips in a row');
 """)
 
 

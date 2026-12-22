@@ -101,9 +101,10 @@ function noteStuck(found: Candidates, ...lines: string[]): void {
 
 // The notices that name stopped work. The others are not listed: a card about a card would loop, and the quiet, open-items and Main notices repeat what is told elsewhere.
 const STOPPED_WORK_KINDS = new Set(["liveness", "stuck-work"]);
-function noteLostNotice(found: Candidates, kind: string, items: string[]): void {
+function noteLostNotice(found: Candidates, kind: string, items: string[], unseen = false): void {
   if (!STOPPED_WORK_KINDS.has(kind)) return;
   const lines = items.length === 0 ? [`a ${kind} notice`] : items.map((item) => (kind === "liveness" ? `${item} stalled or is past its hold` : item));
+  if (unseen) lines[0] = `sent and never seen, so it may have cleared since: ${lines[0]}`;
   found.lostNotices.push(...lines);
   found.details.push(...lines.map((line) => `not received by the Coordinator: ${line}`));
 }
@@ -663,7 +664,15 @@ async function scanOwnIncompleteApproval(): Promise<Candidates> {
   } catch {
     // no readable approvals file: nothing to alert about
   }
-  if (!watchdogCheckOff("STEWARD_WATCHDOG_READBACK")) await readbackPass(found, readAlerted(commonPaths().alertedPath).deliveries ?? [], undefined);
+  if (!watchdogCheckOff("STEWARD_WATCHDOG_READBACK")) {
+    const file = commonPaths().alertedPath;
+    const own = (readAlerted(file).deliveries ?? []).filter((d) => d.kind === "stuck-work" && d.items?.some((item) => item.startsWith("approval incomplete: ")));
+    const unseen: string[] = [];
+    await readbackPass(found, own, undefined, unseen).catch((err) => {
+      appendWorkflowLog("watchdog-hourly", "error", `read-back: ${String((err as Error).message ?? err).split("\n")[0]}`, { action: "watchdog-readback" });
+    });
+    settleDeliveries(file, unseen, "readback-failed");
+  }
   return found;
 }
 
@@ -1655,21 +1664,22 @@ function mutateDeliveries(file: string, fn: (list: DeliveryRecord[]) => void): v
   writeAlerted(file, alerted);
 }
 
+// A settled record drops its full text.
+function settleDeliveries(file: string, markers: string[], outcome: DeliveryRecord["outcome"]): void {
+  mutateDeliveries(file, (list) => {
+    for (const d of list) if (markers.includes(d.marker)) Object.assign(d, { outcome, body: "" });
+  });
+}
+
 // Later scans: each pending send is read back. Not confirmed after 30 minutes: log readback-failed, count it, and retry once with a fresh marker.
-// A notice about stopped work ends in one of three ways: it is seen, the work is no longer stopped, or it is told again (the retry, then the owner's card). It is never dropped for its age.
-async function readbackPass(found: Candidates, deliveries: DeliveryRecord[], unresolved: ReadonlySet<string> | undefined): Promise<void> {
+// A notice about stopped work ends in one of three ways: it is seen, all of its stalled items are gone, or it is told again (the retry, then the owner's card). It is never dropped for its age.
+// `unseen` collects the notices this pass gave up on. The caller settles them when it saves what the scan found, so a stop in between tells them again and loses none.
+async function readbackPass(found: Candidates, deliveries: DeliveryRecord[], unresolved: ReadonlySet<string> | undefined, unseen: string[]): Promise<void> {
   const p = commonPaths();
   const now = watchdogNow();
   for (const d of deliveries) {
     if (d.outcome !== "pending") continue;
-    // A settled record drops its full text: the retry below works from the copy this pass read.
-    const set = (outcome: DeliveryRecord["outcome"]) => mutateDeliveries(p.alertedPath, (list) => {
-      const row = list.find((x) => x.marker === d.marker);
-      if (row) {
-        row.outcome = outcome;
-        row.body = "";
-      }
-    });
+    const set = (outcome: DeliveryRecord["outcome"]) => settleDeliveries(p.alertedPath, [d.marker], outcome);
     // Older relay sends waited for a receipt from a thread in another environment.
     if (d.route === undefined && d.anchor === "unknown" && isRelayTarget(d.dest)) {
       set("superseded");
@@ -1679,9 +1689,7 @@ async function readbackPass(found: Candidates, deliveries: DeliveryRecord[], unr
     // Old delivery records can outlive their scan, or refer to a park that has since been confirmed.
     const retired = !WATCHDOG_KINDS.has(d.kind) && d.kind !== "coordinator-reply";
     const tracksLiveness = d.kind === "liveness" || d.kind === "main-escalation";
-    const items = d.items ?? [];
-    const standing = tracksLiveness && unresolved !== undefined ? items.filter((id) => unresolved.has(id)) : items;
-    const resolved = items.length > 0 && standing.length === 0;
+    const resolved = tracksLiveness && unresolved !== undefined && d.items?.length && d.items.every(id => !unresolved.has(id));
     const expired = !tracksLiveness && !STOPPED_WORK_KINDS.has(d.kind) && now - d.sentAt >= DELIVERY_KEEP_MS;
     if (retired || resolved || expired) {
       set("superseded");
@@ -1693,7 +1701,6 @@ async function readbackPass(found: Candidates, deliveries: DeliveryRecord[], unr
       set("confirmed");
       appendWorkflowLog("watchdog-hourly", "confirmed", `${d.kind} ${d.marker}`, { action: "watchdog-readback", kind: d.kind, destination: d.dest, marker: d.marker, attempt: d.attempt, anchor: d.anchor });
     } else if (now - d.sentAt >= READBACK_WAIT_MS) {
-      set("readback-failed");
       // Every failed read-back counts once in readbackFailures, a card's own included. A card's is also counted apart (cardReadbackFailures, and cardNoticeFailures as a diagnostic), and only the rest can open a card.
       found.readbackFailures += 1;
       if (d.kind === "watchdog-alert") {
@@ -1704,14 +1711,14 @@ async function readbackPass(found: Candidates, deliveries: DeliveryRecord[], unr
       }
       appendWorkflowLog("watchdog-hourly", "readback-failed", `${d.kind} not read back in its destination`, { action: "watchdog-readback", kind: d.kind, destination: d.dest, marker: d.marker, attempt: d.attempt, anchor: d.anchor, items: d.items ?? [] });
       // The one retry: a fresh marker and the same full text, in the same destination. Only a first attempt that kept its text retries; a second failure stays open.
+      // The retry repeats what was seen then, and says so: nobody looks at every named thing again before it.
       // A card's own missing receipt is diagnostic only. Retrying it would wake a quiet Coordinator.
-      if (d.kind === "watchdog-alert") continue;
-      const again = d.attempt === 1 && d.body !== "";
-      // Nobody looks at a stuck-work line again before the retry, so the text says how old it is. A liveness item is looked at in every scan, so the text names those that cleared.
-      const cleared = items.filter((id) => !standing.includes(id));
-      const age = !STOPPED_WORK_KINDS.has(d.kind) ? "" : `First sent ${new Date(d.sentAt).toISOString()} and not confirmed, so this may have cleared since.\n${cleared.length > 0 ? `No longer stalled: ${cleared.join(", ")}.\n` : ""}`;
-      const retried = again && (await deliverNotice(d.kind, d.dest, `${age}${d.body}`, 2, { items: standing })).ok;
-      if (!retried) noteLostNotice(found, d.kind, standing);
+      if (d.kind !== "watchdog-alert") {
+        const age = STOPPED_WORK_KINDS.has(d.kind) ? `First sent ${new Date(d.sentAt).toISOString()} and not confirmed, so this may have cleared since.\n` : "";
+        const retried = d.attempt === 1 && d.body !== "" && (await deliverNotice(d.kind, d.dest, `${age}${d.body}`, 2, { items: d.items ?? [] })).ok;
+        if (!retried) noteLostNotice(found, d.kind, d.items ?? [], true);
+      }
+      unseen.push(d.marker);
     }
   }
 }
@@ -2009,10 +2016,11 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
     found.stuck.push(`the watchdog cannot read ${unreadThreads.length} owner thread${unreadThreads.length === 1 ? "" : "s"}, so a stall there is not seen: ${unreadThreads.slice(0, NAMED_THREADS).join("; ")}${more}`);
   }
 
+  const unseen: string[] = [];
   // Check only earlier sends, once this scan knows which liveness flags still stand.
   if (!watchdogCheckOff("STEWARD_WATCHDOG_READBACK")) {
     try {
-      await readbackPass(found, alerted.deliveries ?? [], unresolved);
+      await readbackPass(found, alerted.deliveries ?? [], unresolved, unseen);
     } catch (err) {
       crash("read-back", err);
     }
@@ -2156,6 +2164,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
   found.stuck.push(...raiseFaults(alerted.crashes, broken).map((line) => `a watchdog check does not work: ${line}`));
 
   pruneRows(alerted, cutoff);
+  settleDeliveries(p.alertedPath, unseen, "readback-failed");
   // Each failed send and each cut notice made since the last scan is counted once here (sweepDeliveries writes the count into the file first).
   const swept = sweepDeliveries(p.alertedPath);
   scanActive = false; // sends after this point are counted on their own log rows, not by a scan
