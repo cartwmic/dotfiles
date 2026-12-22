@@ -266,6 +266,9 @@ class NewMergeToolTest(unittest.TestCase):
         batch = {**land(at(1), "review", "written", "l1", 7), "prs": [7, 8]}
         for row, ok in ((land(at(1), "review", "written", "l1", 7, prs=None), False), (land(at(1), "review", "written", "l1", 7, prs=[]), False), (land(at(1), "load", "ok", "l1", 7, prs=None), False), (land(at(1), "flag", "checked", "l1", 7, prs=None), False),
                         (land(at(1), "review", "written", "l1", 7, prs=None, pr=7), True), (batch, True), (land(at(1), "result", "refused", "l1", 7, prs=None), True),
+                        ({**review(at(1), "recorded", "v1", None, 1), "prs": [7]}, False),                                      # its PR is in pr, and only there
+                        *((land(at(1), stage, outcome, "l1", 7, prs=None, pr=7), False) for stage, outcome in (("merge", "sending"), ("result", "merged"))),       # what is merged is in prs, and only there
+                        ({**land(at(1), "result", "approved", "l1", 7, prs=None, pr=7), "action": "owner-override"}, False),
                         (land(at(1), "load", "ok", "l1", 7, duration_ms=None), False), (review(at(1), "ok", "v1", 7, duration_ms=None), False), (review(at(1), "ok", "v1", 7), True)):
             got = pw.Part("a log", "omarchy")
             pw.parse([json.dumps(row)], pw.pick_land, got, NOW)

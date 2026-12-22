@@ -183,8 +183,6 @@ def pick_land(r):
         raise ValueError("a row that does not say what landed")
     if not prs and pr is None and (kind, outcome) != ("land/result", "refused"):          # a refused try counts by itself; any other row counts for its PRs
         raise ValueError("a row that names no PR")
-    if r.get("duration_ms") is None:
-        raise ValueError("a step that does not say when it began")
     if kind == "review/review" and outcome in ("recorded", "incomplete") and round_ is None:
         raise ValueError("a review that does not say its round")
     if kind == "flag-ruling/review" and (pr is None or not flag):
@@ -196,7 +194,7 @@ def pick_land(r):
         failed = text(r, "failed_stage")
         result = json.dumps({"ts": t.isoformat(), "action": action, "stage": stage, "outcome": outcome, "run": run, "change_id": text(r, "change_id"), "repo": repo, "prs": prs or [],
                   "failed_stage": failed if failed in STAGES else "other"})
-    return Land(t, kind, outcome, run, repo, tuple(prs or ()), pr if stage == "review" else None, t - timedelta(milliseconds=number(r, "duration_ms")), cost or (None if action == "review" else cost), flag, round_, positive, result)        # the review command writes 0 for a call with no price
+    return Land(t, kind, outcome, run, repo, tuple(prs or ()), pr if stage == "review" else None, t - timedelta(milliseconds=number(r, "duration_ms")), cost or (None if action == "review" else cost), flag, round_, positive, result)        # no duration is a TypeError: when it began is unknown. The review command writes 0 for a call with no price
 
 
 PICKS = {"land": pick_land, "guard": pick_guard, "models": pick_check, "samples": pick_sample, "public": pick_public}
