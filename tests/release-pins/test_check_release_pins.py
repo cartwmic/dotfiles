@@ -22,6 +22,7 @@ import inproc  # noqa: E402
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/check-release-pins.py"
 TOOLS = ("loop-engine", "lean-change", "policy-document", "bookends-check")
+HARNESS_MARKERS = ("CLAUDECODE", "CODEX_THREAD_ID", "CURSOR_AGENT", "PI_CODING_AGENT", "ANTIGRAVITY_AGENT")
 MISE_PATH = "dot_config/mise/config.toml"
 KIT_PATH = "dot_local/share/agent-kit/package.json"
 
@@ -66,8 +67,13 @@ if args[:1] in (["issue"], ["label"]):
         issue = next(i for i in issues if str(i["number"]) == args[2])
         issue["title"], issue["body"] = option("--title"), option("--body")
     elif command == "issue close":
-        next(i for i in issues if str(i["number"]) == args[2])["open"] = False
+        next(i for i in issues if str(i["number"]) == args[2]).update(open=False, closed_with=option("--comment"))
     save()
+    sys.exit(0)
+if args == ["api", "user", "--jq", ".login"]:
+    if state.get("login_error"):
+        fail(state["login_error"])
+    print("octo-login")
     sys.exit(0)
 path = args[1] if args[:1] == ["api"] else ""
 key = "le" if "loop-engine/releases/latest" in path else "ak" if "packages/npm/agent-kit/versions" in path else None
@@ -121,7 +127,7 @@ class Fixture(unittest.TestCase):
             self.state.update({k: v for k, v in self.after().items() if k in ("issues", "labels", "calls")})
         self.state.update(state)
         (self.dir / "state.json").write_text(json.dumps(self.state))
-        env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_REF", "XDG_STATE_HOME")}   # CI sets GITHUB_REF for the suite itself
+        env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_REF", "XDG_STATE_HOME", *HARNESS_MARKERS)}   # CI sets GITHUB_REF for the suite itself, an agent's shell sets a marker
         env.update(PATH="%s:%s" % (self.dir / "bin", os.environ["PATH"]), FAKE_GH_STATE=str(self.dir / "state.json"),
                    XDG_STATE_HOME=str(self.dir / "xdg"), **extra_env)
         return inproc.run(SCRIPT, *args, env=env, cwd=cwd)  # a real start the first time, in process after (tests/support/inproc.py)
@@ -294,6 +300,22 @@ class MainModeTests(Fixture):
             self.assertRegex(record["utc"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
             self.assertEqual(record["action"], "check-release-pins")
             self.assertIn("duration_ms", record)
+
+    def test_the_closing_note_has_the_agent_written_header_only_when_an_agent_runs_the_check(self):
+        text = "Every pin matches its latest release."
+        for environ, want in (({}, text), ({"CLAUDECODE": ""}, text), ({"CLAUDECODE": "1"}, "> [!NOTE]\n> 🤖 Agent-assisted reply for @octo-login\n\n" + text)):
+            with self.subTest(environ):
+                self.run_check({"loop-engine": "0.48.1"})
+                result = self.run_check(extra_env=environ)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.after()["issues"][-1]["closed_with"], want)
+
+    def test_an_agent_whose_login_cannot_be_read_posts_no_note_and_the_check_says_so(self):
+        self.run_check({"loop-engine": "0.48.1"})
+        result = self.run_check(extra_env={"PI_CODING_AGENT": "true"}, login_error="HTTP 401: Bad credentials")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("HTTP 401: Bad credentials", result.stdout + result.stderr)
+        self.assertEqual(len(self.open_issues()), 1)
 
     def test_a_pin_missing_from_the_config_stops_the_check(self):
         (self.dir / "mise.toml").write_text('gh = "latest"\n')

@@ -38,6 +38,9 @@ Advisor tool. If you have it, call it once per session, early, before you commit
 <!-- rule global-waiting tier=4 target=3 -->
 Waiting. Wait for CI with `gh run watch <id> --exit-status --interval 60` (the default 3 s poll costs ~3,300 API calls an hour) and for long jobs with `run-and-wake`. Never poll by hand in a loop.
 
+<!-- rule global-parallel tier=4 -->
+Parallel work. Keep adding safe parallel work until a measured limit stops it. Name the limit and its number, then fix it if the fix is cheap, or accept it and say why. A pause names what ends it, and whoever ordered it lifts it.
+
 <!-- rule global-ownership tier=4 -->
 Ownership. A codebase you work in is yours: what it's for and how it's built are your call, and you'll keep building on it. Merge duplicate code and fix bugs you find nearby. The escalation rules below still hold.
 

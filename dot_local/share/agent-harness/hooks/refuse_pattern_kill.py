@@ -11,6 +11,7 @@ Input: JSON on stdin with the command at tool_input.command (Claude's and Pi's s
 Output: exit 2 and the reason on stderr when a simple command in the text is pkill or killall, or a bash_rules check refuses it, else exit 0.
 It fails open: input it cannot read is allowed, and an error inside bash_rules allows the command, so a bug never stops an agent from working. One fault fails closed: with gh_surface.py
 missing beside bash_rules.py, a command that runs gh is refused and names the file to restore (every other command still runs).
+A check that hangs does not fail open: after DEADLINE_S the command is refused (guard_deadline.py; without that file the guard has no limit of its own and the limits around it still hold).
 The bash_rules checks that depend on the profile read AGENT_HARNESS_PROFILE, else the file `profile` beside this script (rendered by chezmoi).
 The heavy-job check runs in the agent host pod (AGENT_HARNESS_CONTAINER=true, else the file `container` beside this script reads `true`, rendered by chezmoi from container mode), and on a personal-profile Linux machine outside the pod for a heavy command not run through `heavy-gate`.
 Every bash_rules refusal is also written as one JSON line ({ts, action, rule, tool, cwd, matched}; `matched` is the command name the rule found, from its fixed list such as `npx vitest`, else null; never the command text, which can hold a token) to ~/.local/state/agent-harness/guard.jsonl (AGENT_HARNESS_GUARD_LOG overrides the path); a write that fails is ignored.
@@ -28,6 +29,10 @@ import re
 import subprocess
 import sys
 
+CHECK = "shell command check"
+DEADLINE_S = 15  # the slowest honest run seen on a busy computer took 4.5 s. Each lookup below and in bash_rules.py has a shorter limit; several in one command can add up to more, and then the command is refused
+DOOR_LOOKUP_S = 10
+LAND_REVIEW_LOOKUP_S = 5
 REFUSED = ("pkill", "killall")
 MESSAGE = (
     "{name} is refused in agent sessions: a pattern kill can hit another agent's jobs. "
@@ -476,9 +481,9 @@ class DoorSource:
         so rules that stop arriving can be traced. The line names the failure, never the command."""
         try:
             run = subprocess.run(self.command, input=json.dumps({"run": self.run, "kind": "cmd", "value": command_text, "adapter": self.adapter}),
-                                 capture_output=True, text=True, timeout=15, env=dict(self.env, COORDINATOR_STATE_DIR=self.state))
+                                 capture_output=True, text=True, timeout=DOOR_LOOKUP_S, env=dict(self.env, COORDINATOR_STATE_DIR=self.state))
         except subprocess.TimeoutExpired:
-            return self.failed("the renderer timed out after 15 s")
+            return self.failed("the renderer timed out after %d s" % DOOR_LOOKUP_S)
         except Exception as error:
             return self.failed("the renderer could not start (%s)" % type(error).__name__)
         stderr = (run.stderr or "").strip().splitlines()
@@ -603,17 +608,19 @@ def gh_surface_missing(command, raw):
 
 
 def requires_land_review(repo):
-    """Only an affirmative main protection requirement switches the hook to land."""
+    """Whether main takes merges only through `land`. Only an affirmative protection requirement counts; None when GitHub did not answer in time, which refuses the merge."""
     if not re.fullmatch(r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+", repo) or repo.split("/")[1] in (".", ".."):
         return False
     try:
         result = subprocess.run(["gh", "api", "repos/%s/branches/main/protection/required_status_checks" % repo],
-                                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=5)
+                                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=LAND_REVIEW_LOOKUP_S)
         if result.returncode:
             return False
         data = json.loads(result.stdout)
         return "land/reviewed" in (data.get("contexts") or []) or any(c.get("context") == "land/reviewed" for c in (data.get("checks") or []))
-    except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError, TypeError):
+    except subprocess.TimeoutExpired:
+        return None
+    except (OSError, ValueError, AttributeError, TypeError):
         return False
 
 
@@ -717,6 +724,15 @@ def search_tool_message(raw):
     return str(found)
 
 
+def arm_deadline():
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import guard_deadline
+    except ImportError:
+        return
+    guard_deadline.arm(CHECK, DEADLINE_S)
+
+
 def main(argv):
     raw = ""
     if len(argv) >= 3 and argv[1] == "--command":
@@ -748,4 +764,5 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    arm_deadline()
     sys.exit(main(sys.argv))

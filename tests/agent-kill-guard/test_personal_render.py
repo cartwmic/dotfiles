@@ -71,6 +71,8 @@ class PersonalRender(unittest.TestCase):
             '    "Run the job on kgate (`run-and-wake -- kgate -- <cmd>`), or in a throwaway namespace on the homelab cluster under ledger grant 21 "',
         'ONE_TEST = "To run a test, type `kgate test <file> [Class.test_m]` or `kgate test <folder>`: one named test runs here for up to a minute, the rest on the cluster (for a long run: `run-and-wake -- kgate test <folder>`)."':
             'ONE_TEST = "One Python test while editing is fine here: `python3 tests/<folder>/test_x.py Class.test_m` (the file run directly), `python3 -m unittest pkg.module.Class.test_name`, `pytest path.py::test_x` or `pytest -k expr`."',
+        '        message = Matched(_comment_refusal(gh, repo or "OWNER/REPO"), "gh " + command)':
+            '        message = Matched(PUBLIC_COMMENT % (gh.group, gh.verb, repo or "OWNER/REPO", gh.group, gh.verb), "gh " + command)',
     }
 
     def test_every_line_of_the_personal_render_is_in_the_work_render(self):
@@ -85,7 +87,9 @@ class PersonalRender(unittest.TestCase):
 
     @staticmethod
     def strip_switch(text):
-        """The one thing the personal render adds: the shartifact-switch rule (the Bash side of the vouch kill-switch guard), its two header lines and its place in RULES."""
+        """The two things the personal render adds: the shartifact-switch rule (the Bash side of the vouch kill-switch guard), its two header lines and its place in RULES, and
+        the wording that names the agent-written header."""
+        text = re.sub(r"# --- agent-header: personal only \(begin\) ---.*?# --- agent-header: personal only \(end\) ---\n", "", text, flags=re.S)
         text = re.sub(r"# --- shartifact-switch: personal only \(begin\) ---.*?# --- shartifact-switch: personal only \(end\) ---\n", "", text, flags=re.S)
         text = re.sub(r"  shartifact-switch \(personal only\).*\n.*\n", "", text)
         return text.replace("shartifact_switch_rule, ", "")
@@ -94,6 +98,24 @@ class PersonalRender(unittest.TestCase):
         self.assertIn("def shartifact_switch_rule", self.personal)
         self.assertNotIn("shartifact_switch_rule", self.work)
         self.assertNotIn("disable-shartifact-vouch", self.work, "the work render names nothing of the personal kill switch")
+
+    def test_the_comment_refusals_name_a_way_the_gh_wrapper_lets_through(self):
+        bash_rules = _load_personal_bash_rules()
+
+        def refusal(text):
+            ctx = bash_rules.Context(tool="Bash", profile="personal", env={"HOME": "/nonexistent"}, cwd="/work", read_file=lambda path: None, origin_of=lambda directory: None,
+                                     platform="linux", visibility=lambda repo: "public")
+            return str(bash_rules.refusal(text, ctx)[1])
+        reply = refusal("gh pr comment 5 -R o/r --body hello")
+        self.assertIn("`pr-thread-reply --repo o/r --pr N --body-file F`", reply)
+        self.assertNotIn("gh pr comment ...", reply)      # no raw gh command to copy
+        for text in ("gh issue comment 5 -R o/r --body hello", "gh pr comment 5 -R o/r --edit-last --body hello", "gh pr review 5 -R o/r --comment --body hello"):
+            with self.subTest(text):
+                said = refusal(text)
+                self.assertIn("public-text-check --repo o/r --file comment=F", said)
+                self.assertIn("the line `> [!NOTE]`, the line `> \U0001f916 Agent-assisted reply for @LOGIN`", said)
+        for word in ("pr-thread-reply", "AGENT_HEADER", "Agent-assisted"):
+            self.assertNotIn(word, self.work)
 
     def test_no_personal_refusal_mentions_ledger(self):
         """Every refusal the personal render can give, and its module docstring, is free of the retired word "ledger". Each case must be refused by the rule it names, and together they reach every rule the personal render runs."""

@@ -68,13 +68,17 @@ test("a spawn failure (missing script) or a crashing adapter lets the call throu
 	assert.equal(await throwing({ toolName: "bash", input: { command: "x" } }, { cwd: "/w" }), undefined);
 });
 
-test("a hung adapter is killed at the time box and the call passes", async () => {
+test("a hung adapter is killed at the time box and the call is refused, with a line in the guard log", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "vouch-hang-"));
 	const script = join(dir, "hang.py");
 	writeFileSync(script, "import time\ntime.sleep(60)\n");
 	const started = Date.now();
-	assert.equal(await guard({ script, timeoutMs: 300 })({ toolName: "bash", input: { command: "x" } }, { cwd: "/w" }), undefined);
+	const log = join(dir, "state/guard.jsonl");
+	const blocked = await guard({ script, timeoutMs: 300, env: { AGENT_HARNESS_GUARD_LOG: log } })({ toolName: "bash", input: { command: "x" } }, { cwd: "/w" });
+	assert.equal(blocked?.block, true);
+	assert.ok(blocked?.reason.includes("the page check did not finish in 0.3 seconds"), blocked?.reason);
 	assert.ok(Date.now() - started < 10_000);
+	assert.deepEqual(readCalls(log).map((line) => [line.check, line.limit, line.timed_out_s]), [["page check", "pi", 0.3]]);
 });
 
 test("tools the gates do not look at never start the adapter", async () => {

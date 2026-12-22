@@ -93,7 +93,7 @@ const saveRecord=r=>{
 };
 const recordDir=pr=>path.join(tmpState,'coordinator/reviews',repo.replace('/','-')+'-'+pr);
 const record={repo,source:'owner-1',lines:['1. Keep spaces exactly.','2. Include the second file.'],exclusions:['No renames.'],
-  plane:'Plane: AGENT-467',design:'design: reviewed design-1',exceptions:[],card:'card'};
+  plane:'Plane: AGENT-467',design:'design: skipped A revert undoes it.',exceptions:[],card:'card'};
 record.sha256=hashIntent(record);
 function decision(id, request, choice, message, reason='', evidence={}) {
  const result = {key:request.key,outcome:'answered',choice};
@@ -137,7 +137,7 @@ const reviewed=(pr,change=r=>r)=>{
  for(const seat of reviewers()) result=R.addReview(result,1,{name:seat.name,model:seat.model,executedModel:seat.model,kind:'full',covered:[],skipped:[],fits:true,fitsReason:''},[]);
  saveRecord(change(result));
 };
-const note=(extra={})=>({key:'line-1',where:'price.py:1',breaks:'It loses a space.',serious:false,...extra});
+const note=(extra={})=>({key:'line-1',where:'price.py:1',breaks:'It loses a space.',happens:'Somebody prices a name with two spaces.',serious:false,...extra});
 const mark=(kind,extra={})=>({mark:kind,reason:'It is meant to.',at:'2026-12-22T00:00:00Z',card:'',...extra});
 // The last round again, with one finding from the first reviewer.
 const withFinding=(extra={},fits=true)=>r=>{
@@ -214,6 +214,8 @@ async function resume(run){
 // Change what GitHub has while a run stands still.
 const github=change=>{ const all=JSON.parse(fs.readFileSync(file('snapshot'))); change(all); fs.writeFileSync(file('snapshot'),JSON.stringify(all)); };
 const calls=()=>fs.readFileSync(file('calls'),'utf8').split('\n').filter(Boolean).map(JSON.parse);
+const mainThread='a6ef7baf-c273-4a3e-91f8-535cef4d7aaf';
+const appendRow=row=>fs.appendFileSync(path.join(dir,'actions.jsonl'),JSON.stringify(row)+'\n');
 const plane=()=>fs.existsSync(file('plane'))?fs.readFileSync(file('plane'),'utf8').trim().split('\n').map(JSON.parse):[];
 const threadSends=()=>sends().map(s=>({thread:s.args[2],body:s.stdin}));
 // `change` edits the finished review land finds. null leaves the record that is there.
@@ -604,6 +606,9 @@ assert(!result.trace.some(row=>row.step==='publish-status'));
 const risky=await land('',[7],'right',{change:marked('declined',{},{serious:true})});
 assert.equal(risky.trace.filter(row=>row.action==='serious-declined').length,1,'an override merge logs what the lead declined');
 assert.match(risky.sends[0].body,/pull\/7, by the owner's override\.\nFindings left as they are:\n#7 \(serious\): It loses a space\. \(It is meant to\.\)$/);
+const unmarked=await land('',[7],'right',{change:withFinding({serious:true})});
+same(unmarked.sends.map(s=>s.thread),['coord-thread',mainThread]);
+assert.match(unmarked.sends[1].body,/pull\/7, by the owner's override\.\nFindings nobody marked:\n#7 \(serious\): It loses a space\.$/);
 assert.match((await land('',[7],'right',{change:marked('follow-up')})).sends[0].body,/override\.\nFindings for a follow-up:\n#7: It loses/);
 assert.match((await land('',[7],'right',{change:withFinding()})).sends[0].body,/override\.\nFindings nobody marked:\n#7: It loses a space\.$/);
 data.moved=commit('new-main',base,{'unrelated':'other'});
@@ -614,6 +619,59 @@ await reject('',/Override requires/,[7],'right');
 assert(!calls().some(a=>a[1]==='create'));
 await reject('',/exact repository/,[7,8],'right');
 assert.equal(git('ls-remote','origin','refs/heads/land/*'),'');
+""")
+
+    def test_only_a_later_no_from_the_owner_beats_an_override(self):
+        self.journey(r"""
+const id='1-'+first.name+'-1', got={}, want={}, before='2026-12-19T00:02:30Z', after='2026-12-19T00:04:00Z', later='2026-12-19T00:05:00Z';
+// The override is answered at 00:03.
+const override=sha=>{
+ const target=repo+'#7@'+sha, card='override-'+sha.slice(0,7);
+ decision(card,{key:'land-override:'+target,decision:'Override review for '+target+'?',choices:['override','hold']},'override','please override','incident');
+ return card;
+};
+const forget=()=>sql("DELETE FROM transcript WHERE event->>'$.id' LIKE 'card-%'");
+const answer=(card,ask,choice,answeredAt)=>decision('card-'+card,ask,choice,choice,'',{answer:{answeredAt}});
+const tried=async(name,expected,sha=data[7].head.sha)=>{
+ fs.rmSync(file('decision'),{force:true});
+ const {outcome,summary}=await land('',[7],override(sha),{change:null});
+ got[name]=outcome==='merged'?outcome:summary; want[name]=expected;
+ assert(!fs.existsSync(file('decision')),name+': an override opens no card');
+};
+const stops=why=>'The override does not answer this. #7: '+why+'An answered owner card for this exact request is required. See change settle <pr>, or run change review <pr>.';
+const risk=(extra={},kind='follow-up')=>{ reviewed(7,marked(kind,{card:'card-risk',...extra},{serious:true})); return R.markQuestion(readRecord(repo,7),id,mark(kind,extra)); };
+const unfit=()=>{ reviewed(7,marked('declined',{},{},false)); return R.fitsQuestion(readRecord(repo,7)); };
+for(const [kind,ask,why] of [['risk',risk,id+': '],['unfit',unfit,'a reviewer says it does not fit what the owner approved. ']]){
+ for(const [name,choice,at,expected] of [['no, later','reject',after,stops(why)],['no, at the same time','reject','2026-12-19T00:03:00Z',stops(why)],['no, without a time','reject',null,stops(why)],
+  ['no, earlier','reject',before,'merged'],['yes, later','approve',after,'merged'],['no answer',null,null,'merged']]){
+  forget(); const asked=ask(); if(choice) answer('risk',asked,choice,at);
+  await tried(kind+': '+name,expected);
+ }
+}
+// The owner said no, and then the lead asked again or declined it. A new yes from the owner does undo it.
+for(const [name,extra,yes,expected] of [['asked again',{card:'card-again'},false,stops(id+': ')],['declined instead',{card:''},false,stops(id+': ')],['asked again, yes',{card:'card-again'},true,'merged']]){
+ forget(); answer('risk',risk(),'reject',after);
+ const again=risk({at:'2026-12-22T01:00:00Z',...extra},extra.card?'follow-up':'declined'); if(yes) answer('again',again,'approve',later);
+ await tried(name,expected);
+}
+// A no without a time may be the newest answer.
+forget(); answer('risk',risk(),'reject',null); answer('again',risk({at:'2026-12-22T01:00:00Z',card:'card-again'}),'approve',later);
+await tried('no without a time, then yes',stops(id+': '));
+// A later yes that nobody can prove is not a no.
+forget(); decision('card-risk',risk(),'approve',null,'',{answer:{answeredAt:after,answeredBy:'client',answeredBySession:'gone',ownerMessage:undefined}});
+await tried('yes, not proven','merged');
+// Fixed after the no. The answer about another finding, 1-<name>-10, is not this one's.
+forget(); const asked=risk(); answer('risk',asked,'reject',after);
+addEntry(repo,7,()=>({type:'mark',id,mark:mark('fixed')})); await tried('no, then fixed','merged');
+forget(); risk(); answer('other',{...asked,key:asked.key.replace(id+'-',id+'0-')},'reject',after); await tried('no, about another finding','merged');
+// Without an override an unanswered card and an earlier no still stop the merge.
+forget(); risk(); await reject('',/The review is not complete\. .*Await owner decision card-risk/,[7],'',{change:null});
+answer('risk',asked,'reject',before); await reject('',/The review is not complete\. .*An answered owner card/,[7],'',{change:null});
+// A newer head that nobody reviewed.
+forget(); risk(); answer('risk',asked,'reject',after);
+data[7]=pin(commit('newer',head,{'price.py':"print('a  b')\n"}));
+await tried('no, on an older head',stops(id+': '));
+same(got,want);
 """)
 
     def test_executable_change_forwards_notify_thread_id(self):
@@ -645,6 +703,10 @@ assert.equal(mergeStatusFromLines([mergeStep, sending], 'r1').status, 'merged');
 assert.equal(mergeStatusFromLines(['{broken r1'], 'r1').status, 'unknown');
 assert.equal(mergeStatusFromLines(['"r1"'], 'r1').status, 'unknown');
 assert.equal(mergeStatusFromLines(['{broken other'], 'r1').status, 'unmerged');
+// Everyone was told: both steps are done, or the one step of a run from before there were two.
+const told = (...steps) => mergeStatusFromLines([mergeStep, ...steps.map(([step, outcome]) => JSON.stringify({ run: 'r1', action: 'land', stage: 'after-merge', outcome, step }))], 'r1').told;
+same([told(['tell-coordinator', 'ok']), told(['tell-main-serious', 'ok']), told(['tell-coordinator', 'refused'], ['tell-main-serious', 'ok']),
+  told(['tell-coordinator', 'ok'], ['tell-main-serious', 'ok']), told(['tell-main', 'ok'])], [false, false, false, true, true]);
 // Valid merge marker wins over corrupt lines in either line order.
 assert.equal(mergeStatusFromLines(['{broken r1', mergeStep], 'r1').status, 'merged');
 assert.equal(mergeStatusFromLines([mergeStep, '{broken r1'], 'r1').status, 'merged');
@@ -771,7 +833,7 @@ assert.match(result.summary,/is not marked/);
 assert.equal(log().findLast(r=>r.stage==='result').failed_stage,'merge');
 """)
 
-    def test_a_declined_complaint_merges_and_the_owner_is_told_once(self):
+    def test_a_declined_complaint_merges_and_the_coordinator_is_told_once(self):
         self.journey(r"""
 data[7].title='Keep the spaces';
 const result=await land('',[7],'',{change:r=>{
@@ -781,7 +843,7 @@ const result=await land('',[7],'',{change:r=>{
 }});
 assert.equal(result.outcome,'merged',JSON.stringify(result));
 assert.equal(result.sends.length,1,JSON.stringify(result.sends));
-assert.equal(result.sends[0].thread,'a6ef7baf-c273-4a3e-91f8-535cef4d7aaf');
+assert.equal(result.sends[0].thread,'coord-thread');
 assert.match(result.sends[0].body,/^Merged Keep the spaces https:\/\/github\.com\/.*\/pull\/7\./);
 assert.match(result.sends[0].body,/left as they are:\n#7: It loses a space\. \(It is meant to\.\)/);
 assert.match(result.sends[0].body,/follow-up:\n#7: The name is odd\. \(Rename it later\.\)/);
@@ -792,12 +854,24 @@ assert.match(batch.sends[0].body,/left as they are:\n#8 \(serious\): It can lose
 const risks=batch.trace.filter(r=>r.action==='serious-declined');
 same(risks.map(({ts,duration_ms,...row})=>row),[{change_id:risks[0].change_id,action:'serious-declined',stage:'after-merge',outcome:'declined',run:risks[0].run,repo,prs:[7,8],
  pr:8,head:member,reviewer:first.name,finding:'1-'+first.name+'-1',text:'It can lose a price.',reason:'Nobody reads it.'}]);
+// Main hears only of the serious one.
+same(batch.sends.map(s=>s.thread),['coord-thread',mainThread]);
+assert.match(batch.sends[1].body,/^Merged Keep the spaces .*\/pull\/7, Price .*\/pull\/8\.\nFindings left as they are:\n#8 \(serious\): It can lose a price\. \(Nobody reads it\.\)$/);
+// The thread that started the run gets neither.
+same((await land('',[7],'',{notifyThreadId:'lead-thread'})).sends.map(s=>s.thread),['coord-thread']);
 const later=await land('',[7],'',{change:marked('follow-up',{card:'risk'},{serious:true})});
 assert.equal(later.outcome,'refused'); assert(!later.trace.some(r=>r.action==='serious-declined'),'only a merge logs it');
 setSendMode('fail');
 const quiet=await land();
 assert.equal(quiet.outcome,'merged','a message that does not arrive undoes nothing');
-assert(quiet.trace.some(r=>r.step==='tell-main'&&r.outcome==='refused'));
+assert(quiet.trace.some(r=>r.step==='tell-coordinator'&&r.outcome==='refused'));
+// One send that fails does not stop the other.
+for(const [thread,step] of [['coord-thread','tell-coordinator'],[mainThread,'tell-main-serious']]){
+ setSendMode('not '+thread);
+ const half=await land('',[7],'',{change:marked('declined',{},{serious:true})});
+ same(half.sends.map(s=>s.thread),['coord-thread',mainThread]);
+ same(half.trace.filter(r=>/^tell-/.test(r.step)&&r.outcome==='refused').map(r=>r.step),[step]);
+}
 """)
 
     def test_work_that_does_not_fit_asks_the_owner_on_shared_work(self):
@@ -817,6 +891,56 @@ const result=await land('',[7],'',{change:marked('declined',{},{},false)});
 assert.equal(result.outcome,'merged',JSON.stringify(result));
 assert(!fs.existsSync(file('decision')),'the lead approves personal work');
 """, repo='cartwmic/scratch')
+
+    def test_one_try_asks_for_every_card_a_pr_needs(self):
+        self.journey(r"""
+const {reservedQuestion}=core('intent');
+const answer=(card,ask,choice)=>{ sql("DELETE FROM transcript WHERE event->>'$.id'='"+card+"'"); if(choice) decision(card,ask,choice,choice); };
+const reserved={...record,exceptions:['spend'],card:'spend'};
+reserved.sha256=hashIntent(reserved); decision('spend',question(reserved),'approve','approve');
+fs.writeFileSync(path.join(dir,'intents',reserved.sha256+'.json'),JSON.stringify(reserved));
+data[7].body=data[7].body.replace(record.sha256,reserved.sha256);
+const target=repo+'#7@'+head, id='1-'+first.name+'-1', wait=card=>'Await owner decision '+card+', then retry land';
+decision('right',{key:'land-override:'+target,decision:'Override review for '+target+'?',choices:['override','hold']},'override','please override','incident');
+const first7='#7: '+wait('reserved')+'.', no='An answered owner card for this exact request is required';
+const incomplete=(...why)=>'The review is not complete. #7: '+why.join('; ')+'. See change settle <pr>, or run change review <pr>.';
+const unfit='a reviewer says it does not fit what the owner approved. ';
+// One serious finding left for later, and a reviewer who says the work does not fit: three cards with the reserved action.
+reviewed(7,marked('follow-up',{card:'risk'},{serious:true},false));
+const ask=reservedQuestion(reserved,7,head), risk=R.markQuestion(readRecord(repo,7),id,mark('follow-up')), fits=R.fitsQuestion(readRecord(repo,7));
+const tried=async(override='')=>{ fs.rmSync(file('decision'),{force:true}); const {outcome,summary}=await land('',[7],override,{change:null}); return outcome==='merged'?outcome:summary; };
+const lastAsked=()=>JSON.parse(fs.readFileSync(file('decision'))).key;
+assert.equal(await tried(),first7+' '+incomplete(id+': '+wait('risk'),unfit+wait('fits'))); assert.equal(lastAsked(),fits.key);
+// Two yeses of three are not enough. An override answers all but the reserved action.
+const all={reserved:ask,risk,fits};
+for(const open of Object.keys(all)){
+ for(const card of Object.keys(all)) answer(card,all[card],card===open?null:'approve');
+ for(const override of ['','right']){
+  const said=await tried(override);
+  if(override&&open!=='reserved') assert.equal(said,'merged'); else assert.match(said,new RegExp('^((?!Await).)*'+wait(open)+'((?!Await).)*$'));
+ }
+}
+// After a "no" nothing more is asked.
+for(const card of Object.keys(all)) answer(card);
+answer('reserved',ask,'reject'); assert.equal(await tried(),no); assert.equal(lastAsked(),ask.key);
+answer('reserved'); answer('risk',risk,'reject');
+assert.equal(await tried(),first7+' '+incomplete(id+': '+no)); assert.equal(lastAsked(),ask.key);
+// Nor while the review itself is not done.
+answer('risk',risk,'approve');
+for(const [change,why] of [[withFinding({},false),/is not marked/],[marked('fixed',{},{},false),/not rechecked/],
+ [r=>{ const x=marked('declined',{},{},false)(r); return {...x,rounds:x.rounds.map(at=>({...at,reviewers:[{...at.reviewers[0],skipped:['line-1']}]}))}; },/has not finished/]]){
+ reviewed(7,change); assert.match(await tried(),why); assert.equal(lastAsked(),ask.key);
+}
+reviewed(7,marked('follow-up',{card:'risk'},{serious:true},false));
+for(const card of Object.keys(all)) answer(card,all[card],'approve');
+// The check just before the merge says the same.
+const run=await stopAt('full-ci','land');
+for(const card of Object.keys(all)) answer(card);
+const {result}=await run.answer();
+assert.equal(result.summary,first7+' '+incomplete(id+': '+wait('risk'),unfit+wait('fits'))); assert(!calls().some(c=>c[1]==='merge'));
+for(const card of Object.keys(all)) answer(card,all[card],'approve');
+assert.equal(await tried(),'merged');
+""")
 
     def test_plane_follows_the_merge_and_cannot_stop_it(self):
         self.journey(r"""
@@ -936,6 +1060,84 @@ assert.equal(fixes.record.rounds[1].reviewers[0].kind,'fixes');
 await reject('',/2-.*-1 is not marked/,[7],'',{change:null});
 cli('settle','7','2-'+first.name+'-1','declined','It is right.');
 assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+""")
+
+    def test_a_recheck_that_goes_in_circles_is_told_and_logged_and_stops_nothing(self):
+        self.journey(r"""
+const circles=run=>run.trace.filter(r=>r.stage==='circles'&&r.outcome!=='ok');
+const change=(text,main)=>{
+ git('switch','-q','price'); if(main) git('merge','-q','--no-edit',main);
+ fs.writeFileSync(file('price.py'),text); git('commit','-qam','again'); git('push','-q','origin','price'); data[7]=pin(git('rev-parse','HEAD'));
+};
+// The real agent-check runs. Only its model is a stand-in, and it says yes to the questions in `yes`.
+copy(path.join(repoRoot,'dot_local/bin/executable_agent-check'),path.join(bin,'agent-check'));
+let asked='', yes=[];
+server.removeAllListeners('request');
+server.on('request',(req,res)=>{ let body=''; req.on('data',c=>body+=c); req.on('end',()=>{
+ if(body.includes('CURRENT ROUND')) asked=body;
+ const {model}=JSON.parse(body), ids=body.includes('CURRENT ROUND')?['repeat','oscillate']:['q1'];
+ res.end(JSON.stringify({model,answers:Object.fromEntries(ids.map(id=>[id,{noul:yes.includes(id)?0.99:0.01}]))}));
+}); });
+says=()=>({findings:[note()]});
+const one=await review();
+assert.deepEqual(circles(one),[],'a first review has nothing to compare');
+const main=commit('main-moved',base,{unrelated:'from main\n'});
+data.base=main; change("print('a b c')\n",main);
+cli('settle','7','1-'+first.name+'-1','fixed');
+says=()=>({findings:[note({breaks:'It adds a space.'})]});
+yes=['oscillate'];
+const two=await review();
+assert.deepEqual(circles(two).map(r=>[r.outcome,r.round,r.pr]),[['churn',2,7]],JSON.stringify(two.trace));
+assert.equal(two.outcome,'reviewed');
+assert.match(two.sends[0].body,/going in circles: this round undoes a change from an earlier round\./);
+for(const text of ['It loses a space.','It adds a space.','a b c']) assert(asked.includes(text),text);
+assert(!asked.includes('from main'),'a merge of main is not part of the round');
+change("print('a  b')\n"); cli('settle','7','2-'+first.name+'-1','fixed');
+const three=await review();
+assert.deepEqual(circles(three).map(r=>r.outcome),['churn'],'the same finding as last round needs no model');
+says=()=>({findings:[]});
+change("print('a b')\n"); cli('settle','7','3-'+first.name+'-1','fixed');
+const four=await review();
+assert.deepEqual(circles(four).map(r=>r.outcome),['progress']); assert(!four.sends[0].body.includes('circles'));
+says=()=>({findings:[note({breaks:'Another.'})]});
+// A check that cannot run changes nothing.
+change("print('ab')\n");
+fs.writeFileSync(path.join(bin,'agent-check'),'#!/bin/sh\nexit 2\n',{mode:0o755});
+const five=await review();
+assert.equal(five.outcome,'reviewed'); assert.deepEqual(circles(five).map(r=>r.outcome),['refused']);
+""")
+
+    def test_a_changed_request_starts_the_comparison_over_and_a_lost_version_does_not_stop_it(self):
+        self.journey(r"""
+const circles=run=>run.trace.filter(r=>r.stage==='circles'&&r.outcome!=='ok').map(r=>r.outcome);
+const change=text=>{ git('switch','-q','price'); fs.writeFileSync(file('price.py'),text); git('commit','-qam','again'); git('push','-q','origin','price'); data[7]=pin(git('rev-parse','HEAD')); };
+copy(path.join(repoRoot,'dot_local/bin/executable_agent-check'),path.join(bin,'agent-check'));
+says=()=>({findings:[note()]});
+await review();
+const records=recordDir(7);
+const edit=fn=>{ for(const name of fs.readdirSync(records,{recursive:true}).filter(n=>n.endsWith('.json'))) { const at=path.join(records,name), entry=JSON.parse(fs.readFileSync(at,'utf8')); if(entry.type==='round') { fn(entry); fs.writeFileSync(at,JSON.stringify(entry)); } } };
+edit(entry=>{ entry.head='0'.repeat(40); });
+change("print('a b c')\n");
+assert.deepEqual(circles(await review()),['churn'],'the same finding, and the version before is gone');
+edit(entry=>{ entry.intent='0'.repeat(64); });
+change("print('a b')\n");
+const fresh=await review();
+assert.equal(fresh.outcome,'reviewed'); assert.deepEqual(circles(fresh),[],'the first review of a changed request');
+""")
+
+    def test_a_clean_merge_of_main_does_not_count_as_a_round_without_findings(self):
+        self.journey(r"""
+const circles=run=>run.trace.filter(r=>r.stage==='circles'&&r.outcome!=='ok').map(r=>r.outcome);
+const push=()=>{ git('push','-q','origin','price'); data[7]=pin(git('rev-parse','HEAD')); };
+copy(path.join(repoRoot,'dot_local/bin/executable_agent-check'),path.join(bin,'agent-check'));
+says=()=>({findings:[note(),note({breaks:'Another.'})]});
+await review();
+data.base=commit('main-moved',base,{unrelated:'from main\n'});
+git('switch','-q','price'); git('merge','-q','--no-edit',data.base); push();
+assert.deepEqual(circles(await review()),[],'nobody read the merge');
+fs.writeFileSync(file('price.py'),"print('a b c')\n"); git('commit','-qam','again'); push();
+says=()=>({findings:[note({breaks:'It adds a space.'})]});
+assert.deepEqual(circles(await review()),['progress']);
 """)
 
     def test_a_clean_merge_of_main_asks_nobody_and_a_conflict_does(self):
@@ -1274,17 +1476,17 @@ assert.match(retry.sends[0].body,/by the owner's override\.$/); assert.equal(ret
 
     def test_a_run_that_ends_right_after_its_merge_says_so_once(self):
         self.journey(r"""
-const half=/ended: (cancelled|failed|refused)\.\nSummary: .*Merged, but the last steps did not all run\. Check the Plane item and tell Main/;
+const half=/ended: (cancelled|failed|refused)\.\nSummary: .*Merged, but the last steps did not all run\. Check the Plane item\. Tell the Coordinator .*, and Main /;
 const end=async(run,how='cancelled')=>{ t3Runs({[run.id]:ended}); await endOfRun('land',run.payload,how,run.id); };
 const fresh=()=>fs.rmSync(t3SendLog,{force:true});
-for(const at of ['serious-declined','plane-AGENT-467','tell-main']) for(const how of ['cancelled','failed']){
+for(const at of ['serious-declined','plane-AGENT-467','tell-coordinator']) for(const how of ['cancelled','failed']){
  reviewed(7); fresh();
  const run=await stopAt(at,'land');
  await end(run,how); await end(run,how);
  assert.equal(threadSends().length,1,at); assert.equal(threadSends()[0].thread,'lead-thread'); assert.match(threadSends()[0].body,half);
  assert.equal(log().findLast(r=>r.action==='end-notice').merged,true);
 }
-// Main has its message: nothing is added.
+// Everyone has the message: nothing is added.
 reviewed(7); fresh();
 const told=await stopAt('receipt','land');
 await end(told);
@@ -1293,11 +1495,18 @@ assert.equal(threadSends().length,1); assert.match(threadSends()[0].body,/^Merge
 const whole=await land(); fresh();
 await end({payload:{...told.payload,change_id:whole.trace[0].change_id},id:whole.trace[0].run});
 assert.equal(threadSends().length,0);
-// Main could not be told, so the starter is.
-reviewed(7); setSendMode('fail');
-const silent=await stopAt('receipt','land');
-setSendMode('ok'); fresh();
-await end(silent);
+// One of them could not be told, so the starter is.
+for(const thread of ['coord-thread',mainThread]){
+ reviewed(7,marked('declined',{},{serious:true})); setSendMode('not '+thread);
+ const silent=await stopAt('receipt','land');
+ setSendMode('ok'); fresh();
+ await end(silent);
+ assert.equal(threadSends().length,1); assert.match(threadSends()[0].body,half);
+}
+// The Coordinator has its message and the one to Main is still to be sent.
+reviewed(7,marked('declined',{},{serious:true}));
+const between=await stopAt('tell-main-serious','land'); fresh();
+await end(between);
 assert.equal(threadSends().length,1); assert.match(threadSends()[0].body,half);
 // T3 stopped after the merge was read back, and GitHub is silent afterwards. A cancel on top adds nothing.
 process.env.MERGE_GATE_READBACK_MS='1';
@@ -1485,7 +1694,7 @@ t3Runs({[run.id]:crashed}); cli('settle','7',id,'fixed'); t3Runs({[run.id]:{stat
 const retry=await resume(run);
 assert.equal(retry.outcome,'merged',JSON.stringify(retry));
 assert(!calls().some(c=>c[1]==='merge'));
-assert.equal(retry.sends.length,1); assert.match(retry.sends[0].body,told);
+same(retry.sends.map(s=>s.thread),['coord-thread',mainThread]); for(const {body} of retry.sends) assert.match(body,told);
 assert.equal(retry.trace.filter(r=>r.action==='serious-declined').length,1);
 const row=retry.trace.at(-1);
 same([row.action,row.outcome,row.merge_sha],['land','merged',JSON.parse(fs.readFileSync(file('snapshot')))[7].merge_commit_sha]);
@@ -1495,6 +1704,15 @@ const journal={land:script.journal.land};
 const again=await resume({...run,journal});
 assert.equal(again.outcome,'merged'); assert.equal(again.sends.length,0); assert.equal(plane().length,2);
 assert.equal(again.trace.filter(r=>r.action==='serious-declined').length,1);
+// One of the two was sent before T3 stopped.
+reviewed(7,marked('declined',{},{serious:true}));
+same((await resume(await stopAt('tell-main-serious','land'))).sends.map(s=>s.thread),[mainThread]); t3Runs({});
+// The run told Main everything, before this message went to the Coordinator.
+const older=await stopAt('tell-coordinator','land');
+appendRow({run:older.id,change_id:older.payload.change_id,action:'land',stage:'after-merge',outcome:'ok',step:'tell-main'});
+const replayed=await resume(older);
+assert.equal(replayed.outcome,'merged'); assert.equal(replayed.sends.length,0);
+await endOfRun('land',older.payload,'cancelled',older.id); assert.equal(threadSends().length,0); t3Runs({});
 // A mark between the merge and the message.
 reviewed(7,marked('declined',{},{serious:true}));
 const between=await stopAt('serious-declined','land');
@@ -1593,10 +1811,56 @@ same(recheck.record.findings.slice(2).map(f=>[f.breaks,f.serious]),[['It still d
 await reject('',/2-.*-1 is not marked/,[7],'',{change:null});
 """)
 
+    def test_a_finding_that_never_happens_in_normal_use_is_dropped(self):
+        self.journey(r"""
+const id='1-'+first.name+'-1', made='The log is lost.';
+fs.rmSync(file('decision'),{force:true});
+says=()=>({findings:[note({breaks:made,happens:' ',serious:true}),note()]});
+const result=await review();
+assert.equal(result.outcome,'reviewed'); assert.match(result.sends[0].body,/: 1 findings to mark\. /);
+same(result.record.findings.map(f=>[f.id,f.breaks]),[[id,note().breaks]]);
+const stored=fs.readdirSync(recordDir(7)).map(name=>JSON.parse(fs.readFileSync(path.join(recordDir(7),name)))).find(entry=>entry.type==='answer');
+same(stored.findings.map(f=>[f.breaks,f.happens]),[[made,' '],[note().breaks,note().happens]],'the raw answer is kept');
+const row=result.trace.find(r=>r.outcome==='recorded');
+same([row.findings,row.dropped],[2,1]);
+const list=cli('settle','7');
+assert(list.includes('occurs when: '+note().happens)); assert(!list.includes(made));
+await reject('',new RegExp('complete\\. #7: '+id+' is not marked\\. '),[7],'',{change:null});
+// The lead says it does not happen either, in one command.
+assert.match(cli('settle','7',id,'declined','No name has two spaces.'),/is complete/);
+const merged=await land('',[7],'',{change:null});
+assert.equal(merged.outcome,'merged',JSON.stringify(merged));
+assert(merged.sends[0].body.includes(note().breaks)); assert(!merged.sends[0].body.includes(made));
+assert(!fs.existsSync(file('decision')),'no owner card');
+same(log().filter(r=>r.action==='serious-declined'),[]);
+same(log().filter(r=>r.action==='change-settle'&&r.finding).map(r=>[r.finding,r.mark,r.trigger]),[[id,'declined',true]]);
+// A reviewer that says it is not really fixed sees when it occurs, and is asked to say so again.
+cli('settle','7',id,'fixed');
+says=(name,brief)=>{ assert(brief.includes(id+': price.py:1 It loses a space. It occurs when: '+note().happens)); assert(brief.includes('fill in happens again'));
+ return {findings:[note({key:id,breaks:'It still does.'})]}; };
+data[7]=pin(commit('price-again',head,{'price.py':"print('a  b')\n"}));
+same((await review()).record.findings.slice(1).map(f=>f.breaks),['It still does.']);
+await reject('',/2-.*-1 is not marked/,[7],'',{change:null});
+""")
+
+    def test_an_answer_that_does_not_say_when_a_finding_occurs_is_turned_back(self):
+        self.journey(r"""
+const {happens,...without}=note({serious:true});
+says=()=>({findings:[without]});
+const one=await review();
+assert.equal(one.outcome,'incomplete'); assert.match(one.summary,new RegExp(first.name+' did not finish'));
+same([one.record.rounds[0].reviewers,one.record.findings],[[],[]]);
+await reject('',new RegExp(first.name+' has not finished'),[7],'',{change:null});
+says=()=>({findings:[{...without,happens}]});
+const two=await review();
+assert.match(two.agents[0].brief,/Answer in this order/); assert.equal(two.outcome,'reviewed');
+same(two.record.findings.map(f=>f.happens),[happens]);
+""")
+
     def test_the_brief_says_which_lines_the_pr_claims(self):
         self.journey(r"""
 const whole=await review();
-assert.doesNotMatch(whole.agents[0].brief,/claim/);
+assert.doesNotMatch(whole.agents[0].brief,/covers approved|a claim, not a fact|Report any change those lines/);
 same(whole.trace.find(r=>r.outcome==='recorded').covers,[]);
 data[7].body+='\r\nCovers: 2\r\n';
 fs.rmSync(path.join(dir,'reviews'),{recursive:true});
@@ -1859,6 +2123,19 @@ same(all(add(named,b,{...found,key:'1-astra-1',breaks:'Not fixed.'})).slice(2),[
 same(all(add(later,b,found,{...found,key:'1-astra-1',breaks:'Not fixed.'},{...found,breaks:'New.'})).slice(1),[['2-nova-1',true],['2-nova-2',true],['2-nova-3',false]]);
 """)
 
+    def test_only_an_empty_answer_to_when_it_occurs_drops_a_finding(self):
+        self.check(r"""
+const rows=[{},{happens:''},{happens:' \n'},{happens:'Somebody saves twice.'}].map((extra,i)=>({...found,breaks:'Finding '+i+'.',serious:true,...extra}));
+same(rows.map(R.madeUp),[false,true,true,false]);
+const record=R.replay(intent.repo,7,[{type:'round',...at('a')},{type:'answer',round:1,reviewer:done(a),findings:rows}]);
+same(record.findings.map(f=>[f.id,f.breaks]),[['1-astra-1','Finding 0.'],['1-astra-2','Finding 3.']]);
+same(open(record,'a','text',[a]),['1-astra-1 is not marked','1-astra-2 is not marked']);
+same(R.leftOpen([record]),['Findings nobody marked:','#7 (serious): Finding 0.','#7 (serious): Finding 3.']);
+// It says so later, or takes it back later: what counts once stays.
+const later=R.addReview(record,1,done(a),[{...rows[1],happens:'Somebody saves an empty file.'},{...rows[3],happens:''}]);
+same(later.findings.map(f=>f.breaks),['Finding 0.','Finding 3.','Finding 1.']);
+""")
+
     def test_claimed_lines(self):
         self.check(r"""
 const claims=body=>R.claimedLines(body,7);
@@ -1906,15 +2183,17 @@ same(R.misfits(second),[]);
 same(R.misfits(R.addReview(second,2,no(b,'It adds a page.'),[])).map(x=>x.name),['nova']);
 """)
 
-    def test_the_owner_reads_every_open_finding_and_serious_ones_first(self):
+    def test_what_is_read_after_a_merge_has_serious_findings_first(self):
         self.check(r"""
 const record=(pr,...rows)=>rows.reduce((r,[,,kind,reason],i)=>kind?R.addMark(r,'1-astra-'+(i+1),mark(kind,reason,'card')):r,
  R.addReview(R.newRound({...empty,pr},at('a')),1,done(a),rows.map(([breaks,serious])=>({...found,breaks,serious}))));
 same(R.leftOpen([record(7,['Fixed.',true,'fixed','done'])]),[]);
-same(R.leftOpen([
+const both=[
  record(7,['Small.',false,'declined','fine'],['Leak.',true,'follow-up','later'],['Unread.',false],['Loss.',true,'declined','checked']),
  record(8,['Cost.',true],['Slow.',false,'declined','rare'],['Typo.',false,'follow-up','next']),
-]),[
+];
+same(R.leftOpen(both,true),['Findings left as they are:','#7 (serious): Loss. (checked)','Findings nobody marked:','#8 (serious): Cost.']);
+same(R.leftOpen(both),[
  'Findings left as they are:','#7 (serious): Loss. (checked)',
  'Findings for a follow-up:','#7 (serious): Leak. (later)',
  'Findings nobody marked:','#8 (serious): Cost.',
@@ -1935,6 +2214,7 @@ const again='This change was reviewed before.', only='Judge only the fixes: this
 const claim='The author says this PR covers', hint='Look at price.py.', last='Last time you said it does not fit:';
 const fixed=[{id:'1-astra-1',...found,serious:true},{id:'1-astra-2',...found,where:'other:2',breaks:'It is slow.'}];
 const full=sent({},[hint]);
+has(full,'happens (what somebody does in normal use so that it occurs)','Empty means dropped','stand-ins','a thing we do not have','a reply nobody has seen');
 has(full,'Seat: Reviewer Astra','Bar: cartwmic/scratch = shared','#7 at h1.','git -C "/a repo" diff f1 h1','line-2: 2. Two.','exclusion-1: None.',
  'principle-1, principle-2: the numbered sections of /rules.md','what would break for a user','one for every key above','Hints from a small model. They may be wrong.\n'+hint);
 lacks(full,again,claim,last,'the ID of a listed finding');
@@ -1953,6 +2233,7 @@ for(const job of [{},{kind:'fixes',conflict:true}]) starts(job,'Report a sentenc
 starts({kind:'fixes'},'Judge the fixes against it');
 has(sent({},[],[1,2]),claim+' approved line-1, line-2. This is a claim, not a fact.');
 for(const kind of ['full','fixes']){
+ has(sent({kind}),'A defect or a gap in the work is a finding, not a misfit. Set fits to false only if the work does something the owner did not approve, breaks an exclusion, or leaves out an approved line it claims. Say why in fitsReason.');
  has(sent({kind,before:done(a,{fits:false,fitsReason:'It drops line 2.'})}),last+' It drops line 2.');
  lacks(sent({kind,before:done(a)}),last);
 }

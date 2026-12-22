@@ -3,6 +3,7 @@ pooled test runs exactly once) and scripts/golden-effects.py (the golden effects
 subprocess; mise-tests-cover runs from a copy in a scratch repo with a small ci.yml and suites, so nothing here loads the real suites.
 Run: python3 tests/ci-par/test_mise_tests_scripts.py -v"""
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -46,7 +47,8 @@ class PoolRunnerTest(unittest.TestCase):
             self.assertTrue(result.stdout)
             for line in result.stdout.splitlines():
                 test_class = json.loads(line)["test"].split(".")[-2]
-                self.assertEqual([owner(c) for c in work if test_class in c.split()], [shard])
+                # A class split over two commands (-k 'Class.test_[a-g]') keeps both on the runner of its golden records.
+                self.assertEqual({owner(c) for c in work if re.search(rf"\b{test_class}\b", c)}, {shard})
                 selected.append(line)
         self.assertCountEqual(selected, golden.splitlines())
         self.assertTrue(all(owner(c) == "2" for c in commands if "tests/t3-hub" in c))

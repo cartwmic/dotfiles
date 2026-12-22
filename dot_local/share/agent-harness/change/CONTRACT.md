@@ -31,6 +31,16 @@ the field existed keeps its hash. `change intent` refuses a new or edited
 intent without it. `change brief` prints the examples first, and
 `change review` shows them to each reviewer.
 
+A request with `design: reviewed <id>` asks the owner to approve a plan, so
+`--ask` also needs `planRecord`: the path of a plan record, from the intent
+file's folder, that `plan-record check` passes. Without one that passes, no
+card opens. The card shows what the record says: what became of each owner
+message, what the plan deletes and what it leaves out. The field is not
+hashed, so it changes no intent that is already approved, and only `--ask`
+reads it. The same request text always gets the same card, so `--ask` with a
+corrected record is refused while the card with the older one is open. The
+message says how to withdraw that card and ask again.
+
 The file gains `sha256` and, with `--ask`, `card` (the decision run ID). No vouch round
 rewrites the owner's words. The card shows the exact record. The owner can
 answer directly on desktop or mobile. Main can relay a listed choice with
@@ -140,6 +150,13 @@ has the PR, just before it saves an answer, before it publishes the status and
 last of all before the merge call. If T3 restarts while a reviewer answers, run
 `change review` again.
 
+Each finding says in `happens` what somebody does in normal use so that it
+occurs. If the reviewer leaves it empty, the finding is dropped: it gets no ID,
+mark, recheck, owner card or line in the message after the merge. The stored
+answer keeps it, and the review's log row counts it as `dropped`. T3 turns back
+an answer in which a finding lacks the field, so it never counts as dropped. A
+finding saved before the field existed is kept, and so is one the tool adds.
+
 A finding stays serious once any reviewer called it serious. A repeat of it
 counts as serious, and so does a recheck's finding that it, or a repeat of it,
 is not really fixed. If a repeat is the first to call it serious, it is a finding of its
@@ -162,9 +179,9 @@ card must account for every line no PR has covered. No code checks that.
 follow-up says it is real and stays for now, so a finding the reviewer
 called serious needs `--owner` for that mark. Declining a serious finding
 needs no card, but the reason must name what was checked: a code line, a
-test or a run. If the lead cannot show it or is not sure, the risk counts
-as real: fix it, or ask the owner with `--owner`. The code checks only that
-a reason is there.
+test or a run. A serious finding that can happen here and that the lead wants
+to leave in goes to the owner with `--owner`. The code checks only that a
+reason is there.
 
 A serious risk the lead finds itself, which no reviewer reported, also
 reaches the owner before the merge: fix it, or send it up before `land` is
@@ -185,6 +202,11 @@ completes the round and an `unchanged` row is logged. That holds only for a
 merge git makes by itself. After a conflict, or when git cannot make the merge
 for another reason, those reviewers read the PR's whole diff again, even when
 nothing is left of it. A hand edit in a clean merge counts as a change.
+
+Once every reviewer finished a later round, `agent-check churn` compares the
+rounds of the same request. If it thinks they go in circles, the end notice says so, a `circles`
+row is logged and the watchdog flags it to the Coordinator. It never blocks a
+review or a merge, and a check that fails is only logged.
 
 The review is complete when the last round is for the PR's head and its
 approved text, every configured reviewer finished it, every finding is
@@ -256,13 +278,15 @@ happens in two rare cases:
    fix-forward card. Record a merge receipt only after successful readback.
 5. After the merge, comment on each cited Plane item and move it to Done,
    or to In Progress when a PR body has a `Remaining: <what is left>` line.
-   Send Main one message that names the declined and follow-up findings.
-   Those a reviewer called serious come first, whatever was decided about
-   them, and are marked as serious. Log
+   Send the Coordinator's thread one message that names the declined and
+   follow-up findings. Those a reviewer called serious come first, whatever
+   was decided about them, and are marked as serious. Main gets a message
+   only when a serious finding was declined or, after an override, not
+   marked. It names only those, with the reason. Log
    each declined serious finding as one `serious-declined` row. After an
-   override, the message also names findings nobody marked. It says there
+   override, the first message also names findings nobody marked. It says there
    was no review only when the PR has no review record.
-   A failure here is logged and never changes the merge result. The message
+   A failure here is logged and never changes the merge result. The messages
    and the rows use the marks as they were when `land` took the PR. After a
    restart, a part that the action log shows as done is not done again.
 
@@ -270,8 +294,8 @@ If a run ends without a merge, one notice goes to the thread that started
 it, or to the Coordinator. It checks the action log for a merge by that run
 first. When the log cannot be read, or shows that a merge was sent but not that
 it went through, the notice says to check GitHub. A run that ends after its
-merge but before Main has the message sends that notice too. It says that the PR
-merged and that the last steps did not all run.
+merge but before every message about it was sent sends that notice too. It says
+that the PR merged and that the last steps did not all run.
 
 To override review, `land --override <card-id>` requires decision key
 `land-override:OWNER/REPO#N@HEAD` and question
@@ -280,6 +304,12 @@ To override review, `land --override <card-id>` requires decision key
 that PR only. It never publishes a review status or creates an integration
 PR. A moved base or a head that needs recomposition blocks the override.
 Intent, public text, owner comments, Plane, CI, pinning and readback still apply.
+An override also wins over a missing or earlier answer about the review. It
+opens no card about a finding or about work that does not fit. Only the owner's
+later "no" stops it: the newest answer about a finding that is not marked
+`fixed`, or about whether shared work fits, is not `approve` and came after the
+override, or has no readable time. Asking again or marking the finding again
+does not undo that "no". Reserved actions still need their own card.
 
 ## Action log v1
 
@@ -327,7 +357,7 @@ For these commands only `stage=result` is terminal. Count once per
 the start and excluding the end. Keep refusals separate from successes.
 A `change-land` result counts a launch. The workflow result counts a
 landing attempt. Intermediate rows such as `load`, `hint`, `review`,
-`compose`, `merge` and `after-merge` never add usage. A missing or
+`circles`, `compose`, `merge` and `after-merge` never add usage. A missing or
 duplicate terminal row needs investigation. A confirmed merge has
 `action=land`, `outcome=merged` or `action=owner-override`,
 `outcome=approved` with the card and reason. Both carry the full 40-digit

@@ -107,6 +107,8 @@ MERGE_CHOICES = [{"value": "merge", "description": "Checks passed; merge now."},
 
 
 class OpenItems(unittest.TestCase):
+    script = OPEN_ITEMS  # BrokenOnPurpose points this at a copy with one rule broken
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="open-items-test-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -136,8 +138,8 @@ class OpenItems(unittest.TestCase):
             else:
                 env[key] = value
         if real:
-            return subprocess.run([sys.executable, str(OPEN_ITEMS), *args], input=stdin, capture_output=True, text=True, env=env, timeout=120)
-        return inproc.run(OPEN_ITEMS, *args, input=stdin, env=env, timeout=120, isolated=False, bytecode=False)
+            return subprocess.run([sys.executable, str(self.script), *args], input=stdin, capture_output=True, text=True, env=env, timeout=120)
+        return inproc.run(self.script, *args, input=stdin, env=env, timeout=120, isolated=False, bytecode=False)
 
     def log_rows(self):
         return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -596,6 +598,7 @@ class Measures(unittest.TestCase):
     setUp = OpenItems.setUp
     fixture_with = OpenItems.fixture_with
     run_open_items = OpenItems.run_open_items
+    script = OpenItems.script
     log_rows = OpenItems.log_rows
 
     def aged(self, question, hours):
@@ -696,12 +699,48 @@ class Measures(unittest.TestCase):
         self.assertEqual(b["owner_open_over_4h"], 3, "change-open and the merge-gate PR ask stay open, not read as ended; so does change-o")
         self.assertEqual(b["omitted_by_old_list"], 1, "only plan-blockers-o1 is not an old-list name")
 
+    def test_baseline_ends_a_run_at_its_queued_notice_and_not_when_the_watchdog_settles_it(self):
+        # Run A ends and its notice is queued. Run B has the same name and asks. Then the relay's answer about A arrives.
+        def row(utc_hours, **fields):
+            return dict({"utc": ago(utc_hours), "workflow": "steward-x", "run": "steward-x", "stage": "ask-owner"}, **fields)
+        env = self.workflows([
+            row(6, outcome="ask-notified", ask="of-run-a", mover="owner"),
+            row(5.5, outcome="relay-queued-timeout", runOutcome="completed", nonce="n1"),
+            row(5, outcome="ask-notified", ask="of-run-b", mover="owner"),
+            row(4.9, outcome="run-end-notified", runOutcome="completed", nonce="n1", loggedBy="watchdog"),
+        ])
+        self.fixture_with(all_items=[])
+        r = self.run_open_items(args=["--measures", "--baseline", "--json"], env_extra=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        b = json.loads(r.stdout)["baseline"]
+        self.assertEqual((b["ended_without_answer"], b["owner_open_over_4h"]), (1, 1), "A's question ended with A; B's stays open")
+
     def test_argument_combinations_that_do_not_make_sense_are_usage_errors(self):
         for args in (["--days", "3"], ["--baseline"], ["--match", "--json"], ["--measures", "--baseline", "--days", "0"]):
             r = self.run_open_items(args=args)
             self.assertEqual(r.returncode, 64, (args, r.stderr))
         self.assertEqual(self.log_rows()[-1]["outcome"], "usage-error")
 
+
+
+class BrokenOnPurpose(unittest.TestCase):
+    def test_each_broken_rule_of_a_queued_notice_fails_the_test_that_guards_it(self):
+        """The broken copy is a file of its own. A's question must end at its queued notice, and B's must not end at the watchdog's row."""
+        for rule, text, wrong in (
+            ("a queued notice ends no run", '"notify-skipped", "relay-queued-timeout")', '"notify-skipped")'),
+            ("a row of the watchdog ends a run", ' and row.get("loggedBy") != "watchdog"', ""),
+        ):
+            with self.subTest(rule), tempfile.TemporaryDirectory() as d:
+                source = OPEN_ITEMS.read_text()
+                self.assertEqual(source.count(text), 1, "the text of this rule moved: update this test")
+                copy = Path(d) / "open-items"
+                copy.write_text(source.replace(text, wrong))
+                test = Measures("test_baseline_ends_a_run_at_its_queued_notice_and_not_when_the_watchdog_settles_it")
+                test.script = copy
+                self.addCleanup(test.doCleanups)  # debug() stops at the failure and leaves them
+                with self.assertRaises(AssertionError) as failed:
+                    test.debug()
+                self.assertIn("A's question ended with A; B's stays open", str(failed.exception))
 
 
 class Fold(OpenItems):

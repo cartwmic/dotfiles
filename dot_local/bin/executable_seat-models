@@ -110,12 +110,15 @@ def adapters(policy):
     return found if isinstance(found, dict) else {}
 
 
+def rows_of(policy):
+    """Every row that can have an instance: the roles, and builder and scout, which are model settings. Mirrors rowsOf in the loader."""
+    found = [policy.get(key) for key in ("seats", "helper_settings")] if isinstance(policy, dict) else []
+    return {name: row for rows in found if isinstance(rows, dict) for name, row in rows.items()}
+
+
 def claude_seat_names(policy):
     """The seats that have a Claude Code seat file: the only names a seat-<name> instance may use. A missing policy gives none."""
-    seats = policy.get("seats") if isinstance(policy, dict) else None
-    if not isinstance(seats, dict):
-        return set()
-    return {name for name, d in seats.items() if isinstance(d, dict) and has_claude_seat_file(d)}
+    return {name for name, d in rows_of(policy).items() if isinstance(d, dict) and has_claude_seat_file(d)}
 
 
 def platform_ok(policy, harness):
@@ -134,10 +137,7 @@ NOT_A_ROUTE = "which is not a route (retired, its harness is disabled, or its se
 def generated_seat_names(policy):
     """The seats a prefix instance (<prefix><seat>) is generated for: not a variant, a lead, worker or read-only capability, and computer only on
     darwin or linux. Mirrors generatedSeatNames in seats/load-seat-models.ts."""
-    seats = policy.get("seats") if isinstance(policy, dict) else None
-    if not isinstance(seats, dict):
-        return set()
-    return {name for name, d in seats.items()
+    return {name for name, d in rows_of(policy).items()
             if isinstance(d, dict) and "variant_of" not in d and d.get("capability") in GENERATED_CAPABILITIES
             and (name != "computer" or sys.platform in ("darwin", "linux"))}
 

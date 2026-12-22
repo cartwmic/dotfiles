@@ -521,7 +521,7 @@ resetAll();
 setRelay(GOOD_RELAY);
 await withT3({}, async () => {
   const res = await aoMod.sendToThread(runCommand, 'coord-thread', 'hello');
-  same(res.detail, 'relay reply: ' + 'e'.repeat(80), 'the error is cut to 80 characters');
+  same(res.detail, 'relay reply: ' + 'e'.repeat(240), 'the error is cut to 240 characters');
 }, { code: 0, stdout: JSON.stringify({ output: { status: 'failed', error: 'e'.repeat(500), nonce: '__NONCE__' } }) });
 const saved = process.env.ASK_OWNER_T3_BIN;
 process.env.ASK_OWNER_T3_BIN = path.join(tmpRoot, 'no-such-t3');
@@ -533,6 +533,64 @@ const thrown = await aoMod.sendToThread(boom, 'coord-thread', 'hello');
 same([thrown.ok, thrown.route, thrown.detail], [false, 'relay', 'runner exploded'], 'a throwing runner');
 await aoMod.sendRunEndNotice(boom, 'probe', ctx, { outcome: 'completed' });
 same(wrapperRows().pop().route, 'relay', 'the row on the catch path');
+""")
+
+    def test_what_a_relay_reply_and_a_missing_receipt_mean(self):
+        """Pure: no file and no command."""
+        scenario("relay-rules", r"""
+const { relayReplyProblem: problem, lostNotice } = aoMod;
+same(problem({ status: 'relayed', error: 'ignored' }), '', 'relayed');
+same(problem({ status: 'failed', error: 'Thread not found\nsecond line' }), 'relay reply: Thread not found', 'the first line of the error');
+same(problem({ status: 'failed', error: 'e'.repeat(500) }), 'relay reply: ' + 'e'.repeat(240), 'the error is cut to 240 characters');
+same([problem({ status: 'failed', error: '' }), problem({})], ['relay reply: status failed', 'relay reply: status undefined'], 'no error text');
+const queued = { nonce: 'n1', sentAt: '2026-12-22T15:01:30.000Z', relayThreadId: 'relay' };
+same(lostNotice({ detail: 'late', queued }), ['relay-queued-timeout', { detail: 'late', ...queued }], 'the wait ran out');
+same(lostNotice({ detail: 'broken' }), ['notify-failed', { detail: 'broken' }], 'a real failure');
+const early = { nonce: 'n1', waitMs: 180000, earlyRead: 'answered' };
+same(lostNotice({ detail: 'broken', early }), ['notify-failed', { detail: 'broken', ...early }], 'a failure the early read found');
+same([{}, { reply: { status: 'failed' } }, { readError: 'locked' }].map(aoMod.earlyReadResult), ['none', 'answered', 'failed: locked'], 'what the early read gave');
+""")
+
+    def test_a_relay_wait_that_runs_out_is_queued_and_not_failed(self):
+        """The relay never answers. The real runner kills the stand-in when the time is up (one second here, for the 180)."""
+        scenario("relay-queued", r"""
+const bin = path.join(tmpRoot, 't3-waits');
+const quick = (b, args, opts) => runCommand(b, args, { ...opts, timeout: 1000 });
+const saved = process.env.ASK_OWNER_T3_BIN;
+const detail = 'no relay reply within 180 s; the notice may still arrive';
+const nonceSent = () => /^NONCE: (.*)$/m.exec(fs.readFileSync(bin + '.in', 'utf8'))[1];
+const pick = (r) => [r.outcome, r.detail, r.nonce, r.relayThreadId, r.route];
+// t3 catches the kill and exits 130; a t3 killed before it is ready just dies.
+for (const [what, trap] of [['exits 130', "trap 'exit 130' TERM"], ['dies', '']]) {
+  fs.writeFileSync(bin, `#!/bin/sh\n${trap}\ncat > '${bin}.in'\nwhile :; do sleep 0.1; done\n`, { mode: 0o755 });
+  process.env.ASK_OWNER_T3_BIN = bin;
+  const before = Date.now();
+  resetAll();
+  setRelay(GOOD_RELAY);
+  const ended = await aoMod.sendRunEndNotice(quick, 'probe', ctx, { outcome: 'completed' });
+  same([ended.ok, ended.detail], [false, detail], `${what}: result`);
+  let rows = wrapperRows();
+  same(rows.map(pick), [['relay-queued-timeout', detail, nonceSent(), RELAY, 'relay']], `${what}: run end`);
+  same(rows[0].runOutcome, 'completed', `${what}: run outcome`);
+  const sentAt = Date.parse(rows[0].sentAt);
+  if (!(sentAt >= before && sentAt <= Date.now())) fail(`${what}: sentAt ${rows[0].sentAt}`);
+  resetAll();
+  setRelay(GOOD_RELAY);
+  const asker = aoMod.makeAskOwner(T3, { Effect, Schema, runCommand: quick }, { workflow: 'probe' });
+  await probe(function* () { return yield* asker.askOwner('approve-x', { title: 'Approve X?', choices: [] }, ctx); });
+  rows = wrapperRows();
+  same(rows.map((r) => r.outcome), ['relay-queued-timeout', 'ask-notified', 'ask-answered'], `${what}: ask rows`);
+  same([...pick(rows[0]), rows[0].ask], ['relay-queued-timeout', detail, nonceSent(), RELAY, 'relay', 'approve-x'], `${what}: ask row`);
+  same(rows[1].notified, false, `${what}: not known to have arrived`);
+  same(asks[0].opts.title.startsWith(`NOT NOTIFIED: ${detail}`), true, `${what}: card ${asks[0].opts.title}`);
+}
+// exit 130 with time to spare is an error of the relay, not a wait that ran out
+fs.writeFileSync(bin, "#!/bin/sh\ncat > /dev/null\nexit 130\n", { mode: 0o755 });
+resetAll();
+setRelay(GOOD_RELAY);
+await aoMod.sendRunEndNotice(runCommand, 'probe', ctx, { outcome: 'completed' });
+process.env.ASK_OWNER_T3_BIN = saved;
+same(wrapperRows().map((r) => [r.outcome, r.detail, r.nonce]), [['notify-failed', 'relay t3 exit 130: (no output)', undefined]], 'exit 130 in time');
 """)
 
     def test_the_timeouts_are_180_seconds_on_the_relay_and_30_on_the_direct_route(self):

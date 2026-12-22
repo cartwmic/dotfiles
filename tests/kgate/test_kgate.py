@@ -13,6 +13,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -353,52 +354,51 @@ class PodSpec(unittest.TestCase):
     @pruned
     def test_default_render_is_byte_identical_to_the_one_before_memory_limit(self):
         # the pins moved once, when every pod gained the compile caches and the worker counts (tuning_env), and again when the compile caches moved from /tmp to /var/tmp (the only change: NODE_COMPILE_CACHE and PYTHONPYCACHEPREFIX); a profile without scratch_tmpfs or tmp_tmpfs still renders no memory volume
-        # sha256 of json.dumps(manifests); re-pinned 2026-12-03 for the default CPU limit (limits.cpu = the request) and the removal of the agent-host pod anti-affinity (the only two changes), 2026-12-01 for the G14 becoming pin-only (the weight-100 G14 term goes; an unpinned pod gains the G14 in its required NotIn; the only change), 2026-11-08 for the G14 preference (the only change from the agent-4 overflow render, #263), 2026-11-16 for the 4 h pod bound (the only change: activeDeadlineSeconds 28800 to 14400, dotfiles#479), and 2026-11-16 for the ephemeral-storage request (the only change: requests gain "ephemeral-storage": "4Gi", dotfiles#484), and 2026-11-16 for the default ephemeral-storage limit (the only changes: the request 3Gi to 4Gi, and limits gain "ephemeral-storage": "12Gi"), and 2026-11-16 for the PriorityClass (the only change: the pod spec gains "priorityClassName": "kgate"), and 2026-11-16 for agent-3 (the only change: the NotIn hostname list gains "ubuntu-server-k8s-agent-3", decision #3311), and 2026-11-22 for the agent host pod anti-affinity (the only change: the affinity gains "podAntiAffinity" against app=agent-host in namespace agent-host)
+        # sha256 of json.dumps(manifests); re-pinned 2026-12-03 for the default CPU limit (limits.cpu = the request) and the removal of the agent-host pod anti-affinity (the only two changes), 2026-12-01 for the G14 becoming pin-only (the weight-100 G14 term goes; an unpinned pod gains the G14 in its required NotIn; the only change), 2026-11-08 for the G14 preference (the only change from the agent-4 overflow render, #263), 2026-11-16 for the 4 h pod bound (the only change: activeDeadlineSeconds 28800 to 14400, dotfiles#479), and 2026-11-16 for the ephemeral-storage request (the only change: requests gain "ephemeral-storage": "4Gi", dotfiles#484), and 2026-11-16 for the default ephemeral-storage limit (the only changes: the request 3Gi to 4Gi, and limits gain "ephemeral-storage": "12Gi"), and 2026-11-16 for the PriorityClass (the only change: the pod spec gains "priorityClassName": "kgate"), and 2026-11-16 for agent-3 (the only change: the NotIn hostname list gains "ubuntu-server-k8s-agent-3", decision #3311), and 2026-11-22 for the agent host pod anti-affinity (the only change: the affinity gains "podAntiAffinity" against app=agent-host in namespace agent-host), and 2026-12-22 for the machines' label in place of their names (the only changes: the node affinity, and topologySpreadConstraints on an unpinned pod)
         cases = [
-            (K.pod_manifests("kgate-1-2", DIGEST, 3, "6Gi", None, {}, None), "705d8bdf04c17b75d444cc85dc6c6043bde9f6f2e301ca67be18f2aaa81a7ae0"),
+            (K.pod_manifests("kgate-1-2", DIGEST, 3, "6Gi", None, {}, None), "d77bf0393dd1cd49e1ddc9d27c369dabcbb02508b0ddcd8e046acddb9466f617"),
             (K.pod_manifests("kgate-1-2", DIGEST, 2, "1Gi", "ubuntu-server-k8s-agent-1", {"TOK": b"s3cret"}, ("ghcr.io", "u", b"pw")),
-             "2a1f503f06c78eeab6ba241b05f188095cef5b88e8917f6dffe071a37ba6aa1e"),
-            (K.pod_manifests("kgate-9-9", DIGEST, 1, "512Mi", None, {}, None, 1000), "006591b64d94eb07a3aea8dc625dd0485923bdafac4c3b5f772ed110dd86a365"),
+             "2c18614150f04fc9de7c2e54c66d2d118e893fb221061754428bb4aa59d6cf77"),
+            (K.pod_manifests("kgate-9-9", DIGEST, 1, "512Mi", None, {}, None, 1000), "4f88b71632f02791fac1ec7230b78c95f4c88ac540ec810b49c4e8519c4bbc77"),
         ]
         for manifests, want in cases:
             self.assertEqual(hashlib.sha256(json.dumps(manifests).encode()).hexdigest(), want)
 
-    @pruned
-    def test_keeps_off_excluded_nodes(self):
-        pod, _ = self.pod()
-        exprs = pod["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
-        notin = next(e for e in exprs if e["operator"] == "NotIn")
-        self.assertEqual(notin["values"], ["ubuntu-server-k8s-master-1", "mac-mini-worker", "ubuntu-server-k8s-agent-3", "cartwmic-g14-wsl"])
-        self.assertIn({"key": "kubernetes.io/arch", "operator": "In", "values": ["amd64"]}, exprs)
+    ARCH = {"key": "kubernetes.io/arch", "operator": "In", "values": ["amd64"]}
 
-    @pruned
-    def test_the_gpu_node_is_overflow_only_and_nothing_prefers_the_g14(self):
-        pod, _ = self.pod()
-        pref = pod["spec"]["affinity"]["nodeAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"]
-        self.assertEqual(pref, [
-            {"weight": 100, "preference": {"matchExpressions": [
-                {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": ["ubuntu-server-k8s-agent-4"]}]}}])
+    def affinity(self, **kw):
+        a = self.pod(**kw)[0]["spec"]["affinity"]["nodeAffinity"]
+        (term,) = a["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]   # two terms would be an "or"
+        return term["matchExpressions"], a["preferredDuringSchedulingIgnoredDuringExecution"]
 
-    @pruned
-    def test_an_unpinned_pod_must_not_land_on_the_g14(self):
-        # required, so a free G14 never attracts a job the caller did not aim there (it holds scored timings)
-        pod, _ = self.pod()
-        exprs = pod["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
-        self.assertIn(G14, next(e for e in exprs if e["operator"] == "NotIn")["values"])
-        self.assertNotIn("nodeName", pod["spec"])
+    def test_the_machines_label_says_which_take_an_ordinary_job_and_which_only_when_the_others_are_full(self):
+        required, preferred = self.affinity()
+        self.assertEqual(required, [self.ARCH, {"key": K.NODE_LABEL, "operator": "In", "values": ["yes", "last"]}])
+        self.assertEqual(preferred, [{"weight": 100, "preference": {"matchExpressions": [{"key": K.NODE_LABEL, "operator": "In", "values": ["yes"]}]}}])
 
-    @pruned
-    def test_a_pod_pinned_to_the_g14_by_its_full_name_lands_there_and_only_there(self):
-        pod, _ = self.pod(node=G14)
-        exprs = pod["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
-        self.assertEqual(exprs, [{"key": "kubernetes.io/arch", "operator": "In", "values": ["amd64"]},
-                                 {"key": "kubernetes.io/hostname", "operator": "In", "values": [G14]}])
+    def test_ordinary_jobs_are_spread_over_the_machines_softly_and_a_last_machine_stays_behind(self):
+        sent = self.pod()[0]
+        (rule,) = sent["spec"]["topologySpreadConstraints"]
+        self.assertEqual((rule["topologyKey"], rule["whenUnsatisfiable"]), ("kubernetes.io/hostname", "ScheduleAnyway"))
+        self.assertEqual(rule["labelSelector"], {"matchLabels": {"app": sent["metadata"]["labels"]["app"]}}, "it counts kgate's own pods")
+        self.assertNotIn("topologySpreadConstraints", self.pod(node=G14)[0]["spec"])
 
-    @pruned
-    def test_a_pod_pinned_to_another_node_does_not_open_the_g14(self):
-        pod, _ = self.pod(node="ubuntu-server-k8s-agent-1")
-        exprs = pod["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
-        self.assertNotIn(G14, json.dumps(exprs))
+        def score(counts, i, yes):   # the scheduler's sum for machine i: node affinity and spread, both of weight 2 (kubernetes v1.33, podtopologyspread/scoring.go)
+            raw = [n * math.log(len(counts) + 2) + rule["maxSkew"] - 1 for n in counts]
+            return 2 * 100 * yes + 2 * int(100 * (max(raw) + min(raw) - raw[i]) / max(raw))
+        for n in range(1, 11):
+            self.assertGreater(score([n, n, 0], 0, True), score([n, n, 0], 2, False) + 20, "two `yes` machines with %d jobs each, an empty `last` one" % n)
+            self.assertGreater(score([n, n - 1], 1, True), score([n, n - 1], 0, True) + 10, "the `yes` machine with fewer jobs")
+
+    def test_a_pinned_pod_lands_on_that_machine_only_and_only_while_its_label_allows_it(self):
+        required, _ = self.affinity(node=G14)
+        self.assertEqual(required, [self.ARCH, {"key": K.NODE_LABEL, "operator": "In", "values": ["yes", "pinned"]},
+                                    {"key": "kubernetes.io/hostname", "operator": "In", "values": [G14]}])
+
+    def test_kgate_names_no_machine_and_writes_the_label_once(self):
+        text = SCRIPT.read_text()
+        self.assertEqual([n for n in FAKE_NODE_NAMES.split() if n in text and n != "omarchy"], [])   # omarchy is also the name of a Linux distribution
+        self.assertEqual(text.count(K.NODE_LABEL), 1)
 
     @pruned
     def test_prefer_nodes_in_a_profile_is_still_read_so_old_profiles_parse(self):
@@ -407,14 +407,6 @@ class PodSpec(unittest.TestCase):
         self.assertFalse(K.parse_profile(base + "prefer_nodes = false\n")["prefer_nodes"])
         with self.assertRaises(K.Unavailable):
             K.parse_profile(base + 'prefer_nodes = "no"\n')
-
-    @pruned
-    def test_the_overflow_preference_does_not_widen_the_required_match(self):
-        pod, _ = self.pod()
-        exprs = pod["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
-        self.assertEqual(exprs, [
-            {"key": "kubernetes.io/arch", "operator": "In", "values": ["amd64"]},
-            {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": ["ubuntu-server-k8s-master-1", "mac-mini-worker", "ubuntu-server-k8s-agent-3", "cartwmic-g14-wsl"]}])
 
     def test_a_pod_may_share_a_node_with_the_agent_host(self):
         # the required pod anti-affinity against the agent host (2026-11-22, agent-1 load 82) is gone: each pod's CPU limit equals its request, so it cannot take the host's headroom; pinned jobs too
@@ -425,28 +417,15 @@ class PodSpec(unittest.TestCase):
 
     @pruned
     def test_an_unpinned_pod_waiting_for_room_does_not_block_a_pod_pinned_to_a_pin_only_node(self):
-        # blocks() answers "does the wait of `ahead` mean `mine` cannot be placed either"; an unpinned pod can never use the G14, so it does not
+        # blocks() answers "does the wait of `ahead` mean `mine` cannot be placed either"; an unpinned pod can never use a machine labelled `pinned`, so it does not
         shape = lambda node: K.pod_shape(self.pod(node=node)[0])
-        unpinned, g14, agent1 = shape(None), shape(G14), shape("ubuntu-server-k8s-agent-1")
+        unpinned, g14, agent1 = shape(None), {**shape(G14), "pin_only": True}, shape("ubuntu-server-k8s-agent-1")
         self.assertFalse(K.blocks(unpinned, g14))
         self.assertFalse(K.holds_back({"shape": unpinned}, g14))     # a local queue ticket
         self.assertTrue(K.blocks(unpinned, agent1))                   # a node that takes unpinned pods is still shared
         self.assertTrue(K.blocks(unpinned, unpinned))
         self.assertTrue(K.blocks(g14, g14))                           # two jobs pinned to the G14 still queue behind each other
         self.assertFalse(K.blocks(g14, unpinned))                     # and a G14-pinned wait says nothing about an unpinned job
-
-    def test_the_pin_only_node_is_not_a_never_or_overflow_node(self):
-        # a node in NEVER_NODES or OVERFLOW_NODES cannot be pinned; the G14 can
-        self.assertEqual(K.PINNED_ONLY_NODES, (G14,))
-        self.assertFalse(set(K.PINNED_ONLY_NODES) & set(K.OVERFLOW_NODES))
-        self.assertFalse(set(K.PINNED_ONLY_NODES) & set(K.NEVER_NODES))
-
-    @pruned
-    def test_pinned_node(self):
-        pod, _ = self.pod(node="ubuntu-server-k8s-agent-1")
-        exprs = pod["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
-        self.assertEqual(exprs, [{"key": "kubernetes.io/arch", "operator": "In", "values": ["amd64"]},
-                                 {"key": "kubernetes.io/hostname", "operator": "In", "values": ["ubuntu-server-k8s-agent-1"]}])
 
     @pruned
     def test_secrets_are_secrets_not_env_values(self):
@@ -745,6 +724,8 @@ def fake_delete(fake, pods):
 # The nodes the fake cluster lists: the homelab's own, as `kubectl get nodes` named them on 2026-12-01 (a test lists others with FAKE_NODES).
 FAKE_NODE_NAMES = " ".join(("cartwmic-g14-wsl", "mac-mini-worker", "omarchy", "ubuntu-server-k8s-agent-1", "ubuntu-server-k8s-agent-2", "ubuntu-server-k8s-agent-3",
                             "ubuntu-server-k8s-agent-4", "ubuntu-server-k8s-master-1"))
+# Their labels (homelab.cartwmic.com/kgate), the others have none; a test gives others with FAKE_LABELS ("name=value ...")
+FAKE_NODE_LABELS = "ubuntu-server-k8s-agent-1=yes ubuntu-server-k8s-agent-2=yes ubuntu-server-k8s-agent-4=last cartwmic-g14-wsl=pinned"
 
 FAKE_SSH = r'''#!/usr/bin/env python3
 import json, os, sys, time
@@ -755,7 +736,7 @@ class _Lazy:   # a module that is imported the first time it is used: most calls
     def __getattr__(self, attr):
         return getattr(__import__(self.name), attr)
 hashlib, re, shlex, signal, subprocess = _Lazy('hashlib'), _Lazy('re'), _Lazy('shlex'), _Lazy('signal'), _Lazy('subprocess')
-''' + FAKE_DELETE + "FAKE_NODE_NAMES = %r\n" % FAKE_NODE_NAMES + r'''
+''' + FAKE_DELETE + "FAKE_NODE_NAMES, FAKE_NODE_LABELS = %r, %r\n" % (FAKE_NODE_NAMES, FAKE_NODE_LABELS) + r'''
 fake = os.environ["FAKE"]
 # What ssh was asked, apart from the kubectl calls: every argv, and a stand-in for the multiplexed master (ControlMaster=auto makes the ControlPath socket if it
 # is not there; `-O exit` removes it), so a test sees what the client left behind.
@@ -791,12 +772,17 @@ if a[:2] == ["get", "nodes"]:   # the cluster's nodes (FAKE_NODES: a space-separ
     if os.environ.get("FAKE_NODES_FAIL"):
         sys.stderr.write("Error from server (Forbidden): nodes is forbidden\n"); sys.exit(1)
     names = os.environ.get("FAKE_NODES", FAKE_NODE_NAMES).split()
-    if "json" in a:   # kgate nodes reads the nodes as JSON: FAKE_NODES_ARM names the arm64 ones, FAKE_NODES_TAINTED the ones with a NoSchedule taint
-        arm, tainted = set(os.environ.get("FAKE_NODES_ARM", "").split()), set(os.environ.get("FAKE_NODES_TAINTED", "").split())
+    if "json" in a:   # kgate reads the nodes as JSON: FAKE_NODES_ARM names the arm64 ones, _TAINTED the ones with a NoSchedule taint, _CORDONED and _DOWN the others that take nothing
+        arm, tainted, cordoned, down = (set(os.environ.get("FAKE_NODES_" + k, "").split()) for k in ("ARM", "TAINTED", "CORDONED", "DOWN"))
+        labels = dict(x.split("=") for x in os.environ.get("FAKE_LABELS", FAKE_NODE_LABELS).split())
         items = []
         for n in names:
             node = {"metadata": {"name": n, "labels": {"kubernetes.io/arch": "arm64" if n in arm else "amd64"}}, "spec": {},
-                    "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
+                    "status": {"conditions": [{"type": "Ready", "status": "False" if n in down else "True"}]}}
+            if n in labels:
+                node["metadata"]["labels"]["homelab.cartwmic.com/kgate"] = labels[n]
+            if n in cordoned:
+                node["spec"]["unschedulable"] = True
             if n in tainted:
                 node["spec"]["taints"] = [{"key": "homelab.cartwmic.com/omarchy", "value": "true", "effect": "NoSchedule"}]
             items.append(node)
@@ -933,10 +919,12 @@ if a[:2] == ["get", "pod"]:
 if a[0] == "logs":   # the sidecar's log: what the failing daemon printed
     print("fake dockerd log: line one\nfake dockerd log: cannot start"); sys.exit(0)
 if a[0] == "exec" and "-c" in a and a[a.index("-c") + 1] == "dind":   # the sidecar's cgroup, read after CMD
-    print("734003200"); sys.exit(0)
+    print("8:0 rbytes=1 wbytes=5368709120 rios=1" if "io.stat" in a[-1] else "734003200"); sys.exit(0)
 if a[0] == "exec" and "-i" in a:
     job = a[2]
     data = sys.stdin.buffer.read()
+    if os.environ.get("FAKE_UNPACK_FULL"):   # the files do not fit where they go: tar fails and the pod side never starts
+        sys.stderr.write("tar: repo/tracked.txt: Wrote only 4096 of 10240 bytes: No space left on device\ntar: Exiting with failure status due to previous errors\n"); sys.exit(2)
     # A real pod has a real /tmp; on a Mac /tmp is a symlink tar will not extract through, so the job's own two files go under FAKE.
     jobroot = os.path.join(fake, "jobroot")
     os.makedirs(jobroot, exist_ok=True)
@@ -1698,7 +1686,7 @@ class Black(unittest.TestCase):
         self.assertIn({"name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": K.DEFAULT_SHM}}, spec["volumes"])
         c = spec["containers"][0]
         self.assertIn({"name": "shm", "mountPath": "/dev/shm"}, c["volumeMounts"])
-        on_top = K.plus_mem(K.plus_mem("1Gi", K.DEFAULT_SHM), "256Mi")   # the profile's memory is 1Gi; the default TMPDIR folder (256Mi at a 1Gi limit) rides on top too
+        on_top = K.plus_mem(K.plus_mem("1Gi", K.DEFAULT_SHM), K.standard_files(4))   # the profile's memory is 1Gi; the space for the job's files rides on top too
         self.assertEqual(c["resources"]["requests"]["memory"], on_top)
         self.assertEqual(c["resources"]["limits"]["memory"], on_top)
 
@@ -1708,13 +1696,19 @@ class Black(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout)
         return self.pod_spec_sent(), done
 
-    def test_a_profile_that_sets_no_tmpfs_gets_a_memory_backed_tmpdir_on_top_of_its_memory(self):
+    ON_DISK = 'files_on_disk = "this test is about files on disk"\n'
+
+    def test_a_job_with_its_files_on_disk_gets_a_memory_backed_tmpdir_on_top_of_its_memory(self):
+        self.profile(extra=self.ON_DISK)
         spec, done = self.sent()
         self.assertIn({"name": "scratch", "emptyDir": {"medium": "Memory", "sizeLimit": "256Mi"}}, spec["volumes"])
         c = spec["containers"][0]
         self.assertIn({"name": "scratch", "mountPath": "/kgate-scratch"}, c["volumeMounts"])
         self.assertIn({"name": "TMPDIR", "value": "/kgate-scratch"}, c["env"])
-        self.assertNotIn("/tmp", [m["mountPath"] for m in c["volumeMounts"]], "/tmp itself stays on the pod's disk unless the profile asks for tmp_tmpfs")
+        self.assertNotIn("/tmp", [m["mountPath"] for m in c["volumeMounts"]], "/tmp itself is on the pod's disk unless the profile asks for tmp_tmpfs")
+        self.assertNotIn("files", [m["name"] for m in c["volumeMounts"]])
+        self.assertIn("files: on disk (this test is about files on disk)", done.stdout)
+        self.assertEqual((self.records()[-1]["files_on_disk"], self.records()[-1]["files_in_memory"]), ("this test is about files on disk", None))
         self.assertEqual(c["resources"]["requests"]["memory"], "1536Mi", "1Gi + 256Mi shm + 256Mi TMPDIR folder: the job keeps all of its own 1Gi")
         self.assertEqual(c["resources"]["limits"]["memory"], "1536Mi")
         self.assertIn("1536Mi memory request", done.stdout)
@@ -1722,20 +1716,20 @@ class Black(unittest.TestCase):
 
     def test_the_default_tmpdir_folder_follows_the_memory_limit_with_a_floor_and_a_cap(self):
         for limit, want in (("512Mi", "256Mi"), ("1Gi", "256Mi"), ("2Gi", "512Mi"), ("4Gi", "1Gi"), ("16Gi", "1Gi")):
-            self.profile(extra='memory_limit = "%s"' % limit, memory="512Mi")
+            self.profile(extra=self.ON_DISK + 'memory_limit = "%s"' % limit, memory="512Mi")
             spec, _ = self.sent()
             self.assertIn({"name": "scratch", "emptyDir": {"medium": "Memory", "sizeLimit": want}}, spec["volumes"], limit)
             self.assertEqual(self.records()[-1]["scratch_tmpfs"], want, limit)
 
     def test_an_explicit_scratch_tmpfs_keeps_its_size_and_counts_inside_the_memory_limit_as_before(self):
-        self.profile(extra='scratch_tmpfs = "128Mi"')
+        self.profile(extra=self.ON_DISK + 'scratch_tmpfs = "128Mi"')
         spec, _ = self.sent()
         self.assertIn({"name": "scratch", "emptyDir": {"medium": "Memory", "sizeLimit": "128Mi"}}, spec["volumes"])
         self.assertEqual(spec["containers"][0]["resources"]["requests"]["memory"], "1280Mi", "1Gi + 256Mi shm and nothing for the explicit folder")
         self.assertEqual(self.records()[-1]["scratch_tmpfs"], "128Mi")
 
     def test_a_profile_with_tmp_tmpfs_gets_no_default_tmpdir_folder(self):
-        self.profile(extra='tmp_tmpfs = "256Mi"')
+        self.profile(extra=self.ON_DISK + 'tmp_tmpfs = "256Mi"')
         spec, _ = self.sent()
         self.assertEqual([v["name"] for v in spec["volumes"] if "emptyDir" in v and v["emptyDir"].get("medium")], ["tmp", "shm"])
         self.assertNotIn("TMPDIR", [e["name"] for e in spec["containers"][0]["env"]])
@@ -1743,7 +1737,7 @@ class Black(unittest.TestCase):
         self.assertIsNone(self.records()[-1]["scratch_tmpfs"])
 
     def test_scratch_tmpfs_false_is_the_way_out_of_the_default(self):
-        self.profile(extra="scratch_tmpfs = false")
+        self.profile(extra=self.ON_DISK + "scratch_tmpfs = false")
         spec, _ = self.sent()
         self.assertNotIn("scratch", [v["name"] for v in spec["volumes"]])
         self.assertNotIn("TMPDIR", [e["name"] for e in spec["containers"][0]["env"]])
@@ -1756,7 +1750,7 @@ class Black(unittest.TestCase):
         done = self.kgate("--image", DIGEST, "--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
         spec = self.pod_spec_sent()
-        self.assertIn("scratch", [v["name"] for v in spec["volumes"]])
+        self.assertIn({"name": "files", "emptyDir": {"medium": "Memory", "sizeLimit": K.standard_files(4)}}, spec["volumes"])
         res = spec["containers"][0]["resources"]
         self.assertEqual(res["limits"]["cpu"], res["requests"]["cpu"])
 
@@ -1767,8 +1761,8 @@ class Black(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout)
         spec = self.pod_spec_sent()
         self.assertIn({"name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": "512Mi"}}, spec["volumes"])
-        self.assertEqual(spec["containers"][0]["resources"]["requests"]["memory"], "1792Mi", "1Gi + 512Mi shm + the 256Mi default TMPDIR folder")
-        self.assertIn("1792Mi memory request", done.stdout)
+        self.assertEqual(spec["containers"][0]["resources"]["requests"]["memory"], self.on_top("1280Mi", "1Gi"), "1Gi + 512Mi shm (256Mi more than the default) + the space for the job's files")
+        self.assertIn("%s memory request" % self.on_top("1280Mi", "1Gi"), done.stdout)
 
     def test_a_homelab_cpu_limit_sets_limits_cpu_and_none_defaults_it_to_the_request(self):
         done = self.kgate("--", "true")
@@ -1780,7 +1774,18 @@ class Black(unittest.TestCase):
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
         res = self.pod_spec_sent()["containers"][0]["resources"]
-        self.assertEqual((res["requests"]["cpu"], res["limits"]["cpu"]), ("4", "6"))
+        self.assertEqual((res["requests"]["cpu"], res["limits"]["cpu"]), ("2", "6"), "a profile cpu_limit: the booking is the profile's cpu, not rounded up to a slot")
+        self.assertEqual((self.records()[-1]["cpu"], self.records()[-1]["cpu_limit"]), (2, 6))
+        self.assertNotIn("raised", done.stdout)
+
+    def test_the_cpu_flag_books_more_and_lifts_a_profile_cpu_limit_below_it(self):
+        self.profile(extra="cpu_limit = 4")
+        for asked, limit in ((4, 4), (6, 6)):
+            done = self.kgate("--cpu", str(asked), "--", "true")
+            self.assertEqual(done.returncode, 0, done.stdout)
+            res = [c["manifest"] for c in self.calls() if "manifest" in c][-1]["items"][-1]["spec"]["containers"][0]["resources"]
+            self.assertEqual((res["requests"]["cpu"], res["limits"]["cpu"], self.records()[-1]["cpu_limit"]), (str(asked), str(limit), limit))
+            self.assertEqual("cpu limit raised from 4 to 6" in done.stdout, asked == 6, done.stdout)
 
     @pruned
     def test_the_pod_line_and_the_record_name_the_priority_class_and_the_cpu_limit_when_set(self):
@@ -1800,10 +1805,10 @@ class Black(unittest.TestCase):
 
     @pruned
     def test_a_homelab_cpu_limit_below_the_request_is_refused_before_any_pod(self):
-        self.profile(extra="cpu_limit = 1")   # checked against the raised request (2 -> 4), the one the pod would ask for
+        self.profile(extra="cpu_limit = 1")   # below the profile's cpu = 2
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 69, done.stdout)
-        self.assertIn("cpu_limit (1) must be at least cpu (4)", self.records()[-1]["reason"])
+        self.assertIn("cpu_limit (1) must be at least cpu (2)", self.records()[-1]["reason"])
         self.assertFalse(any("manifest" in c for c in self.calls()))
 
     @pruned
@@ -1879,22 +1884,20 @@ class Black(unittest.TestCase):
         self.assertEqual(done.returncode, 69)
         self.assertIn("pinned by digest", done.stdout)
 
-    def test_overflow_node_pin_is_refused(self):
-        done = self.kgate("--node", "ubuntu-server-k8s-agent-4", "--", "true")
-        self.assertEqual(done.returncode, 69)
-        self.assertIn("overflow", done.stdout)
+    def test_a_pin_to_a_machine_whose_label_does_not_allow_it_is_refused_and_no_pod_is_made(self):
+        for node, label in (("ubuntu-server-k8s-agent-4", "last"), ("mac-mini-worker", "not set"), ("ubuntu-server-k8s-agent-3", "no")):
+            done = self.kgate("--node", node, "--", "true", env={"FAKE_LABELS": FAKE_NODE_LABELS + " ubuntu-server-k8s-agent-3=no"})
+            self.assertEqual(done.returncode, 69, done.stdout)
+            self.assertIn("--node %s cannot be pinned: its label %s is %s, not yes or pinned" % (node, K.NODE_LABEL, label), done.stdout)
+            self.assertFalse(any("manifest" in c for c in self.calls()))
 
-    @pruned
-    def test_never_node_is_refused(self):
-        done = self.kgate("--node", "mac-mini-worker", "--", "true")
-        self.assertEqual(done.returncode, 69)
-        self.assertIn("excluded", done.stdout)
-
-    @pruned
-    def test_the_runner_node_agent_3_is_refused(self):
-        done = self.kgate("--node", "ubuntu-server-k8s-agent-3", "--", "true")
-        self.assertEqual(done.returncode, 69)
-        self.assertIn("excluded", done.stdout)
+    def test_a_cluster_with_no_labelled_machine_is_69_at_once_and_names_the_label(self):
+        for labels in ("", "ubuntu-server-k8s-agent-1=no cartwmic-g14-wsl=pinned"):
+            done = self.kgate("--", "true", env={"FAKE_LABELS": labels})
+            self.assertEqual(done.returncode, 69, done.stdout)
+            self.assertIn("none carries the label %s=yes" % K.NODE_LABEL, done.stdout)
+            self.assertFalse(any("manifest" in c or "created" in c for c in self.calls()))
+        self.assertEqual(self.kgate("--", "true", env={"FAKE_LABELS": "ubuntu-server-k8s-agent-4=last"}).returncode, 0, "a `last` machine alone takes the job")
 
     @pruned
     def test_a_pin_that_names_no_node_is_refused_with_the_nodes_it_could_name_and_no_pod_is_made(self):
@@ -1902,7 +1905,7 @@ class Black(unittest.TestCase):
         self.assertEqual(done.returncode, 69, done.stdout)
         self.assertIn("--node agent-2 is not a node of the cluster", done.stdout)
         listed = done.stdout.split("a pin can name are: ")[1].split("; exit")[0].split(", ")
-        self.assertEqual(listed, ["cartwmic-g14-wsl", "omarchy", "ubuntu-server-k8s-agent-1", "ubuntu-server-k8s-agent-2"])   # not the excluded or the overflow nodes
+        self.assertEqual(listed, ["cartwmic-g14-wsl", "ubuntu-server-k8s-agent-1", "ubuntu-server-k8s-agent-2"])   # the ones labelled yes or pinned
         self.assertFalse(any("manifest" in c or "created" in c for c in self.calls()))
 
     @pruned
@@ -1915,7 +1918,7 @@ class Black(unittest.TestCase):
 
     @pruned
     def test_a_pin_is_read_against_the_cluster_so_a_node_added_later_is_a_valid_pin(self):
-        done = self.kgate("--node", "agent-9", "--", "true", env={"FAKE_NODES": "agent-9 ubuntu-server-k8s-agent-1"})
+        done = self.kgate("--node", "agent-9", "--", "true", env={"FAKE_NODES": "agent-9 ubuntu-server-k8s-agent-1", "FAKE_LABELS": "agent-9=yes"})
         self.assertEqual(done.returncode, 0, done.stdout)
 
     @pruned
@@ -1927,10 +1930,10 @@ class Black(unittest.TestCase):
             self.assertFalse(any("manifest" in c for c in self.calls()))
 
     @pruned
-    def test_a_job_with_no_pin_does_not_read_the_nodes(self):
-        done = self.kgate("--", "true", env={"FAKE_NODES_FAIL": "1"})
-        self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertNotIn(["get", "nodes", "-o", "name"], [c.get("kubectl") for c in self.calls()])
+    def test_a_job_with_no_pin_still_runs_when_the_nodes_cannot_be_read(self):
+        for env in ({"FAKE_NODES_FAIL": "1"}, {"FAKE_NODES": " "}):   # the pod's own affinity decides then
+            done = self.kgate("--", "true", env=env)
+            self.assertEqual(done.returncode, 0, done.stdout)
 
     @pruned
     def test_no_profile_and_no_image_is_69(self):
@@ -2119,57 +2122,30 @@ class Black(unittest.TestCase):
         self.assertEqual(len(self.op_reads()), 1, "read with op as before (the pull credential)")
         self.assertIn("kgate: secret cache unusable at", done.stdout)
 
-    def preferred_hosts(self):
-        manifest = next(c["manifest"] for c in self.calls() if "manifest" in c)
-        pref = manifest["items"][-1]["spec"]["affinity"]["nodeAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"]
-        return [(t["preference"]["matchExpressions"][0]["operator"], t["preference"]["matchExpressions"][0]["values"]) for t in pref]
-
-    def required_not_in(self):
-        manifest = next(c["manifest"] for c in self.calls() if "manifest" in c)
-        exprs = manifest["items"][-1]["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
-        return [v for e in exprs if e["operator"] == "NotIn" for v in e["values"]], [v for e in exprs if e["operator"] == "In" and e["key"] == "kubernetes.io/hostname" for v in e["values"]]
-
     @pruned
-    def test_an_unpinned_job_is_sent_with_the_g14_excluded(self):
-        done = self.kgate("--", "true")
-        self.assertEqual(done.returncode, 0, done.stdout)
-        excluded, pinned = self.required_not_in()
-        self.assertIn("cartwmic-g14-wsl", excluded)
-        self.assertEqual(pinned, [])
-        self.assertEqual(self.preferred_hosts(), [("NotIn", ["ubuntu-server-k8s-agent-4"])])
-
-    @pruned
-    def test_a_job_with_no_profile_file_also_keeps_off_the_g14(self):
+    def test_a_job_with_no_profile_file_or_an_old_prefer_nodes_key_is_sent_with_the_label_rule(self):
+        self.profile(extra="prefer_nodes = false")
+        self.assertEqual(self.kgate("--", "true").returncode, 0)
         (self.repo / "kgate.toml").unlink()
         done = self.kgate("--image", "docker.io/library/alpine@sha256:" + "ef" * 32, "--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertIn("cartwmic-g14-wsl", self.required_not_in()[0])
-
-    @pruned
-    def test_a_profile_with_prefer_nodes_false_still_keeps_off_the_g14(self):
-        self.profile(extra="prefer_nodes = false")
-        done = self.kgate("--", "true")
-        self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertIn("cartwmic-g14-wsl", self.required_not_in()[0])
-
-    @pruned
-    def test_a_job_pinned_to_the_g14_is_sent_pinned_there(self):
-        done = self.kgate("--node", "cartwmic-g14-wsl", "--", "true")
-        self.assertEqual(done.returncode, 0, done.stdout)
-        excluded, pinned = self.required_not_in()
-        self.assertEqual((excluded, pinned), ([], ["cartwmic-g14-wsl"]))
+        pods = [c["manifest"]["items"][-1]["spec"] for c in self.calls() if "manifest" in c]
+        self.assertEqual(len(pods), 2)
+        for spec in pods:
+            (term,) = spec["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
+            self.assertIn({"key": K.NODE_LABEL, "operator": "In", "values": ["yes", "last"]}, term["matchExpressions"])
 
     @pruned
     def test_the_pod_is_sent_the_limits(self):
         self.assertEqual(self.kgate("--cpu", "3", "--mem", "2Gi", "--", "true").returncode, 0)
         manifest = next(c["manifest"] for c in self.calls() if "manifest" in c)
         c = manifest["items"][-1]["spec"]["containers"][0]
-        self.assertEqual(c["resources"]["limits"], {"memory": self.on_top("2Gi", "2Gi"), "ephemeral-storage": "12Gi", "cpu": "4"})   # the profile's memory, the default /dev/shm and the default TMPDIR folder
+        self.assertEqual(c["resources"]["limits"], {"memory": self.on_top("2Gi", "2Gi"), "ephemeral-storage": "12Gi", "cpu": "4"})   # the profile's memory, the default /dev/shm and the space for the job's files
         self.assertEqual(c["resources"]["requests"], {"cpu": "4", "memory": self.on_top("2Gi", "2Gi"), "ephemeral-storage": "4Gi"})   # 3 is raised to the slot
 
     def on_top(self, size, limit):
-        """`size` plus what the pod adds on top of the profile's memory: the default /dev/shm and the default TMPDIR folder (a quarter of `limit`, the memory limit)."""
-        return K.plus_mem(size, K.plus_mem(K.default_scratch(limit), K.DEFAULT_SHM))
+        """`size` plus what the pod adds on top of the profile's memory: the default /dev/shm and the space for the job's files. `limit` (the memory limit) makes no difference."""
+        return K.plus_mem(size, K.plus_mem(K.standard_files(4), K.DEFAULT_SHM))
 
     def pod_resources(self):
         manifest = next(c["manifest"] for c in self.calls() if "manifest" in c)
@@ -2182,7 +2158,7 @@ class Black(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.on_top("256Mi", "512Mi"), "ephemeral-storage": "4Gi"}, "limits": {"memory": self.on_top("512Mi", "512Mi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
         rec = self.records()[-1]
-        self.assertEqual((rec["mem"], rec["mem_limit"]), ("256Mi", "512Mi"), "the record keeps the profile's figures; the pod adds the /dev/shm and the TMPDIR folder")
+        self.assertEqual((rec["mem"], rec["mem_limit"]), ("256Mi", "512Mi"), "the record keeps the profile's figures; the pod adds the /dev/shm and the space for the job's files")
         self.assertIn("%s memory request, %s limit" % (self.on_top("256Mi", "512Mi"), self.on_top("512Mi", "512Mi")), done.stdout)
 
     @pruned
@@ -2274,12 +2250,12 @@ class Black(unittest.TestCase):
         self.assertEqual(self.sent_cpu()[0], "4")
 
     @pruned
-    def test_a_cpu_limit_at_or_above_the_raised_request_is_kept(self):
+    def test_a_cpu_limit_of_a_whole_slot_is_kept_and_the_request_is_not_raised_to_it(self):
         self.profile(extra="cpu_limit = 4")
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
         res = self.pod_resources()
-        self.assertEqual((res["requests"]["cpu"], res["limits"]["cpu"]), ("4", "4"))
+        self.assertEqual((res["requests"]["cpu"], res["limits"]["cpu"]), ("2", "4"))
 
     def test_the_slot_total_counts_service_containers_and_the_job_container_takes_the_rise(self):
         self.assertEqual(K.SLOT_CPU, 4)
@@ -2306,6 +2282,7 @@ class Black(unittest.TestCase):
     def test_nodes_leaves_out_a_node_a_kgate_pod_cannot_land_on(self):
         # omarchy is listed but is arm64 and carries homelab.cartwmic.com/omarchy NoSchedule: no kgate pod can run there (2026-12-10)
         done = self.kgate("nodes", env={"FAKE_NODES": "ubuntu-server-k8s-agent-1 omarchy ubuntu-server-k8s-agent-2 tainted-amd64",
+                                        "FAKE_LABELS": FAKE_NODE_LABELS + " omarchy=yes tainted-amd64=yes",
                                         "FAKE_NODES_ARM": "omarchy", "FAKE_NODES_TAINTED": "omarchy tainted-amd64"})
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertEqual(done.stdout.split(), ["ubuntu-server-k8s-agent-1", "ubuntu-server-k8s-agent-2"])
@@ -2313,6 +2290,18 @@ class Black(unittest.TestCase):
     def test_nodes_with_no_node_a_pod_can_take_is_69(self):
         done = self.kgate("nodes", env={"FAKE_NODES": "omarchy", "FAKE_NODES_ARM": "omarchy"})
         self.assertEqual(done.returncode, 69, done.stdout)
+
+    def test_nodes_all_lists_every_machine_with_its_label_and_the_one_reason_it_takes_no_ordinary_job(self):
+        names = "a-yes b-last c-pinned d-none e-odd f-arm g-tainted h-cordoned i-down"
+        env = {"FAKE_NODES": names, "FAKE_LABELS": "a-yes=yes b-last=last c-pinned=pinned e-odd=true f-arm=yes g-tainted=yes h-cordoned=yes i-down=yes",
+               "FAKE_NODES_ARM": "f-arm", "FAKE_NODES_TAINTED": "g-tainted", "FAKE_NODES_CORDONED": "h-cordoned", "FAKE_NODES_DOWN": "i-down"}
+        done = self.kgate("nodes", "--all", env=env)
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertEqual([line.split(None, 2) for line in done.stdout.splitlines()], [
+            ["a-yes", "yes", "takes jobs"], ["b-last", "last", "takes jobs when the others are full"], ["c-pinned", "pinned", "takes only a job that names it with --node"],
+            ["d-none", "-", "no label"], ["e-odd", "true", "the label is not yes, last or pinned"], ["f-arm", "yes", "not amd64 (arm64)"],
+            ["g-tainted", "yes", "taint homelab.cartwmic.com/omarchy"], ["h-cordoned", "yes", "cordoned"], ["i-down", "yes", "not ready"]])
+        self.assertEqual(self.kgate("nodes", env=env).stdout.split(), ["a-yes"])
 
     def test_nodes_that_cannot_be_read_is_69(self):
         done = self.kgate("nodes", env={"FAKE_NODES_FAIL": "1"})
@@ -3176,7 +3165,7 @@ class KubectlPodSpec(unittest.TestCase):
 
     @pruned
     def test_homelab_render_is_unchanged_by_the_kubectl_adapter(self):
-        want = "705d8bdf04c17b75d444cc85dc6c6043bde9f6f2e301ca67be18f2aaa81a7ae0"  # the same pin as test_default_render_is_byte_identical
+        want = "d77bf0393dd1cd49e1ddc9d27c369dabcbb02508b0ddcd8e046acddb9466f617"  # the same pin as test_default_render_is_byte_identical
         self.assertEqual(hashlib.sha256(json.dumps(K.pod_manifests("kgate-1-2", DIGEST, 3, "6Gi", None, {}, None)).encode()).hexdigest(), want)
 
 
@@ -3208,6 +3197,13 @@ class PodTuning(unittest.TestCase):
         for pod, cpus, workers in ((self.homelab(per_cpu=2), "4", "8"), (self.kubectl(per_cpu=3), "5", "15")):
             env = self.env(pod)
             self.assertEqual((env["KGATE_CPUS"], env["VITEST_MAX_WORKERS"], env["CI_PAR_JOBS"]), (cpus, workers, workers))
+
+    def test_the_counts_follow_the_cpu_limit_and_the_booking_does_not(self):
+        pod = self.homelab(cpu=2, cpu_limit=4, per_cpu=2)
+        res = pod["spec"]["containers"][0]["resources"]
+        self.assertEqual((res["requests"]["cpu"], res["limits"]["cpu"]), ("2", "4"))
+        env = self.env(pod)
+        self.assertEqual([env[k] for k in ("KGATE_CPUS", "CARGO_BUILD_JOBS", "RAYON_NUM_THREADS", "MAKEFLAGS", "CI_PAR_JOBS", "VITEST_MAX_WORKERS")], ["4", "4", "4", "-j4", "8", "8"])
 
     @pruned
     def test_a_name_the_profile_already_sets_is_left_to_the_profile(self):
@@ -5820,6 +5816,41 @@ ORPHAN_LAUNCH = ("import importlib.machinery, importlib.util, sys\n"
                  "sys.exit(K.main(sys.argv[2:]))\n")
 
 
+class KubectlPodsStayTheSame(unittest.TestCase):
+    """What the homelab's jobs do by default (files in memory, machines chosen by a label, exact bookings) must not reach the second kind of cluster: another computer runs the same
+    program against one. fixtures/kubectl-pods.json holds the pods that kgate made for these profiles on 2026-12-22, before those changes. A change that means to alter them alters the fixture."""
+    for _name in ("kgate", "launcher", "records", "op_env", "setUp", "write_cluster", "profile", "run_kgate", "kcalls"):
+        locals()[_name] = getattr(KubectlBlack, _name)
+    PROFILES = {"plain": "", "cpu limit and workers": "cpu_limit = 5\nworkers_per_cpu = 2", "memory folders": 'scratch_tmpfs = "256Mi"\ntmp_tmpfs = "512Mi"\nshm = "300Mi"',
+                "no scratch": "scratch_tmpfs = false"}
+
+    def pods(self):
+        found = {}
+        for name, extra in self.PROFILES.items():
+            self.profile(extra=extra)
+            shutil.rmtree(self.fake / "podgit", ignore_errors=True)   # each job has a pod of its own
+            done = self.run_kgate("--", "true")
+            self.assertEqual(done.returncode, 0, done.stdout)
+            sent = [c["manifest"] for c in self.kcalls() if "manifest" in c][-1]
+            found[name] = json.loads(json.dumps(sent).replace(self.records()[-1]["id"], "JOB"))
+            for mount in found[name]["items"][0]["spec"]["containers"][0]["volumeMounts"]:
+                if mount["name"] == "tree0":
+                    mount["mountPath"] = "TREE"   # the top folder of this test's temporary repo
+        return found
+
+    def test_the_pods_are_the_ones_of_before(self):
+        want = json.loads((Path(__file__).resolve().parent / "fixtures" / "kubectl-pods.json").read_text())
+        self.maxDiff = None
+        self.assertEqual(self.pods(), want)
+
+    def test_the_new_keys_are_refused_there(self):
+        for extra in ('files_in_memory = "3Gi"', 'files_on_disk = "a reason"'):
+            self.profile(extra=extra)
+            done = self.run_kgate("--", "true")
+            self.assertEqual(done.returncode, 69, done.stdout)
+            self.assertIn("files_in_memory and files_on_disk are for the homelab only", done.stdout)
+
+
 class GiveUpDeletesThePod:
     """Both give-up paths of the client (CMD's own non-zero exit, and exit 69 "lost the pod while waiting for it") against a cluster whose API server times out
     on the delete, as etcd did on 2026-11-16: the pod must end up deleted, and the record says whether the delete was confirmed. Run for both cluster kinds."""
@@ -6252,7 +6283,7 @@ class QueueHomelab(OnThreads, unittest.TestCase):
 
     @pruned
     def test_a_waiting_pod_that_asks_more_does_not_hold_the_job_back(self):
-        for pod in (self.waiting(cpu="6"), self.waiting(memory="3Gi"), self.waiting(disk="20Gi")):
+        for pod in (self.waiting(cpu="6"), self.waiting(memory="5Gi"), self.waiting(disk="20Gi")):
             done = self.kgate("--", "true", env=self.full(pod))
             self.assertEqual(done.returncode, 0, done.stdout)
             self.assertNotIn("queued", done.stdout)
@@ -6279,7 +6310,7 @@ class QueueHomelab(OnThreads, unittest.TestCase):
 
     @pruned
     def test_an_unpinned_waiting_pod_does_not_hold_back_a_job_pinned_to_the_g14(self):
-        # an unpinned pod cannot use the G14 (PINNED_ONLY_NODES), so its wait says nothing about the G14 job
+        # an unpinned pod cannot use a machine labelled `pinned`, so its wait says nothing about a job pinned to it
         done = self.kgate("--wait", "1", "--node", "cartwmic-g14-wsl", "--", "true", env=self.full(self.waiting()))
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertNotIn("queued", done.stdout)

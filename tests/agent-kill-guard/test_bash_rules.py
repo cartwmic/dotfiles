@@ -33,6 +33,7 @@ def _run_hook_proc(script, *args, input="", env=None, cwd=None):
     return inproc.run_script(script, *args, input=input, env=env, cwd=cwd, isolated=False)
 
 HOOKS = hooks_render.hooks_dir()  # the hooks folder as the work profile renders it: bash_rules.py is a template, and the work render holds every rule
+PERSONAL_RENDER = os.environ.get("HOOKS_RENDER_PROFILE") == "personal"  # how test_personal_render.py runs this file a second time, on the personal render
 sys.path.insert(0, str(HOOKS))
 import bash_rules  # noqa: E402
 import refuse_pattern_kill  # noqa: E402
@@ -2301,14 +2302,21 @@ class DoorDelivery(unittest.TestCase):
                 self.assertNotIn("SECRET-VALUE", self.log.read_text())
 
     def test_the_callers_wait_longer_than_the_renderer_so_a_hang_is_logged_not_killed(self):
-        # A renderer that hangs is cut off after DOOR_TIMEOUT seconds and logged as a `door-failed` line. The hosts that run this script (Pi's extension, the Codex hook, Cursor's shell_guard) must not stop it first.
-        inner = int(re.search(r"timeout=(\d+),\s*env=dict\(self\.env, COORDINATOR_STATE_DIR", (HOOKS / "refuse_pattern_kill.py").read_text()).group(1))
-        pi = re.search(r"timeout:\s*(\d+)_(\d{3})", (ROOT / "dot_pi/private_agent/extensions/refuse-pattern-kill/index.ts").read_text())
-        codex = re.search(r"timeout:\s*(\d+)\}", (ROOT / "dot_codex/modify_hooks.json.tmpl").read_text())
-        cursor = re.search(r"timeout\s*=\s*(\d+)", (ROOT / "dot_cursor/hooks/executable_shell_guard.py").read_text())
-        for name, outer in (("Pi", int(pi.group(1)) if pi.group(2) == "000" else None), ("Codex", int(codex.group(1))), ("Cursor", int(cursor.group(1)))):
-            self.assertIsNotNone(outer, name)
-            self.assertGreater(outer, inner, "%s stops the classifier after %s s, before its %s s renderer wait" % (name, outer, inner))
+        # A renderer that hangs is cut off after DOOR_LOOKUP_S and logged as a `door-failed` line. Neither the script's own limit nor the hosts that run it (Pi's extension, the Codex hook, Cursor's shell_guard) may stop it first.
+        def seconds(path, pattern):
+            found = re.findall(pattern, path.read_text(), re.M)
+            self.assertEqual(len(found), 1, "%s: %r" % (path, found))
+            return int(found[0].replace("_", ""))
+
+        script = HOOKS / "refuse_pattern_kill.py"
+        self.assertRegex(script.read_text(), r"timeout=DOOR_LOOKUP_S,\s*env=dict\(self\.env, COORDINATOR_STATE_DIR")
+        inner = seconds(script, r"^DOOR_LOOKUP_S = (\d+)")
+        check = seconds(script, r"^DEADLINE_S = (\d+)")
+        self.assertGreater(check, inner, "the script stops itself after %s s, before its %s s renderer wait" % (check, inner))
+        for name, outer in (("Pi", seconds(ROOT / "dot_pi/private_agent/extensions/refuse-pattern-kill/index.ts", r"^export const GUARD_LIMIT_MS = ([\d_]+)") / 1000),
+                            ("Codex", seconds(ROOT / "dot_codex/modify_hooks.json.tmpl", r"command: \$cmd, timeout: (\d+)")),
+                            ("Cursor", seconds(ROOT / "dot_cursor/hooks/executable_shell_guard.py", r"^GUARD_LIMIT_S = (\d+)"))):
+            self.assertGreater(outer, check, "%s stops the classifier after %s s, before its own %s s limit" % (name, outer, check))
 
     def test_nothing_to_tell_and_a_told_refusal_write_no_failure_line(self):
         self.set_renderer("print('{}')")
@@ -2841,7 +2849,15 @@ class CheckMustGuard(unittest.TestCase):
     def test_the_refusal_says_what_makes_a_check_count(self):
         sentence = "A check counts only when the command it guards runs on the check's success"
         self.assertIn(sentence, self.merge("! %s && %s" % (self.BODY, self.MERGE)))
-        self.assertIn(sentence, self.comment("! %s && %s" % (self.CHECK, self.POST)))
+        if not PERSONAL_RENDER:      # the personal text is below
+            self.assertIn(sentence, self.comment("! %s && %s" % (self.CHECK, self.POST)))
+
+    @unittest.skipUnless(PERSONAL_RENDER, "the personal render's own text; test_personal_render.py runs this file on it")
+    def test_the_personal_refusal_names_the_reply_tool_which_runs_the_check_itself(self):
+        said = self.comment("! %s && %s" % (self.CHECK, self.POST))
+        self.assertIn("`pr-thread-reply --repo cartwmic/dotfiles --pr N --body-file F`", said)
+        self.assertNotIn("A check counts only when", said)      # there is no check to place
+        self.assertIn("A check counts only when", self.comment("! %s && gh issue comment 5 --body-file %s" % (self.CHECK, self.F)))
 
     def test_a_comment_after_a_check_that_does_not_guard_it_is_refused(self):
         for text in self.shapes(self.CHECK, "true", self.POST):

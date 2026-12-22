@@ -63,6 +63,10 @@ if os.environ.get("FAKE_GH_SIGNAL"):
 ''' + _FAKE_GH_TAIL) % sys.executable
 
 
+# What an agent's shell carries and CI does not (gh_policy.MARKERS). Tests drop them, so a run gives the same answer in both; a test of an agent's call sets one.
+HARNESS_MARKERS = ("CLAUDECODE", "CODEX_THREAD_ID", "CURSOR_AGENT", "PI_CODING_AGENT", "ANTIGRAVITY_AGENT")
+
+
 def lib_copy(dest):
     """The wrapper's lib directory, where the installed wrapper looks for it: ../lib next to its bin directory."""
     shutil.copytree(LIB, dest, ignore=shutil.ignore_patterns("__pycache__"))
@@ -149,7 +153,7 @@ class WrapperBase(unittest.TestCase):
         (self.realbin / "gh").chmod(0o755)
 
     def env(self, extra=None):
-        e = {k: v for k, v in os.environ.items() if k not in ("GH_REPO", "GH_HOST", "LEAK_GUARD_SKIP", "XDG_STATE_HOME", "FAKE_CLAUDE", "CLAUDE_CONFIG_DIR")}
+        e = {k: v for k, v in os.environ.items() if k not in ("GH_REPO", "GH_HOST", "LEAK_GUARD_SKIP", "XDG_STATE_HOME", "FAKE_CLAUDE", "CLAUDE_CONFIG_DIR", *HARNESS_MARKERS)}
         e.update(HOME=str(self.home), FAKE=str(self.fake), LEAK_GUARD_BIN=str(self.tmp / "leak-guard"), FAKE_GH_STDIN="1",
                  PATH="%s:%s:%s:/usr/bin:/bin" % (self.wbin, self.realbin, self.cbin))
         e.update(extra or {})
@@ -916,6 +920,17 @@ class WrapperUnrecognised(Decisions):
         self.assertEqual(self.decide("pr", "-t", "view", "create", "-b", "SECRET", repo="someone/other"), ("", None))      # nothing guarded: gh runs as typed
         self.assertEqual(self.decide("pr", "--help"), ("", None))
         self.assertEqual(self.decide("pr", "create", "-b", "x", "-t", "y")[0], "pr create")                                # the subcommand first: no doubt
+
+    def test_a_verb_that_cannot_be_told_is_refused_logged_and_can_be_overridden_once(self):
+        args = ["pr", "", "comment", "--body", PLANTED]
+        done = self.gh(*args)
+        self.assertBlocked(done, "Put the command words first, right after `gh`")
+        self.assertNotIn("fooco", done.stderr)
+        self.assertEqual([(r["command"], r["verdict"], r["layer"]) for r in self.gh_log()], [("pr", "block", "wrapper")])
+        self.assertRan(self.gh(*args, env={"LEAK_GUARD_SKIP": "ask 3: test reason"}), *args)
+        self.assertEqual([(r["verdict"], r["layer"]) for r in self.gh_log()], [("block", "wrapper"), ("skip", "override")])
+        self.reset()
+        self.assertRan(self.gh(*args, cwd=self.other_cwd), *args)
 
     @pruned
     def test_an_unknown_write_subcommand_is_not_taken_for_a_read_because_a_later_argument_is_a_read_verb(self):

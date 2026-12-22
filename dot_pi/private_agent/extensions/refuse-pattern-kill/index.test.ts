@@ -1,6 +1,6 @@
 // Run: node --test dot_pi/private_agent/extensions/refuse-pattern-kill/index.test.ts
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,6 +25,22 @@ test("fails open: a missing script, and a script that exits 2 for some other rea
 	writeFileSync(broken, "import sys\nsys.stderr.write('some other failure')\nsys.exit(2)\n");
 	chmodSync(broken, 0o644);
 	assert.equal(refusal("pkill x", broken), undefined);
+});
+
+test("a classifier that hangs refuses the command, with a line in the guard log", () => {
+	const dir = mkdtempSync(join(tmpdir(), "rpk-hang-"));
+	const hang = join(dir, "hang.py");
+	writeFileSync(hang, "import time\ntime.sleep(60)\n");
+	const before = process.env.AGENT_HARNESS_GUARD_LOG;
+	process.env.AGENT_HARNESS_GUARD_LOG = join(dir, "guard.jsonl");
+	try {
+		assert.ok(refusal("echo hello", hang, undefined, 300)?.includes("the shell command check did not finish in 0.3 seconds"));
+		const line = JSON.parse(readFileSync(join(dir, "guard.jsonl"), "utf8"));
+		assert.deepEqual([line.rule, line.check, line.limit, line.timed_out_s], ["timed-out", "shell command check", "pi", 0.3]);
+	} finally {
+		if (before === undefined) delete process.env.AGENT_HARNESS_GUARD_LOG;
+		else process.env.AGENT_HARNESS_GUARD_LOG = before;
+	}
 });
 
 test("the tool_call handler blocks only a refused bash call", () => {
