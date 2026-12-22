@@ -3,6 +3,7 @@
 # or a placeholder email: t@e.x, *@example.*, *.invalid, or no dot after the @
 # (t@t, proof@local). *@localhost passes: agents and tests use it on purpose.
 # Depends on `agent-refuse` (same bin dir) to log each refusal to guard.jsonl and exit 1.
+# The log row names each refused name or address once, with its role and newest commit; stderr has a line for every commit.
 # Installed as a config-based hook (git >= 2.5x):
 #   git config hook.authorguard.event pre-push
 #   git config hook.authorguard.command ~/.local/bin/git-author-guard
@@ -12,14 +13,18 @@
 set -euo pipefail
 
 bad_email_re='^(t@e\.x|.*@[^.@]*|.*@example\.(com|org|net)|.*\.invalid)$'
-fail=0
+refused=""
 
-check_ident() { # $1 label, $2 name, $3 email, $4 where
+note() { # $1 what was refused, $2 commit: add it to the log message, unless it is already there
+  [[ "$refused" == *"; $1 in commit "* ]] || refused+="; $1 in commit $2"
+}
+
+check_ident() { # $1 label, $2 name, $3 email, $4 commit
   if [[ -z "${2// /}" || "$2" == "t" ]]; then
-    echo "git-author-guard: $4: $1 name is blank or a placeholder ('$2')" >&2; fail=1
+    echo "git-author-guard: commit $4: $1 name is blank or a placeholder ('$2')" >&2; note "$1 name '$2'" "$4"
   fi
   if [[ "$3" =~ $bad_email_re && "$3" != *@localhost ]]; then
-    echo "git-author-guard: $4: $1 email is a placeholder ($3)" >&2; fail=1
+    echo "git-author-guard: commit $4: $1 email is a placeholder ($3)" >&2; note "$1 email $3" "$4"
   fi
 }
 
@@ -28,20 +33,21 @@ while read -r local_ref local_sha remote_ref remote_sha; do
   [[ -z "${local_sha:-}" || "$local_sha" == "$zero" ]] && continue
   # Only commits the remote does not have yet; old commits already pushed are not re-judged.
   while IFS=$'\x1f' read -r sha an ae cn ce; do
-    check_ident author "$an" "$ae" "commit ${sha:0:8}"
-    check_ident committer "$cn" "$ce" "commit ${sha:0:8}"
+    check_ident author "$an" "$ae" "${sha:0:8}"
+    check_ident committer "$cn" "$ce" "${sha:0:8}"
   done < <(git rev-list --format=$'%H\x1f%an\x1f%ae\x1f%cn\x1f%ce' --no-commit-header "$local_sha" --not --remotes)
 done
 
-if (( fail )); then
+if [[ -n "$refused" ]]; then
   cat >&2 <<'EOF'
 git-author-guard: push refused. Fix the identity, then the new commits:
   git config --unset user.email; git config --unset user.name   # drop a repo-level override
   git commit --amend --allow-empty --reset-author --no-edit     # for the last commit
   git rebase origin/main --exec 'git commit --amend --allow-empty --reset-author --no-edit'   # for several commits
 The rebase rewrites every commit since origin/main and makes you their author.
-If the branch was pushed before, a rebase needs: git push --force-with-lease
+Then push as usual. Only if the rebase rewrote commits you had already pushed to your own branch: git push --force-with-lease
+Never force-push main.
 Never run plain `git config user.*` in a shared repo or worktree; use `git -c user.name=... -c user.email=...` for test commits.
 EOF
-  PATH="${0%/*}:$PATH" exec agent-refuse git-author-guard placeholder-author 1 "push refused: a new commit has a blank or placeholder author or committer"
+  PATH="${0%/*}:$PATH" exec agent-refuse git-author-guard placeholder-author 1 "push refused: ${refused#; }"
 fi

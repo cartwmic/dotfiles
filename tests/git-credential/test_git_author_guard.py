@@ -199,6 +199,23 @@ class Refusal(Scratch):
                 r = self.run_guard(repo, self.head(repo))
                 self.assertEqual(r.returncode, 1, r.stderr)
                 self.assertEqual(re.findall(r"(\w+) email is a placeholder \((.*)\)", r.stderr), [(role, NO_DOT_EMAIL)])
+                row = self.log_rows()[-1]
+                self.assertEqual((row["rule"], row["exit"]), ("placeholder-author", 1))
+                self.assertEqual(row["reason"], f"push refused: {role} email {NO_DOT_EMAIL} in commit {self.head(repo)[:8]}")
+
+    def test_the_log_row_names_every_refused_identity_once_with_its_newest_commit(self):
+        repo = self.work_repo("work", "t", PLACEHOLDER_EMAIL)
+        first = self.head(repo)[:8]
+        self.commit_file(repo, "a", NO_DOT_EMAIL)
+        self.commit_file(repo, "b", NO_DOT_EMAIL)
+        newest = self.head(repo)[:8]
+        r = self.run_guard(repo, self.head(repo))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(r.stderr.count(f"author email is a placeholder ({NO_DOT_EMAIL})"), 2, r.stderr)
+        self.assertEqual([row["reason"] for row in self.log_rows()], ["push refused: " + "; ".join((
+            f"author email {NO_DOT_EMAIL} in commit {newest}", f"committer email {NO_DOT_EMAIL} in commit {newest}",
+            f"author name 't' in commit {first}", f"author email {PLACEHOLDER_EMAIL} in commit {first}",
+            f"committer name 't' in commit {first}", f"committer email {PLACEHOLDER_EMAIL} in commit {first}"))])
 
     def test_localhost_and_github_noreply_addresses_pass(self):
         for n, email in enumerate(("dotfiles-apply-tests@localhost", "12345+someone@users.noreply.github.com")):
@@ -243,8 +260,23 @@ class Refusal(Scratch):
         repo = self.work_repo("work", "Real Person", NO_DOT_EMAIL)
         text = self.run_guard(repo, self.head(repo)).stderr
         self.assertIn("rewrites every commit since origin/main", text)
-        self.assertIn("git push --force-with-lease", text)
-        self.assertNotIn("no force push is needed", text)
+        self.assertIn("Then push as usual. Only if the rebase rewrote commits you had already pushed to your own branch: git push --force-with-lease\n", text)
+        self.assertEqual(text.count("--force-with-lease"), 1, text)
+        self.assertIn("Never force-push main.", text)
+
+    def test_after_the_repair_on_main_with_only_unpushed_bad_commits_a_plain_push_works(self):
+        repo, bare = self.work_repo("work", "Real Person", REAL_EMAIL), self.bare_repo("remote.git")
+        self.git("remote", "add", "origin", str(bare), cwd=repo)
+        self.assertEqual(self.git("push", "-q", "origin", "main", cwd=repo).returncode, 0)
+        self.commit_file(repo, "a", NO_DOT_EMAIL)
+        self.commit_file(repo, "b", NO_DOT_EMAIL)
+        text = self.run_guard(repo, self.head(repo)).stderr
+        command = next(line.strip() for line in text.splitlines() if line.strip().startswith("git rebase "))
+        fixed = subprocess.run(["sh", "-c", command], cwd=repo, env=self.identity_env("Real Person", REAL_EMAIL), capture_output=True, text=True, timeout=60)
+        self.assertEqual(fixed.returncode, 0, fixed.stderr)
+        pushed = self.git("push", "-q", "origin", "main", cwd=repo)
+        self.assertEqual(pushed.returncode, 0, pushed.stderr)
+        self.assertEqual(self.git("rev-parse", "origin/main", cwd=repo).stdout.strip(), self.head(repo))
 
 
 class WireScript(Scratch):
