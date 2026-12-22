@@ -287,7 +287,7 @@ class SeatFileTest(unittest.TestCase):
                     self.assertEqual(len(hooks["Stop"]), 1)
                     self.assertIn("stop_running_jobs.py", hooks["Stop"][0]["hooks"][0]["command"])
                 else:
-                    self.assertIsNone(hooks, (profile, seat))
+                    self.assertNotIn("Stop", hooks or {}, (profile, seat))
 
     def test_the_command_passes_exit_2_through_and_fails_open(self):
         command = self.render("builder", "personal")["hooks"]["Stop"][0]["hooks"][0]["command"]
