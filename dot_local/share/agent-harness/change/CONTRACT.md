@@ -44,134 +44,84 @@ the completed T3 provider turn. A missing execution record blocks review.
 The owner and reviewer check fidelity to the original request and any
 undeclared exceptions.
 
-## Landing and review
+## Review
 
-Run `land 42` or `land --batch 42 43` from the checkout. Both use the same
-composition and CI checks. The launcher prints the workflow and change IDs.
-Read the run with `t3 workflow show <run-id>` and use `change replay <id>`
-to print that change's log records in append order.
+Run `change review 42` from the checkout after the tests pass and before
+`land`. It starts the `review` workflow for that exact head.
 
-1. Load pins open, same-repository PRs targeting main. Check comments,
+1. A small model first looks for lines the change may break, and
+   `agent-check pragmatism` looks for work that is bigger than the request.
+   Both only add hints to the full review. They cannot block it, and a hint
+   that fails or abstains is only logged.
+2. Every reviewer in `seat-models.json` reads the change in parallel, each
+   in a fresh plan-mode thread. Each answers what would break for a user,
+   what could be deleted, what it checked for every line, exclusion and
+   design principle, and whether the work fits what the owner approved. A
+   reviewer that skips a key is asked once more. A key it skips again
+   becomes a finding. The model that ran comes from T3's own record.
+3. The answers go in `coordinator/reviews/<owner>-<repo>-<pr>.json` in the
+   state directory. The end notice says how many findings are left to mark.
+
+`change settle 42` lists the findings. Mark each one with
+`change settle 42 <finding-id> fixed`, or with `declined "<reason>"` or
+`follow-up "<reason>"`. Add `--owner` when a declined or follow-up finding
+is a serious risk or changes something the owner approved. That opens an
+owner card, and `land` waits for its approval.
+
+After a fix, run `change review 42` again. Reviewers that finished an
+earlier round under the same approved text read only the diff since then
+and the findings marked fixed. A reviewer that has never finished reads
+everything. If the only new thing is a clean merge of main, no reviewer is
+asked: the round is completed with their earlier answers and an
+`unchanged` row is logged. A merge with a resolved conflict is reviewed.
+
+The review is complete when the last round is for the PR's head and its
+approved text, every configured reviewer finished it, every finding is
+marked, and every fix was rechecked in a later round.
+
+## Landing
+
+Run `land 42` or `land --batch 42 43` from the checkout. The launcher
+prints the workflow and change IDs. Read the run with
+`t3 workflow show <run-id>` and use `change replay <id>` to print that
+change's log records in append order. `land` starts no model and judges
+no finding.
+
+1. Load pins open, same-repository PRs targeting main and checks their
    hashes, approvals and protected paths. A match in `shared_paths` raises
-   the review bar to shared. Declared reserved actions trigger a separate
-   owner decision for the intent, PR and exact head. Retry after approval.
-   Both cases still require independent review. To resolve unread comments,
-   run `comment-sync check --pr OWNER/REPO#42`, respond, then run
-   `comment-sync ack --pr OWNER/REPO#42`.
-2. While PR checks run, the advisory model reads hunks sized from the
-   configured route's reported context length. Oversized hunks record
-   `abstain` with reason `oversized`. Every hunk still goes to review.
-3. Run every configured reviewer in `seat-models.json` in parallel on
-   every review step (ledger, advisory flag rulings, and semantic
-   composition), requiring all of them to pass and reporting each
-   reviewer's verdict and findings in the action log and refusal summary.
-   Each reviewer runs in a fresh plan-mode thread.
-   Never use the builder's thread. Flag rulings continue that reviewer's
-   ledger thread. Semantic review starts a fresh plan-mode thread per
-   reviewer.
-   Ledger prompts up to 80,000 characters include the principles and diff
-   inline. For larger prompts the reviewers read only the principles file
-   and the exact indexed diff staged once under `coordinator/land-diffs/`
-   in the state directory. The file has mode `0600`. After all reviewers
-   finish, including refusal, `land` attempts to remove it.
-   Each reviewer supplies `rows` with keys `intent-N`,
-   `exclusion-N`, `extras` and `principle-1` through `principle-16`, each
-   exactly once. Each row has a `pass` or `fail` verdict, a list of hunk IDs
-   and a reason string. An empty list requires a reason. Every hunk must be
-   cited. Any failing verdict blocks landing. Only after recording
-   this ledger does the reviewer see flags. Each needs a reason and one
-   ruling of `confirmed-new` (blocks), `duplicate` or `dismissed`. Code
-   checks coverage. The reviewer decides whether the claims are true.
-   Reuse is keyed per reviewer and requires a passing ledger, matching
-   repo, PR, intent SHA-256, bar, builder, reviewer, requested model,
-   verified executed model, `design-principles.md` SHA-256 digest, prompt
-   version, exact ordered active flags and flag rulings (with no
-   `confirmed-new` ruling), and identical diff bytes including whitespace. Active flags are
-   computed before cache lookup so a cache hit can never skip an unseen
-   flag. Cache hits and misses (with reason) are logged per reviewer.
-   Dismissed failures are never saved as cached passes.
-   If any reviewer hits an infra error (timeout, non-`done` turn, missing
-   or wrong `executedModel`, malformed ledger or flag rulings, or
-   blank-reason composition judgment), `land` refuses immediately as an
-   incomplete review without running adjudication.
-   When all reviewers finish cleanly and at least one valid finding exists
-   (`verdict === "fail"`, `confirmed-new` flag ruling, or reasoned
-   `compatible: false` composition judgment), `land` runs one fresh,
-   read-only `lead`-seat adjudication turn (`plan` mode, verified
-   `executedModel`) for that scope (`pr-<n>` or `compose`). Clean passes
-   skip adjudication. Prompts over 80,000 characters stage a private `0600`
-   packet under `coordinator/land-diffs/` and remove it in `finally`.
-   The adjudication input includes the pinned intent, principles, indexed
-   diff, all reviewer ledgers (passing and failing; composition also
-   includes every PR's ledger and flag rulings), and PR body / claimed
-   Builder / optional caller `context` JSON-encoded inside the unchecked
-   caller claims fence (never valid evidence). The Lead returns one `{ id, reviewer, key,
-   disposition: "fix" | "dismiss" | "unsure", reason, evidence }` ruling
-   per finding, plus nonblank `question` and `recommendation` if and only
-   if any ruling is `unsure` (else both `""`). `dismiss` requires at least
-   one pinned evidence reference (hunk ID, pinned `path:line` verified as a
-   Git blob via `git cat-file -t <head>:<path>` and `git show <head>:<path>`,
-   or obligation key);
-   dismissing an `intent-*` or `exclusion-*` row requires both that exact
-   key and counterevidence (`H<n>` or pinned `path:line`) proving the
-   reviewer's claim false. Genuine departures or trade-offs must be `fix`
-   or `unsure`. Every ruling is logged to `actions.jsonl` as
-   `stage: "adjudicate"`, `action: "adjudication"`, `outcome: disposition`.
-   Additional log records emitted by this change:
-   - `stage: "adjudicate"`, `action: "adjudication-escalation"`,
-     `outcome: "sent" | "failed" | "skipped"` (carries `scope`, `question`,
-     `recommendation`, `combined`, and when available `thread_id`, `route`,
-     and `detail`).
-   - `stage: "adjudicate"`, `action: "adjudication-packet-cleanup"`,
-     `outcome: "cleanup-failed"` (carries `scope`, `packet`, and
-     `error_code` when removing a packet owned by this run fails).
-   - `stage: "review"`, `outcome: "reused"` (`cache: "hit"`,
-     `cache_reason: "all-inputs-match"`) and `outcome: "cache-miss"`
-     (`cache: "miss"`, `cache_reason`).
-   - `stage: "notify"`, `action: "end-notice"`,
-     `outcome: "sent" | "failed" | "skipped"` (carries `run_outcome`,
-     `merged: false | "unknown"`, `summary`, `thread_id`, `thread_source`,
-     and when available `merge_lookup_error`, `route`, and `detail`).
-     Non-merge notices are fired after `body` returns a non-merge outcome
-     and from `onEnd` only for terminal `cancelled` or `failed` outcomes
-     (never on `agent.try` fiber suspend or `completed`). Before sending,
-     `notifyNonMerge` checks `actions.jsonl` via pure
-     `mergeStatusFromLines` for that run ID: `action: "land", stage: "merge",
-     outcome: "ok", step: "merge"`, or `action: "land", stage: "result",
-     outcome: "merged"` with a 40-hex `merge_sha`, or
-     `action: "owner-override", stage: "result", outcome: "approved"` with a
-     40-hex `merge_sha`. A valid merge marker for the run ID takes precedence
-     over corrupt/non-object lines (returning `merged` in either line order).
-     An `ENOENT` log means `unmerged`; non-`ENOENT` read errors, or
-     corrupt/non-object lines matching the run ID with no valid merge marker,
-     yield `status: "unknown"`, logging `merged: "unknown"` with
-     `merge_lookup_error` and warning to check GitHub before retrying. If
-     appending `end-notice` to `actions.jsonl` fails, `land` falls back to
-     `agent-ops/workflows.jsonl` (`safeWorkflowRow`) with `action_log_error`.
-   Code derives the terminal action: all `dismiss` continues through normal
-   gates with no extra owner card; any `fix` refuses listing the fixes; any
-   `unsure` (even alongside `fix`) escalates once to the pinned Coordinator
-   and refuses. `land` forwards optional `notifyThreadId` (from
-   `T3CODE_THREAD_ID`, falling back to the pinned Coordinator) and fires
-   `endNoticeOnce` on every non-merge exit (combining it into one message
-   when an `unsure` escalation goes to the same destination).
-4. Compose against current main. Batches, changed bases and reused reviews
-   get a semantic conflict review. A single PR up to date with main can
-   use its own head on dotfiles or with strict protection. Other protected
+   the bar to shared. Declared reserved actions need an owner decision for
+   the intent, PR and exact head. The owner's comments must be answered:
+   run `comment-sync check --pr OWNER/REPO#42 --from OWNER`, respond, then
+   run `comment-sync ack --pr OWNER/REPO#42` and resolve the owner's
+   threads. Comments from bots and other people do not block.
+2. The review must be complete for each PR's head. On shared work, a
+   reviewer's "does not fit" opens an owner card for that head. On personal
+   work it is a finding for the lead to mark. After an owner card is
+   approved, run `land` again.
+3. Compose against current main. A single PR up to date with main can use
+   its own head on dotfiles or with strict protection. Other protected
    repositories with missing or false `strict` always use an integration
    PR. Test the exact combined commit on `land/<runId>` and delete that
-   temporary branch after merge or refusal if it still points to that commit.
-   Cleanup failures appear in the action log.
+   temporary branch after merge or refusal if it still points to that
+   commit. Cleanup failures appear in the action log.
    Wait for `ci-ok` on dotfiles and required CI checks on other protected
    repositories. If GitHub returns 404 for required checks on personal
    work, check the available runs and latest commit status per context
    instead. Pending checks wait and failures block. Exclude `land/reviewed`.
-5. Recheck each PR's head, title, body and comments. Check public text,
-   unresolved review threads and live Plane keys on every source and
-   integration PR. Stop on any error or movement of main. After review and CI succeed, publish
-   `land/reviewed=success` on the target head before the pinned merge.
+4. Recheck each PR's head, title and body, public text and live Plane keys
+   on every source and integration PR, then everything in steps 1 and 2.
+   Stop on any error or movement of main. Then publish
+   `land/reviewed=success` on the target head and make the pinned merge.
    Read back the first parent and tree. A mismatch opens an urgent
    fix-forward card. Record a merge receipt only after successful readback.
+5. After the merge, comment on each cited Plane item and move it to Done,
+   or to In Progress when a PR body has a `Remaining: <what is left>` line.
+   Send Main one message that names the declined and follow-up findings.
+   A failure here is logged and never changes the merge result.
+
+If a run ends without a merge, one notice goes to the thread that started
+it, or to the Coordinator. It checks the action log for a merge by that run
+first. When the log cannot be read, the notice says to check GitHub.
 
 To override review, `land --override <card-id>` requires decision key
 `land-override:OWNER/REPO#N@HEAD` and question
@@ -179,7 +129,7 @@ To override review, `land --override <card-id>` requires decision key
 `override` and a nonblank reason. This permits an administrative merge of
 that PR only. It never publishes a review status or creates an integration
 PR. A moved base or a head that needs recomposition blocks the override.
-Intent, public text, review threads, Plane, comments, CI, pinning and readback still apply.
+Intent, public text, owner comments, Plane, CI, pinning and readback still apply.
 
 ## Action log v1
 
@@ -226,16 +176,15 @@ For these commands only `stage=result` is terminal. Count once per
 `(change_id, action)` by terminal outcome in a UTC interval including
 the start and excluding the end. Keep refusals separate from successes.
 A `change-land` result counts a launch. The workflow result counts a
-landing attempt. Intermediate `load`, `flag`, `review`, `compose` and
-`merge` rows, including `flag-ruling`, never add usage. A missing or
+landing attempt. Intermediate rows such as `load`, `hint`, `review`,
+`compose`, `merge` and `after-merge` never add usage. A missing or
 duplicate terminal row needs investigation. A confirmed merge has
 `action=land`, `outcome=merged` or `action=owner-override`,
 `outcome=approved` with the card and reason. Both carry the full 40-digit
-`merge_sha`. A launch alone gives no merge receipt.
+`merge_sha` and `attempts`: this run plus the earlier runs for any of its
+PRs that ended without a merge. A launch alone gives no merge receipt.
 
 Investigate any readback mismatch or missed seeded fault immediately.
-Compare PR creation times with receipt times. Revisit the gate if median
-time to merge rises above the previous median. Disable the flagger if
-fewer than three new findings are confirmed in 50 PRs. Profile CI if its
-median exceeds two minutes over ten PRs. Roll back the source with
-`git revert <squash-commit>`.
+Change course if the receipts average more than two attempts per merge
+over ten PRs. Profile CI if its median exceeds two minutes over ten PRs.
+Roll back the source with `git revert <squash-commit>`.
