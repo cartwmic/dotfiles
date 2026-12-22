@@ -307,21 +307,33 @@ SHARD_JOB_SECONDS = {
 
 # Spread the seat-models tests across the existing fork pool.
 # Leg 1 has Node/Bun and the explicit --split, --shards and --per-test work.
-# Leg 3 warms Chromium for shx. Leg 7 installs PowerShell for agent-desktop.
+# Leg 3 warms Chromium for shx. Leg 7 installs PowerShell for agent-desktop, and the system packages.
+# The count is written here, in ci.yml's matrix, in ci-reuse.py and in README.md; tests/ci-par fails when they differ.
 LINUX_LEGS = 11
 WORKFLOW_LEGS = {4: 1, 2: 2}
+PACKAGE_LEG = 7   # the one leg where ci.yml installs the packages behind PACKAGE_COMMANDS, so every suite that calls one of them runs there
+PACKAGE_COMMANDS = ("zsh", "lsof", "rsync", "sshd", "bwrap")
+PACKAGE_SUITES = ("tests/agent-desktop", "tests/agent-browser", "tests/agent-docker", "tests/agent-host", "tests/agent-scratch", "tests/le-verify-clean",
+                  "tests/omarchy-remote-unlock", "tests/ssh-probe", "tests/worktree-reap", "tests/zshenv-op-token")
+BROWSER_DIR = "tests/running-a-design-trial"
 DEDICATED = {
-    2: ("tests/agent-check",),
+    2: ("tests/rules",),
     3: ("tests/shx",),
     4: ("tests/release-skills",),
-    5: ("tests/run-and-wake",),
-    6: ("tests/seat-models", "tests/ci-par", "tests/rules"),
-    7: ("tests/agent-desktop", "tests/agent-kill-guard"),
-    8: ("tests/running-a-design-trial", "tests/fleet-view"),
+    5: ("tests/run-and-wake", "tests/agent-check"),
+    6: ("tests/seat-models", "tests/ci-par", "tests/t3-hook", "tests/session-cost"),
+    PACKAGE_LEG: (*PACKAGE_SUITES, "tests/agent-kill-guard"),
+    8: (BROWSER_DIR, "tests/fleet-view"),
+}
+# Leg -> (parts, directory, the parts this leg runs). The page loads are part 1 of BROWSER_DIR (fresh_parts), the longest job of the run, so leg 8
+# runs them without the other browser tests. Those run on leg 3.
+SHARDED = {
+    3: (4, BROWSER_DIR, (2, 3, 4)),
+    5: (4, "tests/agent-check", (1, 2, 3, 4)),
+    6: (3, "tests/ci-par", (1, 2, 3)),
+    8: (4, BROWSER_DIR, (1,)),
 }
 HOSTED_PARTS = {"tests/seat-models": 4}
-BROWSER_DIR = "tests/running-a-design-trial"
-PAGE_LOAD_LEG = 5   # runs PAGE_LOAD_TEST and no other browser test: its two browsers share the CPUs with tests/run-and-wake alone. Leg 8 runs the rest of BROWSER_DIR.
 PAGE_LOAD_TEST = ("test_check_design.CheckDesignTest."
                   "test_with_a_real_browser_every_load_found_in_review_fails_and_every_valid_page_passes")
 
@@ -345,7 +357,7 @@ def linux_pools(specs):
     pinned = {s for group in pools.values() for s in group}
     rest = [s for s in specs if s not in pinned and s != SHARD_DIR]
     # Deal the heaviest 48 ordinary suites across 9/10/11 first; leg 6 already carries
-    # seat-models (4 parts), ci-par (3 shards) and rules (~81s summed in separate pools),
+    # seat-models (4 parts) and ci-par (3 shards) in separate pools,
     # so sharing only the light tail avoids 3-pool CPU thrashing on 4 cores.
     order = (9, 10, 11)
     shared = (9, 10, 11, 6)
@@ -355,7 +367,26 @@ def linux_pools(specs):
         pools[target].append(spec)
     if sorted(s for group in pools.values() for s in group) != sorted(set(specs) - {SHARD_DIR}):
         raise ValueError("Linux pool assignment does not cover the suite list exactly once")
+    for d in {d for _, d, _ in SHARDED.values()}:
+        counts_of = {n for n, dd, _ in SHARDED.values() if dd == d}
+        if len(counts_of) != 1 or sorted(k for _, dd, ks in SHARDED.values() if dd == d for k in ks) != list(range(1, counts_of.pop() + 1)):
+            raise ValueError(f"the Linux legs do not run each part of {d} exactly once")
     return pools
+
+
+def stand_in_packages(d):
+    """Put a stand-in for each of PACKAGE_COMMANDS first on PATH, for a leg that does not install them. A test looks for the command, finds the
+    stand-in and runs instead of skipping; the call then fails and is recorded. Returns the record's path: a leg whose record exists has failed."""
+    log = os.path.join(d, "calls.log")
+    bindir = os.path.join(d, "bin")
+    os.mkdir(bindir)
+    for name in PACKAGE_COMMANDS:
+        path = os.path.join(bindir, name)
+        with open(path, "w") as f:
+            f.write(f"#!/bin/sh\necho '{name}' \"$PWD\" \"$@\" >>'{log}'\necho 'ci-par: {name} is installed on leg {PACKAGE_LEG} only; add this suite to PACKAGE_SUITES' >&2\nexit 127\n")
+        os.chmod(path, 0o755)
+    os.environ["PATH"] = bindir + os.pathsep + os.environ.get("PATH", os.defpath)
+    return log
 
 
 class ShardFail(Exception):
@@ -570,7 +601,7 @@ def main():
     ap.add_argument("--change-path", action="append", metavar="DIR", help="run every test in tests/t3-workflows alone")
     ap.add_argument("suites", nargs="*", metavar="SUITE[:PATTERN]")
     args = ap.parse_args()
-    args.only = None   # with shards: run these ids of the directory and no others (set for PAGE_LOAD_LEG)
+    args.parts = None   # with --shards: the parts to run (None: all of them); a Linux leg's SHARDED row sets it
     change = args.change_path is not None
     if change:
         if args.change_path != ["tests/t3-workflows"] or args.suites or args.per_test or args.split or args.shards or args.hold or args.hold_file is not None:
@@ -590,6 +621,7 @@ def main():
     wf_lines = []
     wf_exec = None
     wf_future = None
+    package_calls = ""
     if pool_shard:
         if change or pool_shard not in {f"{n}/{LINUX_LEGS}" for n in range(1, LINUX_LEGS + 1)}:
             ap.error(f"invalid CI_POOL_SHARD: {pool_shard}")
@@ -599,6 +631,9 @@ def main():
         except ValueError as exc:
             print(f"FAIL {SHARD_DIR}: {exc}")
             return 1
+        if leg != PACKAGE_LEG:
+            stand_ins = tempfile.TemporaryDirectory(prefix="ci-par-packages-")
+            package_calls = stand_in_packages(stand_ins.name)
         if leg in WORKFLOW_LEGS:
             wf_exec = cf.ThreadPoolExecutor(max_workers=1)
             wf_future = wf_exec.submit(run_workflow_shard, WORKFLOW_LEGS[leg], wf_lines.append)
@@ -606,13 +641,11 @@ def main():
             args.per_test = []
             # Browser tests create their scratch log at import. Use fresh interpreters
             # so concurrent groups cannot read one another's log entries.
-            args.shards = {2: ("4", "tests/agent-check"), 6: ("3", "tests/ci-par"),
-                           8: ("3", BROWSER_DIR)}.get(leg)
-            if args.shards:
-                args.suites.remove(args.shards[1])
-            args.hold = [PAGE_LOAD_TEST] if args.shards and args.shards[1] == BROWSER_DIR else []
-            if leg == PAGE_LOAD_LEG:
-                args.shards, args.only = ("1", BROWSER_DIR), [PAGE_LOAD_TEST]
+            args.shards, args.hold = None, []
+            if leg in SHARDED:
+                n, d, args.parts = SHARDED[leg]
+                args.shards = (str(n), d)
+                args.suites = [spec for spec in args.suites if spec != d]
             args.split = [(str(HOSTED_PARTS[spec]), spec) for spec in args.suites if spec in HOSTED_PARTS]
             args.suites = [spec for spec in args.suites if spec not in HOSTED_PARTS]
         print(f"Linux shard {pool_shard}: {args.suites}, split {args.split}", flush=True)
@@ -627,6 +660,9 @@ def main():
                 print(line)
             if wf_exc is not None:
                 print(f"FAIL {SHARD_DIR}: {type(wf_exc).__name__}: {wf_exc}")
+    if package_calls and os.path.exists(package_calls):
+        print(f"FAIL system-packages: only leg {PACKAGE_LEG} installs these commands, and a test here called one; add its suite to PACKAGE_SUITES\n{read(package_calls)}")
+        return 1
     if wf_exc is not None:
         return 1
     return pool_rc
@@ -715,10 +751,6 @@ def _run_pool(args, change):
             n, d = int(args.shards[0]), args.shards[1]
             try:
                 ids = list_tests(d)   # the shards are separate `python3 -m unittest` processes (kgate's tests fail forked from one that imported them all), so this listing is theirs alone
-                if args.only:
-                    if [i for i in args.only if i not in ids]:
-                        raise RuntimeError(f"{d} does not hold the tests this leg runs: {[i for i in args.only if i not in ids]}")
-                    ids = args.only
                 if [h for h in args.hold if h not in ids]:
                     raise RuntimeError(f"--hold names tests that {d} does not hold: {[h for h in args.hold if h not in ids]}")
             except RuntimeError as e:
@@ -729,14 +761,17 @@ def _run_pool(args, change):
                 parts = fresh_parts(ids, n)
                 method = "with the page loads isolated" if n > 1 and PAGE_LOAD_TEST in ids else "round-robin"
                 print(f"{d}: {listed} ids, {len(args.hold)} held, the other {len(ids)} dealt {method} to {n} parts: "
-                      + ", ".join(str(len(part)) for part in parts), flush=True)
-                shard_parts = []
+                      + ", ".join(str(len(part)) for part in parts) + (f"; this leg runs {', '.join(map(str, args.parts))}" if args.parts else ""), flush=True)
+                shard_parts, shard_ids = [], 0
                 for k, part in enumerate(parts):
+                    if args.parts and k + 1 not in args.parts:
+                        continue
+                    shard_ids += len(part)
                     if part:   # no ids would make unittest discover everything in DIR
                         pname = f"{d} [part {k + 1} of {n}]"
                         shard_parts.append(pname)
                         submit(pname, [sys.executable, "-m", "unittest", "-v", *part], d, "suite", d)
-                expected_parts[d] = (len(ids), shard_parts)
+                expected_parts[d] = (shard_ids, shard_parts)
         expect.update(change_expect)
         expect.update(full_expect)   # full mode's listing, made before the jobs were cut
         for d in measured:   # the listing each file's count is checked against (a directory whose listing failed was reported above)

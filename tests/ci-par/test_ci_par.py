@@ -402,6 +402,41 @@ class LinuxPoolsTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mod.linux_pools(bad)
 
+    def test_a_suite_or_split_part_on_no_leg_or_on_two_is_refused(self):
+        mod = load_runner()
+        names = [mod.SHARD_DIR, *[s for suites in mod.DEDICATED.values() for s in suites], "a", "b"]
+        mod.linux_pools(names)
+        n, d, parts = mod.SHARDED[8]
+        for name, table, leg, row in (
+            ("part on no leg", mod.SHARDED, 8, (n, d, ())),
+            ("part on two legs", mod.SHARDED, 8, (n, d, (1, 2))),
+            ("legs disagree on the number of parts", mod.SHARDED, 8, (n + 1, d, parts)),
+            ("suite on two legs", mod.DEDICATED, 4, ("tests/release-skills", "tests/shx")),
+            ("suite that the list lacks", mod.DEDICATED, 4, ("tests/release-skills", "tests/gone")),
+        ):
+            with self.subTest(name), mock.patch.dict(table, {leg: row}), self.assertRaises(ValueError):
+                mod.linux_pools(names)
+
+    def test_every_place_that_writes_the_number_of_legs_agrees(self):
+        mod = load_runner()
+        spec = importlib.util.spec_from_file_location("ci_reuse", REPO / "scripts/ci-reuse.py")
+        reuse = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reuse)
+        self.assertEqual([j for j in reuse.REQUIRED_JOBS if j.startswith("linux-")], [f"linux-{n}" for n in range(1, mod.LINUX_LEGS + 1)])
+        self.assertIn(f" {mod.LINUX_LEGS} Linux and four macOS runners", (REPO / "README.md").read_text())
+        for path in (CI_LINUX, REPO / ".github/workflows/ci.yml"):   # a leg written as N/M: `5/11)`
+            code = "\n".join(line for line in path.read_text().splitlines() if not line.lstrip().startswith("#"))
+            for leg, count in re.findall(r"(?<![\w/.])(\d+)/(\d+)(?=[|)])", code):
+                self.assertEqual(int(count), mod.LINUX_LEGS, f"{path.name}: {leg}/{count}")
+
+    def test_the_package_leg_is_the_one_that_installs_and_checks_them(self):
+        mod = load_runner()
+        workflow = (REPO / ".github/workflows/ci.yml").read_text()
+        step = workflow.split("- name: apt packages")[1].split("- name:")[0]
+        self.assertIn(f"if: ${{{{ matrix.shard == {mod.PACKAGE_LEG} }}}}\n", step)
+        self.assertEqual(workflow.count("apt-get install"), 1)
+        self.assertIn(f'  {mod.PACKAGE_LEG}/*) tools="chezmoi node python3 {" ".join(mod.PACKAGE_COMMANDS)}" ;;', CI_LINUX.read_text())
+
     def test_split_ordinary_specs_on_real_ci_linux_manifest(self):
         mod = load_runner()
         repo = Path(__file__).resolve().parents[2]
@@ -437,7 +472,7 @@ class LinuxPoolsTest(unittest.TestCase):
         workflow = (REPO / ".github/workflows/ci.yml").read_text()
         linux = workflow.split("\n  tests:\n")[1].split("\n  release-pins:\n")[0]
         self.assertIn(f"shard: {list(range(1, mod.LINUX_LEGS + 1))}", linux)
-        self.assertIn("CI_POOL_SHARD: ${{ matrix.shard }}/" + str(mod.LINUX_LEGS), linux)
+        self.assertIn("CI_POOL_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}", linux)
         self.assertIn("fail-fast: false", linux)
         self.assertIn("openssh-server bubblewrap", linux)
         self.assertNotIn("CI_RECONCILE_SHARDS", workflow)
@@ -621,17 +656,24 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         self.assertTrue(all(row.startswith("1:") for row in marks if ":sp_" in row))
         self.assertIn("7:tests/agent-desktop", marks)
         self.assertIn("3:tests/shx", marks)
-        self.assertIn(f"{self.mod.PAGE_LOAD_LEG}:page-load", marks)
-        self.assertIn("8:" + self.mod.BROWSER_DIR, marks)
+        self.assertIn("8:page-load", marks)
+        self.assertIn("3:" + self.mod.BROWSER_DIR, marks)
         self.assertFalse(list(self.ev_dir.iterdir()))
 
-    def test_a_page_load_test_that_is_gone_fails_both_legs_that_name_it(self):
-        module = self.mod.PAGE_LOAD_TEST.split(".")[0]
-        (self.root / self.mod.BROWSER_DIR / f"{module}.py").unlink()
-        for n in (self.mod.PAGE_LOAD_LEG, 8):
-            rc, out = self.leg(n)
-            self.assertEqual(rc, 1, out)
-            self.assertIn(self.mod.PAGE_LOAD_TEST, out)
+    def test_a_call_to_a_system_package_fails_every_leg_that_does_not_install_it(self):
+        """A test that skips when zsh is missing must not skip on a leg without zsh: it runs, its call fails, and so does the leg, even when the test ignores the failure."""
+        self._write_suite("ord1", "test_pkg.py", """\
+            import shutil, subprocess, unittest
+            @unittest.skipUnless(shutil.which("zsh"), "zsh is not installed")
+            class Z(unittest.TestCase):
+                def test_ignores_the_failure(self):
+                    subprocess.run(["zsh", "-c", "true"], capture_output=True)
+        """)
+        rc, out = self.leg(9)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL system-packages", out)
+        self.assertRegex(out, r"(?m)^zsh .* -c true$")
+        self.assertIn("  ord1: 2 ran, 0 skipped", out)
 
     def test_each_leg_prints_the_ids_it_ran_split_parts_included(self):
         rc, out = self.leg(1)
@@ -806,7 +848,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
         bindir.mkdir(parents=True, exist_ok=True)
         excluded = set(exclude)
         for cmd in (
-            "sh", "dash", "env", "chezmoi", "node", "zsh", "lsof", "rsync",
+            "sh", "dash", "env", "chezmoi", "node", "zsh", "lsof", "rsync", "sshd", "bwrap",
             "mktemp", "chmod", "rm", "cat", "find", "readlink", "dirname", "sed",
             "sort", "head", "awk", "curl", "sha256sum", "shasum", "tar",
             "gzip", "gunzip", "ln", "mkdir", "cp", "mv", "uname", "date", "wc",
@@ -814,7 +856,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
         ):
             if cmd in excluded:
                 continue
-            target = shutil.which(cmd)
+            target = shutil.which(cmd) or (shutil.which("true") if cmd in load_runner().PACKAGE_COMMANDS else None)
             if target:
                 (bindir / cmd).symlink_to(target)
         if "python3" not in excluded:
