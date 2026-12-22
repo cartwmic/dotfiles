@@ -8,7 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import apps  # noqa: E402
 
-README = apps.ROOT / "dot_local/share/agent-harness/README.md"
+README = apps.ROOT / "dot_local/share/agent-harness/README.md.tmpl"
 
 
 def commands():
