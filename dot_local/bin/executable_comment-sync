@@ -18,7 +18,7 @@ read: the first check upgrades it to the comment's revision when GitHub gives th
 `ack` never fetches. It replaces older seen revisions with the pending tokens from the last check, leaving later edits for the next check.
 With `--ids`, a full token selects that revision unless a newer revision is already seen; a bare id selects its pending revisions, or preserves an existing versioned seen revision, else selects the bare id itself.
 On a pull request `--ids` takes only ids as `check` prints them (issue:123, review:123, reviewsum:123), alone or with @rev, a GitHub time such as 2026-01-31T09:30:00Z. Anything else is refused with exit 2, and nothing is saved.
-On a shartifacts page each item is a whole id, also when it holds an `@`; an item that cannot be an id (a space, for example) is refused the same way.
+On a shartifacts page each item is a whole id, also when it holds an `@`.
 With no saved `check` and no `--ids`, `ack` records nothing and exits 2.
 Run `check`, read and answer, then `ack`.
 
@@ -65,7 +65,7 @@ PR_REF = re.compile(r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#([0-9]+)")
 SHARTIFACT_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 PENDING_PREFIX = "pending:"
 PR_COMMENT_ID = re.compile(r"(?:issue|review|reviewsum):[0-9]+")  # the ids `check` prints for a pull request
-COMMENT_TOKEN = re.compile(r"[A-Za-z0-9._:@+-]{1,128}")  # every token saved or logged has this shape, so none can hold a sentence
+COMMENT_TOKEN = re.compile(r"[A-Za-z0-9._:@+-]{1,128}")  # every token logged has this shape, so none can hold a sentence
 REVISION_FORMAT = "%Y-%m-%dT%H:%M:%SZ"  # how GitHub writes a time; these sort in time order as plain text
 UNSAFE_SEGMENTS = (".", "..")  # a dot segment would climb out of repos/OWNER/REPO/ in the API path
 EXCERPT = 100
@@ -418,8 +418,10 @@ def key_of(kind, ref):
 
 
 def fetch(kind, ref):
-    comments = pr_comments(ref) if kind == "pr" else [c for c in shartifact_comments(ref) if c["author"] != AGENT_AUTHOR]
-    if not all(is_token(key_of(kind, ref), c["token"]) for c in comments):
+    if kind != "pr":
+        return [c for c in shartifact_comments(ref) if c["author"] != AGENT_AUTHOR]
+    comments = pr_comments(ref)
+    if not all(is_pr_token(c["token"]) for c in comments):
         raise Unreadable("a comment on %s has an id or a time that is not in the usual form", key_of(kind, ref))
     return comments
 
@@ -484,8 +486,6 @@ def acknowledge(state, key, ids):
         if key.startswith("pr:") and not all(map(is_pr_token, requested)):
             # Do not repeat the text: this message goes to the log.
             raise Usage("--ids on a pull request takes ID or ID@REVISION, where ID is as `check` prints it, such as issue:123, and REVISION is a GitHub time such as 2026-01-31T09:30:00Z")
-        if not all(map(COMMENT_TOKEN.fullmatch, requested)):
-            raise Usage("--ids on a shartifacts page takes comment ids, without spaces")
         # A bare id expands to any matching pending revision(s); a full token selects itself.
         requested_tokens = {token for token in pending if token_id(key, token) in requested}
         matched_ids = {token_id(key, token) for token in requested_tokens}
@@ -599,6 +599,7 @@ def run(args):
     kind, ref, key = target(args)
     path = state_path()
     state = read_state(path)
+    id_list(state, key)  # a broken saved list stops every command, `watch` too
     if args.command == "watch":
         failed = register(kind, ref)
         if failed:
@@ -676,18 +677,22 @@ def check_all(directory, budget):
     remaining = max(0.1, budget - (time.monotonic() - start))
     done, late = concurrent.futures.wait(list(futures), timeout=remaining)
     pool.shutdown(wait=False, cancel_futures=True)
-    changed, seen_total, unread_total, failed = changed_stale, 0, 0, []
+    changed, seen_total, unread_total, answers, failed = changed_stale, 0, 0, [], []
     for future in done:
         t = futures[future]
         key = key_of(t["kind"], t["ref"])
         try:
-            comments = future.result()
+            answers.append((key, future.result()))
         except Unreadable as exc:
             failed.append((key, exc))
-            continue
         except Exception as exc:  # a bug in one fetch must not hide the others
             failed.append((key, Problem("%s", type(exc))))
-            continue
+    for future in late:
+        t = futures[future]
+        failed.append((key_of(t["kind"], t["ref"]), Problem("no answer within %s seconds", budget)))
+    if failed:
+        LOG_EXTRA["failed_targets"] = failed  # before any saved list is read: a broken one ends the run
+    for key, comments in answers:
         unread, did = decide(state, key, comments)
         changed = changed or did
         seen_total += len(comments)
@@ -695,13 +700,8 @@ def check_all(directory, budget):
         if unread:
             show_unread(key, unread)
             LOG_EXTRA.setdefault("unread_ids", []).extend((key, c["token"]) for c in unread)
-    for future in late:
-        t = futures[future]
-        failed.append((key_of(t["kind"], t["ref"]), Problem("no answer within %s seconds", budget)))
     for key, problem in failed:
         print("comment-sync could not check %s: %s" % (key, problem))
-    if failed:
-        LOG_EXTRA["failed_targets"] = failed
     if changed:
         write_state(state_path(), state)
     if stale:

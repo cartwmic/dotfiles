@@ -200,10 +200,14 @@ class PlantedWords(Base):
                 state, handled = self.saved()[0], ("pr:" + PR, "pending:pr:" + PR)
                 self.assertLessEqual({"9", "issue:1@" + CREATED, "issue:2@" + CREATED}, set(state["pr:" + PR]))
                 self.assertEqual({k: v for k, v in state.items() if k not in handled}, {k: v for k, v in seed.items() if k not in handled}, "every other entry stays as it was")
-        self.seed(state={**self.GOOD, "pr:" + PR: words})
-        r = self.run_script("ack", "--pr", PR)
-        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertEqual(self.log_rows()[-1]["error"], "state for pr:%s is not a list" % PR)
+        for command, bad in ((c, b) for c in ("check", "ack", "watch") for b in (words, None)):
+            with self.subTest(command, bad=bad):
+                self.seed(state={**self.GOOD, "pr:" + PR: bad})
+                before = self.saved()
+                r = self.run_script(command, "--pr", PR)
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                self.assertEqual(self.log_rows()[-1]["error"], "state for pr:%s is not a list" % PR)
+                self.assertEqual((self.calls_text(), self.saved()), ("", before), "nothing is read from GitHub and nothing is saved")
 
     def test_a_watch_with_an_extra_field_is_checked_and_kept(self):
         self.server.comments["/api/page/comments"] = [{"id": "o1", "author": "you", "body": "hi", "created_at": CREATED}]
@@ -249,19 +253,17 @@ class PlantedWords(Base):
     def test_fetched_comments(self):
         words = self.WORDS
         page = {"id": "o1", "author": words, "body": words, "created_at": words}
-        for name, gh, page_id in (("comment time", dict(issue=[dict(gh_comment(5), updated_at=words)]), "o1"), ("comment id", dict(issue=[gh_comment(words)]), "o1"),
-                                  ("inline comment time", dict(review=[dict(gh_comment(5), created_at=words)]), "o1"),
-                                  ("review time", dict(reviews=[gh_review(5, "APPROVED", updatedAt=words)]), "o1"), ("review id", dict(reviews=[gh_review(words, "APPROVED")]), "o1"),
-                                  ("page comment id", {}, words)):
+        for name, gh in (("comment time", dict(issue=[dict(gh_comment(5), updated_at=words)])), ("comment id", dict(issue=[gh_comment(words)])),
+                                  ("inline comment time", dict(review=[dict(gh_comment(5), created_at=words)])),
+                                  ("review time", dict(reviews=[gh_review(5, "APPROVED", updatedAt=words)])), ("review id", dict(reviews=[gh_review(words, "APPROVED")]))):
             self.set_gh(**gh)
-            self.server.comments["/api/page/comments"] = [dict(page, id=page_id)]
+            self.server.comments["/api/page/comments"] = [page]
             for args in (["check", "--pr", PR], ["check", "--shartifact", "page"], ["check-all", "--cwd", self.root]):
                 with self.subTest(name, args=args):
                     self.seed(watches={self.root: {"targets": {**self.watch(), **self.watch("shartifact", "page")}}})
                     r = self.run_script(*args)
                     self.assertIn(r.returncode, (0, 1, 3), r.stderr)
-                    fails = (["check", "--pr", PR],) if gh else (["check", "--shartifact", "page"], ["check-all", "--cwd", self.root])  # with gh, check-all still finds the page's comment
-                    self.assertEqual(r.returncode == 3, args in fails, r.stderr)
+                    self.assertEqual(r.returncode == 3, args[0] == "check" and "--pr" in args, r.stderr)  # check-all still finds the page's comment
                     self.assertEqual({k: v for k, v in self.saved()[0].items() if k in self.GOOD}["pr:" + PR], self.GOOD["pr:" + PR])
                     self.assert_no_words()
 
@@ -270,7 +272,7 @@ class PlantedWords(Base):
         broken = self.dir / words
         broken.write_text("not json")
         for args, env, code in ((["check", "--pr", words], {}, 2), (["watch", "--shartifact", words], {}, 2), (["ack", "--pr", PR, "--ids", words], {}, 2),
-                                (["ack", "--shartifact", "page", "--ids", words], {}, 2), (["check-all", "--cwd", str(self.dir / "no" / words)], {}, 0),
+                                (["check-all", "--cwd", str(self.dir / "no" / words)], {}, 0),
                                 (["check", "--shartifact", "page"], {"COMMENT_SYNC_SHARTIFACTS_URL": GONE + "?" + words.replace(" ", "+")}, 4),
                                 (["check", "--shartifact", "page"], {"COMMENT_SYNC_SHARTIFACTS_URL": words}, 3),
                                 (["check", "--pr", PR], {"COMMENT_SYNC_STATE_PATH": str(broken)}, 3), (["watch", "--pr", PR], {"COMMENT_SYNC_WATCHES_PATH": str(broken)}, 3),
@@ -407,6 +409,16 @@ class CheckAll(Base):
         row = self.log_rows()[-1]
         self.assertEqual((row["outcome"], row["unread"], [failure["target"] for failure in row["failed_targets"]]), ("unread", 1, ["shartifact:" + PAGE]))
         self.assertIn("failed: URLError", row["failed_targets"][0]["error"])
+
+    def test_a_failed_fetch_is_logged_also_when_another_targets_saved_list_is_broken(self):
+        self.set_gh(issue=[gh_comment(1)])
+        self.run_script("watch", "--pr", PR)
+        self.run_script("watch", "--shartifact", PAGE)
+        self.state.write_text(json.dumps({"pr:" + PR: None}))
+        r = self.run_script("check-all", "--cwd", str(self.work), COMMENT_SYNC_SHARTIFACTS_URL=GONE)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        row = self.log_rows()[-1]
+        self.assertEqual((row["error"], [failure["target"] for failure in row["failed_targets"]]), ("state for pr:%s is not a list" % PR, ["shartifact:" + PAGE]))
 
     def test_a_slow_target_times_out_with_a_visible_notice_inside_the_budget(self):
         (self.dir / "gh").write_text(FAKE_GH_SLOW)
