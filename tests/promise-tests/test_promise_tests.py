@@ -149,8 +149,8 @@ class PromiseTests(unittest.TestCase):
                 self.git("remote", "set-url", "origin", address)
                 _, out, record = self.step()
                 self.assertEqual(record["repo"], "someone/project" if address in gives else "repo")
-                for part in ("TOKEN", "host.invalid", "8443"):
-                    self.assertNotIn(part, out + self.log.read_text())
+                for part in ("TOKEN", r"host\.invalid", r"\b8443\b"):  # the port as a whole number: a random run id can hold these digits
+                    self.assertNotRegex(out + self.log.read_text(), part)
 
     def test_a_clone_folder_named_after_an_address_gives_no_more_than_the_name(self):
         self.repo = self.repo.rename(self.repo.with_name("project?sig=TOKEN"))
