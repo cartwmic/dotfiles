@@ -1946,9 +1946,11 @@ lacks(fixes,'Hints',hint,'one for every key above',whole);
 has(sent({kind:'fixes'}),again+' '+only+'.');
 const conflict=sent({kind:'fixes',fixed,conflict:true});
 has(conflict,again+' Main was merged in since then '+whole+' and the findings below'); lacks(conflict,only);
-const wish='What the owner will be able to do. Report a sentence this PR should deliver that has no test proving it:\nYou see the price.\n';
-for(const job of [{},{kind:'fixes',conflict:true}]){ has(sent(job,[],[],['You see the price.']),wish); lacks(sent(job),'What the owner will be able to do'); }
-lacks(sent({kind:'fixes'},[],[],['You see the price.']),'You see the price.');
+// The owner's sentences come right after the two header lines, on every read.
+const starts=(job,ask)=>{ const text=sent(job,[],[],['You see the price.']), top='Seat: Reviewer Astra\nBar: cartwmic/scratch = shared\nWhat the owner will be able to do. '+ask+':\nYou see the price.\n';
+ assert(text.startsWith(top),'the brief does not start with the sentences:\n'+text); lacks(sent(job),'What the owner will be able to do'); };
+for(const job of [{},{kind:'fixes',conflict:true}]) starts(job,'Report a sentence this PR should deliver that has no test proving it');
+starts({kind:'fixes'},'Judge the fixes against it');
 has(sent({},[],[1,2]),claim+' approved line-1, line-2. This is a claim, not a fact.');
 for(const kind of ['full','fixes']){
  has(sent({kind,before:done(a,{fits:false,fitsReason:'It drops line 2.'})}),last+' It drops line 2.');
