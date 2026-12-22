@@ -17,17 +17,27 @@ const state = path.join(opsDir, 'watchdog-alerted.json');
 const receipts = () => JSON.parse(fs.readFileSync(state, 'utf8')).deliveries;
 const events = () => wdRows().filter(r => r.action === 'watchdog-delivery');
 const commands = path.join(tmpRoot, 'thread-commands');
+const sentText = path.join(tmpRoot, 'sent-text');
+// The marker is random, so it is read from the text that was sent. The receipt and the log row must name that notice and its thread.
+const sameNotice = () => {
+  const marker = /\[(wd-[^\]]+)\]\s*$/.exec(fs.readFileSync(sentText, 'utf8'))?.[1];
+  if (!marker) fail('the sent text does not end with a marker');
+  same(receipts().map(d => [d.marker, d.dest]), [[marker, dest]], 'the receipt names the sent notice');
+  same(events().map(r => [r.marker, r.destination]), [[marker, dest]], 'the log row names the sent notice');
+};
 const {deliverNotice} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
 process.env.WATCHDOG_T3_BIN = process.env.ASK_OWNER_T3_BIN = fakeBin('t3', `
 [ "$1" = thread ] || exit 1
-echo "$2 $3" >> '${commands}'
+target=$3
+[ "$3" = --messages ] && target="$3 $6"
+echo "$2 $target" >> '${commands}'
 case "$2 $3" in
   "show --messages") echo '{"messages":[]}' ;;
   "send --wait")
-    nonce=$(sed -n 's/^NONCE: //p')
+    nonce=$(tee '${sentText}' | sed -n 's/^NONCE: //p')
     [ "$RELAY_FAIL" = 1 ] && exit 130
     printf '{"output":{"status":"relayed","error":"","nonce":"%s"}}' "$nonce" ;;
-  "send ${dest}") cat >/dev/null ;;
+  "send ${dest}") cat > '${sentText}' ;;
   *) exit 1 ;;
 esac`);
 """
@@ -73,6 +83,7 @@ same(calls(commands), ['send --wait'], 'one relay send and no local thread read'
 same(receipts().map(d => [d.outcome, d.anchor, d.body]), [['sent', 'off', '']], 'settled receipt');
 same(events().map(r => [r.outcome, r.route, r.anchor, r.notifyFailures]),
      [['sent', 'relay', 'off', 0]], 'delivery log');
+sameNotice();
 """)
 
     def test_relay_exit_130_keeps_the_card_failure_visible(self):
@@ -86,6 +97,7 @@ same(receipts().map(d => [d.outcome, d.anchor, d.body]), [['not-sent', 'off', ''
 same(events().map(r => [r.outcome, r.route, r.anchor, r.notifyFailures, r.cardNoticeFailures]),
      [['not-sent', 'relay', 'off', 1, 1]], 'card failure log');
 same(events()[0].detail.includes('relay t3 exit 130'), true, 'relay exit recorded');
+sameNotice();
 same(asks.map(a => a.opts.title.startsWith('NOT NOTIFIED: ')), [true], 'card warning');
 """)
 
@@ -102,6 +114,7 @@ try {
 }
 same(calls(commands), ['send ' + dest], 'direct send without a pre-send read');
 same(receipts().map(d => [d.outcome, d.anchor]), [['pending', 'unknown']], 'missing direct boundary');
+sameNotice();
 """)
 
     def test_relay_appears_before_the_send(self):
@@ -118,6 +131,7 @@ try {
 }
 same(calls(commands), ['send --wait'], 'one relay send and no local thread read');
 same(receipts().map(d => [d.outcome, d.anchor, d.body]), [['sent', 'off', '']], 'settled receipt');
+sameNotice();
 """)
 
     def test_legacy_pending_relay_is_superseded_without_retry(self):
@@ -125,14 +139,17 @@ same(receipts().map(d => [d.outcome, d.anchor, d.body]), [['sent', 'off', '']], 
 fs.writeFileSync(relay, config);
 const old = {kind:'liveness', marker:'old', dest, attempt:1, anchor:'unknown',
              outcome:'pending', sentAt:Date.now()-HOUR, body:'still waiting'};
-const recent = {...old, marker:'recent', sentAt:Date.now()};
+// The kinds differ so that a row or receipt carrying the other notice's marker fails.
+const recent = {...old, kind:'main-escalation', marker:'recent', sentAt:Date.now()};
 fs.writeFileSync(state, JSON.stringify({deliveries:[old, recent]}));
 const {result} = await runAsync(WD, {});
 same(calls(commands), [], 'no thread read or retry');
-same(receipts().map(d => [d.outcome, d.body]), [['superseded', ''], ['superseded', '']],
+same(receipts().map(d => [d.kind, d.marker, d.outcome, d.body]).sort(),
+     [['liveness', 'old', 'superseded', ''], ['main-escalation', 'recent', 'superseded', '']],
      'settle both before and after the retry deadline');
-same(wdRows().filter(r => r.action === 'watchdog-readback').map(r => [r.outcome, r.kind, r.detail]),
-     Array(2).fill(['superseded', 'liveness', 'relay destination cannot be read back locally']), 'readback log');
+const why = 'relay destination cannot be read back locally';
+same(wdRows().filter(r => r.action === 'watchdog-readback').map(r => [r.kind, r.marker, r.outcome, r.detail]).sort(),
+     [['liveness', 'old', 'superseded', why], ['main-escalation', 'recent', 'superseded', why]], 'one log row for each notice');
 same(result.outcome, 'healthy', 'no false alert');
 """)
 
@@ -159,9 +176,10 @@ same(wdRows().filter(r => r.action === 'watchdog-readback').map(r => [r.outcome,
     def test_direct_send_still_takes_an_anchor(self):
         scenario("relay-absent", r"""
 await deliverNotice('liveness', dest, 'still waiting');
-same(calls(commands), ['show --messages', 'send ' + dest], 'read before direct send');
+same(calls(commands), ['show --messages ' + dest, 'send ' + dest], 'read the same thread before the direct send');
 same(receipts().map(d => [d.outcome, d.anchor, d.body]),
      [['pending', 'empty', 'still waiting']], 'direct receipt retains retry text');
+sameNotice();
 """)
 
 
