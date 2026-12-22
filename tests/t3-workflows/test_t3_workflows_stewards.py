@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import source_tree  # noqa: E402
 import node_worker  # noqa: E402
 from harness_lib import full_seat  # noqa: E402
-from harness_lib import APPROVALS, OMARCHY_STEWARDS, EXPECTED_FILES, EXPECTED_K8S_CRONJOBS, EXPECTED_SCHEDULED, EXPECTED_STEWARDS, EXPECTED_SYSTEMD_TIMERS, EXPECTED_SYSTEM_TIMERS, EXPECTED_T3_REMINDERS, EXPECTED_T3_TASKS, EXPECTED_USER_TIMERS, LINK_RENEW, MODELS, REPO, SEAT_NAMES, WATCHDOG_PLANE_LOG_ONLY, run_harness, workflow_source  # noqa: E402
+from harness_lib import APPROVALS, OMARCHY_T3_RECURRING, OMARCHY_STEWARDS, EXPECTED_FILES, EXPECTED_K8S_CRONJOBS, EXPECTED_SCHEDULED, EXPECTED_STEWARDS, EXPECTED_SYSTEMD_TIMERS, EXPECTED_SYSTEM_TIMERS, EXPECTED_T3_REMINDERS, EXPECTED_T3_TASKS, EXPECTED_USER_TIMERS, LINK_RENEW, MODELS, REPO, SEAT_NAMES, WATCHDOG_PLANE_LOG_ONLY, run_harness, workflow_source  # noqa: E402
 
 
 STEWARDS = r"""
@@ -1043,7 +1043,7 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_approvals_list_exactly_the_stewards_and_the_watchdog(self):
         text = APPROVALS.read_text(encoding="utf-8")
         names = re.findall(r"^  ([a-z0-9-]+):\s*$", text, re.M)
-        self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS, *EXPECTED_T3_REMINDERS)))
+        self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS, *EXPECTED_T3_REMINDERS, *OMARCHY_T3_RECURRING)))
         # every row is on except steward-obligations, held off by the owner's reset (ledger decision 6252) until the merge-gate writer/reader fix lands
         self.assertEqual(text.count("    enabled: false\n"), 1)
         self.assertEqual(text.count("    enabled: true\n"), len(names) - 1)
@@ -1056,7 +1056,7 @@ class T3WorkflowsTests(unittest.TestCase):
         self.assertEqual(text.count("    kind: systemd-timer\n"), len(EXPECTED_SYSTEM_TIMERS))
         self.assertEqual(text.count("    kind: systemd-user-timer\n"), len(EXPECTED_USER_TIMERS))
         self.assertEqual(text.count("    kind: k8s-cronjob\n"), len(EXPECTED_K8S_CRONJOBS))
-        self.assertEqual(text.count("    kind: t3-task\n"), len(EXPECTED_T3_TASKS) + len(EXPECTED_T3_REMINDERS))
+        self.assertEqual(text.count("    kind: t3-task\n"), len(EXPECTED_T3_TASKS) + len(EXPECTED_T3_REMINDERS) + len(OMARCHY_T3_RECURRING))
         for name in EXPECTED_K8S_CRONJOBS:
             self.assertRegex(text, r"  %s:\n    kind: k8s-cronjob\n" % name)
         for name in EXPECTED_T3_TASKS:
@@ -1095,6 +1095,19 @@ class T3WorkflowsTests(unittest.TestCase):
             self.assertIn("    hosts: [budget-steward]\n", entry, name)
             self.assertIn('    approved_by: "michael (decision 2026-12-07: keep them)"\n', entry, name)
             self.assertIn('    approved_at: "2026-12-07"\n', entry, name)
+        # Use chezmoi's YAML reader to check the approved cadence.
+        template = '{{ (include "%s" | fromYaml).schedules | toJson }}' % APPROVALS.relative_to(REPO)
+        schedules = json.loads(source_tree.ScratchChezmoi().run("execute-template", template, check=True).stdout)
+        for name, task_id in OMARCHY_T3_RECURRING.items():
+            entry = schedules[name]
+            self.assertEqual(entry["kind"], "t3-task")
+            self.assertEqual(entry["task_id"], task_id)
+            self.assertEqual(entry["schedule"], "weekly Mondays 09:00 America/Los_Angeles")
+            self.assertIs(entry["enabled"], True)
+            self.assertEqual(entry["hosts"], ["omarchy"])
+            self.assertEqual(entry["approved_by"], "michael (approved via Main, 2026-12-20, 'go leftovers')")
+            self.assertEqual(entry["approved_at"], "2026-12-20")
+            self.assertIn("agent-check utility-sample", entry["notes"])
         # two one-off reminders in omarchy's own T3, approved by Michael via Main on 2026-12-06: a record, nothing reads them
         for (name, task_id), (title, fires) in zip(EXPECTED_T3_REMINDERS.items(), (("Reassess shartifacts vs Plane Pages (1-week check-in)", "2026-12-09T17:00"), ("Seedbox sweeper: 2-week dry-run review", "2026-12-20T17:00"))):
             entry = re.search(r"^  %s:\n((?:    .*\n)+)" % name, text, re.M).group(1)
