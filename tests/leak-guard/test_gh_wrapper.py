@@ -921,6 +921,17 @@ class WrapperUnrecognised(Decisions):
         self.assertEqual(self.decide("pr", "--help"), ("", None))
         self.assertEqual(self.decide("pr", "create", "-b", "x", "-t", "y")[0], "pr create")                                # the subcommand first: no doubt
 
+    def test_a_verb_that_cannot_be_told_is_refused_logged_and_can_be_overridden_once(self):
+        args = ["pr", "", "comment", "--body", PLANTED]
+        done = self.gh(*args)
+        self.assertBlocked(done, "Put the command words first, right after `gh`")
+        self.assertNotIn("fooco", done.stderr)
+        self.assertEqual([(r["command"], r["verdict"], r["layer"]) for r in self.gh_log()], [("pr", "block", "wrapper")])
+        self.assertRan(self.gh(*args, env={"LEAK_GUARD_SKIP": "ask 3: test reason"}), *args)
+        self.assertEqual([(r["verdict"], r["layer"]) for r in self.gh_log()], [("block", "wrapper"), ("skip", "override")])
+        self.reset()
+        self.assertRan(self.gh(*args, cwd=self.other_cwd), *args)
+
     @pruned
     def test_an_unknown_write_subcommand_is_not_taken_for_a_read_because_a_later_argument_is_a_read_verb(self):
         for args in (["release", "upload", "v1", "view"], ["pr", "revert", "3", "-t", "SECRET", "-b", "view"], ["issue", "frobnicate", "list"]):

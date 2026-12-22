@@ -193,6 +193,11 @@ merge git makes by itself. After a conflict, or when git cannot make the merge
 for another reason, those reviewers read the PR's whole diff again, even when
 nothing is left of it. A hand edit in a clean merge counts as a change.
 
+Once every reviewer finished a later round, `agent-check churn` compares the
+rounds of the same request. If it thinks they go in circles, the end notice says so, a `circles`
+row is logged and the watchdog flags it to the Coordinator. It never blocks a
+review or a merge, and a check that fails is only logged.
+
 The review is complete when the last round is for the PR's head and its
 approved text, every configured reviewer finished it, every finding is
 marked, and every fix was rechecked in a later round.
@@ -263,13 +268,15 @@ happens in two rare cases:
    fix-forward card. Record a merge receipt only after successful readback.
 5. After the merge, comment on each cited Plane item and move it to Done,
    or to In Progress when a PR body has a `Remaining: <what is left>` line.
-   Send Main one message that names the declined and follow-up findings.
-   Those a reviewer called serious come first, whatever was decided about
-   them, and are marked as serious. Log
+   Send the Coordinator's thread one message that names the declined and
+   follow-up findings. Those a reviewer called serious come first, whatever
+   was decided about them, and are marked as serious. Main gets a message
+   only when a serious finding was declined or, after an override, not
+   marked. It names only those, with the reason. Log
    each declined serious finding as one `serious-declined` row. After an
-   override, the message also names findings nobody marked. It says there
+   override, the first message also names findings nobody marked. It says there
    was no review only when the PR has no review record.
-   A failure here is logged and never changes the merge result. The message
+   A failure here is logged and never changes the merge result. The messages
    and the rows use the marks as they were when `land` took the PR. After a
    restart, a part that the action log shows as done is not done again.
 
@@ -277,8 +284,8 @@ If a run ends without a merge, one notice goes to the thread that started
 it, or to the Coordinator. It checks the action log for a merge by that run
 first. When the log cannot be read, or shows that a merge was sent but not that
 it went through, the notice says to check GitHub. A run that ends after its
-merge but before Main has the message sends that notice too. It says that the PR
-merged and that the last steps did not all run.
+merge but before every message about it was sent sends that notice too. It says
+that the PR merged and that the last steps did not all run.
 
 To override review, `land --override <card-id>` requires decision key
 `land-override:OWNER/REPO#N@HEAD` and question
@@ -287,6 +294,12 @@ To override review, `land --override <card-id>` requires decision key
 that PR only. It never publishes a review status or creates an integration
 PR. A moved base or a head that needs recomposition blocks the override.
 Intent, public text, owner comments, Plane, CI, pinning and readback still apply.
+An override also wins over a missing or earlier answer about the review. It
+opens no card about a finding or about work that does not fit. Only the owner's
+later "no" stops it: the newest answer about a finding that is not marked
+`fixed`, or about whether shared work fits, is not `approve` and came after the
+override, or has no readable time. Asking again or marking the finding again
+does not undo that "no". Reserved actions still need their own card.
 
 ## Action log v1
 
@@ -334,7 +347,7 @@ For these commands only `stage=result` is terminal. Count once per
 the start and excluding the end. Keep refusals separate from successes.
 A `change-land` result counts a launch. The workflow result counts a
 landing attempt. Intermediate rows such as `load`, `hint`, `review`,
-`compose`, `merge` and `after-merge` never add usage. A missing or
+`circles`, `compose`, `merge` and `after-merge` never add usage. A missing or
 duplicate terminal row needs investigation. A confirmed merge has
 `action=land`, `outcome=merged` or `action=owner-override`,
 `outcome=approved` with the card and reason. Both carry the full 40-digit

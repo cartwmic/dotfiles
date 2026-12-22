@@ -47,16 +47,19 @@ SEED_ROUTING = REPO / "dot_config/private_agent-harness/create_system1-routing.j
 class Stage1bPureTests(unittest.TestCase):
     """Zero-mock, zero-I/O pure unit tests for Stage 1b domain and orchestration logic."""
 
-    def test_existing_routing_files_may_include_the_retired_role_only(self):
+    def test_only_the_churn_role_may_be_missing_and_then_it_is_the_built_in_one(self):
         config = default_routing_config()
         raw = routing_config_to_dict(config)
-        raw["roles"]["churn"] = raw["roles"]["quiet"]
+        churn = raw["roles"].pop("churn")
         self.assertEqual(parse_routing_config(raw), config)
-        raw["roles"]["unknown"] = raw["roles"]["quiet"]
-        with self.assertRaises(ValueError):
-            parse_routing_config(raw)
+        # Files from before the check was retired still ask a third question.
+        raw["roles"]["churn"] = {**churn, "status": "disabled", "questions": {**churn["questions"], "fewer": churn["questions"]["repeat"]}}
+        self.assertEqual(parse_routing_config(raw).role("churn").status, "disabled")
+        for bad in ({**raw["roles"], "unknown": churn}, {k: v for k, v in raw["roles"].items() if k != "quiet"}):
+            with self.assertRaises(ValueError):
+                parse_routing_config({**raw, "roles": bad})
 
-    def test_with_serial_rollback_limits_changes_only_three_role_limits_and_preserves_edits(self):
+    def test_with_serial_rollback_limits_changes_only_four_role_limits_and_preserves_edits(self):
         raw = routing_config_to_dict(default_routing_config())
         raw["roles"]["stop"]["model"] = "liquid/d1.3-20261210"
         raw["roles"]["stop"]["max_latency_ms"] = 9100

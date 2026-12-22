@@ -4,7 +4,8 @@ import * as path from "node:path";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { runCommand as runIntentCommand } from "../agent_check/intent-check.ts";
-import { appendWorkflowRow, isRelayTarget, readThreadId, sendToThread } from "./ask-owner.ts";
+import type { RelayRead } from "./ask-owner.ts";
+import { appendWorkflowRow, isRelayTarget, readThreadId, relayReplyProblem, relayReplySql, sendToThread, sqlQuote, sqliteBin, t3DbPath } from "./ask-owner.ts";
 import { trackGates } from "./stalled-items.ts";
 import { loadK8sStewards, stewardState } from "./k8s-stewards.ts";
 import type { K8sStewardSpec, StewardState } from "./k8s-stewards.ts";
@@ -45,6 +46,8 @@ export interface Candidates {
   linksExpiring: number;
   // A scheduled workflow approved on this host whose last row in workflows.jsonl is older than its period plus slack.
   missedWakes: number;
+  // A pull request whose latest recheck the review workflow logged as going in circles.
+  churnAlerts: number;
   // A schedule this host would run (`enabled: true`, on the host list) whose approval has no `approved_by` or no `approved_at` date: it is refused, and says so here, not as a silent off switch.
   incompleteApprovals: number;
   // T3's own state: a non-workflow thread whose run is open and silent with nothing explaining the wait, a subagent still "running" whose parent has no open run,
@@ -69,6 +72,8 @@ export interface Candidates {
   sourceErrors: number;
   ongoingSourceErrors?: number;
   ledgerTimeouts?: number;
+  // This scan reports that the relay's replies cannot be read (counted in crashedRuns): the notices that were open then. See RELAY_READ_TRIES for when it stops another report.
+  relayUnreadable?: string[];
   // Ledger workstreams: sources read, and items in them. Not a liveness flag.
   livenessSources: number;
   // I1 observability: each liveness source's status in this scan (ledger=ok|missing|error), or not-read when the switch is off.
@@ -90,10 +95,27 @@ export interface Candidates {
   lostNotices: string[];
   // The `stuck` and `lostNotices` lines that an earlier scan found and nobody was told, because that scan stopped (see Untold).
   carriedOver?: number;
+  // A new gap between merges (see mergeGapLine). Not a candidate: it is one line for the Coordinator, so no model judges it and the owner gets no card.
+  mergeGap?: MergeGap;
+}
+
+// The watchdog tells the Coordinator when this many pull requests are open and not drafts, and nothing has merged for this many hours. Both settings are here.
+const MERGE_GAP = { hours: 3, openPullRequests: 3 };
+export interface MergeGap { line: string; lastMerge: string }
+export interface MergeFacts { open: number; lastMerge: string }
+// `told` is the last merge before the gap that was told last. The same gap is told once; a later merge starts a new one.
+export function mergeGapDue(facts: MergeFacts, now: number, told = ""): boolean {
+  const last = Date.parse(facts.lastMerge);
+  return facts.open >= MERGE_GAP.openPullRequests && now - last >= MERGE_GAP.hours * 3_600_000 && !(Date.parse(told) >= last);
+}
+export function mergeGapLine(facts: MergeFacts, now: number, lastTry: string): string {
+  const at = (iso: string) => `${iso.slice(0, 16).replace("T", " ")} UTC`;
+  const hours = ((now - Date.parse(facts.lastMerge)) / 3_600_000).toFixed(1);
+  return `nothing has merged in dotfiles since ${at(facts.lastMerge)} (${hours} hours), and ${facts.open} pull requests are open and not drafts. The last test run, review or merge attempt was at ${at(lastTry)}. Write what holds them up at the top of the table of open pull requests: fix it or accept it, with the reason.`;
 }
 
 function emptyCandidates(): Candidates {
-  return { mainAlerts: 0, sourceStatus: "ledger=not-read", livenessSources: 0, livenessItems: 0, livenessFlagged: 0, readbackFailures: 0, cardReadbackFailures: 0, cardNoticeFailures: 0, sourceErrors: 0, agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, stalledThreads: 0, threadCheckFailures: 0, threadCheckStreak: 0, orphanSubagents: 0, stewardFaults: 0, threadsInfo: "", stewardsInfo: "", quietInfo: "", quietThreads: 0, quietToJudge: 0, quietItems: [], quietLeft: [], details: [], stuck: [], lostNotices: [] };
+  return { mainAlerts: 0, sourceStatus: "ledger=not-read", livenessSources: 0, livenessItems: 0, livenessFlagged: 0, readbackFailures: 0, cardReadbackFailures: 0, cardNoticeFailures: 0, sourceErrors: 0, agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, churnAlerts: 0, incompleteApprovals: 0, stalledThreads: 0, threadCheckFailures: 0, threadCheckStreak: 0, orphanSubagents: 0, stewardFaults: 0, threadsInfo: "", stewardsInfo: "", quietInfo: "", quietThreads: 0, quietToJudge: 0, quietItems: [], quietLeft: [], details: [], stuck: [], lostNotices: [] };
 }
 
 function noteStuck(found: Candidates, ...lines: string[]): void {
@@ -118,6 +140,7 @@ const PLANE_SYNC_SOURCES = ["github", "ticktick"];
 const PLANE_SYNC_FAILURE_STREAK = 2;
 const PLANE_SYNC_STALE_MS = 6 * 3_600_000;
 const PLANE_SYNC_TAIL_BYTES = 512 * 1024;
+const ACTION_LOG_TAIL_BYTES = 512 * 1024;
 const LINK_EXPIRY_ALERT_MS = 5 * 86_400_000;
 
 // Gate tracking (gate mover B1): records every open gate in open-items.json and sends nothing. Run inside scan-recent-logs; the result is the optional `gates` field.
@@ -159,8 +182,8 @@ function commonPaths() {
     planeSyncLog: process.env.PLANE_SYNC_LOG || path.join(path.dirname(LOG_PATH), "plane-sync.jsonl"),
     t3EnvListFile: process.env.WATCHDOG_T3_ENV_LIST_FILE || "",
     alertedPath: path.join(path.dirname(LOG_PATH), "watchdog-alerted.json"),
-    t3Db: process.env.WATCHDOG_T3_DB || path.join(os.homedir(), ".t3/userdata/statev2.sqlite"),
-    sqliteBin: process.env.WATCHDOG_SQLITE_BIN || "sqlite3",
+    t3Db: t3DbPath(),
+    sqliteBin: sqliteBin(),
     kubectlBin: process.env.WATCHDOG_KUBECTL_BIN || "kubectl",
     opBin: process.env.WATCHDOG_OP_BIN || "op",
     agentsRegister: process.env.WATCHDOG_AGENTS_REGISTER || path.join(os.homedir(), ".local/share/agent-harness/agents.json"),
@@ -515,6 +538,10 @@ function takeUntold(alerted: Alerted, found: Candidates): void {
 export function dropUntold(saved: Alerted, told: Partial<Untold>): void {
   for (const key of ["main", "stuck", "lostNotices"] as const) saved.untold[key] = saved.untold[key].filter((line) => !told[key]?.includes(line));
 }
+// The Coordinator has the line, so this gap is not told again. Set only by a send that worked: a failed one is tried again at the next scan.
+export function markMergeGapTold(saved: Alerted, gap: MergeGap): void {
+  saved.main.mergeGapTold = gap.lastMerge;
+}
 // Every line of a scan is in the Coordinator's message or on the owner's card.
 export function noteTold(told: Untold): void {
   mutateDeliveries(commonPaths().alertedPath, (_, saved) => dropUntold(saved, told));
@@ -655,7 +682,7 @@ function scanMissedWakes(now: number, alerted: Alerted, found: Candidates): void
       try {
         const row = JSON.parse(line);
         const at = rowTime(row);
-        if (row && typeof row.workflow === "string" && !Number.isNaN(at) && at > (last[row.workflow] ?? 0)) last[row.workflow] = at;
+        if (row && typeof row.workflow === "string" && !isByWatchdog(row) && !Number.isNaN(at) && at > (last[row.workflow] ?? 0)) last[row.workflow] = at;
       } catch {
         // not a row
       }
@@ -827,6 +854,85 @@ async function sqliteRows(bin: string, db: string, sql: string): Promise<Record<
   return rows as Record<string, unknown>[];
 }
 
+// The later check of a relay notice (ask-owner.ts) whose reply had not come when the 180 s wait ran out: its `relay-queued-timeout` row is open until a settling row carries the same nonce.
+// It only reads. The relay thread is local, and T3 keeps the reply on the run that made it.
+const RELAY_REPLY_WAIT_MS = 30 * 60_000;
+// A read that fails says nothing about the notice, so it is logged as `relay-read-error`, the notice stays open and the next scan reads again, however many failed. The 12th failed read of a notice (about two hours of
+// scans, the time after which an unresolved flag is escalated too, MAIN_ESCALATE_MS) is reported as a fault of the watchdog itself. The scan row then names the open notices in `relayUnreadable`.
+// Once a scan sees a saved report, it skips another alert while any notice in that report is still open. Overlapping scans can both report before either sees the other's row.
+const RELAY_READ_TRIES = 12;
+// Every row the later check writes carries this field. The row has today's time and the name of the workflow that sent the notice, but that workflow did not run or end now: a reader that takes a row for a sign of life
+// skips it (scanMissedWakes, and `open-items --baseline`).
+const BY_WATCHDOG = { loggedBy: "watchdog" };
+const isByWatchdog = (row: Record<string, unknown>): boolean => row.loggedBy === BY_WATCHDOG.loggedBy;
+
+interface QueuedRelays {
+  /** The open notices by nonce, each with its failed reads so far. */
+  open: Map<string, { row: Record<string, unknown>; failedReads: number }>;
+  /** The notices named by the scan rows that reported the read fault, open or not. */
+  named: Set<string>;
+}
+
+/** What the log's rows say about the queued notices. Only a row of the later check settles one. */
+export function foldQueuedRelays(rows: Record<string, unknown>[]): QueuedRelays {
+  const open: QueuedRelays["open"] = new Map();
+  const named = new Set<string>();
+  for (const row of rows) {
+    if (row.action === "watchdog-scan" && Array.isArray(row.relayUnreadable)) for (const nonce of row.relayUnreadable) named.add(nonce);
+    if (row.stage !== "ask-owner" || typeof row.nonce !== "string") continue;
+    const known = open.get(row.nonce);
+    if (row.outcome === "relay-queued-timeout") open.set(row.nonce, { row, failedReads: 0 });
+    else if (!isByWatchdog(row)) continue;
+    else if (row.outcome !== "relay-read-error") open.delete(row.nonce);
+    else if (known) known.failedReads += 1;
+  }
+  return { open, named };
+}
+
+/** Whether to report that the replies cannot be read. A named notice that is settled means nothing, so it does not matter whether a report lands before or after the settlement. */
+export function relayFaultDue({ open, named }: QueuedRelays): boolean {
+  const notices = [...open];
+  return notices.some(([, o]) => o.failedReads >= RELAY_READ_TRIES) && !notices.some(([nonce]) => named.has(nonce));
+}
+
+/** What one read says about an open notice. A failed read never makes it failed. */
+export function queuedRelayVerdict(read: RelayRead, waitMs: number): { state: "relayed" | "failed" | "read-error" | "open"; detail: string } {
+  if (read.readError !== undefined) return { state: "read-error", detail: `the relay's reply could not be read: ${read.readError}` };
+  if (read.reply) {
+    const problem = relayReplyProblem(read.reply);
+    return { state: problem ? "failed" : "relayed", detail: problem };
+  }
+  return waitMs < RELAY_REPLY_WAIT_MS ? { state: "open", detail: "" } : { state: "failed", detail: `no relay reply within ${RELAY_REPLY_WAIT_MS / 60_000} minutes` };
+}
+
+/**
+ * Settles the open notices: `relayed` writes the row a prompt reply would have led to (`run-end-notified` for a run end, `relay-confirmed` for an ask, which already has its `ask-notified` row), an error or no reply in time `notify-failed`.
+ * Returns the read fault to report, if one is due: its reason and the open notices. When the watchdog stops before the scan row is written, the next scan reports only if the reads still fail then.
+ */
+export function settleQueuedRelays(now: number, dbPath: string, sqliteBin: string): Promise<{ reason: string; open: string[] } | undefined> {
+  const lookAtLog = () => foldQueuedRelays(fs.existsSync(LOG_PATH) ? readJsonlRows(LOG_PATH) : []);
+  return (async () => {
+    let unreadable = "";
+    for (const [nonce, { row }] of lookAtLog().open) {
+      const read: RelayRead = await sqliteRows(sqliteBin, dbPath, relayReplySql(String(row.relayThreadId), nonce)).then(
+        ([reply]) => ({ reply }),
+        (err) => ({ readError: String((err as Error).message ?? err).split("\n")[0] }),
+      );
+      // Another scan can have settled it during the read. All scans run on T3's one event loop, so with no await from this look to the append below, only one of them writes.
+      if (!lookAtLog().open.has(nonce)) continue;
+      const waitMs = now - Date.parse(String(row.sentAt));
+      const { state, detail } = queuedRelayVerdict(read, waitMs);
+      if (state === "open") continue;
+      if (read.readError !== undefined) unreadable = read.readError;
+      const { workflow, run, stage, route, runOutcome } = row;
+      const settledAs = state === "read-error" ? "relay-read-error" : state === "failed" ? "notify-failed" : runOutcome === undefined ? "relay-confirmed" : "run-end-notified";
+      appendWorkflowRow({ workflow, run, stage, outcome: settledAs, ...(runOutcome === undefined ? { ["ask"]: row["ask"] } : { runOutcome }), route, nonce, waitMs, ...BY_WATCHDOG, ...(detail ? { detail: detail.slice(0, 300) } : {}) });
+    }
+    const queued = lookAtLog();
+    return unreadable && relayFaultDue(queued) ? { reason: unreadable, open: [...queued.open.keys()] } : undefined;
+  })();
+}
+
 // Check (a): stalled non-workflow threads and orphaned subagents. Returns the line the scan row carries. A missing sqlite3 or database, or a query that fails, is a failed read, never a stalled thread.
 // The first failed read in a row is only shown on the scan row (a timeout under load is common). The second in a row is one deduped alert (key `unavailable`, counted in threadCheckFailures)
 // that clears after a good read.
@@ -983,7 +1089,6 @@ const QUIET_BATCH_MAX = 20;
 const QUIET_MESSAGES_READ = 50;
 const QUIET_JUDGE_TIMEOUT_MS = 330_000;
 const THREAD_ID_RE = /^[A-Za-z0-9:_.-]+$/;
-const sqlQuote = (v: string): string => `'${v.replace(/'/g, "''")}'`;
 
 const quietFirstMinutes = (): number => watchdogInt("WATCHDOG_QUIET_MINUTES", QUIET_FIRST_DEFAULT, QUIET_FIRST_MIN, 10_080);
 const quietSteps = (first: number): number[] => [first, ...QUIET_LATER_STEPS.filter((s) => s > first)];
@@ -1810,8 +1915,9 @@ function anchoredRunner(t3Bin: string, dest: string, attempt: number, readAnchor
 const WATCHDOG_KINDS = new Set(["watchdog-alert", "stuck-work", "liveness", "quiet", "main-escalation", "open-items"]);
 
 // Every send is saved (a failed one at once, counted once by sweepDeliveries). `extra.items` names the flags or items the notice is about.
+// `extra.once` is a line of the notice that is said once: it is on the log row, but not in the retry. `rest` is the notice without it; with no rest, nothing is read back.
 // `textLost` in the answer: the notice was cut and its full text could not be saved, so what is past the cut reached nobody. The notice says so.
-async function deliverNotice(kind: string, dest: string, text: string, attempt = 1, extra: { items?: string[]; subject?: DeliveryRecord["subject"]; repeats?: string; told?: (saved: Alerted) => void } = {}): Promise<SendResult & { textLost: boolean }> {
+async function deliverNotice(kind: string, dest: string, text: string, attempt = 1, extra: { items?: string[]; once?: { line: string; rest: string }; subject?: DeliveryRecord["subject"]; repeats?: string; told?: (saved: Alerted) => void } = {}): Promise<SendResult & { textLost: boolean }> {
   const p = commonPaths();
   const readback = !watchdogCheckOff("STEWARD_WATCHDOG_READBACK");
   const w130 = WATCHDOG_KINDS.has(kind); // only Watchdog's own kinds read back a 130 exit
@@ -1867,11 +1973,11 @@ async function deliverNotice(kind: string, dest: string, text: string, attempt =
   const confirmed = exit130 && rb === "confirmed";
   // A confirmed send is a delivered send: no failure, and the card has no NOT NOTIFIED prefix. The underlying flag is not cleared here.
   const res: SendResult = confirmed ? { ...sent, ok: true, detail: "t3 exit 130; delivery confirmed by read-back" } : sent;
-  const outcome: DeliveryRecord["outcome"] = confirmed ? "confirmed" : !res.ok ? "not-sent" : localReadback ? "pending" : "sent";
+  const outcome: DeliveryRecord["outcome"] = confirmed ? "confirmed" : !res.ok ? "not-sent" : localReadback && extra.once?.rest !== "" ? "pending" : "sent";
   mutateDeliveries(p.alertedPath, (list, saved) => {
     if (res.ok) extra.told?.(saved);
     if (res.ok && extra.repeats !== undefined) settle(list, [extra.repeats], "readback-failed");
-    list.push({ kind, dest: landed, marker, sentAt, attempt, outcome, anchor: anchorKind, anchorRunId, anchorSha, body: outcome === "pending" && attempt === 1 && kind !== "watchdog-alert" ? text : "", noticeCut, fullPath, counted: !inScan, cutCounted: false, items: extra.items ?? [], ...(extra.subject ? { subject: extra.subject } : {}), route: res.route, ...(exit130 ? { exitCode: 130, readback: rb } : {}) });
+    list.push({ kind, dest: landed, marker, sentAt, attempt, outcome, anchor: anchorKind, anchorRunId, anchorSha, body: outcome === "pending" && attempt === 1 && kind !== "watchdog-alert" ? extra.once?.rest ?? text : "", noticeCut, fullPath, counted: !inScan, cutCounted: false, items: extra.items ?? [], ...(extra.subject ? { subject: extra.subject } : {}), route: res.route, ...(exit130 ? { exitCode: 130, readback: rb } : {}) });
   });
   // The failure is counted on this row at once. In a scan the same failure is also counted in that scan (sweepDeliveries), once.
   const failed = res.ok ? 0 : 1;
@@ -1885,7 +1991,7 @@ async function deliverNotice(kind: string, dest: string, text: string, attempt =
     destination: landed,
     time: new Date(sentAt).toISOString(),
     anchor: anchorKind,
-    items: extra.items ?? [],
+    items: [...(extra.items ?? []), ...(extra.once ? [extra.once.line] : [])],
     countedIn: inScan ? "scan" : "event",
     notifyFailures: failed,
     cardNoticeFailures: kind === "watchdog-alert" ? failed : 0,
@@ -1920,16 +2026,17 @@ function sweepDeliveries(file: string): { notify: number; card: number; cut: num
 
 // The scan's own sends are counted by this scan: scanActive is on from the start until the sweep, and off again even if the scan throws.
 type MainCheck = (now: number, state: Record<string, string>) => Promise<string[]>;
-async function scanCandidates(now: number, paths: ReturnType<typeof watchdogPaths>, mainCheck: MainCheck): Promise<Candidates> {
+type MergeGapCheck = (now: number, told?: string) => Promise<MergeGap | undefined>;
+async function scanCandidates(now: number, paths: ReturnType<typeof watchdogPaths>, mainCheck: MainCheck, mergeGapCheck?: MergeGapCheck): Promise<Candidates> {
   scanActive = true;
   try {
-    return await scanCandidatesBody(now, paths, mainCheck);
+    return await scanCandidatesBody(now, paths, mainCheck, mergeGapCheck);
   } finally {
     scanActive = false;
   }
 }
 
-async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPaths>, mainCheck: MainCheck): Promise<Candidates> {
+async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPaths>, mainCheck: MainCheck, mergeGapCheck?: MergeGapCheck): Promise<Candidates> {
   scanNoticeCuts = 0;
   const cutoff = now - WATCHDOG_WINDOW_MS;
   const found = emptyCandidates();
@@ -1950,6 +2057,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
   found.mainAlerts = alerts.length;
   found.details.push(...alerts);
   takeUntold(alerted, found);
+  found.mergeGap = await mergeGapCheck?.(now, alerted.main.mergeGapTold);
 
   const readErrors = new Map<string, string>();
   const livenessOn = !watchdogCheckOff("STEWARD_WATCHDOG_LIVENESS");
@@ -2123,6 +2231,17 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
     crash("cannot read agent-check.jsonl", err);
   }
 
+  // Before the failures below are read, so a notice that is now known to be lost is counted by this scan.
+  try {
+    const unreadable = await settleQueuedRelays(now, p.t3Db, p.sqliteBin);
+    if (unreadable) {
+      crash("cannot read the relay's replies", new Error(unreadable.reason));
+      found.relayUnreadable = unreadable.open;
+    }
+  } catch (err) {
+    crash("cannot settle the queued relay notices", err);
+  }
+
   // 2. Failures the workflows logged themselves.
   try {
     if (fs.existsSync(LOG_PATH)) {
@@ -2152,6 +2271,20 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
     }
   } catch (err) {
     crash("cannot read workflows.jsonl", err);
+  }
+
+  // Reviews that are going in circles, from the review workflow's own rows in the action log.
+  try {
+    const log = path.join(path.dirname(LOG_PATH), "../coordinator/actions.jsonl");
+    for (const row of fs.existsSync(log) ? readJsonlRows(log, ACTION_LOG_TAIL_BYTES) : []) {
+      const at = Date.parse(String(row.ts));
+      if (row.action !== "review" || row.stage !== "circles" || row.outcome !== "churn" || !(at >= cutoff)) continue;
+      if (!firstSight(alerted, `circles|${row.run}`, at)) continue;
+      found.churnAlerts += 1;
+      noteStuck(found, `going in circles: ${row.repo}#${row.pr}, review round ${row.round}: ${row.reason}`);
+    }
+  } catch (err) {
+    crash("cannot read actions.jsonl", err);
   }
 
   // 3. live T3 workflow runs: a failed run is stuck and counted here. A paused run is an open item (processOpenItems), not counted here. If the list itself cannot be had, that is a crash.
@@ -2273,6 +2406,7 @@ function firedSignals(c: Candidates): [number, string][] {
     [c.planeSyncStale, "stale plane-sync log"],
     [c.linksExpiring, "T3 link within 5 days of expiry", "T3 links within 5 days of expiry"],
     [c.missedWakes, "missed scheduled wake"],
+    [c.churnAlerts, "review going in circles", "reviews going in circles"],
     [c.incompleteApprovals, "incomplete schedule approval"],
     [c.stalledThreads, "stalled T3 thread"],
     [c.threadCheckFailures, "T3 thread check failure"],
@@ -2304,9 +2438,9 @@ async function runTriage(c: Candidates): Promise<{ ok: boolean; severity: string
     const { triageBin } = commonPaths();
     // Only the counters understood by agent-check triage belong in its input.
     const { agentCheckErrors, workflowFailures, crashedRuns, traceErrors, planeSyncFailures, planeSyncStale,
-      linksExpiring, missedWakes, incompleteApprovals, stalledThreads, threadCheckFailures, orphanSubagents, stewardFaults } = c;
+      linksExpiring, missedWakes, churnAlerts, incompleteApprovals, stalledThreads, threadCheckFailures, orphanSubagents, stewardFaults } = c;
     const forTriage = { agentCheckErrors, workflowFailures, crashedRuns, traceErrors, planeSyncFailures, planeSyncStale,
-      linksExpiring, missedWakes, incompleteApprovals, stalledThreads, threadCheckFailures, orphanSubagents, stewardFaults };
+      linksExpiring, missedWakes, churnAlerts, incompleteApprovals, stalledThreads, threadCheckFailures, orphanSubagents, stewardFaults };
     const out = await runText(triageBin, ["triage"], { input: JSON.stringify({ ...forTriage, details: c.details.slice(0, MAX_DETAIL_LINES) }), timeout: 30_000 });
     const verdict = JSON.parse(out);
     if (!TRIAGE_SEVERITIES.includes(verdict?.severity) || !TRIAGE_ACTIONS.includes(verdict?.recommended_action) || typeof verdict?.summary !== "string" || !verdict.summary.trim()) {
