@@ -67,14 +67,23 @@ class FleetSourcesPure(unittest.TestCase):
         self.assertEqual(fs.parse_since("7d", NOW), NOW - datetime.timedelta(days=7))
         self.assertEqual(fs.parse_since("24 hours ago", NOW), NOW - datetime.timedelta(hours=24))
         self.assertEqual(fs.parse_since("2 days ago", NOW), NOW - datetime.timedelta(days=2))
-        self.assertEqual(fs.parse_since("yesterday", NOW), datetime.datetime(2026, 12, 19, 0, 0, tzinfo=datetime.timezone.utc))
-        self.assertEqual(fs.parse_since("yesterday 09:30", NOW), datetime.datetime(2026, 12, 19, 9, 30, tzinfo=datetime.timezone.utc))
         self.assertEqual(fs.parse_since("2026-12-20T10:00:00Z", NOW), datetime.datetime(2026, 12, 20, 10, 0, tzinfo=datetime.timezone.utc))
-        self.assertEqual(fs.parse_since("2026-12-19", NOW), datetime.datetime(2026, 12, 19, 0, 0, tzinfo=datetime.timezone.utc))
         for bad in ("", "0h", "-5m", "1000000000d", "not-a-time", "yesterday 25:00"):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     fs.parse_since(bad, NOW)
+
+    def test_yesterday_and_plain_dates_are_the_owners_local_day(self):
+        """18:30 on the 20th in Los Angeles is already the 21st in UTC. "yesterday" is still the 19th."""
+        script = "import datetime as d, sys; sys.path.insert(0, sys.argv[1]); import fleet_sources as fs\n" \
+                 "now = d.datetime(2026, 12, 21, 2, 30, tzinfo=d.timezone.utc)\n" \
+                 "print(*(fs.utc_stamp(fs.parse_since(t, now))[:16] for t in sys.argv[2:]))"
+        for zone, want in (("America/Los_Angeles", ["2026-12-19T08:00", "2026-12-19T17:30", "2026-12-19T08:00", "2026-12-19T09:30"]),
+                           ("UTC", ["2026-12-20T00:00", "2026-12-20T09:30", "2026-12-19T00:00", "2026-12-19T09:30"])):
+            with self.subTest(zone=zone):
+                out = subprocess.run([sys.executable, "-c", script, str(WC), "yesterday", "yesterday 09:30", "2026-12-19", "2026-12-19T09:30"],
+                                     env={**os.environ, "TZ": zone}, capture_output=True, text=True, check=True).stdout
+                self.assertEqual(out.split(), want)
 
     def test_utc_conversion_outside_datetime_range_is_invalid(self):
         raw = "0001-01-01T00:00:00+01:00"

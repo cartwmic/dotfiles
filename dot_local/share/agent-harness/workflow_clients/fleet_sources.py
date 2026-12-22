@@ -69,6 +69,7 @@ def parse_since(text, now):
 
     Accepts ISO-8601 dates/timestamps, short spans (30m, 24h, 7d, 1w),
     relative phrases ("24 hours ago", "2 days ago"), "yesterday [HH:MM]".
+    "yesterday" and a date with no time are local; a timestamp with no zone is UTC, like the digest header.
     Raises ValueError with accepted formats on invalid or out-of-range input.
     """
     if now.tzinfo is None:
@@ -89,16 +90,16 @@ def parse_since(text, now):
             raise ValueError("--since duration %r is out of range" % raw) from error
     m = YESTERDAY_RE.match(raw)
     if m:
-        day = (now - timedelta(days=1)).date()
+        day = now.astimezone().date() - timedelta(days=1)  # the owner's day, not UTC's
         hour = int(m.group(1)) if m.group(1) is not None else 0
         minute = int(m.group(2)) if m.group(2) is not None else 0
         if hour > 23 or minute > 59:
             raise ValueError("invalid time in --since %r" % raw)
-        return datetime(day.year, day.month, day.day, hour, minute, tzinfo=timezone.utc)
+        return datetime(day.year, day.month, day.day, hour, minute).astimezone(timezone.utc)
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
         try:
-            return datetime.strptime(raw, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-        except ValueError:
+            return datetime.strptime(raw, "%Y-%m-%d").astimezone(timezone.utc)
+        except (ValueError, OverflowError):
             pass
     parsed = parse_time(raw)
     if parsed is not None and re.match(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}", raw):
