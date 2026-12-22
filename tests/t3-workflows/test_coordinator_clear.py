@@ -366,6 +366,7 @@ runScenario(async () => {
     ['a failed digest inside a command that succeeded', [command('(coordinator-digest || true)')], [digestRow('cli-error')], false],
     ['a failed digest, and one that succeeded elsewhere meanwhile', [command('(coordinator-digest || true)')], [digestRow('timeout'), digestRow('ok')], false],
     ['a command whose digest logged nothing', [command('false && coordinator-digest; true')], [digestRow('ok', 600)], false],
+    ['a command whose digest logged nothing, and a digest elsewhere that ended after it', [command(asks)], [digestRow('ok', 100, 90)], false],
     ['a digest from before the note was last written', [command(asks, 7300, 7200)], [digestRow('ok', 7298)], false],
     ['a digest that began before the note was last written', [command(asks, 3700, 3500)], [digestRow('ok', 3690, 150)], false],
     ['a digest in another thread', [command(asks, 120, 60, { thread: 'other' })], [digestRow('ok')], false],
@@ -451,6 +452,7 @@ const {parseUnsentFyis, runsDigest} = coordinatorClearMod;
 same(parseUnsentFyis('- outside\n## Unsent FYIs (since 06:16Z digest)\n- A   small\n  update.\n* Another update.\n## More\n- outside'), ['A small update.', 'Another update.'], 'one line for each bullet');
 same(parseUnsentFyis('## Unsent FYIs\n- None.'), [], 'no notices');
 same(parseUnsentFyis('## Unsent FYIs\nA line with no bullet.\n1. One.\n2) Two.\n'), ['A line with no bullet.', 'One.', 'Two.'], 'a notice counts whatever its bullet');
+same(parseUnsentFyis('## Unsent FYIs\nFirst notice.\nSecond\n  notice.\n\nThird notice.\n- Fourth.\nFifth.\n'), ['First notice.', 'Second notice.', 'Third notice.', 'Fourth.', 'Fifth.'], 'a line with no bullet is its own notice unless it is indented');
 // Commands Main ran in December 2026.
 for (const c of ['coordinator-digest', "/usr/bin/zsh -lc 'coordinator-digest --since \"2026-12-13T01:52:00Z\"'", 'open-items; echo "===DIGEST==="; coordinator-digest', '(coordinator-digest || true)', 'coordinator-digest > /tmp/d.txt; echo "RC=$?"']) same(runsDigest(c), true, c);
 for (const c of ['coordinator-digest --help', 'coordinator-digest -h', 'command -v coordinator-digest', 'command -v open-items coordinator-digest fleet-view', 'tail -55 ~/.local/bin/coordinator-digest |cut -c1-230', 'head -100 "$(command -v coordinator-digest)"', "rg -n 'check|coordinator-digest' x"]) same(runsDigest(c), false, c);
@@ -468,6 +470,7 @@ const table = [
   ['an empty note', '', '## Unsent FYIs\n- A.\n- B.\n', 2],
   ['a bulleted None', '## Unsent FYIs\n- None.\n## More\nNone.\n', '## Unsent FYIs\n- A.\n- B.\n## More\nNone.\n', 2],
   ['a plain None', '## Unsent FYIs\nNone.\n', '## Unsent FYIs\n- A.\n- B.\n', 2],
+  ['two lines with no bullet', '## Unsent FYIs\nA.\nB.\n', '## Unsent FYIs\nA.\nB.\n', 0],
   ['a plain None after a notice', '## Unsent FYIs\n- B.\nNone\n', '## Unsent FYIs\n- A.\n- B.\n', 1],
 ];
 for (const [name, note, want, restored] of table) {

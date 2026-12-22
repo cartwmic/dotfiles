@@ -138,7 +138,7 @@ type NoticeCheck = typeof NoticesS.Type;
 
 const UNSENT_HEADING = /^##\s+Unsent\s+FYIs\b/i;
 
-// The entries of the note's `## Unsent FYIs` section, one line each: bullets, numbered items, or a line with no bullet before it. The Coordinator usually adds words to that heading, such as "(for next digest)".
+// The entries of the note's `## Unsent FYIs` section, one line each: bullets, numbered items, or lines with no bullet. An indented line continues the entry above it. The Coordinator usually adds words to that heading, such as "(for next digest)".
 export function parseUnsentFyis(note: string): string[] {
   const bullets: string[] = [];
   let inside = false;
@@ -150,7 +150,7 @@ export function parseUnsentFyis(note: string): string[] {
     if (!inside) continue;
     const bullet = /^\s*(?:[-*+]|\d+[.)])\s+(.*)$/.exec(line);
     if (bullet) bullets.push(bullet[1]);
-    else if (bullets.length) bullets[bullets.length - 1] += " " + line;
+    else if (/^\s/.test(line) && bullets.length) bullets[bullets.length - 1] += " " + line;
     else bullets.push(line);
   }
   return bullets.map((text) => text.trim().replace(/\s+/g, " ")).filter((text) => text && !/^(none|nothing|n\/a)\.*$/i.test(text));
