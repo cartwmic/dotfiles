@@ -29,6 +29,40 @@ SKILL = "hill-climb"
 MARKER = "antigravity-exclude.txt"
 
 
+# Stands in for `codex app-server`: like Codex, it trusts a hook only when the recorded hash is the hash of what is installed there.
+FAKE_CODEX = r"""#!/usr/bin/env python3
+import hashlib, json, os, re, sys, tomllib
+from pathlib import Path
+home = Path(os.environ["CODEX_HOME"])
+assert sys.argv[1:] == ["app-server"] and home == Path(os.environ["HOME"]) / ".codex"
+def hooks():
+    path = home / "hooks.json"
+    config = home / "config.toml"
+    state = tomllib.loads(config.read_text()).get("hooks", {}).get("state", {}) if config.exists() else {}
+    for event, groups in json.loads(path.read_bytes())["hooks"].items():
+        name = re.sub(r"(?<!^)(?=[A-Z])", "_", event).lower()
+        for i, group in enumerate(groups):
+            for j, handler in enumerate(group["hooks"]):
+                key = f"{path}:{name}:{i}:{j}"
+                digest = "sha256:" + hashlib.sha256(json.dumps([name, group.get("matcher"), handler]).encode()).hexdigest()
+                saved = state.get(key, {})
+                status = {None: "untrusted", digest: "trusted"}.get(saved.get("trusted_hash"), "modified")
+                yield dict(key=key, currentHash=digest, trustStatus=status, enabled=saved.get("enabled", True))
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" in request:
+        listed = {"data": [{"hooks": list(hooks())}]} if request["method"] == "hooks/list" else {}
+        print(json.dumps({"id": request["id"], "result": listed}), flush=True)
+"""
+
+
+def write_program(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(0o700)
+    return path
+
+
 class Core(unittest.TestCase):
     def fixture(self, profile="personal"):
         self.profile = profile
@@ -248,6 +282,7 @@ class Home:
         self.config.write_text(json.dumps({"data": self.data}))
         self.env = source_tree.chezmoi_env(root, PYTHONDONTWRITEBYTECODE="1")
         self.env.pop("OP_SERVICE_ACCOUNT_TOKEN", None)
+        self.env["CODEX_BIN"] = str(write_program(root / "fake/codex", FAKE_CODEX))
 
     def run(self, cmd, stdin="", env=None):
         result = subprocess.run(cmd, cwd=self.home, env=env or self.env, input=stdin, text=True,
@@ -345,13 +380,12 @@ class Home:
                 self.trust_codex(path)
 
     def trust_codex(self, path):
-        config = path.with_name("config.toml")
-        with config.open("w") as stream:
-            for event, groups in json.loads(path.read_bytes())["hooks"].items():
-                name = hp.codex_trust_event(event)
-                for i, group in enumerate(groups):
-                    for j, _ in enumerate(group["hooks"]):
-                        stream.write(f'[hooks.state."{path}:{name}:{i}:{j}"]\ntrusted_hash = "sha256:fixture"\n')
+        """Record the hash Codex reports for every installed hook, as its own review does."""
+        ask = '{"id": 1, "method": "hooks/list"}\n'
+        env = dict(self.env, HOME=str(self.home), CODEX_HOME=str(path.parent))
+        listed = json.loads(self.run([self.env["CODEX_BIN"], "app-server"], ask, env))["result"]["data"][0]["hooks"]
+        path.with_name("config.toml").write_text("".join(
+            f'[hooks.state."{hook["key"]}"]\ntrusted_hash = "{hook["currentHash"]}"\n' for hook in listed))
 
     def live(self, log, *flags, as_json=True):
         return subprocess.run([sys.executable, SCRIPT, "--live", "--home", self.home, "--source", self.source,
@@ -445,8 +479,7 @@ class Providers(unittest.TestCase):
         self.providers["other"] = dict(driver="codex", enabled=True)
         for seat in ("main", "lead", "builder", "computer"):
             entry = self.models.pop(seat)
-            if seat != "builder":
-                self.assertIn(("seat-models", seat), self.compare())
+            self.assertIn(("seat-models", seat), self.compare())
             for target in ("other", "coordinator", CHAT, SCOUT, "agy-seat-x", "seat-" + seat):
                 self.models[seat] = {"instanceId": target}
                 self.assertIn(("seat-models", seat), self.compare())
@@ -470,13 +503,20 @@ class Providers(unittest.TestCase):
             self.models[name] = {"instanceId": "codex"}
         self.assertEqual(self.compare(), [])
 
-    def test_optional_rows_do_not_control_scout_protection(self):
+    def test_builder_and_scout_rows_are_required_and_do_not_control_scout_protection(self):
+        for profile in ("personal", POD):
+            for seat in ("builder", "scout"):
+                with self.subTest(profile=profile, seat=seat):
+                    entry = self.models.pop(seat)
+                    found = self.compare(profile)
+                    self.models[seat] = entry
+                    self.assertEqual([item for harness, item in found if harness == "seat-models"], [seat])
         del self.models["builder"], self.models["scout"]
-        self.assertEqual(self.compare(), [])
+        missing = [("seat-models", "builder"), ("seat-models", "scout")]
         self.scout["permissions"]["deny"].remove("Write")
-        self.assertEqual(self.compare(), [(SCOUT, "settings")])
+        self.assertCountEqual(self.compare(), [*missing, (SCOUT, "settings")])
         del self.providers[SCOUT]
-        self.assertEqual(self.compare(), [(SCOUT, "providerInstances")])
+        self.assertCountEqual(self.compare(), [*missing, (SCOUT, "providerInstances")])
 
     def test_scout_binding_is_exclusive(self):
         self.models["coordinator"]["instanceId"] = SCOUT
@@ -541,8 +581,8 @@ class Providers(unittest.TestCase):
         del self.providers["pi-lead"]
 
     def test_short_flag_stops_previous_option_values(self):
-        self.providers["coordinator"]["config"]["launchArgs"] += " -v extra"
-        self.assertEqual(self.compare(), [])
+        self.assertEqual(hp.launch_options(["--settings", "one", "-v", "extra", "--tools=NoTools"]),
+                         {"--settings": ["one"], "--tools": ["NoTools"]})
 
     def test_special_settings(self):
         self.providers["coordinator"]["displayName"] = "hidden-name"
@@ -670,7 +710,7 @@ class Installation(unittest.TestCase):
         def verify(pair):
             profile, source = pair
             home = self.scratch_home(profile, source)
-            expected = hp.expected_outputs(source, profile, home.execute)
+            expected = hp.expected_outputs(source, profile, home.execute, home.spec["variants"])
             actual = home.outputs()
             for name, output in actual.items():
                 self.assertTrue(output == expected[name], (profile, name))
@@ -690,11 +730,29 @@ class Installation(unittest.TestCase):
         for name, marker in probes.items():
             self.assertNotIn(marker, (self.offline / hp.SOURCE / "canonical/instructions" / name).read_text())
 
+    def test_an_output_needs_only_its_own_wrapper(self):
+        source = self.root / "own-wrapper"
+        shutil.copytree(self.offline / hp.SOURCE / "canonical/instructions", source / hp.SOURCE / "canonical/instructions")
+        self.assertIn("gemini", hp.expected_outputs(source, "personal", None, ["gemini"]))
+        with self.assertRaises(FileNotFoundError):
+            hp.expected_outputs(source, "personal", None, ["claude-main"])
+        # The spacing of the template comment is not part of the instructions.
+        wrapper = source / ".chezmoitemplates/claude_instructions"
+        wrapper.parent.mkdir()
+        original = (self.offline / ".chezmoitemplates/claude_instructions").read_text()
+        wrapper.write_text(original)
+        expected = hp.expected_outputs(source, "personal", None, ["claude-main"])
+        self.assertTrue(expected["claude-main"].startswith("# "))
+        self.assertIn("*/ -}}\n", original)
+        for ending in ("*/ -}} \n\n", "*/ -}}"):
+            wrapper.write_text(original.replace("*/ -}}\n", ending, 1))
+            self.assertEqual(hp.expected_outputs(source, "personal", None, ["claude-main"]), expected)
+
     def test_modify_codex_preserves_surroundings_and_is_idempotent(self):
         def verify(profile):
             home = self.scratch_home(profile)
             script = home.execute((self.offline / WRAPPERS["codex"]).read_text())
-            block = hp.expected_outputs(self.offline, profile, home.execute)["codex"]
+            block = hp.expected_outputs(self.offline, profile, home.execute, ["codex"])["codex"]
             for existing, expected in (("", block), ("before\n", "before\n\n" + block),
                                        ("before\n" + hp.BEGIN + "\nold\n" + hp.END + "\nafter\n",
                                         "before\n" + block + "after\n")):
@@ -714,10 +772,7 @@ class Installation(unittest.TestCase):
         self.assertEqual(row["outcome"], ("pass", "fail", "error")[code])
         self.assertEqual(set(row), {"ts", "id", "mode", "profile", "source_rev", "checked_variants",
                                     "skipped_variants", "skills_digest", "briefs_digest", "outcome",
-                                    "failures", "duration_ms", "t3_checked", "known_limit"})
-        self.assertEqual(row["known_limit"], hp.KNOWN_LIMIT)
-        for word in ("Antigravity", "run_command", "browse-only", "artifact vouch", "MCP calls", "file writes"):
-            self.assertIn(word, row["known_limit"])
+                                    "failures", "duration_ms", "t3_checked"})
         self.assertFalse(row["t3_checked"])
         return row
 
@@ -745,23 +800,37 @@ class Installation(unittest.TestCase):
         with ThreadPoolExecutor(4) as pool:
             list(pool.map(verify, self.homes))
 
-    def test_text_reports_the_same_limit_on_pass_and_failure(self):
+    def test_text_output_and_an_unwritable_log(self):
         home = self.homes["personal", "skills"]
-        log = home.home / "text.jsonl"
         for code, flags in ((0, []), (1, ["--require-t3"])):
-            result = home.live(log, *flags, as_json=False)
+            result = home.live(home.home / "text.jsonl", *flags, as_json=False)
             self.assertEqual(result.returncode, code, result.stderr)
-            row = json.loads(log.read_text().splitlines()[-1])
-            self.assertEqual(row["known_limit"], hp.KNOWN_LIMIT)
-            self.assertIn(row["known_limit"], result.stdout)
-            self.assertEqual(bool(row["failures"]), bool(code))
-
-    def test_log_failure_still_reports_the_limit(self):
-        home = self.homes["personal", "skills"]
+            self.assertIn(("pass", "fail")[code], result.stdout)
         result = home.live(home.home)  # A directory cannot be opened for append.
         self.assertEqual(result.returncode, 2)
         self.assertIn("--log", result.stderr)
-        self.assertIn(hp.KNOWN_LIMIT, result.stderr)
+
+    def test_the_log_alone_tells_two_faults_apart(self):
+        home = self.homes["personal", "skills"]
+        self.addCleanup(setattr, home, "source", home.source)
+        home.source = self.private_source("faults")
+        log = home.home / "faults.jsonl"
+        for name in ("dot_cursor/modify_hooks.json.tmpl", "dot_gemini/config/modify_hooks.json.tmpl"):
+            path = home.source / name
+            original = path.read_text()
+            path.write_text("echo hidden-message >&2; exit 3\n")
+            result = home.live(log)
+            self.assertEqual(result.returncode, 2, result.stdout)
+            self.assertNotIn("hidden-", result.stdout + result.stderr)
+            path.write_text(original)
+        (home.source / ".chezmoitemplates/claude_instructions").unlink()
+        self.assertEqual(home.live(log).returncode, 2)
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual([(f["kind"], f["harness"], f["item"]) for row in rows for f in row["failures"]],
+                         [("runtime", "dot_cursor/modify_hooks.json.tmpl", "run the hook installer"),
+                          ("runtime", "dot_gemini/config/modify_hooks.json.tmpl", "run the hook installer"),
+                          ("runtime", str(hp.SOURCE / "canonical/instructions"), "render the instructions")])
+        self.assertNotIn("hidden-", log.read_text())
 
     def test_guard_missing_even_when_installer_agrees(self):
         source = self.private_source("no-browse")
@@ -772,6 +841,18 @@ class Installation(unittest.TestCase):
         row = self.check_live(fixture, 1)
         self.assertEqual([(f["kind"], f["harness"], f["item"]) for f in row["failures"]],
                          [("guard", "cursor", "browse-only")])
+
+    def test_antigravity_guards_must_see_every_tool_even_when_installer_agrees(self):
+        source = self.private_source("one-tool")
+        modifier = source / "dot_gemini/config/modify_hooks.json.tmpl"
+        text = modifier.read_text()
+        self.assertEqual(text.count('matcher: "*"'), 1)
+        modifier.write_text(text.replace('matcher: "*"', 'matcher: "run_command"'))
+        fixture = self.scratch_home(source=source)
+        fixture.install("skills")
+        row = self.check_live(fixture, 1)
+        self.assertEqual([(f["kind"], f["harness"], f["item"]) for f in row["failures"]],
+                         [("guard", "gemini", "browse-only"), ("guard", "gemini", "shartifact-vouch")])
 
     def test_user_hooks_are_preserved_without_running_them(self):
         home = self.homes["personal", "skills"]
@@ -831,7 +912,7 @@ class Installation(unittest.TestCase):
         path.write_text(home.run(["jq", extra], path.read_text()))
         config = path.with_name("config.toml")
         original = config.read_text()
-        config.write_text(original + f'[hooks.state."{path}:user_prompt_submit:0:0"]\ntrusted_hash = "sha256:prompt"\n')
+        home.trust_codex(path)
         self.assertEqual(self.check_live(home, 0)["failures"], [])
         config.write_text(original)
         result = home.live(home.home / "missing-prompt-trust.jsonl")
@@ -856,6 +937,28 @@ class Installation(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertNotIn("hidden-", result.stdout + result.stderr + json.dumps(row))
 
+    def test_an_old_codex_hash_at_the_right_position_fails(self):
+        home = self.homes[WORK, "skills"]
+        config = home.home / ".codex/config.toml"
+        original = config.read_text()
+        self.addCleanup(config.write_text, original)
+        self.assertEqual(self.check_live(home, 0)["failures"], [])
+        old = original.replace('trusted_hash = "sha256:', 'trusted_hash = "sha256:0', 1)
+        for text in (old, original.replace("trusted_hash", "enabled = false\ntrusted_hash", 1)):
+            config.write_text(text)
+            result = home.live(home.home / "old-hash.jsonl")
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertEqual([(f["kind"], f["item"]) for f in json.loads(result.stdout)["failures"]],
+                             [("hook-trust", "PreToolUse")])
+
+    def test_codex_trust_fails_when_no_codex_answers(self):
+        home = self.homes[WORK, "skills"]
+        self.addCleanup(setattr, home, "env", home.env)
+        silent = write_program(home.home / "silent/codex", "#!/bin/sh\nexit 1\n")
+        home.env = dict(home.env, PATH=f"{silent.parent}:{home.env['PATH']}", CODEX_BIN=str(home.home / "absent"))
+        row = self.check_live(home, 1)
+        self.assertEqual([(f["kind"], f["harness"], f["item"]) for f in row["failures"]], [("hook-trust", "codex", "trust")])
+        self.assertIn("could not be confirmed", row["failures"][0]["detail"])
 
     def test_live_named_fault_and_no_body_in_log(self):
         home = self.homes["personal", "skills"]
@@ -905,28 +1008,36 @@ class Installation(unittest.TestCase):
         external.write_text("{}")
         return fixture, providers
 
-    def test_antigravity_instance_links(self):
+    def test_a_missing_antigravity_profile_reaches_the_live_result(self):
         fixture, _ = self.t3_home()
-        home = fixture.home
-        profile = home / AGY_PROFILE
-        log = home / "links.jsonl"
+        (fixture.home / AGY_PROFILE).rename(fixture.home / "saved")
+        result = fixture.live(fixture.home / "links.jsonl")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual([(f["kind"], f["harness"], f["item"]) for f in json.loads(result.stdout)["failures"]],
+                         [("t3", "antigravity", "config/hooks.json"), ("t3", "antigravity", "config/mcp_config.json")])
 
-        def check(*names):
-            result = fixture.live(log)
-            self.assertEqual(result.returncode, int(bool(names)), result.stderr)
-            self.assertNotIn("hidden-", result.stdout + result.stderr + log.read_text())
-            self.assertEqual([(f["kind"], f["harness"], f["item"]) for f in json.loads(result.stdout)["failures"]],
-                             [("t3", "antigravity", "config/" + name) for name in names])
+    def test_antigravity_instance_links(self):
+        home = Path(tempfile.mkdtemp(dir=self.root))
+        config = home / AGY_PROFILE / "config"
+        shared = home / ".gemini/config"
+        other = home / "hidden-other"
+        for folder in (config, shared):
+            folder.mkdir(parents=True)
+        other.touch()
+        names = ("hooks.json", "mcp_config.json")
+        for name in names:
+            (shared / name).touch()
+            (config / name).symlink_to(shared / name)
+
+        def check(*items):
+            found = list(hp.antigravity_links(home, "personal"))
+            self.assertNotIn("hidden-", json.dumps(found))
+            self.assertEqual([(f["kind"], f["harness"], f["item"]) for f in found],
+                             [("t3", "antigravity", "config/" + name) for name in items])
 
         check()
-        saved = profile.rename(home / "saved")
-        with self.subTest(fault="missing profile"):
-            check("hooks.json", "mcp_config.json")
-        saved.rename(profile)
-        other = home / "hidden-other"
-        other.touch()
-        for name in ("hooks.json", "mcp_config.json"):
-            link = profile / "config" / name
+        for name in names:
+            link = config / name
             link.unlink()
             with self.subTest(name=name, fault="missing link"):
                 check(name)
@@ -938,7 +1049,7 @@ class Installation(unittest.TestCase):
             with self.subTest(name=name, fault="regular file"):
                 check(name)
             link.unlink()
-            link.symlink_to(home / ".gemini/config" / name)
+            link.symlink_to(shared / name)
 
     def test_scout_checks_the_installed_file_and_the_selected_path(self):
         fixture, providers = self.t3_home()
