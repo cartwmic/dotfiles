@@ -63,7 +63,7 @@ class CorePurity(unittest.TestCase):
         hook = HOOK.read_text()
         self.assertIn("browse-only.log", hook)
         self.assertIn("browse_only.decide(", hook)
-        self.assertIn("def load_core(", hook)
+        self.assertIn("def load(", hook)
 
 
 class ScriptNames(unittest.TestCase):
