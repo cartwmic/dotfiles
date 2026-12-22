@@ -812,7 +812,7 @@ class OpenItemScenarios(unittest.TestCase):
         self.assertEqual(failed[0]["failedTo"][0]["detail"], "no Coordinator thread id")
         start = empty["twelveHours"]["starts"][0]["payload"]
         self.assertEqual(start["replyThreadId"], "")
-        self.assertIn("No Coordinator thread is known, so the answer is not sent to any thread", start["recommendation"])
+        self.assertIn("No Coordinator thread is known, so Main gets the answer", start["recommendation"])
         self.assertNotIn("thread ,", start["decision"], "an empty thread id leaked into the card text")
         self.assertNotIn("mcp:", start["decision"], "a thread id leaked into the card text")
 
