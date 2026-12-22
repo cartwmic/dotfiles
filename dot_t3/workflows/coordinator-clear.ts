@@ -1,12 +1,12 @@
 // The Coordinator's scheduled context clear (S5 of the reliability design, D7; Michael approved it on ask 1515 every 12 hours, not daily).
 //
-// Every 12 hours (03:00 and 15:00 Pacific) it: (1) asks the pinned Coordinator thread to rewrite its hand-over note STATE.md (at most 60 lines); (2) checks the note was written, is not empty,
-// is at most 60 lines, and that no other turn started after it; (3) sends a fresh-context turn to the same thread (`t3_thread_send` with `freshContext: true`, from a Haiku builder helper,
+// Every 12 hours (03:00 and 15:00 Pacific) it: (1) asks the pinned Coordinator thread to write its new hand-over note beside STATE.md, as STATE.md.next (at most 60 lines); (2) checks that note was written, is not empty,
+// is at most 60 lines, and that no other turn started after it, then puts it in STATE.md's place; (3) sends a fresh-context turn to the same thread (`t3_thread_send` with `freshContext: true`, from a Haiku builder helper,
 // because the `t3` command line has no such flag); (4) checks in code that the fresh turn landed AND that T3 recorded it as fresh (`freshContext = 1` in the run's payload); then logs one row.
-// Any failed check logs `coordinator-clear-skipped` with the reason and stops. Nothing clears without a fresh note.
-// Unsent notices: unless Main ran coordinator-digest since the last note, step (1) lists every one of them. A note that is there but cannot be read stops the run before the update turn.
-// Step (2) first puts back any notice the turn's note lost, also when the turn failed or the note is refused, and logs one `notice-check` row (`failed` names a file operation that failed; the run then stops).
-// The 60 lines are judged on the Coordinator's own text.
+// Any failed check logs `coordinator-clear-skipped` with the reason and stops. Nothing clears without a fresh note. A run that stops in (1) or (2) leaves STATE.md as it was.
+// Unsent notices: unless a digest that Main ran since the last note succeeded, step (1) lists every one of them, and step (2) puts back any that the new note lost, before the note takes STATE.md's place.
+// If STATE.md itself was written meanwhile, that is the newer note: it stays, gets any lost notice back, and the run stops (`note-changed`).
+// One `notice-check` row a run (`failed` names a file operation that failed; the run then stops). The 60 lines are judged on the Coordinator's own text.
 //
 // Mechanism is in code: the approval, the env switch, the model, the waits, the checks, the verification and the logging. The helper only sends the one message.
 // Every row carries `run` and `duration_ms`. The update turn's timeout comes from observed Coordinator turns (tests/t3-workflows/test_coordinator_clear.py quotes the numbers).
@@ -22,6 +22,7 @@ import * as timers from "node:timers/promises";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { appendWorkflowRow, readThreadId, t3Bin, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { MAIN_THREAD_ID } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
 import { approvalSkipDetail, isEnvSwitchOff, scheduleApprovalNow, stewardHostname } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
 
 const { workflow, step, agent, daily } = T3;
@@ -101,19 +102,26 @@ export function countLines(text: string): number {
 
 export type StateCheck = { ok: true; lines: number } | { ok: false; reason: "missing" | "stale" | "empty" | "too-long"; lines: number };
 
-// The note must exist, be newer than before the update turn, be non-empty and be at most maxLines lines. Checked in that order.
+// The note must exist, be written after `beforeMtimeMs`, be non-empty and be at most maxLines lines. Checked in that order.
 export function checkStateFile(filePath: string, beforeMtimeMs: number, maxLines: number = MAX_STATE_LINES): StateCheck {
   let mtimeMs: number;
+  let lines: number;
   try {
     mtimeMs = fs.statSync(filePath).mtimeMs;
+    lines = countLines(fs.readFileSync(filePath, "utf8"));
   } catch {
+    // Not there, or not readable.
     return { ok: false, reason: "missing", lines: 0 };
   }
-  const lines = countLines(fs.readFileSync(filePath, "utf8"));
   if (mtimeMs <= beforeMtimeMs) return { ok: false, reason: "stale", lines };
   if (lines === 0) return { ok: false, reason: "empty", lines };
   if (lines > maxLines) return { ok: false, reason: "too-long", lines };
   return { ok: true, lines };
+}
+
+// Where the update turn writes the new note. Not STATE.md.tmp: the Coordinator's own updates between clears use that name.
+export function nextNotePath(statePath: string): string {
+  return `${statePath}.next`;
 }
 
 export function mtimeOf(filePath: string): number {
@@ -124,15 +132,13 @@ export function mtimeOf(filePath: string): number {
   }
 }
 
-// The public Main thread id, matching MAIN_THREAD_ID in decision.ts and watchdog-scan.ts.
-const MAIN_THREAD_ID = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf";
 // `status` read-failed: T3's record could not be read, so no digest is proven. `ok` false: the note itself could not be read, so its notices are unknown.
 const NoticesS = Schema.Struct({ ok: Schema.Boolean, brief: Schema.String, status: Schema.Literals(["none", "digest-asked", "no-digest", "read-failed"]), keep: Schema.Array(Schema.String), detail: Schema.String });
 type NoticeCheck = typeof NoticesS.Type;
 
 const UNSENT_HEADING = /^##\s+Unsent\s+FYIs\b/i;
 
-// The bullets of the note's `## Unsent FYIs` section, one line each. The Coordinator usually adds words to that heading, such as "(for next digest)".
+// The entries of the note's `## Unsent FYIs` section, one line each: bullets, numbered items, or a line with no bullet before it. The Coordinator usually adds words to that heading, such as "(for next digest)".
 export function parseUnsentFyis(note: string): string[] {
   const bullets: string[] = [];
   let inside = false;
@@ -142,9 +148,10 @@ export function parseUnsentFyis(note: string): string[] {
       continue;
     }
     if (!inside) continue;
-    const bullet = /^\s*[-*+]\s+(.*)$/.exec(line);
+    const bullet = /^\s*(?:[-*+]|\d+[.)])\s+(.*)$/.exec(line);
     if (bullet) bullets.push(bullet[1]);
     else if (bullets.length) bullets[bullets.length - 1] += " " + line;
+    else bullets.push(line);
   }
   return bullets.map((text) => text.trim().replace(/\s+/g, " ")).filter((text) => text && !/^(none|nothing|n\/a)\.*$/i.test(text));
 }
@@ -171,21 +178,32 @@ export function restoreNotices(note: string, keep: readonly string[]): { note: s
 }
 
 // Main tells the owner the notices when it runs coordinator-digest, in its own words, so the wording of its reply proves nothing. A digest run anywhere else reached nobody.
-async function mainAskedForDigest(sinceMs: number): Promise<boolean> {
-  const sql = `SELECT json_extract(payload_json, '$.input') AS command
+// The shell command can succeed when the digest inside it failed (`coordinator-digest || true`), so the digest's own log must hold an `ok` row, and no other kind, for the time the command ran.
+// `noteMs`: when the note was last written. A digest that started before that proves nothing about what the note holds now.
+async function mainGotDigest(noteMs: number): Promise<boolean> {
+  const sql = `SELECT json_extract(payload_json, '$.input') AS command, json_extract(payload_json, '$.startedAt') AS startedAt, json_extract(payload_json, '$.completedAt') AS completedAt
     FROM orchestration_v2_projection_turn_items
     WHERE thread_id = '${MAIN_THREAD_ID}' AND type = 'command_execution' AND status = 'completed'
-      AND julianday(updated_at) > julianday('${new Date(sinceMs).toISOString()}')
+      AND julianday(updated_at) > julianday('${new Date(noteMs).toISOString()}')
       AND payload_json LIKE '%coordinator-digest%';`;
   const result = await readProjection(sql, ["-json"]);
   if (result.code !== 0) throw new Error(`sqlite3 exited ${result.code ?? "null"}`);
-  const rows: Array<{ command: unknown }> = result.stdout.trim() ? JSON.parse(result.stdout) : [];
-  return rows.some((row) => runsDigest(String(row.command ?? "")));
+  const commands = (result.stdout.trim() ? JSON.parse(result.stdout) : []).filter((row: { command: unknown }) => runsDigest(String(row.command ?? "")));
+  if (!commands.length) return false;
+  const digests = readRows(process.env.DECISION_CLI_LOG || path.join(path.dirname(workflowLogPath()), "decision-cli.jsonl")).filter((row) => row.cmd === "coordinator-digest");
+  return commands.some((command: { startedAt: string; completedAt: string }) => {
+    // The log's `ts` has whole seconds.
+    const during = digests.filter((row) => {
+      const at = Date.parse(String(row.ts));
+      return at >= noteMs && at + 1000 > Date.parse(command.startedAt) && at + Number(row.duration_ms) <= Date.parse(command.completedAt);
+    });
+    return during.length > 0 && during.every((row) => row.outcome === "ok");
+  });
 }
 
 const errorLine = (err: unknown): string => String((err as Error)?.message ?? err).split("\n")[0];
 
-async function checkNotices(statePath: string, runKey: string, beforeMtimeMs: number): Promise<NoticeCheck> {
+async function checkNotices(statePath: string, runKey: string, noteMs: number): Promise<NoticeCheck> {
   let keep: string[] = [];
   try {
     keep = parseUnsentFyis(fs.readFileSync(statePath, "utf8"));
@@ -196,7 +214,7 @@ async function checkNotices(statePath: string, runKey: string, beforeMtimeMs: nu
   let detail = "";
   if (keep.length) {
     try {
-      status = (await mainAskedForDigest(beforeMtimeMs)) ? "digest-asked" : "no-digest";
+      status = mtimeOf(statePath) === noteMs && (await mainGotDigest(noteMs)) ? "digest-asked" : "no-digest";
       if (status === "digest-asked") keep = [];
     } catch (err) {
       // Unknown is not delivered: every notice is kept.
@@ -207,24 +225,26 @@ async function checkNotices(statePath: string, runKey: string, beforeMtimeMs: nu
   return { ok: true, brief: buildUpdateBrief(statePath, runKey, keep), status, keep, detail };
 }
 
-// Judges the note the update turn left, then puts lost notices back in it, whatever the verdict. A note the turn did not touch still holds them.
-function settleNote(statePath: string, beforeMtimeMs: number, keep: readonly string[]): { file: StateCheck; restored: number; failed: string; detail: string } {
-  let file: StateCheck = { ok: false, reason: "missing", lines: 0 };
+// Puts the finished new note in STATE.md's place (`publish`), with every notice it lost. STATE.md is replaced in one move, so it is whole at every moment and keeps its old text when anything fails.
+// `changed`: STATE.md was written since the idle check. That is the newer note, so it is not replaced; it only gets lost notices back.
+function settleNote(statePath: string, beforeMtimeMs: number, publish: boolean, keep: readonly string[]): { changed: boolean; restored: number; failed: string; detail: string } {
+  const next = nextNotePath(statePath);
+  const now = mtimeOf(statePath);
+  const changed = now !== beforeMtimeMs;
   let operation = "read";
   try {
-    file = checkStateFile(statePath, beforeMtimeMs, MAX_STATE_LINES);
-    const now = mtimeOf(statePath);
-    if (!keep.length || now === beforeMtimeMs) return { file, restored: 0, failed: "", detail: "" };
-    const kept = restoreNotices(now ? fs.readFileSync(statePath, "utf8") : "", keep);
-    if (kept.restored) {
-      operation = "write";
-      fs.writeFileSync(`${statePath}.tmp`, kept.note);
-      operation = "rename";
-      fs.renameSync(`${statePath}.tmp`, statePath);
-    }
-    return { file, restored: kept.restored, failed: "", detail: "" };
+    if (!changed && !publish) return { changed, restored: 0, failed: "", detail: "" };
+    const from = changed ? statePath : next;
+    const kept = restoreNotices(fs.existsSync(from) ? fs.readFileSync(from, "utf8") : "", keep);
+    if (changed && !kept.restored) return { changed, restored: 0, failed: "", detail: "" };
+    operation = "write";
+    fs.writeFileSync(`${next}.tmp`, kept.note);
+    operation = "rename";
+    if (mtimeOf(statePath) !== now) throw new Error("the note was written again just now");
+    fs.renameSync(`${next}.tmp`, statePath);
+    return { changed, restored: kept.restored, failed: "", detail: "" };
   } catch (err) {
-    return { file, restored: 0, failed: operation, detail: errorLine(err) };
+    return { changed, restored: 0, failed: operation, detail: errorLine(err) };
   }
 }
 
@@ -297,8 +317,7 @@ export function freshRunId(s: ThreadState, freshMessage: string, afterUpdateRunC
 
 // ---- the log: the rows this workflow wrote, for the consecutive-skip count and the turns since the last clear ----
 
-export function readRows(): Array<Record<string, unknown>> {
-  const file = workflowLogPath();
+export function readRows(file: string = workflowLogPath()): Array<Record<string, unknown>> {
   if (!fs.existsSync(file)) return [];
   const rows: Array<Record<string, unknown>> = [];
   for (const line of fs.readFileSync(file, "utf8").split("\n")) {
@@ -345,11 +364,11 @@ export function updateMarker(runKey: string): string {
 }
 
 export function buildUpdateBrief(statePath: string, runKey: string, keep: readonly string[] = []): string {
-  const tmp = `${statePath}.tmp`;
+  const next = nextNotePath(statePath);
   return [
     `${updateMarker(runKey)} Scheduled context clear: write your hand-over note now, before the clear.`,
-    `Write ${statePath} in one Bash call, atomically: cat <<'STATE_EOF' > ${shQuote(tmp)} && mv ${shQuote(tmp)} ${shQuote(statePath)}`,
-    `then the note, then STATE_EOF on its own line. The note is at most ${MAX_STATE_LINES} lines and holds only what T3 does not:`,
+    `Write ${next} in one Bash call: cat <<'STATE_EOF' > ${shQuote(next)}`,
+    `then the note, then STATE_EOF on its own line. Do not touch ${statePath} itself: the workflow puts the new note in its place once it is complete. The note is at most ${MAX_STATE_LINES} lines and holds only what T3 does not:`,
     "1. standing instructions Michael gave you in chat;",
     "2. unsent FYIs, as bullets under `## Unsent FYIs`. Drop one only when a digest that Main asked for has shown it;",
     ...(keep.length ? ["No digest that Main asked for is on record since your last note, so treat all of these as unsent. Copy each one word for word; the workflow puts back any that is missing:", ...keep.map((text) => `- ${text}`)] : []),
@@ -405,7 +424,7 @@ export function freshFlag(runId: string): Promise<string> {
 const GateS = Schema.Struct({ proceed: Schema.Boolean, runKey: Schema.String, startedAtMs: Schema.Number });
 const ModelS = Schema.Struct({ ok: Schema.Boolean, label: Schema.String, modelJson: Schema.String, detail: Schema.String });
 const TargetS = Schema.Struct({ ok: Schema.Boolean, threadId: Schema.String, statePath: Schema.String });
-const IdleS = Schema.Struct({ ok: Schema.Boolean, reason: Schema.String, beforeMtimeMs: Schema.Number });
+const IdleS = Schema.Struct({ ok: Schema.Boolean, reason: Schema.String, beforeMtimeMs: Schema.Number, idleAtMs: Schema.Number });
 const CheckS = Schema.Struct({ ok: Schema.Boolean, outcome: Schema.String, lines: Schema.Number, runCount: Schema.Number });
 const VerdictS = Schema.Struct({ outcome: Schema.String });
 
@@ -481,12 +500,12 @@ workflow(
       let reason = "busy";
       for (let i = 1; i <= MAX_IDLE_CHECKS; i += 1) {
         const st = yield* Effect.promise(() => readThreadState(threadId, READ_MESSAGES));
-        if (st.ok && !isThreadBusy(st.state)) return { ok: true, reason: "", beforeMtimeMs: mtimeOf(statePath) };
+        if (st.ok && !isThreadBusy(st.state)) return { ok: true, reason: "", beforeMtimeMs: mtimeOf(statePath), idleAtMs: Date.now() };
         reason = st.ok ? "busy" : "thread-read-failed";
         if (i < MAX_IDLE_CHECKS) yield* Effect.promise(() => timers.setTimeout(IDLE_RETRY_MS));
       }
       recordSkip(threadId, reason, { checks: MAX_IDLE_CHECKS });
-      return { ok: false, reason, beforeMtimeMs: 0 };
+      return { ok: false, reason, beforeMtimeMs: 0, idleAtMs: 0 };
     }));
     if (!idle.ok) return { outcome: "coordinator-clear-skipped" };
 
@@ -501,39 +520,29 @@ workflow(
     const updated = yield* agent.try("update-state", { thread: { threadId }, brief: notices.brief, timeout: UPDATE_TIMEOUT });
 
     const check = yield* step("check-state-file", { returns: CheckS }, Effect.gen(function* () {
-      const { file, restored, failed, detail } = settleNote(statePath, idle.beforeMtimeMs, notices.keep);
+      // Only a turn that finished wrote a whole note, and only one written since the idle check is this run's: a STATE.md.next left by an earlier run is `stale`.
+      const file = updated.outcome === "done" ? checkStateFile(nextNotePath(statePath), idle.idleAtMs) : undefined;
+      const lines = file?.lines ?? 0;
+      let reason: string = !file ? "update-turn-failed" : file.ok ? "" : file.reason;
+      let runCount = 0;
+      if (reason === "") {
+        const st = yield* Effect.promise(() => readThreadState(threadId, READ_MESSAGES));
+        if (!st.ok) reason = "thread-read-failed";
+        else {
+          runCount = st.state.runCount;
+          if (isThreadBusy(st.state)) reason = "busy";
+          else if (!noTurnAfterNote(st.state, marker)) reason = "turn-after-note";
+          else if (input.dryRun === true) reason = "dry-run";
+        }
+      }
+      const { changed, restored, failed, detail } = settleNote(statePath, idle.beforeMtimeMs, reason === "", notices.keep);
+      if (changed && reason !== "update-turn-failed") reason = "note-changed";
+      if (failed) reason = `note-${failed}-failed`;
       const why = detail || notices.detail;
       appendWorkflowRow({ workflow: NAME, action: "notice-check", run: runKey, outcome: notices.status, duration_ms: Date.now() - startedAtMs, kept: notices.keep.length, restored, ...(failed ? { failed } : {}), ...(why ? { detail: why } : {}) });
-      if (failed) {
-        recordSkip(threadId, `note-${failed}-failed`, { lines: file.lines, detail });
-        return { ok: false, outcome: "coordinator-clear-skipped", lines: file.lines, runCount: 0 };
-      }
-      if (updated.outcome !== "done") {
-        recordSkip(threadId, "update-turn-failed");
-        return { ok: false, outcome: "coordinator-clear-skipped", lines: 0, runCount: 0 };
-      }
-      if (!file.ok) {
-        recordSkip(threadId, file.reason, { lines: file.lines });
-        return { ok: false, outcome: "coordinator-clear-skipped", lines: file.lines, runCount: 0 };
-      }
-      const st = yield* Effect.promise(() => readThreadState(threadId, READ_MESSAGES));
-      if (!st.ok) {
-        recordSkip(threadId, "thread-read-failed", { lines: file.lines });
-        return { ok: false, outcome: "coordinator-clear-skipped", lines: file.lines, runCount: 0 };
-      }
-      if (isThreadBusy(st.state)) {
-        recordSkip(threadId, "busy", { lines: file.lines });
-        return { ok: false, outcome: "coordinator-clear-skipped", lines: file.lines, runCount: st.state.runCount };
-      }
-      if (!noTurnAfterNote(st.state, marker)) {
-        recordSkip(threadId, "turn-after-note", { lines: file.lines });
-        return { ok: false, outcome: "coordinator-clear-skipped", lines: file.lines, runCount: st.state.runCount };
-      }
-      if (input.dryRun === true) {
-        recordSkip(threadId, "dry-run", { lines: file.lines });
-        return { ok: false, outcome: "coordinator-clear-skipped", lines: file.lines, runCount: st.state.runCount };
-      }
-      return { ok: true, outcome: "", lines: file.lines, runCount: st.state.runCount };
+      if (reason === "") return { ok: true, outcome: "", lines, runCount };
+      recordSkip(threadId, reason, { lines, ...(detail ? { detail } : {}) });
+      return { ok: false, outcome: "coordinator-clear-skipped", lines, runCount };
     }));
     if (!check.ok) return { outcome: check.outcome };
 

@@ -2154,4 +2154,4 @@ async function runTriage(c: Candidates): Promise<{ ok: boolean; severity: string
 }
 
 export function noticeCuts(): number { return scanNoticeCuts; }
-export { candidateCountOf, scanCandidates, scanThreadsProof, judgeQuiet, quietSteps, quietStepOf, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, trackGatesNow, scanOwnIncompleteApproval, summarizeCandidates, runTriage };
+export { MAIN_THREAD_ID, candidateCountOf, scanCandidates, scanThreadsProof, judgeQuiet, quietSteps, quietStepOf, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, trackGatesNow, scanOwnIncompleteApproval, summarizeCandidates, runTriage };

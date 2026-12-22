@@ -123,7 +123,7 @@ runScenario(async () => {
 
   // the briefs: the update names the marker and the cap; the helper names every busy reason, the fresh flag and its request id
   const ub = C.buildUpdateBrief('/x/STATE.md', 't3run-9');
-  same([ub.includes(M), ub.includes('at most 60 lines'), ub.includes('STATE updated')], [true, true, true], 'the update brief carries the marker, the cap and the reply');
+  for (const part of [M, 'at most 60 lines', 'STATE updated', 'standing instructions', '## Unsent FYIs', 'conversations in flight', 'Do not touch /x/STATE.md itself']) same(ub.includes(part), true, `the update brief says: ${part}`);
   same(C.buildFreshContextMessage('/x/STATE.md', 't3run-9').includes('seats/coordinator.md'), true, 'the fresh message sends the Coordinator to its playbook');
   const sb = C.buildSendBrief('Haiku 5.5 xhigh (via Claude Code)', CO, 't3run-9', M, fresh);
   for (const word of ['queued', 'preparing', 'starting', 'running', 'waiting', 'activeRunId is not null', 'pendingRequestCount is above 0', 'blockedOnThreadWait is true', 'pendingBackgroundTasks is not empty', 'freshContext true', 'clientRequestId "coordinator-clear-t3run-9"']) same(sb.includes(word), true, `the helper's pre-send check names: ${word}`);
@@ -172,12 +172,22 @@ runScenario(async () => {
     const dir = fs.mkdtempSync(path.join(scenRoot, 'case-'));
     const statePath = path.join(dir, 'STATE.md');
     if (c.noteIsFolder) fs.mkdirSync(statePath);   // there, but no file read works on it, for root too
-    if (c.tmpIsFolder) fs.mkdirSync(`${statePath}.tmp`);
     if (c.oldNote !== undefined) {
       fs.writeFileSync(statePath, c.oldNote);
       const old = new Date(Date.now() - 3600_000);
       fs.utimesSync(statePath, old, old);
     }
+    if (c.leftover !== undefined) fs.writeFileSync(`${statePath}.next`, c.leftover);
+    process.env.DECISION_CLI_LOG = path.join(dir, 'decision-cli.jsonl');
+    fs.writeFileSync(process.env.DECISION_CLI_LOG, (c.digests ?? []).map((x) => JSON.stringify(x) + '\n').join(''));
+    // The Coordinator's turn: it runs the command the prompt gives, with its note.
+    const turnWrites = (brief) => {
+      const command = brief.split('\n').find((l) => l.includes("cat <<'STATE_EOF'")).replace(/^.*?(?=cat <<)/, '');
+      if (c.note !== undefined) execFileSync('sh', ['-c', `${command}\n${c.note}STATE_EOF\n`]);
+      if (c.writesState !== undefined) fs.writeFileSync(statePath, c.writesState);
+      if (c.removesNote) fs.rmSync(statePath);
+      if (c.diskRefuses) for (const f of [`${statePath}.tmp`, `${statePath}.next.tmp`]) fs.mkdirSync(f);   // no later write to these names works, for root too
+    };
     fs.writeFileSync(path.join(dir, 't3.js'), fakeSource);
     const bin = path.join(dir, 't3');
     fs.writeFileSync(bin, `#!/bin/sh\nCOORD_FAKE_DIR='${dir}' exec '${process.execPath}' '${path.join(dir, 't3.js')}'\n`, { mode: 0o755 });
@@ -201,9 +211,9 @@ runScenario(async () => {
     if (c.allBusy) setStates([busy(), busy(), busy(), busy()]);
     else setStates([...Array(c.busyReads ?? 0).fill(busy()), snap()]);
 
-    script.fails = (n) => {
+    script.fails = (n, opts) => {
       if (n === 'update-state' && c.updateFails) {
-        if (c.note !== undefined) fs.writeFileSync(statePath, c.note);
+        turnWrites(opts.brief);
         return 'the update turn failed on purpose';
       }
       return n === 'send-fresh-context' && c.sendFails ? 'the helper turn failed on purpose' : null;
@@ -214,8 +224,7 @@ runScenario(async () => {
         runs += 1;
         msgs.push({ role: 'system', runId: `run-${runs}`, text: `${marker} Scheduled context clear: write your hand-over note now, before the clear.` });
         msgs.push({ role: 'assistant', runId: `run-${runs}`, text: 'STATE updated' });
-        if (c.note !== undefined) fs.writeFileSync(statePath, c.note);
-        if (c.removesNote) fs.rmSync(statePath);
+        turnWrites(opts.brief);
         if (c.userAfterUpdate) { runs += 1; msgs.push({ role: 'user', runId: `run-${runs}`, text: 'Michael: hello' }); }
         setStates([snap()]);
         return 'STATE updated';
@@ -266,8 +275,8 @@ runScenario(async () => {
   same(typeof row.duration_ms, 'number', 'a clear: the row carries duration_ms');
 
   // 2. the note checks: each skip names its reason, and no fresh send follows
-  const stale = await runCase({ oldNote: '# old\n' }); cases += 1;
-  same([stale.outcome, reasonOf(stale)], ['coordinator-clear-skipped', 'stale'], 'a note not rewritten is stale');
+  const stale = await runCase({ oldNote: '# old\n', leftover: NOTE }); cases += 1;
+  same([stale.outcome, reasonOf(stale), stale.note], ['coordinator-clear-skipped', 'stale', '# old\n'], 'a new note left by an earlier run is never taken for this one');
   same(names(stale), ['update-state'], 'a stale note: no fresh send');
   const stall = await runCase({ oldNote: '# old\n' }); cases += 1;
   same(outcomes(stall), ['coordinator-clear-skipped', 'coordinator-clear-stalled-failed'], 'a second skip in a row raises the stall alert');
@@ -335,42 +344,63 @@ runScenario(async () => {
   const otherHost = await runCase({ host: 'agent-host', note: NOTE }); cases += 1;
   same([otherHost.outcome, names(otherHost)], ['skipped-disabled', []], 'a host the approval does not list runs nothing');
 
-  // A notice leaves the note only after Main ran a digest. The heading carries the words the Coordinator really adds.
+  // A notice leaves the note only after a digest that Main ran succeeded. The heading carries the words the Coordinator really adds.
   const MAIN = 'a6ef7baf-c273-4a3e-91f8-535cef4d7aaf';
   const oldNote = '## Unsent FYIs (for next digest)\n- A small update.\n- Another update.\n';
   const lostOne = '## Conversations\n- None.\n## Unsent FYIs (since the last digest)\n- Another update.\n- A new one.\n';
-  const digest = { thread: MAIN, type: 'command_execution', status: 'completed', at: new Date(Date.now() + 1000).toISOString(), input: "/usr/bin/zsh -lc 'coordinator-digest --since \"1 hour ago\"'" };
-  const notDelivered = [{ ...digest, thread: 'other' }, { ...digest, status: 'failed' }, { ...digest, at: '2020-01-01T00:00:00Z' }, { ...digest, input: 'command -v coordinator-digest' }];
+  const withLost = lostOne.replace('digest)\n', 'digest)\n- A small update.\n');
   const flags = { 'run-3': true };
-  const kept = await runCase({ oldNote, items: notDelivered, note: lostOne, flags });
-  same([kept.outcome, kept.notices], ['coordinator-cleared', [['no-digest', 2, 1]]], 'a lost notice is put back and the clear goes on');
-  same(kept.note, lostOne.replace('digest)\n', 'digest)\n- A small update.\n'), 'only the lost notice is added, under the heading in use');
-  same(kept.calls[0].opts.brief.includes('word for word') && kept.calls[0].opts.brief.includes('\n- A small update.\n- Another update.\n'), true, 'the Coordinator is given the notices to copy');
-  const asked = await runCase({ oldNote, items: [...notDelivered, digest], note: lostOne, flags });
-  same([asked.outcome, asked.notices, asked.note], ['coordinator-cleared', [['digest-asked', 0, 0]], lostOne], 'after a digest in Main the Coordinator may drop notices');
-  same(asked.calls[0].opts.brief.includes('word for word'), false, 'and is not told to keep them');
-  const blind = await runCase({ oldNote, items: [digest], note: NOTE, flags, unreadable: true });
-  same(blind.notices, [['read-failed', 2, 2]], 'a database that cannot be read proves no digest');
-  same(blind.note, NOTE + '## Unsent FYIs\n- A small update.\n- Another update.\n', 'a note that lost the whole section gets it back');
+  const when = (secondsAgo) => new Date(Date.now() - secondsAgo * 1000).toISOString();
+  const command = (input, from = 120, to = 60, over = {}) => ({ thread: MAIN, type: 'command_execution', status: 'completed', at: when(to), startedAt: when(from), completedAt: when(to), input, ...over });
+  const digestRow = (outcome, from = 118, seconds = 40) => ({ cmd: 'coordinator-digest', ts: when(from).slice(0, 19) + 'Z', duration_ms: seconds * 1000, outcome });
+  const asks = "/usr/bin/zsh -lc 'coordinator-digest --since \"1 hour ago\"'";
+  for (const [name, items, digests, proven] of [
+    ['a digest that succeeded in Main', [command(asks)], [digestRow('ok')], true],
+    ['a failed digest inside a command that succeeded', [command('(coordinator-digest || true)')], [digestRow('cli-error')], false],
+    ['a failed digest, and one that succeeded elsewhere meanwhile', [command('(coordinator-digest || true)')], [digestRow('timeout'), digestRow('ok')], false],
+    ['a command whose digest logged nothing', [command('false && coordinator-digest; true')], [digestRow('ok', 600)], false],
+    ['a digest from before the note was last written', [command(asks, 7300, 7200)], [digestRow('ok', 7298)], false],
+    ['a digest that began before the note was last written', [command(asks, 3700, 3500)], [digestRow('ok', 3690, 150)], false],
+    ['a digest in another thread', [command(asks, 120, 60, { thread: 'other' })], [digestRow('ok')], false],
+    ['a command that failed', [command(asks, 120, 60, { status: 'failed' })], [digestRow('ok')], false],
+    ['a command that only names the digest', [command('command -v coordinator-digest')], [digestRow('ok')], false],
+  ]) {
+    const got = await runCase({ oldNote, items, digests, note: lostOne, flags });
+    const brief = got.calls[0].opts.brief;
+    same([got.outcome, got.notices, got.note], ['coordinator-cleared', ...(proven ? [[['digest-asked', 0, 0]], lostOne] : [[['no-digest', 2, 1]], withLost])], name);
+    same(brief.includes('- A small update.\n- Another update.'), !proven, name + ': the prompt lists the notices unless they were told');
+  }
+  const blind = await runCase({ oldNote, items: [command(asks)], digests: [digestRow('ok')], note: NOTE, flags, unreadable: true });
+  same([blind.notices, blind.note], [[['read-failed', 2, 2]], NOTE + '## Unsent FYIs\n- A small update.\n- Another update.\n'], 'a database that cannot be read proves no digest, and a note that lost the whole section gets it back');
   const noNotices = await runCase({ oldNote: '## Unsent FYIs\n- None.\n', note: NOTE, flags });
   same([noNotices.notices, noNotices.note], [[['none', 0, 0]], NOTE], 'no notices, nothing to keep');
-
-  // A run that stops still puts lost notices back first, because the next run reads its list from this note.
-  const both = '- A small update.\n- Another update.\n';
-  const wordy = await runCase({ oldNote, note: LINES(61), flags });
-  same([reasonOf(wordy), wordy.rows.find((x) => x.reason).lines, wordy.notices, wordy.note], ['too-long', 61, [['no-digest', 2, 2]], LINES(61) + '## Unsent FYIs\n' + both], 'a note that is too long is refused on its own lines and gets the notices back');
   const fits = await runCase({ oldNote, note: LINES(60), flags });
   same([fits.outcome, fits.notices], ['coordinator-cleared', [['no-digest', 2, 2]]], 'the notices put back do not count toward the 60 lines');
-  const blank = await runCase({ oldNote, note: '', flags });
-  same([reasonOf(blank), blank.note], ['empty', '## Unsent FYIs\n' + both], 'an empty note is refused and gets the notices back');
-  const removed = await runCase({ oldNote, removesNote: true, flags });
-  same([reasonOf(removed), removed.note], ['missing', '## Unsent FYIs\n' + both], 'a note that is gone is refused and gets the notices back');
-  const replacedThenFailed = await runCase({ oldNote, note: lostOne, updateFails: true });
-  same([reasonOf(replacedThenFailed), replacedThenFailed.notices, replacedThenFailed.note], ['update-turn-failed', [['no-digest', 2, 1]], kept.note], 'a failed turn that had already replaced the note gets the notices back');
-  const untouched = await runCase({ oldNote, updateFails: true });
-  same([reasonOf(untouched), untouched.notices, untouched.note], ['update-turn-failed', [['no-digest', 2, 0]], oldNote], 'a failed turn that left the note alone changes nothing');
-  const unwritable = await runCase({ oldNote, note: lostOne, tmpIsFolder: true, flags });
-  same([reasonOf(unwritable), names(unwritable), unwritable.notices], ['note-write-failed', ['update-state'], [['no-digest', 2, 0, 'write']]], 'notices that cannot be put back stop the clear, and the row names the operation');
+
+  // A run that stops says why and leaves STATE.md as it was: the next run reads its notices from there.
+  for (const [reason, over] of [
+    ['stale', { leftover: lostOne }],
+    ['missing', {}],
+    ['empty', { note: '' }],
+    ['too-long', { note: LINES(61) }],
+    ['turn-after-note', { note: lostOne, userAfterUpdate: true }],
+    ['dry-run', { note: lostOne, payload: { dryRun: true } }],
+    ['update-turn-failed', { note: lostOne, updateFails: true }],
+    ['note-write-failed', { note: lostOne, diskRefuses: true }],
+  ]) {
+    const got = await runCase({ oldNote, flags, ...over });
+    same([got.outcome, reasonOf(got), names(got), got.note], ['coordinator-clear-skipped', reason, ['update-state'], oldNote], `${reason}: STATE.md is unchanged`);
+    same(got.notices, [['no-digest', 2, 0, ...(reason === 'note-write-failed' ? ['write'] : [])]], `${reason}: the notice row`);
+  }
+  // STATE.md itself was written during the turn: that note stays, with the lost notice put back.
+  for (const [name, over, reason, note] of [
+    ['written', { note: NOTE, writesState: lostOne }, 'note-changed', withLost],
+    ['written, then the turn failed', { writesState: lostOne, updateFails: true }, 'update-turn-failed', withLost],
+    ['removed', { note: NOTE, removesNote: true }, 'note-changed', '## Unsent FYIs\n- A small update.\n- Another update.\n'],
+  ]) {
+    const got = await runCase({ oldNote, flags, ...over });
+    same([reasonOf(got), names(got), got.note], [reason, ['update-state'], note], `STATE.md ${name} during the turn`);
+  }
   const unreadableNote = await runCase({ noteIsFolder: true, flags });
   same([reasonOf(unreadableNote), names(unreadableNote), unreadableNote.notices], ['note-read-failed', [], []], 'a note that is there but cannot be read stops the run before the update turn');
 
@@ -413,6 +443,7 @@ class CoordinatorClearTests(unittest.TestCase):
 const {parseUnsentFyis, runsDigest} = coordinatorClearMod;
 same(parseUnsentFyis('- outside\n## Unsent FYIs (since 06:16Z digest)\n- A   small\n  update.\n* Another update.\n## More\n- outside'), ['A small update.', 'Another update.'], 'one line for each bullet');
 same(parseUnsentFyis('## Unsent FYIs\n- None.'), [], 'no notices');
+same(parseUnsentFyis('## Unsent FYIs\nA line with no bullet.\n1. One.\n2) Two.\n'), ['A line with no bullet.', 'One.', 'Two.'], 'a notice counts whatever its bullet');
 // Commands Main ran in December 2026.
 for (const c of ['coordinator-digest', "/usr/bin/zsh -lc 'coordinator-digest --since \"2026-12-13T01:52:00Z\"'", 'open-items; echo "===DIGEST==="; coordinator-digest', '(coordinator-digest || true)', 'coordinator-digest > /tmp/d.txt; echo "RC=$?"']) same(runsDigest(c), true, c);
 for (const c of ['coordinator-digest --help', 'coordinator-digest -h', 'command -v coordinator-digest', 'command -v open-items coordinator-digest fleet-view', 'tail -55 ~/.local/bin/coordinator-digest |cut -c1-230', 'head -100 "$(command -v coordinator-digest)"', "rg -n 'check|coordinator-digest' x"]) same(runsDigest(c), false, c);
