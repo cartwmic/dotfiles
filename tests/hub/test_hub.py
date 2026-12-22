@@ -25,6 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from managed_settings import without_guard  # noqa: E402
 from old_suite import pruned  # noqa: E402
 import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
@@ -171,40 +172,6 @@ def without_codex_guard(text):
     """The Codex config without the empty [hooks.state] anchor header that every render adds for the guard hook's trust."""
     text, dropped = re.subn(r"(?m)^\[hooks\.state\]\n\n?", "", text, count=1)
     return text.rstrip("\n") + "\n" if dropped and text.strip() else text
-
-
-def without_lead_stop(settings):
-    """The settings without the lead turn-end Stop group, which every render adds (tests/lead-turn-end covers it). Other Stop groups stay."""
-    hooks = settings.get("hooks", {})
-    stop = [g for g in hooks.get("Stop", []) if not any("lead_turn_end.py" in h.get("command", "") or "bin/agent-check" in h.get("command", "") for h in g.get("hooks", []))]
-    if "Stop" in hooks:
-        if stop:
-            hooks["Stop"] = stop
-        else:
-            del hooks["Stop"]
-        if not hooks:
-            del settings["hooks"]
-    return settings
-
-
-def without_guard(settings):
-    """The settings without the pattern-kill guard hook, which every render adds (tests/agent-kill-guard covers it), and without the lead Stop group."""
-    settings = without_lead_stop(settings)
-    pre = [g for g in settings.get("hooks", {}).get("PreToolUse", [])
-           if not any("refuse_pattern_kill.py" in h.get("command", "") or "shartifact_vouch_gate.py" in h.get("command", "") or "browse_only_hook.py" in h.get("command", "") for h in g.get("hooks", []))]
-    prompt = settings.get("hooks", {}).get("UserPromptSubmit", [])
-    if "hooks" in settings:
-        if prompt:
-            settings["hooks"]["UserPromptSubmit"] = prompt
-        else:
-            settings["hooks"].pop("UserPromptSubmit", None)
-        if pre:
-            settings["hooks"]["PreToolUse"] = pre
-        else:
-            settings["hooks"].pop("PreToolUse", None)
-        if not settings["hooks"]:
-            del settings["hooks"]
-    return settings
 
 
 @needs
