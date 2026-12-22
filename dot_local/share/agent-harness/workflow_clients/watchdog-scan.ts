@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { runCommand as runIntentCommand } from "../agent_check/intent-check.ts";
-import { appendWorkflowRow, readThreadId, sendToThread } from "./ask-owner.ts";
+import { appendWorkflowRow, isRelayTarget, readThreadId, sendToThread } from "./ask-owner.ts";
 import { trackGates } from "./stalled-items.ts";
 import { loadK8sStewards, stewardState } from "./k8s-stewards.ts";
 import type { K8sStewardSpec, StewardState } from "./k8s-stewards.ts";
@@ -1602,6 +1602,12 @@ async function readbackPass(found: Candidates, deliveries: DeliveryRecord[], unr
         row.body = "";
       }
     });
+    // Older relay sends waited for a receipt from a thread in another environment.
+    if (d.anchor === "unknown" && isRelayTarget(d.dest)) {
+      set("superseded");
+      appendWorkflowLog("watchdog-hourly", "superseded", "relay destination cannot be read back locally", { action: "watchdog-readback", kind: d.kind, marker: d.marker });
+      continue;
+    }
     // Old delivery records can outlive their scan, or refer to a park that has since been confirmed.
     const retired = !WATCHDOG_KINDS.has(d.kind) && d.kind !== "coordinator-reply";
     const tracksLiveness = d.kind === "liveness" || d.kind === "main-escalation";
@@ -1643,8 +1649,8 @@ let scanActive = false;
 type PreSend = Awaited<ReturnType<typeof preSendAnchor>>;
 // The command runner for one send. sendToThread calls it for each direct `t3 thread send <id> -` it makes: the id asked for, and the id t3 suggests after a failed first try.
 type SendRunner = Parameters<typeof sendToThread>[0];
-// Before a suggested id is sent to, its own pre-send anchor is read into `anchors` (when read-back is on), so the thread the text lands on has its own boundary.
-// The asked-for id gets no read here: its anchor is the `pre` that deliverNotice read before any send. Attempt 2 (the one retry) follows no suggestion: it stays at its saved destination.
+// Before each direct send, the target's own pre-send anchor is read into `anchors` (when `readAnchors` is on), so the thread the text lands on has its own boundary.
+// The read is here because sendToThread has chosen the direct route by now: a relay send never reads the Coordinator locally. Attempt 2 (the one retry) follows no suggestion: it stays at its saved destination.
 // Exit 130 (Watchdog kinds only: `exits` is a map, not null): a direct send to the saved destination that exits 130 is noted in `exits`, and its stderr is replaced by a neutral line,
 // so the shared client cannot read a suggested id from it and send again. deliverNotice decides whether the send was delivered, by one read-back. Other commands pass through unchanged.
 // Every other command passes through to runIntentCommand unchanged.
@@ -1652,17 +1658,15 @@ type Exit130 = { code: number; stderr130: string };
 function anchoredRunner(t3Bin: string, dest: string, attempt: number, readAnchors: boolean, anchors: Map<string, PreSend>, exits: Map<string, Exit130> | null): SendRunner {
   return async (bin: string, args: string[], opts: { timeout: number; input?: string }) => {
     const direct = args.length === 4 && args[0] === "thread" && args[1] === "send" && args[3] === "-";
-    if (direct && args[2] !== dest) {
-      if (attempt !== 1) return { code: 1, stdout: "", stderr: "a retry stays at its saved destination" };
-      if (readAnchors) {
-        let at: PreSend;
-        try {
-          at = await preSendAnchor(t3Bin, args[2]);
-        } catch {
-          at = { anchor: "unknown", runId: "", sha: "" };
-        }
-        anchors.set(args[2], at);
+    if (direct && args[2] !== dest && attempt !== 1) return { code: 1, stdout: "", stderr: "a retry stays at its saved destination" };
+    if (direct && readAnchors) {
+      let at: PreSend;
+      try {
+        at = await preSendAnchor(t3Bin, args[2]);
+      } catch {
+        at = { anchor: "unknown", runId: "", sha: "" };
       }
+      anchors.set(args[2], at);
     }
     const res = await runIntentCommand(bin, args, opts);
     if (exits === null || !direct || args[2] !== dest || res.code !== 130) return res;
@@ -1681,8 +1685,8 @@ async function deliverNotice(kind: string, dest: string, text: string, attempt =
   const p = commonPaths();
   const readback = !watchdogCheckOff("STEWARD_WATCHDOG_READBACK");
   const w130 = WATCHDOG_KINDS.has(kind); // only Watchdog's own kinds read back a 130 exit
-  // An empty destination (no Coordinator thread pinned) has no thread to read, and nothing is sent to it.
-  const pre = readback && dest !== "" ? await preSendAnchor(p.t3Bin, dest) : null; // taken before the send, so the send cannot be its own anchor
+  // The relay verifies delivery with a nonce. Its Coordinator thread cannot be read locally.
+  const readAnchors = readback && dest !== "" && !isRelayTarget(dest);
   const marker = `wd-${kind}-${watchdogNow().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const suffix = `\n\n[${marker}]`;
   let cutBody = text;
@@ -1703,24 +1707,25 @@ async function deliverNotice(kind: string, dest: string, text: string, attempt =
     cutBody = text.slice(0, NOTICE_CAP - suffix.length - tail.length) + tail;
   }
   const sentAt = watchdogNow();
-  // sendToThread sends through anchoredRunner: each suggested id gets its own anchor read before its send. A relay send names no direct id.
+  // sendToThread sends through anchoredRunner: each thread it sends to directly gets its own anchor read first. A relay send names no direct id.
   const anchors = new Map<string, PreSend>();
   const exits = w130 ? new Map<string, Exit130>() : null;
   const inScan = scanActive; // read before the send: it says whether the scan that is running will count this send
-  const runner = anchoredRunner(p.t3Bin, dest, attempt, pre !== null, anchors, exits);
+  const runner = anchoredRunner(p.t3Bin, dest, attempt, readAnchors, anchors, exits);
   const sent: SendResult = dest === "" ? { ok: false, detail: "no Coordinator thread id; the notice was not sent", route: "direct" } : await sendToThread(runner, dest, `${cutBody}${suffix}`);
-  // The thread the text landed on: a suggested id only when the send succeeded there. Its boundary is the anchor read for that thread before its own send. For `dest` that is `pre`, read before any send.
-  // A relay send lands on `dest` and keeps the Coordinator's boundary. Without a boundary for the landed id the anchor is unknown, and the send fails closed.
+  // The thread the text landed on: a suggested id only when the send succeeded there. Its boundary is the anchor read for that thread before its own send.
+  // Routing can change after the relay check above. A direct send without its boundary stays unconfirmed.
+  const localReadback = readback && sent.route !== "relay";
   const landed = sent.ok && typeof sent.threadIdUsed === "string" && sent.threadIdUsed !== "" ? sent.threadIdUsed : dest;
-  const boundary: PreSend | null = pre === null ? null : landed === dest ? pre : (anchors.get(landed) ?? null);
-  const anchorKind: DeliveryAnchor = pre === null ? "off" : boundary === null ? "unknown" : boundary.anchor;
+  const boundary = localReadback ? anchors.get(landed) ?? null : null;
+  const anchorKind: DeliveryAnchor = localReadback && dest !== "" ? boundary?.anchor ?? "unknown" : "off";
   const anchorRunId = boundary === null ? "" : boundary.runId;
   const anchorSha = boundary === null ? "" : boundary.sha;
   // Exit 130 on a direct send to the saved destination: the send may have been delivered. One read-back at that destination, after its own pre-send anchor, decides.
   // A failed read, an unknown or disabled anchor, or a marker that is not there yet all leave the send failed. Nothing is sent again.
   const exit130 = w130 && !sent.ok && sent.route === "direct" && exits?.get(dest)?.code === 130;
   let rb: "confirmed" | "pending" | "incomplete" | "off" = "off";
-  if (exit130 && pre !== null) {
+  if (exit130 && readAnchors) {
     const probe: DeliveryRecord = { kind, dest, marker, sentAt, attempt, outcome: "pending", anchor: anchorKind, anchorRunId, anchorSha, body: "" };
     try {
       rb = await readbackOnce(p.t3Bin, probe);
@@ -1731,7 +1736,7 @@ async function deliverNotice(kind: string, dest: string, text: string, attempt =
   const confirmed = exit130 && rb === "confirmed";
   // A confirmed send is a delivered send: no failure, and the card has no NOT NOTIFIED prefix. The underlying flag is not cleared here.
   const res: SendResult = confirmed ? { ...sent, ok: true, detail: "t3 exit 130; delivery confirmed by read-back" } : sent;
-  const outcome: DeliveryRecord["outcome"] = confirmed ? "confirmed" : !res.ok ? "not-sent" : readback ? "pending" : "sent";
+  const outcome: DeliveryRecord["outcome"] = confirmed ? "confirmed" : !res.ok ? "not-sent" : localReadback ? "pending" : "sent";
   mutateDeliveries(p.alertedPath, (list) => {
     list.push({ kind, dest: landed, marker, sentAt, attempt, outcome, anchor: anchorKind, anchorRunId, anchorSha, body: outcome === "pending" && attempt === 1 && kind !== "watchdog-alert" ? text : "", noticeCut, fullPath, counted: !inScan, cutCounted: false, items: extra.items ?? [], ...(exit130 ? { exitCode: 130, readback: rb } : {}) });
   });
