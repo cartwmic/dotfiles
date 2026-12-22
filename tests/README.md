@@ -187,7 +187,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/t3-pin/` | `install_t3.sh` in pinned mode (container mode). |
 | `tests/t3-settings-mode/` | `~/.t3/userdata/settings.json` stays mode 600: the T3 settings modify script is named `modify_private_settings.json.tmpl`, and chezmoi leaves a 600 file at 600. |
 | `tests/t3-pin-check/` | `t3_pin_check.py`. |
-| `tests/t3-service/` | The Linux T3 service unit script. |
+| `tests/t3-service/` | The Linux T3 service unit script, the default limits for the agents' group, and `agent-limits`. |
 | `tests/t3-workflows/` | The T3 workflows (`dot_t3/workflows`): askOwner, vouch, stewards, coordinator-clear, decision (and the `scripts/decision-measures.py` numbers). |
 | `tests/terminal-review-recording/` | Outside-in CLI proof (`proof.py`) of `terminal-review-record`. |
 | `tests/test-edit-check/` | `scripts/check-test-edits.py`: the check for a test edited so that it passes. |

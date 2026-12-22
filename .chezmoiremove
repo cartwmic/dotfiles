@@ -382,3 +382,9 @@ bin/herdr-jump
 .t3/codex-seats/lead/hooks.json
 {{ end -}}
 {{ end -}}
+
+# Renamed 2026-12-22 to 40-agent-fence.conf. Left in place, the 90- name would beat the limits a person saves with `agent-limits` (50-*.conf). Personal Linux only,
+# the only place that had it. Prune once every personal Linux machine has applied.
+{{ if and (eq .profile "personal") (eq .chezmoi.os "linux") -}}
+.config/systemd/user/app-t3code.slice.d/90-agent-fence.conf
+{{ end -}}

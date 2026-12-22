@@ -1,3 +1,5 @@
+# it fills a small memory space, in a kgate pod the /dev/shm that other suites use too, so it runs after them:
+test_files_in_memory.Jobs.test_a_job_that_really_fills_a_small_space_ends_as_69_with_the_message
 # pruned (runs only with CI_OLD_SUITE=1, then in the shards): test_kgate.Black.test_scheduling_deadline_from_env_and_the_flag_wins
 # pruned (runs only with CI_OLD_SUITE=1, then in the shards): test_kgate.BrakeHomelab.test_a_job_waits_while_the_folder_holds_a_file_then_runs_when_it_is_empty
 # pruned (runs only with CI_OLD_SUITE=1, then in the shards): test_kgate.BrakeHomelab.test_a_pause_longer_than_wait_does_not_use_up_the_jobs_wait
