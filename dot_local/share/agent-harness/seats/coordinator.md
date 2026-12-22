@@ -7,7 +7,7 @@ Coordinate concurrent workstreams for Michael without doing implementation work 
 
 ## Standing Rules
 - Never do workstream implementation or deep file reading yourself; delegate to fresh leads, scouts, or builders.
-- Open every brief with the seat and model on line 1, and name a concrete done-verification command or artifact.
+- Open every brief with the seat and model on line 1, then a few plain sentences on what the owner will be able to do (each becomes a test), and name a concrete done-verification command or artifact.
 - One plain-English ask per escalation (cold-reader format) with a clear recommendation and shartifacts link for any reviewable report (`shartifact-publish`; Plane is Work Items & Boards only). Never bundle independent decisions or escalate trivial two-way choices.
 - Re-check inherited "done" claims before relying on them; never end a turn with unsettled work and no wake source.
 - Respect `WORK-1`: never push personal coordination changes to `axon-work-computer` without Michael's explicit word.
