@@ -2,6 +2,7 @@
 
 Each case runs the rendered command with `sh -c` in a scratch HOME: the check and what it loads, copied from this tree, and a small T3 record made here. No real record is read.
 """
+import contextlib
 import json
 import os
 import re
@@ -14,8 +15,9 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "tests/guard-deadline"), str(ROOT / "tests/fleet-view")]
+sys.path[:0] = [str(ROOT / "tests/guard-deadline"), str(ROOT / "tests/fleet-view"), str(ROOT / "tests/t3-workflows")]
 import apps  # noqa: E402  (the rendered hook files)
+import test_watchdog_lost_notices as watchdog  # noqa: E402  (a scan of the real watchdog)
 from sqlite_fixture import add_thread, make_db  # noqa: E402
 
 HARNESS = ".local/share/agent-harness"
@@ -32,7 +34,7 @@ BOT = {"command": "python3 ~/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab
 READS = [("Bash", {"command": "ls"}, "run_command", {"CommandLine": "ls"}), ("Read", {"file_path": "/a"}, "read_file", {"Path": "/a"}), ("Grep", {"pattern": "a"}, "grep_search", {"Query": "a"}),
          ("mcp__t3-code__t3_submit_output", {}, "call_mcp_tool", {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": json.dumps({"name": "t3_submit_output", "arguments": {}})})]
 WRITES = [("Write", {"file_path": "/a", "content": "b"}, "write_file", {"Path": "/a", "Content": "b"}), ("Edit", {"file_path": "/a"}, "edit_file", {"Path": "/a", "Edits": []}),
-          ("CronCreate", {}, "schedule", {}), ("mcp__plane__workitem", {"action": "create"}, "mcp_plane_workitem", {"action": "create"}),
+          ("CronCreate", {}, "schedule", {}), ("CronList", {}, "list_schedules", {}), ("mcp__plane__workitem", {"action": "create"}, "mcp_plane_workitem", {"action": "create"}),
           ("mcp__t3-code__t3_thread_launch", {}, "call_mcp_tool", {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": json.dumps({"name": "t3_thread_launch", "arguments": {}})}),
           ("mcp__t3-code__a_tool_t3_adds_later", {}, "mcp_t3-code_a_tool_t3_adds_later", {}), ("AToolClaudeAddsLater", {}, "a_tool_agy_adds_later", {})]
 
@@ -68,7 +70,7 @@ class Home(unittest.TestCase):
         self.write(".config/agent-harness/seat-models.json", {seat: {"model": model} for seat, model in {"scout": SCOUT_MODEL, **rows}.items()})
 
     def thread(self, thread_id, brief="Do this.", model="other-model", made_by="agent", project="p", run=None, parent=None):
-        with sqlite3.connect(self.db) as db:
+        with contextlib.closing(sqlite3.connect(self.db)) as db, db:
             db.execute("DELETE FROM fixture_rows WHERE data->>'$.thread_id' = ?", (thread_id,))
             add_thread(db, thread_id, project, "", "claudeAgent", "1", created_by=made_by, parent=parent, msg=brief, role="user", projectId=project, modelSelection={"model": model},
                        providerInstanceId="claudeAgent", workflowRun=run and dict(zip(("workflow", "step"), run)))
@@ -167,6 +169,23 @@ class Callers(Home):
         self.assertEqual((self.ask("scout", "Write", {})[0], self.ask("builder", "Write", {})[0]), ("deny", ""))
         self.assertEqual([line["action"] for line in self.lines("agent-harness/guard.jsonl")], ["refuse", "refuse"])
 
+    def test_a_changed_job_list_reaches_a_job_that_already_ran(self):
+        def lead_jobs(*names):
+            os.utime(self.write(HARNESS + "/seats/seats.json", {"lead_jobs": names}), (2e9, 2e9))  # newer than every saved answer
+        job = self.thread("workflow:1", run=("steward-x", "run-steward"))
+        threads = (self.thread("thread:subagent:1", parent=job), job)  # the helper first: its parent's saved answer is old too
+        may_write = lambda: [self.ask(thread, *WRITES[0][:2])[0] for thread in threads]
+        self.assertEqual(may_write(), ["deny"] * 2)
+        lead_jobs("steward-x")
+        self.assertEqual(may_write(), [""] * 2)
+        lead_jobs()
+        self.assertEqual(may_write(), ["deny"] * 2)
+        lead_jobs("steward-x")
+        self.hide_record()
+        self.assertEqual(may_write(), ["deny"] * 2)
+        self.assertEqual({line["action"] for line in self.lines("agent-harness/guard.jsonl")}, {"refuse", "saved-answer-kept"})
+        self.assertEqual(self.lines("agent-ops/workflows.jsonl"), [])
+
     def test_the_lead_jobs_are_jobs(self):
         jobs = json.loads((SOURCE / "seats/seats.json").read_text())["lead_jobs"]
         names = re.findall(r'^    name: "(steward-[^"]+)"', (ROOT / "dot_t3/workflows/stewards.ts").read_text(), re.M)
@@ -198,6 +217,9 @@ class HomelabChat(Home):
         self.assertEqual(self.ask("early", "Write", {})[0], "")
         self.write(HOMELAB_FILE, {"projectIds": ["chat"]})
         os.utime(self.file, (2e9, 2e9))
+        self.hide_record()
+        self.assertEqual(self.ask("early", "Write", {})[0], "")
+        self.db.with_suffix(".hidden").rename(self.db)
         self.assertEqual(self.ask("early", "Write", {})[0], "deny")
 
     def test_a_thread_nobody_can_identify_gets_no_tool(self):
@@ -245,11 +267,12 @@ class NoAnswer(Home):
         rows = [line for line in self.lines("agent-harness/guard.jsonl") if line["action"] == "record-unreadable"]
         self.assertEqual({(row["thread"], row["caller"]) for row in rows}, {("workflow:1", "read-only"), ("mcp:1", "normal")})
         alerts = self.lines("agent-ops/workflows.jsonl")
-        self.assertEqual({(row["workflow"], row["outcome"]) for row in alerts}, {("caller-limits", "record-read-failed")})  # the watchdog counts an outcome that ends in -failed
+        self.assertGreater(len(alerts), 10)
+        watchdog.scenario("the-row-the-check-writes", "fs.copyFileSync(%s, wfLog);" % json.dumps(str(self.home / ".local/state/agent-ops/workflows.jsonl")) + watchdog.RECORD_UNREADABLE)
 
     def test_a_record_of_another_shape(self):
         self.thread("workflow:1", run=("steward-x", "run-steward"))
-        with sqlite3.connect(self.db) as db:
+        with contextlib.closing(sqlite3.connect(self.db)) as db, db:
             db.execute("UPDATE fixture_rows SET data = replace(data, 'workflowRun', 'run')")
         self.assertEqual(self.ask("workflow:1", "Write", {})[0], "deny")
         done = self.run_command("/usr/bin/python3 -I $HOME/%s --check-record" % CHECK, "x")

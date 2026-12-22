@@ -15,9 +15,10 @@ A session T3 did not start is not limited. The callers:
   normal        everybody else. The check says nothing. A helper T3 shows as a thread of its own has its parent's answer. The notice relay (RELAY_FILE,
                 docs/container-mode.md) is normal by its id alone, read at every call, so that notices still go out when the record cannot be read.
   unknown       the record cannot say, on the machine that runs the homelab chat. Every call is refused.
-The answer is fixed at the thread's first call and saved in ~/.local/state/agent-harness/callers. Only `normal` is looked up again, when HOMELAB_FILE is newer than it.
+The answer is fixed at the thread's first call and saved in ~/.local/state/agent-harness/callers. It is looked up again when HOMELAB_FILE or seats.json (`lead_jobs`) is newer
+than it. When that fails, the saved answer stands, with a line in guard.jsonl.
 With no saved answer and no readable record, a thread a workflow started is read-only and any other is normal (unknown on the homelab chat's machine). Each such call
-leaves a line in guard.jsonl and a failure row in workflows.jsonl, which the watchdog turns into one alert.
+leaves a line in guard.jsonl and a failure row in workflows.jsonl. The watchdog tells the Coordinator, once for as long as it lasts.
 In Antigravity one program answers for this check and the browse-only one, because a second program for every call took too long there: a call the caller may make goes on to
 browse_only_antigravity.py. The call is read only after the caller is known, so that the browse-only check still gets it when this one crashes before that.
 A check that hangs is refused (guard_deadline.py). When this file is missing or crashes, the command that runs it decides (.chezmoitemplates/caller_limits_command).
@@ -35,11 +36,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 HARNESS = os.path.dirname(HERE)
 CONFIG = os.path.expanduser("~/.config/agent-harness")
 STATE = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+SEATS_FILE = os.path.join(HARNESS, "seats/seats.json")
 HOMELAB_FILE = os.path.join(CONFIG, "homelab-chat.json")  # {"projectIds": ["..."]}
 RELAY_FILE = os.path.join(STATE, "agent-ops/coordinator-relay-thread-id")  # the relay's thread id, then an environment id
 DEADLINE_S = 15
 HOMELAB, READ_ONLY, NORMAL, UNKNOWN = "homelab-chat", "read-only", "normal", "unknown"
-READ_ONLY_TOOLS = frozenset("Agent Bash CronList Glob Grep Monitor Read Skill Task ToolSearch WebFetch WebSearch mcp__t3-code__t3_submit_output".split())
+READ_ONLY_TOOLS = frozenset("Agent Bash Glob Grep Monitor Read Skill Task ToolSearch WebFetch WebSearch mcp__t3-code__t3_submit_output".split())
 # Antigravity's names for the same tools, where browse_only_antigravity.py has no mapping. T3's tool_search only finds a tool's name; a job there needs it to hand in its result.
 ANTIGRAVITY_TOOLS = {"view_file": "Read", "list_dir": "Glob", "find_by_name": "Glob", "file_search": "Grep", "grep_search": "Grep", "search_web": "WebSearch",
                      "read_url_content": "WebFetch", "manage_task": "Monitor", "invoke_subagent": "Agent", "mcp__t3-code__tool_search": "ToolSearch"}
@@ -117,10 +119,11 @@ def classify(db, thread_id):
         return HOMELAB
     if thread_id.startswith("thread:subagent:"):  # T3's own row for a helper: its parent's limits, whatever model it runs
         parent = thread["lineage"]["parentThreadId"]
-        return saved_answer(parent) or classify(db, parent)
+        kind, current = saved_answer(parent)
+        return kind if current else classify(db, parent)
     run = thread.get("workflowRun")
     if run or thread_id.startswith("workflow:"):
-        if run["step"].startswith("run-steward") and run["workflow"] not in field(os.path.join(HARNESS, "seats/seats.json"), "lead_jobs"):
+        if run["step"].startswith("run-steward") and run["workflow"] not in field(SEATS_FILE, "lead_jobs"):
             return READ_ONLY
     seats = seat_reader()
     brief = seats.Seats(db).thread(thread_id).brief
@@ -140,15 +143,17 @@ def answer_file(thread_id):
 
 
 def saved_answer(thread_id):
+    """(the kind or None, is it newer than the files it came from)"""
     path = answer_file(thread_id)
     try:
         with open(path) as handle:
             kind = handle.read()
-        if kind in (HOMELAB, READ_ONLY) or kind == NORMAL and not (os.path.exists(HOMELAB_FILE) and os.path.getmtime(HOMELAB_FILE) > os.path.getmtime(path)):
-            return kind
+        if kind in (HOMELAB, READ_ONLY, NORMAL):
+            saved = os.path.getmtime(path)
+            return kind, not any(os.path.exists(file) and os.path.getmtime(file) > saved for file in (HOMELAB_FILE, SEATS_FILE))
     except OSError:
         pass
-    return None
+    return None, False
 
 
 def save_answer(thread_id, kind):
@@ -181,8 +186,9 @@ def is_relay(thread_id):
 def caller(thread_id):
     if is_relay(thread_id):
         return NORMAL
-    kind = saved_answer(thread_id)
-    if kind is None:
+    saved, current = saved_answer(thread_id)
+    kind = saved
+    if not current:
         try:
             db = open_record()
             try:
@@ -191,8 +197,8 @@ def caller(thread_id):
                 db.close()
             save_answer(thread_id, kind)
         except Exception as err:
-            kind = without_record(thread_id)
-            log("record-unreadable", thread=thread_id, caller=kind, reason=("%s: %s" % (type(err).__name__, err))[:200])
+            kind = saved or without_record(thread_id)
+            log("saved-answer-kept" if saved else "record-unreadable", thread=thread_id, caller=kind, reason=("%s: %s" % (type(err).__name__, err))[:200])
     return kind
 
 
@@ -206,10 +212,8 @@ def claude_call(harness, data):
 
 
 def refusal(kind, call):
-    """Why this caller may not make this call ({tool_name, tool_input}, in Claude's names), or None. Its answer comes from its arguments alone: no record, no log."""
+    """Why this limited caller may not make this call ({tool_name, tool_input}, in Claude's names), or None. Its answer comes from its arguments alone: no record, no log."""
     tool = call["tool_name"]
-    if kind == NORMAL:
-        return None
     if kind == UNKNOWN:
         return ("T3's record does not say which thread this is, so no tool runs on this machine until it does. Stop and tell your lead: "
                 "the reason is in ~/.local/state/agent-harness/guard.jsonl (record-unreadable).")
