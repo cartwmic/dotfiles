@@ -7,6 +7,7 @@ Run: python3 -m unittest discover -s tests/mistakes-report
 import html as htmllib
 import http.server
 import json
+import os
 import re
 import sys
 import tempfile
@@ -363,15 +364,25 @@ class ToolErrorTest(Base):
         jsonl(self.sessions / "q/copy-of-s1.jsonl", session_rows())          # a copied session repeats every id
 
     def test_failures_count_once_per_tool_use_id(self):
-        failures, stats = mr.scan_tool_errors(str(self.sessions))
+        failures, stats = mr.scan_tool_errors(str(self.sessions), NOW - 14 * DAY)
         self.assertEqual(stats["results"], 5)
         self.assertEqual(sorted((t, m.split(":")[0]) for _, t, m in failures),
                          [("Bash", "Exit code 1"), ("Bash", "PreToolUse"), ("Bash", "PreToolUse"), ("bash", "Error")])   # t1 once, not twice; the decoy and the success not at all
 
     def test_a_session_file_that_is_gone_when_it_is_opened_is_skipped(self):
         (self.sessions / "p/gone.jsonl").symlink_to(self.sessions / "deleted")      # listed, but opening it finds no file
-        _, stats = mr.scan_tool_errors(str(self.sessions))
+        _, stats = mr.scan_tool_errors(str(self.sessions), NOW - 14 * DAY)
         self.assertEqual((stats["files"], stats["results"]), (2, 5))
+
+    def test_a_session_file_too_old_for_last_week_or_a_saved_last_week_is_not_opened(self):
+        oldest = NOW - 14 * DAY - timedelta(hours=36)
+        for name, written in (("too old", oldest - timedelta(seconds=1)), ("saved week", oldest), ("last week", NOW - 14 * DAY)):
+            path = self.sessions / "p" / (name + ".jsonl")
+            jsonl(path, [{"type": "user", "timestamp": ISO(written), "message": {"content": [{"type": "tool_result", "tool_use_id": name, "is_error": True, "content": name}]}}])
+            os.utime(path, (written.timestamp(), written.timestamp()))
+        model = self.run_at(NOW)["model"]
+        self.assertEqual([(x["error"], x["last"]) for x in model["tools"] if x["last"]], [("last week", 1)])
+        self.assertEqual((model["stats"]["files"], model["stats"]["results"]), (4, 7))         # the two files of setUp, "saved week" and "last week"
 
     def test_the_table_groups_by_tool_and_error_start_and_sets_exit_codes_aside(self):
         r = self.run_at(NOW)["model"]

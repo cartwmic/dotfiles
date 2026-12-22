@@ -36,6 +36,7 @@ BATCH = 20            # findings per model call
 WORKERS = 4           # model calls in flight
 TITLE = "Repeated mistakes: weekly report"
 EXIT_LINE = re.compile(r"^Exit code \d+$")   # a Bash command's own exit status: counted in one line, not as a table row
+SNAPSHOT_SLACK = timedelta(hours=36)   # a saved week counts as last week when it ended within this time of last week's end
 KEY_CHARS = 100       # failures group by tool and the first 100 characters of the error's first line (a hook's refusal text varies after that)
 BAD_ARGS = re.compile(r"Invalid parameters for tool '[^']+'")   # every argument-check failure of one tool is one group, whatever argument it names
 
@@ -113,12 +114,15 @@ def group_key(msg):
     return m.group(0) if m else msg[:KEY_CHARS]
 
 
-def scan_tool_errors(sessions_dir):
+def scan_tool_errors(sessions_dir, since):
     """Failed tool results in <sessions_dir>/**/*.jsonl -> (failures [(time, tool, first line)], stats).
+    A file last written before `since` holds no later result, so it is not opened: old sessions are gigabytes, and the job has a time limit.
     A result counts once per tool_use_id: the files repeat records per content block and hold copies of resumed sessions."""
     tools, results, files = {}, {}, 0
     for path in glob.glob(os.path.join(sessions_dir, "**", "*.jsonl"), recursive=True):
         try:
+            if os.path.getmtime(path) < since.timestamp():
+                continue
             fh = open(path, errors="replace")
         except FileNotFoundError:         # a session file can be deleted while the scan runs
             continue
@@ -400,7 +404,7 @@ def render_page(m):
 
     u = m["usage"]
     out.append('<section><p class="small">Run %s. Model %s: %d new items sorted in %d call%s, %d input tokens and %d output tokens, list-price cost $%.4f; %d items were already in the saved answers. '
-               "Tool table read %d session files, %d tool results, %d failed.</p></section></main></body></html>"
+               "Tool table read %d recent session files, %d tool results, %d failed.</p></section></main></body></html>"
                % (h(m["run_id"]), h(m["model"]), u["classified"], u["calls"], "" if u["calls"] == 1 else "s", u["input_tokens"], u["output_tokens"],
                   u["cost_usd"], m["cached"], m["stats"]["files"], m["stats"]["results"], m["stats"]["failed"]))
     return "".join(out)
@@ -423,14 +427,14 @@ def write_json(path, data):
 
 
 def find_snapshot(state_dir, last_end, hash_):
-    """The saved snapshot whose week ends within a day and a half of the start of this week, made with the same class list."""
+    """The saved snapshot whose week ends within SNAPSHOT_SLACK of the start of this week, made with the same class list."""
     best = None
     for p in glob.glob(os.path.join(state_dir, "snapshots", "*.json")):
         s = read_json(p, None)
         if not s or s.get("classes_hash") != hash_:
             continue
-        gap = abs((utc(s["end"]) - last_end).total_seconds())
-        if gap <= 36 * 3600 and (best is None or gap < best[0]):
+        gap = abs(utc(s["end"]) - last_end)
+        if gap <= SNAPSHOT_SLACK and (best is None or gap < best[0]):
             best = (gap, s, os.path.basename(p))
     return best
 
@@ -500,7 +504,7 @@ def run(a, model_fn=None, now=None):
         raise RuntimeError("%d items got no class%s; nothing published; run again (saved answers are kept)"
                            % (len(failed), (" (" + errors[0] + ")") if errors else " after two tries"))
 
-    failures, stats = scan_tool_errors(a.sessions_dir)
+    failures, stats = scan_tool_errors(a.sessions_dir, wins["last"][0] - SNAPSHOT_SLACK)         # so the errors of a saved last week still have their full wording
     this_rows, this_exits = tool_counts(failures, wins["this"])
     snap = None if a.no_snapshot_lookup else find_snapshot(a.state_dir, wins["last"][1], chash)
     if snap:
