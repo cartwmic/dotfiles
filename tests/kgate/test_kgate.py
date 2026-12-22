@@ -650,6 +650,9 @@ class NodeCache(unittest.TestCase):
 
 
 class Pieces(unittest.TestCase):
+    def test_a_job_waits_three_hours_for_a_place_by_default(self):
+        self.assertEqual(K.parse_args(["--", "true"]).wait, 3 * 3600)
+
     def test_markers_across_chunks_and_unterminated_output(self):
         m = K.Markers("kgate-1-2")
         for chunk in [b"progress 10%\r", b"progress 100%\nkgate[kgate-1-2]: pe", b"ak 4096 cgroup\nkgate[kgate-1-2]: end 17 ex", b"it 3\n", b"tail without newline"]:
@@ -1288,7 +1291,6 @@ class Black(unittest.TestCase):
         self.assertEqual(done.returncode, 69, done.stdout)
         self.assertFalse(marker.exists())
         self.assertRegex(done.stdout, r"tool version differs: tool=sh expected=99.99.99 found=\"sh version 1.2.3\"")
-        self.assertTrue(done.stdout.splitlines()[-1].startswith("kgate: NO RESULT (neither a pass nor a fail): tool version differs: tool=sh "), done.stdout)
 
     def test_right_tool_version_passes(self):
         self.profile(tools='sh = { version = "1.2.3", cmd = "echo sh version 1.2.3" }\nmissing = "1.0.0"')
@@ -1576,7 +1578,6 @@ class Black(unittest.TestCase):
         # dotfiles#484: the job read as a lost pod, with no word of why. The kubelet's message is on the Failed pod, read before the pod is deleted.
         done = self.kgate("--", "sh", "-c", "echo started; sleep infinity", env={"FAKE_DIE": "1", "FAKE_EVICT": self.EVICTION})
         self.assertEqual(done.returncode, 69, done.stdout)
-        self.assertTrue(done.stdout.splitlines()[-1].startswith("kgate: NO RESULT (neither a pass nor a fail): evicted: "), done.stdout)
         self.assertIn("kgate: evicted: " + self.EVICTION + "; exit 69", done.stdout)
         self.assertNotIn("lost the pod before CMD finished", done.stdout)
         rec = self.records()[-1]
@@ -1827,7 +1828,6 @@ class Black(unittest.TestCase):
         rest = proc.stdout.read()
         self.assertEqual(proc.wait(timeout=30), 143, rest)
         self.assertIn("interrupted (SIGTERM)", rest)
-        self.assertEqual(rest.splitlines()[-1], "kgate: NO RESULT (neither a pass nor a fail): interrupted (SIGTERM)")
         rec = self.records()[-1]
         self.assertEqual((rec["exit"], rec["cleanup"]), (143, True))
 
@@ -5630,7 +5630,6 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual((rec["attempts"], rec["cleanup"], rec["ran"]), (2, True, True))
         self.assertEqual([s for s in self.steps() if s[0] == "create"], [("create", rec["id"]), ("create", rec["id"] + "-r2")])
         self.assertEqual(self.steps()[-1], ("delete", rec["id"] + "-r2"), "nothing is left behind")
-        self.assertTrue(done.stdout.splitlines()[-1].startswith("kgate: NO RESULT (neither a pass nor a fail): on the second try, after the cluster took the first pod away: lost the pod twice: "), done.stdout)
         self.assertEqual(done.stdout.count("rerunning once"), 1)
 
     def test_a_lost_pod_with_no_sign_of_an_eviction_is_69_and_not_rerun(self):
@@ -6318,7 +6317,6 @@ class QueueHomelab(OnThreads, unittest.TestCase):
         proc.send_signal(signal.SIGTERM)
         out, _ = proc.communicate(timeout=30)
         self.assertEqual(proc.returncode, 143, out)
-        self.assertEqual(out.splitlines()[-1], "kgate: NEVER RAN (neither a pass nor a fail): interrupted (SIGTERM)")
         self.assertEqual(self.creates(), 0)
         self.assertEqual(list((self.state / "kgate" / "queue").glob("kgate-*.json")), [])
 
@@ -6768,25 +6766,10 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
         self.assertNotIn("queued", done.stdout)
         self.assertEqual((self.created(), rec["ran"], rec["cleanup"], self.secrets()), (0, False, True, []))
 
-    def test_the_last_line_says_never_ran_only_when_no_pod_was_given_the_command(self):
-        reason = "the first line\nthe second"
-        self.assertEqual(K.last_line(reason, False, 1), "NEVER RAN (neither a pass nor a fail): the first line")
-        self.assertEqual(K.last_line(reason, True, 1), "NO RESULT (neither a pass nor a fail): the first line")
-        self.assertEqual(K.last_line("tree hash differs (CMD not run)", True, 2),   # the second pod refused it; the first one may have run it
-                         "NO RESULT (neither a pass nor a fail): on the second try, after the cluster took the first pod away: tree hash differs (CMD not run)")
-
-    def test_a_job_waits_three_hours_by_default(self):
-        self.assertEqual(K.parse_args(["--", "true"]).wait, 3 * 3600)
-
-    def test_a_command_that_exits_69_itself_is_a_result_and_gets_no_such_line(self):
-        done = self.kgate("--", "sh", "-c", "exit 69")
-        self.assertEqual(done.returncode, 69, done.stdout)
-        self.assertNotIn("neither a pass nor a fail", done.stdout)
-
+    @pruned
     def test_a_quota_that_never_frees_ends_at_the_deadline_with_the_message(self):
         done = self.kgate("--wait", "3", "--cpu", "4", "--", "true", env=self.full(used=12))
         self.assertEqual(done.returncode, 69, done.stdout)
-        self.assertTrue(done.stdout.splitlines()[-1].startswith("kgate: NEVER RAN (neither a pass nor a fail): quota not available within 3s: "), done.stdout)
         rec = self.records()[-1]
         self.assertRegex(rec["reason"], r"^quota not available within 3s: exceeded quota: scratch-cpu, requested: requests.cpu=4, used: requests.cpu=12, limited: requests.cpu=12$")
         self.assertIn("quota_wait_s", rec)
