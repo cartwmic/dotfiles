@@ -78,7 +78,7 @@ async function waitForSettle(skill: string, runId: string, until: number): Promi
   return true;
 }
 // Reads the ledger with standing.py's own reader, so a file its ack would refuse is refused here too. That script ships to the work profile, whose files must not change, so it is imported as it is, not given a new command.
-// Prints the last settled run and the rows whose `pending` is this run: exactly the rows the ack clears, so what is sent and what is marked delivered cannot differ. (A finding closed since the settle has no `pending` left.)
+// Prints the last settled run and the rows whose `pending` is this run: the rows the ack clears, read from the same ledger. (A finding closed since the settle has no `pending` left. One closed between the message and the ack was sent and stays closed.)
 const PENDING_ROWS = `import json, sys
 sys.path.insert(0, sys.argv[1])
 import standing
@@ -101,8 +101,8 @@ export function findingsMessage(send: LedgerRow[], checkText: string, notRead: s
 async function settledReport(skill: string, runId: string, checkText: string): Promise<string> {
   const dir = path.join(skillStateDir(skill), "standing");
   const ledgerFile = path.join(dir, "open.tsv");
-  // -B: no compiled file is left in the skill's folder.
-  const r = await runCommandResult(pythonBin(), ["-I", "-B", "-c", PENDING_ROWS, path.join(stewardSkillsDir(), skill, "scripts"), runId], { timeout: 120_000, env: { ...process.env, PATH: checkPath() } });
+  // -B: no compiled file is left in the skill's folder. No output cap: the list is as long as the backlog, and a run that fails on a long one leaves it longer.
+  const r = await runCommandResult(pythonBin(), ["-I", "-B", "-c", PENDING_ROWS, path.join(stewardSkillsDir(), skill, "scripts"), runId], { timeout: 120_000, maxBuffer: Infinity, env: { ...process.env, PATH: checkPath() } });
   if (r.code !== 0) throw new Error(lastLineOf(r.stderr) || `the ledger reader exited ${r.code}`);
   const { settled, rows } = JSON.parse(r.stdout);
   if (settled !== runId) throw new Error(`${ledgerFile} was not last settled by run ${runId}`);

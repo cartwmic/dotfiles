@@ -441,26 +441,34 @@ for (const first of ['HEALTHY', '']) {
   r = await runAsync(NAME, {});
   same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], `settled after ${JSON.stringify(first)}: the report is sent`);
 }
-// several rows: each one is in the message, with the verdicts counted, a costly previous run named and what was not read. Left out: a finding closed since the settle, one already delivered, and those waiting
-// for another run, even one whose id begins or ends the same. The real ack then clears exactly the rows that were sent.
+// a ledger with rows, none of them waiting for this run: the all-clear. Closed since the settle, already delivered, or waiting for another run, even one whose id is a longer or shorter form of this one.
+const NOT_DUE = [{ ...ROW, id: 'CLOSED', state: 'declined', pending: '' }, { ...ROW, id: 'DELIVERED', pending: '' }, { ...ROW, id: 'OTHER', pending: '1797076814149' }, { ...ROW, id: 'LONGER', pending: 'RUNID7' }, { ...ROW, id: 'LONGER-AT-THE-START', pending: '7RUNID' }, { ...ROW, id: 'SHORTER', pending: '1' }];
+clearAll();
+setStanding(woke);
+setReport(NOT_DUE);
+script.reply = () => 'SETTLED';
+r = await runAsync(NAME, {});
+same([r.result.outcome, sends().length, ackCalls().length], ['healthy', 0, 0], 'no row waits for this run: nothing is sent');
+// several rows: each one is in the message, with the verdicts counted, a costly previous run named and what was not read. The rows that are not due are left out. The real ack then clears exactly the rows that were sent.
 clearAll();
 setStanding({ ...woke, text: woke.text.replace('1.5', '72') });
-setReport([ROW, { ...ROW, id: 'F20300103-2', first_seen: '2029-12-31', verdict: 'PARTIAL', target: 'the import job' }, { ...ROW, id: 'F20300103-3', target: 'the closed job', state: 'declined', pending: '' }, { ...ROW, id: 'DELIVERED', pending: '' }, { ...ROW, id: 'OTHER', pending: '1797076814149' }, { ...ROW, id: 'LONGER', pending: 'RUNID7' }, { ...ROW, id: 'SHORTER', pending: '7RUNID' }],
+setReport([ROW, { ...ROW, id: 'F20300103-2', first_seen: '2029-12-31', verdict: 'PARTIAL', target: 'the import job' }, ...NOT_DUE],
   { files: { 'runs/RUNID/NOT-READ.txt': 'one page: no access\n' } });
 script.reply = () => 'SETTLED';
 r = await runAsync(NAME, {});
 same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'two findings, one message');
 same(sentText(), `${HEADER}\n\nFindings: 2 (1 DROPPED, 1 PARTIAL). List price for everything on this machine during the previous run, an upper bound: $72.00, over $40. Not read: 1. Every open finding: ${ledgerFile}\n\n${ONE}\n\nF20300103-2 PARTIAL since 2029-12-31: the import job\nasked: move the export first\nfound: no such job\n\nNot read:\none page: no access`, 'exactly the rows waiting for this run');
-const waiting = () => fs.readFileSync(ledgerFile, 'utf8').trim().split('\n').slice(2).map((l) => l.split('\t')).filter((l) => l[5]).map((l) => l[0]);
-same(waiting(), ['OTHER', 'LONGER', 'SHORTER'], 'the ack cleared the rows that were sent and no other');
-// a message over the sender's 8,000 characters: the start is sent, with the total, and names a file that holds the exact whole
+const waiting = () => { const [, columns, ...rows] = fs.readFileSync(ledgerFile, 'utf8').trim().split('\n').map((l) => l.split('\t')); return rows.filter((l) => l[columns.indexOf('pending')]).map((l) => l[columns.indexOf('id')]); };
+same(waiting(), ['OTHER', 'LONGER', 'LONGER-AT-THE-START', 'SHORTER'], 'the ack cleared the rows that were sent and no other');
+// a message over the sender's 8,000 characters: the start is sent, with the total, and names a file that holds the exact whole. The rows alone are over the 8 MB at which the output of other commands is cut off
 clearAll();
 setStanding(woke);
-const many = Array.from({ length: 200 }, (_, i) => ({ ...ROW, id: `F20300103-${i + 1}` }));
+const many = Array.from({ length: 60_000 }, (_, i) => ({ ...ROW, id: `F20300103-${i + 1}` }));
+if (JSON.stringify(many).length <= 8 * 1024 * 1024) fail('the list must be over 8 MB');
 setReport(many);
 r = await runAsync(NAME, {});
 same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'a long report is one message');
-const whole = `${HEADER}\n\nFindings: 200 (200 DROPPED). List price for everything on this machine during the previous run, an upper bound: $1.50. Not read: 0. Every open finding: ${ledgerFile}\n\n${many.map((x) => ONE.replace('F20300103-1', x.id)).join('\n\n')}`;
+const whole = `${HEADER}\n\nFindings: 60000 (60000 DROPPED). List price for everything on this machine during the previous run, an upper bound: $1.50. Not read: 0. Every open finding: ${ledgerFile}\n\n${many.map((x) => ONE.replace('F20300103-1', x.id)).join('\n\n')}`;
 const [, start, length, savedAs] = /^([\s\S]*)\n\[cut: (\d+) characters; full text at (.+)\]$/.exec(sentText()) ?? [];
 same([sentText().split('\n')[2], Number(length)], [whole.split('\n')[2], whole.length], 'the total line is whole, and the cut line gives the full length');
 if (!start || !whole.startsWith(start)) fail(`the start of the exact text is sent, then the cut line: ${sentText().slice(-300)}`);
@@ -484,8 +492,12 @@ for (const [damage, why] of [
   [[['run_id=RUNID', 'run_id=1']], /was not last settled by run \d+/],
   [[['run_id=RUNID', 'run_id=RUNID7']], /was not last settled by run \d+/],
   [[['\tlast_sent\t', '\tlast_senX\t']], /open\.tsv is not a ledger/],
+  [[['^.*$', '']], /open\.tsv is not a ledger/],
+  [[['\n.*', '\n']], /open\.tsv is not a ledger/],
+  [[['\tpending\t', '\t']], /open\.tsv is not a ledger/],
   [[['window_end=2030-01-02T00:00:00.000Z', 'window_end=x']], /a window time must read/],
   [[['\tno such job\t', '\t']], /open\.tsv line 3: 18 columns, want 19/],
+  [[['\tno such job\t', '\tno such job\tmore\t']], /open\.tsv line 3: 20 columns, want 19/],
 ]) {
   clearAll();
   setStanding(woke);
