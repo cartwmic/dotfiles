@@ -145,12 +145,12 @@ class Callers(Home):
             with self.subTest(app=app):
                 self.assertEqual(self.answers(self.thread("b-" + app, "Seat: Builder"), READS + WRITES, app), {""})
 
-    def test_two_rows_with_the_scouts_model(self):
+    def test_two_rows_with_the_model_of_reading_helpers(self):
         self.models(builder=SCOUT_MODEL)
         self.assertEqual(self.ask(self.thread("named", "Seat: Builder", SCOUT_MODEL), "Write", {})[0], "")
         said, why = self.ask(self.thread("unnamed", "Build it.", SCOUT_MODEL), "Write", {})
         self.assertEqual(said, "deny")
-        self.assertIn("names its seat on the first line, for example `Seat: Builder`", why)
+        self.assertIn("says what it is on the first line, for example `Seat: Builder`", why)
 
     def test_the_answer_of_the_first_call_stays(self):
         self.thread("scout", "Seat: Scout")
@@ -203,7 +203,7 @@ class HomelabChat(Home):
 
 
 class Relay(Home):
-    """The pod's notice relay: agent-made, on the small model, and its first message names no seat."""
+    """The pod's notice relay: agent-made, on the small model, and its first message has no `Seat:` line."""
     SEND = ("mcp__t3-code__t3_thread_send", {"threadId": "x", "message": "y"})
 
     def relay_file(self, *lines):
@@ -321,7 +321,7 @@ class StopWithRunningJobs(Home):
         done = self.run_command(self.stop, "t", "{}")
         return done.returncode, "job-1" in done.stderr
 
-    def test_a_builder_is_held(self):
+    def test_a_building_helper_is_held(self):
         self.assertEqual(self.stops("Seat: Builder · a model\nDo this."), (2, True))
 
     def test_a_lead_ends(self):
@@ -330,7 +330,7 @@ class StopWithRunningJobs(Home):
     def test_a_brief_that_names_no_seat_ends(self):
         self.assertEqual(self.stops("Do this."), (0, False))
 
-    def test_a_builder_whose_record_cannot_be_read_ends(self):
+    def test_a_building_helper_whose_record_cannot_be_read_ends(self):
         self.hide_record()
         self.assertEqual(self.run_command(self.stop, "t", "{}").returncode, 0)
 

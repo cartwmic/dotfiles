@@ -27,7 +27,7 @@ With --open-prs, when the pins are behind the host, it opens one PR per repo tha
 --dry-run prints each diff and PR body and pushes and opens nothing. Each PR is made in a fresh worktree of origin/main, so a dirty checkout is not touched. The PR description says what changes, why, how it was checked and the risk. The design-principles table
 and the Decisions line go in each PR's agent record (`pr-record path REPO#N`, the budget-steward PR included), which the merge checks read; a dry run prints the record too.
 
-This machine runs a new T3 before the servers do, so each run also checks that the limits on scheduled jobs, scouts and the homelab chat can still read T3's record
+This machine runs a new T3 before the servers do, so each run also checks that the limits on scheduled jobs, reading helpers and the homelab chat can still read T3's record
 (caller_limits.py --check-record). When they cannot, it stops with exit 3 and opens no PR.
 
 With --notify, drift (and a source that cannot be read) is also posted once a day to the coordinator inbox (source t3-pin-drift) when COORDINATOR_STATE_DIR or --coordinator-state names its folder; with none it says nothing was posted (no default folder).
@@ -119,7 +119,7 @@ def read_host():
 
 
 def check_record():
-    """The limits on scheduled jobs, scouts and the homelab chat read T3's own record (hooks/caller_limits.py). A T3 whose record they cannot read does not go to the servers."""
+    """The limits on scheduled jobs, reading helpers and the homelab chat read T3's own record (hooks/caller_limits.py). A T3 whose record they cannot read does not go to the servers."""
     done = run([sys.executable, "-I", Path.home() / ".local/share/agent-harness/hooks/caller_limits.py", "--check-record"], check=False)
     if done.returncode != 0:
         raise Stop(EXIT_NOT_READ, done.stderr.strip()[:300])

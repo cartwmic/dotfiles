@@ -2,7 +2,7 @@
 
     caller_limits.py --harness claude|antigravity   before every tool call (PreToolUse); the call is on stdin
     caller_limits.py --remind                       after a thread's history was shortened (SessionStart, `compact`): prints its role lines
-    caller_limits.py --is-builder                  exit 0 when the thread's first message names the Builder seat: only then does the Stop hook hold it while its jobs run
+    caller_limits.py --is-building-helper          exit 0 when the thread's first message has the line `Seat: Builder`: only then does the Stop hook hold it while its jobs run
     caller_limits.py --check-record                 can this T3 version's record still be read? Exit 1 and the reason when not (t3_pin_check.py runs it)
 
 T3 puts the thread's id in T3CODE_THREAD_ID; a helper inside the session and a `claude -p` it starts carry the same id, so they have the same limits.
@@ -10,7 +10,7 @@ A session T3 did not start is not limited. The callers:
   homelab-chat  a thread of the homelab chat's own T3 project. It may make the calls homelab_chat_allowlist.py allows. Its project ids are in HOMELAB_FILE, on the
                 machine that runs the chat. T3 runs these threads in approval-required mode, so a call that passes is answered with an explicit allow.
   read-only     a scheduled job (`run-steward` of stewards.ts) that is not in `lead_jobs` of seats.json; a thread whose brief says `Seat: Scout`; a thread an agent or a
-                workflow made that runs the Scout row's model and names no other seat. It may use READ_ONLY_TOOLS. The shell is one of them, so this stops the
+                workflow made that runs the model of reading helpers (`scout` in seat-models.json) and has no other `Seat:` line. It may use READ_ONLY_TOOLS. The shell is one of them, so this stops the
                 writing tools, not every write.
   normal        everybody else. The check says nothing. A helper T3 shows as a thread of its own has its parent's answer. The notice relay (RELAY_FILE,
                 docs/container-mode.md) is normal by its id alone, read at every call, so that notices still go out when the record cannot be read.
@@ -43,7 +43,7 @@ ANTIGRAVITY_TOOLS = {"view_file": "Read", "list_dir": "Glob", "find_by_name": "G
 SCOUT = re.compile(r"seat\s*:[\s*_`]*scout", re.I)
 BRIEF_TOP = 600  # T3 can put words of its own before a brief
 MORE_SEATS = {"computer", "main", "reviewers"}  # seats thread_seats.py has no word for
-FIX = "If this thread has to change things, start a new one whose brief names its seat on the first line, for example `Seat: Builder`."
+FIX = "If this thread has to change things, start a new one whose brief says what it is on the first line, for example `Seat: Builder`."
 
 
 def load(name, folder=HERE):
@@ -211,7 +211,7 @@ def refusal(kind, call):
         return ("T3's record does not say which thread this is, so no tool runs on this machine until it does. Stop and tell your lead: "
                 "the reason is in ~/.local/state/agent-harness/guard.jsonl (record-unreadable).")
     if kind == READ_ONLY:
-        return None if tool in READ_ONLY_TOOLS else "%s is not on the list of a read-only thread (a Scout, or a scheduled job that reads). Put what you found in your last message. %s" % (tool, FIX)
+        return None if tool in READ_ONLY_TOOLS else "%s is not on the list of a read-only thread (a reading helper, or a scheduled job that reads). Put what you found in your last message. %s" % (tool, FIX)
     chat = load("homelab_chat_allowlist")
     try:
         chat.decide(call)
@@ -294,7 +294,7 @@ def main(argv):
             except Exception as err:
                 log("no-reminder", thread=thread_id, reason=type(err).__name__)
         return 0
-    if argv == ["--is-builder"]:
+    if argv == ["--is-building-helper"]:
         try:
             return int(role(thread_id)[1] != "builder")
         except Exception:

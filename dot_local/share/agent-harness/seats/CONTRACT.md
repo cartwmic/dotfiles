@@ -55,7 +55,7 @@ jobs stop hook. Homelab chat keeps its own allowlist. Lead turn-end runs
 from the global settings.
 
 `lead_jobs` names the scheduled jobs that run as a lead. `stewards.ts` runs every other
-job as a read-only scout, and `hooks/caller_limits.py` refuses it the writing tools.
+job as a read-only helper, and `hooks/caller_limits.py` refuses it the writing tools.
 
 Pi reads its profile defaults from `pi_settings_desired`. Its work model
 settings remain profile-specific. T3 settings and picker preferences share

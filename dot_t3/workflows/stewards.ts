@@ -437,7 +437,7 @@ const STEWARDS: StewardSpec[] = [
     project: SCRATCH_PROJECT,
     task:
       "Daily board hygiene on GitHub and Plane: stale PRs and issues, items with no owner or no next step, and drift between a PR and its issue. Before you list a GitHub issue, or a Plane item that mirrors one, read the issue's GitHub label names; if it is labelled parked, do not list it until the label is removed. " +
-      `Read-only: change nothing. List each item with its link. ${REPLY_RULE}`,
+      `${SCOUT_RULE} Your own notes are the one exception: save today's as \`hygiene-<date>/findings.md\` in your working folder, with the shell (you have no file tool), and read the last one first. List each item with its link. ${REPLY_RULE}`,
   },
   {
     name: "steward-board-gaps",
@@ -623,7 +623,7 @@ for (const spec of STEWARDS) {
             const seatEntry = loadSeatModels()[seat];
             // The check that keeps a job read-only (hooks/caller_limits.py) runs in these two apps only.
             if (seat === "scout" && !["claude", "antigravity"].includes(harnessOfInstance(seatEntry.instanceId) ?? "")) {
-              throw new Error(`the scout row points to ${seatEntry.instanceId}, where nothing keeps a read-only job read-only: use a Claude or Antigravity instance`);
+              throw new Error(`the model row for read-only jobs (scout) points to ${seatEntry.instanceId}, where nothing keeps a read-only job read-only: use a Claude or Antigravity instance`);
             }
             const rawId = readStewardThreads()[spec.threadKey];
             const threadId = typeof rawId === "string" ? rawId.trim() : "";
