@@ -169,18 +169,23 @@ oneCard('a stop before the card', await scan(), 'run change f0e1d2c3 is failed')
 await quiet('after the card');
 """)
 
-    def test_a_scan_that_stops_after_a_first_liveness_notice_does_not_tell_it_again(self):
-        scenario("lost-first-liveness", r"""
+    def test_a_scan_that_stops_after_saving_a_first_liveness_notice_tells_it_again_only_if_it_was_not_sent(self):
+        for name, mode in (("sent", "ok"), ("not-sent", "fail")):
+            with self.subTest(name):
+                scenario("lost-first-liveness-" + name, r"""
 idleOwner('thing-one');
+setSendMode('MODE');
 // Every state file the scan leaves, in order: the first with a delivery record is the one written right after the send.
 const written = [], rename = fs.renameSync;
 fs.renameSync = (from, to) => { rename(from, to); if (to === stateFile) written.push(fs.readFileSync(stateFile, 'utf8')); };
-oneMessage('the first notice', await scan(), 'thing-one');
+has('the first notice', (await scan()).messages.join(), 'thing-one');
 fs.renameSync = rename;
+setSendMode('ok');
 same(written.length > 1, true, 'the scan writes again after the send');
 fs.writeFileSync(stateFile, written.find(text => JSON.parse(text).deliveries.length > 0));
-await quiet('a stop just after the send', 1);
-""")
+if ('MODE' === 'ok') await quiet('a stop just after the message was saved', 1);
+else oneMessage('a stop just after the failed send was saved', await scan(), 'thing-one');
+""".replace("MODE", mode))
 
     def test_a_failure_is_known_by_what_it_is(self):
         scenario("failure-key", r"""

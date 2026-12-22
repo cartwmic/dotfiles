@@ -1986,7 +1986,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
         // One Coordinator notice per scan for the new or changed flags, each named with its reason. Each was marked when attempted (ledgerLiveness), so an unchanged tick sends nothing.
         if (live.fresh.length > 0) {
           const lines = live.fresh.map((id) => `- ${id}: ${freshWhy.get(id) ?? ""}`);
-          // Saved with the delivery record, so a scan that stops after the send does not tell the same flags again as a second first notice.
+          // Saved with the delivery record, so a scan that stops after that write does not tell the same flags again as a second first notice. A stop before it, during the send or its read-back, still does.
           const told = (saved: Alerted) => {
             for (const id of live.fresh) {
               saved.liveness[id] = alerted.liveness[id];
