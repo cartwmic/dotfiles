@@ -440,7 +440,7 @@ class PlanRecordOnTheCard(Base):
 
     def sent(self):
         call, = self.t3_calls()
-        return json.loads(call["argv"][7])
+        return json.loads(call["argv"][call["argv"].index("--input") + 1])
 
     def refused(self, card, *said, **fields):
         """No card opens, and whatever the reason the message says both ways to pass."""
@@ -508,21 +508,36 @@ class PlanRecordOnTheCard(Base):
         """The rule on its own, one trigger at a time: no other field of these cards could ask for a record."""
         needs = needs_plan_record()
         page = {"url": "https://shartifacts.example.test/a/abc"}
-        for card in ({"decision": "Should we proceed with the migration plan?"}, {"decision": "Shall we run with the new design?"}, {"decision": "Is the proposal good?"},
-                     {"decision": "Here is the roadmap."}, {"decision": "Blueprints: which one?"}, {"decision": "Merge PR 12? It is step 3 of the plan."},
+        for card in (*({"decision": "Should we %s the migration plan?" % words} for words in ("proceed with", "start", "begin", "build", "carry out", "run with", "move ahead with", "implement")),
+                     {"decision": "Is the proposal good enough to approve?"}, {"decision": "Here is the roadmap. Sign off?"}, {"decision": "Blueprints: which one do we go with?"},
                      *({"recommendation": "%s the plan." % word} for word in ("Approve", "Sign off", "Accept", "Adopt", "Agree to", "Endorse", "Go ahead with", "Proceed with", "Confirm")),
                      {"choices": ["approve_plan"]}, {"choices": ["later", {"value": "a", "description": "Approve the design"}]},
                      {"choices": [{"id": "a", "label": "Approve"}], "links": [{**page, "label": "Plan and findings"}]}):
             with self.subTest(needs=card):
                 self.assertTrue(needs(card))
-        for card in ({}, {"decision": "Approve buying the disk?", "recommendation": "Approve.", "choices": ["approve"], "links": [{**page, "label": "Price comparison"}]},
+        for card in ({"decision": "Merge PR 12? It is step 3 of the plan."}, {"decision": "The signed-off plan has a typo. Fix it now or later?"}, {"decision": "Which design is on the page?"},
+                     {}, {"decision": "Approve buying the disk?", "recommendation": "Approve.", "choices": ["approve"], "links": [{**page, "label": "Price comparison"}]},
                      {"decision": "Approve the wording of the design-principles rule?"}, {"decision": "The run stopped at explore-and-plan. Resume?"}, {"decision": "Is it planned?"},
                      {"recommendation": "Approve. The plan stays as it is."}, {"choices": ["merge"], "links": [{**page, "label": "Plan"}]}, {"choices": ["approve"], "links": [page, "x"]},
                      {"choices": [{"label": "later"}, {"value": None}]}, {"decision": None, "choices": None, "links": None}):
             with self.subTest(free=card):
                 self.assertFalse(needs(card))
 
-    def test_the_choice_words_do_not_matter_when_the_question_names_a_plan(self):
+    def test_every_way_the_old_cards_asked_for_approval_of_a_plan_still_needs_a_record(self):
+        """56 of 212 old cards asked for approval of a plan or design. Each row stands for the old cards that used these words: how many, and made-up text."""
+        rows = ((28 + 4, "Approve the plan for the shop?"), (5, "Do you adopt this design? Your approval starts the work."), (2, "Approve the plan? Approval covers step 1."),
+                (2, "Sign off the plan? One sign-off covers both pages."), (1, "Approve the plan and adopt its rules?"), (1, "The design and the plan are ready. Approve, so the build can start after sign-off?"),
+                (1, "The design is ready. Approve it, and go ahead with the build?"), (1, "Approve the design?"), (1, "Sign off the plan and its design?"), (1, "Sign off, then build the design?"),
+                (1, "Sign off and build? The design had its last sign-off round."), (1, "The design and plan wait for approval. Approve?"), (1, "Approve and implement the blueprint? Approval covers the design."),
+                (1, "Plan and design: waive the last round, give approval and build?"), (1, "Give approval, waive the last round and build the plan? The waiver covers the design."), (1, "Accept the plan and design? To approve is a sign-off."))
+        elsewhere = ((2, {"decision": "Approve? Your approval covers all three.", "recommendation": "Approve the plan."}),
+                     (1, {"decision": "Approve?", "choices": ["approve"], "links": [{"label": "The plan", "url": "https://shartifacts.example.test/a/abc"}]}))
+        self.assertEqual(sum(count for count, _ in rows + elsewhere), 56)
+        for _, card in [(count, {"decision": question}) for count, question in rows] + list(elsewhere):
+            with self.subTest(card=card):
+                self.assertTrue(needs_plan_record()(card))
+
+    def test_the_choice_words_do_not_matter_when_the_question_asks_for_a_plan(self):
         for choices in (["yes", "no"], [{"value": "start", "description": "Yes, start now"}, {"value": "revise"}], []):
             with self.subTest(choices=choices):
                 self.refused({**PAYLOAD, "decision": "Start implementing this plan?", "recommendation": "", "choices": choices, "links": []}, "planRecord")
@@ -581,18 +596,51 @@ class PlanRecordOnTheCard(Base):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(self.sent()["recommendation"], "approve (Not a plan, so it has no plan record: a purchase)")
 
-    def test_a_pull_request_intent_card_opens_with_no_plan_record(self):
-        """`change intent --ask` starts its card itself, for a design that was reviewed too: nothing new is asked of it."""
-        intent = self.tmp / "intent.json"
-        intent.write_text(json.dumps({"repo": "octo/shop", "source": "message-1", "lines": ["1. Keep it small."], "exclusions": [], "plane": "Plane: SHOP-7",
-                                      "examples": ["You open the shop page and it loads in one screen."], "design": "design: reviewed abc", "exceptions": []}), encoding="utf-8")
+    def request(self, design="design: reviewed plan-1", **fields):
+        """Run `change intent --ask` on a request in its own folder: (the finished command, the file, its text before)."""
+        path = self.tmp / "request" / "intent.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({"repo": "octo/shop", "source": "message-1", "lines": ["1. Keep it small."], "exclusions": [], "plane": "Plane: SHOP-7", "design": design,
+                                    "exceptions": [], "examples": ["You open the shop page and it loads in one screen."], **fields}), encoding="utf-8")
+        before = path.read_text(encoding="utf-8")
         env = {**self.env, **self.replies(json.dumps({"runId": "card-1"})), "PATH": f"{self.tmp}{os.pathsep}{os.environ['PATH']}"}
-        r = subprocess.run(["node", str(CHANGE), "intent", str(intent), "--ask"], capture_output=True, text=True, env=env, timeout=120)
+        return subprocess.run(["node", str(CHANGE), "intent", str(path), "--ask"], capture_output=True, text=True, env=env, timeout=120), path, before
+
+    CHECK_LINES = "Check the numbered lines and exclusions against the original request."
+
+    def test_a_request_with_a_reviewed_design_shows_its_plan_record_on_the_card(self):
+        record = fx.record(self.tmp / "plan")
+        hashes = set()
+        for given in (str(record), "../plan/record.json"):
+            with self.subTest(given=given):
+                self.calls.unlink(missing_ok=True)
+                r, path, _ = self.request(planRecord=given)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(self.sent()["recommendation"], self.CHECK_LINES + " (" + fx.SUMMARY + ")")
+                self.assertNotIn("planRecord", self.sent()["decision"], "the approved text is the request alone")
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual((saved["card"], saved["planRecord"]), ("card-1", given))
+                hashes.add(saved["sha256"])
+        self.assertEqual(len(hashes), 1, "the record is not part of the hash, so approved requests keep theirs")
+        self.assertEqual([(c["outcome"], c["caller"].partition(":")[0]) for c in self.checks()], [("ok", "change-intent")] * 2)
+
+    def test_a_request_with_a_reviewed_design_opens_no_card_without_a_record_that_passes(self):
+        silent = str(fx.record(self.tmp / "silent", messages={fx.COLOUR: "out: Something private", fx.THANKS: "no ask: x"}))
+        for given, said in (({}, "needs a plan record"), ({"planRecord": " "}, "needs a plan record"), ({"planRecord": "not a plan: a purchase"}, "the record cannot be read"),
+                            ({"planRecord": "gone.json"}, "the record cannot be read"), ({"planRecord": silent}, "no answer for owner message " + fx.MOVE)):
+            with self.subTest(given=given):
+                r, path, before = self.request(**given)
+                self.assertEqual((r.returncode, self.t3_calls()), (1, []), r.stdout)
+                self.assertIn(said, r.stderr)
+                self.assertIn('Put "planRecord": "<path of the record>" in', r.stderr)
+                self.assertEqual(path.read_text(encoding="utf-8"), before)
+        self.assertIn("Something private", r.stderr)
+        self.assertNotIn("Something private", (Path(self.env["XDG_STATE_HOME"]) / "coordinator/actions.jsonl").read_text(encoding="utf-8"))
+
+    def test_a_request_with_a_skipped_design_opens_as_before(self):
+        r, _, _ = self.request("design: skipped A revert undoes it.")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("Card: card-1", r.stdout)
-        call, = self.t3_calls()
-        self.assertEqual(call["argv"][:3], ["workflow", "start", "decision"])
-        self.assertEqual((self.checks(), self.records()), ([], []))
+        self.assertEqual((self.sent()["recommendation"], self.checks()), (self.CHECK_LINES, []))
 
 
 class Digest(Base):

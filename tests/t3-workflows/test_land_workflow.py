@@ -93,7 +93,7 @@ const saveRecord=r=>{
 };
 const recordDir=pr=>path.join(tmpState,'coordinator/reviews',repo.replace('/','-')+'-'+pr);
 const record={repo,source:'owner-1',lines:['1. Keep spaces exactly.','2. Include the second file.'],exclusions:['No renames.'],
-  plane:'Plane: AGENT-467',design:'design: reviewed design-1',exceptions:[],card:'card'};
+  plane:'Plane: AGENT-467',design:'design: skipped A revert undoes it.',exceptions:[],card:'card'};
 record.sha256=hashIntent(record);
 function decision(id, request, choice, message, reason='', evidence={}) {
  const result = {key:request.key,outcome:'answered',choice};
