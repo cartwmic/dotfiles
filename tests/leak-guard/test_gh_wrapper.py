@@ -690,6 +690,12 @@ class WrapperApi(Decisions):
         # a guarded checkout or GH_REPO is a target too, whatever the endpoint says
         self.assertEqual(self.decide("api", "repos/someone/other/issues/1/comments", "-f", "body=" + PLANTED)[0], "api")
 
+    def test_a_write_whose_address_cannot_be_read_is_checked_and_a_clean_one_runs(self):
+        self.assertBlocked(self.gh("api", "repos/x", "-f", "description=" + PLANTED, cwd=self.other_cwd), "field 1:1: term 1")
+        self.assertEqual([(r["command"], r["verdict"]) for r in self.gh_log()], [("api", "block")])
+        clean = ["api", "repos/x", "-f", "description=" + CLEAN]
+        self.assertRan(self.gh(*clean, cwd=self.other_cwd), *clean)
+
     def test_an_uploads_host_url_names_the_repository_and_a_numeric_repository_id_is_refused_for_a_write(self):
         name, texts = self.decide("api", "https://uploads.github.com/%s/releases/1/assets" % self.EP.split("/issues")[0], "-f", "body=" + PLANTED)
         self.assertEqual(name, "api")
@@ -920,6 +926,17 @@ class WrapperUnrecognised(Decisions):
         self.assertEqual(self.decide("pr", "-t", "view", "create", "-b", "SECRET", repo="someone/other"), ("", None))      # nothing guarded: gh runs as typed
         self.assertEqual(self.decide("pr", "--help"), ("", None))
         self.assertEqual(self.decide("pr", "create", "-b", "x", "-t", "y")[0], "pr create")                                # the subcommand first: no doubt
+
+    def test_a_verb_that_cannot_be_told_is_refused_logged_and_can_be_overridden_once(self):
+        args = ["pr", "", "comment", "--body", PLANTED]
+        done = self.gh(*args)
+        self.assertBlocked(done, "Put the command words first, right after `gh`")
+        self.assertNotIn("fooco", done.stderr)
+        self.assertEqual([(r["command"], r["verdict"], r["layer"]) for r in self.gh_log()], [("pr", "block", "wrapper")])
+        self.assertRan(self.gh(*args, env={"LEAK_GUARD_SKIP": "ask 3: test reason"}), *args)
+        self.assertEqual([(r["verdict"], r["layer"]) for r in self.gh_log()], [("block", "wrapper"), ("skip", "override")])
+        self.reset()
+        self.assertRan(self.gh(*args, cwd=self.other_cwd), *args)
 
     @pruned
     def test_an_unknown_write_subcommand_is_not_taken_for_a_read_because_a_later_argument_is_a_read_verb(self):
