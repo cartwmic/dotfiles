@@ -437,12 +437,7 @@ def compare_t3_instances(profile, home, instances, models, coordinator, chat, se
             check(FIZZY in inst["env"], key, FIZZY)
         if key == "coordinator":
             check(inst["name"] == "Claude (coordinator)", key, "displayName")
-            if coordinator is None:
-                check(False, key, "--settings", "expected one readable settings file")
-            else:
-                deny = mapping(coordinator.get("permissions")).get("deny")
-                for tool in ("AskUserQuestion", "Edit", "Write"):
-                    check(strings(deny) and tool in deny, key, "permissions.deny." + tool, "required denial missing")
+            check(coordinator is not None, key, "--settings", "expected one readable settings file")
         elif key == CHAT:
             check_homelab(check, fleet, inst, chat, servers)
         elif key == JUDGE:

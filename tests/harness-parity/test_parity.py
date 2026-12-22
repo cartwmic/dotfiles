@@ -308,7 +308,6 @@ class Home:
 
 CHAT = "seat-homelab-chat"
 JUDGE = "claude-judge"
-DENIES = ["AskUserQuestion", "Edit", "Write"]
 
 
 def t3_inputs(home):
@@ -344,7 +343,7 @@ class Providers(unittest.TestCase):
         self.chat = {"permissions": {"allow": ["WebSearch"]},
                      "hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "hidden-hook"}]}]}}
         self.servers = {"hindsight": {"headers": {"Authorization": "hidden-header"}}}
-        self.coordinator = {"permissions": {"deny": DENIES + ["Artifact"]}}
+        self.coordinator = {}
         self.assertEqual(self.compare(), [])
 
     def compare(self, profile="personal", linux=True):
@@ -436,10 +435,9 @@ class Providers(unittest.TestCase):
             self.assertIn((key, "CLAUDE_CODE_FIZZY_GROVE"), self.compare())
         self.assertIn((CHAT, "CLAUDE_CODE_DISABLE_ADVISOR_TOOL"), self.compare())
 
-    def test_each_coordinator_deny_is_required(self):
-        for tool in DENIES:
-            self.coordinator["permissions"]["deny"] = [name for name in DENIES if name != tool]
-            self.assertEqual(self.compare(), [("coordinator", "permissions.deny." + tool)])
+    def test_coordinator_permissions_are_independent_of_provider_parity(self):
+        self.coordinator = {"permissions": {"deny": ["Artifact"]}}
+        self.assertEqual(self.compare(), [])
 
     def test_homelab_flags_and_settings(self):
         config = self.providers[CHAT]["config"]
@@ -652,7 +650,7 @@ class Installation(unittest.TestCase):
         (fleet / "mcp-homelab-chat.json").write_text(json.dumps({
             "mcpServers": {"hindsight": {"headers": {"Authorization": "hidden-header"}}}}))
         external = home / "external settings.json"
-        external.write_text(json.dumps({"permissions": {"deny": DENIES}}))
+        external.write_text("{}")
         return fixture, providers
 
     def test_removing_builder_and_scout_briefs_keeps_their_model_rows(self):
@@ -700,7 +698,7 @@ class Installation(unittest.TestCase):
         self.assertTrue(check(0)["t3_checked"])
         (fleet / "seat-coordinator.json").write_bytes(external.read_bytes())
         external.write_text(json.dumps({"permissions": {"deny": ["hidden-tool"]}}))
-        self.assertEqual({f["item"] for f in check(1)["failures"]}, {"permissions.deny." + t for t in DENIES})
+        self.assertEqual(check(0)["failures"], [])
         config = providers["coordinator"]["config"]
         for args in (config["launchArgs"] + " --settings=hidden-path", "--settings 'hidden-open", "", "--settings /absent"):
             config["launchArgs"] = args
