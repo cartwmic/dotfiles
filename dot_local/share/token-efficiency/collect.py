@@ -55,13 +55,13 @@ def add_workers_argument(ap):
 
 
 def log_action(state_dir, record):
-    """One JSON line per run in state_dir/log.jsonl: what ran, how it ended. A failure to write it is ignored."""
+    """One JSON line per run in state_dir/log.jsonl: what ran, how it ended. A failure to write it is printed as an error and does not stop the run."""
     try:
         os.makedirs(state_dir, exist_ok=True)
         with open(os.path.join(state_dir, 'log.jsonl'), 'a') as fh:
             fh.write(json.dumps(record) + '\n')
-    except OSError:
-        pass
+    except OSError as e:
+        print('ERROR: this run is not in the log: %s' % e, file=sys.stderr)
 
 
 def text_of(content):

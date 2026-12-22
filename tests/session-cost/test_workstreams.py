@@ -178,11 +178,15 @@ class WorkstreamsTest(unittest.TestCase):
         self.assertAlmostEqual(rec["list_usd"], 14.30)
         self.assertAlmostEqual(rec["unmapped_share"], 0.60 / 14.30, places=3)
 
-    def test_old_data_prints_exactly_one_stale_line_and_the_log_says_so(self):   # the fixture's requests are from November 2026; this command's clock is the real one
-        r = run([*self.args, "--no-collect"], self.home)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(len([line for line in r.stdout.splitlines() if line.startswith("STALE: ")]), 1)
-        self.assertIs(json.loads((self.home / ".local/state/token-efficiency/log.jsonl").read_text().splitlines()[-1])["stale"], True)
+    def test_old_data_prints_exactly_one_stale_line_and_the_log_says_so_with_and_without_collecting(self):   # the fixture's requests are from November 2026; this command's clock is the real one
+        for result, collected in ((self.result, True), (run([*self.args, "--no-collect"], self.home), False)):
+            self.assertEqual(result.returncode, 0, result.stderr)
+            stale = [line for line in result.stdout.splitlines() if line.startswith("STALE: ")]
+            self.assertEqual(len(stale), 1)
+            self.assertRegex(stale[0], r"^STALE: the usage data is \d+ days old \(newest request 2026-11-15T10:00Z")
+            lines = (self.home / ".local/state/token-efficiency/log.jsonl").read_text().splitlines()
+            row = next(r for r in map(json.loads, lines) if r["action"] == "workstreams" and r["outcome"] == "ok" and r["collected"] is collected)
+            self.assertEqual((row["stale"], row["db"]), (True, str(self.home / ".local/state/token-efficiency/usage.sqlite")))
 
     def test_a_missing_database_fails_the_run_and_the_log_says_so(self):
         r = run(self.args[:-2] + ["--ledger", str(self.tmp / "nope.sqlite"), "--no-collect"], self.home)

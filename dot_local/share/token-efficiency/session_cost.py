@@ -126,7 +126,7 @@ def build_report(db_path, now, days=7, since=None, until=None):
     files = load_files(db)
     start_ok = iso(parse_ts(COMPLETE_FROM))
     if since:
-        spans = [('window', since, until or iso(now))]
+        spans = [('window', when(since), when(until) if until else iso(now))]
     else:
         spans = [('last %dd' % days, iso(now - timedelta(days=days)), iso(now)),
                  ('prior %dd' % days, iso(now - timedelta(days=2 * days)), iso(now - timedelta(days=days)))]
@@ -162,6 +162,7 @@ def render(rep):
            'Logs are complete from %s (first complete PST day: %s). Earlier logs are partial and are not counted.'
            % (short(rep['complete_from']), rep['first_complete_pst_day'])]
     out.append('Data collected: %s.' % rep['collected'])
+    out.append('Newest request: %s.' % (rep['newest_request'] or 'none'))   # stewards.ts reads this line
     out.append('')
     ws = rep['windows']
     for w in ws:
@@ -254,7 +255,7 @@ def workstreams_main(argv):
         error = str(e) if isinstance(e, SystemExit) else '%s: %s' % (type(e).__name__, e)
         raise
     finally:
-        record = dict(ts=iso(datetime.now(timezone.utc)), run=run_id, action='workstreams', outcome=outcome, collected=not a.no_collect,
+        record = dict(ts=iso(datetime.now(timezone.utc)), run=run_id, action='workstreams', outcome=outcome, db=a.db, collected=not a.no_collect,
                       seconds=round(time.time() - started, 1), asked_since=a.since, asked_until=a.until)
         if error:
             record['error'] = error
@@ -421,24 +422,32 @@ def main(argv=None):
     ap.add_argument('--snapshot', nargs='?', const=SNAPSHOT_DIR, default=None, metavar='DIR',
                     help='write today\'s snapshot JSON to DIR (default %s) instead of printing the table' % SNAPSHOT_DIR)
     a = ap.parse_args(argv)
-    if a.until and not a.since:
-        ap.error('--until needs --since')
-    now, started, outcome, stale, error = parse_ts(a.now) if a.now else datetime.now(timezone.utc), time.time(), 'failed', None, None
+    row = dict(run=os.urandom(6).hex(), action='report' if a.snapshot is None else 'snapshot', outcome='failed', db=a.db,
+               asked=dict(days=a.days, now=a.now, since=a.since, until=a.until))
+    started = time.time()
     try:
+        if a.until and not a.since:
+            row['error'] = '--until needs --since'
+            ap.error(row['error'])
+        now = parse_ts(a.now) if a.now else datetime.now(timezone.utc)
         if a.refresh:
             collect.main(os.path.dirname(os.path.abspath(a.db)), a.workers)
         if not os.path.exists(a.db):
             sys.exit('session-cost: no usage database at %s. Run collect.py (the daily timer does), or pass --refresh.' % a.db)
         rep = build_report(a.db, now, a.days, a.since, a.until)
-        stale = print_if_stale(rep, now)
-        print('wrote ' + write_snapshot(rep, a.snapshot) if a.snapshot else render(rep))
-        outcome = 'ok'
+        row.update(windows=[[w['since'], w['until']] for w in rep['windows']], stale=print_if_stale(rep, now))
+        if a.snapshot is None:
+            print(render(rep))
+        else:
+            row['output'] = a.snapshot   # the folder, until the file in it is written
+            row['output'] = write_snapshot(rep, a.snapshot)
+            print('wrote', row['output'])
+        row['outcome'] = 'ok'
     except BaseException as e:   # say why in the log, then let the failure go on as it was
-        error = '%s: %s' % (type(e).__name__, e)
+        row.setdefault('error', '%s: %s' % (type(e).__name__, e))
         raise
     finally:   # in this host's own log, never beside --db: that can be a copy of another host's folder
-        collect.log_action(collect.STATE_DIR, dict(ts=iso(datetime.now(timezone.utc)), run=os.urandom(6).hex(), action='snapshot' if a.snapshot else 'report', db=a.db, outcome=outcome,
-                                                   seconds=round(time.time() - started, 1), stale=stale, **({'error': error} if error else {})))
+        collect.log_action(collect.STATE_DIR, dict(ts=iso(datetime.now(timezone.utc)), **row, seconds=round(time.time() - started, 1)))
 
 
 if __name__ == '__main__':

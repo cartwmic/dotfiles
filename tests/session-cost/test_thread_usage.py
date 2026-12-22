@@ -15,6 +15,8 @@ Fixture (list prices from analyze.py RATES, worked by hand):
   X   claude, native id with no transcript file
   E   no provider row and no descendants: nothing to read
 """
+import contextlib
+import io
 import json
 import os
 import sqlite3
@@ -215,9 +217,10 @@ class SharedParserTest(unittest.TestCase):
             collect.log_action(d, {"x": 1})
             self.assertEqual(json.loads(Path(d, "log.jsonl").read_text()), {"x": 1})
 
-    def test_log_action_still_swallows_a_real_write_failure(self):
-        with tempfile.NamedTemporaryFile() as f:
+    def test_log_action_says_a_write_failed_and_does_not_stop_the_run(self):
+        with tempfile.NamedTemporaryFile() as f, contextlib.redirect_stderr(io.StringIO()) as err:
             collect.log_action(os.path.join(f.name, "sub"), {"x": 1})   # a file where a folder should be: no raise
+        self.assertRegex(err.getvalue(), "^ERROR: this run is not in the log: .*sub")
 
     def test_scan_takes_the_missing_cache_write_split_from_the_iterations(self):
         # the real shape: lump 4131, top-level split 3351 (1h) + 0 (5m); the other 780 (5m) sits in a later message iteration

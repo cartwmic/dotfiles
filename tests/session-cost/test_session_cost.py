@@ -169,13 +169,49 @@ class SessionCostTest(unittest.TestCase):
                 row = json.loads((self.db.parent / "log.jsonl").read_text().splitlines()[-1])
                 self.assertEqual((row["action"], row["outcome"], row["stale"]), (action, "ok", bool(want)))
 
-    def test_a_failed_report_or_snapshot_is_logged_with_the_reason(self):
-        for action, args in (("report", ["--db", str(self.tmp / "none.sqlite")]), ("snapshot", ["--snapshot", "/dev/null/x"])):
-            r = run([sys.executable, str(SHARE / "session_cost.py"), "--now", NOW, *args], self.home)
-            self.assertNotEqual(r.returncode, 0)
-            row = json.loads((self.db.parent / "log.jsonl").read_text().splitlines()[-1])
-            self.assertEqual((row["action"], row["outcome"]), (action, "failed"))
-            self.assertIn("none.sqlite" if action == "report" else "/dev/null", row["error"])
+    def last_row(self):
+        return json.loads((self.db.parent / "log.jsonl").read_text().splitlines()[-1])
+
+    def rows(self):
+        return len((self.db.parent / "log.jsonl").read_text().splitlines())
+
+    def test_every_failed_call_leaves_one_row_with_the_reason_and_what_was_asked(self):
+        for action, args, why in (
+            ("report", ["--now", NOW, "--db", str(self.tmp / "none.sqlite")], "none.sqlite"),
+            ("report", ["--now", "invalid"], "invalid"),
+            ("report", ["--until", NOW], "--until needs --since"),
+            ("report", ["--since", "soon"], "soon"),
+            ("snapshot", ["--now", NOW, "--snapshot", "/dev/null/x"], "/dev/null"),
+        ):
+            with self.subTest(args=args):
+                before = self.rows()
+                r = run([sys.executable, str(SHARE / "session_cost.py"), *args], self.home)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertEqual(self.rows(), before + 1)
+                row = self.last_row()
+                self.assertEqual((row["action"], row["outcome"]), (action, "failed"))
+                self.assertIn(why, row["error"])
+                for flag in ("now", "since", "until"):
+                    self.assertEqual(row["asked"][flag], args[args.index("--" + flag) + 1] if "--" + flag in args else None)
+
+    def test_a_row_carries_the_windows_and_where_the_snapshot_went(self):
+        d = self.snapshot(directory=self.tmp / "snaps-row")
+        row = self.last_row()
+        self.assertEqual(row["windows"], [["2026-11-13T00:00:00.000Z", "2026-11-20T00:00:00.000Z"], ["2026-11-06T00:00:00.000Z", "2026-11-13T00:00:00.000Z"]])
+        self.assertEqual(row["output"], str(next(d.glob("*.json"))))
+
+    def test_a_log_that_cannot_be_written_is_an_error_on_stderr_and_the_report_still_prints(self):
+        home = Path(tempfile.mkdtemp(dir=self.tmp))
+        (home / ".local/state").mkdir(parents=True)
+        (home / ".local/state/token-efficiency").write_text("a file where the folder should be")
+        r = run([sys.executable, str(SHARE / "session_cost.py"), "--now", NOW, "--db", str(self.db)], home)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("lead ", r.stdout)
+        self.assertRegex(r.stderr, "(?m)^ERROR: this run is not in the log: ")
+
+    def test_the_report_names_the_newest_request(self):   # the weekly token audit takes the age of its numbers from this line
+        r = run([sys.executable, str(SHARE / "session_cost.py"), "--now", NOW], self.home)
+        self.assertRegex(r.stdout, r"(?m)^Newest request: 2026-11-16T10:00:00(\.\d+)?Z\.$")
 
     def test_a_report_on_a_copied_database_logs_here_and_leaves_the_folder_of_the_copy_alone(self):
         copy = self.tmp / "copied/usage.sqlite"
