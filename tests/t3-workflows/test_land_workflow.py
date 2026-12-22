@@ -154,9 +154,9 @@ script.reply=(name,opts)=>{
  const thread=opts.thread?.threadId||'thr-'+(threadSeq+1);
  if(!again) assert.equal(opts.interactionMode,'plan',name);
  const seat=reviewers().find(item=>name==='review-'+item.name+(again?'-again':''));
- const said=says(seat.name,opts.brief,again);
+ const {fault='',...said}=says(seat.name,opts.brief,again); // fault steers the T3 stand-in and is no part of the answer
  event('agent',{id:curRunId,name,thread,turn:curRunId+name,
-  ...JSON.parse(command('python3',path.join(repoRoot,'tests/t3-workflows/land_backend.py'),seat.model,said.fault??''))});
+  ...JSON.parse(command('python3',path.join(repoRoot,'tests/t3-workflows/land_backend.py'),seat.model,fault))});
  const fixes=[...opts.brief.matchAll(/^(\d+-[a-z0-9-]+-\d+): /gm)].map(m=>m[1]);
  const keys=opts.brief.includes('This change was reviewed before')?fixes:R.lineKeys(record,principlesText);
  return {findings:[],rows:keys.map(key=>({key,checked:'read it'})),fits:true,fitsReason:'',...said};
