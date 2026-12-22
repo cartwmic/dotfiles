@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -102,6 +103,78 @@ function scanCandidates(now: number) {
   return scanSystem(now, watchdogPaths(), scanMain);
 }
 
+// A card's own missing receipt is diagnostic. Other missing receipts, failed sends
+// and even below-threshold agent-check errors rule out a timeout-only scan.
+export function onlyLedgerTimeouts(c: Candidates): boolean {
+  return c.sourceErrors >= 1 && (c.ledgerTimeouts ?? 0) === c.sourceErrors &&
+    !c.agentCheckErrors && !c.mainAlerts && !c.notifyFailures &&
+    c.readbackFailures === c.cardReadbackFailures && c.cardNoticeFailures <= c.cardReadbackFailures &&
+    candidateCountOf(c) === c.sourceErrors;
+}
+
+export function alertFingerprint(deterministic: string, details: string[], failureIds: string[] = []): string {
+  const evidence = [deterministic, [...details].sort()];
+  if (failureIds.length) evidence.push([...failureIds].sort());
+  return createHash("sha256").update(JSON.stringify(evidence)).digest("hex");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// Only static validation messages are safe to log. Never include question values.
+class OpenAlertsValidationError extends Error {}
+
+// Validate the whole list before accepting a match, including entries after it.
+export function matchOpenAlerts(questions: unknown, fingerprint: string) {
+  if (!Array.isArray(questions)) throw new OpenAlertsValidationError("expected an array of open questions");
+  let matchedRunId: string | undefined;
+  const untaggedRunIds: string[] = [];
+  for (const q of questions) {
+    if (!isRecord(q) || typeof q.name !== "string") throw new OpenAlertsValidationError("expected a question with a string name");
+    if (q.name !== "watchdog-alert") continue;
+    if (typeof q.runId !== "string" || !q.runId.trim()) throw new OpenAlertsValidationError("watchdog-alert requires a non-empty runId");
+    if (!isRecord(q.request)) throw new OpenAlertsValidationError("watchdog-alert requires a request object");
+    const { data } = q.request;
+    if (data !== undefined && !isRecord(data)) throw new OpenAlertsValidationError("watchdog-alert data must be an object");
+    const key = data?.fingerprint;
+    if (key === undefined) {
+      untaggedRunIds.push(q.runId);
+    } else if (typeof key !== "string" || !key.trim()) {
+      throw new OpenAlertsValidationError("watchdog-alert fingerprint must be a non-empty string");
+    } else if (key === fingerprint) {
+      matchedRunId ??= q.runId;
+    }
+  }
+  return { matchedRunId, untaggedRunIds };
+}
+
+// T3 lists only unanswered questions. A failed lookup must never hide an alert.
+async function alertWaiting(fingerprint: string): Promise<string | undefined> {
+  const { t3Bin, t3QuestionsFile } = watchdogPaths();
+  try {
+    const text = t3QuestionsFile ? fs.readFileSync(t3QuestionsFile, "utf8")
+      : await runText(t3Bin, ["workflow", "questions", "--json"], { timeout: 5_000 });
+    const { matchedRunId, untaggedRunIds } = matchOpenAlerts(JSON.parse(text), fingerprint);
+    for (const untaggedRunId of untaggedRunIds) {
+      appendWorkflowLog("watchdog-hourly", "dedup-skip-untagged", "missing alert fingerprint", { untaggedRunId });
+    }
+    return matchedRunId;
+  } catch (err) {
+    // Parser messages can quote question text and execFile errors can include private stderr.
+    let reason = "lookup failed";
+    if (err instanceof OpenAlertsValidationError) reason = err.message;
+    else if (isRecord(err)) {
+      if (err.name === "SyntaxError") reason = "SyntaxError: malformed JSON";
+      else if (err.killed === true) reason = "timed out";
+      else if (typeof err.code === "number") reason = `exit ${err.code}`;
+      else if (typeof err.code === "string") reason = err.code;
+      else if (typeof err.signal === "string") reason = `signal ${err.signal}`;
+    }
+    appendWorkflowLog("watchdog-hourly", "dedup-unavailable", `cannot read open questions: ${reason}`);
+  }
+}
+
 // Crash-aware watchdog (every 10 minutes). Zero model calls when the deterministic scan finds nothing; the scan is always logged before anything can pause the run.
 const watchdogHelpers = makeAskOwner(T3, { Effect, Schema, runCommand: runIntentCommand }, { workflow: "watchdog-hourly" });
 export { runText as runCommand, scanCandidates, scanThreadsProof, judgeQuiet, quietSteps, quietStepOf, processOpenItems };
@@ -131,6 +204,7 @@ workflow(
           incompleteApprovals: Schema.Number,
           candidateCount: Schema.Number,
           details: Schema.String,
+          failureIds: Schema.optionalKey(Schema.Array(Schema.String)),
           // Added with the thread and steward checks; optional so a run journaled before them still replays.
           mainAlerts: Schema.optionalKey(Schema.Number),
           stalledThreads: Schema.optionalKey(Schema.Number),
@@ -140,8 +214,9 @@ workflow(
           // Added with the quiet-thread check: ids only (never message text), optional so a run journaled before it still replays.
           quietItems: Schema.optionalKey(Schema.Array(Schema.Struct({ threadId: Schema.String, msgId: Schema.String, step: Schema.Number, quietMinutes: Schema.Number }))),
           proof: Schema.optionalKey(Schema.Boolean),
-          // Hard signals (Trust 2.2a): optional, so a run journaled before them still replays. Any nonzero blocks the info-logged downgrade.
+          // Hard signals are optional so a run journaled before them still replays.
           sourceErrors: Schema.optionalKey(Schema.Number),
+          ledgerTimeouts: Schema.optionalKey(Schema.Number),
           livenessSources: Schema.optionalKey(Schema.Number),
           sourceStatus: Schema.optionalKey(Schema.String),
           livenessItems: Schema.optionalKey(Schema.Number),
@@ -180,6 +255,7 @@ workflow(
         const measures = {
           mainAlerts: found.mainAlerts,
           sourceErrors: found.sourceErrors,
+          ledgerTimeouts: found.ledgerTimeouts ?? 0,
           livenessSources: found.livenessSources,
           livenessItems: found.livenessItems,
           sourceStatus: found.sourceStatus,
@@ -236,6 +312,7 @@ workflow(
           ...measures,
           candidateCount,
           details: found.details.join("\n"),
+          failureIds: found.failureIds ?? [],
           quietItems: found.quietItems,
           gates: gatesTracked,
         };
@@ -323,6 +400,7 @@ workflow(
       quietLeft: [],
       // The hard-signal counts come from the scan step's own return (Trust 2.2a); spelled out so the Candidates type is complete.
       sourceErrors: check.sourceErrors ?? 0,
+      ledgerTimeouts: check.ledgerTimeouts ?? 0,
       livenessSources: check.livenessSources ?? 0,
       livenessItems: check.livenessItems ?? 0,
       livenessFlagged: check.livenessFlagged ?? 0,
@@ -389,9 +467,10 @@ workflow(
       }),
     );
 
-    // Routine info stops may be logged silently. Never downgrade a hard signal or lost notice.
-    if (triage.ok && triage.severity === "info" && triage.action === "ack" && !found.mainAlerts && !found.notifyFailures &&
-        !found.sourceErrors && !found.livenessFlagged && !found.readbackFailures) {
+    const noHardSignals = !found.mainAlerts && !found.notifyFailures &&
+      !found.sourceErrors && !found.livenessFlagged && !found.readbackFailures;
+    if (triage.ok && triage.severity === "info" && triage.action === "ack" &&
+        (noHardSignals || onlyLedgerTimeouts(found))) {
       yield* step(
         "log-info-stop",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
@@ -414,25 +493,37 @@ workflow(
     const title = triage.ok
       ? `Watchdog [${triage.severity}, suggests ${triage.action}]: ${deterministic}`
       : `Watchdog (triage unavailable): ${deterministic}`;
+    // Equal counts can describe different faults. Keep the full evidence out of the card.
+    const fingerprint = alertFingerprint(deterministic, found.details, check.failureIds);
     const thread = yield* watchdogHelpers.resolveThread();
     const watchdogOwner = { run: "watchdog-hourly", threadId: thread.threadId, threadSource: thread.source };
     // The Coordinator notice for this card goes through deliverNotice, the one notice path (Trust 2.2a, row A3). The card itself opens with notify: false, so there is one send and no second notice.
     // The notice holds the literal "watchdog-alert" and the full title. If it fails, the card title says NOT NOTIFIED, as the card did before.
     const coordinatorId = readThreadId().threadId;
-    // Its own step, so a resumed run (the card below pauses it) does not send the notice again. The result is journaled as { ok }.
+    // Journal the lookup with the notice so a resumed run cannot mistake its own card for a duplicate.
     const cardNotice = yield* step(
       "notify-coordinator-card",
-      { returns: Schema.Struct({ ok: Schema.Boolean }) },
+      { returns: Schema.Struct({ ok: Schema.Boolean, matchedRunId: Schema.optionalKey(Schema.String) }) },
       Effect.gen(function* () {
+        const matchedRunId = yield* Effect.promise(() => alertWaiting(fingerprint));
+        if (matchedRunId) {
+          appendWorkflowLog("watchdog-hourly", "deduped", title, { fingerprint, matchedRunId });
+          return { ok: true, matchedRunId };
+        }
         const sent = yield* Effect.promise(() => deliverNotice("watchdog-alert", coordinatorId, `"watchdog-alert" card: ${title}`));
         return { ok: sent.ok === true };
       }),
     );
+    if (cardNotice.matchedRunId) {
+      return { outcome: "deduped", errorsLastHour: check.errorsLastHour, candidateCount: check.candidateCount, triage: triage.ok ? "ok" : "failed" };
+    }
     const cardNotified = cardNotice.ok;
     const choiceOpt = yield* watchdogHelpers.askOwner(
       "watchdog-alert",
       {
         title: ((cardNotified ? "" : "NOT NOTIFIED: ") + title).slice(0, 280),
+        timeout: "4 hours",
+        data: { fingerprint },
         notify: false,
         choices: [
           { value: "ack", description: "Acknowledge" },
@@ -443,6 +534,7 @@ workflow(
       watchdogOwner,
     );
     const choice = Option.isSome(choiceOpt) ? choiceOpt.value.choice : "timeout";
+    const outcome = choice === "timeout" ? "alert-timeout" : `alerted:${choice}`;
     yield* step(
       "handle-watchdog-choice",
       { returns: Schema.Struct({ ok: Schema.Boolean }) },
@@ -466,7 +558,7 @@ workflow(
             disableDetail = ` disable-all failed: ${failure}`;
           }
         }
-        appendWorkflowLog("watchdog-hourly", `alerted:${choice}`, `${deterministic}${disableDetail}`, {
+        appendWorkflowLog("watchdog-hourly", outcome, `${deterministic}${disableDetail}`, {
           candidateCount: check.candidateCount,
           triageOk: triage.ok,
           ...(triage.ok ? { triageSeverity: triage.severity, triageAction: triage.action } : { triageError: triage.detail }),
@@ -475,6 +567,6 @@ workflow(
         return { ok: true };
       }),
     );
-    return { outcome: `alerted:${choice}`, errorsLastHour: check.errorsLastHour, candidateCount: check.candidateCount, triage: triage.ok ? "ok" : "failed" };
+    return { outcome, errorsLastHour: check.errorsLastHour, candidateCount: check.candidateCount, triage: triage.ok ? "ok" : "failed" };
   }),
 );
