@@ -105,7 +105,7 @@ def change_course(rows: list[dict], found: dict[int, bool], hour_ago: str) -> di
     answered = once_per_run(rows, "answered")
     answered_runs = {r.get("run") for r in answered}
     dismissed = [str(r.get("key")) for r in answered if r.get("choice") == "dismissed"]
-    failures = {(r.get("run"), r["outcome"] == FORWARD_FAILED, r.get("thread")): (i, r) for i, r in enumerate(rows) if r.get("outcome") in ANSWER_FAILED and r.get("run") in answered_runs}
+    failures = {(r.get("run"), r["outcome"] == FORWARD_FAILED): (i, r) for i, r in enumerate(rows) if r.get("outcome") in ANSWER_FAILED and r.get("run") in answered_runs}
     lost, check = [], []
     for i, r in failures.values():
         if found.get(i):

@@ -22,13 +22,13 @@
 //
 // The way back: `t3 workflow store set decision-inbox '"off"'`. With it set the run sends the question to Main as a chat message (never to the reply thread) and ends: outcome `off`.
 // Rows (workflows.jsonl, stage `decision`, every row has workflow, run and key): `opened` {urgent, mainNotified, and when that is false mainDetail and coordinatorTold (did the warning reach the Coordinator)}; `answered` {choice, choiceValid, reasonMissing, hasReason, waitMs, answeredBy, rawChoice when invalid};
-// `timeout` {waitMs} (a timeout or `t3 workflow withdraw`); `off` {delivered, detail}; `off-notice-undelivered` {detail}; `reply-undelivered` {thread, detail, told} (T3's record does not show the answer in the waiting thread, or there is no thread: `thread` is then "") and `reply-unconfirmed` {thread, detail, told} (the record cannot be read, so it may be there), where `told` lists each thread that was warned and whether that arrived. No outcome ends in `-failed` except `card-answer-forward-failed` (the forward-gate step: the forward did not reach the Coordinator, or it is not known which gate the card stood for): off, timeout and answered are normal ends.
+// `timeout` {waitMs} (a timeout or `t3 workflow withdraw`); `off` {delivered, detail}; `off-notice-undelivered` {detail}; `reply-undelivered` {thread, detail, told} (T3's record does not show the answer in the waiting thread, or there is no thread: `thread` is then "") and `reply-unconfirmed` {thread, detail, told} (the record cannot be read, so it may be there), where `told` lists each thread that was warned and whether that arrived. One row has the stage `reply`: `asking` {thread}, written before a thread is asked to pass the answer on, so that a restart knows it. No outcome ends in `-failed` except `card-answer-forward-failed` (the forward-gate step: the forward did not reach the Coordinator, or it is not known which gate the card stood for): off, timeout and answered are normal ends.
 // The `answered` row is written BEFORE the reply is sent, so a failed reply adds a row and loses nothing.
 // One resume per answer: the answer is sent once, and never again when T3's own record already shows it (`deliverToThread`). When it is not confirmed, one other thread, the Coordinator or else Main, gets the answer with the words "Look there first".
 // Every side effect is inside a journaled step, so a replay (a signal resumes the run) never sends a second message or writes a second row.
 import { URL } from "node:url";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { appendWorkflowRow, bareId, deliverToThread, makeAskOwner, messageRecord } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, bareId, deliverToThread, makeAskOwner, messageRecord, stageRows } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
 const { workflow, step } = T3;
@@ -389,17 +389,18 @@ workflow(
         // The Coordinator hears it, or Main when the send to the Coordinator failed: two threads told to pass it on would resume the lead twice.
         const others = [...new Set([thread.threadId, mainThreadId])].filter((id) => id !== "" && bareId(id) !== bareId(replyThreadId));
         const told: Array<{ thread: string; state: string }> = [];
-        // A try that a restart cut short may have told one of them to pass it on, with another reason in the brackets. Then nobody else hears it, the waiting thread least of all.
-        if (!justAnswered)
-          for (const id of others)
-            if (told.length === 0 && (yield* Effect.promise(() => messageRecord(runCommand, id, opening))) === "here") told.push({ thread: id, state: "delivered" });
+        // A try that a restart cut short may have asked one of them to pass it on. The log says which, because T3's record cannot always be read. Then the waiting thread does not hear it from here, and nobody else is asked unless that one refuses.
+        const asked = justAnswered ? "" : String(stageRows("decision", "reply").filter((r) => r.run === runId).at(-1)?.thread ?? "");
         let res = { state: "unknown", detail: "a restart cut the first try short, after somebody was asked to pass the answer on" };
-        if (told.length === 0) res = replyThreadId === "" ? { state: "absent", detail: replyBad ? "bad reply thread id" : "no reply thread id" } : yield* Effect.promise(() => deliverToThread(runCommand, replyThreadId, given.text, !justAnswered));
+        if (asked === "") res = replyThreadId === "" ? { state: "absent", detail: replyBad ? "bad reply thread id" : "no reply thread id" } : yield* Effect.promise(() => deliverToThread(runCommand, replyThreadId, given.text, !justAnswered));
         if (res.state === "delivered") return { ok: true };
         const task = replyThreadId === "" ? "Find who is waiting for it and pass it on once" : "Look there first. If it is not there, pass it on once";
         const warning = `${opening} (${res.detail}). ${task}, exactly as it stands below:\n${given.text}`;
-        for (const id of told.length ? [] : others) {
-          const { state } = yield* Effect.promise(() => deliverToThread(runCommand, id, warning));
+        for (const id of others.slice(Math.max(0, others.indexOf(asked)))) {
+          // The first try gave another reason in the brackets, so its message is found by its opening.
+          const heard = id === asked && (yield* Effect.promise(() => messageRecord(runCommand, id, opening))) === "here";
+          if (!heard) row({ stage: "reply", outcome: "asking", thread: id });
+          const { state } = heard ? { state: "delivered" } : yield* Effect.promise(() => deliverToThread(runCommand, id, warning));
           told.push({ thread: id, state });
           if (state !== "absent") break;
         }

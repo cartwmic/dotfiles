@@ -542,6 +542,19 @@ const sentBefore = [REPLY, 'coord-thread', MAIN].map((id) => toThread(id).length
 await resume({ ...mrec, journal: mjournal, ended: false }, () => {});
 same([REPLY, 'coord-thread', MAIN].map((id) => toThread(id).length), sentBefore, 'after the restart nobody hears it again: not the waiting thread, which can be reached now, and nobody else');
 same(decRows().filter((x) => x.outcome.startsWith('reply-')).map((x) => [x.outcome, x.told.filter((t) => t.state === 'delivered')]), [['reply-undelivered', [{ thread: MAIN, state: 'delivered' }]], ['reply-unconfirmed', [{ thread: MAIN, state: 'delivered' }]]], 'both rows name Main');
+// The same, and after the restart T3's record cannot be read. The log says that Main was asked, so only Main is asked again, or nobody else could be sure that the lead hears it once.
+fresh();
+const u = await sim.start('k1', base());
+setFail([REPLY, 'coord-thread']);
+await sim.signal(u.runId, 'decision', 'a-1', '{"choice":"pick"}');
+const urec = recs.find((r) => r.id === u.runId);
+const { reply: _r2, 'forward-gate': _f2, ...ujournal } = JSON.parse(JSON.stringify({ ...urec.journal, ...script.journal }));
+setFail([]);
+process.env.ASK_OWNER_T3_DB = path.join(fdir, 'no-such.sqlite');
+const heardBefore = [REPLY, 'coord-thread', MAIN].map((id) => toThread(id).length);
+await resume({ ...urec, journal: ujournal, ended: false }, () => {});
+same([REPLY, 'coord-thread', MAIN].map((id, i) => toThread(id).length - heardBefore[i]), [0, 0, 1], 'an unreadable record: only Main is asked again');
+same(decRows().at(-1).told, [{ thread: MAIN, state: 'delivered' }], 'and the row names Main');
 
 // The restart comes while the card opens, after T3 took the message for Main and before the step was saved.
 for (const [what, failing, recordIs, posts] of [

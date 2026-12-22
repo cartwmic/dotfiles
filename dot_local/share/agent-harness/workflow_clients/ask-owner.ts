@@ -54,14 +54,15 @@ export function safeWorkflowRow(row: Record<string, unknown>): void {
   }
 }
 
-/** True when workflows.jsonl holds a `plane-run-end` row for this workflow and run id: the run is over, so an item that still names it as holder can be reclaimed. */
-export function planeRunEnded(workflow: string, runId: string): boolean {
+/** The rows of one workflow stage in workflows.jsonl, oldest first. Empty when there is no log yet. */
+export function stageRows(workflow: string, stage: string): Array<Record<string, unknown>> {
+  const rows: Array<Record<string, unknown>> = [];
   try {
     for (const line of fs.readFileSync(workflowLogPath(), "utf8").split("\n")) {
-      if (!line.includes("plane-run-end")) continue;
+      if (!line.includes(`"${stage}"`)) continue;
       try {
         const row = JSON.parse(line) as Record<string, unknown>;
-        if (row.workflow === workflow && row.stage === "plane-run-end" && row.run_id === runId) return true;
+        if (row.workflow === workflow && row.stage === stage) rows.push(row);
       } catch {
         // a half-written line
       }
@@ -69,7 +70,12 @@ export function planeRunEnded(workflow: string, runId: string): boolean {
   } catch {
     // no log yet
   }
-  return false;
+  return rows;
+}
+
+/** True when workflows.jsonl holds a `plane-run-end` row for this workflow and run id: the run is over, so an item that still names it as holder can be reclaimed. */
+export function planeRunEnded(workflow: string, runId: string): boolean {
+  return stageRows(workflow, "plane-run-end").some((row) => row.run_id === runId);
 }
 
 /** The Coordinator thread id: the payload's `notifyThreadId`, else env AGENT_COORDINATOR_THREAD_ID, else the file `agent-ops/coordinator-thread-id`. Empty when none is set. */

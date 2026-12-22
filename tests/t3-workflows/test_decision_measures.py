@@ -102,6 +102,7 @@ class Measures(unittest.TestCase):
             ("a restart ran the step again and wrote a second row", [answered, unsure, {**absent, "detail": "again"}], {1: False, 2: False}, 1, 0),
             ("the second row is the one that counts", [answered, absent, {**unsure, "utc": young}], {1: False, 2: False}, 0, 1),
             ("it reached neither the lead nor its gate", [answered, unsure, {**forward, "thread": "t"}], {1: False, 2: False}, 2, 0),
+            ("a restart ran the gate's step again: first its gate was not found, then the send failed", [answered, forward, {**forward, "thread": "t"}], {2: False}, 1, 0),
             ("it never reached its gate", [answered, forward], {1: False}, 1, 0),
             ("it is in the thread: late, or passed on", [answered, unsure], {1: True}, 0, 0),
             ("the hour is not over", [answered, {**unsure, "utc": young}], {1: False}, 0, 1),
