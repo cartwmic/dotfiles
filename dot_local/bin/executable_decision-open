@@ -239,7 +239,7 @@ def supersede(call, item, key, run_id):
                      detail=one_line(err or out) or "t3 workflow withdraw exited %s" % code)
 
 
-PLAN_RECORD_HELP = """this card reads as asking the owner to approve a plan or design, so its JSON must say what it is:
+PLAN_RECORD_HELP = """To open it, put one of these in the card's JSON:
   a plan:      "planRecord": "<path of the record>"   (start one with `plan-record draft --help`; `plan-record check FILE` must pass)
   not a plan:  "planRecord": "not a plan: <why>"      (for example "not a plan: a purchase"; the reason is shown on the card)"""
 PLAN = re.compile(r"\b(plan|design|proposal|blueprint|roadmap)s?\b(?![- ]principle)", re.I)
@@ -272,7 +272,7 @@ def plan_record(call, given):
         return "Not a plan, so it has no plan record: " + one_line(reason), None
     if not given or label.strip().lower() == "not a plan":
         call.rec["plan_record"] = "missing"
-        return None, PLAN_RECORD_HELP
+        return None, "this card reads as asking the owner to approve a plan or design, and does not say what it is.\n" + PLAN_RECORD_HELP
     path = os.path.abspath(os.path.expanduser(given))   # absolute, so a value like `--help` is a file name and never an option
     call.rec["plan_record"] = path
     code, out, err = run_bin([sibling_bin("plan-record", "PLAN_RECORD_BIN"), "check", path, "--caller", "%s:%s" % (PROG, call.rec["id"])], "")
@@ -281,7 +281,8 @@ def plan_record(call, given):
     if code is None or "plan-record: refused:" not in err:   # a refusal has its own row in plan-record.jsonl; a checker that is missing or broke has none
         call.rec["error"] = "plan-record could not start: %s" % one_line(err) if code is None else (
             "plan-record broke (exit %s): %s" % (code, one_line(err.strip().rpartition("\n")[2].partition(":")[0]) or "it said nothing"))
-    return None, "the plan record %s does not pass, so the card is not opened.\n%s" % (given, err.strip() or "plan-record gave no reason (exit %s)" % code)
+    return None, "the plan record %s does not pass, so the card is not opened.\n%s\n%s" % (
+        given, err.strip() or "plan-record gave no reason (exit %s)" % code, PLAN_RECORD_HELP)
 
 
 def run_of(obj):

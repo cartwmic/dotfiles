@@ -390,6 +390,8 @@ class PlanRecordOnTheCard(Base):
         return json.loads(call["argv"][7])
 
     def refused(self, card, *said, **fields):
+        """No card opens, and whatever the reason the message says both ways to pass."""
+        said += ('"planRecord": "<path of the record>"', '"planRecord": "not a plan: <why>"')
         r = self.open(card, **fields)
         self.assertEqual((r.returncode, self.t3_calls()), (64, []), r.stderr)
         for text in said:
@@ -443,12 +445,11 @@ class PlanRecordOnTheCard(Base):
         self.assertEqual(self.checks(), [])
 
     def test_without_the_field_or_a_reason_no_card_opens_and_the_message_says_what_to_add(self):
-        both = ('"planRecord": "<path of the record>"', '"planRecord": "not a plan: <why>"')
-        self.refused(self.PLAN, *both)
+        self.refused(self.PLAN)
         self.assertEqual(self.last()["plan_record"], "missing")
         for value in ("", "  ", "not a plan", "not a plan: ", 7):
             with self.subTest(value=value):
-                self.refused(self.PLAN, *both, planRecord=value)
+                self.refused(self.PLAN, planRecord=value)
 
     def test_a_card_that_asks_for_approval_of_a_plan_is_seen_however_it_is_written(self):
         plain = {**PAYLOAD, "recommendation": "", "choices": ["yes", "no"], "links": []}
@@ -475,6 +476,16 @@ class PlanRecordOnTheCard(Base):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(json.loads(self.t3_calls()[-1]["argv"][7]), card)
                 self.assertNotIn("plan_record", self.last())
+
+    def test_a_plan_card_that_was_already_open_is_listed_and_answered_without_a_record(self):
+        self.refused(self.PLAN)
+        waiting = {"runId": "run-1", "name": "decision", "request": {"title": "k1", "data": {**self.PLAN, "choices": [{"value": "approve"}, {"value": "reject"}]}}}
+        shown = self.run_cmd(ANSWER, ["list"], env=self.replies(json.dumps([waiting])))
+        self.assertEqual((shown.returncode, "Approve the plan?" in shown.stdout), (0, True), shown.stderr)
+        sent = self.run_cmd(ANSWER, ["send", "--run", "run-1", "--wait", "decision", "--id", "ans-run-1-1", "--choice", "approve"], env=self.replies("Delivered.\n"))
+        self.assertEqual(sent.returncode, 0, sent.stderr)
+        self.assertEqual((self.last()["outcome"], self.t3_calls()[-1]["argv"][:4]), ("ok", ["workflow", "signal", "--run", "run-1"]))
+        self.assertEqual(self.checks(), [])
 
     def test_a_purchase_that_reads_like_a_plan_opens_once_it_says_so(self):
         for decision in ("Approve buying the annual hosting plan?", "Buy the disk? It is in the server plan."):
