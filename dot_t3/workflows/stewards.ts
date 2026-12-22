@@ -5,6 +5,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as timers from "node:timers/promises";
 import { createHash } from "node:crypto";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
@@ -32,9 +33,9 @@ function ownerGetter(helpers: OwnerHelpers, run: string) {
       return cached;
     });
 }
-// The ends worth telling the Coordinator: a failure the watchdog counts, an unanswered flag, a damaged threads file. A routine end (skipped, quiet, healthy, link-renewed, info-logged) sends nothing.
+// The ends worth telling the Coordinator: a failure the watchdog counts, an audit that never settled, an unanswered flag, a damaged threads file. A routine end (skipped, quiet, healthy, link-renewed, info-logged) sends nothing.
 function isNoticeOutcome(outcome: string): boolean {
-  return outcome.endsWith("-failed") || outcome === "failed" || outcome === "flag-timeout" || outcome === "threads-file-corrupt";
+  return outcome.endsWith("-failed") || outcome === "failed" || outcome === "incomplete" || outcome === "flag-timeout" || outcome === "threads-file-corrupt";
 }
 
 export function isScheduleEnabledInText(raw: string, name: string, hostname?: string): boolean {
@@ -45,11 +46,14 @@ export function isScheduleEnabledInText(raw: string, name: string, hostname?: st
 function stewardChecksDir(): string {
   return process.env.STEWARD_CHECKS_DIR || path.join(os.homedir(), ".local/share/steward-checks");
 }
+function skillStateDir(skill: string): string {
+  return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), skill);
+}
 // True when the skill's own log has an ok `standing-settle` row for this run id (standing.py writes `action`, `outcome` and `run_id` as a string). A missing or unreadable log, or an empty run id, is false.
 function settledThisRun(skill: string, runId: string): boolean {
   if (!runId) return false;
   try {
-    const file = path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), skill, "log.jsonl");
+    const file = path.join(skillStateDir(skill), "log.jsonl");
     for (const line of fs.readFileSync(file, "utf8").split("\n")) {
       if (!line.trim()) continue;
       try {
@@ -63,6 +67,70 @@ function settledThisRun(skill: string, runId: string): boolean {
     return false;
   }
   return false;
+}
+// How long a run waits for that row once its first turn ended, and how often it looks. STEWARD_SETTLE_WAIT_MS and STEWARD_SETTLE_POLL_MS replace them (the tests).
+const settleWaitMs = () => Number(process.env.STEWARD_SETTLE_WAIT_MS || 120 * 60_000);
+async function waitForSettle(skill: string, runId: string, until: number): Promise<boolean> {
+  while (!settledThisRun(skill, runId)) {
+    if (!runId || Date.now() >= until) return false;
+    await timers.setTimeout(Number(process.env.STEWARD_SETTLE_POLL_MS || 30_000));
+  }
+  return true;
+}
+// Reads the ledger with standing.py's own reader, so a file its ack would refuse is refused here too. That script ships to the work profile, whose files must not change, so it is imported as it is, not given a new command.
+// Prints the last settled run and the rows whose `pending` is this run: the rows the ack clears, read from the same ledger. (A finding closed since the settle has no `pending` left. One closed between the message and the ack was sent and stays closed.)
+const PENDING_ROWS = `import json, sys
+sys.path.insert(0, sys.argv[1])
+import standing
+header, rows = standing.read_ledger()
+print(json.dumps({"settled": header.get("run_id", ""), "rows": [r for r in rows if r["pending"] == sys.argv[2]]}))`;
+type LedgerRow = { id: string; first_seen: string; words: string; target: string; verdict: string; evidence: string; reason?: string };
+// Why settle sends each finding, by id, from the text of its NEW.tsv. Empty when that is not the table settle writes. It never decides what is sent: the ledger does.
+export function sendReasons(newTsv: string): Map<string, string> {
+  const [columns, ...rows] = newTsv.split("\n").map((line) => line.split("\t"));
+  const [id, reason] = [columns.indexOf("id"), columns.indexOf("reason")];
+  return new Map(id < 0 || reason < 0 ? [] : rows.map((cells) => [cells[id], cells[reason] ?? ""]));
+}
+// settle's reasons in the words of its own summary line. One this code does not know is shown as it is.
+function reasonWords(reason = ""): string {
+  if (reason.startsWith("resend")) return "re-sent";
+  return reason === "redeliver" ? "redelivered" : reason || "reason not known";
+}
+function countBy(words: string[]): string {
+  return [...new Set(words)].map((w) => `${words.filter((x) => x === w).length} ${w}`).join(", ");
+}
+// The message for the rows a settled run has to send, or HEALTHY when there are none. `first_seen` is the day the finding got its verdict: standing.py moves it when the verdict changes. `notRead` is what the audit could not read; undefined means that is not known, which is not the same as none.
+export function findingsMessage(send: LedgerRow[], checkText: string, notRead: string[] | undefined, ledgerFile: string): string {
+  if (!send.length) return "HEALTHY";
+  const counts = `${countBy(send.map((r) => reasonWords(r.reason)))}; ${countBy(send.map((r) => r.verdict))}`;
+  const cost = Number(/^prev_cost_usd: ([\d.]+)$/m.exec(checkText)?.[1] ?? NaN);
+  const costText = Number.isNaN(cost) ? "not known" : `$${cost.toFixed(2)}${cost > 40 ? ", over $40" : ""}`;
+  return [
+    `Findings: ${send.length} (${counts}). List price for everything on this machine during the previous run, an upper bound: ${costText}. Not read: ${notRead?.length ?? "not known"}. Every open finding: ${ledgerFile}`,
+    ...send.map((r) => `\n${r.id} ${reasonWords(r.reason)}, ${r.verdict} since ${r.first_seen}: ${r.target}\nasked: ${r.words}\nfound: ${r.evidence}`),
+    ...(notRead?.length ? [`\nNot read:\n${notRead.join("\n")}`] : []),
+  ].join("\n");
+}
+// Throws when the ledger is damaged or was last settled by another run: it is never guessed at.
+async function settledReport(skill: string, runId: string, checkText: string): Promise<string> {
+  const dir = path.join(skillStateDir(skill), "standing");
+  const ledgerFile = path.join(dir, "open.tsv");
+  // -B: no compiled file is left in the skill's folder. No output cap: the list is as long as the backlog, and a run that fails on a long one leaves it longer.
+  const r = await runCommandResult(pythonBin(), ["-I", "-B", "-c", PENDING_ROWS, path.join(stewardSkillsDir(), skill, "scripts"), runId], { timeout: 120_000, maxBuffer: Infinity, env: { ...process.env, PATH: checkPath() } });
+  if (r.code !== 0) throw new Error(lastLineOf(r.stderr) || `the ledger reader exited ${r.code}`);
+  const { settled, rows } = JSON.parse(r.stdout);
+  if (settled !== runId) throw new Error(`${ledgerFile} was not last settled by run ${runId}`);
+  // The audit writes both files on every run. One that is gone or cannot be read holds no finding back: the message says that part is not known.
+  const runFile = (name: string) => {
+    try {
+      return fs.readFileSync(path.join(dir, "runs", runId, name), "utf8");
+    } catch {
+      return undefined;
+    }
+  };
+  const reasons = sendReasons(runFile("NEW.tsv") ?? "");
+  const notRead = runFile("NOT-READ.txt")?.split("\n").filter((line) => line.trim());
+  return findingsMessage(rows.map((r: LedgerRow) => ({ ...r, reason: reasons.get(r.id) })), checkText, notRead, ledgerFile);
 }
 // Where a skill's script runs from: the canonical skills folder dotfiles deploys. STEWARD_SKILLS_DIR replaces it (the tests).
 function stewardSkillsDir(): string {
@@ -304,7 +372,8 @@ interface StewardSpec {
   // `coordinator`: a reply that is not HEALTHY goes to the Coordinator thread as one plain message (`sendToThread`) and opens no card. `deliverHeader` starts the message (default `<name>:`).
   deliver?: "coordinator";
   deliverHeader?: string;
-  // Run once after a delivered message, in its own journaled step: `python3 -I <skills>/<skill>/scripts/<script> <args> --run-id <the precheck's run id>`. A failure logs `ack-failed` and does not fail the run.
+  // Run once after a delivered message, in its own journaled step: `python3 -I <skills>/<skill>/scripts/<script> <args> --run-id <the precheck's run id>`. A failure logs `ack-failed` and does not fail the run. A message whose text was partly lost is not acked: the next run sends its findings again.
+  // The message is settledReport's, never the reply of the turn; the script acks it once it is delivered. A message with no finding in it (only a problem with the inputs) acks nothing.
   ack?: { skill: string; script: string; args: string[] };
 }
 
@@ -552,7 +621,11 @@ const STEWARDS: StewardSpec[] = [
     precheck: { kind: "skill-script", skill: "auditing-obligations", script: "standing.py", args: ["inputs"], timeoutMs: 600_000 },
     deliver: "coordinator",
     deliverHeader: "steward-obligations: unvouched leads, check live state before acting.",
-    ack: { skill: "auditing-obligations", script: "standing.py", args: ["ack"] },
+    ack: {
+      skill: "auditing-obligations",
+      script: "standing.py",
+      args: ["ack"],
+    },
     task:
       "Daily audit of dropped asks and obligations, with the auditing-obligations skill (its scripts are in ~/.local/share/agent-harness/canonical/skills/auditing-obligations/scripts/; read its SKILL.md, step list and `Standing audits` section first). " +
       "Take OUT, the window and the counts from the check output below: standing.py inputs has already cut every thread with new messages and written ADAPT-ARGS.txt, THREADS.tsv, NOT-READ.txt and OPEN-TARGETS.tsv into OUT. You cut nothing yourself. " +
@@ -561,8 +634,7 @@ const STEWARDS: StewardSpec[] = [
       "3. Run adapt_inputs.py with the contents of OUT/ADAPT-ARGS.txt plus one flag for each file in OUT/extra/. Extract with read-only Haiku helpers, giving each OUT/OPEN-TARGETS.tsv: a restated ask reuses the exact target text of an open row. Leave each row's `source` as the `file` or the `origin` from SOURCES.tsv. " +
       "4. Merge the extract output AND OUT/carry.tsv together with merge_obligations.py into OUT/OBLIGATIONS.tsv (settle refuses when a carried row is missing), shard it, and probe every shard with read-only helpers into OUT/VERDICTS.tsv. When there is nothing to extract, merge carry.tsv alone; when there is nothing at all, use `settle --empty`. " +
       "5. Run `python3 -I <skill>/scripts/standing.py settle --out OUT`. On a refusal, fix the cause it names and run it again; never edit the ledger by hand. " +
-      "6. Read OUT/NEW.tsv. If it has no rows, reply HEALTHY. Otherwise reply with one summary line (how many new, changed, re-sent; the previous run's cost from the check output, and name it if it is over $40; what could not be read, from NOT-READ.txt) and then each row (id, reason, target, words, verdict, evidence), each marked unvouched, check live state before acting. " +
-      "Do not end your turn, and do not reply, until every helper has returned and `standing.py settle` has succeeded: run helpers in the foreground, or wait for every background task; never reply with a progress note. " +
+      "Do not end your turn, and do not reply, until every helper has returned and `standing.py settle` has succeeded: run helpers in the foreground, or wait for every background task; never reply with a progress note. Then reply SETTLED and nothing else: the findings are sent from settle's own output, not from your reply. " +
       "Do not vouch or publish a report. Read-only except OUT and the ledger the script keeps: change no repo, thread or Plane item.",
   },
   {
@@ -669,6 +741,8 @@ function completedWithin(name: string, days: number, now: number): boolean {
   return false;
 }
 
+export { STEWARDS };
+
 for (const spec of STEWARDS) {
   const helpers = makeAskOwner(T3, { Effect, Schema, runCommand: runIntentCommand }, { workflow: spec.name });
   workflow(
@@ -772,6 +846,8 @@ for (const spec of STEWARDS) {
         ({ problem, gap, facts, brief: prepared } = checked);
         runExtra = { run_id: checked.atMs, ...runExtra }; // a steward with no precheck has no run id yet
       }
+      // For a run that ends without a report: what was found before it started is still said. The gap is last: it can be long, and the notice shows 600 characters.
+      const withFound = (why: string) => [problem, why, gap].filter(Boolean).join("\n");
 
       // The scout seat's model comes from ~/.config/agent-harness/seat-models.json, and the steward's saved thread from steward-threads.json, both read in one journaled step.
       // A missing or invalid ~/.config/agent-harness/seat-models.json ends this run only; the other workflows in this file are not affected.
@@ -793,7 +869,7 @@ for (const spec of STEWARDS) {
         }),
       );
       if (!loaded.ok) {
-        return yield* end({ outcome: "config-failed", summary: loaded.detail });
+        return yield* end({ outcome: "config-failed", summary: withFound(loaded.detail) });
       }
       const seatModel = JSON.parse(loaded.scoutJson);
       const seatTitle = spec.seat === "lead" ? "Lead" : "Scout";
@@ -826,7 +902,7 @@ for (const spec of STEWARDS) {
               return { ok: true };
             }),
           );
-          return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
+          return yield* end({ outcome: "failed", summary: withFound(reason.slice(0, 500)) });
         } else {
           yield* step(
             "log-thread-lost",
@@ -865,11 +941,50 @@ for (const spec of STEWARDS) {
             return { ok: true };
           }),
         );
-        return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
+        return yield* end({ outcome: "failed", summary: withFound(reason.slice(0, 500)) });
       }
 
-      const said = String(res?.value ?? "").trim();
-      const allClear = isHealthyReply(said);
+      let said = String(res?.value ?? "").trim();
+      // A steward with an ack reports from its settled output only. Its helpers can outlive the first turn, so that turn's reply (a progress note, HEALTHY, nothing) says nothing about the audit: wait for the
+      // settle row of THIS run, then write the message from the settled rows (settledReport). No model writes it, so what is acked is what was sent. No row in time, or no message: nothing is sent or acked,
+      // the Coordinator is told, and the next run's check still sees the unacked findings.
+      // The deadline has its own journaled step, so a restart during the wait does not start it again.
+      if (spec.ack) {
+        const ack = spec.ack;
+        const settleRunId = String(runExtra.run_id ?? "");
+        const deadline = yield* step(
+          "settle-deadline",
+          { returns: Schema.Struct({ until: Schema.Number }) },
+          Effect.gen(function* () {
+            return { until: Date.now() + settleWaitMs() };
+          }),
+        );
+        const settled = yield* step(
+          "check-settled",
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            const ok = yield* Effect.promise(() => waitForSettle(ack.skill, settleRunId, deadline.until));
+            if (!ok) appendWorkflowLog(spec.name, "incomplete", "standing.py settle did not complete for this run; nothing was sent", { ...runExtra, threadId });
+            return { ok };
+          }),
+        );
+        if (!settled.ok) return yield* end({ outcome: "incomplete", summary: withFound("the audit did not finish (no standing.py settle for this run); no findings were sent") });
+        const report = yield* step(
+          "read-report",
+          { returns: Schema.Struct({ ok: Schema.Boolean, text: Schema.String }) },
+          Effect.gen(function* () {
+            const got = yield* Effect.promise(() => settledReport(ack.skill, settleRunId, checkText).then(
+              (text) => ({ ok: true, text }),
+              (err) => ({ ok: false, text: `the audit settled but its findings could not be read: ${String((err as Error).message ?? err)}`.slice(0, 240) }),
+            ));
+            if (!got.ok) appendWorkflowLog(spec.name, "report-failed", got.text, { ...runExtra, threadId });
+            return got;
+          }),
+        );
+        if (!report.ok) return yield* end({ outcome: "report-failed", summary: withFound(report.text) });
+        said = report.text;
+      }
+      const allClear = isHealthyReply(said); // an empty reply of a model counts as one
       // An all-clear below a problem or a gap would contradict it, so it is left out.
       const reply = [problem, gap, facts, (problem || gap) && allClear ? "" : said].filter(Boolean).join("\n");
       const needsAttention = problem !== "" || !allClear;
@@ -898,42 +1013,27 @@ for (const spec of STEWARDS) {
       // `deliver: "coordinator"`: one plain message to the Coordinator thread, no card. The send and the ack are two journaled steps, so a replay after a crash between them runs only the ack and never sends twice.
       // A failed send returns directly: `end()` would send a second notice to the thread whose send just failed (the watchdog alerts on the `-failed` outcome).
       if (spec.deliver === "coordinator") {
-        // A steward with an ack sends only after its settle ran for THIS run. Without that row the reply is a progress note, not a finding: nothing is sent or acked, and the `incomplete` row is the record
-        // (`incomplete` is not a notice outcome, so no second message goes out; the next run's check still sees the unacked findings). The check is journaled, so a replay returns the same answer.
-        if (spec.ack) {
-          const settleSkill = spec.ack.skill;
-          const settleRunId = String(runExtra.run_id ?? "");
-          const settled = yield* step(
-            "check-settled",
-            { returns: Schema.Struct({ ok: Schema.Boolean }) },
-            Effect.gen(function* () {
-              const ok = settledThisRun(settleSkill, settleRunId);
-              if (!ok) appendWorkflowLog(spec.name, "incomplete", "standing.py settle did not complete for this run; nothing was sent", runExtra);
-              return { ok };
-            }),
-          );
-          if (!settled.ok) return { outcome: "incomplete", summary: "standing.py settle did not complete for this run; nothing was sent" };
-        }
         const sent = yield* step(
           "deliver-coordinator",
-          { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
+          { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, whole: Schema.Boolean }) },
           Effect.gen(function* () {
             const coordinator = readThreadId().threadId;
             if (!coordinator) {
               appendWorkflowLog(spec.name, "deliver-failed", "no Coordinator thread id; nothing was sent", runExtra);
-              return { ok: false, detail: "no Coordinator thread id; nothing was sent" };
+              return { ok: false, detail: "no Coordinator thread id; nothing was sent", whole: false };
             }
             const res = yield* Effect.promise(() => deliverNotice("coordinator-reply", coordinator, `${spec.deliverHeader ?? `${spec.name}:`}\n\n${reply}`));
             if (!res.ok) {
               appendWorkflowLog(spec.name, "deliver-failed", res.detail, { ...runExtra, route: res.route });
-              return { ok: false, detail: res.detail };
+              return { ok: false, detail: res.detail, whole: false };
             }
             appendWorkflowLog(spec.name, "delivered", `sent to the Coordinator thread (${res.route})`, { ...runExtra, route: res.route });
-            return { ok: true, detail: "" };
+            if (spec.ack && res.textLost) appendWorkflowLog(spec.name, "ack-failed", "the message was cut and its full text could not be saved; no finding was marked delivered", runExtra);
+            return { ok: true, detail: "", whole: !res.textLost };
           }),
         );
         if (!sent.ok) return { outcome: "deliver-failed", summary: sent.detail.slice(0, 500) };
-        if (spec.ack) {
+        if (spec.ack && sent.whole && !allClear) {
           const ack = spec.ack;
           yield* step(
             "ack-coordinator",

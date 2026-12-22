@@ -17,9 +17,9 @@ function checkPath(): string {
 }
 // Runs a command without ever rejecting: a non-zero exit, a hang and a missing program all come back as a code. `timedOut` is true only when execFile killed the child at its timeout, not on a
 // maxBuffer overflow (that code is ERR_CHILD_PROCESS_STDIO_MAXBUFFER). A failure with no stderr carries the error's own message, so a caller never gets an empty reason.
-function runCommandResult(bin: string, args: string[], opts: { timeout: number; input?: string; cwd?: string; env?: NodeJS.ProcessEnv }): Promise<{ code: number; stdout: string; stderr: string; timedOut: boolean }> {
+function runCommandResult(bin: string, args: string[], opts: { timeout: number; input?: string; cwd?: string; env?: NodeJS.ProcessEnv; maxBuffer?: number }): Promise<{ code: number; stdout: string; stderr: string; timedOut: boolean }> {
   return new Promise((resolve) => {
-    const child = execFile(bin, args, { timeout: opts.timeout, encoding: "utf8", maxBuffer: 8 * 1024 * 1024, cwd: opts.cwd, env: opts.env }, (err, stdout, stderr) => {
+    const child = execFile(bin, args, { timeout: opts.timeout, encoding: "utf8", maxBuffer: opts.maxBuffer ?? 8 * 1024 * 1024, cwd: opts.cwd, env: opts.env }, (err, stdout, stderr) => {
       const code = err ? (typeof (err as { code?: unknown }).code === "number" ? ((err as { code: number }).code) : 1) : 0;
       const e = err as { code?: unknown; killed?: unknown; message?: unknown } | null;
       const timedOut = opts.timeout > 0 && e?.killed === true && e.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
