@@ -207,7 +207,7 @@ class UtilityCLI(unittest.TestCase):
                        OPENROUTER_API_BASE=f"http://127.0.0.1:{server.server_port}/api/v1/systemone")
 
             def cli(*args, text=""):
-                return subprocess.run([CLI, *args], input=text, env=env, capture_output=True, text=True, timeout=60)
+                return subprocess.run([CLI, *args], input=text, env=env, capture_output=True, text=True, timeout=10)
 
             state.mkdir(parents=True)
             (state / "modes.json").write_text(json.dumps({"unlinked-report": "once", "unvouched-artifact": "obsolete"}))
