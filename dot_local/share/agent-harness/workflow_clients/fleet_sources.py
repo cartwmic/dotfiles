@@ -311,11 +311,17 @@ def parse_actions_lines(lines, cutoff=None, *, include_refusals=True):
     return {"merged": merged[::-1], "refused": refused[::-1], "latest_refusal": latest_refusal}
 
 
+OUTCOME_FIELD = re.compile(r'"outcome"\s*:\s*"([^"]*)"')
+
+
 def parse_workflow_alerts(lines, cutoff=None):
     """Extract explicit watchdog/steward alert outcomes since cutoff (no substring heuristics)."""
     alerts = []
     for line in lines:
-        if not isinstance(line, str) or '"workflow"' not in line:
+        # Parsing every record of this growing log made the digest slow, so parse only possible alerts.
+        if not isinstance(line, str) or ('"watchdog' not in line and '"steward' not in line):
+            continue
+        if not any(outcome.lower() in ALERT_OUTCOMES for outcome in OUTCOME_FIELD.findall(line)):
             continue
         try:
             row = json.loads(line)
