@@ -24,6 +24,12 @@ fields in order as compact UTF-8 JSON with SHA-256.
 | `plane` | `Plane: PROJ-N` |
 | `design` | `design: reviewed <id>` or `design: skipped <one reversible sentence>` |
 | `exceptions` | Any of `spend`, `protected-paths`, `one-way-door`, `work-machine`, or `[]` |
+| `examples` | A few plain sentences on what the owner will be able to do. Each one becomes a test |
+
+`examples` is hashed last and only when present, so an intent approved before
+the field existed keeps its hash. `change intent` refuses a new or edited
+intent without it. `change brief` prints the examples first, and
+`change review` shows them to each reviewer.
 
 The file gains `sha256` and, with `--ask`, `card` (the decision run ID). No vouch round
 rewrites the owner's words. The card shows the exact record. The owner can
@@ -43,6 +49,45 @@ reviewer's requested model against the seat and its executed model against
 the completed T3 provider turn. A missing execution record blocks review.
 The owner and reviewer check fidelity to the original request and any
 undeclared exceptions.
+
+## Closing out
+
+When the last PR for an intent is live, run `change closeout intent.json` from
+a checkout of the intent's repository. The first run writes a form and prints
+its path: `coordinator/closeouts/<sha256>.json` in the state folder, outside
+the checkout, because it holds the owner's words. Fill it in and run the
+command again.
+
+| Field | Required value |
+| --- | --- |
+| `asked` | Each thing the owner asked for, as `words` copied from the owner's own messages |
+| `lines`, `examples` | Prefilled from the intent, in order |
+| `test` | For each example shown working, `path::name` of its test on `origin/main` |
+| `proof` or `not_done` | On every row, exactly one: what was seen working, or why it was not done and where it went |
+| `friction` | One line on what slowed the work, or `none` |
+
+The command does not run the tests, and the report says so for each one: `Test
+named, not run`. It looks for the name as plain text in the file on
+`origin/main`, prints the first line that has it, and refuses with the test's path and name if the file or the
+name is not there. Part of a longer word does not count. A comment does, and so
+does the start of a longer title, so copy the whole name as the file spells it.
+A name cannot contain `::`. Whether a test passes is for GitHub's checks, and
+whether it proves its sentence is for the reviewer of its PR.
+
+The command refuses a checkout of another repository, an unfilled row, a
+changed line or example, a missing field, and a second closeout of the same
+intent. When git itself fails it refuses with git's own error. It does not notice an ask that
+was left out of `asked`: copying every one is up to the lead. Whether a proof
+is true is for the lead and the owner.
+
+It then adds one line to the one log every repository shares
+(`agent-harness/agent-reports.jsonl`, the log `agent-report` writes, stage
+`closeout`): the repository and the friction, or `none`. That line is what
+closes the intent, so a log that is switched off or cannot be written leaves
+the intent open. The command writes it itself, while it holds a lock, so no
+helper can write it later. If it is stopped at any point, run it again. Two closeouts at
+the same moment cannot both log: the second is refused. Last, it prints the
+report.
 
 ## Review
 
