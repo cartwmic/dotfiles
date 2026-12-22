@@ -178,25 +178,37 @@ function replaceFile(filePath: string, text: string): void {
   fs.renameSync(`${filePath}.new`, filePath);
 }
 
-// Main tells the owner the notices when it runs coordinator-digest. The tool logs its caller's thread, its start in whole seconds, and `ok` only when it printed a digest.
-// A digest that started before `noteMs`, when the note was last written, says nothing about what the note holds now.
-// The tool logs `ok` before Main replies, so the digest counts only when T3 recorded that turn of Main as completed: not one that still runs, was stopped or failed. When the record cannot be read, it does not count.
-async function mainGotDigest(noteMs: number): Promise<boolean> {
-  const log = process.env.DECISION_CLI_LOG || path.join(path.dirname(workflowLogPath()), "decision-cli.jsonl");
-  const starts = readRows(log).filter((row) => row.cmd === "coordinator-digest" && row.outcome === "ok" && row.thread === MAIN_THREAD_ID).map((row) => Date.parse(String(row.ts))).filter((ms) => ms >= noteMs);
-  if (!starts.length) return false;
-  const during = starts.map((ms) => `(requested_at <= '${new Date(ms + 999).toISOString()}' AND completed_at >= '${new Date(ms).toISOString()}')`);
-  return (await queryT3(`SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = '${MAIN_THREAD_ID}' AND status = 'completed' AND (${during.join(" OR ")}) LIMIT 1;`)) === "1";
+// One turn of a thread as T3 records it. `to` is "" while it runs.
+export type Turn = { status: string; from: string; to: string };
+
+// Main tells the owner the notices when it runs coordinator-digest. The tool logs its caller's thread, its start in whole seconds, and `ok` once it has printed a digest, which is before Main replies.
+// So a digest counts only when it started after `noteMs` (when the note was last written: an earlier one says nothing about what the note holds now) and in a turn that T3 recorded as completed, not one that still runs, was stopped or failed.
+export function digestShown(rows: ReadonlyArray<Record<string, unknown>>, turns: readonly Turn[], mainThread: string, noteMs: number): boolean {
+  return rows.some((row) => {
+    const ms = Date.parse(String(row.ts));
+    if (row.cmd !== "coordinator-digest" || row.outcome !== "ok" || row.thread !== mainThread || !(ms >= noteMs)) return false;
+    return turns.some((turn) => turn.status === "completed" && Date.parse(turn.from) < ms + 1000 && Date.parse(turn.to) >= ms);
+  });
+}
+
+// The thread's turns that ended after `sinceMs`. None when T3's record cannot be read, so that no digest counts and every notice is kept.
+export function turnsSince(threadId: string, sinceMs: number): Promise<Turn[]> {
+  return queryT3(`SELECT status, requested_at, completed_at FROM orchestration_v2_projection_runs WHERE thread_id = '${threadId}' AND completed_at >= '${new Date(sinceMs).toISOString()}';`)
+    .then((out) => out.split("\n").map((line) => line.split("|")).filter((cells) => cells.length === 3).map(([status, from, to]) => ({ status, from, to })));
 }
 
 // Saves the notices the new note must hold: those an earlier run could not settle, and those in STATE.md now, unless a digest showed them.
-async function saveNotices(statePath: string): Promise<{ status: typeof NoticesS.Type["status"]; keep: string[] }> {
-  const saved = savedNoticesPath(statePath);
-  const now = parseUnsentFyis(readIfThere(statePath));
-  const status = !now.length ? "none" : (await mainGotDigest(mtimeOf(statePath))) ? "digest-asked" : "no-digest";
-  const keep = [...new Set([...parseUnsentFyis(readIfThere(saved)), ...(status === "no-digest" ? now : [])])];
-  if (keep.length) replaceFile(saved, addNotices("", keep));
-  return { status, keep };
+export function saveNotices(statePath: string, mainThread: string = MAIN_THREAD_ID): Promise<{ status: typeof NoticesS.Type["status"]; keep: string[] }> {
+  const noteMs = mtimeOf(statePath);
+  const digests = process.env.DECISION_CLI_LOG || path.join(path.dirname(workflowLogPath()), "decision-cli.jsonl");
+  return turnsSince(mainThread, noteMs).then((turns) => {
+    const saved = savedNoticesPath(statePath);
+    const now = parseUnsentFyis(readIfThere(statePath));
+    const status = !now.length ? "none" : digestShown(readRows(digests), turns, mainThread, noteMs) ? "digest-asked" : "no-digest";
+    const keep = [...new Set([...parseUnsentFyis(readIfThere(saved)), ...(status === "no-digest" ? now : [])])];
+    if (keep.length) replaceFile(saved, addNotices("", keep));
+    return { status, keep };
+  });
 }
 
 // Puts the lost notices back when the clear goes on (`write`), and deletes the saved copy once STATE.md holds them all. When the clear stops, STATE.md is left alone: the Coordinator still has its context.
