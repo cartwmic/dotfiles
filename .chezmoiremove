@@ -315,6 +315,13 @@ bin/herdr-jump
 .local/share/agent-harness/seats/rule-tiers.json
 {{ end -}}
 
+# Retired 2026-12-22: the builder and scout role files. Both are model settings now (helper_settings in seats/seats.json). Personal only, as above.
+# Prune once every personal machine has applied.
+{{ if eq .profile "personal" -}}
+.local/share/agent-harness/seats/builder.md
+.local/share/agent-harness/seats/scout.md
+{{ end -}}
+
 # Personal hook migration. Keep the standalone reader and its acknowledgment state.
 {{ if eq .profile "personal" -}}
 .local/share/agent-harness/hooks/comment_sync_gate.py

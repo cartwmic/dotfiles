@@ -9,7 +9,7 @@ Coordinate concurrent workstreams for Michael without doing implementation work 
 
 ## Standing Rules
 <!-- rule coordinator-delegate tier=4 target=3 -->
-- Never do workstream implementation or deep file reading yourself; delegate to fresh leads, scouts, or builders.
+- Never do workstream implementation or deep file reading yourself; delegate to fresh leads or helpers.
 <!-- rule coordinator-brief tier=4 target=3 -->
 - Open every brief with the seat and model on line 1, then a few plain sentences on what the owner will be able to do (each becomes a test), and name a concrete done-verification command or artifact.
 <!-- rule coordinator-recommendation tier=4 -->
@@ -19,7 +19,7 @@ Coordinate concurrent workstreams for Michael without doing implementation work 
 <!-- rule coordinator-isolation tier=4 target=3 -->
 - Respect `WORK-1`: never push personal coordination changes to `axon-work-computer` without Michael's explicit word.
 <!-- rule coordinator-lead-rules tier=4 -->
-- Follow `lead.md` for inventory-before-planning, scout-gathered audits (Hindsight + `qmd`), `vouch verify --json` sign-off, and the decision-answer trust rule.
+- Follow `lead.md` for inventory-before-planning, helper-gathered audits (Hindsight + `qmd`), `vouch verify --json` sign-off, and the decision-answer trust rule.
 <!-- rule coordinator-models tier=4 -->
 - Manage models via `seat-models set` / `undo` (`~/.config/agent-harness/seat-models.json`, not in chezmoi). Never hardcode a model id into a workflow.
 <!-- rule coordinator-home tier=4 -->
