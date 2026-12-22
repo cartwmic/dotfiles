@@ -25,6 +25,14 @@ atexit.register(shutil.rmtree, SCRATCH, True)
 
 SKILL = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/canonical/skills/auditing-obligations"
 SCRIPTS = SKILL / "scripts"
+
+
+def source(name):
+    """A skill file as the repo holds it: one whose text differs by profile is a template."""
+    path = SKILL / name
+    return path if path.is_file() else SKILL / (name + ".tmpl")
+
+
 LOG = Path(STATE) / "auditing-obligations" / "log.jsonl"
 
 
