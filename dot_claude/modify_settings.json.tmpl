@@ -267,7 +267,7 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
       | if .hooks[$event] == [] then del(.hooks[$event]) else . end
       | if .hooks == {} then del(.hooks) else . end
     else . end;
-  def has($marker): (.command? // "") | contains($marker);
+  def holds($marker): (.command? // "") | contains($marker);
   def add($event; $group): .hooks[$event] = ((.hooks[$event] // []) + [$group]);
   def check($matcher; $command; $seconds): add("PreToolUse"; {matcher: $matcher, hooks: [{type: "command", command: $command, timeout: $seconds, onFailure: "block"}]});
   def on_stop($command): add("Stop"; {hooks: [{type: "command", command: $command}]});
@@ -278,13 +278,13 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
   def ensure_browse:
     strip("PreToolUse"; (.command? // "") | startswith($browsemarker)) | check("Bash|Monitor|Write|Edit|MultiEdit|NotebookEdit|Read|mcp__.*"; $browsecmd; 30);
   def ensure_lead_stop:
-    strip("Stop"; has($leadmarker) or has($acmarker) or has($jobsmarker))
+    strip("Stop"; holds($leadmarker) or holds($acmarker) or holds($jobsmarker))
     | (if $leadwant then on_stop($leadcmd) else . end)
     | (if $acwant then on_stop($accmd) else . end)
     | (if $personal then on_stop($jobscmd) else . end);
   # First in the pipeline: an event that holds only ours must not keep its place while the hook entries below are re-added after it.
   def strip_first:
-    def ours: has($svmarker) or has($callermarker) or ((.command? // "") | test("hooks/comment_sync_(gate|inject)[.]py"));  # the last two are retired
+    def ours: holds($svmarker) or holds($callermarker) or ((.command? // "") | test("hooks/comment_sync_(gate|inject)[.]py"));  # the last two are retired
     strip("PreToolUse"; ours) | strip("UserPromptSubmit"; ours) | strip("SessionStart"; ours);
   def ensure_vouch:
     if $svwant then

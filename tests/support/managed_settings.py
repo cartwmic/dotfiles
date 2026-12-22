@@ -10,10 +10,10 @@ def without_guard(settings):
         if kept != groups:
             hooks[event] = kept
     settings["hooks"] = {event: groups for event, groups in hooks.items() if groups}
-    settings["env"] = {name: value for name, value in settings.get("env", {}).items() if name != ADVISOR}
+    if not settings["hooks"]:
+        del settings["hooks"]
+    if settings.get("env", {}).pop(ADVISOR, None) and not settings["env"]:
+        del settings["env"]
     if "Artifact" in settings.get("permissions", {}).get("deny", []):
         del settings["permissions"]
-    for key in ("hooks", "env"):
-        if not settings[key]:
-            del settings[key]
     return settings
