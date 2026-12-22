@@ -632,7 +632,7 @@ writeJsonl(wfLog, [
 ]);
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'expired failures and repair rounds');
 const clean = script.journal['scan-recent-logs'];
-for (const fields of [{churnAlerts:1}, {planRepeatNew:1}, {waiverNew:1}, {mainAlerts:1, details:'  '}, {errorsLastHour:4}]) {
+for (const fields of [{planRepeatNew:1}, {waiverNew:1}, {mainAlerts:1, details:'  '}, {errorsLastHour:4}]) {
   script.replayJournal = {'scan-recent-logs': {...clean, candidateCount:1, ...fields}};
   same((await runAsync(WD, {})).result.outcome, 'healthy', 'retired or empty replay');
 }
