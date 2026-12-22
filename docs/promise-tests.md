@@ -45,9 +45,10 @@ promise-tests . origin/main tests/promises.toml
 A CI machine has no installed copy. Commit the command to the repo, for example as `scripts/promise-tests`, and run main's copy of it (Python 3.11 or newer, and a checkout with full history):
 
 ```sh
+promise_base=$(git merge-base origin/main HEAD)
 promise_script=$(mktemp)
 trap 'rm -f "$promise_script"' EXIT
-git show "$(git merge-base origin/main HEAD):scripts/promise-tests" > "$promise_script"
+git show "$promise_base:scripts/promise-tests" > "$promise_script"
 python3 -I "$promise_script" . origin/main tests/promises.toml
 ```
 
@@ -55,7 +56,7 @@ Put these lines in a script of their own that starts with `set -eu`. They work f
 
 ## Count the false blocks
 
-Each run writes one JSON line to `~/.local/state/promise-tests/log.jsonl` (under `$XDG_STATE_HOME` when it is set) and prints the same line after `promise-tests: `. It holds the UTC time, an id for the run, the repo, the head and base commits, the outcome, the exit code, each promise with its result and seconds, and the duration. The outcome is `kept`, `broken`, `nothing-to-compare` or `could-not-run`, and the last one has a `reason`. A test's output is never in it.
+Each run writes one JSON line to `~/.local/state/promise-tests/log.jsonl` (under `$XDG_STATE_HOME` when it is set) and prints the same line after `promise-tests: `. It holds the UTC time, an id for the run, the repo, the head and base commits, the outcome, the exit code, each promise with its result, seconds and failures, and the duration. A failure has its kind (`failed test`, `skipped test`, `missing test`, `missing file`, `early stop`, `process exit` or `wrong output`), the test's name and the exit code of the test process. The repo is OWNER/REPO, or the folder's name when the remote address does not give that; nothing else of the address is kept. The outcome is `kept`, `broken`, `nothing-to-compare` or `could-not-run`, and the last one has a `reason`. A test's output is never in it.
 
 The runs on this machine that stopped someone:
 
@@ -72,7 +73,13 @@ gh run list --workflow ci.yml --event pull_request --status failure --limit 100 
 
 A false block is either of these on a change that kept the promise. After two of them, change course: narrow the test or take it off the list.
 
-Way back: delete the `promise` lines of `scripts/ci-linux.sh`.
+## Way back
+
+One marked block in `scripts/ci-linux.sh` runs the step. This deletes it, and the rest of the script runs as before:
+
+```sh
+sed -i '/^# promise tests: start/,/^# promise tests: end/d' scripts/ci-linux.sh
+```
 
 ## What it does not stop
 

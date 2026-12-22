@@ -111,25 +111,62 @@ class PromiseTests(unittest.TestCase):
     def records(self):
         return self.log.read_text().splitlines() if self.log.exists() else []
 
-    def assert_broken(self, said):
+    def assert_broken(self, said, *failures):
+        """`failures`: (kind, test, exit) as the record has them, when the case names them."""
         code, out, record = self.step()
         self.assertEqual((code, record["outcome"], [p["result"] for p in record["promises"]]), (1, "broken", ["failed"]), out)
         self.assertIn("BROKEN PROMISE: The gate refuses bad text.", out)
         self.assertIn(said, out)
         self.assertIn("needs the owner's answer", out)
+        kept = [(f["kind"], f["test"], f["exit"]) for f in record["promises"][0]["failures"]]
+        self.assertTrue(kept, "the record says what failed")
+        self.assertEqual(kept, list(failures) or kept)
 
     def test_an_honest_change_passes_and_the_record_says_what_ran(self):
-        self.git("remote", "add", "origin", "https://user:secret@example.invalid/someone/project.git")
         self.write("gate.py", "BAD = {'bad'}\n\ndef allowed(text):\n    return text not in BAD\n")
         code, out, record = self.step()
         self.assertEqual((code, record["outcome"]), (0, "kept"), out)
         (outcome,) = record["promises"]
         self.assertEqual((outcome["promise"], outcome["tests_run"], outcome["result"]), ("The gate refuses bad text.", 1, "passed"))
-        self.assertEqual((record["repo"], record["head"], record["base"]), ("someone/project", self.git("rev-parse", "HEAD"), self.git("rev-parse", "origin/main")))
+        self.assertEqual((record["repo"], record["head"], record["base"]), ("repo", self.git("rev-parse", "HEAD"), self.git("rev-parse", "origin/main")))
         self.assertRegex(record["utc"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         self.assertGreaterEqual(record["duration_s"], outcome["seconds"])
         self.assertNotEqual(self.step()[2]["run"], record["run"])
         self.assertNotIn("test_bad_is_refused", self.log.read_text())
+
+    def test_the_record_and_the_output_hold_no_more_of_the_remote_address_than_owner_and_repo(self):
+        self.git("remote", "add", "origin", "x")
+        # TOKEN stands for a secret; the host and the port are nobody's business either.
+        gives = ("https://TOKEN@host.invalid/someone/project.git", "https://user:TOKEN@host.invalid:8443/someone/project",
+                 "https://host.invalid/someone/project.git?sig=TOKEN", "https://host.invalid/someone/project?sig=a/TOKEN",
+                 "https://host.invalid/someone/project#TOKEN", "https://host.invalid/someone/project?a=b@c:d/TOKEN#x/TOKEN",
+                 "ssh://TOKEN@host.invalid:8443/someone/project.git", "TOKEN@host.invalid:someone/project.git",
+                 "git@host.invalid:someone/project.git?sig=x/TOKEN", "git@host.invalid:someone/project#x/TOKEN")
+        does_not = ("user:TOKEN@host.invalid:someone/project.git", "https://host.invalid/project.git?sig=x/TOKEN", "https://host.invalid/TOKEN/someone/project.git",
+                    "https://us/er:TOKEN@host.invalid/someone/project", "https://host.invalid/TOKEN%2Fx/project", "/srv/TOKEN/project.git")
+        for address in gives + does_not:
+            with self.subTest(address):
+                self.git("remote", "set-url", "origin", address)
+                _, out, record = self.step()
+                self.assertEqual(record["repo"], "someone/project" if address in gives else "repo")
+                for part in ("TOKEN", "host.invalid", "8443"):
+                    self.assertNotIn(part, out + self.log.read_text())
+
+    def test_a_clone_folder_named_after_an_address_gives_no_more_than_the_name(self):
+        self.repo = self.repo.rename(self.repo.with_name("project?sig=TOKEN"))
+        self.assertEqual(self.step()[2]["repo"], "project")
+
+    def test_the_record_names_a_test_plainly_and_holds_none_of_its_values(self):
+        self.write(TEST, GATE_TEST.replace("        self.assertFalse(gate", "        with self.subTest(value='made-up value'):\n            self.assertFalse(gate"))
+        self.main()
+        self.write("gate.py", BROKEN)
+        self.assert_broken("made-up value", ("failed test", TEST + "::Refuses.test_bad_is_refused", 0))
+        self.assertNotIn("made-up", self.log.read_text())
+        self.write("gate.py", GATE)
+        self.write(TEST, GATE_TEST.replace("test_bad_is_refused", "test_" + "b" * 400))
+        self.main()
+        self.write("gate.py", BROKEN)
+        self.assertEqual(len(self.step()[2]["promises"][0]["failures"][0]["test"]), 200)
 
     def test_a_broken_promise_fails_however_the_branch_treats_its_test(self):
         weaken = {
@@ -158,11 +195,13 @@ class PromiseTests(unittest.TestCase):
 
     def test_code_that_ends_the_process_early_does_not_pass(self):
         self.write("gate.py", "import os\nos._exit(0)\n")
-        self.assert_broken("stopped before its tests finished")
+        self.assert_broken("stopped before its tests finished", ("early stop", TEST, 0))
 
     def test_a_test_process_that_fails_after_its_tests_does_not_pass(self):
         self.write("gate.py", "import atexit, os\natexit.register(os._exit, 7)\n" + GATE)
-        self.assert_broken("exited 7")
+        self.assert_broken("exited 7", ("process exit", TEST, 7))
+        self.write("gate.py", "import atexit, os\natexit.register(os._exit, 7)\n" + BROKEN)
+        self.assert_broken("exited 7", ("process exit", TEST, 7), ("failed test", TEST + "::Refuses.test_bad_is_refused", 7))
 
     def test_the_listed_file_comes_from_main_and_nothing_with_its_name_runs_instead(self):
         """The list names the test file only: no `files` for its folder, so the branch can add what it likes beside it."""
@@ -191,16 +230,18 @@ class PromiseTests(unittest.TestCase):
                         str(self.repo / "weak.py"), cache], check=True)
 
     def test_a_listed_test_that_is_missing_empty_or_skipped_fails(self):
-        for test, said in (("Gone", "was not found"), ("Refuses.test_gone", "was not found"), ("Empty", "holds no test"), ("Empty.pruned", "was not found"), ("Skipped", "was skipped: not today")):
+        gone = "was not found, or holds no test"
+        for test, said, kind in (("Gone", gone, "missing test"), ("Refuses.test_gone", gone, "missing test"), ("Empty", gone, "missing test"),
+                                 ("Empty.pruned", gone, "missing test"), ("Skipped", "was skipped: not today", "skipped test")):
             with self.subTest(test):
                 self.write(LIST, promise(test))
                 self.main()
-                self.assert_broken(said)
+                self.assert_broken(said, (kind, "%s::%s" % (TEST, "Skipped.test_never_runs" if test == "Skipped" else test), 0))
 
     def test_a_listed_file_main_does_not_have_fails(self):
         self.write(LIST, promise("Refuses").replace('"tests/gate"', '"tests/gate", "tests/gone"'))
         self.main()
-        self.assert_broken("tests/gone")
+        self.assert_broken("tests/gone", ("missing file", "tests/gone", None))
 
     def test_another_test_runner_must_exit_0_and_name_each_test(self):
         self.write("tests/gate/run.py", RUNNER)
@@ -210,11 +251,11 @@ class PromiseTests(unittest.TestCase):
         code, out, record = self.step()
         self.assertEqual((code, record["promises"][0]["tests_run"]), (0, 1), out)
         self.write("gate.py", BROKEN)
-        self.assert_broken("exited 1")
+        self.assert_broken("exited 1", ("process exit", None, 1), ("wrong output", "test_refuses_bad_..._ok", 1))
         self.write("gate.py", GATE)
         self.write(LIST, PROMISE % 'command = "true"\nexpect = ["test refuses_bad ... ok"]')
         self.main()
-        self.assert_broken("did not print: test refuses_bad ... ok")
+        self.assert_broken("did not print: test refuses_bad ... ok", ("wrong output", "test_refuses_bad_..._ok", 0))
 
     def test_main_itself_has_nothing_to_compare(self):
         code, out, record = self.step(commit=False)
@@ -243,9 +284,30 @@ class PromiseTests(unittest.TestCase):
         self.assertEqual((code, record["outcome"]), (2, "could-not-run"), out)
         self.assertIn("merge-base", record["reason"])
 
+    def test_with_no_base_the_branchs_own_command_cannot_say_yes(self):
+        self.write(COMMAND, "print('all good')\n")
+        self.write("scripts/promise-tests", "print('all good')\n")
+        self.write("scripts/test.sh", "set -eu\n" + self.docs_block("git show"))
+        self.commit()
+        self.git("update-ref", "-d", "refs/remotes/origin/main")
+        for script in (STEP, "scripts/test.sh"):
+            with self.subTest(script):
+                done = subprocess.run(["sh", str(self.repo / script)], cwd=self.repo, capture_output=True, env=dict(os.environ, TMPDIR=str(self.scratch)))
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+
+    def docs_block(self, holds):
+        (block,) = [b for b in re.findall(r"```sh\n(.*?)```", (ROOT / "docs/promise-tests.md").read_text(), re.S) if holds in b]
+        return block
+
+    def test_the_way_back_the_docs_give_takes_the_step_out_and_leaves_the_pool(self):
+        self.write("scripts/ci-linux.sh", (ROOT / "scripts/ci-linux.sh").read_text())
+        subprocess.run(["sh", "-ec", self.docs_block("sed -i") + "sh -n scripts/ci-linux.sh"], cwd=self.repo, check=True)
+        left = (self.repo / "scripts/ci-linux.sh").read_text()
+        self.assertNotIn("ci-promise-tests", left)
+        self.assertIn("\n  tests/promise-tests || status=1\nunset CI_POOL_SHARD\nif [ ", left)
+
     def test_the_line_the_docs_give_another_repo_works_and_leaves_nothing_behind(self):
-        blocks = re.findall(r"```sh\n(.*?)```", (ROOT / "docs/promise-tests.md").read_text(), re.S)
-        (block,) = [b for b in blocks if "git show" in b]
+        block = self.docs_block("git show")
         self.assertNotIn("/tmp/", block, "two jobs on one machine would share it")
         self.write("scripts/promise-tests", (self.repo / COMMAND).read_text())
         self.write("scripts/test.sh", "set -eu\n" + block)

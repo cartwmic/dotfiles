@@ -9,8 +9,9 @@ Take this script from the merge base as well when the repo holds a copy of it. d
 Exit 0 when every promise holds or there is nothing to compare, 1 when one is broken, 2 when the check could not run.
 
 Record: one JSON line per run in ${XDG_STATE_HOME:-~/.local/state}/promise-tests/log.jsonl, written on every exit path and printed after `promise-tests: `:
-{utc, run, repo, head, base, outcome (kept|broken|nothing-to-compare|could-not-run), exit, promises [{promise, tests_run, result (passed|failed), seconds}],
- reason (only when it could not run), duration_s}. Never a test's output. --help writes none.
+{utc, run, repo, head, base, outcome (kept|broken|nothing-to-compare|could-not-run), exit, promises [{promise, tests_run, result (passed|failed), seconds,
+ failures [{kind (failed test|skipped test|missing test|missing file|early stop|process exit|wrong output), test, exit}]}], reason (only when it could not run),
+ duration_s}. `exit` in a failure is the test process's own. Never a test's output or git's. --help writes none.
 """
 import json
 import os
@@ -40,13 +41,15 @@ for name in names:
     except TypeError as e:  # the name is there and is not a test
         loader.errors.append(str(e))
     if loader.errors or not suite.countTestCases():
-        answers.append([name, 0, ["%s was not found, or holds no test" % name]])
+        answers.append([name, 0, [["missing test", name, "was not found, or holds no test"]]])
         continue
     result = unittest.TextTestRunner(stream=sys.stdout, verbosity=2).run(suite)
-    bad = ["%s failed" % test.id() for test, _ in result.failures + result.errors]
-    bad += ["%s was skipped: %s" % (test.id(), why) for test, why in result.skipped]
-    bad += ["%s is marked as an expected failure" % test.id() for test in [t for t, _ in result.expectedFailures] + result.unexpectedSuccesses]
-    answers.append([name, result.testsRun, bad if bad or result.testsRun else ["%s ran no test" % name]])
+    bad = [["failed test", test, "failed"] for test, _ in result.failures + result.errors]
+    bad += [["skipped test", test, "was skipped: %s" % why] for test, why in result.skipped]
+    bad += [["failed test", test, "is marked as an expected failure"] for test in [t for t, _ in result.expectedFailures] + result.unexpectedSuccesses]
+    # A subtest is named by its test: its own name holds the values it ran with.
+    bad = [[kind, getattr(test, "test_case", test).id().removeprefix(spec.name + "."), why] for kind, test, why in bad]
+    answers.append([name, result.testsRun, bad if bad or result.testsRun else [["missing test", name, "ran no test"]]])
 with open(out, "w") as f:
     json.dump(answers, f)
 """
@@ -59,7 +62,8 @@ class CannotRun(Exception):
 def git(repo, *args, stdin=None, env=None):
     done = subprocess.run(["git", "-C", repo, *args], input=stdin, capture_output=True, env=env)
     if done.returncode != 0:
-        raise CannotRun("git %s failed: %s" % (args[0], done.stderr.decode(errors="replace").strip()))
+        print(done.stderr.decode(errors="replace").strip(), file=sys.stderr, flush=True)  # not in the record: git may name the remote's address
+        raise CannotRun("git %s failed (exit %d)" % (args[0], done.returncode))
     return done.stdout
 
 
@@ -96,8 +100,13 @@ def copy_tree(repo, judge, files, scratch):
     return tree
 
 
+def fault(kind, test, words, code=None):
+    """One thing that went wrong: what the record keeps of it, and the words for the reader. A name keeps a plain shape and a bounded length."""
+    return {"kind": kind, "test": test and re.sub(r"[^\w./:-]+", "_", test, flags=re.A)[:200], "exit": code}, words
+
+
 def run_python(tree, tests, scratch):
-    """(tests run, [what went wrong]). One process per test file, so no file sees another's modules."""
+    """(tests run, [faults]). One process per test file, so no file sees another's modules."""
     by_file = {}
     for test in tests:
         path, _, name = test.partition("::")
@@ -108,32 +117,32 @@ def run_python(tree, tests, scratch):
         # The cache folder is moved away, so a compiled file committed on the branch is never loaded for a source file.
         done = subprocess.run([sys.executable, "-P", "-X", "pycache_prefix=" + os.path.join(scratch, "pycache"), "-c", RUNNER, path, out, *names],
                               cwd=tree, stderr=subprocess.STDOUT)
-        if done.returncode:
-            wrong.append("%s exited %d" % (path, done.returncode))
         if not os.path.exists(out):  # it died on the way: an import error, or an exit from inside the code under test
-            wrong.append("%s stopped before its tests finished" % path)
+            wrong.append(fault("early stop", path, "%s stopped before its tests finished (exit %d)" % (path, done.returncode), done.returncode))
             continue
+        if done.returncode:
+            wrong.append(fault("process exit", path, "%s exited %d" % (path, done.returncode), done.returncode))
         with open(out) as f:
             answers = json.load(f)
         os.unlink(out)
         for _, count, bad in answers:
             ran += count
-            wrong += ["%s: %s" % (path, b) for b in bad]
+            wrong += [fault(kind, "%s::%s" % (path, test), "%s: %s %s" % (path, test, why), done.returncode) for kind, test, why in bad]
     return ran, wrong
 
 
 def run_command(tree, command, expect):
-    """(tests run, [what went wrong]) for any other test runner: it must exit 0 and print a line holding each expected text, so a missing or skipped test fails."""
+    """(tests run, [faults]) for any other test runner: it must exit 0 and print a line holding each expected text, so a missing or skipped test fails."""
     done = subprocess.run(["sh", "-c", command], cwd=tree, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     text = done.stdout.decode(errors="replace")
     print(text, flush=True)
     missing = [e for e in expect if not any(e in line for line in text.splitlines())]
-    wrong = ["`%s` exited %d" % (command, done.returncode)] if done.returncode else []
-    return len(expect) - len(missing), wrong + ["`%s` did not print: %s" % (command, e) for e in missing]
+    wrong = [fault("process exit", None, "`%s` exited %d" % (command, done.returncode), done.returncode)] if done.returncode else []
+    return len(expect) - len(missing), wrong + [fault("wrong output", e, "`%s` did not print: %s" % (command, e), done.returncode) for e in missing]
 
 
 def check(promise, absent, judge, tree, scratch):
-    missing = ["the list names %s, which is not in the copy at %s" % (f, judge) for f in promise["files"] if f in absent]
+    missing = [fault("missing file", f, "the list names %s, which is not in the copy at %s" % (f, judge)) for f in promise["files"] if f in absent]
     if missing:
         return 0, missing
     if "tests" in promise:
@@ -142,10 +151,11 @@ def check(promise, absent, judge, tree, scratch):
 
 
 def repo_name(repo):
-    """OWNER/REPO from the origin's address, which may hold a password; with no origin, the folder's name."""
+    """OWNER/REPO when the whole origin address has a shape that gives it, else the folder's name. No other part of the address: it may hold a password or a token."""
     done = subprocess.run(["git", "-C", repo, "remote", "get-url", "origin"], capture_output=True, text=True)
-    name = re.search(r"([^/:@]+/[^/:@]+?)(\.git)?/?$", done.stdout.strip())
-    return name.group(1) if name else os.path.basename(repo)
+    server = r"(?:(?:https?|ssh|git)://(?:[^/?#@]*@)?[^/?#@:]+(?::\d+)?/|(?:[^/?#@:]+@)?[^/?#@:]+:)"
+    name = re.fullmatch(server + r"([\w.-]+/[\w.-]+?)(?:\.git)?/?(?:[?#].*)?", done.stdout.strip(), re.A)
+    return name.group(1) if name else re.match(r"[\w. -]*", os.path.basename(repo)).group()  # a clone's folder can carry the address's query too
 
 
 def judge_head(argv, record):
@@ -177,11 +187,12 @@ def judge_head(argv, record):
             ran, wrong = check(promise, absent, judge, tree, scratch)
             if wrong:
                 broken.append((promise["says"], wrong))
+            failures = [kept for i, (kept, _) in enumerate(wrong) if kept not in [k for k, _ in wrong[:i]]]
             record["promises"].append({"promise": promise["says"], "tests_run": ran, "result": "failed" if wrong else "passed",
-                                       "seconds": round(time.monotonic() - started, 1)})
+                                       "seconds": round(time.monotonic() - started, 1), "failures": failures})
     for says, wrong in broken:
         print("\npromise-tests: BROKEN PROMISE: %s" % says)
-        for line in wrong:
+        for _, line in wrong:
             print("  " + line)
         print("  These are %s's tests, run on this branch's code. Fix the code so they pass.\n"
               "  A real change to this promise needs the owner's answer: ask before you go on." % base_ref)
@@ -202,7 +213,7 @@ def main(argv):
         record["reason"] = str(e)
     except Exception as e:  # a fault of this command is not a broken promise
         traceback.print_exc()
-        record["reason"] = "%s: %s" % (type(e).__name__, e)
+        record["reason"] = "a fault of this command: %s" % type(e).__name__
     finally:
         record["duration_s"] = round(time.monotonic() - started, 1)
         line = json.dumps(record)

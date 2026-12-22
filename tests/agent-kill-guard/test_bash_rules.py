@@ -85,7 +85,7 @@ class RawMerge(unittest.TestCase):
         for raw in ("gh pr merge 7", "gh pr merge 7 --admin", self.GATED, "gh api -X PUT repos/cartwmic/dotfiles/pulls/7/merge"):
             name, message, _ = bash_rules.refusal(raw, context)
             self.assertEqual(name, "raw_merge")
-            self.assertRegex(message, r"\bland (?!--)")  # the commands to use instead; the sentence around them may change
+            self.assertRegex(message, r"\bland (?!--)")  # the commands to use instead; test_merge_stopped.py holds the other words to what each harness needs
             self.assertRegex(message, r"\bland --override\b")
         for repo in ("cartwmic/homelab", "cartwmic/pi-response-visibility"):
             self.assertIsNone(bash_rules.check(self.GATED + " -R " + repo, context))

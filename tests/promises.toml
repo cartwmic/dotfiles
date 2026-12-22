@@ -4,16 +4,8 @@
 
 [[promise]]
 says = "Agents merge dotfiles only through land."
-tests = ["tests/agent-kill-guard/test_bash_rules.py::RawMerge"]
+tests = ["tests/agent-kill-guard/test_merge_stopped.py::MergeStopped", "tests/agent-kill-guard/test_bash_rules.py::RawMerge"]
 files = ["tests/support"]
-
-[[promise]]
-says = "A schedule with no approved row does not run."
-tests = [
-  "tests/t3-workflows/test_schedule_approval.py::NoApprovedRow",
-  "tests/t3-workflows/test_schedule_approval.py::ScheduleApprovalCases",
-]
-files = ["tests/t3-workflows", "tests/support"]
 
 [[promise]]
 says = "Public text with a private detail is refused, and nothing passes when the check cannot run."

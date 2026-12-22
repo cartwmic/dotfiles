@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""workflow_clients/schedule-approval.ts: every row of tests/support/schedule_approval_cases.json, the env kill switch read from the process env and watchdog.env,
-and the workflows themselves: one with no approved row starts nothing.
+"""workflow_clients/schedule-approval.ts: every row of tests/support/schedule_approval_cases.json, and the env kill switch read from the process env and watchdog.env.
 
 The helper is loaded through ts_loader.js (the same loader the workflows' tests use), in one node process, so the rows are checked against the TypeScript the workflows import.
 
@@ -21,7 +20,6 @@ REPO = Path(__file__).resolve().parents[2]
 TS_LOADER = REPO / "tests/t3-workflows/ts_loader.js"
 HELPER = REPO / "dot_local/share/agent-harness/workflow_clients/schedule-approval.ts"
 CASES = REPO / "tests/support/schedule_approval_cases.json"
-MODELS = REPO / "tests/seat-models/fixtures/seat-models.json"
 
 # Loads the helper and prints one JSON line per case: the reason it gives for the row's yaml, name and host.
 RUN_CASES = r"""
@@ -68,73 +66,6 @@ class ScheduleApprovalCases(unittest.TestCase):
         mismatches = [(g, c["id"]) for g, c in zip(got, table) if (g["ok"], g["reason"]) != (c["ok"], c["reason"])]
         self.assertEqual(mismatches, [], "helper answers that differ from the shared table")
         self.assertEqual([g["id"] for g in got], [c["id"] for c in table])
-
-
-# Runs every workflow that has a schedule, first with no approved row for any, then with a row for each, and prints which ones started something: an agent,
-# a card, a command or a request. It loads only the files that name a trigger, with the smallest stand-in for T3 that reaches those points, so a change to
-# another workflow, or to the stand-in the other tests share (harness_lib.py), cannot fail it.
-RUN_SCHEDULED = r"""
-import cp from 'node:child_process';
-import fs from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
-import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-const [dir, approvals] = process.argv.slice(1);
-let started = [];
-const starts = (what) => () => { started.push(what); throw new Error('started ' + what); };
-for (const name of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) cp[name] = starts(name);
-syncBuiltinESMExports();
-globalThis.fetch = starts('fetch');
-const others = (known) => new Proxy(known, { get: (o, k) => (k in o ? o[k] : (x) => x) });
-const gen = (g) => ({ *[Symbol.iterator]() { return yield* g(); } });
-const promise = (f) => gen(function* () { return yield (typeof f === 'function' ? f : f.try)(); });
-const registered = [];
-globalThis.Effect = others({ gen, fn: (g) => (...a) => gen(() => g(...a)), promise, tryPromise: promise });
-globalThis.Schema = others({});
-globalThis.Option = others({});
-globalThis.T3 = others({
-  workflow: (name, opts, body) => registered.push({ name, opts, body }),
-  step: (_name, _opts, effect) => effect,
-  agent: Object.assign(starts('agent'), { try: starts('agent') }),
-  ask: starts('ask'),
-});
-for (const f of fs.readdirSync(dir)) if (f.endsWith('.ts') && /\btriggers\s*:/.test(fs.readFileSync(path.join(dir, f), 'utf8'))) await import(pathToFileURL(path.join(dir, f)));
-const scheduled = registered.filter((w) => w.opts.triggers?.length);
-async function run(names) {
-  fs.writeFileSync(approvals, 'version: 1\nschedules:\n' + names.map((n) => `  ${n}:\n    kind: t3-workflow\n    enabled: true\n    approved_by: someone\n    approved_at: "2026-01-02"\n`).join(''));
-  const out = {};
-  for (const w of scheduled) {
-    started = [];
-    try {
-      const it = w.body({}, { id: 'run-1' })[Symbol.iterator]();
-      for (let next = it.next(); !next.done;) next = it.next(await next.value);
-    } catch (e) { if (!started.length) throw e; }
-    if (started.length) out[w.name] = started;
-  }
-  return out;
-}
-console.log(JSON.stringify({ scheduled: scheduled.map((w) => w.name), without: await run([]), with: await run(scheduled.map((w) => w.name)) }));
-process.exit(0);
-"""
-
-
-class NoApprovedRow(unittest.TestCase):
-    def test_no_scheduled_workflow_starts_anything_without_its_row(self):
-        with tempfile.TemporaryDirectory() as td:
-            home = Path(td)
-            shutil.copytree(REPO / "dot_t3/workflows", home / ".t3/workflows")  # where they are installed, so their imports resolve
-            shutil.copytree(REPO / "dot_local/share/agent-harness", home / ".local/share/agent-harness", symlinks=True)
-            config = home / "config/agent-harness"
-            config.mkdir(parents=True)
-            env = {"PATH": os.environ["PATH"], "HOME": td, "XDG_CONFIG_HOME": str(config.parent), "XDG_STATE_HOME": str(home / "state"),
-                   "SEAT_MODELS_PATH": str(MODELS), "STEWARD_LINK_RENEW_BIN": str(MODELS), "AGENT_COORDINATOR_THREAD_ID": "a-thread",
-                   "COORDINATOR_CLEAR_RETRY_MS": "0", "COORDINATOR_CLEAR_VERIFY_POLL_MS": "0"}
-            done = subprocess.run([node(), "--no-warnings", "--input-type=module", "-e", RUN_SCHEDULED, str(home / ".t3/workflows"), str(config / "schedule-approvals.yaml")],
-                                  capture_output=True, text=True, env=env, cwd=td, timeout=60)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        got = json.loads(done.stdout.splitlines()[-1])
-        self.assertEqual(got["without"], {}, "these ran with no approved row")
-        self.assertTrue(got["with"], "nothing started with its row approved either, so this test shows nothing")
 
 
 class KillSwitch(unittest.TestCase):

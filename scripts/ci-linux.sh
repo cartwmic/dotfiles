@@ -5,7 +5,7 @@
 # with CI_OLD_SUITE=1, each in a process of their own after it).
 #
 # CI_POOL_SHARD selects one partition of the same list. Only leg 1 runs Node/Bun, held tests and one-off checks,
-# except the promise tests: promise_leg below names their leg.
+# except the promise tests, which run on one other leg.
 # The full run installs bun (scripts/ci-install-tool.sh, pinned in scripts/ci-tool-pins.txt) unless it is on PATH already, and the Pi SDK from npm (pinned below); both go into folders it removes when it ends, except that the Pi SDK is also kept in ${XDG_CACHE_HOME:-~/.cache}/dotfiles-ci and reused while its version and node's version are the same. It assumes these are on PATH: npm, chezmoi (the render tests), zsh, lsof and rsync (the
 # agent-scratch, zshenv and agent-docker tests), node, and python3 (3.14). tests/omarchy-remote-unlock also
 # needs sshd (openssh-server) and skips without it; tests/le-verify-clean needs bwrap (bubblewrap) and skips without it. CI installs chezmoi and the
@@ -472,17 +472,6 @@ if [ "$is_secondary_pool" -eq 0 ] && [ -z "${KGATE_SCRIPT:-}" ]; then
   export KGATE_SCRIPT
   kgate_script_dir=$(dirname "$KGATE_SCRIPT")
 fi
-# Main's copy of a few key tests, run on this code beside the pool (docs/promise-tests.md). promise_leg is the one place that names their leg.
-promise_leg=5/11
-promise_pid=
-case "$ci_pool_shard" in
-  ""|"$promise_leg")
-    promise_log=$(mktemp "${TMPDIR:-/tmp}/ci-linux-promise.XXXXXX")
-    promise_started=$(date +%s)
-    scripts/ci-promise-tests.sh >"$promise_log" 2>&1 &
-    promise_pid=$!
-    ;;
-esac
 . scripts/ci-wait.sh   # ci_wait: a run outside ci-par prints ci-par's FAIL line when it fails, so the merge gate sees it
 logs=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-logs.XXXXXX")
 echo "[ci-linux] per-suite logs: $logs"
@@ -655,11 +644,11 @@ python3 scripts/ci-par.py \
   tests/reviewing-prs \
   tests/promise-tests || status=1
 unset CI_POOL_SHARD
-if [ -n "${promise_pid:-}" ]; then
-  ci_wait promise-tests "$promise_pid" "$promise_started"
-  cat "$promise_log"
-  rm -f "$promise_log"
-fi
+# promise tests: start. Main's copy of a few key tests, run on this code, on one leg (docs/promise-tests.md, which also has the way back).
+case "$ci_pool_shard" in
+  ""|5/11) scripts/ci-promise-tests.sh & ci_wait promise-tests $! "$(date +%s)" ;;
+esac
+# promise tests: end
 if [ "${is_secondary_pool:-0}" -eq 1 ]; then exit "$status"; fi
 
 # tests/kgate/timing-bound.txt holds the kgate tests that wait on the clock with a deadline of a few seconds and fail under load. Today every line of it is a pruned test,
