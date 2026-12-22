@@ -631,6 +631,34 @@ class DotfilesUndo(unittest.TestCase):
         self.ok(**real)
         self.same(self.two, but=())
 
+    def test_a_save_after_an_update_by_hand_that_stopped_part_way_keeps_the_installed_version_and_the_owners_edit(self):
+        """The part-way version changed a file, a mode and a link, made a folder, and removed a file and a folder with one in it."""
+        for name in ("dot_old/sub/file", "dot_gone"):
+            write(self.src / name, "three\n")
+        three = self.third()
+        self.apply()
+        write(self.home / ".claude/settings.json", "the owner's edit\n")
+        installed, chezmoi = self.picture(), self.state()["as_installed"][self.state()["db"]]
+        shutil.rmtree(self.src / "dot_old")
+        (self.src / "dot_gone").unlink()
+        (self.src / "private_executable_dot_mode").rename(self.src / "dot_mode")
+        write(self.src / ".chezmoiremove", ".dropped\n.old\n.gone\n")
+        for name in ("dot_claude/settings.json", "dot_changed", "symlink_dot_link", "dot_newer/file"):
+            write(self.src / name, "four\n")
+        self.commit("Version four")
+        self.update_by_hand(code=3)
+        self.assertEqual("the owner's edit\n", (self.home / ".claude/settings.json").read_text())
+        write(self.src / "dot_changed", "five\n")
+        self.commit("Version five")
+        self.apply()
+        five = self.picture()
+        self.ok()
+        self.assertEqual(three, self.log()[-1]["restored"])
+        self.same(installed, but=())
+        self.assertEqual(chezmoi, self.state()["as_installed"][self.state()["db"]])
+        self.ok("--forward")
+        self.same(five, but=())
+
     # --- which version is good ----------------------------------------------------------------------------------------------------------------
 
     def test_a_version_whose_setup_script_failed_is_gone_past(self):
@@ -659,6 +687,18 @@ class DotfilesUndo(unittest.TestCase):
                 self.assertIs(self.state()["installed"]["finished"], False)
                 self.ok()
                 self.same(self.two, but=())
+
+    def test_a_failed_version_that_was_installed_over_by_hand_has_no_copy(self):
+        """Its files were gone before anything could be saved; a copy under its name would hold the newer version's."""
+        bad = self.third(SETUP.replace("VERSION", "three") + "exit 1\n")
+        self.update_by_hand(code=1)
+        write(self.src / "dot_changed", "four\n")
+        write(self.src / "run_onchange_after_20_setup.sh", SETUP.replace("VERSION", "four"))
+        self.commit("Version four")
+        self.update_by_hand()
+        self.assertEqual("no-copy", self.fails("--to", bad[:12]))
+        self.ok()
+        self.same(self.two, but=())
 
     def test_with_no_finished_version_it_says_so_and_names_the_way(self):
         for folder in (self.home, self.work / "cfg"):

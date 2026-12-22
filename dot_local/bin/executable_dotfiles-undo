@@ -162,7 +162,7 @@ def from_chezmoi(entry, at):
     """Whether what is at a path is what chezmoi says it wrote there (`at`, from its own state)."""
     if entry[0] == "link":
         return at["type"] == "symlink" and at.get("contentsSHA256") == hashlib.sha256(entry[1].encode()).hexdigest()
-    return entry == {"file": ["file", at.get("mode", 0) & 0o7777, at.get("contentsSHA256")], "dir": ["dir", at.get("mode", 0) & 0o7777]}.get(at["type"])
+    return entry == {"file": ["file", at.get("mode", 0) & 0o7777, at.get("contentsSHA256")], "dir": ["dir", at.get("mode", 0) & 0o7777], "remove": ABSENT}.get(at["type"])
 
 
 def state_home():
@@ -403,7 +403,9 @@ class Store:
             print("Could not check for an update by hand that stopped part-way: %s." % error)
             return None, set()
         was = self.installed()
-        return head, {rel for rel, at in wrote.items() for entry in [self.entry(rel, False)] if entry != was.get(rel) and from_chezmoi(entry, at)}
+        found = {rel for rel, at in wrote.items() for entry in [self.entry(rel, False)] if entry != was.get(rel, ABSENT) and from_chezmoi(entry, at)}
+        removed = tuple(rel + os.sep for rel in found if wrote[rel]["type"] == "remove")   # of a folder chezmoi removed, its state names only the folder
+        return head, found | {rel for rel in was if rel.startswith(removed)}
 
     def read_back(self, rel):
         try:
@@ -555,13 +557,17 @@ def save(store, args, record):
     wrote = store.wrote()   # a file the new version no longer has is only named there
     paths.update(wrote)
     state["managed"] = sorted({*state["managed"], *paths} - {state["db"]})
+    newer = store.newer()[1] if new and state["as_installed"] and before["finished"] and not (args.written or args.applied) else set()
+    if newer:   # an update by hand stopped part-way: these files, and chezmoi's state, are a version's that was never recorded
+        store.look(False, newer, new_is_absent=True)
+        newer.add(state["db"])
     now = store.look(True, paths, new_is_absent=args.applied or args.written)
     state["installed"] = before
     if new or before["finished"]:   # an install that has begun may have made files itself; any other new one was there before this
         state["theirs"] = sorted({*state["theirs"], *store.since(now)})
     if new:
         if not (args.written or args.applied):
-            kept = now if wrote or not first else None   # a new machine: the files before its first install are not a setup to go back to
+            kept = {**now, **{rel: store.installed()[rel] for rel in newer}} if wrote or not first else None   # what was there before a new machine's first install is no setup
         elif state["as_installed"] and before["finished"]:   # chezmoi's files are the new version's already
             kept = store.as_it_left(now) if args.written else state["as_installed"]
         else:

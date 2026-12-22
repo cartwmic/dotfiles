@@ -89,7 +89,7 @@ class FromChezmoi(unittest.TestCase):
         link = {"type": "symlink", "contentsSHA256": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"}   # of "x"
         file, folder = {"type": "file", "mode": 0o600, "contentsSHA256": "new"}, {"type": "dir", "mode": (1 << 31) + 0o755}
         for want, entry, at in ((True, NEW, file), (False, MINE, file), (False, ["file", 0o644, "new"], file), (False, NO, file), (True, FOLDER, folder), (False, FOLDER, file),
-                                (True, ["link", "x"], link), (False, ["link", "y"], link), (False, ["link", "x"], file), (False, NO, {"type": "remove"})):
+                                (True, ["link", "x"], link), (False, ["link", "y"], link), (False, ["link", "x"], file), (True, NO, {"type": "remove"}), (False, MINE, {"type": "remove"})):
             with self.subTest(entry=entry, at=at):
                 self.assertIs(want, undo.from_chezmoi(entry, at))
 

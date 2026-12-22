@@ -1039,6 +1039,30 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
                 self.undo()
                 self.assertEqual(back_at + "\n", self.read(".a"))
 
+    def test_an_apply_after_an_update_by_hand_that_stopped_part_way_keeps_the_installed_version_and_the_owners_edit(self):
+        for route, code in (((".a", "--leave-pending", ".b"), 0), (("--whole-commit",), 1)):   # the whole apply holds back .b, which was edited, too
+            with self.subTest(route=route):
+                self.setUp()
+                self.write("dot_c", "two\n")
+                two = self.commit("two")
+                self.set_green(two)
+                self.assertEqual(0, self.apply("--contains", two, "--whole-commit").returncode)
+                (self.home / ".b").write_text("the owner's edit\n")
+                for name in ("dot_a", "dot_b", "dot_c", "dot_d"):
+                    self.write(name, "three\n")
+                self.commit("three")
+                half = subprocess.run(["dotfiles-update"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120,
+                                      env=dict(self.env, DOTFILES_UPDATE_CHEZMOI_ARGS=self.env["DOTFILES_APPLY_CHEZMOI_ARGS"]))
+                self.assertEqual((3, "three\n", "the owner's edit\n"), (half.returncode, self.read(".a"), self.read(".b")), half.stdout + half.stderr)
+                self.write("dot_a", "four\n")
+                four = self.commit("four")
+                self.set_green(four)
+                r = self.apply("--contains", four, *route)
+                self.assertEqual((code, "four\n"), (r.returncode, self.read(".a")), r.stdout + r.stderr)
+                self.undo()
+                self.assertEqual(["one\n", "the owner's edit\n", "two\n"], [self.read(name) for name in (".a", ".b", ".c")])
+                self.assertFalse((self.home / ".d").exists())
+
     def test_a_version_whose_every_time_script_fails_is_not_good_the_second_time_either(self):
         self.write("run_after_20_always.sh", "#!/bin/sh\nexit 1\n")
         change = self.commit("change")
