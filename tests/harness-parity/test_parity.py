@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 
@@ -363,6 +364,7 @@ JUDGE = "claude-judge"
 SCOUT = "seat-scout"
 SCOUT_DENIES = ["Edit", "Write", "NotebookEdit", "CronCreate", "CronDelete",
                 "ScheduleWakeup", "SendMessage", "mcp__t3-code"]
+AGY_PROFILE = Path(".t3/userdata/providers/antigravity") / hashlib.sha256(b"antigravity").hexdigest()
 
 
 def t3_inputs(home):
@@ -402,12 +404,14 @@ class Providers(unittest.TestCase):
         self.servers = {"hindsight": {"headers": {"Authorization": "hidden-header"}}}
         self.coordinator = {}
         self.scout = {"permissions": {"deny": SCOUT_DENIES + ["Artifact"]}}
+        self.installed = {SCOUT: self.scout, CHAT: self.chat}
+        self.expected = deepcopy(self.installed)
         self.assertEqual(self.compare(), [])
 
     def compare(self, profile="personal", linux=True):
         instances = {key: hp.provider_snapshot(value) for key, value in self.providers.items()}
         failures = hp.compare_t3_instances(profile, self.home, instances, self.models, self.coordinator,
-                                           self.chat, self.servers, scout=self.scout, linux=linux)
+                                           self.installed, self.expected, self.servers, linux=linux)
         self.assertNotIn("hidden-", json.dumps(failures))
         return [(f["harness"], f["item"]) for f in failures]
 
@@ -420,6 +424,13 @@ class Providers(unittest.TestCase):
                 self.assertIn((key, "enabled"), self.compare())
                 self.assertIn((key, "driver"), self.compare())
                 self.providers[key] = value
+
+    def test_codex_setup_mode(self):
+        for config, expected in (({}, []), ({"setupMode": "existing"}, []),
+                                 ({"setupMode": "managed"}, [("codex", "setupMode")])):
+            with self.subTest(config=config):
+                self.providers["codex"]["config"] = config
+                self.assertEqual(self.compare(), expected)
 
     def test_every_retired_instance_fails_even_disabled(self):
         for key in ("seat-lead", "seat-builder", "seat-computer", "seat-reviewer", "seat-planner",
@@ -463,7 +474,7 @@ class Providers(unittest.TestCase):
         del self.models["builder"], self.models["scout"]
         self.assertEqual(self.compare(), [])
         self.scout["permissions"]["deny"].remove("Write")
-        self.assertEqual(self.compare(), [(SCOUT, "permissions.deny.Write")])
+        self.assertEqual(self.compare(), [(SCOUT, "settings")])
         del self.providers[SCOUT]
         self.assertEqual(self.compare(), [(SCOUT, "providerInstances")])
 
@@ -484,10 +495,11 @@ class Providers(unittest.TestCase):
             self.assertEqual(self.compare(), [(SCOUT, "--settings")])
 
     def test_scout_requires_each_write_lock_denial(self):
+        required = self.expected[SCOUT]["permissions"]["deny"]
         for tool in SCOUT_DENIES:
             with self.subTest(tool=tool):
-                self.scout["permissions"]["deny"] = [t for t in SCOUT_DENIES if t != tool]
-                self.assertEqual(self.compare(), [(SCOUT, "permissions.deny." + tool)])
+                self.scout["permissions"]["deny"] = [t for t in required if t != tool]
+                self.assertEqual(self.compare(), [(SCOUT, "settings")])
 
     def test_scout_is_required_on_every_personal_platform(self):
         del self.providers[SCOUT]
@@ -557,12 +569,14 @@ class Providers(unittest.TestCase):
         config["launchArgs"] = args.replace("homelab-chat", "hidden-other")
         self.assertIn((CHAT, "--settings"), self.compare())
         self.assertIn((CHAT, "--mcp-config"), self.compare())
-        self.chat["hooks"]["PreToolUse"] = [{"hooks": "hidden-invalid"}]
-        self.assertIn((CHAT, "PreToolUse"), self.compare())
-        self.chat["hooks"]["PreToolUse"] = []
+        config["launchArgs"] = args
+        for hooks in ([{"hooks": "hidden-invalid"}], []):
+            self.chat["hooks"]["PreToolUse"] = hooks
+            self.assertEqual(self.compare(), [(CHAT, "settings")])
+        self.chat["hooks"] = self.expected[CHAT]["hooks"]
         self.chat["permissions"]["allow"] = []
-        self.assertIn((CHAT, "PreToolUse"), self.compare())
-        self.assertIn((CHAT, "permissions.allow"), self.compare())
+        self.assertEqual(self.compare(), [(CHAT, "settings")])
+        self.chat["permissions"] = self.expected[CHAT]["permissions"]
         for servers in ({}, {"hindsight": {}, "hidden-server": {}}, {"hidden-server": {}}):
             self.servers = servers
             self.assertIn((CHAT, "mcpServers"), self.compare())
@@ -742,6 +756,13 @@ class Installation(unittest.TestCase):
             self.assertIn(row["known_limit"], result.stdout)
             self.assertEqual(bool(row["failures"]), bool(code))
 
+    def test_log_failure_still_reports_the_limit(self):
+        home = self.homes["personal", "skills"]
+        result = home.live(home.home)  # A directory cannot be opened for append.
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--log", result.stderr)
+        self.assertIn(hp.KNOWN_LIMIT, result.stderr)
+
     def test_guard_missing_even_when_installer_agrees(self):
         source = self.private_source("no-browse")
         modifier = source / "dot_cursor/modify_hooks.json.tmpl"
@@ -871,6 +892,11 @@ class Installation(unittest.TestCase):
         path = home / hp.PROVIDERS
         path.parent.mkdir(parents=True)
         path.write_text(json.dumps({"providerInstances": providers}))
+        config = home / AGY_PROFILE / "config"
+        config.mkdir(parents=True)
+        (home / ".gemini/config/mcp_config.json").touch()
+        for name in ("hooks.json", "mcp_config.json"):
+            (config / name).symlink_to(home / ".gemini/config" / name)
         (fleet / "seat-scout.json").write_text(fixture.templates(["dot_claude/fleet/seat-scout.json.tmpl"])[0])
         (fleet / (CHAT + ".json")).write_text(fixture.templates(["dot_claude/fleet/seat-homelab-chat.json.tmpl"])[0])
         (fleet / "mcp-homelab-chat.json").write_text(json.dumps({
@@ -878,6 +904,41 @@ class Installation(unittest.TestCase):
         external = home / "external settings.json"
         external.write_text("{}")
         return fixture, providers
+
+    def test_antigravity_instance_links(self):
+        fixture, _ = self.t3_home()
+        home = fixture.home
+        profile = home / AGY_PROFILE
+        log = home / "links.jsonl"
+
+        def check(*names):
+            result = fixture.live(log)
+            self.assertEqual(result.returncode, int(bool(names)), result.stderr)
+            self.assertNotIn("hidden-", result.stdout + result.stderr + log.read_text())
+            self.assertEqual([(f["kind"], f["harness"], f["item"]) for f in json.loads(result.stdout)["failures"]],
+                             [("t3", "antigravity", "config/" + name) for name in names])
+
+        check()
+        saved = profile.rename(home / "saved")
+        with self.subTest(fault="missing profile"):
+            check("hooks.json", "mcp_config.json")
+        saved.rename(profile)
+        other = home / "hidden-other"
+        other.touch()
+        for name in ("hooks.json", "mcp_config.json"):
+            link = profile / "config" / name
+            link.unlink()
+            with self.subTest(name=name, fault="missing link"):
+                check(name)
+            link.symlink_to(other)
+            with self.subTest(name=name, fault="wrong link"):
+                check(name)
+            link.unlink()
+            link.write_text("hidden-stale")
+            with self.subTest(name=name, fault="regular file"):
+                check(name)
+            link.unlink()
+            link.symlink_to(home / ".gemini/config" / name)
 
     def test_scout_checks_the_installed_file_and_the_selected_path(self):
         fixture, providers = self.t3_home()
@@ -892,13 +953,14 @@ class Installation(unittest.TestCase):
 
         self.assertEqual(check(0), [])
         settings = json.loads(path.read_bytes())
+        self.assertTrue(set(SCOUT_DENIES) <= set(settings["permissions"]["deny"]))
         other = path.with_name("hidden-other.json")
         other.write_bytes(path.read_bytes())
         path.unlink()
         self.assertEqual(check(1), [(SCOUT, "--settings")])
         settings["permissions"]["deny"].remove("Write")
         path.write_text(json.dumps(settings))
-        self.assertEqual(check(1), [(SCOUT, "permissions.deny.Write")])
+        self.assertEqual(check(1), [(SCOUT, "settings")])
         providers[SCOUT]["config"]["launchArgs"] = f"--settings '{other}'"
         (fixture.home / hp.PROVIDERS).write_text(json.dumps({"providerInstances": providers}))
         self.assertEqual(check(1), [(SCOUT, "--settings")])

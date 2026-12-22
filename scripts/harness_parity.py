@@ -219,8 +219,6 @@ def compare_parity(manifest, profile, expected, actual, skills, seats):
 CLAUDE = "claudeAgent"
 CHAT = "seat-homelab-chat"
 SCOUT = "seat-scout"
-SCOUT_DENIES = ("Edit", "Write", "NotebookEdit", "CronCreate", "CronDelete",
-                "ScheduleWakeup", "SendMessage", "mcp__t3-code")
 JUDGE = "claude-judge"
 FIZZY = "CLAUDE_CODE_FIZZY_GROVE"
 ADVISOR_OFF = "CLAUDE_CODE_DISABLE_ADVISOR_TOOL"
@@ -233,10 +231,6 @@ ADAPTERS = ("agy-seat-", "pi-seat-", "codex-seat-", "cursor-seat-")
 
 def mapping(value):
     return value if isinstance(value, dict) else {}
-
-
-def strings(value):
-    return isinstance(value, list) and all(isinstance(item, str) for item in value)
 
 
 def launch_options(args):
@@ -270,7 +264,7 @@ def provider_snapshot(provider):
     entries = env if isinstance(env, list) else []
     names = {entry["name"] for entry in entries if isinstance(mapping(entry).get("name"), str)}
     return dict(driver=provider.get("driver"), enabled=provider.get("enabled"), name=provider.get("displayName"),
-                window=config.get("autoCompactWindow"), args=args, env=names)
+                window=config.get("autoCompactWindow"), setup_mode=config.get("setupMode"), args=args, env=names)
 
 
 def check_bindings(check, models, instances, defaults):
@@ -312,31 +306,16 @@ def check_bindings(check, models, instances, defaults):
         binding(label, entry)
 
 
-def check_homelab(check, fleet, instance, settings, servers):
+def check_homelab(check, fleet, instance, servers):
     flags = launch_options(instance["args"])
     check(ADVISOR_OFF in instance["env"], CHAT, ADVISOR_OFF)
     check(flags.get("--settings") == [str(fleet / "seat-homelab-chat.json")], CHAT, "--settings")
     check(flags.get("--strict-mcp-config") == [], CHAT, "--strict-mcp-config")
     check(flags.get("--mcp-config") == [str(fleet / "mcp-homelab-chat.json")], CHAT, "--mcp-config")
     check(set(servers) == {"hindsight"}, CHAT, "mcpServers", "expected only hindsight")
-    hooks = mapping(settings.get("hooks")).get("PreToolUse")
-    handlers = [mapping(h).get("hooks") for h in hooks] if isinstance(hooks, list) else []
-    check(any(isinstance(group, list) and any(mapping(h) for h in group) for group in handlers), CHAT, "PreToolUse")
-    allow = mapping(settings.get("permissions")).get("allow")
-    check(strings(allow) and any(tool.strip() for tool in allow), CHAT, "permissions.allow")
 
 
-def check_scout(check, fleet, instance, settings):
-    paths = launch_options(instance["args"]).get("--settings")
-    if paths != [str(fleet / "seat-scout.json")] or settings is None:
-        check(False, SCOUT, "--settings", "expected the installed seat-scout.json")
-        return
-    deny = mapping(settings.get("permissions")).get("deny")
-    for tool in SCOUT_DENIES:
-        check(strings(deny) and tool in deny, SCOUT, "permissions.deny." + tool, "required denial missing")
-
-
-def compare_t3_instances(profile, home, instances, models, coordinator, chat, servers, *, scout, linux):
+def compare_t3_instances(profile, home, instances, models, coordinator, installed, expected, servers, *, linux):
     """Compare installed snapshots only. Diagnostics use fixed names, never observed values."""
     failures = []
     if profile == WORK:
@@ -376,18 +355,26 @@ def compare_t3_instances(profile, home, instances, models, coordinator, chat, se
         if key in ("coordinator", CHAT):
             check(inst["window"] == "200000", key, "autoCompactWindow")
             check(FIZZY in inst["env"], key, FIZZY)
-        if key == "coordinator":
+        if key == "codex":
+            # T3 uses the existing home when setupMode is omitted.
+            check(inst["setup_mode"] != "managed", key, "setupMode", "managed Codex ignores ~/.codex")
+        elif key == "coordinator":
             check(inst["name"] == "Claude (coordinator)", key, "displayName")
             check(coordinator is not None, key, "--settings", "expected one readable settings file")
         elif key == SCOUT:
-            check_scout(check, fleet, inst, scout)
+            paths = launch_options(inst["args"]).get("--settings")
+            if paths != [str(fleet / "seat-scout.json")] or installed[SCOUT] is None:
+                check(False, SCOUT, "--settings", "expected the installed seat-scout.json")
+                continue
         elif key == CHAT:
-            check_homelab(check, fleet, inst, chat, servers)
+            check_homelab(check, fleet, inst, servers)
         elif key == JUDGE:
             args = ["--bare", "--settings", str(fleet / "judge.json"), "--tools", "NoTools",
                     "--disallowedTools", "mcp__t3-code", "--strict-mcp-config", "--mcp-config",
                     str(fleet / "mcp-scout.json"), "--disable-slash-commands"]
             check(inst["args"] == args, key, "launchArgs")
+        if key in (SCOUT, CHAT):
+            check(installed[key] == expected[key], key, "settings", "installed policy differs from source")
     return failures
 
 
@@ -533,6 +520,17 @@ def coordinator_settings(instances):
     return None
 
 
+def antigravity_links(home, profile):
+    # T3 sets GEMINI_HOME to the instance directory. Check only the bridge links.
+    instance = hashlib.sha256(b"antigravity").hexdigest()
+    config = home / ".t3/userdata/providers/antigravity" / instance / "config"
+    for name in ("hooks.json", "mcp_config.json"):
+        link = config / name
+        target = home / ".gemini/config" / name
+        if not (link.is_symlink() and link.is_file() and link.resolve() == target.resolve()):
+            yield failure("t3", profile, "antigravity", "config/" + name, f"expected a link to ~/.gemini/config/{name}")
+
+
 def inspect_t3(home, profile, deployment, required, row, execute):
     if profile == WORK or deployment["profile"] == WORK:
         return
@@ -549,23 +547,16 @@ def inspect_t3(home, profile, deployment, required, row, execute):
     instances = {key: provider_snapshot(mapping(value)) for key, value in providers.items()}
     linux = deployment["os"] == "linux"
     fleet = home / ".claude/fleet"
-    chat = mapping(json_object(fleet / "seat-homelab-chat.json")) if linux else {}
     mcp = mapping(json_object(fleet / "mcp-homelab-chat.json")) if linux else {}
-    scout = json_object(fleet / "seat-scout.json")
     row["t3_checked"] = True
+    if instances.get("antigravity", {}).get("enabled") is True:
+        row["failures"].extend(antigravity_links(home, profile))
+    seats = (SCOUT, CHAT) if linux else (SCOUT,)
+    installed = {key: json_object(fleet / f"{key}.json") for key in seats}
+    paths = {f"dot_claude/fleet/{key}.json.tmpl": key for key in seats}
+    expected = {paths[path]: json.loads(text) for path, text in render_files(paths, execute).items()}
     row["failures"].extend(compare_t3_instances(profile, home, instances, models, coordinator_settings(instances),
-                                               chat, mapping(mcp.get("mcpServers")),
-                                               scout=scout, linux=linux))
-    installed = {SCOUT: scout}
-    if linux:
-        installed[CHAT] = chat
-    # Keep the more specific diagnostics above for missing files, flags and write locks.
-    paths = {f"dot_claude/fleet/{key}.json.tmpl": key for key in installed
-             if not any(f["harness"] == key for f in row["failures"])}
-    for path, text in render_files(paths, execute).items():
-        key = paths[path]
-        if installed[key] != json.loads(text):
-            row["failures"].append(failure("t3", profile, key, "settings", "installed policy differs from source"))
+                                               installed, expected, mapping(mcp.get("mcpServers")), linux=linux))
 
 
 def render_files(paths, execute):
@@ -845,6 +836,7 @@ def main():
             stream.write(line + "\n")
     except OSError:
         print("Cannot append installation record. Supply a writable --log path.", file=sys.stderr)
+        print(f"Known limit: {KNOWN_LIMIT}", file=sys.stderr)
         return 2
     if args.json:
         print(line)
