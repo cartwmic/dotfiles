@@ -11,14 +11,84 @@
 | `issue-open` (also `--dry-run`) | title and expanded description | `dot_local/bin/executable_issue-open` |
 | `pr-body-check REPO PR` (the merge form) | the description, title and commit messages of the PR as it stands | `dot_local/bin/executable_pr-body-check.tmpl` |
 | Bash hook: `gh pr comment`, `gh issue comment`, `gh pr review` with a body | comment text must be checked earlier in the same `&&` list, and the post must run on the check's success (not after `!`, `||`, `;`, `&` or a pipe) | `dot_local/share/agent-harness/hooks/bash_rules.py` (`public_comment_rule`); on personal its refusal names `pr-thread-reply` for a new pull request comment, which runs the check itself |
+| T3's own pull request and issue tools (personal profile) | title, body and review comments, by a hook before the call is sent | `dot_local/share/agent-harness/hooks/t3_text_gate.py` |
 
 The gh wrapper (`scripts/gh-wrapper`) already reads every gh text path, but the agent pod does not install it, so the checks sit at the doors an agent passes here.
 
 Not covered: the direct forms the hook still accepts for a pull request, `pr-body-check --body-file F [--title T] && gh pr create|edit ...`, `pr-body-check --title T && gh pr edit N --title T` and a `gh api` PATCH of a title (`pr-open` is the checked path, and it needs a body file, so a title-only rename has no checked path; the merge form reads the title afterwards); `gh api` comment posts, `gh issue edit` or `close --comment`, `gh pr merge --body/--subject`, bodies on stdin, and a `git commit` made after the last `pr-open` and before the merge form (the merge form reads the commits again). The old text in `main` is not rewritten.
 
+## T3's own tools
+
+T3's server posts these texts itself, so no command on this machine sees them. A hook in Claude Code, Codex, Cursor and Pi reads the call first: `pull_request_create`, `pull_request_update`, `pull_request_respond`, `pull_request_review`, `create_issue` and `comment_on_issue`. Every other tool call is left alone, and so is a call to one of these that carries no text. A hit is refused with the field, the line in it and the class.
+
+The repository is the one the call names, in an argument that tool really has (`pull_request_create` has none), else the git remote of the working folder. When it cannot be told, the text is checked as public. If the check breaks, is missing or takes over 25 seconds, a call that carries text is refused and the message says what broke. A hook that has not answered after 40 seconds refuses the call too and writes one row with rule `timed-out`; the apps wait 60 seconds. If the hook file itself is missing, a call that names another server still passes. Cursor's direct calls (`MCP:create_issue`) name no server, so there another server's tool of the same name is checked, and refused when the check cannot run. With the hook file missing, Cursor can also refuse an unrelated call whose text mentions one of these tools: the stand-in is plain shell and cannot read JSON.
+
+Off switch: start the harness with `T3_TEXT_LEAK_OFF="reason"`. Each call it lets through is logged. `PUBLIC_TEXT_SKIP` has no effect here. For a false hit, the refusal gives the command that posts the text and logs the skip:
+
+| T3 call | Command, after `PUBLIC_TEXT_SKIP="reason"` |
+|---|---|
+| `pull_request_create` | `pr-open --repo R --title T --body-file F` |
+| `pull_request_update` | `pr-open --edit N --repo R --title T --body-file F` |
+| `create_issue` | `issue-open --repo R --title T --body-file F` |
+| `pull_request_respond`, `pull_request_review`, `comment_on_issue` | `public-text-check --repo R --file comment=F && gh pr comment N --repo R --body-file F` (`gh issue comment` for an issue) |
+
+A reply in a review thread and a line comment go out as a plain comment, with the file and line on a line of their own above the text, which stays as it was; the rest of the call is sent again without the text. The command can ask for more in the text, such as a `Plane:` line for a pull request or the agent-written header for a comment; the refusal says to add it and run the command again. A private pull request, the title or body of a closed or merged one, and anything not on GitHub have no logged way: the refusal says so, and the text has to be reworded.
+
+Log: one row per call in `~/.local/state/agent-harness/guard.jsonl` with rule `t3-text-leak`, action `allow`, `refuse`, `error` or `override` (the off switch), and how long it took. A call refused because it could not be read, or because the hook did not run (reason `did not run`), is one row with rule `t3-text-gate` and action `error`; when the hook did not run in Claude Code, Codex or Cursor, that row cannot name the tool or the folder. These rows hold the refusals, right or wrong, unless the log cannot be written: that never changes the answer. The false ones are counted in the log of `public-text-check` itself (Measure, below): the agent posts the text with the command in the refusal, and that row says `skipped`. Count a second try of the same text once. Two false refusals are the number that changes course: fix the pattern, or switch the check off.
+
+To add another check of the same text, write `hooks/t3_text_NAME.py` and add NAME to `CHECKS` in `t3_text_gate.py`, whose header has the contract.
+
+Not covered: Antigravity, not yet (a test on version 1.6.1 shows that its hooks see tool calls too, so it can be covered; issue #2155 tracks it); the messages of the commits that `pull_request_create` pushes; T3's feedback tool; a call made by T3 itself or from its own screens.
+
+### Way back
+
+To stop only this check, set `CHECKS = ()` in `hooks/t3_text_gate.py` and apply. The hook still runs and still refuses a call it cannot read, and the `key or token` class stays on at the other doors.
+
+To take all of it back, revert the pull request that added it and run `dotfiles-update` on each personal machine. That stops this check there and takes the key class out of the other doors. What stays is harmless: the hook's registration, three files, and one start of the script for each call to these tools. The script sees the older `vouch_adapter.py` beside it and lets every call go.
+
+#### To remove the leftovers too
+
+Optional, after the revert. A person pastes these commands: the browse-only guard refuses an agent that edits these settings files.
+
+1. Save the four settings files. For an exact return, do this before the check is first installed.
+
+```sh
+(umask 077; tar -C ~ -cf ~/t3-text-copy.tar .claude/settings.json .codex/hooks.json .codex/config.toml .cursor/hooks.json)
+```
+
+2. Take this hook's entries out, with its Codex trust entry. Every other change to the settings files stays.
+
+```sh
+n=$(jq '[.hooks.PreToolUse[] | tojson | contains("hooks/t3_text_gate.py")] | index(true)' ~/.codex/hooks.json)
+perl -0pi -e "s/\n\[hooks\.state\.\"[^\"\n]*hooks\.json:pre_tool_use:${n}:0\"\]\ntrusted_hash = .*\n//" ~/.codex/config.toml
+for f in ~/.claude/settings.json ~/.codex/hooks.json ~/.cursor/hooks.json; do
+  jq 'del(.hooks[][] | (., .hooks[]?) | select(.command? // "" | contains("hooks/t3_text_gate.py"))) | del(.hooks[][] | select(.hooks == []))' "$f" > "$f.new" && cat "$f.new" > "$f"
+  rm "$f.new"
+done
+```
+
+3. Delete its files, but only when no settings file names the hook any more: an entry that points to a missing file refuses every call with text.
+
+```sh
+grep -l 'hooks/t3_text_gate.py' ~/.claude/settings.json ~/.codex/hooks.json ~/.cursor/hooks.json
+if [ $? -eq 1 ]; then
+  rm -r ~/.pi/agent/extensions/t3-text-gate ~/.local/share/agent-harness/hooks/t3_text_gate.py ~/.local/share/agent-harness/hooks/t3_text_leak.py
+else
+  echo "Nothing deleted. Do step 2 again, then this step."
+fi
+```
+
+4. Restart open agent sessions: they may still hold the old hook, and with its files gone it refuses every call with text. If you added a Codex hook after this one, trust it again with `/hooks` in Codex, because its position changed.
+
+If step 2 goes wrong, put the whole copy back and go on with step 3. This loses every change made to the four files since the copy.
+
+```sh
+tar -C ~ -xpf ~/t3-text-copy.tar
+```
+
 ## The classes
 
-One table: `dot_local/share/agent-harness/public-text-classes.json`, installed at `~/.local/share/agent-harness/public-text-classes.json` (`PUBLIC_TEXT_CLASSES_FILE` names another). Key `classes`; each row has `name`, `pattern` and optionally `surfaces` (`title`, `body`, `commit`; none means all three). Every pattern is in the subset that JavaScript (flags `iu`) and Python share, runs on one line at a time, and a test compiles each one in node. A comment is read with the rules of a body. The classes go beyond a plain list of paths: `runner log line` (a `kgate` log line in a body) is there because such lines carry pod names, and they are not meant to be public.
+One table: `dot_local/share/agent-harness/public-text-classes.json.tmpl`, installed at `~/.local/share/agent-harness/public-text-classes.json` (`PUBLIC_TEXT_CLASSES_FILE` names another). Key `classes`; each row has `name`, `pattern` and optionally `surfaces` (`title`, `body`, `commit`; none means all three). Every pattern is in the subset that JavaScript (flags `iu`) and Python share, runs on one line at a time, and a test compiles each one in node. A comment is read with the rules of a body. The classes go beyond a plain list of paths: `runner log line` (a `kgate` log line in a body) is there because such lines carry pod names, and they are not meant to be public. `key or token` (personal profile only) knows the shapes of GitHub, AWS, Anthropic, OpenAI, Slack, Google, GitLab and 1Password service tokens and of private key blocks, each with a length. Matching ignores case, except for an AWS key id, which is always capitals: its part of the pattern is in `(?-i:...)`, which Python and node 23 or later read alike. No AWS key id is missed, but a 20-character word all in capitals that starts with ASIA or AKIA is refused. The other shapes with a random part, except the 1Password one, need a digit in it, or long words would look like a key (three for `sk-ant-`, `sk-proj-` and the like, and for `xapp-`). A real key with too few passes: about 3 in 100 of the shortest GitLab tokens, and under 1 in 100 of every other kind at its usual length.
 
 What a class lets pass on purpose: a placeholder user name in a home path (alice, bob, you, user, username, example, me, name); in the email class `git@`, an `@address` placeholder, `@example.`, `@users.noreply.github.com` and `@anthropic.com` (the attribution lines); in the runner-log class `user@address`.
 
@@ -40,6 +110,6 @@ To see the false-hit rate on a sample of recent merged descriptions: `scripts/pu
 
 ## Way back
 
-Revert the commit that added it. The doors refuse when the command is not on PATH, so the revert removes the calls and the command in one step; the table and the hook rule go with it.
+Revert the commit that added it. The doors refuse when the command is not on PATH, so the revert removes the calls and the command in one step; the table and the hook rule go with it. The check of T3's own tools leaves harmless files behind: "Way back" in its section above.
 
 Exit status: 0 pass, not checked or skipped; 1 refused; 2 could not check (bad table, terms or gh failure): nothing passes then.

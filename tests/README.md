@@ -13,6 +13,13 @@ A test file CI cannot run is named, with the reason, in `scripts/ci-not-run.txt`
 
 ## How to run
 
+One test, a file or a suite: `kgate test` finds the runner and the place (personal profile; `docs/kgate.md`, "kgate test"). One named test is answered here within a minute; the rest runs on the cluster, so put `run-and-wake --` in front of a long one.
+
+```sh
+kgate test tests/profiles/test_x.py Class.test_y
+run-and-wake -- kgate test tests/profiles
+```
+
 Heavy suites go through kgate (the homelab cluster runner, `docs/kgate.md`), not bare on a laptop. Each command below is the form the repo uses.
 
 Everything CI's `tests` job runs, in the sized form `docs/kgate.md` gives:
@@ -186,6 +193,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/t3-settings-mode/` | `~/.t3/userdata/settings.json` stays mode 600: the T3 settings modify script is named `modify_private_settings.json.tmpl`, and chezmoi leaves a 600 file at 600. |
 | `tests/t3-pin-check/` | `t3_pin_check.py`. |
 | `tests/t3-service/` | The Linux T3 service unit script, the default limits for the agents' group, and `agent-limits`. |
+| `tests/t3-text-gate/` | The check of public text in T3's own pull request and issue tools: each harness's payload through its installed hook command, broken and missing parts, the off switch and the log. |
 | `tests/t3-workflows/` | The T3 workflows (`dot_t3/workflows`): askOwner, vouch, stewards, coordinator-clear, decision (and the `scripts/decision-measures.py` numbers). |
 | `tests/terminal-review-recording/` | Outside-in CLI proof (`proof.py`) of `terminal-review-record`. |
 | `tests/test-edit-check/` | `scripts/check-test-edits.py`: the check for a test edited so that it passes. |

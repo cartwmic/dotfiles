@@ -42,8 +42,8 @@ def cannot_publish(harness, raw):
     return harness == "antigravity" and named and not any(word in json.dumps(call) for word in ("artifact", "deploy_app", "plane"))
 
 
-def parse_payload(harness, raw):
-    """Return a mapped call, or None only for an unrelated tool. Invalid input raises ValueError."""
+def parse_payload(harness, raw, server_of=SERVER_OF):
+    """Return a mapped call, or None only for an unrelated tool. Invalid input raises ValueError. t3_text_gate.py passes its own `server_of` table."""
     data = json.loads(raw, parse_constant=_reject_constant)
     if not isinstance(data, dict):
         raise ValueError("expected a hook object")
@@ -68,7 +68,7 @@ def parse_payload(harness, raw):
     name, tool_input = data.get("tool_name"), data.get("tool_input")
     if not isinstance(name, str) or not name.strip() or not isinstance(tool_input, dict):
         raise ValueError("expected tool_name and tool_input")
-    if harness in ("pi", "codex"):
+    if harness in ("pi", "codex", "claude"):
         return data
     if name == "Shell":
         return {"tool_name": "Bash", "tool_input": tool_input, "cwd": cwd or tool_input.get("cwd")}
@@ -76,8 +76,8 @@ def parse_payload(harness, raw):
         return {"tool_name": name, "tool_input": tool_input, "cwd": cwd}
     if name.startswith("MCP:"):
         tool = name[len("MCP:"):]
-        if tool in SERVER_OF:
-            return {"tool_name": "mcp__%s__%s" % (SERVER_OF[tool], tool), "tool_input": tool_input, "cwd": cwd}
+        if tool in server_of:
+            return {"tool_name": "mcp__%s__%s" % (server_of[tool], tool), "tool_input": tool_input, "cwd": cwd}
     if name == "CallDynamicTool":
         namespace, tool = tool_input.get("namespace"), tool_input.get("toolName")
         arguments = tool_input.get("arguments")
@@ -91,14 +91,19 @@ def parse_payload(harness, raw):
     return None
 
 
-def log_failure(harness, why):
+def log_row(row):
+    """Append one row to the guard log. A log that cannot be written never changes the answer."""
     path = os.environ.get("AGENT_HARNESS_GUARD_LOG") or os.path.join(os.path.expanduser("~"), ".local/state/agent-harness/guard.jsonl")
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "a") as handle:
-            handle.write(json.dumps({"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "action": "error", "rule": "vouch-adapter", "tool": harness, "reason": why}) + "\n")
+            handle.write(json.dumps({"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), **row}) + "\n")
     except OSError:
         pass
+
+
+def log_failure(harness, why):
+    log_row({"action": "error", "rule": "vouch-adapter", "tool": harness, "reason": why})
 
 
 def run_gate(harness, payload):

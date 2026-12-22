@@ -69,7 +69,8 @@ DESKTOP = {
      ".pi/agent/extensions/refuse-pattern-kill/index.ts", ".claude/settings.json", CHEZMOI_DEST + "/bin/config-show",
      CHEZMOI_DEST + "/public-text-classes.json", CHEZMOI_DEST + "/coordinator-instance"}
 PERSONAL_GATES = {".local/bin/comment-sync", ".local/bin/land", ".local/bin/shartifact-publish", ".t3/workflows/land.ts", ".gemini/config/hooks.json",
-                  *(CHEZMOI_DEST + "/hooks/" + name for name in ("antigravity_guard.py", "browse_only_antigravity.py", "shartifact_vouch_gate.py", "vouch_adapter.py"))}
+                  *(CHEZMOI_DEST + "/hooks/" + name for name in ("antigravity_guard.py", "browse_only_antigravity.py", "shartifact_vouch_gate.py", "vouch_adapter.py", "t3_text_gate.py", "t3_text_leak.py")),
+                  ".pi/agent/extensions/t3-text-gate/index.ts"}
 
 
 # Registered name -> (breach, allowed command). Commands are hook inputs only.
