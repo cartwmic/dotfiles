@@ -1952,6 +1952,16 @@ class RetiredInstancesTest(unittest.TestCase):
                 providers = json.loads(run_modify(script, json.dumps(data)))["providerInstances"]
                 self.assertEqual([key for key, value in providers.items() if value["driver"] == "claudeAgent"], ["claudeAgent"])
 
+    def test_after_an_apply_no_set_up_loads_the_coordinators_settings_file(self):
+        """That file gives the coordinator's thread its command folder, its folder setting and six hook entries (event log, a prompt that arrives twice), so they stop with the set-up that loads it."""
+        def loading(settings):
+            return [key for key, value in settings["providerInstances"].items() if "/coordinator/t3/" in json.dumps(value)]
+        self.assertEqual(loading(json.loads(FIXTURE)), ["coordinator"])
+        for os_name, container in (("linux", False), ("linux", True), ("darwin", False)):
+            with self.subTest(os=os_name, container=container):
+                script = render_template(REPO, "modify_private_settings.json.tmpl", os_name=os_name, container=container)
+                self.assertEqual(loading(json.loads(run_modify(script, FIXTURE))), [])
+
     def test_a_fresh_pod_gets_the_shared_set_up_with_its_window_and_a_present_one_keeps_its_fields(self):
         script = render_template(REPO, "modify_private_settings.json.tmpl", container=True)
         new = {"driver": "claudeAgent", "enabled": True}

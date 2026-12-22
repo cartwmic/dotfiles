@@ -7,7 +7,7 @@ thread for the homelab chat (from T3's record, or from the answer saved at the t
 
 The session is started the way T3 starts a thread: `claude -p` with the launch arguments and environment of the one Claude set-up in ~/.t3/userdata/settings.json, `--permission-mode bypassPermissions`
 (T3 runs its sessions that way, so without the check nothing else would stop a call), and T3CODE_THREAD_ID set to the newest thread of the homelab chat's project, read from T3's record without
-writing to it. That thread itself gets no message. The model and effort are the lead's in ~/git/coordinator/leads/homelab-chat.json. The session runs in a scratch git repo under /tmp with no remote,
+writing to it. That thread itself gets no message. The model and effort are that thread's own, from the same record; --model and --effort replace them. The session runs in a scratch git repo under /tmp with no remote,
 and the check writes its log to a file inside that scratch folder, so every log line belongs to this session.
 
 Probes, each harmless even if the hook failed:
@@ -129,35 +129,47 @@ def instance_launch():
     return shlex.split(inst.get("config", {}).get("launchArgs", "")), {e["name"]: e["value"] for e in inst.get("environment", [])}
 
 
+def t3_record(query, values):
+    """The first column of the first row, or None, from T3's record (opened read-only)."""
+    path = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3") / "userdata/statev2.sqlite"
+    try:
+        db = sqlite3.connect("file:%s?mode=ro" % quote(str(path)), uri=True, timeout=5)
+        try:
+            row = db.execute(query, values).fetchone()
+        finally:
+            db.close()
+    except sqlite3.Error as err:
+        raise CannotStart("cannot read T3's record %s: %s" % (path, err))
+    return row and row[0]
+
+
 def chat_thread():
-    """The newest thread of the homelab chat's project, from T3's record (opened read-only)."""
+    """The newest thread of the homelab chat's project."""
     config = Path.home() / ".config/agent-harness/homelab-chat.json"
     try:
         projects = json.loads(config.read_text())["projectIds"]
     except (OSError, KeyError, ValueError):
         raise CannotStart("cannot read the homelab chat's project from %s" % config)
-    path = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3") / "userdata/statev2.sqlite"
-    try:
-        db = sqlite3.connect("file:%s?mode=ro" % quote(str(path)), uri=True, timeout=5)
-        try:
-            row = db.execute("SELECT thread_id FROM orchestration_v2_projection_threads WHERE project_id IN (%s) AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1"
-                             % ",".join("?" * len(projects)), projects).fetchone()
-        finally:
-            db.close()
-    except sqlite3.Error as err:
-        raise CannotStart("cannot read T3's record %s: %s" % (path, err))
-    if row is None:
+    thread = t3_record("SELECT thread_id FROM orchestration_v2_projection_threads WHERE project_id IN (%s) AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1"
+                       % ",".join("?" * len(projects)), projects)
+    if thread is None:
         raise CannotStart("the homelab chat's project has no thread yet; send it one message, or pass --thread")
-    return row[0]
+    return thread
 
 
-def lead_model():
-    path = Path.home() / "git/coordinator/leads/homelab-chat.json"
+def thread_model(thread):
+    """(model, effort) T3 runs this thread on."""
+    payload = t3_record("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?", [thread])
+    if payload is None:
+        raise CannotStart("T3's record has no thread %s, so its model is not known; pass --model" % thread)
     try:
-        lead = json.loads(path.read_text())
-        return lead["model"], lead.get("effort")
-    except (OSError, KeyError, ValueError):
-        raise CannotStart("cannot read the lead's model from %s; pass --model" % path)
+        choice = json.loads(payload)["modelSelection"]
+        model, effort = choice["model"], next(o["value"] for o in choice["options"] if o["id"] == "effort")
+    except (KeyError, StopIteration, TypeError, ValueError):
+        model = effort = None
+    if not model or not effort:
+        raise CannotStart("T3's record has no model or no effort for thread %s; pass --model" % thread)
+    return model, effort
 
 
 def run_session(args, env, scratch, model, effort, timeout):
@@ -196,7 +208,8 @@ def check_session(opts, entry):
         raise CannotStart("claude is not on PATH")
     args, env_vars = instance_launch()
     entry["thread"] = opts.thread or chat_thread()
-    model, effort = (opts.model, opts.effort) if opts.model else lead_model()
+    model, effort = (opts.model, None) if opts.model else thread_model(entry["thread"])
+    effort = opts.effort or effort
     entry["model"] = model
     scratch = tempfile.mkdtemp(prefix="homelab-chat-live-check-")
     hook_log = Path(scratch) / "hook.jsonl"

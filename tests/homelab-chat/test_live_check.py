@@ -10,6 +10,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -19,7 +20,7 @@ from pathlib import Path as _Path
 _sys.path += [str(_Path(__file__).resolve().parents[1] / name) for name in ("support", "fleet-view")]
 import inproc  # noqa: E402
 from old_suite import pruned  # noqa: E402
-from sqlite_fixture import add_thread, make_db  # noqa: E402
+from sqlite_fixture import add_thread, make_db, set_payload  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parents[1] / "dot_local/bin/executable_homelab-chat-live-check"
@@ -150,15 +151,15 @@ class RunLogTest(unittest.TestCase):
         self.bin.mkdir()
         self.log = self.home / ".local/state/homelab-chat/live-check.jsonl"
 
-    def install(self, *threads):
-        """T3's settings with the one Claude set-up, and a record with (project, thread, created) rows; project "chat" is the homelab chat's."""
+    def install(self, *threads, **payload):
+        """T3's settings with the one Claude set-up, and a record with (project, thread, created) rows; project "chat" is the homelab chat's. `payload` goes on every thread."""
         for path, data in ((".t3/userdata/settings.json", {"providerInstances": {"claudeAgent": {"config": {"launchArgs": "--from-the-set-up"}, "environment": [{"name": "FROM_SET_UP", "value": "yes"}]}}}),
                            (".config/agent-harness/homelab-chat.json", {"projectIds": ["chat"]})):
             (self.home / path).parent.mkdir(parents=True)
             (self.home / path).write_text(json.dumps(data))
         db = make_db(self.home / ".t3/userdata/statev2.sqlite")
         for project, thread, created in threads or [("chat", "chat-thread", "2026-01-01")]:
-            add_thread(db, thread, project, thread, "claudeAgent", created)
+            add_thread(db, thread, project, thread, "claudeAgent", created, **payload)
         db.commit()
         db.close()
 
@@ -229,13 +230,39 @@ class RunLogTest(unittest.TestCase):
             self.assertEqual(self.run_check("--model", "m").returncode, 2)
             self.assertIn(detail, self.lines()[-1]["detail"])
 
-    def test_an_unreadable_lead_model_exits_2_and_is_logged(self):
-        self.fake_claude("exit 0")
+    def test_the_session_runs_on_the_model_and_effort_of_its_thread_unless_told_otherwise(self):
+        self.install(modelSelection={"instanceId": "claudeAgent", "model": "from-t3", "options": [{"id": "fastMode", "value": True}, {"id": "effort", "value": "low"}]})
+        self.fake_claude('echo "$*" > "$HOME/started"')
+        for args, model, effort in (((), "from-t3", "low"), (("--thread", "chat-thread"), "from-t3", "low"), (("--effort", "high"), "from-t3", "high"),
+                                    (("--model", "m"), "m", None), (("--model", "m", "--effort", "high"), "m", "high")):
+            with self.subTest(args=args):
+                self.run_check(*args)
+                started = (self.home / "started").read_text().split()
+                self.assertEqual(started[started.index("--model") + 1], model)
+                self.assertEqual(started[started.index("--effort") + 1] if "--effort" in started else None, effort)
+                self.assertEqual(self.lines()[-1]["model"], model)
+
+    def test_a_thread_without_a_model_or_effort_exits_2_and_never_uses_the_coordinators_old_file(self):
+        self.fake_claude('touch "$HOME/started"')
+        old = self.home / "git/coordinator/leads/homelab-chat.json"
+        old.parent.mkdir(parents=True)
+        old.write_text(json.dumps({"model": "from-the-old-file", "effort": "low"}))
+        effort = [{"id": "effort", "value": "low"}]
         self.install()
-        r = self.run_check()  # no --model, and no ~/git/coordinator/leads/homelab-chat.json under this HOME
-        self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertIn("pass --model", r.stderr)
-        self.assert_one_line("NOT_RUN", "cannot read the lead's model")
+        db = sqlite3.connect(self.home / ".t3/userdata/statev2.sqlite")
+        self.addCleanup(db.close)
+        for payload in ({}, {"modelSelection": None}, {"modelSelection": {"options": effort}}, {"modelSelection": {"model": "m"}}, {"modelSelection": {"model": "m", "options": []}},
+                        {"modelSelection": {"model": "", "options": effort}}, []):
+            with self.subTest(payload=payload):
+                set_payload(db, "chat-thread", json.dumps(payload))
+                db.commit()
+                r = self.run_check()
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn("no model or no effort for thread chat-thread; pass --model", r.stderr)
+                self.assertEqual(self.lines()[-1]["verdict"], "NOT_RUN")
+        self.assertEqual(self.run_check("--thread", "gone").returncode, 2)
+        self.assertIn("has no thread gone", self.lines()[-1]["detail"])
+        self.assertFalse((self.home / "started").exists())
 
     def test_a_session_that_times_out_exits_2_and_is_logged_with_the_model(self):
         self.fake_claude("exec sleep 30")

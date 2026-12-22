@@ -57,7 +57,6 @@ ALLOWLIST = {
     "dot_local/bin/executable_intent-review-check": "runs the coordinator checkout's script; other work owns it",
     "dot_local/bin/executable_coordinatord-keeper": "keeps the coordinator daemon up; seat infrastructure",
     "dot_local/bin/symlink_coordinator.tmpl": "the `coordinator` command itself",
-    "dot_local/bin/executable_homelab-chat-live-check": "OPEN DECISION for the owner: the family #homelab chat seat reads leads/homelab-chat.json; removing it changes what other people see",
     "dot_local/share/agent-harness/coordinator-instance.tmpl": "the coordinator-instance file names the checkout; other work owns it",
     "dot_local/share/agent-harness/hooks/door.json.tmpl": "names the coordinator's hook.ts for the work profile and the agent host pod; the personal desktop renders it disabled (coordinator_hook_off, HookInstallers below)",
     "dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py": "OPEN DECISION for the owner: the #homelab chat seat's tool allowlist names the coordinator's ledger and lead commands; removing it changes what other people see",
