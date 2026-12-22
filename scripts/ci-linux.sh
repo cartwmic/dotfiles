@@ -411,6 +411,7 @@ node_tests() {
     tests/steward-checks/burn-rate.test.ts \
     tests/steward-checks/burn-check.test.ts \
     tests/steward-checks/burn-check-process.test.ts \
+    tests/change-closeout/intent.test.ts \
     dot_pi/private_agent/extensions/browse-only/index.test.ts \
     dot_pi/private_agent/extensions/anthropic-stall-retry/index.test.ts >"$iso_log" 2>&1 &
   iso_pid=$!
@@ -583,6 +584,7 @@ python3 scripts/ci-par.py \
   tests/refusal-log \
   tests/scripts-errexit \
   tests/agent-report \
+  tests/change-closeout \
   tests/video-rename \
   tests/deriving-readable-docs \
   tests/axon-playbook \
