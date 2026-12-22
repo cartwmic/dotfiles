@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""agent-limits: show or change the two limits that all agent sessions on this computer share.
+
+  agent-limits              show both: what the kernel uses now, what is saved, and a warning if they differ
+  agent-limits memory 16G   memory for all agent sessions together, in whole gigabytes
+  agent-limits cores 4      processor cores for all agent sessions together, or: agent-limits cores off
+  agent-limits defaults     forget what was set on this computer and go back to the repo's defaults
+
+A change works at once, restarts nothing, and survives a reload, a T3 start, dotfiles-apply and a reboot. The limits only slow agents down; they
+never end a process themselves. But slowed memory counts as memory pressure, and under long pressure systemd-oomd may end a session.
+
+How: `systemctl --user set-property` applies the value and saves it in ~/.config/systemd/user.control/app-t3code.slice.d/50-*.conf, which chezmoi does
+not manage. The defaults are in ~/.config/systemd/user/app-t3code.slice.d/40-agent-fence.conf; systemd reads files by name and the later one wins.
+Each run adds one line to ~/.local/state/agent-ops/agent-limits.jsonl. Exit 0 done, 1 systemd or the disk said no, 2 refused (nothing changed).
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from typing import NamedTuple, Optional, Union
+
+SLICE = "app-t3code.slice"
+GIB = 1024 ** 3
+UNITS = {"": 1, "K": 1024, "M": 1024 ** 2, "G": GIB, "T": 1024 ** 4}
+# The lowest memory a person can set. The agents sit near 9.7 GiB in normal use (measured 2026-11-16), so a lower limit would slow them all the time, and that
+# constant pressure is what makes systemd-oomd end sessions. The highest is the computer's RAM: above it the limit could never act.
+MEMORY_FLOOR_G = 10
+# The lowest number of cores. Under one whole core even a single command is held back, and the safety checks that run before each agent command have a time
+# limit. The highest is every core: above it the limit could never act.
+CORES_FLOOR = 1
+SAVED_FILES = {"MemoryHigh": "50-MemoryHigh.conf", "CPUQuota": "50-CPUQuota.conf"}   # the names set-property gives them
+CALLER_VARIABLES = (("t3", "T3CODE_THREAD_ID"), ("codex", "CODEX_THREAD_ID"), ("claude", "CLAUDE_CODE_SESSION_ID"))
+
+
+class Refused(Exception):
+    """A request that is not allowed. Nothing was changed."""
+
+
+class Failed(Exception):
+    """systemd or the disk said no."""
+
+
+class Limits(NamedTuple):
+    """None is no limit. A saved value this command cannot read (edited by hand) stays the text it is, so it is shown and never equals a number."""
+    memory: Union[int, str, None]    # bytes
+    cores: Union[float, str, None]
+
+
+# Pure: no I/O below until the next heading.
+
+def read_memory(text):
+    """Bytes from a systemd size or a cgroup memory.high."""
+    if text in ("", "infinity", "max"):
+        return None
+    match = re.fullmatch(r"(\d+)([KMGT]?)", text)
+    return int(match[1]) * UNITS[match[2]] if match else text
+
+
+def read_quota(text):
+    """Cores from a systemd CPUQuota: 400% is 4."""
+    if text == "":
+        return None
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)%", text)
+    return float(match[1]) / 100 if match else text
+
+
+def read_cpu_max(text):
+    """Cores from a cgroup cpu.max: `400000 100000` is 4, `max 100000` is no limit."""
+    quota, period = text.split()
+    return None if quota == "max" else int(quota) / int(period)
+
+
+def memory_text(value):
+    if value is None or isinstance(value, str):
+        return value or "no limit"
+    return "%dG" % (value // GIB) if value % GIB == 0 else "%.1fG" % (value / GIB)
+
+
+def cores_text(value):
+    if value is None or isinstance(value, str):
+        return value or "no limit"
+    return "%g" % value
+
+
+def winning(folders):
+    """{setting: (value, path)} as systemd reads drop-ins. FOLDERS is [(folder, {file: text})], strongest folder first: a file hides one with the
+    same name in a weaker folder, then the files are read in name order and the last value wins."""
+    files = {}
+    for folder, texts in folders:
+        for name, text in texts.items():
+            files.setdefault(name, (folder, text))
+    found = {}
+    for name in sorted(files):
+        folder, text = files[name]
+        for line in text.splitlines():
+            key, sep, value = line.strip().partition("=")
+            if sep and key.strip() in SAVED_FILES:
+                found[key.strip()] = (value.strip(), "%s/%s" % (folder, name))
+    return found
+
+
+def limits_of(found):
+    return Limits(read_memory(found.get("MemoryHigh", ("",))[0]), read_quota(found.get("CPUQuota", ("",))[0]))
+
+
+def setting(what, text, ram_bytes, cpus):
+    """The systemd setting for a request such as ("memory", "16G"), or Refused."""
+    if what == "memory":
+        top = ram_bytes // GIB
+        match = re.fullmatch(r"(\d+)G", text.upper())
+        if not match or not MEMORY_FLOOR_G <= int(match[1]) <= top:
+            raise Refused("memory must be whole gigabytes from %dG to %dG, for example 16G; got %r. Nothing changed." % (MEMORY_FLOOR_G, top, text))
+        return "MemoryHigh=%dG" % int(match[1])
+    if text == "off":
+        return "CPUQuota="
+    if not re.fullmatch(r"[0-9]+", text) or not CORES_FLOOR <= int(text) <= cpus:
+        raise Refused("cores must be a whole number from %d to %d, or off; got %r. Nothing changed." % (CORES_FLOOR, cpus, text))
+    return "CPUQuota=%d%%" % (int(text) * 100)
+
+
+def report(now, used, found, at_reload, cpus):
+    """The lines a person reads. NOW is None when the group is not running. FOUND is what the lasting drop-ins say; AT_RELOAD also counts the ones under /run,
+    which are gone after a reboot."""
+    saved, then = limits_of(found), limits_of(at_reload)
+    lines = ["All agent sessions together (%s):" % SLICE]
+    warnings = []
+    for what, key, show, unit in (("memory", "MemoryHigh", memory_text, ""), ("cores", "CPUQuota", cores_text, " of %d" % cpus)):
+        def words(limits):
+            value = getattr(limits, what)
+            return show(value) + (unit if isinstance(value, float) else "")
+        source = "nothing sets it"
+        if key in found:
+            source = "set on this computer" if "/user.control/" in found[key][1] else "the default, in %s" % found[key][1].split("/")[-1]
+        in_use = ", %s in use" % memory_text(used) if what == "memory" and used is not None else ""
+        lines.append("  %-7s now %s; saved %s (%s)" % (what, words(now) + in_use if now else "not running", words(saved), source))
+        if getattr(then, what) != getattr(saved, what):
+            warnings.append("warning: %s sets %s to %s at each reload until the next reboot, not the saved %s. To end that, delete the file."
+                            % (at_reload[key][1], what, words(then), words(saved)))
+        elif now and getattr(now, what) != getattr(saved, what):
+            warnings.append("warning: %s is %s now, but the saved value is %s and takes over at the next reload or reboot. Set the one you want: agent-limits %s VALUE"
+                            % (what, words(now), words(saved), what))
+    return lines + warnings
+
+
+def pressure_warning(limit, used):
+    """What to say when a new memory limit is at or below what the group uses."""
+    if not isinstance(limit, int) or used is None or limit > used:
+        return None
+    return ("warning: the agents used %s when you set %s. Sessions may be slowed, and under long memory pressure the system's memory guard (systemd-oomd) may end some."
+            % (memory_text(used), memory_text(limit)))
+
+
+# I/O.
+
+def systemctl(*args):
+    try:
+        done = subprocess.run(["systemctl", "--user", *args], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    except OSError as error:
+        raise Failed("cannot run systemctl: %s" % error)
+    if done.returncode:
+        raise Failed("systemctl %s failed: %s" % (args[0], done.stderr.strip() or "exit %d" % done.returncode))
+    return done.stdout.strip()
+
+
+def folder(kind, runtime=False):
+    """This group's drop-in folder: KIND is user.control (written by set-property) or user (written by hand or by chezmoi)."""
+    base = (os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()) if runtime else (os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"))
+    return os.path.join(base, "systemd", kind, SLICE + ".d")
+
+
+def drop_ins(*paths):
+    folders = []
+    for path in paths:
+        texts = {}
+        for name in os.listdir(path) if os.path.isdir(path) else ():
+            if name.endswith(".conf"):
+                with open(os.path.join(path, name)) as handle:
+                    texts[name] = handle.read()
+        folders.append((path, texts))
+    return folders
+
+
+def on_disk():
+    """(what lasts, what the next reload brings), each as `winning` gives it, in systemd's own folder order (`systemd-analyze --user unit-paths`)."""
+    return (winning(drop_ins(folder("user.control"), folder("user"))),
+            winning(drop_ins(folder("user.control"), folder("user.control", runtime=True), folder("user"), folder("user", runtime=True))))
+
+
+def kernel():
+    """(limits, memory in use) from the group's own kernel files, or (None, None) when the group is not running."""
+    group = systemctl("show", SLICE, "--property=ControlGroup", "--value")
+    if not group:
+        return None, None
+    def read(name):
+        with open("/sys/fs/cgroup%s/%s" % (group, name)) as handle:
+            return handle.read().strip()
+    try:
+        return Limits(read_memory(read("memory.high")), read_cpu_max(read("cpu.max"))), int(read("memory.current"))
+    except FileNotFoundError:   # the last session ended just now
+        return None, None
+
+
+def forget_saved():
+    """Delete the two saved files, and the two a `set-property --runtime` may have left, which would beat a later default until the next reboot. Not
+    `systemctl revert`: that also deletes the repo's defaults and T3's own settings for this group."""
+    for path in (folder("user.control"), folder("user.control", runtime=True)):
+        for name in SAVED_FILES.values():
+            try:
+                os.unlink(os.path.join(path, name))
+            except FileNotFoundError:
+                pass
+
+
+def log(row):
+    path = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "agent-ops", "agent-limits.jsonl")
+    thread = next(("%s:%s" % (kind, os.environ[name]) for kind, name in CALLER_VARIABLES if os.environ.get(name)), None)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a") as handle:
+            handle.write(json.dumps({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "thread": thread, **row}) + "\n")
+    except OSError as error:
+        print("agent-limits: could not write the log %s: %s" % (path, error), file=sys.stderr)
+
+
+def words_of(limits):
+    return {"memory": memory_text(limits.memory), "cores": cores_text(limits.cores)}
+
+
+def run(argv, row):
+    """Do one request and print its result. ROW gains what the log should keep."""
+    if argv and argv != ["defaults"] and (len(argv) != 2 or argv[0] not in ("memory", "cores")):
+        raise Refused("use: agent-limits [memory 16G | cores 4 | cores off | defaults]. Nothing changed.")
+    cpus = os.cpu_count()
+    wanted = []
+    if len(argv) == 2:
+        wanted = [setting(*argv, os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"), cpus)]
+    elif argv:
+        default = {key: value[0] for key, value in winning(drop_ins(folder("user"))).items()}
+        wanted = ["MemoryHigh=" + (default.get("MemoryHigh") or "infinity"), "CPUQuota=" + default.get("CPUQuota", "")]
+    now, used = kernel()
+    found, at_reload = on_disk()
+    warning = None
+    if wanted:
+        row["old"] = words_of(now or limits_of(found))
+        systemctl("set-property", SLICE, *wanted)
+        if argv == ["defaults"]:
+            forget_saved()
+        used_before = used
+        now, used = kernel()
+        found, at_reload = on_disk()
+        row["new"] = words_of(now or limits_of(found))
+        if argv[0] != "cores":
+            warning = pressure_warning((now or limits_of(found)).memory, used_before)
+    print("\n".join(report(now, used, found, at_reload, cpus) + ([warning] if warning else [])))
+
+
+def main(argv):
+    if argv in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return 0
+    start = time.monotonic()
+    row = {"action": argv[0] if argv and argv[0] in ("memory", "cores", "defaults") else "other" if argv else "show", "asked": " ".join(argv)[:80]}
+    code = 0
+    try:
+        run(argv, row)
+        row["outcome"] = "done"
+    except (Refused, Failed, OSError) as error:
+        print("agent-limits: %s" % error, file=sys.stderr)
+        code = 2 if isinstance(error, Refused) else 1
+        row.update(outcome="refused" if code == 2 else "failed", error=str(error))
+    log({**row, "exit": code, "seconds": round(time.monotonic() - start, 3)})
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
