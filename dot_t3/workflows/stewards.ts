@@ -84,13 +84,13 @@ function readTable(lines: string[], file: string, columns: string[]): Record<str
   return rows.map((r) => Object.fromEntries(header.map((c, i) => [c, r[i]])));
 }
 // The message for a settled run, written from the rows `standing.py settle` saved (NEW.tsv); HEALTHY when there are none. It throws when the ledger's last settled run is another one, when a table is damaged, and
-// when a finding the ack would clear is not in NEW.tsv. A finding closed since the settle is left out, as settle does.
+// when a finding the ack would clear is not in NEW.tsv, or when a finding to send does not say what the ledger says now. A finding closed since the settle is left out, as settle does.
 function settledReport(skill: string, runId: string, checkText: string): string {
   const dir = path.join(skillStateDir(skill), "standing");
   const ledgerFile = path.join(dir, "open.tsv");
   const [first, ...ledgerLines] = fs.readFileSync(ledgerFile, "utf8").split("\n");
   if (!first.split(" ").includes(`run_id=${runId}`)) throw new Error(`${ledgerFile} was not last settled by run ${runId}`);
-  const ledger = readTable(ledgerLines, ledgerFile, ["id", "state", "pending"]);
+  const ledger = readTable(ledgerLines, ledgerFile, ["id", "state", "pending", "verdict", "evidence"]);
   const newFile = path.join(dir, "runs", runId, "NEW.tsv");
   const found = readTable(fs.readFileSync(newFile, "utf8").split("\n"), newFile, ["id", "reason", "target", "words", "verdict", "evidence"]);
   const ids = new Set(found.map((r) => r.id));
@@ -98,6 +98,9 @@ function settledReport(skill: string, runId: string, checkText: string): string 
   if (leftOut.length) throw new Error(`${newFile} leaves out ${leftOut.join(", ")}`);
   const closed = new Set(ledger.filter((r) => r.state === "declined" || r.state === "false").map((r) => r.id));
   const send = found.filter((r) => !closed.has(r.id));
+  const current = new Map(ledger.map((r) => [r.id, r]));
+  const outOfDate = send.filter((r) => ["verdict", "evidence"].some((c) => current.get(r.id)?.[c] !== r[c])).map((r) => r.id);
+  if (outOfDate.length) throw new Error(`${newFile} is out of date for ${outOfDate.join(", ")}`);
   if (!send.length) return "HEALTHY";
   const reasons = [...new Set(send.map((r) => r.reason))].map((k) => `${send.filter((r) => r.reason === k).length} ${k}`).join(", ");
   const cost = Number(/^prev_cost_usd: ([\d.]+)$/m.exec(checkText)?.[1] ?? NaN);
@@ -105,7 +108,7 @@ function settledReport(skill: string, runId: string, checkText: string): string 
   const notReadFile = path.join(dir, "runs", runId, "NOT-READ.txt");
   const notRead = fs.existsSync(notReadFile) ? fs.readFileSync(notReadFile, "utf8").trim() : "";
   return [
-    `Findings: ${send.length} (${reasons}). Previous run cost: ${costText}. Not read: ${notRead ? notRead.split("\n").length : 0}. All rows: ${newFile}`,
+    `Findings: ${send.length} (${reasons}). List price for everything on this machine during the previous run, an upper bound: ${costText}. Not read: ${notRead ? notRead.split("\n").length : 0}. All rows: ${newFile}`,
     ...send.map((r) => `\n${r.id} ${r.reason}, ${r.verdict}: ${r.target}\nasked: ${r.words}\nfound: ${r.evidence}`),
     ...(notRead ? [`\nNot read:\n${notRead}`] : []),
   ].join("\n");
@@ -154,7 +157,7 @@ interface StewardSpec {
   // `coordinator`: a reply that is not HEALTHY goes to the Coordinator thread as one plain message (`sendToThread`) and opens no card. `deliverHeader` starts the message (default `<name>:`).
   deliver?: "coordinator";
   deliverHeader?: string;
-  // Run once after a delivered message, in its own journaled step: `python3 -I <skills>/<skill>/scripts/<script> <args> --run-id <the precheck's run id>`. A failure logs `ack-failed` and does not fail the run.
+  // Run once after a delivered message, in its own journaled step: `python3 -I <skills>/<skill>/scripts/<script> <args> --run-id <the precheck's run id>`. A failure logs `ack-failed` and does not fail the run. A message whose text was partly lost is not acked: the next run sends its findings again.
   // The message is settledReport's, never the reply of the turn; the script acks it once it is delivered.
   ack?: { skill: string; script: string; args: string[] };
 }
@@ -759,24 +762,25 @@ for (const spec of STEWARDS) {
       if (spec.deliver === "coordinator") {
         const sent = yield* step(
           "deliver-coordinator",
-          { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
+          { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, whole: Schema.Boolean }) },
           Effect.gen(function* () {
             const coordinator = readThreadId().threadId;
             if (!coordinator) {
               appendWorkflowLog(spec.name, "deliver-failed", "no Coordinator thread id; nothing was sent", runExtra);
-              return { ok: false, detail: "no Coordinator thread id; nothing was sent" };
+              return { ok: false, detail: "no Coordinator thread id; nothing was sent", whole: false };
             }
             const res = yield* Effect.promise(() => deliverNotice("coordinator-reply", coordinator, `${spec.deliverHeader ?? `${spec.name}:`}\n\n${reply}`));
             if (!res.ok) {
               appendWorkflowLog(spec.name, "deliver-failed", res.detail, { ...runExtra, route: res.route });
-              return { ok: false, detail: res.detail };
+              return { ok: false, detail: res.detail, whole: false };
             }
             appendWorkflowLog(spec.name, "delivered", `sent to the Coordinator thread (${res.route})`, { ...runExtra, route: res.route });
-            return { ok: true, detail: "" };
+            if (spec.ack && res.textLost) appendWorkflowLog(spec.name, "ack-failed", "the message was cut and its full text could not be saved; no finding was marked delivered", runExtra);
+            return { ok: true, detail: "", whole: !res.textLost };
           }),
         );
         if (!sent.ok) return { outcome: "deliver-failed", summary: sent.detail.slice(0, 500) };
-        if (spec.ack) {
+        if (spec.ack && sent.whole) {
           const ack = spec.ack;
           yield* step(
             "ack-coordinator",

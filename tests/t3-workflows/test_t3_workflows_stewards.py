@@ -345,7 +345,7 @@ same(sends()[0].args, ['thread', 'send', 'coord-thread', '-'], 'sent to the Coor
 const newFile = path.join(path.dirname(settleLog), 'standing', 'runs', String(rowsOf(NAME)[0].run_id), 'NEW.tsv');
 // the message as sent, without the mark the shared sender puts on every notice
 const sentText = () => sends()[0].stdin.replace(/\n\n\[wd-coordinator-reply-[a-z0-9-]+\]$/, '');
-same(sentText(), `${HEADER}\n\nFindings: 1 (1 new). Previous run cost: $1.50. Not read: 0. All rows: ${newFile}\n\n${ONE}`, 'the message is exactly the header and the settled rows, never the reply');
+same(sentText(), `${HEADER}\n\nFindings: 1 (1 new). List price for everything on this machine during the previous run, an upper bound: $1.50. Not read: 0. All rows: ${newFile}\n\n${ONE}`, 'the message is exactly the header and the settled rows, never the reply');
 same(asks.length, 0, 'no card is opened');
 for (const want of ['flagged', 'delivered']) if (!outcomes().includes(want)) fail(`missing ${want} row: ${JSON.stringify(outcomes())}`);
 same(ackCalls(), [`ack --run-id ${rowsOf(NAME)[0].run_id}`], 'the ack runs once with the run id');
@@ -431,7 +431,7 @@ script.reply = () => 'SETTLED';
 r = await runAsync(NAME, {});
 same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'two findings, one message');
 const newFileOfRun = () => path.join(path.dirname(settleLog), 'standing', 'runs', String(runIdOfRun()), 'NEW.tsv');
-same(sentText(), `${HEADER}\n\nFindings: 2 (1 new, 1 resend-3). Previous run cost: $72.00, over $40. Not read: 1. All rows: ${newFileOfRun()}\n\n${ONE}\n\nF20300103-2 resend-3, DROPPED: the import job\nasked: move the export first\nfound: no such job\n\nNot read:\none page: no access`, 'every open row, exactly; the one closed since the settle is left out');
+same(sentText(), `${HEADER}\n\nFindings: 2 (1 new, 1 resend-3). List price for everything on this machine during the previous run, an upper bound: $72.00, over $40. Not read: 1. All rows: ${newFileOfRun()}\n\n${ONE}\n\nF20300103-2 resend-3, DROPPED: the import job\nasked: move the export first\nfound: no such job\n\nNot read:\none page: no access`, 'every open row, exactly; the one closed since the settle is left out');
 // a message over the sender's 8,000 characters: the start is sent, with the total, and names a file that holds the exact whole
 clearAll();
 setStanding(woke);
@@ -439,14 +439,32 @@ const many = Array.from({ length: 200 }, (_, i) => ({ ...ROW, id: `F20300103-${i
 setReport(many);
 r = await runAsync(NAME, {});
 same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'a long report is one message');
-const whole = `${HEADER}\n\nFindings: 200 (200 new). Previous run cost: $1.50. Not read: 0. All rows: ${newFileOfRun()}\n\n${many.map((x) => ONE.replace('F20300103-1', x.id)).join('\n\n')}`;
+const whole = `${HEADER}\n\nFindings: 200 (200 new). List price for everything on this machine during the previous run, an upper bound: $1.50. Not read: 0. All rows: ${newFileOfRun()}\n\n${many.map((x) => ONE.replace('F20300103-1', x.id)).join('\n\n')}`;
 const [, start, savedAs] = /^([\s\S]*)\n\[cut: \d+ characters; full text at (.+)\]$/.exec(sentText()) ?? [];
 if (!start || !whole.startsWith(start)) fail(`the start of the exact text is sent, then the cut line: ${sentText().slice(-300)}`);
 same(fs.readFileSync(savedAs, 'utf8'), whole, 'the named file holds the exact whole text');
+// the same message when that file cannot be saved: it says so and names no file, and no finding is marked delivered
+{
+  clearAll();
+  setStanding(woke);
+  setReport(many);
+  const notices = path.dirname(savedAs);
+  fs.rmSync(notices, { recursive: true });
+  fs.writeFileSync(notices, 'a file where the folder should be');
+  try { r = await runAsync(NAME, {}); } finally { fs.rmSync(notices); }
+  same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 0], 'the full text is lost: sent, not acked');
+  if (!/\n\[cut: \d+ characters; the full text could not be saved\]$/.test(sentText())) fail(`the cut line says the text is lost: ${sentText().slice(-200)}`);
+  const row = rowsOf(NAME).find((x) => x.outcome === 'ack-failed');
+  if (!row || row.run_id !== runIdOfRun() || !/could not be saved/.test(row.detail)) fail(`the log says why nothing was marked: ${JSON.stringify(row)}`);
+}
+const savedRows = (...rows) => [columnsOf('NEW_COLUMNS'), ...rows.map((x) => columnsOf('NEW_COLUMNS').map((c) => x[c] ?? ''))].map((x) => x.join('\t') + '\n').join('');
 // settled, but the saved rows cannot be trusted: one notice with the reason, no ack, and a failure row with the run id and the thread
 for (const [files, why] of [
   [{ 'open.tsv': '# window_end=x run_id=1 settled_at=y\nid\tstate\tpending\n' }, /was not last settled by run \d+/],
-  [{ 'open.tsv': '# window_end=x run_id=RUNID settled_at=y\nid\tstate\tpending\nF9\topen\tRUNID\n' }, /leaves out F9/],
+  [{ 'open.tsv': '# window_end=x run_id=RUNID settled_at=y\nid\tstate\tpending\tverdict\tevidence\nF9\topen\tRUNID\tDROPPED\tx\n' }, /leaves out F9/],
+  [{ 'runs/RUNID/NEW.tsv': savedRows({ ...ROW, verdict: 'PARTIAL' }) }, /out of date for F20300103-1/],
+  [{ 'runs/RUNID/NEW.tsv': savedRows({ ...ROW, evidence: 'what an earlier look found' }) }, /out of date for F20300103-1/],
+  [{ 'runs/RUNID/NEW.tsv': savedRows(ROW, { ...ROW, id: 'F9' }) }, /out of date for F9/],
   [{ 'runs/RUNID/NEW.tsv': '' }, /NEW\.tsv is damaged/],
   [{ 'runs/RUNID/NEW.tsv': `${columnsOf('NEW_COLUMNS').join('\t')}\nF1\tcut off\n` }, /NEW\.tsv is damaged/],
 ]) {
