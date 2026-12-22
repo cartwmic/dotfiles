@@ -513,6 +513,7 @@ python3 scripts/ci-par.py \
   tests/pr-body-check \
   tests/pi-op-shim \
   tests/cursor \
+  tests/harness-parity \
   tests/leak-guard \
   tests/support \
   tests/hill-climb \
