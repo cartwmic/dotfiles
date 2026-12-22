@@ -268,13 +268,15 @@ happens in two rare cases:
    fix-forward card. Record a merge receipt only after successful readback.
 5. After the merge, comment on each cited Plane item and move it to Done,
    or to In Progress when a PR body has a `Remaining: <what is left>` line.
-   Send Main one message that names the declined and follow-up findings.
-   Those a reviewer called serious come first, whatever was decided about
-   them, and are marked as serious. Log
+   Send the Coordinator's thread one message that names the declined and
+   follow-up findings. Those a reviewer called serious come first, whatever
+   was decided about them, and are marked as serious. Main gets a message
+   only when a serious finding was declined or, after an override, not
+   marked. It names only those, with the reason. Log
    each declined serious finding as one `serious-declined` row. After an
-   override, the message also names findings nobody marked. It says there
+   override, the first message also names findings nobody marked. It says there
    was no review only when the PR has no review record.
-   A failure here is logged and never changes the merge result. The message
+   A failure here is logged and never changes the merge result. The messages
    and the rows use the marks as they were when `land` took the PR. After a
    restart, a part that the action log shows as done is not done again.
 
@@ -282,8 +284,8 @@ If a run ends without a merge, one notice goes to the thread that started
 it, or to the Coordinator. It checks the action log for a merge by that run
 first. When the log cannot be read, or shows that a merge was sent but not that
 it went through, the notice says to check GitHub. A run that ends after its
-merge but before Main has the message sends that notice too. It says that the PR
-merged and that the last steps did not all run.
+merge but before every message about it was sent sends that notice too. It says
+that the PR merged and that the last steps did not all run.
 
 To override review, `land --override <card-id>` requires decision key
 `land-override:OWNER/REPO#N@HEAD` and question
@@ -292,6 +294,12 @@ To override review, `land --override <card-id>` requires decision key
 that PR only. It never publishes a review status or creates an integration
 PR. A moved base or a head that needs recomposition blocks the override.
 Intent, public text, owner comments, Plane, CI, pinning and readback still apply.
+An override also wins over a missing or earlier answer about the review. It
+opens no card about a finding or about work that does not fit. Only the owner's
+later "no" stops it: the newest answer about a finding that is not marked
+`fixed`, or about whether shared work fits, is not `approve` and came after the
+override, or has no readable time. Asking again or marking the finding again
+does not undo that "no". Reserved actions still need their own card.
 
 ## Action log v1
 
