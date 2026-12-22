@@ -571,9 +571,14 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         change = self.commit("codex hooks again")
         self.set_green(change)
         (self.home / "no-codex").touch()
-        r = self.apply("--contains", change, ".codex/hooks.json")  # Codex could not be told: the install says so
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertEqual(self.log()[-1]["outcome"], "failed")
+        for _ in range(2):  # Codex could not be told: the install says so, and so does the same install again, although the file is current by then
+            r = self.apply("--contains", change, ".codex/hooks.json")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertEqual(self.log()[-1]["outcome"], "failed")
+        (self.home / "no-codex").unlink()
+        r = self.apply("--contains", change, ".codex/hooks.json")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.read("trust-ran"), "trusted\n" * 4)
 
     def test_a_script_you_did_not_name_is_other_pending(self):
         self.write("dot_a", "two\n")

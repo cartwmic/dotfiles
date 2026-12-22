@@ -358,6 +358,13 @@ def normalize(path, home):
     return os.path.normpath(path if os.path.isabs(path) else os.path.join(home, path))
 
 
+def tell_codex(paths, home):
+    """When one of these paths is Codex's, run the script that makes Codex trust its hooks; it fails when Codex could not be told."""
+    trust = os.path.join(home, CODEX_TRUST)
+    if any((path + os.sep).startswith(os.path.join(home, ".codex", "")) for path in paths) and always_runs(trust):
+        chezmoi("apply", "--include=scripts", trust)
+
+
 def apply_paths(named, entries, home, leave=(), guard=None):
     """Apply the named paths that are pending, each as itself (a named directory also stands for the pending paths under it, unless --leave-pending names them), with the pending directories above them first; scripts through
     chezmoi so it records their run. Stops, applying nothing, when anything else is pending. `guard` is called with the paths about to be applied, before anything is shown or applied. Returns the paths applied (none: all were current)."""
@@ -374,6 +381,7 @@ def apply_paths(named, entries, home, leave=(), guard=None):
         raise Stop("other-pending", "these are also pending, and you did not name them, so nothing was applied:\n  %s\n"
                    "Name them too, or pass --whole-commit to take everything pending." % "\n  ".join(others))
     if not todo:
+        tell_codex(named, home)  # the files are current, but the run that put them there may have failed to tell Codex
         return []
     if guard:
         guard(todo)
@@ -384,11 +392,9 @@ def apply_paths(named, entries, home, leave=(), guard=None):
     check_stop_file()
     if files:
         chezmoi("apply", "--recursive=false", "--exclude=scripts", *files)
-    trust = os.path.join(home, CODEX_TRUST)
-    if any(path.startswith(os.path.join(home, ".codex", "")) for path in files) and always_runs(trust):
-        scripts.append(trust)
     for path in scripts:
         chezmoi("apply", "--include=scripts", path)
+    tell_codex(files, home)
     return parents + todo
 
 
