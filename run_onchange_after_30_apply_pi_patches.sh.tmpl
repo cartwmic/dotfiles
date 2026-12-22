@@ -58,7 +58,7 @@
 
 set -eu
 
-# One entry point: the same mise task install-pi and update-pi use. mise and
+# One entry point: the same mise task install-pi uses. mise and
 # Node are installed by 10_mise_bootstrap; Termux ignores both scripts.
 # The task cannot call chezmoi while this apply holds its state lock, so pass
 # the profile and source patch root in.

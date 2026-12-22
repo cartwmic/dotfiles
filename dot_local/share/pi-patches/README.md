@@ -57,19 +57,37 @@ and four edits re-anchored for Pi 1.5.0: two bundle blocks and one bundle edit f
 (`entries` -> `entries2` in `buildExtensionResourcePaths` and in the compaction-restore block, `resolve16` -> `resolve15` in `showExtensionEditor`),
 and the `custom()` declaration in `extensions/types.d.ts` now carries upstream's new `blocked` option inside its anchor. The replacements are otherwise unchanged.
 `anthropic-idle-watchdog` has no versioned payload: its CLI anchor was shortened to the loop head, which is exactly once on Pi 1.2.0 through 1.5.0 (see its README).
-`response-visibility` is not version-aware here: its payload lives in `cartwmic/pi-response-visibility`, which is anchor-gated and matches Pi 1.2.0 through 1.5.0 at `cartwmic/pi-response-visibility` `f1f74eb` or later, and Pi 1.5.2 at `b0d2ed7` or later (an older checkout fails on 1.5.2: the bundle splits the model runtime and the runner into separate chunks). After a Pi upgrade, run `pi update` so the Git package is current before `chezmoi apply`. On Pi 1.8.0 the extension's default branch (b0d2ed7) does not yet apply: two of its 35 bundle anchors drifted with the 1.8.0 rebuild (the codex SSE reader line now constructs an `SseDecoder` and adds an abort listener, and the completions reasoning-state line gained `streamedReasoningField,streamedReasoningOpaque`); the other 33 bundle anchors and the unbundled specs still match, so the extension needs a small re-anchor release, not a redesign.
+`response-visibility` is not version-aware here: its payload lives in `cartwmic/pi-response-visibility`, which is anchor-gated and matches Pi 1.2.0 through 1.5.0 at `cartwmic/pi-response-visibility` `f1f74eb` or later, and Pi 1.5.2 at `b0d2ed7` or later (an older checkout fails on 1.5.2: the bundle splits the model runtime and the runner into separate chunks). The apply script refreshes the Git package itself, before it patches. On Pi 1.8.0 the extension's default branch (b0d2ed7) does not yet apply: two of its 35 bundle anchors drifted with the 1.8.0 rebuild (the codex SSE reader line now constructs an `SseDecoder` and adds an abort listener, and the completions reasoning-state line gained `streamedReasoningField,streamedReasoningOpaque`); the other 33 bundle anchors and the unbundled specs still match, so the extension needs a small re-anchor release, not a redesign.
+
+## Updating Pi
+
+Pi moves to a new version only when every patch here fits it. `pi update`, the Update button in T3 and `mise run update-pi` all run
+[update_pi.sh](../../user_scripts/executable_update_pi.sh): the first two because Pi's `selfUpdateCommand` setting names it. It installs the newest Pi in a trial
+folder beside the live releases, patches it there, checks each patch, and only then replaces `current-version`. When a patch does not fit, Pi stays on its version,
+patched as it was; the command exits 1 and its last line names the patches to port. Sessions that are open during a move keep the release they started on.
+
+- What the last attempt ran and printed: `~/.local/state/pi-patches/update.log`.
+- One line per attempt (old and new version; `moved`, `held`, `current`, `busy` or `failed`; the patches that did not fit; seconds): `~/.local/state/agent-ops/pi-update.jsonl`.
+- Off: `enabled = false` under `[piPatchedUpdate]` in `.chezmoidata.toml`, then `chezmoi apply ~/.pi/agent/settings.json`. `pi update` and T3 then use Pi's own updater,
+  and the new Pi has no patches until `mise run apply-pi-patches`. `mise run update-pi` keeps using the script. A `selfUpdateCommand` you set yourself is never replaced or removed.
+- A new machine installs the newest Pi (`mise run install-pi`) and then patches it; a patch that does not fit is reported, and the newest Pi stays.
+
+`apply_pi_patches.sh` keeps the record of which versions have every patch: `~/.local/state/pi-patches/patched-versions`, one line per installed version,
+`<version> <patch> <patch> ...`, written only after each patch's own `--check` passed. The
+[pi-patch-guard](../../../dot_pi/private_agent/extensions/pi-patch-guard/README.md) extension warns in a session whose Pi has no line there.
 
 ## When a patch fails
 
 The apply loop runs every patch even after one fails, names each failure, and exits 1. Under chezmoi the wrapper (`run_onchange_after_30_apply_pi_patches.sh.tmpl`) does not let that stop the apply:
 it exits 0, so 65 (agent kit), 75 (instances) and 90 (codex hook trust) still run, and leaves a marker (`~/.local/state/pi-patches/failed`, the failed patch names). `run_after_99_report_pi_patch_failures.sh` runs last and exits 1 while the marker exists, so the apply ends non-zero and says which patches failed.
+After the loop it asks each patch whether it is in place (`--check`); one that ran but does not verify counts as failed too.
 A run where every patch passes removes the marker (also `mise run apply-pi-patches` and `mise run update-pi`). Re-running is safe on a release that is already partly patched: each patch checks its own blocks and does nothing when they are already in place.
 After you fix the cause, run `mise run apply-pi-patches`; the next `chezmoi apply` is then clean.
 
 ## Extension refresh and verify
 
 Before the loop, `apply_pi_patches.sh` runs `pi update --extension https://github.com/cartwmic/pi-response-visibility` (list: `$PI_PATCH_EXTENSIONS`; empty means none). Plain `pi update` only updates Pi, and the `response-visibility` patch runs code from that git extension,
-so a stale checkout fails on a newer Pi. A refresh that fails (offline) is a WARN and the installed copy is used. A new helper revision cannot recognise a Pi tree patched by the previous one, so when the refresh moves the checkout,
+so a stale checkout fails on a newer Pi. A refresh that fails (offline) is a WARN and the installed copy is used. A new helper revision cannot recognise a Pi tree patched by the previous one, so when the refresh moves the checkout and the new revision does not recognise the tree,
 the old revision (`git archive` of the pre-refresh HEAD) rolls its patch back first, then the loop applies the new one. Pinned `git:...@sha` extensions are not touched; change the sha in `.chezmoitemplates/pi_settings_desired` and run `pi install` for those.
 
 `~/.local/user_scripts/verify_dotfiles.sh` proves a clean apply. Plain `chezmoi verify` always exits 1 because the run_after scripts (75, 90, 99) are always pending; use the script instead.
@@ -144,8 +162,8 @@ script would exit 0 with a notice).
 ### Apply
 
 Every path uses one entry point, the `apply-pi-patches` mise task: chezmoi's
-onchange wrapper (after mise bootstrap), `install-pi` after a fresh install,
-and `update-pi`. The wrapper exports the active profile and source patch root,
+onchange wrapper (after mise bootstrap) and `install-pi` after a fresh install.
+(An update runs the same apply script from `update_pi.sh`, on the new Pi before it is live.) The wrapper exports the active profile and source patch root,
 then execs `mise run apply-pi-patches`. In the tmpl:
 
 ```sh

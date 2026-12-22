@@ -19,8 +19,8 @@ WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gatew
 PINNED = "git:github.com/cartwmic/pi-claude-request-compat@9ecb03a8cafa77b555f08f7d640762adeb89d219"
 
 
-def render(profile):
-    data = {"profile": profile, **(WORK_DATA if profile == "axon-work-computer" else {})}
+def render(profile, **extra):
+    data = {"profile": profile, **(WORK_DATA if profile == "axon-work-computer" else {}), **extra}
     with tempfile.TemporaryDirectory() as home:
         cfg = Path(home) / "chezmoi.yaml"
         cfg.write_text("{}\n")
@@ -39,6 +39,8 @@ class ModifyScript(unittest.TestCase):
         for profile in ("personal", "axon-work-computer"):
             cls.scripts[profile] = cls.tmp / ("modify-" + profile)
             cls.scripts[profile].write_text(render(profile))
+        cls.update_off = cls.tmp / "modify-update-off"
+        cls.update_off.write_text(render("personal", piPatchedUpdate={"enabled": False}))
 
     @classmethod
     def tearDownClass(cls):
@@ -130,6 +132,26 @@ class ModifyScript(unittest.TestCase):
             with self.subTest(profile=profile):
                 once = self.run_script(profile, {"theme": "light"}).stdout
                 self.assertEqual(self.run_script(profile, once).stdout, once)
+
+    def test_pi_updates_through_our_script_until_the_switch_is_off(self):
+        for profile in self.scripts:
+            with self.subTest(profile=profile):
+                ours = self.modify(profile, {})["selfUpdateCommand"]
+                self.assertEqual(ours[:3], ["env", "PI_CHEZMOI_PROFILE=" + profile, "sh"])
+                self.assertRegex(ours[3], r"^/.*/\.local/user_scripts/update_pi\.sh$")  # Pi starts it without a shell: no ~ or $HOME
+                self.assertEqual(len(ours), 4)
+                stale = ["sh", "/old/home/.local/user_scripts/update_pi.sh"]
+                self.assertEqual(self.modify(profile, {"selfUpdateCommand": stale})["selfUpdateCommand"], ours)
+
+        def off(live):
+            return json.loads(subprocess.run(["sh", str(self.update_off)], input=json.dumps(live), capture_output=True, text=True, timeout=60, check=True).stdout)
+        on = self.modify("personal", {"theme": "light"})
+        self.assertEqual(off(on), {k: v for k, v in on.items() if k != "selfUpdateCommand"})
+        self.assertNotIn("selfUpdateCommand", off({}))
+        for mine in (["brew", "upgrade", "pi"], ["sh", "/home/me/my_update_pi.sh"]):
+            with self.subTest(mine=mine):
+                self.assertEqual(self.modify("personal", {"selfUpdateCommand": mine})["selfUpdateCommand"], mine)
+                self.assertEqual(off({"selfUpdateCommand": mine})["selfUpdateCommand"], mine)
 
     def test_a_file_that_is_not_a_json_object_is_an_error_not_an_overwrite(self):
         for bad in ("not json", "[1, 2]", '"text"'):

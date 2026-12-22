@@ -11,6 +11,9 @@
   and (inferred from timing, not a logged error) "generation hit the token cap" killed the budget-steward
   session's compactions. 100000 gives an 80000-token history cap (still bounded by the model's max output).
   It does not move any trigger while native is off.
+
+  selfUpdateCommand runs update_pi.sh in place of Pi's own updater (off switch: piPatchedUpdate in .chezmoidata.toml). The path is absolute
+  because Pi starts the command without a shell. The profile goes with it because the desktop patches skip themselves without one.
 */ -}}
 {{- $_ := includeTemplate "require_work_data" . -}}
 {{- $workGlm := and (eq .profile "axon-work-computer") (hasKey . "workGlmBaseUrl") (hasKey . "workGlmKeyRef") (hasKey . "workGlmModelId") -}}
@@ -72,6 +75,9 @@
 {{- end }}
 {{- end }}
   ],
+{{- if .piPatchedUpdate.enabled }}
+  "selfUpdateCommand": ["env", "PI_CHEZMOI_PROFILE={{ .profile }}", "sh", {{ joinPath .chezmoi.homeDir ".local/user_scripts/update_pi.sh" | toJson }}],
+{{- end }}
   "defaultTools": ["+codemode"],
   "codemode": {
     "mode": "only"

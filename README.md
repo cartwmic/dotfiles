@@ -345,10 +345,13 @@ into whatever is on disk, and never collides:
 | owned, set on every apply | `defaultProvider`, `defaultModel`, `tuiMode`, `defaultTools`, `codemode`, `compaction`, and `subagents` (the default sub-agent model; work also the thinking switch) |
 | seeded, set only while absent (a choice made in Pi is kept) | `defaultThinkingLevel`, `theme`, `hideThinkingBlock`, `lastChangelogVersion`, and each `modelThinkingLevels` entry on its own |
 | unioned (ours first, yours kept) | `packages` (an entry of ours replaces yours with the same source, so a pin bump arrives), `enabledModels` |
+| ours unless you set your own | `selfUpdateCommand` (Pi updates through our `update_pi.sh`, which moves Pi only when every patch fits the new version; a command that does not run that script is yours and stays) |
 | untouched | everything else, including `deviceId` and any key a newer Pi adds |
 
 To change a seeded default on a machine that already has it, change it in Pi (or edit the file); the source value only reaches a machine that has none.
 A package or model removed from the source stays on machines that already have it (remove it in Pi), and a package written under another form of the same address (`git:github.com/x/y` and `https://github.com/x/y`) counts as a different entry.
+To let Pi update itself again, set `enabled = false` under `[piPatchedUpdate]` in `.chezmoidata.toml` and apply this file: that takes our `selfUpdateCommand` out
+(see [Updating Pi](./dot_local/share/pi-patches/README.md#updating-pi)).
 Tests: `tests/pi-settings-modify` and `tests/pi-settings-render` (the desired-state template).
 
 ## Reading a streaming Pi session
