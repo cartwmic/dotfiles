@@ -12,8 +12,8 @@ the interpreter, unittest and test-module imports once per id. A test module may
 imports and before the first fork, so every child inherits what it made (a compiled helper, an install to copy) instead of making its own.
 If it raises, the children start without it and make what they need themselves, as they would have.
 
-Prints one JSON object on stdout: {"listed": every id found, "results": [{"name", "rc", "out", "secs"}, ...]}
-in the order of the groups, where name is the id (PARTS 0) or "NAME [part K of N]", and out is what the child wrote to stdout and stderr. A listing that fails
+Prints one JSON object on stdout: {"listed": every id found, "results": [{"name", "ids", "rc", "out", "secs"}, ...]}
+in the order of the groups, where name is the id (PARTS 0) or "NAME [part K of N]", ids are the ids given to that child, and out is what the child wrote to stdout and stderr. A listing that fails
 or finds nothing prints {"error": TEXT} and exits 1.
 """
 import json
@@ -107,7 +107,7 @@ def main():
             with open(os.path.join(outdir, str(i)), encoding="utf-8", errors="replace") as f:
                 out = f.read()
             os.unlink(os.path.join(outdir, str(i)))
-            done[i] = {"name": groups[i][0], "rc": rc if rc >= 0 else 128 - rc, "out": out, "secs": time.monotonic() - started}
+            done[i] = {"name": groups[i][0], "ids": groups[i][1].split(","), "rc": rc if rc >= 0 else 128 - rc, "out": out, "secs": time.monotonic() - started}
     os.rmdir(outdir)
     json.dump({"listed": len(listed), "results": [done[i] for i in range(len(groups))]}, sys.stdout)
     return 0

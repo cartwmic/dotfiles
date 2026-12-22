@@ -24,6 +24,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 RUNNER = REPO / "scripts" / "ci-par.py"
 CI_LINUX = REPO / "scripts" / "ci-linux.sh"
+STAND_INS = REPO / "scripts" / "ci-package-stand-ins.sh"
+PACKAGE_COMMANDS = {"zsh", "lsof", "rsync", "sshd", "bwrap"}   # what the apt packages in ci.yml put on PATH
 CI_LINUX_MAIN_MARKER = "# --- ci-linux main ---"
 SH = shutil.which("dash") or "/bin/sh"
 
@@ -169,6 +171,27 @@ class CiParTest(unittest.TestCase):
         echoed = "Ran 19 tests in 1s\nOK (skipped=3)\n.\n----\nRan 2 tests in 0.1s\n\nOK (skipped=1)\n"
         self.assertEqual(mod.counts(echoed), (2, 1))
         self.assertEqual(mod.counts("no summary"), (0, 0))
+
+    def test_the_ids_run_are_the_planned_ones_not_those_of_an_echoed_child_run(self):
+        mod = load_runner()
+        echoed = ("test_a (test_x.T.test_a) ... test_inner (test_child.C.test_inner) ... ok\ntest_inner (test_child.C.test_inner) ... ok\n"
+                  "test_a (test_x.T.test_a) ... ok\nok\ntest_b (test_x.T.test_b)\nIts docstring. ... ok\n")
+        self.assertEqual(mod.ids_run(echoed, ["test_x.T.test_a", "test_x.T.test_b", "test_x.T.test_never_started"]), ["test_x.T.test_a", "test_x.T.test_b"])
+
+    def test_every_kind_of_suite_prints_its_own_ids_and_not_those_of_a_child_run(self):
+        (self.root / "nested").mkdir()
+        (self.root / "nested" / "test_n.py").write_text(
+            "import unittest\nclass N(unittest.TestCase):\n    def test_n(self):\n        print('\\ntest_inner (test_child.C.test_inner) ... ok')\n")
+        for args in (["nested"], ["--per-test", "nested"], ["--split", "2", "nested"], ["--shards", "2", "nested"]):
+            with self.subTest(args):
+                rc, out = self.run_runner(*args)
+                self.assertEqual(rc, 0, out)
+                self.assertEqual([line.split(": ")[1] for line in out.splitlines() if line.startswith("ids run ")], ["test_n.N.test_n"], out)
+
+    def test_a_folder_in_two_split_arguments_is_refused(self):
+        r = subprocess.run([sys.executable, str(RUNNER), "--split", "2", "good", "--split", "3", "good:test_g*.py"], cwd=self.root, capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("--split names a folder twice", r.stderr)
 
     def test_empty_per_test_dir_fails_closed(self):
         rc, out = self.run_runner("--per-test", "empty")
@@ -407,14 +430,22 @@ class LinuxPoolsTest(unittest.TestCase):
         names = [mod.SHARD_DIR, *[s for suites in mod.DEDICATED.values() for s in suites], "a", "b"]
         mod.linux_pools(names)
         n, d, parts = mod.SHARDED[8]
-        for name, table, leg, row in (
-            ("part on no leg", mod.SHARDED, 8, (n, d, ())),
-            ("part on two legs", mod.SHARDED, 8, (n, d, (1, 2))),
-            ("legs disagree on the number of parts", mod.SHARDED, 8, (n + 1, d, parts)),
-            ("suite on two legs", mod.DEDICATED, 4, ("tests/release-skills", "tests/shx")),
-            ("suite that the list lacks", mod.DEDICATED, 4, ("tests/release-skills", "tests/gone")),
+        _, _, others = mod.SHARDED[3]
+        for name, table, rows in (
+            ("browser part on group 12", mod.SHARDED, {3: (n, d, others[:-1]), 12: (n, d, others[-1:])}),
+            ("browser part on group 1", mod.SHARDED, {3: (n, d, others[:-1]), 1: (n, d, others[-1:])}),
+            ("the same part twice on one group", mod.SHARDED, {8: (n, d, (1, 1))}),
+            ("suite on group 12", mod.DEDICATED, {2: (), 12: mod.DEDICATED[2]}),
+            ("suite on group 1", mod.DEDICATED, {2: (), 1: mod.DEDICATED[2]}),
+            ("workflow half on group 12", mod.WORKFLOW_LEGS, {12: 1}),
+            ("split suite that no group owns", mod.DEDICATED, {5: ("tests/run-and-wake",)}),
+            ("part on no leg", mod.SHARDED, {8: (n, d, ())}),
+            ("part on two legs", mod.SHARDED, {8: (n, d, (1, 2))}),
+            ("legs disagree on the number of parts", mod.SHARDED, {8: (n + 1, d, parts)}),
+            ("suite on two legs", mod.DEDICATED, {4: ("tests/release-skills", "tests/shx")}),
+            ("suite that the list lacks", mod.DEDICATED, {4: ("tests/release-skills", "tests/gone")}),
         ):
-            with self.subTest(name), mock.patch.dict(table, {leg: row}), self.assertRaises(ValueError):
+            with self.subTest(name), mock.patch.dict(table, rows), self.assertRaises(ValueError):
                 mod.linux_pools(names)
 
     def test_every_place_that_writes_the_number_of_legs_agrees(self):
@@ -423,19 +454,27 @@ class LinuxPoolsTest(unittest.TestCase):
         reuse = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(reuse)
         self.assertEqual([j for j in reuse.REQUIRED_JOBS if j.startswith("linux-")], [f"linux-{n}" for n in range(1, mod.LINUX_LEGS + 1)])
-        self.assertIn(f" {mod.LINUX_LEGS} Linux and four macOS runners", (REPO / "README.md").read_text())
+        readme = (REPO / "README.md").read_text()
+        self.assertIn(f" {mod.LINUX_LEGS} Linux and four macOS runners", readme)
+        self.assertIn(f"all {mod.LINUX_LEGS + 4} runners passed", readme)
         for path in (CI_LINUX, REPO / ".github/workflows/ci.yml"):   # a leg written as N/M: `5/11)`
             code = "\n".join(line for line in path.read_text().splitlines() if not line.lstrip().startswith("#"))
-            for leg, count in re.findall(r"(?<![\w/.])(\d+)/(\d+)(?=[|)])", code):
+            for leg, count in re.findall(r"(?<![\w/.])(\d+)/(\d+)(?![\w/.])", code):
                 self.assertEqual(int(count), mod.LINUX_LEGS, f"{path.name}: {leg}/{count}")
 
     def test_the_package_leg_is_the_one_that_installs_and_checks_them(self):
         mod = load_runner()
         workflow = (REPO / ".github/workflows/ci.yml").read_text()
-        step = workflow.split("- name: apt packages")[1].split("- name:")[0]
-        self.assertIn(f"if: ${{{{ matrix.shard == {mod.PACKAGE_LEG} }}}}\n", step)
+        steps = {step.split("\n")[0]: step for step in workflow.split("- name: ")}
+        installs = next(step for step in steps.values() if "apt-get install" in step)
         self.assertEqual(workflow.count("apt-get install"), 1)
-        self.assertIn(f'  {mod.PACKAGE_LEG}/*) tools="chezmoi node python3 {" ".join(mod.PACKAGE_COMMANDS)}" ;;', CI_LINUX.read_text())
+        self.assertIn(f"if: ${{{{ matrix.shard == {mod.PACKAGE_LEG} }}}}\n", installs)
+        self.assertLessEqual({"zsh", "lsof", "rsync", "openssh-server", "bubblewrap"}, set(installs.split("apt-get install")[1].split()))
+        for mode in ("install", "check"):
+            step = next(step for step in steps.values() if f"run: scripts/ci-package-stand-ins.sh {mode}\n" in step)
+            self.assertRegex(step, rf"if: .*matrix\.shard != {mod.PACKAGE_LEG} \}}\}}\n")
+        needed = re.search(rf"^\s*{mod.PACKAGE_LEG}/\*\)\s*tools=(['\"])(.*?)\1", CI_LINUX.read_text(), re.M).group(2)
+        self.assertLessEqual(PACKAGE_COMMANDS, set(needed.split()))
 
     def test_split_ordinary_specs_on_real_ci_linux_manifest(self):
         mod = load_runner()
@@ -660,20 +699,56 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         self.assertIn("3:" + self.mod.BROWSER_DIR, marks)
         self.assertFalse(list(self.ev_dir.iterdir()))
 
-    def test_a_call_to_a_system_package_fails_every_leg_that_does_not_install_it(self):
-        """A test that skips when zsh is missing must not skip on a leg without zsh: it runs, its call fails, and so does the leg, even when the test ignores the failure."""
-        self._write_suite("ord1", "test_pkg.py", """\
-            import shutil, subprocess, unittest
-            @unittest.skipUnless(shutil.which("zsh"), "zsh is not installed")
+    def stand_ins(self, mode, github="true"):
+        """scripts/ci-package-stand-ins.sh with a `sudo` that installs under self.root in place of /."""
+        sudo = self.root / "fake" / "sudo"
+        sudo.parent.mkdir(exist_ok=True)
+        sudo.write_text(f'#!/bin/sh\n[ $# = 5 ] && exec "$1" -D "$2" "$3" "$4" "{self.root}$5"\n')
+        sudo.chmod(0o755)
+        r = subprocess.run([str(STAND_INS), mode], capture_output=True, text=True, timeout=60,
+                           env={"PATH": f"{sudo.parent}:/usr/bin:/bin", "GITHUB_ACTIONS": github, "CI_PACKAGE_CALLS": str(self.root / "calls")})
+        return r.returncode, r.stdout + r.stderr
+
+    def test_a_call_to_a_system_package_is_recorded_whatever_the_callers_path_and_fails_the_check(self):
+        """A test that ignores the failure, has its own PATH, or names the command by its full path is still recorded, with its suite and without its arguments."""
+        self.assertEqual(self.stand_ins("install", github="")[0], 2)
+        self.assertFalse((self.root / "usr").exists())
+        self.assertEqual(self.stand_ins("install"), (0, ""))
+        installed = [p for p in (self.root / "usr").rglob("*") if p.is_file()]
+        self.assertEqual({p.name for p in installed}, PACKAGE_COMMANDS)
+        self.assertEqual(self.stand_ins("check"), (0, ""))
+        zsh, calls = self.root / "usr/bin/zsh", self.root / "calls"
+        body = f"""\
+            import subprocess, unittest
             class Z(unittest.TestCase):
-                def test_ignores_the_failure(self):
-                    subprocess.run(["zsh", "-c", "true"], capture_output=True)
-        """)
-        rc, out = self.leg(9)
+                def test_own_path(self):
+                    subprocess.run(["zsh", "-c", "secret"], capture_output=True, cwd="/", env={{"PATH": "{zsh.parent}", "CI_PACKAGE_CALLS": "{calls}"}})
+                def test_full_path(self):
+                    subprocess.run(["{zsh}", "-c", "secret"], capture_output=True, cwd="/", env={{"CI_PACKAGE_CALLS": "{calls}"}})
+        """
+        self._write_suite("ord1", "test_pkg.py", body)
+        self._write_suite(self.mod.BROWSER_DIR, "test_pkg.py", body)
+        for n in (9, 3):   # an ordinary suite and a split one
+            rc, out = self.leg(n)
+            self.assertEqual(rc, 0, out)
+        subprocess.run([zsh, "-c", "secret"], cwd="/", env={"CI_PACKAGE_CALLS": str(calls)}, capture_output=True)   # outside ci-par, as a Node test is
+        rc, out = self.stand_ins("check")
         self.assertEqual(rc, 1, out)
         self.assertIn("FAIL system-packages", out)
-        self.assertRegex(out, r"(?m)^zsh .* -c true$")
-        self.assertIn("  ord1: 2 ran, 0 skipped", out)
+        self.assertRegex(out, r"(?m)^ +2 zsh called by ord1$")
+        self.assertRegex(out, rf"(?m)^ +2 zsh called by {self.mod.BROWSER_DIR}$")
+        self.assertEqual(len(calls.read_text().splitlines()), 5)
+        self.assertNotIn("secret", out)
+
+    def test_a_page_load_test_that_is_gone_fails_both_legs_that_name_it(self):
+        module = self.mod.PAGE_LOAD_TEST.split(".")[0]
+        (self.root / self.mod.BROWSER_DIR / f"{module}.py").unlink()
+        for n, (_, d, _) in self.mod.SHARDED.items():
+            if d == self.mod.BROWSER_DIR:
+                rc, out = self.leg(n)
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"is named {self.mod.PAGE_LOAD_TEST}", out)
+                self.assertIn("update PAGE_LOAD_TEST", out)
 
     def test_each_leg_prints_the_ids_it_ran_split_parts_included(self):
         rc, out = self.leg(1)
@@ -856,7 +931,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
         ):
             if cmd in excluded:
                 continue
-            target = shutil.which(cmd) or (shutil.which("true") if cmd in load_runner().PACKAGE_COMMANDS else None)
+            target = shutil.which(cmd) or (shutil.which("true") if cmd in PACKAGE_COMMANDS else None)
             if target:
                 (bindir / cmd).symlink_to(target)
         if "python3" not in excluded:
