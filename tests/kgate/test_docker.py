@@ -288,6 +288,11 @@ class DockerJobs(unittest.TestCase):
         done = self.kgate("--", "sh", "-c", "echo ran-with-docker", env={"FAKE_DOCKER": "ready"})
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertIn("ran-with-docker", done.stdout)
+        spec = self.manifest()["items"][-1]["spec"]   # the job's own files are in memory; the daemon's data stays on disk and the log says why
+        self.assertEqual([m["mountPath"] for m in spec["containers"][0]["volumeMounts"] if m["name"] == "files"][:2], ["/tmp", "/var/tmp"])
+        self.assertNotIn("files", [m["name"] for m in spec["initContainers"][0]["volumeMounts"]])
+        self.assertNotIn("medium", next(v for v in spec["volumes"] if v["name"] == "docker-data")["emptyDir"])
+        self.assertIn("in memory; the docker sidecar's data is on disk (images, layers and volumes are tens of GiB)", done.stdout)
         self.assertRegex(done.stdout, r"docker ready after [0-9.]+s")
         self.assertIn("peak dind 734003200 cgroup", done.stdout)
         rec = self.records()[-1]

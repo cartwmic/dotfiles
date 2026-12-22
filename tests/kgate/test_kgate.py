@@ -936,6 +936,8 @@ if a[0] == "exec" and "-c" in a and a[a.index("-c") + 1] == "dind":   # the side
 if a[0] == "exec" and "-i" in a:
     job = a[2]
     data = sys.stdin.buffer.read()
+    if os.environ.get("FAKE_UNPACK_FULL"):   # the files do not fit where they go: tar fails and the pod side never starts
+        sys.stderr.write("tar: repo/tracked.txt: Wrote only 4096 of 10240 bytes: No space left on device\ntar: Exiting with failure status due to previous errors\n"); sys.exit(2)
     # A real pod has a real /tmp; on a Mac /tmp is a symlink tar will not extract through, so the job's own two files go under FAKE.
     jobroot = os.path.join(fake, "jobroot")
     os.makedirs(jobroot, exist_ok=True)
@@ -1697,7 +1699,7 @@ class Black(unittest.TestCase):
         self.assertIn({"name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": K.DEFAULT_SHM}}, spec["volumes"])
         c = spec["containers"][0]
         self.assertIn({"name": "shm", "mountPath": "/dev/shm"}, c["volumeMounts"])
-        on_top = K.plus_mem(K.plus_mem("1Gi", K.DEFAULT_SHM), "256Mi")   # the profile's memory is 1Gi; the default TMPDIR folder (256Mi at a 1Gi limit) rides on top too
+        on_top = K.plus_mem(K.plus_mem("1Gi", K.DEFAULT_SHM), K.DEFAULT_FILES)   # the profile's memory is 1Gi; the space for the job's files rides on top too
         self.assertEqual(c["resources"]["requests"]["memory"], on_top)
         self.assertEqual(c["resources"]["limits"]["memory"], on_top)
 
@@ -1707,13 +1709,19 @@ class Black(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout)
         return self.pod_spec_sent(), done
 
-    def test_a_profile_that_sets_no_tmpfs_gets_a_memory_backed_tmpdir_on_top_of_its_memory(self):
+    ON_DISK = 'files_on_disk = "this test is about files on disk"\n'
+
+    def test_a_job_with_its_files_on_disk_gets_a_memory_backed_tmpdir_on_top_of_its_memory(self):
+        self.profile(extra=self.ON_DISK)
         spec, done = self.sent()
         self.assertIn({"name": "scratch", "emptyDir": {"medium": "Memory", "sizeLimit": "256Mi"}}, spec["volumes"])
         c = spec["containers"][0]
         self.assertIn({"name": "scratch", "mountPath": "/kgate-scratch"}, c["volumeMounts"])
         self.assertIn({"name": "TMPDIR", "value": "/kgate-scratch"}, c["env"])
-        self.assertNotIn("/tmp", [m["mountPath"] for m in c["volumeMounts"]], "/tmp itself stays on the pod's disk unless the profile asks for tmp_tmpfs")
+        self.assertNotIn("/tmp", [m["mountPath"] for m in c["volumeMounts"]], "/tmp itself is on the pod's disk unless the profile asks for tmp_tmpfs")
+        self.assertNotIn("files", [m["name"] for m in c["volumeMounts"]])
+        self.assertIn("files: on disk (this test is about files on disk)", done.stdout)
+        self.assertEqual((self.records()[-1]["files_on_disk"], self.records()[-1]["files_in_memory"]), ("this test is about files on disk", None))
         self.assertEqual(c["resources"]["requests"]["memory"], "1536Mi", "1Gi + 256Mi shm + 256Mi TMPDIR folder: the job keeps all of its own 1Gi")
         self.assertEqual(c["resources"]["limits"]["memory"], "1536Mi")
         self.assertIn("1536Mi memory request", done.stdout)
@@ -1721,20 +1729,20 @@ class Black(unittest.TestCase):
 
     def test_the_default_tmpdir_folder_follows_the_memory_limit_with_a_floor_and_a_cap(self):
         for limit, want in (("512Mi", "256Mi"), ("1Gi", "256Mi"), ("2Gi", "512Mi"), ("4Gi", "1Gi"), ("16Gi", "1Gi")):
-            self.profile(extra='memory_limit = "%s"' % limit, memory="512Mi")
+            self.profile(extra=self.ON_DISK + 'memory_limit = "%s"' % limit, memory="512Mi")
             spec, _ = self.sent()
             self.assertIn({"name": "scratch", "emptyDir": {"medium": "Memory", "sizeLimit": want}}, spec["volumes"], limit)
             self.assertEqual(self.records()[-1]["scratch_tmpfs"], want, limit)
 
     def test_an_explicit_scratch_tmpfs_keeps_its_size_and_counts_inside_the_memory_limit_as_before(self):
-        self.profile(extra='scratch_tmpfs = "128Mi"')
+        self.profile(extra=self.ON_DISK + 'scratch_tmpfs = "128Mi"')
         spec, _ = self.sent()
         self.assertIn({"name": "scratch", "emptyDir": {"medium": "Memory", "sizeLimit": "128Mi"}}, spec["volumes"])
         self.assertEqual(spec["containers"][0]["resources"]["requests"]["memory"], "1280Mi", "1Gi + 256Mi shm and nothing for the explicit folder")
         self.assertEqual(self.records()[-1]["scratch_tmpfs"], "128Mi")
 
     def test_a_profile_with_tmp_tmpfs_gets_no_default_tmpdir_folder(self):
-        self.profile(extra='tmp_tmpfs = "256Mi"')
+        self.profile(extra=self.ON_DISK + 'tmp_tmpfs = "256Mi"')
         spec, _ = self.sent()
         self.assertEqual([v["name"] for v in spec["volumes"] if "emptyDir" in v and v["emptyDir"].get("medium")], ["tmp", "shm"])
         self.assertNotIn("TMPDIR", [e["name"] for e in spec["containers"][0]["env"]])
@@ -1742,7 +1750,7 @@ class Black(unittest.TestCase):
         self.assertIsNone(self.records()[-1]["scratch_tmpfs"])
 
     def test_scratch_tmpfs_false_is_the_way_out_of_the_default(self):
-        self.profile(extra="scratch_tmpfs = false")
+        self.profile(extra=self.ON_DISK + "scratch_tmpfs = false")
         spec, _ = self.sent()
         self.assertNotIn("scratch", [v["name"] for v in spec["volumes"]])
         self.assertNotIn("TMPDIR", [e["name"] for e in spec["containers"][0]["env"]])
@@ -1755,7 +1763,7 @@ class Black(unittest.TestCase):
         done = self.kgate("--image", DIGEST, "--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
         spec = self.pod_spec_sent()
-        self.assertIn("scratch", [v["name"] for v in spec["volumes"]])
+        self.assertIn({"name": "files", "emptyDir": {"medium": "Memory", "sizeLimit": K.DEFAULT_FILES}}, spec["volumes"])
         res = spec["containers"][0]["resources"]
         self.assertEqual(res["limits"]["cpu"], res["requests"]["cpu"])
 
@@ -1766,8 +1774,8 @@ class Black(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout)
         spec = self.pod_spec_sent()
         self.assertIn({"name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": "512Mi"}}, spec["volumes"])
-        self.assertEqual(spec["containers"][0]["resources"]["requests"]["memory"], "1792Mi", "1Gi + 512Mi shm + the 256Mi default TMPDIR folder")
-        self.assertIn("1792Mi memory request", done.stdout)
+        self.assertEqual(spec["containers"][0]["resources"]["requests"]["memory"], self.on_top("1280Mi", "1Gi"), "1Gi + 512Mi shm (256Mi more than the default) + the space for the job's files")
+        self.assertIn("%s memory request" % self.on_top("1280Mi", "1Gi"), done.stdout)
 
     def test_a_homelab_cpu_limit_sets_limits_cpu_and_none_defaults_it_to_the_request(self):
         done = self.kgate("--", "true")
@@ -2163,12 +2171,12 @@ class Black(unittest.TestCase):
         self.assertEqual(self.kgate("--cpu", "3", "--mem", "2Gi", "--", "true").returncode, 0)
         manifest = next(c["manifest"] for c in self.calls() if "manifest" in c)
         c = manifest["items"][-1]["spec"]["containers"][0]
-        self.assertEqual(c["resources"]["limits"], {"memory": self.on_top("2Gi", "2Gi"), "ephemeral-storage": "12Gi", "cpu": "4"})   # the profile's memory, the default /dev/shm and the default TMPDIR folder
+        self.assertEqual(c["resources"]["limits"], {"memory": self.on_top("2Gi", "2Gi"), "ephemeral-storage": "12Gi", "cpu": "4"})   # the profile's memory, the default /dev/shm and the space for the job's files
         self.assertEqual(c["resources"]["requests"], {"cpu": "4", "memory": self.on_top("2Gi", "2Gi"), "ephemeral-storage": "4Gi"})   # 3 is raised to the slot
 
     def on_top(self, size, limit):
-        """`size` plus what the pod adds on top of the profile's memory: the default /dev/shm and the default TMPDIR folder (a quarter of `limit`, the memory limit)."""
-        return K.plus_mem(size, K.plus_mem(K.default_scratch(limit), K.DEFAULT_SHM))
+        """`size` plus what the pod adds on top of the profile's memory: the default /dev/shm and the space for the job's files. `limit` (the memory limit) makes no difference."""
+        return K.plus_mem(size, K.plus_mem(K.DEFAULT_FILES, K.DEFAULT_SHM))
 
     def pod_resources(self):
         manifest = next(c["manifest"] for c in self.calls() if "manifest" in c)
@@ -2181,7 +2189,7 @@ class Black(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.on_top("256Mi", "512Mi"), "ephemeral-storage": "4Gi"}, "limits": {"memory": self.on_top("512Mi", "512Mi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
         rec = self.records()[-1]
-        self.assertEqual((rec["mem"], rec["mem_limit"]), ("256Mi", "512Mi"), "the record keeps the profile's figures; the pod adds the /dev/shm and the TMPDIR folder")
+        self.assertEqual((rec["mem"], rec["mem_limit"]), ("256Mi", "512Mi"), "the record keeps the profile's figures; the pod adds the /dev/shm and the space for the job's files")
         self.assertIn("%s memory request, %s limit" % (self.on_top("256Mi", "512Mi"), self.on_top("512Mi", "512Mi")), done.stdout)
 
     @pruned
@@ -5819,6 +5827,41 @@ ORPHAN_LAUNCH = ("import importlib.machinery, importlib.util, sys\n"
                  "sys.exit(K.main(sys.argv[2:]))\n")
 
 
+class KubectlPodsStayTheSame(unittest.TestCase):
+    """What the homelab's jobs do by default (files in memory, machines chosen by a label, exact bookings) must not reach the second kind of cluster: another computer runs the same
+    program against one. fixtures/kubectl-pods.json holds the pods that kgate made for these profiles on 2026-12-22, before those changes. A change that means to alter them alters the fixture."""
+    for _name in ("kgate", "launcher", "records", "op_env", "setUp", "write_cluster", "profile", "run_kgate", "kcalls"):
+        locals()[_name] = getattr(KubectlBlack, _name)
+    PROFILES = {"plain": "", "cpu limit and workers": "cpu_limit = 5\nworkers_per_cpu = 2", "memory folders": 'scratch_tmpfs = "256Mi"\ntmp_tmpfs = "512Mi"\nshm = "300Mi"',
+                "no scratch": "scratch_tmpfs = false"}
+
+    def pods(self):
+        found = {}
+        for name, extra in self.PROFILES.items():
+            self.profile(extra=extra)
+            shutil.rmtree(self.fake / "podgit", ignore_errors=True)   # each job has a pod of its own
+            done = self.run_kgate("--", "true")
+            self.assertEqual(done.returncode, 0, done.stdout)
+            sent = [c["manifest"] for c in self.kcalls() if "manifest" in c][-1]
+            found[name] = json.loads(json.dumps(sent).replace(self.records()[-1]["id"], "JOB"))
+            for mount in found[name]["items"][0]["spec"]["containers"][0]["volumeMounts"]:
+                if mount["name"] == "tree0":
+                    mount["mountPath"] = "TREE"   # the top folder of this test's temporary repo
+        return found
+
+    def test_the_pods_are_the_ones_of_before(self):
+        want = json.loads((Path(__file__).resolve().parent / "fixtures" / "kubectl-pods.json").read_text())
+        self.maxDiff = None
+        self.assertEqual(self.pods(), want)
+
+    def test_the_new_keys_are_refused_there(self):
+        for extra in ('files_in_memory = "3Gi"', 'files_on_disk = "a reason"'):
+            self.profile(extra=extra)
+            done = self.run_kgate("--", "true")
+            self.assertEqual(done.returncode, 69, done.stdout)
+            self.assertIn("files_in_memory and files_on_disk are for the homelab only", done.stdout)
+
+
 class GiveUpDeletesThePod:
     """Both give-up paths of the client (CMD's own non-zero exit, and exit 69 "lost the pod while waiting for it") against a cluster whose API server times out
     on the delete, as etcd did on 2026-11-16: the pod must end up deleted, and the record says whether the delete was confirmed. Run for both cluster kinds."""
@@ -6251,7 +6294,7 @@ class QueueHomelab(OnThreads, unittest.TestCase):
 
     @pruned
     def test_a_waiting_pod_that_asks_more_does_not_hold_the_job_back(self):
-        for pod in (self.waiting(cpu="6"), self.waiting(memory="3Gi"), self.waiting(disk="20Gi")):
+        for pod in (self.waiting(cpu="6"), self.waiting(memory="5Gi"), self.waiting(disk="20Gi")):
             done = self.kgate("--", "true", env=self.full(pod))
             self.assertEqual(done.returncode, 0, done.stdout)
             self.assertNotIn("queued", done.stdout)

@@ -8,8 +8,6 @@ image  = "ghcr.io/cartwmic/kgate@sha256:69405d4d344272d158db4f0d5de94d58ef8dfb91
 cpu    = 1
 memory = "512Mi"
 memory_limit = "1Gi"
-# Use disk for worker scratch space so concurrent checkouts do not exhaust the 256 MiB memory mount.
-scratch_tmpfs = false
 
 [tools]
 python3 = "3.14.6"
