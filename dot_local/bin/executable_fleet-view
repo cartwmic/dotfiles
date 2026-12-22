@@ -75,8 +75,8 @@ needs_you_above (effective pointer mode), open_ids (all open lead IDs including 
 coordinator_runs, leads_outside_hq, parked_count, parked_ids (parked thread IDs, also with --all),
 parked_oldest_s (oldest parked age in whole seconds, null when none),
 source (sqlite), db_ms, show_all, closed_24h, merged_24h, refused_24h, displayed_merges (one {change_id, run, action}
-per printed receipt, plus repo, prs, ts and merge_sha when it has neither ID), displayed_refusals (one {repo, pr, change_id, failed_stage} per printed PR suffix), and the error
-for a failure. Both displayed lists are empty for --gate-measures. Gate fields:
+per printed receipt, plus repo, prs, ts and merge_sha when it has neither ID), displayed_refusals (one per printed
+PR suffix: the same receipt fields plus repo, pr and failed_stage), and the error for a failure. Both displayed lists are empty for --gate-measures. Gate fields:
   gate_missed          int    open-items --measures: owner gates Main's list misses
   gate_missed_max_age_h float  the oldest of those, in hours
   gate_unmapped        int    unmapped rows: log rows with no mover plus open gates with no table row
@@ -263,7 +263,7 @@ def pull_requests(thread, refusals):
             ref = refusals.get((repo, num)) if (refusals and repo) else None
             if ref:
                 item += format_refusal_note(ref)
-                displayed.append({"repo": repo, "pr": num, "change_id": ref["change_id"], "failed_stage": ref["failed_stage"]})
+                displayed.append({**fs.receipt_ids(ref), "repo": repo, "pr": num, "failed_stage": ref["failed_stage"]})
             found.append(item)
     if found:
         return "open PR%s %s" % ("" if len(found) == 1 else "s", ", ".join(found)), displayed

@@ -299,13 +299,25 @@ class FleetSourcesPure(unittest.TestCase):
 
     def test_pull_requests_links_and_refusals_are_repo_specific(self):
         thread = {"pullRequests": fs.normalize_prs([pr_obj("o/r", 7), pr_obj("o/other", 7)])}
-        refusals = {("o/r", 7): {"change_id": "c", "failed_stage": "review", "reason": "missing proof"}}
+        refusals = fs.parse_actions_lines([json.dumps({"ts": NOW_ISO, "action": "land", "stage": "result", "outcome": "refused", "change_id": "c", "run": "r1",
+                                                       "repo": "o/r", "prs": [7], "failed_stage": "review", "reason": "missing proof"})])["latest_refusal"]
         self.assertEqual(fleet_view_mod.pull_requests(thread, refusals), (
             "open PRs [#7](https://github.com/o/r/pull/7) (land refused at review: missing proof), "
             "[#7](https://github.com/o/other/pull/7)",
-            [{"repo": "o/r", "pr": 7, "change_id": "c", "failed_stage": "review"}],
+            [{"repo": "o/r", "pr": 7, "change_id": "c", "run": "r1", "action": "land", "failed_stage": "review"}],
         ))
         self.assertEqual(fleet_view_mod.pull_requests({"openPullRequestCount": 2}, refusals), ("2 open PRs", []))
+
+    def test_two_refusals_of_one_change_at_one_stage_are_logged_apart(self):
+        thread = {"pullRequests": fs.normalize_prs([pr_obj("o/r", 7)])}
+        receipt = {"ts": NOW_ISO, "action": "land", "stage": "result", "outcome": "refused", "repo": "o/r", "prs": [7], "failed_stage": "review"}
+        for name, first, second in (("run", {"change_id": "c", "run": "r1"}, {"change_id": "c", "run": "r2"}),
+                                    ("time, without identifiers", {}, {"ts": "2026-12-20T14:00:49Z"})):
+            with self.subTest(name=name):
+                logged = [fleet_view_mod.pull_requests(thread, fs.parse_actions_lines([json.dumps({**receipt, **ids})])["latest_refusal"])[1]
+                          for ids in (first, second)]
+                self.assertEqual([len(entries) for entries in logged], [1, 1])
+                self.assertNotEqual(*logged)
 
     def test_a_refusal_note_keeps_the_whole_link_and_the_finding(self):
         finding = "See [the review](https://github.com/o/r/pull/2064#pullrequestreview-%s). The proof is missing." % ("9" * 60)
@@ -568,7 +580,7 @@ class EndToEnd(unittest.TestCase):
         row = json.loads((self.ops / "fleet.jsonl").read_text())
         self.assertEqual(row["refused_24h"], 0)
         self.assertEqual(row["displayed_refusals"], [
-            {"repo": "cartwmic/dotfiles", "pr": 2064, "change_id": "r1", "failed_stage": "review"}])
+            {"repo": "cartwmic/dotfiles", "pr": 2064, "change_id": "r1", "run": "refusal-run", "action": "land", "failed_stage": "review"}])
 
     def test_connect_ro_refuses_writes(self):
         con = fs.connect_ro(self.db)
