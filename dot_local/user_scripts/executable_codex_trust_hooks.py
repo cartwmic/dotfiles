@@ -46,10 +46,10 @@ def codex_candidates():
 
 
 class Server:
-    """A minimal client for `codex app-server` over stdio (newline-delimited JSON-RPC)."""
+    """A minimal client for `codex app-server` over stdio (newline-delimited JSON-RPC). `env` replaces the environment, for another home."""
 
-    def __init__(self, codex):
-        self.proc = subprocess.Popen([codex, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    def __init__(self, codex, env=None):
+        self.proc = subprocess.Popen([codex, "app-server"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         self.n = 0
         self.watchdog = threading.Timer(WATCHDOG_SECONDS, self.proc.kill)
         self.watchdog.daemon = True

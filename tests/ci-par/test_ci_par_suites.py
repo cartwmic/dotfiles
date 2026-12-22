@@ -35,6 +35,16 @@ def load_runner():
     return mod
 
 
+class TestIdsTest(unittest.TestCase):
+    def test_every_test_of_every_class_is_listed(self):
+        mod = load_runner()
+        one = type("One", (unittest.TestCase,), {f"test_{n}": lambda self: None for n in "abc"})
+        two = type("Two", (unittest.TestCase,), {f"test_{n}": lambda self: None for n in "de"})
+        load = unittest.defaultTestLoader.loadTestsFromTestCase
+        found = [tid.split(".", 1)[1] for tid in mod.test_ids(unittest.TestSuite([unittest.TestSuite([load(one)]), load(two)]))]
+        self.assertEqual(found, ["One.test_a", "One.test_b", "One.test_c", "Two.test_d", "Two.test_e"])
+
+
 class FakeUse:
     """A clock and a CPU counter the test moves by hand: `at(seconds, cpu)` sets both, so no test waits on time."""
     def __init__(self):

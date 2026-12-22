@@ -3,7 +3,7 @@
 
 Cursor sends {"tool_name": "Shell", "tool_input": {"command", "cwd", "timeout"}, ...} on stdin. The classifier is
 ~/.local/share/agent-harness/hooks/refuse_pattern_kill.py (the one Claude Code, Codex and Pi run): it reads the same JSON,
-exits 2 with the reason on stderr to refuse. Here exit 2 prints {"permission": "deny", ...} and exits 0. Every other case
+exits 2 with the reason on stderr to refuse. Here exit 2, or no answer in GUARD_LIMIT_S, prints {"permission": "deny", ...} and exits 0. Every other case
 prints nothing and exits 1: a command that passes, another tool, garbage input, a missing classifier and an error in this file.
 Cursor reads exit 1 as "hook failed, action proceeds", so the command runs without an answer from this guard.
 The guard never answers "allow". ~/.cursor/hooks.json is user-level, so the guard also runs in a person's own Cursor
@@ -12,8 +12,15 @@ Cursor's cwd is inside tool_input, and the classifier reads a top-level one, so 
 """
 import json
 import os
+import runpy
 import subprocess
 import sys
+
+GUARD_LIMIT_S = 25  # longer than the classifier's own 15 s, for one that is slow to start
+
+
+def deny(reason):
+    return {"permission": "deny", "user_message": reason, "agent_message": reason}
 
 
 def decide(raw):
@@ -25,12 +32,12 @@ def decide(raw):
     script = os.path.join(os.environ.get("HOME") or os.path.expanduser("~"), ".local/share/agent-harness/hooks/refuse_pattern_kill.py")
     if not os.path.isfile(script):
         return None  # python exits 2 for a file it cannot open, which would read as a refusal
-    result = subprocess.run([sys.executable, "-I", script], input=raw, capture_output=True, text=True, timeout=20,
-                            cwd=cwd if isinstance(cwd, str) and os.path.isdir(cwd) else None)
-    if result.returncode == 2:
-        reason = result.stderr.strip()
-        return {"permission": "deny", "user_message": reason, "agent_message": reason}
-    return None
+    try:
+        result = subprocess.run([sys.executable, "-I", script], input=raw, capture_output=True, text=True, timeout=GUARD_LIMIT_S,
+                                cwd=cwd if isinstance(cwd, str) and os.path.isdir(cwd) else None)
+    except subprocess.TimeoutExpired:
+        return deny(runpy.run_path(os.path.join(os.path.dirname(script), "guard_deadline.py"))["expired"]("shell command check", GUARD_LIMIT_S, "cursor"))
+    return deny(result.stderr.strip()) if result.returncode == 2 else None
 
 
 def main():

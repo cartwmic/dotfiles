@@ -170,14 +170,20 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/chezmoi" --version
       - name: apt packages for the Linux suites (zsh, lsof, rsync, openssh-server, bubblewrap)
-        # The browser runners need none of these packages.
-        if: ${{ matrix.shard != 3 && matrix.shard != 8 }}
+        # One runner has every suite that calls one of these (PACKAGE_LEG in scripts/ci-par.py).
+        if: ${{ matrix.shard == 7 }}
         run: sudo apt-get install -y -qq zsh lsof rsync openssh-server bubblewrap >/dev/null
+      - name: Stand-ins for those packages on the other runners (a test that calls one is recorded)
+        if: ${{ matrix.shard != 7 }}
+        run: scripts/ci-package-stand-ins.sh install
       - name: Linux checks
         env:
           TIER0_PUSH_BASE: ${{ github.event.before }}
-          CI_POOL_SHARD: ${{ matrix.shard }}/11
+          CI_POOL_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
         run: mkdir -p /dev/shm/ci-tmp && TMPDIR=/dev/shm/ci-tmp scripts/ci-linux.sh
+      - name: Fail when a test called one of those packages where it is not installed
+        if: ${{ !cancelled() && matrix.shard != 7 }}
+        run: scripts/ci-package-stand-ins.sh check
       # The marker identifies the merge tree. Reuse also verifies every job on this run.
       - name: "Record the checked-out tree"
         id: tested_tree
@@ -296,7 +302,8 @@ jobs:
           GOLDEN_EFFECTS_DIR: ${{ runner.temp }}/golden-effects
         run: |
           scripts/mise-tests-par.py <<'EOF'
-          python3 -m unittest discover -s tests/work-mac-instances -k SafetyTests -v
+          python3 -m unittest discover -s tests/work-mac-instances -k 'SafetyTests.test_a_[a-g]' -v
+          python3 -m unittest discover -s tests/work-mac-instances -k 'SafetyTests.test_[!a]' -k 'SafetyTests.test_a[!_]' -k 'SafetyTests.test_a_[!a-g]' -v
           python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k FizzyGroveTest -k CodexBlockTest -k ApplyPathTest -k SeatFilesRefreshTest -k SkillRequiresTest -k ProfileGateTest -k SeatFilesFirstApplyTest -k HindsightSkillLinkTest -v
           python3 -m unittest discover -s tests/profiles -v
           python3 -m unittest discover -s tests/work-mac-instances -k DerivedFromTheLiveUnitTests -v

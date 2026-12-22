@@ -7,8 +7,8 @@
 # CI_POOL_SHARD selects one partition of the same list. Only leg 1 runs Node/Bun, held tests and one-off checks.
 # The full run installs bun (scripts/ci-install-tool.sh, pinned in scripts/ci-tool-pins.txt) unless it is on PATH already, and the Pi SDK from npm (pinned below); both go into folders it removes when it ends, except that the Pi SDK is also kept in ${XDG_CACHE_HOME:-~/.cache}/dotfiles-ci and reused while its version and node's version are the same. It assumes these are on PATH: npm, chezmoi (the render tests), zsh, lsof and rsync (the
 # agent-scratch, zshenv and agent-docker tests), node, and python3 (3.14). tests/omarchy-remote-unlock also
-# needs sshd (openssh-server) and skips without it; tests/le-verify-clean needs bwrap (bubblewrap) and skips without it. CI installs chezmoi and the
-# apt packages first. On another Linux host, install them yourself, then run this from the repo.
+# needs sshd (openssh-server) and skips without it; tests/le-verify-clean needs bwrap (bubblewrap) and skips without it. CI installs chezmoi first, and the
+# apt packages on leg 7, which runs every suite that calls one of them. On another Linux host, install them yourself, then run this from the repo.
 #
 # Usage: scripts/ci-linux.sh   (from any directory; it cd's to the repo root). Exit 1 if any step fails.
 set -eu
@@ -45,7 +45,7 @@ ci_linux_register_traps() {
 ci_linux_is_full_hosted_linux() {
   [ "${GITHUB_ACTIONS:-}" = true ] || return 1
   case "${1:-}" in
-    [1-9]/11|1[01]/11) return 0 ;;
+    [1-9]*/[1-9]*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -184,15 +184,16 @@ ci_linux_ensure_pwsh() {
 
 ci_linux_needs_chromium() {
   _ci_pool=${1:-}
-  [ "$_ci_pool" = 3/11 ] && return 0
-  [ -z "$_ci_pool" ] && return 0
-  return 1
+  case "$_ci_pool" in
+    ""|3/*) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 ci_linux_start_tools() {
   _ci_pool=${1:-}
   case "$_ci_pool" in
-    ""|7/11) ci_linux_ensure_pwsh ;;
+    ""|7/*) ci_linux_ensure_pwsh ;;
   esac
   if ! ci_linux_needs_chromium "$_ci_pool"; then
     echo "[ci-linux] chromium warm skipped (pool shard $_ci_pool)"
@@ -237,9 +238,11 @@ ci_linux_finish_tools() {
 # Only ci-par sees the shard. Its subprocesses and nested test runs start unsharded.
 ci_pool_shard=${CI_POOL_SHARD:-}
 unset CI_POOL_SHARD
+cd "$(dirname "$0")/.."
+linux_legs=$(sed -n 's/^LINUX_LEGS = //p' scripts/ci-par.py)
 case "$ci_pool_shard" in
-  ""|1/11) is_secondary_pool=0 ;;
-  [2-9]/11|1[01]/11) is_secondary_pool=1 ;;
+  ""|1/"$linux_legs") is_secondary_pool=0 ;;
+  [2-9]/"$linux_legs"|[1-9][0-9]/"$linux_legs") is_secondary_pool=1 ;;   # ci-par.py refuses a leg above the count
   *) echo "[ci-linux] ERROR: invalid CI_POOL_SHARD: $ci_pool_shard" >&2; exit 2 ;;
 esac
 
@@ -253,11 +256,11 @@ warm_pid=
 warm_started=
 ci_linux_register_traps
 
-cd "$(dirname "$0")/.."
-
+# Leg 7 runs every suite that calls a system package (PACKAGE_LEG in scripts/ci-par.py). A missing one stops it here, so none of those tests skips.
 case "$ci_pool_shard" in
-  3/11|8/11) tools="chezmoi node python3" ;;
-  *) tools="chezmoi node python3 zsh lsof rsync" ;;
+  "") tools="chezmoi node python3 zsh lsof rsync" ;;
+  7/*) tools="chezmoi node python3 zsh lsof rsync sshd bwrap" ;;
+  *) tools="chezmoi node python3" ;;
 esac
 for tool in $tools; do
   if ! command -v "$tool" >/dev/null 2>&1; then
@@ -495,10 +498,11 @@ python3 scripts/ci-par.py \
   --split 2 tests/pi-mcp-lazy \
   --shards 2 tests/kgate --hold-file "$kgate_timing" \
   --split 4 tests/heavy-gate \
-  --split 2 tests/qmd \
+  --split 4 tests/qmd \
   tests/prior-art-clone \
   tests/agent-check \
   tests/agent-kill-guard \
+  tests/guard-deadline \
   tests/fleet-view \
   tests/session-keepalive \
   tests/kgate-split \
@@ -510,6 +514,7 @@ python3 scripts/ci-par.py \
   tests/pr-body-check \
   tests/pi-op-shim \
   tests/cursor \
+  tests/harness-parity \
   tests/leak-guard \
   tests/support \
   tests/hill-climb \
@@ -607,6 +612,7 @@ python3 scripts/ci-par.py \
   tests/public-text-check \
   tests/repo-settings-check \
   tests/decisions-scan \
+  tests/plan-record \
   tests/recap-proof \
   tests/codex-merge \
   tests/stop-running-jobs \

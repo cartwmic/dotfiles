@@ -62,6 +62,14 @@ class GuardSettingsTest(unittest.TestCase):
             with self.subTest(profile=profile):
                 self.assertEqual(guards(self.modify(profile, {})), [("Bash|Monitor|Glob|Grep", COMMAND)])
 
+    def test_the_guard_entry_refuses_when_its_limit_runs_out(self):
+        """Without these two keys Claude Code waits ten minutes for a check that hangs and then runs the call. An old entry without them is replaced."""
+        for profile in self.scripts:
+            for start in ({}, {"hooks": {"PreToolUse": [{"matcher": "Bash|Monitor|Glob|Grep", "hooks": [{"type": "command", "command": COMMAND}]}]}}):
+                with self.subTest(profile=profile, start=start):
+                    ours = [h for g in self.modify(profile, start)["hooks"]["PreToolUse"] for h in g["hooks"] if h["command"] == COMMAND]
+                    self.assertEqual(ours, [{"type": "command", "command": COMMAND, "timeout": 30, "onFailure": "block"}])
+
     def test_user_hooks_and_other_keys_are_kept_and_it_is_idempotent(self):
         for profile in self.scripts:
             with self.subTest(profile=profile):

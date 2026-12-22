@@ -199,8 +199,8 @@ LIVE_FILES = (
 )
 LIVE_DIRS = (".pi/agent/extensions/browse-only",)
 LIVE_HOOKS_DIR = ".local/share/agent-harness/hooks"
-# The guard's files and their compiled copies: Python loads __pycache__/browse_only.*.pyc in place of the source when its header matches.
-LIVE_HOOKS_NAME = re.compile(r"(__pycache__/)?browse_only[\w.-]*\.pyc?$")
+# The guard's files (guard_deadline.py is its time limit, run before the core) and their compiled copies: Python loads __pycache__/browse_only.*.pyc in place of the source when its header matches.
+LIVE_HOOKS_NAME = re.compile(r"(__pycache__/)?(browse_only[\w.-]*|guard_deadline[\w.-]*)\.pyc?$")
 
 # Every parent directory of a live file or dir: removing or moving one removes the guard.
 _TAMPER_SEEDS = LIVE_FILES + LIVE_DIRS + (LIVE_HOOKS_DIR + "/browse_only.py",)

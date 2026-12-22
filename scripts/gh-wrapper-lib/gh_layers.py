@@ -14,11 +14,11 @@ import os
 import sys
 import time
 
-LAYERS = ("gh_policy", "gh_rewrite", "gh_budget", "gh_log")
+LAYERS = ("gh_policy", "gh_comment", "gh_rewrite", "gh_budget", "gh_log")
 # The layers that run when the budget file says off (the work Mac, docs/gh-wrapper.md). gh_rewrite is one: its watch-interval default runs on every profile,
-# and it reads call.budget_on for the rest. gh_policy is the other: it has its own switch (~/.config/gh-wrapper/policy), not the budget file's. The rest run
-# only when the budget file says on.
-ALWAYS = ("gh_policy", "gh_rewrite")
+# and it reads call.budget_on for the rest. gh_policy and gh_comment are the others: they have their own switch (~/.config/gh-wrapper/policy), not the budget
+# file's. The rest run only when the budget file says on.
+ALWAYS = ("gh_policy", "gh_comment", "gh_rewrite")
 
 
 class Stop(Exception):
@@ -51,17 +51,32 @@ class Call:
 
 
 def load(names=LAYERS):
-    """The layer modules that exist, in order: `names`, by default all of them."""
+    """The layer modules that exist, in order: `names`, by default all of them. A name with no file is skipped in silence, except gh_comment where the work rules
+    are on: an agent's comments would go out unchecked and nothing would say so."""
     found = []
     for name in names:
         try:
             found.append(importlib.import_module(name))
         except ModuleNotFoundError as e:
-            if e.name != name:
+            if e.name != name or (name == "gh_comment" and comment_check_lost(e)):
                 warn(name, e)
         except Exception as e:
+            if name == "gh_comment":
+                comment_check_lost(e)
             warn(name, e)
     return found
+
+
+def comment_check_lost(error):
+    """Write the policy.jsonl line gh_comment would write, when gh_comment itself did not load. True when the work rules are on."""
+    try:
+        import gh_policy
+        if not gh_policy.enabled():
+            return False
+        gh_policy.log_check_failed("agent-header", error)
+        return True
+    except Exception:
+        return False
 
 
 def warn(name, error):

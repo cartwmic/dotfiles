@@ -4,7 +4,7 @@
 Cursor sends a preToolUse payload on stdin whose tool_name is Shell, Read, Write, Edit, MCP:<tool> or CallDynamicTool
 (cursor.com/docs/hooks; the MCP shapes are the ones t3-hook's cursor.ts also maps). This adapter maps that payload to the
 {tool_name, tool_input} form the shared hook reads, runs ~/.local/share/agent-harness/hooks/browse_only_hook.py --harness cursor,
-and on its exit 2 (refusal, reason on stderr) prints {"permission": "deny", ...} and exits 0. Every other case prints nothing and
+and on its exit 2 (refusal, reason on stderr), or no answer in GUARD_LIMIT_S, prints {"permission": "deny", ...} and exits 0. Every other case prints nothing and
 exits 1: a call that passes, another tool, garbage input, a missing shared hook and an error in this file. Cursor reads exit 1 as
 "hook failed, action proceeds", so the call runs without an answer from this guard. The guard never answers "allow":
 ~/.cursor/hooks.json is user-level, so the guard also runs in a person's own Cursor sessions, and an allow could skip their
@@ -17,8 +17,15 @@ mcp__<namespace>__<toolName> with tool_input.arguments as the input. Every other
 """
 import json
 import os
+import runpy
 import subprocess
 import sys
+
+GUARD_LIMIT_S = 25  # longer than the hook's own 15 s, for one that is slow to start
+
+
+def deny(reason):
+    return {"permission": "deny", "user_message": reason, "agent_message": reason}
 
 
 def core_payload(data):
@@ -52,13 +59,13 @@ def decide(raw):
     if not os.path.isfile(hook):
         return None  # python exits 2 for a file it cannot open, which would read as a refusal
     cwd = data.get("cwd")
-    result = subprocess.run([sys.executable, "-I", "-X", "pycache_prefix=/var/empty", hook, "--harness", "cursor"], input=json.dumps(payload),
-                            capture_output=True, text=True, timeout=20,
-                            cwd=cwd if isinstance(cwd, str) and os.path.isdir(cwd) else None)
-    if result.returncode == 2:
-        reason = result.stderr.strip()
-        return {"permission": "deny", "user_message": reason, "agent_message": reason}
-    return None
+    try:
+        result = subprocess.run([sys.executable, "-I", "-X", "pycache_prefix=/var/empty", hook, "--harness", "cursor"], input=json.dumps(payload),
+                                capture_output=True, text=True, timeout=GUARD_LIMIT_S,
+                                cwd=cwd if isinstance(cwd, str) and os.path.isdir(cwd) else None)
+    except subprocess.TimeoutExpired:
+        return deny(runpy.run_path(os.path.join(os.path.dirname(hook), "guard_deadline.py"))["expired"]("browse-only check", GUARD_LIMIT_S, "cursor"))
+    return deny(result.stderr.strip()) if result.returncode == 2 else None
 
 
 def main():
