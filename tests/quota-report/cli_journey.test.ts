@@ -139,7 +139,9 @@ test('only failed recipients retry and repeated refusals cool down', (t) => {
       .sort(),
     ['a6ef7baf-c273-4a3e-91f8-535cef4d7aaf', 'coord', 'thread:delegated-task:busy%3A1'],
   )
-  assert.equal(first.alerts.filter((a: any) => a.level === 'provider-notice').length, 2)
+  const notices = first.alerts.filter((a: any) => a.level === 'provider-notice')
+  assert.equal(notices.length, 2)
+  assert.ok(notices.every((a: any) => /no running agents were told/.test(a.message)))
   assert.deepEqual(
     second.alerts.map((a: any) => a.recipient),
     ['thread:delegated-task:busy%3A1'],

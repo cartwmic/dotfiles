@@ -125,7 +125,14 @@ export async function alert(limits: Limits, state: State, now: number, host: str
       key,
       driver,
       level: 'provider-notice',
-      message: 'Quota advisory · ' + (driver || 'T3') + ' ' + code + '. See quota-report status for details.',
+      message:
+        'Quota advisory · ' +
+        (driver || 'T3') +
+        ' ' +
+        code +
+        '.' +
+        (driver ? '' : ' T3 did not name the provider, so no running agents were told.') +
+        ' See quota-report status for details.',
       suppressed: (id) => Object.hasOwn(sent, id) && now - sent[id] < 6 * HOUR,
       success: (id) => {
         sent[id] = now

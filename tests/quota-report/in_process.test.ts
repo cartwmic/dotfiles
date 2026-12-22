@@ -100,6 +100,26 @@ test('a provider notice goes to that provider once per six hours', async () => {
   assert.equal((await run(refused(after), after)).outcome, 'alerted')
 })
 
+test('a notice that names no provider reaches only the standing threads and says no agents were told', async () => {
+  const { state } = world()
+  const sends: string[][] = []
+  const t3 = async (args: string[]) => {
+    if (args[1] === 'list')
+      return JSON.stringify([{ threadId: 'agent', status: 'running', createdBy: 'agent', providerInstanceId: 'codex' }])
+    sends.push(args.slice(2))
+    return ''
+  }
+  const notices = ['Hub · account: The provider refused the request (HTTP 429).', 'codex · HTTP 403']
+  const { targets, send } = notifier(t3, '/nonexistent/quota-report', 'coord', same)
+  await alert(limits(10, now, notices), state, now, 'desk', 80, { targets, send, key: same, save: () => {} })
+  const got = (code: string) => sends.filter(([, message]) => message.includes(code))
+  const untold = /did not name the provider, so no running agents were told/
+  assert.deepEqual([got('429').length, got('429')[0][0]], [2, 'coord'])
+  assert.ok(got('429').every(([id, message]) => id !== 'agent' && untold.test(message)))
+  assert.deepEqual([got('403').length, got('403')[2][0]], [3, 'agent'])
+  assert.ok(got('403').every(([, message]) => !untold.test(message)))
+})
+
 test('the outcome tells full, partial and failed delivery apart', () => {
   const sent = (delivery_error: string | null) =>
     ({ key: 'k', level: 'l', recipient: 'r', message: 'm', delivery_status: '', delivery_error })
