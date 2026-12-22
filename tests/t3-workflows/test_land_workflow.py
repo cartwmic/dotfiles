@@ -1927,7 +1927,7 @@ same(R.leftOpen([
     def test_what_a_reviewer_is_told(self):
         self.check(r"""
 const {brief}=loadScenarioTs(path.join(wfDir,'review.ts'));
-const sent=(job={},hints=[],covers=[])=>brief({repo:intent.repo,projectPath:'/a repo',pr:7},{head:'h1',bar:'shared',intent},
+const sent=(job={},hints=[],covers=[],examples)=>brief({repo:intent.repo,projectPath:'/a repo',pr:7},{head:'h1',bar:'shared',intent:{...intent,examples}},
  {seat:{...a,label:'Astra'},kind:'full',from:'f1',conflict:false,fixed:[],...job},['line-1','line-2','exclusion-1','principle-1','principle-2'],'/rules.md',hints,covers);
 const has=(text,...parts)=>{ for(const part of parts) assert(text.includes(part),part+' is missing in:\n'+text); };
 const lacks=(text,...parts)=>{ for(const part of parts) assert(!text.includes(part),part+' is in:\n'+text); };
@@ -1946,6 +1946,9 @@ lacks(fixes,'Hints',hint,'one for every key above',whole);
 has(sent({kind:'fixes'}),again+' '+only+'.');
 const conflict=sent({kind:'fixes',fixed,conflict:true});
 has(conflict,again+' Main was merged in since then '+whole+' and the findings below'); lacks(conflict,only);
+const wish='What the owner will be able to do. Report a sentence this PR should deliver that has no test proving it:\nYou see the price.\n';
+for(const job of [{},{kind:'fixes',conflict:true}]){ has(sent(job,[],[],['You see the price.']),wish); lacks(sent(job),'What the owner will be able to do'); }
+lacks(sent({kind:'fixes'},[],[],['You see the price.']),'You see the price.');
 has(sent({},[],[1,2]),claim+' approved line-1, line-2. This is a claim, not a fact.');
 for(const kind of ['full','fixes']){
  has(sent({kind,before:done(a,{fits:false,fitsReason:'It drops line 2.'})}),last+' It drops line 2.');

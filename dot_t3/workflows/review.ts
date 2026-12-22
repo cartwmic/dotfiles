@@ -54,7 +54,7 @@ export function brief(p: Payload, item: Loaded, job: Job, all: string[], princip
     "", "What the owner approved:",
     ...lines.map((line, i) => "line-" + (i + 1) + ": " + line),
     ...exclusions.map((line, i) => "exclusion-" + (i + 1) + ": " + line),
-    ...(job.kind === "full" && examples.length ? ["What the owner will be able to do. Report a sentence this PR should deliver that has no test proving it:", ...examples] : []),
+    ...((job.kind === "full" || job.conflict) && examples.length ? ["What the owner will be able to do. Report a sentence this PR should deliver that has no test proving it:", ...examples] : []),
     all.filter(key => key.startsWith("principle-")).join(", ") + ": the numbered sections of " + principles,
     ...(covers.length ? ["", "The author says this PR covers approved " + covers.map(line => "line-" + line).join(", ") + ". This is a claim, not a fact. Judge " +
       "those lines in full. For any other approved line, check only that the change does not break or contradict it: that this PR does not do it is " +

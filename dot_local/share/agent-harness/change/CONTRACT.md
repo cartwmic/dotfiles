@@ -89,11 +89,6 @@ helper can write it later. If it is stopped at any point, run it again. Two clos
 the same moment cannot both log: the second is refused. Last, it prints the
 report.
 
-An ask the owner finds dropped is logged with
-`agent-report <Plane key> dropped-ask owner "<words>"`. One such row is the
-signal to change course. Count them with
-`jq -s 'map(select(.stage == "dropped-ask")) | length'` on that log.
-
 ## Review
 
 First the builder checks the diff against each approved line and fixes
