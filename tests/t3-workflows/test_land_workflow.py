@@ -1732,7 +1732,7 @@ same(two.record.findings.map(f=>f.happens),[happens]);
     def test_the_brief_says_which_lines_the_pr_claims(self):
         self.journey(r"""
 const whole=await review();
-assert.doesNotMatch(whole.agents[0].brief,/claim/);
+assert.doesNotMatch(whole.agents[0].brief,/covers approved|a claim, not a fact|Report any change those lines/);
 same(whole.trace.find(r=>r.outcome==='recorded').covers,[]);
 data[7].body+='\r\nCovers: 2\r\n';
 fs.rmSync(path.join(dir,'reviews'),{recursive:true});
@@ -2090,6 +2090,7 @@ const conflict=sent({kind:'fixes',fixed,conflict:true});
 has(conflict,again+' Main was merged in since then '+whole+' and the findings below'); lacks(conflict,only);
 has(sent({},[],[1,2]),claim+' approved line-1, line-2. This is a claim, not a fact.');
 for(const kind of ['full','fixes']){
+ has(sent({kind}),'A defect or a gap in the work is a finding, not a misfit. Set fits to false only if the work does something the owner did not approve, breaks an exclusion, or leaves out an approved line it claims. Say why in fitsReason.');
  has(sent({kind,before:done(a,{fits:false,fitsReason:'It drops line 2.'})}),last+' It drops line 2.');
  lacks(sent({kind,before:done(a)}),last);
 }
