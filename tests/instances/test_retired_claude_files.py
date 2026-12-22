@@ -2,7 +2,7 @@
 
 Real applies of the full source, ignore rules included, into a scratch HOME: `.claude/fleet` is both ignored and listed in .chezmoiremove there, and only a run shows which wins.
 The live check of the homelab chat is no longer installed on the work computer; the copy it has must stay.
-Run: python3 -m unittest discover -s tests/instances -p test_retired_claude_files.py -v
+Run: python3 tests/instances/test_retired_claude_files.py
 """
 import json
 import shutil
