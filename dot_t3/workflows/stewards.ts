@@ -9,7 +9,7 @@ import * as timers from "node:timers/promises";
 import { createHash } from "node:crypto";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { appendWorkflowRow, makeAskOwner, readThreadId, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, makeAskOwner, readThreadId, sendToThread, setThreadModel } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { scheduleApproval, scheduleApprovalNow, approvalSkipDetail, stewardHostname } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
 import { LOG_PATH, DAY_MS, DAILY_SLACK_MS, appendWorkflowLog, checkPath, runCommandResult, lastLineOf, readLines, rowTime } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
@@ -659,6 +659,16 @@ for (const spec of STEWARDS) {
       //   It is not a failure outcome (`isWorkflowFailureOutcome`) and not in `COMPLETED_OUTCOME`, so the watchdog and `completedWithin` ignore it.
       let res: { value?: unknown; thread?: { threadId?: string } } | undefined;
       if (loaded.threadId) {
+        // A continued thread keeps its old model, so give it today's row first. If that fails, the run goes on: a lost thread is handled below, and the log says the model may be old.
+        yield* step(
+          "set-thread-model",
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            const set = yield* Effect.promise(() => setThreadModel((bin, args, opts) => runCommandResult(bin, args, { ...opts, env: { ...process.env, PATH: checkPath() } }), loaded.threadId, seatModel));
+            if (!set.ok) appendWorkflowLog(spec.name, "thread-model-not-set", set.detail, { ...runExtra, threadId: loaded.threadId });
+            return { ok: set.ok };
+          }),
+        );
         const reused = yield* agent.try("run-steward", { thread: { threadId: loaded.threadId }, brief, timeout: turnTimeout });
         if (reused.outcome === "done") {
           res = reused;

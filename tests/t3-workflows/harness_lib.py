@@ -749,7 +749,11 @@ const t3Path = path.join(t3Dir, 't3');
 fs.writeFileSync(t3Path, t3Text, { mode: 0o755 });
 process.env.ASK_OWNER_T3_BIN = t3Path;
 process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
-const sends = () => (fs.existsSync(t3SendLog) ? fs.readFileSync(t3SendLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+const t3Calls = () => (fs.existsSync(t3SendLog) ? fs.readFileSync(t3SendLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+// `t3 thread configure` (a steward giving its saved thread today's model) is kept apart, so a scenario that counts messages counts messages only.
+const isConfigure = (c) => c.args[1] === 'configure';
+const sends = () => t3Calls().filter((c) => !isConfigure(c));
+const configures = () => t3Calls().filter(isConfigure).map((c) => c.args);
 
 const Option = {
   some: (value) => ({ _tag: 'Some', value }),
