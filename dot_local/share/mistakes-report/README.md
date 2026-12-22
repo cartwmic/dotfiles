@@ -34,6 +34,7 @@ The first section (`process_week.py`). No model: it counts log rows for the 7 da
 **Two machines.** The report runs on the agent pod. A daily job copies omarchy's logs there, into `~/omarchy-state/`, laid out like `~/.local/state/`. Each log is read from both places, and a row that is in both files counts once. The paths are one table, `LOGS`. On omarchy itself the local logs are the real ones, so no copy is read unless `--copy-root` names one.
 
 - A number that covers one machine says which ("the pod only"). A log that is not in the copy reads "not copied from omarchy".
+- The landing log is not copied: it holds long free text. A cut-down copy at the same path works with the fields `ts`, `action`, `stage`, `outcome`, `run`, `change_id`, `repo`, `prs`, `duration_ms` and `failed_stage` (the stage that refused). Without `cost_usd`, `id`, `pr` and the `flag-ruling` rows, `land-flagger` is measured on the pod only. `reason` is never needed.
 - `agent-ops/workflows.jsonl` gets rows every hour, so the time of its last row is the age of each machine's logs. The page prints it, and warns when it is missing or older than 36 hours. The page also lists the last row of every other log, without a warning: a quiet log is not a broken one.
 - Review records are copied into the pod's own review folder with no mark, so that folder is read once and stands for both machines. If that copy stops, only the age of the newest record shows it.
 - The no-catch removal rule needs 4 weeks of log from every machine. The sample rule adds up the latest sample from each.

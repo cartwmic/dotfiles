@@ -9,7 +9,7 @@ import json
 import os
 import sys
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from html import escape
 from pathlib import Path
@@ -218,12 +218,23 @@ def pick_public(r):
 
 
 def pick_land(r):
-    """The rows the shared reader leaves out: when each try began, which tries wrote a new review, and the flagger. The results come from the shared reader."""
+    """The rows the shared reader leaves out: when each try began, which tries wrote a new review, and the flagger. The results come from the shared reader.
+    ts, action, stage, outcome, run, repo, prs and duration_ms are enough for the changes table. pr says which PR of a batch was reviewed; without it, all of them.
+    Only the flagger's row needs cost_usd, id and the flag-ruling rows."""
     if r.get("action") not in ("land", "flag-ruling"):
         return None
     t = when(r["ts"])
     return (t, "%s/%s" % (r.get("action"), r.get("stage")), r.get("outcome"), str(r.get("run")), str(r.get("repo")), tuple(r.get("prs") or ()), r.get("pr"),
-            t - timedelta(milliseconds=r.get("duration_ms") or 0), float(r.get("cost_usd") or 0), r.get("id"))
+            t - timedelta(milliseconds=r.get("duration_ms") or 0), r.get("cost_usd"), r.get("id"))
+
+
+def flagger_log(land):
+    """The landing log as the flagger's row sees it. A file cut down to landings has no flagger costs or rulings, and must not read as "it found nothing"."""
+    parts = []
+    for p in land.parts:
+        whole = not p.rows or any(r[1] == "land/flag" and r[8] is not None for r in p.rows)
+        parts.append(replace(p, rows=p.rows if whole else [], problem=p.problem or ("" if whole else "has no land-flagger costs%s" % p.where)))
+    return Log(land.source, parts)
 
 
 def pick_result(r):
@@ -294,8 +305,9 @@ def changes(land, results, review, wins):
     for t, kind, outcome, run, repo, prs, pr, begin, _cost, _id in land.rows:
         for p in prs:
             started[repo, p] = min(begin, started.get((repo, p), begin))
-        if kind == "land/review" and outcome == "written" and t <= merged.get((repo, pr), t):
-            tries.setdefault((repo, pr), set()).add(run)
+        for p in (prs if pr is None else (pr,)) if kind == "land/review" and outcome == "written" else ():
+            if t <= merged.get((repo, p), t):
+                tries.setdefault((repo, p), set()).add(run)
     for t, kind, item, round_ in review.rows:
         for repo, pr in merged:
             if kind == "round" and item == "%s#%s" % (repo.rsplit("/", 1)[-1], pr) and t <= merged[repo, pr]:
@@ -336,7 +348,7 @@ def escapes(review, wins):
 
 def guardrails(logs, results, wins, now):
     """One row per guardrail and small model that any log names."""
-    guard, models, public, land = logs["guard"], logs["models"], logs["public"], logs["land"]
+    guard, models, public, flagger = logs["guard"], logs["models"], logs["public"], flagger_log(logs["land"])
     quiet = (now - QUIET, now + timedelta(seconds=1))
     out = []
 
@@ -359,7 +371,7 @@ def guardrails(logs, results, wins, now):
         return text % amount + (", " + scope if scope else "")
 
     def this_week(rows, at):
-        return sum(r[at] for r in rows if wins["this"][0] <= r[0] < wins["this"][1])
+        return sum(r[at] or 0 for r in rows if wins["this"][0] <= r[0] < wins["this"][1])
 
     def off(name):
         """Switched off on every machine that ran it."""
@@ -393,17 +405,17 @@ def guardrails(logs, results, wins, now):
         add(PUBLIC, public, [r[0] for r in public.rows if r[1] == "refused"], False, first=min(r[0] for r in public.rows),
             bypassed=None if gap else sum(r[1] == "skipped" for r in public.within(wins["this"])))
 
-    flag_rows = [r for r in land.rows if r[1] == "land/flag"]
+    flag_rows = [r for r in flagger.rows if r[1] == "land/flag"]
     if flag_rows:
         flags = {}
-        for r in land.rows:
+        for r in flagger.rows:
             if r[1] == "flag-ruling/review":
                 seen = flags.setdefault((r[3], r[6], r[9]), [r[0], False])
                 seen[1] = seen[1] or r[2] == "confirmed-new"
         new, prs = sum(f[1] for f in flags.values()), len({(r[4], r[6]) for r in flag_rows if r[2] == "checked"})
-        add(FLAGGER, land, [f[0] for f in flags.values()], True, first=min(r[0] for r in flag_rows),
+        add(FLAGGER, flagger, [f[0] for f in flags.values()], True, first=min(r[0] for r in flag_rows),
             right="%d of %d found something the reviewers had not" % (new, len(flags)) if flags else "",
-            cost=dollars(land, this_week(flag_rows, 8)), prs=prs, new=new)
+            cost=dollars(flagger, this_week(flag_rows, 8)), prs=prs, new=new)
 
     samples = logs["samples"]
     latest = {}                                                       # rule -> {machine: its latest sample}
@@ -458,9 +470,9 @@ def build(logs, results, clocks, review, wins, now):
     sources = [*logs.values(), review]
     cost = {}
     for name, w in wins.items():
-        parts = [(logs["models"], 4), (logs["samples"], 4), (logs["land"], 8)]
+        parts = [(logs["models"], 4), (logs["samples"], 4), (flagger_log(logs["land"]), 8)]
         gaps = [log.gap(w) for log, _ in parts if log.gap(w)]
-        total = sum(r[i] for log, i in parts for r in log.within(w))
+        total = sum(r[i] or 0 for log, i in parts for r in log.within(w))
         partial = ["%s covers %s" % (log.name, log.scope(w)) for log, _ in parts if log.scope(w)]
         cost[name] = cell(gap="; ".join(gaps)) if len(gaps) == len(parts) else cell("$%.2f" % total, note="not all of it: " + "; ".join(gaps + partial) if gaps + partial else "")
     return {"changes": changes(logs["land"], results, review, wins) + [("Cost of the small models", "list price of every check they made", cost)],

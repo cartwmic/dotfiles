@@ -253,7 +253,7 @@ class TwoMachinesTest(unittest.TestCase):
 
     def test_both_are_counted_and_a_row_in_both_files_counts_once(self):
         logs = full_logs()
-        copy = {"land": [land(at(30), "load", "ok", "c0", 1), land(at(1), "load", "ok", "c1", 20), land(at(1, 5), "review", "written", "c1", 20, pr=20), land(at(1, 50), "result", "merged", "c1", 20),
+        copy = {"land": [land(at(30), "load", "ok", "c0", 1), land(at(1), "load", "ok", "c1", 20), land(at(1, 2), "flag", "checked", "c1", 20, pr=20, cost_usd=0.25), land(at(1, 5), "review", "written", "c1", 20, pr=20), land(at(1, 50), "result", "merged", "c1", 20),
                          land(at(1, 51), "result", "refused", "c2", 21, failed_stage="load")],
                 "guard": [refuse(at(40), "stash"), refuse(at(3), "apply")],
                 "models": [check(at(30), "stop", "unverified-assertion", "pass"), check(at(3), "stop", "unverified-assertion", "refused", 0.5)],
@@ -264,6 +264,7 @@ class TwoMachinesTest(unittest.TestCase):
         self.assertEqual(change(p, "Tries at landing that were refused")["this"], pw.cell(2))
         self.assertEqual([rail(p, n)["caught"]["this"] for n in ("apply", "unverified-assertion", pw.PUBLIC)], [pw.cell(2)] * 3)
         self.assertEqual(rail(p, "unverified-assertion")["cost"], "$0.75 shared by all the reply checks")
+        self.assertEqual(rail(p, pw.FLAGGER)["cost"], "$0.75")
         self.assertEqual(rail(p, "unverified-assertion")["right"], "15 of 50 sampled, 14 Nov")
         self.assertNotIn("only</span>", html)
         self.assertEqual(p["missing"], [])
@@ -291,6 +292,19 @@ class TwoMachinesTest(unittest.TestCase):
         self.assertIn("the landing log covers the pod only", change(p, "Cost of the small models")["this"]["note"])
         self.assertNotIn("stash", [n for n, _ in p["proposed"]])              # omarchy may have caught some: no proposal from half the picture
         self.assertIn("omarchy: not read", html)
+
+    def test_a_landing_log_cut_down_to_landings_gives_the_changes_table_and_nothing_about_the_flagger(self):
+        keep = ("ts", "action", "repo", "prs", "change_id", "run", "stage", "outcome", "duration_ms", "merge_sha", "failed_stage")
+        cut = [{k: r[k] for k in keep if k in r} for r in full_logs()["land"] if r["action"] == "land"]
+        whole, _ = section(full_logs())
+        own = {k: v for k, v in full_logs().items() if k != "land"}
+        p, html = section(own, copy={**own, "land": cut}, copy_clock=at(0))
+        for label in ("PRs merged", "Review rounds per merged PR", "Time to merge", "Tries at landing that were refused", "— review"):
+            self.assertEqual([change(p, label)[w]["value"] for w in ("this", "last")], [change(whole, label)[w]["value"] for w in ("this", "last")], label)
+        self.assertNotIn(pw.FLAGGER, [r["name"] for r in p["guardrails"]])
+        self.assertIn("the landing log has no land-flagger costs on omarchy", change(p, "Cost of the small models")["this"]["note"])
+        p, _ = section(full_logs(), copy={**full_logs(), "land": cut}, copy_clock=at(0))
+        self.assertEqual((rail(p, pw.FLAGGER)["caught"]["this"], rail(p, pw.FLAGGER)["cost"]), (pw.cell(1, note="the pod only"), "$0.50, the pod only"))
 
     def test_only_the_copy_has_a_log(self):
         logs = full_logs()
