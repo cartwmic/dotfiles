@@ -256,7 +256,7 @@ More than 3 a day on one computer: find what is slow before raising a limit.
 
 **When every agent command is refused.** Run these in a plain terminal, which no agent app started and no check judges.
 
-1. Take the change back. COMMIT is the change as it sits on main; `git -C ~/.local/share/chezmoi log --first-parent --oneline -20` lists the newest ones:
+1. Take the change back. COMMIT is the change as it sits on main; `git -C ~/.local/share/chezmoi log --first-parent --oneline -20` lists the newest ones. A change that landed in a batch (`Land #A, #B`) has its own commit inside it, `Compose #A` with the pull request's number: `git -C ~/.local/share/chezmoi log --oneline -1 --grep='^Compose #A$'` finds it. Reverting `Land` takes the whole batch back.
 
    ```sh
    git -C ~/.local/share/chezmoi revert --no-edit -m 1 COMMIT && chezmoi apply --force ~/.local/share/agent-harness/hooks ~/.claude/settings.json ~/.codex/hooks.json ~/.cursor/hooks ~/.pi/agent/extensions/refuse-pattern-kill ~/.pi/agent/extensions/browse-only ~/90_codex_hook_trust.sh
