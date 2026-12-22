@@ -53,6 +53,7 @@ class Call:
             "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "cmd": cmd, "action": None, "key": None, "run_id": None, "wait": None, "signal_id": None, "choice": None,
             "has_reason": None, "t3_exit": None, "t3_reply": None,
+            "thread": os.environ.get("T3CODE_THREAD_ID") or None,  # who asked: only a digest Main ran reaches the owner
         }
 
     def finish(self, code, outcome):
