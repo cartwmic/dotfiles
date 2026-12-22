@@ -56,7 +56,8 @@ drafts and do not come here.
    `section` and `detail`. The two blocking kinds also need `misleads`: what a
    reader would wrongly believe or decide.
 3. A reader that fails, times out, returns `unread` or names another digest is
-   asked once more in a fresh thread. If that fails too, the outcome is
+   asked once more in a fresh thread. A blocking finding from its first reply on
+   the right bytes still counts. If the retry fails too, the outcome is
    `reviewer-failed`, naming the reviewer and the reason. The page is not signed
    off, and it is not a round on the page.
 4. The workflow passes the replies, by reviewer name and with each `model` and

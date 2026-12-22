@@ -163,22 +163,26 @@ workflow("vouch", {
         interactionMode: "plan", timeout: "20 minutes", returns, brief: brief(seat, p, file, receipt),
       });
       const first = yield* review("review-" + seat.name);
-      if (!incomplete(first, receipt)) return { seat, reply: first, retry: false };
-      return { seat, reply: yield* review("review-" + seat.name + "-retry"), retry: true };
+      if (!incomplete(first, receipt)) return { seat, reply: first, retry: false, kept: [] };
+      // A retry never drops something misleading that the first reader already found on these bytes.
+      const kept = first.outcome === "done" && first.value.file_sha256 === receipt.sha256
+        ? first.value.findings.filter((f: any) => f.detail.trim() && f.misleads?.trim()) : [];
+      return { seat, reply: yield* review("review-" + seat.name + "-retry"), retry: true, kept };
     })), { concurrency: "unbounded" });
     const replies: Record<string, unknown> = {};
-    for (const { seat, reply, retry } of reviews) {
+    for (const { seat, reply, retry, kept } of reviews) {
       if (retry) retried += 1;
       const reason = incomplete(reply, receipt);
+      const found = [...kept, ...(reason ? [] : reply.value.findings)];
+      for (const item of found) {
+        findings.push({ ...item, reviewer: seat.name, line: Number(item.section) || 0, column: 0 });
+      }
       if (reason) {
         unfinished = true;
         findings.push({ ...problem("Failed twice. " + reason, "reviewer-failed"), reviewer: seat.name });
         continue;
       }
-      replies[seat.name] = { ...reply.value, reader: reply.thread.threadId, model: seat.model };
-      for (const item of reply.value.findings) {
-        findings.push({ ...item, reviewer: seat.name, line: Number(item.section) || 0, column: 0 });
-      }
+      replies[seat.name] = { ...reply.value, findings: found, reader: reply.thread.threadId, model: seat.model };
     }
     if (!unfinished) {
       const result = yield* step("record", {

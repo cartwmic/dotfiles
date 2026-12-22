@@ -111,6 +111,16 @@ script.fails = () => null;
 same([(await submit()).result.passed,logged().round], [true,1], 'none of these was a round on the page');
 """)
 
+    def test_a_retry_keeps_what_the_first_reply_found_misleading(self):
+        self.replay(r"""
+script.reply = name => name === 'review-neon' ? {...pass(risk, clumsy), unread:[source]} : pass();
+const {result} = await submit();
+same([result.passed,result.outcome,verify().failed], [false,'blocked',['recall']], 'the retry found nothing');
+same(result.findings.map(f => [f.kind,f.reviewer]), [['hidden-risk','neon']], 'listed once');
+script.reply = name => name === 'review-neon' ? {...pass(risk), file_sha256:'wrong'} : pass();
+same((await submit()).result.passed, true, 'a finding on other bytes does not count');
+""")
+
     def test_mechanical_errors_stop_before_models(self):
         self.replay(r"""
 fs.writeFileSync(file, 'scripts/tier0-preflight.py:1\n');
