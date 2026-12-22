@@ -224,6 +224,7 @@ workflow(
           carriedOver: Schema.optionalKey(Schema.Number),
           // Set when the scan came from scanOwnIncompleteApproval.
           ownApproval: Schema.optionalKey(Schema.Boolean),
+          churnAlerts: Schema.optionalKey(Schema.Number),
           // Added with the thread and steward checks; optional so a run journaled before them still replays.
           mainAlerts: Schema.optionalKey(Schema.Number),
           stalledThreads: Schema.optionalKey(Schema.Number),
@@ -301,6 +302,7 @@ workflow(
           planeSyncStale: found.planeSyncStale,
           linksExpiring: found.linksExpiring,
           missedWakes: found.missedWakes,
+          churnAlerts: found.churnAlerts,
           incompleteApprovals: found.incompleteApprovals,
           stalledThreads: found.stalledThreads,
           threadCheckFailures: found.threadCheckFailures,
@@ -326,6 +328,7 @@ workflow(
           planeSyncStale: found.planeSyncStale,
           linksExpiring: found.linksExpiring,
           missedWakes: found.missedWakes,
+          churnAlerts: found.churnAlerts,
           incompleteApprovals: found.incompleteApprovals,
           stalledThreads: found.stalledThreads,
           threadCheckFailures: found.threadCheckFailures,
@@ -409,6 +412,7 @@ workflow(
       planeSyncStale: check.planeSyncStale,
       linksExpiring: check.linksExpiring,
       missedWakes: check.missedWakes,
+      churnAlerts: check.churnAlerts ?? 0,
       incompleteApprovals: check.incompleteApprovals,
       stalledThreads: check.stalledThreads ?? 0,
       threadCheckFailures: check.threadCheckFailures ?? 0,

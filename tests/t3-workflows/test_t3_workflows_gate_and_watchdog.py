@@ -397,6 +397,22 @@ same([unsent.outcome,unsent.cards], ['alerted:ack',1], 'unsent stuck work');
 setSendMode('ok');
 """ + WATCHDOG_END)
 
+    def test_a_review_going_in_circles_is_flagged_once(self):
+        run_harness("watchdog-circles", WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+const row = {ts:new Date().toISOString(), action:'review', stage:'circles', outcome:'churn', run:'r1', repo:'o/r', pr:7, round:3, reason:'the findings repeat'};
+writeJsonl(path.join(tmpState, 'coordinator/actions.jsonl'), [row, {...row, run:'r2', outcome:'progress'}, {...row, run:'r3', stage:'result'}, {...row, run:'r4', ts:new Date(Date.now()-86400000).toISOString()}]);
+const {result} = await runAsync(WD, {});
+const line = 'going in circles: o/r#7, review round 3: the findings repeat';
+same(script.journal['scan-recent-logs'].stuck, [line], 'one line for the one fresh row');
+same([result.outcome, asks.length, scans().pop().churnAlerts], ['info-logged', 0, 1], 'no card');
+same(sends().filter(s => s.stdin.includes(line)).map(s => s.args[2]), ['coord-thread'], 'one message');
+await runAsync(WD, {});
+same([sends().filter(s => s.stdin.includes(line)).length, scans().pop().churnAlerts], [1, 0], 'not flagged again');
+""" + WATCHDOG_END)
+
     def test_a_card_opened_before_the_routing_change_still_takes_its_answer(self):
         run_harness("watchdog-old-card", WATCHDOG_SETUP + r"""
 reset();

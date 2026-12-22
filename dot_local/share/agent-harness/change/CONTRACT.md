@@ -186,6 +186,11 @@ merge git makes by itself. After a conflict, or when git cannot make the merge
 for another reason, those reviewers read the PR's whole diff again, even when
 nothing is left of it. A hand edit in a clean merge counts as a change.
 
+Once every reviewer finished a later round, `agent-check churn` compares the
+rounds. If it thinks they go in circles, the end notice says so, a `circles`
+row is logged and the watchdog flags it to the Coordinator. It never blocks a
+review or a merge, and a check that fails is only logged.
+
 The review is complete when the last round is for the PR's head and its
 approved text, every configured reviewer finished it, every finding is
 marked, and every fix was rechecked in a later round.
@@ -327,7 +332,7 @@ For these commands only `stage=result` is terminal. Count once per
 the start and excluding the end. Keep refusals separate from successes.
 A `change-land` result counts a launch. The workflow result counts a
 landing attempt. Intermediate rows such as `load`, `hint`, `review`,
-`compose`, `merge` and `after-merge` never add usage. A missing or
+`circles`, `compose`, `merge` and `after-merge` never add usage. A missing or
 duplicate terminal row needs investigation. A confirmed merge has
 `action=land`, `outcome=merged` or `action=owner-override`,
 `outcome=approved` with the card and reason. Both carry the full 40-digit

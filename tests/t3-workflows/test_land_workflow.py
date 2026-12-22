@@ -938,6 +938,66 @@ cli('settle','7','2-'+first.name+'-1','declined','It is right.');
 assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
 """)
 
+    def test_a_recheck_that_goes_in_circles_is_told_and_logged_and_stops_nothing(self):
+        self.journey(r"""
+const circles=run=>run.trace.filter(r=>r.stage==='circles'&&r.outcome!=='ok');
+const change=(text,main)=>{
+ git('switch','-q','price'); if(main) git('merge','-q','--no-edit',main);
+ fs.writeFileSync(file('price.py'),text); git('commit','-qam','again'); git('push','-q','origin','price'); data[7]=pin(git('rev-parse','HEAD'));
+};
+// The real agent-check runs. Only its model is a stand-in, and it says yes to the questions in `yes`.
+copy(path.join(repoRoot,'dot_local/bin/executable_agent-check'),path.join(bin,'agent-check'));
+let asked='', yes=[];
+server.removeAllListeners('request');
+server.on('request',(req,res)=>{ let body=''; req.on('data',c=>body+=c); req.on('end',()=>{
+ if(body.includes('CURRENT ROUND')) asked=body;
+ const {model}=JSON.parse(body), ids=body.includes('CURRENT ROUND')?['repeat','oscillate']:['q1'];
+ res.end(JSON.stringify({model,answers:Object.fromEntries(ids.map(id=>[id,{noul:yes.includes(id)?0.99:0.01}]))}));
+}); });
+says=()=>({findings:[note()]});
+const one=await review();
+assert.deepEqual(circles(one),[],'a first review has nothing to compare');
+const main=commit('main-moved',base,{unrelated:'from main\n'});
+data.base=main; change("print('a b c')\n",main);
+cli('settle','7','1-'+first.name+'-1','fixed');
+says=()=>({findings:[note({breaks:'It adds a space.'})]});
+yes=['oscillate'];
+const two=await review();
+assert.deepEqual(circles(two).map(r=>[r.outcome,r.round,r.pr]),[['churn',2,7]],JSON.stringify(two.trace));
+assert.equal(two.outcome,'reviewed');
+assert.match(two.sends[0].body,/going in circles: this round undoes a change from an earlier round\./);
+for(const text of ['It loses a space.','It adds a space.','a b c']) assert(asked.includes(text),text);
+assert(!asked.includes('from main'),'a merge of main is not part of the round');
+change("print('a  b')\n"); cli('settle','7','2-'+first.name+'-1','fixed');
+const three=await review();
+assert.deepEqual(circles(three).map(r=>r.outcome),['churn'],'the same finding as last round needs no model');
+says=()=>({findings:[]});
+change("print('a b')\n"); cli('settle','7','3-'+first.name+'-1','fixed');
+const four=await review();
+assert.deepEqual(circles(four).map(r=>r.outcome),['progress']); assert(!four.sends[0].body.includes('circles'));
+says=()=>({findings:[note({breaks:'Another.'})]});
+// A check that cannot run changes nothing.
+change("print('ab')\n");
+fs.writeFileSync(path.join(bin,'agent-check'),'#!/bin/sh\nexit 2\n',{mode:0o755});
+const five=await review();
+assert.equal(five.outcome,'reviewed'); assert.deepEqual(circles(five).map(r=>r.outcome),['refused']);
+""")
+
+    def test_a_clean_merge_of_main_does_not_count_as_a_round_without_findings(self):
+        self.journey(r"""
+const circles=run=>run.trace.filter(r=>r.stage==='circles'&&r.outcome!=='ok').map(r=>r.outcome);
+const push=()=>{ git('push','-q','origin','price'); data[7]=pin(git('rev-parse','HEAD')); };
+copy(path.join(repoRoot,'dot_local/bin/executable_agent-check'),path.join(bin,'agent-check'));
+says=()=>({findings:[note(),note({breaks:'Another.'})]});
+await review();
+data.base=commit('main-moved',base,{unrelated:'from main\n'});
+git('switch','-q','price'); git('merge','-q','--no-edit',data.base); push();
+assert.deepEqual(circles(await review()),[],'nobody read the merge');
+fs.writeFileSync(file('price.py'),"print('a b c')\n"); git('commit','-qam','again'); push();
+says=()=>({findings:[note({breaks:'It adds a space.'})]});
+assert.deepEqual(circles(await review()),['progress']);
+""")
+
     def test_a_clean_merge_of_main_asks_nobody_and_a_conflict_does(self):
         self.journey(r"""
 let main=base;
