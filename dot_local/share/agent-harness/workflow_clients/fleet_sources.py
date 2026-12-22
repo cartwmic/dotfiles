@@ -35,11 +35,10 @@ ROUTINE_OUTCOMES = frozenset({
     # Nothing found, or nothing to do this time.
     "ok", "healthy", "quiet", "proof", "precheck-quiet",
     "skipped", "skipped-concurrent", "skipped-disabled", "skipped-interval", "skipped-transient", "skipped-weekday",
-    # A steward's own work before the model starts went well.
-    "prs-checked", "token-report-made",
     # Found, and followed by a row of its own, an open card or a message to the Coordinator.
     "candidates", "info-logged", "deduped", "judged", "missing-handoff", "seen", "told", "suppressed", "carded",
     "ask-notified", "ask-answered", "open-carded",
+    "prs-checked", "token-report-made",  # a steward's own work before the model starts went well
     # Over, delivered or saved.
     "cleared", "left", "open-cleared", "sent", "confirmed", "superseded", "delivered", "run-end-notified", "thread-saved", "false-alert",
     # A lookup failed and the step went on without it: the card still opens and the gate is still tracked.
