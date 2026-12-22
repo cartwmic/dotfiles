@@ -1787,7 +1787,18 @@ class Black(unittest.TestCase):
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
         res = self.pod_spec_sent()["containers"][0]["resources"]
-        self.assertEqual((res["requests"]["cpu"], res["limits"]["cpu"]), ("4", "6"))
+        self.assertEqual((res["requests"]["cpu"], res["limits"]["cpu"]), ("2", "6"), "a profile cpu_limit: the booking is the profile's cpu, not rounded up to a slot")
+        self.assertEqual((self.records()[-1]["cpu"], self.records()[-1]["cpu_limit"]), (2, 6))
+        self.assertNotIn("raised", done.stdout)
+
+    def test_the_cpu_flag_books_more_and_lifts_a_profile_cpu_limit_below_it(self):
+        self.profile(extra="cpu_limit = 4")
+        for asked, limit in ((4, 4), (6, 6)):
+            done = self.kgate("--cpu", str(asked), "--", "true")
+            self.assertEqual(done.returncode, 0, done.stdout)
+            res = [c["manifest"] for c in self.calls() if "manifest" in c][-1]["items"][-1]["spec"]["containers"][0]["resources"]
+            self.assertEqual((res["requests"]["cpu"], res["limits"]["cpu"], self.records()[-1]["cpu_limit"]), (str(asked), str(limit), limit))
+            self.assertEqual("cpu limit raised from 4 to 6" in done.stdout, asked == 6, done.stdout)
 
     @pruned
     def test_the_pod_line_and_the_record_name_the_priority_class_and_the_cpu_limit_when_set(self):
@@ -1807,10 +1818,10 @@ class Black(unittest.TestCase):
 
     @pruned
     def test_a_homelab_cpu_limit_below_the_request_is_refused_before_any_pod(self):
-        self.profile(extra="cpu_limit = 1")   # checked against the raised request (2 -> 4), the one the pod would ask for
+        self.profile(extra="cpu_limit = 1")   # below the profile's cpu = 2
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 69, done.stdout)
-        self.assertIn("cpu_limit (1) must be at least cpu (4)", self.records()[-1]["reason"])
+        self.assertIn("cpu_limit (1) must be at least cpu (2)", self.records()[-1]["reason"])
         self.assertFalse(any("manifest" in c for c in self.calls()))
 
     @pruned
@@ -2281,12 +2292,12 @@ class Black(unittest.TestCase):
         self.assertEqual(self.sent_cpu()[0], "4")
 
     @pruned
-    def test_a_cpu_limit_at_or_above_the_raised_request_is_kept(self):
+    def test_a_cpu_limit_of_a_whole_slot_is_kept_and_the_request_is_not_raised_to_it(self):
         self.profile(extra="cpu_limit = 4")
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
         res = self.pod_resources()
-        self.assertEqual((res["requests"]["cpu"], res["limits"]["cpu"]), ("4", "4"))
+        self.assertEqual((res["requests"]["cpu"], res["limits"]["cpu"]), ("2", "4"))
 
     def test_the_slot_total_counts_service_containers_and_the_job_container_takes_the_rise(self):
         self.assertEqual(K.SLOT_CPU, 4)
@@ -3215,6 +3226,13 @@ class PodTuning(unittest.TestCase):
         for pod, cpus, workers in ((self.homelab(per_cpu=2), "4", "8"), (self.kubectl(per_cpu=3), "5", "15")):
             env = self.env(pod)
             self.assertEqual((env["KGATE_CPUS"], env["VITEST_MAX_WORKERS"], env["CI_PAR_JOBS"]), (cpus, workers, workers))
+
+    def test_the_counts_follow_the_cpu_limit_and_the_booking_does_not(self):
+        pod = self.homelab(cpu=2, cpu_limit=4, per_cpu=2)
+        res = pod["spec"]["containers"][0]["resources"]
+        self.assertEqual((res["requests"]["cpu"], res["limits"]["cpu"]), ("2", "4"))
+        env = self.env(pod)
+        self.assertEqual([env[k] for k in ("KGATE_CPUS", "CARGO_BUILD_JOBS", "RAYON_NUM_THREADS", "MAKEFLAGS", "CI_PAR_JOBS", "VITEST_MAX_WORKERS")], ["4", "4", "4", "-j4", "8", "8"])
 
     @pruned
     def test_a_name_the_profile_already_sets_is_left_to_the_profile(self):
