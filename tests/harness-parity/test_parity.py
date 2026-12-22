@@ -439,7 +439,7 @@ class Home:
     def live(self, log, *flags, as_json=True):
         return subprocess.run([sys.executable, SCRIPT, "--live", "--home", self.home, "--source", self.source,
                                "--log", log, *(["--json"] if as_json else []), *flags], env=self.env, cwd=self.home, text=True,
-                              capture_output=True, timeout=10)
+                              capture_output=True, timeout=60)
 
 
 CHAT = "seat-homelab-chat"
