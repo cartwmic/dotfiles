@@ -161,6 +161,32 @@ def repo_name(repo):
     return name.group(1) if name else re.match(r"[\w. -]*", os.path.basename(repo)).group()  # a clone's folder can carry the address's query too
 
 
+def run_all(repo, judge, promises):
+    """Yields (promise, tests run, [faults], seconds) for each promise, with `judge`'s copy of the listed files on HEAD's code."""
+    files = {f for p in promises for f in p["files"]}
+    absent = {f for f in files if not git(repo, "ls-tree", judge, "--", f)}
+    with tempfile.TemporaryDirectory(prefix="promise-tests-") as scratch:
+        tree = copy_tree(repo, judge, sorted(files - absent), scratch)
+        for promise in promises:
+            print("promise-tests: checking: %s" % promise["says"], flush=True)
+            started = time.monotonic()
+            ran, wrong = check(promise, absent, judge, tree, scratch)
+            yield promise, ran, wrong, round(time.monotonic() - started, 1)
+
+
+def check_what_it_leaves(repo, head, list_path):
+    """The branch's own list and tests judge the next pull request. If they do not work, nothing can merge after this one, not even their repair."""
+    print("promise-tests: this branch changes the list or a file it names, so the copy it leaves is run too")
+    try:
+        promises = read_list(git(repo, "show", "%s:%s" % (head, list_path)).decode(), "%s at %s" % (list_path, head[:9]))
+        for _, _, wrong, _ in run_all(repo, head, promises):
+            if wrong:
+                print("\n".join("  " + line for _, line in wrong))
+                raise CannotRun("; ".join("%s: %s" % (kept["kind"], kept["test"]) for kept, _ in wrong))
+    except CannotRun as e:
+        raise CannotRun("the list and tests this branch leaves would stop every later pull request: %s" % e) from None
+
+
 def judge_head(argv, record):
     """Fills `record` as it learns things, so a run that stops half-way still says how far it came."""
     if len(argv) != 3:
@@ -179,27 +205,23 @@ def judge_head(argv, record):
         print("promise-tests: %s has no %s yet, so this branch's own copy judges it" % (base_ref, list_path))
         judge = head
     promises = read_list(git(repo, "show", "%s:%s" % (judge, list_path)).decode(), "%s at %s" % (list_path, judge[:9]))
-    files = {f for p in promises for f in p["files"]}
-    absent = {f for f in files if not git(repo, "ls-tree", judge, "--", f)}
     broken = []
-    with tempfile.TemporaryDirectory(prefix="promise-tests-") as scratch:
-        tree = copy_tree(repo, judge, sorted(files - absent), scratch)
-        for promise in promises:
-            print("promise-tests: checking: %s" % promise["says"], flush=True)
-            started = time.monotonic()
-            ran, wrong = check(promise, absent, judge, tree, scratch)
-            if wrong:
-                broken.append((promise["says"], wrong))
-            failures = [kept for i, (kept, _) in enumerate(wrong) if kept not in [k for k, _ in wrong[:i]]]
-            record["promises"].append({"promise": promise["says"], "tests_run": ran, "result": "failed" if wrong else "passed",
-                                       "seconds": round(time.monotonic() - started, 1), "failures": failures})
+    for promise, ran, wrong, seconds in run_all(repo, judge, promises):
+        if wrong:
+            broken.append((promise["says"], wrong))
+        failures = [kept for i, (kept, _) in enumerate(wrong) if kept not in [k for k, _ in wrong[:i]]]
+        record["promises"].append({"promise": promise["says"], "tests_run": ran, "result": "failed" if wrong else "passed", "seconds": seconds, "failures": failures})
     for says, wrong in broken:
         print("\npromise-tests: BROKEN PROMISE: %s" % says)
         for _, line in wrong:
             print("  " + line)
         print("  These are %s's tests, run on this branch's code. Fix the code so they pass.\n"
               "  A real change to this promise needs the owner's answer: ask before you go on." % base_ref)
-    return "broken" if broken else "kept"
+    if broken:
+        return "broken"
+    if judge != head and git(repo, "--literal-pathspecs", "diff", "--name-only", judge, head, "--", list_path, *{f for p in promises for f in p["files"]}):
+        check_what_it_leaves(repo, head, list_path)
+    return "kept"
 
 
 def main(argv):

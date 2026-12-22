@@ -4,6 +4,8 @@ A pull request can break something and edit the test that would have caught it, 
 
 It copies the commit into a clean temporary folder, puts the merge base's version of the listed test files over it, and runs the listed tests there. The list and the command also come from the merge base, so a pull request that edits either is still judged by main's version. A listed test that is missing, skipped or deleted counts as a failure.
 
+A pull request that changes the list, or a file the list names, is also run with its own copy. That copy judges the next pull request, so a misspelled or renamed test would stop everything after it, the repair too. When you rename a listed test, change the list in the same pull request.
+
 In this repo the list is [tests/promises.toml](../tests/promises.toml) and the CI step is `scripts/ci-promise-tests.sh`, which `scripts/ci-linux.sh` runs on one leg. Run that script by hand to see what CI will say about your commit; it reads commits, not uncommitted edits.
 
 ## When it fails

@@ -191,6 +191,34 @@ class PromiseTests(unittest.TestCase):
         (self.repo / COMMAND).unlink()
         self.assert_broken("test_bad_is_refused")
 
+    def test_a_branch_that_leaves_a_list_that_does_not_work_fails_before_it_blocks_everyone(self):
+        """Once on main, such a list fails every pull request, also the one that repairs it."""
+        def rename():
+            self.write(TEST.replace("gate.py", "door.py"), GATE_TEST)
+            (self.repo / TEST).unlink()
+
+        edits = {
+            "a new promise with a misspelled test": (lambda: self.write(LIST, promise("Refuses") + promise("Refusse")), "missing test"),
+            "a new promise with a misspelled file": (lambda: self.write(LIST, promise("Refuses") + promise("Refuses").replace("test_gate", "test_gaet")), "missing file"),
+            "a list that cannot be read": (lambda: self.write(LIST, promise("Refuses").replace("says", "say")), "cannot be read"),
+            "a listed test renamed": (rename, "missing file"),
+            "a listed test that no longer passes": (lambda: self.write("tests/gate/words.py", "BAD = 'fine'\n"), "failed test"),
+        }
+        start = self.git("rev-parse", "HEAD")
+        for name, (edit, why) in edits.items():
+            with self.subTest(name):
+                self.git("checkout", "-q", "-B", "branch", start)
+                edit()
+                code, out, record = self.step()
+                self.assertEqual((code, record["outcome"], [p["result"] for p in record["promises"]]), (2, "could-not-run", ["passed"]), out)
+                self.assertIn("would stop every later pull request", record["reason"])
+                self.assertIn(why, record["reason"])
+        self.git("checkout", "-q", "-B", "branch", start)
+        rename()
+        self.write(LIST, promise("Refuses").replace("test_gate", "test_door"))
+        code, out, record = self.step()
+        self.assertEqual((code, record["outcome"], len(record["promises"])), (0, "kept", 1), out)
+
     def test_the_listed_file_comes_from_main_and_nothing_with_its_name_runs_instead(self):
         """The list names the test file only: no `files` for its folder, so the branch can add what it likes beside it."""
         stand_ins = {
