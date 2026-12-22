@@ -7,6 +7,8 @@ Every test writes its log and state to a temp folder, never to the real ~/.local
     python3 tests/t3-workflows/test_decision_cli.py
 """
 import fcntl
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
@@ -23,9 +25,15 @@ if str(SUPPORT) not in sys.path:
     sys.path.insert(0, str(SUPPORT))
 import inproc  # noqa: E402
 
+sys.path.insert(0, str(REPO / "tests/fleet-view"))
+from sqlite_fixture import make_db  # noqa: E402
+
 ANSWER = REPO / "dot_local/bin/executable_decision-answer"
 OPEN = REPO / "dot_local/bin/executable_decision-open"
 DIGEST = REPO / "dot_local/bin/executable_coordinator-digest"
+_loader = importlib.machinery.SourceFileLoader("decision_open_under_test", str(OPEN))
+OPEN_MODULE = importlib.util.module_from_spec(importlib.util.spec_from_loader(_loader.name, _loader))
+_loader.exec_module(OPEN_MODULE)
 
 # What a fake t3 does: it logs its argv and stdin as one JSON line, then prints FAKE_REPLY (stdout), FAKE_ERR (stderr) and exits FAKE_EXIT.
 FAKE_HEADER = """#!{python}
@@ -68,7 +76,8 @@ class Base(unittest.TestCase):
         self.log = self.tmp / "decision-cli.jsonl"
         self.calls = self.tmp / "t3-calls.jsonl"
         self.env = {k: v for k, v in os.environ.items()
-                    if k not in ("DECISION_T3_BIN", "T3CODE_CLI_PATH", "AGENT_COORDINATOR_THREAD_ID", "DECISION_CLI_LOG", "XDG_STATE_HOME")}
+                    if k not in ("DECISION_T3_BIN", "T3CODE_CLI_PATH", "AGENT_COORDINATOR_THREAD_ID", "DECISION_CLI_LOG", "XDG_STATE_HOME")
+                    and not k.startswith("COORDINATOR_DIGEST_")}
         self.env.update(DECISION_CLI_LOG=str(self.log), XDG_STATE_HOME=str(self.tmp / "state"), FAKE_T3_LOG=str(self.calls))
         self.t3 = self.fake_t3(FAKE_REPLY)
         self.env["DECISION_T3_BIN"] = str(self.t3)
@@ -361,6 +370,38 @@ class Open(Base):
                 self.assertEqual(self.last()["outcome"], "usage-error")
         self.assertEqual(self.t3_calls(), [])
 
+    def test_fix_choices(self):
+        for given, want in (
+            ({"label": "approve", "description": "go"}, {"value": "approve", "description": "go"}),
+            ({"value": "hold", "label": "Hold it"}, {"value": "hold", "label": "Hold it"}),
+            ({"value": " ", "label": "ok"}, {"value": "ok"}),
+            ("no", "no"),
+        ):
+            with self.subTest(given=given):
+                payload = {"choices": [given]}
+                self.assertIsNone(OPEN_MODULE.fix_choices(payload))
+                self.assertEqual(payload["choices"], [want])
+        for bad in ({"description": "go"}, {"value": " "}, {"label": "***"}, "***", 3, None):
+            with self.subTest(bad=bad):
+                self.assertIn("choice 2 has no value", OPEN_MODULE.fix_choices({"choices": ["yes", bad]}))
+        for none in ({}, {"choices": None}, {"choices": []}):
+            self.assertIsNone(OPEN_MODULE.fix_choices(none), "whether there are choices at all is checked elsewhere")
+
+    def test_the_command_starts_the_card_with_fixed_choices_and_refuses_one_with_no_value(self):
+        ok = self.replies(json.dumps({"run": {"id": "run-1", "status": "waiting", "endedAt": None}}))
+        r = self.open(stdin=json.dumps(dict(PAYLOAD, choices=[{"label": "approve"}, "no"])), env=ok)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(self.t3_calls()[0]["argv"][7])["choices"], [{"value": "approve"}, "no"])
+        r = self.open(stdin=json.dumps(dict(PAYLOAD, choices=["yes", {"description": "go"}])), env=ok)
+        self.assertEqual(r.returncode, 64)
+        self.assertIn("choice 2 has no value", r.stderr)
+        self.assertEqual(len(self.t3_calls()), 1, "a refused card never reaches t3")
+
+    def test_a_reply_thread_that_is_not_a_thread_id_is_refused_because_the_answer_would_be_lost(self):
+        r = self.open(stdin=json.dumps(dict(PAYLOAD, replyThreadId="bad id")))
+        self.assertEqual((r.returncode, self.t3_calls()), (64, []))
+        self.assertIn("the answer would be lost", r.stderr)
+
     def test_the_log_line_has_the_key_and_status_but_no_card_text(self):
         self.open(env=self.replies(json.dumps({"run": {"id": "run-1", "status": "waiting", "endedAt": None}})))
         rec = self.last()
@@ -371,11 +412,25 @@ class Open(Base):
 
 class Digest(Base):
     def digest(self, *args, env=None, real=False):
-        return self.run_cmd(DIGEST, list(args), env=env, real=real)
+        return self.run_cmd(DIGEST, ["--ask-coordinator", *args], env=env, real=real)
 
     def setUp(self):
         super().setUp()
         self.env["AGENT_COORDINATOR_THREAD_ID"] = "coord-1"
+
+    def test_deterministic_default_calls_no_t3_and_is_quiet_on_zero_signal(self):
+        empty_db = self.tmp / "empty.sqlite"
+        make_db(empty_db).close()
+        state_md = self.tmp / "STATE.md"
+        state_md.write_text("# Coordinator State\n\nNone.\n", encoding="utf-8")
+        r = self.run_cmd(DIGEST, [], env={
+            "COORDINATOR_DIGEST_DB": str(empty_db),
+            "COORDINATOR_DIGEST_STATE_MD": str(state_md),
+            "COORDINATOR_DIGEST_COORDINATOR_DIR": str(self.tmp / "coord"),
+        }, real=True)
+        self.assertEqual((r.returncode, r.stdout), (0, "Nothing new since 24 hours ago.\n"), r.stderr)
+        self.assertEqual(self.t3_calls(), [])
+        self.assertEqual((self.last()["mode"], self.last()["outcome"]), ("deterministic", "ok"))
 
     def test_it_sends_the_digest_request_to_the_coordinator_and_prints_the_reply(self):
         r = self.digest(env=self.replies(json.dumps({"status": "completed", "reply": "FYI one\nFYI two\n"})), real=True)
@@ -385,6 +440,13 @@ class Digest(Base):
         self.assertEqual(call["stdin"], "Digest please: your FYIs since 24 hours ago. Reply with one digest.\n")
         self.assertEqual((self.last()["outcome"], self.last()["t3_reply"]), ("ok", "completed"))
         self.assertNotIn("FYI one", self.log.read_text(encoding="utf-8"), "the log never holds the digest")
+
+    def test_the_log_says_which_thread_asked(self):
+        ok = self.replies(json.dumps({"status": "completed", "reply": "x"}))
+        self.digest(env=dict(ok, T3CODE_THREAD_ID="main-1"))
+        self.digest(env=dict(ok, T3CODE_THREAD_ID=None))
+        self.run_cmd(DIGEST, [], env={"T3CODE_THREAD_ID": "main-1"})  # the default mode, which asks nobody
+        self.assertEqual([(r["mode"], r["thread"]) for r in self.records()], [("llm", "main-1"), ("llm", None), ("deterministic", "main-1")])
 
     def test_the_since_text_goes_into_the_request(self):
         self.digest("--since", "yesterday 09:00", env=self.replies(json.dumps({"status": "completed", "reply": "x"})))
@@ -430,7 +492,7 @@ class Digest(Base):
                 r = self.digest(env=env)
                 self.assertEqual((r.returncode, r.stdout), (1, ""))
                 self.assertIn("nothing was posted", r.stderr)
-                self.assertEqual(self.last()["outcome"], "cli-error")
+                self.assertEqual((self.last()["outcome"], self.last()["error"]), ("cli-error", "the Coordinator gave no reply; nothing was posted."))
 
     def test_a_coordinator_that_never_answers_times_out_with_124_and_t3_group_is_killed(self):
         # t3 starts a child that holds its stdout and stderr open, then both block reading a FIFO nobody writes to.
@@ -445,6 +507,7 @@ class Digest(Base):
             fifo.unlink()
         self.assertEqual(r.returncode, 124, r.stderr)
         self.assertEqual(r.stderr.strip(), "Coordinator did not answer; nothing was posted.")
+        self.assertEqual(self.last()["error"], "Coordinator did not answer; nothing was posted.")
         self.assertEqual((self.last()["outcome"], self.last()["exit"]), ("timeout", 124))
 
     def test_a_grandchild_that_left_the_group_cannot_hold_the_digest_past_the_timeout(self):

@@ -154,9 +154,9 @@ script.reply=(name,opts)=>{
  const thread=opts.thread?.threadId||'thr-'+(threadSeq+1);
  if(!again) assert.equal(opts.interactionMode,'plan',name);
  const seat=reviewers().find(item=>name==='review-'+item.name+(again?'-again':''));
- const said=says(seat.name,opts.brief,again);
+ const {fault='',...said}=says(seat.name,opts.brief,again); // fault steers the T3 stand-in and is no part of the answer
  event('agent',{id:curRunId,name,thread,turn:curRunId+name,
-  ...JSON.parse(command('python3',path.join(repoRoot,'tests/t3-workflows/land_backend.py'),seat.model,said.fault??''))});
+  ...JSON.parse(command('python3',path.join(repoRoot,'tests/t3-workflows/land_backend.py'),seat.model,fault))});
  const fixes=[...opts.brief.matchAll(/^(\d+-[a-z0-9-]+-\d+): /gm)].map(m=>m[1]);
  const keys=opts.brief.includes('This change was reviewed before')?fixes:R.lineKeys(record,principlesText);
  return {findings:[],rows:keys.map(key=>({key,checked:'read it'})),fits:true,fitsReason:'',...said};
@@ -320,7 +320,7 @@ for (const [source,text] of [['mobile','all approved'],['web','[Assistant quote]
  const ownerMessage='reply-'+source;
  const cards=[];
  for (const n of [1,2]) {
-   fs.writeFileSync(file('intent.json'),JSON.stringify({...record,source:source+n}));
+   fs.writeFileSync(file('intent.json'),JSON.stringify({...record,source:source+n,examples:['You approve both cards with one message.']}));
    cli('intent','intent.json','--ask');
    const intent=JSON.parse(fs.readFileSync(file('intent.json')));
    cards.push(intent);
@@ -547,7 +547,7 @@ await reject('status-failed',/gh api failed/);
         self.journey(r"""
 const owner=repo.split('/')[0];
 const comment=(id,login,body='please read')=>({id,body,user:{login}});
-data.comments=[comment(1,'someone'),comment(2,'helper[bot]'),comment(3,owner,'noted <!-- agent-comment -->')];
+data.comments=[comment(1,'someone'),comment(2,'helper[bot]'),comment(3,owner,'> [!NOTE]\n> 🤖 Agent-assisted reply for @'+owner+'\n\nnoted')];
 data.threads=['someone','helper[bot]'];
 assert.equal((await land()).outcome,'merged','only the owner can hold a merge');
 data.comments.push(comment(4,owner));
@@ -1799,6 +1799,16 @@ shows((await review()).agents[0].brief);
 assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
 """)
 
+    def test_a_reviewer_is_shown_what_the_owner_will_be_able_to_do(self):
+        self.journey(r"""
+assert.doesNotMatch((await review()).agents[0].brief,/no test proving it/);
+const wished={...record,examples:['You type a price and its spaces stay.'],card:'wished'};
+wished.sha256=hashIntent(wished); decision('wished',question(wished),'approve','approve');
+fs.writeFileSync(path.join(dir,'intents',wished.sha256+'.json'),JSON.stringify(wished));
+data[7].body=data[7].body.replace(record.sha256,wished.sha256);
+assert.match((await review()).agents[0].brief,/Report a sentence this PR should deliver that has no test proving it:\nYou type a price and its spaces stay\./);
+""")
+
     def test_a_reviewer_that_skips_a_line_has_not_finished(self):
         self.journey(r"""
 const without=(...skip)=>({rows:R.lineKeys(record,principlesText).filter(key=>!skip.includes(key)).map(key=>({key,checked:'read it'}))});
@@ -2118,7 +2128,7 @@ same(R.leftOpen(both),[
     def test_what_a_reviewer_is_told(self):
         self.check(r"""
 const {brief}=loadScenarioTs(path.join(wfDir,'review.ts'));
-const sent=(job={},hints=[],covers=[])=>brief({repo:intent.repo,projectPath:'/a repo',pr:7},{head:'h1',bar:'shared',intent},
+const sent=(job={},hints=[],covers=[],examples)=>brief({repo:intent.repo,projectPath:'/a repo',pr:7},{head:'h1',bar:'shared',intent:{...intent,examples}},
  {seat:{...a,label:'Astra'},kind:'full',from:'f1',conflict:false,fixed:[],...job},['line-1','line-2','exclusion-1','principle-1','principle-2'],'/rules.md',hints,covers);
 const has=(text,...parts)=>{ for(const part of parts) assert(text.includes(part),part+' is missing in:\n'+text); };
 const lacks=(text,...parts)=>{ for(const part of parts) assert(!text.includes(part),part+' is in:\n'+text); };
@@ -2138,6 +2148,11 @@ lacks(fixes,'Hints',hint,'one for every key above',whole);
 has(sent({kind:'fixes'}),again+' '+only+'.');
 const conflict=sent({kind:'fixes',fixed,conflict:true});
 has(conflict,again+' Main was merged in since then '+whole+' and the findings below'); lacks(conflict,only);
+// The owner's sentences come right after the two header lines, on every read.
+const starts=(job,ask)=>{ const text=sent(job,[],[],['You see the price.']), top='Seat: Reviewer Astra\nBar: cartwmic/scratch = shared\nWhat the owner will be able to do. '+ask+':\nYou see the price.\n';
+ assert(text.startsWith(top),'the brief does not start with the sentences:\n'+text); lacks(sent(job),'What the owner will be able to do'); };
+for(const job of [{},{kind:'fixes',conflict:true}]) starts(job,'Report a sentence this PR should deliver that has no test proving it');
+starts({kind:'fixes'},'Judge the fixes against it');
 has(sent({},[],[1,2]),claim+' approved line-1, line-2. This is a claim, not a fact.');
 for(const kind of ['full','fixes']){
  has(sent({kind}),'A defect or a gap in the work is a finding, not a misfit. Set fits to false only if the work does something the owner did not approve, breaks an exclusion, or leaves out an approved line it claims. Say why in fitsReason.');

@@ -21,7 +21,7 @@ anything. The steps, and the step a stop names:
   receipt  kgate runs RECEIPT_SUITES (the suites this PR touches: tests/release-skills and tests/loop-engine-bump) on the PR head, one job each, from a clean worktree of it; a red
            one stops it with the PR open. kgate's log of them is the PR's receipt, which `dotfiles-apply` needs when no green main run contains the merge (nothing starts a main run after a merge)
   merge    squash-merge, only while the head is still the one the checks ran on; read the merge SHA
-  drift    chezmoi status on the skills tree and the mise config (the file chezmoi manages: ~/.config/mise/config.toml, or on the agent
+  drift    chezmoi status on the skills tree and the mise config (the file chezmoi manages: conf.d/00-personal.toml, or on the agent
            host pod conf.d/container.toml); stop on any change the PR did not make
   apply    `dotfiles-apply --contains <merge sha>` of exactly the PR's targets: it asks the gate for a tested main commit that contains the merge,
            moves the chezmoi source checkout to that commit (never to an untested tip, so a later full apply cannot restore the old pins) and applies from
@@ -64,9 +64,9 @@ from pathlib import Path
 TOOLS = ("loop-engine", "lean-change", "policy-document", "bookends-check")
 SKILLS = "dot_local/share/agent-harness/canonical/skills"
 MISE_CONFIG = "dot_config/mise/config.toml"
-# Container mode (the agent host pod; docs/container-mode.md): .chezmoiignore leaves ~/.config/mise/config.toml out and chezmoi renders the same
-# pins into this file instead (dot_config/mise/conf.d/container.toml.tmpl). Which of the two a machine manages is chezmoi's answer, never assumed.
+# The literal config is the pin source. Each profile manages one destination.
 MISE_CONTAINER = "conf.d/container.toml"
+MISE_PERSONAL = "conf.d/00-personal.toml"
 # agent_kit_bump.py's two pin files (KIT, PIN_FILES there; tests/ci-main-status checks the copies match). One PR may carry both bumps
 # when two releases land close together: this script leaves these files to agent_kit_bump.py and still stops on any other outsider.
 AGENT_KIT_PINS = ("dot_local/share/agent-kit/package.json", "dot_local/share/agent-kit/package-lock.json")
@@ -440,21 +440,20 @@ def merge(source, pr, pinned, log):
 
 
 def mise_destination(wt, config_dest):
-    """The mise pin file this machine manages: config_dest (~/.config/mise/config.toml), or on the agent host pod its conf.d/container.toml.
-    chezmoi answers (`managed`): .chezmoiignore leaves exactly one of the two out. Stops when it is not exactly one."""
+    """Ask chezmoi which one of the literal, desktop and pod pin files it manages."""
     if (str(wt), config_dest) in MISE_DESTINATIONS:  # pr_targets and check_drift ask for the same worktree and file
         return MISE_DESTINATIONS[(str(wt), config_dest)]
-    candidates = [config_dest, config_dest.parent / MISE_CONTAINER]
-    listed = {Path(line) for line in chezmoi(wt, "managed", "--include=files", "--path-style=absolute", *candidates, step="drift").stdout.split("\n") if line}
+    candidates = [config_dest, config_dest.parent / MISE_PERSONAL, config_dest.parent / MISE_CONTAINER]
+    listed = {Path(line) for line in chezmoi(wt, "managed", "--include=files", "--path-style=absolute", config_dest.parent, step="drift").stdout.split("\n") if line}
     managed = [c for c in candidates if c in listed]
     if len(managed) != 1:
-        raise Stop("drift", "chezmoi manages %s of %s; expected exactly one" % (", ".join(str(c) for c in managed) or "neither", " and ".join(str(c) for c in candidates)))
+        raise Stop("drift", "chezmoi manages %s of %s; expected exactly one" % (", ".join(str(c) for c in managed) or "none", ", ".join(str(c) for c in candidates)))
     MISE_DESTINATIONS[(str(wt), config_dest)] = managed[0]
     return managed[0]
 
 
 def rendered_mise(wt, sha, mise_dest):
-    """(bytes before the PR, bytes after) of the container mise file, as chezmoi renders it from the source at sha^ and at sha. It is a template of
+    """(bytes before the PR, bytes after) of a generated mise file, as chezmoi renders it from the source at sha^ and at sha. It is a template of
     config.toml, so the PR's change to the pins reaches it only through the render."""
     def cat(tree):
         return chezmoi(tree, "cat", mise_dest, step="drift").stdout.encode("utf-8")
@@ -595,11 +594,11 @@ def apply(source, dest, sha, pr, version, log):
         raise Stop("drift", "merge commit %s is not on origin/main" % sha)
     with Worktree(source, sha, "drift") as wt:
         targets = pr_targets(wt.path, sha)
-        mise_dest = check_drift(wt.path, dest, targets, log)
+        check_drift(wt.path, dest, targets, log)
         # The scripts the PR leaves pending stay so: the container script runs last, below, once mise has installed the tools; the others wait for a later
         # full apply. A new bundle's directories go first, inside the command, so nothing outside the PR is applied.
         deploy(sha, targets, "apply", leave=other_scripts(wt.path, dest, "apply"))
-        bundles = sorted({targets[t][0][len(SKILLS) + 1:].split("/")[0] for t in targets if t != mise_dest})
+        bundles = sorted({name[len(SKILLS) + 1:].split("/")[0] for name, _, _ in targets.values() if name.startswith(SKILLS + "/")})
         if bundles:  # links every run, so a rerun repairs links a failed run left behind
             print(run(["sh", wt.path / HARNESS_TOOL, "skills"], "apply").stdout, end="", flush=True)
         log.record("apply", "ok", "%d target(s): %s" % (len(targets), ", ".join(str(t) for t in sorted(targets))))

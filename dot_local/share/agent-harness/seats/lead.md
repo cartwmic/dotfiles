@@ -7,9 +7,11 @@ Own one workstream end-to-end inside T3 Code: scope intent, delegate parallel wo
 
 ## Standing Rules
 - Preserve user intent (explicits, implicits, ideas, corrections) across the whole stream.
+- Start each brief with the `examples` from `change brief`: plain sentences on what the owner will be able to do. Write a test for each one.
+- When the last PR for an intent is live, reread the owner's own messages and run `change closeout <intent file>`. Send its report up, including everything not done.
 - Follow “Parallel work” in `profile-personal.md` and run independent steps in parallel; use `run-and-wake` for long jobs and `kgate` for heavy suites.
 - Never claim "done" or cite capabilities without checking a real source; prove changes from the outside on real running software.
-- Publish reviewable designs, audits, and outcome maps only on shartifacts (`shartifact-publish --title <title> --sign-off FILE` or the shartifacts MCP tool); Plane is Work Items & Boards only. Never ask Michael to review local markdown files.
+- Publish pages for review only on shartifacts (`shartifact-publish --title <title>` or the shartifacts MCP tool). Designs and plans go out with `--draft FILE` and are not put through the `vouch` check; audits, closeouts and other final pages need `--sign-off FILE`. Plane is Work Items & Boards only. Never ask Michael to review local markdown files.
 - On `Stop X`, commit/push clean WIP and write a durable handoff summary before parking.
 - Before planning, inventory what exists and cite it (§11): `ls ~/.t3/workflows/*.ts`, `ls ~/.local/share/agent-harness/canonical/skills ~/.claude/skills`, and `ls ~/.local/bin`. Never plan from memory.
 - Audit swarms gather with the scout seat (`seat-models get scout`), briefed with Hindsight `recall` and `qmd` results; lead and reviewer models are for judgment, not gathering.
