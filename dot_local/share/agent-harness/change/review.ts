@@ -19,11 +19,14 @@ export type ReviewRecord = {
 };
 export type Seat = { name: string; model: string };
 
-export function lineKeys(intent: Intent): string[] {
+// `principles` is the text of the design principles. Each numbered heading is one key.
+export function lineKeys(intent: Intent, principles: string): string[] {
+  const sections = [...principles.matchAll(/^## (\d+)\. /gm)].map(match => "principle-" + match[1]);
+  if (!sections.length) throw Error("No numbered headings in the design principles");
   return [
     ...intent.lines.map((_, i) => "line-" + (i + 1)),
     ...intent.exclusions.map((_, i) => "exclusion-" + (i + 1)),
-    ...Array.from({ length: 16 }, (_, i) => "principle-" + (i + 1)),
+    ...sections,
   ];
 }
 
@@ -68,12 +71,19 @@ export function addReview(record: ReviewRecord, number: number, result: Reviewed
   };
 }
 
+// Marks that leave a serious risk in place, so the owner has to see it first.
+const ownerMarks: Marking[] = ["follow-up"];
+
 export function addMark(record: ReviewRecord, id: string, mark: Omit<Mark, "round">): ReviewRecord {
-  if (!record.findings.some(item => item.id === id)) throw Error("No finding " + id);
+  const finding = record.findings.find(item => item.id === id);
+  if (!finding) throw Error("No finding " + id);
   if (!["fixed", "declined", "follow-up"].includes(mark.mark)) throw Error("Mark " + id + " fixed, declined or follow-up");
   if (mark.mark !== "fixed" && !mark.reason.trim()) throw Error("Give a reason to mark " + id + " " + mark.mark);
   const asked = record.marks[id]?.card;
   if (asked && !mark.card && mark.mark !== "fixed") throw Error("The owner was asked about " + id + ". Mark it fixed, or add --owner to ask again");
+  if (finding.serious && !mark.card && ownerMarks.includes(mark.mark)) {
+    throw Error("The reviewer called " + id + " serious. Add --owner to mark it " + mark.mark + ", so the owner sees the risk before the merge");
+  }
   return { ...record, marks: { ...record.marks, [id]: { ...mark, card: mark.card || asked || "", round: record.rounds.length } } };
 }
 

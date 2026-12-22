@@ -82,6 +82,8 @@ function settle() {
   const { loadSeatModels } = require(root + "/seats/load-seat-models.ts");
   const { addMark, markQuestion, misfits, openReasons } = require(root + "/change/review.ts");
   const { readRecord, saveRecord } = require(root + "/workflow_clients/land-io.ts");
+  // Load before anything is saved, so a refusal in the log always means nothing changed.
+  const { reviewers } = loadSeatModels();
   let record = readRecord(repo, Number(arg));
   if (!record) throw Error("There is no review of #" + arg + ". Run change review " + arg);
   const owner = rest.includes("--owner");
@@ -110,7 +112,7 @@ function settle() {
     for (const item of misfits(record)) console.log(item.name + " says it does not fit what was approved: " + item.fitsReason);
   }
   const last = record.rounds.at(-1);
-  const open = openReasons(record, last.head, last.intent, loadSeatModels().reviewers);
+  const open = openReasons(record, last.head, last.intent, reviewers);
   console.log(open.length ? "Still open for " + last.head.slice(0, 9) + ": " + open.join("; ") : "The review of " + last.head.slice(0, 9) + " is complete.");
   return { repo, pr: record.pr, open: open.length, ...(id ? { finding: id, mark, reason, owner } : {}) };
 }

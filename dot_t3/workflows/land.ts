@@ -295,13 +295,14 @@ function actionLines(): string[] {
   return fs.readFileSync(path.join(stateDir(), "actions.jsonl"), "utf8").split("\n");
 }
 
-// This run and every earlier one for any of these PRs that ended without a merge.
-export function attemptsFrom(lines: string[], repo: string, prs: number[]): number {
+// This run and every other one started for any of these PRs. The launcher logs each start, so a run T3
+// cancelled or failed counts too.
+export function attemptsFrom(lines: string[], repo: string, prs: number[], runId: string): number {
   return 1 + lines.filter(line => {
-    if (!line.includes('"stage":"result"')) return false;
+    if (!line.includes('"change-land"')) return false;
     let row;
     try { row = JSON.parse(line); } catch { return false; }
-    return row.action === "land" && row.stage === "result" && row.outcome !== "merged" && row.repo === repo && row.prs?.some((n: number) => prs.includes(n));
+    return row.action === "change-land" && row.outcome === "ok" && row.run !== runId && row.repo === repo && row.prs.some((n: string) => prs.includes(Number(n)));
   }).length;
 }
 
@@ -478,7 +479,7 @@ workflow("land", {
     yield* step("receipt", { returns: Schema.String }, Effect.gen(function* () {
       return yield* Effect.promise(async () => {
         log("result", override ? "approved" : "merged", start,
-          { ...receipt(merged, override || undefined), attempts: attemptsFrom(actionLines(), p.repo, p.prs) });
+          { ...receipt(merged, override || undefined), attempts: attemptsFrom(actionLines(), p.repo, p.prs, run.id) });
         return merged;
       });
     }));

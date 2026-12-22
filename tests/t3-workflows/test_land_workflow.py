@@ -78,6 +78,7 @@ const event = (kind, obj) => sql("INSERT INTO transcript VALUES('"+kind+"','"+JS
 const core = name => globals.__loadHarnessFile('change/'+name+'.ts');
 const {hashIntent,question,authorize,verifyIntent}=core('intent');
 const R=core('review');
+const principlesText=fs.readFileSync(path.join(installed,'design-principles.md'),'utf8');
 const {readRecord,saveRecord}=globals.__loadHarnessFile('workflow_clients/land-io.ts');
 const record={repo,source:'owner-1',lines:['1. Keep spaces exactly.','2. Include the second file.'],exclusions:['No renames.'],
   plane:'Plane: AGENT-467',design:'design: reviewed design-1',exceptions:[],card:'card'};
@@ -140,7 +141,7 @@ script.reply=(name,opts)=>{
  event('agent',{id:curRunId,name,thread,turn:curRunId+name,
   ...JSON.parse(command('python3',path.join(repoRoot,'tests/t3-workflows/land_backend.py'),seat.model,said.fault??''))});
  const fixes=[...opts.brief.matchAll(/^(\d+-[a-z0-9-]+-\d+): /gm)].map(m=>m[1]);
- const keys=opts.brief.includes('Judge only the fixes')?fixes:R.lineKeys(record);
+ const keys=opts.brief.includes('Judge only the fixes')?fixes:R.lineKeys(record,principlesText);
  return {findings:[],rows:keys.map(key=>({key,checked:'read it'})),fits:true,fitsReason:'',...said};
 };
 // change review, then the workflow it starts.
@@ -690,11 +691,15 @@ assert(down.trace.some(r=>r.stage==='after-merge'&&r.outcome==='refused'&&/comme
 
     def test_the_receipt_counts_attempts(self):
         self.journey(r"""
-await reject('red',/ci-ok/);
-await reject('red',/ci-ok/,[8]);
-await reject('',/not marked/,[7,8],'',{change:withFinding()});
+// Started and never ended, as when T3 cancels a run. Another PR's run does not count, a batch with this PR does.
+flush();
+cli('land','7'); cli('land','8'); cli('land','--batch','7','8');
+assert.throws(()=>cli('land','x'));
 const row=(await land()).trace.at(-1);
 assert.deepEqual([row.action,row.stage,row.outcome,row.prs,row.attempts],['land','result','merged',[7],3]);
+const {attemptsFrom}=loadScenarioTs(path.join(wfDir,'land.ts'));
+const start=run=>JSON.stringify({action:'change-land',stage:'result',outcome:'ok',run,repo,prs:['7']});
+assert.equal(attemptsFrom([start('a'),start('b'),'{broken "change-land"',''],repo,[7],'b'),2,'its own start counts once');
 assert.match(row.merge_sha,/^[a-f0-9]{40}$/);
 """)
 
@@ -723,9 +728,19 @@ const id='1-'+first.name+'-1';
 assert.match(cli('settle','7'),new RegExp(id+' \\| NOT MARKED \\| serious'));
 assert.throws(()=>cli('settle','7',id,'declined'),/Give a reason/);
 assert.throws(()=>cli('settle','7',id,'fixed','--owner'),/Use change settle/);
+// The lead can say a serious risk is not real. Leaving a real one for later is the owner's call.
+assert.throws(()=>cli('settle','7',id,'follow-up','Fix it next week.'),/serious\. Add --owner to mark it follow-up/);
+assert.match(cli('settle','7'),new RegExp(id+' \\| NOT MARKED'));
+// A refusal saves nothing.
+const seats=process.env.SEAT_MODELS_PATH;
+process.env.SEAT_MODELS_PATH=file('none.json');
+assert.throws(()=>cli('settle','7',id,'fixed'));
+process.env.SEAT_MODELS_PATH=seats;
+assert.equal(readRecord(repo,7).marks[id],undefined);
 assert.match(cli('settle','7',id,'declined','It is meant to.'),/Add --owner[^]*is complete/);
 assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
-assert.match(cli('settle','7',id,'declined','It is meant to.','--owner'),/Asked the owner: card risk/);
+assert.match(cli('settle','7',id,'follow-up','Fix it next week.','--owner'),/Asked the owner: card risk/);
+assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/left for a follow-up/);
 await reject('',/Await owner decision risk/,[7],'',{change:null});
 const ask=JSON.parse(fs.readFileSync(file('decision')));
 decision('risk',ask,'reject','no');
@@ -810,7 +825,7 @@ assert.match(conflict.agents.map(c=>c.brief).join('\n'),/Last time you said it d
 
     def test_a_skipped_line_becomes_a_finding(self):
         self.journey(r"""
-const without=(...skip)=>({rows:R.lineKeys(record).filter(key=>!skip.includes(key)).map(key=>({key,checked:'read it'}))});
+const without=(...skip)=>({rows:R.lineKeys(record,principlesText).filter(key=>!skip.includes(key)).map(key=>({key,checked:'read it'}))});
 says=(name,brief,again)=>again?{rows:[{key:'line-1',checked:'read it'},{key:'line-2',checked:' '}]}:without('line-1','line-2');
 const result=await review();
 assert.deepEqual(result.agents.map(c=>c.name),['review-'+first.name,'review-'+first.name+'-again']);
@@ -948,8 +963,9 @@ same(R.assignment(record,b).fixed.map(f=>f.id),['1-astra-1']);
 // A changed intent starts everyone again.
 record=R.newRound(R.addReview(record,2,done(a),[]),at('b','new'));
 assert.equal(R.assignment(record,a).since,undefined);
-same(R.lineKeys(intent).slice(0,4),['line-1','line-2','exclusion-1','principle-1']);
-assert.equal(R.lineKeys(intent).at(-1),'principle-16');
+same(R.lineKeys(intent,'# Rules\n## 1. Small\n### 1. Not one\n## 2. Fast\n## Notes\n## 3. Clear\n'),
+ ['line-1','line-2','exclusion-1','principle-1','principle-2','principle-3']);
+assert.throws(()=>R.lineKeys(intent,'# Rules'),/No numbered headings/);
 """)
 
     def test_owner_questions_name_the_exact_risk(self):

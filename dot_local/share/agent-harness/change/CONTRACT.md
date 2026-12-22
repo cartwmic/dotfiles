@@ -57,19 +57,21 @@ starts the `review` workflow for that exact head.
 2. Every reviewer in `seat-models.json` reads the change in parallel, each
    in a fresh plan-mode thread. Each answers what would break for a user,
    what could be deleted, what it checked for every line, exclusion and
-   design principle, and whether the work fits what the owner approved. A
-   reviewer that skips a key is asked once more. A key it skips again
-   becomes a finding. The model that ran comes from T3's own record.
+   numbered design principle, and whether the work fits what the owner
+   approved. A reviewer that skips a key is asked once more. A key it skips
+   again becomes a finding. The model that ran comes from T3's own record.
 3. The answers go in `coordinator/reviews/<owner>-<repo>-<pr>.json` in the
    state directory. The end notice says how many findings are left to mark.
 
 `change settle 42` lists the findings. Mark each one with
 `change settle 42 <finding-id> fixed`, or with `declined "<reason>"` or
-`follow-up "<reason>"`. Add `--owner` when a declined or follow-up finding
-is a serious risk or changes something the owner approved. That opens an
-owner card, and `land` waits for its approval. From then on, declining that
-finding or leaving it for a follow-up always needs `--owner`. Marking it
-`fixed` does not, because a fix is rechecked.
+`follow-up "<reason>"`. Declined says the risk is not real, and why. A
+follow-up says it is real and stays for now, so a finding the reviewer
+called serious needs `--owner` for that mark. Add `--owner` to any other
+declined or follow-up finding that changes something the owner approved.
+It opens an owner card, and `land` waits for its approval. From then on,
+declining that finding or leaving it for a follow-up always needs
+`--owner`. Marking it `fixed` does not, because a fix is rechecked.
 
 After a fix, run `change review 42` again. Reviewers that finished an
 earlier round under the same approved text read only the diff since then
@@ -184,8 +186,8 @@ landing attempt. Intermediate rows such as `load`, `hint`, `review`,
 duplicate terminal row needs investigation. A confirmed merge has
 `action=land`, `outcome=merged` or `action=owner-override`,
 `outcome=approved` with the card and reason. Both carry the full 40-digit
-`merge_sha` and `attempts`: this run plus the earlier runs for any of its
-PRs that ended without a merge. A launch alone gives no merge receipt.
+`merge_sha` and `attempts`: every run started for any of its PRs, counted
+from the `change-land` rows, so a cancelled run counts too. A launch alone gives no merge receipt.
 
 Investigate any readback mismatch or missed seeded fault immediately.
 Change course if the receipts average more than two attempts per merge

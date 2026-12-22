@@ -1,5 +1,6 @@
 // Manual T3 workflow, started by `change review <pr>`. Every configured reviewer reads one exact PR head and the
 // answers go in the review record. land later checks that the record is complete. See CONTRACT.md.
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { appendAction } from "../../.local/share/agent-harness/change/actionlog.ts";
 import { intentBody } from "../../.local/share/agent-harness/change/intent.ts";
@@ -24,11 +25,7 @@ const Answer = Schema.Struct({
   rows: RowList, fits: Schema.Boolean, fitsReason: Schema.String,
 });
 
-function keysOf(job: Job, item: Loaded): string[] {
-  return job.kind === "full" ? lineKeys(item.intent) : job.fixed.map(finding => finding.id);
-}
-
-function brief(p: Payload, item: Loaded, job: Job, principles: string, hints: string[]): string {
+function brief(p: Payload, item: Loaded, job: Job, all: string[], principles: string, hints: string[]): string {
   const git = "git -C " + JSON.stringify(p.projectPath);
   const { lines, exclusions } = item.intent;
   const wrong = "Each finding has: key (the line it breaks, or \"none\"), where (file:line), breaks (one plain sentence a user would understand), " +
@@ -58,7 +55,7 @@ function brief(p: Payload, item: Loaded, job: Job, principles: string, hints: st
     "", "What the owner approved:",
     ...lines.map((line, i) => "line-" + (i + 1) + ": " + line),
     ...exclusions.map((line, i) => "exclusion-" + (i + 1) + ": " + line),
-    "principle-1 to principle-16: the numbered sections of " + principles,
+    all.filter(key => key.startsWith("principle-")).join(", ") + ": the numbered sections of " + principles,
     "", ...asked,
     ...(job.kind === "full" && hints.length ? ["", "Hints from a small model. They may be wrong.", ...hints] : []),
   ].join("\n");
@@ -104,6 +101,7 @@ workflow("review", {
     const start = Date.now();
     const { pins, base } = await io.pinAll([p.pr]);
     const item = await io.load(pins[0], base);
+    const all = lineKeys(item.intent, fs.readFileSync(principles, "utf8"));
     let record = newRound(readRecord(p.repo, p.pr) ?? { repo: p.repo, pr: p.pr, rounds: [], findings: [], marks: {} },
       { head: item.head, fork: item.fork, intent: item.intent.sha256, run: run.id });
     const round = record.rounds.length;
@@ -121,10 +119,10 @@ workflow("review", {
       } else jobs.push({ seat, kind: since ? "fixes" : "full", from, fixed, before });
     }
     saveRecord(record);
-    return { item, round, jobs, start };
+    return { item, round, jobs, start, all };
   });
   if (opened.reason) return yield* end(Date.now(), () => ({ outcome: "refused", summary: opened.reason! }));
-  const { item, round, start }: { item: Loaded; round: number; start: number } = opened.value;
+  const { item, round, start, all }: { item: Loaded; round: number; start: number; all: string[] } = opened.value;
   const jobs: Job[] = opened.value.jobs;
 
   let hints: string[] = [];
@@ -165,10 +163,10 @@ workflow("review", {
   yield* Effect.all(jobs.map(job => Effect.gen(function* () {
     const { seat } = job;
     const name = "review-" + seat.name;
-    const keys = keysOf(job, item);
+    const keys = job.kind === "full" ? all : job.fixed.map(finding => finding.id);
     const missing = (rows: { key: string; checked: string }[]) => keys.filter(key => !rows.some(row => row.key === key && row.checked.trim()));
     const answer = yield* agent.try(name, { project: p.project, interactionMode: "plan", model: modelOf(seat),
-      title: "Review " + p.repo + "#" + p.pr + " " + seat.name, brief: brief(p, item, job, principles, hints), returns: Answer, timeout: "20 minutes" });
+      title: "Review " + p.repo + "#" + p.pr + " " + seat.name, brief: brief(p, item, job, all, principles, hints), returns: Answer, timeout: "20 minutes" });
     const ran = yield* attempt("check-" + seat.name, "review", () => observed(answer, name, seat));
     if (ran.reason) return;
     // T3 continuations inherit the project, the model and plan mode.
