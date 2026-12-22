@@ -158,6 +158,12 @@ class LastLine(unittest.TestCase):
         self.assertEqual(K.no_result("no place\nmore", False), "NEVER RAN (neither a pass nor a fail): no place")
         self.assertEqual(K.no_result("interrupted (SIGTERM)", True), "NO RESULT (neither a pass nor a fail): interrupted (SIGTERM)")
 
+    def test_a_test_that_was_stopped_here_first_says_both(self):
+        """It got no place on the cluster, and it did run here for a while: both are true. Once a pod was given it, that is what counts."""
+        self.assertEqual(K.no_result("quota not available\nmore", False, ran_here=True), "NEVER RAN on the cluster (neither a pass nor a fail): it got no place there; "
+                         "before that it ran here until its minute was up and was stopped, which is no result: quota not available")
+        self.assertEqual(K.no_result("interrupted (SIGTERM)", True, ran_here=True), "NO RESULT (neither a pass nor a fail): interrupted (SIGTERM)")
+
     def test_a_lost_answer_does_not_say_when_the_test_ended(self):
         """The test can have finished: only its answer is missing."""
         self.assertEqual(K.no_result("lost the pod before CMD finished (kubectl exit 255)", True, True),
@@ -357,15 +363,14 @@ class Command(unittest.TestCase):
         self.assertEqual(out, "")
         self.assertEqual(self.here(), [], "nothing falls back to this computer")
 
-    def test_a_test_stopped_here_that_gets_no_place_does_not_say_never_ran(self):
-        """It ran here in part before it was moved, so NEVER RAN would be false."""
+    def test_a_test_stopped_here_that_gets_no_place_says_both(self):
+        """It never ran on the cluster, and it ran here in part."""
         self.limit = 2
         (self.fake / "quota-full").write_text("12")
         code, out, err = self.ask("tests/slow/test_s.py", "C.test_slow", FAKE_QUOTA_CPU="12")
         self.assertEqual((code, out), (69, ""), err)
         self.assertIn("not done after 2 s here, so it was stopped", err)
-        self.assertRegex(self.last(err), r"^kgate: NO RESULT \(neither a pass nor a fail\): quota not available ")
-        self.assertNotIn("NEVER RAN", err)
+        self.assertRegex(self.last(err), r"^kgate: NEVER RAN on the cluster \(neither a pass nor a fail\): it got no place there; .* it ran here .* was stopped, .*: quota not available ")
         self.assertNothingLeft()
 
     def test_without_cluster_settings_it_runs_here_with_no_limit(self):
