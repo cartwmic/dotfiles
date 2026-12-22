@@ -107,6 +107,11 @@ def parse_since(text, now):
     )
 
 
+def in_window(when, cutoff=None, until=None):
+    """Half-open: cutoff <= when < until, so one digest's end can be the next one's start. A bound of None is open."""
+    return (cutoff is None or when >= cutoff) and (until is None or when < until)
+
+
 def span(delta):
     seconds = max(0, int(delta.total_seconds()))
     if seconds < 3600:
@@ -259,8 +264,8 @@ def parse_unsent_fyis(state_md_text):
     return items
 
 
-def parse_actions_lines(lines, cutoff=None, *, include_refusals=True):
-    """Count the newest valid result per (run, change_id, action).
+def parse_actions_lines(lines, cutoff=None, *, include_refusals=True, until=None):
+    """Count the newest valid result per (run, change_id, action), ignoring results at or after `until`.
 
     Without either identifier, deduplicate only matching receipt details.
     A merge wins a tie with a refusal. Both modes count refusals in the window.
@@ -281,7 +286,8 @@ def parse_actions_lines(lines, cutoff=None, *, include_refusals=True):
                 or (action == "owner-override" and outcome == "approved")):
             continue
         ts = parse_time(row.get("ts"))
-        if ts is None or (not include_refusals and cutoff is not None and ts < cutoff):
+        # `until` applies before the newest result is picked: a later one must not hide the one that belongs to this window.
+        if ts is None or not in_window(ts, None if include_refusals else cutoff, until):
             continue
         run, change = str(row.get("run") or ""), str(row.get("change_id") or "")
         prs = row.get("prs")
@@ -304,7 +310,7 @@ def parse_actions_lines(lines, cutoff=None, *, include_refusals=True):
     # Replay chronologically, clearing a refusal when a merge has the same timestamp.
     for rec in sorted(terminal.values(), key=lambda r: (r["dt"], r["outcome"] != "refused")):
         is_refusal = rec["outcome"] == "refused"
-        if cutoff is None or rec["dt"] >= cutoff:
+        if in_window(rec["dt"], cutoff):
             (refused if is_refusal else merged).append(rec)
         if include_refusals:
             for pr in rec["prs"]:
@@ -325,8 +331,8 @@ def may_hold_alert(line):
             and any(outcome.lower() in ALERT_OUTCOMES for outcome in OUTCOME_FIELD.findall(line)))
 
 
-def parse_workflow_alerts(lines, cutoff=None):
-    """Extract explicit watchdog/steward alert outcomes since cutoff (no substring heuristics)."""
+def parse_workflow_alerts(lines, cutoff=None, until=None):
+    """Extract explicit watchdog/steward alert outcomes in the window (no substring heuristics)."""
     alerts = []
     for line in lines:
         if not isinstance(line, str) or not may_hold_alert(line):
@@ -342,7 +348,7 @@ def parse_workflow_alerts(lines, cutoff=None):
             continue
         ts = row.get("utc") or row.get("ts")
         dt = parse_time(ts)
-        if dt is None or (cutoff is not None and dt < cutoff):
+        if dt is None or not in_window(dt, cutoff, until):
             continue
         outcome = str(row.get("outcome") or "").lower()
         if outcome not in ALERT_OUTCOMES:
@@ -569,9 +575,10 @@ def _thread_dict(thread_id, title, created_at, updated_at, payload, workspace_ro
 
 def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_ids=frozenset(), include_open=True,
                     include_messages=True, include_parked_messages=True, include_runs=True, include_decisions=True,
-                    connect=connect_ro):
+                    until=None, connect=connect_ro):
     """Read leads, workflows, questions and decisions from statev2.sqlite in read-only mode.
 
+    Closed leads and ended runs are those with cutoff <= time < until; without `until` there is no upper bound.
     Only open leads and runs require project data and thread links.
     A missing table used by the requested subsets raises sqlite3.OperationalError
     even when there are no rows.
@@ -641,7 +648,7 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
         ingest(settled_rows, closed_leads, False)
 
         # Double-filter settled leads using exact UTC datetime comparison (handles fractional seconds / offsets).
-        closed_leads = [t for t in closed_leads if (dt := parse_time(t.get("settledAt"))) is not None and dt >= cutoff]
+        closed_leads = [t for t in closed_leads if (dt := parse_time(t.get("settledAt"))) is not None and in_window(dt, cutoff, until)]
 
         active_runs = []
         changes_ended = []
@@ -674,7 +681,7 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                 (cutoff_iso,),
             ).fetchall():
                 ended_dt = parse_time(ended_at)
-                if ended_dt is None or ended_dt < cutoff:
+                if ended_dt is None or not in_window(ended_dt, cutoff, until):
                     continue
                 changes_ended.append({
                     "runId": rid, "workflow": wf, "title": title or rid, "status": status,
@@ -736,7 +743,7 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                 (cutoff_iso,),
             ).fetchall():
                 ended_dt = parse_time(ended_at)
-                if ended_dt is None or ended_dt < cutoff:
+                if ended_dt is None or not in_window(ended_dt, cutoff, until):
                     continue
                 res = normalize_workflow_result(result_json) or {}
                 key, outcome, choice = res.get("key"), res.get("outcome"), res.get("choice")
@@ -781,23 +788,23 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
         con.close()
 
 
-def read_actions(actions_path, cutoff=None, *, include_refusals=True):
+def read_actions(actions_path, cutoff=None, *, include_refusals=True, until=None):
     """Scan all receipts because in-window results can arrive out of order."""
     path = Path(actions_path)
     try:
         with path.open(encoding="utf-8") as lines:
-            return parse_actions_lines(lines, cutoff, include_refusals=include_refusals), None
+            return parse_actions_lines(lines, cutoff, include_refusals=include_refusals, until=until), None
     except FileNotFoundError:
         return parse_actions_lines([]), None
     except (OSError, UnicodeDecodeError) as error:
         return parse_actions_lines([]), "actions.jsonl: %s" % error
 
 
-def read_workflow_alerts(workflows_path, cutoff=None):
+def read_workflow_alerts(workflows_path, cutoff=None, until=None):
     """Scan all workflow records because alerts can arrive out of order."""
     try:
         with Path(workflows_path).open(encoding="utf-8") as lines:
-            return parse_workflow_alerts(lines, cutoff), None
+            return parse_workflow_alerts(lines, cutoff, until), None
     except FileNotFoundError:
         return [], None
     except (OSError, UnicodeDecodeError) as error:
@@ -812,8 +819,9 @@ def read_state_fyis(state_md_path):
     path = Path(state_md_path)
     try:
         with path.open(encoding="utf-8") as handle:
-            stat_res = os.fstat(handle.fileno())
             text = handle.read()
+            # After the read, so a change made during it counts as later than the text, never as part of an older file.
+            stat_res = os.fstat(handle.fileno())
     except FileNotFoundError:
         return {"fyis": [], "mtime": None, "error": None, "heading_found": True}
     except (OSError, UnicodeDecodeError) as error:

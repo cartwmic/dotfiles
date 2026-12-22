@@ -55,6 +55,13 @@ class FleetSourcesPure(unittest.TestCase):
         with self.assertRaises(ValueError):
             fs.parse_since(raw, NOW)
 
+    def test_a_window_holds_its_start_and_leaves_its_end_to_the_next_one(self):
+        tick = datetime.timedelta(microseconds=1)
+        start = NOW - datetime.timedelta(hours=1)
+        self.assertEqual([fs.in_window(when, start, NOW) for when in (start - tick, start, NOW - tick, NOW)], [False, True, True, False])
+        self.assertTrue(fs.in_window(NOW, start))
+        self.assertTrue(fs.in_window(start, until=NOW))
+
     def test_is_lead_thread_is_purely_structural_and_filters_non_leads(self):
         ok = {"createdBy": "agent", "lineage": {"parentThreadId": None}}
         for tid in ("mcp:launch:ag", "mcp:codex-1", "thread:deadbeef", "thread:s1234"):
@@ -738,6 +745,65 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(followup.returncode, 0, followup.stderr)
         self.assertEqual(followup.stdout, f"Nothing new since {header_ts}.\n")
 
+    def digest_chain(self, env):
+        """Three digests, minutes apart. Each starts at the header time of the one before, as Main does."""
+        since, printed = "24h", []
+        for now in (NOW_ISO, "2026-12-20T14:05:00Z", "2026-12-20T14:10:00Z"):
+            result = inproc.run_script(DIGEST, "--since", since, env=dict(env, COORDINATOR_DIGEST_NOW=now), isolated=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            printed.append(result.stdout)
+            if result.stdout.startswith("**Digest since"):
+                since = result.stdout.splitlines()[0].split("(")[1].rstrip(")")
+        return printed
+
+    def test_a_record_stamped_at_or_after_the_header_time_is_shown_once_by_the_next_digest(self):
+        folder = self.tmp / "boundary"
+        ops = folder / "agent-ops"
+        ops.mkdir(parents=True)
+        just_after = "2026-12-20T14:00:50.000001Z"
+        con = make_db(folder / "statev2.sqlite")
+        alerts, once_by_the_next = [], []
+        receipt = dict(action="land", stage="result", repo="o/r")
+        receipts = [dict(receipt, ts="2026-12-20T14:00:00Z", outcome="merged", change_id="before", prs=[70]),
+                    # One run refused inside the first window and merged at its end: each digest shows its own half.
+                    dict(receipt, ts="2026-12-20T14:00:00Z", outcome="refused", run="retried", prs=[79]),
+                    dict(receipt, ts=NOW_ISO, outcome="merged", run="retried", prs=[79])]
+        for n, stamp in ((1, NOW_ISO), (2, just_after)):
+            receipts += [dict(receipt, ts=stamp, outcome="merged", change_id=f"m{n}", prs=[80 + n]),
+                         dict(receipt, ts=stamp, outcome="refused", change_id=f"r{n}", prs=[90 + n])]
+            alerts.append(dict(utc=stamp, workflow="watchdog-hourly", outcome="alerted", detail=f"fault {n}"))
+            add_thread(con, f"closed-{n}", "p-hq", f"Finished {n}", "codex", stamp, settled_at=stamp)
+            add_workflow(con, f"decided-{n}", "decision", "Question", "completed", "2026-12-20T13:00:00Z",
+                         result={"key": f"key-{n}", "outcome": "answered", "choice": "yes"}, ended_at=stamp)
+            once_by_the_next += [f"pull/{80 + n})", f"refused o/r #{90 + n}", f"fault {n}", f"- Finished {n}", f"key-{n} → yes"]
+        con.commit()
+        con.close()
+        (folder / "actions.jsonl").write_text("".join(json.dumps(row) + "\n" for row in receipts), encoding="utf-8")
+        (ops / "workflows.jsonl").write_text("".join(json.dumps(row) + "\n" for row in alerts), encoding="utf-8")
+
+        printed = self.digest_chain(dict(self.env, XDG_STATE_HOME=str(folder), COORDINATOR_DIGEST_DB=str(folder / "statev2.sqlite"),
+                                         COORDINATOR_DIGEST_COORDINATOR_DIR=str(folder)))
+        expected = {"pull/70)": [1, 0, 0], "refused o/r #79": [1, 0, 0], "pull/79)": [0, 1, 0],
+                    **{text: [0, 1, 0] for text in once_by_the_next}}
+        self.assertEqual({text: [out.count(text) for out in printed] for text in expected}, expected)
+        self.assertEqual(printed[2], "Nothing new since 2026-12-20T14:05:00.000000Z.\n")
+
+    def test_notes_changed_at_or_after_the_header_time_belong_to_the_next_digest(self):
+        at = int(NOW.timestamp()) * 1_000_000_000
+        note, no_heading = "## Unsent FYIs\n- Boundary note\n", "# State\n- Boundary note\n"
+        for name, text, ns, shown in (("at", note, at, "Boundary note"), ("just after", note, at + 1000, "Boundary note"),
+                                      ("rounded up to it", note, at - 100, "Boundary note"), ("no heading", no_heading, at, "Coordinator notes: not read.")):
+            with self.subTest(name=name):
+                self.state_md.write_text(text, encoding="utf-8")
+                os.utime(self.state_md, ns=(ns, ns))
+                printed = self.digest_chain(self.env)
+                self.assertEqual([out.count(shown) for out in printed[:2]], [0, 1])
+                rows = [json.loads(line) for line in (self.ops / "decision-cli.jsonl").read_text(encoding="utf-8").splitlines()[-3:]]
+                read = 0 if text == no_heading else 1
+                self.assertEqual([(r["counts"]["fyis_read"], r["counts"]["fyis_displayed"]) for r in rows[:2]], [(read, 0), (read, read)])
+                if read:
+                    self.assertEqual(printed[2], "Nothing new since 2026-12-20T14:05:00.000000Z.\n")
+
     def test_fleet_view_fails_closed_on_missing_default_db(self):
         empty_home = self.tmp / "empty-home"
         empty_home.mkdir()
@@ -756,7 +822,7 @@ class EndToEnd(unittest.TestCase):
         add_thread(con, "closed", "p-hq", "Finished", "codex", NOW_ISO, settled_at=NOW_ISO)
         con.commit()
         con.close()
-        env = dict(self.env, COORDINATOR_DIGEST_DB=str(db))
+        env = dict(self.env, COORDINATOR_DIGEST_DB=str(db), COORDINATOR_DIGEST_NOW="2026-12-20T14:00:51Z")
         digest = inproc.run_script(DIGEST, env=env, isolated=False)
         self.assertEqual(digest.returncode, 0, digest.stderr)
         self.assertIn("**Closed leads (1)**\n- Finished", digest.stdout)

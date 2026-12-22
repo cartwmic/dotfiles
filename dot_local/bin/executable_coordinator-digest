@@ -8,6 +8,10 @@ It reads T3's statev2.sqlite strictly read-only, coordinator/actions.jsonl, agen
 and coordinator-workspace/STATE.md (annotated with mtime/age and marked unverified). When nothing
 new happened in the window it prints `Nothing new since <since>.` and exits 0.
 
+The window is half-open: since <= time < the time in the header. Passing that header time back as --since shows each
+record once. This holds for receipts, closed leads, decisions and alerts. STATE.md counts by its modification time: one
+changed at or after the header time belongs to the next digest.
+
 --since defaults to "24 hours ago". Deterministic mode accepts ISO-8601, short durations
 (30m, 24h, 7d), relative phrases ("24 hours ago"), and "yesterday [HH:MM]".
 Only deterministic mode validates --since and exits 64 for invalid values.
@@ -32,7 +36,7 @@ and duration_ms. LLM mode records t3_exit and t3_reply (status only). Determinis
                   both null without mtime
   state_heading_found   false when STATE.md was read and has no "## Unsent FYIs" heading
   quiet           true for the single "Nothing new" line, false for a full digest, null on error
-A quiet digest or failed read displays no FYIs. No digest text is logged or FYI acknowledged.
+A quiet digest, a failed read, or a STATE.md changed at or after the header time displays no FYIs. No digest text is logged or FYI acknowledged.
 """
 import argparse
 import datetime
@@ -187,7 +191,7 @@ def do_deterministic_digest(call, args, fs, now, cutoff):
             db_res = fs.read_threads_db(
                 t3_db, now, cutoff,
                 coordinator_id=cid, steward_ids=stewards,
-                include_open=False, include_messages=False, include_runs=False, include_decisions=True,
+                include_open=False, include_messages=False, include_runs=False, include_decisions=True, until=now,
             )
             closed_leads = db_res["closed_leads"]
             decisions = db_res["decisions_ended"]
@@ -196,19 +200,21 @@ def do_deterministic_digest(call, args, fs, now, cutoff):
     else:
         source_errors.append("statev2.sqlite missing: %s" % t3_db)
 
-    actions, actions_err = fs.read_actions(fs.coordinator_dir("COORDINATOR_DIGEST_COORDINATOR_DIR") / "actions.jsonl", cutoff, include_refusals=False)
+    actions, actions_err = fs.read_actions(fs.coordinator_dir("COORDINATOR_DIGEST_COORDINATOR_DIR") / "actions.jsonl", cutoff, include_refusals=False, until=now)
     if actions_err:
         source_errors.append(actions_err)
-    alerts, alerts_err = fs.read_workflow_alerts(ops / "workflows.jsonl", cutoff)
+    alerts, alerts_err = fs.read_workflow_alerts(ops / "workflows.jsonl", cutoff, now)
     if alerts_err:
         source_errors.append(alerts_err)
     state_info = fs.read_state_fyis(state_md_path(fs))
     if state_info["error"]:
         source_errors.append("STATE.md: %s" % state_info["error"])
+    mtime_dt, state_age_seconds, state_older = fs.state_freshness(state_info["mtime"], cutoff, now)
+    notes_due = mtime_dt is None or fs.in_window(mtime_dt, until=now)
 
     digest = dict(landed=actions["merged"], refused=actions["refused"], closed_leads=closed_leads,
-                  decisions=decisions, alerts=alerts, fyis=state_info["fyis"], state_mtime=state_info["mtime"],
-                  heading_found=state_info["heading_found"])
+                  decisions=decisions, alerts=alerts, fyis=state_info["fyis"] if notes_due else [], state_mtime=state_info["mtime"],
+                  heading_found=state_info["heading_found"] or not notes_due)
     quiet = None if source_errors else fs.digest_is_quiet(cutoff, now, **digest)
     notes = [f["id"] for f in state_info["fyis"]]
     ids = {
@@ -220,9 +226,8 @@ def do_deterministic_digest(call, args, fs, now, cutoff):
         "alerts": [{"ts": a["ts"], "workflow": a["workflow"], "action": a["action"], "outcome": a["outcome"]}
                    for a in alerts],
         "fyis_read": notes,
-        "fyis_displayed": notes if quiet is False else [],
+        "fyis_displayed": notes if quiet is False and notes_due else [],
     }
-    mtime_dt, state_age_seconds, state_older = fs.state_freshness(state_info["mtime"], cutoff, now)
     call.rec.update(
         source_errors=source_errors,
         counts={key: len(values) for key, values in ids.items()},
