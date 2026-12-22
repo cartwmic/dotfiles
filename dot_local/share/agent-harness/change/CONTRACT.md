@@ -23,7 +23,12 @@ fields in order as compact UTF-8 JSON with SHA-256.
 | `exclusions` | One string per exclusion, or `[]` |
 | `plane` | `Plane: PROJ-N` |
 | `design` | `design: reviewed <id>` or `design: skipped <one reversible sentence>` |
+| `examples` | A few plain sentences on what the owner will be able to do. Each one becomes a test |
 | `exceptions` | Any of `spend`, `protected-paths`, `one-way-door`, `work-machine`, or `[]` |
+
+`examples` is hashed last and only when present, so an intent approved before
+the field existed keeps its hash. `change intent` refuses a new or edited
+intent without it. `change brief` prints the examples first.
 
 The file gains `sha256` and, with `--ask`, `card` (the decision run ID). No vouch round
 rewrites the owner's words. The card shows the exact record. The owner can
@@ -43,6 +48,31 @@ reviewer's requested model against the seat and its executed model against
 the completed T3 provider turn. A missing execution record blocks review.
 The owner and reviewer check fidelity to the original request and any
 undeclared exceptions.
+
+## Closing out
+
+When the last PR for an intent is live, run `change closeout intent.json` from
+the repository checkout. The first run writes `closeout.json`. Fill it in and
+run the command again.
+
+| Field | Required value |
+| --- | --- |
+| `ask` | Each thing the owner asked for, as `words` copied from the owner's own messages |
+| `lines`, `examples` | Prefilled from the intent, in order |
+| `test` | For each example shown working, `path::name` of its test on `origin/main` |
+| `proof` or `not_done` | On every row, exactly one: what was seen working, or why it was not done and where it went |
+| `friction` | One line on what slowed the work, or `none` |
+
+The command refuses a gap and a second closeout of the same intent. It prints
+the report, keeps the record under `coordinator/closeouts/<sha256>.json` and
+sends the friction line to `agent-report`, the one log every repository
+shares (`agent-harness/agent-reports.jsonl`, stage `closeout`). It checks that
+nothing is missing. Whether a proof is true is for the lead and the owner.
+
+An ask the owner finds dropped is logged with
+`agent-report <Plane key> dropped-ask owner "<words>"`. One such row is the
+signal to change course. Count them with
+`jq -s 'map(select(.stage == "dropped-ask")) | length'` on that log.
 
 ## Landing and review
 

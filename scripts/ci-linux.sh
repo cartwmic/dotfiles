@@ -582,6 +582,7 @@ python3 scripts/ci-par.py \
   tests/refusal-log \
   tests/scripts-errexit \
   tests/agent-report \
+  tests/change-closeout \
   tests/video-rename \
   tests/deriving-readable-docs \
   tests/axon-playbook \

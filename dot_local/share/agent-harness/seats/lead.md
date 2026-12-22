@@ -7,6 +7,8 @@ Own one workstream end-to-end inside T3 Code: scope intent, delegate parallel wo
 
 ## Standing Rules
 - Preserve user intent (explicits, implicits, ideas, corrections) across the whole stream.
+- Start each brief with the `examples` from `change brief`: plain sentences on what the owner will be able to do. Write a test for each one.
+- When the last PR for an intent is live, reread the owner's own messages and run `change closeout <intent file>`. Send its report up, including everything not done.
 - Follow “Parallel work” in `profile-personal.md` and run independent steps in parallel; use `run-and-wake` for long jobs and `kgate` for heavy suites.
 - Never claim "done" or cite capabilities without checking a real source; prove changes from the outside on real running software.
 - Publish reviewable designs, audits, and outcome maps only on shartifacts (`shartifact-publish --title <title> --sign-off FILE` or the shartifacts MCP tool); Plane is Work Items & Boards only. Never ask Michael to review local markdown files.

@@ -9,6 +9,8 @@ export type Intent = {
   plane: string;
   design: string;
   exceptions: string[];
+  /** What the owner will be able to do. Absent only on intents approved before the field existed. */
+  examples?: string[];
 };
 export type RecordFile = Intent & { sha256: string; card: string };
 export type Card = {
@@ -28,7 +30,7 @@ export function requireText(value: unknown, field: string): asserts value is str
 }
 
 export function intentBody(input: Intent): string {
-  const { repo, source, lines, exclusions, plane, design, exceptions } = input;
+  const { repo, source, lines, exclusions, plane, design, exceptions, examples } = input;
   requireText(repo, "owner/repo");
   if (!/^[\w-]+\/[\w.-]+$/.test(repo) || /\/\.{1,2}$/.test(repo)) throw Error("Expected owner/repo");
   requireText(source, "owner ask or message ID");
@@ -51,7 +53,12 @@ export function intentBody(input: Intent): string {
     !["spend", "protected-paths", "one-way-door", "work-machine"].includes(v))) {
     throw Error("Declare authorization exceptions, [] for none");
   }
-  return JSON.stringify({ repo, source, lines, exclusions, plane, design, exceptions });
+  if (examples !== undefined) {
+    if (!Array.isArray(examples) || !examples.length) throw Error("List examples: plain sentences on what the owner will be able to do");
+    examples.forEach(example => requireText(example, "one plain sentence per example"));
+  }
+  // JSON.stringify drops an undefined field, so an intent without examples keeps its hash.
+  return JSON.stringify({ repo, source, lines, exclusions, plane, design, exceptions, examples });
 }
 
 export function hashIntent(input: Intent): string {

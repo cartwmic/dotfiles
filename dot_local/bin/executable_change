@@ -7,6 +7,7 @@ const { randomUUID } = require("node:crypto");
 const root = path.resolve(__dirname, "../share/agent-harness");
 const { appendAction, validateAction } = require(root + "/change/actionlog.ts");
 const { authorize, hashIntent, question, verifyIntent } = require(root + "/change/intent.ts");
+const { checkCloseout, closeoutTemplate } = require(root + "/change/closeout.ts");
 const { overrideTarget } = require(root + "/change/override.ts");
 const state = path.join(process.env.XDG_STATE_HOME || path.join(require("node:os").homedir(), ".local/state"), "coordinator");
 const [command, arg, ...rest] = process.argv.slice(2);
@@ -25,8 +26,35 @@ function workflow(name, key, payload) {
   if (!id) throw Error("T3 did not return a run ID");
   return id;
 }
-function write(file, record) {
-  fs.writeFileSync(file, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
+function write(file, record, flag = "w") {
+  fs.writeFileSync(file, JSON.stringify(record, null, 2) + "\n", { mode: 0o600, flag });
+}
+function onMain(file, name) {
+  try { return execFileSync("git", ["show", "origin/main:" + file], { encoding: "utf8", stdio: "pipe", maxBuffer: 1 << 26 }).includes(name); }
+  catch { return false; }
+}
+/** One closeout per intent: check it, keep it, then put its friction in the log every repository shares. */
+function closeout(record) {
+  const file = "closeout.json";
+  if (!fs.existsSync(file)) {
+    write(file, closeoutTemplate(record));
+    console.log("Source: " + record.source + "\nReread the owner's own messages, not a summary. Fill " + file + " and run the command again.");
+    return { template: true, sha256: record.sha256 };
+  }
+  const input = JSON.parse(fs.readFileSync(file, "utf8"));
+  const { notDone, report } = checkCloseout(record, input, onMain);
+  const dir = path.join(state, "closeouts");
+  const saved = path.join(dir, record.sha256 + ".json");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (fs.existsSync(saved)) throw Error("This intent is already closed out: " + saved);
+  write(saved, input, "wx");
+  const friction = input.friction.trim();
+  if (friction.toLowerCase() !== "none") {
+    try { run(path.join(__dirname, "agent-report"), record.sha256, "closeout", process.env.COORDINATOR_SEAT || "lead", record.repo + ": " + friction); }
+    catch (err) { fs.unlinkSync(saved); throw err; }
+  }
+  console.log([...report, "Not done: " + notDone].join("\n"));
+  return { sha256: record.sha256, not_done: notDone };
 }
 function launch() {
   const repo = run("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner");
@@ -65,12 +93,13 @@ function main() {
   if (command === "intent") {
     if (rest.length && (rest.length !== 1 || rest[0] !== "--ask")) throw Error("Use change intent [file] [--ask]");
     if (!fs.existsSync(file)) {
-      write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [] });
-      console.log("Fill " + file + " with the verbatim owner lines. Run change intent " + file + " (add --ask for shared work).");
+      write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [], examples: [""] });
+      console.log("Fill " + file + " with the verbatim owner lines and, in examples, a few plain sentences on what the owner will be able to do. Run change intent " + file + " (add --ask for shared work).");
       return { template: true };
     }
     const record = JSON.parse(fs.readFileSync(file, "utf8"));
     const sha256 = hashIntent(record);
+    if (!record.examples && record.sha256 !== sha256) throw Error("Add examples: a few plain sentences on what the owner will be able to do");
     if (record.sha256 !== sha256) record.card = "";
     record.sha256 = sha256;
     if (rest.length) {
@@ -81,7 +110,7 @@ function main() {
     console.log("Intent: " + sha256 + (record.card ? "\nCard: " + record.card : ""));
     return { sha256 };
   }
-  if (!["brief", "verify-intent"].includes(command) || rest.length) throw Error("Use change intent, brief, verify-intent <file> or replay <id>");
+  if (!["brief", "verify-intent", "closeout"].includes(command) || rest.length) throw Error("Use change intent, brief, verify-intent, closeout <file> or replay <id>");
   const record = JSON.parse(fs.readFileSync(file, "utf8"));
   verifyIntent(record);
   const { loadBars, resolveBarWithPaths } = require(root + "/seats/load-bars.ts");
@@ -94,8 +123,10 @@ function main() {
   const dir = path.join(state, "intents");
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   write(path.join(dir, record.sha256 + ".json"), record);
+  if (command === "closeout") return closeout(record);
   if (command === "brief") {
-    console.log([...record.lines, "Exclusions", ...record.exclusions, record.design,
+    const examples = record.examples ? ["What the owner will be able to do. Write a test for each sentence:", ...record.examples, "Owner lines"] : [];
+    console.log([...examples, ...record.lines, "Exclusions", ...record.exclusions, record.design,
       "Run git diff --check and run-and-wake -- kgate -- scripts/test-changed.",
       "land checks unread comments twice, independent review of every line, exclusion, principle and hunk, semantic composition and full CI.",
       "Include these lines in the PR body and replace the builder placeholder with your model ID.",
@@ -113,4 +144,4 @@ catch (err) {
   result = { outcome: "refused", reason };
 }
 appendAction({ ts: new Date().toISOString(), duration_ms: Date.now() - started, change_id,
-  action: "change-" + (["intent","brief","verify-intent","replay","land"].includes(command) ? command : "usage"), stage: "result", ...result });
+  action: "change-" + (["intent","brief","verify-intent","closeout","replay","land"].includes(command) ? command : "usage"), stage: "result", ...result });

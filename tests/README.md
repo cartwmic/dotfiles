@@ -63,6 +63,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/axon-playbook/` | Sync wiring for the private Axon agents playbook (work profile only). |
 | `tests/bash-default-timeout/` | Manual proof (`proof.py`) that the bash-default-timeout Pi extension stops a bash call that sets no timeout. |
 | `tests/browse-only/` | Every harness wiring replays the shared cases.json through its own rendered config. |
+| `tests/change-closeout/` | `change intent`, `brief` and `closeout`: the examples an intent must carry, and what a closeout refuses, reports and logs. |
 | `tests/chromium-wrapper/` | The managed ~/.local/bin/chromium wrapper (Pi launch_browser finds it on PATH). |
 | `tests/ci-coverage/` | `scripts/check-ci-coverage.py`: a test file CI neither runs nor names in `scripts/ci-not-run.txt` fails. |
 | `tests/ci-install-tool/` | `scripts/ci-install-tool.sh`, the CI tool installer. |
