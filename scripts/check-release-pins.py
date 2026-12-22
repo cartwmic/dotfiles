@@ -37,6 +37,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts/gh-wrapper-lib"))
+import gh_agent_header  # noqa: E402  (the agent-written header: only when an agent runs this, so never in CI)
+
 MISE_PATH = "dot_config/mise/config.toml"
 AGENT_KIT_PATH = "dot_local/share/agent-kit/package.json"
 DOTFILES = "cartwmic/dotfiles"
@@ -203,8 +206,11 @@ def sync_lag_issue(lagging):
         return "cannot read the open %s issues (%s)" % (LAG_LABEL, error)
     if not lagging:
         for issue in issues:
-            _out, error = gh("issue", "close", str(issue["number"]), "--repo", DOTFILES, "--comment",
-                             "Every pin matches its latest release.")
+            try:
+                note = gh_agent_header.note("Every pin matches its latest release.")
+            except (RuntimeError, OSError, subprocess.TimeoutExpired) as failure:
+                return "cannot close issue #%d (%s)" % (issue["number"], failure)
+            _out, error = gh("issue", "close", str(issue["number"]), "--repo", DOTFILES, "--comment", note)
             if error:
                 return "cannot close issue #%d (%s)" % (issue["number"], error)
             print("closed pin-lag issue #%d" % issue["number"])
