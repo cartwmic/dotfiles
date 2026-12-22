@@ -1,6 +1,9 @@
 // Direct tests of the alert flow and the adapters. cli_journey.test.ts covers the same code through the real command.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { HOUR } from '../../dot_local/share/quota-report/domain/evaluate.ts'
 import { iso, type Limits, type Row } from '../../dot_local/share/quota-report/domain/report.ts'
 import { alert, outcome, type State, type Target } from '../../dot_local/share/quota-report/usecases/alert.ts'
@@ -8,9 +11,16 @@ import { status } from '../../dot_local/share/quota-report/usecases/status.ts'
 import { scrubber } from '../../dot_local/share/quota-report/adapters/log.ts'
 import { normalize, readUsage } from '../../dot_local/share/quota-report/adapters/t3_usage.ts'
 import { notifier } from '../../dot_local/share/quota-report/adapters/t3_notify.ts'
+import { readRows } from '../../dot_local/share/quota-report/adapters/local_logs.ts'
+import { withState } from '../../dot_local/share/quota-report/adapters/state.ts'
 
 const now = Date.parse('2026-03-01T10:00:00Z')
 const same = <T>(value: T) => value
+function scratch(t: { after: (fn: () => void) => void }) {
+  const dir = mkdtempSync(join(tmpdir(), 'quota-report-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
 
 function limits(usedPercent: number, at = now, notices: string[] = []): Limits {
   const window = { id: 'week', usedPercent, checkedAt: iso(at), resetsAt: iso(now + 48 * HOUR) }
@@ -195,6 +205,49 @@ test('alerts reach running agents on the warned provider and nobody who is waiti
   assert.deepEqual(sends, [['thread', 'send', 'yes', 'hello']])
 
   const broken = notifier(() => Promise.reject(Error('down')), base, '', same)
-  assert.deepEqual((await broken.targets('codex')).map((t) => t.error), ['missing_coordinator', 'discovery_failed'])
+  assert.deepEqual(
+    (await broken.targets('codex')).map((t) => t.error),
+    ['missing_coordinator', 'discovery_failed', 'discovery_failed'],
+  )
   assert.equal(await broken.send('yes', 'hello'), false)
+})
+
+test('when the thread lookup fails, the standing threads are still warned unless one has a pending question', async (t) => {
+  const base = scratch(t)
+  // A directory in the database's place exists but cannot be opened.
+  mkdirSync(join(base, 'userdata/statev2.sqlite'), { recursive: true })
+  const pending: Record<string, unknown> = { coord: 0 }
+  const t3 = async (args: string[]) => {
+    assert.deepEqual([args[0], args[1]], ['thread', 'show'])
+    return JSON.stringify({ thread: { pendingRequestCount: pending[args[2]] ?? 1 } })
+  }
+  const targets = (driver: string) => notifier(t3, base, 'coord', same).targets(driver)
+  const [agents, coord, main] = await targets('codex')
+  assert.deepEqual(agents, { id: 'Agents', error: 'discovery_failed' })
+  assert.deepEqual(coord, { id: 'coord' })
+  assert.equal(main.error, 'waiting_for_input')
+  assert.equal((await targets('')).length, 2, 'no agents are missed when the provider is unknown')
+  pending.coord = 'unknown'
+  assert.equal((await targets(''))[0].error, 'discovery_failed', 'an unreadable count is not zero')
+})
+
+test('a row still being written is ignored, and a damaged row makes the log unavailable', (t) => {
+  const file = join(scratch(t), 'log.jsonl')
+  writeFileSync(file, '{"n":1}\n{"n":2}')
+  assert.deepEqual(readRows(file), [{ n: 1 }, { n: 2 }])
+  appendFileSync(file, '\n{"n":')
+  assert.deepEqual(readRows(file), [{ n: 1 }, { n: 2 }])
+  appendFileSync(file, '\n{"n":4}\n')
+  assert.equal(readRows(file), null)
+})
+
+test('a second alert run is refused while the first holds the state, and works after it', async (t) => {
+  const dir = join(scratch(t), 'state')
+  let entered = false
+  await withState(dir, now, same, async () => {
+    await assert.rejects(withState(dir, now, same, async () => void (entered = true)))
+  })
+  assert.equal(entered, false)
+  await withState(dir, now, same, async () => void (entered = true))
+  assert.equal(entered, true)
 })

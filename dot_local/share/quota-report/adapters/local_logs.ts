@@ -1,10 +1,23 @@
 import { readFileSync } from 'node:fs'
 import { object, type Row } from '../domain/report.ts'
 
+function complete(line: string) {
+  try {
+    JSON.parse(line)
+    return true
+  } catch {
+    return false
+  }
+}
+
 export function readRows(file: string, workflow?: string): Row[] | null {
   try {
     const rows: Row[] = []
-    for (const line of readFileSync(file, 'utf8').split('\n')) {
+    const lines = readFileSync(file, 'utf8').split('\n')
+    // Text after the last newline may be a row another process is still writing.
+    const tail = lines.pop()!
+    if (complete(tail)) lines.push(tail)
+    for (const line of lines) {
       if (!line.trim()) continue
       const row = JSON.parse(line)
       if (!object(row)) return null

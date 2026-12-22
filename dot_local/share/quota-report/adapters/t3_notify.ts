@@ -53,6 +53,18 @@ async function discover(t3: Client, base: string) {
   return rows(JSON.parse(raw.trim() || '[]'))
 }
 
+// Without the thread lookup, ask T3 about one standing thread, so it still hears
+// the warning unless it has a pending request.
+async function standing(t3: Client, id: string): Promise<Target> {
+  try {
+    const { thread } = JSON.parse(await t3(['thread', 'show', id, '--messages', '1', '--json']))
+    if (thread.pendingRequestCount === 0) return { id }
+    return { id, error: thread.pendingRequestCount > 0 ? 'waiting_for_input' : 'discovery_failed' }
+  } catch {
+    return { id, error: 'discovery_failed' }
+  }
+}
+
 export function notifier(
   t3: Client,
   base: string,
@@ -89,7 +101,8 @@ export function notifier(
           ...[...ids].map((id) => (pending.has(id) ? { id, error: 'waiting_for_input' } : { id })),
         ]
       } catch {
-        return [...errors, ...[...ids].map((id) => ({ id, error: 'discovery_failed' }))]
+        if (driver) errors.push({ id: 'Agents', error: 'discovery_failed' })
+        return [...errors, ...(await Promise.all([...ids].map((id) => standing(t3, id))))]
       }
     },
     async send(id: string, message: string) {
