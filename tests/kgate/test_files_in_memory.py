@@ -221,10 +221,20 @@ class Jobs(unittest.TestCase):
             self.profile(extra=old)
             done, rec = self.run_job("--", "true")
             self.assertEqual(done.returncode, 0, done.stdout)
-            self.assertEqual((rec["files_in_memory"], rec["files_on_disk"], rec["scratch_tmpfs"]), (K.DEFAULT_FILES, None, None), old)
+            self.assertEqual((rec["files_in_memory"], rec["files_on_disk"], rec["scratch_tmpfs"]), (K.standard_files(4), None, None), old)
             names = {m["name"] for m in self.pod()["volumeMounts"]}
             self.assertEqual((names & {"files", "scratch", "tmp"}), {"files"}, old)
-            self.assertIn("files: %s in memory\n" % K.DEFAULT_FILES, done.stdout)
+            self.assertIn("files: %s in memory\n" % K.standard_files(4), done.stdout)
+
+    def test_the_standard_size_is_3gi_for_each_slot_the_job_books(self):
+        self.assertEqual([(n, K.standard_files(n)) for n in (1, 2, 4, 5, 8, 12)], [(1, "3Gi"), (2, "3Gi"), (4, "3Gi"), (5, "6Gi"), (8, "6Gi"), (12, "9Gi")])
+        burst = "cpu_limit = 4\n"
+        for extra, flags, booked, size in (("", ("--cpu", "3"), 4, "3Gi"), ("", ("--cpu", "5"), 8, "6Gi"), ("", ("--cpu", "12"), 12, "9Gi"), (burst, ("--cpu", "2"), 2, "3Gi"),
+                                           (FILES, ("--cpu", "12"), 12, "3Gi")):   # the last one: the profile's own size wins
+            self.profile(extra=extra)
+            done, rec = self.run_job(*flags, "--", "true")
+            self.assertEqual((done.returncode, rec["cpu"], rec["files_in_memory"]), (0, booked, size), done.stdout)
+            self.assertIn("files: %s in memory\n" % size, done.stdout)
 
     def test_a_full_space_is_69_by_name_in_the_last_lines_when_cmd_failed(self):
         self.profile(extra=FILES)

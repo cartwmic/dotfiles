@@ -1685,7 +1685,7 @@ class Black(unittest.TestCase):
         self.assertIn({"name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": K.DEFAULT_SHM}}, spec["volumes"])
         c = spec["containers"][0]
         self.assertIn({"name": "shm", "mountPath": "/dev/shm"}, c["volumeMounts"])
-        on_top = K.plus_mem(K.plus_mem("1Gi", K.DEFAULT_SHM), K.DEFAULT_FILES)   # the profile's memory is 1Gi; the space for the job's files rides on top too
+        on_top = K.plus_mem(K.plus_mem("1Gi", K.DEFAULT_SHM), K.standard_files(4))   # the profile's memory is 1Gi; the space for the job's files rides on top too
         self.assertEqual(c["resources"]["requests"]["memory"], on_top)
         self.assertEqual(c["resources"]["limits"]["memory"], on_top)
 
@@ -1749,7 +1749,7 @@ class Black(unittest.TestCase):
         done = self.kgate("--image", DIGEST, "--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
         spec = self.pod_spec_sent()
-        self.assertIn({"name": "files", "emptyDir": {"medium": "Memory", "sizeLimit": K.DEFAULT_FILES}}, spec["volumes"])
+        self.assertIn({"name": "files", "emptyDir": {"medium": "Memory", "sizeLimit": K.standard_files(4)}}, spec["volumes"])
         res = spec["containers"][0]["resources"]
         self.assertEqual(res["limits"]["cpu"], res["requests"]["cpu"])
 
@@ -2144,7 +2144,7 @@ class Black(unittest.TestCase):
 
     def on_top(self, size, limit):
         """`size` plus what the pod adds on top of the profile's memory: the default /dev/shm and the space for the job's files. `limit` (the memory limit) makes no difference."""
-        return K.plus_mem(size, K.plus_mem(K.DEFAULT_FILES, K.DEFAULT_SHM))
+        return K.plus_mem(size, K.plus_mem(K.standard_files(4), K.DEFAULT_SHM))
 
     def pod_resources(self):
         manifest = next(c["manifest"] for c in self.calls() if "manifest" in c)

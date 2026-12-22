@@ -25,7 +25,7 @@ Contract
   memory_limit (optional: the limit, default equal to memory), ephemeral_storage (the disk request, default 4Gi; ephemeral_storage_limit optional, default 12Gi or the request if larger), cpu_limit (optional, at least cpu; the pod's CPU limit, default cpu: a pod never uses more than the slot it booked. Set, a homelab pod books exactly cpu and may use up to cpu_limit when the node has CPU free; the worker counts follow cpu_limit),
   workers_per_cpu (default 1: VITEST_MAX_WORKERS and CI_PAR_JOBS are the pod's CPUs times this), scratch_tmpfs (read only with files_on_disk or on a kubectl cluster; optional size, e.g. 256Mi: a memory-backed folder, TMPDIR points at it; counts toward the memory limit; unset with files_on_disk, a quarter of the limit between 256Mi and 1Gi is added on top of the memory; false: none),
   tmp_tmpfs (read in the same two cases; optional size, e.g. 2Gi: /tmp itself is memory-backed, for a suite that names /tmp in code; counts toward the memory limit),
-  files_in_memory (homelab, optional size, default 3Gi: one memory-backed space holds the work tree, the shared git folder, /tmp (TMPDIR) and /var/tmp, so the job's files are not written to the node's disk; its size is added to the pod's memory request and limit. A job that fills it is 69 and names it. scratch_tmpfs and tmp_tmpfs then do nothing),
+  files_in_memory (homelab, optional size, default 3Gi for each 4 CPUs booked: one memory-backed space holds the work tree, the shared git folder, /tmp (TMPDIR) and /var/tmp, so the job's files are not written to the node's disk; its size is added to the pod's memory request and limit. A job that fills it is 69 and names it. scratch_tmpfs and tmp_tmpfs then do nothing),
   files_on_disk (homelab, optional: the reason this job's files cannot be in memory; they are then on the node's disk, and scratch_tmpfs and tmp_tmpfs count again),
   shm (optional size, default 256Mi: /dev/shm is memory-backed at that size, not the container's 64 MiB; unlike the two above, its size is added to the pod's memory request and limit),
   priority_class (homelab, optional: kgate, kgate-first or kgate-main; env KGATE_PRIORITY_CLASS overrides it), the exact tool
@@ -696,11 +696,17 @@ def slot_cpu(cpu, service_cpu=0):
     return -(-total // SLOT_CPU) * SLOT_CPU - service_cpu
 
 
+def standard_files(cpu):
+    """files_in_memory of a homelab job whose profile sets neither it nor files_on_disk (or that has no profile). `cpu` is what the whole pod books. A job that books more slots does
+    more at once and writes more, and a machine then holds the same number of slots whichever jobs fill them. A part of a slot counts as one."""
+    return "%dGi" % (-(-cpu // SLOT_CPU) * FILES_GIB_PER_SLOT)
+
+
 SCRATCH_PATH = "/kgate-scratch"   # where a profile's scratch_tmpfs is mounted; TMPDIR points here
 TMP_PATH = "/tmp"                 # where a profile's tmp_tmpfs is mounted; TMPDIR stays unset
 VAR_TMP_PATH = "/var/tmp"         # in memory only with files_in_memory: the compile caches below are here
 SHM_PATH = "/dev/shm"             # where a profile's shm is mounted: the container default is 64 MiB, and tests that keep their scratch here fill it (ENOSPC)
-DEFAULT_FILES = "3Gi"             # files_in_memory of a homelab profile that sets neither it nor files_on_disk, and of a repo with no profile
+FILES_GIB_PER_SLOT = 3            # the space for a job's files, for each slot of CPUs it books (standard_files)
 DOCKER_DATA_ON_DISK = "images, layers and volumes are tens of GiB"   # why the docker sidecar's data root stays on disk while the job's own files are in memory
 DEFAULT_SHM = "256Mi"             # the /dev/shm size of a profile that sets no shm
 DEFAULT_SCRATCH_MIN, DEFAULT_SCRATCH_MAX = "256Mi", "1Gi"   # the TMPDIR folder of a profile that sets neither scratch_tmpfs nor tmp_tmpfs: a quarter of the memory limit, between these
@@ -2464,12 +2470,12 @@ class Job:
         mem_limit = o.mem_limit or prof["memory_limit"] or mem
         check_settings(image, cpu, mem, mem_limit)
         prof["scratch_extra"] = None
-        if not self.kcfg and not prof["files_on_disk"]:   # the homelab default. The space is /tmp and scratch too, so a profile's (or an old commit's) scratch_tmpfs and tmp_tmpfs have nothing left to do
-            prof["files_in_memory"] = prof["files_in_memory"] or DEFAULT_FILES
+        in_memory = not self.kcfg and not prof["files_on_disk"]   # the homelab default
+        if in_memory:   # the space is /tmp and scratch too, so a profile's (or an old commit's) scratch_tmpfs and tmp_tmpfs have nothing left to do
             prof["scratch_tmpfs"] = prof["tmp_tmpfs"] = None
         if prof["scratch_tmpfs"] is False:   # scratch_tmpfs = false: no TMPDIR folder at all
             prof["scratch_tmpfs"] = None
-        elif prof["scratch_tmpfs"] is None and prof["tmp_tmpfs"] is None and not prof["files_in_memory"] and not self.kcfg:
+        elif prof["scratch_tmpfs"] is None and prof["tmp_tmpfs"] is None and not in_memory and not self.kcfg:
             # files on disk: TMPDIR is memory-backed all the same. The folder rides on top of the memory request and limit like /dev/shm (an explicit size counts inside the limit), so the job keeps all of
             # its own memory. A profile that asks for tmp_tmpfs already has memory-backed temp files; a kubectl cluster has its own quota, so it takes no default.
             prof["scratch_tmpfs"] = prof["scratch_extra"] = default_scratch(mem_limit)
@@ -2496,6 +2502,8 @@ class Job:
             if cpu != asked:
                 self.note("cpu request raised from %d to %d: a homelab pod takes whole %d-cpu slots%s" % (asked, cpu, SLOT_CPU, " (with the docker sidecar's %d)" % sidecar_cpu if sidecar_cpu else ""))
             check_cpu_limit(prof, cpu)
+            if in_memory:
+                prof["files_in_memory"] = prof["files_in_memory"] or standard_files(cpu + sidecar_cpu)
             self.rec["priority_class"] = prof["priority_class"] or PRIORITY_CLASS   # the class the pod runs in; a kubectl cluster's own policy decides there, so the record stays null
             self.rec["cpu_limit"] = prof["cpu_limit"] or cpu   # the effective limit: the profile's, else the (rounded-up) request
         unoffered = sorted(set(prof["services"]) - set(HOMELAB_SERVICES))

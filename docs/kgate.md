@@ -196,19 +196,21 @@ A gate that builds or runs containers can ask for a Docker daemon. It is opt-in:
 
 ## How many jobs at once
 
-The scheduler places pods by what they ask for, not by what they use. A job asks for its profile's `memory`, plus the space for its files (3 GiB unless the profile says otherwise), plus `/dev/shm` (0.25 GiB). On a machine with 94 GiB, by memory alone and with nothing else on it:
+The scheduler places pods by what they ask for, not by what they use. A job asks for its profile's `memory`, plus the space for its files (3 GiB for each slot of 4 CPUs, unless the profile says otherwise), plus `/dev/shm` (0.25 GiB). On 2026-12-22, after everything else that runs there, the three servers that carry the label had this left for test jobs: 47 GiB and 32 CPUs, 58 GiB and 18 CPUs, 12 GiB and 12 CPUs. So this many of one kind fit at once, if nothing else is running:
 
-| Job (its `memory`) | Asks for | Fit at once |
-|---|---|---|
-| dotfiles, homelab checks (0.5 GiB) | 3.75 GiB | 25 |
-| shartifacts, amazon-itemizer (2 GiB) | 5.25 GiB | 17 |
-| agent-kit, alert-steward, retro (2.5 GiB) | 5.75 GiB | 16 |
-| coordinator unit gate (4 GiB) | 7.25 GiB | 12 |
-| Loop Engine, budget-steward (5.5 GiB) | 8.75 GiB | 10 |
+| Job (its `memory`) | Books | Asks for | First server | Second | Third |
+|---|---|---|---|---|---|
+| dotfiles (0.5 GiB) | 2 CPUs | 3.75 GiB | 12 | 9 | 3 |
+| homelab checks (0.5 GiB) | 4 | 3.75 GiB | 8 | 4 | 3 |
+| amazon-itemizer (1 GiB) | 4 | 4.25 GiB | 8 | 4 | 2 |
+| shartifacts (2 GiB) | 4 | 5.25 GiB | 8 | 4 | 2 |
+| alert-steward (2.5 GiB) | 4 | 5.75 GiB | 8 | 4 | 2 |
+| agent-kit (3.5 GiB) | 4 | 6.75 GiB | 6 | 4 | 1 |
+| coordinator unit gate (4 GiB) | 4 | 7.25 GiB | 6 | 4 | 1 |
+| budget-steward (5.5 GiB) | 4 | 8.75 GiB | 5 | 4 | 1 |
+| Loop Engine (5.5 GiB) | 12 | 14.75 GiB | 2 | 1 | 0 |
 
-The `memory` values are those of each repo's last job in kgate's log on 2026-12-22. Take off what else runs on the machine before you divide.
-
-CPU runs out first: the `kgate-cpu` quota was 20 CPUs of requests on 2026-12-22, which is 5 jobs that book 4 CPUs or 10 that book 2. What else runs on the 94 GiB machine asked for 27 GiB, which leaves 67: 7 of the largest jobs above, or 17 dotfiles jobs. So the files in memory do not lower the count: 5 of the largest ask for 43.75 GiB, and 10 dotfiles jobs for 37.5. Past either limit, jobs wait in the queue.
+The `kgate-cpu` quota is a second limit, over all machines together: 20 CPUs of requests on 2026-12-22, which is 5 jobs that book 4 CPUs or 10 that book 2. That is what stops jobs first today, as it did before the files were in memory. Past either limit, jobs wait in the queue.
 
 Profile sizes after the 2026-11-08 right-sizing: `memory` is the request the scheduler reserves, `memory_limit` the OOM limit. Each request is about 1.2 times the highest cache-free (working-set) peak in kgate's log and Prometheus, rounded up to 0.5 GiB. The limit stays above the highest peak that includes page cache. CPU is the p95 of the per-job average cores, never above the old value, and where a job is CPU-bound it is left alone (loop-engine, agent-kit, the unit gate: they use more cores than they book because there was no CPU limit then; since 2026-12-03 every homelab pod's limit is its request, so a job that needs more cores than it books must book them or set `cpu_limit`). The machines named below are those of that time.
 
@@ -440,7 +442,7 @@ cpu_limit = 8                                    # optional, whole number, at le
 priority_class = "kgate-first"                   # homelab only, optional: "kgate" (default), "kgate-first" (ahead of waiting kgate pods) or "kgate-main"; env KGATE_PRIORITY_CLASS wins (see Priority)
 local_hostnames = ["db"]                         # kubectl clusters only: names that resolve to 127.0.0.1 in the pod
 workers_per_cpu = 2                              # optional, whole number, default 1: VITEST_MAX_WORKERS and CI_PAR_JOBS are the pod's CPUs times this (see "Pod environment")
-files_in_memory = "6Gi"                          # homelab only, optional: the size of the memory space every job's files are in; default 3Gi (see "Files in memory"). On top of memory and memory_limit
+files_in_memory = "6Gi"                          # homelab only, optional: the size of the memory space every job's files are in; default 3Gi for each 4 CPUs the job books (see "Files in memory"). On top of memory and memory_limit
 files_on_disk = "builds container images, 20 GiB"  # homelab only, optional: this repo's files go to the node's disk, and the value says why. Not together with files_in_memory
 scratch_tmpfs = "256Mi"                          # a memory-backed TMPDIR folder of this size (see "Pod environment"). Read only with files_on_disk or on a kubectl cluster; otherwise it still parses and does nothing
 tmp_tmpfs = "2Gi"                                # the same for /tmp itself, read only in the same two cases
@@ -501,7 +503,9 @@ A profile secret with one of these names wins (kgate leaves that variable out). 
 
 Every homelab job keeps its files in memory, with or without a `kgate.toml` and at any commit. A disk is shared by everything on its machine, and enough jobs writing at once slow all of it down.
 
-kgate mounts one memory-backed space (an `emptyDir` with `medium: Memory`) at `/tmp`, at `/var/tmp`, at the work tree's own path and at the shared git folder's path (when that is outside the work tree), and sets `TMPDIR=/tmp`. It is one space with one size, `3Gi` unless the profile says otherwise (`DEFAULT_FILES`), so `df` shows the same size and use at each of the four. A line at the start of the job says which it got: `files: 3Gi in memory`.
+kgate mounts one memory-backed space (an `emptyDir` with `medium: Memory`) at `/tmp`, at `/var/tmp`, at the work tree's own path and at the shared git folder's path (when that is outside the work tree), and sets `TMPDIR=/tmp`. It is one space with one size, `3Gi` for each slot of 4 CPUs the job books unless the profile says otherwise (`standard_files`), so `df` shows the same size and use at each of the four. A line at the start of the job says which it got: `files: 3Gi in memory`.
+
+The slots are the ones the pod really books, after rounding up and after `--cpu`, with a Docker sidecar's CPUs counted: 1 to 4 CPUs give `3Gi`, 5 to 8 give `6Gi`, 12 give `9Gi`. A profile that books 2 and may use 4 (`cpu_limit`) gets `3Gi`. So a job that builds on more CPUs, and writes more, gets more room, and a machine holds the same number of slots whichever jobs fill them.
 
 Two profile keys change this, and only these two:
 
