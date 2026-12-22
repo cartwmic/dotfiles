@@ -8,6 +8,8 @@ string here is made up (10.0.0.9, host.internal.example, /home/someone, Pat Exam
 
 import json
 import os
+import random
+import re
 import shutil
 import subprocess
 import sys
@@ -19,7 +21,10 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/bin/executable_public-text-check"
 sys.path.insert(0, str(ROOT / "tests/support"))
 import inproc  # noqa: E402  the first run of the script is a real start, later runs in this process as `python script` (tests/support/inproc.py)
-TABLE = ROOT / "dot_local/share/agent-harness/public-text-classes.json"
+import public_text_table  # noqa: E402
+TABLE_DIR = tempfile.TemporaryDirectory(prefix="public-text-table-")
+TABLE = Path(TABLE_DIR.name) / "public-text-classes.json"
+TABLE.write_text(public_text_table.render())  # the personal render: every class
 
 FAKE_GH = r'''#!/usr/bin/env python3
 import json, os, sys
@@ -48,6 +53,7 @@ SAMPLES = {
     "session folder": "saved under .t3/scratch/2026-01-01-demo-ab12cd34",
     "ledger or rule id": "approved in decision #1234",
     "email address or secret reference": "fetch op://vault/item/field",
+    "key or token": "the token is ghp_" + "aB3" * 12,
     "owner name": "Pat Example said yes",
 }
 
@@ -62,7 +68,28 @@ MORE = [
     ("session folder", "~/.claude/projects/-home-pat-demo"), ("session folder", "~/.local/share/coordinator/state"), ("session folder", "workstreams/some-sweep"),
     ("ledger or rule id", "rule 0a1b2c3d says no"), ("ledger or rule id", "see Ask #4321"), ("ledger or rule id", "Retro #12"),
     ("email address or secret reference", "write to pat@corp.test"), ("email address or secret reference", "op://vault/item"),
+    # Made-up keys, put together here so that no scanner sees one in the repository.
+    *(("key or token", key) for key in (
+        *("gh%s_" % kind + "aB3" * 12 for kind in "opusr"), "github_pat_" + "aB3_" * 20,
+        "AKIA" + "ABCD2345" * 2, "ASIA" + "ABCD2345" * 2,
+        *("sk-%s-" % kind + "aB3_-" * 8 for kind in ("ant", "proj", "svcacct", "admin")), "sk-" + "aB3d" * 12,
+        *("xox%s-" % kind + "123456789012-abcDEF" * 2 for kind in "abeoprs"), "xapp-1-" + "A1B2C3" * 5,
+        "AIza" + "aB3_-" * 7, "glpat-" + "aB3_-" * 4, "ops_eyJ" + "aB3d" * 20,
+        *("-----BEGIN %sPRIVATE KEY%s-----" % ends for ends in (("", ""), ("RSA ", ""), ("OPENSSH ", ""), ("EC ", ""), ("PGP ", " BLOCK"))))),
 ]
+# Text that looks a little like a key and is not one.
+NOT_KEYS = ["ghp_ is the prefix of a classic token", "github_pat_ tokens", "the AKIA prefix", "sk-ant-api03 keys", "sk-learn-like-names-are-fine", "a risk-ant-colony", "xoxb-token", "glpat-example",
+            "AIza keys", "ops_eyJ starts one", "BEGIN PRIVATE KEY", "-----BEGIN CERTIFICATE-----", "-----BEGIN PUBLIC KEY-----", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "asiapacificregionaldata", "desk-" + "abcd" * 12,
+            # Words as long as a key. The random part of a key has a digit; these have none, or too few.
+            "ghs_ThisIsALongCamelCaseIdentifierForOneTest", "github_pat_" + "rotation_reminder_for_the_owner_" * 2,
+            "sk-admin-dashboard-navigation-component-library-v2", "sk-" + "LongCamelCaseName" * 2 + "UsedByOneTest" + "x", "xoxb-token-rotation-for-the-bot-owners",
+            "xapp-2-migration-guide-for-the-bot-owners", "aizawa-shouta-character-profile-and-history", "glpat-rotation-for-the-runner-group"]
+# Markdown emphasis and code names put an underscore right beside a key.
+MORE += [("key or token", mark + key + mark) for name, key in MORE if name == "key or token" for mark in ("_", "__", "**", "`")]
+# Words as long as an AWS key id, which is all capitals. In capitals they look the same as one: see the test of that limit.
+AWS_LENGTH_WORDS = ["AsiaPacificTimeZones", "AsiaPacificCountries", "AsiaPacificDatasetV2", "AsiaPacificTimeZone2", "asiapacifictimezone2"]
+KEY_CLASS = "key or token"
 
 
 class PublicTextCheck(unittest.TestCase):
@@ -100,7 +127,7 @@ class PublicTextCheck(unittest.TestCase):
                 result = self.run_check(*self.body("first line is clean\n" + sample + "\n"))
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn("body:2: " + name, result.stderr)
-                for piece in ("/home/someone", "10.0.0.9", "internal.example", "0a1b2c3d4", "kgate[", "user agent", "2026-01-01", "#1234", "op://", "Pat Example"):
+                for piece in ("/home/someone", "10.0.0.9", "internal.example", "0a1b2c3d4", "kgate[", "user agent", "2026-01-01", "#1234", "op://", "ghp_", "Pat Example"):
                     self.assertNotIn(piece, result.stdout + result.stderr)
                 (rec,) = self.records()[-1:]
                 self.assertEqual((rec["outcome"], rec["exit"]), ("refused", 1))
@@ -119,15 +146,61 @@ class PublicTextCheck(unittest.TestCase):
         if node is None:
             self.skipTest("node is not installed")
         rows = json.loads(TABLE.read_text())["classes"]
-        lines = [t for _, t in MORE] + [t for n, t in SAMPLES.items() if n != "owner name"] + ["a clean line", "user agent strings", "Decision #1234", "alice at example.com"]
+        lines = [t for _, t in MORE] + [t for n, t in SAMPLES.items() if n != "owner name"] + NOT_KEYS + AWS_LENGTH_WORDS + ["a clean line", "user agent strings", "Decision #1234", "alice at example.com"]
         lines = lines + [x.upper() for x in lines] + [x.lower() for x in lines]
         script = "const [p,l]=JSON.parse(process.argv[1]);console.log(JSON.stringify(l.map(x=>p.map(r=>new RegExp(r,'iu').test(x)))))"
         done = subprocess.run([node, "-e", script, json.dumps([[r["pattern"] for r in rows], lines])], capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr)
         js = json.loads(done.stdout)
-        import re
         py = [[bool(re.compile(r["pattern"], re.M | re.I).search(x)) for r in rows] for x in lines]
         self.assertEqual(py, js)
+
+    def test_text_that_only_resembles_a_key_passes(self):
+        result = self.run_check(*self.body("\n".join(NOT_KEYS + [line.upper() for line in NOT_KEYS if "BEGIN" not in line] + AWS_LENGTH_WORDS) + "\n"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_twenty_letter_word_in_capitals_that_starts_like_an_aws_key_id_is_refused(self):
+        # A known limit: nothing tells it from a key id. One letter more or less, or any small letter, and it passes.
+        for word, status in (*((word.upper(), 1) for word in AWS_LENGTH_WORDS), ("ASIAPACIFICTIMEZONE", 0), ("ASIAPACIFICTIMEZONESX", 0), ("ASIAPACIFICTIMEZONEs", 0)):
+            with self.subTest(word):
+                self.assertEqual(self.run_check(*self.body(word + "\n")).returncode, status)
+
+    def test_an_aws_key_id_is_refused_wherever_it_stands_and_with_or_without_a_digit(self):
+        for prefix in ("AKIA", "ASIA"):
+            for rest in ("QWERTYUIOPASDFGH", "ABCD2345" * 2, "7" * 16):
+                key = prefix + rest
+                for text in ("I used %s to sign in", "run it with `%s` set", "_%s_", '"%s"', "'%s'", "AWS_ACCESS_KEY_ID=%s", "https://host.example/a?AWSAccessKeyId=%s&Expires=1",
+                             "https://host.example/%s/file", "the id is %s", "the id is %s."):
+                    with self.subTest(prefix, rest=rest, text=text):
+                        result = self.run_check(*self.body("clean\n" + text % key + "\nclean\n"))
+                        self.assertEqual(result.returncode, 1)
+                        self.assertIn("body:2: " + KEY_CLASS, result.stderr)
+                        self.assertNotIn(key, result.stdout + result.stderr)
+
+    def test_no_made_up_aws_key_id_is_missed(self):
+        (pattern,) = [row["pattern"] for row in json.loads(TABLE.read_text())["classes"] if row["name"] == KEY_CLASS]
+        found, pick = re.compile(pattern, re.M | re.I | re.A).search, random.Random(1)
+        for prefix in ("AKIA", "ASIA"):
+            missed = sum(not found(prefix + "".join(pick.choices("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", k=16))) for _ in range(20000))
+            self.assertEqual(missed, 0, prefix)
+
+    def test_a_refusal_names_the_logged_way_past_a_false_hit(self):
+        result = self.run_check(*self.body(SAMPLES["home path"] + "\n"))
+        self.assertEqual(result.returncode, 1)
+        self.assertRegex(result.stderr, r'A false hit: PUBLIC_TEXT_SKIP="reason" .*logged and counted')
+
+    def test_a_long_line_of_key_prefixes_is_read_quickly(self):
+        # A pattern that looks ahead without a limit reads the rest of the line again from each prefix: minutes for a line like this.
+        (pattern,) = [row["pattern"] for row in json.loads(TABLE.read_text())["classes"] if row["name"] == "key or token"]
+        for prefix in ("ghp_", "github_pat_", "AKIA", "sk-ant-", "sk-", "xoxb-", "xapp-1-", "AIza", "glpat-"):
+            code = "import re, sys; re.search(sys.argv[1], sys.argv[2] * 40000, re.I)"
+            with self.subTest(prefix):
+                subprocess.run([sys.executable, "-c", code, pattern, prefix], check=True, timeout=10)
+
+    def test_the_work_render_is_the_table_without_the_key_class(self):
+        work, personal = (json.loads(public_text_table.render(profile))["classes"] for profile in ("axon-work-computer", "personal"))
+        self.assertEqual(work, [row for row in personal if row["name"] != "key or token"])
+        self.assertEqual(len(work), len(personal) - 1)
 
     def test_clean_text_passes_and_a_runner_line_in_a_title_is_a_scope_prefix_not_a_hit(self):
         self.assertEqual(self.run_check(*self.body("Closes #12. Nothing private here.\n")).returncode, 0)
@@ -145,6 +218,20 @@ class PublicTextCheck(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("title:1: owner name", result.stderr)
         self.assertRegex(result.stderr, r"commit [0-9a-f]{8}:3: home path")
+
+    def test_a_made_up_key_in_a_commit_message_is_refused_before_and_after_the_pull_request_is_open(self):
+        git = lambda *a: subprocess.run(["git", "-C", str(self.dir / "repo"), "-c", "user.name=a", "-c", "user.email=a@x.test", *a], check=True, capture_output=True)
+        (self.dir / "repo").mkdir()
+        git("init", "-q", "-b", "main")
+        git("commit", "-q", "--allow-empty", "-m", "base")
+        git("commit", "-q", "--allow-empty", "-m", "clean subject\n\n" + SAMPLES[KEY_CLASS])
+        self.pr.write_text(json.dumps({"title": "A clean title", "body": "ok\n", "commits": ["fine\n\n" + SAMPLES[KEY_CLASS]]}))
+        for args in (("--commits", "HEAD~1..HEAD", "--git-dir", str(self.dir / "repo")), ("--pr", "5")):
+            with self.subTest(args=args[0]):
+                result = self.run_check(*args)
+                self.assertEqual(result.returncode, 1)
+                self.assertRegex(result.stderr, r"commit [0-9a-f]{8}:3: key or token")
+                self.assertNotIn(SAMPLES[KEY_CLASS], result.stderr)
 
     def test_a_pull_request_is_read_whole_from_github(self):
         self.pr.write_text(json.dumps({"title": "A clean title", "body": "ok\n", "commits": ["fine", "second\n\nran on host.internal.example"]}))

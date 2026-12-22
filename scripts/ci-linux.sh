@@ -423,6 +423,7 @@ node_tests() {
     dot_pi/private_agent/extensions/agent-check/index.test.ts \
     dot_pi/private_agent/extensions/axon-playbook/index.test.ts \
     dot_pi/private_agent/extensions/shartifact-vouch/index.test.ts \
+    dot_pi/private_agent/extensions/t3-text-gate/index.test.ts \
     dot_pi/private_agent/extensions/bash-default-timeout/index.test.ts \
     dot_pi/private_agent/extensions/coordinator-helper-gate/index.test.ts \
     dot_pi/private_agent/extensions/hindsight/index.test.ts \
@@ -610,6 +611,7 @@ python3 scripts/ci-par.py \
   tests/computer-use-seat \
   tests/coordinator-helper-gate \
   tests/public-text-check \
+  tests/t3-text-gate \
   tests/repo-settings-check \
   tests/decisions-scan \
   tests/plan-record \

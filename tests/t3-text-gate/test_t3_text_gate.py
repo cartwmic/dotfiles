@@ -1,0 +1,906 @@
+"""The check of public text in T3's own pull request and issue tools (hooks/t3_text_gate.py), before a call leaves this machine.
+
+Each case sends one harness's own hook payload to the hook command that harness's installer renders, in a scratch HOME laid out as deployed, with the real
+`public-text-check` and class table. Only `gh` is a stand-in. Class Functions calls the functions directly instead, with small scratch programs where they start `git` or the checker. The keys are made up and put together here, so no scanner sees one in the repository.
+
+    python3 tests/t3-text-gate/test_t3_text_gate.py
+"""
+import importlib.util
+import json
+import os
+import re
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import hooks_render  # noqa: E402
+import public_text_table  # noqa: E402
+import source_slice  # noqa: E402
+
+HOOKS = ROOT / "dot_local/share/agent-harness/hooks"
+KEY = "ghp_" + "aB3" * 12
+CLEAN = "Say what the change does."
+TOOL_FIELDS = {  # the tool, a call that fills every field that carries text, the names of those fields
+    "pull_request_create": ({"title": CLEAN, "body": CLEAN}, ["title", "body"]),
+    "pull_request_update": ({"number": 5, "title": CLEAN, "body": CLEAN}, ["title", "body"]),
+    "pull_request_respond": ({"number": 5, "body": CLEAN}, ["body"]),
+    "pull_request_review": ({"verdict": "comment", "body": CLEAN, "comments": [{"path": "a", "line": 1, "body": CLEAN}, {"path": "b", "line": 2, "body": CLEAN}]},
+                            ["body", "comments[0].body", "comments[1].body"]),
+    "create_issue": ({"title": CLEAN, "body": CLEAN}, ["title", "body"]),
+    "comment_on_issue": ({"key": "#5", "body": CLEAN}, ["body"]),
+}
+NO_TEXT = [("pull_request_update", {"number": 5, "ready": True, "addLabels": ["bug"]}), ("pull_request_respond", {"reviewThreadId": "t", "resolved": True}),
+           ("pull_request_review", {"verdict": "approve", "expectedHeadSha": "abc", "comments": []})]
+# A stand-in for GitHub: repos/acme/private is private, repos/acme/public is public, anything else is not found. It writes down what it was asked.
+FAKE_GH = """#!/bin/sh
+echo "$2" >> "$HOME/gh-asked"
+case $2 in repos/acme/private) echo true;; repos/acme/public) echo false;; *) exit 1;; esac
+"""
+# The program class Functions puts where public-text-check belongs. Its first line, which sets home, status and stderr, is added there.
+CHECKER = """
+import json, os, sys
+from pathlib import Path
+files = [word.split("=", 1) for flag, word in zip(sys.argv, sys.argv[1:]) if flag == "--file"]
+texts = {surface: Path(path).read_bytes().decode() for surface, path in files}
+Path(home, "asked.json").write_text(json.dumps({"args": sys.argv[1:], "texts": texts, "paths": [path for _, path in files], "skip": os.environ.get("PUBLIC_TEXT_SKIP")}))
+hits = ["  %s:%d: made up" % (surface, n) for surface, text in texts.items() for n, line in enumerate(text.split("\\n"), 1) if "HIT" in line]
+sys.stderr.write("\\n".join(["refused:", *hits, ""]) if stderr is None else stderr)
+sys.stderr.flush()
+if status < 0:
+    os.kill(os.getpid(), -status)
+sys.exit(status)
+"""
+
+
+def shell_names(harness, tool, args):
+    """The ways HARNESS names a T3 tool call, as (tool_name, tool_input)."""
+    if harness == "cursor":
+        return [("MCP:" + tool, args)] + [("CallDynamicTool", {"namespace": server, "toolName": tool, "arguments": form}) for server in ("t3-code", "t3_code") for form in (args, json.dumps(args))]
+    return [("mcp__%s__%s" % ("t3_code" if harness == "codex" else "t3-code", tool), args)]
+
+
+def with_text(args, field, text):
+    """A copy of ARGS with the text field named like `comments[1].body` set to TEXT."""
+    args = json.loads(json.dumps(args))
+    index = re.fullmatch(r"comments\[(\d+)\]\.body", field)
+    if index:
+        args["comments"][int(index.group(1))]["body"] = text
+    else:
+        args[field] = text
+    return args
+
+
+def installed(harness):
+    """[(matcher, command, timeout)] of the gate, as the harness's personal installer writes it into an empty file."""
+    source = {"claude": "dot_claude/modify_settings.json.tmpl", "codex": "dot_codex/modify_hooks.json.tmpl", "cursor": "dot_cursor/modify_hooks.json.tmpl"}[harness]
+    doc = json.loads(install(source, "{}"))
+    groups = doc["hooks"]["preToolUse" if harness == "cursor" else "PreToolUse"]
+    return [(g["matcher"], h["command"], h.get("timeout")) for g in groups for h in g.get("hooks", [g]) if "t3_text_gate.py" in h["command"]]
+
+
+_scripts = {}
+
+
+def install(source, existing):
+    if source not in _scripts:
+        text = (ROOT / source).read_text()
+        done = subprocess.run(["chezmoi", "--source", str(source_slice.source_for(text)), "execute-template", "--override-data",
+                               json.dumps({"profile": "personal", "hub": {"enabled": False}, "t3Hub": {"enabled": False}})], input=text, capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+        _scripts[source] = done.stdout
+    with tempfile.NamedTemporaryFile("w", suffix=".sh") as script:  # the Codex installer runs itself again by name
+        script.write(_scripts[source])
+        script.flush()
+        done = subprocess.run(["sh", script.name], input=existing, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+class Gate(unittest.TestCase):
+    HARNESSES = ("claude", "codex", "cursor", "pi")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.hooks = self.home / ".local/share/agent-harness/hooks"
+        self.hooks.mkdir(parents=True)
+        for name in ("t3_text_gate.py", "t3_text_leak.py", "guard_deadline.py"):
+            shutil.copy(HOOKS / name, self.hooks / name)
+        shutil.copy(HOOKS / "executable_vouch_adapter.py", self.hooks / "vouch_adapter.py")
+        (self.hooks.parent / "public-text-classes.json").write_text(public_text_table.render())
+        self.checker = self.home / ".local/bin/public-text-check"
+        self.checker.parent.mkdir(parents=True)
+        shutil.copy(ROOT / "dot_local/bin/executable_public-text-check", self.checker)
+        (self.home / "bin").mkdir()
+        (self.home / "bin/gh").write_text(FAKE_GH)
+        (self.home / "bin/gh").chmod(0o755)
+        self.work = self.home / "work"
+        self.work.mkdir()
+
+    def remote(self, url):
+        subprocess.run(["git", "init", "-q", str(self.work)], check=True)
+        subprocess.run(["git", "-C", str(self.work), "config", "remote.origin.url", url], check=True)
+
+    def run_hook(self, harness, tool_name, tool_input, raw=None, **env):
+        """(refusal text or None) as the harness would read the hook's answer. Pi's extension reads the gate's own exit codes."""
+        raw = raw if raw is not None else json.dumps({"tool_name": tool_name, "tool_input": tool_input, "cwd": str(self.work)})
+        command = ["/usr/bin/python3", "-I", str(self.hooks / "t3_text_gate.py"), "--harness", "pi"] if harness == "pi" else ["sh", "-c", COMMANDS[harness]]
+        base = {k: v for k, v in os.environ.items() if not k.startswith(("T3_TEXT_", "PUBLIC_TEXT_", "XDG_", "AGENT_HARNESS_"))}
+        done = subprocess.run(command, input=raw, capture_output=True, text=True, timeout=90, cwd=self.home,
+                              env={**base, "HOME": str(self.home), "PATH": "%s:%s" % (self.home / "bin", os.environ["PATH"]), **env})
+        self.output = done.stdout + done.stderr
+        if harness == "cursor" and done.returncode == 0:
+            answer = json.loads(done.stdout)
+            self.assertEqual(answer["permission"], "deny")
+            return answer["agent_message"]
+        if done.returncode == 2 and harness != "cursor":
+            return done.stderr
+        self.assertEqual(done.returncode, {"cursor": 1, "pi": 10}.get(harness, 0), done.stderr)
+        return None
+
+    def call(self, harness, tool, args, **env):
+        return [self.run_hook(harness, name, tool_input, **env) for name, tool_input in shell_names(harness, tool, args)]
+
+    def rows(self):
+        path = self.home / ".local/state/agent-harness/guard.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def assert_text_kept_out(self, text):
+        written = [p for p in self.home.rglob("*") if p.is_file() and ".local/share" not in str(p) and text in p.read_text(errors="replace")]
+        self.assertEqual(written, [])
+        self.assertNotIn(text, self.output)
+
+
+class Refusals(Gate):
+    def test_a_key_in_each_text_field_is_refused_in_every_harness_and_named_by_field_and_line_only(self):
+        for harness in self.HARNESSES:
+            for tool, (args, fields) in TOOL_FIELDS.items():
+                with self.subTest(harness=harness, tool=tool):
+                    for field in fields:
+                        args = with_text(args, field, "First line.\r\nThe key is %s here." % KEY)
+                    for refusal in self.call(harness, tool, args):
+                        self.assertEqual(re.findall(r"^  (.+) line 2: key or token$", refusal, re.M), fields)
+                        self.assertRegex(refusal, r'A false hit: .+\n  PUBLIC_TEXT_SKIP="reason" \S')
+                        row = self.rows()[-1]
+                        self.assertEqual((row["action"], row["rule"], row["tool"], row["harness"]), ("refuse", "t3-text-leak", tool, harness))
+                        self.assertEqual(row["matched"], [{"field": field, "line": 2, "class": "key or token"} for field in fields])
+                        self.assert_text_kept_out(KEY)
+
+    def test_every_hit_in_one_call_is_named(self):
+        args = {"verdict": "comment", "body": "ok\nread /home/someone/notes", "comments": [{"path": "a", "line": 1, "body": "fine"}, {"path": "a", "line": 2, "body": KEY}]}
+        (refusal,) = self.call("claude", "pull_request_review", args)
+        self.assertIn("  body line 2: home path\n  comments[1].body line 1: key or token\n", refusal)
+
+    def test_clean_text_passes_and_is_logged_without_the_text(self):
+        cases = [("claude", tool) for tool in TOOL_FIELDS] + [(harness, "pull_request_review") for harness in self.HARNESSES if harness != "claude"]
+        for harness, tool in cases:
+            with self.subTest(harness=harness, tool=tool):
+                self.assertEqual(set(self.call(harness, tool, TOOL_FIELDS[tool][0])), {None})
+                self.assertEqual((self.rows()[-1]["action"], self.rows()[-1]["tool"]), ("allow", tool))
+                self.assert_text_kept_out(CLEAN)
+
+    def test_a_call_that_cannot_be_read_is_refused(self):
+        for harness in self.HARNESSES:
+            for args in ({"body": ["a list"]}, {"body": 7}):
+                for refusal in self.call(harness, "pull_request_respond", args):
+                    self.assertIn("could not be read", refusal)
+        self.assertIn("could not be read", self.run_hook("claude", "mcp__t3-code__pull_request_review", {"comments": json.dumps([{"body": KEY}])}))
+        broken = '{"tool_name":"mcp__t3-code__comment_on_issue","tool_input":{"body":"%s' % KEY
+        for harness in self.HARNESSES:
+            self.assertIn("could not be read", self.run_hook(harness, None, None, raw=broken))
+            self.assert_text_kept_out(KEY)
+
+
+class Untouched(Gate):
+    def test_another_tool_and_a_call_with_no_text_pass_with_nothing_run_or_logged(self):
+        self.checker.unlink()
+        for harness in self.HARNESSES:
+            for tool, args in NO_TEXT:
+                with self.subTest(harness=harness, tool=tool):
+                    self.assertEqual(set(self.call(harness, tool, args)), {None})
+            for name, args in (("mcp__t3-code__t3_thread_send", {"message": KEY}), ("mcp__github__create_issue", {"title": KEY}), ("Bash", {"command": "echo " + KEY})):
+                if harness != "cursor":
+                    self.assertIsNone(self.run_hook(harness, name, args))
+        for raw_args in ({"namespace": "github", "toolName": "create_issue", "arguments": {"title": KEY}}, {"namespace": "x", "toolName": "y", "arguments": "{"}):
+            self.assertIsNone(self.run_hook("cursor", "CallDynamicTool", raw_args))
+        self.assertEqual(self.rows(), [])
+
+
+class Broken(Gate):
+    def refused_only_with_text(self, reason, **env):
+        for harness in ("claude", "codex", "cursor"):
+            with self.subTest(harness=harness):
+                for refusal in self.call(harness, "pull_request_respond", {"body": CLEAN}, **env):
+                    self.assertIn(reason, refusal)
+                for tool, args in NO_TEXT:
+                    self.assertEqual(set(self.call(harness, tool, args, **env)), {None})
+
+    def test_a_missing_checker(self):
+        self.checker.unlink()
+        self.refused_only_with_text("public-text-check is missing")
+        self.assertIn('T3_TEXT_LEAK_OFF="reason"', self.output + self.call("claude", "pull_request_respond", {"body": CLEAN})[0])
+        self.assertEqual((self.rows()[-1]["action"], self.rows()[-1]["rule"]), ("error", "t3-text-leak"))
+
+    def test_a_checker_that_fails(self):
+        (self.hooks.parent / "public-text-classes.json").unlink()
+        self.refused_only_with_text("could not check the text (exit 2")
+
+    def test_a_missing_check_file(self):
+        (self.hooks / "t3_text_leak.py").unlink()
+        self.refused_only_with_text("the check broke: ModuleNotFoundError")
+
+    def test_a_missing_or_crashing_gate(self):
+        for text in (None, "syntax error here", "raise SystemExit(1)", "import os; os.kill(os.getpid(), 9)"):
+            gate = self.hooks / "t3_text_gate.py"
+            gate.unlink() if text is None else gate.write_text(text)
+            self.refused_only_with_text("the check of its public text did not run")
+            for body in (CLEAN, 'T3 has {"namespace": "t3-code", "toolName": "create_issue"}'):
+                self.assertIsNone(self.run_hook("cursor", "CallDynamicTool", {"namespace": "x", "toolName": "create_issue", "arguments": {"body": body}}))
+
+    def test_a_refusal_without_the_gate_is_one_row_without_the_text_and_a_call_that_passes_is_none(self):
+        (self.hooks / "t3_text_gate.py").unlink()
+        log, other = self.home / ".local/state/agent-harness/guard.jsonl", self.home / "other/log.jsonl"
+        for harness in ("claude", "codex", "cursor"):
+            want = {"action": "error", "rule": "t3-text-gate", "tool": None, "harness": harness, "cwd": None, "reason": "did not run"}
+            for name, tool_input in shell_names(harness, "create_issue", {"title": KEY, "body": KEY}):
+                for path, env in ((log, {}), (other, {"AGENT_HARNESS_GUARD_LOG": str(other)})):
+                    with self.subTest(harness=harness, name=name, tool_input=tool_input, log=path.name):
+                        self.assertIn("did not run", self.run_hook(harness, name, tool_input, **env))
+                        (row,) = [json.loads(line) for line in path.read_text().splitlines()]
+                        self.assertRegex(row.pop("ts"), r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+                        self.assertEqual(row, want)
+                        self.assert_text_kept_out(KEY)
+                        path.unlink()
+            for tool, args in NO_TEXT:
+                self.assertEqual(set(self.call(harness, tool, args)), {None})
+            self.assertEqual(self.rows(), [])
+
+    def test_a_log_that_cannot_be_written_changes_no_answer(self):
+        for gate in ("there", "missing"):
+            if gate == "missing":
+                (self.hooks / "t3_text_gate.py").unlink()
+            for harness in ("claude", "codex", "cursor"):
+                for name, tool_input in shell_names(harness, "pull_request_respond", {"body": ["not text"]}):
+                    with self.subTest(gate=gate, harness=harness, name=name):
+                        self.assertIsNotNone(self.run_hook(harness, name, tool_input))
+                        written = self.output
+                        for log in (self.checker / "guard.jsonl", self.home):  # its folder is a file; it is itself a folder
+                            self.assertIsNotNone(self.run_hook(harness, name, tool_input, AGENT_HARNESS_GUARD_LOG=str(log)))
+                            self.assertEqual(self.output, written)
+
+    def test_a_missing_empty_or_crashing_adapter(self):
+        for text in (None, "", "raise ImportError('broken')"):
+            adapter = self.hooks / "vouch_adapter.py"
+            adapter.unlink() if text is None else adapter.write_text(text)
+            self.refused_only_with_text("the check of its public text did not run")
+
+    def test_a_gate_still_running_at_its_limit_refuses_in_every_harness(self):
+        gate = self.hooks / "t3_text_gate.py"
+        gate.write_text(gate.read_text().replace("DEADLINE_S = 40", "DEADLINE_S = 1"))
+        (self.hooks / "t3_text_leak.py").write_text("import signal\n\n\ndef check(call):\n    signal.pause()\n")
+        for harness in self.HARNESSES:
+            with self.subTest(harness=harness):
+                before = len(self.rows())
+                refusal = self.call(harness, "pull_request_respond", {"body": CLEAN})[0]
+                self.assertIn("did not run" if harness == "cursor" else "the T3 text check did not finish in 1 seconds", refusal)  # for Cursor the hook command answers
+                self.assertEqual([self.rows()[before].get(key) for key in ("rule", "check", "timed_out_s")], ["timed-out", "T3 text check", 1])
+
+    def test_a_checker_that_hangs_is_stopped_with_everything_it_started(self):
+        leak = self.hooks / "t3_text_leak.py"
+        leak.write_text(leak.read_text().replace("TIMEOUT_S = 25", "TIMEOUT_S = 1"))
+        # The process it starts holds a pipe open, so the pipe ends when that process does.
+        os.mkfifo(self.home / "alive")
+        alive = os.open(self.home / "alive", os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, alive)
+        (self.home / "bin/gh").write_text('#!/bin/sh\nexec 9>"$HOME/alive"\necho up >&9\nexec sleep 300\n')
+        self.assertIn("did not finish", self.call("claude", "pull_request_respond", {"body": CLEAN})[0])
+        self.assertEqual(os.read(alive, 100), b"up\n")
+        self.assertTrue(select.select([alive], [], [], 5)[0], "the process it started still runs")
+        self.assertEqual(os.read(alive, 100), b"")
+
+
+class OffSwitch(Gate):
+    def test_the_switch_lets_the_call_through_and_logs_the_reason(self):
+        self.assertEqual(self.call("codex", "pull_request_respond", {"body": KEY}, T3_TEXT_LEAK_OFF="the table is wrong"), [None])
+        row = self.rows()[-1]
+        self.assertEqual((row["action"], row["rule"], row["reason"]), ("override", "t3-text-leak", "the table is wrong"))
+        self.assert_text_kept_out(KEY)
+
+    def test_the_skip_of_the_other_doors_does_not_open_this_one(self):
+        self.assertIn("key or token", self.call("codex", "pull_request_respond", {"body": KEY}, PUBLIC_TEXT_SKIP="left over")[0])
+
+    def test_an_empty_list_of_checks_lets_every_harness_send(self):
+        gate = self.hooks / "t3_text_gate.py"
+        gate.write_text(gate.read_text().replace('CHECKS = ("leak",)', "CHECKS = ()"))
+        for harness in self.HARNESSES:
+            tool_name, args = shell_names(harness, "pull_request_respond", {"number": 5, "body": KEY})[0]
+            with self.subTest(harness=harness):
+                self.assertIsNone(self.run_hook(harness, tool_name, args))
+
+    def test_the_older_adapter_that_a_revert_puts_back_lets_every_harness_send(self):
+        adapter = self.hooks / "vouch_adapter.py"
+        adapter.write_text(adapter.read_text().replace("def log_row(", "def not_there_yet("))
+        for harness in self.HARNESSES:
+            for body in (CLEAN, KEY):
+                with self.subTest(harness=harness, body=body):
+                    self.assertEqual(set(self.call(harness, "pull_request_respond", {"number": 5, "body": body})), {None})
+
+    def test_a_second_check_is_a_file_and_one_name_with_its_own_switch_and_rows(self):
+        gate = self.hooks / "t3_text_gate.py"
+        gate.write_text(gate.read_text().replace('CHECKS = ("leak",)', 'CHECKS = ("leak", "header")'))
+        (self.hooks / "t3_text_header.py").write_text("def check(call):\n    return ('Add the header.' if call.tool == 'create_issue' else None), {'fields': len(call.texts)}\n")
+        self.assertIn("t3-text-header: create_issue was not sent. Add the header.", self.call("claude", "create_issue", {"title": CLEAN})[0])
+        self.assertEqual([(r["rule"], r["action"]) for r in self.rows()], [("t3-text-leak", "allow"), ("t3-text-header", "refuse")])
+        self.assertEqual(self.call("claude", "create_issue", {"title": CLEAN}, T3_TEXT_HEADER_OFF="x"), [None])
+        both = self.call("claude", "create_issue", {"title": KEY})[0]
+        self.assertTrue("t3-text-leak" in both and "t3-text-header" in both)
+
+
+# A stand-in for GitHub that writes down each post: the words of the command, with the text of a file in place of its name. pr-open and issue-open post through it too.
+POSTING_GH = """#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+if ".private" in args:
+    print("false")
+elif args[:2] == ["repo", "view"]:
+    print("main")
+elif args[-2:] == ["--jq", '.state + " " + (.merged | tostring) + " " + .head.sha']:
+    print("open false abc")
+else:
+    words = [open(w).read() if before == "--body-file" else "body=" + open(w[6:]).read() if w.startswith("body=@") else w for before, w in zip([""] + args, args)]
+    with open(os.path.join(os.environ["HOME"], "posts"), "a") as f:
+        f.write(json.dumps(words) + "\\n")
+    print("https://github.com/acme/public/%s/5" % ("issues" if args[0] == "issue" else "pull"))
+"""
+
+
+class Retry(Gate):
+    """The command a refusal gives for a false hit is taken from the refusal, filled in, and run through the real shell hook, the real pr-open or issue-open, the real checker
+    and, for a pull request, the real Plane gate of pr-body-check. The tracker is a stand-in that has one item, ABC-7."""
+
+    WORD = "AsiaPacificTimeZones".upper()  # not a key; it is as long as an AWS key id and all capitals
+    TITLE, TEXT, OTHER = "Rename " + WORD, "Why " + WORD + " is renamed.", "The description as it is now."
+    PLANE = "\n\nPlane: ABC-7\n"
+    LOG = "kgate: step 2 is slow."  # a pattern looks for this at the start of a line
+    PLACE = "b.py line 9\n"
+
+    def setUp(self):
+        super().setUp()
+        self.remote("https://github.com/acme/public.git")
+        git = lambda *a: subprocess.run(["git", "-C", str(self.work), "-c", "user.name=a", "-c", "user.email=a@example.test", *a], check=True, capture_output=True)
+        subprocess.run(["git", "init", "-q", "--bare", str(self.home / "remote.git")], check=True)
+        git("config", "url.%s.pushInsteadOf" % (self.home / "remote.git"), "https://github.com/acme/public.git")
+        git("checkout", "-q", "-b", "main")
+        git("commit", "-q", "--allow-empty", "-m", "base")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+        git("checkout", "-q", "-b", "topic")
+        git("commit", "-q", "--allow-empty", "-m", "topic")
+        for name, text in (("gh", POSTING_GH), ("known-limits-check", "#!/bin/sh\nexit 0\n"), ("claims", '#!/bin/sh\ncat "$2"\n'),
+                           ("plane-item", '#!/bin/sh\n[ "$*" = "exists ABC-7" ]\n'),
+                           ("pr-body-check", '#!/bin/sh\npython3 "{0}" gate "$@" && python3 "{0}" degraded "$@"\n'.format(HOOKS / "pr_plane_key.py"))):  # the two steps of the real one
+            (self.home / "bin" / name).write_text(text)
+            (self.home / "bin" / name).chmod(0o755)
+        for name in ("pr-open", "issue-open"):
+            shutil.copy(ROOT / "dot_local/bin" / ("executable_" + name), self.home / "bin" / name)
+        shutil.copy(self.checker, self.home / "bin/public-text-check")
+        self.rules = self.home / "shell-hooks"
+        shutil.copytree(hooks_render.hooks_dir("personal"), self.rules)
+        (self.rules / "profile").write_text("personal\n")
+        (self.rules / "container").write_text("true\n")  # with a claims command, so that the rule for a new issue is on
+        (self.home / "coordinator/src/claims").mkdir(parents=True)
+        (self.home / "coordinator/src/claims/cli.ts").write_text("")
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_TEXT_", "PUBLIC_TEXT_", "XDG_", "AGENT_HARNESS_", "GH_", "LAND_"))}
+        self.env.update(HOME=str(self.home), PATH="%s:%s" % (self.home / "bin", os.environ["PATH"]), KNOWN_LIMITS_CHECK=str(self.home / "bin/known-limits-check"),
+                        AGENT_HARNESS_COORDINATOR_REPO=str(self.home / "coordinator"), PR_BODY_CHECK_PLANE_ITEM=str(self.home / "bin/plane-item"))
+
+    def shell_refusal(self, command):
+        payload = json.dumps({"tool_name": "Bash", "cwd": str(self.work), "tool_input": {"command": command}})
+        done = subprocess.run([sys.executable, str(self.rules / "refuse_pattern_kill.py")], input=payload, capture_output=True, text=True, env=self.env, cwd=self.work, timeout=60)
+        self.assertIn(done.returncode, (0, 2), done.stderr)
+        return done.stderr if done.returncode == 2 else None
+
+    def lines(self, path):
+        return [json.loads(line) for line in (self.home / path).read_text().splitlines()] if (self.home / path).exists() else []
+
+    def command_for(self, tool, args, text, title=None, more=""):
+        """Send the call, take the command from its refusal, fill it in."""
+        for path in ("posts", ".local/state/public-text-check/log.jsonl"):
+            (self.home / path).unlink(missing_ok=True)
+        (self.refusal,) = self.call("claude", tool, args)
+        commands = re.findall(r"^  (PUBLIC_TEXT_SKIP=.+)$", self.refusal, re.M)
+        self.assertEqual(len(commands), 1, "the refusal gives no command: " + self.refusal)
+        (self.home / "text").write_text(text)
+        command = commands[0] + more
+        for word, value in (("N", "5"), ("F", str(self.home / "text")), ("T", "'%s'" % title)):
+            command = re.sub(r"(?<![\w-])%s(?!\w)" % word, lambda _: value, command)
+        self.assertIsNone(self.shell_refusal(command), command)
+        self.assertEqual(self.lines("posts"), [])
+        return command
+
+    def run_command(self, command):
+        return subprocess.run(["sh", "-c", command], capture_output=True, text=True, env=self.env, cwd=self.work, timeout=60)
+
+    def retry(self, *call):
+        """Run the command for a refused call. Returns the words of the one post."""
+        command = self.command_for(*call)
+        done = self.run_command(command)
+        self.assertEqual(done.returncode, 0, command + done.stderr)
+        self.assertEqual([r["outcome"] for r in self.lines(".local/state/public-text-check/log.jsonl")], ["refused", "skipped"])  # the T3 call, then the retry
+        (post,) = self.lines("posts")
+        return post
+
+    def test_a_pull_request_and_an_issue(self):
+        post = self.retry("pull_request_create", {"title": self.TITLE, "body": self.TEXT, "draft": True, "base": "main"}, self.TEXT + self.PLANE, self.TITLE, " --base main --draft")
+        self.assertIn("with --base and --draft added if the call had them", self.refusal)
+        self.assertEqual(post, ["pr", "create", "--repo", "acme/public", "--base", "main", "--head", "topic", "--title", self.TITLE, "--body-file", self.TEXT + self.PLANE, "--draft"])
+        for args in ({"title": self.TITLE}, {"title": self.TITLE, "body": self.TEXT}):
+            post = self.retry("create_issue", {**args, "labels": ["bug"]}, args.get("body", self.OTHER), self.TITLE, " --label bug")
+            self.assertEqual(post, ["issue", "create", "--repo", "acme/public", "--title", self.TITLE, "--body-file", args.get("body", self.OTHER), "--label", "bug"])
+
+    def test_an_edit_of_the_title_the_body_or_both(self):
+        for args in ({"title": self.TITLE}, {"body": self.TEXT}, {"title": self.TITLE, "body": self.TEXT}):
+            title, body = args.get("title", "The title as it is"), args.get("body", self.OTHER) + self.PLANE
+            post = self.retry("pull_request_update", {"number": 5, **args}, body, title)
+            self.assertEqual(post[:4] + [w for w in post if w.startswith(("body=", "title="))], ["api", "-X", "PATCH", "repos/acme/public/pulls/5", "body=" + body, "title=" + title])
+
+    def test_a_body_without_a_plane_line_is_refused_and_the_same_command_passes_once_it_is_added(self):
+        more = "The command can ask for more in the text, such as a `Plane:` line for a pull request or the agent-written header for a comment: add it and run it again."
+        for tool, args, flags in (("pull_request_create", {}, " --base main"), ("pull_request_update", {"number": 5}, "")):
+            with self.subTest(tool=tool):
+                command = self.command_for(tool, {**args, "title": self.TITLE, "body": self.TEXT}, self.TEXT, self.TITLE, flags)
+                self.assertIn(more, self.refusal)
+                done = self.run_command(command)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("the PR body has no `Plane: PROJ-N` line", done.stderr)
+                self.assertEqual(self.lines("posts"), [])
+                (self.home / "text").write_text(self.TEXT + self.PLANE)
+                done = self.run_command(command)
+                self.assertEqual((done.returncode, len(self.lines("posts"))), (0, 1), done.stderr)
+        self.assertIn(more, self.call("claude", "create_issue", {"title": self.TITLE})[0])
+
+    def test_a_comment_a_thread_reply_and_a_review_go_out_as_one_comment_and_the_rest_passes_without_the_text(self):
+        fine = {"path": "a.py", "line": 7, "body": CLEAN}
+        blocked = {"path": "b.py", "line": 9, "body": self.TEXT}
+        for tool, args, text, rest in (
+                ("pull_request_respond", {"body": self.TEXT}, self.TEXT, None),
+                ("pull_request_respond", {"reviewThreadId": "t", "resolved": True, "body": self.TEXT}, self.PLACE + self.TEXT, {"reviewThreadId": "t", "resolved": True}),
+                ("pull_request_review", {"verdict": "approve", "expectedHeadSha": "abc", "body": self.TEXT}, self.TEXT, {"verdict": "approve", "expectedHeadSha": "abc"}),
+                ("pull_request_review", {"verdict": "request-changes", "body": self.TEXT}, self.TEXT, {"verdict": "request-changes", "body": "See my comment."}),
+                ("pull_request_review", {"verdict": "comment", "body": CLEAN, "comments": [fine, blocked]}, self.PLACE + self.TEXT, {"verdict": "comment", "body": CLEAN, "comments": [fine]}),
+                ("pull_request_review", {"verdict": "approve", "comments": [{**blocked, "body": self.LOG}]}, self.PLACE + self.LOG, {"verdict": "approve"}),
+                ("comment_on_issue", {"key": "#5", "body": self.TEXT}, self.TEXT, None)):
+            with self.subTest(tool=tool, args=args):
+                kind = "issue" if tool == "comment_on_issue" else "pr"
+                self.assertEqual(self.retry(tool, args, text), [kind, "comment", "5", "--repo", "acme/public", "--body-file", text])
+                self.assertIn("the agent-written header for a comment", self.refusal)
+                self.assertEqual("put its file and line on a line of their own above the text, which stays as it was" in self.refusal, kind == "pr")
+                if rest:
+                    self.assertRegex(self.refusal, "again without the (blocked )?text")
+                    self.assertIsNone(self.call("claude", tool, rest)[0])
+
+    def test_a_skip_in_front_of_gh_itself_is_refused_by_the_shell_hook(self):
+        for command in ("gh pr comment 5", "gh issue comment 5", "gh pr review 5 --comment"):
+            self.assertRegex(self.shell_refusal('PUBLIC_TEXT_SKIP="reason" %s --repo acme/public --body-file F' % command), "nothing has checked (this text|it) for private details")
+
+    def test_where_no_way_is_logged_the_refusal_says_so_and_what_to_do(self):
+        no_way = ' has no logged way past: say it in other words, or ask a person to start the harness with T3_TEXT_LEAK_OFF="reason".'
+        (private,) = self.call("claude", "pull_request_create", {"title": self.TITLE, "body": self.TEXT, "private": True})
+        self.assertIn("a private pull request" + no_way, private)
+        self.assertNotIn("PUBLIC_TEXT_SKIP", private)
+        self.assertIn("The title or body of a closed or merged pull request" + no_way, self.call("claude", "pull_request_update", {"title": self.TITLE})[0])
+        for tool, args in (("create_issue", {"projectId": "x", "title": self.TITLE}), ("comment_on_issue", {"key": "ABC-7", "body": self.TEXT}), ("pull_request_respond", {"environmentId": "x", "body": self.TEXT})):
+            (refusal,) = self.call("claude", tool, args)
+            self.assertIn("text for any place but GitHub" + no_way, refusal)
+            self.assertIn("--repo OWNER/REPO ", refusal)
+
+
+class Repository(Gate):
+    """Which repository the text is for decides whether it is read: only one that GitHub says is private is not."""
+
+    def assert_repo(self, slug, tool="pull_request_respond", **args):
+        refusal = self.call("claude", tool, {"body": KEY, **args})[0]
+        self.assertEqual(refusal is None, slug == "acme/private", args)
+        self.assertEqual(self.rows()[-1]["repo"], slug)
+        self.assertEqual((self.home / "gh-asked").read_text().splitlines()[-1], "repos/" + slug)
+
+    def test_the_call_names_it(self):
+        self.remote("https://github.com/acme/public.git")
+        self.assert_repo("acme/private", repository="acme/private")
+        self.assert_repo("acme/private", repository="https://github.com/acme/private")
+        self.assert_repo("acme/private", "comment_on_issue", url="https://github.com/acme/private/issues/7")
+        self.assert_repo("acme/private", "comment_on_issue", key="acme/private#7")
+
+    def test_an_argument_the_tool_does_not_have_says_nothing(self):
+        self.remote("https://github.com/acme/public.git")
+        for tool, extra in (("pull_request_create", ("repository", "url", "scope", "key")), ("pull_request_respond", ("url", "scope", "key")),
+                            ("create_issue", ("repository", "url", "key")), ("comment_on_issue", ("repository", "scope"))):
+            self.assert_repo("acme/public", tool, **dict.fromkeys(extra, "acme/private"))
+        self.assert_repo("acme/private", "create_issue", scope="acme/private")
+
+    def test_else_the_remote_of_the_working_folder(self):
+        for url in ("https://github.com/acme/private.git", "git@github.com:acme/private.git", "ssh://git@github.com/acme/private", "https://user@github.com/acme/private/"):
+            self.remote(url)
+            self.assert_repo("acme/private")
+        self.assert_repo("acme/private", "comment_on_issue", key="#7")
+
+    def test_what_cannot_be_told_is_checked_as_public(self):
+        unknown = "unknown.invalid/unknown"
+        self.assert_repo(unknown)  # no git repository
+        for url in ("https://git.example.test/acme/private.git", "https://notgithub.com/acme/private", "acme/private"):
+            self.remote(url)
+            self.assert_repo(unknown)
+        self.remote("https://github.com/acme/private.git")
+        self.assert_repo(unknown, environmentId="another-machine")
+        self.assert_repo(unknown, "create_issue", projectId="another-project")
+        self.assert_repo(unknown, "comment_on_issue", key="ABC-7")
+        self.assert_repo(unknown, "comment_on_issue", url="https://tracker.example.test/acme/private")
+
+
+class Functions(unittest.TestCase):
+    """The functions of the gate and the leak check, called directly: one table each. Everything they write goes to a scratch folder."""
+
+    TOOLS = ("pull_request_create", "pull_request_update", "pull_request_respond", "pull_request_review", "create_issue", "comment_on_issue")
+    UNKNOWN = "unknown.invalid/unknown"
+    NOT_TEXT, NOT_COMMENTS, NOT_JSON = "a text field does not hold text", "comments is not a list of comments", "the hook payload is not a complete JSON tool call"
+
+    @classmethod
+    def setUpClass(cls):
+        """Load the files as the hook does: under the names they import each other by. The import path and the loaded modules are put back afterwards."""
+        for name, value in (("path", list(sys.path)), ("dont_write_bytecode", sys.dont_write_bytecode)):
+            cls.addClassCleanup(setattr, sys, name, value)
+        sys.dont_write_bytecode = True
+        for name, file in (("vouch_adapter", "executable_vouch_adapter.py"), ("t3_text_gate", "t3_text_gate.py"), ("t3_text_leak", "t3_text_leak.py")):
+            spec = importlib.util.spec_from_file_location(name, HOOKS / file)
+            cls.addClassCleanup(sys.modules.pop, name, None)
+            sys.modules[name] = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(sys.modules[name])
+        cls.gate, cls.leak = sys.modules["t3_text_gate"], sys.modules["t3_text_leak"]
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.log = self.home / "guard.jsonl"
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_TEXT_", "PUBLIC_TEXT_", "XDG_", "GIT_"))}
+        env.update(HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / ".config"), AGENT_HARNESS_GUARD_LOG=str(self.log))
+        self.addCleanup(self.set_environment, dict(os.environ))
+        self.set_environment(env)
+
+    @staticmethod
+    def set_environment(env):
+        os.environ.clear()
+        os.environ.update(env)
+
+    def a_call(self, tool, args=None, texts=(), cwd=None):
+        return self.gate.Call("claude", tool, list(texts), args or {}, cwd)
+
+    def assert_outcome(self, want, function, *args):
+        """WANT is the value FUNCTION returns, or the words of the ValueError it raises."""
+        if not isinstance(want, str):
+            return self.assertEqual(function(*args), want)
+        with self.assertRaises(ValueError) as raised:
+            function(*args)
+        self.assertEqual(str(raised.exception), want)
+
+    def test_find_texts(self):
+        table = [
+            ("pull_request_create", {"title": "t"}, [("title", "t")]),
+            ("pull_request_create", {"body": "b"}, [("body", "b")]),
+            ("pull_request_create", {"title": "t", "body": "b", "base": "main", "draft": True}, [("title", "t"), ("body", "b")]),
+            ("pull_request_update", {"number": 5, "title": "t"}, [("title", "t")]),
+            ("pull_request_update", {"number": 5, "body": "b"}, [("body", "b")]),
+            ("pull_request_respond", {"body": "b", "resolved": True}, [("body", "b")]),
+            ("pull_request_review", {"verdict": "comment", "body": "b"}, [("body", "b")]),
+            ("pull_request_review", {"comments": [{"path": "a", "line": 1, "body": "c"}]}, [("comments[0].body", "c")]),
+            ("pull_request_review", {"body": "b", "comments": [{"body": "c"}, {"path": "a"}, {"body": ""}, {"body": "d"}]},
+             [("body", "b"), ("comments[0].body", "c"), ("comments[3].body", "d")]),
+            ("create_issue", {"title": "t"}, [("title", "t")]),
+            ("create_issue", {"body": "b"}, [("body", "b")]),
+            ("comment_on_issue", {"key": "#5", "body": "b"}, [("body", "b")]),
+            # empty and missing
+            *((tool, args, []) for tool in self.TOOLS for args in ({}, {"title": "", "body": "", "comments": []}, {"title": None, "body": None, "comments": None})),
+            # a field that is not a text field of this tool
+            ("pull_request_respond", {"title": "t", "comments": [{"body": "c"}]}, []),
+            ("create_issue", {"comments": [{"body": "c"}]}, []),
+            # not text
+            ("pull_request_create", {"title": 7, "body": "b"}, self.NOT_TEXT),
+            ("pull_request_update", {"title": "t", "body": ["b"]}, self.NOT_TEXT),
+            ("pull_request_respond", {"body": {"text": "b"}}, self.NOT_TEXT),
+            ("create_issue", {"title": False}, self.NOT_TEXT),
+            ("comment_on_issue", {"body": 0}, self.NOT_TEXT),
+            ("pull_request_review", {"comments": [{"body": "c"}, {"body": 7}]}, self.NOT_TEXT),
+            # not a list of comments
+            *(("pull_request_review", {"body": "b", "comments": comments}, self.NOT_COMMENTS) for comments in ("text", '[{"body": "c"}]', {"body": "c"}, 7, ["text"], [{"body": "c"}, None])),
+        ]
+        for tool, args, want in table:
+            with self.subTest(tool=tool, args=args):
+                self.assert_outcome(want, self.gate.find_texts, tool, args)
+
+    def test_read_call(self):
+        def dynamic(server, tool, arguments):
+            return {"namespace": server, "toolName": tool, "arguments": arguments}
+        args = {"number": 5, "body": "b"}
+        names = [(harness, server % tool, args, tool) for harness in ("claude", "codex", "pi") for server in ("mcp__t3-code__%s", "mcp__t3_code__%s") for tool in self.TOOLS]
+        names += [("cursor", "MCP:" + tool, args, tool) for tool in self.TOOLS]
+        names += [("cursor", "CallDynamicTool", dynamic(server, tool, form), tool) for server in ("t3-code", "t3_code") for form in (args, json.dumps(args)) for tool in self.TOOLS]
+        for harness, name, tool_input, tool in names:
+            for cwd in ("/work", None):
+                with self.subTest(harness=harness, name=name, tool_input=tool_input, cwd=cwd):
+                    raw = json.dumps({"tool_name": name, "tool_input": tool_input, **({"cwd": cwd} if cwd else {})})
+                    self.assertEqual(self.gate.read_call(harness, raw), self.gate.Call(harness, tool, [("body", "b")], args, cwd))
+
+        def payload(name, tool_input):
+            return json.dumps({"tool_name": name, "tool_input": tool_input})
+        mine = "mcp__t3-code__comment_on_issue"
+        table = []
+        for harness in ("claude", "codex", "pi"):
+            table += [(harness, payload(*call), None) for call in (
+                ("mcp__github__create_issue", {"title": "t"}), ("mcp__t3-codes__create_issue", {"title": "t"}), ("create_issue", {"title": "t"}),  # another server, or none
+                ("mcp__t3-code__t3_thread_send", {"message": "m", "body": "b"}), ("mcp__t3-code__create_issues", {"title": "t"}), ("Bash", {"command": "echo create_issue t3-code"}),  # another tool
+                (mine, {"key": "#5"}), (mine, {"key": "#5", "body": ""}), ("mcp__t3-code__pull_request_respond", {"resolved": True}))]  # no text
+        table += [("cursor", payload(*call), None) for call in (
+            ("MCP:t3_thread_send", {"body": "b"}), ("Shell", {"command": "echo MCP:create_issue"}), ("Read", {"path": "a"}), ("CallDynamicTool", dynamic("github", "create_issue", args)),
+            ("CallDynamicTool", dynamic("t3-code", "t3_thread_send", args)), ("CallDynamicTool", dynamic("x", "y", "{")), ("MCP:comment_on_issue", {"key": "#5"}),
+            ("CallDynamicTool", {"namespace": "t3-code", "toolName": "pull_request_respond"}))]
+        for harness in ("claude", "codex", "cursor", "pi"):
+            table += [(harness, raw, None) for raw in ("", "not json", '{"tool_name": "mcp__github__create_issue", "tool_input": {"title": "t')]  # unreadable, but not a call to T3
+            table += [(harness, raw, self.NOT_JSON) for raw in (
+                '{"tool_name": "%s", "tool_input": {"body": "SECRET' % mine, '{"tool_name": "MCP:comment_on_issue", "tool_input": {"body": "SECRET',
+                '{"tool_name": "%s"}' % mine, payload(mine, "SECRET"), json.dumps([mine]), '{"tool_name": "%s", "tool_input": {"body": NaN}}' % mine,
+                '{"tool_name": "%s", "tool_input": %s' % (mine, "[" * 200000))]
+        table += [(harness, payload(mine, {"body": ["SECRET"]}), self.NOT_TEXT) for harness in ("claude", "codex", "pi")]
+        table += [("claude", payload("mcp__t3_code__pull_request_review", {"comments": '[{"body": "SECRET"}]'}), self.NOT_COMMENTS),
+                  ("cursor", payload("MCP:comment_on_issue", {"body": ["SECRET"]}), self.NOT_TEXT),
+                  ("cursor", payload("CallDynamicTool", dynamic("t3-code", "comment_on_issue", '{"body": "SECRET')), self.NOT_JSON),
+                  ("cursor", payload("CallDynamicTool", dynamic("t3-code", "comment_on_issue", ["SECRET"])), self.NOT_JSON)]
+        for harness, raw, want in table:
+            with self.subTest(harness=harness, raw=raw[:200]):
+                self.assert_outcome(want, self.gate.read_call, harness, raw)
+
+    ADDRESSES = [
+        ("https://github.com/acme/private", "acme/private"), ("https://github.com/acme/private.git", "acme/private"), ("http://github.com/acme/private", "acme/private"),
+        ("https://user@github.com/acme/private/", "acme/private"), ("git@github.com:acme/private.git", "acme/private"), ("ssh://git@github.com/acme/private", "acme/private"),
+        ("github.com/acme/private", "acme/private"), ("https://github.com/acme/app.v2.git\n", "acme/app.v2"), ("https://git.example.test/acme/private.git", UNKNOWN),
+        ("https://notgithub.com/acme/private", UNKNOWN), ("https://github.com.example.test/acme/private", UNKNOWN), ("https://github.com@example.test/acme/private", UNKNOWN),
+        ("https://example.test/github.com/acme/private", UNKNOWN), ("https://github.com/acme", UNKNOWN), ("../acme/private", UNKNOWN)]
+
+    def test_slug_of(self):
+        for address, want in self.ADDRESSES + [
+                ("acme/private", "acme/private"), ("acme/private#7", "acme/private"), (" acme/private ", "acme/private"), ("https://github.com/acme/private/issues/7", "acme/private"),
+                ("https://github.com/acme/private/pull/7/files", "acme/private"), ("https://tracker.example.test/acme/private", self.UNKNOWN), ("ABC-7", self.UNKNOWN), ("#7", self.UNKNOWN),
+                ("acme", self.UNKNOWN), ("acme/private/more", self.UNKNOWN), ("", self.UNKNOWN)]:
+            with self.subTest(address=address):
+                self.assertEqual(self.leak.slug_of(address), want)
+
+    def test_repo_of(self):
+        plain, work = self.home / "plain", self.home / "work"
+        plain.mkdir()
+        subprocess.run(["git", "init", "-q", str(work)], check=True)
+        self.assertEqual(self.leak.repo_of(self.a_call("create_issue", cwd=str(plain))), self.UNKNOWN)  # no git repository
+        self.assertEqual(self.leak.repo_of(self.a_call("create_issue", cwd=str(work))), self.UNKNOWN)  # no remote
+        for address, want in self.ADDRESSES + [("acme/private", self.UNKNOWN)]:  # as a remote, a bare OWNER/REPO is a folder
+            with self.subTest(remote=address):
+                subprocess.run(["git", "-C", str(work), "config", "remote.origin.url", address.strip()], check=True)
+                self.assertEqual(self.leak.repo_of(self.a_call("pull_request_respond", cwd=str(work))), want)
+
+        subprocess.run(["git", "-C", str(work), "config", "remote.origin.url", "https://github.com/acme/public.git"], check=True)
+        private, public, unknown, link = "acme/private", "acme/public", self.UNKNOWN, "https://github.com/acme/private/issues/7"
+        pull_request = ("pull_request_update", "pull_request_respond", "pull_request_review")
+        table = [
+            *((tool, {}, public) for tool in self.TOOLS),
+            # what the call names
+            *((tool, {"repository": address}, private) for tool in pull_request for address in (private, "https://github.com/acme/private")),
+            ("create_issue", {"scope": private}, private), ("comment_on_issue", {"url": link}, private), ("comment_on_issue", {"key": "acme/private#7"}, private),
+            ("comment_on_issue", {"url": link, "key": "acme/other#7"}, private), ("pull_request_respond", {"repository": private, "environmentId": "e"}, private),
+            ("comment_on_issue", {"key": "ABC-7"}, unknown), ("comment_on_issue", {"url": "https://tracker.example.test/acme/private"}, unknown),
+            # a number, a blank or no text names nothing
+            ("comment_on_issue", {"key": "#7"}, public), ("comment_on_issue", {"key": "7"}, public), ("comment_on_issue", {"key": 7}, public),
+            ("pull_request_respond", {"repository": "  "}, public), ("pull_request_respond", {"repository": 7}, public),
+            # an argument the tool does not have
+            *(("pull_request_create", {name: private}, public) for name in ("repository", "url", "scope", "key", "projectId")),
+            *((tool, {name: private}, public) for tool in pull_request for name in ("url", "scope", "key", "projectId")),
+            *(("create_issue", {name: private}, public) for name in ("repository", "url", "key", "environmentId")),
+            *(("comment_on_issue", {name: private}, public) for name in ("repository", "scope", "environmentId")),
+            # another machine or project
+            *((tool, {"environmentId": "e"}, unknown) for tool in ("pull_request_create", *pull_request)), *((tool, {"projectId": "p"}, unknown) for tool in ("create_issue", "comment_on_issue")),
+            ("comment_on_issue", {"key": "#7", "projectId": "p"}, unknown)]
+        for tool, args, want in table:
+            with self.subTest(tool=tool, args=args):
+                self.assertEqual(self.leak.repo_of(self.a_call(tool, args, cwd=str(work))), want)
+        # git is missing, fails, or does not finish (this one takes the 5 s of the time limit). The last two do print an address, which must not count.
+        os.environ["PATH"] = str(self.home / "bin")
+        (self.home / "bin").mkdir()
+        for git in (None, "exit 1", "exec /bin/sleep 8"):
+            with self.subTest(git=git):
+                if git:
+                    (self.home / "bin/git").write_text("#!/bin/sh\necho https://github.com/acme/public.git\n%s\n" % git)
+                    (self.home / "bin/git").chmod(0o755)
+                self.assertEqual(self.leak.repo_of(self.a_call("create_issue", cwd=str(work))), unknown)
+
+    def test_way_past(self):
+        comment = "public-text-check --repo %s --file comment=F && gh {} comment N --repo %s --body-file F"
+        no_way = 'has no logged way past: say it in other words, or ask a person to start the harness with T3_TEXT_LEAK_OFF="reason".'
+        above = "put its file and line on a line of their own above the text, which stays as it was"
+        table = [  # the tool, its command, words the agent needs with it
+            ("pull_request_create", "pr-open --repo %s --title T --body-file F", "with --base and --draft added if the call had them"),
+            ("pull_request_update", "pr-open --edit N --repo %s --title T --body-file F", "The title or body of a closed or merged pull request " + no_way),
+            ("pull_request_respond", comment.format("pr"), "for a review thread, " + above),
+            ("pull_request_review", comment.format("pr"), "for a line comment, " + above),
+            ("create_issue", "issue-open --repo %s --title T --body-file F", "With --label and --assignee added if the call had them"),
+            ("comment_on_issue", comment.format("issue"), "F is a file with the text")]
+        self.assertEqual([row[0] for row in table], list(self.TOOLS))
+        for tool, command, words in table:
+            for repo, shown in (("acme/app", "acme/app"), (self.UNKNOWN, "OWNER/REPO")):
+                for args in ({}, {"private": tool != "pull_request_create"}):  # only a new pull request can be private
+                    with self.subTest(tool=tool, repo=repo, args=args):
+                        said, _, last = self.leak.way_past(self.a_call(tool, args), repo).rpartition("\n")
+                        self.assertEqual(last, '  PUBLIC_TEXT_SKIP="reason" ' + command.replace("%s", shown))
+                        self.assertIn(words, said)
+                        self.assertEqual("text for any place but GitHub " + no_way in said, repo == self.UNKNOWN)
+        for repo in ("acme/app", self.UNKNOWN):
+            self.assertEqual(self.leak.way_past(self.a_call("pull_request_create", {"private": True}), repo), "A false hit: a private pull request " + no_way)
+
+    def test_run_check(self):
+        broke = "t3-text-made: create_issue was not sent, because the check broke: %s. A person can switch it off: start the harness with T3_TEXT_MADE_OFF=\"reason\"."
+        app = '{"repo": "acme/app"}'
+        table = [  # what the check does, the switch, the refusal, the row in the log, whether the check ran
+            ("return None, " + app, None, None, {"action": "allow", "repo": "acme/app"}, True),
+            ("return 'Say why.', " + app, None, "t3-text-made: create_issue was not sent. Say why.", {"action": "refuse", "repo": "acme/app"}, True),
+            ("raise RuntimeError('SECRET')", None, broke % "RuntimeError", {"action": "error", "reason": "RuntimeError"}, True),
+            ("raise UnicodeError('SECRET')", None, broke % "UnicodeError", {"action": "error", "reason": "UnicodeError"}, True),
+            ("raise CheckBroken('the table is missing')", None, broke % "the table is missing", {"action": "error", "reason": "the table is missing"}, True),
+            ("return 'Say why.', {}", "a false hit", None, {"action": "override", "reason": "a false hit"}, False),
+            ("return 'Say why.', {}", "  ", "t3-text-made: create_issue was not sent. Say why.", {"action": "refuse"}, True)]
+        call = self.a_call("create_issue", texts=[("title", "SECRET")], cwd="/work")
+        sys.path.insert(0, str(self.home))
+        self.addCleanup(sys.path.remove, str(self.home))
+        self.addCleanup(sys.modules.pop, "t3_text_made", None)
+        for does, switch, want, row, ran in table:
+            with self.subTest(does=does, switch=switch):
+                self.log.unlink(missing_ok=True)
+                # a check as the gate finds one: a file on its import path. It keeps the calls it gets.
+                (self.home / "t3_text_made.py").write_text("from t3_text_gate import CheckBroken\ncalls = []\n\n\ndef check(call):\n    calls.append(call)\n    %s\n" % does)
+                sys.modules.pop("t3_text_made", None)
+                importlib.invalidate_caches()
+                os.environ.pop("T3_TEXT_MADE_OFF", None)
+                if switch is not None:
+                    os.environ["T3_TEXT_MADE_OFF"] = switch
+                self.assertEqual(self.gate.run_check("made", call), want)
+                made = sys.modules.get("t3_text_made")
+                self.assertEqual(made.calls if made else [], [call] if ran else [])
+                self.assert_one_row({"rule": "t3-text-made", "tool": "create_issue", "harness": "claude", "cwd": "/work", **row})
+        self.log.unlink()
+        self.assertEqual(self.gate.run_check("nowhere", call), broke.replace("made", "nowhere").replace("MADE", "NOWHERE") % "ModuleNotFoundError")
+        self.assert_one_row({"rule": "t3-text-nowhere", "tool": "create_issue", "harness": "claude", "cwd": "/work", "action": "error", "reason": "ModuleNotFoundError"})
+
+    def assert_one_row(self, want):
+        text = self.log.read_text()
+        self.assertNotIn("SECRET", text)
+        (row,) = [json.loads(line) for line in text.splitlines()]
+        self.assertRegex(row.pop("ts"), r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertGreaterEqual(row.pop("duration_s"), 0)
+        self.assertEqual(row, want)
+
+    def checker(self, status, stderr=None):
+        """Put a small program where public-text-check belongs. It writes down what it was given and ends with STATUS (below 0: by that signal). With no STDERR it names
+        each line that holds HIT, in the words of public-text-check."""
+        program = self.home / ".local/bin/public-text-check"
+        program.parent.mkdir(parents=True, exist_ok=True)
+        program.write_text("home, status, stderr = %r, %r, %r\n" % (str(self.home), status, stderr) + CHECKER)
+        (self.home / "asked.json").unlink(missing_ok=True)
+
+    def asked(self):
+        return json.loads((self.home / "asked.json").read_text())
+
+    def test_run_checker(self):
+        files = [("commit", str(self.home / "one")), ("comment", str(self.home / "two"))]
+        for _, path in files:
+            Path(path).write_text("a\nHIT\n")
+        with self.assertRaises(self.gate.CheckBroken) as raised:
+            self.leak.run_checker("acme/app", files)
+        self.assertEqual(str(raised.exception), "public-text-check is missing (apply the dotfiles)")
+        os.environ["PUBLIC_TEXT_SKIP"] = "a false hit"
+        for given in (files, files[:1]):
+            for status in (0, 1, 2, 3, -9):
+                with self.subTest(given=given, status=status):
+                    self.checker(status, "two\nlines\n")
+                    self.assertEqual(self.leak.run_checker("acme/app", given), (status, "two\nlines\n"))
+                    self.assertEqual(self.asked()["args"], ["--repo", "acme/app", "--caller", "t3-tools", *(word for surface, path in given for word in ("--file", surface + "=" + path))])
+                    self.assertIsNone(self.asked()["skip"])  # the skip of the other doors does not reach it
+
+    def test_check_maps_a_hit_back_to_its_field_and_line(self):
+        table = [  # the texts, with | for a line end; the hits; the files the checker gets
+            ([("title", "HIT")], [("title", 1)], {"commit": "HIT"}),
+            ([("title", "a|HIT")], [("title", 2)], {"commit": "a\nHIT"}),
+            ([("body", "HIT|b|HIT")], [("body", 1), ("body", 3)], {"comment": "HIT\nb\nHIT"}),
+            ([("body", "||HIT|")], [("body", 3)], {"comment": "\n\nHIT\n"}),
+            ([("title", "a|HIT"), ("body", "b|c|HIT")], [("title", 2), ("body", 3)], {"commit": "a\nHIT", "comment": "b\nc\nHIT"}),
+            ([("body", "b|"), ("comments[0].body", "HIT"), ("comments[1].body", "c|d|HIT"), ("comments[4].body", "|HIT")],
+             [("comments[0].body", 1), ("comments[1].body", 3), ("comments[4].body", 2)], {"comment": "b\n\nHIT\nc\nd\nHIT\n\nHIT"})]
+        for texts, hits, files in table:
+            for end in ("\n", "\r\n", "\r"):
+                with self.subTest(texts=texts, end=end):
+                    self.checker(1)
+                    call = self.a_call("pull_request_review", {"repository": "acme/app"}, [(field, text.replace("|", end)) for field, text in texts])
+                    refusal, details = self.leak.check(call)
+                    self.assertEqual((self.asked()["args"][:2], self.asked()["texts"]), (["--repo", "acme/app"], files))
+                    self.assertEqual(re.findall(r"^  (\S+) line (\d+): made up$", refusal, re.M), [(field, str(line)) for field, line in hits])
+                    self.assertEqual(details["matched"], [{"field": field, "line": line, "class": "made up"} for field, line in hits])
+                    self.assertEqual(details["repo"], "acme/app")
+                    self.assertNotIn("HIT", refusal + json.dumps(details))
+                    self.assertTrue(refusal.endswith(self.leak.way_past(call, "acme/app")))
+                    self.assertEqual([path for path in self.asked()["paths"] if Path(path).exists()], [])
+
+    def test_check_reads_the_exit_status(self):
+        call = self.a_call("comment_on_issue", {"key": "acme/app#7"}, [("body", "HIT")])
+        self.checker(0)
+        refusal, details = self.leak.check(call)
+        self.assertEqual((refusal, details), (None, {"repo": "acme/app"}))
+        self.checker(1)
+        self.assertIn("  body line 1: made up\n", self.leak.check(call)[0])
+        for status in (2, 3, -9):
+            with self.subTest(status=status):
+                self.checker(status, "SECRET")
+                with self.assertRaises(self.gate.CheckBroken) as raised:
+                    self.leak.check(call)
+                self.assertEqual(str(raised.exception), "public-text-check could not check the text (exit %d; its log says why)" % status)
+                self.assertEqual([path for path in self.asked()["paths"] if Path(path).exists()], [])
+
+
+class Installers(unittest.TestCase):
+    def test_every_harness_watches_exactly_the_tools_of_the_gate(self):
+        for harness, name in (("claude", "mcp__t3-code__%s"), ("claude", "mcp__t3_code__%s"), ("codex", "mcp__t3_code__%s"), ("codex", "mcp__t3-code__%s"), ("cursor", "MCP:%s")):
+            ((matcher, _, timeout),) = installed(harness)
+            self.assertEqual(timeout, 60)
+            self.assertEqual([t for t in TOOL_FIELDS if not re.search(matcher, name % t)], [], harness)
+            self.assertEqual([t for t in ("pull_request_merge", "pull_request_read", "t3_create_issue", "create_issues") if re.search(matcher, name % t)], [], harness)
+            self.assertEqual(sorted(re.search(r"\(((?:[a-z_]+\|)+[a-z_]+)\)", matcher).group(1).split("|")), sorted(TOOL_FIELDS), harness)
+        # Cursor names a deferred call by this one tool, for every server
+        self.assertEqual([n for n in ("CallDynamicTool", "CallDynamicTools", "MyCallDynamicTool", "Shell") if re.search(installed("cursor")[0][0], n)], ["CallDynamicTool"])
+        pi = (ROOT / "dot_pi/private_agent/extensions/t3-text-gate/index.ts").read_text()
+        self.assertEqual(sorted(re.search(r"__\(([a-z_|]+)\)\$/", pi).group(1).split("|")), sorted(TOOL_FIELDS))
+        gate = (HOOKS / "t3_text_gate.py").read_text()
+        self.assertEqual(sorted(re.findall(r'^    "([a-z_]+)": \(', gate, re.M)), sorted(TOOL_FIELDS))
+
+    def test_a_changed_codex_entry_is_replaced_in_place_and_a_second_run_changes_nothing(self):
+        source = "dot_codex/modify_hooks.json.tmpl"
+        doc = json.loads(install(source, "{}"))
+        groups = doc["hooks"]["PreToolUse"]
+        (at,) = [i for i, g in enumerate(groups) if "t3_text_gate.py" in g["hooks"][0]["command"]]
+        want = groups[at]
+        other = {"matcher": "^Bash$", "hooks": [{"type": "command", "command": "echo mine"}]}
+        for old in ({**want, "matcher": "^old$"}, {**want, "hooks": [{**want["hooks"][0], "command": 'python3 "$HOME/hooks/t3_text_gate.py"'}]}):
+            doc["hooks"]["PreToolUse"] = groups[:at] + [old, other] + groups[at + 1:]
+            once = install(source, json.dumps(doc))
+            self.assertEqual(json.loads(once)["hooks"]["PreToolUse"], groups[:at] + [want, other] + groups[at + 1:])
+            self.assertEqual(install(source, once), once)
+
+    def test_a_second_claude_or_cursor_install_changes_nothing(self):
+        for source in ("dot_claude/modify_settings.json.tmpl", "dot_cursor/modify_hooks.json.tmpl"):
+            once = install(source, "{}")
+            self.assertEqual(install(source, once), once)
+
+    def test_codex_is_told_to_trust_the_command_it_is_given(self):
+        text = (ROOT / "run_after_90_codex_hook_trust.sh.tmpl").read_text()
+        done = subprocess.run(["chezmoi", "--source", str(source_slice.source_for(text)), "execute-template", "--override-data", '{"profile": "personal"}'],
+                              input=text, capture_output=True, text=True, timeout=60)
+        self.assertIn("T3_TEXT_CMD='%s'" % installed("codex")[0][1].replace("'", "'\\''"), done.stdout)
+
+    def test_a_row_that_covers_a_title_covers_a_commit_message_too(self):
+        # the leak check reads a title as a commit message, so a row for titles alone would be missed
+        for row in json.loads(public_text_table.render())["classes"]:
+            surfaces = row.get("surfaces", ["title", "commit"])
+            self.assertFalse("title" in surfaces and "commit" not in surfaces, row["name"])
+
+
+COMMANDS = {harness: installed(harness)[0][1] for harness in ("claude", "codex", "cursor")}
+
+if __name__ == "__main__":
+    unittest.main()

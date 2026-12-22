@@ -134,6 +134,7 @@ class LimitOrder(unittest.TestCase):
             for seconds in re.findall(r"timeout=(\d+)", (RENDERED / name).read_text()):
                 self.assertLess(int(seconds), shell, name)
         self.assertLess(2 * number(RENDERED / "shartifact_vouch_gate.py", "LOOKUP_S"), self.own("shartifact_vouch_gate.py"))
+        self.assertLess(5 + number(RENDERED / "t3_text_leak.py", "TIMEOUT_S"), self.own("t3_text_gate.py"))  # 5: `git remote`
 
     def test_each_adapter_waits_longer_than_the_check_it_runs(self):
         hooks, extensions = "dot_local/share/agent-harness/hooks/", "dot_pi/private_agent/extensions/"
@@ -145,11 +146,12 @@ class LimitOrder(unittest.TestCase):
                 "shartifact_vouch_gate.py": [self.adapter(hooks + "executable_vouch_adapter.py", "GATE_TIMEOUT_S")]}.items():
             for limit in adapters:
                 self.assertGreaterEqual(limit, self.own(check) + self.START_S, check)
+        self.assertGreaterEqual(self.adapter(extensions + "t3-text-gate/index.ts", "TIMEOUT_MS"), self.own("t3_text_gate.py") + self.START_S)
         self.assertGreaterEqual(self.adapter(extensions + "shartifact-vouch/index.ts", "TIMEOUT_MS"), self.adapter(hooks + "executable_vouch_adapter.py", "GATE_TIMEOUT_S") + self.START_S)
 
     def test_each_app_waits_longer_than_what_its_entry_runs_and_refuses_after_that_where_it_can(self):
         """The rendered entries. An entry that runs several checks one after the other must outlast their sum, and the start of each. Cursor's two shell entries have no limit in the file: Cursor's own holds."""
-        inner = {name: self.own(name) for name in ("refuse_pattern_kill.py", "browse_only_hook.py", "shartifact_vouch_gate.py")}
+        inner = {name: self.own(name) for name in ("refuse_pattern_kill.py", "browse_only_hook.py", "shartifact_vouch_gate.py", "t3_text_gate.py")}
         hooks = ROOT / HOOKS.replace(".local", "dot_local", 1)
         inner["antigravity_guard.py"] = number(hooks / "executable_antigravity_guard.py", "GUARD_LIMIT_S")
         inner["browse_only_antigravity.py"] = number(hooks / "executable_browse_only_antigravity.py", "GUARD_LIMIT_S")
@@ -164,7 +166,7 @@ class LimitOrder(unittest.TestCase):
                         self.assertNotIn("timeout", handler)
                         continue
                     if not names:
-                        continue  # another hook of the harness, not one of the three checks
+                        continue  # another hook of the harness, not one of the four checks
                     with self.subTest(app=app, profile=profile, names=names):
                         self.assertGreaterEqual(handler["timeout"], sum(inner[name] + self.START_S for name in names))
                         self.assertEqual(handler.get("onFailure"), "block" if app in ("claude", "codex") else None)
@@ -175,6 +177,8 @@ class LimitOrder(unittest.TestCase):
                     self.assertIn((app, profile, *names), seen)
         for app, page in (("claude", "shartifact_vouch_gate.py"), ("codex", "vouch_adapter.py"), ("cursor", "vouch_adapter.py"), ("antigravity", "vouch_adapter.py")):
             self.assertIn((app, "personal", page), seen)
+        for app in ("claude", "codex", "cursor"):
+            self.assertIn((app, "personal", "t3_text_gate.py"), seen)
 
 
 class Adapters(LogCase):
