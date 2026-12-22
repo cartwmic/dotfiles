@@ -343,7 +343,7 @@ class BrowseOnlyInAntigravity(Home):
         self.thread("s", "Seat: Scout")
         self.thread("t")
         limit = lambda name, text: re.sub(r"(?m)^(GUARD_LIMIT_S|DEADLINE_S) = \d+", r"\1 = 1", (self.home / HARNESS / "hooks" / name).read_text()) + text
-        hangs = "import time; time.sleep(9)"
+        hangs = "import signal; signal.pause()"
         for name, file, text, passes in (("missing", "browse_only_hook.py", None, True), ("crashed", "browse_only_hook.py", "raise ValueError", True),
                                          ("out of time", "browse_only_hook.py", hangs, False), ("adapter missing", "browse_only_antigravity.py", None, None)):
             self.hook("browse_only_antigravity.py", limit("browse_only_antigravity.py", ""))
@@ -356,7 +356,7 @@ class BrowseOnlyInAntigravity(Home):
                     self.assertEqual([line["rule"] for line in self.lines("agent-harness/guard.jsonl")[before:]], ["browse-only-adapter" if passes else "timed-out"] * 2)
 
     def test_the_caller_check_out_of_time_is_a_refusal(self):
-        source = (self.home / CHECK).read_text().replace("DEADLINE_S = 15", "DEADLINE_S = 1").replace("def caller(thread_id):\n", "def caller(thread_id):\n    import time; time.sleep(9)\n")
+        source = (self.home / CHECK).read_text().replace("DEADLINE_S = 15", "DEADLINE_S = 1").replace("def caller(thread_id):\n", "def caller(thread_id):\n    signal.pause()\n")
         self.hook("caller_limits.py", source)
         self.assertEqual(self.ask("t", *READS[0][2:], app="antigravity")[0], "deny")
         self.assertEqual([line["check"] for line in self.lines("agent-harness/guard.jsonl")], ["caller check"])
