@@ -83,8 +83,10 @@ class Scratch(unittest.TestCase):
     def head(self, repo):
         return self.git("rev-parse", "HEAD", cwd=repo).stdout.strip()
 
-    def run_guard(self, repo, sha, env=None):
-        stdin = f"refs/heads/main {sha} refs/heads/main {ZERO}\n"
+    def run_guard(self, repo, sha, env=None, remote_sha=ZERO, older=None):
+        """Run the guard as a push of `sha` does. `older` is the tip of a second branch in the same push, listed first."""
+        stdin = f"refs/heads/older {older} refs/heads/older {ZERO}\n" if older else ""
+        stdin += f"refs/heads/main {sha} refs/heads/main {remote_sha}\n"
         return subprocess.run([str(self.bin / "git-author-guard")], cwd=repo, env=env or self.env, input=stdin, capture_output=True, text=True, timeout=60)
 
     def commit_file(self, repo, name, email):
@@ -203,19 +205,31 @@ class Refusal(Scratch):
                 self.assertEqual((row["rule"], row["exit"]), ("placeholder-author", 1))
                 self.assertEqual(row["reason"], f"push refused: {role} email {NO_DOT_EMAIL} in commit {self.head(repo)[:8]}")
 
-    def test_the_log_row_names_every_refused_identity_once_with_its_newest_commit(self):
+    def test_the_log_row_names_every_refused_identity_once_with_a_commit_that_has_it(self):
         repo = self.work_repo("work", "t", PLACEHOLDER_EMAIL)
         first = self.head(repo)[:8]
         self.commit_file(repo, "a", NO_DOT_EMAIL)
         self.commit_file(repo, "b", NO_DOT_EMAIL)
-        newest = self.head(repo)[:8]
+        last = self.head(repo)[:8]
         r = self.run_guard(repo, self.head(repo))
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertEqual(r.stderr.count(f"author email is a placeholder ({NO_DOT_EMAIL})"), 2, r.stderr)
         self.assertEqual([row["reason"] for row in self.log_rows()], ["push refused: " + "; ".join((
-            f"author email {NO_DOT_EMAIL} in commit {newest}", f"committer email {NO_DOT_EMAIL} in commit {newest}",
+            f"author email {NO_DOT_EMAIL} in commit {last}", f"committer email {NO_DOT_EMAIL} in commit {last}",
             f"author name 't' in commit {first}", f"author email {PLACEHOLDER_EMAIL} in commit {first}",
             f"committer name 't' in commit {first}", f"committer email {PLACEHOLDER_EMAIL} in commit {first}"))])
+
+    def test_two_branches_in_one_push_log_a_shared_bad_address_once_with_a_commit_that_has_it(self):
+        repo = self.work_repo("work", "Real Person", REAL_EMAIL)
+        self.commit_file(repo, "a", NO_DOT_EMAIL)
+        older = self.head(repo)
+        self.commit_file(repo, "b", NO_DOT_EMAIL)
+        r = self.run_guard(repo, self.head(repo), older=older)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        (row,) = self.log_rows()
+        named = re.findall(rf"(author|committer) email {NO_DOT_EMAIL} in commit (\w+)", row["reason"])
+        self.assertEqual([role for role, _ in named], ["author", "committer"], row)
+        self.assertLessEqual({sha for _, sha in named}, {older[:8], self.head(repo)[:8]}, row)
 
     def test_localhost_and_github_noreply_addresses_pass(self):
         for n, email in enumerate(("dotfiles-apply-tests@localhost", "12345+someone@users.noreply.github.com")):
@@ -234,6 +248,12 @@ class Refusal(Scratch):
         self.assertTrue((repo / "main1").exists())
         r = self.run_guard(repo, self.head(repo))
         self.assertEqual((r.returncode, r.stderr), (0, ""))
+
+    def test_a_remote_tip_this_repo_does_not_have_does_not_switch_the_guard_off(self):
+        repo = self.work_repo("work", "Real Person", NO_DOT_EMAIL)
+        r = self.run_guard(repo, self.head(repo), remote_sha="1" * 40)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn(f"author email is a placeholder ({NO_DOT_EMAIL})", r.stderr)
 
     def test_a_rebase_of_no_dot_commits_is_refused_until_the_printed_repair_command_runs(self):
         repo = self.branch_with_pushed_no_dot_commits()
@@ -376,6 +396,35 @@ class RealPush(Scratch):
         self.assertNotEqual(r.returncode, 0, "the push must be refused, but it was accepted")
         self.assertIn(f"author email is a placeholder ({NO_DOT_EMAIL})", r.stderr)
         self.assertFalse(self.bare_has_main(bare))
+
+    def test_pushes_by_path_do_not_judge_commits_the_remote_already_has(self):
+        repo, bare = self.work_repo("work", "Real Person", REAL_EMAIL), self.bare_repo("remote.git")
+        self.git("switch", "-q", "-c", "feature", cwd=repo)
+        self.commit_file(repo, "old", NO_DOT_EMAIL)
+        push = lambda: self.git("push", "-q", str(bare), "feature", cwd=repo)
+        remote_tip = lambda: self.git("--git-dir", str(bare), "rev-parse", "refs/heads/feature").stdout.strip()
+        self.assertEqual(push().returncode, 0)  # before the guard is wired, so the bad commit is on the remote
+        self.wire()
+        with self.subTest("a good commit"):
+            self.commit_file(repo, "good", REAL_EMAIL)
+            r = push()
+            self.assertEqual((r.returncode, remote_tip()), (0, self.head(repo)), r.stderr)
+        with self.subTest("a merge of main"):
+            self.git("switch", "-q", "main", cwd=repo)
+            self.commit_file(repo, "main1", REAL_EMAIL)
+            self.git("switch", "-q", "feature", cwd=repo)
+            m = self.git("merge", "-q", "--no-edit", "main", cwd=repo, env=self.identity_env("Real Person", REAL_EMAIL))
+            self.assertEqual(m.returncode, 0, m.stderr)
+            r = push()
+            self.assertEqual((r.returncode, remote_tip()), (0, self.head(repo)), r.stderr)
+        with self.subTest("a new bad commit is still refused"):
+            before = remote_tip()
+            self.commit_file(repo, "bad", NO_DOT_EMAIL)
+            r = push()
+            self.assertNotEqual(r.returncode, 0, "the push must be refused, but it was accepted")
+            self.assertEqual(r.stderr.count("author email is a placeholder"), 1, r.stderr)
+            self.assertEqual(remote_tip(), before)
+        self.assertEqual(self.git("for-each-ref", "refs/remotes", cwd=repo).stdout, "", "this test must run with no tracking ref")
 
     def test_a_push_with_a_real_identity_is_allowed(self):
         self.wire()
