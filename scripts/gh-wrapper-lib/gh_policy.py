@@ -12,9 +12,10 @@ missing and what to run instead.
 It runs only where ~/.config/gh-wrapper/policy says `on` (the installer writes it from the profile: on for personal, off for the work Mac, whose repositories keep
 their own tracker rules). Every refusal, every use of an exemption, and every allowed `issue close` is one line in <state>/gh-wrapper/policy.jsonl: {utc, rule,
 outcome (refused|exempt|allowed), class, kind (the exemption or way used, else null; `check-error` for a close that crashed), pr (the cited pull request of a close
-allowed by it, as OWNER/REPO#N, else null), who ($GH_CALLER, else null)}. Never a title, a body or an issue number; for these four rules `pr` is the
+allowed by it, as OWNER/REPO#N, else null), who ($GH_CALLER, else null), reason (the kind,
+else `rule-not-met`, or `unreadable-call`), marker (whether an agent's harness made the call)}. Never a title, a body or an issue number; for these four rules `pr` is the
 one place a repository is logged. The agent-written header rule (gh_comment.py) is a layer of its own; it shares this file's switch, body reader and log. Its lines
-add `reason`, `marker` and the outcome `failed`, and for a `gh api` call their `class` holds the endpoint's path, which names the repository.
+have reasons of their own and the outcome `failed`, and for a `gh api` call their `class` holds the endpoint's path, which names the repository.
 
 The flags come from the wrapper's own parse (call.parsed): this layer has no flag table. A call whose flags the wrapper could not read is refused for these four
 commands, since nothing says whether it is a merge commit or an issue without a label. Issue and pull request state is read through the real gh (call.real).
@@ -32,6 +33,9 @@ from gh_layers import Stop
 
 REFUSED = 1
 READ_TIMEOUT = 30
+
+# What each harness puts in the environment of the commands it runs: Claude Code, Codex, Cursor, Pi, Antigravity. Each name was read from a real session.
+MARKERS = ("CLAUDECODE", "CODEX_THREAD_ID", "CURSOR_AGENT", "PI_CODING_AGENT", "ANTIGRAVITY_AGENT")
 
 # ---- what is excused: the ONE place --------------------------------------------------------------------------------------------------------------------
 # Each exemption is recognised by something a tool sets and a person does not type by accident, never by what the caller says it is.
@@ -221,6 +225,11 @@ def refusal(klass, flags, issue_state):
 
 # ---- the edges: the switch, the real gh, the log -------------------------------------------------------------------------------------------------------
 
+def marked(environ=os.environ):
+    """True when a harness marker is set and not empty: an agent runs this call."""
+    return any(environ.get(name) for name in MARKERS)
+
+
 def enabled(environ=os.environ):
     try:
         with open(os.path.join(os.path.expanduser("~"), ".config", "gh-wrapper", "policy")) as f:
@@ -316,10 +325,10 @@ def judge_close(call, flags, positionals):
     return (None, kind, pr) if kind else (CLOSE_REFUSAL, None, None)
 
 
-def log(rule, outcome, klass, kind=None, pr=None, environ=os.environ, **more):
-    """One line of policy.jsonl. `more` is what a rule adds to the fields every line has: the header rule's `reason` and `marker`."""
+def log(rule, outcome, klass, kind=None, pr=None, environ=os.environ, reason=None):
+    """One line of policy.jsonl. Without a `reason` of its own, a line says the exemption or way used, else that the rule was not met."""
     entry = {"utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "rule": rule, "outcome": outcome, "class": klass, "kind": kind, "pr": pr,
-             "who": environ.get("GH_CALLER"), **more}
+             "who": environ.get("GH_CALLER"), "reason": reason or kind or "rule-not-met", "marker": marked(environ)}
     state = os.path.join(environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"), "gh-wrapper")
     try:
         os.makedirs(state, mode=0o700, exist_ok=True)
@@ -331,12 +340,7 @@ def log(rule, outcome, klass, kind=None, pr=None, environ=os.environ, **more):
 
 def log_check_failed(rule, error, klass=None):
     """The line of a header check that did not run (gh_comment.py and gh_layers.py). The reason is the exception's type: its message could hold a piece of the text."""
-    try:
-        from gh_agent_header import marked
-        marker = marked()
-    except Exception:
-        marker = None      # the header file is what broke, so nothing says which names are markers
-    log(rule, "failed", klass, reason=type(error).__name__, marker=marker)
+    log(rule, "failed", klass, reason=type(error).__name__)
 
 
 # Why the wrapper could not parse a call (call.parsed is None) and what to do about it. gh_comment_check.py says the same.
@@ -351,7 +355,7 @@ def before(call):
     if rule is None or not enabled():
         return
     if call.parsed is None:
-        log(rule, "refused", call.klass)
+        log(rule, "refused", call.klass, reason="unreadable-call")
         raise Stop(REFUSED, "gh-wrapper: refused `gh %s`: %s, so whether it follows the rules cannot be told. %s." % (call.klass, UNREADABLE, WORDS_FIRST % (call.klass, call.klass)))
     flags, positionals = call.parsed
     if any(n == "help" for n, _ in flags):

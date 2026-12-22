@@ -121,8 +121,11 @@ def sent_parts(flags, endpoint):
     fields, query = {}, {}
     for name in ("raw-field", "field"):
         for kv in gh_policy.values(flags, name):
-            key, _, val = kv.partition("=")
-            put(fields, key, FileValue(val[1:]) if name == "field" and val.startswith("@") else val)
+            key, eq, val = kv.partition("=")
+            if key.endswith("[]") and not eq:      # gh sends `-F comments[]` as an empty list
+                put(fields, key[:-2], [])
+            else:
+                put(fields, key, FileValue(val[1:]) if name == "field" and val.startswith("@") else val)
     for key, val in parse_qsl(endpoint.partition("?")[2], keep_blank_values=True):
         put(query, key, val)
     documents = []
@@ -351,7 +354,7 @@ def filled(val, variables):
     return val
 
 
-def graphql_sent(method, flags, endpoint):
+def graphql_sent(flags, endpoint):
     """[(document, the variables GitHub reads with it)], one for each place the call gives GraphQL in.
 
     Only for the endpoint `graphql`, spelled so, does gh move every field but `query` and `operationName` under `variables`: `-f variables[body]=x` is then part of a
@@ -359,16 +362,16 @@ def graphql_sent(method, flags, endpoint):
     query string, the variables are what `variables` holds."""
     fields, query, inputs = sent_parts(flags, endpoint)
     sent = [(d, d.get("variables")) for d in (query, *inputs) if d]
-    if fields and endpoint == "graphql" and method != "GET" and not inputs:
+    if fields and endpoint == "graphql" and not inputs:
         sent.append((fields, {name: val for name, val in fields.items() if name not in ("query", "operationName")}))
     elif fields:
         sent.append((fields, fields.get("variables")))
     return sent
 
 
-def graphql_posts(method, flags, endpoint):
+def graphql_posts(flags, endpoint):
     try:
-        sent = graphql_sent(method, flags, endpoint)
+        sent = graphql_sent(flags, endpoint)
         texts = [as_text("api", document["query"]) for document, _ in sent if document.get("query") is not None]
     except Unreadable:
         sent = texts = [""]
@@ -419,10 +422,9 @@ def api_posts(call):
     flags, positionals = call.parsed
     endpoint = positionals[0] if positionals else ""
     path = rest_path(endpoint)
-    method = call.klass.split(" ")[1]
     if path.lower() in ("graphql", "api/graphql"):
-        return graphql_posts(method, flags, endpoint)
-    return rest_posts(method, path, flags, endpoint)
+        return graphql_posts(flags, endpoint)
+    return rest_posts(call.klass.split(" ")[1], path, flags, endpoint)
 
 
 def posts(call):
@@ -476,11 +478,11 @@ def advice(kind, api):
 
 
 def before(call, rule, environ=os.environ):
-    marker = gh_agent_header.marked(environ)
+    marker = gh_policy.marked(environ)
     ruling = judge(call, marker)
     if ruling is None:
         return
-    gh_policy.log(rule, ruling.outcome, call.klass, environ=environ, reason=ruling.reason, marker=marker)
+    gh_policy.log(rule, ruling.outcome, call.klass, environ=environ, reason=ruling.reason)
     if ruling.outcome == "refused":
         api = call.klass.startswith("api")
         raise Stop(gh_policy.REFUSED, "gh-wrapper: refused `gh %s`: %s. %s" % ("api" if api else call.klass, ruling.sentence, advice(ruling.kind, api)))

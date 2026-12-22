@@ -513,6 +513,7 @@ class Policy(WrapperBase):
         log = [r for r in self.policy_log() if r["rule"] != "agent-header"]      # a closing note is also one line of the header rule (test_gh_comment.py)
         self.assertEqual([(r["rule"], r["outcome"], r["kind"], r["pr"]) for r in log], [("close-rule", "allowed", "not-planned", None), ("close-rule", "allowed", "linked-pr", None),
                                                                                      ("close-rule", "allowed", "cited-merged-pr", "someone/other#9"), ("close-rule", "refused", None, None)])
+        self.assertEqual([r["reason"] for r in log], ["not-planned", "linked-pr", "cited-merged-pr", "rule-not-met"])
         self.assertNotIn("secret", (self.home / ".local" / "state" / "gh-wrapper" / "policy.jsonl").read_text())
 
     def test_the_references_in_a_comment_are_read_as_a_person_writes_them(self):
@@ -538,6 +539,7 @@ class Policy(WrapperBase):
         self.assertEqual([(r["rule"], r["outcome"], r["class"]) for r in log], [("squash-only", "refused", "pr merge"), ("close-rule", "refused", "issue close"),
                                                                             ("issue-form", "refused", "issue create")])
         self.assertEqual(log[0]["who"], "someone")
+        self.assertEqual([(r["reason"], r["marker"]) for r in log], [("rule-not-met", False)] * 3)
         text = (self.home / ".local" / "state" / "gh-wrapper" / "policy.jsonl").read_text()
         for word in ("secret words", "4242", "private title"):
             self.assertNotIn(word, text)
@@ -547,6 +549,7 @@ class Policy(WrapperBase):
     @pruned
     def test_a_flag_that_is_not_in_the_table_is_refused_for_these_commands_only(self):
         self.refused(self.run_gh("pr", "merge", "5", "--squash", "--no-such-flag"), "not in the wrapper's table")
+        self.assertEqual([(r["rule"], r["reason"]) for r in self.policy_log()], [("squash-only", "unreadable-call")])
         done = self.run_gh("pr", "view", "5", "--no-such-flag")      # another command: left alone
         self.assertEqual(done.returncode, 0, done.stderr)
 

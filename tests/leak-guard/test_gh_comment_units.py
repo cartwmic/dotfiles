@@ -72,7 +72,7 @@ class Units(unittest.TestCase):
         (self.tmp / ".config/gh-wrapper").mkdir(parents=True, exist_ok=True)
         self.file(".config/gh-wrapper/policy", policy + "\n")
         before = dict(os.environ)
-        for name in (*H.MARKERS, "GH_CALLER"):
+        for name in (*P.MARKERS, "GH_CALLER"):
             os.environ.pop(name, None)
         os.environ.update(HOME=str(self.tmp), XDG_STATE_HOME=str(self.tmp / "state"), **marker)
         try:
@@ -131,7 +131,8 @@ class CommandWords(Units):
                 self.assertTrue(W.clear_read(args))
                 self.assertEqual(W.layer_command(args), ("", None))
         for args in (["-X", "POST", "api", COMMENTS], ["-X", "GET", "api", COMMENTS, "-f", "body=x"], ["-X", "GET", "api", COMMENTS, "--input", "f"], ["-X", "GET", "api", "graphql"],
-                     ["-X", "GET", "api", "/graphql?query=x"], ["-X", "GET", "api", "user", "more"], ["-X", "GET", "api", "api"], ["--frob", "x", "api", "user"], ["", "api", "user"],
+                     ["-X", "GET", "api", "/graphql?query=x"], *(["-X", "GET", "api", spelled] for spelled in ("graphql/", "./graphql", "%67raphql", "%47raphql", "GraphQL#x", "HTTPS://api.github.com//graphql", "a/../api/graphql")),
+                     ["-X", "GET", "api", "user", "more"], ["-X", "GET", "api", "api"], ["--frob", "x", "api", "user"], ["", "api", "user"],
                      ["--help", "--help=false", "api", COMMENTS, "-f", "body=x"]):
             with self.subTest(args):
                 self.assertFalse(W.clear_read(args))
@@ -227,6 +228,17 @@ class CommandTexts(Units):
             self.assertIn("standard input or a pipe", self.unreadable("unreadable-text", "reply", K.file_text, "reply", path).sentence, path)
         self.assertIn("cannot be read", self.unreadable("unreadable-text", "reply", K.file_text, "reply", str(self.tmp / "gone")).sentence)
 
+    def test_standard_input_by_name_is_not_read_even_when_it_is_a_file(self):
+        kept = os.dup(0)
+        self.addCleanup(os.close, kept)
+        with open(self.file("in", GOOD)) as given:
+            os.dup2(given.fileno(), 0)
+            try:
+                for path in ("/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"):
+                    self.assertIn("standard input or a pipe", self.unreadable("unreadable-text", "reply", K.file_text, "reply", path).sentence, path)
+            finally:
+                os.dup2(kept, 0)
+
     def test_a_comment_sends_every_body_and_is_refused_without_one_or_from_an_editor(self):
         path = self.file("a", GOOD)
         self.assertEqual(K.comment_texts("reply", [("body", BARE), ("body-file", path)]), [("reply", BARE), ("reply", GOOD)])
@@ -305,27 +317,26 @@ class GraphQL(Units):
 
     def test_the_variables_come_from_where_gh_puts_them(self):
         fields = [("raw-field", "query=q"), ("raw-field", "b=x")]
-        self.assertEqual(K.graphql_sent("POST", fields, "graphql"), [({"query": "q", "b": "x"}, {"b": "x"})])
-        for method, endpoint in (("POST", "/graphql"), ("GET", "graphql")):
-            self.assertEqual(K.graphql_sent(method, fields + [("raw-field", "variables[b]=y")], endpoint), [({"query": "q", "b": "x", "variables": {"b": "y"}}, {"b": "y"})])
-        self.assertEqual(K.graphql_sent("POST", [("input", self.file("in", '{"query": "q", "variables": {"b": "z"}}'))], "graphql"), [({"query": "q", "variables": {"b": "z"}}, {"b": "z"})])
+        self.assertEqual(K.graphql_sent(fields, "graphql"), [({"query": "q", "b": "x"}, {"b": "x"})])
+        self.assertEqual(K.graphql_sent(fields + [("raw-field", "variables[b]=y")], "/graphql"), [({"query": "q", "b": "x", "variables": {"b": "y"}}, {"b": "y"})])
+        self.assertEqual(K.graphql_sent([("input", self.file("in", '{"query": "q", "variables": {"b": "z"}}'))], "graphql"), [({"query": "q", "variables": {"b": "z"}}, {"b": "z"})])
 
     def posts(self, query, *flags):
-        return K.graphql_posts("POST", [("raw-field", "query=" + query), *flags], "graphql")
+        return K.graphql_posts([("raw-field", "query=" + query), *flags], "graphql")
 
     def test_a_document_sends_the_text_of_its_comment_mutations(self):
         for name, kind in K.MUTATIONS.items():
             self.assertEqual(self.posts("mutation { %s(input: {body: $b}) { id } }" % name, ("raw-field", "b=" + BARE)), [(kind, BARE)], name)
         for query in ("{ viewer { login } }", "mutation { resolveReviewThread(input: {threadId: 1}) { id } }"):
             self.assertEqual(self.posts(query), [], query)
-        self.assertEqual(K.graphql_posts("POST", [], "graphql"), [])
+        self.assertEqual(K.graphql_posts([], "graphql"), [])
 
     def test_a_document_that_cannot_be_told_or_is_given_twice_is_refused(self):
         for query in (" ", "mutation { ...F }", "mutation {"):
             self.unreadable("unreadable-call", "api", self.posts, query)
-        self.unreadable("unreadable-call", "api", K.graphql_posts, "POST", [("field", "query=@-")], "graphql")
+        self.unreadable("unreadable-call", "api", K.graphql_posts, [("field", "query=@-")], "graphql")
         twice = [("raw-field", 'query=mutation { addComment(input: {body: "x"}) { id } }')]
-        self.unreadable("unreadable-call", "api", K.graphql_posts, "POST", twice, "graphql?query=q")
+        self.unreadable("unreadable-call", "api", K.graphql_posts, twice, "graphql?query=q")
 
     def test_a_query_next_to_a_comment_without_the_header_is_told_to_go_in_its_own_call(self):
         both, says = "query Q { a } mutation M { addComment(input: {body: $b}) { id } }", "send the query in its own call"
@@ -361,6 +372,11 @@ class Ruling(Units):
             with self.subTest(made):
                 self.assertEqual((K.judge(made, True)[:2], K.judge(made, False)[:2]), (agent, other))
         self.assertIsNone(K.judge(call("pr view"), True))
+
+    def test_an_approval_with_an_empty_list_of_line_comments_has_no_text(self):
+        reviews, approve = "repos/o/r/pulls/5/reviews", ("raw-field", "event=APPROVE")
+        self.assertEqual(K.posts(call("api POST", approve, ("field", "comments[]"), at=[reviews])), [])
+        self.unreadable("no-header", "review", K.posts, call("api POST", approve, ("field", "comments[][body]=x"), at=[reviews]))
 
     def test_the_advice_names_the_reply_tool_only_where_it_can_send_the_text(self):
         for kind, tool, header in (("reply", True, False), ("either-comment", True, True), ("issue-comment", False, True), ("edit", False, True), ("review", False, True), ("note", False, True), ("api", False, True)):

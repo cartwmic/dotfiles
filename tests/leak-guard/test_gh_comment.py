@@ -425,9 +425,9 @@ class GraphQL(Comments):
 
 class Marker(Comments):
     def test_each_harness_marker_makes_the_call_an_agents_and_no_marker_or_an_empty_one_does_not(self):
-        self.assertEqual(H.MARKERS, HARNESS_MARKERS)
+        self.assertEqual(HARNESS_MARKERS, ("CLAUDECODE", "CODEX_THREAD_ID", "CURSOR_AGENT", "PI_CODING_AGENT", "ANTIGRAVITY_AGENT"))
         args = ["pr", "comment", "5", "--body", BARE]
-        for name in H.MARKERS:
+        for name in HARNESS_MARKERS:
             with self.subTest(name):
                 self.refused(self.run_gh(*args, env={name: "x"}))
                 self.passed(self.run_gh(*args, env={name: ""}), args)
@@ -492,7 +492,7 @@ class Faults(Comments):
                     self.assertRegex(warned[0], r"^gh-wrapper: layer gh_comment failed \(%s: .*\); the call goes on$" % error)
                     new = self.policy_log()[before:]
                     self.assertEqual([(r["rule"], r["outcome"], r["reason"], r["marker"]) for r in new],
-                                     [("agent-header", "failed", error, None if what == "a missing header file" else True)])
+                                     [("agent-header", "failed", error, True)])
                     self.assertNotIn("SECRETWORD", json.dumps(new))
             restore()
 

@@ -63,7 +63,7 @@ if os.environ.get("FAKE_GH_SIGNAL"):
 ''' + _FAKE_GH_TAIL) % sys.executable
 
 
-# What an agent's shell carries and CI does not (gh_agent_header.MARKERS). Tests drop them, so a run gives the same answer in both; a test of an agent's call sets one.
+# What an agent's shell carries and CI does not (gh_policy.MARKERS). Tests drop them, so a run gives the same answer in both; a test of an agent's call sets one.
 HARNESS_MARKERS = ("CLAUDECODE", "CODEX_THREAD_ID", "CURSOR_AGENT", "PI_CODING_AGENT", "ANTIGRAVITY_AGENT")
 
 

@@ -25,6 +25,7 @@ import datetime
 import fcntl
 import json
 import os
+import posixpath
 import re
 import shlex
 import signal
@@ -468,7 +469,7 @@ def parse_flags(args, group, verb, switch_values=False):
     `-xvalue`, `-x=value`, clusters of switches (`-dw`), a value flag taking the next argument whatever it looks like, and `--` ending the flags.
     Returns ([(long name, value or None)], [positional arguments], unknown, missing): `unknown` is the position of the first flag the table does not
     list (parsing stops there, since nothing tells whether it takes a value), `missing` the position of a value flag with no value. A short switch with a
-    value (`-d=true`) is unknown unless `switch_values`: the leak-guard check refuses it, and only the layers read it, where the work rules are on."""
+    value (`-d=true`) is unknown unless `switch_values`: the leak-guard check refuses it; the layers and clear_read read it."""
     longs, shorts = flag_table(group, verb)
     flags, positionals, unknown, missing, i = [], [], None, None, 0
     while i < len(args) and unknown is None and missing is None:
@@ -694,6 +695,13 @@ def words_first(args):
     return words + flags + args[i:]
 
 
+def is_graphql(endpoint):
+    """Whether an endpoint is GitHub's GraphQL in any spelling: `/graphql`, `./graphql`, `graphql/`, `%67raphql`, a full address."""
+    from urllib.parse import unquote      # only here: most calls never need it
+    path = unquote(re.split(r"[?#]", re.sub(r"^[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*", "", endpoint), maxsplit=1)[0])
+    return posixpath.normpath("/" + path).strip("/").lower() in ("graphql", "api/graphql")
+
+
 def clear_read(args):
     """True when a call whose `api` does not come first can only read: `api` stands in it once, every flag is in the table, and it asks for help (last_help: `--help
     --help=false` does not), or the method is GET or HEAD and there is one endpoint, not GraphQL, and no field or --input."""
@@ -703,7 +711,7 @@ def clear_read(args):
     if args.count("api") > 1 or unknown is not None or missing is not None:
         return False
     return helped or ((method or "GET").upper() in ("GET", "HEAD") and len(read[1]) == 1 and not fields and not inputs
-                      and endpoint_path(endpoint).partition("?")[0].lower() not in ("graphql", "api/graphql"))
+                      and not is_graphql(endpoint))
 
 
 def layer_command(args):

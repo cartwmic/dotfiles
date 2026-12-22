@@ -39,6 +39,7 @@ SKILLS_SRC = "dot_local/share/agent-harness/canonical/skills"
 SKILLS_DEST = ".local/share/agent-harness/canonical/skills"
 TOOLS = ("loop-engine", "lean-change", "policy-document", "bookends-check")
 HEADER_TOOL = "scripts/gh-wrapper-lib/gh_agent_header.py"
+HEADER_FILES = (HEADER_TOOL, "scripts/gh-wrapper-lib/gh_policy.py", "scripts/gh-wrapper-lib/gh_layers.py")      # and what it imports
 
 PR_GH = r'''import subprocess
 state.setdefault("calls", []).append(args)
@@ -295,7 +296,7 @@ class BumpTests(Fixture):
 
     def world_key(self, profile, extra, container, unrelated_pending, real_importer=False):
         """Everything a world is built from: the arguments, the seed, the fakes on PATH, the copied tools, the git identity and the gate settings."""
-        tools = [(ROOT / n).read_bytes() for n in ("dot_local/user_scripts/executable_import_release_skills.py", "dot_local/user_scripts/executable_apply_harness_config.sh", HEADER_TOOL)]
+        tools = [(ROOT / n).read_bytes() for n in ("dot_local/user_scripts/executable_import_release_skills.py", "dot_local/user_scripts/executable_apply_harness_config.sh", *HEADER_FILES)]
         return json.dumps([profile, extra, container, unrelated_pending, real_importer, self.seed, self.git_env, self.refuse, self.settings_out, self.settings_exit,
                            tree_digest(self.bin), hashlib.sha256(b"\0".join(tools)).hexdigest()], sort_keys=True)
 
@@ -332,7 +333,8 @@ class BumpTests(Fixture):
         tools.mkdir(parents=True, exist_ok=True)
         shutil.copy(ROOT / "dot_local/user_scripts/executable_apply_harness_config.sh", tools / "executable_apply_harness_config.sh")
         (self.checkout / HEADER_TOOL).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy(ROOT / HEADER_TOOL, self.checkout / HEADER_TOOL)
+        for name in HEADER_FILES:
+            shutil.copy(ROOT / name, self.checkout / name)
         # The made-up bundles of GOOD_TREE are imported by a copy of the importer that switches them on; the real one imports none (real_importer).
         (tools / "executable_import_release_skills.py").write_text((ROOT / "dot_local/user_scripts/executable_import_release_skills.py").read_text() if real_importer else importer_text())
         self.sh("git", "-C", self.checkout, "add", "-A")
