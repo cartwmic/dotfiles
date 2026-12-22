@@ -1555,6 +1555,11 @@ class Heavy(unittest.TestCase):
 
     def test_a_refusal_tells_the_agent_which_single_python_tests_it_may_run_here(self):
         hint = "One Python test while editing is fine here: `python3 tests/<folder>/test_x.py Class.test_m` (the file run directly), `python3 -m unittest pkg.module.Class.test_name`, `pytest path.py::test_x` or `pytest -k expr`."
+        if os.environ.get("HOOKS_RENDER_PROFILE") == "personal":   # the personal kgate has `kgate test`, which finds the runner and the place
+            hint = "To run a test, type `kgate test <file> [Class.test_m]` or `kgate test <folder>`"
+            for typed in ("kgate test tests/x/test_y.py Class.test_m", "run-and-wake -- kgate test tests/x"):
+                self.assertIsNone(check(typed), typed)
+                self.assertIsNone(check(typed, container=True), typed)
         self.assertIn(hint, check("python3 -m unittest discover", container=True))   # the pod's refusal
         outside = bash_rules.refusal("python3 -m unittest discover", bash_rules.Context(**dict(ctx()._asdict(), platform="linux")))
         self.assertIn(hint, outside[1])                                              # personal Linux outside the pod: the heavy-gate refusal

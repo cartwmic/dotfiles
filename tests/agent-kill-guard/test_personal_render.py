@@ -61,7 +61,7 @@ class PersonalRender(unittest.TestCase):
         rules = re.search(r"^RULES = \((.*)\)$", self.personal, re.M).group(1)
         self.assertEqual(rules.replace("shartifact_switch_rule, ", ""), re.search(r"^RULES = \((.*)\)$", self.work, re.M).group(1).replace("bash_engine_rule, ", ""))
 
-    # The four lines the personal render rewords (the template guards on them): personal text -> the work line it has. The work render keeps each work line exactly.
+    # The lines the personal render rewords (the template guards on them): personal text -> the work line it has. The work render keeps each work line exactly.
     REWORDED = {
         "              a table in a Proven section, a Decisions: line, ask/decision/grant or job ids; it belongs in the PR's agent record, playbook 5a05bfe8; a":
             "              a table in a Proven section, a Decisions: line, ledger or job ids; it belongs in the PR's agent record, playbook 5a05bfe8; a",
@@ -69,12 +69,14 @@ class PersonalRender(unittest.TestCase):
             "              names kgate and a throwaway namespace on the homelab cluster (ledger grant 21). Read-only commands (`docker ps`, `images`,",
         '    "Run the job on kgate (`run-and-wake -- kgate -- <cmd>`), or in a throwaway namespace on the homelab cluster "':
             '    "Run the job on kgate (`run-and-wake -- kgate -- <cmd>`), or in a throwaway namespace on the homelab cluster under ledger grant 21 "',
+        'ONE_TEST = "To run a test, type `kgate test <file> [Class.test_m]` or `kgate test <folder>`: one named test runs here for up to a minute, the rest on the cluster (for a long run: `run-and-wake -- kgate test <folder>`)."':
+            'ONE_TEST = "One Python test while editing is fine here: `python3 tests/<folder>/test_x.py Class.test_m` (the file run directly), `python3 -m unittest pkg.module.Class.test_name`, `pytest path.py::test_x` or `pytest -k expr`."',
         '        message = Matched(_comment_refusal(gh, repo or "OWNER/REPO"), "gh " + command)':
             '        message = Matched(PUBLIC_COMMENT % (gh.group, gh.verb, repo or "OWNER/REPO", gh.group, gh.verb), "gh " + command)',
     }
 
     def test_every_line_of_the_personal_render_is_in_the_work_render(self):
-        """The personal render only leaves lines out (the dead rule, its header entry, its flag row, its name in RULES and the count in the first line), and rewords the four REWORDED lines."""
+        """The personal render only leaves lines out (the dead rule, its header entry, its flag row, its name in RULES and the count in the first line), and rewords the REWORDED lines."""
         work = set(self.work.splitlines())
         personal = set(self.personal.splitlines())
         for personal_line, work_line in self.REWORDED.items():
