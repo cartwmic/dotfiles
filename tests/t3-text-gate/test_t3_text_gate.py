@@ -1,10 +1,11 @@
 """The check of public text in T3's own pull request and issue tools (hooks/t3_text_gate.py), before a call leaves this machine.
 
 Each case sends one harness's own hook payload to the hook command that harness's installer renders, in a scratch HOME laid out as deployed, with the real
-`public-text-check` and class table. Only `gh` is a stand-in. The keys are made up and put together here, so no scanner sees one in the repository.
+`public-text-check` and class table. Only `gh` is a stand-in. Class Functions calls the functions directly instead. The keys are made up and put together here, so no scanner sees one in the repository.
 
     python3 tests/t3-text-gate/test_t3_text_gate.py
 """
+import importlib.util
 import json
 import os
 import re
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
@@ -458,6 +460,275 @@ class Repository(Gate):
         self.assert_repo(unknown, "create_issue", projectId="another-project")
         self.assert_repo(unknown, "comment_on_issue", key="ABC-7")
         self.assert_repo(unknown, "comment_on_issue", url="https://tracker.example.test/acme/private")
+
+
+class Functions(unittest.TestCase):
+    """The functions of the gate and the leak check, called directly: one table each. Everything they write goes to a scratch folder."""
+
+    TOOLS = ("pull_request_create", "pull_request_update", "pull_request_respond", "pull_request_review", "create_issue", "comment_on_issue")
+    UNKNOWN = "unknown.invalid/unknown"
+    NOT_TEXT, NOT_COMMENTS, NOT_JSON = "a text field does not hold text", "comments is not a list of comments", "the hook payload is not a complete JSON tool call"
+
+    @classmethod
+    def setUpClass(cls):
+        """Load the files as the hook does: under the names they import each other by. The import path and the loaded modules are put back afterwards."""
+        for patch in (mock.patch.dict(sys.modules), mock.patch.object(sys, "path", list(sys.path)), mock.patch.object(sys, "dont_write_bytecode", True)):
+            patch.start()
+            cls.addClassCleanup(patch.stop)
+        for name, file in (("vouch_adapter", "executable_vouch_adapter.py"), ("t3_text_gate", "t3_text_gate.py"), ("t3_text_leak", "t3_text_leak.py")):
+            spec = importlib.util.spec_from_file_location(name, HOOKS / file)
+            sys.modules[name] = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(sys.modules[name])
+        cls.gate, cls.leak = sys.modules["t3_text_gate"], sys.modules["t3_text_leak"]
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.log = self.home / "guard.jsonl"
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_TEXT_", "PUBLIC_TEXT_", "XDG_", "GIT_"))}
+        env.update(HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / ".config"), AGENT_HARNESS_GUARD_LOG=str(self.log))
+        patch = mock.patch.dict(os.environ, env, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def a_call(self, tool, args=None, texts=(), cwd=None):
+        return self.gate.Call("claude", tool, list(texts), args or {}, cwd)
+
+    def assert_outcome(self, want, function, *args):
+        """WANT is the value FUNCTION returns, or the words of the ValueError it raises."""
+        if not isinstance(want, str):
+            return self.assertEqual(function(*args), want)
+        with self.assertRaises(ValueError) as raised:
+            function(*args)
+        self.assertEqual(str(raised.exception), want)
+
+    def test_find_texts(self):
+        table = [
+            ("pull_request_create", {"title": "t"}, [("title", "t")]),
+            ("pull_request_create", {"body": "b"}, [("body", "b")]),
+            ("pull_request_create", {"title": "t", "body": "b", "base": "main", "draft": True}, [("title", "t"), ("body", "b")]),
+            ("pull_request_update", {"number": 5, "title": "t"}, [("title", "t")]),
+            ("pull_request_update", {"number": 5, "body": "b"}, [("body", "b")]),
+            ("pull_request_respond", {"body": "b", "resolved": True}, [("body", "b")]),
+            ("pull_request_review", {"verdict": "comment", "body": "b"}, [("body", "b")]),
+            ("pull_request_review", {"comments": [{"path": "a", "line": 1, "body": "c"}]}, [("comments[0].body", "c")]),
+            ("pull_request_review", {"body": "b", "comments": [{"body": "c"}, {"path": "a"}, {"body": ""}, {"body": "d"}]},
+             [("body", "b"), ("comments[0].body", "c"), ("comments[3].body", "d")]),
+            ("create_issue", {"title": "t"}, [("title", "t")]),
+            ("create_issue", {"body": "b"}, [("body", "b")]),
+            ("comment_on_issue", {"key": "#5", "body": "b"}, [("body", "b")]),
+            # empty and missing
+            *((tool, args, []) for tool in self.TOOLS for args in ({}, {"title": "", "body": "", "comments": []}, {"title": None, "body": None, "comments": None})),
+            # a field that is not a text field of this tool
+            ("pull_request_respond", {"title": "t", "comments": [{"body": "c"}]}, []),
+            ("create_issue", {"comments": [{"body": "c"}]}, []),
+            # not text
+            ("pull_request_create", {"title": 7, "body": "b"}, self.NOT_TEXT),
+            ("pull_request_update", {"title": "t", "body": ["b"]}, self.NOT_TEXT),
+            ("pull_request_respond", {"body": {"text": "b"}}, self.NOT_TEXT),
+            ("create_issue", {"title": False}, self.NOT_TEXT),
+            ("comment_on_issue", {"body": 0}, self.NOT_TEXT),
+            ("pull_request_review", {"comments": [{"body": "c"}, {"body": 7}]}, self.NOT_TEXT),
+            # not a list of comments
+            *(("pull_request_review", {"body": "b", "comments": comments}, self.NOT_COMMENTS) for comments in ("text", '[{"body": "c"}]', {"body": "c"}, 7, ["text"], [{"body": "c"}, None])),
+        ]
+        for tool, args, want in table:
+            with self.subTest(tool=tool, args=args):
+                self.assert_outcome(want, self.gate.find_texts, tool, args)
+
+    def test_read_call(self):
+        def dynamic(server, tool, arguments):
+            return {"namespace": server, "toolName": tool, "arguments": arguments}
+        args = {"number": 5, "body": "b"}
+        names = [(harness, server % tool, args, tool) for harness in ("claude", "codex", "pi") for server in ("mcp__t3-code__%s", "mcp__t3_code__%s") for tool in self.TOOLS]
+        names += [("cursor", "MCP:" + tool, args, tool) for tool in self.TOOLS]
+        names += [("cursor", "CallDynamicTool", dynamic(server, tool, form), tool) for server in ("t3-code", "t3_code") for form in (args, json.dumps(args)) for tool in self.TOOLS]
+        for harness, name, tool_input, tool in names:
+            for cwd in ("/work", None):
+                with self.subTest(harness=harness, name=name, tool_input=tool_input, cwd=cwd):
+                    raw = json.dumps({"tool_name": name, "tool_input": tool_input, **({"cwd": cwd} if cwd else {})})
+                    self.assertEqual(self.gate.read_call(harness, raw), self.gate.Call(harness, tool, [("body", "b")], args, cwd))
+
+        def payload(name, tool_input):
+            return json.dumps({"tool_name": name, "tool_input": tool_input})
+        mine = "mcp__t3-code__comment_on_issue"
+        table = []
+        for harness in ("claude", "codex", "pi"):
+            table += [(harness, payload(*call), None) for call in (
+                ("mcp__github__create_issue", {"title": "t"}), ("mcp__t3-codes__create_issue", {"title": "t"}), ("create_issue", {"title": "t"}),  # another server, or none
+                ("mcp__t3-code__t3_thread_send", {"message": "m", "body": "b"}), ("mcp__t3-code__create_issues", {"title": "t"}), ("Bash", {"command": "echo create_issue t3-code"}),  # another tool
+                (mine, {"key": "#5"}), (mine, {"key": "#5", "body": ""}), ("mcp__t3-code__pull_request_respond", {"resolved": True}))]  # no text
+        table += [("cursor", payload(*call), None) for call in (
+            ("MCP:t3_thread_send", {"body": "b"}), ("Shell", {"command": "echo MCP:create_issue"}), ("Read", {"path": "a"}), ("CallDynamicTool", dynamic("github", "create_issue", args)),
+            ("CallDynamicTool", dynamic("t3-code", "t3_thread_send", args)), ("CallDynamicTool", dynamic("x", "y", "{")), ("MCP:comment_on_issue", {"key": "#5"}),
+            ("CallDynamicTool", {"namespace": "t3-code", "toolName": "pull_request_respond"}))]
+        for harness in ("claude", "codex", "cursor", "pi"):
+            table += [(harness, raw, None) for raw in ("", "not json", '{"tool_name": "mcp__github__create_issue", "tool_input": {"title": "t')]  # unreadable, but not a call to T3
+            table += [(harness, raw, self.NOT_JSON) for raw in (
+                '{"tool_name": "%s", "tool_input": {"body": "SECRET' % mine, '{"tool_name": "MCP:comment_on_issue", "tool_input": {"body": "SECRET',
+                '{"tool_name": "%s"}' % mine, payload(mine, "SECRET"), json.dumps([mine]), '{"tool_name": "%s", "tool_input": {"body": NaN}}' % mine,
+                '{"tool_name": "%s", "tool_input": %s' % (mine, "[" * 200000))]
+        table += [(harness, payload(mine, {"body": ["SECRET"]}), self.NOT_TEXT) for harness in ("claude", "codex", "pi")]
+        table += [("claude", payload("mcp__t3_code__pull_request_review", {"comments": '[{"body": "SECRET"}]'}), self.NOT_COMMENTS),
+                  ("cursor", payload("MCP:comment_on_issue", {"body": ["SECRET"]}), self.NOT_TEXT),
+                  ("cursor", payload("CallDynamicTool", dynamic("t3-code", "comment_on_issue", '{"body": "SECRET')), self.NOT_JSON),
+                  ("cursor", payload("CallDynamicTool", dynamic("t3-code", "comment_on_issue", ["SECRET"])), self.NOT_JSON)]
+        for harness, raw, want in table:
+            with self.subTest(harness=harness, raw=raw[:200]):
+                self.assert_outcome(want, self.gate.read_call, harness, raw)
+
+    ADDRESSES = [
+        ("https://github.com/acme/private", "acme/private"), ("https://github.com/acme/private.git", "acme/private"), ("http://github.com/acme/private", "acme/private"),
+        ("https://user@github.com/acme/private/", "acme/private"), ("git@github.com:acme/private.git", "acme/private"), ("ssh://git@github.com/acme/private", "acme/private"),
+        ("github.com/acme/private", "acme/private"), ("https://github.com/acme/app.v2.git\n", "acme/app.v2"), ("https://git.example.test/acme/private.git", UNKNOWN),
+        ("https://notgithub.com/acme/private", UNKNOWN), ("https://github.com.example.test/acme/private", UNKNOWN), ("https://github.com@example.test/acme/private", UNKNOWN),
+        ("https://example.test/github.com/acme/private", UNKNOWN), ("https://github.com/acme", UNKNOWN), ("../acme/private", UNKNOWN)]
+
+    def test_slug_of(self):
+        for address, want in self.ADDRESSES + [
+                ("acme/private", "acme/private"), ("acme/private#7", "acme/private"), (" acme/private ", "acme/private"), ("https://github.com/acme/private/issues/7", "acme/private"),
+                ("https://github.com/acme/private/pull/7/files", "acme/private"), ("https://tracker.example.test/acme/private", self.UNKNOWN), ("ABC-7", self.UNKNOWN), ("#7", self.UNKNOWN),
+                ("acme", self.UNKNOWN), ("acme/private/more", self.UNKNOWN), ("", self.UNKNOWN)]:
+            with self.subTest(address=address):
+                self.assertEqual(self.leak.slug_of(address), want)
+
+    def test_repo_of(self):
+        plain, work = self.home / "plain", self.home / "work"
+        plain.mkdir()
+        subprocess.run(["git", "init", "-q", str(work)], check=True)
+        self.assertEqual(self.leak.repo_of(self.a_call("create_issue", cwd=str(plain))), self.UNKNOWN)  # no git repository
+        self.assertEqual(self.leak.repo_of(self.a_call("create_issue", cwd=str(work))), self.UNKNOWN)  # no remote
+        for address, want in self.ADDRESSES + [("acme/private", self.UNKNOWN)]:  # as a remote, a bare OWNER/REPO is a folder
+            with self.subTest(remote=address):
+                subprocess.run(["git", "-C", str(work), "config", "remote.origin.url", address.strip()], check=True)
+                self.assertEqual(self.leak.repo_of(self.a_call("pull_request_respond", cwd=str(work))), want)
+
+        subprocess.run(["git", "-C", str(work), "config", "remote.origin.url", "https://github.com/acme/public.git"], check=True)
+        private, public, unknown, link = "acme/private", "acme/public", self.UNKNOWN, "https://github.com/acme/private/issues/7"
+        pull_request = ("pull_request_update", "pull_request_respond", "pull_request_review")
+        table = [
+            *((tool, {}, public) for tool in self.TOOLS),
+            # what the call names
+            *((tool, {"repository": address}, private) for tool in pull_request for address in (private, "https://github.com/acme/private")),
+            ("create_issue", {"scope": private}, private), ("comment_on_issue", {"url": link}, private), ("comment_on_issue", {"key": "acme/private#7"}, private),
+            ("comment_on_issue", {"url": link, "key": "acme/other#7"}, private), ("pull_request_respond", {"repository": private, "environmentId": "e"}, private),
+            ("comment_on_issue", {"key": "ABC-7"}, unknown), ("comment_on_issue", {"url": "https://tracker.example.test/acme/private"}, unknown),
+            # a number, a blank or no text names nothing
+            ("comment_on_issue", {"key": "#7"}, public), ("comment_on_issue", {"key": "7"}, public), ("comment_on_issue", {"key": 7}, public),
+            ("pull_request_respond", {"repository": "  "}, public), ("pull_request_respond", {"repository": 7}, public),
+            # an argument the tool does not have
+            *(("pull_request_create", {name: private}, public) for name in ("repository", "url", "scope", "key", "projectId")),
+            *((tool, {name: private}, public) for tool in pull_request for name in ("url", "scope", "key", "projectId")),
+            *(("create_issue", {name: private}, public) for name in ("repository", "url", "key", "environmentId")),
+            *(("comment_on_issue", {name: private}, public) for name in ("repository", "scope", "environmentId")),
+            # another machine or project
+            *((tool, {"environmentId": "e"}, unknown) for tool in ("pull_request_create", *pull_request)), *((tool, {"projectId": "p"}, unknown) for tool in ("create_issue", "comment_on_issue")),
+            ("comment_on_issue", {"key": "#7", "projectId": "p"}, unknown)]
+        for tool, args, want in table:
+            with self.subTest(tool=tool, args=args):
+                self.assertEqual(self.leak.repo_of(self.a_call(tool, args, cwd=str(work))), want)
+        for error in (FileNotFoundError("git"), subprocess.TimeoutExpired("git", 5)):
+            with self.subTest(git=error), mock.patch.object(self.leak.subprocess, "run", side_effect=error):
+                self.assertEqual(self.leak.repo_of(self.a_call("create_issue", cwd=str(work))), unknown)
+
+    def test_way_past(self):
+        comment = "public-text-check --repo %s --file comment=F && gh {} comment N --repo %s --body-file F"
+        no_way = 'has no logged way past: say it in other words, or ask a person to start the harness with T3_TEXT_LEAK_OFF="reason".'
+        above = "put its file and line on a line of their own above the text, which stays as it was"
+        table = [  # the tool, its command, words the agent needs with it
+            ("pull_request_create", "pr-open --repo %s --title T --body-file F", "with --base and --draft added if the call had them"),
+            ("pull_request_update", "pr-open --edit N --repo %s --title T --body-file F", "The title or body of a closed or merged pull request " + no_way),
+            ("pull_request_respond", comment.format("pr"), "for a review thread, " + above),
+            ("pull_request_review", comment.format("pr"), "for a line comment, " + above),
+            ("create_issue", "issue-open --repo %s --title T --body-file F", "With --label and --assignee added if the call had them"),
+            ("comment_on_issue", comment.format("issue"), "F is a file with the text")]
+        self.assertEqual([row[0] for row in table], list(self.TOOLS))
+        for tool, command, words in table:
+            for repo, shown in (("acme/app", "acme/app"), (self.UNKNOWN, "OWNER/REPO")):
+                for args in ({}, {"private": tool != "pull_request_create"}):  # only a new pull request can be private
+                    with self.subTest(tool=tool, repo=repo, args=args):
+                        said, _, last = self.leak.way_past(self.a_call(tool, args), repo).rpartition("\n")
+                        self.assertEqual(last, '  PUBLIC_TEXT_SKIP="reason" ' + command.replace("%s", shown))
+                        self.assertIn(words, said)
+                        self.assertEqual("text for any place but GitHub " + no_way in said, repo == self.UNKNOWN)
+        for repo in ("acme/app", self.UNKNOWN):
+            self.assertEqual(self.leak.way_past(self.a_call("pull_request_create", {"private": True}), repo), "A false hit: a private pull request " + no_way)
+
+    def test_run_check(self):
+        broke = "t3-text-made: create_issue was not sent, because the check broke: %s. A person can switch it off: start the harness with T3_TEXT_MADE_OFF=\"reason\"."
+        checked = mock.Mock()
+        table = [  # what the check does, the switch, the refusal, the row in the log, whether the check ran
+            ({"return_value": (None, {"repo": "acme/app"})}, None, None, {"action": "allow", "repo": "acme/app"}, True),
+            ({"return_value": ("Say why.", {"repo": "acme/app"})}, None, "t3-text-made: create_issue was not sent. Say why.", {"action": "refuse", "repo": "acme/app"}, True),
+            ({"side_effect": RuntimeError("SECRET")}, None, broke % "RuntimeError", {"action": "error", "reason": "RuntimeError"}, True),
+            ({"side_effect": UnicodeError("SECRET")}, None, broke % "UnicodeError", {"action": "error", "reason": "UnicodeError"}, True),
+            ({"side_effect": self.gate.CheckBroken("the table is missing")}, None, broke % "the table is missing", {"action": "error", "reason": "the table is missing"}, True),
+            ({"return_value": ("Say why.", {})}, "a false hit", None, {"action": "off", "reason": "a false hit"}, False),
+            ({"return_value": ("Say why.", {})}, "  ", "t3-text-made: create_issue was not sent. Say why.", {"action": "refuse"}, True)]
+        call = self.a_call("create_issue", texts=[("title", "SECRET")], cwd="/work")
+        for does, switch, want, row, ran in table:
+            with self.subTest(does=does, switch=switch), mock.patch.dict(sys.modules, t3_text_made=checked), mock.patch.dict(os.environ, {} if switch is None else {"T3_TEXT_MADE_OFF": switch}):
+                self.log.unlink(missing_ok=True)
+                checked.check = mock.Mock(**does)
+                self.assertEqual(self.gate.run_check("made", call), want)
+                self.assertEqual(checked.check.call_args_list, [mock.call(call)] if ran else [])
+                self.assert_one_row({"rule": "t3-text-made", "tool": "create_issue", "harness": "claude", "cwd": "/work", **row})
+        self.log.unlink()
+        self.assertEqual(self.gate.run_check("nowhere", call), broke.replace("made", "nowhere").replace("MADE", "NOWHERE") % "ModuleNotFoundError")
+        self.assert_one_row({"rule": "t3-text-nowhere", "tool": "create_issue", "harness": "claude", "cwd": "/work", "action": "error", "reason": "ModuleNotFoundError"})
+
+    def assert_one_row(self, want):
+        text = self.log.read_text()
+        self.assertNotIn("SECRET", text)
+        (row,) = [json.loads(line) for line in text.splitlines()]
+        self.assertRegex(row.pop("ts"), r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertEqual(row, want)
+
+    def checker(self, status, stderr=None):
+        """A stand-in for run_checker that keeps what it was given. With no STDERR it names each line that holds HIT, in the words of public-text-check."""
+        def run(repo, files):
+            self.asked = repo, {surface: Path(path).read_bytes().decode() for surface, path in files}
+            self.paths = [Path(path) for _, path in files]
+            hits = ["  %s:%d: made up" % (surface, n) for surface, text in self.asked[1].items() for n, line in enumerate(text.split("\n"), 1) if "HIT" in line]
+            return status, "\n".join(["refused:", *hits, ""]) if stderr is None else stderr
+        return mock.patch.object(self.leak, "run_checker", run)
+
+    def test_check_maps_a_hit_back_to_its_field_and_line(self):
+        table = [  # the texts, with | for a line end; the hits; the files the checker gets
+            ([("title", "HIT")], [("title", 1)], {"commit": "HIT"}),
+            ([("title", "a|HIT")], [("title", 2)], {"commit": "a\nHIT"}),
+            ([("body", "HIT|b|HIT")], [("body", 1), ("body", 3)], {"comment": "HIT\nb\nHIT"}),
+            ([("body", "||HIT|")], [("body", 3)], {"comment": "\n\nHIT\n"}),
+            ([("title", "a|HIT"), ("body", "b|c|HIT")], [("title", 2), ("body", 3)], {"commit": "a\nHIT", "comment": "b\nc\nHIT"}),
+            ([("body", "b|"), ("comments[0].body", "HIT"), ("comments[1].body", "c|d|HIT"), ("comments[4].body", "|HIT")],
+             [("comments[0].body", 1), ("comments[1].body", 3), ("comments[4].body", 2)], {"comment": "b\n\nHIT\nc\nd\nHIT\n\nHIT"})]
+        for texts, hits, files in table:
+            for end in ("\n", "\r\n", "\r"):
+                with self.subTest(texts=texts, end=end), self.checker(1):
+                    call = self.a_call("pull_request_review", {"repository": "acme/app"}, [(field, text.replace("|", end)) for field, text in texts])
+                    refusal, details = self.leak.check(call)
+                    self.assertEqual(self.asked, ("acme/app", files))
+                    self.assertEqual(re.findall(r"^  (\S+) line (\d+): made up$", refusal, re.M), [(field, str(line)) for field, line in hits])
+                    self.assertEqual(details["matched"], [{"field": field, "line": line, "class": "made up"} for field, line in hits])
+                    self.assertEqual(details["repo"], "acme/app")
+                    self.assertNotIn("HIT", refusal + json.dumps(details))
+                    self.assertTrue(refusal.endswith(self.leak.way_past(call, "acme/app")))
+                    self.assertFalse(any(path.exists() for path in self.paths))
+
+    def test_check_reads_the_exit_status(self):
+        call = self.a_call("comment_on_issue", {"key": "acme/app#7"}, [("body", "HIT")])
+        with self.checker(0):
+            refusal, details = self.leak.check(call)
+        self.assertIsNone(refusal)
+        self.assertEqual((details["repo"], sorted(details)), ("acme/app", ["duration_s", "repo"]))
+        with self.checker(1):
+            self.assertIn("  body line 1: made up\n", self.leak.check(call)[0])
+        for status in (2, 3, -9):
+            with self.subTest(status=status), self.checker(status, "SECRET"), self.assertRaises(self.gate.CheckBroken) as raised:
+                self.leak.check(call)
+            self.assertEqual(str(raised.exception), "public-text-check could not check the text (exit %d; its log says why)" % status)
+            self.assertFalse(any(path.exists() for path in self.paths))
 
 
 class Installers(unittest.TestCase):

@@ -38,7 +38,7 @@ Log: one row per call in `~/.local/state/agent-harness/guard.jsonl` with rule `t
 
 To add another check of the same text, write `hooks/t3_text_NAME.py` and add NAME to `CHECKS` in `t3_text_gate.py`, whose header has the contract.
 
-Not covered: Antigravity (our notes have it running hooks for shell commands only; the installed version, 1.6.1, was not tried, and issue #2155 tracks it); the messages of the commits that `pull_request_create` pushes; T3's feedback tool; a call made by T3 itself or from its own screens.
+Not covered: Antigravity, not yet (a test on version 1.6.1 shows that its hooks see tool calls too, so it can be covered; issue #2155 tracks it); the messages of the commits that `pull_request_create` pushes; T3's feedback tool; a call made by T3 itself or from its own screens.
 
 ### Way back
 
