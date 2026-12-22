@@ -1,6 +1,6 @@
 # Worker prompts
 
-Three kinds of worker, all read-only, all started with the cheapest agent that can read (Claude Code: `subagent_type: reader` for files, `general-purpose` with `model: haiku` where a command must run; the `scout` seat, Haiku 5.5 xhigh). Every prompt starts with the seat line (`Seat: scout, <model>.`) and the shell rules. A worker writes only the one file it is told to, calls no tool that asks the user anything, and changes nothing it reads. At most ten at once; save each worker's file before the next wave. A reading helper has no file-writing, T3, Plane or memory tools: write your one file with the shell, and read a T3 thread with `t3 thread show`. A row that only Plane or memory can prove is `UNVERIFIED`; the auditing agent opens it.
+Three kinds of worker, all read-only, all started with the cheapest agent that can read (Claude Code: `subagent_type: reader` for files, `general-purpose` with `model: haiku` where a command must run; the `scout` seat, Haiku 5.5 xhigh). Every prompt starts with the seat line (`Seat: scout, <model>.`) and the shell rules. A worker writes only the one file it is told to, calls no tool that asks the user anything, and changes nothing it reads. At most ten at once; save each worker's file before the next wave.
 
 ## Extract (one worker per `sources/*.md` file)
 
