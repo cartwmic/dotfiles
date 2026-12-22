@@ -221,18 +221,21 @@ class Refusal(Scratch):
     def test_a_rebase_of_no_dot_commits_is_refused_until_the_printed_repair_command_runs(self):
         repo = self.branch_with_pushed_no_dot_commits()
         env = self.identity_env("Real Person", REAL_EMAIL)
+        # An empty commit too: a plain amend stops on one, and the printed command must not.
+        empty = self.git("commit", "-q", "--allow-empty", "-m", "empty old3", cwd=repo, env=self.identity_env("Real Person", NO_DOT_EMAIL))
+        self.assertEqual(empty.returncode, 0, empty.stderr)
         rebase = self.git("rebase", "-q", "origin/main", cwd=repo, env=env)
         self.assertEqual(rebase.returncode, 0, rebase.stderr)
         refused = self.run_guard(repo, self.head(repo))
         self.assertEqual(refused.returncode, 1, refused.stderr)
-        self.assertEqual(refused.stderr.count(f"author email is a placeholder ({NO_DOT_EMAIL})"), 2, refused.stderr)
+        self.assertEqual(refused.stderr.count(f"author email is a placeholder ({NO_DOT_EMAIL})"), 3, refused.stderr)
         # The command comes from the refusal text, so a wrong command there fails here.
         commands = [line.strip() for line in refused.stderr.splitlines() if line.strip().startswith("git rebase ")]
         self.assertEqual(len(commands), 1, refused.stderr)
         fixed = subprocess.run(["sh", "-c", commands[0]], cwd=repo, env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(fixed.returncode, 0, fixed.stderr)
         self.assertEqual(self.git("log", "--format=%s %ae %ce", "origin/main..HEAD", cwd=repo).stdout.splitlines(),
-                         [f"add old2 {REAL_EMAIL} {REAL_EMAIL}", f"add old1 {REAL_EMAIL} {REAL_EMAIL}"])
+                         [f"empty old3 {REAL_EMAIL} {REAL_EMAIL}", f"add old2 {REAL_EMAIL} {REAL_EMAIL}", f"add old1 {REAL_EMAIL} {REAL_EMAIL}"])
         r = self.run_guard(repo, self.head(repo))
         self.assertEqual((r.returncode, r.stderr), (0, ""))
 

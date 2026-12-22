@@ -37,8 +37,8 @@ if (( fail )); then
   cat >&2 <<'EOF'
 git-author-guard: push refused. Fix the identity, then the new commits:
   git config --unset user.email; git config --unset user.name   # drop a repo-level override
-  git commit --amend --reset-author --no-edit                   # for the last commit
-  git rebase origin/main --exec 'git commit --amend --reset-author --no-edit'   # for several commits
+  git commit --amend --allow-empty --reset-author --no-edit     # for the last commit
+  git rebase origin/main --exec 'git commit --amend --allow-empty --reset-author --no-edit'   # for several commits
 The rebase rewrites every commit since origin/main and makes you their author.
 If the branch was pushed before, a rebase needs: git push --force-with-lease
 Never run plain `git config user.*` in a shared repo or worktree; use `git -c user.name=... -c user.email=...` for test commits.
