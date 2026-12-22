@@ -8,7 +8,7 @@ In this repo the list is [tests/promises.toml](../tests/promises.toml) and the C
 
 ## When it fails
 
-It prints the promise in plain words and the test that failed. Fix the code. If the promise itself should change, that is the owner's decision: ask, then `land --override <card-id>`.
+It prints the promise in plain words and the test that failed. Fix the code. If the promise itself should change, that needs the owner's answer. Today a yes is not enough to merge it: `land` still needs green tests, with an override too. A follow-up has to close that gap.
 
 ## The list
 
@@ -65,4 +65,4 @@ Way back: delete the `promise` lines of `scripts/ci-linux.sh`.
 
 - It judges one pull request at a time. A pull request that weakens a test and breaks nothing passes, and so does one that takes a promise off the list; the next one is judged by what they left. Review has to catch those edits.
 - A pull request can delete the CI step itself, because `scripts/ci-linux.sh` runs from the pull request. Review has to catch that too.
-- `land --override` still waits for green checks, so by itself it does not get a changed promise past a red step.
+- The work computer's golden file is not on the list, because honest pull requests refresh it.

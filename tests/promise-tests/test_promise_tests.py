@@ -93,7 +93,7 @@ class PromiseTests(unittest.TestCase):
         self.assertEqual((code, outcome["result"]), (1, "failed"), out)
         self.assertIn("BROKEN PROMISE: The gate refuses bad text.", out)
         self.assertIn(said, out)
-        self.assertIn("land --override <card-id>", out)
+        self.assertIn("needs the owner's answer", out)
 
     def test_an_honest_change_passes_and_leaves_one_outcome_line(self):
         self.write("gate.py", "BAD = {'bad'}\n\ndef allowed(text):\n    return text not in BAD\n")

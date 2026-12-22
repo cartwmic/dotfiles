@@ -115,12 +115,10 @@ def run_command(tree, command, expect):
     return len(expect) - len(missing), wrong + ["`%s` did not print: %s" % (command, e) for e in missing]
 
 
-def check(promise, repo, judge, scratch):
-    present = [f for f in promise["files"] if git(repo, "ls-tree", judge, "--", f.rstrip("/"))]
-    missing = ["the list names %s, which is not in the copy at %s" % (f, judge) for f in promise["files"] if f not in present]
+def check(promise, absent, judge, tree, scratch):
+    missing = ["the list names %s, which is not in the copy at %s" % (f, judge) for f in promise["files"] if f in absent]
     if missing:
         return 0, missing
-    tree = copy_tree(repo, judge, [f.rstrip("/") for f in present], scratch)
     if "tests" in promise:
         return run_python(tree, promise["tests"], scratch)
     return run_command(tree, promise["command"], promise["expect"])
@@ -145,22 +143,25 @@ def main(argv):
         print("promise-tests: %s has no %s yet, so this branch's own copy judges it" % (base_ref, list_path))
         judge = head
     promises = read_list(git(repo, "show", "%s:%s" % (judge, list_path)).decode(), "%s at %s" % (list_path, judge[:9]))
+    files = {f for p in promises for f in p["files"]}
+    absent = {f for f in files if not git(repo, "ls-tree", judge, "--", f.rstrip("/"))}
     broken = []
-    for promise in promises:
-        print("promise-tests: checking: %s" % promise["says"], flush=True)
-        started = time.monotonic()
-        with tempfile.TemporaryDirectory(prefix="promise-tests-") as scratch:
-            ran, wrong = check(promise, repo, judge, scratch)
-        if wrong:
-            broken.append((promise["says"], wrong))
-        print("promise-tests: " + json.dumps({"promise": promise["says"], "tests_run": ran, "result": "failed" if wrong else "passed",
-                                              "seconds": round(time.monotonic() - started, 1)}), flush=True)
+    with tempfile.TemporaryDirectory(prefix="promise-tests-") as scratch:
+        tree = copy_tree(repo, judge, sorted(f.rstrip("/") for f in files - absent), scratch)
+        for promise in promises:
+            print("promise-tests: checking: %s" % promise["says"], flush=True)
+            started = time.monotonic()
+            ran, wrong = check(promise, absent, judge, tree, scratch)
+            if wrong:
+                broken.append((promise["says"], wrong))
+            print("promise-tests: " + json.dumps({"promise": promise["says"], "tests_run": ran, "result": "failed" if wrong else "passed",
+                                                  "seconds": round(time.monotonic() - started, 1)}), flush=True)
     for says, wrong in broken:
         print("\npromise-tests: BROKEN PROMISE: %s" % says)
         for line in wrong:
             print("  " + line)
         print("  These are %s's tests, run on this branch's code. Fix the code so they pass.\n"
-              "  Changing this promise is the owner's decision: ask, then `land --override <card-id>`." % base_ref)
+              "  A real change to this promise needs the owner's answer: ask before you go on." % base_ref)
     return 1 if broken else 0
 
 
