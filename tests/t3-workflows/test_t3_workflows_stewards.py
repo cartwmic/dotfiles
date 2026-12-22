@@ -1411,7 +1411,7 @@ for (const [what, text, want, name = LOG] of [
   ['no start', receiptText({}, { started: undefined }), TIMES], ['no end', receiptText({}, { finished: undefined }), TIMES], ['the end is in the future', receiptText({}, { finished: hoursAgo(-1) }), TIMES],
   ['no newest request', receiptText({ [USAGE]: { newest_request: undefined } }), TIMES, USAGE], ['newest request is null', receiptText({ [USAGE]: { newest_request: null } }), TIMES, USAGE],
   ['newest request after the end', receiptText({ [USAGE]: { newest_request: hoursAgo(0.5) } }), TIMES, USAGE],
-  ['old data in a new copy', receiptText({ [USAGE]: { newest_request: hoursAgo(40).replace('Z', '.123Z') } }), 'newest request: 40 hours', USAGE],
+  ['old data in a new copy', receiptText({ [USAGE]: { newest_request: hoursAgo(40.01).replace('Z', '.123Z') } }), 'newest request: 40 hours', USAGE],
 ]) same(stewardsMod.receiptProblem(text, name, now), want, what);
 
 // What is there: each way an input can be useless. One bad input does not stop the check of the others.
