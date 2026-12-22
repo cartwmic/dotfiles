@@ -170,26 +170,19 @@ class DropInShell(unittest.TestCase):
 
 
 class AgentFence(unittest.TestCase):
-    """dot_config/systemd/user/app-t3code.slice.d/90-agent-fence.conf: the agents' parent slice may only be throttled, never made to kill."""
-    DROPIN = ROOT / "dot_config/systemd/user/app-t3code.slice.d/90-agent-fence.conf"
+    """dot_config/systemd/user/app-t3code.slice.d/40-agent-fence.conf: the default limits for the agents' parent slice. This file may only throttle; systemd-oomd can still end a session."""
+    DROPIN = ROOT / "dot_config/systemd/user/app-t3code.slice.d/40-agent-fence.conf"
 
-    def settings(self):
-        return dict(line.split("=", 1) for line in self.DROPIN.read_text().splitlines() if re.match(r"^[A-Za-z]+=", line))
+    def test_it_sets_exactly_the_default_memory_limit_and_a_low_cpu_weight(self):
+        # Nothing here ends a process: MemoryMax, MemorySwapMax, TasksMax and an OOM policy can. T3 owns its own MemoryMax on the child slice and this file must not add to it.
+        self.assertCountEqual(parse(self.DROPIN), [("Slice", "MemoryHigh", "12G"), ("Slice", "CPUWeight", "10")])
 
-    def test_it_throttles_with_a_memory_high_and_a_low_cpu_weight(self):
-        s = self.settings()
-        self.assertRegex(s.get("MemoryHigh", ""), r"^\d+[KMGT]?$")
-        self.assertLess(int(s["CPUWeight"]), 100)
-
-    def test_it_sets_nothing_that_can_kill_a_process(self):
-        # MemoryMax, MemorySwapMax, TasksMax and an OOM policy can end an agent; T3 owns its own MemoryMax on the child slice and this file must not add to it.
-        self.assertEqual(set(self.settings()), {"MemoryHigh", "CPUWeight"}, "this drop-in only throttles: use MemoryHigh and CPUWeight")
-
-    def test_its_name_sorts_after_t3s_runtime_drop_ins(self):
-        self.assertGreater(self.DROPIN.name, "50-MemoryHigh.conf")   # T3's set-property --runtime writes 50-*.conf; the later name wins at each reload
+    def test_its_name_sorts_before_the_values_a_person_saves(self):
+        self.assertLess(self.DROPIN.name, "50-MemoryHigh.conf")   # `agent-limits` saves with set-property, which writes 50-*.conf; the later name wins at each reload
+        self.assertEqual([p.name for p in self.DROPIN.parent.iterdir()], [self.DROPIN.name])
 
     def test_the_service_script_reloads_when_it_changes(self):
-        self.assertIn('include "dot_config/systemd/user/app-t3code.slice.d/90-agent-fence.conf"', TEMPLATE.read_text())
+        self.assertIn('include "dot_config/systemd/user/app-t3code.slice.d/40-agent-fence.conf"', TEMPLATE.read_text())
 
 
 def parse(path):
