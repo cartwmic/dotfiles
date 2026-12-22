@@ -31,6 +31,16 @@ the field existed keeps its hash. `change intent` refuses a new or edited
 intent without it. `change brief` prints the examples first, and
 `change review` shows them to each reviewer.
 
+A request with `design: reviewed <id>` asks the owner to approve a plan, so
+`--ask` also needs `planRecord`: the path of a plan record, from the intent
+file's folder, that `plan-record check` passes. Without one that passes, no
+card opens. The card shows what the record says: what became of each owner
+message, what the plan deletes and what it leaves out. The field is not
+hashed, so it changes no intent that is already approved, and only `--ask`
+reads it. The same request text always gets the same card, so `--ask` with a
+corrected record is refused while the card with the older one is open. The
+message says how to withdraw that card and ask again.
+
 The file gains `sha256` and, with `--ask`, `card` (the decision run ID). No vouch round
 rewrites the owner's words. The card shows the exact record. The owner can
 answer directly on desktop or mobile. Main can relay a listed choice with
