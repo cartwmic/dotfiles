@@ -4,7 +4,8 @@
 // is at most 60 lines, and that no other turn started after it; (3) sends a fresh-context turn to the same thread (`t3_thread_send` with `freshContext: true`, from a Haiku builder helper,
 // because the `t3` command line has no such flag); (4) checks in code that the fresh turn landed AND that T3 recorded it as fresh (`freshContext = 1` in the run's payload); then logs one row.
 // Any failed check logs `coordinator-clear-skipped` with the reason and stops. Nothing clears without a fresh note.
-// Unsent notices: unless Main ran coordinator-digest since the last note, step (1) lists every one of them and step (2) puts back any the new note lost (one `notice-check` row each run).
+// Unsent notices: unless Main ran coordinator-digest since the last note, step (1) lists every one of them and step (2) puts back any the new note lost,
+// even past 60 lines, and logs one `notice-check` row. A run that stops before that logs only why it stopped.
 //
 // Mechanism is in code: the approval, the env switch, the model, the waits, the checks, the verification and the logging. The helper only sends the one message.
 // Every row carries `run` and `duration_ms`. The update turn's timeout comes from observed Coordinator turns (tests/t3-workflows/test_coordinator_clear.py quotes the numbers).
@@ -143,9 +144,9 @@ export function parseUnsentFyis(note: string): string[] {
   return bullets.map((text) => text.trim().replace(/\s+/g, " ")).filter((text) => text && !/^(none|nothing|n\/a)\.*$/i.test(text));
 }
 
-// True when the shell command runs coordinator-digest, not when it only names it (`cat`, `command -v`, a search).
+// True when the shell command runs coordinator-digest, not when it only names it (`cat`, `command -v`, a search) or asks for its help.
 export function runsDigest(command: string): boolean {
-  return /(?:(?:^|;|&&|\|\||[({])\s*|\s-l?c\s+['"])coordinator-digest(?=$|[\s;&|)'"])/m.test(command);
+  return /(?:(?:^|;|&&|\|\||[({])\s*|\s-l?c\s+['"])coordinator-digest(?!\s+(?:-h|--help)\b)(?=$|[\s;&|)'"])/m.test(command);
 }
 
 // Puts back the notices missing from the rewritten note, under its own heading or a new one.
