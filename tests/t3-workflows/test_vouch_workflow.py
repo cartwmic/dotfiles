@@ -139,7 +139,7 @@ for (const [shown, replies] of [[false, refused], [true, uncounted]]) for (const
 }
 """)
 
-    def test_a_rerun_shows_an_earlier_reply_until_it_is_read(self):
+    def test_an_earlier_reply_blocks_a_clean_rerun_until_it_is_read(self):
         self.replay(r"""
 const said = 'Existing parallelism omitted';
 script.reply = name => name === 'review-neon' ? {...pass(), unread:[said]} : pass();
@@ -150,14 +150,16 @@ same((await submit()).result.outcome, 'reviewer-failed', 'the evidence changed a
 script.reply = () => pass(clumsy);
 const shown = async () => { const {result} = await submit(); return [result, result.findings.filter(f => f.kind === 'unread-reply')]; };
 let [result, unread] = await shown();
-same([result.passed,logged().unread,unread.map(f => f.reviewer)], [true,2,['neon','opus']], 'a clean rerun still shows both');
+same([result.passed,logged().unread,unread.map(f => f.reviewer)], [false,2,['neon','opus']], 'a clean rerun is blocked by both');
+same([result.outcome,result.rounds,verify().sign_off,result.findings.filter(f => f.kind === 'workflow').length], ['blocked',1,false,1], 'says why');
 if (!result.summary.slice(0, 500).includes('vouch read ') || !unread[0].detail.includes(said) || !unread[1].detail.includes('No undo')) fail(result.summary);
 const read = f => require('node:child_process').execFileSync('sh', ['-c',
-  /vouch (read .*?)\. it /.exec(f.detail)[1].replace(/^/, bin + ' ').replace('YOU', 'lead').replace('misleading|notes|nothing', 'misleading')]);
+  /vouch (read .*?)\. it /.exec(f.detail)[1].replace(/^/, bin + ' ').replace('YOU', 'lead').replace('misleading|notes|nothing', 'notes')]);
 read(unread[0]);
 [result, unread] = await shown();
-same([result.passed,unread.map(f => f.reviewer)], [true,['opus']], 'the other one is still shown');
+same([result.passed,unread.map(f => f.reviewer)], [false,['opus']], 'the other one still blocks');
 read(unread[0]);
+same(verify().sign_off, true, 'the clean review counts, with no rerun');
 [result, unread] = await shown();
 same([result.passed,logged().unread,unread], [true,0,[]], 'both read');
 """)

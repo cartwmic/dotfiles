@@ -72,8 +72,12 @@ drafts and do not come here.
    `faults`, the tries that could not be counted, and `unread`.
 5. `unread` holds every such try on this path, from earlier submissions too, with its raw
    reply, or only its thread ID when T3 refused it. Each result lists them first, as
-   `unread-reply`, whether or not the page passes, until the lead has read them and runs
+   `unread-reply`, until the lead has read them and runs
    `vouch read FILE --submission ID --by WHO --found misleading|notes|nothing`.
+6. A reply that stopped a review (`stops`) also blocks every later sign-off of this path
+   until then. After `notes` or `nothing` the last clean review counts, with no rerun.
+   After `misleading` the page stays blocked until its text changes. A try that was cut
+   short and then repeated is listed but blocks nothing. An owner waiver still counts.
 
 The result includes `passed`, `outcome` (`passed`, `blocked`, `reviewer-failed` or
 `check-failed`), `rounds` (one when a review was recorded, else zero), `findings`,
@@ -147,7 +151,7 @@ The ledgers are never written. Any read, decode, payload, or log-corroboration f
 `verify --json FILE` prints one JSON object on stdout for every state and exit code; hints go to stderr:
 `{"file","sha256","level","state","failed","lacking","waive","sign_off"}`.
 - `state`: `passed`, `waived`, `lowered`, `failed`, `not-recorded` or `bytes-changed`.
-- `failed`: checks whose latest record for these bytes failed. `lacking`: checks that never ran on these bytes. A name is in at most one list.
+- `failed`: checks whose latest record for these bytes failed. `lacking`: checks that never ran on these bytes. A name is in at most one list. Both are empty when only an unread reply blocks.
 - `waive`: the waive record, or null.
 - `sign_off`: true only for `passed` or `waived` at level `sign-off`. This is the one sign-off rule; every caller reads it and nothing else.
 - Exit 0 for `passed`, `waived` and `lowered`; 1 for the rest.

@@ -310,7 +310,7 @@ class AddRunVerify(Base):
         self.assertTrue(self.signed_off(f))
         self.assertEqual(self.judge(f, receipt).returncode, 1, "a submission is judged once")
 
-    def test_a_reply_that_cannot_be_counted_is_shown_until_it_is_read(self):
+    def test_a_reply_that_cannot_be_counted_blocks_until_it_is_read(self):
         f, other = self.write("r.md"), self.write("other.md")
         read = lambda token, *more, file=f: self.vouch("read", file, "--submission", token, *(more or ("--by", "lead", "--found", "notes")))
         stopped, reply = self.submit(f), dict(unread=["Hides that there is no undo"])
@@ -322,7 +322,11 @@ class AddRunVerify(Base):
         self.assertEqual(json.loads(self.judge(other, self.submit(other)).stdout)["unread"], [], "another page")
         for _ in range(2):
             self.assertEqual(json.loads(self.judge(f, self.submit(f)).stdout)["unread"], first["unread"])
-            self.assertTrue(self.signed_off(f))
+            self.assertFalse(self.signed_off(f), "a clean rerun does not clear it")
+        refused = self.vouch("verify", f)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn(stopped["submission"], refused.stderr)
+        self.assertIn("vouch read", refused.stderr)
         for wrong in (["--by", "lead"], ["--found", "notes"], ["--by", " ", "--found", "notes"], ["--by", "lead", "--found", "fine"]):
             self.assertEqual(read(stopped["submission"], *wrong).returncode, 2, wrong)
         for token, file in (("unknown", f), (stopped["submission"], other)):
@@ -332,6 +336,17 @@ class AddRunVerify(Base):
         self.assertEqual(read(stopped["submission"]).returncode, 1, "marked once")
         self.assertTrue(self.signed_off(f))
         self.assertEqual(json.loads(self.judge(f, self.submit(f)).stdout), {"round": 1, "faults": [], "unread": []})
+
+    def test_a_reply_read_as_misleading_blocks_until_the_page_changes(self):
+        f = self.write("r.md")
+        stopped = self.submit(f)
+        self.judge(f, stopped, neon=dict(unread=["Hides that there is no undo"]))
+        self.assertEqual(self.vouch("read", f, "--submission", stopped["submission"], "--by", "lead", "--found", "misleading").returncode, 0)
+        self.judge(f, self.submit(f))
+        self.assertFalse(self.signed_off(f))
+        self.write("r.md", "There is no undo\n")
+        self.assertEqual(json.loads(self.judge(f, self.submit(f)).stdout)["round"], 2, "the held review was not a sign-off")
+        self.assertTrue(self.signed_off(f))
 
     def test_a_reply_is_kept_when_the_page_changed_during_the_review(self):
         f = self.write("r.md")

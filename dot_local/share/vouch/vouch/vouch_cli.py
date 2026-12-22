@@ -458,6 +458,9 @@ def cmd_verify(call: Call) -> int:
         call.stats["waive_fault"] = result.waive_fault
         if result.waive_decision is not None:
             call.stats["decision"] = result.waive_decision
+    if result.held and not result.lacking:
+        return call.stop(f"{path}: {d.NOT_PASSED}. The reply that stopped submission {result.held[0]['submission']} is unread, or was read as misleading about this text",
+                         1, read_next(t))
     if result.level == d.SIGN_OFF_LEVEL:
         return call.stop(f"{path}: {d.NOT_PASSED} (level sign-off). Check {', '.join(result.lacking)}", 1, check_next(t))
     if result.says != d.NOT_PASSED:

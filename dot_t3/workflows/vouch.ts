@@ -185,7 +185,7 @@ workflow("vouch", {
       findings.push({ ...problem("Its reply cannot be counted: " + f.reason, "reviewer-failed"), reviewer: f.reviewer });
     }
   }
-  // First, because the notice is cut short. A rerun shows these too, until somebody marks them as read.
+  // First, because the notice is cut short. A rerun shows these too, until somebody marks them as read. `vouch verify` refuses until then.
   findings.unshift(...judged.unread.map((r) => ({ ...problem(
     "Read this, then run: vouch read '" + file.replaceAll("'", "'\\''") + "' --submission " + r.submission + " --by YOU --found misleading|notes|nothing. "
     + r.reason + ", in thread " + r.thread + (r.reply === undefined ? "" : ": " + JSON.stringify(r.reply)), "unread-reply"), reviewer: r.reviewer })));
