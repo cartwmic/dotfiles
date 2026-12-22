@@ -472,6 +472,11 @@
       "kind": "approval-row",
       "id": "t3-task-98d593db-9b83-48a4-b639-9b2b1d2ba989",
       "reason": "One-off T3 reminder for Michael on omarchy; a reminder, not a durable agent."
+    },
+    {
+      "kind": "approval-row",
+      "id": "t3-task-59e2f323-b96c-41ac-b6c7-75932fdf2080",
+      "reason": "Weekly Stop-hook utility check on omarchy (agent-check utility-sample); runs a model call without a durable thread or pod of its own."
     }
   ]
 }
