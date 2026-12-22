@@ -996,6 +996,7 @@ const shows=brief=>{ for(const text of ['line-1: 1. Keep spaces','line-2: 2. Inc
 shows(part.agents[0].brief);
 assert.match(part.agents[0].brief,/one for every key above, saying what you checked\. Skip none/);
 same(part.trace.find(r=>r.outcome==='recorded').covers,[2]);
+same(part.record.rounds[0].reviewers[0].covered,R.lineKeys(record,principlesText),'a row for every key is still needed');
 cli('settle','7','1-'+first.name+'-1','fixed');
 says=()=>({});
 shows((await review()).agents[0].brief);
