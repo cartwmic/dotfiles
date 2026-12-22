@@ -129,6 +129,12 @@ class InprocTest(unittest.TestCase):
         self.assertIn("ModuleNotFoundError", isolated.stderr, "isolated stays -I: the script's folder is not on sys.path")
 
 
+    def test_an_alarm_the_script_leaves_set_does_not_stay_in_this_process(self):
+        (self.dir / "alarm.py").write_text("import signal\nsignal.signal(signal.SIGALRM, lambda *_: None)\nsignal.setitimer(signal.ITIMER_REAL, 600)\nprint('set')\n")
+        before = signal.getsignal(signal.SIGALRM), signal.getitimer(signal.ITIMER_REAL)
+        self.assertEqual(inproc.run_script(self.dir / "alarm.py").stdout, "set\n")
+        self.assertEqual((signal.getsignal(signal.SIGALRM), signal.getitimer(signal.ITIMER_REAL)), before)
+
     def test_no_bytecode_is_python_dash_b_in_both_forms_and_the_flag_is_put_back(self):
         """`bytecode=False` is `python -B`: a module the script imports leaves no .pyc in either form, and this process's own flag is as it was."""
         (self.dir / "nob.py").write_text("import sys, helper_mod\nprint(sys.dont_write_bytecode, helper_mod.NOTE)\n")

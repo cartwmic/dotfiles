@@ -96,6 +96,9 @@ The draft has a summary, inline comments, and an event: COMMENT, REQUEST_CHANGES
 - **Optional points.** When the draft recommends Approve, frame every point as optional: the author can take it now or in a follow-up, never as a step before merge.
 - **Every inline line** lies inside a diff hunk at head.
 - **Write the summary and inline comments in the owner's voice** with the no-ai-slop skill, review comments register. Change wording only: keep every finding, file:line, identifier and quoted string.
+{{ if eq .profile "personal" -}}
+- **Start the summary with the agent-written header,** so the text the owner approves is the text that is posted. It is the line `> [!NOTE]`, the line `> 🤖 Agent-assisted reply for @LOGIN` (`gh api user --jq .login` prints LOGIN), then a blank line. The gh wrapper refuses an agent's review without it. A review with only inline comments still needs a summary for the header. An approval without any text needs none.
+{{ end -}}
 - **Tell the owner** in your report that you used no-ai-slop for the draft.
 
 ## 6. Owner review, then post

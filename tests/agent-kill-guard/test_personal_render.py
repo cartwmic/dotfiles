@@ -61,7 +61,7 @@ class PersonalRender(unittest.TestCase):
         rules = re.search(r"^RULES = \((.*)\)$", self.personal, re.M).group(1)
         self.assertEqual(rules.replace("shartifact_switch_rule, ", ""), re.search(r"^RULES = \((.*)\)$", self.work, re.M).group(1).replace("bash_engine_rule, ", ""))
 
-    # The three lines the personal render rewords (the template guards on them): personal text -> the work line it has. The work render keeps each work line exactly.
+    # The four lines the personal render rewords (the template guards on them): personal text -> the work line it has. The work render keeps each work line exactly.
     REWORDED = {
         "              a table in a Proven section, a Decisions: line, ask/decision/grant or job ids; it belongs in the PR's agent record, playbook 5a05bfe8; a":
             "              a table in a Proven section, a Decisions: line, ledger or job ids; it belongs in the PR's agent record, playbook 5a05bfe8; a",
@@ -69,10 +69,12 @@ class PersonalRender(unittest.TestCase):
             "              names kgate and a throwaway namespace on the homelab cluster (ledger grant 21). Read-only commands (`docker ps`, `images`,",
         '    "Run the job on kgate (`run-and-wake -- kgate -- <cmd>`), or in a throwaway namespace on the homelab cluster "':
             '    "Run the job on kgate (`run-and-wake -- kgate -- <cmd>`), or in a throwaway namespace on the homelab cluster under ledger grant 21 "',
+        '        message = Matched(_comment_refusal(gh, repo or "OWNER/REPO"), "gh " + command)':
+            '        message = Matched(PUBLIC_COMMENT % (gh.group, gh.verb, repo or "OWNER/REPO", gh.group, gh.verb), "gh " + command)',
     }
 
     def test_every_line_of_the_personal_render_is_in_the_work_render(self):
-        """The personal render only leaves lines out (the dead rule, its header entry, its flag row, its name in RULES and the count in the first line), and rewords the three REWORDED lines."""
+        """The personal render only leaves lines out (the dead rule, its header entry, its flag row, its name in RULES and the count in the first line), and rewords the four REWORDED lines."""
         work = set(self.work.splitlines())
         personal = set(self.personal.splitlines())
         for personal_line, work_line in self.REWORDED.items():
@@ -83,7 +85,9 @@ class PersonalRender(unittest.TestCase):
 
     @staticmethod
     def strip_switch(text):
-        """The one thing the personal render adds: the shartifact-switch rule (the Bash side of the vouch kill-switch guard), its two header lines and its place in RULES."""
+        """The two things the personal render adds: the shartifact-switch rule (the Bash side of the vouch kill-switch guard), its two header lines and its place in RULES, and
+        the wording that names the agent-written header."""
+        text = re.sub(r"# --- agent-header: personal only \(begin\) ---.*?# --- agent-header: personal only \(end\) ---\n", "", text, flags=re.S)
         text = re.sub(r"# --- shartifact-switch: personal only \(begin\) ---.*?# --- shartifact-switch: personal only \(end\) ---\n", "", text, flags=re.S)
         text = re.sub(r"  shartifact-switch \(personal only\).*\n.*\n", "", text)
         return text.replace("shartifact_switch_rule, ", "")
@@ -92,6 +96,24 @@ class PersonalRender(unittest.TestCase):
         self.assertIn("def shartifact_switch_rule", self.personal)
         self.assertNotIn("shartifact_switch_rule", self.work)
         self.assertNotIn("disable-shartifact-vouch", self.work, "the work render names nothing of the personal kill switch")
+
+    def test_the_comment_refusals_name_a_way_the_gh_wrapper_lets_through(self):
+        bash_rules = _load_personal_bash_rules()
+
+        def refusal(text):
+            ctx = bash_rules.Context(tool="Bash", profile="personal", env={"HOME": "/nonexistent"}, cwd="/work", read_file=lambda path: None, origin_of=lambda directory: None,
+                                     platform="linux", visibility=lambda repo: "public")
+            return str(bash_rules.refusal(text, ctx)[1])
+        reply = refusal("gh pr comment 5 -R o/r --body hello")
+        self.assertIn("`pr-thread-reply --repo o/r --pr N --body-file F`", reply)
+        self.assertNotIn("gh pr comment ...", reply)      # no raw gh command to copy
+        for text in ("gh issue comment 5 -R o/r --body hello", "gh pr comment 5 -R o/r --edit-last --body hello", "gh pr review 5 -R o/r --comment --body hello"):
+            with self.subTest(text):
+                said = refusal(text)
+                self.assertIn("public-text-check --repo o/r --file comment=F", said)
+                self.assertIn("the line `> [!NOTE]`, the line `> \U0001f916 Agent-assisted reply for @LOGIN`", said)
+        for word in ("pr-thread-reply", "AGENT_HEADER", "Agent-assisted"):
+            self.assertNotIn(word, self.work)
 
     def test_no_personal_refusal_mentions_ledger(self):
         """Every refusal the personal render can give, and its module docstring, is free of the retired word "ledger". Each case must be refused by the rule it names, and together they reach every rule the personal render runs."""
