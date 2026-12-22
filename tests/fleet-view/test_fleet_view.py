@@ -1,43 +1,35 @@
 """fleet-view (dot_local/bin/executable_fleet-view): one short list of what is moving in T3 Code, read from T3 when asked.
 
-Every test starts the real script as a child process with a stand-in `t3` command (FLEET_VIEW_T3) that answers from a JSON file of recorded-shape
-replies and writes down every call it gets. No T3 server, no network. The clock is FLEET_VIEW_NOW.
+Run the real script with a private SQLite database, action log, open-items command and clock.
+The general check-in also runs the real open-items against scripted workflow and decision replies.
 
 Run directly: python3 tests/fleet-view/test_fleet_view.py
 """
 import json
 import os
 import re
+import runpy
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
+
+from sqlite_fixture import add_thread, add_wait, add_workflow, make_db, pr_obj
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import inproc  # noqa: E402
+
 SCRIPT = ROOT / "dot_local/bin/executable_fleet-view"
+fleet_view = SimpleNamespace(**runpy.run_path(str(SCRIPT)))
 REAL_OPEN_ITEMS = ROOT / "dot_local/bin/executable_open-items"
 NOW = "2026-12-08T20:00:00Z"
 COORDINATOR = "mcp:coordinator"
-
-FAKE_T3 = """#!/usr/bin/env python3
-import json, os, sys
-args = [a for a in sys.argv[1:] if a != "--json"]
-with open(os.environ["FAKE_T3_CALLS"], "a") as calls:
-    calls.write(json.dumps(sys.argv[1:]) + "\\n")
-replies = json.load(open(os.environ["FAKE_T3_REPLIES"]))
-key = " ".join(a for a in args if a not in ("--project", "--messages", "1"))
-if " --status " in key and key not in replies and key.split(" --status ")[0] in replies:
-    # T3 filters a list by status: a status read the test did not set is the bare list filtered by that status
-    base, status = key.split(" --status ")
-    replies[key] = [r for r in replies[base] if r.get("status") == status]
-if "--json" not in sys.argv or key not in replies:
-    sys.stderr.write("fake t3: no reply for " + key + "\\n")
-    sys.exit(1)
-sys.stdout.write(json.dumps(replies[key]))
-"""
-
+SHA = "d" * 40
 
 FAKE_OPEN_ITEMS = """#!/usr/bin/env python3
 import json, os, sys
@@ -71,32 +63,6 @@ def card_entry(run_id, title, item, links=(), recommendation=None):
             "runId": run_id, "name": "card", "askedAt": "2026-12-08T18:00:00Z", "thread": None, "complete": True}
 
 
-def thread(tid, title, project="hq", **over):
-    row = {
-        "threadId": tid, "projectId": "id-" + project, "title": title, "link": "https://t3.example/" + tid, "status": "completed",
-        "providerInstanceId": "seat-lead", "parentThreadId": None, "createdBy": "agent", "settled": False, "settledAt": None,
-        "openPullRequestCount": 0, "pendingBackgroundTasks": [], "blockedOnThreadWait": False,
-        "createdAt": "2026-12-07T20:00:00Z", "updatedAt": "2026-12-08T19:55:00Z",
-    }
-    row.update(over)
-    return row
-
-
-def run(rid, workflow, name, status="waiting", **over):
-    row = {"runId": rid, "workflow": workflow, "title": "%s %s" % (workflow, name), "status": status, "detail": None, "result": None,
-           "startedAt": "2026-12-08T18:00:00Z", "endedAt": None}
-    row.update(over)
-    return row
-
-
-def shown(row, text=None):
-    return {"thread": row, "messages": [] if text is None else [{"role": "assistant", "runId": "r", "text": text}], "error": None}
-
-
-def steps(thread_id):
-    return {"run": {}, "steps": [{"name": "resolve-thread", "status": "completed", "result": {"ok": True, "threadId": thread_id, "source": "payload"}}]}
-
-
 def item(kind, key, run_id, first_seen, **over):
     """An open-items.json item in the v1 shape; `over` sets any field."""
     row = {"kind": kind, "key": key, "runId": run_id, "workflow": None, "detail": "", "firstSeen": first_seen, "lastStep": "seen",
@@ -109,20 +75,108 @@ def keyed(*rows):
     return {row["key"]: row for row in rows}
 
 
-class FleetView(unittest.TestCase):
+class FleetFormatting(unittest.TestCase):
+    def test_a_run_detail_cut_never_lands_inside_a_link(self):
+        url = "https://example.org/a/long/path/that/crosses/the/cut"
+        for detail, expected in (("w " * 30 + url + " and more words after it", ("w " * 30).strip() + "…"),
+                                 ("see " + url + " now", "see " + url + " now")):
+            with self.subTest(detail=detail):
+                run = {"runId": "r1", "workflow": "change", "title": "change Build", "status": "running", "detail": detail}
+                self.assertEqual(fleet_view.run_line(run, {}), "Build: " + expected)
+
+    def test_a_last_message_longer_than_160_characters_prints_whole_with_no_ellipsis(self):
+        words = "Merged the slice and proved it on the live stack. Next comes the check-in. " * 3
+        self.assertEqual(fleet_view.lead_quote(words), words.strip())
+
+    def test_a_quote_past_800_characters_ends_at_a_sentence_with_more_in_the_thread(self):
+        sentences = ["Sentence %02d ends here." % n for n in range(1, 200)]
+        self.assertEqual(fleet_view.lead_quote(" ".join(sentences)),
+                         " ".join(sentences[:34]) + " (more in the thread)")
+
+    def test_a_quote_past_800_characters_never_splits_a_link_or_a_word(self):
+        text = "word " * 150 + "https://example.org/" + "p" * 120 + " and the tail is here."
+        self.assertEqual(fleet_view.lead_quote(text), " ".join(["word"] * 150) + " (more in the thread)")
+        huge = "https://example.org/" + "q" * 900
+        self.assertEqual(fleet_view.lead_quote(huge), huge)
+
+    def test_a_cut_never_lands_inside_a_markdown_link_label(self):
+        text = "x " * 385 + "See [the fix. it here and more words](http://a.b) " + "y " * 100
+        self.assertEqual(fleet_view.lead_quote(text), "x " * 385 + "See (more in the thread)")
+
+    def test_a_first_word_over_800_characters_is_cut_at_the_next_space(self):
+        text = "w" * 900 + " " + "tail words " * 50
+        self.assertEqual(fleet_view.lead_quote(text), "w" * 900 + " (more in the thread)")
+
+    def test_a_later_paragraph_is_never_dropped_without_a_marker(self):
+        self.assertEqual(fleet_view.lead_quote("First paragraph.\n\nSecond paragraph with the detail."),
+                         "First paragraph. (more in the thread)")
+        self.assertEqual(fleet_view.lead_quote("Only paragraph."), "Only paragraph.")
+
+    def test_an_idle_lead_with_no_reason_says_so_only_after_an_hour(self):
+        now = fleet_view.fs.parse_time(NOW)
+        self.assertEqual(fleet_view.idle_reason({"updatedAt": "2026-12-08T19:00:00Z"}, "Stopped.", now), "")
+        old = {"updatedAt": "2026-12-08T18:30:00Z"}
+        self.assertEqual(fleet_view.idle_reason(old, "Stopped.", now), "no idle reason given")
+        lowercase = "idle: waiting on Kelsey"
+        self.assertEqual(fleet_view.idle_reason(old, lowercase, now), "no idle reason given")
+        self.assertEqual(fleet_view.lead_quote(lowercase), lowercase)
+
+    def test_a_working_lead_or_one_waiting_on_a_helper_shows_no_reason(self):
+        now = fleet_view.fs.parse_time(NOW)
+        for fields in ({"status": "running"}, {"pendingBackgroundTasks": [{"taskId": "t", "kind": "agent"}]}):
+            thread = {"updatedAt": "2026-12-08T10:00:00Z", **fields}
+            self.assertEqual(fleet_view.idle_reason(thread, "Building.\nIdle: should not show", now), "")
+            self.assertEqual(fleet_view.lead_quote("Building.\nIdle: should not show"), "Building.")
+
+
+class FleetCounts(unittest.TestCase):
+    """build() on records in memory: no database, no files, no process."""
+
+    def data(self, **fields):
+        return {"threads": [], "closed_leads": [], "other_threads": {}, "active_runs": [], "run_threads": {}, "questions": [], "changes_ended": [],
+                "decisions_ended": [], "coordinator": COORDINATOR, "leads_outside_hq": 0, "actions": {"merged": [], "refused": [], "latest_refusal": {}, "ignored": 0},
+                "gate_read": {"entries": [], "folds": {}, "json_error": None, "table_missing": False, "table_path": ""}, **fields}
+
+    def lead(self, tid, hours, parked=False):
+        at = fleet_view.fs.parse_time(NOW) - timedelta(hours=hours)
+        return {"threadId": tid, "title": tid, "updatedAt": at.isoformat(), "parked": parked}
+
+    def build(self, show_all=False, **fields):
+        return fleet_view.build(self.data(**fields), fleet_view.fs.parse_time(NOW), show_all=show_all)
+
+    def test_active_in_the_last_day_means_updated_in_it_or_a_run_reporting_and_a_decision_card_is_not_a_run(self):
+        leads = [self.lead("fresh", 1), self.lead("day-old", 24), self.lead("busy", 30), self.lead("asking", 30), self.lead("quiet", 49)]
+        runs = [{"runId": "r1", "workflow": "change", "title": "change a", "status": "running"},
+                {"runId": "r2", "workflow": "decision", "title": "decision b", "status": "waiting"}]
+        text, counts = self.build(threads=leads, active_runs=runs, run_threads={"r1": "busy", "r2": "asking"})
+        self.assertIn("**Open (5 leads, 3 active in the last day)**", text)
+        self.assertEqual((counts["open"], counts["open_idle_48h"], counts["parked_count"], counts["coordinator_runs"]), (5, 1, 0, 0))
+
+    def test_parked_leads_fold_into_one_line_with_the_oldest_age_until_all_is_asked(self):
+        leads = [self.lead("fresh", 1), self.lead("parked-a", 72, True), self.lead("parked-b", 48, True)]
+        folded, counts = self.build(threads=leads)
+        self.assertIn("- Parked (>24h idle): 2 leads — oldest 3d; run `fleet-view --all` to list", folded)
+        self.assertNotIn("parked-a", folded)
+        self.assertEqual((counts["parked_ids"], counts["parked_oldest_s"]), (["parked-b", "parked-a"], 259200))
+        expanded, same = self.build(threads=leads, show_all=True)
+        self.assertNotIn("Parked (", expanded)
+        self.assertTrue("parked-a" in expanded and "parked-b" in expanded)
+        self.assertEqual(same, counts)
+
+
+class FleetCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.dir = Path(self.tmp.name)
-        self.t3 = self.dir / "t3"
-        self.t3.write_text(FAKE_T3, encoding="utf-8")
-        self.t3.chmod(self.t3.stat().st_mode | stat.S_IXUSR)
+        self.db = self.dir / "statev2.sqlite"
+        self.con = make_db(self.db)
+        self.addCleanup(self.con.close)
+        (self.dir / "environment-id").write_text("env-test\n")
         self.state = self.dir / "agent-ops"
         (self.state / "change-runs").mkdir(parents=True)
         (self.state / "coordinator-thread-id").write_text(COORDINATOR + "\n", encoding="utf-8")
         self.log = self.dir / "fleet.jsonl"
-        self.calls = self.dir / "calls.jsonl"
-        self.replies = {"thread list hq": [], "thread list scratch": [], "workflow list": [], "workflow questions": []}
         self.oi_bin = self.dir / "open-items"
         self.oi_bin.write_text(FAKE_OPEN_ITEMS, encoding="utf-8")
         self.oi_bin.chmod(self.oi_bin.stat().st_mode | stat.S_IXUSR)
@@ -132,23 +186,23 @@ class FleetView(unittest.TestCase):
     def oi_calls_made(self):
         return [json.loads(line) for line in self.oi_calls.read_text(encoding="utf-8").splitlines()] if self.oi_calls.exists() else []
 
-    def env(self, projects="hq:scratch", **extra):
-        """The environment of one run: the stand-in t3 and open-items, unless `extra` names others (the real open-items, in one test)."""
-        self.write_inputs()
-        env = dict(os.environ, FLEET_VIEW_T3=str(self.t3), FLEET_VIEW_PROJECTS=projects, FLEET_VIEW_STATE=str(self.state), FLEET_VIEW_LOG=str(self.log),
-                   FLEET_VIEW_NOW=NOW, FAKE_T3_REPLIES=str(self.dir / "replies.json"), FAKE_T3_CALLS=str(self.calls), TZ="UTC",
+    def add_questions(self, questions):
+        for question in questions:
+            add_wait(self.con, **question)
+
+    def env(self, **extra):
+        self.con.commit()
+        (self.dir / "oi.json").write_text(json.dumps(self.oi), encoding="utf-8")
+        env = dict(os.environ, AGENT_COORDINATOR_THREAD_ID="", FLEET_VIEW_T3_DB=str(self.db), FLEET_VIEW_STATE=str(self.state), FLEET_VIEW_LOG=str(self.log),
+                   FLEET_VIEW_NOW=NOW, FLEET_VIEW_COORDINATOR_DIR=str(self.dir), TZ="UTC",
+                   FLEET_VIEW_HQ_ROOT="/home/u/.local/share/coordinator-workspace",
                    FLEET_VIEW_OPEN_ITEMS=str(self.oi_bin), FAKE_OI_CONFIG=str(self.dir / "oi.json"), FAKE_OI_CALLS=str(self.oi_calls),
                    GATE_MOVERS_PATH=str(self.dir / "gate-movers.json"))
-        env.update(extra)  # a test may name another open-items, or the decision-answer and t3 stand-ins it runs
+        env.update(extra)
         return env
 
-    def write_inputs(self):
-        (self.dir / "replies.json").write_text(json.dumps(self.replies), encoding="utf-8")
-        (self.dir / "oi.json").write_text(json.dumps(self.oi), encoding="utf-8")
-
-    def view(self, *args, projects="hq:scratch", env_extra=None):
-        return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, env=self.env(projects, **(env_extra or {})),
-                              check=False)
+    def view(self, *args, env_extra=None):
+        return inproc.run(SCRIPT, *args, env=self.env(**(env_extra or {})), isolated=False)
 
     def rows(self):
         return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
@@ -160,52 +214,56 @@ class FleetView(unittest.TestCase):
         end = next((n for n in range(at, len(lines)) if not lines[n]), len(lines))
         return lines[at:end]
 
-    def add_thread(self, row, text=None, project="hq"):
-        self.replies["thread list " + project].append(row)
-        self.replies["thread show " + row["threadId"]] = shown(row, text)
+    def add_thread(self, tid, title, msg, *, project="hq", updated_at="2026-12-08T19:55:00Z",
+                   created_at="2026-12-07T20:00:00Z", **fields):
+        add_thread(self.con, tid, "p-" + project, title, "codex", updated_at, created_at=created_at, msg=msg, **fields)
 
-    def add_run(self, row, reports_to=None, plane=None):
-        self.replies["workflow list"].append(row)
-        self.replies["workflow show " + row["runId"]] = steps(reports_to) if reports_to else {"run": {}, "steps": []}
+    def add_run(self, rid, workflow, name, *, status="waiting", started_at="2026-12-08T18:00:00Z", plane=None, **fields):
+        add_workflow(self.con, rid, workflow, workflow + " " + name, status, started_at, **fields)
         if plane:
-            (self.state / "change-runs" / (row["runId"] + ".json")).write_text(json.dumps({"claim": {"key": plane, "runId": "x", "owns": True}}), encoding="utf-8")
+            (self.state / "change-runs" / (rid + ".json")).write_text(json.dumps({"claim": {"key": plane}}))
 
+    def write_items(self, rows=None, raw=None):
+        """open-items.json: the v1 document holding `rows` (items by key), or `raw` (bytes) exactly as given."""
+        if raw is None:
+            raw = json.dumps({"version": 1, "updatedAt": NOW, "items": rows}).encode()
+        (self.state / "open-items.json").write_bytes(raw)
+
+
+class FleetView(FleetCase):
     def full_picture(self):
-        prs = [{"number": 1600, "url": "https://github.com/o/r/pull/1600", "state": "open"}, {"number": 1590, "url": "https://github.com/o/r/pull/1590", "state": "merged"},
-               {"number": 1601, "url": "https://github.com/o/r/pull/1601", "state": "open"}]
-        self.add_thread(thread("mcp:lead-a", "Garden dotfiles", openPullRequestCount=2, pullRequests=prs), "Planning the next slice. " + "x" * 300)
-        self.add_thread(thread("mcp:lead-b", "Readarr [leftovers]", status="waiting", updatedAt="2026-12-08T19:00:00Z"), "Waiting on the import.")
-        self.add_thread(thread("mcp:lead-old", "Old upgrade", updatedAt="2026-12-05T20:00:00Z"), "never quoted")
-        self.add_thread(thread("mcp:lead-old-busy", "Old but building", updatedAt="2026-12-06T19:00:00Z"), "Run is going.")
-        self.add_thread(thread("mcp:lead-s", "Scratch lead", project="scratch", status="running"), "Working.", project="scratch")
-        self.add_thread(thread("mcp:lead-done", "Decision inbox", settled=True, settledAt="2026-12-08T10:00:00Z"), "Merged and proven live.")
-        self.add_thread(thread("mcp:lead-long-done", "Closed last week", settled=True, settledAt="2026-12-01T10:00:00Z"), "old close")
-        self.add_thread(thread("mcp:child", "A helper", parentThreadId="mcp:lead-a"), "helper words")
-        self.add_thread(thread("workflow:step", "steward-obligations", createdBy="system"), "steward words")
-        self.add_thread(thread("mcp:planner", "A planner", providerInstanceId="seat-planner"), "planner words")
-        self.add_run(run("r-lead", "change", "gard-close-cites", detail="agent implement"), "mcp:lead-a", "AGENT-7")
-        self.add_run(run("r-old", "change", "old-build", detail="agent verify"), "mcp:lead-old-busy")
-        self.add_run(run("r-coord", "change", "qmd-slim", detail="agent diff-review"), COORDINATOR, "AGENT-158")
-        self.add_run(run("r-stuck", "change", "kernel-c", status="paused", detail="revise-plan-r1: the agent's turn was stopped"), COORDINATOR)
-        self.add_run(run("r-else", "vouch", "bench", status="running", detail="reader facts"), "mcp:planner")
-        self.add_run(run("r-gate", "change", "ci-under-120", detail="repair-stop-gaps-r5"), COORDINATOR)
-        self.add_run(run("r-dec", "decision", "proof-b"))
-        for n in range(7):
-            self.replies["workflow list"].append(run("m%d" % n, "merge-gate", "mg-%d" % n, status="completed", endedAt="2026-12-08T1%d:00:00Z" % n,
-                                                     result={"merged": True, "outcome": "merged", "prUrl": "https://github.com/o/r/pull/16%d" % n}))
-        self.replies["workflow list"] += [
-            run("m-old", "merge-gate", "mg-old", status="completed", endedAt="2026-12-06T10:00:00Z", result={"merged": True, "prUrl": "https://github.com/o/r/pull/1"}),
-            run("m-blocked", "merge-gate", "mg-blocked", status="completed", endedAt="2026-12-08T12:00:00Z", result={"merged": False, "outcome": "blocked: no-checks"}),
-            run("c-built", "change", "built", status="completed", endedAt="2026-12-08T12:00:00Z", result={"outcome": "completed"}),
-            run("c-failed", "change", "failed", status="completed", endedAt="2026-12-08T12:00:00Z", result={"outcome": "verify-failed"}),
-            run("c-cancelled", "change", "cancelled", status="cancelled", endedAt="2026-12-08T12:00:00Z"),
-        ]
-        self.replies["workflow questions"] = [
+        prs = [pr_obj("o/r", 1600), pr_obj("o/r", 1590, "merged"), pr_obj("o/r", 1601)]
+        self.add_thread("mcp:lead-a", "Garden dotfiles", "Planning the next slice. " + "x" * 300, openPullRequestCount=2, prs=prs)
+        self.add_thread("mcp:lead-b", "Readarr [leftovers]", "Waiting on the import.", run_status="waiting", updated_at="2026-12-08T19:00:00Z")
+        self.add_thread("mcp:lead-old", "Old upgrade", "never quoted", updated_at="2026-12-05T20:00:00Z")
+        self.add_thread("mcp:lead-old-busy", "Old but building", "Run is going.", updated_at="2026-12-06T19:00:00Z")
+        self.add_thread("mcp:lead-s", "Scratch lead", "Working.", project="scratch", run_status="running")
+        self.add_thread("mcp:lead-done", "Decision inbox", "Merged and proven live.", settled_at="2026-12-08T10:00:00Z")
+        self.add_thread("mcp:lead-long-done", "Closed last week", "old close", settled_at="2026-12-01T10:00:00Z")
+        self.add_thread("mcp:child", "A helper", "helper words", parent="mcp:lead-a")
+        self.add_thread("workflow:step", "steward-obligations", "steward words", created_by="system")
+        self.add_thread("mcp:planner", "A planner", "planner words", parent="mcp:lead-a")
+        self.add_run("r-lead", "change", "gard-close-cites", detail="agent implement", reports_to="mcp:lead-a", plane="AGENT-7")
+        self.add_run("r-old", "change", "old-build", detail="agent verify", reports_to="mcp:lead-old-busy")
+        self.add_run("r-coord", "change", "qmd-slim", detail="agent diff-review", reports_to=COORDINATOR, plane="AGENT-158")
+        self.add_run("r-stuck", "change", "kernel-c", status="paused", detail="revise-plan-r1: the agent's turn was stopped", reports_to=COORDINATOR)
+        self.add_run("r-else", "vouch", "bench", status="running", detail="reader facts", reports_to="mcp:planner")
+        self.add_run("r-gate", "change", "ci-under-120", detail="repair-stop-gaps-r5", reports_to=COORDINATOR)
+        self.add_run("r-dec", "decision", "proof-b")
+        receipts = [json.dumps({"ts": "2026-12-08T1%d:00:00Z" % n, "action": "land", "stage": "result",
+                                "outcome": "merged", "change_id": f"m{n}", "repo": "o/r", "prs": [160 + n], "merge_sha": SHA})
+                    for n in range(7)]
+        (self.dir / "actions.jsonl").write_text("\n".join(receipts) + "\n")
+        for rid, status, outcome in (("built", "completed", "completed"), ("failed", "completed", "verify-failed"),
+                                     ("cancelled", "cancelled", None)):
+            self.add_run(rid, "change", rid, status=status, ended_at="2026-12-08T12:00:00Z", result={"outcome": outcome})
+        questions = [
             {"runId": "r-gate", "name": "repair-stop-gaps-r5", "askedAt": "2026-12-08T17:00:00Z",
              "request": {"title": "The check-in still finds gaps after 4 fix rounds.", "links": [{"label": "Intent review", "url": "https://art.example/v/1"}]}},
             {"runId": "r-dec", "name": "decision", "askedAt": "2026-12-08T19:00:00Z",
              "request": {"title": "t", "kind": "decision", "data": {"decision": "Ship proof B?"}, "links": [{"label": "Pull [Request]", "url": "https://github.com/o/r/pull/9"}, {"label": "no url"}]}},
         ]
+        self.add_questions(questions)
         # what open-items --json gives for the same two asks: the owner gate and the decision card, each once
         self.oi["json"] = {"exit": 0, "stdout": json.dumps([
             gate_entry("r-gate", "repair-stop-gaps-r5", "The check-in still finds gaps after 4 fix rounds.", links=["https://art.example/v/1"],
@@ -216,7 +274,7 @@ class FleetView(unittest.TestCase):
 
     def test_the_five_parts_come_in_order_and_each_shows_what_t3_holds(self):
         self.full_picture()
-        done = self.view("--door", "main")
+        done = self.view("--door", "main", "--all")
         self.assertEqual((done.returncode, done.stderr), (0, ""))
         out = done.stdout
         self.assertNotIn("…", out)
@@ -237,19 +295,19 @@ class FleetView(unittest.TestCase):
         opened = self.section(out, "Open")
         self.assertEqual(opened[0], "**Open (5 leads, 4 active in the last day)**")
         # newest activity first; a lead and its link, its state, age and each open pull request as a link; the run that reports to it with its Plane key; its last words whole
-        self.assertEqual(opened[1], "- [Garden dotfiles](https://t3.example/mcp:lead-a) — idle 5m, started 1d ago, "
+        self.assertEqual(opened[1], "- [Garden dotfiles](t3-thread://v2/env-test/mcp:lead-a) — idle 5m, started 1d ago, "
                                     "open PRs [#1600](https://github.com/o/r/pull/1600), [#1601](https://github.com/o/r/pull/1601)")
         self.assertEqual(opened[2], "  ↳ gard-close-cites ([AGENT-7](https://plane.internal.cartwmic.com/personal/browse/AGENT-7/)): agent implement")
         self.assertEqual(opened[3], "  “Planning the next slice. " + "x" * 300 + "”")
-        self.assertIn("- [Scratch lead](https://t3.example/mcp:lead-s) — working, started 1d ago", opened)
+        self.assertIn("- [Scratch lead](t3-thread://v2/env-test/mcp:lead-s) — working, started 1d ago", opened)
         # a title's square brackets cannot break the link
-        self.assertIn("- [Readarr (leftovers)](https://t3.example/mcp:lead-b) — waiting, started 1d ago", opened)
+        self.assertIn("- [Readarr (leftovers)](t3-thread://v2/env-test/mcp:lead-b) — waiting, started 1d ago", opened)
         # a lead idle for over a day keeps its full entry while a run reports to it, and is one line when nothing does
         self.assertIn("  ↳ old-build: agent verify", opened)
         self.assertIn("  “Run is going.”", opened)
-        self.assertEqual(opened[-1], "- [Old upgrade](https://t3.example/mcp:lead-old) — idle 3d — no idle reason given")
+        self.assertEqual(opened[-1], "- [Old upgrade](t3-thread://v2/env-test/mcp:lead-old) — idle 3d — no idle reason given")
         self.assertNotIn("never quoted", out)
-        # not workstreams: a helper thread, a workflow step's own thread, another seat's thread, a settled lead
+        # not workstreams: a helper thread, a workflow step's own thread, a planner subagent, a settled lead
         for absent in ("A helper", "steward-obligations", "- [A planner]", "- [Decision inbox] —"):
             self.assertNotIn(absent, "\n".join(opened))
 
@@ -259,45 +317,55 @@ class FleetView(unittest.TestCase):
             "- kernel-c: revise-plan-r1: the agent's turn was stopped",
             "- ci-under-120: repair-stop-gaps-r5",
         ])
-        self.assertEqual(self.section(out, "Reporting to another thread"), ["**Reporting to another thread (1)**", "- bench: reader facts → [A planner](https://t3.example/mcp:planner)"])
+        self.assertEqual(self.section(out, "Reporting to another thread"), ["**Reporting to another thread (1)**", "- bench: reader facts → [A planner](t3-thread://v2/env-test/mcp:planner)"])
         self.assertEqual(self.section(out, "Closed, last 24 h"), [
             "**Closed, last 24 h**",
-            "1 lead closed · 7 merged · 1 built · 2 ended without finishing",
-            "- [Decision inbox](https://t3.example/mcp:lead-done): “Merged and proven live.”",
-            "- merged mg-6 [#166](https://github.com/o/r/pull/166)",
-            "- merged mg-5 [#165](https://github.com/o/r/pull/165)",
-            "- merged mg-4 [#164](https://github.com/o/r/pull/164)",
-            "- merged mg-3 [#163](https://github.com/o/r/pull/163)",
-            "- merged mg-2 [#162](https://github.com/o/r/pull/162)",
+            "1 lead closed · 7 merged · 0 refused · 1 built · 2 ended without finishing",
+            "- [Decision inbox](t3-thread://v2/env-test/mcp:lead-done): “Merged and proven live.”",
+            "- merged o/r [#166](https://github.com/o/r/pull/166) (`dddddddd`)",
+            "- merged o/r [#165](https://github.com/o/r/pull/165) (`dddddddd`)",
+            "- merged o/r [#164](https://github.com/o/r/pull/164) (`dddddddd`)",
+            "- merged o/r [#163](https://github.com/o/r/pull/163) (`dddddddd`)",
+            "- merged o/r [#162](https://github.com/o/r/pull/162) (`dddddddd`)",
         ])
         self.assertNotIn("Closed last week", out)
 
         (row,) = self.rows()
-        self.assertEqual({k: row[k] for k in row if k not in ("utc", "id", "duration_ms", "card_item_duplicates") and not k.startswith("gate_")}, {
-            "action": "fleet-view", "door": "main", "outcome": "ok", "needs_you": 2, "waiting": 1, "stuck": 0, "open": 5, "open_idle_48h": 2,
-            "coordinator_runs": 3, "leads_outside_hq": 1, "leads_unscanned": 0, "projects_unread": 0, "closed_24h": 1, "merged_24h": 7,
+        self.assertEqual({k: row[k] for k in row if k not in ("utc", "id", "duration_ms", "db_ms", "card_item_duplicates") and not k.startswith("gate_")}, {
+            "action": "fleet-view", "door": "main", "outcome": "ok", "source": "sqlite", "show_all": True, "needs_you": 2, "waiting": 1, "stuck": 0, "open": 5, "open_idle_48h": 2,
+            "coordinator_runs": 3, "leads_outside_hq": 1, "parked_count": 1, "parked_oldest_s": 259200, "closed_24h": 1, "merged_24h": 7,
+            "needs_you_above": False, "closed_ids": ["mcp:lead-done"],
+            "open_ids": ["mcp:lead-a", "mcp:lead-s", "mcp:lead-b", "mcp:lead-old-busy", "mcp:lead-old"],
+            "parked_ids": ["mcp:lead-old"], "refused_24h": 0, "ignored_24h": 0, "displayed_refusals": [],
+            "displayed_merges": [{"change_id": f"m{n}", "run": "", "action": "land"} for n in (6, 5, 4, 3, 2)],
         })
         self.assertEqual((row["gate_missed"], row["gate_duplicates"], row["gate_duplicates_top_block"], row["gate_table_missing"], row["gate_fold_errors"]),
                          (0, 0, 0, False, 0))
         self.assertNotIn("open_items_unmatched_gates", row)
         self.assertRegex(row["utc"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         self.assertIsInstance(row["duration_ms"], int)
+        self.assertIsInstance(row["db_ms"], float)
         self.assertTrue(row["id"])
         # the log holds counts, never a title or a lead's words
         for text in ("Garden", "Planning", "proof-b", "qmd-slim"):
             self.assertNotIn(text, self.log.read_text(encoding="utf-8"))
 
-    def test_it_only_reads_t3_and_asks_for_no_message_it_does_not_print(self):
+    def test_open_leads_are_ordered_by_instant_across_offsets_and_fractional_seconds(self):
+        self.add_thread("utc", "First update", "", updated_at="2026-12-08T14:00:00Z")
+        self.add_thread("offset", "Next update", "", updated_at="2026-12-08T13:30:00-01:00")
+        self.add_thread("micro", "Newest update", "", updated_at="2026-12-08T14:30:00.000001Z")
+        opened = self.section(self.view().stdout, "Open")
+        self.assertEqual([line.split("]")[0] for line in opened[1:]],
+                         ["- [Newest update", "- [Next update", "- [First update"])
+        self.assertEqual(self.rows()[0]["open_ids"], ["micro", "offset", "utc"])
+
+    def test_view_leaves_its_inputs_unchanged(self):
         self.full_picture()
+        self.env()
+        paths = (self.db, self.dir / "actions.jsonl")
+        before = [path.read_bytes() for path in paths]
         self.assertEqual(self.view().returncode, 0)
-        calls = [json.loads(line) for line in self.calls.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual({tuple(c[:2]) for c in calls}, {("thread", "list"), ("thread", "show"), ("workflow", "list"), ("workflow", "questions"), ("workflow", "show")})
-        self.assertTrue(all(c[-1] == "--json" for c in calls))
-        read = sorted(c[2] for c in calls if c[:2] == ["thread", "show"])
-        # every open lead (quoted, or folded with its idle reason), the lead a run reports to, and the thread no listed project's lead rule covers;
-        # never the Coordinator, nor a lead settled before the window
-        self.assertEqual(read, ["mcp:lead-a", "mcp:lead-b", "mcp:lead-done", "mcp:lead-old", "mcp:lead-old-busy", "mcp:lead-s", "mcp:planner"])
-        self.assertEqual(sorted(c[2] for c in calls if c[:2] == ["workflow", "show"]), ["r-coord", "r-else", "r-gate", "r-lead", "r-old", "r-stuck"])
+        self.assertEqual([path.read_bytes() for path in paths], before)
         self.assertEqual(self.rows()[0]["door"], "cli")
 
     def test_an_empty_t3_prints_nothing_in_every_part(self):
@@ -305,20 +373,24 @@ class FleetView(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout.count("Nothing."), 5)
         self.assertIn("**Open (0 leads, 0 active in the last day)**", done.stdout)
-        self.assertIn("0 leads closed · 0 merged · 0 built · 0 ended without finishing", done.stdout)
+        self.assertIn("0 leads closed · 0 merged · 0 refused · 0 built · 0 ended without finishing", done.stdout)
         self.assertNotIn("Reporting to another thread", done.stdout)
         self.assertEqual(self.rows()[0]["outcome"], "ok")
+        self.assertEqual((self.rows()[0]["parked_count"], self.rows()[0]["parked_oldest_s"]), (0, None))
+        self.assertEqual(self.rows()[0]["parked_ids"], [])
+
+    def test_non_object_change_result_cannot_count_as_built(self):
+        self.add_run("array", "change", "bad result", status="completed", ended_at=NOW, result=[1])
+        done = self.view()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("0 built · 1 ended without finishing", done.stdout)
 
     def test_decisions_sent_to_main_while_the_inbox_was_off_get_a_notice_and_no_count(self):
         # decision.ts with the inbox off: the run sends Main a message and ends at once (`off`, or `off-undelivered` when the send failed); no card, nothing waiting
-        ended = {"status": "completed", "endedAt": "2026-12-08T19:00:00Z"}
-        self.replies["workflow list"] += [
-            run("d1", "decision", "seat-switch", result={"outcome": "off", "key": "seat-switch", "choice": ""}, **ended),
-            run("d2", "decision", "lost", result={"outcome": "off-undelivered", "key": "lost", "choice": ""}, **ended),
-            run("d3", "decision", "lost-too", result={"outcome": "off-undelivered", "key": "lost-too", "choice": ""}, **ended),
-            run("d4", "decision", "answered", result={"outcome": "answered", "key": "answered", "choice": "a"}, **ended),
-            run("d5", "decision", "last-week", status="completed", endedAt="2026-12-01T19:00:00Z", result={"outcome": "off", "key": "last-week", "choice": ""}),
-        ]
+        for rid, outcome in (("d1", "off"), ("d2", "off-undelivered"), ("d3", "off-undelivered"),
+                             ("d4", "answered"), ("last-week", "off")):
+            end = "2026-12-01T19:00:00Z" if rid == "last-week" else "2026-12-08T19:00:00Z"
+            self.add_run(rid, "decision", rid, status="completed", ended_at=end, result={"outcome": outcome})
         done = self.view()
         self.assertEqual(self.section(done.stdout, "Needs you"), [
             "**Needs you (0)**",
@@ -328,63 +400,48 @@ class FleetView(unittest.TestCase):
         ])
         self.assertEqual(self.rows()[0]["needs_you"], 0)
 
+    AT_AND_AFTER_NOW = (("at", NOW), ("after", "2026-12-08T20:00:00.000001Z"))
+
+    def test_a_receipt_stamped_after_now_neither_counts_nor_clears_a_refusal_but_one_at_now_does(self):
+        receipt = {"action": "land", "stage": "result", "repo": "o/r", "prs": [7], "change_id": "c", "run": "r"}
+        refused = dict(receipt, ts="2026-12-08T19:00:00Z", outcome="refused", failed_stage="review", reason="proof is missing")
+        self.add_thread("mcp:lead", "Lead", "words", prs=[pr_obj("o/r", 7)])
+        # the merge is the same run's newer result in one case, and another run's in the other
+        for run in ("r", "retry"):
+            for name, stamp in self.AT_AND_AFTER_NOW:
+                with self.subTest(run=run, merge=name):
+                    merged = dict(receipt, ts=stamp, outcome="merged", run=run, merge_sha=SHA)
+                    (self.dir / "actions.jsonl").write_text(json.dumps(refused) + "\n" + json.dumps(merged) + "\n", encoding="utf-8")
+                    done = self.view()
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    row = self.rows()[-1]
+                    self.assertEqual("land refused at review: proof is missing" in done.stdout, name == "after", done.stdout)
+                    self.assertEqual((row["merged_24h"], len(row["displayed_refusals"])), (1, 0) if name == "at" else (0, 1))
+
+    def test_a_lead_closed_after_now_is_not_closed_in_the_last_day_but_one_at_now_is(self):
+        for name, stamp in self.AT_AND_AFTER_NOW:
+            self.add_thread("mcp:closed-" + name, "Closed " + name, "Done.", settled_at=stamp)
+        self.assertIn("1 lead closed", self.view().stdout)
+        self.assertEqual(self.rows()[0]["closed_ids"], ["mcp:closed-at"])
+
+    def test_a_run_ended_after_now_is_not_counted_in_the_last_day_but_one_at_now_is(self):
+        for name, stamp in self.AT_AND_AFTER_NOW:
+            self.add_run("built-" + name, "change", name, status="completed", ended_at=stamp, result={"outcome": "completed"})
+            self.add_run("failed-" + name, "change", name, status="failed", ended_at=stamp)
+        self.assertIn("1 built · 1 ended without finishing", self.view().stdout)
+
+    def test_a_decision_sent_after_now_gives_no_notice_but_one_at_now_does(self):
+        for name, stamp in self.AT_AND_AFTER_NOW:
+            self.add_run("d-" + name, "decision", name, status="completed", ended_at=stamp, result={"outcome": "off"})
+        self.assertIn("1 decision went to Main chat in the last 24 h", self.view().stdout)
+
     def test_a_waiting_decision_with_no_card_yet_is_not_listed_until_t3_has_its_card(self):
         # the top block reads open-items --json, which lists a decision only once T3 holds its question card
-        self.add_run(run("r-dec", "decision", "seat-switch"))
+        self.add_run("r-dec", "decision", "seat-switch")
         done = self.view()
         self.assertEqual(self.section(done.stdout, "Needs you"), ["**Needs you (0)**", "Nothing."])
         self.assertNotIn("seat-switch", done.stdout)
-        self.assertNotIn("r-dec", self.calls.read_text(encoding="utf-8"))
-
-    def test_a_run_detail_cut_never_lands_inside_a_link(self):
-        # step text keeps its own cut (80 characters): a link that crosses the cut is dropped whole, never split
-        url = "https://example.org/a/long/path/that/crosses/the/cut"
-        self.add_thread(thread("mcp:a", "Link in the middle"), "words")
-        self.add_run(run("r-cut", "change", "cut-link", detail="w " * 30 + url + " and more words after it"), "mcp:a")
-        self.add_run(run("r-kept", "change", "whole-link", detail="see " + url + " now"), "mcp:a")
-        opened = self.section(self.view().stdout, "Open")
-        self.assertIn("  ↳ cut-link: " + ("w " * 30).strip() + "…", opened)
-        self.assertIn("  ↳ whole-link: see " + url + " now", opened)
-
-    def test_a_last_message_longer_than_160_characters_prints_whole_with_no_ellipsis(self):
-        words = "Merged the slice and proved it on the live stack; the next step is the check-in. " * 3
-        self.add_thread(thread("mcp:a", "Long words"), words)
-        done = self.view()
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual([line for line in done.stdout.splitlines() if line.startswith("  “")], ["  “" + words.strip() + "”"])
-        self.assertNotIn("…", done.stdout)
-
-    def test_a_quote_past_800_characters_ends_at_a_sentence_with_more_in_the_thread(self):
-        sentences = ["Sentence %02d ends here." % n for n in range(1, 200)]  # 22 characters each: the 34th ends at 781, the 35th at 804
-        self.add_thread(thread("mcp:a", "Many sentences"), " ".join(sentences))
-        done = self.view()
-        quotes = [line for line in done.stdout.splitlines() if line.startswith("  “")]
-        self.assertEqual(quotes, ["  “" + " ".join(sentences[:34]) + " (more in the thread)”"])
-        self.assertNotIn("…", done.stdout)
-
-    def test_a_quote_past_800_characters_never_splits_a_link_or_a_word(self):
-        # no sentence end inside 800 characters: cut at the last space inside them, so the link that starts past the cut is left out whole
-        self.add_thread(thread("mcp:a", "Link past the cut"), "word " * 150 + "https://example.org/" + "p" * 120 + " and the tail is here.")
-        # one word longer than 800 characters is kept whole, and nothing is added when no text follows it
-        huge = "https://example.org/" + "q" * 900
-        self.add_thread(thread("mcp:b", "Huge word", updatedAt="2026-12-08T19:54:00Z"), huge)
-        out = self.view().stdout
-        self.assertIn("  “" + " ".join(["word"] * 150) + " (more in the thread)”", out)
-        self.assertIn("  “" + huge + "”", out)
-        self.assertNotIn("https://example.org/" + "p", out)
-
-    def test_a_cut_never_lands_inside_a_markdown_link_label(self):
-        # a sentence end and spaces inside the label of a link that crosses the 800 cut are not cut points: the link is left out whole
-        text = "x " * 385 + "See [the fix. it here and more words](http://a.b) " + "y " * 100
-        self.add_thread(thread("mcp:a", "Link label"), text)
-        quote = [line for line in self.view().stdout.splitlines() if line.startswith("  “")][0]
-        self.assertEqual(quote, "  “" + "x " * 385 + "See (more in the thread)”")
-
-    def test_a_first_word_over_800_characters_is_cut_at_the_next_space(self):
-        text = "w" * 900 + " " + "tail words " * 50
-        self.add_thread(thread("mcp:a", "Huge first word"), text)
-        quote = [line for line in self.view().stdout.splitlines() if line.startswith("  “")][0]
-        self.assertEqual(quote, "  “" + "w" * 900 + " (more in the thread)”")
+        self.assertNotIn("r-dec", done.stdout)
 
     def test_a_gate_question_is_its_first_line_cut_to_160_characters_and_a_card_shows_its_first_line_too(self):
         # the Needs you line holds the first line of the question, cut to 160 characters; later paragraphs are not on the line
@@ -401,91 +458,89 @@ class FleetView(unittest.TestCase):
             "3. [card r-dec] Merge PR 12 or hold it? — rec: none — no link",
         ])
 
-    def test_a_later_paragraph_is_never_dropped_without_a_marker(self):
-        # a lead's words keep the first paragraph and say when a later one is left out
-        self.add_thread(thread("mcp:a", "Two paragraphs"), "First paragraph.\n\nSecond paragraph with the detail.")
-        self.add_thread(thread("mcp:b", "One paragraph", updatedAt="2026-12-08T19:54:00Z"), "Only paragraph.")
-        out = self.view().stdout
-        self.assertIn("  “First paragraph. (more in the thread)”", out)
-        self.assertIn("  “Only paragraph.”", out)
-        self.assertNotIn("Second paragraph", out)
-
     def test_an_idle_reason_shows_on_the_header_in_full_and_is_not_printed_twice(self):
         reason = " ".join("step%02d" % n for n in range(40))  # over 160 characters: shown whole
-        self.add_thread(thread("mcp:fresh", "Fresh pause", updatedAt="2026-12-08T06:00:00Z"), "Did the slice.\nIdle: " + reason)
-        self.add_thread(thread("mcp:old", "Old pause", updatedAt="2026-12-05T20:00:00Z"), "Paused.\nidle: lowercase is not the line\nIdle: waiting on Kelsey")
-        done = self.view()
+        self.add_thread("mcp:fresh", "Fresh pause", "Did the slice.\nIdle: " + reason, updated_at="2026-12-08T06:00:00Z")
+        self.add_thread("mcp:old", "Old pause", "Paused.\nidle: lowercase is not the line\nIdle: waiting on Kelsey", updated_at="2026-12-05T20:00:00Z")
+        done = self.view("--all")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.section(done.stdout, "Open"), [
             "**Open (2 leads, 1 active in the last day)**",
-            "- [Fresh pause](https://t3.example/mcp:fresh) — idle 14h — " + reason + ", started 1d ago",
+            "- [Fresh pause](t3-thread://v2/env-test/mcp:fresh) — idle 14h — " + reason + ", started 1d ago",
             "  “Did the slice.”",
-            "- [Old pause](https://t3.example/mcp:old) — idle 3d — waiting on Kelsey",
+            "- [Old pause](t3-thread://v2/env-test/mcp:old) — idle 3d — waiting on Kelsey",
         ])
         self.assertNotIn("Idle:", done.stdout)
         self.assertEqual(done.stdout.count(reason), 1)
         self.assertNotIn(reason, self.log.read_text(encoding="utf-8"))
 
-    def test_an_idle_lead_with_no_reason_says_so_only_after_an_hour(self):
-        self.add_thread(thread("mcp:just", "Just stopped", updatedAt="2026-12-08T19:00:00Z"), "Stopped.")
-        self.add_thread(thread("mcp:late", "Stopped long ago", updatedAt="2026-12-08T18:30:00Z"), "Stopped.")
-        # `idle:` in lower case is not the line: it has no reason, so the lead says so
-        self.add_thread(thread("mcp:lower", "Lower case", updatedAt="2026-12-08T17:00:00Z"), "idle: waiting on Kelsey")
-        self.assertEqual(self.section(self.view().stdout, "Open"), [
-            "**Open (3 leads, 3 active in the last day)**",
-            "- [Just stopped](https://t3.example/mcp:just) — idle 1h, started 1d ago",
-            "  “Stopped.”",
-            "- [Stopped long ago](https://t3.example/mcp:late) — idle 1h — no idle reason given, started 1d ago",
-            "  “Stopped.”",
-            "- [Lower case](https://t3.example/mcp:lower) — idle 3h — no idle reason given, started 1d ago",
-            "  “idle: waiting on Kelsey”",
-        ])
+    def test_only_expanding_a_parked_lead_reads_its_message(self):
+        self.add_thread("mcp:parked", "Idle lead", "old", updated_at="2026-12-05T20:00:00Z")
+        self.con.execute("""UPDATE fixture_rows SET data = json_set(data, '$.payload_json', '{')
+                            WHERE kind = 'message'""")
+        folded = self.view()
+        self.assertEqual(folded.returncode, 0, folded.stderr)
+        self.assertIn("Parked (>24h idle): 1 lead", folded.stdout)
+        expanded = self.view("--all")
+        self.assertEqual(expanded.returncode, 1)
+        self.assertIn("malformed JSON", expanded.stderr)
 
-    def test_a_working_lead_or_one_waiting_on_a_helper_shows_no_reason(self):
-        self.add_thread(thread("mcp:work", "Working now", status="running", updatedAt="2026-12-08T10:00:00Z"), "Building.\nIdle: should not show")
-        self.add_thread(thread("mcp:helper", "Helper pending", updatedAt="2026-12-08T10:00:00Z", pendingBackgroundTasks=[{"taskId": "t", "kind": "agent"}]),
-                        "Waiting.\nIdle: nope")
-        opened = "\n".join(self.section(self.view().stdout, "Open"))
-        self.assertIn("- [Working now](https://t3.example/mcp:work) — working, started 1d ago", opened)
-        self.assertIn("- [Helper pending](https://t3.example/mcp:helper) — waiting on a helper, started 1d ago", opened)
-        self.assertNotIn("Idle:", opened)
-        self.assertNotIn("no idle reason given", opened)
-
-    def test_a_folded_lead_whose_last_message_could_not_be_read_claims_no_reason(self):
-        self.add_thread(thread("mcp:gone", "Unread lead", updatedAt="2026-12-05T20:00:00Z"), "x")
-        del self.replies["thread show mcp:gone"]
-        done = self.view()
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(self.section(done.stdout, "Open")[-1], "- [Unread lead](https://t3.example/mcp:gone) — idle 3d")
+    def test_missing_messages_table_fails_even_when_expanding_parked_leads(self):
+        self.add_thread("mcp:gone", "Unread lead", "x", updated_at="2026-12-05T20:00:00Z")
+        self.con.execute("DROP VIEW orchestration_v2_projection_messages")
+        done = self.view("--all")
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertIn("no such table: orchestration_v2_projection_messages", done.stderr)
 
     def test_an_active_run_whose_thread_t3_does_not_give_is_still_shown(self):
-        self.add_run(run("r1", "change", "no-thread", status="running", detail="agent plan"))
+        self.add_run("r1", "change", "no-thread", status="running", detail="agent plan")
         done = self.view()
         self.assertEqual(self.section(done.stdout, "Reporting to another thread"), ["**Reporting to another thread (1)**", "- no-thread: agent plan → (thread unknown)"])
 
     def test_an_active_run_that_reports_to_a_settled_lead_is_listed_under_another_thread(self):
-        # a lead settles while its merge-gate run is still going: the run is not under an open lead, so it is listed, not dropped
-        self.add_thread(thread("mcp:lead-done", "Decision inbox", settled=True, settledAt="2026-12-08T10:00:00Z"), "Merged and proven live.")
-        self.add_run(run("r-late", "merge-gate", "mg-late", status="running", detail="merge wait"), "mcp:lead-done")
+        # a lead settles while its change run is still going: the run is not under an open lead, so it is listed, not dropped
+        self.add_thread("mcp:lead-done", "Decision inbox", "Merged and proven live.", settled_at="2026-12-08T10:00:00Z")
+        self.add_run("r-late", "change", "late-build", status="running", detail="merge wait", reports_to="mcp:lead-done")
         done = self.view()
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.section(done.stdout, "Open"), ["**Open (0 leads, 0 active in the last day)**", "Nothing."])
         self.assertEqual(self.section(done.stdout, "Reporting to another thread"), [
             "**Reporting to another thread (1)**",
-            "- mg-late: merge wait → [Decision inbox](https://t3.example/mcp:lead-done)",
+            "- late-build: merge wait → [Decision inbox](t3-thread://v2/env-test/mcp:lead-done)",
         ])
 
-    def test_active_runs_that_only_a_status_read_returns_are_still_listed(self):
-        # T3 keeps the 500 newest starts of `workflow list` and filters by status before it cuts, so an old run is returned by its status read alone
-        self.add_thread(thread("mcp:lead-a", "Garden dotfiles"), "words")
-        self.replies["workflow list --status running"] = [run("r-old-run", "change", "old-build", status="running", detail="agent implement")]
-        self.replies["workflow list --status waiting"] = [run("r-old-dec", "decision", "old-choice")]
-        self.replies["workflow list --status paused"] = [run("r-old-stuck", "change", "old-kernel", status="paused", detail="revise: stopped",
-                                                             startedAt="2026-12-06T10:00:00Z")]
-        self.replies["workflow show r-old-run"] = steps("mcp:lead-a")
-        self.replies["workflow show r-old-stuck"] = steps(COORDINATOR)
-        self.replies["workflow questions"] = [{"runId": "r-old-dec", "name": "decision", "askedAt": "2026-12-07T10:00:00Z",
+    def test_active_decision_keeps_an_idle_lead_visible_without_a_run_line(self):
+        self.add_thread("mcp:idle", "Idle lead", "Awaiting a choice.", updated_at="2026-12-05T20:00:00Z")
+        self.add_run("r-choice", "decision", "pending-choice", reports_to="mcp:idle")
+        done = self.view()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("[Idle lead](t3-thread://v2/env-test/mcp:idle)", "\n".join(self.section(done.stdout, "Open")))
+        self.assertNotIn("pending-choice", done.stdout)
+        self.assertNotIn("↳", done.stdout)
+        self.assertEqual(self.rows()[0]["parked_ids"], [])
+
+    def test_run_links_to_a_lead_settled_three_days_ago_without_reopening_it(self):
+        old = "2026-12-05T20:00:00Z"
+        self.add_thread("mcp:done", "Old lead", "Old message.", updated_at=old, settled_at=old)
+        self.add_run("r-late", "change", "late-build", status="running", reports_to="mcp:done")
+        done = self.view()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.section(done.stdout, "Reporting to another thread"), [
+            "**Reporting to another thread (1)**",
+            "- late-build: running → [Old lead](t3-thread://v2/env-test/mcp:done)",
+        ])
+        self.assertEqual(done.stdout.count("Old lead"), 1)
+        self.assertNotIn("Old message.", done.stdout)
+
+    def test_old_active_runs_are_still_listed(self):
+        self.add_thread("mcp:lead-a", "Garden dotfiles", "words")
+        old = "2026-12-06T10:00:00Z"
+        self.add_run("r-old-run", "change", "old-build", status="running", detail="agent implement", started_at=old, reports_to="mcp:lead-a")
+        self.add_run("r-old-dec", "decision", "old-choice", started_at=old)
+        self.add_run("r-old-stuck", "change", "old-kernel", status="paused", detail="revise: stopped", started_at=old, reports_to=COORDINATOR)
+        questions = [{"runId": "r-old-dec", "name": "decision", "askedAt": "2026-12-07T10:00:00Z",
                                                "request": {"title": "t", "kind": "decision", "data": {"decision": "Keep the old one?"}}}]
+        self.add_questions(questions)
         self.oi["json"] = {"exit": 0, "stdout": json.dumps([card_entry("r-old-dec", "Keep the old one?", "item-old")])}
         done = self.view()
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -493,135 +548,147 @@ class FleetView(unittest.TestCase):
         self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (1)**", "- [r-old-stuck] waiting on Coordinator — stuck, age 2d, over 12 h"])
         self.assertEqual(self.section(done.stdout, "Open"), [
             "**Open (1 leads, 1 active in the last day)**",
-            "- [Garden dotfiles](https://t3.example/mcp:lead-a) — idle 5m, started 1d ago",
+            "- [Garden dotfiles](t3-thread://v2/env-test/mcp:lead-a) — idle 5m, started 1d ago",
             "  ↳ old-build: agent implement",
             "  “words”",
         ])
         self.assertEqual(self.section(done.stdout, "Reporting to the Coordinator"), ["**Reporting to the Coordinator (1)**", "- old-kernel: revise: stopped"])
-        calls = [json.loads(line) for line in self.calls.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(sorted(" ".join(c[2:-1]) or "(bare)" for c in calls if c[:2] == ["workflow", "list"]),
-                         ["(bare)", "--status paused", "--status running", "--status waiting"])
 
-    def test_a_project_that_cannot_be_listed_is_named_and_the_rest_is_printed(self):
-        self.add_thread(thread("mcp:lead-a", "Garden dotfiles"), "words")
-        del self.replies["thread list scratch"]
-        # a lead of the unread project that a run names is shown, but nothing can say it is outside the listed projects
-        far = thread("mcp:lead-far", "Lead in the unread project", project="scratch")
-        self.replies["thread show mcp:lead-far"] = shown(far, "Building there.")
-        self.add_run(run("r-far", "change", "far-build", detail="agent implement"), "mcp:lead-far")
-        done = self.view()
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("- [Garden dotfiles](https://t3.example/mcp:lead-a) — idle 5m, started 1d ago\n", done.stdout)
-        self.assertIn("- [Lead in the unread project](https://t3.example/mcp:lead-far)", done.stdout)
-        self.assertTrue(done.stdout.endswith("\n\n(Project scratch could not be read; its leads are missing from this list.)\n"), done.stdout[-120:])
+    def test_similarly_named_workspace_is_outside_hq(self):
+        self.con.execute("INSERT INTO fixture_rows VALUES ('project', ?)", (json.dumps({
+            "project_id": "p-old", "workspace_root": "/work/old-coordinator-workspace",
+        }),))
+        self.add_thread("home", "Home lead", "")
+        self.add_thread("old", "Other lead", "", project="old")
+        self.assertEqual(self.view().returncode, 0)
+        self.assertEqual(self.rows()[0]["leads_outside_hq"], 1)
+
+    def test_empty_home_does_not_miscount_leads_outside_it(self):
+        self.add_thread("mcp:lead-s", "Scratch lead", "Working.", project="dot")
+        self.assertEqual(self.view().returncode, 0)
         row = self.rows()[0]
-        self.assertEqual((row["outcome"], row["projects_unread"], row["leads_unscanned"], row["leads_outside_hq"], row["open"]), ("partial", 1, None, 1, 2))
-
-    def test_the_leads_home_unread_or_empty_does_not_miscount_leads_outside_it(self):
-        self.add_thread(thread("mcp:lead-s", "Scratch lead", project="scratch"), "Working.", project="scratch")
-        self.assertEqual(self.view().returncode, 0)
-        del self.replies["thread list hq"]
-        self.assertEqual(self.view().returncode, 0)
-        empty, unread = self.rows()
-        # an empty home: the scratch lead is outside it; an unread home: not known
-        self.assertEqual((empty["leads_outside_hq"], empty["outcome"]), (1, "ok"))
-        self.assertEqual((unread["leads_outside_hq"], unread["outcome"], unread["projects_unread"]), (None, "partial", 1))
+        self.assertEqual((row["leads_outside_hq"], row["outcome"]), (1, "ok"))
 
     def test_with_no_folder_named_the_state_and_the_log_are_under_the_users_state_folder(self):
-        self.write_inputs()
         for name, env_add, base in (("xdg", {"XDG_STATE_HOME": str(self.dir / "xdg")}, self.dir / "xdg"), ("home", {"HOME": str(self.dir / "home")}, self.dir / "home/.local/state")):
             with self.subTest(name):
                 (base / "agent-ops").mkdir(parents=True)
                 (base / "agent-ops/coordinator-thread-id").write_text(COORDINATOR + "\n", encoding="utf-8")
-                env = dict(os.environ, FLEET_VIEW_T3=str(self.t3), FLEET_VIEW_PROJECTS="hq:scratch", FLEET_VIEW_NOW=NOW, FAKE_T3_REPLIES=str(self.dir / "replies.json"),
-                           FAKE_T3_CALLS=str(self.calls), FLEET_VIEW_OPEN_ITEMS=str(self.oi_bin), FAKE_OI_CONFIG=str(self.dir / "oi.json"),
-                           FAKE_OI_CALLS=str(self.oi_calls), GATE_MOVERS_PATH=str(self.dir / "gate-movers.json"), **env_add)
+                env = self.env(**env_add)
                 for gone in ("FLEET_VIEW_STATE", "FLEET_VIEW_LOG") + (("XDG_STATE_HOME",) if name == "home" else ()):
                     env.pop(gone, None)
-                done = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True, env=env, check=False)
+                done = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True, env=env, check=False, timeout=30)
                 self.assertEqual(done.returncode, 0, done.stderr)
                 (row,) = [json.loads(line) for line in (base / "agent-ops/fleet.jsonl").read_text(encoding="utf-8").splitlines()]
                 self.assertEqual(row["outcome"], "ok")
 
-    def test_a_lead_a_run_names_outside_the_listed_projects_is_shown_and_counted(self):
-        far = thread("mcp:lead-far", "Lead in another project", project="elsewhere")
-        self.replies["thread show mcp:lead-far"] = shown(far, "Building there.")
-        self.add_run(run("r-far", "change", "far-build", detail="agent implement"), "mcp:lead-far")
+    def test_a_lead_without_a_project_row_is_shown_and_counted(self):
+        self.add_thread("mcp:lead-far", "Lead in another project", "Building there.", project="elsewhere")
+        self.add_run("r-far", "change", "far-build", detail="agent implement", reports_to="mcp:lead-far")
         done = self.view()
         self.assertEqual(self.section(done.stdout, "Open"), [
             "**Open (1 leads, 1 active in the last day)**",
-            "- [Lead in another project](https://t3.example/mcp:lead-far) — idle 5m, started 1d ago",
+            "- [Lead in another project](t3-thread://v2/env-test/mcp:lead-far) — idle 5m, started 1d ago",
             "  ↳ far-build: agent implement",
             "  “Building there.”",
         ])
-        self.assertEqual(self.rows()[0]["leads_unscanned"], 1)
+        self.assertEqual(self.rows()[0]["leads_outside_hq"], 1)
         self.assertEqual(self.section(done.stdout, "Reporting to the Coordinator")[1:], ["Nothing."])
 
-    def test_thread_states_say_what_the_lead_is_waiting_on(self):
-        self.add_thread(thread("mcp:a", "Helper out", pendingBackgroundTasks=[{"taskId": "t", "kind": "agent"}]), "a")
-        self.add_thread(thread("mcp:b", "Command out", pendingBackgroundTasks=[{"taskId": "t", "kind": "command"}], updatedAt="2026-12-08T19:54:00Z"), "b")
-        self.add_thread(thread("mcp:c", "Cut off", status="interrupted", updatedAt="2026-12-08T17:53:00Z", openPullRequestCount=2), "c")
-        self.add_thread(thread("mcp:d", "Blocked", blockedOnThreadWait=True, updatedAt="2026-12-08T17:52:00Z", createdAt="2026-12-08T19:30:00Z"), "d")
-        opened = "\n".join(self.section(self.view().stdout, "Open"))
-        self.assertIn("Helper out](https://t3.example/mcp:a) — waiting on a helper, started 1d ago", opened)
-        self.assertIn("Command out](https://t3.example/mcp:b) — waiting on a background command, started 1d ago", opened)
-        self.assertIn("Cut off](https://t3.example/mcp:c) — interrupted, idle 2h — no idle reason given, started 1d ago, 2 open PRs", opened)
-        self.assertIn("Blocked](https://t3.example/mcp:d) — waiting, started 30m ago", opened)
+    def test_old_waiting_lead_stays_visible_and_expanded_parked_lead_retains_status(self):
+        old = "2026-12-05T20:00:00Z"
+        self.add_thread("mcp:w", "Needs an answer", "", run_status="waiting", updated_at=old)
+        self.add_thread("mcp:i", "Stopped", "", run_status="interrupted", updated_at=old)
+        opened = self.section(self.view().stdout, "Open")
+        self.assertIn("Needs an answer](t3-thread://v2/env-test/mcp:w) — waiting", opened[1])
+        self.assertIn("Parked (>24h idle): 1 lead — oldest 3d", opened[2])
+        self.assertIn("Stopped](t3-thread://v2/env-test/mcp:i) — interrupted, idle 3d", self.view("--all").stdout)
 
-    def test_a_failed_list_prints_only_the_error_and_exits_1(self):
-        del self.replies["workflow list"]
+    def test_thread_states_say_what_the_lead_is_waiting_on(self):
+        self.add_thread("mcp:a", "Helper out", "a", pendingBackgroundTasks=[{"taskId": "t", "kind": "agent"}])
+        self.add_thread("mcp:b", "Command out", "b", pendingBackgroundTasks=[{"taskId": "t", "kind": "command"}], updated_at="2026-12-08T19:54:00Z")
+        self.add_thread("mcp:c", "Cut off", "c", run_status="interrupted", updated_at="2026-12-08T17:53:00Z", openPullRequestCount=2)
+        self.add_thread("mcp:d", "Blocked", "d", blockedOnThreadWait=True, updated_at="2026-12-08T17:52:00Z", created_at="2026-12-08T19:30:00Z")
+        opened = "\n".join(self.section(self.view().stdout, "Open"))
+        self.assertIn("Helper out](t3-thread://v2/env-test/mcp:a) — waiting on a helper, started 1d ago", opened)
+        self.assertIn("Command out](t3-thread://v2/env-test/mcp:b) — waiting on a background command, started 1d ago", opened)
+        self.assertIn("Cut off](t3-thread://v2/env-test/mcp:c) — interrupted, idle 2h — no idle reason given, started 1d ago, 2 open PRs", opened)
+        self.assertIn("Blocked](t3-thread://v2/env-test/mcp:d) — waiting, started 30m ago", opened)
+
+    def test_a_failed_database_read_prints_only_the_error_and_exits_1(self):
+        self.con.execute("DROP VIEW orchestration_v2_projection_threads")
         done = self.view()
         self.assertEqual((done.returncode, done.stdout), (1, ""))
         self.assertIn("fleet-view: T3 could not be read: ", done.stderr)
-        self.assertIn("workflow list", done.stderr)
+        self.assertIn("statev2.sqlite", done.stderr)
         (row,) = self.rows()
         self.assertEqual((row["outcome"], row["action"], row["door"]), ("failed", "fleet-view", "cli"))
-        self.assertIn("workflow list", row["error"])
+        self.assertIn("statev2.sqlite", row["error"])
         self.assertNotIn("open", row)
 
-    def test_a_failed_detail_read_still_prints_the_list_and_says_so(self):
-        self.add_thread(thread("mcp:lead-a", "Garden dotfiles"), "words")
-        del self.replies["thread show mcp:lead-a"]
-        self.add_run(run("r1", "change", "build-one", detail="agent implement"), COORDINATOR)
-        del self.replies["workflow show r1"]
+    def test_an_ignored_landing_is_said_under_closed_and_logged(self):
+        landing = {"ts": "2026-12-08T19:00:00Z", "action": "land", "stage": "result", "outcome": "merged", "repo": "o/r", "prs": [7], "change_id": "m"}
+        said = "landing results ignored: their evidence is missing in actions.jsonl"
+        for name, rows, count in (("no hash", [landing, dict(landing, merge_sha="d" * 8)], 2), ("full hash", [dict(landing, merge_sha=SHA)], 0)):
+            with self.subTest(name=name):
+                (self.dir / "actions.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+                done = self.view()
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual("- 2 " + said in self.section(done.stdout, "Closed, last 24 h"), count == 2, done.stdout)
+                self.assertEqual("ignored" in done.stdout, count == 2, done.stdout)
+                row = self.rows()[-1]
+                self.assertEqual((row["ignored_24h"], row["merged_24h"], row["outcome"]), (count, 0 if count else 1, "ok"))
+
+    def test_failed_receipt_read_keeps_the_lead_and_marks_the_log_partial(self):
+        self.add_thread("mcp:lead-a", "Garden dotfiles", "words")
+        (self.dir / "actions.jsonl").mkdir()
         done = self.view()
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("- [Garden dotfiles](https://t3.example/mcp:lead-a) — idle 5m, started 1d ago\n", done.stdout)
-        self.assertTrue(done.stdout.endswith("\n(2 detail reads failed; some lines are short.)\n"), done.stdout[-80:])
-        self.assertEqual(self.rows()[0]["outcome"], "partial")
+        self.assertIn("- [Garden dotfiles](t3-thread://v2/env-test/mcp:lead-a) — idle 5m, started 1d ago\n", done.stdout)
+        self.assertIn("actions.jsonl could not be read", done.stdout)
+        self.assertIn("0 leads closed · unknown merged · unknown refused · 0 built", done.stdout)
+        self.assertEqual(self.view("--gate-measures").returncode, 1)
+        for row in self.rows():
+            self.assertEqual((row["outcome"], row["merged_24h"], row["refused_24h"], row["ignored_24h"]), ("partial", None, None, None))
+            self.assertIn("actions_error", row)
+        self.assertEqual(len(self.rows()), 2)
+
+    def test_a_damaged_change_runs_file_is_an_error_and_the_other_keys_still_show(self):
+        self.add_run("r-good", "change", "good", reports_to=COORDINATOR, plane="AGENT-7")
+        self.add_run("r-none", "change", "no-file", reports_to=COORDINATOR)
+        self.add_run("r-bad", "change", "bad", reports_to=COORDINATOR)
+        for name, raw in (("array", b"[]"), ("not JSON", b"{"), ("not UTF-8", b"\xff")):
+            with self.subTest(name=name):
+                (self.state / "change-runs/r-bad.json").write_bytes(raw)
+                done = self.view()
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("browse/AGENT-7/", done.stdout)
+                self.assertIn("(change-runs: could not read the file of r-bad. Plane keys may be missing.)", done.stdout)
+                row = self.rows()[-1]
+                self.assertEqual((row["outcome"], row["plane_keys_error"]), ("partial", "change-runs: could not read the file of r-bad"))
 
     def test_no_coordinator_thread_file_and_no_log_folder_do_not_stop_it(self):
         (self.state / "coordinator-thread-id").unlink()
-        self.add_run(run("r1", "change", "build-one", detail="agent implement"), COORDINATOR)
+        self.add_run("r1", "change", "build-one", detail="agent implement", reports_to=COORDINATOR)
         self.log = self.dir / "file-in-the-way" / "fleet.jsonl"
         (self.dir / "file-in-the-way").write_text("not a folder", encoding="utf-8")
-        self.replies["thread show " + COORDINATOR] = shown(thread(COORDINATOR, "Coordinator", providerInstanceId="seat-coordinator"), "x")
+        self.add_thread(COORDINATOR, "Coordinator", "x", created_by="user")
         done = self.view()
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("- build-one: agent implement → [Coordinator](https://t3.example/mcp:coordinator)", done.stdout)
+        self.assertIn("- build-one: agent implement → [Coordinator](t3-thread://v2/env-test/mcp:coordinator)", done.stdout)
 
     def test_bad_arguments_exit_2_and_read_nothing(self):
         done = self.view("--nope")
-        self.assertEqual(done.returncode, 2)
-        self.assertFalse(self.calls.exists())
-
-    def test_the_built_in_project_list_names_the_leads_home_first(self):
-        # with no FLEET_VIEW_PROJECTS the three projects that hold leads are read, by path, home first
-        (self.dir / "replies.json").write_text("{}", encoding="utf-8")
-        env = dict(os.environ, FLEET_VIEW_T3=str(self.t3), FLEET_VIEW_STATE=str(self.state), FLEET_VIEW_LOG=str(self.log), FAKE_T3_REPLIES=str(self.dir / "replies.json"),
-                   FAKE_T3_CALLS=str(self.calls), HOME="/home/someone")
-        env.pop("FLEET_VIEW_PROJECTS", None)
-        done = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True, env=env, check=False)
-        self.assertEqual(done.returncode, 1)
-        calls = [json.loads(line) for line in self.calls.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(sorted(c[3] for c in calls if c[:2] == ["thread", "list"]),
-                         ["/home/someone/.local/share/chezmoi", "/home/someone/.local/share/coordinator-workspace", "/home/someone/.t3/scratch"])
-
-    def write_items(self, rows=None, raw=None):
-        """open-items.json: the v1 document holding `rows` (items by key), or `raw` (bytes) exactly as given."""
-        if raw is None:
-            raw = json.dumps({"version": 1, "updatedAt": NOW, "items": rows}).encode()
-        (self.state / "open-items.json").write_bytes(raw)
+        self.assertEqual((done.returncode, done.stdout), (2, ""))
+        self.assertTrue(done.stderr.startswith("usage: fleet-view [-h]"), done.stderr)
+        self.assertTrue(done.stderr.endswith("\nfleet-view: error: unrecognized arguments: --nope\n"), done.stderr)
+        self.assertFalse(self.oi_calls.exists())
+        (row,) = self.rows()
+        self.assertEqual({key: row[key] for key in row if key not in ("utc", "id", "duration_ms")}, {
+            "action": "fleet-view", "door": None, "show_all": None, "outcome": "usage-error", "error": "unrecognized arguments"})
+        self.assertRegex(row["utc"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertIsInstance(row["duration_ms"], int)
+        self.assertTrue(row["id"])
 
     def test_open_items_mark_finished_leads_and_age_a_paused_run_from_its_first_seen(self):
         self.full_picture()
@@ -631,7 +698,7 @@ class FleetView(unittest.TestCase):
             item("finished-lead", "mcp:lead-a", None, "2026-12-08T19:00:00Z"),
             item("finished-lead", "mcp:lead-old", None, "2026-12-05T20:00:00Z", lastStep="day-3", carded=True),
         ))
-        done = self.view("--door", "main")
+        done = self.view("--door", "main", "--all")
         self.assertEqual((done.returncode, done.stderr), (0, ""))
         # the paused run ages from its first-seen (25h), so it is stuck; the owner gate is in Needs you, once
         self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (1)**", "- [r-stuck] waiting on Coordinator — stuck, age 1d, over 12 h"])
@@ -639,9 +706,9 @@ class FleetView(unittest.TestCase):
                          "1. [r-gate:repair-stop-gaps-r5] The check-in still finds gaps after 4 fix rounds. — rec: none — https://art.example/v/1")
         self.assertNotIn("Open items", done.stdout)
         opened = self.section(done.stdout, "Open (")
-        self.assertIn("- [Garden dotfiles](https://t3.example/mcp:lead-a) — idle 5m, started 1d ago, open PRs [#1600](https://github.com/o/r/pull/1600), "
+        self.assertIn("- [Garden dotfiles](t3-thread://v2/env-test/mcp:lead-a) — idle 5m, started 1d ago, open PRs [#1600](https://github.com/o/r/pull/1600), "
                       "[#1601](https://github.com/o/r/pull/1601), finished, not closed", opened)
-        self.assertEqual(opened[-1], "- [Old upgrade](https://t3.example/mcp:lead-old) — idle 3d — no idle reason given, finished, not closed")
+        self.assertEqual(opened[-1], "- [Old upgrade](t3-thread://v2/env-test/mcp:lead-old) — idle 3d — no idle reason given, finished, not closed")
         row = self.rows()[-1]
         self.assertEqual((row["outcome"], row["open_items"], row["open_items_unmatched_paused"], row["open_items_orphan"]), ("ok", 4, 0, 0))
         self.assertNotIn("open_items_unmatched_gates", row)
@@ -739,7 +806,7 @@ class FleetView(unittest.TestCase):
 
     def test_a_paused_decision_run_waits_like_any_paused_run_and_is_not_counted_unmatched(self):
         self.full_picture()
-        self.replies["workflow list"].append(run("r-dec-p", "decision", "pick-one", status="paused", detail="answer stopped"))
+        self.add_run("r-dec-p", "decision", "pick-one", status="paused", detail="answer stopped")
         self.write_items({})
         done = self.view()
         self.assertEqual(self.section(done.stdout, "Waiting"), [
@@ -776,15 +843,14 @@ class FleetView(unittest.TestCase):
         ))
         done = self.view()
         self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (1)**", "- [r-stuck] waiting on Coordinator — stuck, age 1d, over 12 h"])
-        self.assertIn("- [Readarr (leftovers)](https://t3.example/mcp:lead-b) — waiting, started 1d ago, finished, not closed", self.section(done.stdout, "Open ("))
+        self.assertIn("- [Readarr (leftovers)](t3-thread://v2/env-test/mcp:lead-b) — waiting, started 1d ago, finished, not closed", self.section(done.stdout, "Open ("))
         row = self.rows()[-1]
         self.assertEqual((row["open_items_unmatched_paused"], row["open_items_orphan"]), (0, 0))
 
-    def test_an_owner_is_named_by_its_lead_or_shown_as_its_id_and_never_read_for_it(self):
+    def test_an_owner_is_named_by_its_lead_or_shown_as_its_id(self):
         self.full_picture()
-        far = thread("mcp:lead-far", "Lead in another project", project="elsewhere")
-        self.replies["thread show mcp:lead-far"] = shown(far, "Building there.")
-        self.add_run(run("r-far", "change", "far-build", detail="agent implement"), "mcp:lead-far")
+        self.add_thread("mcp:lead-far", "Lead in another project", "Building there.", project="elsewhere")
+        self.add_run("r-far", "change", "far-build", detail="agent implement", reports_to="mcp:lead-far")
         self.write_items(keyed(
             item("paused-run", "r-stuck:revise-plan-r1", "r-stuck", "2026-12-08T10:00:00Z", owner="mcp:lead-far"),
             item("gate", "r-gate:repair-stop-gaps-r5", "r-gate", "2026-12-08T18:00:00Z", owner="mcp:not-scanned"),
@@ -792,24 +858,14 @@ class FleetView(unittest.TestCase):
         done = self.view()
         self.assertEqual(self.section(done.stdout, "Waiting"), [
             "**Waiting (1)**",
-            "- [r-stuck] waiting on [Lead in another project](https://t3.example/mcp:lead-far) until Tue 8 Dec 22:00",
+            "- [r-stuck] waiting on [Lead in another project](t3-thread://v2/env-test/mcp:lead-far) until Tue 8 Dec 22:00",
         ])
-        reads = [json.loads(line)[2] for line in self.calls.read_text(encoding="utf-8").splitlines() if json.loads(line)[:2] == ["thread", "show"]]
-        self.assertNotIn("mcp:not-scanned", reads)
+        self.write_items(keyed(item("paused-run", "r-stuck:x", "r-stuck", "2026-12-08T10:00:00Z", owner="mcp:not-scanned")))
+        self.assertIn("waiting on mcp:not-scanned until", self.view().stdout)
 
 
-class NeedsWaitingStuck(unittest.TestCase):
-    """The top block: Needs you / Waiting / Stuck, each row once, and the gate fields of fleet.jsonl. It borrows the helpers of FleetView
-    (not its tests, so nothing runs twice)."""
-    setUp = FleetView.setUp
-    view = FleetView.view
-    rows = FleetView.rows
-    section = FleetView.section
-    add_run = FleetView.add_run
-    oi_calls_made = FleetView.oi_calls_made
-    write_items = FleetView.write_items
-    env = FleetView.env
-    write_inputs = FleetView.write_inputs
+class NeedsWaitingStuck(FleetCase):
+    """The top block and the gate fields of fleet.jsonl."""
 
     def sections(self, out):
         return {name: self.section(out, name) for name in ("Needs you", "Waiting", "Stuck")}
@@ -862,7 +918,7 @@ class NeedsWaitingStuck(unittest.TestCase):
 
     def test_a_paused_run_whose_gate_is_open_shows_once_under_needs_you(self):
         self.oi["json"]["stdout"] = json.dumps([gate_entry("r-p", "approve", "Approve?")])
-        self.add_run(run("r-p", "change", "x", status="paused", detail="stopped"))
+        self.add_run("r-p", "change", "x", status="paused", detail="stopped")
         done = self.view()
         self.assertEqual(done.stdout.count("[r-p:approve]"), 1)
         self.assertNotIn("[r-p] waiting", done.stdout)
@@ -886,8 +942,9 @@ class NeedsWaitingStuck(unittest.TestCase):
         self.oi["measures"] = {"exit": 0, "stdout": json.dumps({"primary": {"missed": [], "missed_count": 2, "max_age_h": 3.5, "no_row": 0, "table_missing": False,
                                                                            "status_unknown": 0}, "duplicates": 1,
                                                                  "unmapped": {"log_rows": 1, "open_gates_without_row": 1}})}
-        self.replies["workflow questions"] = [{"runId": "r-g", "name": "ask", "askedAt": "2026-12-08T19:00:00Z", "request": {"title": "Owner?", "links": []}},
+        questions = [{"runId": "r-g", "name": "ask", "askedAt": "2026-12-08T19:00:00Z", "request": {"title": "Owner?", "links": []}},
                                               {"runId": "r-c", "name": "card", "askedAt": "2026-12-08T19:00:00Z", "request": {"title": "Card?", "kind": "decision", "links": []}}]
+        self.add_questions(questions)
         done = self.view()
         parts = self.sections(done.stdout)
         self.assertIn("- Main's list failed: open-items --json exit 1: boom", parts["Stuck"])
@@ -915,19 +972,35 @@ class NeedsWaitingStuck(unittest.TestCase):
         plain_counts = {k: self.rows()[0][k] for k in ("needs_you", "waiting", "stuck")}
         done = self.view("--needs-you-above")
         parts = self.sections(done.stdout)
+        self.assertIs(self.rows()[1]["needs_you_above"], True)
         self.assertEqual(parts["Needs you"][1], "1 listed above by open-items.")
         self.assertIn("- 1 gate with mover unknown: listed above by open-items", parts["Stuck"])
         self.assertNotIn("[r-g:ask]", done.stdout)
         self.assertNotIn("[r-u:ask2]", done.stdout)
         self.assertEqual({k: self.rows()[1][k] for k in ("needs_you", "waiting", "stuck")}, plain_counts)
 
+    def test_gate_measures_logs_both_failed_sources(self):
+        self.write_items(raw=b"invalid")
+        (self.dir / "actions.jsonl").mkdir()
+        done = self.view("--gate-measures")
+        self.assertEqual(done.returncode, 1)
+        (row,) = self.rows()
+        self.assertEqual(row["outcome"], "partial")
+        self.assertIn("invalid JSON", row["open_items_error"])
+        self.assertIn("actions.jsonl", row["actions_error"])
+
     def test_gate_measures_writes_one_row_with_its_door_and_makes_no_fourth_call(self):
         self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "ask", "Owner?")])
+        (self.dir / "actions.jsonl").write_text(json.dumps({
+            "ts": NOW, "change_id": "m1", "action": "land", "stage": "result", "outcome": "merged", "merge_sha": SHA,
+        }))
         done = self.view("--gate-measures")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("Fleet view top block duplicates: 0", done.stdout)
         self.assertEqual(len(self.oi_calls_made()), 2)
         self.assertEqual(self.rows()[0]["door"], "gate-measures")
+        self.assertEqual(self.rows()[0]["merged_24h"], 1)
+        self.assertEqual(self.rows()[0]["displayed_merges"], [])
         self.assertEqual(len(self.rows()), 1)
         self.oi["measures"] = {"exit": 1, "stdout": ""}
         bad = self.view("--gate-measures")
@@ -939,8 +1012,9 @@ class NeedsWaitingStuck(unittest.TestCase):
         self.oi["json"]["stdout"] = json.dumps([card_entry("r-1", "Same", "plan:x"), card_entry("r-2", "Same again", " plan:x "),
                                                  card_entry("r-3", "No item", None), card_entry("r-4", "No item too", None),
                                                  card_entry("r-5", "Blank", "   ")])
-        done = self.view("--gate-measures")
-        self.assertIn("Open cards sharing an item (extra cards): 1", done.stdout)
+        # The card matches run concurrently and must have separate input and output streams.
+        done = self.view("--gate-measures", env_extra={"INPROC_CHILDREN": "0"})
+        self.assertIn("Open cards sharing an item (extra cards): 1", done.stdout, done.stderr)
         self.assertEqual(self.rows()[0]["card_item_duplicates"], 1)
         # the two cards on "plan:x" are two Needs-you lines that share an item: 2 lines; the no-item and blank cards share nothing
         self.assertEqual(self.rows()[0]["needs_you_dupes"], 2)
@@ -954,6 +1028,7 @@ class NeedsWaitingStuck(unittest.TestCase):
         rows = [{"utc": "2026-12-08T19:00:00.000000Z", "outcome": "dup-refused"},
                 {"utc": "2026-12-08T19:30:00Z", "outcome": "card-superseded"},
                 {"utc": "2026-12-08T19:31:00Z", "outcome": "gate-park-refused"},
+                {"utc": "bad", "outcome": "dup-refused"},
                 {"utc": "2026-12-06T19:00:00Z", "outcome": "dup-refused"},
                 {"utc": "2026-12-08T19:32:00Z", "outcome": "watchdog-something-failed"},
                 {"utc": "2026-12-08T19:33:00Z", "outcome": ["not", "a", "string"]}]
@@ -970,6 +1045,7 @@ class NeedsWaitingStuck(unittest.TestCase):
                 {"utc": "2026-12-08T19:10:00Z", "outcome": "open-cleared", "kind": "gate", "ageMs": 7200000},
                 {"utc": "2026-12-08T19:20:00Z", "outcome": "open-cleared", "kind": "gate"},
                 {"utc": "2026-12-08T19:30:00Z", "outcome": "open-cleared", "kind": "paused", "ageMs": 999999999},
+                {"outcome": "open-cleared", "kind": "gate", "ageMs": 2},
                 {"utc": "2026-12-06T19:00:00Z", "outcome": "open-cleared", "kind": "gate", "ageMs": 1}]
         (self.state / "workflows.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
         done = self.view("--gate-measures")
@@ -978,17 +1054,32 @@ class NeedsWaitingStuck(unittest.TestCase):
         self.assertEqual((logged["gates_cleared_24h"], logged["gates_cleared_median_age_ms"]), (3, 5400000))
         self.assertIn("Gates cleared from open-items, last 24 h: 3 (median age 1.5 h)", done.stdout)
 
+    def test_gate_measures_leave_out_workflow_rows_stamped_after_now_but_count_one_at_now(self):
+        stamps = (NOW, "2026-12-08T20:00:00.000001Z")
+        for field, fields in (("workflow_rows_24h", {"outcome": "dup-refused"}),
+                              ("gates_cleared_24h", {"outcome": "open-cleared", "kind": "gate", "ageMs": 1})):
+            with self.subTest(field=field):
+                (self.state / "workflows.jsonl").write_text("".join(json.dumps(dict(fields, utc=stamp)) + "\n" for stamp in stamps), encoding="utf-8")
+                done = self.view("--gate-measures")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                logged = self.rows()[-1][field]
+                self.assertEqual(logged["dup-refused"] if field == "workflow_rows_24h" else logged, 1)
+
     def test_gate_measures_with_no_workflows_jsonl_counts_zero_rows_and_an_unreadable_one_is_unknown_and_partial(self):
         done = self.view("--gate-measures")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(sum(self.rows()[0]["workflow_rows_24h"].values()), 0)
         self.assertIn("last 24 h: none", done.stdout)
-        (self.state / "workflows.jsonl").mkdir()
-        bad = self.view("--gate-measures")
-        self.assertEqual(bad.returncode, 1)
-        self.assertIsNone(self.rows()[-1]["workflow_rows_24h"])
-        self.assertEqual(self.rows()[-1]["outcome"], "partial")
-        self.assertIn("last 24 h: unknown", bad.stdout)
+        log = self.state / "workflows.jsonl"
+        for name, damage in (("not UTF-8", lambda: log.write_bytes(b"\xff\n")), ("a folder", lambda: (log.unlink(), log.mkdir()))):
+            with self.subTest(name=name):
+                damage()
+                bad = self.view("--gate-measures")
+                self.assertEqual(bad.returncode, 1)
+                self.assertIsNone(self.rows()[-1]["workflow_rows_24h"])
+                self.assertEqual(self.rows()[-1]["outcome"], "partial")
+                self.assertIn("workflows.jsonl", self.rows()[-1]["workflow_rows_error"])
+                self.assertIn("last 24 h: unknown", bad.stdout)
 
     def test_a_card_folded_by_folded_cards_needs_no_match_call_and_shows_on_its_gate_line(self):
         self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "approve-plan", "Approve the plan?", folded=["r-c"]),
@@ -1013,7 +1104,7 @@ class NeedsWaitingStuck(unittest.TestCase):
         self.assertEqual(self.rows()[0]["gate_duplicates_top_block"], 0)
 
     def test_a_paused_run_item_with_no_key_field_still_joins_its_card_by_dict_key(self):
-        self.add_run(run("r-p", "change", "stopped-build", status="paused", detail="stopped"))
+        self.add_run("r-p", "change", "stopped-build", status="paused", detail="stopped")
         self.oi["json"]["stdout"] = json.dumps([card_entry("r-p", "Stopped, what now?", "item-p")])
         self.write_items(raw=json.dumps({"version": 1, "items": {"item-p": {"kind": "paused-run", "runId": "r-p",
                                                                              "firstSeen": "2026-12-08T08:00:00Z"}}}).encode())
@@ -1066,14 +1157,16 @@ class NeedsWaitingStuck(unittest.TestCase):
 
     def test_needs_you_above_with_a_failed_json_read_ignores_the_flag_and_lists_every_question(self):
         self.oi["json"] = {"exit": 1, "stdout": "", "stderr": "boom"}
-        self.replies["workflow questions"] = [{"runId": "r-g", "name": "ask", "askedAt": "2026-12-08T19:00:00Z", "request": {"title": "Owner?", "links": []}}]
+        questions = [{"runId": "r-g", "name": "ask", "askedAt": "2026-12-08T19:00:00Z", "request": {"title": "Owner?", "links": []}}]
+        self.add_questions(questions)
         done = self.view("--needs-you-above")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertNotIn("listed above by open-items", done.stdout)
+        self.assertIs(self.rows()[0]["needs_you_above"], False)
         self.assertIn("- [r-g:ask] Owner? — rec: none — no link", self.sections(done.stdout)["Stuck"])
 
     def test_a_paused_run_with_a_12_hour_ladder_card_shows_once_and_is_no_orphan(self):
-        self.add_run(run("r-p", "change", "stopped-build", status="paused", detail="stopped"))
+        self.add_run("r-p", "change", "stopped-build", status="paused", detail="stopped")
         self.oi["json"]["stdout"] = json.dumps([card_entry("r-p", "Stopped, what now?", "item-p")])
         self.write_items(keyed(item("paused-run", "item-p", "r-p", "2026-12-08T08:00:00Z")))
         done = self.view()
@@ -1115,20 +1208,26 @@ class NeedsWaitingStuck(unittest.TestCase):
 
     def test_needs_you_above_with_the_table_missing_and_the_real_open_items_shows_each_handle_once_across_both(self):
         """The general check-in: the real open-items text list, then fleet view with --needs-you-above, over the same questions. The
-        stand-ins are only t3 (the same fake as above) and decision-answer (a one-card printer). Without the flag fleet view repeats the
+        stand-ins are only t3 (workflow questions and ended runs) and decision-answer (a one-card printer). Without the flag fleet view repeats the
         handles; with it, each handle is in exactly one of the two outputs."""
-        self.add_run(run("r-c", "decision", "card", status="waiting"))
-        self.replies["workflow questions"] = [
+        self.add_run("r-c", "decision", "card", status="waiting")
+        questions = [
             {"runId": "r-g", "name": "ask", "askedAt": "2026-12-08T18:00:00Z", "request": {"title": "Owner?", "links": []}},
             {"runId": "r-u", "name": "repair-stop-gaps-r1", "askedAt": "2026-12-08T17:00:00Z", "request": {"title": "Repair?", "links": []}},
             {"runId": "r-c", "name": "card", "askedAt": "2026-12-08T19:00:00Z", "request": {"title": "Card?", "kind": "decision", "links": []}},
         ]
+        self.add_questions(questions)
+        t3 = self.dir / "t3"
+        (self.dir / "questions.json").write_text(json.dumps(questions))
+        t3.write_text('#!/bin/sh\ncase "$1 $2" in\n  "workflow questions") cat "$QUESTIONS";;\n'
+                      '  "workflow list") echo "[]";;\n  *) exit 1;;\nesac\n')
+        t3.chmod(0o755)
         stub = self.dir / "decision-answer"
         stub.write_text("#!/bin/sh\nprintf '1. Card?\\n   runId: r-c   name: card\\n'\n", encoding="utf-8")
         stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
-        real = {"FLEET_VIEW_OPEN_ITEMS": str(REAL_OPEN_ITEMS), "DECISION_T3_BIN": str(self.t3), "OPEN_ITEMS_DECISION_ANSWER_BIN": str(stub),
+        real = {"FLEET_VIEW_OPEN_ITEMS": str(REAL_OPEN_ITEMS), "DECISION_T3_BIN": str(t3), "QUESTIONS": str(self.dir / "questions.json"), "OPEN_ITEMS_DECISION_ANSWER_BIN": str(stub),
                 "DECISION_CLI_LOG": str(self.dir / "decision-cli.jsonl"), "XDG_STATE_HOME": str(self.dir / "xdg")}
-        listed = subprocess.run([str(REAL_OPEN_ITEMS)], capture_output=True, text=True, env=self.env(**real), check=False)
+        listed = subprocess.run([str(REAL_OPEN_ITEMS)], capture_output=True, text=True, env=self.env(**real), check=False, timeout=30)
         self.assertIn(listed.returncode, (0, 2), listed.stderr)
         self.assertIn("Gate table missing:", listed.stdout)
         gates = re.findall(r"^\d+\. \[([^\]]+)\]", listed.stdout, re.M)
