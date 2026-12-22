@@ -92,6 +92,20 @@ class Rulebook(unittest.TestCase):
             with self.subTest(groups=groups), self.assertRaisesRegex(ValueError, reason):
                 proofs(*groups)
 
+    def test_each_profile_requires_its_own_denials(self):
+        policy = {"seats": {"lead": {"deny_tool_classes": [], "work_deny_tool_classes": ["artifact"]},
+                            "builder": {"deny_tool_classes": ["artifact"]}},
+                  "tool_classes": {"artifact": {"harnesses": {"claude": ["Artifact"]}}}}
+
+        def proofs(profile, lead):
+            return rules.seat_proofs(policy, {"lead": {"permissions": {"deny": lead}}, "builder": {"permissions": {"deny": ["Artifact"]}}}, profile)
+
+        for profile, right, wrong in (("personal", [], ["Artifact"]), ("axon-work-computer", ["Artifact"], [])):
+            with self.subTest(profile):
+                self.assertEqual(proofs(profile, right), {"artifact"})
+                with self.assertRaisesRegex(ValueError, profile + "/lead: wrong denials"):
+                    proofs(profile, wrong)
+
     def test_rendered_drift_and_leaks(self):
         for text in ("edited", "<!-- rule leak tier=4 -->", "[tier:4]"):
             with self.assertRaises(ValueError):

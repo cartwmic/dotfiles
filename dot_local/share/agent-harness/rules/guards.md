@@ -88,7 +88,7 @@ Refuse a claim flagged as unsupported by its evidence.
 
 ## Claude seat permissions
 
-The seat policy defines class membership and the seats that deny each class. These proofs check the rendered deny lists.
+The seat policy defines class membership and the settings that deny each class. On personal, only the builder, scout and homelab chat settings deny any. These proofs check the rendered deny lists.
 
 <!-- rule deny-artifacts tier=3 proof=seat.artifact -->
 Deny the built-in artifact tool.
