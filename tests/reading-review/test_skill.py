@@ -67,7 +67,8 @@ class ReadingReviewSkillTests(unittest.TestCase):
         text = render("personal")
         self.assertIn("seat-models get reviewers.NAME", text)
         self.assertIn("seat-models show", text)
-        self.assertIn("seat-lead", text)
+        self.assertIn("`instance` from `seat-models get lead` (normally `seat-lead`)", text)
+        self.assertIn("The reviewer instance has this skill off.", text)
         self.assertIsNone(re.search(r"claude-(opus|sonnet|haiku|fable)", text, re.I))
         self.assertNotIn("Loop Engine", text)
 
