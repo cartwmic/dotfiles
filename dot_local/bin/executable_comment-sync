@@ -16,7 +16,7 @@ None unread: exit 0.
 the submission or creation time. Without a timestamp the token is the bare id. The first check with a timestamp upgrades a bare seen id to that revision
 without marking it unread. Later edits are unread. On a shartifacts page the token is always the bare id, so an edit to a comment already read is not detected.
 `ack` never fetches. It replaces older seen revisions with the pending tokens from the last check, leaving later edits for the next check.
-With `--ids`, a full token selects that revision unless a newer revision is already seen; a bare id selects its pending revisions, or preserves an existing versioned seen revision, else selects the bare id itself.
+With `--ids`, a full token selects that revision unless a newer revision is already seen (a rev that is not a GitHub time such as 2026-01-31T09:30:00Z is refused with exit 2, and nothing is saved); a bare id selects its pending revisions, or preserves an existing versioned seen revision, else selects the bare id itself.
 With no saved `check` and no `--ids`, `ack` records nothing and exits 2.
 Run `check`, read and answer, then `ack`.
 
@@ -37,8 +37,8 @@ renamed over the old one, so a crash never leaves half a file. It holds only the
 Environment (the tests use these): COMMENT_SYNC_GH_BIN (the gh binary), COMMENT_SYNC_SHARTIFACTS_URL (the page's comments URL; the page id is
 added as <url>/<id>/comments, default https://shartifacts.internal.cartwmic.com/api/artifacts), COMMENT_SYNC_WATCHES_PATH, COMMENT_SYNC_LOG (another log file).
 Log: one JSON line per run in ${XDG_STATE_HOME:-~/.local/state}/agent-harness/comment-sync.jsonl: time, command, target, outcome (`clean`, `unread`,
-`acked`, `watched`, `failed`, `dropped-stale`), the counts of comments seen (or acked) and unread, the ids of the unread comments (`unread_ids`, `<target>:<id>`, on `check` and `check-all`) or the tokens this run acked (`acked_ids`, `<target>:<id@rev>`, a bare id when no revision is known, on `ack`; a revision named in full is logged as given, even when a newer one stays seen), duration in milliseconds and, on a failure, the reason.
-Never a comment's text, author or an excerpt (those go to stdout only) and never a credential. The ids are what lets a replay tell a comment that reached the agent from one that did not. A failure to write the log never changes the outcome.
+`acked`, `watched`, `failed`, `dropped-stale`), the counts of comments seen (or acked) and unread, the tokens of the unread comments (`unread_ids`, `<target>:<id@rev>`, a bare id when no revision is known, on `check` and `check-all`) or the tokens this run acked (`acked_ids`, `<target>:<id@rev>`, a bare id when no revision is known, on `ack`; a revision named in full is logged as given, even when a newer one stays seen), duration in milliseconds and, on a failure, the reason.
+Never a comment's text, author or an excerpt (those go to stdout only) and never a credential. The tokens are what lets a replay tell a comment, or an edit of it, that reached the agent from one that did not. A failure to write the log never changes the outcome.
 Exit 0 clean (check) or recorded (ack, watch), 1 unread comments, 2 bad arguments or nothing to ack, 3 the comments could not be read, 4 the service could not be reached (a transient outage, `check` only).
 """
 import argparse
@@ -61,6 +61,7 @@ DEFAULT_SHARTIFACTS = "https://shartifacts.internal.cartwmic.com/api/artifacts"
 PR_REF = re.compile(r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#([0-9]+)")
 SHARTIFACT_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 PENDING_PREFIX = "pending:"
+REVISION_FORMAT = "%Y-%m-%dT%H:%M:%SZ"  # how GitHub writes a time; these sort in time order as plain text
 UNSAFE_SEGMENTS = (".", "..")  # a dot segment would climb out of repos/OWNER/REPO/ in the API path
 EXCERPT = 100
 TIMEOUT_SECONDS = 30
@@ -72,7 +73,7 @@ WATCH_MAX = 5  # targets one check-all looks at
 DISCOVER_RECHECK = 300  # seconds before a branch with no pull request is asked about again
 DEFAULT_BUDGET = 8
 CALL_TIMEOUT = 120  # seconds one fetch may take; check-all lowers it to its budget
-LOG_IDS = {}  # comment ids of this run for its log row: unread_ids (`<target>:<id>`) on check and check-all, acked_ids (`<target>:<id@rev>`) on ack. Ids and revisions only, never text.
+LOG_IDS = {}  # comment tokens (`<target>:<id@rev>`) of this run for its log row: unread_ids on check and check-all, acked_ids on ack. Ids and revisions only, never text.
 DEFAULT_BRANCHES = ("main", "master", "")
 PR_URL = re.compile(r"https?://[^/]+/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)")
 
@@ -403,6 +404,13 @@ def token_id(token):
     return token.partition("@")[0]
 
 
+def is_revision(text):
+    try:
+        return datetime.strptime(text, REVISION_FORMAT).strftime(REVISION_FORMAT) == text
+    except ValueError:
+        return False
+
+
 def pick_revision(existing, candidates):
     """Return the highest revision token for one base id without downgrading versioned seen tokens."""
     pool = existing | candidates
@@ -424,6 +432,9 @@ def acknowledge(state, key, ids):
         requested = {i for i in ids.split(",") if i}
         if not requested:
             raise Usage("--ids needs at least one comment id")
+        if any("@" in item and not is_revision(item.partition("@")[2]) for item in requested):
+            # Do not repeat the text: this message goes to the log.
+            raise Usage("--ids takes ID or ID@REVISION, where REVISION is a GitHub time such as 2026-01-31T09:30:00Z")
         # A bare id expands to any matching pending revision(s); a full token selects itself.
         requested_tokens = {token for token in pending if token_id(token) in requested}
         matched_ids = {token_id(token) for token in requested_tokens}
@@ -557,7 +568,7 @@ def run(args):
     if not unread:
         return 0, "clean", len(comments), 0
     show_unread(key, unread)
-    LOG_IDS["unread_ids"] = sorted("%s:%s" % (key, c["id"]) for c in unread)
+    LOG_IDS["unread_ids"] = sorted("%s:%s" % (key, c["token"]) for c in unread)
     return 1, "unread", len(comments), len(unread)
 
 
@@ -635,7 +646,7 @@ def check_all(directory, budget):
         unread_total += len(unread)
         if unread:
             show_unread(key, unread)
-            LOG_IDS.setdefault("unread_ids", []).extend("%s:%s" % (key, c["id"]) for c in unread)
+            LOG_IDS.setdefault("unread_ids", []).extend("%s:%s" % (key, c["token"]) for c in unread)
     for future in late:
         t = futures[future]
         notes.append("comment-sync could not check %s: no answer within %s seconds" % (key_of(t["kind"], t["ref"]), budget))
@@ -681,7 +692,7 @@ def parser():
     sub = top.add_subparsers(dest="command", required=True)
     for name in ("check", "ack", "watch"):
         add_target(sub.add_parser(name))
-    sub.choices["ack"].add_argument("--ids", metavar="ID,ID", help="ack pending revisions by id, or exact revisions by id@rev")
+    sub.choices["ack"].add_argument("--ids", metavar="ID,ID", help="ack pending revisions by id, or exact revisions by id@rev (rev is a GitHub time)")
     every = sub.add_parser("check-all")
     every.add_argument("--cwd", default=None, help="the working folder (default: the current one)")
     every.add_argument("--timeout", type=float, default=DEFAULT_BUDGET, help="seconds for the whole run (default %d)" % DEFAULT_BUDGET)

@@ -204,7 +204,7 @@ class CheckAll(Base):
         r = self.run_script("check-all", "--cwd", str(self.work))
         self.assertEqual((r.returncode, r.stdout), (0, ""))
 
-    def test_check_all_saves_review_revision_and_logs_only_the_id(self):
+    def test_check_all_saves_and_logs_the_review_revision_never_the_text(self):
         self.set_gh(reviews=[gh_review(9, "APPROVED", body=SECRET, updatedAt="t")])
         self.run_script("watch", "--pr", PR)
         r = self.run_script("check-all", "--cwd", str(self.work))
@@ -212,7 +212,7 @@ class CheckAll(Base):
         self.assertIn("APPROVED", r.stdout)
         self.assertIn("gh api graphql", self.calls_text())
         self.assertEqual(json.loads(self.state.read_text()), {"pending:pr:" + PR: ["reviewsum:9@t"]})
-        self.assertEqual(self.log_rows()[-1]["unread_ids"], ["pr:" + PR + ":reviewsum:9"])
+        self.assertEqual(self.log_rows()[-1]["unread_ids"], ["pr:" + PR + ":reviewsum:9@t"])
         self.assertNotIn(SECRET, self.log.read_text())
 
     def test_a_target_that_cannot_be_read_is_named_never_dropped(self):

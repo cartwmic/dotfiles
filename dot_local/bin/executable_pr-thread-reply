@@ -365,19 +365,24 @@ def is_web_pr_url(url, repo, pr):
     return bool(re.fullmatch(f"/(?i:{re.escape(repo)})/pull/{pr}", path))
 
 
+def host_and_port(parsed):
+    """Return a URL's host with its port, without the scheme's default port. A login or a bad port stays in, so it matches no host."""
+    return parsed.netloc.lower().removesuffix(":443" if parsed.scheme == "https" else ":80")
+
+
 def parse_receipt(url, host=None):
-    """Return a receipt URL's parts and the host GitHub should answer from, or None if either is unusable."""
-    if not isinstance(url, str):
+    """Return a receipt URL's parts, its host and the host GitHub should answer from, or None if either is unusable."""
+    if not isinstance(url, str) or "?" in url:
         return None
+    raw_host = host if host is not None else (os.getenv("GH_HOST") or "github.com")
     try:
         parsed = urlparse(url)
+        expected_host = host_and_port(urlparse(raw_host if "://" in raw_host else "https://" + raw_host))
     except ValueError:
         return None
     if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.params:
         return None
-    raw_host = host if host is not None else (os.getenv("GH_HOST") or "github.com")
-    expected_host = urlparse(raw_host if "://" in raw_host else "https://" + raw_host).hostname
-    return (parsed, expected_host) if expected_host else None
+    return (parsed, host_and_port(parsed), expected_host) if expected_host else None
 
 
 def has_matching_parent(payload, repo, pr, mode, host=None):
@@ -393,8 +398,8 @@ def has_matching_parent(payload, repo, pr, mode, host=None):
     receipt = parse_receipt(payload.get(parent_key), host)
     if receipt is None:
         return False
-    parsed, expected_host = receipt
-    if parsed.hostname not in (expected_host, "api." + expected_host):
+    parsed, receipt_host, expected_host = receipt
+    if receipt_host not in (expected_host, "api." + expected_host):
         return False
     return bool(re.fullmatch(f"(/api/v3)?/repos/(?i:{re.escape(repo)})/{parent_kind}/{pr}", parsed.path))
 
@@ -403,14 +408,14 @@ def valid_receipt_url(url, repo, pr, comment_id, mode, host=None):
     receipt = parse_receipt(url, host)
     if receipt is None:
         return False
-    parsed, expected_host = receipt
+    parsed, receipt_host, expected_host = receipt
     repo_pattern = f"(?i:{re.escape(repo)})"
     if re.fullmatch(f"/{repo_pattern}/pull/{pr}", parsed.path):
         prefix = "issuecomment-" if mode == "comment" else "discussion_r"
-        return parsed.hostname == expected_host and parsed.fragment == f"{prefix}{comment_id}"
+        return receipt_host == expected_host and parsed.fragment == f"{prefix}{comment_id}"
     kind = "issues" if mode == "comment" else "pulls"
     if re.fullmatch(f"(/api/v3)?/repos/{repo_pattern}/{kind}/comments/{comment_id}", parsed.path):
-        return parsed.hostname in (expected_host, "api." + expected_host)
+        return receipt_host in (expected_host, "api." + expected_host)
     return False
 
 
@@ -439,7 +444,7 @@ def post(args, root, fields, path, body, record):
 
 def inspect_thread(args, snapshot, record):
     comments, complete = snapshot
-    record["participant_count"] = len(comments)
+    record["comment_count"] = len(comments)
     reason = unsafe_reason(comments, record["viewer"], complete)
     if args.resolve or args.resolve_only:
         record["resolve_skipped_reason"] = reason
@@ -515,7 +520,7 @@ def main(argv):
                   reply_to=None, thread_id=None, root_id=None, caller=None, resolve_requested=False,
                   path=None, line=None, side=None, commit_id=None,
                   exit=2, posted_id=None, posted_url=None, verified=False, resolved=False, resolve_skipped_reason=None,
-                  partial=False, participant_count=0, dry_run=False, error_code=None)
+                  partial=False, comment_count=0, dry_run=False, error_code=None)
     try:
         args = parse_args(argv)
         record.update(repo=args.repo, pr=args.pr, mode=args.mode, dry_run=args.dry_run,

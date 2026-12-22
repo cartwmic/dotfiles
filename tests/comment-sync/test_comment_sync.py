@@ -147,9 +147,10 @@ class RevisionTests(unittest.TestCase):
 
     def test_explicit_revision_only_clears_that_revision(self):
         acknowledge = runpy.run_path(str(SCRIPT))["acknowledge"]
-        state = {"pr:x": ["issue:1", "issue:1@old"], "pending:pr:x": ["issue:1@t2", "issue:2@t1"]}
-        acknowledge(state, "pr:x", "issue:1@t1,issue:2@t1,issue:3")
-        self.assertEqual(state, {"pr:x": ["issue:1@t1", "issue:2@t1", "issue:3"], "pending:pr:x": ["issue:1@t2"]})
+        t0, t1, t2 = ("2026-01-0%dT09:30:00Z" % day for day in (1, 2, 3))
+        state = {"pr:x": ["issue:1", "issue:1@" + t0], "pending:pr:x": ["issue:1@" + t2, "issue:2@" + t1]}
+        acknowledge(state, "pr:x", "issue:1@%s,issue:2@%s,issue:3" % (t1, t1))
+        self.assertEqual(state, {"pr:x": ["issue:1@" + t1, "issue:2@" + t1, "issue:3"], "pending:pr:x": ["issue:1@" + t2]})
 
 
 class Shartifacts(BaseHTTPRequestHandler):
@@ -279,7 +280,7 @@ class CommentSyncTests(unittest.TestCase):
         self.assertIn("reviewsum:8  ?  ", result.stdout)
         for expected in ("APPROVED", "DISMISSED", "COMMENTED", "please explain"):
             self.assertIn(expected, result.stdout)
-        self.assertEqual(self.log_rows()[-1]["unread_ids"], ["pr:" + PR + ":reviewsum:%d" % i for i in (1, 7, 8)])
+        self.assertEqual(self.log_rows()[-1]["unread_ids"], ["pr:%s:reviewsum:%d@%s" % (PR, i, CREATED) for i in (1, 7, 8)])
 
     def test_old_marker_counts_only_alone_on_the_first_or_last_line(self):
         marker = "<!-- agent-comment -->"
@@ -289,7 +290,7 @@ class CommentSyncTests(unittest.TestCase):
             gh_review(11, "COMMENTED", body="%s\nReview PASS" % marker),
             gh_review(12, "COMMENTED", body="Review PASS\r\n%s\r\n" % marker)])
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 1)
-        self.assertEqual(self.log_rows()[-1]["unread_ids"], ["pr:" + PR + ":reviewsum:%d" % i for i in (1, 2, 3, 4)])
+        self.assertEqual(self.log_rows()[-1]["unread_ids"], ["pr:%s:reviewsum:%d@%s" % (PR, i, CREATED) for i in (1, 2, 3, 4)])
 
     def test_review_read_failure_discards_even_successful_comment_reads(self):
         cycle = json.dumps({"data": {"repository": {"pullRequest": {
@@ -356,13 +357,37 @@ class CommentSyncTests(unittest.TestCase):
         self.assertIn("edited", result.stdout)
 
     def test_replayed_older_revision_ack_does_not_downgrade_seen(self):
-        self.set_gh(issue=[dict(gh_comment(1), updated_at="t2")])
+        older, newer = "2026-01-02T09:30:00Z", "2026-01-03T09:30:00Z"
+        self.set_gh(issue=[dict(gh_comment(1), updated_at=newer)])
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 1)
         self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
-        self.assertEqual(self.run_script("ack", "--pr", PR, "--ids", "issue:1@t1").returncode, 0)
-        self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["issue:1@t2"]})
-        self.assertEqual(self.log_rows()[-1]["acked_ids"], ["pr:" + PR + ":issue:1@t1"], "the log names the revision the caller acked")
+        self.assertEqual(self.run_script("ack", "--pr", PR, "--ids", "issue:1@" + older).returncode, 0)
+        self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["issue:1@" + newer]})
+        self.assertEqual(self.log_rows()[-1]["acked_ids"], ["pr:" + PR + ":issue:1@" + older], "the log names the revision the caller acked")
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
+
+    def test_ack_refuses_a_revision_that_is_not_a_github_time(self):
+        self.set_gh(issue=[gh_comment(11)])
+        self.assertEqual(self.run_script("check", "--pr", PR).returncode, 1)
+        before = self.state.read_text()
+        for bad in ("private note", "", "2026-13-01T09:30:00Z", "2026-1-2T9:30:00Z", CREATED + "@private note"):
+            with self.subTest(revision=bad):
+                result = self.run_script("ack", "--pr", PR, "--ids", "issue:12,issue:11@" + bad)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("GitHub time", result.stderr)
+                self.assertEqual(self.state.read_text(), before)
+                self.assertNotIn("private note", result.stderr + self.log.read_text())
+        later = "2099-01-02T09:30:00Z"
+        self.set_gh(issue=[dict(gh_comment(11), updated_at=later)])
+        self.assertEqual(self.run_script("check", "--pr", PR).returncode, 1)
+        self.assertEqual(self.run_script("ack", "--pr", PR, "--ids", "issue:11@" + later).returncode, 0)
+        self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
+
+    def test_the_log_tells_an_edited_unread_comment_from_the_first_version(self):
+        for revision in ("t1", "t2"):
+            self.set_gh(issue=[dict(gh_comment(1), updated_at=revision)])
+            self.assertEqual(self.run_script("check", "--pr", PR).returncode, 1)
+        self.assertEqual([row["unread_ids"] for row in self.log_rows()], [["pr:%s:issue:1@%s" % (PR, r)] for r in ("t1", "t2")])
 
     def test_stale_pending_cannot_downgrade_newer_seen_revision(self):
         self.state.parent.mkdir(parents=True)
