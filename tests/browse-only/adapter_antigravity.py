@@ -110,6 +110,10 @@ class AntigravityBrowseOnly(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("_browse_only_agy_inproc", hooks / MARK)
         cls._agy_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls._agy_mod)
+        cls.log = cls.state / "guard.jsonl"
+        log = mock.patch.dict(os.environ, AGENT_HARNESS_GUARD_LOG=str(cls.log))
+        log.start()
+        cls.addClassCleanup(log.stop)
 
     @classmethod
     def tearDownClass(cls):
@@ -154,6 +158,7 @@ class AntigravityBrowseOnly(unittest.TestCase):
             ("mcp_shartifacts_create_artifact", page, "mcp__shartifacts__create_artifact", page),
             ("mcp_t3-code_tool_search", {"query": "x"}, "mcp__t3-code__tool_search", {"query": "x"}),
             ("mcp_t3-code_tool_call", {"name": "t3_thread_send", "arguments": page}, "mcp__t3-code__t3_thread_send", page),
+            ("call_mcp_tool", {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": '{"name": "t3_thread_send", "arguments": "{\\"title\\": \\"x\\"}"}'}, "mcp__t3-code__t3_thread_send", page),
             ("open_browser_url", {"Url": "x"}, "mcp__agy-browser__open_browser_url", {}),
         ):
             with self.subTest(name=name, args=args):
@@ -196,6 +201,38 @@ class AntigravityBrowseOnly(unittest.TestCase):
         for name, expected in (("preview_open", "deny"), ("t3_thread_send", None)):
             raw = call_payload("mcp_t3-code_tool_call", {"name": name, "arguments": '{"url": "x"}'})
             self.assertEqual(self.guard(raw, force_subprocess=False).get("decision"), expected)
+            for arguments in ({"name": name, "arguments": {}}, json.dumps({"name": name, "arguments": {}})):
+                raw = call_payload("call_mcp_tool", {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": arguments})
+                self.assertEqual(self.guard(raw, force_subprocess=False).get("decision"), expected)
+
+    def rows(self, raw, guard=None):
+        """The rows one call leaves in guard.jsonl, without their time."""
+        self.log.unlink(missing_ok=True)
+        out = (guard or self._agy_mod.decide)(raw)
+        rows = [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+        self.assertTrue(all(row.pop("ts") for row in rows))
+        return out, rows
+
+    def test_a_call_that_is_not_judged_leaves_one_row_without_its_arguments(self):
+        def row(action, reason):
+            return [{"action": action, "rule": "browse-only-adapter", "tool": "antigravity", "reason": reason}]
+
+        secret = {"Path": 7, "CommandLine": "", "Text": "hidden-argument"}
+        for raw, passed, expected in (
+            (call_payload("write_to_file", secret), {}, row("not-judged", "unknown tool name: write_to_file")),
+            (call_payload("x" * 200, secret), {}, row("not-judged", "unknown tool name: " + "x" * 80)),
+            (call_payload("write_file", secret), {}, row("error", "ValueError")), (payload(""), {"decision": "allow"}, row("error", "ValueError")),
+            ("not json", {}, row("error", "JSONDecodeError"))):
+            with self.subTest(raw=raw[:60]):
+                self.assertEqual(self.rows(raw), (passed, expected))
+        for name, answer in (("TimeoutExpired", subprocess.TimeoutExpired("hook", 20)), ("CalledProcessError", [subprocess.CompletedProcess("hook", 1, "", "hidden-error")])):
+            with self.subTest(answer=name), mock.patch.object(self._agy_mod.subprocess, "run", side_effect=answer):
+                self.assertEqual(self.rows(file_payload("read_file", "/hidden-path")), ({}, row("error", name)))
+        with mock.patch.object(self._agy_mod, "HOOK", "absent.py"):
+            self.assertEqual(self.rows(payload("ls")), ({"decision": "allow"}, row("error", "FileNotFoundError")))
+        self.assertEqual(self.rows(file_payload("read_file", "/work/a"), lambda raw: self.guard(raw, force_subprocess=False)), ({}, []))
+        with mock.patch.dict(os.environ, AGENT_HARNESS_GUARD_LOG=str(self.state)):  # a log that cannot be written changes no answer
+            self.assertEqual(self._agy_mod.decide("not json"), {})
 
     def test_a_missing_shared_hook_fails_open(self):
         bare = Path(tempfile.mkdtemp(prefix="agy-browse-bare-"))
