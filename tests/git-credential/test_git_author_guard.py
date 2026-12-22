@@ -260,8 +260,9 @@ class Refusal(Scratch):
 
     def test_a_push_that_only_deletes_a_branch_passes_in_silence(self):
         repo = self.work_repo("work", "Real Person", NO_DOT_EMAIL)
-        r = self.run_guard(repo, ZERO, remote_sha=self.head(repo))
-        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        for zero in (ZERO, "0" * 64):  # git sends as many zeros as the repo's ids are long
+            r = self.run_guard(repo, zero, remote_sha=self.head(repo))
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
 
     def test_a_push_is_refused_when_git_cannot_list_the_new_commits(self):
         repo = self.work_repo("work", "Real Person", REAL_EMAIL)
@@ -288,6 +289,16 @@ class Refusal(Scratch):
         (row,) = self.log_rows()
         self.assertEqual((row["rule"], row["exit"]), ("commits-not-listed", 1))
         self.assertIn("1" * 40, row["reason"])
+
+    def test_extra_output_from_git_neither_hides_its_error_nor_counts_as_a_commit(self):
+        repo = self.work_repo("work", "Real Person", REAL_EMAIL)
+        env = dict(self.env, GIT_TRACE_SETUP="1")  # five lines on stderr before git reads any commit
+        r = self.run_guard(repo, self.head(repo), env=env)
+        self.assertEqual((r.returncode, self.log_rows()), (0, []), r.stderr)
+        r = self.run_guard(repo, "1" * 40, env=env)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        (row,) = self.log_rows()
+        self.assertIn("bad object " + "1" * 40, row["reason"])
 
     def test_a_remote_tip_this_repo_does_not_have_does_not_switch_the_guard_off(self):
         repo = self.work_repo("work", "Real Person", NO_DOT_EMAIL)
@@ -548,7 +559,7 @@ class RealPush(Scratch):
     def test_in_a_partial_clone_the_guard_does_not_fetch_the_remote_tip_it_lacks(self):
         repo, bare = self.work_repo("work", "Real Person", REAL_EMAIL), self.bare_repo("remote.git")
         self.assertEqual(self.push(repo, bare).returncode, 0)
-        self.git("--git-dir", str(bare), "config", "uploadpack.allowFilter", "true")
+        self.assertEqual(self.git("--git-dir", str(bare), "config", "uploadpack.allowFilter", "true").returncode, 0)
         partial = self.home / "partial"
         cloned = self.git("clone", "-q", "--filter=blob:none", f"file://{bare}", str(partial))
         self.assertEqual(cloned.returncode, 0, cloned.stderr)
@@ -561,6 +572,7 @@ class RealPush(Scratch):
         self.assertNotEqual(r.returncode, 0, "the push must be refused, but it was accepted")
         self.assertIn(f"author email is a placeholder ({NO_DOT_EMAIL})", r.stderr)
         have = self.git("cat-file", "--batch-all-objects", "--batch-check", cwd=partial).stdout
+        self.assertIn(self.head(partial), have)
         self.assertNotIn(ahead, have, "the guard contacted the remote: it fetched the tip this repo lacked")
 
     def test_a_push_with_a_real_identity_is_allowed(self):

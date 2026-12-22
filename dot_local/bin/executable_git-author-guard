@@ -30,21 +30,19 @@ check_ident() { # $1 role, $2 name, $3 email, $4 commit
   fi
 }
 
-zero=0000000000000000000000000000000000000000
 export GIT_NO_LAZY_FETCH=1 # in a partial clone, asking for a commit this repo lacks must not contact the remote
 # Only commits the remote does not have yet, as far as this repo knows: its tracking refs, and the tip git names for each pushed branch.
 new=()
 while read -r _ local_sha _ remote_sha; do
-  [[ -z "${local_sha:-}" || "$local_sha" == "$zero" ]] && continue
+  [[ "${local_sha:-}" =~ ^0*$ ]] && continue # a deleted branch: all zeros, 40 or 64 of them
   new+=("$local_sha")
   ! git cat-file -e "$remote_sha" 2>/dev/null || new+=("^$remote_sha") # skipped when this repo does not have the remote's tip
 done
 new+=(--not --remotes)
-new_commits() { git rev-list --format=$'%H\x1f%an\x1f%ae\x1f%cn\x1f%ce' --no-commit-header "${new[@]}"; }
-commits=$(new_commits 2>/dev/null) ||
-  PATH="${0%/*}:$PATH" exec agent-refuse git-author-guard commits-not-listed 1 "push refused: git could not list the new commits, so none was checked. Fix this git error, then push again: $(new_commits 2>&1 >/dev/null | head -3)"
+commits=$(git rev-list --format=$'%H\x1f%an\x1f%ae\x1f%cn\x1f%ce' --no-commit-header "${new[@]}" 2>&1) ||
+  PATH="${0%/*}:$PATH" exec agent-refuse git-author-guard commits-not-listed 1 "push refused: git could not list the new commits, so none was checked. Fix this git error, then push again: $(sed $'/\x1f/d' <<< "$commits")"
 while IFS=$'\x1f' read -r sha an ae cn ce; do
-  [[ -n "$sha" ]] || continue # nothing new to push
+  [[ "$sha" =~ ^[0-9a-f]+$ ]] || continue # nothing new to push, or a warning from git
   check_ident author "$an" "$ae" "$sha"
   check_ident committer "$cn" "$ce" "$sha"
 done <<< "$commits"
