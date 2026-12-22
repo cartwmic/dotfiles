@@ -62,7 +62,10 @@ function launch() {
   if (!prs.length || prs.some(n => !/^[1-9]\d*$/.test(n)) || (arg !== "--batch" && prs.length !== 1)) {
     throw Error("Use land <pr>, land --batch N M or land --override <card-id>");
   }
-  const id = workflow("land", change_id, { repo, project, projectPath, prs: prs.map(Number), override, change_id });
+  const notifyThreadId = (process.env.T3CODE_THREAD_ID || "").trim();
+  const payload = { repo, project, projectPath, prs: prs.map(Number), override, change_id,
+    ...(notifyThreadId ? { notifyThreadId } : {}) };
+  const id = workflow("land", change_id, payload);
   console.log("Started. Read t3 workflow show " + id + " and change replay " + change_id);
   return { run: id, repo, prs };
 }

@@ -278,18 +278,18 @@ function retryFields(res: { route: "relay" | "direct"; threadIdUsed?: string; re
  * The run-end notice, as a plain promise with no T3 step in it: the body of `notifyRunEnd`'s journaled step, and the one a workflow's `onEnd` calls directly (T3 runs `onEnd` as its own reserved step,
  * outside the run's context, so `T3.step` cannot be called there). Writes the same rows either way (`run-end-notified`, `notify-failed`, `notify-skipped`, with `runOutcome`). Never throws or rejects.
  */
-export function sendRunEndNotice(run: OwnerRunner, workflow: string, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string }): Promise<{ ok: boolean }> {
+export function sendRunEndNotice(run: OwnerRunner, workflow: string, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string }): Promise<{ ok: boolean; route?: "relay" | "direct"; detail?: string }> {
   return (async () => {
     const row = (outcome: string, extra: Record<string, unknown>) =>
       safeWorkflowRow({ workflow, run: ctx.run, stage: "ask-owner", outcome, ...extra });
     if (!ctx.threadId) {
       row("notify-skipped", { detail: "no Coordinator thread id", runOutcome: result.outcome });
-      return { ok: false };
+      return { ok: false, detail: "no Coordinator thread id" };
     }
     const res = await sendToThread(run, ctx.threadId, runEndNoticeText(workflow, ctx.run, result));
     if (res.ok) row("run-end-notified", { runOutcome: result.outcome, threadId: ctx.threadId, threadIdSource: ctx.threadSource, ...retryFields(res) });
     else row("notify-failed", { detail: res.detail, runOutcome: result.outcome, ...retryFields(res) });
-    return { ok: res.ok };
+    return { ok: res.ok, route: res.route, ...(res.detail ? { detail: res.detail } : {}) };
   })();
 }
 
@@ -630,54 +630,54 @@ function replaceNotice(file: string, record: NoticeRecord): void {
 }
 
 /** The run-end notice, at most once per T3 run id: identity, exclusive durable reservation, `sendRunEndNotice`, then confirmation. Never rejects. */
-export function endNoticeOnce(run: OwnerRunner, workflow: string, t3RunId: string | undefined, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string }): Promise<{ ok: boolean }> {
+export function endNoticeOnce(run: OwnerRunner, workflow: string, t3RunId: string | undefined, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string }): Promise<{ ok: boolean; route?: "relay" | "direct"; detail?: string }> {
   return (async () => {
     const row = (outcome: string, extra: Record<string, unknown>) =>
       safeWorkflowRow({ workflow, run: ctx.run, stage: "end-notice", outcome, run_id: t3RunId ?? null, thread_source: ctx.threadSource, ...extra });
     try {
       if (!t3RunId || !t3RunId.trim() || t3RunId !== t3RunId.trim()) {
         row("notify-blocked", { reason: "no-run-id" });
-        return { ok: false };
+        return { ok: false, detail: "no-run-id" };
       }
       const file = runStateFile("change-notices", t3RunId);
       const record: NoticeRecord = { v: 1, run_id: t3RunId, run: ctx.run, thread_id: ctx.threadId, thread_source: ctx.threadSource, run_outcome: result.outcome, state: ctx.threadId ? "reserved" : "refused", reserved_at: new Date().toISOString(), pid: process.pid };
       const reserve = reserveNotice(file, JSON.stringify(record));
       if (reserve.kind === "failed") {
         row("notify-reserve-failed", { reason: reserve.code, created: reserve.created });
-        return { ok: false };
+        return { ok: false, detail: reserve.code };
       }
       if (reserve.kind === "exists") {
         const existing = readNotice(file, t3RunId);
-        if (existing.kind !== "valid") { row("notify-uncertain", { reason: existing.kind }); return { ok: false }; }
+        if (existing.kind !== "valid") { row("notify-uncertain", { reason: existing.kind }); return { ok: false, detail: existing.kind }; }
         const changed = existing.threadId !== ctx.threadId ? { destination_changed: true } : {};
         if (existing.state === "notified") { row("notify-suppressed", { state: "notified", ...changed }); return { ok: true }; }
-        if (existing.state === "refused") { row("notify-suppressed", { state: "refused", ...changed }); return { ok: false }; }
+        if (existing.state === "refused") { row("notify-suppressed", { state: "refused", ...changed }); return { ok: false, detail: "refused" }; }
         row("notify-uncertain", { state: existing.state, reason: existing.state, ...changed });
-        return { ok: false };
+        return { ok: false, detail: existing.state };
       }
       if (record.state === "refused") {
-        await sendRunEndNotice(run, workflow, ctx, result);
+        const skipped = await sendRunEndNotice(run, workflow, ctx, result);
         row("notify-confirmed", { state: "refused" });
-        return { ok: false };
+        return skipped;
       }
       row("notify-reserved", { state: "reserved" });
-      let sent: { ok: boolean } | undefined;
+      let sent: { ok: boolean; route?: "relay" | "direct"; detail?: string } | undefined;
       try { sent = await sendRunEndNotice(run, workflow, ctx, result); } catch { sent = undefined; }
       if (typeof sent?.ok !== "boolean") {
         row("notify-uncertain", { state: "reserved", reason: "send-unknown" });
-        return { ok: false };
+        return { ok: false, detail: "send-unknown" };
       }
       const finalState: NoticeState = sent.ok ? "notified" : "send-not-ok";
       try { replaceNotice(file, { ...record, state: finalState }); } catch (err) {
         row("notify-confirm-failed", { state: "reserved", reason: errorCode(err) });
-        return { ok: sent.ok };
+        return sent;
       }
       row("notify-confirmed", { state: finalState });
       if (!sent.ok) row("notify-uncertain", { state: finalState, reason: "send-not-ok" });
-      return { ok: sent.ok };
+      return sent;
     } catch {
       row("notify-uncertain", { reason: "internal" });
-      return { ok: false };
+      return { ok: false, detail: "internal" };
     }
   })();
 }

@@ -301,7 +301,8 @@ def validate_judgments(receipt, judgments, writers):
         findings = j["findings"]
         if not isinstance(findings, list) or j["verdict"] != ("fail" if findings else "pass"):
             raise ValueError(f"{name}: verdict disagrees with findings")
-        if not isinstance(j["sources"], list) or sorted(j["sources"]) != sorted(receipt["sources"]):
+        if (not isinstance(j["sources"], list) or not all(isinstance(s, str) for s in j["sources"])
+                or not set(receipt["sources"]) <= set(j["sources"])):
             raise ValueError(f"{name}: incomplete source coverage")
         if not isinstance(j["cleared"], list) or not set(j["cleared"]) <= set(receipt["sections"]):
             raise ValueError(f"{name}: unknown section")

@@ -13,7 +13,7 @@ from typing import Callable, List, Optional, Sequence
 
 from vouch.vouch_rules import OUTPUT_LIMIT, Record, VouchError
 from vouch.vouch_actions import Ports, RunResult
-from vouch.vouch_ledger import SqliteLedger
+from vouch.vouch_ledger import OwnerLedger
 
 
 def records_path(directory: str) -> str:
@@ -131,4 +131,4 @@ class SubprocessRunner:
 def ports_for(path: str, directory: Optional[str] = None, warn: Optional[Callable[[str], None]] = None) -> Ports:
     """The real ports for one file: the log in the folder the caller names (default: the file's own folder)."""
     folder = directory if directory is not None else (os.path.dirname(path) or ".")
-    return Ports(store=FileStore(folder, warn), files=DiskFiles(), clock=SystemClock(), runner=SubprocessRunner(), ledger=SqliteLedger())
+    return Ports(store=FileStore(folder, warn), files=DiskFiles(), clock=SystemClock(), runner=SubprocessRunner(), ledger=OwnerLedger())
