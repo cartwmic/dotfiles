@@ -758,7 +758,7 @@ def wired_guards(harness, event, group, scripts):
                 yield guard
 
 
-def check_wiring(home, profile, harness, script, scripts, guards):
+def check_wiring(home, profile, harness, script, scripts, guards, ask_codex=codex_trust):
     path = home / HOOK_MODIFIERS[harness][1]
     doc = json_object(path)
     if doc is None or doc.get("disableAllHooks"):
@@ -778,7 +778,7 @@ def check_wiring(home, profile, harness, script, scripts, guards):
         yield failure("hooks", profile, harness, "wiring", "invalid installed hooks")
         return
     drift = normalized(updated) != normalized(actual)
-    trust = codex_trust(home) if harness == "codex" else {}
+    trust = ask_codex(home) if harness == "codex" else {}
     if trust is None:
         yield failure("hook-trust", profile, harness, "trust", "could not be confirmed: no Codex program answered")
     for event, groups in expected.items():

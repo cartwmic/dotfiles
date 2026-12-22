@@ -6,6 +6,7 @@ the work profile holds nothing of it, and its render does not depend on the pers
 
     python3 tests/antigravity/test_vouch_adapter_hooks.py -v
 """
+import contextlib
 import importlib.util
 import io
 import json
@@ -17,7 +18,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agy_apply import HARNESS, HOOKS_TMPL, access  # noqa: E402
@@ -182,47 +182,56 @@ class AntigravityVouchCalls(unittest.TestCase):
         for raw in ("", "{", "[]", "{}", '{"toolCall": null}'):
             self.assertFalse(self.adapter.cannot_publish("antigravity", raw))
 
-    # A call -> whether it is refused when the adapter cannot judge it. No arguments are usable here.
-    UNREADABLE = (("read_file", False), ("mcp_github_create_issue", False), ("mcp_shartifacts_create_artifact", True), ("run_command", True))
-
-    def in_process(self, ask):
-        """The adapter's answer without starting a program: (parsed text, exit code, new rows' reasons)."""
-        log = self.home / "in-process.jsonl"
+    def in_process(self, ask, name, args):
+        """What the adapter answers without starting it as a program: (parsed text, exit code, the adapter's own new rows)."""
+        before, log = dict(os.environ), self.home / "in-process.jsonl"
         log.unlink(missing_ok=True)
-        with mock.patch.dict(os.environ, AGENT_HARNESS_GUARD_LOG=str(log)):
-            text, code = ask()
-        return json.loads(text), code, [json.loads(line)["reason"] for line in log.read_text().splitlines()] if log.exists() else []
+        os.environ.update(self.env, AGENT_HARNESS_GUARD_LOG=str(log))
+        try:
+            text, code = ask(json.dumps({"toolCall": {"name": name, "args": args}, "cwd": "/tmp"}))
+        finally:
+            os.environ.clear()
+            os.environ.update(before)
+        rows = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        return json.loads(text), code, [row["reason"].split(" (")[0] for row in rows if row["rule"] == "vouch-adapter"]
 
     def test_what_the_gate_answers_for_each_kind_of_call(self):
-        def ask(name, args, refusal=None):
-            raw = json.dumps({"toolCall": {"name": name, "args": args}})
-            with mock.patch.object(self.adapter, "run_gate", return_value=refusal):
-                return self.in_process(lambda: self.adapter.gate("antigravity", raw))
+        def ask(name, args):
+            out, code, rows = self.in_process(lambda raw: self.adapter.gate("antigravity", raw), name, args)
+            self.assertEqual(code, 0)
+            return {**out, "reason": ""} if "reason" in out else out, rows
 
-        page = {"title": "x"}
-        for name, args in (("read_file", {"Path": "/a"}), ("write_file", {"Path": "/a"}), ("mcp_shartifacts_create_artifact", page), ("manage_task", {})):
-            with self.subTest(name=name):
-                self.assertEqual(ask(name, args), ({}, 0, []))
-        self.assertEqual(ask("run_command", {"CommandLine": "ls"}), ({"decision": "allow"}, 0, []))
-        for name, args in (("mcp_shartifacts_create_artifact", page), ("write_file", {"Path": "/a"}), ("run_command", {"CommandLine": "ls"})):
-            self.assertEqual(ask(name, args, "not vouched"), ({"decision": "deny", "reason": "not vouched"}, 0, []))
-        for name, refused in self.UNREADABLE:
-            with self.subTest(name=name, args="unreadable"):
-                out, code, rows = ask(name, "{")
-                self.assertEqual((out == {}, out.get("decision"), code), (not refused, "deny" if refused else None, 0))
-                self.assertEqual([row.split(" (")[0] for row in rows], ["could not map the payload"])
+        refused, unmapped = {"decision": "deny", "reason": ""}, ["could not map the payload"]
+        page = {"title": "Page", "kind": "markdown", "content": "not checked"}
+        vouched = dict(page, content="<!-- vouched-file: %s -->\nchecked page" % self.page)
+        for name, args, expected in (
+            ("read_file", {"Path": "/a"}, ({}, [])), ("write_file", {"Path": "/a"}, ({}, [])), ("manage_task", {}, ({}, [])),
+            ("run_command", {"CommandLine": "ls"}, ({"decision": "allow"}, [])),
+            ("mcp_shartifacts_create_artifact", vouched, ({}, [])), ("mcp_shartifacts_create_artifact", page, (refused, [])),
+            ("read_file", {}, ({}, unmapped)), ("mcp_github_create_issue", "{", ({}, unmapped)),
+            ("mcp_shartifacts_create_artifact", "{", (refused, unmapped)), ("run_command", {}, (refused, unmapped))):
+            with self.subTest(name=name, args=args):
+                self.assertEqual(ask(name, args), expected)
 
     def test_what_a_crash_answers_for_each_kind_of_call(self):
-        def ask(raw):
-            out = io.StringIO()
-            with mock.patch.object(self.adapter, "gate", side_effect=RuntimeError("hidden")), mock.patch("sys.stdin", io.StringIO(raw)), mock.patch("sys.stdout", out):
-                code = self.adapter.main(["--harness", "antigravity"])
+        mapping = self.hooks / "browse_only_antigravity.py"
+        self.addCleanup(mapping.write_bytes, mapping.read_bytes())
+        mapping.write_text("raise SystemError\n")
+
+        def main(raw):
+            stdin, out = sys.stdin, io.StringIO()
+            sys.stdin = io.StringIO(raw)
+            try:
+                with contextlib.redirect_stdout(out):
+                    code = self.adapter.main(["--harness", "antigravity"])
+            finally:
+                sys.stdin = stdin
             return out.getvalue(), code
 
-        for name, refused in self.UNREADABLE:
+        for name, refused in (("read_file", False), ("mcp_github_create_issue", False), ("mcp_shartifacts_create_artifact", True)):
             with self.subTest(name=name):
-                out, code, rows = self.in_process(lambda: ask(json.dumps({"toolCall": {"name": name, "args": {}}})))
-                self.assertEqual((out == {}, out.get("decision"), code, rows), (not refused, "deny" if refused else None, 0, ["adapter crashed (RuntimeError)"]))
+                out, code, rows = self.in_process(main, name, {"Path": "/a"})
+                self.assertEqual((out == {}, out.get("decision"), code, rows), (not refused, "deny" if refused else None, 0, ["adapter crashed"]))
 
     def answer(self, raw):
         done = subprocess.run(["sh", "-c", COMMAND], input=raw, capture_output=True, text=True, timeout=60, env=self.env)

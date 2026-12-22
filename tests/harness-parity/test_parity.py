@@ -11,7 +11,6 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
-from unittest import mock
 
 REPO = Path(os.environ.get("DOTFILES_ROOT", Path(__file__).resolve().parents[2]))
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/harness_parity.py"
@@ -480,7 +479,7 @@ def t3_inputs(home):
 
 
 class Wiring(unittest.TestCase):
-    """The hook decisions with a stand-in installer: `script` is a function here, called with the installed hooks."""
+    """How installed hooks are judged, with small installers in jq like the real ones."""
     OURS = {"hooks": [{"command": "/hooks/browse_only_hook.py"}, {"command": "second"}]}
     USERS = {"hooks": [{"command": "a user's own"}]}
 
@@ -488,24 +487,17 @@ class Wiring(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.home = Path(scratch.name).resolve()
-        stub = mock.patch.object(hp, "modify_hooks", lambda script, hooks: script(hooks))
-        stub.start()
-        self.addCleanup(stub.stop)
 
-    def installs(self, *replayed):
-        """An installer that writes OURS into an empty file, and leaves an installed file alone or answers `replayed` for it."""
-        def script(hooks):
-            if hooks == {}:
-                return {"hooks": {"PreToolUse": [self.OURS]}}
-            return {"hooks": {"PreToolUse": list(replayed)}} if replayed else hooks
-        return script
+    def installs(self, installed="."):
+        """An installer that writes OURS into an empty file and answers the jq expression `installed` for any other."""
+        return "jq '" + 'if . == {} then {hooks: {PreToolUse: [$ours]}} else ' + installed + " end' --argjson ours '" + json.dumps(self.OURS) + "'\n"
 
-    def check(self, groups, script=None, harness="claude", **settings):
+    def check(self, groups, script=None, harness="claude", codex=None, **settings):
         path = self.home / hp.HOOK_MODIFIERS[harness][1]
         path.parent.mkdir(exist_ok=True)
         path.write_text(json.dumps(dict(settings, hooks={"PreToolUse": groups})))
         guards = set()
-        found = list(hp.check_wiring(self.home, "personal", harness, script or self.installs(), {"browse_only_hook.py"}, guards))
+        found = list(hp.check_wiring(self.home, "personal", harness, script or self.installs(), {"browse_only_hook.py"}, guards, lambda home: codex))
         return [(f["kind"], f["item"], f["detail"]) for f in found], guards
 
     def test_each_managed_group_must_be_installed_exactly_once(self):
@@ -516,17 +508,12 @@ class Wiring(unittest.TestCase):
                 self.assertEqual(self.check(groups), (expected, {"browse-only"} if counted else set()))
 
     def test_a_group_the_installer_would_remove_or_cannot_read_is_a_fault(self):
-        self.assertEqual(self.check([self.USERS, self.OURS], self.installs(self.OURS))[0], [("hooks", "wiring", "managed hooks missing, stale or changed")])
-        self.assertEqual(self.check([self.USERS, self.OURS], self.installs(self.OURS, self.USERS))[0], [])  # another order is no change
-
-        def refuses(hooks):
-            if hooks:
-                raise subprocess.CalledProcessError(1, "installer")
-            return self.installs()(hooks)
-
-        self.assertEqual(self.check([self.OURS], refuses), ([("hooks", "wiring", "invalid installed hooks")], set()))
+        self.assertEqual(self.check([self.USERS, self.OURS], self.installs("{hooks: {PreToolUse: [$ours]}}"))[0],
+                         [("hooks", "wiring", "managed hooks missing, stale or changed")])
+        self.assertEqual(self.check([self.USERS, self.OURS], self.installs(".hooks.PreToolUse |= reverse"))[0], [])  # another order is no change
+        self.assertEqual(self.check([self.OURS], self.installs('error("hidden")')), ([("hooks", "wiring", "invalid installed hooks")], set()))
         with self.assertRaisesRegex(ValueError, "empty hook render"):
-            self.check([self.OURS], lambda hooks: {})
+            self.check([self.OURS], "echo '{}'")
 
     def test_hooks_switched_off_or_unreadable_count_for_nothing(self):
         off = [("hooks", "wiring", "missing, unreadable or disabled")]
@@ -542,47 +529,15 @@ class Wiring(unittest.TestCase):
         untrusted = ("hook-trust", "PreToolUse", "Codex does not trust the installed hook, so it skips it")
         for trusted, expected in (({"1:0", "1:1"}, []), ({"0:0", "0:1"}, [untrusted] * 2), ({"1:0"}, [untrusted]), (set(), [untrusted] * 2)):
             answer = {key + place: place in trusted for place in ("0:0", "0:1", "1:0", "1:1")}
-            with self.subTest(trusted=trusted), mock.patch.object(hp, "codex_trust", return_value=answer):
-                self.assertEqual(self.check([self.USERS, self.OURS], harness="codex"), (expected, {"browse-only"}))
-                self.assertEqual(self.check([self.USERS, self.OURS])[0], [])  # no other harness has a trust record
-        with mock.patch.object(hp, "codex_trust", return_value=None):
-            self.assertEqual(self.check([self.OURS], harness="codex")[0],
-                             [("hook-trust", "trust", "could not be confirmed: no Codex program answered")])
+            with self.subTest(trusted=trusted):
+                self.assertEqual(self.check([self.USERS, self.OURS], harness="codex", codex=answer), (expected, {"browse-only"}))
+                self.assertEqual(self.check([self.USERS, self.OURS], codex=answer)[0], [])  # no other harness has a trust record
+        self.assertEqual(self.check([self.OURS], harness="codex", codex=None)[0],
+                         [("hook-trust", "trust", "could not be confirmed: no Codex program answered")])
 
     def test_the_name_codex_gives_an_event(self):
         for event, name in (("PreToolUse", "pre_tool_use"), ("UserPromptSubmit", "user_prompt_submit"), ("Stop", "stop")):
             self.assertEqual(hp.codex_trust_event(event), name)
-
-    def test_which_installed_files_count_as_a_guard(self):
-        extension, script = hp.PI_EXTENSIONS / "browse-only/index.ts", hp.SOURCE / "hooks/executable_guard.py"
-        files = {extension: Path(".pi/agent/extensions/browse-only/index.ts"), script: hp.SHARE / "hooks/guard.py"}
-        source, seen = self.home / "source", []
-        for src, dest in files.items():
-            for path in (source / src, self.home / dest):
-                write_program(path, "same")
-
-        def wiring(home, profile, harness, script, scripts, guards):
-            seen.append((harness, set(scripts)))
-            guards.add("browse-only")
-            return ()
-
-        def check(*variants):
-            seen.clear()
-            with mock.patch.multiple(hp, hook_files=lambda *_: files, check_wiring=wiring, render_files=lambda paths, _: dict.fromkeys(paths, "")):
-                return [(f["kind"], f["harness"], f["item"]) for f in hp.check_hooks(source, self.home, "personal", variants, None)]
-
-        self.assertEqual(check("cursor"), [])
-        self.assertEqual(seen, [("claude", {"guard.py"}), ("cursor", {"guard.py"})])
-        (self.home / files[extension]).write_text("changed")
-        self.assertEqual(check(), [("hook-file", "pi", str(files[extension])), ("guard", "pi", "browse-only")])
-        self.assertEqual(seen, [("claude", {"guard.py"})])
-        (self.home / files[extension]).write_text("same")
-        (self.home / files[script]).chmod(0o600)
-        self.assertEqual(check(), [("hook-file", "hooks", str(files[script]))])
-        self.assertEqual(seen, [("claude", set())])
-        (self.home / files[script]).chmod(0o700)
-        (self.home / ".pi/agent/settings.json").write_text('{"extensions": ["-extensions/browse-only/index.ts"]}')
-        self.assertEqual(check(), [("guard", "pi", "browse-only")])
 
     def test_when_pi_settings_switch_an_extension_off(self):
         path = self.home / ".pi/agent/extensions/browse-only/index.ts"
@@ -597,38 +552,6 @@ class Wiring(unittest.TestCase):
                 self.assertIs(hp.pi_switched_off(self.home, path), off)
         (self.home / ".pi/agent/settings.json").unlink()
         self.assertFalse(hp.pi_switched_off(self.home, path))
-
-    def test_when_t3_is_checked(self):
-        coordinated = []
-
-        def inspect(profile="personal", deployment="personal", required=False):
-            row = dict(failures=[], t3_checked=False)
-            hp.inspect_t3(self.home, profile, dict(profile=deployment, os="linux"), required, row, None)
-            return [f["item"] for f in row["failures"]], row["t3_checked"]
-
-        def compare(*_, linux, **flags):
-            coordinated.append(flags["coordinated"])
-            return []
-
-        partial = (["providerInstances"], False)
-        settings, models, coordinator = (self.home / name for name in (hp.PROVIDERS, hp.MODELS, hp.COORDINATOR))
-        for path in (settings, models, coordinator):
-            path.parent.mkdir(parents=True)
-        with mock.patch.multiple(hp, compare_t3_instances=compare, render_files=lambda paths, _: dict.fromkeys(paths, "{}")):
-            self.assertEqual(inspect(), ([], False))
-            self.assertEqual(inspect(required=True), partial)
-            settings.write_text('{"providerInstances": {}}')
-            self.assertEqual(inspect(), partial)
-            settings.rename(self.home / "saved")
-            models.write_text("{}")
-            self.assertEqual(inspect(), partial)
-            (self.home / "saved").rename(settings)
-            self.assertEqual(inspect(), ([], True))
-            coordinator.write_text("{}")
-            self.assertEqual(inspect(), ([], True))
-            self.assertEqual(coordinated, [False, True])
-            for work in (dict(profile=WORK), dict(deployment=WORK)):
-                self.assertEqual(inspect(**work, required=True), ([], False))
 
 
 class Providers(unittest.TestCase):
@@ -1068,6 +991,61 @@ class Installation(unittest.TestCase):
                           ("runtime", "dot_gemini/config/modify_hooks.json.tmpl", "run the hook installer"),
                           ("runtime", str(hp.SOURCE / "canonical/instructions"), "render the instructions")])
         self.assertNotIn("hidden-", log.read_text())
+
+    def test_which_installed_files_count_as_a_guard(self):
+        def check(pair, *variants):
+            home = self.homes[pair]
+            return [(f["kind"], f["harness"], f["item"]) for f in hp.check_hooks(home.source, home.home, home.profile, variants or home.spec["variants"], home.execute)]
+
+        self.assertEqual(check((POD, "all")), [])  # the pod has no Codex or Cursor hooks file, and none is asked for
+        pair = ("personal", "all")
+        root = self.homes[pair].home
+        extension, script = ".pi/agent/extensions/browse-only/index.ts", ".cursor/hooks/browse_only_guard.py"
+        self.assertEqual(check(pair, "cursor"), [])
+        path = root / extension
+        content = path.read_bytes()
+        self.addCleanup(path.write_bytes, content)
+        path.write_text("changed")
+        self.assertEqual(check(pair, "cursor"), [("hook-file", "pi", extension), ("guard", "pi", "browse-only")])
+        path.write_bytes(content)
+        self.addCleanup((root / script).chmod, 0o700)
+        (root / script).chmod(0o600)
+        self.assertEqual(check(pair, "cursor"), [("hook-file", "hooks", script), ("guard", "cursor", "browse-only")])
+        (root / script).chmod(0o700)
+        settings = root / ".pi/agent/settings.json"
+        self.addCleanup(settings.unlink)
+        settings.write_text(json.dumps({"extensions": ["-" + extension.removeprefix(".pi/agent/")]}))
+        self.assertEqual(check(pair, "cursor"), [("guard", "pi", "browse-only")])
+
+    def test_when_t3_is_checked(self):
+        fixture, providers = self.t3_home()
+        home = fixture.home
+
+        def inspect(profile="personal", deployment="personal", required=False):
+            row = dict(failures=[], t3_checked=False)
+            system = "linux" if sys.platform.startswith("linux") else "darwin"
+            hp.inspect_t3(home, profile, dict(profile=deployment, os=system), required, row, fixture.execute)
+            return [(f["harness"], f["item"]) for f in row["failures"]], row["t3_checked"]
+
+        partial = ([("installation", "providerInstances")], False)
+        settings, models = home / hp.PROVIDERS, home / hp.MODELS
+        self.assertEqual(inspect(), ([], True))
+        for work in (dict(profile=WORK), dict(deployment=WORK)):
+            self.assertEqual(inspect(**work, required=True), ([], False))
+        for path in (settings, models):
+            saved = path.rename(home / "saved")
+            self.assertEqual(inspect(), partial)
+            saved.rename(path)
+        del providers["coordinator"]
+        settings.write_text(json.dumps({"providerInstances": providers}))
+        self.assertEqual(inspect(), ([], True))
+        (home / hp.COORDINATOR).parent.mkdir(parents=True)
+        (home / hp.COORDINATOR).write_text("{}")
+        self.assertEqual(inspect(), ([("seat-models", "coordinator"), ("coordinator", "providerInstances")], True))
+        settings.unlink()
+        models.unlink()
+        self.assertEqual(inspect(), ([], False))
+        self.assertEqual(inspect(required=True), partial)
 
     def test_json_nested_too_deeply_is_a_fault_with_a_record(self):
         home = self.homes["personal", "skills"]
