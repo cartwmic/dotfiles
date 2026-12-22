@@ -352,6 +352,13 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 96_chromium_browse_policy_linux.sh
 {{- end }}
 
+{{- if or (ne .profile "personal") (ne .chezmoi.os "linux") (includeTemplate "container" . | fromJson).enabled }}
+# quota-report (quota left, estimated cost, in-T3 alerts and run estimates, read from the local T3 server and local logs): personal Linux desktop only (docs/profiles.md).
+.local/bin/quota-report
+.local/share/quota-report
+.local/share/quota-report/**
+{{- end }}
+
 {{- $sessionCost := eq (includeTemplate "session_cost_config" .) "true" }}
 {{- if not $sessionCost }}
 # session-cost (list-price cost per agent seat from the Claude Code logs): the command, its code folder and the daily timer units. chezmoi data

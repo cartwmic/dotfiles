@@ -397,7 +397,7 @@ node_tests() {
     dot_pi/private_agent/extensions/goal/helpers.test.ts
   # Two node runners at once. The first gives each test file its own process: the Pi patch tests (each starts the patch scripts it tests, and btw_pi_160 has
   # top-level hooks), anthropic-stall-retry (top-level hooks that mock the timers, and it swaps process.env), and the guard's own test. The second runs
-  # every other extension test file in one process, which saves a node start and the test runner's start per file (about half the CPU of the node tests).
+  # every other extension test file, and tests/quota-report, in one process, which saves a node start and the test runner's start per file (about half the CPU of the node tests).
   # scripts/node-test-leak-guard.mjs fails the test after one that leaves the environment, a global, a timer or the like changed, in any order of files.
   iso_log=$(mktemp "${TMPDIR:-/tmp}/ci-linux-node-isolated.XXXXXX")
   node --experimental-strip-types --disable-warning=ExperimentalWarning --test \
@@ -443,6 +443,9 @@ node_tests() {
     dot_pi/private_agent/extensions/learnings-monitor/memory.test.mjs \
     dot_pi/private_agent/extensions/learnings-monitor/review.test.mjs \
     dot_pi/private_agent/extensions/learnings-monitor/store.test.mjs \
+    tests/quota-report/cli_journey.test.ts \
+    tests/quota-report/domain.test.ts \
+    tests/quota-report/policy_fence.test.ts \
     dot_pi/private_agent/extensions/standing-reminder/index.test.ts || node_rc=1
   wait "$iso_pid" || node_rc=1
   cat "$iso_log"
