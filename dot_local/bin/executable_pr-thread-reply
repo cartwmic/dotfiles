@@ -1,0 +1,690 @@
+#!/usr/bin/env python3
+"""Post a checked, attributed PR comment or resolve a bot review thread.
+
+Use --repo OWNER/REPO --pr N with one of
+  --body-file FILE
+  --body-file FILE --path PATH --line LINE [--side RIGHT|LEFT] [--commit-id SHA]
+  --body-file FILE (--reply-to COMMENT_ID | --thread-id THREAD_ID) [--resolve]
+  --thread-id THREAD_ID --resolve-only
+
+FILE may be - for stdin. --dry-run performs the reads and text check without
+posting or resolving. --caller NAME identifies the caller to public-text-check.
+Resolution requires a bot to start the thread and only bots or the viewer to reply.
+Otherwise --resolve and --resolve-only refuse, also with --dry-run. --resolve
+refuses before posting: get the owner's approval of the exact text, then send it
+without --resolve. After the post the thread is read again. If someone else joined,
+the reply stays and the thread is left open. If the new reply is not in that read,
+the thread is left open too, with exit 3.
+
+Exit 0 on success (including a posted reply left open), 1 on refusal, 2 on
+failure, 3 after posting if verification or resolution failed. Never repost
+after exit 3. The JSON summary also goes to the action log under
+$XDG_STATE_HOME/pr-thread-reply/log.jsonl. No comment text is logged. A failed
+log write prints a warning and changes neither the exit code nor the summary.
+
+The summary always has every field below. A field is null when its value is not known.
+When the arguments are refused, only repo, pr and mode can be filled.
+  action_id, utc, duration_ms   this run; never null
+  exit                          the exit code; never null
+  outcome                       never null, one of:
+    exit 0: posted, posted-resolved, posted-left-open (--resolve was given but someone
+            else joined after the post), resolved, dry-run
+    exit 1: refused    exit 2: failed    exit 3: partial (posted, then a check failed)
+  error_code                    a fixed code for the refusal or failure; null on exit 0
+  repo, pr, mode                null until each is checked; mode is comment, inline, reply
+                                or resolve-only
+  caller                        the --caller name, else pr-thread-reply
+  viewer                        the login that posts; null until gh gives it
+  reply_to, thread_id           the given target, else null; with --reply-to, thread_id is
+                                filled in once the thread is found
+  root_id                       the thread's first comment; null without a thread, and when
+                                the thread is refused or not found
+  line, side, commit_id         the place of an inline comment, else null; commit_id is also
+                                null until the head is read
+  path                          the file of an inline comment; null until GitHub returns a
+                                numeric ID for the comment, because a path can hold any text
+  posted_id                     null until GitHub returns a numeric ID for the post
+  posted_url                    GitHub's link to the comment; null until its host, target and
+                                ID are checked. A link of the API form does not name the pull
+                                request, so it can be filled on exit 3 when the pull request
+                                was not confirmed: verified tells. When posted_id or posted_url
+                                is null on exit 3, look on the pull request
+  resolve_skipped_reason        why the thread may not be resolved, else null
+  comment_count                 the thread comments read, else 0
+  verified                      true once the stored text matches what was sent
+  resolved                      true once GitHub confirms it
+  partial                       true only on exit 3
+  resolve_requested, dry_run    the flags given
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from contextlib import ExitStack
+from pathlib import Path
+from urllib.parse import urlparse
+
+
+# None of these can hold a sentence.
+REPO = re.compile(r"(?!\.{1,2}/)[\w.-]+/(?!\.{1,2}$)[\w.-]+", re.ASCII)
+CALLER = re.compile(r"[\w.:@/+-]+", re.ASCII)
+THREAD_ID = re.compile(r"[\w=+/-]{1,200}", re.ASCII)
+COMMIT_ID = re.compile("[0-9a-fA-F]{4,64}")
+DIGITS = re.compile("[0-9]+")
+HOST = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)*(:[0-9]+)?", re.ASCII | re.IGNORECASE)
+
+
+class Stop(Exception):
+    def __init__(self, reason, message, code=2):
+        super().__init__(message)
+        self.reason = reason
+        self.code = code
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.refuse("bad-arguments", message)
+
+    def refuse(self, reason, message):
+        """Refuse the arguments. The reason goes to the log, so it is a fixed code; the message can hold input."""
+        raise Stop(reason, message + ". See pr-thread-reply --help")
+
+
+def parse_args(argv, record=None):
+    """Return the checked arguments. Fill record with repo, pr and mode as each passes, so a later refusal can be traced."""
+    record = {} if record is None else record
+    parser = Parser(prog="pr-thread-reply", allow_abbrev=False, add_help=False)
+    # argparse would refuse a missing or extra value before anything is recorded and without a code per flag, so it accepts both here:
+    # False marks a missing value, and text on a switch is an extra one.
+    values = ("repo", "pr", "body-file", "path", "line", "side", "commit-id", "reply-to", "thread-id", "caller")
+    switches = ("resolve", "resolve-only", "dry-run")
+    for name in values:
+        parser.add_argument("--" + name, nargs="?", const=False)
+    for name in switches:
+        parser.add_argument("--" + name, nargs="?", const=True, default=False)
+
+    def check(name, takes, shape=None):
+        value = getattr(args, name.replace("-", "_"))
+        if value is False or value is not None and shape and not shape.fullmatch(value):
+            parser.refuse("bad-" + name, "--" + name + " takes " + takes)
+
+    args, unknown = parser.parse_known_args(argv)
+    if args.repo is None:
+        parser.refuse("missing-repo", "give --repo OWNER/REPO")
+    check("repo", "OWNER/REPO", REPO)
+    record["repo"] = args.repo
+    if args.pr is None:
+        parser.refuse("missing-pr", "give --pr N")
+    check("pr", "digits", DIGITS)
+    args.pr = record["pr"] = int(args.pr)
+    if unknown:
+        parser.refuse("unknown-argument", "unrecognized arguments: " + " ".join(unknown))
+    for name in switches:
+        if not isinstance(getattr(args, name.replace("-", "_")), bool):
+            parser.refuse("bad-" + name, "--" + name + " takes no value")
+    check("reply-to", "digits", DIGITS)
+    check("line", "digits", DIGITS)
+    check("caller", "a name of letters, digits and . _ : @ / + -", CALLER)
+    check("thread-id", "the thread's ID from GitHub", THREAD_ID)
+    check("commit-id", "a commit SHA", COMMIT_ID)
+    check("side", "LEFT or RIGHT", re.compile("LEFT|RIGHT"))
+    check("path", "a file in the pull request")
+    check("body-file", "a file, or - for stdin")
+    args.caller = args.caller or "pr-thread-reply"
+    if args.reply_to and args.thread_id:
+        parser.refuse("two-reply-targets", "give only one of --thread-id or --reply-to")
+    inline = any(v is not None for v in (args.path, args.line, args.side, args.commit_id))
+    if inline:
+        if args.thread_id or args.reply_to or not args.path or not args.line or int(args.line) < 1:
+            parser.refuse("bad-inline-target", "inline comments need --path and a positive --line, without a reply target")
+        args.side = args.side or "RIGHT"
+        args.line = int(args.line)
+    args.mode = "inline" if inline else "comment"
+    if args.reply_to or args.thread_id:
+        args.mode = "reply"
+    if args.resolve_only:
+        if not args.thread_id or args.resolve or args.body_file is not None:
+            parser.refuse("bad-resolve-only", "use --resolve-only with --thread-id and without --body-file or --resolve")
+        args.mode = "resolve-only"
+    record["mode"] = args.mode
+    if args.mode != "resolve-only" and not args.body_file:
+        parser.refuse("missing-body-file", "give --body-file FILE or --body-file -")
+    if args.resolve and args.mode != "reply":
+        parser.refuse("resolve-without-thread", "--resolve needs --thread-id or --reply-to")
+    return args
+
+
+def assemble(body, viewer):
+    header = f"> [!NOTE]\n> 🤖 Agent-assisted reply for @{viewer}"
+    body = body.replace("\r\n", "\n").lstrip("\r\n")
+    header_lower = header.lower()
+    while True:
+        lower = body.lower()
+        if lower == header_lower or lower.startswith(header_lower + "\n"):
+            body = body[len(header):].lstrip("\n")
+        else:
+            break
+    if not body.strip():
+        raise Stop("empty-body", "give non-empty text with --body-file")
+    return header + "\n\n" + body
+
+
+def matches(expected, stored):
+    def normalized(body):
+        return body.replace("\r\n", "\n").rstrip("\n")
+
+    return isinstance(stored, str) and normalized(stored) == normalized(expected)
+
+
+def unsafe_reason(comments, viewer, complete):
+    if not complete:
+        return "incomplete pagination"
+    if not comments:
+        return "empty thread"
+    for index, comment in enumerate(comments):
+        author = comment.get("author") or {}
+        login = author.get("login") or ""
+        if author.get("__typename") == "Bot" or login.endswith("[bot]"):
+            continue
+        if index == 0:
+            return "not a bot thread"
+        if login.lower() != viewer.lower():
+            return "human participant" if login else "unknown author"
+    return None
+
+
+def has_comment(comments, comment_id):
+    return any(str(comment.get("fullDatabaseId")) == str(comment_id) for comment in comments)
+
+
+def post_path(args, root_id):
+    if args.mode == "comment":
+        return f"repos/{args.repo}/issues/{args.pr}/comments"
+    path = f"repos/{args.repo}/pulls/{args.pr}/comments"
+    return f"{path}/{root_id}/replies" if args.mode == "reply" else path
+
+
+def state_path(variable, filename):
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return Path(os.environ.get(variable) or Path(base) / "pr-thread-reply" / filename)
+
+
+def gh_bin():
+    return os.environ.get("PR_THREAD_REPLY_GH_BIN") or "gh"
+
+
+def api(step, *args, record=None):
+    try:
+        done = subprocess.run([gh_bin(), "api", *args], stdin=subprocess.DEVNULL, capture_output=True,
+                              env=dict(os.environ, GH_CALLER="pr-thread-reply"))
+        if done.returncode == 0:
+            if step == "post" and record is not None:
+                record["outcome"] = "posted"  # Even an empty or malformed 200 receipt must prevent a retry.
+            if "--jq" in args:
+                return done.stdout.decode().strip()
+            result = json.loads(done.stdout)
+            if isinstance(result, dict) and not result.get("errors"):
+                return result
+    except (ValueError, OSError):
+        pass
+    message = f"GitHub {step} failed"
+    if step == "post":
+        message += ". Check GitHub before retrying, the comment may have been posted"
+    raise Stop(step + "-failed", message)
+
+
+def valid_login(value):
+    return isinstance(value, str) and bool(re.fullmatch(r"[\w.-]+(?:\[bot\])?", value, re.ASCII))
+
+
+def viewer_cache_key(environ=None, binary=None, hosts_signature=None):
+    env = os.environ if environ is None else environ
+    config = env.get("GH_CONFIG_DIR")
+    xdg = env.get("XDG_CONFIG_HOME")
+    if hosts_signature is None:
+        config_dir = Path(config) if config else (Path(xdg) / "gh" if xdg else Path.home() / ".config/gh")
+        hosts = config_dir / "hosts.yml"
+        try:
+            stat = hosts.stat()
+            signature = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            signature = None
+    else:
+        signature = hosts_signature
+    digests = [hashlib.sha256(env[name].encode()).hexdigest() if name in env else None
+               for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")]
+    resolved = binary if binary is not None else (shutil.which(gh_bin()) or gh_bin())
+    return hashlib.sha256(json.dumps([env.get("GH_HOST"), config, xdg, resolved, digests, signature]).encode()).hexdigest()
+
+
+def clean_cache(cache):
+    """The usable entries: a key that is a digest, a login and a time. A setting can hold any text, so none is saved."""
+    return {key: entry for key, entry in cache.items()
+            if re.fullmatch("[0-9a-f]{64}", key) and isinstance(entry, dict) and set(entry) == {"login", "timestamp"}
+            and valid_login(entry["login"]) and isinstance(entry["timestamp"], (int, float)) and 0 <= entry["timestamp"] < 1e11}
+
+
+def read_cache(path):
+    try:
+        cache = json.loads(path.read_text(encoding="utf-8"))
+        kept = clean_cache(cache)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, AttributeError) as error:
+        print(f"pr-thread-reply: the login cache is not usable ({type(error).__name__}), asking GitHub", file=sys.stderr)
+        return {}
+    if len(kept) < len(cache):
+        print(f"pr-thread-reply: skipped {len(cache) - len(kept)} unusable login cache entries", file=sys.stderr)
+    return kept
+
+
+def viewer_login():
+    path = state_path("PR_THREAD_REPLY_VIEWER_CACHE", "viewer-cache.json")
+    key = viewer_cache_key()
+    now = time.time()
+    cache = read_cache(path)
+    if key in cache and 0 <= now - cache[key]["timestamp"] < 3600:
+        return cache[key]["login"]
+    login = api("viewer", "user", "--jq", ".login")
+    if not valid_login(login):
+        raise Stop("viewer-missing", "gh api user returned no valid login. Check gh auth status")
+    cache[key] = {"login": login, "timestamp": now}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+            tmp = Path(folder) / "viewer-cache.json"
+            tmp.write_text(json.dumps(clean_cache(cache)), encoding="utf-8")
+            os.replace(tmp, path)
+    except OSError:
+        pass  # The live login is authoritative even if caching is unavailable.
+    return login
+
+
+def read_body(args):
+    try:
+        raw = sys.stdin.buffer.read() if args.body_file == "-" else Path(args.body_file).read_bytes()
+        text = raw.decode("utf-8")
+    except (OSError, UnicodeError):
+        raise Stop("body-unreadable", "give a readable UTF-8 file with --body-file or use - for stdin")
+    if not text.strip():
+        raise Stop("empty-body", "give non-empty text with --body-file")
+    return text
+
+
+def check_body(args, body, tmp):
+    tmp.write(body.encode("utf-8"))
+    tmp.flush()
+    check = os.environ.get("PR_THREAD_REPLY_PUBLIC_CHECK_BIN") or "public-text-check"
+    try:
+        done = subprocess.run([check, "--repo", args.repo, "--file", "comment=" + tmp.name,
+                               "--caller", args.caller],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    except OSError:
+        raise Stop("check-unavailable", "cannot run public-text-check. Check its installation")
+    if done.returncode == 1:
+        raise Stop("check-refused", "public-text-check refused the comment. Revise the body before posting", 1)
+    if done.returncode:
+        raise Stop("check-failed", "public-text-check failed. Nothing was posted")
+
+
+THREADS = """query($owner:String!, $name:String!, $number:Int!, $cursor:String) {
+  repository(owner:$owner, name:$name) { pullRequest(number:$number) {
+    reviewThreads(first:100, after:$cursor) {
+      nodes { id comments(first:100) {
+        nodes { fullDatabaseId author { __typename login } }
+        totalCount pageInfo { hasNextPage endCursor }
+      } }
+      pageInfo { hasNextPage endCursor }
+    }
+  } }
+}"""
+COMMENTS = """query($thread:ID!, $cursor:String) {
+  node(id:$thread) { ... on PullRequestReviewThread {
+    id repository { nameWithOwner } pullRequest { number }
+    comments(first:100, after:$cursor) {
+      nodes { fullDatabaseId author { __typename login } }
+      totalCount pageInfo { hasNextPage endCursor }
+    }
+  } }
+}"""
+RESOLVE = """mutation($thread:ID!) {
+  resolveReviewThread(input:{threadId:$thread}) { thread { isResolved } }
+}"""
+
+
+def graphql(step, query, **variables):
+    fields = []
+    for name, value in variables.items():
+        if value is not None:
+            fields.extend(["-F" if isinstance(value, int) else "-f", f"{name}={value}"])
+    data = api(step, "graphql", "-f", "query=" + query, *fields).get("data")
+    if not data:
+        raise Stop(step + "-missing", f"GitHub returned no data for {step}")
+    return data
+
+
+def pages(fetch):
+    """Yield pages, rejecting gaps and cycles instead of treating them as the end."""
+    cursor = None
+    seen = set()
+    count = 0
+    while True:
+        page = fetch(cursor)
+        nodes = page["nodes"]
+        info = page.get("pageInfo") or {}
+        if not isinstance(nodes, list) or not all(isinstance(node, dict) for node in nodes):
+            raise Stop("incomplete", "incomplete pagination", 1)
+        count += len(nodes)
+        if info.get("hasNextPage") is False and page.get("totalCount", count) == count:
+            yield nodes
+            return
+        cursor = info.get("endCursor")
+        if info.get("hasNextPage") is not True or not cursor or cursor in seen:
+            raise Stop("incomplete", "incomplete pagination", 1)
+        seen.add(cursor)
+        yield nodes
+
+
+def read_comments(args, thread, first=None):
+    def fetch(cursor):
+        if cursor is None and first is not None:
+            return first
+        node = graphql("participants", COMMENTS, thread=thread, cursor=cursor).get("node")
+        if (not isinstance(node, dict) or node.get("id") != thread
+                or ((node.get("repository") or {}).get("nameWithOwner") or "").lower() != args.repo.lower()
+                or (node.get("pullRequest") or {}).get("number") != args.pr
+                or not isinstance(node.get("comments"), dict)):
+            raise Stop("wrong-thread", "check --thread-id, it does not belong to this pull request")
+        return node["comments"]
+
+    comments = []
+    try:
+        for page in pages(fetch):
+            comments.extend(page)
+    except Stop as error:
+        if error.reason != "incomplete":
+            raise
+        return comments, False
+    return comments, True
+
+
+def find_thread(args):
+    if args.thread_id:
+        return args.thread_id, read_comments(args, args.thread_id)
+    owner, name = args.repo.split("/")
+
+    def fetch(cursor):
+        data = graphql("threads", THREADS, owner=owner, name=name, number=args.pr, cursor=cursor)
+        return data["repository"]["pullRequest"]["reviewThreads"]
+
+    for page in pages(fetch):
+        for thread in page:
+            # Reuse the first page nested in the PR query, including for short threads.
+            comments, complete = read_comments(args, thread["id"], thread["comments"])
+            if not complete:
+                raise Stop("incomplete", "could not read all comments to find the thread")
+            if has_comment(comments, args.reply_to):
+                return thread["id"], (comments, complete)
+    raise Stop("thread-missing", "check --reply-to, no matching review thread was found")
+
+
+def inline_fields(args, record):
+    if args.mode != "inline":
+        return []
+    sha = args.commit_id or api("head", f"repos/{args.repo}/pulls/{args.pr}", "--jq", ".head.sha")
+    if not sha:
+        raise Stop("missing-head", "could not read the pull request head. Give --commit-id SHA")
+    record["commit_id"] = sha
+    return ["-f", "path=" + args.path, "-F", f"line={args.line}", "-f", "side=" + args.side, "-f", "commit_id=" + sha]
+
+
+def is_web_pr_url(url, repo, pr):
+    if not isinstance(url, str):
+        return False
+    try:
+        path = urlparse(url).path
+    except ValueError:
+        return False
+    return bool(re.fullmatch(f"/(?i:{re.escape(repo)})/pull/{pr}", path))
+
+
+def host_and_port(parsed):
+    """Return a URL's host with its port, without the scheme's default port. Anything but a plain host name and a port number is a ValueError: it may not match, even when both sides hold it."""
+    if not HOST.fullmatch(parsed.netloc):
+        raise ValueError("not a plain host")
+    parsed.port  # raises on a number that is no port
+    return parsed.netloc.lower().removesuffix(":443" if parsed.scheme == "https" else ":80")
+
+
+def github_host():
+    """The host `gh` posts to. Without GH_HOST that is its only login, which can be an Enterprise host. The link to its own account names it."""
+    if os.getenv("GH_HOST"):
+        return os.environ["GH_HOST"]
+    try:
+        return host_and_port(urlparse(api("host", "user", "--jq", ".html_url")))
+    except ValueError:
+        raise Stop("host-missing", "nothing posted: gh api user returned no usable account link. Check gh auth status")
+
+
+def parse_receipt(url, host=None):
+    """Return a receipt URL's parts, its host and the host GitHub should answer from, or None if either is unusable."""
+    if not isinstance(url, str) or re.search("[^!-~]|[?]", url):  # urlparse drops spaces and line breaks, the log would keep them
+        return None
+    raw_host = host if host is not None else (os.getenv("GH_HOST") or "github.com")
+    try:
+        parsed = urlparse(url)
+        receipt_host = host_and_port(parsed)
+        expected_host = host_and_port(urlparse(raw_host if "://" in raw_host else "https://" + raw_host))
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or parsed.params:
+        return None
+    return parsed, receipt_host, expected_host
+
+
+def has_matching_parent(payload, repo, pr, mode, host=None):
+    """Confirm an API-fallback comment receipt belongs to the target pull request."""
+    if not isinstance(payload, dict):
+        return False
+    html_url = payload.get("html_url")
+    comment_id = payload.get("id")
+    if is_web_pr_url(html_url, repo, pr) and valid_receipt_url(html_url, repo, pr, comment_id, mode, host=host):
+        return True
+    parent_key = "issue_url" if mode == "comment" else "pull_request_url"
+    parent_kind = "issues" if mode == "comment" else "pulls"
+    receipt = parse_receipt(payload.get(parent_key), host)
+    if receipt is None:
+        return False
+    parsed, receipt_host, expected_host = receipt
+    if receipt_host not in (expected_host, "api." + expected_host) or "#" in payload[parent_key]:
+        return False
+    return bool(re.fullmatch(f"(/api/v3)?/repos/(?i:{re.escape(repo)})/{parent_kind}/{pr}", parsed.path))
+
+
+def valid_receipt_url(url, repo, pr, comment_id, mode, host=None):
+    receipt = parse_receipt(url, host)
+    if receipt is None:
+        return False
+    parsed, receipt_host, expected_host = receipt
+    repo_pattern = f"(?i:{re.escape(repo)})"
+    if re.fullmatch(f"/{repo_pattern}/pull/{pr}", parsed.path):
+        prefix = "issuecomment-" if mode == "comment" else "discussion_r"
+        return receipt_host == expected_host and parsed.fragment == f"{prefix}{comment_id}"
+    kind = "issues" if mode == "comment" else "pulls"
+    if re.fullmatch(f"(/api/v3)?/repos/{repo_pattern}/{kind}/comments/{comment_id}", parsed.path):
+        return receipt_host in (expected_host, "api." + expected_host) and "#" not in url
+    return False
+
+
+def post(args, root, fields, path, body, record):
+    host = record["host"] = github_host()  # not a field, so it is never printed or logged
+    result = api("post", "-X", "POST", post_path(args, root), "-F", "body=@" + path, *fields, record=record)
+    comment_id = result.get("id")
+    url = result.get("html_url") or result.get("url")
+    if re.fullmatch("[0-9]+", str(comment_id)):
+        record["posted_id"] = int(comment_id)
+    if not record["posted_id"] or not url:
+        raise Stop("missing-receipt", "GitHub returned an incomplete comment receipt. Check the PR")
+    if not valid_receipt_url(url, args.repo, args.pr, comment_id, args.mode, host):
+        raise Stop("invalid-receipt", "GitHub returned an unexpected comment URL. Inspect the PR")
+    record["posted_url"] = url
+    is_api_fallback = not is_web_pr_url(url, args.repo, args.pr)
+    parent_ok = (not is_api_fallback) or has_matching_parent(result, args.repo, args.pr, args.mode, host)
+    if not matches(body, result.get("body")) or not parent_ok:
+        kind = "issues" if args.mode == "comment" else "pulls"
+        stored = api("readback", f"repos/{args.repo}/{kind}/comments/{comment_id}")
+        if str(stored.get("id")) != str(comment_id) or not matches(body, stored.get("body")):
+            raise Stop("body-mismatch", "stored comment differs. Inspect the posted comment")
+        if is_api_fallback and not parent_ok and not has_matching_parent(stored, args.repo, args.pr, args.mode, host):
+            raise Stop("invalid-receipt", "GitHub receipt does not confirm the target pull request. Inspect the PR")
+    record["verified"] = True
+
+
+def inspect_thread(args, snapshot, record):
+    comments, complete = snapshot
+    record["comment_count"] = len(comments)
+    reason = unsafe_reason(comments, record["viewer"], complete)
+    if args.resolve or args.resolve_only:
+        record["resolve_skipped_reason"] = reason
+    if not complete or (record["verified"] and not comments):
+        prefix = "resolve skipped: " if (args.resolve or args.resolve_only) else "incomplete thread: "
+        raise Stop("incomplete", prefix + reason, 1)
+    return comments
+
+
+def run(args, record):
+    text = None if args.resolve_only else read_body(args)
+    viewer = record["viewer"] = viewer_login()
+    root = None
+    with ExitStack() as stack:
+        if not args.resolve_only:
+            tmp = stack.enter_context(tempfile.NamedTemporaryFile(prefix="pr-thread-reply-"))
+            body = assemble(text, viewer)
+            check_body(args, body, tmp)
+        fields = inline_fields(args, record)
+        if args.mode == "comment":
+            number = api("pr", f"repos/{args.repo}/pulls/{args.pr}", "--jq", ".number")
+            if str(number) != str(args.pr):
+                raise Stop("not-a-pr", f"{args.repo}#{args.pr} is not a pull request")
+        if args.thread_id or args.reply_to:
+            thread, snapshot = find_thread(args)
+            record["thread_id"] = thread
+            comments = inspect_thread(args, snapshot, record)
+            if args.resolve_only and record["resolve_skipped_reason"]:
+                raise Stop("ineligible", "resolve skipped: " + record["resolve_skipped_reason"], 1)
+            if args.resolve and record["resolve_skipped_reason"]:
+                raise Stop("ineligible", f"nothing posted: {record['resolve_skipped_reason']}. Get the "
+                           "owner's approval of the exact text, then send it without --resolve", 1)
+            root = str(comments[0].get("fullDatabaseId")) if comments else ""
+            if re.fullmatch("[0-9]+", root):
+                record["root_id"] = root
+            elif not args.resolve_only:
+                raise Stop("missing-root", "thread has no root comment ID")
+        if args.dry_run:
+            return "dry-run"
+        if not args.resolve_only:
+            post(args, root, fields, tmp.name, body, record)
+            if not args.resolve:
+                return "posted"
+            comments = inspect_thread(args, read_comments(args, thread), record)
+            if not has_comment(comments, record["posted_id"]):  # an old read can also miss a person who just joined
+                raise Stop("reply-not-seen", "The thread was left open: GitHub does not show the reply in it yet. Look at the thread before you resolve it")
+
+    if record["resolve_skipped_reason"]:
+        print("pr-thread-reply: resolve skipped: " + record["resolve_skipped_reason"], file=sys.stderr)
+        return "posted-left-open"
+    result = graphql("resolve", RESOLVE, thread=thread)
+    if result["resolveReviewThread"]["thread"]["isResolved"] is not True:
+        raise Stop("resolve-unconfirmed", "GitHub did not confirm resolution. Inspect the thread")
+    record["resolved"] = True
+    return "resolved" if args.resolve_only else "posted-resolved"
+
+
+def fits(shape):
+    return lambda value, record: isinstance(value, str) and bool(shape.fullmatch(value))
+
+
+def one_of(*words):
+    return lambda value, record: value in words
+
+
+def number(value, record):
+    return isinstance(value, int)
+
+
+# Every field of the summary and what it may hold. Nothing else reaches the log.
+FIELDS = dict(
+    action_id=fits(re.compile("[0-9a-f-]{36}")), utc=fits(re.compile("[0-9TZ:-]{20}")), duration_ms=number, exit=number,
+    outcome=one_of("posted", "posted-resolved", "posted-left-open", "resolved", "dry-run", "refused", "failed", "partial"),
+    error_code=fits(re.compile("[a-z-]{1,40}")), repo=fits(REPO), pr=number, mode=one_of("comment", "inline", "reply", "resolve-only"),
+    caller=fits(CALLER), viewer=lambda value, record: valid_login(value), reply_to=fits(DIGITS), thread_id=fits(THREAD_ID), root_id=fits(DIGITS),
+    path=lambda value, record: number(record["posted_id"], record), line=number, side=one_of("LEFT", "RIGHT"), commit_id=fits(COMMIT_ID),
+    posted_id=number, posted_url=lambda value, record: valid_receipt_url(value, record["repo"], record["pr"], record["posted_id"], record["mode"], record.get("host")),
+    resolve_skipped_reason=one_of("incomplete pagination", "empty thread", "not a bot thread", "human participant", "unknown author"),
+    comment_count=number, verified=number, resolved=number, partial=number, resolve_requested=number, dry_run=number)
+
+
+def clean_record(record):
+    """The record as it may be printed and logged: every field, null when the value is not of the field's form."""
+    return {name: value if value is not None and FIELDS[name](value, record) else None for name, value in record.items() if name in FIELDS}
+
+
+def write_record(record):
+    try:
+        path = state_path("PR_THREAD_REPLY_LOG", "log.jsonl")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as log:
+            log.write(json.dumps(record) + "\n")
+    except OSError as error:
+        print(f"pr-thread-reply: the action log was not written ({error.strerror}). "
+              "The result is unchanged", file=sys.stderr)
+
+
+def main(argv):
+    if "--help" in argv or "-h" in argv:
+        print(__doc__.strip())
+        return 0
+    start = time.monotonic()
+    record = dict(action_id=str(uuid.uuid4()), repo=None, pr=None, mode=None, viewer=None, outcome="failed",
+                  reply_to=None, thread_id=None, root_id=None, caller=None, resolve_requested=False,
+                  path=None, line=None, side=None, commit_id=None,
+                  exit=2, posted_id=None, posted_url=None, verified=False, resolved=False, resolve_skipped_reason=None,
+                  partial=False, comment_count=0, dry_run=False, error_code=None)
+    try:
+        args = parse_args(argv, record)
+        record.update(repo=args.repo, pr=args.pr, mode=args.mode, dry_run=args.dry_run,
+                      reply_to=args.reply_to, thread_id=args.thread_id, caller=args.caller,
+                      resolve_requested=bool(args.resolve or args.resolve_only),
+                      path=args.path, line=args.line, side=args.side, commit_id=args.commit_id)
+        record.update(outcome=run(args, record), exit=0)
+    except Exception as error:
+        # Never copy subprocess output, input text or exception details into the log.
+        if not isinstance(error, Stop):
+            error = Stop("unexpected", "unexpected " + type(error).__name__ + ". Check the PR")
+        record.update(error_code=error.reason, exit=error.code)
+        message = str(error)
+        if record["outcome"] == "posted":
+            record.update(partial=True, outcome="partial", exit=3)
+            message = (f"PARTIAL posted_url={record['posted_url']} posted_id={record['posted_id']}. "
+                       f"DO NOT retry posting. {message}")
+        elif error.code == 1:
+            record["outcome"] = "refused"
+        print("[pr-thread-reply] ERROR: " + message, file=sys.stderr)
+    finally:
+        record.update(utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                      duration_ms=round((time.monotonic() - start) * 1000))
+        record = clean_record(record)
+        write_record(record)
+    print(json.dumps(record))
+    return record["exit"]
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

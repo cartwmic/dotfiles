@@ -98,7 +98,7 @@ def verify_next(t: Typed) -> str:
 # ---- argument reading ---------------------------------------------------------------------------------------------------------------
 
 OPTIONS = {
-    "check": ("json", "sources", "scope", "root", "by", "writer-model", "reviewer-models"),
+    "check": ("json", "sources", "scope", "root", "by"),
     "judge": ("submission",),
     "add": ("by", "level", "dir"),
     "lower": ("by", "reason", "dir"),
@@ -109,8 +109,8 @@ OPTIONS = {
 ALL_OPTIONS = ("by", "level", "dir", "reason", "decision")
 BOOLEANS = ("json",)  # a flag that takes no value: `--json` is on, and the word after it is not its value
 USAGE = {
-    "check": "FILE [--sources FILE ...] [--root DIR] [--scope TEXT] [--json] [--by WRITER [--writer-model MODEL] [--reviewer-models JSON]]   mechanical checks. --by starts a sign-off submission",
-    "judge": "FILE --submission ID   record both structured judgments from stdin",
+    "check": "FILE [--sources FILE ...] [--root DIR] [--scope TEXT] [--json] [--by WRITER]   mechanical checks. --by starts a sign-off submission that every reviewer in the seat table must read",
+    "judge": "FILE --submission ID   record every reviewer's structured reply from stdin; print the review round, the findings and the reviewers that did not finish",
     "add": "FILE --by WHO --level LEVEL [--dir DIR]   record the file's exact bytes, who recorded it, when, and its level",
     "lower": "FILE LEVEL --by WHO --reason TEXT [--dir DIR]   record that the file goes out at a lighter level, with a reason; refused if a check ran and found faults",
     "run": "CHECK FILE [--by WHO] [--dir DIR] -- COMMAND...   run the command ({file} is the file), record its exit code as the check: 0 is a pass",
@@ -228,7 +228,11 @@ def cmd_check(call: Call) -> int:
     import uuid
 
     path = os.path.abspath(_one_file("check", call.positionals))
+    writer = call.values.get("by")
     ports = _ports(call, path)
+    seats = os.environ.get("SEAT_MODELS_PATH") or os.path.expanduser("~/.config/agent-harness/seat-models.json")
+    # Read here, never named by the caller: a page checked by hand needs every configured reviewer too.
+    reviewers = [] if writer is None else check.reviewer_list(ports.files.read(seats))
     root = Path(call.values.get("root") or Path(path).parent).absolute()
     try:
         if not Path(path).is_file():
@@ -269,28 +273,18 @@ def cmd_check(call: Call) -> int:
             continue
     result = check.inspect_document(raw, declared, paths, evidence, root)
     result["file"] = path
-    writer_model = call.values.get("writer-model", call.values.get("by", ""))
-    result["scope"] = d.fingerprint(json.dumps([str(root), sorted(declared), call.values.get("scope", ""),
-                                               call.values.get("by", ""), writer_model]).encode())
-    if "by" in call.values:
-        writer = call.values["by"]
-        try:
-            candidates = json.loads(call.values.get("reviewer-models", "[]"))
-        except ValueError as exc:
-            raise Usage("--reviewer-models needs a JSON list of model IDs") from exc
-        if not isinstance(candidates, list) or not all(isinstance(m, str) for m in candidates):
-            raise Usage("--reviewer-models needs a JSON list of model IDs")
-        result["writer_model"] = writer_model
-        if not check.model_family(writer_model):
-            result["errors"].append(check.error(1, "writer-model",
-                "Cannot identify the writer family. Supply writerModel or use --writer-model MODEL."))
+    result["scope"] = d.fingerprint(json.dumps([str(root), sorted(declared), call.values.get("scope", ""), writer, reviewers]).encode())
+    found = [] if writer is None else d.standing(ports.store.records(), result["sha256"], result["sources"])
+    for f in {json.dumps(f, sort_keys=True): f for r in found for f in r["findings"] if f["kind"] in d.BLOCKING.values()}.values():
+        result["errors"].append(check.error(int(f["section"]) if f["section"] in result["sections"] else 1, "already-failed",
+                                            f"{f['reviewer']}'s finding about this exact text still stands. Change the page or its evidence. {f['kind']}: {f['detail']}"))
     result["verdict"] = "fail" if result["errors"] else "pass"
-    if "by" in call.values:
+    if writer is not None and not found:
         added = u.add_file(ports, path, writer, d.SIGN_OFF_LEVEL)
         if added.fp != result["sha256"] or added.level != d.SIGN_OFF_LEVEL:
             raise VouchError(f"{path}: file changed or level is {added.level}")
         records = ports.store.records()
-        result["reviewer_models"] = check.independent_models(writer_model, [*submission_writers(records, added.fp), writer], candidates)
+        result["reviewers"] = reviewers
         previous = u.latest_submission(records, path)
         judgments = {r["check"]: r for r in records if previous and r.get("kind") == "judgment"
                      and r.get("submission") == previous["submission"]}
@@ -313,37 +307,44 @@ def cmd_check(call: Call) -> int:
     return int(bool(errors))
 
 
-def submission_writers(records, fp):
-    """Keep both author IDs and the models that wrote these bytes across submissions."""
-    writers = d.writers(records, fp)
-    for row in records:
-        if row.get("kind") == "mechanical" and row.get("fp") == fp:
-            writers.extend((row.get("writer"), row.get("writer_model")))
-    return writers
-
-
 def cmd_judge(call: Call) -> int:
-    from vouch.vouch_check import validate_judgments
+    from vouch.vouch_check import judge_replies
 
     path = os.path.abspath(_one_file("judge", call.positionals))
     ports = _ports(call, path)
-    records = ports.store.records()
-    current = u.latest_submission(records, path)
-    if not current or not current["passed"] or current["submission"] != call.values.get("submission"):
+    token = call.values.get("submission")
+    # Not only the latest: what a review found holds for its text, also when the page was submitted again meanwhile.
+    current = next((r for r in ports.store.records() if r.get("kind") == "mechanical" and r["submission"] == token and r["file"] == path and r["passed"]), None)
+    if not current:
         raise VouchError("No matching successful mechanical check")
-    token = current["submission"]
-    if any(r.get("submission") == token and r.get("kind") == "judgment" for r in records):
-        raise VouchError("This submission was already judged")
-    writers = submission_writers(records, current["fp"])
-    try:
-        rows = list(validate_judgments(current, json.load(sys.stdin), writers))
-    except (ValueError, KeyError, TypeError, AttributeError) as exc:
-        raise VouchError(f"Invalid judgment: {exc}") from exc
-    if current["fp"] != d.fingerprint(ports.files.read(path)) or not u.inputs_current(ports, current):
+    replies = sys.stdin.read()
+    with ports.store.locked():  # One step: a review saved at the same moment cannot take the same number or be judged twice.
+        records = ports.store.records()
+        if any(r.get("submission") == token and r.get("kind") == "judgment" for r in records):
+            raise VouchError("This submission was already judged")
+        writers = [*d.writers(records, current["fp"]),
+                   *(r.get("writer") for r in records if r.get("kind") == "mechanical" and r.get("fp") == current["fp"])]
+        try:
+            rows = judge_replies(current, json.loads(replies), writers)
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise VouchError(f"Invalid judgment: {exc}") from exc
+        findings, incomplete, retried = (rows[0][k] for k in ("findings", "incomplete", "retried"))
+        changed = not u.inputs_current(ports, current, path)
+        for row in rows:
+            row["at"] = ports.clock.now()
+            if changed:  # It cannot sign, but what it found stays true of the submitted text.
+                row.update(passed=False, cleared=[], incomplete=[*incomplete, dict(reviewer="", thread="", reason="Report or evidence changed during review")])
+        # A misleading finding goes first, so a save that is cut off keeps it or keeps nothing.
+        rows.sort(key=lambda row: not d.misleading(row))
+        counted = u.counted(rows)
+        if counted:  # On the last record only, so a save that is cut off has no number.
+            rows[-1].update(round=u.next_round(records, path), signed=u.signs(ports, path, [*records, *rows], current["fp"]))
+        ports.store.append(*rows)
+    call.out(json.dumps({"round": rows[-1].get("round", 0),
+                         "findings": findings, "incomplete": incomplete, "retried": retried}, ensure_ascii=False))
+    if changed:
         raise VouchError("Report or evidence changed during review")
-    for row in rows:
-        ports.store.append(dict(row, at=ports.clock.now()))
-    _note(call, path, current["fp"], outcome="recorded", submission=token,
+    _note(call, path, current["fp"], outcome="recorded" if counted else "not-judged", submission=token,
           failed=[r["check"] for r in rows if not r["passed"]])
     return 0
 

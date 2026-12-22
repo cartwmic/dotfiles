@@ -112,8 +112,50 @@ class SkillTest(unittest.TestCase):
     def test_names_the_four_tests_and_the_loop_skills(self):
         _, body = parts()
         for needle in ("finding-triage.md", "**Real.**", "**Useful.**", "**Maintainable.**", "**Fits.**", "design-principles.md",
-                       "`reviewing-prs` skill", "`no-ai-slop` skill", "gh pr checks", "resolveReviewThread"):
+                       "`reviewing-prs` skill", "`no-ai-slop` skill", "gh pr checks", "`leaving-pr-comments`"):
             self.assertIn(needle, body)
+
+    def test_only_the_helper_posts_and_resolves(self):
+        _, body = parts()
+        commands = body.split("## Commands", 1)[1]
+        examples = commands.split("```sh", 1)[1].split("```", 1)[0]
+        posts = [line.split() for line in examples.splitlines() if line.startswith("pr-thread-reply ")]
+        self.assertTrue(any("--reply-to" in p and "--resolve" in p and "--body-file" in p for p in posts))
+        self.assertTrue(any("--body-file" in p and "--reply-to" not in p and "--resolve" not in p for p in posts))
+        self.assertNotRegex(body, r"gh pr comment|/replies\b|resolveReviewThread|\bmutation\b")
+        for field in ("reviewThreads(first:100", "fullDatabaseId", "endCursor", "startCursor"):
+            self.assertIn(field, examples)
+        guidance = " ".join(commands.split("```")[-1].split())
+        self.assertRegex(guidance, r"100 threads[^.]*page[^.]*endCursor")
+        self.assertRegex(guidance, r"20 replies[^.]*page[^.]*startCursor")
+
+    def test_watch_only_after_current_feedback_and_stop_before_handoff(self):
+        _, body = parts()
+        flat = " ".join(body.split())
+        self.assertRegex(flat, r"checks and comments first.*`watch_pull_request`")
+        unwatch = flat.split("`unwatch_pull_request`", 1)[1].split(".", 1)[0]
+        for term in ("before", "handing off", "blocked", "asking the owner"):
+            self.assertIn(term, unwatch)
+        self.assertRegex(flat, r"wake [^.]*no action[^.]*silently")
+        for tool in ("run-and-wake", "gh run watch", "--interval 60"):
+            self.assertIn(tool, flat)
+
+    def test_bot_policy_and_review_growth(self):
+        _, body = parts()
+        flat = " ".join(body.split())
+        self.assertIn("`gating`", flat)
+        self.assertIn("never wait for advisory bots", flat.lower())
+        self.assertIn(".macroscope/check-run-agents/*.md", flat)
+        stop = flat.split("## Stop", 1)[1]
+        self.assertRegex(stop, r"(?i)stop[^.]*owner[^.]*materially grow the PR[^.]*findings [^.]*fall")
+        self.assertRegex(stop, r"(?i)obsolete[^.]*unwatch.*`shared`.*before closing")
+
+    def test_check_base_before_readiness_and_merge(self):
+        _, body = parts()
+        flat = " ".join(body.split())
+        self.assertRegex(flat, r"(?i)before [^.]*ready or merging[^.]*git fetch")
+        for term in ("BEHIND", "conflict", "git diff --name-only <merge-base>..origin/<base>", "overlap"):
+            self.assertIn(term, flat)
 
     def test_step_7_reaches_the_self_review(self):
         # Step 7 must not loop back to step 1 unconditionally, or step 8 (reviewing-prs) is never reached.
