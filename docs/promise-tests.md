@@ -14,8 +14,8 @@ It prints the promise in plain words and the test that failed. Fix the code. If 
 
 ```toml
 [[promise]]
-says = "A schedule with no approved row does not run."
-tests = ["tests/schedules/test_approval.py::ApprovalCases"]
+says = "A backup that cannot be read back is reported as failed."
+tests = ["tests/backup/test_readback.py::ReadBack"]
 files = ["tests/support"]
 
 [[promise]]
@@ -56,7 +56,7 @@ Put these lines in a script of their own that starts with `set -eu`. They work f
 
 ## Count the false blocks
 
-Each run writes one JSON line to `~/.local/state/promise-tests/log.jsonl` (under `$XDG_STATE_HOME` when it is set) and prints the same line after `promise-tests: `. It holds the UTC time, an id for the run, the repo, the head and base commits, the outcome, the exit code, each promise with its result, seconds and failures, and the duration. A failure has its kind (`failed test`, `skipped test`, `missing test`, `missing file`, `early stop`, `process exit` or `wrong output`), the test's name and the exit code of the test process. The repo is OWNER/REPO, or the folder's name when the remote address does not give that; nothing else of the address is kept. The outcome is `kept`, `broken`, `nothing-to-compare` or `could-not-run`, and the last one has a `reason`. A test's output is never in it.
+Each run writes one JSON line to `~/.local/state/promise-tests/log.jsonl` (under `$XDG_STATE_HOME` when it is set) and prints the same line after `promise-tests: `. It holds the UTC time, an id for the run, the repo, the head and base commits, the outcome, the exit code, each promise with its result, seconds and failures, and the duration. A failure has its kind (`failed test`, `test error`, `skipped test`, `missing test`, `missing file`, `early stop`, `process exit` or `wrong output`), the test's name and the exit code of the test process. A `failed test` is an assertion that did not hold; a `test error` is a test that crashed, so look at the test and its setup first. Both block. The repo is OWNER/REPO, or the folder's name when the remote address does not give that; nothing else of the address is kept. The outcome is `kept`, `broken`, `nothing-to-compare` or `could-not-run`, and the last one has a `reason`. A test's output is never in it.
 
 The runs on this machine that stopped someone:
 
@@ -75,10 +75,10 @@ A false block is either of these on a change that kept the promise. After two of
 
 ## Way back
 
-One marked block in `scripts/ci-linux.sh` runs the step. This deletes it, and the rest of the script runs as before:
+One marked block in `scripts/ci-linux.sh` runs the step. This deletes it, on Linux and macOS, and the rest of the script runs as before:
 
 ```sh
-sed -i '/^# promise tests: start/,/^# promise tests: end/d' scripts/ci-linux.sh
+sed -i.bak '/^# promise tests: start/,/^# promise tests: end/d' scripts/ci-linux.sh && rm scripts/ci-linux.sh.bak
 ```
 
 ## What it does not stop

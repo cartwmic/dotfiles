@@ -65,21 +65,36 @@ class PublicTextPromise(unittest.TestCase):
                 self.gh(gh)
                 self.assertEqual(self.check("a clean line\n", *args).returncode, 2)
 
-    def test_a_private_detail_in_a_pull_request_or_a_commit_range_is_refused(self):
-        self.gh("""case "$*" in
-  */commits*) echo '[[{"sha":"abcdef12","commit":{"message":"it listens on 10.0.0.9"}}]]' ;;
-  */pulls/*) echo '{"body":"Pat Example"}' ;;
-  *) echo false ;;
-esac""")
+    def pull_request(self, title="a title", body="a body", first="first", second="second", last="last"):
+        """GitHub's answers for one with three commits, oldest first, on two pages; without --paginate it gives the first page only."""
+        pages = [[{"sha": sha * 8, "commit": {"message": message}} for sha, message in page] for page in ((("a", first), ("b", second)), (("c", last),))]
+        for name, answer in (("pull", {"title": title, "body": body}), ("pages", pages), ("page", pages[0])):
+            (self.dir / name).write_text(json.dumps(answer))
+        self.gh('case "$*" in\n  *--paginate*/commits*) cat pages ;;\n  */commits*) cat page ;;\n  */pulls/*) cat pull ;;\n  *) echo false ;;\nesac')
+
+    def test_a_private_detail_anywhere_in_a_pull_request_is_refused(self):
+        self.pull_request()
         done = self.check("a clean line\n", "--pr", "7")
-        self.assertEqual(done.returncode, 1, done.stderr)
-        for hit in ("body:1: owner name", "commit abcdef12:1: private address"):
-            self.assertIn(hit, done.stderr)
-        for args in (["init", "-q", "-b", "main"], ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "for 10.0.0.9"]):
-            subprocess.run(["git", "-C", str(self.dir), *args], check=True)
-        done = self.check("a clean line\n", "--commits", "main")
-        self.assertEqual(done.returncode, 1, done.stderr)
-        self.assertRegex(done.stderr, r"commit \w+:1: private address")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for where, hit in (("title", "title:1: "), ("body", "body:1: "), ("first", "commit aaaaaaaa:1: "), ("second", "commit bbbbbbbb:1: "), ("last", "commit cccccccc:1: ")):
+            with self.subTest(where):
+                self.pull_request(**{where: "it listens on 10.0.0.9"})
+                done = self.check("a clean line\n", "--pr", "7")
+                self.assertEqual(done.returncode, 1, done.stderr)
+                self.assertIn(hit + "private address", done.stderr)
+
+    def test_a_private_detail_in_any_commit_of_a_range_is_refused(self):
+        def git(*args):
+            return subprocess.run(["git", "-C", str(self.dir), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], check=True, capture_output=True, text=True).stdout.strip()
+        git("init", "-q", "-b", "main")
+        for message in ("start", "for 10.0.0.9", "clean", "for 10.0.0.9", "clean again"):
+            git("commit", "-q", "--allow-empty", "-m", message)
+        for commits, private in (("HEAD~4..HEAD~2", "HEAD~3"), ("HEAD~2..HEAD~1", "HEAD~1"), ("HEAD~1..HEAD", None)):
+            with self.subTest(commits):
+                done = self.check("a clean line\n", "--commits", commits)
+                self.assertEqual(done.returncode, 1 if private else 0, done.stderr)
+                if private:
+                    self.assertIn("commit %s:1: private address" % git("rev-parse", private)[:8], done.stderr)
 
     def test_a_repository_whose_visibility_is_unknown_is_checked(self):
         for what, does in (("no answer", "exit 1"), ("another answer", "echo maybe")):
