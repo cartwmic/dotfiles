@@ -180,7 +180,7 @@ async function going(name,payload,id){
  return out;
 }
 // Where a kill can cut land off: before this gh call, counted from the start, or right after it.
-const cuts={taking:['show',1],load:['/issues/',1],compose:['commits/main',2],integration:['--head',1],'full-ci':['check-runs',1],'publish-status':['statuses/',1],merge:['commits/main',3],sent:['merge',1,true]};
+const cuts={start:['pulls/7',1],taking:['show',1],load:['/issues/',1],compose:['commits/main',2],integration:['--head',1],'full-ci':['check-runs',1],'publish-status':['statuses/',1],merge:['commits/main',3],sent:['merge',1,true]};
 // Start a run that stops at this step or reviewer, as T3 then lists it. `resume` lets it go on from there.
 // Inside land's one step the stop is a gh or t3 call that never answers, unless `answer` lets it: what a killed T3 leaves.
 async function stopAt(name,workflow,prs=[7],extra={}){
@@ -1077,24 +1077,191 @@ assert(!calls().some(args=>args[1]==='merge'));
         self.journey(r"""
 assert.equal((await land()).outcome,'merged');
 const before=calls().slice(0,calls().findIndex(c=>c[1]==='merge'));
-const last=text=>before.findLastIndex(c=>c.some(arg=>arg.includes(text)));
-const order=['/check-runs','/issues/','repos/'+repo+'/pulls/7','/statuses/'+head,'/commits/main'].map(last);
-same(order,[...order].sort((a,b)=>a-b),'comments, head and text, main');
+const last=text=>before.findLastIndex(c=>c.some(arg=>new RegExp(text).test(arg)));
+const order=['/check-runs','/pulls/7$','/statuses/'+head,'/issues/7/','/commits/main$'].map(last);
+same(order,[...order].sort((a,b)=>a-b),'head and text, status, comments, main');
 assert.equal(before.at(-1)[1],'show','nothing comes between this question to T3 and the merge');
-// While T3 answers, another run takes the PR, or the record breaks.
-for(const [entry,why] of [['{"type":"lock","run":"other"}',/no longer has #7/],['{"type":',/4\.json cannot be read/]]){
- Object.assign(data,{take:path.join(recordDir(7),'4.json'),entry});
- const result=await reject('taken',why);
- assert(fs.existsSync(data.take));
- assert.equal(result.trace.find(r=>r.stage==='result').failed_stage,'merge');
- assert.match(result.sends[0].body,/merge status unknown \(the merge was sent\).*check GitHub/);
-}
 // main moves after the tests passed.
 reviewed(7);
 const slow=await stopAt('publish-status','land');
 github(all=>all.base=member);
 assert.match((await slow.answer()).result.summary,/^main moved\. Restart land/);
 assert(!calls().some(c=>c[1]==='merge'));
+""")
+
+    def test_a_run_that_lost_its_pr_never_says_it_sent_a_merge(self):
+        self.journey(r"""
+// While T3 answers, another run takes the PR, or the record breaks.
+// Then nothing was sent, and the notice says to try again.
+for(const [entry,why] of [['{"type":"lock","run":"other"}',/no longer has #7/],['{"type":',/4\.json cannot be read/]]){
+ Object.assign(data,{take:path.join(recordDir(7),'4.json'),entry});
+ const result=await reject('taken',why);
+ assert(fs.existsSync(data.take));
+ assert.equal(result.trace.find(r=>r.stage==='result').failed_stage,'merge');
+ assert.match(result.sends[0].body,/Next: inspect refusal\/error and retry land/);
+ assert(!result.trace.some(r=>r.outcome==='sending'));
+}
+""")
+
+    def test_a_comment_just_before_the_merge_stops_it(self):
+        self.journey(r"""
+// The owner writes on one PR, or its comments cannot be read, after everything else was checked.
+for(const [prs,on] of [[[7],7],[[7,8],7],[[7,8],8],[[7,8],9],[[7],null]]){
+ for(const pr of prs) reviewed(pr);
+ const run=await stopAt('publish-status','land',prs);
+ github(all=>{ if(on) Object.assign(all,{commentsOn:on,comments:[{id:4,body:'please stop',user:{login:repo.split('/')[0]}}]}); else all.fault='threads-unreadable'; });
+ fs.rmSync(t3SendLog,{force:true});
+ const {result}=await run.answer();
+ assert.equal(result.outcome,'refused',prs+' '+on);
+ assert.match(result.summary,new RegExp("^The owner's comments are open or could not be read\\..*#"+(on??7)+' '));
+ assert(!calls().some(c=>c[1]==='merge'));
+ assert(!log().some(r=>r.run===run.id&&r.outcome==='sending'));
+ assert.equal(threadSends().length,1); assert.match(threadSends()[0].body,/inspect refusal\/error and retry land/);
+ assert.equal(git('ls-remote','origin','refs/heads/land/*'),'');
+}
+""")
+
+    def test_an_override_taken_back_before_the_merge_stops_it(self):
+        self.journey(r"""
+const target=repo+'#7@'+head;
+decision('right',{key:'land-override:'+target,decision:'Override review for '+target+'?',choices:['override','hold']},'override',null,'incident',
+ {answer:{answeredBy:'client',answeredBySession:'device',ownerMessage:undefined}});
+const view=rows=>sql('DROP VIEW IF EXISTS auth_sessions;'+(rows?"CREATE VIEW auth_sessions AS SELECT 'device' session_id,'mobile' client_device_type,"+rows+' revoked_at;':''));
+// The device that approved it is signed out, or nobody can say.
+for(const [rows,why] of [["'now'",/Use the owner card/],['',/land-evidence|python3/]]){
+ view('NULL');
+ const run=await stopAt('full-ci','land',[7],{override:'right'});
+ view(rows);
+ const {result}=await run.answer();
+ assert.equal(result.outcome,'refused'); assert.match(result.summary,why);
+ assert(!calls().some(c=>c[1]==='merge'));
+ assert(!log().some(r=>r.run===run.id&&r.outcome==='sending'));
+}
+// Signed out after the merge was sent: it merged, and the owner hears that it was their override.
+view('NULL');
+const sent=await stopAt('sent','land',[7],{override:'right'});
+view("'now'");
+const retry=await resume(sent);
+assert.equal(retry.outcome,'merged',JSON.stringify(retry));
+assert.match(retry.sends[0].body,/by the owner's override\.$/); assert.equal(retry.trace.at(-1).action,'owner-override');
+""")
+
+    def test_a_run_that_ends_right_after_its_merge_says_so_once(self):
+        self.journey(r"""
+const half=/ended: (cancelled|failed|refused)\.\nSummary: .*Merged, but the last steps did not all run\. Check the Plane item and tell Main/;
+const end=async(run,how='cancelled')=>{ t3Runs({[run.id]:ended}); await endOfRun('land',run.payload,how,run.id); };
+const fresh=()=>fs.rmSync(t3SendLog,{force:true});
+for(const at of ['serious-declined','plane-AGENT-467','tell-main']) for(const how of ['cancelled','failed']){
+ reviewed(7); fresh();
+ const run=await stopAt(at,'land');
+ await end(run,how); await end(run,how);
+ assert.equal(threadSends().length,1,at); assert.equal(threadSends()[0].thread,'lead-thread'); assert.match(threadSends()[0].body,half);
+ assert.equal(log().findLast(r=>r.action==='end-notice').merged,true);
+}
+// Main has its message: nothing is added.
+reviewed(7); fresh();
+const told=await stopAt('receipt','land');
+await end(told);
+assert.equal(threadSends().length,1); assert.match(threadSends()[0].body,/^Merged Price/);
+// Nor when the run is cancelled after its very last step.
+const whole=await land(); fresh();
+await end({payload:{...told.payload,change_id:whole.trace[0].change_id},id:whole.trace[0].run});
+assert.equal(threadSends().length,0);
+// Main could not be told, so the starter is.
+reviewed(7); setSendMode('fail');
+const silent=await stopAt('receipt','land');
+setSendMode('ok'); fresh();
+await end(silent);
+assert.equal(threadSends().length,1); assert.match(threadSends()[0].body,half);
+// T3 stopped after the merge was read back, and GitHub is silent afterwards. A cancel on top adds nothing.
+process.env.MERGE_GATE_READBACK_MS='1';
+reviewed(7);
+const killed=await stopAt('serious-declined','land');
+github(all=>all.fault='down');
+const retry=await resume({...killed,journal:{}});
+assert.equal(retry.outcome,'refused'); assert.equal(retry.sends.length,1); assert.match(retry.sends[0].body,half);
+assert.doesNotMatch(retry.sends[0].body,/not known|unknown|retry land/);
+await end(killed); assert.equal(threadSends().length,1);
+// T3 stopped while the merge was sent, and the run is cancelled before anyone could ask GitHub.
+data.fault=''; reviewed(7); fresh();
+await end(await stopAt('sent','land'));
+assert.equal(threadSends().length,1); assert.match(threadSends()[0].body,/merge status unknown \(the merge was sent\).*check GitHub/);
+""")
+
+    def test_after_a_stop_the_last_steps_use_the_pr_as_it_was_sent(self):
+        self.journey(r"""
+data[7].body+='\nRemaining: the second half';
+reviewed(7,marked('declined',{},{serious:true})); reviewed(8);
+const run=await stopAt('sent','land',[7,8]);
+github(all=>{ all[7].body=all[7].body.split('\nRemaining:')[0]; all[7].title='Later title'; all[7].head.sha=member; });
+fs.rmSync(file('plane'),{force:true});
+const retry=await resume(run);
+assert.equal(retry.outcome,'merged',JSON.stringify(retry));
+same(plane().map(r=>[r[0],r[3]]),[['comment','-'],['transition','In Progress']]);
+assert.match(plane()[0].at(-1),/Remaining: the second half/);
+assert.match(retry.sends[0].body,/^Merged Price https/);
+assert.equal(retry.trace.find(r=>r.action==='serious-declined').head,head);
+// A log row from before there was a note.
+reviewed(7);
+const old=await stopAt('sent','land');
+const actions=path.join(dir,'actions.jsonl');
+fs.writeFileSync(actions,log().map(row=>{ if(row.run===old.id) delete row.pins; return JSON.stringify(row)+'\n'; }).join(''));
+fs.rmSync(file('plane'),{force:true});
+const without=await resume(old);
+assert.equal(without.outcome,'refused'); assert.match(without.summary,/^Interrupted\. It merged as [0-9a-f]{40}, but the log does not say what was in it\. Check GitHub/);
+assert.equal(without.sends.length,1); assert.match(without.sends[0].body,/check GitHub/); same(plane(),[]);
+""")
+
+    def test_after_a_stop_one_failed_read_skips_nothing(self):
+        self.journey(r"""
+process.env.MERGE_GATE_MERGE_RETRY_MS='1';
+for(let nth=1;;nth++){
+ reviewed(7); fs.rmSync(file('plane'),{force:true});
+ const run=await stopAt('sent','land');
+ github(all=>all.failRead=nth);
+ const retry=await resume(run);
+ assert.equal(retry.outcome,'merged',nth+JSON.stringify(retry));
+ assert.equal(retry.sends.length,1); assert.match(retry.sends[0].body,/^Merged Price/);
+ assert.equal(plane().length,2);
+ if(calls().filter(c=>c[0]==='api').length<nth) break;
+ assert(nth<9);
+}
+""")
+
+    def test_a_run_that_started_once_never_starts_again(self):
+        self.journey(r"""
+const cutOff=/^Interrupted\. No merge is on record\. Check GitHub, then run land again$/;
+// Killed before it took the PR: at its first call, and while it asks about the run that had the PR.
+for(const at of ['start','taking']){
+ reviewed(7); addEntry(repo,7,()=>({type:'lock',run:'previous'}));
+ const run=await stopAt(at,'land');
+ assert.equal(readRecord(repo,7).lock,'previous');
+ const retry=await resume(run);
+ assert.equal(retry.outcome,'refused',at); assert.match(retry.summary,cutOff);
+ assert(!calls().some(c=>c[0]==='pr'||c[1]?.includes('/statuses/')));
+ assert.equal(retry.sends.length,1); assert.match(retry.sends[0].body,/retry land/);
+ assert.equal((await land('',[7],'',{change:null})).outcome,'merged','the PR is free');
+}
+// T3 also tries a step again when it threw. Here the log could not be written for a while.
+reviewed(7);
+const run=await stopAt('full-ci','land');
+const actions=path.join(dir,'actions.jsonl');
+fs.renameSync(actions,actions+'-aside'); fs.mkdirSync(actions);
+await assert.rejects(run.answer()); assert(!calls().some(c=>c[1]==='merge'));
+fs.rmdirSync(actions); fs.renameSync(actions+'-aside',actions);
+t3Runs({[run.id]:crashed});
+const retry=await resume(run);
+assert.match(retry.summary,cutOff); assert.equal(retry.sends.length,1);
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+""")
+
+    def test_serious_findings_come_first_whatever_was_decided(self):
+        self.journey(r"""
+reviewed(7,marked('declined')); reviewed(8,marked('follow-up',{card:'risk'},{serious:true,breaks:'Data loss.'}));
+decision('risk',R.markQuestion(readRecord(repo,8),'1-'+first.name+'-1',mark('follow-up')),'approve','yes');
+const result=await land('',[7,8],'',{change:null});
+assert.equal(result.outcome,'merged',JSON.stringify(result));
+assert.match(result.sends[0].body,/\nFindings for a follow-up:\n#8 \(serious\): Data loss\. .*\nFindings left as they are:\n#7: It loses a space\. .*$/);
 """)
 
     def test_a_cancelled_run_saves_and_merges_nothing(self):
@@ -1622,7 +1789,7 @@ assert.notEqual(ask.key,R.markQuestion(record,'1-astra-1',{...mark('declined'),a
 const fits=R.fitsQuestion(record);
 assert(fits.key.endsWith('@'+'a'.repeat(40)));
 assert.match(fits.decision,/astra: It drops line 2\./);
-same(R.leftOpen([R.addMark(record,'1-astra-1',mark('declined'))],'declined'),['#7: It loses a space. (because)']);
+same(R.leftOpen([R.addMark(record,'1-astra-1',mark('declined'))]),['Findings left as they are:','#7: It loses a space. (because)']);
 """)
 
 

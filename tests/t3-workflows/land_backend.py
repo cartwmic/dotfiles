@@ -74,8 +74,11 @@ if args[:2] == ["repo", "view"]:
     print("cartwmic/dotfiles")
     sys.exit()
 data = json.loads(Path("snapshot").read_text())
-if data["fault"] == "down" and Path(sys.argv[0]).name == "gh":
-    sys.exit(1)
+if Path(sys.argv[0]).name == "gh":
+    # "failRead" is the one GitHub call that fails, counted from the start.
+    asked = sum(json.loads(line)[0] in ("api", "pr") for line in Path("calls").read_text().splitlines())
+    if data["fault"] == "down" or asked == data.get("failRead"):
+        sys.exit(1)
 if Path(sys.argv[0]).name == "plane-item":
     if args == ["exists", "AGENT-467"]:
         sys.exit(1 if data["fault"] == "plane" else 0)
@@ -95,8 +98,8 @@ if args[0] == "api":
             if data["fault"] == "threads-unreadable":
                 emit({"data": {"repository": None}})
             emit({"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": nodes, "pageInfo": {"hasNextPage": False}}}}}})
-        # "late" is a comment that arrives while the checks run.
-        if "/issues/" in args[-1] and (data["fault"] != "late" or data.get("reads")):
+        # "late" is a comment that arrives while the checks run. "commentsOn" is the only PR that has them.
+        if "/issues/%s" % data.get("commentsOn", "") in args[-1] and (data["fault"] != "late" or data.get("reads")):
             emit(data.get("comments", []))
         emit([])
     route = args[1].split("/", 3)[-1]

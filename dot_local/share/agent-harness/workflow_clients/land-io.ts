@@ -140,9 +140,9 @@ export function landIo(p: { repo: string; projectPath: string }) {
     run("python3", ["-IB", path.join(harness, "workflow_clients/land-" + name + ".py"), ...args], JSON.stringify(input)).then(JSON.parse);
   const evidence = (...args: string[]) => helper("evidence", args);
   const current = async () => sha((await api("commits/main")).sha);
-  const pin = async (pr: number, open = true): Promise<Pin> => {
+  const pin = async (pr: number): Promise<Pin> => {
     const info = await api("pulls/" + pr);
-    if ((open && info.state !== "open") || info.draft || info.base.ref !== "main" || info.head.repo.full_name !== p.repo) {
+    if (info.state !== "open" || info.draft || info.base.ref !== "main" || info.head.repo.full_name !== p.repo) {
       throw Error("Expected an open same-repo PR to main");
     }
     return { pr, head: sha(info.head.sha), title: info.title, body: info.body || "" };

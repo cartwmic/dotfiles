@@ -196,11 +196,13 @@ export function withMark({ pr, findings, marks }: ReviewRecord, mark?: Marking) 
   return findings.filter(({ id }) => marks[id]?.mark === mark).map(finding => ({ ...finding, pr, reason: marks[finding.id]?.reason }));
 }
 
-// What the owner reads after the merge, serious findings first.
-export function leftOpen(records: ReviewRecord[], mark?: Marking): string[] {
-  return records.flatMap(record => withMark(record, mark))
+// What the owner reads after the merge: every finding that was not fixed, all serious ones first.
+export function leftOpen(records: ReviewRecord[]): string[] {
+  const titles: [string, Marking?][] = [["Findings left as they are:", "declined"], ["Findings for a follow-up:", "follow-up"], ["Findings nobody marked:"]];
+  return titles.flatMap(([title, mark]) => records.flatMap(record => withMark(record, mark)).map(finding => ({ ...finding, title })))
     .toSorted((a, b) => Number(b.serious) - Number(a.serious))
-    .map(({ pr, serious, breaks, reason }) => "#" + pr + (serious ? " (serious)" : "") + ": " + breaks + (reason ? " (" + reason + ")" : ""));
+    .flatMap(({ title, pr, serious, breaks, reason }, i, all) => [...(all[i - 1]?.title === title ? [] : [title]),
+      "#" + pr + (serious ? " (serious)" : "") + ": " + breaks + (reason ? " (" + reason + ")" : "")]);
 }
 
 // Antigravity reports the selected effort as a suffix on Gemini model IDs.

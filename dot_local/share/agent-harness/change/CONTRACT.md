@@ -147,13 +147,14 @@ change's log records in append order. `land` starts no model and judges
 no finding.
 
 Everything up to the merge is one T3 step, and it does its work only once. If
-T3 stops during it, T3 runs the step again after it starts. The step sees that
-it already took a PR and carries nothing on. It only looks up what became of
-the merge:
+T3 stops during it, T3 runs the step again after it starts. The step logs a
+`started` row before anything else. When that row is already there, it carries
+nothing on. It only looks up what became of the merge:
 
 - No merge is on record: the run is refused with "Interrupted" and the
   temporary branch is deleted. Look at GitHub, then run `land` again.
-- The merge was sent and GitHub shows it: the run goes on with step 5.
+- The merge was sent and GitHub shows it: the run goes on with step 5. It uses
+  the note in the `sending` row, not the PRs as they are now.
 - The merge was sent and GitHub does not show it or does not answer: the
   notice says that the merge status is unknown. Look at GitHub first.
 
@@ -182,14 +183,19 @@ the merge:
 4. Recheck each PR's head, title and body, public text and live Plane keys
    on every source and integration PR, then everything in steps 1 and 2.
    Stop on any error. Then publish `land/reviewed=success` on the target
-   head, stop if main moved, log a `merge` row with outcome `sending`, and
-   make the pinned merge. If that row cannot be written, no merge is sent.
+   head. Then, in this order: check the owner's comments once more on every
+   PR, read the approval of an override once more, stop if main moved, stop if
+   T3 ended this run, and stop if the run lost a PR. Last, log a `merge` row
+   with outcome `sending` and make the pinned merge. The row has each PR's
+   number, head, title, Plane item and `Remaining:` text, and the override. If
+   it cannot be written, no merge is sent.
    Read back the first parent and tree. A mismatch opens an urgent
    fix-forward card. Record a merge receipt only after successful readback.
 5. After the merge, comment on each cited Plane item and move it to Done,
    or to In Progress when a PR body has a `Remaining: <what is left>` line.
-   Send Main one message that names the declined and follow-up findings,
-   the ones a reviewer called serious first and marked as serious. Log
+   Send Main one message that names the declined and follow-up findings.
+   Those a reviewer called serious come first, whatever was decided about
+   them, and are marked as serious. Log
    each declined serious finding as one `serious-declined` row. After an
    override, the message also names findings nobody marked. It says there
    was no review only when the PR has no review record.
@@ -200,7 +206,9 @@ the merge:
 If a run ends without a merge, one notice goes to the thread that started
 it, or to the Coordinator. It checks the action log for a merge by that run
 first. When the log cannot be read, or shows that a merge was sent but not that
-it went through, the notice says to check GitHub.
+it went through, the notice says to check GitHub. A run that ends after its
+merge but before Main has the message sends that notice too. It says that the PR
+merged and that the last steps did not all run.
 
 To override review, `land --override <card-id>` requires decision key
 `land-override:OWNER/REPO#N@HEAD` and question
