@@ -607,9 +607,9 @@ def mostly_wrong(r, samples, now):
     missing = lacking(r, start, now, r["logs"][:1])
     if missing:
         return "", missing
-    for i, (p, fault) in enumerate(zip(samples.parts, faults)):
+    for i, (s, p, fault) in enumerate(zip(newest, samples.parts, faults)):
         if fault:
-            n = sum(t >= start for t in r["refusals"][i])
+            n = max(sum(t >= start for t in r["refusals"][i]), s.n if s and s.t >= start else 0)        # a sample can hold refusals that the log does not show
             if n:
                 return "", "no usable sample covers its %d refusal%s since %s: %s" % (n, "" if n == 1 else "s", day(start), fault)
             empty = ". It refused nothing%s since %s, so there was nothing to sample" % (p.where, day(start))

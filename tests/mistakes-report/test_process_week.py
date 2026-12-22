@@ -516,6 +516,12 @@ class SampleTest(unittest.TestCase):
         p = section({**self.quiet_logs(), "samples": [sample(at(30), "wrong", 40, 0.9)]}, copy=evidence())[0]
         self.assertIn("4 of 40", dict(p["proposed"])["wrong"])
 
+    def test_a_small_sample_shows_refusals_that_the_log_does_not(self):
+        for logs in (self.quiet_logs(), evidence()):                                    # its log shows none, or one
+            p = section({**logs, "samples": [sample(at(1), "wrong", 5, 0.2)]}, copy=evidence())[0]
+            self.assertNotIn("wrong", proposed(p))
+            self.assertIn("no usable sample covers its 5 refusals since 7 Nov: its newest sample holds fewer than 20 refusals on the pod", why_not(p, "wrong"))
+
     def test_the_refusals_no_sample_covers_are_those_the_page_counts(self):
         """One refusal is in both logs, one only in the small-model log and one only in the refusal log."""
         logs = self.quiet_logs()
@@ -569,7 +575,7 @@ class ProposalTest(unittest.TestCase):
             self.stopped({**evidence(), key: []}, names, log + " has no rows for this on omarchy")
             self.stopped(self.changed(key, lambda rows: rows[:1] + ["{broken\n"] + rows[:1] + rows[1:]), (), "")                                            # skipped before the period
         for bad in (["{broken\n"], ['{"ts": "2026-11-1']):
-            self.stopped(self.changed("samples", lambda rows: rows + bad), ("wrong",), "no usable sample covers its 1 refusal since 7 Nov: 1 row of the weekly sample log could not be read on omarchy")      # noqa: B023
+            self.stopped(self.changed("samples", lambda rows: rows + bad), ("wrong",), "no usable sample covers its 40 refusals since 7 Nov: 1 row of the weekly sample log could not be read on omarchy")      # noqa: B023
         for key, start, names in (("guard", 14, ("stash", "quiet")), ("models", 5, ("quiet", "wrong")), ("public", 5, (pw.PUBLIC,))):
             late = self.changed(key, lambda rows: [r for r in rows if r.get("ts", r.get("utc")) >= at(start)])                                             # noqa: B023
             first = pw.day(pw.when(late[key][0].get("ts", late[key][0].get("utc"))))
@@ -610,13 +616,14 @@ class ProposalTest(unittest.TestCase):
     def test_a_sample_is_recent_large_and_says_how_it_was_chosen(self):
         old, new = sample(at(13), "wrong", 40, 0.1), sample(at(1), "wrong", 40, 0.1)
         none, few, how = "it has no sample from the last 2 weeks", "its newest sample holds fewer than 20 refusals", "its newest sample does not say how it was chosen"
-        for rows, reason in (([sample(at(14, -1), "wrong", 40, 0.1)], none), ([sample(at(1), "quiet", 40, 0.1)], none), ([], "the weekly sample log has no rows for this"),
-                             ([old, sample(at(1), "wrong", 19, 0.0)], few), ([old, sample(at(1), "wrong", 0, None)], few), (None, "the weekly sample log is not copied from omarchy"),
-                             *(([old, {k: v for k, v in new.items() if k != field}], how) for field in ("window_days", "unmatched", "errors", "upheld_rate"))):
+        one, many = "1 refusal", "%d refusals"                                         # its log shows one; a sample from that time can hold more
+        for rows, reason, held in (([sample(at(14, -1), "wrong", 40, 0.1)], none, one), ([sample(at(1), "quiet", 40, 0.1)], none, one), ([], "the weekly sample log has no rows for this", one),
+                             ([old, sample(at(1), "wrong", 19, 0.0)], few, many % 19), ([old, sample(at(1), "wrong", 0, None)], few, one), (None, "the weekly sample log is not copied from omarchy", one),
+                             *(([old, {k: v for k, v in new.items() if k != field}], how, many % 40) for field in ("window_days", "unmatched", "errors", "upheld_rate"))):
             samples = {} if rows is None else {"samples": rows}
             on = "" if rows is None else " on omarchy"
             rest = {k: v for k, v in evidence().items() if k != "samples"}
-            self.stopped({**rest, **samples}, ("wrong",), "no usable sample covers its 1 refusal since 7 Nov: " + reason + on)       # omarchy refused, and has no sample that counts
+            self.stopped({**rest, **samples}, ("wrong",), "no usable sample covers its %s since 7 Nov: %s" % (held, reason + on))       # omarchy refused, and has no sample that counts
             p, _ = section(rest, copy={**rest, **samples})
             if rows and rows[0]["rule"] == "wrong":
                 self.assertEqual(why_not(p, "wrong"), "the weekly sample log is missing on the pod; " + reason + on)                # no machine has one that counts
@@ -635,7 +642,6 @@ class ProposalTest(unittest.TestCase):
         p, _ = section(quiet, copy=evidence())
         self.assertIn("too few of its sampled refusals were right: 4 of 40, from 7 Nov to 14 Nov on omarchy. It refused nothing on the pod since 7 Nov, so there was nothing to sample. They were not picked", dict(p["proposed"])["wrong"])
         self.assertIn("wrong", proposed(section({**quiet, "samples": [sample(at(30), "wrong", 40, 0.1)]}, copy=evidence())[0]))       # an old sample there takes nothing away
-        self.assertIn("wrong", proposed(section({**quiet, "samples": [sample(at(1), "wrong", 2, 1.0)]}, copy=evidence())[0]))          # 2 of 2 is too few to say anything
         half = section({**quiet, "samples": [sample(at(9), "wrong", 40, 0.9)]}, copy=evidence())[0]
         self.assertEqual(why_not(half, "wrong"), "at least half of the refusals in its newest sample were right")
         for rows, reason in (([check(at(8, 1), "stop", "wrong", "refused")], "no usable sample covers its 1 refusal since 7 Nov: the weekly sample log is missing on the pod"),
