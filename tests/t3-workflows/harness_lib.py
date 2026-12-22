@@ -173,7 +173,7 @@ process.env.PLANE_SYNC_LOG = path.join(tmpState, 'agent-ops', 'plane-sync.jsonl'
 // Every scenario gets a healthy scratch database and healthy stand-ins for kubectl and op; the scenarios of section 12 change them. No run touches ~/.t3, 1Password or a cluster.
 const T3_SCHEMA = `
 CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, updated_at TEXT NOT NULL, archived_at TEXT, deleted_at TEXT, payload_json TEXT NOT NULL DEFAULT '{}', provider_instance_id TEXT);
-CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL, completed_at TEXT, ordinal INTEGER, requested_at TEXT, payload_json TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL, completed_at TEXT, ordinal INTEGER, requested_at TEXT);
 CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, node_id TEXT, role TEXT NOT NULL, streaming INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, payload_json TEXT NOT NULL);
 CREATE TABLE scheduled_tasks (task_id TEXT PRIMARY KEY, thread_id TEXT, enabled INTEGER NOT NULL);
 CREATE TABLE orchestration_v2_projection_runtime_requests (runtime_request_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL);
@@ -182,7 +182,7 @@ CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT PRIMARY K
 `;
 const sqlq = (v) => (v === null || v === undefined ? 'NULL' : `'${String(v).replace(/'/g, "''")}'`);
 const minsAgo = (m) => new Date(Date.now() - m * 60_000).toISOString();
-// rows: threads {id, title, ago, archived, deleted}, runs {id, thread, status, done, payload}, requests {thread, status}, subagents {id, thread, child, origin, status, ago}, items {thread, type, status, ago}
+// rows: threads {id, title, ago, archived, deleted}, runs {id, thread, status, done}, requests {thread, status}, subagents {id, thread, child, origin, status, ago}, items {thread, type, status, ago}
 // The empty T3 database, built once per process under this scenario's tmpRoot by the real sqlite3 program. Only its pristine bytes are kept, in
 // _inprocState, keyed by the sqlite3 program and the schema text. Nothing is removed here: tmpRoot's cleanup owns the file.
 function emptyT3Bytes() {
@@ -215,7 +215,7 @@ function makeT3Db(file, rows = {}) {
   const sql = ['BEGIN;'];
   const threadIds = new Set((rows.threads || []).map((t) => t.id));
   for (const t of rows.threads || []) sql.push(`INSERT INTO orchestration_v2_projection_threads (thread_id, title, updated_at, archived_at, deleted_at, payload_json, provider_instance_id) VALUES (${sqlq(t.id)}, ${sqlq(t.title || t.id)}, ${sqlq(minsAgo(t.ago ?? 1))}, ${sqlq(t.archived ? minsAgo(5) : null)}, ${sqlq(t.deleted ? minsAgo(5) : null)}, ${sqlq(JSON.stringify(t.payload || {}))}, ${sqlq(t.seat ?? null)});`);
-  for (const [i, r] of (rows.runs || []).entries()) sql.push(`INSERT INTO orchestration_v2_projection_runs VALUES (${sqlq(r.id)}, ${sqlq(r.thread)}, ${sqlq(r.status || 'running')}, ${sqlq(r.done ? minsAgo(1) : null)}, ${r.ordinal ?? i}, NULL, ${sqlq(JSON.stringify(r.payload || {}))});`);
+  for (const [i, r] of (rows.runs || []).entries()) sql.push(`INSERT INTO orchestration_v2_projection_runs VALUES (${sqlq(r.id)}, ${sqlq(r.thread)}, ${sqlq(r.status || 'running')}, ${sqlq(r.done ? minsAgo(1) : null)}, ${r.ordinal ?? i}, NULL);`);
   // messages {id, thread, role, at (ms since epoch), createdBy, text, streaming, extra (payload fields)}; tasks {thread, enabled}
   for (const m of rows.messages || []) sql.push(`INSERT INTO orchestration_v2_projection_messages VALUES (${sqlq(m.id)}, ${sqlq(m.thread)}, NULL, NULL, ${sqlq(m.role || 'assistant')}, ${m.streaming ? 1 : 0}, ${sqlq(new Date(m.at).toISOString())}, ${sqlq(new Date(m.at).toISOString())}, ${sqlq(JSON.stringify({ createdBy: m.createdBy ?? 'agent', text: m.text ?? 'a message', ...(m.extra || {}) }))});`);
   for (const [i, k] of (rows.tasks || []).entries()) sql.push(`INSERT INTO scheduled_tasks VALUES ('task${i}', ${sqlq(k.thread)}, ${k.enabled === false ? 0 : 1});`);

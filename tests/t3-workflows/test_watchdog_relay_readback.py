@@ -211,8 +211,20 @@ const queued = (nonce, ago, about) => ({utc: iso(ago - 3 * MIN), workflow: 'chan
   detail: 'no relay reply within 180 s; the notice may still arrive', nonce, sentAt: iso(ago), relayThreadId: 'relay-thread', route: 'relay', ...about});
 const RUN_END = {runOutcome: 'completed'};
 const GATE = {['ask']: 'approve-x'};
-const answer = (nonce, status, error = '', thread = 'relay-thread') => ({id: 'run-' + nonce, thread, status: 'completed', done: true, payload: {output: {status, error, nonce}}});
-const relayRuns = (...runs) => makeT3Db(t3DbFile, {...healthyDbRows(), runs: [...healthyDbRows().runs, ...runs]});
+// The relay's replies belong to this test. A read-only view shows just the fields the later check reads; no T3 table is written. The scan's other database checks see empty views with the columns of the shared scratch database.
+const replies = path.join(tmpRoot, 'replies.sqlite');
+const emptyViews = execFileSync('sqlite3', [t3DbFile, `SELECT 'CREATE VIEW ' || m.name || ' AS SELECT ' || (SELECT group_concat('NULL ' || c.name) FROM pragma_table_info(m.name) c) || ' WHERE 0;'
+  FROM sqlite_master m WHERE m.type = 'table' AND m.name <> 'orchestration_v2_projection_runs';`], {encoding: 'utf8'});
+const answer = (nonce, status, error = '', thread = 'relay-thread') => ({thread, output: {status, error, nonce}});
+const relayRuns = (...runs) => {
+  fs.rmSync(replies, {force: true});
+  execFileSync('sqlite3', ['-bail', replies], {input: `CREATE TABLE transcript(event TEXT);
+CREATE VIEW orchestration_v2_projection_runs AS SELECT rowid run_id, event->>'$.thread' thread_id, 'completed' status, '2026-01-01T00:00:00.000Z' completed_at, rowid ordinal,
+ '2026-01-01T00:00:00.000Z' requested_at, event payload_json FROM transcript;
+${emptyViews}
+${runs.map(r => `INSERT INTO transcript VALUES (${sqlq(JSON.stringify(r))});`).join('\n')}`});
+  process.env.WATCHDOG_T3_DB = replies;
+};
 const settled = () => logRows().filter(r => r.stage === 'ask-owner' && r.workflow === 'change' && r.outcome !== 'relay-queued-timeout');
 const scan = async () => { await runAsync(WD, {}); return scans().pop(); };
 """
