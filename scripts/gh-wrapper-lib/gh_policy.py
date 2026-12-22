@@ -12,7 +12,8 @@ missing and what to run instead.
 It runs only where ~/.config/gh-wrapper/policy says `on` (the installer writes it from the profile: on for personal, off for the work Mac, whose repositories keep
 their own tracker rules). Every refusal, every use of an exemption, and every allowed `issue close` is one line in <state>/gh-wrapper/policy.jsonl: {utc, rule,
 outcome (refused|exempt|allowed), class, kind (the exemption or way used, else null; `check-error` for a close that crashed), pr (the cited pull request of a close
-allowed by it, as OWNER/REPO#N, else null), who ($GH_CALLER, else null)}. Never a title, a body or an issue number; `pr` is the one place a repository is logged.
+allowed by it, as OWNER/REPO#N, else null), who ($GH_CALLER, else null)}. Never a title, a body or an issue number; `pr` is the one place a repository is logged. The agent-written header rule (gh_comment.py) is
+a layer of its own; it shares this file's switch, body reader and log, and adds `reason` and `marker` to its lines.
 
 The flags come from the wrapper's own parse (call.parsed): this layer has no flag table. A call whose flags the wrapper could not read is refused for these four
 commands, since nothing says whether it is a merge commit or an issue without a label. Issue and pull request state is read through the real gh (call.real).
@@ -59,19 +60,29 @@ def values(flags, name):
     return [val for n, val in flags if n == name and val is not None]
 
 
+class NotAFile(Exception):
+    """Standard input, a pipe or a device: reading it here would leave gh an empty body, and an open pipe could hang the call."""
+
+
+def read_regular(path):
+    """The text of a regular file. Anything else raises NotAFile before it is opened; a file that cannot be read raises OSError."""
+    if path == "-" or not stat.S_ISREG(os.stat(path).st_mode):
+        raise NotAFile(path)
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
 def body_of(flags):
     """(text, problem): the body text the call sends, from --body or --body-file, or (None, why it cannot be read)."""
     for name in ("body", "body-file"):
         for val in values(flags, name):
             if name == "body":
                 return val, None
-            if val == "-":
-                return None, "the body comes from standard input, where it cannot be read before gh runs. Give it with --body-file FILE"
             try:
-                if not stat.S_ISREG(os.stat(val).st_mode):      # /dev/stdin, a pipe, a process substitution: reading it here would leave gh an empty body
-                    return None, "the body file is not a regular file (standard input or a pipe), so it cannot be read before gh runs. Give it with --body-file FILE"
-                with open(val, encoding="utf-8", errors="replace") as f:
-                    return f.read(), None
+                return read_regular(val), None
+            except NotAFile:
+                what = "the body comes from standard input, where" if val == "-" else "the body file is not a regular file (standard input or a pipe), so"
+                return None, what + " it cannot be read before gh runs. Give it with --body-file FILE"
             except OSError as e:
                 return None, "the body file cannot be read (%s)" % e.strerror
     return None, "there is no body, and gh would compose one (--fill, --template, --editor, --web) or ask for one"
@@ -304,9 +315,10 @@ def judge_close(call, flags, positionals):
     return (None, kind, pr) if kind else (CLOSE_REFUSAL, None, None)
 
 
-def log(rule, outcome, klass, kind=None, pr=None, environ=os.environ):
+def log(rule, outcome, klass, kind=None, pr=None, environ=os.environ, **more):
+    """One line of policy.jsonl. `more` is what a rule adds to the fields every line has: the header rule's `reason` and `marker`."""
     entry = {"utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "rule": rule, "outcome": outcome, "class": klass, "kind": kind, "pr": pr,
-             "who": environ.get("GH_CALLER")}
+             "who": environ.get("GH_CALLER"), **more}
     state = os.path.join(environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"), "gh-wrapper")
     try:
         os.makedirs(state, mode=0o700, exist_ok=True)

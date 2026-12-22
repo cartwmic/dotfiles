@@ -11,7 +11,7 @@ This page is the contract of the base. The layers themselves (log, watch interva
 | the wrapper | `scripts/gh-wrapper` | `~/.local/share/gh-wrapper/bin/gh` (mode 755) |
 | the lib: classification and the layer seam, later the layers | `scripts/gh-wrapper-lib/*.py` | `~/.local/share/gh-wrapper/lib/` |
 | on/off switch for the layers | chezmoi data `ghBudget.enabled` | `~/.config/gh-wrapper/budget`, one word: `on` or `off` (read by the wrapper, not the installer) |
-| on/off switch for the work rules | the profile (`personal` on, anything else off) | `~/.config/gh-wrapper/policy`, one word: `on` or `off` (read by the `gh_policy` layer) |
+| on/off switch for the work rules | the profile (`personal` on, anything else off) | `~/.config/gh-wrapper/policy`, one word: `on` or `off` (read by the `gh_policy` and `gh_comment` layers) |
 | PATH for mise shells | | `~/.config/mise/conf.d/gh-wrapper.toml` (`_.path`) |
 
 `run_onchange_after_47_install-gh-wrapper.sh.tmpl` installs them: the lib first, then the budget file, then the wrapper, each by temp file and rename. It ships every `*.py` in `scripts/gh-wrapper-lib` and removes installed lib files the source no longer has, so adding a layer is adding a file, with no installer change. It renders on `personal` and `axon-work-computer`, not on Termux (out of scope in [profiles.md](./profiles.md)), and container mode keeps it (its script is in the container's `$keep` list in `.chezmoiignore`; `tests/container-mode` fails without it). A `gh` already at the wrapper path or a mise file already at its path that does not carry the mark `gh wrapper (managed by chezmoi` is left alone with a warning. Once the new wrapper is in place, the old install is removed when it carries the old mark: `~/.local/share/leak-guard/bin/gh` and `~/.config/mise/conf.d/leak-guard-gh.toml`.
@@ -27,7 +27,7 @@ Service unit PATHs (t3code, coordinatord) are separate changes. In container mod
 ## What a call goes through
 
 1. **Exempt:** `gh auth ...` and `gh --version` go straight to the real gh. Git's credential helper runs `gh auth git-credential` on every push and fetch (78 of 186 logged calls), and it makes no API call. Every exempt group is also in leak-guard's `NOT_REPO`, so skipping the check changes nothing (a test keeps it that way).
-2. **Layers off** (`~/.config/gh-wrapper/budget` missing, or anything but `on`): only the layers in `ALWAYS` run (`gh_rewrite`, whose watch-interval default is on every profile, its `gh api` cache waiting for the budget file; and `gh_policy`, which reads its own switch, [the work rules](#the-work-rules-gh_policypy)). The budget and log layers are not read. This is the work Mac.
+2. **Layers off** (`~/.config/gh-wrapper/budget` missing, or anything but `on`): only the layers in `ALWAYS` run (`gh_rewrite`, whose watch-interval default is on every profile, its `gh api` cache waiting for the budget file; `gh_policy`, which reads its own switch, [the work rules](#the-work-rules-gh_policypy); and `gh_comment`, which reads the same switch, [the agent-written header](#the-agent-written-header-gh_commentpy)). The budget and log layers are not read. This is the work Mac.
 3. **Layers on:** the command is classified, then each layer's `before` hook runs, then the leak-guard check, then the real gh, then each layer's `after` hook.
 4. **Leak-guard check:** exactly as [leak-guard.md](./leak-guard.md) says, and only where `~/.config/leak-guard/repos` exists. It fails closed as before.
 5. **Real gh:** found on PATH skipping any file with the mark, so the wrapper never finds itself. With no `after` hook anywhere, the wrapper replaces itself with gh (`exec`), as before. With one, it runs gh as a child and returns its exit code, standard input and output unchanged. While the child runs, SIGTERM, SIGHUP and SIGINT sent to the wrapper are passed on to gh (a timeout that kills only the process it started would otherwise leave a `gh run watch` polling, and an interrupt sent only to the wrapper would leave gh running), and the `after` hooks then see exit code 128 plus the signal. A terminal's Ctrl-C reaches the wrapper and gh both, so gh gets the interrupt twice.
@@ -47,18 +47,18 @@ Pure functions: the wrapper parses the command line and hands the facts in. A ca
 
 **Read or write.** A call is a read only when it is a listed read command (leak-guard's `READ` table, plus `search`), or a `gh api` GET/HEAD (a method given with `-X`, else POST when any field or `--input` is given), or a GraphQL query known not to be a mutation. Everything else is a write: merge, create, comment, `workflow run`, non-GET `api`, a mutation, and any command or `gh api` call the wrapper could not read, including a GraphQL query that comes from a file or `--input`. A later layer that refuses reads therefore never refuses a call it cannot tell.
 
-**Class.** `<group> <verb>` for a built-in command (`pr view`), the bare group for the groups leak-guard lists without verbs (`search`), `unrecognised` for an alias, an extension or a flag before the group, and `api <METHOD> <path>` for `gh api` with ids and shas in the path as `*` (`api GET repos/o/r/commits/*`) and `api POST graphql`. Never arguments, bodies or tokens.
+**Class.** `<group> <verb>` for a built-in command (`pr view`), the bare group for the groups leak-guard lists without verbs (`search`), `unrecognised` for an alias, an extension or a flag before a group that no work rule judges (`gh -R o/r pr comment 5` is `pr comment`, `gh -X POST api ...` is a bare `api`), and `api <METHOD> <path>` for `gh api` with ids and shas in the path as `*` (`api GET repos/o/r/commits/*`) and `api POST graphql`. Never arguments, bodies or tokens.
 
 ## The layer seam (`gh_layers.py`)
 
-A layer is a module in the lib directory. `LAYERS = ("gh_policy", "gh_rewrite", "gh_budget", "gh_log")` fixes the order, and a name with no file is skipped. `ALWAYS = ("gh_policy", "gh_rewrite")` names the layers that also run when the budget file is off (`gh_policy` has its own switch, below). A layer may define:
+A layer is a module in the lib directory. `LAYERS = ("gh_policy", "gh_comment", "gh_rewrite", "gh_budget", "gh_log")` fixes the order, and a name with no file is skipped. `ALWAYS = ("gh_policy", "gh_comment", "gh_rewrite")` names the layers that also run when the budget file is off (`gh_policy` and `gh_comment` have their own switch, below). A layer may define:
 
 - `before(call)`: change `call.args`, set `call.action` (`pass`, `rewrite`, `refused`, `exempt`) and `call.rewrite`, or `raise Stop(rc, message)` to refuse the call: the message goes to standard error, the wrapper exits `rc`, gh does not run.
 - `after(call)`: runs once, in reverse order, whatever happened: gh's exit, a `Stop`, or a leak-guard block. `call.rc` is set.
 
-`call` carries `args`, `klass`, `bucket`, `write`, `budget_on` (whether the budget file says `on`), `real` (the real gh, for a layer that reads state from GitHub), `parsed` (the flags of a `run watch`, `pr checks`, `pr create`, `pr merge`, `issue create`, `issue close` or `gh api` call as the wrapper read them: `([(long name, value or None)], [positional arguments])`, or `None` for another command or flags it could not read), `id` (the wrapper's pid), `t0`, `action`, `rewrite`, `rc` and a `notes` dict.
+`call` carries `args`, `klass`, `bucket`, `write`, `budget_on` (whether the budget file says `on`), `real` (the real gh, for a layer that reads state from GitHub), `parsed` (the flags of a `run watch`, `pr checks`, `pr create`, `pr merge`, `pr comment`, `pr review`, `pr close`, `pr reopen`, `issue create`, `issue close`, `issue comment`, `issue reopen` or `gh api` call as the wrapper read them: `([(long name, value or None)], [positional arguments])`, or `None` for another command or flags it could not read), `id` (the wrapper's pid), `t0`, `action`, `rewrite`, `rc` and a `notes` dict.
 
-Invariant: **the layers never stop a call by failing.** If the lib cannot be loaded or the classification raises, the wrapper prints `gh-wrapper: the layers could not start (...); the call goes on without them` and runs the call with the leak-guard check only. **A layer's own exception never changes the call either.** It is reported on standard error as `gh-wrapper: layer <name> failed (...); the call goes on`, and the call goes on. Only a `Stop` changes it. A layer that cannot be imported is treated the same way, except one that simply is not there. With the budget file off or missing (the work Mac), a lib that is not installed at all is silent, as it was before the layers existed; a lib that is there and broken still prints the line.
+Invariant: **the layers never stop a call by failing.** If the lib cannot be loaded or the classification raises, the wrapper prints `gh-wrapper: the layers could not start (...); the call goes on without them` and runs the call with the leak-guard check only. **A layer's own exception never changes the call either.** It is reported on standard error as `gh-wrapper: layer <name> failed (...); the call goes on`, and the call goes on. Only a `Stop` changes it. A layer that cannot be imported is treated the same way, except one that simply is not there. `gh_comment` is not skipped in silence: where the policy file says `on`, its missing file is reported too. With the budget file off or missing (the work Mac), a lib that is not installed at all is silent, as it was before the layers existed; a lib that is there and broken still prints the line.
 
 ## The budget guard (`gh_budget.py`)
 
@@ -183,6 +183,45 @@ The body must be given as text or a file (`--body`, `--body-file FILE`): a body 
 
 Tests: `python3 tests/leak-guard/test_gh_policy.py` drives each refusal and each pass-through through the installed layout with a fake real gh; `test_gh_installer.py` checks the policy file per profile.
 
+## The agent-written header (`gh_comment.py`)
+
+An agent's comments go out under the owner's account, so each one starts with the header that says an agent wrote it. The wrapper refuses an agent's GitHub comment text that does not start with this, for any login:
+
+```md
+> [!NOTE]
+> 🤖 Agent-assisted reply for @LOGIN
+
+The comment.
+```
+
+`pr-thread-reply` writes that header, and its posts pass because of their text: no caller has an exemption. The check reads the form only and makes no network call. It has the same switch as the work rules, `~/.config/gh-wrapper/policy`, so it does nothing on the work profile.
+
+**Whose call it is.** A call is an agent's when its harness's own marker is in the environment and not empty: `CLAUDECODE`, `CODEX_THREAD_ID`, `CURSOR_AGENT`, `PI_CODING_AGENT` or `ANTIGRAVITY_AGENT`. A call with no marker passes. A terminal says nothing: Antigravity always has one. This is a strong default, not proof of who wrote the text. A command the owner types inside a harness, or in a tmux server an agent started, counts as the agent's. An agent that runs gh through sudo, systemd or a cleaned environment passes.
+
+| Covered | Not covered |
+|---|---|
+| `gh pr comment`, `gh issue comment`, also `--edit-last` | reads, `--help`, `--delete-last` and other deletions |
+| `gh pr review` with text; a review without text unless it approves | an approval without text, a pending review without any text |
+| the `--comment` of `gh pr close`, `gh pr reopen`, `gh issue close`, `gh issue reopen` | a close or reopening without a note |
+| `gh api`: issue and pull request comments, replies, reviews and their submission, new and edited, over REST and GraphQL | `gh api`: every other write, resolving a thread and the descriptions of issues and pull requests included |
+
+A review needs the header on its main text, also when it has only line comments. In a covered command the text has to be readable before gh runs. Text from standard input, a pipe, an editor or the browser is refused with a request to use a file, and the wrapper never reads standard input itself. A `gh api` call whose flags, or whose GraphQL query, cannot be read is refused too, because nothing says whether it posts a comment: put `api` right after `gh`, and give a query with `-f query='...'` or `-F query=@FILE`.
+
+**The refusal says what to do.** For a new pull request comment or reply it names `pr-thread-reply`. That tool cannot send edits, issue comments, reviews or closing notes, so for those the refusal prints the header, how to read the login (`gh api user --jq .login`) and the flag to give the text with.
+
+**Its own part.** `gh_comment.py` runs after `gh_policy.py` and loads the check, `gh_comment_check.py`, inside the call. When the check fails (an exception, a file that does not parse, a missing file), gh runs after one warning line, and the issue, merge and close rules have already had their say. The header's form and the markers are in `gh_agent_header.py`. `loop_engine_bump.py` and `check-release-pins.py` use that file too, so their closing notes carry the header when an agent runs them and are unchanged in CI. The close rule above judges those notes first, and the header does not change its answer.
+
+**Not covered:** T3's own comment tools, which are not shell commands; the real gh by its full path, and `curl`; a gh alias or extension; the message of a dismissed review; comments on commits, discussions and deployments. The check does not know whether the owner approved the text.
+
+**Log.** Every covered call is one line in `policy.jsonl` with `rule` `agent-header`: `outcome` (`allowed`, `refused`, or `failed` when the check broke and gh ran), `reason`, and `marker` (whether a harness marker was present; null when that could not be read), next to the fields above. Reasons: `header` and `no-marker` for an allowed call; `no-header`, `unreadable-text` and `unreadable-call` for a refused one; the exception's type for a failure. Never the text. The log cannot show that an agent's call was missed, so look into a reported miss and add its marker.
+
+- Refusals of the last seven days, by caller and reason: `jq -r 'select(.rule=="agent-header" and .outcome=="refused" and (.utc|fromdate) > (now-604800)) | "\(.who) \(.class) \(.reason)"' ~/.local/state/gh-wrapper/policy.jsonl | sort | uniq -c`
+- Failures of the check (should be none): `jq -r 'select(.rule=="agent-header" and .outcome=="failed") | "\(.utc) \(.reason)"' ~/.local/state/gh-wrapper/policy.jsonl`
+
+**Turn it off** when it refuses any post by the merge tools, or when three refusals in a week leave an agent with no way to post. `echo off > ~/.config/gh-wrapper/policy` turns it off at once, together with the work rules above.
+
+Tests: `python3 tests/leak-guard/test_gh_comment.py`.
+
 ## Profiles
 
 | Profile | Gets |
@@ -194,7 +233,7 @@ Tests: `python3 tests/leak-guard/test_gh_policy.py` drives each refusal and each
 
 ## Tests
 
-`python3 -m unittest discover -s tests/leak-guard`: `test_gh_budget.py` drives the budget guard through the installed layout with a fake real gh that answers `api rate_limit` from the environment; `test_gh_layers.py` drives the classification, the exempt set and the seam through the installed layout (`bin/gh` next to `lib/`) with a fake real gh and fake layer modules; `test_gh_log.py` the call log's record and file through the installed wrapper; `test_gh_rewrite.py` the rewrite layer (below); `test_gh_installer.py` runs the real template; `test_gh_path.py` the shells; `test_gh_wrapper.py` the leak-guard checks, unchanged.
+`python3 -m unittest discover -s tests/leak-guard`: `test_gh_budget.py` drives the budget guard through the installed layout with a fake real gh that answers `api rate_limit` from the environment; `test_gh_layers.py` drives the classification, the exempt set and the seam through the installed layout (`bin/gh` next to `lib/`) with a fake real gh and fake layer modules; `test_gh_log.py` the call log's record and file through the installed wrapper; `test_gh_rewrite.py` the rewrite layer (below); `test_gh_comment.py` the agent-written header; `test_gh_installer.py` runs the real template; `test_gh_path.py` the shells; `test_gh_wrapper.py` the leak-guard checks, unchanged.
 
 ## Cheaper by default (`gh_rewrite.py`)
 

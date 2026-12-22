@@ -1,0 +1,407 @@
+"""The gh wrapper refuses an agent's GitHub comment without the agent-written header (gh_comment.py, gh_comment_check.py, gh_agent_header.py). docs/gh-wrapper.md.
+
+Each call goes through the installed layout (bin/gh next to lib/) as a caller's does, with a fake real gh that records what reaches it. Every test says itself whether a
+harness marker is set: WrapperBase.env drops all of them, so the answers are the same in CI, on kgate and in an agent's shell.
+    python3 tests/leak-guard/test_gh_comment.py
+"""
+import json
+import os
+import sys
+import unittest
+
+from test_gh_wrapper import HARNESS_MARKERS, LIB, ROOT, WrapperBase
+
+sys.path.insert(0, str(LIB))
+import gh_agent_header as H      # noqa: E402
+import gh_comment_check as K      # noqa: E402
+
+HEAD = "> [!NOTE]\n> 🤖 Agent-assisted reply for @octo-login\n\n"
+GOOD, BARE = HEAD + "Fixed in the last push.", "Fixed in the last push. SECRETWORD"
+AGENT = {"CLAUDECODE": "1"}
+TOOL, HAND = "pr-thread-reply --repo", "> 🤖 Agent-assisted reply for @LOGIN"
+ISSUE_COMMENTS = "repos/o/r/issues/5/comments"
+
+
+def mutation(name, fields='body: "%s"', args=None):
+    return "mutation { x: %s(input: {%s}) { clientMutationId } }" % (name, args if args is not None else 'subjectId: "I", ' + fields)
+
+
+class Comments(WrapperBase):
+    def setUp(self):
+        super().setUp()
+        self.switch("on")
+
+    def switch(self, value):
+        d = self.home / ".config" / "gh-wrapper"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "policy").write_text(value + "\n")
+
+    def run_gh(self, *args, env=AGENT, **kw):
+        self.reset()
+        return self.gh(*args, cwd=self.other_cwd, env=env, **kw)
+
+    def body(self, text):
+        return self.file("text-%d" % len(list(self.files.iterdir())), text)
+
+    def doc(self, value):
+        return self.body(json.dumps(value))
+
+    def refused(self, done, *says):
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertEqual(self.real_calls(), [], "the real gh ran")
+        self.assertIn("gh-wrapper: refused `gh ", done.stderr)
+        for text in says:
+            self.assertIn(text, done.stderr)
+        self.assertNotIn("SECRETWORD", done.stderr)
+
+    def passed(self, done, args):
+        self.assertEqual((done.returncode, done.stderr), (0, "real gh err\n"))
+        self.assertEqual([c["argv"] for c in self.real_calls()], [list(args)])
+
+    def policy_log(self):
+        path = self.home / ".local" / "state" / "gh-wrapper" / "policy.jsonl"
+        return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+
+    def last(self):
+        r = self.policy_log()[-1]
+        return r["rule"], r["outcome"], r["reason"], r["marker"]
+
+
+class CommandLine(Comments):
+    def test_an_agents_comment_without_the_header_is_refused_and_with_it_reaches_gh(self):
+        self.refused(self.run_gh("pr", "comment", "5", "--body", BARE), TOOL)
+        for args in (["pr", "comment", "5", "--body", GOOD], ["pr", "comment", "5", "--body-file", self.body(GOOD)]):
+            self.passed(self.run_gh(*args), args)
+
+    def test_every_command_that_sends_a_comment_is_judged_and_the_refusal_names_the_way_to_send_it(self):
+        for args, says in ((["pr", "comment", "5"], (TOOL,)), (["issue", "comment", "5"], (HAND, "--body-file FILE")),
+                           (["pr", "comment", "5", "--edit-last"], (HAND, "--body-file FILE")), (["pr", "review", "5", "--comment"], (HAND, "--body-file FILE")),
+                           (["pr", "review", "5", "-r"], (HAND,)), (["pr", "review", "5", "--approve"], (HAND,)), (["-R", "o/r", "pr", "comment", "5"], (TOOL,)),
+                           (["pr", "-R", "o/r", "comment", "5"], (TOOL,))):
+            for flag, bare, good in (("--body", BARE, GOOD), ("-F", self.body(BARE), self.body(GOOD))):
+                with self.subTest(args=args, flag=flag):
+                    self.refused(self.run_gh(*args, flag, bare), "does not start with the agent-written header", *says)
+                    self.passed(self.run_gh(*args, flag, good), [*args, flag, good])
+
+    def test_closing_and_reopening_notes_need_the_header_and_a_close_without_a_note_passes(self):
+        for args in (["pr", "close", "5"], ["pr", "reopen", "5"], ["issue", "reopen", "5"], ["issue", "close", "5", "--reason", "not planned"]):
+            with self.subTest(args):
+                self.refused(self.run_gh(*args, "--comment", BARE), HAND, '--comment "$(cat FILE)"', "gh api user --jq .login")
+                self.passed(self.run_gh(*args, "-c", GOOD), [*args, "-c", GOOD])
+        for args in (["pr", "close", "5"], ["issue", "reopen", "5"], ["pr", "close", "5", "--comment", ""]):
+            with self.subTest(args):
+                self.passed(self.run_gh(*args), args)
+
+    def test_the_close_rule_still_decides_first_and_the_header_does_not_open_it(self):
+        for text in (BARE, GOOD):
+            done = self.run_gh("issue", "close", "5", "--comment", text)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("an issue closes only with a merged pull request linked to it", done.stderr)
+            self.assertNotIn("header", done.stderr)
+
+    def test_reads_help_deletions_and_an_approval_without_text_pass_and_are_not_logged(self):
+        for args in (["pr", "view", "5", "--comments"], ["pr", "comment", "--help"], ["pr", "comment", "5", "--delete-last", "--yes"], ["pr", "review", "5", "--approve"],
+                     ["pr", "review", "5", "-a", "--body", " "], ["pr", "edit", "5", "--add-label", "x"], ["issue", "edit", "5", "--body", BARE],
+                     ["pr", "ready", "5"], ["api", "-X", "DELETE", "repos/o/r/issues/comments/7"], ["api", ISSUE_COMMENTS], ["api", "--help"],
+                     ["api", "-X", "GET", ISSUE_COMMENTS, "-f", "per_page=5"]):
+            with self.subTest(args):
+                self.passed(self.run_gh(*args), args)
+        self.assertEqual(self.policy_log(), [])
+
+    def test_text_the_wrapper_cannot_read_is_refused_and_standard_input_is_left_alone(self):
+        fifo = str(self.files / "fifo")
+        os.mkfifo(fifo)      # opening it would hang: nothing writes to it
+        for args, says in ((["pr", "comment", "5", "--body-file", "-"], "standard input or a pipe"), (["issue", "comment", "5", "-F", "/dev/stdin"], "standard input or a pipe"),
+                           (["pr", "review", "5", "-c", "-F", fifo], "standard input or a pipe"), (["pr", "comment", "5"], "has no text"),
+                           (["pr", "comment", "5", "--editor"], "editor or the browser"), (["issue", "comment", "5", "--web"], "editor or the browser"),
+                           (["pr", "review", "5"], "has no text"), (["pr", "comment", "5", "--attach", "x.png"], "has no text"),
+                           (["pr", "comment", "5", "--body-file", str(self.files / "gone")], "No such file"),
+                           (["pr", "comment", "5", "--frobnicate", "--body", GOOD], "not in the wrapper's table"),
+                           (["api", ISSUE_COMMENTS, "-F", "body=@-"], "standard input or a pipe"), (["api", ISSUE_COMMENTS, "--input", "-"], "standard input or a pipe"),
+                           (["api", ISSUE_COMMENTS, "--input", fifo], "standard input or a pipe"), (["api", ISSUE_COMMENTS, "--input", self.body("body=x")], "not a JSON object")):
+            with self.subTest(args):
+                self.refused(self.run_gh(*args, stdin=GOOD, timeout=20), says, "FILE")
+        source = (LIB / "gh_comment_check.py").read_text() + (LIB / "gh_comment.py").read_text() + (LIB / "gh_agent_header.py").read_text()
+        self.assertNotIn("sys.stdin", source)
+
+    def test_a_repeated_body_flag_cannot_hide_text_without_the_header(self):
+        for values in ((GOOD, BARE), (BARE, GOOD)):
+            with self.subTest(values):
+                self.refused(self.run_gh("pr", "comment", "5", "--body", values[0], "--body", values[1]))
+
+
+class Rest(Comments):
+    def test_every_comment_endpoint_is_judged_in_every_form_of_the_path(self):
+        for path, says in ((ISSUE_COMMENTS, TOOL), ("/repos/o/r/issues/5/comments", HAND), ("https://api.github.com/repos/o/r/issues/5/comments", HAND),
+                           ("HTTPS://api.github.com/repos/o/r/issues/5/comments", HAND), ("https://ghe.test/api/v3/repos/o/r/issues/5/comments", HAND),
+                           ("repos/{owner}/{repo}/issues/5/comments", HAND), ("repos/o/r/issues/5/comments?per_page=1", HAND), ("repos/o/r/issues/5/comments/", HAND),
+                           ("repositories/77/issues/5/comments", HAND), ("repos/o/r/issues%2F5/comments", HAND), ("repos/o/r/pulls/../issues/5/comments", HAND),
+                           ("repos/o/r/pulls/5/comments", TOOL), ("repos/o/r/pulls/5/comments/7/replies", TOOL)):
+            with self.subTest(path):
+                self.refused(self.run_gh("api", path, "-f", "body=" + BARE), says)      # the POST is implied by the field
+                done = self.run_gh("api", path, "-f", "body=" + GOOD)
+                if path.startswith("repositories/"):      # the leak guard of this fixture blocks a repository it cannot name; this check has let it go
+                    self.assertIn("leak-guard gh: BLOCKED", done.stderr)
+                else:
+                    self.passed(done, ["api", path, "-f", "body=" + GOOD])
+
+    def test_an_edit_is_judged_and_the_refusal_gives_the_header_and_not_the_reply_tool(self):
+        for path in ("repos/o/r/issues/comments/7", "repos/o/r/pulls/comments/7", "repos/o/r/pulls/5/reviews/7"):
+            for method in ("PATCH", "put"):
+                with self.subTest(path=path, method=method):
+                    done = self.run_gh("api", "-X", method, path, "-f", "body=" + BARE)
+                    self.refused(done, HAND, "-F body=@FILE")
+                    self.assertNotIn(TOOL, done.stderr)
+                    self.assertEqual(self.run_gh("api", "-X", method, path, "-f", "body=" + GOOD).returncode, 0)
+
+    def test_the_text_is_read_from_every_place_a_call_can_give_it(self):
+        for make in (lambda t: ["-F", "body=" + t], lambda t: ["-F", "body=@" + self.body(t)], lambda t: ["--raw-field=body=" + t],
+                     lambda t: ["--input", self.doc({"body": t})], lambda t: ["-X", "POST", "--input=" + self.doc({"body": t, "in_reply_to": 3})]):
+            with self.subTest(make(GOOD)):
+                self.refused(self.run_gh("api", ISSUE_COMMENTS, *make(BARE)))
+                args = ["api", ISSUE_COMMENTS, *make(GOOD)]
+                self.passed(self.run_gh(*args), args)
+        self.refused(self.run_gh("api", ISSUE_COMMENTS, "-f", "body=@" + self.body(GOOD)))      # -f sends the words `@/path`, not the file
+        self.refused(self.run_gh("api", ISSUE_COMMENTS, "--input", self.doc({"body": GOOD}), "-f", "body=" + BARE))
+        self.refused(self.run_gh("api", ISSUE_COMMENTS + "?body=hello", "--input", self.doc({"body": GOOD})))
+        self.refused(self.run_gh("api", ISSUE_COMMENTS, "-f", "text=" + GOOD), "names no `body`")
+
+    def test_a_review_needs_the_header_on_its_main_text_also_with_only_line_comments(self):
+        path = "repos/o/r/pulls/5/reviews"
+        line = [{"path": "a", "line": 1, "body": "nit"}]
+        for doc in ({"event": "COMMENT", "body": BARE}, {"event": "COMMENT", "comments": line}, {"event": "APPROVE", "comments": line}, {"comments": line},
+                    {"event": "APPROVE", "body": BARE}, {"event": "REQUEST_CHANGES"}, {"event": "COMMENT", "body": "", "comments": line}):
+            with self.subTest(doc):
+                self.refused(self.run_gh("api", path, "--input", self.doc(doc)), HAND)
+        for doc in ({"event": "COMMENT", "body": GOOD, "comments": line}, {"event": "APPROVE"}, {"event": "APPROVE", "body": GOOD}, {"event": "APPROVE", "comments": []}):
+            with self.subTest(doc):
+                self.assertEqual(self.run_gh("api", path, "--input", self.doc(doc)).returncode, 0)
+        self.refused(self.run_gh("api", path, "-f", "event=COMMENT", "-f", "comments[][path]=a", "-f", "comments[][body]=nit"), "no main text")
+        self.refused(self.run_gh("api", path + "/7/events", "-f", "event=COMMENT"), "no main text")
+        self.assertEqual(self.run_gh("api", path + "/7/events", "-f", "event=APPROVE").returncode, 0)
+
+    def test_other_writes_pass_whatever_their_text_and_descriptions_are_not_comments(self):
+        for args in (["repos/o/r/issues/5", "-X", "PATCH", "-f", "body=" + BARE], ["repos/o/r/issues", "-f", "title=t", "-f", "body=" + BARE],
+                     ["repos/o/r/pulls/5", "-X", "PATCH", "-f", "title=t"], ["repos/o/r/issues/5/labels", "-f", "labels[]=x"], ["repos/o/r/statuses/abc1234", "--input", "-"],
+                     ["repos/o/r/issues/comments/7/reactions", "-f", "content=+1"], ["repos/o/r/contents/a%20b", "-X", "PUT", "-F", "content=@-"]):
+            with self.subTest(args):
+                self.passed(self.run_gh("api", *args), ["api", *args])
+        self.assertEqual(self.policy_log(), [])
+
+    def test_a_call_whose_method_or_path_cannot_be_told_is_refused(self):
+        for args in (["api", ISSUE_COMMENTS, "--frobnicate"], ["-X", "POST", "api", ISSUE_COMMENTS, "-f", "body=" + GOOD], ["--method=POST", "api", ISSUE_COMMENTS],
+                     ["api", ISSUE_COMMENTS, "-f"]):
+            with self.subTest(args):
+                self.refused(self.run_gh(*args), "method and path cannot be told", "Put `api` right after `gh`")
+                self.assertEqual(self.last(), ("agent-header", "refused", "unreadable-call", True))
+                self.passed(self.run_gh(*args, env={}), args)
+        for args in (["--help", "api", ISSUE_COMMENTS], ["-i", "api", "x"]):      # gh shows help; here `api` is the value of -i for gh, as it is for -X
+            with self.subTest(args):
+                self.assertEqual(self.run_gh(*args, env={}).returncode, 0)
+
+
+class GraphQL(Comments):
+    def graphql(self, query, *more):
+        return ["api", "graphql", "-f", "query=" + query, *more]
+
+    def test_every_comment_mutation_is_judged_inline_and_through_its_variables(self):
+        for name, says in (("addComment", TOOL), ("updateIssueComment", HAND), ("addPullRequestReviewComment", TOOL), ("addPullRequestReviewThread", TOOL),
+                           ("addPullRequestReviewThreadReply", TOOL), ("updatePullRequestReviewComment", HAND), ("updatePullRequestReview", HAND),
+                           ("addPullRequestReview", HAND), ("submitPullRequestReview", HAND)):
+            whole = "mutation($input: X!) { %s(input: $input) { clientMutationId } }" % name
+            for make in (lambda t: self.graphql(mutation(name, "body: %s" % json.dumps(t))),
+                         lambda t: self.graphql(mutation(name, "body: $b"), "-f", "b=" + t),
+                         lambda t: self.graphql(mutation(name, "body: $b"), "-F", "b=@" + self.body(t)),
+                         lambda t: self.graphql(whole, "-f", "input[subjectId]=I", "-F", "input[body]=@" + self.body(t)),
+                         lambda t: ["api", "graphql", "--input", self.doc({"query": whole, "variables": {"input": {"body": t}}})],
+                         lambda t: ["api", "https://api.github.com/graphql", "--input", self.doc({"query": mutation(name, "body: $b"), "variables": {"b": t}})]):
+                with self.subTest(name=name, args=make("T")):
+                    self.refused(self.run_gh(*make(BARE)), says)
+                    self.assertEqual(self.run_gh(*make(GOOD)).returncode, 0)
+                    self.assertEqual(len(self.real_calls()), 1)
+
+    def test_reads_and_mutations_that_send_no_comment_pass(self):
+        for query in ("{ viewer { login } }", "query mutation { viewer { login } }", 'query { search(query: "mutation addComment") { issueCount } }',
+                      "# a mutation\nquery { viewer { login } }", 'mutation { resolveReviewThread(input: {threadId: "T"}) { thread { isResolved } } }',
+                      'mutation { deleteIssueComment(input: {id: "C"}) { clientMutationId } }',
+                      'mutation { addPullRequestReview(input: {pullRequestId: "P", event: APPROVE}) { clientMutationId } }'):
+            with self.subTest(query):
+                args = self.graphql(query)
+                self.passed(self.run_gh(*args), args)
+        self.assertEqual(self.policy_log(), [])
+
+    def test_a_query_file_is_read_and_an_operation_that_cannot_be_told_is_refused(self):
+        args = ["api", "graphql", "-F", "query=@" + self.body("query { viewer { login } }")]
+        self.passed(self.run_gh(*args), args)
+        self.refused(self.run_gh("api", "graphql", "-F", "query=@" + self.body(mutation("addComment", 'body: "x"'))), TOOL)
+        for args in (["-F", "query=@-"], ["--input", "-"], ["-F", "n=5"], self.graphql("fragment F on Mutation { addComment(input: $i) { id } } mutation { ...F }")[2:],
+                     self.graphql("mutation { addComment(input: {body: ")[2:]):
+            with self.subTest(args):
+                self.refused(self.run_gh("api", "graphql", *args, stdin="{}"), "GraphQL operation cannot be told")
+                self.assertEqual(self.last(), ("agent-header", "refused", "unreadable-call", True))
+
+    def test_text_the_query_does_not_show_is_refused(self):
+        for args in (self.graphql(mutation("addComment", "body: $b")), self.graphql(mutation("addComment", 'body: """%s"""' % GOOD)),
+                     self.graphql(mutation("addComment", args="")), self.graphql("mutation { addComment { id } }")):
+            with self.subTest(args):
+                self.refused(self.run_gh(*args), "-F body=@FILE")
+
+    def test_every_mutation_of_a_document_counts(self):
+        query = 'mutation A { a: resolveReviewThread(input: {threadId: "T"}) @include(if: true) { thread { id } } b: addComment(input: {subjectId: "I", body: "%s"}) { id } }' % "bare"
+        self.refused(self.run_gh(*self.graphql(query)))
+        self.refused(self.run_gh(*self.graphql("query Q($a: [ID!] = [1]) { viewer { login } } " + mutation("addComment", 'body: "bare"'))))
+
+    def test_the_mutation_reader_agrees_with_the_bash_hooks(self):
+        """gh_surface.mutation_fields reads the same documents for the Bash hook. Two readers, since each is installed without the other, so one table holds them together."""
+        sys.path.insert(0, str(ROOT / "dot_local/share/agent-harness/hooks"))
+        self.addCleanup(sys.path.remove, str(ROOT / "dot_local/share/agent-harness/hooks"))
+        from gh_surface import GRAPHQL as TABLE, mutation_fields
+        for query in ("{ a }", "query Q { a(x: 1) { b } }", mutation("addComment"), "mutation M($a: [ID!]! = [\"x\"], $b: I = {c: 1}) @d(e: 1) { a(input: $a) { b } c d: e @f { g } }",
+                      "mutation { ...F }", "mutation { a", 'mutation { a(b: "}{ mutation") { c } }', "subscription { a } mutation { b }", "fragment F on X { a } mutation { b }"):
+            with self.subTest(query):
+                try:
+                    ours = [name for name, _ in K.Reader(query).mutation_fields()]
+                except ValueError:
+                    ours = None
+                self.assertEqual(ours, mutation_fields(query))
+        comments = {name for name, row in TABLE.items() if "comment" in {str(e).lower() for e in row[0]}}
+        self.assertTrue(comments)
+        self.assertLessEqual(comments, set(K.MUTATIONS))
+
+
+class Marker(Comments):
+    def test_each_harness_marker_makes_the_call_an_agents_and_no_marker_or_an_empty_one_does_not(self):
+        self.assertEqual(H.MARKERS, HARNESS_MARKERS)
+        args = ["pr", "comment", "5", "--body", BARE]
+        for name in H.MARKERS:
+            with self.subTest(name):
+                self.refused(self.run_gh(*args, env={name: "x"}))
+                self.passed(self.run_gh(*args, env={name: ""}), args)
+        self.passed(self.run_gh(*args, env={}), args)
+        self.passed(self.run_gh(*args, env={"T3CODE_THREAD_ID": "t", "AI_AGENT": "1"}), args)
+
+    def test_a_terminal_changes_nothing(self):
+        env = self.env
+        self.env = lambda extra=None: env({**(extra or {}), **AGENT})
+        self.addCleanup(setattr, self, "env", env)
+        done = self.gh_tty("pr", "comment", "5", "--body", BARE, cwd=self.other_cwd)
+        self.assertEqual((done.returncode, self.real_calls()), (1, []), done.stderr)
+
+    def test_no_caller_name_excuses_text_without_the_header(self):
+        self.refused(self.run_gh("api", ISSUE_COMMENTS, "-f", "body=" + BARE, env={**AGENT, "GH_CALLER": "pr-thread-reply", "GH_URGENT": "1"}))
+
+
+class Header(unittest.TestCase):
+    def test_the_form_pr_thread_reply_writes_and_nothing_less(self):
+        note, line = "> [!NOTE]\n", "> 🤖 Agent-assisted reply for @%s\n"
+        for login in ("octo-login", "a", "my.app[bot]", "x_y"):
+            self.assertTrue(H.starts_with_header(note + line % login + "\ntext"), login)
+        for text in (GOOD.replace("\n", "\r\n"), HEAD, HEAD.rstrip("\n"), H.HEADER % "me" + "\n\ntext"):
+            self.assertTrue(H.starts_with_header(text), repr(text))
+        for text in ("", "text\n\n" + HEAD, "\n" + GOOD, " " + GOOD, note + "\ntext", line % "a" + "\ntext", note + line % "" + "\ntext", note + line % "a b" + "\ntext",
+                     note + line % "a" + "text", note.lower() + line % "a" + "\ntext", GOOD.replace("🤖 ", ""), GOOD.replace("reply", "note")):
+            self.assertFalse(H.starts_with_header(text), repr(text))
+
+    def test_a_note_gets_the_header_only_for_an_agent_and_only_then_asks_for_the_login(self):
+        self.assertEqual(H.note("text", {}, login=lambda: self.fail("asked for the login")), "text")
+        noted = H.note("text", AGENT, login=lambda: "me")
+        self.assertEqual(noted, "> [!NOTE]\n> 🤖 Agent-assisted reply for @me\n\ntext")
+        self.assertTrue(H.starts_with_header(noted))
+
+
+class Faults(Comments):
+    """A check that breaks never stops gh, never opens the older rules, and says so once on standard error and once in policy.jsonl."""
+    BREAKS = {"an exception": ("gh_comment_check.py", "def before(call, rule):\n    raise RuntimeError('broken SECRETWORD')\n", "RuntimeError"),
+              "a file that does not parse": ("gh_comment_check.py", "def before(:\n", "SyntaxError"), "a missing file": ("gh_comment_check.py", None, "ModuleNotFoundError"),
+              "a missing header file": ("gh_agent_header.py", None, "ModuleNotFoundError"),
+              "an entry layer that does not parse": ("gh_comment.py", "def before(:\n", "SyntaxError"), "a missing entry layer": ("gh_comment.py", None, "ModuleNotFoundError")}
+
+    def broken(self, what):
+        name, source, error = self.BREAKS[what]
+        path = self.tmp / "lib" / name
+        whole = path.read_text()
+        self.addCleanup(path.write_text, whole)
+        path.unlink() if source is None else path.write_text(source)
+        return lambda: path.write_text(whole), error
+
+    def test_ordinary_calls_still_run_with_one_warning_line_and_one_log_line(self):
+        for what in self.BREAKS:
+            restore, error = self.broken(what)
+            for args in (["pr", "comment", "5", "--body", BARE], ["pr", "list"], ["api", "rate_limit"], ["pr", "merge", "5", "--squash"]):
+                with self.subTest(what=what, args=args):
+                    before = len(self.policy_log())
+                    done = self.run_gh(*args)
+                    self.assertEqual((done.returncode, done.stdout), (0, "real gh out\n"), done.stderr)
+                    self.assertEqual([c["argv"] for c in self.real_calls()], [args])
+                    warned = [l for l in done.stderr.splitlines() if l != "real gh err"]
+                    self.assertEqual(len(warned), 1, warned)
+                    self.assertRegex(warned[0], r"^gh-wrapper: layer gh_comment failed \(%s: .*\); the call goes on$" % error)
+                    new = self.policy_log()[before:]
+                    self.assertEqual([(r["rule"], r["outcome"], r["reason"]) for r in new], [("agent-header", "failed", error)])
+                    self.assertNotIn("SECRETWORD", json.dumps(new))
+            restore()
+
+    def test_the_older_rules_still_refuse(self):
+        for what in self.BREAKS:
+            restore, _ = self.broken(what)
+            for args, says in ((["issue", "close", "5", "--comment", BARE], "an issue closes only with a merged pull request"), (["pr", "merge", "5", "--merge"], "merges are squash only"),
+                               (["issue", "create", "--title", "t", "--body", "bare"], "the issue body has no"), (["pr", "create", "--title", "t", "--body", "x"], "not linked to an issue")):
+                with self.subTest(what=what, args=args):
+                    done = self.run_gh(*args)
+                    self.assertEqual(done.returncode, 1, done.stderr)
+                    self.assertIn(says, done.stderr)
+                    self.assertEqual([c["argv"] for c in self.real_calls() if c["argv"][1] != "view"], [])
+            restore()
+
+    def test_a_log_that_cannot_be_written_changes_no_answer(self):
+        state = self.home / ".local" / "state"
+        state.mkdir(parents=True)
+        (state / "gh-wrapper").write_text("a file where the folder goes")
+        self.refused(self.run_gh("pr", "comment", "5", "--body", BARE))
+        self.assertEqual(self.run_gh("pr", "comment", "5", "--body", GOOD).returncode, 0)
+
+
+class Switch(Comments):
+    def test_with_the_policy_off_or_missing_as_on_the_work_profile_nothing_is_refused_said_or_logged(self):
+        calls = (["pr", "comment", "5", "--body", BARE], ["issue", "comment", "5", "--body-file", "-"], ["pr", "review", "5", "--comment", "--body", BARE],
+                 ["pr", "close", "5", "--comment", BARE], ["issue", "close", "5", "--comment", BARE], ["api", ISSUE_COMMENTS, "-f", "body=" + BARE],
+                 ["api", "graphql", "--input", "-"], ["-X", "POST", "api", ISSUE_COMMENTS])
+        sent = '{"query": "{ viewer { login } }"}'
+        for setting in ("off", None):
+            self.switch("off") if setting else (self.home / ".config" / "gh-wrapper" / "policy").unlink()
+            for budget in ("off", "on"):
+                (self.home / ".config" / "gh-wrapper" / "budget").write_text(budget + "\n")
+                for args in calls:
+                    with self.subTest(setting=setting, budget=budget, args=args):
+                        done = self.run_gh(*args, env={**AGENT, "GH_URGENT": "1"}, stdin=sent)
+                        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "real gh out\n", "real gh err\n"))
+                        self.assertEqual([(c["argv"], c["stdin"]) for c in self.real_calls()], [(args, sent)])
+        for name in ("gh_comment.py", "gh_comment_check.py"):      # nor does a lost file say anything there
+            (self.tmp / "lib" / name).unlink()
+            self.passed(self.run_gh(*calls[0], env=AGENT), calls[0])
+        self.assertEqual(self.policy_log(), [])
+
+
+class Log(Comments):
+    def test_every_covered_call_is_one_line_with_its_outcome_reason_and_marker_and_never_the_text(self):
+        path = self.body(BARE)
+        for args, env, want in ((["pr", "comment", "5", "--body", BARE], AGENT, ("refused", "no-header", True)), (["pr", "comment", "5", "--body", GOOD], AGENT, ("allowed", "header", True)),
+                                (["pr", "comment", "5", "--body", BARE], {}, ("allowed", "no-marker", False)), (["pr", "comment", "5", "--body", GOOD], {}, ("allowed", "header", False)),
+                                (["pr", "comment", "5", "-F", "-"], AGENT, ("refused", "unreadable-text", True)), (["pr", "comment", "5", "-F", "-"], {}, ("allowed", "no-marker", False)),
+                                (["api", "graphql", "-F", "query=@-"], AGENT, ("refused", "unreadable-call", True)), (["pr", "close", "5", "-c", BARE], AGENT, ("refused", "no-header", True)),
+                                (["api", ISSUE_COMMENTS, "-F", "body=@" + path], AGENT, ("refused", "no-header", True))):
+            with self.subTest(args=args, env=env):
+                before = len(self.policy_log())
+                self.run_gh(*args, env=dict(env, GH_CALLER="who-test"))
+                (line,) = self.policy_log()[before:]
+                self.assertEqual((line["rule"], line["outcome"], line["reason"], line["marker"]), ("agent-header",) + want)
+                self.assertEqual((line["who"], line["kind"], line["pr"]), ("who-test", None, None))
+                self.assertRegex(line["utc"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+                self.assertEqual(set(line), {"utc", "rule", "outcome", "class", "kind", "pr", "who", "reason", "marker"})
+        text = (self.home / ".local/state/gh-wrapper/policy.jsonl").read_text()
+        for private in ("SECRETWORD", "Fixed in", "octo-login", str(self.files)):
+            self.assertNotIn(private, text)
+
+
+if __name__ == "__main__":
+    unittest.main()

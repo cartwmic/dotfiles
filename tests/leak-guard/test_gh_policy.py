@@ -389,7 +389,7 @@ class Policy(WrapperBase):
         self.refused(self.close("Landed in #8 and #10", prs), self.CITES)
         self.assertEqual([r[2] for r in self.pr_reads()], ["8", "10"])
         done = self.allow_close("Landed in #9", prs)
-        log = [r for r in self.policy_log() if r["outcome"] == "allowed"]
+        log = [r for r in self.policy_log() if r["rule"] == "close-rule" and r["outcome"] == "allowed"]
         self.assertEqual((log[-1]["rule"], log[-1]["kind"], log[-1]["pr"]), ("close-rule", "cited-merged-pr", "someone/other#9"))
         self.assertEqual(done.stdout, "real gh out\n")
 
@@ -510,7 +510,7 @@ class Policy(WrapperBase):
         env["FAKE_CLOSED_BY"] = "{}"
         self.run_gh("issue", "close", "5", "--reason", "completed", "--comment", "Landed in #9 secret 4242", env=env)
         self.run_gh("issue", "close", "5", "--reason", "completed", "--comment", "Landed in #8 secret 4242", env=env)
-        log = self.policy_log()
+        log = [r for r in self.policy_log() if r["rule"] != "agent-header"]      # a closing note is also one line of the header rule (test_gh_comment.py)
         self.assertEqual([(r["rule"], r["outcome"], r["kind"], r["pr"]) for r in log], [("close-rule", "allowed", "not-planned", None), ("close-rule", "allowed", "linked-pr", None),
                                                                                      ("close-rule", "allowed", "cited-merged-pr", "someone/other#9"), ("close-rule", "refused", None, None)])
         self.assertNotIn("secret", (self.home / ".local" / "state" / "gh-wrapper" / "policy.jsonl").read_text())

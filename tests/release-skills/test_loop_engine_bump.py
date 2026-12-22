@@ -38,6 +38,7 @@ README = ROOT / "dot_local/share/agent-harness/README.md"
 SKILLS_SRC = "dot_local/share/agent-harness/canonical/skills"
 SKILLS_DEST = ".local/share/agent-harness/canonical/skills"
 TOOLS = ("loop-engine", "lean-change", "policy-document", "bookends-check")
+HEADER_TOOL = "scripts/gh-wrapper-lib/gh_agent_header.py"
 
 PR_GH = r'''import subprocess
 state.setdefault("calls", []).append(args)
@@ -48,6 +49,9 @@ with open(os.environ["FAKE_CALL_LOG"], "a") as call_log:  # one ordered log shar
     call_log.write(" ".join(["gh"] + args) + "\n")
 with open(os.environ["FAKE_GH_ENV_LOG"], "a") as env_log:  # what each gh call's environment said: the urgency test reads it
     env_log.write(json.dumps({"args": args, "urgent": os.environ.get("GH_URGENT"), "caller": os.environ.get("GH_CALLER")}) + "\n")
+if args == ["api", "user", "--jq", ".login"]:
+    print("octo-login")
+    sys.exit(0)
 if args[0] in ("issue", "label"):
     issues = state.setdefault("issues", [])
     if args[1] != "list" and args[0] == "issue" and state.get("issue_writes_fail"):
@@ -291,7 +295,7 @@ class BumpTests(Fixture):
 
     def world_key(self, profile, extra, container, unrelated_pending, real_importer=False):
         """Everything a world is built from: the arguments, the seed, the fakes on PATH, the copied tools, the git identity and the gate settings."""
-        tools = [(ROOT / "dot_local/user_scripts" / n).read_bytes() for n in ("executable_import_release_skills.py", "executable_apply_harness_config.sh")]
+        tools = [(ROOT / n).read_bytes() for n in ("dot_local/user_scripts/executable_import_release_skills.py", "dot_local/user_scripts/executable_apply_harness_config.sh", HEADER_TOOL)]
         return json.dumps([profile, extra, container, unrelated_pending, real_importer, self.seed, self.git_env, self.refuse, self.settings_out, self.settings_exit,
                            tree_digest(self.bin), hashlib.sha256(b"\0".join(tools)).hexdigest()], sort_keys=True)
 
@@ -327,6 +331,8 @@ class BumpTests(Fixture):
         tools = self.checkout / "dot_local/user_scripts"
         tools.mkdir(parents=True, exist_ok=True)
         shutil.copy(ROOT / "dot_local/user_scripts/executable_apply_harness_config.sh", tools / "executable_apply_harness_config.sh")
+        (self.checkout / HEADER_TOOL).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / HEADER_TOOL, self.checkout / HEADER_TOOL)
         # The made-up bundles of GOOD_TREE are imported by a copy of the importer that switches them on; the real one imports none (real_importer).
         (tools / "executable_import_release_skills.py").write_text((ROOT / "dot_local/user_scripts/executable_import_release_skills.py").read_text() if real_importer else importer_text())
         self.sh("git", "-C", self.checkout, "add", "-A")
@@ -793,6 +799,14 @@ class BumpTests(Fixture):
         self.assertEqual(retitled["title"], "Repo settings: cartwmic/loop-engine could not be read at the last pin bump")
         (closed,) = self.settings_run("", 0)
         self.assertEqual((closed["state"], closed["closed_with"]), ("CLOSED", "Every value agrees with the expected file."))
+
+    def test_an_agent_that_runs_the_bump_closes_the_settings_issue_under_the_agent_written_header(self):
+        self.world()
+        self.settings_run(self.DIFFERS)
+        plain = self.env
+        with patch.object(self, "env", side_effect=lambda: dict(plain(), CODEX_THREAD_ID="t")):
+            (closed,) = self.settings_run("", 0)
+        self.assertEqual(closed["closed_with"], "> [!NOTE]\n> 🤖 Agent-assisted reply for @octo-login\n\nEvery value agrees with the expected file.")
 
     def test_an_issue_that_cannot_be_written_or_a_check_that_cannot_run_is_one_logged_line_and_the_bump_goes_on(self):
         self.world()

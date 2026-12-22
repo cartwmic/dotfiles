@@ -71,6 +71,7 @@ MISE_CONTAINER = "conf.d/container.toml"
 # when two releases land close together: this script leaves these files to agent_kit_bump.py and still stops on any other outsider.
 AGENT_KIT_PINS = ("dot_local/share/agent-kit/package.json", "dot_local/share/agent-kit/package-lock.json")
 IMPORT_TOOL = "dot_local/user_scripts/executable_import_release_skills.py"
+HEADER_TOOL = "scripts/gh-wrapper-lib/gh_agent_header.py"      # prints a comment, under the agent-written header when an agent runs this (docs/gh-wrapper.md)
 HARNESS_TOOL = "dot_local/user_scripts/executable_apply_harness_config.sh"
 # Container mode's run_onchange script (run_onchange_after_05_container_tools.sh.tmpl): its content embeds a hash of the mise pins, so a pin bump leaves it pending.
 CONTAINER_TOOLS = "05_container_tools.sh"
@@ -331,7 +332,8 @@ def settings_issue(source, lines):
     open_now = [issue for issue in listed if issue["title"].startswith("Repo settings: %s " % SETTINGS_REPO)]
     if not lines:
         for issue in open_now:
-            run(["gh", "issue", "close", str(issue["number"]), "--repo", ISSUE_REPO, "--comment", "Every value agrees with the expected file."], "settings", cwd=source)
+            note = run([sys.executable, source / HEADER_TOOL, "Every value agrees with the expected file."], "settings", cwd=source).stdout.rstrip("\n")
+            run(["gh", "issue", "close", str(issue["number"]), "--repo", ISSUE_REPO, "--comment", note], "settings", cwd=source)
         return "closed " + ", ".join("#%d" % issue["number"] for issue in open_now) if open_now else "none open"
     unread = any(line.startswith("could not read: ") for line in lines)
     title = "Repo settings: %s %s" % (SETTINGS_REPO, "could not be read at the last pin bump" if unread else "differs (%d)" % len(lines))
