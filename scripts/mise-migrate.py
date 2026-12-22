@@ -29,12 +29,14 @@ class Refused(Exception):
     """A file needs inspection before it can be moved."""
 
 
-def query(*args, reads_settings=False):
-    result = subprocess.run(args, cwd=HOME, text=True, capture_output=True, env={**os.environ, "MISE_OFFLINE": "1"})
+def query(purpose, *args, **options):
+    """Run a command for its output. Every child of this script starts here, so none can put its own text in the log."""
+    result = subprocess.run(args, capture_output=True, env={**os.environ, "MISE_OFFLINE": "1"},
+                            **{"cwd": HOME, "text": True, **options})
     if result.returncode:
-        # Chezmoi and mise quote the line they cannot parse, and a settings line can hold a secret. Errors are logged.
-        cause = "Run it by hand to see why. Its message can quote your settings" if reads_settings else result.stderr.strip()
-        raise RuntimeError(f"{Path(args[0]).name} {args[1]} exited {result.returncode}: {cause}")
+        # Chezmoi, mise and git all quote a setting they reject, and it can hold a secret. Errors are logged.
+        raise RuntimeError(f"{Path(args[0]).name} {args[1]} exited {result.returncode} while {purpose}. "
+                           "Its message can quote your settings, so it is not logged. Run it by hand to see it")
     return result.stdout
 
 
@@ -42,14 +44,14 @@ def require_kit_desktop():
     """Refuse unless this host's chezmoi settings select the migration, however the command was started."""
     # dump-config reads the settings without the host's hooks or state lock, so this also works inside an apply.
     config = os.environ.get("CHEZMOI_CONFIG_FILE")
-    dump = json.loads(query(CHEZMOI, "dump-config", "--format", "json", *(["--config", config] if config else []),
-                            reads_settings=True))
+    dump = json.loads(query("reading the chezmoi settings", CHEZMOI, "dump-config", "--format", "json",
+                            *(["--config", config] if config else [])))
     data = dump.get("data") or {}
     settings = {key: data[key] for key in ("profile", "agentKit", "container") if key in data}
     # The gate stays in one place: this file ignores config.toml only where chezmoi runs the two hooks.
     gate = (SOURCE / "dot_config/mise/.chezmoiignore").read_text()
-    ignored = query(CHEZMOI, "execute-template", "--source", SOURCE, "--config", os.devnull, "--config-format", "yaml",
-                    "--override-data", json.dumps({"profile": "", **settings}), gate)
+    ignored = query("checking the profile, agentKit and container settings", CHEZMOI, "execute-template", "--source", SOURCE,
+                    "--config", os.devnull, "--config-format", "yaml", "--override-data", json.dumps({"profile": "", **settings}), gate)
     if "config.toml" not in ignored.splitlines():
         raise Refused("Only a personal desktop with agentKit.enabled retires these files. Nothing was moved")
 
@@ -59,9 +61,9 @@ def known_config():
     if not (SOURCE / ".git").exists():
         return False
     # Check the exact blob at this path, including older pins, without checking out any revisions.
-    git = ["git", "-C", str(SOURCE)]
-    blob = query(*git, "hash-object", "--no-filters", SHARED).strip()
-    history = query(*git, "log", "--format=", "--raw", "--no-abbrev", "--no-renames", "--", path)
+    blob = query(f"hashing {SHARED}", "git", "hash-object", "--no-filters", SHARED, cwd=SOURCE).strip()
+    history = query(f"listing the committed versions of {path}",
+                    "git", "log", "--format=", "--raw", "--no-abbrev", "--no-renames", "--", path, cwd=SOURCE)
     return any(line.split()[3] == blob for line in history.splitlines() if line.startswith(":"))
 
 
@@ -74,11 +76,12 @@ def backup_path(path):
 def provides_workflows(mise):
     # A stale shim alone makes "mise which" report an inactive provider. Ask about every installed version.
     try:
-        installed = json.loads(query(mise, "ls", "--installed", "--json", reads_settings=True))
+        installed = json.loads(query("listing the installed tools", mise, "ls", "--installed", "--json"))
     except json.JSONDecodeError as error:
         raise RuntimeError(f"mise ls returned invalid JSON: {error}") from error
     tools = [f"{name}@{item['version']}" for name, versions in installed.items() for item in versions]
-    return bool(tools) and "workflows" in query(mise, "bin-paths", "--bin-names", *tools, reads_settings=True).splitlines()
+    return bool(tools) and "workflows" in query("listing the commands those tools supply",
+                                                mise, "bin-paths", "--bin-names", *tools).splitlines()
 
 
 def mode_of(path):
@@ -93,14 +96,11 @@ def personal_digest():
         raise Refused(f"Inspect {PERSONAL} before retrying. Expected a regular file")
     # The drop-in depends only on the literal pin file. Render without the host's hooks or state lock.
     template = SOURCE / "dot_config/mise/conf.d/00-personal.toml.tmpl"
-    rendered = subprocess.run([CHEZMOI, "--source", SOURCE,
-                               "--config", os.devnull, "--config-format", "yaml", "execute-template"],
-                              input=template.read_bytes(), capture_output=True)
-    if rendered.returncode:
-        raise RuntimeError(f"Cannot render {template}: {rendered.stderr.decode(errors='replace').strip()}")
-    if PERSONAL.read_bytes() != rendered.stdout:
+    rendered = query(f"rendering {template}", CHEZMOI, "execute-template", "--source", SOURCE,
+                     "--config", os.devnull, "--config-format", "yaml", input=template.read_bytes(), text=False)
+    if PERSONAL.read_bytes() != rendered:
         raise Refused(f"Inspect {PERSONAL} before retrying. It differs from the generated configuration")
-    return hashlib.sha256(rendered.stdout).hexdigest()
+    return hashlib.sha256(rendered).hexdigest()
 
 
 def identity(path):

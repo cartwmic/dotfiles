@@ -7,6 +7,7 @@ the real chezmoi, the complete zshrc and the real mise. Each case requires only 
 import hashlib
 import json
 import os
+import re
 import runpy
 import shutil
 import subprocess
@@ -387,8 +388,8 @@ class KitPath(unittest.TestCase):
     def restore(self, source=ROOT):
         return self.migrate("restore", source)
 
-    def migrate(self, command, source=ROOT):
-        env = {**self.shell_env(), "CHEZMOI_EXECUTABLE": CHEZMOI}
+    def migrate(self, command, source=ROOT, **extra):
+        env = {**self.shell_env(), "CHEZMOI_EXECUTABLE": CHEZMOI, **extra}
         # CI's offline wrapper needs the real binary even on the isolated shell PATH.
         if "CI_OFFLINE_REAL_CHEZMOI" in os.environ:
             env["CI_OFFLINE_REAL_CHEZMOI"] = os.environ["CI_OFFLINE_REAL_CHEZMOI"]
@@ -672,6 +673,112 @@ class KitPath(unittest.TestCase):
                 self.assertIn(command + " exited", error)
                 self.assertNotIn("FAKESECRET123", error + result.stdout + result.stderr)
                 self.assertEqual(os.readlink(shim), MISE)
+
+    def assert_not_written(self, secret, result):
+        self.assertNotIn(secret, result.stdout + result.stderr)
+        for path in (self.home / ".local/state").rglob("*"):
+            if path.is_file() and not path.is_symlink():
+                self.assertNotIn(secret.encode(), path.read_bytes(), path.name)
+
+    def test_no_command_the_script_runs_can_put_its_text_in_the_log(self):
+        """Every child call in turn prints a secret, so a call added later is covered without a change here."""
+        secret, stubs, calls = "FAKESECRET123", self.tmp / "stubs", self.tmp / "calls"
+        stubs.mkdir()
+        path = str(stubs) + os.pathsep + self.shell_env()["PATH"]
+        inventory = """case $1 in ls) echo '{"node":[{"version":"21.0.0"}]}';; esac"""
+        for name, real in (("chezmoi", f'exec "{CHEZMOI}" "$@"'), ("mise", inventory),
+                           ("git", f'exec "{shutil.which("git", path=self.shell_env()["PATH"])}" "$@"')):
+            (stubs / name).write_text(f"""#!/bin/sh
+echo "{name} $1" >> '{calls}'
+if [ "$(($(wc -l < '{calls}')))" = "$LEAK_AT" ]; then echo "$LEAK"; echo "$LEAK" >&2; exit "$LEAK_STATUS"; fi
+{real}
+""")
+            (stubs / name).chmod(0o755)
+        (self.home / ".config/chezmoi/chezmoi.yaml").write_text("data:\n  profile: personal\n")
+        config, shim = self.home / ".config/mise/config.toml", self.shims / "workflows"
+        personal = config.parent / "conf.d/00-personal.toml"
+        generated = personal.read_bytes()
+
+        def run(command, leak, status, at):
+            calls.unlink(missing_ok=True)
+            return self.migrate(command, self.source, PATH=path, CHEZMOI_EXECUTABLE=str(stubs / "chezmoi"),
+                                LEAK=leak, LEAK_STATUS=str(status), LEAK_AT=str(at))
+
+        leaks = ((secret, 1), (secret, 0), (":" + secret, 0), (json.dumps({secret: [{"version": secret}]}), 0))
+        expected = {"retire-shared-mise-config": {"chezmoi dump-config", "chezmoi execute-template", "git hash-object", "git log"},
+                    "retire-workflows-shim": {"chezmoi dump-config", "chezmoi execute-template", "mise ls", "mise bin-paths"},
+                    "restore": {"chezmoi execute-template"}}
+        for command, commands in expected.items():
+            for leak, status in leaks:
+                seen = []
+                while True:
+                    shutil.rmtree(self.home / ".local/state/agent-harness", ignore_errors=True)
+                    shutil.copy(self.source / "dot_config/mise/config.toml", config)
+                    personal.write_bytes(generated)
+                    shim.unlink(missing_ok=True)
+                    shim.symlink_to(stubs / "mise")
+                    if command == "restore":
+                        self.assertEqual(run("retire-shared-mise-config", "", 0, 0).returncode, 0)
+                    result = run(command, leak, status, len(seen) + 1)
+                    made = calls.read_text().splitlines()
+                    if len(made) <= len(seen):
+                        break
+                    seen.append(made[len(seen)])
+                    with self.subTest(command=command, call=seen[-1], number=len(seen), leak=leak, status=status):
+                        self.assert_not_written(secret, result)
+                        if status:
+                            self.assertEqual(result.returncode, 1)
+                            action = "restore-mise" if command == "restore" else command
+                            self.assertIn(f"{seen[-1]} exited {status} while ", self.assert_log("error", action)["error"])
+                with self.subTest(command=command, leak=leak, status=status):
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(set(seen), commands)
+
+    @unittest.skipUnless(MISE, "needs mise")
+    def test_no_setting_the_script_reads_is_written_anywhere(self):
+        """The real programs, with a secret in each setting in turn. The keys come from the templates that read them."""
+        secret = "FAKESECRET123"
+        settings, git, mise = (self.home / name for name in (".config/chezmoi/chezmoi.yaml", ".gitconfig", ".config/mise/conf.d/zz-broken.toml"))
+        good = "data:\n  profile: personal\n"
+        cases = [(settings, good + f"  token: '{secret}\n"), (settings, f"{secret}\n"),
+                 (settings, f"data:\n  profile: {secret}\n"), (settings, f"data:\n  profile: {secret}\n  container: {{enabled: true}}\n"),
+                 (git, f"[core]\n\tbigFileThreshold = {secret}\n\tabbrev = {secret}\n"), (mise, f"[env]\nTOKEN = '{secret}\n")]
+        for name, template in (("container", "container"), ("agentKit", "agent_kit_config")):
+            keys = set(re.findall(r'\$raw "(\w+)"', (ROOT / ".chezmoitemplates" / template).read_text()))
+            self.assertIn("enabled", keys)
+            shapes = [secret, f"[{secret}]", f"{{{secret}: true}}"]
+            shapes += [json.dumps({"enabled": True} | {key: value}) for key in sorted(keys) for value in (secret, [secret], {secret: secret})]
+            cases += [(settings, good + f"  {name}: {shape}\n") for shape in shapes]
+        config, shim = self.home / ".config/mise/config.toml", self.shims / "workflows"
+        for path, text in cases:
+            with self.subTest(file=path.name, text=text):
+                shutil.rmtree(self.home / ".local/state/agent-harness", ignore_errors=True)
+                git.unlink(missing_ok=True)
+                mise.unlink(missing_ok=True)
+                settings.write_text(good)
+                path.write_text(text)
+                shutil.copy(self.source / "dot_config/mise/config.toml", config)
+                shim.unlink(missing_ok=True)
+                shim.symlink_to(MISE)
+                command = "retire-shared-mise-config" if path == git else "retire-workflows-shim"
+                result = self.migrate(command, self.source)
+                self.assertEqual(result.returncode, 1)
+                self.assert_not_written(secret, result)
+                self.assertIn(self.events(command)[-1]["outcome"], ("error", "refused"))
+
+    def test_no_apply_reaches_a_personal_desktop_with_the_kit_off(self):
+        """docs/mise-path.md and docs/profiles.md say so. When this fails, correct both."""
+        config = self.tmp / "chezmoi.yaml"
+        for kit, stopped in (("true", False), ("false", True)):
+            config.write_text(f"data:\n  profile: personal\n  agentKit: {{enabled: {kit}}}\n")
+            for target in (".config/mise", ".config/mise/conf.d/agent-kit.toml", ".zshenv"):
+                with self.subTest(kit=kit, target=target):
+                    result = subprocess.run([CHEZMOI, "--source", str(self.source), "--config", str(config), "--destination", str(self.home),
+                                             "--persistent-state", str(self.home / ".chezmoi-state"), "apply", "--dry-run",
+                                             str(self.home / target)],
+                                            env=source_tree.chezmoi_env(self.home), capture_output=True, text=True, timeout=60)
+                    self.assertEqual("agentEvents.engine is ts but agentKit.enabled is false" in result.stderr, stopped, result.stderr)
+                    self.assertEqual(result.returncode, int(stopped))
 
     def test_the_config_command_works_when_run_by_hand(self):
         (self.home / ".config/chezmoi/chezmoi.yaml").write_text("data:\n  profile: personal\n")
