@@ -1,0 +1,748 @@
+{
+ "cpu limit and workers": {
+  "apiVersion": "v1",
+  "items": [
+   {
+    "apiVersion": "v1",
+    "kind": "Pod",
+    "metadata": {
+     "annotations": {
+      "example.org/evict-ok": "true"
+     },
+     "labels": {
+      "app": "kgate",
+      "example.org/owner": "team-a",
+      "example.org/tier": "build",
+      "kgate-job": "JOB"
+     },
+     "name": "JOB"
+    },
+    "spec": {
+     "activeDeadlineSeconds": 7200,
+     "automountServiceAccountToken": false,
+     "containers": [
+      {
+       "command": [
+        "sleep",
+        "86400"
+       ],
+       "env": [
+        {
+         "name": "KGATE_OUT",
+         "value": "/out"
+        },
+        {
+         "name": "CI",
+         "value": "1"
+        },
+        {
+         "name": "npm_config_cache",
+         "value": "/cache/npm"
+        },
+        {
+         "name": "KGATE_NODE",
+         "valueFrom": {
+          "fieldRef": {
+           "fieldPath": "spec.nodeName"
+          }
+         }
+        },
+        {
+         "name": "CARGO_BUILD_JOBS",
+         "value": "5"
+        },
+        {
+         "name": "RAYON_NUM_THREADS",
+         "value": "5"
+        },
+        {
+         "name": "MAKEFLAGS",
+         "value": "-j5"
+        },
+        {
+         "name": "HOME",
+         "value": "/cache/JOB/home"
+        },
+        {
+         "name": "npm_config_store_dir",
+         "value": "/cache/pnpm-store"
+        },
+        {
+         "name": "GOCACHE",
+         "value": "/cache/go-build"
+        },
+        {
+         "name": "GOMODCACHE",
+         "value": "/cache/gomod"
+        },
+        {
+         "name": "GOMAXPROCS",
+         "value": "5"
+        },
+        {
+         "name": "NODE_COMPILE_CACHE",
+         "value": "/var/tmp/kgate-node-cache"
+        },
+        {
+         "name": "PYTHONPYCACHEPREFIX",
+         "value": "/var/tmp/kgate-pycache"
+        },
+        {
+         "name": "KGATE_CPUS",
+         "value": "5"
+        },
+        {
+         "name": "VITEST_MAX_WORKERS",
+         "value": "10"
+        },
+        {
+         "name": "CI_PAR_JOBS",
+         "value": "10"
+        }
+       ],
+       "image": "registry.example/ci/runner:1@sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+       "imagePullPolicy": "IfNotPresent",
+       "name": "job",
+       "resources": {
+        "limits": {
+         "cpu": "5",
+         "ephemeral-storage": "5Gi",
+         "memory": "2304Mi"
+        },
+        "requests": {
+         "cpu": "2",
+         "ephemeral-storage": "5Gi",
+         "memory": "1280Mi"
+        }
+       },
+       "securityContext": {
+        "allowPrivilegeEscalation": false,
+        "capabilities": {
+         "drop": [
+          "ALL"
+         ]
+        }
+       },
+       "volumeMounts": [
+        {
+         "mountPath": "TREE",
+         "name": "tree0"
+        },
+        {
+         "mountPath": "/cache",
+         "name": "cache"
+        },
+        {
+         "mountPath": "/out",
+         "name": "out"
+        },
+        {
+         "mountPath": "/dev/shm",
+         "name": "shm"
+        }
+       ]
+      }
+     ],
+     "restartPolicy": "Never",
+     "securityContext": {
+      "runAsGroup": 65532,
+      "runAsNonRoot": true,
+      "runAsUser": 65532,
+      "seccompProfile": {
+       "type": "RuntimeDefault"
+      }
+     },
+     "terminationGracePeriodSeconds": 1,
+     "volumes": [
+      {
+       "emptyDir": {},
+       "name": "tree0"
+      },
+      {
+       "emptyDir": {},
+       "name": "cache"
+      },
+      {
+       "emptyDir": {},
+       "name": "out"
+      },
+      {
+       "emptyDir": {
+        "medium": "Memory",
+        "sizeLimit": "256Mi"
+       },
+       "name": "shm"
+      }
+     ]
+    }
+   }
+  ],
+  "kind": "List"
+ },
+ "memory folders": {
+  "apiVersion": "v1",
+  "items": [
+   {
+    "apiVersion": "v1",
+    "kind": "Pod",
+    "metadata": {
+     "annotations": {
+      "example.org/evict-ok": "true"
+     },
+     "labels": {
+      "app": "kgate",
+      "example.org/owner": "team-a",
+      "example.org/tier": "build",
+      "kgate-job": "JOB"
+     },
+     "name": "JOB"
+    },
+    "spec": {
+     "activeDeadlineSeconds": 7200,
+     "automountServiceAccountToken": false,
+     "containers": [
+      {
+       "command": [
+        "sleep",
+        "86400"
+       ],
+       "env": [
+        {
+         "name": "KGATE_OUT",
+         "value": "/out"
+        },
+        {
+         "name": "CI",
+         "value": "1"
+        },
+        {
+         "name": "npm_config_cache",
+         "value": "/cache/npm"
+        },
+        {
+         "name": "KGATE_NODE",
+         "valueFrom": {
+          "fieldRef": {
+           "fieldPath": "spec.nodeName"
+          }
+         }
+        },
+        {
+         "name": "CARGO_BUILD_JOBS",
+         "value": "2"
+        },
+        {
+         "name": "RAYON_NUM_THREADS",
+         "value": "2"
+        },
+        {
+         "name": "MAKEFLAGS",
+         "value": "-j2"
+        },
+        {
+         "name": "HOME",
+         "value": "/cache/JOB/home"
+        },
+        {
+         "name": "npm_config_store_dir",
+         "value": "/cache/pnpm-store"
+        },
+        {
+         "name": "GOCACHE",
+         "value": "/cache/go-build"
+        },
+        {
+         "name": "GOMODCACHE",
+         "value": "/cache/gomod"
+        },
+        {
+         "name": "GOMAXPROCS",
+         "value": "2"
+        },
+        {
+         "name": "NODE_COMPILE_CACHE",
+         "value": "/var/tmp/kgate-node-cache"
+        },
+        {
+         "name": "PYTHONPYCACHEPREFIX",
+         "value": "/var/tmp/kgate-pycache"
+        },
+        {
+         "name": "KGATE_CPUS",
+         "value": "2"
+        },
+        {
+         "name": "VITEST_MAX_WORKERS",
+         "value": "2"
+        },
+        {
+         "name": "CI_PAR_JOBS",
+         "value": "2"
+        },
+        {
+         "name": "TMPDIR",
+         "value": "/kgate-scratch"
+        }
+       ],
+       "image": "registry.example/ci/runner:1@sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+       "imagePullPolicy": "IfNotPresent",
+       "name": "job",
+       "resources": {
+        "limits": {
+         "cpu": "2",
+         "ephemeral-storage": "5Gi",
+         "memory": "2348Mi"
+        },
+        "requests": {
+         "cpu": "2",
+         "ephemeral-storage": "5Gi",
+         "memory": "1324Mi"
+        }
+       },
+       "securityContext": {
+        "allowPrivilegeEscalation": false,
+        "capabilities": {
+         "drop": [
+          "ALL"
+         ]
+        }
+       },
+       "volumeMounts": [
+        {
+         "mountPath": "TREE",
+         "name": "tree0"
+        },
+        {
+         "mountPath": "/cache",
+         "name": "cache"
+        },
+        {
+         "mountPath": "/out",
+         "name": "out"
+        },
+        {
+         "mountPath": "/kgate-scratch",
+         "name": "scratch"
+        },
+        {
+         "mountPath": "/tmp",
+         "name": "tmp"
+        },
+        {
+         "mountPath": "/dev/shm",
+         "name": "shm"
+        }
+       ]
+      }
+     ],
+     "restartPolicy": "Never",
+     "securityContext": {
+      "runAsGroup": 65532,
+      "runAsNonRoot": true,
+      "runAsUser": 65532,
+      "seccompProfile": {
+       "type": "RuntimeDefault"
+      }
+     },
+     "terminationGracePeriodSeconds": 1,
+     "volumes": [
+      {
+       "emptyDir": {},
+       "name": "tree0"
+      },
+      {
+       "emptyDir": {},
+       "name": "cache"
+      },
+      {
+       "emptyDir": {},
+       "name": "out"
+      },
+      {
+       "emptyDir": {
+        "medium": "Memory",
+        "sizeLimit": "256Mi"
+       },
+       "name": "scratch"
+      },
+      {
+       "emptyDir": {
+        "medium": "Memory",
+        "sizeLimit": "512Mi"
+       },
+       "name": "tmp"
+      },
+      {
+       "emptyDir": {
+        "medium": "Memory",
+        "sizeLimit": "300Mi"
+       },
+       "name": "shm"
+      }
+     ]
+    }
+   }
+  ],
+  "kind": "List"
+ },
+ "no scratch": {
+  "apiVersion": "v1",
+  "items": [
+   {
+    "apiVersion": "v1",
+    "kind": "Pod",
+    "metadata": {
+     "annotations": {
+      "example.org/evict-ok": "true"
+     },
+     "labels": {
+      "app": "kgate",
+      "example.org/owner": "team-a",
+      "example.org/tier": "build",
+      "kgate-job": "JOB"
+     },
+     "name": "JOB"
+    },
+    "spec": {
+     "activeDeadlineSeconds": 7200,
+     "automountServiceAccountToken": false,
+     "containers": [
+      {
+       "command": [
+        "sleep",
+        "86400"
+       ],
+       "env": [
+        {
+         "name": "KGATE_OUT",
+         "value": "/out"
+        },
+        {
+         "name": "CI",
+         "value": "1"
+        },
+        {
+         "name": "npm_config_cache",
+         "value": "/cache/npm"
+        },
+        {
+         "name": "KGATE_NODE",
+         "valueFrom": {
+          "fieldRef": {
+           "fieldPath": "spec.nodeName"
+          }
+         }
+        },
+        {
+         "name": "CARGO_BUILD_JOBS",
+         "value": "2"
+        },
+        {
+         "name": "RAYON_NUM_THREADS",
+         "value": "2"
+        },
+        {
+         "name": "MAKEFLAGS",
+         "value": "-j2"
+        },
+        {
+         "name": "HOME",
+         "value": "/cache/JOB/home"
+        },
+        {
+         "name": "npm_config_store_dir",
+         "value": "/cache/pnpm-store"
+        },
+        {
+         "name": "GOCACHE",
+         "value": "/cache/go-build"
+        },
+        {
+         "name": "GOMODCACHE",
+         "value": "/cache/gomod"
+        },
+        {
+         "name": "GOMAXPROCS",
+         "value": "2"
+        },
+        {
+         "name": "NODE_COMPILE_CACHE",
+         "value": "/var/tmp/kgate-node-cache"
+        },
+        {
+         "name": "PYTHONPYCACHEPREFIX",
+         "value": "/var/tmp/kgate-pycache"
+        },
+        {
+         "name": "KGATE_CPUS",
+         "value": "2"
+        },
+        {
+         "name": "VITEST_MAX_WORKERS",
+         "value": "2"
+        },
+        {
+         "name": "CI_PAR_JOBS",
+         "value": "2"
+        }
+       ],
+       "image": "registry.example/ci/runner:1@sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+       "imagePullPolicy": "IfNotPresent",
+       "name": "job",
+       "resources": {
+        "limits": {
+         "cpu": "2",
+         "ephemeral-storage": "5Gi",
+         "memory": "2304Mi"
+        },
+        "requests": {
+         "cpu": "2",
+         "ephemeral-storage": "5Gi",
+         "memory": "1280Mi"
+        }
+       },
+       "securityContext": {
+        "allowPrivilegeEscalation": false,
+        "capabilities": {
+         "drop": [
+          "ALL"
+         ]
+        }
+       },
+       "volumeMounts": [
+        {
+         "mountPath": "TREE",
+         "name": "tree0"
+        },
+        {
+         "mountPath": "/cache",
+         "name": "cache"
+        },
+        {
+         "mountPath": "/out",
+         "name": "out"
+        },
+        {
+         "mountPath": "/dev/shm",
+         "name": "shm"
+        }
+       ]
+      }
+     ],
+     "restartPolicy": "Never",
+     "securityContext": {
+      "runAsGroup": 65532,
+      "runAsNonRoot": true,
+      "runAsUser": 65532,
+      "seccompProfile": {
+       "type": "RuntimeDefault"
+      }
+     },
+     "terminationGracePeriodSeconds": 1,
+     "volumes": [
+      {
+       "emptyDir": {},
+       "name": "tree0"
+      },
+      {
+       "emptyDir": {},
+       "name": "cache"
+      },
+      {
+       "emptyDir": {},
+       "name": "out"
+      },
+      {
+       "emptyDir": {
+        "medium": "Memory",
+        "sizeLimit": "256Mi"
+       },
+       "name": "shm"
+      }
+     ]
+    }
+   }
+  ],
+  "kind": "List"
+ },
+ "plain": {
+  "apiVersion": "v1",
+  "items": [
+   {
+    "apiVersion": "v1",
+    "kind": "Pod",
+    "metadata": {
+     "annotations": {
+      "example.org/evict-ok": "true"
+     },
+     "labels": {
+      "app": "kgate",
+      "example.org/owner": "team-a",
+      "example.org/tier": "build",
+      "kgate-job": "JOB"
+     },
+     "name": "JOB"
+    },
+    "spec": {
+     "activeDeadlineSeconds": 7200,
+     "automountServiceAccountToken": false,
+     "containers": [
+      {
+       "command": [
+        "sleep",
+        "86400"
+       ],
+       "env": [
+        {
+         "name": "KGATE_OUT",
+         "value": "/out"
+        },
+        {
+         "name": "CI",
+         "value": "1"
+        },
+        {
+         "name": "npm_config_cache",
+         "value": "/cache/npm"
+        },
+        {
+         "name": "KGATE_NODE",
+         "valueFrom": {
+          "fieldRef": {
+           "fieldPath": "spec.nodeName"
+          }
+         }
+        },
+        {
+         "name": "CARGO_BUILD_JOBS",
+         "value": "2"
+        },
+        {
+         "name": "RAYON_NUM_THREADS",
+         "value": "2"
+        },
+        {
+         "name": "MAKEFLAGS",
+         "value": "-j2"
+        },
+        {
+         "name": "HOME",
+         "value": "/cache/JOB/home"
+        },
+        {
+         "name": "npm_config_store_dir",
+         "value": "/cache/pnpm-store"
+        },
+        {
+         "name": "GOCACHE",
+         "value": "/cache/go-build"
+        },
+        {
+         "name": "GOMODCACHE",
+         "value": "/cache/gomod"
+        },
+        {
+         "name": "GOMAXPROCS",
+         "value": "2"
+        },
+        {
+         "name": "NODE_COMPILE_CACHE",
+         "value": "/var/tmp/kgate-node-cache"
+        },
+        {
+         "name": "PYTHONPYCACHEPREFIX",
+         "value": "/var/tmp/kgate-pycache"
+        },
+        {
+         "name": "KGATE_CPUS",
+         "value": "2"
+        },
+        {
+         "name": "VITEST_MAX_WORKERS",
+         "value": "2"
+        },
+        {
+         "name": "CI_PAR_JOBS",
+         "value": "2"
+        }
+       ],
+       "image": "registry.example/ci/runner:1@sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+       "imagePullPolicy": "IfNotPresent",
+       "name": "job",
+       "resources": {
+        "limits": {
+         "cpu": "2",
+         "ephemeral-storage": "5Gi",
+         "memory": "2304Mi"
+        },
+        "requests": {
+         "cpu": "2",
+         "ephemeral-storage": "5Gi",
+         "memory": "1280Mi"
+        }
+       },
+       "securityContext": {
+        "allowPrivilegeEscalation": false,
+        "capabilities": {
+         "drop": [
+          "ALL"
+         ]
+        }
+       },
+       "volumeMounts": [
+        {
+         "mountPath": "TREE",
+         "name": "tree0"
+        },
+        {
+         "mountPath": "/cache",
+         "name": "cache"
+        },
+        {
+         "mountPath": "/out",
+         "name": "out"
+        },
+        {
+         "mountPath": "/dev/shm",
+         "name": "shm"
+        }
+       ]
+      }
+     ],
+     "restartPolicy": "Never",
+     "securityContext": {
+      "runAsGroup": 65532,
+      "runAsNonRoot": true,
+      "runAsUser": 65532,
+      "seccompProfile": {
+       "type": "RuntimeDefault"
+      }
+     },
+     "terminationGracePeriodSeconds": 1,
+     "volumes": [
+      {
+       "emptyDir": {},
+       "name": "tree0"
+      },
+      {
+       "emptyDir": {},
+       "name": "cache"
+      },
+      {
+       "emptyDir": {},
+       "name": "out"
+      },
+      {
+       "emptyDir": {
+        "medium": "Memory",
+        "sizeLimit": "256Mi"
+       },
+       "name": "shm"
+      }
+     ]
+    }
+   }
+  ],
+  "kind": "List"
+ }
+}

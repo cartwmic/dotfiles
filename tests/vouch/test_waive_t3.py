@@ -430,15 +430,15 @@ class T3WaiveAdapterAndCli(unittest.TestCase):
                         os.environ[key] = old
 
         def record_failed_review(target: Path) -> None:
-            checked = run_cli("check", str(target), "--by", "alice", "--writer-model", "opus", "--json")
+            reviewer = {"name": "neon", "model": "gemini-4-neon"}
+            seats = self.root / ".config/agent-harness/seat-models.json"
+            seats.parent.mkdir(parents=True, exist_ok=True)
+            seats.write_text(json.dumps(dict(reviewers=[reviewer])))
+            checked = run_cli("check", str(target), "--by", "alice", "--json")
             self.assertEqual(checked.returncode, 0, checked.stderr + checked.stdout)
             receipt = json.loads(checked.stdout)
-            replies = {
-                "precision": {"reader": "r-p", "model": "gemini-4-neon", "verdict": "pass", "file_sha256": receipt["sha256"],
-                              "sources": [], "cleared": list(receipt["sections"]), "findings": []},
-                "recall": {"reader": "r-r", "model": "gemini-4-neon", "verdict": "fail", "file_sha256": receipt["sha256"],
-                           "sources": [], "cleared": [], "findings": [{"section": "1", "detail": "minor omission"}]},
-            }
+            replies = {"neon": {"model": reviewer["model"], "tries": [{"reader": "r-n", "reply": {"file_sha256": receipt["sha256"], "unread": [], "findings": [
+                {"kind": "hidden-risk", "section": "1", "detail": "omission", "misleads": "Thinks it can be undone"}]}}]}}
             judged = run_cli("judge", str(target), "--submission", receipt["submission"], stdin=json.dumps(replies))
             self.assertEqual(judged.returncode, 0, judged.stderr + judged.stdout)
 

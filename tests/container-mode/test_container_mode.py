@@ -27,7 +27,7 @@ SCRIPTS = {"05_container_tools.sh", "06_t3_pin_log.sh", "20_apply_harness_config
 URL = "http://cliproxyapi.cliproxyapi.svc.cluster.local"
 KEY_FILE = "/run/secrets/cliproxy/api-key"
 LEFT_OUT = [".codex", ".config/systemd", ".config/hypr", ".config/kitty", ".config/zellij", ".config/nvim", ".local/share/instances", ".ssh", "Library",
-            ".config/mise/config.toml", ".config/mise/conf.d/linux.toml", ".local/bin/agent-desktop", ".local/bin/agent-session-copy", ".local/share/chromium-policies",
+            ".config/mise/config.toml", ".config/mise/conf.d/00-personal.toml", ".config/mise/conf.d/linux.toml", ".local/bin/agent-desktop", ".local/bin/agent-session-copy", ".local/share/chromium-policies",
             ".local/share/initramfs-ssh-unlock",
             ".config/mise/conf.d/browse.toml", ".local/bin/agent-download", ".local/share/agent-harness/canonical/skills/using-browse"]
 HOOK_PRINT = json.dumps({"schema": 1, "entries": [{"event": "PreToolUse", "matcher": "^AskUserQuestion$", "args": [], "failClosed": False, "t3Only": False}]})
@@ -354,7 +354,8 @@ class OffAndWrong(unittest.TestCase):
         config = tmp / "chezmoi.yaml"
         config.write_text("data:\n  profile: personal\n")
         managed = set(chezmoi(config, tmp / "home", "managed").stdout.split())
-        self.assertIn(".config/mise/config.toml", managed)
+        self.assertNotIn(".config/mise/config.toml", managed)
+        self.assertIn(".config/mise/conf.d/00-personal.toml", managed)
         self.assertNotIn(".config/mise/conf.d/container.toml", managed)
         self.assertNotIn("05_container_tools.sh", managed)
         self.assertTrue({"10_mise_bootstrap.sh", "99_report_pi_patch_failures.sh"} <= managed)

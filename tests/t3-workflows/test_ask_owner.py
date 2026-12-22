@@ -401,6 +401,61 @@ await withT3({}, async (calls) => {
 }, relayedReply);
 """)
 
+    def test_a_relayed_message_with_no_confirmation_is_sent_once_and_reported_as_unknown(self):
+        # The Coordinator is on another machine, so T3's record here cannot show whether it arrived. It is not read.
+        scenario("relay-unknown", r"""
+resetAll();
+setRelay(GOOD_RELAY);
+process.env.ASK_OWNER_T3_DB = t3DbFile;
+for (const [reply, state] of [[{ code: 0, stdout: '' }, { state: 'unknown', detail: 'relay reply empty' }], [relayedReply, { state: 'delivered', detail: '' }]]) {
+  await withT3({}, async (calls) => {
+    const ran = [];
+    const run = (bin, args, opts) => { ran.push(path.basename(bin)); return runCommand(bin, args, opts); };
+    same(await aoMod.deliverToThread(run, 'mcp:coord-thread', 'hello'), state, 'state');
+    same([ran.length, ran.includes('sqlite3'), calls().length], [1, false, 1], state.state + ': one send, and the record here is not read');
+  }, reply);
+}
+""")
+
+    def test_a_message_that_must_not_arrive_twice_is_sent_at_most_once(self):
+        scenario("deliver-once", r"""
+resetAll();
+for (const [record, noAnswer, state] of [['here', false, 'delivered'], ['here', true, 'delivered'], ['missing', false, 'absent'], ['missing', true, 'unknown'], ['unreadable', false, 'unknown'], ['unreadable', true, 'unknown']]) same(aoMod.failedSendState(record, noAnswer), state, `${record}, noAnswer ${noAnswer}`);
+for (const [before, mayBeSent, sendOk, after, state, sends] of [
+  ['here', false, true, null, 'delivered', 0],
+  ['here', true, true, null, 'delivered', 0],
+  ['missing', false, true, null, 'delivered', 1],
+  ['missing', true, true, null, 'delivered', 1],
+  ['unreadable', false, true, null, 'delivered', 1],
+  ['unreadable', true, true, null, 'unknown', 0],
+  ['missing', false, false, 'here', 'delivered', 1],
+  ['missing', false, false, 'missing', 'absent', 1],
+  ['missing', false, false, 'unreadable', 'unknown', 1],
+  ['missing', false, 'no answer', 'missing', 'unknown', 1], // cut off: T3 may still be working on it
+  ['missing', false, 'no answer', 'here', 'delivered', 1],
+  ['missing', false, 'stopped', 'missing', 'unknown', 1], // the same, as the real t3 reports it
+]) {
+  const looks = [before, after];
+  let sent = 0;
+  const run = async (bin) => {
+    if (bin !== 'sqlite3') { sent += 1; return { code: {'no answer': null, stopped: 130, true: 0, false: 1}[sendOk], stdout: '', stderr: 'socket hang up' }; }
+    const look = looks.shift();
+    return look === 'unreadable' ? { code: 1, stdout: '', stderr: 'locked' } : { code: 0, stdout: `${look}\n`, stderr: '' };
+  };
+  const got = await aoMod.deliverToThread(run, 'lead', 'hello', mayBeSent);
+  same([got.state, sent], [state, sends], JSON.stringify([before, mayBeSent, sendOk, after]));
+}
+// T3's record itself, read by the real sqlite3: the same thread under both spellings, a quote and a Windows line end, and only a message someone sent to the thread
+process.env.ASK_OWNER_T3_DB = path.join(tmpRoot, 'deliver.sqlite');
+const text = "it's\r\nso";
+for (const [message, state] of [[{ thread: 'mcp:lead', role: 'user', text }, 'delivered'], [{ thread: 'lead', role: 'user', text: `${text}\nand more` }, 'delivered'], [{ thread: 'lead', role: 'user', text: `Passed on:\n${text}` }, 'delivered'], [{ thread: 'lead', role: 'assistant', text }, 'absent'], [{ thread: 'other', role: 'user', text }, 'absent']]) {
+  makeT3Db(process.env.ASK_OWNER_T3_DB, { messages: [{ id: 'm1', at: Date.now(), ...message }] });
+  await withT3({ lead: 'socket hang up' }, async (calls) => {
+    same([(await aoMod.deliverToThread(runCommand, 'lead', text)).state, calls().length], [state, state === 'delivered' ? 0 : 1], JSON.stringify(message));
+  });
+}
+""")
+
     def test_rows_of_a_relayed_notice_say_route_relay(self):
         scenario("relay-rows", r"""
 resetAll();
@@ -466,7 +521,7 @@ resetAll();
 setRelay(GOOD_RELAY);
 await withT3({}, async () => {
   const res = await aoMod.sendToThread(runCommand, 'coord-thread', 'hello');
-  same(res.detail, 'relay reply: ' + 'e'.repeat(80), 'the error is cut to 80 characters');
+  same(res.detail, 'relay reply: ' + 'e'.repeat(240), 'the error is cut to 240 characters');
 }, { code: 0, stdout: JSON.stringify({ output: { status: 'failed', error: 'e'.repeat(500), nonce: '__NONCE__' } }) });
 const saved = process.env.ASK_OWNER_T3_BIN;
 process.env.ASK_OWNER_T3_BIN = path.join(tmpRoot, 'no-such-t3');
@@ -478,6 +533,64 @@ const thrown = await aoMod.sendToThread(boom, 'coord-thread', 'hello');
 same([thrown.ok, thrown.route, thrown.detail], [false, 'relay', 'runner exploded'], 'a throwing runner');
 await aoMod.sendRunEndNotice(boom, 'probe', ctx, { outcome: 'completed' });
 same(wrapperRows().pop().route, 'relay', 'the row on the catch path');
+""")
+
+    def test_what_a_relay_reply_and_a_missing_receipt_mean(self):
+        """Pure: no file and no command."""
+        scenario("relay-rules", r"""
+const { relayReplyProblem: problem, lostNotice } = aoMod;
+same(problem({ status: 'relayed', error: 'ignored' }), '', 'relayed');
+same(problem({ status: 'failed', error: 'Thread not found\nsecond line' }), 'relay reply: Thread not found', 'the first line of the error');
+same(problem({ status: 'failed', error: 'e'.repeat(500) }), 'relay reply: ' + 'e'.repeat(240), 'the error is cut to 240 characters');
+same([problem({ status: 'failed', error: '' }), problem({})], ['relay reply: status failed', 'relay reply: status undefined'], 'no error text');
+const queued = { nonce: 'n1', sentAt: '2026-12-22T15:01:30.000Z', relayThreadId: 'relay' };
+same(lostNotice({ detail: 'late', queued }), ['relay-queued-timeout', { detail: 'late', ...queued }], 'the wait ran out');
+same(lostNotice({ detail: 'broken' }), ['notify-failed', { detail: 'broken' }], 'a real failure');
+const early = { nonce: 'n1', waitMs: 180000, earlyRead: 'answered' };
+same(lostNotice({ detail: 'broken', early }), ['notify-failed', { detail: 'broken', ...early }], 'a failure the early read found');
+same([{}, { reply: { status: 'failed' } }, { readError: 'locked' }].map(aoMod.earlyReadResult), ['none', 'answered', 'failed: locked'], 'what the early read gave');
+""")
+
+    def test_a_relay_wait_that_runs_out_is_queued_and_not_failed(self):
+        """The relay never answers. The real runner kills the stand-in when the time is up (one second here, for the 180)."""
+        scenario("relay-queued", r"""
+const bin = path.join(tmpRoot, 't3-waits');
+const quick = (b, args, opts) => runCommand(b, args, { ...opts, timeout: 1000 });
+const saved = process.env.ASK_OWNER_T3_BIN;
+const detail = 'no relay reply within 180 s; the notice may still arrive';
+const nonceSent = () => /^NONCE: (.*)$/m.exec(fs.readFileSync(bin + '.in', 'utf8'))[1];
+const pick = (r) => [r.outcome, r.detail, r.nonce, r.relayThreadId, r.route];
+// t3 catches the kill and exits 130; a t3 killed before it is ready just dies.
+for (const [what, trap] of [['exits 130', "trap 'exit 130' TERM"], ['dies', '']]) {
+  fs.writeFileSync(bin, `#!/bin/sh\n${trap}\ncat > '${bin}.in'\nwhile :; do sleep 0.1; done\n`, { mode: 0o755 });
+  process.env.ASK_OWNER_T3_BIN = bin;
+  const before = Date.now();
+  resetAll();
+  setRelay(GOOD_RELAY);
+  const ended = await aoMod.sendRunEndNotice(quick, 'probe', ctx, { outcome: 'completed' });
+  same([ended.ok, ended.detail], [false, detail], `${what}: result`);
+  let rows = wrapperRows();
+  same(rows.map(pick), [['relay-queued-timeout', detail, nonceSent(), RELAY, 'relay']], `${what}: run end`);
+  same(rows[0].runOutcome, 'completed', `${what}: run outcome`);
+  const sentAt = Date.parse(rows[0].sentAt);
+  if (!(sentAt >= before && sentAt <= Date.now())) fail(`${what}: sentAt ${rows[0].sentAt}`);
+  resetAll();
+  setRelay(GOOD_RELAY);
+  const asker = aoMod.makeAskOwner(T3, { Effect, Schema, runCommand: quick }, { workflow: 'probe' });
+  await probe(function* () { return yield* asker.askOwner('approve-x', { title: 'Approve X?', choices: [] }, ctx); });
+  rows = wrapperRows();
+  same(rows.map((r) => r.outcome), ['relay-queued-timeout', 'ask-notified', 'ask-answered'], `${what}: ask rows`);
+  same([...pick(rows[0]), rows[0].ask], ['relay-queued-timeout', detail, nonceSent(), RELAY, 'relay', 'approve-x'], `${what}: ask row`);
+  same(rows[1].notified, false, `${what}: not known to have arrived`);
+  same(asks[0].opts.title.startsWith(`NOT NOTIFIED: ${detail}`), true, `${what}: card ${asks[0].opts.title}`);
+}
+// exit 130 with time to spare is an error of the relay, not a wait that ran out
+fs.writeFileSync(bin, "#!/bin/sh\ncat > /dev/null\nexit 130\n", { mode: 0o755 });
+resetAll();
+setRelay(GOOD_RELAY);
+await aoMod.sendRunEndNotice(runCommand, 'probe', ctx, { outcome: 'completed' });
+process.env.ASK_OWNER_T3_BIN = saved;
+same(wrapperRows().map((r) => [r.outcome, r.detail, r.nonce]), [['notify-failed', 'relay t3 exit 130: (no output)', undefined]], 'exit 130 in time');
 """)
 
     def test_the_timeouts_are_180_seconds_on_the_relay_and_30_on_the_direct_route(self):

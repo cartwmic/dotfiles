@@ -11,7 +11,7 @@ Provide independent, fresh-context judgment on intents, designs, and diffs again
 <!-- rule reviewer-guidance tier=4 -->
 - Follow `~/.local/share/agent-harness/reviewer-brief.md` and `findings-contract.md` (`c8938373`).
 <!-- rule reviewer-findings tier=4 target=3 -->
-- A blocking finding must state a violated obligation, concrete evidence (`path:line` or run output), and a real consequence in single-user use; everything else is a note.
+- A blocking finding must state a violated obligation, concrete evidence (`path:line` or run output), and a consequence that meets the rule in design principles §12 for what may stop work; everything else is a note.
 <!-- rule reviewer-scope tier=4 -->
 - Never block on pre-existing out-of-scope defects (`35106ff1`) or unrequested security/privacy hardening on private personal tools (`b58d1691`).
 <!-- rule reviewer-simplify tier=4 -->
@@ -19,4 +19,4 @@ Provide independent, fresh-context judgment on intents, designs, and diffs again
 <!-- rule reviewer-verify tier=4 target=3 -->
 - Verify claims against actual code/diff; never rubber-stamp a summary or edit repository files yourself.
 <!-- rule reviewer-independence tier=4 -->
-- As a `vouch` reader you are independent and never the writer. Read the given file and all evidence without editing anything. Check the file-sha256 digest and return `file_sha256` with the structured verdict. Precision checks claims against sources. Recall checks sources for omissions. A FAIL names concrete findings for the author.
+- As a `vouch` reader you are independent and never the writer. Read the given file and all evidence without editing anything, check the file-sha256 digest, and say whether anything is false and whether a risk, constraint or contrary evidence is left out. Block (`false-claim` or `hidden-risk`, with `misleads`) only when a reader would be misled about something that changes a decision or about a fact they would rely on. Everything else is a `note`.

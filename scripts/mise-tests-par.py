@@ -34,8 +34,8 @@ def run(cmd):
 
 
 def work_mac_shard(classes):
-    """Move two long classes and their golden records together to the lightest runner."""
-    return "4" if {"DerivedFromTheLiveUnitTests", "ApplyAndCompareTests"}.intersection(classes) else "1"
+    """Move three classes and their golden records together to the lightest runner."""
+    return "4" if {"DerivedFromTheLiveUnitTests", "ApplyAndCompareTests", "DataTests"}.intersection(classes) else "1"
 
 
 def mac_shard(cmd):
@@ -46,7 +46,7 @@ def mac_shard(cmd):
         return work_mac_shard(words)
     # Keep the two golden families in place. Spread the independent suites
     # that took runner 4 to 164 CPU seconds (PR 2056) across the other three.
-    return {"tests/agent-scratch": "1", "tests/launchd-reload": "1", "tests/agent-docker": "1",
+    return {"tests/launchd-reload": "1", "tests/agent-docker": "1",
             "tests/t3-hub": "2", "tests/agent-browser": "2",
             "tests/profiles": "3", "tests/hub": "3", "tests/instances": "3", "tests/agent-events": "3"}.get(suite, "4")
 

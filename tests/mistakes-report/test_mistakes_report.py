@@ -7,6 +7,8 @@ Run: python3 -m unittest discover -s tests/mistakes-report
 import html as htmllib
 import http.server
 import json
+import os
+import re
 import sys
 import tempfile
 import threading
@@ -108,7 +110,7 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         t = Path(self.tmp.name)
-        self.review, self.sessions, self.state = t / "review", t / "sessions", t / "state"
+        self.review, self.sessions, self.state, self.logs = t / "review", t / "sessions", t / "state", t / "logs"
         review_log(self.review)
         jsonl(self.sessions / "p/s1.jsonl", [])
         Shartifacts.store, Shartifacts.conflicts, Shartifacts.log = {}, 0, []
@@ -121,7 +123,7 @@ class Base(unittest.TestCase):
 
     def args(self, *extra):
         return mr.parser().parse_args(["--review-dir", str(self.review), "--sessions-dir", str(self.sessions), "--state-dir", str(self.state),
-                                       "--shartifacts", self.url, *extra])
+                                       "--logs-root", str(self.logs), "--copy-root", str(self.logs / "no-copy"), "--shartifacts", self.url, *extra])
 
     def run_at(self, now, model=fake_model, *extra):
         return mr.run(self.args(*extra), model_fn=model, now=now)
@@ -210,7 +212,8 @@ class ClassifyTest(Base):
         from unittest import mock
         err = io.StringIO()
         with mock.patch.object(mr, "call_claude", side_effect=RuntimeError("boom")), contextlib.redirect_stderr(err):
-            code = mr.main(["--review-dir", str(self.review), "--sessions-dir", str(self.sessions), "--state-dir", str(self.state), "--shartifacts", self.url])
+            code = mr.main(["--review-dir", str(self.review), "--sessions-dir", str(self.sessions), "--state-dir", str(self.state),
+                            "--logs-root", str(self.logs), "--copy-root", str(self.logs / "no-copy"), "--shartifacts", self.url])
         self.assertEqual(code, 1)
         self.assertEqual(err.getvalue().count("\n"), 1)
         self.assertIn("boom", err.getvalue())
@@ -270,6 +273,65 @@ class WeeklyTest(Base):
         self.assertEqual(rows[0]["input_tokens"], 400)
 
 
+class MissingReviewLogTest(Base):
+    def test_a_machine_without_the_review_log_never_shows_zero_findings(self):
+        (self.review / "x#1/findings.jsonl").unlink()
+        html = Path(self.run_at(NOW)["page_html"]).read_text()
+        self.assertIn("Blocking findings this week: not measured (the review log is missing on this machine). Last week: not measured", html)
+        self.assertIn("Escapes this week: not measured (the review log is missing on this machine)", html)
+        self.assertNotIn("Blocking findings this week: 0", html)
+
+    def test_a_blind_week_is_counted_from_the_log_when_it_becomes_last_week(self):
+        log = self.review / "x#1/findings.jsonl"
+        text = log.read_text()
+        log.unlink()
+        self.run_at(NOW)                                      # its snapshot has no findings because the log was missing
+        log.write_text(text)
+        later = NOW + 7 * DAY
+        with open(log, "a") as fh:
+            fh.write(json.dumps(finding("r5.f1", 5, later - DAY, "wrong again")) + "\n")
+        html = Path(self.run_at(later)["page_html"]).read_text()
+        self.assertIn("Blocking findings this week: 1. Last week: 2.", html)                # not the zeros of the blind run
+        self.assertIn("counted again from the review log", html)
+
+
+class OneCountOfEscapesTest(Base):
+    """The first section and table 2 give the same number of escaped bugs, whatever last week was counted from."""
+
+    def both(self, now=NOW):
+        text = htmllib.unescape(re.sub(r"<[^>]+>", "|", Path(self.run_at(now)["page_html"]).read_text()))
+        row = re.search(r"Escaped bugs\|+[^|]*\|+([^|]*)\|+([^|]*)\|", text)
+        return row.groups(), re.search(r"Escapes this week: (.*?)\. Last week: (.*?)\.\|", text).groups()
+
+    def test_last_week_from_a_snapshot_is_the_same_in_both(self):
+        self.run_at(NOW)
+        log = self.review / "x#1/findings.jsonl"
+        log.write_text("".join(line for line in log.read_text().splitlines(True) if '"escape"' not in line)
+                       + json.dumps({"event": "escape", "item": "x#1", "head": "h", "text": "late journey", "at": ISO(NOW + 6 * DAY)}) + "\n")
+        self.assertEqual(self.both(NOW + 7 * DAY), (("1", "1"), ("1", "1")))                    # last week's is only in the snapshot
+        log.unlink()
+        first, table = self.both(NOW + 7 * DAY)
+        self.assertEqual((first[1], table[1]), ("1", "1"))                                      # still counted, although today's log is gone
+        self.assertIn("the review log is missing on this machine", first[0])
+
+    def test_a_long_silence_is_not_measured_in_both(self):
+        log = self.review / "x#1/findings.jsonl"
+        log.write_text("".join(line for line in log.read_text().splitlines(True) if '"escape"' not in line))
+        first, table = self.both()
+        self.assertEqual(first, ("not measured: nobody has recorded one in the review log",) * 2)
+        self.assertEqual(table, ("not measured (nobody has recorded one in the review log)",) * 2)
+
+    def test_a_cut_off_review_log_is_said_in_both_and_a_zero_is_not_shown(self):
+        log = self.review / "x#1/findings.jsonl"
+        log.write_text("".join(line for line in log.read_text().splitlines(True)) + '{"event": "esc')
+        first, table = self.both()
+        self.assertEqual((first[0], table[0]), ("1", "1 (1 row of the review log could not be read)"))
+        with open(log, "a") as fh:
+            fh.write("\n" + json.dumps({"event": "round", "round": 9, "at": ISO(NOW + 13 * DAY)}) + '\n{"event": "esc')
+        first, table = self.both(NOW + 14 * DAY)
+        self.assertEqual((first[0], table[0]), ("not measured: nothing found, but 2 rows of the review log could not be read", "not measured (nothing found, but 2 rows of the review log could not be read)"))
+
+
 class PublishTest(Base):
     def test_one_409_is_retried_and_three_fail(self):
         mr.publish(self.url, self.state, "<p>1</p>")
@@ -302,10 +364,25 @@ class ToolErrorTest(Base):
         jsonl(self.sessions / "q/copy-of-s1.jsonl", session_rows())          # a copied session repeats every id
 
     def test_failures_count_once_per_tool_use_id(self):
-        failures, stats = mr.scan_tool_errors(str(self.sessions))
+        failures, stats = mr.scan_tool_errors(str(self.sessions), NOW - 14 * DAY)
         self.assertEqual(stats["results"], 5)
         self.assertEqual(sorted((t, m.split(":")[0]) for _, t, m in failures),
                          [("Bash", "Exit code 1"), ("Bash", "PreToolUse"), ("Bash", "PreToolUse"), ("bash", "Error")])   # t1 once, not twice; the decoy and the success not at all
+
+    def test_a_session_file_that_is_gone_when_it_is_opened_is_skipped(self):
+        (self.sessions / "p/gone.jsonl").symlink_to(self.sessions / "deleted")      # listed, but opening it finds no file
+        _, stats = mr.scan_tool_errors(str(self.sessions), NOW - 14 * DAY)
+        self.assertEqual((stats["files"], stats["results"]), (2, 5))
+
+    def test_a_session_file_too_old_for_last_week_or_a_saved_last_week_is_not_opened(self):
+        oldest = NOW - 14 * DAY - timedelta(hours=36)
+        for name, written in (("too old", oldest - timedelta(seconds=1)), ("saved week", oldest), ("last week", NOW - 14 * DAY)):
+            path = self.sessions / "p" / (name + ".jsonl")
+            jsonl(path, [{"type": "user", "timestamp": ISO(written), "message": {"content": [{"type": "tool_result", "tool_use_id": name, "is_error": True, "content": name}]}}])
+            os.utime(path, (written.timestamp(), written.timestamp()))
+        model = self.run_at(NOW)["model"]
+        self.assertEqual([(x["error"], x["last"]) for x in model["tools"] if x["last"]], [("last week", 1)])
+        self.assertEqual((model["stats"]["files"], model["stats"]["results"]), (4, 7))         # the two files of setUp, "saved week" and "last week"
 
     def test_the_table_groups_by_tool_and_error_start_and_sets_exit_codes_aside(self):
         r = self.run_at(NOW)["model"]

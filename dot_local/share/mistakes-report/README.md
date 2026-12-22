@@ -1,6 +1,6 @@
 # mistakes-report
 
-One script, run weekly by the coordinator's Retro lead keeper (schedule `mistakes-weekly`; since 2026-11-16 there is no systemd timer), that publishes one page on shartifacts with two tables of repeated mistakes. No new service, no join to T3. The design is the "smallest first step" in the agent-traces audit (shartifacts page 05b4024e55201cca4768a408, section 5; insights 1 and 2).
+One script, run weekly by the coordinator's Retro lead keeper (schedule `mistakes-weekly`; since 2026-11-16 there is no systemd timer), that publishes one page on shartifacts: how the development process did, then the mistakes that repeat. No new service, no join to T3. The design is the "smallest first step" in the agent-traces audit (shartifacts page 05b4024e55201cca4768a408, section 5; insights 1 and 2).
 
 Personal profile, Linux only (`docs/profiles.md`). Nothing is read on the work Mac.
 
@@ -10,9 +10,77 @@ Personal profile, Linux only (`docs/profiles.md`). Nothing is read on the work M
 |---|---|---|
 | reads | `~/.local/share/agent-traces/emitted/review/*/findings.jsonl` | The review log. Contract: `~/.local/share/agent-harness/findings-contract.md`. Blocking findings (`effective: blocking`) and `escape` events. |
 | reads | `~/.claude/projects/**/*.jsonl` | Claude Code session files. Failed `tool_result` blocks (`is_error`). |
+| reads | `~/.local/state/` (`--logs-root`) and the copy of omarchy's logs in `~/omarchy-state/` (`--copy-root`): `coordinator/actions.jsonl`, `agent-harness/guard.jsonl`, `agent-ops/agent-check.jsonl`, `agent-ops/agent-check-utility.jsonl`, `public-text-check/log.jsonl`, `agent-ops/workflows.jsonl` | For "How the process did", below. Merges and refusals go through `agent-harness/workflow_clients/fleet_sources.py`, the reader `fleet-view` and `coordinator-digest` use. |
 | calls | `claude -p --model claude-haiku-5-5` | Headless, no hooks, no tools, no session saved. One call per 20 items. |
 | writes | `~/.local/state/mistakes-report/` | State, below. |
 | publishes | `https://shartifacts.internal.cartwmic.com` | One html page, created once, updated in place (POST, then GET and PUT with `base_version`; a 409 is retried up to 3 times). |
+
+## How the process did
+
+The first section (`process_week.py`). No model: it counts log rows for the 7 days up to the run beside the 7 days before.
+
+The landing log has rows of two tools. Up to #2122 `land` also ran the reviews: rows with action `land`, stage `review` or `flag`, and `flag-ruling`. Since then `change review` does, and its rows have the action `review`. Both are read, and a week or a PR can have rows of both.
+
+| Number | Meaning |
+|---|---|
+| PRs merged by land, by the owner's override | `land` results `merged`; approved `owner-override` results, which went past the review. Each PR once, at its first merge. Merges made any other way are not in this log. `land` writes a `merge` row with outcome `sending` just before it merges. Such a row must name its PRs, as a merge must. A PR with such a row and no final row that says it merged is not counted; the page says how many there are, whether or not GitHub confirmed the merge. The two medians below leave it out and say so too; when it is the only one of that week they read "not measured". |
+| Review rounds per merged PR | Median, up to the merge. In the old rows a round is one `land` run in which a reviewer wrote a new review of the PR. In the new ones it is one `round` number of the PR with a `recorded` or `incomplete` row: several reviewers, or a cancelled round that was run again, are still one round, and `unchanged` is not a new review. A round for the PR in the review log counts too; neither tool writes there. A review whose row has no `pr` but names several PRs in `prs` is counted for none of them, and the page says for how many tries that was so. |
+| Time to merge | Median. From the start of the first review or of the first `land` run on the PR, whichever came first, to its merge, by `land` or by override: the `sending` row of the run that merged it, or its result when it has none. A cancelled review or a refused try counts as a start. When the PR was opened is not in these logs. |
+| Tries at landing that were refused | Final `land` refusals, in total and by the stage that refused. A refusal of `change review` is not one. A try that T3 cut off counts at the merge, whatever it was doing. A stage the page does not know counts as "at another step". |
+| Escaped bugs | The same figures as table 2. They are written by hand, so when none was written in the last 4 weeks both places say "not measured" and since when, not 0. |
+| Guardrail tables | One row per rule in `guard.jsonl`, per check in `agent-check.jsonl`, plus `public-text-check`, `land-flagger` (the small model that points reviewers at changes) and `utility-sample`. |
+| Refused | `refuse` and `deny` rows (the check on agents' briefs writes `launch` as the `door`, not a rule; its `told`, `reseat` and `unsourced` rows are notes and are not counted); for the small models the outcome `refused`. `agent-check` writes a refusal to both logs: a row in `guard.jsonl` is left out only when its twin (same rule, time and session) is in `agent-check.jsonl`. |
+| Flags sent for review | `counted`, `churn`, `warn`, `critical`, `reassess` (`OUTCOMES`), the flags of `land-flagger` (`flag-ruling` rows, or `hint` rows with `positive`), and `handoff` of `quiet-judge` (a silent thread that is stuck): the check raised a flag and did not itself refuse. The flag does not say how the work ended. |
+| Let through | `let-through` rows (a second flag after a refusal), `override` rows in `guard.jsonl`, `skipped` rows of `public-text-check`. A rule that writes no such row shows "not measured". |
+| How many were right | The latest weekly sample (`agent-check utility-sample`) on each machine, with its dates. Samples are never added up. It is not random: it takes every refusal of its 7 days whose corrected reply it can find, and a small model grades them. The page says so beside a removal proposal. For `land-flagger` it is "not measured": no log says it. |
+| Cost | An estimate, for this week and the week before. `cost_usd` in the logs: the provider's price, or list price when it gave none. A call with no `cost_usd` is never counted as free: the page says how many had no price. `change review` writes 0 for a call with no price, so a 0 there is read as no price. An amount below one cent shows as "under $0.01". On/off rows and skipped checks are not calls. The reply checks (`stop`) are sent together and the log puts the cost on the first, so they share one figure. |
+
+**Cleaning.** Each raw row goes through one `pick_*` function in `process_week.py`, which checks the type of every field it uses. A row with a wrong type, an unknown outcome, or a time that has not come yet is skipped. So is a merge that does not name its repo and PRs, any landing row but a refused result that names no PR at all, a landing row with no `duration_ms`, an on/off row with no `mode`, and an `agent-check` row in `guard.jsonl` that is not a refusal. In the landing log `LANDED` lists every stage and outcome that `land` and `change review` write, also those the page does not count; any other is skipped. Only rows of other actions there are left out without a word. In the weekly sample log every row must be a sample. The page says how many were skipped, and each number they could change says so too: a 0 then reads "not measured". A rule name that is not a short identifier (letters, digits, `. _ / : -`) counts as "other". If the section fails all the same, the page says so in one line, the other tables are still made, and `process_error` in `runs.jsonl` holds the error.
+
+**Two machines.** The report runs on the agent pod. It reads its own logs in `~/.local/state/` and a copy of omarchy's in `~/omarchy-state/`, laid out the same way. It does not make that copy (`copy_landing_log.py` on omarchy sends the landing log, once a day): when nothing has filled the folder, the page says that omarchy's logs are missing. An event that is in both files counts once; equal rows within one file all count. A landing row is recognised by the fields the page uses, so a full row and its cut-down copy are one event. Any other row is recognised by its `action_id`, or by all its values when it has none: those logs are copied whole, and different events in them can look the same in the few fields the page uses. The paths are one table, `LOGS`. On omarchy itself the local logs are the real ones, so no copy is read unless `--copy-root` names one.
+
+- A number that covers one machine says which ("the pod only"). A log that is not in the copy reads "not copied from omarchy".
+- The landing log holds long free text, so only a cut-down copy of it reaches the pod, at the same path. A copy keeps only rows whose `action`, `stage` and `outcome` are on its list, and only the fields named here. Never `fitsReason`, a reviewer's words, or the text of `reason`:
+
+  | Rows | Fields | Values of `stage`: `outcome` |
+  |---|---|---|
+  | `land`, `owner-override` | `ts`, `action`, `stage`, `outcome`, `run`, `change_id`, `repo`, `prs`, `duration_ms`, on a landing `merge_sha`, on an override also `card` and the fixed word `given` for `reason` (a landing without them is a skipped row), `failed_stage` (without it a refusal counts under "the log does not say where"; `other` is a step the copy does not name), and on `review` rows `pr`: a whole number, the PR that was reviewed | the page counts `result`: `merged`, `refused`, `approved`; `review`: `written`; `merge`: `sending`. Any other row only helps to date the first try |
+  | `flag-ruling` | `ts`, `action`, `stage`, `outcome`, `run`, `change_id`, `repo`, `prs`, `duration_ms`, `pr` and `id` (which flag) | `review`: `confirmed-new`, `duplicate`, `dismissed`. The page counts them as the flags of `land-flagger` |
+  | `review` | `ts`, `action`, `stage`, `outcome`, `run`, `change_id`, `repo`, `pr`, `duration_ms`, `round`, and on `hint` rows `cost_usd` and `positive` | `review`: `recorded`, `incomplete`, `unchanged`, `ok`, `refused`; `hint`: `checked`, `abstain`, `ok`, `refused`; `load`: `ok`, `refused`; `result`: `reviewed`, `incomplete`, `refused`, `failed`, `cancelled`. The page counts `recorded`, `incomplete` and `checked`; the others date the first review |
+
+  The old `land` rows with stage `flag` and outcome `checked` are the small model's calls. A copy keeps their `cost_usd` too.
+- `agent-ops/workflows.jsonl` gets rows every hour, so the time of its last row is the age of each machine's logs. The page prints it, and warns when it is missing or older than 36 hours. The copied landing log is the one exception, because it comes on its own, once a day: its age is the time the copied file was written. The page prints that too, since what landed after it is not counted. Older than 36 hours, the page warns, and every number that rests on the landing log says when it was last copied. A copy is made on a quiet day as well, so a quiet log is not taken for a stopped copy. The page also lists the last row of every other log, without a warning: a quiet log is not a broken one.
+- Review records are copied into the pod's own review folder with no mark, so that folder is read once and stands for both machines. If that copy stops, only the age of the newest record shows it.
+
+A number a log cannot give is never 0: the page says "not measured" and why (the log is missing, starts later or stopped earlier). Missing logs are named at the top of the section, with the number of rows skipped. A cut-off last line is a skipped row. A "not measured" keeps the note the number would have had. An empty week inside a log that goes on is a real 0, except for a check that logs each answer: with no answer in a week it reads "it gave no answer in that time".
+
+**Removal proposals.** The owner decides; nothing is removed by code. A proposal is one of three claims, and `land-flagger` is never proposed:
+
+| Claim | Period | It rests on |
+|---|---|---|
+| `public-text-check` caught nothing | the last 4 weeks | the public-text log |
+| A small model caught nothing: nothing refused, flagged or let through, and no sample from that time holds a refusal, graded or not | the last 4 weeks | the small-model log and the refusal log. No row of the sample log from that time was skipped |
+| Fewer than half of a small model's sampled refusals were right, on every machine with a sample | the days the usable samples cover, up to now | the small-model log, and a usable sample from at least one machine |
+
+One test, `lacking()`, asks whether the evidence for the claim is complete for the whole period on **every machine the page reads**. A period is made up to whole weeks. All of this must hold on each machine:
+
+| Evidence | Needed for |
+|---|---|
+| The hourly clock is at most 36 hours old; for a copied landing log, the copy is | every claim |
+| The log is there, starts before the period, and its last row (for a copied landing log, the copy) is at most 36 hours old | every log above except the sample log |
+| No row in the period was skipped; a cut-off last row is a skipped row | every log above |
+| The check has a record from before the period | every claim |
+| It was on when the period began, and never off in it | small models |
+| It gave an answer in each week of the period (a failed call is no answer). Only the small models and `public-text-check` log each check | every claim |
+| Either a usable sample: the newest one, at most 14 days old, at least 20 graded refusals, and it says its window, how many it could not match and how many it could not grade. Or no refusal by this check, in its logs or in any sample there, and no skipped row in the sample log there, since the first day the usable samples cover: then there was nothing to sample | the sample claim |
+
+If anything is missing there is no proposal, and the page says what is missing and on which machine under "Not proposed, and why". The sample log needs no older rows: its newest row says itself which days it covers. The sampler runs on omarchy only. When the check refused something on a machine with no usable sample there is no proposal, and the page says since when, on which machine, and why. It gives no number: the logs and the samples can each hold refusals that the other lacks. A sample holds a refusal when `sampled`, `unmatched` and `errors` add up to more than 0; one that lacks `unmatched` or `errors` is taken to hold one. Apart from the refusals it holds, a sample that is not usable neither supports nor stops a proposal. If one from the last 4 weeks holds refusals, the check is not said to have caught nothing.
+
+A guardrail that by design runs on one machine only is therefore never proposed by a page that reads two: the other machine has no record of it, and the page cannot tell "does not run there" from "the record is lost". The reason shown is "it has no record before ...".
+
+A check done by code (every rule in the refusal log that calls no model) logs only what it stops, so a quiet week of it cannot be told from a week in which it did not run. It is never proposed. When it caught nothing in 4 weeks and all the other evidence is complete, one sentence under the proposals names it and says why.
+
+Only counts, rule names, dates and file names reach this section: no reason, command or message text. A new rule needs no change here: it appears under its raw name until `WHAT` in `process_week.py` says what it stops. A new outcome in `agent-check.jsonl` needs a line in `OUTCOMES`; until then its rows are skipped and counted.
 
 ## Table 1 and 2: mistake classes
 
@@ -20,15 +88,15 @@ Personal profile, Linux only (`docs/profiles.md`). Nothing is read on the work M
 
 The model sees, per item: kind (finding or escape), item, text (1500 characters), obligation or `found_by` (300). It answers `{"<number>": "<class id>"}`. A reply with a missing number, a number outside the batch or an id outside the list is asked for again once; if items still have no class the run fails, publishes nothing and keeps the answers it has.
 
-Counted: blocking findings by their log time, this week against last; escapes the same, plus "all records" (every escape in the log). Two examples per class: the newest.
+Counted: blocking findings by their log time, this week against last; escapes the same, plus "all records" (every escape in the log). When the review log is missing, or does not cover a week, that week's counts and totals say "not measured". Two examples per class: the newest.
 
 ## Table 3: failed tool calls
 
-No model. A result counts once per `tool_use_id` (the files repeat records per content block and hold copies of resumed sessions). Rows group by tool name and the first 100 characters of the first line of the error text, with `<tool_use_error>` tags removed. When the second line is an `at [...]` pointer (which argument a check complained about) it is added to the text. Every `Invalid parameters for tool 'X'` failure of one tool is one group, whatever argument it names; the row shows the commonest wording and how many other wordings it covers. A first line that is exactly `Exit code N` is a command's own exit status: counted in one summary line under the table, not as rows. Top ten by the larger of the two weeks.
+No model. The session files are those of the machine the report runs on, and the page says so. A file last written more than 36 hours before the two weeks began is not opened: it cannot hold a result from them or from a saved last week, and reading every old session can take longer than the job may run. A result counts once per `tool_use_id` (the files repeat records per content block and hold copies of resumed sessions). Rows group by tool name and the first 100 characters of the first line of the error text, with `<tool_use_error>` tags removed. When the second line is an `at [...]` pointer (which argument a check complained about) it is added to the text. Every `Invalid parameters for tool 'X'` failure of one tool is one group, whatever argument it names; the row shows the commonest wording and how many other wordings it covers. A first line that is exactly `Exit code N` is a command's own exit status: counted in one summary line under the table, not as rows. Top ten by the larger of the two weeks.
 
 ## Weeks and snapshots
 
-This week is the 7 days up to the run; last week the 7 days before. After each run `snapshots/YYYY-MM-DD.json` keeps this week's counts. A later run takes as last week the snapshot whose week ended within 36 hours of its own week start and which was made with the same class list; otherwise (the first run, a missed week, a changed class list) it counts last week from the logs and says so on the page. A same-day rerun therefore never takes its own snapshot as last week.
+This week is the 7 days up to the run; last week the 7 days before. After each run `snapshots/YYYY-MM-DD.json` keeps this week's counts. A later run takes as last week the snapshot whose week ended within 36 hours of its own week start and which was made with the same class list; otherwise (the first run, a missed week, a changed class list) it counts last week from the logs and says so on the page. A snapshot from a run that could not read the review log for its week is used for the tool table only: findings and escapes are then counted again from the log. A same-day rerun therefore never takes its own snapshot as last week.
 
 ## State files (`${XDG_STATE_HOME:-~/.local/state}/mistakes-report/`)
 
@@ -36,8 +104,8 @@ This week is the 7 days up to the run; last week the 7 days before. After each r
 |---|---|
 | `page-id` | The shartifacts page id. Delete it to publish a new page. |
 | `classifications.json` | `{"classes_hash", "labels": {"<item>\|<finding id>": "<class id>"}}`. Escape keys are `<folder>\|escape\|<sha1 of item, head, text>`. |
-| `snapshots/YYYY-MM-DD.json` | `{start, end, classes_hash, findings: {class: n}, escapes: {class: n}, tool_errors: [[tool, key, n]], command_exits}` for the week ending at the run. |
-| `runs.jsonl` | One line per run: run id, UTC time, duration, items classified, calls, tokens, list-price cost, counts, page id and version, where last week came from. |
+| `snapshots/YYYY-MM-DD.json` | `{start, end, classes_hash, findings: {class: n}, escapes: {class: n}, tool_errors: [[tool, key, n]], command_exits, review_gap}` for the week ending at the run. |
+| `runs.jsonl` | One line per run: run id, UTC time, duration, items classified, calls, tokens, list-price cost, counts, page id and version, where last week came from, `logs_missing`, `logs_old`, `rows_skipped` and `removal_proposals`, or `process_error`. |
 | `page.html` | The last page built. |
 
 ## Run it
@@ -45,6 +113,7 @@ This week is the 7 days up to the run; last week the 7 days before. After each r
 ```
 mistakes-report                 # classify, build, publish; prints tokens, cost and the page URL
 mistakes-report --no-publish    # write page.html in the state directory and stop; saves no snapshot
+mistakes-report --copy-root DIR # read omarchy's copied logs from DIR
 ```
 
 Tests: `python3 -m unittest discover -s tests/mistakes-report` (the model and shartifacts are replaced by fakes).

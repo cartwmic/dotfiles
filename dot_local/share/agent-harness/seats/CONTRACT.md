@@ -4,6 +4,15 @@ A seat describes a job. The seat brief says what the agent does.
 The model table selects who runs it, and the harness settings select
 which tools and skills the session receives.
 
+There are five roles: main, coordinator, lead, reviewer and computer.
+Homelab chat is a chat bot with its own limits, not a role.
+
+Builder and scout are model settings, not roles. They have no brief. The
+owner picks what helpers and scheduled reads run on with their rows in the
+model table (`seat-models set builder`, `seat-models set scout`). Their
+Claude settings are under `helper_settings` in `seats.json`. The scout
+settings keep the write lock that scheduled read-only jobs run under.
+
 ## Models on personal hosts
 
 Chezmoi seeds `~/.config/agent-harness/seat-models.json` once, from
@@ -47,7 +56,10 @@ settings and the seat environment. On personal, coordinator, lead, reviewer and
 computer deny no tool. The work profile keeps the denials it had, listed in
 `work_deny_tool_classes`.
 Scout keeps Bash for searches and must follow its read-only brief. Personal
-scouts also deny questions and push notifications. Builder keeps the running
+scouts also deny questions and push notifications. A tool class with `except`
+blocks its whole MCP server but that one tool: Claude Code gets it as a
+PreToolUse hook, and `scripts/rules.py check` compares the hook's matcher and
+settings and runs its command. Builder keeps the running
 jobs stop hook. Homelab chat keeps its own allowlist. Lead turn-end runs
 from the global settings.
 

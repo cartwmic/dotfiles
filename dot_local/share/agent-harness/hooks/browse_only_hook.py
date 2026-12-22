@@ -9,6 +9,7 @@ nothing else - the Claude and Antigravity adapters read exit 2 as "deny" - so no
 (argparse exits 2 on bad usage and would deny every command): --harness is parsed by hand, any
 value is accepted and logged as given, and every parse or runtime error - including a missing
 or unreadable core - exits 0 (fail open) after writing one "error" line to the log.
+A check that hangs is refused: after DEADLINE_S, by guard_deadline.py, which writes its own line to guard.jsonl.
 
 Log: one JSON line per refusal or error, appended to
     ${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness/browse-only.log
@@ -16,7 +17,7 @@ Log: one JSON line per refusal or error, appended to
     allowed profile-count row, the whole fixed PROFILE_COUNT_COMMAND), "outcome": "refused"|"allowed"|"error"}
 No command text is logged except the fixed profile-count constant, and no secret is logged. A log write that fails is ignored.
 
-The decision core is browse_only.py beside this file (the one rule table), loaded by path (load_core); this file is the
+The decision core is browse_only.py beside this file (the one rule table), loaded by path (load); this file is the
 adapter: it reads stdin, supplies the read_text port and HOME, and answers in exit codes.
 """
 import json
@@ -26,25 +27,35 @@ import types
 from datetime import datetime, timezone
 
 
-def load_core():
-    """The core, compiled from browse_only.py beside this file and run as a module of its own.
+CHECK = "browse-only check"
+DEADLINE_S = 15  # the slowest honest run seen on a busy computer took 4.5 s
+
+
+def load(name):
+    """A module compiled from its file beside this one and run as a module of its own.
 
     Not `import browse_only`: the import system prefers a folder or an extension module of that name
     over the .py file, and an agent can write to this folder, so a planted browse_only/__init__.py
     or browse_only.*.so would replace the guard. No sys.path change and no compiled-copy lookup.
     """
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "browse_only.py")
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".py")
     with open(path, "rb") as f:
         source = f.read()
-    module = types.ModuleType("browse_only")
+    module = types.ModuleType(name)
     module.__file__ = path
-    sys.modules["browse_only"] = module
+    sys.modules[name] = module
     exec(compile(source, path, "exec"), module.__dict__)
     return module
 
 
+if __name__ == "__main__":  # before the core loads, so a slow load counts too
+    try:
+        load("guard_deadline").arm(CHECK, DEADLINE_S)
+    except (OSError, SyntaxError):
+        pass  # no limit of its own then; the limits around this hook still hold
+
 try:
-    browse_only = load_core()
+    browse_only = load("browse_only")
 except Exception:
     browse_only = None
 

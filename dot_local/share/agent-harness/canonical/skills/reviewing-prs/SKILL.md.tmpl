@@ -38,7 +38,7 @@ Review the work, not the person.
 | intent-fit | Does the diff do what the stated intent says, all of it and nothing unrelated? Name a missing part, an unrelated change, a claim the diff does not support, or a doc or contract it makes false. If there is no stated intent, say what a reviewer cannot judge without it. |
 | correctness | Which concrete input, state or sequence makes the changed code behave wrongly (crash, wrong result, data loss, race, regression)? Give the input and the line. |
 | security | Does the change open a path from untrusted input, a credential, or regulated or sensitive data to a place it must not reach: injection, authorization bypass, unsafe deserialization, secrets in code or logs? Name the source, the path and the sink. |
-| tests | Would the tests fail if the changed behavior were wrong? Name a changed behavior with no test, or a test that cannot fail or mirrors the implementation. |
+| tests | Would the tests catch a regression and survive a behavior-preserving refactor? Flag missing, redundant or brittle tests, including tests that cannot fail or mirror the implementation. Even small changes need pure tests for new pure logic and caller proof for wiring and effects. |
 | maintainability | Does the diff add a lasting cost to the next person who changes this code: duplication, a needless abstraction or layer, a hidden coupling, a misleading name, dead code? Name the cost and who pays it. Judge against the repository's rules and the design principles below, including PR size against the stated limit, the split across CODEOWNERS owners, and the PR template. |
 
 1. **Write one packet per axis.** It holds the axis question, the severity bar (section 3), the intent sources, the repository rules, the size and shape record, the diff `merge_base..head`, a read-only checkout at head, and the files to cover. Tell the reviewer to give every finding a `scope` and a `covered by`, as in step 3.
@@ -96,6 +96,9 @@ The draft has a summary, inline comments, and an event: COMMENT, REQUEST_CHANGES
 - **Optional points.** When the draft recommends Approve, frame every point as optional: the author can take it now or in a follow-up, never as a step before merge.
 - **Every inline line** lies inside a diff hunk at head.
 - **Write the summary and inline comments in the owner's voice** with the no-ai-slop skill, review comments register. Change wording only: keep every finding, file:line, identifier and quoted string.
+{{ if eq .profile "personal" -}}
+- **Start the summary with the agent-written header,** so the text the owner approves is the text that is posted. It is the line `> [!NOTE]`, the line `> 🤖 Agent-assisted reply for @LOGIN` (`gh api user --jq .login` prints LOGIN), then a blank line. The gh wrapper refuses an agent's review without it. A review with only inline comments still needs a summary for the header. An approval without any text needs none.
+{{ end -}}
 - **Tell the owner** in your report that you used no-ai-slop for the draft.
 
 ## 6. Owner review, then post

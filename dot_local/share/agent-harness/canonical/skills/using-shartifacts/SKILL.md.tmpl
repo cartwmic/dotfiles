@@ -41,12 +41,13 @@ command `shx-note-image`.
   for an edit that makes no choice.
 - `ledger publish-plan --help` has the rest.
 {{- else -}}
-- A lead's plan page, the page that shows Michael the plan's choices, is published with
-  `shartifact-publish` (see "Publish a large page"). All final pages require
-  `--sign-off FILE` with `sign_off` true from `vouch verify --json FILE`. Use
-  `--draft FILE` for a visible [UNVOUCHED] draft. Never POST or PUT it by hand.
-- A later version goes through `update_artifact` (read `base_version` with `get_artifact`) with
-  `content` set to the line `<!-- vouched-file: /abs/path -->` and then the re-vouched file's
+- A lead's plan page, the page that shows Michael the plan's choices, goes out as a draft, like
+  every design and plan: `shartifact-publish --draft FILE` (see "Publish a large page"). It is not
+  put through the `vouch` check. Never POST or PUT it by hand.
+- Audits, closeouts and other final pages need `--sign-off FILE` with `sign_off` true from
+  `vouch verify --json FILE`.
+- A later version goes through `update_artifact` (read `base_version` with `get_artifact`). A
+  signed-off page takes `content` set to the line `<!-- vouched-file: /abs/path -->` and then the re-vouched file's
   exact bytes. Without that first line the PreToolUse guard refuses it. A `--draft` page (its
   title starts `[UNVOUCHED]`) takes `update_artifact` with plain content.
 - Michael decides the plan's choices in the thread. Write each material choice on the PR
@@ -65,12 +66,18 @@ readable artifact: it needs no sign-in, and it applies the sign-off check (Lock 
 
 ```sh
 shartifact-publish --title "My page" --kind html --draft page.html   # prints the id, then the /view/<id> URL
-shartifact-publish --title "Phase 4 plan" --sign-off plan.md          # the file must pass `vouch verify` at level sign-off
+{{ if $work }}shartifact-publish --title "Phase 4 plan" --sign-off plan.md          # the file must pass `vouch verify` at level sign-off
+{{- else }}shartifact-publish --title "Phase 4 plan" --draft plan.md             # a design or plan: no check
+shartifact-publish --title "Phase 4 audit" --sign-off audit.md        # a final page: must pass `vouch verify` at level sign-off
+{{- end }}
 shartifact-publish --check <id>                                       # draft, vouched, or unvouched: <why>
 ```
 
-A title with closeout, sign-off, audit, report, plan, intent or design doc in it is a sign-off
+{{ if $work }}A title with closeout, sign-off, audit, report, plan, intent or design doc in it is a sign-off
 document: publish it with `--sign-off FILE`, or mark it a draft with `--draft`. On the personal
+{{- else }}Every page takes one of the two flags: `--sign-off FILE` for a final page such as an audit or a
+closeout, `--draft FILE` for a design, a plan or anything unfinished. On the personal
+{{- end }}
 profile the PreToolUse guard refuses a raw `curl` POST or PUT to `/api/artifacts` and an
 unvouched sign-off publish through the MCP tool. `GET /api/artifacts/<id>`, comments, storage and
 `/api/media` are not touched. To update a page in place, call `update_artifact` (read the latest

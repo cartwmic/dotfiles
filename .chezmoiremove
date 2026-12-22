@@ -15,7 +15,6 @@
 .local/share/agent-harness/agent_check/gold/unlinked-report.jsonl
 .local/share/agent-harness/agent_check/gold/unvouched-artifact.jsonl
 .local/share/agent-harness/agent_check/gold/intent-preservation-plan.jsonl
-.local/share/agent-harness/agent_check/usecases/churn.py
 .local/share/agent-harness/obligation_kernel
 .local/share/agent-harness/seats/seat_bind.py
 .local/share/agent-harness/workflow_clients/github-checks-cli.ts
@@ -313,6 +312,13 @@ bin/herdr-jump
 {{ if eq .profile "personal" -}}
 .local/share/agent-harness/seats/models.json
 .local/share/agent-harness/seats/rule-tiers.json
+{{ end -}}
+
+# Retired 2026-12-22: the builder and scout role files. Both are model settings now (helper_settings in seats/seats.json). Personal only, as above.
+# Prune once every personal machine has applied.
+{{ if eq .profile "personal" -}}
+.local/share/agent-harness/seats/builder.md
+.local/share/agent-harness/seats/scout.md
 {{ end -}}
 
 # Personal hook migration. Keep the standalone reader and its acknowledgment state.

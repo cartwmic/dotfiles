@@ -240,6 +240,17 @@ class OsWith:
     def getcwd(self):
         return self.cwd if self.cwd is not None else os.getcwd()
 
+    def statvfs(self, path):
+        """The space at `path`: in blocks of 4096, the size and the use that the file FAKE_SPACE names holds, when a test sets it (CMD can rewrite the file).
+        When FAKE_SPACE names a folder, the space is the real one that folder is on."""
+        fake = self.environ.get("FAKE_SPACE")
+        if not fake or os.path.isdir(fake):
+            return os.statvfs(fake or path)
+        with open(fake) as f:
+            words = f.read().split()
+        size, used = (int(w) for w in words) if len(words) == 2 else (1, 0)   # read while CMD was writing it: an empty space
+        return types.SimpleNamespace(f_blocks=size, f_bfree=size - used, f_frsize=4096)
+
     def __getattr__(self, name):
         return getattr(os, name)
 

@@ -51,6 +51,27 @@ same(Object.keys(c2).sort(), ['brief', 'thread', 'timeout'], 'second run options
 same(c2.thread, { threadId: id1 }, 'second run continues the saved thread');
 same(saved()['steward-x-list'], id1, 'the saved id is unchanged when the thread is continued');
 same(savedRows('steward-x-list').length, 1, 'continuing a saved thread logs no thread-saved row');
+const configureArgs = (id, m) => ['thread', 'configure', id, '--provider', m.instanceId, '--model', m.model, ...m.options.flatMap((o) => ['--option', `${o.id}=${o.value}`])];
+same(configures(), [configureArgs(id1, scoutModel)], 'a new thread is started on the scout model; only a continued one is given it');
+
+// the owner points the scout setting at another model: the saved thread is given that model before its turn, and keeps its id
+const otherModels = path.join(path.dirname(threadsFile), 'other-scout-models.json');
+const otherData = JSON.parse(fs.readFileSync(modelsPath, 'utf8'));
+otherData.scout = { label: 'Another scout', instanceId: 'antigravity', model: 'gemini-4-hydrogen', options: [{ id: 'thought_level', value: 'medium' }] };
+fs.writeFileSync(otherModels, JSON.stringify(otherData));
+process.env.SEAT_MODELS_PATH = otherModels;
+const switched = await runAsync('steward-x-list', {});
+if (switched.calls.length !== 1) fail(`the run on another scout model: ${JSON.stringify(switched.result)}`);
+same(configures().at(-1), configureArgs(id1, modelOf(otherData.scout)), 'a changed scout setting reaches the saved thread');
+same(switched.calls[0].opts.thread, { threadId: id1 }, 'the thread that got the new model is the one that runs');
+process.env.SEAT_MODELS_PATH = modelsPath;
+
+// the model cannot be set: the read still runs, and the log says the model may be old
+setSendMode('fail');
+const unset = await runAsync('steward-x-list', {});
+setSendMode('ok');
+same(unset.calls.map((c) => c.name), ['run-steward'], 'a failed model switch does not stop the read');
+same(logRows().filter((r) => r.outcome === 'thread-model-not-set').map((r) => [r.workflow, r.threadId]), [['steward-x-list', id1]], 'a failed model switch is logged once, with the thread');
 
 // another steward has its own thread
 const effRun = await runAsync('steward-token-efficiency', {});
@@ -205,6 +226,8 @@ for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-
       if (/publish nothing/i.test(brief)) fail(`${st} must not say "Publish nothing": ${brief}`);
       if (!/Edit no repo or file, open no PR/.test(brief)) fail(`${st} must still forbid repo edits and PRs: ${brief}`);
     } else if (!/read-only/i.test(brief) && !/change nothing/i.test(brief)) fail(`${st} brief must say it is read-only: ${brief}`);
+    // Scout has no role file: a scout brief carries its standing rules itself, and a lead brief does not.
+    for (const rule of [/read your earlier turns first and report only what changed/, /Give the source of every number/]) if (brief.startsWith('Seat: Scout') !== rule.test(brief)) fail(`${st}: the daily-read rule ${rule} belongs in scout briefs only: ${brief}`);
     // The scout loads no X tool or browser: the brief must name the x-list tool and keep the blocking commands out of reach.
     if (st === 'steward-x-list' && !(/x-chrome ensure/.test(brief) && /main\.ts scan/.test(brief) && /\$\(date \+%F\)/.test(brief) && /never run `pass`, `phrase-block`, `phrase-decline`, `enable-blocking` or `import-session`/.test(brief) && /tail --pid/.test(brief) && /must not end/.test(brief) && /bare word NONE/.test(brief))) fail(`${st} must tell the scout to run x-chrome ensure and the read-only scan, and forbid pass and phrase-block, and wait with tail --pid, and say it must not end the turn, and reply with the bare word NONE: ${brief}`);
     if (st === 'steward-x-list-audit' && !(/x-chrome ensure/.test(brief) && /main\.ts audit-read/.test(brief) && /never run `pass`, `phrase-block`, `phrase-decline`, `enable-blocking` or `import-session`/.test(brief) && /tail --pid/.test(brief) && /must not end/.test(brief) && /bare word HEALTHY/.test(brief))) fail(`${st} must tell the scout to run x-chrome ensure and audit-read, and wait with tail --pid, and say it must not end the turn, and reply with the bare word HEALTHY: ${brief}`);
@@ -240,7 +263,7 @@ process.env.SEAT_MODELS_PATH = '/nonexistent/models.json';
 const noSeats = await runAsync('steward-token-efficiency', {});
 if (noSeats.result.outcome !== 'config-failed' || noSeats.calls.length !== 0) fail(`no seat file: ${JSON.stringify(noSeats)}`);
 const wd = await runAsync('watchdog-hourly', {});
-if (!['healthy', 'skipped-disabled'].includes(wd.result.outcome) && !String(wd.result.outcome).startsWith('alerted')) fail(`watchdog broke without a seat file: ${JSON.stringify(wd.result)}`);
+if (!['healthy', 'skipped-disabled', 'info-logged'].includes(wd.result.outcome) && !String(wd.result.outcome).startsWith('alerted')) fail(`watchdog broke without a seat file: ${JSON.stringify(wd.result)}`);
 process.env.SEAT_MODELS_PATH = modelsPath;
 
 // a steward switched off in schedule-approvals.yaml starts nothing
@@ -591,7 +614,7 @@ for (const settledMeanwhile of [true, false]) {
   const recorded = { 'run-steward': JSON.parse(JSON.stringify(script.agentOutcomes['run-steward'])) };
   const until = journal['settle-deadline'].until;
   const runId = runIdOfRun();
-  for (const k of Object.keys(journal)) if (!['check-approval', 'run-precheck', 'load-steward-thread', 'save-steward-thread', 'settle-deadline'].includes(k)) delete journal[k];
+  for (const k of Object.keys(journal)) if (!['check-approval', 'run-precheck', 'load-steward-thread', 'set-thread-model', 'save-steward-thread', 'settle-deadline'].includes(k)) delete journal[k];
   clearAll();
   setSettle('none');
   const settleNow = () => {

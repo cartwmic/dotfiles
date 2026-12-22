@@ -7,9 +7,9 @@ can keep its real start for the first call (or a few that check the process itse
 What is the same as a started process:
   - the script's own code runs afresh each call (new globals, `__name__ == "__main__"`), so its module-level state and environment reads start clean;
   - modules the script imported from its own folder during the call (its helpers) are dropped afterwards; a helper the test had already imported stays loaded and is shared with the test and later calls;
-  - sys.path, sys.argv, sys.stdin, sys.stdout, sys.stderr, the environment and the time zone are put back when the call ends;
+  - sys.path, sys.argv, sys.stdin, sys.stdout, sys.stderr, the environment, the time zone and the alarm (SIGALRM and its timer) are put back when the call ends;
   - `sys.exit(n)` becomes the return code; an uncaught exception prints its traceback to stderr and returns 1; a string passed to exit goes to stderr, code 1.
-What is not the same: the working folder (pass `cwd` to change it for the call), signals, and anything that replaces the process (`os.execv`, `os._exit`).
+What is not the same: the working folder (pass `cwd` to change it for the call), other signals, and anything that replaces the process (`os.execv`, `os._exit`).
 A test of those starts a real process.
 """
 import contextlib
@@ -201,6 +201,18 @@ def environment(wanted):
         become_environment(saved)
 
 
+@contextlib.contextmanager
+def _own_alarm():
+    """A started process takes its alarm with it when it ends. An alarm the script set here would go off later, in the middle of another test, so the one from before the call is put back."""
+    handler, timer = signal.getsignal(signal.SIGALRM), signal.getitimer(signal.ITIMER_REAL)
+    try:
+        yield
+    finally:
+        if signal.getsignal(signal.SIGALRM) is not handler:  # only the main thread can have changed it
+            signal.setitimer(signal.ITIMER_REAL, *timer)
+            signal.signal(signal.SIGALRM, handler)
+
+
 def _execute(script, args, stdin_bytes, env, cwd, argv0, isolated=True, merge=False, bytecode=True):
     """Run `script` as __main__ in this process; returns (status, stdout bytes, stderr bytes). `isolated` False is `python SCRIPT` (the script's
     folder first on sys.path, and no module of this process's own folders visible to it): how a child started by its shebang runs."""
@@ -231,6 +243,7 @@ def _execute(script, args, stdin_bytes, env, cwd, argv0, isolated=True, merge=Fa
         stack.enter_context(contextlib.redirect_stdout(stdout))
         stack.enter_context(contextlib.redirect_stderr(stderr))
         stack.enter_context(_children())
+        stack.enter_context(_own_alarm())
         stack.enter_context(compiled_imports())
         if cwd is not None:
             os.chdir(cwd)

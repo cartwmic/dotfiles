@@ -2,7 +2,7 @@
 """Personal publication gate. Final revisions require verified content, drafts a visible title stamp.
 
 Also guards raw curl writes, Plane Pages and the operator switch. Every decision goes to guard.jsonl.
-The publisher uses the same verifier and revision reader.
+The publisher uses the same verifier and revision reader. A check that hangs is refused after DEADLINE_S (guard_deadline.py).
 """
 import hashlib
 import subprocess
@@ -11,12 +11,16 @@ import urllib.request
 import json
 import os
 import re
+import socket
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+CHECK = "page check"
+DEADLINE_S = 35  # an update makes two lookups, one after the other, of LOOKUP_S each
+LOOKUP_S = 15.0
 STAMP = "[UNVOUCHED] "
 DEFAULT_API = "https://shartifacts.internal.cartwmic.com/api/artifacts"
 ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -40,11 +44,15 @@ class Unreadable(Exception):
     """The vouch state could not be established (missing binary, unreadable file, timeout, failed fetch): the caller fails closed."""
 
 
+class TimedOut(Unreadable):
+    """A lookup did not answer in timeout_s()."""
+
+
 def timeout_s():
     try:
-        return float(os.environ.get("SHARTIFACT_VOUCH_TIMEOUT") or 15)
+        return float(os.environ.get("SHARTIFACT_VOUCH_TIMEOUT") or LOOKUP_S)
     except ValueError:
-        return 15.0
+        return LOOKUP_S
 
 
 def vouch_bin():
@@ -81,6 +89,8 @@ def check_content(content):
         answer = json.loads(result.stdout)
     except FileNotFoundError:
         return False, "vouch is not installed"
+    except subprocess.TimeoutExpired:
+        raise TimedOut("vouch verify did not answer in %g s" % timeout_s())
     except (OSError, ValueError, subprocess.SubprocessError):
         return False, "vouch verify did not return a usable result"
     if result.returncode or not isinstance(answer, dict) or answer.get("file") != path or answer.get("sign_off") is not True:
@@ -88,6 +98,11 @@ def check_content(content):
     if answer.get("sha256") != hashlib.sha256(body.encode()).hexdigest():
         return False, "content is not the bytes verified by vouch"
     return True, "vouched"
+
+
+def is_slow(exc):
+    """Whether a failed request ran out of time. urlopen wraps a slow connection, not a slow answer; before Python 3.10 (macOS has 3.9) socket.timeout is not a TimeoutError."""
+    return isinstance(getattr(exc, "reason", exc), (TimeoutError, socket.timeout))
 
 
 def fetch_artifact(artifact_id):
@@ -102,7 +117,7 @@ def fetch_artifact(artifact_id):
         exc.close()
         raise Unreadable("GET %s answered %d" % (url, exc.code))
     except (urllib.error.URLError, OSError, ValueError) as exc:
-        raise Unreadable("GET %s failed (%s)" % (url, type(exc).__name__))
+        raise (TimedOut if is_slow(exc) else Unreadable)("GET %s failed (%s)" % (url, type(exc).__name__))
     revisions = data.get("revisions") if isinstance(data, dict) else None
     if not isinstance(revisions, list) or not revisions or not isinstance(revisions[-1], dict):
         raise Unreadable("GET %s did not answer a revision" % url)
@@ -151,6 +166,8 @@ def effective(tool_input):
     art_id = tool_input.get("id")
     try:
         stored = fetch_artifact(art_id)
+    except TimedOut:
+        raise
     except Unreadable as exc:
         raise refuse("the stored artifact could not be read (%s)" % exc, "update_artifact")
     title = tool_input["title"] if isinstance(tool_input.get("title"), str) else stored["title"]
@@ -267,6 +284,14 @@ def decide(data):
     return None
 
 
+def arm_deadline():
+    try:
+        import guard_deadline
+    except ImportError:
+        return
+    guard_deadline.arm(CHECK, DEADLINE_S)
+
+
 def main():
     try:
         data = json.loads(sys.stdin.read())
@@ -277,7 +302,12 @@ def main():
     tool = data.get("tool_name")
     cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else os.getcwd()
     try:
-        found = decide(data)
+        try:
+            found = decide(data)
+        except TimedOut:
+            import guard_deadline
+            print(guard_deadline.expired(CHECK, timeout_s(), "check"), file=sys.stderr)
+            return 2
     except Exception as exc:  # a bug while deciding must not let a publish through
         command = str((data.get("tool_input") or {}).get("command", "")) if tool == "Bash" else ""
         if tool == "Bash" and not LOOKS_GUARDED.search(command):
@@ -299,4 +329,5 @@ def main():
 
 
 if __name__ == "__main__":
+    arm_deadline()
     sys.exit(main())

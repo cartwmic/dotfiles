@@ -54,7 +54,7 @@ class ReportRows(unittest.TestCase):
     @pruned
     def test_gate_row_numbers(self):
         rows = K.report_rows(fixture_records(), NOW, 7)
-        r = row_for(rows, "gate-repo", "scripts/gate.sh", "g14")
+        r = row_for(rows, "gate-repo", "scripts/gate.sh", "cartwmic-g14-wsl")
         self.assertEqual(r["runs"], 3)  # fx-001, fx-002, fx-003; fx-008 is outside the window
         self.assertEqual(r["not_run"], 1)  # fx-003 was killed (143): it is not timed
         self.assertEqual(r["timed_runs"], 2)
@@ -72,7 +72,7 @@ class ReportRows(unittest.TestCase):
     @pruned
     def test_other_node_row_has_no_cpu_data(self):
         rows = K.report_rows(fixture_records(), NOW, 7)
-        r = row_for(rows, "gate-repo", "scripts/gate.sh", "other")
+        r = row_for(rows, "gate-repo", "scripts/gate.sh", "ubuntu-server-k8s-agent-1")
         self.assertEqual((r["runs"], r["not_run"], r["timed_runs"]), (3, 1, 2))  # fx-007 was lost before it ran
         self.assertEqual(r["wall_median_s"], 1900.0)  # walls 1800 and 2000
         self.assertEqual(r["wall_p90_s"], 2000.0)
@@ -93,18 +93,25 @@ class ReportRows(unittest.TestCase):
         self.assertIsNone(r["wall_median_s"])
         self.assertFalse(r["slow"])
 
+    def test_only_the_homelab_has_a_row_for_each_machine(self):
+        def rec(node, **kw):
+            return dict(quick("make gate", "r", node, 60), **kw)
+        rows = K.report_rows([rec("a", cluster="homelab"), rec("b", cluster="homelab"), rec("b"), rec(None, cluster="homelab"),   # the third is from before the `cluster` key
+                              rec("c", cluster="work"), rec("d", cluster="work"), rec(None, cluster="work")], NOW, 7)
+        self.assertEqual({r["node"]: r["runs"] for r in rows}, {"a": 1, "b": 2, "other": 2, "unplaced": 2})
+
     def test_slow_rows_come_first_then_most_total_wall(self):
         rows = K.report_rows(fixture_records(), NOW, 7)
         self.assertEqual([(r["node"], r["slow"]) for r in rows],
-                         [("other", True), ("g14", True), ("unplaced", False)])
+                         [("ubuntu-server-k8s-agent-1", True), ("cartwmic-g14-wsl", True), ("unplaced", False)])
 
     @pruned
     def test_slow_rows_outrank_a_quick_row_with_more_total_wall(self):
         records = fixture_records() + [quick("npm test", "other-repo", "cartwmic-g14-wsl", 200.0) for _ in range(15)]  # 3000 s total
         rows = K.report_rows(records, NOW, 7)
         names = [(r["repo"], r["cmd"], r["node"]) for r in rows]
-        self.assertGreater(names.index(("other-repo", "npm test", "g14")), names.index(("gate-repo", "scripts/gate.sh", "g14")))
-        self.assertFalse(row_for(rows, "other-repo", "npm test", "g14")["slow"])
+        self.assertGreater(names.index(("other-repo", "npm test", "cartwmic-g14-wsl")), names.index(("gate-repo", "scripts/gate.sh", "cartwmic-g14-wsl")))
+        self.assertFalse(row_for(rows, "other-repo", "npm test", "cartwmic-g14-wsl")["slow"])
 
     @pruned
     def test_window_leaves_out_older_jobs(self):
@@ -161,7 +168,7 @@ class ReportCommand(unittest.TestCase):
         self.assertEqual(d["jobs"], 8)
         self.assertEqual(d["unreadable_lines"], 0)
         self.assertEqual(d["slow_wall_s"], 300)
-        gate = row_for(d["rows"], "gate-repo", "scripts/gate.sh", "g14")
+        gate = row_for(d["rows"], "gate-repo", "scripts/gate.sh", "cartwmic-g14-wsl")
         self.assertEqual((gate["runs"], gate["not_run"], gate["wall_median_s"], gate["wall_p90_s"]), (3, 1, 1150.0, 1300.0))
 
     def test_text_table_and_legend(self):
@@ -169,7 +176,7 @@ class ReportCommand(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = r.stdout.splitlines()
         self.assertTrue(lines[0].startswith("kgate report: 8 jobs"), lines[0])
-        gate = [line for line in lines if "scripts/gate.sh" in line and "g14" in line]
+        gate = [line for line in lines if "scripts/gate.sh" in line and "cartwmic-g14-wsl" in line]
         self.assertEqual(len(gate), 1)
         self.assertTrue(gate[0].startswith("SLOW"))
         self.assertIn("1150", gate[0])
