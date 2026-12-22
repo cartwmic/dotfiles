@@ -8,6 +8,8 @@ string here is made up (10.0.0.9, host.internal.example, /home/someone, Pat Exam
 
 import json
 import os
+import random
+import re
 import shutil
 import subprocess
 import sys
@@ -80,11 +82,14 @@ NOT_KEYS = ["ghp_ is the prefix of a classic token", "github_pat_ tokens", "the 
             "AIza keys", "ops_eyJ starts one", "BEGIN PRIVATE KEY", "-----BEGIN CERTIFICATE-----", "-----BEGIN PUBLIC KEY-----", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "asiapacificregionaldata", "desk-" + "abcd" * 12,
             # Words as long as a key. The random part of a key has a digit; these have none, or too few.
-            "AsiaPacificTimeZones", "AsiaPacificCountries", "ghs_ThisIsALongCamelCaseIdentifierForOneTest", "github_pat_" + "rotation_reminder_for_the_owner_" * 2,
+            "ghs_ThisIsALongCamelCaseIdentifierForOneTest", "github_pat_" + "rotation_reminder_for_the_owner_" * 2,
             "sk-admin-dashboard-navigation-component-library-v2", "sk-" + "LongCamelCaseName" * 2 + "UsedByOneTest" + "x", "xoxb-token-rotation-for-the-bot-owners",
             "xapp-2-migration-guide-for-the-bot-owners", "aizawa-shouta-character-profile-and-history", "glpat-rotation-for-the-runner-group"]
 # Markdown emphasis and code names put an underscore right beside a key.
 MORE += [("key or token", mark + key + mark) for name, key in MORE if name == "key or token" for mark in ("_", "__", "**", "`")]
+# Words as long as an AWS key id, which is all capitals. In capitals they look the same as one: see the test of that limit.
+AWS_LENGTH_WORDS = ["AsiaPacificTimeZones", "AsiaPacificCountries", "AsiaPacificDatasetV2", "AsiaPacificTimeZone2", "asiapacifictimezone2"]
+KEY_CLASS = "key or token"
 
 
 class PublicTextCheck(unittest.TestCase):
@@ -141,19 +146,48 @@ class PublicTextCheck(unittest.TestCase):
         if node is None:
             self.skipTest("node is not installed")
         rows = json.loads(TABLE.read_text())["classes"]
-        lines = [t for _, t in MORE] + [t for n, t in SAMPLES.items() if n != "owner name"] + NOT_KEYS + ["a clean line", "user agent strings", "Decision #1234", "alice at example.com"]
+        lines = [t for _, t in MORE] + [t for n, t in SAMPLES.items() if n != "owner name"] + NOT_KEYS + AWS_LENGTH_WORDS + ["a clean line", "user agent strings", "Decision #1234", "alice at example.com"]
         lines = lines + [x.upper() for x in lines] + [x.lower() for x in lines]
         script = "const [p,l]=JSON.parse(process.argv[1]);console.log(JSON.stringify(l.map(x=>p.map(r=>new RegExp(r,'iu').test(x)))))"
         done = subprocess.run([node, "-e", script, json.dumps([[r["pattern"] for r in rows], lines])], capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr)
         js = json.loads(done.stdout)
-        import re
         py = [[bool(re.compile(r["pattern"], re.M | re.I).search(x)) for r in rows] for x in lines]
         self.assertEqual(py, js)
 
     def test_text_that_only_resembles_a_key_passes(self):
-        result = self.run_check(*self.body("\n".join(NOT_KEYS + [line.upper() for line in NOT_KEYS if "BEGIN" not in line]) + "\n"))
+        result = self.run_check(*self.body("\n".join(NOT_KEYS + [line.upper() for line in NOT_KEYS if "BEGIN" not in line] + AWS_LENGTH_WORDS) + "\n"))
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_twenty_letter_word_in_capitals_that_starts_like_an_aws_key_id_is_refused(self):
+        # A known limit: nothing tells it from a key id. One letter more or less, or any small letter, and it passes.
+        for word, status in (*((word.upper(), 1) for word in AWS_LENGTH_WORDS), ("ASIAPACIFICTIMEZONE", 0), ("ASIAPACIFICTIMEZONESX", 0), ("ASIAPACIFICTIMEZONEs", 0)):
+            with self.subTest(word):
+                self.assertEqual(self.run_check(*self.body(word + "\n")).returncode, status)
+
+    def test_an_aws_key_id_is_refused_wherever_it_stands_and_with_or_without_a_digit(self):
+        for prefix in ("AKIA", "ASIA"):
+            for rest in ("QWERTYUIOPASDFGH", "ABCD2345" * 2, "7" * 16):
+                key = prefix + rest
+                for text in ("I used %s to sign in", "run it with `%s` set", "_%s_", '"%s"', "'%s'", "AWS_ACCESS_KEY_ID=%s", "https://host.example/a?AWSAccessKeyId=%s&Expires=1",
+                             "https://host.example/%s/file", "the id is %s", "the id is %s."):
+                    with self.subTest(prefix, rest=rest, text=text):
+                        result = self.run_check(*self.body("clean\n" + text % key + "\nclean\n"))
+                        self.assertEqual(result.returncode, 1)
+                        self.assertIn("body:2: " + KEY_CLASS, result.stderr)
+                        self.assertNotIn(key, result.stdout + result.stderr)
+
+    def test_no_made_up_aws_key_id_is_missed(self):
+        (pattern,) = [row["pattern"] for row in json.loads(TABLE.read_text())["classes"] if row["name"] == KEY_CLASS]
+        found, pick = re.compile(pattern, re.M | re.I | re.A).search, random.Random(1)
+        for prefix in ("AKIA", "ASIA"):
+            missed = sum(not found(prefix + "".join(pick.choices("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", k=16))) for _ in range(20000))
+            self.assertEqual(missed, 0, prefix)
+
+    def test_a_refusal_names_the_logged_way_past_a_false_hit(self):
+        result = self.run_check(*self.body(SAMPLES["home path"] + "\n"))
+        self.assertEqual(result.returncode, 1)
+        self.assertRegex(result.stderr, r'A false hit: PUBLIC_TEXT_SKIP="reason" .*logged and counted')
 
     def test_a_long_line_of_key_prefixes_is_read_quickly(self):
         # A pattern that looks ahead without a limit reads the rest of the line again from each prefix: minutes for a line like this.

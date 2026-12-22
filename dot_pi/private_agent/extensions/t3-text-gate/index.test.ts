@@ -32,7 +32,7 @@ test("when the gate did not run, a call with text is refused and one without tex
 	for (const [script, timeoutMs] of [[join(tmpdir(), "no-such-gate.py"), 5_000], [gate("sys.exit(0)"), 5_000], [gate("sys.exit(1)"), 5_000], [gate("sys.exit(2)"), 5_000], [gate("time.sleep(60)"), 300]] as const) {
 		const handler = guard({ script, timeoutMs });
 		for (const input of [{ body: "text" }, { title: "text" }, { comments: [{ body: "text" }] }]) assert.match((await handler(respond(input), ctx))?.reason ?? "", /did not run/);
-		for (const input of [{ resolved: true }, {}, undefined]) assert.equal(await handler(respond(input), ctx), undefined);
+		for (const input of [{ resolved: true }, { comments: [] }, { resolved: true, comments: [] }, {}, undefined]) assert.equal(await handler(respond(input), ctx), undefined);
 	}
 });
 

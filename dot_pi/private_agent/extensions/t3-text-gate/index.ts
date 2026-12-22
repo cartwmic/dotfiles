@@ -16,7 +16,7 @@ const NOT_RUN =
 	"t3-text-gate: the call was not sent, because the check of its public text did not run. Restore ~/.local/share/agent-harness/hooks/t3_text_gate.py from dotfiles, or post with pr-open or issue-open.";
 
 /** Whether the call holds any field text can be in. The gate decides what counts; this is only for when it did not run. */
-const carriesText = (input: Record<string, unknown>): boolean => ["title", "body", "comments"].some((field) => Boolean(input[field]));
+const carriesText = (input: Record<string, unknown>): boolean => ["title", "body", "comments"].some((field) => (Array.isArray(input[field]) ? input[field].length > 0 : Boolean(input[field])));
 
 /** The tool_call handler: refuses a call the gate refuses, and a call that carries text when the gate did not run. */
 export const guard =

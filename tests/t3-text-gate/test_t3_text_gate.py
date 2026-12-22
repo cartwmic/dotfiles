@@ -152,7 +152,7 @@ class Refusals(Gate):
                         args = with_text(args, field, "First line.\r\nThe key is %s here." % KEY)
                     for refusal in self.call(harness, tool, args):
                         self.assertEqual(re.findall(r"^  (.+) line 2: key or token$", refusal, re.M), fields)
-                        self.assertIn("PUBLIC_TEXT_SKIP", refusal)
+                        self.assertRegex(refusal, r"A false hit: post it with `pr-open`, `issue-open` or `gh` and PUBLIC_TEXT_SKIP=.*reason.*, which is logged")
                         row = self.rows()[-1]
                         self.assertEqual((row["action"], row["rule"], row["tool"], row["harness"]), ("refuse", "t3-text-leak", tool, harness))
                         self.assertEqual(row["matched"], [{"field": field, "line": 2, "class": "key or token"} for field in fields])
