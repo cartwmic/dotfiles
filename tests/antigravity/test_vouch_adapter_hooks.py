@@ -1,11 +1,14 @@
 """The Antigravity hooks file registers the shartifacts vouch adapter on the personal profile only.
 
-Real chezmoi renders dot_gemini/config/modify_hooks.json.tmpl and the script runs under sh. Personal holds the adapter as a third command of the run_command
-PreToolUse group of agent-harness-shell-guard (`vouch_adapter.py --harness antigravity`; agy has no MCP hook and no context injection, so there is no inject entry);
+Real chezmoi renders dot_gemini/config/modify_hooks.json.tmpl and the script runs under sh. Personal holds the adapter as the second command of the every-tool
+PreToolUse group of agent-harness-shell-guard (`vouch_adapter.py --harness antigravity`; agy has no context injection, so there is no inject entry);
 the work profile holds nothing of it, and its render does not depend on the personal-only blocks of the template. The exact command runs through `sh -c` in a scratch HOME.
 
     python3 tests/antigravity/test_vouch_adapter_hooks.py -v
 """
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import re
@@ -18,6 +21,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agy_apply import HARNESS, HOOKS_TMPL, access  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "shartifact-vouch"))
+import support  # noqa: E402
 
 ADAPTER = HARNESS / "hooks/executable_vouch_adapter.py"
 COMMAND = 'python3 -I "$HOME/.local/share/agent-harness/hooks/vouch_adapter.py" --harness antigravity'
@@ -59,11 +65,10 @@ class AntigravityVouchHooks(unittest.TestCase):
         cls.personal = json.loads(cls.personal_text)
         cls.work_text = render(cls.tmpl, "axon-work-computer")
 
-    def test_personal_runs_the_adapter_on_run_command_with_the_exact_command(self):
+    def test_personal_runs_the_adapter_on_every_tool_with_the_exact_command(self):
         groups = self.personal[NAME]["PreToolUse"]
-        self.assertEqual(len(groups), 1)
-        self.assertEqual(groups[0]["matcher"], "run_command")
-        self.assertEqual([h for h in groups[0]["hooks"] if "vouch_adapter.py" in h["command"]], [{"type": "command", "command": COMMAND, "timeout": 90}])
+        self.assertEqual([group["matcher"] for group in groups], ["run_command", "*"])
+        self.assertEqual([h for h in groups[1]["hooks"] if "vouch_adapter.py" in h["command"]], [{"type": "command", "command": COMMAND, "timeout": 90}])
         self.assertEqual(adapter_commands(self.personal), [COMMAND])
 
     def test_the_adapter_comes_after_the_shell_and_browse_only_guards(self):
@@ -121,6 +126,165 @@ class AntigravityVouchHooks(unittest.TestCase):
         done = subprocess.run(["sh", "-c", COMMAND], input=payload, capture_output=True, text=True, timeout=60, env=env)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(json.loads(done.stdout), {"decision": "allow"})
+
+
+class AntigravityVouchCalls(unittest.TestCase):
+    """The deployed adapter in a scratch HOME, with a stand-in shartifacts server and a stand-in vouch command."""
+
+    @classmethod
+    def setUpClass(cls):
+        scratch = tempfile.TemporaryDirectory(prefix="agy-vouch-")
+        cls.addClassCleanup(scratch.cleanup)
+        cls.home = Path(scratch.name)
+        cls.hooks = cls.home / ".local/share/agent-harness/hooks"
+        shutil.copytree(HARNESS / "hooks", cls.hooks, ignore=shutil.ignore_patterns("*.tmpl", "__pycache__"))
+        for path in cls.hooks.glob("executable_*"):
+            path.rename(path.with_name(path.name.removeprefix("executable_")))
+        server = support.FakeShartifacts()
+        cls.addClassCleanup(server.close)
+        vouched = cls.home / "vouched"
+        cls.page = cls.home / "page.md"
+        cls.page.write_text("checked page")
+        vouched.write_text(support.sha(cls.page.read_bytes()))
+        cls.log = cls.home / "guard.jsonl"
+        cls.env = dict(os.environ, HOME=str(cls.home), AGENT_HARNESS_GUARD_LOG=str(cls.log), SHARTIFACT_API_URL=server.url,
+                       SHARTIFACT_VOUCH_BIN=str(support.write_fake_vouch(cls.home)), FAKE_VOUCHED=str(vouched))
+
+        spec = importlib.util.spec_from_file_location("_vouch_adapter_agy", cls.hooks / "vouch_adapter.py")
+        cls.adapter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.adapter)
+
+    def test_which_calls_reach_the_gate(self):
+        def parse(name, args):
+            return self.adapter.parse_payload("antigravity", json.dumps({"toolCall": {"name": name, "args": args}, "cwd": "/work"}))
+
+        for name, args, tool, tool_input in (
+            ("run_command", {"CommandLine": "ls"}, "Bash", {"command": "ls"}),
+            ("write_file", {"Path": "a.md"}, "Write", {"file_path": "/work/a.md"}),
+            ("edit_file", {"Path": "/a.md"}, "Edit", {"file_path": "/a.md"}),
+            ("mcp_shartifacts_update_artifact", {"id": "x"}, "mcp__shartifacts__update_artifact", {"id": "x"}),
+            ("call_mcp_tool", {"ServerName": "plane", "ToolName": "page", "Arguments": {"action": "x"}}, "mcp__plane__page", {"action": "x"}),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(parse(name, args), {"tool_name": tool, "tool_input": tool_input, "cwd": "/work"})
+        for name, args in (("read_file", {"Path": "a.md"}), ("mcp_shartifacts_list_artifacts", {}), ("mcp_t3-code_tool_call", {"name": "t3_thread_send"}),
+                           ("open_browser_url", {}), ("manage_task", {})):
+            with self.subTest(name=name):
+                self.assertIsNone(parse(name, args))
+
+    def test_which_unreadable_calls_cannot_publish(self):
+        for name, args, expected in (("read_file", {}, True), ("mcp_github_create_issue", "{", True), ("mcp_shartifacts_create_artifact", "{", False),
+                                     ("call_mcp_tool", {"ToolName": "deploy_app"}, False), ("run_command", {}, False), (" ", {}, False), (7, {}, False)):
+            raw = json.dumps({"toolCall": {"name": name, "args": args}, "lastUserInput": "create_artifact"})
+            with self.subTest(name=name):
+                self.assertIs(self.adapter.cannot_publish("antigravity", raw), expected)
+                self.assertFalse(self.adapter.cannot_publish("cursor", raw))
+        for raw in ("", "{", "[]", "{}", '{"toolCall": null}'):
+            self.assertFalse(self.adapter.cannot_publish("antigravity", raw))
+
+    def in_process(self, ask, name, args):
+        """What the adapter answers without starting it as a program: (parsed text, exit code, the adapter's own new rows)."""
+        before, log = dict(os.environ), self.home / "in-process.jsonl"
+        log.unlink(missing_ok=True)
+        os.environ.update(self.env, AGENT_HARNESS_GUARD_LOG=str(log))
+        try:
+            text, code = ask(json.dumps({"toolCall": {"name": name, "args": args}, "cwd": "/tmp"}))
+        finally:
+            os.environ.clear()
+            os.environ.update(before)
+        rows = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        return json.loads(text), code, [row["reason"].split(" (")[0] for row in rows if row["rule"] == "vouch-adapter"]
+
+    def test_what_the_gate_answers_for_each_kind_of_call(self):
+        def ask(name, args):
+            out, code, rows = self.in_process(lambda raw: self.adapter.gate("antigravity", raw), name, args)
+            self.assertEqual(code, 0)
+            return {**out, "reason": ""} if "reason" in out else out, rows
+
+        refused, unmapped = {"decision": "deny", "reason": ""}, ["could not map the payload"]
+        page = {"title": "Page", "kind": "markdown", "content": "not checked"}
+        vouched = dict(page, content="<!-- vouched-file: %s -->\nchecked page" % self.page)
+        for name, args, expected in (
+            ("read_file", {"Path": "/a"}, ({}, [])), ("write_file", {"Path": "/a"}, ({}, [])), ("manage_task", {}, ({}, [])),
+            ("run_command", {"CommandLine": "ls"}, ({"decision": "allow"}, [])),
+            ("mcp_shartifacts_create_artifact", vouched, ({}, [])), ("mcp_shartifacts_create_artifact", page, (refused, [])),
+            ("read_file", {}, ({}, unmapped)), ("mcp_github_create_issue", "{", ({}, unmapped)),
+            ("mcp_shartifacts_create_artifact", "{", (refused, unmapped)), ("run_command", {}, (refused, unmapped))):
+            with self.subTest(name=name, args=args):
+                self.assertEqual(ask(name, args), expected)
+
+    def test_what_a_crash_answers_for_each_kind_of_call(self):
+        mapping = self.hooks / "browse_only_antigravity.py"
+        self.addCleanup(mapping.write_bytes, mapping.read_bytes())
+        mapping.write_text("raise SystemError\n")
+
+        def main(raw):
+            stdin, out = sys.stdin, io.StringIO()
+            sys.stdin = io.StringIO(raw)
+            try:
+                with contextlib.redirect_stdout(out):
+                    code = self.adapter.main(["--harness", "antigravity"])
+            finally:
+                sys.stdin = stdin
+            return out.getvalue(), code
+
+        for name, refused in (("read_file", False), ("mcp_github_create_issue", False), ("mcp_shartifacts_create_artifact", True)):
+            with self.subTest(name=name):
+                out, code, rows = self.in_process(main, name, {"Path": "/a"})
+                self.assertEqual((out == {}, out.get("decision"), code, rows), (not refused, "deny" if refused else None, 0, ["adapter crashed"]))
+
+    def answer(self, raw):
+        done = subprocess.run(["sh", "-c", COMMAND], input=raw, capture_output=True, text=True, timeout=60, env=self.env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def call(self, name, args):
+        return self.answer(json.dumps({"hookEventName": "PreToolUse", "toolCall": {"name": name, "args": args}, "cwd": "/tmp"}))
+
+    def test_an_unvouched_publish_is_refused_in_both_forms_of_an_mcp_call(self):
+        for content, refused in (("not checked", True), ("<!-- vouched-file: %s -->\nchecked page" % self.page, False)):
+            page = {"title": "Page", "kind": "markdown", "content": content}
+            for name, args in (("call_mcp_tool", {"ServerName": "shartifacts", "ToolName": "create_artifact", "Arguments": page}),
+                               ("mcp_shartifacts_create_artifact", page)):
+                with self.subTest(content=content, name=name):
+                    out = self.call(name, args)
+                    self.assertEqual(out.get("decision"), "deny" if refused else None, out)
+                    self.assertEqual(out == {}, not refused)
+
+    def test_a_write_to_the_gate_off_switch_is_refused(self):
+        switch = str(self.home / ".config/agent-harness/disable-shartifact-vouch")
+        for name, args in (("write_file", {"Path": switch, "Content": "", "Overwrite": True}),
+                           ("edit_file", {"Path": switch, "Edits": [{"Target": "a", "Replacement": "b"}]})):
+            with self.subTest(name=name):
+                self.assertEqual(self.call(name, args).get("decision"), "deny")
+
+    def test_ordinary_calls_get_no_decision(self):
+        for name, args in (("write_file", {"Path": "/tmp/notes.md", "Content": "shartifacts", "Overwrite": True}), ("read_file", {"Path": "/tmp/notes.md"}),
+                           ("call_mcp_tool", {"ServerName": "shartifacts", "ToolName": "list_artifacts", "Arguments": {}}),
+                           ("mcp_t3-code_tool_call", {"name": "t3_thread_send", "arguments": {"message": "update_artifact"}}), ("manage_task", {})):
+            with self.subTest(name=name):
+                self.assertEqual(self.call(name, args), {})
+
+    def test_a_call_that_cannot_be_judged_is_refused_unless_it_names_a_tool_that_cannot_publish(self):
+        cases = [(json.dumps({"toolCall": {"name": name, "args": args}, "cwd": "/tmp", "lastUserInput": "use create_artifact"}), refused) for name, args, refused in (
+            ("call_mcp_tool", {"ServerName": "shartifacts", "ToolName": "create_artifact", "Arguments": "{"}, True),
+            ("mcp_shartifacts_update_artifact", [], True), ("call_mcp_tool", {"ToolName": "deploy_app"}, True),
+            ("run_command", {}, True), ("", {}, True), ("write_file", {}, False), ("call_mcp_tool", {"ServerName": "github", "ToolName": "create_issue", "Arguments": "{"}, False))]
+        for raw, refused in [*cases, ('{"toolCall": {"name": "mcp_shartifacts_create_artifact", "args": ', True), ("", True), ("{", True), ("[]", True), ("{}", True)]:
+            with self.subTest(raw=raw):
+                before = self.log.read_text().count("\n") if self.log.exists() else 0
+                self.assertEqual(self.answer(raw).get("decision"), "deny" if refused else None)
+                self.assertGreater(self.log.read_text().count("\n"), before)  # every such call leaves a row
+
+    def test_a_broken_mapping_refuses_publications_and_nothing_else(self):
+        mapping = self.hooks / "browse_only_antigravity.py"
+        self.addCleanup(mapping.write_bytes, mapping.read_bytes())
+        mapping.write_text("raise SystemError\n")
+        page = {"title": "Page", "kind": "markdown", "content": "<!-- vouched-file: %s -->\nchecked page" % self.page}
+        self.assertEqual(self.call("mcp_shartifacts_create_artifact", page).get("decision"), "deny")
+        for name in ("read_file", "write_file"):
+            self.assertEqual(self.call(name, {"Path": "/tmp/notes.md"}), {})
+        self.assertEqual(self.call("run_command", {"CommandLine": "ls"}), {"decision": "allow"})
 
 
 if __name__ == "__main__":

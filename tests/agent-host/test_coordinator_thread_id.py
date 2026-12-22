@@ -119,7 +119,7 @@ class OneKey(unittest.TestCase):
     def test_the_real_environment_id_is_in_no_non_data_file(self):
         needle = real_env()
         for rel in ("tests/agent-host/test_coordinator_thread_id.py", "tests/t3-workflows/test_ask_owner.py", ASK_OWNER.relative_to(REPO).as_posix(), ".chezmoiignore",
-                    "docs/container-mode.md", "docs/profiles.md", "dot_local/share/agent-harness/README.md", TEMPLATE.name):
+                    "docs/container-mode.md", "docs/profiles.md", "dot_local/share/agent-harness/README.md.tmpl", TEMPLATE.name):
             self.assertNotIn(needle, (REPO / rel).read_text(), rel)
 
     def test_the_real_relay_id_when_set_is_in_no_non_data_file(self):
@@ -127,13 +127,13 @@ class OneKey(unittest.TestCase):
         if not needle:
             self.skipTest("no relay thread id is set in the repo data")
         for rel in ("tests/agent-host/test_coordinator_thread_id.py", "tests/t3-workflows/test_ask_owner.py", ASK_OWNER.relative_to(REPO).as_posix(), ".chezmoiignore",
-                    "docs/container-mode.md", "docs/profiles.md", "dot_local/share/agent-harness/README.md", TEMPLATE.name):
+                    "docs/container-mode.md", "docs/profiles.md", "dot_local/share/agent-harness/README.md.tmpl", TEMPLATE.name):
             self.assertNotIn(needle, (REPO / rel).read_text(), rel)
 
     def test_the_real_id_is_in_no_other_file_this_change_adds_or_edits(self):   # the id lives once; PR and commit text are checked by hand (public-text-check has no pattern for it)
         needle = real_id()
         for rel in ("tests/agent-host/test_coordinator_thread_id.py", "tests/support/source_tree.py", "tests/support/test_source_tree.py", ".chezmoiignore",
-                    "docs/container-mode.md", "docs/profiles.md", "dot_local/share/agent-harness/README.md", TEMPLATE.name):
+                    "docs/container-mode.md", "docs/profiles.md", "dot_local/share/agent-harness/README.md.tmpl", TEMPLATE.name):
             self.assertNotIn(needle, (REPO / rel).read_text(), rel)
 
 

@@ -8,6 +8,8 @@ export type Marking = "fixed" | "declined" | "follow-up";
 export type Mark = { mark: Marking; reason: string; at: string; round: number; card: string };
 export type Finding = {
   id: string; round: number; reviewer: string; key: string; where: string; breaks: string; serious: boolean;
+  // What somebody does in normal use so that it occurs. Findings from before this field, and those the tool adds, have none.
+  happens?: string;
 };
 // `skipped` holds the keys it gave no row for, also after it was asked again. With any, it has not finished.
 export type Reviewed = {
@@ -76,6 +78,11 @@ export function askedRound(record: ReviewRecord | null, number: number, at: { he
   return round?.head === at.head && round.intent === at.intent ? round : undefined;
 }
 
+// The reviewer left it empty, so it is dropped. Only the stored answer keeps it.
+export function madeUp({ happens }: Found): boolean {
+  return happens?.trim() === "";
+}
+
 // Fixes marked since round `from` and before round `to`.
 function fixesBetween(record: ReviewRecord, from: number, to: number): Finding[] {
   return record.findings.filter(({ id }) => {
@@ -115,7 +122,7 @@ export function addReview(record: ReviewRecord, number: number, result: Reviewed
   const mine = record.findings.filter(item => item.round === number && item.reviewer === result.name);
   const same = (old: Found, item: Found) => old.key === item.key && old.where === item.where && old.breaks === item.breaks;
   const copy = (old: Found, item: Found) => same(old, item) || record.findings.some(named => named.id === item.key && same(old, named));
-  const added = found
+  const added = found.filter(item => !madeUp(item))
     .map(item => ({ ...item, serious: item.serious || record.findings.some(old => old.serious && copy(old, item)) }))
     .filter(item => !mine.some(old => same(old, item) && old.serious === item.serious));
   return {

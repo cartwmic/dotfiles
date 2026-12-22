@@ -12,7 +12,10 @@ missing and what to run instead.
 It runs only where ~/.config/gh-wrapper/policy says `on` (the installer writes it from the profile: on for personal, off for the work Mac, whose repositories keep
 their own tracker rules). Every refusal, every use of an exemption, and every allowed `issue close` is one line in <state>/gh-wrapper/policy.jsonl: {utc, rule,
 outcome (refused|exempt|allowed), class, kind (the exemption or way used, else null; `check-error` for a close that crashed), pr (the cited pull request of a close
-allowed by it, as OWNER/REPO#N, else null), who ($GH_CALLER, else null)}. Never a title, a body or an issue number; `pr` is the one place a repository is logged.
+allowed by it, as OWNER/REPO#N, else null), who ($GH_CALLER, else null), reason (the kind,
+else `rule-not-met`, or `unreadable-call`), marker (whether an agent's harness made the call)}. Never a title, a body or an issue number; for these four rules `pr` is the
+one place a repository is logged. The agent-written header rule (gh_comment.py) is a layer of its own; it shares this file's switch, body reader and log. Its lines
+have reasons of their own and the outcome `failed`, and for a `gh api` call their `class` holds the endpoint's path, which names the repository.
 
 The flags come from the wrapper's own parse (call.parsed): this layer has no flag table. A call whose flags the wrapper could not read is refused for these four
 commands, since nothing says whether it is a merge commit or an issue without a label. Issue and pull request state is read through the real gh (call.real).
@@ -30,6 +33,9 @@ from gh_layers import Stop
 
 REFUSED = 1
 READ_TIMEOUT = 30
+
+# What each harness puts in the environment of the commands it runs: Claude Code, Codex, Cursor, Pi, Antigravity. Each name was read from a real session.
+MARKERS = ("CLAUDECODE", "CODEX_THREAD_ID", "CURSOR_AGENT", "PI_CODING_AGENT", "ANTIGRAVITY_AGENT")
 
 # ---- what is excused: the ONE place --------------------------------------------------------------------------------------------------------------------
 # Each exemption is recognised by something a tool sets and a person does not type by accident, never by what the caller says it is.
@@ -59,19 +65,29 @@ def values(flags, name):
     return [val for n, val in flags if n == name and val is not None]
 
 
+class NotAFile(Exception):
+    """Standard input, a pipe or a device: reading it here would leave gh an empty body, and an open pipe could hang the call."""
+
+
+def read_regular(path):
+    """The text of a regular file. Anything else raises NotAFile before it is opened; a file that cannot be read raises OSError."""
+    if path == "-" or not stat.S_ISREG(os.stat(path).st_mode):
+        raise NotAFile(path)
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
 def body_of(flags):
     """(text, problem): the body text the call sends, from --body or --body-file, or (None, why it cannot be read)."""
     for name in ("body", "body-file"):
         for val in values(flags, name):
             if name == "body":
                 return val, None
-            if val == "-":
-                return None, "the body comes from standard input, where it cannot be read before gh runs. Give it with --body-file FILE"
             try:
-                if not stat.S_ISREG(os.stat(val).st_mode):      # /dev/stdin, a pipe, a process substitution: reading it here would leave gh an empty body
-                    return None, "the body file is not a regular file (standard input or a pipe), so it cannot be read before gh runs. Give it with --body-file FILE"
-                with open(val, encoding="utf-8", errors="replace") as f:
-                    return f.read(), None
+                return read_regular(val), None
+            except NotAFile:
+                what = "the body comes from standard input, where" if val == "-" else "the body file is not a regular file (standard input or a pipe), so"
+                return None, what + " it cannot be read before gh runs. Give it with --body-file FILE"
             except OSError as e:
                 return None, "the body file cannot be read (%s)" % e.strerror
     return None, "there is no body, and gh would compose one (--fill, --template, --editor, --web) or ask for one"
@@ -209,6 +225,11 @@ def refusal(klass, flags, issue_state):
 
 # ---- the edges: the switch, the real gh, the log -------------------------------------------------------------------------------------------------------
 
+def marked(environ=os.environ):
+    """True when a harness marker is set and not empty: an agent runs this call."""
+    return any(environ.get(name) for name in MARKERS)
+
+
 def enabled(environ=os.environ):
     try:
         with open(os.path.join(os.path.expanduser("~"), ".config", "gh-wrapper", "policy")) as f:
@@ -304,9 +325,10 @@ def judge_close(call, flags, positionals):
     return (None, kind, pr) if kind else (CLOSE_REFUSAL, None, None)
 
 
-def log(rule, outcome, klass, kind=None, pr=None, environ=os.environ):
+def log(rule, outcome, klass, kind=None, pr=None, environ=os.environ, reason=None):
+    """One line of policy.jsonl. Without a `reason` of its own, a line says the exemption or way used, else that the rule was not met."""
     entry = {"utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "rule": rule, "outcome": outcome, "class": klass, "kind": kind, "pr": pr,
-             "who": environ.get("GH_CALLER")}
+             "who": environ.get("GH_CALLER"), "reason": reason or kind or "rule-not-met", "marker": marked(environ)}
     state = os.path.join(environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"), "gh-wrapper")
     try:
         os.makedirs(state, mode=0o700, exist_ok=True)
@@ -316,6 +338,15 @@ def log(rule, outcome, klass, kind=None, pr=None, environ=os.environ):
         pass      # a log that cannot be written never changes the call
 
 
+def log_check_failed(rule, error, klass=None):
+    """The line of a header check that did not run (gh_comment.py and gh_layers.py). The reason is the exception's type: its message could hold a piece of the text."""
+    log(rule, "failed", klass, reason=type(error).__name__)
+
+
+# Why the wrapper could not parse a call (call.parsed is None) and what to do about it. gh_comment_check.py says the same.
+UNREADABLE = "the command words do not come first, or a flag is not in the wrapper's table"
+WORDS_FIRST = "Put `%s` right after `gh` and the flags after it, and use the long flags `gh %s --help` lists"
+
 RULE_OF = {"pr create": "issue-first", "pr new": "issue-first", "pr merge": "squash-only", "issue create": "issue-form", "issue new": "issue-form", "issue close": "close-rule"}
 
 
@@ -324,9 +355,8 @@ def before(call):
     if rule is None or not enabled():
         return
     if call.parsed is None:
-        log(rule, "refused", call.klass)
-        raise Stop(REFUSED, "gh-wrapper: refused `gh %s`: a flag of this call is not in the wrapper's table, so whether it follows the rules cannot be told. "
-                            "Use the long flags `gh %s --help` lists." % (call.klass, call.klass))
+        log(rule, "refused", call.klass, reason="unreadable-call")
+        raise Stop(REFUSED, "gh-wrapper: refused `gh %s`: %s, so whether it follows the rules cannot be told. %s." % (call.klass, UNREADABLE, WORDS_FIRST % (call.klass, call.klass)))
     flags, positionals = call.parsed
     if any(n == "help" for n, _ in flags):
         return      # a help request changes nothing

@@ -150,6 +150,8 @@ HUB_WANT=false
 {{- end }}
 # Single quotes on purpose: $HOME expands when the hook runs, not here.
 # Only the script's own exit 2 blocks: a missing or unreadable script exits 0 here (python3 would exit 2 on a missing file and block every command).
+# The entries carry `timeout` and `onFailure: "block"`: without them Claude Code waits ten minutes for a check that hangs, then runs the call. Each timeout is
+# longer than the check's own limit (agent-harness README, "When a check runs out of time").
 GUARD_COMMAND='g="$HOME/.local/share/agent-harness/hooks/refuse_pattern_kill.py"; [ -r "$g" ] || exit 0; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0'
 GUARD_MARKER='g="$HOME/.local/share/agent-harness/hooks/refuse_pattern_kill.py";'
 # Single quotes on purpose: $HOME expands when the hook runs, not here. -I isolates python from the caller's environment.
@@ -257,7 +259,7 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
     else . end;
   def ensure_guard:
     guard_strip
-    | .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "Bash|Monitor|Glob|Grep", hooks: [{type: "command", command: $guardcmd}]}]);
+    | .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "Bash|Monitor|Glob|Grep", hooks: [{type: "command", command: $guardcmd, timeout: 30, onFailure: "block"}]}]);
   # Browse-only guard: one PreToolUse group on Bash, Monitor, the file tools, Read and every mcp__ tool. Strip every handler of ours
   # (other handlers and groups stay), then append the current one.
   def browse_ours: (.command? // "") | startswith($browsemarker);
@@ -271,7 +273,7 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
     else . end;
   def ensure_browse:
     browse_strip
-    | .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "Bash|Monitor|Write|Edit|MultiEdit|NotebookEdit|Read|mcp__.*", hooks: [{type: "command", command: $browsecmd}]}]);
+    | .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "Bash|Monitor|Write|Edit|MultiEdit|NotebookEdit|Read|mcp__.*", hooks: [{type: "command", command: $browsecmd, timeout: 30, onFailure: "block"}]}]);
   # Lead turn-end Stop hook: strip every handler of ours from Stop (other handlers and groups stay), then append the current group when wanted.
   def lead_ours: (.command? // "") | contains($leadmarker);
   def ac_ours: (.command? // "") | contains($acmarker);
@@ -303,11 +305,11 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
   def strip_vouch: cs_strip("PreToolUse") | cs_strip("UserPromptSubmit");  # first in the pipeline: an event that holds only ours must not keep its place while the hook entries below are re-added after it
   def ensure_vouch:
     if $svwant then
-        .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page", hooks: [{type: "command", command: $svmcpcmd}]}, {matcher: "Bash|Write|Edit|NotebookEdit", hooks: [{type: "command", command: $svbashcmd}]}])
+        .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page", hooks: [{type: "command", command: $svmcpcmd, timeout: 60, onFailure: "block"}]}, {matcher: "Bash|Write|Edit|NotebookEdit", hooks: [{type: "command", command: $svbashcmd, timeout: 60, onFailure: "block"}]}])
       else . end;
 {{- if eq .profile "personal" }}
   def ensure_t3_text:
-    .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "^mcp__t3[-_]code__({{ includeTemplate "t3_text_tools" . }})$", hooks: [{type: "command", command: $t3textcmd, timeout: 60}]}]);
+    .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "^mcp__t3[-_]code__({{ includeTemplate "t3_text_tools" . }})$", hooks: [{type: "command", command: $t3textcmd, timeout: 60, onFailure: "block"}]}]);
 {{- end }}
   def ensure_hub:
     if $hubwant then

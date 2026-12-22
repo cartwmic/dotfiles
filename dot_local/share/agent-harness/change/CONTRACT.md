@@ -24,6 +24,12 @@ fields in order as compact UTF-8 JSON with SHA-256.
 | `plane` | `Plane: PROJ-N` |
 | `design` | `design: reviewed <id>` or `design: skipped <one reversible sentence>` |
 | `exceptions` | Any of `spend`, `protected-paths`, `one-way-door`, `work-machine`, or `[]` |
+| `examples` | A few plain sentences on what the owner will be able to do. Each one becomes a test |
+
+`examples` is hashed last and only when present, so an intent approved before
+the field existed keeps its hash. `change intent` refuses a new or edited
+intent without it. `change brief` prints the examples first, and
+`change review` shows them to each reviewer.
 
 The file gains `sha256` and, with `--ask`, `card` (the decision run ID). No vouch round
 rewrites the owner's words. The card shows the exact record. The owner can
@@ -43,6 +49,45 @@ reviewer's requested model against the seat and its executed model against
 the completed T3 provider turn. A missing execution record blocks review.
 The owner and reviewer check fidelity to the original request and any
 undeclared exceptions.
+
+## Closing out
+
+When the last PR for an intent is live, run `change closeout intent.json` from
+a checkout of the intent's repository. The first run writes a form and prints
+its path: `coordinator/closeouts/<sha256>.json` in the state folder, outside
+the checkout, because it holds the owner's words. Fill it in and run the
+command again.
+
+| Field | Required value |
+| --- | --- |
+| `asked` | Each thing the owner asked for, as `words` copied from the owner's own messages |
+| `lines`, `examples` | Prefilled from the intent, in order |
+| `test` | For each example shown working, `path::name` of its test on `origin/main` |
+| `proof` or `not_done` | On every row, exactly one: what was seen working, or why it was not done and where it went |
+| `friction` | One line on what slowed the work, or `none` |
+
+The command does not run the tests, and the report says so for each one: `Test
+named, not run`. It looks for the name as plain text in the file on
+`origin/main`, prints the first line that has it, and refuses with the test's path and name if the file or the
+name is not there. Part of a longer word does not count. A comment does, and so
+does the start of a longer title, so copy the whole name as the file spells it.
+A name cannot contain `::`. Whether a test passes is for GitHub's checks, and
+whether it proves its sentence is for the reviewer of its PR.
+
+The command refuses a checkout of another repository, an unfilled row, a
+changed line or example, a missing field, and a second closeout of the same
+intent. When git itself fails it refuses with git's own error. It does not notice an ask that
+was left out of `asked`: copying every one is up to the lead. Whether a proof
+is true is for the lead and the owner.
+
+It then adds one line to the one log every repository shares
+(`agent-harness/agent-reports.jsonl`, the log `agent-report` writes, stage
+`closeout`): the repository and the friction, or `none`. That line is what
+closes the intent, so a log that is switched off or cannot be written leaves
+the intent open. The command writes it itself, while it holds a lock, so no
+helper can write it later. If it is stopped at any point, run it again. Two closeouts at
+the same moment cannot both log: the second is refused. Last, it prints the
+report.
 
 ## Review
 
@@ -95,6 +140,13 @@ has the PR, just before it saves an answer, before it publishes the status and
 last of all before the merge call. If T3 restarts while a reviewer answers, run
 `change review` again.
 
+Each finding says in `happens` what somebody does in normal use so that it
+occurs. If the reviewer leaves it empty, the finding is dropped: it gets no ID,
+mark, recheck, owner card or line in the message after the merge. The stored
+answer keeps it, and the review's log row counts it as `dropped`. T3 turns back
+an answer in which a finding lacks the field, so it never counts as dropped. A
+finding saved before the field existed is kept, and so is one the tool adds.
+
 A finding stays serious once any reviewer called it serious. A repeat of it
 counts as serious, and so does a recheck's finding that it, or a repeat of it,
 is not really fixed. If a repeat is the first to call it serious, it is a finding of its
@@ -117,9 +169,9 @@ card must account for every line no PR has covered. No code checks that.
 follow-up says it is real and stays for now, so a finding the reviewer
 called serious needs `--owner` for that mark. Declining a serious finding
 needs no card, but the reason must name what was checked: a code line, a
-test or a run. If the lead cannot show it or is not sure, the risk counts
-as real: fix it, or ask the owner with `--owner`. The code checks only that
-a reason is there.
+test or a run. A serious finding that can happen here and that the lead wants
+to leave in goes to the owner with `--owner`. The code checks only that a
+reason is there.
 
 A serious risk the lead finds itself, which no reviewer reported, also
 reaches the owner before the merge: fix it, or send it up before `land` is
@@ -140,6 +192,11 @@ completes the round and an `unchanged` row is logged. That holds only for a
 merge git makes by itself. After a conflict, or when git cannot make the merge
 for another reason, those reviewers read the PR's whole diff again, even when
 nothing is left of it. A hand edit in a clean merge counts as a change.
+
+Once every reviewer finished a later round, `agent-check churn` compares the
+rounds of the same request. If it thinks they go in circles, the end notice says so, a `circles`
+row is logged and the watchdog flags it to the Coordinator. It never blocks a
+review or a merge, and a check that fails is only logged.
 
 The review is complete when the last round is for the PR's head and its
 approved text, every configured reviewer finished it, every finding is
@@ -282,7 +339,7 @@ For these commands only `stage=result` is terminal. Count once per
 the start and excluding the end. Keep refusals separate from successes.
 A `change-land` result counts a launch. The workflow result counts a
 landing attempt. Intermediate rows such as `load`, `hint`, `review`,
-`compose`, `merge` and `after-merge` never add usage. A missing or
+`circles`, `compose`, `merge` and `after-merge` never add usage. A missing or
 duplicate terminal row needs investigation. A confirmed merge has
 `action=land`, `outcome=merged` or `action=owner-override`,
 `outcome=approved` with the card and reason. Both carry the full 40-digit

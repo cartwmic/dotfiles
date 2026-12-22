@@ -38,7 +38,7 @@ ISO_RE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z")
 REAL_MESSAGE = ("streaming = 0 AND json_type(payload_json,'$.notification') IS NULL AND json_type(payload_json,'$.delegatedCompletion') IS NULL "
                 "AND COALESCE(json_extract(payload_json,'$.text'),'') <> ''")
 TABLES = ("orchestration_v2_projection_threads", "orchestration_v2_projection_runs", "orchestration_v2_projection_messages", "orchestration_v2_projection_runtime_requests",
-          "orchestration_v2_projection_subagents", "orchestration_v2_projection_turn_items", "scheduled_tasks")
+          "orchestration_v2_projection_subagents", "orchestration_v2_projection_provider_threads", "orchestration_v2_projection_turn_items", "scheduled_tasks")
 LOG_EXTRA = {}
 
 
