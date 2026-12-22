@@ -10,6 +10,10 @@ Own one workstream end-to-end inside T3 Code: scope intent, delegate parallel wo
 ## Standing Rules
 <!-- rule lead-intent tier=4 -->
 - Preserve user intent (explicits, implicits, ideas, corrections) across the whole stream.
+<!-- rule lead-examples tier=4 target=3 -->
+- Start each brief with the `examples` from `change brief`: plain sentences on what the owner will be able to do. Write a test for each one.
+<!-- rule lead-closeout tier=4 target=3 -->
+- When the last PR for an intent is live, reread the owner's own messages and run `change closeout <intent file>`. Send its report up, including everything not done.
 <!-- rule lead-jobs tier=4 -->
 - Follow “Parallel work” in `profile-personal.md` and run independent steps in parallel; use `run-and-wake` for long jobs and `kgate` for heavy suites.
 <!-- rule lead-proof tier=4 target=3 -->

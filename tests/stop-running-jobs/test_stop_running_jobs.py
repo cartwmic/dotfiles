@@ -262,7 +262,7 @@ class CrashTest(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi needed")
 class SeatFileTest(unittest.TestCase):
-    """Only the builder's seat file carries this Stop hook (the lead's carries lead_turn_end.py, tested in tests/lead-turn-end); it runs the script and passes its exit 2 through; it fails open."""
+    """Only the builder's seat file carries this Stop hook (the lead's own, lead_turn_end.py, is in the global settings, tested in tests/lead-turn-end); it runs the script and passes its exit 2 through; it fails open."""
 
     @staticmethod
     def render(seat, profile):
@@ -281,11 +281,13 @@ class SeatFileTest(unittest.TestCase):
             for seat in seats + (("planner",) if profile == "axon-work-computer" else ()):
                 hooks = self.render(seat, profile).get("hooks")
                 if seat == "lead":
-                    self.assertNotIn("stop_running_jobs.py", json.dumps(hooks))   # the lead's own Stop hook is lead_turn_end.py
+                    self.assertNotIn("stop_running_jobs.py", json.dumps(hooks))   # the lead's own Stop hook, lead_turn_end.py, is in the global settings, not in its seat file
                 elif seat == "builder":
                     self.assertEqual(list(hooks), ["Stop"], (profile, seat))
                     self.assertEqual(len(hooks["Stop"]), 1)
                     self.assertIn("stop_running_jobs.py", hooks["Stop"][0]["hooks"][0]["command"])
+                elif seat == "scout":
+                    self.assertEqual(list(hooks), ["PreToolUse"], (profile, seat))   # blocks the T3 tools it may not call
                 else:
                     self.assertIsNone(hooks, (profile, seat))
 

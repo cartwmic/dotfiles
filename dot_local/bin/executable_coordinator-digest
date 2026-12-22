@@ -26,7 +26,7 @@ It exits 64 for any other value.
 
 Exit codes: 0 ok, 1 cli-error, 124 timeout (--ask-coordinator only), 64 usage-error.
 Each call appends one telemetry JSON line to DECISION_CLI_LOG (default: agent-ops/decision-cli.jsonl
-under XDG_STATE_HOME). Each row has id, ts (UTC), cmd, action, mode, since, outcome, exit, duration_ms
+under XDG_STATE_HOME). Each row has id, ts (UTC), thread (the T3 thread that ran it), cmd, action, mode, since, outcome, exit, duration_ms
 and error (why the call failed, null on exit 0; an unrecognized argument is not repeated). outcome is cli-error, timeout or usage-error for the exits above, and on exit 0 one of:
   ok                the digest was printed, or nothing was new
   notes-not-shown   STATE.md had notes and none were printed: they are older than the window and nothing else was new,
@@ -106,6 +106,7 @@ class Call:
             "cmd": cmd, "action": None, "mode": None, "since": None, "key": None, "run_id": None, "wait": None, "signal_id": None,
             "choice": None, "has_reason": None, "t3_exit": None, "t3_reply": None, "source_errors": None, "counts": None, "ids": None,
             "since_utc": None, "until_utc": None, "ignored_results": None,
+            "thread": os.environ.get("T3CODE_THREAD_ID") or None,  # who asked: only a digest Main ran reaches the owner
         }
 
     def finish(self, code, outcome, error=None):
