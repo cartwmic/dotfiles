@@ -1586,6 +1586,7 @@ process.env.AGENT_HARNESS_PROFILE = 'personal';
 process.env.PATH = `${path.dirname(process.execPath)}:/usr/local/bin:/usr/bin:/bin`;
 standIn('session-cost', `exec sh '${repo}/dot_local/bin/executable_session-cost' "$@"`);
 standIn('review-intent', `exec python3 '${repo}/dot_local/bin/executable_review-intent' "$@"`);
+standIn('agent-refuse', `exec sh '${repo}/dot_local/bin/executable_agent-refuse' "$@"`);
 fs.rmSync(path.join(scratchHome, '.local/share/op-shim/curl'));
 const pages = [];
 let status = 201;
@@ -1623,6 +1624,8 @@ try {
 
   // the replay: PR 1 cites a request that is on disk; PR 2 cites one that is not
   for (const f of fs.readdirSync(intents)) writeDesktop(`coordinator/intents/${f}`, fs.readFileSync(path.join(intents, f)));
+  const copy = () => fs.readdirSync(path.join(scratchHome, 'omarchy-state'), { recursive: true }).sort();
+  const asItCame = copy();
   const good = fs.readdirSync(intents)[0].replace('.json', '');
   const body = (digest) => `What it does.\n\nPlane: ABC-12\nIntent: ${digest}`;
   const list = (...digests) => {
@@ -1641,6 +1644,9 @@ try {
   if (/NONE/.test(r.summary) || !r.cards[0].includes('cartwmic/dotfiles#2')) fail(`the card names it, and no NONE below it: ${r.cards[0]}`);
   if (!/dotfiles#2: not checked, exit 2: .*cannot be read/s.test(r.rows.find((x) => x.outcome === 'prs-unchecked').detail)) fail(`the row has the reason: ${JSON.stringify(r.rows)}`);
   same((await run('steward-retro-intent-replay', 'PR 1 departs')).summary.split('\n')[0], 'Not checked: cartwmic/dotfiles#2 (1 of 2 PRs).', 'also above a finding of the model');
+  same(copy(), asItCame, 'the replays wrote nothing into the desktop copy');
+  const refused = fs.readFileSync(path.join(tmpState, 'agent-harness/guard.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).map((x) => [x.tool, x.rule]);
+  same(refused, [['review-intent', 'intent-file-missing'], ['review-intent', 'intent-file-missing']], "both refusals are in this host's own guard log");
 } finally {
   server.close();
 }

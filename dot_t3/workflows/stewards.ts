@@ -310,6 +310,20 @@ export function replayProblem(checks: { pr: string; code: number }[]): string {
   const bad = checks.filter((check) => check.code !== 0);
   return bad.length ? `Not checked: ${bad.map((check) => check.pr).join(", ")} (${bad.length} of ${checks.length} PRs).` : "";
 }
+// review-intent, and each tool it starts, writes its logs in the state folder it reads from. So the replay has a state folder of its own on this host, with links to the only two folders review-intent reads: nothing is written into the copy.
+function replayStateDir(): string {
+  const dir = skillStateDir("steward-replay");
+  for (const name of ["coordinator/intents", "agent-ops/change-records"]) {
+    const link = path.join(dir, name);
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    try {
+      fs.symlinkSync(desktopPath(name), link);
+    } catch (err) {
+      if ((err as { code?: string }).code !== "EEXIST") throw err; // made by an earlier run
+    }
+  }
+  return dir;
+}
 // Picks the PRs and runs review-intent on each, on the desktop's approved requests. Its exit code here is the check: exit 0 is the only pass.
 async function intentReplay(): Promise<Prepared> {
   const since = Date.now() - 7 * DAY_MS;
@@ -324,7 +338,7 @@ async function intentReplay(): Promise<Prepared> {
     return { problem, facts: "", brief: problem, detail: problem };
   }
   // --skip-record-check: the exit code then says one thing, whether the approved request can be read and verified. The checks it leaves out judge a PR before its merge (its record, its merge script) or start a model.
-  const env = { XDG_STATE_HOME: desktopPath("") }; // for this command only: where it looks for coordinator/intents
+  const env = { XDG_STATE_HOME: replayStateDir(), AGENT_HARNESS_GUARD_LOG: path.join(skillStateDir("agent-harness"), "guard.jsonl") }; // for this command only; a refusal still goes in this host's own guard log
   const checks = await Promise.all(
     list.picked.map(async (pr) => {
       const r = await runTool("review-intent", ["--pr", pr, "--skip-record-check"], 5 * 60_000, { env });
