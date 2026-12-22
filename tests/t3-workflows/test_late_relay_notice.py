@@ -434,7 +434,7 @@ BREAKS = [
      OverlappingScans.test_a_report_that_lands_late_does_not_silence_the_next_outage, "the next outage is reported, once, with the first report before the settlement"),
     ("the scan row does not carry the report", WATCHDOG, "relayUnreadable: found.relayUnreadable,", "",
      FailedRead.test_reads_that_keep_failing_alert_once_in_each_outage, FIRST_OUTAGE),
-    ("the scan row does not count the fault", WATCHDOG, "agentCheckErrors: found.agentCheckErrors,\n          workflowFailures: found.workflowFailures,\n          crashedRuns: found.crashedRuns,", "crashedRuns: 0,",
+    ("the scan row does not count the fault", WATCHDOG, "agentCheckErrors: found.agentCheckErrors,\n          workflowFailures: found.workflowFailures,\n          crashedRuns: found.crashedRuns,", "agentCheckErrors: found.agentCheckErrors,\n          workflowFailures: found.workflowFailures,\n          crashedRuns: 0,",
      FailedRead.test_reads_that_keep_failing_alert_once_in_each_outage, FIRST_OUTAGE),
     ("only the scan of the 12th failed read can report", SCAN, "o.failedReads >= RELAY_READ_TRIES", "o.failedReads === RELAY_READ_TRIES",
      FailedRead.test_a_stop_after_the_12th_failed_read_does_not_lose_the_alert, "the scan after the stop alerts, and the one after it does not"),

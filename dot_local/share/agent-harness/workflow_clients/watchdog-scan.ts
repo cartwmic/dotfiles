@@ -68,7 +68,7 @@ export interface Candidates {
   quietLeft: QuietLeft[];
   sourceErrors: number;
   ledgerTimeouts?: number;
-  // This scan reports that the relay's replies cannot be read (counted in crashedRuns): the notices that were open then. On the scan row it keeps the next scans from reporting it again.
+  // This scan reports that the relay's replies cannot be read (counted in crashedRuns): the notices that were open then. See RELAY_READ_TRIES for when it stops another report.
   relayUnreadable?: string[];
   // Ledger workstreams: sources read, and items in them. Not a liveness flag.
   livenessSources: number;
@@ -745,7 +745,8 @@ async function sqliteRows(bin: string, db: string, sql: string): Promise<Record<
 // It only reads. The relay thread is local, and T3 keeps the reply on the run that made it.
 const RELAY_REPLY_WAIT_MS = 30 * 60_000;
 // A read that fails says nothing about the notice, so it is logged as `relay-read-error`, the notice stays open and the next scan reads again, however many failed. The 12th failed read of a notice (about two hours of
-// scans, the time after which an unresolved flag is escalated too, MAIN_ESCALATE_MS) is reported as a fault of the watchdog itself. The scan row then names the open notices in `relayUnreadable`, and the fault is not reported again while one of them is open.
+// scans, the time after which an unresolved flag is escalated too, MAIN_ESCALATE_MS) is reported as a fault of the watchdog itself. The scan row then names the open notices in `relayUnreadable`.
+// Once a scan sees a saved report, it skips another alert while any notice in that report is still open. Overlapping scans can both report before either sees the other's row.
 const RELAY_READ_TRIES = 12;
 // Every row the later check writes carries this field. The row has today's time and the name of the workflow that sent the notice, but that workflow did not run or end now: a reader that takes a row for a sign of life
 // skips it (scanMissedWakes, and `open-items --baseline`).
