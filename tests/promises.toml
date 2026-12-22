@@ -1,0 +1,26 @@
+# What this repo promises, and the tests that show it. Every pull request runs main's copy of these tests on its code (docs/promise-tests.md),
+# so editing a test here, or this list, does not change how that pull request is judged.
+# `files` is what the tests need from main: whole folders, so a branch cannot add a module beside a test that replaces one it imports.
+
+[[promise]]
+says = "Agents merge dotfiles only through land."
+tests = ["tests/agent-kill-guard/test_bash_rules.py::RawMerge"]
+files = ["tests/agent-kill-guard", "tests/support"]
+
+[[promise]]
+says = "A schedule with no approved row does not run."
+tests = ["tests/t3-workflows/test_schedule_approval.py::ScheduleApprovalCases"]
+files = ["tests/t3-workflows", "tests/support"]
+
+[[promise]]
+says = "Public text with a private detail is refused, and nothing passes when the check cannot run."
+tests = ["tests/public-text-check/test_public_text_promise.py::PublicTextPromise"]
+files = ["tests/public-text-check"]
+
+[[promise]]
+says = "The work computer's leak check blocks a private term in a commit and in its message."
+tests = [
+  "tests/leak-guard/test_leak_guard.py::PreCommit.test_a_layer_1_hit_blocks_prints_file_line_term_and_never_calls_claude",
+  "tests/leak-guard/test_leak_guard.py::PreCommit.test_commit_msg_blocks_a_term_in_the_message_scans_hash_lines_and_stops_at_the_scissors",
+]
+files = ["tests/leak-guard", "tests/support"]

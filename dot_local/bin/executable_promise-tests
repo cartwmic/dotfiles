@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""promise-tests REPO BASE_REF LIST: run main's copy of a few key tests on this branch's code.
+
+A pull request can change a test together with the code the test guards, and stay green. This command takes the commit REPO has checked out, puts
+the merge base's version of the listed test files over it in a clean temporary folder, and runs the listed tests there. LIST is a path in the repo.
+It is read from the merge base too, so a branch cannot take a promise off the list and pass. A base with no list yet is judged by the branch's own.
+Take this script from the merge base as well when the repo holds a copy of it. docs/promise-tests.md has the list format and the line for a repo's CI.
+
+Prints one JSON line per promise: `promise-tests: {"promise": ..., "tests_run": N, "result": "passed" or "failed", "seconds": S}`.
+Exit 0 when every promise holds or there is nothing to compare, 1 when one is broken, 2 when the check could not run.
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+
+# Runs one test file's listed tests as `python3 FILE` would import them, and writes what happened to a file: the tests' own output cannot pass for it.
+RUNNER = """
+import importlib, json, os, sys, unittest
+path, out, *names = sys.argv[1:]
+sys.path.insert(0, os.path.dirname(os.path.abspath(path)))
+module = importlib.import_module(os.path.basename(path).removesuffix(".py"))
+answers = []
+for name in names:
+    loader = unittest.TestLoader()
+    try:
+        suite = loader.loadTestsFromName(name, module)
+    except TypeError as e:  # the name is there and is not a test
+        loader.errors.append(str(e))
+    if loader.errors or not suite.countTestCases():
+        answers.append([name, 0, ["%s was not found, or holds no test" % name]])
+        continue
+    result = unittest.TextTestRunner(stream=sys.stdout, verbosity=2).run(suite)
+    bad = ["%s failed" % test.id() for test, _ in result.failures + result.errors]
+    bad += ["%s was skipped: %s" % (test.id(), why) for test, why in result.skipped]
+    bad += ["%s is marked as an expected failure" % test.id() for test in [t for t, _ in result.expectedFailures] + result.unexpectedSuccesses]
+    answers.append([name, result.testsRun, bad if bad or result.testsRun else ["%s ran no test" % name]])
+with open(out, "w") as f:
+    json.dump(answers, f)
+"""
+
+
+class CannotRun(Exception):
+    pass
+
+
+def git(repo, *args, stdin=None, env=None):
+    done = subprocess.run(["git", "-C", repo, *args], input=stdin, capture_output=True, env=env)
+    if done.returncode != 0:
+        raise CannotRun("git %s failed: %s" % (args[0], done.stderr.decode(errors="replace").strip()))
+    return done.stdout
+
+
+def read_list(text, where):
+    """The promises of a list, each with `says`, `files` and either `tests` or `command` with `expect`."""
+    try:
+        promises = tomllib.loads(text)["promise"]
+        for p in promises:
+            strings = [p["says"], *p["files"], *(p["tests"] if "tests" in p else [p["command"], *p["expect"]])]
+            if not all(isinstance(s, str) and s for s in strings) or not p["files"] or not (p.get("tests") or p.get("expect")):
+                raise ValueError("a promise needs `says`, `files`, and `tests` or `command` with `expect`")
+            if any("::" not in t for t in p.get("tests", [])):
+                raise ValueError("a test is FILE::CLASS or FILE::CLASS.METHOD")
+    except (tomllib.TOMLDecodeError, KeyError, TypeError, ValueError) as e:
+        raise CannotRun("the list %s cannot be read: %s: %s" % (where, type(e).__name__, e)) from None
+    if not promises:
+        raise CannotRun("the list %s holds no promise" % where)
+    return promises
+
+
+def copy_tree(repo, judge, files, scratch):
+    """HEAD's files in a folder of their own, with `judge`'s version of `files` in place of HEAD's. Git builds it, so no link in the tree is followed."""
+    env = dict(os.environ, GIT_INDEX_FILE=os.path.join(scratch, "index"))
+    tree = os.path.join(scratch, "tree")
+    git(repo, "read-tree", "HEAD", env=env)
+    listed = git(repo, "--literal-pathspecs", "ls-files", "-z", "--", *files, env=env)
+    git(repo, "update-index", "-z", "--force-remove", "--stdin", stdin=listed, env=env)
+    git(repo, "update-index", "-z", "--replace", "--index-info", stdin=git(repo, "ls-tree", "-r", "-z", judge, "--", *files), env=env)
+    git(repo, "checkout-index", "-a", "--prefix=" + tree + "/", env=env)
+    return tree
+
+
+def run_python(tree, tests, scratch):
+    """(tests run, [what went wrong]). One process per test file, so no file sees another's modules."""
+    by_file = {}
+    for test in tests:
+        path, _, name = test.partition("::")
+        by_file.setdefault(path, []).append(name)
+    ran, wrong = 0, []
+    for path, names in by_file.items():
+        out = os.path.join(scratch, "answers.json")
+        done = subprocess.run([sys.executable, "-P", "-c", RUNNER, path, out, *names], cwd=tree, stderr=subprocess.STDOUT)
+        if not os.path.exists(out):  # it died on the way: an import error, or an exit from inside the code under test
+            wrong.append("%s stopped before its tests finished (exit %d)" % (path, done.returncode))
+            continue
+        with open(out) as f:
+            answers = json.load(f)
+        os.unlink(out)
+        for _, count, bad in answers:
+            ran += count
+            wrong += ["%s: %s" % (path, b) for b in bad]
+    return ran, wrong
+
+
+def run_command(tree, command, expect):
+    """(tests run, [what went wrong]) for any other test runner: it must exit 0 and print a line holding each expected text, so a missing or skipped test fails."""
+    done = subprocess.run(["sh", "-c", command], cwd=tree, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    text = done.stdout.decode(errors="replace")
+    print(text, flush=True)
+    missing = [e for e in expect if not any(e in line for line in text.splitlines())]
+    wrong = ["`%s` exited %d" % (command, done.returncode)] if done.returncode else []
+    return len(expect) - len(missing), wrong + ["`%s` did not print: %s" % (command, e) for e in missing]
+
+
+def check(promise, repo, judge, scratch):
+    present = [f for f in promise["files"] if git(repo, "ls-tree", judge, "--", f.rstrip("/"))]
+    missing = ["the list names %s, which is not in the copy at %s" % (f, judge) for f in promise["files"] if f not in present]
+    if missing:
+        return 0, missing
+    tree = copy_tree(repo, judge, [f.rstrip("/") for f in present], scratch)
+    if "tests" in promise:
+        return run_python(tree, promise["tests"], scratch)
+    return run_command(tree, promise["command"], promise["expect"])
+
+
+def main(argv):
+    if argv in (["-h"], ["--help"]):
+        print(__doc__)
+        return 0
+    if len(argv) != 3:
+        raise CannotRun("usage: promise-tests REPO BASE_REF LIST")
+    repo, base_ref, list_path = argv
+    repo = git(repo, "rev-parse", "--show-toplevel").decode().rstrip("\n")
+    head = git(repo, "rev-parse", "HEAD").decode().strip()
+    judge = git(repo, "merge-base", base_ref, "HEAD").decode().strip()
+    if judge == head:
+        print("promise-tests: %s is already in %s, so there is nothing to compare" % (head[:9], base_ref))
+        return 0
+    if git(repo, "ls-tree", judge, "--", list_path):
+        print("promise-tests: %s's copy at %s judges %s" % (base_ref, judge[:9], head[:9]))
+    else:
+        print("promise-tests: %s has no %s yet, so this branch's own copy judges it" % (base_ref, list_path))
+        judge = head
+    promises = read_list(git(repo, "show", "%s:%s" % (judge, list_path)).decode(), "%s at %s" % (list_path, judge[:9]))
+    broken = []
+    for promise in promises:
+        print("promise-tests: checking: %s" % promise["says"], flush=True)
+        started = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix="promise-tests-") as scratch:
+            ran, wrong = check(promise, repo, judge, scratch)
+        if wrong:
+            broken.append((promise["says"], wrong))
+        print("promise-tests: " + json.dumps({"promise": promise["says"], "tests_run": ran, "result": "failed" if wrong else "passed",
+                                              "seconds": round(time.monotonic() - started, 1)}), flush=True)
+    for says, wrong in broken:
+        print("\npromise-tests: BROKEN PROMISE: %s" % says)
+        for line in wrong:
+            print("  " + line)
+        print("  These are %s's tests, run on this branch's code. Fix the code so they pass.\n"
+              "  Changing this promise is the owner's decision: ask, then `land --override <card-id>`." % base_ref)
+    return 1 if broken else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except CannotRun as e:
+        print("promise-tests: could not run: %s" % e, file=sys.stderr)
+        sys.exit(2)

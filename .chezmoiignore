@@ -818,3 +818,7 @@ Library/Preferences/pnpm/**
 .local/share/test-ledger
 .local/share/test-ledger/**
 {{- end }}
+# promise-tests: runs main's copy of a repo's key tests on a branch (docs/promise-tests.md). The work computer's files do not change with it.
+{{- if ne .profile "personal" }}
+.local/bin/promise-tests
+{{- end }}

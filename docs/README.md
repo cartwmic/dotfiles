@@ -26,6 +26,7 @@ Status: `current` means a tracked file outside `docs/` refers to the doc by name
 | [openrouter-keys.md](./openrouter-keys.md) | How OpenRouter keys are kept, one per application, in the 1Password developer vault | current |
 | [plane-sync.md](./plane-sync.md) | `plane-sync` mirrors GitHub issues, Projects drafts and TickTick tasks into the personal Plane so one board shows everything | current |
 | [profiles.md](./profiles.md) | Profile coverage: every path one desktop profile gets and the other does not, with the reason | current |
+| [promise-tests.md](./promise-tests.md) | `promise-tests` runs main's copy of a few key tests on a pull request's code, so weakening one of them does not pass; how another repo uses it | current |
 | [public-text-check.md](./public-text-check.md) | `public-text-check` refuses new public text (pull request text, comments, commit messages) that carries a private detail | current |
 | [qmd.md](./qmd.md) | QMD, the local markdown search index for notes, repo docs and agent session recaps | current |
 | [run-and-wake.md](./run-and-wake.md) | `run-and-wake` runs a command detached and, when it exits, wakes the T3 Code thread that started it with one tagged message. | current |

@@ -25,6 +25,7 @@ How to read a row:
 | `Library/LaunchAgents/local.coordinator-pull-main.plist`, `92_coordinator_pull_main_launchd.sh` | axon-work-computer (macOS) | The work Mac's coordinator checkout is upgraded by nothing else (cartwmic/coordinator#1083); the personal machines upgrade through their own deploy path. Daily at 07:15 local time it runs `sh scripts/pull-main.sh` in the checkout (`instances.coordinator.repo`, default `~/coordinator-work`) and appends a UTC start line and exit line per run to `~/Library/Logs/coordinator-work/pull-main.log`. Details: [docs/work-coordinator-pull.md](./work-coordinator-pull.md). |
 | `.config/agent-harness/obligations-mode` | personal | Keep the existing report setting on personal hosts. |
 | `.local/bin/test-ledger`, `.local/share/test-ledger` | personal | The no-skip gate's runner and its Python recording hook (docs/no-skip-gate.md). Its cluster runs and approval records are personal only; the work profile and Termux run no cluster job. |
+| `.local/bin/promise-tests` | personal | Runs main's copy of a repo's key tests on a branch (docs/promise-tests.md). Its refusal sends a change to the owner through `land`, which only personal has. |
 | `.claude/fleet/seat-planner.json` | axon-work-computer | Work keeps its planner settings. Personal ignores any old fleet file and removes the planner instance from T3. |
 | `.pi/agent/extensions/pi-codex-fast.json` | personal | Codex Fast is configured only in personal Pi settings. |
 | `.pi/agent/extensions/auto-session-name.json` | personal | Session titles use the personal Codex login. |
