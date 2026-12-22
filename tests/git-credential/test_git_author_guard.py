@@ -83,11 +83,11 @@ class Scratch(unittest.TestCase):
     def head(self, repo):
         return self.git("rev-parse", "HEAD", cwd=repo).stdout.strip()
 
-    def run_guard(self, repo, sha, env=None, remote_sha=ZERO, older=None):
-        """Run the guard as a push of `sha` does. `older` is the tip of a second branch in the same push, listed first."""
+    def run_guard(self, repo, sha, env=None, remote_sha=ZERO, older=None, remote="origin"):
+        """Run the guard as a push of `sha` to `remote` does. `older` is the tip of a second branch in the same push, listed first."""
         stdin = f"refs/heads/older {older} refs/heads/older {ZERO}\n" if older else ""
         stdin += f"refs/heads/main {sha} refs/heads/main {remote_sha}\n"
-        return subprocess.run([str(self.bin / "git-author-guard"), "origin", "url"], cwd=repo, env=env or self.env, input=stdin, capture_output=True, text=True, timeout=60)
+        return subprocess.run([str(self.bin / "git-author-guard"), remote, "url"], cwd=repo, env=env or self.env, input=stdin, capture_output=True, text=True, timeout=60)
 
     def run_repair(self, repo, refusal):
         """Run the repair command for several commits exactly as the refusal text prints it, as a person with a real identity in their git settings."""
@@ -240,6 +240,15 @@ class Refusal(Scratch):
         self.assertEqual([role for role, _ in named], ["author", "committer"], row)
         self.assertLessEqual({sha for _, sha in named}, {older[:8], self.head(repo)[:8]}, row)
 
+    def test_every_address_refused_before_the_no_dot_rule_is_still_refused(self):
+        repo = self.work_repo("work", "Real Person", REAL_EMAIL)
+        old = ["t@e.x", "t@t", "a@example.com", "b@example.org", "c@example.net", "d@host.invalid"]
+        for n, email in enumerate(old):
+            self.commit_file(repo, f"old{n}", email)
+        r = self.run_guard(repo, self.head(repo))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(sorted(re.findall(r"author email is a placeholder \((.*)\)", r.stderr)), sorted(old))
+
     def test_localhost_and_github_noreply_addresses_pass(self):
         for n, email in enumerate(("dotfiles-apply-tests@localhost", "12345+someone@users.noreply.github.com")):
             with self.subTest(email):
@@ -300,6 +309,33 @@ class Refusal(Scratch):
         (row,) = self.log_rows()
         self.assertIn("bad object " + "1" * 40, row["reason"])
 
+    def test_a_git_error_after_more_output_than_one_argument_holds_is_still_logged(self):
+        repo = self.work_repo("work", "Real Person", REAL_EMAIL)
+        base = self.head(repo)
+        self.commit_file(repo, "lost", REAL_EMAIL)
+        lost = self.head(repo)
+        self.commit_file(repo, "tip", REAL_EMAIL)
+        (repo / ".git" / "objects" / lost[:2] / lost[2:]).unlink()
+        limit = 32 * os.sysconf("SC_PAGE_SIZE")  # the most Linux takes as one argument: 128 KB, or 512 KB on a machine with 16 KB memory pages
+        (repo / ".git" / "packed-refs").write_text("".join("%s refs/remotes/origin/topic-%06d\n" % (base, n) for n in range(limit // 70)))
+        env = dict(self.env, GIT_TRACE_REFS="1")  # git writes one line for each of these branches, then its error
+        traced = subprocess.run(["git", "rev-list", "HEAD", "--not", "--remotes"], cwd=repo, env=env, capture_output=True)
+        self.assertGreater(len(traced.stderr), limit, "this test must exceed the limit of one argument")
+        r = self.run_guard(repo, self.head(repo), env=env)
+        self.assertEqual(r.returncode, 1, r.stderr[-500:])
+        (row,) = self.log_rows()
+        self.assertEqual(row["rule"], "commits-not-listed")
+        self.assertIn(lost, row["reason"])
+
+    def test_the_printed_fetch_command_never_shows_a_password_from_the_address(self):
+        repo = self.work_repo("work", "Real Person", NO_DOT_EMAIL)
+        for given, printed in (("https://someone:p@ss@host.example/o/r.git", "https://host.example/o/r.git"), ("https://host.example/o/r@2.git", "https://host.example/o/r@2.git"),
+                               ("git@host.example:o/r.git", "git@host.example:o/r.git"), ("origin", "origin")):
+            with self.subTest(given):
+                r = self.run_guard(repo, self.head(repo), remote=given)
+                self.assertIn("  git fetch %s '" % printed, r.stderr)
+                self.assertNotIn("ss@", r.stderr)
+
     def test_a_remote_tip_this_repo_does_not_have_does_not_switch_the_guard_off(self):
         repo = self.work_repo("work", "Real Person", NO_DOT_EMAIL)
         r = self.run_guard(repo, self.head(repo), remote_sha="1" * 40)
@@ -309,7 +345,7 @@ class Refusal(Scratch):
     def test_a_rebase_of_no_dot_commits_is_refused_until_the_printed_repair_command_runs(self):
         repo = self.branch_with_pushed_no_dot_commits()
         env = self.identity_env("Real Person", REAL_EMAIL)
-        # An empty commit too: a plain amend stops on one, and the printed command must not.
+        # An empty commit too: the printed command must fix it and keep it.
         empty = self.git("commit", "-q", "--allow-empty", "-m", "empty old3", cwd=repo, env=self.identity_env("Real Person", NO_DOT_EMAIL))
         self.assertEqual(empty.returncode, 0, empty.stderr)
         rebase = self.git("rebase", "-q", "origin/main", cwd=repo, env=env)
@@ -551,7 +587,7 @@ class RealPush(Scratch):
         self.assertEqual(re.findall(r"commit (\w+): author email is a placeholder", refused.stderr), [old[:8]], refused.stderr)
         self.assertLess(refused.stderr.index("change nothing: fetch, then push again"), refused.stderr.index("filter-branch"))
         (command,) = [line.strip() for line in refused.stderr.splitlines() if line.strip().startswith("git fetch ")]
-        fetched = subprocess.run(["sh", "-c", command.replace("URL", str(bare))], cwd=repo, env=self.env, capture_output=True, text=True, timeout=60)
+        fetched = subprocess.run(["sh", "-c", command], cwd=repo, env=self.env, capture_output=True, text=True, timeout=60)
         self.assertEqual(fetched.returncode, 0, fetched.stderr)
         r = push()
         self.assertEqual((r.returncode, r.stderr), (0, ""))
