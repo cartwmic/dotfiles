@@ -3,11 +3,14 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { ranOut, timedOut } from "../refuse-pattern-kill/timed-out.ts";
 
 /** The shared browse-only hook (one guard, four harness adapters); Claude, Cursor and Codex run the same script. */
 /** The system interpreter by absolute path: a bare `python3` is looked up on PATH, and an agent can write to folders that come first. */
 export const PYTHON = "/usr/bin/python3";
 export const HOOK_SCRIPT = join(homedir(), ".local/share/agent-harness/hooks/browse_only_hook.py");
+/** Longer than the hook's own 15 s, for one that is slow to start. */
+export const GUARD_LIMIT_MS = 25_000;
 
 /**
  * The PreToolUse payload the hook expects, built from a Pi tool_call event, or undefined when this
@@ -34,14 +37,15 @@ export function payload(toolName: string, input: unknown): { tool_name: string; 
 }
 
 /**
- * The hook's refusal reason for a mapped payload, else undefined. Fails open: a missing script, a
- * missing python3, a timeout or any other exit code allows the call (the hook itself exits 0 on an
+ * The hook's refusal reason for a mapped payload, or the time-out's when the hook does not answer in `limitMs`, else undefined.
+ * Otherwise it fails open: a missing script, a missing python3 or any other exit code allows the call (the hook itself exits 0 on an
  * internal error and logs it; python3 exits 2 on a missing file, so the script's existence is
  * checked first and the stderr text must be non-empty).
  */
-export function refuse(mapped: { tool_name: string; tool_input: Record<string, unknown> }, script: string = HOOK_SCRIPT): string | undefined {
+export function refuse(mapped: { tool_name: string; tool_input: Record<string, unknown> }, script: string = HOOK_SCRIPT, limitMs: number = GUARD_LIMIT_MS): string | undefined {
 	if (!existsSync(script) || !existsSync(PYTHON)) return undefined;
-	const run = spawnSync(PYTHON, ["-I", "-X", "pycache_prefix=/var/empty", script, "--harness", "pi"], { input: JSON.stringify(mapped), encoding: "utf8", timeout: 20_000 });
+	const run = spawnSync(PYTHON, ["-I", "-X", "pycache_prefix=/var/empty", script, "--harness", "pi"], { input: JSON.stringify(mapped), encoding: "utf8", timeout: limitMs });
+	if (ranOut(run)) return timedOut("browse-only check", limitMs);
 	return run.status === 2 && run.stderr.trim() ? run.stderr.trim() : undefined;
 }
 

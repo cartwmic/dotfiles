@@ -129,7 +129,7 @@ def old_group():
     return {"matcher": "^Bash$", "hooks": [{"type": "command", "command": OLD_COMMAND, "timeout": 20}]}
 
 def new_group():
-    return {"matcher": "^Bash$", "hooks": [{"type": "command", "command": COMMAND, "timeout": 20}]}
+    return {"matcher": "^Bash$", "hooks": [{"type": "command", "command": COMMAND, "timeout": 45, "onFailure": "block"}]}
 
 @unittest.skipUnless(shutil.which("chezmoi") and shutil.which("jq"), "chezmoi and jq needed")
 class CodexAdapterUpgrade(unittest.TestCase):
