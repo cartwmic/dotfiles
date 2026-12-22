@@ -189,7 +189,7 @@ def latest_backup(action, target):
         saved = recorded_path(event, target)
         completed = any(
             entry.get("restored", {}).get(str(target)) == str(saved)
-            for entry in events("restore-mise") if entry["outcome"] == "restored"
+            for entry in events("restore-mise")  # a failed restore still records each file it returned
         )
         observed = identity(saved)
         digest = None

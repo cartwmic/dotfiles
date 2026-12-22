@@ -461,6 +461,33 @@ class KitPath(unittest.TestCase):
                 hidden.rename(saved)
 
     @unittest.skipUnless(MISE, "needs mise")
+    def test_retry_after_a_failed_shim_move_finishes_the_restore(self):
+        old = self.retire_config()
+        shim = self.shims / "workflows"
+        shim.symlink_to(MISE)
+        self.upgrade_shim()
+        saved = Path(self.assert_log("removed")["backup"])
+        personal = old.parent / "conf.d/00-personal.toml"
+        self.shims.chmod(0o500)
+        self.addCleanup(self.shims.chmod, 0o700)
+        self.assertEqual(self.restore().returncode, 1)
+        failed = self.assert_log("error", "restore-mise")
+        self.assertIn("PermissionError", failed["error"])
+        self.assertEqual(set(failed["restored"]), {str(old)})
+        self.assertFalse(personal.exists())
+        self.assertTrue(saved.is_symlink())
+        returned = old.read_bytes()
+        self.shims.chmod(0o700)
+        result = self.restore()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(set(self.assert_log("restored", "restore-mise")["restored"]), {str(shim)})
+        self.assertTrue(shim.samefile(MISE))
+        self.assertFalse(os.path.lexists(saved))
+        self.assertEqual(old.read_bytes(), returned)
+        self.assertEqual(self.restore().returncode, 0)
+        self.assert_log("absent", "restore-mise")
+
+    @unittest.skipUnless(MISE, "needs mise")
     def test_replaced_shim_backup_stops_restore_before_any_rename(self):
         old = self.retire_config()
         shim = self.shims / "workflows"
@@ -558,7 +585,8 @@ class KitPath(unittest.TestCase):
         provider = self.bin / "change"
         self.assertTrue(os.access(provider, os.X_OK))
         self.assertTrue((self.home / ".local/bin/workflows").samefile(self.bin / "workflows"))
-        self.assertIn(f'command = "{provider}"', (self.home / ".config/workflows/workflows.toml").read_text())
+        settings = tomllib.loads((self.home / ".config/workflows/workflows.toml").read_text())
+        self.assertEqual(settings["providers"]["change"]["command"], str(provider))
         for mode, found in self.in_shells("command -v workflows; command -v change; print -r -- $PATH"):
             with self.subTest(mode=mode):
                 paths = found.pop().split(":")
