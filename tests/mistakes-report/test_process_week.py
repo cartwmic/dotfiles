@@ -227,6 +227,21 @@ class NewMergeToolTest(unittest.TestCase):
         p, rounds, _ = self.rounds_and_time([*steps, review(at(2.5), "incomplete", "v2", 7, 2), *new_land(2, "l1", 7), review(at(1), "recorded", "v3", 7, 3)])
         self.assertEqual(rounds, "1")                                                # an unfinished one counts, one after the merge does not
 
+    def test_a_merge_that_was_sent_and_never_confirmed_is_named(self):
+        """land writes `sending` just before it merges. T3 can stop after that, so the log may never say what became of it."""
+        def sent(day, run, number):
+            return [land(at(day, 1), "load", "started", run, number), land(at(day, 9), "merge", "sending", run, number, pr=number, pins=[{"pr": number, "title": SECRET}], override=None)]
+        done = [*sent(3, "l1", 7), land(at(3, 60), "result", "merged", "l1", 7)]                # one run with both; T3 was down for a while in between
+        cut = [*sent(2, "l2", 8), land(at(2, 20), "result", "refused", "l2", 8, failed_stage="merge")]
+        gone = sent(1, "l3", 9)                                                                # cancelled: no last row at all
+        note = "%s may have merged, by land or by override: the merge was sent, and the log does not say that it went through"
+        p, _, minutes = self.rounds_and_time([*done, *cut, *gone])
+        self.assertEqual((change(p, "PRs merged by land")["this"], minutes), (pw.cell(1, note=note % "2 more PRs"), "8 min"))
+        self.assertEqual(change(p, "PRs merged by land")["last"], pw.cell(0))
+        self.assertEqual(change(p, "Tries at landing that were refused")["this"]["value"], 1)
+        p = self.rounds_and_time([*done, *cut, *gone, *new_land(0.5, "l4", 8)])[0]                # a later run merged it
+        self.assertEqual(change(p, "PRs merged by land")["this"], pw.cell(2, note=note % "1 more PR"))
+
     def test_a_reviewer_that_is_asked_again_is_still_one_round(self):
         """What it said is saved first, so one round gets `incomplete` and then `recorded` from the same reviewer."""
         asked = [review(at(3, 5), "incomplete", "v1", 7, 1), review(at(3, 6), "ok", "v1", 7, step="check-astra-again"), review(at(3, 6), "recorded", "v1", 7, 1), review(at(3, 6), "ok", "v1", 7, step="record-astra-again")]

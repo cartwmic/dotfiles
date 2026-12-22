@@ -41,7 +41,7 @@ REVIEW = ("agent-traces/emitted/review", "the review log", "review findings and 
 # where land refused -> how the page says it. Any other stage in the log reads as "other"
 STAGES = {"load": "before the tests: the PR, its description or its review was not ready, or another run had the PR", "review": "in review: a reviewer failed it or did not finish",
           "adjudication": "after review: a finding was upheld and must be fixed", "compose": "in the tests with the latest main",
-          "merge": "at the merge itself", "other": "at another step", "": "the log does not say where"}
+          "merge": "at the merge itself, or T3 stopped during the try", "other": "at another step", "": "the log does not say where"}
 # What each guardrail stops. A rule that is not here still gets its row, under its raw name.
 WHAT = {
     "apply": "installing dotfiles that were never tested", "bad-ref": "a PR record for something that is not a PR", "comment-sync": "writing to a page or item with unread comments",
@@ -398,8 +398,10 @@ def changes(land, review, wins):
     results = shared_reader().parse_actions_lines(final) if final else {"merged": [], "refused": []}
     first = merged_prs(results)
     merged = {k: rec["dt"] for k, rec in first.items()}
-    started, tries, unnamed = {}, {}, {}
+    started, tries, unnamed, sent = {}, {}, {}, {}
     for r in land.rows:
+        if (r.kind, r.outcome) == ("land/merge", "sending"):                    # land asked GitHub to merge; what came of it is in a later row, or nowhere
+            sent.update({(r.repo, p, r.run): r.t for p in r.prs})
         for p in r.prs if r.kind != "owner-override/result" else ():            # an override is neither a review nor a try at landing
             started[r.repo, p] = min(r.begin, started.get((r.repo, p), r.begin))
         new = r.kind == "review/review" and r.outcome in ("recorded", "incomplete")                    # a round that is run again keeps its number
@@ -413,14 +415,18 @@ def changes(land, review, wins):
             if kind == "round" and item == "%s#%s" % (repo.rsplit("/", 1)[-1], pr) and t <= merged[repo, pr]:
                 tries.setdefault((repo, pr), set()).add("log round %s" % round_)
     rounds = {k: len(v) for k, v in tries.items()}
-    minutes = {k: (t - started[k]).total_seconds() / 60 for k, t in merged.items() if k in started}
+    minutes = {k: (sent.get((*k, first[k]["run"]), t) - started[k]).total_seconds() / 60 for k, t in merged.items() if k in started}
     stages = {name: Counter(r["failed_stage"] for r in results["refused"] if inside(r["dt"], w)) for name, w in wins.items()}
 
     def by_week(count):
         return {name: figure(count(name, w), [land], w) for name, w in wins.items()}
 
     def merges(override):
-        return by_week(lambda n, w: cell(sum(inside(r["dt"], w) and (r["action"] == "owner-override") == override for r in first.values())))
+        return by_week(lambda n, w: cell(sum(inside(r["dt"], w) and (r["action"] == "owner-override") == override for r in first.values()), note="" if override else unknown(w)))
+
+    def unknown(w):
+        lost = len({(repo, p) for (repo, p, _), t in sent.items() if inside(t, w) and (repo, p) not in merged})
+        return "%d more PR%s may have merged, by land or by override: the merge was sent, and the log does not say that it went through" % (lost, "" if lost == 1 else "s") if lost else ""
 
     def left_out(w):
         lost = len(set().union(*(runs for k, runs in unnamed.items() if k in merged and inside(merged[k], w))))
