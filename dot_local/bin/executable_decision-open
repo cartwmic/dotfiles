@@ -13,11 +13,12 @@ If so it starts nothing: it logs the gate's line as the recommendation (gate-rec
 `--separate` skips that check, for a question that is really a different one; the card is then never folded onto the gate.
 If the check itself fails, the card opens anyway and a dup-check-error row says so (not a -failed name: the watchdog counts those as failures).
 
-A card whose question names a plan or design, or that asks for approval of one elsewhere, must say what it is about, in `planRecord`: the
+A card that asks for approval of a plan or design must say what it is about, in `planRecord`: the
 path of a plan record, which `plan-record check` must pass, or `not a plan: <why>`. What the check prints (the counts, both lists and what
 became of each message) or the reason goes on the card, at the end of the recommendation; the field itself is not passed on. Without it, or
 with a record that fails, no card opens (exit 64).
-The script cannot see a plan sent another way (in chat, or as an intent card): there only the written rule holds.
+It decides by words (needs_plan_record). `change intent --ask` asks for the same record when a request builds on a reviewed design. A plan sent
+in chat is seen by no script: there only the written rule holds.
 
 After a card opens (outcome ok), it withdraws each other open decision card with the same non-empty `item` (exact after trimming), with
 reason `superseded by KEY` (row card-superseded). A missing or blank item supersedes nothing. A failed list or withdraw is a supersede-error
@@ -249,20 +250,22 @@ PLAN_RECORD_HELP = """To open it, put one of these in the card's JSON:
   not a plan:  "planRecord": "not a plan: <why>"      (for example "not a plan: a purchase"; the reason is shown on the card)"""
 PLAN = re.compile(r"(?<![\w-])(plan|design|proposal|blueprint|roadmap)s?\b(?![- ]principle)", re.I)
 APPROVE = re.compile(r"\b(approv(e|al|ing)|sign(ing)?[- ]?off|accept|adopt|agree|endorse|proceed|confirm|go(ing)? (ahead|with))\b", re.I)
+GO = re.compile(APPROVE.pattern + r"|\b(yes|start|begin|build|implement(ing)?|carry(ing)? out|run with|move (ahead|forward)|green[- ]?light)\b", re.I)   # the ways a card asks for a yes
 
 
 def needs_plan_record(payload):
-    """Whether the card must say if it asks for approval of a plan. Its question names a plan or design, whatever is asked about it; or one
-    sentence of the recommendation, or one choice, names a plan and approves; or a choice approves and a link is labelled as a plan.
-    It reads words and judges no meaning, so a merge or a report whose question mentions a plan says `not a plan: <why>`. A plan that the
-    card never calls one is missed; the coordinator's rule covers that."""
+    """Whether the card must say if it asks for approval of a plan. Its question names a plan or design, and the question or a choice has a
+    word that asks for a yes; or one sentence of the recommendation, or one choice, names a plan and approves; or a choice approves and a link is labelled as a plan.
+    It reads words and judges no meaning, so a card that has both for another reason says `not a plan: <why>`. A plan that the
+    card never calls one, or a card with none of the words, is missed; the coordinator's rule covers that."""
     choices = payload.get("choices") if isinstance(payload.get("choices"), list) else []
     choices = [" ".join(str(c.get(k) or "") for k in ("value", "id", "label", "description")) if isinstance(c, dict) else str(c) for c in choices]
     choices = [choice.replace("_", " ").replace("-", " ") for choice in choices]
     links = payload.get("links") if isinstance(payload.get("links"), list) else []
     sentences = re.split(r"(?<=[.?!])\s+|\n", str(payload.get("recommendation") or ""))
     approves = any(APPROVE.search(choice) for choice in choices)
-    return bool(PLAN.search(str(payload.get("decision") or ""))
+    question = str(payload.get("decision") or "")
+    return bool(PLAN.search(question) and any(GO.search(text) for text in [question] + choices)
                 or any(PLAN.search(text) and APPROVE.search(text) for text in sentences + choices)
                 or approves and any(PLAN.search(str(link.get("label"))) for link in links if isinstance(link, dict)))
 
@@ -276,7 +279,7 @@ def plan_record(call, given):
         return "Not a plan, so it has no plan record: " + one_line(reason), None
     if not given or label.strip().lower() == "not a plan":
         call.rec["plan_record"] = "missing"
-        return None, "this card names a plan or design, or asks for approval of one, and does not say what it is.\n" + PLAN_RECORD_HELP
+        return None, "this card asks for approval of a plan or design and does not say what it is about.\n" + PLAN_RECORD_HELP
     path = os.path.abspath(os.path.expanduser(given))   # absolute, so a value like `--help` is a file name and never an option
     call.rec["plan_record"] = path
     code, out, err = run_bin([sibling_bin("plan-record", "PLAN_RECORD_BIN"), "check", path, "--caller", "%s:%s" % (PROG, call.rec["id"])], "", CHECK_SECONDS)
@@ -420,7 +423,7 @@ Notes:
   - A choice is a string or {"value":"<short-id>","description":"...","requireReason":true}. Values are short ids (letters, digits, hyphens).
   - The card posts the decision and the recommendation in the Coordinator's thread as you write them, and Main reads them out on a phone: one or two plain sentences each.
   - Links need a non-blank label and an http or https url.
-  - A card whose question names a plan or design, or that asks for approval of one, needs "planRecord": the path of a plan record
+  - A card that asks for approval of a plan or design needs "planRecord": the path of a plan record
     (`plan-record --help`), or "not a plan: <why>". The record's counts, lists and answers, or the reason, are added to the recommendation.
   - For a paused run/gate from a watchdog notice, copy its Item: line into "item".
 
