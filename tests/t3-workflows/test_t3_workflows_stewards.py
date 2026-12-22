@@ -289,39 +289,19 @@ console.log(JSON.stringify({ ok: true, names, triggers: Object.fromEntries(regis
 """
 
 
-# The rule that turns the ledger's text into the daily audit's message, on text alone: no run, no files, no steward.
+# The wording of the daily audit's message, on rows alone: no run, no files, no steward.
 REPORT = r"""
 runScenario(async () => {
-const RUN = '1797811200000';
-const COLUMNS = columnsOf('LEDGER_COLUMNS');
-const row = (id, pending, more = {}) => COLUMNS.map((c) => ({ id, state: 'open', first_seen: '2030-01-03', pending, words: `words ${id}`, target: `target ${id}`, verdict: 'DROPPED', evidence: `found ${id}`, ...more })[c] ?? '').join('\t');
-const ledger = (rows, first = `# window_end=x run_id=${RUN} settled_at=y`, columns = COLUMNS) => [first, columns.join('\t'), ...rows].join('\n') + '\n';
-const report = (text, { run = RUN, check = 'prev_cost_usd: 1.5', notRead = [] } = {}) => stewardsMod.reportFromLedger(text, run, check, notRead, 'LEDGER');
+const row = (id, more = {}) => ({ id, first_seen: '2030-01-03', words: `words ${id}`, target: `target ${id}`, verdict: 'DROPPED', evidence: `found ${id}`, ...more });
+const report = (rows, { check = 'prev_cost_usd: 1.5', notRead = [] } = {}) => stewardsMod.findingsMessage(rows, check, notRead, 'LEDGER');
 const head = (counts, cost = '$1.50', notRead = 0) => `Findings: ${counts}. List price for everything on this machine during the previous run, an upper bound: ${cost}. Not read: ${notRead}. Every open finding: LEDGER`;
-const block = (id, verdict = 'DROPPED') => `\n\n${id} ${verdict}, first seen 2030-01-03: target ${id}\nasked: words ${id}\nfound: found ${id}`;
+const block = (id, verdict = 'DROPPED') => `\n\n${id} ${verdict} since 2030-01-03: target ${id}\nasked: words ${id}\nfound: found ${id}`;
 
-// only the rows whose `pending` is this run, the ones the ack clears: not another run's, not a longer or shorter id, not a delivered or closed one
-const mixed = [row('A', RUN), row('B', ''), row('C', '1797076814149'), row('D', `${RUN}7`), row('E', RUN.slice(1)), row('F', '', { state: 'declined' }), row('G', RUN, { verdict: 'PARTIAL' }), row('H', RUN)];
-same(report(ledger(mixed)), `${head('3 (2 DROPPED, 1 PARTIAL)')}${block('A')}${block('G', 'PARTIAL')}${block('H')}`, 'exactly the rows pending for this run, counted by verdict');
-// nothing to send is the all-clear
-for (const [what, rows] of [['no rows', []], ['no pending row', [row('B', '')]], ["another run's row", [row('C', '1797076814149')]]]) same(report(ledger(rows)), 'HEALTHY', what);
+same(report([row('A'), row('G', { verdict: 'PARTIAL' }), row('H')]), `${head('3 (2 DROPPED, 1 PARTIAL)')}${block('A')}${block('G', 'PARTIAL')}${block('H')}`, 'every row, counted by verdict');
+same(report([]), 'HEALTHY', 'nothing to send is the all-clear');
 // the cost of the previous run, and the pages not read
-for (const [check, cost] of [['prev_cost_usd: 40', '$40.00'], ['prev_cost_usd: 40.01', '$40.01, over $40'], ['window: [a, b)', 'not known']]) same(report(ledger([row('A', RUN)]), { check }), `${head('1 (1 DROPPED)', cost)}${block('A')}`, `cost from ${check}`);
-same(report(ledger([row('A', RUN)]), { notRead: ['one page', 'two page'] }), `${head('1 (1 DROPPED)', '$1.50', 2)}${block('A')}\n\nNot read:\none page\ntwo page`, 'the pages not read are counted and listed');
-// a ledger that is not this run's, or is damaged, is refused, never guessed at
-const refused = (what, why, text, opts) => {
-  let said = null;
-  try { said = { sent: report(text, opts) }; } catch (e) { said = String(e.message); }
-  same(typeof said === 'string' && why.test(said), true, `${what}: ${JSON.stringify(said)}`);
-};
-refused('settled last by another run', /was not last settled by run/, ledger([row('A', RUN)], '# window_end=x run_id=1 settled_at=y'));
-refused('a run id that only begins the same', /was not last settled by run/, ledger([row('A', RUN)], `# window_end=x run_id=${RUN}7 settled_at=y`));
-refused('no run id', /was not last settled by run/, ledger([row('A', '')], '# window_end=x run_id= settled_at=y'), { run: '' });
-refused('an empty file', /was not last settled by run/, '');
-refused('only the first line', /is damaged/, `# window_end=x run_id=${RUN} settled_at=y\n`);
-refused('a row cut off', /is damaged/, ledger([row('A', RUN), 'B\topen']));
-refused('a row with a cell too many', /is damaged/, ledger([`${row('A', RUN)}\tmore`]));
-for (const gone of ['id', 'first_seen', 'pending', 'words', 'target', 'verdict', 'evidence']) refused(`no ${gone} column`, /is damaged/, ledger([], undefined, COLUMNS.filter((c) => c !== gone)));
+for (const [check, cost] of [['prev_cost_usd: 40', '$40.00'], ['prev_cost_usd: 40.01', '$40.01, over $40'], ['window: [a, b)', 'not known']]) same(report([row('A')], { check }), `${head('1 (1 DROPPED)', cost)}${block('A')}`, `cost from ${check}`);
+same(report([row('A')], { notRead: ['one page', 'two page'] }), `${head('1 (1 DROPPED)', '$1.50', 2)}${block('A')}\n\nNot read:\none page\ntwo page`, 'the pages not read are counted and listed');
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -371,7 +351,7 @@ same([r.result.outcome, sends().length, asks.length, ackCalls().length], ['healt
 clearAll();
 setStanding(woke);
 const ROW = { id: 'F20300103-1', first_seen: '2030-01-03', target: 'the nightly export job', words: 'move the export first', verdict: 'DROPPED', evidence: 'no such job' };
-const ONE = 'F20300103-1 DROPPED, first seen 2030-01-03: the nightly export job\nasked: move the export first\nfound: no such job';
+const ONE = 'F20300103-1 DROPPED since 2030-01-03: the nightly export job\nasked: move the export first\nfound: no such job';
 const NOISE = 'I could not read the ledger.';
 setReport([ROW]);
 script.reply = () => NOISE;
@@ -461,14 +441,18 @@ for (const first of ['HEALTHY', '']) {
   r = await runAsync(NAME, {});
   same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], `settled after ${JSON.stringify(first)}: the report is sent`);
 }
-// several rows: each one is in the message, with the verdicts counted, a costly previous run named and what was not read; a finding closed since the settle is left out
+// several rows: each one is in the message, with the verdicts counted, a costly previous run named and what was not read. Left out: a finding closed since the settle, one already delivered, and those waiting
+// for another run, even one whose id begins or ends the same. The real ack then clears exactly the rows that were sent.
 clearAll();
 setStanding({ ...woke, text: woke.text.replace('1.5', '72') });
-setReport([ROW, { ...ROW, id: 'F20300103-2', first_seen: '2029-12-31', verdict: 'PARTIAL', target: 'the import job' }, { ...ROW, id: 'F20300103-3', target: 'the closed job', state: 'declined', pending: '' }], { 'runs/RUNID/NOT-READ.txt': 'one page: no access\n' });
+setReport([ROW, { ...ROW, id: 'F20300103-2', first_seen: '2029-12-31', verdict: 'PARTIAL', target: 'the import job' }, { ...ROW, id: 'F20300103-3', target: 'the closed job', state: 'declined', pending: '' }, { ...ROW, id: 'DELIVERED', pending: '' }, { ...ROW, id: 'OTHER', pending: '1797076814149' }, { ...ROW, id: 'LONGER', pending: 'RUNID7' }, { ...ROW, id: 'SHORTER', pending: '7RUNID' }],
+  { files: { 'runs/RUNID/NOT-READ.txt': 'one page: no access\n' } });
 script.reply = () => 'SETTLED';
 r = await runAsync(NAME, {});
 same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'two findings, one message');
-same(sentText(), `${HEADER}\n\nFindings: 2 (1 DROPPED, 1 PARTIAL). List price for everything on this machine during the previous run, an upper bound: $72.00, over $40. Not read: 1. Every open finding: ${ledgerFile}\n\n${ONE}\n\nF20300103-2 PARTIAL, first seen 2029-12-31: the import job\nasked: move the export first\nfound: no such job\n\nNot read:\none page: no access`, 'every open row, exactly; the one closed since the settle is left out');
+same(sentText(), `${HEADER}\n\nFindings: 2 (1 DROPPED, 1 PARTIAL). List price for everything on this machine during the previous run, an upper bound: $72.00, over $40. Not read: 1. Every open finding: ${ledgerFile}\n\n${ONE}\n\nF20300103-2 PARTIAL since 2029-12-31: the import job\nasked: move the export first\nfound: no such job\n\nNot read:\none page: no access`, 'exactly the rows waiting for this run');
+const waiting = () => fs.readFileSync(ledgerFile, 'utf8').trim().split('\n').slice(2).map((l) => l.split('\t')).filter((l) => l[5]).map((l) => l[0]);
+same(waiting(), ['OTHER', 'LONGER', 'SHORTER'], 'the ack cleared the rows that were sent and no other');
 // a message over the sender's 8,000 characters: the start is sent, with the total, and names a file that holds the exact whole
 clearAll();
 setStanding(woke);
@@ -477,7 +461,8 @@ setReport(many);
 r = await runAsync(NAME, {});
 same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'a long report is one message');
 const whole = `${HEADER}\n\nFindings: 200 (200 DROPPED). List price for everything on this machine during the previous run, an upper bound: $1.50. Not read: 0. Every open finding: ${ledgerFile}\n\n${many.map((x) => ONE.replace('F20300103-1', x.id)).join('\n\n')}`;
-const [, start, savedAs] = /^([\s\S]*)\n\[cut: \d+ characters; full text at (.+)\]$/.exec(sentText()) ?? [];
+const [, start, length, savedAs] = /^([\s\S]*)\n\[cut: (\d+) characters; full text at (.+)\]$/.exec(sentText()) ?? [];
+same([sentText().split('\n')[2], Number(length)], [whole.split('\n')[2], whole.length], 'the total line is whole, and the cut line gives the full length');
 if (!start || !whole.startsWith(start)) fail(`the start of the exact text is sent, then the cut line: ${sentText().slice(-300)}`);
 same(fs.readFileSync(savedAs, 'utf8'), whole, 'the named file holds the exact whole text');
 // the same message when that file cannot be saved: it says so and names no file, and no finding is marked delivered
@@ -495,15 +480,19 @@ same(fs.readFileSync(savedAs, 'utf8'), whole, 'the named file holds the exact wh
   if (!row || row.run_id !== runIdOfRun() || !/could not be saved/.test(row.detail)) fail(`the log says why nothing was marked: ${JSON.stringify(row)}`);
 }
 // settled, but the ledger cannot be trusted: one notice with the reason, no ack, and a failure row with the run id and the thread
-for (const [files, why] of [
-  [{ 'open.tsv': `# window_end=x run_id=1 settled_at=y\n${columnsOf('LEDGER_COLUMNS').join('\t')}\n` }, /was not last settled by run \d+/],
-  [{ 'open.tsv': '# window_end=x run_id=RUNID settled_at=y\nid\tstate\tpending\nF9\topen\tRUNID\n' }, /open\.tsv is damaged/],
+for (const [damage, why] of [
+  [[['run_id=RUNID', 'run_id=1']], /was not last settled by run \d+/],
+  [[['run_id=RUNID', 'run_id=RUNID7']], /was not last settled by run \d+/],
+  [[['\tlast_sent\t', '\tlast_senX\t']], /open\.tsv is not a ledger/],
+  [[['window_end=2030-01-02T00:00:00.000Z', 'window_end=x']], /a window time must read/],
+  [[['\tno such job\t', '\t']], /open\.tsv line 3: 18 columns, want 19/],
 ]) {
   clearAll();
   setStanding(woke);
-  setReport([ROW], files);
+  setReport([ROW], { damage });
   r = await runAsync(NAME, {});
   same([r.result.outcome, sends().length, ackCalls().length], ['report-failed', 1, 0], `rows that cannot be trusted (${why})`);
+  if (sends()[0].stdin.includes(ROW.target)) fail(`no finding is sent: ${sends()[0].stdin}`);
   if (!why.test(sends()[0].stdin)) fail(`the notice gives the reason ${why}: ${sends()[0].stdin}`);
   const row = rowsOf(NAME).find((x) => x.outcome === 'report-failed');
   if (!row || row.run_id !== runIdOfRun() || row.threadId !== savedThread() || !why.test(row.detail)) fail(`the row says which run, which thread and why: ${JSON.stringify(row)}`);
@@ -1183,7 +1172,7 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_the_obligations_steward_checks_first_delivers_to_the_coordinator_without_a_card_and_acks_once(self):
         run_harness("obligations", OBLIGATIONS)
 
-    def test_the_obligations_report_lists_exactly_the_ledger_rows_the_ack_clears(self):
+    def test_the_obligations_message_words_every_row_and_its_count(self):
         run_harness("obligations-report", REPORT)
 
     def test_prechecks_thread_families_weekday_gates_and_link_renewal_run_without_a_silent_skip(self):

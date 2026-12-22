@@ -315,7 +315,7 @@ setCheck('burn-check.ts', { wake: true, text: 'BURN-TEXT-SENTINEL', result: { ke
 process.env.STEWARD_CHECKS_DIR = checksDir;
 process.env.STEWARD_NODE_BIN = process.execPath;
 // A skill's script, as a steward's `skill-script` precheck and its ack step run it: STEWARD_SKILLS_DIR holds a stand-in standing.py (run by the real python3 -I, as in production) that logs its
-// arguments and, for `inputs`, prints what the mode file says (`exit:N` makes it fail). `ack` exits as the ack-mode file says: `ok`, or `fail`.
+// arguments and, for `inputs`, prints what the mode file says (`exit:N` makes it fail). `ack` is the real ack, unless the ack-mode file says `fail`. The real script also writes and reads the ledger.
 const skillsDir = path.join(tmpRoot, 'skills');
 const standingScripts = path.join(skillsDir, 'auditing-obligations', 'scripts');
 fs.mkdirSync(standingScripts, { recursive: true });
@@ -323,24 +323,42 @@ const standingLog = path.join(tmpRoot, 'standing-calls.log');
 const standingMode = path.join(tmpRoot, 'standing.mode');
 const standingAck = path.join(tmpRoot, 'standing-ack.mode');
 const standingReport = path.join(tmpRoot, 'standing-report.mode');
-// `inputs` also stands in for the model running `standing.py settle`: it appends the settle row the real script writes (action, outcome, run_id as a string) to the skill's log, and writes the tables of setReport.
+// `inputs` also stands in for the model running `standing.py settle`: it appends the settle row the real script writes (action, outcome, run_id as a string) to the skill's log, and writes the ledger and files of setReport.
 // The settle-mode file says which: `ok` (default), `refused` (an outcome `refused` row), or `none` (no row).
 const standingSettle = path.join(tmpRoot, 'standing-settle.mode');
 const settleLog = path.join(tmpState, 'auditing-obligations', 'log.jsonl');
-fs.writeFileSync(path.join(standingScripts, 'standing.py'), `import sys
+const realStanding = path.resolve(path.dirname(process.argv[3]), '../..', 'dot_local/share/agent-harness/canonical/skills/auditing-obligations/scripts');
+const standingStandIn = path.join(standingScripts, 'stand_in.py');
+fs.writeFileSync(path.join(standingScripts, 'standing.py'), `import os, runpy, sys
+sys.dont_write_bytecode = True
+if __name__ == '__main__':
+    runpy.run_path(${JSON.stringify(standingStandIn)}, run_name='__main__')
+else:
+    globals().update(runpy.run_path(os.path.join(${JSON.stringify(realStanding)}, 'standing.py')))
+`);
+fs.writeFileSync(standingStandIn, `import sys
+sys.path.insert(0, ${JSON.stringify(realStanding)})
+import standing
 open(${JSON.stringify(standingLog)}, 'a').write(' '.join(sys.argv[1:]) + '\\n')
 if sys.argv[1] == 'ack':
-    sys.exit(0 if open(${JSON.stringify(standingAck)}).read() == 'ok' else 7)
+    sys.exit(standing.cli(sys.argv[1:], {}) if open(${JSON.stringify(standingAck)}).read() == 'ok' else 7)
 mode = open(${JSON.stringify(standingMode)}).read()
 if sys.argv[1] == 'inputs' and not mode.startswith('exit:'):
     import json, os
     settle = open(${JSON.stringify(standingSettle)}).read()
     if '--run-id' in sys.argv:
         run_id = sys.argv[sys.argv.index('--run-id') + 1]
-        for name, text in json.load(open(${JSON.stringify(standingReport)})).items():
-            file = os.path.join(os.path.dirname(${JSON.stringify(settleLog)}), 'standing', name.replace('RUNID', run_id))
+        left = json.loads(open(${JSON.stringify(standingReport)}).read().replace('RUNID', run_id))
+        standing.write_ledger({'window_end': '2030-01-02T00:00:00.000Z', 'run_id': run_id, 'settled_at': '2030-01-03T00:00:00.000Z'}, left['rows'])
+        ledger = open(standing.ledger_path()).read()
+        for old, new in left['damage']:
+            assert old in ledger, old
+            ledger = ledger.replace(old, new, 1)
+        open(standing.ledger_path(), 'w').write(ledger)
+        for name, text in left['files'].items():
+            file = os.path.join(standing.state_dir(), name)
             os.makedirs(os.path.dirname(file), exist_ok=True)
-            open(file, 'w').write(text.replace('RUNID', run_id))
+            open(file, 'w').write(text)
         if settle in ('ok', 'refused'):
             open(${JSON.stringify(settleLog)}, 'a').write(json.dumps({'action': 'standing-settle', 'outcome': settle, 'run_id': run_id}) + '\\n')
 if mode.startswith('exit:'):
@@ -351,17 +369,8 @@ print(mode)
 `);
 const setStanding = (out) => fs.writeFileSync(standingMode, typeof out === 'string' ? out : JSON.stringify(out));
 const setStandingAck = (m) => fs.writeFileSync(standingAck, m);
-// What settle leaves for the message: the ledger, with the column list of the real standing.py. RUNID stands for the run's id. A row is {id, state?, pending?, ...}; `files` replaces or adds files.
-const realStanding = fs.readFileSync(path.resolve(path.dirname(process.argv[3]), '../..', 'dot_local/share/agent-harness/canonical/skills/auditing-obligations/scripts/standing.py'), 'utf8');
-const columnsOf = (name) => JSON.parse(new RegExp(`^${name} = (\\[.*\\])$`, 'm').exec(realStanding)[1]);
-const setReport = (rows, files = {}) => {
-  const table = (columns, list) => [columns, ...list.map((r) => columns.map((c) => r[c] ?? ''))].map((r) => r.join('\t') + '\n').join('');
-  const ledger = rows.map((r) => ({ state: 'open', pending: 'RUNID', ...r }));
-  fs.writeFileSync(standingReport, JSON.stringify({
-    'open.tsv': `# window_end=2030-01-02T00:00:00.000Z run_id=RUNID settled_at=2030-01-03T00:00:00.000Z\n${table(columnsOf('LEDGER_COLUMNS'), ledger)}`,
-    ...files,
-  }));
-};
+// What settle leaves for the message: the ledger rows ({id, state?, pending?, ...}), other files by name, and `damage`: [text, replacement] pairs made in the ledger once it is written. RUNID stands for the run's id.
+const setReport = (rows, { files = {}, damage = [] } = {}) => fs.writeFileSync(standingReport, JSON.stringify({ rows: rows.map((r) => ({ state: 'open', pending: 'RUNID', ...r })), files, damage }));
 const setSettle = (m) => fs.writeFileSync(standingSettle, m);
 const standingCalls = () => (fs.existsSync(standingLog) ? fs.readFileSync(standingLog, 'utf8').trim().split('\n').filter(Boolean) : []);
 setStanding({ wake: false, text: 'nothing new' });

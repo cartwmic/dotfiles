@@ -77,31 +77,37 @@ async function waitForSettle(skill: string, runId: string, until: number): Promi
   }
   return true;
 }
-// The message for a settled run, or HEALTHY when it has nothing to send. It comes from one place: the ledger rows whose `pending` is this run, which are exactly the rows the ack clears, so what is sent and what is
-// marked delivered cannot differ. (A finding closed since the settle has no `pending` left.) It throws when the ledger's last settled run is another one, or when the ledger is damaged: it is never guessed at.
-export function reportFromLedger(ledgerText: string, runId: string, checkText: string, notRead: string[], ledgerFile: string): string {
-  const [first = "", header = "", ...lines] = ledgerText.split("\n").filter((l) => l.trim());
-  if (!runId || !first.split(" ").includes(`run_id=${runId}`)) throw new Error(`${ledgerFile} was not last settled by run ${runId}`);
-  const columns = header.split("\t");
-  const cells = lines.map((l) => l.split("\t"));
-  if (["id", "first_seen", "pending", "words", "target", "verdict", "evidence"].some((c) => !columns.includes(c)) || cells.some((r) => r.length !== columns.length)) throw new Error(`${ledgerFile} is damaged`);
-  const send = cells.map((r) => Object.fromEntries(columns.map((c, i) => [c, r[i]]))).filter((r) => r.pending === runId);
+// Reads the ledger with standing.py's own reader, so a file its ack would refuse is refused here too. That script ships to the work profile, whose files must not change, so it is imported as it is, not given a new command.
+// Prints the last settled run and the rows whose `pending` is this run: exactly the rows the ack clears, so what is sent and what is marked delivered cannot differ. (A finding closed since the settle has no `pending` left.)
+const PENDING_ROWS = `import json, sys
+sys.path.insert(0, sys.argv[1])
+import standing
+header, rows = standing.read_ledger()
+print(json.dumps({"settled": header.get("run_id", ""), "rows": [r for r in rows if r["pending"] == sys.argv[2]]}))`;
+type LedgerRow = { id: string; first_seen: string; words: string; target: string; verdict: string; evidence: string };
+// The message for the rows a settled run has to send, or HEALTHY when there are none. `first_seen` is the day the finding got its verdict: standing.py moves it when the verdict changes.
+export function findingsMessage(send: LedgerRow[], checkText: string, notRead: string[], ledgerFile: string): string {
   if (!send.length) return "HEALTHY";
   const verdicts = [...new Set(send.map((r) => r.verdict))].map((v) => `${send.filter((r) => r.verdict === v).length} ${v}`).join(", ");
   const cost = Number(/^prev_cost_usd: ([\d.]+)$/m.exec(checkText)?.[1] ?? NaN);
   const costText = Number.isNaN(cost) ? "not known" : `$${cost.toFixed(2)}${cost > 40 ? ", over $40" : ""}`;
   return [
     `Findings: ${send.length} (${verdicts}). List price for everything on this machine during the previous run, an upper bound: ${costText}. Not read: ${notRead.length}. Every open finding: ${ledgerFile}`,
-    ...send.map((r) => `\n${r.id} ${r.verdict}, first seen ${r.first_seen}: ${r.target}\nasked: ${r.words}\nfound: ${r.evidence}`),
+    ...send.map((r) => `\n${r.id} ${r.verdict} since ${r.first_seen}: ${r.target}\nasked: ${r.words}\nfound: ${r.evidence}`),
     ...(notRead.length ? [`\nNot read:\n${notRead.join("\n")}`] : []),
   ].join("\n");
 }
-function settledReport(skill: string, runId: string, checkText: string): string {
+// Throws when the ledger is damaged or was last settled by another run: it is never guessed at.
+async function settledReport(skill: string, runId: string, checkText: string): Promise<string> {
   const dir = path.join(skillStateDir(skill), "standing");
   const ledgerFile = path.join(dir, "open.tsv");
+  // -B: no compiled file is left in the skill's folder.
+  const r = await runCommandResult(pythonBin(), ["-I", "-B", "-c", PENDING_ROWS, path.join(stewardSkillsDir(), skill, "scripts"), runId], { timeout: 120_000, env: { ...process.env, PATH: checkPath() } });
+  if (r.code !== 0) throw new Error(lastLineOf(r.stderr) || `the ledger reader exited ${r.code}`);
+  const { settled, rows } = JSON.parse(r.stdout);
+  if (settled !== runId) throw new Error(`${ledgerFile} was not last settled by run ${runId}`);
   const notReadFile = path.join(dir, "runs", runId, "NOT-READ.txt");
-  const notRead = fs.existsSync(notReadFile) ? fs.readFileSync(notReadFile, "utf8").split("\n").filter((l) => l.trim()) : [];
-  return reportFromLedger(fs.readFileSync(ledgerFile, "utf8"), runId, checkText, notRead, ledgerFile);
+  return findingsMessage(rows, checkText, fs.existsSync(notReadFile) ? readLines(notReadFile) : [], ledgerFile);
 }
 // Where a skill's script runs from: the canonical skills folder dotfiles deploys. STEWARD_SKILLS_DIR replaces it (the tests).
 function stewardSkillsDir(): string {
@@ -712,14 +718,12 @@ for (const spec of STEWARDS) {
           "read-report",
           { returns: Schema.Struct({ ok: Schema.Boolean, text: Schema.String }) },
           Effect.gen(function* () {
-            let detail = "";
-            try {
-              return { ok: true, text: settledReport(ack.skill, settleRunId, checkText) };
-            } catch (err) {
-              detail = `the audit settled but its findings could not be read: ${String((err as Error).message ?? err)}`.slice(0, 240);
-            }
-            appendWorkflowLog(spec.name, "report-failed", detail, { ...runExtra, threadId });
-            return { ok: false, text: detail };
+            const got = yield* Effect.promise(() => settledReport(ack.skill, settleRunId, checkText).then(
+              (text) => ({ ok: true, text }),
+              (err) => ({ ok: false, text: `the audit settled but its findings could not be read: ${String((err as Error).message ?? err)}`.slice(0, 240) }),
+            ));
+            if (!got.ok) appendWorkflowLog(spec.name, "report-failed", got.text, { ...runExtra, threadId });
+            return got;
           }),
         );
         if (!report.ok) return yield* end({ outcome: "report-failed", summary: report.text });
