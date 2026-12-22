@@ -68,6 +68,8 @@ class ScoutSeatTest(unittest.TestCase):
                 # a deny wins over everything in Claude Code, so one that names the server or the tool would take the result tool away again
                 self.assertEqual([d for d in seat["permissions"]["deny"] if d.startswith("mcp__")], [], profile)
                 self.assertTrue(set(SCOUT_DENY) <= set(seat["permissions"]["deny"]), profile)
+                # written out here: the template and rules.py both take the server and the tool from seats.json, so neither would see a wrong name there
+                self.assertEqual(seat["hooks"]["PreToolUse"][0]["matcher"], "^mcp__t3-code__(?!t3_submit_output$)", profile)
                 helper, log = env.home / ".local/bin/agent-refuse", env.home / "guard.jsonl"
                 helper.parent.mkdir(parents=True, exist_ok=True)
                 helper.write_text((REPO / "dot_local/bin/executable_agent-refuse").read_text())

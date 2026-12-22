@@ -79,12 +79,16 @@ class Rulebook(unittest.TestCase):
                                ("the handler", [(matcher, {**good, "onFailure": "continue"})]),
                                ("the handler", [(matcher, {k: v for k, v in good.items() if k != "onFailure"})]),
                                ("the handler", [(matcher, {k: v for k, v in good.items() if k != "timeout"})]),
+                               ("the handler", [(matcher, {**good, "timeout": 60})]),
+                               ("the handler", [(matcher, {**good, "timeout": "10"})]),
                                ("the handler", [(matcher, {**good, "async": True})]),  # runs beside the call, so it stops nothing
                                ("the handler", [(matcher, {**good, "asyncRewake": True})]),
                                ("the handler", [(matcher, {**good, "if": "Bash(rm *)"})]),  # never runs for these tools
                                ("exits 0", [(matcher, {**good, "command": "exit 0"})]),
                                ("exits 127", [(matcher, {**good, "command": command.removesuffix("; exit 2")})]),
-                               ("exits 0", [(matcher, {**good, "command": command.replace("; exit 2", " && exit 0; exit 2")})])):  # only a helper that says yes shows this one
+                               ("exits 0", [(matcher, {**good, "command": command.replace("; exit 2", " && exit 0; exit 2")})]),  # only a helper that says yes shows this one
+                               ("exits 0", [(matcher, {**good, "command": command.replace("; exit 2", "; [ $? -gt 127 ] && exit 0; exit 2")})]),  # only one that is killed (137; a missing one gives 127)
+                               ("exits 0", [(matcher, {**good, "command": command.replace("; exit 2", "; [ $? -eq 2 ] && exit 0; exit 2")})])):  # only one the shell cannot parse
             with self.subTest(groups=groups), self.assertRaisesRegex(ValueError, reason):
                 proofs(*groups)
 

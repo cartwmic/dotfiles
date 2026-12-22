@@ -137,9 +137,9 @@ def check_exception(label, seat, server, tool):
     if (found := group.get("matcher")) != (matcher := f"^{server}__(?!{tool}$)"):
         raise ValueError(f"{label}: the matcher is {found}, not {matcher}")
     # No other key: `async` and `asyncRewake` run the hook beside the call, and `if` can keep it from running.
-    if handler.keys() != {"type", "command", "onFailure", "timeout"} or handler["type"] != "command" or handler["onFailure"] != "block" or not handler["timeout"]:
-        raise ValueError(f"{label}: the handler must be a command with onFailure block and a timeout, and nothing else")
-    for helper in (None, "exit 0", "exit 1"):
+    if handler != {"type": "command", "command": handler.get("command"), "onFailure": "block", "timeout": 10}:
+        raise ValueError(f"{label}: the handler must be a command with onFailure block and a timeout of 10, and nothing else")
+    for helper in (None, "exit 0", "exit 1", "kill -9 $$", "if"):  # the last is one the shell cannot parse
         with tempfile.TemporaryDirectory() as home:
             if helper:
                 path = Path(home) / ".local/bin/agent-refuse"
