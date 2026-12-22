@@ -816,6 +816,7 @@ class TwoMachinesTest(unittest.TestCase):
         full = [land(at(20), "load", "ok", "r0", 1), override(at(1), "o1", 6)]
         cut = [{**row, "reason": "given"} for row in full]
         self.assertEqual(change(section({"land": full}, copy={"land": cut})[0], "PRs merged by the owner's override")["this"]["value"], 1)
+        self.assertNotIn(SECRET, repr(pw.pick_land(full[1])))          # nothing after this step holds the text
 
     def test_both_are_counted_and_a_row_in_both_files_counts_once(self):
         logs = full_logs()
