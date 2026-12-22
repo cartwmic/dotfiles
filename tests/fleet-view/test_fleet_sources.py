@@ -681,6 +681,7 @@ class EndToEnd(unittest.TestCase):
         rec = json.loads((self.ops / "decision-cli.jsonl").read_text().splitlines()[-1])
         self.assertIs(rec["state_older_than_window"], True)
         self.assertIs(rec["quiet"], True)
+        self.assertEqual((rec["outcome"], rec["exit"]), ("notes-not-shown", 0))
         self.assertEqual((rec["counts"]["fyis_read"], rec["counts"]["fyis_displayed"]), (1, 0))
         self.assertEqual(rec["ids"]["fyis_read"], [fs.fyi_id("Check backup job")])
         self.assertEqual(rec["ids"]["fyis_displayed"], [])
@@ -718,6 +719,7 @@ class EndToEnd(unittest.TestCase):
                 row = json.loads((self.ops / "decision-cli.jsonl").read_text().splitlines()[-1])
                 self.assertIs(row["state_heading_found"], found)
                 self.assertIs(row["quiet"], found)
+                self.assertEqual((row["outcome"], row["exit"]), ("ok" if found else "no-notes-heading", 0))
 
     def test_note_rounded_to_cutoff_is_displayed_and_logged_as_fresh(self):
         self.state_md.write_text("## Unsent FYIs\n- Boundary note\n")
@@ -806,6 +808,7 @@ class EndToEnd(unittest.TestCase):
                 rows = [json.loads(line) for line in (self.ops / "decision-cli.jsonl").read_text(encoding="utf-8").splitlines()[-3:]]
                 read = 0 if text == no_heading else 1
                 self.assertEqual([(r["counts"]["fyis_read"], r["counts"]["fyis_displayed"]) for r in rows[:2]], [(read, 0), (read, read)])
+                self.assertEqual([r["outcome"] for r in rows[:2]], ["notes-not-shown", "ok"] if read else ["ok", "no-notes-heading"])
                 if read:
                     self.assertEqual(printed[2], "Nothing new since 2026-12-20T14:05:00.000000Z.\n")
 

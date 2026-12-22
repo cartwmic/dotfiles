@@ -23,7 +23,12 @@ Only deterministic mode validates --since and exits 64 for invalid values.
 Exit codes: 0 ok, 1 cli-error, 124 timeout (--ask-coordinator only), 64 usage-error.
 Each call appends one telemetry JSON line to DECISION_CLI_LOG (default: agent-ops/decision-cli.jsonl
 under XDG_STATE_HOME). Each row has id, ts (UTC), cmd, action, mode, since, outcome, exit
-and duration_ms. LLM mode records t3_exit and t3_reply (status only). Deterministic reads add:
+and duration_ms. outcome is cli-error, timeout or usage-error for the exits above, and on exit 0 one of:
+  ok                the digest was printed, or nothing was new
+  notes-not-shown   STATE.md had notes and none were printed: they are older than the window and nothing else was new,
+                    or the file changed at or after the header time
+  no-notes-heading  the digest says STATE.md has no "## Unsent FYIs" heading
+LLM mode records t3_exit and t3_reply (status only). Deterministic reads add:
   source_errors   array of read errors, empty on success
   ids             landed/refused as {change_id, run, action} (plus repo, prs, ts and merge_sha
                   when a receipt has neither ID), closed_leads thread IDs,
@@ -245,6 +250,10 @@ def do_deterministic_digest(call, args, fs, now, cutoff):
 
     text = fs.format_digest(args.since, cutoff, now, **digest)
     sys.stdout.write(text)
+    if not digest["heading_found"]:
+        return call.finish(EXIT_OK, "no-notes-heading")
+    if notes and not ids["fyis_displayed"]:
+        return call.finish(EXIT_OK, "notes-not-shown")
     return call.finish(EXIT_OK, "ok")
 
 
