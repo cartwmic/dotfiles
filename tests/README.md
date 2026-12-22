@@ -124,7 +124,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/mcp-pins/` | MCP servers start from a pinned mise install, never through `npx` or `npm exec`. |
 | `tests/mcp-ticket-lookup/` | Black-box tests for dot_local/share/agent-harness/bin/executable_mcp-ticket-lookup. |
 | `tests/mise/` | The mise bootstrap and install tasks: the PATH an agent harness keeps from `zsh -ilc`, the chezmoi pin, the mise floor, the GitHub token, the install tasks (Rust, kubectl, Chrome, Pi, RustDesk, Spotify, uv tools) and the retired research install. |
-| `tests/mistakes-report/` | The mistakes-report's chezmoi gate (data mistakesReport.enabled, default on only on personal Linux) and the script that retires its old timer. |
+| `tests/mistakes-report/` | The mistakes-report's chezmoi gate (data mistakesReport.enabled, default on only on personal Linux) and the script that retires its old timer. `test_process_week.py`: the "How the process did" section on made-up rows in memory, from one machine and from two, and the installed command under a scratch home. |
 | `tests/native-mcp/` | Manual proof (`proof.py`) of the native MCP migration through a real Pi, with scripted model and MCP traffic. |
 | `tests/no-ai-slop/` | Behavioural runner (`run.py`) for the no-ai-slop skill: runs each case through `pi -p` and checks the output with fixed patterns. |
 | `tests/node-no-leak/` | `scripts/node-test-leak-guard.mjs`, which fails a node test that leaves state changed. |
@@ -138,6 +138,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/pi-patches/` | The Pi patch scripts: select, apply, refresh and verify, and the version-specific patches. |
 | `tests/pi-settings-modify/` | dot_pi/private_agent/modify_private_settings.json.tmpl merges the Pi settings this repository wants into the live ~/.pi/agent/settings.json and keeps everything Pi writes. |
 | `tests/pi-settings-render/` | Render dot_pi/private_agent/private_models.json.tmpl with the real chezmoi and a stand-in op. |
+| `tests/plan-record/` | `plan-record`, against a scratch T3 store: a complete record passes with its summary line; a message with no answer, a missing list, an item the page does not show and a store that cannot be read are each refused; no message text in the log. The cards it guards are in `tests/t3-workflows/test_decision_cli.py`. |
 | `tests/plane-page/` | The `plane` MCP server reaches every personal harness and no work, termux or container one. |
 | `tests/plane-sync/` | `plane-sync`, against fake Plane, `gh` and TickTick: the engine and its runs, the TickTick adapter, personal-only isolation, read-only upstream, the log probe, the timer gate and the `schedule-approvals.yaml` reader. |
 | `tests/pnpm-store/` | pnpm's store directory on the Workshop volume. |
