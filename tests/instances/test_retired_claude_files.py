@@ -19,6 +19,8 @@ LIVE_CHECK = ".local/bin/homelab-chat-live-check"
 WORK_FILES = {"mcp.json", "mcp-computer.json", "mcp-homelab-chat.json", "mcp-scout.json", "worker/CLAUDE.md",
               *("seat-%s.json" % seat for seat in ("builder", "computer", "coordinator", "homelab-chat", "lead", "planner", "reviewer", "scout"))}
 THEIRS = "my-own.json"   # a file no apply of ours ever wrote
+WORK = {"profile": "axon-work-computer", "workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "op://test/gateway",
+        "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
 
 
 @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi not installed")
@@ -60,12 +62,12 @@ class RetiredClaudeFilesTest(unittest.TestCase):
         for os_name in ("darwin", "linux"):
             with self.subTest(os=os_name):
                 (self.home / ".claude").mkdir(parents=True)
-                self.apply({"profile": "axon-work-computer"}, os_name, "--exclude=scripts,externals", str(self.home / FLEET))
+                self.apply(WORK, os_name, "--exclude=scripts,externals", str(self.home / FLEET))
                 before = self.files()
                 self.assertEqual(set(before), WORK_FILES)
                 self.put(LIVE_CHECK)
-                self.apply({"profile": "axon-work-computer"}, os_name, "--include=remove")
-                self.apply({"profile": "axon-work-computer"}, os_name, "--exclude=scripts,externals", str(self.home / FLEET))
+                self.apply(WORK, os_name, "--include=remove")
+                self.apply(WORK, os_name, "--exclude=scripts,externals", str(self.home / FLEET))
                 self.assertEqual(self.files(), before)
                 self.assertEqual((self.home / LIVE_CHECK).read_text(), "old " + LIVE_CHECK)
                 shutil.rmtree(self.home)

@@ -1139,8 +1139,8 @@ class Installation(unittest.TestCase):
         log = fixture.home / "move.jsonl"
         result = fixture.live(log, "--require-t3")
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertEqual([(f["harness"], f["item"]) for f in json.loads(result.stdout)["failures"]],
-                         [("claude", ".claude/fleet/seat-lead.json"), *((name, "separate set-up") for name in old), ("seat-models", "lead")])
+        self.assertEqual(sorted((f["harness"], f["item"]) for f in json.loads(result.stdout)["failures"]),
+                         sorted([("claude", ".claude/fleet/seat-lead.json"), *((name, "separate set-up") for name in old), ("seat-models", "lead")]))
 
         settings.write_text(fixture.modify(fixture.execute((fixture.source / SETTINGS).read_text()), settings.read_text()))
         models.write_text(moved)

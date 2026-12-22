@@ -10,16 +10,16 @@ import importlib.machinery
 import importlib.util
 import json
 import os
-import sqlite3
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 import sys as _sys
 from pathlib import Path as _Path
-_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+_sys.path += [str(_Path(__file__).resolve().parents[1] / name) for name in ("support", "fleet-view")]
 import inproc  # noqa: E402
 from old_suite import pruned  # noqa: E402
+from sqlite_fixture import add_thread, make_db  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parents[1] / "dot_local/bin/executable_homelab-chat-live-check"
@@ -156,9 +156,9 @@ class RunLogTest(unittest.TestCase):
                            (".config/agent-harness/homelab-chat.json", {"projectIds": ["chat"]})):
             (self.home / path).parent.mkdir(parents=True)
             (self.home / path).write_text(json.dumps(data))
-        db = sqlite3.connect(self.home / ".t3/userdata/statev2.sqlite")
-        db.execute("CREATE TABLE orchestration_v2_projection_threads (project_id TEXT, thread_id TEXT, created_at TEXT, deleted_at TEXT)")
-        db.executemany("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, NULL)", threads or [("chat", "chat-thread", "2026-01-01")])
+        db = make_db(self.home / ".t3/userdata/statev2.sqlite")
+        for project, thread, created in threads or [("chat", "chat-thread", "2026-01-01")]:
+            add_thread(db, thread, project, thread, "claudeAgent", created)
         db.commit()
         db.close()
 
