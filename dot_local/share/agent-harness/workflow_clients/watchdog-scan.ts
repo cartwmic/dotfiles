@@ -90,6 +90,24 @@ export interface Candidates {
   lostNotices: string[];
   // The `stuck` and `lostNotices` lines that an earlier scan found and nobody was told, because that scan stopped (see Untold).
   carriedOver?: number;
+  // A new gap between merges (see mergeGapLine). Not a candidate: it is one line for the Coordinator, so no model judges it and the owner gets no card.
+  mergeGap?: MergeGap;
+}
+
+// The watchdog tells the Coordinator when this many pull requests are open and not drafts, and nothing has merged for this many hours. Both settings are here.
+const MERGE_GAP = { hours: 3, openPullRequests: 3 };
+const MERGE_GAP_START = "nothing has merged in dotfiles since ";
+export interface MergeGap { line: string; lastMerge: string }
+export interface MergeFacts { open: number; lastMerge: string }
+// `told` is the last merge before the gap that was told last. The same gap is told once; a later merge starts a new one.
+export function mergeGapDue(facts: MergeFacts, now: number, told = ""): boolean {
+  const last = Date.parse(facts.lastMerge);
+  return facts.open >= MERGE_GAP.openPullRequests && now - last >= MERGE_GAP.hours * 3_600_000 && !(Date.parse(told) >= last);
+}
+export function mergeGapLine(facts: MergeFacts, now: number, lastTry: string): string {
+  const at = (iso: string) => `${iso.slice(0, 16).replace("T", " ")} UTC`;
+  const hours = ((now - Date.parse(facts.lastMerge)) / 3_600_000).toFixed(1);
+  return `${MERGE_GAP_START}${at(facts.lastMerge)} (${hours} hours), and ${facts.open} pull requests are open and not drafts. The last test run, review or merge attempt was at ${at(lastTry)}. Write what holds them up at the top of the table of open pull requests: fix it or accept it, with the reason.`;
 }
 
 function emptyCandidates(): Candidates {
@@ -105,6 +123,9 @@ function noteStuck(found: Candidates, ...lines: string[]): void {
 const STOPPED_WORK_KINDS = new Set(["liveness", "stuck-work"]);
 function noteLostNotice(found: Candidates, kind: string, items: string[], unseen = false): void {
   if (!STOPPED_WORK_KINDS.has(kind)) return;
+  const forOwner = items.filter((item) => !item.startsWith(MERGE_GAP_START)); // a lost line about merges goes to nobody else
+  if (items.length > 0 && forOwner.length === 0) return;
+  items = forOwner;
   const lines = items.length === 0 ? [`a ${kind} notice`] : items.map((item) => (kind === "liveness" ? `${item} stalled or is past its hold` : item));
   if (unseen) lines[0] = `sent and never seen, so it may have cleared since: ${lines[0]}`;
   noteNotReceived(found, lines);
@@ -514,6 +535,10 @@ function takeUntold(alerted: Alerted, found: Candidates): void {
 
 export function dropUntold(saved: Alerted, told: Partial<Untold>): void {
   for (const key of ["main", "stuck", "lostNotices"] as const) saved.untold[key] = saved.untold[key].filter((line) => !told[key]?.includes(line));
+}
+// The Coordinator has the line, so this gap is not told again. Set only by a send that worked: a failed one is tried again at the next scan.
+export function markMergeGapTold(saved: Alerted, gap: MergeGap): void {
+  saved.main.mergeGapTold = gap.lastMerge;
 }
 // Every line of a scan is in the Coordinator's message or on the owner's card.
 export function noteTold(told: Untold): void {
@@ -1920,16 +1945,17 @@ function sweepDeliveries(file: string): { notify: number; card: number; cut: num
 
 // The scan's own sends are counted by this scan: scanActive is on from the start until the sweep, and off again even if the scan throws.
 type MainCheck = (now: number, state: Record<string, string>) => Promise<string[]>;
-async function scanCandidates(now: number, paths: ReturnType<typeof watchdogPaths>, mainCheck: MainCheck): Promise<Candidates> {
+type MergeGapCheck = (now: number, told?: string) => Promise<MergeGap | undefined>;
+async function scanCandidates(now: number, paths: ReturnType<typeof watchdogPaths>, mainCheck: MainCheck, mergeGapCheck?: MergeGapCheck): Promise<Candidates> {
   scanActive = true;
   try {
-    return await scanCandidatesBody(now, paths, mainCheck);
+    return await scanCandidatesBody(now, paths, mainCheck, mergeGapCheck);
   } finally {
     scanActive = false;
   }
 }
 
-async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPaths>, mainCheck: MainCheck): Promise<Candidates> {
+async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPaths>, mainCheck: MainCheck, mergeGapCheck?: MergeGapCheck): Promise<Candidates> {
   scanNoticeCuts = 0;
   const cutoff = now - WATCHDOG_WINDOW_MS;
   const found = emptyCandidates();
@@ -1950,6 +1976,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
   found.mainAlerts = alerts.length;
   found.details.push(...alerts);
   takeUntold(alerted, found);
+  found.mergeGap = await mergeGapCheck?.(now, alerted.main.mergeGapTold);
 
   const readErrors = new Map<string, string>();
   const livenessOn = !watchdogCheckOff("STEWARD_WATCHDOG_LIVENESS");

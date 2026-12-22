@@ -450,6 +450,86 @@ oneMessage('the skip twelve hours later', await scan(), '5 skips in a row');
 """)
 
 
+class MergeGap(unittest.TestCase):
+    """Three or more pull requests are open, and nothing has merged for three hours."""
+
+    SETUP = r"""
+process.env.STEWARD_HOSTNAME = 'omarchy';
+const home = require('node:os').homedir();
+if (!home.startsWith(tmpRoot)) fail('the test would use the real home');
+const binHome = path.join(home, '.local/bin');
+fs.mkdirSync(binHome, {recursive:true});
+process.env.PATH = binHome + path.delimiter + process.env.PATH; // before the harness's own gh
+const HOURS = 3_600_000;
+const ago = (hours) => new Date(Date.now() - hours * HOURS).toISOString();
+// GitHub as the check asks it: the counts, then the last test run.
+const github = (open, lastMerge, testRun = ago(1)) => fs.writeFileSync(path.join(binHome, 'gh'), `#!/bin/sh
+case "$2" in
+  graphql) echo '${JSON.stringify({open, lastMerge})}' ;;
+  *) echo '${testRun}' ;;
+esac
+`, {mode: 0o755});
+const triaged = path.join(tmpRoot, 'triaged');
+process.env.WATCHDOG_TRIAGE_BIN = fakeBin('triage', `touch '${triaged}'; cat >/dev/null; cat '${verdictFile}'`);
+const GAP = 'nothing has merged in dotfiles since ';
+"""
+
+    def gap(self, name, body):
+        scenario(name, self.SETUP + body)
+
+    def test_a_gap_is_told_once_and_again_only_after_a_merge(self):
+        self.gap("merge-gap", r"""
+github(3, ago(2.9));
+await quiet('less than three hours', 1);
+github(2, ago(3.1));
+await quiet('two pull requests', 1);
+const last = ago(3.1), tried = ago(0.5);
+fs.appendFileSync(wfLog, JSON.stringify({utc: tried, workflow:'review', outcome:'reviewed'}) + '\n');
+github(4, last);
+const minute = (iso) => iso.slice(0, 16).replace('T', ' ') + ' UTC';
+oneMessage('the gap', await scan(), GAP + minute(last) + ' (3.1 hours)', 'and 4 pull requests are open', 'attempt was at ' + minute(tried));
+await quiet('the same gap');
+github(9, last);
+await quiet('more pull requests in the same gap', 1);
+github(9, ago(1));
+await quiet('a merge', 1);
+github(9, ago(3.05));
+oneMessage('the next gap', await scan(), GAP, 'and 9 pull requests');
+if (fs.existsSync(triaged)) fail('a model was asked about a gap between merges');
+""")
+
+    def test_a_gap_is_one_more_line_in_the_stuck_work_message(self):
+        self.gap("merge-gap-joined", r"""
+github(3, ago(4));
+failedRun('f0e1d2c3b4a5');
+oneMessage('both', await scan(), 'run change f0e1d2c3 is failed', GAP);
+await quiet('both told');
+""")
+
+    def test_a_gap_never_reaches_the_owner(self):
+        self.gap("merge-gap-unsent", r"""
+github(3, ago(4));
+setSendMode('fail');
+same((await scan()).cards, [], 'not sent');
+setSendMode('ok');
+oneMessage('sent at the next scan', await scan(), GAP);
+age();
+same((await scan()).cards, [], 'never seen');
+age();
+same((await scan()).cards, [], 'never seen, twice');
+""")
+
+    def test_github_that_cannot_be_read_is_a_log_row(self):
+        self.gap("merge-gap-unreadable", r"""
+fs.writeFileSync(path.join(binHome, 'gh'), '#!/bin/sh\necho "HTTP 502" >&2; exit 1\n', {mode: 0o755});
+await quiet('GitHub is down', 1);
+const rows = fs.readFileSync(wfLog, 'utf8').split('\n').filter(l => l.includes('"merge-gap"')).map(l => JSON.parse(l));
+same(rows.map(r => [r.outcome, r.detail]), [['unavailable', 'HTTP 502']], 'the row');
+github(3, ago(4));
+oneMessage('GitHub is back', await scan(), GAP);
+""")
+
+
 class MainFaultCard(unittest.TestCase):
     def test_the_card_offers_its_three_choices(self):
         scenario("main-fault-card", r"""
