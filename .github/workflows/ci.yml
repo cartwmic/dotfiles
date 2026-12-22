@@ -152,7 +152,7 @@ jobs:
           node-version: "24" # a Pi extension's test runs as TypeScript (node 22.6+ strips the types)
       # scripts/ci-linux.sh keeps the installed Pi SDK in ~/.cache/dotfiles-ci/pi-sdk-<version>-node<version> and reuses it, so a run
       # spends no CPU on `npm install`. The key holds the same two versions: a bump of either misses and installs fresh. The same folder holds node's
-      # compile cache for the node tests (node-compile-cache-node<version>); a cache step saves only on a miss, so the `-cc1` suffix makes the run
+      # compile cache for the node tests (node-compile-cache-node<version>); a cache step saves only on a miss, so the `-cc2` suffix makes the run
       # after this change fill it once, and a later change to the folder's contents needs a new suffix.
       - name: Pi SDK version (read from scripts/ci-linux.sh)
         id: pi_sdk
@@ -162,7 +162,7 @@ jobs:
         if: ${{ matrix.shard == 1 }}
         with:
           path: ~/.cache/dotfiles-ci
-          key: pi-sdk-${{ steps.pi_sdk.outputs.version }}-node${{ steps.node.outputs.node-version }}-cc1
+          key: pi-sdk-${{ steps.pi_sdk.outputs.version }}-node${{ steps.node.outputs.node-version }}-cc2
       - name: Install chezmoi (render test uses it)
         run: |
           set -euo pipefail
