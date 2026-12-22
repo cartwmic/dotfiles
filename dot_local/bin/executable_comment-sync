@@ -8,13 +8,13 @@ usage: comment-sync check --pr OWNER/REPO#N | --shartifact ID
 
 `check` reads pull request conversation comments (issue:<id>) and inline comments (review:<id>) through GitHub REST. It reads submitted reviews
 (reviewsum:<id>) through GraphQL so `updatedAt` tracks edits to review summaries. Both use `gh api`. It also reads comments on a shartifacts page
-(https://shartifacts.internal.cartwmic.com/api/artifacts/<id>/comments). It skips bots, agent markers, attributed agent replies, drafts and
+(https://shartifacts.internal.cartwmic.com/api/artifacts/<id>/comments). It skips bots, attributed agent replies, drafts and
 empty COMMENTED reviews. Other review states are shown even without text. Unread items appear on stdout (id, author, time, excerpt) and the exit is 1.
 None unread: exit 0.
 
 `check` saves all observed items as pending, including read items. On a pull request each token is id@rev, where rev is the update time or, failing that,
-the submission or creation time. Without a timestamp the token is the bare id. The first check with a timestamp upgrades a bare seen id to that revision
-without marking it unread. Later edits are unread. On a shartifacts page the token is always the bare id, so an edit to a comment already read is not detected.
+the submission or creation time. Without a timestamp the token is the bare id. A bare seen id does not say which text was
+read: the first check upgrades it to the comment's revision when the comment was never edited, and shows an edited comment once more. Later edits are unread. On a shartifacts page the token is always the bare id, so an edit to a comment already read is not detected.
 `ack` never fetches. It replaces older seen revisions with the pending tokens from the last check, leaving later edits for the next check.
 With `--ids`, a full token selects that revision unless a newer revision is already seen; a bare id selects its pending revisions, or preserves an existing versioned seen revision, else selects the bare id itself.
 On a pull request `--ids` takes only ids as `check` prints them (issue:123, review:123, reviewsum:123), alone or with @rev, a GitHub time such as 2026-01-31T09:30:00Z. Anything else is refused with exit 2, and nothing is saved.
@@ -312,9 +312,6 @@ def gh_reviews(owner, repo, number):
         cursors.add(cursor)
 
 
-AGENT_COMMENT_MARKERS = ("<!-- agent-comment -->", "<!-- comment-sync:agent -->", "<!-- merge-gate-review -->")
-
-
 def was_edited(comment):
     """GitHub also moves `updated_at` for other reasons, by a second on a new inline comment. A longer gap counts as an edit: a needless ack is cheaper than missed words."""
     posted, updated = comment.get("submitted_at") or comment.get("created_at"), comment.get("updated_at")
@@ -334,14 +331,8 @@ def is_bot(comment):
 def is_agent_note(comment):
     login = str((comment.get("user") or {}).get("login") or "")
     body = str(comment.get("body") or "").replace("\r\n", "\n").lstrip("\r\n")
-    if login:
-        prefix = ("> [!NOTE]\n> 🤖 Agent-assisted reply for @%s" % login).lower()
-        normalized = body.lower()
-        if normalized == prefix or normalized.startswith(prefix + "\n"):
-            return True
-    # Agents write a marker alone on the first or last line, from its first column. A person may quote one anywhere else, or indented as an example.
-    lines = [line.rstrip() for line in body.splitlines() if line.strip()]
-    return any(line in AGENT_COMMENT_MARKERS for line in lines[:1] + lines[-1:])
+    note = "> [!NOTE]\n> 🤖 Agent-assisted reply for @%s\n" % login
+    return bool(login) and (body + "\n").lower().startswith(note.lower())
 
 
 def is_ignored_pr_comment(comment):
@@ -366,7 +357,7 @@ def pr_comment(kind, c):
         at = c.get("submitted_at") or c.get("updated_at") or at
     base_id = "%s:%s" % (kind, c["id"])
     return {"id": base_id, "token": revision_token(base_id, c.get("updated_at") or at),
-            "author": str((c.get("user") or {}).get("login", "?")), "at": str(at), "body": body, "edited_note": is_agent_note(c)}
+            "author": str((c.get("user") or {}).get("login", "?")), "at": str(at), "body": body, "edited": was_edited(c)}
 
 
 def pr_comments(ref):
@@ -465,8 +456,8 @@ def fetch(kind, ref):
 
 
 def decide(state, key, comments):
-    """Save observed tokens as pending and bind bare seen ids to their first observed revisions.
-    A bare id does not cover an agent's edited note: notes are not observed until they are edited, so nothing says which text was seen."""
+    """Save observed tokens as pending and bind bare seen ids to the revisions of comments that were never edited.
+    A bare id does not cover an edited comment: nothing says which text was read."""
     seen = id_list(state, key)
     observed = sorted({c["token"] for c in comments})
     changed = state.get(PENDING_PREFIX + key) != observed and (bool(observed) or PENDING_PREFIX + key in state)
@@ -475,7 +466,7 @@ def decide(state, key, comments):
             state[PENDING_PREFIX + key] = observed
         else:
             state.pop(PENDING_PREFIX + key, None)
-    covered = {c["id"] for c in comments if c["id"] in seen and not c.get("edited_note")}
+    covered = {c["id"] for c in comments if c["id"] in seen and not c.get("edited")}
     upgrades = {c["token"] for c in comments if c["id"] in covered and c["token"] != c["id"]}
     if upgrades:
         state[key] = sorted((seen - {token_id(key, token) for token in upgrades}) | upgrades)

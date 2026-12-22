@@ -120,7 +120,7 @@ class Rules(unittest.TestCase):
                 (URL.replace("github.com", "ghe.test"), "ghe.test:8443", False),
                 (URL.replace("github.com", "ghe.test:8444"), "ghe.test:8443", False),
                 *((good.replace("github.com", odd), odd.removeprefix("api."), False)  # both sides hold it, and it still must not match
-                  for good in (URL, api) for odd in ("user:pw@github.com", "user@github.com", "github.com:bad", "github.com:99999"))):
+                  for good in (URL, api) for odd in ("user:pw@github.com", "user@github.com", "github.com:bad", "github.com:99999", "github.com:", "github.com;planted", "github.com,planted", "github..com"))):
             self.assertEqual(reply.valid_receipt_url(url, "octo/demo", 7, 91, "reply", host=host), valid, (url, host))
         for url in ("https://api.github.com:8443/repos/octo/demo/pulls/7", "https://api.github.com/repos/octo/demo/pulls/7#words"):
             self.assertFalse(reply.has_matching_parent({"pull_request_url": url}, "octo/demo", 7, "reply", host="github.com"), url)
@@ -707,10 +707,11 @@ class Journeys(unittest.TestCase):
         self.assertFalse(api_in_html["resolved"])
         self.assertNotIn("resolve", self.kinds)
 
-    def test_a_login_in_the_host_setting_never_reaches_the_log(self):
-        result = self.invoke(*BODY, GH_HOST="user:planted-words@github.com", code=3)
-        self.assertEqual((result["error_code"], result["posted_url"], result["verified"]), ("invalid-receipt", None, False))
-        self.assertNotIn("planted", self.log.read_text() + self.stderr + json.dumps(result))
+    def test_extra_text_in_the_host_setting_never_reaches_the_log(self):
+        for host in ("user:planted-words@github.com", "github.com;planted-words"):
+            result = self.invoke(*BODY, GH_HOST=host, code=3)
+            self.assertEqual((result["error_code"], result["posted_url"], result["verified"]), ("invalid-receipt", None, False))
+            self.assertNotIn("planted", self.log.read_text() + self.stderr + json.dumps(result))
 
     def test_dry_run_includes_check_and_participants_without_writes(self):
         result = self.invoke(*BODY, "--reply-to", "3000000000", "--dry-run", CASE="human")

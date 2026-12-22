@@ -444,7 +444,7 @@ class CheckAll(Base):
     def test_bot_and_agent_marked_pr_comments_are_ignored(self):
         self.set_gh(issue=[
             {"id": 1, "user": {"login": "dependabot[bot]", "type": "Bot"}, "created_at": CREATED, "body": "bump"},
-            {"id": 2, "user": {"login": "cartwmic", "type": "User"}, "created_at": CREATED, "body": "Review PASS\n<!-- agent-comment -->"},
+            {"id": 2, "user": {"login": "cartwmic", "type": "User"}, "created_at": CREATED, "body": "> [!NOTE]\n> 🤖 Agent-assisted reply for @cartwmic\n\nReview PASS"},
         ])
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
 
