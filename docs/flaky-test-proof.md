@@ -2,6 +2,8 @@
 
 Each of three tests failed only now and then. This file shows each failure forced on purpose: the old tests fail, the fixed tests pass, and each test still catches what it was written for.
 
+The runs for the land test (`F1`) are from the commits named below. That test code has since been removed from main, so the pull request keeps only the other two fixes.
+
 - Old tests: commit `7bfc41f48`. Fixed tests: commit `4427a824b13f4d51328f5ce7a2dd6c97ee121683`.
 - Run on 2026-12-22 by the landing reviewer, who did not build the fixes, one run after another on a Linux desktop. All 16 cases came out as expected, and all six wrong failures were rejected.
 - All 22 runs came from the one command below. The command under a case repeats only that case, and also its wrong failure where it has one.
