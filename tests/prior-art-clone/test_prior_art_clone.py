@@ -338,10 +338,15 @@ class Kill(unittest.TestCase):
     def test_a_process_that_is_gone_is_not_an_error(self):
         kill(2**31 - 1)  # above every system's highest pid
 
-    @unittest.skipIf(os.geteuid() == 0, "root may signal every process")
     def test_any_other_error_still_raises(self):
+        try:
+            os.kill(1, 0)  # signal 0 only asks; root, or a container's own user, may signal process 1
+        except PermissionError:
+            pass
+        else:
+            self.skipTest("this user may signal process 1, so the system refuses nothing here")
         with self.assertRaises(PermissionError):
-            kill(1)  # the system's first process, which a normal user may not signal
+            kill(1)
 
 
 class PriorArtClone(Harness):
