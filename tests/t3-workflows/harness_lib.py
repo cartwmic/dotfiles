@@ -1283,6 +1283,7 @@ function quietInproc(bin, args, opts, cb, cfg) {
   return { stdin: { on() {}, write(c) { inp += String(c); return true; }, end(c) { finish(c); } }, on() {}, kill() { return child ? child.kill() : true; } };
 }
 function _wrappedExecFile(bin, args, opts, cb) {
+  if (script.shortTimeout) opts = script.shortTimeout(args, opts);   // a scenario's own time limit for a call it leaves without an answer
   if (typeof opts === 'function') { cb = opts; opts = {}; }
   const useInproc = process.env.CI_OLD_SUITE !== '1' && process.env.T3_WF_NODE_ISOLATED !== '1';
   if (useInproc && typeof cb === 'function') {

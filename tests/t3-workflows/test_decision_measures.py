@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import argparse
+import importlib.util
 import json
 import sqlite3
 import subprocess
@@ -16,6 +18,11 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts/decision-measures.py"
 MAIN = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf"
+
+
+_spec = importlib.util.spec_from_file_location("decision_measures", SCRIPT)
+MEASURES = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(MEASURES)
 
 
 def run(*args: str):
@@ -70,31 +77,59 @@ class Measures(unittest.TestCase):
         self.assertEqual((first2["window"], first2["m3_answered_by"]), (2, {"Main": 1, "Michael": 1}))
 
     def test_a_dismissed_card_is_told_apart_from_a_replaced_and_a_closed_one(self):
+        ended = [d(run=f"r{i}", key=f"k{i}", outcome="answered") for i in range(4)] + [d(run=r, key=r, outcome="timeout") for r in ("replaced", "closed", "dismissed")]
+        shown = [d(run="r0", key="k0", outcome="opened", mainNotified=True), d(run="r1", key="k1", outcome="opened", mainNotified=False)]
+        out = MEASURES.change_course(shown + ended, {"replaced", "closed"})
+        self.assertEqual(out, {"m7_dismissed": ["dismissed"], "m7_dismissed_share": 0.143, "m8_lost_answers": [], "m8_check": [], "m9_not_shown_in_main": ["k1"], "change_course": False})
+        self.assertTrue(MEASURES.change_course(ended + [d(run="again", key="again", outcome="timeout")], {"replaced", "closed"})["change_course"], "2 of 8 is above 1 in 5")
+        self.assertEqual((MEASURES.change_course([], set())["m7_dismissed_share"], MEASURES.change_course([], set())["change_course"]), (None, False), "no cards yet")
+
+    def test_only_a_confirmed_lost_answer_changes_course(self):
+        answered = d(run="r1", key="k1", outcome="answered")
+        forward = {**d(run="r1", key="k1", outcome="card-answer-forward-failed", detail="gate"), "stage": "forward-gate"}
+        refused = d(run="r1", key="k1", outcome="reply-undelivered", thread="t", detail="not found", told="c")
+        unsure = d(run="r1", key="k1", outcome="reply-unconfirmed", thread="t", detail="timeout", told="c")
+        for name, row, arrived, lost, check in (
+            ("T3 refused it", refused, set(), 1, 0),
+            ("T3 refused it and it was passed on", refused, {"r1"}, 0, 0),
+            ("it timed out", unsure, set(), 0, 1),
+            ("it timed out and arrived", unsure, {"r1"}, 0, 0),
+            ("another run's answer arrived", refused, {"r2"}, 1, 0),
+            ("it never reached its gate", forward, {"r1"}, 1, 0),
+            ("it may have reached its gate", {**forward, "uncertain": True}, set(), 0, 1),
+        ):
+            with self.subTest(name):
+                out = MEASURES.change_course([answered, row], set(), arrived)
+                self.assertEqual((len(out["m8_lost_answers"]), len(out["m8_check"]), out["change_course"]), (lost, check, lost == 1))
+
+    def test_a_time_without_a_zone_is_utc(self):
+        for text, want in (("2026-12-22", "2026-12-22T00:00:00"), ("2026-12-22 10:15", "2026-12-22T10:15:00"), ("2026-12-22T11:15+01:00", "2026-12-22T10:15:00"), ("2026-12-22T10:15Z", "2026-12-22T10:15:00")):
+            self.assertEqual(MEASURES.utc_time(text), want, text)
+        with self.assertRaisesRegex(argparse.ArgumentTypeError, "yesterday"):
+            MEASURES.utc_time("yesterday")
+
+    def test_the_command_reads_since_the_log_and_t3s_record_together(self):
         def closed(card, outcome):
             return {"utc": "2026-12-22T11:00:00Z", "workflow": "decision-open", "stage": "decision-open", "outcome": outcome, "card": card}
-        old = [d(utc="2026-12-01T00:00:00Z", run="old", key="old", outcome="reply-undelivered", detail="x")]
-        ended = [d(utc="2026-12-22T10:00:00Z", run=f"r{i}", key=f"k{i}", outcome="answered", choice="pick", choiceValid=True) for i in range(4)]
-        ended += [d(utc="2026-12-22T10:00:00Z", run=r, key=r, outcome="timeout") for r in ("replaced", "closed", "dismissed")]
-        shown = [d(utc="2026-12-22T09:00:00Z", run="r0", key="k0", outcome="opened", mainNotified=True),
-                 d(utc="2026-12-22T09:00:00Z", run="r1", key="k1", outcome="opened", mainNotified=False)]
-        base = old + shown + ended + [closed("replaced", "card-superseded"), closed("closed", "card-closed")]
 
-        def measure(rows, *args):
-            self.write_log(rows)
-            return json.loads(run("--log", str(self.log), "--db", str(self.dir / "none.sqlite"), *args).stdout)
-        out = measure(base, "--since", "2026-12-22")
-        self.assertEqual((out["m7_dismissed"], out["m7_dismissed_share"], out["m8_lost_answers"], out["m9_not_shown_in_main"], out["change_course"]),
-                         (["dismissed"], 0.143, [], ["k1"], False))
-        self.assertTrue(measure(base)["change_course"], "one lost answer is enough")
-        more = [d(utc="2026-12-22T10:00:00Z", run="again", key="again", outcome="timeout")]
-        self.assertTrue(measure(base + more, "--since", "2026-12-22")["change_course"], "2 of 8 is above 1 in 5")
-        stuck = {**d(utc="2026-12-22T10:30:00Z", run="r2", key="k2", outcome="card-answer-forward-failed", detail="gate"), "stage": "forward-gate"}
-        out = measure(base + [stuck], "--since", "2026-12-22")
-        self.assertEqual(([x["key"] for x in out["m8_lost_answers"]], out["change_course"]), (["k2"], True), "an answer that never reached its gate is lost too")
-        for since in ("2026-12-22 10:15", "2026-12-22T11:15+01:00", "2026-12-22T10:15Z"):
-            out = measure(base, "--since", since)
-            self.assertEqual((out["answered"], out["timeouts"], out["opened"]), (0, 0, 0), f"{since} is a time in UTC, not a text to compare")
-        self.assertEqual(measure(base, "--since", "2026-12-22 09:30")["answered"], 4)
+        def failed(run, outcome, thread):
+            return d(utc="2026-12-22T10:00:00Z", run=run, key=run, outcome=outcome, thread=thread, detail="x", told="")
+        self.write_log([
+            d(utc="2026-12-01T00:00:00Z", run="old", key="old", outcome="reply-undelivered", detail="x"),
+            d(utc="2026-12-22T10:00:00Z", run="replaced", key="replaced", outcome="timeout"),
+            closed("replaced", "card-superseded"),
+            failed("passed-on", "reply-undelivered", "lead"), failed("came-late", "reply-unconfirmed", "mcp:lead"), failed("unseen", "reply-unconfirmed", "lead"),
+        ])
+        self.write_db([
+            ("mcp:lead", "user", "2026-12-22T10:05:00Z", "Decision passed-on: pick.\n(answered by Main)"),
+            ("mcp:lead", "user", "2026-12-22T10:05:00Z", "Decision came-late: pick.\n(answered by Main)"),
+            ("mcp:lead", "assistant", "2026-12-22T10:05:00Z", "Decision unseen: not a message to the thread"),
+            ("other", "user", "2026-12-22T10:05:00Z", "Decision unseen: another thread"),
+        ])
+        r = run("--log", str(self.log), "--db", str(self.db), "--since", "2026-12-22")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        self.assertEqual((out["m7_dismissed"], out["m8_lost_answers"], [x["key"] for x in out["m8_check"]], out["change_course"]), ([], [], ["unseen"], False))
         self.assertEqual(run("--log", str(self.log), "--since", "yesterday").returncode, 2)
 
     def test_m2_checks_any_20_answers_not_just_the_first_20(self):

@@ -12,8 +12,10 @@ M6  bad answers that got past T3: `answered` rows with choiceValid:false or reas
     (a refused signal leaves no row); there is no change-course number for it, and any non-zero count means T3's check changed: look at that row.
 M7  cards merely dismissed: they ended with no answer, and neither a newer card (`card-superseded`) nor `decision-close` (`card-closed`) ended them.
     A card an agent withdrew by hand (`t3 workflow withdraw`) counts too, so the share can only read too high. Above 1 in 5 of the ended cards: change course.
-M8  lost answers: `reply-undelivered` rows (handedOver says the Coordinator was asked to pass it on) and `card-answer-forward-failed` rows (the answer did not reach the gate the card stood for). One is enough to change course.
-M9  cards whose message did not reach Main: `opened` rows with mainNotified:false.
+M8  lost answers, confirmed: T3 refused the answer (`reply-undelivered`) and T3's own record does not show it in the waiting thread since, or it did not reach the gate its card stood for (`card-answer-forward-failed`).
+    One is enough to change course. An answer passed on to a different thread than the one that refused it still counts.
+    m8_check: answers that may have arrived (`reply-unconfirmed`, or a forward with uncertain:true) and that T3's record does not show. Someone looks at each one; they never change course by themselves.
+M9  cards whose message in Main T3 did not confirm: `opened` rows with mainNotified:false. coordinatorTold says whether the warning reached the Coordinator.
 M4  Coordinator messages in Main per day: text starts `Coordinator:` or `Coordinator,` (exact case) and not `Coordinator: URGENT:`.
 M5  urgent messages per day: text starts `URGENT:` or `Coordinator: URGENT:` (exact case; Michael's own lowercase chat is not counted). Above 3 a day: tighten the urgent rule. M4 and M5 never count a message twice.
 M4 and M5 come from T3's own database (the CLI has no timestamps). If T3 changes that table, this prints "schema changed" and exits 1.
@@ -29,6 +31,7 @@ import statistics
 import sys
 from pathlib import Path
 
+REPLY_FAILED = ("reply-undelivered", "reply-unconfirmed")
 MAIN_THREAD = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf"
 
 
@@ -72,16 +75,21 @@ def decision_rows(log: Path, since: str = "", settled: set[str] | None = None) -
     return rows
 
 
-def change_course(rows: list[dict], settled: set[str]) -> dict:
-    """M7 to M9. A card counts once it has ended: an open card is neither answered nor dismissed."""
+def change_course(rows: list[dict], settled: set[str], arrived: set[str] = frozenset()) -> dict:
+    """M7 to M9. A card counts once it has ended: an open card is neither answered nor dismissed. `arrived` holds the run ids whose answer is in the waiting thread after all."""
     unanswered = [r for r in rows if r.get("outcome") == "timeout"]
     dismissed = [str(r.get("key")) for r in unanswered if str(r.get("run")) not in settled]
     ended = len(unanswered) + sum(1 for r in rows if r.get("outcome") == "answered")
-    lost = [{"key": r.get("key"), "detail": r.get("detail"), "handedOver": r.get("handedOver")} for r in rows if r.get("outcome") in ("reply-undelivered", "card-answer-forward-failed")]
+    lost, check = [], []
+    for r in rows:
+        if r.get("outcome") == "card-answer-forward-failed" or (r.get("outcome") in REPLY_FAILED and str(r.get("run")) not in arrived):
+            uncertain = r.get("outcome") == "reply-unconfirmed" or r.get("uncertain") is True
+            (check if uncertain else lost).append({"key": r.get("key"), "detail": r.get("detail"), "told": r.get("told")})
     return {
         "m7_dismissed": dismissed,
         "m7_dismissed_share": round(len(dismissed) / ended, 3) if ended else None,
         "m8_lost_answers": lost,
+        "m8_check": check,
         "m9_not_shown_in_main": [str(r.get("key")) for r in rows if r.get("outcome") == "opened" and r.get("mainNotified") is False],
         "change_course": bool(lost) or len(dismissed) * 5 > ended,
     }
@@ -112,27 +120,43 @@ def answer_measures(rows: list[dict], first: int) -> dict:
     }
 
 
-def day_counts(db: Path, thread: str) -> list[dict]:
-    uri = f"file:{db}?mode=ro"
+def t3_rows(db: Path, queries: list[tuple[str, tuple]]) -> list[list[tuple]]:
     try:
-        con = sqlite3.connect(uri, uri=True)
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     except sqlite3.Error as err:
         raise SystemExit(f"cannot open {db}: {err}")
     try:
-        try:
-            cur = con.execute(
-                "with t as (select substr(created_at,1,10) d, coalesce(json_extract(payload_json,'$.text'),'') x "
-                "from orchestration_v2_projection_messages where thread_id=? and role='user') "
-                "select d, sum((x glob 'Coordinator:*' or x glob 'Coordinator,*') and not (x glob 'Coordinator: URGENT:*')) m4, "
-                "sum(x glob 'URGENT:*' or x glob 'Coordinator: URGENT:*') m5 from t group by d order by d desc limit 14",
-                (thread,),
-            )
-            return [{"day": d, "m4": int(a or 0), "m5": int(b or 0)} for d, a, b in cur.fetchall()]
-        except sqlite3.Error as err:
-            print(f"schema changed: {err}", file=sys.stderr)
-            raise SystemExit(1)
+        return [con.execute(sql, args).fetchall() for sql, args in queries]
+    except sqlite3.Error as err:
+        print(f"schema changed: {err}", file=sys.stderr)
+        raise SystemExit(1)
     finally:
         con.close()
+
+
+def arrived_answers(db: Path, rows: list[dict]) -> set[str]:
+    """The run ids of failed replies whose answer is in the waiting thread after all: a late arrival, or passed on by hand. The answer text starts `Decision <key>: `."""
+    failed = [r for r in rows if r.get("outcome") in REPLY_FAILED and r.get("thread")]
+    sql = (
+        "select 1 from orchestration_v2_projection_messages where role='user' and thread_id in (?, ?) "
+        "and substr(coalesce(json_extract(payload_json,'$.text'),''), 1, length(?)) = ? limit 1"
+    )
+    queries = []
+    for r in failed:
+        bare, start = str(r["thread"]).removeprefix("mcp:"), f"Decision {r.get('key')}: "
+        queries.append((sql, (bare, f"mcp:{bare}", start, start)))
+    return {str(r.get("run")) for r, found in zip(failed, t3_rows(db, queries)) if found}
+
+
+def day_counts(db: Path, thread: str) -> list[dict]:
+    sql = (
+        "with t as (select substr(created_at,1,10) d, coalesce(json_extract(payload_json,'$.text'),'') x "
+        "from orchestration_v2_projection_messages where thread_id=? and role='user') "
+        "select d, sum((x glob 'Coordinator:*' or x glob 'Coordinator,*') and not (x glob 'Coordinator: URGENT:*')) m4, "
+        "sum(x glob 'URGENT:*' or x glob 'Coordinator: URGENT:*') m5 from t group by d order by d desc limit 14"
+    )
+    found, = t3_rows(db, [(sql, (thread,))])
+    return [{"day": d, "m4": int(a or 0), "m5": int(b or 0)} for d, a, b in found]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -145,8 +169,10 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     settled: set[str] = set()
     rows = decision_rows(args.log, args.since or "", settled)
-    out = {**answer_measures(rows, args.first), **change_course(rows, settled)}
-    out["m4_m5_per_day"] = day_counts(args.db, args.main_thread) if args.db.is_file() else "no T3 database at " + str(args.db)
+    has_db = args.db.is_file()
+    arrived = arrived_answers(args.db, rows) if has_db else set()
+    out = {**answer_measures(rows, args.first), **change_course(rows, settled, arrived)}
+    out["m4_m5_per_day"] = day_counts(args.db, args.main_thread) if has_db else "no T3 database at " + str(args.db)
     print(json.dumps(out, indent=2, sort_keys=True))
     return 0
 

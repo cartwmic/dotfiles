@@ -21,9 +21,11 @@
 // `droppedLinks: n`. Thread ids (`replyThreadId`, `mainThreadId`) must match /^[A-Za-z0-9._:-]{1,200}$/: a bad `replyThreadId` is treated as no reply thread (row `reply-undelivered`, "bad reply thread id"), a bad `mainThreadId` falls back to Main.
 //
 // The way back: `t3 workflow store set decision-inbox '"off"'`. With it set the run sends the question to Main as a chat message (never to the reply thread) and ends: outcome `off`.
-// Rows (workflows.jsonl, stage `decision`, every row has workflow, run and key): `opened` {urgent, mainNotified, mainDetail when it was not}; `answered` {choice, choiceValid, reasonMissing, hasReason, waitMs, answeredBy, rawChoice when invalid};
-// `timeout` {waitMs} (a timeout or `t3 workflow withdraw`); `off` {delivered, detail}; `reply-undelivered` {detail, handedOver when the Coordinator was asked to pass the answer on}. No outcome ends in `-failed` except `card-answer-forward-failed` (the forward-gate step: a forward that did not reach its gate's run): off, timeout and answered are normal ends.
+// Rows (workflows.jsonl, stage `decision`, every row has workflow, run and key): `opened` {urgent, mainNotified, and when that is false mainDetail and coordinatorTold (did the warning reach the Coordinator)}; `answered` {choice, choiceValid, reasonMissing, hasReason, waitMs, answeredBy, rawChoice when invalid};
+// `timeout` {waitMs} (a timeout or `t3 workflow withdraw`); `off` {delivered, detail}; `off-notice-undelivered` {detail}; `reply-undelivered` {thread, detail, told} (T3 refused the answer: it did not arrive) and `reply-unconfirmed` {thread, detail, told} (it may have arrived), where `told` is the thread that was warned, or "". No outcome ends in `-failed` except `card-answer-forward-failed` (the forward-gate step: a forward that did not reach its gate's run, or with `uncertain: true` one that may have, or that had no gate to reach): off, timeout and answered are normal ends.
 // The `answered` row is written BEFORE the reply is sent, so a failed reply adds a row and loses nothing.
+// One resume per answer: the answer is sent to the waiting thread once. Only when T3 refused it (`sendAndClassify`) is another thread given the text to pass on. After a timeout, or any failure that does not prove a refusal,
+// the warning says not to send it again and carries no answer text, because the first send may still arrive.
 // Every side effect is inside a journaled step, so a replay (a signal resumes the run) never sends a second message or writes a second row.
 import { URL } from "node:url";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
@@ -126,6 +128,17 @@ export function judgeAnswer(value: unknown, choices: DecisionChoice[]): JudgedAn
   return { choice: given as string, reason: ownReason, ownReason, choiceValid: true, reasonMissing: needsReason && !hasReason, hasReason, rawChoice };
 }
 
+// What `t3 thread send` prints when T3 refused the message before taking it. Any other failure (a timeout, a lost connection, an unreadable result, wording not listed here) may have delivered it.
+const REFUSED = /^(No running T3 Code server uses |This T3 Code server has no |The server refused the arguments: |The thread was not found\.|Thread \S+ was not found\.|Thread \S+ is waiting on )/;
+
+/** `sendToThread`, and on a failure whether T3 refused the message for certain (`refused`) or it may still have arrived. */
+async function sendAndClassify(threadId: string, message: string): Promise<{ ok: boolean; detail: string; refused: boolean }> {
+  let last: Awaited<ReturnType<typeof runCommand>> | undefined;
+  const res = await sendToThread(async (bin, args, opts) => (last = await runCommand(bin, args, opts)), threadId, message);
+  const refused = !res.ok && last !== undefined && last.code !== null && last.code !== 0 && REFUSED.test(last.stderr.trim());
+  return { ok: res.ok, detail: res.detail, refused };
+}
+
 /** open-items: OPEN_ITEMS_BIN, else ~/.local/bin/open-items (HOME from the environment; no new import), else open-items on PATH. */
 function openItemsBin(): string {
   const env = process.env.OPEN_ITEMS_BIN;
@@ -148,11 +161,12 @@ export interface ForwardInput {
 /**
  * Forward a folded card's answer to the gate's run, by code (step 3 of gate movers). A card that matches no open owner gate writes nothing (mode `none`).
  * A matched card whose reply thread is the Coordinator gets only the routing line (`route`: `reply` already sent the answer there). Any other reply thread
- * gets the header, the decision-answer line and the answer text (`full`). A failure writes `card-answer-forward-failed`. It never throws.
+ * gets the header, the decision-answer line and the answer text (`full`). A failure writes `card-answer-forward-failed`, with `uncertain: true` when the message
+ * may have arrived or when it is not known that the card stood for a gate. The gate stays on the open list until it is answered, so an uncertain forward is still seen. It never throws.
  */
 async function forwardGateAnswer(p: ForwardInput): Promise<{ mode: string }> {
-  const fail = (detail: string) => {
-    appendWorkflowRow({ workflow: "decision", run: p.runId, stage: "forward-gate", key: p.key, outcome: "card-answer-forward-failed", card: p.runId, detail });
+  const fail = (detail: string, certain = false) => {
+    appendWorkflowRow({ workflow: "decision", run: p.runId, stage: "forward-gate", key: p.key, outcome: "card-answer-forward-failed", card: p.runId, detail, ...(certain ? {} : { uncertain: true }) });
     return { mode: "failed" };
   };
   try {
@@ -169,17 +183,17 @@ async function forwardGateAnswer(p: ForwardInput): Promise<{ mode: string }> {
     if (typeof found.gate !== "string") return fail("open-items --match printed a gate that is not a key");
     const gate: string = found.gate;
     const at = gate.lastIndexOf(":");
-    if (at <= 0) return fail("gate key has no run id");
+    if (at <= 0) return fail("gate key has no run id", true);
     const gateRun = gate.slice(0, at);
     const name = gate.slice(at + 1);
     const sendLine = `decision-answer send --run ${gateRun} --wait ${name} --id ${p.key}-1 --choice ${p.choice} --reason-stdin`;
     const route = p.replyThreadId !== "" && p.replyThreadId === p.coordinatorId;
-    if (p.coordinatorId === "") return fail("no coordinator thread id");
+    if (p.coordinatorId === "") return fail("no coordinator thread id", true);
     const message = route
       ? `The card answer above (card ${p.runId}) is for gate ${gate}; deliver it once with: ${sendLine}`
       : `Card ${p.runId} answers gate ${gate} (ask ${name}):\n${sendLine}\n${p.text}`;
-    const sent = await sendToThread(runCommand, p.coordinatorId, message);
-    if (!sent.ok) return fail(sent.detail);
+    const sent = await sendAndClassify(p.coordinatorId, message);
+    if (!sent.ok) return fail(sent.detail, sent.refused);
     const mode = route ? "route" : "full";
     appendWorkflowRow({ workflow: "decision", run: p.runId, stage: "forward-gate", key: p.key, outcome: "card-answer-forwarded", card: p.runId, gate, mode });
     return { mode };
@@ -310,7 +324,7 @@ workflow(
           if (!res.ok && replyThreadId !== "") {
             // Main could not be reached: say so to the reply thread. A failure here is only logged.
             const told = yield* Effect.promise(() => sendToThread(runCommand, replyThreadId, `Decision ${key} could not reach Main (the inbox is off): ${payload.decision}`));
-            if (!told.ok) row({ outcome: "reply-undelivered", detail: told.detail });
+            if (!told.ok) row({ outcome: "off-notice-undelivered", detail: told.detail });
           }
           return { delivered: res.ok, detail: res.detail };
         }),
@@ -325,10 +339,12 @@ workflow(
         // Main first, then the card: a failed post never stops the card. The Coordinator is told, because the phone will not show this one.
         const text = mainNoticeText({ key, runId, decision: payload.decision, recommendation: payload.recommendation, links, choices: normChoices });
         const sent = yield* Effect.promise(() => sendToThread(runCommand, mainThreadId, text));
+        let coordinatorTold = false;
         if (!sent.ok && thread.threadId !== "") {
-          yield* Effect.promise(() => sendToThread(runCommand, thread.threadId, `Decision ${key} is open, but its message did not reach Main: ${payload.decision}`));
+          const told = yield* Effect.promise(() => sendToThread(runCommand, thread.threadId, `Decision ${key} is open, but T3 did not confirm its message in Main: ${payload.decision}`));
+          coordinatorTold = told.ok;
         }
-        row({ outcome: "opened", urgent, mainNotified: sent.ok, ...(sent.ok ? {} : { mainDetail: sent.detail }), ...(droppedLinks > 0 ? { droppedLinks } : {}), ...(itemKey !== "" ? { item: itemKey } : {}) });
+        row({ outcome: "opened", urgent, mainNotified: sent.ok, ...(sent.ok ? {} : { mainDetail: sent.detail, coordinatorTold }), ...(droppedLinks > 0 ? { droppedLinks } : {}), ...(itemKey !== "" ? { item: itemKey } : {}) });
         return { startedAtMs: Date.now() };
       }),
     );
@@ -379,15 +395,23 @@ workflow(
           row({ outcome: "reply-undelivered", detail: replyBad ? "bad reply thread id" : "no reply thread id" });
           return { ok: false };
         }
-        const res = yield* Effect.promise(() => sendToThread(runCommand, replyThreadId, given.text));
+        const res = yield* Effect.promise(() => sendAndClassify(replyThreadId, given.text));
         if (!res.ok) {
-          // No second send to the same thread: a send that timed out may have arrived, and the waiting lead must resume once. The Coordinator checks and passes it on.
-          let handedOver = false;
-          if (thread.threadId !== "" && thread.threadId !== replyThreadId) {
-            const told = yield* Effect.promise(() => sendToThread(runCommand, thread.threadId, `This answer may not have reached thread ${replyThreadId}. Read that thread, and pass the answer on only if it is missing:\n${given.text}`));
-            handedOver = told.ok;
+          const passOn = `T3 refused this answer for thread ${replyThreadId}, so it did not arrive. Pass it on once, exactly as it stands below:\n${given.text}`;
+          const look = `The answer to decision ${key} was sent to thread ${replyThreadId}, but T3 did not confirm it, so it may still arrive. Do not send it again: the waiting thread must hear it once. Read that thread, and if the answer is not there, tell Michael. Workflow run ${runId} holds the answer.`;
+          // The Coordinator hears it, or Main when the Coordinator cannot. At most one thread is ever given the answer to pass on.
+          let warning = res.refused ? passOn : look;
+          let toldThread = "";
+          for (const id of new Set([thread.threadId, mainThreadId])) {
+            if (id === "" || id === replyThreadId) continue;
+            const told = yield* Effect.promise(() => sendAndClassify(id, warning));
+            if (told.ok) {
+              toldThread = id;
+              break;
+            }
+            if (!told.refused) warning = look;
           }
-          row({ outcome: "reply-undelivered", detail: res.detail, handedOver });
+          row({ outcome: res.refused ? "reply-undelivered" : "reply-unconfirmed", thread: replyThreadId, detail: res.detail, told: toldThread });
         }
         return { ok: res.ok };
       }),
