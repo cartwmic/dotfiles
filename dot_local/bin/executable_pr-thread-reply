@@ -450,7 +450,10 @@ def is_web_pr_url(url, repo, pr):
 
 
 def host_and_port(parsed):
-    """Return a URL's host with its port, without the scheme's default port. A login or a bad port stays in, so it matches no host."""
+    """Return a URL's host with its port, without the scheme's default port. A login or a bad port is a ValueError: neither may match, even when both sides hold it."""
+    if "@" in parsed.netloc:
+        raise ValueError("a login in a host")
+    parsed.port  # raises on a bad port
     return parsed.netloc.lower().removesuffix(":443" if parsed.scheme == "https" else ":80")
 
 
@@ -461,12 +464,13 @@ def parse_receipt(url, host=None):
     raw_host = host if host is not None else (os.getenv("GH_HOST") or "github.com")
     try:
         parsed = urlparse(url)
+        receipt_host = host_and_port(parsed)
         expected_host = host_and_port(urlparse(raw_host if "://" in raw_host else "https://" + raw_host))
     except ValueError:
         return None
     if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.params:
         return None
-    return (parsed, host_and_port(parsed), expected_host) if expected_host else None
+    return (parsed, receipt_host, expected_host) if expected_host else None
 
 
 def has_matching_parent(payload, repo, pr, mode, host=None):

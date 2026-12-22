@@ -42,6 +42,7 @@ class SkillTest(unittest.TestCase):
         self.assertRegex(self.body, r"resolves only [^.]*bot or the owner")
         self.assertRegex(self.body, r"(?i)human or unknown [^.]*open")
         self.assertRegex(self.body, r"(?i)exit 3.*posted URL[^.]*never retry")
+        self.assertRegex(self.body, r"(?i)exit 2 with `post-failed`.*look on the pull request before you try again")
 
 
 if __name__ == "__main__":

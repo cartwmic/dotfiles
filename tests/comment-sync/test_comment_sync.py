@@ -108,14 +108,14 @@ class RevisionTests(unittest.TestCase):
     def test_attribution_must_start_the_comment_and_name_its_author(self):
         ignored = runpy.run_path(str(SCRIPT))["is_ignored_pr_comment"]
         assemble = runpy.run_path(str(SCRIPT.with_name("executable_pr-thread-reply")))["assemble"]
-        reply = assemble("Fixed.", "cartwmic")
-        self.assertEqual(reply, "> [!NOTE]\n> 🤖 Agent-assisted reply for @cartwmic\n\nFixed.")
-        self.assertTrue(ignored(gh_comment(1, "cartwmic", reply)))
+        reply = assemble("Fixed.", "octo-owner")
+        self.assertEqual(reply, "> [!NOTE]\n> 🤖 Agent-assisted reply for @octo-owner\n\nFixed.")
+        self.assertTrue(ignored(gh_comment(1, "octo-owner", reply)))
         self.assertFalse(ignored(gh_comment(1, "other", reply)))
-        self.assertFalse(ignored(gh_comment(1, "cartwmic", "Here is what it said:\n" + reply)))
+        self.assertFalse(ignored(gh_comment(1, "octo-owner", "Here is what it said:\n" + reply)))
         self.assertFalse(ignored(gh_comment(1, "alice", assemble("Fixed.", "alice2"))))
-        self.assertTrue(ignored(gh_comment(1, "CartWmic", "\r\n" + reply.replace("\n", "\r\n"))))
-        self.assertTrue(ignored(gh_comment(1, "cartwmic", reply.split("\n\n")[0])))
+        self.assertTrue(ignored(gh_comment(1, "Octo-Owner", "\r\n" + reply.replace("\n", "\r\n"))))
+        self.assertTrue(ignored(gh_comment(1, "octo-owner", reply.split("\n\n")[0])))
 
     def test_upgrade_is_saved_even_when_pending_already_matches(self):
         decide = runpy.run_path(str(SCRIPT))["decide"]
@@ -242,14 +242,44 @@ class CommentSyncTests(unittest.TestCase):
             self.assertNotIn("review:30", unread.stdout)
             self.run_script("ack", "--pr", PR)
             self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
-            for updated in ("2026-12-03T01:02:06Z", "soon"):
+            for updated, code, shown in (("2026-12-03T01:02:06Z", 1, "review:30"), ("soon", 3, "not in the usual form")):
                 self.set_gh(review=[note | {"updated_at": updated, "body": body.replace("Why is this here?", "do not merge yet")}, reply])
-                self.assertNotEqual(self.run_script("check", "--pr", PR).returncode, 0, "a note edited later may hold a person's words")
+                edited = self.run_script("check", "--pr", PR)
+                self.assertEqual(edited.returncode, code, "a note edited later may hold a person's words")
+                self.assertIn(shown, edited.stdout + edited.stderr)
         summary = gh_review(33, "COMMENTED", note["body"])
         self.set_gh(reviews=[summary])
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
         self.set_gh(reviews=[summary | {"updatedAt": T1}])
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 1, "an edited review summary counts too")
+
+    def test_a_note_acknowledged_without_its_time_is_unread_once_edited(self):
+        """Files from before comment tokens held a time have bare ids, and a note gets no time while it is skipped."""
+        note = gh_comment(12, "octo", "> [!NOTE]\n> 🤖 Agent-assisted reply for @octo\n\nFixed.")
+        edited = note | {"updated_at": "2026-12-03T05:00:00Z", "body": note["body"] + "\n\nStop, do not merge."}
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        for checks_before_the_edit in (1, 0):
+            self.state.write_text(json.dumps({"pr:" + PR: ["issue:12"]}))
+            self.set_gh(issue=[note])
+            for _ in range(checks_before_the_edit):
+                self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
+            self.set_gh(issue=[edited])
+            for _ in range(2):
+                unread = self.run_script("check", "--pr", PR)
+                self.assertEqual(unread.returncode, 1, unread.stdout)
+                self.assertIn("issue:12", unread.stdout)
+            self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
+            self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
+            self.assertEqual(json.loads(self.state.read_text())["pr:" + PR], ["issue:12@2026-12-03T05:00:00Z"])
+
+    def test_a_person_may_show_a_marker_as_an_indented_example(self):
+        marker = "<!-- agent-comment -->"
+        for body in ("Please remove this:\n\n    " + marker, "    " + marker + "\n\nPlease remove this.", "Remove this:\n\t" + marker + "\n"):
+            self.set_gh(reviews=[gh_review(5, "CHANGES_REQUESTED", body)])
+            self.assertEqual(self.run_script("check", "--pr", PR).returncode, 1, body)
+        for body in ("Fixed.\n" + marker + "  \n\n", " \n" + marker + "\r\nFixed."):
+            self.set_gh(reviews=[gh_review(5, "COMMENTED", body)])
+            self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0, body)
 
     def test_a_new_comment_after_ack_is_the_only_one_listed(self):
         self.set_gh(issue=[gh_comment(11, body="first one")])

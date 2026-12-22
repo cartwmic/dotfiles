@@ -326,23 +326,27 @@ def was_edited(comment):
         return True
 
 
-def is_ignored_pr_comment(comment):
+def is_bot(comment):
     user = comment.get("user") or {}
-    login = str(user.get("login") or "")
-    user_type = str(user.get("type", "")).lower()
-    if user_type == "bot" or login.endswith("[bot]"):
-        return True
-    if was_edited(comment):  # an agent's note may now hold a person's words
-        return False
+    return str(user.get("type", "")).lower() == "bot" or str(user.get("login") or "").endswith("[bot]")
+
+
+def is_agent_note(comment):
+    login = str((comment.get("user") or {}).get("login") or "")
     body = str(comment.get("body") or "").replace("\r\n", "\n").lstrip("\r\n")
     if login:
         prefix = ("> [!NOTE]\n> 🤖 Agent-assisted reply for @%s" % login).lower()
         normalized = body.lower()
         if normalized == prefix or normalized.startswith(prefix + "\n"):
             return True
-    # Agents write a marker alone on the first or last line. A person may quote one anywhere else.
-    lines = body.strip().splitlines()
-    return any(line.strip() in AGENT_COMMENT_MARKERS for line in lines[:1] + lines[-1:])
+    # Agents write a marker alone on the first or last line, from its first column. A person may quote one anywhere else, or indented as an example.
+    lines = [line.rstrip() for line in body.splitlines() if line.strip()]
+    return any(line in AGENT_COMMENT_MARKERS for line in lines[:1] + lines[-1:])
+
+
+def is_ignored_pr_comment(comment):
+    """An agent's note that was edited is not ignored: it may now hold a person's words."""
+    return is_bot(comment) or (is_agent_note(comment) and not was_edited(comment))
 
 
 def revision_token(base_id, revision):
@@ -362,7 +366,7 @@ def pr_comment(kind, c):
         at = c.get("submitted_at") or c.get("updated_at") or at
     base_id = "%s:%s" % (kind, c["id"])
     return {"id": base_id, "token": revision_token(base_id, c.get("updated_at") or at),
-            "author": str((c.get("user") or {}).get("login", "?")), "at": str(at), "body": body}
+            "author": str((c.get("user") or {}).get("login", "?")), "at": str(at), "body": body, "edited_note": is_agent_note(c)}
 
 
 def pr_comments(ref):
@@ -461,7 +465,8 @@ def fetch(kind, ref):
 
 
 def decide(state, key, comments):
-    """Save observed tokens as pending and bind bare seen ids to their first observed revisions."""
+    """Save observed tokens as pending and bind bare seen ids to their first observed revisions.
+    A bare id does not cover an agent's edited note: notes are not observed until they are edited, so nothing says which text was seen."""
     seen = id_list(state, key)
     observed = sorted({c["token"] for c in comments})
     changed = state.get(PENDING_PREFIX + key) != observed and (bool(observed) or PENDING_PREFIX + key in state)
@@ -470,11 +475,12 @@ def decide(state, key, comments):
             state[PENDING_PREFIX + key] = observed
         else:
             state.pop(PENDING_PREFIX + key, None)
-    upgrades = {c["token"] for c in comments if c["id"] in seen and c["token"] != c["id"]}
+    covered = {c["id"] for c in comments if c["id"] in seen and not c.get("edited_note")}
+    upgrades = {c["token"] for c in comments if c["id"] in covered and c["token"] != c["id"]}
     if upgrades:
         state[key] = sorted((seen - {token_id(key, token) for token in upgrades}) | upgrades)
         changed = True
-    return [c for c in comments if c["id"] not in seen and c["token"] not in seen], changed
+    return [c for c in comments if c["id"] not in covered and c["token"] not in seen], changed
 
 
 def token_id(key, token):

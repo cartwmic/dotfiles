@@ -41,3 +41,5 @@ from a bot or the owner. Leave threads with human or unknown participants open.
 
 Exit 3 means partial success (even if no URL or ID came back). Report any
 posted URL and ID, note if the receipt was incomplete, and never retry posting.
+Exit 2 with `post-failed` means the post itself failed, but the comment may be
+there. Look on the pull request before you try again.
