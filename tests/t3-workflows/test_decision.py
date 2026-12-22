@@ -73,6 +73,7 @@ const ffail = path.join(fdir, 'fail.json');
 const fhang = path.join(fdir, 'hang.json');
 const fdown = path.join(fdir, 'down.json');
 const recordDb = path.join(fdir, 'record.sqlite');
+const arrivesSql = fs.readFileSync(path.resolve(wfDir, '../../tests/t3-workflows/fixtures/t3-db/message-arrives.sql'), 'utf8').replace(/^--.*\n/, '');
 fs.writeFileSync(path.join(fdir, 't3'), `#!${process.execPath}
 const fs = require('fs');
 let inp = '';
@@ -84,7 +85,7 @@ process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
   const down = read(${JSON.stringify(fdown)});
   if (down[id] > 0) { down[id] -= 1; fs.writeFileSync(${JSON.stringify(fdown)}, JSON.stringify(down)); log(false); process.stderr.write('Could not reach the T3 Code server. socket hang up\\n'); process.exit(1); }
   const hex = Buffer.from(JSON.stringify({ text: inp })).toString('hex');
-  require('child_process').execFileSync('sqlite3', [${JSON.stringify(recordDb)}], { input: "insert into orchestration_v2_projection_messages (message_id, thread_id, role, streaming, created_at, updated_at, payload_json) values (hex(randomblob(8)), '" + id + "', 'user', 0, 'now', 'now', cast(x'" + hex + "' as text));" });
+  require('child_process').execFileSync('sqlite3', [${JSON.stringify(recordDb)}], { input: ${JSON.stringify(arrivesSql)}.replace('THREAD_ID', id).replace('PAYLOAD_HEX', hex) });
   log(true);
   if (read(${JSON.stringify(fhang)}).includes(id)) { setInterval(() => {}, 1000); return; }
   process.exit(0);
