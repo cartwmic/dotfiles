@@ -43,7 +43,7 @@
 #   no fallback to the internal disk. The pnpm store lives on Workshop too (dot_config/pnpm/config.yaml) so installs there can hardlink.
 # autoCompactWindow: T3's per-instance "Auto-compact after" (Settings > Providers). Unset, Claude Code compacts a 1M-window model at about
 #   967K tokens (1,000,000 minus T3's 33,000 reserve), so long threads ran at 600K-967K for hours. Michael chose (2026-11-13, replacing his
-#   earlier 500000): claudeAgent "300000" (builders and, until they get their own instance, leads) and coordinator "200000". Sessions compact
+#   earlier 500000): claudeAgent "300000" and coordinator "200000". On personal claudeAgent is "200000" too since 2026-12: it takes over the seats that had that. Sessions compact
 #   about 33K tokens below the value. Values are strings; T3 accepts empty or 100000-1000000. Set on the existing claudeAgent and coordinator
 #   instances only (an absent instance is not created; no other field of theirs is touched, and the coordinator repo's `t3 setup` leaves a
 #   present instance alone). Applies on every apply, hub switch on or off, and on the work profile (the only keys its work mode writes). It reaches new or restarted sessions only: a running session keeps
@@ -137,9 +137,7 @@ set -eu
 # document is printed in jq's default pretty
 # form, the form T3 writes, so over a pretty input the apply differs from the input only on the changed lines; when nothing
 # changes as data the input is printed byte for byte, so chezmoi shows no drift.
-# These two literals duplicate the personal body's AUTO_COMPACT_WINDOWS and IDLE_COMPACTION below: the rendered personal script
-# is identical to main's (a test renders both; one chezmoi comment line differs in the template and emits nothing), so the work
-# branch cannot read the values from there. WorkModeTest keeps the copies equal.
+# The work profile's own values. The personal body has its AUTO_COMPACT_WINDOWS and IDLE_COMPACTION below; claudeAgent differs there. WorkModeTest holds both.
 AUTO_COMPACT_WINDOWS='{"claudeAgent":"300000","coordinator":"200000"}'
 IDLE_COMPACTION='beforeCacheExpires'
 
@@ -460,7 +458,7 @@ USAGE_SOURCE='{"kind":"cliproxy","label":"CLIProxy hub","url":"https://cliproxy.
 DEFAULT_BINARY='{{ $defaultBinary }}'
 ORIGINAL='{"driver":"codex","enabled":true,"config":{"setupMode":"managed"}}'
 WORKTREES_DIR='{{- /* personal Linux also applies this file (it has no t3Hub pair, and no codex binaryPath without active.json): worktrees go to ~/t3-worktrees there; /Volumes/Workshop is the Mac's disk */ -}}{{ if and (eq .chezmoi.os "darwin") (includeTemplate "workshop_config" . | fromJson).enabled }}/Volumes/Workshop/macbook/t3-worktrees{{ else }}{{ $home }}/t3-worktrees{{ end }}'
-AUTO_COMPACT_WINDOWS='{"claudeAgent":"300000","coordinator":"200000"}'
+AUTO_COMPACT_WINDOWS='{"claudeAgent":"200000","coordinator":"200000"}'
 ENV_VARS='{"claudeAgent":[{"name":"CLAUDE_CODE_FIZZY_GROVE","sensitive":false,"value":"1"}],"coordinator":[{"name":"CLAUDE_CODE_FIZZY_GROVE","sensitive":false,"value":"1"}]}'
 IDLE_COMPACTION='beforeCacheExpires'
 PREFIX='{{ $home }}/.t3/tools/codex/'

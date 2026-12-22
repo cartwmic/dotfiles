@@ -9,6 +9,7 @@
 # advisorModel (both desktop profiles): turns on Claude Code's experimental advisor tool (code.claude.com/docs/en/advisor) with Fable 5.2 as the
 # advisor. The id is the same form as model above (Anthropic ids, which CLIProxy also serves as claude-fable-5-2). Fable 5.2 is the only advisor
 # a Fable 5.2 main model accepts, and ranks above the Opus 5.5 default, so it is accepted for any main model here. Set on every apply.
+# Personal switches it off in every session (env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL = "1", which wins over advisorModel, a seat file's too); set that value to "0" to have it back.
 # The advisor needs the Anthropic API or Claude Platform on AWS: it is not available on Bedrock, Vertex or Foundry, where it is silently not attached.
 # Code Mode (axon-work-computer only): env.CLAUDE_CODE_EXPERIMENTAL_CODE_MODE = "1" turns on Claude Code's experimental Code Mode. Set on every apply.
 # Personal is left out because Code Mode refuses gateways and API key helpers, and personal routes Claude through the CLIProxy hub (Michael, ask #1301).
@@ -138,6 +139,21 @@ SHARTIFACT_VOUCH_MCP_COMMAND='g="$HOME/.local/share/agent-harness/hooks/shartifa
 SHARTIFACT_VOUCH_BASH_COMMAND='g="$HOME/.local/share/agent-harness/hooks/shartifact_vouch_gate.py"; if [ ! -r "$g" ]; then echo "shartifact-vouch gate: $g is missing, so raw shartifacts writes are not checked" >&2; exit 0; fi; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0'
 SHARTIFACT_VOUCH_MARKER='hooks/shartifact_vouch_gate.py'
 
+# Personal only: which T3 thread calls and what it may use (hooks/caller_limits.py), its role lines again after a shortened history, and no stop while the thread's own jobs run.
+CALLER_COMMAND={{ includeTemplate "shquote" (includeTemplate "caller_limits_command" "claude") }}
+CALLER_MARKER='hooks/caller_limits.py'
+REMIND_COMMAND='g="$HOME/.local/share/agent-harness/hooks/caller_limits.py"; [ -r "$g" ] || exit 0; /usr/bin/python3 -I "$g" --remind; exit 0'
+JOBS_STOP_COMMAND='g="$HOME/.local/share/agent-harness/hooks/stop_running_jobs.py"; [ -r "$g" ] || exit 0; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0'
+JOBS_STOP_MARKER='hooks/stop_running_jobs.py'
+# Personal only: tools no Claude session gets. To give one back, remove its line. Pages go on shartifacts, not Artifact; the other four were used once in three weeks.
+DENY_TOOLS='
+Artifact
+ListAgents
+ReportFindings
+ScheduleWakeup
+Workflow
+'
+
 {{- $container := includeTemplate "container" . | fromJson }}
 {{ if or $container.enabled (eq (includeTemplate "hub" .) "on") -}}
 HUB_WANT=true
@@ -184,7 +200,8 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
   --arg browsecmd "$BROWSE_COMMAND" --arg browsemarker "$BROWSE_MARKER" \
   --argjson leadwant "$LEAD_STOP_WANT" --arg leadcmd "$LEAD_STOP_COMMAND" --arg leadmarker "$LEAD_STOP_MARKER" \
   --argjson acwant "$AGENT_CHECK_STOP_WANT" --arg accmd "$AGENT_CHECK_STOP_COMMAND" --arg acmarker "$AGENT_CHECK_STOP_MARKER" \
-  --argjson svwant "$VOUCH_WANT" \
+  --argjson svwant "$VOUCH_WANT" --argjson personal {{ eq .profile "personal" }} --arg denytools "$DENY_TOOLS" \
+  --arg callercmd "$CALLER_COMMAND" --arg callermarker "$CALLER_MARKER" --arg remindcmd "$REMIND_COMMAND" --arg jobscmd "$JOBS_STOP_COMMAND" --arg jobsmarker "$JOBS_STOP_MARKER" \
   --arg svmcpcmd "$SHARTIFACT_VOUCH_MCP_COMMAND" --arg svbashcmd "$SHARTIFACT_VOUCH_BASH_COMMAND" --arg svmarker "$SHARTIFACT_VOUCH_MARKER" '
   def ours: (.command? // "") | contains($marker);
   def count_ours: [.hooks.SessionStart[]?.hooks[]? | select(ours)] | length;
@@ -243,66 +260,42 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
     if $t3mode == "keep" then .
     else (t3_strip | if $t3mode == "set" then t3_add else . end)
     end;
-  # Pattern-kill guard: one PreToolUse group on Bash, Monitor, Glob and Grep. Strip every handler of ours (other handlers and groups stay), then append the current one.
-  def guard_ours: (.command? // "") | startswith($guardmarker);
-  def guard_group_has: type == "object" and (.hooks // [] | any(guard_ours));
-  def guard_strip:
-    if (.hooks.PreToolUse | type) == "array" and (.hooks.PreToolUse | any(guard_group_has)) then
-      .hooks.PreToolUse |= map(if guard_group_has
-                               then (.hooks |= map(select(guard_ours | not))) | if (.hooks | length) == 0 then empty else . end
-                               else . end)
-      | if (.hooks.PreToolUse | length) == 0 then del(.hooks.PreToolUse) else . end
+  # One event without the handlers whose command `ours` matches. Other handlers and groups stay; a group, an event or a .hooks this empties goes.
+  def strip($event; ours):
+    if (.hooks[$event]? | type) == "array" and any(.hooks[$event][] | objects | .hooks[]?; ours) then
+      .hooks[$event] |= map(if any(objects | .hooks[]?; ours) then (.hooks |= map(select(ours | not))) | select(.hooks != []) else . end)
+      | if .hooks[$event] == [] then del(.hooks[$event]) else . end
+      | if .hooks == {} then del(.hooks) else . end
     else . end;
+  def holds($marker): (.command? // "") | contains($marker);
+  def add($event; $group): .hooks[$event] = ((.hooks[$event] // []) + [$group]);
+  def check($matcher; $command; $seconds): add("PreToolUse"; {matcher: $matcher, hooks: [{type: "command", command: $command, timeout: $seconds, onFailure: "block"}]});
+  def on_stop($command): add("Stop"; {hooks: [{type: "command", command: $command}]});
+  # Pattern-kill guard: Bash, Monitor, Glob and Grep.
   def ensure_guard:
-    guard_strip
-    | .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "Bash|Monitor|Glob|Grep", hooks: [{type: "command", command: $guardcmd, timeout: 30, onFailure: "block"}]}]);
-  # Browse-only guard: one PreToolUse group on Bash, Monitor, the file tools, Read and every mcp__ tool. Strip every handler of ours
-  # (other handlers and groups stay), then append the current one.
-  def browse_ours: (.command? // "") | startswith($browsemarker);
-  def browse_group_has: type == "object" and (.hooks // [] | any(browse_ours));
-  def browse_strip:
-    if (.hooks.PreToolUse | type) == "array" and (.hooks.PreToolUse | any(browse_group_has)) then
-      .hooks.PreToolUse |= map(if browse_group_has
-                               then (.hooks |= map(select(browse_ours | not))) | if (.hooks | length) == 0 then empty else . end
-                               else . end)
-      | if (.hooks.PreToolUse | length) == 0 then del(.hooks.PreToolUse) else . end
-    else . end;
+    strip("PreToolUse"; (.command? // "") | startswith($guardmarker)) | check("Bash|Monitor|Glob|Grep"; $guardcmd; 30);
+  # Browse-only guard: Bash, Monitor, the file tools, Read and every mcp__ tool.
   def ensure_browse:
-    browse_strip
-    | .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "Bash|Monitor|Write|Edit|MultiEdit|NotebookEdit|Read|mcp__.*", hooks: [{type: "command", command: $browsecmd, timeout: 30, onFailure: "block"}]}]);
-  # Lead turn-end Stop hook: strip every handler of ours from Stop (other handlers and groups stay), then append the current group when wanted.
-  def lead_ours: (.command? // "") | contains($leadmarker);
-  def ac_ours: (.command? // "") | contains($acmarker);
-  def stop_managed_ours: lead_ours or ac_ours;
-  def stop_group_has: type == "object" and (.hooks // [] | any(stop_managed_ours));
-  def lead_strip:
-    if (.hooks.Stop | type) == "array" and (.hooks.Stop | any(stop_group_has)) then
-      .hooks.Stop |= map(if stop_group_has
-                         then (.hooks |= map(select(stop_managed_ours | not))) | if (.hooks | length) == 0 then empty else . end
-                         else . end)
-      | if (.hooks.Stop | length) == 0 then del(.hooks.Stop) else . end
-      | if (.hooks | length) == 0 then del(.hooks) else . end
-    else . end;
+    strip("PreToolUse"; (.command? // "") | startswith($browsemarker)) | check("Bash|Monitor|Write|Edit|MultiEdit|NotebookEdit|Read|mcp__.*"; $browsecmd; 30);
   def ensure_lead_stop:
-    lead_strip
-    | (if $leadwant then .hooks.Stop = ((.hooks.Stop // []) + [{hooks: [{type: "command", command: $leadcmd}]}]) else . end)
-    | (if $acwant then .hooks.Stop = ((.hooks.Stop // []) + [{hooks: [{type: "command", command: $accmd}]}]) else . end);
-  # Remove retired handlers even when they share a group with user hooks.
-  def cs_ours: (.command? // "") | (test("hooks/comment_sync_(gate|inject)[.]py") or contains($svmarker));
-  def cs_group_has: type == "object" and (.hooks // [] | any(cs_ours));
-  def cs_strip($event):
-    if (.hooks[$event] | type) == "array" and (.hooks[$event] | any(cs_group_has)) then
-      .hooks[$event] |= map(if cs_group_has
-                            then (.hooks |= map(select(cs_ours | not))) | if (.hooks | length) == 0 then empty else . end
-                            else . end)
-      | if (.hooks[$event] | length) == 0 then del(.hooks[$event]) else . end
-      | if (.hooks | length) == 0 then del(.hooks) else . end
-    else . end;
-  def strip_vouch: cs_strip("PreToolUse") | cs_strip("UserPromptSubmit");  # first in the pipeline: an event that holds only ours must not keep its place while the hook entries below are re-added after it
+    strip("Stop"; holds($leadmarker) or holds($acmarker) or holds($jobsmarker))
+    | (if $leadwant then on_stop($leadcmd) else . end)
+    | (if $acwant then on_stop($accmd) else . end)
+    | (if $personal then on_stop($jobscmd) else . end);
+  # First in the pipeline: an event that holds only ours must not keep its place while the hook entries below are re-added after it.
+  def strip_first:
+    def ours: holds($svmarker) or holds($callermarker) or ((.command? // "") | test("hooks/comment_sync_(gate|inject)[.]py"));  # the last two are retired
+    strip("PreToolUse"; ours) | strip("UserPromptSubmit"; ours) | strip("SessionStart"; ours);
   def ensure_vouch:
     if $svwant then
-        .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page", hooks: [{type: "command", command: $svmcpcmd, timeout: 60, onFailure: "block"}]}, {matcher: "Bash|Write|Edit|NotebookEdit", hooks: [{type: "command", command: $svbashcmd, timeout: 60, onFailure: "block"}]}])
-      else . end;
+      check("mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page"; $svmcpcmd; 60) | check("Bash|Write|Edit|NotebookEdit"; $svbashcmd; 60)
+    else . end;
+  def ensure_caller:
+    if $personal then
+      check("*"; $callercmd; 30)
+      | add("SessionStart"; {matcher: "compact", hooks: [{type: "command", command: $remindcmd, timeout: 30}]})
+      | .permissions.deny = ((.permissions.deny // []) - ["Artifact", "ListAgents", "ReportFindings", "ScheduleWakeup", "Workflow"] + ($denytools | split("\n") | map(select(. != ""))))
+    else . end;
   def ensure_hub:
     if $hubwant then
       .env.ANTHROPIC_BASE_URL = $huburl | .apiKeyHelper = $hubhelper
@@ -335,11 +328,13 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
   | .modelSettings["claude-opus-5-5"].effortLevel //= "medium"
   | ensure_hub  # before the hook defs: they delete and re-append .hooks, so anything added after it would reorder on the next apply
   | ensure_code_mode
-  | strip_vouch
+  | (if $personal then .env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL = "1" else . end)
+  | strip_first
   | ensure_hook
   | ensure_t3
   | ensure_guard
   | ensure_browse
   | ensure_lead_stop
   | ensure_vouch
+  | ensure_caller
 '

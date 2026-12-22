@@ -1,0 +1,329 @@
+"""What each kind of T3 thread may use (hooks/caller_limits.py), through the hook commands the personal profile renders.
+
+Each case runs the rendered command with `sh -c` in a scratch HOME: the check and what it loads, copied from this tree, and a small T3 record made here. No real record is read.
+"""
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / "tests/guard-deadline"), str(ROOT / "tests/fleet-view")]
+import apps  # noqa: E402  (the rendered hook files)
+from sqlite_fixture import add_thread, make_db  # noqa: E402
+
+HARNESS = ".local/share/agent-harness"
+SOURCE = ROOT / "dot_local/share/agent-harness"
+CHECK = HARNESS + "/hooks/caller_limits.py"
+HOMELAB_FILE = ".config/agent-harness/homelab-chat.json"
+SCOUT_MODEL = "scout-model"
+FILES = {"hooks/caller_limits.py": "hooks/caller_limits.py", "hooks/guard_deadline.py": "hooks/guard_deadline.py", "hooks/homelab_chat_allowlist.py": "hooks/homelab_chat_allowlist.py",
+         "hooks/executable_browse_only_antigravity.py": "hooks/browse_only_antigravity.py", "seats/seats.json": "seats/seats.json",
+         "canonical/skills/auditing-obligations/scripts/thread_seats.py": "canonical/skills/auditing-obligations/scripts/thread_seats.py"}
+BOT = {"command": "python3 ~/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py queue"}
+# (Claude's tool, its input, Antigravity's name for it, its arguments there)
+READS = [("Bash", {"command": "ls"}, "run_command", {"CommandLine": "ls"}), ("Read", {"file_path": "/a"}, "read_file", {"Path": "/a"}), ("Grep", {"pattern": "a"}, "grep_search", {"Query": "a"}),
+         ("mcp__t3-code__t3_submit_output", {}, "call_mcp_tool", {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": json.dumps({"name": "t3_submit_output", "arguments": {}})})]
+WRITES = [("Write", {"file_path": "/a", "content": "b"}, "write_file", {"Path": "/a", "Content": "b"}), ("Edit", {"file_path": "/a"}, "edit_file", {"Path": "/a", "Edits": []}),
+          ("CronCreate", {}, "schedule", {}), ("mcp__plane__workitem", {"action": "create"}, "mcp_plane_workitem", {"action": "create"}),
+          ("mcp__t3-code__t3_thread_launch", {}, "call_mcp_tool", {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": json.dumps({"name": "t3_thread_launch", "arguments": {}})}),
+          ("mcp__t3-code__a_tool_t3_adds_later", {}, "mcp_t3-code_a_tool_t3_adds_later", {}), ("AToolClaudeAddsLater", {}, "a_tool_agy_adds_later", {})]
+
+
+def command(app, event="PreToolUse"):
+    groups = apps.rendered(app)["hooks" if app == "claude" else "agent-harness-shell-guard"][event]
+    return next(h["command"] for g in groups for h in g["hooks"] if "caller_limits.py" in h["command"])
+
+
+class Home(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp(prefix="caller-limits-"))
+        self.addCleanup(shutil.rmtree, self.home)
+        for source, target in FILES.items():
+            path = self.home / HARNESS / target
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(SOURCE / source, path)
+        self.models(builder="builder-model")
+        self.db = self.home / ".t3/userdata/statev2.sqlite"
+        self.db.parent.mkdir(parents=True)
+        make_db(self.db).close()
+
+    def write(self, rel, value):
+        path = self.home / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value))
+        return path
+
+    def models(self, **rows):
+        self.write(".config/agent-harness/seat-models.json", {seat: {"model": model} for seat, model in {"scout": SCOUT_MODEL, **rows}.items()})
+
+    def thread(self, thread_id, brief="Do this.", model="other-model", made_by="agent", project="p", run=None, parent=None):
+        with sqlite3.connect(self.db) as db:
+            db.execute("DELETE FROM fixture_rows WHERE data->>'$.thread_id' = ?", (thread_id,))
+            add_thread(db, thread_id, project, "", "claudeAgent", "1", created_by=made_by, parent=parent, msg=brief, role="user", projectId=project, modelSelection={"model": model},
+                       providerInstanceId="claudeAgent", workflowRun=run and dict(zip(("workflow", "step"), run)))
+        return thread_id
+
+    def run_command(self, text, thread_id, stdin="", **env):
+        env = {"HOME": str(self.home), "PATH": os.environ["PATH"], **({"T3CODE_THREAD_ID": thread_id, "T3CODE_HOME": str(self.home / ".t3")} if thread_id else {}), **env}
+        return subprocess.run(["sh", "-c", text], input=stdin, capture_output=True, text=True, env=env, timeout=30)
+
+    def ask(self, thread_id, tool, value, app="claude"):
+        """(`allow`, `deny` or `` for no opinion, the reason)."""
+        call = {"tool_name": tool, "tool_input": value} if app == "claude" else {"toolCall": {"name": tool, "args": value}, "cwd": "/"}
+        done = self.run_command(command(app), thread_id, json.dumps(call))
+        if done.returncode == 2 and app == "claude":
+            return "deny", done.stderr
+        self.assertEqual(done.returncode, 0, done.stderr)
+        said = json.loads(done.stdout.strip() or "{}")
+        said = said.get("hookSpecificOutput", said)
+        return said.get("permissionDecision") or said.get("decision") or "", said.get("permissionDecisionReason") or said.get("reason") or ""
+
+    def answers(self, thread_id, calls, app="claude"):
+        return {self.ask(thread_id, *(call[:2] if app == "claude" else call[2:]), app=app)[0] for call in calls}
+
+    def lines(self, rel):
+        path = self.home / ".local/state" / rel
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def hide_record(self):
+        self.db.rename(self.db.with_suffix(".hidden"))
+
+
+class Callers(Home):
+    def assert_read_only(self, thread_id, app="claude"):
+        self.assertEqual(self.answers(thread_id, READS, app), {""})
+        self.assertEqual(self.answers(thread_id, WRITES, app), {"deny"})
+        self.assertEqual(self.answers(thread_id, READS[-1:], app), {""})  # a job that was refused still hands in its result
+
+    def test_who_is_read_only(self):
+        limited = {
+            "a scheduled job": dict(run=("steward-x", "run-steward")),
+            "a scheduled job on a new thread": dict(run=("steward-x", "run-steward-new-thread"), brief="Seat: Lead"),
+            "a Scout": dict(brief="Seat: Scout · any model\nRead this."),
+            "a Scout below T3's own words": dict(brief="You are a delegated agent.\n" * 5 + "**Seat:** Scout"),
+            "a helper of a lead job": dict(run=("steward-obligations", "run-steward"), brief="Seat: Scout"),
+            "the Scout model and a seat nobody knows": dict(model=SCOUT_MODEL, brief="Seat: helper"),
+        }
+        free = {
+            "a lead job": dict(run=("steward-obligations", "run-steward"), brief="Seat: Lead — x"),
+            "another workflow": dict(run=("implement", "build"), brief="Seat: Builder"),
+            "a lead that writes about Scouts": dict(brief="Seat: Lead\nA helper's brief starts with `Seat: Scout`."),
+            "a Scout named far down": dict(brief="x " * 400 + "Seat: Scout"),
+            "the owner on the Scout model": dict(model=SCOUT_MODEL, made_by="user"),
+            "no seat, another model": {},
+        }
+        for number, (name, thread) in enumerate(limited.items()):
+            with self.subTest(limited=name):
+                self.assertEqual(self.answers(self.thread("t%d" % number, **thread), [READS[0], WRITES[0]]), {"", "deny"})
+        for number, (name, thread) in enumerate(free.items()):
+            with self.subTest(free=name):
+                self.assertEqual(self.answers(self.thread("f%d" % number, **thread), [READS[0], WRITES[0]]), {""})
+
+    def test_a_helper_has_its_parents_limits_whatever_model_it_runs(self):
+        for seat, answer in (("Builder", ""), ("Scout", "deny")):
+            with self.subTest(parent=seat):
+                parent = self.thread(seat, brief="Seat: %s" % seat)
+                self.assertEqual(self.ask(self.thread("thread:subagent:" + seat, model=SCOUT_MODEL, parent=parent), *WRITES[0][:2])[0], answer)
+
+    def test_example_2_a_read_only_job_cannot_change_a_file_start_a_thread_or_change_plane(self):
+        for app in ("claude", "antigravity"):
+            with self.subTest(app=app):
+                self.assert_read_only(self.thread("workflow:" + app, run=("steward-x", "run-steward")), app)
+
+    def test_example_3_a_helper_whose_brief_forgot_the_word_scout_cannot_change_a_file(self):
+        self.assertEqual(self.ask(self.thread("t", "Read the log.", SCOUT_MODEL), *WRITES[0][:2])[0], "deny")
+
+    def test_example_4_a_builder_can_do_everything_as_before(self):
+        for app in ("claude", "antigravity"):
+            with self.subTest(app=app):
+                self.assertEqual(self.answers(self.thread("b-" + app, "Seat: Builder"), READS + WRITES, app), {""})
+
+    def test_two_rows_with_the_scouts_model(self):
+        self.models(builder=SCOUT_MODEL)
+        self.assertEqual(self.ask(self.thread("named", "Seat: Builder", SCOUT_MODEL), "Write", {})[0], "")
+        said, why = self.ask(self.thread("unnamed", "Build it.", SCOUT_MODEL), "Write", {})
+        self.assertEqual(said, "deny")
+        self.assertIn("names its seat on the first line, for example `Seat: Builder`", why)
+
+    def test_the_answer_of_the_first_call_stays(self):
+        self.thread("scout", "Seat: Scout")
+        self.thread("builder", "Seat: Builder")
+        self.answers("scout", READS[:1]), self.answers("builder", READS[:1])
+        self.thread("scout", "Seat: Builder")
+        self.thread("builder", "Seat: Scout")
+        self.assertEqual((self.ask("scout", "Write", {})[0], self.ask("builder", "Write", {})[0]), ("deny", ""))
+        self.hide_record()
+        self.assertEqual((self.ask("scout", "Write", {})[0], self.ask("builder", "Write", {})[0]), ("deny", ""))
+        self.assertEqual([line["action"] for line in self.lines("agent-harness/guard.jsonl")], ["refuse", "refuse"])
+
+    def test_the_lead_jobs_are_jobs(self):
+        jobs = json.loads((SOURCE / "seats/seats.json").read_text())["lead_jobs"]
+        names = re.findall(r'^    name: "(steward-[^"]+)"', (ROOT / "dot_t3/workflows/stewards.ts").read_text(), re.M)
+        self.assertEqual([job for job in jobs if job not in names], [])
+
+    def test_a_session_t3_did_not_start(self):
+        self.write(HOMELAB_FILE, {"projectIds": ["chat"]})
+        self.assertEqual(self.answers("", READS + WRITES), {""})
+
+
+class HomelabChat(Home):
+    def setUp(self):
+        super().setUp()
+        self.file = self.write(HOMELAB_FILE, {"projectIds": ["chat"]})
+
+    def test_example_1_the_homelab_chat_has_only_its_list_and_an_explicit_allow(self):
+        chat = self.thread("chat", project="chat", brief="Seat: Lead", made_by="user")
+        self.assertEqual(self.ask(chat, "Bash", BOT)[0], "allow")
+        self.assertEqual(self.ask(chat, "run_command", {"CommandLine": BOT["command"]}, "antigravity")[0], "allow")
+        for tool, value in (("Bash", {"command": "ls"}), ("Read", {"file_path": "/a"}), ("Grep", {}), ("mcp__plane__page", {})):
+            with self.subTest(tool=tool):
+                self.assertEqual(self.ask(chat, tool, value)[0], "deny")
+        self.assertEqual({line["decision"] for line in self.lines("homelab-chat/hook.jsonl")}, {"allowed", "denied"})
+        self.assertEqual(self.answers(self.thread("other"), READS + WRITES), {""})
+
+    def test_a_thread_that_ran_before_the_file_was_there(self):
+        self.file.unlink()
+        self.thread("early", project="chat")
+        self.assertEqual(self.ask("early", "Write", {})[0], "")
+        self.write(HOMELAB_FILE, {"projectIds": ["chat"]})
+        os.utime(self.file, (2e9, 2e9))
+        self.assertEqual(self.ask("early", "Write", {})[0], "deny")
+
+    def test_a_thread_nobody_can_identify_gets_no_tool(self):
+        self.hide_record()
+        for name in ("a new chat", "workflow:1"):
+            self.assertEqual(self.answers(name, [("Bash", BOT), READS[1]]), {"deny"})
+
+
+class Relay(Home):
+    """The pod's notice relay: agent-made, on the small model, and its first message names no seat."""
+    SEND = ("mcp__t3-code__t3_thread_send", {"threadId": "x", "message": "y"})
+
+    def relay_file(self, *lines):
+        path = self.home / ".local/state/agent-ops/coordinator-relay-thread-id"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(line + "\n" for line in lines))
+
+    def test_it_may_send_while_the_file_names_it(self):
+        for relay in ("mcp:old", "mcp:new"):
+            self.thread(relay, model=SCOUT_MODEL)
+            self.assertEqual(self.ask(relay, *self.SEND)[0], "deny")
+        self.relay_file("mcp:old", "env")
+        self.assertEqual([self.ask(relay, *self.SEND)[0] for relay in ("mcp:old", "mcp:new")], ["", "deny"])
+        self.relay_file("mcp:new", "env")
+        self.assertEqual([self.ask(relay, *self.SEND)[0] for relay in ("mcp:old", "mcp:new")], ["deny", ""])
+        for lines in (["mcp:new"], ["mcp:new", ""], ["mcp:new", "env", "more"]):
+            self.relay_file(*lines)
+            self.assertEqual(self.ask("mcp:new", *self.SEND)[0], "deny", lines)
+
+    def test_it_sends_the_alert_about_a_record_or_a_check_that_does_not_work(self):
+        self.write(HOMELAB_FILE, {"projectIds": ["chat"]})
+        self.relay_file("mcp:relay", "env")
+        self.hide_record()
+        self.assertEqual([self.ask(thread, *self.SEND)[0] for thread in ("mcp:relay", "mcp:other")], ["", "deny"])
+        (self.home / HARNESS / "hooks/caller_limits.py").unlink()
+        self.assertEqual([self.ask(thread, *self.SEND)[0] for thread in ("mcp:relay", "mcp:other")], ["", "deny"])
+
+
+class NoAnswer(Home):
+    def test_no_record(self):
+        self.hide_record()
+        self.assertEqual(self.answers("workflow:1", READS), {""})
+        self.assertEqual(self.answers("workflow:1", WRITES), {"deny"})
+        self.assertEqual(self.answers("mcp:1", READS + WRITES), {""})
+        rows = [line for line in self.lines("agent-harness/guard.jsonl") if line["action"] == "record-unreadable"]
+        self.assertEqual({(row["thread"], row["caller"]) for row in rows}, {("workflow:1", "read-only"), ("mcp:1", "normal")})
+        alerts = self.lines("agent-ops/workflows.jsonl")
+        self.assertEqual({(row["workflow"], row["outcome"]) for row in alerts}, {("caller-limits", "record-read-failed")})  # the watchdog counts an outcome that ends in -failed
+
+    def test_a_record_of_another_shape(self):
+        self.thread("workflow:1", run=("steward-x", "run-steward"))
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE fixture_rows SET data = replace(data, 'workflowRun', 'run')")
+        self.assertEqual(self.ask("workflow:1", "Write", {})[0], "deny")
+        done = self.run_command("/usr/bin/python3 -I $HOME/%s --check-record" % CHECK, "x")
+        self.assertEqual((done.returncode, "cannot read T3's record" in done.stderr), (1, True), done.stderr)
+        self.thread("workflow:1", run=("steward-x", "run-steward"))
+        self.assertEqual(self.run_command("/usr/bin/python3 -I $HOME/%s --check-record" % CHECK, "x").returncode, 0)
+
+    def test_the_log_names_the_file_an_older_install_lacks(self):
+        self.thread("job", run=("steward-x", "run-steward"))
+        self.thread("t")
+        self.write(HARNESS + "/seats/seats.json", {})
+        (self.home / HARNESS / "canonical/skills/auditing-obligations/scripts/thread_seats.py").unlink()
+        self.answers("job", READS[:1])
+        self.answers("t", READS[:1])
+        reasons = [line["reason"] for line in self.lines("agent-harness/guard.jsonl")]
+        self.assertIn("seats/seats.json has no lead_jobs", reasons[0])
+        self.assertIn("thread_seats.py", reasons[1])
+
+    def test_the_way_back_takes_out_only_this_check(self):
+        self.hide_record()
+        self.assertEqual(self.answers("workflow:1", WRITES), {"deny"})
+        self.run_command("touch $HOME/.config/agent-harness/caller-limits.off", "")
+        for app in ("claude", "antigravity"):
+            self.assertEqual(self.answers("workflow:1", WRITES, app), {""})
+        self.assertEqual({"caller_limits.py" in h["command"] for g in apps.rendered("claude")["hooks"]["PreToolUse"] for h in g["hooks"] if "caller-limits.off" in h["command"]}, {True})
+
+    def test_a_missing_a_broken_and_a_hanging_check(self):
+        check = self.home / CHECK
+        for name, text, workflow, other in (("missing", None, "deny", ""), ("broken", "raise ValueError", "deny", ""), ("out of time", "import os; os._exit(2)", "deny", "deny")):
+            check.unlink(missing_ok=True)
+            if text:
+                check.write_text(text)
+            for app in ("claude", "antigravity"):
+                with self.subTest(check=name, app=app):
+                    call = READS[0][:2] if app == "claude" else READS[0][2:]
+                    self.assertEqual((self.ask("workflow:1", *call, app=app)[0], self.ask("mcp:1", *call, app=app)[0]), (workflow, other))
+        check.unlink()
+        self.write(HOMELAB_FILE, {"projectIds": []})
+        self.assertEqual(self.answers("mcp:1", READS[:1]), {"deny"})
+
+
+class Reminder(Home):
+    def remind(self, brief):
+        self.thread("t", brief)
+        (self.home / HARNESS / "seats/coordinator.md").write_text("x")
+        done = self.run_command(command("claude", "SessionStart"), "t", "{}")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.strip()
+
+    def test_example_5_the_coordinator_gets_its_role_and_playbook_back(self):
+        said = self.remind("Seat: Coordinator · a model\n\nRead ~/the/playbook.md\nThird.\nFourth.")
+        self.assertIn("Seat: Coordinator · a model\nRead ~/the/playbook.md\nThird.\n\nThat is still your role.", said)
+        self.assertIn(str(self.home / HARNESS / "seats/coordinator.md"), said)
+        self.assertNotIn("Fourth", said)
+
+    def test_it_says_nothing_without_a_role(self):
+        self.assertEqual(self.remind("Hello."), "")
+
+
+class Wiring(unittest.TestCase):
+    def test_personal(self):
+        settings = apps.rendered("claude")
+        group = next(g for g in settings["hooks"]["PreToolUse"] if "caller_limits.py" in g["hooks"][0]["command"])
+        self.assertEqual((group["matcher"], group["hooks"][0]["onFailure"], group["hooks"][0]["timeout"]), ("*", "block", 30))
+        self.assertEqual([g["matcher"] for g in settings["hooks"]["SessionStart"]], ["compact"])
+        self.assertTrue(any("stop_running_jobs.py" in h["command"] for g in settings["hooks"]["Stop"] for h in g["hooks"]))
+        self.assertEqual(settings["permissions"]["deny"], ["Artifact", "ListAgents", "ReportFindings", "ScheduleWakeup", "Workflow"])
+        self.assertEqual(settings["env"]["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"], "1")
+        every = next(g for g in apps.rendered("antigravity")["agent-harness-shell-guard"]["PreToolUse"] if g["matcher"] == "*")
+        self.assertIn("caller_limits.py", every["hooks"][0]["command"])
+
+    def test_the_work_profile_has_none_of_it(self):
+        settings = apps.rendered("claude", "axon-work-computer")
+        self.assertNotIn("permissions", settings)
+        self.assertNotIn("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", settings.get("env", {}))
+        for name in ("caller_limits.py", "stop_running_jobs.py"):
+            self.assertNotIn(name, json.dumps(settings))
+
+
+if __name__ == "__main__":
+    unittest.main()

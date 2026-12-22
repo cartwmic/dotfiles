@@ -81,7 +81,7 @@ def _empty_db():
 
 
 def add_thread(con, tid, project_id, title, prov, updated_at, *, created_by="agent", parent=None, settled_at=None, prs=(), msg=None, run_status="completed",
-               created_at=None, **payload_fields):
+               created_at=None, role="assistant", **payload_fields):
     payload = {
         "createdBy": created_by,
         "lineage": {"parentThreadId": parent, "relationshipToParent": "subagent" if parent else None, "rootThreadId": parent or tid},
@@ -104,7 +104,7 @@ def add_thread(con, tid, project_id, title, prov, updated_at, *, created_by="age
     if msg is not None:
         con.execute(
             "INSERT INTO fixture_rows VALUES ('message', ?)",
-            (json.dumps({"message_id": "msg-" + tid, "thread_id": tid, "role": "assistant", "created_at": updated_at, "payload_json": json.dumps({"text": msg})}),),
+            (json.dumps({"message_id": "msg-" + tid, "thread_id": tid, "role": role, "created_at": updated_at, "payload_json": json.dumps({"text": msg})}),),
         )
 
 

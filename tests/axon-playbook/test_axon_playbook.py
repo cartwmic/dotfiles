@@ -26,6 +26,7 @@ from old_suite import pruned  # noqa: E402
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
+from managed_settings import without_guard  # noqa: E402
 APPLY = ROOT / "dot_local/user_scripts/executable_apply_harness_config.sh"
 EXTERNAL = ROOT / ".chezmoiexternal.toml"
 SETTINGS = ROOT / "dot_claude/modify_settings.json.tmpl"
@@ -50,33 +51,6 @@ def render(template, data):
                            timeout=120, env=dict(os.environ, HOME=tmp))
     assert r.returncode == 0, r.stderr
     return r.stdout
-
-
-def without_guard(settings):
-    """The settings without the pattern-kill guard hook (tests/agent-kill-guard covers it) and the lead Stop group (tests/lead-turn-end covers it), which every render adds."""
-    stop = settings.get("hooks", {}).get("Stop")
-    if stop is not None:
-        kept = [g for g in stop if not any("lead_turn_end.py" in h.get("command", "") or "bin/agent-check" in h.get("command", "") for h in g.get("hooks", []))]
-        if len(kept) != len(stop):
-            if kept:
-                settings["hooks"]["Stop"] = kept
-            else:
-                del settings["hooks"]["Stop"]
-    pre = [g for g in settings.get("hooks", {}).get("PreToolUse", [])
-           if not any("refuse_pattern_kill.py" in h.get("command", "") or "shartifact_vouch_gate.py" in h.get("command", "") or "browse_only_hook.py" in h.get("command", "") for h in g.get("hooks", []))]
-    prompt = settings.get("hooks", {}).get("UserPromptSubmit", [])
-    if "hooks" in settings:
-        if prompt:
-            settings["hooks"]["UserPromptSubmit"] = prompt
-        else:
-            settings["hooks"].pop("UserPromptSubmit", None)
-        if pre:
-            settings["hooks"]["PreToolUse"] = pre
-        else:
-            settings["hooks"].pop("PreToolUse", None)
-        if not settings["hooks"]:
-            del settings["hooks"]
-    return settings
 
 
 @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi not installed")

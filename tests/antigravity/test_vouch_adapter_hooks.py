@@ -73,10 +73,11 @@ class AntigravityVouchHooks(unittest.TestCase):
 
     def test_the_adapter_comes_after_the_shell_and_browse_only_guards(self):
         got = commands(self.personal)
-        self.assertEqual(len(got), 3)
+        self.assertEqual(len(got), 4)
         self.assertIn("antigravity_guard.py", got[0])
-        self.assertIn("browse_only_antigravity.py", got[1])
-        self.assertEqual(got[2], COMMAND)
+        self.assertIn("caller_limits.py", got[1])
+        self.assertIn("browse_only_antigravity.py", got[2])
+        self.assertEqual(got[3], COMMAND)
 
     def test_there_is_no_inject_entry_and_no_other_event(self):
         self.assertNotIn("--event", COMMAND)

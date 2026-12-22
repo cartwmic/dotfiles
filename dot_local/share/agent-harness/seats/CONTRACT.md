@@ -54,6 +54,9 @@ settings and runs its command. Builder keeps the running
 jobs stop hook. Homelab chat keeps its own allowlist. Lead turn-end runs
 from the global settings.
 
+`lead_jobs` names the scheduled jobs that run as a lead. `stewards.ts` runs every other
+job as a read-only scout, and `hooks/caller_limits.py` refuses it the writing tools.
+
 Pi reads its profile defaults from `pi_settings_desired`. Its work model
 settings remain profile-specific. T3 settings and picker preferences share
 `t3_adapter_seats` on personal desktops outside container mode. Only enabled
