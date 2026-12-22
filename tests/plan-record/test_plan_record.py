@@ -54,7 +54,7 @@ class PlanRecord(unittest.TestCase):
         row, = self.rows()
         self.assertLessEqual({"ts", "duration_ms"}, set(row))
         self.assertEqual({k: v for k, v in row.items() if k not in ("ts", "duration_ms")},
-                         {"command": "check", "caller": "someone", "outcome": "ok", "exit": 0, "messages": 3, "threads": 2, "in": 1, "out": 1, "no_ask": 1, "deletes": 1, "leaves_out": 1,
+                         {"command": "check", "caller": "someone", "outcome": "ok", "exit": 0, "messages": 3, "unnamed": 0, "threads": 2, "in": 1, "out": 1, "no_ask": 1, "deletes": 1, "leaves_out": 1,
                           "record": str(self.tmp / "plan/record.json")})
 
     def test_a_missing_message_is_refused_and_named_and_the_log_says_why_without_its_text(self):
@@ -121,11 +121,21 @@ class PlanRecord(unittest.TestCase):
     def test_a_window_with_no_owner_message_is_refused(self):
         self.refused("the owner wrote nothing", since="2030-02-01T00:00:00Z", until="2030-02-02T00:00:00Z")
 
-    def test_a_message_with_no_known_author_or_a_shared_id_is_refused(self):
-        for who, why in (("system", "T3 does not say whether"), ("user", "two owner messages share the id")):
+    def test_a_message_with_no_author_needs_an_answer_too_and_the_summary_counts_it(self):
+        home = fx.store(self.tmp / "unnamed", (*fx.TURNS, ("thread-1", "2030-01-01T10:30:00.000Z", "system", "Another")))
+        key = "thread-1@2030-01-01T10:30:00.000Z"
+        self.refused("no answer for owner message %s" % key, home=home)
+        r = self.check(home=home, messages={**ALL, key: "no ask: an automatic note"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("4 owner messages (1 with no author in T3) from 2 threads", r.stdout)
+        self.assertEqual(self.rows()[-1]["unnamed"], 1)
+        self.refused("the owner wrote nothing", home=home, since="2030-01-01T10:30:00Z", until="2030-01-01T10:30:01Z")
+
+    def test_two_messages_with_one_id_are_refused(self):
+        for who in ("system", "user"):
             with self.subTest(who=who):
                 home = fx.store(self.tmp / who, (*fx.TURNS, ("thread-1", "2030-01-01T10:00:00.000Z", who, "Another")))
-                self.refused(why, home=home)
+                self.refused("two owner messages share the id", home=home)
 
     def test_a_draft_lists_every_owner_message_and_is_refused_until_it_is_filled_in(self):
         page = fx.record(self.tmp / "plan").with_name("plan.html")

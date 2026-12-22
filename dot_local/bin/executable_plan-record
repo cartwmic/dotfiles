@@ -17,7 +17,7 @@ Each deletes and leaves_out item must stand in the page's text. The check cannot
 The command cannot know whether the threads and the window are the right ones, so its summary line shows them for the owner to judge.
 
 Who wrote a message comes from T3's store through the auditing-obligations skill (authors.py); T3CODE_HOME moves the store. A store, thread or
-file that cannot be read, or a message in the window with no known author, is a refusal. Each run appends one JSON line (time, caller, record,
+file that cannot be read is a refusal. A message T3 names no author for may be the owner's, so it needs an answer too and the summary counts it. Each run appends one JSON line (time, caller, record,
 outcome, counts, faults, duration; never an owner message's text) to agent-ops/plan-record.jsonl under XDG_STATE_HOME.
 """
 import argparse
@@ -63,14 +63,14 @@ def page_text(path):
 
 
 def owner_messages(threads, since, until):
-    """{message id: text} of what the owner wrote in the threads in the window. Anything that leaves this unsure is a refusal."""
+    """({message id: text} of what the owner wrote or may have written in the threads in the window, how many of those name no author)."""
     if not isinstance(threads, list) or not threads or not all(isinstance(t, str) and t for t in threads):
         raise Refused("threads must be a list of T3 thread ids")
     try:
         start, end = authors.parse(since), authors.parse(until)
     except (AttributeError, ValueError):
         raise Refused("since and until must be ISO times, like 2030-01-01T09:00:00Z")
-    faults, found = [], {}
+    faults, found, unnamed = [], {}, 0
     for thread in dict.fromkeys(threads):
         try:
             turns, _ = authors.read_t3(thread, None, READ_SECONDS)
@@ -81,16 +81,15 @@ def owner_messages(threads, since, until):
             if not start <= at <= end or who == authors.AGENT:
                 continue
             key = "%s@%s" % (thread, at.isoformat(timespec="milliseconds").replace("+00:00", "Z"))
-            if who != authors.OWNER:
-                faults.append("T3 does not say whether the owner or an agent wrote %s: choose a window or threads without it" % key)
-            elif key in found:
+            if key in found:
                 faults.append("two owner messages share the id %s" % key)
             found[key] = text
-    if not faults and not found:
+            unnamed += who != authors.OWNER
+    if not faults and len(found) == unnamed:
         faults.append("the owner wrote nothing in these threads in this window: check threads, since and until")
     if faults:
         raise Refused(*faults)
-    return found
+    return found, unnamed
 
 
 def check(path, counts):
@@ -109,7 +108,7 @@ def check(path, counts):
         faults += ["the plan page does not show this %s item: %s" % (name, item) for item in record[name] if flat(item) not in page]
         counts[name] = len(record[name])
     try:
-        owner = owner_messages(record.get("threads"), record.get("since"), record.get("until"))
+        owner, unnamed = owner_messages(record.get("threads"), record.get("since"), record.get("until"))
     except Refused as error:
         raise Refused(*faults, *error.args)
     faults += ["no owner message in these threads and this window has the id %s" % key for key in record["messages"] if key not in owner]
@@ -122,18 +121,18 @@ def check(path, counts):
             faults.append("message %s is out, but leaves_out has no item with this exact text: %s" % (key, detail.strip()))
         else:
             kinds[kind] += 1
-    counts.update(messages=len(owner), threads=len(set(record["threads"])), **{kind.replace(" ", "_"): n for kind, n in kinds.items()})
+    counts.update(messages=len(owner), unnamed=unnamed, threads=len(set(record["threads"])), **{kind.replace(" ", "_"): n for kind, n in kinds.items()})
     if faults:
         raise Refused(*faults)
     window = " to ".join(authors.parse(record[end]).strftime("%Y-%m-%d %H:%M") for end in ("since", "until"))
-    return "Plan record: %d owner message%s from %d thread%s, %s UTC: %s. Deletes %s. Leaves out %s." % (
-        len(owner), "" if len(owner) == 1 else "s", counts["threads"], "" if counts["threads"] == 1 else "s", window,
+    return "Plan record: %d owner message%s%s from %d thread%s, %s UTC: %s. Deletes %s. Leaves out %s." % (
+        len(owner), "" if len(owner) == 1 else "s", " (%d with no author in T3)" % unnamed if unnamed else "", counts["threads"], "" if counts["threads"] == 1 else "s", window,
         ", ".join("%d %s" % (kinds[kind], words) for kind, words in KINDS.items()), *(("%d: %s" % (len(record[name]), "; ".join(" ".join(item.split()) for item in record[name])) if record[name] else "nothing") for name in ("deletes", "leaves_out")))
 
 
 def draft(args, counts):
-    owner = owner_messages(args.threads, args.since, args.until)
-    counts.update(messages=len(owner), threads=len(set(args.threads)))
+    owner, unnamed = owner_messages(args.threads, args.since, args.until)
+    counts.update(messages=len(owner), unnamed=unnamed, threads=len(set(args.threads)))
     return json.dumps({"plan": os.path.abspath(args.plan), "threads": args.threads, "since": args.since, "until": args.until, "deletes": None,
                        "leaves_out": None, "messages": dict.fromkeys(owner, ""), "text": owner}, indent=2, ensure_ascii=False)
 
