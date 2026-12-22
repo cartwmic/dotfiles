@@ -219,6 +219,20 @@ class PublicTextCheck(unittest.TestCase):
         self.assertIn("title:1: owner name", result.stderr)
         self.assertRegex(result.stderr, r"commit [0-9a-f]{8}:3: home path")
 
+    def test_a_made_up_key_in_a_commit_message_is_refused_before_and_after_the_pull_request_is_open(self):
+        git = lambda *a: subprocess.run(["git", "-C", str(self.dir / "repo"), "-c", "user.name=a", "-c", "user.email=a@x.test", *a], check=True, capture_output=True)
+        (self.dir / "repo").mkdir()
+        git("init", "-q", "-b", "main")
+        git("commit", "-q", "--allow-empty", "-m", "base")
+        git("commit", "-q", "--allow-empty", "-m", "clean subject\n\n" + SAMPLES[KEY_CLASS])
+        self.pr.write_text(json.dumps({"title": "A clean title", "body": "ok\n", "commits": ["fine\n\n" + SAMPLES[KEY_CLASS]]}))
+        for args in (("--commits", "HEAD~1..HEAD", "--git-dir", str(self.dir / "repo")), ("--pr", "5")):
+            with self.subTest(args=args[0]):
+                result = self.run_check(*args)
+                self.assertEqual(result.returncode, 1)
+                self.assertRegex(result.stderr, r"commit [0-9a-f]{8}:3: key or token")
+                self.assertNotIn(SAMPLES[KEY_CLASS], result.stderr)
+
     def test_a_pull_request_is_read_whole_from_github(self):
         self.pr.write_text(json.dumps({"title": "A clean title", "body": "ok\n", "commits": ["fine", "second\n\nran on host.internal.example"]}))
         result = self.run_check("--pr", "5")
