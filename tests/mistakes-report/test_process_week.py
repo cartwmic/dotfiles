@@ -17,6 +17,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 REPORT = REPO / "dot_local/share/mistakes-report"
 sys.path.insert(0, str(REPORT))
+import copy_landing_log as cll  # noqa: E402
 import mistakes_report as mr  # noqa: E402
 import process_week as pw  # noqa: E402
 
@@ -106,6 +107,18 @@ def full_logs():
         "public": [public(at(9), "pass"), public(at(2), "refused"), public(at(2), "skipped"), public(at(1), "failed")]}
 
 
+def with_ids(rows):
+    """The same rows with run and change ids in the form that T3 gives them."""
+    return [{**r, **{k: "%032x" % int.from_bytes(r[k].encode(), "big") for k in ("run", "change_id")}} for r in rows]
+
+
+def sent_copy(rows):
+    """What copy_landing_log.py sends of these rows."""
+    kept, dropped = cll.build([json.dumps(r) for r in with_ids(rows)])
+    assert (len(kept), dropped) == (len(rows), 0)
+    return kept
+
+
 def write_logs(root, logs, clock=None):
     """clock: the time of the last row of the hourly workflow log, or None for no such file."""
     files = {pw.LOGS[key][0]: rows for key, rows in logs.items()}
@@ -125,8 +138,9 @@ def review_log(*rows):
 REVIEW = review_log((10, "escape", "app#3", 1), (4, "round", "app#8", 1), (2, "escape", "app#5", 2), (1, "round", "app#6", 1))
 
 
-def section(logs, review=REVIEW, now=NOW, copy=None, copy_clock=at(0)):
-    """logs: this machine's rows, by key of LOGS; a string is a raw line. copy: the copy of omarchy's; None builds the page as omarchy itself does, from one machine. No file is read."""
+def section(logs, review=REVIEW, now=NOW, copy=None, copy_clock=at(0), copy_made=at(0)):
+    """logs: this machine's rows, by key of LOGS; a string is a raw line. copy: the copy of omarchy's; None builds the page as omarchy itself does, from one machine.
+    copy_clock: the last row of its hourly log. copy_made: when its landing log was copied. No file is read."""
     where, held, clocks = [pw.Machine("omarchy", "")], {"omarchy": logs}, {"omarchy": at(0, -10)}
     if copy is not None:
         where, held = [pw.Machine("the pod", ""), pw.Machine("omarchy", "", True)], {"the pod": logs, "omarchy": copy}
@@ -143,7 +157,7 @@ def section(logs, review=REVIEW, now=NOW, copy=None, copy_clock=at(0)):
     items = list({item["key"] if item else i: {"kind": kind, "at": t, "key": 0} for i, (t, kind, _, _, item) in enumerate(review.rows)}.values())      # each once, as the report does
     wins = mr.windows(now)
     totals = mr.week_totals({"escapes": mr.class_counts(items, {0: "any"}, "escape", wins)}, items, review, wins, now, False)
-    p = pw.build(pw.read_process(where, now, lines), review, totals["escapes"], wins, now)
+    p = pw.build(pw.read_process(where, now, lines, lambda machine, name: pw.when(copy_made)), review, totals["escapes"], wins, now)
     return p, pw.render(p)
 
 
@@ -879,8 +893,7 @@ class TwoMachinesTest(unittest.TestCase):
         hint = review(at(2), "checked", "v1", 7, stage="hint", cost_usd=0.5, positive=True)
         flag = land(at(2), "flag", "checked", "r1", 7, pr=7, cost_usd=0.25)
         full = [*old, hint, flag, flag, land(at(1), "result", "refused", "r1", 7, failed_stage="load")]                              # two equal calls in one file are two
-        cut = [{k: v for k, v in r.items() if k not in ("reason", "model", "step") and (r["stage"] != "flag" or k not in ("pr", "cost_usd"))} for r in full]
-        for pod, copy in ((full, cut), (cut, full)):
+        for pod, copy in ((with_ids(full), sent_copy(full)), (sent_copy(full), with_ids(full))):
             p = section({"land": pod}, copy={"land": copy})[0]
             row = rail(p, "land-flagger")
             self.assertEqual((row["flagged"]["this"], row["cost"]["this"], change(p, "Tries at landing that were refused")["this"]), (pw.cell(1), pw.cell("$1.00"), pw.cell(1)))
@@ -924,17 +937,14 @@ class TwoMachinesTest(unittest.TestCase):
         self.assertNotIn("stash", [n for n, _ in p["proposed"]])              # omarchy may have caught some: no proposal from half the picture
         self.assertIn("omarchy: not read", html)
 
-    def test_a_landing_log_cut_down_to_landings_gives_the_changes_table_and_says_what_it_has_no_price_for(self):
-        keep = ("ts", "action", "repo", "prs", "change_id", "run", "stage", "outcome", "duration_ms", "merge_sha", "failed_stage")
-        cut = [{k: r[k] for k in keep if k in r} for r in full_logs()["land"] if r["action"] == "land"]
+    def test_the_copy_that_is_sent_gives_the_same_numbers_as_the_full_log(self):
         whole, _ = section(full_logs())
         own = {k: v for k, v in full_logs().items() if k != "land"}
-        p, html = section(own, copy={**own, "land": cut}, copy_clock=at(0))
+        p, _ = section(own, copy={**own, "land": sent_copy(full_logs()["land"])})
         for label in ("PRs merged by land", "PRs merged by the owner's override", "Review rounds per merged PR", "Time to merge", "Tries at landing that were refused", "— " + pw.STAGES["review"]):
             self.assertEqual([change(p, label)[w]["value"] for w in ("this", "last")], [change(whole, label)[w]["value"] for w in ("this", "last")], label)
-        self.assertEqual((rail(p, pw.FLAGGER)["cost"]["this"]["gap"], rail(p, pw.FLAGGER)["flagged"]), ("no price logged for 1 call", None))              # not measured, never $0 and 0
-        p, _ = section(full_logs(), copy={**full_logs(), "land": [{**r, "run": "c" + r["run"]} for r in cut]}, copy_clock=at(0))
-        self.assertEqual((rail(p, pw.FLAGGER)["flagged"], rail(p, pw.FLAGGER)["cost"]["this"]), (None, pw.cell("$0.50", note="1 call had no price")))
+        for part in ("flagged", "cost"):
+            self.assertEqual([rail(p, pw.FLAGGER)[part][w]["value"] for w in ("this", "last")], [rail(whole, pw.FLAGGER)[part][w]["value"] for w in ("this", "last")], part)
 
     def test_refusals_with_no_stage_or_another_one_read_plainly(self):
         logs = full_logs()
@@ -959,12 +969,56 @@ class TwoMachinesTest(unittest.TestCase):
     def test_an_old_copy_is_said_and_a_quiet_log_is_not_called_old(self):
         for clock, alarm in ((at(1, -719), False), (at(1, -721), True), (at(5), True)):
             p, html = section(full_logs(), copy=full_logs(), copy_clock=clock)
-            self.assertEqual([a for _, a in p["clocks"]], [False, alarm], clock)
+            self.assertEqual([a for _, a in p["clocks"]], [False, alarm, False], clock)          # the pod, omarchy, and the copy of its landing log
         self.assertIn("The logs of omarchy are old: the newest row is from 5 days ago.", html)
         p, html = section(full_logs(), copy={**full_logs(), "public": [public(at(20), "pass")]}, copy_clock=at(0))
         self.assertNotIn("Logs this page could not read in full, or that are old", html)
         self.assertIn("The public-text log. the pod: last row 24 h ago, omarchy: last row 20 days ago", html)
         self.assertEqual(rail(p, pw.PUBLIC)["caught"]["this"]["note"], "the pod only")
+
+    LAND_FIGURES = ("PRs merged by land", "Review rounds per merged PR", "Time to merge", "Tries at landing that were refused")
+    WARNING = "Logs this page could not read in full, or that are old"
+
+    def test_a_landing_log_that_is_no_longer_copied_is_said_although_the_other_logs_are_fresh(self):
+        p, html = section(evidence(), copy={**evidence(), **{"land": full_logs()["land"]}}, copy_made=at(0, -40 * 60))
+        for label in self.LAND_FIGURES:
+            self.assertIn("the landing log was last copied from omarchy on 13 Nov", change(p, label)["this"]["note"], label)
+            self.assertNotIn("copied", change(p, label)["last"]["note"], label)          # it was made after last week ended
+        self.assertEqual(p["clocks"][1:], [("The logs of omarchy run up to 0 min ago.", False),
+                                           ("The landing log of omarchy was last copied 40 h ago: what landed or was reviewed there since is not counted.", True)])
+        self.assertIn("<li>The landing log of omarchy was last copied 40 h ago", html.split(self.WARNING)[1])
+        self.assertNotIn("the logs of omarchy are old", html)
+        self.assertEqual(set(proposed(p) + p["silent"]), CLAIMS)                            # none of today's claims rests on the landing log
+        zero = section(full_logs(), copy={"land": [land(at(30), "load", "ok", "r0", 1), land(at(4), "load", "ok", "r0", 1)]}, copy_made=at(3))[0]
+        self.assertEqual(change(zero, "PRs merged by the owner's override")["this"]["gap"], "nothing found, but the landing log was last copied from omarchy on 12 Nov")
+
+    def test_a_claim_that_rests_on_the_landing_log_needs_a_fresh_copy(self):
+        quiet = [land(at(40), "load", "ok", "r0", 1), land(at(3), "load", "ok", "r1", 1)]
+        for made, missing in ((at(0, -35 * 60), ""), (at(0, -37 * 60), "the landing log was last copied from omarchy on 13 Nov")):
+            log = pw.read_process([pw.Machine("omarchy", "", True)], NOW, lambda m, name, tail=None: [json.dumps({**r, "utc": at(0)}) for r in quiet], lambda m, name: pw.when(made))["land"]
+            row = {"seen": {"omarchy": [(pw.when(at(40)), False, True)]}, "each": False}
+            self.assertEqual(pw.lacking(row, NOW - pw.QUIET, NOW, [log]), missing)
+
+    def test_a_fresh_landing_copy_is_not_called_old_when_the_other_logs_are(self):
+        for clock, said in ((at(5), "the logs of omarchy are old"), (None, "the logs of omarchy have no clock")):
+            p, _ = section(full_logs(), copy=full_logs(), copy_clock=clock, copy_made=at(0, -450))
+            for label in self.LAND_FIGURES:
+                self.assertNotIn("omarchy", change(p, label)["this"]["note"], label)
+            self.assertIn(said, rail(p, "apply")["caught"]["this"]["note"])
+            self.assertEqual([alarm for _, alarm in p["clocks"]], [False, True, False])
+
+    def test_a_quiet_landing_log_that_is_still_copied_is_no_warning(self):
+        rows = [land(at(30), "load", "ok", "r0", 1), *new_land(3, "r1", 7)]
+        p, html = section(full_logs(), copy={**full_logs(), "land": rows}, copy_made=at(0, -450))
+        self.assertNotIn(self.WARNING, html)
+        self.assertEqual(html.count("The landing log of omarchy was last copied 7 h ago: what landed or was reviewed there since is not counted."), 1)
+        self.assertEqual(change(p, "PRs merged by the owner's override")["this"], pw.cell(0))
+
+    def test_omarchy_itself_has_no_copy_to_date(self):
+        for logs in (full_logs(), {"land": [land(at(30), "load", "ok", "r0", 1), *new_land(3, "r1", 7)]}):
+            p, html = section(logs, copy_made=at(5))
+            self.assertEqual(p["clocks"], [("The logs of omarchy run up to 10 min ago.", False)])
+            self.assertNotIn("last copied", html)
 
     def test_a_rule_is_off_only_when_every_machine_switched_it_off(self):
         p, html = section(full_logs(), copy={"models": [check(at(3), "stop", "unlinked-report", "refused")]})
@@ -1019,6 +1073,18 @@ class CommandTest(unittest.TestCase):
 
         self.reader.unlink()                                                  # a machine without the shared reader says so and still writes the page
         self.assertIn("the shared reader fleet_sources.py is not installed", self.run_command()[0])
+
+    def test_the_age_of_the_landing_copy_is_the_time_its_file_was_written(self):
+        write_logs(self.state, {}, self.ago(1))
+        write_logs(self.home / "omarchy-state", {"land": [land(self.ago(5000), "load", "ok", "r1", 7), land(self.ago(4000), "result", "merged", "r1", 7)]}, self.ago(1))
+        text, record = self.run_command()
+        self.assertIn("The landing log of omarchy was last copied 0 min ago", text)
+        self.assertEqual(record["logs_old"], [])
+        written = (self.now - timedelta(hours=40, minutes=5)).timestamp()
+        os.utime(self.home / "omarchy-state" / pw.LOGS["land"][0], (written, written))
+        text, record = self.run_command()
+        self.assertEqual(text.count("The landing log of omarchy was last copied 40 h ago"), 2)          # in the sentence and in the warning box
+        self.assertEqual(len(record["logs_old"]), 1)
 
     def test_an_empty_clock_file_is_no_clock(self):
         write_logs(self.home / "omarchy-state", {}, self.ago(1))
