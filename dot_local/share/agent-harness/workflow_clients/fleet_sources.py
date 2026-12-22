@@ -28,26 +28,27 @@ UNIT_SECONDS = {
 }
 WORKING_STATUSES = frozenset({"running", "starting", "preparing", "queued"})
 IDLE_FOLD = timedelta(hours=24)
-# Explicit producer outcomes emitted by watchdog and steward workflows.
-ALERT_OUTCOMES = frozenset({
-    "alerted:ack",
-    "alerted:hold",
-    "alerted:escalate",
-    "alerted",
-    "flag-timeout",
-    "gates-untracked",
-    "gates-table-missing",
-    "gate-duplicate",
-    "hold-expired",
-    "send-error",
-    "judge-error",
-    "failed",
-    "error",
-    "handoff",
-    "escalated",
-    "stuck",
-    "degraded",
+# The outcomes of watchdog and steward rows that the digest leaves out. Every other outcome is shown, a new or unknown one too.
+# A word belongs here only when nobody needs to act on it: nothing was wrong, or the run goes on and any finding has its own row.
+# tests/fleet-view/test_fleet_sources.py reads the code that writes these rows and fails on a word nobody has sorted yet.
+ROUTINE_OUTCOMES = frozenset({
+    # Nothing found, or nothing to do this time.
+    "ok", "healthy", "quiet", "proof", "precheck-quiet",
+    "skipped", "skipped-concurrent", "skipped-disabled", "skipped-interval", "skipped-transient", "skipped-weekday",
+    # Found, and followed by a row of its own, an open card or a message to the Coordinator.
+    "candidates", "info-logged", "deduped", "judged", "missing-handoff", "seen", "told", "suppressed", "carded",
+    "ask-notified", "ask-answered", "open-carded",
+    # Over, delivered or saved.
+    "cleared", "left", "open-cleared", "sent", "confirmed", "superseded", "delivered", "run-end-notified", "thread-saved", "false-alert",
+    # A lookup failed and the step went on without it: the card still opens and the gate is still tracked.
+    "dedup-skip-untagged", "dedup-unavailable", "owner-lookup-error",
 })
+QUOTE_CAP = 800  # a first paragraph longer than this is cut after its last full sentence inside it
+LINK_SPAN = re.compile(r"\[[^\]]*\]\([^)]*\)|\S*://\S*")  # a Markdown link or a bare URL: no cut lands inside one
+SENTENCE_END = re.compile(r"""[.!?]["')\]”’]*(?= )""")  # a sentence ends at its punctuation when a space follows
+EMPTY_STATE = ["# Coordinator State", "None."]  # STATE.md with nothing to say: these two lines and no others
+
+
 # ---- pure parsers and classifiers (no I/O) ----------------------------------
 
 
@@ -121,11 +122,49 @@ def span(delta):
     return "%dd" % (seconds // 86400)
 
 
+def utc_stamp(when):
+    """The full-precision UTC text of an instant. parse_since and parse_time read it back unchanged."""
+    return when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
 def short_line(text, limit=140):
     flat = " ".join(str(text or "").split())
     if len(flat) <= limit:
         return flat
     return flat[: limit - 1].rstrip() + "…"
+
+
+def first_paragraph(text, more):
+    """The first paragraph of a text (up to its first blank line), whitespace folded onto one line. At most QUOTE_CAP characters is
+    printed whole. Longer: cut after the last full sentence that ends within QUOTE_CAP characters, then `more`. With no sentence end inside that
+    limit, cut at the last space inside it. A first word longer than the limit is kept whole and the cut is at the next space after it. A
+    sentence end or a space inside a Markdown link or a bare URL is never a cut point, so a link is never split. `more` is added whenever text is
+    left out, a later paragraph included, and only then. Nothing is cut with an ellipsis."""
+    body = str(text or "").strip()
+    first, _, rest = re.sub(r"\n[ \t]*\n\s*", "\n\n", body).partition("\n\n")
+    flat = " ".join(first.split())
+    left_out = more if rest.strip() else ""
+    if len(flat) <= QUOTE_CAP:
+        return flat + left_out
+    spans = [(m.start(), m.end()) for m in LINK_SPAN.finditer(flat)]
+
+    def inside(at):
+        return any(start < at < end for start, end in spans)
+
+    ends = [m.end() for m in SENTENCE_END.finditer(flat) if m.end() <= QUOTE_CAP and not inside(m.start()) and not inside(m.end())]
+    if ends:
+        return flat[: ends[-1]] + more
+    spaces = [at for at, char in enumerate(flat) if char == " " and not inside(at)]
+    before = [at for at in spaces if at <= QUOTE_CAP]
+    after = [at for at in spaces if at > QUOTE_CAP]
+    cut = before[-1] if before else (after[0] if after else None)
+    return flat + left_out if cut is None else flat[:cut] + more
+
+
+def refusal_reason(rec):
+    """Why land refused, short enough for one line and with its links whole. Text left out is named with the place that holds it."""
+    reason = re.sub(r"^Address review findings for (?:#|pr-)\d+[:\s]+", "", rec.get("reason") or "")
+    return first_paragraph(reason, " (more in `change replay %s`)" % rec["change_id"] if rec.get("change_id") else " (more in the action log)")
 
 
 def fyi_id(text):
@@ -227,12 +266,17 @@ def normalize_workflow_result(raw_json):
 FYI_SECTION = re.compile(r"^##\s+Unsent\s+FYIs\b[^\n]*(?:\n|\Z)(.*?)(?=^##\s|\Z)", re.MULTILINE | re.DOTALL | re.IGNORECASE)
 
 
+NOTE_BULLET = re.compile(r"^\s*[-*+](?:\s+(.*))?$")
+NOTE_SUBHEADING = re.compile(r"^ {0,3}#{1,6}\s")
+
+
 def parse_unsent_fyis(state_md_text):
-    """Extract bullet items from `## Unsent FYIs` in STATE.md without mutating it.
+    """Every note under `## Unsent FYIs` in STATE.md, whole and in file order, without mutating the file.
 
-    The heading may have words after it, such as `(for next digest)`.
+    The heading may have words after it, such as `(for next digest)`. A bullet, a paragraph and a sub-heading line are each one note.
+    An indented paragraph after a blank line is part of the note before it. A note that is only "None", "Nothing" or "n/a" is left out.
 
-    Returns a list of {"id": 8-hex-sha256, "text": normalized-bullet}.
+    Returns a list of {"id": 8-hex-sha256, "text": normalized-note}.
     """
     if not isinstance(state_md_text, str) or not state_md_text.strip():
         return []
@@ -241,6 +285,7 @@ def parse_unsent_fyis(state_md_text):
         return []
     items = []
     current = []
+    after_blank = False
 
     def flush():
         if not current:
@@ -252,26 +297,46 @@ def parse_unsent_fyis(state_md_text):
         items.append({"id": fyi_id(body), "text": body})
 
     for line in match.group(1).splitlines():
-        bullet = re.match(r"^\s*[-*+]\s+(.*)$", line)
+        bullet = NOTE_BULLET.match(line)
         if bullet:
             flush()
-            current.append(bullet.group(1))
-        elif current and line.strip():
-            current.append(line.strip())
-        elif not line.strip():
+            current.append(bullet.group(1) or "")
+        elif NOTE_SUBHEADING.match(line):
             flush()
+            current.append(line.strip())
+            flush()
+        elif line.strip():
+            if after_blank and not line[0].isspace():
+                flush()
+            current.append(line.strip())
+        after_blank = not line.strip()
     flush()
     return items
+
+
+def is_terminal_result(row):
+    """A result that ends a land or override: a refusal, or a landing with or without its evidence."""
+    return (row.get("action"), row.get("outcome")) in (("land", "refused"), ("land", "merged"), ("owner-override", "approved"))
+
+
+def has_evidence(row):
+    """Whether a landing has what change/CONTRACT.md requires: the full merge hash, and for an override its card and reason. A refusal needs none."""
+    if row["outcome"] == "refused":
+        return True
+    needed = ("card", "reason") if row["action"] == "owner-override" else ()
+    return (re.fullmatch(r"[0-9a-f]{40}", str(row.get("merge_sha") or "")) is not None
+            and all(isinstance(row.get(key), str) and row[key].strip() for key in needed))
 
 
 def parse_actions_lines(lines, cutoff=None, *, include_refusals=True, until=None):
     """Count the newest valid result per (run, change_id, action), ignoring results at or after `until`.
 
-    Without either identifier, deduplicate only matching receipt details.
+    receipt_ids decides which results are the same receipt. A landing without its evidence is in no list: `ignored` counts those in the window.
     A merge wins a tie with a refusal. Both modes count refusals in the window.
     Only fleet-view needs unresolved refusals from before the cutoff to annotate open PRs.
     """
     terminal = {}
+    ignored = 0
     for line in lines:
         if not isinstance(line, str) or '"result"' not in line:
             continue
@@ -281,26 +346,26 @@ def parse_actions_lines(lines, cutoff=None, *, include_refusals=True, until=None
             continue
         if not isinstance(row, dict) or row.get("stage") != "result":
             continue
-        action, outcome = row.get("action"), row.get("outcome")
-        if not ((action == "land" and outcome in ("merged", "refused"))
-                or (action == "owner-override" and outcome == "approved")):
+        if not is_terminal_result(row):
             continue
+        outcome = row["outcome"]
         ts = parse_time(row.get("ts"))
         # `until` applies before the newest result is picked: a later one must not hide the one that belongs to this window.
         if ts is None or not in_window(ts, None if include_refusals else cutoff, until):
             continue
-        run, change = str(row.get("run") or ""), str(row.get("change_id") or "")
+        if not has_evidence(row):
+            ignored += in_window(ts, cutoff)
+            continue
         prs = row.get("prs")
         rec = {
-            "ts": row["ts"], "dt": ts, "change_id": change, "run": run,
-            "action": action, "outcome": outcome, "repo": str(row.get("repo") or ""),
+            "dt": ts, "change_id": str(row.get("change_id") or ""), "run": str(row.get("run") or ""),
+            "action": row["action"], "outcome": outcome, "repo": str(row.get("repo") or ""),
             "prs": [p for p in prs if type(p) is int] if isinstance(prs, list) else [],
             "merge_sha": str(row.get("merge_sha") or ""),
             "failed_stage": str(row.get("failed_stage") or ""),
             "reason": str(row.get("reason") or ""),
         }
-        key = (run, change, action) if run or change else (
-            rec["repo"], tuple(rec["prs"]), action, ts, outcome, rec["merge_sha"], rec["failed_stage"], rec["reason"])
+        key = json.dumps(receipt_ids(rec))
         prev = terminal.get(key)
         if prev and (prev["dt"], prev["outcome"] != "refused") >= (ts, outcome != "refused"):
             continue
@@ -319,20 +384,31 @@ def parse_actions_lines(lines, cutoff=None, *, include_refusals=True, until=None
                     latest_refusal[pr_key] = rec
                 else:
                     latest_refusal.pop(pr_key, None)
-    return {"merged": merged[::-1], "refused": refused[::-1], "latest_refusal": latest_refusal}
+    return {"merged": merged[::-1], "refused": refused[::-1], "latest_refusal": latest_refusal, "ignored": ignored}
 
 
+ALERT_WORKFLOWS = ("watchdog", "steward")
+WORKFLOW_FIELD = re.compile(r'"workflow"\s*:\s*"(?:%s)' % "|".join(ALERT_WORKFLOWS))
 OUTCOME_FIELD = re.compile(r'"outcome"\s*:\s*"([^"]*)"')
 
 
+def is_routine_outcome(outcome):
+    return outcome.lower() in ROUTINE_OUTCOMES
+
+
 def may_hold_alert(line):
-    """Cheap check before JSON parsing: parsing every record of this growing log made the digest slow."""
-    return (('"watchdog' in line or '"steward' in line)
-            and any(outcome.lower() in ALERT_OUTCOMES for outcome in OUTCOME_FIELD.findall(line)))
+    """Cheap check before JSON parsing: parsing every record of this growing log made the digest slow.
+
+    It drops a watchdog or steward line only when every outcome on it is routine. A line whose outcome it cannot find goes on to the parser.
+    """
+    if ('"watchdog' not in line and '"steward' not in line) or not WORKFLOW_FIELD.search(line):
+        return False
+    outcomes = OUTCOME_FIELD.findall(line)
+    return not outcomes or not all(map(is_routine_outcome, outcomes))
 
 
 def parse_workflow_alerts(lines, cutoff=None, until=None):
-    """Extract explicit watchdog/steward alert outcomes in the window (no substring heuristics)."""
+    """The watchdog and steward rows in the window whose outcome is not routine, newest first."""
     alerts = []
     for line in lines:
         if not isinstance(line, str) or not may_hold_alert(line):
@@ -344,21 +420,21 @@ def parse_workflow_alerts(lines, cutoff=None, until=None):
         if not isinstance(row, dict):
             continue
         workflow = str(row.get("workflow") or "")
-        if not workflow.startswith(("watchdog", "steward")):
+        if not workflow.startswith(ALERT_WORKFLOWS):
             continue
         ts = row.get("utc") or row.get("ts")
         dt = parse_time(ts)
         if dt is None or not in_window(dt, cutoff, until):
             continue
-        outcome = str(row.get("outcome") or "").lower()
-        if outcome not in ALERT_OUTCOMES:
+        outcome = str(row.get("outcome") or "no outcome")
+        if is_routine_outcome(outcome):
             continue
         alerts.append({
             "ts": ts, "dt": dt,
             "workflow": workflow,
             "action": str(row.get("action") or row.get("stage") or ""),
-            "outcome": str(row.get("outcome") or ""),
-            "detail": short_line(row.get("detail") or row.get("reason") or row.get("summary") or "", 140),
+            "outcome": outcome,
+            "detail": first_paragraph(row.get("detail") or row.get("reason") or row.get("summary"), " (more in agent-ops/workflows.jsonl)"),
         })
     alerts.sort(key=lambda r: r["dt"], reverse=True)
     return alerts
@@ -374,10 +450,14 @@ def unreadable_threads_error(thread_ids):
 
 
 def receipt_ids(rec):
-    """What a log needs to say which receipt was shown. Without a run or change ID, the receipt's own details name it."""
+    """Which receipt this is, for choosing the newest result and for the logs. Without a run or change ID, its own details name it.
+
+    The reason appears only as a fingerprint, so a log never holds its text.
+    """
     ids = {"change_id": rec["change_id"], "run": rec["run"], "action": rec["action"]}
     if not (rec["change_id"] or rec["run"]):
-        ids.update(repo=rec["repo"], prs=rec["prs"], ts=rec["ts"], merge_sha=rec["merge_sha"])
+        ids.update(repo=rec["repo"], prs=rec["prs"], ts=utc_stamp(rec["dt"]), outcome=rec["outcome"], merge_sha=rec["merge_sha"],
+                   failed_stage=rec["failed_stage"], reason_sha256=hashlib.sha256(rec["reason"].encode("utf-8", "replace")).hexdigest()[:16])
     return ids
 
 
@@ -392,6 +472,11 @@ def format_receipt_line(rec):
     return "- %s %s%s%s" % (kind, label, nums, sha)
 
 
+def format_ignored_line(count):
+    """The line that keeps a landing without its evidence from looking like no landing, shared by the two Markdown views."""
+    return "- %d landing result%s ignored: %s evidence is missing in actions.jsonl" % (count, *(("", "its") if count == 1 else ("s", "their")))
+
+
 def state_freshness(state_mtime, cutoff, now):
     """Use the same UTC precision for the note window, displayed age and log."""
     if state_mtime is None:
@@ -400,23 +485,24 @@ def state_freshness(state_mtime, cutoff, now):
     return mtime_dt, max(0, int((now - mtime_dt).total_seconds())), mtime_dt < cutoff
 
 
-def digest_is_quiet(cutoff, now, *, landed, refused, closed_leads, decisions, alerts, fyis, state_mtime=None, heading_found=True):
-    """Old notes alone never trigger a new digest. A missing notes heading always does."""
+def digest_is_quiet(cutoff, now, *, landed, refused, closed_leads, decisions, alerts, fyis, ignored=0, state_mtime=None, heading_found=True):
+    """Old notes alone never trigger a new digest. A missing notes heading or an ignored landing always does."""
     _, _, state_older = state_freshness(state_mtime, cutoff, now)
     fresh_notes = fyis and not state_older
-    return not (landed or refused or closed_leads or decisions or alerts or fresh_notes or not heading_found)
+    return not (landed or refused or ignored or closed_leads or decisions or alerts or fresh_notes or not heading_found)
 
 
-def format_digest(since_label, cutoff, now, *, landed, refused, closed_leads, decisions, alerts, fyis, state_mtime=None, heading_found=True):
+def format_digest(since_label, cutoff, now, *, landed, refused, closed_leads, decisions, alerts, fyis, ignored=0, state_mtime=None, heading_found=True):
     """Format a concise, mobile-friendly deterministic digest. Quiet on zero signal."""
     if digest_is_quiet(cutoff, now, landed=landed, refused=refused, closed_leads=closed_leads, decisions=decisions,
-                       alerts=alerts, fyis=fyis, state_mtime=state_mtime, heading_found=heading_found):
+                       alerts=alerts, fyis=fyis, ignored=ignored, state_mtime=state_mtime, heading_found=heading_found):
         return "Nothing new since %s.\n" % since_label
-    header_ts = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    out = ["**Digest since %s** (%s)" % (since_label, header_ts)]
-    if landed or refused:
+    out = ["**Digest since %s** (%s)" % (since_label, utc_stamp(now))]
+    if landed or refused or ignored:
         out.append("")
         out.append("**PRs (%d landed · %d refused)**" % (len(landed), len(refused)))
+        if ignored:
+            out.append(format_ignored_line(ignored))
         out.extend(format_receipt_line(rec) for rec in landed)
         # Group repeated refusals by PR so one stuck PR does not hide others on mobile.
         grouped_refused = []
@@ -436,7 +522,8 @@ def format_digest(since_label, cutoff, now, *, landed, refused, closed_leads, de
             times = " (%d×, latest" % entry["count"] if entry["count"] > 1 else ""
             stage = " at %s" % rec["failed_stage"] if rec["failed_stage"] else ""
             close = ")" if entry["count"] > 1 else ""
-            why = ": %s" % short_line(rec["reason"], 110) if rec["reason"] else ""
+            reason = refusal_reason(rec)
+            why = ": " + reason if reason else ""
             out.append("- refused %s%s%s%s%s%s" % (label, nums, times, stage, close, why))
     if closed_leads:
         out.append("")
@@ -472,7 +559,7 @@ def format_digest(since_label, cutoff, now, *, landed, refused, closed_leads, de
             age_note = " · STATE.md %s ago, %s" % (span(timedelta(seconds=age_seconds)), ", ".join(flags))
         out.append("**Coordinator notes (%d%s)**" % (len(fyis), age_note))
         for item in fyis:
-            out.append("- `[%s]` %s" % (item["id"], short_line(item["text"], 180)))
+            out.append("- `[%s]` %s" % (item["id"], item["text"]))
     if not heading_found:
         out.append("")
         out.append("**Coordinator notes: not read.** STATE.md has no `## Unsent FYIs` heading.")
@@ -492,18 +579,21 @@ def connect_ro(db_path):
 
 
 def coordinator_thread_id(agent_ops_dir):
-    """Use a valid Coordinator override, then the agent-ops file, or an empty ID."""
+    """(ID, error): a valid Coordinator override, then the agent-ops file, or an empty ID. A missing file is no error; a damaged one is."""
     env = os.environ.get("AGENT_COORDINATOR_THREAD_ID", "").strip()
     if THREAD_ID.fullmatch(env):
-        return env
+        return env, None
     try:
         found = (Path(agent_ops_dir) / "coordinator-thread-id").read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError):
-        return ""
-    return found if THREAD_ID.fullmatch(found) else ""
+    except FileNotFoundError:
+        return "", None
+    except (OSError, UnicodeDecodeError) as error:
+        return "", "coordinator-thread-id: %s" % error
+    return (found, None) if THREAD_ID.fullmatch(found) else ("", "coordinator-thread-id: holds no valid thread ID")
 
 
 def load_steward_ids(agent_ops_dir):
+    """(IDs, error). A missing file is no error. With a damaged entry, the usable IDs are kept and the error says so."""
     path = Path(agent_ops_dir) / "steward-threads.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -513,7 +603,9 @@ def load_steward_ids(agent_ops_dir):
         return frozenset(), "steward-threads.json: %s" % error
     if not isinstance(data, dict):
         return frozenset(), "steward-threads.json: expected an object"
-    return frozenset(v for v in data.values() if isinstance(v, str) and v), None
+    ids = [v for v in data.values() if isinstance(v, str) and v]
+    bad = len(data) - len(ids)
+    return frozenset(ids), "steward-threads.json: %d of %d entries hold no thread ID" % (bad, len(data)) if bad else None
 
 
 def _last_message_text(con, thread_id):
@@ -606,7 +698,8 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
     """Read leads, workflows, questions and decisions from statev2.sqlite in read-only mode.
 
     Closed leads and ended runs are those with cutoff <= time < until; without `until` there is no upper bound.
-    `threads_error` names live threads whose data could not be decoded, or is None; they are in no other list.
+    `unreadable_thread_ids` lists every live thread whose data could not be decoded, for the log; they are in no other list.
+    `threads_error` is one short line about them for the reader, or None.
     Only open leads and runs require project data and thread links.
     A missing table used by the requested subsets raises sqlite3.OperationalError
     even when there are no rows.
@@ -799,9 +892,11 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                 tid = thread["threadId"]
                 last_messages[tid] = _last_message_text(con, tid)
 
+        unreadable_ids = sorted(unreadable)
         return {
             "threads": threads,
-            "threads_error": unreadable_threads_error(sorted(unreadable)),
+            "threads_error": unreadable_threads_error(unreadable_ids),
+            "unreadable_thread_ids": unreadable_ids,
             "other_threads": other_threads,
             "closed_leads": closed_leads,
             "active_runs": active_runs,
@@ -846,7 +941,7 @@ def read_workflow_alerts(workflows_path, cutoff=None, until=None):
 def read_state_fyis(state_md_path):
     """Read `## Unsent FYIs` and mtime from STATE.md strictly read-only.
 
-    `heading_found` is False only when the file was read and has no such heading.
+    A missing file is an error. `heading_found` is False only when the file was read, is not the empty state and has no such heading.
     """
     path = Path(state_md_path)
     try:
@@ -854,9 +949,8 @@ def read_state_fyis(state_md_path):
             text = handle.read()
             # After the read, so a change made during it counts as later than the text, never as part of an older file.
             stat_res = os.fstat(handle.fileno())
-    except FileNotFoundError:
-        return {"fyis": [], "mtime": None, "error": None, "heading_found": True}
     except (OSError, UnicodeDecodeError) as error:
         return {"fyis": [], "mtime": None, "error": str(error), "heading_found": True}
     return {"fyis": parse_unsent_fyis(text), "mtime": stat_res.st_mtime, "error": None,
-            "heading_found": FYI_SECTION.search(text) is not None}
+            "heading_found": FYI_SECTION.search(text) is not None
+            or [line.rstrip() for line in text.splitlines() if line.strip()] == EMPTY_STATE}

@@ -1,11 +1,20 @@
 """SQLite projections shared by the fleet and digest journeys."""
+import functools
 import json
 import sqlite3
 
 
 def make_db(path):
-    """Expose recorded-shape read-only views over the test's own fixture table."""
+    """A new database for one test, copied from the prepared empty one."""
     con = sqlite3.connect(str(path))
+    _empty_db().backup(con)
+    return con
+
+
+@functools.cache
+def _empty_db():
+    """Recorded-shape read-only views over one fixture table, built once in memory."""
+    con = sqlite3.connect(":memory:")
     con.executescript("""
         CREATE TABLE fixture_rows (kind TEXT, data TEXT);
         CREATE VIEW projection_projects AS

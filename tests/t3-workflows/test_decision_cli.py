@@ -71,7 +71,8 @@ class Base(unittest.TestCase):
         self.log = self.tmp / "decision-cli.jsonl"
         self.calls = self.tmp / "t3-calls.jsonl"
         self.env = {k: v for k, v in os.environ.items()
-                    if k not in ("DECISION_T3_BIN", "T3CODE_CLI_PATH", "AGENT_COORDINATOR_THREAD_ID", "DECISION_CLI_LOG", "XDG_STATE_HOME")}
+                    if k not in ("DECISION_T3_BIN", "T3CODE_CLI_PATH", "AGENT_COORDINATOR_THREAD_ID", "DECISION_CLI_LOG", "XDG_STATE_HOME")
+                    and not k.startswith("COORDINATOR_DIGEST_")}
         self.env.update(DECISION_CLI_LOG=str(self.log), XDG_STATE_HOME=str(self.tmp / "state"), FAKE_T3_LOG=str(self.calls))
         self.t3 = self.fake_t3(FAKE_REPLY)
         self.env["DECISION_T3_BIN"] = str(self.t3)
@@ -383,10 +384,11 @@ class Digest(Base):
     def test_deterministic_default_calls_no_t3_and_is_quiet_on_zero_signal(self):
         empty_db = self.tmp / "empty.sqlite"
         make_db(empty_db).close()
-        missing_md = self.tmp / "none.md"
+        state_md = self.tmp / "STATE.md"
+        state_md.write_text("# Coordinator State\n\nNone.\n", encoding="utf-8")
         r = self.run_cmd(DIGEST, [], env={
             "COORDINATOR_DIGEST_DB": str(empty_db),
-            "COORDINATOR_DIGEST_STATE_MD": str(missing_md),
+            "COORDINATOR_DIGEST_STATE_MD": str(state_md),
             "COORDINATOR_DIGEST_COORDINATOR_DIR": str(self.tmp / "coord"),
         }, real=True)
         self.assertEqual((r.returncode, r.stdout), (0, "Nothing new since 24 hours ago.\n"), r.stderr)
@@ -446,7 +448,7 @@ class Digest(Base):
                 r = self.digest(env=env)
                 self.assertEqual((r.returncode, r.stdout), (1, ""))
                 self.assertIn("nothing was posted", r.stderr)
-                self.assertEqual(self.last()["outcome"], "cli-error")
+                self.assertEqual((self.last()["outcome"], self.last()["error"]), ("cli-error", "the Coordinator gave no reply; nothing was posted."))
 
     def test_a_coordinator_that_never_answers_times_out_with_124_and_t3_group_is_killed(self):
         # t3 starts a child that holds its stdout and stderr open, then both block reading a FIFO nobody writes to.
@@ -461,6 +463,7 @@ class Digest(Base):
             fifo.unlink()
         self.assertEqual(r.returncode, 124, r.stderr)
         self.assertEqual(r.stderr.strip(), "Coordinator did not answer; nothing was posted.")
+        self.assertEqual(self.last()["error"], "Coordinator did not answer; nothing was posted.")
         self.assertEqual((self.last()["outcome"], self.last()["exit"]), ("timeout", 124))
 
     def test_a_grandchild_that_left_the_group_cannot_hold_the_digest_past_the_timeout(self):

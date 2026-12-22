@@ -5,41 +5,50 @@
 
 Default mode is deterministic (zero LLM calls, never calls t3, never mutates STATE.md).
 It reads T3's statev2.sqlite strictly read-only, coordinator/actions.jsonl, agent-ops/workflows.jsonl,
-and coordinator-workspace/STATE.md (annotated with mtime/age and marked unverified). When nothing
+and coordinator-workspace/STATE.md (annotated with mtime/age and marked unverified; a missing file is a read error).
+Watchdog and steward rows show unless their outcome is on the routine list in fleet_sources.py. When nothing
 new happened in the window it prints `Nothing new since <since>.` and exits 0.
 
 The window is half-open: since <= time < the time in the header. Passing that header time back as --since shows each
-record once. This holds for receipts, closed leads, decisions and alerts. STATE.md counts by its modification time: one
-changed at or after the header time belongs to the next digest.
+closed lead, decision and alert once. Receipts are first reduced to the newest result per run, change and action within
+each window: a refusal followed by a merge in one window shows only the merge, and the same two results in separate windows
+both show, one in each digest. A merge or override without its evidence (the full merge hash, and for an override its card
+and reason) is not a landing; one line says how many were ignored. STATE.md counts by its modification time: one changed at
+or after the header time belongs to the next digest.
 
 --since defaults to "24 hours ago". Deterministic mode accepts ISO-8601, short durations
 (30m, 24h, 7d), relative phrases ("24 hours ago"), and "yesterday [HH:MM]".
-Only deterministic mode validates --since and exits 64 for invalid values.
+It exits 64 for any other value.
 
---ask-coordinator forwards --since as free text to the legacy Coordinator LLM. It sends
+--ask-coordinator does not check --since: it forwards any text, such as "last Friday", to the legacy Coordinator LLM. It sends
 `Digest please: your FYIs since <since>. Reply with one digest.` to
 `t3 thread send --wait --json <coordinator> -` (up to --timeout seconds, default 300).
 
 Exit codes: 0 ok, 1 cli-error, 124 timeout (--ask-coordinator only), 64 usage-error.
 Each call appends one telemetry JSON line to DECISION_CLI_LOG (default: agent-ops/decision-cli.jsonl
-under XDG_STATE_HOME). Each row has id, ts (UTC), cmd, action, mode, since, outcome, exit
-and duration_ms. outcome is cli-error, timeout or usage-error for the exits above, and on exit 0 one of:
+under XDG_STATE_HOME). Each row has id, ts (UTC), cmd, action, mode, since, outcome, exit, duration_ms
+and error (why the call failed, null on exit 0; an unrecognized argument is not repeated). outcome is cli-error, timeout or usage-error for the exits above, and on exit 0 one of:
   ok                the digest was printed, or nothing was new
   notes-not-shown   STATE.md had notes and none were printed: they are older than the window and nothing else was new,
                     or the file changed at or after the header time
   no-notes-heading  the digest says STATE.md has no "## Unsent FYIs" heading
 LLM mode records t3_exit and t3_reply (status only). Deterministic reads add:
+  since_utc, until_utc   the window as resolved, in UTC with microseconds; until_utc is the header time
   source_errors   array of read errors, empty on success
-  ids             landed/refused as {change_id, run, action} (plus repo, prs, ts and merge_sha
-                  when a receipt has neither ID), closed_leads thread IDs,
+  unreadable_thread_ids   every T3 thread whose data could not be decoded (source_errors names at most three), empty when
+                  all could be, null when statev2.sqlite was not read
+  ids             landed/refused as {change_id, run, action} (plus repo, prs, ts, outcome, merge_sha, failed_stage and
+                  reason_sha256, a fingerprint, when a receipt has neither ID), closed_leads thread IDs,
                   decisions as {runId, choice, outcome, status},
                   alerts as {ts, workflow, action, outcome},
-                  fyis_read and fyis_displayed as 8-hex note IDs
-  counts          integer length of each corresponding ids array
-  state_mtime     UTC ISO-8601 time of STATE.md, or null if unavailable
+                  fyis_read and fyis_displayed as 8-hex note IDs. An array is null when its source could not be read
+  ignored_results   merge and override results in the window without their evidence, null when actions.jsonl could not be read
+  counts          integer length of each corresponding ids array, null when that is null
+  state_mtime     UTC ISO-8601 time of STATE.md with microseconds, or null if unavailable
   state_age_seconds, state_older_than_window   integer age and boolean before-cutoff flag,
                   both null without mtime
-  state_heading_found   false when STATE.md was read and has no "## Unsent FYIs" heading
+  state_heading_found   false when STATE.md was read, has no "## Unsent FYIs" heading and is more than
+                  "# Coordinator State" and "None."
   quiet           true for the single "Nothing new" line, false for a full digest, null on error
 A quiet digest, a failed read, or a STATE.md changed at or after the header time displays no FYIs. No digest text is logged or FYI acknowledged.
 """
@@ -96,10 +105,11 @@ class Call:
             "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "cmd": cmd, "action": None, "mode": None, "since": None, "key": None, "run_id": None, "wait": None, "signal_id": None,
             "choice": None, "has_reason": None, "t3_exit": None, "t3_reply": None, "source_errors": None, "counts": None, "ids": None,
+            "since_utc": None, "until_utc": None, "ignored_results": None,
         }
 
-    def finish(self, code, outcome):
-        self.rec.update(outcome=outcome, exit=code, duration_ms=int((time.monotonic() - self.started) * 1000))
+    def finish(self, code, outcome, error=None):
+        self.rec.update(outcome=outcome, exit=code, error=error[:300] if error else None, duration_ms=int((time.monotonic() - self.started) * 1000))
         try:
             path = log_path()
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
@@ -131,7 +141,7 @@ def parse_timeout(text):
 
 def build_parser():
     top = Parser(prog=PROG, description="Print a fast deterministic digest of recent fleet activity (never mutates STATE.md).")
-    top.add_argument("--since", default="24 hours ago", help="the time the digest starts from (default: 24 hours ago)")
+    top.add_argument("--since", default="24 hours ago", help="where the digest starts: ISO-8601, 30m, 24h, 7d, '24 hours ago' or 'yesterday [HH:MM]' (default: 24 hours ago); any text with --ask-coordinator")
     top.add_argument("--ask-coordinator", action="store_true", help="opt in to asking the Coordinator LLM thread via t3 thread send --wait")
     top.add_argument("--timeout", type=parse_timeout, default=300.0, help="seconds to wait for the Coordinator reply with --ask-coordinator (default: 300)")
     return top
@@ -139,12 +149,12 @@ def build_parser():
 
 def usage(call, message):
     print("%s: %s" % (PROG, message), file=sys.stderr)
-    return call.finish(EXIT_USAGE, "usage-error")
+    return call.finish(EXIT_USAGE, "usage-error", "unrecognized arguments" if message.startswith("unrecognized arguments") else message)
 
 
 def fail(call, message):
     print("%s: %s" % (PROG, message), file=sys.stderr)
-    return call.finish(EXIT_ERROR, "cli-error")
+    return call.finish(EXIT_ERROR, "cli-error", message)
 
 
 # ---- parse and classify: no t3 call in these ----
@@ -182,24 +192,24 @@ def kill_group(proc):
 
 def do_deterministic_digest(call, args, fs, now, cutoff):
     ops = Path(state_dir())
-    cid = fs.coordinator_thread_id(ops) or None
+    cid, cid_err = fs.coordinator_thread_id(ops)
     stewards, steward_err = fs.load_steward_ids(ops)
-    source_errors = []
-    if steward_err:
-        source_errors.append(steward_err)
+    source_errors = [error for error in (cid_err, steward_err) if error]
 
     closed_leads = []
     decisions = []
+    unreadable_ids = None
     t3_db = db_path(fs)
     if t3_db.is_file():
         try:
             db_res = fs.read_threads_db(
                 t3_db, now, cutoff,
-                coordinator_id=cid, steward_ids=stewards,
+                coordinator_id=cid or None, steward_ids=stewards,
                 include_open=False, include_messages=False, include_runs=False, include_decisions=True, until=now,
             )
             closed_leads = db_res["closed_leads"]
             decisions = db_res["decisions_ended"]
+            unreadable_ids = db_res["unreadable_thread_ids"]
             if db_res["threads_error"]:
                 source_errors.append(db_res["threads_error"])
         except Exception as error:
@@ -219,7 +229,7 @@ def do_deterministic_digest(call, args, fs, now, cutoff):
     mtime_dt, state_age_seconds, state_older = fs.state_freshness(state_info["mtime"], cutoff, now)
     notes_due = mtime_dt is None or fs.in_window(mtime_dt, until=now)
 
-    digest = dict(landed=actions["merged"], refused=actions["refused"], closed_leads=closed_leads,
+    digest = dict(landed=actions["merged"], refused=actions["refused"], ignored=actions["ignored"], closed_leads=closed_leads,
                   decisions=decisions, alerts=alerts, fyis=state_info["fyis"] if notes_due else [], state_mtime=state_info["mtime"],
                   heading_found=state_info["heading_found"] or not notes_due)
     quiet = None if source_errors else fs.digest_is_quiet(cutoff, now, **digest)
@@ -235,12 +245,19 @@ def do_deterministic_digest(call, args, fs, now, cutoff):
         "fyis_read": notes,
         "fyis_displayed": notes if quiet is False and notes_due else [],
     }
+    # A source that was not read has no figures: null, never an empty list or 0.
+    for unread, keys in ((unreadable_ids is None, ("closed_leads", "decisions")), (actions_err, ("landed", "refused")),
+                         (alerts_err, ("alerts",)), (state_info["error"], ("fyis_read",))):
+        if unread:
+            ids.update(dict.fromkeys(keys))
     call.rec.update(
         source_errors=source_errors,
-        counts={key: len(values) for key, values in ids.items()},
+        unreadable_thread_ids=unreadable_ids,
+        ignored_results=None if actions_err else actions["ignored"],
+        counts={key: None if values is None else len(values) for key, values in ids.items()},
         quiet=quiet,
         ids=ids,
-        state_mtime=mtime_dt.strftime("%Y-%m-%dT%H:%M:%SZ") if mtime_dt is not None else None,
+        state_mtime=fs.utc_stamp(mtime_dt) if mtime_dt is not None else None,
         state_age_seconds=state_age_seconds,
         state_older_than_window=state_older,
         state_heading_found=state_info["heading_found"],
@@ -258,9 +275,10 @@ def do_deterministic_digest(call, args, fs, now, cutoff):
 
 
 def do_llm_digest(call, args, fs):
-    thread = fs.coordinator_thread_id(state_dir())
+    thread, thread_err = fs.coordinator_thread_id(state_dir())
     if not thread:
-        return fail(call, "no Coordinator thread id: set AGENT_COORDINATOR_THREAD_ID, or write it to the agent-ops coordinator-thread-id file")
+        return fail(call, "no Coordinator thread id%s: set AGENT_COORDINATOR_THREAD_ID, or write it to the agent-ops coordinator-thread-id file"
+                    % (" (%s)" % thread_err if thread_err else ""))
     message = "Digest please: your FYIs since %s. Reply with one digest.\n" % args.since
     try:
         proc = subprocess.Popen([t3_bin(), "thread", "send", "--wait", "--json", thread, "-"], stdin=subprocess.PIPE,
@@ -273,7 +291,7 @@ def do_llm_digest(call, args, fs):
         finished = True
     except subprocess.TimeoutExpired:
         print(TIMED_OUT, file=sys.stderr)
-        return call.finish(EXIT_TIMEOUT, "timeout")
+        return call.finish(EXIT_TIMEOUT, "timeout", TIMED_OUT)
     finally:
         if not finished:
             kill_group(proc)
@@ -284,8 +302,7 @@ def do_llm_digest(call, args, fs):
     if reply is None:
         if err.strip():
             print(err.strip(), file=sys.stderr)
-        print("coordinator-digest: the Coordinator gave no reply; nothing was posted.", file=sys.stderr)
-        return call.finish(EXIT_ERROR, "cli-error")
+        return fail(call, "the Coordinator gave no reply; nothing was posted.")
     print(reply.rstrip("\n"))
     return call.finish(EXIT_OK, "ok")
 
@@ -313,6 +330,7 @@ def main(argv=None):
         cutoff = fs.parse_since(args.since, now)
     except ValueError as error:
         return usage(call, str(error))
+    call.rec.update(since_utc=fs.utc_stamp(cutoff), until_utc=fs.utc_stamp(now))
     return do_deterministic_digest(call, args, fs, now, cutoff)
 
 
