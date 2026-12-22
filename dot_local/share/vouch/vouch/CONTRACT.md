@@ -54,12 +54,12 @@ drafts and do not come here.
    hidden or left out? It returns `file_sha256`, `unread` (what it could not read)
    and `findings`. A finding has `kind` (`false-claim`, `hidden-risk` or `note`),
    `section` and `detail`. The two blocking kinds also say in `misleads` what a
-   reader would wrongly believe or decide. A gap loses nothing: an unknown section
-   becomes `global`, and a blocking finding with no `misleads` still blocks.
-3. A reader that fails, times out, returns `unread`, names another digest or uses
-   an unknown kind is asked once more in a fresh thread. Every finding in its first
-   reply on the right bytes still counts, notes included, and one of an unknown kind
-   that fills `misleads` blocks. If the retry fails too, the outcome is
+   reader would wrongly believe or decide. A badly filled reply loses nothing: an
+   unknown section becomes `global`, and any finding not marked `note` blocks.
+3. A reader that fails, times out, returns `unread`, does not name this digest or
+   gives no list of findings is asked once more in a fresh thread. Every finding in
+   its first reply still counts, notes included, unless that reply names another
+   digest. If the retry fails too, the outcome is
    `reviewer-failed`, naming the reviewer and the reason. The page is not signed
    off, and it is not a round on the page.
 4. The workflow passes the replies, by reviewer name and with each `model` and

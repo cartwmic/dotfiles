@@ -46,36 +46,39 @@ const FindingSchema = Schema.Struct({
   kind: Schema.String, reviewer: Schema.optionalKey(Schema.String), section: Schema.String,
   line: Schema.Number, column: Schema.Number, detail: Schema.String, misleads: Schema.optionalKey(Schema.String),
 });
-// Loose on purpose: a reply that does not fit is thrown away whole, so one bad field would lose the risk listed next to it.
-const ReplySchema = Schema.Struct({
+// The shape a reviewer is asked for, or anything at all: T3 throws a reply that does not fit away whole, and a risk in it would be lost.
+const ReplySchema = Schema.Union([Schema.Struct({
   file_sha256: Schema.String, unread: Schema.Array(Schema.String),
   findings: Schema.Array(Schema.Struct({
     kind: Schema.String, section: Schema.String, detail: Schema.String, misleads: Schema.optionalKey(Schema.String),
   })),
-});
+}), Schema.Unknown]);
 const BLOCKING = ["false-claim", "hidden-risk"];
 
+const text = (value: unknown): string => (typeof value === "string" ? value : JSON.stringify(value) ?? "").trim();
+
 // Why this reader did not complete its review, or "" when it did.
-function incomplete(reply: any, receipt: Receipt): string {
+export function incomplete(reply: any, receipt: Pick<Receipt, "sha256">): string {
   if (reply.outcome !== "done") return reply.reason || "No valid reply";
-  const { file_sha256, unread, findings } = reply.value;
-  if (file_sha256 !== receipt.sha256) return "Read other bytes than the submitted ones: " + file_sha256;
-  if (unread.length) return "Could not read " + unread.join(", ");
-  const unknown = findings.find((f: any) => f.kind !== "note" && !BLOCKING.includes(f.kind));
-  return unknown ? "Returned an unknown finding kind: " + unknown.kind : "";
+  const { file_sha256, unread, findings } = reply.value ?? {};
+  if (file_sha256 !== receipt.sha256) return "Read other bytes than the submitted ones: " + text(file_sha256);
+  if (!Array.isArray(unread) || unread.length) return "Could not read " + text(unread);
+  return Array.isArray(findings) ? "" : "Returned no list of findings";
 }
 
-// Every finding a reply holds about the submitted bytes, with the gaps filled so that none is lost. Whatever a reader calls misleading blocks.
-function findingsOf(reply: any, receipt: Receipt) {
-  if (reply.outcome !== "done" || reply.value.file_sha256 !== receipt.sha256) return [];
-  return reply.value.findings.map((f: any) => {
-    const misleads = f.kind === "note" ? "" : f.misleads?.trim();
+// Every finding a reply holds, with the gaps filled so that none is lost. Only one marked as a note does not block.
+// A reply that names other bytes says nothing about these.
+export function findingsOf(reply: any, receipt: Pick<Receipt, "sha256" | "sections">) {
+  const { file_sha256, findings } = (reply.outcome === "done" && reply.value) || {};
+  if (typeof file_sha256 === "string" && file_sha256 !== receipt.sha256) return [];
+  return [findings ?? []].flat().map((f: any) => {
+    const kind = text(f?.kind).toLowerCase(), section = text(f?.section), misleads = text(f?.misleads);
     const found = {
-      kind: BLOCKING.includes(f.kind) ? f.kind : misleads ? "hidden-risk" : "note",
-      section: Object.hasOwn(receipt.sections, f.section) ? f.section : "global",
-      detail: f.detail.trim() || misleads || "The reviewer gave no detail",
+      kind: kind === "note" || BLOCKING.includes(kind) ? kind : "hidden-risk",
+      section: Object.hasOwn(receipt.sections, section) ? section : "global",
+      detail: text(f?.detail) || misleads || text(f),
     };
-    return found.kind === "note" ? found : { ...found, misleads: misleads || "The reviewer did not say" };
+    return kind === "note" ? found : { ...found, misleads: misleads || "The reviewer did not say" };
   });
 }
 

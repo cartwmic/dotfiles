@@ -217,6 +217,39 @@ README:2
         self.assertEqual(self.judge(f, receipt, astra=risk("global")).returncode, 0)
         self.assertEqual(self.submit(f)["cached"], [], "a risk about the whole report clears nothing")
 
+    def test_only_sections_nobody_found_misleading_are_reused(self):
+        from vouch.vouch_check import cached_sections
+        previous = dict(scope="A", sources={"file": "old"}, sections={"1": "same", "2": "changed", "3": "same"})
+        judged = {"precision": {"cleared": ["1", "2"]}, "recall": {"cleared": ["1", "2", "3"]}}
+        current = dict(previous, sections={"1": "same", "2": "new", "3": "same"})
+        self.assertEqual(cached_sections(current, previous, judged), ["1"])
+        for receipt, before, records in ((dict(current, scope="B"), previous, judged), (dict(current, sources={"file": "new"}), previous, judged),
+                                         (current, None, judged), (current, previous, {"recall": judged["recall"]})):
+            self.assertEqual(cached_sections(receipt, before, records), [])
+
+    def test_replies_become_one_record_per_question(self):
+        from vouch.vouch_check import judge_replies
+        receipt = dict(sha256="fp", submission="sub", reviewers=REVIEWERS, sections={"1": "a", "3": "b"})
+        def replies(*findings, **neon):
+            said = {r["name"]: dict(reader="thread-" + r["name"], model=r["model"], file_sha256="fp", unread=[], findings=[]) for r in REVIEWERS}
+            said["neon"].update({"findings": list(findings), **neon})
+            return said
+        note = dict(kind="note", section="1", detail="Clumsy")
+        false = dict(kind="false-claim", section="3", detail="It costs 9", misleads="Thinks it costs 5")
+        risk = dict(kind="hidden-risk", section="global", detail="No undo", misleads="Thinks it can be undone")
+        for findings, passed, cleared in (([], [True, True], [["1", "3"], ["1", "3"]]), ([note], [True, True], [["1", "3"], ["1", "3"]]),
+                                          ([note, false], [False, True], [["1"], ["1", "3"]]), ([risk], [True, False], [["1", "3"], []])):
+            rows = list(judge_replies(receipt, replies(*findings), ["alice"]))
+            self.assertEqual([r["check"] for r in rows], ["precision", "recall"])
+            self.assertEqual(([r["passed"] for r in rows], [r["cleared"] for r in rows]), (passed, cleared))
+            self.assertEqual(rows[0]["findings"], [dict(f, reviewer="neon") for f in findings])
+        missing = replies()
+        del missing["opus"]
+        for bad in (missing, [], replies(reader="Alice"), replies(reader="thread-OPUS"), replies(model="other"), replies(file_sha256="old"),
+                    replies(unread=["a.md"]), replies(findings={}), replies(dict(note, kind="style")), replies(dict(note, section="9")), replies(dict(risk, misleads=" "))):
+            with self.assertRaises(ValueError, msg=bad):
+                list(judge_replies(receipt, bad, ["alice"]))
+
     def test_markdown_totals_and_breakdown(self):
         from vouch.vouch_check import arithmetic
         self.assertEqual(arithmetic("392.8 / 73.8 = 5.3 and 2 * 3 = 6"), [])
@@ -281,6 +314,20 @@ class AddRunVerify(Base):
         self.assertEqual(rounds, [1, 2, 3, 1, 2])
         other = self.write("other.md")
         self.assertEqual(json.loads(self.judge(other, self.submit(other)).stdout), {"round": 1})
+
+    def test_counting_rounds_from_records(self):
+        from vouch.vouch_actions import review_round
+        def records(*reviews, file="r.md"):
+            for i, results in enumerate(reviews):
+                yield dict(t="check", kind="mechanical", file=file, submission=f"{file}{i}")
+                yield from (dict(t="check", kind="judgment", check=c, passed=ok, submission=f"{file}{i}") for c, ok in results.items())
+        ok, bad = dict(precision=True, recall=True), dict(precision=True, recall=False)
+        for reviews, count in (((), 0), (({},), 0), ((ok,), 1), ((bad, bad), 2), ((bad, bad, ok), 3), ((bad, ok, bad), 1),
+                               ((bad, dict(precision=True), bad), 2), ((bad, {}, ok, {}), 2)):
+            self.assertEqual(review_round([*records(*reviews), *records(bad, bad, file="other.md")], "r.md"), count, reviews)
+        waived = [*records(bad), dict(t="waive", submission="r.md0"), dict(t="check", kind="mechanical", file="r.md", submission="n"),
+                  *(dict(t="check", kind="judgment", check=c, passed=False, submission="n") for c in ok)]
+        self.assertEqual(review_round(waived, "r.md"), 1, "a waived page starts again")
 
     def test_a_review_cut_off_between_its_two_records_is_not_a_round(self):
         f = self.write("r.md")

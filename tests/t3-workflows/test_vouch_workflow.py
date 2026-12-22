@@ -87,8 +87,8 @@ for (const [name, finding, failed] of [['review-astra', risk, 'recall'], ['revie
 
     def test_a_reviewer_that_does_not_finish_is_asked_once_more(self):
         self.replay(r"""
-const broken = [[{}, 'did not match'], [{...pass(), file_sha256:'wrong'}, 'Read other bytes'], [{...pass(), unread:[source]}, 'Could not read ' + source],
-                [pass({...clumsy, kind:'style'}), 'unknown finding kind: style']];
+const broken = [[{}, 'Read other bytes'], ['All good', 'Read other bytes'], [null, 'Read other bytes'], [{...pass(), file_sha256:'wrong'}, 'Read other bytes'],
+                [{...pass(), unread:[source]}, 'Could not read ["' + source], [{...pass(), unread:undefined}, 'Could not read'], [{...pass(), findings:undefined}, 'no list of findings']];
 const why = () => logged().failures.map(f => f.reviewer);
 for (const [reply, reason] of broken) {
   script.reply = name => name === 'review-neon' ? reply : pass();
@@ -130,9 +130,12 @@ same((await submit()).result.passed, true, 'a finding on other bytes does not co
     def test_a_badly_filled_finding_never_loses_a_risk(self):
         self.replay(r"""
 const {misleads, ...unexplained} = risk;
+const {section, ...unplaced} = clumsy;
 const cases = {
   'a risk next to a note on an unknown section': [risk, {...clumsy, section:'99'}],
-  'a risk next to a finding of an unknown kind': [risk, {...clumsy, kind:'style'}],
+  'a risk next to a note with no section': [risk, unplaced],
+  'a risk next to a note with a number as its section': [risk, {...clumsy, section:3}],
+  'a risk next to something that is not a finding': [risk, 'Clumsy sentence', null],
   'a risk on an unknown section': [{...risk, section:'99'}],
   'a risk of an unknown kind': [{...risk, kind:'omission'}],
   'a risk that does not say how it misleads': [unexplained],
@@ -143,9 +146,36 @@ for (const [what, findings] of Object.entries(cases)) {
   const {result} = await submit();
   same([result.passed,result.outcome,verify().failed], [false,'blocked',['recall']], what);
 }
-script.reply = name => name === 'review-neon' ? pass({...clumsy, section:'constructor', misleads:'nothing'}) : pass();
-const {result} = await submit();
-same([result.passed,result.findings.map(f => [f.kind,f.section])], [true,[['note','global']]], 'a note stays a note');
+for (const lost of [{unread:undefined}, {file_sha256:undefined}, {unread:'nothing'}, {findings:risk}]) {
+  script.reply = name => name === 'review-neon' ? {...pass(risk), ...lost} : pass();
+  const {calls, result} = await submit();
+  same([calls.length,result.passed,result.outcome], [4,false,'blocked'], 'a clean retry does not erase the risk: ' + JSON.stringify(lost));
+}
+for (const [note, at] of [[{...clumsy, section:'constructor', misleads:'nothing'}, 'global'], [unplaced, 'global'], [{...clumsy, section:3}, '3']]) {
+  script.reply = name => name === 'review-neon' ? pass(note) : pass();
+  const {calls, result} = await submit();
+  same([calls.length,result.passed,result.findings.map(f => [f.kind,f.section])], [3,true,[['note',at]]], 'a note stays a note');
+}
+""")
+
+    def test_reading_a_reply_is_a_plain_function(self):
+        self.replay(r"""
+const {incomplete, findingsOf} = loadScenarioTs(path.join(wfDir, 'vouch.ts'));
+const receipt = {sha256:'fp', sections:{'1':'a','3':'b'}};
+const done = value => ({outcome:'done', value});
+const full = {file_sha256:'fp', unread:[], findings:[]};
+same(incomplete(done(full), receipt), '', 'complete');
+same(incomplete({outcome:'failed', reason:'timeout'}, receipt), 'timeout', 'failed');
+for (const value of [undefined, null, 'text', 7, [], {...full, file_sha256:7}, {...full, unread:['a.md']}, {...full, unread:{}}, {...full, findings:null}])
+  if (!incomplete(done(value), receipt)) fail('complete: ' + JSON.stringify(value));
+const read = (findings, more) => findingsOf(done({...full, findings, ...more}), receipt);
+const unsaid = 'The reviewer did not say';
+same(read([risk, {kind:'Note', section:1, detail:'x', misleads:'y'}]), [risk, {kind:'note', section:'1', detail:'x'}], 'kept in order');
+same(read([{kind:'omission', section:3, detail:7}, 'No undo', null, {}]), [
+  {kind:'hidden-risk', section:'3', detail:'7', misleads:unsaid}, {kind:'hidden-risk', section:'global', detail:'No undo', misleads:unsaid},
+  {kind:'hidden-risk', section:'global', detail:'null', misleads:unsaid}, {kind:'hidden-risk', section:'global', detail:'{}', misleads:unsaid}], 'not marked as a note');
+same([read(risk), read([risk], {file_sha256:undefined}), read([risk], {file_sha256:'other'}), read(undefined)], [[risk],[risk],[],[]], 'other bytes say nothing');
+for (const reply of [{outcome:'failed'}, done(null), done('text')]) same(findingsOf(reply, receipt), [], 'nothing found');
 """)
 
     def test_reviewer_names_cannot_clash_with_a_retry(self):
