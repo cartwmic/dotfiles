@@ -170,8 +170,9 @@ runScenario(async () => {
     const bin = path.join(dir, 't3');
     fs.writeFileSync(bin, `#!/bin/sh\nCOORD_FAKE_DIR='${dir}' exec '${process.execPath}' '${path.join(dir, 't3.js')}'\n`, { mode: 0o755 });
     const db = path.join(dir, 'runs.sqlite');
-    const runRows = Object.entries(c.flags ?? {}).map(([id, on]) => `INSERT INTO orchestration_v2_projection_runs VALUES ('${id}', '${on ? '{"freshContext":true}' : '{}'}');`).join(' ');
-    execFileSync('sqlite3', [db, `CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, payload_json TEXT); ${runRows}`]);
+    const runRows = Object.entries(c.flags ?? {}).map(([id, on]) => `INSERT INTO orchestration_v2_projection_runs VALUES ('${id}', '${on ? '{"freshContext":true}' : '{}'}', '${CO}', 'running', '2026-12-09T00:00:00.000Z', NULL);`).join(' ');
+    const mainRuns = (c.mainTurns ?? []).map(([status, from, to], i) => `INSERT INTO orchestration_v2_projection_runs VALUES ('main-${i}', '{}', 'a6ef7baf-c273-4a3e-91f8-535cef4d7aaf', '${status}', '${from}', ${to ? `'${to}'` : 'NULL'});`).join(' ');
+    execFileSync('sqlite3', [db, `CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, payload_json TEXT, thread_id TEXT, status TEXT, requested_at TEXT, completed_at TEXT); ${runRows} ${mainRuns}`]);
 
     process.env.ASK_OWNER_T3_BIN = bin;
     process.env.COORDINATOR_CLEAR_DB = db;
@@ -340,8 +341,17 @@ runScenario(async () => {
   const second = Math.floor(Date.now() / 1000) - 600;
   const at = (s) => new Date(s * 1000);
   const digest = (over = {}) => ({ cmd: 'coordinator-digest', ts: at(second).toISOString().slice(0, 19) + 'Z', duration_ms: 40_000, outcome: 'ok', thread: MAIN, ...over });
-  for (const [name, digests, proven] of [
+  // Main's turns as T3 records them: the status, and when it began and ended.
+  const turn = (status, from, to) => [status, at(second + from).toISOString(), to === null ? null : at(second + to).toISOString()];
+  const mainTurns = [turn('completed', -20, 90)];
+  for (const [name, digests, proven, turns = mainTurns] of [
     ['a digest that succeeded in Main', [digest()], true],
+    ['a digest in the same second as its turn began', [digest()], true, [turn('completed', 0.4, 90)]],
+    ['a digest whose turn was stopped before Main replied', [digest()], false, [turn('interrupted', -20, 5)]],
+    ['a digest whose turn failed', [digest()], false, [turn('failed', -20, 5)]],
+    ['a digest whose turn still runs', [digest()], false, [turn('running', -20, null)]],
+    ['a stopped digest, and later turns of Main that ran none', [digest()], false, [turn('completed', -90, -30), turn('interrupted', -20, 5), turn('completed', 10, 60)]],
+    ['a stopped digest, and one that Main finished', [digest(), digest({ ts: at(second + 100).toISOString() })], true, [turn('interrupted', -20, 5), turn('completed', 95, 160)]],
     ['a failed digest, and one that succeeded after it', [digest({ outcome: 'cli-error' }), digest()], true],
     ['no digest', [], false],
     ['a digest that failed', [digest({ outcome: 'cli-error' })], false],
@@ -351,7 +361,7 @@ runScenario(async () => {
     ['a digest from before the note was last written', [digest({ ts: at(second - 7200).toISOString() })], false],
     ['another tool in Main', [digest({ cmd: 'decision-answer' })], false],
   ]) {
-    const got = await runCase({ oldNote, digests, note: lostOne, flags });
+    const got = await runCase({ oldNote, digests, mainTurns: turns, note: lostOne, flags });
     same([got.outcome, got.notices, got.note, got.saved], ['coordinator-cleared', ...(proven ? [[['digest-asked', 0, 0, 0]], lostOne] : [[['no-digest', 2, 1, 0]], putBack]), null], name);
     same(got.calls[0].opts.brief.includes('- A small update.\n- Another update.'), !proven, name + ': the prompt lists the notices unless they were told');
   }
@@ -376,7 +386,7 @@ runScenario(async () => {
     same([got.notices, got.saved], [[['no-digest', 2, 0, unsettled]], unsettled ? both : null], `${reason}: the saved copy`);
   }
   // The next run keeps the saved notices, whatever the note says now and even after a digest: that digest may have been made from a note without them.
-  const next = await runCase({ oldNote: lostOne, saved: both, digests: [digest()], note: NOTE, flags });
+  const next = await runCase({ oldNote: lostOne, saved: both, digests: [digest()], mainTurns, note: NOTE, flags });
   same([next.outcome, next.notices, next.note, next.saved], ['coordinator-cleared', [['digest-asked', 2, 2, 0]], NOTE + both.trimStart(), null], 'the next run puts back what an earlier run could not');
   same(next.calls[0].opts.brief.includes('- A small update.\n- Another update.'), true, 'the prompt lists the saved notices');
   const firstNote = await runCase({ saved: both, note: NOTE, flags });

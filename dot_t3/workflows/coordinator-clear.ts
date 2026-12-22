@@ -4,7 +4,7 @@
 // is at most 60 lines, and that no other turn started after it; (3) sends a fresh-context turn to the same thread (`t3_thread_send` with `freshContext: true`, from a Haiku builder helper,
 // because the `t3` command line has no such flag); (4) checks in code that the fresh turn landed AND that T3 recorded it as fresh (`freshContext = 1` in the run's payload); then logs one row.
 // Any failed check logs `coordinator-clear-skipped` with the reason and stops. Nothing clears without a fresh note.
-// Unsent notices for the owner survive the rewrite. Before (1) they are saved in STATE.md.unsent, except those a digest in Main has shown. Before (3) any that the new note lost are put back.
+// Unsent notices for the owner survive the rewrite. Before (1) they are saved in STATE.md.unsent, except those a digest in Main has shown in a turn that ended normally. Before (3) any that the new note lost are put back.
 // STATE.md.unsent is deleted only when STATE.md holds every notice in it. Until then the next run keeps them. A run that saves or checks notices writes a `notice-check` row; its `unsettled` counts the notices that still wait in that file.
 //
 // Mechanism is in code: the approval, the env switch, the model, the waits, the checks, the verification and the logging. The helper only sends the one message.
@@ -180,16 +180,20 @@ function replaceFile(filePath: string, text: string): void {
 
 // Main tells the owner the notices when it runs coordinator-digest. The tool logs its caller's thread, its start in whole seconds, and `ok` only when it printed a digest.
 // A digest that started before `noteMs`, when the note was last written, says nothing about what the note holds now.
-function mainGotDigest(noteMs: number): boolean {
+// The tool logs `ok` before Main replies, so the digest counts only when T3 recorded that turn of Main as completed: not one that still runs, was stopped or failed. When the record cannot be read, it does not count.
+async function mainGotDigest(noteMs: number): Promise<boolean> {
   const log = process.env.DECISION_CLI_LOG || path.join(path.dirname(workflowLogPath()), "decision-cli.jsonl");
-  return readRows(log).some((row) => row.cmd === "coordinator-digest" && row.outcome === "ok" && row.thread === MAIN_THREAD_ID && Date.parse(String(row.ts)) >= noteMs);
+  const starts = readRows(log).filter((row) => row.cmd === "coordinator-digest" && row.outcome === "ok" && row.thread === MAIN_THREAD_ID).map((row) => Date.parse(String(row.ts))).filter((ms) => ms >= noteMs);
+  if (!starts.length) return false;
+  const during = starts.map((ms) => `(requested_at <= '${new Date(ms + 999).toISOString()}' AND completed_at >= '${new Date(ms).toISOString()}')`);
+  return (await queryT3(`SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = '${MAIN_THREAD_ID}' AND status = 'completed' AND (${during.join(" OR ")}) LIMIT 1;`)) === "1";
 }
 
 // Saves the notices the new note must hold: those an earlier run could not settle, and those in STATE.md now, unless a digest showed them.
-function saveNotices(statePath: string): { status: typeof NoticesS.Type["status"]; keep: string[] } {
+async function saveNotices(statePath: string): Promise<{ status: typeof NoticesS.Type["status"]; keep: string[] }> {
   const saved = savedNoticesPath(statePath);
   const now = parseUnsentFyis(readIfThere(statePath));
-  const status = !now.length ? "none" : mainGotDigest(mtimeOf(statePath)) ? "digest-asked" : "no-digest";
+  const status = !now.length ? "none" : (await mainGotDigest(mtimeOf(statePath))) ? "digest-asked" : "no-digest";
   const keep = [...new Set([...parseUnsentFyis(readIfThere(saved)), ...(status === "no-digest" ? now : [])])];
   if (keep.length) replaceFile(saved, addNotices("", keep));
   return { status, keep };
@@ -366,13 +370,16 @@ export function readThreadState(threadId: string, messageLimit: number): Promise
   });
 }
 
-// The `freshContext` flag T3 wrote on the run: "1" for a fresh-context run, "" for a run without it, "unreadable" when the database cannot be read. Read-only.
-// It waits up to 3 s for a write lock to clear, as stewards.ts's live reads of statev2.sqlite do (`.timeout 3000`); the turn has just started, so T3 may be writing.
+// One read of T3's database, or "unreadable". It waits up to 3 s for a write lock to clear, as stewards.ts's live reads of statev2.sqlite do (`.timeout 3000`).
+function queryT3(sql: string): Promise<string> {
+  const db = process.env.COORDINATOR_CLEAR_DB || path.join(os.homedir(), ".t3/userdata/statev2.sqlite");
+  return runIntentCommand("sqlite3", ["-readonly", "-cmd", ".timeout 3000", db, sql], { timeout: 20_000 }).then((res: { code: number | null; stdout: string }) => (res.code !== 0 ? "unreadable" : res.stdout.trim()));
+}
+
+// The `freshContext` flag T3 wrote on the run: "1" for a fresh-context run, "" for a run without it, "unreadable" when the database cannot be read. The turn has just started, so T3 may be writing.
 export function freshFlag(runId: string): Promise<string> {
   if (!/^[A-Za-z0-9%:._-]{1,300}$/.test(runId)) return Promise.resolve("unreadable");
-  const db = process.env.COORDINATOR_CLEAR_DB || path.join(os.homedir(), ".t3/userdata/statev2.sqlite");
-  const sql = `SELECT coalesce(json_extract(payload_json,'$.freshContext'),'') FROM orchestration_v2_projection_runs WHERE run_id = '${runId}';`;
-  return runIntentCommand("sqlite3", ["-readonly", "-cmd", ".timeout 3000", db, sql], { timeout: 20_000 }).then((res: { code: number | null; stdout: string }) => (res.code !== 0 ? "unreadable" : res.stdout.trim()));
+  return queryT3(`SELECT coalesce(json_extract(payload_json,'$.freshContext'),'') FROM orchestration_v2_projection_runs WHERE run_id = '${runId}';`);
 }
 
 // ---- the workflow ----
@@ -468,13 +475,13 @@ workflow(
     const marker = updateMarker(runKey);
     const freshMessage = buildFreshContextMessage(statePath, runKey);
     const notices = yield* step("prepare-update-brief", { returns: NoticesS }, Effect.gen(function* () {
-      try {
-        const { status, keep } = saveNotices(statePath);
-        return { ok: true, brief: buildUpdateBrief(statePath, runKey, keep), status, keep };
-      } catch (err) {
-        recordSkip(threadId, "notices-not-saved", { detail: errorLine(err) });
-        return { ok: false, brief: "", status: "none" as const, keep: [] };
-      }
+      return yield* Effect.promise(() => saveNotices(statePath).then(
+        ({ status, keep }) => ({ ok: true, brief: buildUpdateBrief(statePath, runKey, keep), status, keep }),
+        (err) => {
+          recordSkip(threadId, "notices-not-saved", { detail: errorLine(err) });
+          return { ok: false, brief: "", status: "none" as const, keep: [] as string[] };
+        },
+      ));
     }));
     if (!notices.ok) return { outcome: "coordinator-clear-skipped" };
     const updated = yield* agent.try("update-state", { thread: { threadId }, brief: notices.brief, timeout: UPDATE_TIMEOUT });
