@@ -47,7 +47,8 @@ undeclared exceptions.
 ## Review
 
 Run `change review 42` from the checkout after the tests pass and before
-`land`. It starts the `review` workflow for that exact head.
+`land`, on the same machine as `land`. The PR must not be a draft. It
+starts the `review` workflow for that exact head.
 
 1. A small model first looks for lines the change may break, and
    `agent-check pragmatism` looks for work that is bigger than the request.
