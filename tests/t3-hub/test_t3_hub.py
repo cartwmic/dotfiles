@@ -8,7 +8,6 @@ import copy
 import difflib
 import json
 import re
-import shlex
 import shutil
 import stat
 import os
@@ -48,11 +47,12 @@ CLAUDE_FILE = ".config/t3-hub-claude-settings.json"
 TARGETS = (".t3/userdata/settings.json", CLAUDE_FILE, ".codex/config.toml")
 CODEX_VERSION = "9.9.9"
 WORKTREES = "/Volumes/Workshop/macbook/t3-worktrees"
-WINDOWS = {"claudeAgent": "200000", "coordinator": "200000"}  # T3's "Auto-compact after" (autoCompactWindow), strings
-WORK_WINDOWS = {**WINDOWS, "claudeAgent": "300000"}
+WINDOWS = {"claudeAgent": "200000"}  # T3's "Auto-compact after" (autoCompactWindow), strings
+WORK_WINDOWS = {"claudeAgent": "300000", "coordinator": "200000"}
 WINDOW_IDS = tuple(WINDOWS)
 IDLE = "beforeCacheExpires"  # T3's "Compact idle threads: Before the cache expires (beta)" (top-level idleCompaction)
-RETIRED_CLAUDE = {"seat-lead", "seat-builder", "seat-reviewer", "seat-computer", "seat-planner"}
+RETIRED_CLAUDE = {"seat-lead", "seat-builder", "seat-reviewer", "seat-computer", "seat-planner",
+                  "coordinator", "seat-scout", "seat-homelab-chat", "claude-judge"}
 RETIRED_LINUX = {"seat-lead-codex", "seat-builder-codex", "pi-lead"} | {
     f"{provider}-seat-{role}"
     for provider in ("agy", "pi", "codex", "cursor")
@@ -60,15 +60,15 @@ RETIRED_LINUX = {"seat-lead-codex", "seat-builder-codex", "pi-lead"} | {
 }
 # T3 interrupts a running session to deliver a message; Claude Code then reports a call it skipped as a user decline unless this variable is set (see the template header). Restated here on purpose.
 FIZZY = {"name": "CLAUDE_CODE_FIZZY_GROVE", "sensitive": False, "value": "1"}
-# The durable lead that answers #homelab: a seat-like instance on personal Linux only (where the coordinator runs), with a hook-enforced tool list. Restated here on purpose.
-HOMELAB_CHAT = "seat-homelab-chat"
 # Fleet files still exclude the global instructions for these roles.
 WORKER_SEATS = ("builder", "planner", "reviewer", "computer", "scout")
 
 
 def with_window(data):
-    """data with each instance's autoCompactWindow added to its config (appended last, the way the script does) and idleCompaction set."""
+    """data without the retired set-ups, with the autoCompactWindow added to claudeAgent's config (appended last, the way the script does) and idleCompaction set."""
     out = json.loads(json.dumps(data))
+    for i in RETIRED_CLAUDE:
+        out.get("providerInstances", {}).pop(i, None)
     for i, w in WINDOWS.items():
         if isinstance(out.get("providerInstances", {}).get(i), dict):
             out["providerInstances"][i]["config"] = {**out["providerInstances"][i].get("config", {}), "autoCompactWindow": w}
@@ -81,16 +81,8 @@ def with_window(data):
 SETTLED = json.dumps(with_window(json.loads(FIXTURE)), indent=2, ensure_ascii=False)
 
 
-def hub_off_settings(home):
+def hub_off_settings():
     data = json.loads(SETTLED)
-    fleet = f"{home}/.claude/fleet"
-    data["providerInstances"]["seat-scout"] = {
-        "config": {"autoCompactWindow": "200000",
-                   "launchArgs": f"--settings {fleet}/seat-scout.json --add-dir {fleet}/worker --strict-mcp-config --mcp-config {fleet}/mcp-scout.json"},
-        "displayName": "Claude (scout)", "driver": "claudeAgent", "enabled": True,
-        "environment": [{"name": "CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "sensitive": False, "value": "1"}, FIZZY,
-                        {"name": "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "sensitive": False, "value": "1"}],
-    }
     data["workflowsEnabled"] = True  # the personal merge turns T3's workflows switch on, after the keys T3 wrote
     return json.dumps(data, indent=2, ensure_ascii=False)
 
@@ -145,7 +137,7 @@ _SCRIPT_RUNS = {}  # (script text, stdin, the environment it ran in) -> stdout o
 
 
 def run_script(script, stdin, want=None, window=None, idle=None, envvars=None):
-    """Run a rendered modify script. want replaces the one-line WANT definition; window (one value for both instances) the AUTO_COMPACT_WINDOWS one; idle the IDLE_COMPACTION one; envvars the ENV_VARS one."""
+    """Run a rendered modify script. want replaces the one-line WANT definition; window the AUTO_COMPACT_WINDOWS one; idle the IDLE_COMPACTION one; envvars the ENV_VARS one."""
     if want is not None:
         lines = script.splitlines(keepends=True)
         script = "".join("WANT='%s'\n" % want if l.startswith("WANT=") else l for l in lines)
@@ -213,27 +205,22 @@ class SettingsScriptTest(unittest.TestCase):
         self.assertEqual(json.loads(self.apply(FIXTURE, want="{}", idle=""))["idleCompaction"], "onReturn")
 
     def test_auto_compact_window_does_not_create_an_absent_instance(self):
-        data = json.loads(FIXTURE)
-        del data["providerInstances"]["coordinator"]
-        inst = json.loads(self.apply(json.dumps(data, indent=2), want="{}"))["providerInstances"]
-        self.assertNotIn("coordinator", inst)
         self.assertEqual(json.loads(self.apply('{"a": 1}', want="{}")), {"a": 1, "idleCompaction": IDLE, "worktreesDirectory": WORKTREES, "workflowsEnabled": True})
 
     def test_empty_auto_compact_window_removes_only_our_key(self):
         data = json.loads(self.apply(FIXTURE))
-        data["providerInstances"]["coordinator"]["config"]["other"] = 1
+        data["providerInstances"]["claudeAgent"]["config"]["other"] = 1
         out = json.loads(self.apply(json.dumps(data, indent=2), window="", idle=""))["providerInstances"]
-        self.assertEqual(out["coordinator"]["config"], {"launchArgs": data["providerInstances"]["coordinator"]["config"]["launchArgs"], "other": 1})
-        self.assertEqual(out["claudeAgent"].get("config"), {})
-        # With no window ever set, an empty value leaves the file exactly as T3 wrote it (no config key invented). The environment entry is switched off here too: it is not what this test is about.
-        self.assertEqual(json.loads(self.apply(FIXTURE, want="{}", window="", idle="", envvars="{}"))["providerInstances"], json.loads(FIXTURE)["providerInstances"])
+        self.assertEqual(out["claudeAgent"]["config"], {"other": 1})
+        # With no window ever set, an empty value leaves the entry exactly as T3 wrote it (no config key invented). The environment entry is switched off here too: it is not what this test is about.
+        self.assertEqual(json.loads(self.apply(FIXTURE, want="{}", window="", idle="", envvars="{}"))["providerInstances"]["claudeAgent"], json.loads(FIXTURE)["providerInstances"]["claudeAgent"])
 
     def test_stale_hub_entries_are_replaced_in_place(self):
         data = json.loads(FIXTURE)
         data["providerInstances"] = {"claude-hub": {"driver": "claudeAgent", "displayName": "old"},
                                      **data["providerInstances"], "codex-hub": {"driver": "codex", "displayName": "old"}}
         out = json.loads(self.apply(json.dumps(data, indent=2)))["providerInstances"]
-        self.assertEqual(list(out), [*data["providerInstances"], "seat-scout"])
+        self.assertEqual(list(out), [i for i in data["providerInstances"] if i != "coordinator"])
         self.assertEqual(out["claude-hub"]["displayName"], "Claude (hub)")
         self.assertEqual(out["codex-hub"]["displayName"], "Codex (hub)")
 
@@ -241,7 +228,7 @@ class SettingsScriptTest(unittest.TestCase):
         with_ours = self.apply(FIXTURE)
         self.assertEqual(json.loads(self.apply(with_ours, want="{}")), {**with_window(json.loads(FIXTURE)), "workflowsEnabled": True})
         only_claude = json.loads(self.apply(with_ours, want=json.dumps({"claude-hub": {"driver": "claudeAgent"}})))
-        self.assertEqual(list(only_claude["providerInstances"]), ["codex", "claudeAgent", "coordinator", "claude-hub"])
+        self.assertEqual(list(only_claude["providerInstances"]), ["codex", "claudeAgent", "claude-hub"])
 
     def test_missing_or_invalid_input_is_unchanged(self):
         for text in ("", "not json", '{"a": ', "[1, 2]", "null"):
@@ -293,7 +280,7 @@ class ApplyPathTest(unittest.TestCase):
             self.assertFalse((env.home / CLAUDE_FILE).exists())
             env.chezmoi("apply", *self.targets(env))
             settings = json.loads((env.home / ".t3/userdata/settings.json").read_text())
-            self.assertEqual(list(settings["providerInstances"]), ["codex", "claudeAgent", "coordinator", *OURS, "seat-scout"])
+            self.assertEqual(list(settings["providerInstances"]), ["codex", "claudeAgent", *OURS])
             helper = json.loads((env.home / CLAUDE_FILE).read_text())
             self.assertEqual(list(helper), ["apiKeyHelper"])
             self.assertEqual(helper["apiKeyHelper"], "%s/.local/user_scripts/op_read_cached.sh '%s'" % (env.home, CLAUDE_REF))
@@ -319,12 +306,12 @@ class ApplyPathTest(unittest.TestCase):
             self.assertTrue((env.home / CLAUDE_FILE).exists())
             env.set_enabled(False)
             env.chezmoi("apply", *self.targets(env))
-            self.assertEqual((env.home / ".t3/userdata/settings.json").read_text(), hub_off_settings(env.home))
+            self.assertEqual((env.home / ".t3/userdata/settings.json").read_text(), hub_off_settings())
             self.assertEqual(without_codex_guard((env.home / ".codex/config.toml").read_text()), CODEX_BASE)
             self.assertFalse((env.home / CLAUDE_FILE).exists())
             # Off is stable, and back on restores all three.
             env.chezmoi("apply", *self.targets(env))
-            self.assertEqual((env.home / ".t3/userdata/settings.json").read_text(), hub_off_settings(env.home))
+            self.assertEqual((env.home / ".t3/userdata/settings.json").read_text(), hub_off_settings())
             env.set_enabled(True)
             env.chezmoi("apply", *self.targets(env))
             self.assertEqual(list(json.loads((env.home / ".t3/userdata/settings.json").read_text())["providerInstances"])[-2:], list(OURS))
@@ -481,7 +468,6 @@ class LinuxSettingsTest(unittest.TestCase):
         for i in WINDOW_IDS:
             self.assertEqual(out["providerInstances"][i]["config"]["autoCompactWindow"], WINDOWS[i])
         self.assertEqual(out["idleCompaction"], IDLE)
-        self.assertNotIn("displayName", out["providerInstances"]["coordinator"])
         self.assertNotIn("usageLimitSources", out)
 
     @pruned
@@ -516,7 +502,7 @@ class LinuxSettingsTest(unittest.TestCase):
         out = json.loads(run_script(script, json.dumps(data)))["providerInstances"]
         self.assertNotIn("pi-lead", out)
         self.assertEqual(out["pi"], {"driver": "pi", "enabled": True})
-        self.assertTrue(set(json.loads(FIXTURE)["providerInstances"]) <= set(out), "an instance the apply does not own was lost")
+        self.assertTrue(set(json.loads(FIXTURE)["providerInstances"]) - RETIRED_CLAUDE <= set(out), "an instance the apply does not own was lost")
 
     def test_the_work_profile_keeps_the_settings_file_but_not_the_wrapper(self):
         """Work manages the T3 settings file (the restricted work mode, WorkModeTest) on either OS, and still no wrapper."""
@@ -528,8 +514,7 @@ class LinuxSettingsTest(unittest.TestCase):
     def usage_input(self, ids):
         """Simulate T3's per-provider usage permissions, including on a managed provider."""
         data = json.loads(FIXTURE)
-        data["providerInstances"].update({"pi": {"driver": "pi", "enabled": True},
-                                          HOMELAB_CHAT: {"driver": "claudeAgent", "enabled": True}})
+        data["providerInstances"]["pi"] = {"driver": "pi", "enabled": True}
         for i in ids:
             data["providerInstances"][i]["usageAccess"] = "allowed"
         return data
@@ -539,7 +524,7 @@ class LinuxSettingsTest(unittest.TestCase):
         for hub_enabled in (False, True):
             script, _ = self.render(chezmoi_os="darwin" if hub_enabled else "linux", hub_enabled=hub_enabled)
             self.assertEqual(("HUB_MODE='on'" in script), hub_enabled, "the render does not reach the codex on-assignment" if hub_enabled else "hub mode leaked")
-            ids = ("claudeAgent", "coordinator", "codex", "pi", HOMELAB_CHAT)
+            ids = ("claudeAgent", "codex", "pi")
             data = self.usage_input(ids)
             out = json.loads(run_script(script, json.dumps(data)))["providerInstances"]
             for i in ids:
@@ -565,10 +550,9 @@ class LinuxSettingsTest(unittest.TestCase):
         for hub_enabled in (False, True):
             script, _ = self.render(chezmoi_os="darwin" if hub_enabled else "linux", hub_enabled=hub_enabled)
             data = self.usage_input([])
-            data["providerInstances"][HOMELAB_CHAT]["usageAccess"] = "allowed"
+            data["providerInstances"]["pi"]["usageAccess"] = "allowed"
             out = json.loads(run_script(script, json.dumps(data)))["providerInstances"]
-            self.assertEqual(out[HOMELAB_CHAT]["usageAccess"], "allowed")
-            self.assertEqual([i for i, v in out.items() if "usageAccess" in v], [HOMELAB_CHAT])
+            self.assertEqual({i: v["usageAccess"] for i, v in out.items() if "usageAccess" in v}, {"pi": "allowed"})
 
     def test_the_mac_still_gets_workshop(self):
         script, _ = self.render("darwin")
@@ -579,7 +563,7 @@ class WorkModeTest(unittest.TestCase):
     """The work profile's restricted mode (docs/profiles.md): a small standalone script that owns no provider instance and writes
     only the compaction keys.
 
-    claudeAgent and coordinator keep their autoCompactWindow (the same values as personal), each only when the instance is already
+    claudeAgent and coordinator keep their autoCompactWindow, each only when the instance is already
     there, and idleCompaction goes to beforeCacheExpires. It adds no seat-*, no pi, no hub instance, no worktreesDirectory, no
     displayName, no usageLimitSources and no CLAUDE_CODE_FIZZY_GROVE environment entry, and it runs no restore: .t3 was never
     managed on the work profile before, so nothing this script wrote there can need undoing and hub leftovers (a codex instance in
@@ -1185,12 +1169,12 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
         """Compare every other part of the personal script with main."""
         # The window differs until the first pull request is in main.
         script = script.replace('"claudeAgent":"300000"', '"claudeAgent":"200000"')
-        def remove_workers(match):
-            entries = json.loads(match.group(1))
+        def remove_retired(match):
+            entries = json.loads(match.group(2))
             for name in RETIRED_CLAUDE:
                 entries.pop(name, None)
-            return "WANT='" + json.dumps(entries, separators=(",", ":")) + "'"
-        return re.sub(r"(?m)^WANT='(.*)'$", remove_workers, script)
+            return match.group(1) + "='" + json.dumps(entries, separators=(",", ":")) + "'"
+        return re.sub(r"(?m)^(WANT|NAMES|ENV_VARS|AUTO_COMPACT_WINDOWS)='(.*)'$", remove_retired, script)
 
     @staticmethod
     def outcome(done):
@@ -1203,6 +1187,8 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
                     providers.pop(name, None)
             if isinstance(providers, dict):
                 providers.get("claudeAgent", {}).get("config", {}).pop("autoCompactWindow", None)
+                if not providers:
+                    del out["providerInstances"]
         except (ValueError, AttributeError):
             out = done.stdout
         return done.returncode, out, done.stderr
@@ -1229,7 +1215,7 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
             head_body = head[head.index(marker) + 1:]
             base_body = base_script[base_script.index(marker) + 1:]
             # Retired instance ids stay owned only for removing stale settings.
-            expected = RETIRED_LINUX if os_name == "linux" else set()
+            expected = RETIRED_CLAUDE | (RETIRED_LINUX if os_name == "linux" else set())
             self.assertEqual(set(self.owned_ids(head)), set(self.owned_ids(base_script)) | expected, os_name)
             drop_owned = lambda body: re.sub(r"(?m)^OWNED='.*'\n", "", body)
             self.assertEqual(self.without_retired_instances(drop_owned(head_body)), self.without_retired_instances(drop_owned(base_body)), os_name)
@@ -1276,39 +1262,23 @@ for _seat in ("lead", "builder"):  # the seats that drive PRs also keep the revi
     KEEP[_seat] = KEEP[_seat] | {"reviewing-prs", "triaging-automated-review"}
 
 
-def seats_for(profile):
-    return KEEP if profile == "axon-work-computer" else {k: v for k, v in KEEP.items() if k != "planner"}
-
-
-# The roles that can use every tool on personal: their files deny none. The work profile's files keep the denials they had.
-EVERY_TOOL_SEATS = {"lead", "coordinator", "reviewer", "computer"}
+# Only the work computer still gets these files; every other machine has one Claude set-up (.chezmoiignore).
+WORK = "axon-work-computer"
 UNUSED_TOOLS = {"ListAgents", "ReportFindings", "ScheduleWakeup", "Workflow"}
-
-
-def denies_unused(seat, profile):
-    """Whether this seat file denies UNUSED_TOOLS (restated from seats/seats.json)."""
-    return seat != "homelab-chat" and (profile != "personal" or seat not in EVERY_TOOL_SEATS)
 
 
 # What the scout seat file denies on top of the four tools above: the tools that write files or start or change work (restated from .chezmoitemplates/fleet_seat). Bash stays: searching runs through it.
 SCOUT_DENY = ["Edit", "Write", "NotebookEdit", "EnterWorktree", "ExitWorktree", "CronCreate", "CronDelete", "SendMessage", "TaskStop", "DesignSync"]
-# What the work profile's coordinator file denies on top of the four tools above.
+# What the coordinator file denies on top of the four tools above.
 COORDINATOR_DENY = ["AskUserQuestion", "Edit", "Write"]
 
 
-def expected_deny(seat, profile):
+def expected_deny(seat):
     """The exact deny list of a seat file, in its order."""
-    if profile == "personal" and seat in EVERY_TOOL_SEATS:
-        return []
-    deny = ["Artifact"] + (sorted(UNUSED_TOOLS) if denies_unused(seat, profile) else [])
-    if seat == "scout":
-        deny += SCOUT_DENY + (["AskUserQuestion", "PushNotification"] if profile == "personal" else [])
-    if seat == "coordinator":
-        deny += COORDINATOR_DENY
-    return deny
+    return ["Artifact"] + sorted(UNUSED_TOOLS) + {"scout": SCOUT_DENY, "coordinator": COORDINATOR_DENY}.get(seat, [])
 
 
-# What no coordinator file may deny, on either profile.
+# What no seat file may deny.
 COORDINATOR_KEEPS = ["Agent", "Read", "Skill", "mcp__t3-code__request_secret", "mcp__t3-code__task_status", "mcp__t3-code__task_cancel"]
 # Claude Code's bundled skills that every seat file turns off (restated from .chezmoitemplates/fleet_seat). workflow-authoring is off only for the seats that deny the Workflow tool.
 BUNDLED_OFF = {"artifact-design", "artifact-diagramming", "claude-api", "code-review", "dataviz", "fewer-permission-prompts", "init", "keybindings-help", "loop",
@@ -1385,8 +1355,8 @@ class SeatInstanceTest(unittest.TestCase):
     def test_switch_off_text_is_exactly_the_hub_off_settings(self):
         script, home = self.script("darwin", enabled=False)
         out = run_script(script, SETTLED)
-        self.assertEqual(json.loads(out), json.loads(hub_off_settings(home)))
-        self.assertEqual(out.rstrip("\n"), hub_off_settings(home).rstrip("\n"))
+        self.assertEqual(json.loads(out), json.loads(hub_off_settings()))
+        self.assertEqual(out.rstrip("\n"), hub_off_settings().rstrip("\n"))
 
 
 class FizzyGroveTest(unittest.TestCase):
@@ -1411,10 +1381,9 @@ class SeatFilesFirstApplyTest(unittest.TestCase):
     step of script 20 (apply_harness_config.sh skills), then asks chezmoi what is still different."""
 
     def test_a_first_apply_leaves_the_seat_files_clean(self):
-        for profile in ("personal", "axon-work-computer"):
+        for profile in (WORK,):
             env = Env(profile=profile, codex_active=False)
-            if profile == "axon-work-computer":
-                env.cfg.write_text(env.cfg.read_text() + "".join("  %s: %s\n" % kv for kv in WORK_DATA.items()))
+            env.cfg.write_text(env.cfg.read_text() + "".join("  %s: %s\n" % kv for kv in WORK_DATA.items()))
             try:
                 home = env.home
                 for d in (".claude/skills", ".claude/fleet", ".local/share/agent-harness"):
@@ -1426,14 +1395,14 @@ class SeatFilesFirstApplyTest(unittest.TestCase):
                                     ("review-map", home / ".local/share/agent-harness/external-skills/accountable-review/skills")):
                     (root / skill).mkdir(parents=True)
                     (root / skill / "SKILL.md").write_text("---\nname: %s\n---\n" % skill)
-                targets = [str(home / (".claude/fleet/seat-%s.json" % seat)) for seat in seats_for(profile)] + [str(home / ".local/share/agent-harness/canonical"), str(home / ".local/share/agent-harness/external-skills/coordinator")]
+                targets = [str(home / (".claude/fleet/seat-%s.json" % seat)) for seat in KEEP] + [str(home / ".local/share/agent-harness/canonical"), str(home / ".local/share/agent-harness/external-skills/coordinator")]
                 env.chezmoi("apply", "--no-tty", "--exclude", "scripts,externals", *targets)
                 link = subprocess.run(["sh", str(REPO / "dot_local/user_scripts/executable_apply_harness_config.sh"), "skills"],
                                       capture_output=True, text=True, env=dict(os.environ, HOME=str(home)))
                 self.assertEqual(link.returncode, 0, link.stderr)
                 linked = {p.name for p in (home / ".claude/skills").iterdir()}
                 self.assertTrue({"review-map", "model-fit"} <= linked, linked)
-                self.assertEqual(env.chezmoi("status", "--no-tty", *targets[:len(seats_for(profile))]), "", profile)
+                self.assertEqual(env.chezmoi("status", "--no-tty", *targets[:len(KEEP)]), "", profile)
             finally:
                 env.close()
 
@@ -1467,10 +1436,9 @@ class SeatFilesRefreshTest(unittest.TestCase):
 
     @pruned
     def test_the_skill_is_in_every_seat_file_and_a_second_apply_has_nothing_to_do(self):
-        for profile in ("personal", "axon-work-computer"):
+        for profile in (WORK,):
             env = Env(profile=profile, codex_active=False)
-            if profile == "axon-work-computer":
-                env.cfg.write_text(env.cfg.read_text() + "".join("  %s: %s\n" % kv for kv in WORK_DATA.items()))
+            env.cfg.write_text(env.cfg.read_text() + "".join("  %s: %s\n" % kv for kv in WORK_DATA.items()))
             try:
                 seats = self.apply_and_link(env)
                 # without the refresh the files are one skill short: this is the gap, so the test fails if it stops being one
@@ -1490,6 +1458,16 @@ class SeatFilesRefreshTest(unittest.TestCase):
                 self.assertEqual((again.returncode, again.stdout), (0, ""), profile)  # nothing to update: no output
             finally:
                 env.close()
+
+    def test_a_machine_without_seat_files_has_nothing_to_refresh(self):
+        """Run script 21 still calls this on a personal machine, which has no seat file: it succeeds, says nothing and makes no folder."""
+        env = Env(codex_active=False)
+        try:
+            r = self.refresh(env)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+            self.assertFalse((env.home / ".claude").exists())
+        finally:
+            env.close()
 
     def test_it_refuses_to_run_outside_a_chezmoi_script(self):
         r = subprocess.run(["sh", str(REPO / "dot_local/user_scripts/executable_refresh_seat_files.sh")], capture_output=True, text=True,
@@ -1602,16 +1580,16 @@ class SeatFilesRefreshTest(unittest.TestCase):
 
 
 class FleetFilesTest(unittest.TestCase):
-    """~/.claude/fleet/*.json and ~/.claude/agents/reader.md, rendered for both desktop profiles."""
+    """~/.claude/fleet/*.json, rendered for the work computer, and ~/.claude/agents/reader.md."""
 
     def render(self, env, source):
         return json.loads(env.render("dot_claude/fleet/%s.tmpl" % source))
 
     def test_every_seat_file_denies_its_tools_trims_skills_and_keeps_only_its_list(self):
-        for profile in ("personal", "axon-work-computer"):
+        for profile in (WORK,):
             env = fleet_env(profile)
             try:
-                for seat, keep in seats_for(profile).items():
+                for seat, keep in KEEP.items():
                     f = self.render(env, "seat-%s.json" % seat)
                     # the builder seat also carries its Stop hook (tests/stop-running-jobs); the lead's turn-end Stop hook is in the global settings, not here (tests/lead-turn-end); the coordinator seat carries its auto-compact window
                     # every seat file also names its seat in env (COORDINATOR_SEAT)
@@ -1620,42 +1598,28 @@ class FleetFilesTest(unittest.TestCase):
                                      | ({"autoCompactWindow"} if seat == "coordinator" else set()), (profile, seat))
                     if seat == "coordinator":
                         self.assertEqual(f["autoCompactWindow"], 200000, profile)
-                    self.assertEqual(f["permissions"], {"deny": expected_deny(seat, profile)}, (profile, seat))
+                    self.assertEqual(f["permissions"], {"deny": expected_deny(seat)}, (profile, seat))
                     for tool in COORDINATOR_KEEPS:
                         self.assertNotIn(tool, f["permissions"]["deny"], (profile, seat, tool))
                     self.assertIs(f["syncClaudeAiSkills"], False)
                     # bundled skills stay on so the Workflow tool keeps its short text (workflow-authoring carries the reference); every other bundled skill is off
                     self.assertIs(f["disableBundledSkills"], False)
                     self.assertEqual(set(f["skillOverrides"].values()), {"off"})
-                    # a seat that denies the Workflow tool has no use for workflow-authoring, so it is off there; every other seat keeps both
-                    self.assertEqual("workflow-authoring" in f["skillOverrides"], denies_unused(seat, profile), (profile, seat))
-                    # main-inbox is personal only: the work seat files do not name it (.chezmoitemplates/fleet_seat)
-                    canonical = set(CANONICAL) - (set() if profile == "personal" else {"main-inbox"})
-                    self.assertEqual(set(f["skillOverrides"]), ((set(INSTALLED) | canonical | FROM_SOURCE) - keep) | BUNDLED_OFF | ({"workflow-authoring"} if denies_unused(seat, profile) else set()), (profile, seat))
+                    # a seat that denies the Workflow tool has no use for workflow-authoring, so it is off there
+                    # main-inbox is personal only: the seat files do not name it (.chezmoitemplates/fleet_seat)
+                    canonical = set(CANONICAL) - {"main-inbox"}
+                    self.assertEqual(set(f["skillOverrides"]), ((set(INSTALLED) | canonical | FROM_SOURCE) - keep) | BUNDLED_OFF | {"workflow-authoring"}, (profile, seat))
                     self.assertNotIn("synced", f["skillOverrides"])
-            finally:
-                env.close()
-
-    @pruned
-    def test_main_inbox_is_listed_off_in_every_personal_seat_file_and_absent_from_the_work_seat_files(self):
-        # main-inbox is the personal Main inbox skill (canonical/skills/main-inbox). Every personal seat file lists it off, since no seat keeps it;
-        # the work profile's seat files do not name it at all, so the work profile's files do not change for this skill.
-        for profile in ("personal", "axon-work-computer"):
-            env = fleet_env(profile)
-            try:
-                for seat in sorted(seats_for(profile)):
-                    f = self.render(env, "seat-%s.json" % seat)
-                    self.assertEqual(f["skillOverrides"].get("main-inbox"), "off" if profile == "personal" else None, (profile, seat))
             finally:
                 env.close()
 
     @pruned
     def test_every_seat_file_names_its_seat_in_env_and_only_there(self):
         # The coordinator repo's rules hook reads COORDINATOR_SEAT (Claude Code puts a settings `env` into the session's process environment) instead of asking T3 which seat the thread is.
-        for profile in ("personal", "axon-work-computer"):
+        for profile in (WORK,):
             env = fleet_env(profile)
             try:
-                for seat in sorted(seats_for(profile)) + ["homelab-chat"]:
+                for seat in sorted(KEEP) + ["homelab-chat"]:
                     f = self.render(env, "seat-%s.json" % seat)
                     self.assertEqual(f["env"], {"COORDINATOR_SEAT": seat}, (profile, seat))
             finally:
@@ -1679,7 +1643,7 @@ class FleetFilesTest(unittest.TestCase):
                 data["seats"][seat]["skills"]["keep"] += skills
             return '{{ define "fleet_seat_clash" }}' + text.replace(include, "`" + json.dumps(data) + "`") + "{{ end }}"
 
-        env = fleet_env("personal")
+        env = fleet_env(WORK)
         try:
             call = '{{ template "fleet_seat_clash" (dict "seat" "%s" "ctx" .) }}'
             define = with_keep(builder=["loop"])
@@ -1688,22 +1652,21 @@ class FleetFilesTest(unittest.TestCase):
             self.assertIn('seat builder keeps "loop"', str(raised.exception))
             # the same copy renders for a seat that does not keep "loop": the failure is the clash, not the copy
             self.assertEqual(set(json.loads(env.chezmoi("execute-template", stdin=define + call % "reviewer"))["skillOverrides"]) >= BUNDLED_OFF, True)
-            # workflow-authoring is off for every seat that denies the Workflow tool, so the refusal covers the builder and the scout (and not the lead or the homelab chat seat, which have the tool and the skill listed)
+            # workflow-authoring is off for every seat that denies the Workflow tool, so the refusal covers the builder, the scout and the lead (and not the homelab chat seat, which has the tool and the skill listed)
             wfdef = with_keep(**{"builder": ["workflow-authoring"], "scout": ["workflow-authoring"], "lead": ["workflow-authoring"], "homelab-chat": ["workflow-authoring"]})
-            for seat in ("builder", "scout"):
+            for seat in ("builder", "scout", "lead"):
                 with self.assertRaises(AssertionError) as raised:
                     env.chezmoi("execute-template", stdin=wfdef + call % seat)
                 self.assertIn('seat %s keeps "workflow-authoring"' % seat, str(raised.exception))
-            for seat in ("lead", "homelab-chat"):
-                rendered = json.loads(env.chezmoi("execute-template", stdin=wfdef + call % seat))
-                self.assertNotIn("workflow-authoring", rendered["skillOverrides"], seat)
+            rendered = json.loads(env.chezmoi("execute-template", stdin=wfdef + call % "homelab-chat"))
+            self.assertNotIn("workflow-authoring", rendered["skillOverrides"])
         finally:
             env.close()
 
     def test_the_first_apply_of_a_new_skill_already_leaves_the_seat_files_final(self):
         """Chezmoi writes ~/.claude/fleet before apply_harness_config.sh links the canonical skills into ~/.claude/skills. After both, the seat files must equal a fresh render
         (the work Mac's 2026-11-13 apply left seat files without the "off" of two skills it had just linked, and `chezmoi diff` kept showing them)."""
-        for profile in ("personal", "axon-work-computer"):
+        for profile in (WORK,):
             env = fleet_env(profile)
             try:
                 skills = env.home / ".claude/skills"
@@ -1721,25 +1684,22 @@ class FleetFilesTest(unittest.TestCase):
             finally:
                 env.close()
 
-    def test_the_mcp_file_has_hindsight_and_shartifacts_and_plane_on_personal(self):
-        for profile, bank, origin in (("personal", "cartwmic", "personal"), ("axon-work-computer", "work", "work")):
-            env = fleet_env(profile)
-            try:
-                servers = self.render(env, "mcp.json")["mcpServers"]
-                self.assertEqual(set(servers), {"hindsight", "shartifacts"} | ({"plane"} if profile == "personal" else set()), profile)
-                self.assertTrue(servers["hindsight"]["url"].endswith("/mcp/%s/" % bank))
-                self.assertEqual(servers["shartifacts"]["headers"], {"X-Origin": origin, "X-Thread": "${T3CODE_THREAD_ID:-}"})
-            finally:
-                env.close()
+    def test_the_mcp_file_has_hindsight_and_shartifacts(self):
+        env = fleet_env(WORK)
+        try:
+            servers = self.render(env, "mcp.json")["mcpServers"]
+            self.assertEqual(set(servers), {"hindsight", "shartifacts"})
+            self.assertTrue(servers["hindsight"]["url"].endswith("/mcp/work/"))
+            self.assertEqual(servers["shartifacts"]["headers"], {"X-Origin": "work", "X-Thread": "${T3CODE_THREAD_ID:-}"})
+        finally:
+            env.close()
 
-    def test_fleet_files_and_reader_deploy_on_both_profiles(self):
-        for profile in ("personal", "axon-work-computer"):
-            want = {".claude/agents/reader.md", ".claude/fleet/mcp.json",
-                    *(".claude/fleet/seat-%s.json" % s for s in seats_for(profile)),
-                    ".claude/fleet/worker/CLAUDE.md", ".local/share/agent-harness/canonical/skills/hindsight-memory/SKILL.md"}
+    def test_the_fleet_files_deploy_on_the_work_computer_only_and_the_reader_everywhere(self):
+        fleet = {".claude/fleet/%s.json" % f for f in ("mcp", "mcp-computer", "mcp-homelab-chat", "mcp-scout", "seat-homelab-chat", *("seat-" + s for s in KEEP))} | {".claude/fleet/worker/CLAUDE.md"}
+        for profile, want in (("personal", set()), (WORK, fleet)):
             managed = set(fleet_chezmoi(profile, "managed", "--include=files").split())
-            self.assertTrue(want <= managed, profile)
-            self.assertEqual(".claude/fleet/seat-planner.json" in managed, profile == "axon-work-computer")
+            self.assertEqual({m for m in managed if m.startswith(".claude/fleet")}, want, profile)
+            self.assertTrue({".claude/agents/reader.md", ".local/share/agent-harness/canonical/skills/hindsight-memory/SKILL.md"} <= managed, profile)
 
     def test_reader_is_a_haiku_read_only_helper(self):
         text = (REPO / "dot_claude/agents/reader.md").read_text()
@@ -1773,12 +1733,11 @@ class WorkerInstructionsTest(unittest.TestCase):
 
     def test_the_worker_file_is_the_full_file_minus_exactly_the_guide(self):
         guide = self.GUIDE.read_text()
-        for profile in ("personal", "axon-work-computer"):
-            full, worker = self.full_file(profile), self.worker_file(profile)
-            self.assertEqual(full.count(guide), 1, profile)
-            self.assertEqual(full.replace(guide, "", 1), worker, profile)
-            self.assertNotIn("Memory: `hindsight` MCP server", worker)
-            self.assertIn("## Working style", worker)  # the rest of the instructions is still there
+        full, worker = self.full_file(WORK), self.worker_file(WORK)
+        self.assertEqual(full.count(guide), 1)
+        self.assertEqual(full.replace(guide, "", 1), worker)
+        self.assertNotIn("Memory: `hindsight` MCP server", worker)
+        self.assertIn("## Working style", worker)  # the rest of the instructions is still there
 
     def test_the_default_file_still_carries_the_guide_and_matches_the_other_harnesses(self):
         guide = self.GUIDE.read_text()
@@ -1812,7 +1771,7 @@ class WorkerInstructionsTest(unittest.TestCase):
         for seat, keep in KEEP.items():
             self.assertIn("hindsight-memory", keep, seat)
         policy = json.loads((REPO / "dot_local/share/agent-harness/seats/seats.json").read_text())
-        for seat in seats_for("personal"):
+        for seat in set(KEEP) - {"planner"}:
             self.assertIn("hindsight-memory", policy["seats"][seat]["skills"]["keep"], seat)
         self.assertNotIn("hindsight-memory", policy["seats"]["homelab-chat"]["skills"]["keep"])  # its hook denies the Skill tool
         self.assertEqual(list((REPO / "dot_claude/fleet/worker").rglob("hindsight-memory")), [])  # the old worker-only copy is gone
@@ -1826,11 +1785,6 @@ class WorkerInstructionsTest(unittest.TestCase):
     def test_the_old_worker_skill_is_removed_from_hosts(self):
         listed = {l.strip() for l in (REPO / ".chezmoiremove").read_text().splitlines() if l.strip() and not l.lstrip().startswith("#")}
         self.assertIn(".claude/fleet/worker/.claude/skills/hindsight-memory", listed)
-
-    def test_the_worker_files_deploy_on_both_profiles(self):
-        for profile in ("personal", "axon-work-computer"):
-            managed = set(fleet_chezmoi(profile, "managed", "--include=files").split())
-            self.assertTrue({".claude/fleet/worker/CLAUDE.md", ".local/share/agent-harness/canonical/skills/hindsight-memory/SKILL.md"} <= managed, profile)
 
 
 class HindsightSkillLinkTest(unittest.TestCase):
@@ -1938,7 +1892,7 @@ class HindsightSkillLinkTest(unittest.TestCase):
             self.assertNotEqual(hash_line(base, "personal"), work)  # the personal render lists it
 
 
-# --- the homelab chat seat: instance, settings file, MCP file, and the hook command's fail-closed shape (the hook's own rules are tests/homelab-chat) ---
+# --- the homelab chat settings file: the hook command's fail-closed shape (the hook's own rules are tests/homelab-chat) ---
 
 HOOK_SCRIPT = REPO / "dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py"
 def bash_call(command):
@@ -1950,46 +1904,7 @@ DENIED_CALL = {"hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input
 
 
 class HomelabChatSeatTest(unittest.TestCase):
-    """seat-homelab-chat: one instance on personal Linux only, a settings file whose hook command denies when anything is wrong, an MCP file with hindsight only."""
-
-    def instance(self, os_name):
-        script, home = LinuxSettingsTest().render(os_name)
-        return json.loads(run_script(script, FIXTURE))["providerInstances"], home, script
-
-    def test_the_instance_is_written_on_personal_linux_exactly(self):
-        inst, home, script = self.instance("linux")
-        fleet = "%s/.claude/fleet" % home
-        self.assertEqual(inst[HOMELAB_CHAT], {
-            "config": {"autoCompactWindow": "200000",
-                       "launchArgs": "--settings %s/seat-homelab-chat.json --strict-mcp-config --mcp-config %s/mcp-homelab-chat.json" % (fleet, fleet)},
-            "displayName": "Claude (homelab-chat)", "driver": "claudeAgent", "enabled": True,
-            "environment": [{"name": "CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "sensitive": False, "value": "1"}, FIZZY]})
-        self.assertIn(HOMELAB_CHAT, json.loads(script.split("OWNED='")[1].split("'")[0]))
-
-    def pod_render(self):
-        """The settings script as the agent host pod renders it: personal Linux with `container.enabled` true."""
-        env = Env(codex_active=False)
-        try:
-            env.cfg.write_text(env.cfg.read_text() + "  container:\n    enabled: true\n")
-            data = json.dumps({"chezmoi": {"os": "linux"}})
-            script = env.chezmoi("execute-template", "--override-data", data, stdin=(REPO / "dot_t3/private_userdata/modify_private_settings.json.tmpl").read_text())
-            return script, str(env.home)
-        finally:
-            env.close()
-
-    def test_the_pod_in_container_mode_gets_the_same_instance_and_still_no_pi(self):
-        # The pod's T3 hosts the #homelab lead, and nothing else writes its instance: the homelab kit cannot be the only place (dotfiles#719 finding).
-        script, home = self.pod_render()
-        out = json.loads(run_script(script, "{}"))["providerInstances"]
-        _, _, linux_script = self.instance("linux")
-        outside = json.loads(run_script(linux_script, FIXTURE))["providerInstances"][HOMELAB_CHAT]
-        fleet = "%s/.claude/fleet" % home
-        self.assertEqual(out[HOMELAB_CHAT]["config"]["launchArgs"], "--settings %s/seat-homelab-chat.json --strict-mcp-config --mcp-config %s/mcp-homelab-chat.json" % (fleet, fleet))
-        self.assertEqual({k: v for k, v in out[HOMELAB_CHAT].items() if k != "config"}, {k: v for k, v in outside.items() if k != "config"})
-        self.assertEqual(out[HOMELAB_CHAT]["config"]["autoCompactWindow"], "200000")
-        self.assertIn(HOMELAB_CHAT, json.loads(script.split("OWNED='")[1].split("'")[0]))
-        self.assertFalse({"pi", "pi-lead"} & set(out), "Pi is not in the pod's tool set")
-        self.assertEqual([k for k in out if k.startswith("seat-")], ["seat-scout", HOMELAB_CHAT])
+    """seat-homelab-chat.json (the work computer's copy): its hook command denies when anything is wrong."""
 
     def run_hook_command(self, command, payload, path=None, home=None):
         r = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload), capture_output=True, text=True, timeout=30,
@@ -1999,7 +1914,7 @@ class HomelabChatSeatTest(unittest.TestCase):
     @pruned
     def test_the_hook_command_denies_when_the_script_python_or_the_input_is_wrong(self):
         """In Claude Code only exit 2 blocks a tool call. The command from the rendered seat file must exit 2 whenever it cannot say yes."""
-        env = fleet_env("personal")
+        env = fleet_env(WORK)
         try:
             command = json.loads(env.render("dot_claude/fleet/seat-homelab-chat.json.tmpl"))["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
             home = env.home
@@ -2027,30 +1942,25 @@ class HomelabChatSeatTest(unittest.TestCase):
 
 
 class RetiredInstancesTest(unittest.TestCase):
-    def test_fresh_mac_with_hub_off_adds_only_scout(self):
-        script = render_template(REPO, "modify_private_settings.json.tmpl", os_name="darwin")
-        self.assertEqual(set(json.loads(run_modify(script, "{}"))["providerInstances"]), {"seat-scout"})
-
-    def test_scheduled_scout_loads_the_write_lock(self):
-        env = Env("personal", enabled=False)
-        self.addCleanup(env.close)
-        seed = json.loads(env.chezmoi("cat", str(env.home / ".config/agent-harness/seat-models.json")))
-        script = env.render("dot_t3/private_userdata/modify_private_settings.json.tmpl")
-        providers = json.loads(run_script(script, FIXTURE))["providerInstances"]
-        instance = providers[seed["scout"]["instanceId"]]
-        args = shlex.split(instance["config"].get("launchArgs", ""))
-        self.assertIn("--settings", args)
-        settings = json.loads(env.chezmoi("cat", args[args.index("--settings") + 1]))
-        self.assertEqual(settings["permissions"]["deny"], expected_deny("scout", "personal"))
-
-    def test_scout_matches_main_on_desktops_and_in_the_container(self):
-        base = WorkModeTest.merge_base_source(self)
+    def test_example_6_the_settings_show_one_claude_set_up(self):
+        """"You open T3's settings and see one Claude set-up": the settings of a machine that still has all nine, after the script ran."""
         for os_name, container in (("linux", False), ("linux", True), ("darwin", False)):
             with self.subTest(os=os_name, container=container):
-                def scout(source):
-                    script = render_template(source, "modify_private_settings.json.tmpl", os_name=os_name, container=container)
-                    return json.loads(run_modify(script, FIXTURE))["providerInstances"]["seat-scout"]
-                self.assertEqual(scout(REPO), scout(base))
+                script = render_template(REPO, "modify_private_settings.json.tmpl", os_name=os_name, container=container)
+                data = json.loads(FIXTURE)
+                data["providerInstances"].update({key: {"driver": "claudeAgent", "enabled": True} for key in RETIRED_CLAUDE})
+                providers = json.loads(run_modify(script, json.dumps(data)))["providerInstances"]
+                self.assertEqual([key for key, value in providers.items() if value["driver"] == "claudeAgent"], ["claudeAgent"])
+
+    def test_a_fresh_pod_gets_the_shared_set_up_with_its_window_and_a_present_one_keeps_its_fields(self):
+        script = render_template(REPO, "modify_private_settings.json.tmpl", container=True)
+        new = {"driver": "claudeAgent", "enabled": True}
+        for text, base in (("", new), ("{}", new), ('{"providerInstances": {}}', new), ('{"providerInstances": {"codex": {"driver": "codex"}}}', new),
+                           (json.dumps({"providerInstances": {"claudeAgent": {**new, "enabled": False, "mine": 1}}}), {**new, "enabled": False, "mine": 1})):
+            with self.subTest(settings=text):
+                got = json.loads(run_modify(script, text))["providerInstances"]["claudeAgent"]
+                self.assertEqual(got.pop("config"), {"autoCompactWindow": "200000"})
+                self.assertEqual({k: v for k, v in got.items() if k not in ("displayName", "environment")}, base)
 
     def test_upgrade_removes_only_retired_providers_and_preferences(self):
         for os_name, container in (("linux", False), ("linux", True), ("darwin", False)):
@@ -2068,7 +1978,6 @@ class RetiredInstancesTest(unittest.TestCase):
                 upgraded = run_modify(settings, json.dumps(data))
                 self.assertEqual(json.loads(upgraded), json.loads(clean))
                 providers = json.loads(upgraded)["providerInstances"]
-                self.assertIn("seat-scout", providers)
                 self.assertFalse(retired.intersection(providers))
                 self.assertTrue(foreign.issubset(providers))
                 self.assertEqual(run_modify(settings, upgraded), upgraded)
@@ -2080,12 +1989,10 @@ class RetiredInstancesTest(unittest.TestCase):
                 self.assertEqual(run_modify(client, upgraded), upgraded)
                 self.assertEqual(json.loads(run_modify(client, json.dumps({"providerModelPreferences": old}))), {})
 
-    def test_seed_uses_the_default_providers_except_for_coordinator_and_scout(self):
+    def test_seed_uses_the_default_providers(self):
         seed = json.loads((REPO / "dot_config/private_agent-harness/create_seat-models.json").read_text())
-        self.assertEqual(seed["coordinator"]["instanceId"], "coordinator")
         self.assertEqual(seed["main"]["instanceId"], "antigravity")
-        self.assertEqual(seed["scout"]["instanceId"], "seat-scout")
-        for seat in ("lead", "builder", "computer"):
+        for seat in ("coordinator", "lead", "builder", "computer", "scout"):
             self.assertEqual(seed[seat]["instanceId"], "claudeAgent")
         self.assertEqual({r["name"]: r["instanceId"] for r in seed["reviewers"]},
                          {"opus": "claudeAgent", "neon": "antigravity"})

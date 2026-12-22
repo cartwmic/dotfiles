@@ -2,7 +2,7 @@
 
 - dot_claude/modify_settings.json.tmpl installs one Stop group running hooks/lead_turn_end.py in the user-level settings.json, which every T3 provider instance reads (the
   default `claudeAgent` instance has no seat file). It is rendered per profile and run over settings text, as chezmoi runs it.
-- No seat file registers the hook, so a thread on seat-lead gets the user-level group only.
+- No seat file registers the hook, so the work computer's lead gets the user-level group only.
 - lead_turn_end.py makes no call and writes nothing for the sessions that name themselves as something else in COORDINATOR_SEAT.
 Skipped where chezmoi is not installed (the rendering tests only).
 
@@ -87,9 +87,9 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout)
 
-    def render_seat(self, seat, profile):
+    def render_seat(self, seat):
         cfg = self.root / "seat.yaml"
-        cfg.write_text(json.dumps({"data": {"profile": profile}}))
+        cfg.write_text(json.dumps({"data": {"profile": "axon-work-computer"}}))
         text = (ROOT / f"dot_claude/fleet/seat-{seat}.json.tmpl").read_text()
         source = ROOT if os.environ.get("CI_OLD_SUITE") == "1" else source_slice.source_for(text)
         done = subprocess.run(["chezmoi", "--source", str(source), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
@@ -129,13 +129,12 @@ class RenderTest(unittest.TestCase):
         self.assertEqual([g for g in kept["hooks"]["Stop"] if "bin/agent-check" not in json.dumps(g) and "stop_running_jobs.py" not in json.dumps(g)], [USER_STOP])  # only our group goes (the other two have their own tests)
 
     def test_no_seat_file_registers_the_lead_stop(self):
-        for profile, _, _ in PROFILES:
-            for seat in SEATS + (("planner",) if profile == "axon-work-computer" else ()):
-                with self.subTest(profile=profile, seat=seat):
-                    rendered = self.render_seat(seat, profile)
-                    self.assertNotIn(MARK, json.dumps(rendered))
-                    if seat == "lead":
-                        self.assertNotIn("hooks", rendered)
+        for seat in (*SEATS, "planner"):
+            with self.subTest(seat=seat):
+                rendered = self.render_seat(seat)
+                self.assertNotIn(MARK, json.dumps(rendered))
+                if seat == "lead":
+                    self.assertNotIn("hooks", rendered)
 
     def test_the_group_command_passes_exit_2_through_and_fails_open(self):
         script = self.script("personal", {"instances": {"coordinator": {"repo": str(self.root / "git/coordinator")}}})   # named on purpose: the personal desktop installs none by default

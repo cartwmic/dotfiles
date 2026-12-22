@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The `plane` MCP server reaches every personal harness and no work, termux or container one (owner decision, Phase 3 Slice 2: the three scoped fleet seats stay as they are).
+"""The `plane` MCP server reaches every personal harness and no work, termux or container one (owner decision, Phase 3 Slice 2: the work computer's seat files stay as they are).
 
 `plane` is a server KEY here, never a substring: a comment or `airplane` must not count. The files are the real ones: chezmoi renders the canonical
 server list (`servers.json.tmpl`) and the fleet files, and the real `apply_harness_config.sh` writes Codex's config.toml, Cursor's mcp.json and
@@ -111,21 +111,11 @@ class PlaneOnPersonalOnly(unittest.TestCase):
         self.assertIn("plane", apply.servers())
         self.assertTrue(apply.servers()["plane"]["command"].endswith("/.local/bin/plane-mcp"))
 
-    def test_the_default_fleet_mcp_file_has_plane_on_personal_and_nowhere_else(self):
-        tmpl = FLEET / "mcp.json.tmpl"
-        self.assertEqual(server_keys(tmpl, "personal"), {"hindsight", "shartifacts", "plane"})
-        self.assertEqual(server_keys(tmpl, "axon-work-computer"), {"hindsight", "shartifacts"})
-        self.assertEqual(server_keys(tmpl, "termux"), {"hindsight", "shartifacts"})
-        self.assertNotIn("plane", server_keys(tmpl, "personal", container=True))
-
-    def test_the_three_scoped_fleet_files_stay_exactly_as_decided_and_never_carry_plane(self):
-        expected = {"mcp-computer.json.tmpl": {"hindsight", "shartifacts", "browse"}, "mcp-homelab-chat.json.tmpl": {"hindsight"}, "mcp-scout.json.tmpl": set()}
+    def test_the_work_computers_seat_files_stay_exactly_as_decided_and_never_carry_plane(self):
+        expected = {"mcp.json.tmpl": {"hindsight", "shartifacts"}, "mcp-computer.json.tmpl": {"hindsight", "shartifacts", "browse"}, "mcp-homelab-chat.json.tmpl": {"hindsight"}, "mcp-scout.json.tmpl": set()}
         for name, want in expected.items():
-            for profile in ("personal", "axon-work-computer"):
-                with self.subTest(file=name, profile=profile):
-                    keys = server_keys(FLEET / name, profile, os_name="linux")
-                    self.assertEqual(keys, want)
-                    self.assertNotIn("plane", keys)
+            with self.subTest(file=name):
+                self.assertEqual(server_keys(FLEET / name, "axon-work-computer", os_name="linux"), want)
 
 
 if __name__ == "__main__":

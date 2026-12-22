@@ -9,7 +9,7 @@
     "pendingRequestCount": 0,
     "blockedOnThreadWait": false,
     "pendingBackgroundTasks": [],
-    "providerInstanceId": "seat-scout",
+    "providerInstanceId": "claudeAgent",
     "model": "claude-haiku-5-5"
   },
   "messages": [

@@ -76,7 +76,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/claude-compat/` | Manual proofs that the Pi Claude-compat extension loads and observes a session. |
 | `tests/codex-merge/` | apply_harness_config.sh codex keeps what the Codex app wrote inside the harness markers. |
 | `tests/comment-sync/` | PR comment reader and acknowledgment, artifact gate adapters and hook migration. |
-| `tests/computer-use-seat/` | The Computer use seat's T3 instance (`seat-computer`), its seat file and its MCP file. |
+| `tests/computer-use-seat/` | The work computer's settings and MCP file for its Computer use seat. |
 | `tests/config-show/` | `config-show`: parses each config format and masks every value; nothing from the file leaks into an error. |
 | `tests/container-mode/` | Container mode (the agent host pod): which paths and tools are in the pod. |
 | `tests/coordinator-helper-gate/` | Render dot_pi/private_agent/extensions/coordinator-helper-gate/config.json.tmpl for both desktop profiles with the real chezmoi. |

@@ -90,6 +90,7 @@ class RouteTest(unittest.TestCase):
         cli.validate(table, policy)
         for instance in ("seat-planner", "seat-builder_small", "seat-lead-codex", "seat-builder-codex",
                          "seat-lead", "seat-builder", "seat-computer", "seat-reviewer",
+                         "coordinator", "seat-scout", "seat-homelab-chat", "claude-judge",
                          "agy-seat-lead", "pi-seat-scout", "codex-seat-builder", "cursor-seat-computer"):
             with self.subTest(instance=instance):
                 table["builder"]["instanceId"] = instance
@@ -180,7 +181,7 @@ class CommandTest(ScratchFile):
         self.assertEqual(lines[0].split(), ["seat", "model", "effort", "instance", "harness"])
         self.assertEqual(len(lines), 1 + len(SEATS) + 2)
         rows = {line.split()[0]: line.split() for line in lines[1:]}
-        self.assertEqual(rows["coordinator"], ["coordinator", "claude-opus-5-5", "medium", "coordinator", "claude-code"])
+        self.assertEqual(rows["coordinator"], ["coordinator", "claude-opus-5-5", "medium", "claudeAgent", "claude-code"])
         self.assertEqual(rows["main"], ["main", "gemini-4-neon", "medium", "antigravity", "antigravity"])
         self.assertEqual(rows["reviewers.neon"], ["reviewers.neon", "gemini-4-neon", "medium", "antigravity", "antigravity"])
 
@@ -198,7 +199,7 @@ class CommandTest(ScratchFile):
     def test_get_prints_key_value_lines_and_json_prints_the_files_own_object(self):
         r = run_cli(["get", "coordinator"], self.file)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.splitlines(), ["model=claude-opus-5-5", "effort=medium", "instance=coordinator", "harness=claude-code",
+        self.assertEqual(r.stdout.splitlines(), ["model=claude-opus-5-5", "effort=medium", "instance=claudeAgent", "harness=claude-code",
                                                  "label=Opus 5.5 medium (via Claude Code)"])
         r = run_cli(["get", "coordinator", "--json"], self.file)
         self.assertEqual(r.returncode, 0, r.stderr)

@@ -50,7 +50,7 @@ CODEX_VERSION = "9.9.9"
 BINARY = "%s/.t3/tools/codex/%s/bin/codex" % (HOME, CODEX_VERSION)
 ORIGINAL_CODEX = {"driver": "codex", "enabled": True, "config": {"setupMode": "managed"}}
 HUB_CODEX = {"driver": "codex", "enabled": True, "config": {"setupMode": "existing", "binaryPath": BINARY}}
-NAMES = {"claudeAgent": "Claude", "coordinator": "Claude (coordinator)", "codex": "Codex"}
+NAMES = {"claudeAgent": "Claude", "codex": "Codex"}
 KEY_REF = hard_coded(T3, r"KEY_REF='(op://[^']+)'")
 assert re.fullmatch(r"op://[\w-]+/[\w-]+/management", KEY_REF), "the template's management key reference changed shape"
 CODEX_REF = hard_coded(CODEX, r'args = \["(op://[^"]+)"\]')
@@ -347,8 +347,7 @@ class T3Test(unittest.TestCase):
         self.assertEqual(after["codex"], {"driver": "codex", "enabled": True, "displayName": "Codex",
                                           "config": {"setupMode": "existing", "binaryPath": "%s/.t3/tools/codex/%s/bin/codex" % (HOME_DIR, CODEX_VERSION)}})
         self.assertEqual(list(after), list(before))  # same ids in the same order
-        for untouched in ("claudeAgent", "coordinator"):  # only the name changes
-            self.assertEqual({k: v for k, v in after[untouched].items() if k != "displayName"}, before[untouched])
+        self.assertEqual({k: v for k, v in after["claudeAgent"].items() if k != "displayName"}, before["claudeAgent"])  # only the name changes
         self.assertEqual({k: v for k, v in json.loads(out).items() if k not in ("providerInstances", "secretProviders", "usageLimitSources")},
                          {k: v for k, v in json.loads(FIXTURE).items() if k != "providerInstances"})
         self.assertEqual(self.modify("on_t3hub_off", out), out)  # idempotent
@@ -406,7 +405,6 @@ class T3Test(unittest.TestCase):
         edited["providerInstances"]["claudeAgent"]["displayName"] = "mine"
         kept = self.instances(self.modify("off_t3hub_off", json.dumps(edited, indent=2)))
         self.assertEqual(kept["claudeAgent"]["displayName"], "mine")
-        self.assertNotIn("displayName", kept["coordinator"])
         self.assertNotIn("displayName", kept["codex"])
 
     def test_usage_source_on_off_and_idempotent(self):
@@ -545,20 +543,14 @@ class ApplyPathTest(unittest.TestCase):
         self.apply(*self.targets())
         baseline = self.read()  # what an apply leaves with the hub off: the other keys these scripts own are added here
         settled = json.loads(FIXTURE)  # plus the "Auto-compact after" values and idleCompaction the script sets (tests/t3-hub covers them)
-        for i, w in (("claudeAgent", "200000"), ("coordinator", "200000")):
-            settled["providerInstances"][i]["config"] = {**settled["providerInstances"][i].get("config", {}), "autoCompactWindow": w}
-            settled["providerInstances"][i]["environment"] = [{"name": "CLAUDE_CODE_FIZZY_GROVE", "sensitive": False, "value": "1"}]  # tests/t3-hub covers it
+        settled["providerInstances"]["claudeAgent"]["config"] = {"autoCompactWindow": "200000"}
+        settled["providerInstances"]["claudeAgent"]["environment"] = [{"name": "CLAUDE_CODE_FIZZY_GROVE", "sensitive": False, "value": "1"}]  # tests/t3-hub covers it
         settled["idleCompaction"] = "beforeCacheExpires"
         settled["worktreesDirectory"] = "/Volumes/Workshop/macbook/t3-worktrees" if sys.platform == "darwin" else "%s/t3-worktrees" % self.home
         settled["workflowsEnabled"] = True  # the personal merge turns T3's workflows switch on (tests/t3-hub covers it)
-        # The scout runs on both desktops. Linux also adds Pi, chat and the judge.
         no_seats = json.loads(baseline[".t3/userdata/settings.json"])
-        added = ["seat-scout"]
         if sys.platform == "linux":
-            added.extend(["pi", "seat-homelab-chat", "claude-judge"])
-        for sid in added:
-            self.assertIn(sid, no_seats["providerInstances"])
-            del no_seats["providerInstances"][sid]
+            del no_seats["providerInstances"]["pi"]
         self.assertEqual(json.dumps(no_seats, indent=2, ensure_ascii=False), json.dumps(settled, indent=2, ensure_ascii=False))
         self.assertEqual(baseline[".codex/config.toml"], self.CODEX_BASE)
         self.set_switch(True)
@@ -572,9 +564,9 @@ class ApplyPathTest(unittest.TestCase):
         t3 = json.loads((self.home / ".t3/userdata/settings.json").read_text())["providerInstances"]
         self.assertEqual(t3["codex"], {"driver": "codex", "enabled": True, "displayName": "Codex", "config": {
             "setupMode": "existing", "binaryPath": "%s/.t3/tools/codex/%s/bin/codex" % (self.home, CODEX_VERSION)}})
-        t3 = {k: v for k, v in t3.items() if not k.startswith("seat-") and k not in ("pi", "claude-judge")}  # pi and claude-judge: Linux only
+        t3.pop("pi", None)  # Linux only
         self.assertEqual({k: v["displayName"] for k, v in t3.items()}, NAMES)
-        self.assertEqual(list(t3), ["codex", "claudeAgent", "coordinator"])
+        self.assertEqual(list(t3), ["codex", "claudeAgent"])
         top = json.loads((self.home / ".t3/userdata/settings.json").read_text())
         self.assertEqual(top["usageLimitSources"], {"cliproxy-hub": USAGE})
         self.assertNotIn("secretProviders", top)

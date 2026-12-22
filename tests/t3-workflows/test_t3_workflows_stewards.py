@@ -1116,7 +1116,7 @@ class SeatModelsFile(unittest.TestCase):
 
     def test_seats_follow_the_seat_table(self):
         m = self.models
-        self.assertEqual((m["coordinator"]["instanceId"], m["coordinator"]["model"], m["coordinator"]["options"]), ("coordinator", "claude-opus-5-5", [{"id": "effort", "value": "medium"}]))
+        self.assertEqual((m["coordinator"]["instanceId"], m["coordinator"]["model"], m["coordinator"]["options"]), ("claudeAgent", "claude-opus-5-5", [{"id": "effort", "value": "medium"}]))
         self.assertNotIn("planner", m)
         self.assertEqual((m["lead"]["model"], m["lead"]["options"]), ("claude-sonnet-5-5", [{"id": "effort", "value": "high"}]))
         for seat in ("builder", "scout"):
@@ -1155,7 +1155,7 @@ console.log(JSON.stringify({ summary: run.result.summary }));
 class T3WorkflowsTests(unittest.TestCase):
     def test_a_read_only_job_runs_only_in_an_app_with_the_check(self):
         """It dispatches on Antigravity and refuses Pi and Codex, where hooks/caller_limits.py does not run."""
-        run_harness("steward-scout-dispatch", STEWARD_SCOUT_DISPATCH, extra=("seat-scout",))
+        run_harness("steward-scout-dispatch", STEWARD_SCOUT_DISPATCH, extra=("claudeAgent",))
         for instance in ("antigravity", "pi", "codex"):
             with self.subTest(instance=instance), tempfile.TemporaryDirectory() as td:
                 models = json.loads(MODELS.read_text(encoding="utf-8"))
@@ -1169,7 +1169,7 @@ class T3WorkflowsTests(unittest.TestCase):
                     self.assertIn("nothing keeps a read-only job read-only", refused["summary"])
 
     def test_retired_instances_stop_the_steward_before_dispatch(self):
-        for instance in ("seat-reviewer", "agy-seat-scout", "pi-seat-scout", "seat-builder-codex"):
+        for instance in ("seat-reviewer", "seat-scout", "agy-seat-scout", "pi-seat-scout", "seat-builder-codex"):
             with self.subTest(instance=instance), tempfile.TemporaryDirectory() as td:
                 models = json.loads(MODELS.read_text(encoding="utf-8"))
                 models["scout"]["instanceId"] = instance

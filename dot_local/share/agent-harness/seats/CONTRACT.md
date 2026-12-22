@@ -41,71 +41,56 @@ and `SEAT_MODELS_LOG` to isolate all three files.
 
 ## Harness settings
 
-The personal seed uses the harness default for leads, builders, reviewers
-and computer use. Claude Code uses `claudeAgent`. Main and the Neon reviewer
-use `antigravity`. The coordinator uses `coordinator`. The seed points scout
-at `seat-scout`, which loads the tool restrictions in
-`~/.claude/fleet/seat-scout.json`. An existing scout row may use another
-harness. Those jobs do not load the Claude file or its restrictions.
-Homelab chat keeps its own instance, tool allowlist and memory-only server
-list on personal Linux, including containers.
-Both model readers check model and effort against `seats.json` under
-`harnesses` and reject retired instance IDs in any active row.
+On a personal machine every Claude row names `claudeAgent`, the one Claude
+set-up in T3. Both model readers check model and effort against `seats.json`
+under `harnesses` and refuse a row that names a removed set-up.
+What a session may do depends on the thread that started it:
+`hooks/caller_limits.py` asks T3's record. A scheduled job is read-only unless
+`lead_jobs` in `seats.json` names it.
 
-### Switching existing tables
+Only the work computer still has a settings file per seat. `fleet_seat`
+renders them from `seats.json`: `deny_tool_classes` names what a seat may not
+use, `tool_classes` says which tools that is, and `except` lets one tool of a
+connection through. On personal machines a read-only thread is refused every
+class; `scripts/rules.py check` proves both.
 
-Each personal machine or container has its own table. Chezmoi creates it
-once and leaves it in place. A container can apply the newest tested main
-on restart, so complete these steps **before merging**.
+Pi reads its profile defaults from `pi_settings_desired`.
 
-1. Before moving any rows, make sure the [fleet view change](https://github.com/cartwmic/dotfiles/pull/2074) is live. The [change for the two reports](https://github.com/cartwmic/dotfiles/pull/2164) that find leads by the name `seat-lead` must also be live. These are the obligations audit (`auditing-obligations/scripts/standing.py`) and the token audit (`steward-checks/audit-1116`).
-2. Find every home that uses the personal profile, including containers. For each one with a table, save a copy of the table. Then use the installed `seat-models set` to move every `lead`, `builder`, `computer` and `reviewers.*` row that names `seat-lead`, `seat-builder`, `seat-computer` or `seat-reviewer` to `claudeAgent`. Keep models, efforts and labels unchanged. Leave every other row alone. Older tables also have `planner`, `builder_small`, `swarm_workers` and `swarm_synthesis` rows. The new code ignores them, so leave those too, even if they name a retired instance.
+### Moving to the shared set-up
 
-   Then look at the scout row. Read-only scheduled jobs have their write lock only on `seat-scout`. If the row names another program or instance, those jobs run without the lock. Do not merge until the row names `seat-scout` or the owner has decided about it.
-3. Check each table with the reader from this change. The installed reader still accepts the old names, so it cannot show that a table is ready. Run this command from a checkout of this change.
+Do this on every personal machine and server **before merging** the change
+that removes the separate set-ups. A server applies the newest main when it
+restarts. The removed set-ups are `coordinator`, `claude-judge` and every
+`seat-*`.
+
+1. Copy `~/.config/agent-harness/seat-models.json`. With `seat-models set`,
+   point each row that names a removed set-up at `claudeAgent`. Keep model,
+   effort and label.
+2. Check the table with the reader of the change, from its checkout. The
+   installed reader still accepts the old names.
 
    ```sh
    SEAT_MODELS_PATH="$HOME/.config/agent-harness/seat-models.json" \
    SEATS_POLICY_PATH=dot_local/share/agent-harness/seats/seats.json \
    python3 dot_local/bin/executable_seat-models check
    ```
+3. Move each thread that people, jobs or programs still use, settled ones too:
+   `t3 thread configure <thread> --provider claudeAgent --model <its model>`.
+   `t3_thread_list` shows a thread's set-up as `providerInstanceId`. Saved job
+   threads are in `~/.local/state/agent-ops/steward-threads.json`. Change every
+   program setting that starts threads on a removed set-up, and restart that
+   program.
+4. Look at one real run of each kind: a scheduled job and the homelab chat
+   are refused a tool that is not on their list, and a builder is not.
+5. Merge, apply, and run `scripts/harness_parity.py --live --require-t3`. It
+   names every separate set-up and settings file that is left.
 
-   Then start one short test thread on `claudeAgent` on each machine and container. If a check fails or a thread does not answer, go back and do not merge.
-4. Move threads off the retired instances, or let them finish. To find them, have an agent on that machine call the T3 tool `t3_thread_list` with `allProjects: true`, `includeSubagents: true`, `archived: false` and `settled: false`, follow `nextCursor` to the end, and keep the rows whose `providerInstanceId` is one of the four names in step 2. That list leaves out settled threads, so also search the settings of any program that sends T3 messages for the four names.
+**Way back.** Before the merge: put the rows and threads back from the copy.
+After it: revert the change and apply. That writes the separate set-ups and
+their files again. Then put back rows and threads, and allow usage in T3 for
+each restored set-up. The revert leaves nothing that the older version does
+not know: on a fresh server the `claudeAgent` entry stays, as T3 itself makes
+it, and the older version sets its window.
 
-   Check the saved threads of scheduled jobs one by one. `~/.local/state/agent-ops/steward-threads.json` holds thread ids, not instance names, so a search for the four names does not find them. A job keeps using its saved thread, and changing the model table does not move that thread. For each id in the file, run `t3 thread configure <thread>` to see its instance:
-
-   - **On a retired instance:** move the thread, or save a copy of the file and remove that job's entry. Without an entry, the next run starts a new thread on the instance in the model table.
-   - **A read-only job on anything but `seat-scout`:** it has no write lock, even if the scout row is right. Move the thread to `seat-scout`. Or make sure the scout row names `seat-scout` and remove the job's entry. Do not merge until one of these is done or the owner has decided about it.
-   - **A lead job** (`seat: "lead"` in `dot_t3/workflows/stewards.ts`): it is not meant to have the lock. Its thread belongs on the instance in the lead row.
-
-   Move the ones people still use, and any thread a program sends messages to, **even if it is settled**. Change any program setting that starts threads on a retired instance, and restart the program so it reads the new value. To move a thread, run `t3 thread configure <thread> --provider claudeAgent --model <its current model>`. For a read-only job, use `--provider seat-scout`. Then check that each moved thread answers. Where they are used, check that `land` reads its reviewers and that an existing scheduled job finishes. For jobs on `seat-scout`, also check its tool restrictions.
-5. Merge only after every machine and container passes. Apply on each and repeat the checks. The settings and picker scripts remove the retired IDs listed in `t3_adapter_seats`.
-
-#### Going back
-
-If a check fails before the merge, do not merge. Use `seat-models set` to put back each row you moved, from the saved copy, and put back any thread or program setting you moved. Nothing else needs undoing.
-
-If a check fails or a thread is cut off after the merge, revert the change and reapply on each affected machine or container. Grant usage permission again in T3 for the restored instances. Then put back the rows, threads and program settings as above and repeat the checks.
-
-### Provider settings
-
-The default Claude provider uses global settings, including the lead
-turn-end hook where enabled. The Claude `fleet_seat` template still renders
-files for both desktop profiles. Its tool denials, skill filters and builder
-Stop hook apply only to sessions that load the corresponding file.
-
-On personal, the coordinator, lead, reviewer and computer files deny no tool.
-The builder and scout files still deny some. The work profile keeps the denials
-it had, listed in `work_deny_tool_classes`. Leads, builders, reviewers and
-computer use on `claudeAgent` load no fleet file. They have every built-in tool,
-and Advisor through the global `advisorModel` setting.
-
-The `advisor` entries in `seats.json` do not turn Advisor on or off in a
-session. `fleet_seat` uses only the model named in the builder entry.
-
-Pi reads its profile defaults from `pi_settings_desired`. Work settings
-remain profile-specific.
-
-Check the readers in `tests/seat-models`, the generated settings in
-`tests/t3-hub` and profile boundaries in `tests/profiles`.
+Tests: `tests/seat-models`, `tests/t3-hub`, `tests/harness-parity`,
+`tests/caller-limits` and `tests/profiles`.

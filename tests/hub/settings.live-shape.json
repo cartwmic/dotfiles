@@ -19,13 +19,6 @@
     "claudeAgent": {
       "driver": "claudeAgent",
       "enabled": true
-    },
-    "coordinator": {
-      "driver": "claudeAgent",
-      "enabled": true,
-      "config": {
-        "launchArgs": "--append-system-prompt-file /Users/user/.local/share/coordinator/t3/seat.md --settings /Users/user/.local/share/coordinator/t3/settings.json"
-      }
     }
   },
   "worktreesDirectory": "/Volumes/Workshop/macbook/t3-worktrees"
