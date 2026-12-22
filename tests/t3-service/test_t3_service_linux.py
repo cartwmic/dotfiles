@@ -183,7 +183,10 @@ class AgentFence(unittest.TestCase):
 
     def test_it_sets_nothing_that_ends_a_process_itself(self):
         # MemoryMax, MemorySwapMax, TasksMax and an OOM policy can end an agent; T3 owns its own MemoryMax on the child slice and this file must not add to it.
-        self.assertEqual(set(self.settings()), {"MemoryHigh", "CPUWeight"}, "this drop-in only throttles: use MemoryHigh and CPUWeight")
+        self.assertEqual(set(self.settings()), {"MemoryHigh", "CPUQuota", "CPUWeight"}, "this drop-in only throttles: use MemoryHigh, CPUQuota and CPUWeight")
+
+    def test_the_agents_get_four_cores_together(self):
+        self.assertEqual(self.settings().get("CPUQuota"), "400%")
 
     def test_its_name_sorts_before_the_values_a_person_saves(self):
         self.assertLess(self.DROPIN.name, "50-MemoryHigh.conf")   # `agent-limits` saves with set-property, which writes 50-*.conf; the later name wins at each reload
