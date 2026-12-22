@@ -4,8 +4,8 @@
     plan-record draft --plan PLAN.html --threads ID [ID ...] --since TIME --until TIME > RECORD.json
     plan-record check RECORD.json
 
-`check` exits 0 and prints a summary with both lists in full, then one line for each owner message: its first words and what became of it. Or it
-exits 1 and lists every fault. RECORD.json holds:
+`check` exits 0 and prints a summary with both lists in full, then one line for each owner message: its first words and what became of it. When the
+message answers quoted lines, the line has all of the owner's words and the start of each quote. Or it exits 1 and lists every fault. RECORD.json holds:
   plan           the plan page file, HTML or Markdown, relative to the record or absolute
   threads        the T3 threads the owner wrote in about this plan
   since, until   the time window, both ends included (UTC when no zone is given)
@@ -31,14 +31,16 @@ import os
 import re
 import sys
 import time
+import urllib.parse
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "../share/agent-harness/canonical/skills/auditing-obligations/scripts"))
 sys.dont_write_bytecode = True
 import authors  # noqa: E402
 
 READ_SECONDS = 60   # one thread of 10,000 messages takes about 5 s to read
-WORDS_SHOWN = 100   # characters of each message on the card, enough for the owner to know which one it was
+WORDS_SHOWN = 100   # characters of each message, or of each quote in it, on the card: enough for the owner to know which one it was
 KINDS = {"in": "in the plan", "out": "left out", "no ask": "with no ask"}
+QUOTE_LINK = re.compile(r"\[[^\]\n]*\]\(t3-citation://[^)?\n]*\?([^)\n]*)\)")
 UNSEEN = re.compile(r"<!--.*?-->|<(script|style|title|template)\b.*?</\1\s*>", re.S | re.I)
 TAG = re.compile(r"""</?[a-z](?:"[^"]*"|'[^']*'|[^'">])*>|<![^>]*>""", re.I)
 INLINE = re.compile(r"""</?(?:a|abbr|b|cite|code|del|em|i|ins|kbd|mark|q|s|samp|small|span|strong|sub|sup|tt|u|var|wbr)(?:\s(?:"[^"]*"|'[^']*'|[^'">])*)?/?>""", re.I)
@@ -51,6 +53,23 @@ class Refused(Exception):
 def quoting(text, value):
     """A fault that shows a value from the record: the log gets only its first part."""
     return text, "%s: %s" % (text, value)
+
+
+def short(text, width):
+    return text if len(text) <= width else text[:width] + "..."
+
+
+def readable(text, width):
+    """The message with each T3 quote link written out: the quoted lines in at most `width` characters, then the owner's comment on them, which T3 keeps inside the link."""
+    def written(link):
+        fields = {name: value for name, (value, *_) in urllib.parse.parse_qs(link[1]).items()}
+        return " [on: %s] %s " % (short(flat(fields.get("text", "")), width), fields.get("comment", ""))
+    return QUOTE_LINK.sub(written, text)
+
+
+def shown(text):
+    """One message on the card: its first characters, or, when it answers quoted lines, every word the owner wrote with the start of each quote."""
+    return flat(readable(text, WORDS_SHOWN)) if QUOTE_LINK.search(text) else short(flat(text), WORDS_SHOWN)
 
 
 def flat(text):
@@ -157,15 +176,15 @@ def check(path, counts):
     summary = "Plan record: %d owner message%s%s from %d thread%s, %s UTC: %s. Deletes %s. Leaves out %s. What became of each message:" % (
         len(owner), "" if len(owner) == 1 else "s", " (%d with no author in T3)" % unnamed if unnamed else "", counts["threads"], "" if counts["threads"] == 1 else "s", window,
         ", ".join("%d %s" % (kinds[kind], words) for kind, words in KINDS.items()), *lists)
-    said = {key: flat(text) for key, text in owner.items()}
-    return "\n".join([summary] + ['- "%s%s" -> %s' % (text[:WORDS_SHOWN], "..." if text[WORDS_SHOWN:] else "", flat(record["messages"][key])) for key, text in said.items()])
+    return "\n".join([summary] + ['- "%s" -> %s' % (shown(text), flat(record["messages"][key])) for key, text in owner.items()])
 
 
 def draft(args, counts):
     owner, unnamed = owner_messages(args.threads, args.since, args.until)
     counts.update(messages=len(owner), unnamed=unnamed, threads=len(set(args.threads)))
     return json.dumps({"plan": os.path.abspath(args.plan), "threads": args.threads, "since": args.since, "until": args.until, "deletes": None,
-                       "leaves_out": None, "messages": dict.fromkeys(owner, ""), "text": owner}, indent=2, ensure_ascii=False)
+                       "leaves_out": None, "messages": dict.fromkeys(owner, ""),
+                       "text": {key: readable(text, sys.maxsize) for key, text in owner.items()}}, indent=2, ensure_ascii=False)
 
 
 def log(row):
