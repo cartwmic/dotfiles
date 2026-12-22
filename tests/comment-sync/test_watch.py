@@ -7,11 +7,14 @@ Run directly: python3 tests/comment-sync/test_watch.py
 """
 import json
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -19,9 +22,8 @@ sys.path.insert(0, str(ROOT / "tests/support"))
 import inproc  # noqa: E402
 import old_suite  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_comment_sync import FAKE_GH as FAKE_API, gh_review  # noqa: E402
+from test_comment_sync import CREATED, FAKE_GH as FAKE_API, SCRIPT, Shartifacts, gh_comment, gh_review  # noqa: E402
 
-SCRIPT = ROOT / "dot_local/bin/executable_comment-sync"
 _WATCH_CONTRACT_RAN = False
 PAGE = "6f1c2a9e-0000-4000-8000-000000000001"
 GONE = "http://127.0.0.1:9/api"  # nothing listens: a shartifacts fetch fails fast
@@ -115,7 +117,7 @@ class RetiredPlanePages(Base):
 
     def test_a_stale_watch_entry_is_skipped_dropped_and_logged_once(self):
         self.seed_watches(self.work.resolve())
-        self.set_gh(issue=[{"id": 1, "user": {"login": "owner"}, "created_at": "t", "body": "still read"}])
+        self.set_gh(issue=[{"id": 1, "user": {"login": "owner"}, "created_at": CREATED, "body": "still read"}])
         r = self.run_script("check-all", "--cwd", str(self.work))
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("still read", r.stdout)
@@ -147,6 +149,140 @@ class RetiredPlanePages(Base):
         self.assertEqual(self.calls_text(), "")
 
 
+class PlantedWords(Base):
+    """Words planted in everything the command reads reach neither its log nor a saved file, and the good entries of a saved file stay.
+
+    The cases follow the list of read places in the pull request's review record: saved files, fetched comments, arguments, settings and helper output.
+    """
+    WORDS = "planted words"
+    GOOD = {"pr:" + PR: ["issue:1@" + CREATED, "9"], "pending:pr:" + PR: ["issue:2@" + CREATED], "shartifact:other": ["o1"]}
+
+    def setUp(self):
+        super().setUp()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Shartifacts)
+        self.server.comments = {}
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.root = str(self.work.resolve())
+        self.now = int(time.time())
+        self.state.parent.mkdir()
+
+    def env(self, **extra):
+        return super().env(**{"COMMENT_SYNC_SHARTIFACTS_URL": "http://127.0.0.1:%d/api" % self.server.server_address[1], **extra})
+
+    def watch(self, kind="pr", ref=PR, **fields):
+        return {"%s:%s" % (kind, ref): {"kind": kind, "ref": ref, "at": self.now, **fields}}
+
+    def good_watches(self):
+        return {self.root: {"targets": self.watch(), "discover": {}}, "/other": {"targets": self.watch("shartifact", "other"), "discover": {}}}
+
+    def seed(self, state=None, watches=None):
+        self.state.write_text(json.dumps(state or self.GOOD))
+        self.watches.write_text(json.dumps(watches or self.good_watches()))
+        self.log.write_text("")
+
+    def saved(self):
+        return json.loads(self.state.read_text()), json.loads(self.watches.read_text())
+
+    def assert_no_words(self, *also):
+        for path in (self.log, self.state, self.watches, *also):
+            self.assertNotIn(self.WORDS, path.read_text(), path.name)
+
+    def test_a_saved_state_file(self):
+        words = self.WORDS
+        for name, bad in (("seen token", {"pr:" + PR: self.GOOD["pr:" + PR] + [words]}),
+                          ("pending token", {"pending:pr:" + PR: self.GOOD["pending:pr:" + PR] + ["issue:3@" + words]}),
+                          ("nested token", {"pr:" + PR: self.GOOD["pr:" + PR] + [{"id": words}]}),
+                          ("page token", {"shartifact:other": ["o1", words]}), ("target", {"pr:" + words: ["issue:3"]}),
+                          ("kind", {words + ":x": ["issue:3"]}), ("page id", {"pending:shartifact:" + words: ["o1"]}),
+                          ("retired page", {"plane-page:x": [words]}), ("not a list", {"shartifact:page": words})):
+            with self.subTest(name):
+                self.seed(state={**self.GOOD, **bad})
+                r = self.run_script("ack", "--pr", PR)
+                self.assert_no_words()
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertRegex(r.stderr, r"^comment-sync: skipped 1 unusable entries in the state file")
+                self.assertNotIn(words, r.stderr)
+                state = self.saved()[0]
+                self.assertEqual((state["pr:" + PR], state["shartifact:other"]), (["9", "issue:1@" + CREATED, "issue:2@" + CREATED], ["o1"]))
+
+    def test_a_saved_watches_file(self):
+        words = self.WORDS
+        self.server.comments["/api/planted%20words/comments"] = [{"id": "o1", "author": "you", "body": "hi", "created_at": CREATED}]
+        targets = self.watch()
+        for name, folder in (("page id", {"targets": {**targets, **self.watch("shartifact", words)}}), ("pull request", {"targets": {**targets, **self.watch("pr", PR + words)}}),
+                             ("kind", {"targets": {**targets, **self.watch(words, "x")}}), ("another key", {"targets": {**targets, words: targets["pr:" + PR]}}),
+                             ("time", {"targets": {**targets, **self.watch("shartifact", "x", at=words)}}), ("extra field", {"targets": {**targets, **self.watch("shartifact", "x", note=words)}}),
+                             ("not a target", {"targets": {**targets, "pr:o/r#1": words}}), ("branch", {"targets": targets, "discover": {words: self.now}}),
+                             ("branch time", {"targets": targets, "discover": {"x": words}}), ("not a branch list", {"targets": targets, "discover": words}),
+                             ("extra part", {"targets": targets, "note": words}), ("folder", None), ("not a folder", None)):
+            seed = {**self.good_watches(), **({self.root: folder} if folder else {words: {"targets": targets}} if name == "folder" else {"/x": words})}
+            for args in (["check-all", "--cwd", self.root], ["watch", "--pr", PR]):
+                with self.subTest(name, args=args):
+                    self.seed(watches=seed)
+                    r = self.run_script(*args)
+                    self.assert_no_words()
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertRegex(r.stderr, r"^comment-sync: skipped 1 unusable entries in the watches file")
+                    self.assertNotIn(words, r.stdout + r.stderr)
+                    self.assertEqual({root: list(entry["targets"]) for root, entry in self.saved()[1].items()}, {self.root: ["pr:" + PR], "/other": ["shartifact:other"]})
+
+    def test_fetched_comments(self):
+        words = self.WORDS
+        page = {"id": "o1", "author": words, "body": words, "created_at": words}
+        for name, gh, page_id in (("comment time", dict(issue=[dict(gh_comment(5), updated_at=words)]), "o1"), ("comment id", dict(issue=[gh_comment(words)]), "o1"),
+                                  ("inline comment time", dict(review=[dict(gh_comment(5), created_at=words)]), "o1"),
+                                  ("review time", dict(reviews=[gh_review(5, "APPROVED", updatedAt=words)]), "o1"), ("review id", dict(reviews=[gh_review(words, "APPROVED")]), "o1"),
+                                  ("page comment id", {}, words)):
+            self.set_gh(**gh)
+            self.server.comments["/api/page/comments"] = [dict(page, id=page_id)]
+            for args in (["check", "--pr", PR], ["check", "--shartifact", "page"], ["check-all", "--cwd", self.root]):
+                with self.subTest(name, args=args):
+                    self.seed(watches={self.root: {"targets": {**self.watch(), **self.watch("shartifact", "page")}}})
+                    r = self.run_script(*args)
+                    self.assertIn(r.returncode, (0, 1, 3), r.stderr)
+                    fails = (["check", "--pr", PR],) if gh else (["check", "--shartifact", "page"], ["check-all", "--cwd", self.root])  # with gh, check-all still finds the page's comment
+                    self.assertEqual(r.returncode == 3, args in fails, r.stderr)
+                    self.assertEqual({k: v for k, v in self.saved()[0].items() if k in self.GOOD}["pr:" + PR], self.GOOD["pr:" + PR])
+                    self.assert_no_words()
+
+    def test_arguments_settings_and_helper_output(self):
+        words = self.WORDS
+        broken = self.dir / words
+        broken.write_text("not json")
+        for args, env, code in ((["check", "--pr", words], {}, 2), (["watch", "--shartifact", words], {}, 2), (["ack", "--pr", PR, "--ids", words], {}, 2),
+                                (["ack", "--shartifact", "page", "--ids", words], {}, 2), (["check-all", "--cwd", str(self.dir / "no" / words)], {}, 0),
+                                (["check", "--shartifact", "page"], {"COMMENT_SYNC_SHARTIFACTS_URL": GONE + "?" + words.replace(" ", "+")}, 4),
+                                (["check", "--shartifact", "page"], {"COMMENT_SYNC_SHARTIFACTS_URL": words}, 3),
+                                (["check", "--pr", PR], {"COMMENT_SYNC_STATE_PATH": str(broken)}, 3), (["watch", "--pr", PR], {"COMMENT_SYNC_WATCHES_PATH": str(broken)}, 3),
+                                (["check", "--pr", PR], {"COMMENT_SYNC_GH_BIN": str(self.dir / "no" / words)}, 3), (["check", "--pr", PR], {"FAKE_GH_STDERR": words}, 3),
+                                (["check-all", "--cwd", self.root], {"FAKE_GH_STDERR": words}, 3)):
+            with self.subTest(args=args, env=env):
+                self.seed()
+                r = self.run_script(*args, **env)
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+                self.assertEqual(len(self.log_rows()), 1)
+                self.assertNotIn("planted", self.log.read_text())
+                self.assertEqual(self.saved()[0], self.GOOD)
+                self.assert_no_words()
+
+    def test_the_log_check_covers_every_field_that_can_hold_text(self):
+        script, words = runpy.run_path(str(SCRIPT)), self.WORDS
+        self.addCleanup(os.environ.update, dict(os.environ))
+        self.addCleanup(os.environ.clear)  # runs first
+        os.environ.update(self.env())
+        script["log_record"]({"command": "check", "target": "pr:" + words, "error": script["Unreadable"]("read %s: %s, %d", words, ValueError, 7),
+                              "unread_ids": [("pr:" + PR, words), ("pr:" + words, "issue:1"), ("pr:" + PR, "issue:1")]})
+        for name, data in (("write_state", {"pr:" + PR: [words]}), ("write_watches", {self.root: {"targets": self.watch("pr", words), "discover": {}}})):
+            with self.subTest(name), self.assertRaisesRegex(script["Unreadable"], "not written"):
+                script[name](data)
+        row = self.log_rows()[0]
+        self.assertEqual((row["target"], row["error"], row["unread_ids"]),
+                         ("pr:(invalid)", "read (not logged): ValueError, 7", ["(not logged)", "(not logged)", "pr:%s:issue:1" % PR]))
+        self.assertEqual((self.state.exists(), self.watches.exists()), (False, False))
+
+
 class Watches(Base):
     def test_check_all_does_not_log_a_folder_that_does_not_exist(self):
         self.run_script("check-all", "--cwd", str(self.work / "private note"))
@@ -161,7 +297,7 @@ class Watches(Base):
 
     def test_check_and_ack_register_the_target_for_the_toplevel(self):
         repo = self.git_repo("feat")
-        self.set_gh(issue=[{"id": 1, "user": {"login": "o"}, "created_at": "x", "body": SECRET}])
+        self.set_gh(issue=[{"id": 1, "user": {"login": "o"}, "created_at": CREATED, "body": SECRET}])
         self.run_script("check", "--pr", PR, cwd=repo)
         self.run_script("ack", "--shartifact", PAGE, "--ids", "c1", cwd=repo)
         data = json.loads(self.watches.read_text())
@@ -188,7 +324,7 @@ class Watches(Base):
         self.watches.parent.mkdir(parents=True)
         self.watches.write_text("{not json")
         self.assertEqual(self.run_script("watch", "--pr", PR).returncode, 3)
-        self.set_gh(issue=[{"id": 1, "user": {"login": "o"}, "created_at": "x", "body": "hi"}])
+        self.set_gh(issue=[{"id": 1, "user": {"login": "o"}, "created_at": CREATED, "body": "hi"}])
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 1, "a bad watches file never changes what check answers")
 
 
@@ -199,7 +335,7 @@ class CheckAll(Base):
         self.assertEqual(self.calls_text(), "")
 
     def test_lists_unread_on_every_watched_target(self):
-        self.set_gh(issue=[{"id": 1, "user": {"login": "owner"}, "created_at": "t", "body": "look at line 4"}])
+        self.set_gh(issue=[{"id": 1, "user": {"login": "owner"}, "created_at": CREATED, "body": "look at line 4"}])
         self.run_script("watch", "--pr", PR)
         r = self.run_script("check-all", "--cwd", str(self.work))
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
@@ -212,14 +348,14 @@ class CheckAll(Base):
         self.assertEqual((r.returncode, r.stdout), (0, ""))
 
     def test_check_all_saves_and_logs_the_review_revision_never_the_text(self):
-        self.set_gh(reviews=[gh_review(9, "APPROVED", body=SECRET, updatedAt="t")])
+        self.set_gh(reviews=[gh_review(9, "APPROVED", body=SECRET, updatedAt=CREATED)])
         self.run_script("watch", "--pr", PR)
         r = self.run_script("check-all", "--cwd", str(self.work))
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("APPROVED", r.stdout)
         self.assertIn("gh api graphql", self.calls_text())
-        self.assertEqual(json.loads(self.state.read_text()), {"pending:pr:" + PR: ["reviewsum:9@t"]})
-        self.assertEqual(self.log_rows()[-1]["unread_ids"], ["pr:" + PR + ":reviewsum:9@t"])
+        self.assertEqual(json.loads(self.state.read_text()), {"pending:pr:" + PR: ["reviewsum:9@" + CREATED]})
+        self.assertEqual(self.log_rows()[-1]["unread_ids"], ["pr:" + PR + ":reviewsum:9@" + CREATED])
         self.assertNotIn(SECRET, self.log.read_text())
 
     def test_a_target_that_cannot_be_read_is_named_never_dropped(self):
@@ -229,7 +365,7 @@ class CheckAll(Base):
         self.assertIn("comment-sync could not check shartifact:%s" % PAGE, r.stdout)
 
     def test_unread_beats_a_failure_in_the_exit_code_and_both_are_printed(self):
-        self.set_gh(issue=[{"id": 1, "user": {"login": "owner"}, "created_at": "t", "body": "read me"}])
+        self.set_gh(issue=[{"id": 1, "user": {"login": "owner"}, "created_at": CREATED, "body": "read me"}])
         self.run_script("watch", "--pr", PR)
         self.run_script("watch", "--shartifact", PAGE)
         r = self.run_script("check-all", "--cwd", str(self.work), COMMENT_SYNC_SHARTIFACTS_URL=GONE)
@@ -269,7 +405,7 @@ class CheckAll(Base):
 
     def test_a_branch_pull_request_is_found_without_being_registered_first(self):
         repo = self.git_repo("feat/x")
-        self.set_gh(issue=[{"id": 9, "user": {"login": "owner"}, "created_at": "t", "body": "new on a fresh PR"}])
+        self.set_gh(issue=[{"id": 9, "user": {"login": "owner"}, "created_at": CREATED, "body": "new on a fresh PR"}])
         r = self.run_script("check-all", "--cwd", str(repo), FAKE_GH_PR_URL="https://github.com/octo/repo/pull/7")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("new on a fresh PR", r.stdout)
@@ -291,13 +427,13 @@ class CheckAll(Base):
         for d in (a, b):
             d.mkdir()
             subprocess.run(["git", "init", "-q", "-b", "main", str(d)], check=True)
-        self.set_gh(issue=[{"id": 1, "user": {"login": "o"}, "created_at": "t", "body": "x"}])
+        self.set_gh(issue=[{"id": 1, "user": {"login": "o"}, "created_at": CREATED, "body": "x"}])
         self.run_script("watch", "--pr", PR, cwd=a)
         self.assertEqual(self.run_script("check-all", "--cwd", str(b)).stdout, "")
         self.assertEqual(self.run_script("check-all", "--cwd", str(a)).returncode, 1)
 
     def test_a_run_is_logged_with_counts_and_no_text(self):
-        self.set_gh(issue=[{"id": 1, "user": {"login": "o"}, "created_at": "t", "body": SECRET}])
+        self.set_gh(issue=[{"id": 1, "user": {"login": "o"}, "created_at": CREATED, "body": SECRET}])
         self.run_script("watch", "--pr", PR)
         self.run_script("check-all", "--cwd", str(self.work))
         row = self.log_rows()[-1]
@@ -307,8 +443,8 @@ class CheckAll(Base):
 
     def test_bot_and_agent_marked_pr_comments_are_ignored(self):
         self.set_gh(issue=[
-            {"id": 1, "user": {"login": "dependabot[bot]", "type": "Bot"}, "created_at": "t", "body": "bump"},
-            {"id": 2, "user": {"login": "cartwmic", "type": "User"}, "created_at": "t", "body": "Review PASS\n<!-- agent-comment -->"},
+            {"id": 1, "user": {"login": "dependabot[bot]", "type": "Bot"}, "created_at": CREATED, "body": "bump"},
+            {"id": 2, "user": {"login": "cartwmic", "type": "User"}, "created_at": CREATED, "body": "Review PASS\n<!-- agent-comment -->"},
         ])
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
 
@@ -316,7 +452,7 @@ class CheckAll(Base):
         repo = self.dir / "repo-switch"
         repo.mkdir()
         subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
-        self.set_gh(issue=[{"id": 9, "user": {"login": "o"}, "created_at": "t", "body": "owner note"}])
+        self.set_gh(issue=[{"id": 9, "user": {"login": "o"}, "created_at": CREATED, "body": "owner note"}])
         self.assertEqual(self.run_script("check-all", "--cwd", str(repo)).returncode, 0)
         subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "feat/pr-7"], check=True)
         res = self.run_script("check-all", "--cwd", str(repo), FAKE_GH_PR_URL="https://github.com/octo/repo/pull/7")

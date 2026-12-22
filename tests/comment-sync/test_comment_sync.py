@@ -23,6 +23,7 @@ import inproc  # noqa: E402  the first run of the script is a real start, later 
 LOG_PROBE = ROOT / "dot_local/share/agent-harness/bin/executable_log-probe"
 PR = "octo/repo#7"
 CREATED = "2026-12-03T01:02:03Z"
+T1, T2 = "2026-12-04T09:30:00Z", "2026-12-05T09:30:00Z"
 SECRET_BODY = "please rename the flag before you merge, token-looking-text-ghp_NOTREAL"
 
 FAKE_GH = """#!/usr/bin/env python3
@@ -255,14 +256,14 @@ class CommentSyncTests(unittest.TestCase):
         self.assertIn("5 unread", refused.stdout)
 
     def test_bodyless_change_request_blocks_until_ack(self):
-        self.set_gh(reviews=[gh_review(99, "CHANGES_REQUESTED", body=None, submittedAt="t1", updatedAt="t1")])
+        self.set_gh(reviews=[gh_review(99, "CHANGES_REQUESTED", body=None, submittedAt=T1, updatedAt=T1)])
         result = self.run_script("check", "--pr", PR)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("reviewsum:99", result.stdout)
         self.assertIn("CHANGES_REQUESTED", result.stdout)
-        self.assertIn("t1", result.stdout)
+        self.assertIn(T1, result.stdout)
         self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
-        self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["reviewsum:99@t1"]})
+        self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["reviewsum:99@" + T1]})
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
 
     def test_paginated_reviews_keep_human_verdicts_and_nonempty_comments(self):
@@ -313,16 +314,16 @@ class CommentSyncTests(unittest.TestCase):
                 self.assertIn("graphql", self.log_rows()[-1]["error"])
 
     def test_edits_after_check_survive_ack_and_replace_previous_revisions(self):
-        comment = dict(gh_comment(11), updated_at="t1")
-        review = gh_review(11, "COMMENTED", submittedAt="submitted", updatedAt="t1")
+        comment = dict(gh_comment(11), updated_at=T1)
+        review = gh_review(11, "COMMENTED", submittedAt="submitted", updatedAt=T1)
         self.set_gh(issue=[comment], review=[comment], reviews=[review])
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 1)
-        comment.update(body="edited comment", updated_at="t2")
-        review.update(body="edited review", updatedAt="t2")
+        comment.update(body="edited comment", updated_at=T2)
+        review.update(body="edited review", updatedAt=T2)
         self.set_gh(issue=[comment], review=[comment], reviews=[review])
         self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
         ids = ["issue:11", "review:11", "reviewsum:11"]
-        self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: [i + "@t1" for i in ids]})
+        self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: [i + "@" + T1 for i in ids]})
         result = self.run_script("check", "--pr", PR)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("3 unread", result.stdout)
@@ -330,9 +331,9 @@ class CommentSyncTests(unittest.TestCase):
         self.assertIn("edited review", result.stdout)
         self.assertIn("submitted", result.stdout)
         self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
-        self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: [i + "@t2" for i in ids]})
+        self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: [i + "@" + T2 for i in ids]})
         acks = [row["acked_ids"] for row in self.log_rows() if row["command"] == "ack"]
-        self.assertEqual(acks, [["pr:" + PR + ":" + i + rev for i in ids] for rev in ("@t1", "@t2")])
+        self.assertEqual(acks, [["pr:" + PR + ":" + i + rev for i in ids] for rev in ("@" + T1, "@" + T2)])
         self.assertNotIn("edited", self.log.read_text())
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
 
@@ -346,14 +347,14 @@ class CommentSyncTests(unittest.TestCase):
         self.check_bare_id_upgrade()
 
     def test_repeated_ack_by_bare_id_keeps_seen_revision(self):
-        self.set_gh(issue=[dict(gh_comment(1), updated_at="t1")])
+        self.set_gh(issue=[dict(gh_comment(1), updated_at=T1)])
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 1)
         self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
         self.assertEqual(self.run_script("ack", "--pr", PR, "--ids", "issue:1").returncode, 0)
-        self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["issue:1@t1"]})
+        self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["issue:1@" + T1]})
         acks = [row["acked_ids"] for row in self.log_rows() if row["command"] == "ack"]
-        self.assertEqual(acks, [["pr:" + PR + ":issue:1@t1"]] * 2)
-        self.set_gh(issue=[dict(gh_comment(1, body="edited"), updated_at="t2")])
+        self.assertEqual(acks, [["pr:" + PR + ":issue:1@" + T1]] * 2)
+        self.set_gh(issue=[dict(gh_comment(1, body="edited"), updated_at=T2)])
         result = self.run_script("check", "--pr", PR)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("edited", result.stdout)
@@ -426,24 +427,24 @@ class CommentSyncTests(unittest.TestCase):
         self.assertNotIn("private note", self.log.read_text())
 
     def test_the_log_tells_an_edited_unread_comment_from_the_first_version(self):
-        for revision in ("t1", "t2"):
+        for revision in (T1, T2):
             self.set_gh(issue=[dict(gh_comment(1), updated_at=revision)])
             self.assertEqual(self.run_script("check", "--pr", PR).returncode, 1)
-        self.assertEqual([row["unread_ids"] for row in self.log_rows()], [["pr:%s:issue:1@%s" % (PR, r)] for r in ("t1", "t2")])
+        self.assertEqual([row["unread_ids"] for row in self.log_rows()], [["pr:%s:issue:1@%s" % (PR, r)] for r in (T1, T2)])
 
     def test_stale_pending_cannot_downgrade_newer_seen_revision(self):
         self.state.parent.mkdir(parents=True)
         for args in (["ack", "--pr", PR], ["ack", "--pr", PR, "--ids", "issue:1"]):
             with self.subTest(args=args):
-                self.state.write_text(json.dumps({"pr:" + PR: ["issue:1@t2"], "pending:pr:" + PR: ["issue:1@t1"]}))
+                self.state.write_text(json.dumps({"pr:" + PR: ["issue:1@" + T2], "pending:pr:" + PR: ["issue:1@" + T1]}))
                 self.assertEqual(self.run_script(*args).returncode, 0)
-                self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["issue:1@t2"]})
+                self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["issue:1@" + T2]})
 
     def check_bare_id_upgrade(self):
-        self.set_gh(issue=[dict(gh_comment(1), updated_at="t1")])
+        self.set_gh(issue=[dict(gh_comment(1), updated_at=T1)])
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
-        self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["issue:1@t1"], "pending:pr:" + PR: ["issue:1@t1"]})
-        self.set_gh(issue=[dict(gh_comment(1, body="edited"), updated_at="t2")])
+        self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["issue:1@" + T1], "pending:pr:" + PR: ["issue:1@" + T1]})
+        self.set_gh(issue=[dict(gh_comment(1, body="edited"), updated_at=T2)])
         result = self.run_script("check", "--pr", PR)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("edited", result.stdout)

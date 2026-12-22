@@ -22,6 +22,7 @@ $XDG_STATE_HOME/pr-thread-reply/log.jsonl. No comment text is logged. A failed
 log write prints a warning and changes neither the exit code nor the summary.
 
 The summary always has every field below. A field is null when its value is not known.
+When the arguments are refused, only repo, pr and mode can be filled.
   action_id, utc, duration_ms   this run; never null
   exit                          the exit code; never null
   outcome                       never null, one of:
@@ -31,24 +32,28 @@ The summary always has every field below. A field is null when its value is not 
   error_code                    a fixed code for the refusal or failure; null on exit 0
   repo, pr, mode                null until each is checked; mode is comment, inline, reply
                                 or resolve-only
-  caller                        null when the arguments were refused
+  caller                        the --caller name, else pr-thread-reply
   viewer                        the login that posts; null until gh gives it
   reply_to, thread_id           the given target, else null; with --reply-to, thread_id is
                                 filled in once the thread is found
-  root_id                       the thread's first comment; null without a thread
+  root_id                       the thread's first comment; null without a thread, and when
+                                the thread is refused or not found
   line, side, commit_id         the place of an inline comment, else null; commit_id is also
                                 null until the head is read
-  path                          the file of an inline comment; null until GitHub accepts the
-                                comment, because a path can hold any text
+  path                          the file of an inline comment; null until GitHub returns a
+                                numeric ID for the comment, because a path can hold any text
   posted_id                     null until GitHub returns a numeric ID for the post
-  posted_url                    null until GitHub's link is checked against the target. On
-                                exit 3 either can be null: then look on the pull request
+  posted_url                    GitHub's link to the comment; null until its host, target and
+                                ID are checked. A link of the API form does not name the pull
+                                request, so it can be filled on exit 3 when the pull request
+                                was not confirmed: verified tells. When posted_id or posted_url
+                                is null on exit 3, look on the pull request
   resolve_skipped_reason        why the thread may not be resolved, else null
   comment_count                 the thread comments read, else 0
   verified                      true once the stored text matches what was sent
   resolved                      true once GitHub confirms it
   partial                       true only on exit 3
-  resolve_requested, dry_run    the flags given; false when the arguments were refused
+  resolve_requested, dry_run    the flags given
 """
 import argparse
 import hashlib
@@ -66,10 +71,12 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 
-# Each of these values is written to the log, so its shape is checked first. None can hold a sentence.
-CALLER = re.compile(r"[\w.:@/-]{1,64}", re.ASCII)
+# None of these can hold a sentence.
+REPO = re.compile(r"(?!\.{1,2}/)[\w.-]+/(?!\.{1,2}$)[\w.-]+", re.ASCII)
+CALLER = re.compile(r"[\w.:@/+-]+", re.ASCII)
 THREAD_ID = re.compile(r"[\w=+/-]{1,200}", re.ASCII)
 COMMIT_ID = re.compile("[0-9a-fA-F]{4,64}")
+DIGITS = re.compile("[0-9]+")
 
 
 class Stop(Exception):
@@ -81,7 +88,7 @@ class Stop(Exception):
 
 class Parser(argparse.ArgumentParser):
     def error(self, message):
-        self.refuse("bad-flag-value", message)
+        self.refuse("bad-arguments", message)
 
     def refuse(self, reason, message):
         """Refuse the arguments. The reason goes to the log, so it is a fixed code; the message can hold input."""
@@ -92,41 +99,49 @@ def parse_args(argv, record=None):
     """Return the checked arguments. Fill record with repo, pr and mode as each passes, so a later refusal can be traced."""
     record = {} if record is None else record
     parser = Parser(prog="pr-thread-reply", allow_abbrev=False, add_help=False)
-    for name in ("repo", "pr", "body-file", "path", "line", "side", "commit-id", "reply-to", "thread-id", "caller"):
-        parser.add_argument("--" + name)
-    for name in ("resolve", "resolve-only", "dry-run"):
-        parser.add_argument("--" + name, action="store_true")
+    # argparse would refuse a missing or extra value before anything is recorded and without a code per flag, so it accepts both here:
+    # False marks a missing value, and text on a switch is an extra one.
+    values = ("repo", "pr", "body-file", "path", "line", "side", "commit-id", "reply-to", "thread-id", "caller")
+    switches = ("resolve", "resolve-only", "dry-run")
+    for name in values:
+        parser.add_argument("--" + name, nargs="?", const=False)
+    for name in switches:
+        parser.add_argument("--" + name, nargs="?", const=True, default=False)
+
+    def check(name, takes, shape=None):
+        value = getattr(args, name.replace("-", "_"))
+        if value is False or value is not None and shape and not shape.fullmatch(value):
+            parser.refuse("bad-" + name, "--" + name + " takes " + takes)
+
     args, unknown = parser.parse_known_args(argv)
     if args.repo is None:
         parser.refuse("missing-repo", "give --repo OWNER/REPO")
-    if not re.fullmatch(r"[\w.-]+/[\w.-]+", args.repo, re.ASCII) or set(args.repo.split("/")) & {".", ".."}:
-        parser.refuse("bad-repo", "--repo takes OWNER/REPO")
+    check("repo", "OWNER/REPO", REPO)
     record["repo"] = args.repo
     if args.pr is None:
         parser.refuse("missing-pr", "give --pr N")
-    if not re.fullmatch("[0-9]+", args.pr):
-        parser.refuse("bad-pr", "--pr takes digits")
+    check("pr", "digits", DIGITS)
     args.pr = record["pr"] = int(args.pr)
     if unknown:
         parser.refuse("unknown-argument", "unrecognized arguments: " + " ".join(unknown))
-    for name in ("reply-to", "line"):
-        value = getattr(args, name.replace("-", "_"))
-        if value is not None and not re.fullmatch("[0-9]+", value):
-            parser.refuse("bad-" + name, "--" + name + " takes digits")
+    for name in switches:
+        if not isinstance(getattr(args, name.replace("-", "_")), bool):
+            parser.refuse("bad-" + name, "--" + name + " takes no value")
+    check("reply-to", "digits", DIGITS)
+    check("line", "digits", DIGITS)
+    check("caller", "a name of letters, digits and . _ : @ / + -", CALLER)
+    check("thread-id", "the thread's ID from GitHub", THREAD_ID)
+    check("commit-id", "a commit SHA", COMMIT_ID)
+    check("side", "LEFT or RIGHT", re.compile("LEFT|RIGHT"))
+    check("path", "a file in the pull request")
+    check("body-file", "a file, or - for stdin")
     args.caller = args.caller or "pr-thread-reply"
-    for name, shape, takes in (("caller", CALLER, "a name without spaces"), ("thread-id", THREAD_ID, "the thread's ID from GitHub"),
-                               ("commit-id", COMMIT_ID, "a commit SHA")):
-        value = getattr(args, name.replace("-", "_"))
-        if value is not None and not shape.fullmatch(value):
-            parser.refuse("bad-" + name, "--" + name + " takes " + takes)
     if args.reply_to and args.thread_id:
         parser.refuse("two-reply-targets", "give only one of --thread-id or --reply-to")
     inline = any(v is not None for v in (args.path, args.line, args.side, args.commit_id))
     if inline:
         if args.thread_id or args.reply_to or not args.path or not args.line or int(args.line) < 1:
             parser.refuse("bad-inline-target", "inline comments need --path and a positive --line, without a reply target")
-        if args.side is not None and args.side not in ("LEFT", "RIGHT"):
-            parser.refuse("bad-side", "--side takes LEFT or RIGHT")
         args.side = args.side or "RIGHT"
         args.line = int(args.line)
     args.mode = "inline" if inline else "comment"
@@ -240,20 +255,37 @@ def viewer_cache_key(environ=None, binary=None, hosts_signature=None):
     digests = [hashlib.sha256(env[name].encode()).hexdigest() if name in env else None
                for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")]
     resolved = binary if binary is not None else (shutil.which(gh_bin()) or gh_bin())
-    return json.dumps([env.get("GH_HOST"), config, xdg, resolved, digests, signature])
+    return hashlib.sha256(json.dumps([env.get("GH_HOST"), config, xdg, resolved, digests, signature]).encode()).hexdigest()
+
+
+def clean_cache(cache):
+    """The usable entries: a key that is a digest, a login and a time. A setting can hold any text, so none is saved."""
+    return {key: entry for key, entry in cache.items()
+            if re.fullmatch("[0-9a-f]{64}", key) and isinstance(entry, dict) and set(entry) == {"login", "timestamp"}
+            and valid_login(entry["login"]) and isinstance(entry["timestamp"], (int, float)) and 0 <= entry["timestamp"] < 1e11}
+
+
+def read_cache(path):
+    try:
+        cache = json.loads(path.read_text(encoding="utf-8"))
+        kept = clean_cache(cache)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, AttributeError) as error:
+        print(f"pr-thread-reply: the login cache is not usable ({type(error).__name__}), asking GitHub", file=sys.stderr)
+        return {}
+    if len(kept) < len(cache):
+        print(f"pr-thread-reply: skipped {len(cache) - len(kept)} unusable login cache entries", file=sys.stderr)
+    return kept
 
 
 def viewer_login():
     path = state_path("PR_THREAD_REPLY_VIEWER_CACHE", "viewer-cache.json")
     key = viewer_cache_key()
     now = time.time()
-    try:
-        cache = json.loads(path.read_text(encoding="utf-8"))
-        entry = cache.get(key, {})
-        if valid_login(entry.get("login")) and 0 <= now - entry["timestamp"] < 3600:
-            return entry["login"]
-    except (OSError, ValueError, KeyError, AttributeError, TypeError, OverflowError):
-        cache = {}
+    cache = read_cache(path)
+    if key in cache and 0 <= now - cache[key]["timestamp"] < 3600:
+        return cache[key]["login"]
     login = api("viewer", "user", "--jq", ".login")
     if not valid_login(login):
         raise Stop("viewer-missing", "gh api user returned no valid login. Check gh auth status")
@@ -262,7 +294,7 @@ def viewer_login():
         path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=path.parent) as folder:
             tmp = Path(folder) / "viewer-cache.json"
-            tmp.write_text(json.dumps(cache), encoding="utf-8")
+            tmp.write_text(json.dumps(clean_cache(cache)), encoding="utf-8")
             os.replace(tmp, path)
     except OSError:
         pass  # The live login is authoritative even if caching is unavailable.
@@ -392,8 +424,6 @@ def find_thread(args):
             comments, complete = read_comments(args, thread["id"], thread["comments"])
             if not complete:
                 raise Stop("incomplete", "could not read all comments to find the thread")
-            if not THREAD_ID.fullmatch(str(thread["id"])):
-                raise Stop("bad-thread", "GitHub returned a thread without a usable ID. Inspect the pull request")
             if any(str(c["fullDatabaseId"]) == args.reply_to for c in comments):
                 return thread["id"], (comments, complete)
     raise Stop("thread-missing", "check --reply-to, no matching review thread was found")
@@ -403,7 +433,7 @@ def inline_fields(args, record):
     if args.mode != "inline":
         return []
     sha = args.commit_id or api("head", f"repos/{args.repo}/pulls/{args.pr}", "--jq", ".head.sha")
-    if not COMMIT_ID.fullmatch(sha):
+    if not sha:
         raise Stop("missing-head", "could not read the pull request head. Give --commit-id SHA")
     record["commit_id"] = sha
     return ["-f", "path=" + args.path, "-F", f"line={args.line}", "-f", "side=" + args.side, "-f", "commit_id=" + sha]
@@ -475,11 +505,10 @@ def valid_receipt_url(url, repo, pr, comment_id, mode, host=None):
 
 def post(args, root, fields, path, body, record):
     result = api("post", "-X", "POST", post_path(args, root), "-F", "body=@" + path, *fields, record=record)
-    record["path"] = args.path  # GitHub took it, so it names a file in the pull request and is not any text
     comment_id = result.get("id")
     url = result.get("html_url") or result.get("url")
     if re.fullmatch("[0-9]+", str(comment_id)):
-        record["posted_id"] = comment_id
+        record["posted_id"] = int(comment_id)
     if not record["posted_id"] or not url:
         raise Stop("missing-receipt", "GitHub returned an incomplete comment receipt. Check the PR")
     if not valid_receipt_url(url, args.repo, args.pr, comment_id, args.mode):
@@ -555,6 +584,35 @@ def run(args, record):
     return "resolved" if args.resolve_only else "posted-resolved"
 
 
+def fits(shape):
+    return lambda value, record: isinstance(value, str) and bool(shape.fullmatch(value))
+
+
+def one_of(*words):
+    return lambda value, record: value in words
+
+
+def number(value, record):
+    return isinstance(value, int)
+
+
+# Every field of the summary and what it may hold. Nothing else reaches the log.
+FIELDS = dict(
+    action_id=fits(re.compile("[0-9a-f-]{36}")), utc=fits(re.compile("[0-9TZ:-]{20}")), duration_ms=number, exit=number,
+    outcome=one_of("posted", "posted-resolved", "posted-left-open", "resolved", "dry-run", "refused", "failed", "partial"),
+    error_code=fits(re.compile("[a-z-]{1,40}")), repo=fits(REPO), pr=number, mode=one_of("comment", "inline", "reply", "resolve-only"),
+    caller=fits(CALLER), viewer=lambda value, record: valid_login(value), reply_to=fits(DIGITS), thread_id=fits(THREAD_ID), root_id=fits(DIGITS),
+    path=lambda value, record: number(record["posted_id"], record), line=number, side=one_of("LEFT", "RIGHT"), commit_id=fits(COMMIT_ID),
+    posted_id=number, posted_url=lambda value, record: valid_receipt_url(value, record["repo"], record["pr"], record["posted_id"], record["mode"]),
+    resolve_skipped_reason=one_of("incomplete pagination", "empty thread", "not a bot thread", "human participant", "unknown author"),
+    comment_count=number, verified=number, resolved=number, partial=number, resolve_requested=number, dry_run=number)
+
+
+def clean_record(record):
+    """The record as it may be printed and logged: every field, null when the value is not of the field's form."""
+    return {name: value if value is not None and FIELDS[name](value, record) else None for name, value in record.items() if name in FIELDS}
+
+
 def write_record(record):
     try:
         path = state_path("PR_THREAD_REPLY_LOG", "log.jsonl")
@@ -581,7 +639,7 @@ def main(argv):
         record.update(repo=args.repo, pr=args.pr, mode=args.mode, dry_run=args.dry_run,
                       reply_to=args.reply_to, thread_id=args.thread_id, caller=args.caller,
                       resolve_requested=bool(args.resolve or args.resolve_only),
-                      line=args.line, side=args.side, commit_id=args.commit_id)
+                      path=args.path, line=args.line, side=args.side, commit_id=args.commit_id)
         record.update(outcome=run(args, record), exit=0)
     except Exception as error:
         # Never copy subprocess output, input text or exception details into the log.
@@ -599,6 +657,7 @@ def main(argv):
     finally:
         record.update(utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                       duration_ms=round((time.monotonic() - start) * 1000))
+        record = clean_record(record)
         write_record(record)
     print(json.dumps(record))
     return record["exit"]

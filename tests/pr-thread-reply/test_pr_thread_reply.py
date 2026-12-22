@@ -1,6 +1,7 @@
 """Pure policy tests and real CLI journeys with scripted external commands."""
 import json
 import os
+import re
 import runpy
 import subprocess
 import sys
@@ -155,7 +156,9 @@ class Rules(unittest.TestCase):
         for args, code, names, known in (
                 ([], "missing-repo", "--repo", {}), (["--repo", "x y"], "bad-repo", "--repo", {}),
                 (BASE[:2], "missing-pr", "--pr", dict(repo="octo/demo")), ([*BASE[:2], "--pr", "x y"], "bad-pr", "--pr", dict(repo="octo/demo")),
-                ([*BASE, "--pr"], "bad-flag-value", "--pr", {}), ([*BASE, "--resolve=x"], "bad-flag-value", "--resolve", {}),
+                (["--repo"], "bad-repo", "--repo", {}), ([*BASE, "--pr"], "bad-pr", "--pr", dict(repo="octo/demo")),
+                *(([*BASE, "--" + flag], "bad-" + flag, "--" + flag, found) for flag in ("body-file", "path", "line", "side", "commit-id", "reply-to", "thread-id", "caller")),
+                *(([*BASE, "--%s=x" % flag], "bad-" + flag, "--" + flag, found) for flag in ("resolve", "resolve-only", "dry-run")),
                 ([*BASE, *BODY, "--extra"], "unknown-argument", "--extra", found), ([*BASE, *BODY, "x y"], "unknown-argument", "arguments", found),
                 ([*BASE, *BODY, "--reply-to", "x y"], "bad-reply-to", "--reply-to", found), ([*BASE, *BODY, "--line", "x y"], "bad-line", "--line", found),
                 ([*BASE, *BODY, "--caller", "x y"], "bad-caller", "--caller", found), ([*BASE, *BODY, "--thread-id", "x y"], "bad-thread-id", "--thread-id", found),
@@ -171,6 +174,22 @@ class Rules(unittest.TestCase):
                     reply.parse_args(args, record)
                 self.assertEqual((error.exception.reason, error.exception.code, record), (code, 2, known))
                 self.assertIn(names, str(error.exception))
+
+    def test_the_log_check_covers_every_field(self):
+        good = dict(action_id=str(uuid.uuid4()), utc="2026-12-03T01:02:03Z", duration_ms=1, exit=0, outcome="posted", error_code="bad-caller", repo="octo/demo", pr=7,
+                    mode="reply", caller="review", viewer="robot[bot]", reply_to="3", thread_id="T", root_id="4", path="docs/a b", line=1, side="LEFT", commit_id="abcd",
+                    posted_id=91, posted_url=URL, resolve_skipped_reason="empty thread", comment_count=0, verified=True, resolved=False, partial=False,
+                    resolve_requested=False, dry_run=False)
+        self.assertEqual(set(good), set(reply.FIELDS))
+        self.assertEqual(reply.clean_record(dict(good, extra="planted words")), good)
+        for name in set(good) - {"path"}:
+            with self.subTest(name):
+                self.assertIsNone(reply.clean_record({**good, name: "planted words"})[name])
+        self.assertIsNone(reply.clean_record(dict(good, posted_id=None))["path"])
+        bot = {"author": {"__typename": "Bot"}}
+        for comments, complete in (([], True), ([], False), ([{}], True), ([bot, {}], True), ([bot, {"author": {"login": "sun"}}], True)):
+            reason = reply.unsafe_reason(comments, "Moon", complete)
+            self.assertEqual(reply.clean_record(dict(good, resolve_skipped_reason=reason))["resolve_skipped_reason"], reason)
 
 
 # The two connections have independent cursors. The second snapshot may
@@ -206,7 +225,7 @@ if args[1:] == ["user", "--jq", ".login"]:
 if args[1:] == ["repos/octo/demo/pulls/7", "--jq", ".number"]:
     emit("pr", "7", int(case == "ordinary-issue"))
 if args[1:] == ["repos/octo/demo/pulls/7", "--jq", ".head.sha"]:
-    emit("head", "abcd1234")
+    emit("head", env.get("HEAD_SHA", "abcd1234"))
 fields = dict(args[i+1].split("=", 1) for i, flag in enumerate(args) if flag in ("-f", "-F"))
 if args[1] == "graphql":
     query = fields["query"]
@@ -250,7 +269,7 @@ if args[1] == "graphql":
     info = {"hasNextPage":end<n, "endCursor":str(end)}
     if case == "incomplete":
         info = {"hasNextPage":True, "endCursor":None}
-    thread = {"id":"T", "pullRequest":{"number":8 if case=="wrong" else 7},
+    thread = {"id":env.get("THREAD", "T"), "pullRequest":{"number":8 if case=="wrong" else 7},
               "repository":{"nameWithOwner":"octo/demo"},
               "comments":{"nodes":nodes, "totalCount":n + (case == "miscount"), "pageInfo":info}}
     event["start"] = start
@@ -449,11 +468,11 @@ class Journeys(unittest.TestCase):
         for flags, code in ((["--caller", words], "bad-caller"), (["--thread-id", words], "bad-thread-id"), (["--reply-to", words], "bad-reply-to"),
                             ([*inline, "--commit-id", words], "bad-commit-id"), ([*inline, "--side", words], "bad-side"),
                             (["--line", words], "bad-line"), ([words], "unknown-argument"), (["--repo", words], "bad-repo"), (["--pr", words], "bad-pr"),
-                            (["--resolve=" + words], "bad-flag-value"), ([*inline, "--dry-run"], None)):
+                            (["--resolve=" + words], "bad-resolve"), (["--caller"], "bad-caller"), ([*inline, "--dry-run"], None)):
             with self.subTest(flags=flags):
                 result = self.invoke(*BODY, *flags, code=2 if code else 0)
                 self.assertEqual(result["error_code"], code)
-                if code not in ("bad-repo", "bad-pr", "bad-flag-value"):
+                if code not in ("bad-repo", "bad-pr"):
                     self.assertEqual((result["repo"], result["pr"]), ("octo/demo", 7))
                 self.assertNotIn(words, self.log.read_text())
         self.assertNotIn(words, self.cache.read_text())
@@ -466,13 +485,76 @@ class Journeys(unittest.TestCase):
                 self.assertEqual((result["error_code"], result["posted_id"], result["posted_url"]), ("invalid-receipt", 91, None))
                 self.assertNotIn("sentinel-words", self.log.read_text() + self.cache.read_text())
 
-    def test_help_explains_every_field_outcome_and_empty_value(self):
-        result = self.invoke(*BODY)
-        described = reply.__doc__.split("The summary always has every field below.")[1]
-        for name in [*result, "posted", "posted-resolved", "posted-left-open", "resolved", "dry-run", "refused", "failed", "partial"]:
-            self.assertRegex(described, r"(?<![\w-])%s(?![\w-])" % name)
-        empty = [name for name, value in result.items() if value is None]
-        self.assertEqual(empty, ["reply_to", "thread_id", "root_id", "path", "line", "side", "commit_id", "resolve_skipped_reason", "error_code"])
+    def test_words_from_github_settings_and_the_cache_reach_neither_the_log_nor_the_cache(self):
+        words = "planted words"
+        folder = self.root / words
+        folder.mkdir()
+        (folder / "gh").symlink_to(self.root / "gh")
+        inline = ["--path", words, "--line", "1"]
+        for name, flags, env, code, empty in (
+                ("login", [], dict(LOGIN=words), 2, ["viewer"]), ("head", inline, dict(HEAD_SHA=words), 0, ["commit_id"]),
+                ("thread", ["--reply-to", "3000000000"], dict(THREAD=words), 0, ["thread_id"]), ("link", [], dict(RECEIPT_URL=URL + words), 3, ["posted_url"]),
+                ("config folder", [], dict(GH_CONFIG_DIR=str(folder)), 0, []), ("config home", [], dict(XDG_CONFIG_HOME=str(folder)), 0, []),
+                ("gh path", [], dict(PR_THREAD_REPLY_GH_BIN=str(folder / "gh")), 0, []), ("host", [], dict(GH_HOST=words), 3, ["posted_url"])):
+            with self.subTest(name):
+                self.cache.unlink(missing_ok=True)
+                self.log.unlink(missing_ok=True)
+                self.invoke(*BODY, *flags, code=code, **env)
+                self.assertEqual([self.record[field] for field in empty], [None] * len(empty))
+                self.record["path"] = None  # an accepted path is kept on purpose
+                self.assertNotIn("planted", json.dumps(self.record) + (self.cache.read_text() if self.cache.exists() else ""))
+
+    def test_an_unusable_cache_entry_is_skipped_and_the_good_ones_stay(self):
+        words = "planted words"
+        self.invoke(*BODY)
+        good = json.loads(self.cache.read_text())
+        self.assertRegex(next(iter(good)), r"\A[0-9a-f]{64}\Z")
+        entry = next(iter(good.values()))
+        key = "0" * 64
+        for bad in ({words: entry}, {key: dict(entry, login=words)}, {key: dict(entry, timestamp=words)}, {key: dict(entry, note=words)}, {key: words}):
+            with self.subTest(bad=bad):
+                self.cache.write_text(json.dumps({**good, **bad}))
+                self.invoke(*BODY)
+                self.assertNotIn("viewer", self.kinds, "the good entry is still used")
+                self.assertIn("skipped 1 unusable login cache entries", self.stderr)
+                self.invoke(*BODY, GH_CONFIG_DIR=str(self.root / "other"))
+                saved = json.loads(self.cache.read_text())
+                self.assertEqual((len(saved), {k: saved[k] for k in good}), (2, good))
+                self.assertNotIn(words, self.cache.read_text() + self.stderr)
+        for whole in ("broken " + words, "[]"):
+            self.cache.write_text(whole)
+            self.invoke(*BODY)
+            self.assertIn("the login cache is not usable", self.stderr)
+            self.assertNotIn(words, self.cache.read_text() + self.stderr)
+
+    def test_a_caller_may_be_a_long_skill_path_or_hold_a_plus_sign(self):
+        for caller in ("skill:" + "a-long-folder/" * 8 + "leaving-pr-comments", "ci/review+linux", "review@2.1"):
+            self.invoke(*BODY, "--caller", caller, "--dry-run")
+            self.assertEqual(self.record["caller"], caller)
+
+    def test_help_output_describes_what_real_runs_return(self):
+        shown = subprocess.run([SCRIPT, "--help"], text=True, capture_output=True, env=self.env).stdout
+        table = shown.split("The summary always has every field below.")[1]
+        described = {}
+        for names, text in re.findall(r"^  (\w+(?:, \w+)*)  +(.*(?:\n {4,}.*)*)", table, re.M):
+            described.update(dict.fromkeys(names.split(", "), " ".join(text.split())))
+        posted = self.invoke(*BODY)
+        self.assertEqual(set(described), set(posted))
+        for outcome in ("posted", "posted-resolved", "posted-left-open", "resolved", "dry-run", "refused", "failed", "partial"):
+            self.assertRegex(table, r"(?<![\w-])%s(?![\w-])" % outcome)
+        no_parent = self.invoke(*BODY, CASE="fallback-no-parent", GH_HOST="enterprise.test", code=3)
+        self.assertEqual((bool(no_parent["posted_url"]), no_parent["verified"]), (True, False))
+        self.assertIn("filled on exit 3 when the pull request was not confirmed: verified tells", described["posted_url"])
+        refused = self.invoke(*BODY, *THREAD, "--resolve", CASE="human", code=1)
+        self.assertEqual((refused["thread_id"], refused["root_id"]), ("T", None))
+        self.assertIn("null without a thread, and when the thread is refused", described["root_id"])
+        for result in (posted, no_parent, refused, self.invoke(*BODY, CASE="no-url", code=3), self.invoke(*BODY, *THREAD, CASE="wrong", code=2)):
+            for name, value in result.items():
+                if value is None:
+                    self.assertRegex(described[name], r"(?<!never )null", name)
+        arguments = self.invoke(*BODY, "--line", "x", "--dry-run", "--caller", "review", code=2)
+        self.assertIn("When the arguments are refused, only repo, pr and mode can be filled.", table)
+        self.assertEqual({name for name, value in arguments.items() if value}, {"action_id", "utc", "duration_ms", "exit", "outcome", "error_code", "repo", "pr"} - ({"duration_ms"} if not arguments["duration_ms"] else set()))
 
     def test_header_without_comment_never_posts(self):
         result = self.invoke(*BODY, body=HEADER.rstrip() + "\n", code=2)
