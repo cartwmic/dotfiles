@@ -31,7 +31,7 @@ import old_suite  # noqa: E402
 
 HOOKS = ROOT / "dot_local/share/agent-harness/hooks"
 ADAPTER = HOOKS / "executable_browse_only_antigravity.py"
-SHARED = ("browse_only_hook.py", "browse_only.py")
+SHARED = ("browse_only_hook.py", "browse_only.py", "guard_deadline.py")
 CASES = ROOT / "tests/browse-only/cases.json"
 NAME = "agent-harness-shell-guard"
 MARK = "browse_only_antigravity.py"
@@ -225,9 +225,13 @@ class AntigravityBrowseOnly(unittest.TestCase):
             ("not json", {}, row("error", "JSONDecodeError"))):
             with self.subTest(raw=raw[:60]):
                 self.assertEqual(self.rows(raw), (passed, expected))
-        for name, answer in (("TimeoutExpired", subprocess.TimeoutExpired("hook", 20)), ("CalledProcessError", [subprocess.CompletedProcess("hook", 1, "", "hidden-error")])):
+        timed_out = [{"action": "refuse", "rule": "timed-out", "check": "browse-only check", "limit": "antigravity", "timed_out_s": 25}]
+        for name, answer, passed, expected in (("TimeoutExpired", subprocess.TimeoutExpired("hook", 25), {"decision": "deny"}, timed_out),
+                                               ("CalledProcessError", [subprocess.CompletedProcess("hook", 1, "", "hidden-error")], {}, row("error", "CalledProcessError"))):
             with self.subTest(answer=name), mock.patch.object(self._agy_mod.subprocess, "run", side_effect=answer):
-                self.assertEqual(self.rows(file_payload("read_file", "/hidden-path")), ({}, row("error", name)))
+                out, rows = self.rows(file_payload("read_file", "/hidden-path"))
+                self.assertEqual("did not finish in 25 seconds" in out.pop("reason", ""), name == "TimeoutExpired")
+                self.assertEqual((out, rows), (passed, expected))
         with mock.patch.object(self._agy_mod, "HOOK", "absent.py"):
             self.assertEqual(self.rows(payload("ls")), ({"decision": "allow"}, row("error", "FileNotFoundError")))
         self.assertEqual(self.rows(file_payload("read_file", "/work/a"), lambda raw: self.guard(raw, force_subprocess=False)), ({}, []))

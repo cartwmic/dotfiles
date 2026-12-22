@@ -170,7 +170,7 @@ import subprocess
 import sys
 from collections import namedtuple
 
-from refuse_pattern_kill import ASSIGN, HOME_SEARCH, SHELLS, SKIP, WRAPPERS, Scan, _base, _command_words, home_search_refused, shell_script, unwrap
+from refuse_pattern_kill import ASSIGN, HOME_SEARCH, LAND_REVIEW_LOOKUP_S, SHELLS, SKIP, WRAPPERS, Scan, _base, _command_words, home_search_refused, shell_script, unwrap
 import gh_surface as gs
 
 HOMELAB = "kubernetes-admin@kubernetes"
@@ -1399,10 +1399,23 @@ def raw_merge_rule(walk, ctx):
             continue
         if switch != "1":
             repo = _merge_repo(gh, cmd, ctx)
-            if not repo or not ctx.requires_land_review or not ctx.requires_land_review(repo):
+            if not repo or not ctx.requires_land_review:
+                continue
+            required = ctx.requires_land_review(repo)
+            if required is None:
+                return _merge_timed_out()
+            if not required:
                 continue
         return _merge_refusal("Raw merges are refused in agent sessions. Use land <pr> or land --override <card-id>.", "raw merge outside land")
     return None
+
+
+def _merge_timed_out():
+    """GitHub did not say in time whether this repository takes merges only through `land`, so the merge is refused, not passed on unchecked."""
+    refusal = _merge_refusal("refused in agent sessions: the merge check did not finish: GitHub did not say in %d seconds whether this repository allows only reviewed merges. The merge did not run. "
+                             "Run it once more. If it is refused again, stop and tell your lead: GitHub is slow or out of reach." % LAND_REVIEW_LOOKUP_S, "the land review lookup ran out of time")
+    refusal.log["timed_out_s"] = LAND_REVIEW_LOOKUP_S
+    return refusal
 
 
 def merge_rule(walk, ctx):
@@ -1567,6 +1580,7 @@ PUBLIC_COMMENT = (
     "the owner's name). Write it to a file made by mktemp, check the file, and post from it: `public-text-check --repo %s --file comment=F && gh %s %s ... --body-file F`. "
     + CHECK_COUNTS +
     "The check names the class and the line of each hit and never prints the text; a false hit passes with PUBLIC_TEXT_SKIP=\"reason\" in front of it, and each use is logged and counted.")
+VISIBILITY_LOOKUP_S = 10  # shorter than DEADLINE_S of refuse_pattern_kill.py, so a slow lookup gets this rule's own answer
 COMMENT_VERBS = (("pr", "comment"), ("issue", "comment"), ("pr", "review"))
 
 
@@ -1581,7 +1595,7 @@ def _visibility(ctx, repo):
     if ctx.visibility is not None:
         return ctx.visibility(repo)
     try:
-        run = subprocess.run(["public-text-check", "--repo", repo, "--visibility"], capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+        run = subprocess.run(["public-text-check", "--repo", repo, "--visibility"], capture_output=True, text=True, timeout=VISIBILITY_LOOKUP_S, stdin=subprocess.DEVNULL)
         return run.stdout.strip() if run.returncode == 0 and run.stdout.strip() in ("private", "public") else "unknown"
     except Exception:
         return "unknown"
