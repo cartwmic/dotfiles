@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,6 +29,7 @@ fleet_view = SimpleNamespace(**runpy.run_path(str(SCRIPT)))
 REAL_OPEN_ITEMS = ROOT / "dot_local/bin/executable_open-items"
 NOW = "2026-12-08T20:00:00Z"
 COORDINATOR = "mcp:coordinator"
+SHA = "d" * 40
 
 FAKE_OPEN_ITEMS = """#!/usr/bin/env python3
 import json, os, sys
@@ -88,22 +90,22 @@ class FleetFormatting(unittest.TestCase):
 
     def test_a_quote_past_800_characters_ends_at_a_sentence_with_more_in_the_thread(self):
         sentences = ["Sentence %02d ends here." % n for n in range(1, 200)]
-        self.assertEqual(fleet_view.first_paragraph(" ".join(sentences)),
+        self.assertEqual(fleet_view.lead_quote(" ".join(sentences)),
                          " ".join(sentences[:34]) + " (more in the thread)")
 
     def test_a_quote_past_800_characters_never_splits_a_link_or_a_word(self):
         text = "word " * 150 + "https://example.org/" + "p" * 120 + " and the tail is here."
-        self.assertEqual(fleet_view.first_paragraph(text), " ".join(["word"] * 150) + " (more in the thread)")
+        self.assertEqual(fleet_view.lead_quote(text), " ".join(["word"] * 150) + " (more in the thread)")
         huge = "https://example.org/" + "q" * 900
-        self.assertEqual(fleet_view.first_paragraph(huge), huge)
+        self.assertEqual(fleet_view.lead_quote(huge), huge)
 
     def test_a_cut_never_lands_inside_a_markdown_link_label(self):
         text = "x " * 385 + "See [the fix. it here and more words](http://a.b) " + "y " * 100
-        self.assertEqual(fleet_view.first_paragraph(text), "x " * 385 + "See (more in the thread)")
+        self.assertEqual(fleet_view.lead_quote(text), "x " * 385 + "See (more in the thread)")
 
     def test_a_first_word_over_800_characters_is_cut_at_the_next_space(self):
         text = "w" * 900 + " " + "tail words " * 50
-        self.assertEqual(fleet_view.first_paragraph(text), "w" * 900 + " (more in the thread)")
+        self.assertEqual(fleet_view.lead_quote(text), "w" * 900 + " (more in the thread)")
 
     def test_a_later_paragraph_is_never_dropped_without_a_marker(self):
         self.assertEqual(fleet_view.lead_quote("First paragraph.\n\nSecond paragraph with the detail."),
@@ -125,6 +127,41 @@ class FleetFormatting(unittest.TestCase):
             thread = {"updatedAt": "2026-12-08T10:00:00Z", **fields}
             self.assertEqual(fleet_view.idle_reason(thread, "Building.\nIdle: should not show", now), "")
             self.assertEqual(fleet_view.lead_quote("Building.\nIdle: should not show"), "Building.")
+
+
+class FleetCounts(unittest.TestCase):
+    """build() on records in memory: no database, no files, no process."""
+
+    def data(self, **fields):
+        return {"threads": [], "closed_leads": [], "other_threads": {}, "active_runs": [], "run_threads": {}, "questions": [], "changes_ended": [],
+                "decisions_ended": [], "coordinator": COORDINATOR, "leads_outside_hq": 0, "actions": {"merged": [], "refused": [], "latest_refusal": {}, "ignored": 0},
+                "gate_read": {"entries": [], "folds": {}, "json_error": None, "table_missing": False, "table_path": ""}, **fields}
+
+    def lead(self, tid, hours, parked=False):
+        at = fleet_view.fs.parse_time(NOW) - timedelta(hours=hours)
+        return {"threadId": tid, "title": tid, "updatedAt": at.isoformat(), "parked": parked}
+
+    def build(self, show_all=False, **fields):
+        return fleet_view.build(self.data(**fields), fleet_view.fs.parse_time(NOW), show_all=show_all)
+
+    def test_active_in_the_last_day_means_updated_in_it_or_a_run_reporting_and_a_decision_card_is_not_a_run(self):
+        leads = [self.lead("fresh", 1), self.lead("day-old", 24), self.lead("busy", 30), self.lead("asking", 30), self.lead("quiet", 49)]
+        runs = [{"runId": "r1", "workflow": "change", "title": "change a", "status": "running"},
+                {"runId": "r2", "workflow": "decision", "title": "decision b", "status": "waiting"}]
+        text, counts = self.build(threads=leads, active_runs=runs, run_threads={"r1": "busy", "r2": "asking"})
+        self.assertIn("**Open (5 leads, 3 active in the last day)**", text)
+        self.assertEqual((counts["open"], counts["open_idle_48h"], counts["parked_count"], counts["coordinator_runs"]), (5, 1, 0, 0))
+
+    def test_parked_leads_fold_into_one_line_with_the_oldest_age_until_all_is_asked(self):
+        leads = [self.lead("fresh", 1), self.lead("parked-a", 72, True), self.lead("parked-b", 48, True)]
+        folded, counts = self.build(threads=leads)
+        self.assertIn("- Parked (>24h idle): 2 leads — oldest 3d; run `fleet-view --all` to list", folded)
+        self.assertNotIn("parked-a", folded)
+        self.assertEqual((counts["parked_ids"], counts["parked_oldest_s"]), (["parked-b", "parked-a"], 259200))
+        expanded, same = self.build(threads=leads, show_all=True)
+        self.assertNotIn("Parked (", expanded)
+        self.assertTrue("parked-a" in expanded and "parked-b" in expanded)
+        self.assertEqual(same, counts)
 
 
 class FleetCase(unittest.TestCase):
@@ -156,7 +193,7 @@ class FleetCase(unittest.TestCase):
     def env(self, **extra):
         self.con.commit()
         (self.dir / "oi.json").write_text(json.dumps(self.oi), encoding="utf-8")
-        env = dict(os.environ, FLEET_VIEW_T3_DB=str(self.db), FLEET_VIEW_STATE=str(self.state), FLEET_VIEW_LOG=str(self.log),
+        env = dict(os.environ, AGENT_COORDINATOR_THREAD_ID="", FLEET_VIEW_T3_DB=str(self.db), FLEET_VIEW_STATE=str(self.state), FLEET_VIEW_LOG=str(self.log),
                    FLEET_VIEW_NOW=NOW, FLEET_VIEW_COORDINATOR_DIR=str(self.dir), TZ="UTC",
                    FLEET_VIEW_HQ_ROOT="/home/u/.local/share/coordinator-workspace",
                    FLEET_VIEW_OPEN_ITEMS=str(self.oi_bin), FAKE_OI_CONFIG=str(self.dir / "oi.json"), FAKE_OI_CALLS=str(self.oi_calls),
@@ -214,7 +251,7 @@ class FleetView(FleetCase):
         self.add_run("r-gate", "change", "ci-under-120", detail="repair-stop-gaps-r5", reports_to=COORDINATOR)
         self.add_run("r-dec", "decision", "proof-b")
         receipts = [json.dumps({"ts": "2026-12-08T1%d:00:00Z" % n, "action": "land", "stage": "result",
-                                "outcome": "merged", "change_id": f"m{n}", "repo": "o/r", "prs": [160 + n]})
+                                "outcome": "merged", "change_id": f"m{n}", "repo": "o/r", "prs": [160 + n], "merge_sha": SHA})
                     for n in range(7)]
         (self.dir / "actions.jsonl").write_text("\n".join(receipts) + "\n")
         for rid, status, outcome in (("built", "completed", "completed"), ("failed", "completed", "verify-failed"),
@@ -256,7 +293,7 @@ class FleetView(FleetCase):
         self.assertEqual(self.section(out, "Stuck"), ["**Stuck (0)**", "Nothing."])
 
         opened = self.section(out, "Open")
-        self.assertEqual(opened[0], "**Open (5 leads, 3 active in the last day)**")
+        self.assertEqual(opened[0], "**Open (5 leads, 4 active in the last day)**")
         # newest activity first; a lead and its link, its state, age and each open pull request as a link; the run that reports to it with its Plane key; its last words whole
         self.assertEqual(opened[1], "- [Garden dotfiles](t3-thread://v2/env-test/mcp:lead-a) — idle 5m, started 1d ago, "
                                     "open PRs [#1600](https://github.com/o/r/pull/1600), [#1601](https://github.com/o/r/pull/1601)")
@@ -285,11 +322,11 @@ class FleetView(FleetCase):
             "**Closed, last 24 h**",
             "1 lead closed · 7 merged · 0 refused · 1 built · 2 ended without finishing",
             "- [Decision inbox](t3-thread://v2/env-test/mcp:lead-done): “Merged and proven live.”",
-            "- merged o/r [#166](https://github.com/o/r/pull/166)",
-            "- merged o/r [#165](https://github.com/o/r/pull/165)",
-            "- merged o/r [#164](https://github.com/o/r/pull/164)",
-            "- merged o/r [#163](https://github.com/o/r/pull/163)",
-            "- merged o/r [#162](https://github.com/o/r/pull/162)",
+            "- merged o/r [#166](https://github.com/o/r/pull/166) (`dddddddd`)",
+            "- merged o/r [#165](https://github.com/o/r/pull/165) (`dddddddd`)",
+            "- merged o/r [#164](https://github.com/o/r/pull/164) (`dddddddd`)",
+            "- merged o/r [#163](https://github.com/o/r/pull/163) (`dddddddd`)",
+            "- merged o/r [#162](https://github.com/o/r/pull/162) (`dddddddd`)",
         ])
         self.assertNotIn("Closed last week", out)
 
@@ -299,7 +336,7 @@ class FleetView(FleetCase):
             "coordinator_runs": 3, "leads_outside_hq": 1, "parked_count": 1, "parked_oldest_s": 259200, "closed_24h": 1, "merged_24h": 7,
             "needs_you_above": False, "closed_ids": ["mcp:lead-done"],
             "open_ids": ["mcp:lead-a", "mcp:lead-s", "mcp:lead-b", "mcp:lead-old-busy", "mcp:lead-old"],
-            "parked_ids": ["mcp:lead-old"], "refused_24h": 0, "displayed_refusals": [],
+            "parked_ids": ["mcp:lead-old"], "refused_24h": 0, "ignored_24h": 0, "displayed_refusals": [],
             "displayed_merges": [{"change_id": f"m{n}", "run": "", "action": "land"} for n in (6, 5, 4, 3, 2)],
         })
         self.assertEqual((row["gate_missed"], row["gate_duplicates"], row["gate_duplicates_top_block"], row["gate_table_missing"], row["gate_fold_errors"]),
@@ -362,6 +399,41 @@ class FleetView(FleetCase):
             "2 decisions could not reach Main in the last 24 h while the inbox was off; check the Coordinator thread.",
         ])
         self.assertEqual(self.rows()[0]["needs_you"], 0)
+
+    AT_AND_AFTER_NOW = (("at", NOW), ("after", "2026-12-08T20:00:00.000001Z"))
+
+    def test_a_receipt_stamped_after_now_neither_counts_nor_clears_a_refusal_but_one_at_now_does(self):
+        receipt = {"action": "land", "stage": "result", "repo": "o/r", "prs": [7], "change_id": "c", "run": "r"}
+        refused = dict(receipt, ts="2026-12-08T19:00:00Z", outcome="refused", failed_stage="review", reason="proof is missing")
+        self.add_thread("mcp:lead", "Lead", "words", prs=[pr_obj("o/r", 7)])
+        # the merge is the same run's newer result in one case, and another run's in the other
+        for run in ("r", "retry"):
+            for name, stamp in self.AT_AND_AFTER_NOW:
+                with self.subTest(run=run, merge=name):
+                    merged = dict(receipt, ts=stamp, outcome="merged", run=run, merge_sha=SHA)
+                    (self.dir / "actions.jsonl").write_text(json.dumps(refused) + "\n" + json.dumps(merged) + "\n", encoding="utf-8")
+                    done = self.view()
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    row = self.rows()[-1]
+                    self.assertEqual("land refused at review: proof is missing" in done.stdout, name == "after", done.stdout)
+                    self.assertEqual((row["merged_24h"], len(row["displayed_refusals"])), (1, 0) if name == "at" else (0, 1))
+
+    def test_a_lead_closed_after_now_is_not_closed_in_the_last_day_but_one_at_now_is(self):
+        for name, stamp in self.AT_AND_AFTER_NOW:
+            self.add_thread("mcp:closed-" + name, "Closed " + name, "Done.", settled_at=stamp)
+        self.assertIn("1 lead closed", self.view().stdout)
+        self.assertEqual(self.rows()[0]["closed_ids"], ["mcp:closed-at"])
+
+    def test_a_run_ended_after_now_is_not_counted_in_the_last_day_but_one_at_now_is(self):
+        for name, stamp in self.AT_AND_AFTER_NOW:
+            self.add_run("built-" + name, "change", name, status="completed", ended_at=stamp, result={"outcome": "completed"})
+            self.add_run("failed-" + name, "change", name, status="failed", ended_at=stamp)
+        self.assertIn("1 built · 1 ended without finishing", self.view().stdout)
+
+    def test_a_decision_sent_after_now_gives_no_notice_but_one_at_now_does(self):
+        for name, stamp in self.AT_AND_AFTER_NOW:
+            self.add_run("d-" + name, "decision", name, status="completed", ended_at=stamp, result={"outcome": "off"})
+        self.assertIn("1 decision went to Main chat in the last 24 h", self.view().stdout)
 
     def test_a_waiting_decision_with_no_card_yet_is_not_listed_until_t3_has_its_card(self):
         # the top block reads open-items --json, which lists a decision only once T3 holds its question card
@@ -505,7 +577,7 @@ class FleetView(FleetCase):
                 env = self.env(**env_add)
                 for gone in ("FLEET_VIEW_STATE", "FLEET_VIEW_LOG") + (("XDG_STATE_HOME",) if name == "home" else ()):
                     env.pop(gone, None)
-                done = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True, env=env, check=False)
+                done = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True, env=env, check=False, timeout=30)
                 self.assertEqual(done.returncode, 0, done.stderr)
                 (row,) = [json.loads(line) for line in (base / "agent-ops/fleet.jsonl").read_text(encoding="utf-8").splitlines()]
                 self.assertEqual(row["outcome"], "ok")
@@ -554,6 +626,19 @@ class FleetView(FleetCase):
         self.assertIn("statev2.sqlite", row["error"])
         self.assertNotIn("open", row)
 
+    def test_an_ignored_landing_is_said_under_closed_and_logged(self):
+        landing = {"ts": "2026-12-08T19:00:00Z", "action": "land", "stage": "result", "outcome": "merged", "repo": "o/r", "prs": [7], "change_id": "m"}
+        said = "landing results ignored: their evidence is missing in actions.jsonl"
+        for name, rows, count in (("no hash", [landing, dict(landing, merge_sha="d" * 8)], 2), ("full hash", [dict(landing, merge_sha=SHA)], 0)):
+            with self.subTest(name=name):
+                (self.dir / "actions.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+                done = self.view()
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual("- 2 " + said in self.section(done.stdout, "Closed, last 24 h"), count == 2, done.stdout)
+                self.assertEqual("ignored" in done.stdout, count == 2, done.stdout)
+                row = self.rows()[-1]
+                self.assertEqual((row["ignored_24h"], row["merged_24h"], row["outcome"]), (count, 0 if count else 1, "ok"))
+
     def test_failed_receipt_read_keeps_the_lead_and_marks_the_log_partial(self):
         self.add_thread("mcp:lead-a", "Garden dotfiles", "words")
         (self.dir / "actions.jsonl").mkdir()
@@ -561,8 +646,26 @@ class FleetView(FleetCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("- [Garden dotfiles](t3-thread://v2/env-test/mcp:lead-a) — idle 5m, started 1d ago\n", done.stdout)
         self.assertIn("actions.jsonl could not be read", done.stdout)
-        self.assertEqual(self.rows()[0]["outcome"], "partial")
-        self.assertIn("actions_error", self.rows()[0])
+        self.assertIn("0 leads closed · unknown merged · unknown refused · 0 built", done.stdout)
+        self.assertEqual(self.view("--gate-measures").returncode, 1)
+        for row in self.rows():
+            self.assertEqual((row["outcome"], row["merged_24h"], row["refused_24h"], row["ignored_24h"]), ("partial", None, None, None))
+            self.assertIn("actions_error", row)
+        self.assertEqual(len(self.rows()), 2)
+
+    def test_a_damaged_change_runs_file_is_an_error_and_the_other_keys_still_show(self):
+        self.add_run("r-good", "change", "good", reports_to=COORDINATOR, plane="AGENT-7")
+        self.add_run("r-none", "change", "no-file", reports_to=COORDINATOR)
+        self.add_run("r-bad", "change", "bad", reports_to=COORDINATOR)
+        for name, raw in (("array", b"[]"), ("not JSON", b"{"), ("not UTF-8", b"\xff")):
+            with self.subTest(name=name):
+                (self.state / "change-runs/r-bad.json").write_bytes(raw)
+                done = self.view()
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("browse/AGENT-7/", done.stdout)
+                self.assertIn("(change-runs: could not read the file of r-bad. Plane keys may be missing.)", done.stdout)
+                row = self.rows()[-1]
+                self.assertEqual((row["outcome"], row["plane_keys_error"]), ("partial", "change-runs: could not read the file of r-bad"))
 
     def test_no_coordinator_thread_file_and_no_log_folder_do_not_stop_it(self):
         (self.state / "coordinator-thread-id").unlink()
@@ -576,9 +679,16 @@ class FleetView(FleetCase):
 
     def test_bad_arguments_exit_2_and_read_nothing(self):
         done = self.view("--nope")
-        self.assertEqual(done.returncode, 2)
+        self.assertEqual((done.returncode, done.stdout), (2, ""))
+        self.assertTrue(done.stderr.startswith("usage: fleet-view [-h]"), done.stderr)
+        self.assertTrue(done.stderr.endswith("\nfleet-view: error: unrecognized arguments: --nope\n"), done.stderr)
         self.assertFalse(self.oi_calls.exists())
-        self.assertFalse(self.log.exists())
+        (row,) = self.rows()
+        self.assertEqual({key: row[key] for key in row if key not in ("utc", "id", "duration_ms")}, {
+            "action": "fleet-view", "door": None, "show_all": None, "outcome": "usage-error", "error": "unrecognized arguments"})
+        self.assertRegex(row["utc"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertIsInstance(row["duration_ms"], int)
+        self.assertTrue(row["id"])
 
     def test_open_items_mark_finished_leads_and_age_a_paused_run_from_its_first_seen(self):
         self.full_picture()
@@ -882,7 +992,7 @@ class NeedsWaitingStuck(FleetCase):
     def test_gate_measures_writes_one_row_with_its_door_and_makes_no_fourth_call(self):
         self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "ask", "Owner?")])
         (self.dir / "actions.jsonl").write_text(json.dumps({
-            "ts": NOW, "change_id": "m1", "action": "land", "stage": "result", "outcome": "merged",
+            "ts": NOW, "change_id": "m1", "action": "land", "stage": "result", "outcome": "merged", "merge_sha": SHA,
         }))
         done = self.view("--gate-measures")
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -944,17 +1054,32 @@ class NeedsWaitingStuck(FleetCase):
         self.assertEqual((logged["gates_cleared_24h"], logged["gates_cleared_median_age_ms"]), (3, 5400000))
         self.assertIn("Gates cleared from open-items, last 24 h: 3 (median age 1.5 h)", done.stdout)
 
+    def test_gate_measures_leave_out_workflow_rows_stamped_after_now_but_count_one_at_now(self):
+        stamps = (NOW, "2026-12-08T20:00:00.000001Z")
+        for field, fields in (("workflow_rows_24h", {"outcome": "dup-refused"}),
+                              ("gates_cleared_24h", {"outcome": "open-cleared", "kind": "gate", "ageMs": 1})):
+            with self.subTest(field=field):
+                (self.state / "workflows.jsonl").write_text("".join(json.dumps(dict(fields, utc=stamp)) + "\n" for stamp in stamps), encoding="utf-8")
+                done = self.view("--gate-measures")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                logged = self.rows()[-1][field]
+                self.assertEqual(logged["dup-refused"] if field == "workflow_rows_24h" else logged, 1)
+
     def test_gate_measures_with_no_workflows_jsonl_counts_zero_rows_and_an_unreadable_one_is_unknown_and_partial(self):
         done = self.view("--gate-measures")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(sum(self.rows()[0]["workflow_rows_24h"].values()), 0)
         self.assertIn("last 24 h: none", done.stdout)
-        (self.state / "workflows.jsonl").mkdir()
-        bad = self.view("--gate-measures")
-        self.assertEqual(bad.returncode, 1)
-        self.assertIsNone(self.rows()[-1]["workflow_rows_24h"])
-        self.assertEqual(self.rows()[-1]["outcome"], "partial")
-        self.assertIn("last 24 h: unknown", bad.stdout)
+        log = self.state / "workflows.jsonl"
+        for name, damage in (("not UTF-8", lambda: log.write_bytes(b"\xff\n")), ("a folder", lambda: (log.unlink(), log.mkdir()))):
+            with self.subTest(name=name):
+                damage()
+                bad = self.view("--gate-measures")
+                self.assertEqual(bad.returncode, 1)
+                self.assertIsNone(self.rows()[-1]["workflow_rows_24h"])
+                self.assertEqual(self.rows()[-1]["outcome"], "partial")
+                self.assertIn("workflows.jsonl", self.rows()[-1]["workflow_rows_error"])
+                self.assertIn("last 24 h: unknown", bad.stdout)
 
     def test_a_card_folded_by_folded_cards_needs_no_match_call_and_shows_on_its_gate_line(self):
         self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "approve-plan", "Approve the plan?", folded=["r-c"]),
@@ -1102,7 +1227,7 @@ class NeedsWaitingStuck(FleetCase):
         stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
         real = {"FLEET_VIEW_OPEN_ITEMS": str(REAL_OPEN_ITEMS), "DECISION_T3_BIN": str(t3), "QUESTIONS": str(self.dir / "questions.json"), "OPEN_ITEMS_DECISION_ANSWER_BIN": str(stub),
                 "DECISION_CLI_LOG": str(self.dir / "decision-cli.jsonl"), "XDG_STATE_HOME": str(self.dir / "xdg")}
-        listed = subprocess.run([str(REAL_OPEN_ITEMS)], capture_output=True, text=True, env=self.env(**real), check=False)
+        listed = subprocess.run([str(REAL_OPEN_ITEMS)], capture_output=True, text=True, env=self.env(**real), check=False, timeout=30)
         self.assertIn(listed.returncode, (0, 2), listed.stderr)
         self.assertIn("Gate table missing:", listed.stdout)
         gates = re.findall(r"^\d+\. \[([^\]]+)\]", listed.stdout, re.M)

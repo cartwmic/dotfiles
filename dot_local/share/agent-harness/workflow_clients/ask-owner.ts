@@ -152,6 +152,11 @@ export function readRelay(): { relayThreadId: string; environmentId: string; coo
   }
 }
 
+export function isRelayTarget(threadId: string, relay = readRelay()): boolean {
+  const id = bareId(threadId);
+  return relay !== null && id !== "" && id === bareId(relay.coordinatorThreadId);
+}
+
 /** The message the relay thread receives. It carries the instruction, but the relay thread only accepts it when it was created with the standing first prompt (docs/container-mode.md); the notice body follows the first BODY line byte for byte. */
 function relayMessage(environmentId: string, threadId: string, nonce: string, body: string): string {
   return [
@@ -247,7 +252,7 @@ export function sendToThread(
     let route: "relay" | "direct" = "direct";
     try {
       const relay = readRelay();
-      if (relay && bareId(threadId) !== "" && bareId(threadId) === bareId(relay.coordinatorThreadId)) {
+      if (relay && isRelayTarget(threadId, relay)) {
         route = "relay";
         return await sendViaRelay(run, relay, message);
       }

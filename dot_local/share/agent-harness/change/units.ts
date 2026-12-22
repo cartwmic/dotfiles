@@ -14,10 +14,6 @@ export function hunks(diff: string): Hunk[] {
   return result;
 }
 
-export function sameDiff(before: Uint8Array, after: Uint8Array): boolean {
-  return before.length === after.length && before.every((byte, i) => byte === after[i]);
-}
-
 // A UTF-8 byte is a conservative upper bound for a byte-fallback tokenizer.
 // Count the entire serialized input including intent and per-unit labels.
 export function chunks(units: Hunk[], prefix: string, context_length: number) {

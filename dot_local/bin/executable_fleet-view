@@ -14,7 +14,8 @@ in this order (the output contract):
                       agent gate or paused run with no usable time is stuck too.
                       Stuck also says `Gate table missing: <path>` when open-items reported that, and when `open-items --json` failed it
                       says `Main's list failed: <error>` and lists every open question T3 gives, so nothing is hidden.
-  4. Open             lead threads that are not settled, newest activity first (unchanged).
+  4. Open             lead threads that are not settled, newest activity first. The heading counts as active in the last day each lead
+                      that was updated in the last 24 h or has an active run reporting to it.
   5. Reporting to the Coordinator, then Closed, last 24 h (unchanged).
 
 Each gate, card and paused run is one row in exactly one of the three sections, so it prints once. A paused run is dropped when an
@@ -59,7 +60,10 @@ fleet_sources classifies top-level agent threads across projects, excluding the 
 Leads idle over 24 hours with no open PR or active work are grouped as parked unless --all is given. A run joins a thread
 through its resolve-thread step. The Plane key comes from agent-ops/change-runs/<run id>.json. Merges and refusals come
 from terminal land and owner-override receipts in coordinator/actions.jsonl. An unresolved refusal stays on its open PR
-even when the refusal predates the 24-hour counts.
+even when the refusal predates the 24-hour counts. A record stamped after the observation time is left out of every
+last-24-hours figure, and such a receipt never clears a refusal; one stamped exactly at that time counts. A merge or override
+without its evidence (the full merge hash, and for an override its card and reason) counts as no merge: one line under Closed says
+how many were ignored.
 
 open-items.json (in the agent-ops folder; written by the watchdog's stall ladder, read here, never written) is read for the paused-run
 items and the finished-lead items, joined by run id or thread id. A file that cannot be read, or is not the v1 shape, is rejected as a
@@ -70,13 +74,15 @@ FLEET_VIEW_STATE (agent-ops folder), FLEET_VIEW_COORDINATOR_DIR (receipt folder)
 FLEET_VIEW_HQ_ROOT (Coordinator workspace path), FLEET_VIEW_NOW (clock, ISO 8601 UTC).
 
 Log: one JSON line per call in $XDG_STATE_HOME/agent-ops/fleet.jsonl (default ~/.local/state/agent-ops/): utc, id, action (`fleet-view`),
-door, outcome (`ok`, `partial` when any read failed, `failed`), duration_ms, needs_you, waiting, stuck, open, open_idle_48h,
+door, outcome (`ok`, `partial` when any read failed, `failed`, `usage-error` for bad arguments), duration_ms, needs_you, waiting, stuck, open, open_idle_48h,
 needs_you_above (effective pointer mode), open_ids (all open lead IDs including parked), closed_ids (last 24 h),
 coordinator_runs, leads_outside_hq, parked_count, parked_ids (parked thread IDs, also with --all),
 parked_oldest_s (oldest parked age in whole seconds, null when none),
-source (sqlite), db_ms, show_all, closed_24h, merged_24h, refused_24h, displayed_merges (one {change_id, run, action}
-per printed receipt, plus repo, prs, ts and merge_sha when it has neither ID), displayed_refusals (one {repo, pr, change_id, failed_stage} per printed PR suffix), and the error
-for a failure. Both displayed lists are empty for --gate-measures. Gate fields:
+source (sqlite), db_ms, show_all, closed_24h, merged_24h, refused_24h,
+ignored_24h (merge and override results without their evidence; all three null when actions.jsonl could not be read),
+displayed_merges (one {change_id, run, action} per printed receipt, plus repo, prs, ts, outcome, merge_sha, failed_stage and
+reason_sha256, a fingerprint, when it has neither ID), displayed_refusals (one per printed
+PR suffix: the same receipt fields plus repo, pr and failed_stage), and the error for a failure. Both displayed lists are empty for --gate-measures. Gate fields:
   gate_missed          int    open-items --measures: owner gates Main's list misses
   gate_missed_max_age_h float  the oldest of those, in hours
   gate_unmapped        int    unmapped rows: log rows with no mover plus open gates with no table row
@@ -88,8 +94,12 @@ for a failure. Both displayed lists are empty for --gate-measures. Gate fields:
   card_item_duplicates int   open cards beyond the first on each item, from open-items --json: two cards on one item give 1. Blank or missing
                               items never count (null if `open-items --json` failed)
   open_items (its item count), open_items_unmatched_paused, open_items_orphan (when open-items.json reads cleanly), and open_items_error
-  (when it cannot be read). Both modes record actions_error when actions.jsonl cannot be read and stewards_error
-  when steward-threads.json exists but cannot be read or decoded. A missing steward registry is allowed.
+  (when it cannot be read). Both modes record and print actions_error when actions.jsonl cannot be read, coordinator_error when
+  coordinator-thread-id is damaged, stewards_error when steward-threads.json or one of its entries is, and plane_keys_error naming
+  the runs whose change-runs file is. A missing file is no error for the last three. threads_error counts and
+  names at most three of the T3 thread rows whose data could not be decoded; the list says so too, because a lead may be missing
+  from it. unreadable_thread_ids then holds the ID of every such row.
+A usage-error row has utc, id, action, outcome, duration_ms and the error (an unrecognized argument is not repeated); door and show_all are null because nothing was parsed.
 Course-change checks, from these fields and utc: gate_missed_max_age_h at 12 or more in the first 7 days; gate_duplicates_top_block above 0
 after day 3; any gate_unmapped above 0; card_item_duplicates above 0 for more than one scan; any `null` in a gate field. The old open_items checks are unchanged. Never a title or message text.
 A failure to write the log never changes the outcome.
@@ -117,13 +127,10 @@ except ImportError as error:
 
 PLANE_ITEM_URL = "https://plane.internal.cartwmic.com/personal/browse/%s/"
 QUOTE_CHARS = 160
-QUOTE_CAP = 800  # a first paragraph longer than this is cut after its last full sentence inside it
 MORE = " (more in the thread)"
 IDLE_PREFIX = "Idle:"  # the line a lead ends its last message with when it stops on purpose (case sensitive, at the start of the line)
 IDLE_REASON_AFTER = timedelta(hours=1)  # an idle lead with no Idle: line shows NO_REASON after this long
 NO_REASON = "no idle reason given"
-LINK_SPAN = re.compile(r"\[[^\]]*\]\([^)]*\)|\S*://\S*")  # a Markdown link or a bare URL: no cut lands inside one
-SENTENCE_END = re.compile(r"""[.!?]["')\]”’]*(?= )""")  # a sentence ends at its punctuation when a space follows
 IDLE_FLAG = timedelta(hours=48)
 WINDOW = timedelta(hours=24)
 NEWEST_MERGES = 5
@@ -132,6 +139,16 @@ OPEN_ITEMS_TIMEOUT_SECONDS = 60
 
 class Failure(Exception):
     """T3 could not be read: exit 1."""
+
+
+class Parser(argparse.ArgumentParser):
+    """argparse, but a wrong call goes to `log_usage` before argparse prints it and exits 2."""
+
+    log_usage = None
+
+    def error(self, message):
+        self.log_usage(message)
+        super().error(message)
 
 
 # ---- the pure half: records in, text and counts out -------------------------------------------------------------------------
@@ -152,33 +169,6 @@ def one_line(text, limit=QUOTE_CHARS):
     return kept + "…" if len(kept) < len(flat) else kept
 
 
-def first_paragraph(text, more=MORE):
-    """The first paragraph of a text (up to its first blank line), whitespace folded onto one line. At most QUOTE_CAP characters is
-    printed whole. Longer: cut after the last full sentence that ends within QUOTE_CAP characters, then `more`. With no sentence end inside that
-    limit, cut at the last space inside it. A first word longer than the limit is kept whole and the cut is at the next space after it. A
-    sentence end or a space inside a Markdown link or a bare URL is never a cut point, so a link is never split. `more` is added whenever text is
-    left out, a later paragraph included, and only then. Nothing is cut with an ellipsis."""
-    body = str(text or "").strip()
-    first, _, rest = re.sub(r"\n[ \t]*\n\s*", "\n\n", body).partition("\n\n")
-    flat = " ".join(first.split())
-    left_out = more if rest.strip() else ""
-    if len(flat) <= QUOTE_CAP:
-        return flat + left_out
-    spans = [(m.start(), m.end()) for m in LINK_SPAN.finditer(flat)]
-
-    def inside(at):
-        return any(start < at < end for start, end in spans)
-
-    ends = [m.end() for m in SENTENCE_END.finditer(flat) if m.end() <= QUOTE_CAP and not inside(m.start()) and not inside(m.end())]
-    if ends:
-        return flat[: ends[-1]] + more
-    spaces = [at for at, char in enumerate(flat) if char == " " and not inside(at)]
-    before = [at for at in spaces if at <= QUOTE_CAP]
-    after = [at for at in spaces if at > QUOTE_CAP]
-    cut = before[-1] if before else (after[0] if after else None)
-    return flat + left_out if cut is None else flat[:cut] + more
-
-
 def idle_line(text):
     """A lead's last message split at its `Idle:` line: (the reason, the text without that line). The line is the last one that starts with
     `Idle:` at the start of a line (case sensitive). The reason is folded onto one line and never cut; None when the line has none. With no
@@ -194,7 +184,7 @@ def idle_line(text):
 
 def lead_quote(text):
     """A lead's last words as its quote: the `Idle:` line is left out (the header shows its reason), then the first paragraph."""
-    return first_paragraph(idle_line(text)[1])
+    return fs.first_paragraph(idle_line(text)[1], MORE)
 
 
 def idle_state(thread):
@@ -247,8 +237,7 @@ def format_refusal_note(ref):
     if not isinstance(ref, dict):
         return ""
     stage = ref.get("failed_stage") or "land"
-    raw_why = re.sub(r"^Address review findings for (?:#|pr-)\d+[:\s]+", "", ref.get("reason") or "")
-    why = first_paragraph(raw_why, " (more in `change replay %s`)" % ref["change_id"] if ref.get("change_id") else " (more in the action log)")
+    why = fs.refusal_reason(ref)
     return " (land refused at %s%s)" % (stage, ": " + why if why else "")
 
 
@@ -263,7 +252,7 @@ def pull_requests(thread, refusals):
             ref = refusals.get((repo, num)) if (refusals and repo) else None
             if ref:
                 item += format_refusal_note(ref)
-                displayed.append({"repo": repo, "pr": num, "change_id": ref["change_id"], "failed_stage": ref["failed_stage"]})
+                displayed.append({**fs.receipt_ids(ref), "repo": repo, "pr": num, "failed_stage": ref["failed_stage"]})
             found.append(item)
     if found:
         return "open PR%s %s" % ("" if len(found) == 1 else "s", ", ".join(found)), displayed
@@ -597,7 +586,7 @@ def build(data, now, needs_you_above=False, show_all=False):
     elsewhere = [(tid, rs) for tid, rs in under.items() if not (tid and tid == coordinator_id) and tid not in open_lead_ids]
 
     # 3. open
-    active_24h = sum(1 for t in open_leads if now - updated(t) <= WINDOW)
+    active_24h = sum(1 for t in open_leads if now - updated(t) <= WINDOW or under.get(t["threadId"]))
     fresh = [t for t in open_leads if not t["parked"]]
     folded = [t for t in open_leads if t["parked"]]
     oldest = now - min(updated(t) for t in folded) if folded else None
@@ -624,6 +613,8 @@ def build(data, now, needs_you_above=False, show_all=False):
     # 5. closed in the window
     merged = actions["merged"]
     displayed_merges = merged[:NEWEST_MERGES]
+    # A failed read has no totals: "unknown" on screen, null in the log.
+    merged_24h, refused_24h = (None, None) if data.get("actions_error") else (len(merged), len(actions["refused"]))
     changes = data["changes_ended"]
     built = [r for r in changes if r.get("status") == "completed" and (r.get("result") or {}).get("outcome") == "completed"]
 
@@ -661,10 +652,11 @@ def build(data, now, needs_you_above=False, show_all=False):
         "parked_count": len(folded),
         "parked_ids": [t["threadId"] for t in folded],
         "parked_oldest_s": int(oldest.total_seconds()) if oldest is not None else None,
-        "refused_24h": len(actions["refused"]),
+        "refused_24h": refused_24h,
         "displayed_refusals": displayed_refusals,
         "closed_24h": len(closed),
-        "merged_24h": len(merged),
+        "merged_24h": merged_24h,
+        "ignored_24h": None if data.get("actions_error") else actions["ignored"],
         "displayed_merges": [fs.receipt_ids(r) for r in displayed_merges],
     }
     if data.get("open_items_present"):
@@ -701,17 +693,16 @@ def build(data, now, needs_you_above=False, show_all=False):
             out += ["- %s → %s" % (run_line(r, keys), link(where.get("title") or tid or "(thread unknown)", where.get("link"))) for r in rs]
     out += ["", "**Closed, last 24 h**"]
     out.append(
-        "%d lead%s closed · %d merged · %d refused · %d built · %d ended without finishing"
-        % (len(closed), "" if len(closed) == 1 else "s", len(merged), len(actions["refused"]), len(built), len(changes) - len(built))
+        "%d lead%s closed · %s merged · %s refused · %d built · %d ended without finishing"
+        % (len(closed), "" if len(closed) == 1 else "s", *("unknown" if n is None else n for n in (merged_24h, refused_24h)),
+           len(built), len(changes) - len(built))
     )
+    if actions["ignored"]:
+        out.append(fs.format_ignored_line(actions["ignored"]))
     for thread in closed:
         quote = lead_quote(said.get(thread["threadId"]))
         out.append("- %s%s" % (link(thread.get("title"), thread.get("link")), ": “%s”" % quote if quote else ""))
     out.extend(fs.format_receipt_line(rec) for rec in displayed_merges)
-    if data.get("open_items_error"):
-        out += ["", "(open-items.json could not be read: %s; ages from it are not shown.)" % one_line(data["open_items_error"], 120)]
-    if data.get("actions_error"):
-        out += ["", "(actions.jsonl could not be read: %s; merged/refused counts may be incomplete.)" % one_line(data["actions_error"], 120)]
     return "\n".join(out) + "\n", counts
 
 
@@ -725,6 +716,11 @@ def state_dir():
     return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-ops"
 
 
+def last_day(now):
+    """(cutoff, until) of the 24 hours up to and including `now`, for fs.in_window. `until` is exclusive, so it is the next instant after `now`."""
+    return now - WINDOW, now + timedelta.resolution
+
+
 def read_open_items(path):
     """open-items.json read once: (items, present, error). A missing or blank file is absent; one that cannot be read or decoded is an error."""
     try:
@@ -736,30 +732,40 @@ def read_open_items(path):
     return parse_open_items(raw)
 
 
+def read_plane_keys(run_ids):
+    """({run id: Plane key}, error) from the change-runs files. A run with no file or no claim has no key; a damaged file is an error."""
+    keys, bad = {}, []
+    for run_id in run_ids:
+        try:
+            state = json.loads((state_dir() / "change-runs" / (run_id + ".json")).read_text(encoding="utf-8"))
+            claim = state.get("claim") or {}
+            if claim.get("key"):
+                keys[run_id] = str(claim["key"])
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, AttributeError):  # unreadable, not JSON or not UTF-8, or not an object
+            bad.append(run_id)
+    return keys, "change-runs: could not read the file of %s" % ", ".join(sorted(bad)) if bad else None
+
+
 def gather_sqlite(now, db_path, show_all=False):
     """Fast all-project read via workflow_clients/fleet_sources.py (statev2.sqlite?mode=ro + actions.jsonl)."""
     if not Path(db_path).is_file():
         raise Failure("statev2.sqlite missing: %s" % db_path)
-    coordinator = fs.coordinator_thread_id(state_dir()) or None
+    coordinator_id, coordinator_error = fs.coordinator_thread_id(state_dir())
+    coordinator = coordinator_id or None
     steward_ids, stewards_error = fs.load_steward_ids(state_dir())
-    cutoff = now - WINDOW
+    cutoff, until = last_day(now)
     try:
         db_res = fs.read_threads_db(
             db_path, now, cutoff,
-            coordinator_id=coordinator, steward_ids=steward_ids, include_parked_messages=show_all,
+            coordinator_id=coordinator, steward_ids=steward_ids, include_parked_messages=show_all, until=until,
         )
     except Exception as error:
         raise Failure("statev2.sqlite: %s" % error) from error
     coord = fs.coordinator_dir("FLEET_VIEW_COORDINATOR_DIR")
-    actions, actions_error = fs.read_actions(coord / "actions.jsonl", cutoff)
-    keys = {}
-    for run in db_res["active_runs"]:
-        try:
-            claim = json.loads((state_dir() / "change-runs" / (run["runId"] + ".json")).read_text(encoding="utf-8")).get("claim") or {}
-        except (OSError, ValueError):
-            continue
-        if claim.get("key"):
-            keys[run["runId"]] = str(claim["key"])
+    actions, actions_error = fs.read_actions(coord / "actions.jsonl", cutoff, until=until)
+    keys, plane_keys_error = read_plane_keys([run["runId"] for run in db_res["active_runs"]])
     open_items, open_items_present, open_items_error = read_open_items(state_dir() / "open-items.json")
     hq_root = Path(os.environ.get("FLEET_VIEW_HQ_ROOT") or fs.DEFAULT_HQ_ROOT).expanduser().resolve(strict=False)
     roots = {t["workspaceRoot"] for t in db_res["threads"] if t["workspaceRoot"]}
@@ -769,8 +775,10 @@ def gather_sqlite(now, db_path, show_all=False):
         "leads_outside_hq": sum(1 for t in db_res["threads"] if t["workspaceRoot"] not in hq_roots),
         "actions": actions,
         "actions_error": actions_error,
+        "coordinator_error": coordinator_error,
         "stewards_error": stewards_error,
         "plane_keys": keys,
+        "plane_keys_error": plane_keys_error,
         "coordinator": coordinator,
         "open_items": open_items,
         "open_items_present": open_items_present,
@@ -935,18 +943,18 @@ def workflow_rows_24h(now):
         return counts, None
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError as error:
+    except (OSError, UnicodeDecodeError) as error:
         return None, "workflows.jsonl: %s" % one_line(str(error), 200)
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
-    cutoff = now - timedelta(hours=24)
+    cutoff, until = last_day(now)
     for line in text.splitlines():
         try:
             row = json.loads(line)
             when = fs.parse_time(row.get("utc"))
             if when is None:
                 continue
-            if when < cutoff or row.get("outcome") not in counts:
+            if not fs.in_window(when, cutoff, until) or row.get("outcome") not in counts:
                 continue
         except (ValueError, TypeError, AttributeError):
             continue
@@ -963,11 +971,11 @@ def gates_cleared_24h(now):
         return 0, None, None
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError as error:
+    except (OSError, UnicodeDecodeError) as error:
         return None, None, "workflows.jsonl: %s" % one_line(str(error), 200)
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
-    cutoff = now - timedelta(hours=24)
+    cutoff, until = last_day(now)
     count, ages = 0, []
     for line in text.splitlines():
         try:
@@ -975,7 +983,7 @@ def gates_cleared_24h(now):
             when = fs.parse_time(row.get("utc"))
             if when is None:
                 continue
-            if when < cutoff or row.get("outcome") != "open-cleared" or row.get("kind") != "gate":
+            if not fs.in_window(when, cutoff, until) or row.get("outcome") != "open-cleared" or row.get("kind") != "gate":
                 continue
         except (ValueError, TypeError, AttributeError):
             continue
@@ -1018,18 +1026,33 @@ def gate_measures_text(read, top_dups, fields):
     return "\n".join(lines) + "\n"
 
 
+# What each failed source means for the reader: printed under the list in both modes, and logged under the same key.
+SOURCE_NOTES = {
+    "open_items_error": "open-items.json could not be read: %s; ages from it are not shown.",
+    "actions_error": "actions.jsonl could not be read: %s; merges, refusals and why a PR was refused are unknown.",
+    "coordinator_error": "%s. The Coordinator may appear as a lead.",
+    "stewards_error": "%s. Stewards may appear as leads.",
+    "plane_keys_error": "%s. Plane keys may be missing.",
+    "threads_error": "%s. Leads may be missing.",
+}
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="fleet-view", description="One short list of what is moving in T3 Code right now.")
+    started = time.monotonic()
+    row = {"utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "id": uuid.uuid4().hex[:12], "action": "fleet-view",
+           "door": None, "show_all": None}
+    parser = Parser(prog="fleet-view", description="One short list of what is moving in T3 Code right now.")
+    parser.log_usage = lambda message: log_row(
+        {**row, "outcome": "usage-error", "duration_ms": int((time.monotonic() - started) * 1000),
+         "error": "unrecognized arguments" if message.startswith("unrecognized arguments") else message[:300]})
     parser.add_argument("--door", default="cli", help="who asked, for the log (Main passes `main`); default cli")
     parser.add_argument("--needs-you-above", action="store_true",
                         help="the general check-in, after open-items printed its list: Needs you and the unknown-mover gates in Stuck point to it")
     parser.add_argument("--gate-measures", action="store_true", help="print the live gate counts and log one row, door gate-measures")
     parser.add_argument("--all", action="store_true", help="list parked leads (>24h idle with no open PR or active run) instead of folding them")
     args = parser.parse_args(argv)
-    started = time.monotonic()
+    row.update(door="gate-measures" if args.gate_measures else args.door, show_all=bool(args.all))
     fixed = os.environ.get("FLEET_VIEW_NOW")
-    row = {"utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "id": uuid.uuid4().hex[:12], "action": "fleet-view",
-           "door": "gate-measures" if args.gate_measures else args.door, "show_all": bool(args.all)}
     try:
         if fs is None:
             raise Failure("could not load fleet_sources: %s" % SOURCE_ERROR)
@@ -1060,9 +1083,11 @@ def main(argv=None):
         text = gate_measures_text(read, top_dups, fields)
         if workflow_error:
             fields["workflow_rows_error"] = workflow_error
-    if data.get("stewards_error"):
-        text += "\n(%s. Stewards may appear as leads.)\n" % one_line(data["stewards_error"], 120)
-    source_errors = {key: data[key] for key in ("open_items_error", "actions_error", "stewards_error") if data.get(key)}
+    source_errors = {key: data[key] for key in SOURCE_NOTES if data.get(key)}
+    for key, error in source_errors.items():
+        text += "\n(%s)\n" % (SOURCE_NOTES[key] % one_line(error, 300))
+    if data["unreadable_thread_ids"]:
+        source_errors["unreadable_thread_ids"] = data["unreadable_thread_ids"]
     read_failed = bool(source_errors or read["json_error"] or read["measures_error"] or read["fold_errors"] or workflow_error)
     sys.stdout.write(text)
     log_row({**row, "outcome": "partial" if read_failed else "ok", "duration_ms": int((time.monotonic() - started) * 1000),

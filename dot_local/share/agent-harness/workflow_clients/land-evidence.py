@@ -39,6 +39,8 @@ def project_id(db, checkout):
 
 
 def evidence(db, kind, args):
+    if kind == "main":
+        return main_thread_id()
     if kind == "project":
         checkout, = args
         return project_id(db, checkout)
