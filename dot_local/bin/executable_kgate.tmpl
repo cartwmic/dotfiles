@@ -2817,9 +2817,9 @@ class Job:
                     chunk = stream.read(65536)
                     if not chunk:
                         break
-                    self.emit(chunk)
                     markers.feed(chunk)
-                    self.cmd_ended = "end" in markers.seen
+                    self.cmd_ended = "end" in markers.seen   # noted before the line is shown: a stop can arrive the moment a reader sees it
+                    self.emit(chunk)
             self.flush()
             markers.close()
             self.cmd_ended = "end" in markers.seen
