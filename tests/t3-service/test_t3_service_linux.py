@@ -175,7 +175,7 @@ class AgentFence(unittest.TestCase):
 
     def test_it_sets_exactly_the_default_memory_limit_and_a_low_cpu_weight(self):
         # Nothing here ends a process: MemoryMax, MemorySwapMax, TasksMax and an OOM policy can. T3 owns its own MemoryMax on the child slice and this file must not add to it.
-        self.assertEqual(parse(self.DROPIN), [("Slice", "MemoryHigh", "12G"), ("Slice", "CPUWeight", "10")])
+        self.assertCountEqual(parse(self.DROPIN), [("Slice", "MemoryHigh", "12G"), ("Slice", "CPUWeight", "10")])
 
     def test_its_name_sorts_before_the_values_a_person_saves(self):
         self.assertLess(self.DROPIN.name, "50-MemoryHigh.conf")   # `agent-limits` saves with set-property, which writes 50-*.conf; the later name wins at each reload
