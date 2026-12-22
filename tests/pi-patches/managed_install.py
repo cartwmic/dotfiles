@@ -137,9 +137,10 @@ def main():
                 + "run = \'\'\'\n" + tasks[name]["run"] + "\'\'\'\n" for name in NAMES))
             deployed = home / ".local/share/pi-patches"
             shutil.copytree(PATCHES, deployed)
-            script = home / ".local/user_scripts/apply_pi_patches.sh"
-            script.parent.mkdir(parents=True)
-            shutil.copy2(ROOT / "dot_local/user_scripts/executable_apply_pi_patches.sh", script)
+            scripts = home / ".local/user_scripts"
+            scripts.mkdir(parents=True)
+            for name in ["apply_pi_patches.sh", "update_pi.sh"]:
+                shutil.copy2(ROOT / f"dot_local/user_scripts/executable_{name}", scripts / name)
 
             executable(tools / "chezmoi", """#!/bin/sh
 printf '%s\\n' '{"profile":"personal"}'
@@ -164,6 +165,7 @@ if args[:1] == ["ci"]:
     version = json.loads(pathlib.Path("package.json").read_text())["version"]
     p = pathlib.Path("node_modules/@earendil-works/pi-coding-agent/package.json")
     data = json.loads(p.read_text()); data["version"] = version; p.write_text(json.dumps(data))
+elif args == ["--version"]: print("11.0.0")
 elif args == ["prefix", "-g"]: print(prefix)
 elif args == ["root", "-g"]: print(prefix / "lib/node_modules")
 elif args[:1] == ["ls"]: sys.exit(0 if (prefix / "bin/pi").exists() else 1)

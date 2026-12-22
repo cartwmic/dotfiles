@@ -1,5 +1,6 @@
 // node --test tests/pi-patches/refresh_and_verify.test.mjs   (no Pi install, no network; temp dirs, fake `pi` and `chezmoi`)
-// 1. apply_pi_patches.sh refreshes the Pi git extension the patches delegate to, and undoes the old helper's patch first when the checkout moves.
+// 1. apply_pi_patches.sh refreshes the Pi git extension the patches delegate to, and undoes the old helper's patch first when the checkout moves
+//    and the new one does not recognise the tree.
 // 2. verify_dotfiles.sh passes after a clean apply and fails after a broken one.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -31,10 +32,12 @@ function sandbox() {
 }
 const lines = (s) => (existsSync(s.log) ? readFileSync(s.log, "utf8").trim().split("\n") : []);
 
-// A fake response-visibility patch: logs which helper checkout it was given and with what argument.
+// A fake response-visibility patch: logs which helper checkout it was given and with what argument. Its --check passes once it was applied,
+// or from the start with RV_IN_PLACE.
 const LOGGING_RV = `import { appendFileSync, readFileSync } from "node:fs";
 const helper = process.env.PI_RESPONSE_VISIBILITY_HELPER;
-appendFileSync(process.env.FAKE_LOG, "rv " + (process.argv[2] ?? "apply") + " helper=" + (helper ? readFileSync(helper, "utf8").trim() : "none") + "\\n");\n`;
+appendFileSync(process.env.FAKE_LOG, "rv " + (process.argv[2] ?? "apply") + " helper=" + (helper ? readFileSync(helper, "utf8").trim() : "none") + "\\n");
+if (process.argv[2] === "--check" && !process.env.RV_IN_PLACE && !readFileSync(process.env.FAKE_LOG, "utf8").includes("rv apply")) process.exit(1);\n`;
 
 function extensionCheckout(s) {
 	const dir = join(s.agent, "git", "github.com", "cartwmic", "pi-response-visibility");
@@ -53,8 +56,20 @@ test("refresh: pi update --extension runs before the loop; when the helper check
 		s.addPatch("response-visibility", LOGGING_RV);
 		const r = run(APPLY, { ...s.env, PI_PATCH_EXTENSIONS: SOURCE });
 		assert.equal(r.status, 0, r.stdout + r.stderr);
-		assert.deepEqual(lines(s), [`pi update --extension ${SOURCE}`, "rv --rollback helper=old-helper", "rv apply helper=none"]);
+		assert.deepEqual(lines(s), [`pi update --extension ${SOURCE}`, "rv --check helper=none", "rv --rollback helper=old-helper", "rv apply helper=none", "rv --check helper=none"]);
 		assert.match(r.stdout, /response-visibility helper moved [0-9a-f]{7} -> [0-9a-f]{7}; rolling back its patch with the old helper first/);
+	} finally { s.cleanup(); }
+});
+
+test("refresh: a moved checkout that already recognises the tree (update_pi.sh patched it with that one) is not rolled back", () => {
+	const s = sandbox();
+	try {
+		const dir = extensionCheckout(s);
+		exe(join(s.bin, "pi"), `git -C "${dir}" checkout -q main 2>/dev/null || git -C "${dir}" checkout -q master`);
+		s.addPatch("response-visibility", LOGGING_RV);
+		const r = run(APPLY, { ...s.env, PI_PATCH_EXTENSIONS: SOURCE, RV_IN_PLACE: "1" });
+		assert.equal(r.status, 0, r.stdout + r.stderr);
+		assert.deepEqual(lines(s), ["rv --check helper=none", "rv apply helper=none", "rv --check helper=none"]);
 	} finally { s.cleanup(); }
 });
 
@@ -65,16 +80,16 @@ test("refresh: an unchanged checkout is not rolled back; a failed refresh is a W
 		s.addPatch("response-visibility", LOGGING_RV);
 		exe(join(s.bin, "pi"), `echo "pi $*" >> "$FAKE_LOG"`);
 		let r = run(APPLY, { ...s.env, PI_PATCH_EXTENSIONS: SOURCE });
-		assert.equal(r.status, 0); assert.deepEqual(lines(s), [`pi update --extension ${SOURCE}`, "rv apply helper=none"]);
+		assert.equal(r.status, 0); assert.deepEqual(lines(s), [`pi update --extension ${SOURCE}`, "rv apply helper=none", "rv --check helper=none"]);
 		rmSync(s.log);
 		exe(join(s.bin, "pi"), `echo "pi $*" >> "$FAKE_LOG"; exit 1`);
 		r = run(APPLY, { ...s.env, PI_PATCH_EXTENSIONS: SOURCE });
 		assert.equal(r.status, 0, "an offline refresh does not fail the apply");
 		assert.match(r.stdout, /WARN: could not refresh .*pi-response-visibility; using the installed copy/);
-		assert.deepEqual(lines(s), [`pi update --extension ${SOURCE}`, "rv apply helper=none"]);
+		assert.deepEqual(lines(s), [`pi update --extension ${SOURCE}`, "rv apply helper=none", "rv --check helper=none"]);
 		rmSync(s.log);
 		r = run(APPLY, { ...s.env, PI_PATCH_EXTENSIONS: "" });
-		assert.equal(r.status, 0); assert.deepEqual(lines(s), ["rv apply helper=none"]);
+		assert.equal(r.status, 0); assert.deepEqual(lines(s), ["rv apply helper=none", "rv --check helper=none"]);
 		rmSync(s.log);
 		rmSync(join(s.bin, "pi"));
 		r = run(APPLY, { ...s.env, PI_PATCH_EXTENSIONS: SOURCE, PATH: `${s.bin}:/usr/bin:/bin:${s.nodeOnly}` });
