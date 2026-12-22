@@ -42,7 +42,7 @@ def check(ts, action, rule, outcome, cost=0.01, mode="once"):
 
 
 def sample(ts, rule, sampled, rate):
-    return {"ts": ts, "action": "utility-sample", "rule": rule, "sampled": sampled, "upheld_rate": rate, "cost_usd": 0.002}
+    return {"ts": ts, "action": "utility-sample", "rule": rule, "sampled": sampled, "upheld_rate": rate, "cost_usd": 0.002, "window_days": 7, "unmatched": 2, "errors": 0}
 
 
 def public(ts, outcome):
@@ -116,12 +116,19 @@ class ChangesTest(unittest.TestCase):
         self.p, self.html = section(full_logs())
 
     def test_merges_rounds_and_time_to_merge(self):
-        self.assertEqual([change(self.p, "PRs merged")[w]["value"] for w in ("this", "last")], [2, 1])
+        self.assertEqual([change(self.p, "PRs merged by land")[w]["value"] for w in ("this", "last")], [2, 1])
         # PR 7: two tries wrote reviews (two reviewers in one try are one round). PR 8: one try and one round in the review log.
         self.assertEqual(change(self.p, "Review rounds per merged PR")["this"]["value"], "2")
         self.assertEqual(change(self.p, "Review rounds per merged PR")["last"]["value"], "1")
         self.assertEqual(change(self.p, "Time to merge")["this"]["value"], "1 h 0 min")       # median of 90 and 30 minutes, from the start of the first try
         self.assertEqual(change(self.p, "Time to merge")["last"]["value"], "10 min")
+
+    def test_an_override_is_its_own_count_and_part_of_the_time_to_merge(self):
+        logs = full_logs()
+        logs["land"] += [land(at(1), "load", "ok", "r5", 11), {**land(at(1, 40), "result", "approved", "o1", 11), "action": "owner-override"}]
+        p, _ = section(logs)
+        self.assertEqual([change(p, label)["this"]["value"] for label in ("PRs merged by land", "PRs merged by the owner's override", "Time to merge")], [2, 1, "40 min"])
+        self.assertEqual(change(self.p, "PRs merged by the owner's override")["this"], pw.cell(0))
 
     def test_refusals_by_stage(self):
         self.assertEqual(change(self.p, "Tries at landing that were refused")["this"]["value"], 1)
@@ -154,7 +161,7 @@ class GapTest(unittest.TestCase):
         logs = full_logs()
         del logs["land"]
         p, _ = section(logs)
-        for label in ("PRs merged", "Review rounds per merged PR", "Time to merge", "Tries at landing that were refused"):
+        for label in ("PRs merged by land", "PRs merged by the owner's override", "Review rounds per merged PR", "Time to merge", "Tries at landing that were refused"):
             self.assertEqual({(c["value"], c["gap"]) for c in change(p, label).values()}, {(None, "the landing log is missing on this machine")}, label)
 
     def test_no_logs_at_all_shows_no_count(self):
@@ -188,11 +195,11 @@ class GapTest(unittest.TestCase):
     def test_a_week_before_the_log_started_or_after_it_stopped_is_not_measured(self):
         logs = full_logs()
         logs["land"] = [r for r in logs["land"] if r["ts"] >= at(4)]
-        got = change(section(logs)[0], "PRs merged")
+        got = change(section(logs)[0], "PRs merged by land")
         self.assertEqual((got["last"]["value"], got["last"]["gap"]), (None, "the landing log starts on 12 Nov"))
         self.assertEqual((got["this"]["value"], got["this"]["note"]), (2, "since 12 Nov, when this log starts"))
         logs["land"] = [r for r in full_logs()["land"] if r["ts"] < at(8)]
-        self.assertEqual(change(section(logs)[0], "PRs merged")["this"]["gap"], "the landing log stopped on 6 Nov")
+        self.assertEqual(change(section(logs)[0], "PRs merged by land")["this"]["gap"], "the landing log stopped on 6 Nov")
 
 
 class GuardrailTest(unittest.TestCase):
@@ -229,11 +236,19 @@ class GuardrailTest(unittest.TestCase):
 
     def test_removal_rule(self):
         # stash: nothing in 4 weeks of a log that covers them. unverified-assertion: 10 of 40 right. unlinked-report is off. A sample of 5 is too small.
-        self.assertEqual(sorted(self.p["proposed"]), [("stash", "no catch in 4 weeks"), ("unverified-assertion", "only 10 of 40 sampled refusals were right")])
+        self.assertEqual(sorted(self.p["proposed"]), [("stash", "no catch in 4 weeks"), ("unverified-assertion",
+            "only 10 of 40 sampled refusals were right. They were not picked at random: the weekly check takes every refusal of the last 7 days for which it can find the corrected "
+            "reply that followed. It could not find one for 2. A small model graded the refused replies, not a person")])
         thin = " ".join(self.p["thin"])
         self.assertIn("Too few sampled refusals to judge: quantitative-show-work.", thin)
         self.assertIn("land-flagger has checked 1 PRs; its own rule needs 50.", thin)
         self.assertIn("Nothing is removed unless you decide it.", self.html)
+
+    def test_a_sample_that_does_not_say_how_it_was_chosen(self):
+        logs = full_logs()
+        for r in logs["samples"]:
+            del r["unmatched"]
+        self.assertIn("only 10 of 40 sampled refusals were right. The log does not say how they were chosen.</li>", section(logs)[1])
 
     def test_a_log_younger_than_four_weeks_proposes_nothing_for_no_catch(self):
         logs = full_logs()
@@ -260,7 +275,7 @@ class TwoMachinesTest(unittest.TestCase):
                 "samples": [sample(at(1), "unverified-assertion", 10, 0.5)], "public": [public(at(9), "pass"), public(at(1), "refused")]}
         alone, _ = section(logs)
         p, html = section(logs, copy=copy, copy_clock=at(0, -450))
-        self.assertEqual([change(p, "PRs merged")[w] for w in ("this", "last")], [pw.cell(3), pw.cell(1)])
+        self.assertEqual([change(p, "PRs merged by land")[w] for w in ("this", "last")], [pw.cell(3), pw.cell(1)])
         self.assertEqual(change(p, "Tries at landing that were refused")["this"], pw.cell(2))
         self.assertEqual([rail(p, n)["caught"]["this"] for n in ("apply", "unverified-assertion", pw.PUBLIC)], [pw.cell(2)] * 3)
         self.assertEqual(rail(p, "unverified-assertion")["cost"], "$0.75 shared by all the reply checks")
@@ -286,7 +301,7 @@ class TwoMachinesTest(unittest.TestCase):
         p, html = section(full_logs(), copy=copy, copy_clock=at(0))
         self.assertEqual(p["missing"][1], "The refusal log is not copied from omarchy (agent-harness/guard.jsonl). Not measured there: refusals by code guardrails.")
         self.assertEqual(len(p["missing"]), 4)
-        self.assertEqual(change(p, "PRs merged")["this"], pw.cell(2, note="the pod only"))
+        self.assertEqual(change(p, "PRs merged by land")["this"], pw.cell(2, note="the pod only"))
         self.assertEqual(rail(p, "apply")["caught"]["this"], pw.cell(1, note="the pod only"))
         self.assertEqual(rail(p, pw.FLAGGER)["cost"], "$0.50, the pod only")
         self.assertIn("the landing log covers the pod only", change(p, "Cost of the small models")["this"]["note"])
@@ -299,29 +314,20 @@ class TwoMachinesTest(unittest.TestCase):
         whole, _ = section(full_logs())
         own = {k: v for k, v in full_logs().items() if k != "land"}
         p, html = section(own, copy={**own, "land": cut}, copy_clock=at(0))
-        for label in ("PRs merged", "Review rounds per merged PR", "Time to merge", "Tries at landing that were refused", "— review"):
+        for label in ("PRs merged by land", "PRs merged by the owner's override", "Review rounds per merged PR", "Time to merge", "Tries at landing that were refused", "— review"):
             self.assertEqual([change(p, label)[w]["value"] for w in ("this", "last")], [change(whole, label)[w]["value"] for w in ("this", "last")], label)
         self.assertNotIn(pw.FLAGGER, [r["name"] for r in p["guardrails"]])
         self.assertIn("the landing log has no land-flagger costs on omarchy", change(p, "Cost of the small models")["this"]["note"])
         p, _ = section(full_logs(), copy={**full_logs(), "land": cut}, copy_clock=at(0))
         self.assertEqual((rail(p, pw.FLAGGER)["caught"]["this"], rail(p, pw.FLAGGER)["cost"]), (pw.cell(1, note="the pod only"), "$0.50, the pod only"))
 
-    def test_a_copy_without_overrides_or_refusal_stages_says_so(self):
-        keep = ("ts", "action", "repo", "prs", "change_id", "run", "stage", "outcome", "duration_ms", "merge_sha")
-        override = {**land(at(1), "result", "approved", "o1", 30, merge_sha="abc"), "action": "owner-override"}
-        copy = full_logs()["land"] + [override]
-        cut = [{k: r[k] for k in keep if k in r} for r in copy if r["action"] == "land"]
-        own = {k: v for k, v in full_logs().items() if k != "land"}
-        note = "the copied log of omarchy has no owner overrides, so merges made that way there are not counted"
-        p, html = section(own, copy={**own, "land": cut}, copy_clock=at(0))
-        self.assertEqual(change(p, "PRs merged")["this"], pw.cell(2, note="omarchy only; " + note))
-        self.assertEqual([change(p, "— stage not logged")[w]["value"] for w in ("this", "last")], [1, 0])
-        self.assertEqual(change(p, "Tries at landing that were refused")["this"]["value"], 1)
-        self.assertNotIn("— review", [label for label, _, _ in p["changes"]])
+    def test_refusals_with_no_stage_or_another_one_read_plainly(self):
+        logs = full_logs()
+        logs["land"] += [land(at(1), "result", "refused", "x1", 40), land(at(1), "result", "refused", "x2", 41, failed_stage="other")]
+        p, html = section(logs)
+        self.assertEqual([change(p, label)["this"]["value"] for label in ("— stage not logged", "— other", "— review")], [1, 1, 1])
         self.assertIn("the log does not say at which stage", html)
-        p, html = section(own, copy={**own, "land": copy}, copy_clock=at(0))                      # with them, the merge counts and there is no note
-        self.assertEqual(change(p, "PRs merged")["this"], pw.cell(3, note="omarchy only"))
-        self.assertNotIn("no owner overrides", section(full_logs())[1])                          # a machine's own log is whole
+        self.assertIn("at a step the log does not name", html)
 
     def test_only_the_copy_has_a_log(self):
         logs = full_logs()
@@ -333,7 +339,7 @@ class TwoMachinesTest(unittest.TestCase):
 
     def test_no_copy_at_all_is_not_zero(self):
         p, html = section({}, copy={})
-        self.assertEqual(change(p, "PRs merged")["this"]["gap"], "the landing log is missing on the pod; the landing log is not copied from omarchy")
+        self.assertEqual(change(p, "PRs merged by land")["this"]["gap"], "the landing log is missing on the pod; the landing log is not copied from omarchy")
         self.assertIn("The logs of omarchy have no clock", html)
 
     def test_an_old_copy_is_said_and_a_quiet_log_is_not_called_old(self):

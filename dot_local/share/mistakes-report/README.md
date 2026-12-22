@@ -21,20 +21,20 @@ The first section (`process_week.py`). No model: it counts log rows for the 7 da
 
 | Number | Meaning |
 |---|---|
-| PRs merged | `land` results `merged`, and owner overrides that merged. Each PR once, at its first merge. Merges made any other way are not in this log. |
+| PRs merged by land, by the owner's override | `land` results `merged`; approved `owner-override` results, which went past the review. Each PR once, at its first merge. Merges made any other way are not in this log. |
 | Review rounds per merged PR | Median. A round is one `land` run in which a reviewer wrote a new review of the PR, or one round for it in the review log, up to the merge. `land` does not write to the review log. |
-| Time to merge | Median. From the start of the first `land` run on the PR to its merge. When the PR was opened is not in these logs. |
+| Time to merge | Median. From the start of the first `land` run on the PR to its merge, by `land` or by override. When the PR was opened is not in these logs. |
 | Tries at landing that were refused | Final `land` refusals, in total and by the stage that refused. |
 | Escaped bugs | `escape` records in the review log, by the time they were written. They are written by hand, so when none was written in the last 4 weeks the page says "not measured" and since when, not 0. |
 | Guardrail table | One row per rule in `guard.jsonl`, per check in `agent-check.jsonl`, plus `public-text-check`, `land-flagger` (the small model inside `land`) and `utility-sample`. Refusals are `refuse` and `deny` rows; for the small models `CATCHES` names the answers that count. A small-model refusal written to both logs counts once. |
-| How many were right | The latest weekly sample (`agent-check utility-sample`) of the last 4 weeks; for `land-flagger`, the flags a reviewer confirmed as new. |
+| How many were right | The latest weekly sample (`agent-check utility-sample`) of the last 4 weeks. It is not random: it takes every refusal of its 7 days whose corrected reply it can find, and a small model grades them. The page says so beside a removal proposal; for `land-flagger`, the flags a reviewer confirmed as new. |
 | Logged ways past it | `override` rows in `guard.jsonl`, `skipped` rows of `public-text-check`. A rule that writes no such row shows "not measured". |
 | Cost | `cost_usd` in the logs. The reply checks (`stop`) are sent together and the log puts the cost on the first, so they share one figure. |
 
 **Two machines.** The report runs on the agent pod. A daily job copies omarchy's logs there, into `~/omarchy-state/`, laid out like `~/.local/state/`. Each log is read from both places, and a row that is in both files counts once. The paths are one table, `LOGS`. On omarchy itself the local logs are the real ones, so no copy is read unless `--copy-root` names one.
 
 - A number that covers one machine says which ("the pod only"). A log that is not in the copy reads "not copied from omarchy".
-- The landing log holds long free text, so only a cut-down copy of it is meant to reach the pod, at the same path. It needs `land` rows with the fields `ts`, `action`, `stage`, `outcome`, `run`, `change_id`, `repo`, `prs`, `duration_ms` and, if it can, `failed_stage` (without it a refusal counts under "stage not logged"). When the copy holds no `owner-override` rows, the page says that merges made that way on that machine are not counted. Without `cost_usd`, `id`, `pr` and the `flag-ruling` rows, `land-flagger` is measured on the pod only. `reason` is never needed.
+- The landing log holds long free text, so only a cut-down copy of it is meant to reach the pod, at the same path. It needs the `land` and `owner-override` rows with the fields `ts`, `action`, `stage`, `outcome`, `run`, `change_id`, `repo`, `prs`, `duration_ms` and `failed_stage` (without it a refusal counts under "stage not logged"; `other` is a step the copy does not name). Without `cost_usd`, `id`, `pr` and the `flag-ruling` rows, `land-flagger` is measured on the pod only. `reason` is never needed.
 - `agent-ops/workflows.jsonl` gets rows every hour, so the time of its last row is the age of each machine's logs. The page prints it, and warns when it is missing or older than 36 hours. The page also lists the last row of every other log, without a warning: a quiet log is not a broken one.
 - Review records are copied into the pod's own review folder with no mark, so that folder is read once and stands for both machines. If that copy stops, only the age of the newest record shows it.
 - The no-catch removal rule needs 4 weeks of log from every machine. The sample rule adds up the latest sample from each.

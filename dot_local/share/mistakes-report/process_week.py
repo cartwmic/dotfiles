@@ -36,7 +36,7 @@ REVIEW = ("agent-traces/emitted/review", "the review log", "review findings and 
 
 STAGES = {"load": "before review: the PR or its description was not ready", "review": "during review: a reviewer failed it or did not finish",
           "adjudication": "after review: a finding was upheld and must be fixed", "compose": "while testing it together with the latest main",
-          "merge": "at the merge itself", "stage not logged": "the log does not say at which stage"}
+          "merge": "at the merge itself", "other": "at a step the log does not name", "stage not logged": "the log does not say at which stage"}
 # What each guardrail stops. A rule that is not here still gets its row, under its raw name.
 WHAT = {
     "apply": "installing dotfiles that were never tested", "bad-ref": "a PR record for something that is not a PR", "comment-sync": "writing to a page or item with unread comments",
@@ -210,7 +210,7 @@ def pick_model(r):
 
 
 def pick_sample(r):
-    return when(r["ts"]), r["rule"], int(r["sampled"]), r["upheld_rate"], float(r.get("cost_usd") or 0)
+    return when(r["ts"]), r["rule"], int(r["sampled"]), r["upheld_rate"], float(r.get("cost_usd") or 0), r.get("window_days"), r.get("unmatched"), r.get("errors") or 0
 
 
 def pick_public(r):
@@ -243,18 +243,14 @@ def pick_result(r):
 
 
 def read_results(where):
-    """land's merges and refusals through the shared reader (fleet_sources.py). -> (results, problem).
-    results["no_overrides"]: machines whose copied log holds no owner override. A copy cut down to land's own rows leaves them out, so a missing one is not a 0."""
+    """land's merges and refusals through the shared reader (fleet_sources.py). -> (results, problem)."""
     if str(READER_DIR) not in sys.path:
         sys.path.append(str(READER_DIR))
     try:
         import fleet_sources
     except ImportError:
         return {"merged": [], "refused": []}, "cannot be read: the shared reader fleet_sources.py is not installed"
-    log = read_log(where, "land", pick_result)
-    results = fleet_sources.parse_actions_lines([r[1] for r in log.rows])
-    results["no_overrides"] = [m.name for m, p in zip(where, log.parts) if m.copied and p.first and not any(json.loads(r[1]).get("action") == "owner-override" for r in p.rows)]
-    return results, ""
+    return fleet_sources.parse_actions_lines([r[1] for r in read_log(where, "land", pick_result).rows]), ""
 
 
 def read_process(where):
@@ -278,11 +274,11 @@ def noted(c, *notes):
 
 
 def merged_prs(results):
-    """{(repo, pr): time of its first merge}. An owner override that merged counts as a merge."""
+    """{(repo, pr): the record of its first merge}. An owner override that merged counts as a merge."""
     out = {}
     for rec in sorted(results["merged"], key=lambda r: r["dt"]):
         for pr in rec["prs"]:
-            out.setdefault((rec["repo"], pr), rec["dt"])
+            out.setdefault((rec["repo"], pr), rec)
     return out
 
 
@@ -304,7 +300,8 @@ def fmt_minutes(minutes):
 
 def changes(land, results, review, wins):
     """The rows about changes: merges, rounds, time to merge, refusals by stage, escaped bugs. -> [(label, definition, {week: cell})]."""
-    merged = merged_prs(results)
+    first = merged_prs(results)
+    merged = {k: rec["dt"] for k, rec in first.items()}
     started, tries = {}, {}
     for t, kind, outcome, run, repo, prs, pr, begin, _cost, _id in land.rows:
         for p in prs:
@@ -328,15 +325,14 @@ def changes(land, results, review, wins):
             out[name] = cell(gap=gap) if gap else noted(count(name, w), land.scope(w), *late)
         return out
 
-    def merges(_name, w):
-        blind = [p.machine for p in land.parts if p.machine in results.get("no_overrides", ()) and not p.gap(w)]
-        return cell(sum(w[0] <= t < w[1] for t in merged.values()),
-                    note="the copied log of %s has no owner overrides, so merges made that way there are not counted" % " and ".join(blind) if blind else "")
+    def merges(override):
+        return by_week(lambda n, w: cell(sum(w[0] <= r["dt"] < w[1] and (r["action"] == "owner-override") == override for r in first.values())))
 
-    rows = [("PRs merged", "by land, or by the owner's override", by_week(merges)),
+    rows = [("PRs merged by land", "they passed its review", merges(False)),
+            ("PRs merged by the owner's override", "the owner let them merge past the review", merges(True)),
             ("Review rounds per merged PR", "median; a round is one try at landing in which a reviewer wrote a new review, or one round in the review log",
              by_week(lambda n, w: median_cell(merged, rounds, w, "{:g}".format))),
-            ("Time to merge", "median; from the start of the first try at landing the PR to its merge. How long the PR was open before that is not in these logs",
+            ("Time to merge", "median; from the start of the first try at landing the PR to its merge, by land or by override. How long the PR was open before that is not in these logs",
              by_week(lambda n, w: median_cell(merged, minutes, w, fmt_minutes))),
             ("Tries at landing that were refused", "one PR can be refused several times", by_week(lambda n, w: cell(sum(stages[n].values()))))]
     for stage in sorted(set().union(*stages.values()), key=lambda s: (-stages["this"][s], -stages["last"][s], s)):
@@ -436,12 +432,22 @@ def guardrails(logs, results, wins, now):
         got = latest.get(row["name"])
         if got:
             right, n, scope = sum(round(r[2] * r[3]) for r in got.values()), sum(r[2] for r in got.values()), samples.scope(quiet)
-            row.update(right="%d of %d sampled, %s%s" % (right, n, day(max(r[0] for r in got.values())), ", " + scope if scope else ""), sample=(right, n))
+            row.update(right="%d of %d sampled, %s%s" % (right, n, day(max(r[0] for r in got.values())), ", " + scope if scope else ""), sample=(right, n), chosen=how_chosen(got.values()))
     if samples.rows:
         add(GRADER, samples, [], True, sorts="it grades, it does not refuse", first=min(r[0] for r in samples.rows),
             cost=dollars(samples, this_week(samples.rows, 4)))
     count = lambda c: c["value"] if isinstance(c["value"], int) else 0  # noqa: E731
     return sorted(out, key=lambda r: (-count(r["caught"]["this"]), -count(r["caught"]["last"]), r["name"]))
+
+
+def how_chosen(samples):
+    """How the graded refusals were picked, in plain words. The method is the sampler's own (agent_check/usecases/utility_sample.py); the numbers are in its log rows."""
+    if any(r[5] is None or r[6] is None for r in samples):
+        return "The log does not say how they were chosen."
+    missed, failed = sum(r[6] for r in samples), sum(r[7] for r in samples)
+    return ("They were not picked at random: the weekly check takes every refusal of the last %d days for which it can find the corrected reply that followed. "
+            "It could not find one for %d%s. A small model graded the refused replies, not a person"
+            % (max(r[5] for r in samples), missed, ", and could not grade %d" % failed if failed else ""))
 
 
 def proposals(rows, now):
@@ -451,7 +457,7 @@ def proposals(rows, now):
     for r in live:
         right, n = r.get("sample", (0, 0))
         if n >= MIN_SAMPLE and right * 2 < n:
-            proposed.append((r["name"], "only %d of %d sampled refusals were right" % (right, n)))
+            proposed.append((r["name"], "only %d of %d sampled refusals were right. %s" % (right, n, r["chosen"].rstrip("."))))
         elif not r["sorts"] and r["covered"] and not r["catches"]:
             proposed.append((r["name"], "no catch in 4 weeks"))
         if r["name"] == FLAGGER and r["new"] < FLAGGER_NEW:
