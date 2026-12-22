@@ -36,7 +36,7 @@ REVIEW = ("agent-traces/emitted/review", "the review log", "review findings and 
 
 STAGES = {"load": "before review: the PR or its description was not ready", "review": "during review: a reviewer failed it or did not finish",
           "adjudication": "after review: a finding was upheld and must be fixed", "compose": "while testing it together with the latest main",
-          "merge": "at the merge itself"}
+          "merge": "at the merge itself", "stage not logged": "the log does not say at which stage"}
 # What each guardrail stops. A rule that is not here still gets its row, under its raw name.
 WHAT = {
     "apply": "installing dotfiles that were never tested", "bad-ref": "a PR record for something that is not a PR", "comment-sync": "writing to a page or item with unread comments",
@@ -243,14 +243,18 @@ def pick_result(r):
 
 
 def read_results(where):
-    """land's merges and refusals through the shared reader (fleet_sources.py). -> (results, problem)."""
+    """land's merges and refusals through the shared reader (fleet_sources.py). -> (results, problem).
+    results["no_overrides"]: machines whose copied log holds no owner override. A copy cut down to land's own rows leaves them out, so a missing one is not a 0."""
     if str(READER_DIR) not in sys.path:
         sys.path.append(str(READER_DIR))
     try:
         import fleet_sources
     except ImportError:
         return {"merged": [], "refused": []}, "cannot be read: the shared reader fleet_sources.py is not installed"
-    return fleet_sources.parse_actions_lines([r[1] for r in read_log(where, "land", pick_result).rows]), ""
+    log = read_log(where, "land", pick_result)
+    results = fleet_sources.parse_actions_lines([r[1] for r in log.rows])
+    results["no_overrides"] = [m.name for m, p in zip(where, log.parts) if m.copied and p.first and not any(json.loads(r[1]).get("action") == "owner-override" for r in p.rows)]
+    return results, ""
 
 
 def read_process(where):
@@ -324,7 +328,12 @@ def changes(land, results, review, wins):
             out[name] = cell(gap=gap) if gap else noted(count(name, w), land.scope(w), *late)
         return out
 
-    rows = [("PRs merged", "by land, or by the owner's override", by_week(lambda n, w: cell(sum(w[0] <= t < w[1] for t in merged.values())))),
+    def merges(_name, w):
+        blind = [p.machine for p in land.parts if p.machine in results.get("no_overrides", ()) and not p.gap(w)]
+        return cell(sum(w[0] <= t < w[1] for t in merged.values()),
+                    note="the copied log of %s has no owner overrides, so merges made that way there are not counted" % " and ".join(blind) if blind else "")
+
+    rows = [("PRs merged", "by land, or by the owner's override", by_week(merges)),
             ("Review rounds per merged PR", "median; a round is one try at landing in which a reviewer wrote a new review, or one round in the review log",
              by_week(lambda n, w: median_cell(merged, rounds, w, "{:g}".format))),
             ("Time to merge", "median; from the start of the first try at landing the PR to its merge. How long the PR was open before that is not in these logs",

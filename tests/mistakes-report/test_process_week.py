@@ -253,7 +253,7 @@ class TwoMachinesTest(unittest.TestCase):
 
     def test_both_are_counted_and_a_row_in_both_files_counts_once(self):
         logs = full_logs()
-        copy = {"land": [land(at(30), "load", "ok", "c0", 1), land(at(1), "load", "ok", "c1", 20), land(at(1, 2), "flag", "checked", "c1", 20, pr=20, cost_usd=0.25), land(at(1, 5), "review", "written", "c1", 20, pr=20), land(at(1, 50), "result", "merged", "c1", 20),
+        copy = {"land": [{**land(at(30), "result", "approved", "c0", 1), "action": "owner-override"}, land(at(30), "load", "ok", "c0", 1), land(at(1), "load", "ok", "c1", 20), land(at(1, 2), "flag", "checked", "c1", 20, pr=20, cost_usd=0.25), land(at(1, 5), "review", "written", "c1", 20, pr=20), land(at(1, 50), "result", "merged", "c1", 20),
                          land(at(1, 51), "result", "refused", "c2", 21, failed_stage="load")],
                 "guard": [refuse(at(40), "stash"), refuse(at(3), "apply")],
                 "models": [check(at(30), "stop", "unverified-assertion", "pass"), check(at(3), "stop", "unverified-assertion", "refused", 0.5)],
@@ -305,6 +305,23 @@ class TwoMachinesTest(unittest.TestCase):
         self.assertIn("the landing log has no land-flagger costs on omarchy", change(p, "Cost of the small models")["this"]["note"])
         p, _ = section(full_logs(), copy={**full_logs(), "land": cut}, copy_clock=at(0))
         self.assertEqual((rail(p, pw.FLAGGER)["caught"]["this"], rail(p, pw.FLAGGER)["cost"]), (pw.cell(1, note="the pod only"), "$0.50, the pod only"))
+
+    def test_a_copy_without_overrides_or_refusal_stages_says_so(self):
+        keep = ("ts", "action", "repo", "prs", "change_id", "run", "stage", "outcome", "duration_ms", "merge_sha")
+        override = {**land(at(1), "result", "approved", "o1", 30, merge_sha="abc"), "action": "owner-override"}
+        copy = full_logs()["land"] + [override]
+        cut = [{k: r[k] for k in keep if k in r} for r in copy if r["action"] == "land"]
+        own = {k: v for k, v in full_logs().items() if k != "land"}
+        note = "the copied log of omarchy has no owner overrides, so merges made that way there are not counted"
+        p, html = section(own, copy={**own, "land": cut}, copy_clock=at(0))
+        self.assertEqual(change(p, "PRs merged")["this"], pw.cell(2, note="omarchy only; " + note))
+        self.assertEqual([change(p, "— stage not logged")[w]["value"] for w in ("this", "last")], [1, 0])
+        self.assertEqual(change(p, "Tries at landing that were refused")["this"]["value"], 1)
+        self.assertNotIn("— review", [label for label, _, _ in p["changes"]])
+        self.assertIn("the log does not say at which stage", html)
+        p, html = section(own, copy={**own, "land": copy}, copy_clock=at(0))                      # with them, the merge counts and there is no note
+        self.assertEqual(change(p, "PRs merged")["this"], pw.cell(3, note="omarchy only"))
+        self.assertNotIn("no owner overrides", section(full_logs())[1])                          # a machine's own log is whole
 
     def test_only_the_copy_has_a_log(self):
         logs = full_logs()
