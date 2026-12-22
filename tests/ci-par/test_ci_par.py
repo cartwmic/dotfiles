@@ -502,6 +502,18 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
                             {fail_line}
                     """,
                 )
+        module, cls, method = self.mod.PAGE_LOAD_TEST.split(".")
+        self._write_suite(
+            self.mod.BROWSER_DIR,
+            f"{module}.py",
+            f"""\
+            import os, unittest
+            class {cls}(unittest.TestCase):
+                def {method}(self):
+                    with open(os.environ['MARKS'], 'a') as fh:
+                        fh.write(os.environ.get('LEG_TAG', '') + ':page-load\\n')
+            """,
+        )
         sp_fail = "self.fail('marker-split-fail')" if split_fail else "pass"
         self._write_suite(
             "sp_split",
@@ -604,12 +616,29 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
                 self.assertIn("ids verified", out)
         marks = self.marks.read_text().splitlines()
         self.assertCountEqual([row.split(":")[1] for row in marks], [
-            *self.pinned, "ord1", "ord2", "ord3", "ord4",
+            *self.pinned, "page-load", "ord1", "ord2", "ord3", "ord4",
             "sp_pt_x", "sp_pt_y", "sp_split_1", "sp_split_2", "sp_shards_a", "sp_shards_b", "sp_shards_c"])
         self.assertTrue(all(row.startswith("1:") for row in marks if ":sp_" in row))
         self.assertIn("7:tests/agent-desktop", marks)
         self.assertIn("3:tests/shx", marks)
+        self.assertIn(f"{self.mod.PAGE_LOAD_LEG}:page-load", marks)
+        self.assertIn("8:" + self.mod.BROWSER_DIR, marks)
         self.assertFalse(list(self.ev_dir.iterdir()))
+
+    def test_a_page_load_test_that_is_gone_fails_both_legs_that_name_it(self):
+        module = self.mod.PAGE_LOAD_TEST.split(".")[0]
+        (self.root / self.mod.BROWSER_DIR / f"{module}.py").unlink()
+        for n in (self.mod.PAGE_LOAD_LEG, 8):
+            rc, out = self.leg(n)
+            self.assertEqual(rc, 1, out)
+            self.assertIn(self.mod.PAGE_LOAD_TEST, out)
+
+    def test_each_leg_prints_the_ids_it_ran_split_parts_included(self):
+        rc, out = self.leg(1)
+        self.assertEqual(rc, 0, out)
+        ids = [tid for line in out.splitlines() if line.startswith("ids run ") for tid in line.split(": ", 1)[1].split()]
+        for tid in ("test_sp.S.test_1", "test_sp.S.test_2", "test_kg.K.test_a", "test_pt.P.test_x"):
+            self.assertEqual(ids.count(tid), 1, out)
 
     def test_failures_and_empty_discovery_fail_the_owning_leg_without_artifacts(self):
         for n, fault, message in [

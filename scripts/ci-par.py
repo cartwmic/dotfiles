@@ -320,6 +320,8 @@ DEDICATED = {
     8: ("tests/running-a-design-trial", "tests/fleet-view"),
 }
 HOSTED_PARTS = {"tests/seat-models": 4}
+BROWSER_DIR = "tests/running-a-design-trial"
+PAGE_LOAD_LEG = 5   # runs PAGE_LOAD_TEST and no other browser test: its two browsers share the CPUs with tests/run-and-wake alone. Leg 8 runs the rest of BROWSER_DIR.
 PAGE_LOAD_TEST = ("test_check_design.CheckDesignTest."
                   "test_with_a_real_browser_every_load_found_in_review_fails_and_every_valid_page_passes")
 
@@ -568,6 +570,7 @@ def main():
     ap.add_argument("--change-path", action="append", metavar="DIR", help="run every test in tests/t3-workflows alone")
     ap.add_argument("suites", nargs="*", metavar="SUITE[:PATTERN]")
     args = ap.parse_args()
+    args.only = None   # with shards: run these ids of the directory and no others (set for PAGE_LOAD_LEG)
     change = args.change_path is not None
     if change:
         if args.change_path != ["tests/t3-workflows"] or args.suites or args.per_test or args.split or args.shards or args.hold or args.hold_file is not None:
@@ -604,10 +607,12 @@ def main():
             # Browser tests create their scratch log at import. Use fresh interpreters
             # so concurrent groups cannot read one another's log entries.
             args.shards = {2: ("4", "tests/agent-check"), 6: ("3", "tests/ci-par"),
-                           8: ("4", "tests/running-a-design-trial")}.get(leg)
+                           8: ("3", BROWSER_DIR)}.get(leg)
             if args.shards:
                 args.suites.remove(args.shards[1])
-            args.hold = []
+            args.hold = [PAGE_LOAD_TEST] if args.shards and args.shards[1] == BROWSER_DIR else []
+            if leg == PAGE_LOAD_LEG:
+                args.shards, args.only = ("1", BROWSER_DIR), [PAGE_LOAD_TEST]
             args.split = [(str(HOSTED_PARTS[spec]), spec) for spec in args.suites if spec in HOSTED_PARTS]
             args.suites = [spec for spec in args.suites if spec not in HOSTED_PARTS]
         print(f"Linux shard {pool_shard}: {args.suites}, split {args.split}", flush=True)
@@ -710,6 +715,10 @@ def _run_pool(args, change):
             n, d = int(args.shards[0]), args.shards[1]
             try:
                 ids = list_tests(d)   # the shards are separate `python3 -m unittest` processes (kgate's tests fail forked from one that imported them all), so this listing is theirs alone
+                if args.only:
+                    if [i for i in args.only if i not in ids]:
+                        raise RuntimeError(f"{d} does not hold the tests this leg runs: {[i for i in args.only if i not in ids]}")
+                    ids = args.only
                 if [h for h in args.hold if h not in ids]:
                     raise RuntimeError(f"--hold names tests that {d} does not hold: {[h for h in args.hold if h not in ids]}")
             except RuntimeError as e:
