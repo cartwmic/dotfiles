@@ -1,4 +1,5 @@
 #!/bin/sh
+# errexit: not used because a readlink that fails on another process must not stop the stand-in before its record and exit 127; a failed install exits where it happens.
 # Stand-ins for the system packages that CI installs on one Linux leg only (PACKAGE_LEG in scripts/ci-par.py). ci.yml runs this on every other leg:
 #   install   before the tests: put this file where each package puts its command, so a test finds the command and runs instead of skipping
 #   check     after the tests: exit 1 when one of them was called
