@@ -106,7 +106,8 @@ async function scanMergeGap(now: number, told?: string): Promise<MergeGap | unde
     if (!Number.isFinite(Date.parse(facts.lastMerge))) throw Error("GitHub names no merge into main");
     if (!mergeGapDue(facts, now, told)) return undefined;
     const testRun = await gh("repos/cartwmic/dotfiles/actions/runs?per_page=1", "--jq", ".workflow_runs[0].created_at");
-    const tries = readJsonlRows(LOG_PATH, 4 * 1024 * 1024).filter(row => row.workflow === "review" || row.workflow === "land").map(row => String(row.utc));
+    const actions = readJsonlRows(path.join(path.dirname(LOG_PATH), "../coordinator/actions.jsonl"), 4 * 1024 * 1024);
+    const tries = actions.filter(row => row.repo === "cartwmic/dotfiles" && (row.action === "review" || row.action === "land")).map(row => String(row.ts));
     const lastTry = [testRun, ...tries].filter(at => Number.isFinite(Date.parse(at))).sort().at(-1) ?? facts.lastMerge;
     return { line: mergeGapLine(facts, now, lastTry), lastMerge: facts.lastMerge };
   } catch (err) {
@@ -479,9 +480,10 @@ workflow(
       { returns: Schema.Struct({ ok: Schema.Boolean }) },
       Effect.gen(function* () {
         const gap = check.mergeGap;
-        const items = gap ? [...found.stuck, gap.line] : found.stuck;
-        const sent = yield* Effect.promise(() => deliverNotice("stuck-work", coordinatorId, stuckNotice(items), 1, {
-          items,
+        const lines = gap ? [...found.stuck, gap.line] : found.stuck;
+        const sent = yield* Effect.promise(() => deliverNotice("stuck-work", coordinatorId, stuckNotice(lines), 1, {
+          items: found.stuck,
+          once: gap ? { line: gap.line, rest: found.stuck.length ? stuckNotice(found.stuck) : "" } : undefined,
           subject: check.ownApproval ? "approval" : undefined,
           told: (saved) => {
             dropUntold(saved, { stuck: found.stuck });

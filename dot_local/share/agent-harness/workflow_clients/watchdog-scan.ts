@@ -96,7 +96,6 @@ export interface Candidates {
 
 // The watchdog tells the Coordinator when this many pull requests are open and not drafts, and nothing has merged for this many hours. Both settings are here.
 const MERGE_GAP = { hours: 3, openPullRequests: 3 };
-const MERGE_GAP_START = "nothing has merged in dotfiles since ";
 export interface MergeGap { line: string; lastMerge: string }
 export interface MergeFacts { open: number; lastMerge: string }
 // `told` is the last merge before the gap that was told last. The same gap is told once; a later merge starts a new one.
@@ -107,7 +106,7 @@ export function mergeGapDue(facts: MergeFacts, now: number, told = ""): boolean 
 export function mergeGapLine(facts: MergeFacts, now: number, lastTry: string): string {
   const at = (iso: string) => `${iso.slice(0, 16).replace("T", " ")} UTC`;
   const hours = ((now - Date.parse(facts.lastMerge)) / 3_600_000).toFixed(1);
-  return `${MERGE_GAP_START}${at(facts.lastMerge)} (${hours} hours), and ${facts.open} pull requests are open and not drafts. The last test run, review or merge attempt was at ${at(lastTry)}. Write what holds them up at the top of the table of open pull requests: fix it or accept it, with the reason.`;
+  return `nothing has merged in dotfiles since ${at(facts.lastMerge)} (${hours} hours), and ${facts.open} pull requests are open and not drafts. The last test run, review or merge attempt was at ${at(lastTry)}. Write what holds them up at the top of the table of open pull requests: fix it or accept it, with the reason.`;
 }
 
 function emptyCandidates(): Candidates {
@@ -123,9 +122,6 @@ function noteStuck(found: Candidates, ...lines: string[]): void {
 const STOPPED_WORK_KINDS = new Set(["liveness", "stuck-work"]);
 function noteLostNotice(found: Candidates, kind: string, items: string[], unseen = false): void {
   if (!STOPPED_WORK_KINDS.has(kind)) return;
-  const forOwner = items.filter((item) => !item.startsWith(MERGE_GAP_START)); // a lost line about merges goes to nobody else
-  if (items.length > 0 && forOwner.length === 0) return;
-  items = forOwner;
   const lines = items.length === 0 ? [`a ${kind} notice`] : items.map((item) => (kind === "liveness" ? `${item} stalled or is past its hold` : item));
   if (unseen) lines[0] = `sent and never seen, so it may have cleared since: ${lines[0]}`;
   noteNotReceived(found, lines);
@@ -1835,8 +1831,9 @@ function anchoredRunner(t3Bin: string, dest: string, attempt: number, readAnchor
 const WATCHDOG_KINDS = new Set(["watchdog-alert", "stuck-work", "liveness", "quiet", "main-escalation", "open-items"]);
 
 // Every send is saved (a failed one at once, counted once by sweepDeliveries). `extra.items` names the flags or items the notice is about.
+// `extra.once` is a line of the notice that is said once: it is on the log row, but not in the retry. `rest` is the notice without it; with no rest, nothing is read back.
 // `textLost` in the answer: the notice was cut and its full text could not be saved, so what is past the cut reached nobody. The notice says so.
-async function deliverNotice(kind: string, dest: string, text: string, attempt = 1, extra: { items?: string[]; subject?: DeliveryRecord["subject"]; repeats?: string; told?: (saved: Alerted) => void } = {}): Promise<SendResult & { textLost: boolean }> {
+async function deliverNotice(kind: string, dest: string, text: string, attempt = 1, extra: { items?: string[]; once?: { line: string; rest: string }; subject?: DeliveryRecord["subject"]; repeats?: string; told?: (saved: Alerted) => void } = {}): Promise<SendResult & { textLost: boolean }> {
   const p = commonPaths();
   const readback = !watchdogCheckOff("STEWARD_WATCHDOG_READBACK");
   const w130 = WATCHDOG_KINDS.has(kind); // only Watchdog's own kinds read back a 130 exit
@@ -1892,11 +1889,11 @@ async function deliverNotice(kind: string, dest: string, text: string, attempt =
   const confirmed = exit130 && rb === "confirmed";
   // A confirmed send is a delivered send: no failure, and the card has no NOT NOTIFIED prefix. The underlying flag is not cleared here.
   const res: SendResult = confirmed ? { ...sent, ok: true, detail: "t3 exit 130; delivery confirmed by read-back" } : sent;
-  const outcome: DeliveryRecord["outcome"] = confirmed ? "confirmed" : !res.ok ? "not-sent" : localReadback ? "pending" : "sent";
+  const outcome: DeliveryRecord["outcome"] = confirmed ? "confirmed" : !res.ok ? "not-sent" : localReadback && extra.once?.rest !== "" ? "pending" : "sent";
   mutateDeliveries(p.alertedPath, (list, saved) => {
     if (res.ok) extra.told?.(saved);
     if (res.ok && extra.repeats !== undefined) settle(list, [extra.repeats], "readback-failed");
-    list.push({ kind, dest: landed, marker, sentAt, attempt, outcome, anchor: anchorKind, anchorRunId, anchorSha, body: outcome === "pending" && attempt === 1 && kind !== "watchdog-alert" ? text : "", noticeCut, fullPath, counted: !inScan, cutCounted: false, items: extra.items ?? [], ...(extra.subject ? { subject: extra.subject } : {}), route: res.route, ...(exit130 ? { exitCode: 130, readback: rb } : {}) });
+    list.push({ kind, dest: landed, marker, sentAt, attempt, outcome, anchor: anchorKind, anchorRunId, anchorSha, body: outcome === "pending" && attempt === 1 && kind !== "watchdog-alert" ? extra.once?.rest ?? text : "", noticeCut, fullPath, counted: !inScan, cutCounted: false, items: extra.items ?? [], ...(extra.subject ? { subject: extra.subject } : {}), route: res.route, ...(exit130 ? { exitCode: 130, readback: rb } : {}) });
   });
   // The failure is counted on this row at once. In a scan the same failure is also counted in that scan (sweepDeliveries), once.
   const failed = res.ok ? 0 : 1;
@@ -1910,7 +1907,7 @@ async function deliverNotice(kind: string, dest: string, text: string, attempt =
     destination: landed,
     time: new Date(sentAt).toISOString(),
     anchor: anchorKind,
-    items: extra.items ?? [],
+    items: [...(extra.items ?? []), ...(extra.once ? [extra.once.line] : [])],
     countedIn: inScan ? "scan" : "event",
     notifyFailures: failed,
     cardNoticeFailures: kind === "watchdog-alert" ? failed : 0,
