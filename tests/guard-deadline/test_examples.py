@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from apps import APPS, FOREVER, PAGE, Machine  # noqa: E402
+from apps import APPS, FOREVER, HANGS, PAGE, Machine  # noqa: E402
 
 SHELL_CHECKS = {"shell command check": ("bash_rules.py", "refuse_pattern_kill.py"), "browse-only check": ("browse_only.py", "browse_only_hook.py")}  # what sleeps, what holds the limit
 MERGE = "ci-main-status --merge-gate o/r && pr-body-check o/r 7 && gh pr merge 7 --match-head-commit %s -R o/r" % ("a" * 40)
@@ -49,7 +49,7 @@ class SlowChecks(unittest.TestCase):
             published = machine.home / ("published-" + app)
             was_published = published.exists()
             published.unlink(missing_ok=True)
-            machine.program("vouch", "exec sleep %d" % FOREVER)
+            machine.program("vouch", HANGS)
             answers = []
             for limit, normal in (("LOOKUP_S", 15), ("DEADLINE_S", 35)):  # the limit of its slow lookup runs out, then the check's own
                 machine.limit("shartifact_vouch_gate.py", limit, 1)
@@ -69,7 +69,7 @@ class SlowChecks(unittest.TestCase):
         def prepare(machine):
             for name in ("ci-main-status", "pr-body-check"):
                 machine.program(name, "exit 0")
-            machine.program("gh", 'if [ "$1" = api ]; then [ ! -e "$HOME/github-is-slow" ] || exec sleep %d; echo "{}"; exit 0; fi\ntouch "$HOME/merged"' % FOREVER)
+            machine.program("gh", 'if [ "$1" = api ]; then [ ! -e "$HOME/github-is-slow" ] || %s; echo "{}"; exit 0; fi\ntouch "$HOME/merged"' % HANGS)
             machine.limit("refuse_pattern_kill.py", "LAND_REVIEW_LOOKUP_S", 1)
             (machine.home / "github-is-slow").touch()
 
@@ -105,7 +105,7 @@ class SlowChecks(unittest.TestCase):
             machine.slow(sleeper, FOREVER)
             machine.attempt("claude", "shell", "true")
             (machine.hooks / sleeper).write_text(original)
-        machine.program("vouch", "exec sleep %d" % FOREVER)
+        machine.program("vouch", HANGS)
         machine.limit("shartifact_vouch_gate.py", "DEADLINE_S", 1)
         machine.attempt("claude", "publish", PAGE)
         lines = machine.refusals()

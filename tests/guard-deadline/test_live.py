@@ -114,9 +114,9 @@ class Live(unittest.TestCase):
         if home == Path(pwd.getpwuid(os.getuid()).pw_dir).resolve() or Path(tempfile.gettempdir()).resolve() not in home.parents:
             sys.exit("not a scratch home: %s" % home)  # a program started here must never see the real one
         if case == "shell":
-            machine.slow("bash_rules.py", 600)
+            machine.slow("bash_rules.py", apps.FOREVER)
         if case == "page":
-            machine.program("vouch", "exec sleep 600")
+            machine.program("vouch", apps.HANGS)
         (home / "work").mkdir()
         (home / "mcp.py").write_text(MCP)
         mark = home / "ran"

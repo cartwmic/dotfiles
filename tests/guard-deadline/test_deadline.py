@@ -5,18 +5,18 @@ import io
 import json
 import os
 import re
+import select
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
-from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from apps import EXTENSIONS, FOREVER, HOOKS, ROOT, Machine, entries  # noqa: E402
+from apps import EXTENSIONS, FOREVER, HANGS, HOOKS, ROOT, SLOW, Machine, entries  # noqa: E402
 import hooks_render  # noqa: E402
 
 RENDERED = hooks_render.hooks_dir("personal")
@@ -43,41 +43,50 @@ def number(path, name):
     return value / 1000 if path.suffix == ".ts" else value
 
 
+def setenv(test, **values):
+    """Environment variables for this test only."""
+    for name, value in values.items():
+        old = os.environ.get(name)
+        test.addCleanup(lambda name=name, old=old: os.environ.pop(name, None) if old is None else os.environ.update({name: old}))
+        os.environ[name] = str(value)
+
+
 class LogCase(unittest.TestCase):
     def setUp(self):
         folder = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, folder, True)
         self.log = Path(folder) / "made/on/demand/guard.jsonl"
-        patch = mock.patch.dict(os.environ, {"AGENT_HARNESS_GUARD_LOG": str(self.log)})
-        patch.start()
-        self.addCleanup(patch.stop)
+        setenv(self, AGENT_HARNESS_GUARD_LOG=self.log)
 
     def lines(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
 
 
 class Deadline(LogCase):
-    class Exit(BaseException):  # not an Exception, as the real exit is none: a check's own `except Exception` must not swallow it
-        pass
+    def hanging(self):
+        """A process whose check never ends, with a limit of a tenth of a second and an `except Exception` around the check."""
+        code = "import sys\nsys.path.insert(0, %r)\nimport guard_deadline\nguard_deadline.arm('page check', 0.1)\ntry:\n    exec(%r)\nexcept Exception:\n    pass\n" % (str(RENDERED), SLOW % FOREVER)
+        process = subprocess.Popen([sys.executable, "-c", code], stderr=subprocess.PIPE, text=True)
+        self.addCleanup(process.stderr.close)
+        self.addCleanup(process.wait, 60)
+        self.addCleanup(process.kill)
+        return process
 
     def test_a_check_still_running_at_its_limit_refuses_and_logs_and_no_except_in_it_can_stop_that(self):
-        wrote = []
-
-        def exit_now(code):
-            raise self.Exit(code)
-        self.addCleanup(guard_deadline.signal.setitimer, guard_deadline.signal.ITIMER_REAL, 0)
-        start = time.monotonic()
-        with mock.patch.object(guard_deadline.os, "_exit", exit_now), mock.patch.object(guard_deadline.os, "write", lambda fd, data: wrote.append((fd, data.decode(), self.lines()))):
-            with self.assertRaises(self.Exit) as stopped:
-                guard_deadline.arm("page check", 0.1)
-                try:
-                    time.sleep(FOREVER)
-                except Exception:
-                    pass
-        self.assertLess(time.monotonic() - start, 10)
-        self.assertEqual(stopped.exception.args, (2,))
-        self.assertEqual(wrote, [(2, guard_deadline.refusal("page check", 0.1) + "\n", [])])  # answered before the log line is written
+        process = self.hanging()
+        self.assertEqual(process.communicate(timeout=50)[1], guard_deadline.refusal("page check", 0.1) + "\n")
+        self.assertEqual(process.returncode, 2)
         self.assertEqual([(l["check"], l["limit"], l["timed_out_s"]) for l in self.lines()], [("page check", "check", 0.1)])
+
+    def test_the_answer_goes_out_before_the_log_line_is_written(self):
+        """The log is a pipe here. Writing to it blocks until this test reads it, as a disk that hangs would, and the answer is there before."""
+        self.log.parent.mkdir(parents=True)
+        os.mkfifo(self.log)
+        process = self.hanging()
+        self.assertTrue(select.select([process.stderr], [], [], 50)[0], "no answer while the log could not be written")
+        self.assertEqual(process.stderr.readline(), guard_deadline.refusal("page check", 0.1) + "\n")
+        self.assertEqual(json.loads(self.log.read_text())["check"], "page check")
+        self.assertEqual(process.wait(50), 2)
 
     def test_the_words_say_what_happened_and_what_to_do(self):
         text = guard_deadline.refusal("page check", 35)
@@ -170,10 +179,8 @@ class Adapters(LogCase):
         super().setUp()
         self.machine = Machine(self)
         for name in ("refuse_pattern_kill.py", "browse_only_hook.py", "shartifact_vouch_gate.py"):
-            (self.machine.hooks / name).write_text("import time\ntime.sleep(%d)\n" % FOREVER)
-        patch = mock.patch.dict(os.environ, {"HOME": str(self.machine.home)})
-        patch.start()
-        self.addCleanup(patch.stop)
+            (self.machine.hooks / name).write_text(SLOW % FOREVER)
+        setenv(self, HOME=self.machine.home)
 
     def adapter(self, path, limit="GUARD_LIMIT_S"):
         module = load(self.machine.home / path)
@@ -233,18 +240,33 @@ class Adapters(LogCase):
 class PageLookups(unittest.TestCase):
     """A lookup of the page check that does not answer is told apart from one that fails: the first is a time-out, the second says what is wrong with the page."""
 
-    def test_a_slow_vouch_or_server_is_a_time_out_and_a_failing_one_is_not(self):
-        gate = load(RENDERED / "shartifact_vouch_gate.py")
+    def setUp(self):
+        self.gate = load(RENDERED / "shartifact_vouch_gate.py")
+        self.machine = Machine(self)
+        setenv(self, SHARTIFACT_VOUCH_BIN=self.machine.bin / "vouch", SHARTIFACT_VOUCH_TIMEOUT=0.5)
+
+    def test_a_slow_vouch_is_a_time_out_and_a_failing_one_is_not(self):
         content = "<!-- vouched-file: /vouched/page.md -->\nx"
-        with mock.patch.object(gate.subprocess, "run", side_effect=subprocess.TimeoutExpired("vouch", 15)):
-            self.assertRaises(gate.TimedOut, gate.check_content, content)
-        with mock.patch.object(gate.subprocess, "run", side_effect=OSError("broken")):
-            self.assertEqual(gate.check_content(content), (False, "vouch verify did not return a usable result"))
-        for slow in (TimeoutError("read"), gate.urllib.error.URLError(TimeoutError("connect"))):
-            with mock.patch.object(gate.urllib.request, "urlopen", side_effect=slow):
-                self.assertRaises(gate.TimedOut, gate.effective, {"id": "a"})
-        with mock.patch.object(gate.urllib.request, "urlopen", side_effect=gate.urllib.error.URLError(ConnectionRefusedError())):
-            self.assertRaises(gate.Deny, gate.effective, {"id": "a"})
+        self.machine.program("vouch", HANGS)
+        self.assertRaises(self.gate.TimedOut, self.gate.check_content, content)
+        self.machine.program("vouch", "echo broken")
+        self.assertEqual(self.gate.check_content(content), (False, "vouch verify did not return a usable result"))
+        (self.machine.bin / "vouch").chmod(0o644)  # it cannot be started
+        self.assertEqual(self.gate.check_content(content), (False, "vouch verify did not return a usable result"))
+
+    def test_a_slow_server_is_a_time_out_and_one_that_is_not_there_is_not(self):
+        with socket.create_server(("127.0.0.1", 0), backlog=0) as server:  # it never accepts
+            setenv(self, SHARTIFACT_API_URL="http://127.0.0.1:%d/api/artifacts" % server.getsockname()[1])
+            with self.subTest("connected, no answer"):
+                self.assertRaises(self.gate.TimedOut, self.gate.effective, {"id": "a"})
+            with self.subTest("its queue is full, so no connection either"):
+                waiting = [socket.socket() for _ in range(8)]
+                for one in waiting:
+                    self.addCleanup(one.close)
+                    one.setblocking(False)
+                    one.connect_ex(server.getsockname())
+                self.assertRaises(self.gate.TimedOut, self.gate.effective, {"id": "a"})
+        self.assertRaises(self.gate.Deny, self.gate.effective, {"id": "a"})
 
 
 class MergeLookup(LogCase):
@@ -253,11 +275,13 @@ class MergeLookup(LogCase):
         self.addCleanup(shutil.rmtree, folder, True)
         (folder / "gh").write_text("#!/bin/sh\n%s\n" % body)
         (folder / "gh").chmod(0o755)
-        with mock.patch.dict(os.environ, {"PATH": "%s:%s" % (folder, os.environ["PATH"])}), mock.patch.object(refuse_pattern_kill, "LAND_REVIEW_LOOKUP_S", 1):
-            return refuse_pattern_kill.requires_land_review("o/r")
+        setenv(self, PATH="%s:%s" % (folder, os.environ["PATH"]))
+        self.addCleanup(setattr, refuse_pattern_kill, "LAND_REVIEW_LOOKUP_S", refuse_pattern_kill.LAND_REVIEW_LOOKUP_S)
+        refuse_pattern_kill.LAND_REVIEW_LOOKUP_S = 1
+        return refuse_pattern_kill.requires_land_review("o/r")
 
     def test_only_a_slow_answer_is_unknown(self):
-        self.assertIsNone(self.lookup("exec sleep %d" % FOREVER))
+        self.assertIsNone(self.lookup(HANGS))
         self.assertIs(self.lookup("""echo '{"contexts": ["land/reviewed"]}'"""), True)
         self.assertIs(self.lookup("echo '{}'"), False)
         self.assertIs(self.lookup("exit 1"), False)  # an error is not a time-out: no change there
