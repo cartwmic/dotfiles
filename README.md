@@ -864,7 +864,8 @@ When a new version of the setup breaks this machine, one command puts the last i
 - It holds the next `dotfiles-apply` with the stop file until you go forward or remove that file. A pod applies the newest tested version again when it restarts.
 - It does not restore programs (mise, system packages, T3), whether a service is running, `/etc`, or anything on GitHub. Open T3 runs are listed as a warning. An older version puts the
   older agent guards back too: the output names those files.
-- `dotfiles-apply` and a whole `chezmoi apply` save a copy first; `dotfiles-update` run by hand saves none.
+- `dotfiles-apply` and a whole `chezmoi apply` or `chezmoi update` save a copy first; `dotfiles-update` run by hand and `dotfiles-apply --no-undo-copy` save none. An undo that goes past a version
+  with no copy says which one. To keep a copy with `dotfiles-update`, run `chezmoi update --apply=false`, `dotfiles-undo save`, then `dotfiles-update --no-pull`.
 - Every run is a line in `~/.local/state/dotfiles-undo/log.jsonl`. If the installed command is itself broken, run `/usr/bin/python3 ~/.local/state/dotfiles-undo/dotfiles-undo`.
 
 Tests: `tests/dotfiles-undo`. The rehearsal on two real versions of this repository is `tests/live/dotfiles_undo_rehearsal.py`.

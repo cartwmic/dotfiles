@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
@@ -310,6 +311,22 @@ class DotfilesUndo(unittest.TestCase):
         after = json.loads((self.home / ".claude.json").read_text())
         self.assertEqual((2, "one"), (after["sessions"], after["mcpServers"]["memory"]["url"]))
 
+    def test_a_create_file_stays_the_owners_when_a_version_drops_it_or_makes_it_a_normal_one(self):
+        write(self.home / ".owner", "mine\n")
+        (self.src / "create_dot_owner").rename(self.src / "dot_owner")
+        (self.src / "create_dot_owner2").unlink()
+        self.third()
+        self.apply()
+        self.assertNotEqual("mine\n", (self.home / ".owner").read_text())   # the new version manages it, so its apply replaced it
+        managed = (self.home / ".owner").read_text()
+        write(self.home / ".owner2", "mine too\n")
+        self.ok()
+        self.assertEqual(("mine\n", "mine too\n"), tuple((self.home / name).read_text() for name in (".owner", ".owner2")))
+        self.assertEqual(["~/.owner2"], list(self.log()[-1]["left_alone"]))
+        write(self.home / ".owner2", "mine, later\n")
+        self.ok("--forward")
+        self.assertEqual((managed, "mine, later\n"), tuple((self.home / name).read_text() for name in (".owner", ".owner2")))
+
     def test_authorized_keys_that_differ_are_left_alone_and_counted_apart(self):
         for name, keys in (("a key added since", "key-one\nkey-new\n"), ("a key removed since", "key-two\n")):
             with self.subTest(name):
@@ -386,6 +403,24 @@ class DotfilesUndo(unittest.TestCase):
         self.assertIn("~/.new/dir", self.log()[-1]["left_alone"])
         self.assertFalse((self.home / ".new/dir/file").exists())
 
+    def test_a_new_folder_that_cannot_be_removed_is_a_file_not_back(self):
+        """Only a folder that is not empty is left as the owner's. Any other error is a path that is not restored."""
+        real = os.rmdir
+
+        def refuse(path, **options):
+            if str(path).endswith(".new/dir"):
+                raise PermissionError(13, "made up", str(path))
+            return real(path, **options)
+
+        with mock.patch("os.rmdir", refuse):
+            done = self.undo()
+        row = self.log()[-1]
+        self.assertEqual((1, "mismatched", 2), (done.returncode, row["outcome"], row["mismatched"]))
+        self.assertIn("2 files are not back:\n  ~/.new\n  ~/.new/dir\n", done.stderr)   # the folder above it holds only what the setup wrote
+        self.assertEqual(["~/.owner2"], list(row["left_alone"]))
+        self.ok()
+        self.same(self.one)
+
     def test_it_waits_for_no_chezmoi_run_and_changes_nothing_during_one(self):
         with open(self.work / "cfg/chezmoistate.boltdb", "rb") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX)
@@ -433,12 +468,28 @@ class DotfilesUndo(unittest.TestCase):
     def test_an_update_run_by_hand_saves_no_wrong_copy(self):
         """dotfiles-update writes the files before any script runs, so the script must not keep the new files as the old version."""
         copies, three = self.copies(), self.third()
-        done = subprocess.run([sys.executable, str(UPDATE), "--no-pull"], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=self.env, timeout=120)
-        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+        self.update_by_hand()
         self.assertEqual("three\n", (self.home / ".changed").read_text())
         self.assertEqual((copies, three, "recorded"), (self.copies(), self.state()["installed"]["version"], self.log()[-1]["outcome"]))
-        self.ok()
+        for args in (("--dry-run",), (), ("--forward",), ()):   # the version that was never saved is named every time an undo goes past it
+            said, row = self.ok(*args), self.log()[-1]
+            past = args != ("--forward",)
+            self.assertEqual([self.v2] if past else [], row["skipped"])
+            self.assertEqual(past, "This goes past %s Version two: it was installed without a copy" % self.v2[:12] in said, said)
         self.same(self.one)   # the last version that was saved
+
+    def update_by_hand(self):
+        done = subprocess.run([sys.executable, str(UPDATE), "--no-pull"], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=self.env, timeout=120)
+        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+
+    def test_an_update_by_hand_after_an_undo_can_be_undone(self):
+        """Nothing is kept just before, but the version it replaces is the one the undo put back, and its copy is there."""
+        self.ok()
+        self.update_by_hand()
+        self.same(self.two)
+        self.ok()
+        self.same(self.one)
+        self.assertEqual([], self.log()[-1]["skipped"])
 
     def test_the_first_install_on_a_new_machine_is_not_something_to_undo(self):
         for folder in (self.home, self.work / "cfg"):

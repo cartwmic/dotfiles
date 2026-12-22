@@ -999,8 +999,11 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         r = self.apply("--contains", change, ".a")
         self.assertEqual((r.returncode, self.log()[-1]["outcome"], self.read(".a")), (1, "undo-copy", "one\n"))
         self.assertIn("--no-undo-copy", r.stdout)
+        self.assertIs(self.log()[-1]["no_undo_copy"], False)
+        r = self.apply("--contains", change, "--no-undo-copy", "--dry-run")
+        self.assertEqual((r.returncode, self.log()[-1]["outcome"], self.log()[-1]["no_undo_copy"]), (0, "dry-run", True))
         r = self.apply("--contains", change, ".a", "--no-undo-copy")
-        self.assertEqual((r.returncode, self.log()[-1]["outcome"], self.read(".a")), (0, "applied", "two\n"))
+        self.assertEqual((r.returncode, self.log()[-1]["outcome"], self.log()[-1]["no_undo_copy"], self.read(".a")), (0, "applied", True, "two\n"))
         self.assertIn("not recorded as installed", r.stdout)
 
 

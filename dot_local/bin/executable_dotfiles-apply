@@ -51,6 +51,7 @@ Create it to hold an apply that a tool is about to make; remove it to let runs g
 Every run, a refused one too, appends one JSON line to ~/.local/state/dotfiles-apply/log.jsonl: ts, duration_ms, action "apply", outcome, exit,
 asked (the sha it was given or the checkout's base), commit (the tested commit), run (the CI run that tested it, or "kgate receipts of #N, #M" for a curated apply), curated, prs, paths (what was applied), requested (the paths named),
 left (the paths --leave-pending named), open_runs (the ids of the open runs it stopped on), allowed_runs (the ids of open runs overridden with --allow-open-run),
+no_undo_copy (whether --no-undo-copy was given),
 whole, dry_run, caller (the T3, Codex or Claude session id when the environment gives one) and reason. Outcomes: applied, nothing-to-do, dry-run; wrong usage: usage (exit 2);
 refused: untested, source-not-main, profile, hooks, stopped, source-dirty, source-not-behind, other-pending, open-runs, undo-copy; failed: gate-error, failed, held, still-pending, t3-error. "Was this applied from a tested
 commit" is `grep '"outcome": "applied"'`; applies and refusals per day are counts of that file.
@@ -545,14 +546,14 @@ def main(argv):
     parser.add_argument("paths", nargs="*", metavar="PATH", help="destination paths to apply (default: the whole commit)")
     started = time.time()
     record = {"ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "action": "apply", "asked": None, "commit": None, "run": None,
-              "paths": [], "requested": [], "left": [], "whole": None, "dry_run": None, "open_runs": [], "allowed_runs": [], "caller": caller(),
+              "paths": [], "requested": [], "left": [], "whole": None, "dry_run": None, "no_undo_copy": None, "open_runs": [], "allowed_runs": [], "caller": caller(),
               "outcome": "failed", "reason": None}
     try:
         try:
             args = parser.parse_args(argv)
         except SystemExit:  # --help: argparse prints it and exits 0, and that is no run
             return 0
-        record.update(requested=args.paths, left=args.leave_pending, whole=args.whole_commit or not args.paths, dry_run=args.dry_run)
+        record.update(requested=args.paths, left=args.leave_pending, whole=args.whole_commit or not args.paths, dry_run=args.dry_run, no_undo_copy=args.no_undo_copy)
         if args.contains and not SHA.fullmatch(args.contains):
             raise Usage("--contains takes a commit sha of 7 to 40 hex digits")
         if args.leave_pending and record["whole"]:

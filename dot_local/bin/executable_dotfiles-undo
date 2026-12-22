@@ -17,18 +17,20 @@ An undo first lists the T3 runs that are open (a warning, never a stop), keeps a
 them back, and creates the dotfiles-apply stop file, so the next apply does not bring the new version straight back. --forward removes that stop file if this
 command wrote it. Stopped half-way or with a file that could not be put back, the same command run again finishes the same undo. It starts,
 stops and restarts no service; when a systemd unit file changed it has systemd read its unit files again (`systemctl --user daemon-reload`).
-Left alone, and counted apart: a chezmoi `create_` file that is there (the owner's once it exists) and an ~/.ssh/authorized_keys that differs (an old copy
+Left alone, and counted apart: a chezmoi `create_` file that is there (the owner's once it exists, also after a version drops it) and an ~/.ssh/authorized_keys that differs (an old copy
 could take a key away). A file changed since it was installed is still put back; it is named, with the path of the copy of your version.
+A version installed without a copy (`dotfiles-update` by hand, `dotfiles-apply --no-undo-copy`) cannot be put back: an undo that goes past it names it.
 
 Store: ~/.local/state/dotfiles-undo (0700, files 0600; copies can hold keys): copies/<time>.json is one saved version, blobs/<sha256> a file's content,
 dotfiles-undo this command as it was at the last save (run it with /usr/bin/python3 if the installed one is broken or gone). Saves older than 14 days are
 pruned, never the newest 10 and never a copy an undo or a forward made.
-Log: log.jsonl there, one line per run: ts, action (save, undo, forward, list, prune), outcome, exit, reason, left, restored, compared, changed, mismatched,
-paths, guards (the hook files and hook settings among them), edited, left_alone, copy, open_runs, dry_run, caller, duration_ms. Never what is in a file.
+Log: log.jsonl there, one line per run: ts, action (save, undo, forward, list, prune), outcome, exit, reason, left, restored, skipped (versions gone past
+that had no copy), compared, changed, mismatched, paths, guards (the hook files and hook settings among them), edited, left_alone, copy, open_runs, dry_run, caller, duration_ms. Never what is in a file.
 Exit 0: done, or nothing to do. 1: refused, failed, or a file is not back. 2: wrong usage. Tests: tests/dotfiles-undo.
 """
 import argparse
 import datetime
+import errno
 import fcntl
 import hashlib
 import json
@@ -196,8 +198,9 @@ class Store:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             raise Stop("busy", "another dotfiles-undo is running; wait for it, then run this again")
+        # skipped: the versions installed after a copy in `back` and replaced without a copy of their own, {copy: [version and subject]}.
         # known: every path ever tracked, with how it was when it was first seen, so a version saved before a path was known still says what it was.
-        self.state = {"home": None, "db": None, "installed": None, "back": [], "forward": [], "known": {}, "tables": [], "kgate": [], "owners": [],
+        self.state = {"home": None, "db": None, "installed": None, "back": [], "forward": [], "known": {}, "tables": [], "kgate": [], "owners": [], "skipped": {},
                       "as_installed": None, "unfinished": None, "stop": None}
         self.state.update(json.loads(read_text(os.path.join(self.dir, "state.json")) or "{}"))
         self.held = []   # chezmoi's state, kept locked until this command ends
@@ -327,11 +330,15 @@ class Store:
     def restore(self, wanted, now, todo, left):
         """Put `todo` back: first what must go (deepest first), then folders and files, chezmoi's state last. A path that fails is found by the read-back."""
         gone = [rel for rel in todo if rel not in JSON_KEY and now[rel] != ABSENT and (wanted[rel] == ABSENT or (wanted[rel][0] == "dir") != (now[rel][0] == "dir"))]
+        stuck = []
         for rel in sorted(gone, reverse=True):
             try:
                 (os.rmdir if now[rel][0] == "dir" else os.unlink)(self.path(rel))
-            except OSError:
-                if wanted[rel] == ABSENT and now[rel][0] == "dir":
+            except OSError as error:
+                ours = any(other.startswith(rel + os.sep) for other in stuck)   # what is still in it is the setup's own, not removed
+                if wanted[rel] != ABSENT or now[rel][0] != "dir" or error.errno not in (errno.ENOTEMPTY, errno.EEXIST) or ours:
+                    stuck.append(rel)
+                else:
                     left[rel] = "this folder is new, but it holds files the setup did not write"
         for rel in sorted((rel for rel in todo if rel in JSON_KEY or wanted[rel] != ABSENT), key=lambda rel: (rel == self.state["db"], rel)):
             try:
@@ -346,6 +353,7 @@ class Store:
         if not old:
             return 0
         self.state["back"] = [copy for copy in self.state["back"] if copy not in old]
+        self.state["skipped"] = {copy: each for copy, each in self.state["skipped"].items() if copy not in old}
         self.save_state()
         for copy in old:
             os.unlink(self.copy_file(copy))
@@ -374,7 +382,8 @@ def save(store, args, record):
     if not inside:
         store.hold_chezmoi(wait=10)
     managed = json.loads(chezmoi("managed", "--path-style=all", "--format=json", "--exclude=scripts"))
-    state["owners"] = [rel for rel, at in managed.items() if os.path.basename(at["sourceRelative"]).startswith("create_")]
+    # A create_ file stays the owner's when a version drops it, until a version manages it as a file of its own.
+    state["owners"] = sorted({rel for rel in state["owners"] if rel not in managed} | {rel for rel, at in managed.items() if os.path.basename(at["sourceRelative"]).startswith("create_")})
     paths = {state["db"], *managed}
     for rel, at in managed.items():
         if not at["sourceRelative"]:   # a .chezmoiremove line: chezmoi is about to remove this with everything in it
@@ -388,6 +397,12 @@ def save(store, args, record):
     now = store.look(True, paths, new_is_absent=args.applied)
     installed = {"version": head, "subject": run(["git", "-C", source, "log", "-1", "--format=%s"], "git log").strip()}
     if args.applied:
+        if state["installed"] and before["version"] != head:   # a version was replaced and nothing was kept just before
+            kept = [copy for copy in store.copies() if store.read_copy(copy)["version"] == before["version"]]
+            if kept and kept[-1] not in state["back"]:   # an undo had gone back to it, so its copy is there
+                state["back"].append(kept[-1])
+            elif not kept and state["back"]:
+                state["skipped"].setdefault(state["back"][-1], []).append(before)
         # Inside an apply more scripts are still to come, so there is no record yet of the files as installed.
         state.update(installed=installed, as_installed=None if inside else now, forward=state["forward"] if before["version"] == head else [])
         record["outcome"] = "recorded"
@@ -443,8 +458,12 @@ def go(store, args, record):
     record["left"] = begun["left"] if resumed else state["installed"]["version"]
     target, after = (begun["target"], begun["after"]) if resumed else choose(store, args.to, action)
     version = after["installed"]["version"]
-    record["restored"] = version
+    steps = state["back"]
+    skipped = [each for copy in steps[steps.index(target):] for each in state["skipped"].get(copy, [])] if action == "undo" and target in steps else []
+    record.update(restored=version, skipped=[each["version"] for each in skipped])
     print("%s %s to %s %s" % ("Going forward from" if action == "forward" else "Going back from", record["left"][:12], version[:12], after["installed"]["subject"]))
+    for each in skipped:
+        print("This goes past %s %s: it was installed without a copy, so it cannot be put back." % (each["version"][:12], each["subject"]))
     warn_open_runs(record)
     now = store.look(keep=not args.dry_run)
     paths = store.read_copy(target)["paths"]
@@ -472,7 +491,9 @@ def go(store, args, record):
         if action == "undo":
             after["forward"][-1]["copy"] = mine
         else:
-            after["back"] = [mine if copy == state["forward"][-1]["target"] else copy for copy in after["back"]]
+            old = state["forward"][-1]["target"]
+            after["back"] = [mine if copy == old else copy for copy in after["back"]]
+            after["skipped"] = {mine if copy == old else copy: each for copy, each in state["skipped"].items()}
         state["unfinished"] = {"action": action, "target": target, "left": record["left"], "after": after}
     stop = os.path.join(state_home(), "dotfiles-apply", "stop")
     there = read_text(stop)
