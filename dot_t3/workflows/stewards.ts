@@ -9,7 +9,7 @@ import * as timers from "node:timers/promises";
 import { createHash } from "node:crypto";
 import { harnessOfInstance, isLeadJob, loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { appendWorkflowRow, makeAskOwner, readThreadId, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, makeAskOwner, readThreadId, sendToThread, setThreadModel } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { scheduleApproval, scheduleApprovalNow, approvalSkipDetail, stewardHostname } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
 import { LOG_PATH, DAY_MS, DAILY_SLACK_MS, appendWorkflowLog, checkPath, runCommandResult, lastLineOf, readLines, rowTime } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
@@ -644,7 +644,9 @@ for (const spec of STEWARDS) {
       // One line that lets the steward report a problem it can work around, then carry on (agent-report writes one line to a log; nobody answers it). RUN and STAGE are single-quoted, a `'` inside escaped.
       const shq = (v: string) => "'" + v.split("'").join("'\\''") + "'";
       const reportLine = `If something blocks or hampers you and you can still go on (a tool fails, this brief is wrong, a limit is too tight, access is missing), run \`agent-report ${shq(spec.name)} 'run-steward' ${seat} "one line"\`, then keep working. Whatever it prints, carry on; do not stop or ask. Nothing answers it; it is read later.`;
-      const brief = `Seat: ${seatTitle} — ${loaded.label}\n${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}\n\n${reportLine}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
+      // Scout is a model setting with no role file, so the brief itself carries the standing rules of a daily read.
+      const dailyRule = seatTitle === "Scout" ? "This is one thread, continued on every run: read your earlier turns first and report only what changed. Give the source of every number.\n" : "";
+      const brief = `Seat: ${seatTitle} — ${loaded.label}\n${dailyRule}${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}\n\n${reportLine}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
       const fresh = { project: spec.project, model: seatModel, title: spec.name, brief, timeout: turnTimeout };
 
       // Continue the saved thread.
@@ -656,6 +658,16 @@ for (const spec of STEWARDS) {
       //   It is not a failure outcome (`isWorkflowFailureOutcome`) and not in `COMPLETED_OUTCOME`, so the watchdog and `completedWithin` ignore it.
       let res: { value?: unknown; thread?: { threadId?: string } } | undefined;
       if (loaded.threadId) {
+        // A continued thread keeps its old model, so give it today's row first. If that fails, the run goes on: a lost thread is handled below, and the log says the model may be old.
+        yield* step(
+          "set-thread-model",
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            const set = yield* Effect.promise(() => setThreadModel((bin, args, opts) => runCommandResult(bin, args, { ...opts, env: { ...process.env, PATH: checkPath() } }), loaded.threadId, seatModel));
+            if (!set.ok) appendWorkflowLog(spec.name, "thread-model-not-set", set.detail, { ...runExtra, threadId: loaded.threadId });
+            return { ok: set.ok };
+          }),
+        );
         const reused = yield* agent.try("run-steward", { thread: { threadId: loaded.threadId }, brief, timeout: turnTimeout });
         if (reused.outcome === "done") {
           res = reused;

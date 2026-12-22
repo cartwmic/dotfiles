@@ -1713,7 +1713,7 @@ class FleetFilesTest(unittest.TestCase):
             """A copy of fleet_seat that reads the data with `extra` ({seat: [skills]}) added to the seats' keep-lists, as a template definition."""
             data = copy.deepcopy(policy)
             for seat, skills in extra.items():
-                data["seats"][seat]["skills"]["keep"] += skills
+                {**data["seats"], **data["helper_settings"]}[seat]["skills"]["keep"] += skills
             return '{{ define "fleet_seat_clash" }}' + text.replace(include, "`" + json.dumps(data) + "`") + "{{ end }}"
 
         env = fleet_env("personal")
@@ -1850,7 +1850,7 @@ class WorkerInstructionsTest(unittest.TestCase):
             self.assertIn("hindsight-memory", keep, seat)
         policy = json.loads((REPO / "dot_local/share/agent-harness/seats/seats.json").read_text())
         for seat in seats_for("personal"):
-            self.assertIn("hindsight-memory", policy["seats"][seat]["skills"]["keep"], seat)
+            self.assertIn("hindsight-memory", {**policy["seats"], **policy["helper_settings"]}[seat]["skills"]["keep"], seat)
         self.assertNotIn("hindsight-memory", policy["seats"]["homelab-chat"]["skills"]["keep"])  # its hook denies the Skill tool
         self.assertEqual(list((REPO / "dot_claude/fleet/worker").rglob("hindsight-memory")), [])  # the old worker-only copy is gone
 
@@ -2323,7 +2323,8 @@ class PickerHidingTest(unittest.TestCase):
 
     def test_the_seat_list_is_the_seats_json_seats_that_run_on_a_harness(self):
         """The templates derive the adapter seats from seats.json (.chezmoitemplates/t3_adapter_seats); SEATS must match that rule."""
-        seats = json.loads(self.POLICY.read_text(encoding="utf-8"))["seats"]
+        policy = json.loads(self.POLICY.read_text(encoding="utf-8"))
+        seats = {**policy["seats"], **policy["helper_settings"]}
         derived = sorted(name for name, seat in seats.items() if "variant_of" not in seat and seat["capability"] in ("lead", "worker", "read-only"))
         self.assertEqual(sorted(self.SEATS), derived)
 

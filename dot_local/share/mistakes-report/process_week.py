@@ -33,7 +33,7 @@ LOGS = {"land": ("coordinator/actions.jsonl", "the landing log", "what land merg
         "models": ("agent-ops/agent-check.jsonl", "the small-model log", "small-model checks and their cost"),
         "samples": ("agent-ops/agent-check-utility.jsonl", "the weekly sample log", "which refusals were right"),
         "public": ("public-text-check/log.jsonl", "the public-text log", "checks of public text")}
-CLOCK = "agent-ops/workflows.jsonl"      # gets rows every hour on both machines: its last row says how old the copy is
+CLOCK = "agent-ops/workflows.jsonl"      # gets rows every hour on both machines: its last row says how old the logs are, except a copied landing log, which comes on its own (Part.made)
 STALE = timedelta(hours=36)
 SAMPLE_AGE = timedelta(days=14)          # the sampler runs weekly: an older sample says nothing about the check as it is now
 REVIEW = ("agent-traces/emitted/review", "the review log", "review findings and escaped bugs")
@@ -232,6 +232,7 @@ class Part:
     first: datetime = None
     last: datetime = None
     bad: list = field(default_factory=list)        # one (no earlier than, no later than) per row that was skipped
+    made: datetime = None                          # only for a copied landing log: when the copy was made. It then says how old this log is, not the clock
 
     def gap(self, w):
         """Why this part cannot say anything about the window, or ""."""
@@ -247,14 +248,14 @@ class Part:
 
     def doubts(self, w):
         """What can be missing from the window although this part covers it."""
-        bad = sum(low < w[1] and high >= w[0] for low, high in self.bad)
-        return (["%d row%s of %s could not be read%s" % (bad, "" if bad == 1 else "s", self.log, self.where)] if bad else []) + (
-            ["the logs of %s %s" % (self.machine, "are old" if self.clock else "have no clock")] if not self.clock or w[1] - self.clock > STALE else [])
+        bad, known = sum(low < w[1] and high >= w[0] for low, high in self.bad), self.made or self.clock
+        old = "%s was last copied from %s on %s" % (self.log, self.machine, day(self.made)) if self.made else "the logs of %s %s" % (self.machine, "are old" if self.clock else "have no clock")
+        return (["%d row%s of %s could not be read%s" % (bad, "" if bad == 1 else "s", self.log, self.where)] if bad else []) + ([old] if not known or w[1] - known > STALE else [])
 
     def lacks(self, start, now):
         """What this part lacks as evidence for all of the time from start to now, or ""."""
         found = self.gap((start, now)) or "; ".join(self.doubts((start, now)))
-        if not found and (self.first >= start or now - self.last > STALE):
+        if not found and (self.first >= start or now - (self.made or self.last) > STALE):
             return "%s %s%s" % (self.log, "starts only on " + day(self.first) if self.first >= start else "has nothing newer than " + day(self.last), self.where)
         return found
 
@@ -269,8 +270,7 @@ class Log:
             mine = Counter()
             for key, row in zip(p.keys, p.rows):
                 mine[key] += 1
-                if getattr(found.get((key, mine[key])), "cost", None) is None:         # a copy can lack the price
-                    found[key, mine[key]] = row
+                found.setdefault((key, mine[key]), row)
         self.rows = list(found.values())
 
 
@@ -295,7 +295,7 @@ def parse(lines, pick, part, now):
             if row and row[0] > now + timedelta(hours=1):
                 raise ValueError("a time that has not come yet")
             # Landing rows are copied cut down, so what the page uses of one identifies it; every one has a run. The other logs are copied whole.
-            key = hash(row._replace(cost=None) if isinstance(row, Land) else (text(raw, "action_id"), text(raw, "rule")) if raw.get("action_id") else json.dumps(raw, sort_keys=True))
+            key = hash(row if isinstance(row, Land) else (text(raw, "action_id"), text(raw, "rule")) if raw.get("action_id") else json.dumps(raw, sort_keys=True))
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
             waiting += 1
             continue
@@ -318,8 +318,13 @@ def file_lines(machine, name, tail=None):
         yield from (line.decode(errors="replace") for line in fh)
 
 
-def read_process(where, now, lines=file_lines):
-    """-> {key of LOGS: Log}. lines(machine, file name, tail) gives the lines of one log; a test passes its own."""
+def file_time(machine, name):
+    """When a file was last written. copy_landing_log.py replaces the whole file on every good run, so for its copy this is when the copy was made."""
+    return datetime.fromtimestamp((Path(machine.root) / name).stat().st_mtime, timezone.utc)
+
+
+def read_process(where, now, lines=file_lines, made=file_time):
+    """-> {key of LOGS: Log}. lines(machine, file name, tail) gives the lines of one log and made(machine, file name) its age; a test passes its own."""
     parts = {key: [] for key in LOGS}
     for m in where:
         on = " on " + m.name if len(where) > 1 else ""
@@ -332,6 +337,7 @@ def read_process(where, now, lines=file_lines):
             try:
                 if key == "land":
                     shared_reader()
+                    part.made = made(m, source[0]) if m.copied else None
                 parse(lines(m, source[0]), PICKS[key], part, now)
             except FileNotFoundError:
                 part.problem = "is not copied from omarchy" if m.copied else "is missing%s" % (on or " on this machine")
@@ -548,8 +554,7 @@ def guardrails(logs, wins):
     asked = [r for r in land.rows if (r.kind, r.outcome) in HINTS]
     if asked:                                                          # land wrote a ruling on each flag; the review command writes the flag itself, in its hint row
         flags = {(r.repo, r.pr, r.run, r.id): r.t for r in reversed(land.rows) if r.kind == "flag-ruling/review"}
-        cut = any(r.kind == "land/flag" and r.cost is None and wins["last"][0] <= r.t for r in asked)      # a copy without prices has no rulings either
-        add(FLAGGER, [land], lambda r: (False, True) if (r.kind, r.outcome) in HINTS else None, flagged=None if cut else [*flags.values(), *(r.t for r in asked if r.positive)], small=True,
+        add(FLAGGER, [land], lambda r: (False, True) if (r.kind, r.outcome) in HINTS else None, flagged=[*flags.values(), *(r.t for r in asked if r.positive)], small=True,
             cost=costs(asked, land), right="not measured")
 
     for row in out:
@@ -670,7 +675,7 @@ def build(logs, review, escapes, wins, now):
             "missing": ["%s %s (%s). Not measured there: %s." % (log.name.capitalize(), p.problem, log.source[0], log.source[2]) for log in sources for p in log.parts if p.problem],
             "bad": ["%s%s: %d" % (log.name, p.where, len(p.bad)) for log in sources for p in log.parts if p.bad],
             "ages": [(log.name, [(p.machine, "not read" if p.problem else ("last row " + age(p.last, now) if p.last else "no rows")) for p in log.parts]) for log in sources],
-            "clocks": [clock(p.machine, p.clock, now) for p in logs["land"].parts]}
+            "clocks": [*(clock(p.machine, p.clock, now) for p in logs["land"].parts), *(copy_age(p, now) for p in logs["land"].parts if p.made)]}
 
 
 def age(t, now):
@@ -685,6 +690,12 @@ def clock(name, t, now):
     if now - t > STALE:
         return "The logs of %s are old: the newest row is from %s. This week's counts leave out what happened there since." % (name, age(t, now)), True
     return "The logs of %s run up to %s." % (name, age(t, now)), False
+
+
+def copy_age(p, now):
+    """As clock(), for a landing log that was copied. Fresh or old, the page says up to when it runs."""
+    old = now - p.made > STALE
+    return "%s%s of %s was last copied %s: what landed or was reviewed there since is not counted." % (p.log[0].upper(), p.log[1:], p.machine, age(p.made, now)), old
 
 
 # ---------- the section (pure) ----------
