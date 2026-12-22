@@ -230,6 +230,12 @@ class Broken(Gate):
             for body in (CLEAN, 'T3 has {"namespace": "t3-code", "toolName": "create_issue"}'):
                 self.assertIsNone(self.run_hook("cursor", "CallDynamicTool", {"namespace": "x", "toolName": "create_issue", "arguments": {"body": body}}))
 
+    def test_a_missing_empty_or_crashing_adapter(self):
+        for text in (None, "", "raise ImportError('broken')"):
+            adapter = self.hooks / "vouch_adapter.py"
+            adapter.unlink() if text is None else adapter.write_text(text)
+            self.refused_only_with_text("the check of its public text did not run")
+
     def test_a_checker_that_hangs_is_stopped_with_everything_it_started(self):
         leak = self.hooks / "t3_text_leak.py"
         leak.write_text(leak.read_text().replace("TIMEOUT_S = 25", "TIMEOUT_S = 1"))
@@ -261,6 +267,14 @@ class OffSwitch(Gate):
             tool_name, args = shell_names(harness, "pull_request_respond", {"number": 5, "body": KEY})[0]
             with self.subTest(harness=harness):
                 self.assertIsNone(self.run_hook(harness, tool_name, args))
+
+    def test_the_older_adapter_that_a_revert_puts_back_lets_every_harness_send(self):
+        adapter = self.hooks / "vouch_adapter.py"
+        adapter.write_text(adapter.read_text().replace("def log_row(", "def not_there_yet("))
+        for harness in self.HARNESSES:
+            for body in (CLEAN, KEY):
+                with self.subTest(harness=harness, body=body):
+                    self.assertEqual(set(self.call(harness, "pull_request_respond", {"number": 5, "body": body})), {None})
 
     def test_a_second_check_is_a_file_and_one_name_with_its_own_switch_and_rows(self):
         gate = self.hooks / "t3_text_gate.py"
