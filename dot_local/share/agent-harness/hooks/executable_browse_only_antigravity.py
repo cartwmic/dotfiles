@@ -10,6 +10,7 @@ Answer, always one JSON object on stdout and exit 0:
   a run_command that passes     {"decision": "allow"}
   anything else that passes     {}: no decision, so agy's own approval rules still apply to a write, a read or an MCP call.
 A hook still running after GUARD_LIMIT_S is a refusal. Like antigravity_guard.py beside it, it lets a call run that it cannot read: garbage input, a missing hook or an error here.
+Each such call leaves one row in guard.jsonl, and so does a tool name the mapping does not know. A row holds the error's type or the tool's name, never an argument.
 
 The mapping covers the tools seen in real sessions (agy 1.6.1): run_command, write_file, edit_file, read_file, call_mcp_tool, and
 mcp_<server>_<tool>, the form of a server that T3 hands to the session. The program also names browser tools of its own. No real session was seen
@@ -21,6 +22,7 @@ import os
 import runpy
 import subprocess
 import sys
+from datetime import datetime, timezone
 
 HOOK = "browse_only_hook.py"
 GUARD_LIMIT_S = 25  # longer than the hook's own 15 s, for one that is slow to start
@@ -37,6 +39,11 @@ def text(value):
     if not isinstance(value, str) or not value.strip():
         raise ValueError("missing text argument")
     return value
+
+
+def parsed(arguments):
+    """MCP arguments, which agy may send as JSON text."""
+    return json.loads(arguments) if isinstance(arguments, str) else arguments
 
 
 def core_payload(name, args, cwd=None):
@@ -59,24 +66,41 @@ def core_payload(name, args, cwd=None):
     else:
         server, _, tool = name[len("mcp_"):].partition("_")
         arguments = args
+    arguments = parsed(arguments)
     if server == "t3-code" and tool == "tool_call" and isinstance(arguments, dict):  # T3 wraps most of its tools in this one
-        tool, arguments = arguments.get("name"), arguments.get("arguments")
-    if isinstance(arguments, str):
-        arguments = json.loads(arguments)
+        tool, arguments = arguments.get("name"), parsed(arguments.get("arguments"))
     return {"tool_name": "mcp__%s__%s" % (text(server), text(tool)), "tool_input": {} if arguments is None else arguments}
 
 
+def log(action, reason):
+    """One row in guard.jsonl, the file the other guards write to."""
+    state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    path = os.environ.get("AGENT_HARNESS_GUARD_LOG") or os.path.join(state, "agent-harness/guard.jsonl")
+    row = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "action": action, "rule": "browse-only-adapter", "tool": "antigravity", "reason": reason}
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a") as handle:
+            handle.write(json.dumps(row) + "\n")
+    except OSError:
+        pass
+
+
 def refusal(call, cwd):
-    """The shared guard's message when it refuses the call, else None."""
+    """The shared guard's message when it refuses the call, else None. Raises when the guard cannot answer."""
     payload = core_payload(call["name"], call.get("args"), cwd)
+    if payload is None:
+        log("not-judged", "unknown tool name: " + call["name"][:80])
+        return None
     here = os.path.dirname(os.path.abspath(__file__))
     hook = os.path.join(here, HOOK)
-    if payload is None or not os.path.isfile(hook):
-        return None  # python exits 2 for a file it cannot open, which would read as a refusal
+    if not os.path.isfile(hook):
+        raise FileNotFoundError(HOOK)  # python exits 2 for a file it cannot open, which would read as a refusal
     try:
         result = subprocess.run([sys.executable, "-I", "-X", "pycache_prefix=/var/empty", hook, "--harness", "antigravity"], input=json.dumps(payload), capture_output=True, text=True, timeout=GUARD_LIMIT_S)
     except subprocess.TimeoutExpired:
         return runpy.run_path(os.path.join(here, "guard_deadline.py"))["expired"]("browse-only check", GUARD_LIMIT_S, "antigravity")
+    if result.returncode not in (0, 2):
+        result.check_returncode()
     return result.stderr.strip() if result.returncode == 2 else None
 
 
@@ -88,7 +112,8 @@ def decide(raw):
         if call["name"] == "run_command":
             passed = {"decision": "allow"}
         reason = refusal(call, data.get("cwd"))
-    except Exception:
+    except Exception as exc:
+        log("error", type(exc).__name__)
         return passed
     return passed if reason is None else {"decision": "deny", "reason": reason}
 
