@@ -691,6 +691,12 @@ def codex_trust_event(event):
     return re.sub(r"(?<!^)(?=[A-Z])", "_", event).lower()
 
 
+def trusted_hooks(answer):
+    """Codex's hooks/list answer as {hook key: whether Codex runs that hook}."""
+    return {hook["key"]: hook["trustStatus"] in ("trusted", "managed") and hook.get("enabled") is not False
+            for entry in answer["data"] for hook in entry["hooks"]}
+
+
 def codex_trust(home):
     """Ask Codex which hooks it will run: {hook key: trusted}. None when no Codex program answers."""
     env = dict(os.environ, HOME=str(home), CODEX_HOME=str(home / ".codex"))
@@ -700,9 +706,7 @@ def codex_trust(home):
         except (OSError, ValueError, RuntimeError):
             continue
         try:
-            answer = server.call("hooks/list", {"cwds": [str(home)]})
-            return {hook["key"]: hook["trustStatus"] in ("trusted", "managed") and hook.get("enabled") is not False
-                    for entry in answer["data"] for hook in entry["hooks"]}
+            return trusted_hooks(server.call("hooks/list", {"cwds": [str(home)]}))
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             continue
         finally:
@@ -723,6 +727,16 @@ def commands(harness, event, group):
         return
     for handler in group.get("hooks", [group]):
         yield event.lower(), handler.get("command", ""), group.get("matcher")
+
+
+def wired_guards(harness, event, group, scripts):
+    """The guards one installed group runs, counting only installed scripts and a guard that sees every tool it judges."""
+    for action, command, matcher in commands(harness, event, group):
+        for guard, (target, markers) in GUARDS.items():
+            if harness == "gemini" and guard in EVERY_TOOL and matcher != "*":
+                continue
+            if action == target and any("/" + name in command and Path(name).name in scripts for name in markers):
+                yield guard
 
 
 def check_wiring(home, profile, harness, script, scripts, guards):
@@ -759,13 +773,7 @@ def check_wiring(home, profile, harness, script, scripts, guards):
                 for index in range(len(group["hooks"])):
                     if not trust.get(f"{path}:{name}:{entries.index(group)}:{index}"):
                         yield failure("hook-trust", profile, harness, event, "Codex does not trust the installed hook, so it skips it")
-            for action, command, matcher in commands(harness, event, group):
-                for guard, (target, markers) in GUARDS.items():
-                    if harness == "gemini" and guard in EVERY_TOOL and matcher != "*":
-                        continue
-                    if action == target and any("/" + name in command and Path(name).name in scripts
-                                                for name in markers):
-                        guards.add(guard)
+            guards.update(wired_guards(harness, event, group, scripts))
     if drift:
         yield failure("hooks", profile, harness, "wiring", "managed hooks missing, stale or changed")
 
@@ -857,6 +865,12 @@ def inspect_installation(args, row):
         inspect_t3(home, profile, deployment, args.require_t3, row, execute)
 
 
+def fault(profile, exc):
+    """The record of a step that broke. Tool errors may contain resolved work data, so it holds no message and no stderr."""
+    name, target = getattr(exc, "step", ("compare the installation", "installed files"))
+    return failure("runtime", profile, target, name, type(exc).__name__ + "; run this step by hand to see its message")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Check installed instructions, skills, briefs, hooks and T3 settings.")
     parser.add_argument("--require-t3", action="store_true", help="fail if personal T3 inputs are absent")
@@ -877,10 +891,7 @@ def main():
         inspect_installation(args, row)
         code = int(bool(row["failures"]))
     except FAULTS as exc:
-        # Tool errors may contain resolved work data. Do not echo messages or stderr.
-        name, target = getattr(exc, "step", ("compare the installation", "installed files"))
-        row["failures"].append(failure("runtime", row["profile"], target, name,
-                                       type(exc).__name__ + "; run this step by hand to see its message"))
+        row["failures"].append(fault(row["profile"], exc))
         code = 2
     row.update(duration_ms=round((time.monotonic() - started) * 1000), outcome=("pass", "fail", "error")[code])
     line = json.dumps(row, sort_keys=True)
