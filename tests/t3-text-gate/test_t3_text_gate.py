@@ -310,7 +310,7 @@ class OffSwitch(Gate):
     def test_the_switch_lets_the_call_through_and_logs_the_reason(self):
         self.assertEqual(self.call("codex", "pull_request_respond", {"body": KEY}, T3_TEXT_LEAK_OFF="the table is wrong"), [None])
         row = self.rows()[-1]
-        self.assertEqual((row["action"], row["rule"], row["reason"]), ("off", "t3-text-leak", "the table is wrong"))
+        self.assertEqual((row["action"], row["rule"], row["reason"]), ("override", "t3-text-leak", "the table is wrong"))
         self.assert_text_kept_out(KEY)
 
     def test_the_skip_of_the_other_doors_does_not_open_this_one(self):
@@ -756,7 +756,7 @@ class Functions(unittest.TestCase):
             ("raise RuntimeError('SECRET')", None, broke % "RuntimeError", {"action": "error", "reason": "RuntimeError"}, True),
             ("raise UnicodeError('SECRET')", None, broke % "UnicodeError", {"action": "error", "reason": "UnicodeError"}, True),
             ("raise CheckBroken('the table is missing')", None, broke % "the table is missing", {"action": "error", "reason": "the table is missing"}, True),
-            ("return 'Say why.', {}", "a false hit", None, {"action": "off", "reason": "a false hit"}, False),
+            ("return 'Say why.', {}", "a false hit", None, {"action": "override", "reason": "a false hit"}, False),
             ("return 'Say why.', {}", "  ", "t3-text-made: create_issue was not sent. Say why.", {"action": "refuse"}, True)]
         call = self.a_call("create_issue", texts=[("title", "SECRET")], cwd="/work")
         sys.path.insert(0, str(self.home))

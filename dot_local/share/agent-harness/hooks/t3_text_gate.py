@@ -98,7 +98,7 @@ def run_check(name, call):
         vouch_adapter.log_row({"action": action, **row, "duration_s": round(time.monotonic() - started, 3), **more})
     off = os.environ.get(switch, "").strip()
     if off:
-        log("off", reason=off)
+        log("override", reason=off)
         return None
     try:
         refusal, details = importlib.import_module("t3_text_" + name).check(call)
