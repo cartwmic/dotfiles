@@ -37,7 +37,7 @@ renamed over the old one, so a crash never leaves half a file. It holds only the
 Environment (the tests use these): COMMENT_SYNC_GH_BIN (the gh binary), COMMENT_SYNC_SHARTIFACTS_URL (the page's comments URL; the page id is
 added as <url>/<id>/comments, default https://shartifacts.internal.cartwmic.com/api/artifacts), COMMENT_SYNC_WATCHES_PATH, COMMENT_SYNC_LOG (another log file).
 Log: one JSON line per run in ${XDG_STATE_HOME:-~/.local/state}/agent-harness/comment-sync.jsonl: time, command, target, outcome (`clean`, `unread`,
-`acked`, `watched`, `failed`, `dropped-stale`), the counts of comments seen (or acked) and unread, the ids of the unread comments (`unread_ids`, `<target>:<id>`, on `check` and `check-all`) or the tokens this run acked (`acked_ids`, `<target>:<id@rev>`, a bare id when no revision is known, on `ack`), duration in milliseconds and, on a failure, the reason.
+`acked`, `watched`, `failed`, `dropped-stale`), the counts of comments seen (or acked) and unread, the ids of the unread comments (`unread_ids`, `<target>:<id>`, on `check` and `check-all`) or the tokens this run acked (`acked_ids`, `<target>:<id@rev>`, a bare id when no revision is known, on `ack`; a revision named in full is logged as given, even when a newer one stays seen), duration in milliseconds and, on a failure, the reason.
 Never a comment's text, author or an excerpt (those go to stdout only) and never a credential. The ids are what lets a replay tell a comment that reached the agent from one that did not. A failure to write the log never changes the outcome.
 Exit 0 clean (check) or recorded (ack, watch), 1 unread comments, 2 bad arguments or nothing to ack, 3 the comments could not be read, 4 the service could not be reached (a transient outage, `check` only).
 """
@@ -411,7 +411,7 @@ def pick_revision(existing, candidates):
 
 
 def acknowledge(state, key, ids):
-    """Replace seen revisions via one per-base-id comparison, remove only acknowledged pending tokens and return those acknowledged."""
+    """Replace seen revisions via one per-base-id comparison, remove only acknowledged pending tokens and return the revisions acknowledged (a bare id only when none is known)."""
     seen = id_list(state, key)
     pending = id_list(state, PENDING_PREFIX + key)
     if ids is None:
@@ -432,16 +432,18 @@ def acknowledge(state, key, ids):
     seen_by_base = {}
     for token in seen:
         seen_by_base.setdefault(token_id(token), set()).add(token)
+    acked = set()
     for base, candidates in by_base.items():
         chosen = pick_revision(seen_by_base.get(base, set()), candidates)
         seen_by_base[base] = {chosen}
+        acked |= {chosen if token == base else token for token in candidates}  # a bare id names the revision kept
     state[key] = sorted(t for tokens in seen_by_base.values() for t in tokens)
     left = pending - requested_tokens
     if left:
         state[PENDING_PREFIX + key] = sorted(left)
     else:
         state.pop(PENDING_PREFIX + key, None)
-    return requested_tokens
+    return acked
 
 
 def show_unread(key, unread):
