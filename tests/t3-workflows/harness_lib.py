@@ -115,11 +115,28 @@ fs.mkdirSync(path.join(scratchHome, '.config', 'agent-harness'), { recursive: tr
 // The desktop's files that the stewards check before they wake the model, all there and copied a moment ago, so a scenario that is not about them sees no input problem.
 const desktopFile = (name) => path.join(scratchHome, 'omarchy-state', name);
 const writeDesktop = (name, text = '{}\n') => { fs.mkdirSync(path.dirname(desktopFile(name)), { recursive: true }); fs.writeFileSync(desktopFile(name), text); };
-const DESKTOP_INPUTS = ['token-efficiency/usage.sqlite', 'token-efficiency/log.jsonl', 'coordinator/intents', 'agent-ops/change-records', 'agent-traces/emitted/review', ...['workflows', 'agent-check', 'vouch', 'decision-cli', 'plane-sync'].map((n) => `agent-ops/${n}.jsonl`)];
-const hoursAgo = (h) => new Date(Date.now() - h * 3_600_000).toISOString();
-const writeReceipt = (changed = {}) => writeDesktop('steward-inputs-receipt.json', JSON.stringify({ items: Object.fromEntries(DESKTOP_INPUTS.map((n) => [n, { copied: hoursAgo(1), ...(n.endsWith('.sqlite') ? { newest_request: hoursAgo(1) } : {}), ...changed[n] }])) }));
+const DESKTOP_INPUTS = ['token-efficiency/usage.sqlite', 'token-efficiency/log.jsonl', 'coordinator/intents', ...['workflows', 'agent-check', 'vouch', 'decision-cli', 'plane-sync'].map((n) => `agent-ops/${n}.jsonl`)];
+const hoursAgo = (h) => new Date(Date.now() - h * 3_600_000).toISOString().replace(/\.\d+Z$/, 'Z');
+// The receipt as steward-inputs-push writes it: `items` changes the row of an input (null: that input failed), `top` the receipt itself.
+const receiptText = (items = {}, top = {}, agoHours = 1) => JSON.stringify({
+  state: 'finished', run: 'run1', started: hoursAgo(agoHours + 0.1), finished: hoursAgo(agoHours - 0.1),
+  items: Object.fromEntries(DESKTOP_INPUTS.filter((n) => items[n] !== null).map((n) => [n, { copied: hoursAgo(agoHours), files: 1, bytes: 3, sha256: 'a'.repeat(64), ...(n.endsWith('.sqlite') ? { newest_request: hoursAgo(agoHours) } : {}), ...items[n] }])), ...top });
+const writeReceipt = (...how) => writeDesktop('steward-inputs-receipt.json', receiptText(...how));
 for (const n of DESKTOP_INPUTS) writeDesktop(path.extname(n) ? n : `${n}/one.json`);
+execFileSync('sqlite3', [desktopFile('token-efficiency/usage.sqlite') + '.new'], { input: 'create table requests(ts text);' });
+fs.renameSync(desktopFile('token-efficiency/usage.sqlite') + '.new', desktopFile('token-efficiency/usage.sqlite'));
 writeReceipt();
+// The commands the two Monday stewards run before the model starts, where the workflow's own PATH finds them ahead of the real ones: no scenario asks GitHub or publishes a page.
+const standIn = (name, body) => { const f = path.join(scratchHome, '.local/share/op-shim', name); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, `#!/bin/sh\n${body}\n`, { mode: 0o755 }); };
+const mergedPrsFile = path.join(tmpRoot, 'merged-prs.jsonl');   // what `gh api graphql --jq` prints for the merged PRs: one a line
+const mergedPr = (name, number, body, ago, paths = ['README.md'], more = false) => ({ number, body, mergedAt: hoursAgo(ago), repository: { nameWithOwner: name }, files: { pageInfo: { hasNextPage: more }, nodes: paths.map((p) => ({ path: p })) } });
+const writeMergedPrs = (...prs) => fs.writeFileSync(mergedPrsFile, prs.map((pr) => JSON.stringify(pr) + '\n').join(''));
+writeMergedPrs(mergedPr('o/a', 1, 'Intent: x', 5));
+standIn('gh', `cat '${mergedPrsFile}'`);
+standIn('review-intent', 'echo "## Owner intent of $2"');
+standIn('session-cost', `echo "Newest request: ${hoursAgo(1)}."`);
+standIn('curl', `cat > /dev/null; echo '{"id":"page1"}'`);
+process.env.SHARTIFACTS_URL = 'http://127.0.0.1:9';
 
 // watchdog-hourly reads the T3 server, its trace and agent-check, and calls the triage helper. Every scenario gets stand-ins for all of them,
 // so no run touches the real `t3`, the real trace or OpenRouter. A scenario changes a stand-in by setting the env var again.
@@ -1296,7 +1313,7 @@ function _wrappedExecFile(bin, args, opts, cb) {
   if (useInproc && typeof cb === 'function') {
     const child = require(path.join(path.dirname(process.argv[3]), 'fixture_launch.js')).launch(bin, args, opts, cb);
     if (child) return child;
-    if (bin === 'gh' && (process.env.PATH || '').split(path.delimiter)[0] === ghDir) {
+    if (bin === 'gh' && ((opts && opts.env && opts.env.PATH) || process.env.PATH || '').split(path.delimiter)[0] === ghDir) {
       if (!_inprocState.gh) { _inprocState.gh = true; return _realChildProcess.execFile(bin, args, opts, cb); }
       return _asyncReply(cb, () => _runFakeGhInproc(args));
     }

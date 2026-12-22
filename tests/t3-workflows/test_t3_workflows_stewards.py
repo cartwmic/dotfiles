@@ -8,7 +8,9 @@ a third of the time. Each runs the workflows against the strict stand-in for the
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import runpy
 import shutil
@@ -16,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
@@ -211,12 +214,12 @@ for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-
     if (st === 'steward-x-list-audit' && !(/x-chrome ensure/.test(brief) && /main\.ts audit-read/.test(brief) && /never run `pass`, `phrase-block`, `phrase-decline`, `enable-blocking` or `import-session`/.test(brief) && /tail --pid/.test(brief) && /must not end/.test(brief) && /bare word HEALTHY/.test(brief))) fail(`${st} must tell the scout to run x-chrome ensure and audit-read, and wait with tail --pid, and say it must not end the turn, and reply with the bare word HEALTHY: ${brief}`);
     if (st === 'steward-token-efficiency' && !(/never run `session-cost --refresh`/.test(brief) && /tail --pid/.test(brief) && /must not end/.test(brief))) fail(`${st} must forbid session-cost --refresh, wait with tail --pid, and say it must not end the turn: ${brief}`);
     if (st === 'steward-x-list-audit' && r.calls[0].opts.timeout !== '30 minutes') fail(`${st} needs a 30-minute turn for 40 profile reads: ${r.calls[0].opts.timeout}`);
-    if (st === 'steward-retro-token-audit' && !/audit-1116/.test(brief)) fail(`${st} must name the audit-1116 scripts it does not run: ${brief}`);
-    if (st === 'steward-retro-token-audit' && (!/~\/\.local\/share\/steward-checks\/audit-1116\//.test(brief) || /coordinator-workspace/.test(brief))) fail(`${st} must name the audit scripts in steward-checks, not the coordinator workspace: ${brief}`);
-    if (st === 'steward-retro-token-audit' && !/before/.test(brief)) fail(`${st} must say what "before" is: ${brief}`);
-    if (/^steward-(token-efficiency|retro-token-audit)$/.test(st) && !brief.includes('`session-cost --db ~/omarchy-state/token-efficiency/usage.sqlite`')) fail(`${st} must read the desktop's usage data: ${brief}`);
-    if (st === 'steward-retro-intent-replay' && !brief.includes('`XDG_STATE_HOME=~/omarchy-state AGENT_TRACES_DIR=~/omarchy-state/agent-traces review-intent')) fail(`${st} must read the desktop's intents and records: ${brief}`);
-    if (st === 'steward-retro-intent-replay' && !(/review-intent/.test(brief) && /fresh Opus reviewer/.test(brief) && /merged head/.test(brief))) fail(`${st} must run review-intent and a fresh Opus reviewer on the merged head: ${brief}`);
+    if (st === 'steward-retro-token-audit' && !/Do not run the audit-1116 scripts in ~\/\.local\/share\/steward-checks\/audit-1116\//.test(brief)) fail(`${st} must name the audit scripts it does not run: ${brief}`);
+    if (st === 'steward-retro-token-audit' && /coordinator-workspace/.test(brief)) fail(`${st} must not name the coordinator workspace: ${brief}`);
+    if (st === 'steward-retro-token-audit' && !/\("before"\)/.test(brief)) fail(`${st} must say what "before" is: ${brief}`);
+    if (st === 'steward-token-efficiency' && !(brief.includes('`session-cost --db ~/omarchy-state/token-efficiency/usage.sqlite`') && brief.includes('~/omarchy-state/token-efficiency/log.jsonl'))) fail(`${st} must read the desktop's usage data and token log: ${brief}`);
+    if (st === 'steward-retro' && !/~\/omarchy-state\/agent-ops\/\*\.jsonl/.test(brief)) fail(`${st} must read the desktop's operations logs: ${brief}`);
+    if (st === 'steward-retro-intent-replay' && !(/Do not run `review-intent` yourself/.test(brief) && /fresh Opus reviewer/.test(brief) && /merged head/.test(brief))) fail(`${st} must run a fresh Opus reviewer on the merged head, against the block it is given: ${brief}`);
     // the report line: the steward's own name, stage run-steward and its seat word (never the model label)
     const rep = brief.match(/agent-report '([^']*)' 'run-steward' (\w+) "one line"/);
     if (!rep || rep[1] !== st || rep[2] !== (brief.startsWith('Seat: Lead') ? 'lead' : 'scout') || !/do not stop or ask/.test(brief)) fail(`${st} brief must carry the agent-report line with its name and seat: ${brief}`);
@@ -1198,74 +1201,101 @@ class T3WorkflowsTests(unittest.TestCase):
             self.assertEqual([p for p in managed("termux") if p == ".t3/workflows" or p.startswith(".t3/workflows/")], [])
 
 
-# The input check and the list of unchecked PRs on their own: no workflow, no model.
+# The rules on their own, in this process: no workflow, no model.
 INPUT_RULES = r"""
 runScenario(async () => {
-const now = Date.parse('2026-12-22T12:00:00Z');
-const at = (h) => new Date(now - h * 3_600_000).toISOString();
-// how old a copy is, from its receipt row
-for (const [row, want] of [
-  [{ copied: at(1) }, ''], [{ copied: at(35.99) }, ''], [{ copied: at(36) }, '36 hours'], [{ copied: at(-0.1) }, 'its time is in the future'],
-  [undefined, 'no time recorded'], [{}, 'no time recorded'], ['x', 'no time recorded'], [{ copied: 'soon' }, 'no time recorded'],
-  [{ copied: at(1), newest_request: at(2) }, ''], [{ copied: at(1), newest_request: at(40) }, 'newest request: 40 hours'], [{ copied: at(1), newest_request: null }, 'newest request: no time recorded'],
-  [{ copied: at(50), newest_request: at(60) }, '50 hours'],
-]) same(stewardsMod.staleReason(row, now), want, `receipt row ${JSON.stringify(row)}`);
+// The receipt. Each case changes one thing in a good receipt; every one of them must be named, never read as fine.
+const USAGE = 'token-efficiency/usage.sqlite', LOG = 'agent-ops/workflows.jsonl', INTENTS = 'coordinator/intents';
+const now = Date.now();
+const DAMAGED = 'its receipt is damaged', TIMES = 'a time in its receipt is missing, out of order or in the future';
+for (const [what, text, want, name = LOG] of [
+  ['good', receiptText(), ''], ['good usage data', receiptText(), '', USAGE], ['35 hours', receiptText({}, {}, 35), ''],
+  ['36 hours', receiptText({}, {}, 36.01), '36 hours'], ['old in both ways', receiptText({}, {}, 50), '50 hours', USAGE],
+  ['no receipt', '', 'no receipt that can be read'], ['not JSON', '{', 'no receipt that can be read'],
+  ...['null', '7', '[]', '{}'].map((t) => [`receipt ${t}`, t, 'the last copy did not finish']),
+  ['still copying', receiptText({}, { state: 'copying', items: {}, finished: undefined }), 'the last copy did not finish'],
+  ['copying, with rows', receiptText({}, { state: 'copying' }), 'the last copy did not finish'],
+  ['the shape before the contract', JSON.stringify({ written: hoursAgo(1), items: { [LOG]: { copied: hoursAgo(1) } } }), 'the last copy did not finish'],
+  ['this input failed', receiptText({ [LOG]: null }), 'the last copy failed for it'], ['another input failed', receiptText({ [INTENTS]: null }), ''], ['no items', receiptText({}, { items: undefined }), 'the last copy failed for it'],
+  ['row is null', receiptText({}, { items: { [LOG]: null } }), DAMAGED], ['row is text', receiptText({}, { items: { [LOG]: hoursAgo(1) } }), DAMAGED],
+  ['no run', receiptText({}, { run: undefined }), DAMAGED], ['run is a number', receiptText({}, { run: 7 }), DAMAGED],
+  ['no files', receiptText({ [LOG]: { files: 0 } }), DAMAGED], ['files is text', receiptText({ [LOG]: { files: '1' } }), DAMAGED], ['no bytes', receiptText({ [LOG]: { bytes: undefined } }), DAMAGED],
+  ['short digest', receiptText({ [LOG]: { sha256: 'aa' } }), DAMAGED], ['digest in a list', receiptText({ [LOG]: { sha256: ['a'.repeat(64)] } }), DAMAGED],
+  ['no copied', receiptText({ [LOG]: { copied: undefined } }), TIMES], ['copied is a number', receiptText({ [LOG]: { copied: now - 3_600_000 } }), TIMES], ['copied in a list', receiptText({ [LOG]: { copied: [hoursAgo(1)] } }), TIMES],
+  ['copied has no zone', receiptText({ [LOG]: { copied: hoursAgo(1).slice(0, -1) } }), TIMES],
+  ['copied before the start', receiptText({ [LOG]: { copied: hoursAgo(2) } }), TIMES], ['copied after the end', receiptText({ [LOG]: { copied: hoursAgo(0.5) } }), TIMES],
+  ['no start', receiptText({}, { started: undefined }), TIMES], ['no end', receiptText({}, { finished: undefined }), TIMES], ['the end is in the future', receiptText({}, { finished: hoursAgo(-1) }), TIMES],
+  ['no newest request', receiptText({ [USAGE]: { newest_request: undefined } }), TIMES, USAGE], ['newest request is null', receiptText({ [USAGE]: { newest_request: null } }), TIMES, USAGE],
+  ['newest request after the end', receiptText({ [USAGE]: { newest_request: hoursAgo(0.5) } }), TIMES, USAGE],
+  ['old data in a new copy', receiptText({ [USAGE]: { newest_request: hoursAgo(40).replace('Z', '.123Z') } }), 'newest request: 40 hours', USAGE],
+]) same(stewardsMod.receiptProblem(text, name, now), want, what);
 
-// what is there: each way an input can be useless. One bad input does not stop the check of the others.
-const [LOG, VOUCH, INTENTS] = ['agent-ops/workflows.jsonl', 'agent-ops/vouch.jsonl', 'coordinator/intents'];
+// What is there: each way an input can be useless. One bad input does not stop the check of the others.
+const VOUCH = 'agent-ops/vouch.jsonl';
 const check = (...names) => { const { missing, stale } = stewardsMod.inputProblems(names, Date.now()); return [...missing, ...stale].map((x) => x.replace('~/omarchy-state/', '')); };
 const put = (name, how) => { fs.rmSync(desktopFile(name), { recursive: true, force: true }); how(desktopFile(name)); };
-same(check(LOG, VOUCH, INTENTS), [], 'all there');
-writeReceipt({ [LOG]: { copied: hoursAgo(40) } });
-const old = `inputs stale (40 hours): ${LOG}`;
+const folder = (...files) => (f) => { fs.mkdirSync(f); for (const [name, ...how] of files) fs.writeFileSync(path.join(f, name), ...how); };
+same(check(USAGE, LOG, VOUCH, INTENTS), [], 'all there');
+writeReceipt({ [LOG]: null });
+const failed = `inputs stale (the last copy failed for it): ${LOG}`;
+const NONE = ' (no record in it can be read)';
+const root = process.getuid() === 0;   // root can open anything
 for (const [name, how, why] of [
-  [VOUCH, () => {}, ''], [VOUCH, (f) => fs.writeFileSync(f, ''), ' (empty)'], [VOUCH, (f) => fs.mkdirSync(f), ' (EISDIR)'],
-  [INTENTS, () => {}, ''], [INTENTS, (f) => fs.mkdirSync(f), ' (empty)'], [INTENTS, (f) => fs.writeFileSync(f, 'x'), ' (ENOTDIR)'],
-  ...(process.getuid() ? [[VOUCH, (f) => fs.writeFileSync(f, 'x', { mode: 0 }), ' (EACCES)']] : []),   // root can open anything
+  [VOUCH, () => {}, ''], [VOUCH, (f) => fs.writeFileSync(f, ''), ' (empty)'], [VOUCH, (f) => fs.mkdirSync(f), ' (EISDIR)'], ...(root ? [] : [[VOUCH, (f) => fs.writeFileSync(f, 'x', { mode: 0 }), ' (EACCES)']]),
+  [USAGE, (f) => fs.writeFileSync(f, '{}\n'), ' (not a SQLite database)'],
+  [INTENTS, () => {}, ''], [INTENTS, (f) => fs.writeFileSync(f, 'x'), ' (ENOTDIR)'], [INTENTS, folder(), NONE], [INTENTS, folder(['notes.txt', 'x']), NONE], [INTENTS, folder(['a.json', '']), NONE],
+  [INTENTS, (f) => fs.mkdirSync(path.join(f, 'a.json'), { recursive: true }), NONE], ...(root ? [] : [[INTENTS, folder(['a.json', 'x', { mode: 0 }]), NONE]]),
 ]) {
   put(name, how);
-  same(check(name, LOG), [`inputs missing: ${name}${why}`, old], `${name}${why}`);
+  same(check(name, LOG), [`inputs missing: ${name}${why}`, failed], `${name}${why}`);
 }
-for (const receipt of ['not json', '[]', '{"items":7}', 'null']) {
-  writeDesktop('steward-inputs-receipt.json', receipt);
-  same(check(LOG), [`inputs stale (no time recorded): ${LOG}`], `receipt ${receipt}`);
-}
+put(INTENTS, folder(['a.json', ''], ['b.json', '{}']));
+same(check(INTENTS), [], 'one readable record is enough');
 
-// the PRs of this replay that were not checked: the last run decides, and only exit 0 is a check
-const row = (pr, exit, reason = 'why', ago = 0) => ({ ts: at(ago), pr, exit, reason });
-const since = now - 60_000;
-const unchecked = (...rows) => stewardsMod.uncheckedPrs(rows, since);
-same(unchecked(row('o/a#1', 0)), { card: '', reasons: '' }, 'checked');
-same(unchecked(row('o/a#1', 2), row('a#1', 0)), { card: '', reasons: '' }, 'refused, then checked; with and without the owner is one PR');
-same(unchecked(row('o/a#1', 2, 'first'), row('o/a#1', 3, 'then')), { card: 'Not checked: a#1 (1 of 1 PRs).', reasons: 'a#1: exit 3, then' }, '2 then 3');
-same(unchecked(row('o/a#1', 0), row('o/a#1', 2)).card, 'Not checked: a#1 (1 of 1 PRs).', 'checked, then refused');
-const none = 'No PR was checked: review-intent logged no run for one.';
-same([unchecked(), unchecked(row('o/a#1', 0, '', 1)), unchecked(row('', 0))].map((r) => r.card), [none, none, none], 'no row, only a row from before this replay, only a run that named no PR');
-const ten = unchecked(...Array.from({ length: 10 }, (_, i) => row(`o/dotfiles#210${i}`, 2, `${i} ${'long reason '.repeat(40)}`)));
-if (ten.card.length > 220) fail(`a short card: ${ten.card.length}`);
-for (let i = 0; i < 10; i += 1) if (!ten.card.includes(`dotfiles#210${i}`) || !ten.reasons.includes(`dotfiles#210${i}: exit 2, ${i} ${'long reason '.repeat(40)}`)) fail(`PR ${i} is on the card and its whole reason in the list`);
+// Which PRs a replay looks at, by full name, and what it says about the rest.
+const since = now - 7 * 24 * 3_600_000;
+const pick = (...prs) => stewardsMod.pickReplayPrs(prs, since);
+const SEATS = 'dot_local/share/agent-harness/seats/lead.md', BRIEF = 'dot_local/share/agent-harness/reviewer-brief.md', HOOK = 'dot_local/share/agent-harness/hooks/bash_rules.py.tmpl';
+const week = pick(
+  mergedPr('o/a', 1, 'text\nIntent: x', 3, [SEATS]), mergedPr('p/a', 1, 'Intent: y', 1), mergedPr('o/b', 2, 'the Intent: is not a line of its own', 2), mergedPr('o/c', 3, 'Intent: z', 24 * 7 + 1),
+  mergedPr('o/a', 4, '', 6, ['README.md', SEATS]), mergedPr('o/a', 5, '', 5, [BRIEF]), mergedPr('o/a', 6, '', 4, [HOOK]), mergedPr('o/a', 7, '', 7, ['docs/other.md', 'tests/' + SEATS]), mergedPr('o/a', 8, '', 8, ['docs/other.md'], true), mergedPr('o/a', 9, '', 24 * 7 + 1, [HOOK]),
+);
+same(week.picked, ['p/a#1', 'o/a#1'], 'newest first; two owners of one repository name are two PRs; an old one is out');
+same(week.unapproved, ['o/a#6', 'o/a#5', 'o/a#4', 'o/a#8 (over 100 files, not all looked at)'], 'a permission, a brief, a lead, and one whose files were not all listed; not the approved one, one that touches none, or an old one');
+same(week.counts, 'Merged in the last 7 days: 8 PRs, 2 with an approved request. Picked for this replay: the newest 2 of those. Not looked at: 0 with an approved request, 6 without one.', 'the counts');
+const many = pick(...Array.from({ length: 12 }, (_, i) => mergedPr('o/a', i, 'Intent: x', i + 1)), mergedPr('o/b', 1, '', 1));
+same([many.picked.length, many.picked[0], many.counts.split('Not looked at: ')[1]], [10, 'o/a#0', '2 with an approved request, 1 without one.'], 'at most ten, and the rest is counted');
+same(stewardsMod.replayGap([{ code: 0 }, { code: 2 }], ['o/a#6', 'o/a#5']), '1 checked, 2 could not be checked: o/a#6, o/a#5. Those touch leads, briefs or permissions and have no approved request.', 'the gap');
+same([stewardsMod.replayGap([], ['o/a#6']).split('.')[0], stewardsMod.replayGap([{ code: 0 }], [])], ['0 checked, 1 could not be checked: o/a#6', ''], 'none picked; and none on the list');
+for (const p of stewardsMod.AGENT_RULE_PATHS) {   // a path that moved would drop its PRs from the list in silence
+  const at = path.resolve(wfDir, '../..', p);
+  if (!(fs.existsSync(at) || fs.existsSync(`${at}.tmpl`))) fail(`${p} is not in the repo any more: name its new place in AGENT_RULE_PATHS`);
+}
+same(stewardsMod.replayProblem([{ pr: 'o/a#1', code: 0 }, { pr: 'p/a#1', code: 0 }]), '', 'each one exited 0');
+same(stewardsMod.replayProblem([{ pr: 'o/a#1', code: 2 }, { pr: 'p/a#1', code: 0 }, { pr: 'o/b#1', code: 1 }]), 'Not checked: o/a#1, o/b#1 (2 of 3 PRs).', 'a pass of one PR does not clear another with the same repository name');
+if (!stewardsMod.replayProblem([]).startsWith('No PR was checked: ')) fail('no picked PR is not an all-clear');
 console.log(JSON.stringify({ ok: true }));
 });
 """
 
-# What a steward's run does with them: the rows, the brief, the card and the report.
-STEWARD_INPUTS = r"""
-runScenario(async () => {
-const [USAGE, LOG] = ['token-efficiency/usage.sqlite', 'token-efficiency/log.jsonl'];
-const newRows = (name) => logRows().filter((r) => r.workflow === name && r.action === 'scheduled-run' && r.outcome !== 'thread-saved');
+# What a run does with them. `run` returns what the model was given, the rows, the cards and the end of the run.
+RUN_STEWARD = r"""
 const run = async (name, reply = 'HEALTHY') => {
   fs.rmSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), { force: true });
   asks.length = 0;
-  script.reply = typeof reply === 'function' ? reply : () => reply;
+  script.reply = () => reply;
   const r = await runAsync(name, {});
   same(r.calls.length, 1, `${name}: the model runs`);
-  return { ...r.result, brief: r.calls[0].opts.brief, rows: newRows(name), cards: asks.filter((a) => a.name === 'steward-flag').map((a) => a.opts.title) };
+  const rows = logRows().filter((x) => x.workflow === name && x.action === 'scheduled-run' && x.outcome !== 'thread-saved');
+  if (new Set(rows.map((x) => x.run_id)).size !== 1 && name !== 'steward-x-list-audit') fail(`${name}: one run id on every row: ${JSON.stringify(rows)}`);
+  return { ...r.result, brief: r.calls[0].opts.brief, rows, cards: asks.filter((a) => a.name === 'steward-flag').map((a) => a.opts.title) };
 };
+"""
+STEWARD_INPUTS = "runScenario(async () => {\n" + RUN_STEWARD + r"""
+const [USAGE, LOG] = ['token-efficiency/usage.sqlite', 'token-efficiency/log.jsonl'];
 Date.prototype.getDay = () => 1;
-
-// an old copy: the row, the brief and the report say so, and HEALTHY does not hide it
 let r = await run('steward-token-efficiency');
-same([r.outcome, r.rows.map((x) => x.outcome), r.brief.includes('Input check')], ['healthy', ['healthy'], false], 'good inputs change nothing');
+same([r.outcome, r.rows.map((x) => x.outcome), r.brief.includes('Found before you started')], ['healthy', ['healthy'], false], 'good inputs change nothing');
 writeReceipt({ [USAGE]: { newest_request: hoursAgo(40) } });
 fs.rmSync(desktopFile(LOG));
 const lines = `inputs missing: ~/omarchy-state/${LOG}\ninputs stale (newest request: 40 hours): ~/omarchy-state/${USAGE}`;
@@ -1275,61 +1305,138 @@ same(r.rows.slice(0, 2).map((x) => x.outcome), ['inputs-missing', 'inputs-stale'
 if (r.rows[2].healthyPrefix) fail('our own lines are not a false flag of the model');
 same((await run('steward-token-efficiency', 'lead spend doubled')).summary, `${lines}\nlead spend doubled`, 'a finding of the model stays, below the lines');
 writeDesktop(LOG);
-writeReceipt();
 
-// the weekly token audit says where its numbers come from, whatever the model says; the retro jobs' rows carry one run id
-r = await run('steward-retro-token-audit', 'spend is down');
-const source = r.summary.split('\n')[0];
-if (!/`session-cost`.*not .*audit scripts/.test(source) || !r.cards[0].includes(source) || !r.cards[0].includes('spend is down')) fail(`the source line comes first, and the report still fits: ${r.cards}`);
-r = await run('steward-retro-token-audit');
-same([r.outcome, r.rows.at(-1).detail], ['healthy', `${source}\nHEALTHY`], 'on an all-clear too, which stays one');
-for (const name of ['steward-retro', 'steward-retro-token-audit', 'steward-retro-intent-replay']) {
-  writeReceipt({ [USAGE]: { copied: hoursAgo(50) }, 'agent-ops/workflows.jsonl': { copied: hoursAgo(50) } });
-  const ids = new Set((await run(name, 'a finding')).rows.map((x) => x.run_id));
-  if (ids.size !== 1 || !Number([...ids][0])) fail(`${name}: one run id on every row: ${[...ids]}`);
-}
+// GitHub cannot be asked, or no merged PR cites a request: neither is an all-clear
 writeReceipt();
-
-// the intent replay: NONE does not stand over a PR that was not checked. The rows are what review-intent writes while the model works.
-const replay = (reply, ...checks) => run('steward-retro-intent-replay', () => {
-  fs.mkdirSync(desktopFile('review-intent'), { recursive: true });
-  fs.appendFileSync(desktopFile('review-intent/log.jsonl'), checks.map(([pr, exit, reason = '']) => JSON.stringify({ ts: new Date().toISOString().replace(/\.\d+Z$/, 'Z'), pr, exit, reason }) + '\n').join(''));
-  return reply;
-});
+standIn('gh', 'echo "HTTP 503" >&2; exit 1');
 r = await run('steward-retro-intent-replay', 'NONE');
-same([r.outcome, r.summary], ['flagged', 'No PR was checked: review-intent logged no run for one.'], 'no log at all');
-same((await replay('NONE', ['o/dotfiles#1', 0])).outcome, 'healthy', 'every PR checked: NONE stands');
-const checks = Array.from({ length: 10 }, (_, i) => [`o/dotfiles#210${i}`, 2, `${i} ${'long reason '.repeat(40)}`]);
-writeReceipt({ 'coordinator/intents': { copied: hoursAgo(50) } });
-r = await replay('NONE', ...checks);
-const full = r.rows.find((x) => x.outcome === 'prs-unchecked');
-for (const [pr, , why] of checks) if (!r.cards[0].includes(pr.slice(2)) || !r.summary.includes(pr.slice(2)) || !full.detail.includes(why)) fail(`${pr} is on the card, and its whole reason in the row: ${r.cards[0]}`);
-if (!r.cards[0].startsWith('steward-retro-intent-replay: Not checked: dotfiles#2100') || !r.cards[0].includes(String(full.run_id))) fail(`the PRs come first, and the card names the row: ${r.cards[0]}`);
-if (!r.summary.includes('inputs stale (50 hours)')) fail(`the old input is still said: ${r.summary}`);
-writeReceipt();
-same((await replay('PR 5 departs from its intent', ...checks)).summary, 'PR 5 departs from its intent', 'a report that is no all-clear is left alone');
+same([r.outcome, r.summary], ['flagged', 'No PR was checked: the list of merged PRs could not be read (exit 1: HTTP 503).'], 'gh failed');
+writeMergedPrs(mergedPr('o/a', 6, '', 4, ['dot_codex/x']));
+standIn('gh', `cat '${mergedPrsFile}'`);
+r = await run('steward-retro-intent-replay', 'NONE');
+same([r.outcome, r.summary.split('\n').slice(0, 2)], ['flagged', ['No PR was checked: none that was merged in the last 7 days cites an approved request.', '0 checked, 1 could not be checked: o/a#6. Those touch leads, briefs or permissions and have no approved request.']], 'nothing picked, and one PR that could not be checked');
+writeMergedPrs(mergedPr('o/a', 6, '', 4, ['dot_codex/x']), mergedPr('o/a', 1, 'Intent: x', 5));
+r = await run('steward-retro-intent-replay', 'NONE');
+same([r.outcome, r.cards.length, r.summary.split('\n')[0], /NONE/.test(r.summary)], ['info-logged', 0, '1 checked, 1 could not be checked: o/a#6. Those touch leads, briefs or permissions and have no approved request.', false], 'a PR with no approved request is named and opens no card, and NONE does not stand');
+r = await run('steward-retro-intent-replay', 'PR 1 departs');
+same([r.outcome, r.cards.length, r.summary.includes('o/a#6'), r.summary.endsWith('PR 1 departs')], ['flagged', 1, true, true], 'a departure opens a card, with the list above it');
 
-// every input a steward needs, as its stale lines name them with an empty receipt; the test below holds them against what the desktop sends
-writeDesktop('steward-inputs-receipt.json', '{}');
-const needed = new Set();
+// each steward's own inputs, as its stale lines name them when the receipt has no row
+writeReceipt({}, { items: {} });
+const needed = {};
 for (const name of registered.map((w) => w.name).filter((n) => n.startsWith('steward-') && !['steward-obligations', 'steward-retro-mistakes-report'].includes(n))) {
-  if (name === 'steward-x-list-audit') Date.prototype.getDay = () => 0; else Date.prototype.getDay = () => 1;
-  for (const x of (await run(name)).rows.filter((x) => x.outcome === 'inputs-stale')) for (const hit of x.detail.matchAll(/~\/omarchy-state\/([^;]+)/g)) needed.add(hit[1]);
+  Date.prototype.getDay = () => (name === 'steward-x-list-audit' ? 0 : 1);
+  const stale = (await run(name)).rows.filter((x) => x.outcome === 'inputs-stale').flatMap((x) => [...x.detail.matchAll(/~\/omarchy-state\/([^;]+)/g)].map((hit) => hit[1]));
+  if (stale.length) needed[name] = stale;
 }
-console.log(JSON.stringify({ ok: true, needed: [...needed] }));
+console.log(JSON.stringify({ needed }));
+});
+"""
+
+# The two Monday stewards with the real session-cost, the real review-intent, a real usage database and a page server: from the files on disk to the end of the run. GitHub is the only stand-in.
+MONDAY_JOURNEY = "runScenario(async () => {\n" + RUN_STEWARD + r"""
+const [repo, usage, intents] = process.argv.slice(6);
+const USAGE = 'token-efficiency/usage.sqlite';
+Date.prototype.getDay = () => 1;
+process.env.AGENT_HARNESS_PROFILE = 'personal';
+process.env.PATH = `${path.dirname(process.execPath)}:/usr/local/bin:/usr/bin:/bin`;
+standIn('session-cost', `exec sh '${repo}/dot_local/bin/executable_session-cost' "$@"`);
+standIn('review-intent', `exec python3 '${repo}/dot_local/bin/executable_review-intent' "$@"`);
+fs.rmSync(path.join(scratchHome, '.local/share/op-shim/curl'));
+const pages = [];
+let status = 201;
+const server = require('node:http').createServer((req, res) => { let body = ''; req.on('data', (c) => { body += c; }); req.on('end', () => { pages.push({ path: req.url, ...JSON.parse(body) }); res.writeHead(status); res.end(JSON.stringify(status === 201 ? { id: `p${pages.length}` } : { error: 'full' })); }); });
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+process.env.SHARTIFACTS_URL = `http://127.0.0.1:${server.address().port}`;
+try {
+  // the weekly token audit: the source is named because this run read it, and the page has nothing the model wrote
+  writeDesktop(USAGE, fs.readFileSync(usage));
+  let r = await run('steward-retro-token-audit', 'the lead seat moved most');
+  const [source, page, ...rest] = r.summary.split('\n');
+  if (!/^These numbers come from `session-cost` on the desktop's usage data, read at \S+Z\. The newest request in it is 2 hours old\. The older audit scripts were not run\.$/.test(source)) fail(`the source line comes from the run: ${source}`);
+  same([page, rest], [`Page: ${process.env.SHARTIFACTS_URL}/a/p1`, ['the lead seat moved most']], 'the page link, then the model');
+  same([pages.length, pages[0].path, pages[0].kind, pages[0].content.startsWith(source), pages[0].content.includes('moved most')], [1, '/api/artifacts', 'markdown', true, false], 'one page, with the source first and no model text');
+  const table = pages[0].content.split('\n');
+  for (const want of [/^last 7d: .*1 requests/, /^prior 7d: .*1 requests/, /^seat .*last 7d \$\/day.*prior 7d \$\/day/, /^lead /]) if (!table.some((l) => want.test(l))) fail(`the page has both windows: ${want}\n${pages[0].content}`);
+  if (!r.brief.includes(table.find((l) => l.startsWith('lead ')))) fail(`the model gets the same table: ${r.brief}`);
+  if (!r.cards[0].includes(source) || !r.cards[0].includes('moved most')) fail(`the card has both: ${r.cards[0]}`);
+  r = await run('steward-retro-token-audit');
+  same([r.outcome, r.rows.map((x) => x.outcome), r.rows.at(-1).detail.startsWith('These numbers come from')], ['healthy', ['token-report-made', 'healthy'], true], 'an all-clear stays one, and still has its source');
+
+  // the page cannot be published: said, and no all-clear
+  status = 500;
+  r = await run('steward-retro-token-audit');
+  same([r.outcome, /^The page with the token report was not published \(exit 22: .*500/.test(r.summary)], ['flagged', true], `the failed page is said: ${r.summary}`);
+  status = 201;
+
+  // the database cannot be read, though its receipt is good: no source is named anywhere, no page, no all-clear
+  pages.length = 0;
+  writeDesktop(USAGE, 'SQLite format 3\0 and then nothing SQLite can use');
+  r = await run('steward-retro-token-audit');
+  same([r.outcome, r.cards.length, pages.length, r.rows.map((x) => x.outcome)], ['flagged', 1, 0, ['token-report-failed', 'flagged', 'flag-answered:approve']], 'the failed report is flagged');
+  if (!/^The token report could not be made \(exit 1: .*[Dd]atabase.*\)\.$/.test(r.summary)) fail(`why it failed: ${r.summary}`);
+  if ([r.summary, r.brief, ...r.cards, ...r.rows.map((x) => x.detail)].some((t) => t.includes('These numbers come from'))) fail('no source is named that was not read');
+
+  // the replay: PR 1 cites a request that is on disk; PR 2 cites one that is not
+  for (const f of fs.readdirSync(intents)) writeDesktop(`coordinator/intents/${f}`, fs.readFileSync(path.join(intents, f)));
+  const good = fs.readdirSync(intents)[0].replace('.json', '');
+  const body = (digest) => `What it does.\n\nPlane: ABC-12\nIntent: ${digest}`;
+  const list = (...digests) => {
+    writeMergedPrs(...digests.map((d, i) => mergedPr('cartwmic/dotfiles', i + 1, body(d), 5 + i)), mergedPr('cartwmic/dotfiles', 9, 'no request', 1));
+    digests.forEach((d, i) => fs.writeFileSync(path.join(tmpRoot, `body-${i + 1}`), body(d)));
+  };
+  standIn('gh', `[ "$1" = api ] && exec cat '${mergedPrsFile}'\nexec cat '${tmpRoot}'/body-"$3"`);
+  list(good);
+  r = await run('steward-retro-intent-replay', 'NONE');
+  same([r.outcome, r.rows.map((x) => x.outcome), r.rows[1].detail.split('\n')], ['healthy', ['prs-checked', 'healthy'], ['Merged in the last 7 days: 2 PRs, 1 with an approved request. Picked for this replay: the newest 1 of those. Not looked at: 0 with an approved request, 1 without one.', 'NONE']], 'every picked PR exited 0: NONE stands, with the counts above it');
+  if (!r.brief.includes('### cartwmic/dotfiles#1\n## Owner intent') || !r.brief.includes('> 1. Keep the tea warm.')) fail(`the model gets the owner's words: ${r.brief}`);
+  list(good, 'b'.repeat(64));
+  writeReceipt({ 'coordinator/intents': null });
+  r = await run('steward-retro-intent-replay', 'NONE');
+  same([r.outcome, r.summary.split('\n').slice(0, 2)], ['flagged', ['Not checked: cartwmic/dotfiles#2 (1 of 2 PRs).', 'inputs stale (the last copy failed for it): ~/omarchy-state/coordinator/intents']], 'NONE does not stand over a PR that was not checked');
+  if (/NONE/.test(r.summary) || !r.cards[0].includes('cartwmic/dotfiles#2')) fail(`the card names it, and no NONE below it: ${r.cards[0]}`);
+  if (!/dotfiles#2: not checked, exit 2: .*cannot be read/s.test(r.rows.find((x) => x.outcome === 'prs-unchecked').detail)) fail(`the row has the reason: ${JSON.stringify(r.rows)}`);
+  same((await run('steward-retro-intent-replay', 'PR 1 departs')).summary.split('\n')[0], 'Not checked: cartwmic/dotfiles#2 (1 of 2 PRs).', 'also above a finding of the model');
+} finally {
+  server.close();
+}
+console.log(JSON.stringify({ ok: true }));
 });
 """
 
 
 class StewardInputs(unittest.TestCase):
-    def test_the_rules_for_a_missing_or_old_input_and_an_unchecked_pr(self):
+    def test_the_rules_for_a_bad_input_and_for_the_prs_of_a_replay(self):
         run_harness("steward-input-rules", INPUT_RULES)
 
-    def test_a_run_says_what_is_missing_old_or_unchecked_and_an_all_clear_cannot_hide_it(self):
-        needed = set(run_harness("steward-inputs", STEWARD_INPUTS)["needed"])
+    def test_each_steward_checks_what_its_task_reads_and_an_all_clear_cannot_hide_a_problem(self):
+        needed = run_harness("steward-inputs", STEWARD_INPUTS)["needed"]
+        self.assertEqual(needed, {
+            "steward-token-efficiency": ["token-efficiency/usage.sqlite", "token-efficiency/log.jsonl"],
+            "steward-retro": ["agent-ops/%s.jsonl" % name for name in ("workflows", "agent-check", "vouch", "decision-cli", "plane-sync")],
+            "steward-retro-token-audit": ["token-efficiency/usage.sqlite"],
+            "steward-retro-intent-replay": ["coordinator/intents"],
+        })
         sent = runpy.run_path(str(REPO / "dot_local/bin/executable_steward-inputs-push"))["ITEMS"]
-        self.assertGreaterEqual(len(needed), 10)
-        self.assertLessEqual(needed, set(sent))
+        self.assertLessEqual({name for names in needed.values() for name in names}, set(sent))
+
+    def test_the_monday_reports_from_the_files_on_disk_to_the_end_of_the_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            home, intents = Path(td) / "home", Path(td) / "intents"
+            logs = home / ".claude/projects/-proj"
+            logs.mkdir(parents=True)
+            for name, hours in (("new", 2), ("old", 24 * 9)):   # one request of the lead in each window
+                at = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+                usage = dict(input_tokens=1000, output_tokens=1000, cache_read_input_tokens=0, cache_creation_input_tokens=0)
+                rows = [dict(type="user", timestamp=at, message=dict(role="user", content="Seat: Lead. Do the thing.")),
+                        dict(type="assistant", timestamp=at, requestId="r-" + name, message=dict(id="m-" + name, role="assistant", model="claude-opus-5-5", content=[dict(type="text", text="ok")], usage=usage))]
+                (logs / (name + ".jsonl")).write_text("".join(json.dumps(dict(row, sessionId=name)) + "\n" for row in rows))
+            subprocess.run([sys.executable, str(REPO / "dot_local/share/token-efficiency/collect.py")], check=True, capture_output=True, env={**os.environ, "HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1"})
+            intent = dict(repo="cartwmic/dotfiles", source="owner request", lines=["1. Keep the tea warm."], exclusions=[], plane="Plane: ABC-12", design="design: skipped reversible", exceptions=[])
+            digest = hashlib.sha256(json.dumps(intent, separators=(",", ":")).encode()).hexdigest()
+            intents.mkdir()
+            (intents / (digest + ".json")).write_text(json.dumps(dict(intent, sha256=digest, card="approved")))
+            run_harness("steward-monday-journey", MONDAY_JOURNEY, extra=(str(REPO), str(home / ".local/state/token-efficiency/usage.sqlite"), str(intents)))
 
 
 # The parked rule in the steward-board-grooming brief. One harness run builds both board briefs through runAsync, the real path, and prints them as the last line.

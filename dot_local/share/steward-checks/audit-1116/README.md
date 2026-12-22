@@ -1,6 +1,6 @@
 # Token audit scripts (audit-1116)
 
-Four pieces that measure where tokens, cost and time went over a window of agent work. The weekly steward `steward-retro-token-audit` reruns them for the last 7 days. They only read: transcripts under `~/.claude/projects`, the T3 database `~/.t3/userdata/statev2.sqlite` and the review logs under `~/.local/share/agent-traces/emitted/review`. They depend on nothing in the coordinator checkout.
+Four pieces that measure where tokens, cost and time went over a window of agent work. They run by hand on the desktop: the weekly steward `steward-retro-token-audit` runs on the agent host, which has no copy of what they read, and uses `session-cost` instead. They only read: transcripts under `~/.claude/projects`, the T3 database `~/.t3/userdata/statev2.sqlite` and the review logs under `~/.local/share/agent-traces/emitted/review`. They depend on nothing in the coordinator checkout.
 
 Run each script as `python3 <path>` (no `chmod` needed). Python 3 standard library only.
 
