@@ -281,6 +281,16 @@ class CommentSyncTests(unittest.TestCase):
             self.assertIn(expected, result.stdout)
         self.assertEqual(self.log_rows()[-1]["unread_ids"], ["pr:" + PR + ":reviewsum:%d" % i for i in (1, 7, 8)])
 
+    def test_old_marker_counts_only_alone_on_the_first_or_last_line(self):
+        marker = "<!-- agent-comment -->"
+        quotes = ("Please remove `%s` from the output." % marker, "Remove this:\n```\n%s\n```" % marker,
+                  "See\n%s\nabove." % marker, "> %s" % marker)
+        self.set_gh(reviews=[gh_review(i, "CHANGES_REQUESTED", body=body) for i, body in enumerate(quotes, 1)] + [
+            gh_review(11, "COMMENTED", body="%s\nReview PASS" % marker),
+            gh_review(12, "COMMENTED", body="Review PASS\r\n%s\r\n" % marker)])
+        self.assertEqual(self.run_script("check", "--pr", PR).returncode, 1)
+        self.assertEqual(self.log_rows()[-1]["unread_ids"], ["pr:" + PR + ":reviewsum:%d" % i for i in (1, 2, 3, 4)])
+
     def test_review_read_failure_discards_even_successful_comment_reads(self):
         cycle = json.dumps({"data": {"repository": {"pullRequest": {
             "reviews": {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "1"}}}}}})

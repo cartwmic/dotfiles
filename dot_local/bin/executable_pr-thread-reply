@@ -512,14 +512,14 @@ def main(argv):
         return 0
     start = time.monotonic()
     record = dict(action_id=str(uuid.uuid4()), repo=None, pr=None, mode=None, viewer=None, outcome="failed",
-                  thread_id=None, root_id=None, caller=None, resolve_requested=False,
+                  reply_to=None, thread_id=None, root_id=None, caller=None, resolve_requested=False,
                   path=None, line=None, side=None, commit_id=None,
                   exit=2, posted_id=None, posted_url=None, verified=False, resolved=False, resolve_skipped_reason=None,
                   partial=False, participant_count=0, dry_run=False, error_code=None)
     try:
         args = parse_args(argv)
         record.update(repo=args.repo, pr=args.pr, mode=args.mode, dry_run=args.dry_run,
-                      thread_id=args.thread_id, caller=args.caller,
+                      reply_to=args.reply_to, thread_id=args.thread_id, caller=args.caller,
                       resolve_requested=bool(args.resolve or args.resolve_only),
                       path=args.path, line=args.line, side=args.side, commit_id=args.commit_id)
         record.update(outcome=run(args, record), exit=0)

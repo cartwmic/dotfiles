@@ -278,7 +278,9 @@ def is_ignored_pr_comment(comment):
         normalized = body.lower()
         if normalized == prefix or normalized.startswith(prefix + "\n"):
             return True
-    return any(m in body for m in AGENT_COMMENT_MARKERS)
+    # Agents write a marker alone on the first or last line. A person may quote one anywhere else.
+    lines = body.strip().splitlines()
+    return any(line.strip() in AGENT_COMMENT_MARKERS for line in lines[:1] + lines[-1:])
 
 
 def revision_token(base_id, revision):

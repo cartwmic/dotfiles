@@ -346,6 +346,13 @@ class Journeys(unittest.TestCase):
             self.assertEqual(self.record["root_id"], "3000000000")
             self.assertEqual(self.record["caller"], "pr-thread-reply")
 
+    def test_failed_reply_lookup_logs_the_requested_comment(self):
+        self.invoke(*BODY, "--reply-to", "3000000099", code=2)
+        self.assertEqual(self.record["error_code"], "thread-missing")
+        self.assertEqual(self.record["reply_to"], "3000000099")
+        self.assertIsNone(self.record["thread_id"])
+        self.assertNotIn("post", self.kinds)
+
     def test_cache_hit_expiry_and_corruption(self):
         hosts = self.root / "hosts.yml"
         hosts.write_text("github.com:\n  user: Moon\n")
