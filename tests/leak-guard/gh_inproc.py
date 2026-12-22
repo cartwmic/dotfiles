@@ -33,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import inproc  # noqa: E402  (runs a Python program in this process the way a start would)
 
 REAL_STARTS = bool(os.environ.get("GH_WRAPPER_REAL_STARTS"))
-_LIB_MODULES = ("gh_classify", "gh_layers", "gh_budget", "gh_rewrite", "gh_log", "gh_policy")
+_LIB_MODULES = ("gh_classify", "gh_layers", "gh_budget", "gh_rewrite", "gh_log", "gh_policy", "gh_comment", "gh_comment_check", "gh_agent_header")
 _SIGNALS = tuple(getattr(signal, n) for n in ("SIGTERM", "SIGHUP", "SIGINT", "SIGALRM", "SIGPIPE", "SIGCHLD", "SIGUSR1", "SIGUSR2") if hasattr(signal, n))
 
 
