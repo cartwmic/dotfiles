@@ -60,6 +60,36 @@ class BackupPolicy(unittest.TestCase):
                     with self.assertRaisesRegex(migrate["Refused"], "/backups/saved.*attempt-1"):
                         moved(event, target, observed, current)
 
+    def test_a_restore_attempt_returned_a_backup_only_on_its_record_or_the_files_present_place(self):
+        returned = runpy.run_path(str(ROOT / "scripts/mise-migrate.py"))["returned"]
+        saved, other = "/backups/saved", "/backups/other"
+        for identity in ({"sha256": "abc"}, {"symlink": "/bin/mise"}):
+            event = dict(path="/live/file", backup=saved, identity=identity)
+            changed = {"sha256": "changed"}
+            for restored, expected in (({"/live/file": saved}, True), ({"/live/file": other}, False), ({"/live/other": saved}, False), ({}, False)):
+                for outcome in ("restored", "error"):  # A failed restore still lists each file it returned.
+                    with self.subTest(outcome=outcome, restored=restored):
+                        self.assertIs(returned(dict(outcome=outcome, restored=restored), event, None, None), expected)
+            for outcome in ("absent", "refused"):
+                self.assertIs(returned(dict(outcome=outcome), event, None, identity), False)
+            for backup, observed, current, expected in (
+                    (saved, None, identity, True), (saved, identity, None, False), (saved, None, None, False),
+                    (saved, identity, identity, False), (saved, None, changed, False), (other, None, identity, False)):
+                with self.subTest(outcome="cut-off", backup=backup, observed=observed, current=current):
+                    entry = dict(outcome="cut-off", moves=[dict(backup="/backups/first"), dict(backup=backup)])
+                    self.assertIs(returned(entry, event, observed, current), expected)
+
+    def test_a_log_line_is_an_event_only_when_it_was_written_whole(self):
+        read = runpy.run_path(str(ROOT / "scripts/mise-migrate.py"))["read_event"]
+        event = dict(action="restore-mise", outcome="restored", restored={"/live/file": "/backups/saved"})
+        line = json.dumps(event).encode()
+        self.assertEqual(read(line), event)
+        for size in range(len(line)):
+            with self.subTest(size=size):
+                self.assertIsNone(read(line[:size]))
+        self.assertIsNone(read(b"\0" * 8))
+        self.assertIsNone(read(b'{"path": "\xff'))
+
     def test_only_the_recorded_file_at_the_owned_path_can_move(self):
         migrate = runpy.run_path(str(ROOT / "scripts/mise-migrate.py"))
         check = migrate["check_backup"]
@@ -481,6 +511,7 @@ class KitPath(unittest.TestCase):
                 self.assertEqual(personal.read_bytes(), before)
                 hidden.rename(saved)
 
+    @unittest.skipIf(os.geteuid() == 0, "root bypasses file permissions")
     @unittest.skipUnless(MISE, "needs mise")
     def test_retry_after_a_failed_shim_move_finishes_the_restore(self):
         old = self.retire_config()
@@ -556,6 +587,7 @@ class KitPath(unittest.TestCase):
         self.assertEqual(old.read_bytes(), before)
         self.assertTrue((old.parent / "conf.d/00-personal.toml").is_file())
 
+    @unittest.skipIf(os.geteuid() == 0, "root bypasses file permissions")
     @unittest.skipUnless(MISE, "needs mise")
     def test_retry_after_a_restore_was_cut_off_before_its_result(self):
         old = self.retire_config()
@@ -573,6 +605,87 @@ class KitPath(unittest.TestCase):
         self.assertEqual(set(self.assert_log("restored", "restore-mise")["restored"]), {str(shim)})
         self.assertTrue(shim.samefile(MISE))
         self.assertEqual(old.read_bytes(), returned)
+
+    def tear_last_event(self, action, outcome, keep):
+        """Leave the log as a process killed partway through its last write would."""
+        log = self.home / ".local/state/agent-harness" / (action + ".jsonl")
+        *earlier, last = log.read_bytes().splitlines(keepends=True)
+        self.assertEqual(json.loads(last)["outcome"], outcome)
+        log.write_bytes(b"".join(earlier) + last[:keep(len(last))])
+        return log
+
+    @unittest.skipUnless(MISE, "needs mise")
+    def test_a_half_written_last_line_does_not_block_restore(self):
+        (self.home / ".config/chezmoi/chezmoi.yaml").write_text("data:\n  profile: personal\n")
+        personal = self.home / ".config/mise/conf.d/00-personal.toml"
+        generated = personal.read_bytes()
+        cuts = {"half": lambda size: size // 2, "newline only": lambda size: size - 1}
+        for kind in ("config", "shim"):
+            for cut, keep in cuts.items():
+                with self.subTest(kind=kind, cut=cut):
+                    if kind == "config":
+                        target, action = self.home / ".config/mise/config.toml", "retire-shared-mise-config"
+                        shutil.copy(self.source / "dot_config/mise/config.toml", target)
+                        personal.write_bytes(generated)  # The previous restore moved it aside.
+                        self.assertEqual(self.migrate(action, self.source).returncode, 0)
+                    else:
+                        target, action = self.shims / "workflows", "retire-workflows-shim"
+                        target.unlink(missing_ok=True)
+                        target.symlink_to(MISE)
+                        self.assertEqual(self.migrate(action, self.source).returncode, 0)
+                    log = self.tear_last_event(action, "removed", keep)
+                    # The next event must start on its own line, or neither can be read.
+                    self.assertEqual(self.migrate(action, self.source).returncode, 0)
+                    self.assertEqual(json.loads(log.read_text().splitlines()[-1])["outcome"], "absent")
+                    result = self.restore(self.source)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(os.path.lexists(target))
+                    log = self.tear_last_event("restore-mise", "restored", keep)
+                    for _ in range(2):
+                        result = self.restore(self.source)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(json.loads(log.read_text().splitlines()[-1])["outcome"], "absent")
+                    self.assertTrue(os.path.lexists(target))
+
+    @unittest.skipUnless(MISE, "needs mise")
+    def test_a_broken_settings_file_is_not_quoted_in_the_log(self):
+        settings = self.home / ".config/chezmoi/chezmoi.yaml"
+        action = "retire-workflows-shim"
+        shim = self.shims / "workflows"
+        shim.symlink_to(MISE)
+        good = "data:\n  profile: personal\n"
+        broken = self.home / ".config/mise/conf.d/zz-broken.toml"
+        for command, path, text in (("chezmoi dump-config", settings, good + "  token: 'FAKESECRET123\n"),
+                                    ("mise ls", broken, "[env]\nTOKEN = 'FAKESECRET123\n")):
+            with self.subTest(command=command):
+                settings.write_text(good)
+                path.write_text(text)
+                # The command itself does quote the line, so the log is where it has to stop.
+                direct = subprocess.run([shutil.which(command.split()[0]), command.split()[1]], cwd=self.home,
+                                        env=self.shell_env() | {k: v for k, v in os.environ.items() if k.startswith("CI_OFFLINE")},
+                                        capture_output=True, text=True, timeout=60)
+                self.assertNotEqual(direct.returncode, 0)
+                self.assertIn("FAKESECRET123", direct.stderr)
+                result = self.migrate(action)
+                self.assertEqual(result.returncode, 1)
+                error = self.assert_log("error", action)["error"]
+                self.assertIn(command + " exited", error)
+                self.assertNotIn("FAKESECRET123", error + result.stdout + result.stderr)
+                self.assertEqual(os.readlink(shim), MISE)
+
+    def test_the_config_command_works_when_run_by_hand(self):
+        (self.home / ".config/chezmoi/chezmoi.yaml").write_text("data:\n  profile: personal\n")
+        old = self.home / ".config/mise/config.toml"
+        literal = self.source / "dot_config/mise/config.toml"
+        shutil.copy(literal, old)
+        self.assertNotIn("CHEZMOI_SOURCE_DIR", self.shell_env())
+        result = self.migrate("retire-shared-mise-config", self.source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_log("removed", "retire-shared-mise-config")
+        self.assertFalse(old.exists())
+        result = self.restore(self.source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(old.read_bytes(), literal.read_bytes())
 
     @unittest.skipUnless(MISE, "needs mise")
     def test_retire_run_by_hand_needs_a_personal_desktop_with_the_kit_on(self):

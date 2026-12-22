@@ -29,10 +29,12 @@ class Refused(Exception):
     """A file needs inspection before it can be moved."""
 
 
-def query(*args):
+def query(*args, reads_settings=False):
     result = subprocess.run(args, cwd=HOME, text=True, capture_output=True, env={**os.environ, "MISE_OFFLINE": "1"})
     if result.returncode:
-        raise RuntimeError(f"{Path(args[0]).name} {args[1]} exited {result.returncode}: {result.stderr.strip()}")
+        # Chezmoi and mise quote the line they cannot parse, and a settings line can hold a secret. Errors are logged.
+        cause = "Run it by hand to see why. Its message can quote your settings" if reads_settings else result.stderr.strip()
+        raise RuntimeError(f"{Path(args[0]).name} {args[1]} exited {result.returncode}: {cause}")
     return result.stdout
 
 
@@ -40,7 +42,8 @@ def require_kit_desktop():
     """Refuse unless this host's chezmoi settings select the migration, however the command was started."""
     # dump-config reads the settings without the host's hooks or state lock, so this also works inside an apply.
     config = os.environ.get("CHEZMOI_CONFIG_FILE")
-    dump = json.loads(query(CHEZMOI, "dump-config", "--format", "json", *(["--config", config] if config else [])))
+    dump = json.loads(query(CHEZMOI, "dump-config", "--format", "json", *(["--config", config] if config else []),
+                            reads_settings=True))
     data = dump.get("data") or {}
     settings = {key: data[key] for key in ("profile", "agentKit", "container") if key in data}
     # The gate stays in one place: this file ignores config.toml only where chezmoi runs the two hooks.
@@ -52,12 +55,11 @@ def require_kit_desktop():
 
 
 def known_config():
-    source = Path(os.environ["CHEZMOI_SOURCE_DIR"])
     path = "dot_config/mise/config.toml"
-    if not (source / ".git").exists():
+    if not (SOURCE / ".git").exists():
         return False
     # Check the exact blob at this path, including older pins, without checking out any revisions.
-    git = ["git", "-C", str(source)]
+    git = ["git", "-C", str(SOURCE)]
     blob = query(*git, "hash-object", "--no-filters", SHARED).strip()
     history = query(*git, "log", "--format=", "--raw", "--no-abbrev", "--no-renames", "--", path)
     return any(line.split()[3] == blob for line in history.splitlines() if line.startswith(":"))
@@ -72,11 +74,11 @@ def backup_path(path):
 def provides_workflows(mise):
     # A stale shim alone makes "mise which" report an inactive provider. Ask about every installed version.
     try:
-        installed = json.loads(query(mise, "ls", "--installed", "--json"))
+        installed = json.loads(query(mise, "ls", "--installed", "--json", reads_settings=True))
     except json.JSONDecodeError as error:
         raise RuntimeError(f"mise ls returned invalid JSON: {error}") from error
     tools = [f"{name}@{item['version']}" for name, versions in installed.items() for item in versions]
-    return bool(tools) and "workflows" in query(mise, "bin-paths", "--bin-names", *tools).splitlines()
+    return bool(tools) and "workflows" in query(mise, "bin-paths", "--bin-names", *tools, reads_settings=True).splitlines()
 
 
 def mode_of(path):
@@ -115,20 +117,39 @@ def identity(path):
 def log_event(record, outcome, start):
     event = dict(record, outcome=outcome, ts=datetime.now(timezone.utc).isoformat(),
                  duration_ms=(time.monotonic_ns() - start) // 1_000_000)
-    with (STATE / f"{record['action']}.jsonl").open("a", encoding="utf-8") as stream:
-        print(json.dumps(event), file=stream, flush=True)
+    with (STATE / f"{record['action']}.jsonl").open("a+b") as stream:
+        # A process killed while writing leaves a partial line. Never join this event to it.
+        if stream.tell():
+            stream.seek(-1, os.SEEK_END)
+            if stream.read(1) != b"\n":
+                stream.write(b"\n")
+        stream.write(json.dumps(event).encode() + b"\n")
+        stream.flush()
         os.fsync(stream.fileno())
+
+
+def read_event(line):
+    """The event on this line, or None if its write was cut off."""
+    try:
+        return json.loads(line)
+    except ValueError:
+        return None
 
 
 def events(action):
     """The logged events, newest first. A pending event whose attempt has no result comes back as cut-off."""
+    log = STATE / f"{action}.jsonl"
     try:
-        lines = (STATE / f"{action}.jsonl").read_bytes().splitlines()
+        lines = log.read_bytes().splitlines()
     except FileNotFoundError:
         return
     finished = set()
     for line in reversed(lines):
-        event = json.loads(line)
+        event = read_event(line)
+        if event is None:
+            # The pending event is on disk before any rename, so a lost result leaves its attempt cut off.
+            print(f"[{action}] WARN: skipped a partly written line in {log}", file=sys.stderr)
+            continue
         if event.get("action") == action:
             if event["outcome"] == "pending" and event["action_id"] not in finished:
                 event["outcome"] = "cut-off"
