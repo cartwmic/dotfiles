@@ -65,25 +65,22 @@ class ReadingReviewSkillTests(unittest.TestCase):
 
     def test_personal_names_the_review_seat_model_by_lookup(self):
         text = render("personal")
-        self.assertIn("seat-models get reviewers.NAME", text)
-        self.assertIn("seat-models show", text)
-        self.assertIn("seat-lead", text)
+        # the coordinator is sent to this section by name, so the launch rule must be inside it
+        section = text.split("\n## Who runs it\n")[1].split("\n## ")[0]
+        self.assertIn("seat-models get reviewers.NAME", section)
+        self.assertIn("seat-models show", section)
+        self.assertIn("`instance` from `seat-models get lead` (normally `seat-lead`)", section)
+        self.assertIn("The reviewer instance has this skill off.", section)
         self.assertIsNone(re.search(r"claude-(opus|sonnet|haiku|fable)", text, re.I))
         self.assertNotIn("Loop Engine", text)
 
-    def test_the_coordinator_launches_reading_review_leads_on_the_lead_instance(self):
-        text = (ROOT / "dot_local/share/agent-harness/seats/coordinator.md").read_text()
-        # exactly one bullet speaks of reading-review leads; judge that bullet, not the whole file
-        bullets = [b for b in re.split(r"\n(?=- )", text) if "reading-review" in b]
-        self.assertEqual(len(bullets), 1, bullets)
-        bullet = bullets[0]
-        self.assertIn("seat-models get reviewers.NAME", bullet)   # model and effort come from here
-        self.assertIn("seat-models get lead", bullet)             # instance comes from here
-        self.assertIn("seat-lead", bullet)
-        self.assertIn("The reviewer instance has the skill off.", bullet)
-        self.assertIn("Claude Code", bullet)                      # scoped: Pi and Cursor launch their own way
-        self.assertIsNone(re.search(r"claude-(opus|sonnet|haiku|fable)", bullet, re.I))
-        self.assertIsNone(re.search(r"claude-(opus|sonnet|haiku|fable)", text, re.I))  # no model id anywhere in the playbook
+    def test_the_coordinator_is_sent_to_the_launch_rule_it_cannot_load_as_a_skill(self):
+        # the coordinator picks the lead's model and instance before any lead can read the skill
+        text = (ROOT / "dot_local/share/agent-harness/seats/coordinator.md").read_text(encoding="utf-8")
+        bullets = [b for b in re.split(r"\n(?=- )", text) if re.search(r"reading.review", b, re.I)]
+        self.assertEqual(len(bullets), 1, bullets)  # a second bullet could contradict the pointer
+        self.assertIn("“Who runs it” in `~/.local/share/agent-harness/canonical/skills/reading-review/SKILL.md`", bullets[0])
+        self.assertIn("Pi and Cursor launch their own way.", bullets[0])  # the skill gives its instance rule with no harness limit
 
 
 if __name__ == "__main__":

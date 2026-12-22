@@ -227,6 +227,48 @@ class AddRunVerify(Base):
         rows = list(validate_judgments(receipt, replies, ["astral", "claude-opus-5-5"]))
         self.assertEqual([r["by"] for r in rows], ["thread-precision", "thread-recall"])
 
+    def test_judgment_source_coverage_rules(self):
+        from vouch.vouch_check import validate_judgments
+        receipt = dict(sha256="fp", submission="sub", writer_model="opus",
+                       sources={"a.md": "ha", "b.md": "hb"}, sections={"1": "digest"}, cached=[])
+        def make_replies(precision_sources, recall_sources=None):
+            return {
+                role: dict(
+                    reader="r-" + role,
+                    model="gemini-4-neon",
+                    verdict="pass",
+                    file_sha256="fp",
+                    sources=precision_sources if role == "precision" else (recall_sources if recall_sources is not None else ["a.md", "b.md"]),
+                    cleared=["1"],
+                    findings=[],
+                )
+                for role in ("precision", "recall")
+            }
+        # Extra sources and reordered lists pass when every receipt source is present.
+        rows = list(validate_judgments(receipt, make_replies(["a.md", "b.md", "r.md", "/tmp/transcript-chunk-1.txt"], ["r.md", "b.md", "a.md"]), ["alice"]))
+        self.assertEqual([r["passed"] for r in rows], [True, True])
+        # Missing source, non-string element, or non-list container (including a dict/tuple with all required keys) fail.
+        for bad_sources in (["a.md"], ["a.md", "r.md"], ["a.md", "b.md", 123], ["a.md", "b.md", {"path": "r.md"}],
+                            {"a.md": "ha", "b.md": "hb"}, ("a.md", "b.md")):
+            with self.assertRaisesRegex(ValueError, "incomplete source coverage", msg=repr(bad_sources)):
+                list(validate_judgments(receipt, make_replies(bad_sources), ["alice"]))
+
+    def test_judge_accepts_extra_sources_end_to_end(self):
+        a = self.write("a.md", "fact A\n")
+        b = self.write("b.md", "fact B\n")
+        f = self.write("r.md", "See a.md:1 and b.md:1\n")
+        receipt = json.loads(self.vouch("check", f, "--sources", a, b, "--by", "alice", "--writer-model", "opus", "--json").stdout)
+        replies = {
+            "precision": dict(reader="r-precision", model="gemini-4-neon", verdict="pass", file_sha256=receipt["sha256"],
+                              sources=[a, b, f, "/tmp/transcript-chunk-1.txt"], cleared=list(receipt["sections"]), findings=[]),
+            "recall": dict(reader="r-recall", model="gemini-4-neon", verdict="pass", file_sha256=receipt["sha256"],
+                           sources=[f, b, a], cleared=list(receipt["sections"]), findings=[]),
+        }
+        r = inproc.run(VOUCH, "judge", f, "--submission", receipt["submission"], input=json.dumps(replies),
+                       env=self.env, cwd=self.work, isolated=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(json.loads(self.vouch("verify", "--json", f).stdout)["sign_off"])
+
     def test_writer_and_reader_families_must_be_known_and_different(self):
         from vouch.vouch_check import model_family, validate_judgments
         for label, expected in (("foo (opus 5.5)", "anthropic"), ("OpenAI/GPT-6.3-astra", "openai"),

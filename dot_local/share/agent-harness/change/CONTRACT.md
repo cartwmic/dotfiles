@@ -130,7 +130,24 @@ to print that change's log records in append order.
      (`cache: "miss"`, `cache_reason`).
    - `stage: "notify"`, `action: "end-notice"`,
      `outcome: "sent" | "failed" | "skipped"` (carries `run_outcome`,
-     `thread_id`, `thread_source`, and when available `route` and `detail`).
+     `merged: false | "unknown"`, `summary`, `thread_id`, `thread_source`,
+     and when available `merge_lookup_error`, `route`, and `detail`).
+     Non-merge notices are fired after `body` returns a non-merge outcome
+     and from `onEnd` only for terminal `cancelled` or `failed` outcomes
+     (never on `agent.try` fiber suspend or `completed`). Before sending,
+     `notifyNonMerge` checks `actions.jsonl` via pure
+     `mergeStatusFromLines` for that run ID: `action: "land", stage: "merge",
+     outcome: "ok", step: "merge"`, or `action: "land", stage: "result",
+     outcome: "merged"` with a 40-hex `merge_sha`, or
+     `action: "owner-override", stage: "result", outcome: "approved"` with a
+     40-hex `merge_sha`. A valid merge marker for the run ID takes precedence
+     over corrupt/non-object lines (returning `merged` in either line order).
+     An `ENOENT` log means `unmerged`; non-`ENOENT` read errors, or
+     corrupt/non-object lines matching the run ID with no valid merge marker,
+     yield `status: "unknown"`, logging `merged: "unknown"` with
+     `merge_lookup_error` and warning to check GitHub before retrying. If
+     appending `end-notice` to `actions.jsonl` fails, `land` falls back to
+     `agent-ops/workflows.jsonl` (`safeWorkflowRow`) with `action_log_error`.
    Code derives the terminal action: all `dismiss` continues through normal
    gates with no extra owner card; any `fix` refuses listing the fixes; any
    `unsure` (even alongside `fix`) escalates once to the pinned Coordinator

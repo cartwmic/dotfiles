@@ -22,7 +22,7 @@ GLOBAL = "canonical/instructions/AGENTS.md"
 PERSONAL = "canonical/instructions/profile-personal.md"
 OUTPUTS = (GLOBAL, PERSONAL, "canonical/instructions/profile-work.md", "design-principles.md",
            "canonical/skills/main-inbox/SKILL.md",
-           *(f"seats/{seat}.md" for seat in ("builder", "computer", "coordinator", "lead", "reviewer", "scout")))
+           *(f"seats/{seat}.md" for seat in ("builder", "computer", "coordinator", "lead", "main", "reviewer", "scout")))
 REQUIRED_AUDITS = {
     "R16": ("seats/scout.md", "**Model:** `seat-models get scout`"),
     "L22": (GLOBAL, "harness's question tool"),

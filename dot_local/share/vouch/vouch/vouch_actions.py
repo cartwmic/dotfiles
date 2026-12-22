@@ -5,6 +5,7 @@ Nothing here touches the disk, the clock or a process; `vouch_disk.py` supplies 
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple
 
@@ -54,6 +55,8 @@ class AskRow:
     answered_by: Optional[str] = None
     closed_by: Optional[str] = None
     options: List[Any] = field(default_factory=list)
+    source: str = "sqlite"
+    detail: Optional[str] = None
 
 
 class Ledger(Protocol):
@@ -100,6 +103,8 @@ class Verdict:
     lowered: Optional[Record] = None
     state: str = "failed"  # one of vouch_rules.STATES
     waive: Optional[Record] = None
+    waive_fault: Optional[str] = None
+    waive_decision: Optional[str] = None
 
 
 def add_file(ports: Ports, path: str, by: str, level: str) -> Added:
@@ -159,12 +164,15 @@ def _filled(value: Any) -> bool:
 
 def owner_answer_fault(row: AskRow) -> Optional[str]:
     """Why this ask does not hold Michael's own answer, or None when it does. Ports ledger `ownerAnswerFault` (04-owner-answer.ts), except that
-    an absent or null `answered_by` is refused here, not read as his."""
+    an absent or null `answered_by` is refused here, not read as his. Native T3 decision cards accept only `Main` or `owner`."""
     if row.state not in ("answered", "relayed", "decided"):
         return "no-answer"
     if not _filled(row.answered_at) or not (row.answer_choice is not None or _filled(row.answer_other) or _filled(row.answer)):
         return "no-answer"
-    if row.answered_by != "michael":
+    if row.source == "t3":
+        if row.answered_by not in ("Main", "owner"):
+            return "not-michael"
+    elif row.answered_by != "michael":
         return "not-michael"
     if isinstance(row.closed_by, str) and row.closed_by.startswith("t3:"):
         return "thread"
@@ -173,7 +181,8 @@ def owner_answer_fault(row: AskRow) -> Optional[str]:
 
 def answer_words(row: AskRow) -> List[str]:
     """The words of the recorded answer, in the order of `answerWordsOf` (04-owner-answer.ts:58-61): the picked option (its title and
-    consequence, or the string), then the Other text, then the answer. Empty words are dropped."""
+    consequence, or the string), then the Other text, then the answer (and any T3 `detail`, bound into `answer_sha` without affecting
+    choice matching). Empty words are dropped."""
     words: List[str] = []
     options = row.options or []
     if row.answer_choice is not None and 1 <= row.answer_choice <= len(options):
@@ -182,7 +191,7 @@ def answer_words(row: AskRow) -> List[str]:
             words.append(picked)
         elif isinstance(picked, dict):
             words.extend(picked[key] for key in ("title", "consequence") if isinstance(picked.get(key), str))
-    words.extend(value for value in (row.answer_other, row.answer) if isinstance(value, str))
+    words.extend(value for value in (row.answer_other, row.answer, row.detail) if isinstance(value, str))
     return [word for word in words if word != ""]
 
 
@@ -202,10 +211,28 @@ NEGATIVE_KEYS = ("no", "reject", "deny", "stop", "hold", "cancel")
 AFFIRMATIVE_KEYS = ("waive", "yes", "accept", "approve")
 
 
-def _first_key(word: Any) -> str:
-    """The first word of `word`, lower-cased with punctuation around it removed; "" for none."""
+_SHA_TOKEN = re.compile(r"(?<![0-9a-f])([0-9a-f]{32,64})(?![0-9a-f])", re.I)
+
+
+def _first_key(word: Any, *, split_hyphen: bool = False) -> str:
+    """The first word of `word`, lower-cased with punctuation around it removed. When `split_hyphen` is True (native T3 choice slugs such as
+    `waive-<sha>`), split on the first `-` before stripping punctuation so a leading hyphen yields an empty segment; legacy SQLite asks keep
+    whole-word matching."""
     tokens = word.split() if isinstance(word, str) else []
-    return tokens[0].strip(".,:;!?()[]\"'`*_-").lower() if tokens else ""
+    if not tokens:
+        return ""
+    raw = tokens[0].split("-", 1)[0] if split_hyphen else tokens[0]
+    return raw.strip(".,:;!?()[]\"'`*_-").lower()
+
+
+def _names_sha(row: AskRow, text: str, sha: str) -> bool:
+    """True when `text` names `sha`. Legacy SQLite asks require the full 64-hex SHA; native T3 decision cards always use bounded 32-64 hex
+    token matching (so a 65-hex token never bypasses boundaries) because T3 records short choice slugs such as
+    `waive-c3d99d6398df3532eaa98b90f8b2cf10c2`."""
+    if row.source != "t3":
+        return sha in text
+    target = sha.lower()
+    return any(target.startswith(m.group(1).lower()) for m in _SHA_TOKEN.finditer(text))
 
 
 def _choices(row: AskRow) -> List[Tuple[Any, str]]:
@@ -227,20 +254,22 @@ def negative_answer(row: AskRow) -> bool:
     """True when the owner's choice is a refusal: the picked option's title (or the option, when it is a string), his Other text or his answer
     has a first word in NEGATIVE_KEYS. The picked option's consequence is not read: it describes what follows ("No further checks run") and is
     not his choice."""
-    return any(_first_key(head) in NEGATIVE_KEYS for head, _ in _choices(row))
+    split = row.source == "t3"
+    return any(_first_key(head, split_hyphen=split) in NEGATIVE_KEYS for head, _ in _choices(row))
 
 
 def sha_named(row: AskRow, sha: str) -> bool:
-    """True when the full SHA-256 of the file is in the owner's answer itself: the option he picked (its title or consequence), his Other
-    text, or his answer. The question, summary or an option he did not pick naming it is not enough: a "no" to a question that names the
-    SHA must not waive the file."""
-    return any(sha in text for _, text in _choices(row))
+    """True when the file's SHA-256 (or, for a T3 decision card, a bounded >=32-hex prefix of it) is in the owner's answer itself: the option
+    he picked (its title or consequence), his Other text, or his answer. The question, summary or an option he did not pick naming it is not
+    enough: a "no" to a question that names the SHA must not waive the file."""
+    return any(_names_sha(row, text, sha) for _, text in _choices(row))
 
 
 def affirmed(row: AskRow, sha: str) -> bool:
     """True when a choice of the owner's that names the SHA-256 starts with a word in AFFIRMATIVE_KEYS: the picked option's title, his Other
     text or his answer. A picked "Do not waive <sha>" or "Keep the findings blocking on <sha>" is not a waiver."""
-    return any(sha in text and _first_key(head) in AFFIRMATIVE_KEYS for head, text in _choices(row))
+    split = row.source == "t3"
+    return any(_names_sha(row, text, sha) and _first_key(head, split_hyphen=split) in AFFIRMATIVE_KEYS for head, text in _choices(row))
 
 
 def other_affirmed(row: AskRow) -> bool:
@@ -285,7 +314,7 @@ def waive_file(ports: Ports, path: str, by: str, decision: str, reason: str) -> 
     try:
         row = _ask_or_none(ports, decision.strip())
     except LedgerError as error:
-        raise WaiveRefused(f"{path}: {error}", "ledger") from error
+        raise WaiveRefused(f"{path}: {error}", "ledger", cause=error.cause) from error
     if row is None:
         raise WaiveRefused(f"{path}: no ask {decision.strip()} in the owner's ledger", "no-ask")
     fault = owner_answer_fault(row)
@@ -306,25 +335,39 @@ def waive_file(ports: Ports, path: str, by: str, decision: str, reason: str) -> 
     return record
 
 
-def _waiver(ports: Ports, stored: Sequence[Record], records: Sequence[Record], fp: str, level: str) -> Optional[Record]:
-    """The last waive record for these bytes, when it still counts: at level sign-off, by the owner who did not write the bytes, every check
-    run on them, and a fresh read of its ask still holds the owner's answer naming these bytes with the same answer words. Else None."""
+def _waiver(ports: Ports, stored: Sequence[Record], records: Sequence[Record], fp: str, level: str) -> Tuple[Optional[Record], Optional[str], Optional[str]]:
+    """The last waive record for these bytes, when it still counts, plus a safe rejection cause and decision id when a waive record is rejected."""
     waives = [r for r in stored if r.get("t") == "waive" and r.get("fp") == fp]
-    if not waives or level != d.SIGN_OFF_LEVEL:
-        return None
+    if not waives:
+        return None, None, None
     waive = waives[-1]
+    parsed_id = d.parse_decision_id(waive.get("decision"))
+    decision_id = parsed_id[1] if parsed_id is not None else None
+    if level != d.SIGN_OFF_LEVEL:
+        return None, "wrong-level", decision_id
     if waive.get("by") != "owner" or d.same_person("owner") in d.writers(stored, fp):
-        return None
+        return None, "self-vouch", decision_id
     ran = d.checks_run(records, fp)
     if any(c not in ran for c in d.needs_of(d.SIGN_OFF_LEVEL)):
-        return None
+        return None, "checks-missing", decision_id
     try:
         row = _ask_or_none(ports, str(waive.get("decision", "")))
-    except LedgerError:
-        return None
-    if row is None or owner_answer_fault(row) is not None or negative_answer(row) or not affirmed(row, fp) or not other_affirmed(row):
-        return None
-    return waive if answer_sha(row) == waive.get("answer_sha") else None
+    except LedgerError as error:
+        return None, error.cause, decision_id
+    if row is None:
+        return None, "no-ask", decision_id
+    fault = owner_answer_fault(row)
+    if fault is not None:
+        return None, fault, decision_id
+    if negative_answer(row):
+        return None, "negative-answer", decision_id
+    if not affirmed(row, fp):
+        return None, "not-affirmative", decision_id
+    if not other_affirmed(row):
+        return None, "other-not-affirmative", decision_id
+    if answer_sha(row) != waive.get("answer_sha"):
+        return None, "answer-sha-mismatch", decision_id
+    return waive, None, decision_id
 
 
 def run_check(ports: Ports, path: str, check: str, by: str, argv: Sequence[str], how: str) -> Ran:
@@ -389,10 +432,11 @@ def verify_file(ports: Ports, path: str) -> Verdict:
         passed = (len(needs) > 0 or low is not None) and len(missing) == 0 and (low is None or len(failed) == 0)
         if passed:
             return Verdict(True, d.PASSED, fp, level, missing, failed, low, state="lowered" if low is not None else "passed")
-        waive = _waiver(ports, stored, records, fp, level)
+        waive, waive_fault, waive_decision = _waiver(ports, stored, records, fp, level)
         if waive is not None:
             return Verdict(True, d.WAIVED, fp, level, missing, failed, None, state="waived", waive=waive)
-        return Verdict(False, d.NOT_PASSED, fp, level, missing, failed, low, state="failed")
+        return Verdict(False, d.NOT_PASSED, fp, level, missing, failed, low, state="failed",
+                       waive_fault=waive_fault, waive_decision=waive_decision)
     name = d.name_of(path)
     changed = any(r.get("name") == name for r in files)
     return Verdict(False, d.BYTES_CHANGED if changed else d.NOT_RECORDED, fp, None, state="bytes-changed" if changed else "not-recorded")

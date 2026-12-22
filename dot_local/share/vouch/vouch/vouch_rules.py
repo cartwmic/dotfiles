@@ -43,16 +43,39 @@ class Usage(VouchError):
     """The command was typed wrong (exit 2)."""
 
 
+_T3_RUN_ID = re.compile(r"^[0-9a-f]{32}$")
+_SQLITE_ASK_ID = re.compile(r"^[0-9]{1,31}$")
+
+
+def parse_decision_id(value: Any) -> Optional[Tuple[str, str]]:
+    """Classify a decision identifier as ('t3', lowered_32_hex) or ('sqlite', 1..31 ascii digits), else None.
+    Rejects Unicode digits, >=32-digit decimal strings (except exact 32-hex T3 ids), and arbitrary text."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    lowered = text.lower()
+    if _T3_RUN_ID.fullmatch(lowered):
+        return ("t3", lowered)
+    if _SQLITE_ASK_ID.fullmatch(text):
+        return ("sqlite", text)
+    return None
+
+
 class LedgerError(VouchError):
-    """The owner's ledger cannot be read, or an ask in it is not readable. Fails closed: the file is not signed off."""
+    """The owner's ledger cannot be read, or an ask in it is not readable. Fails closed: the file is not signed off. `cause` is a fixed, safe log code."""
+
+    def __init__(self, message: str, cause: str = "ledger-error") -> None:
+        super().__init__(message)
+        self.cause = cause
 
 
 class WaiveRefused(VouchError):
-    """A `waive` the rules refuse: nothing is written. `why` is the short reason the log keeps."""
+    """A `waive` the rules refuse: nothing is written. `why` is the short reason and `cause` (when set) is a fixed, safe ledger code."""
 
-    def __init__(self, message: str, why: str) -> None:
+    def __init__(self, message: str, why: str, cause: str | None = None) -> None:
         super().__init__(message)
         self.why = why
+        self.cause = cause
 
 
 class LowerRefused(VouchError):
