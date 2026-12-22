@@ -40,109 +40,11 @@ ROOTS = {"claude": ".claude/skills", "codex": ".codex/skills", "pi": ".pi/agent/
 APPLY = "20_apply_harness_config.sh"
 REFRESH = "21_link_skills_and_refresh_seat_files.sh"
 
-# Both kinds of source file install as <name>/SKILL.md.
-SKILLS = {
-    "adversarial-review-cycle": "SKILL.md",
-    "auditing-design-principles": "SKILL.md",
-    "auditing-obligations": "SKILL.md",
-    "be-delusional": "SKILL.md",
-    "correcting-repeated-mistakes": "SKILL.md",
-    "creating-formal-verification": "SKILL.md",
-    "deriving-readable-docs": "SKILL.md",
-    "designing-the-smallest-version": "SKILL.md",
-    "distilling-requirements": "SKILL.md",
-    "forking-for-custom-patches": "SKILL.md",
-    "hill-climb": "SKILL.md",
-    "hindsight-memory": "SKILL.md.tmpl",
-    "main-inbox": "SKILL.md",
-    "minimizing-prompt-compat-edits": "SKILL.md",
-    "no-ai-slop": "SKILL.md",
-    "pi-tui-scenario-tests": "SKILL.md",
-    "reading-review": "SKILL.md.tmpl",
-    "research-method": "SKILL.md",
-    "review-plans": "SKILL.md",
-    "reviewing-prs": "SKILL.md.tmpl",
-    "running-a-design-trial": "SKILL.md",
-    "searching-with-qmd": "SKILL.md",
-    "sync-custom-forks": "SKILL.md",
-    "systematic-debugging": "SKILL.md.tmpl",
-    "terminal-review-recording": "SKILL.md",
-    "triaging-automated-review": "SKILL.md",
-    "using-browse": "SKILL.md.tmpl",
-    "using-computer": "SKILL.md.tmpl",
-    "using-shartifacts": "SKILL.md.tmpl",
-    "writing-skills": "SKILL.md",
-}
-
-# Auxiliary files are explicit too. A new script or nested skill needs a declaration.
-SUPPORT = {
-    "auditing-design-principles": ["checks.md"],
-    "auditing-obligations": (
-        "references/checks.md references/inputs.md references/obligations.md references/repair.md "
-        "references/sources.md references/workers.md scripts/adapt_inputs.py scripts/adapters/__init__.py "
-        "scripts/adapters/intent.py scripts/adapters/shartifact.py scripts/adapters/transcript.py "
-        "scripts/adapters/workitem.py scripts/authors.py scripts/check_coverage.py scripts/cut_window.py "
-        "scripts/logged.py scripts/merge_obligations.py scripts/obligations.py scripts/readers/__init__.py "
-        "scripts/readers/antigravity.py scripts/readers/claude.py scripts/readers/codex.py "
-        "scripts/readers/cursor.py scripts/readers/pi.py scripts/readers/shape.py scripts/runlog.py "
-        "scripts/shard_obligations.py scripts/standing.py "
-    ).split(),
-    "be-delusional": ["LICENSE"],
-    "deriving-readable-docs": (
-        "references/check-brief.md references/drafting.md references/fix-rounds.md references/jargon.txt "
-        "references/reader-check.md scripts/assemble.py scripts/check_citations.py scripts/claims.py "
-        "scripts/early_exits.py scripts/final_recheck.py scripts/harvest_points.py scripts/lint_brief.py "
-        "scripts/lint_main.py scripts/runlog.py scripts/score.py scripts/slice.py scripts/stamp.py "
-        "scripts/surfaces.py "
-    ).split(),
-    "designing-the-smallest-version": (
-        "references/axiomatic-design.md scripts/design_matrix.py scripts/logged.py scripts/repo_facts.py "
-        "scripts/runlog.py scripts/rust_imports.py scripts/test_repo_facts.py "
-    ).split(),
-    "distilling-requirements": (
-        "references/check-brief-owner-rows.md references/history.md references/interview.md "
-        "references/output-shape.md references/truth-check.md scripts/check_history_refs.py "
-        "scripts/check_shape.py scripts/check_truth.py scripts/history_signals.py scripts/logged.py "
-        "scripts/runlog.py scripts/scopes.py scripts/surface_coverage.py "
-    ).split(),
-    "hill-climb": (
-        "LICENSE references/checks.md references/helpers.md.tmpl references/templates.md "
-        "scripts/executable_climb.py scripts/executable_judge.py "
-    ).split(),
-    "minimizing-prompt-compat-edits": (
-        "scripts/pi_probe.py scripts/reduce.py scripts/verify_pi.py scripts/wire_guard.mjs "
-        "tests/test_process.py "
-    ).split(),
-    "no-ai-slop": (
-        "LICENSE eval.md tests.md voice-excerpts.md voice-profile.md "
-    ).split(),
-    "pi-tui-scenario-tests": (
-        "examples/SCENARIOS.md examples/scripts/executable_run-all-scenarios.sh "
-        "examples/scripts/executable_run-scenario-template.sh examples/scripts/executable_scenario-lib.sh "
-    ).split(),
-    "review-plans": (
-        "agents/openai.yaml references/review-checklist.md "
-    ).split(),
-    "running-a-design-trial": (
-        "references/designer-brief.md references/question-page.md references/requirements.md "
-        "references/scout-rules.md references/skills.json references/vetting.md scripts/check_design.py "
-        "scripts/log_trial.py scripts/logged.py scripts/pick_skills.py scripts/refuse.py scripts/runlog.py "
-        "scripts/shoot.py "
-    ).split(),
-    "systematic-debugging": (
-        "CREATION-LOG.md condition-based-waiting-example.ts condition-based-waiting.md find-polluter.sh "
-        "root-cause-tracing.md tests/test-academic.md tests/test-pressure-1.md tests/test-pressure-2.md "
-        "tests/test-pressure-3.md "
-    ).split(),
-}
-
 HARNESS_MANIFEST = {
     "outputs": OUTPUTS,
+    # Filenames alone cannot tell us whether a new fragment is consumed by the right wrappers.
     "instructions": ("AGENTS.md", "hindsight-guidance.md", "profile-personal.md",
                      "profile-work.md", "axon-playbook.md.tmpl"),
-    "skills": SKILLS,
-    "skill_files": {"README.md", *(f"{name}/{file}" for name, file in SKILLS.items()),
-                    *(f"{name}/{file}" for name, files in SUPPORT.items() for file in files)},
     "exempt_seats": ("homelab-chat",),
     "profiles": {
         "personal": dict(variants=tuple(OUTPUTS), skill_roots=tuple(ROOTS), excluded_skills=(),
@@ -169,7 +71,8 @@ class Skill:
 
 @dataclass(frozen=True)
 class Skills:
-    targets: dict[str, str]  # canonical name -> resolved path
+    directory: Path
+    names: set[str]
     roots: dict[str, dict[str, Skill]]
     enabled: bool  # effective Antigravity setting
     marker: bool   # what the installer actually uses
@@ -196,7 +99,7 @@ def brief_names(manifest, roster):
 
 def check_manifest(manifest, listings):
     """Exact relative filenames. CONTRACT.md documents the roster and is not a brief."""
-    expected = {"instructions": manifest["instructions"], "skills": manifest["skill_files"],
+    expected = {"instructions": manifest["instructions"],
                 "seats": brief_names(manifest, listings["roster"])}
     failures = []
     for group, names in expected.items():
@@ -206,6 +109,17 @@ def check_manifest(manifest, listings):
         for name in sorted(set(names) ^ seen):
             kind = "undeclared" if name in seen else "missing"
             failures.append(failure(kind, "source", "manifest", f"{group}/{name}", "source inventory differs"))
+    skills = listings["skills"]
+    if not skills:
+        failures.append(failure("missing", "source", "manifest", "skills", "no canonical skills found"))
+    for name in sorted(skills):
+        entries = {f"{name}/SKILL.md", f"{name}/SKILL.md.tmpl"} & listings["skill_files"]
+        if len(entries) != 1:
+            failures.append(failure("skill-source", "source", "manifest", f"skills/{name}",
+                                    "expected exactly one SKILL.md or SKILL.md.tmpl"))
+    for profile, spec in manifest["profiles"].items():
+        for name in sorted(set(spec["excluded_skills"]) - skills):
+            failures.append(failure("stale-exclusion", profile, "manifest", name, "excluded skill missing from source"))
     return failures
 
 
@@ -246,8 +160,9 @@ def instruction_failures(manifest, profile, expected, actual, variants):
 def skill_failures(manifest, profile, skills):
     spec = manifest["profiles"][profile]
     excluded = set(spec["excluded_skills"])
-    wanted = set(manifest["skills"]) - excluded
-    by_path = {path: name for name, path in skills.targets.items()}
+    wanted = skills.names - excluded
+    targets = {name: str(skills.directory / name) for name in skills.names}
+    by_path = {path: name for name, path in targets.items()}
     if skills.marker != skills.enabled:
         kind = "stale-activation" if skills.marker else "missing-activation"
         yield failure(kind, profile, "gemini", MARKER, "installer marker disagrees with profile or flag")
@@ -259,7 +174,7 @@ def skill_failures(manifest, profile, skills):
             entry = entries.get(name)
             if not entry:
                 yield failure("missing-skill", profile, root, name, "expected a canonical link")
-            elif not entry.symlink or entry.target != skills.targets[name]:
+            elif not entry.symlink or entry.target != targets[name]:
                 yield failure("skill-target", profile, root, name, "not a symlink to the canonical directory")
             elif not entry.readable:
                 yield failure("unreadable", profile, root, name, "cannot read SKILL.md")
@@ -269,6 +184,11 @@ def skill_failures(manifest, profile, skills):
                 yield failure("alias", profile, root, name, f"also links to {target}")
     for root, entries in skills.roots.items():
         for name, entry in sorted(entries.items()):
+            target = Path(entry.target)
+            if entry.symlink and target.is_relative_to(skills.directory):
+                parts = target.relative_to(skills.directory).parts
+                if parts and parts[0] not in skills.names:
+                    yield failure("stale-skill", profile, root, name, "links to a removed canonical skill")
             if by_path.get(entry.target) in excluded:
                 yield failure("forbidden", profile, root, name, "links to an excluded canonical skill")
     if "cursor" in spec["variants"]:
@@ -505,11 +425,13 @@ def read_roster(directory):
 def inventory(base):
     listings = {"roster": read_roster(base / "seats"),
                 "seats": {p.name for p in (base / "seats").glob("*.md") if p.is_file()}}
-    for group in ("instructions", "skills"):
+    for group, key in (("instructions", "instructions"), ("skills", "skill_files")):
         folder = base / "canonical" / group
-        listings[group] = {str(p.relative_to(folder)) for p in folder.rglob("*")
-                           if "__pycache__" not in p.parts and p.suffix != ".pyc"
-                           and (p.is_file() or p.is_symlink())}
+        listings[key] = {str(p.relative_to(folder)) for p in folder.rglob("*")
+                         if "__pycache__" not in p.parts and p.suffix != ".pyc"
+                         and (p.is_file() or p.is_symlink())}
+    skills = base / "canonical/skills"
+    listings["skills"] = {p.name for p in skills.iterdir() if p.is_dir() and p.name != "__pycache__"}
     return listings
 
 
@@ -564,9 +486,9 @@ def snapshot_seats(base, installed, roster):
                  {name: read_bytes(installed / name) for name in names})
 
 
-def snapshot_skills(home, enabled, imports):
+def snapshot_skills(home, enabled, imports, names):
     canonical = home / SHARE / "canonical"
-    targets = {name: str((canonical / "skills" / name).resolve()) for name in SKILLS}
+    directory = (canonical / "skills").resolve()
     roots = {}
     for root, relative in {**ROOTS, "cursor-local": ".cursor/skills"}.items():
         folder = home / relative
@@ -578,10 +500,10 @@ def snapshot_skills(home, enabled, imports):
                 continue
             target = str(path.resolve())
             # Foreign skills may be user-owned. Never open their contents.
-            data = read_bytes(path / "SKILL.md") if target == targets.get(path.name) else None
+            data = read_bytes(path / "SKILL.md") if path.name in names and target == str(directory / path.name) else None
             entries[path.name] = Skill(target, path.is_symlink(), data is not None,
                                        hashlib.sha256(data).hexdigest() if data is not None else "")
-    return Skills(targets, roots, enabled, (canonical / "mcp" / MARKER).is_file(), imports)
+    return Skills(directory, names, roots, enabled, (canonical / "mcp" / MARKER).is_file(), imports)
 
 
 def json_object(path):
@@ -626,20 +548,25 @@ def inspect_t3(home, profile, deployment, required, row):
                                                scout=json_object(fleet / "seat-scout.json"), linux=linux))
 
 
-def check_support(source, home, profile, execute):
-    """Check the auxiliary files a linked skill reads, including rendered templates."""
-    for name, files in SUPPORT.items():
-        if name in HARNESS_MANIFEST["profiles"][profile]["excluded_skills"]:
+def check_skill_files(source, home, profile, files, execute):
+    """Render templates together, then compare each skill and its supporting files byte for byte."""
+    excluded = HARNESS_MANIFEST["profiles"][profile]["excluded_skills"]
+    paths = [Path(name) for name in sorted(files) if name.partition("/")[0] not in excluded]
+    templates = [p for p in paths if p.suffix == ".tmpl"]
+    folder = Path("canonical/skills")
+    request = "".join('{{ includeTemplate ' + json.dumps(str(SOURCE / folder / p)) + ' . | toJson }}\n'
+                      for p in templates)
+    rendered = map(json.loads, execute(request).splitlines()) if templates else []
+    contents = dict(zip(templates, rendered, strict=True))
+    for path in paths:
+        dest = path.with_name(path.name.removeprefix("executable_").removesuffix(".tmpl"))
+        actual = read_bytes(home / SHARE / folder / dest)
+        if actual is None and dest.parts[1:] == ("SKILL.md",):
+            # Each consuming root already reports its missing or unreadable entry point.
             continue
-        for file in files:
-            relative = Path("canonical/skills") / name / file
-            dest = relative.with_name(relative.name.removeprefix("executable_").removesuffix(".tmpl"))
-            expected = (source / SOURCE / relative).read_bytes()
-            if relative.suffix == ".tmpl":
-                expected = execute(expected.decode()).encode()
-            if read_bytes(home / SHARE / dest) != expected:
-                yield failure("skill-file", profile, "canonical", str(dest.relative_to("canonical/skills")),
-                              "missing or different installed bytes")
+        expected = contents[path].encode() if path in contents else (source / SOURCE / folder / path).read_bytes()
+        if actual != expected:
+            yield failure("skill-file", profile, "canonical", str(dest), "missing or different installed bytes")
 
 
 def digest(pairs):
@@ -674,7 +601,7 @@ def inspect_installation(args, row):
         data = read_bytes(home / OUTPUTS[variant])
         if data is not None:
             actual[variant] = data.decode(errors="surrogateescape")
-    skills = snapshot_skills(home, enabled, imports)
+    skills = snapshot_skills(home, enabled, imports, listings["skills"])
     seats = (snapshot_seats(base / "seats", home / SHARE / "seats", listings["roster"])
              if profile != WORK else Seats({}, {}, {}, {}))
     spec = manifest["profiles"][profile]
@@ -682,11 +609,11 @@ def inspect_installation(args, row):
                skills_digest=digest((root + "/" + name, skill.digest) for root in spec["skill_roots"]
                                     if root != "gemini" or enabled
                                     for name, skill in skills.roots[root].items()
-                                    if name in SKILLS and name not in spec["excluded_skills"]),
+                                    if name in skills.names and name not in spec["excluded_skills"]),
                briefs_digest=digest((name, hashlib.sha256(data).hexdigest())
                                     for name, data in seats.installed.items() if data is not None),
                failures=compare_parity(manifest, profile, expected, actual, skills, seats))
-    row["failures"].extend(check_support(source, home, profile, execute))
+    row["failures"].extend(check_skill_files(source, home, profile, listings["skill_files"], execute))
     inspect_t3(home, profile, deployment, args.require_t3, row)
 
 

@@ -42,18 +42,20 @@ class Core(unittest.TestCase):
                 body = "---\nalwaysApply: true\n---\n" + body
             self.expected[variant] = body
         self.actual = self.expected.copy()
-        names = set(M["skills"]) - set(M["profiles"][profile]["excluded_skills"])
-        self.targets = {name: "/canonical/" + name for name in M["skills"]}
+        bundles = {SKILL, "main-inbox", "creating-formal-verification", "using-browse"}
+        names = bundles - set(M["profiles"][profile]["excluded_skills"])
+        self.targets = {name: "/canonical/" + name for name in bundles}
         self.roots = {
             root: {name: hp.Skill(self.targets[name], True, True) for name in names}
             for root in M["profiles"][profile]["skill_roots"]
         }
         self.roots["cursor-local"] = {}
-        self.skills = hp.Skills(self.targets, self.roots, profile != WORK, profile != WORK, True)
+        self.skills = hp.Skills(Path("/canonical"), bundles, self.roots, profile != WORK, profile != WORK, True)
         roster = {"builder": "builder.md", "lead": "lead.md", "homelab-chat": "none"}
         briefs = {"main.md": b"main", "builder.md": b"build", "lead.md": b"lead"}
         self.seats = hp.Seats(roster, roster.copy(), briefs, briefs.copy())
-        self.listings = {"instructions": set(M["instructions"]), "skills": set(M["skill_files"]),
+        self.listings = {"instructions": set(M["instructions"]), "skills": bundles,
+                         "skill_files": {name + "/SKILL.md" for name in bundles},
                          "seats": set(briefs), "roster": roster}
         self.assertEqual(self.compare(), [])
         self.assertEqual(hp.check_manifest(M, self.listings), [])
@@ -163,12 +165,18 @@ class Core(unittest.TestCase):
     def test_undeclared_seat(self):
         self.undeclared("seats", "obsolete.md")
 
-    def test_undeclared_skill(self):
-        self.undeclared("skills", "surprise/SKILL.md")
+    def test_stale_profile_exclusion(self):
+        self.listings["skills"].remove("using-browse")
+        self.listings["skill_files"].remove("using-browse/SKILL.md")
+        self.assertEqual([(f["kind"], f["profile"], f["item"]) for f in hp.check_manifest(M, self.listings)],
+                         [("stale-exclusion", POD, "using-browse")])
 
-    def test_missing_sources_and_unlisted_support_file(self):
-        self.undeclared("skills", "hill-climb/unknown.md")
-        for group in ("skills", "instructions", "seats"):
+    def test_conflicting_skill_entry_points(self):
+        self.listings["skill_files"].add(SKILL + "/SKILL.md.tmpl")
+        self.assertEqual([f["kind"] for f in hp.check_manifest(M, self.listings)], ["skill-source"])
+
+    def test_missing_sources(self):
+        for group in ("instructions", "seats"):
             self.fixture()
             name = self.listings[group].pop()
             self.assertEqual([(f["kind"], f["item"]) for f in hp.check_manifest(M, self.listings)],
@@ -273,8 +281,11 @@ class Home:
             (mcp / MARKER).touch()
         source = self.source / hp.SOURCE
         files = {}
-        for relative in sorted(M["skill_files"]):
-            path = Path(relative)
+        directory = source / "canonical/skills"
+        for file in directory.rglob("*"):
+            if not file.is_file() or "__pycache__" in file.parts or file.suffix == ".pyc":
+                continue
+            path = file.relative_to(directory)
             if path.parts[0] in self.spec["excluded_skills"]:
                 continue
             dest = path.with_name(path.name.removeprefix("executable_").removesuffix(".tmpl"))
@@ -284,7 +295,7 @@ class Home:
         for name, file in files.items():
             path = canonical / "skills" / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(rendered[file] if file in rendered else (self.source / file).read_text())
+            path.write_bytes(rendered[file].encode() if file in rendered else (self.source / file).read_bytes())
         if self.profile != WORK:
             shutil.copytree(source / "seats", share / "seats")
         for name, text in self.outputs().items():
@@ -536,7 +547,8 @@ class Installation(unittest.TestCase):
         return Home(Path(tempfile.mkdtemp(dir=cls.root)), profile, source, enabled)
 
     def test_manifest_and_managed_destinations(self):
-        self.assertEqual(hp.check_manifest(M, hp.inventory(self.offline / hp.SOURCE)), [])
+        listings = hp.inventory(self.offline / hp.SOURCE)
+        self.assertEqual(hp.check_manifest(M, listings), [])
         self.assertEqual(len(M["profiles"]["personal"]["variants"]), 7)
         self.assertEqual(len(M["profiles"][WORK]["variants"]), 6)
         self.assertIn("pi", M["profiles"][POD]["absent_consumers"])
@@ -551,7 +563,7 @@ class Installation(unittest.TestCase):
             self.assertEqual(paths & {hp.APPLY, hp.REFRESH}, set(home.spec["scripts"]))
             skills = {Path(p).parent.name for p in paths if p.startswith(str(hp.SHARE / "canonical/skills") + "/")
                       and p.endswith("/SKILL.md")}
-            self.assertEqual(skills, set(M["skills"]) - set(home.spec["excluded_skills"]))
+            self.assertEqual(skills, listings["skills"] - set(home.spec["excluded_skills"]))
             if profile == WORK:
                 self.assertFalse(any(p == ".gemini" or p.startswith(".gemini/") for p in paths))
             if profile == POD:
@@ -636,9 +648,8 @@ class Installation(unittest.TestCase):
                 pairs = sorted((key, hashlib.sha256(path.read_bytes()).hexdigest()) for key, path in files)
                 return hashlib.sha256(json.dumps(pairs, separators=(",", ":")).encode()).hexdigest()
 
-            skills = [(root + "/" + name, share / "canonical/skills" / name / "SKILL.md")
-                      for root in home.spec["skill_roots"] for name in M["skills"]
-                      if name not in home.spec["excluded_skills"]]
+            skills = [(root + "/" + path.parent.name, path) for root in home.spec["skill_roots"]
+                      for path in (share / "canonical/skills").glob("*/SKILL.md")]
             briefs = [(p.name, p) for p in (share / "seats").glob("*.md") if p.name != "CONTRACT.md"]
             self.assertEqual(row["skills_digest"], digest(skills))
             self.assertEqual(row["briefs_digest"], digest(briefs))
@@ -781,6 +792,58 @@ class Installation(unittest.TestCase):
         row = self.check_live(home, 1)
         self.assertEqual([(f["kind"], f["item"]) for f in row["failures"]], [("skill-file", name)])
         self.assertNotIn("hidden-support", json.dumps(row))
+
+    def test_empty_or_broken_skill_tree_fails(self):
+        source = self.private_source("broken-skills")
+        base = source / hp.SOURCE
+        folder = base / "canonical/skills"
+        (folder / "broken").mkdir()
+        self.assertEqual([(f["kind"], f["item"]) for f in hp.check_manifest(M, hp.inventory(base))],
+                         [("skill-source", "skills/broken")])
+        shutil.rmtree(folder)
+        folder.mkdir()
+        failures = hp.check_manifest(M, hp.inventory(base))
+        self.assertIn(("missing", "skills"), [(f["kind"], f["item"]) for f in failures])
+
+    def test_new_skill_script_links_and_retirement(self):
+        source = self.private_source("extra-skill")
+        bundle = source / hp.SOURCE / "canonical/skills/new-skill"
+        (bundle / "scripts").mkdir(parents=True)
+        (bundle / "SKILL.md").write_text("New skill")
+        (bundle / "scripts/executable_run.py").write_text("print(42)")
+        home = self.scratch_home(source=source)
+        home.install("skills")
+        installed = home.home / hp.SHARE / "canonical/skills/new-skill"
+        script = installed / "scripts/run.py"
+        link = home.home / ".claude/skills/new-skill"
+        foreign = home.home / "foreign"
+        foreign.mkdir()
+        (link.parent / "outside").symlink_to(foreign)
+
+        def check(code):
+            result = home.live(home.home / "new-skill.jsonl")
+            row = json.loads(result.stdout)
+            self.assertEqual(result.returncode, code, row["failures"])
+            return [(f["kind"], f["harness"], f["item"]) for f in row["failures"]]
+
+        self.assertEqual(check(0), [])
+        script.unlink()
+        self.assertEqual(check(1), [("skill-file", "canonical", "new-skill/scripts/run.py")])
+        script.write_text("print(42)")
+        link.unlink()
+        self.assertEqual(check(1), [("missing-skill", "claude", "new-skill")])
+        link.symlink_to(foreign)
+        self.assertIn(("skill-target", "claude", "new-skill"), check(1))
+        link.unlink()
+        link.symlink_to(installed)
+        (installed / "SKILL.md").write_text("older")
+        self.assertEqual(check(1), [("skill-file", "canonical", "new-skill/SKILL.md")])
+
+        shutil.rmtree(bundle)
+        expected = sorted(("stale-skill", root, "new-skill") for root in home.spec["skill_roots"])
+        self.assertEqual(sorted(check(1)), expected)
+        shutil.rmtree(installed)
+        self.assertEqual(sorted(check(1)), expected)
 
     def test_live_retained_marker(self):
         home = self.stale
