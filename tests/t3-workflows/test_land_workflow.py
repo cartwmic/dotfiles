@@ -79,7 +79,19 @@ const core = name => globals.__loadHarnessFile('change/'+name+'.ts');
 const {hashIntent,question,authorize,verifyIntent}=core('intent');
 const R=core('review');
 const principlesText=fs.readFileSync(path.join(installed,'design-principles.md'),'utf8');
-const {readRecord,saveRecord}=globals.__loadHarnessFile('workflow_clients/land-io.ts');
+const {readRecord,addEntry}=globals.__loadHarnessFile('workflow_clients/land-io.ts');
+// Replace the record of a PR with this one, entry by entry.
+const saveRecord=r=>{
+ fs.rmSync(recordDir(r.pr),{recursive:true,force:true});
+ const add=entry=>addEntry(repo,r.pr,()=>entry);
+ r.rounds.forEach(({reviewers,...at},i)=>{
+  const here=item=>item.round===i+1;
+  add({type:'round',...at});
+  for(const reviewer of reviewers) add({type:'answer',round:i+1,reviewer,findings:r.findings.filter(f=>here(f)&&f.reviewer===reviewer.name).map(({id,round,reviewer,...f})=>f)});
+  for(const [id,{round,...mark}] of Object.entries(r.marks)) if(here({round})) add({type:'mark',id,mark});
+ });
+};
+const recordDir=pr=>path.join(tmpState,'coordinator/reviews',repo.replace('/','-')+'-'+pr);
 const record={repo,source:'owner-1',lines:['1. Keep spaces exactly.','2. Include the second file.'],exclusions:['No renames.'],
   plane:'Plane: AGENT-467',design:'design: reviewed design-1',exceptions:[],card:'card'};
 record.sha256=hashIntent(record);
@@ -608,6 +620,11 @@ await endOfRun('land', { ...payload, change_id: 'pm-1' }, 'cancelled', postMerge
 await endOfRun('land', { ...payload, change_id: 'pm-1' }, 'failed', postMerge.runId);
 assert.equal(threadSends().filter(s => !/^Merged /.test(s.body)).length, 0, 'real merge-step-ok without receipt must suppress non-merge retry notice');
 script.suspendStepAt = null;
+// The same merged run when the log's folder cannot be read. A file in its place works for root too.
+fs.renameSync(dir, dir + '-aside'); fs.writeFileSync(dir, '');
+try { await endOfRun('land', { ...payload, change_id: 'pm-1' }, 'cancelled', postMerge.runId); }
+finally { fs.rmSync(dir); fs.renameSync(dir + '-aside', dir); }
+assert.match(threadSends().at(-1).body, /merge status unknown \(read-error:ENOTDIR\)[^]*check GitHub before retrying/);
 // Non-ENOENT action log read error must warn merge status unknown and persist fallback row to workflows.jsonl.
 const savedXdg = process.env.XDG_STATE_HOME;
 const badState = path.join(tmpRoot, 'bad-state');
@@ -650,6 +667,12 @@ await reject('',/declined without a reason/,[7],'',{change:r=>{const n=marked('d
 await reject('',new RegExp('^(?!.*'+first.name+').*'+second.name+' has not finished'),[7],'',{change:r=>{
  process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]); return r;}});
 process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first]);
+// One PR of a batch is enough to stop it.
+await reject('',new RegExp('complete\\. #8: '+id+' is not marked'),[7,8],'',{change:r=>r.pr===8?withFinding()(r):r});
+await reject('red',/ci-ok/);
+// A record that cannot be read is not a missing review.
+fs.writeFileSync(path.join(recordDir(7),'2.json'),'{"type":');
+await reject('',/review record .*\/2\.json cannot be read/,[7],'',{change:null});
 // A mark the owner has to approve.
 const risky=marked('declined',{card:'risk'},{serious:true});
 await reject('',/Await owner decision risk/,[7],'',{change:risky});
@@ -747,7 +770,8 @@ assert.equal(one.outcome,'incomplete',JSON.stringify(one));
 assert.deepEqual(one.agents.map(c=>c.name).sort(),['review-'+first.name,'review-'+second.name].sort());
 assert.equal(one.sends.length,1); assert.equal(one.sends[0].thread,'lead-thread');
 assert.match(one.sends[0].body,new RegExp('1 findings to mark, 1 serious\\. Not finished: '+second.name+'\\. Another model ran for '+second.name+'\\. Run change review 7 again\\..*change settle 7'));
-assert.equal(fs.statSync(path.join(dir,'reviews',repo.replace('/','-')+'-7.json')).mode&0o777,0o600);
+same([recordDir(7),path.join(recordDir(7),'1.json')].map(name=>fs.statSync(name).mode&0o777),[0o700,0o600]);
+assert(fs.readdirSync(recordDir(7)).every(name=>/^\d+\.json$/.test(name)),'no temporary file is left');
 const brief=one.agents[0].brief;
 for(const text of ['replace those in your seat file and in the shared reviewer brief','line-2: 2. Include the second file.','exclusion-1: No renames.','diff '+base+' '+head,'It may break one of the owner']) assert(brief.includes(text),text);
 assert(brief.indexOf('what would break for a user')<brief.indexOf('what could be deleted')&&brief.indexOf('what could be deleted')<brief.indexOf('3. rows'));
@@ -772,6 +796,9 @@ process.env.SEAT_MODELS_PATH=seats;
 assert.equal(readRecord(repo,7).marks[id],undefined);
 assert.match(cli('settle','7',id,'declined','It is meant to.'),/must name what you checked: a code line, a test or a run\.[^]*is complete/);
 assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+assert.match(cli('settle','7',id,'declined','It is meant to.','--owner'),/Asked the owner: card risk/);
+assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/left as it is/);
+await reject('',/Await owner decision risk/,[7],'',{change:null});
 assert.match(cli('settle','7',id,'follow-up','Fix it next week.','--owner'),/Asked the owner: card risk/);
 assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/left for a follow-up/);
 await reject('',/Await owner decision risk/,[7],'',{change:null});
@@ -886,10 +913,10 @@ same(readRecord(repo,7).findings.map(f=>f.id),['1-'+first.name+'-1','2-'+first.n
 script.replayJournal=null;
 // The round it was asked for is gone.
 fs.rmSync(path.join(dir,'reviews'),{recursive:true});
-says=()=>{ const r=readRecord(repo,7); saveRecord({...r,rounds:[{...r.rounds[0],head:member}]}); return {findings:[note()]}; };
+says=()=>{ fs.rmSync(path.join(dir,'reviews'),{recursive:true}); return {findings:[note()]}; };
 const gone=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
 assert.equal(gone.outcome,'incomplete');
-same([gone.record.rounds[0].reviewers,gone.record.findings],[[],[]]);
+assert.equal(gone.record,null);
 const dropped=new RegExp('answer of '+first.name+' was dropped, because the review of '+newer.slice(0,9)+' it was for is gone');
 assert.match(gone.sends[0].body,dropped);
 assert(gone.trace.some(r=>r.outcome==='refused'&&dropped.test(r.reason)));
@@ -898,17 +925,81 @@ assert(gone.trace.some(r=>r.outcome==='refused'&&dropped.test(r.reason)));
     def test_a_mark_made_while_a_review_opens_is_kept(self):
         self.journey(r"""
 says=()=>({findings:[note()]});
-const {record:before}=await review();
+await review();
 const id='1-'+first.name+'-1';
 data[7]=pin(commit('newer',head,{'price.py':"print('a  b')\n"}));
 // change settle runs while the next review is still in git.
-fs.writeFileSync(file('settled'),JSON.stringify(R.addMark(before,id,mark('declined'))));
 const git=command('sh','-c','command -v git');
-fs.writeFileSync(path.join(bin,'git'),'#!/bin/sh\n[ "$1" = merge-tree ] && cp settled '+path.join(dir,'reviews',repo.replace('/','-')+'-7.json')+'\nexec '+git+' "$@"\n',{mode:0o755});
+fs.writeFileSync(path.join(bin,'git'),'#!/bin/sh\n[ "$1" = merge-tree ] && '+kit+' settle 7 '+id+' declined "It is meant to." >/dev/null\nexec '+git+' "$@"\n',{mode:0o755});
 says=()=>({});
 const next=await review();
 assert.equal(next.outcome,'reviewed'); assert.equal(next.record.rounds.length,2);
 assert.equal(next.record.marks[id]?.mark,'declined');
+""")
+
+    def test_a_finding_that_arrives_while_another_is_marked_stops_the_merge(self):
+        self.journey(r"""
+reviewed(7,withFinding());
+const id='1-'+first.name+'-1';
+const [seat]=readRecord(repo,7).rounds[0].reviewers;
+const late=n=>addEntry(repo,7,()=>({type:'answer',round:1,reviewer:seat,findings:[note({serious:true,breaks:'Lost value '+n+'.'})]}));
+// The answer is saved after the mark was checked and before it is saved.
+let checks=0;
+addEntry(repo,7,r=>{ R.addMark(r,id,mark('declined')); if(!checks++) late(0); return {type:'mark',id,mark:mark('declined')}; });
+assert.equal(checks,2,'the mark is checked again');
+await reject('',new RegExp('#7: 1-'+first.name+'-2 is not marked\\. '),[7],'',{change:null});
+// The real command, many at once, while answers keep coming.
+for(let n=1;n<=8;n++) late(n);
+const ids=readRecord(repo,7).findings.slice(1).map(f=>f.id);
+const settles=ids.map(one=>new Promise((resolve,fail)=>require('node:child_process')
+ .execFile(kit,['settle','7',one,'declined','It is meant to.'],{cwd:projectPath},error=>error?fail(error):resolve())));
+let running=true, more=8;
+const all=Promise.all(settles).finally(()=>running=false);
+while(running){ late(++more); await new Promise(resolve=>setTimeout(resolve,5)); }
+await all;
+const after=readRecord(repo,7);
+assert.equal(after.findings.length,more+2);
+same(Object.keys(after.marks).sort(),[id,...ids].sort());
+await reject('',/is not marked/,[7],'',{change:null});
+""")
+
+    def test_a_serious_finding_stays_serious(self):
+        self.journey(r"""
+const risk=serious=>({findings:[note({serious,breaks:'Saving loses the last value.'})]});
+const ids=['1-'+first.name+'-1','1-'+first.name+'-2'];
+says=(name,brief,again)=>({rows:[],...(again?{}:risk(false))});
+assert.equal((await review()).outcome,'incomplete');
+cli('settle','7',ids[0],'follow-up','Fix it next week.');
+says=()=>risk(true);
+const whole=await review();
+same(whole.record.findings.map(f=>[f.id,f.serious]),[[ids[0],false],[ids[1],true]]);
+await reject('',new RegExp('#7: '+ids[1]+' is not marked\\. '),[7],'',{change:null});
+assert.throws(()=>cli('settle','7',ids[1],'follow-up','Fix it next week.'),/serious\. Add --owner/);
+// Marked fixed, and the recheck says it is not, without calling it serious again.
+cli('settle','7',ids[1],'fixed');
+says=(name,brief)=>{ assert(brief.includes(ids[1]+': price.py:1 Saving loses the last value. (serious)')); return {findings:[note({key:ids[1],breaks:'It still does.'})]}; };
+const recheck=await review();
+same(recheck.record.findings.slice(2).map(f=>[f.breaks,f.serious]),[['It still does.',true]]);
+await reject('',/2-.*-1 is not marked/,[7],'',{change:null});
+""")
+
+    def test_the_brief_says_which_lines_the_pr_claims(self):
+        self.journey(r"""
+const whole=await review();
+assert.doesNotMatch(whole.agents[0].brief,/claim/);
+same(whole.trace.find(r=>r.outcome==='recorded').covers,[]);
+data[7].body+='\r\nCovers: 2\r\n';
+fs.rmSync(path.join(dir,'reviews'),{recursive:true});
+says=()=>({findings:[note()]});
+const part=await review();
+const shows=brief=>{ for(const text of ['line-1: 1. Keep spaces','line-2: 2. Include','exclusion-1: No renames.','covers approved line-2.','a claim, not a fact','not a reason to set fits to false','Every exclusion applies in full'])assert(brief.includes(text),text); };
+shows(part.agents[0].brief);
+assert.match(part.agents[0].brief,/one for every key above, saying what you checked\. Skip none/);
+same(part.trace.find(r=>r.outcome==='recorded').covers,[2]);
+cli('settle','7','1-'+first.name+'-1','fixed');
+says=()=>({});
+shows((await review()).agents[0].brief);
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
 """)
 
     def test_a_reviewer_that_skips_a_line_has_not_finished(self):
@@ -1117,6 +1208,87 @@ const whole=R.addReview(half,1,done(a),[found,slow]);
 same(whole.findings.map(f=>[f.id,f.breaks]),[['1-astra-1',found.breaks],['1-astra-2',slow.breaks]]);
 same(whole.rounds[0].reviewers.map(x=>[x.skipped,x.fits,x.fitsReason]),[[[],false,'It drops line 2.']]);
 same(R.addReview(whole,1,done(a,{skipped:['line-1']}),[]),whole,'a later answer never undoes a finished one');
+""")
+
+    def test_a_repeat_never_lowers_a_serious_finding(self):
+        self.pure(r"""
+const start=R.newRound(empty,at('a')), risk={...found,serious:true};
+const add=(record,seat,...items)=>R.addReview(record,record.rounds.length,done(seat),items);
+const all=record=>record.findings.map(f=>[f.id,f.serious]);
+let up=R.addMark(add(start,a,found),'1-astra-1',mark('follow-up'));
+up=add(up,a,risk);
+same(all(up),[['1-astra-1',false],['1-astra-2',true]]);
+assert(open(up).includes('1-astra-2 is not marked'),'the earlier mark does not cover it');
+assert.throws(()=>R.addMark(up,'1-astra-2',mark('follow-up')),/Add --owner/);
+same(all(add(up,a,found,risk)),all(up),'both are repeats now');
+const down=add(start,a,risk);
+same(all(add(down,a,found)),[['1-astra-1',true]]);
+same(all(add(down,b,found)),[['1-astra-1',true],['1-nova-1',true]],'nor from another reviewer');
+const later=R.newRound(R.addMark(down,'1-astra-1',mark('fixed','')),at('b'));
+same(all(add(later,b,found,{...found,key:'1-astra-1',breaks:'Not fixed.'},{...found,breaks:'New.'})).slice(1),[['2-nova-1',true],['2-nova-2',true],['2-nova-3',false]]);
+""")
+
+    def test_claimed_lines(self):
+        self.pure(r"""
+const claims=body=>R.claimedLines(body,7);
+same(claims('Closes #1\r\nCovers: 1, 5,7\r\nPlane: A-1'),[1,5,7]);
+for(const body of ['','Covers:','Covers: 8','Covers: 0, 1','Covers: 1, 99','Covers: 1 and 5','Covers: 1, 5.','Covers: 1,,5','Covers: line 1','Covers: 1\nCovers: 2','Covers: 1\nCovers: words','It Covers: 1'])
+ same(claims(body),[],body);
+""")
+
+    def test_writes_at_the_same_time_are_all_kept(self):
+        self.pure(r"""
+const {addEntry,readRecord}=globals.__loadHarnessFile('workflow_clients/land-io.ts');
+const {spawn}=require('node:child_process');
+const count=60;
+const items=Array.from({length:2*count},(_,i)=>({...found,breaks:'Finding '+i+'.'}));
+// One process adds marks or answers, one after another, as soon as `go` exists.
+const worker=`
+const [,harness,kind,from,go]=process.argv, fs=require('node:fs');
+const {addEntry}=require(harness+'/workflow_clients/land-io.ts'), R=require(harness+'/change/review.ts');
+const add={mark:(r,i)=>({type:'mark',id:'1-astra-'+(i+1),mark:${JSON.stringify(mark('declined'))}}),
+ answer:(r,i)=>({type:'answer',round:1,reviewer:{...${JSON.stringify(done(a))},name:'late'+from},findings:[{...${JSON.stringify(found)},breaks:'Late '+i}]})}[kind];
+console.log('ready'); while(!fs.existsSync(go));
+for(let i=Number(from);i<Number(from)+${count};i++) addEntry('${intent.repo}',7,r=>add(r,i));`;
+for(const kinds of [['mark','answer'],['answer','answer'],['mark','mark']]){
+ const go=path.join(tmpRoot,kinds.join('-'));
+ fs.rmSync(path.join(tmpState,'coordinator/reviews'),{recursive:true,force:true});
+ addEntry(intent.repo,7,()=>({type:'round',...at('a')}));
+ addEntry(intent.repo,7,()=>({type:'answer',round:1,reviewer:done(a),findings:items}));
+ const running=kinds.map((kind,i)=>{
+  const child=spawn(process.execPath,['-e',worker,harnessDir,kind,String(i*count),go],{stdio:['ignore','pipe','inherit']});
+  return {ready:new Promise(resolve=>child.stdout.once('data',resolve)),ended:new Promise(resolve=>child.on('close',resolve))};
+ });
+ await Promise.all(running.map(x=>x.ready)); fs.writeFileSync(go,'');
+ same(await Promise.all(running.map(x=>x.ended)),[0,0]);
+ const record=readRecord(intent.repo,7);
+ const of=kind=>kinds.filter(x=>x===kind).length*count;
+ same([Object.keys(record.marks).length,record.findings.length-items.length],[of('mark'),of('answer')],kinds.join(' and '));
+}
+""")
+
+    def test_a_record_that_cannot_be_read_is_an_error(self):
+        self.pure(r"""
+const {addEntry,readRecord,actionLines}=globals.__loadHarnessFile('workflow_clients/land-io.ts');
+const reviews=path.join(tmpState,'coordinator/reviews'), dir=path.join(reviews,'cartwmic-scratch-7');
+same([readRecord(intent.repo,7),actionLines()],[null,[]]);
+addEntry(intent.repo,7,()=>({type:'round',...at('a')}));
+addEntry(intent.repo,7,()=>({type:'answer',round:1,reviewer:done(a),findings:[found]}));
+addEntry(intent.repo,7,()=>({type:'mark',id:'1-astra-1',mark:mark('fixed','')}));
+// A fix marked after a round opened was not part of what that round read.
+addEntry(intent.repo,7,()=>({type:'round',...at('b')}));
+addEntry(intent.repo,7,()=>({type:'mark',id:'1-astra-1',mark:mark('fixed','')}));
+const record=readRecord(intent.repo,7);
+same([record.rounds.length,record.marks['1-astra-1'].round],[2,2]);
+// A stored mark counts even when a later rule would refuse it, so the rest stays readable.
+addEntry(intent.repo,7,()=>({type:'mark',id:'1-astra-1',mark:mark('declined','')}));
+assert(open(readRecord(intent.repo,7),'b').includes('1-astra-1 is declined without a reason'));
+fs.renameSync(path.join(dir,'2.json'),path.join(dir,'kept'));
+assert.throws(()=>readRecord(intent.repo,7),/2\.json cannot be read: ENOENT/,'a missing entry');
+fs.writeFileSync(path.join(dir,'2.json'),'{"type":');
+assert.throws(()=>readRecord(intent.repo,7),/2\.json cannot be read/,'half an entry');
+fs.rmSync(path.join(tmpState,'coordinator'),{recursive:true}); fs.writeFileSync(path.join(tmpState,'coordinator'),'');
+assert.throws(()=>readRecord(intent.repo,7),/ENOTDIR/); assert.throws(()=>actionLines(),/ENOTDIR/);
 """)
 
     def test_owner_questions_name_the_exact_risk(self):

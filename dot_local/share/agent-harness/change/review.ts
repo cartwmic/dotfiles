@@ -1,5 +1,5 @@
 // The review record: who reviewed which head, what they found and what the lead did about it.
-// Pure. workflow_clients/land-io.ts stores it and CONTRACT.md describes it.
+// It is stored as entries, and `replay` adds them up. Pure. workflow_clients/land-io.ts stores them and CONTRACT.md describes them.
 import type { Intent } from "./intent.ts";
 
 export type Marking = "fixed" | "declined" | "follow-up";
@@ -19,6 +19,22 @@ export type ReviewRecord = {
   repo: string; pr: number; rounds: Round[]; findings: Finding[]; marks: Record<string, Mark>;
 };
 export type Seat = { name: string; model: string };
+type Found = Omit<Finding, "id" | "round" | "reviewer">;
+export type Entry =
+  | { type: "round"; head: string; fork: string; intent: string; run: string }
+  | { type: "answer"; round: number; reviewer: Reviewed; findings: Found[] }
+  | { type: "mark"; id: string; mark: Omit<Mark, "round"> };
+
+// The entries were checked when they were added, so none is checked again and a later rule cannot make an old record unreadable.
+export function replay(repo: string, pr: number, entries: Entry[]): ReviewRecord {
+  let record: ReviewRecord = { repo, pr, rounds: [], findings: [], marks: {} };
+  for (const entry of entries) {
+    if (entry.type === "round") record = openRound(record, entry);
+    else if (entry.type === "answer") record = addReview(record, entry.round, entry.reviewer, entry.findings);
+    else record = putMark(record, entry.id, entry.mark);
+  }
+  return record;
+}
 
 // `principles` is the text of the design principles. Each numbered heading is one key.
 export function lineKeys(intent: Intent, principles: string): string[] {
@@ -35,6 +51,14 @@ export function finished(round: Round, seat: Seat): Reviewed | undefined {
   return round.reviewers.find(item => item.name === seat.name && item.model === seat.model && !item.skipped.length);
 }
 
+// The approved lines a PR's author claims it covers, from one `Covers: 1, 5, 7` line. Anything else is no claim.
+export function claimedLines(body: string, count: number): number[] {
+  const lines = body.split(/\r?\n/).filter(line => line.startsWith("Covers:"));
+  if (lines.length !== 1 || !/^Covers: *\d+( *, *\d+)* *$/.test(lines[0])) return [];
+  const claimed = lines[0].slice("Covers:".length).split(",").map(Number);
+  return claimed.every(line => line >= 1 && line <= count) ? claimed : [];
+}
+
 // The round an answer was asked for. Undefined when the record no longer has it for that head and approved text.
 export function askedRound(record: ReviewRecord | null, number: number, at: { head: string; intent: string }): Round | undefined {
   const round = record?.rounds[number - 1];
@@ -49,11 +73,15 @@ function fixesBetween(record: ReviewRecord, from: number, to: number): Finding[]
   });
 }
 
+function openRound(record: ReviewRecord, { head, fork, intent, run }: Omit<Round, "reviewers">): ReviewRecord {
+  return { ...record, rounds: [...record.rounds, { head, fork, intent, run, reviewers: [] }] };
+}
+
 // Stay in the last round when it is for this head and intent and no fix is waiting for a recheck.
-export function newRound(record: ReviewRecord, at: { head: string; fork: string; intent: string; run: string }): ReviewRecord {
+export function newRound(record: ReviewRecord, at: Omit<Round, "reviewers">): ReviewRecord {
   const last = record.rounds.at(-1);
   if (last?.head === at.head && last.intent === at.intent && !fixesBetween(record, record.rounds.length, Infinity).length) return record;
-  return { ...record, rounds: [...record.rounds, { ...at, reviewers: [] }] };
+  return openRound(record, at);
 }
 
 // What one reviewer still has to read in the last round. `since` is the last round it finished under this
@@ -66,14 +94,18 @@ export function assignment(record: ReviewRecord, seat: Seat): { since?: Round; b
 }
 
 // A reviewer can answer a round more than once. New findings and a "does not fit" add up, and a later
-// answer never undoes a finished one.
-export function addReview(record: ReviewRecord, number: number, result: Reviewed, found: Omit<Finding, "id" | "round" | "reviewer">[]): ReviewRecord {
+// answer never undoes a finished one. Once anyone called a finding serious, a repeat of it is serious too, and
+// so is a finding that names it as not really fixed. A repeat that is newly serious is a finding of its own.
+export function addReview(record: ReviewRecord, number: number, result: Reviewed, found: Found[]): ReviewRecord {
   const round = record.rounds[number - 1];
   const before = round.reviewers.find(item => item.name === result.name);
   const unfit = [before, result].filter(item => item && !item.fits).map(item => item!.fitsReason);
   const entry = { ...(finished(round, result) ?? result), ...(unfit.length ? { fits: false, fitsReason: [...new Set(unfit)].join(" ") } : {}) };
   const mine = record.findings.filter(item => item.round === number && item.reviewer === result.name);
-  const added = found.filter(item => !mine.some(old => old.key === item.key && old.where === item.where && old.breaks === item.breaks));
+  const same = (old: Found, item: Found) => old.key === item.key && old.where === item.where && old.breaks === item.breaks;
+  const added = found
+    .map(item => ({ ...item, serious: item.serious || record.findings.some(old => old.serious && (old.id === item.key || same(old, item))) }))
+    .filter(item => !mine.some(old => same(old, item) && old.serious === item.serious));
   return {
     ...record,
     rounds: record.rounds.with(number - 1, { ...round, reviewers: [...round.reviewers.filter(item => item !== before), entry] }),
@@ -94,7 +126,12 @@ export function addMark(record: ReviewRecord, id: string, mark: Omit<Mark, "roun
   if (finding.serious && !mark.card && mark.mark === "follow-up") {
     throw Error("The reviewer called " + id + " serious. Add --owner to leave it for a follow-up, so the owner sees the risk before the merge");
   }
-  return { ...record, marks: { ...record.marks, [id]: { ...mark, card: mark.card || asked || "", round: record.rounds.length } } };
+  return putMark(record, id, mark);
+}
+
+// The mark belongs to the last round there is when it is stored, so a review that was already open never counts as its recheck.
+function putMark(record: ReviewRecord, id: string, mark: Omit<Mark, "round">): ReviewRecord {
+  return { ...record, marks: { ...record.marks, [id]: { ...mark, card: mark.card || record.marks[id]?.card || "", round: record.rounds.length } } };
 }
 
 // Every reason the review is not complete for this head. What the reviewers thought of the work is not one.

@@ -4,14 +4,14 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { appendAction } from "../../.local/share/agent-harness/change/actionlog.ts";
 import { intentBody } from "../../.local/share/agent-harness/change/intent.ts";
-import { addReview, askedRound, assignment, finished, lineKeys, matchesExecution, newRound, withMark } from "../../.local/share/agent-harness/change/review.ts";
-import type { Finding, Reviewed, ReviewRecord } from "../../.local/share/agent-harness/change/review.ts";
+import { askedRound, assignment, claimedLines, finished, lineKeys, matchesExecution, newRound, withMark } from "../../.local/share/agent-harness/change/review.ts";
+import type { Finding, Reviewed } from "../../.local/share/agent-harness/change/review.ts";
 import { chunks, hunks, unitText } from "../../.local/share/agent-harness/change/units.ts";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { Reviewer } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { agentCheckBin, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { endNoticeOnce, readThreadId, safeWorkflowRow } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
-import { actionLines, landIo, readRecord, saveRecord, sha, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
+import { actionLines, addEntry, landIo, readRecord, sha, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import type { Loaded } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 
 const { workflow, agent } = T3;
@@ -23,7 +23,7 @@ const Answer = Schema.Struct({
   rows: Schema.Array(Schema.Struct({ key: Schema.String, checked: Schema.String })), fits: Schema.Boolean, fitsReason: Schema.String,
 });
 
-function brief(p: Payload, item: Loaded, job: Job, all: string[], principles: string, hints: string[]): string {
+function brief(p: Payload, item: Loaded, job: Job, all: string[], principles: string, hints: string[], covers: number[]): string {
   const git = "git -C " + JSON.stringify(p.projectPath);
   const { lines, exclusions } = item.intent;
   const wrong = "Each finding has: key (the line it breaks, or \"none\"), where (file:line), breaks (one plain sentence a user would understand), " +
@@ -38,8 +38,8 @@ function brief(p: Payload, item: Loaded, job: Job, all: string[], principles: st
     "4. " + fits,
   ] : [
     "This change was reviewed before. Judge only the fixes: this diff" + (job.fixed.length ? " and the findings below, which the author marked fixed." : "."),
-    ...job.fixed.map(finding => finding.id + ": " + finding.where + " " + finding.breaks),
-    "1. findings: a finding that is not really fixed, and anything the fixes break. " + wrong,
+    ...job.fixed.map(finding => finding.id + ": " + finding.where + " " + finding.breaks + (finding.serious ? " (serious)" : "")),
+    "1. findings: a finding that is not really fixed, with its ID as the key, and anything the fixes break. " + wrong,
     "2. rows: one for each finding ID listed here, saying what you checked. Skip none.",
     "3. " + fits,
   ];
@@ -54,6 +54,9 @@ function brief(p: Payload, item: Loaded, job: Job, all: string[], principles: st
     ...lines.map((line, i) => "line-" + (i + 1) + ": " + line),
     ...exclusions.map((line, i) => "exclusion-" + (i + 1) + ": " + line),
     all.filter(key => key.startsWith("principle-")).join(", ") + ": the numbered sections of " + principles,
+    ...(covers.length ? ["", "The author says this PR covers approved " + covers.map(line => "line-" + line).join(", ") + ". This is a claim, not a fact. Judge " +
+      "those lines in full. For any other approved line, check only that the change does not break or contradict it: that this PR does not do it is " +
+      "not a finding and not a reason to set fits to false. Report any change those lines do not explain. Every exclusion applies in full."] : []),
     "", ...asked,
     ...(job.kind === "full" && hints.length ? ["", "Hints from a small model. They may be wrong.", ...hints] : []),
   ].join("\n");
@@ -78,6 +81,13 @@ function logStopped(p: Payload, runId: string | undefined, outcome: string, reas
     // T3 retries an onEnd that throws, so keep the row where it can still be read.
     safeWorkflowRow({ workflow: "review", ...row, action_log_error: String((error as Error).message) });
   }
+}
+
+function saveAnswer(p: Payload, at: { head: string; intent: string }, round: number, reviewer: Reviewed, findings: Omit<Finding, "id" | "round" | "reviewer">[]) {
+  addEntry(p.repo, p.pr, record => {
+    if (!askedRound(record, round, at)) throw Error("The answer of " + reviewer.name + " was dropped, because the review of " + at.head.slice(0, 9) + " it was for is gone");
+    return { type: "answer", round, reviewer, findings };
+  });
 }
 
 workflow("review", {
@@ -119,40 +129,32 @@ workflow("review", {
     const { pins, base } = await io.pinAll([p.pr]);
     const item = await io.load(pins[0], base);
     const all = lineKeys(item.intent, fs.readFileSync(principles, "utf8"));
-    const empty: ReviewRecord = { repo: p.repo, pr: p.pr, rounds: [], findings: [], marks: {} };
+    const covers = claimedLines(item.body, item.intent.lines.length);
     const { reviewers } = loadSeatModels();
     // What a reviewer that last finished `head` has to read. That head is put on the new base first, so a merge
     // of main is not something to review. A reviewer that never finished reads the whole change.
-    const diffs = new Map<string | undefined, { from: string; same: boolean }>();
     const diffSince = async (head?: string) => {
       const from = head ? sha((await io.run("git", ["merge-tree", "--write-tree", head, item.fork], "", "conflict")).split("\n")[0]) : item.fork;
       return { from, same: !await io.git("diff", "--name-only", from, item.head) };
     };
-    for (;;) {
-      // From this read to the save nothing waits, so a mark or an answer that arrives meanwhile is kept.
-      let record = newRound(readRecord(p.repo, p.pr) ?? empty, { head: item.head, fork: item.fork, intent: item.intent.sha256, run: run.id });
-      const round = record.rounds.length;
-      const todo = reviewers.filter(seat => !finished(record.rounds[round - 1], seat)).map(seat => ({ seat, ...assignment(record, seat) }));
-      const unread = todo.find(({ since }) => !diffs.has(since?.head));
-      if (unread) {
-        diffs.set(unread.since?.head, await diffSince(unread.since?.head));
-        continue;
-      }
-      const jobs: Job[] = [];
-      for (const { seat, since, before, fixed } of todo) {
-        const { from, same } = diffs.get(since?.head)!;
-        if (!since && same) throw Error("Nothing to review");
-        if (before && same && !fixed.length) {
-          record = addReview(record, round, { ...before, kind: "unchanged" }, []);
-          log("review", "unchanged", start, { reviewer: seat.name, head: item.head, round, fits: before.fits, reason: "nothing changed since this reviewer last finished" });
-        } else jobs.push({ seat, kind: since ? "fixes" : "full", from, fixed, before });
-      }
-      saveRecord(record);
-      return { item, round, jobs, start, all, reviewers };
+    // The round opens before git runs, so a fix marked from here on waits for the next round.
+    const at = { head: item.head, fork: item.fork, intent: item.intent.sha256, run: run.id };
+    const record = addEntry(p.repo, p.pr, now => newRound(now, at) === now ? null : { type: "round", ...at });
+    const round = record.rounds.length;
+    const jobs: Job[] = [];
+    for (const seat of reviewers.filter(seat => !finished(record.rounds[round - 1], seat))) {
+      const { since, before, fixed } = assignment(record, seat);
+      const { from, same } = await diffSince(since?.head);
+      if (!since && same) throw Error("Nothing to review");
+      if (before && same && !fixed.length) {
+        saveAnswer(p, at, round, { ...before, kind: "unchanged" }, []);
+        log("review", "unchanged", start, { reviewer: seat.name, head: item.head, round, covers, fits: before.fits, reason: "nothing changed since this reviewer last finished" });
+      } else jobs.push({ seat, kind: since ? "fixes" : "full", from, fixed, before });
     }
+    return { item, at, round, jobs, start, all, reviewers, covers };
   });
   if (opened.reason) return yield* end(Date.now(), () => ({ outcome: "refused", summary: opened.reason! }));
-  const { item, round, start, all, reviewers }: { item: Loaded; round: number; start: number; all: string[]; reviewers: Reviewer[] } = opened.value;
+  const { item, at, round, start, all, reviewers, covers }: { item: Loaded; at: { head: string; intent: string }; round: number; start: number; all: string[]; reviewers: Reviewer[]; covers: number[] } = opened.value;
   const jobs: Job[] = opened.value.jobs;
 
   let hints: string[] = [];
@@ -190,7 +192,6 @@ workflow("review", {
     if (model !== seat.model || !matchesExecution(seat.model, executedModel)) throw Error("Another model ran for " + seat.name);
     return executedModel as string;
   };
-  const at = { head: item.head, intent: item.intent.sha256 };
   // What kept each reviewer from finishing, or "".
   const left: string[] = yield* Effect.all(jobs.map(job => Effect.gen(function* () {
     const { seat } = job;
@@ -199,7 +200,7 @@ workflow("review", {
     // Only that there is a row for the key. What it says is never judged.
     const missing = (rows: { key: string }[]) => keys.filter(key => !rows.some(row => row.key === key));
     const answer = yield* agent.try(name, { project: p.project, interactionMode: "plan", model: modelOf(seat),
-      title: "Review " + p.repo + "#" + p.pr + " " + seat.name, brief: brief(p, item, job, all, principles, hints), returns: Answer, timeout: "20 minutes" });
+      title: "Review " + p.repo + "#" + p.pr + " " + seat.name, brief: brief(p, item, job, all, principles, hints, covers), returns: Answer, timeout: "20 minutes" });
     const ran = yield* attempt("check-" + seat.name, "review", () => observed(answer, name, seat));
     if (ran.reason) return ran.reason;
     // T3 continuations inherit the project, the model and plan mode.
@@ -218,12 +219,9 @@ workflow("review", {
         // On shared work the owner answers this on a card. land opens it.
         ...(!fits && item.bar === "personal" ? [{ key: "fits", where: "", breaks: "It does not fit the approved request: " + fitsReason, serious: false }] : []),
       ];
-      // Read and write without a pause, so marks and other reviewers' answers are kept.
-      const record = readRecord(p.repo, p.pr);
-      if (!askedRound(record, round, at)) throw Error("The answer of " + seat.name + " was dropped, because the review of " + item.head.slice(0, 9) + " it was for is gone");
-      saveRecord(addReview(record!, round, { name: seat.name, model: seat.model, executedModel: ran.value,
-        kind: job.kind, covered: keys.filter(key => !skipped.includes(key)), skipped, fits, fitsReason }, found));
-      log("review", skipped.length ? "incomplete" : "recorded", start, { reviewer: seat.name, model: ran.value, head: item.head, round, kind: job.kind, findings: found.length, skipped, fits });
+      saveAnswer(p, at, round, { name: seat.name, model: seat.model, executedModel: ran.value,
+        kind: job.kind, covered: keys.filter(key => !skipped.includes(key)), skipped, fits, fitsReason }, found);
+      log("review", skipped.length ? "incomplete" : "recorded", start, { reviewer: seat.name, model: ran.value, head: item.head, round, kind: job.kind, covers, findings: found.length, skipped, fits });
       return skipped.length ? seat.name + " skipped " + skipped.join(", ") : "";
     });
     return saved.reason ?? saved.value;

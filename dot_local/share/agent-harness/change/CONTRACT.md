@@ -68,11 +68,32 @@ starts the `review` workflow for that exact head.
    keys, and `change review` runs it again. This checks only that there is
    a row for the key, never what the row says. The model that ran comes
    from T3's own record.
-3. The answers go in `coordinator/reviews/<owner>-<repo>-<pr>.json` in the
-   state directory. An answer counts only for the head and approved text it
+3. The record is a folder, `coordinator/reviews/<owner>-<repo>-<pr>/` in the
+   state directory. Each opened round, each answer and each mark is a file of
+   its own, `1.json`, `2.json` and so on, and none is ever overwritten. Two
+   commands that write at once both keep what they wrote. `readRecord` adds
+   the entries up to `rounds`, `findings` and `marks`. A missing or damaged
+   entry, or a folder that cannot be read, is an error and stops `land`.
+   An answer counts only for the head and approved text it
    was asked about. If the record no longer has that round, the answer is
    dropped, and the log and the notice say so. The end notice says how many
    findings are left to mark.
+
+A finding stays serious once any reviewer called it serious. A repeat of it
+counts as serious, and so does a recheck's finding that it is not really
+fixed. If a repeat is the first to call it serious, it is a finding of its
+own that needs its own mark.
+
+A PR that covers only some of the approved lines can say so in its body, on
+one line of its own: `Covers: 1, 5, 7`. The brief shows this to the reviewers
+as the author's claim. They still see every line and give a row for every key,
+and every exclusion applies, but another line that this PR does not do is not
+a finding. A line in any other form, a number that is not an approved line, or
+two such lines count as no claim. The claim changes nothing in what `land`
+requires, and the review's log rows show it as `covers`. Do not change it
+after the review: `change review` on the same commit does not read the change
+again, so a line that was missed needs a new PR. The PR that closes out a
+card must account for every line no PR has covered. No code checks that.
 
 `change settle 42` lists the findings. Mark each one with
 `change settle 42 <finding-id> fixed`, or with `declined "<reason>"` or
@@ -214,8 +235,9 @@ alone gives no merge receipt.
 
 `action=serious-declined` is one serious finding the lead declined on a PR
 that merged. It has `pr`, `head` (the PR's own head), `reviewer`,
-`finding` (the id `change settle` shows), `text` and `reason`. Count these
-rows to see how many declined risks turned out to be real.
+`finding` (the id `change settle` shows), `text` and `reason`. The rows
+count serious findings that were declined, not risks that turned out real.
+To find those, compare the rows with defects found later in the same code.
 
 Investigate any readback mismatch or missed seeded fault immediately.
 Change course if the receipts average more than two attempts per merge

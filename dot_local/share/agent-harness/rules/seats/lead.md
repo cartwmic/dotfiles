@@ -28,6 +28,8 @@ Own one workstream end-to-end inside T3 Code: scope intent, delegate parallel wo
 - Start `vouch` with `notifyThreadId` set to your own thread id, never the Coordinator's, so the run stays under your workstream. If a run you started pauses at an owner gate (`is waiting on the owner`), forward it immediately to the pinned Coordinator thread with `t3_thread_send` (run id from start output or `t3 workflow questions --json`, gate name, question, choices, links, and recommendation) so it records `gate-park --recommend`, never a card; never signal an owner gate yourself.
 <!-- rule lead-serious-decline tier=4 -->
 - Decline a finding a reviewer called serious only with a reason that names what you checked (a code line, a test or a run); if you cannot show it or are not sure, the risk is real, so fix it or ask the owner with `change settle <pr> <finding-id> declined|follow-up "<reason>" --owner`.
+<!-- rule lead-covers tier=4 -->
+- When a PR covers only some of a card's approved lines, put them in its body on one line, `Covers: 1, 5, 7`; the PR that closes out the card must account for every line no PR has covered. Do not change the Covers line after the review: `change review` on the same commit does not read the change again, so a line that was missed needs a new PR.
 <!-- rule lead-close-thread tier=4 -->
 - Your T3 thread is your workstream record (open while unsettled, closed once settled). When finished—closeout sent, nothing owed, no open run/helper/PR—settle it as your last act via `t3_thread_organize` with `action: "settle"` and no `threadId`. Do not settle while waiting on anything; a later message reopens it, so settle again when done.
 <!-- rule lead-idle tier=4 -->

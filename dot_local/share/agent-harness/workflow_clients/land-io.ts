@@ -4,9 +4,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { authorize, verifyIntent } from "../change/intent.ts";
 import type { RecordFile } from "../change/intent.ts";
-import type { ReviewRecord } from "../change/review.ts";
+import { replay } from "../change/review.ts";
+import type { Entry, ReviewRecord } from "../change/review.ts";
 import { loadBars, normalizeRemote, resolveBarWithPaths } from "../seats/load-bars.ts";
 
 export type Pin = { pr: number; head: string; title: string; body: string };
@@ -17,28 +19,62 @@ function stateDir(): string {
   return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "coordinator");
 }
 
-// The change action log. No file yet means no lines.
-export function actionLines(): string[] {
-  const file = path.join(stateDir(), "actions.jsonl");
-  return fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n") : [];
+// Only a file or folder that is not there is empty. Anything else that stops a read is an error.
+function unlessMissing<T>(read: () => T, empty: T): T {
+  try { return read(); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return empty;
+    throw error;
+  }
 }
 
-function recordFile(repo: string, pr: number): string {
+// The change action log.
+export function actionLines(): string[] {
+  return unlessMissing(() => fs.readFileSync(path.join(stateDir(), "actions.jsonl"), "utf8").split("\n"), []);
+}
+
+// One folder per PR, one file per entry: 1.json, 2.json and so on.
+function recordDir(repo: string, pr: number): string {
   if (!/^[\w-]+\/[\w.-]+$/.test(repo) || !Number.isSafeInteger(pr) || pr <= 0) throw Error("Expected owner/repo and a PR number");
-  return path.join(stateDir(), "reviews", repo.replace("/", "-") + "-" + pr + ".json");
+  return path.join(stateDir(), "reviews", repo.replace("/", "-") + "-" + pr);
+}
+
+// A gap in the numbers is an error too.
+function readEntries(dir: string): Entry[] {
+  const names = unlessMissing(() => fs.readdirSync(dir), []).filter(name => /^\d+\.json$/.test(name));
+  return names.map((_, i) => {
+    const file = path.join(dir, i + 1 + ".json");
+    try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch (error) {
+      throw Error("The review record " + file + " cannot be read: " + (error as Error).message);
+    }
+  });
 }
 
 export function readRecord(repo: string, pr: number): ReviewRecord | null {
-  const file = recordFile(repo, pr);
-  return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null;
+  const entries = readEntries(recordDir(repo, pr));
+  return entries.length ? replay(repo, pr, entries) : null;
 }
 
-export function saveRecord(record: ReviewRecord): void {
-  const file = recordFile(record.repo, record.pr);
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const temporary = file + "." + process.pid;
-  fs.writeFileSync(temporary, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
-  fs.renameSync(temporary, file);
+// Add one entry and return the record up to it. `next` checks the record and gives the entry, or null for none.
+// Nothing is ever overwritten: a link fails when its number is taken, and `next` then sees the entry that came first.
+// An entry is complete before its link exists, so no reader sees half of one.
+export function addEntry(repo: string, pr: number, next: (record: ReviewRecord) => Entry | null): ReviewRecord {
+  const dir = recordDir(repo, pr);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const temporary = path.join(dir, "." + randomUUID());
+  try {
+    for (;;) {
+      const entries = readEntries(dir);
+      const record = replay(repo, pr, entries);
+      const entry = next(record);
+      if (!entry) return record;
+      fs.writeFileSync(temporary, JSON.stringify(entry) + "\n", { mode: 0o600 });
+      try { fs.linkSync(temporary, path.join(dir, entries.length + 1 + ".json")); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+        throw error;
+      }
+      return replay(repo, pr, [...entries, entry]);
+    }
+  } finally { fs.rmSync(temporary, { force: true }); }
 }
 
 export function sha(text: string): string {
