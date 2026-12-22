@@ -151,6 +151,46 @@ class Skips(unittest.TestCase):
             self.assertNotIn("NO TEST RAN", K.test_line("here", 0, ran), ran)
 
 
+class LastLine(unittest.TestCase):
+    """The last line of a run that kgate ended itself. NEVER RAN is a promise that the test did not start; in doubt it is NO RESULT."""
+
+    def test_the_words(self):
+        self.assertEqual(K.no_result("no place\nmore", False), "NEVER RAN (neither a pass nor a fail): no place")
+        self.assertEqual(K.no_result("interrupted (SIGTERM)", True), "NO RESULT (neither a pass nor a fail): interrupted (SIGTERM)")
+
+    def test_a_lost_answer_does_not_say_when_the_test_ended(self):
+        """The test can have finished: only its answer is missing."""
+        self.assertEqual(K.no_result("lost the pod before CMD finished (kubectl exit 255)", True, True),
+                         "NO RESULT (neither a pass nor a fail): no result came back from the pod, and how far the test got is not known")
+
+    def test_from_the_hand_over_on_it_never_says_never_ran(self):
+        """The mark is set before the connection opens, and it stays when a second pod is asked for and never comes."""
+        class Broken:
+            def exec_script(self, _):
+                at_hand_over.append(job.given)
+                raise OSError("no process")
+        at_hand_over, job = [], K.TestJob.__new__(K.TestJob)
+        job.id, job.cluster = "kgate-1-1", Broken()
+        self.assertFalse(job.given)
+        with self.assertRaises(OSError):
+            job.execute(b"")
+        self.assertEqual((at_hand_over, job.given), ([True], True))
+        self.assertTrue(K.no_result("quota not available within 3s", job.given, job.lost).startswith("NO RESULT"))
+
+    def test_only_a_job_that_ended_as_lost_is_marked_lost(self):
+        class Ends(K.Job):
+            def run(self):
+                raise self.error
+        class Tried(K.TestJob, Ends):
+            pass
+        for error, lost in ((K.Lost("lost the pod before CMD finished"), True), (K.Unavailable("evicted: disk"), False)):
+            job = Tried.__new__(Tried)
+            job.error = error
+            with self.assertRaises(K.Unavailable) as got:
+                job.run()
+            self.assertEqual((job.lost, got.exception), (lost, error))
+
+
 class Below(unittest.TestCase):
     def test_every_process_under_one(self):
         self.assertEqual(K.below(10, [(11, 10), (12, 11), (13, 12), (20, 1), (21, 20), (10, 1)]), {11, 12, 13})
@@ -317,6 +357,17 @@ class Command(unittest.TestCase):
         self.assertEqual(out, "")
         self.assertEqual(self.here(), [], "nothing falls back to this computer")
 
+    def test_a_test_stopped_here_that_gets_no_place_does_not_say_never_ran(self):
+        """It ran here in part before it was moved, so NEVER RAN would be false."""
+        self.limit = 2
+        (self.fake / "quota-full").write_text("12")
+        code, out, err = self.ask("tests/slow/test_s.py", "C.test_slow", FAKE_QUOTA_CPU="12")
+        self.assertEqual((code, out), (69, ""), err)
+        self.assertIn("not done after 2 s here, so it was stopped", err)
+        self.assertRegex(self.last(err), r"^kgate: NO RESULT \(neither a pass nor a fail\): quota not available ")
+        self.assertNotIn("NEVER RAN", err)
+        self.assertNothingLeft()
+
     def test_without_cluster_settings_it_runs_here_with_no_limit(self):
         (self.repo / "kgate.toml").unlink()
         self.limit = -1   # the time is up before it starts
@@ -355,7 +406,8 @@ class Command(unittest.TestCase):
         code, _, err = self.ask("tests/x y/test_a.py", FAKE_DIE="1")
         self.assertEqual((code, self.last(err)[:len(last)]), (69, last), err)
         self.assertNotIn("kgate: ran ", err)
-        self.assertIsNone(self.records()[-1]["skipped"])
+        self.assertNotIn("before", self.last(err), "the test can have finished: only its answer is missing")
+        self.assertEqual((self.records()[-1]["skipped"], self.records()[-1]["reason"][:34]), (None, "lost the pod before CMD finished ("), "the record keeps the words other tools read")
         write(self.repo, {"tests/hold/test_h.py": "import signal, unittest\nclass C(unittest.TestCase):\n    def test_hold(self):\n        signal.alarm(60)\n        signal.pause()\n"})
         proc = self.kgate_popen("test", "tests/hold", env={"KGATE_OUT": ""})
         self.addCleanup(lambda: (proc.poll() is None and os.killpg(proc.pid, 9), proc.wait(), proc.stdout.close()))

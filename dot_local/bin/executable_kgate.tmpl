@@ -3429,8 +3429,11 @@ def take_turn(over, say):
     return lock
 
 
-def no_result(reason, given):
-    """The last line of a `kgate test` that kgate itself ended: it is neither a pass nor a fail. NEVER RAN only when neither this computer nor a pod was given the test."""
+def no_result(reason, given, lost=False):
+    """The last line of a `kgate test` that kgate itself ended: it is neither a pass nor a fail. NEVER RAN only when kgate had not begun to start the test here or to hand it to a pod.
+    From that moment on it is NO RESULT, also when the start or the hand-over failed: the test may have run. `lost`: the pod's answer did not arrive, so how far the test got is not known."""
+    if given and lost:
+        reason = "no result came back from the pod, and how far the test got is not known"
     return "%s (neither a pass nor a fail): %s" % ("NO RESULT" if given else "NEVER RAN", reason.splitlines()[0])
 
 
@@ -3456,7 +3459,7 @@ def run_here(cmd, deadline, show, say):
 def test_main(args):
     """kgate test. (exit code, None) when the answer is from this computer, (None, the arguments of a kgate job) when the test goes to the cluster."""
     t0, deadline, rec = time.time(), time.monotonic() + TEST_LIMIT_S, {}
-    TestJob.ask = "test-%d-%d" % (t0, os.getpid())
+    TestJob.ask, TestJob.given = "test-%d-%d" % (t0, os.getpid()), False
 
     def say(text):
         print("kgate: " + text, file=sys.stderr, flush=True)
@@ -3501,6 +3504,7 @@ def test_main(args):
     if code is None:
         say(("not done after %d s here, so it was stopped" if started else "no turn here after %d s, so it did not start") % TEST_LIMIT_S + "; it runs on the cluster now, and only that result counts")
         done("moved", None)
+        TestJob.given = started   # a test that was stopped here has run in part, whatever becomes of its cluster job
         return None, away
     sys.stdout.buffer.write(b"".join(held))
     sys.stdout.buffer.flush()
@@ -3513,11 +3517,19 @@ class TestJob(Job):
     """The cluster job of a `kgate test`: stdout has the test's own output, and every line of kgate (its notes and the pod side's markers) goes to stderr."""
     ask = None    # the id of the `kgate test` that made it
     part = b""    # the end of the output so far, when it is not a whole line
-    given = False   # a pod may have been given the test: set before it is, and never cleared
+    given = False   # the test may have started, here or in a pod: set before that, and never cleared
+    lost = False    # the job ended because the pod's answer did not arrive
 
     def execute(self, tar_bytes):
         self.given = True
         return super().execute(tar_bytes)
+
+    def run(self):
+        try:
+            return super().run()
+        except Lost:
+            self.lost = True
+            raise
 
     def _put(self, data):
         self.log.write(data)
@@ -3549,7 +3561,7 @@ class TestJob(Job):
         text = read_text(self.logpath)[-TEST_TAIL:]
         self.rec.update(test=self.ask, skipped=None if reason else skipped_tests(text))
         super().finish(code, reason)
-        self.note(no_result(reason, self.given) if reason else test_line("on the cluster", code, text))
+        self.note(no_result(reason, self.given, self.lost) if reason else test_line("on the cluster", code, text))
 
 
 AGENTS_SLICE = "/sys/fs/cgroup/user.slice/user-%d.slice/user@%d.service/app.slice/app-t3code.slice"   # the group every agent session of this computer is in

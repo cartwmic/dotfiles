@@ -57,7 +57,7 @@ Where it runs:
 - **Everything else runs on the cluster from the start**, with the repo's `kgate.toml` and the same queue, record and exit codes as `kgate -- CMD`. A JavaScript test in a folder with a `package-lock.json` gets `npm ci` first, since `node_modules` is not sent.
 - **A repo with no `kgate.toml` runs all of it here**, one at a time through the same lock, with no limit.
 - **A full cluster means waiting**, and it says so. If the job never gets a place the last line starts `kgate: NEVER RAN`. Nothing falls back to this computer.
-- **A run that kgate ended itself is no result.** Stopped, a lost connection, a wrong tool version: once the test was handed over, here or to a pod, the last line starts `kgate: NO RESULT`.
+- **A run that kgate ended itself is neither a pass nor a fail**, and the last line says which of two it was. `kgate: NEVER RAN`: kgate had not begun to start the test here or to hand it to a pod. `kgate: NO RESULT`: it had, so the test may have run, in part or whole. That covers a stop, a lost connection and a wrong tool version, and also a named test that was stopped here after its minute and then got no place on the cluster. In doubt it is NO RESULT.
 
 What it prints: stdout is the test's own output and the exit code is the test's own. kgate's own lines go to stderr and start with `kgate`. The last one is, for example, `kgate: ran here, exit 0, 2 skipped` or `kgate: ran on the cluster, exit 1, skips unknown` (the runner printed no summary that could be read). node and vitest exit 0 when a name matches no test; then the last line adds `NO TEST RAN: check the name`.
 
