@@ -750,6 +750,16 @@ class Journeys(unittest.TestCase):
         self.assertFalse(api_in_html["resolved"])
         self.assertNotIn("resolve", self.kinds)
 
+    def test_without_a_host_setting_the_receipt_names_the_host_gh_picked(self):
+        """`gh` uses its only login when GH_HOST is unset. That can be an Enterprise host."""
+        link = URL.replace("github.com", "enterprise.test")
+        done = self.invoke(*BODY, *THREAD, "--resolve", GH_HOST="", RECEIPT_URL=link)
+        self.assertEqual((done["posted_url"], done["verified"], done["resolved"]), (link, True, True))
+        self.assertTrue(self.invoke(*BODY, GH_HOST="", CASE="fallback")["verified"])
+        for bad in (link.replace("/7", "/8"), link.replace("enterprise.test", "api.enterprise.test"), link.replace("https", "ftp")):
+            self.assertEqual(self.invoke(*BODY, *THREAD, "--resolve", GH_HOST="", RECEIPT_URL=bad, code=3)["error_code"], "invalid-receipt")
+        self.invoke(*BODY, GH_HOST="github.com", RECEIPT_URL=link, code=3)
+
     def test_extra_text_in_the_host_setting_never_reaches_the_log(self):
         for host in ("user:planted-words@github.com", "github.com;planted-words"):
             result = self.invoke(*BODY, GH_HOST=host, code=3)

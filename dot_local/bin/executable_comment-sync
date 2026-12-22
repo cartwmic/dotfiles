@@ -356,7 +356,7 @@ def pr_comments(ref, login=None):
 THREADS_QUERY = """query($owner: String!, $name: String!, $pr: Int!, $endCursor: String) {
   repository(owner: $owner, name: $name) { pullRequest(number: $pr) { reviewThreads(first: 100, after: $endCursor) {
     pageInfo { hasNextPage endCursor }
-    nodes { isResolved comments(first: 1) { nodes { databaseId createdAt body author { login } } } } } } } }"""
+    nodes { isResolved comments(first: 1) { nodes { fullDatabaseId createdAt body author { login } } } } } } } }"""
 
 
 def open_threads(ref, login):
@@ -367,7 +367,7 @@ def open_threads(ref, login):
         try:
             for thread in page["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]:
                 first = thread["comments"]["nodes"][0]
-                comment = {"id": first["databaseId"], "user": first["author"], "body": first["body"], "created_at": first["createdAt"]}
+                comment = {"id": first["fullDatabaseId"], "user": first["author"], "body": first["body"], "created_at": first["createdAt"]}
                 item = pr_comment("review", comment)  # None for an agent's own note
                 if item and not thread["isResolved"] and is_from(comment, login):
                     found.append(item)

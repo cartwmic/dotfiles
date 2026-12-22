@@ -363,7 +363,7 @@ class CommentSyncTests(GitHubData, unittest.TestCase):
 
     def test_from_lists_only_that_persons_comments_and_their_open_threads(self):
         def thread(cid, login, body="why this?", resolved=False):
-            return {"isResolved": resolved, "comments": {"nodes": [{"databaseId": cid, "createdAt": CREATED, "body": body, "author": login and {"login": login}}]}}
+            return {"isResolved": resolved, "comments": {"nodes": [{"databaseId": None, "fullDatabaseId": cid, "createdAt": CREATED, "body": body, "author": login and {"login": login}}]}}
 
         def answer(comments, threads, reviews=()):
             self.gh_data.write_text(json.dumps({
@@ -393,7 +393,7 @@ class CommentSyncTests(GitHubData, unittest.TestCase):
         words = "planted words"
         self.assertEqual(self.run_script("check", "--pr", PR, "--from", words).returncode, 0)
         self.assertEqual(self.log_rows()[-1]["from"], "(invalid)")
-        for bad in (thread("planted words", "octo"), thread(26, "octo") | {"comments": {"nodes": [{"databaseId": 26, "createdAt": words, "body": "why?", "author": {"login": "octo"}}]}}):
+        for bad in (thread("planted words", "octo"), thread(26, "octo") | {"comments": {"nodes": [{"fullDatabaseId": 26, "createdAt": words, "body": "why?", "author": {"login": "octo"}}]}}):
             answer([], [bad])
             self.assertEqual(self.run_script("check", "--pr", PR, "--from", "octo").returncode, 3, "a thread without a usable id and time never passes")
         self.assertNotIn("planted", self.log.read_text() + self.state.read_text())
@@ -403,7 +403,7 @@ class CommentSyncTests(GitHubData, unittest.TestCase):
 
     def test_from_skips_an_agents_note_but_never_a_persons_reply_under_it(self):
         note = gh_comment(30, "octo", "> [!NOTE]\n> 🤖 Agent-assisted reply for @octo\n\nWhy is this here?")
-        thread = {"databaseId": 30, "createdAt": CREATED, "body": note["body"], "author": {"login": "octo"}}
+        thread = {"fullDatabaseId": "30", "createdAt": CREATED, "body": note["body"], "author": {"login": "octo"}}
 
         def check(*replies, resolved=False):
             self.gh_data.write_text(json.dumps({

@@ -35,7 +35,7 @@ The helper runs `public-text-check` on the assembled comment, posts once
 and verifies the stored ID, URL and body. Request `--resolve` only on a
 bot's thread. If a person or unknown author is already in it, the helper
 refuses before posting: get approval as above, then send the reply without
-`--resolve`. After a verified post, the helper re-reads all participants,
+`--resolve`. With `--resolve`, the helper re-reads all participants after the post,
 paging past 20 replies. It resolves only bot threads where each reply came
 from a bot or the owner. Leave threads with human or unknown participants open.
 

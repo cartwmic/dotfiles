@@ -464,13 +464,15 @@ def host_and_port(parsed):
 
 
 def parse_receipt(url, host=None):
-    """Return a receipt URL's parts, its host and the host GitHub should answer from, or None if either is unusable."""
+    """Return a receipt URL's parts, its host and the host GitHub should answer from, or None if either is unusable.
+
+    Without GH_HOST, `gh` picks the host: the only one it is logged in to, which can be an Enterprise host. The receipt then names it."""
     if not isinstance(url, str) or re.search("[^!-~]|[?]", url):  # urlparse drops spaces and line breaks, the log would keep them
         return None
-    raw_host = host if host is not None else (os.getenv("GH_HOST") or "github.com")
     try:
         parsed = urlparse(url)
         receipt_host = host_and_port(parsed)
+        raw_host = host if host is not None else (os.getenv("GH_HOST") or receipt_host.removeprefix("api."))
         expected_host = host_and_port(urlparse(raw_host if "://" in raw_host else "https://" + raw_host))
     except ValueError:
         return None

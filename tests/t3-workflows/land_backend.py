@@ -97,7 +97,7 @@ if args[0] == "api":
         emit(False)
     if args[1] == "--paginate":
         if args[-1] == "graphql":
-            nodes = [{"isResolved": False, "comments": {"nodes": [{"databaseId": n, "createdAt": "2026-01-01T00:00:00Z", "body": "why?", "author": {"login": login}}]}}
+            nodes = [{"isResolved": False, "comments": {"nodes": [{"fullDatabaseId": n, "createdAt": "2026-01-01T00:00:00Z", "body": "why?", "author": {"login": login}}]}}
                      for n, login in enumerate(data.get("threads", []) + (data.get("integrationThreads", []) if "pr=9" in args else []))]
             if data["fault"] == "threads-unreadable":
                 emit({"data": {"repository": None}})
