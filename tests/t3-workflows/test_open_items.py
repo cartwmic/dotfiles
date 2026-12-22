@@ -17,6 +17,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 SUPPORT = REPO / "tests/support"
@@ -718,6 +719,23 @@ class Measures(unittest.TestCase):
             self.assertEqual(r.returncode, 64, (args, r.stderr))
         self.assertEqual(self.log_rows()[-1]["outcome"], "usage-error")
 
+
+
+class BrokenOnPurpose(unittest.TestCase):
+    def test_each_broken_rule_of_a_queued_notice_fails_the_test_that_guards_it(self):
+        """The broken copy is a file of its own. A's question must end at its queued notice, and B's must not end at the watchdog's row."""
+        for rule, text, wrong in (
+            ("a queued notice ends no run", '"notify-skipped", "relay-queued-timeout")', '"notify-skipped")'),
+            ("a row of the watchdog ends a run", ' and row.get("loggedBy") != "watchdog"', ""),
+        ):
+            with self.subTest(rule), tempfile.TemporaryDirectory() as d:
+                source = OPEN_ITEMS.read_text()
+                self.assertEqual(source.count(text), 1, "the text of this rule moved: update this test")
+                copy = Path(d) / "open-items"
+                copy.write_text(source.replace(text, wrong))
+                with mock.patch.object(sys.modules[__name__], "OPEN_ITEMS", copy), self.assertRaises(AssertionError) as failed:
+                    Measures("test_baseline_ends_a_run_at_its_queued_notice_and_not_when_the_watchdog_settles_it").debug()
+                self.assertIn("A's question ended with A; B's stays open", str(failed.exception))
 
 
 class Fold(OpenItems):

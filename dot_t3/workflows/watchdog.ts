@@ -286,6 +286,7 @@ workflow(
           orphanSubagents: found.orphanSubagents,
           stewardFaults: found.stewardFaults,
           ...measures,
+          relayUnreadable: found.relayUnreadable,
           threads: found.threadsInfo,
           stewards: found.stewardsInfo,
           quiet: found.quietInfo || "ok",

@@ -6,12 +6,15 @@ A reply that comes later is settled by the watchdog's later check (watchdog-scan
 """
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from harness_lib import WATCHDOG_END, WATCHDOG_SETUP, run_harness  # noqa: E402
+import harness_lib  # noqa: E402
+from harness_lib import PRELUDE, REPO, WATCHDOG_END, WATCHDOG_SETUP, run_harness  # noqa: E402
 
 SETUP = WATCHDOG_SETUP + r"""
 reset();
@@ -217,9 +220,26 @@ await scan();
 same(rows().length, before, 'no reply yet: both stay open');
 relayRuns([RELAY, reply({nonce: asked})], [RELAY, reply({nonce: ended}), true]);
 await scan();
-same(rows().slice(before).map(r => [r.outcome, r.nonce, r.run, r['ask'], r.runOutcome, r.loggedBy, r.waitMs >= 200 && r.waitMs < 60_000]),
-     [['relay-confirmed', asked, 'r1', 'approve-x', undefined, 'watchdog', true], ['run-end-notified', ended, 'r1', undefined, 'completed', 'watchdog', true]], 'both settled');
+const settled = rows().slice(before);
+same(settled.length, 2, 'one row for each');
+const about = (n) => settled.filter(r => r.nonce === n).map(r => [r.outcome, r.run, r['ask'], r.runOutcome, r.loggedBy, r.waitMs >= 200 && r.waitMs < 60_000]);
+same([about(asked), about(ended)], [[['relay-confirmed', 'r1', 'approve-x', undefined, 'watchdog', true]], [['run-end-notified', 'r1', undefined, 'completed', 'watchdog', true]]], 'both settled');
 """)
+
+
+OUTAGE = r"""
+const failedRead = (nonce) => ({...queued(nonce, 0, RUN_END), outcome: 'relay-read-error', loggedBy: 'watchdog'});
+// One scan that cannot read the replies. Its scan row and cards: [the row's mark, a reason in the details, cards, lost notices]; then the new failed reads of each notice.
+const outage = async (nonces) => {
+  process.env.WATCHDOG_T3_DB = path.join(tmpRoot, 'no-such.sqlite');
+  asks.length = 0;
+  const before = logRows().length;
+  const row = await scan();
+  const fresh = logRows().slice(before).filter(r => r.outcome === 'relay-read-error');
+  return [[row.relayUnreadable === true, /cannot read the relay's replies: \S/.test(row.detail), asks.filter(a => a.opts.title.includes('1 crashed run')).length, row.notifyFailures],
+    nonces.map(n => fresh.filter(r => r.nonce === n).length)];
+};
+"""
 
 
 class FailedRead(unittest.TestCase):
@@ -237,24 +257,32 @@ await scan();
 same(settling().map(r => r.outcome), ['relay-read-error', 'run-end-notified'], 'the next scan reads again and clears it');
 """)
 
-    def test_reads_that_keep_failing_alert_once_and_a_good_read_still_clears_the_notice(self):
-        scenario("late-unreadable", r"""
-process.env.WATCHDOG_T3_DB = path.join(tmpRoot, 'no-such.sqlite');
-const failedRead = (nonce) => ({...queued(nonce, 0, RUN_END), outcome: 'relay-read-error', loggedBy: 'watchdog'});
+    def test_reads_that_keep_failing_alert_once_in_each_outage(self):
+        scenario("late-unreadable", OUTAGE + r"""
+const [a, b, c, d] = [NONCE, 'n-gate', 'n-later', 'n-last'];
+const opened = (nonce, about, failed) => [queued(nonce, 2 * HOUR, about), ...Array(failed).fill(failedRead(nonce))];
+const none = [[false, false, 0, 0], [1, 1]];
+const alert = [[true, true, 1, 0], [1, 1]];
 // The second notice came later, so its own 12th failed read is two scans after the first one's.
-writeJsonl(wfLog, [queued(NONCE, 2 * HOUR, RUN_END), queued('n-gate', 2 * HOUR, GATE), ...Array(10).fill(failedRead(NONCE)), ...Array(8).fill(failedRead('n-gate'))]);
-const fault = "cannot read the relay's replies: sqlite3 exited ";
-const alerts = [];
-for (let i = 11; i <= 15; i += 1) {
-  asks.length = 0;
-  const row = await scan();
-  alerts.push([i, row.crashedRuns, row.detail.includes(fault), asks.filter(a => a.opts.title.includes('1 crashed run')).length, row.notifyFailures]);
-}
-same(alerts, [[11, 0, false, 0, 0], [12, 1, true, 1, 0], [13, 0, false, 0, 0], [14, 0, false, 0, 0], [15, 0, false, 0, 0]], 'one alert, with a card, at the 12th failed read, and no lost notice');
-same([...new Set(settling().map(r => r.outcome))], ['relay-read-error'], 'both notices stay open');
-relayRuns([RELAY, REAL], [RELAY, reply({nonce: 'n-gate'})]);
+writeJsonl(wfLog, [...opened(a, RUN_END, 10), ...opened(b, GATE, 8)]);
+const first = [];
+for (let i = 11; i <= 15; i += 1) first.push(await outage([a, b]));
+same(first, [none, alert, none, none, none], 'the first outage: one alert at the 12th failed read, no lost notice, and one row for each notice in each scan');
+relayRuns([RELAY, REAL], [RELAY, reply({nonce: b})]);
 await scan();
-same(settling().slice(-2).map(r => [r.outcome, r.nonce]), [['run-end-notified', NONCE], ['relay-confirmed', 'n-gate']], 'the first good read clears both, two hours after the send');
+same([a, b].map(n => settling().filter(r => r.nonce === n && r.outcome !== 'relay-read-error').map(r => r.outcome)), [['run-end-notified'], ['relay-confirmed']], 'the first good read clears both, two hours after the send');
+fs.appendFileSync(wfLog, [...opened(c, RUN_END, 10), ...opened(d, GATE, 8)].map(r => JSON.stringify(r) + '\n').join(''));
+const second = [];
+for (let i = 11; i <= 15; i += 1) second.push(await outage([c, d]));
+same(second, [none, alert, none, none, none], 'the second outage alerts again, once');
+""")
+
+    def test_a_stop_after_the_12th_failed_read_does_not_lose_the_alert(self):
+        """The watchdog stopped after it logged the 12th failed read and before its scan row, so nobody was told."""
+        scenario("late-restart", OUTAGE + r"""
+writeJsonl(wfLog, [queued(NONCE, 2 * HOUR, RUN_END), ...Array(12).fill(failedRead(NONCE))]);
+const scansAfter = [await outage([NONCE]), await outage([NONCE])];
+same(scansAfter, [[[true, true, 1, 0], [1]], [[false, false, 0, 0], [1]]], 'the scan after the stop alerts, and the one after it does not');
 """)
 
 
@@ -291,11 +319,41 @@ for (const [read, minutes, expected, what] of [
 console.log(JSON.stringify({ok: true}));
 """)
 
+    def test_when_a_read_fault_is_due(self):
+        run_harness("late-due", r"""
+const {relayFaultDue: due} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const open = (...failed) => new Map(failed.map((failedReads, i) => [String(i), {row: {}, failedReads}]));
+for (const [notices, reported, expected, what] of [
+  [open(), false, false, 'no open notice'],
+  [open(11, 3), false, false, 'too few failed reads'],
+  [open(3, 12), false, true, 'the 12th failed read'],
+  [open(40), false, true, 'more than 12, and nobody was told'],
+  [open(12, 40), true, false, 'already reported'],
+]) same(due({open: notices, reported}), expected, what);
+console.log(JSON.stringify({ok: true}));
+""")
+
+    def test_what_the_log_says_about_an_earlier_report(self):
+        run_harness("late-reported", r"""
+const {foldQueuedRelays: fold} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const told = {action: 'watchdog-scan', relayUnreadable: true};
+const row = (outcome, by = {loggedBy: 'watchdog'}) => ({stage: 'ask-owner', nonce: 'n', outcome, ...by});
+for (const [rows, expected, what] of [
+  [[], false, 'an empty log'],
+  [[told], true, 'a scan that told'],
+  [[{action: 'watchdog-scan'}], false, 'a scan that did not'],
+  [[told, {action: 'watchdog-scan'}, row('relay-read-error'), row('relay-queued-timeout', {}), row('ask-notified', {})], true, 'nothing after it settled a notice'],
+  ...['run-end-notified', 'relay-confirmed', 'notify-failed'].map(o => [[told, row(o)], false, `${o} means a read worked`]),
+  [[told, row('run-end-notified'), told], true, 'told again'],
+]) same(fold(rows).reported, expected, what);
+console.log(JSON.stringify({ok: true}));
+""")
+
     def test_which_notices_in_the_log_are_open(self):
         run_harness("late-open", r"""
-const {openQueuedRelays} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const {foldQueuedRelays} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
 const row = (nonce, outcome, stage = 'ask-owner') => ({stage, outcome, nonce, ...(outcome === 'relay-queued-timeout' ? {} : {loggedBy: 'watchdog'})});
-const open = openQueuedRelays([
+const {open} = foldQueuedRelays([
   row('waiting', 'relay-queued-timeout'), row('waiting', 'relay-read-error'), row('waiting', 'relay-read-error'),
   row('lost', 'relay-queued-timeout'), row('lost', 'notify-failed'),
   row('ended', 'relay-queued-timeout'), row('ended', 'run-end-notified'),
@@ -306,6 +364,75 @@ const open = openQueuedRelays([
 same([...open].map(([nonce, o]) => [nonce, o.row.outcome, o.failedReads]), [['waiting', 'relay-queued-timeout', 2], ['sent', 'relay-queued-timeout', 0]], 'open notices');
 console.log(JSON.stringify({ok: true}));
 """)
+
+
+CLIENTS = REPO / "dot_local/share/agent-harness/workflow_clients"
+SCAN, SEND, WATCHDOG = CLIENTS / "watchdog-scan.ts", CLIENTS / "ask-owner.ts", REPO / "dot_t3/workflows/watchdog.ts"
+FIRST_OUTAGE = "the first outage: one alert at the 12th failed read, no lost notice, and one row for each notice in each scan"
+# (the rule that is broken, file, its text, the broken text, the test that must fail, the check that must fail in it). The text must be in the file exactly once.
+BREAKS = [
+    ("no second look before the row is written", SCAN, "if (!lookAtLog().open.has(nonce)) continue;", "",
+     OverlappingScans.test_two_scans_at_once_settle_a_notice_once, "one row for each notice"),
+    ("a notice is lost after 28 minutes", SCAN, "RELAY_REPLY_WAIT_MS = 30 * 60_000", "RELAY_REPLY_WAIT_MS = 28 * 60_000",
+     LateReply.test_no_reply_is_a_failure_after_30_minutes_and_not_before, "still open at 29 minutes"),
+    ("a notice is lost after 32 minutes", SCAN, "RELAY_REPLY_WAIT_MS = 30 * 60_000", "RELAY_REPLY_WAIT_MS = 32 * 60_000",
+     LateReply.test_no_reply_is_a_failure_after_30_minutes_and_not_before, "failed at 31 minutes"),
+    ("an error reply counts as sent", SCAN, 'state: problem ? "failed" : "relayed"', 'state: "relayed"',
+     LateReply.test_an_error_reply_is_a_failure_at_once, "failed before the 30 minutes"),
+    ("only the end of the log is read", SCAN, "readJsonlRows(LOG_PATH) : []", "readJsonlRows(LOG_PATH, 4 * 1024 * 1024) : []",
+     LateReply.test_a_notice_is_settled_however_much_was_logged_after_it, "settled"),
+    ("a row of the watchdog is a sign of life", SCAN, "!isByWatchdog(row) && ", "",
+     LateReply.test_settling_a_notice_does_not_hide_a_missed_wake, "settled: the missed wake is reported"),
+    ("any row with the nonce settles a notice", SCAN, "else if (!isByWatchdog(row)) continue;", "",
+     Rules.test_which_notices_in_the_log_are_open, "open notices"),
+    ("a failed read is a lost notice", SCAN, 'return { state: "read-error", detail', 'return { state: "failed", detail',
+     FailedRead.test_a_failed_read_leaves_the_notice_open_and_a_later_read_clears_it, "its own outcome, although the 30 minutes are over"),
+    ("the 13th failed read alerts, not the 12th", SCAN, "RELAY_READ_TRIES = 12", "RELAY_READ_TRIES = 13",
+     FailedRead.test_reads_that_keep_failing_alert_once_in_each_outage, FIRST_OUTAGE),
+    ("a fault that was reported is reported again", SCAN, "return !reported && ", "return ",
+     FailedRead.test_reads_that_keep_failing_alert_once_in_each_outage, FIRST_OUTAGE),
+    ("the report is not remembered", SCAN, "reported = true;", "reported = false;",
+     FailedRead.test_reads_that_keep_failing_alert_once_in_each_outage, FIRST_OUTAGE),
+    ("the scan row does not carry the report", WATCHDOG, "relayUnreadable: found.relayUnreadable,", "",
+     FailedRead.test_reads_that_keep_failing_alert_once_in_each_outage, FIRST_OUTAGE),
+    ("a settled notice does not end the outage", SCAN, "reported = false; // a read worked", "",
+     FailedRead.test_reads_that_keep_failing_alert_once_in_each_outage, "the second outage alerts again, once"),
+    ("only the scan of the 12th failed read can report", SCAN, "o.failedReads >= RELAY_READ_TRIES", "o.failedReads === RELAY_READ_TRIES",
+     FailedRead.test_a_stop_after_the_12th_failed_read_does_not_lose_the_alert, "the scan after the stop alerts, and the one after it does not"),
+    ("a failed read is no longer logged after the 12th", SCAN, 'if (state === "open") continue;', 'if (state === "open" || (state === "read-error" && (lookAtLog().open.get(nonce)?.failedReads ?? 0) >= RELAY_READ_TRIES)) continue;',
+     FailedRead.test_reads_that_keep_failing_alert_once_in_each_outage, FIRST_OUTAGE),
+    ("a reply with another nonce counts", SEND, " AND json_extract(payload_json,'$.output.value.nonce') = ${sqlQuote(nonce)}", "",
+     LateReply.test_no_reply_is_a_failure_after_30_minutes_and_not_before, "still open at 29 minutes"),
+    ("a reply in another thread counts", SEND, "thread_id = ${sqlQuote(relayThreadId)} AND ", "",
+     LateReply.test_no_reply_is_a_failure_after_30_minutes_and_not_before, "still open at 29 minutes"),
+    ("a wait that ran out is read as an exit code", SEND, "if (res.timedOut) {\n", "if (false) {\n",
+     EarlyRead.test_a_stored_relayed_reply_counts_as_sent, "one send and one read"),
+    ("the reply found at the end of the wait is not used", SEND, "if (read.reply) return { ...answered(read.reply), early };", "",
+     EarlyRead.test_a_stored_relayed_reply_counts_as_sent, "an ask: sent, and the card does not say NOT NOTIFIED"),
+    ("the row does not say what the early read gave", SEND, "earlyRead: earlyReadResult(read)", 'earlyRead: "none"',
+     EarlyRead.test_a_stored_relayed_reply_counts_as_sent, "an ask: the row says how"),
+]
+
+
+class BrokenOnPurpose(unittest.TestCase):
+    """Each rule of the late notice is broken in turn, in memory, and the test that guards it must fail at the check that names the rule. No file is changed."""
+
+    def test_each_broken_rule_fails_the_test_that_guards_it(self):
+        for rule, file, text, wrong, guard, check in BREAKS:
+            with self.subTest(rule):
+                self.assertEqual(file.read_text().count(text), 1, f"the text of this rule moved: update BREAKS ({file.name})")
+                # Before the prelude, which loads the source files.
+                broken = f"""{{
+const fs = require('node:fs');
+const readFile = fs.readFileSync;
+process.on('exit', () => {{ fs.readFileSync = readFile; }});
+fs.readFileSync = (file, ...rest) => file === {json.dumps(str(file))} ? readFile(file, 'utf8').replace({json.dumps(text)}, () => {json.dumps(wrong)}) : readFile(file, ...rest);
+}}
+"""
+                case, method = guard.__qualname__.split(".")
+                with mock.patch.object(harness_lib, "PRELUDE", broken + PRELUDE), self.assertRaises(AssertionError) as failed:
+                    globals()[case](method).debug()
+                self.assertIn(f"Error: {check}: expected ", str(failed.exception))
 
 
 if __name__ == "__main__":
