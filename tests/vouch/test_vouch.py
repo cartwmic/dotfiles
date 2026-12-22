@@ -12,7 +12,6 @@ import ast
 import fcntl
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -463,21 +462,6 @@ class AddRunVerify(Base):
                              ([*held, *submitted("b")], []), ([*held, *submitted("b", "recall")], ["recall"]), ([*held, *submitted("b", *both, late=["neon"])], []),
                              ([*held, *submitted("b", *both)], [*both]), ([*submitted("a", *both, late=["neon"]), *submitted("b", *both)], [*both])):
             self.assertEqual(checks_run(signed_records(ports, "r.md", records, fp), fp), ["mechanical", *ran], records)
-
-    def test_the_average_of_the_last_ten_pages(self):
-        """The command in the contract, on made-up log rows of (page, round)."""
-        command = re.search(r"```\n(jq [\s\S]*?)\n```", (PKG / "CONTRACT.md").read_text(encoding="utf-8"))[1]
-        ten = [(f"p{i}", 1) for i in range(9)]
-        for what, rows, pages, average in (
-                ("nothing logged yet", [], 0, None), ("overlapping reviews, logged out of order", [("a", 1), ("a", 3), ("a", 2)], 1, 3),
-                ("the last review logged first", [("a", 3), ("a", 1), ("a", 2)], 1, 3), ("two pages mixed", [("a", 1), ("b", 1), ("a", 2), ("b", 2), ("a", 3)], 2, 2.5),
-                ("signed off or waived, then again", [("a", 1), ("a", 2), ("a", 3), ("a", 1)], 2, 2), ("signed off twice at once", [("a", 1), ("a", 1)], 2, 1),
-                ("no review counted", [("a", 0), ("a", 1), ("b", 0)], 1, 1), ("ten pages, one slow", [("slow", 1), *ten, ("slow", 11)], 10, 2),
-                ("its first round is older than the last ten pages", [("slow", 1), *ten, ("p9", 1), ("slow", 11)], 10, 1)):
-            self.log.parent.mkdir(exist_ok=True)
-            self.log.write_text("".join(json.dumps(dict(action="workflow", page=page, round=n)) + "\n" for page, n in rows), encoding="utf-8")
-            out = subprocess.run(["sh", "-c", command.replace("~/.local/state/agent-ops/vouch.jsonl", str(self.log))], capture_output=True, text=True, check=True).stdout
-            self.assertEqual(json.loads(out), dict(pages=pages, average_rounds=average, only_unreadable=0), what)
 
     def test_the_reviewer_list_is_whole_and_names_each_once(self):
         from vouch.vouch_check import reviewer_list

@@ -191,18 +191,6 @@ finding kinds, `notes`, reused section count, `reviewers`, `failures` (`reviewer
 and `round` (0 when no review counted). They also go to `workflows.jsonl`.
 
 Change course if one misleading page passes, or if checks take more than 2 rounds
-on average over 10 pages. This prints the average and how many runs were blocked by nothing
-but a reply nobody could read; their findings hold the replies. A page counts once each time it goes through the check, with its highest round. A number
-it already had starts a new time through. Reviews that overlap may be logged in any order. The ten
-are those whose first review is newest. Runs without a review are left out of the average.
-
-```
-jq -nR '[inputs | fromjson? | select(.action == "workflow" and .round > 0)] as $r
-  | reduce $r[] as $x ([]; ([.[].page] | rindex($x.page)) as $i
-      | if $i == null or (.[$i].rounds | index($x.round)) then . + [{page: $x.page, rounds: [$x.round]}] else .[$i].rounds += [$x.round] end)
-  | [.[-10:][].rounds | max]
-  | {pages: length, average_rounds: (if length > 0 then add / length else null end),
-     only_unreadable: [$r[] | select(.checks // [] | length > 0 and all(. == "unreadable-reply"))] | length}' ~/.local/state/agent-ops/vouch.jsonl
-```
+on average over 10 pages.
 
 To undo, revert the merge with `git revert -m 1 MERGE_COMMIT`.

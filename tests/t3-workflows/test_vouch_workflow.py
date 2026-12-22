@@ -208,14 +208,8 @@ const {runCommand} = loadScenarioTs(path.join(harnessDir, 'agent_check/intent-ch
 same(await signOff.vouchSignOff(runCommand, bin, file), true, 'actual sign-off client');
 fs.appendFileSync(file, 'late edit');
 same(await signOff.vouchSignOff(runCommand, bin, file), false, 'edited report');
-const contract = fs.readFileSync(path.resolve(wfDir, '../../dot_local/share/vouch/vouch/CONTRACT.md'), 'utf8');
-const measure = /```\n(jq [\s\S]*?)\n```/.exec(contract)[1].replace('~/.local/state/agent-ops/vouch.jsonl', log);
 script.reply = name => name === 'review-neon' ? pass({...clumsy, section:' '}) : pass();
 same((await submit()).result.outcome, 'blocked', 'stopped by a reply nobody can read');
-fs.appendFileSync(log, 'torn\n{"action":"workflow","page":"old"}\n' + [['a',1],['b',1],['a',2],['a',1],['c',0]].map(([page,round]) =>
-  JSON.stringify({action:'workflow',page,round})).join('\n') + '\n');
-const out = require('node:child_process').execFileSync('sh', ['-c', measure], {encoding:'utf8'});
-same(JSON.parse(out), {pages: 5, average_rounds: 1.6, only_unreadable: 1}, 'pages of 3, 1, 2, 1 and 1 rounds; rows with no review are left out');
 """)
 
     def test_source_and_scope_invalidate_all_sections(self):
