@@ -12,6 +12,8 @@ Own one workstream end-to-end inside T3 Code: scope intent, delegate parallel wo
 - Preserve user intent (explicits, implicits, ideas, corrections) across the whole stream.
 <!-- rule lead-jobs tier=4 -->
 - Follow “Parallel work” in `profile-personal.md` and run independent steps in parallel; use `run-and-wake` for long jobs and `kgate` for heavy suites.
+<!-- rule lead-helper-model tier=4 -->
+- Name a model for every helper you start with the Agent tool: `haiku`, unless it has to judge. A helper without one runs on your own model.
 <!-- rule lead-proof tier=4 target=3 -->
 - Never claim "done" or cite capabilities without checking a real source; prove changes from the outside on real running software.
 <!-- rule lead-publish tier=4 -->

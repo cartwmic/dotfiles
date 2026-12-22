@@ -1164,8 +1164,8 @@ console.log(JSON.stringify({ summary: run.result.summary }));
 
 
 class T3WorkflowsTests(unittest.TestCase):
-    def test_a_steward_dispatches_on_each_adapter_scout_instance_named_by_the_seat_file(self):
-        """The steward dispatches on the scout entry for each enabled prefix adapter."""
+    def test_a_read_only_job_runs_only_in_an_app_with_the_check(self):
+        """It dispatches on an Antigravity scout instance and refuses a Pi one, where hooks/caller_limits.py does not run."""
         repo = Path(__file__).resolve().parents[2]
         policy = json.loads((repo / "dot_local/share/agent-harness/seats/seats.json").read_text(encoding="utf-8"))
         base = json.loads(MODELS.read_text(encoding="utf-8"))
@@ -1177,7 +1177,11 @@ class T3WorkflowsTests(unittest.TestCase):
                 path = Path(td) / "seat-models.json"
                 path.write_text(json.dumps(models), encoding="utf-8")
                 # AGENT-41 run 4 (amended.md:104): a route is valid only on an enabled adapter, so the positive runs on a scratch policy with it on.
-                run_harness("steward-scout-dispatch", STEWARD_SCOUT_DISPATCH, models=path, extra=(instance,), policy=scratch_policy(td, harness))
+                if harness == "antigravity":
+                    run_harness("steward-scout-dispatch", STEWARD_SCOUT_DISPATCH, models=path, extra=(instance,), policy=scratch_policy(td, harness))
+                else:
+                    refused = run_harness("steward-scout-refusal", STEWARD_SCOUT_REFUSAL, models=path, policy=scratch_policy(td, harness))
+                    self.assertIn("nothing keeps a read-only job read-only", refused["summary"])
                 # Single-fault negative: the same valid table on the shipped policy, where this adapter is disabled. The steward's reason is asserted.
                 refused = run_harness("steward-scout-refusal", STEWARD_SCOUT_REFUSAL, models=path)
                 self.assertIn("points to %s, which is not a route" % instance, refused["summary"])

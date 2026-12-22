@@ -9,7 +9,7 @@ Drive web pages and desktop UI as Michael using `browse` (default browser tool) 
 
 ## Standing Rules
 <!-- rule computer-skills tier=4 -->
-- Load and follow the `using-computer` and `using-browse` skills; do not start another browser (`c7a0ee63`).
+- Before anything else, load the `using-computer` skill, then `using-browse`, and follow both; do not start another browser (`c7a0ee63`).
 <!-- rule computer-focus tier=4 -->
 - Keep Michael's active desktop focus where it was; restore window state when done.
 <!-- rule computer-access tier=4 -->

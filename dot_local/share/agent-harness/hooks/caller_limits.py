@@ -1,0 +1,302 @@
+"""Which T3 thread makes this tool call, and what that thread may use. One check for every Claude and Antigravity session on a personal machine.
+
+    caller_limits.py --harness claude|antigravity   before every tool call (PreToolUse); the call is on stdin
+    caller_limits.py --remind                       after a thread's history was shortened (SessionStart, `compact`): prints its role lines
+    caller_limits.py --check-record                 can this T3 version's record still be read? Exit 1 and the reason when not (t3_pin_check.py runs it)
+
+T3 puts the thread's id in T3CODE_THREAD_ID; a helper inside the session and a `claude -p` it starts carry the same id, so they have the same limits.
+A session T3 did not start is not limited. The callers:
+  homelab-chat  a thread of the homelab chat's own T3 project. It may make the calls homelab_chat_allowlist.py allows. Its project ids are in HOMELAB_FILE, on the
+                machine that runs the chat. T3 runs these threads in approval-required mode, so a call that passes is answered with an explicit allow.
+  read-only     a scheduled job (`run-steward` of stewards.ts) that is not in `lead_jobs` of seats.json; a thread whose brief says `Seat: Scout`; a thread an agent or a
+                workflow made that runs the Scout row's model and names no other seat. It may use READ_ONLY_TOOLS. The shell is one of them, so this stops the
+                writing tools, not every write.
+  normal        everybody else. The check says nothing. A helper T3 shows as a thread of its own has its parent's answer. The notice relay (RELAY_FILE,
+                docs/container-mode.md) is normal by its id alone, read at every call, so that notices still go out when the record cannot be read.
+  unknown       the record cannot say, on the machine that runs the homelab chat. Every call is refused.
+The answer is fixed at the thread's first call and saved in ~/.local/state/agent-harness/callers. Only `normal` is looked up again, when HOMELAB_FILE is newer than it.
+With no saved answer and no readable record, a thread a workflow started is read-only and any other is normal (unknown on the homelab chat's machine). Each such call
+leaves a line in guard.jsonl and a failure row in workflows.jsonl, which the watchdog turns into one alert.
+A check that hangs is refused (guard_deadline.py). When this file is missing or crashes, the command that runs it decides (.chezmoitemplates/caller_limits_command).
+"""
+import datetime
+import hashlib
+import json
+import os
+import re
+import sys
+import types
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HARNESS = os.path.dirname(HERE)
+CONFIG = os.path.expanduser("~/.config/agent-harness")
+STATE = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+HOMELAB_FILE = os.path.join(CONFIG, "homelab-chat.json")  # {"projectIds": ["..."]}
+RELAY_FILE = os.path.join(STATE, "agent-ops/coordinator-relay-thread-id")  # the relay's thread id, then an environment id
+DEADLINE_S = 15
+HOMELAB, READ_ONLY, NORMAL, UNKNOWN = "homelab-chat", "read-only", "normal", "unknown"
+READ_ONLY_TOOLS = frozenset("Agent Bash CronList Glob Grep Monitor Read Skill Task ToolSearch WebFetch WebSearch mcp__t3-code__t3_submit_output".split())
+# Antigravity's names for the same tools, where browse_only_antigravity.py has no mapping. T3's tool_search only finds a tool's name; a job there needs it to hand in its result.
+ANTIGRAVITY_TOOLS = {"view_file": "Read", "list_dir": "Glob", "find_by_name": "Glob", "file_search": "Grep", "grep_search": "Grep", "search_web": "WebSearch",
+                     "read_url_content": "WebFetch", "manage_task": "Monitor", "invoke_subagent": "Agent", "mcp__t3-code__tool_search": "ToolSearch"}
+SCOUT = re.compile(r"seat\s*:[\s*_`]*scout", re.I)
+BRIEF_TOP = 600  # T3 can put words of its own before a brief
+MORE_SEATS = {"computer", "main", "reviewers"}  # seats thread_seats.py has no word for
+FIX = "If this thread has to change things, start a new one whose brief names its seat on the first line, for example `Seat: Builder`."
+
+
+def load(name, folder=HERE):
+    """A module compiled from its file, so that no planted module or cached copy of that name can stand in for it (as in browse_only_hook.py)."""
+    path = os.path.join(folder, name + ".py")
+    module = types.ModuleType(name)
+    module.__file__ = path
+    with open(path, "rb") as handle:
+        exec(compile(handle.read(), path, "exec"), module.__dict__)
+    return module
+
+
+def read_json(path):
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def field(path, key):
+    """One key of a JSON file. The error names the file: an install that is one file behind has to be readable in the log."""
+    try:
+        return read_json(path)[key]
+    except (KeyError, TypeError):
+        raise LookupError("%s has no %s" % (path, key)) from None
+
+
+def append(path, row):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row) + "\n")
+    except OSError:
+        pass  # the answer stands without its log line
+
+
+def log(action, **more):
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    append(os.environ.get("AGENT_HARNESS_GUARD_LOG") or os.path.join(STATE, "agent-harness/guard.jsonl"), {"ts": now, "action": action, "rule": "caller-limits", **more})
+    if action == "record-unreadable":
+        append(os.path.join(STATE, "agent-ops/workflows.jsonl"), {"utc": now, "workflow": "caller-limits", "action": "read-t3-record", "outcome": "record-read-failed",
+                                                                  "detail": "T3's record did not say which thread made a tool call; guard.jsonl has the reason"})
+
+
+def open_record():
+    import sqlite3  # here: a call with a saved answer does not need it
+    from urllib.parse import quote
+    path = os.path.join(os.environ.get("T3CODE_HOME") or os.path.expanduser("~/.t3"), "userdata/statev2.sqlite")
+    return sqlite3.connect("file:%s?mode=ro" % quote(path), uri=True, timeout=1)
+
+
+def seat_reader():
+    return load("thread_seats", os.path.join(HARNESS, "canonical/skills/auditing-obligations/scripts"))
+
+
+def seat_in(brief, seats):
+    """`scout`, another seat's name, or '' when the top of a first message names no seat this machine knows."""
+    top = brief[:BRIEF_TOP]
+    line = next(filter(seats.named_seat, top.splitlines()), "")
+    name = seats.named_seat(line)
+    if not SCOUT.search(line) and (name in seats.SEAT_WORDS or MORE_SEATS & set(re.split(r"[ /-]+", name))):
+        return name
+    return "scout" if SCOUT.search(top) else ""
+
+
+def classify(db, thread_id):
+    """The caller T3's record describes. Raises when the record does not hold what this needs: a T3 update may have changed its shape."""
+    thread = json.loads(db.execute("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?", (thread_id,)).fetchone()[0])
+    if os.path.exists(HOMELAB_FILE) and thread["projectId"] in field(HOMELAB_FILE, "projectIds"):
+        return HOMELAB
+    if thread_id.startswith("thread:subagent:"):  # T3's own row for a helper: its parent's limits, whatever model it runs
+        parent = thread["lineage"]["parentThreadId"]
+        return saved_answer(parent) or classify(db, parent)
+    run = thread.get("workflowRun")
+    if run or thread_id.startswith("workflow:"):
+        if run["step"].startswith("run-steward") and run["workflow"] not in field(os.path.join(HARNESS, "seats/seats.json"), "lead_jobs"):
+            return READ_ONLY
+    seats = seat_reader()
+    brief = seats.Seats(db).thread(thread_id).brief
+    if not brief.strip():
+        raise LookupError("the thread has no first message")
+    seat = seat_in(brief, seats)
+    if seat == "scout":
+        return READ_ONLY
+    made_by, model = thread["createdBy"], thread["modelSelection"]["model"]
+    if seat or made_by == "user" or model != field(os.path.join(CONFIG, "seat-models.json"), "scout")["model"]:
+        return NORMAL
+    return READ_ONLY
+
+
+def answer_file(thread_id):
+    return os.path.join(STATE, "agent-harness/callers", hashlib.sha256(thread_id.encode()).hexdigest())
+
+
+def saved_answer(thread_id):
+    path = answer_file(thread_id)
+    try:
+        with open(path) as handle:
+            kind = handle.read()
+        if kind in (HOMELAB, READ_ONLY) or kind == NORMAL and not (os.path.exists(HOMELAB_FILE) and os.path.getmtime(HOMELAB_FILE) > os.path.getmtime(path)):
+            return kind
+    except OSError:
+        pass
+    return None
+
+
+def save_answer(thread_id, kind):
+    path = answer_file(thread_id)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open("%s.%d" % (path, os.getpid()), "w") as handle:
+            handle.write(kind)
+        os.replace(handle.name, path)
+    except OSError:
+        pass  # the next call reads the record again
+
+
+def without_record(thread_id):
+    if os.path.exists(HOMELAB_FILE):
+        return UNKNOWN
+    return READ_ONLY if thread_id.startswith("workflow:") else NORMAL
+
+
+def is_relay(thread_id):
+    """RELAY_FILE names this thread. As in readRelay of ask-owner.ts, a file without exactly two lines counts as no file."""
+    try:
+        with open(RELAY_FILE, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except (OSError, ValueError):
+        return False
+    return len(lines) == 2 and all(lines) and lines[0] == thread_id
+
+
+def caller(thread_id):
+    if is_relay(thread_id):
+        return NORMAL
+    kind = saved_answer(thread_id)
+    if kind is None:
+        try:
+            db = open_record()
+            try:
+                kind = classify(db, thread_id)
+            finally:
+                db.close()
+            save_answer(thread_id, kind)
+        except Exception as err:
+            kind = without_record(thread_id)
+            log("record-unreadable", thread=thread_id, caller=kind, reason=("%s: %s" % (type(err).__name__, err))[:200])
+    return kind
+
+
+def claude_call(harness, data):
+    """The call as {tool_name, tool_input}, in Claude's names."""
+    if harness != "antigravity":
+        return data
+    call = data["toolCall"]
+    mapped = load("browse_only_antigravity").core_payload(call["name"], call.get("args"), data.get("cwd")) or {"tool_name": call["name"], "tool_input": call.get("args")}
+    return dict(mapped, tool_name=ANTIGRAVITY_TOOLS.get(mapped["tool_name"], mapped["tool_name"]))
+
+
+def refusal(kind, call):
+    """Why this caller may not make this call ({tool_name, tool_input}, in Claude's names), or None. Its answer comes from its arguments alone: no record, no log."""
+    tool = call["tool_name"]
+    if kind == NORMAL:
+        return None
+    if kind == UNKNOWN:
+        return ("T3's record does not say which thread this is, so no tool runs on this machine until it does. Stop and tell your lead: "
+                "the reason is in ~/.local/state/agent-harness/guard.jsonl (record-unreadable).")
+    if kind == READ_ONLY:
+        return None if tool in READ_ONLY_TOOLS else "%s is not on the list of a read-only thread (a Scout, or a scheduled job that reads). Put what you found in your last message. %s" % (tool, FIX)
+    chat = load("homelab_chat_allowlist")
+    try:
+        chat.decide(call)
+    except chat.Deny as err:
+        return "homelab-chat tool list: denied. %s." % err
+    return None
+
+
+def judge(kind, harness, raw):
+    try:
+        call = claude_call(harness, json.loads(raw))
+        tool, why = call["tool_name"], refusal(kind, call)
+    except Exception as err:  # a limited thread's call that cannot be read does not run
+        tool, why = "?", "this call could not be checked (%s)." % type(err).__name__
+    if kind == HOMELAB:
+        load("homelab_chat_allowlist").log(tool, "denied" if why else "allowed", why or "on the list")
+    if why:
+        log("refuse", caller=kind, tool=str(tool)[:80], thread=os.environ.get("T3CODE_THREAD_ID", ""))
+    return why and "Refused: " + why
+
+
+def answer(harness, kind, why):
+    """What to print, in the harness's own form. Only the homelab chat gets an explicit allow; for the rest a pass leaves the harness's own rules in charge."""
+    allow = kind == HOMELAB and not why
+    if harness == "antigravity":
+        return json.dumps({"decision": "deny", "reason": why} if why else {"decision": "allow"} if allow else {})
+    if not why and not allow:
+        return ""
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny" if why else "allow", "permissionDecisionReason": why or "on the homelab chat's list"}})
+
+
+def remind(thread_id):
+    """The top of the thread's first message, which names its seat and its files, or '' for a thread that names no seat."""
+    seats = seat_reader()
+    db = open_record()
+    try:
+        brief = seats.Seats(db).thread(thread_id).brief
+    finally:
+        db.close()
+    name = next(filter(None, map(seats.named_seat, brief[:BRIEF_TOP].splitlines())), "")
+    if not name:
+        return ""
+    lines = [line.strip()[:BRIEF_TOP] for line in brief.splitlines() if line.strip()][:3]
+    role = os.path.join(HARNESS, "seats", re.split(r"[ /-]+", name)[0] + ".md")
+    files = "every file named there" + (", and " + role if os.path.exists(role) else "")
+    return "Your history was just shortened. Your first message began:\n\n%s\n\nThat is still your role. Before you do anything else, read again, in full: %s." % ("\n".join(lines), files)
+
+
+def check_record():
+    """Raises when the newest threads of each kind cannot be told apart any more."""
+    db = open_record()
+    try:
+        newest = ("SELECT thread_id FROM orchestration_v2_projection_threads AS t WHERE thread_id LIKE ? AND EXISTS "
+                  "(SELECT 1 FROM orchestration_v2_projection_messages WHERE thread_id = t.thread_id AND role = 'user') ORDER BY rowid DESC LIMIT 5")
+        for like in ("workflow:%", "%"):
+            for (thread_id,) in db.execute(newest, (like,)).fetchall():
+                classify(db, thread_id)
+    finally:
+        db.close()
+
+
+def main(argv):
+    if argv == ["--check-record"]:
+        try:
+            check_record()
+        except Exception as err:
+            print("caller_limits.py cannot read T3's record: %s: %s" % (type(err).__name__, err), file=sys.stderr)
+            return 1
+        return 0
+    thread_id = os.environ.get("T3CODE_THREAD_ID", "")
+    if argv == ["--remind"]:
+        if thread_id:
+            try:
+                print(remind(thread_id))
+            except Exception as err:
+                log("no-reminder", thread=thread_id, reason=type(err).__name__)
+        return 0
+    harness = argv[1]
+    load("guard_deadline").arm("caller check", DEADLINE_S)
+    kind = NORMAL
+    if thread_id or os.path.exists(HOMELAB_FILE) and any(name.startswith("T3CODE_") for name in os.environ):
+        kind = caller(thread_id)
+    raw = sys.stdin.read()
+    print(answer(harness, kind, None if kind == NORMAL else judge(kind, harness, raw)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
