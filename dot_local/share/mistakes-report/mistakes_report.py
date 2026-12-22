@@ -50,9 +50,9 @@ def stamp(dt):
 
 # ---------- reading ----------
 
-def read_review_log(review_dir):
-    """<review_dir>/*/findings.jsonl -> (blocking findings and escapes, each with a stable cache key; the log's rounds and escapes with its coverage)."""
-    items, seen, rows, bad = [], set(), [], 0
+def read_review_log(review_dir, machine):
+    """<review_dir>/*/findings.jsonl, whose records come from `machine` -> (blocking findings and escapes, each with a stable cache key; the log's rounds and escapes with its coverage)."""
+    items, seen, log = [], set(), process_week.Part(process_week.REVIEW[1], machine)
     paths = sorted(glob.glob(os.path.join(review_dir, "*", "findings.jsonl")))
     for path in paths:
         folder = os.path.basename(os.path.dirname(path))
@@ -61,9 +61,9 @@ def read_review_log(review_dir):
                 try:
                     r = json.loads(line)
                     kind = r.get("event")
-                    rows.append((utc(r["at"]), kind, r.get("item") or folder, r.get("round")))
+                    log.rows.append((utc(r["at"]), kind, r.get("item") or folder, r.get("round")))
                 except (ValueError, KeyError, TypeError, AttributeError):
-                    bad += 1
+                    log.bad += 1
                     continue
                 if kind == "finding" and r.get("effective") == "blocking":
                     key = "%s|%s" % (folder, r["id"])
@@ -81,8 +81,10 @@ def read_review_log(review_dir):
                 seen.add(key)
                 item.update(key=key, at=utc(r["at"]))
                 items.append(item)
-    source = process_week.REVIEW
-    return items, process_week.Log(source, bad=bad, rows=rows) if paths else process_week.Log(source, "is missing on this machine")
+    if log.rows:
+        log.first, log.last = min(r[0] for r in log.rows), max(r[0] for r in log.rows)
+    log.problem = "" if paths else "is missing on this machine"
+    return items, process_week.Log(process_week.REVIEW, [log])
 
 
 def first_line(content):
@@ -378,6 +380,8 @@ def render_page(m):
         out.append('<tr><td><code>%s</code></td><td>%s%s</td><td class="n">%d</td><td class="n">%d</td></tr>' % (h(r["tool"]), h(err), more, r["this"], r["last"]))
     out.append("</table></div><p class=\"small\">Not in the table: %d Bash results this week (%d last week) that only say “Exit code N”. That is a command's own exit status (a failing test, a grep with no match), not a mistake in calling the tool.</p>"
                % (m["exits"]["this"], m["exits"]["last"]))
+    if m["sessions_from"]:
+        out.append('<p class="small">This table reads the session files of %s only.</p>' % h(m["sessions_from"]))
     if m["partial_logs"]:
         out.append('<p class="small">Session files on this host before about %s are partial, so last week\'s counts in this table are low.</p>' % h(m["partial_logs"]))
     out.append("</section>")
@@ -460,7 +464,8 @@ def run(a, model_fn=None, now=None):
     chash = classes_hash(config)
     wins = windows(now)
 
-    items, review = read_review_log(a.review_dir)
+    where = process_week.machines(a.logs_root, a.copy_root)
+    items, review = read_review_log(a.review_dir, "both machines" if len(where) > 1 else where[0].name)     # omarchy's records are copied into the pod's own folder
     items = [it for it in items if it["kind"] == "escape" or it["at"] >= wins["last"][0]]
     cache_path = os.path.join(a.state_dir, "classifications.json")
     cache = read_json(cache_path, {})
@@ -478,15 +483,18 @@ def run(a, model_fn=None, now=None):
     if snap:
         last_rows = {(t, e): n for t, e, n in snap[1]["tool_errors"]}
         last_exits, last_source = snap[1]["command_exits"], "Last week comes from the snapshot saved on %s." % snap[1]["end"][:10]
-        last_findings, last_escapes = snap[1]["findings"], snap[1]["escapes"]
     else:
         last_rows, last_exits = tool_counts(failures, wins["last"])
         last_source = "No saved snapshot for last week, so last week was counted from the logs on this run."
-        last_findings = {c: v["last"] for c, v in class_counts(items, labels, "finding", {"last": wins["last"]}).items()}
-        last_escapes = {c: v["last"] for c, v in class_counts(items, labels, "escape", {"last": wins["last"]}).items()}
 
-    review_gap = {"this": review.gap(wins["this"]), "last": snap[1].get("review_gap", review.gap(wins["last"])) if snap else review.gap(wins["last"])}
-    process = process_week.build(*process_week.read_process(a.logs_root), review, wins, now)
+    review_gap = {name: review.gap(w) for name, w in wins.items()}
+    if snap and snap[1].get("review_gap") == "":         # a snapshot from a run that could not see the review log holds zeros nobody counted
+        last_findings, last_escapes, review_gap["last"] = snap[1]["findings"], snap[1]["escapes"], ""
+    else:
+        last_findings, last_escapes = ({c: v["last"] for c, v in class_counts(items, labels, kind, {"last": wins["last"]}).items()} for kind in ("finding", "escape"))
+        if snap:
+            last_source += " Tables 1 and 2 were counted again from the review log, because that snapshot has no full count of it."
+    process = process_week.build(*process_week.read_process(where), review, wins, now)
 
     findings = class_counts(items, labels, "finding", {"this": wins["this"]})
     escapes = class_counts(items, labels, "escape", {"this": wins["this"]})
@@ -501,7 +509,8 @@ def run(a, model_fn=None, now=None):
              "examples": {"finding": examples(items, labels, "finding", {"t": wins["this"], "l": wins["last"]}),
                           "escape": examples(items, labels, "escape", {})},
              "tools": tool_rows(this_rows, last_rows, failures), "exits": {"this": this_exits, "last": last_exits}, "partial_logs": partial,
-             "usage": usage, "cached": cached, "stats": stats, "review_gap": review_gap, "process": process}
+             "usage": usage, "cached": cached, "stats": stats, "review_gap": review_gap, "process": process,
+             "sessions_from": where[0].name if len(where) > 1 else ""}
     html = render_page(model)
     Path(a.state_dir).mkdir(parents=True, exist_ok=True)
     Path(a.state_dir, "page.html").write_text(html)
@@ -519,7 +528,7 @@ def run(a, model_fn=None, now=None):
               "input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"], "cost_usd": round(usage["cost_usd"], 6),
               "blocking_this_week": sum(v["this"] for v in findings.values()), "escapes_all": sum(v["all"] for v in escapes.values()),
               "tool_results": stats["results"], "tool_failed": stats["failed"], "last_week_from": "snapshot" if snap else "logs",
-              "logs_missing": process["missing"], "removal_proposals": [n for n, _ in process["proposed"]]}
+              "logs_missing": process["missing"], "logs_old": [text for text, alarm in process["clocks"] if alarm], "removal_proposals": [n for n, _ in process["proposed"]]}
     with open(os.path.join(a.state_dir, "runs.jsonl"), "a") as fh:
         fh.write(json.dumps(record) + "\n")
     result["record"] = record
@@ -533,6 +542,7 @@ def parser():
     p.add_argument("--review-dir", default=os.path.join(traces, "emitted", "review"))
     p.add_argument("--sessions-dir", default=os.path.expanduser("~/.claude/projects"))
     p.add_argument("--logs-root", default=state, help="the folder that holds coordinator/, agent-harness/, agent-ops/ and public-text-check/")
+    p.add_argument("--copy-root", help="the daily copy of omarchy's logs, laid out like --logs-root (default ~/omarchy-state; on omarchy itself, none)")
     p.add_argument("--state-dir", default=os.path.join(state, "mistakes-report"))
     p.add_argument("--classes", default=str(HERE / "classes.json"))
     p.add_argument("--shartifacts", default=os.environ.get("SHARTIFACTS_URL") or "https://shartifacts.internal.cartwmic.com")

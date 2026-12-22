@@ -10,7 +10,7 @@ Personal profile, Linux only (`docs/profiles.md`). Nothing is read on the work M
 |---|---|---|
 | reads | `~/.local/share/agent-traces/emitted/review/*/findings.jsonl` | The review log. Contract: `~/.local/share/agent-harness/findings-contract.md`. Blocking findings (`effective: blocking`) and `escape` events. |
 | reads | `~/.claude/projects/**/*.jsonl` | Claude Code session files. Failed `tool_result` blocks (`is_error`). |
-| reads | `~/.local/state/` (`--logs-root`): `coordinator/actions.jsonl`, `agent-harness/guard.jsonl`, `agent-ops/agent-check.jsonl`, `agent-ops/agent-check-utility.jsonl`, `public-text-check/log.jsonl` | For "How the process did", below. Merges and refusals go through `agent-harness/workflow_clients/fleet_sources.py`, the reader `fleet-view` and `coordinator-digest` use. |
+| reads | `~/.local/state/` (`--logs-root`) and the copy of omarchy's logs in `~/omarchy-state/` (`--copy-root`): `coordinator/actions.jsonl`, `agent-harness/guard.jsonl`, `agent-ops/agent-check.jsonl`, `agent-ops/agent-check-utility.jsonl`, `public-text-check/log.jsonl`, `agent-ops/workflows.jsonl` | For "How the process did", below. Merges and refusals go through `agent-harness/workflow_clients/fleet_sources.py`, the reader `fleet-view` and `coordinator-digest` use. |
 | calls | `claude -p --model claude-haiku-5-5` | Headless, no hooks, no tools, no session saved. One call per 20 items. |
 | writes | `~/.local/state/mistakes-report/` | State, below. |
 | publishes | `https://shartifacts.internal.cartwmic.com` | One html page, created once, updated in place (POST, then GET and PUT with `base_version`; a 409 is retried up to 3 times). |
@@ -31,7 +31,14 @@ The first section (`process_week.py`). No model: it counts log rows for the 7 da
 | Logged ways past it | `override` rows in `guard.jsonl`, `skipped` rows of `public-text-check`. A rule that writes no such row shows "not measured". |
 | Cost | `cost_usd` in the logs. The reply checks (`stop`) are sent together and the log puts the cost on the first, so they share one figure. |
 
-A number a log cannot give is never 0: the page says "not measured" and why (the log is missing, starts later or stopped earlier). Missing logs are named at the top of the section, with a count of lines that could not be read at its end. An empty week inside a log that goes on is a real 0.
+**Two machines.** The report runs on the agent pod. A daily job copies omarchy's logs there, into `~/omarchy-state/`, laid out like `~/.local/state/`. Each log is read from both places, and a row that is in both files counts once. The paths are one table, `LOGS`. On omarchy itself the local logs are the real ones, so no copy is read unless `--copy-root` names one.
+
+- A number that covers one machine says which ("the pod only"). A log that is not in the copy reads "not copied from omarchy".
+- `agent-ops/workflows.jsonl` gets rows every hour, so the time of its last row is the age of each machine's logs. The page prints it, and warns when it is missing or older than 36 hours. The page also lists the last row of every other log, without a warning: a quiet log is not a broken one.
+- Review records are copied into the pod's own review folder with no mark, so that folder is read once and stands for both machines. If that copy stops, only the age of the newest record shows it.
+- The no-catch removal rule needs 4 weeks of log from every machine. The sample rule adds up the latest sample from each.
+
+A number a log cannot give is never 0: the page says "not measured" and why (the log is missing, starts later or stopped earlier). Missing logs are named at the top of the section, with a count of lines that could not be read at its end. A last line that does not parse was cut off while being written or copied: it is skipped and not counted. An empty week inside a log that goes on is a real 0.
 
 **Removal proposals.** The owner decides; nothing is removed by code. A guardrail is proposed when its log covers 4 weeks and it caught nothing in them, or when at least 20 of its refusals were sampled and fewer than half were right. `land-flagger` is proposed under the rule in `agent-harness/change/CONTRACT.md`: fewer than 3 new findings in 50 PRs. Checks that are switched off are not proposed.
 
@@ -47,11 +54,11 @@ Counted: blocking findings by their log time, this week against last; escapes th
 
 ## Table 3: failed tool calls
 
-No model. A result counts once per `tool_use_id` (the files repeat records per content block and hold copies of resumed sessions). Rows group by tool name and the first 100 characters of the first line of the error text, with `<tool_use_error>` tags removed. When the second line is an `at [...]` pointer (which argument a check complained about) it is added to the text. Every `Invalid parameters for tool 'X'` failure of one tool is one group, whatever argument it names; the row shows the commonest wording and how many other wordings it covers. A first line that is exactly `Exit code N` is a command's own exit status: counted in one summary line under the table, not as rows. Top ten by the larger of the two weeks.
+No model. The session files are those of the machine the report runs on, and the page says so. A result counts once per `tool_use_id` (the files repeat records per content block and hold copies of resumed sessions). Rows group by tool name and the first 100 characters of the first line of the error text, with `<tool_use_error>` tags removed. When the second line is an `at [...]` pointer (which argument a check complained about) it is added to the text. Every `Invalid parameters for tool 'X'` failure of one tool is one group, whatever argument it names; the row shows the commonest wording and how many other wordings it covers. A first line that is exactly `Exit code N` is a command's own exit status: counted in one summary line under the table, not as rows. Top ten by the larger of the two weeks.
 
 ## Weeks and snapshots
 
-This week is the 7 days up to the run; last week the 7 days before. After each run `snapshots/YYYY-MM-DD.json` keeps this week's counts. A later run takes as last week the snapshot whose week ended within 36 hours of its own week start and which was made with the same class list; otherwise (the first run, a missed week, a changed class list) it counts last week from the logs and says so on the page. A same-day rerun therefore never takes its own snapshot as last week.
+This week is the 7 days up to the run; last week the 7 days before. After each run `snapshots/YYYY-MM-DD.json` keeps this week's counts. A later run takes as last week the snapshot whose week ended within 36 hours of its own week start and which was made with the same class list; otherwise (the first run, a missed week, a changed class list) it counts last week from the logs and says so on the page. A snapshot from a run that could not read the review log for its week is used for the tool table only: findings and escapes are then counted again from the log. A same-day rerun therefore never takes its own snapshot as last week.
 
 ## State files (`${XDG_STATE_HOME:-~/.local/state}/mistakes-report/`)
 
@@ -60,7 +67,7 @@ This week is the 7 days up to the run; last week the 7 days before. After each r
 | `page-id` | The shartifacts page id. Delete it to publish a new page. |
 | `classifications.json` | `{"classes_hash", "labels": {"<item>\|<finding id>": "<class id>"}}`. Escape keys are `<folder>\|escape\|<sha1 of item, head, text>`. |
 | `snapshots/YYYY-MM-DD.json` | `{start, end, classes_hash, findings: {class: n}, escapes: {class: n}, tool_errors: [[tool, key, n]], command_exits, review_gap}` for the week ending at the run. |
-| `runs.jsonl` | One line per run: run id, UTC time, duration, items classified, calls, tokens, list-price cost, counts, page id and version, where last week came from, `logs_missing` and `removal_proposals`. |
+| `runs.jsonl` | One line per run: run id, UTC time, duration, items classified, calls, tokens, list-price cost, counts, page id and version, where last week came from, `logs_missing`, `logs_old` and `removal_proposals`. |
 | `page.html` | The last page built. |
 
 ## Run it
@@ -68,6 +75,7 @@ This week is the 7 days up to the run; last week the 7 days before. After each r
 ```
 mistakes-report                 # classify, build, publish; prints tokens, cost and the page URL
 mistakes-report --no-publish    # write page.html in the state directory and stop; saves no snapshot
+mistakes-report --copy-root DIR # read omarchy's copied logs from DIR
 ```
 
 Tests: `python3 -m unittest discover -s tests/mistakes-report` (the model and shartifacts are replaced by fakes).

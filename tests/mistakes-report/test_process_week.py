@@ -1,4 +1,4 @@
-"""The "How the process did" section on small made-up logs: a missing file, a broken line, an empty week, and the command run as it is installed.
+"""The "How the process did" section on small made-up logs: a missing file, a broken line, an empty week, two machines, and the command run as it is installed.
 
 Run: python3 tests/mistakes-report/test_process_week.py
 """
@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 REPORT = REPO / "dot_local/share/mistakes-report"
@@ -71,24 +72,34 @@ def full_logs():
         "public": [public(at(9), "pass"), public(at(2), "refused"), public(at(2), "skipped"), public(at(1), "failed")]}
 
 
-def write_logs(root, logs):
-    for key, rows in logs.items():
-        path = Path(root) / pw.LOGS[key][0]
+def write_logs(root, logs, clock=None):
+    """clock: the time of the last row of the hourly workflow log, or None for no such file."""
+    files = {pw.LOGS[key][0]: rows for key, rows in logs.items()}
+    if clock:
+        files[pw.CLOCK] = [{"utc": clock, "workflow": "hourly"}]
+    for name, rows in files.items():
+        path = Path(root) / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("".join((r if isinstance(r, str) else json.dumps(r)) + "\n" for r in rows))
 
 
 def review_log(*rows):
-    return pw.Log(pw.REVIEW, rows=[(NOW - timedelta(days=d), kind, item, n) for d, kind, item, n in rows])
+    got = [(NOW - timedelta(days=d), kind, item, n) for d, kind, item, n in rows]
+    return pw.Log(pw.REVIEW, [pw.Part(pw.REVIEW[1], "both machines", rows=got, first=min(got)[0], last=max(got)[0])])
 
 
 REVIEW = review_log((10, "escape", "app#3", 1), (4, "round", "app#8", 1), (2, "escape", "app#5", 2), (1, "round", "app#6", 1))
 
 
-def section(logs, review=REVIEW, now=NOW):
-    with tempfile.TemporaryDirectory() as root:
-        write_logs(root, logs)
-        p = pw.build(*pw.read_process(root), review, mr.windows(now), now)
+def section(logs, review=REVIEW, now=NOW, copy=None, copy_clock=None):
+    """logs: this machine's. copy: the copy of omarchy's; None builds the page as omarchy itself does, from one machine."""
+    with tempfile.TemporaryDirectory() as tmp:
+        write_logs(tmp + "/own", logs, at(0, -10))
+        where = [pw.Machine("omarchy", tmp + "/own")]
+        if copy is not None:
+            write_logs(tmp + "/copy", copy, copy_clock)
+            where = [pw.Machine("the pod", tmp + "/own"), pw.Machine("omarchy", tmp + "/copy", True)]
+        p = pw.build(*pw.read_process(where), review, mr.windows(now), now)
     return p, pw.render(p)
 
 
@@ -138,7 +149,7 @@ class GapTest(unittest.TestCase):
             logs = full_logs()
             del logs[key]
             p, html = section(logs)
-            self.assertEqual(p["missing"], ["%s (%s) is missing on this machine. Not measured: %s." % (name.capitalize(), path, pw.LOGS[key][2])])
+            self.assertEqual(p["missing"], ["%s is missing on this machine (%s). Not measured there: %s." % (name.capitalize(), path, pw.LOGS[key][2])])
             self.assertIn(path, html)
         logs = full_logs()
         del logs["land"]
@@ -147,7 +158,7 @@ class GapTest(unittest.TestCase):
             self.assertEqual({(c["value"], c["gap"]) for c in change(p, label).values()}, {(None, "the landing log is missing on this machine")}, label)
 
     def test_no_logs_at_all_shows_no_count(self):
-        p, html = section({}, pw.Log(pw.REVIEW, "is missing on this machine"))
+        p, html = section({}, pw.Log(pw.REVIEW, [pw.Part(pw.REVIEW[1], "omarchy", problem="is missing on this machine")]))
         self.assertEqual(len(p["missing"]), 6)
         self.assertEqual({c["value"] for _, _, weeks in p["changes"] for c in weeks.values()}, {None})
         self.assertEqual((p["guardrails"], p["proposed"]), ([], []))
@@ -161,7 +172,7 @@ class GapTest(unittest.TestCase):
 
     def test_a_broken_line_is_counted_and_the_rest_still_read(self):
         logs = full_logs()
-        logs["guard"] += ['{"ts": "2026-11-14T0', "[]", '{"rule": "stash", "action": "refuse"}']
+        logs["guard"] += ['{"ts": "2026-11-14T0', "[]", '{"rule": "stash", "action": "refuse"}', refuse(at(1), "poll"), '{"ts": "2026-11-1']      # the last one was cut off: skipped
         p, html = section(logs)
         self.assertEqual(p["bad"], ["the refusal log: 3"])
         self.assertIn("Lines that could not be read: the refusal log: 3.", html)
@@ -229,7 +240,7 @@ class GuardrailTest(unittest.TestCase):
         logs["guard"] = [r for r in logs["guard"] if r["rule"] != "stash" and r["ts"] >= at(20)] + [refuse(at(16), "poll", "allow")]
         p, _ = section(logs)
         self.assertNotIn("poll", [n for n, _ in p["proposed"]])
-        self.assertIn("less than 4 weeks of log behind them, so the no-catch rule does not apply yet: poll, quantitative-show-work.", " ".join(p["thin"]))
+        self.assertIn("do not have 4 full weeks of log from every machine, so the no-catch rule does not apply yet: poll, quantitative-show-work.", " ".join(p["thin"]))
 
     def test_the_flagger_is_proposed_by_its_own_rule(self):
         logs = full_logs()
@@ -237,12 +248,98 @@ class GuardrailTest(unittest.TestCase):
         self.assertIn((pw.FLAGGER, "1 new findings in 51 PRs"), section(logs)[0]["proposed"])
 
 
+class TwoMachinesTest(unittest.TestCase):
+    """The page on the pod: its own logs and the copy of omarchy's."""
+
+    def test_both_are_counted_and_a_row_in_both_files_counts_once(self):
+        logs = full_logs()
+        copy = {"land": [land(at(30), "load", "ok", "c0", 1), land(at(1), "load", "ok", "c1", 20), land(at(1, 5), "review", "written", "c1", 20, pr=20), land(at(1, 50), "result", "merged", "c1", 20),
+                         land(at(1, 51), "result", "refused", "c2", 21, failed_stage="load")],
+                "guard": [refuse(at(40), "stash"), refuse(at(3), "apply")],
+                "models": [check(at(30), "stop", "unverified-assertion", "pass"), check(at(3), "stop", "unverified-assertion", "refused", 0.5)],
+                "samples": [sample(at(1), "unverified-assertion", 10, 0.5)], "public": [public(at(9), "pass"), public(at(1), "refused")]}
+        alone, _ = section(logs)
+        p, html = section(logs, copy=copy, copy_clock=at(0, -450))
+        self.assertEqual([change(p, "PRs merged")[w] for w in ("this", "last")], [pw.cell(3), pw.cell(1)])
+        self.assertEqual(change(p, "Tries at landing that were refused")["this"], pw.cell(2))
+        self.assertEqual([rail(p, n)["caught"]["this"] for n in ("apply", "unverified-assertion", pw.PUBLIC)], [pw.cell(2)] * 3)
+        self.assertEqual(rail(p, "unverified-assertion")["cost"], "$0.75 shared by all the reply checks")
+        self.assertEqual(rail(p, "unverified-assertion")["right"], "15 of 50 sampled, 14 Nov")
+        self.assertNotIn("only</span>", html)
+        self.assertEqual(p["missing"], [])
+        self.assertIn("The logs of the pod run up to 10 min ago. The logs of omarchy run up to 7 h ago.", html)
+        same, _ = section(logs, copy=logs, copy_clock=at(0))
+        numbers = lambda p: ([weeks[w]["value"] for _, _, weeks in p["changes"] for w in weeks],  # noqa: E731
+                             [(r["name"], [c["value"] for c in r["caught"].values()], r["right"], r["bypassed"], r["cost"]) for r in p["guardrails"]])
+        self.assertEqual(numbers(same), numbers(alone))
+
+    def test_equal_rows_within_one_file_are_all_kept(self):
+        twice = [refuse(at(2), "poll")] * 2
+        p, _ = section({"guard": twice}, copy={"guard": twice + twice[:1]})
+        self.assertEqual(rail(p, "poll")["caught"]["this"]["value"], 3)
+
+    def test_a_log_not_in_the_copy_names_the_machine_each_number_covers(self):
+        copy = full_logs()
+        for key in ("land", "guard", "samples", "public"):
+            del copy[key]
+        p, html = section(full_logs(), copy=copy, copy_clock=at(0))
+        self.assertEqual(p["missing"][1], "The refusal log is not copied from omarchy (agent-harness/guard.jsonl). Not measured there: refusals by code guardrails.")
+        self.assertEqual(len(p["missing"]), 4)
+        self.assertEqual(change(p, "PRs merged")["this"], pw.cell(2, note="the pod only"))
+        self.assertEqual(rail(p, "apply")["caught"]["this"], pw.cell(1, note="the pod only"))
+        self.assertEqual(rail(p, pw.FLAGGER)["cost"], "$0.50, the pod only")
+        self.assertIn("the landing log covers the pod only", change(p, "Cost of the small models")["this"]["note"])
+        self.assertNotIn("stash", [n for n, _ in p["proposed"]])              # omarchy may have caught some: no proposal from half the picture
+        self.assertIn("omarchy: not read", html)
+
+    def test_only_the_copy_has_a_log(self):
+        logs = full_logs()
+        del logs["guard"]
+        p, _ = section(logs, copy=full_logs(), copy_clock=at(0))
+        self.assertEqual(p["missing"], ["The refusal log is missing on the pod (agent-harness/guard.jsonl). Not measured there: refusals by code guardrails."])
+        self.assertEqual(rail(p, "apply")["caught"]["this"], pw.cell(1, note="omarchy only"))
+        self.assertIn("1, omarchy only", pw.render(p))                         # logged ways past it
+
+    def test_no_copy_at_all_is_not_zero(self):
+        p, html = section({}, copy={})
+        self.assertEqual(change(p, "PRs merged")["this"]["gap"], "the landing log is missing on the pod; the landing log is not copied from omarchy")
+        self.assertIn("The logs of omarchy have no clock", html)
+
+    def test_an_old_copy_is_said_and_a_quiet_log_is_not_called_old(self):
+        for clock, alarm in ((at(1, -719), False), (at(1, -721), True), (at(5), True)):
+            p, html = section(full_logs(), copy=full_logs(), copy_clock=clock)
+            self.assertEqual([a for _, a in p["clocks"]], [False, alarm], clock)
+        self.assertIn("The logs of omarchy are old: the newest row is from 5 days ago.", html)
+        p, html = section(full_logs(), copy={**full_logs(), "public": [public(at(20), "pass")]}, copy_clock=at(0))
+        self.assertNotIn("Logs this page could not read, or that are old", html)
+        self.assertIn("The public-text log. the pod: last row 24 h ago, omarchy: last row 20 days ago", html)
+        self.assertEqual(rail(p, pw.PUBLIC)["caught"]["this"]["note"], "the pod only")
+
+    def test_a_clock_with_a_cut_off_last_line_uses_the_line_before(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "clock.jsonl"
+            path.write_text(json.dumps({"utc": at(1)}) + "\n" + '{"utc": "2026-11-1')
+            self.assertEqual(pw.last_time(path), NOW - timedelta(days=1))
+            path.write_text("")
+            self.assertIsNone(pw.last_time(path))
+
+    def test_a_rule_is_off_only_when_every_machine_switched_it_off(self):
+        self.assertFalse(rail(section(full_logs(), copy={"models": [check(at(3), "stop", "unlinked-report", "refused")]})[0], "unlinked-report")["off"])
+
+    def test_the_copy_is_skipped_only_on_omarchy_and_only_by_default(self):
+        with mock.patch.dict(os.environ, {"STEWARD_HOSTNAME": "omarchy"}):
+            self.assertEqual([m.name for m in pw.machines("/own")], ["omarchy"])
+            self.assertEqual([(m.name, m.root) for m in pw.machines("/own", "/copy")], [("the pod", "/own"), ("omarchy", "/copy")])
+        with mock.patch.dict(os.environ, {"STEWARD_HOSTNAME": "agent-host", "HOME": "/h"}):
+            self.assertEqual([(m.name, m.root, m.copied) for m in pw.machines("/own")], [("the pod", "/own", False), ("omarchy", "/h/omarchy-state", True)])
+
+
 @unittest.skipUnless(sys.platform.startswith("linux"), "the report is installed on Linux only")
 class CommandTest(unittest.TestCase):
     """The installed layout under a scratch home, through the real command. No finding needs a class, so no model is called."""
 
     def run_command(self, home):
-        env = {"HOME": str(home), "PATH": os.environ["PATH"]}
+        env = {"HOME": str(home), "PATH": os.environ["PATH"], "STEWARD_HOSTNAME": "agent-host"}
         return subprocess.run(["sh", str(home / ".local/bin/mistakes-report"), "--no-publish"], env=env, capture_output=True, text=True, timeout=60)
 
     def test_the_command_writes_the_section_and_a_run_record(self):
@@ -259,13 +356,16 @@ class CommandTest(unittest.TestCase):
             stamp = lambda m: (now - timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
             state = home / ".local/state"
             write_logs(state, {"land": [land(stamp(50), "load", "ok", "r1", 7), land(stamp(40), "review", "written", "r1", 7, pr=7), land(stamp(30), "result", "merged", "r1", 7)]})
+            write_logs(home / "omarchy-state", {"models": [check(stamp(400), "stop", "unlinked-report", "refused")]}, stamp(420))
             done = self.run_command(home)
             self.assertEqual((done.returncode, done.stderr), (0, ""))
             text = htmllib.unescape(re.sub(r"<[^>]+>", " ", (state / "mistakes-report/page.html").read_text()))
             self.assertIn("20 min", text)
-            self.assertIn("The refusal log (agent-harness/guard.jsonl) is missing on this machine.", text)
+            self.assertIn("The logs of omarchy run up to 7 h ago.", text)
+            self.assertRegex(text, r"unlinked-report\s+1\s+omarchy only")
+            self.assertIn("The refusal log is not copied from omarchy (agent-harness/guard.jsonl).", text)
             record = json.loads((state / "mistakes-report/runs.jsonl").read_text())
-            self.assertEqual((len(record["logs_missing"]), record["removal_proposals"]), (5, []))
+            self.assertEqual((len(record["logs_missing"]), len(record["logs_old"]), record["removal_proposals"]), (9, 1, []))      # 4 on each machine and the review log; the pod has no clock
 
             reader.unlink()                                   # a machine without the shared reader says so and still writes the page
             self.assertEqual(self.run_command(home).returncode, 0)
