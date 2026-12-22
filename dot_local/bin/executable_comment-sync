@@ -463,9 +463,10 @@ def is_pr_token(text):
 
 
 def pick_revision(existing, candidates):
-    """Return the highest revision token for one base id without downgrading versioned seen tokens."""
+    """Return the highest revision token for one base id without downgrading versioned seen tokens. What stands after the `@` counts only when it is a time: an older
+    saved file may hold any text there, and it must not outrank the times."""
     pool = existing | candidates
-    versioned = [t for t in pool if "@" in t]
+    versioned = [t for t in pool if is_revision(t.partition("@")[2])]
     if versioned:
         return max(versioned, key=lambda t: t.partition("@")[2])
     return next(iter(candidates))

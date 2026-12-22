@@ -234,7 +234,9 @@ class RevisionTests(unittest.TestCase):
     def test_an_older_revision_never_replaces_a_newer_seen_one(self):
         pick = runpy.run_path(str(SCRIPT))["pick_revision"]
         old, new = "issue:1@2026-01-01T09:30:00Z", "issue:1@2026-01-02T09:30:00Z"
-        for existing, candidates, kept in (({new}, {old}, new), ({old}, {new}, new), ({new}, {"issue:1"}, new), ({"issue:1"}, {old}, old), (set(), {"issue:1"}, "issue:1"), (set(), {old, new}, new)):
+        odd = "issue:1@oops"      # an older saved file may hold it, and it sorts after every time
+        for existing, candidates, kept in (({new}, {old}, new), ({old}, {new}, new), ({new}, {"issue:1"}, new), ({"issue:1"}, {old}, old), (set(), {"issue:1"}, "issue:1"), (set(), {old, new}, new),
+                                           ({odd}, {old}, old), ({odd, new}, {old}, new), ({odd}, {"issue:1"}, "issue:1")):
             with self.subTest(existing=existing, candidates=candidates):
                 self.assertEqual(pick(existing, candidates), kept)
 
@@ -483,6 +485,14 @@ class CommentSyncTests(GitHubData, unittest.TestCase):
         self.assertEqual(self.run_script("ack", "--pr", PR, "--ids", "issue:1@" + older).returncode, 0)
         self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["issue:1@" + newer]})
         self.assertEqual(self.log_rows()[-1]["acked_ids"], ["pr:" + PR + ":issue:1@" + older], "the log names the revision the caller acked")
+        self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
+
+    def test_ack_clears_a_comment_whose_saved_entry_has_text_where_the_time_goes(self):
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        self.state.write_text(json.dumps({"pr:" + PR: ["issue:1@oops"]}))
+        self.set_gh(issue=[gh_comment(1)])
+        self.assertEqual(self.run_script("check", "--pr", PR).returncode, 1)
+        self.assertEqual(self.run_script("ack", "--pr", PR, "--ids", "issue:1@" + CREATED).returncode, 0)
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
 
     def test_ack_refuses_a_revision_that_is_not_a_github_time(self):
