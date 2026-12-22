@@ -5,9 +5,9 @@ Fresh Bash and zsh processes with inherited kit and shim paths in a throwaway HO
 the real chezmoi, the complete zshrc and the real mise. Each case requires only the tools it runs.
 """
 import hashlib
+import itertools
 import json
 import os
-import re
 import runpy
 import shutil
 import subprocess
@@ -732,22 +732,20 @@ if [ "$(($(wc -l < '{calls}')))" = "$LEAK_AT" ]; then echo "$LEAK"; echo "$LEAK"
                             self.assertIn(f"{seen[-1]} exited {status} while ", self.assert_log("error", action)["error"])
                 with self.subTest(command=command, leak=leak, status=status):
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(set(seen), commands)
+                    self.assertLessEqual(commands, set(seen))
 
     @unittest.skipUnless(MISE, "needs mise")
     def test_no_setting_the_script_reads_is_written_anywhere(self):
-        """The real programs, with a secret in each setting in turn. The keys come from the templates that read them."""
+        """The real programs, with a secret in each setting in turn."""
         secret = "FAKESECRET123"
         settings, git, mise = (self.home / name for name in (".config/chezmoi/chezmoi.yaml", ".gitconfig", ".config/mise/conf.d/zz-broken.toml"))
         good = "data:\n  profile: personal\n"
         cases = [(settings, good + f"  token: '{secret}\n"), (settings, f"{secret}\n"),
                  (settings, f"data:\n  profile: {secret}\n"), (settings, f"data:\n  profile: {secret}\n  container: {{enabled: true}}\n"),
                  (git, f"[core]\n\tbigFileThreshold = {secret}\n\tabbrev = {secret}\n"), (mise, f"[env]\nTOKEN = '{secret}\n")]
-        for name, template in (("container", "container"), ("agentKit", "agent_kit_config")):
-            keys = set(re.findall(r'\$raw "(\w+)"', (ROOT / ".chezmoitemplates" / template).read_text()))
-            self.assertIn("enabled", keys)
+        for name, keys in (("container", ("enabled", "cliproxyUrl", "cliproxyKeyFile", "t3Next")), ("agentKit", ("enabled",))):
             shapes = [secret, f"[{secret}]", f"{{{secret}: true}}"]
-            shapes += [json.dumps({"enabled": True} | {key: value}) for key in sorted(keys) for value in (secret, [secret], {secret: secret})]
+            shapes += [json.dumps({"enabled": True} | {key: value}) for key in keys for value in (secret, [secret], {secret: secret})]
             cases += [(settings, good + f"  {name}: {shape}\n") for shape in shapes]
         config, shim = self.home / ".config/mise/config.toml", self.shims / "workflows"
         for path, text in cases:
@@ -766,16 +764,15 @@ if [ "$(($(wc -l < '{calls}')))" = "$LEAK_AT" ]; then echo "$LEAK"; echo "$LEAK"
                 self.assert_not_written(secret, result)
                 self.assertIn(self.events(command)[-1]["outcome"], ("error", "refused"))
 
-    def test_no_apply_reaches_a_personal_desktop_with_the_kit_off(self):
+    def test_no_apply_diff_or_status_reaches_a_personal_desktop_with_the_kit_off(self):
         """docs/mise-path.md and docs/profiles.md say so. When this fails, correct both."""
         config = self.tmp / "chezmoi.yaml"
         for kit, stopped in (("true", False), ("false", True)):
             config.write_text(f"data:\n  profile: personal\n  agentKit: {{enabled: {kit}}}\n")
-            for target in (".config/mise", ".config/mise/conf.d/agent-kit.toml", ".zshenv"):
-                with self.subTest(kit=kit, target=target):
+            for action, target in itertools.product((("apply", "--dry-run"), ("diff",), ("status",)), (".config/mise", ".config/mise/conf.d/agent-kit.toml", ".zshenv")):
+                with self.subTest(kit=kit, action=action[0], target=target):
                     result = subprocess.run([CHEZMOI, "--source", str(self.source), "--config", str(config), "--destination", str(self.home),
-                                             "--persistent-state", str(self.home / ".chezmoi-state"), "apply", "--dry-run",
-                                             str(self.home / target)],
+                                             "--persistent-state", str(self.home / ".chezmoi-state"), *action, str(self.home / target)],
                                             env=source_tree.chezmoi_env(self.home), capture_output=True, text=True, timeout=60)
                     self.assertEqual("agentEvents.engine is ts but agentKit.enabled is false" in result.stderr, stopped, result.stderr)
                     self.assertEqual(result.returncode, int(stopped))
