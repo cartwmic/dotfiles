@@ -199,6 +199,10 @@ own();
 await quiet('the item is gone', 1);
 own(['item-2', 'owner-1']);
 oneMessage('the item is back', await scan(), 'item-2:');
+t3(`[ "$1:$2" = thread:show ] && { echo '{"thread":{"id":"owner-1","activeRunId":"r"}}'; exit 0; }; ` + T3_WORKS);
+await quiet('the thread is read', 1);
+unreadable('true');
+oneMessage('and fails again', await scan(), 'item-2:');
 """)
 
     def test_a_scheduled_clear_that_keeps_being_skipped_is_told_once(self):
