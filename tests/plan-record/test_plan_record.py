@@ -102,6 +102,26 @@ class PlanRecord(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.refused("does not show this deletes item: hidden", page=page, name="plan.md", deletes=["hidden"])
 
+    def test_an_item_that_differs_by_one_character_is_not_on_the_page(self):
+        """A file name keeps its underscores, stars and dashes: the page must name the very thing that the record says is deleted."""
+        html = "<p>It goes: <code>apikey.json</code>, <b>*.log</b><br>and the old<br>job.</p>"
+        markdown = "It goes: `apikey.json`, `*.log` and *the* __old__ job, _all_ of it, a_b_c."
+        for name, page in (("plan.html", html), ("plan.md", markdown)):
+            for item in ("api_key.json", "key.json", "apikey.js", "apikey", ".log", "*.logs", "* .log", "oldjob"):
+                with self.subTest(name=name, item=item):
+                    self.refused("does not show this deletes item: " + item, page=page + " Colours on the dashboard", name=name, deletes=[item])
+            r = self.check(page=page + " Colours on the dashboard", name=name, deletes=["apikey.json", "*.log", "old job"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.check(page=markdown + " Colours on the dashboard", name="plan.md", deletes=["`apikey.json`", "the old job, all of it, a_b_c"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_the_answers_are_printed_so_two_records_that_differ_only_there_read_differently(self):
+        swapped = self.check(messages={**ALL, fx.MOVE: "no ask: chat", fx.THANKS: "in: the end"})
+        self.assertEqual(swapped.returncode, 0, swapped.stderr)
+        self.assertIn('- "Please move the export first" -> no ask: chat\n', swapped.stdout)
+        self.assertIn('- "thanks" -> in: the end\n', swapped.stdout)
+        self.assertNotEqual(swapped.stdout, self.check().stdout)
+
     def test_what_cannot_be_read_is_refused(self):
         self.refused("no T3 store", home=self.tmp / "nowhere")
         self.refused("holds no user messages for thread thread-9", threads=["thread-1", "thread-9"])

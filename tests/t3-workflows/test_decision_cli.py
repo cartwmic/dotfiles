@@ -7,6 +7,8 @@ Every test writes its log and state to a temp folder, never to the real ~/.local
     python3 tests/t3-workflows/test_decision_cli.py
 """
 import fcntl
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
@@ -371,6 +373,18 @@ class Open(Base):
         self.assertNotIn("Merge PR 12", self.log.read_text(encoding="utf-8"))
 
 
+def decision_open():
+    """The command as a module, to test its rules on their own."""
+    loader = importlib.machinery.SourceFileLoader("decision_open", str(OPEN))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("decision_open", loader))
+    loader.exec_module(module)
+    return module
+
+
+def needs_plan_record():
+    return decision_open().needs_plan_record
+
+
 class PlanRecordOnTheCard(Base):
     """A card that asks the owner to approve a plan comes with a plan record. The real plan-record runs, on a scratch T3 store."""
     PLAN = {**PAYLOAD, "decision": "Approve the plan?", "recommendation": "approve", "choices": ["approve", "reject"],
@@ -429,7 +443,7 @@ class PlanRecordOnTheCard(Base):
         self.assertNotIn("error", self.last(), "the checker's own row holds the faults")
         self.env["PLAN_RECORD_BIN"] = str(self.tmp / "missing")
         self.refused(self.PLAN, "does not pass", planRecord=record)
-        self.assertIn("plan-record could not start: [Errno 2]", self.last()["error"])
+        self.assertIn("plan-record gave no result: [Errno 2]", self.last()["error"])
         broken = self.tmp / "broken"
         broken.write_text("#!/usr/bin/env python3\nimport no_such_module\n", encoding="utf-8")
         broken.chmod(0o755)
@@ -451,24 +465,43 @@ class PlanRecordOnTheCard(Base):
             with self.subTest(value=value):
                 self.refused(self.PLAN, planRecord=value)
 
-    def test_a_card_that_asks_for_approval_of_a_plan_is_seen_however_it_is_written(self):
-        plain = {**PAYLOAD, "recommendation": "", "choices": ["yes", "no"], "links": []}
-        report = [{"label": "Findings", "url": "https://shartifacts.example.test/a/abc"}]
-        for change in ({"decision": "Approve the plan for the export job?"}, {"decision": "Do you sign off the new dashboard design?"},
-                       {"decision": "The export plan is ready. OK to build it?"}, {"decision": "Move the export?", "recommendation": "Adopt the plan."},
-                       {"decision": "Should we build the migration plan in this order?", "choices": ["approve", "revise"]},
-                       {"decision": "Export job: go ahead with the proposal?", "choices": ["now", "later"]},
-                       {"decision": "The export design is done.", "choices": [{"id": "approve", "label": "Approve"}, {"id": "no", "label": "No"}]},
-                       {"decision": "Switch the export back on?", "choices": ["approve_all", "stop"], "links": [{**report[0], "label": "Plan and findings"}]}):
-            with self.subTest(change=change):
-                self.refused({**plain, **change}, "planRecord")
+    def test_which_cards_must_say_what_they_are_about(self):
+        """The rule on its own, one trigger at a time: no other field of these cards could ask for a record."""
+        needs = needs_plan_record()
+        page = {"url": "https://shartifacts.example.test/a/abc"}
+        for card in ({"decision": "Should we proceed with the migration plan?"}, {"decision": "Shall we run with the new design?"}, {"decision": "Is the proposal good?"},
+                     {"decision": "Here is the roadmap."}, {"decision": "Blueprints: which one?"}, {"decision": "Merge PR 12? It is step 3 of the plan."},
+                     *({"recommendation": "%s the plan." % word} for word in ("Approve", "Sign off", "Accept", "Adopt", "Agree to", "Endorse", "Go ahead with", "Proceed with", "Confirm")),
+                     {"choices": ["approve_plan"]}, {"choices": ["later", {"value": "a", "description": "Approve the design"}]},
+                     {"choices": [{"id": "a", "label": "Approve"}], "links": [{**page, "label": "Plan and findings"}]}):
+            with self.subTest(needs=card):
+                self.assertTrue(needs(card))
+        for card in ({}, {"decision": "Approve buying the disk?", "recommendation": "Approve.", "choices": ["approve"], "links": [{**page, "label": "Price comparison"}]},
+                     {"decision": "Approve the wording of the design-principles rule?"}, {"decision": "The run stopped at explore-and-plan. Resume?"}, {"decision": "Is it planned?"},
+                     {"recommendation": "Approve. The plan stays as it is."}, {"choices": ["merge"], "links": [{**page, "label": "Plan"}]}, {"choices": ["approve"], "links": [page, "x"]},
+                     {"choices": [{"label": "later"}, {"value": None}]}, {"decision": None, "choices": None, "links": None}):
+            with self.subTest(free=card):
+                self.assertFalse(needs(card))
+
+    def test_the_choice_words_do_not_matter_when_the_question_names_a_plan(self):
+        for choices in (["yes", "no"], [{"value": "start", "description": "Yes, start now"}, {"value": "revise"}], []):
+            with self.subTest(choices=choices):
+                self.refused({**PAYLOAD, "decision": "Start implementing this plan?", "recommendation": "", "choices": choices, "links": []}, "planRecord")
+
+    def test_a_checker_that_never_answers_opens_no_card(self):
+        with tempfile.TemporaryDirectory() as folder:
+            slow = Path(folder) / "slow"
+            slow.write_text("#!/bin/sh\nexec sleep 60\n", encoding="utf-8")
+            slow.chmod(0o755)
+            code, out, err = decision_open().run_bin([str(slow)], "", 0.2)
+        self.assertEqual((code, out, err), (None, "", "no answer after 0.2 seconds"))
 
     def test_other_cards_open_as_before(self):
         page = {"url": "https://shartifacts.example.test/a/abc"}
         for n, change in enumerate(({"decision": "Buy the disk?", "choices": ["approve", "reject"], "links": [{**page, "label": "Price comparison"}]},
                                     {"decision": "The report on last week is done. Is it good enough to close?", "choices": ["approve", "keep-open"], "links": [{**page, "label": "Report"}]},
                                     {"decision": "Approve the wording of the design-principles rule?", "choices": ["approve", "revise"], "links": [{**page, "label": "Rule"}]},
-                                    {"decision": "Merge PR 12? It is step 3 of the plan.", "choices": ["merge", "hold"], "links": [{**page, "label": "Plan"}]},
+                                    {"decision": "Merge PR 12?", "choices": ["merge", "hold"], "links": [{**page, "label": "Plan"}]},
                                     {"choices": [{"label": "later"}, {"value": None}], "links": [page, "x"]})):
             with self.subTest(card=n):
                 card = {**PAYLOAD, "recommendation": "", **change}

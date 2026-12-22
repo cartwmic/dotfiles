@@ -4,17 +4,19 @@
     plan-record draft --plan PLAN.html --threads ID [ID ...] --since TIME --until TIME > RECORD.json
     plan-record check RECORD.json
 
-`check` exits 0 and prints one line, a summary with both lists in full, or exits 1 and lists every fault. RECORD.json holds:
+`check` exits 0 and prints a summary with both lists in full, then one line for each owner message: its first words and what became of it. Or it
+exits 1 and lists every fault. RECORD.json holds:
   plan           the plan page file, HTML or Markdown, relative to the record or absolute
   threads        the T3 threads the owner wrote in about this plan
   since, until   the time window, both ends included (UTC when no zone is given)
   messages       {message id: "in: <where in the plan>", "out: <a leaves_out item, exact text>" or "no ask: <why>"}
   deletes        what the plan deletes, a list of texts; [] says "nothing"
   leaves_out     what the owner asked for that the plan leaves out, a list of texts; [] says "nothing"
-Each deletes and leaves_out item must stand in the page's text. The check cannot see styling that hides text, so its line (which
-`decision-open` puts on the card) carries both lists for the owner to read there. A message id is <thread id>@<UTC time the message was made>.
+Each deletes and leaves_out item must stand in the page's text, letter for letter; only line breaks and spacing may differ, and in Markdown the
+marks around `code` and *emphasis* may be left out. The check cannot see styling that hides text, so what it prints (which `decision-open`
+puts on the card) carries both lists and every answer for the owner to read there. A message id is <thread id>@<UTC time the message was made>.
 `draft` prints a record to fill in, with each message's text under `text`, which `check` ignores.
-The command cannot know whether the threads and the window are the right ones, so its summary line shows them for the owner to judge.
+The command cannot know whether the threads and the window are the right ones, so its summary shows them for the owner to judge.
 
 Who wrote a message comes from T3's store through the auditing-obligations skill (authors.py); T3CODE_HOME moves the store. A store, thread or
 file that cannot be read is a refusal. A message T3 names no author for may be the owner's, so it needs an answer too and the summary counts it. Each run appends one JSON line (time, caller, record,
@@ -35,9 +37,11 @@ sys.dont_write_bytecode = True
 import authors  # noqa: E402
 
 READ_SECONDS = 60   # one thread of 10,000 messages takes about 5 s to read
+WORDS_SHOWN = 100   # characters of each message on the card, enough for the owner to know which one it was
 KINDS = {"in": "in the plan", "out": "left out", "no ask": "with no ask"}
 UNSEEN = re.compile(r"<!--.*?-->|<(script|style|title|template)\b.*?</\1\s*>", re.S | re.I)
 TAG = re.compile(r"""</?[a-z](?:"[^"]*"|'[^']*'|[^'">])*>|<![^>]*>""", re.I)
+INLINE = re.compile(r"""</?(?:a|abbr|b|cite|code|del|em|i|ins|kbd|mark|q|s|samp|small|span|strong|sub|sup|tt|u|var|wbr)(?:\s(?:"[^"]*"|'[^']*'|[^'">])*)?/?>""", re.I)
 
 
 class Refused(Exception):
@@ -50,8 +54,22 @@ def quoting(text, value):
 
 
 def flat(text):
-    """Text for comparing: spaces and Markdown marks dropped, so a line break or `code` in the page does not hide an item."""
-    return re.sub(r"[\s*_`]+", "", text)
+    """The text with each run of spaces and line breaks as one space."""
+    return " ".join(text.split())
+
+
+def unmarked(text):
+    """Markdown as a reader sees it: the marks around `code`, *emphasis* and __strong__ words dropped, and every other `*` and `_` kept, so api_key.json stays itself."""
+    parts = re.split(r"`+([^`\n]+)`+", text)   # odd parts are code, kept as they are
+    for mark in (r"\*\*|__", r"[*_]"):
+        parts[::2] = [re.sub(r"(?<![\w*])(%s)(?=[^\s*_])(.+?)(?<=[^\s*_])\1(?![\w*])" % mark, r"\2", part) for part in parts[::2]]
+    return "".join(parts)
+
+
+def shows(pages, item):
+    """Whether a page text has the item whole: `key.json` is not in `api_key.json` or `api-key.json`, nor `env` in `.env`, nor `.log` in `*.log`."""
+    whole = re.compile(r"(?<![\w*./~-])%s(?![\w*])(?![-./]\w)" % re.escape(flat(item)))
+    return any(whole.search(page) for page in pages)
 
 
 def read(path, what):
@@ -62,10 +80,13 @@ def read(path, what):
         raise Refused(quoting("%s cannot be read (%s)" % (what, type(error).__name__), error))
 
 
-def page_text(path):
-    """The page's text without comments, scripts, styles and titles, flattened. In Markdown only comments are dropped, so `<name>` in an item still matches."""
+def page_texts(path):
+    """The page's text as a reader sees it, without comments, scripts, styles and titles. In HTML a tag inside a line is nothing (`<b>api</b>_key`)
+    and any other is a space (`one<br>two`). Markdown has two readings, as written and without its marks; only its comments are dropped, so `<name>` stays."""
     seen = UNSEEN.sub("", read(path, "the plan page"))
-    return flat(seen if path.lower().endswith((".md", ".markdown")) else html.unescape(TAG.sub("", seen)))
+    if path.lower().endswith((".md", ".markdown")):
+        return flat(seen), flat(unmarked(seen))
+    return (flat(html.unescape(TAG.sub(" ", INLINE.sub("", seen)))),)
 
 
 def owner_messages(threads, since, until):
@@ -106,13 +127,13 @@ def check(path, counts):
         raise Refused("the record is not JSON: %s" % error)
     if not isinstance(record, dict) or not isinstance(record.get("plan"), str) or not isinstance(record.get("messages"), dict):
         raise Refused("the record must be one JSON object with plan (a file) and messages (an object from message id to what became of it)")
-    page = page_text(os.path.join(os.path.dirname(os.path.abspath(path)), os.path.expanduser(record["plan"])))
+    pages = page_texts(os.path.join(os.path.dirname(os.path.abspath(path)), os.path.expanduser(record["plan"])))
     faults = []
     for name in ("deletes", "leaves_out"):
         if not isinstance(record.get(name), list) or not all(isinstance(item, str) and flat(item) for item in record[name]):
             faults.append('%s must be a list of texts ("%s": [] says nothing)' % (name, name))
             record[name] = []
-        faults += [quoting("the plan page does not show this %s item" % name, item) for item in record[name] if flat(item) not in page]
+        faults += [quoting("the plan page does not show this %s item" % name, item) for item in record[name] if not shows(pages, item)]
         counts[name] = len(record[name])
     try:
         owner, unnamed = owner_messages(record.get("threads"), record.get("since"), record.get("until"))
@@ -132,9 +153,12 @@ def check(path, counts):
     if faults:
         raise Refused(*faults)
     window = " to ".join(authors.parse(record[end]).strftime("%Y-%m-%d %H:%M") for end in ("since", "until"))
-    return "Plan record: %d owner message%s%s from %d thread%s, %s UTC: %s. Deletes %s. Leaves out %s." % (
+    lists = ("%d: %s" % (len(record[name]), "; ".join(map(flat, record[name]))) if record[name] else "nothing" for name in ("deletes", "leaves_out"))
+    summary = "Plan record: %d owner message%s%s from %d thread%s, %s UTC: %s. Deletes %s. Leaves out %s. What became of each message:" % (
         len(owner), "" if len(owner) == 1 else "s", " (%d with no author in T3)" % unnamed if unnamed else "", counts["threads"], "" if counts["threads"] == 1 else "s", window,
-        ", ".join("%d %s" % (kinds[kind], words) for kind, words in KINDS.items()), *(("%d: %s" % (len(record[name]), "; ".join(" ".join(item.split()) for item in record[name])) if record[name] else "nothing") for name in ("deletes", "leaves_out")))
+        ", ".join("%d %s" % (kinds[kind], words) for kind, words in KINDS.items()), *lists)
+    said = {key: flat(text) for key, text in owner.items()}
+    return "\n".join([summary] + ['- "%s%s" -> %s' % (text[:WORDS_SHOWN], "..." if text[WORDS_SHOWN:] else "", flat(record["messages"][key])) for key, text in said.items()])
 
 
 def draft(args, counts):
