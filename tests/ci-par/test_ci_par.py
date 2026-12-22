@@ -390,6 +390,13 @@ class LinuxPoolsTest(unittest.TestCase):
         self.assertIn("tests/ci-par", pools[6])
         self.assertIn("tests/running-a-design-trial", pools[8])
         self.assertEqual(pools[9], ["a", "d"])
+        many = [mod.SHARD_DIR, *pinned, *[f"s{i}" for i in range(52)]]
+        many_pools = mod.linux_pools(many)
+        self.assertCountEqual([s for group in many_pools.values() for s in group], many[1:])
+        self.assertEqual(many_pools[6], [*mod.DEDICATED[6], "s51"])
+        self.assertEqual(many_pools[9][:4], ["s0", "s3", "s6", "s9"])
+        self.assertEqual(many_pools[10][:4], ["s1", "s4", "s7", "s10"])
+        self.assertEqual(many_pools[11][:4], ["s2", "s5", "s8", "s11"])
         self.assertCountEqual(mod.WORKFLOW_LEGS.values(), [1, 2])
         for bad in (names[1:], names + ["a"], names + [mod.SHARD_DIR], names[:1]):
             with self.assertRaises(ValueError):
@@ -617,12 +624,60 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
                 rc, out = self.leg(n)
                 self.assertNotEqual(rc, 0, out)
                 self.assertIn(message, out)
+                if n == 4:
+                    self.assertIn("ids verified", out)
         self._build_fixture_repo()
         self.marks.write_text("")
         rc, out = self.leg(9)
         self.assertEqual(rc, 0, out)
         self.assertCountEqual(self.marks.read_text().splitlines(), ["9:ord1", "9:ord4"])
         self.assertNotEqual(self.leg(0)[0], 0)
+
+    def test_workflow_shard_overlaps_dedicated_pool_in_real_leg_4(self):
+        import socket
+        import threading
+
+        sock_path = str(self.root / "barrier.sock")
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(sock_path)
+        server.listen(2)
+        server.settimeout(5)
+        arrived = []
+
+        def barrier():
+            conns = []
+            try:
+                for _ in range(2):
+                    conn, _ = server.accept()
+                    conns.append(conn)
+                    arrived.append(True)
+                for conn in conns:
+                    conn.sendall(b"ok")
+            except OSError:
+                pass
+            finally:
+                for conn in conns:
+                    conn.close()
+                server.close()
+
+        t = threading.Thread(target=barrier, daemon=True)
+        t.start()
+        body = f"""
+            import socket, unittest
+            class T(unittest.TestCase):
+                def test_overlap(self):
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        s.settimeout(5)
+                        s.connect({sock_path!r})
+                        self.assertEqual(s.recv(2), b"ok")
+        """
+        self._write_suite("tests/t3-workflows", "test_bars.py", body)
+        self._write_suite("tests/release-skills", "test_overlap.py", body)
+        rc, out = self.leg(4)
+        t.join(timeout=5)
+        self.assertEqual(len(arrived), 2, out)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ids verified", out)
 
     def test_an_unexpected_workflow_skip_fails_its_leg(self):
         self._write_suite("tests/t3-workflows", "test_bars.py", """
