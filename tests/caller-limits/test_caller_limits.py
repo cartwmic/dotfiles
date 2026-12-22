@@ -134,7 +134,7 @@ class Callers(Home):
         for seat, answer in (("Builder", ""), ("Scout", "deny")):
             with self.subTest(parent=seat):
                 parent = self.thread(seat, brief="Seat: %s" % seat)
-                self.assertEqual(self.ask(self.thread("thread:subagent:" + seat, model=SCOUT_MODEL, parent=parent), *WRITES[0][:2])[0], answer)
+                self.assertEqual(self.ask(self.thread("thread:subagent:" + seat, brief="Seat: Scout", model=SCOUT_MODEL, parent=parent), *WRITES[0][:2])[0], answer)
 
     def test_example_2_a_read_only_job_cannot_change_a_file_start_a_thread_or_change_plane(self):
         for app in ("claude", "antigravity"):
