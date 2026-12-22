@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { runCommand as runIntentCommand } from "../agent_check/intent-check.ts";
-import { appendWorkflowRow, readThreadId, sendToThread } from "./ask-owner.ts";
+import { appendWorkflowRow, isRelayTarget, readThreadId, sendToThread } from "./ask-owner.ts";
 import { trackGates } from "./stalled-items.ts";
 import { loadK8sStewards, stewardState } from "./k8s-stewards.ts";
 import type { K8sStewardSpec, StewardState } from "./k8s-stewards.ts";
@@ -33,6 +33,7 @@ export interface Candidates {
   mainAlerts: number;
   agentCheckErrors: number;
   workflowFailures: number;
+  failureIds?: string[];
   crashedRuns: number;
   // Not sent to triage and not part of the candidate count (they are already in workflowFailures): a notice that could not be delivered, or a run with no Coordinator thread to tell. The `[info]` guard never silences these.
   notifyFailures: number;
@@ -65,6 +66,7 @@ export interface Candidates {
   quietItems: QuietItem[];
   quietLeft: QuietLeft[];
   sourceErrors: number;
+  ledgerTimeouts?: number;
   // Ledger workstreams: sources read, and items in them. Not a liveness flag.
   livenessSources: number;
   // I1 observability: each liveness source's status in this scan (ledger=ok|missing|error), or not-read when the switch is off.
@@ -235,20 +237,22 @@ function stuckRuns(text: string): RunRow[] {
   return parseRuns(text).filter((r) => r.id && r.status === "failed");
 }
 const describeRun = (r: RunRow) => `run ${r.name} ${r.id.slice(0, 8)} is ${r.status}`;
+// Preserve distinctions omitted from public descriptions without journaling private details.
+const failureDigest = (key: string) => createHash("sha256").update(key).digest("hex");
 
 // One alert per stuck run: a run already alerted at its current state is not counted again. Its id stays in `alerted.runs` while the failed run is listed, and is dropped when the run
 // leaves the list (resumed, cancelled, finished) or its status, pause count or failure detail changes, so the next stuck state alerts again.
-function newStuckRuns(rows: RunRow[], alerted: Alerted): string[] {
+export function newStuckRuns(rows: RunRow[], alerted: Alerted, found: Candidates): void {
   const live = new Set(rows.map((r) => r.id));
   for (const id of Object.keys(alerted.runs)) if (!live.has(id)) delete alerted.runs[id];
-  const fresh: string[] = [];
   for (const r of rows) {
     const state = `${r.status}|${r.pauses}|${r.detail}`;
     if (alerted.runs[r.id] === state) continue;
     alerted.runs[r.id] = state;
-    fresh.push(describeRun(r));
+    found.crashedRuns += 1;
+    (found.failureIds ??= []).push(failureDigest(`run|${r.id}|${state}`));
+    found.details.push(describeRun(r));
   }
-  return fresh;
 }
 
 // Counts each log row once across overlapping scans. `key` identifies a row; the keys of rows older than the cutoff are dropped.
@@ -270,9 +274,10 @@ function pruneFailures(alerted: Alerted, now: number): void {
 // What makes two failure rows the same failure: workflow, stage, outcome and detail, with no time and no run. A row with no detail therefore matches every run of that workflow with the same stage and outcome.
 const failureKey = (row: Record<string, unknown>): string => `${row.workflow ?? ""}|${row.stage ?? ""}|${row.outcome ?? ""}|${row.detail ?? ""}`;
 // With `once`, a row already counted by an earlier scan (its key is in `alerted.rows`) is skipped, so the overlap between two scans does not count it twice.
-function scanJsonl(file: string, cutoff: number, isCandidate: (row: Record<string, unknown>) => boolean, describe: (row: Record<string, unknown>) => string, once?: { alerted: Alerted; prefix: string; repeatKey?: (row: Record<string, unknown>) => string }): { count: number; details: string[] } {
+function scanJsonl(file: string, cutoff: number, isCandidate: (row: Record<string, unknown>) => boolean, describe: (row: Record<string, unknown>) => string, once?: { alerted: Alerted; prefix: string; repeatKey?: (row: Record<string, unknown>) => string }): { count: number; details: string[]; failureIds: string[] } {
   let count = 0;
   const details: string[] = [];
+  const failureIds: string[] = [];
   for (const line of readLines(file)) {
     let row: Record<string, unknown>;
     try {
@@ -284,16 +289,21 @@ function scanJsonl(file: string, cutoff: number, isCandidate: (row: Record<strin
     if (rowTime(row) >= cutoff && isCandidate(row)) {
       if (once && !firstSight(once.alerted, `${once.prefix}|${row.utc}|${row.workflow ?? ""}|${row.stage ?? ""}|${row.outcome ?? ""}|${row.detail ?? ""}`, rowTime(row))) continue;
       if (once?.repeatKey) {
-        const key = `${once.prefix}|${once.repeatKey(row)}`;
+        const identity = once.repeatKey(row);
+        const key = `${once.prefix}|${identity}`;
         const seen = once.alerted.failures[key];
         once.alerted.failures[key] = String(seen === undefined ? rowTime(row) : Math.max(Number(seen) || 0, rowTime(row)));
         if (seen !== undefined) continue; // the same failure as one already alerted: refreshed, not counted
+        failureIds.push(failureDigest(identity));
+      } else {
+        // A rate alert shows just one example. Keep the other rows private.
+        failureIds.push(failureDigest(line));
       }
       count += 1;
       details.push(describe(row));
     }
   }
-  return { count, details };
+  return { count, details, failureIds };
 }
 
 // A trace line's time in ms: T3's spans carry nanosecond timestamps; a plain ISO `utc`/`timestamp` is accepted too.
@@ -657,12 +667,13 @@ function findOnPath(name: string): string {
 }
 
 // Raises each fault in `current` that was not alerted before and clears each key that is gone. Call it only after a good read: a failed read must not clear anything (a flapping read would alert again).
-function raiseFaults(map: Record<string, string>, current: Map<string, string>): string[] {
+export function raiseFaults(map: Record<string, string>, current: Map<string, string>, onFresh?: (key: string) => void): string[] {
   for (const key of Object.keys(map)) if (!current.has(key)) delete map[key];
   const fresh: string[] = [];
   for (const [key, detail] of current) {
     if (map[key] !== undefined) continue;
     map[key] = detail;
+    onFresh?.(key);
     fresh.push(detail);
   }
   return fresh;
@@ -757,7 +768,9 @@ async function scanThreads(dbPath: string, sqliteBin: string, alerted: Alerted, 
     const active = (await sqliteRows(bin, dbPath, ACTIVE_THREADS_SQL))[0] ?? {};
     const stalledNow = new Map<string, string>(stalled.map((r) => [`${r.thread_id}|${r.run_id}`, `stalled thread ${String(r.thread_id)} "${String(r.title ?? "")}": run ${r.run_status} with no update for ${r.age_min} min, no ask and no live child`]));
     const orphansNow = new Map<string, string>(orphans.map((r) => [String(r.subagent_id), `orphaned subagent ${String(r.subagent_id)} (${r.origin}) still running ${r.age_min} min after its last update; parent thread ${String(r.parent_thread_id)} has no open run`]));
-    const stalledFresh = raiseFaults(alerted.threads, stalledNow); // `unavailable` is not in `stalledNow`, so a good read re-arms it
+    const stalledFresh = raiseFaults(alerted.threads, stalledNow, (key) => {
+      (found.failureIds ??= []).push(failureDigest(`thread|${key}`));
+    }); // `unavailable` is not in `stalledNow`, so a good read re-arms it
     const orphanFresh = raiseFaults(alerted.orphans, orphansNow);
     alerted.threadFailStreak = 0; found.threadCheckStreak = 0; // every query above succeeded: a good read ends the streak
     found.stalledThreads += stalledFresh.length;
@@ -1360,9 +1373,9 @@ async function ledgerWorkstreamsSource(ledgerBin: string): Promise<{ rows?: unkn
 
 
 // Reads `thread show` for one task: live when it has an active run, background tasks, a blocked thread wait or a pending request. A thread that is gone (the CLI says "is no longer available", as the scratch probe showed) is "missing", which counts toward the flag.
-async function threadLiveState(t3Bin: string, id: string): Promise<"live" | "idle" | "missing"> {
+async function threadLiveState(t3Bin: string, id: string): Promise<"live" | "idle" | "missing" | "timeout"> {
   const run = await runCommandResult(t3Bin, ["thread", "show", "--messages", "1", "--json", id], { timeout: LEDGER_TIMEOUT_MS });
-  if (run.timedOut) throw new Error("thread show timed out");
+  if (run.timedOut) return "timeout";
   let parsed: unknown = null;
   try {
     parsed = JSON.parse(run.stdout);
@@ -1386,7 +1399,7 @@ async function threadLiveState(t3Bin: string, id: string): Promise<"live" | "idl
 const STALL_FLAG_KINDS = new Set(["missing-handoff", "hold-expired"]);
 const evidenceHash = (evidence: string): string => createHash("sha256").update(evidence).digest("hex").slice(0, 16);
 // `dest` is the configured Coordinator thread (readThreadId), the destination a flag's notice is keyed to.
-async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnType<typeof watchdogPaths>, now: number, alerted: Alerted, askRefs: Set<string> = new Set(), dest = ""): Promise<{ open: string[]; unknown: Set<string>; fresh: string[]; cleared: string[]; errors: string[]; early: string[] }> {
+async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnType<typeof watchdogPaths>, now: number, alerted: Alerted, askRefs: Set<string> = new Set(), dest = ""): Promise<{ open: string[]; unknown: Set<string>; fresh: string[]; cleared: string[]; errors: { task: string; detail: string }[]; ledgerTimeouts: number; early: string[] }> {
   const since = now - stallMinutes() * 60_000;
   const stallMs = stallMinutes() * 60_000;
   // Trust 2.2a liveness false alert: each stall flag still saved (open now, or cleared by this pass), with its tasks and alert time. The tasks come from the saved flag (`<kind>|<tasks>|coordinator`), read before this pass rewrites it.
@@ -1419,7 +1432,8 @@ async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnT
   const open: string[] = [];
   const fresh: string[] = [];
   const unknown = new Set<string>();
-  const errors: string[] = [];
+  const errors: { task: string; detail: string }[] = [];
+  let ledgerTimeouts = 0;
   // Keeps an item open. Its evidence is remembered, so the same flag raises one notice, not one per scan.
   // The key is `<kind>|<tasks>|<evidence hash>|<destination>`. The kind and tasks stay first (the episode lookup above reads them there), so a change of any part is a new notice.
   const flag = (id: string, evidence: string): void => {
@@ -1438,10 +1452,16 @@ async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnT
     for (const task of item.owner) {
       if (live) break;
       try {
-        live = (await threadLiveState(p.t3Bin, task)) === "live";
+        const state = await threadLiveState(p.t3Bin, task);
+        if (state === "timeout") {
+          ledgerTimeouts++;
+          readFailed = true;
+          errors.push({ task, detail: `thread-read ${item.id}: thread show timed out` });
+        }
+        live = state === "live";
       } catch (err) {
         readFailed = true;
-        errors.push(`thread-read ${item.id}: ${String((err as Error).message ?? err).split("\n")[0]}`);
+        errors.push({ task, detail: `thread-read ${item.id}: ${String((err as Error).message ?? err).split("\n")[0]}` });
       }
     }
     if (readFailed) {
@@ -1459,7 +1479,7 @@ async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnT
     delete alerted.liveness[id];
     cleared.push(id);
   }
-  return { open, unknown, fresh, cleared, errors, early: [...early] };
+  return { open, unknown, fresh, cleared, errors, ledgerTimeouts, early: [...early] };
 }
 
 // Threads waiting at an open gate or decision are not stalled.
@@ -1582,6 +1602,12 @@ async function readbackPass(found: Candidates, deliveries: DeliveryRecord[], unr
         row.body = "";
       }
     });
+    // Older relay sends waited for a receipt from a thread in another environment.
+    if (d.anchor === "unknown" && isRelayTarget(d.dest)) {
+      set("superseded");
+      appendWorkflowLog("watchdog-hourly", "superseded", "relay destination cannot be read back locally", { action: "watchdog-readback", kind: d.kind, marker: d.marker });
+      continue;
+    }
     // Old delivery records can outlive their scan, or refer to a park that has since been confirmed.
     const retired = !WATCHDOG_KINDS.has(d.kind) && d.kind !== "coordinator-reply";
     const tracksLiveness = d.kind === "liveness" || d.kind === "main-escalation";
@@ -1603,6 +1629,8 @@ async function readbackPass(found: Candidates, deliveries: DeliveryRecord[], unr
       if (d.kind === "watchdog-alert") {
         found.cardReadbackFailures += 1;
         found.cardNoticeFailures += 1;
+      } else {
+        (found.failureIds ??= []).push(failureDigest(`readback|${d.kind}|${d.dest}|${d.marker}`));
       }
       appendWorkflowLog("watchdog-hourly", "readback-failed", `${d.kind} not read back in its destination`, { action: "watchdog-readback", kind: d.kind, destination: d.dest, marker: d.marker, attempt: d.attempt, anchor: d.anchor, items: d.items ?? [] });
       // The one retry: a fresh marker and the same full text, in the same destination. Only a first attempt that kept its text retries; a second failure stays open.
@@ -1621,8 +1649,8 @@ let scanActive = false;
 type PreSend = Awaited<ReturnType<typeof preSendAnchor>>;
 // The command runner for one send. sendToThread calls it for each direct `t3 thread send <id> -` it makes: the id asked for, and the id t3 suggests after a failed first try.
 type SendRunner = Parameters<typeof sendToThread>[0];
-// Before a suggested id is sent to, its own pre-send anchor is read into `anchors` (when read-back is on), so the thread the text lands on has its own boundary.
-// The asked-for id gets no read here: its anchor is the `pre` that deliverNotice read before any send. Attempt 2 (the one retry) follows no suggestion: it stays at its saved destination.
+// Before each direct send, the target's own pre-send anchor is read into `anchors` (when `readAnchors` is on), so the thread the text lands on has its own boundary.
+// The read is here because sendToThread has chosen the direct route by now: a relay send never reads the Coordinator locally. Attempt 2 (the one retry) follows no suggestion: it stays at its saved destination.
 // Exit 130 (Watchdog kinds only: `exits` is a map, not null): a direct send to the saved destination that exits 130 is noted in `exits`, and its stderr is replaced by a neutral line,
 // so the shared client cannot read a suggested id from it and send again. deliverNotice decides whether the send was delivered, by one read-back. Other commands pass through unchanged.
 // Every other command passes through to runIntentCommand unchanged.
@@ -1630,17 +1658,15 @@ type Exit130 = { code: number; stderr130: string };
 function anchoredRunner(t3Bin: string, dest: string, attempt: number, readAnchors: boolean, anchors: Map<string, PreSend>, exits: Map<string, Exit130> | null): SendRunner {
   return async (bin: string, args: string[], opts: { timeout: number; input?: string }) => {
     const direct = args.length === 4 && args[0] === "thread" && args[1] === "send" && args[3] === "-";
-    if (direct && args[2] !== dest) {
-      if (attempt !== 1) return { code: 1, stdout: "", stderr: "a retry stays at its saved destination" };
-      if (readAnchors) {
-        let at: PreSend;
-        try {
-          at = await preSendAnchor(t3Bin, args[2]);
-        } catch {
-          at = { anchor: "unknown", runId: "", sha: "" };
-        }
-        anchors.set(args[2], at);
+    if (direct && args[2] !== dest && attempt !== 1) return { code: 1, stdout: "", stderr: "a retry stays at its saved destination" };
+    if (direct && readAnchors) {
+      let at: PreSend;
+      try {
+        at = await preSendAnchor(t3Bin, args[2]);
+      } catch {
+        at = { anchor: "unknown", runId: "", sha: "" };
       }
+      anchors.set(args[2], at);
     }
     const res = await runIntentCommand(bin, args, opts);
     if (exits === null || !direct || args[2] !== dest || res.code !== 130) return res;
@@ -1659,8 +1685,8 @@ async function deliverNotice(kind: string, dest: string, text: string, attempt =
   const p = commonPaths();
   const readback = !watchdogCheckOff("STEWARD_WATCHDOG_READBACK");
   const w130 = WATCHDOG_KINDS.has(kind); // only Watchdog's own kinds read back a 130 exit
-  // An empty destination (no Coordinator thread pinned) has no thread to read, and nothing is sent to it.
-  const pre = readback && dest !== "" ? await preSendAnchor(p.t3Bin, dest) : null; // taken before the send, so the send cannot be its own anchor
+  // The relay verifies delivery with a nonce. Its Coordinator thread cannot be read locally.
+  const readAnchors = readback && dest !== "" && !isRelayTarget(dest);
   const marker = `wd-${kind}-${watchdogNow().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const suffix = `\n\n[${marker}]`;
   let cutBody = text;
@@ -1681,24 +1707,25 @@ async function deliverNotice(kind: string, dest: string, text: string, attempt =
     cutBody = text.slice(0, NOTICE_CAP - suffix.length - tail.length) + tail;
   }
   const sentAt = watchdogNow();
-  // sendToThread sends through anchoredRunner: each suggested id gets its own anchor read before its send. A relay send names no direct id.
+  // sendToThread sends through anchoredRunner: each thread it sends to directly gets its own anchor read first. A relay send names no direct id.
   const anchors = new Map<string, PreSend>();
   const exits = w130 ? new Map<string, Exit130>() : null;
   const inScan = scanActive; // read before the send: it says whether the scan that is running will count this send
-  const runner = anchoredRunner(p.t3Bin, dest, attempt, pre !== null, anchors, exits);
+  const runner = anchoredRunner(p.t3Bin, dest, attempt, readAnchors, anchors, exits);
   const sent: SendResult = dest === "" ? { ok: false, detail: "no Coordinator thread id; the notice was not sent", route: "direct" } : await sendToThread(runner, dest, `${cutBody}${suffix}`);
-  // The thread the text landed on: a suggested id only when the send succeeded there. Its boundary is the anchor read for that thread before its own send. For `dest` that is `pre`, read before any send.
-  // A relay send lands on `dest` and keeps the Coordinator's boundary. Without a boundary for the landed id the anchor is unknown, and the send fails closed.
+  // The thread the text landed on: a suggested id only when the send succeeded there. Its boundary is the anchor read for that thread before its own send.
+  // Routing can change after the relay check above. A direct send without its boundary stays unconfirmed.
+  const localReadback = readback && sent.route !== "relay";
   const landed = sent.ok && typeof sent.threadIdUsed === "string" && sent.threadIdUsed !== "" ? sent.threadIdUsed : dest;
-  const boundary: PreSend | null = pre === null ? null : landed === dest ? pre : (anchors.get(landed) ?? null);
-  const anchorKind: DeliveryAnchor = pre === null ? "off" : boundary === null ? "unknown" : boundary.anchor;
+  const boundary = localReadback ? anchors.get(landed) ?? null : null;
+  const anchorKind: DeliveryAnchor = localReadback && dest !== "" ? boundary?.anchor ?? "unknown" : "off";
   const anchorRunId = boundary === null ? "" : boundary.runId;
   const anchorSha = boundary === null ? "" : boundary.sha;
   // Exit 130 on a direct send to the saved destination: the send may have been delivered. One read-back at that destination, after its own pre-send anchor, decides.
   // A failed read, an unknown or disabled anchor, or a marker that is not there yet all leave the send failed. Nothing is sent again.
   const exit130 = w130 && !sent.ok && sent.route === "direct" && exits?.get(dest)?.code === 130;
   let rb: "confirmed" | "pending" | "incomplete" | "off" = "off";
-  if (exit130 && pre !== null) {
+  if (exit130 && readAnchors) {
     const probe: DeliveryRecord = { kind, dest, marker, sentAt, attempt, outcome: "pending", anchor: anchorKind, anchorRunId, anchorSha, body: "" };
     try {
       rb = await readbackOnce(p.t3Bin, probe);
@@ -1709,7 +1736,7 @@ async function deliverNotice(kind: string, dest: string, text: string, attempt =
   const confirmed = exit130 && rb === "confirmed";
   // A confirmed send is a delivered send: no failure, and the card has no NOT NOTIFIED prefix. The underlying flag is not cleared here.
   const res: SendResult = confirmed ? { ...sent, ok: true, detail: "t3 exit 130; delivery confirmed by read-back" } : sent;
-  const outcome: DeliveryRecord["outcome"] = confirmed ? "confirmed" : !res.ok ? "not-sent" : readback ? "pending" : "sent";
+  const outcome: DeliveryRecord["outcome"] = confirmed ? "confirmed" : !res.ok ? "not-sent" : localReadback ? "pending" : "sent";
   mutateDeliveries(p.alertedPath, (list) => {
     list.push({ kind, dest: landed, marker, sentAt, attempt, outcome, anchor: anchorKind, anchorRunId, anchorSha, body: outcome === "pending" && attempt === 1 && kind !== "watchdog-alert" ? text : "", noticeCut, fullPath, counted: !inScan, cutCounted: false, items: extra.items ?? [], ...(exit130 ? { exitCode: 130, readback: rb } : {}) });
   });
@@ -1778,7 +1805,9 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
   pruneFailures(alerted, now); // before the scans, outside every file check: a key with no log is pruned too, and a pruned key is not refreshed by the row that re-arms it
   const crash = (what: string, err: unknown) => {
     found.crashedRuns += 1;
-    found.details.push(`${what}: ${String((err as Error).message ?? err).split("\n")[0]}`);
+    const message = String((err as Error).message ?? err);
+    if (message.includes("\n")) (found.failureIds ??= []).push(failureDigest(`crash|${what}|${message}`));
+    found.details.push(`${what}: ${message.split("\n")[0]}`);
   };
 
   const alerts = await mainCheck(now, alerted.main);
@@ -1844,11 +1873,13 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
         const live = await ledgerLiveness(items, holds.heldItems, p, now, alerted, askRefs, coordinatorNow);
         liveStanding = live.open; // Only escalate flags this scan could verify.
         found.livenessFlagged = live.fresh.length;
+        found.ledgerTimeouts = live.ledgerTimeouts;
         const freshWhy = new Map<string, string>();
         for (const id of live.fresh) {
           const kind = (alerted.liveness[id] ?? "").split("|")[0];
           const why = kind === "hold-expired" ? "its hold deadline has passed" : `no task or owner thread of its own is working or has logged in the last ${stallMinutes()} minutes`;
           freshWhy.set(id, why);
+          (found.failureIds ??= []).push(failureDigest(`liveness|${id}|${alerted.liveness[id]}`));
           found.details.push(`liveness ${kind} ${id}: ${why}`);
           appendWorkflowLog("watchdog-liveness", kind, id, { action: "watchdog-liveness", item: id, reason: why, detectMinutes: stallMinutes(), scanUtc: new Date(now).toISOString() });
         }
@@ -1866,9 +1897,10 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
           delete alerted.liveFalse[id];
           appendWorkflowLog("watchdog-liveness", "cleared", id, { action: "watchdog-liveness", item: id });
         }
-        for (const e of live.errors) {
+        for (const { task, detail } of live.errors) {
           found.sourceErrors += 1;
-          found.details.push(`source-error ${e}`);
+          (found.failureIds ??= []).push(failureDigest(`thread-read|${task}|${detail}`));
+          found.details.push(`source-error ${detail}`);
         }
         const nowIso = new Date(now).toISOString();
         for (const id of live.open) if (alerted.liveSince[id] === undefined) alerted.liveSince[id] = nowIso;
@@ -1922,6 +1954,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
         found.agentCheckErrors = r.count;
         if (r.count >= AGENT_CHECK_ERROR_THRESHOLD) {
           alerted.agentCheck = "active";
+          (found.failureIds ??= []).push(failureDigest(`agent-check|${r.failureIds.sort().join("|")}`));
           found.details.push(`${r.count} agent-check errors, e.g. ${r.details[0]}`);
         }
       }
@@ -1951,6 +1984,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
         { alerted, prefix: "failure", repeatKey: failureKey },
       );
       found.workflowFailures = r.count;
+      if (r.failureIds.length) (found.failureIds ??= []).push(...r.failureIds);
       found.details.push(...r.details);
     }
   } catch (err) {
@@ -1960,10 +1994,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
   // 3. live T3 workflow runs: a failed run is stuck and counted here. A paused run is an open item (processOpenItems), not counted here. If the list itself cannot be had, that is a crash.
   try {
     const text = p.t3ListFile ? fs.readFileSync(p.t3ListFile, "utf8") : await runText(p.t3Bin, ["workflow", "list", "--json"], { timeout: 5_000 });
-    for (const detail of newStuckRuns(stuckRuns(text), alerted)) {
-      found.crashedRuns += 1;
-      found.details.push(detail);
-    }
+    newStuckRuns(stuckRuns(text), alerted, found);
   } catch (err) {
     crash("`t3 workflow list` failed", err);
   }
@@ -1979,7 +2010,9 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
           continue; // a half-written or foreign line has no time, so it cannot be placed in the window
         }
         if (!isTraceCrash(row) || !(traceTime(row) >= cutoff)) continue;
-        if (!firstSight(alerted, `trace|${traceTime(row)}|${String((row as Record<string, unknown>).name ?? "")}|${String((row as Record<string, unknown>).spanId ?? "")}`, traceTime(row))) continue;
+        const key = `trace|${traceTime(row)}|${String((row as Record<string, unknown>).name ?? "")}|${String((row as Record<string, unknown>).spanId ?? "")}`;
+        if (!firstSight(alerted, key, traceTime(row))) continue;
+        (found.failureIds ??= []).push(failureDigest(key));
         found.traceErrors += 1;
         if (found.traceErrors === 1) found.details.push(`server trace: ${String((row as Record<string, unknown>).name ?? "?")}`);
       }
