@@ -7,6 +7,9 @@
     python3 tests/t3-hub/test_token_cuts.py -v
 """
 import json
+import os
+import re
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -55,6 +58,51 @@ class ScoutSeatTest(unittest.TestCase):
         for profile in PROFILES:
             managed = set(base.fleet_chezmoi(profile, "managed", "--include=files").split())
             self.assertTrue({".claude/fleet/seat-scout.json", ".claude/fleet/mcp-scout.json"} <= managed, profile)
+
+    def test_the_scout_may_call_only_the_t3_tool_that_hands_back_its_result(self):
+        """The rendered file on both profiles: which T3 tools the hook stops, and that its command blocks (exit 2, the only code Claude Code blocks on)
+        whatever happens to the helper it refuses through. test_scout_t3_tools_binary.py runs the same file under the installed Claude Code."""
+        for profile in PROFILES:
+            env = base.fleet_env(profile)
+            try:
+                seat = json.loads(env.render("dot_claude/fleet/seat-scout.json.tmpl"))
+                # a deny wins over everything in Claude Code, so one that names the server or the tool would take the result tool away again
+                self.assertEqual([d for d in seat["permissions"]["deny"] if d.startswith("mcp__")], [], profile)
+                self.assertTrue(set(SCOUT_DENY) <= set(seat["permissions"]["deny"]), profile)
+                (guard,) = seat["hooks"]["PreToolUse"]
+
+                def stopped(tool):
+                    return bool(re.search(guard["matcher"], tool))
+
+                self.assertFalse(stopped("mcp__t3-code__t3_submit_output"), profile)
+                for tool in ("t3_thread_send", "delegate_task", "a_tool_t3_adds_later", "t3_submit_output_v2", "not_t3_submit_output"):
+                    self.assertTrue(stopped("mcp__t3-code__" + tool), (profile, tool))
+                for tool in ("Bash", "Read", "mcp__hindsight__recall"):
+                    self.assertFalse(stopped(tool), (profile, tool))
+
+                (hook,) = guard["hooks"]
+                log = env.home / "guard.jsonl"
+
+                def refuse():
+                    r = subprocess.run(["/bin/sh", "-c", hook["command"]], input="{}", capture_output=True, text=True, timeout=30,
+                                       env=dict(os.environ, HOME=str(env.home), AGENT_HARNESS_GUARD_LOG=str(log)))
+                    return r.returncode, r.stderr
+
+                self.assertEqual(refuse()[0], 2, (profile, "no helper on disk"))
+                helper = env.home / ".local/bin/agent-refuse"
+                helper.parent.mkdir(parents=True, exist_ok=True)
+                for broken in ("exit 0", "exit 1", "kill -9 $$", "if"):
+                    helper.write_text("#!/bin/sh\n%s\n" % broken)
+                    helper.chmod(0o755)
+                    self.assertEqual(refuse()[0], 2, (profile, broken))
+                helper.write_text((REPO / "dot_local/bin/executable_agent-refuse").read_text())
+                code, said = refuse()
+                self.assertEqual(code, 2, profile)
+                self.assertIn("t3_submit_output", said)
+                (row,) = map(json.loads, log.read_text().splitlines())
+                self.assertEqual((row["action"], row["tool"], row["rule"], row["exit"]), ("refuse", "scout-seat", "t3-tool", 2))
+            finally:
+                env.close()
 
 
 if __name__ == "__main__":

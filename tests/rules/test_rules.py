@@ -54,6 +54,28 @@ class Rulebook(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "wrong denials"):
                 rules.seat_proofs(policy, {"builder": {"permissions": {"deny": denied}}}, "personal")
 
+    def test_a_class_with_an_exception_needs_a_hook_that_stops_every_other_tool_whatever_happens(self):
+        policy = {"seats": {"scout": {"deny_tool_classes": ["t3"]}},
+                  "tool_classes": {"t3": {"harnesses": {"claude": ["mcp__t3"]}, "except": "submit"}}}
+        matcher, command = "^mcp__t3__(?!submit$)", '"$HOME/.local/bin/agent-refuse" a b 2 c; exit 2'
+
+        def proofs(*groups):
+            hooks = {"PreToolUse": [{"matcher": m, "hooks": [{"type": "command", "command": c}]} for m, c in groups]}
+            return rules.seat_proofs(policy, {"scout": {"permissions": {"deny": []}, "hooks": hooks}}, "axon-work-computer")
+
+        self.assertEqual(proofs((matcher, command)), {"t3"})
+        for reason, groups in (("not stopped", []),
+                               ("not stopped", [("^mcp__other__", command)]),
+                               ("not stopped", [("^mcp__t3__(?!submit)", command)]),  # lets submit_x through
+                               ("not stopped", [("^mcp__t3__(t3_thread_send|delegate_task)$", command)]),  # a list, which a new tool is not on
+                               ("is stopped", [("^mcp__t3__", command)]),
+                               ("exits 0", [(matcher, "exit 0")]),
+                               ("exits 127", [(matcher, command.removesuffix("; exit 2"))]),
+                               ("exits 0", [(matcher, command.replace(";", " &&") + "; exit 0")]),
+                               ("exits 0", [(matcher, command.replace("; exit 2", " && exit 0; exit 2"))])):  # only a helper that says yes shows this one
+            with self.subTest(groups=groups), self.assertRaisesRegex(ValueError, reason):
+                proofs(*groups)
+
     def test_rendered_drift_and_leaks(self):
         for text in ("edited", "<!-- rule leak tier=4 -->", "[tier:4]"):
             with self.assertRaises(ValueError):

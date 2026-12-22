@@ -122,8 +122,36 @@ def report(rules, coverage):
     return "\n".join(lines)
 
 
+def check_exception(label, hooks, server, tool):
+    """Of SERVER's tools the rendered PreToolUse hooks let only TOOL through, and the command that stops the others exits 2 whatever its helper does.
+
+    Exit 2 is the only code Claude Code blocks on, and a tool the server adds later must be stopped without anyone naming it here."""
+    def commands(name):
+        return [hook["command"] for group in hooks if re.search(group["matcher"], f"{server}__{name}") for hook in group["hooks"]]
+
+    if commands(tool):
+        raise ValueError(f"{label}: {tool} is stopped")
+    stops = set()
+    for other in ("t3_thread_send", "t3_thread_list", "delegate_task", "schedule_task", "a_tool_added_later", tool + "_x", "x_" + tool):
+        if not (found := commands(other)):
+            raise ValueError(f"{label}: {other} is not stopped")
+        stops.update(found)
+    for helper in (None, "exit 0", "exit 1"):
+        with tempfile.TemporaryDirectory() as home:
+            if helper:
+                path = Path(home) / ".local/bin/agent-refuse"
+                path.parent.mkdir(parents=True)
+                path.write_text(f"#!/bin/sh\n{helper}\n")
+                path.chmod(0o755)
+            for command in sorted(stops):
+                code = subprocess.run(["/bin/sh", "-c", command], input="{}", text=True, capture_output=True, timeout=30,
+                                      env={"PATH": os.environ["PATH"], "HOME": home}).returncode
+                if code != 2:
+                    raise ValueError(f"{label}: the hook exits {code}, not 2, when its helper is {helper or 'missing'}")
+
+
 def seat_proofs(policy, seats, profile):
-    """Check both omissions and extra denials against the rendered Claude settings."""
+    """Check omissions, extra denials and the one-tool exceptions against the rendered Claude settings."""
     covered = set()
     for seat, definition in policy["seats"].items():
         classes = set(definition["deny_tool_classes"])
@@ -131,10 +159,15 @@ def seat_proofs(policy, seats, profile):
             classes.update(("user_question", "notify"))
         expected = set()
         for name in classes:
-            tools = policy["tool_classes"][name]["harnesses"]["claude"]
+            tool_class = policy["tool_classes"][name]
+            tools = tool_class["harnesses"]["claude"]
             if not tools:
                 raise ValueError(f"{name}: empty tool class")
-            expected.update(tools)
+            if "except" in tool_class:
+                for server in tools:
+                    check_exception(f"{profile}/{seat}/{name}", seats[seat].get("hooks", {}).get("PreToolUse", []), server, tool_class["except"])
+            else:
+                expected.update(tools)
         actual = set(seats[seat]["permissions"]["deny"])
         if expected != actual:
             raise ValueError(f"{profile}/{seat}: wrong denials {sorted(expected ^ actual)}")

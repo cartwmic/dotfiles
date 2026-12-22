@@ -75,8 +75,20 @@
   lost them first (dotfiles#807) and the lead kept them until 2026-11-23 ("leads drive workflows and loops"); across 1,048 main-session transcripts of 2026-11-21..23 (lead 59, coordinator 4) none of the four was called in any seat, so the lead denies them too (ask #1549).
   The homelab chat seat is left alone: its tool list is held by its own hook. Probe and numbers: coordinator-workspace token-efficiency/build-1116/L5/PROBE.md. */ -}}
 {{- $deny := list -}}
-{{- /* Scout (seats.json deny_tool_classes): a read-only seat (wide reading and searching; it reports what it found and changes nothing). Besides the four tools above, the tools that write files or start or change work are denied: Edit, Write, NotebookEdit, the worktree tools, cron, messaging, the T3 MCP server (it launches and messages threads) and design sync. Bash stays, because searching runs through it (rg, find, git log, gh reads): the seat's instructions say it changes nothing. The reader helper is the model for this list (Read, Grep and Glob only). */ -}}
-{{- range $cls := $def.deny_tool_classes -}}{{- $deny = concat $deny (get $policy.tool_classes $cls).harnesses.claude -}}{{- end -}}
+{{- /* Scout (seats.json deny_tool_classes): a read-only seat (wide reading and searching; it reports what it found and changes nothing). Besides the four tools above, the tools that write files or start or change work are denied: Edit, Write, NotebookEdit, the worktree tools, cron, messaging and design sync. Of the T3 MCP server (it launches and messages threads) only t3_submit_output is left, with which a scheduled job hands back its result: a class with `except` is blocked by the hook below, not denied here, because a deny wins over any allow. Bash stays, because searching runs through it (rg, find, git log, gh reads): the seat's instructions say it changes nothing. The reader helper is the model for this list (Read, Grep and Glob only). */ -}}
+{{- $guards := list -}}
+{{- range $cls := $def.deny_tool_classes -}}
+{{-   $class := get $policy.tool_classes $cls -}}
+{{-   if hasKey $class "except" -}}
+{{-     range $server := $class.harnesses.claude -}}
+{{- /* The matcher leaves out the one tool, so a tool the server adds later is blocked too. Only exit 2 blocks a call, so the command ends in it whatever becomes of the helper, which says and logs the refusal. */ -}}
+{{-       $command := printf `"$HOME/.local/bin/agent-refuse" %s-seat t3-tool 2 "of the T3 tools the %s seat may call only %s; say in your result what you needed another one for"; exit 2` $.seat $.seat $class.except -}}
+{{-       $guards = append $guards (dict "matcher" (printf "^%s__(?!%s$)" $server $class.except) "hooks" (list (dict "type" "command" "command" $command))) -}}
+{{-     end -}}
+{{-   else -}}
+{{-     $deny = concat $deny $class.harnesses.claude -}}
+{{-   end -}}
+{{- end -}}
 {{- /* Coordinator (seats.json deny_tool_classes): seven tools it did not call in a measured window are denied: the four above, which the coordinator shares with the worker seats, and three more here (decision #6154, narrowing #6147; the session start carried about 17K tokens of tool definitions, about 10.7K of them for tools it never called). Workflow (the coordinator hands work to leads; workflow-authoring goes off with it), AskUserQuestion (playbook rule 8c5b8ab2: the coordinator never uses the question tool, because it holds the pane and blocks every inbox event; every ask goes through the ledger), Edit and Write (it changes no file: builders do). Kept on purpose: Agent (the reader helper), Skill, Read (attachments and images), the T3 MCP tools request_secret, task_status and task_cancel (its seat text tracks and stops the delegates it starts with them, and T3 forbids stopping a delegate any other way), and the advisor. The t3-hook still allows the question tool on the coordinator's thread; this file is what takes it away. */ -}}
 
 {{- /* The former personal scout hook also blocked questions and push notifications. */ -}}
@@ -101,6 +113,7 @@
 {{- end -}}
 {{- /* Every seat file tells its session which seat it is: COORDINATOR_SEAT=<seat> in `env`. Claude Code puts a settings `env` into the session's process environment, so a hook sees it from SessionStart on (checked: tests/t3-hub/test_seat_env_binary.py runs the installed binary). The coordinator repo's rules hook reads it instead of asking T3 for the thread's parent, which timed out for 62.6% of sessions (they were told "unknown"). The coordinator's own session gets the same name from `coordinator t3 setup`, which never takes `env` from this file; the line is here so every seat file names its seat. */ -}}
 {{- $_ := set $seatFile "env" (dict "COORDINATOR_SEAT" .seat) -}}
+{{- if $guards -}}{{- $_ := set $seatFile "hooks" (dict "PreToolUse" $guards) -}}{{- end -}}
 {{- /* Builder only: a Stop hook that refuses to stop while a run-and-wake or kgate job this thread started still runs (hooks/stop_running_jobs.py; Retro proposal 12, playbook rule 19e13f7b). It fails open: a missing script or python3 allows the stop. */ -}}
 {{- if eq .seat "builder" -}}
 {{-   $_ := set $seatFile "hooks" (dict "Stop" (list (dict "hooks" (list (dict "type" "command" "command" `g="$HOME/.local/share/agent-harness/hooks/stop_running_jobs.py"; [ -r "$g" ] || exit 0; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0`))))) -}}

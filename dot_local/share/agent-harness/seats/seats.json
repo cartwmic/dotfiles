@@ -17,7 +17,7 @@
     "schedule": { "description": "cron jobs", "harnesses": { "claude": ["CronCreate", "CronDelete"] } },
     "agent_control": { "description": "messages to and stops of other agents", "harnesses": { "claude": ["SendMessage", "TaskStop"] } },
     "design_sync": { "description": "design sync", "harnesses": { "claude": ["DesignSync"] } },
-    "t3_orchestration": { "description": "the T3 MCP server, which launches and messages threads", "harnesses": { "claude": ["mcp__t3-code"] } },
+    "t3_orchestration": { "description": "the T3 MCP server, which launches and messages threads, except the tool that hands back a result", "harnesses": { "claude": ["mcp__t3-code"] }, "except": "t3_submit_output" },
     "notify": { "description": "sends a push notification to the owner's device; changes no files", "harnesses": { "claude": ["PushNotification"] } }
   },
   "mcp_scopes": {
