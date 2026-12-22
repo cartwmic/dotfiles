@@ -75,7 +75,7 @@ A false block is either of these on a change that kept the promise. After two of
 
 ## Way back
 
-One marked block in `scripts/ci-linux.sh` runs the step, and one in `tests/promise-tests/test_promise_tests.py` tests that CI starts it. This deletes both, on Linux and macOS, and the rest runs as before:
+One marked block in `scripts/ci-linux.sh` runs the step, and one in `tests/promise-tests/test_promise_tests.py` tests that CI starts it. This deletes both, on Linux and macOS, and the rest runs as before. The commit needs a `Test-edit:` line, because one block is a test:
 
 ```sh
 sed -i.bak '/^# promise tests: start/,/^# promise tests: end/d' scripts/ci-linux.sh tests/promise-tests/test_promise_tests.py &&
@@ -86,5 +86,6 @@ sed -i.bak '/^# promise tests: start/,/^# promise tests: end/d' scripts/ci-linux
 
 - It judges one pull request at a time. A pull request that weakens a test and breaks nothing passes, and so does one that takes a promise off the list; the next one is judged by what they left. Review has to catch those edits.
 - A pull request can delete the CI step itself, because `scripts/ci-linux.sh` runs from the pull request. Review has to catch that too.
+- The merge promise runs the installed hook. Whether a harness's settings still call it is not checked here.
 - The leak promise runs the leak check's command, not the git hook installed on the work computer. That hook has its own tests, which a pull request can edit.
 - The work computer's golden file is not on the list, because honest pull requests refresh it.

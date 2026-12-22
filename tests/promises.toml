@@ -3,7 +3,7 @@
 # `files` is what else the tests need from main: the folders of their helpers and data. The test files themselves always come from main.
 
 [[promise]]
-says = "Agents merge dotfiles only through land."
+says = "The merge guard installed for each agent harness refuses a raw merge of dotfiles and points to land."
 tests = ["tests/agent-kill-guard/test_merge_stopped.py::MergeStopped", "tests/agent-kill-guard/test_bash_rules.py::RawMerge"]
 files = ["tests/support"]
 
