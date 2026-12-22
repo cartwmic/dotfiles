@@ -260,8 +260,8 @@ runScenario(async () => {
   const openRuns = ['running','queued','starting','preparing','waiting'];
   const activeItems = ['command_execution','dynamic_tool'].flatMap(type =>
     ['pending','running','waiting'].map(status => ({thread:type+'-'+status, type, status})));
-  const live = [...openRuns, ...activeItems.map(i => i.thread), 'child','child-less','link','ask','background','watching'];
-  const idle = ['done','finished-running','empty','settled-link','unrelated','background-done','old-session','watch-ended','left-over'];
+  const live = [...openRuns, ...activeItems.map(i => i.thread), 'child','child-less','link','ask','watching'];
+  const idle = ['done','finished-running','empty','settled-link','unrelated','watch-ended','left-over'];
   const more = {watching:{payload:{pullRequests:[{number:1},{number:2, watch:{passed:false}}]}},
     'watch-ended':{payload:{pullRequests:[{number:1, watch:null, endedWatch:{passed:true}}]}}};
   makeT3Db(db, {
@@ -275,7 +275,6 @@ runScenario(async () => {
       {id:'helper-done', thread:'helper-done', status:'completed', done:true},
     ],
     requests: [{thread:'ask', status:'pending'}, {thread:'done', status:'answered'}],
-    sqlFile: 'ledger-live-sessions.sql',
     subagents: [
       {id:'active', thread:'child', child:'helper-busy', status:'running'},
       {id:'native', thread:'child-less', child:null, status:'running'},
@@ -297,6 +296,8 @@ echo '{"thread":{"activeRunId":"active"}}'`);
   for (const id of live) same(await threadLiveState(paths, id), 'live', id);
   for (const id of idle) same(await threadLiveState(paths, id), 'idle', id);
   for (const id of ['gone','absent']) same(await threadLiveState(paths, id), 'missing', id);
+  const made = {...paths, t3Db: t3MadeDb()};
+  for (const [id, state] of [['made-running','live'], ['made-background','live'], ['made-background-done','idle'], ['made-done','idle'], ['absent','missing']]) same(await threadLiveState(made, id), state, `${id} in T3's own database`);
   same(await threadLiveState({...paths, t3Db: db+'.absent'}, 'absent'), 'live', 'no database');
   same(await threadLiveState({...paths, sqliteBin:'/nonexistent/sqlite3'}, 'absent'), 'live', 'no sqlite');
   const broken = path.join(tmpRoot, 'broken.sqlite');
@@ -368,6 +369,17 @@ same([asks.length-untriagedCards, sends().length-untriagedSends, wdRows().at(-1)
 // A main fault: one card, one notice. This is the alert for a merge with no record.
 const main = await tick({mainAlerts:1, details:'dotfiles: merge abc123 has no review record'});
 same([main.outcome,main.cards,main.sent.map(s => s.args[2])], ['alerted:ack',1,['coord-thread']], 'main fault');
+// A run from before the stuck lines keeps its older rule: an "info, acknowledge" verdict on soft signals, or on ledger timeouts alone, opened no card. Anything else did.
+const old = async (fields, ...verdict) => { const t = await tick({stuck:undefined, ...fields}, ...verdict); return [t.outcome, t.cards]; };
+const timeouts = {candidateCount:2, sourceErrors:2, ledgerTimeouts:2};
+for (const [what, fields, verdict, want] of [
+  ['soft, acknowledged', {workflowFailures:1}, ['info','ack'], ['info-logged',0]],
+  ['ledger timeouts, acknowledged', timeouts, ['info','ack'], ['info-logged',0]],
+  ['soft, worse', {workflowFailures:1}, ['warn','ack'], ['alerted:ack',1]],
+  ['soft, to look into', {workflowFailures:1}, ['info','investigate'], ['alerted:ack',1]],
+  ['another source error', {...timeouts, ledgerTimeouts:1}, ['info','ack'], ['alerted:ack',1]],
+  ['ledger timeouts and a failure', {...timeouts, candidateCount:3, workflowFailures:1}, ['info','ack'], ['alerted:ack',1]],
+]) same(await old({details:what, ...fields}, ...verdict), want, 'an old run: '+what);
 // Stuck work: one message with every line, no card, and it says nothing was changed.
 const lines = ['stalled thread one', 'missed wake: steward-x'];
 const stuck = await tick({stalledThreads:1, missedWakes:1, candidateCount:2, details:lines.join('\n'), stuck:lines});

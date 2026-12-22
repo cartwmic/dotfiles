@@ -166,7 +166,6 @@ process.env.PLANE_SYNC_LOG = path.join(tmpState, 'agent-ops', 'plane-sync.jsonl'
 
 // The watchdog's thread and steward checks read T3's own sqlite database (through the real sqlite3 program), and the Kubernetes stewards (through kubectl and op).
 // Every scenario gets a healthy scratch database and healthy stand-ins for kubectl and op; the scenarios of section 12 change them. No run touches ~/.t3, 1Password or a cluster.
-const t3Sql = (name) => fs.readFileSync(path.resolve(wfDir, '../../tests/t3-workflows/fixtures/t3-db', name), 'utf8');
 const T3_SCHEMA = `
 CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, updated_at TEXT NOT NULL, archived_at TEXT, deleted_at TEXT, payload_json TEXT NOT NULL DEFAULT '{}', provider_instance_id TEXT);
 CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL, completed_at TEXT, ordinal INTEGER, requested_at TEXT);
@@ -175,10 +174,16 @@ CREATE TABLE scheduled_tasks (task_id TEXT PRIMARY KEY, thread_id TEXT, enabled 
 CREATE TABLE orchestration_v2_projection_runtime_requests (runtime_request_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL);
 CREATE TABLE orchestration_v2_projection_subagents (subagent_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, child_thread_id TEXT, origin TEXT NOT NULL, status TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, type TEXT NOT NULL, status TEXT NOT NULL, updated_at TEXT NOT NULL);
-` + t3Sql('provider-threads.sql');
+`;
 const sqlq = (v) => (v === null || v === undefined ? 'NULL' : `'${String(v).replace(/'/g, "''")}'`);
 const minsAgo = (m) => new Date(Date.now() - m * 60_000).toISOString();
 // rows: threads {id, title, ago, archived, deleted}, runs {id, thread, status, done}, requests {thread, status}, subagents {id, thread, child, origin, status, ago}, items {thread, type, status, ago}
+// A database T3 wrote itself (scripts/make-t3-thread-db.py lists its threads), unpacked under this scenario's tmpRoot.
+function t3MadeDb() {
+  const file = path.join(tmpRoot, 't3-made.sqlite');
+  if (!fs.existsSync(file)) fs.writeFileSync(file, require('node:zlib').gunzipSync(fs.readFileSync(path.resolve(wfDir, '../../tests/t3-workflows/fixtures/t3-made.sqlite.gz'))));
+  return file;
+}
 // The empty T3 database, built once per process under this scenario's tmpRoot by the real sqlite3 program. Only its pristine bytes are kept, in
 // _inprocState, keyed by the sqlite3 program and the schema text. Nothing is removed here: tmpRoot's cleanup owns the file.
 function emptyT3Bytes() {
@@ -187,7 +192,8 @@ function emptyT3Bytes() {
   if (!cache[key]) {
     const made = path.join(tmpRoot, 'empty-t3-schema.sqlite');
     fs.rmSync(made, { force: true });
-    execFileSync('sqlite3', ['-bail', made], { input: T3_SCHEMA });
+    const providerThreads = execFileSync('sqlite3', [t3MadeDb(), '.schema orchestration_v2_projection_provider_threads'], { encoding: 'utf8' }); // T3's own words for the table
+    execFileSync('sqlite3', ['-bail', made], { input: T3_SCHEMA + providerThreads });
     cache[key] = fs.readFileSync(made);
   }
   return cache[key];
@@ -211,7 +217,6 @@ function makeT3Db(file, rows = {}) {
   const sql = ['BEGIN;'];
   const threadIds = new Set((rows.threads || []).map((t) => t.id));
   for (const t of rows.threads || []) sql.push(`INSERT INTO orchestration_v2_projection_threads (thread_id, title, updated_at, archived_at, deleted_at, payload_json, provider_instance_id) VALUES (${sqlq(t.id)}, ${sqlq(t.title || t.id)}, ${sqlq(minsAgo(t.ago ?? 1))}, ${sqlq(t.archived ? minsAgo(5) : null)}, ${sqlq(t.deleted ? minsAgo(5) : null)}, ${sqlq(JSON.stringify(t.payload || {}))}, ${sqlq(t.seat ?? null)});`);
-  if (rows.sqlFile) sql.push(t3Sql(rows.sqlFile));   // rows kept in fixtures/t3-db
   for (const [i, r] of (rows.runs || []).entries()) sql.push(`INSERT INTO orchestration_v2_projection_runs VALUES (${sqlq(r.id)}, ${sqlq(r.thread)}, ${sqlq(r.status || 'running')}, ${sqlq(r.done ? minsAgo(1) : null)}, ${r.ordinal ?? i}, NULL);`);
   // messages {id, thread, role, at (ms since epoch), createdBy, text, streaming, extra (payload fields)}; tasks {thread, enabled}
   for (const m of rows.messages || []) sql.push(`INSERT INTO orchestration_v2_projection_messages VALUES (${sqlq(m.id)}, ${sqlq(m.thread)}, NULL, NULL, ${sqlq(m.role || 'assistant')}, ${m.streaming ? 1 : 0}, ${sqlq(new Date(m.at).toISOString())}, ${sqlq(new Date(m.at).toISOString())}, ${sqlq(JSON.stringify({ createdBy: m.createdBy ?? 'agent', text: m.text ?? 'a message', ...(m.extra || {}) }))});`);
@@ -1738,7 +1743,12 @@ async function runWithMainFault(fields = {}) {
 function told(what, ...texts) {
   const lines = script.journal['scan-recent-logs'].stuck;
   same(lines.length, texts.length, `${what}: stuck lines ${JSON.stringify(lines)}`);
-  for (const text of texts) if (!lines.some((line) => line.includes(text))) fail(`${what}: no stuck line has ${JSON.stringify(text)}: ${JSON.stringify(lines)}`);
+  const left = [...lines]; // each text takes its own line, so two texts cannot share one and leave another line unread
+  for (const text of texts) {
+    const at = left.findIndex((line) => line.includes(text));
+    if (at < 0) fail(`${what}: no other stuck line has ${JSON.stringify(text)}: ${JSON.stringify(lines)}`);
+    left.splice(at, 1);
+  }
 }
 // The invariant: with a candidate the watchdog never says "healthy", in what it returns or in what it logs.
 function neverHealthy(what, r) {

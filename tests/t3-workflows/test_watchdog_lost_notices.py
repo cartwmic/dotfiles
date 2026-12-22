@@ -42,6 +42,10 @@ const watchMidScan = () => {
   t3(T3_WORKS.replace('  workflow:*)', `  environment:*) cp '${stateFile}' '${midScan}'; echo '[]' ;;\n  workflow:*)`));
 };
 const stopHalfway = () => fs.copyFileSync(midScan, stateFile);
+// The same for a stop after the scan's last write and before anything it found was sent. Triage runs exactly there.
+const beforeSend = path.join(tmpRoot, 'before-send.json');
+process.env.WATCHDOG_TRIAGE_BIN = fakeBin('triage-'+Math.random(), `cp '${stateFile}' '${beforeSend}'; cat >/dev/null; cat '${verdictFile}'`);
+const stopBeforeSend = () => { fs.copyFileSync(beforeSend, stateFile); fs.rmSync(beforeSend); };
 const quiet = async (what, scans = 3) => {
   for (let i = 1; i <= scans; i++) same(await scan(), {cards:[], messages:[]}, `${what}: scan ${i} after it says nothing`);
 };
@@ -169,23 +173,68 @@ oneCard('a stop before the card', await scan(), 'run change f0e1d2c3 is failed')
 await quiet('after the card');
 """)
 
-    def test_a_scan_that_stops_after_saving_a_first_liveness_notice_tells_it_again_only_if_it_was_not_sent(self):
+    def test_a_scan_that_stops_after_a_first_liveness_notice_tells_it_again_only_if_it_was_not_sent(self):
         for name, mode in (("sent", "ok"), ("not-sent", "fail")):
             with self.subTest(name):
                 scenario("lost-first-liveness-" + name, r"""
 idleOwner('thing-one');
+watchMidScan();
 setSendMode('MODE');
-// Every state file the scan leaves, in order: the first with a delivery record is the one written right after the send.
-const written = [], rename = fs.renameSync;
-fs.renameSync = (from, to) => { rename(from, to); if (to === stateFile) written.push(fs.readFileSync(stateFile, 'utf8')); };
 has('the first notice', (await scan()).messages.join(), 'thing-one');
-fs.renameSync = rename;
 setSendMode('ok');
-same(written.length > 1, true, 'the scan writes again after the send');
-fs.writeFileSync(stateFile, written.find(text => JSON.parse(text).deliveries.length > 0));
-if ('MODE' === 'ok') await quiet('a stop just after the message was saved', 1);
-else oneMessage('a stop just after the failed send was saved', await scan(), 'thing-one');
+stopHalfway();
+if ('MODE' === 'ok') await quiet('a stop after the message was sent', 1);
+else oneMessage('a stop after the failed send', await scan(), 'thing-one');
 """.replace("MODE", mode))
+
+    def test_a_stop_between_the_save_and_the_send_loses_nothing(self):
+        """The scan has saved what it found, and the run ends before any message or card."""
+        scenario("handoff-stuck", r"""
+failedRun('f0e1d2c3b4a5');
+oneMessage('the lines', await scan(), 'run change f0e1d2c3 is failed');
+stopBeforeSend();
+failedRun('aa11bb22cc33');
+const both = await scan();
+oneMessage('a stop before the message', both, 'run change f0e1d2c3 is failed', 'run change aa11bb22 is failed');
+await quiet('after it');
+""")
+        scenario("handoff-card", r"""
+failedRun('f0e1d2c3b4a5');
+await scan();
+age();
+await scan();
+age();
+oneCard('not confirmed twice', await scan(), 'run change f0e1d2c3 is failed');
+stopBeforeSend();
+oneCard('a stop before the card', await scan(), 'the Coordinator was not told: ', 'run change f0e1d2c3 is failed');
+await quiet('after the card');
+""")
+        scenario("handoff-unsent-liveness", r"""
+idleOwner('parser-work');
+setSendMode('fail');
+oneCard('not sent', await scan(), 'parser-work stalled or is past its hold');
+stopBeforeSend();
+oneCard('a stop before the card', await scan(), 'parser-work stalled or is past its hold');
+await quiet('after the card');
+""")
+
+    def test_a_stop_before_the_card_of_a_main_fault_opens_it_at_the_next_scan(self):
+        scenario("handoff-main", r"""
+const {scanCandidates, watchdogPaths, dropUntold, noteTold} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+await scanCandidates(Date.now(), watchdogPaths(), async () => [MAIN_FAULT]); // a scan that finds a fault on main, and no more: nothing was sent
+oneCard('the next scan', await scan(), MAIN_FAULT);
+await quiet('after the card');
+// What was told goes, and only that.
+const untold = {main:['m1','m2'], stuck:['s1','s2'], lostNotices:['l1']};
+const saved = {untold: structuredClone(untold)};
+dropUntold(saved, {});
+same(saved.untold, untold, 'nothing told');
+dropUntold(saved, {main:['m1','other'], stuck:['s1']});
+same(saved.untold, {main:['m2'], stuck:['s2'], lostNotices:['l1']}, 'only the told lines go');
+fs.writeFileSync(stateFile, JSON.stringify({...JSON.parse(fs.readFileSync(stateFile, 'utf8')), untold}));
+noteTold({main:['m1'], stuck:['s1','s2'], lostNotices:[]});
+same(JSON.parse(fs.readFileSync(stateFile, 'utf8')).untold, {main:['m2'], stuck:[], lostNotices:['l1']}, 'and in the file');
+""")
 
     def test_a_failure_is_known_by_what_it_is(self):
         scenario("failure-key", r"""
@@ -210,11 +259,15 @@ failedRun('f0e1d2c3b4a5');
 oneMessage('another notice, left alone from here on', await scan(), 'run change f0e1d2c3 is failed');
 fs.writeFileSync(cfgApprovalsFile, fs.readFileSync(runtimeApprovalsPath, 'utf8').replace(/(  watchdog-hourly:\n(?:    .*\n)*?)    approved_by:.*\n/, '$1'));
 oneMessage('sent', await scan(), 'approval incomplete: watchdog-hourly is enabled');
+stopBeforeSend();
+oneMessage('a stop before the message', await scan(), 'approval incomplete: watchdog-hourly is enabled');
 await quiet('inside the wait');
 age();
 oneMessage('not confirmed', await scan(), 'approval incomplete: watchdog-hourly is enabled');
 age();
 oneCard('not confirmed twice', await scan(), 'approval incomplete: watchdog-hourly is enabled');
+stopBeforeSend();
+oneCard('a stop before the card', await scan(), 'approval incomplete: watchdog-hourly is enabled');
 await quiet('after the card');
 fs.copyFileSync(runtimeApprovalsPath, cfgApprovalsFile);
 """)
@@ -223,7 +276,7 @@ fs.copyFileSync(runtimeApprovalsPath, cfgApprovalsFile);
         scenario("lost-two-runs", r"""
 const row = (run, detail) => ({utc:iso(1000), workflow:'change', run, stage:'ask-owner', outcome:'notify-failed', ask:'approve-plan', detail});
 writeJsonl(wfLog, [row('run-one', 'connection refused')]);
-oneMessage('the first', await scan(), 'change run run-one');
+oneMessage('the first', await scan(), 'change run run-one, question approve-plan');
 fs.appendFileSync(wfLog, JSON.stringify(row('run-one', 'timed out')) + '\n');
 await quiet('the same run with another error text', 1);
 fs.appendFileSync(wfLog, JSON.stringify(row('run-two', 'connection refused')) + '\n');
@@ -311,8 +364,7 @@ const own = (...items) => ledger(`echo '${JSON.stringify(items.map(([name, ...th
 unreadable('true');
 own(...[1,2,3,4,5,6,7].map(n => ['item-'+n, 'owner-'+n]));
 const seven = await scan();
-oneMessage('seven threads', seven, 'the watchdog cannot read 7 owner threads', 'item-1:', 'item-5:', '; and 2 more in the log');
-same(seven.messages[0].includes('item-6'), false, 'only five are named');
+oneMessage('seven threads', seven, 'the watchdog cannot read 7 owner threads', ...[1,2,3,4,5,6,7].map(n => `item-${n} (thread owner-${n}):`));
 await quiet('the same seven');
 own(['item-1', 'owner-1']);
 await quiet('the other items are gone');
@@ -323,15 +375,15 @@ await quiet('the unreadable thread was not tried', 2);
 own(['item-1', 'owner-1']);
 await quiet('and is still unreadable');
 own(['item-2', 'owner-1']);
-oneMessage('the same thread for another item', await scan(), 'the watchdog cannot read 1 owner thread,', 'item-2:');
+oneMessage('the same thread for another item', await scan(), 'the watchdog cannot read 1 owner thread,', 'item-2 (thread owner-1):');
 own();
 await quiet('the item is gone', 1);
 own(['item-2', 'owner-1']);
-oneMessage('the item is back', await scan(), 'item-2:');
+oneMessage('the item is back', await scan(), 'item-2 (thread owner-1):');
 t3(`[ "$1:$2" = thread:show ] && { echo '{"thread":{"id":"owner-1","activeRunId":"r"}}'; exit 0; }; ` + T3_WORKS);
 await quiet('the thread is read', 1);
 unreadable('true');
-oneMessage('and fails again', await scan(), 'item-2:');
+oneMessage('and fails again', await scan(), 'item-2 (thread owner-1):');
 """)
 
     def test_a_scheduled_clear_that_keeps_being_skipped_is_told_again_after_twelve_hours(self):

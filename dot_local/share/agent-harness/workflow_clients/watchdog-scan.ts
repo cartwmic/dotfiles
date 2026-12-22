@@ -88,6 +88,8 @@ export interface Candidates {
   // What the Coordinator should have been told and was not: one line per thing named in a liveness or stuck-work notice that was not sent, or was not confirmed after its one retry.
   // The owner gets them on a card at once. Another message would only be lost the same way.
   lostNotices: string[];
+  // The `stuck` and `lostNotices` lines that an earlier scan found and nobody was told, because that scan stopped (see Untold).
+  carriedOver?: number;
 }
 
 function emptyCandidates(): Candidates {
@@ -105,6 +107,9 @@ function noteLostNotice(found: Candidates, kind: string, items: string[], unseen
   if (!STOPPED_WORK_KINDS.has(kind)) return;
   const lines = items.length === 0 ? [`a ${kind} notice`] : items.map((item) => (kind === "liveness" ? `${item} stalled or is past its hold` : item));
   if (unseen) lines[0] = `sent and never seen, so it may have cleared since: ${lines[0]}`;
+  noteNotReceived(found, lines);
+}
+function noteNotReceived(found: Candidates, lines: string[]): void {
   found.lostNotices.push(...lines);
   found.details.push(...lines.map((line) => `not received by the Coordinator: ${line}`));
 }
@@ -371,6 +376,14 @@ function isTraceCrash(row: unknown): boolean {
   return TRACE_DEFECT_MARKER.test(typeof cause === "string" ? cause : JSON.stringify(cause));
 }
 
+// Lines a scan found that are not yet in a message or on a card. The marks in Alerted are saved before anything is sent, so a scan that stops in between would leave them told to nobody.
+// They are saved in the same write as the marks (saveScan), the next scan takes them again (takeUntold), and they go once they were sent or are on the card (dropUntold). A stop can repeat a line. It cannot lose one.
+interface Untold {
+  main: string[];
+  stuck: string[];
+  lostNotices: string[];
+}
+
 // What the watchdog already alerted on, so one fault raises one alert and not one a scan. Keys: `plane` (source -> the `ts` of the row that showed the streak), `planeStale` (the newest `ts` of a stale log),
 // `wake` (workflow -> its last row's utc, or "never"), `link` (environment id -> the expiresAt alerted), `seen` (workflow -> when the watchdog first saw it approved with no row, the start of its grace),
 // `approval` (schedule -> "incomplete" once alerted: it is enabled here but has no approved_by or approved_at), `runs` (T3 run id -> the `status|pauses|detail` it was alerted at: a failed run that stays failed is one
@@ -411,6 +424,7 @@ interface Alerted {
   mainEscalated: Record<string, string>;
   // B1 receipts (Trust 2.2a): one record per watchdog send, written by deliverNotice and read back by readbackPass. Optional, so a state file from before this change still loads.
   deliveries?: DeliveryRecord[];
+  untold: Untold;
   // Liveness false alerts (Trust 2.2a): item -> the alert episode (ISO) its false-alert row was written for. Removed when the item clears.
   liveFalse: Record<string, string>;
 }
@@ -439,6 +453,8 @@ interface DeliveryRecord {
   counted?: boolean;
   // false until the next scan counts the cut notice (sweepDeliveries). With no such field, it counts only while `counted` is false (a record from before this field).
   cutCounted?: boolean;
+  // "approval": sent by a watchdog that may not run (scanOwnIncompleteApproval), which follows up these and no others.
+  subject?: "approval";
   // The items the notice names (a liveness flag, a main escalation, or a stuck-work line): how a driver matches the notice to its items.
   items?: string[];
   // How it was sent. Absent on a record from before this field.
@@ -456,7 +472,7 @@ function isoMap(v: unknown): Record<string, string> {
 }
 
 function readAlerted(file: string): Alerted {
-  const empty: Alerted = { sourceErrors: {}, crashes: {}, main: {}, liveness: {}, holdAnchor: {}, liveSince: {}, mainEscalated: {}, plane: {}, planeStale: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, failures: {}, quiet: {}, quietTries: {}, liveFalse: {} };
+  const empty: Alerted = { sourceErrors: {}, crashes: {}, main: {}, liveness: {}, holdAnchor: {}, liveSince: {}, mainEscalated: {}, plane: {}, planeStale: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, failures: {}, quiet: {}, quietTries: {}, untold: { main: [], stuck: [], lostNotices: [] }, liveFalse: {} };
   try {
     const raw = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return empty;
@@ -465,7 +481,9 @@ function readAlerted(file: string): Alerted {
       if (v && typeof v === "object" && !Array.isArray(v)) for (const [k, x] of Object.entries(v)) if (typeof x === "string") out[k] = x;
       return out;
     };
-    return { ...raw, sourceErrors: map(raw.sourceErrors), crashes: map(raw.crashes), main: map(raw.main), liveness: map(raw.liveness), holdAnchor: map(raw.holdAnchor), liveSince: map(raw.liveSince), mainEscalated: map(raw.mainEscalated), deliveries: Array.isArray(raw.deliveries) ? raw.deliveries : [], liveFalse: isoMap(raw.liveFalse), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), quiet: quietMap(raw.quiet), quietTries: triesMap(raw.quietTries) };
+    const lines = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x) => typeof x === "string") : []);
+    const untold = { main: lines(raw.untold?.main), stuck: lines(raw.untold?.stuck), lostNotices: lines(raw.untold?.lostNotices) };
+    return { ...raw, untold, sourceErrors: map(raw.sourceErrors), crashes: map(raw.crashes), main: map(raw.main), liveness: map(raw.liveness), holdAnchor: map(raw.holdAnchor), liveSince: map(raw.liveSince), mainEscalated: map(raw.mainEscalated), deliveries: Array.isArray(raw.deliveries) ? raw.deliveries : [], liveFalse: isoMap(raw.liveFalse), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), quiet: quietMap(raw.quiet), quietTries: triesMap(raw.quietTries) };
   } catch {
     return empty; // no file yet, or a damaged one: nothing is remembered, so the worst case is one repeated alert
   }
@@ -482,6 +500,31 @@ function writeAlerted(file: string, alerted: Alerted): string {
   } catch (err) {
     return String((err as Error).message ?? err).split("\n")[0];
   }
+}
+
+function takeUntold(alerted: Alerted, found: Candidates): void {
+  const { main, stuck, lostNotices } = alerted.untold;
+  found.mainAlerts += main.length;
+  found.details.unshift(...main); // the first `mainAlerts` details are the faults on main
+  noteStuck(found, ...stuck);
+  noteNotReceived(found, lostNotices);
+  found.carriedOver = stuck.length + lostNotices.length;
+}
+
+export function dropUntold(saved: Alerted, told: Partial<Untold>): void {
+  for (const key of ["main", "stuck", "lostNotices"] as const) saved.untold[key] = saved.untold[key].filter((line) => !told[key]?.includes(line));
+}
+// Every line of a scan is in the Coordinator's message or on the owner's card.
+export function noteTold(told: Untold): void {
+  mutateDeliveries(commonPaths().alertedPath, (_, saved) => dropUntold(saved, told));
+}
+
+// The scan's last write. The send and read-back records live in the file, so what they wrote is kept. `unseen` are the notices this scan gave up on: they are settled together with the lines that now carry them.
+function saveScan(file: string, alerted: Alerted, before: string, found: Candidates, unseen: string[]): string {
+  alerted.deliveries = readAlerted(file).deliveries;
+  settle(alerted.deliveries ?? [], unseen, "readback-failed");
+  alerted.untold = { main: found.details.slice(0, found.mainAlerts), stuck: [...found.stuck], lostNotices: [...found.lostNotices] };
+  return JSON.stringify(alerted) === before ? "" : writeAlerted(file, alerted);
 }
 
 // The last `bytes` of a JSONL file as parsed objects in file order. A cut first line and any line that is not JSON are skipped.
@@ -650,29 +693,26 @@ function scanIncompleteApprovals(raw: string, host: string, entries: string[], a
 // Its notice is read back like any other, or a watchdog that stopped could go unseen.
 async function scanOwnIncompleteApproval(): Promise<Candidates> {
   const found = emptyCandidates();
+  const file = commonPaths().alertedPath;
+  const alerted = readAlerted(file);
+  const before = JSON.stringify(alerted);
+  takeUntold(alerted, found);
   try {
     const raw = fs.readFileSync(approvalsPath(), "utf8");
-    const p = commonPaths();
-    const alerted = readAlerted(p.alertedPath);
-    const before = JSON.stringify(alerted);
     const entries = [...raw.matchAll(/^  ([A-Za-z0-9_-]+):\s*$/gm)].map((m) => m[1]);
     scanIncompleteApprovals(raw, stewardHostname(), entries, alerted, found);
-    if (JSON.stringify(alerted) !== before) {
-      const problem = writeAlerted(p.alertedPath, alerted);
-      if (problem) found.details.push(`could not save ${path.basename(p.alertedPath)} (alerts may repeat): ${problem}`);
-    }
   } catch {
     // no readable approvals file: nothing to alert about
   }
+  const unseen: string[] = [];
   if (!watchdogCheckOff("STEWARD_WATCHDOG_READBACK")) {
-    const file = commonPaths().alertedPath;
-    const own = (readAlerted(file).deliveries ?? []).filter((d) => d.kind === "stuck-work" && d.items?.length && d.items.every((item) => item.startsWith("approval incomplete: ")));
-    const unseen: string[] = [];
+    const own = (alerted.deliveries ?? []).filter((d) => d.subject === "approval");
     await readbackPass(found, own, undefined, unseen).catch((err) => {
       appendWorkflowLog("watchdog-hourly", "error", `read-back: ${String((err as Error).message ?? err).split("\n")[0]}`, { action: "watchdog-readback" });
     });
-    mutateDeliveries(file, (list) => settle(list, unseen, "readback-failed"));
   }
+  const problem = saveScan(file, alerted, before, found, unseen);
+  if (problem) found.details.push(`could not save ${path.basename(file)} (alerts may repeat): ${problem}`);
   return found;
 }
 
@@ -1431,7 +1471,7 @@ async function threadLiveState({ sqliteBin, t3Db, t3Bin }: Pick<ReturnType<typeo
                      WHERE i.thread_id = t.thread_id AND i.type IN ('command_execution','dynamic_tool')
                        AND i.status IN ('pending','running','waiting'))
           OR EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_threads w
-                     WHERE w.provider_thread_id = t.active_provider_thread_id
+                     WHERE w.provider_thread_id = json_extract(t.payload_json, '$.activeProviderThreadId')
                        AND json_array_length(w.payload_json, '$.pendingBackgroundTasks') > 0)
           OR EXISTS (SELECT 1 FROM json_each(t.payload_json, '$.pullRequests') l
                      WHERE json_type(l.value, '$.watch') = 'object') AS bg,
@@ -1469,7 +1509,6 @@ async function threadLiveState({ sqliteBin, t3Db, t3Bin }: Pick<ReturnType<typeo
 // A failed thread read is a named error, and that item is neither flagged nor cleared on it.
 // `askRefs` (L6) are the threads an open ask points at: an item waiting on its owner is not stalled.
 const threadReadKey = (item: string, task: string): string => `thread-read|${item}|${task}`;
-const NAMED_THREADS = 5;
 const STALL_FLAG_KINDS = new Set(["missing-handoff", "hold-expired"]);
 const evidenceHash = (evidence: string): string => createHash("sha256").update(evidence).digest("hex").slice(0, 16);
 // `dest` is the configured Coordinator thread (readThreadId), the destination a flag's notice is keyed to.
@@ -1533,14 +1572,14 @@ async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnT
         if (state === "timeout") {
           ledgerTimeouts++;
           readFailed = true;
-          errors.push({ key: threadReadKey(item.id, task), detail: `thread-read ${item.id}: thread show timed out` });
+          errors.push({ key: threadReadKey(item.id, task), detail: `thread-read ${item.id} (thread ${task}): thread show timed out` });
         } else {
           threadsRead.add(threadReadKey(item.id, task));
         }
         live = state === "live";
       } catch (err) {
         readFailed = true;
-        errors.push({ key: threadReadKey(item.id, task), detail: `thread-read ${item.id}: ${String((err as Error).message ?? err).split("\n")[0]}` });
+        errors.push({ key: threadReadKey(item.id, task), detail: `thread-read ${item.id} (thread ${task}): ${String((err as Error).message ?? err).split("\n")[0]}` });
       }
     }
     if (readFailed) {
@@ -1674,7 +1713,7 @@ function settle(list: DeliveryRecord[], markers: string[], outcome: DeliveryReco
 
 // Later scans: each pending send is read back. Not confirmed after 30 minutes: log readback-failed, count it, and retry once with a fresh marker.
 // A notice about stopped work ends in one of three ways: it is seen, all of its stalled items are gone, or it is told again (the retry, then the owner's card). It is never dropped for its age.
-// `unseen` collects the notices this pass gave up on. The caller settles them in the write that saves what the scan found, so a stop before it tells them again and loses none.
+// `unseen` collects the notices this pass gave up on. The caller settles them in the write that also keeps their lines as untold (saveScan), so a stop before it or after it tells them again and loses none.
 // A notice that was sent again is settled in the write that saves its repeat, so a stop never repeats it twice.
 async function readbackPass(found: Candidates, deliveries: DeliveryRecord[], unresolved: ReadonlySet<string> | undefined, unseen: string[]): Promise<void> {
   const p = commonPaths();
@@ -1717,7 +1756,7 @@ async function readbackPass(found: Candidates, deliveries: DeliveryRecord[], unr
       // A card's own missing receipt is diagnostic only. Retrying it would wake a quiet Coordinator.
       if (d.kind !== "watchdog-alert") {
         const age = STOPPED_WORK_KINDS.has(d.kind) ? `First sent ${new Date(d.sentAt).toISOString()} and not confirmed, so this may have cleared since.\n` : "";
-        const retried = d.attempt === 1 && d.body !== "" && (await deliverNotice(d.kind, d.dest, `${age}${d.body}`, 2, { items: d.items ?? [], repeats: d.marker })).ok;
+        const retried = d.attempt === 1 && d.body !== "" && (await deliverNotice(d.kind, d.dest, `${age}${d.body}`, 2, { items: d.items ?? [], repeats: d.marker, subject: d.subject })).ok;
         if (retried) continue;
         noteLostNotice(found, d.kind, d.items ?? [], true);
       }
@@ -1767,7 +1806,7 @@ function anchoredRunner(t3Bin: string, dest: string, attempt: number, readAnchor
 const WATCHDOG_KINDS = new Set(["watchdog-alert", "stuck-work", "liveness", "quiet", "main-escalation", "open-items"]);
 
 // Every send is saved (a failed one at once, counted once by sweepDeliveries). `extra.items` names the flags or items the notice is about.
-async function deliverNotice(kind: string, dest: string, text: string, attempt = 1, extra: { items?: string[]; repeats?: string; told?: (saved: Alerted) => void } = {}): Promise<SendResult> {
+async function deliverNotice(kind: string, dest: string, text: string, attempt = 1, extra: { items?: string[]; subject?: DeliveryRecord["subject"]; repeats?: string; told?: (saved: Alerted) => void } = {}): Promise<SendResult> {
   const p = commonPaths();
   const readback = !watchdogCheckOff("STEWARD_WATCHDOG_READBACK");
   const w130 = WATCHDOG_KINDS.has(kind); // only Watchdog's own kinds read back a 130 exit
@@ -1826,7 +1865,7 @@ async function deliverNotice(kind: string, dest: string, text: string, attempt =
   mutateDeliveries(p.alertedPath, (list, saved) => {
     if (res.ok) extra.told?.(saved);
     if (res.ok && extra.repeats !== undefined) settle(list, [extra.repeats], "readback-failed");
-    list.push({ kind, dest: landed, marker, sentAt, attempt, outcome, anchor: anchorKind, anchorRunId, anchorSha, body: outcome === "pending" && attempt === 1 && kind !== "watchdog-alert" ? text : "", noticeCut, fullPath, counted: !inScan, cutCounted: false, items: extra.items ?? [], route: res.route, ...(exit130 ? { exitCode: 130, readback: rb } : {}) });
+    list.push({ kind, dest: landed, marker, sentAt, attempt, outcome, anchor: anchorKind, anchorRunId, anchorSha, body: outcome === "pending" && attempt === 1 && kind !== "watchdog-alert" ? text : "", noticeCut, fullPath, counted: !inScan, cutCounted: false, items: extra.items ?? [], ...(extra.subject ? { subject: extra.subject } : {}), route: res.route, ...(exit130 ? { exitCode: 130, readback: rb } : {}) });
   });
   // The failure is counted on this row at once. In a scan the same failure is also counted in that scan (sweepDeliveries), once.
   const failed = res.ok ? 0 : 1;
@@ -1904,6 +1943,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
   const alerts = await mainCheck(now, alerted.main);
   found.mainAlerts = alerts.length;
   found.details.push(...alerts);
+  takeUntold(alerted, found);
 
   const readErrors = new Map<string, string>();
   const livenessOn = !watchdogCheckOff("STEWARD_WATCHDOG_LIVENESS");
@@ -2024,8 +2064,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
   const unreadThreads = freshErrors.filter(isThread).map((detail) => detail.slice("thread-read ".length));
   found.stuck.push(...freshErrors.filter((detail) => !isThread(detail)).map((detail) => `the watchdog cannot read a source, so stuck work there is not seen: ${detail}`));
   if (unreadThreads.length > 0) {
-    const more = unreadThreads.length > NAMED_THREADS ? `; and ${unreadThreads.length - NAMED_THREADS} more in the log` : "";
-    found.stuck.push(`the watchdog cannot read ${unreadThreads.length} owner thread${unreadThreads.length === 1 ? "" : "s"}, so a stall there is not seen: ${unreadThreads.slice(0, NAMED_THREADS).join("; ")}${more}`);
+    found.stuck.push(`the watchdog cannot read ${unreadThreads.length} owner thread${unreadThreads.length === 1 ? "" : "s"}, so a stall there is not seen: ${unreadThreads.join("; ")}`);
   }
 
   const unseen: string[] = [];
@@ -2092,7 +2131,8 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
           // Count a lost notice only when its workflow failure survives the same two-hour suppression.
           if (isLostNotice(row)) {
             found.notifyFailures++;
-            found.stuck.push(`a notice was not delivered, so a run may be waiting unseen: ${row.workflow ?? "?"} run ${row.run ?? "?"} (${row.outcome})`);
+            const question = typeof row["ask"] === "string" ? `, question ${row["ask"]}` : "";
+            found.stuck.push(`a notice was not delivered, so a run may be waiting unseen: ${row.workflow ?? "?"} run ${row.run ?? "?"}${question} (${row.outcome})`);
           }
           // The Coordinator's own clear keeps being skipped. This row exists only to say so.
           if (row.outcome === CLEAR_STALLED) found.stuck.push(`the Coordinator's scheduled clear is stuck: ${row.consecutiveSkips ?? "?"} skips in a row (last reason: ${row.reason ?? "?"})`);
@@ -2182,18 +2222,10 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
   found.notifyFailures += swept.notify;
   found.cardNoticeFailures += swept.card;
   scanNoticeCuts += swept.cut;
-  alerted.deliveries = readAlerted(p.alertedPath).deliveries; // the send and read-back records live in the file (deliverNotice and readbackPass write them there), so keep what they wrote
-  settle(alerted.deliveries ?? [], unseen, "readback-failed");
-  let saved = true;
-  if (JSON.stringify(alerted) !== alertedBefore) {
-    const problem = writeAlerted(p.alertedPath, alerted);
-    if (problem) {
-      saved = false;
-      found.details.push(`could not save ${path.basename(p.alertedPath)} (alerts may repeat): ${problem}`);
-    }
-  }
+  const problem = saveScan(p.alertedPath, alerted, alertedBefore, found, unseen);
+  if (problem) found.details.push(`could not save ${path.basename(p.alertedPath)} (alerts may repeat): ${problem}`);
   // A reported thread that left the list: one row, after the drop is saved, so a thread leaves once (and the row is never written twice if the save fails and the drop repeats).
-  if (saved) for (const l of found.quietLeft) appendWorkflowLog("watchdog-hourly", "left", `${l.reason}`, { action: "watchdog-quiet", threadId: l.threadId, msgId: l.msgId, reason: l.reason });
+  if (!problem) for (const l of found.quietLeft) appendWorkflowLog("watchdog-hourly", "left", `${l.reason}`, { action: "watchdog-quiet", threadId: l.threadId, msgId: l.msgId, reason: l.reason });
   return found;
 }
 
@@ -2240,6 +2272,7 @@ function firedSignals(c: Candidates): [number, string][] {
     [c.threadCheckFailures, "T3 thread check failure"],
     [c.orphanSubagents, "orphaned subagent"],
     [c.stewardFaults, "Kubernetes steward fault"],
+    [c.carriedOver ?? 0, "line that a stopped scan did not tell", "lines that a stopped scan did not tell"],
   ];
   const signals: [number, string][] = [];
   if (main.length) signals.push([main.length, main.join(", ")]);
