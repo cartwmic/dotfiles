@@ -441,6 +441,13 @@ class Digest(Base):
         self.assertEqual((self.last()["outcome"], self.last()["t3_reply"]), ("ok", "completed"))
         self.assertNotIn("FYI one", self.log.read_text(encoding="utf-8"), "the log never holds the digest")
 
+    def test_the_log_says_which_thread_asked(self):
+        ok = self.replies(json.dumps({"status": "completed", "reply": "x"}))
+        self.digest(env=dict(ok, T3CODE_THREAD_ID="main-1"))
+        self.digest(env=dict(ok, T3CODE_THREAD_ID=None))
+        self.run_cmd(DIGEST, [], env={"T3CODE_THREAD_ID": "main-1"})  # the default mode, which asks nobody
+        self.assertEqual([(r["mode"], r["thread"]) for r in self.records()], [("llm", "main-1"), ("llm", None), ("deterministic", "main-1")])
+
     def test_the_since_text_goes_into_the_request(self):
         self.digest("--since", "yesterday 09:00", env=self.replies(json.dumps({"status": "completed", "reply": "x"})))
         self.assertIn("since yesterday 09:00.", self.t3_calls()[0]["stdin"])

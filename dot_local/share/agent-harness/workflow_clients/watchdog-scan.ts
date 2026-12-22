@@ -137,6 +137,7 @@ async function trackGatesNow(): Promise<{ ran: boolean; ok: boolean; trackedAt: 
 // Every path and command can be replaced by an env var, so tests run the whole watchdog without the real T3 server, trace or OpenRouter.
 // The public Main thread id, the same value as MAIN_THREAD_ID in decision.ts. tests/replays/obl-open/run.sh fails if the two differ.
 const MAIN_THREAD_ID = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf";
+export { MAIN_THREAD_ID };
 function watchdogPaths(defaultLedger: string, defaultState: string) {
   return {
     ...commonPaths(),
