@@ -30,7 +30,12 @@ def at(days, minutes=0):
 
 def land(ts, stage, outcome, run, number, **extra):
     return {"ts": ts, "action": "land", "stage": stage, "outcome": outcome, "run": run, "change_id": run, "repo": "o/app", "prs": [number],
-            "duration_ms": 0, "reason": SECRET, **extra}
+            "duration_ms": 0, "reason": SECRET, **({"merge_sha": "c" * 40} if stage == "result" and outcome in ("merged", "approved") else {}), **extra}
+
+
+def override(ts, run, number, **extra):
+    """The owner merged it past the review: the row carries the owner's card and reason."""
+    return {**land(ts, "result", "approved", run, number), "action": "owner-override", "card": "made-up-card", **extra}
 
 
 def review(ts, outcome, run, number, round_=None, stage="review", **extra):
@@ -177,7 +182,7 @@ class ChangesTest(unittest.TestCase):
 
     def test_an_override_is_its_own_count_and_part_of_the_time_to_merge(self):
         logs = full_logs()
-        logs["land"] += [land(at(1), "load", "ok", "r5", 11), {**land(at(1, 40), "result", "approved", "o1", 11), "action": "owner-override"}]
+        logs["land"] += [land(at(1), "load", "ok", "r5", 11), override(at(1, 40), "o1", 11)]
         p, _ = section(logs)
         self.assertEqual([change(p, label)["this"]["value"] for label in ("PRs merged by land", "PRs merged by the owner's override", "Time to merge")], [2, 1, "40 min"])
         self.assertEqual(change(self.p, "PRs merged by the owner's override")["this"], pw.cell(0))
@@ -268,7 +273,7 @@ class NewMergeToolTest(unittest.TestCase):
                         (land(at(1), "review", "written", "l1", 7, prs=None, pr=7), True), (batch, True), (land(at(1), "result", "refused", "l1", 7, prs=None), True),
                         ({**review(at(1), "recorded", "v1", None, 1), "prs": [7]}, False),                                      # its PR is in pr, and only there
                         *((land(at(1), stage, outcome, "l1", 7, prs=None, pr=7), False) for stage, outcome in (("merge", "sending"), ("result", "merged"))),       # what is merged is in prs, and only there
-                        ({**land(at(1), "result", "approved", "l1", 7, prs=None, pr=7), "action": "owner-override"}, False),
+                        (override(at(1), "l1", 7, prs=None, pr=7), False),
                         (land(at(1), "load", "ok", "l1", 7, duration_ms=None), False), (review(at(1), "ok", "v1", 7, duration_ms=None), False), (review(at(1), "ok", "v1", 7), True)):
             got = pw.Part("a log", "omarchy")
             pw.parse([json.dumps(row)], pw.pick_land, got, NOW)
@@ -796,9 +801,25 @@ class FormTest(unittest.TestCase):
 class TwoMachinesTest(unittest.TestCase):
     """The page on the pod: its own logs and the copy of omarchy's."""
 
+    def test_a_landing_without_its_evidence_is_a_skipped_row_and_said(self):
+        """The shared reader counts no landing without it. Here it must not vanish: the page would say that nothing was merged."""
+        merged, passed = land(at(1), "result", "merged", "r1", 5), override(at(1), "o1", 6)
+        for good, bad in ((merged, {"merge_sha": None}), (merged, {"merge_sha": "c" * 39}), (passed, {"merge_sha": ""}), (passed, {"card": ""}), (passed, {"reason": None})):
+            for row, skipped in ((good, 0), ({**good, **bad}, 1)):
+                rows = [land(at(20), "load", "ok", "r0", 1), row, land(at(0, -5), "load", "ok", "r9", 1)]
+                p, html = section({"land": rows})
+                label = "PRs merged by the owner's override" if good is passed else "PRs merged by land"
+                self.assertEqual((change(p, label)["this"]["value"], p["bad"]), (None if skipped else 1, ["the landing log: 1"] * skipped), bad)
+                self.assertNotIn(SECRET, html)
+
+    def test_an_override_and_its_copy_with_a_fixed_word_for_the_reason_are_one(self):
+        full = [land(at(20), "load", "ok", "r0", 1), override(at(1), "o1", 6)]
+        cut = [{**row, "reason": "given"} for row in full]
+        self.assertEqual(change(section({"land": full}, copy={"land": cut})[0], "PRs merged by the owner's override")["this"]["value"], 1)
+
     def test_both_are_counted_and_a_row_in_both_files_counts_once(self):
         logs = full_logs()
-        copy = {"land": [{**land(at(30), "result", "approved", "c0", 1), "action": "owner-override"}, land(at(30), "load", "ok", "c0", 1), land(at(1), "load", "ok", "c1", 20), land(at(1, 2), "flag", "checked", "c1", 20, pr=20, cost_usd=0.25), land(at(1, 5), "review", "written", "c1", 20, pr=20), land(at(1, 50), "result", "merged", "c1", 20),
+        copy = {"land": [override(at(30), "c0", 1), land(at(30), "load", "ok", "c0", 1), land(at(1), "load", "ok", "c1", 20), land(at(1, 2), "flag", "checked", "c1", 20, pr=20, cost_usd=0.25), land(at(1, 5), "review", "written", "c1", 20, pr=20), land(at(1, 50), "result", "merged", "c1", 20),
                          land(at(1, 51), "result", "refused", "c2", 21, failed_stage="load")],
                 "guard": [refuse(at(40), "stash"), refuse(at(3), "apply")],
                 "models": [check(at(30), "stop", "unverified-assertion", "pass"), check(at(3), "stop", "unverified-assertion", "refused", 0.5)],
@@ -854,8 +875,8 @@ class TwoMachinesTest(unittest.TestCase):
         self.assertEqual((rail(p, "a")["caught"]["this"], rail(p, "a")["flagged"]["this"]), (pw.cell(1), pw.cell(0, note="the pod only")))
 
     def test_an_override_alone_is_coverage_of_its_machine(self):
-        override = {**land(at(1), "result", "approved", "o1", 1), "action": "owner-override"}
-        for logs, copy, note in (({"land": [override]}, None, ""), ({"land": [override]}, {}, "the pod only; "), ({}, {"land": [override]}, "omarchy only; ")):
+        passed = override(at(1), "o1", 1)
+        for logs, copy, note in (({"land": [passed]}, None, ""), ({"land": [passed]}, {}, "the pod only; "), ({}, {"land": [passed]}, "omarchy only; ")):
             got = change(section(logs, copy=copy)[0], "PRs merged by the owner's override")["this"]
             self.assertEqual(change(section(logs, copy=copy)[0], "Time to merge")["this"]["gap"], "the logs do not have it for any of the 1 merged PRs")       # it was never a try at landing
             self.assertEqual((got["value"], got["note"]), (1, note + "since 14 Nov, when this log starts" + ("" if copy is None else " on " + note.split(" only")[0])))

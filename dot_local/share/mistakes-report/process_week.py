@@ -191,8 +191,11 @@ def pick_land(r):
         raise ValueError("an answer that does not say whether it flagged")
     result = ""
     if stage == "result":
+        if action in ("land", "owner-override") and not shared_reader().has_evidence(r):          # the shared reader would leave it out without a word
+            raise ValueError("a landing without its merge hash, or an override without its card and reason")
         failed = text(r, "failed_stage")
         result = json.dumps({"ts": t.isoformat(), "action": action, "stage": stage, "outcome": outcome, "run": run, "change_id": text(r, "change_id"), "repo": repo, "prs": prs or [],
+                  "merge_sha": text(r, "merge_sha"), "card": text(r, "card"), "reason": "given" if r.get("reason") else "",          # never the text of the reason
                   "failed_stage": failed if failed in STAGES else "other"})
     return Land(t, kind, outcome, run, repo, tuple(prs or ()), pr if stage == "review" else None, t - timedelta(milliseconds=number(r, "duration_ms")), cost or (None if action == "review" else cost), flag, round_, positive, result)        # no duration is a TypeError: when it began is unknown. The review command writes 0 for a call with no price
 
