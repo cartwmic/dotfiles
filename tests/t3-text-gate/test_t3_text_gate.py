@@ -226,7 +226,8 @@ class Broken(Gate):
             gate = self.hooks / "t3_text_gate.py"
             gate.unlink() if text is None else gate.write_text(text)
             self.refused_only_with_text("the check of its public text did not run")
-            self.assertIsNone(self.run_hook("cursor", "CallDynamicTool", {"namespace": "x", "toolName": "y", "arguments": {"body": CLEAN}}))
+            for body in (CLEAN, 'T3 has {"namespace": "t3-code", "toolName": "create_issue"}'):
+                self.assertIsNone(self.run_hook("cursor", "CallDynamicTool", {"namespace": "x", "toolName": "create_issue", "arguments": {"body": body}}))
 
     def test_a_checker_that_hangs_is_stopped_with_everything_it_started(self):
         leak = self.hooks / "t3_text_leak.py"
@@ -286,6 +287,13 @@ class Repository(Gate):
         self.assert_repo("acme/private", repository="https://github.com/acme/private")
         self.assert_repo("acme/private", "comment_on_issue", url="https://github.com/acme/private/issues/7")
         self.assert_repo("acme/private", "comment_on_issue", key="acme/private#7")
+
+    def test_an_argument_the_tool_does_not_have_says_nothing(self):
+        self.remote("https://github.com/acme/public.git")
+        for tool, extra in (("pull_request_create", ("repository", "url", "scope", "key")), ("pull_request_respond", ("url", "scope", "key")),
+                            ("create_issue", ("repository", "url", "key")), ("comment_on_issue", ("repository", "scope"))):
+            self.assert_repo("acme/public", tool, **dict.fromkeys(extra, "acme/private"))
+        self.assert_repo("acme/private", "create_issue", scope="acme/private")
 
     def test_else_the_remote_of_the_working_folder(self):
         for url in ("https://github.com/acme/private.git", "git@github.com:acme/private.git", "ssh://git@github.com/acme/private", "https://user@github.com/acme/private/"):

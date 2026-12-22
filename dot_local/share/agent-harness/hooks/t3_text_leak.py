@@ -21,6 +21,18 @@ SLUG = r"([A-Za-z0-9-]+/[A-Za-z0-9_.-]+?)"
 GITHUB_URL = re.compile(r"(?:https?://(?:[^@/]+@)?|ssh://(?:[^@/]+@)?|[^@/:]+@)?github\.com[:/]" + SLUG + r"(?:\.git)?(?:/.*)?")
 
 
+# tool: the arguments of the tool that say where the text goes. Only these are read: T3 does not act on an argument the tool does not have.
+PULL_REQUEST = ("repository", "environmentId")
+LOCATION = {
+    "pull_request_create": ("environmentId",),
+    "pull_request_update": PULL_REQUEST,
+    "pull_request_respond": PULL_REQUEST,
+    "pull_request_review": PULL_REQUEST,
+    "create_issue": ("scope", "projectId"),
+    "comment_on_issue": ("url", "key", "projectId"),
+}
+
+
 def slug_of(address):
     """OWNER/REPO of a github.com address or a bare OWNER/REPO (with or without #N), else the unknown repository."""
     match = GITHUB_URL.fullmatch(address.strip()) or re.fullmatch(SLUG + r"(?:#\d+)?", address.strip())
@@ -29,7 +41,7 @@ def slug_of(address):
 
 def repo_of(call):
     """Where the text is going: what the call names, else the git remote of the working folder. A call for another machine or project says nothing about this folder."""
-    args = call.args
+    args = {key: call.args.get(key) for key in LOCATION[call.tool]}
     named = next((args[key] for key in ("repository", "url", "scope") if isinstance(args.get(key), str) and args[key].strip()), None)
     key = args.get("key")
     if named is None and isinstance(key, str) and not re.fullmatch(r"#?\d+", key.strip()):

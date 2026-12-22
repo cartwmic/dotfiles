@@ -78,7 +78,13 @@ MORE = [
 # Text that looks a little like a key and is not one.
 NOT_KEYS = ["ghp_ is the prefix of a classic token", "github_pat_ tokens", "the AKIA prefix", "sk-ant-api03 keys", "sk-learn-like-names-are-fine", "a risk-ant-colony", "xoxb-token", "glpat-example",
             "AIza keys", "ops_eyJ starts one", "BEGIN PRIVATE KEY", "-----BEGIN CERTIFICATE-----", "-----BEGIN PUBLIC KEY-----", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            "asiapacificregionaldata", "desk-" + "abcd" * 12]
+            "asiapacificregionaldata", "desk-" + "abcd" * 12,
+            # Words as long as a key. The random part of a key has a digit; these have none, or too few.
+            "AsiaPacificTimeZones", "AsiaPacificCountries", "ghs_ThisIsALongCamelCaseIdentifierForOneTest", "github_pat_" + "rotation_reminder_for_the_owner_" * 2,
+            "sk-admin-dashboard-navigation-component-library-v2", "sk-" + "LongCamelCaseName" * 2 + "UsedByOneTest" + "x", "xoxb-token-rotation-for-the-bot-owners",
+            "xapp-2-migration-guide-for-the-bot-owners", "aizawa-shouta-character-profile-and-history", "glpat-rotation-for-the-runner-group"]
+# Markdown emphasis and code names put an underscore right beside a key.
+MORE += [("key or token", mark + key + mark) for name, key in MORE if name == "key or token" for mark in ("_", "__", "**", "`")]
 
 
 class PublicTextCheck(unittest.TestCase):
@@ -135,7 +141,7 @@ class PublicTextCheck(unittest.TestCase):
         if node is None:
             self.skipTest("node is not installed")
         rows = json.loads(TABLE.read_text())["classes"]
-        lines = [t for _, t in MORE] + [t for n, t in SAMPLES.items() if n != "owner name"] + ["a clean line", "user agent strings", "Decision #1234", "alice at example.com"]
+        lines = [t for _, t in MORE] + [t for n, t in SAMPLES.items() if n != "owner name"] + NOT_KEYS + ["a clean line", "user agent strings", "Decision #1234", "alice at example.com"]
         lines = lines + [x.upper() for x in lines] + [x.lower() for x in lines]
         script = "const [p,l]=JSON.parse(process.argv[1]);console.log(JSON.stringify(l.map(x=>p.map(r=>new RegExp(r,'iu').test(x)))))"
         done = subprocess.run([node, "-e", script, json.dumps([[r["pattern"] for r in rows], lines])], capture_output=True, text=True)
@@ -148,6 +154,14 @@ class PublicTextCheck(unittest.TestCase):
     def test_text_that_only_resembles_a_key_passes(self):
         result = self.run_check(*self.body("\n".join(NOT_KEYS + [line.upper() for line in NOT_KEYS if "BEGIN" not in line]) + "\n"))
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_long_line_of_key_prefixes_is_read_quickly(self):
+        # A pattern that looks ahead without a limit reads the rest of the line again from each prefix: minutes for a line like this.
+        (pattern,) = [row["pattern"] for row in json.loads(TABLE.read_text())["classes"] if row["name"] == "key or token"]
+        for prefix in ("ghp_", "github_pat_", "AKIA", "sk-ant-", "sk-", "xoxb-", "xapp-1-", "AIza", "glpat-"):
+            code = "import re, sys; re.search(sys.argv[1], sys.argv[2] * 40000, re.I)"
+            with self.subTest(prefix):
+                subprocess.run([sys.executable, "-c", code, pattern, prefix], check=True, timeout=10)
 
     def test_the_work_render_is_the_table_without_the_key_class(self):
         work, personal = (json.loads(public_text_table.render(profile))["classes"] for profile in ("axon-work-computer", "personal"))

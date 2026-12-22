@@ -67,7 +67,7 @@ def read_call(harness, raw):
     try:
         payload = vouch_adapter.parse_payload(harness, raw, dict.fromkeys(TEXT_TOOLS, SERVER))
     except (ValueError, RecursionError):
-        if any(tool in raw for tool in TEXT_TOOLS):
+        if any(tool in raw for tool in TEXT_TOOLS) and ("MCP:" in raw or SERVER in raw.replace("_", "-")):
             raise ValueError("the hook payload is not a complete JSON tool call")
         return None
     prefix, _, tool = (payload or {}).get("tool_name", "").rpartition("__")
