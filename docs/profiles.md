@@ -126,6 +126,8 @@ Both profiles, by decision (no row, because no profile is left out): the shartif
 
 ## Agent seat instances
 
+Builder and scout are model settings, not roles (`helper_settings` in `seats/seats.json`): each has a row in the model table and a settings file, and no role file.
+
 One T3 provider instance per agent seat, so a seat starts with its own settings instead of the default ones. The instances are in `~/.t3/userdata/settings.json` (source `dot_t3/private_userdata/modify_private_settings.json.tmpl`; the instances are written on personal macOS and personal Linux, and the work profile's restricted work mode writes none of them). The files they point at deploy on both desktop profiles: `~/.claude/fleet/seat-<seat>.json`, `~/.claude/fleet/mcp.json` and `~/.claude/agents/reader.md`. A seat file is read when a session starts, so an edit reaches the next session only. Which model each seat runs is not in this doc: it is `~/.config/agent-harness/seat-models.json` (`seat-models show`).
 
 Prompt cache lifetime: only `seat-reviewer` has `FORCE_PROMPT_CACHING_5M=1` in its `environment` (Claude Code 2.1.325 reads it, so every request of the session writes the 5-minute cache, subagents and helpers included); every other instance keeps the 1-hour default. Reason (audit-1116 proposal 2.2): only 0.4% of reviewer requests arrive more than 5 minutes after the last one, and 1-hour writes cost reviewers about $125-$296 a week more. T3 reads each turn's actual lifetime, so its "compact before the cache expires" window becomes about 3 minutes after a run for a 5-minute session; the reviewer instance sets `config.idleCompaction` to `off` so that compaction does not fire for it. Personal macOS and Linux only, like the rest of the instances.

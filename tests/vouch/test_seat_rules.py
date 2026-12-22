@@ -3,6 +3,7 @@
 
     python3 -m unittest discover -s tests/vouch -v
 """
+import json
 import re
 import sys
 import unittest
@@ -17,7 +18,7 @@ IGNORE = (REPO / ".chezmoiignore").read_text(encoding="utf-8")
 
 INVENTORY = ("~/.t3/workflows/*.ts", "canonical/skills", "~/.local/bin")
 SIGN_OFF = ("vouch verify", "--level sign-off", "claim-check")
-SWARM = ("scout seat", "seat-models get scout", "Hindsight", "qmd")
+SWARM = ("cheap helpers", "seat-models get scout", "Hindsight", "qmd")
 
 
 def rules(seat):
@@ -34,9 +35,9 @@ class SeatRules(unittest.TestCase):
         self.need("lead", INVENTORY)
         self.need("coordinator", ("lead.md", "inventory-before-planning"))
 
-    def test_lead_and_coordinator_route_audit_swarms_to_scouts_with_hindsight_and_qmd_context(self):
+    def test_lead_and_coordinator_route_audit_swarms_to_cheap_helpers_with_hindsight_and_qmd_context(self):
         self.need("lead", SWARM)
-        self.need("coordinator", ("lead.md", "scout-gathered audits", "Hindsight", "qmd"))
+        self.need("coordinator", ("lead.md", "helper-gathered audits", "Hindsight", "qmd"))
 
     def test_lead_and_coordinator_require_a_real_vouch_sign_off_on_audits_and_closeout(self):
         self.need("lead", SIGN_OFF + ("closeout", "vouch.ts", "vouch --help", "Waive", "vouch waive"))
@@ -68,10 +69,23 @@ class SeatRules(unittest.TestCase):
             self.assertIsNone(rulebook.CITED_ID.search(text), f"{name} cites a bare rule id: {rulebook.CITED_ID.search(text) and rulebook.CITED_ID.search(text).group(0)}")
 
     def test_owner_required_audits(self):
-        self.assertIn("**Model:** `seat-models get scout`", rules("scout"))  # R16
+        self.assertIn("scout model setting (`seat-models get scout`)", rules("lead"))  # R16: scout is a model setting, so the lead's rules name it
         shared = (SEATS.parent / "canonical/instructions/AGENTS.md").read_text()
         self.assertIn("harness's question tool", shared)  # L22
         self.assertIn("about 120 words", shared)  # L23
+
+    def test_builder_and_scout_are_model_settings_not_roles(self):
+        policy = json.loads((SEATS / "seats.json").read_text())
+        self.assertEqual(set(policy["seats"]), {"coordinator", "lead", "reviewer", "computer", "homelab-chat"})  # main's role runs in its own app
+        self.assertEqual(set(policy["helper_settings"]), {"builder", "scout"})
+        self.assertEqual({p.stem for p in SEATS.glob("*.md")} - {"CONTRACT"}, {"main", "coordinator", "lead", "reviewer", "computer"})
+        seed = json.loads((REPO / "dot_config/private_agent-harness/create_seat-models.json").read_text())
+        for name, setting in policy["helper_settings"].items():
+            self.assertNotIn("playbook", setting)
+            self.assertIn(name, seed)  # the owner still picks what helpers and scheduled reads run on
+            self.assertIn(f"seat-models get {name}", rules("lead"))
+        self.assertIn("starts with `Seat: Scout`", rules("lead"))  # the scheduled reads start the same way
+        self.assertIn("starts with `Seat: Builder`", rules("lead"))  # tells a helper that builds from a lead, in T3's own record
 
     def test_no_invented_playbook_ids_were_added_for_the_new_rules(self):
         # The new bullets cite no playbook id (`ecd63156`-style): an id must come from the playbook, not from a builder.
@@ -93,7 +107,7 @@ class SeatRules(unittest.TestCase):
         self.need("coordinator", ("decision-open", "decision-answer", "gate-park --recommend", "--help", "URGENT:", "digest", "fail closed on exit 1", "urgent: true", "lead.md", "decision-answer trust rule"))
         for gone in ("coordinator ask open", "t3 workflow store list", "DECISION_INPUT_END", "DECISION_NOTE_END", "<short-name>-<yyyymmdd>-<n>"):
             self.assertNotIn(gone, rules("coordinator"), "CLI heredoc manuals belong in --help, not duplicated in coordinator.md")
-        for seat in ("lead", "builder", "scout", "reviewer", "computer"):
+        for seat in ("lead", "reviewer", "computer"):
             self.assertNotIn("Always open cards via `decision-open`", rules(seat))
 
     def test_a_lead_settles_its_own_thread_at_closeout_and_the_coordinator_covers_a_miss(self):
@@ -105,7 +119,7 @@ class SeatRules(unittest.TestCase):
             '`t3_thread_organize` with `action: "settle"` and the lead\'s `threadId`',
             "no open decision, run, helper, or PR",
         ))
-        for seat in ("builder", "scout", "reviewer", "computer"):
+        for seat in ("reviewer", "computer"):
             self.assertNotIn("t3_thread_organize", rules(seat), "only a lead and the Coordinator close a workstream")
 
     def test_a_lead_starts_in_personal_hq_and_gives_its_own_thread_to_its_runs(self):

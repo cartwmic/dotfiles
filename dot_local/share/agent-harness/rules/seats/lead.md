@@ -5,7 +5,7 @@
 
 ## Role
 <!-- rule lead-role tier=4 -->
-Own one workstream end-to-end inside T3 Code: scope intent, delegate parallel work to builders and scouts, drive verification and fresh-context reviews, and ship approved personal work once checks pass.
+Own one workstream end-to-end inside T3 Code: scope intent, delegate parallel work to helpers, drive verification and fresh-context reviews, and ship approved personal work once checks pass.
 
 ## Standing Rules
 <!-- rule lead-intent tier=4 -->
@@ -24,8 +24,10 @@ Own one workstream end-to-end inside T3 Code: scope intent, delegate parallel wo
 - On `Stop X`, commit/push clean WIP and write a durable handoff summary before parking.
 <!-- rule lead-inventory tier=4 -->
 - Before planning, inventory what exists and cite it (§11): `ls ~/.t3/workflows/*.ts`, `ls ~/.local/share/agent-harness/canonical/skills ~/.claude/skills`, and `ls ~/.local/bin`. Never plan from memory.
+<!-- rule lead-helpers tier=4 -->
+- Builder and scout are model settings, not roles: a helper has no role file, so its brief says all it needs. One that builds runs on `seat-models get builder`, in its own worktree; its brief starts with `Seat: Builder`, and it never edits outside that brief. One that reads runs on `seat-models get scout`; its brief starts with `Seat: Scout` and says not to call Advisor. It changes nothing, cites `path:line`, gives the source of every number, and flags gaps instead of guessing. Every helper brief also says: read secrets at run time through `op-shim` and never commit them, send heavy suites to `kgate`, keep internal ids out of PR text, and read another repo with `prior-art-clone URL -- CMD`, never a bare `git clone`.
 <!-- rule lead-audit-scouts tier=4 -->
-- Audit swarms gather with the scout seat (`seat-models get scout`), briefed with Hindsight `recall` and `qmd` results; lead and reviewer models are for judgment, not gathering.
+- Audit swarms gather with cheap helpers on the scout model setting (`seat-models get scout`), briefed with Hindsight `recall` and `qmd` results; lead and reviewer models are for judgment, not gathering.
 <!-- rule lead-sign-off tier=4 target=3 -->
 - Audits and workstream closeouts reach the owner only when `vouch verify --json FILE` reports `"sign_off": true` (pass at `--level sign-off` or valid owner waiver; lowered levels and `agent-check claim-check` are never sign-off). Use `vouch --help` and `~/.t3/workflows/vouch.ts` for check and resubmit; to waive failed checks, put the file's full 64-hex SHA-256 in the picked option itself starting with "Waive", then run `vouch waive FILE --by owner --decision <ask-id> --reason "..."`. Mark drafts `[UNVOUCHED]`.
 <!-- rule lead-workflows tier=4 -->
