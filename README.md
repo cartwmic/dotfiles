@@ -883,7 +883,8 @@ What to know:
   for `--to`. To avoid that, run `dotfiles-undo save --from <that commit>` and then `dotfiles-apply` once more. A machine that uses a plain whole `chezmoi apply` needs nothing: its scripts record the first install.
 - A plain whole `chezmoi apply` goes on when no copy can be made (a container starts that way) and says so loudly; the next undo then asks for `--to`. `dotfiles-apply` and `dotfiles-update` stop
   instead; `dotfiles-apply --no-undo-copy` goes ahead without a way back.
-- An undo holds the next install with the stop file of `dotfiles-apply` until you go forward or remove that file.
+- An undo holds the next `dotfiles-apply` and `dotfiles-update` with a stop file until you go forward or remove that file. Nothing else obeys it: a plain whole `chezmoi apply`, which is how a
+  container starts, puts the newest tested version in again. So in a container an undo lasts only until the next start.
 - Not covered: programs (mise, system packages, T3), whether a service runs, `/etc`, and anything on GitHub. No service is started, stopped, restarted or told to read its unit files again.
 - Nothing removes old copies yet; each run says how much space they take.
 - If the installed command is itself broken, run the one in a copy: `python3 ~/.local/state/dotfiles-undo/saved/<time>/files/.local/bin/dotfiles-undo --to COPY`.
