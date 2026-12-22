@@ -297,7 +297,7 @@ const NAME = 'steward-obligations';
 const HEADER = 'steward-obligations: unvouched leads, check live state before acting.';
 const rowsOf = (name) => logRows().filter((r) => r.workflow === name && r.stage !== 'ask-owner');
 const outcomes = () => rowsOf(NAME).map((r) => r.outcome);
-const clearAll = () => { fs.rmSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), { force: true }); fs.rmSync(t3SendLog, { force: true }); fs.rmSync(standingLog, { force: true }); fs.rmSync(settleLog, { force: true }); asks.length = 0; setSendMode('ok'); setStandingAck('ok'); setSettle('ok'); };
+const clearAll = () => { fs.rmSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), { force: true }); fs.rmSync(t3SendLog, { force: true }); fs.rmSync(standingLog, { force: true }); fs.rmSync(settleLog, { force: true }); asks.length = 0; setSendMode('ok'); setStandingAck('ok'); setReport([]); setSettle('ok'); };
 const woke = { wake: true, out: '/tmp/OUT-SENTINEL', text: 'OUT: /tmp/OUT-SENTINEL\nwindow: [a, b)\nprev_cost_usd: 1.5', counts: {} };
 const savedThread = () => JSON.parse(fs.readFileSync(process.env.STEWARD_THREADS_PATH, 'utf8'))[NAME];
 const ackCalls = () => standingCalls().filter((c) => c.startsWith('ack '));
@@ -317,35 +317,40 @@ if (!outcomes().includes('precheck-quiet')) fail('a quiet check must be logged')
 // a wake with nothing to report: one lead-seat turn, 2 hours, the check text in the brief, and nothing sent
 clearAll();
 setStanding(woke);
-script.reply = () => 'HEALTHY';
+script.reply = () => 'SETTLED';
 r = await runAsync(NAME, {});
-same(r.calls.map((c) => c.name), ['run-steward', 'run-steward-report'], 'one audit turn, then one report turn');
+same(r.calls.map((c) => c.name), ['run-steward'], 'one audit turn, and no second turn: no model writes the report');
 const c = r.calls[0].opts;
-same(r.calls[1].opts.thread, { threadId: savedThread() }, 'the report turn goes to the thread that ran the audit');
-if (!r.calls[1].opts.brief.includes('OUT: /tmp/OUT-SENTINEL')) fail('the report brief names the run folder too');
 same([c.timeout, c.model], ['120 minutes', modelOf(seatModels.lead)], 'two hours on the lead seat model');
 if (!c.brief.startsWith(`Seat: Lead — ${seatModels.lead.label}\n`)) fail(`brief must open with the lead seat line: ${c.brief.slice(0, 80)}`);
 if (!c.brief.includes('OUT: /tmp/OUT-SENTINEL')) fail('the check text (it names the run folder) must reach the brief');
 if (c.brief.includes('--model')) fail('the brief must not contain --model');
 if (!c.brief.includes(`agent-report '${NAME}' 'run-steward' lead "one line"`)) fail(`a lead steward brief carries the report line with the lead seat word: ${c.brief}`);
 if (/\bvouch\b/i.test(c.brief.replace(/Do not vouch or publish a report\./, ''))) fail('the audit goes out unvouched: no vouch step in the brief');
-same([r.result.outcome, sends().length, asks.length, ackCalls().length], ['healthy', 0, 0, 0], 'HEALTHY sends nothing, opens no card, acks nothing');
+same([r.result.outcome, sends().length, asks.length, ackCalls().length], ['healthy', 0, 0, 0], 'a settled run with nothing to send: no message, no card, no ack');
 
 // findings: ONE plain message to the Coordinator thread, and no card
 clearAll();
 setStanding(woke);
-script.reply = () => 'Audit: 1 new.\nF20300103-1 new: the nightly export job (unvouched, check live state before acting)';
+const ROW = { id: 'F20300103-1', reason: 'new', target: 'the nightly export job', words: 'move the export first', verdict: 'DROPPED', evidence: 'no such job' };
+const ONE = 'F20300103-1 new, DROPPED: the nightly export job\nasked: move the export first\nfound: no such job';
+const NOISE = 'I could not read NEW.tsv.';
+setReport([ROW]);
+script.reply = () => NOISE;
 const stepsFrom = stepNames.length;
 r = await runAsync(NAME, {});
 same(r.result.outcome, 'flagged', 'a finding is flagged');
 same(sends().length, 1, 'exactly one message');
 same(sends()[0].args, ['thread', 'send', 'coord-thread', '-'], 'sent to the Coordinator thread');
-if (!sends()[0].stdin.startsWith(HEADER) || !sends()[0].stdin.includes('F20300103-1 new')) fail(`the message is the header and the reply: ${sends()[0].stdin}`);
+const newFile = path.join(path.dirname(settleLog), 'standing', 'runs', String(rowsOf(NAME)[0].run_id), 'NEW.tsv');
+// the message as sent, without the mark the shared sender puts on every notice
+const sentText = () => sends()[0].stdin.replace(/\n\n\[wd-coordinator-reply-[a-z0-9-]+\]$/, '');
+same(sentText(), `${HEADER}\n\nFindings: 1 (1 new). Previous run cost: $1.50. Not read: 0. All rows: ${newFile}\n\n${ONE}`, 'the message is exactly the header and the settled rows, never the reply');
 same(asks.length, 0, 'no card is opened');
 for (const want of ['flagged', 'delivered']) if (!outcomes().includes(want)) fail(`missing ${want} row: ${JSON.stringify(outcomes())}`);
 same(ackCalls(), [`ack --run-id ${rowsOf(NAME)[0].run_id}`], 'the ack runs once with the run id');
-const order = stepNames.slice(stepsFrom).filter((n) => n === 'check-settled' || n === 'deliver-coordinator' || n === 'ack-coordinator');
-same(order, ['check-settled', 'deliver-coordinator', 'ack-coordinator'], 'the settle check, the send and the ack are journaled steps, in that order');
+const order = stepNames.slice(stepsFrom).filter((n) => n === 'check-settled' || n === 'read-report' || n === 'deliver-coordinator' || n === 'ack-coordinator');
+same(order, ['check-settled', 'read-report', 'deliver-coordinator', 'ack-coordinator'], 'the settle check, the report, the send and the ack are journaled steps, in that order');
 
 // the brief tells the steward to wait for its helpers: a progress note is not a finding
 clearAll();
@@ -353,7 +358,6 @@ setStanding(woke);
 script.reply = () => 'HEALTHY';
 r = await runAsync(NAME, {});
 for (const re of [/do not end your turn/i, /every helper has returned/, /never reply with a progress note/]) if (!re.test(r.calls[0].opts.brief)) fail(`the brief must say ${re}: ${r.calls[0].opts.brief}`);
-script.reply = () => 'Audit: 1 new.\nF20300103-1 new: the nightly export job (unvouched, check live state before acting)';
 
 // no settle row for this run in time: a progress note is not sent, not acked, and the run ends `incomplete`; the Coordinator is told once
 process.env.STEWARD_SETTLE_WAIT_MS = '200';
@@ -386,9 +390,8 @@ fs.mkdirSync(path.dirname(settleLog), { recursive: true });
 fs.writeFileSync(settleLog, JSON.stringify({ action: 'standing-settle', outcome: 'ok', run_id: '1' }) + '\n' + 'not json\n');
 r = await runAsync(NAME, {});
 incompleteChecks('an ok settle row for a different run');
-// the helpers outlive the first turn: the run waits for the settle row, then asks the same thread for the report and sends that, never the progress note
-const lateSettle = (final) => (name) => {
-  if (name !== 'run-steward') return final;
+// the helpers outlive the first turn: the run waits for the settle row, then sends the settled rows, never the progress note
+const lateSettle = () => {
   // after the run's first look (it follows the reply with no event-loop turn between), before its first poll
   setImmediate(() => {
     fs.mkdirSync(path.dirname(settleLog), { recursive: true });
@@ -396,22 +399,17 @@ const lateSettle = (final) => (name) => {
   });
   return PROGRESS;
 };
-clearAll();
-setStanding(woke);
-setSettle('none');
-script.reply = lateSettle('Audit: 1 new.\nF20300103-2 new: the late job');
-r = await runAsync(NAME, {});
-same(r.calls.map((x) => x.name), ['run-steward', 'run-steward-report'], 'a late settle asks for the report once');
-same(r.calls[1].opts.thread, { threadId: savedThread() }, 'the report turn goes to the same thread');
-same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'a late settle is sent and acked');
-if (!sends()[0].stdin.includes('F20300103-2') || sends()[0].stdin.includes(PROGRESS)) fail(`the report is sent, not the progress note: ${sends()[0].stdin}`);
-clearAll();
-setStanding(woke);
-setSettle('none');
-script.reply = lateSettle('HEALTHY');
-r = await runAsync(NAME, {});
-same([r.result.outcome, sends().length, ackCalls().length], ['healthy', 0, 0], 'a late settle with nothing new sends nothing');
-// no first reply counts as an all-clear: an audit that says HEALTHY, or says nothing, and never settles is incomplete
+for (const [rows, want] of [[[ROW], ['flagged', 1, 1]], [[], ['healthy', 0, 0]]]) {
+  clearAll();
+  setStanding(woke);
+  setSettle('none');
+  setReport(rows);
+  script.reply = lateSettle;
+  r = await runAsync(NAME, {});
+  same([r.result.outcome, sends().length, ackCalls().length], want, `a late settle, ${rows.length} rows`);
+  if (rows.length && (!sends()[0].stdin.includes(ONE) || sends()[0].stdin.includes(PROGRESS))) fail(`the report is sent, not the progress note: ${sends()[0].stdin}`);
+}
+// no first reply counts as an all-clear: an audit that says HEALTHY, or says nothing, and never settles is incomplete; settled, the saved rows are what counts
 for (const first of ['HEALTHY', '']) {
   clearAll();
   setStanding(woke);
@@ -419,31 +417,54 @@ for (const first of ['HEALTHY', '']) {
   script.reply = () => first;
   r = await runAsync(NAME, {});
   incompleteChecks(`no settle row after ${JSON.stringify(first)}`);
-  // the same first reply with a settle: the report is what counts
   clearAll();
   setStanding(woke);
-  script.reply = (name) => (name === 'run-steward' ? first : 'Audit: 1 new.\nF20300103-3 new: the quiet job');
+  setReport([ROW]);
   r = await runAsync(NAME, {});
   same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], `settled after ${JSON.stringify(first)}: the report is sent`);
 }
-// settled, but the report turn fails or says nothing: one notice, no ack, and a row with the run id, the thread and the reason
-for (const [what, why] of [['fails', /the report turn broke/], ['is empty', /the reply was empty/]]) {
+// several rows: each one is in the message, with the reasons counted, a costly previous run named and what was not read; a finding closed since the settle is left out
+clearAll();
+setStanding({ ...woke, text: woke.text.replace('1.5', '72') });
+setReport([ROW, { ...ROW, id: 'F20300103-2', reason: 'resend-3', target: 'the import job' }, { ...ROW, id: 'F20300103-3', target: 'the closed job', state: 'declined', pending: '' }], { 'runs/RUNID/NOT-READ.txt': 'one page: no access\n' });
+script.reply = () => 'SETTLED';
+r = await runAsync(NAME, {});
+same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'two findings, one message');
+const newFileOfRun = () => path.join(path.dirname(settleLog), 'standing', 'runs', String(runIdOfRun()), 'NEW.tsv');
+same(sentText(), `${HEADER}\n\nFindings: 2 (1 new, 1 resend-3). Previous run cost: $72.00, over $40. Not read: 1. All rows: ${newFileOfRun()}\n\n${ONE}\n\nF20300103-2 resend-3, DROPPED: the import job\nasked: move the export first\nfound: no such job\n\nNot read:\none page: no access`, 'every open row, exactly; the one closed since the settle is left out');
+// a message over the sender's 8,000 characters: the start is sent, with the total, and names a file that holds the exact whole
+clearAll();
+setStanding(woke);
+const many = Array.from({ length: 200 }, (_, i) => ({ ...ROW, id: `F20300103-${i + 1}` }));
+setReport(many);
+r = await runAsync(NAME, {});
+same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'a long report is one message');
+const whole = `${HEADER}\n\nFindings: 200 (200 new). Previous run cost: $1.50. Not read: 0. All rows: ${newFileOfRun()}\n\n${many.map((x) => ONE.replace('F20300103-1', x.id)).join('\n\n')}`;
+const [, start, savedAs] = /^([\s\S]*)\n\[cut: \d+ characters; full text at (.+)\]$/.exec(sentText()) ?? [];
+if (!start || !whole.startsWith(start)) fail(`the start of the exact text is sent, then the cut line: ${sentText().slice(-300)}`);
+same(fs.readFileSync(savedAs, 'utf8'), whole, 'the named file holds the exact whole text');
+// settled, but the saved rows cannot be trusted: one notice with the reason, no ack, and a failure row with the run id and the thread
+for (const [files, why] of [
+  [{ 'open.tsv': '# window_end=x run_id=1 settled_at=y\nid\tstate\tpending\n' }, /was not last settled by run \d+/],
+  [{ 'open.tsv': '# window_end=x run_id=RUNID settled_at=y\nid\tstate\tpending\nF9\topen\tRUNID\n' }, /leaves out F9/],
+  [{ 'runs/RUNID/NEW.tsv': '' }, /NEW\.tsv is damaged/],
+  [{ 'runs/RUNID/NEW.tsv': `${columnsOf('NEW_COLUMNS').join('\t')}\nF1\tcut off\n` }, /NEW\.tsv is damaged/],
+]) {
   clearAll();
   setStanding(woke);
-  script.reply = (name) => (name === 'run-steward' ? PROGRESS : '');
-  script.fails = (name) => (name === 'run-steward-report' && what === 'fails' ? 'the report turn broke' : null);
-  try { r = await runAsync(NAME, {}); } finally { script.fails = () => null; }
-  same([r.result.outcome, sends().length, ackCalls().length], ['failed', 1, 0], `the report turn ${what}`);
-  if (!why.test(sends()[0].stdin) || sends()[0].stdin.includes(PROGRESS)) fail(`the notice gives the reason when the report ${what}: ${sends()[0].stdin}`);
-  const row = rowsOf(NAME).find((x) => x.outcome === 'turn-failed');
+  setReport([ROW], files);
+  r = await runAsync(NAME, {});
+  same([r.result.outcome, sends().length, ackCalls().length], ['report-failed', 1, 0], `rows that cannot be trusted (${why})`);
+  if (!why.test(sends()[0].stdin)) fail(`the notice gives the reason ${why}: ${sends()[0].stdin}`);
+  const row = rowsOf(NAME).find((x) => x.outcome === 'report-failed');
   if (!row || row.run_id !== runIdOfRun() || row.threadId !== savedThread() || !why.test(row.detail)) fail(`the row says which run, which thread and why: ${JSON.stringify(row)}`);
 }
-script.reply = () => 'Audit: 1 new.\nF20300103-1 new: the nightly export job (unvouched, check live state before acting)';
 
 // the check is journaled: a replay after the settle row is gone still sends once; a replay after a row appears still returns incomplete
 {
   clearAll();
   setStanding(woke);
+  setReport([ROW]);
   r = await runAsync(NAME, {});
   const journal = JSON.parse(JSON.stringify(script.journal));
   const recorded = JSON.parse(JSON.stringify(script.agentOutcomes));
@@ -474,7 +495,7 @@ script.reply = () => 'Audit: 1 new.\nF20300103-1 new: the nightly export job (un
   try { r = await runAsync(NAME, {}); } finally { script.replayJournal = null; script.agentReplay = null; }
   same([r.result.outcome, sends().length, ackCalls().length], ['incomplete', 1, 0], 'a replay after a settle row appears still returns incomplete, and tells the Coordinator no second time');
   same(outcomes().filter((o) => o === 'incomplete').length, 1, 'one incomplete row only');
-  script.reply = () => 'Audit: 1 new.\nF20300103-1 new: the nightly export job (unvouched, check live state before acting)';
+  script.reply = () => 'SETTLED';
 }
 
 // a restart during the wait: the progress note is still not the report when the settle row came meanwhile, and the deadline is not started again
@@ -482,7 +503,8 @@ for (const settledMeanwhile of [true, false]) {
   clearAll();
   setStanding(woke);
   setSettle('none');
-  script.reply = (name) => (name === 'run-steward' ? PROGRESS : 'Audit: 1 new.\nF20300103-4 new: found after the restart');
+  setReport([ROW]);
+  script.reply = () => PROGRESS;
   r = await runAsync(NAME, {});
   const journal = JSON.parse(JSON.stringify(script.journal));
   const recorded = { 'run-steward': JSON.parse(JSON.stringify(script.agentOutcomes['run-steward'])) };
@@ -504,14 +526,15 @@ for (const settledMeanwhile of [true, false]) {
   try { r = await runAsync(NAME, {}); } finally { script.replayJournal = null; script.agentReplay = null; process.env.STEWARD_SETTLE_WAIT_MS = '200'; }
   if (Date.now() < until) fail('the first pass must have waited until its deadline');
   same([r.result.outcome, sends().length, ackCalls().length], settledMeanwhile ? ['flagged', 1, 1] : ['incomplete', 1, 0], `restart, settled meanwhile: ${settledMeanwhile}`);
-  if (sends()[0].stdin.includes(PROGRESS) || sends()[0].stdin.includes('F20300103-4') !== settledMeanwhile) fail(`after a restart only the report is sent: ${sends()[0].stdin}`);
+  if (sends()[0].stdin.includes(PROGRESS) || sends()[0].stdin.includes(ONE) !== settledMeanwhile) fail(`after a restart only the report is sent: ${sends()[0].stdin}`);
 }
-script.reply = () => 'Audit: 1 new.\nF20300103-1 new: the nightly export job (unvouched, check live state before acting)';
+script.reply = () => 'SETTLED';
 
 // a crash between the send and the ack: the replay skips the journaled send and runs only the ack
 {
   clearAll();
   setStanding(woke);
+  setReport([ROW]);
   r = await runAsync(NAME, {});
   const journal = JSON.parse(JSON.stringify(script.journal));
   const outcomesRecorded = JSON.parse(JSON.stringify(script.agentOutcomes));
@@ -526,6 +549,7 @@ script.reply = () => 'Audit: 1 new.\nF20300103-1 new: the nightly export job (un
 // a failed send: logged, returned directly (no second notice to the thread that just failed), no ack, no card
 clearAll();
 setStanding(woke);
+setReport([ROW]);
 setSendMode('fail');
 r = await runAsync(NAME, {});
 same(r.result.outcome, 'deliver-failed', 'a failed send');
@@ -534,6 +558,7 @@ if (!outcomes().includes('deliver-failed') || outcomes().some((o) => o === 'noti
 // no Coordinator thread id: nothing is attempted
 clearAll();
 setStanding(woke);
+setReport([ROW]);
 delete process.env.AGENT_COORDINATOR_THREAD_ID;
 r = await runAsync(NAME, {});
 process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
@@ -541,6 +566,7 @@ same([r.result.outcome, sends().length, ackCalls().length], ['deliver-failed', 0
 // a failed ack is logged and does not fail the run
 clearAll();
 setStanding(woke);
+setReport([ROW]);
 setStandingAck('fail');
 r = await runAsync(NAME, {});
 same(r.result.outcome, 'flagged', 'a failed ack does not fail the run');

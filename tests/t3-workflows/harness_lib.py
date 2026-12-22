@@ -322,7 +322,8 @@ fs.mkdirSync(standingScripts, { recursive: true });
 const standingLog = path.join(tmpRoot, 'standing-calls.log');
 const standingMode = path.join(tmpRoot, 'standing.mode');
 const standingAck = path.join(tmpRoot, 'standing-ack.mode');
-// `inputs` also stands in for the model running `standing.py settle`: it appends the settle row the real script writes (action, outcome, run_id as a string) to the skill's log.
+const standingReport = path.join(tmpRoot, 'standing-report.mode');
+// `inputs` also stands in for the model running `standing.py settle`: it appends the settle row the real script writes (action, outcome, run_id as a string) to the skill's log, and writes the tables of setReport.
 // The settle-mode file says which: `ok` (default), `refused` (an outcome `refused` row), or `none` (no row).
 const standingSettle = path.join(tmpRoot, 'standing-settle.mode');
 const settleLog = path.join(tmpState, 'auditing-obligations', 'log.jsonl');
@@ -334,9 +335,14 @@ mode = open(${JSON.stringify(standingMode)}).read()
 if sys.argv[1] == 'inputs' and not mode.startswith('exit:'):
     import json, os
     settle = open(${JSON.stringify(standingSettle)}).read()
-    if settle in ('ok', 'refused') and '--run-id' in sys.argv:
-        os.makedirs(os.path.dirname(${JSON.stringify(settleLog)}), exist_ok=True)
-        open(${JSON.stringify(settleLog)}, 'a').write(json.dumps({'action': 'standing-settle', 'outcome': settle, 'run_id': sys.argv[sys.argv.index('--run-id') + 1]}) + '\\n')
+    if '--run-id' in sys.argv:
+        run_id = sys.argv[sys.argv.index('--run-id') + 1]
+        for name, text in json.load(open(${JSON.stringify(standingReport)})).items():
+            file = os.path.join(os.path.dirname(${JSON.stringify(settleLog)}), 'standing', name.replace('RUNID', run_id))
+            os.makedirs(os.path.dirname(file), exist_ok=True)
+            open(file, 'w').write(text.replace('RUNID', run_id))
+        if settle in ('ok', 'refused'):
+            open(${JSON.stringify(settleLog)}, 'a').write(json.dumps({'action': 'standing-settle', 'outcome': settle, 'run_id': run_id}) + '\\n')
 if mode.startswith('exit:'):
     sys.stderr.write('stand-in standing.py failed\\n')
     sys.exit(int(mode[5:]))
@@ -345,10 +351,23 @@ print(mode)
 `);
 const setStanding = (out) => fs.writeFileSync(standingMode, typeof out === 'string' ? out : JSON.stringify(out));
 const setStandingAck = (m) => fs.writeFileSync(standingAck, m);
+// What settle leaves for the message: the ledger and NEW.tsv, with the column lists of the real standing.py. RUNID stands for the run's id. A row is {id, reason, state?, pending?, ...}; `files` replaces or adds files.
+const realStanding = fs.readFileSync(path.resolve(path.dirname(process.argv[3]), '../..', 'dot_local/share/agent-harness/canonical/skills/auditing-obligations/scripts/standing.py'), 'utf8');
+const columnsOf = (name) => JSON.parse(new RegExp(`^${name} = (\\[.*\\])$`, 'm').exec(realStanding)[1]);
+const setReport = (rows, files = {}) => {
+  const table = (columns, list) => [columns, ...list.map((r) => columns.map((c) => r[c] ?? ''))].map((r) => r.join('\t') + '\n').join('');
+  const ledger = rows.map((r) => ({ state: 'open', pending: 'RUNID', ...r }));
+  fs.writeFileSync(standingReport, JSON.stringify({
+    'open.tsv': `# window_end=2030-01-02T00:00:00.000Z run_id=RUNID settled_at=2030-01-03T00:00:00.000Z\n${table(columnsOf('LEDGER_COLUMNS'), ledger)}`,
+    'runs/RUNID/NEW.tsv': table(columnsOf('NEW_COLUMNS'), rows),
+    ...files,
+  }));
+};
 const setSettle = (m) => fs.writeFileSync(standingSettle, m);
 const standingCalls = () => (fs.existsSync(standingLog) ? fs.readFileSync(standingLog, 'utf8').trim().split('\n').filter(Boolean) : []);
 setStanding({ wake: false, text: 'nothing new' });
 setStandingAck('ok');
+setReport([]);
 setSettle('ok');
 process.env.STEWARD_SKILLS_DIR = skillsDir;
 const mistakesMode = path.join(tmpRoot, 'mistakes.mode');
