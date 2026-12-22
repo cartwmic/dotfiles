@@ -116,6 +116,13 @@ function planRecord(record, file) {
   console.error(error?.message || stderr.trim() || "plan-record gave no reason (exit " + status + ")");
   throw Error("The plan record does not pass, so no card opens. " + help);
 }
+/** T3 gives back the card that is already open for the same request text, with the record it was opened with. So a corrected record would never be seen. */
+function refuseOlderRecord(ask) {
+  const open = JSON.parse(run("t3", "workflow", "questions", "--kind", "decision", "--json")).find(card => card.request?.data?.key === ask.key);
+  if (!open || open.request.data.recommendation === ask.recommendation) return;
+  throw Error("The card that is open for this request shows an older plan record. Withdraw it: t3 workflow withdraw --run " + open.runId +
+    " --wait decision --reason 'corrected plan record'. Then change a line or an example in the request, because the same text gets the same card, and run this again");
+}
 function start(name, repo, request) {
   const projectPath = run("git", "rev-parse", "--show-toplevel");
   const notifyThreadId = (process.env.T3CODE_THREAD_ID || "").trim();
@@ -217,7 +224,10 @@ function main() {
     record.sha256 = sha256;
     if (rest.length) {
       const ask = question(record), summary = planRecord(record, file);
-      if (summary) ask.recommendation += " (" + summary + ")";
+      if (summary) {
+        ask.recommendation += " (" + summary + ")";
+        refuseOlderRecord(ask);
+      }
       record.card = workflow("decision", ask.key, ask);
     }
     write(file, record);

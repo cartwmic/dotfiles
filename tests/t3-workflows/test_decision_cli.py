@@ -439,7 +439,7 @@ class PlanRecordOnTheCard(Base):
         return self.run_cmd(OPEN, stdin=json.dumps({**card, **fields}), env=opened, real=real)
 
     def sent(self):
-        call, = self.t3_calls()
+        call, = (call for call in self.t3_calls() if call["argv"][1] != "questions")
         return json.loads(call["argv"][call["argv"].index("--input") + 1])
 
     def refused(self, card, *said, **fields):
@@ -509,13 +509,16 @@ class PlanRecordOnTheCard(Base):
         needs = needs_plan_record()
         page = {"url": "https://shartifacts.example.test/a/abc"}
         for card in (*({"decision": "Should we %s the migration plan?" % words} for words in ("proceed with", "start", "begin", "build", "carry out", "run with", "move ahead with", "implement")),
+                     {"decision": "Can we green-light the design?"}, {"decision": "Can we greenlight the design?"},
+                     {"decision": "Is the plan good?", "choices": ["yes", "no"]}, {"decision": "New inbox design: ready?", "choices": [{"value": "a", "label": "Approve"}, "revise"]},
+                     {"decision": "The migration plan is ready.", "choices": ["start_now", "wait"]},
                      {"decision": "Is the proposal good enough to approve?"}, {"decision": "Here is the roadmap. Sign off?"}, {"decision": "Blueprints: which one do we go with?"},
                      *({"recommendation": "%s the plan." % word} for word in ("Approve", "Sign off", "Accept", "Adopt", "Agree to", "Endorse", "Go ahead with", "Proceed with", "Confirm")),
                      {"choices": ["approve_plan"]}, {"choices": ["later", {"value": "a", "description": "Approve the design"}]},
                      {"choices": [{"id": "a", "label": "Approve"}], "links": [{**page, "label": "Plan and findings"}]}):
             with self.subTest(needs=card):
                 self.assertTrue(needs(card))
-        for card in ({"decision": "Merge PR 12? It is step 3 of the plan."}, {"decision": "The signed-off plan has a typo. Fix it now or later?"}, {"decision": "Which design is on the page?"},
+        for card in ({"decision": "Merge PR 12? It is step 3 of the plan.", "choices": ["merge", "hold"]}, {"decision": "Is the plan good?", "choices": ["later", "never"]}, {"decision": "The signed-off plan has a typo. Fix it now or later?"}, {"decision": "Which design is on the page?"},
                      {}, {"decision": "Approve buying the disk?", "recommendation": "Approve.", "choices": ["approve"], "links": [{**page, "label": "Price comparison"}]},
                      {"decision": "Approve the wording of the design-principles rule?"}, {"decision": "The run stopped at explore-and-plan. Resume?"}, {"decision": "Is it planned?"},
                      {"recommendation": "Approve. The plan stays as it is."}, {"choices": ["merge"], "links": [{**page, "label": "Plan"}]}, {"choices": ["approve"], "links": [page, "x"]},
@@ -596,14 +599,15 @@ class PlanRecordOnTheCard(Base):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(self.sent()["recommendation"], "approve (Not a plan, so it has no plan record: a purchase)")
 
-    def request(self, design="design: reviewed plan-1", **fields):
-        """Run `change intent --ask` on a request in its own folder: (the finished command, the file, its text before)."""
+    def request(self, design="design: reviewed plan-1", cards=(), **fields):
+        """Run `change intent --ask` on a request in its own folder, while `cards` are open: (the finished command, the file, its text before)."""
+        self.fake_t3(DISPATCH)
         path = self.tmp / "request" / "intent.json"
         path.parent.mkdir(exist_ok=True)
         path.write_text(json.dumps({"repo": "octo/shop", "source": "message-1", "lines": ["1. Keep it small."], "exclusions": [], "plane": "Plane: SHOP-7", "design": design,
                                     "exceptions": [], "examples": ["You open the shop page and it loads in one screen."], **fields}), encoding="utf-8")
         before = path.read_text(encoding="utf-8")
-        env = {**self.env, **self.replies(json.dumps({"runId": "card-1"})), "PATH": f"{self.tmp}{os.pathsep}{os.environ['PATH']}"}
+        env = {**self.env, "FAKE_START": json.dumps({"runId": "card-1"}), "FAKE_QUESTIONS": json.dumps(list(cards)), "PATH": f"{self.tmp}{os.pathsep}{os.environ['PATH']}"}
         return subprocess.run(["node", str(CHANGE), "intent", str(path), "--ask"], capture_output=True, text=True, env=env, timeout=120), path, before
 
     CHECK_LINES = "Check the numbered lines and exclusions against the original request."
@@ -636,6 +640,26 @@ class PlanRecordOnTheCard(Base):
                 self.assertEqual(path.read_text(encoding="utf-8"), before)
         self.assertIn("Something private", r.stderr)
         self.assertNotIn("Something private", (Path(self.env["XDG_STATE_HOME"]) / "coordinator/actions.jsonl").read_text(encoding="utf-8"))
+
+    def test_a_corrected_record_is_refused_while_the_card_with_the_older_one_is_open(self):
+        """T3 gives the same card for the same request text, so without this the lead would think the owner sees the corrected record."""
+        first, second = (str(fx.record(self.tmp / where, messages={fx.MOVE: "in: " + where, fx.COLOUR: "out: Colours on the dashboard", fx.THANKS: "no ask: x"}))
+                         for where in ("first", "second"))
+        r, _, _ = self.request(planRecord=first)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        other = {"runId": "card-0", "request": {"data": {"key": "land-intent-other", "recommendation": "x"}}}
+        cards = [listed_card("card-9"), other, {"runId": "card-1", "request": {"data": self.sent()}}]
+        self.calls.unlink()
+        r, path, before = self.request(planRecord=second, cards=cards)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("shows an older plan record", r.stderr)
+        self.assertIn("t3 workflow withdraw --run card-1 --wait decision", r.stderr)
+        self.assertEqual([call["argv"][1] for call in self.t3_calls()], ["questions"], "no card is asked for")
+        self.assertEqual(path.read_text(encoding="utf-8"), before)
+        for again in ({"planRecord": first}, {"planRecord": second, "lines": ["1. Keep it small and quick."]}):
+            with self.subTest(again=again):
+                r, _, _ = self.request(cards=cards, **again)
+                self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_a_request_with_a_skipped_design_opens_as_before(self):
         r, _, _ = self.request("design: skipped A revert undoes it.")

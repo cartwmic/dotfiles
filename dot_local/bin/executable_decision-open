@@ -250,14 +250,14 @@ PLAN_RECORD_HELP = """To open it, put one of these in the card's JSON:
   not a plan:  "planRecord": "not a plan: <why>"      (for example "not a plan: a purchase"; the reason is shown on the card)"""
 PLAN = re.compile(r"(?<![\w-])(plan|design|proposal|blueprint|roadmap)s?\b(?![- ]principle)", re.I)
 APPROVE = re.compile(r"\b(approv(e|al|ing)|sign(ing)?[- ]?off|accept|adopt|agree|endorse|proceed|confirm|go(ing)? (ahead|with))\b", re.I)
-GO = re.compile(APPROVE.pattern + r"|\b(start|begin|build|implement(ing)?|carry(ing)? out|run with|move (ahead|forward))\b", re.I)   # the ways a question asks for a yes
+GO = re.compile(APPROVE.pattern + r"|\b(yes|start|begin|build|implement(ing)?|carry(ing)? out|run with|move (ahead|forward)|green[- ]?light)\b", re.I)   # the ways a card asks for a yes
 
 
 def needs_plan_record(payload):
-    """Whether the card must say if it asks for approval of a plan. Its question names a plan or design and has a word that asks for a yes; or one
-    sentence of the recommendation, or one choice, names a plan and approves; or a choice approves and a link is labelled as a plan.
+    """Whether the card must say if it asks for approval of a plan. Its question names a plan or design, and the question or a choice has a
+    word that asks for a yes; or one sentence of the recommendation, or one choice, names a plan and approves; or a choice approves and a link is labelled as a plan.
     It reads words and judges no meaning, so a card that has both for another reason says `not a plan: <why>`. A plan that the
-    card never calls one, or a question with none of the words, is missed; the coordinator's rule covers that."""
+    card never calls one, or a card with none of the words, is missed; the coordinator's rule covers that."""
     choices = payload.get("choices") if isinstance(payload.get("choices"), list) else []
     choices = [" ".join(str(c.get(k) or "") for k in ("value", "id", "label", "description")) if isinstance(c, dict) else str(c) for c in choices]
     choices = [choice.replace("_", " ").replace("-", " ") for choice in choices]
@@ -265,7 +265,7 @@ def needs_plan_record(payload):
     sentences = re.split(r"(?<=[.?!])\s+|\n", str(payload.get("recommendation") or ""))
     approves = any(APPROVE.search(choice) for choice in choices)
     question = str(payload.get("decision") or "")
-    return bool(PLAN.search(question) and GO.search(question)
+    return bool(PLAN.search(question) and any(GO.search(text) for text in [question] + choices)
                 or any(PLAN.search(text) and APPROVE.search(text) for text in sentences + choices)
                 or approves and any(PLAN.search(str(link.get("label"))) for link in links if isinstance(link, dict)))
 
