@@ -10,8 +10,8 @@ Exit 0 when every promise holds or there is nothing to compare, 1 when one is br
 
 Record: one JSON line per run in ${XDG_STATE_HOME:-~/.local/state}/promise-tests/log.jsonl, written on every exit path and printed after `promise-tests: `:
 {utc, run, repo, head, base, outcome (kept|broken|nothing-to-compare|could-not-run), exit, promises [{promise, tests_run, result (passed|failed), seconds,
- failures [{kind (failed test|test error|skipped test|missing test|missing file|early stop|process exit|wrong output), test, exit}]}], reason (only when it could not run),
- duration_s}. A `failed test` is an assertion that did not hold, a `test error` is a test that crashed. `exit` in a failure is the test process's own. Never a test's output or git's. --help writes none.
+ failures [{kind (failed test|test error|marked as failing|skipped test|missing test|missing file|early stop|process exit|wrong output), test, exit}]}], reason (only when it could not run),
+ duration_s}. A `failed test` is an assertion that did not hold, a `test error` is a crash in the test or in the code it calls. `exit` in a failure is the test process's own. Never a test's output or git's. --help writes none.
 """
 import json
 import os
@@ -46,7 +46,7 @@ for name in names:
     result = unittest.TextTestRunner(stream=sys.stdout, verbosity=2).run(suite)
     bad = [["failed test", test, "failed"] for test, _ in result.failures] + [["test error", test, "crashed"] for test, _ in result.errors]
     bad += [["skipped test", test, "was skipped: %s" % why] for test, why in result.skipped]
-    bad += [["failed test", test, "is marked as an expected failure"] for test in [t for t, _ in result.expectedFailures] + result.unexpectedSuccesses]
+    bad += [["marked as failing", test, "is marked as an expected failure"] for test in [t for t, _ in result.expectedFailures] + result.unexpectedSuccesses]
     # A subtest is named by its test: its own name holds the values it ran with.
     bad = [[kind, getattr(test, "test_case", test).id().removeprefix(spec.name + "."), why] for kind, test, why in bad]
     answers.append([name, result.testsRun, bad if bad or result.testsRun else [["missing test", name, "ran no test"]]])
@@ -70,7 +70,10 @@ def git(repo, *args, stdin=None, env=None):
 def read_list(text, where):
     """The promises of a list: `says`, with either `tests` or `command` and `expect`; and `files`, to which the files that `tests` names are added."""
     try:
-        promises = tomllib.loads(text)["promise"]
+        whole = tomllib.loads(text)
+        promises = whole["promise"]
+        if len(whole) > 1:
+            raise ValueError("it holds more than [[promise]]: %s" % ", ".join(sorted(set(whole) - {"promise"})))
         if not (isinstance(promises, list) and promises):
             raise ValueError("it holds no [[promise]]")
         for p in promises:

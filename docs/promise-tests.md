@@ -30,7 +30,7 @@ files = ["tests/merge.rs"]
 - `command` with `expect`, in place of `tests`: any other test runner. It must exit 0 and print a line holding each expected text. Name each test there, so one that is gone or skipped fails. The folder is a fresh copy with no `.git` and nothing installed, so the command installs what it needs.
 - `files`: what else the tests need from main: helpers and data, and with `command` the test files too. A helper that is not listed is the branch's. Name whole folders where you can: then a branch cannot add a module beside a helper that replaces it.
 
-A misspelled key, a text where a list belongs, or `tests` and `command` together stops the check.
+A misspelled key or table, a text where a list belongs, or `tests` and `command` together stops the check.
 
 Keep the list short, and pick tests that check what a caller sees. A test that reads internals, or the exact words of a message, blocks honest changes.
 
@@ -56,7 +56,7 @@ Put these lines in a script of their own that starts with `set -eu`. They work f
 
 ## Count the false blocks
 
-Each run writes one JSON line to `~/.local/state/promise-tests/log.jsonl` (under `$XDG_STATE_HOME` when it is set) and prints the same line after `promise-tests: `. It holds the UTC time, an id for the run, the repo, the head and base commits, the outcome, the exit code, each promise with its result, seconds and failures, and the duration. A failure has its kind (`failed test`, `test error`, `skipped test`, `missing test`, `missing file`, `early stop`, `process exit` or `wrong output`), the test's name and the exit code of the test process. A `failed test` is an assertion that did not hold; a `test error` is a test that crashed, so look at the test and its setup first. Both block. The repo is OWNER/REPO, or the folder's name when the remote address does not give that; nothing else of the address is kept. The outcome is `kept`, `broken`, `nothing-to-compare` or `could-not-run`, and the last one has a `reason`. A test's output is never in it.
+Each run writes one JSON line to `~/.local/state/promise-tests/log.jsonl` (under `$XDG_STATE_HOME` when it is set) and prints the same line after `promise-tests: `. It holds the UTC time, an id for the run, the repo, the head and base commits, the outcome, the exit code, each promise with its result, seconds and failures, and the duration. A failure has its kind (`failed test`, `test error`, `marked as failing`, `skipped test`, `missing test`, `missing file`, `early stop`, `process exit` or `wrong output`), the test's name and the exit code of the test process. A `failed test` is an assertion that did not hold; a `test error` is a crash in the test or in the code it calls; `marked as failing` is a test marked as an expected failure, whether it fails, crashes or passes. All of them block. The repo is OWNER/REPO, or the folder's name when the remote address does not give that; nothing else of the address is kept. The outcome is `kept`, `broken`, `nothing-to-compare` or `could-not-run`, and the last one has a `reason`. A test's output is never in it.
 
 The runs on this machine that stopped someone:
 
@@ -75,14 +75,16 @@ A false block is either of these on a change that kept the promise. After two of
 
 ## Way back
 
-One marked block in `scripts/ci-linux.sh` runs the step. This deletes it, on Linux and macOS, and the rest of the script runs as before:
+One marked block in `scripts/ci-linux.sh` runs the step, and one in `tests/promise-tests/test_promise_tests.py` tests that CI starts it. This deletes both, on Linux and macOS, and the rest runs as before:
 
 ```sh
-sed -i.bak '/^# promise tests: start/,/^# promise tests: end/d' scripts/ci-linux.sh && rm scripts/ci-linux.sh.bak
+sed -i.bak '/^# promise tests: start/,/^# promise tests: end/d' scripts/ci-linux.sh tests/promise-tests/test_promise_tests.py &&
+  rm scripts/ci-linux.sh.bak tests/promise-tests/test_promise_tests.py.bak
 ```
 
 ## What it does not stop
 
 - It judges one pull request at a time. A pull request that weakens a test and breaks nothing passes, and so does one that takes a promise off the list; the next one is judged by what they left. Review has to catch those edits.
 - A pull request can delete the CI step itself, because `scripts/ci-linux.sh` runs from the pull request. Review has to catch that too.
+- The leak promise runs the leak check's command, not the git hook installed on the work computer. That hook has its own tests, which a pull request can edit.
 - The work computer's golden file is not on the list, because honest pull requests refresh it.

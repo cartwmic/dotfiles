@@ -6,6 +6,7 @@ The committed table is covered by test_public_text_check.py. Every private-looki
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -70,31 +71,31 @@ class PublicTextPromise(unittest.TestCase):
         pages = [[{"sha": sha * 8, "commit": {"message": message}} for sha, message in page] for page in ((("a", first), ("b", second)), (("c", last),))]
         for name, answer in (("pull", {"title": title, "body": body}), ("pages", pages), ("page", pages[0])):
             (self.dir / name).write_text(json.dumps(answer))
-        self.gh('case "$*" in\n  *--paginate*/commits*) cat pages ;;\n  */commits*) cat page ;;\n  */pulls/*) cat pull ;;\n  *) echo false ;;\nesac')
+        self.gh('case "$*" in\n  */commits*) case "$*" in *--paginate*) cat pages ;; *) cat page ;; esac ;;\n  */pulls/*) cat pull ;;\n  *) echo false ;;\nesac')
 
     def test_a_private_detail_anywhere_in_a_pull_request_is_refused(self):
         self.pull_request()
         done = self.check("a clean line\n", "--pr", "7")
         self.assertEqual(done.returncode, 0, done.stderr)
-        for where, hit in (("title", "title:1: "), ("body", "body:1: "), ("first", "commit aaaaaaaa:1: "), ("second", "commit bbbbbbbb:1: "), ("last", "commit cccccccc:1: ")):
-            with self.subTest(where):
-                self.pull_request(**{where: "it listens on 10.0.0.9"})
-                done = self.check("a clean line\n", "--pr", "7")
-                self.assertEqual(done.returncode, 1, done.stderr)
-                self.assertIn(hit + "private address", done.stderr)
+        for where, hit in (("title", "title:1: "), ("body", "body:3: "), ("first", "commit aaaaaaaa:3: "), ("second", "commit bbbbbbbb:3: "), ("last", "commit cccccccc:3: ")):
+            for name, text in (("private address", "it listens on 10.0.0.9"), ("owner name", "Pat Example said yes")):
+                with self.subTest(where, name=name):
+                    self.pull_request(**{where: text if where == "title" else "a subject\n\n" + text})
+                    done = self.check("a clean line\n", "--pr", "7")
+                    self.assertEqual(done.returncode, 1, done.stderr)
+                    self.assertIn(hit + name, done.stderr)
 
     def test_a_private_detail_in_any_commit_of_a_range_is_refused(self):
         def git(*args):
             return subprocess.run(["git", "-C", str(self.dir), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], check=True, capture_output=True, text=True).stdout.strip()
         git("init", "-q", "-b", "main")
-        for message in ("start", "for 10.0.0.9", "clean", "for 10.0.0.9", "clean again"):
+        for message in ("start", "a subject\n\nfor 10.0.0.9", "clean", "a subject\n\nfor 10.0.0.9", "clean again"):
             git("commit", "-q", "--allow-empty", "-m", message)
-        for commits, private in (("HEAD~4..HEAD~2", "HEAD~3"), ("HEAD~2..HEAD~1", "HEAD~1"), ("HEAD~1..HEAD", None)):
+        for commits, private in (("HEAD~4..HEAD", ["HEAD~1", "HEAD~3"]), ("HEAD~2..HEAD~1", ["HEAD~1"]), ("HEAD~1..HEAD", [])):
             with self.subTest(commits):
                 done = self.check("a clean line\n", "--commits", commits)
                 self.assertEqual(done.returncode, 1 if private else 0, done.stderr)
-                if private:
-                    self.assertIn("commit %s:1: private address" % git("rev-parse", private)[:8], done.stderr)
+                self.assertCountEqual(re.findall(r"commit (\w+:\d+): private address", done.stderr), [git("rev-parse", commit)[:8] + ":3" for commit in private])
 
     def test_a_repository_whose_visibility_is_unknown_is_checked(self):
         for what, does in (("no answer", "exit 1"), ("another answer", "echo maybe")):

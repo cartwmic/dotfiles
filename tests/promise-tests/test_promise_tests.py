@@ -5,6 +5,7 @@ Each case of `PromiseTests` commits a branch and runs the branch's own copy of t
 """
 import contextlib
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -21,8 +22,10 @@ STEP = "scripts/ci-promise-tests.sh"
 COMMAND = "dot_local/bin/executable_promise-tests"
 LIST = "tests/promises.toml"
 TEST = "tests/gate/test_gate.py"
-GATE = "def allowed(text):\n    return text != 'bad'\n"
-BROKEN = "def allowed(text):\n    return True\n"
+GATE = "def allowed(text):\n    return text not in ('bad', 'worse')\n"
+BROKEN = "def allowed(text):\n    return text != 'worse'\n"
+CRASHES = "def allowed(text):\n    raise ValueError('made-up')\n"
+WEAK_TEST = "import unittest\n\nclass Refuses(unittest.TestCase):\n    def test_bad_is_refused(self):\n        pass\n"
 GATE_TEST = """import sys, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -150,17 +153,26 @@ class PromiseTests(unittest.TestCase):
         self.write("gate.py", BROKEN)
         self.assert_broken("made-up value", ("failed test", TEST + "::Refuses.test_bad_is_refused", 0))
         self.assertNotIn("made-up", self.log.read_text())
-        self.write("gate.py", "def allowed(text):\n    raise ValueError('made-up')\n")
+        self.write("gate.py", CRASHES)
         self.assert_broken("crashed", ("test error", TEST + "::Refuses.test_bad_is_refused", 0))
         self.assertNotIn("made-up", self.log.read_text())
 
+    def test_a_skipped_a_missing_and_a_crashed_test_block_and_are_recorded(self):
+        self.write(LIST, "".join(promise(test) for test in ("Skipped", "Gone", "Refuses")))
+        self.main()
+        self.write("gate.py", CRASHES)
+        code, out, record = self.step()
+        self.assertEqual((code, record["outcome"], [[f["kind"] for f in p["failures"]] for p in record["promises"]]),
+                         (1, "broken", [["skipped test"], ["missing test"], ["test error"]]), out)
+
     def test_a_broken_promise_fails_however_the_branch_treats_its_test(self):
+        """With the branch's version of the edited file, each of these passes; without its test, `deleted` is another kind of failure."""
         weaken = {
             "weakened": lambda: self.write(TEST, GATE_TEST.replace("assertFalse", "assertTrue")),
-            "helper weakened": lambda: self.write("tests/gate/words.py", "BAD = 'BAD'\n"),
+            "helper weakened": lambda: self.write("tests/gate/words.py", "BAD = 'worse'\n"),
             "deleted": lambda: shutil.rmtree(self.repo / "tests/gate"),
-            "folder swapped for a link": lambda: (shutil.move(self.repo / "tests", self.repo / "moved"), os.symlink("moved", self.repo / "tests")),
-            "a module that shadows the test library": lambda: self.write("tests/gate/unittest.py", "raise SystemExit(0)\n"),
+            "folder swapped for a link": lambda: (self.write(TEST, WEAK_TEST), shutil.move(self.repo / "tests", self.repo / "moved"), os.symlink("moved", self.repo / "tests")),
+            "a package that shadows the helper": lambda: self.write("tests/gate/words/__init__.py", "BAD = 'worse'\n"),
         }
         start = self.git("rev-parse", "HEAD")
         for name, edit in weaken.items():
@@ -168,7 +180,7 @@ class PromiseTests(unittest.TestCase):
                 self.git("checkout", "-q", "-B", "branch", start)
                 self.write("gate.py", BROKEN)
                 edit()
-                self.assert_broken("test_bad_is_refused")
+                self.assert_broken("test_bad_is_refused", ("failed test", TEST + "::Refuses.test_bad_is_refused", 0))
 
     def test_a_branch_cannot_let_itself_through_by_editing_the_list_or_the_command(self):
         self.write("gate.py", BROKEN)
@@ -181,13 +193,12 @@ class PromiseTests(unittest.TestCase):
 
     def test_the_listed_file_comes_from_main_and_nothing_with_its_name_runs_instead(self):
         """The list names the test file only: no `files` for its folder, so the branch can add what it likes beside it."""
-        weak = "import unittest\n\nclass Refuses(unittest.TestCase):\n    def test_bad_is_refused(self):\n        pass\n"
         stand_ins = {
-            "the file itself edited": lambda: self.write(TEST, weak),
-            "a package of the same name": lambda: self.write(TEST.replace(".py", "/__init__.py"), weak),
-            "a module of the same name in the repo's root": lambda: self.write("test_gate.py", weak),
+            "the file itself edited": lambda: self.write(TEST, WEAK_TEST),
+            "a package of the same name": lambda: self.write(TEST.replace(".py", "/__init__.py"), WEAK_TEST),
+            "a module of the same name in the repo's root": lambda: self.write("test_gate.py", WEAK_TEST),
             "a module that shadows a library": lambda: self.write("tests/gate/tempfile.py", "raise SystemExit(0)\n"),
-            "a compiled file that skips the check of its source": lambda: self.compiled(weak),
+            "a compiled file that skips the check of its source": lambda: self.compiled(WEAK_TEST),
         }
         self.write(LIST, re.sub("files = .*", "", promise("Refuses")))
         self.main()
@@ -241,11 +252,12 @@ class PromiseTests(unittest.TestCase):
         self.assertEqual(out.count("this branch's own copy"), 2)
 
     def test_a_list_or_a_base_that_cannot_be_read_stops_the_step_and_is_recorded(self):
-        self.write(LIST, "not toml")
-        self.main()
-        code, out, record = self.step()
-        self.assertEqual((code, record["outcome"], record["promises"]), (2, "could-not-run", []), out)
-        self.assertIn("cannot be read", record["reason"])
+        for text in ("not toml", promise("Refuses") + promise("Refuses").replace("[[promise]]", "[[promisse]]")):
+            self.write(LIST, text)
+            self.main()
+            code, out, record = self.step()
+            self.assertEqual((code, record["outcome"], record["promises"]), (2, "could-not-run", []), out)
+            self.assertIn("cannot be read", record["reason"])
         self.git("update-ref", "-d", "refs/remotes/origin/main")
         code, out, record = self.step()
         self.assertEqual((code, record["outcome"]), (2, "could-not-run"), out)
@@ -267,22 +279,33 @@ class PromiseTests(unittest.TestCase):
         return block
 
     def test_the_way_back_the_docs_give_takes_the_step_out_and_leaves_the_pool(self):
-        self.write("scripts/ci-linux.sh", (ROOT / "scripts/ci-linux.sh").read_text())
+        this = "tests/promise-tests/test_promise_tests.py"
+        for path in ("scripts/ci-linux.sh", this):
+            self.write(path, (ROOT / path).read_text())
         subprocess.run(["sh", "-ec", self.docs_block("sed -i") + "sh -n scripts/ci-linux.sh"], cwd=self.repo, check=True)
         left = (self.repo / "scripts/ci-linux.sh").read_text()
         self.assertNotRegex(left, "ci-promise-tests|[Pp]romise tests")
-        self.assertEqual([f.name for f in (self.repo / "scripts").glob("ci-linux*")], ["ci-linux.sh"])
+        self.assertEqual(list(self.repo.rglob("*.bak")), [])
         self.assertIn("\n  tests/promise-tests || status=1\nunset CI_POOL_SHARD\nif [ ", left)
+        spec = importlib.util.spec_from_file_location("after_the_way_back", self.repo / this)
+        after = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(after)
+        tests = [getattr(case, name) for case in (after.PromiseTests, after.Parts) for name in unittest.TestLoader().getTestCaseNames(case)]
+        self.assertEqual([test.__name__ for test in tests if "ci-linux" in inspect.getsource(test)], [self._testMethodName], "no other test needs the block")
 
+# promise tests: start
     def test_the_workflow_starts_the_step_on_one_leg(self):
-        (block,) = re.findall(r"^# promise tests: start.*?^# promise tests: end", (ROOT / "scripts/ci-linux.sh").read_text(), re.S | re.M)
+        script = (ROOT / "scripts/ci-linux.sh").read_text()
+        (block,) = re.findall(r"^# promise tests: start.*?^# promise tests: end", script, re.S | re.M)
+        self.assertNotIn("ci-promise-tests.sh", script.replace(block, ""))
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        (legs, count), = re.findall(r"^        shard: \[([\d, ]+)\]\n(?:(?!^        shard: ).*\n)*? +CI_POOL_SHARD: \$\{\{ matrix\.shard \}\}/(\d+)$", workflow, re.M)
+        (legs, count), = re.findall(r"^        shard: \[([\d, ]+)\]\n(?:(?!^        shard: ).*\n)*? +CI_POOL_SHARD: \$\{\{ matrix\.shard \}\}/(\d+)\n +run: [^#\n]*\bscripts/ci-linux\.sh$", workflow, re.M)
         self.write("scripts/ci-promise-tests.sh", "#!/bin/sh\necho ran\n")
         (self.repo / "scripts/ci-promise-tests.sh").chmod(0o755)
-        ran = [leg for leg in legs.split(", ") + [""] if "ran" in subprocess.run(
-            ["sh", "-euc", "ci_wait() { wait \"$2\"; }\nci_pool_shard=$1\n" + block, "sh", leg and leg + "/" + count], cwd=self.repo, capture_output=True, text=True, check=True).stdout]
-        self.assertEqual((len(ran), ran[-1]), (2, ""), "one leg, and a run without legs")
+        starts = [subprocess.run(["sh", "-euc", "ci_wait() { wait \"$2\"; }\nci_pool_shard=$1\n" + block, "sh", leg and leg + "/" + count],
+                                 cwd=self.repo, capture_output=True, text=True, check=True).stdout.count("ran") for leg in legs.split(", ") + [""]]
+        self.assertEqual((sum(starts[:-1]), starts[-1]), (1, 1), "once on one leg, and once in a run without legs")
+# promise tests: end
 
     def test_the_line_the_docs_give_another_repo_works_and_leaves_nothing_behind(self):
         block = self.docs_block("git show")
@@ -340,7 +363,7 @@ class Parts(unittest.TestCase):
             with self.subTest(body), self.assertRaisesRegex(self.command.CannotRun, re.escape(why)):
                 self.read(body)
         for whole, why in (("", "KeyError"), ("promise = []", "it holds no"), ('promise = "x"', "it holds no"), ("promise = [1]", "TypeError"), ("not toml", "TOMLDecodeError"),
-                           ("[[promise]]\n" + tests, keys), ("[[promise]]\nsays = 1\n" + tests, "TypeError|must be a text")):
+                           ("[[promise]]\n" + tests, keys), ('[[promise]]\nsays = "x"\n' + tests + "[[promises]]\n" + tests, "more than .*: promises"), ("[[promise]]\nsays = 1\n" + tests, "TypeError|must be a text")):
             with self.subTest(whole), self.assertRaisesRegex(self.command.CannotRun, why):
                 self.command.read_list(whole, "the list")
 
@@ -399,8 +422,9 @@ class Parts(unittest.TestCase):
                 ("a crash in a subtest", method + sub + "1 / 0", [two], (1, [("test error", one, 0)])),
                 ("a crash before the first test", "class A(unittest.TestCase):\n    setUpClass = lambda: 1 / 0\n    def test_x(self): pass", [two], (0, [("test error", "a.py::setUpClass_a.A_", 0)])),
                 ("skipped", method + "self.skipTest('why')", [two], (1, [("skipped test", one, 0)])),
-                ("marked as failing", method.replace("    def", "    @unittest.expectedFailure\n    def") + "self.fail()", [two], (1, [("failed test", one, 0)])),
-                ("marked as failing, and passes", method.replace("    def", "    @unittest.expectedFailure\n    def") + "pass", [two], (1, [("failed test", one, 0)])),
+                ("marked as failing", method.replace("    def", "    @unittest.expectedFailure\n    def") + "self.fail()", [two], (1, [("marked as failing", one, 0)])),
+                ("marked as failing, and crashes", method.replace("    def", "    @unittest.expectedFailure\n    def") + "1 / 0", [two], (1, [("marked as failing", one, 0)])),
+                ("marked as failing, and passes", method.replace("    def", "    @unittest.expectedFailure\n    def") + "pass", [two], (1, [("marked as failing", one, 0)])),
                 ("no such class", method + "pass", ["a.py::Gone"], (0, [("missing test", "a.py::Gone", 0)])),
                 ("no such method", method + "pass", ["a.py::A.test_gone"], (0, [("missing test", "a.py::A.test_gone", 0)])),
                 ("a class with no test", "class A(unittest.TestCase): pass", [two], (0, [("missing test", two, 0)])),

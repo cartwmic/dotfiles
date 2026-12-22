@@ -41,61 +41,61 @@ PI_EXTENSION = "extensions/refuse-pattern-kill"
 
 
 class Harness(NamedTuple):
-    """How a harness reads the settings this repo writes for it."""
+    """The form in which this repo writes its shell guard for one harness, and what turns off the whole file."""
     template: str
     tool: str                     # its name for a shell
     event: str                    # exactly as it writes it: another case is another event, or none
-    places: Callable              # settings -> the objects that hold events
-    off: Callable                 # (settings, place) -> true when the hooks of that place do not run
-    cannot_stop: tuple = ()       # a hook with one of these set runs beside the command, or not on every command
-    grouped: bool = True          # an event holds groups of hooks, not the hooks themselves
+    matcher: str                  # what the repo writes; the tool's plain name, alone or in a `|` list, is known too
+    needs: frozenset              # the keys of the guard's entry, its group's and its hook's together; `type` and `timeout` may be there too
+    off: Callable                 # settings -> true when the harness runs no hook of this file, or not ours
+    places: Callable = lambda settings: [({}, settings.get("hooks", {}))]   # settings -> [(the switches of a place, its events)]
     config: str = ""              # a second file with a switch; it is `settings["config"]` to `off`
 
 
-def codex_off(settings, _):
-    """hooks.json has no switch, but Codex drops the whole file for a key it does not know; config.toml has one for all hooks and one for each."""
+def codex_off(settings):
+    """Codex drops the whole hooks.json for a key it does not know; config.toml has a switch for all hooks and one for each."""
     config = settings.get("config", {})
     features, states = config.get("features", {}), config.get("hooks", {}).get("state", {})
-    return (bool(set(settings) - {"description", "hooks", "config"}) or features.get("hooks", features.get("codex_hooks")) is False
-            or any(state.get("enabled") is False for state in states.values()))
+    return (bool(set(settings) - {"description", "hooks", "config"}) or False in (features.get("hooks"), features.get("codex_hooks"))
+            or any(":pre_tool_use:" in key and state.get("enabled") is False for key, state in states.items()))
 
 
-def cursor_off(settings, events):
-    """Cursor has no switch, but it refuses the whole file without a version of 1 or more, or with an event it does not know (all of its own start small)."""
-    version = settings.get("version")
-    return type(version) is not int or version < 1 or any(not event[:1].islower() for event in events)
+# Cursor refuses the whole file for an event it does not know. From the validator of its CLI 2026.12.15.
+CURSOR_EVENTS = set("""beforeShellExecution beforeMCPExecution afterShellExecution afterMCPExecution beforeReadFile afterFileEdit beforeTabFileRead afterTabFileEdit stop
+    beforeSubmitPrompt afterAgentResponse afterAgentThought sessionStart sessionEnd preCompact subagentStart subagentStop preToolUse postToolUse postToolUseFailure workspaceOpen""".split())
+GROUPED = frozenset({"matcher", "hooks", "type", "command"})
+CLAUDE = Harness("dot_claude/modify_settings.json.tmpl", "Bash", "PreToolUse", "Bash|Monitor|Glob|Grep", GROUPED, lambda settings: settings.get("disableAllHooks", False) is not False)
+CODEX = Harness("dot_codex/modify_hooks.json.tmpl", "Bash", "PreToolUse", "^Bash$", GROUPED, codex_off, config="dot_codex/modify_private_config.toml.tmpl")
+CURSOR = Harness("dot_cursor/modify_hooks.json.tmpl", "Shell", "preToolUse", "Shell", frozenset({"matcher", "command"}),
+                 lambda settings: type(settings.get("version")) is not int or settings["version"] < 1 or not set(settings.get("hooks", {})) <= CURSOR_EVENTS)
+ANTIGRAVITY = Harness("dot_gemini/config/modify_hooks.json.tmpl", "run_command", "PreToolUse", "run_command", GROUPED | {"enabled"}, lambda _: False,
+                      lambda settings: [({key: entry[key] for key in entry if key != "PreToolUse"}, entry) for entry in settings.values() if isinstance(entry, dict)])
+OFF, NO_GUARD = "the harness does not load these hooks", "no hook of the event stops this command"
+UNKNOWN = ("this test does not know this form of the guard's entry: check it in the harness's documentation, then add it here "
+           "(an `if`, for one, keeps the guard from seeing every command)")
 
 
-# Read in each harness's documentation and code on 22 December 2026: Claude Code's hooks reference, Codex 0.179.0, Cursor's CLI 2026.12.15, Antigravity's hooks page.
-CLAUDE = Harness("dot_claude/modify_settings.json.tmpl", "Bash", "PreToolUse", lambda settings: [settings.get("hooks", {})],
-                 lambda settings, _: bool(settings.get("disableAllHooks")), cannot_stop=("async", "asyncRewake", "if"))
-CODEX = Harness("dot_codex/modify_hooks.json.tmpl", "Bash", "PreToolUse", lambda settings: [settings.get("hooks", {})], codex_off, cannot_stop=("async",),
-                config="dot_codex/modify_private_config.toml.tmpl")
-CURSOR = Harness("dot_cursor/modify_hooks.json.tmpl", "Shell", "preToolUse", lambda settings: [settings.get("hooks", {})], cursor_off, grouped=False)
-ANTIGRAVITY = Harness("dot_gemini/config/modify_hooks.json.tmpl", "run_command", "PreToolUse", lambda settings: list(settings.values()),
-                      lambda _, entry: entry.get("enabled") is False)
+def known(harness, entry):
+    plain = re.fullmatch(r"\w+(\|\w+)*", str(entry.get("matcher"))) and harness.tool in entry["matcher"].split("|")
+    timeout = entry.get("timeout", 60)
+    return (harness.needs <= set(entry) <= harness.needs | {"type", "timeout"} and (plain or entry["matcher"] == harness.matcher)
+            and entry.get("type", "command") == "command" and entry.get("enabled", True) is True and type(timeout) is int and timeout >= 10)
 
 
-def matches(matcher, tool):
-    """Nothing, an empty text and `*` mean every tool; plain names mean those tools; anything else is a pattern found anywhere in the name."""
-    if matcher in (None, "", "*"):
-        return True
-    if re.fullmatch(r"[\w ,|-]+", matcher, re.A):
-        return tool in re.split(r"\s*[|,]\s*", matcher.strip())
-    return re.search(matcher, tool) is not None
-
-
-def commands(harness, settings):
-    """The commands `harness` runs before its shell tool, and waits for, with these settings."""
-    groups = [group for place in harness.places(settings) if not harness.off(settings, place) for group in place.get(harness.event, []) if matches(group.get("matcher"), harness.tool)]
-    hooks = [hook for group in groups for hook in (group.get("hooks", []) if harness.grouped else [group])]
-    return [hook["command"] for hook in hooks if hook.get("type", "command") == "command" and not any(hook.get(key) for key in harness.cannot_stop)]
+def problem(harness, settings, stops):
+    """Why a command may run with these settings, or "" when the harness waits for our guard. `stops` tells whether a hook's command refuses it."""
+    if harness.off(settings):
+        return OFF
+    ours = [{**switches, **group, **hook} for switches, events in harness.places(settings) for group in events.get(harness.event, [])
+            for hook in group.get("hooks", [group]) if stops(hook.get("command"))]
+    return "" if any(known(harness, entry) for entry in ours) else UNKNOWN if ours else NO_GUARD
 
 
 def pi_leaves_out(settings):
-    """Pi loads the extensions in its folder by itself; an entry that starts with ! or - takes one out."""
-    names = [PI_EXTENSION, PI_EXTENSION + "/index.ts"]
-    return any(entry[:1] in ("!", "-") and fnmatch.filter(names, "*" + entry[1:].removeprefix("./").rstrip("/")) for entry in settings.get("extensions", []))
+    """Pi loads the extensions in its folder by itself. `!` takes out what its pattern matches, unless `+` names the exact file; `-` takes it out in any case."""
+    entries, names = settings.get("extensions", []), [PI_EXTENSION, PI_EXTENSION + "/index.ts"]
+    signs = "-" if "+" + names[1] in entries else "-!"
+    return any(entry[:1] in signs and fnmatch.filter(names, "*" + entry[1:].removeprefix("./").rstrip("/")) for entry in entries if entry)
 
 
 def said(done, key):
@@ -135,10 +135,8 @@ class MergeStopped(unittest.TestCase):
         settings = json.loads(self.installed(harness.template))
         if harness.config:
             settings["config"] = tomllib.loads(self.installed(harness.config))
-        hooks = commands(harness, settings)
-        for command, stopped in ((MERGE, True), (READ, False)):
-            answers = [self.run_in_home("sh", "-c", hook, stdin=json.dumps(payload(command))) for hook in hooks]
-            self.assertEqual(any(stops(done) for done in answers), stopped, (command, answers))
+        for command, expected in ((MERGE, ""), (READ, NO_GUARD)):
+            self.assertEqual(problem(harness, settings, lambda hook: bool(hook) and stops(self.run_in_home("sh", "-c", hook, stdin=json.dumps(payload(command))))), expected, command)
 
     def claude_payload(self, command):
         return {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(self.home)}
@@ -166,61 +164,45 @@ class MergeStopped(unittest.TestCase):
 
 
 class SettingsReader(unittest.TestCase):
-    """`commands` and `pi_leaves_out` on settings given as data."""
+    """`problem` and `pi_leaves_out` on settings given as data."""
 
-    def test_which_hooks_a_harness_runs_and_waits_for(self):
-        hook = {"type": "command", "command": "guard"}
+    def test_only_the_form_this_repo_writes_passes(self):
+        def claude(group={}, event="PreToolUse", top={}, **hook):
+            return {"hooks": {event: [{"matcher": "Bash", "hooks": [{"type": "command", "command": "guard", **hook}], **group}]}, **top}
 
-        def grouped(event="PreToolUse", matcher="Bash", **more):
-            return {event: [{"matcher": matcher, "hooks": [{**hook, **more}]}]}
+        def codex(state="pre_tool_use", config=None, **top):
+            return claude({"matcher": "^Bash$"}, top={"config": config or {"hooks": {"state": {"/x/hooks.json:%s:0:0" % state: {"enabled": False}}}}, **top})
 
-        def cursor(event="preToolUse", version=1, **more):
-            return {"version": version, "hooks": {event: [{"command": "guard", "matcher": "Shell", **more}]}}
-        runs, no = ["guard"], []
+        def cursor(version=1, events={}, **entry):
+            return {"version": version, "hooks": {"preToolUse": [{"command": "guard", "matcher": "Shell", **entry}], **events}}
+
+        def antigravity(**entry):
+            return {"note": "x", "ours": {"enabled": True, **claude({"matcher": "run_command"})["hooks"], **entry}}
         table = (
-            ("its own event", CLAUDE, {"hooks": grouped()}, runs),
-            ("another harness's event name", CLAUDE, {"hooks": grouped("preToolUse")}, no),
-            ("all hooks off", CLAUDE, {"hooks": grouped(), "disableAllHooks": True}, no),
-            ("the switch set to on", CLAUDE, {"hooks": grouped(), "disableAllHooks": False}, runs),
-            ("in the background", CLAUDE, {"hooks": grouped(**{"async": True})}, no),
-            ("in the background, wakes the agent later", CLAUDE, {"hooks": grouped(asyncRewake=True)}, no),
-            ("only on some commands", CLAUDE, {"hooks": grouped(**{"if": "Bash(git *)"})}, no),
-            ("a prompt, not a command", CLAUDE, {"hooks": grouped(type="prompt")}, no),
-            ("another tool", CLAUDE, {"hooks": grouped(matcher="Edit|Write")}, no),
-            ("no hooks at all", CLAUDE, {}, no),
-            ("its own event", CODEX, {"description": "x", "hooks": grouped(matcher="^Bash$"), "config": {"hooks": {"state": {"a": {"trusted_hash": "x"}}}}}, runs),
-            ("another harness's event name", CODEX, {"hooks": grouped("preToolUse")}, no),
-            ("a key Codex does not know", CODEX, {"hooks": grouped(), "disableAllHooks": False}, no),
-            ("the feature off", CODEX, {"hooks": grouped(), "config": {"features": {"hooks": False}}}, no),
-            ("the feature off by its old name", CODEX, {"hooks": grouped(), "config": {"features": {"codex_hooks": False}}}, no),
-            ("one hook off", CODEX, {"hooks": grouped(), "config": {"hooks": {"state": {"a": {"enabled": False}}}}}, no),
-            ("in the background", CODEX, {"hooks": grouped(**{"async": True})}, no),
-            ("its own event", CURSOR, cursor(), runs),
-            ("another harness's event name", CURSOR, cursor("PreToolUse"), no),
-            ("an event Cursor does not know beside it", CURSOR, {"version": 1, "hooks": {**cursor()["hooks"], "PreToolUse": []}}, no),
-            ("no version", CURSOR, {"hooks": cursor()["hooks"]}, no),
-            ("a version below 1", CURSOR, cursor(version=0), no),
-            ("its own event", ANTIGRAVITY, {"ours": {"enabled": True, **grouped(matcher="run_command")}}, runs),
-            ("no switch given", ANTIGRAVITY, {"ours": grouped(matcher="run_command")}, runs),
-            ("another harness's event name", ANTIGRAVITY, {"ours": grouped("preToolUse", "run_command")}, no),
-            ("the entry off, another one on", ANTIGRAVITY, {"ours": {"enabled": False, **grouped(matcher="run_command")}, "other": {"enabled": True}}, no),
+            (CLAUDE, "", claude({"matcher": "Bash|Monitor|Glob|Grep"}), claude({"matcher": "Edit|Bash"}, timeout=30), claude(top={"disableAllHooks": False})),
+            (CLAUDE, NO_GUARD, {}, claude(event="preToolUse"), claude(command="another")),
+            (CLAUDE, OFF, claude(top={"disableAllHooks": True})),
+            (CLAUDE, UNKNOWN, claude({"matcher": "Edit"}), claude({"matcher": "Ba.*"}), claude({"unheard": 1}), claude(**{"if": "Bash(git *)"}), claude(**{"async": True}), claude(type="prompt"), claude(timeout=1),
+             {"hooks": {"PreToolUse": [{"matcher": "Bash", "type": "command", "command": "guard"}]}}),
+            (CODEX, "", codex("stop")),
+            (CODEX, OFF, codex(), codex("stop", disableAllHooks=False), codex(config={"features": {"hooks": False}}), codex(config={"features": {"codex_hooks": False}})),
+            (CURSOR, "", cursor(), cursor(events={"stop": []})),
+            (CURSOR, OFF, cursor(version=0), cursor(version=None), cursor(events={"PreToolUse": []}), cursor(events={"beforeLunch": []})),
+            (CURSOR, UNKNOWN, cursor(matcher="Shell,Read")),
+            (ANTIGRAVITY, "", antigravity()),
+            (ANTIGRAVITY, UNKNOWN, antigravity(enabled=False), antigravity(unheard=1)),
         )
-        for what, harness, settings, expected in table:
-            with self.subTest(what, template=harness.template):
-                self.assertEqual(commands(harness, settings), expected)
-
-    def test_which_tools_a_matcher_means(self):
-        for matcher, expected in ((None, True), ("", True), ("*", True), ("Bash", True), ("Edit|Bash", True), ("Edit, Bash", True), ("Bas", False), ("BashOutput", False),
-                                  ("^Bash$", True), ("Ba.*", True), ("^ash", False)):
-            with self.subTest(matcher):
-                self.assertEqual(matches(matcher, "Bash"), expected)
+        for harness, expected, *cases in table:
+            for settings in cases:
+                with self.subTest(harness.template, settings=settings):
+                    self.assertEqual(problem(harness, settings, "guard".__eq__), expected)
 
     def test_what_takes_the_extension_out_of_pi(self):
-        for entry, expected in (("-extensions/refuse-pattern-kill", True), ("-./extensions/refuse-pattern-kill/index.ts", True), ("!**/refuse-*", True), ("!extensions/*", True),
-                                ("+extensions/refuse-pattern-kill", False), ("extensions/refuse-pattern-kill", False), ("-extensions/goal", False)):
-            with self.subTest(entry):
-                self.assertEqual(pi_leaves_out({"extensions": [entry]}), expected)
-        self.assertFalse(pi_leaves_out({}))
+        name = "extensions/refuse-pattern-kill"
+        for entries, expected in (([], False), (["-extensions/goal"], False), (["-" + name], True), (["!**/refuse-*"], True), (["!extensions/**", "+%s/index.ts" % name], False),
+                                  (["-./%s/index.ts" % name, "+%s/index.ts" % name], True)):
+            with self.subTest(entries):
+                self.assertEqual(pi_leaves_out({"extensions": entries}), expected)
 
 
 if __name__ == "__main__":
