@@ -352,10 +352,13 @@ r = await runAsync(NAME, {});
 for (const re of [/do not end your turn/i, /every helper has returned/, /never reply with a progress note/]) if (!re.test(r.calls[0].opts.brief)) fail(`the brief must say ${re}: ${r.calls[0].opts.brief}`);
 script.reply = () => 'Audit: 1 new.\nF20300103-1 new: the nightly export job (unvouched, check live state before acting)';
 
-// no settle row for this run: a progress note is not sent, not acked, and the run ends `incomplete`
+// no settle row for this run in time: a progress note is not sent, not acked, and the run ends `incomplete`; the Coordinator is told once
+process.env.STEWARD_SETTLE_WAIT_MS = '200';
+process.env.STEWARD_SETTLE_POLL_MS = '10';
 const PROGRESS = 'Extraction is running: 10 of 41 batches are out';
 const incompleteChecks = (what) => {
-  same([r.result.outcome, sends().length, ackCalls().length, asks.length], ['incomplete', 0, 0, 0], `${what}: nothing sent, no ack, no card`);
+  same([r.result.outcome, sends().length, ackCalls().length, asks.length], ['incomplete', 1, 0, 0], `${what}: one notice, no ack, no card`);
+  if (!/did not finish/.test(sends()[0].stdin) || sends()[0].stdin.includes(PROGRESS)) fail(`${what}: the notice says the audit did not finish and never carries the progress note: ${sends()[0].stdin}`);
   if (!outcomes().includes('incomplete') || outcomes().includes('delivered')) fail(`${what}: expected an incomplete row and no delivered row: ${JSON.stringify(outcomes())}`);
   const row = rowsOf(NAME).find((x) => x.outcome === 'incomplete');
   if (!row || row.run_id !== runIdOfRun()) fail(`${what}: the incomplete row carries the run id: ${JSON.stringify(row)}`);
@@ -380,6 +383,30 @@ fs.mkdirSync(path.dirname(settleLog), { recursive: true });
 fs.writeFileSync(settleLog, JSON.stringify({ action: 'standing-settle', outcome: 'ok', run_id: '1' }) + '\n' + 'not json\n');
 r = await runAsync(NAME, {});
 incompleteChecks('an ok settle row for a different run');
+// the helpers outlive the first turn: the run waits for the settle row, then asks the same thread for the report and sends that, never the progress note
+const lateSettle = (final) => (name) => {
+  if (name !== 'run-steward') return final;
+  setTimeout(() => {
+    fs.mkdirSync(path.dirname(settleLog), { recursive: true });
+    fs.writeFileSync(settleLog, JSON.stringify({ action: 'standing-settle', outcome: 'ok', run_id: String(runIdOfRun()) }) + '\n');
+  }, 50);
+  return PROGRESS;
+};
+clearAll();
+setStanding(woke);
+setSettle('none');
+script.reply = lateSettle('Audit: 1 new.\nF20300103-2 new: the late job');
+r = await runAsync(NAME, {});
+same(r.calls.map((x) => x.name), ['run-steward', 'run-steward-report'], 'a late settle asks for the report once');
+if (!r.calls[1].opts.thread || !r.calls[1].opts.thread.threadId) fail('the report turn goes to the same thread');
+same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'a late settle is sent and acked');
+if (!sends()[0].stdin.includes('F20300103-2') || sends()[0].stdin.includes(PROGRESS)) fail(`the report is sent, not the progress note: ${sends()[0].stdin}`);
+clearAll();
+setStanding(woke);
+setSettle('none');
+script.reply = lateSettle('HEALTHY');
+r = await runAsync(NAME, {});
+same([r.result.outcome, sends().length, ackCalls().length], ['healthy', 0, 0], 'a late settle with nothing new sends nothing');
 // HEALTHY needs no settle row
 clearAll();
 setStanding(woke);
@@ -422,7 +449,7 @@ script.reply = () => 'Audit: 1 new.\nF20300103-1 new: the nightly export job (un
   script.replayJournal = journal;
   script.agentReplay = recorded;
   try { r = await runAsync(NAME, {}); } finally { script.replayJournal = null; script.agentReplay = null; }
-  same([r.result.outcome, sends().length, ackCalls().length], ['incomplete', 0, 0], 'a replay after a settle row appears still returns incomplete');
+  same([r.result.outcome, ackCalls().length], ['incomplete', 0], 'a replay after a settle row appears still returns incomplete');
   same(outcomes().filter((o) => o === 'incomplete').length, 1, 'one incomplete row only');
   script.reply = () => 'Audit: 1 new.\nF20300103-1 new: the nightly export job (unvouched, check live state before acting)';
 }
@@ -1063,7 +1090,7 @@ class T3WorkflowsTests(unittest.TestCase):
         text = APPROVALS.read_text(encoding="utf-8")
         names = re.findall(r"^  ([a-z0-9-]+):\s*$", text, re.M)
         self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS, *EXPECTED_T3_REMINDERS)))
-        # every row is on: the steward-obligations pause ended when its settle fix (#1645) shipped
+        # every row is on
         self.assertNotIn("    enabled: false\n", text)
         self.assertEqual(text.count("    enabled: true\n"), len(names))
         blocks = {n: re.search(r"^  %s:\n((?:    .*\n)+)" % re.escape(n), text, re.M).group(1) for n in names}

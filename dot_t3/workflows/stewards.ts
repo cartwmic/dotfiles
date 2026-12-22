@@ -5,6 +5,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as timers from "node:timers/promises";
 import { createHash } from "node:crypto";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
@@ -32,9 +33,9 @@ function ownerGetter(helpers: OwnerHelpers, run: string) {
       return cached;
     });
 }
-// The ends worth telling the Coordinator: a failure the watchdog counts, an unanswered flag, a damaged threads file. A routine end (skipped, quiet, healthy, link-renewed, info-logged) sends nothing.
+// The ends worth telling the Coordinator: a failure the watchdog counts, an audit that never settled, an unanswered flag, a damaged threads file. A routine end (skipped, quiet, healthy, link-renewed, info-logged) sends nothing.
 function isNoticeOutcome(outcome: string): boolean {
-  return outcome.endsWith("-failed") || outcome === "failed" || outcome === "flag-timeout" || outcome === "threads-file-corrupt";
+  return outcome.endsWith("-failed") || outcome === "failed" || outcome === "incomplete" || outcome === "flag-timeout" || outcome === "threads-file-corrupt";
 }
 
 export function isScheduleEnabledInText(raw: string, name: string, hostname?: string): boolean {
@@ -64,6 +65,17 @@ function settledThisRun(skill: string, runId: string): boolean {
   }
   return false;
 }
+// Waits for that row. `late` is true when it was not there at the first look. STEWARD_SETTLE_WAIT_MS and STEWARD_SETTLE_POLL_MS replace the two hours and the 30 seconds (the tests).
+async function waitForSettle(skill: string, runId: string): Promise<{ ok: boolean; late: boolean }> {
+  if (settledThisRun(skill, runId)) return { ok: true, late: false };
+  const until = Date.now() + Number(process.env.STEWARD_SETTLE_WAIT_MS || 120 * 60_000);
+  while (runId && Date.now() < until) {
+    await timers.setTimeout(Number(process.env.STEWARD_SETTLE_POLL_MS || 30_000));
+    if (settledThisRun(skill, runId)) return { ok: true, late: true };
+  }
+  return { ok: false, late: true };
+}
+const SETTLED_BRIEF = "standing.py settle has now succeeded for this run. Do step 6 of your brief: read OUT/NEW.tsv and reply with that report only (HEALTHY if it has no rows). Start no helper and change nothing.";
 // Where a skill's script runs from: the canonical skills folder dotfiles deploys. STEWARD_SKILLS_DIR replaces it (the tests).
 function stewardSkillsDir(): string {
   return process.env.STEWARD_SKILLS_DIR || path.join(os.homedir(), ".local/share/agent-harness/canonical/skills");
@@ -640,7 +652,29 @@ for (const spec of STEWARDS) {
         return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
       }
 
-      const reply = String(res?.value ?? "").trim();
+      let reply = String(res?.value ?? "").trim();
+      // A steward with an ack reports only after its settle ran for THIS run. Its helpers can outlive the turn that started them: the first reply is then a progress note and the settle row comes later,
+      // from a later turn of the same thread. So wait for the row, then ask the thread for the report. No row in time: no finding is sent or acked, and the Coordinator is told the audit did not finish
+      // (the next run's check still sees the unacked findings). The check is journaled, so a replay returns the same answer.
+      if (spec.ack && !isHealthyReply(reply)) {
+        const settleSkill = spec.ack.skill;
+        const settleRunId = String(runExtra.run_id ?? "");
+        const settled = yield* step(
+          "check-settled",
+          { returns: Schema.Struct({ ok: Schema.Boolean, late: Schema.Boolean }) },
+          Effect.gen(function* () {
+            const result = yield* Effect.promise(() => waitForSettle(settleSkill, settleRunId));
+            if (!result.ok) appendWorkflowLog(spec.name, "incomplete", "standing.py settle did not complete for this run; nothing was sent", runExtra);
+            return result;
+          }),
+        );
+        if (!settled.ok) return yield* end({ outcome: "incomplete", summary: "the audit did not finish (no standing.py settle for this run); no findings were sent" });
+        if (settled.late || reply === "") {
+          const report = yield* agent.try("run-steward-report", { thread: { threadId }, brief: SETTLED_BRIEF, timeout: "10 minutes" });
+          if (report.outcome !== "done") return yield* end({ outcome: "failed", summary: `the audit settled but its report turn failed: ${String(report.reason ?? "turn failed")}`.slice(0, 500) });
+          reply = String(report.value ?? "").trim();
+        }
+      }
       const needsAttention = reply.length > 0 && !isHealthyReply(reply);
       if (!needsAttention) {
         yield* step(
@@ -666,22 +700,6 @@ for (const spec of STEWARDS) {
       // `deliver: "coordinator"`: one plain message to the Coordinator thread, no card. The send and the ack are two journaled steps, so a replay after a crash between them runs only the ack and never sends twice.
       // A failed send returns directly: `end()` would send a second notice to the thread whose send just failed (the watchdog alerts on the `-failed` outcome).
       if (spec.deliver === "coordinator") {
-        // A steward with an ack sends only after its settle ran for THIS run. Without that row the reply is a progress note, not a finding: nothing is sent or acked, and the `incomplete` row is the record
-        // (`incomplete` is not a notice outcome, so no second message goes out; the next run's check still sees the unacked findings). The check is journaled, so a replay returns the same answer.
-        if (spec.ack) {
-          const settleSkill = spec.ack.skill;
-          const settleRunId = String(runExtra.run_id ?? "");
-          const settled = yield* step(
-            "check-settled",
-            { returns: Schema.Struct({ ok: Schema.Boolean }) },
-            Effect.gen(function* () {
-              const ok = settledThisRun(settleSkill, settleRunId);
-              if (!ok) appendWorkflowLog(spec.name, "incomplete", "standing.py settle did not complete for this run; nothing was sent", runExtra);
-              return { ok };
-            }),
-          );
-          if (!settled.ok) return { outcome: "incomplete", summary: "standing.py settle did not complete for this run; nothing was sent" };
-        }
         const sent = yield* step(
           "deliver-coordinator",
           { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
