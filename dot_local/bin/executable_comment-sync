@@ -41,7 +41,7 @@ the next save leaves them out. All other entries stay.
 Environment (the tests use these): COMMENT_SYNC_GH_BIN (the gh binary), COMMENT_SYNC_SHARTIFACTS_URL (the page's comments URL; the page id is
 added as <url>/<id>/comments, default https://shartifacts.internal.cartwmic.com/api/artifacts), COMMENT_SYNC_WATCHES_PATH, COMMENT_SYNC_LOG (another log file).
 Log: one JSON line per run in ${XDG_STATE_HOME:-~/.local/state}/agent-harness/comment-sync.jsonl: time, command, target, outcome (`clean`, `unread`,
-`acked`, `watched`, `failed`, `dropped-stale`), the counts of comments seen (or acked) and unread, the tokens of the unread comments (`unread_ids`, `<target>:<id@rev>`, a bare id when no revision is known, on `check` and `check-all`) or the tokens this run acked (`acked_ids`, `<target>:<id@rev>`, a bare id when no revision is known, on `ack`; a revision named in full is logged as given, even when a newer one stays seen), duration in milliseconds and, on a failure, the reason. A path or address from a setting is shown on stderr only; the log has `(not logged)` in its place.
+`acked`, `watched`, `failed`, `dropped-stale`), the counts of comments seen (or acked) and unread, the tokens of the unread comments (`unread_ids`, `<target>:<id@rev>`, a bare id when no revision is known, on `check` and `check-all`) or the tokens this run acked (`acked_ids`, `<target>:<id@rev>`, a bare id when no revision is known, on `ack`; a revision named in full is logged as given, even when a newer one stays seen), how many unusable saved entries it skipped (`skipped_state`, `skipped_watches`, only when there were any), duration in milliseconds and, on a failure, the reason. A path or address from a setting is shown on stderr only; the log has `(not logged)` in its place.
 Never a comment's text, author or an excerpt (those go to stdout only) and never a credential. The tokens are what lets a replay tell a comment, or an edit of it, that reached the agent from one that did not. A failure to write the log never changes the outcome.
 Exit 0 clean (check) or recorded (ack, watch), 1 unread comments, 2 bad arguments or nothing to ack, 3 the comments could not be read, 4 the service could not be reached (a transient outage, `check` only).
 """
@@ -80,7 +80,7 @@ WATCH_MAX = 5  # targets one check-all looks at
 DISCOVER_RECHECK = 300  # seconds before a branch with no pull request is asked about again
 DEFAULT_BUDGET = 8
 CALL_TIMEOUT = 120  # seconds one fetch may take; check-all lowers it to its budget
-LOG_IDS = {}  # (target key, token) pairs of this run for its log row: unread_ids on check and check-all, acked_ids on ack
+LOG_EXTRA = {}  # more fields of this run's log row: the (target key, token) pairs unread_ids and acked_ids, and how many saved entries a read skipped
 API_PATH = re.compile(r"repos/[\w.%-]+/[\w.%-]+/(?:issues|pulls)/[0-9]+/comments|graphql reviews", re.ASCII)
 DEFAULT_BRANCHES = ("main", "master", "")
 PR_URL = re.compile(r"https?://[^/]+/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)")
@@ -137,6 +137,7 @@ def read_saved(path, name, clean):
         raise Unreadable(name + " is not a JSON object: %s. Move it away to start again", Setting(path))
     data, skipped = clean(data)
     if skipped:
+        LOG_EXTRA["skipped_" + name.partition(" ")[0]] = skipped
         print("comment-sync: skipped %d unusable entries in the %s; the next save leaves them out" % (skipped, name), file=sys.stderr)
     return data
 
@@ -468,7 +469,7 @@ def fetch(kind, ref):
 
 
 def decide(state, key, comments):
-    """Save observed tokens as pending and bind bare seen ids to the revisions of comments that have one time only.
+    """Save observed tokens as pending and bind bare seen ids to the revisions that have one time only, also when one read holds two versions of a comment.
     A bare id does not cover a comment updated after it was posted, however soon: nothing says which text was read."""
     seen = id_list(state, key)
     observed = sorted({c["token"] for c in comments})
@@ -478,12 +479,11 @@ def decide(state, key, comments):
             state[PENDING_PREFIX + key] = observed
         else:
             state.pop(PENDING_PREFIX + key, None)
-    covered = {c["id"] for c in comments if c["id"] in seen and c.get("one_time", True)}
-    upgrades = {c["token"] for c in comments if c["id"] in covered and c["token"] != c["id"]}
+    upgrades = {c["token"] for c in comments if c["id"] in seen and c["token"] != c["id"] and c.get("one_time", True)}
     if upgrades:
         state[key] = sorted((seen - {token_id(key, token) for token in upgrades}) | upgrades)
         changed = True
-    return [c for c in comments if c["id"] not in covered and c["token"] not in seen], changed
+    return [c for c in comments if c["token"] not in seen | upgrades], changed
 
 
 def token_id(key, token):
@@ -663,7 +663,7 @@ def run(args):
         return 0, "watched", 0, 0
     if args.command == "ack":
         acked = acknowledge(state, key, args.ids)
-        LOG_IDS["acked_ids"] = [(key, token) for token in sorted(acked)]
+        LOG_EXTRA["acked_ids"] = [(key, token) for token in sorted(acked)]
         write_state(state)
         register(kind, ref)
         return 0, "acked", len({token_id(key, token) for token in acked}), 0
@@ -675,7 +675,7 @@ def run(args):
     if not unread:
         return 0, "clean", len(comments), 0
     show_unread(key, unread)
-    LOG_IDS["unread_ids"] = [(key, token) for token in sorted(c["token"] for c in unread)]
+    LOG_EXTRA["unread_ids"] = [(key, token) for token in sorted(c["token"] for c in unread)]
     return 1, "unread", len(comments), len(unread)
 
 
@@ -752,7 +752,7 @@ def check_all(directory, budget):
         unread_total += len(unread)
         if unread:
             show_unread(key, unread)
-            LOG_IDS.setdefault("unread_ids", []).extend((key, c["token"]) for c in unread)
+            LOG_EXTRA.setdefault("unread_ids", []).extend((key, c["token"]) for c in unread)
     for future in late:
         t = futures[future]
         notes.append("comment-sync could not check %s: no answer within %s seconds" % (key_of(t["kind"], t["ref"]), budget))
@@ -774,7 +774,7 @@ def check_all(directory, budget):
 def log(args, started, outcome, seen, unread, error):
     name = "check-all:%s" % args.cwd if args.command == "check-all" else target(args)[2]
     log_record({"command": args.command, "target": name, "outcome": outcome, "seen": seen, "unread": unread,
-                "duration_ms": round((time.monotonic() - started) * 1000), "error": error, **LOG_IDS})
+                "duration_ms": round((time.monotonic() - started) * 1000), "error": error, **LOG_EXTRA})
 
 
 def log_target(name):

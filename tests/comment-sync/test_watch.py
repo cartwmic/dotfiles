@@ -203,6 +203,7 @@ class PlantedWords(Base):
                 self.assert_no_words()
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertRegex(r.stderr, r"^comment-sync: skipped 1 unusable entries in the state file")
+                self.assertEqual(self.log_rows()[-1]["skipped_state"], 1)
                 self.assertNotIn(words, r.stderr)
                 state = self.saved()[0]
                 self.assertEqual((state["pr:" + PR], state["shartifact:other"]), (["9", "issue:1@" + CREATED, "issue:2@" + CREATED], ["o1"]))
@@ -225,6 +226,7 @@ class PlantedWords(Base):
                     self.assert_no_words()
                     self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                     self.assertRegex(r.stderr, r"^comment-sync: skipped 1 unusable entries in the watches file")
+                    self.assertEqual(self.log_rows()[-1]["skipped_watches"], 1)
                     self.assertNotIn(words, r.stdout + r.stderr)
                     self.assertEqual({root: list(entry["targets"]) for root, entry in self.saved()[1].items()}, {self.root: ["pr:" + PR], "/other": ["shartifact:other"]})
 

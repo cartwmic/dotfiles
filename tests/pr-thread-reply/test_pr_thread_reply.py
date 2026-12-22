@@ -56,6 +56,14 @@ class Rules(unittest.TestCase):
         self.assertNotEqual(reply.viewer_cache_key(base_env, "/other/gh", hosts_signature=(1, 10)), base_key)
         self.assertNotEqual(reply.viewer_cache_key(base_env, "/bin/gh", hosts_signature=(2, 10)), base_key)
 
+    def test_only_usable_cache_entries_are_kept(self):
+        key, good = "a" * 64, {"login": "Moon", "timestamp": 5}
+        self.assertEqual(reply.clean_cache({key: good}), {key: good})
+        for bad in ({"planted words": good}, {"b" * 63: good}, {"b" * 64: "planted"}, {"b" * 64: dict(good, login="planted words")},
+                    {"b" * 64: dict(good, timestamp="planted")}, {"b" * 64: dict(good, timestamp=-1)}, {"b" * 64: dict(good, note="planted")}):
+            with self.subTest(bad=bad):
+                self.assertEqual(reply.clean_cache({key: good, **bad}), {key: good})
+
     def test_matching_parent_for_api_fallback_receipts(self):
         for mode, key, kind in (("comment", "issue_url", "issues"), ("inline", "pull_request_url", "pulls"),
                                 ("reply", "pull_request_url", "pulls")):

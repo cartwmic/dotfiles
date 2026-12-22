@@ -70,6 +70,9 @@ else:
 """.replace("@SUPPORT@", str(ROOT / "tests/support"))
 
 
+MARKERS = ("<!-- agent-comment -->", "<!-- comment-sync:agent -->", "<!-- merge-gate-review -->")  # old ways to mark an agent's comment
+
+
 def gh_comment(cid, login="reviewer", body=SECRET_BODY):
     return {"id": cid, "user": {"login": login}, "created_at": CREATED, "body": body}
 
@@ -171,6 +174,43 @@ class RevisionTests(unittest.TestCase):
                 state = {"pr:x": ["issue:1"]}
                 self.assertEqual(script["decide"](state, "pr:x", [item])[0], [] if one_time else [item])
                 self.assertEqual(state["pr:x"], [item["token"]] if one_time else ["issue:1"])
+
+    def test_a_bare_id_never_covers_the_edited_one_of_two_versions_in_one_read(self):
+        script = runpy.run_path(str(SCRIPT))
+        posted, late = "2026-12-03T01:02:03Z", "2026-12-03T01:03:03Z"
+        first, edited = (script["pr_comment"]("issue", gh_comment(1, "alice", body) | {"created_at": posted, "updated_at": at}) for body, at in (("Fine.", posted), ("Stop.", late)))
+        for order in ([first, edited], [edited, first]):
+            state = {"pr:x": ["issue:1"]}
+            self.assertEqual(script["decide"](state, "pr:x", order), ([edited], True))
+            self.assertEqual(state["pr:x"], [first["token"]])
+            self.assertEqual(script["decide"](state, "pr:x", [edited]), ([edited], True))
+
+    def test_a_marker_never_hides_a_comment_of_any_kind(self):
+        """comment-sync once skipped any comment holding one of these, and so hid a person's review that showed one."""
+        ignored = runpy.run_path(str(SCRIPT))["is_ignored_pr_comment"]
+        for marker in MARKERS:
+            for body in (marker, marker + "\nPlease remove this.", "Please remove this:\n\n```html\n" + marker):
+                for kind in ("issue", "review", "reviewsum"):
+                    with self.subTest(kind, body=body):
+                        self.assertFalse(ignored(kind, gh_comment(1, "alice", body) | {"state": "CHANGES_REQUESTED"}))
+
+    def test_an_older_revision_never_replaces_a_newer_seen_one(self):
+        pick = runpy.run_path(str(SCRIPT))["pick_revision"]
+        old, new = "issue:1@2026-01-01T09:30:00Z", "issue:1@2026-01-02T09:30:00Z"
+        for existing, candidates, kept in (({new}, {old}, new), ({old}, {new}, new), ({new}, {"issue:1"}, new), ({"issue:1"}, {old}, old), (set(), {"issue:1"}, "issue:1"), (set(), {old, new}, new)):
+            with self.subTest(existing=existing, candidates=candidates):
+                self.assertEqual(pick(existing, candidates), kept)
+
+    def test_only_usable_saved_entries_are_kept_and_the_others_counted(self):
+        script = runpy.run_path(str(SCRIPT))
+        good = {"pr:" + PR: ["issue:1", "issue:2@2026-01-01T09:30:00Z"], "pending:shartifact:page": ["o1"]}
+        self.assertEqual(script["clean_state"](good), (good, 0))
+        self.assertEqual(script["clean_state"]({**good, "pr:planted words": ["issue:1"], "pr:o/r#1": ["issue:1@planted words", "issue:3"], "shartifact:x": "planted"}),
+                         ({**good, "pr:o/r#1": ["issue:3"]}, 3))
+        target = {"pr:" + PR: {"kind": "pr", "ref": PR, "at": 5}}
+        kept = {"/a": {"targets": target, "discover": {"topic": 5}}}
+        self.assertEqual(script["clean_watches"](kept), (kept, 0))
+        self.assertEqual(script["clean_watches"]({"/a": {"targets": {**target, "pr:o/r#1": "planted"}, "discover": {"topic": 5, "planted words": 5}, "note": "planted"}, "planted": {}}), (kept, 4))
 
     def test_the_log_shows_a_target_but_never_a_setting(self):
         script = runpy.run_path(str(SCRIPT))
@@ -312,11 +352,9 @@ class CommentSyncTests(unittest.TestCase):
                     self.assertEqual(json.loads(self.state.read_text())["pr:" + PR], ["issue:12@" + updated])
 
     def test_a_marker_never_hides_a_comment(self):
-        """comment-sync once skipped any comment holding one of these, and so hid a person's review that showed one."""
-        for i, marker in enumerate(("<!-- agent-comment -->", "<!-- comment-sync:agent -->", "<!-- merge-gate-review -->")):
-            for body in (marker, marker + "\nPlease remove this.", "Please remove this:\n\n```html\n" + marker):
-                self.set_gh(reviews=[gh_review(5 + i, "CHANGES_REQUESTED", body)])
-                self.assertEqual(self.run_script("check", "--pr", PR).returncode, 1, body)
+        self.set_gh(issue=[gh_comment(5, body=MARKERS[0])], review=[gh_comment(6, body=MARKERS[1])], reviews=[gh_review(7, "CHANGES_REQUESTED", MARKERS[2])])
+        self.assertEqual(self.run_script("check", "--pr", PR).returncode, 1)
+        self.assertEqual(len(self.log_rows()[-1]["unread_ids"]), 3)
 
     def test_a_new_comment_after_ack_is_the_only_one_listed(self):
         self.set_gh(issue=[gh_comment(11, body="first one")])
