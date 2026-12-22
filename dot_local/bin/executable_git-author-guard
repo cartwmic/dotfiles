@@ -2,8 +2,9 @@
 # Pre-push guard: refuse to push commits with a blank author/committer name
 # or a placeholder email: t@e.x, *@example.*, *.invalid, or no dot after the @
 # (t@t, proof@local). *@localhost passes: agents and tests use it on purpose.
+# A push is refused too when git cannot list its new commits: nothing was checked.
 # Depends on `agent-refuse` (same bin dir) to log each refusal to guard.jsonl and exit 1.
-# The log row names each refused name or address once, with its role and one commit that has it; stderr has a line for every commit.
+# The log row names each refused name or address once, with its role and one commit that has it.
 # Installed as a config-based hook (git >= 2.5x):
 #   git config hook.authorguard.event pre-push
 #   git config hook.authorguard.command ~/.local/bin/git-author-guard
@@ -13,116 +14,54 @@
 set -euo pipefail
 
 bad_email_re='^(t@e\.x|.*@[^.@]*|.*@example\.(com|org|net)|.*\.invalid)$'
-zero=0000000000000000000000000000000000000000
-pushes=$(cat) # git's stdin: one line per pushed ref
-tips=()       # the pushed commits
-published=""  # commits the remote has, as ^<sha> lines: first the pushed branches' own remote tips, which git names
-while read -r _ local_sha _ remote_sha; do
-  [[ -z "${local_sha:-}" || "$local_sha" == "$zero" ]] && continue
-  tips+=("$local_sha")
-  [[ "$remote_sha" == "$zero" ]] || published+="^$remote_sha"$'\n'
-done <<< "$pushes"
-((${#tips[@]})) || exit 0 # only deletions
+refused="" repair="" reset="" # what the log names, and what the printed commands fix
 
-note() { # $1 role and what it is, $2 the refused value, $3 commit, $4 why
-  details+="git-author-guard: commit $3: $1 $4"$'\n'
-  [[ "$refused" == *"; $1 $2 in commit "* ]] || refused+="; $1 $2 in commit $3"
+note() { # $1 role, $2 refused name or address, $3 commit
+  [[ "$refused" == *"; $1 $2 in commit "* ]] || refused+="; $1 $2 in commit ${3:0:8}"
+  repair+="[ \$GIT_COMMIT != $3 ] || unset GIT_${1^^}_NAME GIT_${1^^}_EMAIL; "
 }
 
 check_ident() { # $1 role, $2 name, $3 email, $4 commit
-  if [[ -z "${2// /}" || "$2" == "t" ]]; then note "$1 name" "'$2'" "$4" "is blank or a placeholder ('$2')"; fi
-  if [[ "$3" =~ $bad_email_re && "$3" != *@localhost ]]; then note "$1 email" "$3" "$4" "is a placeholder ($3)"; fi
-}
-
-unpublished() { # rev-list options: the pushed commits behind no tracking ref and not in $published
-  # --ignore-missing: a remote commit this repo does not have must not make rev-list fail, or no commit would be judged.
-  git rev-list --ignore-missing --stdin "$@" "${tips[@]}" --not --remotes <<< "$published"
-}
-
-judge() { # sets `bad` (the refused commits), `refused` (for the log) and `details` (for the terminal)
-  bad=() refused="" details=""
-  local sha an ae cn ce before
-  while IFS=$'\x1f' read -r sha an ae cn ce; do
-    before=$details
-    check_ident author "$an" "$ae" "${sha:0:8}"
-    check_ident committer "$cn" "$ce" "${sha:0:8}"
-    [[ "$details" == "$before" ]] || bad+=("$sha")
-  done < <(unpublished --format=$'%H\x1f%an\x1f%ae\x1f%cn\x1f%ce' --no-commit-header)
-}
-
-next_line() { # prints the newest commit of a line of history not asked about yet: the end of the pushed history, or a parent of a merge
-  published+=$absent unpublished --topo-order --parents | awk -v asked="$asked" '
-    { commit[NR] = $1; for (i = 2; i <= NF; i++) { child[$i] = 1; if (NF > 2) merged[$i] = 1 } }
-    END { for (n = 1; n <= NR; n++) { c = commit[n]; if ((merged[c] || !child[c]) && !index(asked, c)) { print c; exit } } }'
-}
-
-ask_remote() { # $1 URL, $2 commit, $3 milliseconds to wait: prints as ^<sha> lines the newest ancestors of $2 that the remote has, or nothing
-  # Downloads nothing. The remote says which of the offered commits it has, so it does not matter what it calls them (branch, tag, pull
-  # request) or whether this repo has its newest commits. Fails on no answer in time or an unreadable one; never asks for a login.
-  local answer
-  if answer=$(LC_ALL=C GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=false SSH_ASKPASS=false SSH_ASKPASS_REQUIRE=force \
-    timeout -k 1 "$(printf '%d.%03d' $(($3 / 1000)) $(($3 % 1000)))" git -c protocol.version=2 -c fetch.negotiationAlgorithm=consecutive \
-    fetch --negotiate-only --negotiation-tip="$2" -- "$1" </dev/null 2>&1); then
-    sed -nE 's/^[0-9a-f]{40,64}$/^&/p' <<< "$answer" | grep .
-  else
-    [[ "$answer" == *"expected 'acknowledgments', received 'packfile'"* ]] # how git says that the remote has none of them
+  if [[ -z "${2// /}" || "$2" == "t" ]]; then
+    echo "git-author-guard: commit ${4:0:8}: $1 name is blank or a placeholder ('$2')" >&2; note "$1" "name '$2'" "$4"
+  fi
+  if [[ "$3" =~ $bad_email_re && "$3" != *@localhost ]]; then
+    echo "git-author-guard: commit ${4:0:8}: $1 email is a placeholder ($3)" >&2; note "$1" "email $3" "$4"
   fi
 }
 
-now_ms() { echo $((${EPOCHREALTIME//[!0-9]/} / 1000)); }
-
-log_pass() { # $1 how long asking took, in ms: one row in agent-refuse's log and shape for a push that passes only because the remote was asked
-  local log session
-  log=${AGENT_HARNESS_GUARD_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness/guard.jsonl}
-  session=$(tr -cd 'A-Za-z0-9._:%-' <<< "${T3CODE_THREAD_ID:-${CODEX_THREAD_ID:-${CLAUDE_CODE_SESSION_ID:-}}}")
-  if [[ -n "$session" ]]; then session="\"$session\""; else session=null; fi
-  {
-    mkdir -p "${log%/*}" && printf '{"ts": "%s", "action": "allow", "rule": "placeholder-author", "tool": "git-author-guard", "cwd": null, "matched": null, "reason": "the remote already has the commits with a placeholder identity", "exit": 0, "duration_ms": %s, "session": %s}\n' \
-      "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" "$1" "$session" >> "$log"
-  } 2>/dev/null || :
-}
-
-judge
-unasked=""
-if [[ -n "$refused" ]]; then
-  # Before refusing, ask the remote ($2 is its URL) which of these commits it has. git stops at the first one it finds, so ask once for each
-  # line of history that is left: one question for a branch with no unpublished merge. All questions together get 3 s.
-  asked="" absent="" started=$(now_ms)
-  while [[ -n "$refused" ]]; do
-    line=$(next_line)
-    [[ -n "$line" ]] || break
-    asked+="$line "
-    left=$((started + 3000 - $(now_ms)))
-    if ((left <= 0)) || ! answer=$(ask_remote "${2:-}" "$line" "$left"); then
-      unasked="; the remote did not say what it already has"
-      break
-    fi
-    if [[ -n "$answer" ]]; then published+=$answer$'\n'; else absent+="^$line"$'\n'; fi
-    judge
-  done
-  [[ -n "$refused" ]] || log_pass "$(($(now_ms) - started))"
-fi
+zero=0000000000000000000000000000000000000000
+# Only commits the remote does not have yet, as far as this repo knows: its tracking refs, and the tip git names for each pushed branch.
+new=(--ignore-missing) # a remote tip this repo does not have must not stop the list
+while read -r _ local_sha _ remote_sha; do
+  [[ -z "${local_sha:-}" || "$local_sha" == "$zero" ]] && continue
+  new+=("$local_sha")
+  [[ "$remote_sha" == "$zero" ]] || new+=("^$remote_sha")
+done
+new+=(--not --remotes)
+commits=$(git rev-list --format=$'%H\x1f%an\x1f%ae\x1f%cn\x1f%ce' --no-commit-header "${new[@]}") ||
+  PATH="${0%/*}:$PATH" exec agent-refuse git-author-guard commits-not-listed 1 "push refused: git could not list the new commits, so none was checked. Fix what git says above, then push again"
+while IFS=$'\x1f' read -r sha an ae cn ce; do
+  [[ -n "$sha" ]] || continue # nothing new to push
+  check_ident author "$an" "$ae" "$sha"
+  check_ident committer "$cn" "$ce" "$sha"
+done <<< "$commits"
 
 if [[ -n "$refused" ]]; then
-  printf '%s' "$details" >&2
-  # The repair starts after the newest commits the remote has, so it needs no origin/main.
-  bases=$(unpublished --boundary | sed -n 's/^-/ ^/p' | tr -d '\n')
+  [[ "$repair" != *"$(git rev-parse HEAD) ] || unset GIT_AUTHOR_"* ]] || reset=" --reset-author"
+  bases=$(git rev-list --boundary "${new[@]}" | sed -n 's/^-/ ^/p' | tr -d '\n') # the repair starts after these
   cat >&2 <<EOF
-git-author-guard: push refused. Fix the identity, then the new commits:
+git-author-guard: push refused. If the remote already has the commits above, change nothing: fetch, then push again (URL is where you push to):
+  git fetch URL '+refs/heads/*:refs/remotes/pushed/*'
+Otherwise fix the identity, then the new commits:
   git config --unset user.email; git config --unset user.name   # drop a repo-level override
-  git commit --amend --allow-empty --reset-author --no-edit     # for the last commit
+  git commit --amend --allow-empty$reset --no-edit   # for the last commit
 For several commits, or one that is not the last, run this on the branch you pushed:
-  FILTER_BRANCH_SQUELCH_WARNING=1 git -C "\$(git rev-parse --show-toplevel)" filter-branch -f --env-filter 'case \$GIT_COMMIT in $(IFS='|' && echo "${bad[*]}")) unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL;; esac' -- HEAD$bases
-It makes you the author of the commits named above. Files, merges and other authors stay as they are; later commits get new ids.
-Then push as usual. Only if the repair rewrote commits you had already pushed to your own branch: git push --force-with-lease
+  FILTER_BRANCH_SQUELCH_WARNING=1 git -C "\$(git rev-parse --show-toplevel)" filter-branch --original "refs/original-\$(date +%s)" --env-filter '$repair' -- HEAD$bases
+It puts your name only where one was refused, and keeps the old branch under refs/original-<time>. Later commits get new ids.
+Then push as usual. If you rebased or changed commits you had already pushed to your own branch: git push --force-with-lease
 Never force-push main.
 Never run plain \`git config user.*\` in a shared repo or worktree; use \`git -c user.name=... -c user.email=...\` for test commits.
 EOF
-  if [[ -n "$unasked" ]]; then
-    cat >&2 <<'EOF'
-The remote did not say what it already has. If it has the commits above, fetch from it and push again (URL is where you push to):
-  git fetch URL '+refs/heads/*:refs/remotes/pushed/*'
-EOF
-  fi
-  PATH="${0%/*}:$PATH" exec agent-refuse git-author-guard placeholder-author 1 "push refused: ${refused#; }$unasked"
+  PATH="${0%/*}:$PATH" exec agent-refuse git-author-guard placeholder-author 1 "push refused: ${refused#; }"
 fi
