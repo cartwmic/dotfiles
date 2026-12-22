@@ -5,7 +5,7 @@
 // because the `t3` command line has no such flag); (4) checks in code that the fresh turn landed AND that T3 recorded it as fresh (`freshContext = 1` in the run's payload); then logs one row.
 // Any failed check logs `coordinator-clear-skipped` with the reason and stops. Nothing clears without a fresh note.
 // Unsent notices for the owner survive the rewrite. Before (1) they are saved in STATE.md.unsent, except those a digest in Main has shown. Before (3) any that the new note lost are put back.
-// STATE.md.unsent is deleted only when STATE.md holds every notice in it. Until then the next run keeps them. A run that saves or checks notices writes a `notice-check` row.
+// STATE.md.unsent is deleted only when STATE.md holds every notice in it. Until then the next run keeps them. A run that saves or checks notices writes a `notice-check` row; its `unsettled` counts the notices that still wait in that file.
 //
 // Mechanism is in code: the approval, the env switch, the model, the waits, the checks, the verification and the logging. The helper only sends the one message.
 // Every row carries `run` and `duration_ms`. The update turn's timeout comes from observed Coordinator turns (tests/t3-workflows/test_coordinator_clear.py quotes the numbers).
@@ -152,14 +152,14 @@ function lostNotices(note: string, keep: readonly string[]): string[] {
   return keep.filter((text) => !present.has(text));
 }
 
-// The note with these notices added at the end of its unsent section, or in a new section, and without that section's "None." line.
+// The note with these notices added at the end of its unsent section, or in a new section. A section that holds notices is kept word for word; one that says only "None." is emptied first.
 export function addNotices(note: string, notices: readonly string[]): string {
   const lines = note.trimEnd().split("\n");
   let start = lines.findIndex((line) => UNSENT_HEADING.test(line));
   if (start < 0) start = lines.push("## Unsent FYIs") - 1;
   const next = lines.findIndex((line, i) => i > start && HEADING.test(line));
   const end = next < 0 ? lines.length : next;
-  const section = lines.slice(start + 1, end).filter((line) => !saysNone(line));
+  const section = parseUnsentFyis(lines.slice(start, end).join("\n")).length ? lines.slice(start + 1, end) : [];
   while (section.length && !section[section.length - 1].trim()) section.pop();
   return [...lines.slice(0, start + 1), ...section, ...notices.map((text) => `- ${text}`), ...lines.slice(end)].join("\n") + "\n";
 }
@@ -494,7 +494,8 @@ workflow(
       let settled = { restored: 0, unsettled: notices.keep.length };
       let detail = "";
       try {
-        settled = settleNotices(statePath, notices.keep, !reason);
+        // An update turn that failed or timed out may still write the note later, so what the note holds now settles nothing.
+        if (updated.outcome === "done") settled = settleNotices(statePath, notices.keep, !reason);
       } catch (err) {
         detail = errorLine(err);
       }

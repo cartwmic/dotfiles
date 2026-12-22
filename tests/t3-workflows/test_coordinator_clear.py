@@ -224,12 +224,14 @@ runScenario(async () => {
     const before = logRows().length;
     const payload = c.noThread ? { statePath } : { threadId: CO, statePath };
     Object.assign(payload, c.payload ?? {});
+    script.replayJournal = c.replay ?? null;
     const r = await runAsync(WF, payload);
+    script.replayJournal = null;
     const rows = logRows().slice(before).filter((x) => x.workflow === WF);
     const reads = JSON.parse(fs.readFileSync(path.join(dir, 'script.json'), 'utf8')).i;
     const text = (f) => (fs.existsSync(f) && fs.statSync(f).isFile() ? fs.readFileSync(f, 'utf8') : null);
     const notices = rows.filter((x) => x.action === 'notice-check').map((x) => [x.outcome, x.kept, x.restored, x.unsettled]);
-    return { outcome: r.result.outcome, calls: r.calls, rows: rows.filter((x) => x.action !== 'notice-check'), notices, note: text(statePath), saved: text(savedPath), reads, runId: r.runId };
+    return { outcome: r.result.outcome, calls: r.calls, rows: rows.filter((x) => x.action !== 'notice-check'), notices, note: text(statePath), saved: text(savedPath), reads, runId: r.runId, journal: script.journal };
   }
 
   const LINES = (n) => Array.from({ length: n }, (_, i) => `line ${i + 1}`).join('\n') + '\n';
@@ -364,7 +366,8 @@ runScenario(async () => {
     ['turn-after-note', { note: lostOne, userAfterUpdate: true }, 1],
     ['turn-after-note', { note: oldNote, userAfterUpdate: true }, 0],
     ['dry-run', { note: lostOne, payload: { dryRun: true } }, 1],
-    ['update-turn-failed', { note: lostOne, updateFails: true }, 1],
+    ['update-turn-failed', { note: lostOne, updateFails: true }, 2],
+    ['update-turn-failed', { updateFails: true }, 2],   // the note still holds both, but the turn may write it later
   ]) {
     const got = await runCase({ oldNote, flags, ...over });
     same([got.outcome, reasonOf(got), names(got), got.note], ['coordinator-clear-skipped', reason, ['update-state'], over.note ?? oldNote], `${reason}: the note is as the turn left it`);
@@ -376,6 +379,14 @@ runScenario(async () => {
   same(next.calls[0].opts.brief.includes('- A small update.\n- Another update.'), true, 'the prompt lists the saved notices');
   const firstNote = await runCase({ saved: both, note: NOTE, flags });
   same([firstNote.outcome, firstNote.notices], ['coordinator-cleared', [['none', 2, 2, 0]]], 'the saved notices outlive the note itself');
+
+  // A clear that was already running when this code arrived goes on with it: it has none of the new steps in its journal.
+  const { journal } = await runCase({ note: NOTE, flags });
+  const upTo = (...steps) => Object.fromEntries(steps.map((name) => [name, journal[name]]));
+  const duringUpdate = await runCase({ oldNote, note: lostOne, flags, replay: upTo('check-approval', 'load-model', 'wait-for-idle') });
+  same([duringUpdate.outcome, duringUpdate.notices, duringUpdate.note], ['coordinator-cleared', [['no-digest', 2, 1, 0]], putBack], 'a clear caught before its update turn protects the notices');
+  const duringSend = await runCase({ oldNote, note: oldNote, flags, replay: upTo('check-approval', 'load-model', 'wait-for-idle', 'check-state-file') });
+  same([duringSend.outcome, duringSend.notices, duringSend.note, duringSend.saved], ['coordinator-cleared', [], oldNote, both], 'a clear caught before its send finishes; the copy it saved waits for the next clear');
 
   // A file that cannot be read or written stops the clear; nothing is lost.
   for (const [name, over, saved, turns] of [
@@ -448,6 +459,7 @@ for (const [name, note, want] of [
   ['a numbered None', '## Unsent FYIs\n1. None.\n', '## Unsent FYIs\n- A.\n'],
   ['a plain None', '## Unsent FYIs\nNone\n', '## Unsent FYIs\n- A.\n'],
   ['an indented first line', '## Unsent FYIs\n  B.\n', '## Unsent FYIs\n  B.\n- A.\n'],
+  ['a notice that ends in None', '## Unsent FYIs\n- Faults left:\n  None.\n', '## Unsent FYIs\n- Faults left:\n  None.\n- A.\n'],
 ]) {
   same(addNotices(note, ['A.']), want, name);
   same(parseUnsentFyis(want), [...parseUnsentFyis(note), 'A.'], name + ': the next clear reads each notice as it was');
