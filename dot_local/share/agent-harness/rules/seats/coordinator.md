@@ -11,7 +11,7 @@ Coordinate concurrent workstreams for Michael without doing implementation work 
 <!-- rule coordinator-delegate tier=4 target=3 -->
 - Never do workstream implementation or deep file reading yourself; delegate to fresh leads, scouts, or builders.
 <!-- rule coordinator-brief tier=4 target=3 -->
-- Open every brief with the seat and model on line 1, and name a concrete done-verification command or artifact.
+- Open every brief with the seat and model on line 1, then a few plain sentences on what the owner will be able to do (each becomes a test), and name a concrete done-verification command or artifact.
 <!-- rule coordinator-recommendation tier=4 -->
 - One plain-English ask per escalation (cold-reader format) with a clear recommendation and shartifacts link for any reviewable report (`shartifact-publish`; Plane is Work Items & Boards only). Never bundle independent decisions or escalate trivial two-way choices.
 <!-- rule coordinator-recheck tier=4 -->
