@@ -27,9 +27,43 @@ kgate [--profile FILE] [--wait SECONDS] [--cpu N] [--mem SIZE] [--mem-limit SIZE
 - `--sched-wait`: how long the pod may stay unschedulable before kgate gives up with exit 75 (default 1800; env `KGATE_SCHED_WAIT`, the flag wins). Homelab only. See "When the cluster is full".
 - `--cpu`, `--mem`, `--mem-limit`, `--image`: override the profile. `--mem` sets the memory request, `--mem-limit` the limit (see "Memory: request and limit"). `--node`: pin one node by its full name, as `kubectl get nodes` prints it (`ubuntu-server-k8s-agent-2`, not `agent-2`). kgate reads the node names from the cluster before it makes the pod and refuses a name that is not one (exit 69, no pod), listing the nodes a pin can name; a name that cannot be checked because the list could not be read is refused the same way. Only a machine whose label is `yes` or `pinned`: see "Which machines take jobs". On the homelab `--cpu` is rounded up to whole 4-CPU slots (see "CPU slots").
 - CMD runs in the same directory, at the same absolute path, inside the pod.
+- `kgate test FILE [NAME] | FOLDER` runs a test, here or on the cluster (personal profile); see "kgate test".
 - `kgate cancel [--wait SECONDS] JOB_ID` and `kgate cancel --list` stop one job and list the running ones; see "Cancelling a job".
 - `kgate report [--days N] [--repo NAME] [--all] [--json]` summarises the job log and changes nothing; see "Report".
 - `kgate prune [--delete]` removes old job output folders; a dry run unless `--delete`; see "Prune".
+
+## kgate test
+
+`kgate test` is the one command for running a test (personal profile; the work profile's kgate does not have it). Type what you want tested; it finds the runner, decides where it runs, and its last line says where it ran.
+
+```sh
+kgate test tests/x/test_y.py Class.test_z     # one named test (also Class::test_z, or tests/x/test_y.py::Class::test_z)
+run-and-wake -- kgate test tests/x/test_y.py  # a file
+run-and-wake -- kgate test tests/x            # a folder
+kgate test src/a.test.ts "adds two numbers"   # JavaScript or TypeScript
+```
+
+Which runner:
+
+1. A Python test file is `test*.py` or `*_test.py`; a JavaScript one is `*.test.*` or `*.spec.*` (js, ts, mjs and the like).
+2. Python runs with pytest when a `pytest.ini`, a `conftest.py` or a `pyproject.toml` with a `[tool.pytest` table is in its folder or above it, or the file imports pytest (through `uv run` when a `uv.lock` is beside those settings). Otherwise it runs with unittest.
+3. JavaScript runs with the runner the file imports: vitest, `node:test` or `bun:test`. With no such import, it is vitest when the nearest `package.json` names it.
+4. It runs from the folder of those pytest settings or of that `package.json`, otherwise from the repo root. The first line prints the folder and the command.
+5. Anything else is refused with exit 64 and one line that says what to type: a folder with tests for two runners, a file that does not exist, a flag.
+
+Where it runs:
+
+- **One named test runs here**, at low priority, one at a time (the lock `/tmp/omarchy-tests.lock`). It has one minute from the moment you ask, the wait for the lock included. Not done by then: it is stopped with every process it started, one line says so, and it runs on the cluster. Nothing the stopped run printed is shown; only the cluster's result counts. Because of that, a named test's output comes when the test ends, not while it runs. Files the stopped run wrote in the checkout stay, and the cluster gets them with the rest of the tree.
+- **Everything else runs on the cluster from the start**, with the repo's `kgate.toml` and the same queue, record and exit codes as `kgate -- CMD`. A JavaScript test in a folder with a `package-lock.json` gets `npm ci` first, since `node_modules` is not sent.
+- **A repo with no `kgate.toml` runs all of it here**, one at a time through the same lock, with no limit.
+- **A full cluster means waiting**, and it says so. If the job never gets a place the last line starts `NEVER RAN`. Nothing falls back to this computer.
+- **A run that kgate ended itself is neither a pass nor a fail**, and the last line says which of two it was. `NEVER RAN`: kgate had not begun to start the test here or to hand it to a pod. `NO RESULT`: it had, so the test may have run, in part or whole. That covers a stop, a lost connection and a wrong tool version. In doubt it is NO RESULT. A named test that was stopped here after its minute and then got no place on the cluster says both: `NEVER RAN on the cluster`, and that it ran here and was stopped.
+
+What it prints: stdout is the test's own output and the exit code is the test's own. kgate's own lines go to stderr and start with `kgate`, except the last one, which starts with what happened: `NEVER RAN`, `NO RESULT` or `ran`. For example, `ran here, exit 0, 2 skipped` or `ran on the cluster, exit 1, skips unknown` (the runner printed no summary that could be read). node and vitest exit 0 when a name matches no test; then the last line adds `NO TEST RAN: check the name`.
+
+On a Mac, a process that a test moved to a session of its own and whose parent has ended is not found when the test is stopped; Linux finds it.
+
+Each run answered here is one line in `${XDG_STATE_HOME:-~/.local/state}/kgate/here.jsonl`: `outcome` (`done`, `moved` to the cluster, `stopped`, `refused`), `exit`, `skipped`, `duration_s` and the counters below. It is not in `log.jsonl`, whose readers take a line there for a cluster job. The cluster job of a `kgate test` has `test` (the id in `here.jsonl` when it was moved) and `skipped` in its own record.
 
 ## What it does
 
@@ -293,6 +327,16 @@ One JSON line per job in `${XDG_STATE_HOME:-~/.local/state}/kgate/log.jsonl`; th
 - node: the homelab machine the jobs ran on, since those differ in speed; `other` is any machine of another cluster; `unplaced` is a job that never got one.
 
 The command is grouped as the gate runs it: leading `env` and `NAME=value` words are dropped, since they carry ids and payloads that differ from run to run. So `env KGATE_RUNS=30 scripts/gate.sh` and `scripts/gate.sh` are one row, while `scripts/gate.sh` and `sh scripts/gate.sh` stay apart. Lines in the log that do not parse are skipped and counted in the header. A missing log is an empty report. The code is `report_*` in `dot_local/bin/executable_kgate.tmpl`; tests are `tests/kgate/test_report.py`, on a fixture log.
+
+### Per day
+
+On the personal profile the report ends with one line per day (this computer's own days), from the first record of the last `--days` days until today; `--json` has them as `per_day`. `--repo` leaves them out, since a day is the whole computer's.
+
+- `agents cpu h`: processor hours all agent sessions used on this computer. `held h`: how long they were held at their processor limit (throttled periods times the length of a period); `-` when no limit was set.
+- `no job`: the share of the day in which no job from this computer had a place on the cluster. `jobs`, `wait med s`, `wait p90 s`: the jobs started that day and how long they waited for a place.
+- `note`: says when a day is incomplete, and for how much of it processor use was measured.
+
+There is no timer behind it. Each kgate record stores `agents_cpu`: the counters of the group all agent sessions run in (`app-t3code.slice`: `usage_usec`, `nr_throttled`, `nr_periods`, and the period from `cpu.max`) and the boot they count from. The report takes the difference between two records of the same boot, and the counters at the moment of the report as the last one. Use between the last record before a restart and the restart is not counted. A difference that crosses midnight is split by time. A Mac has no such counters: those columns are `-`.
 
 ## Prune
 
@@ -594,6 +638,8 @@ A gate moves to kgate one at a time, each with its profile in its own repo:
 The `kgate` binary lands on both desktop profiles. The homelab host file (`~/.config/kgate/host`) is personal only, so a work machine has no homelab address. The second-cluster files (`~/.config/kgate/clusters/`, `~/.config/kgate/profiles/`) come from a machine's own chezmoi data on any profile that has it, so a machine without that data cannot reach a second cluster. Rows in [profiles.md](./profiles.md).
 
 ## Tests
+
+`tests/kgate/test_kgate_test.py` covers `kgate test` and the report's days.
 
 `python3 -m unittest discover -s tests/kgate -v`: for a kubectl cluster, the cluster file (a missing file or key, invalid values, labels, annotations, deadline and user from it, a registry not on its list, the default cache claim, the cache cap and its default) and `cluster-setup`; the pod spec; the archive (no `.git` entry on a kubectl cluster, unchanged on the homelab); the repo the pod side builds (one commit, tree equal to the Mac's hash, clean status, `KGATE_HEAD`); the cache claim (pod spec with and without it, refusal on the homelab, per-job cleanup and the old-directory sweep, a job queued on capacity keeping the cache, a claim held by another job falling back to a cold pod, a brief hold not falling back, a missing claim); the sh pod side run against a real temp git tree (its hash equal to the Python `tree_hash` and to plain git, with an executable file, symlinks and CRLF files under a converting `.gitattributes`; mismatch, tool mismatch, exit code, peak); the cache trim (oldest file first on the real layouts — a pnpm store with `v10/files/ab` content and `go-build` buckets trimmed by file age, not bucket mtime — no version, bucket or cache directory removed, a vanished or undeletable file skipped, no cap or a cap of 0 a no-op, a failed trim never failing the job, and the cap's refusals: above `1Pi` or under `1Ki`, with `1Ki` itself accepted); and the same journeys as the homelab, for a kubectl cluster, against a fake `kubectl` (including a quota refusal waited out, a quota that never frees, another create error failing at once, `cpu_limit`) (pass, CMD failure, `/out`, hash mismatch, tool version, refusals, missing kubeconfig, reachability failure, orphan cancel, the record's `cluster`); the GitHub receipt refusal (`tests/kgate/test_ci_receipt.py`, a fake `gh`: refused on a clean tree at a green commit; run on a dirty tree, an untracked file, a failed, in-progress, other-commit or `pull_request` run, a CMD no suite names, no table, or a failing `gh`); the chezmoi step that writes the cluster and profile files from local data (`tests/kgate/test_cluster_files.py`: nothing written without data, exact text, mode 600, bad names refused). For the homelab: the tree hash against real `git write-tree`, the profile, the version match and the pod spec directly (the CPU request rounded up to whole 4-CPU slots, with the build parallelism following it, and a kubectl cluster's request unchanged; the memory request and limit, the ephemeral-storage request and its optional limit, a pinned default render, and the node cache trim: least recently used first, never while another job runs, entries whole, the pod side run as a process); a quota refusal waited out in the local queue (its Secrets taken out between tries, the queue's lock let go while it sleeps so a job ordered before it is placed meanwhile, the refused job keeping its place so later jobs that fit wait behind it and a stream of them cannot starve it, a dead client's ticket not blocking the queue, a request above the quota's limit failing at once, the deadline reasons, a stop while it waits); and `kgate prune` (`tests/kgate/test_prune.py`: a fake state folder with old, young, running, logged, journal-cited and PR-cited jobs and things that are not job folders, a fake `gh`; the dry run changes nothing, `--delete` removes exactly the uncited old folders, and each unreadable source deletes nothing), and `kgate cancel` (by kgate id and by run-and-wake id, exactly one pid signalled and a second live client untouched, a bystander in the same process group untouched, prefixes and double matches refused, a dead or recycled pid not signalled, the orphan path's three delete names, `--list`, the registry entry gone after normal and failed finishes, and a real client cancelled end to end against the fake cluster); and the real script as a process against a fake `ssh` (a scripted cluster whose "pod" runs on this machine) and a fake `op`: pass, CMD failure, `/out`, hash mismatch, wrong version, a node-evicted pod reported as `evicted: ...` (before and during CMD), unreachable cluster with nothing run locally, image pull failure, pod never scheduled, unreadable secret, secrets kept out of the pod spec and the logs. `tests/kgate/test_files_in_memory.py` covers files in memory (the key and its refusals, the one space and its mounts, a space that filled and was emptied, the end line, a memory kill, files that do not fit at the start, nothing changed without the key) and the bytes written to disk. `tests/kgate/test_docker.py` covers Docker jobs: the profile (keys, digest, `ready_s`, the disk defaults, refusals, `priority_class` with docker, a kubectl cluster), the pod spec (the privileged sidecar, the emptyDir with its `sizeLimit`, a disk request and limit on both containers, no hostPath on it, `/cache` on the job container, the unprivileged job container, the class, the default render unchanged), `pod_shape` summing the sidecars, journeys against the fake cluster (ready, start failure with the log tail and CMD not run, the daemon dying or stopping with CMD's exit code kept, the status read once or re-read, no note when CMD never ran), and the queue rule (a quota-refused Docker ticket holds back Docker jobs only, an unscoped or unknown quota holds everyone back, a scoped one that the class does not count is passed).
 
