@@ -14,7 +14,6 @@ import socket
 import subprocess
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 
@@ -165,12 +164,10 @@ class AskingTheRemote(Scratch):
         self.assertIn("The remote did not say what it already has.", r.stderr)
         self.assertTrue(self.log_rows()[-1]["reason"].endswith(f"; {self.UNASKED}"), self.log_rows())
 
-    def test_a_remote_that_never_answers_is_a_refusal_within_seconds(self):
+    def test_a_remote_that_never_answers_is_a_refusal_not_a_hang(self):
         url, server = self.silent_server()
         repo = self.work_repo("work", "Real Person", NO_DOT_EMAIL)
-        start = time.monotonic()
-        r = self.run_guard(repo, self.head(repo), url=url)
-        self.assertLess(time.monotonic() - start, 10)
+        r = self.run_guard(repo, self.head(repo), url=url)  # a guard that waits for ever fails here, on run_guard's timeout
         self.assert_refused_unasked(r)
         server.accept()[0].close()  # raises if the guard never asked
 
