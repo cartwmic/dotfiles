@@ -430,11 +430,14 @@ for (const [before, mayBeSent, sendOk, after, state, sends] of [
   ['missing', false, false, 'here', 'delivered', 1],
   ['missing', false, false, 'missing', 'absent', 1],
   ['missing', false, false, 'unreadable', 'unknown', 1],
+  ['missing', false, 'no answer', 'missing', 'unknown', 1], // cut off: T3 may still be working on it
+  ['missing', false, 'no answer', 'here', 'delivered', 1],
+  ['missing', false, 'stopped', 'missing', 'unknown', 1], // the same, as the real t3 reports it
 ]) {
   const looks = [before, after];
   let sent = 0;
   const run = async (bin) => {
-    if (bin !== 'sqlite3') { sent += 1; return { code: sendOk ? 0 : 1, stdout: '', stderr: 'socket hang up' }; }
+    if (bin !== 'sqlite3') { sent += 1; return { code: {'no answer': null, stopped: 130, true: 0, false: 1}[sendOk], stdout: '', stderr: 'socket hang up' }; }
     const look = looks.shift();
     return look === 'unreadable' ? { code: 1, stdout: '', stderr: 'locked' } : { code: 0, stdout: `${look}\n`, stderr: '' };
   };

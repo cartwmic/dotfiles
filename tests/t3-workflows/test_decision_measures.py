@@ -85,6 +85,8 @@ class Measures(unittest.TestCase):
         rows += [d(run=r, key=r, outcome="timeout") for r in ("expired", "withdrawn", "replaced")] + [d(run="r1", key="k1", outcome="opened", mainNotified=False), d(run="r2", key="k2", outcome="opened", mainNotified=True)]
         self.assertEqual(MEASURES.change_course(rows, {}, HOUR_AGO), {"m7_dismissed": ["k4"], "m7_dismissed_share": 0.2, "m8_lost_answers": [], "m8_check": [], "m9_not_shown_in_main": ["k1"], "change_course": False}, "1 in 5 is not above it")
         self.assertTrue(MEASURES.change_course(rows + [d(run="r5", key="k5", outcome="answered", choice="dismissed")], {}, HOUR_AGO)["change_course"], "2 of 6 is")
+        again = MEASURES.change_course(rows + [rows[4], rows[-2]], {}, HOUR_AGO)
+        self.assertEqual((again["m7_dismissed"], again["m9_not_shown_in_main"], again["change_course"]), (["k4"], ["k1"], False), "a restart writes a row twice: it is one card")
         none = MEASURES.change_course([], {}, HOUR_AGO)
         self.assertEqual((none["m7_dismissed_share"], none["change_course"]), (None, False), "no cards yet")
 
@@ -101,6 +103,8 @@ class Measures(unittest.TestCase):
             ("it is in the thread: late, or passed on", [answered, unsure], {1: True}, 0, 0),
             ("the hour is not over", [answered, {**unsure, "utc": young}], {1: False}, 0, 1),
             ("nothing here can tell", [answered, absent], {}, 0, 1),
+            ("it failed for everyone and there is no thread to look in", [answered, {**absent, "told": [{"thread": "c", "state": "absent"}]}], {}, 1, 0),
+            ("one of the others may have it", [answered, {**absent, "told": [{"thread": "c", "state": "unknown"}]}], {}, 0, 1),
             ("a notice failed, there was no answer", [d(run="r1", key="k1", outcome="off"), absent], {1: False}, 0, 0),
         ):
             with self.subTest(name):
@@ -132,9 +136,9 @@ class Measures(unittest.TestCase):
         r = run("--log", str(self.log), "--db", str(self.db), "--since", "2026-12-22")
         self.assertEqual(r.returncode, 0, r.stderr)
         out = json.loads(r.stdout)
-        self.assertEqual(([x["key"] for x in out["m8_lost_answers"]], [x["key"] for x in out["m8_check"]], out["change_course"]), (["unseen"], ["no-thread", "just-now", "elsewhere"], True))
+        self.assertEqual(([x["key"] for x in out["m8_lost_answers"]], [x["key"] for x in out["m8_check"]], out["change_course"]), (["unseen", "no-thread"], ["just-now", "elsewhere"], True))
         logged = json.loads((Path(STATE.name) / "decision-measures/log.jsonl").read_text(encoding="utf-8").splitlines()[-1])
-        self.assertEqual([logged[k] for k in ("outcome", "since", "answered", "m7_dismissed", "m8_lost_answers", "m8_check")], ["change-course", "2026-12-22T00:00:00", 7, 0, 1, 3])
+        self.assertEqual([logged[k] for k in ("outcome", "since", "answered", "m7_dismissed", "m8_lost_answers", "m8_check")], ["change-course", "2026-12-22T00:00:00", 7, 0, 2, 2])
         self.assertEqual(run("--log", str(self.log), "--since", "yesterday").returncode, 2)
 
     def test_m2_checks_any_20_answers_not_just_the_first_20(self):
@@ -169,7 +173,7 @@ class Measures(unittest.TestCase):
         r = run("--log", str(self.log), "--db", str(self.db))
         self.assertEqual(r.returncode, 1)
         self.assertIn("schema changed", r.stderr)
-
+        self.assertEqual(json.loads((Path(STATE.name) / "decision-measures/log.jsonl").read_text(encoding="utf-8").splitlines()[-1])["outcome"], "failed")
 
     def test_proof_rows_are_not_counted(self):
         # the live proof card (decision-open with a key starting proof-, plan section 4) writes decision rows: M1 to M9 skip them

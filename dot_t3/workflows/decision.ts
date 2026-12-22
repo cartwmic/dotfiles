@@ -28,7 +28,7 @@
 // Every side effect is inside a journaled step, so a replay (a signal resumes the run) never sends a second message or writes a second row.
 import { URL } from "node:url";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { appendWorkflowRow, bareId, deliverToThread, makeAskOwner, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, bareId, deliverToThread, makeAskOwner, messageRecord, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
 const { workflow, step } = T3;
@@ -384,14 +384,17 @@ workflow(
       Effect.gen(function* () {
         const res = replyThreadId === "" ? { state: "absent", detail: replyBad ? "bad reply thread id" : "no reply thread id" } : yield* Effect.promise(() => deliverToThread(runCommand, replyThreadId, given.text, !justAnswered));
         if (res.state === "delivered") return { ok: true };
-        const warning =
-          (replyThreadId === ""
-            ? `Decision ${key} is answered, but it has no thread to go to (${res.detail}). Find who is waiting for it and pass it on once`
-            : `Decision ${key} is answered, but it was not confirmed in thread ${replyThreadId} (${res.detail}). Look there first. If it is not there, pass it on once`) + `, exactly as it stands below:\n${given.text}`;
-        // The Coordinator hears it, or Main when it surely did not reach the Coordinator: two threads told to pass it on would resume the lead twice.
+        const opening = `Decision ${key} is answered, but it ${replyThreadId === "" ? "has no thread to go to" : `was not confirmed in thread ${replyThreadId}`}`;
+        const task = replyThreadId === "" ? "Find who is waiting for it and pass it on once" : "Look there first. If it is not there, pass it on once";
+        const warning = `${opening} (${res.detail}). ${task}, exactly as it stands below:\n${given.text}`;
+        // The Coordinator hears it, or Main when the send to the Coordinator failed: two threads told to pass it on would resume the lead twice.
+        const others = [...new Set([thread.threadId, mainThreadId])].filter((id) => id !== "" && bareId(id) !== bareId(replyThreadId));
         const told: Array<{ thread: string; state: string }> = [];
-        for (const id of new Set([thread.threadId, mainThreadId])) {
-          if (id === "" || bareId(id) === bareId(replyThreadId)) continue;
+        // A try that a restart cut short may have told one of them, with another reason in the brackets. Then nobody else hears it.
+        if (!justAnswered)
+          for (const id of others)
+            if (told.length === 0 && (yield* Effect.promise(() => messageRecord(runCommand, id, opening))) === "here") told.push({ thread: id, state: "delivered" });
+        for (const id of told.length ? [] : others) {
           const { state } = yield* Effect.promise(() => deliverToThread(runCommand, id, warning));
           told.push({ thread: id, state });
           if (state !== "absent") break;

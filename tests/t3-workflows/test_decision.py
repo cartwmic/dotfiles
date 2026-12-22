@@ -526,6 +526,21 @@ for (const [what, recordIs, sends, warned] of [
   same([toThread(REPLY).length, toThread('coord-thread').length, toThread(MAIN).length], [sends, warned, 1], what);
   same(decRows().slice(2).map((x) => [x.outcome, x.told]), warned ? [['reply-unconfirmed', [{ thread: 'coord-thread', state: 'delivered' }]]] : [], `${what}: rows`);
 }
+// The answer was refused, the Coordinator could not be reached, and Main was told. Then the restart: the Coordinator can be reached again and the refusal reads differently, but only Main passes the answer on.
+fresh();
+const m = await sim.start('k1', base());
+setFail([REPLY, 'coord-thread']);
+await sim.signal(m.runId, 'decision', 'a-1', '{"choice":"pick"}');
+const mrec = recs.find((r) => r.id === m.runId);
+const { reply: _r, 'forward-gate': _f, ...mjournal } = JSON.parse(JSON.stringify({ ...mrec.journal, ...script.journal }));
+const warnings = toThread(MAIN).slice(1);
+same(warnings.length, 1, 'before the restart Main was told');
+record(warnings.map((c) => ({ ...c, stdin: c.stdin.replace(/ \(.*?\)\. /, ' (another reason). ') })));
+setFail([REPLY]);
+const coordBefore = toThread('coord-thread').length;
+await resume({ ...mrec, journal: mjournal, ended: false }, () => {});
+same([toThread('coord-thread').length - coordBefore, toThread(MAIN).length], [0, 2], 'after the restart nobody else is told');
+same(decRows().filter((x) => x.outcome === 'reply-undelivered').map((x) => x.told.filter((t) => t.state === 'delivered')), [[{ thread: MAIN, state: 'delivered' }], [{ thread: MAIN, state: 'delivered' }]], 'both rows name Main');
 """
 
 # forward-gate with no Coordinator thread id: the gate matches, but nothing can be sent. One failed row, no forward message, the normal reply still goes out.

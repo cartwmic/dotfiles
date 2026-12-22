@@ -114,6 +114,8 @@ function suggestedThreadId(firstLine: string, threadId: string): string {
 }
 
 const DIRECT_TIMEOUT_MS = 30_000;
+// `t3` ends with this code when it is stopped, as at a time limit.
+const STOPPED_EXIT = 130;
 // The relay send waits for the relay agent's turn, and a send to a busy relay thread queues behind the turns before it: queue time counts against this.
 const RELAY_TIMEOUT_MS = 180_000;
 const RELAY_DETAIL_MAX = 80;
@@ -275,23 +277,25 @@ export function sendToThread(
 }
 
 /**
- * What T3's own record says about `message` in `threadId`: "here", "missing", or "unreadable" (the database cannot be read, or the thread is on another machine).
+ * What T3's own record says about a message that starts with `message` in `threadId`: "here", "missing" (also for a thread this machine has no record of), or "unreadable" (the database cannot be read, or the Coordinator is reached through a relay).
  * It reads the database because `t3 thread show` leaves out a message that waits behind a busy turn. Read-only. The text goes over stdin as hex: it stays off the process list, and sqlite3 cannot change its line ends.
  */
-async function messageRecord(run: OwnerRunner, threadId: string, message: string): Promise<string> {
-  if (!THREAD_ID_SHAPE.test(threadId) || isRelayTarget(threadId)) return "unreadable";
-  const db = process.env.ASK_OWNER_T3_DB || path.join(os.homedir(), ".t3/userdata/statev2.sqlite");
-  const text = `cast(x'${Buffer.from(message.trim(), "utf8").toString("hex")}' as text)`;
-  const sql = `select case when exists (select 1 from orchestration_v2_projection_messages where thread_id in ('${bareId(threadId)}', 'mcp:${bareId(threadId)}') and role = 'user'
-    and substr(json_extract(payload_json, '$.text'), 1, length(${text})) = ${text}) then 'here' else 'missing' end;`;
-  const res = await run("sqlite3", ["-readonly", "-cmd", ".timeout 3000", db], { timeout: 20_000, input: sql });
-  return (res.code === 0 && res.stdout.trim()) || "unreadable";
+export function messageRecord(run: OwnerRunner, threadId: string, message: string): Promise<string> {
+  return (async () => {
+    if (!THREAD_ID_SHAPE.test(threadId) || isRelayTarget(threadId)) return "unreadable";
+    const db = process.env.ASK_OWNER_T3_DB || path.join(os.homedir(), ".t3/userdata/statev2.sqlite");
+    const text = `cast(x'${Buffer.from(message.trim(), "utf8").toString("hex")}' as text)`;
+    const sql = `select case when exists (select 1 from orchestration_v2_projection_messages where thread_id in ('${bareId(threadId)}', 'mcp:${bareId(threadId)}') and role = 'user'
+      and substr(json_extract(payload_json, '$.text'), 1, length(${text})) = ${text}) then 'here' else 'missing' end;`;
+    const res = await run("sqlite3", ["-readonly", "-cmd", ".timeout 3000", db], { timeout: 20_000, input: sql });
+    return (res.code === 0 && res.stdout.trim()) || "unreadable";
+  })();
 }
 
 /**
  * Sends `message` at most once, and not at all when T3's own record already shows it. For a message that must not arrive twice. Never throws.
  * `mayBeSent`: an earlier try may have sent it (a restart in the middle of a step). It is then sent only when the record can be read and does not show it.
- * `state`: "delivered"; "absent" (not confirmed, and not in the record); "unknown" (it may be there: the record cannot be read).
+ * `state`: "delivered"; "absent" (t3 said the send failed, and it is not in the record); "unknown" (it may be there or still arrive: the record cannot be read, or t3 gave no answer in time).
  */
 export function deliverToThread(run: OwnerRunner, threadId: string, message: string, mayBeSent = false): Promise<{ state: "delivered" | "absent" | "unknown"; detail: string }> {
   return (async () => {
@@ -299,10 +303,16 @@ export function deliverToThread(run: OwnerRunner, threadId: string, message: str
       const before = await messageRecord(run, threadId, message);
       if (before === "here") return { state: "delivered", detail: "" };
       if (before === "unreadable" && mayBeSent) return { state: "unknown", detail: "a restart cut the first try short, and T3's record cannot be read" };
-      const { ok, detail } = await sendToThread(run, threadId, message);
+      let noAnswer = false; // T3 may still be working on a send that was cut off
+      const watched: OwnerRunner = async (...call) => {
+        const res = await run(...call);
+        if (res.code === null || res.code === STOPPED_EXIT) noAnswer = true;
+        return res;
+      };
+      const { ok, detail } = await sendToThread(watched, threadId, message);
       if (ok) return { state: "delivered", detail };
       const after = await messageRecord(run, threadId, message);
-      return { state: after === "here" ? "delivered" : after === "missing" ? "absent" : "unknown", detail };
+      return { state: after === "here" ? "delivered" : after === "missing" && !noAnswer ? "absent" : "unknown", detail };
     } catch (err) {
       return { state: "unknown", detail: String((err as Error)?.message ?? err).slice(0, 160) };
     }

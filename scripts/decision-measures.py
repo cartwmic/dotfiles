@@ -12,13 +12,15 @@ M6  bad answers that got past T3: `answered` rows with choiceValid:false or reas
     (a refused signal leaves no row); there is no change-course number for it, and any non-zero count means T3's check changed: look at that row.
 M7  cards the owner merely dismissed: `answered` rows with the choice `dismissed`. A card that expired or that an agent withdrew is not one. Above 1 in 5 of the answered cards: change course.
 M8  lost answers: a failed reply (`reply-undelivered`, `reply-unconfirmed`) or a failed forward to a gate (`card-answer-forward-failed`) more than an hour old, whose thread is in T3's record without the answer. One is enough to change course.
+    A `reply-undelivered` whose warning also failed for the Coordinator and for Main (`told` names nobody who may have it) is lost after an hour even with no thread to look in.
     An answer that arrived late or that someone passed on is in the record, so it is not lost. A failed row of a run with no `answered` row was a notice, not an answer, and is not counted.
-    m8_check: a failure nobody can judge from here: under an hour old, with no thread to look in, in a thread on another machine, or with no T3 database. Look at each one; they do not change course.
+    m8_check: a failure nobody can judge from here: under an hour old, or somebody was told and there is no thread to look in, the thread is on another machine, or there is no T3 database. Look at each one; they do not change course.
 M9  cards whose message in Main T3 did not confirm: `opened` rows with mainNotified:false. coordinatorTold says whether the warning reached the Coordinator.
 M4  Coordinator messages in Main per day: text starts `Coordinator:` or `Coordinator,` (exact case) and not `Coordinator: URGENT:`.
 M5  urgent messages per day: text starts `URGENT:` or `Coordinator: URGENT:` (exact case; Michael's own lowercase chat is not counted). Above 3 a day: tighten the urgent rule. M4 and M5 never count a message twice.
 M4 and M5 come from T3's own database (the CLI has no timestamps). If T3 changes that table, this prints "schema changed" and exits 1.
-Every run appends one JSON line to $XDG_STATE_HOME/decision-measures/log.jsonl (default ~/.local/state): the UTC time, `outcome` (ok or change-course), since, the counts of answered, M7 and M8, and duration_ms.
+A restart in the middle of a step writes that step's row again, so `opened`, `answered` and `timeout` count once per run.
+Every run appends one JSON line to $XDG_STATE_HOME/decision-measures/log.jsonl (default ~/.local/state): the UTC time, `outcome` (ok, change-course, or failed when T3's database cannot be read), since, the counts of answered, M7 and M8, and duration_ms.
 """
 from __future__ import annotations
 
@@ -89,29 +91,38 @@ def decision_rows(log: Path, since: str = "") -> list[dict]:
     return rows
 
 
+def once_per_run(rows: list[dict], outcome: str) -> list[dict]:
+    return list({r.get("run") or f"row {i}": r for i, r in enumerate(rows) if r.get("outcome") == outcome}.values())
+
+
+def reached_nobody(row: dict) -> bool:
+    told = row.get("told")
+    return row.get("outcome") == "reply-undelivered" and isinstance(told, list) and all(t.get("state") == "absent" for t in told)
+
+
 def change_course(rows: list[dict], found: dict[int, bool], hour_ago: str) -> dict:
     """M7 to M9. `found` says for the place in `rows` of a failure whether its answer is in its thread; a failure that cannot be looked up is not in it."""
-    answered = [r for r in rows if r.get("outcome") == "answered"]
+    answered = once_per_run(rows, "answered")
     answered_runs = {r.get("run") for r in answered}
     dismissed = [str(r.get("key")) for r in answered if r.get("choice") == "dismissed"]
     lost, check = [], []
     for i, r in enumerate(rows):
         if r.get("outcome") not in ANSWER_FAILED or r.get("run") not in answered_runs or found.get(i):
             continue
-        judged = i in found and str(r.get("utc") or "") <= hour_ago
+        judged = (i in found or reached_nobody(r)) and str(r.get("utc") or "") <= hour_ago
         (lost if judged else check).append({"key": r.get("key"), "detail": r.get("detail"), "told": r.get("told")})
     return {
         "m7_dismissed": dismissed,
         "m7_dismissed_share": round(len(dismissed) / len(answered), 3) if answered else None,
         "m8_lost_answers": lost,
         "m8_check": check,
-        "m9_not_shown_in_main": [str(r.get("key")) for r in rows if r.get("outcome") == "opened" and r.get("mainNotified") is False],
+        "m9_not_shown_in_main": [str(r.get("key")) for r in once_per_run(rows, "opened") if r.get("mainNotified") is False],
         "change_course": bool(lost) or len(dismissed) * 5 > len(answered),
     }
 
 
 def answer_measures(rows: list[dict], first: int) -> dict:
-    answered = [r for r in rows if r.get("outcome") == "answered"]
+    answered = once_per_run(rows, "answered")
     window = answered[:first]
     waits = [r["waitMs"] for r in answered if isinstance(r.get("waitMs"), (int, float))]
     by: dict[str, int] = {}
@@ -122,9 +133,9 @@ def answer_measures(rows: list[dict], first: int) -> dict:
     other = max((sum(is_other[i : i + size]) for i in range(max(1, len(is_other) - size + 1))), default=0)
     bad = sum(1 for r in window if r.get("choiceValid") is False or r.get("reasonMissing") is True)
     return {
-        "opened": sum(1 for r in rows if r.get("outcome") == "opened"),
+        "opened": len(once_per_run(rows, "opened")),
         "answered": len(answered),
-        "timeouts": sum(1 for r in rows if r.get("outcome") == "timeout"),
+        "timeouts": len(once_per_run(rows, "timeout")),
         "m1_wait_ms_median": int(statistics.median(waits)) if waits else None,
         "m1_wait_ms_per_key": {str(r.get("key")): r.get("waitMs") for r in answered},
         "m2_other_of_window": other,
@@ -171,6 +182,16 @@ def day_counts(db: Path, thread: str) -> list[dict]:
     return [{"day": d, "m4": int(a or 0), "m5": int(b or 0)} for d, a, b in found]
 
 
+def measure(args: argparse.Namespace, now: datetime.datetime) -> dict:
+    rows = decision_rows(args.log, args.since or "")
+    has_db = args.db.is_file()
+    found = look_for_answers(args.db, rows) if has_db else {}
+    hour_ago = (now - datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S")
+    out = {**answer_measures(rows, args.first), **change_course(rows, found, hour_ago)}
+    out["m4_m5_per_day"] = day_counts(args.db, args.main_thread) if has_db else "no T3 database at " + str(args.db)
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--log", type=Path, default=default_log())
@@ -180,16 +201,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--since", type=utc_time, help="only log rows from this UTC time on, as an ISO date or time")
     args = ap.parse_args(argv)
     started = time.monotonic()
-    rows = decision_rows(args.log, args.since or "")
-    has_db = args.db.is_file()
-    found = look_for_answers(args.db, rows) if has_db else {}
     now = datetime.datetime.now(datetime.timezone.utc)
-    hour_ago = (now - datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S")
-    out = {**answer_measures(rows, args.first), **change_course(rows, found, hour_ago)}
-    out["m4_m5_per_day"] = day_counts(args.db, args.main_thread) if has_db else "no T3 database at " + str(args.db)
+
+    def log(outcome: str, **counts: int) -> None:
+        log_run({"utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "action": "measure", "outcome": outcome, "since": args.since, **counts, "duration_ms": round((time.monotonic() - started) * 1000)})
+
+    try:
+        out = measure(args, now)
+    except SystemExit:
+        log("failed")
+        raise
     print(json.dumps(out, indent=2, sort_keys=True))
-    counts = {name: len(out[name]) for name in ("m7_dismissed", "m8_lost_answers", "m8_check")}
-    log_run({"utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "action": "measure", "outcome": "change-course" if out["change_course"] else "ok", "since": args.since, "answered": out["answered"], **counts, "duration_ms": round((time.monotonic() - started) * 1000)})
+    log("change-course" if out["change_course"] else "ok", answered=out["answered"], **{name: len(out[name]) for name in ("m7_dismissed", "m8_lost_answers", "m8_check")})
     return 0
 
 

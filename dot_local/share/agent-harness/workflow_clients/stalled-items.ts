@@ -376,7 +376,7 @@ const sinceText = (iso: string): string => {
 };
 
 // The card for Michael: what is stopped, since when, who was told and how often, and the choices. Resume once more, cancel, or other (needs a reason; decision.ts adds it).
-// No "leave it". The "how often" is the ladder in the items file, read from the item alone (the log is not read at card time), so it counts what the ladder sent, not each delivery.
+// No "leave it" of its own: decision.ts adds "dismissed" to every card. The "how often" is the ladder in the items file, read from the item alone (the log is not read at card time), so it counts what the ladder sent, not each delivery.
 // `ownerTitle` is the lead thread's title ("" when it has none, or the Coordinator owns the run). `replyThreadId` is the machine field decision.ts answers to: the owner's thread,
 // or the Coordinator's when the Coordinator owns the run, or "" when no Coordinator thread is known. An empty one is said on the card: the answer stays in decision-answer list.
 export function stalledCardPayload(
