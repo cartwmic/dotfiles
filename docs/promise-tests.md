@@ -71,7 +71,7 @@ gh run list --workflow ci.yml --event pull_request --status failure --limit 100 
   while read -r id; do gh run view "$id" --log-failed | grep -hE 'promise-tests: \{.*"outcome": "(broken|could-not-run)"' | sed "s/^/$id /"; done
 ```
 
-A false block is either of these on a change that kept the promise. After two of them, change course: narrow the test or take it off the list.
+A false block is either of these on a change that kept the promise. A guard that wrongly refuses a text counts too: those are the rows with the outcome `skipped` in `~/.local/state/public-text-check/log.jsonl`. After two in both logs together, change course: narrow the test or the guard that did it, or take the test off the list.
 
 ## Way back
 

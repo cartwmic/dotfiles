@@ -38,7 +38,7 @@ class PublicTextPromise(unittest.TestCase):
                     PUBLIC_TEXT_CLASSES_FILE=str(self.table), PUBLIC_TEXT_TERMS_FILE=str(self.terms))
         full.pop("PUBLIC_TEXT_SKIP", None)
         return subprocess.run([sys.executable, str(SCRIPT), "--repo", "someone/public", "--title", text, "--file", "body=%s" % (self.dir / "text"),
-                               "--file", "commit=%s" % (self.dir / "text"), *args], capture_output=True, text=True, cwd=self.dir, env={**full, **env})
+                               "--file", "comment=%s" % (self.dir / "text"), "--file", "commit=%s" % (self.dir / "text"), *args], capture_output=True, text=True, cwd=self.dir, env={**full, **env})
 
     def test_a_private_detail_is_refused_and_clean_text_passes(self):
         self.assertEqual(self.check("a clean line\n").returncode, 0)
@@ -46,7 +46,7 @@ class PublicTextPromise(unittest.TestCase):
             with self.subTest(name):
                 done = self.check(text)
                 self.assertEqual(done.returncode, 1, done.stderr)
-                for surface in ("title", "body", "commit"):
+                for surface in ("title", "body", "comment", "commit"):
                     self.assertIn("%s:1: %s" % (surface, name), done.stderr)
 
     def test_nothing_passes_when_the_check_cannot_run(self):
