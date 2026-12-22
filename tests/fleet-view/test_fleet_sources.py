@@ -303,6 +303,8 @@ class FleetSourcesPure(unittest.TestCase):
         "unavailable", "judge-error", "precheck-failed", "precheck-unavailable", "config-failed", "turn-failed", "thread-reuse-failed",
         "incomplete", "report-failed", "deliver-failed", "ack-failed", "threads-file-corrupt", "gate-movers-missing", "gates-untracked",
         "gates-table-missing", "gate-duplicate", "gate-track-miss",
+        # A steward's inputs are missing or old, or the work it does before the model starts failed.
+        "inputs-missing", "inputs-stale", "token-report-failed", "prs-unchecked",
     }
 
     def test_every_outcome_a_watchdog_or_steward_writes_is_shown_or_known_as_routine(self):

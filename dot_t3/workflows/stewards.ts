@@ -230,13 +230,12 @@ export function inputProblems(names: string[], now: number): { missing: string[]
 }
 
 // What the workflow does itself before the model starts, so the report cannot say it was done when it was not. The report opens with `problem`, `gap` and `facts`, then the model's own words. `problem` opens a card. `gap` is
-// something nobody looked at: it opens none. Neither lets an all-clear stand. `brief` is given to the model; `outcome` and `detail` are the log row.
+// something nobody looked at: it opens none. Neither lets an all-clear stand. `brief` is given to the model; `detail` goes in the log row.
 interface Prepared {
   problem: string;
   gap?: string;
   facts: string;
   brief: string;
-  outcome: string;
   detail: string;
 }
 const runTool = (bin: string, args: string[], timeout: number, more: { input?: string; env?: Record<string, string> } = {}) => runCommandResult(bin, args, { timeout, input: more.input, env: { ...process.env, PATH: checkPath(), ...more.env } });
@@ -244,7 +243,7 @@ const whyFailed = (r: { code: number; stderr: string; timedOut: boolean }) => (r
 
 // Runs session-cost on the desktop's usage data and publishes the page: the source line and the table, nothing a model wrote. The source is named only when this run read it.
 async function tokenReport(name: string): Promise<Prepared> {
-  const failed = (problem: string, facts = "", brief = ""): Prepared => ({ problem, facts, brief: brief || `${problem} There are no numbers to report from: say so, and do not take them from anywhere else.`, outcome: "token-report-failed", detail: problem });
+  const failed = (problem: string, facts = "", brief = ""): Prepared => ({ problem, facts, brief: brief || `${problem} There are no numbers to report from: say so, and do not take them from anywhere else.`, detail: problem });
   const report = await runTool("session-cost", ["--db", desktopPath(USAGE_DB)], 300_000);
   if (report.code !== 0) return failed(`The token report could not be made (${whyFailed(report)}).`);
   const newest = utcMs(report.stdout.match(/^Newest request: (\S+)\.$/m)?.[1]);
@@ -261,7 +260,7 @@ async function tokenReport(name: string): Promise<Prepared> {
     // no page: said below
   }
   if (sent.code !== 0 || typeof id !== "string" || !id) return failed(`The page with the token report was not published (${sent.code === 0 ? "the reply named no page" : whyFailed(sent)}).`, source, brief);
-  return { problem: "", facts: `${source}\nPage: ${site}/a/${id}`, brief, outcome: "token-report-made", detail: `${site}/a/${id}` };
+  return { problem: "", facts: `${source}\nPage: ${site}/a/${id}`, brief, detail: `${site}/a/${id}` };
 }
 
 const REPLAY_MAX = 10;
@@ -322,7 +321,7 @@ async function intentReplay(): Promise<Prepared> {
     list = pickReplayPrs(found.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line)), since); // one PR a line
   } catch (err) {
     const problem = `No PR was checked: the list of merged PRs could not be read (${(err as Error).message}).`;
-    return { problem, facts: "", brief: problem, outcome: "prs-unchecked", detail: problem };
+    return { problem, facts: "", brief: problem, detail: problem };
   }
   // --skip-record-check: the exit code then says one thing, whether the approved request can be read and verified. The checks it leaves out judge a PR before its merge (its record, its merge script) or start a model.
   const env = { XDG_STATE_HOME: desktopPath("") }; // for this command only: where it looks for coordinator/intents
@@ -340,7 +339,6 @@ async function intentReplay(): Promise<Prepared> {
     gap,
     facts: list.counts,
     brief: `${list.counts} The picked PRs, with what \`review-intent\` printed for each:\n\n${checks.map((check, i) => (check.code === 0 ? `### ${check.pr}\n${check.block}` : `### ${said[i]}`)).join("\n\n")}`,
-    outcome: problem ? "prs-unchecked" : "prs-checked",
     detail: [problem, gap, list.counts, ...said].filter(Boolean).join("\n"),
   };
 }
@@ -839,7 +837,8 @@ for (const spec of STEWARDS) {
             if (stale.length) appendWorkflowLog(spec.name, "inputs-stale", stale.join("; "), withRun, 2000);
             const work = spec.prepare;
             const done = work ? yield* Effect.promise(() => PREPARE[work](spec.name)) : undefined;
-            if (done) appendWorkflowLog(spec.name, done.outcome, done.detail, withRun, 20_000);
+            const outcome = work === "token-report" ? (done?.problem ? "token-report-failed" : "token-report-made") : done?.problem ? "prs-unchecked" : "prs-checked";
+            if (done) appendWorkflowLog(spec.name, outcome, done.detail, withRun, 20_000);
             return { problem: [done?.problem, ...missing, ...stale].filter(Boolean).join("\n"), gap: done?.gap ?? "", facts: done?.facts ?? "", brief: done?.brief ?? "", atMs };
           }),
         );
