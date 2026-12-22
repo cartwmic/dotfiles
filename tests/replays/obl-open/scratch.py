@@ -80,6 +80,11 @@ class Tick:
         outcomes = [r.get("outcome") for r in self.rows if r.get("workflow") == "watchdog-hourly"]
         assert outcomes.count("alerted:ack") == 1 and "info-logged" not in outcomes, "wrong alert outcome"
 
+    def no_card(self):
+        """Stuck work goes to the Coordinator. Only a fault on main is a card for the owner."""
+        outcomes = [r.get("outcome") for r in self.rows if r.get("workflow") == "watchdog-hourly"]
+        assert not self.file("ack.json").exists() and outcomes.count("info-logged") == 1, "expected a log line, not a card"
+
 
 class Scratch:
     def __init__(self, root, work, port, main, strict):
@@ -126,6 +131,8 @@ echo '{"severity":"info","summary":"scratch stub triage","recommended_action":"a
                    SCRATCH_TRIAGE_FILE=self.triage_file, WATCHDOG_T3_BIN=self.stubs / "t3-shim",
                    ASK_OWNER_T3_BIN=self.stubs / "t3-shim", WATCHDOG_TRIAGE_BIN=self.stubs / "triage",
                    WATCHDOG_AGENT_CHECK_BIN="/nonexistent/agent-check", WATCHDOG_LEDGER_BIN=self.stubs / "ledger",
+                   # The stand-in threads answer `thread show` only, so the watchdog must not find a database to read.
+                   WATCHDOG_T3_DB="/nonexistent/statev2.sqlite",
                    WATCHDOG_T3_LIST_FILE=work / "workflows.json",
                    WATCHDOG_T3_PAUSED_LIST_FILE=work / "paused.json",
                    WATCHDOG_T3_ENV_LIST_FILE=work / "links.json",
