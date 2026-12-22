@@ -279,7 +279,7 @@ i=0
 for node in $NODES; do
   i=$((i + 1))
   echo "$(node_free "$node")" > "$work/free-before-$i"
-  start "A$i" "$repoA" --node "$node" --wait 3600 -- sh ./steps.sh
+  start "A$i" "$repoA" --node "$node" -- sh ./steps.sh
 done
 i=0
 for node in $NODES; do
@@ -316,7 +316,7 @@ all_ids="$all_ids $idb"
 repoc=$(docker_profile "" "" | mkrepo c)
 kill_case() { # kill_case NAME HOLD_S: run hold.sh, stop dockerd in the sidecar while its container runs, check what the client says. HOLD_S = how long CMD waits after the failure
   nm=$1; hold=$2
-  start "$nm" "$repoc" --wait 3600 -- sh ./hold.sh 120 "$hold"
+  start "$nm" "$repoc" -- sh ./hold.sh 120 "$hold"
   if wait_running "$nm" 3600; then
     id=$(jobid "$nm")
     n=0

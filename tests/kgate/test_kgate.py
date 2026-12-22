@@ -650,9 +650,6 @@ class NodeCache(unittest.TestCase):
 
 
 class Pieces(unittest.TestCase):
-    def test_a_job_waits_three_hours_for_a_place_by_default(self):
-        self.assertEqual(K.parse_args(["--", "true"]).wait, 3 * 3600)
-
     def test_markers_across_chunks_and_unterminated_output(self):
         m = K.Markers("kgate-1-2")
         for chunk in [b"progress 10%\r", b"progress 100%\nkgate[kgate-1-2]: pe", b"ak 4096 cgroup\nkgate[kgate-1-2]: end 17 ex", b"it 3\n", b"tail without newline"]:

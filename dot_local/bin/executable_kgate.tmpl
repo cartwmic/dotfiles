@@ -139,7 +139,6 @@ PULL = {"ghcr.io": ("cartwmic", "op://developer/kgate-github-packages-read/passw
 QUOTA_REFUSAL = re.compile(r'^Error from server \(Forbidden\): (?:error when creating "[^"]*": )?pods "[^"]*" is forbidden: exceeded quota: [^\s,]+, requested: .+, used: .+, limited: .+$', re.M)
 CACHE_BUSY_S = 10  # a cache_pvc pod Pending this long on the ReadWriteOncePod conflict runs without the cache
 HOLD_QUOTA = "kgate-hold"   # the homelab's `scripts/kgate/hold.sh` holds new jobs with a quota of this name; the wait for it does not count against --wait (Job.hold_s, Job.wait_deadline())
-WAIT_S = 10800  # --wait: the cluster runs only a few jobs at once and a full suite takes 20 to 30 minutes, so a queue of eight of them can take more than an hour
 QUOTA_FIRST_DELAY, QUOTA_MAX_DELAY = 5, 60  # seconds between create retries while the namespace quota is full: 5, 10, 20, 40, 60, 60, ...
 # What the cluster records when it takes a pod away on purpose (the node autoscaler's consolidation, the taint manager, the scheduler's preemption).
 # Only these events, or the pod's own status saying the same, make kgate rerun a lost pod. An explicit list: the node autoscaler's DisruptionBlocked and the
@@ -3589,7 +3588,7 @@ def parse_args(argv):
     cut = argv.index("--")
     p = argparse.ArgumentParser(prog="kgate", add_help=False)
     p.add_argument("--profile")
-    p.add_argument("--wait", type=int, default=WAIT_S)
+    p.add_argument("--wait", type=int, default=3600)
     p.add_argument("--cpu", type=int)
     p.add_argument("--mem")
     p.add_argument("--mem-limit")
