@@ -59,7 +59,7 @@ harness. Those jobs do not load the Claude file or its restrictions.
 Homelab chat keeps its own instance, tool allowlist and memory-only server
 list on personal Linux, including containers.
 Both model readers check model and effort against `seats.json` under
-`harnesses` and reject retired instance IDs anywhere in the table.
+`harnesses` and reject retired instance IDs in any active row.
 
 ### Switching existing tables
 
@@ -67,32 +67,27 @@ Each personal machine or container has its own table. Chezmoi creates it
 once and leaves it in place. A container can apply the newest tested main
 on restart, so complete these steps **before merging**.
 
-1. Before moving any rows, make sure the [fleet view change](https://github.com/cartwmic/dotfiles/pull/2074)
-   and the separate change for the two scheduled reports are both live. Both
-   must find leads on the default instance. The reports change is still to come.
-2. On every personal machine or container with a table, use the installed
-   `seat-models set` to move `lead`, `builder` and `reviewers.opus` from the
-   retired Claude instances to `claudeAgent`. Keep models, efforts and labels
-   unchanged. Leave the scout row alone. Start one short test thread on
-   `claudeAgent` on each machine and container. If any thread fails to answer,
-   stop, restore the three rows and do not merge.
-3. On each machine and container, move running threads off retired instances
-   or let them finish. List finished threads on those instances that are
-   neither archived nor settled. Move the ones people still use. Verify that
-   `land` reads its reviewers and an existing scheduled job finishes. For jobs
-   on `seat-scout`, also verify its tool restrictions.
-4. Merge only after every machine and container passes. Apply on each and
-   repeat both checks. The settings and picker scripts remove the retired
-   IDs listed in `t3_adapter_seats`.
+1. Before moving any rows, make sure the [fleet view change](https://github.com/cartwmic/dotfiles/pull/2074) is live. The separate change for the two reports that find leads by the name `seat-lead` must also be live. These are the obligations audit (`auditing-obligations/scripts/standing.py`) and the token audit (`steward-checks/audit-1116`). That change has no pull request yet.
+2. Find every home that uses the personal profile, including containers. For each one with a table, save a copy of the table. Then use the installed `seat-models set` to move every `lead`, `builder`, `computer` and `reviewers.*` row that names `seat-lead`, `seat-builder`, `seat-computer` or `seat-reviewer` to `claudeAgent`. Keep models, efforts and labels unchanged. Leave every other row alone, including scout. Older tables also have `planner`, `builder_small`, `swarm_workers` and `swarm_synthesis` rows. The new code ignores them, so leave those too, even if they name a retired instance.
+3. Check each table with the reader from this change. The installed reader still accepts the old names, so it cannot show that a table is ready. Run this command from a checkout of this change.
 
-If any check fails before merging, do not merge. Use `seat-models set` to
-restore the three rows to their previous values in each table you changed.
-No other rollback is needed before the merge.
+   ```sh
+   SEAT_MODELS_PATH="$HOME/.config/agent-harness/seat-models.json" \
+   SEATS_POLICY_PATH=dot_local/share/agent-harness/seats/seats.json \
+   python3 dot_local/bin/executable_seat-models check
+   ```
 
-If a check fails or a thread is cut off after the merge, revert the change
-and reapply on each affected machine or container. Grant usage permission
-again in T3 for the restored instances. Use `seat-models set` to restore
-each table's previous rows, leave scout alone and repeat both checks.
+   Then start one short test thread on `claudeAgent` on each machine and container. If a check fails or a thread does not answer, go back and do not merge.
+4. Move threads off the retired instances, or let them finish. To find them, have an agent on that machine call the T3 tool `t3_thread_list` with `allProjects: true`, `includeSubagents: true`, `archived: false` and `settled: false`, follow `nextCursor` to the end, and keep the rows whose `providerInstanceId` is one of the four names in step 2. That list leaves out settled threads, so also search the settings of any program that sends T3 messages for the four names.
+
+   Move the ones people still use, and any thread a program sends messages to, **even if it is settled**. Change any program setting that starts threads on a retired instance, and restart the program so it reads the new value. To move a thread, run `t3 thread configure <thread> --provider claudeAgent --model <its current model>`. Then check that each moved thread answers. Where they are used, check that `land` reads its reviewers and that an existing scheduled job finishes. For jobs on `seat-scout`, also check its tool restrictions.
+5. Merge only after every machine and container passes. Apply on each and repeat the checks. The settings and picker scripts remove the retired IDs listed in `t3_adapter_seats`.
+
+#### Going back
+
+If a check fails before the merge, do not merge. Use `seat-models set` to put back each row you moved, from the saved copy, and put back any thread or program setting you moved. Nothing else needs undoing.
+
+If a check fails or a thread is cut off after the merge, revert the change and reapply on each affected machine or container. Grant usage permission again in T3 for the restored instances. Then put back the rows, threads and program settings as above and repeat the checks.
 
 ### Provider settings
 
