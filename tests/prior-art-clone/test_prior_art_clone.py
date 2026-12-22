@@ -8,6 +8,7 @@ prevents, so each test is shown to bite.
 
     python3 -m unittest discover -s tests/prior-art-clone -v
 """
+import errno
 import json
 import os
 import shutil
@@ -87,10 +88,10 @@ def alive(pid):
     return True
 
 
-def kill(pid):
+def kill(pid, sig=signal.SIGKILL):
     """Stop `pid`, which may already have exited: a check first leaves a gap for it to exit in."""
     try:
-        os.kill(pid, signal.SIGKILL)
+        os.kill(pid, sig)
     except ProcessLookupError:
         pass
 
@@ -339,14 +340,9 @@ class Kill(unittest.TestCase):
         kill(2**31 - 1)  # above every system's highest pid
 
     def test_any_other_error_still_raises(self):
-        try:
-            os.kill(1, 0)  # signal 0 only asks; root, or a container's own user, may signal process 1
-        except PermissionError:
-            pass
-        else:
-            self.skipTest("this user may signal process 1, so the system refuses nothing here")
-        with self.assertRaises(PermissionError):
-            kill(1)
+        with self.assertRaises(OSError) as raised:
+            kill(os.getpid(), 999)  # no system has this signal, so nothing is sent
+        self.assertEqual(raised.exception.errno, errno.EINVAL)
 
 
 class PriorArtClone(Harness):
