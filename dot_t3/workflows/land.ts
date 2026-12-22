@@ -150,10 +150,12 @@ export function adjudicationPrompt(input: {
   return { brief, packet: findingsText + "\n\n" + packetBody };
 }
 
+const BAD_EVIDENCE = "Invalid dismissal evidence";
+
 // A refusal for one bad evidence entry must not hide the other rulings. Fixes
-// come first because the end notice cuts its summary. The checker stopped at the
-// bad entry, so a later ruling may still be malformed.
-function withRefusedRulings(message: string, rulings: AdjudicationRuling[]): string {
+// come first because they are what the PR's lead must act on. The checker stopped
+// at the bad entry, so a later ruling may still be malformed.
+export function withRefusedRulings(message: string, rulings: AdjudicationRuling[]): string {
   const order = { fix: 0, unsure: 1, dismiss: 2 };
   const rank = (ruling: AdjudicationRuling) => order[ruling?.disposition] ?? 3;
   return [
@@ -601,7 +603,7 @@ async function notifyNonMerge(p: Payload, runId: string | undefined, outcome: st
     run: p.change_id,
     threadId: notify.threadId,
     threadSource: notify.source,
-  }, { outcome, summary });
+  }, { outcome, summary, wholeSummary: detail.startsWith(BAD_EVIDENCE) });
   const noticeRow = {
     ts: new Date().toISOString(),
     change_id: p.change_id,
@@ -801,7 +803,7 @@ workflow("land", {
             });
           } catch (err) {
             const message = String((err as Error).message);
-            if (!message.startsWith("Invalid dismissal evidence")) throw err;
+            if (!message.startsWith(BAD_EVIDENCE)) throw err;
             throw Error(withRefusedRulings(message, adj.value.rulings));
           }
           const derived = deriveAdjudicationOutcome(value);

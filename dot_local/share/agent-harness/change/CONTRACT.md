@@ -118,7 +118,8 @@ to print that change's log records in append order.
    or `unsure`. Every accepted ruling is logged to `actions.jsonl` as
    `stage: "adjudicate"`, `action: "adjudication"`, `outcome: disposition`.
    An invalid dismissal evidence entry refuses the PR: the refusal names that
-   entry, then lists every ruling as not accepted, fixes first.
+   entry, then lists every ruling as not accepted, fixes first. The end notice
+   carries that whole text.
    Additional log records emitted by this change:
    - `stage: "adjudicate"`, `action: "adjudication-escalation"`,
      `outcome: "sent" | "failed" | "skipped"` (carries `scope`, `question`,

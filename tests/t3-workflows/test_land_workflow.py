@@ -872,6 +872,33 @@ for (const { brief } of [inline, staged]) {
 console.log(JSON.stringify({ ok: true }));
 """)["ok"])
 
+    def test_refused_rulings_are_all_listed_with_fixes_first(self):
+        self.assertTrue(run_harness(self._testMethodName, r"""
+const assert = require('node:assert/strict');
+const { withRefusedRulings } = loadScenarioTs(path.join(wfDir, 'land.ts'));
+const rulings = [
+  { id: 'a', disposition: 'dismiss', reason: 'claim is false' },
+  { id: 'b' },
+  { id: 'c', disposition: 'unsure', reason: 'cannot tell' },
+  { id: 'd', disposition: 'fix', reason: 'first defect' },
+  { id: 'e', disposition: 'maybe', reason: 'unknown word' },
+  { id: 'f', disposition: 'fix', reason: 'second defect ' + 'x'.repeat(700) },
+];
+const before = JSON.stringify(rulings);
+assert.deepEqual(withRefusedRulings('Invalid dismissal evidence for a: prose', rulings).split('\n'), [
+  'Invalid dismissal evidence for a: prose',
+  'These rulings were not accepted:',
+  '- d: fix: first defect',
+  '- f: fix: second defect ' + 'x'.repeat(700),
+  '- c: unsure: cannot tell',
+  '- a: dismiss: claim is false',
+  '- b: undefined: undefined',
+  '- e: maybe: unknown word',
+]);
+assert.equal(JSON.stringify(rulings), before, 'the rulings must not be reordered in place');
+console.log(JSON.stringify({ ok: true }));
+""")["ok"])
+
     def test_clean_pass_skips_adjudication_and_infra_refuses_before_adjudication(self):
         self.journey(r"""
 const clean = await land();
@@ -1038,13 +1065,10 @@ assert(text.includes(dismissLine), text);
 assert.equal(refused.trace.find(r => r.stage === 'result').reason, text);
 assert(refused.trace.find(r => r.action === 'end-notice').summary.includes(text));
 assert(!refused.trace.some(r => r.action === 'adjudication'), 'refused rulings must not be logged as accepted');
-// The sent notice is cut at 600 characters: the whole fix and the start of the dismissal survive.
+// The sent notice carries the same text as the log, though it is over the usual 600-character cut.
 assert.equal(refused.sends.length, 1, JSON.stringify(refused.sends));
-const notice = refused.sends[0].body;
-assert(notice.includes(error), notice);
-assert(notice.includes(fixLine), notice);
-assert(notice.includes(dismissed.id + ': dismiss: the spaces are unchanged'), notice);
-assert(!notice.includes(dismissReason), 'the notice cut no longer applies');
+assert(text.length > 600);
+assert(refused.sends[0].body.includes(text), refused.sends[0].body);
 """)
 
     def test_adjudication_fix_and_unsure_escalate_and_notify(self):

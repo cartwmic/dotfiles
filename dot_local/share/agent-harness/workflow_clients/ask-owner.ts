@@ -278,7 +278,7 @@ function retryFields(res: { route: "relay" | "direct"; threadIdUsed?: string; re
  * The run-end notice, as a plain promise with no T3 step in it: the body of `notifyRunEnd`'s journaled step, and the one a workflow's `onEnd` calls directly (T3 runs `onEnd` as its own reserved step,
  * outside the run's context, so `T3.step` cannot be called there). Writes the same rows either way (`run-end-notified`, `notify-failed`, `notify-skipped`, with `runOutcome`). Never throws or rejects.
  */
-export function sendRunEndNotice(run: OwnerRunner, workflow: string, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string }): Promise<{ ok: boolean; route?: "relay" | "direct"; detail?: string }> {
+export function sendRunEndNotice(run: OwnerRunner, workflow: string, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string; wholeSummary?: boolean }): Promise<{ ok: boolean; route?: "relay" | "direct"; detail?: string }> {
   return (async () => {
     const row = (outcome: string, extra: Record<string, unknown>) =>
       safeWorkflowRow({ workflow, run: ctx.run, stage: "ask-owner", outcome, ...extra });
@@ -346,13 +346,13 @@ export function askNoticeText(workflow: string, run: string, name: string, opts:
     .join("\n");
 }
 
-/** The text of a run-end notice. */
-export function runEndNoticeText(workflow: string, run: string, r: { outcome: string; summary?: string; branch?: string; worktreePath?: string }): string {
+/** The text of a run-end notice. The summary is cut at 600 characters unless `wholeSummary` is set. */
+export function runEndNoticeText(workflow: string, run: string, r: { outcome: string; summary?: string; branch?: string; worktreePath?: string; wholeSummary?: boolean }): string {
   return [
     `[${workflow} · ${run}] ended: ${r.outcome}.`,
     ...(r.branch ? [`Branch: ${r.branch}`] : []),
     ...(r.worktreePath ? [`Worktree: ${r.worktreePath}`] : []),
-    ...(r.summary ? [`Summary: ${String(r.summary).slice(0, 600)}`] : []),
+    ...(r.summary ? [`Summary: ${r.wholeSummary ? r.summary : String(r.summary).slice(0, 600)}`] : []),
   ].join("\n");
 }
 
@@ -630,7 +630,7 @@ function replaceNotice(file: string, record: NoticeRecord): void {
 }
 
 /** The run-end notice, at most once per T3 run id: identity, exclusive durable reservation, `sendRunEndNotice`, then confirmation. Never rejects. */
-export function endNoticeOnce(run: OwnerRunner, workflow: string, t3RunId: string | undefined, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string }): Promise<{ ok: boolean; route?: "relay" | "direct"; detail?: string }> {
+export function endNoticeOnce(run: OwnerRunner, workflow: string, t3RunId: string | undefined, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string; wholeSummary?: boolean }): Promise<{ ok: boolean; route?: "relay" | "direct"; detail?: string }> {
   return (async () => {
     const row = (outcome: string, extra: Record<string, unknown>) =>
       safeWorkflowRow({ workflow, run: ctx.run, stage: "end-notice", outcome, run_id: t3RunId ?? null, thread_source: ctx.threadSource, ...extra });
