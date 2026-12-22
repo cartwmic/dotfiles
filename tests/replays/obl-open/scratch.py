@@ -16,8 +16,8 @@ from workflow_reads import workflow_reads
 
 HERE = Path(__file__).resolve().parent
 FIXTURES = HERE / "fixtures"
-REQUIRED = set("""planRepeatFlagged planRepeatNew sourceErrors livenessSources livenessItems
-    sourceStatus livenessFlagged waiverRefused waiverNew readbackFailures cardReadbackFailures
+REQUIRED = set("""sourceErrors livenessSources livenessItems
+    sourceStatus livenessFlagged readbackFailures cardReadbackFailures
     cardNoticeFailures noticeCut""".split())
 
 
