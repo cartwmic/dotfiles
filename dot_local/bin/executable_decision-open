@@ -330,13 +330,12 @@ def do_open(call, separate=False):
     call.rec.update(action="open", key=key)
     item = payload.get("item") if isinstance(payload.get("item"), str) else None
 
-    given = payload.pop("planRecord", None)
+    given, record_line = payload.pop("planRecord", None), None
     if given is not None or asks_to_approve_a_plan(payload):
-        line, refusal = plan_record(call, given)
+        record_line, refusal = plan_record(call, given)
         if refusal is not None:
             print("%s: %s" % (PROG, refusal), file=sys.stderr)
             return call.finish(EXIT_USAGE, "refused-plan-record")
-        payload["recommendation"] = ("%s (%s)" % (payload.get("recommendation") or "", line)).strip()
 
     if not separate:
         gate, rule, detail = match_gate(payload)
@@ -353,6 +352,8 @@ def do_open(call, separate=False):
             print("Not opened: this gate already has its line in Main: %s. Add a recommendation with gate-park GATE --recommend TEXT --by YOU, or for a different question pass --separate." % gate,
                   file=sys.stderr)
             return call.finish(EXIT_DUPLICATE, "refused-duplicate")
+    if record_line is not None:   # only now: the record's lists can quote the owner, and a refused duplicate logs the recommendation
+        payload["recommendation"] = ("%s (%s)" % (payload.get("recommendation") or "", record_line)).strip()
     code, out, err = run_t3(["workflow", "start", "decision", "--key", key, "--json", "--input",
                              json.dumps(payload, separators=(",", ":"))])
     call.rec["t3_exit"] = code

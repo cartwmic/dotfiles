@@ -477,6 +477,18 @@ class PlanRecordOnTheCard(Base):
                 self.assertEqual(json.loads(self.t3_calls()[-1]["argv"][7]), card)
                 self.assertNotIn("plan_record", self.last())
 
+    def test_a_refused_duplicate_logs_the_recommendation_as_written_and_nothing_from_the_record(self):
+        gate = self.tmp / "gate"
+        gate.write_text("#!/bin/sh\necho '{\"gate\":\"r1:gate\",\"rule\":\"item\"}'\n", encoding="utf-8")
+        gate.chmod(0o755)
+        self.env["OPEN_ITEMS_BIN"] = str(gate)
+        for given in (str(fx.record(self.tmp / "plan")), "not a plan: a report on last week"):
+            with self.subTest(given=given):
+                r = self.open(self.PLAN, planRecord=given)
+                self.assertEqual((r.returncode, self.t3_calls()), (3, []), r.stderr)
+                rows = [json.loads(line) for line in (Path(self.env["XDG_STATE_HOME"]) / "agent-ops/workflows.jsonl").read_text(encoding="utf-8").splitlines()]
+                self.assertEqual((rows[-1]["outcome"], rows[-1]["text"]), ("gate-recommended", "approve"))
+
     def test_a_plan_card_that_was_already_open_is_listed_and_answered_without_a_record(self):
         self.refused(self.PLAN)
         waiting = {"runId": "run-1", "name": "decision", "request": {"title": "k1", "data": {**self.PLAN, "choices": [{"value": "approve"}, {"value": "reject"}]}}}
