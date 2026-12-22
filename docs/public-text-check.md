@@ -34,13 +34,44 @@ Off switch: start the harness with `T3_TEXT_LEAK_OFF="reason"`. Each call it let
 
 A reply in a review thread and a line comment go out as a plain comment that names the file and line; the rest of the call is sent again without the text. A private pull request, the title or body of a closed or merged one, and anything not on GitHub have no logged way: the refusal says so, and the text has to be reworded.
 
-To switch it off for good, set `CHECKS = ()` in `hooks/t3_text_gate.py` and apply. A revert is not enough: the installers merge into the live settings files and leave the hook registered, and chezmoi leaves its files in place.
-
 Log: one row per call in `~/.local/state/agent-harness/guard.jsonl` with rule `t3-text-leak` and action `allow`, `refuse`, `error` or `off`. These rows hold the refusals, right or wrong. The false ones are counted in the log of `public-text-check` itself (Measure, below): the agent posts the text with the command in the refusal, and that row says `skipped`. Two false refusals are the number that changes course: fix the pattern, or switch the check off.
 
 To add another check of the same text, write `hooks/t3_text_NAME.py` and add NAME to `CHECKS` in `t3_text_gate.py`, whose header has the contract.
 
-Not covered: Antigravity, which has no hook for MCP tools; the messages of the commits that `pull_request_create` pushes; T3's feedback tool; a call made by T3 itself or from its own screens.
+Not covered: Antigravity (our notes have it running hooks for shell commands only; the installed version, 1.6.1, was not tried, and issue #2155 tracks it); the messages of the commits that `pull_request_create` pushes; T3's feedback tool; a call made by T3 itself or from its own screens.
+
+### Way back
+
+To stop only this check, set `CHECKS = ()` in `hooks/t3_text_gate.py` and apply. The hook still runs and still refuses a call it cannot read, and the `key or token` class stays on at the other doors.
+
+To remove all of it, do these steps on each personal machine. A person pastes the commands: the browse-only guard refuses an agent that edits these settings files. A revert alone is not enough: the hook and its files stay, but not the code they need, so every T3 call with text is refused, clean or not, until step 3.
+
+1. Save the four settings files. For an exact return, do this before the check is first installed.
+
+```sh
+(umask 077; tar -C ~ -cf ~/t3-text-copy.tar .claude/settings.json .codex/hooks.json .codex/config.toml .cursor/hooks.json)
+```
+
+2. Revert the pull request that added the check and run `dotfiles-update`. This takes the key class out of the other doors.
+3. Take this hook's entries out, with its Codex trust entry, and delete its files. Every other change to the settings files stays.
+
+```sh
+n=$(jq '[.hooks.PreToolUse[] | tojson | contains("hooks/t3_text_gate.py")] | index(true)' ~/.codex/hooks.json)
+perl -0pi -e "s/\n\[hooks\.state\.\"[^\"\n]*hooks\.json:pre_tool_use:${n}:0\"\]\ntrusted_hash = .*\n//" ~/.codex/config.toml
+for f in ~/.claude/settings.json ~/.codex/hooks.json ~/.cursor/hooks.json; do
+  jq 'del(.hooks[][] | (., .hooks[]?) | select(.command? // "" | contains("hooks/t3_text_gate.py"))) | del(.hooks[][] | select(.hooks == []))' "$f" > "$f.new" && cat "$f.new" > "$f"
+  rm "$f.new"
+done
+rm -r ~/.pi/agent/extensions/t3-text-gate ~/.local/share/agent-harness/hooks/t3_text_gate.py ~/.local/share/agent-harness/hooks/t3_text_leak.py
+```
+
+4. Restart open agent sessions: they may still hold the old hook. If you added a Codex hook after this one, trust it again with `/hooks` in Codex, because its position changed.
+
+If step 3 goes wrong, put the whole copy back, then run its last line. This loses every change made to the four files since the copy.
+
+```sh
+tar -C ~ -xpf ~/t3-text-copy.tar
+```
 
 ## The classes
 
@@ -66,6 +97,6 @@ To see the false-hit rate on a sample of recent merged descriptions: `scripts/pu
 
 ## Way back
 
-Revert the commit that added it. The doors refuse when the command is not on PATH, so the revert removes the calls and the command in one step; the table and the hook rule go with it.
+Revert the commit that added it. The doors refuse when the command is not on PATH, so the revert removes the calls and the command in one step; the table and the hook rule go with it. The check of T3's own tools needs more steps: "Way back" in its section above.
 
 Exit status: 0 pass, not checked or skipped; 1 refused; 2 could not check (bad table, terms or gh failure): nothing passes then.

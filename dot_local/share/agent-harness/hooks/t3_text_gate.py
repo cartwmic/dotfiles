@@ -4,7 +4,8 @@
     t3_text_gate.py --harness claude|codex|cursor|pi        (the harness's hook payload on stdin)
 
 T3's server posts these texts itself, so `pr-open`, `issue-open` and the Bash hook never see them. TEXT_TOOLS names the tools and the fields that hold text. A call
-to any other tool, or one with no text (only a label, only `resolved`), passes with nothing read. Antigravity has no hook for MCP tools, so it is not covered.
+to any other tool, or one with no text (only a label, only `resolved`), passes with nothing read. Antigravity is not covered: our notes have it running hooks
+for shell commands only; the installed version, 1.6.1, was not tried (issue #2155).
 
 Checks. CHECKS lists them by name. The check NAME is the file t3_text_NAME.py beside this one, with one function:
 
