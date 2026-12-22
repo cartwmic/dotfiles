@@ -86,6 +86,6 @@ sed -i.bak '/^# promise tests: start/,/^# promise tests: end/d' scripts/ci-linux
 
 - It judges one pull request at a time. A pull request that weakens a test and breaks nothing passes, and so does one that takes a promise off the list; the next one is judged by what they left. Review has to catch those edits.
 - A pull request can delete the CI step itself, because `scripts/ci-linux.sh` runs from the pull request. Review has to catch that too.
-- The merge promise runs the installed hook. Whether a harness's settings still call it is not checked here.
+- The merge promise runs the installed hook. Whether a harness's settings still call it is checked by that harness's ordinary tests. A pull request that changes the settings and rewrites those tests passes, so review has to catch it.
 - The leak promise runs the leak check's command, not the git hook installed on the work computer. That hook has its own tests, which a pull request can edit.
 - The work computer's golden file is not on the list, because honest pull requests refresh it.
