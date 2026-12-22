@@ -104,6 +104,22 @@ same(calls(commands), ['send ' + dest], 'direct send without a pre-send read');
 same(receipts().map(d => [d.outcome, d.anchor]), [['pending', 'unknown']], 'missing direct boundary');
 """)
 
+    def test_relay_appears_before_the_send(self):
+        scenario("relay-appears", r"""
+// The writer puts the complete file in place, then closes the open pipe empty. The first read sees no relay, and the next one does.
+execFileSync('mkfifo', [relay]);
+fs.writeFileSync(relay + '.new', config);
+const writer = require('node:child_process').spawn('sh', ['-c',
+  'exec > "$1" && mv -f "$1.new" "$1"', 'writer', relay]);
+try {
+  await deliverNotice('liveness', dest, 'still waiting');
+} finally {
+  writer.kill();
+}
+same(calls(commands), ['send --wait'], 'one relay send and no local thread read');
+same(receipts().map(d => [d.outcome, d.anchor, d.body]), [['sent', 'off', '']], 'settled receipt');
+""")
+
     def test_legacy_pending_relay_is_superseded_without_retry(self):
         scenario("relay-legacy", r"""
 fs.writeFileSync(relay, config);
