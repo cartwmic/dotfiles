@@ -14,6 +14,7 @@ import {
 	loadAssumptions,
 	loadConfig,
 	resolvePiDistDir,
+	unpatchedVersion,
 } from "./index.ts";
 
 const PATCH = {
@@ -280,6 +281,56 @@ test("catalogStopgap: marker present + id present ⇒ keep (our insert)", () => 
 	const r = checkPatchDrift(ASTRA, { stateDir: dir });
 	assert.equal(r.drift, false);
 	assert.equal(r.upstream, false);
+});
+
+/** Calls unpatchedVersion for a Pi `version`, with a record that holds `record` (undefined: there is no record). */
+function unpatched(version: string, record: string | undefined): string | undefined {
+	const dir = tmp();
+	try {
+		const distDir = path.join(dir, "pi/dist");
+		fs.mkdirSync(distDir, { recursive: true });
+		fs.writeFileSync(path.join(dir, "pi/package.json"), JSON.stringify({ version }));
+		const recordFile = path.join(dir, "patched-versions");
+		if (record !== undefined) fs.writeFileSync(recordFile, record);
+		return unpatchedVersion(distDir, recordFile);
+	} finally {
+		fs.rmSync(dir, { recursive: true });
+	}
+}
+
+test("unpatchedVersion: no record ⇒ undefined (quiet)", () => {
+	assert.equal(unpatched("1.11.0", undefined), undefined);
+});
+
+test("unpatchedVersion: a version on the record ⇒ undefined, on any line, with or without a last newline", () => {
+	const record = "1.10.0 alpha beta\n1.11.0 alpha beta";
+	assert.equal(unpatched("1.10.0", record), undefined);
+	assert.equal(unpatched("1.11.0", record), undefined);
+});
+
+test("unpatchedVersion: a version not on the record ⇒ that version, and versions match whole", () => {
+	assert.equal(unpatched("1.12.0", "1.10.0 alpha\n1.11.0 alpha\n"), "1.12.0");
+	assert.equal(unpatched("1.1.0", "1.1.01 alpha\n11.1.0 alpha\n1.10.0 1.1.0\n"), "1.1.0");
+});
+
+test("unpatchedVersion: a damaged record proves nothing about this Pi ⇒ that version; its whole lines still count", () => {
+	assert.equal(unpatched("1.11.0", ""), "1.11.0");
+	assert.equal(unpatched("1.11.0", "\0\0\0{not a record"), "1.11.0");
+	assert.equal(unpatched("1.11.0", "1.10.0 alpha\n1.11"), "1.11.0");
+	assert.equal(unpatched("1.10.0", "1.10.0 alpha\n1.11"), undefined);
+});
+
+test("unpatchedVersion: a record that cannot be read, or no Pi found ⇒ undefined (quiet)", () => {
+	const dir = tmp();
+	try {
+		fs.mkdirSync(path.join(dir, "dist"));
+		assert.equal(unpatchedVersion(path.join(dir, "dist"), path.join(dir, "record")), undefined, "no package.json");
+		fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ version: "1.11.0" }));
+		assert.equal(unpatchedVersion(path.join(dir, "dist"), dir), undefined, "the record is a folder");
+		assert.equal(unpatchedVersion(undefined, path.join(dir, "record")), undefined, "Pi not found");
+	} finally {
+		fs.rmSync(dir, { recursive: true });
+	}
 });
 
 /**

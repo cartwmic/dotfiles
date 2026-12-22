@@ -280,6 +280,9 @@ class SeedTests(WorkMacTestCase):
         seats = self.source / "dot_local/share/agent-harness/seats/seats.json"
         self.assertTrue(seats.is_file(), "seats.json is missing from the work-mac source")
         self.assertEqual(seats.read_bytes(), (DOTFILES / "dot_local/share/agent-harness/seats/seats.json").read_bytes())
+        # The template reads piPatchedUpdate from the source's data file. Copied here and not in prototype(): the golden records keep a digest of every
+        # file there, so each later edit of .chezmoidata.toml would need a golden refresh.
+        shutil.copy(DOTFILES / ".chezmoidata.toml", self.source)
         r = self.render('{{ includeTemplate "pi_settings_desired" . }}')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("defaultModel", json.loads(r.stdout), "pi_settings_desired did not render the seat policy's model")
