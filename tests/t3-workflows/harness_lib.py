@@ -32,6 +32,7 @@ EXPECTED_FILES = (
     "vouch.ts",
     "decision.ts",
     "land.ts",
+    "review.ts",
     "coordinator-clear.ts",
 )
 
@@ -1539,6 +1540,7 @@ const watchdogMod = loadScenarioTs(path.join(wfDir, 'watchdog.ts'));
 loadScenarioTs(path.join(wfDir, 'vouch.ts'));
 loadScenarioTs(path.join(wfDir, 'decision.ts'));
 loadScenarioTs(path.join(wfDir, 'land.ts'));
+loadScenarioTs(path.join(wfDir, 'review.ts'));
 // coordinator-clear reads its retry and poll delays when it loads (5 minutes and 5 seconds in the workflow). Zero here, so its loops run at once in the tests.
 process.env.COORDINATOR_CLEAR_RETRY_MS = '0';
 process.env.COORDINATOR_CLEAR_VERIFY_POLL_MS = '0';
