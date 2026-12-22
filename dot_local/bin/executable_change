@@ -99,7 +99,7 @@ function main() {
     }
     const record = JSON.parse(fs.readFileSync(file, "utf8"));
     const sha256 = hashIntent(record);
-    if (!record.examples && record.sha256 !== sha256) throw Error("Add examples: a few plain sentences on what the owner will be able to do");
+    if (!record.examples && record.sha256 !== sha256) throw Error('Add examples to ' + file + ': a few plain sentences on what the owner will be able to do, each one something a test can check. Sample:\n  "examples": ["You run undo and the last change is gone from every machine.", "You open the page on your phone and see today\'s runs."]');
     if (record.sha256 !== sha256) record.card = "";
     record.sha256 = sha256;
     if (rest.length) {
