@@ -38,9 +38,9 @@ CODEX = shutil.which("codex") or next(iter(sorted(glob.glob(os.path.expanduser("
 STOP_COMMAND = (ROOT / ".chezmoitemplates/codex_agent_check_stop_command").read_text()
 STOP_GROUP = {"hooks": [{"type": "command", "command": STOP_COMMAND, "timeout": 60}]}  # the personal profile's agent-check Stop group
 GATE_COMMAND = (ROOT / ".chezmoitemplates/codex_vouch_command").read_text()
-GATE_GROUP = {"matcher": "^(Bash|mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page)$", "hooks": [{"type": "command", "command": GATE_COMMAND, "timeout": 90}]}
+GATE_GROUP = {"matcher": "^(Bash|mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page)$", "hooks": [{"type": "command", "command": GATE_COMMAND, "timeout": 90, "onFailure": "block"}]}
 OWNER_GROUP = {"matcher": "^Bash$", "hooks": [{"type": "command", "command": "echo someone-elses-hook", "timeout": 5}]}
-OURS = {"matcher": "^Bash$", "hooks": [{"type": "command", "command": COMMAND, "timeout": 20}]}
+OURS = {"matcher": "^Bash$", "hooks": [{"type": "command", "command": COMMAND, "timeout": 45, "onFailure": "block"}]}
 PERSONAL_HUB = {"profile": "personal", "hub": {"enabled": True}, "t3Hub": {"enabled": False}}
 WORK = {"profile": "axon-work-computer", "hub": {"enabled": False}}
 
@@ -126,6 +126,22 @@ class HooksJson(unittest.TestCase):
             text = '{\n  "hooks": {"PreToolUse": [%s,   %s]%s}\n}\n' % (json.dumps(OWNER_GROUP), ", ".join([json.dumps(OURS)] + [json.dumps(g) for g in adapter_pre(profile)]), stop if stop_groups(profile) else "")
             with self.subTest(profile=profile):  # ours not last, odd spacing
                 self.assertEqual(modify(script, text), text)
+
+    def test_our_command_with_other_settings_is_brought_up_to_date_where_it_stands(self):
+        """A machine that has our entries with the old 20 s and no `onFailure` must get the new settings at the same index: a second entry would run the check twice."""
+        def old(group, timeout):
+            return {**group, "hooks": [{"type": "command", "command": group["hooks"][0]["command"], "timeout": timeout}]}
+        beside = {"type": "command", "command": "echo beside-ours"}
+        for profile, script in self.scripts.items():
+            guard = old(OURS, 20)
+            guard["hooks"].append(beside)
+            data = {"hooks": {"PreToolUse": [guard, OWNER_GROUP] + [old(g, 90) for g in adapter_pre(profile)], **({"Stop": stop_groups(profile)} if stop_groups(profile) else {})}}
+            for end in ("\n", ""):
+                with self.subTest(profile=profile, end=end):
+                    text = modify(script, json.dumps(data) + end)
+                    self.assertEqual(json.loads(text)["hooks"]["PreToolUse"], [{**OURS, "hooks": OURS["hooks"] + [beside]}, OWNER_GROUP] + adapter_pre(profile))
+                    self.assertEqual(text.endswith("\n"), bool(end))
+                    self.assertEqual(modify(script, text), text)
 
     def test_second_run_is_idempotent_and_the_trailing_newline_follows_the_file(self):
         for profile, script in self.scripts.items():
@@ -269,6 +285,22 @@ class Trust(unittest.TestCase):
             checked = self.trust("--check")
             self.assertEqual(checked.returncode, 0, checked.stdout)
             self.assertIn("hooks.json:pre_tool_use:0:0 trusted", checked.stdout)
+
+    def test_the_entry_with_the_new_limit_must_be_trusted_again_and_the_trust_step_does_it(self):
+        """The upgrade on a real machine: Codex trusted our entry with the old limit. The changed entry is untrusted until the trust step of the same apply runs."""
+        old = {"matcher": "^Bash$", "hooks": [{"type": "command", "command": COMMAND, "timeout": 20}]}
+        (self.home / "config.toml").write_text(modify(self.config_script, 'model = "x"\n'))
+        (self.home / "hooks.json").write_text(json.dumps({"hooks": {"PreToolUse": [old]}}))
+        self.assertEqual(self.trust().returncode, 0)
+        self.assertEqual(self.trust("--check").returncode, 0)
+        self.apply_again()
+        self.assertEqual(json.loads((self.home / "hooks.json").read_text())["hooks"]["PreToolUse"][0], OURS)
+        changed = self.trust("--check")
+        self.assertEqual(changed.returncode, 1, changed.stdout)
+        granted = self.trust()
+        self.assertEqual(granted.returncode, 0, granted.stdout + granted.stderr)
+        self.assertIn("1 trusted now", granted.stdout)
+        self.assertEqual(self.trust("--check").returncode, 0)
 
     def trust_stop(self, *args):
         shutil.copy(TRUST, self.home / "codex_trust_hooks.py")  # deployed side by side, as in ~/.local/user_scripts

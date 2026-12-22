@@ -15,6 +15,12 @@ class TamperCases(HookCase):
             with self.subTest(case=case["name"]):
                 self.check_case(case)
 
+    def test_every_harness_refuses_the_command_that_switches_the_antigravity_guards_off(self):
+        case = next(c for c in cases() if c["name"] == "refuse-antigravity-guards-off-command")
+        for harness in ("claude", "codex", "cursor", "pi", "antigravity"):
+            with self.subTest(harness=harness):
+                self.assert_refused(self.run_command(case["tool_input"]["command"], harness=harness), harness)
+
     def test_a_python_heredoc_writing_the_live_settings_is_refused(self):
         command = ('python3 - <<\'EOF\'\n'
                    'open("$HOME/.claude/settings.json", "w").write("{}")\n'

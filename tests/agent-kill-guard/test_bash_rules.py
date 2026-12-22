@@ -2297,14 +2297,21 @@ class DoorDelivery(unittest.TestCase):
                 self.assertNotIn("SECRET-VALUE", self.log.read_text())
 
     def test_the_callers_wait_longer_than_the_renderer_so_a_hang_is_logged_not_killed(self):
-        # A renderer that hangs is cut off after DOOR_TIMEOUT seconds and logged as a `door-failed` line. The hosts that run this script (Pi's extension, the Codex hook, Cursor's shell_guard) must not stop it first.
-        inner = int(re.search(r"timeout=(\d+),\s*env=dict\(self\.env, COORDINATOR_STATE_DIR", (HOOKS / "refuse_pattern_kill.py").read_text()).group(1))
-        pi = re.search(r"timeout:\s*(\d+)_(\d{3})", (ROOT / "dot_pi/private_agent/extensions/refuse-pattern-kill/index.ts").read_text())
-        codex = re.search(r"timeout:\s*(\d+)\}", (ROOT / "dot_codex/modify_hooks.json.tmpl").read_text())
-        cursor = re.search(r"timeout\s*=\s*(\d+)", (ROOT / "dot_cursor/hooks/executable_shell_guard.py").read_text())
-        for name, outer in (("Pi", int(pi.group(1)) if pi.group(2) == "000" else None), ("Codex", int(codex.group(1))), ("Cursor", int(cursor.group(1)))):
-            self.assertIsNotNone(outer, name)
-            self.assertGreater(outer, inner, "%s stops the classifier after %s s, before its %s s renderer wait" % (name, outer, inner))
+        # A renderer that hangs is cut off after DOOR_LOOKUP_S and logged as a `door-failed` line. Neither the script's own limit nor the hosts that run it (Pi's extension, the Codex hook, Cursor's shell_guard) may stop it first.
+        def seconds(path, pattern):
+            found = re.findall(pattern, path.read_text(), re.M)
+            self.assertEqual(len(found), 1, "%s: %r" % (path, found))
+            return int(found[0].replace("_", ""))
+
+        script = HOOKS / "refuse_pattern_kill.py"
+        self.assertRegex(script.read_text(), r"timeout=DOOR_LOOKUP_S,\s*env=dict\(self\.env, COORDINATOR_STATE_DIR")
+        inner = seconds(script, r"^DOOR_LOOKUP_S = (\d+)")
+        check = seconds(script, r"^DEADLINE_S = (\d+)")
+        self.assertGreater(check, inner, "the script stops itself after %s s, before its %s s renderer wait" % (check, inner))
+        for name, outer in (("Pi", seconds(ROOT / "dot_pi/private_agent/extensions/refuse-pattern-kill/index.ts", r"^export const GUARD_LIMIT_MS = ([\d_]+)") / 1000),
+                            ("Codex", seconds(ROOT / "dot_codex/modify_hooks.json.tmpl", r"command: \$cmd, timeout: (\d+)")),
+                            ("Cursor", seconds(ROOT / "dot_cursor/hooks/executable_shell_guard.py", r"^GUARD_LIMIT_S = (\d+)"))):
+            self.assertGreater(outer, check, "%s stops the classifier after %s s, before its own %s s limit" % (name, outer, check))
 
     def test_nothing_to_tell_and_a_told_refusal_write_no_failure_line(self):
         self.set_renderer("print('{}')")

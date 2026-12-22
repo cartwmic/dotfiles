@@ -502,6 +502,7 @@ python3 scripts/ci-par.py \
   tests/prior-art-clone \
   tests/agent-check \
   tests/agent-kill-guard \
+  tests/guard-deadline \
   tests/fleet-view \
   tests/session-keepalive \
   tests/kgate-split \
@@ -513,6 +514,7 @@ python3 scripts/ci-par.py \
   tests/pr-body-check \
   tests/pi-op-shim \
   tests/cursor \
+  tests/harness-parity \
   tests/leak-guard \
   tests/support \
   tests/hill-climb \
