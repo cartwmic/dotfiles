@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_gh_wrapper import CLEAN, FAKE_GH, GUARD, GUARDED, LIB, PLANTED, script_copy
+from test_gh_wrapper import CLEAN, FAKE_GH, GUARD, GUARDED, HARNESS_MARKERS, LIB, PLANTED, script_copy
 from test_leak_guard import FAKE_CLAUDE
 import sys as _sys
 from pathlib import Path as _Path

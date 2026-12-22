@@ -504,7 +504,7 @@ def parse_flags(args, group, verb):
                     else:
                         missing = i
                     break
-                if name == "help" and a[j + 1:j + 2] == "=":      # `-h=false`: read as a switch with a value, so the text is checked. gh itself shows help for any `-h` (it has no -h flag), so this is stricter than gh
+                if a[j + 1:j + 2] == "=":      # `-a=false`: gh reads a switch's value here too. For `-h=false` this is stricter than gh, which has no -h flag and shows help for any `-h`
                     flags.append((name, a[j + 2:]))
                     break
                 flags.append((name, None))
@@ -673,63 +673,56 @@ def command_name(args):
 RULE_COMMANDS = tuple(n for n in FOR_LAYERS if n not in ("api", "run watch", "pr checks"))      # the commands the work rules judge by group and verb; the rewrite layer edits the other three by args[0]
 
 
-def leading_flags(args):
-    """gh reads a flag that stands before the group at the command itself, so `gh -R x pr merge 5 --merge` and `gh --help=false pr merge 5 --merge` are `pr merge`.
-    Returns (the flag arguments, the rest of the command line) when every leading flag is one whose extent is clear (`--name=value`, `-Rvalue`, a cluster of
-    switches, `--help`, `-R x`, `--repo x`), else None: for any other flag nothing here says whether the next argument is its value or the group."""
-    i = 0
-    while i < len(args) and args[i].startswith("-"):
+def words_first(args):
+    """The call with its command words first and the flags that stood before them behind, or None when nothing here says which words are the command. gh takes the word after a flag
+    for that flag's value, unless the flag is `--name=value`, `--help`, `-Rvalue` or a cluster of switches, and it skips an empty word. So those flags are clear, `-R x` and
+    `--repo x` are too, and any other flag or an empty word before the last command word is not. `api` is one word, every other command two."""
+    words, flags, i = [], [], 0
+    while i < len(args) and len(words) < 2 and words != ["api"]:
         a = args[i]
-        if "=" in a or a == "--help" or (not a.startswith("--") and len(a) > 2):      # --help takes no value
-            i += 1
+        if a and not a.startswith("-"):
+            words.append(a)
         elif a in ("-R", "--repo") and i + 1 < len(args):
-            i += 2
+            i += 1
+            flags += [a, args[i]]
+        elif "=" in a or a == "--help" or (len(a) > 2 and not a.startswith("--")):
+            flags.append(a)
         else:
             return None
-    return args[:i], args[i:]
-
-
-def flags_then_api(args):
-    """The arguments `api` gets in `gh <flags> api ...`, the leading flags first, as gh passes them on; None for another call. gh skips the flags before the group: one
-    without `=` takes the next word with it, except `--help` and a cluster of switches."""
-    i = 0
-    while i < len(args) and args[i].startswith("-") and args[i] not in ("-", "--"):
-        a = args[i]
-        i += 1 if "=" in a or a == "--help" or (not a.startswith("--") and len(a) > 2) else 2
-    return args[:i] + args[i + 1:] if args[i:i + 1] == ["api"] else None
+        i += 1
+    return words + flags + args[i:]
 
 
 def clear_read(args):
-    """True when a call with these `gh api` arguments can only read: every flag is in the table, and it asks for help (last_help: `--help --help=false` does not), or
-    the method is GET or HEAD and there is one endpoint and no field or --input. A GraphQL call never is, unless it asks for help: gh sends it as a POST, and only its
-    query says what it does."""
-    read = parse_flags(args, "api", "")
+    """True when a call whose `api` does not come first can only read: `api` stands in it once, every flag is in the table, and it asks for help (last_help: `--help
+    --help=false` does not), or the method is GET or HEAD and there is one endpoint, not GraphQL, and no field or --input."""
+    at = args.index("api")
+    read = parse_flags(args[:at] + args[at + 1:], "api", "")
     method, endpoint, fields, inputs, _, helped, unknown, missing = read_api(read)
-    if unknown is not None or missing is not None:
+    if args.count("api") > 1 or unknown is not None or missing is not None:
         return False
     return helped or ((method or "GET").upper() in ("GET", "HEAD") and len(read[1]) == 1 and not fields and not inputs
                       and endpoint_path(endpoint).partition("?")[0].lower() not in ("graphql", "api/graphql"))
 
 
-def rule_command(args):
-    """(command name, the arguments with the group first and the leading flags after it, parsed or not) of a call whose first argument is a flag, when it is one of
-    RULE_COMMANDS: read exactly when the leading flags are clear, else guessed from the words of the call and left unparsed, so a layer refuses it. None otherwise.
-    `gh -X POST api ...` is `api`, always left unparsed: gh_rewrite edits an `api` call by position, which holds only when `api` comes first. For the same reason a
-    clear read in this form (`gh -X GET api user`) is None and not `api`: no layer edits or refuses it, and gh gets it as it was typed."""
-    api = flags_then_api(args)
-    if api is not None:
-        return None if clear_read(api) else ("api", args, False)
-    read = leading_flags(args)
-    if read:
-        lead, rest = read
-        name = command_name(rest)
-        return (name, rest[:1] + lead + rest[1:], True) if name in RULE_COMMANDS else None
+def layer_command(args):
+    """(command name, the arguments to parse, the group first, or None) of a call, as the layers judge it. One rule for whatever stands before a command word: when words_first cannot
+    tell the command, and the words of the call hold the group of one of RULE_COMMANDS and later its verb, it is that command, unparsed, and a layer refuses it.
+    An `api` that does not come first is always unparsed, or no command at all when it is a clear read: gh_rewrite and gh_budget read an `api` call by position."""
+    early = args[:1] != [] and args[0][:1] in ("", "-")      # something stands before the group
+    placed = words_first(args)
+    if placed and not (early and placed[0] == "api"):
+        name = command_name(placed)
+        return (name, placed) if not early or name in RULE_COMMANDS else ("", None)
     words = [a for a in args if not a.startswith("-")]
+    groups = words if early else args[:1]
     for name in RULE_COMMANDS:
         group, verb = name.split()
-        if group in words and verb in words[words.index(group) + 1:]:
-            return name, args, False
-    return None
+        if group in groups and verb in words[words.index(group) + 1:]:
+            return name, None
+    if early:
+        return ("api" if "api" in words and not clear_read(args) else ""), None
+    return command_name(args), args
 
 
 def lookup_alias(real, name):
@@ -1041,15 +1034,13 @@ def main(argv):
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
         import gh_classify
         import gh_layers
-        name, named, readable = command_name(args), args, True
-        if not name and args and args[0].startswith("-"):      # a flag before the group: gh reads it at the command, so a rule must see the command
-            name, named, readable = rule_command(args) or ("", args, True)
+        name, named = layer_command(args)
         name = name or "unrecognised"
         group, _, verb = name.partition(" ")
         read = group == "search" or verb in READ.get(group, ())
-        parsed = parse_flags(named[1:], *FOR_LAYERS[name]) if name in FOR_LAYERS and readable else None      # the one parse of the call's flags: the classification and the layers share it
+        parsed = parse_flags(named[1:], *FOR_LAYERS[name]) if name in FOR_LAYERS and named else None      # the one parse of the call's flags: the classification and the layers share it
         layered = layer_flags(parsed) if parsed else None
-        call = gh_layers.Call(args, gh_classify.classify(name, read, api_facts(args, parsed) if name == "api" and readable else None), budget_on=on,
+        call = gh_layers.Call(args, gh_classify.classify(name, read, api_facts(args, parsed) if name == "api" and named else None), budget_on=on,
                               parsed=layered, real=real)
         layers = gh_layers.load(gh_layers.LAYERS if on else gh_layers.ALWAYS)
     except Exception as e:      # a lib that is missing or broken must not stop gh: the layers are an optimisation, the leak-guard check is not

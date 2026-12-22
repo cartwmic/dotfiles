@@ -33,6 +33,7 @@ def _run_hook_proc(script, *args, input="", env=None, cwd=None):
     return inproc.run_script(script, *args, input=input, env=env, cwd=cwd, isolated=False)
 
 HOOKS = hooks_render.hooks_dir()  # the hooks folder as the work profile renders it: bash_rules.py is a template, and the work render holds every rule
+PERSONAL_RENDER = os.environ.get("HOOKS_RENDER_PROFILE") == "personal"  # how test_personal_render.py runs this file a second time, on the personal render
 sys.path.insert(0, str(HOOKS))
 import bash_rules  # noqa: E402
 import refuse_pattern_kill  # noqa: E402
@@ -2836,8 +2837,15 @@ class CheckMustGuard(unittest.TestCase):
     def test_the_refusal_says_what_makes_a_check_count(self):
         sentence = "A check counts only when the command it guards runs on the check's success"
         self.assertIn(sentence, self.merge("! %s && %s" % (self.BODY, self.MERGE)))
-        # an issue comment: for a new `gh pr comment` the personal render names pr-thread-reply, which runs the check itself, so there is no check to place
-        self.assertIn(sentence, self.comment("! %s && gh issue comment 5 --body-file %s" % (self.CHECK, self.F)))
+        if not PERSONAL_RENDER:      # the personal text is below
+            self.assertIn(sentence, self.comment("! %s && %s" % (self.CHECK, self.POST)))
+
+    @unittest.skipUnless(PERSONAL_RENDER, "the personal render's own text; test_personal_render.py runs this file on it")
+    def test_the_personal_refusal_names_the_reply_tool_which_runs_the_check_itself(self):
+        said = self.comment("! %s && %s" % (self.CHECK, self.POST))
+        self.assertIn("`pr-thread-reply --repo cartwmic/dotfiles --pr N --body-file F`", said)
+        self.assertNotIn("A check counts only when", said)      # there is no check to place
+        self.assertIn("A check counts only when", self.comment("! %s && gh issue comment 5 --body-file %s" % (self.CHECK, self.F)))
 
     def test_a_comment_after_a_check_that_does_not_guard_it_is_refused(self):
         for text in self.shapes(self.CHECK, "true", self.POST):

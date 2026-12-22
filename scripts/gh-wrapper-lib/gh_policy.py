@@ -329,6 +329,20 @@ def log(rule, outcome, klass, kind=None, pr=None, environ=os.environ, **more):
         pass      # a log that cannot be written never changes the call
 
 
+def log_check_failed(rule, error, klass=None):
+    """The line of a header check that did not run (gh_comment.py and gh_layers.py). The reason is the exception's type: its message could hold a piece of the text."""
+    try:
+        from gh_agent_header import marked
+        marker = marked()
+    except Exception:
+        marker = None      # the header file is what broke, so nothing says which names are markers
+    log(rule, "failed", klass, reason=type(error).__name__, marker=marker)
+
+
+# Why the wrapper could not parse a call (call.parsed is None) and what to do about it. gh_comment_check.py says the same.
+UNREADABLE = "the command words do not come first, or a flag is not in the wrapper's table"
+WORDS_FIRST = "Put `%s` right after `gh` and the flags after it, and use the long flags `gh %s --help` lists"
+
 RULE_OF = {"pr create": "issue-first", "pr new": "issue-first", "pr merge": "squash-only", "issue create": "issue-form", "issue new": "issue-form", "issue close": "close-rule"}
 
 
@@ -338,8 +352,7 @@ def before(call):
         return
     if call.parsed is None:
         log(rule, "refused", call.klass)
-        raise Stop(REFUSED, "gh-wrapper: refused `gh %s`: a flag of this call is not in the wrapper's table, so whether it follows the rules cannot be told. "
-                            "Use the long flags `gh %s --help` lists." % (call.klass, call.klass))
+        raise Stop(REFUSED, "gh-wrapper: refused `gh %s`: %s, so whether it follows the rules cannot be told. %s." % (call.klass, UNREADABLE, WORDS_FIRST % (call.klass, call.klass)))
     flags, positionals = call.parsed
     if any(n == "help" for n, _ in flags):
         return      # a help request changes nothing

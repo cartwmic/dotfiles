@@ -73,7 +73,7 @@ def comment_check_lost(error):
         import gh_policy
         if not gh_policy.enabled():
             return False
-        gh_policy.log("agent-header", "failed", None, reason=type(error).__name__, marker=None)
+        gh_policy.log_check_failed("agent-header", error)
         return True
     except Exception:
         return False

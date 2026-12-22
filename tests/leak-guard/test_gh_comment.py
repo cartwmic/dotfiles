@@ -265,6 +265,48 @@ class FlagBeforeApi(Comments):
                 self.passed(self.run_gh(*args), args)
 
 
+class CommandWords(Comments):
+    """What stands before a command word decides which word gh takes for the command. A call whose command cannot be told is refused when its words name a covered one."""
+    UNTOLD = (("pr comment", ["pr", "--body", "ready", "comment", "5"]), ("issue comment", ["issue", "--body", "list", "comment", "5"]), ("pr comment", ["pr", "", "comment", "--body", BARE]),
+              ("pr comment", ["pr", "-", "comment", "--body", BARE]), ("pr review", ["pr", "-b", "view", "review", "5", "--comment"]), ("pr comment", ["--body", "ready", "pr", "comment", "5"]),
+              ("issue reopen", ["--comment", "list", "issue", "-c", "view", "reopen", "5"]))
+
+    def test_a_covered_command_that_cannot_be_told_is_refused_and_logged(self):
+        for command, args in self.UNTOLD:
+            with self.subTest(args):
+                self.refused(self.run_gh(*args), "the command words do not come first", "Put `%s` right after `gh` and the flags after it" % command)
+                self.assertEqual(self.last(), ("agent-header", "refused", "unreadable-call", True))
+                self.passed(self.run_gh(*args, env={}), args)
+                self.assertEqual(self.last(), ("agent-header", "allowed", "no-marker", False))
+        self.refused(self.run_gh("", "pr", "comment", "--body", BARE), "Put `pr comment` right after `gh`")      # gh skips an empty word before the group too
+
+    def test_a_work_rule_judges_the_same_calls(self):
+        for args in (["pr", "--body", "ready", "merge", "5", "--merge"], ["pr", "", "merge", "--merge"], ["", "pr", "merge", "--merge"]):
+            with self.subTest(args):
+                self.refused(self.run_gh(*args, env={}), "whether it follows the rules cannot be told", "Put `pr merge` right after `gh`")
+
+    def test_a_command_that_can_be_told_passes_whatever_words_its_values_hold(self):
+        for args in (["pr", "-R", "o/r", "view", "5"], ["-R", "o/r", "pr", "view", "5"], ["-R", "o/r", "pr", "list", "--search", "comment"], ["pr", "list", "--search", "comment"],
+                     ["issue", "-R", "o/r", "list", "-S", "comment"], ["pr", "view", "5", "--json", "comments"], ["pr", "--help", "comment", "5"], ["search", "--limit", "5", "prs", "pr", "comment"]):
+            with self.subTest(args):
+                self.passed(self.run_gh(*args), args)
+        self.assertEqual(self.policy_log(), [])
+        for args in (["pr", "-R", "o/r", "comment", "5"], ["-R", "o/r", "pr", "--repo=o/r", "comment", "5"], ["pr", "--help=false", "comment", "5"]):
+            with self.subTest(args):
+                self.passed(self.run_gh(*args, "--body", GOOD), [*args, "--body", GOOD])
+                self.refused(self.run_gh(*args, "--body", BARE), "does not start with the agent-written header")
+
+    def test_a_short_switch_takes_a_value_as_its_long_form_does(self):
+        for args in (["pr", "review", "5", "-a=true"], ["pr", "review", "5", "--approve=true"], ["api", "-i=true", "user"], ["pr", "comment", "5", "-w=false", "--body", GOOD]):
+            with self.subTest(args):
+                self.passed(self.run_gh(*args), args)
+        said = [self.run_gh("pr", "review", "5", flag) for flag in ("-a=false", "--approve=false")]
+        for done in said:
+            self.refused(done, "it has no text")
+        self.assertEqual(said[0].stderr, said[1].stderr)
+        self.refused(self.run_gh("pr", "comment", "5", "-w=true", "--body", GOOD), "typed in an editor or the browser")
+
+
 class GraphQL(Comments):
     def graphql(self, query, *more):
         return ["api", "graphql", "-f", "query=" + query, *more]
@@ -352,6 +394,17 @@ class GraphQL(Comments):
         self.refused(self.run_gh(*self.graphql(query)))
         self.refused(self.run_gh(*self.graphql("query Q($a: [ID!] = [1]) { viewer { login } } " + mutation("addComment", 'body: "bare"'))))
 
+    def test_a_query_next_to_a_comment_mutation_is_refused_and_told_to_go_in_its_own_call(self):
+        read, says = "query Read { viewer { login } } ", "send the query in its own call, without the mutation"
+        for document in (read + mutation("addComment", 'body: "bare"'), mutation("addComment", 'body: "bare"') + " { viewer { login } }",
+                         read + "mutation Write($i: AddCommentInput!) { addComment(input: $i) { clientMutationId } }"):
+            with self.subTest(document):
+                self.refused(self.run_gh(*self.graphql(document, "-f", "operationName=Read")), says)
+        self.assertNotIn(says, self.run_gh(*self.graphql(mutation("addComment", 'body: "bare"'))).stderr)
+        for args in (self.graphql(read), self.graphql(read + mutation("addComment", "body: $b"), "-f", "b=" + GOOD)):
+            with self.subTest(args):
+                self.passed(self.run_gh(*args), args)
+
     def test_the_mutation_reader_agrees_with_the_bash_hooks(self):
         """gh_surface.mutation_fields reads the same documents for the Bash hook. Two readers, since each is installed without the other, so one table holds them together."""
         sys.path.insert(0, str(ROOT / "dot_local/share/agent-harness/hooks"))
@@ -438,7 +491,8 @@ class Faults(Comments):
                     self.assertEqual(len(warned), 1, warned)
                     self.assertRegex(warned[0], r"^gh-wrapper: layer gh_comment failed \(%s: .*\); the call goes on$" % error)
                     new = self.policy_log()[before:]
-                    self.assertEqual([(r["rule"], r["outcome"], r["reason"]) for r in new], [("agent-header", "failed", error)])
+                    self.assertEqual([(r["rule"], r["outcome"], r["reason"], r["marker"]) for r in new],
+                                     [("agent-header", "failed", error, None if what == "a missing header file" else True)])
                     self.assertNotIn("SECRETWORD", json.dumps(new))
             restore()
 

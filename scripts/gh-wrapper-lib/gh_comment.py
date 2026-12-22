@@ -20,15 +20,5 @@ def before(call):
     except Stop:
         raise
     except Exception as e:
-        failed(e, call.klass)
+        gh_policy.log_check_failed(RULE, e, call.klass)
         raise      # the seam prints the one warning line and lets the call go
-
-
-def failed(error, klass=None):
-    """The policy.jsonl line of a check that did not run. The reason is the exception's type: its message could hold a piece of the text."""
-    try:
-        from gh_agent_header import marked
-        marker = marked()
-    except Exception:
-        marker = None      # the header file is what broke, so nothing says which names are markers
-    gh_policy.log(RULE, "failed", klass, reason=type(error).__name__, marker=marker)

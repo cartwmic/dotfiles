@@ -21,6 +21,7 @@ import gh_policy
 from gh_layers import Stop
 from gh_rewrite import TRUE_VALUES
 
+NO_HEADER = "its text does not start with the agent-written header"
 Ruling = namedtuple("Ruling", "outcome reason sentence kind")      # sentence and kind: None unless refused
 
 
@@ -236,6 +237,7 @@ class Reader:
 
     def __init__(self, query):
         self.tokens, self.at = tokens(query), 0
+        self.reads = False      # whether mutation_fields passed a query
 
     def peek(self):
         return self.tokens[self.at][1] if self.at < len(self.tokens) and self.tokens[self.at][0] in ("mark", "word") else None
@@ -273,6 +275,7 @@ class Reader:
                     self.skip_group()
                 else:
                     self.take()
+            self.reads = self.reads or word in ("query", "{")
             if word != "mutation":
                 self.skip_group()
                 continue
@@ -380,13 +383,22 @@ def graphql_posts(method, flags, endpoint):
                       "Give the query and its variables all as fields, or all in one --input file")
     variables = sent[0][1] if isinstance(sent[0][1], dict) else {}
     try:
-        fields = Reader(texts[0]).mutation_fields()
+        reader = Reader(texts[0])
+        fields = reader.mutation_fields()
     except ValueError:
         raise no_call("the GraphQL operation cannot be told from its query text. Name each mutation as a plain field, without a fragment, and each argument once")
     found = []
-    for name, arguments in fields:
-        if name in MUTATIONS:
-            found += mutation_posts(MUTATIONS[name], filled(arguments, variables).get("input", UNKNOWN))
+    try:
+        for name, arguments in fields:
+            if name in MUTATIONS:
+                found += mutation_posts(MUTATIONS[name], filled(arguments, variables).get("input", UNKNOWN))
+        headless = next((kind for kind, text in found if not gh_agent_header.starts_with_header(text)), None)
+        if reader.reads and headless:
+            raise Unreadable(headless, "no-header", NO_HEADER)
+    except Unreadable as e:
+        if reader.reads:      # which of the two runs is not decided here (`operationName`, or GitHub's own answer), so the comment counts
+            e.sentence += ". The document holds a query and also a comment mutation, and such a document is refused: to read, send the query in its own call, without the mutation"
+        raise
     return found
 
 
@@ -420,8 +432,8 @@ def posts(call):
         return []
     if call.parsed is None:
         if api:
-            raise no_call("its method and path cannot be told. Put `api` right after `gh`, and use the flags `gh api --help` lists")
-        raise Unreadable(COMMANDS[call.klass][0], "unreadable-call", "a flag of this call is not in the wrapper's table, so its text cannot be told. Use the long flags `gh %s --help` lists" % call.klass)
+            raise no_call("its method and path cannot be told. " + gh_policy.WORDS_FIRST % ("api", "api"))
+        raise Unreadable(COMMANDS[call.klass][0], "unreadable-call", "%s, so its text cannot be told. %s" % (gh_policy.UNREADABLE, gh_policy.WORDS_FIRST % (call.klass, call.klass)))
     if any(name == "help" for name, _ in call.parsed[0]):
         return []
     if api:
@@ -439,7 +451,7 @@ def judge(call, marker):
         bare = next((kind for kind, text in found if not gh_agent_header.starts_with_header(text)), None)
         if bare is None:
             return Ruling("allowed", "header", None, None)
-        ruling = Ruling("refused", "no-header", "its text does not start with the agent-written header", bare)
+        ruling = Ruling("refused", "no-header", NO_HEADER, bare)
     except Unreadable as e:
         ruling = Ruling("refused", e.reason, e.sentence, e.kind)
     return ruling if marker else Ruling("allowed", "no-marker", None, None)
