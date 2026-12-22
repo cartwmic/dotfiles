@@ -7,6 +7,7 @@ Run: python3 tests/running-a-design-trial/test_check_design.py
 """
 import support  # first: keeps the run out of the real logs
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 from test_shoot import setup
 from real_path import real_path  # tests/support is on sys.path once support is imported above
@@ -75,8 +76,47 @@ VALID_WHEN_RUN = {
     "a paint worklet": "<script>if (window.CSS && CSS.paintWorklet) CSS.paintWorklet.addModule(URL.createObjectURL(new Blob(['registerPaint(\"x\", class { paint() {} })'], {type: 'text/javascript'})));</script>",
 }
 
+# A load that only one view asks for: (page, the sizes whose run must fail it). A script asks, so the structure check passes the page.
+LOADS_IN_ONE_VIEW = {
+    "only in a narrow window": ("<script>if (innerWidth < 500) fetch('https://narrow.invalid/x').catch(function(){});</script>", ["390x844"]),
+    "only in a wide window": ("<script>if (innerWidth > 500) fetch('https://wide.invalid/x').catch(function(){});</script>", ["1000x900"]),
+    "only in light": ("<script>if (matchMedia('(prefers-color-scheme: light)').matches) fetch('https://light.invalid/x').catch(function(){});</script>", ["390x844", "1000x900"]),
+    "only in dark": ("<script>if (matchMedia('(prefers-color-scheme: dark)').matches) fetch('https://dark.invalid/x').catch(function(){});</script>", ["390x844", "1000x900"]),
+}
+SIZES = ["390x844", "1000x900"]   # the checker's own default sizes, one browser run each
+
+
+def views(calls):
+    """Each (width, height, colour scheme) a stand-in browser opened a page in, in order."""
+    metrics = [(c["params"]["width"], c["params"]["height"]) for c in calls if c.get("method") == "Emulation.setDeviceMetricsOverride"]
+    schemes = [c["params"]["features"][0]["value"] for c in calls if c.get("method") == "Emulation.setEmulatedMedia"]
+    return [(*size, scheme) for size, scheme in zip(metrics, schemes, strict=True)]
+
 
 class CheckDesignTest(unittest.TestCase):
+    def open_in_every_size(self, bodies):
+        """Open every page in a real browser, one check_design.py run per size, all at the same time: most of a run is waiting, so a size costs little beside another.
+        Each run opens every page, in light and in dark. Returns ({name: path}, {size: {path: verdict line}})."""
+        folder = support.scratch_dir()
+        paths = {}
+        for n, (name, body) in enumerate(bodies.items()):
+            paths[name] = folder / f"page-{n}.html"
+            paths[name].write_text(page(body), encoding="utf-8")
+
+        def one(size):
+            r = support.run("check_design.py", *paths.values(), "--size", size, "--idle-ms", "150", env={"HOME": support.REAL_HOME}, fresh=True)
+            return {line.split()[1]: line for line in r.stdout.splitlines() if line.startswith(("PASS", "FAIL", "UNCHECKED"))}
+
+        with ThreadPoolExecutor(len(SIZES)) as pool:
+            runs = dict(zip(SIZES, pool.map(one, SIZES)))
+        for size, lines in runs.items():
+            self.assertEqual(sorted(lines), sorted(map(str, paths.values())), f"the {size} run must give every page a verdict")
+        return paths, runs
+
+    def sizes_without(self, verdict, path, runs):
+        """The sizes whose run gave this page another verdict."""
+        return [size for size, lines in runs.items() if not lines[str(path)].startswith(verdict)]
+
     def write(self, html, name="design.html"):
         folder = support.scratch_dir()
         path = folder / name
@@ -230,24 +270,31 @@ class CheckDesignTest(unittest.TestCase):
 
     @real_path
     def test_with_a_real_browser_every_load_found_in_review_fails_and_every_valid_page_passes(self):
-        real = {"HOME": support.REAL_HOME}
         support.require_browser(self)
-        folder = support.scratch_dir()
-        loads, valid = {}, {}
-        for n, (name, body) in enumerate(RUNS_AND_LOADS.items()):
-            loads[name] = folder / f"load-{n}.html"
-            loads[name].write_text(page(body), encoding="utf-8")
-        for n, (name, body) in enumerate(VALID_WHEN_RUN.items()):
-            valid[name] = folder / f"valid-{n}.html"
-            valid[name].write_text(page(body), encoding="utf-8")
-        r = support.run("check_design.py", *loads.values(), *valid.values(), "--idle-ms", "150", env=real)
-        lines = {line.split()[1]: line for line in r.stdout.splitlines() if line.startswith(("PASS", "FAIL", "UNCHECKED"))}
-        for name, path in loads.items():
+        paths, runs = self.open_in_every_size({**RUNS_AND_LOADS, **VALID_WHEN_RUN})
+        for name in RUNS_AND_LOADS:
             with self.subTest(f"fails: {name}"):
-                self.assertTrue(lines[str(path)].startswith("FAIL"), lines[str(path)])
-        for name, path in valid.items():
+                self.assertEqual(self.sizes_without("FAIL", paths[name], runs), [], runs)
+        for name in VALID_WHEN_RUN:
             with self.subTest(f"passes: {name}"):
-                self.assertTrue(lines[str(path)].startswith("PASS"), lines[str(path)])
+                self.assertEqual(self.sizes_without("PASS", paths[name], runs), [], runs)
+
+    @real_path
+    def test_with_a_real_browser_a_load_in_only_one_view_fails_the_page_in_the_runs_that_open_that_view(self):
+        support.require_browser(self)
+        paths, runs = self.open_in_every_size({name: body for name, (body, _) in LOADS_IN_ONE_VIEW.items()})
+        for name, (_, sizes) in LOADS_IN_ONE_VIEW.items():
+            with self.subTest(name):
+                self.assertEqual(self.sizes_without("PASS", paths[name], runs), sizes, runs)
+
+    def test_the_runs_by_size_open_the_views_a_run_with_no_size_opens(self):
+        opened = []
+        for sizes in ([], *(["--size", size] for size in SIZES)):
+            _, _, browser, env, calls = setup()
+            r = support.run("check_design.py", self.write(page()), "--browser", browser, *sizes, env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            opened.append(views(support.fake_calls(calls)))
+        self.assertEqual(opened[1] + opened[2], opened[0])
 
     @real_path
     def test_with_a_real_browser_a_folder_with_a_hash_and_a_question_mark_in_its_name_is_still_read(self):

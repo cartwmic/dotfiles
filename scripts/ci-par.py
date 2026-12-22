@@ -261,6 +261,11 @@ def counts(output):
     return int(ran[-1]), int(skipped.group(1)) if skipped else 0
 
 
+def ids_run(output):
+    """The test ids `python3 -m unittest -v` names in its output, in order: `test_a (module.Class.test_a) ... ok`, or the docstring on the next line."""
+    return [tid for _, tid in re.findall(r"^(\w+) \(((?:\w+\.)+\1)\)", output, re.M)]
+
+
 SHARD_DIR = "tests/t3-workflows"
 SHARD_CRASH_JOB = "tests/t3-workflows:test_t3_workflows_gate_and_watchdog.py#crash"
 CRASH_ID = "test_t3_workflows_gate_and_watchdog.T3WorkflowsTests.test_watchdog_is_crash_aware_logs_every_scan_first_and_triages_only_on_candidates"
@@ -451,6 +456,7 @@ def run_workflow_shard(n, emit=print):
         problem = _change_record_problem(r, assigned[name])
         if problem:
             raise ShardFail(f"{name}: failed or unexpected test outcomes ({problem}).\n{r['out']}")
+        emit(f"ids run {name}: {' '.join(assigned[name])}")
     emit(f"workflow shard {n}/2: {sum(map(len, assigned.values()))} of {len(discovered)} ids verified")
 
 
@@ -838,7 +844,9 @@ def _run_pool(args, change):
     print("suite counts (ran, skipped):")
     for key in sorted(totals):
         print(f"  {key}: {totals[key][0]} ran, {totals[key][1]} skipped")
-    if not change:   # full mode: the identity of each skip that a job's event record reports (a job with no record shows only its count above)
+    if not change:   # full mode: every id run, so the lists of two runs can be compared (`grep "ids run"` over a run's Linux logs), then the identity of each skip that a job's event record reports (a job with no record shows only its count above)
+        for name, _, output, _, _ in results:
+            print(f"ids run {name}: {' '.join(ids_run(output))}")
         for spec in sorted(events_by_spec):
             for tid, outcome in events_by_spec[spec]:
                 if outcome == "skip":
