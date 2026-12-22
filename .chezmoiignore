@@ -22,13 +22,10 @@
 .pi/agent/extensions/lead-turn-end/*.test.*
 .local/share/agent-harness/hooks/__pycache__
 .local/share/agent-harness/hooks/__pycache__/**
-.pi/agent/extensions/anthropic-stall-retry/*.test.*
 .pi/agent/extensions/axon-playbook/*.test.*
 .pi/agent/extensions/agent-check/*.test.*
 .pi/agent/extensions/browse-only/*.test.*
 .pi/agent/extensions/shartifact-vouch/*.test.*
-# Source-only instructions for work in the standing-reminder extension tree.
-.pi/agent/extensions/standing-reminder/AGENTS.md
 .local/share/passage-review/__pycache__
 .local/share/passage-review/__pycache__/**
 # Python bytecode caches that tests and the CLIs leave inside the source packages: never deployed, never prompted on at apply.
@@ -127,8 +124,7 @@ utils.sh
 20_apply_harness_config.sh
 21_link_skills_and_refresh_seat_files.sh
 90_codex_hook_trust.sh
-99_report_pi_patch_failures.sh
-30_apply_pi_patches.sh
+99_remove_pi_patches.sh
 40_apply_zellij_permissions.sh
 60_configure_rustdesk.sh
 {{- end }}
@@ -642,9 +638,6 @@ Library/Preferences/pnpm/**
 # The pi launcher wrapper reads the work-glm key once into the environment (docs/profiles.md); work only. Elsewhere
 # ~/.local/bin/pi stays pi's own installer symlink.
 .local/bin/pi
-# Anthropic stalls are only seen on the work profile.
-.pi/agent/extensions/anthropic-stall-retry
-.pi/agent/extensions/anthropic-stall-retry/**
 # leak-guard (git hooks that ask whether a change leaks work details) is for the work machine only (docs/leak-guard.md).
 .local/bin/leak-guard
 # The Axon playbook is Axon's private material (docs/profiles.md).

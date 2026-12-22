@@ -203,11 +203,9 @@ Gates live in the repo-root `.chezmoiignore`:
 | [system-one](./system-one/README.md) (docs only) | `personal` and `axon-work-computer` |
 | [openrouter-gate](./openrouter-gate/README.md) | `personal` only |
 | [claude-compat-guard](./claude-compat-guard/README.md) | `personal` only |
-| [anthropic-stall-retry](./anthropic-stall-retry/README.md) | `axon-work-computer` only |
 | [axon-playbook](./axon-playbook/README.md) | `axon-work-computer` only |
 | [auto session name](#auto-session-name) (package in settings) | `personal` only |
 | shartifact-vouch (runs the artifact gate on tool calls) | `personal` only |
-| [standing-reminder](./standing-reminder/README.md) | `personal` and `axon-work-computer`; Termux skips `.pi` |
 | [learnings-monitor](./learnings-monitor/README.md) | `personal` and `axon-work-computer`; Termux skips `.pi` |
 | [system-one](./system-one/README.md) (docs; package in settings) | `personal` and `axon-work-computer`; Termux skips `.pi` |
 | [winnow-local](./winnow-local/README.md) | `personal` and `axon-work-computer`; Termux skips `.pi` |
@@ -222,7 +220,6 @@ Do not deploy personal/homelab-only extensions onto `axon-work-computer`.
 
 READMEs already in this tree:
 
-- [anthropic-stall-retry](./anthropic-stall-retry/README.md)
 - [auto-compact](./auto-compact/README.md)
 - [axon-playbook](./axon-playbook/README.md)
 - [bash-default-timeout](./bash-default-timeout/README.md)
@@ -230,7 +227,6 @@ READMEs already in this tree:
 - [coordinator-helper-gate](./coordinator-helper-gate/README.md)
 - [hindsight](./hindsight/README.md)
 - [openrouter-gate](./openrouter-gate/README.md)
-- [pi-patch-guard](./pi-patch-guard/README.md)
 - [refuse-pattern-kill](./refuse-pattern-kill/README.md)
 - [catalog-overlay-nudge](./catalog-overlay-nudge/README.md)
 - [goal](./goal/README.md)
@@ -240,7 +236,6 @@ READMEs already in this tree:
 - [subagent](./subagent/README.md)
 - [passage-review](./passage-review/README.md)
 - [web-search](./web-search/README.md)
-- [standing-reminder](./standing-reminder/README.md)
 - [system-one](./system-one/README.md)
 - [winnow-local](./winnow-local/README.md) (local Winnow server: setup and launch)
 
@@ -254,16 +249,14 @@ From this directory, run tests of an extension that already has them. Prefer
 runtime:
 
 ```sh
-cd ./pi-patch-guard && node --test
+cd ./hindsight && node --test
 ```
 
-Other in-tree suites today: `anthropic-stall-retry/index.test.ts`, `auto-compact/index.test.ts`, `axon-playbook/index.test.ts`,
+Other in-tree suites today: `auto-compact/index.test.ts`, `axon-playbook/index.test.ts`,
 `shartifact-vouch/index.test.ts` (`node --test`; a stub adapter, plus the real one from this tree), `browse-only/index.test.ts` (the Pi adapter of the shared browse-only hook; needs `dot_local/share/agent-harness/hooks/browse_only_hook.py` from the same tree),
 `goal/helpers.test.ts`, `hindsight/index.test.ts`, `inspect-prompt/index.test.ts`,
 `openrouter-gate/index.test.ts`, `coordinator-helper-gate/index.test.ts` (run with `node --experimental-strip-types --disable-warning=ExperimentalWarning --test`),
 `web-search/config.test.ts`, `web-search/codex.test.ts`, and
 `learnings-monitor/` (`node --test`).
 `catalog-overlay-nudge` and `subagent` do not have tests yet. `passage-review`
-and `standing-reminder` have `index.test.ts`. The standing
-reminder also has an isolated real-Pi journey and a separate capped live cache
-proof; see its [README](./standing-reminder/README.md).
+has `index.test.ts`.

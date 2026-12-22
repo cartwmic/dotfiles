@@ -387,25 +387,6 @@ is no runtime fail-closed guard. See the
 for configuration, review, promotion, and scripted-backend proofs. Termux
 does not deploy the extension.
 
-## Standing reminder in Pi
-
-On desktop profiles, `/reminder` edits one current reminder for the saved Pi
-session. Successful editor close activates it; canceled or failed edits leave
-the prior value unchanged. Each operator message receives the value current
-when Pi processes it, including queued steering. `/tree` keeps the session's
-current value; `/fork` and `/clone` copy it into independent sessions. Selected
-completed `ask_user_question` results refresh it by default; saved edits or clears
-affect the next normal agent request. Unchanged ordinary tool continuations and
-unselected extension-generated messages do not independently refresh it. No
-control forces a request; transcript/history, private storage, session lifecycle,
-and editor handoff rules remain unchanged.
-
-The extension needs the source-managed input-origin runtime patch. Apply both
-only after approval, then restart Pi. Its isolated proof currently pins Pi
-0.99.2; rerun it after checking patch anchors on upgrades. See the
-[extension guide](./dot_pi/private_agent/extensions/standing-reminder/README.md)
-and [proof commands](./tests/standing-reminder/README.md). Termux excludes Pi.
-
 ## System One in Pi
 
 The `personal` and `axon-work-computer` profiles include
@@ -708,7 +689,7 @@ Desktop tool installation runs through the profile-gated mise bootstrap after `c
 
 Edit **source** in this repository (or via `chezmoi edit` on a destination
 path). Apply to materialize `$HOME`. Onchange scripts re-run when their
-inputs change (mise bootstrap, harness apply, Pi patches, RustDesk, and so on).
+inputs change (mise bootstrap, harness apply, RustDesk, and so on).
 
 ```bash
 # Edit config files
@@ -906,7 +887,7 @@ Component READMEs cover setup and use:
 - [QMD search](./docs/qmd.md)
 - [passage-review](./dot_local/share/passage-review/README.md) and its [Pi `/review` entry point](./dot_pi/private_agent/extensions/passage-review/README.md)
 - [Pi extensions](./dot_pi/private_agent/extensions/README.md.tmpl) (index for the other extension guides)
-- [Harness skills and MCP](./dot_local/share/agent-harness/README.md.tmpl), [Pi patches](./dot_local/share/pi-patches/README.md), [Neovim](./dot_config/nvim/README.md), and [Zellij](./dot_config/zellij/README.md)
+- [Harness skills and MCP](./dot_local/share/agent-harness/README.md.tmpl), [Neovim](./dot_config/nvim/README.md), and [Zellij](./dot_config/zellij/README.md)
 - [docs/ index](./docs/README.md) (every doc in `docs/`, with a status column)
 
 ## Validation
