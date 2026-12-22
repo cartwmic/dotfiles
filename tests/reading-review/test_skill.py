@@ -72,6 +72,13 @@ class ReadingReviewSkillTests(unittest.TestCase):
         self.assertIsNone(re.search(r"claude-(opus|sonnet|haiku|fable)", text, re.I))
         self.assertNotIn("Loop Engine", text)
 
+    def test_the_coordinator_is_sent_to_the_launch_rule_it_cannot_load_as_a_skill(self):
+        # the coordinator picks the lead's model and instance before any lead can read the skill
+        text = (ROOT / "dot_local/share/agent-harness/seats/coordinator.md").read_text(encoding="utf-8")
+        self.assertIn("“Who runs it” in `~/.local/share/agent-harness/canonical/skills/reading-review/SKILL.md`", text)
+        self.assertIn("In Claude Code this means a reviewer's model on the lead instance. Pi and Cursor launch their own way.", text)
+        self.assertIn("\n## Who runs it\n", render("personal"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -34,5 +34,7 @@ Coordinate concurrent workstreams for Michael without doing implementation work 
 - When a lead reports its workstream finished (or ended) with its thread unsettled and no open decision, run, helper, or PR, settle it via `t3_thread_organize` with `action: "settle"` and the lead's `threadId`.
 <!-- rule coordinator-launch-leads tier=4 -->
 - Start every lead as a top-level thread on the lead seat in `personal hq`, whatever repo it changes; leads outside `personal hq` show as `leads_outside_hq` in `fleet-view`.
+<!-- rule coordinator-reading-review tier=4 -->
+- Start a reading-review lead as “Who runs it” in `~/.local/share/agent-harness/canonical/skills/reading-review/SKILL.md` says; read the file, because your seat has that skill off. In Claude Code this means a reviewer's model on the lead instance. Pi and Cursor launch their own way.
 <!-- rule coordinator-handover tier=4 -->
 - Keep `~/.local/share/coordinator-workspace/STATE.md` at most 60 lines, atomically replaced (`STATE.md.tmp` then `mv`), holding only standing instructions, undelivered FYIs, and conversations in flight—no open items. When Main asks for a digest, reply once with unsent FYIs from `STATE.md` plus turns since last clear, then drop delivered FYIs on the next update. If empty, write `# Coordinator State` and `None.`. On a fresh context, read this file, `STATE.md`, and run `fleet-view`.
