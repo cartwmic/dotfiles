@@ -240,6 +240,15 @@ class Refusal(Scratch):
         self.assertEqual([role for role, _ in named], ["author", "committer"], row)
         self.assertLessEqual({sha for _, sha in named}, {older[:8], self.head(repo)[:8]}, row)
 
+    def test_every_address_refused_before_the_no_dot_rule_is_still_refused(self):
+        repo = self.work_repo("work", "Real Person", REAL_EMAIL)
+        old = ["t@e.x", "t@t", "a@example.com", "b@example.org", "c@example.net", "d@host.invalid"]
+        for n, email in enumerate(old):
+            self.commit_file(repo, f"old{n}", email)
+        r = self.run_guard(repo, self.head(repo))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(sorted(re.findall(r"author email is a placeholder \((.*)\)", r.stderr)), sorted(old))
+
     def test_localhost_and_github_noreply_addresses_pass(self):
         for n, email in enumerate(("dotfiles-apply-tests@localhost", "12345+someone@users.noreply.github.com")):
             with self.subTest(email):
@@ -309,7 +318,7 @@ class Refusal(Scratch):
     def test_a_rebase_of_no_dot_commits_is_refused_until_the_printed_repair_command_runs(self):
         repo = self.branch_with_pushed_no_dot_commits()
         env = self.identity_env("Real Person", REAL_EMAIL)
-        # An empty commit too: a plain amend stops on one, and the printed command must not.
+        # An empty commit too: the printed command must fix it and keep it.
         empty = self.git("commit", "-q", "--allow-empty", "-m", "empty old3", cwd=repo, env=self.identity_env("Real Person", NO_DOT_EMAIL))
         self.assertEqual(empty.returncode, 0, empty.stderr)
         rebase = self.git("rebase", "-q", "origin/main", cwd=repo, env=env)
@@ -551,7 +560,7 @@ class RealPush(Scratch):
         self.assertEqual(re.findall(r"commit (\w+): author email is a placeholder", refused.stderr), [old[:8]], refused.stderr)
         self.assertLess(refused.stderr.index("change nothing: fetch, then push again"), refused.stderr.index("filter-branch"))
         (command,) = [line.strip() for line in refused.stderr.splitlines() if line.strip().startswith("git fetch ")]
-        fetched = subprocess.run(["sh", "-c", command.replace("URL", str(bare))], cwd=repo, env=self.env, capture_output=True, text=True, timeout=60)
+        fetched = subprocess.run(["sh", "-c", command], cwd=repo, env=self.env, capture_output=True, text=True, timeout=60)
         self.assertEqual(fetched.returncode, 0, fetched.stderr)
         r = push()
         self.assertEqual((r.returncode, r.stderr), (0, ""))
