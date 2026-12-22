@@ -2,7 +2,7 @@
 or the NAS login. This tests shapes, never values (this repo is public, so no value may sit in a test either); every shape has a built-in negative control.
 
 Scope: the stack's source files, its four units, the load script, the gate template, the docs, and the `.chezmoiignore` block.
-Left out of the classes of dot_local/share/agent-harness/public-text-classes.json on purpose:
+Left out of the classes of dot_local/share/agent-harness/public-text-classes.json.tmpl on purpose:
   - `session folder` matches `.local/share/coordinator`, which the backup legitimately names (it backs that folder up);
   - `ledger or rule id` is for commit and PR text, not files.
 It also checks every line of ~/.config/public-text-check/terms against the files when that file exists (never prints a term; skipped otherwise: a bonus, not the proof).
@@ -10,11 +10,15 @@ Run: python3 -m unittest discover -s tests/mac-backup
 """
 import json
 import re
+import sys
 import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-CLASSES = {c["name"]: re.compile(c["pattern"], re.M) for c in json.loads((REPO / "dot_local/share/agent-harness/public-text-classes.json").read_text())["classes"]}
+sys.path.insert(0, str(REPO / "tests/support"))
+import public_text_table  # noqa: E402
+
+CLASSES = {c["name"]: re.compile(c["pattern"], re.M) for c in json.loads(public_text_table.render())["classes"]}
 USED = ("home path", "private address", "internal host name", "email address or secret reference")
 SHAPES = {
     "ipv4 address": re.compile(r"\b(?!127\.0\.0\.1\b|0\.0\.0\.0\b)(?:\d{1,3}\.){3}\d{1,3}\b"),
