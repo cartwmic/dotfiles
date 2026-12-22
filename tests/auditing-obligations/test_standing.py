@@ -460,6 +460,36 @@ class T(unittest.TestCase):
         self.started("t-owner", "claudeAgent", "My own question", payload={"createdBy": "user"})
         self.assertEqual(self.threads_read(), set())
 
+    def store(self):
+        db = standing.open_store(self.w.t3)
+        self.addCleanup(db.close)
+        return db
+
+    def test_a_stored_thread_is_known_by_its_first_user_message(self):
+        lead = "Seat: Lead, a model"
+        self.w.thread("t-two", "Export", "claudeAgent", json.dumps(self.AGENT))
+        self.w.msg(iso(N0 - 8 * DAY), "t-two", "Seat: Reviewer, a model", by="agent")   # stored first, sent last
+        self.w.msg(iso(N0 - 9 * DAY), "t-two", lead, by="agent")
+        self.w.msg(iso(N0 - 10 * DAY), "t-two", "Seat: Builder, a model", by="agent", role="assistant")
+        self.w.thread("t-silent", "Export", "codex", json.dumps(self.AGENT))
+        seats = thread_seats.Seats(self.store())
+        self.assertEqual(seats.thread("t-two"), thread_seats.Thread("claudeAgent", True, True, False, lead))
+        self.assertEqual(seats.thread("t-two").brief, lead)
+        self.assertEqual(seats.thread("t-silent"), thread_seats.Thread("codex", True, True, False, ""))
+        self.assertEqual(seats.thread("t-unknown"), thread_seats.UNKNOWN)
+        self.assertEqual((seats.is_lead("t-unknown"), seats.seat_of("t-unknown")), (False, ""))
+
+    def test_the_threads_of_a_window_are_main_and_the_leads_with_a_message_in_it(self):
+        self.started("t-export", "codex", "Seat: Lead, a model", title="Export")
+        self.started("t-builder", "codex", "Seat: Builder, a model")
+        self.started("t-main", "claudeAgent", "hello", payload={"createdBy": "user"}, title="Main")
+        start, end = map(iso, self.w.window(0))
+        db = self.store()
+        self.assertEqual(standing.threads_in(db, start, end), [("t-export", "Export", "codex", 1), ("t-main", "Main", "claudeAgent", 1)])
+        for k in (-1, 1):   # the day before and the day after hold no message
+            with self.subTest(window=k):
+                self.assertEqual(standing.threads_in(db, *map(iso, self.w.window(k))), [])
+
     def test_the_seat_a_brief_names(self):
         for brief, seat in (("Seat: lead. Model: x", "lead"), ("Seat: lead — Model: x", "lead"), ("Seat: Lead (model: x)", "lead"), ("Seat: Fast-Ship Lead (model: x)", "lead"), ("**Seat:** Lead\nBar: y", "lead"),
                             ("Read your brief.\n\nSeat: Lead, x", "lead"), ("Seat: Builder · model x", "builder"), ("Seat: builder - the lead is t-1", "builder"), ("Seat: Builder under the lead", "builder"), ("Seat: Reviewer astra, x", "reviewer"),

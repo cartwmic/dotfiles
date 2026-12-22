@@ -113,6 +113,14 @@ class Labels(unittest.TestCase):
             with self.subTest(thread=tid, row=row):
                 self.assertEqual(time_map.thread_seat(tid, row), want)
 
+    def test_time_map_refuses_only_a_snapshot_from_before_threads_had_a_seat(self):
+        run = [{"tid": "t"}]
+        for name, threads, runs, want in (("empty", {}, [], False), ("old, it ran", {"t": {"prs": []}}, run, True), ("old, it has a pull request", {"t": {"prs": ["pr"]}}, [], True),
+                                          ("new", {"t": {"prs": [], "seat": "lead"}}, run, False), ("new, no seat to name", {"t": {"prs": [], "seat": ""}}, run, False), ("new, a quiet thread is left without one", {"t": {"prs": []}}, [], False),
+                                          ("a run of a thread that is gone", {}, run, False)):
+            with self.subTest(name):
+                self.assertEqual(time_map.lacks_seats({"threads": threads, "runs": runs}), want)
+
     def test_instruction_load_spells_a_seat_as_its_old_instance(self):
         for seat, want in (("lead", "seat-lead"), ("reviewer", "seat-reviewer"), ("coordinator", "coordinator"), ("", "codex")):
             with self.subTest(seat=seat):

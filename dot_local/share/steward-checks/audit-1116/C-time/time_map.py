@@ -89,6 +89,12 @@ def thread_seat(tid, th):
     return pre + (th.get("seat") or INST_SEAT.get(th.get("inst"), th.get("inst") or "unknown"))
 
 
+def lacks_seats(snap):
+    """Whether a snapshot is from before threads had a seat in it. A new one gives a seat, maybe an empty one, to every thread that ran or has a pull request."""
+    ran = {r["tid"] for r in snap["runs"]}
+    return any("seat" not in th for tid, th in snap["threads"].items() if tid in ran or th["prs"])
+
+
 def classify_prompt(head, scan):
     c = scan.prompt_class(head)
     if c != "other_user":
@@ -204,7 +210,7 @@ def analyze(args, snap, tr, prs, scan):
         P("%-20s %6d %8s %9.1f %9s %9s %9s %9s %9.1f" % ("TOTAL", tot[0], "", tot[2], "", "", "", "", tot[3]))
     write_csv(out, "t3_runs_by_seat.csv", ["window", "seat", "runs", "threads", "active_hours", "dur_median_s", "dur_p90_s", "queue_median_s", "queue_p90_s", "queue_hours", "failed"], seat_rows)
     q("q1", "T3 runs per seat: runs, active hours, run duration and queue time (requestedAt->startedAt)",
-      "time_map.py stage t3 (t3_snapshot.py: SELECT ... FROM orchestration_v2_projection_runs WHERE requested_at<=end AND (completed_at IS NULL OR completed_at>=start); seat = Seat: line of the thread's first brief, else provider instance) -> analyze()", "t3_runs_by_seat.csv; printed table 1")
+      "time_map.py stage t3 (t3_snapshot.py: SELECT ... FROM orchestration_v2_projection_runs WHERE requested_at<=end AND (completed_at IS NULL OR completed_at>=start); seat = the thread's seat in the snapshot (thread_seats.py), else its instance) -> analyze()", "t3_runs_by_seat.csv; printed table 1")
     qc = res["queue_cause"]
     P("queue > 5s: %d runs waited because the same thread's previous run was still active (%.1f h total); %d for other reasons, i.e. start-up/capacity (%.1f h)" % (
         qc["prev_run_still_active"], qc["busy_hours"], qc["other"], qc["other_hours"]))
@@ -812,6 +818,8 @@ def main():
     if args.fresh or not os.path.exists(snap_p):
         load_mod("t3_snapshot").snapshot(args.start, args.end, args.out)
     snap = json.load(open(snap_p))
+    if lacks_seats(snap):
+        sys.exit("%s is from before threads had a seat in it, so every lead would get an old label. Delete it and run this again." % snap_p)
     scan = load_mod("scan_transcripts")
     tr_p = os.path.join(args.out, "transcripts.json")
     if args.fresh or not os.path.exists(tr_p):
