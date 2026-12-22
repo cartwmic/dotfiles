@@ -277,7 +277,17 @@ class Refusal(Scratch):
         r = self.run_guard(repo, self.head(repo))
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("git could not list the new commits, so none was checked", r.stderr)
-        self.assertEqual([(row["rule"], row["exit"]) for row in self.log_rows()], [("commits-not-listed", 1)])
+        (row,) = self.log_rows()
+        self.assertEqual((row["rule"], row["exit"]), ("commits-not-listed", 1))
+        self.assertIn(side, row["reason"], "the log row must hold git's own error, which names the damaged commit")
+
+    def test_a_push_is_refused_when_this_repo_lost_the_commit_it_pushes(self):
+        repo = self.work_repo("work", "Real Person", REAL_EMAIL)
+        r = self.run_guard(repo, "1" * 40)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        (row,) = self.log_rows()
+        self.assertEqual((row["rule"], row["exit"]), ("commits-not-listed", 1))
+        self.assertIn("1" * 40, row["reason"])
 
     def test_a_remote_tip_this_repo_does_not_have_does_not_switch_the_guard_off(self):
         repo = self.work_repo("work", "Real Person", NO_DOT_EMAIL)
@@ -534,6 +544,24 @@ class RealPush(Scratch):
         self.assertEqual(fetched.returncode, 0, fetched.stderr)
         r = push()
         self.assertEqual((r.returncode, r.stderr), (0, ""))
+
+    def test_in_a_partial_clone_the_guard_does_not_fetch_the_remote_tip_it_lacks(self):
+        repo, bare = self.work_repo("work", "Real Person", REAL_EMAIL), self.bare_repo("remote.git")
+        self.assertEqual(self.push(repo, bare).returncode, 0)
+        self.git("--git-dir", str(bare), "config", "uploadpack.allowFilter", "true")
+        partial = self.home / "partial"
+        cloned = self.git("clone", "-q", "--filter=blob:none", f"file://{bare}", str(partial))
+        self.assertEqual(cloned.returncode, 0, cloned.stderr)
+        self.commit_file(repo, "ahead", REAL_EMAIL)
+        self.assertEqual(self.push(repo, bare).returncode, 0)
+        ahead = self.head(repo)
+        self.commit_file(partial, "bad", NO_DOT_EMAIL)
+        self.wire()
+        r = self.git("push", "-q", "--force", "origin", "main", cwd=partial)
+        self.assertNotEqual(r.returncode, 0, "the push must be refused, but it was accepted")
+        self.assertIn(f"author email is a placeholder ({NO_DOT_EMAIL})", r.stderr)
+        have = self.git("cat-file", "--batch-all-objects", "--batch-check", cwd=partial).stdout
+        self.assertNotIn(ahead, have, "the guard contacted the remote: it fetched the tip this repo lacked")
 
     def test_a_push_with_a_real_identity_is_allowed(self):
         self.wire()
