@@ -137,7 +137,8 @@ class DotfilesApply(unittest.TestCase):
         (author / "dot_b").write_text("one\n")
         (author / "run_onchange_after_10_mark.sh").write_text("#!/bin/sh\necho ran >> \"$HOME/script-ran\"\n# v1\n")
         (author / "run_after_20_always.sh").write_text("#!/bin/sh\n: always\n")
-        shutil.copy(ROOT / "run_onchange_before_00_save_undo_copy.sh.tmpl", author)   # pending at every new commit, and never somebody's change
+        for script in ("run_onchange_before_00_save_undo_copy.sh.tmpl", "run_onchange_after_99_undo_installed.sh.tmpl"):
+            shutil.copy(ROOT / script, author)   # pending at every new commit, and never somebody's change
         (author / "dot_local/bin").mkdir(parents=True)
         shutil.copy(UNDO, author / "dot_local/bin")
         subprocess.run(["git", "-C", str(author), "add", "-A"], check=True)
@@ -1002,6 +1003,19 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
                 self.assertFalse((self.state / "stop").exists())
                 saves = [json.loads(line) for line in (self.home / ".local/state/dotfiles-undo/log.jsonl").read_text().splitlines()]
                 self.assertEqual([(row["left"], row["version"]) for row in saves if row["outcome"] == "saved"][-1], (self.base, change))
+
+    def test_an_undo_goes_past_a_version_whose_apply_failed(self):
+        for route in ((".a", "10_mark.sh"), ("--whole-commit",)):
+            with self.subTest(route=route):
+                self.setUp()
+                for text, code in (("two", 1), ("three", 0)):
+                    self.write("dot_a", text + "\n")
+                    self.write("run_onchange_after_10_mark.sh", "#!/bin/sh\nexit %d\n" % code)
+                    change = self.commit(text)
+                    self.set_green(change)
+                    self.assertEqual(self.apply("--contains", change, *route).returncode, code)
+                self.assertIn("This goes past", self.undo())
+                self.assertEqual(self.read(".a"), "one\n")
 
     def test_no_copy_means_no_apply_unless_it_is_asked_for(self):
         self.write("dot_a", "two\n")

@@ -848,9 +848,9 @@ Tests: `tests/dotfiles-apply` (real chezmoi and git against a scratch source and
 
 ## Going back: `dotfiles-undo`
 
-When a new version of the setup breaks this machine, one command puts the last installed version back. It needs no AI and no network (personal profile only).
+When a new version of the setup breaks this machine, one command puts the last good version back. It needs no AI and no network (personal profile only).
 
-    dotfiles-undo              # the version before the installed one
+    dotfiles-undo              # the newest older version whose install finished
     dotfiles-undo --forward    # the newer one again
     dotfiles-undo --list       # the saved versions; --to VERSION goes back to a named one
     dotfiles-undo --dry-run    # what would change
@@ -860,13 +860,17 @@ When a new version of the setup breaks this machine, one command puts the last i
 - It keeps a copy of everything it replaces in `~/.local/state/dotfiles-undo` (private to you: a copy can hold a key). A file you or a program changed since the install is
   put back too, and named: the output gives the path of your version, under `~/.local/state/dotfiles-undo/blobs`. A token replaced since is the old one again until you copy it back.
 - It starts, stops and restarts no service. When a systemd unit file changed, it runs `systemctl --user daemon-reload`, so systemd reads the unit files again.
-- It leaves alone, and counts apart, an `authorized_keys` that differs (an old copy could take a key away) and files that are yours once they exist.
+- "Good" means that its install finished: the last step of an apply says so. A version whose setup script failed is gone past, and named; `--list` marks it and `--to` still goes there.
+- It leaves alone, names and counts apart: an `authorized_keys` that differs (an old copy could take a key away); files that are yours once they exist; a file where only setup scripts
+  write that was not there when the last install finished, and a skill link that points somewhere else (yours, or another program's); and everything behind a link that stands where the
+  setup had a folder.
+- Saved content is checked before the first change. If some is damaged, nothing is changed and the files are named.
 - It holds the next `dotfiles-apply` with the stop file until you go forward or remove that file. A pod applies the newest tested version again when it restarts.
 - It does not restore programs (mise, system packages, T3), whether a service is running, `/etc`, or anything on GitHub. Open T3 runs are listed as a warning. An older version puts the
   older agent guards back too: the output names those files.
-- `dotfiles-apply` and a whole `chezmoi apply` or `chezmoi update` save a copy first; `dotfiles-update` run by hand and `dotfiles-apply --no-undo-copy` save none. An undo that goes past a version
-  with no copy says which one. To keep a copy with `dotfiles-update`, run `chezmoi update --apply=false`, `dotfiles-undo save`, then `dotfiles-update --no-pull`.
-- Every run is a line in `~/.local/state/dotfiles-undo/log.jsonl`. If the installed command is itself broken, run `/usr/bin/python3 ~/.local/state/dotfiles-undo/dotfiles-undo`.
+- `dotfiles-apply` and a whole `chezmoi apply` or `chezmoi update` save a copy first. `dotfiles-update` run by hand writes the files before anything can be saved, so there the copy is made from what
+  the last install left. `dotfiles-apply --no-undo-copy` goes ahead when no copy can be kept.
+- Every run except `--help` is a line in `~/.local/state/dotfiles-undo/log.jsonl`. If the installed command is itself broken, run `/usr/bin/python3 ~/.local/state/dotfiles-undo/dotfiles-undo`.
 
 Tests: `tests/dotfiles-undo`. The rehearsal on two real versions of this repository is `tests/live/dotfiles_undo_rehearsal.py`.
 

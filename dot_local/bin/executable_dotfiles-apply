@@ -43,7 +43,7 @@ named by its path inside the source checkout, with no argument and no second ste
 this command reads the source, after the checkout has moved to the tested commit, so the script that runs is the tested one; --dry-run reads no source and runs no step.
 
 Undo. Before it writes anything it has `dotfiles-undo save` keep a copy of the files as they are, so `dotfiles-undo` can put them back. When that copy cannot be
-made it applies nothing (outcome undo-copy); --no-undo-copy goes ahead without one. After the apply it records the files as installed (a failure there only warns).
+made it applies nothing (outcome undo-copy); --no-undo-copy goes ahead without one. After the apply it records that the version finished installing, which is what an undo goes back to (a failure there only warns).
 
 A stop file holds a run: while ~/.local/state/dotfiles-apply/stop exists (its text is shown), a run stops before it moves or applies anything.
 Create it to hold an apply that a tool is about to make; remove it to let runs go on.
@@ -352,10 +352,10 @@ def undo_copy(source, *args):
 
 
 def always_runs(path):
-    """True for a run_after_ or run_before_ script: chezmoi lists it after every apply because it runs on every apply, so it is not a pending change. The script that
-    saves a copy for dotfiles-undo is no change either: chezmoi lists it at every new commit, and this command has saved its own copy."""
+    """True for a run_after_ or run_before_ script: chezmoi lists it after every apply because it runs on every apply, so it is not a pending change. The two scripts
+    that call dotfiles-undo are no change either: chezmoi lists them at every new commit, and this command makes the same two calls itself."""
     found = chezmoi("source-path", path, check=False)
-    return os.path.basename(found.stdout.strip()).startswith(("run_after_", "run_before_", "run_onchange_before_00_save_undo_copy")) if found.returncode == 0 else False
+    return os.path.basename(found.stdout.strip()).startswith(("run_after_", "run_before_", "run_onchange_before_00_save_undo_copy", "run_onchange_after_99_undo_installed")) if found.returncode == 0 else False
 
 
 def pending():
@@ -470,7 +470,7 @@ def apply(args, record, home, source, argv):
         raise Stop("still-pending", "still pending after the apply:\n  %s" % "\n  ".join(left))
     problem = undo_copy(source, "--applied")
     if problem:
-        print("dotfiles-apply: the files were not recorded as installed, so an undo cannot say which changed since: %s" % problem)
+        print("dotfiles-apply: this version was not recorded as installed, so dotfiles-undo goes past it: %s" % problem)
     record["outcome"] = "applied"
     print("dotfiles-apply: applied %d path(s) from tested commit %s (%s)" % (len(applied), commit[:12], run))
     return 0
