@@ -1,0 +1,589 @@
+#!/usr/bin/env python3
+"""dotfiles-undo: put the last installed agent setup back on this machine, and go forward again. It needs no AI, no network, no git and no chezmoi.
+
+    dotfiles-undo [--to VERSION] [--dry-run]     put the version before the installed one back (--to: another saved one)
+    dotfiles-undo --forward [--dry-run]          go back to the version the last undo left
+    dotfiles-undo --list                         the saved versions: when, commit subject, how many files differ from now
+    dotfiles-undo save [--from SHA] [--applied]  called by the setup, not by a person (below)
+
+What it restores: every file chezmoi manages here, chezmoi's own state, and the files the setup scripts write (the tables in this file name each one and
+its writer). What it does not: programs (mise, system packages, T3), whether a service is enabled or running, files under /etc, GitHub settings.
+
+`save` runs before a new version's files are written: dotfiles-apply calls it, and run_before_00_save_undo_copy.sh for a whole `chezmoi apply`. It keeps the
+present files as the version that was installed, and does nothing when the source is at the installed version. `--applied` keeps no copy: it records that the
+files on disk are the ones the source's commit installed, which is how an undo knows what was changed since.
+
+An undo first lists the T3 runs that are open (a warning, never a stop), keeps a copy of the present files, then puts back each file that differs, reads all of
+them back, and creates the dotfiles-apply stop file, so the next apply does not bring the new version straight back. --forward removes that stop file if this
+command wrote it. Stopped half-way or with a file that could not be put back, the same command run again finishes the same undo. It starts and stops nothing.
+Left alone, and counted apart: a chezmoi `create_` file that is there (the owner's once it exists) and an ~/.ssh/authorized_keys that differs (an old copy
+could take a key away). A file changed since it was installed is still put back; it is named, with the path of the copy of your version.
+
+Store: ~/.local/state/dotfiles-undo (0700, files 0600; copies can hold keys): copies/<time>.json is one saved version, blobs/<sha256> a file's content,
+dotfiles-undo this command as it was at the last save (run it with /usr/bin/python3 if the installed one is broken or gone). Saves older than 14 days are
+pruned, never the newest 10 and never a copy an undo or a forward made.
+Log: log.jsonl there, one line per run: ts, action (save, undo, forward, list, prune), outcome, exit, reason, left, restored, compared, changed, mismatched,
+paths, edited, left_alone, copy, open_runs, dry_run, caller, duration_ms. Never what is in a file.
+Exit 0: done, or nothing to do. 1: refused, failed, or a file is not back. 2: wrong usage. Tests: tests/dotfiles-undo.
+"""
+import argparse
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+HARNESS = ".local/share/agent-harness"
+CALLERS = (("t3", "T3CODE_THREAD_ID"), ("codex", "CODEX_THREAD_ID"), ("claude", "CLAUDE_CODE_SESSION_ID"))
+# The files setup scripts write outside chezmoi. Folders: everything in them is a setup script's.
+FOLDERS = (
+    HARNESS + "/generated",                    # apply_harness_config.sh (run script 20): the rendered MCP settings of each harness
+    ".local/state/pi-mcp-lazy",                # apply_harness_config.sh: the saved tool lists its wrapped servers start from
+    ".local/share/agent-kit/node_modules",     # 65_agent_kit_install
+    ".local/share/gh-wrapper",                 # 47_install-gh-wrapper
+    ".local/share/agent-desktop/vercel",       # 66_agent_desktop_macos
+)
+FILES = (
+    ".cursor/mcp.json", ".pi/agent/mcp.json", ".gemini/config/mcp_config.json",   # apply_harness_config.sh merges the servers in (Codex's file is managed)
+    ".claude.json",                                                               # apply_harness_config.sh, through `claude mcp add`: see JSON_KEY
+    ".config/gh-wrapper/budget", ".config/gh-wrapper/policy", ".config/mise/conf.d/gh-wrapper.toml", ".local/bin/gh",   # 47_install-gh-wrapper
+    ".gitconfig", ".config/git/config",                                           # 76_git_credential, 77_git_identity, 82_git_author_guard (git config --global)
+    ".cache/zellij/permissions.kdl", "Library/Caches/org.Zellij-Contributors.Zellij/permissions.kdl",   # 40_apply_zellij_permissions
+    ".local/state/agent-ops/coordinator-thread-id", ".local/state/agent-ops/coordinator-relay-thread-id",   # 95_agent_host_coordinator_thread_id (containers)
+    ".local/bin/agent-desktop", ".local/bin/agent-desktop-relay", "Library/LaunchAgents/com.cartwmic.agent-desktop-relay.plist",   # 66_agent_desktop_macos
+)
+# apply_harness_config.sh links skills here (run scripts 20 and 21). Only links into the harness's own skill folders are the setup's; the rest are the owner's.
+SKILLS = (".agents/skills", ".claude/skills", ".codex/skills", ".pi/agent/skills", ".gemini/config/skills")
+SKILL_SOURCES = (HARNESS + "/canonical/skills/", HARNESS + "/external-skills/")
+JSON_KEY = {".claude.json": "mcpServers"}   # Claude keeps live session data in this file, so only this key is saved, compared and put back
+KEYS_FILE = ".ssh/authorized_keys"
+CONTEXT = '{{ $k := dig "kgate" dict . }}{{ list .chezmoi.destDir .chezmoi.sourceDir .chezmoi.configFile (keys (dig "clusters" dict $k)) (keys (dig "profiles" dict $k)) | toJson }}'
+KEEP_DAYS, KEEP_NEWEST = 14, 10
+ABSENT = ["absent"]
+
+
+class Stop(Exception):
+    """A run that ends here: `outcome` is the word the log keeps."""
+
+    def __init__(self, outcome, message, code=1):
+        super().__init__(message)
+        self.outcome, self.code = outcome, code
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Stop("usage", "wrong usage: %s (see --help)" % message, 2)
+
+
+def decide(wanted, now, owners):
+    """What an undo does, from {path: entry} of the version wanted and of now: (the paths to put back, {path left alone: why})."""
+    todo, left = [], {}
+    for path, want in sorted(wanted.items()):
+        if now[path] == want:
+            continue
+        if path == KEYS_FILE and now[path] != ABSENT:
+            left[path] = "it differs from the saved one; putting that back could take a key away or bring a removed one back"
+        elif path in owners and now[path] != ABSENT:
+            left[path] = "it is yours once it exists (chezmoi creates it and never changes it)"
+        else:
+            todo.append(path)
+    return todo, left
+
+
+def changed_since(todo, now, installed):
+    """The paths of `todo` whose content is not what the last apply left: the owner's or a program's own later change."""
+    return [path for path in todo if now[path][0] in ("file", "link", "key") and installed.get(path, ABSENT) != now[path]]
+
+
+def state_home():
+    return os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+
+
+def stamp(at=None):
+    return (at or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y%m%dT%H%M%S.%fZ")
+
+
+def beside(path):
+    """The temporary name a file or link is made under before it is renamed into place; one left by a killed run is cleared."""
+    name = os.path.join(os.path.dirname(path), ".%s.dotfiles-undo" % os.path.basename(path))
+    if os.path.lexists(name):
+        os.unlink(name)
+    return name
+
+
+def write(path, data, mode=0o600, held=None):
+    """Write a file whole or not at all. With `held`, a list, the new file stays open and locked in it."""
+    temporary = beside(path)
+    handle = os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")
+    if held is not None:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        held.append(handle)
+    handle.write(data)
+    handle.flush()
+    os.fchmod(handle.fileno(), mode)
+    os.replace(temporary, path)
+    if held is None:
+        handle.close()
+
+
+def run(command, name):
+    done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
+    if done.returncode != 0:
+        raise Stop("failed", "%s failed (exit %d)" % (name, done.returncode))
+    return done.stdout
+
+
+def chezmoi(*args):
+    """chezmoi with the apply's own source, config and destination: from inside a run script (CHEZMOI_*), or as dotfiles-apply was given them."""
+    env = os.environ
+    if "CHEZMOI_SOURCE_DIR" in env:
+        given = [env.get("CHEZMOI_EXECUTABLE", "chezmoi"), "--source", env["CHEZMOI_SOURCE_DIR"], "--config", env["CHEZMOI_CONFIG_FILE"], "--destination", env["CHEZMOI_DEST_DIR"]]
+    else:
+        given = ["chezmoi", *shlex.split(env.get("DOTFILES_UNDO_CHEZMOI_ARGS", ""))]
+    return run([*given, "--no-tty", *args], "chezmoi " + args[0])
+
+
+def open_runs():
+    """(the T3 workflow runs that are open, why they could not be read or None). A T3 that is down, slow or missing never holds an undo."""
+    runs = []
+    for status in ("running", "waiting", "paused"):
+        try:
+            done = subprocess.run(["t3", "workflow", "list", "--status", status, "--limit", "500", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                  timeout=float(os.environ.get("DOTFILES_UNDO_T3_TIMEOUT", "5")))
+            if done.returncode != 0:
+                return runs, "t3 exited %d" % done.returncode
+            runs += [{key: str(row[key]) for key in ("runId", "workflow", "status")} for row in json.loads(done.stdout)]
+        except subprocess.TimeoutExpired:
+            return runs, "t3 did not answer in time"
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            return runs, "t3 could not be read (%s)" % type(error).__name__
+    return runs, None
+
+
+def warn_open_runs(record):
+    runs, problem = open_runs()
+    record.update(open_runs=runs, open_runs_problem=problem)
+    if problem:
+        print("Could not check for open T3 workflow runs: %s. Going on without that check." % problem)
+    elif not runs:
+        print("No T3 workflow is running.")
+    if runs:
+        print("These T3 workflows are open, and this swaps the workflow files and commands they use:")
+        for row in runs:
+            print("  %(workflow)s  %(status)s  %(runId)s" % row)
+        print("A run that goes on or resumes later may use the other version's files: a step can fail, or do what that version did. A `land` run (a merge) can stop\n"
+              "part-way, so look at its pull request afterwards. This is a warning; going on.")
+
+
+class Store:
+    def __init__(self):
+        self.dir = os.path.join(state_home(), "dotfiles-undo")
+        for folder in ("", "copies", "blobs"):
+            os.makedirs(os.path.join(self.dir, folder), mode=0o700, exist_ok=True)
+        self.lock = open(os.path.join(self.dir, "lock"), "w")
+        try:
+            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Stop("busy", "another dotfiles-undo is running; wait for it, then run this again")
+        # known: every path ever tracked, with how it was when it was first seen, so a version saved before a path was known still says what it was.
+        self.state = {"home": None, "db": None, "installed": None, "back": [], "forward": [], "known": {}, "tables": [], "kgate": [], "owners": [],
+                      "as_installed": None, "unfinished": None, "stop": None}
+        self.state.update(json.loads(read_text(os.path.join(self.dir, "state.json")) or "{}"))
+        self.held = []   # chezmoi's state, kept locked until this command ends
+
+    def save_state(self):
+        write(os.path.join(self.dir, "state.json"), json.dumps(self.state).encode())
+
+    def path(self, rel):
+        return os.path.join(self.state["home"], rel)   # chezmoi's state can be outside home: its path is absolute, and join keeps it
+
+    def copy_file(self, copy):
+        return os.path.join(self.dir, "copies", copy + ".json")
+
+    def read_copy(self, copy):
+        with open(self.copy_file(copy)) as handle:
+            return json.load(handle)
+
+    def copies(self):
+        return sorted(name[:-5] for name in os.listdir(os.path.join(self.dir, "copies")) if name.endswith(".json"))
+
+    def blob(self, sha):
+        return os.path.join(self.dir, "blobs", sha)
+
+    def hold_chezmoi(self, wait):
+        """Take chezmoi's own lock on its state, so no chezmoi run is changing files."""
+        if not self.state["db"] or not os.path.exists(self.state["db"]):
+            return
+        handle = open(self.state["db"], "rb")
+        until = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.held.append(handle)
+                return
+            except OSError:
+                if time.monotonic() >= until:
+                    raise Stop("busy", "a chezmoi run is going on, so nothing was changed; wait for it to end, then run this again")
+                time.sleep(0.2)
+
+    def entry(self, rel, keep):
+        """What is at a path, as a list that compares equal when it is the same; `keep` stores the content."""
+        path = self.path(rel)
+        try:
+            mode = (os.stat if rel in JSON_KEY else os.lstat)(path).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            return ABSENT
+        if stat.S_ISLNK(mode):
+            return ["link", os.readlink(path)]
+        if stat.S_ISDIR(mode):
+            return ["dir", mode & 0o7777]
+        if not stat.S_ISREG(mode):
+            raise Stop("failed", "%s is not a file, a folder or a link" % path)
+        with open(path, "rb") as handle:
+            data = handle.read()
+        if rel in JSON_KEY:
+            value = json.loads(data).get(JSON_KEY[rel])
+            if value is None:
+                return ABSENT
+            data = json.dumps(value, sort_keys=True).encode()
+        sha = hashlib.sha256(data).hexdigest()
+        if keep and not os.path.exists(self.blob(sha)):
+            write(self.blob(sha), data)
+        return ["key", sha] if rel in JSON_KEY else ["file", mode & 0o7777, sha]
+
+    def tree(self, rel):
+        """A folder and everything in it, without following links or Python's own caches."""
+        found = [rel] if os.path.lexists(self.path(rel)) else []
+        for folder, dirs, files in os.walk(self.path(rel)):
+            dirs[:] = [name for name in dirs if name != "__pycache__"]
+            found += [os.path.relpath(os.path.join(folder, name), self.state["home"]) for name in dirs + files]
+        return found
+
+    def written_by_scripts(self):
+        """{path: the table row that names it} for the files setup scripts write."""
+        found = {rel: rel for rel in (*FILES, *self.state["kgate"])}
+        for folder in FOLDERS:
+            found.update((rel, folder) for rel in self.tree(folder))
+        sources = tuple(self.path(source) for source in SKILL_SOURCES)
+        for folder in SKILLS:
+            for name in os.listdir(self.path(folder)) if os.path.isdir(self.path(folder)) else ():
+                link = os.path.join(self.path(folder), name)
+                if os.path.islink(link) and os.readlink(link).startswith(sources):
+                    found[os.path.join(folder, name)] = folder
+        return found
+
+    def look(self, keep, managed=(), new_is_absent=False):
+        """{path: entry} of everything tracked, as it is now. A path not seen before gets its first entry in `known`: absent when an earlier look through the same
+        table row did not find it (a setup script made it since), or when the caller says so."""
+        state, scripts = self.state, self.written_by_scripts()
+        now = {rel: self.entry(rel, keep) for rel in {*state["known"], *managed, *scripts}}
+        for rel in set(now) - set(state["known"]):
+            made_since = scripts[rel] in state["tables"] if rel in scripts else new_is_absent
+            state["known"][rel] = ABSENT if made_since else now[rel]
+        state["tables"] = sorted({*state["tables"], *FOLDERS, *FILES, *SKILLS, *state["kgate"]})
+        return now
+
+    def keep_copy(self, why, now):
+        copy = stamp()
+        write(self.copy_file(copy), json.dumps({"why": why, **self.state["installed"], "paths": now}).encode())
+        return copy
+
+    def put(self, rel, want):
+        path = self.path(rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if rel in JSON_KEY:
+            path, data, mode = os.path.realpath(path), {}, 0o600
+            if os.path.exists(path):
+                mode = stat.S_IMODE(os.stat(path).st_mode)
+                with open(path, "rb") as handle:
+                    data = json.load(handle)
+            data.pop(JSON_KEY[rel], None)
+            if want != ABSENT:
+                with open(self.blob(want[1]), "rb") as handle:
+                    data[JSON_KEY[rel]] = json.load(handle)
+            write(path, json.dumps(data, indent=2, ensure_ascii=False).encode(), mode)
+        elif want[0] == "dir":
+            os.makedirs(path, exist_ok=True)
+            os.chmod(path, want[1])
+        elif want[0] == "link":
+            temporary = beside(path)
+            os.symlink(want[1], temporary)
+            os.replace(temporary, path)
+        elif want[0] == "file":
+            with open(self.blob(want[2]), "rb") as handle:
+                write(path, handle.read(), want[1], self.held if rel == self.state["db"] else None)
+
+    def restore(self, wanted, now, todo, left):
+        """Put `todo` back: first what must go (deepest first), then folders and files, chezmoi's state last. A path that fails is found by the read-back."""
+        gone = [rel for rel in todo if rel not in JSON_KEY and now[rel] != ABSENT and (wanted[rel] == ABSENT or (wanted[rel][0] == "dir") != (now[rel][0] == "dir"))]
+        for rel in sorted(gone, reverse=True):
+            try:
+                (os.rmdir if now[rel][0] == "dir" else os.unlink)(self.path(rel))
+            except OSError:
+                if wanted[rel] == ABSENT and now[rel][0] == "dir":
+                    left[rel] = "this folder is new, but it holds files the setup did not write"
+        for rel in sorted((rel for rel in todo if rel in JSON_KEY or wanted[rel] != ABSENT), key=lambda rel: (rel == self.state["db"], rel)):
+            try:
+                self.put(rel, wanted[rel])
+            except (OSError, ValueError) as error:
+                print("  could not put back %s: %s" % (shown(rel), type(error).__name__))
+
+    def prune(self):
+        """Drop saves older than 14 days, never the newest 10 or a copy an undo or a forward made; then the contents nothing refers to."""
+        cutoff = stamp(datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=KEEP_DAYS))
+        old = [copy for copy in self.copies()[:-KEEP_NEWEST] if copy < cutoff and self.read_copy(copy)["why"] == "save"]
+        if not old:
+            return 0
+        self.state["back"] = [copy for copy in self.state["back"] if copy not in old]
+        self.save_state()
+        for copy in old:
+            os.unlink(self.copy_file(copy))
+        kept = [self.state["known"], self.state["as_installed"] or {}, *(self.read_copy(copy)["paths"] for copy in self.copies())]
+        used = {entry[-1] for paths in kept for entry in paths.values() if entry[0] in ("file", "key")}
+        for sha in os.listdir(os.path.join(self.dir, "blobs")):
+            if sha not in used:
+                os.unlink(self.blob(sha))
+        return len(old)
+
+
+def save(store, args, record):
+    state, inside = store.state, "CHEZMOI_SOURCE_DIR" in os.environ   # inside an apply chezmoi itself holds the lock, and waits for this
+    if state["unfinished"]:
+        raise Stop("unfinished", "an undo or a forward did not finish; run `dotfiles-undo%s` first" % (" --forward" if state["unfinished"]["action"] == "forward" else ""))
+    home, source, config, clusters, profiles = json.loads(chezmoi("execute-template", CONTEXT))
+    head = run(["git", "-C", source, "rev-parse", "HEAD"], "git rev-parse").strip()
+    before = state["installed"] or {"version": args.came_from or "unknown", "subject": ""}
+    record.update(left=before["version"], version=head)
+    if before["version"] == head and not args.applied:
+        record["outcome"] = "unchanged"
+        return
+    state.update(home=home, db=os.path.join(os.path.dirname(config), "chezmoistate.boltdb"),
+                 kgate=[".config/kgate/%s/%s.toml" % (kind, name) for kind, names in (("clusters", clusters), ("profiles", profiles)) for name in names])   # 45_kgate_cluster_files
+    if not inside:
+        store.hold_chezmoi(wait=10)
+    managed = json.loads(chezmoi("managed", "--path-style=all", "--format=json", "--exclude=scripts"))
+    state["owners"] = [rel for rel, at in managed.items() if os.path.basename(at["sourceRelative"]).startswith("create_")]
+    paths = {state["db"], *managed}
+    for rel, at in managed.items():
+        if not at["sourceRelative"]:   # a .chezmoiremove line: chezmoi is about to remove this with everything in it
+            paths.update(store.tree(rel))
+    if os.path.exists(state["db"]):   # what chezmoi wrote before: a file the new version no longer has is only named there
+        with tempfile.TemporaryDirectory(dir=store.dir) as folder:
+            shutil.copyfile(state["db"], os.path.join(folder, "state"))
+            wrote = json.loads(chezmoi("state", "dump", "--format=json", "--persistent-state", os.path.join(folder, "state"))).get("entryState") or {}
+        paths.update(os.path.relpath(path, home) for path, at in wrote.items() if at["type"] != "script" and path.startswith(home + os.sep))
+    now = store.look(True, paths, new_is_absent=args.applied)
+    installed = {"version": head, "subject": run(["git", "-C", source, "log", "-1", "--format=%s"], "git log").strip()}
+    if args.applied:
+        # Inside an apply more scripts are still to come, so there is no record yet of the files as installed.
+        state.update(installed=installed, as_installed=None if inside else now, forward=state["forward"] if before["version"] == head else [])
+        record["outcome"] = "recorded"
+    else:
+        state["installed"] = before
+        record["copy"] = store.keep_copy("save", now)
+        state.update(installed=installed, as_installed=None, back=[*state["back"], record["copy"]], forward=[])
+        record["outcome"] = "saved"
+    store.save_state()
+    with open(os.path.abspath(__file__), "rb") as handle:
+        write(os.path.join(store.dir, "dotfiles-undo"), handle.read(), 0o700)
+    pruned = store.prune()
+    if pruned:
+        write_record({"ts": record["ts"], "action": "prune", "outcome": "pruned", "copies": pruned, "caller": record["caller"]})
+
+
+def choose(store, to, action):
+    """(the copy to put back, the state once it is back): one step along `back`, or `forward` to where the last undo came from."""
+    state = store.state
+    if action == "forward":
+        if not state["forward"]:
+            raise Stop("nothing-ahead", "there is no newer version to go forward to: no undo has been made since the last install")
+        step = state["forward"][-1]
+        target, after = step["copy"], {"back": step["back"], "forward": state["forward"][:-1]}
+    else:
+        if to:
+            named = [copy for copy in store.copies() if copy.startswith(to) or store.read_copy(copy)["version"].startswith(to)]
+            target = ([copy for copy in state["back"] if copy in named] or named or [None])[-1]
+        else:
+            target = state["back"][-1] if state["back"] else None
+        if not target:
+            raise Stop("no-copy", "no saved version is called %s; `dotfiles-undo --list` shows them" % to if to
+                       else "there is no older version to go back to: the first one is saved when the next version is installed")
+        after = {"back": [copy for copy in state["back"] if copy < target], "forward": [*state["forward"], {"copy": None, "back": state["back"], "target": target}]}
+    found = store.read_copy(target)
+    return target, {**after, "installed": {"version": found["version"], "subject": found["subject"]}}
+
+
+def go(store, args, record):
+    """Undo or forward. `unfinished` in the state is the mark of a run that has begun: the same command finishes it, the opposite one turns round."""
+    state, action = store.state, record["action"]
+    if not state["installed"]:
+        raise Stop("no-copy", "nothing has been saved yet: the first version is saved when the next version is installed")
+    if not args.dry_run:
+        store.hold_chezmoi(wait=0)
+    begun = state["unfinished"]
+    resumed = begun and begun["action"] == action
+    if begun and not resumed:   # the files are between two versions; the whole copy of the one it was going to stands for them
+        state.update(begun["after"], unfinished=None, as_installed={**state["known"], **store.read_copy(begun["target"])["paths"]})
+    record["left"] = begun["left"] if resumed else state["installed"]["version"]
+    target, after = (begun["target"], begun["after"]) if resumed else choose(store, args.to, action)
+    version = after["installed"]["version"]
+    record["restored"] = version
+    print("%s %s to %s %s" % ("Going forward from" if action == "forward" else "Going back from", record["left"][:12], version[:12], after["installed"]["subject"]))
+    warn_open_runs(record)
+    now = store.look(keep=not args.dry_run)
+    paths = store.read_copy(target)["paths"]
+    wanted = {rel: paths.get(rel, first) for rel, first in state["known"].items()}
+    todo, left = decide(wanted, now, set(state["owners"]))
+    edited = changed_since([rel for rel in todo if rel != state["db"]], now, state["as_installed"]) if state["as_installed"] else []
+
+    def count():
+        record.update(compared=len(wanted) - len(left), changed=len([rel for rel in todo if rel not in left]), paths=[shown(rel) for rel in todo if rel not in left],
+                      edited=[shown(rel) for rel in edited], left_alone={shown(rel): why for rel, why in left.items()})
+
+    count()
+    if args.dry_run:
+        record["outcome"] = "dry-run"
+        for rel in todo:
+            print("  would %s %s" % ("remove" if wanted[rel] == ABSENT else "put back", shown(rel)))
+        print("Dry run: %d files compared, %d would change, %d left alone. Nothing was changed." % (record["compared"], record["changed"], len(left)))
+        return
+    if not resumed:
+        record["copy"] = store.keep_copy(action, now)
+        mine = begun["target"] if begun else record["copy"]
+        if action == "undo":
+            after["forward"][-1]["copy"] = mine
+        else:
+            after["back"] = [mine if copy == state["forward"][-1]["target"] else copy for copy in after["back"]]
+        state["unfinished"] = {"action": action, "target": target, "left": record["left"], "after": after}
+    stop = os.path.join(state_home(), "dotfiles-apply", "stop")
+    there = read_text(stop)
+    ours = there is None or there == state["stop"]
+    if action == "undo" and ours:
+        state["stop"] = "dotfiles-undo went back to %s at %s. `dotfiles-undo --forward` goes forward again; remove this file to let the next apply install the newest version.\n" % (version[:12], record["ts"])
+    store.save_state()   # from here on, a run that is stopped is finished by the next one
+    if action == "undo" and ours:
+        os.makedirs(os.path.dirname(stop), exist_ok=True)
+        write(stop, state["stop"].encode())
+    elif action == "undo":
+        print("%s was there already and is not this command's, so it is left as it is." % stop)
+    store.restore(wanted, now, todo, left)
+    if any(rel.startswith(".config/systemd/user/") for rel in todo) and shutil.which("systemctl"):
+        if subprocess.run(["systemctl", "--user", "daemon-reload"], stdin=subprocess.DEVNULL, capture_output=True).returncode != 0:
+            print("systemd did not reload its unit files; run: systemctl --user daemon-reload")
+    back = {rel: store.entry(rel, True) for rel in wanted}
+    wrong = [rel for rel in sorted(wanted) if rel not in left and back[rel] != wanted[rel]]
+    count()
+    record["mismatched"] = len(wrong)
+    print("%d files compared, %d changed, %d mismatched, %d left alone." % (record["compared"], record["changed"], len(wrong), len(left)))
+    for rel, why in sorted(left.items()):
+        print("  left alone: %s: %s" % (shown(rel), why))
+    if not state["as_installed"]:
+        print("There is no record of the files as they were installed, so files changed since cannot be named. Every file replaced is kept in %s" % store.dir)
+    if edited:
+        print("Changed since they were installed; your own later changes are in the copy. A token or login replaced since is the old one again, so take it from there:")
+        for rel in edited:
+            print("  %s: %s" % (shown(rel), "a link to " + now[rel][1] if now[rel][0] == "link" else store.blob(now[rel][-1])))
+    if wrong:
+        store.save_state()
+        raise Stop("mismatched", "%d files are not back:\n  %s\nClear what is in the way, then run the same command again: it finishes this one."
+                   % (len(wrong), "\n  ".join(shown(rel) for rel in wrong)))
+    state.update(after, unfinished=None, as_installed=back)
+    if action == "forward" and not state["forward"]:
+        if there is not None and ours:
+            os.unlink(stop)
+        state["stop"] = None
+    store.save_state()
+    record["outcome"] = "restored"
+    if action == "undo":
+        installed = os.path.exists(store.path(".local/bin/dotfiles-undo"))
+        print("Back at %s. To go forward again: %s --forward" % (version[:12], "dotfiles-undo" if installed else "/usr/bin/python3 " + os.path.join(store.dir, "dotfiles-undo")))
+    else:
+        print("At %s again." % version[:12])
+
+
+def list_copies(store, record):
+    record["outcome"] = "listed"
+    state = store.state
+    if not state["installed"]:
+        print("Nothing has been saved yet.")
+        return
+    print("installed  %s  %s" % (state["installed"]["version"][:12], state["installed"]["subject"]))
+    now = store.look(keep=False)
+    for copy in reversed(store.copies()):
+        found = store.read_copy(copy)
+        differ = sum(found["paths"].get(rel, first) != now[rel] for rel, first in state["known"].items())
+        print("%s  %s  %d files differ  %s  %s" % (copy, found["version"][:12], differ, "saved before an install" if found["why"] == "save" else "kept by " + found["why"], found["subject"]))
+
+
+def shown(rel):
+    return rel if os.path.isabs(rel) else "~/" + rel
+
+
+def read_text(path):
+    try:
+        with open(path) as handle:
+            return handle.read()
+    except FileNotFoundError:
+        return None
+
+
+def write_record(record):
+    """One JSON line per run. A failure to write it is said, not fatal."""
+    folder = os.path.join(state_home(), "dotfiles-undo")
+    try:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        with open(os.path.join(folder, "log.jsonl"), "a") as handle:
+            handle.write(json.dumps(record, sort_keys=True) + "\n")
+    except OSError as error:
+        print("dotfiles-undo: could not write its run record: %s" % error, file=sys.stderr)
+
+
+def main(argv):
+    os.umask(0o077)
+    parser = Parser(prog="dotfiles-undo", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("save", nargs="?", choices=["save"], help="keep the present files as the installed version (the setup calls this)")
+    parser.add_argument("--from", dest="came_from", metavar="SHA", help="with save: the commit installed so far, used only when nothing has been saved yet")
+    parser.add_argument("--applied", action="store_true", help="with save: the files on disk are the source commit's; record that, keep no copy")
+    way = parser.add_mutually_exclusive_group()
+    way.add_argument("--forward", action="store_true", help="go forward to the version the last undo left")
+    way.add_argument("--to", metavar="VERSION", help="go back to this saved version (a commit or a time from --list)")
+    way.add_argument("--list", action="store_true", help="show the saved versions")
+    parser.add_argument("--dry-run", action="store_true", help="say what would change; change nothing")
+    started = time.time()
+    record = {"ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "action": "undo", "outcome": "failed", "reason": None, "left": None,
+              "restored": None, "dry_run": "--dry-run" in argv, "caller": next(("%s:%s" % (kind, os.environ[name]) for kind, name in CALLERS if os.environ.get(name)), None)}
+    code = 0
+    try:
+        args = parser.parse_args(argv)
+        record["action"] = "save" if args.save else "forward" if args.forward else "list" if args.list else "undo"
+        if (args.forward or args.to or args.list or args.dry_run) if args.save else (args.came_from or args.applied):
+            parser.error("--from and --applied go with save, and the other flags do not")
+        store = Store()
+        if args.save:
+            save(store, args, record)
+        elif args.list:
+            list_copies(store, record)
+        else:
+            go(store, args, record)
+    except Stop as stop:
+        record.update(outcome=stop.outcome, reason=str(stop)[:300])
+        print("dotfiles-undo: %s" % stop, file=sys.stderr)
+        code = stop.code
+    except Exception as error:  # an unexpected failure is a failed run, recorded, never a silent pass
+        record["reason"] = "%s: %s" % (type(error).__name__, getattr(error, "filename", None) or "unexpected failure")
+        print("dotfiles-undo: failed: %s" % record["reason"], file=sys.stderr)
+        code = 1
+    record.update(exit=code, duration_ms=round((time.time() - started) * 1000))
+    write_record(record)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
