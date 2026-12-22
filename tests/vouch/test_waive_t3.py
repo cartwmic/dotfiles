@@ -434,8 +434,8 @@ class T3WaiveAdapterAndCli(unittest.TestCase):
             checked = run_cli("check", str(target), "--by", "alice", "--reviewers", json.dumps([reviewer]), "--json")
             self.assertEqual(checked.returncode, 0, checked.stderr + checked.stdout)
             receipt = json.loads(checked.stdout)
-            replies = {"neon": {"reader": "r-n", "model": reviewer["model"], "file_sha256": receipt["sha256"], "unread": [], "findings": [
-                {"kind": "hidden-risk", "section": "1", "detail": "omission", "misleads": "Thinks it can be undone"}]}}
+            replies = {"neon": {"model": reviewer["model"], "tries": [{"reader": "r-n", "reply": {"file_sha256": receipt["sha256"], "unread": [], "findings": [
+                {"kind": "hidden-risk", "section": "1", "detail": "omission", "misleads": "Thinks it can be undone"}]}}]}}
             judged = run_cli("judge", str(target), "--submission", receipt["submission"], stdin=json.dumps(replies))
             self.assertEqual(judged.returncode, 0, judged.stderr + judged.stdout)
 

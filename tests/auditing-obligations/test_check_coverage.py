@@ -142,7 +142,7 @@ class VouchVerifyTest(unittest.TestCase):
         report = str(d / "REPORT.md")
         reviewer = dict(name="neon", model="gemini-4-neon")
         receipt = json.loads(subprocess.check_output(["vouch", "check", report, "--json", "--by", "author", "--reviewers", json.dumps([reviewer])], env=env))
-        answers = {"neon": dict(reader="thread", model=reviewer["model"], file_sha256=receipt["sha256"], unread=[], findings=[])}
+        answers = {"neon": dict(model=reviewer["model"], tries=[dict(reader="thread", reply=dict(file_sha256=receipt["sha256"], unread=[], findings=[]))])}
         subprocess.run(["vouch", "judge", report, "--submission", receipt["submission"]],
                        input=json.dumps(answers), text=True, env=env, check=True)
         r = support.run("check_coverage.py", d / "OBLIGATIONS.tsv", d / "VERDICTS.tsv", "--report", d / "REPORT.md", "--vouch-verify", d / "REPORT.md", "--helpers", "7", "--rounds", "2", "--started", "2020-01-01T00:00:00Z", env=env)

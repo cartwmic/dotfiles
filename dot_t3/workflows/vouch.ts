@@ -35,76 +35,32 @@ type Payload = {
   sources: string[]; scope: string; instructions?: string;
 };
 type Finding = {
-  kind: string; reviewer?: string; section: string; line: number; column: number; detail: string; misleads?: string; label?: string;
+  kind: string; reviewer?: string; section: string; line: number; column: number; detail: string; misleads?: string;
 };
 type Receipt = {
   sha256: string; submission: string; sections: Record<string, string>;
   sources: Record<string, string>; cached: string[];
   errors: { line: number; column: number; kind: string; detail: string }[];
 };
+type Fault = { reviewer: string; thread: string; reason: string; stops: boolean; reply?: unknown };
+type Judged = { round: number; faults: Fault[]; unread: (Fault & { submission: string })[] };
 const FindingSchema = Schema.Struct({
   kind: Schema.String, reviewer: Schema.optionalKey(Schema.String), section: Schema.String,
   line: Schema.Number, column: Schema.Number, detail: Schema.String, misleads: Schema.optionalKey(Schema.String),
-  label: Schema.optionalKey(Schema.String),
 });
-// Anything at all, or the shape a reviewer is asked for. T3 throws a reply that does not fit away whole and drops fields it
-// does not know, and either could hold a risk. So "anything" comes first and wins; the shape is there for the reviewer to see.
-const ReplySchema = Schema.Union([Schema.Unknown, Schema.Struct({
+// T3 checks this shape when the reviewer hands its reply over, extra fields included, and sends it back to be corrected.
+// `vouch judge` checks what T3 lets through: blank texts, the digest and `unread`.
+const ReplySchema = Schema.Struct({
   file_sha256: Schema.String, unread: Schema.Array(Schema.String),
-  findings: Schema.Array(Schema.Struct({
-    kind: Schema.String, section: Schema.String, detail: Schema.String, misleads: Schema.optionalKey(Schema.String),
-  })),
-})]);
-const KINDS = ["note", "false-claim", "hidden-risk"];
-
-const text = (value: unknown): string => (typeof value === "string" ? value : JSON.stringify(value) ?? "").trim();
-const blank = (value: unknown) => ["", "null", "[]", "{}"].includes(text(value));
-
-// A reply or a finding may arrive as JSON inside a string.
-function parsed(value: unknown): any {
-  if (typeof value !== "string") return value;
-  try {
-    const inner = JSON.parse(value);
-    return inner && typeof inner === "object" ? inner : value;
-  } catch { return value; }
-}
-
-// Why this reader did not complete its review, or "" when it did.
-export function incomplete(reply: any, receipt: Pick<Receipt, "sha256">): string {
-  if (reply.outcome !== "done") return reply.reason || "No valid reply";
-  const { file_sha256, unread, findings } = parsed(reply.value) ?? {};
-  if (file_sha256 !== receipt.sha256) return "Did not name the submitted bytes: " + (text(file_sha256) || "no digest");
-  if (!Array.isArray(unread) || unread.length) return "Could not read " + (text(unread) || "an unnamed part");
-  return Array.isArray(findings) ? "" : "Returned no list of findings";
-}
-
-// Everything a reply says: its findings, and whatever it put anywhere else. Several replies in one count together.
-function itemsOf(value: unknown): unknown[] {
-  const reply = parsed(value);
-  if (blank(reply)) return [];
-  if (Array.isArray(reply)) return reply.flatMap(itemsOf);
-  if (typeof reply !== "object" || !["file_sha256", "unread", "findings"].some((key) => Object.hasOwn(reply, key))) return [reply];
-  const { file_sha256, unread, findings, ...rest } = reply;
-  return [...(blank(findings) ? [] : [parsed(findings)].flat()),
-    ...Object.entries(rest).filter(([, more]) => !blank(more)).flatMap(([key, more]) => Array.isArray(more) ? more : [{ [key]: more }])];
-}
-
-// Every finding a reply holds, with the gaps filled so that none is lost. Only one marked as a note does not block.
-// `label` keeps a missing or unknown kind, so the log can tell when a page failed for nothing else.
-export function findingsOf(reply: any, receipt: Pick<Receipt, "sections">) {
-  if (reply.outcome !== "done") return [];
-  return itemsOf(reply.value).map((item) => {
-    const f = parsed(item);
-    const kind = text(f?.kind).toLowerCase(), section = text(f?.section), misleads = text(f?.misleads);
-    const known = KINDS.includes(kind);
-    const found = {
-      kind: known ? kind : "hidden-risk",
-      section: Object.hasOwn(receipt.sections, section) ? section : "global",
-      detail: text(f?.detail) || misleads || text(f),
-      ...(known ? {} : { label: kind || "none" }),
-    };
-    return kind === "note" ? found : { ...found, misleads: misleads || "The reviewer did not say" };
-  });
+  findings: Schema.Array(Schema.Union([
+    Schema.Struct({ kind: Schema.Literals(["note"]), section: Schema.String, detail: Schema.String }),
+    Schema.Struct({ kind: Schema.Literals(["false-claim", "hidden-risk"]), section: Schema.String, detail: Schema.String, misleads: Schema.String }),
+  ])),
+});
+// T3's words for a turn that never started or was cut short. Only then is the reviewer asked again: after anything else it may
+// have said something that could not be read, and asking again would hide it.
+export function cutShort(reply: any): boolean {
+  return reply.outcome !== "done" && /^the agent(?: could not be started|'s turn was )/.test(reply.reason ?? "");
 }
 
 function brief(seat: Reviewer, p: Payload, file: string, receipt: Receipt): string {
@@ -190,74 +146,68 @@ workflow("vouch", {
     findings.push({ kind: e.kind, section: "", line: e.line, column: e.column, detail: e.detail });
   }
   const seats: Reviewer[] = start.seats ? JSON.parse(start.seats) : [];
-  let round = 0;
-  const failures: { reviewer: string; reason: string }[] = [];
-  let unfinished = false;
+  let judged: Judged = { round: 0, faults: [], unread: [] };
   let verifyExit = -1;
   let signed = false;
   if (receipt && !findings.length) {
-    const reviews = yield* Effect.all(seats.map((seat) => Effect.gen(function* () {
+    const sent = yield* Effect.all(seats.map((seat) => Effect.gen(function* () {
       const review = (name: string) => agent.try(name, {
         project: p.project, model: modelOf(seat), title: "Vouch " + seat.name + ": " + p.name,
         interactionMode: "plan", timeout: "20 minutes", returns: ReplySchema, brief: brief(seat, p, file, receipt),
       });
       const first = yield* review("review-" + seat.name);
-      if (!incomplete(first, receipt)) return { seat, tries: [first] };
       // A prefix, not a suffix: reviewers named x and x-retry may both be configured.
-      return { seat, tries: [first, yield* review("retry-" + seat.name)] };
+      return { seat, tries: cutShort(first) ? [first, yield* review("retry-" + seat.name)] : [first] };
     })), { concurrency: "unbounded" });
-    const replies: Record<string, unknown> = {};
-    for (const { seat, tries } of reviews) {
-      const reply = tries.at(-1)!;
-      const reasons = tries.map((r) => incomplete(r, receipt));
-      failures.push(...reasons.filter(Boolean).map((why) => ({ reviewer: seat.name, reason: why.slice(0, 500) })));
-      const reason = reasons.at(-1)!;
-      // The retry adds to what the first try found. It never replaces it.
-      const found = tries.flatMap((r) => findingsOf(r, receipt));
-      for (const item of found) {
-        findings.push({ ...item, reviewer: seat.name, line: Number(item.section) || 0, column: 0 });
+    for (const { seat, tries } of sent) {
+      for (const f of tries.flatMap((t: any) => t.outcome === "done" ? t.value.findings : [])) {
+        findings.push({ ...f, reviewer: seat.name, line: Number(f.section) || 0, column: 0 });
       }
-      if (reason) {
-        unfinished = true;
-        findings.push({ ...problem("Failed twice. " + reason, "reviewer-failed"), reviewer: seat.name });
-        continue;
-      }
-      replies[seat.name] = { file_sha256: receipt.sha256, unread: [], findings: found, reader: reply.thread.threadId, model: seat.model };
     }
-    if (!unfinished) {
-      const result = yield* step("record", {
-        returns: Schema.Struct({ code: Schema.Number, round: Schema.Number, signed: Schema.Boolean, error: Schema.String }),
-      }, Effect.gen(function* () {
-        const saved = yield* Effect.promise(() => runCommand(bin, ["judge", file, "--submission", receipt.submission],
-          { timeout: 60_000, input: JSON.stringify(replies) }));
-        if (saved.code !== 0) return { code: -1, round: 0, signed: false, error: saved.stderr || "Cannot record the reviews" };
-        const v = yield* Effect.promise(() => vouchVerify(runCommand, bin, file));
-        const ok = v.code === 0 && v.json?.file === file && v.json.sha256 === receipt.sha256 && v.json.sign_off === true;
-        const blocked = findings.some((f) => f.kind !== "note");
-        return { code: v.code ?? -1, round: JSON.parse(saved.stdout).round, signed: ok, error: ok || blocked ? "" : v.detail || "Sign-off refused" };
-      }));
-      ({ code: verifyExit, round, signed } = result);
-      if (result.error) findings.push(problem(result.error));
+    const result = yield* step("record", {
+      returns: Schema.Struct({ code: Schema.Number, judged: Schema.String, signed: Schema.Boolean, error: Schema.String }),
+    }, Effect.gen(function* () {
+      const replies = Object.fromEntries(sent.map(({ seat, tries }) => [seat.name, { model: seat.model, tries: tries.map((t: any) => ({
+        reader: t.thread?.threadId ?? "", ...(t.outcome === "done" ? { reply: t.value } : { failed: t.reason ?? "" }),
+      })) }]));
+      const saved = yield* Effect.promise(() => runCommand(bin, ["judge", file, "--submission", receipt.submission],
+        { timeout: 60_000, input: JSON.stringify(replies) }));
+      if (saved.code !== 0) return { code: -1, judged: saved.stdout, signed: false, error: saved.stderr || "Cannot record the reviews" };
+      const v = yield* Effect.promise(() => vouchVerify(runCommand, bin, file));
+      const ok = v.code === 0 && v.json?.file === file && v.json.sha256 === receipt.sha256 && v.json.sign_off === true;
+      const explained = findings.some((f) => f.kind !== "note") || !JSON.parse(saved.stdout).round;
+      return { code: v.code ?? -1, judged: saved.stdout, signed: ok, error: ok || explained ? "" : v.detail || "Sign-off refused" };
+    }));
+    ({ code: verifyExit, signed } = result);
+    if (result.judged) judged = JSON.parse(result.judged);
+    if (result.error) findings.push(problem(result.error));
+    for (const f of judged.faults.filter((f) => f.stops)) {
+      findings.push({ ...problem("Its reply cannot be counted: " + f.reason, "reviewer-failed"), reviewer: f.reviewer });
     }
   }
+  // First, because the notice is cut short. A rerun shows these too, until somebody marks them as read.
+  findings.unshift(...judged.unread.map((r) => ({ ...problem(
+    "Read this, then run: vouch read '" + file.replaceAll("'", "'\\''") + "' --submission " + r.submission + " --by YOU --found misleading|notes|nothing. "
+    + r.reason + ", in thread " + r.thread + (r.reply === undefined ? "" : ": " + JSON.stringify(r.reply)), "unread-reply"), reviewer: r.reviewer })));
 
-  const blocking = findings.filter((f) => f.kind !== "note");
+  const { round, faults } = judged;
+  const unread = findings.filter((f) => f.kind === "unread-reply");
   const notes = findings.filter((f) => f.kind === "note");
+  const blocking = findings.filter((f) => !unread.includes(f) && !notes.includes(f));
   const passed = signed && !blocking.length;
   const rounds = round ? 1 : 0;
-  const outcome = passed ? "passed" : unfinished ? "reviewer-failed" : rounds ? "blocked" : "check-failed";
+  const outcome = passed ? "passed" : faults.some((f) => f.stops) ? "reviewer-failed" : rounds ? "blocked" : "check-failed";
   const show = (f: Finding) => f.kind + (f.reviewer ? " (" + f.reviewer + ")" : "")
-    + (f.line ? " at " + f.line + ":" + f.column : "") + " " + f.detail + (f.misleads ? " Misleads: " + f.misleads : "")
-    + (f.label ? " (blocks because its label is unclear: " + f.label + ")" : "");
-  const summary = [passed ? "Signed off " + file : file + ": " + blocking.map(show).join("\n"),
+    + (f.line ? " at " + f.line + ":" + f.column : "") + " " + f.detail + (f.misleads ? " Misleads: " + f.misleads : "");
+  const summary = [...unread.map(show), passed ? "Signed off " + file : file + ": " + blocking.map(show).join("\n"),
     ...(notes.length ? ["Notes, which do not block:", ...notes.map(show)] : [])].join("\n");
   const cached = receipt?.cached ?? [];
   yield* step("log", { returns: Schema.Boolean }, Effect.gen(function* () {
     const row = { workflow: "vouch", run: p.name, id: run.id, stage: "end", outcome, rounds, passed,
       duration_ms: Date.now() - start.started, file: path.basename(file), submission: receipt?.submission,
-      checks: blocking.map((f) => f.kind), label_only: blocking.length > 0 && blocking.every((f) => f.label), notes: notes.length, cached: cached.length, verify_exit: verifyExit,
+      checks: blocking.map((f) => f.kind), notes: notes.length, cached: cached.length, verify_exit: verifyExit,
       page: createHash("sha256").update(file).digest("hex").slice(0, 12), round, reviewers: seats.length,
-      failures, error: blocking.find((f) => f.kind === "workflow")?.detail.slice(0, 500) };
+      failures: faults.map(({ reviewer, reason }) => ({ reviewer, reason: reason.slice(0, 500) })), unread: unread.length, error: blocking.find((f) => f.kind === "workflow")?.detail.slice(0, 500) };
     appendWorkflowRow(row);
     const log = process.env.VOUCH_LOG || path.join(path.dirname(workflowLogPath()), "vouch.jsonl");
     fs.mkdirSync(path.dirname(log), { recursive: true });

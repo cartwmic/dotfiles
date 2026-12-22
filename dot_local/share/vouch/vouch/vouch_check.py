@@ -281,37 +281,59 @@ def reviewer_list(text):
 BLOCKING = {"precision": "false-claim", "recall": "hidden-risk"}
 
 
-def judge_replies(receipt, replies, writers):
-    """Turn one complete reply from every reviewer in the receipt into the precision and recall records."""
-    if not isinstance(replies, dict) or set(replies) != {r["name"] for r in receipt["reviewers"]}:
-        raise ValueError("Expected one reply from each of " + ", ".join(r["name"] for r in receipt["reviewers"]))
+def reply_fault(receipt, reply):
+    """Why a reviewer's reply cannot be counted, or "" when it has exactly the form asked for."""
+    if not isinstance(reply, dict) or set(reply) != {"file_sha256", "unread", "findings"}:
+        return "it does not hold exactly file_sha256, unread and findings"
+    if reply["file_sha256"] != receipt["sha256"]:
+        return "it does not name the submitted bytes"
+    if reply["unread"] != []:
+        return "it says it could not read everything"
+    if not isinstance(reply["findings"], list):
+        return "findings is not a list"
+    for n, item in enumerate(reply["findings"], 1):
+        kind = item.get("kind") if isinstance(item, dict) else None
+        texts = {"kind", "section", "detail"} | ({"misleads"} if kind != "note" else set())
+        if kind not in ("note", *BLOCKING.values()):
+            return f"finding {n} has no known kind"
+        if set(item) != texts or not all(isinstance(v, str) and v.strip() for v in item.values()):
+            return f"finding {n}, a {kind}, does not hold exactly {', '.join(sorted(texts))}, each with text"
+    return ""
+
+
+def judge_replies(receipt, sent, writers):
+    """Read every try of every reviewer in the receipt. Returns (records, faults).
+
+    A reviewer's last try counts, and only when its form is exact. With every last try usable, `records` holds the precision and
+    recall judgments. Otherwise it is empty and the page is not judged. `faults` holds every try that could not be counted."""
+    if not isinstance(sent, dict) or set(sent) != {r["name"] for r in receipt["reviewers"]}:
+        raise ValueError("Expected the tries of each of " + ", ".join(r["name"] for r in receipt["reviewers"]))
     used = {same_person(w) for w in writers}
-    readers, findings = [], []
+    readers, findings, faults = [], [], []
     for name, model in ((r["name"], r["model"]) for r in receipt["reviewers"]):
-        reply = replies[name]
-        thread = same_person(reply["reader"])
-        if reply["model"] != model:
+        if sent[name]["model"] != model:
             raise ValueError(f"{name}: expected model {model}")
-        if not thread or thread in used:
-            raise ValueError(f"{name}: the reader thread wrote this file or already read it")
-        if reply["file_sha256"] != receipt["sha256"] or reply["unread"] != []:
-            raise ValueError(f"{name}: did not read these exact bytes in full")
-        if not isinstance(reply["findings"], list):
-            raise ValueError(f"{name}: findings must be a list")
-        used.add(thread)
-        readers.append(dict(name=name, model=model, thread=thread))
-        for item in reply["findings"]:
-            blocks = item["kind"] in BLOCKING.values()
-            if not blocks and item["kind"] != "note":
-                raise ValueError(f"{name}: unknown finding kind")
-            if item["section"] not in (*receipt["sections"], "global"):
-                raise ValueError(f"{name}: unknown section")
-            if not item["detail"].strip() or (blocks and not item["misleads"].strip()):
-                raise ValueError(f"{name}: a finding needs its detail, and a blocking one how it misleads")
-            findings.append(dict(item, reviewer=name))
+        tries, why = sent[name]["tries"], "it was never asked"
+        for n, attempt in enumerate(tries, 1):
+            thread = same_person(attempt["reader"])
+            replied = "reply" in attempt
+            if thread in used or (replied and not thread):
+                raise ValueError(f"{name}: the reader thread wrote this file or already read it")
+            if thread:
+                used.add(thread)
+            why = reply_fault(receipt, attempt["reply"]) if replied else attempt["failed"] or "it gave no reason"
+            if why:
+                faults.append(dict(reviewer=name, thread=attempt["reader"].strip(), reason=why, stops=n == len(tries), **({"reply": attempt["reply"]} if replied else {})))
+        if not why:
+            readers.append(dict(name=name, model=model, thread=thread))
+            findings += [dict(f, reviewer=name) for f in tries[-1]["reply"]["findings"]]
+    if len(readers) < len(receipt["reviewers"]):
+        return [], faults
+    records = []
     for check, kind in BLOCKING.items():
         faulty = {f["section"] for f in findings if f["kind"] == kind}
-        # A blocking finding about the whole report clears nothing.
-        cleared = [] if "global" in faulty else [i for i in receipt["sections"] if i not in faulty]
-        yield dict(t="check", kind="judgment", check=check, passed=not faulty, by="vouch judge", readers=readers,
-                   fp=receipt["sha256"], submission=receipt["submission"], cleared=cleared, findings=findings)
+        # A blocking finding about the whole report, or about a section the report does not have, clears nothing.
+        cleared = [i for i in receipt["sections"] if i not in faulty] if faulty <= set(receipt["sections"]) else []
+        records.append(dict(t="check", kind="judgment", check=check, passed=not faulty, by="vouch judge", readers=readers,
+                            fp=receipt["sha256"], submission=receipt["submission"], cleared=cleared, findings=findings))
+    return records, faults

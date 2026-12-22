@@ -54,22 +54,26 @@ drafts and do not come here.
    hidden or left out? It returns `file_sha256`, `unread` (what it could not read)
    and `findings`. A finding has `kind` (`false-claim`, `hidden-risk` or `note`),
    `section` and `detail`. The two blocking kinds also say in `misleads` what a
-   reader would wrongly believe or decide. A badly filled reply loses nothing: an
-   unknown section becomes `global`, whatever stands outside `findings` counts as a
-   finding, and any finding not marked `note` blocks. One with a missing or unknown
-   kind becomes a `hidden-risk` whose `label` says what the reviewer wrote.
-3. A reader that fails, times out, returns `unread`, does not name this digest or
-   gives no list of findings is asked once more in a fresh thread. Every finding in
-   its first reply still counts, notes included. If the retry fails too, the outcome is
-   `reviewer-failed`, naming the reviewer and the reason. The page is not signed
-   off, and it is not a round on the page.
-4. The workflow passes the replies, by reviewer name and with each `model` and
+   reader would wrongly believe or decide.
+3. A reply counts only in exactly that form: no other field, every text filled,
+   this digest and an empty `unread`. T3 refuses a wrong shape when the reviewer hands
+   it over and asks for a corrected one. `judge` refuses the rest. Nothing is guessed
+   and the reviewer is not asked again, because that could hide what it said: the
+   outcome is `reviewer-failed`, the page is not signed off, and it is not a round.
+   This holds for a reply with nothing but wording notes too. Only a reader that never
+   started or was cut short is asked once more, in a fresh thread.
+4. The workflow passes every try, by reviewer name and with each `model` and
    `reader` thread ID, to `vouch judge FILE --submission ID` on stdin. This local
    interface trusts the workflow and local record store. It refuses a missing or
    extra reviewer, another model, a thread that wrote the file or already read it,
-   stale inputs and repeat submissions. It prints `{"round": N}`: the recorded
-   reviews of this path since it last signed off, this one included. A review cut
-   off before both its records were written does not count.
+   stale inputs and repeat submissions. It prints `round`, the recorded reviews of
+   this path since it last signed off, this one included (0 when a reply could not be
+   counted; a review cut off before both its records were written does not count),
+   `faults`, the tries that could not be counted, and `unread`.
+5. `unread` holds every such try on this path, from earlier submissions too, with its raw
+   reply, or only its thread ID when T3 refused it. Each result lists them first, as
+   `unread-reply`, whether or not the page passes, until the lead has read them and runs
+   `vouch read FILE --submission ID --by WHO --found misleading|notes|nothing`.
 
 The result includes `passed`, `outcome` (`passed`, `blocked`, `reviewer-failed` or
 `check-failed`), `rounds` (one when a review was recorded, else zero), `findings`,
@@ -155,29 +159,35 @@ Content, command and lowering records retain the kit format. Mechanical checks
 record evidence and scope hashes, section hashes, errors and the submission ID.
 `judge` appends one `precision` record, failed by any false claim, and one `recall`
 record, failed by any hidden risk. Both hold the readers (name, model, thread),
-the cleared sections and every finding, notes included. A torn final line is ignored
+the cleared sections and every finding, notes included. It also appends an
+`unusable-reply` record for each try that had a thread and could not be counted, and
+`read` appends a `read` record. A torn final line is ignored
 with a warning and removed on append. Other malformed JSON fails closed.
 
 Each command and workflow writes to
 `${XDG_STATE_HOME:-~/.local/state}/agent-ops/vouch.jsonl` (override with
 `VOUCH_LOG`). Workflow rows include elapsed time, document name, `page` (the first
 12 hex digits of the SHA-256 of its absolute path), submission, outcome, blocking
-finding kinds, `label_only` (true when the page failed only because of missing or
-unknown labels), `notes`, reused section count, `reviewers`, `failures` (each try that
-did not finish: `reviewer` and `reason`), `error` (why the workflow itself stopped)
+finding kinds, `notes`, reused section count, `reviewers`, `failures` (each try that
+could not be counted: `reviewer` and `reason`), `unread` (how many replies wait to be
+read), `error` (why the workflow itself stopped)
 and `round` (0 when no review was recorded). They also go to `workflows.jsonl`.
 
 Change course if one misleading page passes, or if checks take more than 2 rounds
-on average over 10 pages. If pages often fail on a label alone, correct the brief the
-reviewers get. This prints the average and how many reviews failed on a label alone. A page counts once each time it
-goes through the check, with its last round. Rows without a review are left out.
+on average over 10 pages. This prints the average, how many runs stopped because a reply
+could not be counted, and how many of those held only wording notes (`--found notes`). A
+page counts once each time it goes through the check, with its last round. Runs without a
+review are left out of the average.
 
 ```
-jq -nR '[inputs | fromjson? | select(.action == "workflow" and .round > 0)] as $r
+jq -nR '[inputs | fromjson?] as $all
+  | [$all[] | select(.action == "workflow" and .round > 0)] as $r
+  | [$all[] | select(.action == "workflow" and .outcome == "reviewer-failed") | .submission] as $stops
   | [range($r | length) as $i | first($r[$i+1:][] | select(.page == $r[$i].page)) // {round: 1}
      | select(.round == 1) | $r[$i].round][-10:]
   | {pages: length, average_rounds: (if length > 0 then add / length else null end),
-     failed_on_label_only: [$r[] | select(.label_only)] | length}' ~/.local/state/agent-ops/vouch.jsonl
+     stopped_by_a_reply: ($stops | length),
+     only_notes: [$all[] | select(.action == "read" and .found == "notes" and IN(.submission; $stops[]))] | length}' ~/.local/state/agent-ops/vouch.jsonl
 ```
 
 To undo, revert the merge with `git revert -m 1 MERGE_COMMIT`.

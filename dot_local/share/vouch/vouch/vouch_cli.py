@@ -100,6 +100,7 @@ def verify_next(t: Typed) -> str:
 OPTIONS = {
     "check": ("json", "sources", "scope", "root", "by", "reviewers"),
     "judge": ("submission",),
+    "read": ("submission", "by", "found"),
     "add": ("by", "level", "dir"),
     "lower": ("by", "reason", "dir"),
     "run": ("by", "dir"),
@@ -110,7 +111,8 @@ ALL_OPTIONS = ("by", "level", "dir", "reason", "decision")
 BOOLEANS = ("json",)  # a flag that takes no value: `--json` is on, and the word after it is not its value
 USAGE = {
     "check": "FILE [--sources FILE ...] [--root DIR] [--scope TEXT] [--json] [--by WRITER --reviewers JSON]   mechanical checks. --by starts a sign-off submission that every named reviewer must read",
-    "judge": "FILE --submission ID   record every reviewer's structured reply from stdin and print the review round",
+    "judge": "FILE --submission ID   record every reviewer's structured reply from stdin; print the review round and the replies that could not be counted",
+    "read": "FILE --submission ID --by WHO --found misleading|notes|nothing   say you read that submission's replies that could not be counted, and the worst they held",
     "add": "FILE --by WHO --level LEVEL [--dir DIR]   record the file's exact bytes, who recorded it, when, and its level",
     "lower": "FILE LEVEL --by WHO --reason TEXT [--dir DIR]   record that the file goes out at a lighter level, with a reason; refused if a check ran and found faults",
     "run": "CHECK FILE [--by WHO] [--dir DIR] -- COMMAND...   run the command ({file} is the file), record its exit code as the check: 0 is a pass",
@@ -313,21 +315,45 @@ def cmd_judge(call: Call) -> int:
     if not current or not current["passed"] or current["submission"] != call.values.get("submission"):
         raise VouchError("No matching successful mechanical check")
     token = current["submission"]
-    if any(r.get("submission") == token and r.get("kind") == "judgment" for r in records):
+    if any(r.get("submission") == token and (r.get("kind") == "judgment" or r.get("t") == "unusable-reply" and r["stops"]) for r in records):
         raise VouchError("This submission was already judged")
     writers = [*d.writers(records, current["fp"]),
                *(r.get("writer") for r in records if r.get("kind") == "mechanical" and r.get("fp") == current["fp"])]
     try:
-        rows = list(judge_replies(current, json.load(sys.stdin), writers))
+        rows, faults = judge_replies(current, json.load(sys.stdin), writers)
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise VouchError(f"Invalid judgment: {exc}") from exc
-    if current["fp"] != d.fingerprint(ports.files.read(path)) or not u.inputs_current(ports, current):
-        raise VouchError("Report or evidence changed during review")
-    for row in rows:
+    changed = current["fp"] != d.fingerprint(ports.files.read(path)) or not u.inputs_current(ports, current)
+    if changed:
+        rows = []
+    # Kept even when the review comes to nothing. A try that never got a thread left nothing to read.
+    kept = [dict(f, t="unusable-reply", file=path, fp=current["fp"], submission=token) for f in faults if f["thread"]]
+    for row in [*kept, *rows]:
         ports.store.append(dict(row, at=ports.clock.now()))
-    call.out(json.dumps({"round": u.review_round(ports.store.records(), path)}))
-    _note(call, path, current["fp"], outcome="recorded", submission=token,
+    records = ports.store.records()
+    call.out(json.dumps({"round": u.review_round(records, path) if rows else 0, "faults": faults, "unread": u.unread_replies(records, path)}))
+    if changed:
+        raise VouchError("Report or evidence changed during review")
+    _note(call, path, current["fp"], outcome="recorded" if rows else "not-judged", submission=token,
           failed=[r["check"] for r in rows if not r["passed"]])
+    return 0
+
+
+def read_next(t: Typed) -> str:
+    return f"{t.program} read {file_of(t)} --submission ID --by WHO --found misleading|notes|nothing"
+
+
+def cmd_read(call: Call) -> int:
+    path = os.path.abspath(_one_file("read", call.positionals))
+    token, by, found = (text_of(call.values.get(k)) for k in ("submission", "by", "found"))
+    if not token or not by or found not in ("misleading", "notes", "nothing"):
+        raise Usage("read needs --submission ID, --by WHO and --found misleading, notes or nothing")
+    ports = _ports(call, path)
+    if token not in {r["submission"] for r in u.unread_replies(ports.store.records(), path)}:
+        raise VouchError(f"{path}: submission {token} has no unread reply")
+    ports.store.append(dict(t="read", file=path, submission=token, by=by, found=found, at=ports.clock.now()))
+    call.out(f"{path}: marked as read")
+    _note(call, path, submission=token, found=found)
     return 0
 
 
@@ -487,8 +513,8 @@ def _verify_body(path: str, result: u.Verdict) -> Dict[str, Any]:
     }
 
 
-COMMANDS: Dict[str, Callable[[Call], int]] = {"check": cmd_check, "judge": cmd_judge, "add": cmd_add, "lower": cmd_lower, "run": cmd_run, "verify": cmd_verify, "waive": cmd_waive}
-NEXT: Dict[str, Callable[[Typed], str]] = {"check": check_next, "judge": check_next, "add": add_next, "lower": lambda t: lower_next(t), "run": run_next, "verify": verify_next, "waive": waive_next}
+COMMANDS: Dict[str, Callable[[Call], int]] = {"check": cmd_check, "judge": cmd_judge, "read": cmd_read, "add": cmd_add, "lower": cmd_lower, "run": cmd_run, "verify": cmd_verify, "waive": cmd_waive}
+NEXT: Dict[str, Callable[[Typed], str]] = {"check": check_next, "judge": check_next, "read": read_next, "add": add_next, "lower": lambda t: lower_next(t), "run": run_next, "verify": verify_next, "waive": waive_next}
 
 
 # ---- the log ------------------------------------------------------------------------------------------------------------------------

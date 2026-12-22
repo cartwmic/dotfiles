@@ -451,11 +451,17 @@ def review_round(records, path):
     A review cut off between its two records counts for nothing."""
     count, signed = 0, False
     for check in [r for r in records if r.get("kind") == "mechanical" and r.get("file") == path]:
-        review = [r for r in records if r.get("submission") == check["submission"] and r is not check]
+        review = [r for r in records if r.get("submission") == check["submission"] and r["t"] in ("check", "waive") and r is not check]
         if {"precision", "recall"} <= {r.get("check") for r in review}:
             count = 1 if signed else count + 1
             signed = any(r["t"] == "waive" for r in review) or all(r["passed"] for r in review)
     return count
+
+
+def unread_replies(records, path):
+    """Replies about this path that could not be counted and that nobody has marked as read. A later review does not clear them."""
+    read = {r["submission"] for r in records if r.get("t") == "read"}
+    return [r for r in records if r.get("t") == "unusable-reply" and r["file"] == path and r["submission"] not in read]
 
 
 def inputs_current(ports, receipt):

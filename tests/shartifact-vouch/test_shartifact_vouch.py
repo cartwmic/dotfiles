@@ -349,7 +349,7 @@ class Publisher(Base):
         reviewer = dict(name="neon", model="gemini-4-neon")
         receipt = json.loads(subprocess.check_output(
             [binary, "check", self.doc, "--json", "--by", "author", "--reviewers", json.dumps([reviewer])], env=self.env()))
-        answers = {"neon": dict(reader="thread", model=reviewer["model"], file_sha256=receipt["sha256"], unread=[], findings=[])}
+        answers = {"neon": dict(model=reviewer["model"], tries=[dict(reader="thread", reply=dict(file_sha256=receipt["sha256"], unread=[], findings=[]))])}
         subprocess.run([binary, "judge", self.doc, "--submission", receipt["submission"]],
                        text=True, input=json.dumps(answers), env=self.env(), check=True)
         published = self.run_publish("--title", "Notes", "--sign-off", str(self.doc))

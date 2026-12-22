@@ -896,6 +896,8 @@ function decodeReply(schema, v, where) {
   if (schema && schema._rec) { if (!v || typeof v !== 'object' || Array.isArray(v)) fail1('expected a record object'); const out = {}; for (const k of Object.keys(v)) { out[k] = decodeReply(schema._rec.value, v[k], `${where}[${k}]`); } return out; }
   if (schema && typeof schema === 'object') {
     if (!v || typeof v !== 'object' || Array.isArray(v)) fail1(`expected an object, got ${Array.isArray(v) ? 'an array' : typeof v}`);
+    const extra = Object.keys(v).filter((k) => !Object.hasOwn(schema, k)); // T3 refuses a field it was not told about when the agent hands its reply over
+    if (extra.length) fail1(`unexpected ${extra.join(', ')}`);
     const out = {};
     for (const k of Object.keys(schema)) { const d = decodeReply(schema[k], v[k], `${where}.${k}`); if (d !== undefined || !(schema[k] && schema[k]._opt !== undefined)) out[k] = d; }
     return out;
@@ -972,7 +974,7 @@ function runAgent(name, opts) {
       value = decodeReply(opts.returns, textToStruct(opts.returns, value), 'reply');
     } catch (err) {
       agentCalls[agentCalls.length - 1].misfit = true;
-      return { outcome: 'failed', reason: `the reply did not match \`returns\` after 2 re-asks: ${err.message}` };
+      return { outcome: 'failed', reason: `the agent's result did not fit: ${err.message}`, thread: { threadId: opts.thread ? opts.thread.threadId : `thr-${++threadSeq}` } };
     }
   }
   const finished = { outcome: 'done', value, thread: { threadId: opts.thread ? opts.thread.threadId : `thr-${++threadSeq}` } };
