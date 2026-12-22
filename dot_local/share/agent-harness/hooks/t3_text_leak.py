@@ -10,7 +10,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
 
 from t3_text_gate import CheckBroken
 
@@ -33,18 +32,19 @@ LOCATION = {
 }
 NO_WAY = 'has no logged way past: say it in other words, or ask a person to start the harness with T3_TEXT_LEAK_OFF="reason".'
 COMMENT = "public-text-check --repo {0} --file comment=F && gh %s comment N --repo {0} --body-file F"
+MORE = "The command can ask for more in the text, such as a `Plane:` line for a pull request: add it and run it again. "
 # tool: what to do about a false hit, and the command for it. The shell rules (bash_rules.py) let the command run, and its skip is logged. {0} is the repository.
 RETRY = {
-    "pull_request_create": ("T is the title and F a file with the body, not empty. In the checkout of the branch, with --base and --draft added if the call had them, run",
+    "pull_request_create": ("T is the title and F a file with the body, not empty. " + MORE + "In the checkout of the branch, with --base and --draft added if the call had them, run",
                             "pr-open --repo {0} --title T --body-file F"),
     "pull_request_update": ("Send labels, reviewers and state on their own. The title or body of a closed or merged pull request " + NO_WAY + " For an open one, T is the title "
-                            "and F a file with the body, both as they should be after the edit, not empty. Run", "pr-open --edit N --repo {0} --title T --body-file F"),
+                            "and F a file with the body, both as they should be after the edit, not empty. " + MORE + "Run", "pr-open --edit N --repo {0} --title T --body-file F"),
     "pull_request_respond": ("If the call had `resolved`, send it again without the text. Then post the text from a file F as a comment; for a review thread, put its file and line on a line of their own above the text, which stays as it was. Run",
                              COMMENT % "pr"),
     "pull_request_review": ("Send the review again without the blocked text: the verdict, the other line comments, and a neutral summary if none is left (GitHub wants one unless you approve). "
                             "Leave that out if the text was all there was to a plain comment. Then post the text from a file F as a comment; for a line comment, put its file and line on a line of their own above the text, which stays as it was. Run",
                             COMMENT % "pr"),
-    "create_issue": ("T is the title and F a file with the body, not empty. With --label and --assignee added if the call had them, run", "issue-open --repo {0} --title T --body-file F"),
+    "create_issue": ("T is the title and F a file with the body, not empty. " + MORE + "With --label and --assignee added if the call had them, run", "issue-open --repo {0} --title T --body-file F"),
     "comment_on_issue": ("F is a file with the text. Run", COMMENT % "issue"),
 }
 
@@ -105,7 +105,6 @@ def run_checker(repo, files):
 
 
 def check(call):
-    started = time.monotonic()
     repo = repo_of(call)
     # One file per surface. The checker names a hit by surface and line, so `origins` maps that back to the field and its own line.
     # A title is read as a commit message: a squash merge makes it one, and `--title` would put the text on a command line.
@@ -123,7 +122,7 @@ def check(call):
                 handle.write("\n".join(lines[surface]).encode("utf-8", "replace"))
             files.append((surface, path))
         status, err = run_checker(repo, files)
-    details = {"repo": repo, "duration_s": round(time.monotonic() - started, 3)}
+    details = {"repo": repo}
     if status == 0:
         return None, details
     if status != 1:

@@ -15,15 +15,17 @@ To add a check: write its file and add its name to CHECKS. `call` is a Call (bel
 sent unchecked. A check bounds its own run time; all of them together must stay under the 60 s the harnesses give this hook.
 Off switch: T3_TEXT_NAME_OFF="reason" in the environment the harness starts with (T3_TEXT_LEAK_OFF for `leak`). Each call it lets through is logged.
 
-Log: one row per check and call in the guard log (vouch_adapter.log_row): {ts, action (allow|refuse|error|off), rule: "t3-text-NAME", tool, harness, cwd, reason,
-...details}. No row and no refusal holds the text.
+Log: one row per check and call in the guard log (vouch_adapter.log_row): {ts, action (allow|refuse|error|off), rule: "t3-text-NAME", tool, harness, cwd, duration_s,
+reason, ...details}. A call that cannot be read is one row with rule "t3-text-gate". No row and no refusal holds the text.
 
 Exit status: 10 the call may go; 2 refused, with the reason on stderr; for Cursor a refusal is its JSON answer with exit 0. Any other status means this script did
-not run, and the hook command (.chezmoitemplates/t3_text_gate_command) or the Pi extension then refuses the calls that carry text.
+not run, and the hook command (.chezmoitemplates/t3_text_gate_command) or the Pi extension then refuses the calls that carry text, each with
+one row: action "error", rule "t3-text-gate", reason "did not run".
 """
 import importlib
 import os
 import sys
+import time
 from collections import namedtuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I leaves it out
@@ -87,17 +89,21 @@ def run_check(name, call):
     """The refusal text, or None. Always writes one log row."""
     rule, switch = "t3-text-" + name, "T3_TEXT_%s_OFF" % name.upper()
     row = {"rule": rule, "tool": call.tool, "harness": call.harness, "cwd": call.cwd}
+    started = time.monotonic()
+
+    def log(action, **more):
+        vouch_adapter.log_row({"action": action, **row, "duration_s": round(time.monotonic() - started, 3), **more})
     off = os.environ.get(switch, "").strip()
     if off:
-        vouch_adapter.log_row({"action": "off", **row, "reason": off})
+        log("off", reason=off)
         return None
     try:
         refusal, details = importlib.import_module("t3_text_" + name).check(call)
     except Exception as exc:  # a check that breaks refuses. Only the kind of error is told: its message could hold the text.
         why = str(exc) if isinstance(exc, CheckBroken) else type(exc).__name__
-        vouch_adapter.log_row({"action": "error", **row, "reason": why})
+        log("error", reason=why)
         return "%s: %s was not sent, because the check broke: %s. A person can switch it off: start the harness with %s=\"reason\"." % (rule, call.tool, why, switch)
-    vouch_adapter.log_row({"action": "refuse" if refusal else "allow", **row, **details})
+    log("refuse" if refusal else "allow", **details)
     return "%s: %s was not sent. %s" % (rule, call.tool, refusal) if refusal else None
 
 

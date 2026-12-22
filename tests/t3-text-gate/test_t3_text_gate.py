@@ -61,8 +61,7 @@ sys.exit(status)
 def shell_names(harness, tool, args):
     """The ways HARNESS names a T3 tool call, as (tool_name, tool_input)."""
     if harness == "cursor":
-        dynamic = {"namespace": "t3-code", "toolName": tool}
-        return [("MCP:" + tool, args), ("CallDynamicTool", {**dynamic, "arguments": args}), ("CallDynamicTool", {**dynamic, "arguments": json.dumps(args)})]
+        return [("MCP:" + tool, args)] + [("CallDynamicTool", {"namespace": server, "toolName": tool, "arguments": form}) for server in ("t3-code", "t3_code") for form in (args, json.dumps(args))]
     return [("mcp__%s__%s" % ("t3_code" if harness == "codex" else "t3-code", tool), args)]
 
 
@@ -245,6 +244,37 @@ class Broken(Gate):
             for body in (CLEAN, 'T3 has {"namespace": "t3-code", "toolName": "create_issue"}'):
                 self.assertIsNone(self.run_hook("cursor", "CallDynamicTool", {"namespace": "x", "toolName": "create_issue", "arguments": {"body": body}}))
 
+    def test_a_refusal_without_the_gate_is_one_row_without_the_text_and_a_call_that_passes_is_none(self):
+        (self.hooks / "t3_text_gate.py").unlink()
+        log, other = self.home / ".local/state/agent-harness/guard.jsonl", self.home / "other/log.jsonl"
+        for harness in ("claude", "codex", "cursor"):
+            want = {"action": "error", "rule": "t3-text-gate", "tool": None, "harness": harness, "cwd": None, "reason": "did not run"}
+            for name, tool_input in shell_names(harness, "create_issue", {"title": KEY, "body": KEY}):
+                for path, env in ((log, {}), (other, {"AGENT_HARNESS_GUARD_LOG": str(other)})):
+                    with self.subTest(harness=harness, name=name, tool_input=tool_input, log=path.name):
+                        self.assertIn("did not run", self.run_hook(harness, name, tool_input, **env))
+                        (row,) = [json.loads(line) for line in path.read_text().splitlines()]
+                        self.assertRegex(row.pop("ts"), r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+                        self.assertEqual(row, want)
+                        self.assert_text_kept_out(KEY)
+                        path.unlink()
+            for tool, args in NO_TEXT:
+                self.assertEqual(set(self.call(harness, tool, args)), {None})
+            self.assertEqual(self.rows(), [])
+
+    def test_a_log_that_cannot_be_written_changes_no_answer(self):
+        for gate in ("there", "missing"):
+            if gate == "missing":
+                (self.hooks / "t3_text_gate.py").unlink()
+            for harness in ("claude", "codex", "cursor"):
+                for name, tool_input in shell_names(harness, "pull_request_respond", {"body": ["not text"]}):
+                    with self.subTest(gate=gate, harness=harness, name=name):
+                        self.assertIsNotNone(self.run_hook(harness, name, tool_input))
+                        written = self.output
+                        for log in (self.checker / "guard.jsonl", self.home):  # its folder is a file; it is itself a folder
+                            self.assertIsNotNone(self.run_hook(harness, name, tool_input, AGENT_HARNESS_GUARD_LOG=str(log)))
+                            self.assertEqual(self.output, written)
+
     def test_a_missing_empty_or_crashing_adapter(self):
         for text in (None, "", "raise ImportError('broken')"):
             adapter = self.hooks / "vouch_adapter.py"
@@ -321,10 +351,12 @@ else:
 
 
 class Retry(Gate):
-    """The command a refusal gives for a false hit is taken from the refusal, filled in, and run through the real shell hook, the real pr-open or issue-open and the real checker."""
+    """The command a refusal gives for a false hit is taken from the refusal, filled in, and run through the real shell hook, the real pr-open or issue-open, the real checker
+    and, for a pull request, the real Plane gate of pr-body-check. The tracker is a stand-in that has one item, ABC-7."""
 
     WORD = "AsiaPacificTimeZones".upper()  # not a key; it is as long as an AWS key id and all capitals
     TITLE, TEXT, OTHER = "Rename " + WORD, "Why " + WORD + " is renamed.", "The description as it is now."
+    PLANE = "\n\nPlane: ABC-7\n"
     LOG = "kgate: step 2 is slow."  # a pattern looks for this at the start of a line
     PLACE = "b.py line 9\n"
 
@@ -340,7 +372,8 @@ class Retry(Gate):
         git("checkout", "-q", "-b", "topic")
         git("commit", "-q", "--allow-empty", "-m", "topic")
         for name, text in (("gh", POSTING_GH), ("known-limits-check", "#!/bin/sh\nexit 0\n"), ("claims", '#!/bin/sh\ncat "$2"\n'),
-                           ("pr-body-check", '#!/bin/sh\nwhile [ $# -gt 0 ]; do case $1 in --body-file) f=$2;; --claims-out) cat "$f" > "$2";; esac; shift; done\n')):
+                           ("plane-item", '#!/bin/sh\n[ "$*" = "exists ABC-7" ]\n'),
+                           ("pr-body-check", '#!/bin/sh\npython3 "{0}" gate "$@" && python3 "{0}" degraded "$@"\n'.format(HOOKS / "pr_plane_key.py"))):  # the two steps of the real one
             (self.home / "bin" / name).write_text(text)
             (self.home / "bin" / name).chmod(0o755)
         for name in ("pr-open", "issue-open"):
@@ -354,7 +387,7 @@ class Retry(Gate):
         (self.home / "coordinator/src/claims/cli.ts").write_text("")
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_TEXT_", "PUBLIC_TEXT_", "XDG_", "AGENT_HARNESS_", "GH_", "LAND_"))}
         self.env.update(HOME=str(self.home), PATH="%s:%s" % (self.home / "bin", os.environ["PATH"]), KNOWN_LIMITS_CHECK=str(self.home / "bin/known-limits-check"),
-                        AGENT_HARNESS_COORDINATOR_REPO=str(self.home / "coordinator"))
+                        AGENT_HARNESS_COORDINATOR_REPO=str(self.home / "coordinator"), PR_BODY_CHECK_PLANE_ITEM=str(self.home / "bin/plane-item"))
 
     def shell_refusal(self, command):
         payload = json.dumps({"tool_name": "Bash", "cwd": str(self.work), "tool_input": {"command": command}})
@@ -365,8 +398,8 @@ class Retry(Gate):
     def lines(self, path):
         return [json.loads(line) for line in (self.home / path).read_text().splitlines()] if (self.home / path).exists() else []
 
-    def retry(self, tool, args, text, title=None, more=""):
-        """Send the call, take the command from its refusal, fill it in, run it. Returns the words of the one post."""
+    def command_for(self, tool, args, text, title=None, more=""):
+        """Send the call, take the command from its refusal, fill it in."""
         for path in ("posts", ".local/state/public-text-check/log.jsonl"):
             (self.home / path).unlink(missing_ok=True)
         (self.refusal,) = self.call("claude", tool, args)
@@ -378,25 +411,48 @@ class Retry(Gate):
             command = re.sub(r"(?<![\w-])%s(?!\w)" % word, lambda _: value, command)
         self.assertIsNone(self.shell_refusal(command), command)
         self.assertEqual(self.lines("posts"), [])
-        done = subprocess.run(["sh", "-c", command], capture_output=True, text=True, env=self.env, cwd=self.work, timeout=60)
+        return command
+
+    def run_command(self, command):
+        return subprocess.run(["sh", "-c", command], capture_output=True, text=True, env=self.env, cwd=self.work, timeout=60)
+
+    def retry(self, *call):
+        """Run the command for a refused call. Returns the words of the one post."""
+        command = self.command_for(*call)
+        done = self.run_command(command)
         self.assertEqual(done.returncode, 0, command + done.stderr)
         self.assertEqual([r["outcome"] for r in self.lines(".local/state/public-text-check/log.jsonl")], ["refused", "skipped"])  # the T3 call, then the retry
         (post,) = self.lines("posts")
         return post
 
     def test_a_pull_request_and_an_issue(self):
-        post = self.retry("pull_request_create", {"title": self.TITLE, "body": self.TEXT, "draft": True, "base": "main"}, self.TEXT, self.TITLE, " --base main --draft")
+        post = self.retry("pull_request_create", {"title": self.TITLE, "body": self.TEXT, "draft": True, "base": "main"}, self.TEXT + self.PLANE, self.TITLE, " --base main --draft")
         self.assertIn("with --base and --draft added if the call had them", self.refusal)
-        self.assertEqual(post, ["pr", "create", "--repo", "acme/public", "--base", "main", "--head", "topic", "--title", self.TITLE, "--body-file", self.TEXT, "--draft"])
+        self.assertEqual(post, ["pr", "create", "--repo", "acme/public", "--base", "main", "--head", "topic", "--title", self.TITLE, "--body-file", self.TEXT + self.PLANE, "--draft"])
         for args in ({"title": self.TITLE}, {"title": self.TITLE, "body": self.TEXT}):
             post = self.retry("create_issue", {**args, "labels": ["bug"]}, args.get("body", self.OTHER), self.TITLE, " --label bug")
             self.assertEqual(post, ["issue", "create", "--repo", "acme/public", "--title", self.TITLE, "--body-file", args.get("body", self.OTHER), "--label", "bug"])
 
     def test_an_edit_of_the_title_the_body_or_both(self):
         for args in ({"title": self.TITLE}, {"body": self.TEXT}, {"title": self.TITLE, "body": self.TEXT}):
-            title, body = args.get("title", "The title as it is"), args.get("body", self.OTHER)
+            title, body = args.get("title", "The title as it is"), args.get("body", self.OTHER) + self.PLANE
             post = self.retry("pull_request_update", {"number": 5, **args}, body, title)
             self.assertEqual(post[:4] + [w for w in post if w.startswith(("body=", "title="))], ["api", "-X", "PATCH", "repos/acme/public/pulls/5", "body=" + body, "title=" + title])
+
+    def test_a_body_without_a_plane_line_is_refused_and_the_same_command_passes_once_it_is_added(self):
+        more = "The command can ask for more in the text, such as a `Plane:` line for a pull request: add it and run it again."
+        for tool, args, flags in (("pull_request_create", {}, " --base main"), ("pull_request_update", {"number": 5}, "")):
+            with self.subTest(tool=tool):
+                command = self.command_for(tool, {**args, "title": self.TITLE, "body": self.TEXT}, self.TEXT, self.TITLE, flags)
+                self.assertIn(more, self.refusal)
+                done = self.run_command(command)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("the PR body has no `Plane: PROJ-N` line", done.stderr)
+                self.assertEqual(self.lines("posts"), [])
+                (self.home / "text").write_text(self.TEXT + self.PLANE)
+                done = self.run_command(command)
+                self.assertEqual((done.returncode, len(self.lines("posts"))), (0, 1), done.stderr)
+        self.assertIn(more, self.call("claude", "create_issue", {"title": self.TITLE})[0])
 
     def test_a_comment_a_thread_reply_and_a_review_go_out_as_one_comment_and_the_rest_passes_without_the_text(self):
         fine = {"path": "a.py", "line": 7, "body": CLEAN}
@@ -717,6 +773,7 @@ class Functions(unittest.TestCase):
         self.assertNotIn("SECRET", text)
         (row,) = [json.loads(line) for line in text.splitlines()]
         self.assertRegex(row.pop("ts"), r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertGreaterEqual(row.pop("duration_s"), 0)
         self.assertEqual(row, want)
 
     def checker(self, status, stderr=None):
@@ -773,8 +830,7 @@ class Functions(unittest.TestCase):
         call = self.a_call("comment_on_issue", {"key": "acme/app#7"}, [("body", "HIT")])
         self.checker(0)
         refusal, details = self.leak.check(call)
-        self.assertIsNone(refusal)
-        self.assertEqual((details["repo"], sorted(details)), ("acme/app", ["duration_s", "repo"]))
+        self.assertEqual((refusal, details), (None, {"repo": "acme/app"}))
         self.checker(1)
         self.assertIn("  body line 1: made up\n", self.leak.check(call)[0])
         for status in (2, 3, -9):
@@ -794,6 +850,8 @@ class Installers(unittest.TestCase):
             self.assertEqual([t for t in TOOL_FIELDS if not re.search(matcher, name % t)], [], harness)
             self.assertEqual([t for t in ("pull_request_merge", "pull_request_read", "t3_create_issue", "create_issues") if re.search(matcher, name % t)], [], harness)
             self.assertEqual(sorted(re.search(r"\(((?:[a-z_]+\|)+[a-z_]+)\)", matcher).group(1).split("|")), sorted(TOOL_FIELDS), harness)
+        # Cursor names a deferred call by this one tool, for every server
+        self.assertEqual([n for n in ("CallDynamicTool", "CallDynamicTools", "MyCallDynamicTool", "Shell") if re.search(installed("cursor")[0][0], n)], ["CallDynamicTool"])
         pi = (ROOT / "dot_pi/private_agent/extensions/t3-text-gate/index.ts").read_text()
         self.assertEqual(sorted(re.search(r"__\(([a-z_|]+)\)\$/", pi).group(1).split("|")), sorted(TOOL_FIELDS))
         gate = (HOOKS / "t3_text_gate.py").read_text()
