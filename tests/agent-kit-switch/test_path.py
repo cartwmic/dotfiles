@@ -166,6 +166,19 @@ class BackupPolicy(unittest.TestCase):
                 with self.subTest(message=message):
                     self.assertEqual(locate(message), expected)
 
+    @unittest.skipIf(os.geteuid() == 0, "root bypasses file permissions")
+    def test_a_blamed_file_that_cannot_be_read_is_still_named(self):
+        home = os.environ["HOME"]
+        self.addCleanup(os.environ.__setitem__, "HOME", home)
+        with tempfile.TemporaryDirectory() as folder:
+            os.environ["HOME"] = folder  # The script takes its home from here when it loads.
+            locate = runpy.run_path(str(ROOT / "scripts/mise-migrate.py"))["fault_location"]
+            blamed = Path(folder, ".gitconfig")
+            blamed.write_text("SECRET\n")
+            self.assertEqual(locate(f"{blamed}:1:1"), f"{blamed}, line 1")
+            blamed.chmod(0)
+            self.assertEqual(locate(f"{blamed}:1:1"), str(blamed))
+
 
 RENAMEAT2 = {"x86_64": 316, "aarch64": 276}
 
@@ -406,7 +419,7 @@ class KitPath(unittest.TestCase):
     def test_restore_keeps_a_file_created_after_it_checked_the_destination(self):
         source, old, personal = self.bump_after_retiring()
         saved = Path(self.assert_log("removed", "retire-shared-mise-config")["backup"])
-        before = saved.read_bytes()
+        before, drop_in = saved.read_bytes(), personal.read_bytes()
         # Another program writes the old path while restore waits for chezmoi, after the path was seen to be free.
         slow = self.tmp / "chezmoi"
         slow.write_text(f"#!/bin/sh\necho '# made in between' > '{old}'\nexec '{CHEZMOI}' \"$@\"\n")
@@ -418,7 +431,8 @@ class KitPath(unittest.TestCase):
         refusal = self.assert_log("refused", "restore-mise")
         self.assertIn(f"existing destination {old}", refusal["error"])
         self.assertEqual(refusal["restored"], {})
-        # Moving that file aside is all a second try needs.
+        # The drop-in goes first, so it is in its backup by now. Moving the new file aside is all a second try needs.
+        self.assertEqual(Path(refusal["backup"]).read_bytes(), drop_in)
         old.rename(self.tmp / "in-between.toml")
         result = self.restore(source)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -591,24 +605,6 @@ class KitPath(unittest.TestCase):
         self.assert_log("absent", "restore-mise")
         self.assertEqual(old.read_bytes(), shared)
         self.assertEqual(personal.read_text(), "# unrelated\n")
-
-    def test_restore_rechecks_a_legacy_record_that_claimed_an_unrelated_file(self):
-        config = self.home / ".config/mise"
-        personal = config / "conf.d/00-personal.toml"
-        personal.write_text("# unrelated\n")
-        state = self.home / ".local/state/agent-harness"
-        saved = state / "backups/mise/config.toml.bak.20261221T010203.000000Z"
-        saved.parent.mkdir(parents=True)
-        shutil.copy(ROOT / "dot_config/mise/config.toml", saved)
-        action = "retire-shared-mise-config"
-        event = dict(action=action, outcome="backed-up", path=str(config / "config.toml"), backup=str(saved),
-                     personal_sha256=hashlib.sha256(personal.read_bytes()).hexdigest())
-        (state / (action + ".jsonl")).write_text(json.dumps(event) + "\n")
-        self.assertEqual(self.restore().returncode, 1)
-        self.assertIn(str(personal), self.assert_log("refused", "restore-mise")["error"])
-        self.assertEqual(personal.read_text(), "# unrelated\n")
-        self.assertTrue(saved.is_file())
-        self.assertFalse((config / "config.toml").exists())
 
     def test_restore_refuses_a_replaced_drop_in_before_moving_either_file(self):
         config = self.home / ".config/mise"

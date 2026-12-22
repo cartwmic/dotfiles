@@ -44,8 +44,11 @@ def fault_location(message):
         if not os.path.isfile(path) or not (path.parent == HOME or any(path.is_relative_to(root) for root in roots)):
             continue
         line = int(found[1] or found[3] or 0)
-        if line and line <= len(path.read_bytes().splitlines()):
-            return f"{path}, line {line}"
+        try:
+            if line and line <= len(path.read_bytes().splitlines()):
+                return f"{path}, line {line}"
+        except OSError:  # Name a file this script cannot read, and keep the failure that blamed it.
+            pass
         location = location or str(path)
     return location
 
@@ -303,7 +306,7 @@ def returned(entry, event, observed, current):
 def latest_backup(action, target, record):
     # Never fall through to an older migration after the latest one has been restored.
     for event in events(action):
-        if event["outcome"] not in ("removed", "backed-up", "cut-off") or event["path"] != str(target):
+        if event["outcome"] not in ("removed", "cut-off") or event["path"] != str(target):
             continue
         saved = recorded_path(event, target)
         observed, current = identity(saved), identity(target)
@@ -317,8 +320,7 @@ def latest_backup(action, target, record):
         digest = None
         if observed is not None and target == SHARED and mode_of(PERSONAL) is not None:
             # Pin bumps change the recorded bytes. Whichever bytes are accepted, pin their digest for this move.
-            # A record with no identity is from a version that did not check the drop-in before recording it.
-            digest = personal_digest(event.get("personal_sha256") if event.get("identity") else None)
+            digest = personal_digest(event.get("personal_sha256"))
             if not event.get("personal_sha256"):
                 raise Refused(f"No recorded ownership of {PERSONAL}")
         return restore_decision(event, target, observed, current is not None, completed), digest
