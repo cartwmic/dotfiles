@@ -227,6 +227,11 @@ class NewMergeToolTest(unittest.TestCase):
         p, rounds, _ = self.rounds_and_time([*steps, review(at(2.5), "incomplete", "v2", 7, 2), *new_land(2, "l1", 7), review(at(1), "recorded", "v3", 7, 3)])
         self.assertEqual(rounds, "1")                                                # an unfinished one counts, one after the merge does not
 
+    def test_a_reviewer_that_is_asked_again_is_still_one_round(self):
+        """What it said is saved first, so one round gets `incomplete` and then `recorded` from the same reviewer."""
+        asked = [review(at(3, 5), "incomplete", "v1", 7, 1), review(at(3, 6), "ok", "v1", 7, step="check-astra-again"), review(at(3, 6), "recorded", "v1", 7, 1), review(at(3, 6), "ok", "v1", 7, step="record-astra-again")]
+        self.assertEqual(self.rounds_and_time([*asked, *new_land(2, "l1", 7)])[1], "1")
+
     def test_a_cancelled_review_that_is_run_again_is_one_round(self):
         stopped = [review(at(3, 1), "ok", "v1", 7, stage="load", duration_ms=60000), review(at(3, 15), "cancelled", "v1", 7, stage="result", duration_ms=15 * 60000)]
         first = [review(at(3, 9), "ok", "v1", 7), review(at(3, 9), "recorded", "v1", 7, 1, duration_ms=540000)]

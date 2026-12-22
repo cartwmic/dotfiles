@@ -39,7 +39,7 @@ SAMPLE_AGE = timedelta(days=14)          # the sampler runs weekly: an older sam
 REVIEW = ("agent-traces/emitted/review", "the review log", "review findings and escaped bugs")
 
 # where land refused -> how the page says it. Any other stage in the log reads as "other"
-STAGES = {"load": "before the tests: the PR, its description or its review was not ready", "review": "in review: a reviewer failed it or did not finish",
+STAGES = {"load": "before the tests: the PR, its description or its review was not ready, or another run had the PR", "review": "in review: a reviewer failed it or did not finish",
           "adjudication": "after review: a finding was upheld and must be fixed", "compose": "in the tests with the latest main",
           "merge": "at the merge itself", "other": "at another step", "": "the log does not say where"}
 # What each guardrail stops. A rule that is not here still gets its row, under its raw name.
