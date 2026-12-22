@@ -1,9 +1,10 @@
-"""What each audit-1116 script does with a thread's seat after the shared rule has named it. Pure functions and plain values: no database, no files.
+"""What each audit-1116 script does with a thread's seat after the shared rule has named it. Plain values: no database, no script started.
 
 Run: python3 tests/steward-checks-audit/test_seat_steps.py
 """
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -12,9 +13,11 @@ os.environ.pop("AUDIT_COMPLETE_FROM", None)
 sys.dont_write_bytecode = True
 sys.path[:0] = [str(AUDIT / piece) for piece in ("A-spend-map", "B-rework", "C-time", "D-instructions")]
 import instruction_load  # noqa: E402
+import lead_rule  # noqa: E402  (the scripts put its folder on the path)
 import rework_analysis  # noqa: E402
 import rework_common  # noqa: E402
 import spend_map  # noqa: E402
+import t3_snapshot  # noqa: E402
 import time_map  # noqa: E402
 import thread_seats  # noqa: E402  (the scripts put its folder on the path)
 
@@ -45,7 +48,50 @@ class FailedBuilderRuns(unittest.TestCase):
         self.assertEqual(self.count(self.BUILDERS, runs), {("full", "cancelled"): 1, ("complete", "cancelled"): 1, ("full", "interrupted"): 1, ("complete", "interrupted"): 1})
 
 
+class Reviewers(unittest.TestCase):
+    """Threads on default instances, so only the seat or the title can tell a reviewer."""
+    THREADS = {"thread:delegated-task:r": thread("codex", "Seat: Reviewer, x"), "thread:delegated-task:b": thread("codex", "Seat: Builder, x"), "mcp:launch:old": thread("seat-reviewer", "Go")}
+
+    def seat_of(self, tid, instance):
+        return thread_seats.seat_of(self.THREADS[tid], instance)
+
+    def row(self, tid, title="Export", created="2026-12-03T10:00:00"):
+        return {"id": tid, "title": title, "instance": self.THREADS[tid].instance, "created": created}
+
+    def test_a_reviewer_thread_is_known_by_its_seat_or_its_title(self):
+        for tid, title, want in (("thread:delegated-task:r", "Export", True), ("mcp:launch:old", "Export", True), ("thread:delegated-task:b", "Export", False),
+                                 ("thread:delegated-task:b", "Re-check the export", True), ("thread:delegated-task:b", "Export review", True)):
+            with self.subTest(thread=tid, title=title):
+                self.assertEqual(rework_analysis.is_reviewer_thread(tid, self.row(tid, title), self.seat_of), want)
+
+    def test_a_reviewer_is_left_out_of_the_search_for_replaced_threads(self):
+        for tid, title, created, want in (("thread:delegated-task:b", "Export", "2026-12-03T10:00:00", True), ("thread:delegated-task:r", "Export", "2026-12-03T10:00:00", False), ("mcp:launch:old", "Export", "2026-12-03T10:00:00", False),
+                                          ("thread:delegated-task:b", "Export review", "2026-12-03T10:00:00", False), ("thread:delegated-task:b", "Export", "2026-11-30T10:00:00", False)):
+            with self.subTest(thread=tid, title=title, created=created):
+                self.assertEqual(rework_analysis.may_be_replaced(self.row(tid, title, created), self.seat_of, START), want)
+
+
+class RuleFile(unittest.TestCase):
+    def test_the_rule_is_found_beside_the_audit_scripts_and_its_absence_stops_the_program(self):
+        self.assertEqual(Path(lead_rule.rule_dir(str(AUDIT))), Path(thread_seats.__file__).resolve().parent)
+        with tempfile.TemporaryDirectory() as empty, self.assertRaises(SystemExit) as stop:
+            lead_rule.rule_dir(str(Path(empty) / "steward-checks" / "audit-1116"))
+        self.assertIn("thread_seats.py is missing", str(stop.exception.code))
+
+
 class Labels(unittest.TestCase):
+    def test_spend_map_takes_the_seat_from_the_thread_then_the_brief_and_says_which(self):
+        for args, want in ((("lead", "seat-lead", "builder"), ("lead", "instance")), (("lead", "codex", "builder"), ("lead", "thread")), (("", "codex", "builder"), ("builder", "brief")), (("", None, "unattributed"), ("unattributed", "brief")),
+                           (("lead", "codex", "builder", "planner"), ("subagent of lead", "thread")), (("reviewer", "seat-reviewer", "builder", "planner"), ("subagent of reviewer", "instance")),
+                           (("", None, "builder", "planner"), ("subagent of planner", "brief")), (("", None, "builder", "unattributed"), ("subagent of no-seat", "brief"))):
+            with self.subTest(args=args):
+                self.assertEqual(spend_map.unit_seat(*args), want)
+
+    def test_the_snapshot_stores_the_seat_of_every_thread_a_report_can_name(self):
+        for ran, prs, updated, want in ((True, [], "", True), (False, ["pr"], "", True), (False, [], "2026-12-01T00:00:00", True), (False, [], "2026-11-30T23:59:59", False), (False, [], "", False)):
+            with self.subTest(ran=ran, prs=prs, updated=updated):
+                self.assertEqual(t3_snapshot.needs_seat(ran, {"prs": prs, "updated": updated}, START), want)
+
     def test_spend_map_puts_a_helper_under_the_nearest_lead_above_it(self):
         threads = {tid: {"title": title, "instance": instance, "parent": parent} for tid, title, instance, parent in (
             ("top", "Top lead", "claudeAgent", None), ("lead", "Export lead", "codex", "top"), ("builder", "Export part", "claudeAgent", "lead"), ("helper", "A helper", "claudeAgent", "builder"),

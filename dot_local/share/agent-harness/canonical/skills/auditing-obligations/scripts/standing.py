@@ -190,10 +190,15 @@ def open_store(t3_home):
     return db
 
 
+def is_read(title, thread):
+    """Whether the daily check reads a thread: Main, the Coordinator and every lead."""
+    return title == "Main" or thread_seats.is_lead(thread) or thread_seats.seat_of(thread) == "coordinator"
+
+
 def threads_in(db, start, end):
     """(thread_id, title, instance, messages) of Main, the Coordinator and every lead with a real message in [start, end)."""
     seats = thread_seats.Seats(db)
-    return [row for row in db.execute(CANDIDATES_SQL, (start, end)).fetchall() if row[1] == "Main" or seats.is_lead(row[0]) or seats.seat_of(row[0]) == "coordinator"]
+    return [row for row in db.execute(CANDIDATES_SQL, (start, end)).fetchall() if is_read(row[1], seats.thread(row[0]))]
 
 
 def safe(name):

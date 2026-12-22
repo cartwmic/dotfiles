@@ -10,6 +10,12 @@ from lead_rule import Seats  # noqa: E402
 DB = os.path.expanduser("~/.t3/userdata/statev2.sqlite")
 
 
+def needs_seat(ran, th, start):
+    """Whether a report can name this thread, so the snapshot stores its seat: it ran in the window, has a pull request, or changed since the start.
+    Reading the first message of every thread there is takes minutes."""
+    return bool(ran or th["prs"] or th["updated"] >= start)
+
+
 def snapshot(start, end, out):
     t0 = time.time()
     con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True)
@@ -48,10 +54,9 @@ def snapshot(start, end, out):
         snap["runs"].append(dict(rid=rid, tid=tid, ord=p.get("ordinal"), st=st, req=req,
                                  started=p.get("startedAt"), comp=comp, inst=p.get("providerInstanceId"),
                                  model=ms.get("model"), effort=eff, umid=p.get("userMessageId")))
-    # the seat of every thread a report can name: one active since the start, or one with a pull request (reading the first message of every thread there is takes minutes)
     seats, ran = Seats(con), {r["tid"] for r in snap["runs"]}
     for tid, th in snap["threads"].items():
-        if tid in ran or th["prs"] or th["updated"] >= start:
+        if needs_seat(tid in ran, th, start):
             th["seat"] = seats.seat_of(tid, th["inst"])
     snap["thread_updated"] = {}
     # user messages (text head only)

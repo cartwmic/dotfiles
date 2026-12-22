@@ -1,5 +1,5 @@
 """thread_seats.py: the rule for which threads are leads, and the seat a thread's work is reported under. Pure functions and plain values: no database.
-Which threads the daily check reads is in test_standing.py.
+The daily check's own query is in test_standing.py.
 
 Run: python3 tests/auditing-obligations/test_thread_seats.py
 """
@@ -8,6 +8,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(support.SCRIPTS))
+import standing  # noqa: E402
 from thread_seats import Thread, as_thread, is_lead, seat_of  # noqa: E402
 
 LEAD, NO_SEAT = "Seat: Lead · model x\nOwn the export.", "Own the export and report back."
@@ -42,6 +43,14 @@ class Rule(unittest.TestCase):
     def test_a_session_keeps_the_seat_of_the_instance_it_ran_on(self):
         moved = thread("claudeAgent", LEAD)
         self.assertEqual([seat_of(moved, i) for i in ("seat-builder", "codex", None)], ["builder", "lead", "lead"])
+
+
+class DailyCheck(unittest.TestCase):
+    def test_main_the_coordinator_and_leads_are_read(self):
+        for title, value, want in (("Main", thread("claudeAgent", "hello", by_agent=False), True), ("Export", thread("codex", LEAD), True), ("Work", thread("coordinator", NO_SEAT), True), ("Work", thread("claudeAgent", "Seat: Coordinator, x"), True),
+                                   ("Export", thread("claudeAgent", "Seat: Builder, x"), False), ("Export", thread("codex", LEAD, top_level=False), False), ("A chat", thread("claudeAgent", "hello", by_agent=False), False)):
+            with self.subTest(title=title, thread=value):
+                self.assertEqual(standing.is_read(title, value), want)
 
 
 class StoredThread(unittest.TestCase):

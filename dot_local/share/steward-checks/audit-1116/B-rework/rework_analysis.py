@@ -389,6 +389,10 @@ def idle_req_cache(idle_turn, tcost, first_req, fidx, seq, db):
 
 
 # ================================================================ reviews
+def is_reviewer_thread(tid, t, seat_of):
+    return seat_of(tid, t.get("instance")) == "reviewer" or bool(re.search(r"review|re-?check", t.get("title", "").lower()))
+
+
 def analyse_reviews(a, start_s, end_s, files, by_session, subs_of, by_agent, th, t3_seats, native, seqs, seqinfo, ql, S, tot):
     out = a.out
     items = {}
@@ -434,7 +438,7 @@ def analyse_reviews(a, start_s, end_s, files, by_session, subs_of, by_agent, th,
             if s.startswith("thread:") or s.startswith("mcp:"):
                 form = "t3-thread-id"
                 t_ = th.get(s) or {}
-                if t3_seats.seat_of(s, t_.get("instance")) == "reviewer" or re.search(r"review|re-?check", t_.get("title", "").lower()):
+                if is_reviewer_thread(s, t_, t3_seats.seat_of):
                     for nid in t_.get("natives", []):
                         fl += by_session.get(nid, [])
                         for sf in subs_of.get(nid, []):
@@ -617,6 +621,12 @@ def title_tokens(t):
     return {w for w in re.findall(r"[a-z0-9]+", t) if w not in STOP_TITLE and len(w) > 1}
 
 
+def may_be_replaced(t, seat_of, start_s):
+    """A thread another agent started in the window that a later thread can redo. A second review is not redone work. The seat is read last: it is the slow part."""
+    return (t["created"] >= start_s and t["id"].startswith(("thread:delegated-task", "mcp:launch")) and not re.search(r"review", t["title"].lower())
+            and seat_of(t["id"], t["instance"]) != "reviewer")
+
+
 def builder_runs_not_completed(th, runs, seat_of, start_s, end_s):
     """{(window, status): runs of builder threads that failed or were cancelled or interrupted}. seat_of takes a thread id and the instance that thread runs on."""
     counts = collections.Counter()
@@ -643,8 +653,7 @@ def analyse_sessions(a, start_s, end_s, db, files, by_session, subs_of, th, t3_s
     def thread_units(t):
         return [n for n in t["natives"] if n in by_session]
     # ---- T3 sibling chains
-    cand = [t for t in th.values() if t["created"] >= start_s and (t["id"].startswith("thread:delegated-task") or t["id"].startswith("mcp:launch"))
-            and not re.search(r"review", t["title"].lower()) and t3_seats.seat_of(t["id"], t["instance"]) != "reviewer"]
+    cand = [t for t in th.values() if may_be_replaced(t, t3_seats.seat_of, start_s)]
     groups = collections.defaultdict(list)
     for t in cand:
         groups[t["parent"]].append(t)

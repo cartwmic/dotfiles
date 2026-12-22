@@ -228,6 +228,14 @@ class T3:
         self.seats = Seats(c)
 
 
+def unit_seat(t3_seat, instance, own_brief, parent_brief=None):
+    """(seat, where it came from) of one transcript. parent_brief is given for a Task subagent, which runs inside its parent: its seat is "subagent of <parent seat>"."""
+    source = "instance" if INSTANCE_SEAT.get(instance) else "thread" if t3_seat else "brief"
+    if parent_brief is None:
+        return t3_seat or own_brief, source
+    return "subagent of " + (t3_seat or (parent_brief if parent_brief != "unattributed" else "no-seat")), source
+
+
 def workstream_of(threads, is_lead, ws, tid):
     """Walk parentThreadId up from the thread: the coordinator's own thread -> 'coordinator'; else nearest lead ancestor's title; else 'unmapped:<root title>'.
     `ws` maps a thread id to a workstream name; it is empty now that no ledger is read."""
@@ -571,15 +579,14 @@ def main():
             inst = inst or t3.th[tid]["instance"]
             t3_seat = t3.seats.seat_of(tid, inst)
         if harness == "claude" and fm["is_sub"]:
-            # a Task subagent runs inside its parent: seat = "subagent of <parent seat>"; thread = the parent's thread
+            # a Task subagent's thread is its parent's thread
             psm = SEAT_RE.search((pfp or "")[:6000])
             pbrief = brief_seat(pfp, psm.group(1).strip().lower() if psm else None, phuman)
-            pseat = t3_seat or (pbrief if pbrief not in ("unattributed",) else "no-seat")
-            seat = "subagent of " + pseat
+            seat, seat_src = unit_seat(t3_seat, inst, own_brief, pbrief)
             brief = own_brief if own_brief != "unattributed" else "helper of " + pbrief   # baseline rule
             instance_seat = "subagent of " + (INSTANCE_SEAT.get(inst) or "?")
         else:
-            seat = t3_seat or own_brief
+            seat, seat_src = unit_seat(t3_seat, inst, own_brief)
             brief = own_brief
             instance_seat = INSTANCE_SEAT.get(inst) or ("(%s)" % inst if inst else "(no thread)")
         if tid:
@@ -588,7 +595,7 @@ def main():
             wsname, how = "no-thread:" + ("pi" if harness == "pi" else (fm.get("entrypoint") or "?")), "none"
         kind = classify_kind(seat, title, fp)
         return dict(unit=fm.get("unit") or fm["path"], session=sess or fm["path"], harness=harness, is_sub=int(bool(fm.get("is_sub"))),
-                    seat=seat, seat_inst=instance_seat, seat_brief=brief, instance=inst or "", seat_src="instance" if INSTANCE_SEAT.get(inst) else "thread" if t3_seat else "brief",
+                    seat=seat, seat_inst=instance_seat, seat_brief=brief, instance=inst or "", seat_src=seat_src,
                     thread=tid or "", title=title[:90], workstream=wsname, ws_how=how, kind=kind, cwd=fm.get("cwd") or "",
                     entrypoint=fm.get("entrypoint") or "", first_ts=None, brief_head=(fp or "")[:160].replace("\n", " "))
 
