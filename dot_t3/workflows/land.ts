@@ -22,6 +22,7 @@ type Protection = { names: string[]; strict: boolean } | null;
 type Combined = { base: string; head: string; tree: string };
 type Question = { key: string; decision: string };
 type Override = ReturnType<typeof overrideTarget> | null;
+const unanswered = (reason: string) => reason.includes("Await owner decision ");
 // What the steps after the merge need of a PR, as it was when the merge was sent.
 const noteOf = ({ pr, head, title, body }: Pin) => ({ pr, head, title, plane: field(body, "Plane"), left: /^Remaining: *(\S.*)$/m.exec(body)?.[1].trim() ?? "" });
 
@@ -63,7 +64,7 @@ function clients(p: Payload) {
       await (override ? laterNo(markQuestion(record, id, { ...mark, at: "" }).key, override) : approved(mark.card, markQuestion(record, id, mark))).catch(error => reasons.push(id + ": " + error.message));
     }
     // The owner approved this work, so only the owner can say it still fits. The lead does on personal work.
-    if (!reasons.length && item.bar === "shared" && misfits(record).length) {
+    if (reasons.every(unanswered) && item.bar === "shared" && misfits(record).length) {
       const request = fitsQuestion(record);
       await (override ? laterNo(request.key, override) : approved(await openCard(request), request)).catch(error => reasons.push("a reviewer says it does not fit what the owner approved. " + error.message));
     }
@@ -73,16 +74,22 @@ function clients(p: Payload) {
   const admit = async (pins: Pin[], base: string, override: Override): Promise<Loaded[]> => {
     for (const item of pins) await comments(item.pr);
     const loaded = await Promise.all(pins.map(item => io.load(item, base)));
+    // A card without an answer does not stop the try, so that it opens every card. A "no" does.
+    const waiting: string[] = [];
     for (const { intent, pr, head } of loaded) if (intent.exceptions.length) {
       const request = reservedQuestion(intent, pr, head);
-      await approved(await openCard(request), request);
+      await approved(await openCard(request), request).catch(error => {
+        if (!unanswered(error.message)) throw error;
+        waiting.push("#" + pr + ": " + error.message + ".");
+      });
     }
     const open: string[] = [];
     for (const item of loaded) {
       const reasons = await reviewOpen(item, override);
       if (reasons.length) open.push("#" + item.pr + ": " + reasons.join("; "));
     }
-    if (open.length) throw Error((override ? "The override does not answer this. " : "The review is not complete. ") + open.join(". ") + ". See change settle <pr>, or run change review <pr>.");
+    if (open.length) waiting.push((override ? "The override does not answer this. " : "The review is not complete. ") + open.join(". ") + ". See change settle <pr>, or run change review <pr>.");
+    if (waiting.length) throw Error(waiting.join(" "));
     return loaded;
   };
   const protection = async (personal: boolean): Promise<Protection> => {

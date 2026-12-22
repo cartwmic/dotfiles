@@ -892,6 +892,56 @@ assert.equal(result.outcome,'merged',JSON.stringify(result));
 assert(!fs.existsSync(file('decision')),'the lead approves personal work');
 """, repo='cartwmic/scratch')
 
+    def test_one_try_asks_for_every_card_a_pr_needs(self):
+        self.journey(r"""
+const {reservedQuestion}=core('intent');
+const answer=(card,ask,choice)=>{ sql("DELETE FROM transcript WHERE event->>'$.id'='"+card+"'"); if(choice) decision(card,ask,choice,choice); };
+const reserved={...record,exceptions:['spend'],card:'spend'};
+reserved.sha256=hashIntent(reserved); decision('spend',question(reserved),'approve','approve');
+fs.writeFileSync(path.join(dir,'intents',reserved.sha256+'.json'),JSON.stringify(reserved));
+data[7].body=data[7].body.replace(record.sha256,reserved.sha256);
+const target=repo+'#7@'+head, id='1-'+first.name+'-1', wait=card=>'Await owner decision '+card+', then retry land';
+decision('right',{key:'land-override:'+target,decision:'Override review for '+target+'?',choices:['override','hold']},'override','please override','incident');
+const first7='#7: '+wait('reserved')+'.', no='An answered owner card for this exact request is required';
+const incomplete=(...why)=>'The review is not complete. #7: '+why.join('; ')+'. See change settle <pr>, or run change review <pr>.';
+const unfit='a reviewer says it does not fit what the owner approved. ';
+// One serious finding left for later, and a reviewer who says the work does not fit: three cards with the reserved action.
+reviewed(7,marked('follow-up',{card:'risk'},{serious:true},false));
+const ask=reservedQuestion(reserved,7,head), risk=R.markQuestion(readRecord(repo,7),id,mark('follow-up')), fits=R.fitsQuestion(readRecord(repo,7));
+const tried=async(override='')=>{ fs.rmSync(file('decision'),{force:true}); const {outcome,summary}=await land('',[7],override,{change:null}); return outcome==='merged'?outcome:summary; };
+const lastAsked=()=>JSON.parse(fs.readFileSync(file('decision'))).key;
+assert.equal(await tried(),first7+' '+incomplete(id+': '+wait('risk'),unfit+wait('fits'))); assert.equal(lastAsked(),fits.key);
+// Two yeses of three are not enough. An override answers all but the reserved action.
+const all={reserved:ask,risk,fits};
+for(const open of Object.keys(all)){
+ for(const card of Object.keys(all)) answer(card,all[card],card===open?null:'approve');
+ for(const override of ['','right']){
+  const said=await tried(override);
+  if(override&&open!=='reserved') assert.equal(said,'merged'); else assert.match(said,new RegExp('^((?!Await).)*'+wait(open)+'((?!Await).)*$'));
+ }
+}
+// After a "no" nothing more is asked.
+for(const card of Object.keys(all)) answer(card);
+answer('reserved',ask,'reject'); assert.equal(await tried(),no); assert.equal(lastAsked(),ask.key);
+answer('reserved'); answer('risk',risk,'reject');
+assert.equal(await tried(),first7+' '+incomplete(id+': '+no)); assert.equal(lastAsked(),ask.key);
+// Nor while the review itself is not done.
+answer('risk',risk,'approve');
+for(const [change,why] of [[withFinding({},false),/is not marked/],[marked('fixed',{},{},false),/not rechecked/],
+ [r=>{ const x=marked('declined',{},{},false)(r); return {...x,rounds:x.rounds.map(at=>({...at,reviewers:[{...at.reviewers[0],skipped:['line-1']}]}))}; },/has not finished/]]){
+ reviewed(7,change); assert.match(await tried(),why); assert.equal(lastAsked(),ask.key);
+}
+reviewed(7,marked('follow-up',{card:'risk'},{serious:true},false));
+for(const card of Object.keys(all)) answer(card,all[card],'approve');
+// The check just before the merge says the same.
+const run=await stopAt('full-ci','land');
+for(const card of Object.keys(all)) answer(card);
+const {result}=await run.answer();
+assert.equal(result.summary,first7+' '+incomplete(id+': '+wait('risk'),unfit+wait('fits'))); assert(!calls().some(c=>c[1]==='merge'));
+for(const card of Object.keys(all)) answer(card,all[card],'approve');
+assert.equal(await tried(),'merged');
+""")
+
     def test_plane_follows_the_merge_and_cannot_stop_it(self):
         self.journey(r"""
 assert.equal((await land()).outcome,'merged');
