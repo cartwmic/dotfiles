@@ -15,10 +15,28 @@ env PI_SETTLEMENT_SOURCE_PACKAGE=/tmp/auto-compact-steer-prepared/pi-coding-agen
 python3 tests/auto-compact-steer/proof.py --installed --journeys AC-1,AC-4   # after an approved live apply
 ```
 
-Requires a pristine Pi 1.2.0 package inside a `node_modules` tree (set
-`PI_AUTO_COMPACT_STEER_SOURCE_PACKAGE`; the harness sets `NODE_PATH` to that tree
-so private copies resolve `jiti`), Node, git, and the Python module
-`pyte` (terminal emulator for screen assertions). Set
+Requires:
+
+- **A Pi package, 1.2.0 or later**, inside a `node_modules` tree. Name its
+  `@earendil-works/pi-coding-agent` folder in
+  `PI_AUTO_COMPACT_STEER_SOURCE_PACKAGE` (the harness sets `NODE_PATH` to that
+  tree so private copies resolve `jiti`). It can be a stock package or a patched
+  one: the journeys need `settlement-abort` and the other sibling patches, so the
+  proof applies them to its own copies and never writes to the source. There is
+  no upper version limit; a newer Pi that a patch does not fit fails here by the
+  patch's own anchors.
+- **A git checkout with full history.** The negative controls read the extension
+  from `BASELINE_REF`; a shallow clone or an exported tree fails and says so.
+- Node, and the Python module `pyte` (terminal emulator for screen assertions).
+
+To get a stock package without touching the installed Pi:
+
+```sh
+npm install --ignore-scripts --prefix /abs/scratch @earendil-works/pi-coding-agent@1.10.0
+env PI_AUTO_COMPACT_STEER_SOURCE_PACKAGE=/abs/scratch/node_modules/@earendil-works/pi-coding-agent python3 tests/auto-compact-steer/proof.py
+```
+
+It runs four journeys at a time and names every one that failed. Set
 `PI_AUTO_COMPACT_STEER_ARTIFACTS=/abs/dir` to keep each journey's trace, backend
 requests, final screen and raw output.
 
@@ -55,8 +73,10 @@ with file-released holds). Everything fails closed on timeout.
   reply. No error on screen, and exactly one `agent_settled` for the run.
 - **AC-7:** on a private copy, the normal apply helper over a private patch root
   applies the patch; `--check` passes; re-apply is a no-op; no receipts; all
-  siblings `--check`; a disabled profile reverses exactly; missing/ambiguous
-  anchors refuse without writes; applying before or after `settlement-abort`
+  siblings `--check`; a disabled profile reverses exactly; a missing or doubled
+  anchor, in the module and in the bundle, is refused without writes (`ANCHOR` in
+  `proof.py`; if a new Pi no longer has that line the proof fails and says so);
+  applying before or after `settlement-abort`
   gives identical files.
 
 `--prepare-package` writes a copy of the installed Pi with `settlement-abort`

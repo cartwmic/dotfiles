@@ -3,10 +3,12 @@
 
 Drives Pi's TUI in a PTY with real keys against a local scripted
 OpenAI-compatible backend. No credentials, no paid calls. Private mode works on
-temporary copies of the installed Pi; --installed reruns selected journeys
-against the installed Pi; --prepare-package writes a copy for P3.
+temporary copies of the source Pi (stock or patched) and applies the patches it
+needs to them; --installed reruns selected journeys against the installed Pi;
+--prepare-package writes a copy for P3.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import hashlib
 import http.server
@@ -37,6 +39,11 @@ LIVE_EXT = Path.home() / '.pi/agent/extensions/auto-compact'
 BASELINE_REF = 'ba1246bdac5474285a90f5ebafb634099b9e91c2'
 INSTALLED = Path(os.environ.get('PI_AUTO_COMPACT_STEER_SOURCE_PACKAGE',
     '/Users/user/.local/share/mise/installs/node/24.18.1/lib/node_modules/@earendil-works/pi-coding-agent'))
+FIRST_VERSION = (1, 2, 0)  # the race journeys hold the loser where Pi 1.2.0 and later can still lose it
+JOBS = 4  # journeys at once: each is its own Pi, backend and home, and mostly waits
+# Upstream text that prompt-start-race replaces, the same in the module and the bundle chunk of every Pi since 1.1.
+# anchor_refusals() fails when a new Pi no longer has it: then pick another line that the payload's `before` blocks hold.
+ANCHOR = """throw new Error("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.");"""
 CONTINUATION = 'Continue from where you left off.'
 SUMMARY_MARK = 'The messages above are a conversation to summarize'
 SIBLINGS = {'headless-extension-drain': 'PI_HEADLESS_PATCH_PACKAGE',
@@ -199,7 +206,8 @@ class Pi:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 140, 0, 0))
         self.process = subprocess.Popen(args, stdin=slave, stdout=slave, stderr=slave, env=env, cwd=project)
         os.close(slave)
-        threading.Thread(target=self._read, daemon=True).start()
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
         wait(lambda: any(e['kind'] == 'ready' for e in self.trace()), 'TUI session ready', 60)
         time.sleep(0.5)
 
@@ -270,6 +278,7 @@ class Pi:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait()
+        self.reader.join(10)  # a reader still running after close() could read another journey's reused descriptor
         os.close(self.master)
         self.backend.shutdown()
         self.backend.server_close()
@@ -292,8 +301,10 @@ def baseline_ext(directory):
     source.mkdir(parents=True)
     for name in ['index.ts', 'config.ts', 'events.ts']:
         blob = subprocess.run(['git', 'show', f'{BASELINE_REF}:dot_pi/private_agent/extensions/auto-compact/{name}'],
-                              cwd=ROOT, check=True, capture_output=True).stdout
-        (source / name).write_bytes(blob)
+                              cwd=ROOT, capture_output=True)
+        require(blob.returncode == 0, f'the negative controls need commit {BASELINE_REF} in a git checkout with full history '
+                f'(git fetch --unshallow): {blob.stderr.decode().strip()}')
+        (source / name).write_bytes(blob.stdout)
     return source
 
 
@@ -514,8 +525,7 @@ def settling_journey(package, directory, expect_fixed=True):
 # ---------------------------------------------------------------- patch mechanics (AC-7)
 
 def fingerprint(package):
-    paths = [package / 'dist/core/agent-session.js', package / 'dist/core/extensions/types.d.ts']
-    paths += sorted((package / 'dist/bundle/chunks').glob('*.js'))
+    paths = sorted(p for p in (package / 'dist').rglob('*') if p.is_file())
     return {str(p.relative_to(package)): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
 
 
@@ -527,13 +537,29 @@ def run_patch(name, package, profile='personal', check=False, success=True):
     return result
 
 
-def mechanics(root):
+def anchor_refusals(package):
+    """An unpatched package whose anchor is gone, or there twice, is refused and left as it was: both files, one at a time."""
+    chunks = [p for p in (package / 'dist/bundle/chunks').glob('*.js') if ANCHOR in p.read_text()]
+    require(len(chunks) == 1, f'ANCHOR is stale: {len(chunks)} bundle chunks of this Pi hold it, expected 1; choose a new one (see ANCHOR)')
+    for target in [package / 'dist/core/agent-session.js', chunks[0]]:
+        saved = target.read_text()
+        require(saved.count(ANCHOR) == 1, f'ANCHOR is stale: {target.name} holds it {saved.count(ANCHOR)} times, expected 1; choose a new one (see ANCHOR)')
+        for mutated, found in [(saved.replace(ANCHOR, '/* moved */'), 0), (saved + saved, 2)]:
+            target.write_text(mutated)
+            before = fingerprint(package)
+            refused = run_patch('prompt-start-race', package, success=False)
+            require(f'(before={found}, after=0)' in refused.stderr, f'refused {target.name} for another reason than its anchor: {refused.stderr}')
+            require(fingerprint(package) == before, f'anchor refusal wrote files ({target.name})')
+        target.write_text(saved)
+    print('PASS: AC-7 missing/ambiguous anchor refusal without writes, module and bundle', flush=True)
+
+
+def mechanics(root, unpatched):
     package = root / 'mech'
-    shutil.copytree(INSTALLED, package, symlinks=True)
+    shutil.copytree(unpatched, package, symlinks=True)
     trigger = (ROOT / 'run_onchange_after_30_apply_pi_patches.sh.tmpl').read_text()
     require(trigger.count('include "dot_local/share/pi-patches/prompt-start-race/patch.mjs" | sha256sum') == 1,
             'onchange script must hash prompt-start-race exactly once')
-    run_patch('prompt-start-race', package, 'termux')
     baseline = fingerprint(package)
     run_patch('prompt-start-race', package, check=True, success=False)
     # normal helper over a private patch root (only patches with a package override)
@@ -543,7 +569,9 @@ def mechanics(root):
         shutil.copytree(PATCHES / name, patches / name)
     for shared in ['pi-root.mjs', 'pi-select.mjs']:  # every patch imports ../pi-root.mjs; patch.mjs dispatches via ../pi-select.mjs
         shutil.copy2(PATCHES / shared, patches / shared)
+    # No extension refresh (it runs `pi update`), and the failure marker stays out of the real state folder.
     helper_env = {**os.environ, 'HOME': str(root / 'helper-home'), 'PI_PATCHES_ROOT': str(patches), 'PI_CHEZMOI_PROFILE': 'personal',
+                  'PI_PATCH_EXTENSIONS': '', 'PI_PATCH_FAILURE_MARKER': str(root / 'helper-home/failed'),
                   **{var: str(package) for var in SIBLINGS.values()}}
     subprocess.run(['sh', str(ROOT / 'dot_local/user_scripts/executable_apply_pi_patches.sh')], env=helper_env, cwd=ROOT, check=True, capture_output=True)
     run_patch('prompt-start-race', package, check=True)
@@ -561,16 +589,7 @@ def mechanics(root):
     for name in ['headless-extension-drain', 'standing-reminder-origin', 'settlement-abort']:
         run_patch(name, package, check=True)
     print('PASS: AC-7 disabled profile exact reversal, siblings intact', flush=True)
-    target = package / 'dist/core/agent-session.js'
-    saved = target.read_text()
-    anchor = '        await this._startRun({ messageType: "user", prompt: expandedText, images: currentImages }, () => preflightResult?.("started"));\n'
-    for mutated in [saved.replace(anchor, '/* moved */\n'), saved.replace(anchor, anchor + anchor)]:
-        target.write_text(mutated)
-        before = fingerprint(package)
-        run_patch('prompt-start-race', package, success=False)
-        require(fingerprint(package) == before, 'anchor refusal wrote files')
-    target.write_text(saved)
-    print('PASS: AC-7 missing/ambiguous anchor refusal without writes', flush=True)
+    anchor_refusals(package)
     # order: settlement-abort before and after prompt-start-race
     run_patch('settlement-abort', package, 'termux')
     run_patch('prompt-start-race', package)
@@ -589,14 +608,27 @@ def mechanics(root):
 # ---------------------------------------------------------------- driver
 
 def private_packages(root):
-    patched = root / 'patched'
-    shutil.copytree(INSTALLED, patched, symlinks=True)
-    run_patch('prompt-start-race', patched)
-    run_patch('prompt-start-race', patched, check=True)
+    """Two copies of the source with every sibling patch applied: one with prompt-start-race, one without.
+    The siblings are applied here, so the source can be a stock Pi or a patched one."""
     unpatched = root / 'unpatched'
     shutil.copytree(INSTALLED, unpatched, symlinks=True)
     run_patch('prompt-start-race', unpatched, 'termux')
+    for name in SIBLINGS:
+        if name != 'prompt-start-race':
+            run_patch(name, unpatched)
+    patched = root / 'patched'
+    shutil.copytree(unpatched, patched, symlinks=True)
+    run_patch('prompt-start-race', patched)
+    run_patch('prompt-start-race', patched, check=True)
     return patched, unpatched
+
+
+def run_all(steps):
+    """Run independent (function, args, kwargs) steps JOBS at a time; name every failure, then fail."""
+    with ThreadPoolExecutor(JOBS) as pool:
+        futures = [(step, pool.submit(step[0], *step[1], **step[2])) for step in steps]
+    failures = [f'{step[0].__name__} {Path(step[1][1]).name}: {future.exception()}' for step, future in futures if future.exception()]
+    require(not failures, f'{len(failures)} of {len(steps)} steps failed:\n' + '\n'.join(failures))
 
 
 def main():
@@ -605,8 +637,10 @@ def main():
     parser.add_argument('--journeys', default='', help='comma list for --installed, e.g. AC-1,AC-4')
     parser.add_argument('--prepare-package', help='write a private Pi copy with prompt-start-race applied (settlement-abort reversed)')
     args = parser.parse_args()
+    require((INSTALLED / 'package.json').exists(), f'no Pi package at {INSTALLED}; set PI_AUTO_COMPACT_STEER_SOURCE_PACKAGE (see README.md)')
     version = json.loads((INSTALLED / 'package.json').read_text())['version']
-    require(version in ('1.2.0', '1.3.0'), f'requires Pi 1.2.0 or 1.3.0, found {version}')
+    # No upper limit: a newer Pi is refused by the patch's own anchors, not by a list here that goes out of date.
+    require(tuple(int(n) for n in version.split('-')[0].split('.')) >= FIRST_VERSION, f'requires Pi 1.2.0 or later, found {version}')
     original = fingerprint(INSTALLED)
     print('IDENTITY:', INSTALLED, 'Pi', version, flush=True)
 
@@ -637,19 +671,22 @@ def main():
         else:
             patched, unpatched = private_packages(root)
             baseline = baseline_ext(root)
-            compaction_journey(unpatched, root / 'neg-ac1', baseline, 'steer', expect_fixed=False)
-            compaction_journey(patched, root / 'neg-ac1-patched', baseline, 'steer', expect_fixed=False)  # patch alone still sends the continuation
-            race_journey(unpatched, root / 'neg-early', 'early', 'steer', expect_fixed=False)
-            race_journey(unpatched, root / 'neg-settling', 'settling', 'steer', expect_fixed=False)
-            compaction_journey(patched, root / 'ac1', EXT_SOURCE, 'steer')
-            compaction_journey(patched, root / 'ac2', EXT_SOURCE, 'steer', key=b'\x1b\r')
-            compaction_journey(patched, root / 'ac3', EXT_SOURCE, 'none')
-            compaction_journey(patched, root / 'ac4', EXT_SOURCE, 'steer', esc=True)
-            compaction_journey(patched, root / 'ac5', EXT_SOURCE, 'steer', summary='error')
-            for mode in ['steer', 'followUp']:
-                race_journey(patched, root / f'race-early-{mode}', 'early', mode)
-            race_journey(patched, root / 'race-settling', 'settling', 'steer')
-            mechanics(root)
+            unfixed = {'expect_fixed': False}
+            run_all([
+                (compaction_journey, (unpatched, root / 'neg-ac1', baseline, 'steer'), unfixed),
+                (compaction_journey, (patched, root / 'neg-ac1-patched', baseline, 'steer'), unfixed),  # patch alone still sends the continuation
+                (race_journey, (unpatched, root / 'neg-early', 'early', 'steer'), unfixed),
+                (race_journey, (unpatched, root / 'neg-settling', 'settling', 'steer'), unfixed),
+                (compaction_journey, (patched, root / 'ac1', EXT_SOURCE, 'steer'), {}),
+                (compaction_journey, (patched, root / 'ac2', EXT_SOURCE, 'steer'), {'key': b'\x1b\r'}),
+                (compaction_journey, (patched, root / 'ac3', EXT_SOURCE, 'none'), {}),
+                (compaction_journey, (patched, root / 'ac4', EXT_SOURCE, 'steer'), {'esc': True}),
+                (compaction_journey, (patched, root / 'ac5', EXT_SOURCE, 'steer'), {'summary': 'error'}),
+                (race_journey, (patched, root / 'race-early-steer', 'early', 'steer'), {}),
+                (race_journey, (patched, root / 'race-early-followUp', 'early', 'followUp'), {}),
+                (race_journey, (patched, root / 'race-settling', 'settling', 'steer'), {}),
+                (mechanics, (root, unpatched), {}),
+            ])
     require(fingerprint(INSTALLED) == original, 'installed package changed')
     print('PASS: installed runtime unchanged', flush=True)
 
