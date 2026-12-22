@@ -120,6 +120,10 @@ test or a run. If the lead cannot show it or is not sure, the risk counts
 as real: fix it, or ask the owner with `--owner`. The code checks only that
 a reason is there.
 
+A serious risk the lead finds itself, which no reviewer reported, also
+reaches the owner before the merge: fix it, or send it up before `land` is
+run. No code checks that.
+
 Also add `--owner` to any declined or follow-up finding that changes
 something the owner approved. It opens an owner card, and `land` waits for
 its approval. From then on, declining that finding or leaving it for a
