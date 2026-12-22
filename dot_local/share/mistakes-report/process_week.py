@@ -250,12 +250,13 @@ class Log:
 
 
 def coverage(logs, w):
-    """For a number that any of these logs can give: (why no machine can give it, or ""; the machines it covers when that is not all of them)."""
+    """For a number that any of these logs can give: (why no machine can give it, or ""; what it leaves out: other machines, or the days before a log starts)."""
     parts = list(zip(*(log.parts for log in logs)))
     have = [each[0].machine for each in parts if any(not p.gap(w) for p in each)]
     if not have:
         return "; ".join(each[0].gap(w) for each in parts), ""
-    return "", "" if len(have) == len(parts) else "%s only" % " and ".join(have)
+    late = [min((p for p in each if not p.gap(w)), key=lambda p: p.first) for each in parts if any(not p.gap(w) for p in each)]
+    return "", "; ".join((["%s only" % " and ".join(have)] if len(have) < len(parts) else []) + ["since %s, when this log starts%s" % (day(p.first), p.where) for p in late if p.first > w[0]])
 
 
 def inside(t, w):
@@ -413,8 +414,7 @@ def changes(land, review, wins):
         out = {}
         for name, w in wins.items():
             gap = land.gap(w)
-            late = ["since %s, when this log starts%s" % (day(p.first), p.where) for p in land.parts if not p.gap(w) and p.first > w[0]]
-            out[name] = cell(gap=gap) if gap else noted(count(name, w), land.scope(w), *late)
+            out[name] = cell(gap=gap) if gap else noted(count(name, w), land.scope(w))
         return out
 
     def merges(override):

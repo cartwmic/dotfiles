@@ -280,10 +280,13 @@ class GuardrailTest(unittest.TestCase):
         self.assertEqual(rail(p, "a")["cost"], pw.cell(gap="no price logged for 1 call"))
         self.assertIn("no price logged for 1 call", change(p, "Cost of the small models")["this"]["gap"])
         self.assertNotIn("$0.00", html)
-        p, html = section({"models": [one, two, two]})
+        p, html = section({"models": [check(at(8), "intent", "a", "pass"), one, two, two]})
         self.assertEqual(rail(p, "a")["cost"], pw.cell("$0.25", note="2 calls had no price"))
         self.assertIn("the small-model log: 2 calls had no price", change(p, "Cost of the small models")["this"]["note"])
         self.assertIn("Estimated cost", html)
+        p, _ = section({"models": [one]})
+        self.assertEqual(rail(p, "a")["cost"], pw.cell("$0.25", note="since 14 Nov, when this log starts"))       # a log that starts in the week gives part of the total
+        self.assertIn("not all of it: the small-model log: since 14 Nov, when this log starts", change(p, "Cost of the small models")["this"]["note"])
 
 
 class CleaningTest(unittest.TestCase):
@@ -456,7 +459,7 @@ class TwoMachinesTest(unittest.TestCase):
         self.assertIn("The logs of the pod run up to 10 min ago. The logs of omarchy run up to 7 h ago.", html)
         same, _ = section(logs, copy=logs, copy_clock=at(0))
         numbers = lambda p: ([weeks[w]["value"] for _, _, weeks in p["changes"] for w in weeks],  # noqa: E731
-                             [(r["name"], [c and [x["value"] for x in c.values()] for c in (r["caught"], r["flagged"], r["passed"])], r["cost"]) for r in p["guardrails"]])
+                             [(r["name"], [c and [x["value"] for x in c.values()] for c in (r["caught"], r["flagged"], r["passed"])], r["cost"] and r["cost"]["value"]) for r in p["guardrails"]])
         self.assertEqual(numbers(same), numbers(alone))
 
     def test_equal_rows_within_one_file_are_all_kept(self):
@@ -474,7 +477,7 @@ class TwoMachinesTest(unittest.TestCase):
         self.assertEqual(rail(section({"models": [one]}, copy={"models": [{**one, "extra": 1}]})[0], "a")["caught"]["this"]["value"], 1)
 
     def test_a_guard_refusal_counts_when_its_machine_has_no_small_model_log(self):
-        p, _ = section({"models": [check(at(2), "stop", "a", "pass")]}, copy={"guard": [refuse(at(1), "a:abc", tool="agent-check")]}, copy_clock=at(0))
+        p, _ = section({"models": [check(at(15), "stop", "a", "pass"), check(at(2), "stop", "a", "pass")]}, copy={"guard": [refuse(at(15), "b"), refuse(at(1), "a:abc", tool="agent-check")]}, copy_clock=at(0))
         self.assertEqual((rail(p, "a")["caught"]["this"], rail(p, "a")["flagged"]["this"]), (pw.cell(1), pw.cell(0, note="the pod only")))
 
     def test_an_override_alone_is_coverage_of_its_machine(self):
