@@ -8,11 +8,11 @@ Each case sends one harness's own hook payload to the hook command that harness'
 import json
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
@@ -231,14 +231,15 @@ class Broken(Gate):
     def test_a_checker_that_hangs_is_stopped_with_everything_it_started(self):
         leak = self.hooks / "t3_text_leak.py"
         leak.write_text(leak.read_text().replace("TIMEOUT_S = 25", "TIMEOUT_S = 1"))
-        (self.home / "bin/gh").write_text('#!/bin/sh\necho $$ > "$HOME/gh-pid"\nexec sleep 300\n')
+        # The process it starts holds a pipe open, so the pipe ends when that process does.
+        os.mkfifo(self.home / "alive")
+        alive = os.open(self.home / "alive", os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, alive)
+        (self.home / "bin/gh").write_text('#!/bin/sh\nexec 9>"$HOME/alive"\necho up >&9\nexec sleep 300\n')
         self.assertIn("did not finish", self.call("claude", "pull_request_respond", {"body": CLEAN})[0])
-        pid = (self.home / "gh-pid").read_text().strip()
-        state = lambda: subprocess.run(["ps", "-o", "stat=", "-p", pid], capture_output=True, text=True).stdout.strip()[:1]  # noqa: E731
-        deadline = time.monotonic() + 5
-        while state() not in ("", "Z") and time.monotonic() < deadline:
-            time.sleep(0.02)
-        self.assertIn(state(), ("", "Z"))
+        self.assertEqual(os.read(alive, 100), b"up\n")
+        self.assertTrue(select.select([alive], [], [], 5)[0], "the process it started still runs")
+        self.assertEqual(os.read(alive, 100), b"")
 
 
 class OffSwitch(Gate):
