@@ -2,14 +2,17 @@
 
 The log is `<dir>/.vouch/records.jsonl`, one record per line, appended. A torn tail (a crash mid-append leaves a last line with no newline
 that is not JSON) is skipped when reading, with one warning, and removed by the next append. Any other line that is not JSON fails.
+One command writes at a time: it holds a lock on the file, which the system drops when the command ends or dies.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
 import subprocess
 from datetime import datetime, timezone
-from typing import Callable, List, Optional, Sequence
+from typing import Callable, Iterator, List, Optional, Sequence
 
 from vouch.vouch_rules import OUTPUT_LIMIT, Record, VouchError
 from vouch.vouch_actions import Ports, RunResult
@@ -39,6 +42,7 @@ class FileStore:
         self._dir = directory
         self._warn = warn or (lambda message: None)
         self._warned = False
+        self._held = False
 
     def _warn_torn(self, what: str) -> None:
         if self._warned:
@@ -46,9 +50,24 @@ class FileStore:
         self._warned = True
         self._warn(f"vouch: {self.path} ends with a half-written line (a crash during an append); {what}")
 
-    def append(self, record: Record) -> None:
+    @contextlib.contextmanager
+    def locked(self) -> Iterator[None]:
+        """No other command can write while this is held, so what is read inside it is still the latest at the append."""
+        if self._held:
+            yield
+            return
         os.makedirs(os.path.join(self._dir, ".vouch"), exist_ok=True)
-        if os.path.exists(self.path):
+        with open(self.path, "ab") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            self._held = True
+            try:
+                yield
+            finally:
+                self._held = False
+
+    def append(self, *records: Record) -> None:
+        """Add the records in one write."""
+        with self.locked():
             with open(self.path, "rb") as fh:
                 data = fh.read()
             if data != b"" and not data.endswith(b"\n"):
@@ -60,8 +79,8 @@ class FileStore:
                     self._warn_torn("it was removed before the new record was written")
                     with open(self.path, "r+b") as fh:
                         fh.truncate(start)
-        with open(self.path, "ab") as fh:
-            fh.write((dumps(record) + "\n").encode("utf-8", errors="replace"))
+            with open(self.path, "ab") as fh:
+                fh.write("".join(dumps(record) + "\n" for record in records).encode("utf-8", errors="replace"))
 
     def records(self) -> List[Record]:
         if not os.path.exists(self.path):
