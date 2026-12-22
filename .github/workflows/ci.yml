@@ -283,7 +283,7 @@ jobs:
         run: python3 scripts/mise-tests-cover.py
       # Each runner checks the golden records for its own test classes, including on failed-only reruns.
       # tests/mise includes one expectedFailure (termux palette extra-keys label).
-      - name: macOS suites at once (mise, instances, work-mac-instances, launchd-reload, spotlight-workshop, agent-scratch, agent-events, profiles, t3-hub, hub, pnpm-store, agent-browser, agent-docker)
+      - name: macOS suites at once (mise, instances, work-mac-instances, launchd-reload, spotlight-workshop, agent-scratch, agent-events, profiles, t3-hub, hub, pnpm-store, agent-browser, agent-docker, update-pi)
         env:
           MISE_TESTS_SHARD: ${{ matrix.shard }}
           MISE_TESTS_JOBS: 3
@@ -309,6 +309,7 @@ jobs:
           python3 -m unittest discover -s tests/agent-events -v
           python3 -m unittest discover -s tests/work-mac-instances -k PreflightTests -v
           python3 -m unittest discover -s tests/mise -v
+          python3 -m unittest discover -s tests/update-pi -v
           python3 -m unittest discover -s tests/work-mac-instances -k DryRunTests -k UsageTests -v
           python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k FleetFilesTest -k WorkerInstructionsTest -k SeatInstanceTest -k HomelabChatSeatTest -v
           python3 -m unittest discover -s tests/work-mac-instances -k DataTests -v

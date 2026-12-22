@@ -186,6 +186,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/tmp-on-disk/` | The Linux step that masks `tmp.mount` once, and not again. |
 | `tests/triaging-automated-review/` | The triaging-automated-review skill. |
 | `tests/video-rename/` | Black-box tests for `video-rename --search` (dot_local/bin/executable_video-rename). |
+| `tests/update-pi/` | `~/.local/user_scripts/update_pi.sh` moves Pi only when every patch fits the new version: moves, holds, refusals, kills at each step and two at once, against a small stand-in for a managed Pi. |
 | `tests/vouch/` | The `vouch` command and `vouch-bench`, and the audit locks in the personal seat playbooks (personal-only). |
 | `tests/warm-chromium/` | scripts/warm-chromium.sh reads Chromium's binary and the data files beside it, and nothing when there is no Chromium. |
 | `tests/web-search/` | Manual proof (`proof.py`) that the personal and work web-search settings work through a real Pi, offline. |

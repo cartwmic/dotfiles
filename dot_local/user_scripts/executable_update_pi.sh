@@ -186,6 +186,8 @@ switch() {
 }
 if ! run switch; then
   rm -rf "$install/releases/$new"
+  # No line for a version that is not installed: Pi's own updater could put it there later, without our patches.
+  if grep -q "^$new " "$record" 2> /dev/null; then sed "/^$new /d" "$record" > "$record.new" && mv -f "$record.new" "$record" || :; fi
   refuse_step EWRITE "could not put Pi $new in place.$(stays)"
 fi
 result=moved

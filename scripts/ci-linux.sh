@@ -514,6 +514,7 @@ python3 scripts/ci-par.py \
   tests/t3-hub \
   tests/suite-receipt \
   tests/dotfiles-apply \
+  tests/update-pi \
   dot_local/share/agent-alert/tests:test_core.py \
   dot_local/share/agent-alert/tests:test_doorbell.py \
   tests/agent-desktop \
