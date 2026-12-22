@@ -734,6 +734,7 @@ process.env.BARS_PATH = path.join(repoRoot, 'dot_local/share/agent-harness/seats
 const t3SendLog = path.join(tmpRoot, 't3-sends.jsonl');
 const t3SendMode = path.join(tmpRoot, 't3-send-mode');
 fs.writeFileSync(t3SendMode, 'ok');
+// 'ok', 'fail', or 'not <thread>': only a send to that thread fails.
 const setSendMode = (mode) => fs.writeFileSync(t3SendMode, mode);
 const t3Dir = path.join(tmpRoot, 't3-bin');
 fs.mkdirSync(t3Dir);
@@ -742,7 +743,8 @@ const fs = require('fs');
 let inp = '';
 process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
   fs.appendFileSync(${JSON.stringify(t3SendLog)}, JSON.stringify({ args: process.argv.slice(2), stdin: inp }) + '\\n');
-  process.exit(fs.readFileSync(${JSON.stringify(t3SendMode)}, 'utf8') === 'ok' ? 0 : 1);
+  const mode = fs.readFileSync(${JSON.stringify(t3SendMode)}, 'utf8');
+  process.exit(mode === 'ok' || (mode.startsWith('not ') && !process.argv.includes(mode.slice(4))) ? 0 : 1);
 });
 `;
 const t3Path = path.join(t3Dir, 't3');
@@ -1497,7 +1499,8 @@ function _wrappedExecFile(bin, args, opts, cb) {
         if (c !== undefined) inp += String(c);
         setImmediate(() => {
           fs.appendFileSync(t3SendLog, JSON.stringify({ args, stdin: inp }) + '\n');
-          if (fs.readFileSync(t3SendMode, 'utf8') === 'ok') return cb(null, '', '');
+          const mode = fs.readFileSync(t3SendMode, 'utf8');
+          if (mode === 'ok' || (mode.startsWith('not ') && !args.includes(mode.slice(4)))) return cb(null, '', '');
           return cb(Object.assign(new Error(`Command failed: ${bin} ${args.join(' ')}\n`), { code: 1, killed: false }), '', '');
         });
       };

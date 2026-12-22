@@ -70,6 +70,15 @@ def evidence(db, kind, args):
                     executed = models[0][0]
             if isinstance(executed, str) and executed.strip():
                 return dict(model=requested, executedModel=executed)
+    if kind == "answer":
+        # The newest answer to any card whose key starts so, or null. One without a time comes first: it may be the newest.
+        prefix, = args
+        row = db.execute("""
+          SELECT w.run_id FROM workflow_runs w JOIN workflow_steps s ON s.run_id=w.run_id
+          WHERE w.workflow='decision' AND w.status='completed' AND s.name='decision' AND s.status='completed'
+            AND json_extract(w.result_json, '$.outcome')='answered' AND instr(json_extract(w.input_json, '$.key'), ?)=1
+          ORDER BY julianday(json_extract(s.result_json, '$.answeredAt')) DESC NULLS FIRST""", (prefix,)).fetchone()
+        return row and evidence(db, "card", row)
     if kind == "card":
         card, = args
         row = db.execute("""
@@ -84,7 +93,8 @@ def evidence(db, kind, args):
                 raise ValueError("unanswered or inconsistent decision")
             choices = [v if isinstance(v, str) else v['value'] for v in question['choices']]
             data = dict(id=card, key=result['key'], decision=question['decision'], choices=choices,
-                        choice=result['choice'], reason=answer.get('reason'), answeredBy='')
+                        choice=result['choice'], reason=answer.get('reason'), answeredBy='',
+                        answeredAt=answer.get('answeredAt'))
             if answer.get('answeredBy') and answer.get('answeredBySession') and db.execute("""
                     SELECT 1 FROM auth_sessions WHERE session_id=? AND revoked_at IS NULL
                       AND client_device_type IN ('desktop', 'mobile')""", (answer['answeredBySession'],)).fetchone():

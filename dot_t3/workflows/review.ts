@@ -32,7 +32,8 @@ export function brief(p: Payload, item: Loaded, job: Job, all: string[], princip
     "serious (true only if it can lose data, leak something private, cost money or stop the main use). " +
     "Leave happens empty if it occurs only when forced with stand-ins, needs a thing we do not have, or needs a reply nobody has seen. " +
     "Empty means dropped: nobody will act on that finding.";
-  const fits = "Set fits to false only if the work does not fit what the owner approved, and say why in fitsReason." +
+  const fits = "A defect or a gap in the work is a finding, not a misfit. Set fits to false only if the work does something the owner did not approve, " +
+    "breaks an exclusion, or leaves out an approved line it claims. Say why in fitsReason." +
     (job.before && !job.before.fits ? " Last time you said it does not fit: " + job.before.fitsReason : "");
   const asked = job.kind === "full" ? [
     "Answer in this order.",
