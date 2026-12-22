@@ -8,6 +8,7 @@ SETUP = WATCHDOG_SETUP + r"""
 reset();
 fs.mkdirSync(opsDir, {recursive:true});
 const dest = 'mcp:coord-thread';
+const other = 'mcp:other-thread';
 process.env.AGENT_COORDINATOR_THREAD_ID = dest;
 process.env.RELAY_FAIL = '0';
 fs.writeFileSync(path.join(opsDir, 'coordinator-thread-id'), dest);
@@ -17,17 +18,31 @@ const state = path.join(opsDir, 'watchdog-alerted.json');
 const receipts = () => JSON.parse(fs.readFileSync(state, 'utf8')).deliveries;
 const events = () => wdRows().filter(r => r.action === 'watchdog-delivery');
 const commands = path.join(tmpRoot, 'thread-commands');
+const sentText = path.join(tmpRoot, 'sent-text');
+// What the Coordinator's thread holds. Every other thread is empty.
+const messages = path.join(tmpRoot, 'messages.json');
+fs.writeFileSync(messages, '{"messages":[]}');
+// The marker is random, so it is read from the text that was sent. The receipt and the log row must name that notice and its thread.
+const sameNotice = (to = dest) => {
+  const marker = /\[(wd-[^\]]+)\]\s*$/.exec(fs.readFileSync(sentText, 'utf8'))?.[1];
+  if (!marker) fail('the sent text does not end with a marker');
+  same(receipts().map(d => [d.marker, d.dest]), [[marker, to]], 'the receipt names the sent notice');
+  same(events().map(r => [r.marker, r.destination]), [[marker, to]], 'the log row names the sent notice');
+  return marker;
+};
 const {deliverNotice} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
 process.env.WATCHDOG_T3_BIN = process.env.ASK_OWNER_T3_BIN = fakeBin('t3', `
 [ "$1" = thread ] || exit 1
-echo "$2 $3" >> '${commands}'
+target=$3
+[ "$3" = --messages ] && target="$3 $6"
+echo "$2 $target" >> '${commands}'
 case "$2 $3" in
-  "show --messages") echo '{"messages":[]}' ;;
+  "show --messages") if [ "$6" = '${dest}' ]; then cat '${messages}'; else echo '{"messages":[]}'; fi ;;
   "send --wait")
-    nonce=$(sed -n 's/^NONCE: //p')
+    nonce=$(tee '${sentText}' | sed -n 's/^NONCE: //p')
     [ "$RELAY_FAIL" = 1 ] && exit 130
     printf '{"output":{"status":"relayed","error":"","nonce":"%s"}}' "$nonce" ;;
-  "send ${dest}") cat >/dev/null ;;
+  "send ${dest}"|"send ${other}") cat > '${sentText}' ;;
   *) exit 1 ;;
 esac`);
 """
@@ -73,6 +88,7 @@ same(calls(commands), ['send --wait'], 'one relay send and no local thread read'
 same(receipts().map(d => [d.outcome, d.anchor, d.body]), [['sent', 'off', '']], 'settled receipt');
 same(events().map(r => [r.outcome, r.route, r.anchor, r.notifyFailures]),
      [['sent', 'relay', 'off', 0]], 'delivery log');
+sameNotice();
 """)
 
     def test_relay_exit_130_keeps_the_card_failure_visible(self):
@@ -85,6 +101,7 @@ same(receipts().map(d => [d.outcome, d.anchor, d.body]), [['not-sent', 'off', ''
 same(events().map(r => [r.outcome, r.route, r.anchor, r.notifyFailures, r.cardNoticeFailures]),
      [['not-sent', 'relay', 'off', 1, 1]], 'card failure log');
 same(events()[0].detail.includes('relay t3 exit 130'), true, 'relay exit recorded');
+sameNotice();
 same(asks.map(a => a.opts.title.startsWith('NOT NOTIFIED: ')), [true], 'card warning');
 """)
 
@@ -101,6 +118,7 @@ try {
 }
 same(calls(commands), ['send ' + dest], 'direct send without a pre-send read');
 same(receipts().map(d => [d.outcome, d.anchor]), [['pending', 'unknown']], 'missing direct boundary');
+sameNotice();
 """)
 
     def test_relay_appears_before_the_send(self):
@@ -117,6 +135,7 @@ try {
 }
 same(calls(commands), ['send --wait'], 'one relay send and no local thread read');
 same(receipts().map(d => [d.outcome, d.anchor, d.body]), [['sent', 'off', '']], 'settled receipt');
+sameNotice();
 """)
 
     def test_legacy_pending_relay_is_superseded_without_retry(self):
@@ -124,14 +143,19 @@ same(receipts().map(d => [d.outcome, d.anchor, d.body]), [['sent', 'off', '']], 
 fs.writeFileSync(relay, config);
 const old = {kind:'liveness', marker:'old', dest, attempt:1, anchor:'unknown',
              outcome:'pending', sentAt:Date.now()-HOUR, body:'still waiting'};
-const recent = {...old, marker:'recent', sentAt:Date.now()};
-fs.writeFileSync(state, JSON.stringify({deliveries:[old, recent]}));
+// The kinds differ so that a row or receipt carrying the other notice's marker fails.
+const recent = {...old, kind:'main-escalation', marker:'recent', sentAt:Date.now()};
+const elsewhere = {...recent, kind:'open-items', marker:'elsewhere', dest:other};
+fs.writeFileSync(state, JSON.stringify({deliveries:[old, recent, elsewhere]}));
 const {result} = await runAsync(WD, {});
 same(calls(commands), [], 'no thread read or retry');
-same(receipts().map(d => [d.outcome, d.body]), [['superseded', ''], ['superseded', '']],
-     'settle both before and after the retry deadline');
-same(wdRows().filter(r => r.action === 'watchdog-readback').map(r => [r.outcome, r.kind, r.detail]),
-     Array(2).fill(['superseded', 'liveness', 'relay destination cannot be read back locally']), 'readback log');
+same(receipts().map(d => [d.kind, d.marker, d.outcome, d.body]).sort(),
+     [['liveness', 'old', 'superseded', ''], ['main-escalation', 'recent', 'superseded', ''],
+      ['open-items', 'elsewhere', 'pending', 'still waiting']],
+     'settle both before and after the retry deadline, and keep the notice to another thread');
+const why = 'relay destination cannot be read back locally';
+same(wdRows().filter(r => r.action === 'watchdog-readback').map(r => [r.kind, r.marker, r.outcome, r.detail]).sort(),
+     [['liveness', 'old', 'superseded', why], ['main-escalation', 'recent', 'superseded', why]], 'one log row for each settled notice');
 same(result.outcome, 'healthy', 'no false alert');
 """)
 
@@ -140,27 +164,42 @@ same(result.outcome, 'healthy', 'no false alert');
         scenario("relay-known-anchor", r"""
 fs.writeFileSync(relay, config);
 const before = {role:'user', runId:'run-before', text:'the message before the notice'};
-const messages = path.join(tmpRoot, 'messages.json');
 fs.writeFileSync(messages, JSON.stringify({messages:[before, {role:'user', runId:'run-notice', text:'still waiting direct-1'}]}));
-process.env.WATCHDOG_T3_BIN = process.env.ASK_OWNER_T3_BIN = fakeBin('t3-with-messages', `
-echo "$2 $3" >> '${commands}'
-[ "$1 $2 $3" = "thread show --messages" ] && cat '${messages}'`);
 fs.writeFileSync(state, JSON.stringify({deliveries:[{kind:'liveness', marker:'direct-1', dest, attempt:1,
   anchor:'anchor', anchorRunId:before.runId, anchorSha:require('node:crypto').createHash('sha256').update(before.text).digest('hex'),
   outcome:'pending', sentAt:Date.now(), body:'still waiting'}]}));
 await runAsync(WD, {});
 same(receipts().map(d => [d.outcome, d.body]), [['confirmed', '']], 'direct notice confirmed');
-same(calls(commands), ['show --messages'], 'one read and no send');
+same(calls(commands), ['show --messages ' + dest], 'one read of the saved thread and no send');
 same(wdRows().filter(r => r.action === 'watchdog-readback').map(r => [r.outcome, r.marker, r.anchor]),
      [['confirmed', 'direct-1', 'anchor']], 'readback log');
 """)
 
-    def test_direct_send_still_takes_an_anchor(self):
-        scenario("relay-absent", r"""
-await deliverNotice('liveness', dest, 'still waiting');
-same(calls(commands), ['show --messages', 'send ' + dest], 'read before direct send');
+    def test_notice_to_another_thread_goes_direct_while_the_relay_is_configured(self):
+        scenario("relay-other-thread", r"""
+fs.writeFileSync(relay, config);
+await deliverNotice('main-escalation', other, 'still waiting');
+same(calls(commands), ['show --messages ' + other, 'send ' + other], 'read that thread before the direct send');
 same(receipts().map(d => [d.outcome, d.anchor, d.body]),
      [['pending', 'empty', 'still waiting']], 'direct receipt retains retry text');
+sameNotice(other);
+""")
+
+    def test_direct_send_into_an_empty_thread_is_confirmed_after_the_relay_appears(self):
+        scenario("relay-absent", r"""
+await deliverNotice('liveness', dest, 'still waiting');
+same(calls(commands), ['show --messages ' + dest, 'send ' + dest], 'read the same thread before the direct send');
+same(receipts().map(d => [d.outcome, d.anchor, d.body]),
+     [['pending', 'empty', 'still waiting']], 'direct receipt retains retry text');
+const marker = sameNotice();
+fs.writeFileSync(relay, config);
+fs.writeFileSync(messages, JSON.stringify({messages:[{role:'user', runId:'run-notice', text:fs.readFileSync(sentText, 'utf8')}]}));
+fs.rmSync(commands);
+await runAsync(WD, {});
+same(receipts().map(d => [d.marker, d.outcome, d.body]), [[marker, 'confirmed', '']], 'confirmed after the relay appears');
+same(calls(commands), ['show --messages ' + dest], 'one read of the same thread and no second send');
+same(wdRows().filter(r => r.action === 'watchdog-readback').map(r => [r.outcome, r.marker, r.anchor]),
+     [['confirmed', marker, 'empty']], 'readback log');
 """)
 
 
