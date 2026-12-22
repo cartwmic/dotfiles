@@ -1,7 +1,7 @@
 """How the development process did: one section of the weekly page, counted from local logs. No model call.
 
 read_process() reads the logs, build() counts them (pure), render() writes the html (pure). README.md, "How the process did", has the definitions.
-The report runs on the pod, which also holds a daily copy of omarchy's logs: every log is read from both and an event in both counts once.
+The report runs on the pod, which can also hold a copy of omarchy's logs: every log is read from both and an event in both counts once.
 Every raw row goes through one pick_* function, which checks each field and keeps no free text. A row with a wrong shape is skipped and counted.
 Every number passes through figure(): one a log cannot give is a gap (a sentence saying why), never 0, and one that covers a single machine says which.
 verdict() alone decides what is proposed for removal, and lacking() whether the evidence for it is complete.
@@ -50,7 +50,7 @@ WHAT = {
     "head-runs": "a PR whose latest commit has failing or missing checks", "heavy": "heavy test and build jobs outside the queue",
     "heredoc": "shell text that would run commands by accident", "home_search": "slow searches of the whole home folder",
     "intent-file-missing": "a review with no readable statement of what was asked", "issue_body": "issues with an unchecked description",
-    "key-malformed": "a PR with a badly written work-item line", "key-missing": "a PR with no work item", "kube": "commands aimed at the wrong cluster",
+    "launch": "starting another agent with a brief that did not pass its check", "key-malformed": "a PR with a badly written work-item line", "key-missing": "a PR with no work item", "kube": "commands aimed at the wrong cluster",
     "live_git": "git changes in a checkout that is in use", "merge": "merging without the required checks", "no-body": "checking a PR description that was not given",
     "no-intent-source": "a review with no record of what was asked", "none-refused": "a PR that claims it needs no work item", "op-shim": "password-manager calls from an agent's shell",
     "placeholder-author": "pushing commits with a blank or made-up author", "plane-key": "a PR whose work item cannot be found", "plane-page-deny": "publishing pages in the wrong place",
@@ -76,6 +76,7 @@ UPKEEP = {"bench", "prepare-rollback", "eval-bridge"}                # not check
 UNNAMED = {"triage": "watchdog-triage"}                              # an action that can leave its rule out -> the rule
 ANSWERS = {"refused", "flagged", "passed", "clean", "sorted"}
 MODES = ("off", "once", "count", "always", "")
+NOTES = {"told", "reseat", "unsourced"}                              # guard.jsonl: what the check on agents' briefs notes there. None is a refusal; its refusals name a door, not a rule
 # actions.jsonl: every row that land (before and since #2122) and the review command write under these actions. Any other row of theirs is one that cannot be read; other actions are not used here.
 STEP = ("ok", "refused")
 LANDED = {"land/load": (*STEP, "started"), "land/flag": (*STEP, "checked", "abstain"), "land/review": (*STEP, "written", "cache-miss", "reused"), "land/adjudication": STEP,
@@ -133,8 +134,10 @@ def may_hold(s):
 
 
 def pick_guard(r):
+    if text(r, "action") in NOTES:
+        return None
     kind = {"refuse": "refused", "deny": "refused", "override": "passed", "allow": "clean", "error": ""}[text(r, "action")]
-    row = Guard(when(r["ts"]), rule_name(text(r, "rule").split(":")[0]), kind, text(r, "tool") == "agent-check", text(r, "session"))
+    row = Guard(when(r["ts"]), rule_name(text(r, "rule").split(":")[0] or text(r, "door")), kind, text(r, "tool") == "agent-check", text(r, "session"))
     if row.model and kind != "refused":
         raise ValueError("agent-check writes only refusals here")
     return row if kind else None          # the guardrail itself broke: not a refusal

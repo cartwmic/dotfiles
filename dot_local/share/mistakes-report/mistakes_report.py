@@ -566,7 +566,7 @@ def parser():
     p.add_argument("--review-dir", default=os.path.join(traces, "emitted", "review"))
     p.add_argument("--sessions-dir", default=os.path.expanduser("~/.claude/projects"))
     p.add_argument("--logs-root", default=state, help="the folder that holds coordinator/, agent-harness/, agent-ops/ and public-text-check/")
-    p.add_argument("--copy-root", help="the daily copy of omarchy's logs, laid out like --logs-root (default ~/omarchy-state; on omarchy itself, none)")
+    p.add_argument("--copy-root", help="the copy of omarchy's logs, laid out like --logs-root (default ~/omarchy-state; on omarchy itself, none)")
     p.add_argument("--state-dir", default=os.path.join(state, "mistakes-report"))
     p.add_argument("--classes", default=str(HERE / "classes.json"))
     p.add_argument("--shartifacts", default=os.environ.get("SHARTIFACTS_URL") or "https://shartifacts.internal.cartwmic.com")

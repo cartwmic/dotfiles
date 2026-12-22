@@ -416,6 +416,16 @@ class GuardrailTest(unittest.TestCase):
         self.assertNotIn("broke", [r["name"] for r in self.p["guardrails"]])                       # an error is not a refusal
         self.assertEqual(counts(self.p, pw.PUBLIC), (1, None, 1))
 
+    def test_notes_about_briefs_are_neither_refusals_nor_unreadable(self):
+        notes = [{"ts": at(1), "action": action, "door": "brief", "outcome": action, "tool": None, "rule": rule} for action, rule in (("told", "a"), ("reseat", None), ("unsourced", None))]
+        refused = {"ts": at(1), "action": "refuse", "door": "launch", "outcome": "refuse", "tool": "delegate_task", "rule": None}
+        p, _ = section({"guard": [*notes, refused]})
+        self.assertEqual((p["bad"], [(r["name"], r["caught"]["this"]["value"]) for r in p["guardrails"]]), ([], [("launch", 1)]))
+        logs = evidence()
+        logs["guard"] = [*logs["guard"], *notes]
+        self.assertEqual(proposed(section(logs)[0]), proposed(section(evidence())[0]))
+        self.assertTrue(proposed(section(logs)[0]))
+
     def test_a_rule_with_no_description_keeps_its_row_under_its_raw_name(self):
         self.assertIn("<code>brand-new-rule</code>", self.html)
         self.assertEqual(rail(self.p, "brand-new-rule")["caught"]["last"]["gap"], "no record before 14 Nov")
