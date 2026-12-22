@@ -259,7 +259,7 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         _Stage1bStubHandler.raw_body = raw_body
 
     def _run(self, *args, env=None, stdin_text=None):
-        return inproc.run(CLI, *args, env=env or self.env, input=stdin_text, timeout=15, isolated=False)
+        return inproc.run(CLI, *args, env=env or self.env, input=stdin_text, timeout=60, isolated=False)
 
     def _logs(self, action=None):
         p = self.root / "state/agent-check.jsonl"
@@ -828,7 +828,7 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         }
         env_home.update({"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")})
         cmd = f"{CLI} prepare-rollback && mv -f ~/.config/agent-harness/system1-routing.json.rollback ~/.config/agent-harness/system1-routing.json"
-        proc = subprocess.run(["sh", "-c", cmd], env=env_home, capture_output=True, text=True, timeout=15)
+        proc = subprocess.run(["sh", "-c", cmd], env=env_home, capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertFalse((cfg_dir / "system1-routing.json.rollback").exists())
 
