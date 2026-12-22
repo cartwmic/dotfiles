@@ -82,11 +82,11 @@ class Measures(unittest.TestCase):
 
     def test_only_a_card_the_owner_dismissed_counts_as_dismissed(self):
         rows = [d(run=f"r{i}", key=f"k{i}", outcome="answered") for i in range(4)] + [d(run="r4", key="k4", outcome="answered", choice="dismissed")]
-        rows += [d(run=r, key=r, outcome="timeout") for r in ("expired", "withdrawn", "replaced")] + [d(run="r1", key="k1", outcome="opened", mainNotified=False), d(run="r2", key="k2", outcome="opened", mainNotified=True)]
-        self.assertEqual(MEASURES.change_course(rows, {}, HOUR_AGO), {"m7_dismissed": ["k4"], "m7_dismissed_share": 0.2, "m8_lost_answers": [], "m8_check": [], "m9_not_shown_in_main": ["k1"], "change_course": False}, "1 in 5 is not above it")
+        rows += [d(run=r, key=r, outcome="timeout") for r in ("expired", "withdrawn", "replaced")] + [d(run="r1", key="k1", outcome="opened", postedIn="main"), d(run="r2", key="k2", outcome="opened", postedIn="coordinator"), d(run="r3", key="k3", outcome="opened", postedIn="nowhere"), d(run="r4", key="k4", outcome="opened")]
+        self.assertEqual(MEASURES.change_course(rows, {}, HOUR_AGO), {"m7_dismissed": ["k4"], "m7_dismissed_share": 0.2, "m8_lost_answers": [], "m8_check": [], "m9_coordinator_not_told": ["k1", "k3"], "change_course": False}, "1 in 5 is not above it")
         self.assertTrue(MEASURES.change_course(rows + [d(run="r5", key="k5", outcome="answered", choice="dismissed")], {}, HOUR_AGO)["change_course"], "2 of 6 is")
         again = MEASURES.change_course(rows + [rows[4], rows[-2]], {}, HOUR_AGO)
-        self.assertEqual((again["m7_dismissed"], again["m9_not_shown_in_main"], again["change_course"]), (["k4"], ["k1"], False), "a restart writes a row twice: it is one card")
+        self.assertEqual((again["m7_dismissed"], again["m9_coordinator_not_told"], again["change_course"]), (["k4"], ["k1", "k3"], False), "a restart writes a row twice: it is one card")
         none = MEASURES.change_course([], {}, HOUR_AGO)
         self.assertEqual((none["m7_dismissed_share"], none["change_course"]), (None, False), "no cards yet")
 

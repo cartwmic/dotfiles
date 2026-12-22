@@ -151,7 +151,9 @@ const answerArgs = (choice, note, runId = 'run-x', name = 'decision', n = 1) => 
 };
 const calls = () => (fs.existsSync(flog) ? fs.readFileSync(flog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
 const toThread = (id) => calls().filter((c) => c.id === id);
-const onlyTheNoticeInMain = () => same(toThread(MAIN).map((c) => c.stdin.split('\n')[0]), ['New decision: Merge PR 12?'], 'Main got the new-card notice and nothing else');
+const isNewCard = (c) => c.stdin.startsWith('New decision: ');
+const newCards = (id) => toThread(id).filter(isNewCard);      // the messages about a new card that a thread got
+const besides = (id) => toThread(id).filter((c) => !isNewCard(c)); // and everything else it got
 const setFail = (ids) => fs.writeFileSync(ffail, JSON.stringify(ids));
 const decRows = () => logRows().filter((r) => r.stage === 'decision');
 
@@ -279,7 +281,7 @@ same(q.request.data.choices.map((c) => c.requireReason === true), [false, true, 
 same(q.request.choices, q.request.data.choices, 'the card choices are the data choices');
 same(q.request.links, [{ label: 'PR', url: 'https://example.test/pr/12' }], 'links');
 same([q.request.data.key, q.request.data.decision, q.request.data.recommendation, q.request.data.replyThreadId, q.request.data.urgent], ['k1', 'Merge PR 12?', 'merge', REPLY, false], 'data');
-same(toThread('coord-thread').length, 0, 'the Coordinator opens the card itself: no notice to its own thread (notify: false)');
+same([newCards('coord-thread').length, besides('coord-thread').length], [1, 0], 'the Coordinator gets the new-card message and no second notice (notify: false)');
 if (q.request.title.includes('NOT NOTIFIED')) fail(`the title says NOT NOTIFIED: ${q.request.title}`);
 const notified = logRows().filter((x) => x.stage === 'ask-owner');
 same(notified.map((x) => [x.outcome, x.ask, x.notified, x.notifyOff]), [['ask-notified', 'decision', false, true]], 'the wrapper row the watchdog counts as a wait is still written, with no notify-skipped or notify-failed beside it');
@@ -287,13 +289,13 @@ const r = await sim.signal(q.runId, q.name, `ans-${q.runId}-1`, '{"choice":"pick
 same([r.code, r.stdout], [0, 'Delivered.'], 'signal');
 const lines = toThread(REPLY).map((c) => c.stdin);
 if (lines.length !== 1 || lines[0] !== 'Decision k1: pick. because' + BY) fail(`the reply thread got ${JSON.stringify(lines)}`);
-same(toThread('coord-thread').length, 0, 'the resume replayed the journal: still no notice');
-same(toThread(MAIN).length, 1, 'Main is told once: when the card opens, not again on the answer');
+same(toThread('coord-thread').length, 1, 'the Coordinator is told once: when the card opens, not again on the answer');
+same(toThread(MAIN).length, 0, 'Main is not woken');
 same(sim.questions('decision').length, 0, 'the card is closed');
 const rows = decRows();
 same(rows.map((x) => x.outcome), ['opened', 'answered'], 'row order');
 for (const x of rows) { same(x.workflow, 'decision', 'workflow'); same(x.run, s.runId, 'run'); same(x.key, 'k1', 'key'); }
-same([rows[0].urgent, rows[0].mainNotified, 'mainDetail' in rows[0]], [false, true, false], 'urgent and mainNotified on opened');
+same([rows[0].urgent, rows[0].postedIn, 'postDetail' in rows[0]], [false, 'coordinator', false], 'urgent and postedIn on opened');
 const a = rows[1];
 same([a.choice, a.choiceValid, a.reasonMissing, a.hasReason, a.answeredBy], ['pick', true, false, true, 'Decision inbox: test'], 'answered row');
 if (typeof a.waitMs !== 'number' || a.waitMs < 0) fail('waitMs');
@@ -426,7 +428,7 @@ const SEND = 'decision-answer send --run gate-run-9 --wait gate-ask --id k1-1 --
 const matchFor = (out, code = 0) => { fs.writeFileSync(mout, out); fs.writeFileSync(mcode, String(code)); };
 const stubCalls = () => (fs.existsSync(mlog) ? fs.readFileSync(mlog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
 const forwardRows = () => logRows().filter((x) => x.stage === 'forward-gate');
-const coordLines = () => toThread(COORD).map((c) => c.stdin);
+const coordLines = () => besides(COORD).map((c) => c.stdin);
 
 // 1. route: the card's reply thread is the Coordinator. The answer arrives once (from reply) and the forward sends only the routing line.
 fresh();
@@ -524,7 +526,7 @@ for (const [what, recordIs, sends, warned] of [
   if (!reply || !forward) fail('the answered run should have journaled reply and forward-gate');
   recordIs();
   await resume({ ...rec, journal, ended: false }, () => {});
-  same([toThread(REPLY).length, toThread('coord-thread').length, toThread(MAIN).length], [sends, warned, 1], what);
+  same([toThread(REPLY).length, besides('coord-thread').length, toThread(MAIN).length], [sends, warned, 0], what);
   same(decRows().slice(2).map((x) => [x.outcome, x.told]), warned ? [['reply-unconfirmed', [{ thread: 'coord-thread', state: 'delivered' }]]] : [], `${what}: rows`);
 }
 // The answer was refused, the Coordinator could not be reached, and Main was told. Then the restart: the Coordinator can be reached again and the refusal reads differently, but only Main passes the answer on.
@@ -534,7 +536,7 @@ setFail([REPLY, 'coord-thread']);
 await sim.signal(m.runId, 'decision', 'a-1', '{"choice":"pick"}');
 const mrec = recs.find((r) => r.id === m.runId);
 const { reply: _r, 'forward-gate': _f, ...mjournal } = JSON.parse(JSON.stringify({ ...mrec.journal, ...script.journal }));
-const warnings = toThread(MAIN).slice(1);
+const warnings = toThread(MAIN);
 same(warnings.length, 1, 'before the restart Main was told');
 record(warnings.map((c) => ({ ...c, stdin: c.stdin.replace(/ \(.*?\)\. /, ' (another reason). ') })));
 setFail([]);
@@ -556,11 +558,12 @@ await resume({ ...urec, journal: ujournal, ended: false }, () => {});
 same([REPLY, 'coord-thread', MAIN].map((id, i) => toThread(id).length - heardBefore[i]), [0, 0, 1], 'an unreadable record: only Main is asked again');
 same(decRows().at(-1).told, [{ thread: MAIN, state: 'delivered' }], 'and the row names Main');
 
-// The restart comes while the card opens, after T3 took the message for Main and before the step was saved.
+// The restart comes while the card opens, after T3 took the message and before the step was saved. Each thread is searched for its own message.
 for (const [what, failing, recordIs, posts] of [
-  ['the record shows the message', [], () => record([...toThread(MAIN), ...toThread('coord-thread')]), [1, 0]],
+  ['the record shows the message in the Coordinator\'s thread', [], () => record(toThread('coord-thread')), [1, 0]],
+  ['the record shows it in another thread only, so it is posted again', [], () => record(toThread('coord-thread').map((c) => ({ ...c, id: MAIN }))), [2, 0]],
   ['the record cannot be read, so it is posted again', [], () => { process.env.ASK_OWNER_T3_DB = path.join(fdir, 'no-such.sqlite'); }, [2, 0]],
-  ['Main could not be reached and the Coordinator was told', [MAIN], () => record(toThread('coord-thread')), [2, 1]],
+  ['the Coordinator could not be reached and Main was told', ['coord-thread'], () => record(toThread(MAIN)), [2, 1]],
 ]) {
   fresh();
   setFail(failing);
@@ -571,7 +574,7 @@ for (const [what, failing, recordIs, posts] of [
   if (!opened) fail('the run should have journaled log-opened');
   recordIs();
   await resume({ ...rec, journal, ended: false }, () => {});
-  same([toThread(MAIN).length, toThread('coord-thread').length], posts, `log-opened: ${what}`);
+  same([newCards('coord-thread').length, newCards(MAIN).length], posts, `log-opened: ${what}`);
 }
 // The same with the inbox off: the question is one chat message, and Main forwards the answer.
 fresh();
@@ -616,12 +619,12 @@ await sim.signal(s.runId, q.name, `ans-${s.runId}-1`, '{"choice":"pick","reason"
 const old = JSON.parse(JSON.stringify(script.journal));
 if (!('forward-gate' in old) || !('reply' in old)) fail(`the answered run should journal reply and forward-gate: ${Object.keys(old)}`);
 delete old['forward-gate'];
-const before = { reply: toThread(REPLY).length, coord: toThread(COORD).length, calls: stubCalls().length, rows: forwardRows().length };
+const before = { reply: toThread(REPLY).length, coord: besides(COORD).length, calls: stubCalls().length, rows: forwardRows().length };
 const replayRec = { ...recs.find((r) => r.id === s.runId), journal: old, ended: false, card: null, result: null };
 await resume(replayRec, () => {});
 same(replayRec.result, { outcome: 'answered', key: 'k1', choice: 'pick' }, 'replay: no mismatch, the run ends answered');
 same(toThread(REPLY).length - before.reply, 0, 'replay: no second reply');
-same(toThread(COORD).length - before.coord, 1, 'replay: forward-gate ran once: one message to the Coordinator');
+same(besides(COORD).length - before.coord, 1, 'replay: forward-gate ran once: one message to the Coordinator');
 same(stubCalls().length - before.calls, 1, 'replay: forward-gate ran once: one match call');
 same(forwardRows().length - before.rows, 1, 'replay: one forwarded row');
 """
@@ -732,8 +735,8 @@ same(cs.find((c) => c.value === 'hold-on').requireReason, true, 'requireReason k
 same(cs.slice(-2).map((c) => c.requireReason), [undefined, true], 'other needs a reason, dismissed never does');
 for (const c of cs) if (!/^[a-z0-9-]{1,40}$/.test(c.value)) fail(`unsafe choice id ${c.value}`);
 same(decMod.safeChoiceId('x'.repeat(60) + '-', 1).length, 40, 'cut at 40');
-// no notice goes to the Coordinator thread; the one text that lists every choice (the off-switch message for Main) never says "undefined"
-same(toThread('coord-thread').length, 0, 'no notice to the Coordinator thread');
+// the Coordinator gets the new-card message only; the off-switch text that lists every choice (the off-switch message for Main) never says "undefined"
+same(besides('coord-thread').length, 0, 'nothing else goes to the Coordinator thread');
 const notice = decMod.offNoticeText({ key: 'k1', decision: 'd', recommendation: 'r', replyThreadId: REPLY, links: [], choices: decMod.normaliseChoices(['pick', 'x y', { value: 'merge', requireReason: true }]) });
 if (notice.includes('undefined')) fail(`the notice prints undefined: ${notice}`);
 if (!notice.includes('pick') || !notice.includes('merge (needs a reason)')) fail(`the notice lacks the choices: ${notice}`);
@@ -843,45 +846,48 @@ for (const v of [undefined, 'on', 'OFF', 1]) {
   if (v !== undefined) script.store.set('decision-inbox', v);
   await sim.start('k1', base());
   same(sim.questions('decision').length, 1, `switch ${JSON.stringify(v)}: a card`);
-  same(toThread(MAIN).map((c) => c.stdin.split('\n')[0]), ['New decision: Merge PR 12?'], `switch ${JSON.stringify(v)}: Main gets the notice, not the off question`);
+  same([newCards('coord-thread').length, toThread(MAIN).length], [1, 0], `switch ${JSON.stringify(v)}: the Coordinator gets the new card, and Main no off question`);
 }
 """)
 
-    def test_a_new_card_is_posted_in_main_as_a_message_a_person_can_read(self):
-        scenario("decision-main-notice", r"""
+    def test_a_new_card_is_posted_in_the_coordinators_thread_and_in_main_only_when_that_fails(self):
+        scenario("decision-new-card", r"""
 fresh();
 const s = await sim.start('k1', base());
-const got = toThread(MAIN).map((c) => c.stdin);
-same(got.length, 1, 'one message to Main');
+const got = toThread('coord-thread').map((c) => c.stdin);
+same([got.length, toThread(MAIN).length], [1, 0], 'one message to the Coordinator, none to Main');
 const lines = got[0].split('\n');
 same(lines.slice(0, 5), ['New decision: Merge PR 12?', 'Recommendation: merge', 'Choices: pick; merge (needs a reason); dismissed — Set the card aside with no answer; other (needs a reason) — None of these: say what you want', 'Link — PR: https://example.test/pr/12', ''], 'the decision first, in the caller\'s words');
-for (const want of ['never choose', 'answer no card until Michael answers', `runId ${s.runId}, name decision`]) if (!lines[5].includes(want)) fail(`the note for the agent lacks "${want}": ${lines[5]}`);
+for (const want of ['bring this card to Main if Michael must decide, together with others where possible', 'never choose', `runId ${s.runId}, name decision`]) if (!lines[5].includes(want)) fail(`the note for the agent lacks "${want}": ${lines[5]}`);
 if (/\(answered by/.test(got[0])) fail('the notice looks like an answer');
 
-// Main cannot be reached: the card still opens, the row says so and the Coordinator hears it
+// The Coordinator cannot be reached: the card still opens, one message goes to Main, and the row says so
 fresh();
-setFail([MAIN]);
+setFail(['coord-thread']);
 await sim.start('k1', base());
 same(sim.questions('decision').length, 1, 'the card opens anyway');
 const row = decRows()[0];
-same([row.outcome, row.mainNotified, typeof row.mainDetail, row.coordinatorTold], ['opened', false, 'string', true], 'the row');
-same(toThread('coord-thread').map((c) => c.stdin), ['Decision k1 is open, but T3 did not confirm its message in Main: Merge PR 12?'], 'the Coordinator is told');
+same([row.outcome, row.postedIn, typeof row.postDetail], ['opened', 'main', 'string'], 'the row');
+const inMain = toThread(MAIN).map((c) => c.stdin.split('\n'));
+same([inMain.length, inMain[0].slice(0, 5)], [1, lines.slice(0, 5)], 'Main gets one message, with the same decision');
+if (!inMain[0][5].startsWith('(For the agent in Main: the Coordinator could not be told')) fail(`the note for Main is ${inMain[0][5]}`);
 
-// The Coordinator cannot be reached either: the row says so, and the card is still open
+// No Coordinator is known: Main gets it
+fresh();
+delete process.env.AGENT_COORDINATOR_THREAD_ID;
+await sim.start('k1', base());
+same([newCards(MAIN).length, calls().length, decRows()[0].postedIn, decRows()[0].postDetail], [1, 1, 'main', 'no Coordinator thread id'], 'no Coordinator');
+
+// Main cannot be reached either: the row says so, and the card is still open
 fresh();
 setFail([MAIN, 'coord-thread']);
 await sim.start('k1', base());
-same([sim.questions('decision').length, decRows()[0].mainNotified, decRows()[0].coordinatorTold], [1, false, false], 'both messages failed');
-
-// Main heard it: there is no warning to report on
-fresh();
-await sim.start('k1', base());
-same([decRows()[0].mainNotified, 'coordinatorTold' in decRows()[0]], [true, false], 'no warning was needed');
+same([sim.questions('decision').length, decRows()[0].postedIn], [1, 'nowhere'], 'both messages failed');
 """)
 
     def test_a_card_that_waited_through_the_update_is_answered_once_and_not_posted_again(self):
         # The card starts on the real version before the notice (decision.ts at 5a32f248d, byte for byte) and is answered on the current one. That journal's `log-opened` is done,
-        # so the current code must not post to Main, open a second card or change a choice id.
+        # so the current code must not post it, open a second card or change a choice id.
         src = workflow_source("decision.ts")
         before = OLD_VERSION.read_text(encoding="utf-8")
         self.assertEqual(hashlib.sha256(before.encode()).hexdigest(), "57d6c627cfaf5be42c41787308e0e3d7bace2812ddbaef829699f96a992718c0", "the fixed copy was edited: restore it with git show 5a32f248d:dot_t3/workflows/decision.ts")
@@ -890,7 +896,7 @@ useSource(__OLD__);
 fresh();
 const s = await sim.start('k1', base({ choices: [{ label: 'approve' }, 'hold'] }));
 const card = sim.questions('decision')[0];
-same([toThread(MAIN).length, card.request.choices.map((c) => c.value)], [0, ['choice-1', 'hold', 'other']], 'the old code: no message in Main, and the old choice id');
+same([calls().length, card.request.choices.map((c) => c.value)], [0, ['choice-1', 'hold', 'other']], 'the old code: no message, and the old choice id');
 useSource(__NEW__);
 await sim.signal(s.runId, 'decision', 'a-1', '{"choice":"choice-1"}');
 same(toThread(REPLY).map((c) => c.stdin), ['Decision k1: choice-1.' + BY], 'the waiting lead gets the answer once, as a listed choice');
@@ -928,7 +934,7 @@ await sim.signal(s.runId, 'decision', 'a-1', '{"choice":"pick","reason":"go"}');
 const rows = decRows();
 same(rows.map((x) => x.outcome), ['opened', 'answered', 'reply-undelivered'], 'the answered row is already there, then the failure');
 same([toThread(REPLY).length, rows[2].thread, rows[2].told], [1, REPLY, [{ thread: 'coord-thread', state: 'delivered' }]], 'one try, then the Coordinator is told');
-const handed = toThread('coord-thread').map((c) => c.stdin);
+const handed = besides('coord-thread').map((c) => c.stdin);
 if (handed.length !== 1 || !handed[0].includes(REPLY) || !handed[0].includes('Look there first') || !handed[0].endsWith('Decision k1: pick. go' + BY)) fail(`the Coordinator got ${JSON.stringify(handed)}`);
 if (!rows[2].detail) fail('no detail on reply-undelivered');
 same(sim.result(s.runId).outcome, 'answered', 'the run still ends answered');
@@ -967,12 +973,13 @@ for (const [what, failing, db, replyThreadId, outcome, told] of [
 }
 """)
 
-    def test_the_message_in_main_word_for_word(self):
-        scenario("decision-main-notice-text", r"""
+    def test_the_new_card_message_word_for_word(self):
+        scenario("decision-new-card-text", r"""
 const p = { key: 'k1', runId: 'run-7', decision: 'Merge PR 12?', recommendation: 'merge', links: [{ label: 'PR', url: 'https://example.test/pr/12' }], choices: [{ value: 'yes-1', description: 'yes' }, { value: 'other', requireReason: true }] };
-const NOTE = '(For the agent in Main: reply with this decision and its recommendation in one to three plain sentences, then ask which choice. This message is not an answer: never choose, and answer no card until Michael answers in this chat. Then answer the card with the main-inbox skill. If Michael only waves the card away, answer it "dismissed". Card k1, runId run-7, name decision.)';
-same(decMod.mainNoticeText(p).split('\n'), ['New decision: Merge PR 12?', 'Recommendation: merge', 'Choices: yes-1 — yes; other (needs a reason)', 'Link — PR: https://example.test/pr/12', '', NOTE], 'with a link');
-same(decMod.mainNoticeText({ ...p, links: [] }).split('\n'), ['New decision: Merge PR 12?', 'Recommendation: merge', 'Choices: yes-1 — yes; other (needs a reason)', '', NOTE], 'without a link');
+const NOTE = '(For the Coordinator: bring this card to Main if Michael must decide, together with others where possible. This message is not an answer: never choose for Michael. Card k1, runId run-7, name decision.)';
+const MAIN_NOTE = '(For the agent in Main: the Coordinator could not be told about this card. Reply with this decision and its recommendation in one to three plain sentences, then ask which choice. This message is not an answer: never choose, and answer no card until Michael answers in this chat. Then answer the card with the main-inbox skill. If Michael only waves the card away, answer it "dismissed". Card k1, runId run-7, name decision.)';
+same(decMod.newCardText(p).split('\n'), ['New decision: Merge PR 12?', 'Recommendation: merge', 'Choices: yes-1 — yes; other (needs a reason)', 'Link — PR: https://example.test/pr/12', '', NOTE], 'with a link');
+same(decMod.newCardText({ ...p, links: [] }, true).split('\n'), ['New decision: Merge PR 12?', 'Recommendation: merge', 'Choices: yes-1 — yes; other (needs a reason)', '', MAIN_NOTE], 'for Main, without a link');
 """)
 
     def test_the_same_key_is_the_same_run_also_after_it_ended(self):
@@ -999,7 +1006,7 @@ same([sim.questions('decision').length, script.openCards.length], [0, 1], 'no ne
         anchor = "      notify: false,\n"
         self.assertIn(anchor, src, "the seeded fault's anchor moved: update the test")
         scenario("decision-seeded-notify-off", HAPPY)
-        with self.assertRaisesRegex(AssertionError, "no notice to its own thread"):
+        with self.assertRaisesRegex(AssertionError, "no second notice"):
             scenario("decision-seeded-notify-on", "useSource(" + json.dumps(src.replace(anchor, "")) + ");\n" + HAPPY)
 
     def test_links_that_t3_would_refuse_are_dropped_and_the_card_still_opens(self):
@@ -1031,8 +1038,8 @@ const q = sim.questions('decision')[0];
 same(q.request.data.replyThreadId, '', 'the card does not carry the bad reply thread id');
 await sim.signal(s.runId, q.name, 'a-1', '{"choice":"pick"}');
 same(decRows().map((x) => [x.outcome, x.detail]), [['opened', undefined], ['answered', undefined], ['reply-undelivered', 'bad reply thread id']], 'rows');
-same([calls().filter((c) => c.id !== MAIN).map((c) => c.id), toThread('coord-thread')[0].stdin.endsWith('Decision k1: pick.' + BY)], [['coord-thread'], true], 'the Coordinator gets the answer, and no other thread does');
-onlyTheNoticeInMain();
+same([calls().filter((c) => !isNewCard(c)).map((c) => c.id), besides('coord-thread')[0].stdin.endsWith('Decision k1: pick.' + BY)], [['coord-thread'], true], 'the Coordinator gets the answer, and no other thread does');
+same(toThread(MAIN).length, 0, 'nothing in Main');
 same(sim.result(s.runId).outcome, 'answered', 'the run still ends answered');
 // ids t3 itself uses are fine
 for (const ok of ['mcp:ab-12', 'a.b_c-1', 'x'.repeat(200)]) {
@@ -1044,8 +1051,7 @@ for (const ok of ['mcp:ab-12', 'a.b_c-1', 'x'.repeat(200)]) {
 fresh();
 const long = await sim.start('k1', base({ replyThreadId: 'x'.repeat(201) }));
 await sim.signal(long.runId, 'decision', 'a-1', '{"choice":"pick"}');
-same([calls().filter((c) => c.id !== MAIN).map((c) => c.id), decRows().map((x) => x.detail).pop()], [['coord-thread'], 'bad reply thread id'], 'over 200 characters is bad');
-onlyTheNoticeInMain();
+same([calls().filter((c) => !isNewCard(c)).map((c) => c.id), decRows().map((x) => x.detail).pop()], [['coord-thread'], 'bad reply thread id'], 'over 200 characters is bad');
 // a bad mainThreadId falls back to Main; a good one is used
 for (const bad of ['bad main!', '', 'x'.repeat(201), 'a b']) {
   fresh();

@@ -15,7 +15,7 @@ M8  lost answers: a failed reply (`reply-undelivered`, `reply-unconfirmed`) or a
     A `reply-undelivered` whose warning also failed for the Coordinator and for Main (`told` names nobody who may have it) is lost after an hour even with no thread to look in.
     An answer that arrived late or that someone passed on is in the record, so it is not lost. A failed row of a run with no `answered` row was a notice, not an answer, and is not counted.
     m8_check: a failure nobody can judge from here: under an hour old, or somebody was told and there is no thread to look in, the thread is on another machine, or there is no T3 database. Look at each one; they do not change course.
-M9  cards whose message in Main T3 did not confirm: `opened` rows with mainNotified:false. coordinatorTold says whether the warning reached the Coordinator.
+M9  cards whose message T3 did not confirm in the Coordinator's thread: `opened` rows with postedIn `main` (it went there instead) or `nowhere`.
 M4  Coordinator messages in Main per day: text starts `Coordinator:` or `Coordinator,` (exact case) and not `Coordinator: URGENT:`.
 M5  urgent messages per day: text starts `URGENT:` or `Coordinator: URGENT:` (exact case; Michael's own lowercase chat is not counted). Above 3 a day: tighten the urgent rule. M4 and M5 never count a message twice.
 M4 and M5 come from T3's own database (the CLI has no timestamps). If T3 changes that table, this prints "schema changed" and exits 1.
@@ -117,7 +117,7 @@ def change_course(rows: list[dict], found: dict[int, bool], hour_ago: str) -> di
         "m7_dismissed_share": round(len(dismissed) / len(answered), 3) if answered else None,
         "m8_lost_answers": lost,
         "m8_check": check,
-        "m9_not_shown_in_main": [str(r.get("key")) for r in once_per_run(rows, "opened") if r.get("mainNotified") is False],
+        "m9_coordinator_not_told": [str(r.get("key")) for r in once_per_run(rows, "opened") if r.get("postedIn") in ("main", "nowhere")],
         "change_course": bool(lost) or len(dismissed) * 5 > len(answered),
     }
 

@@ -354,7 +354,7 @@ Notes:
   - key is unique forever (<short-name>-<yyyymmdd>-<n>, n starts at 1).
   - Put a requesting lead's thread id in replyThreadId; keep your own for a run gate.
   - A choice is a string or {"value":"<short-id>","description":"...","requireReason":true}. Values are short ids (letters, digits, hyphens).
-  - The decision and the recommendation are posted in Main as you write them, to be read on a phone: one or two plain sentences each.
+  - The card posts the decision and the recommendation in the Coordinator's thread as you write them, and Main reads them out on a phone: one or two plain sentences each.
   - Links need a non-blank label and an http or https url.
   - For a paused run/gate from a watchdog notice, copy its Item: line into "item".
 
