@@ -154,6 +154,7 @@ class LimitOrder(unittest.TestCase):
         inner["antigravity_guard.py"] = number(hooks / "executable_antigravity_guard.py", "GUARD_LIMIT_S")
         inner["browse_only_antigravity.py"] = number(hooks / "executable_browse_only_antigravity.py", "GUARD_LIMIT_S")
         inner["vouch_adapter.py"] = number(hooks / "executable_vouch_adapter.py", "GATE_TIMEOUT_S")
+        first = {"antigravity": number(hooks / "caller_limits.py", "DEADLINE_S")}  # there the caller check goes on to the browse-only one in the same program: two limits, one start
         seen = []
         for app in ("claude", "codex", "cursor", "antigravity"):
             for profile in ("personal", "axon-work-computer"):
@@ -166,7 +167,7 @@ class LimitOrder(unittest.TestCase):
                     if not names:
                         continue  # another hook of the harness, not one of the three checks
                     with self.subTest(app=app, profile=profile, names=names):
-                        self.assertGreaterEqual(handler["timeout"], sum(inner[name] + self.START_S for name in names))
+                        self.assertGreaterEqual(handler["timeout"], sum(inner[name] + self.START_S for name in names) + first.get(app, 0) * ("hooks/caller_limits.py" in handler["command"]))
                         self.assertEqual(handler.get("onFailure"), "block" if app in ("claude", "codex") else None)
                     seen.append((app, profile, *names))
         for app, shell in (("claude", [("refuse_pattern_kill.py",), ("browse_only_hook.py",)]), ("codex", [("browse_only_hook.py", "refuse_pattern_kill.py")])):

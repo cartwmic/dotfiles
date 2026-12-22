@@ -18,6 +18,8 @@ A session T3 did not start is not limited. The callers:
 The answer is fixed at the thread's first call and saved in ~/.local/state/agent-harness/callers. Only `normal` is looked up again, when HOMELAB_FILE is newer than it.
 With no saved answer and no readable record, a thread a workflow started is read-only and any other is normal (unknown on the homelab chat's machine). Each such call
 leaves a line in guard.jsonl and a failure row in workflows.jsonl, which the watchdog turns into one alert.
+In Antigravity one program answers for this check and the browse-only one, because a second program for every call took too long there: a call the caller may make goes on to
+browse_only_antigravity.py. The call is read only after the caller is known, so that the browse-only check still gets it when this one crashes before that.
 A check that hangs is refused (guard_deadline.py). When this file is missing or crashes, the command that runs it decides (.chezmoitemplates/caller_limits_command).
 """
 import datetime
@@ -25,6 +27,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import sys
 import types
 
@@ -233,11 +236,12 @@ def judge(kind, harness, raw):
     return why and "Refused: " + why
 
 
-def answer(harness, kind, why):
+def answer(harness, kind, why, raw):
     """What to print, in the harness's own form. Only the homelab chat gets an explicit allow; for the rest a pass leaves the harness's own rules in charge."""
     allow = kind == HOMELAB and not why
     if harness == "antigravity":
-        return json.dumps({"decision": "deny", "reason": why} if why else {"decision": "allow"} if allow else {})
+        said = {"decision": "deny", "reason": why} if why else load("browse_only_antigravity").decide(raw)
+        return json.dumps({"decision": "allow"} if allow and said.get("decision") != "deny" else said)
     if not why and not allow:
         return ""
     return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny" if why else "allow", "permissionDecisionReason": why or "on the homelab chat's list"}})
@@ -305,7 +309,9 @@ def main(argv):
     if thread_id or os.path.exists(HOMELAB_FILE) and any(name.startswith("T3CODE_") for name in os.environ):
         kind = caller(thread_id)
     raw = sys.stdin.read()
-    print(answer(harness, kind, None if kind == NORMAL else judge(kind, harness, raw)))
+    why = None if kind == NORMAL else judge(kind, harness, raw)
+    signal.setitimer(signal.ITIMER_REAL, 0)  # this check is done, and the browse-only one has a limit of its own
+    print(answer(harness, kind, why, raw))
     return 0
 
 
