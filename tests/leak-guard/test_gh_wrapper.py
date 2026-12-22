@@ -63,6 +63,10 @@ if os.environ.get("FAKE_GH_SIGNAL"):
 ''' + _FAKE_GH_TAIL) % sys.executable
 
 
+# What an agent's shell carries and CI does not (gh_policy.MARKERS). Tests drop them, so a run gives the same answer in both; a test of an agent's call sets one.
+HARNESS_MARKERS = ("CLAUDECODE", "CODEX_THREAD_ID", "CURSOR_AGENT", "PI_CODING_AGENT", "ANTIGRAVITY_AGENT")
+
+
 def lib_copy(dest):
     """The wrapper's lib directory, where the installed wrapper looks for it: ../lib next to its bin directory."""
     shutil.copytree(LIB, dest, ignore=shutil.ignore_patterns("__pycache__"))
@@ -149,7 +153,7 @@ class WrapperBase(unittest.TestCase):
         (self.realbin / "gh").chmod(0o755)
 
     def env(self, extra=None):
-        e = {k: v for k, v in os.environ.items() if k not in ("GH_REPO", "GH_HOST", "LEAK_GUARD_SKIP", "XDG_STATE_HOME", "FAKE_CLAUDE", "CLAUDE_CONFIG_DIR")}
+        e = {k: v for k, v in os.environ.items() if k not in ("GH_REPO", "GH_HOST", "LEAK_GUARD_SKIP", "XDG_STATE_HOME", "FAKE_CLAUDE", "CLAUDE_CONFIG_DIR", *HARNESS_MARKERS)}
         e.update(HOME=str(self.home), FAKE=str(self.fake), LEAK_GUARD_BIN=str(self.tmp / "leak-guard"), FAKE_GH_STDIN="1",
                  PATH="%s:%s:%s:/usr/bin:/bin" % (self.wbin, self.realbin, self.cbin))
         e.update(extra or {})
