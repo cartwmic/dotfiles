@@ -46,6 +46,20 @@ class BackupPolicy(unittest.TestCase):
             with self.assertRaisesRegex(migrate["Refused"], "existing destination"):
                 decide(event, target, identity, occupied=True, completed=False)
 
+    def test_an_attempt_with_no_logged_result_is_judged_by_both_paths(self):
+        migrate = runpy.run_path(str(ROOT / "scripts/mise-migrate.py"))
+        moved = migrate["cut_off_move"]
+        other = {"sha256": "changed"}
+        for target, identity in ((migrate["SHARED"], {"sha256": "abc"}), (migrate["SHIM"], {"symlink": "/bin/mise"})):
+            event = dict(path=str(target), backup="/backups/saved", identity=identity, action_id="attempt-1")
+            with self.subTest(target=target):
+                self.assertTrue(moved(event, target, observed=identity, current=None))
+                self.assertFalse(moved(event, target, observed=None, current=identity))
+            for observed, current in ((None, None), (identity, identity), (identity, other), (other, None), (None, other)):
+                with self.subTest(target=target, observed=observed, current=current):
+                    with self.assertRaisesRegex(migrate["Refused"], "/backups/saved.*attempt-1"):
+                        moved(event, target, observed, current)
+
     def test_only_the_recorded_file_at_the_owned_path_can_move(self):
         migrate = runpy.run_path(str(ROOT / "scripts/mise-migrate.py"))
         check = migrate["check_backup"]
@@ -335,13 +349,20 @@ class KitPath(unittest.TestCase):
         self.assertEqual(pending["outcome"], "pending")
         self.assertEqual(pending["action_id"], failed["action_id"])
         self.assertEqual(pending["identity"], {"symlink": MISE})
+        # A logged failure is a result, so restore must not read the attempt as cut off.
+        self.assertEqual(self.restore().returncode, 0)
+        self.assertNotIn("cut_off", self.assert_log("absent", "restore-mise"))
+        self.assertTrue(shim.samefile(MISE))
 
     def restore(self, source=ROOT):
+        return self.migrate("restore", source)
+
+    def migrate(self, command, source=ROOT):
         env = {**self.shell_env(), "CHEZMOI_EXECUTABLE": CHEZMOI}
         # CI's offline wrapper needs the real binary even on the isolated shell PATH.
         if "CI_OFFLINE_REAL_CHEZMOI" in os.environ:
             env["CI_OFFLINE_REAL_CHEZMOI"] = os.environ["CI_OFFLINE_REAL_CHEZMOI"]
-        return subprocess.run([sys.executable, source / "scripts/mise-migrate.py", "restore"],
+        return subprocess.run([sys.executable, source / "scripts/mise-migrate.py", command],
                               cwd=self.tmp, env=env, capture_output=True, text=True, timeout=60)
 
     def test_restore_without_migration_keeps_unrelated_drop_in(self):
@@ -486,6 +507,100 @@ class KitPath(unittest.TestCase):
         self.assertEqual(old.read_bytes(), returned)
         self.assertEqual(self.restore().returncode, 0)
         self.assert_log("absent", "restore-mise")
+
+    def drop_last_event(self, action, outcome):
+        """Leave the log as a process killed just before its last write would."""
+        log = self.home / ".local/state/agent-harness" / (action + ".jsonl")
+        lines = log.read_text().splitlines(keepends=True)
+        self.assertEqual(json.loads(lines[-1])["outcome"], outcome)
+        log.write_text("".join(lines[:-1]))
+        return json.loads(lines[-2])
+
+    @unittest.skipUnless(MISE, "needs mise")
+    def test_restore_returns_files_whose_move_was_cut_off_before_its_result(self):
+        for kind in ("config", "shim"):
+            with self.subTest(kind=kind):
+                if kind == "config":
+                    target, action = self.retire_config(), "retire-shared-mise-config"
+                else:
+                    target, action = self.shims / "workflows", "retire-workflows-shim"
+                    target.symlink_to(MISE)
+                    self.upgrade_shim()
+                attempt = self.drop_last_event(action, "removed")
+                self.assertEqual(attempt["outcome"], "pending")
+                self.assertFalse(os.path.lexists(target))
+                if kind == "shim":
+                    # A later run finds nothing to move. It must not hide the attempt that did.
+                    (self.home / ".config/chezmoi/chezmoi.yaml").write_text("data:\n  profile: personal\n")
+                    self.assertEqual(self.migrate(action).returncode, 0)
+                    self.assert_log("absent")
+                result = self.restore()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                restored = self.assert_log("restored", "restore-mise")
+                self.assertEqual(restored["restored"], {str(target): attempt["backup"]})
+                self.assertEqual(restored["cut_off"], {attempt["action_id"]: "moved"})
+                if kind == "config":
+                    self.assertEqual(target.read_bytes(), (ROOT / "dot_config/mise/config.toml").read_bytes())
+                else:
+                    self.assertEqual(os.readlink(target), MISE)
+                self.assertFalse(os.path.lexists(attempt["backup"]))
+
+    def test_restore_leaves_a_file_whose_move_was_cut_off_before_the_rename(self):
+        old = self.retire_config()
+        attempt = self.drop_last_event("retire-shared-mise-config", "removed")
+        Path(attempt["backup"]).rename(old)
+        before = old.read_bytes()
+        result = self.restore()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.assert_log("absent", "restore-mise")["cut_off"], {attempt["action_id"]: "not moved"})
+        self.assertEqual(old.read_bytes(), before)
+        self.assertTrue((old.parent / "conf.d/00-personal.toml").is_file())
+
+    @unittest.skipUnless(MISE, "needs mise")
+    def test_retry_after_a_restore_was_cut_off_before_its_result(self):
+        old = self.retire_config()
+        shim = self.shims / "workflows"
+        shim.symlink_to(MISE)
+        self.upgrade_shim()
+        self.shims.chmod(0o500)
+        self.addCleanup(self.shims.chmod, 0o700)
+        self.assertEqual(self.restore().returncode, 1)
+        self.drop_last_event("restore-mise", "error")
+        self.shims.chmod(0o700)
+        returned = old.read_bytes()
+        result = self.restore()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(set(self.assert_log("restored", "restore-mise")["restored"]), {str(shim)})
+        self.assertTrue(shim.samefile(MISE))
+        self.assertEqual(old.read_bytes(), returned)
+
+    @unittest.skipUnless(MISE, "needs mise")
+    def test_retire_run_by_hand_needs_a_personal_desktop_with_the_kit_on(self):
+        settings = self.home / ".config/chezmoi/chezmoi.yaml"
+        shim = self.shims / "workflows"
+        shim.symlink_to(MISE)
+        old = self.home / ".config/mise/config.toml"
+        shutil.copy(ROOT / "dot_config/mise/config.toml", old)
+        # The drop-in is on disk throughout, as it is after someone turns the kit off.
+        self.assertTrue((old.parent / "conf.d/00-personal.toml").is_file())
+        hosts = ["profile: personal\n  agentKit: {enabled: false}", "profile: termux", "other: 1"]
+        if sys.platform == "linux":  # The container setting is refused on any other system.
+            hosts.append("profile: personal\n  container: {enabled: true}")
+        for host in hosts:
+            settings.write_text(f"data:\n  {host}\n")
+            for command in ("retire-workflows-shim", "retire-shared-mise-config"):
+                with self.subTest(host=host, command=command):
+                    self.assertEqual(self.migrate(command).returncode, 1)
+                    self.assertIn("agentKit.enabled", self.assert_log("refused", command)["error"])
+                    self.assertEqual(os.readlink(shim), MISE)
+                    self.assertTrue(old.is_file())
+        settings.write_text("data:\n  profile: personal\n")
+        self.assertEqual(self.migrate("retire-workflows-shim").returncode, 0)
+        self.assert_log("removed")
+        settings.write_text("data:\n  profile: personal\n  agentKit: {enabled: false}\n")
+        result = self.restore()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(os.readlink(shim), MISE)
 
     @unittest.skipUnless(MISE, "needs mise")
     def test_replaced_shim_backup_stops_restore_before_any_rename(self):

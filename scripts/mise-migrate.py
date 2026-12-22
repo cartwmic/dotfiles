@@ -36,6 +36,21 @@ def query(*args):
     return result.stdout
 
 
+def require_kit_desktop():
+    """Refuse unless this host's chezmoi settings select the migration, however the command was started."""
+    # dump-config reads the settings without the host's hooks or state lock, so this also works inside an apply.
+    config = os.environ.get("CHEZMOI_CONFIG_FILE")
+    dump = json.loads(query(CHEZMOI, "dump-config", "--format", "json", *(["--config", config] if config else [])))
+    data = dump.get("data") or {}
+    settings = {key: data[key] for key in ("profile", "agentKit", "container") if key in data}
+    # The gate stays in one place: this file ignores config.toml only where chezmoi runs the two hooks.
+    gate = (SOURCE / "dot_config/mise/.chezmoiignore").read_text()
+    ignored = query(CHEZMOI, "execute-template", "--source", SOURCE, "--config", os.devnull, "--config-format", "yaml",
+                    "--override-data", json.dumps({"profile": "", **settings}), gate)
+    if "config.toml" not in ignored.splitlines():
+        raise Refused("Only a personal desktop with agentKit.enabled retires these files. Nothing was moved")
+
+
 def known_config():
     source = Path(os.environ["CHEZMOI_SOURCE_DIR"])
     path = "dot_config/mise/config.toml"
@@ -106,13 +121,18 @@ def log_event(record, outcome, start):
 
 
 def events(action):
+    """The logged events, newest first. A pending event whose attempt has no result comes back as cut-off."""
     try:
         lines = (STATE / f"{action}.jsonl").read_bytes().splitlines()
     except FileNotFoundError:
         return
+    finished = set()
     for line in reversed(lines):
         event = json.loads(line)
         if event.get("action") == action:
+            if event["outcome"] == "pending" and event["action_id"] not in finished:
+                event["outcome"] = "cut-off"
+            finished.add(event.get("action_id"))
             yield event
 
 
@@ -137,6 +157,7 @@ def check_backup(move, target, observed, occupied):
 
 def retire(path, record, start):
     record["path"] = str(path)
+    require_kit_desktop()
     mode = mode_of(path)
     if mode is None:
         return "absent"
@@ -168,6 +189,15 @@ def retire(path, record, start):
     return "removed"
 
 
+def cut_off_move(event, target, observed, current):
+    """Decide whether an attempt with no logged result moved the file, from what is at the backup and target now."""
+    if (observed, current) == (event["identity"], None):
+        return True
+    if (observed, current) == (None, event["identity"]):
+        return False
+    raise Refused(f"Inspect {event['backup']} and {target}. Attempt {event['action_id']} was cut off and they do not match its record")
+
+
 def restore_decision(event, target, observed, occupied, completed):
     """Only a confirmed return of this particular backup makes a missing file safe."""
     saved = recorded_path(event, target)
@@ -181,24 +211,35 @@ def restore_decision(event, target, observed, occupied, completed):
     return event
 
 
-def latest_backup(action, target):
+def returned(entry, event, observed, current):
+    """Whether a restore attempt put this backup back, by its record or, if it was cut off, by where the file is now."""
+    if entry["outcome"] == "cut-off":
+        return (any(move["backup"] == event["backup"] for move in entry["moves"])
+                and (observed, current) == (None, event.get("identity")))
+    return entry.get("restored", {}).get(event["path"]) == event["backup"]
+
+
+def latest_backup(action, target, record):
     # Never fall through to an older migration after the latest one has been restored.
     for event in events(action):
-        if event["outcome"] not in ("removed", "backed-up") or event["path"] != str(target):
+        if event["outcome"] not in ("removed", "backed-up", "cut-off") or event["path"] != str(target):
             continue
         saved = recorded_path(event, target)
-        completed = any(
-            entry.get("restored", {}).get(str(target)) == str(saved)
-            for entry in events("restore-mise")  # a failed restore still records each file it returned
-        )
-        observed = identity(saved)
+        observed, current = identity(saved), identity(target)
+        # A failed restore still records each file it returned.
+        completed = any(returned(entry, event, observed, current) for entry in events("restore-mise"))
+        if event["outcome"] == "cut-off" and not completed:
+            moved = cut_off_move(event, target, observed, current)
+            record.setdefault("cut_off", {})[event["action_id"]] = "moved" if moved else "not moved"
+            if not moved:
+                continue
         digest = None
         if observed is not None and target == SHARED and mode_of(PERSONAL) is not None:
             # Pin bumps change the bytes. Check the current render, then pin that digest for this move.
             digest = personal_digest()
             if not event.get("personal_sha256"):
                 raise Refused(f"No recorded ownership of {PERSONAL}")
-        return restore_decision(event, target, observed, mode_of(target) is not None, completed), digest
+        return restore_decision(event, target, observed, current is not None, completed), digest
     return None, None
 
 
@@ -206,7 +247,7 @@ def restore(record, start):
     # Preflight the entire batch, including the shim, before moving the drop-in.
     moves = []
     for action, target in TARGETS.items():
-        event, digest = latest_backup(action, target)
+        event, digest = latest_backup(action, target, record)
         if event is not None:
             if digest is not None:
                 record["backup"] = str(backup_path(PERSONAL))
