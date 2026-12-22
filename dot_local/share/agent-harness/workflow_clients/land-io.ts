@@ -13,7 +13,7 @@ import { loadBars, normalizeRemote, resolveBarWithPaths } from "../seats/load-ba
 
 export type Pin = { pr: number; head: string; title: string; body: string };
 export type Loaded = Pin & { intent: RecordFile; bar: "personal" | "shared"; fork: string };
-type Tolerated = "protection" | "workflows" | "conflict";
+type Tolerated = "protection" | "workflows";
 
 function stateDir(): string {
   return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "coordinator");
@@ -125,8 +125,7 @@ export function landIo(p: { repo: string; projectPath: string }) {
         if (/\bHTTP 404\b/.test(message) || (tolerate === "protection" && /\bHTTP 403\b/.test(message) &&
             /\bUpgrade to GitHub Pro\b/i.test(message + data.toString()))) return resolve("null");
       }
-      // git merge-tree exits 1 on a conflict and still prints the tree, with the conflict marked in it.
-      if (err && !(tolerate === "conflict" && err.code === 1)) return reject(Error(path.basename(bin) + " " + args[0] + " failed (" + err.code + ")"));
+      if (err) return reject(Error(path.basename(bin) + " " + args[0] + " failed (" + err.code + ")"));
       const text = data.toString("utf8");
       if (!Buffer.from(text).equals(data)) return reject(Error("Non-UTF8 output. Cannot review exact bytes."));
       resolve(text);
@@ -178,6 +177,13 @@ export function landIo(p: { repo: string; projectPath: string }) {
     }
     return { ...item, intent, bar: bar.bar, fork };
   };
+  // What a reviewer that last finished `head` has to read. That head is put on the new base first, so a merge
+  // of main is not something to review. If git cannot do that, or it never finished, it reads the whole change.
+  const diffSince = async (item: { fork: string; head: string }, head?: string) => {
+    const merged = head && await git("merge-tree", "--write-tree", head, item.fork).then(sha).catch(() => "");
+    const from = merged || item.fork, conflict = merged === "";
+    return { from, conflict, same: !conflict && !await git("diff", "--name-only", from, item.head) };
+  };
   // A run has a PR from its lock entry until T3 says that it ended, so nothing has to give it back.
   // A crashed run, which T3 lists as paused, does not have it, nor does one whose workflow version is gone.
   const going = async (id: string): Promise<boolean> => {
@@ -187,6 +193,10 @@ export function landIo(p: { repo: string; projectPath: string }) {
   };
   // T3 lets the step of a cancelled run go on to its end, so a run asks about itself before it saves an answer or merges.
   const mustGo = async (self: string) => { if (!await going(self)) throw Error("T3 ended or paused this run. It stops here"); };
+  const mustHave = async (prs: number[], self: string) => {
+    await mustGo(self);
+    for (const pr of prs) mustHold(readRecord(p.repo, pr), pr, self);
+  };
   // Add an entry unless another run has the PR.
   const addUnlessHeld = async (pr: number, next: (record: ReviewRecord) => Entry | null, self = ""): Promise<ReviewRecord> => {
     for (;;) {
@@ -207,7 +217,7 @@ export function landIo(p: { repo: string; projectPath: string }) {
     mustHold(now, pr, self);
     return null;
   }, self);
-  return { home, harness, run, git, api, helper, evidence, current, pin, pinAll, load, mustGo, addUnlessHeld, take };
+  return { home, harness, run, git, api, helper, evidence, current, pin, pinAll, load, diffSince, mustGo, mustHave, addUnlessHeld, take };
 }
 
 type Log = (stage: string, outcome: string, start: number, extra?: object) => void;

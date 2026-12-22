@@ -5,7 +5,7 @@ import * as timers from "node:timers/promises";
 import { appendAction } from "../../.local/share/agent-harness/change/actionlog.ts";
 import { answered, reservedQuestion } from "../../.local/share/agent-harness/change/intent.ts";
 import { overrideTarget, receipt } from "../../.local/share/agent-harness/change/override.ts";
-import { fitsQuestion, leftOpen, markQuestion, misfits, mustHold, openReasons, withMark } from "../../.local/share/agent-harness/change/review.ts";
+import { fitsQuestion, leftOpen, markQuestion, misfits, openReasons, withMark } from "../../.local/share/agent-harness/change/review.ts";
 import { loadSeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
@@ -416,8 +416,7 @@ workflow("land", {
   const approvedOverride = async () => p.override ? overrideTarget(await io.evidence("card", p.override), p.override) : null;
   // land takes every PR in `load` and has it until T3 says this run ended. No other run can add an answer or a mark meanwhile.
   const hold = async (sending: object) => {
-    await io.mustGo(run.id);
-    for (const pr of p.prs) mustHold(readRecord(p.repo, pr), pr, run.id);
+    await io.mustHave(p.prs, run.id);
     // Last, so after this row only the merge itself can fail.
     log("merge", "sending", Date.now(), sending);
   };
@@ -464,8 +463,11 @@ workflow("land", {
         await io.ci(target, required, pins);
         log("compose", "tested", start, { ...combined, pr: target.pr });
       });
+      if (!override) await check("publish-status", "merge", async () => {
+        await io.mustHave(p.prs, run.id);
+        await io.api("statuses/" + target.head, "-f", "context=land/reviewed", "-f", "state=success");
+      });
       await check("premerge", "merge", () => io.premerge(target, combined, pins, !!override, personal, required));
-      if (!override) await check("publish-status", "merge", () => io.api("statuses/" + target.head, "-f", "context=land/reviewed", "-f", "state=success"));
       const merged = await check("merge", "merge", () => io.merge(target, combined, pins, override, hold));
       return { merged, pins: pins.map(noteOf), override, start };
     } finally {

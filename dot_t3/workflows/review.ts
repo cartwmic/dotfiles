@@ -11,13 +11,13 @@ import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/
 import type { Reviewer } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { agentCheckBin, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { endNoticeOnce, readThreadId, safeWorkflowRow } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
-import { actionLines, addEntry, landIo, readRecord, sha, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
+import { actionLines, addEntry, landIo, readRecord, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import type { Loaded } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 
 const { workflow, agent } = T3;
 type Payload = { repo: string; project: string; projectPath: string; pr: number; change_id: string; notifyThreadId?: string };
 // What one reviewer reads in this round: the diff from `from` to the head, and the fixes to recheck.
-type Job = { seat: Reviewer; kind: "full" | "fixes"; from: string; fixed: Finding[]; before?: Reviewed };
+type Job = { seat: Reviewer; kind: "full" | "fixes"; from: string; conflict: boolean; fixed: Finding[]; before?: Reviewed };
 const Answer = Schema.Struct({
   findings: Schema.Array(Schema.Struct({ key: Schema.String, where: Schema.String, breaks: Schema.String, serious: Schema.Boolean })),
   rows: Schema.Array(Schema.Struct({ key: Schema.String, checked: Schema.String })), fits: Schema.Boolean, fitsReason: Schema.String,
@@ -38,9 +38,9 @@ function brief(p: Payload, item: Loaded, job: Job, all: string[], principles: st
     "3. rows: one for every key above, saying what you checked. Skip none.",
     "4. " + fits,
   ] : [
-    "This change was reviewed before. Judge only the fixes: this diff" + (job.fixed.length ? " and the findings below, which the author marked fixed." : "."),
+    "This change was reviewed before. " + (job.conflict ? "Main was merged in since then with a conflict, so read the whole diff" : "Judge only the fixes: this diff") + (job.fixed.length ? " and the findings below, which the author marked fixed." : "."),
     ...job.fixed.map(finding => finding.id + ": " + finding.where + " " + finding.breaks + (finding.serious ? " (serious)" : "")),
-    "1. findings: what is not really fixed, and anything the fixes break. " + wrong,
+    "1. findings: what is not really fixed, and anything this diff breaks. " + wrong,
     "2. rows: one for each finding ID listed here, saying what you checked. Skip none.",
     "3. " + fits,
   ];
@@ -135,12 +135,6 @@ workflow("review", {
     await io.take(p.pr, run.id);
     const covers = claimedLines(item.body, item.intent.lines.length);
     const { reviewers } = loadSeatModels();
-    // What a reviewer that last finished `head` has to read. That head is put on the new base first, so a merge
-    // of main is not something to review. A reviewer that never finished reads the whole change.
-    const diffSince = async (head?: string) => {
-      const from = head ? sha((await io.run("git", ["merge-tree", "--write-tree", head, item.fork], "", "conflict")).split("\n")[0]) : item.fork;
-      return { from, same: !await io.git("diff", "--name-only", from, item.head) };
-    };
     // The round opens before git runs, so a fix marked from here on waits for the next round.
     const at = { head: item.head, fork: item.fork, intent: item.intent.sha256, run: run.id };
     const record = addEntry(p.repo, p.pr, now => {
@@ -151,12 +145,12 @@ workflow("review", {
     const jobs: Job[] = [];
     for (const seat of reviewers.filter(seat => !finished(record.rounds[round - 1], seat))) {
       const { since, before, fixed } = assignment(record, seat);
-      const { from, same } = await diffSince(since?.head);
+      const { from, conflict, same } = await io.diffSince(item, since?.head);
       if (!since && same) throw Error("Nothing to review");
       if (before && same && !fixed.length) {
         await saveAnswer(io, p, run.id, at, round, { ...before, kind: "unchanged" }, []);
         log("review", "unchanged", start, { reviewer: seat.name, head: item.head, round, covers, fits: before.fits, reason: "nothing changed since this reviewer last finished" });
-      } else jobs.push({ seat, kind: since ? "fixes" : "full", from, fixed, before });
+      } else jobs.push({ seat, kind: since ? "fixes" : "full", from, conflict, fixed, before });
     }
     return { item, at, round, jobs, start, all, reviewers, covers };
   });

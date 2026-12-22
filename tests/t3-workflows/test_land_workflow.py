@@ -158,7 +158,7 @@ script.reply=(name,opts)=>{
  event('agent',{id:curRunId,name,thread,turn:curRunId+name,
   ...JSON.parse(command('python3',path.join(repoRoot,'tests/t3-workflows/land_backend.py'),seat.model,said.fault??''))});
  const fixes=[...opts.brief.matchAll(/^(\d+-[a-z0-9-]+-\d+): /gm)].map(m=>m[1]);
- const keys=opts.brief.includes('Judge only the fixes')?fixes:R.lineKeys(record,principlesText);
+ const keys=opts.brief.includes('This change was reviewed before')?fixes:R.lineKeys(record,principlesText);
  return {findings:[],rows:keys.map(key=>({key,checked:'read it'})),fits:true,fitsReason:'',...said};
 };
 // change review, then the workflow it starts.
@@ -180,7 +180,7 @@ async function going(name,payload,id){
  return out;
 }
 // Where a kill can cut land off: before this gh call, counted from the start, or right after it.
-const cuts={start:['pulls/7',1],taking:['show',1],load:['/issues/',1],compose:['commits/main',2],integration:['--head',1],'full-ci':['check-runs',1],'publish-status':['statuses/',1],merge:['commits/main',3],sent:['merge',1,true]};
+const cuts={start:['pulls/7',1],taking:['show',1],load:['/issues/',1],compose:['commits/main',2],integration:['--head',1],'full-ci':['check-runs',1],'publish-status':['statuses/',1],'last-pin':['pulls/7',6],'last-look':['/issues/7/',3],merge:['commits/main',3],sent:['merge',1,true]};
 // Start a run that stops at this step or reviewer, as T3 then lists it. `resume` lets it go on from there.
 // Inside land's one step the stop is a gh or t3 call that never answers, unless `answer` lets it: what a killed T3 leaves.
 async function stopAt(name,workflow,prs=[7],extra={}){
@@ -238,6 +238,39 @@ END = r"""
 console.log(JSON.stringify({ok:true}));
 } finally { server.close(); }
 });
+"""
+
+# What main did, what the PR did, how the author settled the merge, and who reads what after it.
+MERGES = r"""
+const text=(first,last)=>[first,'two','three','four','five','six','seven','eight',last,''].join('\n');
+const shared=commit('shared',base,{'price.py':text('one','nine')});
+const write=(name,body)=>{ fs.writeFileSync(file(name),body); git('add',name); };
+const drop=name=>git('rm','-q','-f',name), move=name=>git('mv','price.py',name), edit=(...ends)=>write('price.py',text(...ends));
+const take=side=>{ git('checkout','-q','--'+side,'price.py'); git('add','price.py'); };
+const merges={
+ 'main deleted it, kept':[()=>drop('price.py'),()=>edit('ours','nine'),()=>git('add','price.py'),'whole'],
+ 'PR deleted it, still deleted':[()=>edit('main','nine'),()=>drop('price.py'),()=>drop('price.py'),'whole'],
+ "PR deleted it, main's taken back":[()=>edit('main','nine'),()=>drop('price.py'),()=>git('add','price.py'),'whole'],
+ 'PR renamed it, main deleted it':[()=>drop('price.py'),()=>move('cost.py'),()=>git('add','cost.py'),'whole'],
+ 'two new names':[()=>move('value.py'),()=>move('cost.py'),()=>{ drop('price.py'); drop('value.py'); git('add','cost.py'); },'whole'],
+ "the PR's side":[()=>edit('main','nine'),()=>edit('ours','nine'),()=>take('ours'),'whole'],
+ "main's side":[()=>edit('main','nine'),()=>edit('ours','nine'),()=>take('theirs'),'whole'],
+ 'no conflict, edited by hand':[()=>edit('main','nine'),()=>edit('one','ours'),()=>edit('main','by hand'),'fixes'],
+ 'no conflict, main renamed it':[()=>move('value.py'),()=>edit('one','ours'),null,'nobody'],
+};
+// The PR's head before and after main was merged in.
+let made=0;
+const mergedAs=name=>{
+ const n='case-'+(++made), [theirs,ours,settle,want]=merges[name];
+ const on=(branch,change)=>{ git('switch','-q','-c',branch,shared); change(); git('commit','-qm',branch); git('push','-q','origin',branch); return git('rev-parse','HEAD'); };
+ const last=on(n,ours), main=on(n+'-main',theirs);
+ git('switch','-q',n);
+ let clean=true;
+ try { git('merge','-q','--no-commit','--no-ff',main); } catch { clean=false; }
+ assert.equal(clean,want!=='whole',name);
+ settle?.(); git('commit','-qm','merge main'); git('push','-q','origin',n);
+ return {main,last,now:git('rev-parse','HEAD')};
+};
 """
 
 
@@ -348,8 +381,8 @@ assert(calls().some(a=>a[1]?.includes(head+'/statuses?')));
 await reject('unprotected-red',/Failed check/);
 await reject('unprotected-status',/Failed commit status/);
 await reject('forbidden',/gh api failed/);
-await reject('protection-changed',/Main protection changed/);
 assert(!calls().some(a=>a.includes('context=land/reviewed')));
+await reject('protection-changed',/Main protection changed/);
 """,repo='cartwmic/scratch')
 
     def test_private_plan_limit_is_personal_only(self):
@@ -938,8 +971,43 @@ mergeMain({'price.py':"print('main')\n"},"print('both')\n");
 const conflict=await review();
 assert.equal(conflict.agents.length,2);
 const [,from,to]=/ diff ([0-9a-f]{40}) ([0-9a-f]{40})/.exec(conflict.agents[0].brief);
-assert.match(git('diff',from,to),/<<<<<<<[^]*\+print\('both'\)/);
+same([from,to],[main,data[7].head.sha],'after a conflict both read the whole PR');
+for(const {brief} of conflict.agents) assert.match(brief,/Main was merged in since then with a conflict, so read the whole diff\./);
 assert.match(conflict.agents.map(c=>c.brief).join('\n'),/Last time you said it does not fit: It drops line 2\./);
+""")
+
+    def test_a_merge_of_main_counts_as_a_change_unless_git_made_it_alone(self):
+        self.journey(MERGES + r"""
+flush();
+const {landIo}=globals.__loadHarnessFile('workflow_clients/land-io.ts');
+const io=landIo({repo,projectPath});
+const got={};
+for(const name of Object.keys(merges)){
+ const {main,last,now}=mergedAs(name);
+ const {from,conflict,same}=await io.diffSince({fork:main,head:now},last);
+ assert.equal(conflict,from===main,name);
+ got[name]=same?'nobody':conflict?'whole':'fixes';
+}
+same(got,Object.fromEntries(Object.entries(merges).map(([name,row])=>[name,row[3]])),'who reads what');
+same(await io.diffSince({fork:shared,head},'f'.repeat(40)),{from:shared,conflict:true,same:false},'git does not have the commit reviewed last');
+same(await io.diffSince({fork:base,head}),{from:base,conflict:false,same:false},'never reviewed');
+""")
+
+    def test_after_a_conflict_the_whole_pr_is_reviewed(self):
+        self.journey(MERGES + r"""
+const got={}, names=['main deleted it, kept',"PR deleted it, main's taken back",'PR renamed it, main deleted it',"main's side"];
+for(const name of names){
+ const {main,last,now}=mergedAs(name);
+ fs.rmSync(recordDir(7),{recursive:true,force:true});
+ data.base=shared; data[7]=pin(last);
+ assert.equal((await review()).agents.length,1,name);
+ data.base=main; data[7]=pin(now);
+ const {agents,outcome}=await review(), brief=agents[0]?.brief;
+ assert.equal(outcome,'reviewed',name);
+ got[name]=!brief?'nobody':brief.includes(' diff '+main+' '+now)&&/with a conflict, so read the whole diff\./.test(brief)?'whole':'fixes';
+}
+same(got,Object.fromEntries(names.map(name=>[name,'whole'])),'who reads what');
+assert.equal(git('diff',data.base,data[7].head.sha),'',"with main's side nothing is left of the PR");
 """)
 
     def test_an_answer_stays_with_the_head_it_was_asked_about(self):
@@ -1078,8 +1146,8 @@ assert(!calls().some(args=>args[1]==='merge'));
 assert.equal((await land()).outcome,'merged');
 const before=calls().slice(0,calls().findIndex(c=>c[1]==='merge'));
 const last=text=>before.findLastIndex(c=>c.some(arg=>new RegExp(text).test(arg)));
-const order=['/check-runs','/pulls/7$','/statuses/'+head,'/issues/7/','/commits/main$'].map(last);
-same(order,[...order].sort((a,b)=>a-b),'head and text, status, comments, main');
+const order=['/check-runs','/statuses/'+head,'/pulls/7$','/issues/7/','/commits/main$'].map(last);
+same(order,[...order].sort((a,b)=>a-b),'status, head and text, comments, main');
 assert.equal(before.at(-1)[1],'show','nothing comes between this question to T3 and the merge');
 // main moves after the tests passed.
 reviewed(7);
@@ -1103,18 +1171,76 @@ for(const [entry,why] of [['{"type":"lock","run":"other"}',/no longer has #7/],[
 }
 """)
 
+    def test_a_run_must_go_on_and_have_every_pr(self):
+        self.journey(r"""
+flush();
+const {landIo}=globals.__loadHarnessFile('workflow_clients/land-io.ts');
+const io=landIo({repo,projectPath}), asked=()=>io.mustHave([7,8],'mine').then(()=>'yes',error=>error.message);
+t3Runs({mine:{status:'running'},other:{status:'running'}});
+for(const pr of [7,8]) await io.take(pr,'mine');
+assert.equal(await asked(),'yes');
+for(const state of [ended,crashed,retired]){ t3Runs({mine:state}); assert.match(await asked(),/T3 ended or paused this run/); }
+t3Runs({mine:null}); assert.match(await asked(),/T3 cannot say whether run mine has ended/);
+t3Runs({other:{status:'running'}}); await io.take(8,'other');
+t3Runs({mine:{status:'running'}}); assert.match(await asked(),/no longer has #8/);
+""")
+
+    def test_a_run_that_ended_or_lost_its_pr_publishes_no_status(self):
+        self.journey(r"""
+const sent=()=>calls().filter(c=>c.includes('context=land/reviewed')).length;
+for(const at of ['last-pin','full-ci']) for(const [state,back,why] of [[ended,ended,/T3 ended or paused this run/],[crashed,{status:'running'},/no longer has #7/]]){
+ reviewed(7,marked('declined'));
+ const run=await stopAt(at,'land'), before=sent();
+ t3Runs({[run.id]:state});
+ assert.match(cli('settle','7','1-'+first.name+'-1','fixed'),/marked fixed but not rechecked/);
+ t3Runs({[run.id]:back});
+ const {result}=await run.answer();
+ assert.equal(sent(),before,at+': the review is not complete any more');
+ assert.match(result.summary,why);
+}
+""")
+
+    def test_what_changes_after_the_checks_is_seen_before_the_merge(self):
+        self.journey(r"""
+const device={answer:{answeredBy:'client',answeredBySession:'device',ownerMessage:undefined}};
+const signedOut=when=>sql("DROP VIEW auth_sessions; CREATE VIEW auth_sessions AS SELECT 'device' session_id,'mobile' client_device_type,"+when+' revoked_at;');
+const got={};
+const stopped=async(name,change,prs=[7])=>{
+ const run=await stopAt('publish-status','land',prs);
+ change();
+ const {result}=await run.answer();
+ got[name]=calls().some(c=>c[1]==='merge')?'merged':result.summary;
+};
+reviewed(7); reviewed(8);
+await stopped('Remaining: added',()=>github(all=>all[7].body+='\nRemaining: the second half'),[7,8]);
+reviewed(7);
+await stopped('new title',()=>github(all=>all[7].title='Later title'));
+// The device that approved a risk, and then the one that approved the work, is signed out.
+reviewed(7,marked('follow-up',{card:'risk'},{serious:true}));
+decision('risk',R.markQuestion(readRecord(repo,7),'1-'+first.name+'-1',mark('follow-up')),'approve',null,'',device);
+await stopped('risk approval gone',()=>signedOut("'now'"));
+signedOut('NULL'); reviewed(7);
+decision('direct',question(record),'approve',null,'',device);
+fs.writeFileSync(saved,JSON.stringify({...record,card:'direct'}));
+await stopped('work approval gone',()=>signedOut("'now'"));
+const gone='Use the owner card or a verified Main relay';
+same(got,{'Remaining: added':'PR changed. Restart land 7','new title':'PR changed. Restart land 7',
+ 'risk approval gone':'The review is not complete. #7: 1-'+first.name+'-1: '+gone+'. See change settle <pr>, or run change review <pr>.','work approval gone':gone},'after the checks');
+""")
+
     def test_a_comment_just_before_the_merge_stops_it(self):
         self.journey(r"""
-// The owner writes on one PR, or its comments cannot be read, after everything else was checked.
+// The owner writes on one PR, or its comments cannot be read, after everything else was checked again.
 for(const [prs,on] of [[[7],7],[[7,8],7],[[7,8],8],[[7,8],9],[[7],null]]){
  for(const pr of prs) reviewed(pr);
- const run=await stopAt('publish-status','land',prs);
+ const run=await stopAt('last-look','land',prs);
  github(all=>{ if(on) Object.assign(all,{commentsOn:on,comments:[{id:4,body:'please stop',user:{login:repo.split('/')[0]}}]}); else all.fault='threads-unreadable'; });
  fs.rmSync(t3SendLog,{force:true});
  const {result}=await run.answer();
  assert.equal(result.outcome,'refused',prs+' '+on);
  assert.match(result.summary,new RegExp("^The owner's comments are open or could not be read\\..*#"+(on??7)+' '));
  assert(!calls().some(c=>c[1]==='merge'));
+ assert(log().some(r=>r.run===run.id&&r.step==='merge'&&r.outcome==='refused'),'the last look saw it');
  assert(!log().some(r=>r.run===run.id&&r.outcome==='sending'));
  assert.equal(threadSends().length,1); assert.match(threadSends()[0].body,/inspect refusal\/error and retry land/);
  assert.equal(git('ls-remote','origin','refs/heads/land/*'),'');

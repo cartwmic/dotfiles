@@ -91,8 +91,9 @@ names the run to wait for. If T3 cannot say whether the run ended, it stops too.
 A mark, or another run that takes the PR, ends the hold of a run that stood
 still, and that run never gets the PR back. T3 lets a cancelled run finish the
 step it is in. So a run asks T3 whether it was ended, and checks that it still
-has the PR, just before it saves an answer and last of all before the merge
-call. If T3 restarts while a reviewer answers, run `change review` again.
+has the PR, just before it saves an answer, before it publishes the status and
+last of all before the merge call. If T3 restarts while a reviewer answers, run
+`change review` again.
 
 A finding stays serious once any reviewer called it serious. A repeat of it
 counts as serious, and so does a recheck's finding that it, or a repeat of it,
@@ -135,8 +136,10 @@ earlier round under the same approved text read only the diff since then
 and the findings marked fixed. A reviewer that has never finished reads
 everything. If nothing changed since a reviewer last finished, as after a
 clean merge of main, that reviewer is not asked: its earlier answer
-completes the round and an `unchanged` row is logged. A merge with a
-resolved conflict is reviewed.
+completes the round and an `unchanged` row is logged. That holds only for a
+merge git makes by itself. After a conflict, or when git cannot make the merge
+for another reason, those reviewers read the PR's whole diff again, even when
+nothing is left of it. A hand edit in a clean merge counts as a change.
 
 The review is complete when the last round is for the PR's head and its
 approved text, every configured reviewer finished it, every finding is
@@ -162,6 +165,15 @@ nothing on. It only looks up what became of the merge:
 - The merge was sent and GitHub does not show it or does not answer: the
   notice says that the merge status is unknown. Look at GitHub first.
 
+Without that row in the log, T3's next try starts from the beginning. This
+happens in two rare cases:
+
+- The very first write to the log failed, for example on a full disk. Once the
+  log works, the run can merge by itself, after all checks are done again.
+- The run was cut off and the log file is gone too. If it was cut off in the
+  seconds while it sent the merge and the PR is still open, the same merge can
+  be sent a second time.
+
 1. Load pins open, same-repository PRs targeting main. Each must still have
    the head it had when `land` was started. It then takes the PRs and checks their
    hashes, approvals and protected paths. A match in `shared_paths` raises
@@ -184,15 +196,17 @@ nothing on. It only looks up what became of the merge:
    repositories. If GitHub returns 404 for required checks on personal
    work, check the available runs and latest commit status per context
    instead. Pending checks wait and failures block. Exclude `land/reviewed`.
-4. Recheck each PR's head, title and body, public text and live Plane keys
-   on every source and integration PR, then everything in steps 1 and 2.
-   Stop on any error. Then publish `land/reviewed=success` on the target
-   head. Then, in this order: check the owner's comments once more on every
-   PR, read the approval of an override once more, stop if main moved, stop if
-   T3 ended this run, and stop if the run lost a PR. Last, log a `merge` row
-   with outcome `sending` and make the pinned merge. The row has each PR's
-   number, head, title, Plane item and `Remaining:` text, and the override. If
-   it cannot be written, no merge is sent.
+4. Stop if T3 ended this run or the run lost a PR. Then publish
+   `land/reviewed=success` on the target head. It says only that the review is
+   complete, and it stays when a later check stops the merge.
+   Then recheck public text and live Plane keys on every source and
+   integration PR, everything in steps 1 and 2, and each PR's head, title and
+   body. Stop on any error. Then, in this order: check the owner's comments
+   once more on every PR, read the approval of an override once more, stop if
+   main moved, stop if T3 ended this run, and stop if the run lost a PR. Last,
+   log a `merge` row with outcome `sending` and make the pinned merge. The row
+   has each PR's number, head, title, Plane item and `Remaining:` text, and the
+   override. If it cannot be written, no merge is sent.
    Read back the first parent and tree. A mismatch opens an urgent
    fix-forward card. Record a merge receipt only after successful readback.
 5. After the merge, comment on each cited Plane item and move it to Done,
