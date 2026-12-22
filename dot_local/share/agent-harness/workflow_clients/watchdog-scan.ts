@@ -65,7 +65,9 @@ export interface Candidates {
   quietToJudge: number;
   quietItems: QuietItem[];
   quietLeft: QuietLeft[];
+  // New read errors only. One that lasts is told once and counted in ongoingSourceErrors until a good read clears it.
   sourceErrors: number;
+  ongoingSourceErrors?: number;
   ledgerTimeouts?: number;
   // Ledger workstreams: sources read, and items in them. Not a liveness flag.
   livenessSources: number;
@@ -357,6 +359,7 @@ function isTraceCrash(row: unknown): boolean {
 // cannot be read -> the detail alerted), `failures` (a repeated workflow failure's key -> when it was last seen, in ms).
 // A fault that clears removes its key, so the next one alerts again. The scan row is still logged on every scan.
 interface Alerted {
+  sourceErrors: Record<string, string>;
   main: Record<string, string>;
   plane: Record<string, string>;
   planeStale: string;
@@ -429,7 +432,7 @@ function isoMap(v: unknown): Record<string, string> {
 }
 
 function readAlerted(file: string): Alerted {
-  const empty: Alerted = { main: {}, liveness: {}, holdAnchor: {}, liveSince: {}, mainEscalated: {}, plane: {}, planeStale: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, failures: {}, quiet: {}, quietTries: {}, liveFalse: {} };
+  const empty: Alerted = { sourceErrors: {}, main: {}, liveness: {}, holdAnchor: {}, liveSince: {}, mainEscalated: {}, plane: {}, planeStale: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, failures: {}, quiet: {}, quietTries: {}, liveFalse: {} };
   try {
     const raw = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return empty;
@@ -438,7 +441,7 @@ function readAlerted(file: string): Alerted {
       if (v && typeof v === "object" && !Array.isArray(v)) for (const [k, x] of Object.entries(v)) if (typeof x === "string") out[k] = x;
       return out;
     };
-    return { ...raw, main: map(raw.main), liveness: map(raw.liveness), holdAnchor: map(raw.holdAnchor), liveSince: map(raw.liveSince), mainEscalated: map(raw.mainEscalated), deliveries: Array.isArray(raw.deliveries) ? raw.deliveries : [], liveFalse: isoMap(raw.liveFalse), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), quiet: quietMap(raw.quiet), quietTries: triesMap(raw.quietTries) };
+    return { ...raw, sourceErrors: map(raw.sourceErrors), main: map(raw.main), liveness: map(raw.liveness), holdAnchor: map(raw.holdAnchor), liveSince: map(raw.liveSince), mainEscalated: map(raw.mainEscalated), deliveries: Array.isArray(raw.deliveries) ? raw.deliveries : [], liveFalse: isoMap(raw.liveFalse), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), quiet: quietMap(raw.quiet), quietTries: triesMap(raw.quietTries) };
   } catch {
     return empty; // no file yet, or a damaged one: nothing is remembered, so the worst case is one repeated alert
   }
@@ -1431,7 +1434,7 @@ async function threadLiveState({ sqliteBin, t3Db, t3Bin }: Pick<ReturnType<typeo
 const STALL_FLAG_KINDS = new Set(["missing-handoff", "hold-expired"]);
 const evidenceHash = (evidence: string): string => createHash("sha256").update(evidence).digest("hex").slice(0, 16);
 // `dest` is the configured Coordinator thread (readThreadId), the destination a flag's notice is keyed to.
-async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnType<typeof watchdogPaths>, now: number, alerted: Alerted, askRefs: Set<string> = new Set(), dest = ""): Promise<{ open: string[]; unknown: Set<string>; fresh: string[]; cleared: string[]; errors: { task: string; detail: string }[]; ledgerTimeouts: number; early: string[] }> {
+async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnType<typeof watchdogPaths>, now: number, alerted: Alerted, askRefs: Set<string> = new Set(), dest = ""): Promise<{ open: string[]; unknown: Set<string>; fresh: string[]; cleared: string[]; errors: { key: string; detail: string }[]; ledgerTimeouts: number; early: string[] }> {
   const since = now - stallMinutes() * 60_000;
   const stallMs = stallMinutes() * 60_000;
   // Trust 2.2a liveness false alert: each stall flag still saved (open now, or cleared by this pass), with its tasks and alert time. The tasks come from the saved flag (`<kind>|<tasks>|coordinator`), read before this pass rewrites it.
@@ -1464,7 +1467,7 @@ async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnT
   const open: string[] = [];
   const fresh: string[] = [];
   const unknown = new Set<string>();
-  const errors: { task: string; detail: string }[] = [];
+  const errors: { key: string; detail: string }[] = [];
   let ledgerTimeouts = 0;
   // Keeps an item open. Its evidence is remembered, so the same flag raises one notice, not one per scan.
   // The key is `<kind>|<tasks>|<evidence hash>|<destination>`. The kind and tasks stay first (the episode lookup above reads them there), so a change of any part is a new notice.
@@ -1488,12 +1491,12 @@ async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnT
         if (state === "timeout") {
           ledgerTimeouts++;
           readFailed = true;
-          errors.push({ task, detail: `thread-read ${item.id}: thread show timed out` });
+          errors.push({ key: `thread-read|${item.id}|${task}`, detail: `thread-read ${item.id}: thread show timed out` });
         }
         live = state === "live";
       } catch (err) {
         readFailed = true;
-        errors.push({ task, detail: `thread-read ${item.id}: ${String((err as Error).message ?? err).split("\n")[0]}` });
+        errors.push({ key: `thread-read|${item.id}|${task}`, detail: `thread-read ${item.id}: ${String((err as Error).message ?? err).split("\n")[0]}` });
       }
     }
     if (readFailed) {
@@ -1846,12 +1849,10 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
   found.mainAlerts = alerts.length;
   found.details.push(...alerts);
 
+  const readErrors = new Map<string, string>();
   const livenessOn = !watchdogCheckOff("STEWARD_WATCHDOG_LIVENESS");
   const gates = livenessOn ? readOpenGates(p.openItemsPath) : undefined;
-  if (gates?.error) {
-    found.sourceErrors += 1;
-    found.details.push(`source-error open-gates: ${gates.error}`);
-  }
+  if (gates?.error) readErrors.set("open-gates", `open-gates: ${gates.error}`);
 
   let ownerWaits: OwnerWaits | undefined;
   let liveStanding: string[] = [];
@@ -1864,8 +1865,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
       state = undefined;
-      found.sourceErrors++;
-      found.details.push("source-error coordinator: cannot read STATE.md");
+      readErrors.set("state-md", "coordinator: cannot read STATE.md");
     }
   }
   // gate-park records survive log rotation and deletion of the watchdog's deduplication cache.
@@ -1874,8 +1874,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
   try {
     if (fs.existsSync(file)) ownerHolds = readJsonlRows(file);
   } catch {
-    found.sourceErrors++;
-    found.details.push("source-error owner holds: cannot read owner-holds.jsonl");
+    readErrors.set("owner-holds", "owner holds: cannot read owner-holds.jsonl");
   }
   const holds = holdSnapshot(ledgerSrc.rows ?? [], state, now, alerted.holdAnchor, ownerHolds);
   // Prune all obsolete keys on a successful snapshot. A failed read cannot renew a hold.
@@ -1884,20 +1883,14 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
     ownerWaits = await ledgerOpenOwnerRefs(p.ledgerBin, ledgerSrc);
     if (ledgerSrc.status === "ok") found.livenessSources += 1;
     found.sourceStatus = `ledger=${ledgerSrc.status}`;
-    if (ledgerSrc.status === "error") {
-      found.sourceErrors += 1;
-      found.details.push(`source-error ledger: ${ledgerSrc.detail}`);
-    }
+    if (ledgerSrc.status === "error") readErrors.set("ledger", `ledger: ${ledgerSrc.detail}`);
     if (ledgerSrc.status === "ok") {
       const items = holds.items;
       found.livenessItems += items.length;
       try {
         // L6: the threads an open ask points at (a failed ask read adds nothing, so the scan still reads the rest).
         const asksRead = ownerWaits;
-        if (asksRead.failed) {
-          found.sourceErrors += 1;
-          found.details.push("source-error ledger-asks: the open asks or workstreams could not be read; the wait check ran without them");
-        }
+        if (asksRead.failed) readErrors.set("ledger-asks", "ledger-asks: the open asks or workstreams could not be read; the wait check ran without them");
         // L6: an item whose thread waits on an open gate's owner is waiting on the owner, not stalled. The gate's ownerThread joins the open asks.
         const askRefs = new Set<string>([...asksRead.refs, ...gates.owners]);
         // The Coordinator thread the notice goes to: the configured id keys the saved flag, and the delivery record names where the text landed.
@@ -1929,11 +1922,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
           delete alerted.liveFalse[id];
           appendWorkflowLog("watchdog-liveness", "cleared", id, { action: "watchdog-liveness", item: id });
         }
-        for (const { task, detail } of live.errors) {
-          found.sourceErrors += 1;
-          (found.failureIds ??= []).push(failureDigest(`thread-read|${task}|${detail}`));
-          found.details.push(`source-error ${detail}`);
-        }
+        for (const { key, detail } of live.errors) readErrors.set(key, detail);
         const nowIso = new Date(now).toISOString();
         for (const id of live.open) if (alerted.liveSince[id] === undefined) alerted.liveSince[id] = nowIso;
         // One Coordinator notice per scan for the new or changed flags, each named with its reason. Each was marked when attempted (ledgerLiveness), so an unchanged tick sends nothing.
@@ -1943,11 +1932,26 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
         }
         if (!asksRead.failed && !gates.error) unresolved = new Set([...live.open, ...live.unknown]);
       } catch (err) {
-        found.sourceErrors += 1;
-        found.details.push(`source-error liveness: ${String((err as Error).message ?? err).split("\n")[0]}`);
+        readErrors.set("liveness", `liveness: ${String((err as Error).message ?? err).split("\n")[0]}`);
       }
     }
   }
+
+  // An error this scan could not check again still stands: only a good read of the same source clears it.
+  const reread = (key: string): boolean => {
+    if (key === "state-md" || key === "owner-holds") return true; // read even with the liveness check off
+    if (key === "open-gates") return gates !== undefined;
+    if (key === "ledger") return livenessOn && ledgerSrc.status === "ok";
+    if (key === "ledger-asks") return ledgerSrc.status === "ok" && ownerWaits?.failed === false;
+    return unresolved !== undefined;
+  };
+  for (const [key, detail] of Object.entries(alerted.sourceErrors)) if (!readErrors.has(key) && !reread(key)) readErrors.set(key, detail);
+  const freshErrors = raiseFaults(alerted.sourceErrors, readErrors, (key) => {
+    if (key.startsWith("thread-read|")) (found.failureIds ??= []).push(failureDigest(`${key}|${readErrors.get(key)}`));
+  });
+  found.sourceErrors = freshErrors.length;
+  found.ongoingSourceErrors = readErrors.size;
+  found.details.push(...freshErrors.map((detail) => `source-error ${detail}`));
 
   // Check only earlier sends, once this scan knows which liveness flags still stand.
   if (!watchdogCheckOff("STEWARD_WATCHDOG_READBACK")) {

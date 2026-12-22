@@ -208,6 +208,47 @@ console.log(JSON.stringify(holdSnapshot(rows, '', 0, {}).items.map(item => item.
 """)
         self.assertEqual(owners, [["one"], ["one"], ["one"], ["two", "one"]])
 
+    def test_a_lasting_read_error_is_told_once_until_a_good_read(self):
+        run_harness("watchdog-source-errors", r"""
+runScenario(async () => {
+  const {watchdogPaths} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+  const paths = watchdogPaths('', '');
+  fs.mkdirSync(path.dirname(paths.alertedPath), {recursive:true});
+  const scan = async (fresh, ongoing, why) => {
+    const found = await watchdogMod.scanCandidates(Date.now());
+    const told = found.details.filter(d => d.startsWith('source-error ')).length;
+    same([found.sourceErrors, told, found.ongoingSourceErrors], [fresh, fresh, ongoing], why);
+  };
+  const ledger = body => { process.env.WATCHDOG_LEDGER_BIN = fakeBin('ledger-'+Math.random(), body); };
+  const owner = `case "$2" in
+    workstreams) echo '[{"name":"work","pane":"t3:one","conversation":"one"}]' ;;
+    asks) echo '[]' ;;
+  esac`;
+  process.env.WATCHDOG_T3_DB = path.join(tmpRoot, 'broken.sqlite');
+  fs.writeFileSync(process.env.WATCHDOG_T3_DB, 'not a database');
+  ledger(owner);
+  await scan(1, 1, 'one thread under two names is one error');
+  await scan(0, 1, 'the same error again');
+  ledger('exit 1');
+  await scan(1, 2, 'a failed ledger is new, and hides the thread without clearing it');
+  ledger(owner);
+  await scan(0, 1, 'the ledger is back, the thread is still unreadable');
+  ledger('[ "$2" = workstreams ] || exit 1; echo "[]"');
+  await scan(1, 2, 'failed asks clear nothing');
+  fs.writeFileSync(paths.openItemsPath, '{');
+  ledger('echo "[]"');
+  await scan(1, 2, 'failed gates clear only what was read');
+  process.env.STEWARD_WATCHDOG_LIVENESS = '0';
+  await scan(0, 2, 'a check that is off clears nothing');
+  delete process.env.STEWARD_WATCHDOG_LIVENESS;
+  fs.writeFileSync(paths.openItemsPath, '{"items":{}}');
+  await scan(0, 0, 'a good read clears them');
+  ledger(owner);
+  await scan(1, 1, 'and the next failure is told again');
+  console.log(JSON.stringify({ok:true}));
+});
+""")
+
     def test_sqlite_live_states_and_cli_only_when_unavailable(self):
         result = run_harness("ledger-live", r"""
 runScenario(async () => {
@@ -312,6 +353,12 @@ for (const [field, count] of Object.entries(vague)) for (const severity of ['inf
   same([t.outcome,t.cards,t.sent.length], ['info-logged',0,0], field+' '+severity);
   same([t.row.outcome,t.row.triageSeverity,t.row.triageAction], ['info-logged',severity,'investigate'], field+' row');
 }
+// A failed triage changes nothing: the row says so, and no card opens.
+fs.writeFileSync(verdictFile, 'no verdict');
+script.replayJournal = {'scan-recent-logs': {...clean, candidateCount:1, sourceErrors:1, details:'source-error ledger: failed'}};
+const [untriagedCards, untriagedSends] = [asks.length, sends().length];
+same((await runAsync(WD, {})).result, {outcome:'info-logged', errorsLastHour:0, candidateCount:1, triage:'failed'}, 'failed triage');
+same([asks.length-untriagedCards, sends().length-untriagedSends, wdRows().at(-1).triageOk], [0,0,false], 'failed triage is a row');
 // A main fault: one card, one notice. This is the alert for a merge with no record.
 const main = await tick({mainAlerts:1, details:'dotfiles: merge abc123 has no review record'});
 same([main.outcome,main.cards,main.sent.map(s => s.args[2])], ['alerted:ack',1,['coord-thread']], 'main fault');

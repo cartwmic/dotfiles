@@ -213,6 +213,7 @@ workflow(
           proof: Schema.optionalKey(Schema.Boolean),
           // Hard signals are optional so a run journaled before them still replays.
           sourceErrors: Schema.optionalKey(Schema.Number),
+          ongoingSourceErrors: Schema.optionalKey(Schema.Number),
           ledgerTimeouts: Schema.optionalKey(Schema.Number),
           livenessSources: Schema.optionalKey(Schema.Number),
           sourceStatus: Schema.optionalKey(Schema.String),
@@ -252,6 +253,7 @@ workflow(
         const measures = {
           mainAlerts: found.mainAlerts,
           sourceErrors: found.sourceErrors,
+          ongoingSourceErrors: found.ongoingSourceErrors ?? 0,
           ledgerTimeouts: found.ledgerTimeouts ?? 0,
           livenessSources: found.livenessSources,
           livenessItems: found.livenessItems,
@@ -398,6 +400,7 @@ workflow(
       quietLeft: [],
       // The hard-signal counts come from the scan step's own return (Trust 2.2a); spelled out so the Candidates type is complete.
       sourceErrors: check.sourceErrors ?? 0,
+      ongoingSourceErrors: check.ongoingSourceErrors ?? 0,
       ledgerTimeouts: check.ledgerTimeouts ?? 0,
       livenessSources: check.livenessSources ?? 0,
       livenessItems: check.livenessItems ?? 0,
