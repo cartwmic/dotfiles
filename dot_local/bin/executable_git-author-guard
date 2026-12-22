@@ -40,7 +40,7 @@ while read -r _ local_sha _ remote_sha; do
 done
 new+=(--not --remotes)
 commits=$(git rev-list --format=$'%H\x1f%an\x1f%ae\x1f%cn\x1f%ce' --no-commit-header "${new[@]}" 2>&1) ||
-  PATH="${0%/*}:$PATH" exec agent-refuse git-author-guard commits-not-listed 1 "push refused: git could not list the new commits, so none was checked. Fix this git error, then push again: $(sed $'/\x1f/d' <<< "$commits" | tail -c 60000)" # one argument may hold no more than 128 KB, and git's error comes last
+  PATH="${0%/*}:$PATH" exec agent-refuse git-author-guard commits-not-listed 1 "push refused: git could not list the new commits, so none was checked. Fix this git error, then push again: $(sed $'/\x1f/d' <<< "$commits" | tail -c 60000 | iconv -c -f UTF-8 -t UTF-8)" # one argument may hold no more than 128 KB, and git's error comes last; iconv drops a letter the cut went through, which would make the log row unreadable
 while IFS=$'\x1f' read -r sha an ae cn ce; do
   [[ "$sha" =~ ^[0-9a-f]+$ ]] || continue # nothing new to push, or a warning from git
   check_ident author "$an" "$ae" "$sha"
@@ -49,11 +49,12 @@ done <<< "$commits"
 
 if [[ -n "$refused" ]]; then
   [[ "$repair" != *"$(git rev-parse HEAD) ] || unset GIT_AUTHOR_"* ]] || reset=" --reset-author"
-  remote=$(sed -E 's|//[^/]*@|//|' <<< "${1:-origin}") # an address can hold a password
+  remote=$(printf %q "${1:-origin}")
+  [[ -z "${1:-}" || "$1" != "${2:-}" ]] || remote=ADDRESS_YOU_PUSHED_TO # both are the address when it was not a named remote, and an address can hold a password
   bases=$(git rev-list --boundary "${new[@]}" | sed -n 's/^-/ ^/p' | tr -d '\n') # the repair starts after these
   cat >&2 <<EOF
 git-author-guard: push refused. If the remote already has the commits above, change nothing: fetch, then push again:
-  git fetch $(printf %q "$remote") '+refs/heads/*:refs/remotes/pushed/*'
+  git fetch $remote '+refs/heads/*:refs/remotes/pushed/*'
 Otherwise fix the identity, then the new commits:
   git config --unset user.email; git config --unset user.name   # drop a repo-level override
   git commit --amend --allow-empty$reset --no-edit   # for the last commit
