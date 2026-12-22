@@ -1,4 +1,4 @@
-"""The Computer use seat's T3 instance (`seat-computer`), its seat file and its MCP file. The instance exists only on the personal profile, outside container mode; the seat and MCP files render on both profiles.
+"""The computer seat keeps its fleet files on both profiles. Personal T3 removes the retired instance.
 
 The real chezmoi renders the real source into a throwaway HOME. A missing chezmoi fails the test (it does not skip).
 
@@ -20,9 +20,6 @@ import source_tree  # noqa: E402  (the repo's source with its archive URLs point
 SETTINGS = REPO / "dot_t3/private_userdata/modify_private_settings.json.tmpl"
 WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "op://test/gateway",
              "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
-FIZZY = {"name": "CLAUDE_CODE_FIZZY_GROVE", "sensitive": False, "value": "1"}
-WORKER_ENV = {"name": "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "sensitive": False, "value": "1"}
-ADVISOR_OFF = {"name": "CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "sensitive": False, "value": "1"}
 KEEP = {"using-computer", "using-browse"}
 
 
@@ -71,45 +68,16 @@ class SeatComputerInstanceTest(unittest.TestCase):
     def test_chezmoi_is_installed(self):
         self.assertIsNotNone(shutil.which("chezmoi"), "chezmoi is needed to render the source")
 
-    def test_personal_linux_and_mac_write_the_instance_exactly(self):
-        for os_name in ("linux", "darwin"):
-            h = Home()
-            try:
-                want, owned = h.settings(os_name)
-                fleet = "%s/.claude/fleet" % h.home
-                self.assertEqual(want["seat-computer"], {
-                    "config": {"autoCompactWindow": "200000",
-                               "launchArgs": "--settings %s/seat-computer.json --add-dir %s/worker --strict-mcp-config --mcp-config %s/mcp-computer.json" % (fleet, fleet, fleet)},
-                    "displayName": "Claude (computer)", "driver": "claudeAgent", "enabled": True,
-                    "environment": [ADVISOR_OFF, FIZZY, WORKER_ENV]}, os_name)
-                self.assertIn("seat-computer", owned, os_name)
-                # the other three seats are unchanged: still on mcp.json
-                for seat in ("lead", "builder", "reviewer"):
-                    self.assertTrue(want["seat-" + seat]["config"]["launchArgs"].endswith("--mcp-config %s/mcp.json" % fleet), (os_name, seat))
-            finally:
-                h.close()
-
-    def test_the_instance_sets_no_model_endpoint_so_it_routes_like_the_other_seats(self):
-        h = Home()
-        try:
-            want, _ = h.settings("linux")
-            names = {e["name"] for e in want["seat-computer"]["environment"]}
-            self.assertFalse({n for n in names if n.startswith("ANTHROPIC_")}, names)
-            # the builder also sets the helper model (CLAUDE_CODE_SUBAGENT_MODEL); the computer seat does not
-            self.assertEqual({e["name"] for e in want["seat-builder"]["environment"]} - {"CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "CLAUDE_CODE_SUBAGENT_MODEL"}, names - {"CLAUDE_CODE_DISABLE_ADVISOR_TOOL"})
-            self.assertEqual(want["seat-computer"]["driver"], want["seat-builder"]["driver"])
-        finally:
-            h.close()
-
-    def test_container_mode_has_no_such_instance(self):
-        h = Home(container=True)
-        try:
-            want, owned = h.settings("linux")
-            self.assertNotIn("seat-computer", want)
-            self.assertNotIn("seat-computer", owned)
-            self.assertEqual({k for k in want if k.startswith("seat-")}, {"seat-lead", "seat-builder", "seat-reviewer", "seat-scout", "seat-homelab-chat"})
-        finally:
-            h.close()
+    def test_personal_desktops_and_container_remove_the_old_instance(self):
+        for os_name, container in (("linux", False), ("darwin", False), ("linux", True)):
+            with self.subTest(os=os_name, container=container):
+                h = Home(container=container)
+                try:
+                    want, owned = h.settings(os_name)
+                    self.assertNotIn("seat-computer", want)
+                    self.assertIn("seat-computer", owned)
+                finally:
+                    h.close()
 
     def test_the_work_profile_gets_only_the_restricted_t3_settings_file_and_no_instance(self):
         h = Home(profile="axon-work-computer")

@@ -140,7 +140,7 @@ def render(path, case, home=None):
         if os.environ.get("CI_OLD_SUITE") != "1":
             _RENDER_CACHE[key] = text
         return text
-    # The four seat-* instances are tests/t3-hub's too: take them out of WANT and OWNED.
+    # The seat-* instances are tests/t3-hub's too: take them out of WANT and OWNED.
     def drop_seats(m):
         data = json.loads(m.group(2))
         data = {k: v for k, v in data.items() if not k.startswith("seat-")} if isinstance(data, dict) else [k for k in data if not k.startswith("seat-")]
@@ -551,10 +551,13 @@ class ApplyPathTest(unittest.TestCase):
         settled["idleCompaction"] = "beforeCacheExpires"
         settled["worktreesDirectory"] = "/Volumes/Workshop/macbook/t3-worktrees" if sys.platform == "darwin" else "%s/t3-worktrees" % self.home
         settled["workflowsEnabled"] = True  # the personal merge turns T3's workflows switch on (tests/t3-hub covers it)
-        # the five seat-* instances are there too (tests/t3-hub covers them); everything else is byte for byte what the hub-off script leaves
+        # The scout runs on both desktops. Linux also adds Pi, chat and the judge.
         no_seats = json.loads(baseline[".t3/userdata/settings.json"])
-        for sid in ("seat-lead", "seat-builder", "seat-reviewer", "seat-scout", "seat-computer") + (("pi", "seat-homelab-chat", "claude-judge") if sys.platform == "linux" else ()):
-            self.assertIn(sid, no_seats["providerInstances"])  # pi, seat-homelab-chat and claude-judge are the Linux-only instances
+        added = ["seat-scout"]
+        if sys.platform == "linux":
+            added.extend(["pi", "seat-homelab-chat", "claude-judge"])
+        for sid in added:
+            self.assertIn(sid, no_seats["providerInstances"])
             del no_seats["providerInstances"][sid]
         self.assertEqual(json.dumps(no_seats, indent=2, ensure_ascii=False), json.dumps(settled, indent=2, ensure_ascii=False))
         self.assertEqual(baseline[".codex/config.toml"], self.CODEX_BASE)
