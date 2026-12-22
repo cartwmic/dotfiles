@@ -13,36 +13,55 @@
 set -euo pipefail
 
 bad_email_re='^(t@e\.x|.*@[^.@]*|.*@example\.(com|org|net)|.*\.invalid)$'
-refused=""
-
-note() { # $1 what was refused, $2 commit: add it to the log message, unless it is already there
-  [[ "$refused" == *"; $1 in commit "* ]] || refused+="; $1 in commit $2"
-}
-
-check_ident() { # $1 label, $2 name, $3 email, $4 commit
-  if [[ -z "${2// /}" || "$2" == "t" ]]; then
-    echo "git-author-guard: commit $4: $1 name is blank or a placeholder ('$2')" >&2; note "$1 name '$2'" "$4"
-  fi
-  if [[ "$3" =~ $bad_email_re && "$3" != *@localhost ]]; then
-    echo "git-author-guard: commit $4: $1 email is a placeholder ($3)" >&2; note "$1 email $3" "$4"
-  fi
-}
-
 zero=0000000000000000000000000000000000000000
-while read -r local_ref local_sha remote_ref remote_sha; do
-  [[ -z "${local_sha:-}" || "$local_sha" == "$zero" ]] && continue
-  # Only commits the remote does not have yet; old commits already pushed are not re-judged. A push by path or URL
-  # leaves no tracking ref, so the tip git says the remote has counts too. If that tip is not in this repo, leave it
-  # out: rev-list would fail on it and no commit would be judged.
-  pushed=(--remotes)
-  if [[ "$remote_sha" != "$zero" ]] && git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then pushed+=("$remote_sha"); fi
-  while IFS=$'\x1f' read -r sha an ae cn ce; do
-    check_ident author "$an" "$ae" "${sha:0:8}"
-    check_ident committer "$cn" "$ce" "${sha:0:8}"
-  done < <(git rev-list --format=$'%H\x1f%an\x1f%ae\x1f%cn\x1f%ce' --no-commit-header "$local_sha" --not "${pushed[@]}")
-done
+pushes=$(cat) # git's stdin: one line per pushed ref. Read once, because it may be judged twice.
+
+note() { # $1 role and what it is, $2 the refused value, $3 commit, $4 why
+  details+="git-author-guard: commit $3: $1 $4"$'\n'
+  [[ "$refused" == *"; $1 $2 in commit "* ]] || refused+="; $1 $2 in commit $3"
+}
+
+check_ident() { # $1 role, $2 name, $3 email, $4 commit
+  if [[ -z "${2// /}" || "$2" == "t" ]]; then note "$1 name" "'$2'" "$4" "is blank or a placeholder ('$2')"; fi
+  if [[ "$3" =~ $bad_email_re && "$3" != *@localhost ]]; then note "$1 email" "$3" "$4" "is a placeholder ($3)"; fi
+}
+
+judge() { # $1 commits the remote is known to have, as ^<sha> lines. Sets `refused` (for the log) and `details` (for the terminal).
+  refused="" details=""
+  local local_sha remote_sha known sha an ae cn ce
+  while read -r _ local_sha _ remote_sha; do
+    [[ -z "${local_sha:-}" || "$local_sha" == "$zero" ]] && continue
+    # Commits already pushed are not re-judged: those behind a tracking ref, behind the pushed branch's own remote tip, and in $1.
+    # --ignore-missing: a remote commit this repo does not have must not make rev-list fail, or no commit would be judged.
+    known=$1
+    [[ "$remote_sha" == "$zero" ]] || known="^$remote_sha"$'\n'"$known"
+    while IFS=$'\x1f' read -r sha an ae cn ce; do
+      check_ident author "$an" "$ae" "${sha:0:8}"
+      check_ident committer "$cn" "$ce" "${sha:0:8}"
+    done < <(git rev-list --ignore-missing --stdin --format=$'%H\x1f%an\x1f%ae\x1f%cn\x1f%ce' --no-commit-header "$local_sha" --not --remotes <<< "$known")
+  done <<< "$pushes"
+}
+
+remote_tips() { # $1 URL: the tips of the remote's branches, as ^<sha> lines. Fails on no answer in 3 s or an unreadable one; never asks for a login.
+  local heads sha ref
+  heads=$(GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=false SSH_ASKPASS=false SSH_ASKPASS_REQUIRE=force \
+    timeout -k 1 3 git ls-remote --heads -- "$1" </dev/null 2>/dev/null) || return 1
+  [[ -n "$heads" ]] || return 0
+  while IFS=$'\t' read -r sha ref; do
+    [[ "$sha" =~ ^[0-9a-f]{40,64}$ && "$ref" == refs/heads/* ]] || return 1
+    printf '^%s\n' "$sha"
+  done <<< "$heads"
+}
+
+judge ""
+unasked=""
+if [[ -n "$refused" ]]; then
+  # git names only the pushed branches' remote tips. Before refusing, ask the remote for the rest ($2 is its URL).
+  if tips=$(remote_tips "${2:-}"); then judge "$tips"; else unasked="; the remote did not say what it already has"; fi
+fi
 
 if [[ -n "$refused" ]]; then
+  printf '%s' "$details" >&2
   cat >&2 <<'EOF'
 git-author-guard: push refused. Fix the identity, then the new commits:
   git config --unset user.email; git config --unset user.name   # drop a repo-level override
@@ -53,5 +72,11 @@ Then push as usual. Only if the rebase rewrote commits you had already pushed to
 Never force-push main.
 Never run plain `git config user.*` in a shared repo or worktree; use `git -c user.name=... -c user.email=...` for test commits.
 EOF
-  PATH="${0%/*}:$PATH" exec agent-refuse git-author-guard placeholder-author 1 "push refused: ${refused#; }"
+  if [[ -n "$unasked" ]]; then
+    cat >&2 <<'EOF'
+The remote did not say what it already has. If it has the commits above, fetch from it and push again (URL is where you push to):
+  git fetch URL '+refs/heads/*:refs/remotes/pushed/*'
+EOF
+  fi
+  PATH="${0%/*}:$PATH" exec agent-refuse git-author-guard placeholder-author 1 "push refused: ${refused#; }$unasked"
 fi

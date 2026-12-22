@@ -5,12 +5,16 @@ skipped with that reason, because no push there can run the guard. On git 2.54 o
 config hooks or does not pass the pre-push lines on stdin; it is never skipped there, so a git that cannot run the guard is seen as red. The Refusal, WireScript
 and Deployment tests run on every host.
 """
+import http.server
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -34,6 +38,19 @@ def git_version():
 
 GIT_HAS_CONFIG_HOOKS = git_version() >= MIN_GIT
 NEEDS_CONFIG_HOOKS = unittest.skipUnless(GIT_HAS_CONFIG_HOOKS, "this git is older than 2.54 and does not run config hooks (hook.<name>.event)")
+
+
+class LoginNeeded(http.server.BaseHTTPRequestHandler):
+    """A web server that answers every request with a login demand."""
+
+    def do_GET(self):
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="x"')
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
 
 
 class Scratch(unittest.TestCase):
@@ -83,11 +100,12 @@ class Scratch(unittest.TestCase):
     def head(self, repo):
         return self.git("rev-parse", "HEAD", cwd=repo).stdout.strip()
 
-    def run_guard(self, repo, sha, env=None, remote_sha=ZERO, older=None):
-        """Run the guard as a push of `sha` does. `older` is the tip of a second branch in the same push, listed first."""
+    def run_guard(self, repo, sha, env=None, remote_sha=ZERO, older=None, url=None):
+        """Run the guard as a push of `sha` to `url` does (default: an empty remote). `older` is the tip of a second branch in the same push, listed first."""
+        url = url or self.bare_repo("empty.git")
         stdin = f"refs/heads/older {older} refs/heads/older {ZERO}\n" if older else ""
         stdin += f"refs/heads/main {sha} refs/heads/main {remote_sha}\n"
-        return subprocess.run([str(self.bin / "git-author-guard")], cwd=repo, env=env or self.env, input=stdin, capture_output=True, text=True, timeout=60)
+        return subprocess.run([str(self.bin / "git-author-guard"), "origin", str(url)], cwd=repo, env=env or self.env, input=stdin, capture_output=True, text=True, timeout=60)
 
     def commit_file(self, repo, name, email):
         """A commit that adds a file, so it survives a rebase and `git commit --amend` (which refuses an empty commit)."""
@@ -128,6 +146,80 @@ class Scratch(unittest.TestCase):
 
     def bare_has_main(self, bare):
         return self.git("--git-dir", str(bare), "rev-parse", "--verify", "-q", "refs/heads/main").returncode == 0
+
+
+class AskingTheRemote(Scratch):
+    """Before it refuses, the guard asks the remote which commits it already has."""
+    UNASKED = "the remote did not say what it already has"
+
+    def silent_server(self):
+        """A git:// URL where connections are taken and never answered, and the socket behind it."""
+        server = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(server.close)
+        server.setblocking(False)
+        return f"git://127.0.0.1:{server.getsockname()[1]}/x.git", server
+
+    def assert_refused_unasked(self, r):
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn(f"author email is a placeholder ({NO_DOT_EMAIL})", r.stderr)
+        self.assertIn("The remote did not say what it already has.", r.stderr)
+        self.assertTrue(self.log_rows()[-1]["reason"].endswith(f"; {self.UNASKED}"), self.log_rows())
+
+    def test_a_remote_that_never_answers_is_a_refusal_within_seconds(self):
+        url, server = self.silent_server()
+        repo = self.work_repo("work", "Real Person", NO_DOT_EMAIL)
+        start = time.monotonic()
+        r = self.run_guard(repo, self.head(repo), url=url)
+        self.assertLess(time.monotonic() - start, 10)
+        self.assert_refused_unasked(r)
+        server.accept()[0].close()  # raises if the guard never asked
+
+    def test_a_push_that_passes_does_not_ask_the_remote(self):
+        url, server = self.silent_server()
+        repo = self.work_repo("work", "Real Person", REAL_EMAIL)
+        r = self.run_guard(repo, self.head(repo), url=url)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        with self.assertRaises(BlockingIOError):
+            server.accept()
+
+    def test_an_unreadable_answer_is_a_refusal(self):
+        repo = self.work_repo("work", "Real Person", NO_DOT_EMAIL)
+        stub = self.home / "stub"
+        stub.mkdir()
+        (stub / "git").write_text(f'#!/bin/sh\n[ "$1" = ls-remote ] && {{ echo "Welcome to the login page"; exit 0; }}\nexec {shutil.which("git")} "$@"\n')
+        (stub / "git").chmod(0o755)
+        r = self.run_guard(repo, self.head(repo), env={**self.env, "PATH": f"{stub}:{self.env['PATH']}"})
+        self.assert_refused_unasked(r)
+
+    def test_a_remote_that_wants_a_login_is_a_refusal_with_no_prompt(self):
+        asked = self.home / "asked"
+        askpass = self.home / "askpass"
+        askpass.write_text(f"#!/bin/sh\necho \"$1\" >> {asked}\necho x\n")
+        askpass.chmod(0o755)
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LoginNeeded)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/x.git"
+        env = {**self.env, "GIT_ASKPASS": str(askpass)}
+        self.git("ls-remote", url, env=env)
+        self.assertTrue(asked.exists(), "a plain git asks this remote for a login, or this test proves nothing")
+        asked.unlink()
+        repo = self.work_repo("work", "Real Person", NO_DOT_EMAIL)
+        self.assert_refused_unasked(self.run_guard(repo, self.head(repo), env=env, url=url))
+        self.assertFalse(asked.exists(), "the guard must not ask for a login")
+
+    def test_the_printed_fetch_lets_a_push_through_when_the_remote_has_the_commit(self):
+        repo, bare = self.work_repo("work", "Real Person", NO_DOT_EMAIL), self.bare_repo("remote.git")
+        self.assertEqual(self.push(repo, bare).returncode, 0)
+        gone = self.home / "gone.git"
+        refused = self.run_guard(repo, self.head(repo), url=gone)
+        self.assert_refused_unasked(refused)
+        (command,) = [line.strip() for line in refused.stderr.splitlines() if line.strip().startswith("git fetch ")]
+        fetched = subprocess.run(["sh", "-c", command.replace("URL", str(bare))], cwd=repo, env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(fetched.returncode, 0, fetched.stderr)
+        r = self.run_guard(repo, self.head(repo), url=gone)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
 
 
 @NEEDS_CONFIG_HOOKS
@@ -424,6 +516,27 @@ class RealPush(Scratch):
             self.assertNotEqual(r.returncode, 0, "the push must be refused, but it was accepted")
             self.assertEqual(r.stderr.count("author email is a placeholder"), 1, r.stderr)
             self.assertEqual(remote_tip(), before)
+        self.assertEqual(self.git("for-each-ref", "refs/remotes", cwd=repo).stdout, "", "this test must run with no tracking ref")
+
+    def test_a_new_branch_pushed_by_path_does_not_judge_what_the_remote_has_on_other_branches(self):
+        repo, bare = self.work_repo("work", "Real Person", NO_DOT_EMAIL), self.bare_repo("remote.git")
+        self.assertEqual(self.push(repo, bare).returncode, 0)  # before the guard is wired, so main's bad commit is on the remote
+        self.wire()
+        push = lambda branch: self.git("push", "-q", str(bare), branch, cwd=repo)
+        remote_has = lambda branch: self.git("--git-dir", str(bare), "rev-parse", "--verify", "-q", f"refs/heads/{branch}").stdout.strip()
+        self.git("switch", "-q", "-c", "new", cwd=repo)
+        self.commit_file(repo, "good", REAL_EMAIL)
+        with self.subTest("a good commit"):
+            r = push("new")
+            self.assertEqual((r.returncode, r.stderr, remote_has("new")), (0, "", self.head(repo)))
+        with self.subTest("a new bad commit is still refused"):
+            self.git("switch", "-q", "-c", "bad", cwd=repo)
+            self.commit_file(repo, "bad", NO_DOT_EMAIL)
+            r = push("bad")
+            self.assertNotEqual(r.returncode, 0, "the push must be refused, but it was accepted")
+            self.assertEqual(re.findall(r"commit (\w+): author email is a placeholder", r.stderr), [self.head(repo)[:8]], r.stderr)
+            self.assertNotIn("The remote did not say", r.stderr)
+            self.assertEqual(remote_has("bad"), "")
         self.assertEqual(self.git("for-each-ref", "refs/remotes", cwd=repo).stdout, "", "this test must run with no tracking ref")
 
     def test_a_push_with_a_real_identity_is_allowed(self):
