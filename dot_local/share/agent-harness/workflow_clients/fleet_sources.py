@@ -314,14 +314,17 @@ def parse_actions_lines(lines, cutoff=None, *, include_refusals=True):
 OUTCOME_FIELD = re.compile(r'"outcome"\s*:\s*"([^"]*)"')
 
 
+def may_hold_alert(line):
+    """Cheap check before JSON parsing: parsing every record of this growing log made the digest slow."""
+    return (('"watchdog' in line or '"steward' in line)
+            and any(outcome.lower() in ALERT_OUTCOMES for outcome in OUTCOME_FIELD.findall(line)))
+
+
 def parse_workflow_alerts(lines, cutoff=None):
     """Extract explicit watchdog/steward alert outcomes since cutoff (no substring heuristics)."""
     alerts = []
     for line in lines:
-        # Parsing every record of this growing log made the digest slow, so parse only possible alerts.
-        if not isinstance(line, str) or ('"watchdog' not in line and '"steward' not in line):
-            continue
-        if not any(outcome.lower() in ALERT_OUTCOMES for outcome in OUTCOME_FIELD.findall(line)):
+        if not isinstance(line, str) or not may_hold_alert(line):
             continue
         try:
             row = json.loads(line)

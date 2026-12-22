@@ -12,7 +12,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest import mock
 
 from sqlite_fixture import add_thread, add_wait, add_workflow, make_db, pr_obj
 
@@ -196,17 +195,13 @@ class FleetSourcesPure(unittest.TestCase):
         self.assertEqual(len(alerts), 1)
         self.assertEqual(alerts[0]["detail"], "2 faults")
 
-    def test_workflow_alerts_parses_only_possible_alerts(self):
-        def record(workflow, outcome):
-            return json.dumps({"utc": "2026-12-20T13:00:00Z", "workflow": workflow, "outcome": outcome},
-                              separators=(",", ":"))
-
-        alert = record("watchdog-hourly", "Alerted:ACK")
-        lines = [record("change", "ok"), record("vouch", "alerted"), record("watchdog-hourly", "quiet"), alert]
-        with mock.patch.object(fs.json, "loads", wraps=json.loads) as loads:
-            alerts = fs.parse_workflow_alerts(lines)
-        self.assertEqual([call.args[0] for call in loads.call_args_list], [alert])
-        self.assertEqual([a["outcome"] for a in alerts], ["Alerted:ACK"])
+    def test_only_possible_alert_lines_are_parsed(self):
+        for workflow, outcome, expected in (("watchdog-hourly", "Alerted:ACK", True), ("steward-x-list", "failed", True),
+                                            ("watchdog-hourly", "quiet", False), ("change", "failed", False)):
+            row = {"workflow": workflow, "outcome": outcome}
+            for separators in ((",", ":"), (", ", ": ")):
+                with self.subTest(workflow=workflow, outcome=outcome, separators=separators):
+                    self.assertIs(fs.may_hold_alert(json.dumps(row, separators=separators)), expected)
 
     def test_digest_groups_refusals_with_the_newest_stage_and_reason(self):
         refused = [
