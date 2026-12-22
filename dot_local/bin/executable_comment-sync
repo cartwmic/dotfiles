@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """comment-sync: check and acknowledge unread comments on a pull request or artifact.
 
-usage: comment-sync check --pr OWNER/REPO#N | --shartifact ID
+usage: comment-sync check --pr OWNER/REPO#N [--from LOGIN] | --shartifact ID
        comment-sync ack   --pr OWNER/REPO#N | --shartifact ID [--ids ID,ID,...]
        comment-sync watch  --pr OWNER/REPO#N | --shartifact ID
        comment-sync check-all [--cwd DIR] [--timeout SECONDS]
@@ -10,6 +10,7 @@ usage: comment-sync check --pr OWNER/REPO#N | --shartifact ID
 (https://shartifacts.internal.cartwmic.com/api/artifacts/<id>/comments) and compares their ids with the ids recorded as seen. Unread comments are listed
 on stdout (author, time, a short excerpt) and the exit is 1: the caller must read them and stop. None unread: exit 0.
 `check` also saves the ids it observed on that target as its pending list (every comment it saw, read or not).
+With `--from LOGIN`, `check` lists only that person's unread comments, and also the review threads that person started and nobody resolved. `ack` does not clear a thread: resolve it on GitHub.
 `ack` never fetches. It marks as seen exactly the ids the last `check` saved (or, with `--ids`, exactly those ids), then exits 0. A comment posted after
 the last `check` is therefore never acked: the next `check` still lists it. With no saved `check` and no `--ids`, `ack` records nothing and exits 2.
 Run `check`, read and answer, then `ack`.
@@ -21,7 +22,7 @@ replaces it; ids only, never text). `check` and `ack` register their target too.
 `check-all` checks, for the working folder's toplevel, up to 5 registered targets plus the pull request of the checked-out branch (found with `gh pr view`; a branch with no pull request
 is not asked again for 5 minutes), fetching in parallel within one time budget (--timeout, default 8 seconds). It prints what `check` prints for each target, and for each target it
 could not read or that ran out of time a line `comment-sync could not check <target>: <reason>`. It never stays silent on a failure. No registered target and no branch pull request: no output, no network call.
-Exit 1 when any target has unread comments, else 3 when any could not be checked, else 0. Land calls `check` before review and again at merge.
+Exit 1 when any target has unread comments, else 3 when any could not be checked, else 0. Land calls `check --from <repo owner>` before the tests and again at merge.
 
 A failed read never passes the gate: if the comments cannot be fetched or understood, `check` exits 3 and saves nothing; an unreadable or unwritable state file makes `check` and `ack` exit 3.
 `check` exits 4 when the read failed for a transient reason (a network error or timeout, a 5xx or 429 from gh or shartifacts): the service is down, not the input. It is still a failure, and no caller may pass on it. Anything else stays 3.
@@ -165,10 +166,11 @@ def kill_children():
             pass
 
 
-def gh_list(path):
+def gh_pages(path, *flags):
+    """Every JSON document `gh api --paginate` prints for `path`, one per page."""
     gh = os.environ.get("COMMENT_SYNC_GH_BIN") or "gh"
     try:
-        code, stdout, stderr = run_child([gh, "api", "--paginate", path])
+        code, stdout, stderr = run_child([gh, "api", "--paginate", *flags, path])
     except subprocess.TimeoutExpired:
         raise Unavailable("gh api %s timed out" % path)
     except OSError as exc:
@@ -178,11 +180,14 @@ def gh_list(path):
             raise Unavailable("gh api %s failed with a transient error (exit %d)" % (path, code))
         raise Unreadable("gh api %s failed (exit %d)" % (path, code))
     try:
-        pages = json_values(stdout)
+        return json_values(stdout)
     except ValueError:
         raise Unreadable("gh api %s did not answer JSON" % path)
+
+
+def gh_list(path):
     comments = []
-    for page in pages:
+    for page in gh_pages(path):
         if not isinstance(page, list):
             raise Unreadable("gh api %s answered something that is not a list" % path)
         comments.extend(page)
@@ -202,7 +207,7 @@ def is_ignored_pr_comment(comment):
     return any(m in body for m in AGENT_COMMENT_MARKERS)
 
 
-def pr_comments(ref):
+def pr_comments(ref, login=None):
     owner, repo, number = PR_REF.fullmatch(ref).groups()
     base = "repos/%s/%s" % (urllib.parse.quote(owner, safe=""), urllib.parse.quote(repo, safe=""))
     found = []
@@ -211,11 +216,37 @@ def pr_comments(ref):
         for c in gh_list(path):
             if not isinstance(c, dict) or "id" not in c:
                 raise Unreadable("a comment from %s has no id" % path)
-            if is_ignored_pr_comment(c):
+            if is_ignored_pr_comment(c) or (login and not is_from(c, login)):
                 continue
             found.append({"id": "%s:%s" % (kind, c["id"]), "author": str((c.get("user") or {}).get("login", "?")),
                           "at": str(c.get("created_at", "")), "body": str(c.get("body") or "")})
     return found
+
+
+THREADS_QUERY = """query($owner: String!, $name: String!, $pr: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $pr) { reviewThreads(first: 100, after: $endCursor) {
+    pageInfo { hasNextPage endCursor }
+    nodes { isResolved comments(first: 1) { nodes { databaseId createdAt body author { login } } } } } } } }"""
+
+
+def open_threads(ref, login):
+    """The first comment of every unresolved review thread that `login` started."""
+    owner, repo, number = PR_REF.fullmatch(ref).groups()
+    found = []
+    for page in gh_pages("graphql", "-f", "query=" + THREADS_QUERY, "-f", "owner=" + owner, "-f", "name=" + repo, "-F", "pr=" + number):
+        try:
+            for thread in page["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]:
+                first = thread["comments"]["nodes"][0]
+                comment = {"user": first["author"], "body": first["body"]}
+                if not thread["isResolved"] and is_from(comment, login) and not is_ignored_pr_comment(comment):
+                    found.append({"id": "review:%s" % first["databaseId"], "author": login, "at": first["createdAt"], "body": first["body"]})
+        except (KeyError, IndexError, TypeError):
+            raise Unreadable("the review threads of %s could not be read" % ref)
+    return found
+
+
+def is_from(comment, login):
+    return str((comment.get("user") or {}).get("login", "")).lower() == login.lower()
 
 
 def shartifact_comments(page_id):
@@ -408,16 +439,26 @@ def run(args):
         write_state(path, state)
         register(kind, ref)
         return 0, "acked", len(acked), 0
-    comments = fetch(kind, ref)
+    login = getattr(args, "login", None)
+    if login and kind != "pr":
+        raise Usage("--from needs --pr")
+    comments = pr_comments(ref, login) if login else fetch(kind, ref)
+    threads = open_threads(ref, login) if login else []
     unread, changed = decide(state, key, comments)
     if changed:
         write_state(path, state)
     register(kind, ref)
-    if not unread:
+    if not unread and not threads:
         return 0, "clean", len(comments), 0
-    show_unread(key, unread)
-    LOG_IDS["unread_ids"] = sorted("%s:%s" % (key, c["id"]) for c in unread)
-    return 1, "unread", len(comments), len(unread)
+    if unread:
+        show_unread(key, unread)
+    if threads:
+        print("comment-sync: %d open review thread(s) from %s on %s; answer and resolve them on GitHub:" % (len(threads), login, key))
+        for c in threads:
+            print("  %s  %s  %s" % (c["id"], c["at"], excerpt(c["body"])))
+    waiting = {c["id"] for c in unread + threads}
+    LOG_IDS["unread_ids"] = sorted("%s:%s" % (key, i) for i in waiting)
+    return 1, "unread", len(comments), len(waiting)
 
 
 def current_branch(directory):
@@ -514,7 +555,7 @@ def check_all(directory, budget):
 
 
 def log(args, started, outcome, seen, unread, error):
-    log_record({"command": args.command, "target": target_key(args), "outcome": outcome, "seen": seen, "unread": unread,
+    log_record({"command": args.command, "target": target_key(args), "from": getattr(args, "login", None), "outcome": outcome, "seen": seen, "unread": unread,
                 "duration_ms": round((time.monotonic() - started) * 1000), "error": error, **LOG_IDS})
 
 
@@ -540,6 +581,7 @@ def parser():
     sub = top.add_subparsers(dest="command", required=True)
     for name in ("check", "ack", "watch"):
         add_target(sub.add_parser(name))
+    sub.choices["check"].add_argument("--from", dest="login", metavar="LOGIN", help="with --pr: only this person's comments, and the review threads they started that are still open")
     sub.choices["ack"].add_argument("--ids", metavar="ID,ID", help="ack exactly these comment ids instead of the ones the last check saw")
     every = sub.add_parser("check-all")
     every.add_argument("--cwd", default=None, help="the working folder (default: the current one)")
