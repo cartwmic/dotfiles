@@ -64,35 +64,35 @@ def review_item(folder, r):
 
 
 def read_review_log(review_dir, machine, now=None):
-    """<review_dir>/*/findings.jsonl, whose records come from `machine` -> (blocking findings and escapes, each once and with a stable cache key; the log's rounds and the same escapes with its coverage)."""
+    """<review_dir>/*/findings.jsonl, whose records come from `machine` -> (blocking findings and escapes, each once and with a stable cache key; the Log of every row)."""
     now = now or datetime.now(timezone.utc)
-    items, seen, times, log = [], set(), [], process_week.Part(process_week.REVIEW[1], machine)
     paths = sorted(glob.glob(os.path.join(review_dir, "*", "findings.jsonl")))
+    log = process_week.Part(process_week.REVIEW[1], machine, clock=now, problem="" if paths else "is missing on this machine")      # these records have no hourly clock
     for path in paths:
         folder = os.path.basename(os.path.dirname(path))
         with open(path, errors="replace") as fh:
-            for line in fh:
-                try:
-                    r = json.loads(line)
-                    item = review_item(folder, r)
-                    at = utc(r["at"])
-                    if at > now + timedelta(hours=1):
-                        raise ValueError("a time that has not come yet")
-                except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
-                    log.bad.append(now)
-                    continue
-                times.append(at)
-                if r.get("event") == "round":
-                    log.rows.append((at, "round", r.get("item") or folder, r.get("round")))
-                if item and item["key"] not in seen:
-                    seen.add(item["key"])
-                    items.append(item)
-    log.rows += [(it["at"], "escape", it["item"], it["round"]) for it in items if it["kind"] == "escape"]
-    log.keys = list(range(len(log.rows)))
-    if times:
-        log.first, log.last = min(times), max(times)
-    log.problem = "" if paths else "is missing on this machine"
-    return items, process_week.Log(process_week.REVIEW, [log])
+            process_week.parse(fh, lambda r, f=folder: (utc(r["at"]), r.get("event"), r.get("item") or f, r.get("round"), review_item(f, r)), log, now)
+    items = {}
+    for *_, item in log.rows:
+        if item:
+            items.setdefault(item["key"], item)
+    return list(items.values()), process_week.Log(process_week.REVIEW, [log])
+
+
+def week_totals(rows, items, review, wins, now, from_snapshot):
+    """rows: {"findings" and "escapes": {kind: its counts}} -> the same tables as {week: cell}: every place on the page that gives a total uses these.
+    Last week's can come from a snapshot, which today's log cannot make better or worse.
+    Escapes are written by hand, so a long silence means nobody records them, not that there are none."""
+    times = [it["at"] for it in items if it["kind"] == "escape"]
+    silent = "" if any(t >= now - process_week.QUIET for t in times) else "nobody has recorded one %s" % ("since " + process_week.day(max(times)) if times else "in the review log")
+    out = {}
+    for table, counts in rows.items():
+        out[table] = {}
+        for week, w in wins.items():
+            n = sum(c[week] for c in counts.values())
+            c = process_week.cell(gap=silent) if table == "escapes" and silent and not n else process_week.cell(n)
+            out[table][week] = c if from_snapshot and week == "last" else process_week.figure(c, [review], w)
+    return out
 
 
 def first_line(content):
@@ -361,10 +361,11 @@ def render_page(m):
         return "".join('<p class="ex small"><code>%s</code> round %s: “%s”</p>' % (h(e["item"]), h(str(e["round"])), h(e["quote"])) for e in lst) or "<span class=\"small\">none</span>"
 
     def total(table, week):
-        return "not measured (%s)" % h(m["review_gap"][week]) if m["review_gap"][week] else "%d" % sum(c[week] for c in m[table].values())
+        c = m["totals"][table][week]
+        return h("not measured (%s)" % c["gap"] if c["gap"] else "%d%s" % (c["value"], c["note"] and " (%s)" % c["note"]))
 
-    def count(row, week):
-        return "not measured" if m["review_gap"][week] else "%d" % row[week]
+    def count(table, row, week):
+        return "not measured" if m["totals"][table][week]["gap"] else "%d" % row[week]
 
     out.append('<section><h2>1. Blocking review findings, by kind</h2><p class="small">From the review log. Reviews that run inside <code>land</code> are not in that log.</p><div class="wrap"><table><tr><th>Kind</th><th>This week</th><th>Last week</th><th>Two examples</th></tr>')
     rows = sorted(m["findings"].items(), key=lambda kv: (-(kv[1]["this"] + kv[1]["last"]), kv[0]))
@@ -372,7 +373,7 @@ def render_page(m):
         if c["this"] + c["last"] == 0:
             continue
         out.append('<tr><td><strong>%s</strong></td><td class="n">%s</td><td class="n">%s</td><td>%s</td></tr>'
-                   % (h(names[cid]["name"]), count(c, "this"), count(c, "last"), exs(m["examples"]["finding"].get(cid, []))))
+                   % (h(names[cid]["name"]), count("findings", c, "this"), count("findings", c, "last"), exs(m["examples"]["finding"].get(cid, []))))
     out.append('</table></div><p class="small">Blocking findings this week: %s. Last week: %s.</p></section>' % (total("findings", "this"), total("findings", "last")))
 
     out.append('<section><h2>2. Escapes: defects found after review passed the change</h2><div class="wrap"><table>'
@@ -380,7 +381,7 @@ def render_page(m):
     records = sum(c["all"] for c in m["escapes"].values())
     for cid, c in sorted(m["escapes"].items(), key=lambda kv: (-kv[1]["all"], kv[0])):
         out.append('<tr><td><strong>%s</strong></td><td class="n">%s</td><td class="n">%s</td><td class="n">%d of %d</td><td>%s</td></tr>'
-                   % (h(names[cid]["name"]), count(c, "this"), count(c, "last"), c["all"], records, exs(m["examples"]["escape"].get(cid, []))))
+                   % (h(names[cid]["name"]), count("escapes", c, "this"), count("escapes", c, "last"), c["all"], records, exs(m["examples"]["escape"].get(cid, []))))
     out.append('</table></div><p class="small">“All records” counts every escape in the review log, not only these two weeks. Escapes this week: %s. Last week: %s.</p></section>' % (total("escapes", "this"), total("escapes", "last")))
 
     out.append('<section><h2>3. Tool calls that fail the same way</h2><div class="wrap"><table>'
@@ -465,10 +466,10 @@ def publish(base, state_dir, html):
 
 # ---------- one run ----------
 
-def process_section(where, review, wins, now):
+def process_section(where, review, escapes, wins, now):
     """-> (the html of "How the process did", its part of the run record). If it fails, the page says so and keeps its other tables."""
     try:
-        p = process_week.build(process_week.read_process(where, now), process_week.read_clocks(where, now), review, wins, now)
+        p = process_week.build(process_week.read_process(where, now), review, escapes, wins, now)
         return process_week.render(p), {"logs_missing": p["missing"], "logs_old": [text for text, alarm in p["clocks"] if alarm], "rows_skipped": p["bad"],
                                         "removal_proposals": [n for n, _ in p["proposed"]]}
     except Exception as e:      # any fault in this section, which reads five logs other tools write
@@ -509,15 +510,15 @@ def run(a, model_fn=None, now=None):
         last_rows, last_exits = tool_counts(failures, wins["last"])
         last_source = "No saved snapshot for last week, so last week was counted from the logs on this run."
 
-    review_gap = {name: review.gap(w) for name, w in wins.items()}
-    if snap and snap[1].get("review_gap") == "":         # a snapshot from a run that could not see the review log holds zeros nobody counted
-        last_findings, last_escapes, review_gap["last"] = snap[1]["findings"], snap[1]["escapes"], ""
+    log = review.parts[0]
+    review_gap = {name: log.gap(w) or process_week.joined(*log.doubts(w)) for name, w in wins.items()}
+    from_snapshot = bool(snap) and snap[1].get("review_gap") == ""          # a snapshot from a run that could not see the review log holds zeros nobody counted
+    if from_snapshot:
+        last_findings, last_escapes = snap[1]["findings"], snap[1]["escapes"]
     else:
         last_findings, last_escapes = ({c: v["last"] for c, v in class_counts(items, labels, kind, {"last": wins["last"]}).items()} for kind in ("finding", "escape"))
         if snap:
             last_source += " Tables 1 and 2 were counted again from the review log, because that snapshot has no full count of it."
-    process_html, process_record = process_section(where, review, wins, now)
-
     findings = class_counts(items, labels, "finding", {"this": wins["this"]})
     escapes = class_counts(items, labels, "escape", {"this": wins["this"]})
     for table, last in ((findings, last_findings), (escapes, last_escapes)):
@@ -525,13 +526,15 @@ def run(a, model_fn=None, now=None):
             table[cid] = {"this": 0, "last": 0, "all": 0}
         for cid, row in table.items():
             row["last"] = last.get(cid, 0)
+    totals = week_totals({"findings": findings, "escapes": escapes}, items, review, wins, now, from_snapshot)
+    process_html, process_record = process_section(where, review, totals["escapes"], wins, now)
     partial = config.get("logs_partial_before") if wins["last"][0] < datetime.fromisoformat(config["logs_partial_before"]).replace(tzinfo=timezone.utc) else ""
     model = {"generated": now.strftime("%Y-%m-%d %H:%M"), "run_id": uuid.uuid4().hex[:12], "this": wins["this"][0:1] + (now,), "last": wins["last"],
              "last_source": last_source, "model": config["model"], "classes": config["classes"], "findings": findings, "escapes": escapes,
              "examples": {"finding": examples(items, labels, "finding", {"t": wins["this"], "l": wins["last"]}),
                           "escape": examples(items, labels, "escape", {})},
              "tools": tool_rows(this_rows, last_rows, failures), "exits": {"this": this_exits, "last": last_exits}, "partial_logs": partial,
-             "usage": usage, "cached": cached, "stats": stats, "review_gap": review_gap, "process_html": process_html,
+             "usage": usage, "cached": cached, "stats": stats, "totals": totals, "process_html": process_html,
              "sessions_from": where[0].name if len(where) > 1 else ""}
     html = render_page(model)
     Path(a.state_dir).mkdir(parents=True, exist_ok=True)

@@ -7,6 +7,7 @@ Run: python3 -m unittest discover -s tests/mistakes-report
 import html as htmllib
 import http.server
 import json
+import re
 import sys
 import tempfile
 import threading
@@ -291,6 +292,43 @@ class MissingReviewLogTest(Base):
         html = Path(self.run_at(later)["page_html"]).read_text()
         self.assertIn("Blocking findings this week: 1. Last week: 2.", html)                # not the zeros of the blind run
         self.assertIn("counted again from the review log", html)
+
+
+class OneCountOfEscapesTest(Base):
+    """The first section and table 2 give the same number of escaped bugs, whatever last week was counted from."""
+
+    def both(self, now=NOW):
+        text = htmllib.unescape(re.sub(r"<[^>]+>", "|", Path(self.run_at(now)["page_html"]).read_text()))
+        row = re.search(r"Escaped bugs\|+[^|]*\|+([^|]*)\|+([^|]*)\|", text)
+        return row.groups(), re.search(r"Escapes this week: (.*?)\. Last week: (.*?)\.\|", text).groups()
+
+    def test_last_week_from_a_snapshot_is_the_same_in_both(self):
+        self.run_at(NOW)
+        log = self.review / "x#1/findings.jsonl"
+        log.write_text("".join(line for line in log.read_text().splitlines(True) if '"escape"' not in line)
+                       + json.dumps({"event": "escape", "item": "x#1", "head": "h", "text": "late journey", "at": ISO(NOW + 6 * DAY)}) + "\n")
+        self.assertEqual(self.both(NOW + 7 * DAY), (("1", "1"), ("1", "1")))                    # last week's is only in the snapshot
+        log.unlink()
+        first, table = self.both(NOW + 7 * DAY)
+        self.assertEqual((first[1], table[1]), ("1", "1"))                                      # still counted, although today's log is gone
+        self.assertIn("the review log is missing on this machine", first[0])
+
+    def test_a_long_silence_is_not_measured_in_both(self):
+        log = self.review / "x#1/findings.jsonl"
+        log.write_text("".join(line for line in log.read_text().splitlines(True) if '"escape"' not in line))
+        first, table = self.both()
+        self.assertEqual(first, ("not measured: nobody has recorded one in the review log",) * 2)
+        self.assertEqual(table, ("not measured (nobody has recorded one in the review log)",) * 2)
+
+    def test_a_cut_off_review_log_is_said_in_both_and_a_zero_is_not_shown(self):
+        log = self.review / "x#1/findings.jsonl"
+        log.write_text("".join(line for line in log.read_text().splitlines(True)) + '{"event": "esc')
+        first, table = self.both()
+        self.assertEqual((first[0], table[0]), ("1", "1 (1 row of the review log could not be read)"))
+        with open(log, "a") as fh:
+            fh.write("\n" + json.dumps({"event": "round", "round": 9, "at": ISO(NOW + 13 * DAY)}) + '\n{"event": "esc')
+        first, table = self.both(NOW + 14 * DAY)
+        self.assertEqual((first[0], table[0]), ("not measured: nothing found, but 2 rows of the review log could not be read", "not measured (nothing found, but 2 rows of the review log could not be read)"))
 
 
 class PublishTest(Base):

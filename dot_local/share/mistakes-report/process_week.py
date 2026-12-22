@@ -3,8 +3,8 @@
 read_process() reads the logs, build() counts them (pure), render() writes the html (pure). README.md, "How the process did", has the definitions.
 The report runs on the pod, which also holds a daily copy of omarchy's logs: every log is read from both and an event in both counts once.
 Every raw row goes through one pick_* function, which checks each field and keeps no free text. A row with a wrong shape is skipped and counted.
-A number a log cannot give is a gap (a sentence saying why), never 0, and one that covers a single machine says which.
-verdict() alone decides what is proposed for removal.
+Every number passes through figure(): one a log cannot give is a gap (a sentence saying why), never 0, and one that covers a single machine says which.
+verdict() alone decides what is proposed for removal, and lacking() whether the evidence for it is complete.
 """
 import json
 import math
@@ -20,7 +20,8 @@ from statistics import median
 
 READER_DIR = Path(__file__).resolve().parent.parent / "agent-harness/workflow_clients"   # fleet_sources.py: the shared reader of land's results
 
-QUIET = timedelta(days=28)    # a guardrail with no catch for this long can be proposed for removal
+WEEK = timedelta(days=7)
+QUIET = 4 * WEEK              # a guardrail with no catch for this long can be proposed for removal
 MIN_SAMPLE = 20               # fewer graded refusals than this say nothing
 FLAGGER, FLAGGER_PRS, FLAGGER_NEW = "land-flagger", 50, 3     # land's own rule (agent-harness change/CONTRACT.md): off if under 3 new findings in 50 PRs
 PUBLIC, GRADER = "public-text-check", "utility-sample"
@@ -74,13 +75,17 @@ OUTCOMES = {"refused": "refused", "let-through": "passed", **dict.fromkeys(("cou
 SORTER = "quiet"                                                     # this action sorts; it neither refuses nor flags
 UPKEEP = {"bench", "prepare-rollback", "eval-bridge"}                # not checks
 UNNAMED = {"triage": "watchdog-triage"}                              # an action that can leave its rule out -> the rule
-MODES = {"off", "once", "count", "always", ""}
+ANSWERS = {"refused", "flagged", "passed", "clean", "sorted"}
+MODES = ("off", "once", "count", "always", "")
+# actions.jsonl: the outcomes of the rows this page counts. Any other one is a row that cannot be read.
+LANDED = {"land/result": ("merged", "refused"), "owner-override/result": ("approved",), "land/review": ("written", "cache-miss", "reused", "ok", "refused"),
+          "land/flag": ("checked", "abstain", "ok", "refused"), "flag-ruling/review": ("confirmed-new", "duplicate", "dismissed")}
 
 
 # ---------- cleaning: raw rows to typed ones (pure) ----------
 
 Guard = namedtuple("Guard", "t name action model session")                          # model: agent-check wrote it, so its own log should have it too
-Check = namedtuple("Check", "t name action kind cost off session")                  # kind: a value of OUTCOMES, "sorted" or "mode" (only a switch)
+Check = namedtuple("Check", "t name action kind cost off session")                  # kind: a value of OUTCOMES, "sorted", or "mode" (a switch) and "skipped", which are not calls
 Sample = namedtuple("Sample", "t name n rate cost days unmatched errors")
 Public = namedtuple("Public", "t outcome")
 Land = namedtuple("Land", "t kind outcome run repo prs pr begin cost id result")    # result: a final row, for the shared reader; else None
@@ -109,9 +114,7 @@ def number(r, key, kinds=(int, float)):
 
 
 def one_of(value, known):
-    if value not in known:
-        raise ValueError("unknown value")
-    return value
+    return known[known.index(value)]               # ValueError when it is not there
 
 
 def rule_name(name):
@@ -133,19 +136,19 @@ def pick_check(r):
     if action == "mode":
         kind = one_of(outcome, ("mode-updated", "mode-reset")) and "mode"
     elif outcome.startswith("skipped-"):
-        kind = ""
+        kind = "skipped"
     elif action == SORTER and outcome != "error":
         kind = "sorted"
     else:
         kind = OUTCOMES[outcome]
-    return Check(when(r["utc"]), rule_name(rule or UNNAMED.get(action, action if kind != "mode" else "")), action, kind, 0 if kind == "mode" else number(r, "cost_usd"), one_of(mode, MODES) == "off", text(r, "session"))
+    return Check(when(r["utc"]), rule_name(rule or UNNAMED.get(action, action if kind != "mode" else "")), action, kind, number(r, "cost_usd"), one_of(mode, MODES) == "off", text(r, "session"))
 
 
 def pick_sample(r):
     if text(r, "action") != GRADER:
         return None
     n, rate = number(r, "sampled", (int,)), number(r, "upheld_rate")
-    if n is None or (rate or 0) > 1:
+    if n is None or (rate or 0) > 1 or not 0 < (1 if r.get("window_days") is None else r["window_days"]) <= 366:
         raise ValueError("sample")
     return Sample(when(r["ts"]), rule_name(text(r, "rule")), n, rate, number(r, "cost_usd"), *(number(r, k, (int,)) for k in ("window_days", "unmatched", "errors")))
 
@@ -155,21 +158,24 @@ def pick_public(r):
 
 
 def pick_land(r):
-    """ts, action, stage, outcome, run, change_id, repo, prs, duration_ms and failed_stage are enough for the changes table.
-    pr says which PR of a batch was reviewed; without it, all of them. Only the flagger's row needs cost_usd, id and the flag-ruling rows."""
+    """README.md, "Two machines", lists the fields a cut-down copy needs. pr says which PR of a batch was reviewed. Only the flagger's figures need cost_usd, id and the flag-ruling rows."""
     action, stage, outcome = text(r, "action"), text(r, "stage"), text(r, "outcome")
-    if action not in ("land", "flag-ruling") and (action, stage, outcome) != ("owner-override", "result", "approved"):
+    if action not in ("land", "flag-ruling") and (action, stage) != ("owner-override", "result"):
         return None
-    t, run, repo, prs, pr = when(r["ts"]), text(r, "run"), text(r, "repo"), r.get("prs"), number(r, "pr", (int,))
+    kind, t, run, repo, prs, pr = "%s/%s" % (action, stage), when(r["ts"]), text(r, "run"), text(r, "repo"), r.get("prs"), number(r, "pr", (int,))
+    cost, flag = number(r, "cost_usd"), text(r, "id")
     if prs is not None and not (isinstance(prs, list) and all(type(p) is int for p in prs)):
         raise ValueError("prs")
+    if not (stage and run and repo) or outcome not in LANDED.get(kind, (outcome,)) or outcome in ("merged", "approved") and not prs:
+        raise ValueError("a row that does not say what landed")
+    if pr is None and (kind == "land/flag" and cost is not None or kind == "flag-ruling/review") or kind == "flag-ruling/review" and not flag:
+        raise ValueError("a flag that does not say where")
     result = None
     if stage == "result":
         failed = text(r, "failed_stage")
         result = {"ts": t.isoformat(), "action": action, "stage": stage, "outcome": outcome, "run": run, "change_id": text(r, "change_id"), "repo": repo, "prs": prs or [],
                   "failed_stage": failed if failed in STAGES else "other"}
-    return Land(t, "%s/%s" % (action, stage), outcome, run, repo, tuple(prs or ()), pr, t - timedelta(milliseconds=number(r, "duration_ms") or 0),
-                number(r, "cost_usd"), text(r, "id"), result)
+    return Land(t, kind, outcome, run, repo, tuple(prs or ()), pr, t - timedelta(milliseconds=number(r, "duration_ms") or 0), cost, flag, result)
 
 
 PICKS = {"land": pick_land, "guard": pick_guard, "models": pick_check, "samples": pick_sample, "public": pick_public}
@@ -184,11 +190,7 @@ def frozen(v):
 
 # ---------- reading ----------
 
-@dataclass
-class Machine:
-    name: str
-    root: str
-    copied: bool = False
+Machine = namedtuple("Machine", "name root copied", defaults=(False,))
 
 
 def machines(logs_root, copy_root=None, env=os.environ):
@@ -205,12 +207,13 @@ class Part:
     log: str
     machine: str
     where: str = ""
+    clock: datetime = None                         # the newest row of the machine's hourly log
     problem: str = ""
     rows: list = field(default_factory=list)
     keys: list = field(default_factory=list)       # what identifies each row, in the order of rows
     first: datetime = None
     last: datetime = None
-    bad: list = field(default_factory=list)        # one time per row that was skipped: no later than this
+    bad: list = field(default_factory=list)        # one (no earlier than, no later than) per row that was skipped
 
     def gap(self, w):
         """Why this part cannot say anything about the window, or ""."""
@@ -223,6 +226,19 @@ class Part:
         if self.last < w[0]:
             return "%s stopped on %s%s" % (self.log, day(self.last), self.where)
         return ""
+
+    def doubts(self, w):
+        """What can be missing from the window although this part covers it."""
+        bad = sum(low < w[1] and high >= w[0] for low, high in self.bad)
+        return (["%d row%s of %s could not be read%s" % (bad, "" if bad == 1 else "s", self.log, self.where)] if bad else []) + (
+            ["the logs of %s %s" % (self.machine, "are old" if self.clock else "have no clock")] if not self.clock or w[1] - self.clock > STALE else [])
+
+    def lacks(self, start, now):
+        """What this part lacks as evidence for all of the time from start to now, or ""."""
+        found = self.gap((start, now)) or "; ".join(self.doubts((start, now)))
+        if not found and (self.first >= start or now - self.last > STALE):
+            return "%s %s%s" % (self.log, "starts only on " + day(self.first) if self.first >= start else "has nothing newer than " + day(self.last), self.where)
+        return found
 
 
 class Log:
@@ -239,25 +255,6 @@ class Log:
                     self.rows.append(row)
             seen |= mine
 
-    def gap(self, w):
-        return coverage([self], w)[0]
-
-    def scope(self, w):
-        return coverage([self], w)[1]
-
-    def within(self, w):
-        return [r for r in self.rows if inside(r[0], w)]
-
-
-def coverage(logs, w):
-    """For a number that any of these logs can give: (why no machine can give it, or ""; what it leaves out: other machines, or the days before a log starts)."""
-    parts = list(zip(*(log.parts for log in logs)))
-    have = [each[0].machine for each in parts if any(not p.gap(w) for p in each)]
-    if not have:
-        return "; ".join(each[0].gap(w) for each in parts), ""
-    late = [min((p for p in each if not p.gap(w)), key=lambda p: p.first) for each in parts if any(not p.gap(w) for p in each)]
-    return "", "; ".join((["%s only" % " and ".join(have)] if len(have) < len(parts) else []) + ["since %s, when this log starts%s" % (day(p.first), p.where) for p in late if p.first > w[0]])
-
 
 def inside(t, w):
     return w[0] <= t < w[1]
@@ -269,8 +266,8 @@ def day(t):
 
 def parse(lines, pick, part, now):
     """Fill part from the lines of a log. pick(row) -> a tuple that starts with a time, or None for a row that is not wanted.
-    A last line that has no newline and does not parse was cut off by a copy or a write in progress: it is not counted as skipped."""
-    waiting, cut = 0, False                        # rows skipped since the last good one: the next good one says how late they can be
+    A row that cannot be read is skipped. It lies between the good row before it and the one after; a last row that was cut off lies between the last good one and now."""
+    before, waiting = datetime.min.replace(tzinfo=timezone.utc), 0
     for line in lines:
         if not line.strip():
             continue
@@ -282,32 +279,38 @@ def parse(lines, pick, part, now):
             key = raw.get("action_id") and (text(raw, "action_id"), text(raw, "rule"))
             key = hash(key or frozen(raw))
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
-            waiting, cut = waiting + 1, not line.endswith("\n")
+            waiting += 1
             continue
         if not row:
             continue
-        part.bad += [row[0]] * waiting
-        waiting = 0
+        part.bad += [(before, row[0])] * waiting
+        before, waiting = row[0], 0
         part.first, part.last = min(part.first or row[0], row[0]), max(part.last or row[0], row[0])
         part.rows.append(row)
         part.keys.append(key)
-    part.bad += [now] * (waiting - cut)
+    part.bad += [(before, now)] * waiting
     return part
 
 
-def file_lines(machine, name):
-    with open(Path(machine.root) / name, errors="replace") as fh:
-        yield from fh
+def file_lines(machine, name, tail=None):
+    """The lines of a file, or of its last bytes."""
+    with open(Path(machine.root) / name, "rb") as fh:
+        if tail:
+            fh.seek(max(0, os.fstat(fh.fileno()).st_size - tail))
+        yield from (line.decode(errors="replace") for line in fh)
 
 
 def read_process(where, now, lines=file_lines):
-    """-> {key of LOGS: Log}. lines(machine, file name) gives the lines of one log; a test passes its own."""
-    logs = {}
-    for key, source in LOGS.items():
-        parts = []
-        for m in where:
-            on = " on " + m.name if len(where) > 1 else ""
-            part = Part(source[1], m.name, on)
+    """-> {key of LOGS: Log}. lines(machine, file name, tail) gives the lines of one log; a test passes its own."""
+    parts = {key: [] for key in LOGS}
+    for m in where:
+        on = " on " + m.name if len(where) > 1 else ""
+        try:
+            clock = parse(lines(m, CLOCK, 65536), lambda r: (when(r["utc"]),), Part("", ""), now).last      # rows are appended in order: the end is enough
+        except OSError:
+            clock = None
+        for key, source in LOGS.items():
+            part = Part(source[1], m.name, on, clock)
             try:
                 if key == "land":
                     shared_reader()
@@ -317,24 +320,9 @@ def read_process(where, now, lines=file_lines):
             except ImportError:
                 part.problem = "cannot be read: the shared reader fleet_sources.py is not installed"
             except OSError as e:
-                part = Part(source[1], m.name, on, "cannot be read%s (%s)" % (on, type(e).__name__))
-            parts.append(part)
-        logs[key] = Log(source, parts)
-    return logs
-
-
-def read_clocks(where, now):
-    """-> {machine name: the time of the newest row in its hourly workflow log, or None}. Rows are appended in order, so the end of the file is enough."""
-    out = {}
-    for m in where:
-        try:
-            with open(Path(m.root) / CLOCK, "rb") as fh:
-                fh.seek(max(0, os.fstat(fh.fileno()).st_size - 65536))
-                tail = fh.read().decode(errors="replace").splitlines(True)
-        except OSError:
-            tail = []
-        out[m.name] = parse(tail, lambda r: (when(r["utc"]),), Part("", ""), now).last
-    return out
+                part = Part(source[1], m.name, on, clock, "cannot be read%s (%s)" % (on, type(e).__name__))
+            parts[key].append(part)
+    return {key: Log(source, parts[key]) for key, source in LOGS.items()}
 
 
 def shared_reader():
@@ -356,12 +344,29 @@ def flagger_log(land):
 
 # ---------- counting (pure) ----------
 
+def joined(*texts):
+    return "; ".join(filter(None, texts))
+
+
 def cell(value=None, gap="", note=""):
     return {"value": value, "gap": gap, "note": note}
 
 
-def noted(c, *notes):
-    return {**c, "note": "; ".join(x for x in (*notes, c["note"]) if x)}
+def figure(c, logs, w):
+    """Every number on the page passes here: a cell counted from these logs, as far as they can support it for the window. On each machine any one of them is enough.
+    When something may be missing, a number says what and a zero becomes a gap."""
+    each = [[p for p in parts if not p.gap(w)] for parts in zip(*(log.parts for log in logs))]
+    if not any(each):
+        return cell(gap="; ".join(p.gap(w) for p in logs[0].parts))
+    if c["gap"]:
+        return c
+    doubts = list(dict.fromkeys(d for parts in each for p in parts for d in p.doubts(w)))
+    if doubts and c["value"] in (0, "$0.00", "no PR merged"):
+        return cell(gap="nothing found, but " + "; ".join(doubts))
+    late = [min(parts, key=lambda p: p.first) for parts in each if parts]
+    notes = [c["note"], "" if all(each) else "%s only" % " and ".join(p.machine for p in late),
+             *("since %s, when this log starts%s" % (day(p.first), p.where) for p in late if p.first > w[0]), *doubts]
+    return {**c, "note": joined(*notes)}
 
 
 def merged_prs(results):
@@ -373,15 +378,15 @@ def merged_prs(results):
     return out
 
 
-def median_cell(merged, values, w, unit):
-    """The median over the PRs merged in the window that have a value."""
+def median_cell(merged, values, w, unit, note=""):
+    """The median over the PRs merged in the window that have a value. note: what the values leave out."""
     prs = [k for k, t in merged.items() if inside(t, w)]
     known = [values[k] for k in prs if k in values]
     if not prs:
         return cell("no PR merged")
     if not known:
-        return cell(gap="the logs do not have it for any of the %d merged PRs" % len(prs))
-    return cell(unit(median(known)), note="" if len(known) == len(prs) else "%d of %d PRs; the logs do not have the others" % (len(known), len(prs)))
+        return cell(gap=joined("the logs do not have it for any of the %d merged PRs" % len(prs), note))
+    return cell(unit(median(known)), note=joined("" if len(known) == len(prs) else "%d of %d PRs; the logs do not have the others" % (len(known), len(prs)), note))
 
 
 def fmt_minutes(minutes):
@@ -390,19 +395,21 @@ def fmt_minutes(minutes):
 
 
 def changes(land, review, wins):
-    """The rows about changes: merges, rounds, time to merge, refusals by stage, escaped bugs. -> [(label, definition, {week: cell})]."""
+    """The rows about changes: merges, rounds, time to merge, refusals by stage. -> [(label, definition, {week: cell})]."""
     final = [json.dumps(r.result) for r in land.rows if r.result]
     results = shared_reader().parse_actions_lines(final) if final else {"merged": [], "refused": []}
     first = merged_prs(results)
     merged = {k: rec["dt"] for k, rec in first.items()}
-    started, tries = {}, {}
+    started, tries, unnamed = {}, {}, {}
     for r in land.rows:
         for p in r.prs if r.kind != "owner-override/result" else ():            # an override is not a try at landing
             started[r.repo, p] = min(r.begin, started.get((r.repo, p), r.begin))
-        for p in (r.prs if r.pr is None else (r.pr,)) if (r.kind, r.outcome) == ("land/review", "written") else ():
-            if r.t <= merged.get((r.repo, p), r.t):
-                tries.setdefault((r.repo, p), set()).add(r.run)
-    for t, kind, item, round_ in review.rows:
+        if (r.kind, r.outcome) == ("land/review", "written"):                   # a review of a batch that does not name its PR counts for none of them
+            out = tries if r.pr is not None or len(r.prs) == 1 else unnamed
+            for p in r.prs if r.pr is None else (r.pr,):
+                if r.t <= merged.get((r.repo, p), r.t):
+                    out.setdefault((r.repo, p), set()).add(r.run)
+    for t, kind, item, round_, _ in review.rows:
         for repo, pr in merged:
             if kind == "round" and item == "%s#%s" % (repo.rsplit("/", 1)[-1], pr) and t <= merged[repo, pr]:
                 tries.setdefault((repo, pr), set()).add("log round %s" % round_)
@@ -411,36 +418,26 @@ def changes(land, review, wins):
     stages = {name: Counter(r["failed_stage"] for r in results["refused"] if inside(r["dt"], w)) for name, w in wins.items()}
 
     def by_week(count):
-        out = {}
-        for name, w in wins.items():
-            gap = land.gap(w)
-            out[name] = cell(gap=gap) if gap else noted(count(name, w), land.scope(w))
-        return out
+        return {name: figure(count(name, w), [land], w) for name, w in wins.items()}
 
     def merges(override):
         return by_week(lambda n, w: cell(sum(inside(r["dt"], w) and (r["action"] == "owner-override") == override for r in first.values())))
 
+    def left_out(w):
+        lost = len(set().union(*(runs for k, runs in unnamed.items() if k in merged and inside(merged[k], w))))
+        return joined("%d %s with a review that does not say which PR of its batch it was for, not counted" % (lost, "try" if lost == 1 else "tries") if lost else "",
+                      *(p.gap(w) or joined(*p.doubts(w)) for p in review.parts))
+
     rows = [("PRs merged by land", "land is the command that reviews a PR, tests it and merges it", merges(False)),
             ("PRs merged by the owner's override", "the owner let them merge past the review", merges(True)),
             ("Review rounds per merged PR", "median; a round is one try at landing in which a reviewer wrote a new review, or one round in the review log",
-             by_week(lambda n, w: median_cell(merged, rounds, w, "{:g}".format))),
+             by_week(lambda n, w: median_cell(merged, rounds, w, "{:g}".format, left_out(w)))),
             ("Time to merge", "median; from the start of the first try at landing the PR to its merge, by land or by override. How long the PR was open before that is not in these logs",
              by_week(lambda n, w: median_cell(merged, minutes, w, fmt_minutes))),
             ("Tries at landing that were refused", "one PR can be refused several times", by_week(lambda n, w: cell(sum(stages[n].values()))))]
     for stage in sorted(set().union(*stages.values()), key=lambda s: (-stages["this"][s], -stages["last"][s], s)):
         rows.append(("— " + STAGES[stage], "", by_week(lambda n, w, s=stage: cell(stages[n][s]))))
-    return rows + [("Escaped bugs", "defects found after a change passed review, each written into the review log by hand", escapes(review, wins))]
-
-
-def escapes(review, wins):
-    """Escapes are written by hand, so a long silence means nobody records them, not that there are none."""
-    times = [r[0] for r in review.rows if r[1] == "escape"]
-    silent = "" if any(t >= wins["this"][1] - QUIET for t in times) else "nobody has recorded one %s" % ("since " + day(max(times)) if times else "in the review log")
-    out = {}
-    for name, w in wins.items():
-        gap = review.gap(w) or silent
-        out[name] = cell(gap=gap) if gap else cell(sum(inside(t, w) for t in times), note=review.scope(w))
-    return out
+    return rows
 
 
 def calls(n):
@@ -449,117 +446,111 @@ def calls(n):
 
 def spent(costs, log, w, note=""):
     """What these calls cost. A call with no price is never counted as free."""
-    gap, known = log.gap(w), [c for c in costs if c is not None]
-    if gap or (costs and not known):
-        return cell(gap=gap or "no price logged for %s" % calls(len(costs)))
-    return noted(cell("$%.2f" % sum(known), note="%s had no price" % calls(len(costs) - len(known)) if len(known) < len(costs) else ""), note, log.scope(w))
+    known = [c for c in costs if c is not None]
+    if costs and not known:
+        return figure(cell(gap="no price logged for %s" % calls(len(costs))), [log], w)
+    return figure(cell(dollars(sum(known)), note=joined(note, len(known) < len(costs) and "%s had no price" % calls(len(costs) - len(known)))), [log], w)
 
 
-def flag_calls(flagger, w):
-    return [r.cost for r in flagger.within(w) if (r.kind, r.outcome) == ("land/flag", "checked")]
+def dollars(x):
+    return "under $0.01" if 0 < x < 0.01 else "$%.2f" % x
 
 
-def total_cost(logs, wins):
-    flagger, out = flagger_log(logs["land"]), {}
+def total_cost(costs, wins):
+    """costs: [(log, its rows that are calls)]."""
+    out = {}
     for name, w in wins.items():
-        known, missing = [], []
-        for log, costs in ((logs["models"], [r.cost for r in logs["models"].within(w)]), (logs["samples"], [r.cost for r in logs["samples"].within(w)]), (flagger, flag_calls(flagger, w))):
-            c = spent(costs, log, w)
-            known += [] if c["gap"] else [sum(x or 0 for x in costs)]
+        total, missing = 0, []
+        for log, rows in costs:
+            mine = [r.cost for r in rows if inside(r.t, w)]
+            c = spent(mine, log, w)
+            total += 0 if c["gap"] else sum(x or 0 for x in mine)
             missing += [c["gap"] or "%s: %s" % (log.name, c["note"])] if c["gap"] or c["note"] else []
-        out[name] = cell("$%.2f" % sum(known), note="not all of it: " + "; ".join(missing) if missing else "") if known else cell(gap="; ".join(missing))
+        missing = "; ".join(missing)
+        out[name] = cell(gap=missing) if missing and not total else cell(dollars(total), note=missing and "not all of it: " + missing)
     return out
 
 
-def guardrails(logs, wins, now):
-    """One row per guardrail and small model that any log names. evidence, since, ran, off, samples and flags are what verdict() needs."""
+def guardrails(logs, wins):
+    """-> (one row per guardrail and small model that any log names, the cost of all the small models). seen, catches, samples and flags are what verdict() needs."""
     guard, models, public, samples, flagger = logs["guard"], logs["models"], logs["public"], logs["samples"], flagger_log(logs["land"])
-    out = []
+    this, out = wins["this"], []
 
-    def add(name, log, first, refused=(), flagged=None, passed=None, small=False, sorts="", also=None, **extra):
-        """The three lists are times; None is something this log cannot say. first: the first record of this one. also: a second log that holds its refusals."""
+    def add(name, sources, state, caught=(), flagged=None, passed=None, small=False, sorts="", **extra):
+        """sources: the logs that hold its refusals; the first has its rows. state(row) -> (off, answered) for its own rows, else None.
+        The three lists are times; None is something this log cannot say. Only a check done by code leaves no row when it finds nothing."""
+        seen = {p.machine: sorted((r.t, *state(r)) for r in p.rows if state(r)) for p in sources[0].parts}
+        every = [x for rows in seen.values() for x in rows]
+        each = small or name == PUBLIC
+
         def weeks(times, sources):
             cells = {}
             for week, w in wins.items():
-                gap, scope = coverage(sources, w)
-                gap = gap or ("no record before %s" % day(first) if first >= w[1] else "")
-                cells[week] = cell(gap=gap) if gap else cell(sorts) if sorts else cell(sum(inside(t, w) for t in times), note=scope)
+                n, ran = sum(inside(t, w) for t in times), any(ok and inside(t, w) for t, _, ok in every)
+                gap = "" if n or ran else "it gave no answer in that time" if each else "no record before %s" % day(min(every)[0]) if min(every)[0] >= w[1] else ""
+                cells[week] = figure(cell(None if gap else sorts or n, gap), sources, w)
             return cells
-        out.append({"name": name, "what": WHAT.get(name, ""), "small": small, "sorts": bool(sorts), "caught": weeks(refused, [log, also] if also else [log]),
-                    "flagged": None if flagged is None else weeks(flagged, [log]), "passed": None if passed is None else weeks(passed, [log]),
-                    "catches": [*refused, *(flagged or ()), *(passed or ())], "evidence": log, "first": first, "ran": {}, "off": "", "right": "", "samples": {}, "cost": None, **extra})
+        off = [p.where for p in sources[0].parts if seen[p.machine] and seen[p.machine][-1][1]]
+        out.append({"name": name, "what": WHAT.get(name, ""), "small": small, "sorts": bool(sorts), "caught": weeks(caught, sources),
+                    "flagged": None if flagged is None else weeks(flagged, sources[:1]), "passed": None if passed is None else weeks(passed, sources[:1]),
+                    "catches": [*caught, *(flagged or ()), *(passed or ())], "logs": sources, "seen": seen, "each": each, "right": "", "cost": None,
+                    "off": "switched off" + ("" if len(off) == sum(map(bool, seen.values())) else " and".join(off)) if off else "", **extra})
 
     # agent-check writes each refusal to both logs. One that has its twin (same rule, time and session) in the small-model log is the same event.
     twins = Counter((r.name, r.t, r.session) for r in models.rows if r.kind == "refused")
-    by_rule, extra_refusals = {}, {}
+    by_rule, checks = {}, {}
+    for r in models.rows:
+        if r.kind != "mode":
+            checks.setdefault(r.name, []).append(r)
     for r in guard.rows:
         key = (r.name, r.t, r.session)
         if not r.model:
             by_rule.setdefault(r.name, []).append(r)
+        elif r.action in ("refuse", "deny") and twins[key]:
+            twins[key] -= 1
         elif r.action in ("refuse", "deny"):
-            if twins[key]:
-                twins[key] -= 1
-            else:
-                extra_refusals.setdefault(r.name, []).append(r.t)
+            checks.setdefault(r.name, []).append(Check(r.t, r.name, "", "refused", None, False, r.session))
     for name, rows in by_rule.items():
-        ways_past = [r.t for r in rows if r.action == "override"]
-        add(name, guard, min(r.t for r in rows), [r.t for r in rows if r.action in ("refuse", "deny")], passed=ways_past or None)
+        add(name, [guard], lambda r, n=name: (False, False) if r.name == n and not r.model else None, [r.t for r in rows if r.action in ("refuse", "deny")],
+            passed=[r.t for r in rows if r.action == "override"] or None)
     if public.rows:
-        add(PUBLIC, public, min(r.t for r in public.rows), [r.t for r in public.rows if r.outcome == "refused"], passed=[r.t for r in public.rows if r.outcome == "skipped"])
+        add(PUBLIC, [public], lambda r: (False, r.outcome in ("pass", "refused")), [r.t for r in public.rows if r.outcome == "refused"],
+            passed=[r.t for r in public.rows if r.outcome == "skipped"])
 
-    this, checks = wins["this"], {name: [] for name in extra_refusals}
-    for r in models.rows:
-        if r.kind != "mode":
-            checks.setdefault(r.name, []).append(r)
-    replies = [r.cost for r in models.within(this) if r.action == "stop"]
+    called = [r for r in models.rows if r.kind not in ("mode", "skipped")]
     for name, rows in checks.items():
-        times = {kind: [r.t for r in rows if r.kind == kind] for kind in ("refused", "flagged", "passed")}
-        times["refused"] += extra_refusals.get(name, [])
-        ran, states = {}, {}
-        for p in models.parts:
-            mine = sorted((r for r in p.rows if r.name == name), key=lambda r: r.t)
-            answered = [r.t for r in mine if r.kind and r.kind != "mode"]
-            if mine:
-                states[p.machine] = (mine[-1].off, [r.t for r in mine if r.off], p.where)
-            if answered:
-                ran[p.machine] = (answered[0], answered[-1])
-        off = [where for last, _, where in states.values() if last]
-        cost = spent(replies, models, this, "shared by all the reply checks") if rows and rows[0].action == "stop" else spent([r.cost for r in rows if inside(r.t, this)], models, this)
-        add(name, models, min([r.t for r in rows] + times["refused"]), **times, small=True, also=guard, ran=ran, cost=cost if rows else cell(gap=models.gap(this) or "the small-model log does not name it"),
-            sorts="it sorts, it does not refuse" if any(r.kind == "sorted" for r in rows) else "",
-            off="switched off" + ("" if len(off) == len(states) else " and".join(off)) if off else "", was_off=[t for _, times_off, _ in states.values() for t in times_off],
-            refused_on={p.machine for log in (models, guard) for p in log.parts for r in p.rows
-                        if r.name == name and r.t >= now - QUIET and (r.kind == "refused" if log is models else r.model and r.action in ("refuse", "deny"))})
+        stop = any(r.action == "stop" for r in rows)
+        mine = [r.cost for r in called if inside(r.t, this) and (r.action == "stop" if stop else r.name == name)]
+        add(name, [models, guard], lambda r, n=name: (r.off, r.kind in ANSWERS) if r.name == n else None, *([r.t for r in rows if r.kind == kind] for kind in ("refused", "flagged", "passed")),
+            small=True, sorts="it sorts, it does not refuse" if any(r.kind == "sorted" for r in rows) else "", cost=spent(mine, models, this, "shared by all the reply checks" if stop else ""))
 
-    checked = {}                                                       # PR -> its checks by the flagger
-    for r in flagger.rows:
-        if (r.kind, r.outcome) == ("land/flag", "checked"):
-            for pr in r.prs if r.pr is None else (r.pr,):
-                checked.setdefault((r.repo, pr), []).append(r.t)
+    flags, checked = {}, [r for r in flagger.rows if (r.kind, r.outcome) == ("land/flag", "checked") and r.pr is not None]
     if checked:
-        latest = sorted(checked, key=lambda k: max(checked[k]))[-FLAGGER_PRS:]
-        flags = {}
+        times = {}                                                     # PR -> its checks by the flagger
+        for r in checked:
+            times.setdefault((r.repo, r.pr), []).append(r.t)
+        latest = sorted(times, key=lambda k: max(times[k]))[-FLAGGER_PRS:]
         for r in flagger.rows:
             if r.kind == "flag-ruling/review":
                 flag = flags.setdefault((r.repo, r.pr, r.run, r.id), [r.t, False])
                 flag[1] = flag[1] or r.outcome == "confirmed-new"
         judged = [new for (repo, pr, _, _), (_, new) in flags.items() if (repo, pr) in latest]
-        add(FLAGGER, flagger, min(map(min, checked.values())), flagged=[t for t, _ in flags.values()], small=True, cost=spent(flag_calls(flagger, this), flagger, this),
-            flags=(sum(judged), len(latest), min(min(checked[k]) for k in latest)),
+        add(FLAGGER, [flagger], lambda r: (False, True) if (r.kind, r.outcome) == ("land/flag", "checked") else None, flagged=[t for t, _ in flags.values()] or None, small=True,
+            cost=spent([r.cost for r in checked if inside(r.t, this)], flagger, this), flags=(sum(judged), len(latest), min(min(times[k]) for k in latest)),
             right="%d of %d found something the reviewers had not, in its latest %d PRs" % (sum(judged), len(judged), len(latest)) if judged else "")
 
     for row in out:
-        got = {}                                                       # the latest sample on each machine, chosen before a shared one is counted once
+        got = {}                                                       # the newest sample on each machine, chosen before a shared one is counted once
         for p in samples.parts:
             for key, r in sorted(zip(p.keys, p.rows), key=lambda kr: kr[1].t):
                 if r.name == row["name"]:
                     got[p.machine] = (key, r, p.where)
         row["right"] = row["right"] or "; ".join(sample_text(r, where) for _, r, where in {x[0]: x for x in got.values()}.values())
-        row.update(samples={m: r for m, (_, r, _) in got.items()}, sample_log=samples)
+        row["samples"] = {m: r for m, (_, r, _) in got.items()}
     if samples.rows:
-        add(GRADER, samples, min(r.t for r in samples.rows), small=True, sorts="it grades, it does not refuse", cost=spent([r.cost for r in samples.within(this)], samples, this))
+        add(GRADER, [samples], lambda r: (False, True), small=True, sorts="it grades, it does not refuse", cost=spent([r.cost for r in samples.rows if inside(r.t, this)], samples, this))
     count = lambda c: c["value"] if isinstance(c["value"], int) else 0  # noqa: E731
-    return sorted(out, key=lambda r: (-count(r["caught"]["this"]), -count(r["caught"]["last"]), r["name"]))
+    return sorted(out, key=lambda r: (-count(r["caught"]["this"]), -count(r["caught"]["last"]), r["name"])), total_cost([(models, called), (samples, samples.rows), (flagger, checked)], wins)
 
 
 def sample_text(r, where=""):
@@ -570,10 +561,8 @@ def sample_text(r, where=""):
 
 
 def how_chosen(samples):
-    """How the graded refusals were picked, in plain words. The method is the sampler's own (agent_check/usecases/utility_sample.py); the numbers are in its log rows."""
-    if any(r.days is None or r.unmatched is None for r in samples):
-        return "The log does not say how they were chosen"
-    failed = sum(r.errors or 0 for r in samples)
+    """How the sampler (agent_check/usecases/utility_sample.py) picked the graded refusals, in plain words."""
+    failed = sum(r.errors for r in samples)
     return ("They were not picked at random: the weekly check takes every refusal of those days for which it can find the corrected reply that followed. "
             "It could not find one for %d%s. A small model graded the refused replies, not a person"
             % (sum(r.unmatched for r in samples), ", and could not grade %d" % failed if failed else ""))
@@ -584,74 +573,80 @@ def how_chosen(samples):
 CAUGHT = "it caught something in the last 4 weeks, and no log says how often it was right"
 
 
-def verdict(r, clocks, now):
-    """The one place that decides whether a guardrail is proposed for removal. -> (why it is proposed or "", why it is not or "").
-    A proposal makes a claim about a period: nothing caught in 28 days; most of one week's sample wrong; too little found in the latest 50 PRs (land-flagger's own rule).
-    It stands only if, for that whole period, the check was on and every machine's log is there, fresh and readable. Any doubt means no proposal."""
+def lacking(r, start, now, logs, samples=None):
+    """The one test of the evidence for a claim about the time from start to now: what is missing on which machine, or "". README.md, "Removal proposals", has it as a table.
+    logs: what the claim rests on; the first has the check's own rows. samples: the sample log, when the claim is about its newest samples."""
+    weeks = math.ceil((now - start) / WEEK)        # the period is made up to whole weeks
+    start = now - weeks * WEEK
+
+    def faults(i, p):
+        if samples:
+            s = r["samples"].get(p.machine)
+            since = (s.t if s else now - SAMPLE_AGE, now)
+            yield samples.parts[i].gap(since)
+            yield from samples.parts[i].doubts(since)
+            if not s or now - s.t > SAMPLE_AGE:
+                yield "it has no sample from the last 2 weeks" + p.where
+            if s.n < MIN_SAMPLE:
+                yield "its newest sample holds fewer than %d refusals%s" % (MIN_SAMPLE, p.where)
+            if None in (s.rate, s.days, s.unmatched, s.errors):
+                yield "its newest sample does not say how it was chosen" + p.where
+        yield from (log.parts[i].lacks(start, now) for log in logs)
+        mine = r["seen"][p.machine]
+        before = [off for t, off, _ in mine if t < start]
+        if not before:
+            yield "it has no record before %s%s" % (day(start), p.where)
+        if before[-1] or any(off for t, off, _ in mine if t >= start):
+            yield "it was off for some or all of that time" + p.where
+        if r["name"] == FLAGGER and not any(x.kind == "flag-ruling/review" and x.t >= start for x in p.rows):
+            yield "the log does not say what the reviewers made of its flags" + p.where
+        answered = {min((t - start) // WEEK, weeks - 1) for t, _, ok in mine if ok and t >= start}
+        for n in sorted(set(range(weeks)) - answered) if r["each"] else ():
+            yield "it gave no answer from %s to %s%s" % (day(start + n * WEEK), day(start + (n + 1) * WEEK), p.where)
+
+    return joined(*(next(filter(None, faults(i, p)), "") for i, p in enumerate(logs[0].parts)))
+
+
+def verdict(r, samples, now):
+    """The one place that decides whether a guardrail is proposed for removal. -> (why it is proposed or "", why it is not or "")."""
     if r["sorts"] or r["name"] == "other":
         return "", ""
-    start, logs = now - QUIET, [r["evidence"]]
     if r["name"] == FLAGGER:
         new, prs, start = r["flags"]
         if prs < FLAGGER_PRS or new >= FLAGGER_NEW:
             return "", "its own rule needs %d PRs and it has checked %d" % (FLAGGER_PRS, prs) if prs < FLAGGER_PRS else "it found something new often enough in its latest %d PRs" % prs
-        why = "%d new findings in its latest %d PRs" % (new, prs)
-    elif any(t >= start for t in r["catches"]):
-        got = r["samples"]
-        if not got:
-            return "", CAUGHT
-        if any(m not in got or now - got[m].t > SAMPLE_AGE for m in r["refused_on"]) or any(s.rate is None for s in got.values()):
-            return "", "its latest sample is missing, empty or more than 2 weeks old on a machine where it refused something"
-        if max(s.n for s in got.values()) < MIN_SAMPLE:
-            return "", "fewer than %d refusals in its latest sample" % MIN_SAMPLE
-        if any(round(s.n * s.rate) * 2 >= s.n for s in got.values()):
-            return "", "at least half of the refusals in its latest sample were right"
-        for p in r["sample_log"].parts:
-            if p.problem or any(t >= got[p.machine].t for t in p.bad if p.machine in got):
-                return "", "%s %s" % (p.log, p.problem or "has rows that could not be read" + p.where)
-        start = min(s.t - timedelta(days=s.days or 7) for s in got.values())
-        why = "too few of its sampled refusals were right: %s. %s" % (r["right"], how_chosen(set(got.values())))
+        why, missing = "%d new findings in its latest %d PRs" % (new, prs), lacking(r, start, now, r["logs"])
+    elif not any(t >= now - QUIET for t in r["catches"]):
+        why = "nothing refused, flagged or let through in 4 weeks" + ("" if r["each"] else ". It writes no row when it finds nothing, so the log cannot show that it ran")
+        missing = lacking(r, now - QUIET, now, r["logs"])
+    elif not r["samples"]:
+        return "", CAUGHT
     else:
-        why = "nothing refused, flagged or let through in 4 weeks"
-
-    if r["off"] or any(t >= start for t in r.get("was_off", ())):
-        return "", "%s" % (r["off"] or "switched off for part of the time")
-    for p in r["evidence"].parts:
-        clock_time = clocks.get(p.machine)
-        if clock_time is None or now - clock_time > STALE:
-            return "", "the logs of %s are old or have no clock" % p.machine
-        if p.problem or p.last is None:
-            return "", "%s %s" % (p.log, p.problem or "has no rows" + p.where)
-        if now - p.last > STALE:
-            return "", "%s has nothing newer than %s%s" % (p.log, day(p.last), p.where)
-        if p.first > start:
-            return "", "%s starts only on %s%s" % (p.log, day(p.first), p.where)
-        if any(t >= start for t in p.bad):
-            return "", "%s has rows that could not be read%s" % (p.log, p.where)
-    if r["small"] and r["name"] != FLAGGER:
-        if not r["ran"] or any(first > start or now - last > timedelta(days=7) for first, last in r["ran"].values()):
-            return "", "it did not run for all of that time"
-    elif r["first"] > start:
-        return "", "its first record is from %s" % day(r["first"])
-    return why, ""
+        newest = set(r["samples"].values())
+        missing = lacking(r, min(s.t - timedelta(days=s.days or 0) for s in newest), now, r["logs"][:1], samples)
+        if not missing and any(round(s.n * s.rate) * 2 >= s.n for s in newest):
+            return "", "at least half of the refusals in its newest sample were right"
+        why = missing or "too few of its sampled refusals were right: %s. %s" % (r["right"], how_chosen(newest))
+    return ("", missing) if missing else (why, "")
 
 
-def build(logs, clocks, review, wins, now):
-    """review: Log of (time, "round" or "escape", item, round) from the review log."""
-    rows, proposed, thin = guardrails(logs, wins, now), [], {}
+def build(logs, review, escapes, wins, now):
+    """review: the Log of the review log. escapes: {week: cell}, the figures of table 2."""
+    (rows, cost), proposed, thin = guardrails(logs, wins), [], {}
     for r in rows:
-        why, why_not = verdict(r, clocks, now)
+        why, why_not = verdict(r, logs["samples"], now)
         if why:
             proposed.append((r["name"], why))
         elif why_not:
             thin.setdefault(why_not, []).append(r["name"])
     sources = [*logs.values(), review]
-    return {"changes": changes(logs["land"], review, wins) + [("Cost of the small models", "an estimate: the provider's price for each check, or list price when it gave none", total_cost(logs, wins))],
+    return {"changes": [*changes(logs["land"], review, wins), ("Escaped bugs", "defects found after a change passed review, each written into the review log by hand", escapes),
+                        ("Cost of the small models", "an estimate: the provider's price for each check, or list price when it gave none", cost)],
             "guardrails": rows, "proposed": proposed, "thin": ["%s: %s" % ("%d guardrails" % len(names) if why == CAUGHT else ", ".join(names), why) for why, names in thin.items()],
             "missing": ["%s %s (%s). Not measured there: %s." % (log.name.capitalize(), p.problem, log.source[0], log.source[2]) for log in sources for p in log.parts if p.problem],
             "bad": ["%s%s: %d" % (log.name, p.where, len(p.bad)) for log in sources for p in log.parts if p.bad],
             "ages": [(log.name, [(p.machine, "not read" if p.problem else ("last row " + age(p.last, now) if p.last else "no rows")) for p in log.parts]) for log in sources],
-            "clocks": [clock(name, t, now) for name, t in clocks.items()]}
+            "clocks": [clock(p.machine, p.clock, now) for p in logs["land"].parts]}
 
 
 def age(t, now):
@@ -686,7 +681,7 @@ def both_weeks(weeks):
 
 def guard_table(rows, small):
     out = ['<div class="wrap"><table><tr><th>Guardrail</th><th>Refused</th>%s<th>Let through</th>%s</tr>'
-           % (("<th>Flagged only</th>", "<th>How many refusals were right</th><th>Estimated cost this week</th>") if small else ("", ""))]
+           % (("<th>Flags sent for review</th>", "<th>How many refusals were right</th><th>Estimated cost this week</th>") if small else ("", ""))]
     for r in rows:
         name = "%s<code>%s</code>%s" % ("%s<br>" % escape(r["what"][0].upper() + r["what"][1:]) if r["what"] else "", escape(r["name"]), " · " + escape(r["off"]) if r["off"] else "")
         cells = [name, both_weeks(r["caught"])]
@@ -716,8 +711,8 @@ def render(p):
     out.append("<ul>%s</ul>" % "".join("<li><code>%s</code> (%s): %s.</li>" % (h(n), h(WHAT.get(n, "no description")), h(why)) for n, why in p["proposed"])
                if p["proposed"] else "<p>None this week.</p>")
     out.append('<p class="small">These are proposals. Nothing is removed unless you decide it. The rule: propose a guardrail when it refused, flagged and let through nothing in 4 weeks, '
-               "or when its latest weekly sample holds at least %d refusals and fewer than half were right. <code>%s</code> has its own rule: fewer than %d new findings in its latest %d PRs. "
-               "Nothing is proposed when a log for that time is missing, old or not fully readable, or when the check was off. "
+               "or when its newest weekly sample holds at least %d refusals and fewer than half were right. <code>%s</code> has its own rule: fewer than %d new findings in its latest %d PRs. "
+               "The evidence must be complete on every machine: logs that are up to date, fully readable and start before that time, and for a small model an answer in every week with no time off. "
                "A guardrail against a rare but serious mistake can be worth keeping with no catch.</p>" % (MIN_SAMPLE, FLAGGER, FLAGGER_NEW, FLAGGER_PRS))
     if p["thin"]:
         out.append('<details><summary>Not proposed, and why</summary><ul class="small">%s</ul></details>' % "".join("<li>%s.</li>" % h(x) for x in p["thin"]))
@@ -730,7 +725,7 @@ def render(p):
     out.append(guard_table(code[:TOP], False) if code else "<p>Not measured: no log here names one.</p>")
     if code[TOP:]:
         out.append("<details><summary>%d more that refused less</summary>%s</details>" % (len(code) - TOP, guard_table(code[TOP:], False)))
-    out.append('<p class="small">Flagged only: it saw a problem and let the work go on. Let through: the work went on after a refusal, or someone used a logged way past the check; “not measured” means it writes no record of that. '
+    out.append('<p class="small">Flags sent for review: it raised a flag and did not itself refuse. The flag does not say how the work ended. Let through: the work went on after a refusal, or someone used a logged way past the check; “not measured” means it writes no record of that. '
                "A guardrail that has never refused anything leaves no record, so it is not listed. The agents' time spent on a refusal is not measured.</p>")
     out.append('<details><summary>How old each log is</summary><ul class="small">%s</ul><p class="small">Some logs are quiet for days: an old last row alone does not mean a log is broken.</p></details></section>' % ages)
     return "".join(out)
