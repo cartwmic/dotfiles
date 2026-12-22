@@ -2,12 +2,13 @@
 # Before a whole `chezmoi apply` writes a new version's files, keep the present ones for dotfiles-undo. Personal profile only (.chezmoiignore).
 # It runs once for each source commit, because this line changes with it: {{ output "sh" "-c" "git -C \"$1\" rev-parse HEAD 2>/dev/null || true" "sh" .chezmoi.sourceDir | trim }}
 # (A script that runs on every apply would make plain `chezmoi verify` fail for ever in a container.)
-# dotfiles-apply saves its own copy earlier, and this then does nothing. The source's copy of the command runs, because the first apply has none installed.
-# dotfiles-update writes the files first and runs the scripts afterwards, one by one (--include=scripts): --written says so, and the copy is then made from what
-# the last install left. run_onchange_after_99_undo_installed.sh.tmpl is the other half: it says that the install has finished.
+# dotfiles-apply and dotfiles-update write the files first and run the scripts afterwards, one by one (--include=scripts): they save before that themselves.
+# The source's copy of the command runs, because the first apply has none installed. run_onchange_after_99_undo_installed.sh.tmpl is the other half.
 # A failed save is said loudly and never stops the apply: a container applies this way at every start.
 set -eu
-written=
-case " ${CHEZMOI_ARGS:-} " in *" --include=scripts "* | *" --include scripts "* | *" -i scripts "*) written=--written ;; esac
-python3 "$CHEZMOI_SOURCE_DIR/dot_local/bin/executable_dotfiles-undo" save $written ||
+case " ${CHEZMOI_ARGS:-} " in *" --include=scripts "* | *" --include scripts "* | *" -i scripts "*) exit 0 ;; esac
+[ "$CHEZMOI_DEST_DIR" = "$CHEZMOI_HOME_DIR" ] || exit 0   # another folder than this home: its files are not this home's versions
+# The chezmoi that runs this can have another source or settings file than the usual one: the version is that one's.
+[ ! -f "$CHEZMOI_CONFIG_FILE" ] || set -- --config "'$CHEZMOI_CONFIG_FILE'"
+DOTFILES_UNDO_CHEZMOI_ARGS="--source '$CHEZMOI_SOURCE_DIR' --destination '$CHEZMOI_DEST_DIR' $*" python3 "$CHEZMOI_SOURCE_DIR/dot_local/bin/executable_dotfiles-undo" save ||
   echo "[save_undo_copy] ERROR: no copy of the present setup was kept, so dotfiles-undo cannot come back to it (~/.local/state/dotfiles-undo/log.jsonl says why). The apply goes on." >&2

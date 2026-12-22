@@ -18,11 +18,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
 import gitcopy  # noqa: E402
+import scratch_home  # noqa: E402
 import inproc  # noqa: E402
 import old_suite  # noqa: E402
 
 SCRIPT = Path(os.environ.get("DOTFILES_APPLY_SCRIPT") or ROOT / "dot_local/bin/executable_dotfiles-apply")   # a red control runs these tests against another copy (the one before the curated route)
-UPDATE = ROOT / "dot_local/bin/executable_dotfiles-update"
+UPDATE = ROOT / "dot_local/bin/executable_dotfiles-update.tmpl"
 UNDO = ROOT / "dot_local/bin/executable_dotfiles-undo"
 GIT = ["git", "-c", "user.name=dotfiles-apply tests", "-c", "user.email=dotfiles-apply-tests@localhost"]   # not a placeholder: the pre-push git-author-guard refuses t <t@t>
 _APPLY_CONTRACT_RAN = False
@@ -117,8 +118,7 @@ class DotfilesApply(unittest.TestCase):
             cfg_git.write_text(cfg_git.read_text().replace(str(cls._seed), str(work)))
         cfg = work / "chezmoi.yaml"
         cfg.write_text("sourceDir: %s\ndata:\n  profile: personal\n" % (work / "src"))
-        env = dict(os.environ, HOME=str(home), PATH="%s:%s" % (bin_dir, os.environ["PATH"]), CHEZMOI_REAL=shutil.which("chezmoi"),
-                   XDG_STATE_HOME=str(home / ".local/state"),
+        env = dict(os.environ, **scratch_home.folders(work), PATH="%s:%s" % (bin_dir, os.environ["PATH"]), CHEZMOI_REAL=shutil.which("chezmoi"),
                    DOTFILES_APPLY_CHEZMOI_ARGS="--config %s --config-format yaml --source %s --destination %s" % (cfg, work / "src", home))
         r = subprocess.run(["chezmoi", "--no-tty", *shlex.split(env["DOTFILES_APPLY_CHEZMOI_ARGS"]), "apply"],
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=120)
@@ -182,8 +182,8 @@ class DotfilesApply(unittest.TestCase):
         self.state = self.home / ".local/state/dotfiles-apply"
         self.base = self._seed_base
         self.cfg = self.tmp / "chezmoi.yaml"
-        self.env = dict(os.environ, HOME=str(self.home), PATH="%s:%s" % (self.bin, os.environ["PATH"]), CHEZMOI_REAL=shutil.which("chezmoi"),
-                        GATE_GREEN=str(self.green), GATE_CURATED=str(self.curated), GATE_TIP=str(self.tip), MAIN_BATCH_MEASURES=str(self.measures), GATE_LOG=str(self.gate_log), GATE_REMOTE=str(self.bare), XDG_STATE_HOME=str(self.home / ".local/state"),
+        self.env = dict(os.environ, **scratch_home.folders(self.tmp), PATH="%s:%s" % (self.bin, os.environ["PATH"]), CHEZMOI_REAL=shutil.which("chezmoi"),
+                        GATE_GREEN=str(self.green), GATE_CURATED=str(self.curated), GATE_TIP=str(self.tip), MAIN_BATCH_MEASURES=str(self.measures), GATE_LOG=str(self.gate_log), GATE_REMOTE=str(self.bare),
                         DOTFILES_APPLY_CHEZMOI_ARGS="--config %s --config-format yaml --source %s --destination %s" % (self.cfg, self.src, self.home))
         for name in ("T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"):
             self.env.pop(name, None)
@@ -968,10 +968,18 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
 
     # --- the way back (dotfiles-undo; its own tests are tests/dotfiles-undo) ------------------------------------------------------------------
 
-    def undo(self, *args):
+    def undo(self, *args, code=0):
         r = subprocess.run([str(self.bin / "dotfiles-undo"), *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=self.env, timeout=120)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        return r.stdout
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        return r.stdout + r.stderr
+
+    def undo_log(self):
+        return [json.loads(line) for line in (self.home / ".local/state/dotfiles-undo/log.jsonl").read_text().splitlines()]
+
+    def installed(self):
+        """What the command itself recorded: (version, whether its install finished)."""
+        record = json.loads((self.home / ".local/state/dotfiles-undo/installed.json").read_text())
+        return record["version"], record["finished"]
 
     def test_the_apply_that_first_brings_the_undo_command_uses_the_sources_copy_of_it(self):
         (self.bin / "dotfiles-undo").unlink()
@@ -982,8 +990,7 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.set_green(change)
         r = self.apply("--contains", change, ".a")
         self.assertEqual((r.returncode, self.log()[-1]["outcome"], self.read(".a")), (0, "applied", "two\n"), r.stdout + r.stderr)
-        rows = [json.loads(line) for line in (self.home / ".local/state/dotfiles-undo/log.jsonl").read_text().splitlines()]
-        self.assertEqual([("save", "saved"), ("save", "recorded")], [(row["action"], row["outcome"]) for row in rows][-2:])
+        self.assertEqual([("save", "saved"), ("save", "finished")], [(row["action"], row["outcome"]) for row in self.undo_log()][-2:])
 
     def test_an_apply_keeps_a_copy_first_and_an_undo_holds_the_next_apply_until_forward(self):
         for route in ((".a",), ("--whole-commit",)):
@@ -994,15 +1001,15 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
                 self.set_green(change)
                 self.assertEqual(self.apply("--contains", change, *route).returncode, 0)
                 (self.home / ".a").write_text("mine\n")
-                self.assertIn("  ~/.a: ", self.undo())   # changed since the apply recorded it, so it is named
+                self.assertIn("  put back: ~/.a\n", self.undo())
                 self.assertEqual(self.read(".a"), "one\n")
                 self.assertEqual(self.apply("--contains", change, *route).returncode, 1)
                 self.assertEqual((self.log()[-1]["outcome"], self.read(".a")), ("stopped", "one\n"))
-                self.undo("--forward")
+                self.undo("--to", self.undo_log()[-1]["copy"])
                 self.assertEqual(self.read(".a"), "mine\n")
                 self.assertFalse((self.state / "stop").exists())
-                saves = [json.loads(line) for line in (self.home / ".local/state/dotfiles-undo/log.jsonl").read_text().splitlines()]
-                self.assertEqual([(row["left"], row["version"]) for row in saves if row["outcome"] == "saved"][-1], (self.base, change))
+                self.assertEqual((self.base, change), [(row["left"], row["target"]) for row in self.undo_log() if row["outcome"] == "saved"][-1])
+                self.assertEqual((change, True), self.installed())
 
     def test_an_undo_goes_past_a_version_whose_apply_failed(self):
         for route in ((".a", "10_mark.sh"), ("--whole-commit",)):
@@ -1014,7 +1021,7 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
                     change = self.commit(text)
                     self.set_green(change)
                     self.assertEqual(self.apply("--contains", change, *route).returncode, code)
-                self.assertIn("This goes past", self.undo())
+                self.assertIn("passed over, because it is not known to have finished", self.undo())
                 self.assertEqual(self.read(".a"), "one\n")
 
     def test_a_version_this_command_rejected_is_good_only_after_an_apply_that_ends_well(self):
@@ -1059,9 +1066,35 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
                 self.set_green(four)
                 r = self.apply("--contains", four, *route)
                 self.assertEqual((code, "four\n"), (r.returncode, self.read(".a")), r.stdout + r.stderr)
-                self.undo()
+                self.assertIn("did not finish", self.undo(code=1))   # a path that is still pending: this version is not all there
+                self.undo("--to", two)
                 self.assertEqual(["one\n", "the owner's edit\n", "two\n"], [self.read(name) for name in (".a", ".b", ".c")])
                 self.assertFalse((self.home / ".d").exists())
+
+    def test_a_commit_that_changes_no_file_here_is_still_the_version_in_place(self):
+        """Otherwise the source moves on, the record does not, and the next undo asks which copy to take."""
+        self.write("dot_a", "two\n")
+        two = self.commit("two")
+        self.set_green(two)
+        self.assertEqual(0, self.apply("--contains", two, "--whole-commit").returncode)
+        (self.author / ".gitattributes").write_text("")
+        three = self.commit("nothing for this machine")
+        self.set_green(three)
+        self.assertEqual((0, "nothing-to-do"), (self.apply("--contains", three, "--whole-commit").returncode, self.log()[-1]["outcome"]))
+        self.assertEqual((three, True), self.installed())
+        self.undo()
+        self.assertEqual("two\n", self.read(".a"), "one version back")
+
+    def test_what_is_left_pending_keeps_the_version_from_being_called_finished(self):
+        for name in ("dot_a", "dot_b"):
+            self.write(name, "two\n")
+        two = self.commit("two")
+        self.set_green(two)
+        r = self.apply("--contains", two, ".a", "--leave-pending", ".b")
+        self.assertEqual((0, (two, False)), (r.returncode, self.installed()))
+        self.assertIn("not recorded as installed, so dotfiles-undo will ask which copy to put back: 1 path(s) are still pending", r.stdout)
+        self.assertEqual(0, self.apply("--contains", two, "--whole-commit").returncode)
+        self.assertEqual((two, True), self.installed())
 
     def test_a_version_whose_every_time_script_fails_is_not_good_the_second_time_either(self):
         self.write("run_after_20_always.sh", "#!/bin/sh\nexit 1\n")

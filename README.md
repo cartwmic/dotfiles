@@ -850,32 +850,45 @@ Tests: `tests/dotfiles-apply` (real chezmoi and git against a scratch source and
 
 When a new version of the setup breaks this machine, one command puts the last good version back. It needs no AI and no network (personal profile only).
 
-    dotfiles-undo              # the newest older version whose install finished
-    dotfiles-undo --forward    # the newer one again
-    dotfiles-undo --list       # the saved versions; --to VERSION goes back to a named one
+    dotfiles-undo              # the newest older version whose install finished; it prints the command that goes forward again
+    dotfiles-undo --list       # the saved copies
+    dotfiles-undo --to COPY    # one of them, by its commit or its time, older or newer
     dotfiles-undo --dry-run    # what would change
 
-- It restores every file chezmoi manages, chezmoi's own state and the files the setup scripts write, reads each one back, and says how many files it compared, changed and could not match.
-  It exits 1 and names the file if one is not back; the same command run again finishes the job, also after a crash.
-- It keeps a copy of everything it replaces in `~/.local/state/dotfiles-undo` (private to you: a copy can hold a key). A file you or a program changed since the install is
-  put back too, and named: the output gives the path of your version, under `~/.local/state/dotfiles-undo/blobs`. A token replaced since is the old one again until you copy it back.
-- It starts, stops and restarts no service. When a systemd unit file changed, it runs `systemctl --user daemon-reload`, so systemd reads the unit files again.
-- "Good" means that its install finished: the last step of an apply says so. A version whose setup script failed is gone past, and named; `--list` marks it and `--to` still goes there
-  (but not when `dotfiles-update` installed both it and the version after it by hand: then no copy of it was made).
-- When `dotfiles-update` stopped part-way by hand (it holds back a file you edited, writes the others and runs no script), a plain `dotfiles-undo` changes nothing, names both versions and
-  says which `--to` goes back to the installed one.
-- It leaves alone, names and counts apart: an `authorized_keys` that differs (an old copy could take a key away); files that are yours once they exist; a file where only setup scripts
-  write that was not there when the last install finished, and a skill link that points somewhere else (yours, or another program's); and whatever a link leads to: everything behind a
-  folder that is a link (a link you put where the setup had a folder stays), and `~/.claude.json` or chezmoi's state when that is a link itself.
-- Saved content is checked before the first change. If some is damaged, nothing is changed and the files are named.
-- It holds the next `dotfiles-apply` with the stop file until you go forward or remove that file. A pod applies the newest tested version again when it restarts.
-- It does not restore programs (mise, system packages, T3), whether a service is running, `/etc`, or anything on GitHub. Open T3 runs are listed as a warning. An older version puts the
-  older agent guards back too: the output names those files.
-- `dotfiles-apply` and a whole `chezmoi apply` or `chezmoi update` save a copy first. `dotfiles-update` run by hand writes the files before anything can be saved, so there the copy is made from what
-  the last install left. `dotfiles-apply --no-undo-copy` goes ahead when no copy can be kept.
-- Every run except `--help` is a line in `~/.local/state/dotfiles-undo/log.jsonl`. If the installed command is itself broken, run `/usr/bin/python3 ~/.local/state/dotfiles-undo/dotfiles-undo`.
+How it works. Before a new version writes anything, `dotfiles-apply`, `dotfiles-update` or a whole `chezmoi apply` keeps a full copy of the present setup: every file chezmoi manages here,
+chezmoi's own state, and what the setup scripts write. An undo first keeps such a copy of what is there now, then puts back each path that differs, and reads all of it again.
+Copies are in `~/.local/state/dotfiles-undo/saved/`, private to you, each file at its own path. The run says every path it changed, every path it left alone and why, and writes one line to
+`~/.local/state/dotfiles-undo/log.jsonl`. Exit 1 means that something was refused, or that a setup file is not back; the message names it and says what to run.
 
-Tests: `tests/dotfiles-undo`. The rehearsal on two real versions of this repository is `tests/live/dotfiles_undo_rehearsal.py`.
+It does not guess. It changes nothing, shows the copies and asks for `--to` when:
+
+- the last install or undo did not finish: a setup script failed, `dotfiles-update` held back a file you edited, `--leave-pending` left one, or an undo was cut off;
+- the source checkout is at another commit than the one recorded, so something may have been put in with no copy made;
+- what you gave to `--to` can be more than one version.
+
+What it leaves alone and names:
+
+- `~/.ssh/authorized_keys`, always, also when it is missing: an old copy could take a key away or bring a removed one back;
+- a file that chezmoi creates once and then leaves to you, when it is there;
+- a new file in a folder that setup scripts fill, because nothing says whether a script or you made it;
+- every folder: none is removed, so a folder that only the newer version had stays, empty but for your own files;
+- whatever is behind a link. When a link, a folder or something else now stands where a setup file was, that path is "not restored" (exit 1).
+
+What to know:
+
+- A file you changed since the install is replaced too. Your version is in the copy, and comes back when you go forward. In `~/.claude.json` only the list of MCP servers changes.
+- An old copy can bring back a token that was replaced since. The output names each restored settings file that can hold one.
+- `chezmoi apply PATH`, a folder, or `--exclude=scripts` runs no setup script, so it keeps no copy.
+- On a machine that installs with `dotfiles-apply` or `dotfiles-update`, the version that first brings this command is not recorded as finished, so the undo after the next install asks
+  for `--to`. To avoid that, run `dotfiles-undo save --from <that commit>` and then `dotfiles-apply` once more. A machine that uses a plain whole `chezmoi apply` needs nothing: its scripts record the first install.
+- A plain whole `chezmoi apply` goes on when no copy can be made (a container starts that way) and says so loudly; the next undo then asks for `--to`. `dotfiles-apply` and `dotfiles-update` stop
+  instead; `dotfiles-apply --no-undo-copy` goes ahead without a way back.
+- An undo holds the next install with the stop file of `dotfiles-apply` until you go forward or remove that file.
+- Not covered: programs (mise, system packages, T3), whether a service runs, `/etc`, and anything on GitHub. No service is started, stopped, restarted or told to read its unit files again.
+- Nothing removes old copies yet; each run says how much space they take.
+- If the installed command is itself broken, run the one in a copy: `python3 ~/.local/state/dotfiles-undo/saved/<time>/files/.local/bin/dotfiles-undo --to COPY`.
+
+Tests: `tests/dotfiles-undo`. The rehearsal on real versions of this repository, by the path a machine takes, is `tests/live/dotfiles_undo_rehearsal.py`.
 
 ## Renaming numbered videos (`video-rename`)
 

@@ -43,7 +43,8 @@ named by its path inside the source checkout, with no argument and no second ste
 this command reads the source, after the checkout has moved to the tested commit, so the script that runs is the tested one; --dry-run reads no source and runs no step.
 
 Undo. Before it writes anything it has `dotfiles-undo save` keep a copy of the files as they are, so `dotfiles-undo` can put them back. When that copy cannot be
-made it applies nothing (outcome undo-copy); --no-undo-copy goes ahead without one. After the apply it records that the version finished installing, which is what an undo goes back to (a failure there only warns).
+made it applies nothing (outcome undo-copy); --no-undo-copy goes ahead without one. After the apply, when nothing at all
+is still pending, it records that the version finished installing, which is what a plain `dotfiles-undo` goes back to (a failure there only warns).
 
 A stop file holds a run: while ~/.local/state/dotfiles-apply/stop exists (its text is shown), a run stops before it moves or applies anything.
 Create it to hold an apply that a tool is about to make; remove it to let runs go on.
@@ -351,13 +352,13 @@ def undo_copy(source, *args):
     return "dotfiles-undo save exited %d (above)" % code if code else None
 
 
-def never_finished():
-    """Whether dotfiles-undo's record says that the install of the version in use began and did not finish."""
+def undo_record():
+    """What dotfiles-undo keeps about the version in use ("version", and "finished": whether its install got to its end), or {} when there is nothing."""
     try:
-        with open(os.path.join(os.path.dirname(state_dir()), "dotfiles-undo/state.json")) as handle:
-            return json.load(handle)["installed"]["finished"] is False
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
+        with open(os.path.join(os.path.dirname(state_dir()), "dotfiles-undo/installed.json")) as handle:
+            return dict(json.load(handle))
+    except (OSError, ValueError, TypeError):
+        return {}
 
 
 def always_runs(path):
@@ -466,20 +467,26 @@ def apply(args, record, home, source, argv):
             raise Stop("undo-copy", "no copy of the present files could be kept for dotfiles-undo, so nothing was applied: %s\n"
                        "To apply without a way back, run this again with --no-undo-copy." % problem)
 
-    os.environ["DOTFILES_APPLY_MARKS_INSTALLED"] = "1"   # for the last run script: this command says that the install finished, after its own check
-    again = record["whole"] and not entries and never_finished()   # nothing is pending any more, but the install that left something never got to its end
+    os.environ["DOTFILES_APPLY_MARKS_INSTALLED"] = "1"   # for dotfiles-update: this command keeps the copy, and says that the install finished after its own check
+    saved = undo_record()
+    again = record["whole"] and not entries and saved.get("finished") is False   # nothing is pending any more, but the install that left something never got to its end
     applied = apply_paths(named, entries, leave, guard) if not record["whole"] else apply_whole(entries, guard) if entries or again else []
     record["paths"] = [path.replace(home, "~", 1) if path.startswith(home + os.sep) else path for path in applied]
     if not applied and not again:
         record["outcome"] = "nothing-to-do"
+        if record["whole"] and saved and saved.get("version") != commit and not args.no_undo_copy:   # this commit changes no file here: it is in place all the same
+            problem = undo_copy(source, "--from", here) or undo_copy(source, "--applied")
+            if problem:
+                print("dotfiles-apply: this version was not recorded as installed, so dotfiles-undo will ask which copy to put back: %s" % problem)
         print("dotfiles-apply: nothing to do: tested commit %s (%s) is in place and everything asked for is already current" % (commit[:12], run))
         return 0
-    left = [path for _, path in pending() if record["whole"] or path in applied]
+    rest = [path for _, path in pending()]
+    left = [path for path in rest if record["whole"] or path in applied]
     if left:
         raise Stop("still-pending", "still pending after the apply:\n  %s" % "\n  ".join(left))
-    problem = undo_copy(source, "--applied")
+    problem = "%d path(s) are still pending" % len(rest) if rest else undo_copy(source, "--applied")
     if problem:
-        print("dotfiles-apply: this version was not recorded as installed, so dotfiles-undo goes past it: %s" % problem)
+        print("dotfiles-apply: this version was not recorded as installed, so dotfiles-undo will ask which copy to put back: %s" % problem)
     record["outcome"] = "applied"
     print("dotfiles-apply: applied %d path(s) from tested commit %s (%s)" % (len(applied), commit[:12], run))
     return 0

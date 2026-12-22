@@ -20,7 +20,7 @@ import gitcopy  # noqa: E402
 import inproc  # noqa: E402
 import old_suite  # noqa: E402
 from old_suite import pruned  # noqa: E402
-SCRIPT = ROOT / "dot_local/bin/executable_dotfiles-update"
+SCRIPT = ROOT / "dot_local/bin/executable_dotfiles-update.tmpl"
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
 
 

@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
 import gitcopy  # noqa: E402
 import inproc  # noqa: E402
+import scratch_home  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(os.environ.get("AGENT_KIT_BUMP_SCRIPT") or ROOT / "dot_local/user_scripts/executable_agent_kit_bump.py")   # a red control: another copy of the script (the one before this change); the tests must fail
@@ -205,7 +206,7 @@ class AgentKitBumpTests(unittest.TestCase):
             (self.bin / name).write_text(text, encoding="utf-8")
             (self.bin / name).chmod(0o755)
         for name in ("dotfiles-apply", "dotfiles-update", "dotfiles-undo"):  # the real commands: the bump tools apply through them
-            (self.bin / name).write_text('#!/bin/sh\nexec python3 "%s" "$@"\n' % (ROOT / "dot_local/bin" / ("executable_" + name)))  # git keeps dotfiles-update at mode 644: run it by its interpreter
+            (self.bin / name).write_text('#!/bin/sh\nexec python3 "%s" "$@"\n' % (ROOT / "dot_local/bin" / ("executable_" + name + (".tmpl" if name == "dotfiles-update" else ""))))  # git keeps dotfiles-update at mode 644: run it by its interpreter
             (self.bin / name).chmod(0o755)
         self.home = self.dir / "home"
         self.origin = self.dir / "origin.git"
@@ -226,9 +227,8 @@ class AgentKitBumpTests(unittest.TestCase):
         }
 
     def env(self):
-        return {"PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "HOME": str(self.home),
-                "XDG_CONFIG_HOME": str(self.home / ".config"), "XDG_CACHE_HOME": str(self.home / ".cache"),
-                "XDG_STATE_HOME": str(self.home / ".local/state"), "FAKE_CALL_LOG": str(self.call_log),
+        return {"PATH": "%s:%s" % (self.bin, os.environ["PATH"]), **scratch_home.folders(self.home.parent),
+                "FAKE_CALL_LOG": str(self.call_log),
                 "FAKE_GH_ENV_LOG": str(self.dir / "gh-env.jsonl"),
                 "FAKE_GH_STATE": str(self.gh_state), "FAKE_ORIGIN": str(self.origin), "FAKE_GATE_REFUSE": self.refuse,
                 "FAKE_NPM_INSTALLS": self.npm_installs, "FAKE_NPM_FAIL": self.npm_fails, "NODE_AUTH_TOKEN": "fake-token", "FAKE_TRACES_DIR": str(self.dir / "traces"),

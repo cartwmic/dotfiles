@@ -1,46 +1,45 @@
 """dotfiles-undo (dot_local/bin/executable_dotfiles-undo): one command puts the last installed setup back, and forward again.
 
-Real chezmoi, real git and the real save script against a scratch source and HOME. Undo and forward run with `chezmoi`, `git`, `gh`, `curl`, `claude`,
+Real chezmoi, real git, the real save scripts and the real dotfiles-update against a scratch source and HOME. An undo runs with `chezmoi`, `gh`, `curl`, `claude`,
 `npm` and `op` replaced by programs that fail, so a round trip that passes needed no network, no chezmoi and no AI. One prepared machine is copied for each
 test. Files are compared by type, mode and hash, so a failure names a path and never shows what is in it.
 """
-import datetime
 import fcntl
 import hashlib
 import json
 import os
-import re
+import pwd
 import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
 import gitcopy  # noqa: E402
-import inproc  # noqa: E402
+import scratch_home  # noqa: E402
 
 SCRIPT = ROOT / "dot_local/bin/executable_dotfiles-undo"
 BEFORE = ROOT / "run_onchange_before_00_save_undo_copy.sh.tmpl"
 AFTER = ROOT / "run_onchange_after_99_undo_installed.sh.tmpl"
-UPDATE = ROOT / "dot_local/bin/executable_dotfiles-update"
+UPDATE = ROOT / "dot_local/bin/executable_dotfiles-update.tmpl"
 GIT = ["-c", "user.name=dotfiles-undo tests", "-c", "user.email=dotfiles-undo-tests@localhost"]
 NOT_SETUP = (".local/state", ".cache")   # the command's own store and logs, and chezmoi's cache
-OWNER = (".owner2",)   # a create_ file is the owner's once it exists, so an undo leaves it
 KEYS = ".ssh/authorized_keys"
-GUARDS = [".claude/settings.json", ".codex/hooks.json", ".cursor/hooks.json", ".local/share/agent-harness/hooks/guard.py"]
+GENERATED = ".local/share/agent-harness/generated/claude/"
+STAYS = [GENERATED + "two.json", ".new", ".new/dir", ".owner2"]   # what version two brought and an undo leaves: a file only a script knows, folders, a create_ file
 
-# A setup script, as run scripts 20 and 47 are: it writes files chezmoi does not manage (a merged config, a skill link, Claude's server list).
+# A setup script, as run scripts 20 and 47 are: it writes files chezmoi does not manage (a merged config, skill links, Claude's server list).
 SETUP = r"""#!/bin/sh
 set -eu
 mkdir -p "$HOME/.cursor" "$HOME/.claude/skills" "$HOME/.local/share/agent-harness/generated/claude" "$HOME/.config/gh-wrapper"
 printf '{"server": "VERSION"}\n' > "$HOME/.cursor/mcp.json"
+chmod 600 "$HOME/.cursor/mcp.json"
 printf 'VERSION\n' > "$HOME/.config/gh-wrapper/policy"
 printf 'VERSION\n' > "$HOME/.local/share/agent-harness/generated/claude/VERSION.json"
-ln -sfn "$HOME/.local/share/agent-harness/canonical/skills/VERSION" "$HOME/.claude/skills/VERSION"
+for name in VERSION both; do ln -sfn "$HOME/.local/share/agent-harness/canonical/skills/$name" "$HOME/.claude/skills/$name"; done
 python3 - "$HOME/.claude.json" <<'PY'
 import json, os, sys
 data = json.load(open(sys.argv[1])) if os.path.exists(sys.argv[1]) else {"sessions": 1}
@@ -50,12 +49,24 @@ PY
 """
 # As the real one: the owner's keys stay, and a key the source names is added.
 KEYS_SCRIPT = "#!/bin/sh\nold=$(cat)\ncase \"$old\" in *key-one*) ;; *) old=key-one ;; esac\nprintf '%s\\n' \"$old\"\n"
-T3 = """#!/bin/sh
-case "$*" in
-  *"--status running"*) echo '[{"runId": "r1", "workflow": "land", "status": "running", "title": "x"}]' ;;
-  *"--status paused"*) echo '[{"runId": "r2", "workflow": "change", "status": "paused", "title": null}]' ;;
-  *) echo '[]' ;;
-esac
+# Runs the command and does something at its Nth write (0: before it starts, -1: at each one). Every file, link, record and copy gets its place by os.replace or os.rename.
+AT_WRITE = """
+import errno, os, runpy, shutil, sys
+number, action, script = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+seen, home = [0], os.environ["HOME"]
+def wrap(name):
+    real = getattr(os, name)
+    def call(*args, **options):
+        seen[0] += 1
+        if seen[0] == number or number < 0:
+            exec(action, {**globals(), "args": args, "name": name})
+        return real(*args, **options)
+    setattr(os, name, call)
+wrap("replace"), wrap("rename")
+if not number:
+    exec(action)
+sys.argv = sys.argv[3:]
+runpy.run_path(script, run_name="__main__")
 """
 
 
@@ -74,19 +85,14 @@ class DotfilesUndo(unittest.TestCase):
         root = Path(tempfile.mkdtemp(prefix="dotfiles-undo-"))
         cls.addClassCleanup(shutil.rmtree, root, True)
         cls.saved, cls.work = root / "saved", root / "t"
-        cls.home, cls.src, cls.bin, cls.dead = (cls.work / name for name in ("home", "src", "bin", "dead"))
+        cls.home, cls.src, cls.dead = (cls.work / name for name in ("home", "src", "dead"))
         cls.store = cls.home / ".local/state/dotfiles-undo"
         cls.stop = cls.home / ".local/state/dotfiles-apply/stop"
+        cls.db = cls.work / "cfg/chezmoistate.boltdb"
         cls.args = "--config %s --source %s --destination %s" % (cls.work / "cfg/chezmoi.yaml", cls.src, cls.home)
-        cls.env = dict(os.environ, HOME=str(cls.home), PATH="%s:%s" % (cls.bin, os.environ["PATH"]), CALLS=str(cls.work / "calls"),
-                       DOTFILES_UNDO_CHEZMOI_ARGS=cls.args, DOTFILES_UPDATE_CHEZMOI_ARGS=cls.args)
-        for name in ("XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"):
-            cls.env.pop(name, None)
-        fails = "#!/bin/sh\necho \"NAME $*\" >> \"$CALLS\"\nexit 1\n"
-        for name in ("chezmoi", "git", "gh", "curl", "claude", "npm", "op"):
-            write(cls.dead / name, fails.replace("NAME", name), 0o755)
-        write(cls.bin / "t3", fails.replace("NAME", "t3"), 0o755)
-        write(cls.bin / "systemctl", "#!/bin/sh\necho \"systemctl $*\" >> \"$CALLS\"\n", 0o755)
+        cls.env = dict(scratch_home.folders(cls.work), GIT_CONFIG_NOSYSTEM="1", LANG="C.UTF-8", PATH=os.environ["PATH"], CALLS=str(cls.work / "calls"), DOTFILES_UNDO_CHEZMOI_ARGS=cls.args, DOTFILES_UPDATE_CHEZMOI_ARGS=cls.args)
+        for name in ("chezmoi", "gh", "curl", "claude", "npm", "op", "t3", "systemctl"):
+            write(cls.dead / name, "#!/bin/sh\necho \"%s $*\" >> \"$CALLS\"\nexit 1\n" % name, 0o755)
         write(cls.work / "cfg/chezmoi.yaml", "data:\n  profile: personal\n")
         write(cls.home / ".t3/userdata/state.sqlite", "T3's own database\n")
         cls.version_one()
@@ -105,23 +111,22 @@ class DotfilesUndo(unittest.TestCase):
         write(src / "dot_local/bin/executable_dotfiles-undo", SCRIPT.read_text())
         for script in (BEFORE, AFTER):
             write(src / script.name, script.read_text())
-        for name in ("dot_changed", "dot_dropped", "symlink_dot_link", "create_dot_owner", "dot_config/systemd/user/a.service", "dot_claude/settings.json",
-                     "dot_codex/hooks.json", "dot_cursor/hooks.json", "dot_local/share/agent-harness/hooks/guard.py", "dot_t3/userdata/private_settings.json"):
+        for name in ("dot_changed", "dot_dropped", "symlink_dot_link", "create_dot_owner", "dot_config/systemd/user/a.service", "dot_claude/settings.json", "executable_dot_tool",
+                     "dot_t3/userdata/private_settings.json"):
             write(src / name, "one\n")
         write(src / "dot_mode", "same\n")
-        write(src / "dot_t3/userdata/private_client-settings.json", "same\n")
         write(src / "modify_dot_settings", "#!/bin/sh\ncat > /dev/null\necho one\n")
         write(src / "private_dot_ssh/modify_private_authorized_keys", KEYS_SCRIPT)
         write(src / "run_onchange_after_20_setup.sh", SETUP.replace("VERSION", "one"))
-        for name in ("one", "two"):
+        for name in ("one", "two", "both"):
             write(src / "dot_local/share/agent-harness/canonical/skills" / name / "SKILL.md", name + "\n")
-        subprocess.run(["git", "init", "-q", "-b", "main", str(src)], check=True)
+        subprocess.run(["git", "init", "-q", "-b", "main", str(src)], check=True, env=cls.env)
 
     @classmethod
     def version_two(cls):
         src = cls.src
-        for name in ("dot_changed", "symlink_dot_link", "create_dot_owner2", "dot_new/dir/file", "dot_config/systemd/user/a.service", "dot_claude/settings.json",
-                     "dot_codex/hooks.json", "dot_cursor/hooks.json", "dot_local/share/agent-harness/hooks/guard.py", "dot_t3/userdata/private_settings.json"):
+        for name in ("dot_changed", "symlink_dot_link", "create_dot_owner2", "dot_new/dir/file", "dot_config/systemd/user/a.service", "dot_claude/settings.json", "executable_dot_tool",
+                     "dot_t3/userdata/private_settings.json"):
             write(src / name, "two\n")
         (src / "dot_mode").rename(src / "private_executable_dot_mode")
         (src / "dot_dropped").unlink()
@@ -131,15 +136,15 @@ class DotfilesUndo(unittest.TestCase):
 
     @classmethod
     def commit(cls, message):
-        subprocess.run(["git", "-C", str(cls.src), "add", "-A"], check=True)
-        subprocess.run(["git", "-C", str(cls.src), *GIT, "commit", "-qm", message], check=True)
-        return subprocess.run(["git", "-C", str(cls.src), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        subprocess.run(["git", "-C", str(cls.src), "add", "-A"], check=True, env=cls.env)
+        subprocess.run(["git", "-C", str(cls.src), *GIT, "commit", "-qm", message, "--allow-empty-message"], check=True, env=cls.env)
+        return subprocess.run(["git", "-C", str(cls.src), "rev-parse", "HEAD"], check=True, capture_output=True, text=True, env=cls.env).stdout.strip()
 
     @classmethod
     def apply(cls, *args, code=0):
         done = subprocess.run(["chezmoi", "--no-tty", *cls.args.split(), "apply", "--force", *args], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                               env=cls.env, timeout=120)
-        assert done.returncode == code, done.stderr
+        assert done.returncode == code, done.stdout + done.stderr
         return done.stdout + done.stderr
 
     @classmethod
@@ -156,9 +161,11 @@ class DotfilesUndo(unittest.TestCase):
                     seen[rel] = ("link", 0, os.readlink(path))
                 elif path.is_dir():
                     seen[rel] = ("dir", path.stat().st_mode & 0o777, "")
+                elif not path.is_file():
+                    seen[rel] = ("other", 0, "")
                 else:
                     data = path.read_bytes()
-                    if rel == ".claude.json":
+                    if rel == ".claude.json" and data != b"{broken":
                         data = json.dumps(json.loads(data).get("mcpServers")).encode()
                     seen[rel] = ("file", path.stat().st_mode & 0o777, hashlib.sha256(data).hexdigest())
         return seen
@@ -167,30 +174,54 @@ class DotfilesUndo(unittest.TestCase):
         shutil.rmtree(self.work, ignore_errors=True)
         gitcopy.copytree(self.saved, self.work)
 
-    def run_undo(self, *args, real=False, **env):
-        env = dict(self.env, **env)
-        if real:
-            return subprocess.run([sys.executable, str(SCRIPT), *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=120)
-        mask = os.umask(0o022)   # the command sets its own, and in this process that would outlive it
-        try:
-            return inproc.run_script(SCRIPT, *args, env=env, isolated=False)
-        finally:
-            os.umask(mask)
+    def run_undo(self, *args, before=(), **env):
+        done = subprocess.run([sys.executable, *before, str(SCRIPT), *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=dict(self.env, **env), timeout=120)
+        if os.environ.get("UNDO_CASES"):   # for a list of what each case's commands said
+            with open(os.environ["UNDO_CASES"], "a") as handle:
+                handle.write(json.dumps([self.id().split(".")[-1], list(args), done.returncode, (done.stdout + done.stderr).replace(str(self.home), "~")]) + "\n")
+        return done
 
     def undo(self, *args, **options):
         """The command with no network, no chezmoi and no AI: the programs that would give it one fail."""
         return self.run_undo(*args, **{"PATH": "%s:%s" % (self.dead, self.env["PATH"]), **options})
 
+    def at_write(self, number, action, *args):
+        """An undo that does `action` (Python) at its Nth write."""
+        return self.undo(*args, before=("-c", AT_WRITE, str(number), action))
+
     def ok(self, *args, **options):
         done = self.undo(*args, **options)
         self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+        self.assertEqual((0, {}), (self.log()[-1]["mismatched"], self.log()[-1]["not_restored"]))
         return done.stdout
 
-    def save(self, *args):
-        """`save` as dotfiles-apply calls it, with the real chezmoi and git."""
-        done = self.run_undo("save", *args)
-        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
-        return self.log()[-1]
+    def refused(self, outcome, *args, code=1, **options):
+        """A refused run changes nothing outside the store, makes no copy, and is logged. Returns what it said."""
+        before = self.picture(), self.copies(), self.record()
+        done = self.undo(*args, **options)
+        self.assertEqual((code, outcome), (done.returncode, self.log()[-1]["outcome"]), done.stdout + done.stderr)
+        self.assertEqual(before, (self.picture(), self.copies(), self.record()))
+        return done.stderr
+
+    def part(self, paths, *args):
+        """An undo that puts all but `paths` back: exit 1, each named with its reason, and the record stays "not finished". Returns the reasons."""
+        done = self.undo(*args)
+        row = self.log()[-1]
+        self.assertEqual((1, "not-restored", set(paths)), (done.returncode, row["outcome"], {path.removeprefix("~/") for path in row["not_restored"]}), done.stdout + done.stderr)
+        self.assertFalse(self.record()["finished"])
+        for path, why in row["not_restored"].items():
+            self.assertIn("  %s: %s\n" % (path, why), done.stderr)
+        return row["not_restored"]
+
+    def forward(self):
+        """The command that the last undo printed."""
+        return self.ok("--to", self.log()[-1]["copy"])
+
+    def save(self, *args, code=0, **options):
+        """`save` with the real chezmoi and git."""
+        done = self.run_undo("save", *args, **options)
+        self.assertEqual(code, done.returncode, done.stdout + done.stderr)
+        return done.stdout + done.stderr
 
     def third(self, setup=None):
         write(self.src / "dot_changed", "three\n")
@@ -198,673 +229,808 @@ class DotfilesUndo(unittest.TestCase):
             write(self.src / "run_onchange_after_20_setup.sh", setup)
         return self.commit("Version three")
 
+    def fourth(self):
+        write(self.src / "dot_changed", "four\n")
+        write(self.src / "run_onchange_after_20_setup.sh", SETUP.replace("VERSION", "two") + "# four\n")
+        return self.commit("Version four")
+
+    def failed_install(self):
+        """Version three, whose setup script writes its files and then fails."""
+        version = self.third(SETUP.replace("VERSION", "three") + "exit 1\n")
+        self.apply(code=1)
+        return version
+
+    def update(self, *args, code=0, **env):
+        done = subprocess.run([sys.executable, str(UPDATE), "--no-pull", *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=dict(self.env, **env), timeout=120)
+        self.assertEqual(code, done.returncode, done.stdout + done.stderr)
+        return done.stdout + done.stderr
+
+    def held_update(self):
+        """An update by hand to version three that stops part-way, because the owner edited a file it also changes. Returns what was there before."""
+        write(self.home / ".claude/settings.json", "edited\n")
+        before = self.picture()
+        write(self.src / "dot_claude/settings.json", "three\n")
+        self.third()
+        self.update(code=3)
+        return before
+
     def log(self):
         return [json.loads(line) for line in (self.store / "log.jsonl").read_text().splitlines()]
 
-    def state(self):
-        return json.loads((self.store / "state.json").read_text())
+    def record(self):
+        return json.loads((self.store / "installed.json").read_text())
 
     def copies(self):
-        return sorted(p.name for p in (self.store / "copies").iterdir())
+        return sorted(p.name for p in (self.store / "saved").iterdir())
 
-    def same(self, want, but=OWNER):
+    def info(self, name):
+        return json.loads((self.store / "saved" / name / "info.json").read_text())
+
+    def in_copy(self, rel, copy=None, part="files"):
+        return self.store / "saved" / (copy or self.log()[-1]["copy"]) / part / rel
+
+    def same(self, want, but=()):
         got = self.picture()
         self.assertEqual([], sorted(p for p in set(want) | set(got) if want.get(p) != got.get(p) and p not in but))
+
+    def left(self):
+        return {path.removeprefix("~/"): why for path, why in self.log()[-1]["left_alone"].items()}
+
+    def link_away(self, path):
+        """Put a link to a folder of the owner's where a folder is, with files of the same names in it. Returns a check that nothing there changed."""
+        mine = self.home / "mine"
+        path.rename(self.home / "was")
+        for name in ("policy", "a.service", "file", "dir/file", "chezmoistate.boltdb", "systemd/user/a.service", "gh-wrapper/policy"):
+            write(mine / name, "mine\n")
+        path.symlink_to(mine)
+
+        def look():
+            return {str(p.relative_to(mine)): (p.lstat().st_mtime_ns, p.lstat().st_mode) for p in mine.rglob("*")}
+        before = look()
+        return lambda: self.assertEqual((before, True), (look(), path.is_symlink()))
 
     # --- back and forward -----------------------------------------------------------------------------------------------------------------------
 
     def test_undo_then_forward_puts_every_path_back_with_no_network(self):
-        said = self.ok(real=True)
-        self.same(self.one)
-        self.assertRegex(said, r"\d+ files compared, \d+ changed, 0 mismatched, 1 left alone")
-        self.ok("--forward", real=True)
-        self.same(self.two, but=())
+        said = self.ok()
+        self.same(self.one, but=STAYS)
+        self.assertEqual(set(STAYS), set(self.left()))
+        self.forward()
+        self.same(self.two)
         undone, forward = self.log()[-2:]
-        self.assertEqual(("undo", "restored", self.v2, self.v1), (undone["action"], undone["outcome"], undone["left"], undone["restored"]))
-        self.assertEqual(("forward", "restored", self.v1, self.v2), (forward["action"], forward["outcome"], forward["left"], forward["restored"]))
+        self.assertEqual(("undo", "restored", self.v2, self.v1, self.v1), tuple(undone[key] for key in ("action", "outcome", "left", "target", "restored")))
+        self.assertEqual(("undo", "restored", self.v1, self.v2, self.v2), tuple(forward[key] for key in ("action", "outcome", "left", "target", "restored")))
         for row in (undone, forward):
             self.assertGreater(row["compared"], row["changed"])
             self.assertEqual((0, row["changed"]), (row["mismatched"], len(row["paths"])))
             for path in ("~/.changed", "~/.cursor/mcp.json", "~/.claude.json", "~/.claude/skills/two", "~/.t3/userdata/settings.json"):
                 self.assertIn(path, row["paths"])
+        for path in undone["paths"]:   # each changed path is on the screen too, not only in the log
+            self.assertRegex(said, r"(?m)^  (put back|moved out): %s$" % path.replace(".", r"\."))
+        self.assertIn("  moved out: ~/.new/dir/file\n", said)
+        self.assertEqual("two\n", self.in_copy(".new/dir/file", undone["copy"], "moved").read_text())
+        self.assertFalse((self.work / "calls").exists(), "it called a program that needs the network or an AI")
 
-    def test_the_agent_guards_an_undo_changes_are_named_and_forward_puts_the_newer_ones_back(self):
-        shown = ["~/" + path for path in GUARDS]
-        for args, want in (((), self.one), (("--forward",), self.two)):
-            said = self.ok(*args)
-            line = next(line for line in said.splitlines() if "agent guards" in line)
-            self.assertEqual(shown, line.split(": ")[1].split(", "))
-            self.assertEqual(shown, self.log()[-1]["guards"])
-            self.assertEqual([want[path] for path in GUARDS], [self.picture()[path] for path in GUARDS])
-
-    def test_two_steps_back_and_two_forward_and_a_named_version(self):
-        self.third()
+    def test_two_steps_back_and_a_named_version(self):
+        three = self.third()
         self.apply()
-        three = self.picture()
+        at_three = self.picture()
         self.ok()
-        self.same(self.two, but=())
+        newest = self.log()[-1]["copy"]
+        self.same(self.two)
+        self.assertTrue(self.stop.exists())
         self.ok()
-        self.same(self.one)
-        self.assertEqual("no-copy", self.fails())
-        self.ok("--forward")
-        self.same(self.two, but=())
+        self.same(self.one, but=STAYS)
+        self.assertIn("no older version that finished installing is saved", self.refused("no-copy"))
+        self.ok("--to", self.v2[:10])
+        self.same(self.two)
         self.assertTrue(self.stop.exists(), "a newer version is still ahead")
-        self.ok("--forward")
-        self.same(three, but=())
+        self.ok("--to", newest)
+        self.same(at_three)
         self.assertFalse(self.stop.exists())
-        self.ok("--to", self.v1[:10])
-        self.same(self.one)
-        self.ok("--forward")
-        self.same(three, but=())
-        self.assertEqual("nothing-ahead", self.fails("--forward"))
-        self.assertIn("Version one", self.ok("--list"))
-        for want in (self.two, self.one):   # the jump and the way back lose no step
-            self.ok()
-            self.same(want, but=() if want is self.two else OWNER)
-
-    def fails(self, *args, code=1, **options):
-        """A refused run changes nothing outside the store and is logged. Returns its outcome."""
-        before = self.picture()
-        done = self.undo(*args, **options)
-        self.assertEqual(code, done.returncode, done.stdout + done.stderr)
-        self.assertEqual(before, self.picture())
-        self.assertEqual(code, self.log()[-1]["exit"])
-        return self.log()[-1]["outcome"]
+        self.assertEqual(three, self.record()["version"])
+        self.ok()   # and plain undo still goes one step from here
+        self.same(self.two)
+        self.ok()
+        self.forward()   # to the copy that the undo of version two made: a later one than the copy of version three that the undo before it made
+        self.same(self.two)
+        self.ok()
+        self.same(self.one, but=STAYS)
 
     def test_the_setup_installs_again_after_an_undo(self):
         """chezmoi's own state went back too: a plain apply finds the new version pending and runs its setup script again."""
         self.ok()
         self.stop.unlink()
         self.apply()
-        self.same(self.two, but=())
-        self.assertEqual(self.v2, self.state()["installed"]["version"])
+        self.same(self.two)
+        self.assertEqual((self.v2, True), (self.record()["version"], self.record()["finished"]))
         self.ok()
-        self.same(self.one)
+        self.same(self.one, but=STAYS)
 
     def test_a_dry_run_changes_nothing_and_says_what_it_would(self):
-        before, state = self.picture(), self.state()
+        before = self.picture(), self.record(), self.copies()
         said = self.ok("--dry-run")
-        self.assertIn("would put back ~/.dropped", said)
-        self.assertIn("would remove ~/.new/dir/file", said)
-        self.assertEqual((before, state, False), (self.picture(), self.state(), self.stop.exists()))
+        self.assertIn("  put back: ~/.dropped\n", said)
+        self.assertIn("  moved out: ~/.new/dir/file\n", said)
+        self.assertIn("would be changed", said)
+        self.assertEqual((*before, False), (self.picture(), self.record(), self.copies(), self.stop.exists()))
         self.assertEqual(("dry-run", True), (self.log()[-1]["outcome"], self.log()[-1]["dry_run"]))
-
-    # --- the owner's own data -------------------------------------------------------------------------------------------------------------------
-
-    def test_a_token_changed_since_the_install_is_named_and_kept_and_never_shown(self):
-        made_up = "made-up-token-7f3a"
-        write(self.home / ".settings", made_up + "\n")
-        done = self.undo()
-        self.assertEqual(0, done.returncode, done.stderr)
-        self.same(self.one)
-        line = next(line for line in done.stdout.splitlines() if line.startswith("  ~/.settings: "))
-        self.assertEqual(made_up + "\n", Path(line.split(": ")[1]).read_text())
-        self.assertIn("your own later changes are in the copy", done.stdout)
-        self.assertEqual(["~/.settings"], self.log()[-1]["edited"])
-        self.assertNotIn(made_up, done.stdout + done.stderr + (self.store / "log.jsonl").read_text())
-        self.ok("--forward")
-        self.assertEqual(made_up + "\n", (self.home / ".settings").read_text())
-
-    def test_what_no_setup_file_names_is_not_touched(self):
-        """T3's database, a T3 settings file that is the same, a skill link of the owner's, and the rest of Claude's own file."""
-        settings = self.home / ".t3/userdata/client-settings.json"
-        os.symlink("/somewhere/mine", self.home / ".claude/skills/mine")
-        claude = json.loads((self.home / ".claude.json").read_text())
-        (self.home / ".claude.json").write_text(json.dumps({**claude, "sessions": 2}))
-        kept = [(p, p.stat().st_ino) for p in (settings, self.home / ".t3/userdata/state.sqlite")]
-        self.ok()
-        self.assertEqual(kept, [(p, p.stat().st_ino) for p, _ in kept])
-        self.assertEqual("/somewhere/mine", os.readlink(self.home / ".claude/skills/mine"))
-        after = json.loads((self.home / ".claude.json").read_text())
-        self.assertEqual((2, "one"), (after["sessions"], after["mcpServers"]["memory"]["url"]))
-
-    def test_a_session_that_writes_claudes_file_during_an_undo_keeps_its_data(self):
-        """The stop file is a pipe here: the undo reads it after it has looked at every file and before it writes one, and waits there until the session has written."""
-        claude = self.home / ".claude.json"
-        for servers in ("two", "one"):
-            with self.subTest(servers):
-                self.setUp()
-                text = json.dumps({"sessions": 7, "mcpServers": {"memory": {"url": servers}}})
-
-                self.stop.parent.mkdir(parents=True, exist_ok=True)
-                os.mkfifo(self.stop)
-
-                def session():
-                    with open(self.stop, "w") as pipe:   # opens when the undo does
-                        claude.write_text(text)
-                        pipe.write("the owner's\n")
-
-                other = threading.Thread(target=session, daemon=True)
-                other.start()
-                self.ok(real=True)
-                other.join(10)
-                self.assertFalse(other.is_alive())
-                after = json.loads(claude.read_text())
-                self.assertEqual((7, "one"), (after["sessions"], after["mcpServers"]["memory"]["url"]))
-                if servers == "one":
-                    self.assertEqual(text, claude.read_text(), "the list was right already, so the file is not written")
-
-    def test_a_create_file_stays_the_owners_when_a_version_drops_it_or_makes_it_a_normal_one(self):
-        write(self.home / ".owner", "mine\n")
-        (self.src / "create_dot_owner").rename(self.src / "dot_owner")
-        (self.src / "create_dot_owner2").unlink()
-        self.third()
-        self.apply()
-        self.assertNotEqual("mine\n", (self.home / ".owner").read_text())   # the new version manages it, so its apply replaced it
-        managed = (self.home / ".owner").read_text()
-        write(self.home / ".owner2", "mine too\n")
-        self.ok()
-        self.assertEqual(("mine\n", "mine too\n"), tuple((self.home / name).read_text() for name in (".owner", ".owner2")))
-        self.assertEqual(["~/.owner2"], list(self.log()[-1]["left_alone"]))
-        write(self.home / ".owner2", "mine, later\n")
-        self.ok("--forward")
-        self.assertEqual((managed, "mine, later\n"), tuple((self.home / name).read_text() for name in (".owner", ".owner2")))
-
-    def test_authorized_keys_that_differ_are_left_alone_and_counted_apart(self):
-        for name, keys in (("a key added since", "key-one\nkey-new\n"), ("a key removed since", "key-two\n")):
-            with self.subTest(name):
-                self.setUp()
-                write(self.home / KEYS, keys)
-                (self.home / ".dropped").mkdir()   # and a real mismatch beside it, which the exception must not hide
-                write(self.home / ".dropped/in-the-way", "x")
-                done = self.undo()
-                row = self.log()[-1]
-                self.assertEqual((1, "mismatched", 1), (done.returncode, row["outcome"], row["mismatched"]))
-                self.assertIn("~/.dropped", done.stderr)
-                self.assertRegex(done.stdout, r"1 mismatched, 2 left alone")   # the keys and the create_ file
-                self.assertIn("  left alone: ~/%s: it differs" % KEYS, done.stdout)
-                self.assertIn("~/" + KEYS, row["left_alone"])
-                self.assertNotIn("~/" + KEYS, row["paths"])
-                self.assertEqual(keys, (self.home / KEYS).read_text())
-
-    def test_authorized_keys_that_are_missing_are_put_back_and_the_same_ones_are_compared(self):
-        self.ok("--dry-run")
-        compared = self.log()[-1]["compared"]
-        (self.home / KEYS).unlink()
-        self.ok()
-        self.same(self.one)
-        row = self.log()[-1]
-        self.assertIn("~/" + KEYS, row["paths"])
-        self.assertEqual((compared, ["~/.owner2"]), (row["compared"], list(row["left_alone"])))
-
-    def test_a_file_the_owner_made_where_a_setup_script_could_write_stays(self):
-        """Neither install wrote .gitconfig, and the owner took over a skill link. A later install, or the same one again, does not make them the setup's."""
-        for later in (False, "again", True):
-            with self.subTest(later=later):
-                self.setUp()
-                write(self.home / ".gitconfig", "mine\n")
-                write(self.home / ".local/state/pi-mcp-lazy/mine", "mine\n")
-                (self.home / ".claude/skills/two").unlink()
-                os.symlink("/somewhere/mine", self.home / ".claude/skills/two")
-                if later == "again":
-                    self.save("--applied")
-                elif later:
-                    self.third()
-                    self.apply()
-                    self.ok()
-                    self.assertEqual("two\n", (self.home / ".changed").read_text())
-                self.ok()
-                self.assertEqual("one\n", (self.home / ".changed").read_text())
-                self.assertEqual(("mine\n", "mine\n", "/somewhere/mine"), ((self.home / ".gitconfig").read_text(), (self.home / ".local/state/pi-mcp-lazy/mine").read_text(),
-                                                                         os.readlink(self.home / ".claude/skills/two")))
-                self.assertLessEqual({"~/.gitconfig", "~/.local/state/pi-mcp-lazy/mine", "~/.claude/skills/two"}, set(self.log()[-1]["left_alone"]))
-
-    def test_what_is_behind_a_link_that_replaced_a_folder_is_never_touched(self):
-        """A new folder (.new/dir), one both versions have (systemd's), and one no version tracks (gh-wrapper's), each moved away and linked to the owner's own. The links stay."""
-        self.third()
-        self.apply()
-        mine = self.home / "personal"
-        for folder, name in ((".new/dir", "file"), (".config/systemd/user", "a.service"), (".config/gh-wrapper", "policy")):
-            (self.home / folder).rename(self.home / ("moved-" + name))
-            write(mine / name, "mine\n")
-            os.symlink(mine, self.home / folder)
-        for args in ((), (), ("--forward",), ("--forward",)):
-            self.ok(*args)
-            self.assertEqual(["mine\n"] * 3, [(mine / name).read_text() for name in ("file", "a.service", "policy")])
-            self.assertEqual([str(mine)] * 3, [os.readlink(self.home / folder) for folder in (".new/dir", ".config/systemd/user", ".config/gh-wrapper")])
-            for path in (".new/dir/file", ".config/systemd/user/a.service", ".config/gh-wrapper/policy"):
-                self.assertIn("~/" + path, self.log()[-1]["left_alone"])
-
-    def test_nothing_a_link_leads_to_is_touched_whoever_made_it_and_whenever(self):
-        """A link at a folder, a folder further up, a file, and Claude's and chezmoi's own files, there before the last install or made after it."""
-        state = str(self.work / "cfg/chezmoistate.boltdb")
-        for place, named in ((".config/gh-wrapper", "~/.config/gh-wrapper/policy"), (".local/share/agent-harness/generated", None), (".config", "~/.config/gh-wrapper/policy"), (".changed", None),
-                             (".claude.json", "~/.claude.json"), (state, state), (str(self.work / "cfg"), state)):
-            for installed in (False, True):
-                with self.subTest(place=place, installed=installed):
-                    self.setUp()
-                    link, mine = self.home / place, self.home / "mine"
-                    link.rename(mine)
-                    link.symlink_to(mine)
-                    if installed:
-                        self.third(SETUP.replace("VERSION", "three"))
-                        self.apply()
-                    there = {path: path.read_bytes() for path in (mine, *mine.rglob("*")) if path.is_file()}
-                    for args in ((), ("--forward",)):
-                        self.ok(*args)
-                        self.assertEqual(there, {path: path.read_bytes() for path in (mine, *mine.rglob("*")) if path.is_file()})
-                        if place != ".config" or not installed:   # that install made it a real folder again, so the undo gives the link back
-                            self.assertEqual(bool(named), named in self.log()[-1]["left_alone"])
-                    self.assertEqual("three\n" if installed else "two\n", (self.home / ".changed").read_text())
-
-    def test_a_file_with_a_name_like_a_temporary_one_stays(self):
-        names = ["..changed.dotfiles-undo", ".dotfiles-undo-mine"]
-        for name in names:
-            write(self.home / name, "mine\n")
-        self.ok()
-        self.assertEqual(sorted(names), sorted(str(path.relative_to(self.home)) for path in self.home.rglob("*dotfiles-undo*") if ".local" not in path.parts and "blobs" not in path.parts))
-        self.assertEqual(["mine\n"] * 2, [(self.home / name).read_text() for name in names])
-
-    # --- damaged ------------------------------------------------------------------------------------------------------------------------------
-
-    def damage(self, path):
-        blob = self.store / "blobs" / hashlib.sha256(path.read_bytes()).hexdigest()
-        self.assertTrue(blob.exists())
-        blob.write_bytes(b"broken")
-
-    def test_saved_content_that_is_damaged_is_saved_again_while_the_good_file_is_there(self):
-        self.damage(self.home / ".changed")
-        self.ok()
-        self.ok("--forward")
-        self.same(self.two, but=())
-
-    def test_saved_content_that_is_damaged_stops_the_undo_before_it_changes_anything(self):
-        blob = self.store / "blobs" / hashlib.sha256(b'{"server": "one"}\n').hexdigest()   # no other file has this content
-        for damage in (lambda: blob.write_bytes(b"broken"), blob.unlink):
-            damage()
-            for args in (("--dry-run",), ()):
-                self.assertEqual("damaged", self.fails(*args))
-                self.assertIn("~/.cursor/mcp.json", self.log()[-1]["reason"])
-        copy = self.store / "copies" / self.copies()[0]
-        copy.write_text(copy.read_text()[:50])
-        self.assertEqual("damaged", self.fails())
-
-    def test_a_settings_file_that_cannot_be_read_is_named(self):
-        write(self.home / ".claude.json", "{oops")
-        done, row = self.undo(), self.log()[-1]
-        self.assertEqual((1, "unreadable", "two\n"), (done.returncode, row["outcome"], (self.home / ".changed").read_text()))
-        self.assertIn("/.claude.json is not valid JSON", row["reason"])
-        self.assertEqual((None, self.v1), (row["restored"], row["target"]))
-
-    # --- interrupted, blocked, held -----------------------------------------------------------------------------------------------------------
-
-    def killed(self):
-        """An undo killed after its writes and before its read-back, with one file taken back to the new version as if it had not been reached."""
-        kill = self.bin / "systemctl"
-        text = kill.read_text()
-        kill.write_text("#!/bin/sh\nkill -9 $PPID\n")
-        self.assertEqual(-9, self.undo(real=True).returncode)
-        kill.write_text(text)
-        write(self.home / ".changed", "two\n")
-        self.assertTrue(self.state()["unfinished"])
-
-    def test_a_killed_undo_is_finished_by_the_same_command_and_forward_still_works(self):
-        self.killed()
-        self.assertNotEqual(0, self.run_undo("save").returncode)   # half a version is not saved as a whole one
-        self.assertEqual("unfinished", self.log()[-1]["outcome"])
-        write(self.home / ".changed", "written while it was stopped\n")
-        self.ok()
-        self.same(self.one)
-        kept = json.loads((self.store / "copies" / self.copies()[-1]).read_text())["paths"][".changed"]
-        self.assertEqual("written while it was stopped\n", (self.store / "blobs" / kept[-1]).read_text())
-        self.ok("--forward")
-        self.same(self.two, but=())
-
-    def test_a_killed_undo_can_be_turned_round(self):
-        self.killed()
-        self.ok("--forward")
-        self.same(self.two, but=())
-        self.assertFalse(self.stop.exists())
-        self.ok()
-        self.same(self.one)
-
-    def test_a_file_that_cannot_be_put_back_is_named_and_the_same_command_finishes_it(self):
-        write(self.home / ".dropped/in-the-way", "x")
-        done = self.undo()
-        self.assertEqual(1, done.returncode)
-        self.assertIn("1 files are not back:\n  ~/.dropped\n", done.stderr)
-        row = self.log()[-1]
-        self.assertEqual(("mismatched", 1, len(row["paths"])), (row["outcome"], row["mismatched"], row["changed"]))
-        self.assertIn("~/.changed", row["paths"])
-        self.assertNotIn("~/.dropped", row["paths"])   # it is not back, so the log does not say it was changed
-        shutil.rmtree(self.home / ".dropped")
-        self.ok()
-        self.same(self.one)
-
-    def test_a_new_folder_with_the_owners_file_in_it_stays(self):
-        write(self.home / ".new/dir/mine", "x")
-        self.ok()
-        self.assertTrue((self.home / ".new/dir/mine").exists())
-        self.assertIn("~/.new/dir", self.log()[-1]["left_alone"])
-        self.assertFalse((self.home / ".new/dir/file").exists())
-
-    def test_a_new_folder_that_cannot_be_removed_is_a_file_not_back(self):
-        """Only a folder that is not empty is left as the owner's. Any other error is a path that is not restored."""
-        (self.home / ".new").chmod(0o555)   # nothing can be taken out of it
-        done = self.undo()
-        row = self.log()[-1]
-        self.assertEqual((1, "mismatched", 2), (done.returncode, row["outcome"], row["mismatched"]))
-        self.assertIn("2 files are not back:\n  ~/.new\n  ~/.new/dir\n", done.stderr)   # the folder above it holds only what the setup wrote
-        self.assertEqual(["~/.owner2"], list(row["left_alone"]))
-        (self.home / ".new").chmod(0o755)
-        self.ok()
-        self.same(self.one)
-
-    def test_it_waits_for_no_chezmoi_run_and_changes_nothing_during_one(self):
-        with open(self.work / "cfg/chezmoistate.boltdb", "rb") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-            self.assertEqual("busy", self.fails())
-
-    def test_the_stop_file_of_someone_else_stays(self):
-        write(self.stop, "held by the owner\n")
-        self.ok()
-        self.ok("--forward")
-        self.assertEqual("held by the owner\n", self.stop.read_text())
-
-    # --- T3 -----------------------------------------------------------------------------------------------------------------------------------
-
-    def test_open_t3_runs_are_listed_and_never_hold_an_undo(self):
-        write(self.bin / "t3", T3)
-        said = self.ok()
-        self.same(self.one)
-        self.assertIn("  land  running  r1\n  change  paused  r2\n", said)
-        self.assertIn("a step can fail", said)
-        self.assertEqual(["r1", "r2"], [run["runId"] for run in self.log()[-1]["open_runs"]])
-
-    def test_a_t3_that_is_down_slow_or_missing_is_said_and_never_holds_an_undo(self):
-        cases = (("down", "#!/bin/sh\nexit 1\n", {}), ("slow", "#!/bin/sh\nexec sleep 60\n", {"DOTFILES_UNDO_T3_TIMEOUT": "0.2"}),
-                 ("wrong", "#!/bin/sh\necho '{}'\necho x\n", {}), ("missing", None, {"PATH": str(self.dead)}))
-        for name, text, env in cases:
-            with self.subTest(name):
-                self.setUp()
-                if text:
-                    write(self.bin / "t3", text)
-                self.assertIn("Could not check for open T3 workflow runs", self.ok(**env))
-                self.same(self.one)
-                self.assertTrue(self.log()[-1]["open_runs_problem"])
-
-    # --- what is saved, and when ----------------------------------------------------------------------------------------------------------------
-
-    def test_a_version_is_saved_once_however_often_it_is_applied(self):
-        copies = self.copies()
-        write(self.home / ".changed", "a half-applied version\n")
-        self.apply()
-        self.assertEqual("unchanged", self.save("--from", self.v2)["outcome"])
-        self.assertEqual(copies, self.copies())
-        self.ok()
-        self.same(self.one)
-
-    def test_an_update_run_by_hand_can_be_undone(self):
-        """dotfiles-update writes the files before any script runs, so the old version is taken from what its own install left, not from the disk."""
-        write(self.home / ".cursor/mcp.json", "the owner's own later change\n")   # a script writes this one, and has not run when the copy is made
-        three = self.third(SETUP.replace("VERSION", "three"))
-        self.update_by_hand()
-        self.assertEqual("three\n", (self.home / ".changed").read_text())
-        self.assertEqual((three, True), (self.state()["installed"]["version"], self.state()["installed"]["finished"]))
-        self.ok()
-        self.same(self.two, but=(".cursor/mcp.json",))
-        self.assertEqual("the owner's own later change\n", (self.home / ".cursor/mcp.json").read_text())
-        self.ok()
-        self.same(self.one)
-
-    def test_an_update_by_hand_that_stopped_part_way_is_named_and_the_installed_version_can_be_asked_for(self):
-        """dotfiles-update holds back a file the owner edited, writes the others and runs no script, so nothing was saved."""
-        real = {"PATH": self.env["PATH"]}
-        write(self.home / ".claude/settings.json", "edited\n")
-        for name in ("dot_claude/settings.json", "dot_newer/file"):
-            write(self.src / name, "three\n")
-        three = self.third()
-        self.ok("--dry-run", **real)
-        self.assertEqual(self.v1, self.log()[-1]["target"])   # the checkout has only moved
-        self.update_by_hand(code=3)
-        half, copies = self.picture(), self.copies()
-        for args in (("--dry-run",), ()):
-            self.assertEqual("half-written", self.fails(*args, **real))
-            self.assertIn("files of %s are here, but %s is the version installed last" % (three[:12], self.v2[:12]), self.log()[-1]["reason"])
-            self.assertIn("dotfiles-undo --to " + self.v2[:12], self.log()[-1]["reason"])
-        self.ok("--to", self.v2[:12], "--dry-run", **real)
-        self.assertEqual((half, copies), (self.picture(), self.copies()))
-        self.ok("--to", self.v2[:12], **real)
-        self.same(self.two, but=())
-        self.ok("--forward", **real)
-        self.same(half, but=())
-        self.ok(**real)
-        self.same(self.two, but=())
-
-    def test_a_save_after_an_update_by_hand_that_stopped_part_way_keeps_the_installed_version_and_the_owners_edit(self):
-        """The part-way version changed a file, a mode and a link, made a folder, and removed a file and a folder with one in it."""
-        for name in ("dot_old/sub/file", "dot_gone"):
-            write(self.src / name, "three\n")
-        three = self.third()
-        self.apply()
-        write(self.home / ".claude/settings.json", "the owner's edit\n")
-        installed, chezmoi = self.picture(), self.state()["as_installed"][self.state()["db"]]
-        shutil.rmtree(self.src / "dot_old")
-        (self.src / "dot_gone").unlink()
-        (self.src / "private_executable_dot_mode").rename(self.src / "dot_mode")
-        write(self.src / ".chezmoiremove", ".dropped\n.old\n.gone\n")
-        for name in ("dot_claude/settings.json", "dot_changed", "symlink_dot_link", "dot_newer/file"):
-            write(self.src / name, "four\n")
-        self.commit("Version four")
-        self.update_by_hand(code=3)
-        self.assertEqual("the owner's edit\n", (self.home / ".claude/settings.json").read_text())
-        write(self.src / "dot_changed", "five\n")
-        self.commit("Version five")
-        self.apply()
-        five = self.picture()
-        self.ok()
-        self.assertEqual(three, self.log()[-1]["restored"])
-        self.same(installed, but=())
-        self.assertEqual(chezmoi, self.state()["as_installed"][self.state()["db"]])
-        self.ok("--forward")
-        self.same(five, but=())
-
-    # --- which version is good ----------------------------------------------------------------------------------------------------------------
-
-    def test_a_version_whose_setup_script_failed_is_gone_past(self):
-        for by_hand in (False, True):
-            with self.subTest(by_hand=by_hand):
-                self.setUp()
-                bad = self.third(SETUP.replace("VERSION", "three") + "exit 1\n")
-                if by_hand:
-                    self.assertEqual(1, self.update_by_hand(code=1))
-                else:
-                    self.apply(code=1)
-                self.assertIn("(its install did not finish)", self.ok("--list").splitlines()[0])
-                self.ok("--dry-run")
-                self.assertEqual(self.v2, self.log()[-1]["target"])
-                write(self.src / "dot_changed", "four\n")
-                write(self.src / "run_onchange_after_20_setup.sh", SETUP.replace("VERSION", "four"))
-                self.commit("Version four")
-                self.apply()
-                said = self.ok()
-                self.same(self.two, but=())
-                self.assertIn("This goes past %s Version three: its install did not finish." % bad[:12], said)
-                self.ok("--forward")
-                self.assertEqual("four\n", (self.home / ".changed").read_text())
-                self.ok("--to", bad[:12])
-                self.assertEqual("three\n", (self.home / ".changed").read_text())
-                self.assertIs(self.state()["installed"]["finished"], False)
-                self.ok()
-                self.same(self.two, but=())
-
-    def test_a_failed_version_that_was_installed_over_by_hand_has_no_copy(self):
-        """Its files were gone before anything could be saved; a copy under its name would hold the newer version's."""
-        bad = self.third(SETUP.replace("VERSION", "three") + "exit 1\n")
-        self.update_by_hand(code=1)
-        write(self.src / "dot_changed", "four\n")
-        write(self.src / "run_onchange_after_20_setup.sh", SETUP.replace("VERSION", "four"))
-        self.commit("Version four")
-        self.update_by_hand()
-        self.assertEqual("no-copy", self.fails("--to", bad[:12]))
-        self.ok()
-        self.same(self.two, but=())
-
-    def test_with_no_finished_version_it_says_so_and_names_the_way(self):
-        for folder in (self.home, self.work / "cfg"):
-            shutil.rmtree(folder)
-        write(self.work / "cfg/chezmoi.yaml", "data:\n  profile: personal\n")
-        self.home.mkdir()
-        bad = self.third("#!/bin/sh\nexit 1\n")
-        self.apply(code=1)
-        write(self.src / "dot_changed", "four\n")
-        write(self.src / "run_onchange_after_20_setup.sh", SETUP.replace("VERSION", "four"))
-        self.commit("Version four")
-        self.apply()
-        self.assertEqual("none-finished", self.fails())
-        self.assertIn("`dotfiles-undo --to %s`" % bad[:12], self.log()[-1]["reason"])
-        self.ok("--to", bad[:12])
-        self.assertEqual("three\n", (self.home / ".changed").read_text())
-
-    def test_the_script_that_says_an_install_finished_is_the_last_and_trusts_no_keep_going(self):
-        names = [re.sub(r"^run_(once_|onchange_)?after_", "", path.name.removesuffix(".tmpl")) for path in ROOT.glob("run_*after_*")]
-        self.assertEqual("99_undo_installed.sh", max(names))
-        self.third("#!/bin/sh\nexit 1\n")
-        self.apply("--keep-going", code=1)
-        self.assertIs(self.state()["installed"]["finished"], False)
-
-    def update_by_hand(self, code=0):
-        done = subprocess.run([sys.executable, str(UPDATE), "--no-pull"], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=self.env, timeout=120)
-        self.assertEqual(code, done.returncode, done.stdout + done.stderr)
-        return done.returncode
-
-    def test_an_update_by_hand_after_an_undo_can_be_undone(self):
-        self.ok()
-        self.update_by_hand()
-        self.same(self.two)
-        self.ok()
-        self.same(self.one)
 
     def test_the_first_install_on_a_new_machine_is_not_something_to_undo(self):
         for folder in (self.home, self.work / "cfg"):
             shutil.rmtree(folder)
         write(self.work / "cfg/chezmoi.yaml", "data:\n  profile: personal\n")
         self.home.mkdir()
+        self.assertEqual(1, self.undo().returncode)
+        self.assertIn("nothing has been saved yet", self.log()[-1]["reason"])
         self.apply()
-        self.assertEqual((["nothing-to-keep", "recorded"], []), ([row["outcome"] for row in self.log()], self.copies()))
-        self.assertEqual("no-copy", self.fails())
+        first = self.picture()
+        self.refused("no-copy")
         self.third()
         self.apply()
         self.ok()
-        self.assertEqual(("two\n", self.v2), ((self.home / ".changed").read_text(), self.log()[-1]["restored"]))
+        self.same(first)
 
-    def test_the_first_save_names_the_version_the_apply_came_from(self):
-        for came_from, label in ((self.v1, self.v1), (self.v2, "unknown")):   # at v2 already: which version the files are is not known
-            shutil.rmtree(self.store)
-            self.assertEqual("saved", self.save("--from", came_from)["outcome"])
-            self.assertEqual(label, json.loads((self.store / "copies" / self.copies()[-1]).read_text())["version"])
+    def test_the_first_copy_is_never_taken_as_finished(self):
+        """The record is gone, or the command was just brought: nothing says that what is in place finished installing."""
+        (self.store / "installed.json").unlink()
+        self.save("--from", self.v2)
+        info = self.info(self.copies()[-1])
+        self.assertEqual((self.v2, False), (info["version"], info["finished"]))
 
-    def test_a_failed_save_is_loud_and_does_not_stop_a_plain_apply(self):
-        self.third()
-        shutil.rmtree(self.store)
-        write(self.store, "not a folder")
-        said = self.apply()
-        self.assertIn("[save_undo_copy] ERROR: no copy", said)
-        self.assertIn("[undo_installed] ERROR: this version was not marked", said)
-        self.assertEqual("three\n", (self.home / ".changed").read_text())
-
-    def test_old_saves_are_pruned_and_the_newest_the_recent_and_the_ones_an_undo_made_stay(self):
+    def test_the_command_in_a_copy_works_when_the_installed_one_is_gone(self):
         self.ok()
-        self.ok("--forward")
-        kept = set(self.copies())
-        first = json.loads((self.store / "copies" / min(kept)).read_text())
-        lone = hashlib.sha256(b"only in an old save").hexdigest()
-        (self.store / "blobs" / lone).write_bytes(b"only in an old save")
-        for day in range(1, 13):
-            write(self.store / "copies" / ("202001%02dT000000.000000Z.json" % day), json.dumps(
-                {**first, "why": "undo" if day == 2 else "save", "paths": {".x": ["file", 384, lone]} if day == 1 else first["paths"]}))
-        self.third()
+        copy = self.log()[-1]["copy"]
+        (self.home / ".local/bin/dotfiles-undo").unlink()
+        done = subprocess.run([sys.executable, str(self.in_copy(".local/bin/dotfiles-undo", copy)), "--to", copy], env=self.env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(0, done.returncode, done.stderr)
+        self.same(self.two)
+
+    # --- which version it goes to -----------------------------------------------------------------------------------------------------------------
+
+    def test_a_failed_install_is_not_undone_by_guess_and_a_later_undo_goes_past_it(self):
+        self.failed_install()
+        said = self.refused("unfinished")
+        self.assertIn("the last install or undo did not finish", said)
+        self.assertIn(self.v2[:12] + "  Version two\n", said)
+        self.ok("--to", self.v2[:12])
+        self.same(self.two, but=[GENERATED + "three.json"])
+        self.assertEqual({GENERATED + "three.json"}, set(self.left()))
+        self.stop.unlink()
+        self.apply(code=1)
+        self.fourth()
         self.apply()
-        left = self.copies()
-        self.assertTrue(kept | {"20200102T000000.000000Z.json"} <= set(left))   # the old one an undo made is not among the newest 10
-        self.assertEqual(11, len(left))
-        self.assertFalse((self.store / "blobs" / lone).exists())
-        self.assertIn(("prune", 5), [(row["action"], row.get("copies")) for row in self.log()])
-        yesterday = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)).strftime("%Y%m%d")
-        recent = {"%sT0000%02d.000000Z.json" % (yesterday, second) for second in range(12)}
-        for name in recent:
-            write(self.store / "copies" / name, json.dumps(first))
-        write(self.src / "dot_changed", "four\n")
-        self.commit("Version four")
-        self.apply()
-        self.assertTrue(recent <= set(self.copies()))
-        self.ok()
-        self.ok()
-        self.same(self.two, but=())
+        said = self.ok()
+        self.assertIn("passed over", said)
+        self.same(self.two, but=[GENERATED + "three.json"])
 
-    def test_clean_up_keeps_what_the_next_undo_and_a_forward_need(self):
-        yesterday = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)).strftime("%Y%m%d")
-        for undone in (False, True):
-            with self.subTest(undone=undone):
+    def test_a_half_done_update_by_hand_is_refused_and_every_file_can_come_back(self):
+        (self.src / "dot_mode2").write_text("x\n")
+        (self.src / ".chezmoiremove").write_text(".dropped\n.mode2\n.tool\n")   # the half that ran took a file away as well
+        (self.src / "dot_mode2").unlink()
+        (self.src / "executable_dot_tool").unlink()
+        before = self.held_update()
+        self.assertFalse((self.home / ".tool").exists())
+        self.assertIn("did not finish", self.refused("unfinished"))
+        self.ok("--to", self.v2[:12])
+        self.same(before)
+
+    def test_a_version_installed_over_a_half_done_one_never_gives_a_mix(self):
+        before = self.held_update()
+        self.fourth()
+        self.apply()
+        half = self.info(self.copies()[-1])
+        self.assertEqual(("Version three", False), (half["subject"], half["finished"]))
+        self.ok()
+        self.same(before)
+        self.assertEqual(self.v2, self.log()[-1]["restored"])
+
+    def test_every_way_to_install_by_hand_that_runs_the_scripts_keeps_a_copy_first(self):
+        for name, install in (("dotfiles-update", self.update), ("chezmoi apply", self.apply), ("chezmoi init", lambda: self.apply("--init"))):
+            with self.subTest(name):
                 self.setUp()
                 self.third()
-                self.apply()
-                three, saves = self.picture(), self.copies()
-                if undone:   # and the source taken back to the version the undo put back, so an apply there keeps the way forward
-                    self.ok("--to", self.v1)
-                    subprocess.run(["git", "-C", str(self.src), "checkout", "-q", self.v1], check=True)
-                for day, save in enumerate(saves, 1):
-                    old = "2020010%dT000000.000000Z" % day
-                    text = (self.store / "copies" / save).read_text()
-                    (self.store / "copies" / save).rename(self.store / "copies" / (old + ".json"))
-                    write(self.store / "state.json", (self.store / "state.json").read_text().replace(save[:-5], old))
-                for second in range(12):   # so that it is not among the newest 10 copies
-                    write(self.store / "copies" / ("%sT0000%02d.000000Z.json" % (yesterday, second)), text)
-                self.save("--applied")
-                if undone:
-                    self.ok("--forward")
-                    self.same(three, but=())
+                count = len(self.copies())
+                install()
+                self.assertEqual((count + 1, "three\n"), (len(self.copies()), (self.home / ".changed").read_text()))
+                self.assertTrue(self.record()["finished"])
                 self.ok()
-                self.same(self.two, but=())
-                self.ok()
-                self.same(self.one)
+                self.same(self.two)
 
-    def test_clean_up_keeps_the_last_good_version_after_many_failed_ones(self):
-        state = self.state()
-        good = json.loads((self.store / "copies" / self.copies()[0]).read_text())
-        (self.store / "copies" / self.copies()[0]).unlink()
-        names = ["20200101T000000.000000Z", *("20200102T0000%02d.000000Z" % second for second in range(12))]
-        for name in names:
-            write(self.store / "copies" / (name + ".json"), json.dumps({**good, "finished": name == names[0]}))
-        write(self.store / "state.json", json.dumps({**state, "back": names}))
-        self.save("--applied")
-        self.assertEqual(11, len(self.copies()))
-        self.ok()
-        self.same(self.one)
-
-    def test_clean_up_counts_only_finished_versions_among_the_ten(self):
-        good = json.loads((self.store / "copies" / self.copies()[0]).read_text())
-        (self.store / "copies" / self.copies()[0]).unlink()
-        names = ["20200101T0000%02d.000000Z" % second for second in range(12)]
-        for name in names:
-            write(self.store / "copies" / (name + ".json"), json.dumps({**good, "finished": name != names[8]}))
-        write(self.store / "state.json", json.dumps({**self.state(), "back": names}))
-        self.save("--applied")
-        self.assertEqual([name + ".json" for name in names[1:]], self.copies())
-
-    def test_the_store_is_private_and_every_run_is_logged(self):
-        write(self.home / ".settings", "made-up-secret-91\n")
-        self.ok()
-        self.assertEqual("usage", self.fails("--no-such-flag", code=2))
-        self.assertEqual("usage", self.fails("--applied", code=2))
-        self.assertEqual("no-copy", self.fails("--to", "feedface"))
-        self.assertEqual(["undo", "undo", "undo", "undo"], [row["action"] for row in self.log()][-4:])
-        self.assertTrue(all({"ts", "outcome", "exit", "left", "restored", "caller", "duration_ms"} <= set(row) for row in self.log() if row["action"] != "prune"))
-        self.assertNotIn("made-up-secret-91", (self.store / "log.jsonl").read_text())
-        self.assertEqual(0o700, self.store.stat().st_mode & 0o777)
-        loose = [str(p) for p in self.store.rglob("*") if p.stat().st_mode & 0o077]
-        self.assertEqual([], loose)
-
-    def test_the_store_holds_a_copy_of_the_command_that_works_when_the_installed_one_is_gone(self):
-        (self.home / ".local/bin/dotfiles-undo").unlink()
-        env = dict(self.env, PATH="%s:%s" % (self.dead, self.env["PATH"]))
-        done = subprocess.run([sys.executable, str(self.store / "dotfiles-undo")], capture_output=True, text=True, env=env, timeout=120)
+    def test_an_apply_from_another_checkout_is_recorded_as_that_ones_version(self):
+        other = self.work / "other checkout"   # as from a worktree: the usual source stays at version two
+        gitcopy.copytree(self.src, other)
+        write(other / "dot_changed", "three\n")
+        subprocess.run(["git", "-C", str(other), *GIT, "commit", "-qam", "Version three"], check=True, env=self.env)
+        env = {key: value for key, value in self.env.items() if key != "DOTFILES_UNDO_CHEZMOI_ARGS"}
+        done = subprocess.run(["chezmoi", "--no-tty", "--config", str(self.work / "cfg/chezmoi.yaml"), "--source", str(other), "--destination", str(self.home), "apply", "--force"],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=120)
         self.assertEqual(0, done.returncode, done.stdout + done.stderr)
-        self.same(self.one)
+        record = self.record()
+        self.assertEqual(("Version three", True, str(other)), (record["subject"], record["finished"], record["source"]))
+        self.assertEqual((self.v2, True), (self.info(self.copies()[-1])["version"], self.info(self.copies()[-1])["finished"]))
+        self.ok()
+        self.same(self.two)
 
-    def test_a_machine_with_nothing_saved_says_so(self):
-        shutil.rmtree(self.store)
-        self.assertEqual("no-copy", self.fails())
+    def test_an_apply_to_another_folder_than_the_home_is_not_recorded(self):
+        self.third()
+        before, there = (self.record(), self.copies(), self.picture()), self.work / "elsewhere"
+        there.mkdir()
+        self.apply("--destination", str(there), "--persistent-state", str(self.work / "other.boltdb"))
+        self.assertEqual("three\n", (there / ".changed").read_text())
+        self.same({**before[2], **{rel: at for rel, at in self.picture().items() if rel.startswith((".cursor", ".claude", ".config/gh-wrapper", GENERATED))}})   # its setup script writes to $HOME
+        self.assertEqual(before[:2], (self.record(), self.copies()))
+
+    def test_an_apply_of_one_path_saves_nothing_and_no_later_copy_is_called_by_the_old_versions_name(self):
+        """Stated limit: such an apply runs no script. The undo then says so, and the copy that the next install makes is not taken for a good version two."""
+        write(self.home / ".extra", "mine\n")
+        write(self.src / "dot_extra", "three\n")
+        self.third()
+        self.apply(str(self.home / ".changed"), str(self.home / ".extra"))
+        self.assertIn("the dotfiles source is not at the version recorded here", self.refused("unfinished"))
+        self.ok("--to", self.v1)
+        mixed = self.log()[-1]["copy"]
+        self.assertFalse(self.info(mixed)["finished"], "what was there was not known to be version two, or three")
+        self.ok("--to", mixed)
+        self.stop.unlink()
+        self.apply()
+        self.assertFalse(self.info(self.copies()[-1])["finished"])
+        self.ok()   # past it, to the last version that finished with a copy
+        self.same(self.one, but=[*STAYS, ".extra"])
+        self.assertIn("no copy says what was there then", self.left()[".extra"])   # and version three's file is not put there as if version one had it
+        self.assertEqual("three\n", (self.home / ".extra").read_text())
+
+    def test_a_file_of_the_owners_that_a_later_version_took_over_comes_back(self):
+        write(self.home / ".extra", "mine\n")
+        write(self.src / "dot_extra", "three\n")
+        self.third()
+        self.apply()
+        self.ok("--to", self.v1[:12])
+        self.assertEqual("mine\n", (self.home / ".extra").read_text())
+        self.same({**self.one, ".extra": self.picture()[".extra"]}, but=STAYS)
+
+    def test_a_version_put_in_while_no_copy_could_be_made_is_not_called_the_one_before(self):
+        self.third()
+        saved = self.store / "saved"
+        saved.rename(self.home / "aside")
+        saved.write_text("in the way\n")
+        said = self.apply()   # a container starts this way, so a whole `chezmoi apply` goes on
+        self.assertIn("ERROR: no copy of the present setup was kept", said)
+        saved.unlink()
+        (self.home / "aside").rename(saved)
+        self.assertIn("something may have been installed with no copy made", self.refused("unfinished"))
+        self.fourth()
+        self.apply()
+        info = self.info(self.copies()[-1])
+        self.assertEqual(("unknown", False), (info["version"], info["finished"]))
+
+    def test_an_install_with_no_copy_is_never_marked_as_finished(self):
+        self.third()
+        self.assertIn("no copy was saved before this version was installed", self.save("--applied", code=1))
+        self.assertFalse(self.record()["finished"])
+
+    def test_a_version_applied_with_keep_going_is_not_marked_as_finished(self):
+        self.third(SETUP.replace("VERSION", "three") + "exit 1\n")
+        self.assertIn("--keep-going: a failed script cannot be seen from here", self.apply("--keep-going", code=1))
+        self.assertFalse(self.record()["finished"])
+
+    def test_an_update_by_hand_is_finished_only_when_nothing_was_held_back(self):
+        self.held_update()
+        self.assertFalse(self.record()["finished"])
+        self.update("--keep-local", str(self.home / ".claude/settings.json"))
+        self.assertFalse(self.record()["finished"], "a file the version has was kept back")
+        self.update("--take-source", str(self.home / ".claude/settings.json"))
+        self.assertTrue(self.record()["finished"])
+        self.update()   # a second run at the same commit, with nothing to do
+        self.assertTrue(self.record()["finished"])
+        self.assertEqual(self.v2, self.info([name for name in self.copies() if self.info(name)["finished"]][-1])["version"])
+
+    def test_a_failed_script_leaves_an_update_by_hand_unfinished_until_it_ran_again_and_worked(self):
+        self.third('#!/bin/sh\necho x >> "$HOME/ran"\n[ -e "$HOME/works" ]\n')
+        self.update(code=1)
+        self.assertFalse(self.record()["finished"])
+        self.update(code=1)   # chezmoi did not note the failed one as done
+        self.assertEqual(("x\nx\n", False), ((self.home / "ran").read_text(), self.record()["finished"]))
+        (self.home / "works").touch()
+        self.update()
+        self.assertEqual(("x\nx\nx\n", True), ((self.home / "ran").read_text(), self.record()["finished"]))
+
+    def test_an_update_by_hand_cut_off_between_two_scripts_stays_unfinished_until_the_rest_ran(self):
+        cut = '#!/bin/sh\n[ -e "$HOME/cut" ] || { touch "$HOME/cut"; kill -9 "$(ps -o ppid= -p "$PPID" | tr -d " ")"; }\n'
+        write(self.src / "run_onchange_after_30_next.sh", '#!/bin/sh\necho x >> "$HOME/next"\n')
+        self.third(cut)
+        self.update(code=-9)
+        self.assertEqual((False, False), ((self.home / "next").exists(), self.record()["finished"]))
+        self.assertIn("did not finish", self.refused("unfinished"))
+        self.update()
+        self.assertEqual(("x\n", True), ((self.home / "next").read_text(), self.record()["finished"]))
+
+    def test_an_update_by_hand_that_leaves_a_file_pending_is_not_finished(self):
+        """A setup script changes a file that chezmoi manages: what is there is not what the version says."""
+        self.third('#!/bin/sh\necho bad > "$HOME/.tool"\n')
+        self.update()
+        self.assertFalse(self.record()["finished"])
+
+    def test_to_takes_no_guess(self):
+        for given in ("2", ""):
+            self.assertIn("more than one of these copies", self.refused("unclear", "--to", given))
+        self.assertIn("no saved version is called nothing-like-it", self.refused("no-copy", "--to", "nothing-like-it"))
+        self.assertIn("no saved version is called nothing-like-it", self.refused("no-copy", "--dry-run", "--to", "nothing-like-it"))
+        self.ok()
+        self.forward()
+        self.ok("--to", self.v1)   # a save's copy and an undo's: the save's is the good one
+        self.same(self.one, but=STAYS)
+        self.assertIn("more than one of these copies", self.refused("unclear", "--to", self.v2))   # two copies of version two, both made by an undo
+        self.ok("--to", [name for name in self.copies() if self.info(name)["version"] == self.v2][0])
+        self.same(self.two)
+
+    def test_a_commit_with_no_subject_is_fine(self):
+        write(self.src / "dot_changed", "three\n")
+        self.commit("")
+        self.apply()
+        self.ok()
+        self.same(self.two)
+
+    # --- the owner's own data -------------------------------------------------------------------------------------------------------------------
+
+    def test_what_the_owner_changed_before_the_undo_is_replaced_and_in_the_copy(self):
+        for name in (".changed", ".dropped", ".gitconfig", ".config/gh-wrapper/policy"):
+            write(self.home / name, "mine\n")
+        os.link(self.home / ".changed", self.home / "other-name")
+        self.ok()
+        self.same(self.one, but=[*STAYS, ".gitconfig", "other-name"])
+        for name in (".changed", ".dropped", ".config/gh-wrapper/policy"):
+            self.assertEqual("mine\n", self.in_copy(name).read_text())
+        self.assertEqual(["mine\n"] * 2, [(self.home / name).read_text() for name in (".gitconfig", "other-name")])
+        self.assertIn(".gitconfig", self.left())
+        mine = self.picture()
+        self.forward()
+        self.assertEqual("mine\n", (self.home / ".changed").read_text())
+        self.assertNotEqual(mine, self.picture())
+
+    def test_a_shared_settings_file_goes_back_whole_and_is_named(self):
+        write(self.home / ".gitconfig", "old\n")
+        self.third()
+        self.apply()
+        write(self.home / ".gitconfig", "old\nand mine\n")
+        self.assertIn("  put back: ~/.gitconfig\n", self.ok())
+        self.assertEqual(("old\n", "old\nand mine\n"), ((self.home / ".gitconfig").read_text(), self.in_copy(".gitconfig").read_text()))
+
+    def test_a_file_that_changes_while_the_undo_runs_is_left_and_named(self):
+        done = self.at_write(4, 'open(home + "/.changed", "w").write("just now\\n")')
+        self.assertEqual((1, {"~/.changed": "it changed while this ran"}), (done.returncode, self.log()[-1]["not_restored"]), done.stderr)
+        self.assertEqual("just now\n", (self.home / ".changed").read_text())
+        self.same(self.one, but=[*STAYS, ".changed"])
+        self.assertFalse(self.record()["finished"])
+
+    def test_the_owners_files_in_and_around_new_folders_stay(self):
+        write(self.home / ".new/dir/mine", "mine\n")
+        (self.home / ".new/dir/empty").mkdir()
+        os.symlink("/somewhere", self.home / ".new/dir/link")
+        for name in ("..changed.dotfiles-undo", ".dotfiles-undo-1", ".t3/userdata/state.sqlite-wal", ".config/gh-wrapper/mine", GENERATED + "mine", ".local/share/gh-wrapper/mine", ".claude/skills/own/SKILL.md"):
+            write(self.home / name, "mine\n")
+        os.symlink("/somewhere/mine", self.home / ".claude/skills/mine")
+        kept = {rel: at for rel, at in self.picture().items() if rel not in self.two}
+        for step in (self.ok, self.forward):
+            step()
+            self.assertEqual(kept, {rel: self.picture().get(rel) for rel in kept})
+        self.same({**self.two, **kept})
+
+    def test_the_owners_files_in_the_folders_of_a_script_stay_after_later_and_failed_installs(self):
+        mine = (GENERATED + "mine", ".local/share/gh-wrapper/mine")
+        for name in mine:
+            write(self.home / name, "mine\n")
+        self.failed_install()
+        write(self.home / GENERATED / "later", "mine\n")
+        self.ok("--to", self.v1)
+        self.ok("--to", self.v2)
+        self.assertEqual(["mine\n"] * 3, [(self.home / name).read_text() for name in (*mine, GENERATED + "later")])
+
+    def test_create_files_are_the_owners_once_they_exist(self):
+        for name in (".owner", ".owner2"):
+            write(self.home / name, "mine\n")
+        self.ok()
+        self.assertEqual("mine\n", (self.home / ".owner").read_text())
+        self.assertIn("it is yours once it exists", self.left()[".owner"])
+        (self.home / ".owner").unlink()
+        self.forward()
+        self.assertEqual("mine\n", (self.home / ".owner").read_text(), "it was missing, so it comes back as it was saved")
+
+    def test_a_create_file_stays_the_owners_when_a_version_drops_it_or_makes_it_a_normal_one(self):
+        write(self.home / ".owner", "mine\n")
+        write(self.home / ".owner2", "mine too\n")
+        (self.src / "create_dot_owner").unlink()
+        (self.src / "create_dot_owner2").rename(self.src / "dot_owner2")
+        self.third()
+        self.apply()
+        self.ok()
+        self.assertEqual(["mine\n", "mine too\n"], [(self.home / name).read_text() for name in (".owner", ".owner2")])
+
+    def test_authorized_keys_are_left_alone_and_named_in_every_case(self):
+        keys = self.home / KEYS
+        for text in ("key-one\nkey-new\n", None):
+            with self.subTest(text):
+                self.setUp()
+                keys.unlink()
+                if text:
+                    write(keys, text, 0o600)
+                self.ok()
+                self.assertIn(KEYS, self.left())
+                self.assertEqual(text, keys.read_text() if keys.exists() else None)
+        self.setUp()
+        self.ok()
+        self.assertNotIn(KEYS, self.left(), "the same keys are not named")
+
+    def test_only_the_server_list_of_claudes_own_file_goes_back(self):
+        claude = self.home / ".claude.json"
+        claude.write_text(json.dumps({**json.loads(claude.read_text()), "sessions": 2}))
+        during = 'import json; p = home + "/.claude.json"; d = json.load(open(p)); d["sessions"] = 7; json.dump(d, open(p, "w"))'
+        done = self.at_write(4, during)   # a session writes its data while the undo runs
+        self.assertEqual(0, done.returncode, done.stderr)
+        after = json.loads(claude.read_text())
+        self.assertEqual((7, "one"), (after["sessions"], after["mcpServers"]["memory"]["url"]))
+        self.assertEqual({"memory": {"url": "two"}}, json.loads(self.in_copy(".claude.json").read_text()), "the copy has the server list and nothing else of it")
+
+    def test_a_claude_file_that_cannot_be_read_is_named_and_the_rest_comes_back(self):
+        write(self.home / ".claude.json", "{broken")
+        self.part([".claude.json"])
+        self.assertEqual("{broken", (self.home / ".claude.json").read_text())
+        self.same(self.one, but=[*STAYS, ".claude.json"])
+
+    def test_tokens_are_named_by_file_and_never_shown(self):
+        old, new = "made-up-token-7f3a", "made-up-token-91bc"
+        write(self.home / ".cursor/mcp.json", old + "\n", 0o600)
+        self.third()
+        self.apply()
+        write(self.home / ".cursor/mcp.json", new + "\n", 0o600)
+        done = self.undo()
+        self.assertEqual((0, old + "\n"), (done.returncode, (self.home / ".cursor/mcp.json").read_text()))
+        self.assertEqual(["~/.cursor/mcp.json"], self.log()[-1]["tokens"])
+        self.ok("--to", self.v1)
+        self.assertIn("~/.claude/settings.json", self.log()[-1]["tokens"], "others can read it by its mode, and the owner can still keep a token there")
+        self.assertRegex(done.stdout, r"can hold a token, and an old copy can bring back one that was replaced since.*~/\.cursor/mcp\.json")
+        for token in (old, new):
+            self.assertNotIn(token, done.stdout + done.stderr + (self.store / "log.jsonl").read_text())
+
+    # --- links and wrong types ------------------------------------------------------------------------------------------------------------------
+
+    def test_nothing_behind_a_link_that_replaced_a_folder_is_touched(self):
+        service, policy = ".config/systemd/user/a.service", ".config/gh-wrapper/policy"
+        for folder, lost in ((self.home / ".config/gh-wrapper", [policy]), (self.home / ".config/systemd/user", [".config/systemd/user", service]), (self.db.parent, [str(self.db)]),
+                             (self.home / ".config", [".config", ".config/systemd", ".config/systemd/user", service, policy])):
+            with self.subTest(folder.name):
+                self.setUp()
+                unchanged = self.link_away(folder)
+                reasons = self.part(lost)
+                unchanged()
+                self.assertTrue(all("is in the way" in why or "something else is there now (link)" in why for why in reasons.values()), reasons)
+                self.assertIn("did not finish", self.refused("unfinished"))
+                self.ok("--to", self.log()[-2]["copy"])   # what this one saw is there
+                unchanged()
+                folder.unlink()
+                (self.home / "was").rename(folder)
+                self.ok("--to", self.v1)   # with the link gone, all of it comes back
+                self.same(self.one, but=[*STAYS, *(path for path in self.picture() if path.startswith("mine"))])
+
+    def test_links_that_were_there_at_both_times_are_left(self):
+        unchanged = self.link_away(self.home / ".config/gh-wrapper")
+        self.third()
+        self.apply()
+        self.ok()
+        unchanged()
+        self.assertIn("is in the way", self.left()[".config/gh-wrapper/policy"])
+
+    def test_a_chain_of_links_and_one_that_leads_nowhere(self):
+        for target in ("hop", "nowhere"):
+            with self.subTest(target):
+                self.setUp()
+                folder = self.home / ".config/gh-wrapper"
+                folder.rename(self.home / "was")
+                write(self.home / "mine/policy", "mine\n")
+                os.symlink("mine", self.home / "hop")
+                os.symlink("../" + target, folder)
+                self.part([".config/gh-wrapper/policy"])
+                self.assertEqual(("mine\n", False), ((self.home / "mine/policy").read_text(), (self.home / "nowhere").exists()))
+
+    def test_something_else_where_a_setup_file_was_is_left_and_named(self):
+        mine = self.home / "mine"
+        write(mine, "mine\n")
+
+        def folder(path):
+            write(path / "mine", "mine\n")
+        for name, make in (("folder", folder), ("link", lambda path: path.symlink_to(mine)), ("unreadable", os.mkfifo)):
+            with self.subTest(name):
+                self.setUp()
+                write(mine, "mine\n")
+                (self.home / ".changed").unlink()
+                make(self.home / ".changed")
+                before = self.picture()
+                self.assertEqual({"~/.changed": "something else is there now (%s)" % name}, self.part([".changed"]))
+                self.assertEqual({rel: at for rel, at in before.items() if rel.startswith((".changed", "mine"))},
+                                 {rel: at for rel, at in self.picture().items() if rel.startswith((".changed", "mine"))})
+                self.same(self.one, but=[*STAYS, ".changed", ".changed/mine", "mine"])
+
+    def test_a_link_in_place_of_a_single_file_is_not_read(self):
+        for name, path in ((".claude.json", self.home / ".claude.json"), (str(self.db), self.db)):
+            with self.subTest(name):
+                self.setUp()
+                path.rename(self.home / "mine")
+                path.symlink_to(self.home / "mine")
+                self.part([name])
+                self.assertTrue(path.is_symlink())
+                copied = self.in_copy(path.name)
+                self.assertFalse(os.path.lexists(copied), "what a link leads to was copied")
+
+    def test_a_skill_link_of_the_setup_that_the_owner_replaced(self):
+        both = self.home / ".claude/skills/both"
+        both.unlink()
+        write(both / "SKILL.md", "mine\n")
+        self.part([".claude/skills/both"])
+        self.assertEqual("mine\n", (both / "SKILL.md").read_text())
+        self.setUp()
+        both.unlink()
+        both.symlink_to("/somewhere/mine")
+        self.ok()
+        self.assertEqual(("/somewhere/mine", True), (os.readlink(self.in_copy(".claude/skills/both")), "canonical/skills/both" in os.readlink(both)))
+        self.forward()
+        self.assertEqual("/somewhere/mine", os.readlink(both))
+
+    def test_a_version_that_makes_a_link_of_a_file_or_a_file_of_a_link_is_undone(self):
+        (self.src / "dot_changed").rename(self.src / "symlink_dot_changed")
+        (self.src / "symlink_dot_link").rename(self.src / "dot_link")
+        self.commit("Version three")
+        self.apply()
+        three = self.picture()
+        self.assertEqual(("link", "file"), (three[".changed"][0], three[".link"][0]))
+        self.ok()
+        self.same(self.two)
+        self.forward()
+        self.same(three)
+
+    def test_a_home_that_is_a_link_works(self):
+        self.home.rename(self.work / "real")
+        self.home.symlink_to(self.work / "real")
+        self.ok()
+        self.same(self.one, but=STAYS)
+
+    def test_its_own_folder_behind_a_link_is_refused_before_anything_is_touched(self):
+        mine = self.home / "mine"
+        for name in ("", "saved", "lock", "log.jsonl", "installed.json", "../../../.local"):
+            with self.subTest(name or "the folder"):
+                self.setUp()
+                self.third()
+                path = Path(os.path.normpath(self.store / name))
+                path.rename(mine)
+                path.symlink_to(mine)
+                own = [p for p in [mine, *mine.rglob("*")] if p.is_file() and "dotfiles-update" not in str(p)]   # (an update writes its own log)
+
+                def look():
+                    return {p: (p.stat().st_mtime_ns, p.stat().st_size) for p in own}, {rel: at for rel, at in self.picture().items() if "dotfiles-update" not in rel}
+                before = look()
+                for args in ((), ("save",), ("--list",)):
+                    done = self.run_undo(*args)
+                    self.assertEqual(1, done.returncode)
+                    self.assertIn("is a link or not what it should be, so nothing was read, saved or changed, and this run is not logged", done.stderr)
+                self.update(code=1)   # and an update by hand writes nothing without a copy
+                self.assertEqual(before, look())
+
+    # --- cut off, damaged, busy, full -----------------------------------------------------------------------------------------------------------
+
+    def test_an_undo_killed_at_any_write_can_be_finished_or_turned_round(self):
+        def cut():   # the file it was just making, private and under the command's own name
+            return [path for path in self.picture() if os.path.basename(path).startswith(".dotfiles-undo-")]
+        first, number, killed = None, 0, 0
+        while True:
+            number += 1
+            done = self.at_write(number, "os._exit(9)")
+            if done.returncode == 0:
+                break
+            self.assertEqual(9, done.returncode, done.stderr)
+            killed += 1
+            if not self.record()["finished"]:
+                first = first or [name for name in self.copies() if name.startswith("2") and self.info(name)["finished"]][-1]
+                self.assertIn("did not finish", self.refused("unfinished"))
+                self.ok("--to", self.v1)   # by commit: the good copy, never the mixed state the killed one left
+                self.same(self.one, but=[*STAYS, *cut()])
+                self.ok("--to", first)
+            self.same(self.two, but=cut())
+        self.same(self.one, but=[*STAYS, *cut()])
+        self.assertGreater(killed, 15)
+
+    def test_a_save_that_is_cut_off_is_no_copy_and_nothing_was_installed(self):
+        self.third()
+        before, known = self.picture(), self.record()
+        for number in (1, 2, 3):
+            self.save(code=9, before=("-c", AT_WRITE, str(number), "os._exit(9)"))
+            self.assertEqual((before, known), (self.picture(), self.record()))
+        cut = [name for name in self.copies() if name.startswith("unfinished-")]
+        self.assertEqual(3, len(cut))
+        self.assertNotIn("unfinished-", self.undo("--list").stdout)
+        self.assertIn("no saved version is called unfinished", self.undo("--to", "unfinished").stderr)
+        self.apply()
+        self.ok()
+        self.same(self.two)
+
+    def test_a_copy_that_is_damaged_stops_the_undo_before_it_changes_anything(self):
+        copy = self.copies()[1]
+        self.assertEqual(self.v1, self.info(copy)["version"])
+        for name, damage in (("changed", lambda path: path.write_text("other\n")), ("gone", os.unlink), ("a link", lambda path: (path.unlink(), path.symlink_to(self.home / ".changed")))):
+            with self.subTest(name):
+                self.setUp()
+                damage(self.in_copy(".changed", copy))
+                self.assertIn("these files are damaged or gone in that copy, so nothing was changed:\n  ~/.changed\n", self.refused("damaged"))
+                self.refused("damaged", "--dry-run")
+                self.assertFalse(self.stop.exists())
+
+    def test_one_damaged_copy_is_named_and_does_not_block_the_others(self):
+        self.third()
+        self.apply()
+        bad = self.copies()[-1]
+        (self.store / "saved" / bad / "info.json").write_text("{")
+        said = self.undo("--list").stdout
+        self.assertIn("Not used, because info.json is damaged or gone in them: " + bad, said)
+        self.assertNotIn("Version two", said)
+        self.assertIn("no saved version is called", self.refused("no-copy", "--to", bad))
+        self.ok()
+        self.same(self.one, but=STAYS)
+        (self.store / "saved" / bad / "list.json").write_text("{")   # it says what a later version found, so nothing older can be judged without it
+        self.assertIn("list.json is damaged or gone, so nothing was changed", self.refused("damaged", "--to", self.v1))
+        self.stop.unlink()
+        self.fourth()
+        self.apply()   # saving and installing go on
+        self.assertTrue(self.record()["finished"])
+
+    def test_everything_is_read_again_after_it_was_put_back(self):
+        done = self.at_write(-1, 'if args[1].endswith("/.changed"): open(args[0], "w").write("cut sho")')
+        self.assertEqual((1, {"~/.changed": "it is not what was saved"}), (done.returncode, self.log()[-1]["not_restored"]))
+        self.assertFalse(self.record()["finished"])
+        self.ok("--to", self.v1)
+        self.same(self.one, but=STAYS)
+
+    def test_a_commit_means_its_good_copy_and_never_the_mix_that_a_cut_off_undo_left(self):
+        self.third()
+        self.apply()
+        self.ok()
+        self.assertEqual(9, self.at_write(9, "os._exit(9)").returncode)   # on its way from version two to version one
+        self.ok("--to", self.v1)
+        mixed = self.info(self.log()[-1]["copy"])
+        self.assertEqual((self.v2, False), (mixed["version"], mixed["finished"]))
+        self.ok("--to", self.v2)
+        self.same(self.two, but=[path for path in self.picture() if ".dotfiles-undo-" in path])
+
+    def test_a_folder_that_a_version_removes_comes_back_with_the_owners_files_in_it(self):
+        write(self.home / ".old/dir/mine", "mine\n")
+        before = self.picture()
+        write(self.src / ".chezmoiremove", ".dropped\n.old\n")
+        self.third()
+        self.apply()
+        self.assertFalse((self.home / ".old").exists())
+        self.ok()
+        self.same(before)
+
+    def test_a_file_that_cannot_be_moved_or_written_is_named_and_the_same_command_finishes_it(self):
+        done = self.at_write(-1, 'if name == "rename" and "/moved/" in args[1]: raise OSError(errno.EXDEV, "Invalid cross-device link")')
+        self.assertEqual(1, done.returncode)
+        self.assertEqual({"~/.claude/skills/two", "~/.new/dir/file"}, set(self.log()[-1]["not_restored"]))
+        self.assertEqual("two\n", (self.home / ".new/dir/file").read_text())
+        self.setUp()
+        done = self.at_write(-1, 'if args[1].endswith("/.changed"): raise OSError(errno.ENOSPC, "No space left on device")')
+        self.assertEqual({"~/.changed": "it could not be written or moved (No space left on device)"}, self.log()[-1]["not_restored"])
+        self.assertIn("then run: dotfiles-undo --to " + self.copies()[1], done.stderr)
+        self.ok("--to", self.v1)
+        self.same(self.one, but=[*STAYS, *(path for path in self.picture() if ".dotfiles-undo-" in path)])
+
+    def test_nothing_is_saved_or_changed_on_a_full_disk(self):
+        full = ("-c", AT_WRITE, "0", "from collections import namedtuple; shutil.disk_usage = lambda path: namedtuple('u', 'free')(100 << 20)")
+        self.assertIn("the disk is nearly full (100 MB free", self.refused("disk-full", before=full))
+        self.third()
+        before = self.copies(), self.record()
+        self.assertIn("the disk is nearly full", self.save(code=1, before=full))
+        self.assertEqual(before, (self.copies(), self.record()))
+
+    def test_it_waits_for_no_other_run(self):
+        busy = "chezmoi or another dotfiles-undo is running"
+        for path, args in ((self.db, ()), (self.store / "lock", ()), (self.store / "lock", ("save",))):   # chezmoi waits for its own state, so `save` is not tried with that
+            with open(path, "rb") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                before = self.picture(), self.record(), self.copies()
+                done = self.run_undo(*args)
+                self.assertEqual((1, "busy"), (done.returncode, self.log()[-1]["outcome"]))
+                self.assertIn(busy, done.stderr)
+                self.assertEqual(before, (self.picture(), self.record(), self.copies()))
+                self.assertEqual(0, self.undo("--list").returncode)
+        self.ok()
+
+    # --- the stop file ----------------------------------------------------------------------------------------------------------------------------
+
+    def test_an_undo_holds_the_next_install_by_hand_too(self):
+        self.ok()
+        before = self.picture()
+        self.assertIn("an undo holds the next install, so nothing was saved", self.update(code=1))
+        self.assertEqual(before, self.picture())
+        self.stop.unlink()
+        self.update()
+        self.same(self.two)
+
+    def test_a_whole_apply_that_an_undo_holds_goes_on_and_is_not_marked_as_finished(self):
+        """A container starts with one, so it must not stay without its setup. The save says why it made no copy."""
+        self.ok()
+        said = self.apply()
+        self.assertIn("an undo holds the next install", said)
+        self.same(self.two)
+        self.assertFalse(self.record()["finished"])
+        self.refused("unfinished")
+
+    def test_the_stop_file_of_someone_else_stays(self):
+        for make in (lambda: write(self.stop, "mine\n"), lambda: (self.stop.parent.mkdir(), self.stop.symlink_to(self.home / "mine")), lambda: self.stop.parent.symlink_to(self.home / "mine")):
+            with self.subTest():
+                self.setUp()
+                (self.home / "mine").mkdir()
+                make()
+                before = {str(p): p.lstat().st_mtime_ns for p in [self.stop.parent, *self.stop.parent.iterdir(), *(self.home / "mine").iterdir()]}
+                said = self.ok()
+                self.assertIn("is not this command's, so it is left as it is", said)
+                self.forward()
+                self.assertEqual(before, {str(p): p.lstat().st_mtime_ns for p in [self.stop.parent, *self.stop.parent.iterdir(), *(self.home / "mine").iterdir()]})
+
+    # --- the store, the log and the setup's calls -------------------------------------------------------------------------------------------------
+
+    def test_the_store_is_private_from_the_first_moment_and_every_run_is_logged(self):
+        look = 'import stat\nfor at, folders, files in os.walk(home + "/.local/state/dotfiles-undo"):\n  for path, want in [(at, 0o700)] + [(at + "/" + file, 0o600) for file in files if "/moved" not in at]:\n' \
+               '    mode = os.lstat(path)\n    if not stat.S_ISLNK(mode.st_mode) and stat.S_IMODE(mode.st_mode) != want: print("OPEN TO OTHERS", path)'
+        old = os.umask(0)
+        try:
+            said = self.at_write(-1, look).stdout
+            self.stop.unlink()
+            self.third()
+            said += self.save(before=("-c", AT_WRITE, "-1", look))
+        finally:
+            os.umask(old)
+        self.assertNotIn("OPEN TO OTHERS", said)
+        self.assertEqual(2, self.undo("--to").returncode)
+        self.assertEqual(2, self.undo("--list", "--applied").returncode)
+        self.assertEqual(["restored", "saved", "usage", "usage"], [row["outcome"] for row in self.log()][-4:])
+        for row in self.log():
+            self.assertLessEqual({"ts", "action", "outcome", "left", "target", "exit", "duration_ms", "store_bytes"}, set(row))
+        self.assertGreater(self.log()[-1]["store_bytes"], 0)
+
+    def test_modes_go_back(self):
+        self.ok()
+        self.assertEqual([0o755, 0o644, 0o600], [(self.home / name).stat().st_mode & 0o777 for name in (".tool", ".mode", ".cursor/mcp.json")])
+        (self.home / ".tool").chmod(0o600)
+        self.forward()
+        self.assertEqual([0o755, 0o700], [(self.home / name).stat().st_mode & 0o777 for name in (".tool", ".mode")])
+
+    def test_the_empty_store_of_an_earlier_version_is_left_as_it_is(self):
+        for name in ("saved", "installed.json", "log.jsonl"):
+            path = self.store / name
+            shutil.rmtree(path) if path.is_dir() else path.unlink()
+        for name in ("blobs", "copies"):
+            (self.store / name).mkdir()
+        self.assertIn("nothing has been saved yet", self.undo().stderr)
+        self.third()
+        self.apply()
+        self.ok("--to", self.copies()[0])
+        self.same(self.two)
+        self.assertEqual([[], []], [list((self.store / name).iterdir()) for name in ("blobs", "copies")])
+
+    def test_the_two_scripts_are_the_first_and_the_last_and_the_work_computer_has_neither(self):
+        order = sorted(path.name.removesuffix(".tmpl").replace("run_onchange_", "").replace("run_once_", "").replace("run_", "") for path in ROOT.glob("run_*"))
+        self.assertEqual(("99_undo_installed.sh", "before_00_save_undo_copy.sh"), (max(name.removeprefix("after_") for name in order if name.startswith("after_")), min(name for name in order if name.startswith("before_"))))
+        for profile, there in (("work", False), ("personal", True)):
+            config = self.work / (profile + ".yaml")
+            write(config, "data:\n  profile: %s\n" % profile)
+            done = subprocess.run(["chezmoi", "--no-tty", "--config", str(config), "--source", str(self.src), "--destination", str(self.home), "execute-template", "--file", str(UPDATE)],
+                                  env=self.env, capture_output=True, text=True, timeout=60)
+            self.assertEqual((0, there), (done.returncode, "dotfiles-undo" in done.stdout), done.stderr)
+
+    def test_this_suite_refuses_the_real_home(self):
+        real = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        (self.work / "way-in").symlink_to(real)
+        for work in (real, real / "below", self.work / "way-in"):
+            with self.assertRaisesRegex(RuntimeError, "would be in the real home"):
+                scratch_home.folders(work)
+        self.assertFalse((real / "below").exists())
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# chezmoi:template:left-delimiter="#[[" right-delimiter="]]"
 """dotfiles-update: update this machine from the dotfiles source in one command, with no TTY and a stated policy for local content.
 
     dotfiles-update [--dry-run] [--no-pull] [--keep-local PATH]... [--take-source PATH]...
@@ -64,6 +65,17 @@ def chezmoi(*args, check=False, capture=True, merge=False):
     return result
 
 
+#[[ if eq (default "" .profile) "personal" -]]
+def undo_command(home, *args):
+    """`dotfiles-undo save` for this source: True when it worked, None when there is nothing to call (it is not installed yet, or dotfiles-apply makes both calls)."""
+    command = os.path.join(home, ".local/bin/dotfiles-undo")
+    if os.environ.get("DOTFILES_APPLY_MARKS_INSTALLED") or not os.path.exists(command):
+        return None
+    env = dict(os.environ, DOTFILES_UNDO_CHEZMOI_ARGS=os.environ.get("DOTFILES_UPDATE_CHEZMOI_ARGS", ""))
+    return subprocess.run([sys.executable, command, "save", *args], stdin=subprocess.DEVNULL, env=env).returncode == 0
+
+
+#[[ end -]]
 def destination():
     return chezmoi("execute-template", "{{ .chezmoi.destDir }}", check=True).stdout.strip() or os.path.expanduser("~")
 
@@ -443,6 +455,11 @@ def run(args, record):
     try:
         if not args.dry_run:
             try:
+                #[[- if eq (default "" .profile) "personal" ]]
+                copied = undo_command(home, *(["--from", was] if was and not args.no_pull else [])) if entries else None
+                if copied is False:
+                    raise RuntimeError("no copy of the present files could be kept for dotfiles-undo (above), so nothing was applied")
+                #[[- end ]]
                 for path in taken:
                     counts[path] = (backup(path, home, stamp),)
                 targets = clean + taken
@@ -479,6 +496,11 @@ def run(args, record):
                         record["error"] = "script run stopped"
                         partial()
                         return 1
+                #[[- if eq (default "" .profile) "personal" ]]
+                # Every file is applied and every script that was due exited 0: only then is it a version that dotfiles-undo may go back to.
+                if copied and not (unresolved or kept or still_waiting) and not chezmoi("status", "--exclude=scripts", check=True).stdout.strip():
+                    undo_command(home, "--applied")
+                #[[- end ]]
             except RuntimeError as error:
                 print("dotfiles-update: %s" % error)
                 record["error"] = str(error)

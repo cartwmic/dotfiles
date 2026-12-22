@@ -576,7 +576,7 @@ Library/LaunchAgents/local.session-keepalive.plist
 .local/user_scripts/loop_engine_bump.py
 # dotfiles-apply refuses on any profile but personal (no agent applies on the work Mac), so it is not deployed there; the bump tools above call it (docs/profiles.md).
 .local/bin/dotfiles-apply
-# dotfiles-undo goes back from what dotfiles-apply (or, in a container, a whole `chezmoi apply`) installed, and the two scripts keep the copy it needs and say when an install has finished: personal only for the same reason.
+# dotfiles-undo goes back from what dotfiles-apply, dotfiles-update or a whole `chezmoi apply` installed. The two scripts keep its copy and say that the install finished when a whole `chezmoi apply` runs: personal only for the same reason.
 .local/bin/dotfiles-undo
 00_save_undo_copy.sh
 99_undo_installed.sh

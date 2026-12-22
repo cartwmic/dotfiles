@@ -240,7 +240,7 @@ class BumpTests(Fixture):
             (self.bin / gate).write_text(text)
             (self.bin / gate).chmod(0o755)
         for name in ("dotfiles-apply", "dotfiles-update", "dotfiles-undo"):  # the real commands: the bump tools apply through them
-            (self.bin / name).write_text('#!/bin/sh\nexec python3 "%s" "$@"\n' % (ROOT / "dot_local/bin" / ("executable_" + name)))  # git keeps dotfiles-update at mode 644: run it by its interpreter
+            (self.bin / name).write_text('#!/bin/sh\nexec python3 "%s" "$@"\n' % (ROOT / "dot_local/bin" / ("executable_" + name + (".tmpl" if name == "dotfiles-update" else ""))))  # git keeps dotfiles-update at mode 644: run it by its interpreter
             (self.bin / name).chmod(0o755)
         (self.bin / "pr-record").write_text(FAKE_PR_RECORD)
         (self.bin / "pr-record").chmod(0o755)
@@ -274,7 +274,7 @@ class BumpTests(Fixture):
         return self.state
 
     def env(self):
-        return {"PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "HOME": str(self.home),
+        return {"PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "HOME": str(self.home), "XDG_DATA_HOME": str(self.home / ".local/share"),
                 "XDG_CONFIG_HOME": str(self.home / ".config"), "XDG_CACHE_HOME": str(self.home / ".cache"),
                 "XDG_STATE_HOME": str(self.home / ".local/state"), "FAKE_GH_STATE": str(self.state_path),
                 "FAKE_MISE_STATE": str(self.dir / "mise.json"), "LOOP_ENGINE_BUMP_POLL_SECONDS": "0",
