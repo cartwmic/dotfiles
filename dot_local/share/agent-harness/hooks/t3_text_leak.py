@@ -39,10 +39,10 @@ RETRY = {
                             "pr-open --repo {0} --title T --body-file F"),
     "pull_request_update": ("Send labels, reviewers and state on their own. The title or body of a closed or merged pull request " + NO_WAY + " For an open one, T is the title "
                             "and F a file with the body, both as they should be after the edit, not empty. Run", "pr-open --edit N --repo {0} --title T --body-file F"),
-    "pull_request_respond": ("If the call had `resolved`, send it again without the text. Then post the text from a file F as a comment; for a review thread, name its file and line in the text. Run",
+    "pull_request_respond": ("If the call had `resolved`, send it again without the text. Then post the text from a file F as a comment; for a review thread, put its file and line on a line of their own above the text, which stays as it was. Run",
                              COMMENT % "pr"),
     "pull_request_review": ("Send the review again without the blocked text: the verdict, the other line comments, and a neutral summary if none is left (GitHub wants one unless you approve). "
-                            "Leave that out if the text was all there was to a plain comment. Then post the text from a file F as a comment; for a line comment, name its file and line in the text. Run",
+                            "Leave that out if the text was all there was to a plain comment. Then post the text from a file F as a comment; for a line comment, put its file and line on a line of their own above the text, which stays as it was. Run",
                             COMMENT % "pr"),
     "create_issue": ("T is the title and F a file with the body, not empty. With --label and --assignee added if the call had them, run", "issue-open --repo {0} --title T --body-file F"),
     "comment_on_issue": ("F is a file with the text. Run", COMMENT % "issue"),

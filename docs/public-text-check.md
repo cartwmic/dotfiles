@@ -32,7 +32,7 @@ Off switch: start the harness with `T3_TEXT_LEAK_OFF="reason"`. Each call it let
 | `create_issue` | `issue-open --repo R --title T --body-file F` |
 | `pull_request_respond`, `pull_request_review`, `comment_on_issue` | `public-text-check --repo R --file comment=F && gh pr comment N --repo R --body-file F` (`gh issue comment` for an issue) |
 
-A reply in a review thread and a line comment go out as a plain comment that names the file and line; the rest of the call is sent again without the text. A private pull request, the title or body of a closed or merged one, and anything not on GitHub have no logged way: the refusal says so, and the text has to be reworded.
+A reply in a review thread and a line comment go out as a plain comment, with the file and line on a line of their own above the text, which stays as it was; the rest of the call is sent again without the text. A private pull request, the title or body of a closed or merged one, and anything not on GitHub have no logged way: the refusal says so, and the text has to be reworded.
 
 Log: one row per call in `~/.local/state/agent-harness/guard.jsonl` with rule `t3-text-leak` and action `allow`, `refuse`, `error` or `off`. These rows hold the refusals, right or wrong. The false ones are counted in the log of `public-text-check` itself (Measure, below): the agent posts the text with the command in the refusal, and that row says `skipped`. Two false refusals are the number that changes course: fix the pattern, or switch the check off.
 
@@ -56,7 +56,7 @@ Optional, after the revert. A person pastes these commands: the browse-only guar
 (umask 077; tar -C ~ -cf ~/t3-text-copy.tar .claude/settings.json .codex/hooks.json .codex/config.toml .cursor/hooks.json)
 ```
 
-2. Take this hook's entries out, with its Codex trust entry, and delete its files. Every other change to the settings files stays.
+2. Take this hook's entries out, with its Codex trust entry. Every other change to the settings files stays.
 
 ```sh
 n=$(jq '[.hooks.PreToolUse[] | tojson | contains("hooks/t3_text_gate.py")] | index(true)' ~/.codex/hooks.json)
@@ -65,12 +65,22 @@ for f in ~/.claude/settings.json ~/.codex/hooks.json ~/.cursor/hooks.json; do
   jq 'del(.hooks[][] | (., .hooks[]?) | select(.command? // "" | contains("hooks/t3_text_gate.py"))) | del(.hooks[][] | select(.hooks == []))' "$f" > "$f.new" && cat "$f.new" > "$f"
   rm "$f.new"
 done
-rm -r ~/.pi/agent/extensions/t3-text-gate ~/.local/share/agent-harness/hooks/t3_text_gate.py ~/.local/share/agent-harness/hooks/t3_text_leak.py
 ```
 
-3. Restart open agent sessions: they may still hold the old hook, and with its files gone it refuses every call with text. If you added a Codex hook after this one, trust it again with `/hooks` in Codex, because its position changed.
+3. Delete its files, but only when no settings file names the hook any more: an entry that points to a missing file refuses every call with text.
 
-If step 2 goes wrong, put the whole copy back, then run its last line. This loses every change made to the four files since the copy.
+```sh
+grep -l 'hooks/t3_text_gate.py' ~/.claude/settings.json ~/.codex/hooks.json ~/.cursor/hooks.json
+if [ $? -eq 1 ]; then
+  rm -r ~/.pi/agent/extensions/t3-text-gate ~/.local/share/agent-harness/hooks/t3_text_gate.py ~/.local/share/agent-harness/hooks/t3_text_leak.py
+else
+  echo "Nothing deleted. Do step 2 again, then this step."
+fi
+```
+
+4. Restart open agent sessions: they may still hold the old hook, and with its files gone it refuses every call with text. If you added a Codex hook after this one, trust it again with `/hooks` in Codex, because its position changed.
+
+If step 2 goes wrong, put the whole copy back and go on with step 3. This loses every change made to the four files since the copy.
 
 ```sh
 tar -C ~ -xpf ~/t3-text-copy.tar
