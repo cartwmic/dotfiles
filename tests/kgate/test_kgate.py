@@ -1574,6 +1574,7 @@ class Black(unittest.TestCase):
         # dotfiles#484: the job read as a lost pod, with no word of why. The kubelet's message is on the Failed pod, read before the pod is deleted.
         done = self.kgate("--", "sh", "-c", "echo started; sleep infinity", env={"FAKE_DIE": "1", "FAKE_EVICT": self.EVICTION})
         self.assertEqual(done.returncode, 69, done.stdout)
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("kgate: DID NOT FINISH (neither a pass nor a fail): evicted: "), done.stdout)
         self.assertIn("kgate: evicted: " + self.EVICTION + "; exit 69", done.stdout)
         self.assertNotIn("lost the pod before CMD finished", done.stdout)
         rec = self.records()[-1]
@@ -1606,6 +1607,7 @@ class Black(unittest.TestCase):
     def test_a_pod_that_is_gone_with_no_evicted_event_is_still_a_lost_pod(self):
         done = self.kgate("--", "sh", "-c", "echo started; sleep infinity", env={"FAKE_DIE": "1", "FAKE_EVICT_EVENT": "-"})
         self.assertEqual(done.returncode, 69, done.stdout)
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("kgate: DID NOT FINISH (neither a pass nor a fail): lost the pod "), done.stdout)
         self.assertIn("lost the pod before CMD finished", done.stdout)
         self.assertNotIn("evicted:", done.stdout)
 
@@ -1824,6 +1826,7 @@ class Black(unittest.TestCase):
         rest = proc.stdout.read()
         self.assertEqual(proc.wait(timeout=30), 143, rest)
         self.assertIn("interrupted (SIGTERM)", rest)
+        self.assertEqual(rest.splitlines()[-1], "kgate: DID NOT FINISH (neither a pass nor a fail): interrupted (SIGTERM)")
         rec = self.records()[-1]
         self.assertEqual((rec["exit"], rec["cleanup"]), (143, True))
 
@@ -6313,6 +6316,7 @@ class QueueHomelab(OnThreads, unittest.TestCase):
         proc.send_signal(signal.SIGTERM)
         out, _ = proc.communicate(timeout=30)
         self.assertEqual(proc.returncode, 143, out)
+        self.assertEqual(out.splitlines()[-1], "kgate: NEVER RAN (neither a pass nor a fail): interrupted (SIGTERM)")
         self.assertEqual(self.creates(), 0)
         self.assertEqual(list((self.state / "kgate" / "queue").glob("kgate-*.json")), [])
 
@@ -6762,10 +6766,47 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
         self.assertNotIn("queued", done.stdout)
         self.assertEqual((self.created(), rec["ran"], rec["cleanup"], self.secrets()), (0, False, True, []))
 
-    @pruned
+    def test_the_last_line_of_a_job_kgate_ended_says_never_ran_or_did_not_finish(self):
+        self.assertEqual(K.verdict(False, "quota not available\nsecond line"), "NEVER RAN (neither a pass nor a fail): quota not available")
+        self.assertEqual(K.verdict(True, "evicted: x"), "DID NOT FINISH (neither a pass nor a fail): evicted: x")
+
+    def test_the_first_job_in_the_queue_asks_the_quota_at_least_every_10_seconds(self):
+        full = "exceeded quota: scratch-cpu, requested: requests.cpu=4, used: requests.cpu=12, limited: requests.cpu=12"
+        job = type("Job", (), {"rec": {}, "hold_s": 0.0})()
+        homelab, other = K.QuotaWait(job, K.QUEUE_QUOTA_MAX_DELAY), K.QuotaWait(job)
+        self.assertEqual([homelab.refused(full)[1] for _ in range(5)], [5, 10, 10, 10, 10])
+        self.assertEqual([other.refused(full)[1] for _ in range(5)], [5, 10, 20, 40, 60])
+
+    def test_a_stop_before_the_start_line_is_read_does_not_say_never_ran(self):
+        def job(emit, output):
+            made = type("Job", (), {"id": "j", "pod": "j", "cmd_started": False, "job_container": lambda self: [], "_send": lambda self, proc, data: None,
+                                    "emit": emit, "flush": lambda self: None, "note": lambda self, text: None})()
+            made.cluster = type("Cluster", (), {"exec_script": lambda self, job: "", "popen": lambda self, args, **kw: subprocess.Popen(["printf", output], **kw)})()
+            return made
+
+        def stopped(self, chunk):
+            raise KeyboardInterrupt
+        cut = job(stopped, "kgate[j]: running true\n")
+        with self.assertRaises(KeyboardInterrupt):
+            K.Job.execute(cut, b"")
+        self.assertTrue(K.verdict(cut.cmd_started, "interrupted (SIGTERM)").startswith("DID NOT FINISH"))
+        whole = job(lambda self, chunk: None, "kgate[j]: hash MISMATCH expected=a found=b\n")
+        K.Job.execute(whole, b"")
+        self.assertTrue(K.verdict(whole.cmd_started, "tree hash differs").startswith("NEVER RAN"))
+
+    def test_a_job_waits_three_hours_by_default(self):
+        self.assertEqual(K.parse_args(["--", "true"]).wait, 3 * 3600)
+
+    def test_a_command_that_exits_69_itself_is_a_result_and_gets_no_such_line(self):
+        done = self.kgate("--", "sh", "-c", "exit 69")
+        self.assertEqual(done.returncode, 69, done.stdout)
+        self.assertNotIn("NEVER RAN", done.stdout)
+        self.assertNotIn("DID NOT FINISH", done.stdout)
+
     def test_a_quota_that_never_frees_ends_at_the_deadline_with_the_message(self):
         done = self.kgate("--wait", "3", "--cpu", "4", "--", "true", env=self.full(used=12))
         self.assertEqual(done.returncode, 69, done.stdout)
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("kgate: NEVER RAN (neither a pass nor a fail): quota not available within 3s: "), done.stdout)
         rec = self.records()[-1]
         self.assertRegex(rec["reason"], r"^quota not available within 3s: exceeded quota: scratch-cpu, requested: requests.cpu=4, used: requests.cpu=12, limited: requests.cpu=12$")
         self.assertIn("quota_wait_s", rec)
@@ -6996,6 +7037,7 @@ class InterruptDeletesThePod:
         self.assertGreater(rec["cleanup_attempts"], 1, "the delete the signal cut off was tried again")
         self.assertFalse((self.active() / (rec["id"] + ".json")).exists())
         self.assertIn("kgate: exit 143 (interrupted (SIGTERM))", rest)
+        self.assertEqual(rest.splitlines()[-1], "kgate: NEVER RAN (neither a pass nor a fail): interrupted (SIGTERM)")
 
     def test_a_second_sigint_during_the_delete_does_not_stop_the_cleanup(self):
         proc, rest = self.stop_twice(signal.SIGINT, signal.SIGINT)

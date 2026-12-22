@@ -137,6 +137,8 @@ QUOTA_REFUSAL = re.compile(r'^Error from server \(Forbidden\): (?:error when cre
 CACHE_BUSY_S = 10  # a cache_pvc pod Pending this long on the ReadWriteOncePod conflict runs without the cache
 HOLD_QUOTA = "kgate-hold"   # the homelab's `scripts/kgate/hold.sh` holds new jobs with a quota of this name; the wait for it does not count against --wait (Job.hold_s, Job.wait_deadline())
 QUOTA_FIRST_DELAY, QUOTA_MAX_DELAY = 5, 60  # seconds between create retries while the namespace quota is full: 5, 10, 20, 40, 60, 60, ...
+QUEUE_QUOTA_MAX_DELAY = 10  # the same on the homelab, where only the first job in the local queue asks: a freed place stays empty at most this long, and no other machine's fresh job gets six tries to its one
+WAIT_S = 10800  # --wait: with three places, eight full suites of 20 to 30 minutes ahead of a job take about an hour and a quarter
 # What the cluster records when it takes a pod away on purpose (the node autoscaler's consolidation, the taint manager, the scheduler's preemption).
 # Only these events, or the pod's own status saying the same, make kgate rerun a lost pod. An explicit list: the node autoscaler's DisruptionBlocked and the
 # other Disruption* reasons are about nodes and say a disruption did NOT happen or is only planned, and FailedScheduling or Nominated are not evictions either.
@@ -912,8 +914,9 @@ class QuotaWait:
     """One pod's wait while the namespace quota refuses its create: the retry delay (QUOTA_FIRST_DELAY, doubling to QUOTA_MAX_DELAY), the text that says why, and the
     record's quota_wait_s (added to what an earlier pod of the same job already waited). The kubectl cluster's create loop and the homelab's queue loop both use it."""
 
-    def __init__(self, job):
+    def __init__(self, job, longest=None):
         self.job, self.delay, self.since, self.msg = job, QUOTA_FIRST_DELAY, None, ""
+        self.longest = QUOTA_MAX_DELAY if longest is None else longest
         self.base = job.rec.get("quota_wait_s") or 0
         self.hold_t = None   # when the last look was seen to be a hold (None: the last look was not a hold); the seconds go to the job (Job.hold_s), which every deadline of the job reads
 
@@ -925,7 +928,7 @@ class QuotaWait:
             raise Unavailable("request exceeds the namespace quota: " + self.msg)
         self.since = self.since or time.time()
         self.job.rec["quota_wait_s"] = round(self.base + time.time() - self.since, 1)
-        pause, self.delay = self.delay, min(self.delay * 2, QUOTA_MAX_DELAY)
+        pause, self.delay = self.delay, min(self.delay * 2, self.longest)
         if not self.hold_tick(quota_name(full) == HOLD_QUOTA):
             return "waiting for quota: " + self.msg, pause
         return "waiting for quota: " + self.msg + " (a cluster hold: not counted against --wait)", pause
@@ -2238,6 +2241,7 @@ class Job:
         self.kcfg = None
         self.receipt_refused = False
         self.create_tried = False   # set before the first create: a create that errored may still have made the pod
+        self.cmd_started = False   # CMD started, or may have: execute() holds it True until the pod's output has ended and shows that it did not
         self.pod_left = False       # a pod may exist: set with create_tried, cleared only when its delete is confirmed. The registry entry stays while it is set.
         self.t_pod = time.time()
         self.pod = self.id      # the pod's name: the job id, and "<id>-r2" for the rerun after an eviction (the pod side's paths and markers keep the job id)
@@ -2544,7 +2548,7 @@ class Job:
         entry = {"id": self.id, "pid": os.getpid(), "start": ident[0] if ident else None, "pidns": pid_namespace(), "locked": True, "t": self.t0, "deadline": self.wait_deadline(), "shape": mine}
         write_json_atomic(ticket, entry)
         t_wait, last, noted = None, None, False
-        quota = QuotaWait(self)
+        quota = QuotaWait(self, min(QUOTA_MAX_DELAY, QUEUE_QUOTA_MAX_DELAY))
         with open(os.path.join(queue, ".lock"), "a") as lock:
             try:
                 while True:
@@ -2793,6 +2797,7 @@ class Job:
         read, write = os.pipe()
         proc = self.cluster.popen(["exec", "-i", self.pod] + self.job_container() + ["--", "sh", "-c", script], stdin=subprocess.PIPE, stdout=write)
         os.close(write)
+        before, self.cmd_started = self.cmd_started, True   # a stop can cut the loop below between CMD's start and our reading of it, so until the end nobody may say it never ran
         feeder = threading.Thread(target=lambda: self._send(proc, tar_bytes), daemon=True)
         feeder.start()
         markers = Markers(self.id)
@@ -2813,6 +2818,7 @@ class Job:
                     markers.feed(chunk)
             self.flush()
             markers.close()
+            self.cmd_started = before or "running" in markers.seen
             feeder.join()
             self.exec_tail = markers.tail
             if self.cut:   # the pod is deleted at the end of the job, and that ends what CMD left behind
@@ -3145,6 +3151,13 @@ class Job:
             f.write(json.dumps(self.rec) + "\n")
         self.note("exit %d%s node=%s peak=%s log=%s" % (code, " (" + reason + ")" if reason else "", self.rec["node"],
                                                         self.rec["peak_bytes"], self.logpath))
+        if reason:   # kgate ended the job, not CMD: the last line says which of the two it was, in words nobody can read as a test result
+            self.note(verdict(self.cmd_started, reason))
+
+
+def verdict(started, reason):
+    """The last line of a job that kgate ended itself, for a reader who sees only the end of the output."""
+    return "%s (neither a pass nor a fail): %s" % ("DID NOT FINISH" if started else "NEVER RAN", reason.splitlines()[0])
 
 
 def parse_args(argv):
@@ -3153,7 +3166,7 @@ def parse_args(argv):
     cut = argv.index("--")
     p = argparse.ArgumentParser(prog="kgate", add_help=False)
     p.add_argument("--profile")
-    p.add_argument("--wait", type=int, default=3600)
+    p.add_argument("--wait", type=int, default=WAIT_S)
     p.add_argument("--cpu", type=int)
     p.add_argument("--mem")
     p.add_argument("--mem-limit")
@@ -3961,6 +3974,7 @@ def main(argv):
         except Unavailable as e:
             reason = str(e)
             code = e.code
+            job.cmd_started = job.cmd_started or isinstance(e, Lost)   # the pod was lost and CMD's start may not have reached us: do not claim it never ran
             job.note("%s; exit %d, CMD was not run on this Mac" % (reason, code))
         except KeyboardInterrupt as e:
             for each in (signal.SIGTERM, signal.SIGINT):   # the job has the stop: no later one may cut the cleanup short (children started from here on ignore them too)
