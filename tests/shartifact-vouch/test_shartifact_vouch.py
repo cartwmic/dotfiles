@@ -346,10 +346,12 @@ class Publisher(Base):
         source = self.dir / "input.txt"
         source.write_text("approved")
         self.doc.write_text('input.txt:1 "approved"')
-        receipt = json.loads(subprocess.check_output(
-            [binary, "check", self.doc, "--json", "--by", "author", "--writer-model", "opus"], env=self.env()))
-        answers = {role: dict(reader=role, model="gemini-4-neon", file_sha256=receipt["sha256"], verdict="pass",
-                              cleared=["1"], sources=[str(source)], findings=[]) for role in ("precision", "recall")}
+        reviewer = dict(name="neon", model="gemini-4-neon")
+        seats = self.home / ".config/agent-harness/seat-models.json"
+        seats.parent.mkdir(parents=True, exist_ok=True)
+        seats.write_text(json.dumps(dict(reviewers=[reviewer])))
+        receipt = json.loads(subprocess.check_output([binary, "check", self.doc, "--json", "--by", "author"], env=self.env()))
+        answers = {"neon": dict(model=reviewer["model"], tries=[dict(reader="thread", reply=dict(file_sha256=receipt["sha256"], unread=[], findings=[]))])}
         subprocess.run([binary, "judge", self.doc, "--submission", receipt["submission"]],
                        text=True, input=json.dumps(answers), env=self.env(), check=True)
         published = self.run_publish("--title", "Notes", "--sign-off", str(self.doc))

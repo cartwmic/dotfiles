@@ -1,13 +1,14 @@
 """Mechanical evidence checks. All inputs are text or bytes supplied by the caller."""
 from __future__ import annotations
 
+import json
 import re
 from collections import Counter
 from decimal import Decimal
 from html.parser import HTMLParser
 from pathlib import PurePath
 
-from vouch.vouch_rules import fingerprint, same_person
+from vouch.vouch_rules import BLOCKING, UNREADABLE, VouchError, fingerprint, same_person
 
 CITE = re.compile(r"(?<![\w:/.-])([~\w./@+-]+):(\d+)(?:[-–](\d+))?(?!\w)")
 QUOTE = re.compile(r'"([^"\n]+)"|“([^”\n]+)”')
@@ -252,7 +253,7 @@ def inspect_document(raw, declared, paths, evidence, root):
 
 
 def cached_sections(receipt, previous, judgments):
-    """Only carry positive decisions common to both readers of the preceding submission."""
+    """Only carry sections that no reader of the preceding submission found misleading."""
     if not previous or any(previous.get(k) != receipt[k] for k in ("sources", "scope")):
         return []
     if set(judgments) != {"precision", "recall"}:
@@ -264,55 +265,95 @@ def cached_sections(receipt, previous, judgments):
             if i in eligible and previous["sections"][i] == digest]
 
 
-_FAMILIES = {
-    "openai": re.compile(r"\b(?:openai|gpt|codex|astra|o[0-9]+)\b"),
-    "anthropic": re.compile(r"\b(?:anthropic|claude|opus|sonnet|haiku)\b"),
-    "google": re.compile(r"\b(?:google|gemini|neon|hydrogen)\b"),
-}
+def reviewer_list(text):
+    """The reviewers every submission must hear from, as [{name, model}]: all of the seat table's."""
+    try:
+        items = [dict(name=r["name"], model=r["model"]) for r in json.loads(text)["reviewers"]]
+        named = {r["name"].strip() for r in items if r["model"].strip()} - {""}
+    except (ValueError, TypeError, KeyError, AttributeError):
+        named = items = []
+    if not items or len(named) != len(items):
+        raise VouchError("The seat table needs reviewers with a name and a model, each name once. Run: seat-models check")
+    return items
 
 
-def model_family(value):
-    """A model ID or free-form label must identify exactly one family."""
-    label = same_person(value)
-    families = [name for name, pattern in _FAMILIES.items() if pattern.search(label)]
-    return families[0] if len(families) == 1 else None
+def shape_fault(reply):
+    """Why a reviewer's reply cannot be read, or "" when it has exactly the form asked for."""
+    if not isinstance(reply, dict) or set(reply) != {"file_sha256", "unread", "findings"}:
+        return "it does not hold exactly file_sha256, unread and findings"
+    if not isinstance(reply["unread"], list) or not all(isinstance(v, str) for v in reply["unread"]):
+        return "unread is not a list of texts"
+    if not isinstance(reply["findings"], list):
+        return "findings is not a list"
+    for n, item in enumerate(reply["findings"], 1):
+        kind = item.get("kind") if isinstance(item, dict) else None
+        texts = {"kind", "section", "detail"} | ({"misleads"} if kind != "note" else set())
+        if kind not in ("note", *BLOCKING.values()):
+            return f"finding {n} has no known kind"
+        if set(item) != texts or not all(isinstance(v, str) and v.strip() for v in item.values()):
+            return f"finding {n}, a {kind}, does not hold exactly {', '.join(sorted(texts))}, each with text"
+    return ""
 
 
-def independent_models(writer_model, writers, candidates):
-    author = model_family(writer_model)
-    if not author:
-        return []
-    excluded = {author, None} | {model_family(w) for w in writers}
-    return [model for model in candidates if model_family(model) not in excluded]
+def unfinished(receipt, reply):
+    """Why a readable reply does not cover the whole page, or ""."""
+    if reply["file_sha256"] != receipt["sha256"]:
+        return "it does not name the submitted bytes"
+    if reply["unread"]:
+        return "it says it could not read: " + "; ".join(reply["unread"])
+    return ""
 
 
-def validate_judgments(receipt, judgments, writers):
-    if not isinstance(judgments, dict) or set(judgments) != {"precision", "recall"}:
-        raise ValueError("Expected precision and recall")
-    readers = {same_person(w) for w in writers}
-    for name, j in judgments.items():
-        reader = same_person(j["reader"])
-        model = same_person(j.get("model"))
-        if not independent_models(receipt.get("writer_model"), writers, [model]):
-            raise ValueError(f"{name}: choose a reviewer outside the writer's model family")
-        if not reader or reader in readers or j["file_sha256"] != receipt["sha256"]:
-            raise ValueError(f"{name}: reader or reviewed bytes do not match")
-        readers.add(reader)
-        findings = j["findings"]
-        if not isinstance(findings, list) or j["verdict"] != ("fail" if findings else "pass"):
-            raise ValueError(f"{name}: verdict disagrees with findings")
-        if (not isinstance(j["sources"], list) or not all(isinstance(s, str) for s in j["sources"])
-                or not set(receipt["sources"]) <= set(j["sources"])):
-            raise ValueError(f"{name}: incomplete source coverage")
-        if not isinstance(j["cleared"], list) or not set(j["cleared"]) <= set(receipt["sections"]):
-            raise ValueError(f"{name}: unknown section")
-        cleared = set(j["cleared"]) | set(receipt["cached"])
-        for item in findings:
-            if not item["detail"].strip() or item["section"] not in (*receipt["sections"], "global"):
-                raise ValueError(f"{name}: missing finding or invalid location")
-            cleared.discard(item["section"])
-        if not findings and cleared != set(receipt["sections"]):
-            raise ValueError(f"{name}: incomplete report coverage")
-        yield dict(t="check", kind="judgment", check=name, passed=not findings,
-                   by=reader, model=model, fp=receipt["sha256"], submission=receipt["submission"],
-                   cleared=sorted(cleared), findings=findings)
+def last_word(receipt, attempt):
+    """What one try leaves behind, as (findings, why the review is incomplete).
+
+    Findings always count, also in a reply that did not cover the whole page. A reply nobody can read counts as one finding, with
+    the reply itself or the thread that holds it. A try that ended before anything was handed over leaves no finding."""
+    if "reply" in attempt:
+        why = shape_fault(attempt["reply"])
+        if not why:
+            return attempt["reply"]["findings"], unfinished(receipt, attempt["reply"])
+        held = json.dumps(attempt["reply"], ensure_ascii=False)
+    elif attempt["refused"]:
+        why, held = attempt["failed"], "read it in thread " + attempt["reader"].strip()
+    else:
+        return [], attempt["failed"] or "it gave no reason"
+    return [dict(kind=UNREADABLE, section="global", detail=f"Nobody could read this reply ({why}): {held}",
+                 misleads="It may report a false claim or a hidden risk")], ""
+
+
+def judge_replies(receipt, sent, writers):
+    """The precision and the recall record of one review. The last try of every reviewer in the receipt counts.
+
+    Each record holds every finding. A check passes when every reviewer finished and nobody found its blocking kind.
+    `incomplete` says which reviewers did not finish and why. `retried` holds the tries that were repeated."""
+    if not isinstance(sent, dict) or set(sent) != {r["name"] for r in receipt["reviewers"]}:
+        raise ValueError("Expected the tries of each of " + ", ".join(r["name"] for r in receipt["reviewers"]))
+    used = {same_person(w) for w in writers}
+    readers, findings, incomplete, retried = [], [], [], []
+    for name, model in ((r["name"], r["model"]) for r in receipt["reviewers"]):
+        if sent[name]["model"] != model:
+            raise ValueError(f"{name}: expected model {model}")
+        *earlier, last = sent[name]["tries"]
+        for attempt in (*earlier, last):
+            thread = same_person(attempt["reader"])
+            if thread in used or ("reply" in attempt and not thread):
+                raise ValueError(f"{name}: the reader thread wrote this file or already read it")
+            used.update({thread} - {""})
+        if any("reply" in attempt or attempt["refused"] for attempt in earlier):
+            raise ValueError(f"{name}: a reader that replied was asked again")
+        retried += [dict(reviewer=name, thread=a["reader"].strip(), reason=a["failed"]) for a in earlier]
+        found, why = last_word(receipt, last)
+        findings += [dict(f, reviewer=name) for f in found]
+        if why:
+            incomplete.append(dict(reviewer=name, thread=last["reader"].strip(), reason=why))
+        readers.append(dict(name=name, model=model, thread=same_person(last["reader"])))
+    records = []
+    for check, kind in BLOCKING.items():
+        faulty = {f["section"] for f in findings if f["kind"] in (kind, UNREADABLE)}
+        # A blocking finding about the whole report, or about a section the report does not have, clears nothing.
+        cleared = [i for i in receipt["sections"] if i not in faulty] if faulty <= set(receipt["sections"]) and not incomplete else []
+        records.append(dict(t="check", kind="judgment", check=check, passed=not faulty and not incomplete, by="vouch judge", readers=readers,
+                            fp=receipt["sha256"], submission=receipt["submission"], cleared=cleared, findings=findings,
+                            incomplete=incomplete, retried=retried))
+    return records
