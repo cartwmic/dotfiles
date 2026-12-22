@@ -195,6 +195,8 @@ def do_deterministic_digest(call, args, fs, now, cutoff):
             )
             closed_leads = db_res["closed_leads"]
             decisions = db_res["decisions_ended"]
+            if db_res["threads_error"]:
+                source_errors.append(db_res["threads_error"])
         except Exception as error:
             source_errors.append("statev2.sqlite: %s" % error)
     else:

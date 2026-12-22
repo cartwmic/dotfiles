@@ -89,7 +89,8 @@ PR suffix: the same receipt fields plus repo, pr and failed_stage), and the erro
                               items never count (null if `open-items --json` failed)
   open_items (its item count), open_items_unmatched_paused, open_items_orphan (when open-items.json reads cleanly), and open_items_error
   (when it cannot be read). Both modes record actions_error when actions.jsonl cannot be read and stewards_error
-  when steward-threads.json exists but cannot be read or decoded. A missing steward registry is allowed.
+  when steward-threads.json exists but cannot be read or decoded. A missing steward registry is allowed. threads_error counts and
+  names the T3 thread rows whose data could not be decoded; the list says so too, because a lead may be missing from it.
 Course-change checks, from these fields and utc: gate_missed_max_age_h at 12 or more in the first 7 days; gate_duplicates_top_block above 0
 after day 3; any gate_unmapped above 0; card_item_duplicates above 0 for more than one scan; any `null` in a gate field. The old open_items checks are unchanged. Never a title or message text.
 A failure to write the log never changes the outcome.
@@ -1062,7 +1063,9 @@ def main(argv=None):
             fields["workflow_rows_error"] = workflow_error
     if data.get("stewards_error"):
         text += "\n(%s. Stewards may appear as leads.)\n" % one_line(data["stewards_error"], 120)
-    source_errors = {key: data[key] for key in ("open_items_error", "actions_error", "stewards_error") if data.get(key)}
+    if data["threads_error"]:
+        text += "\n(%s. Leads may be missing.)\n" % data["threads_error"]
+    source_errors = {key: data[key] for key in ("open_items_error", "actions_error", "stewards_error", "threads_error") if data.get(key)}
     read_failed = bool(source_errors or read["json_error"] or read["measures_error"] or read["fold_errors"] or workflow_error)
     sys.stdout.write(text)
     log_row({**row, "outcome": "partial" if read_failed else "ok", "duration_ms": int((time.monotonic() - started) * 1000),

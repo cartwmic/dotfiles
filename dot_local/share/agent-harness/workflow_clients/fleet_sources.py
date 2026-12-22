@@ -364,6 +364,15 @@ def parse_workflow_alerts(lines, cutoff=None, until=None):
     return alerts
 
 
+def unreadable_threads_error(thread_ids):
+    """One source error naming the thread rows whose payload is not a JSON object, or None. IDs only, never a title."""
+    if not thread_ids:
+        return None
+    shown = ", ".join(thread_ids[:3])
+    more = " and %d more" % (len(thread_ids) - 3) if len(thread_ids) > 3 else ""
+    return "statev2.sqlite: %d thread%s could not be decoded: %s%s" % (len(thread_ids), "" if len(thread_ids) == 1 else "s", shown, more)
+
+
 def receipt_ids(rec):
     """What a log needs to say which receipt was shown. Without a run or change ID, the receipt's own details name it."""
     ids = {"change_id": rec["change_id"], "run": rec["run"], "action": rec["action"]}
@@ -522,6 +531,24 @@ def _last_message_text(con, thread_id):
     return str(row[0] or "") if row and row[0] is not None else ""
 
 
+def _unreadable_thread_ids(con):
+    """Live threads whose payload is not a JSON object, settled or not: the settledAt filter reads such a row as never settled.
+
+    A readable thread has a root ID, so T3's root-thread index leaves only bad rows to check and no payload is decoded.
+    The result is the same without that index, only slower. Both conditions hold for every bad row.
+    """
+    return [tid for tid, in con.execute(
+        """
+        SELECT t.thread_id
+        FROM orchestration_v2_projection_threads t
+        WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
+          AND (CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.lineage.rootThreadId') END) IS NULL
+          AND (CASE WHEN json_valid(t.payload_json) THEN json_type(t.payload_json) END) IS NOT 'object'
+        ORDER BY t.thread_id
+        """
+    )]
+
+
 def _latest_run_status(con, thread_id):
     row = con.execute(
         """
@@ -579,6 +606,7 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
     """Read leads, workflows, questions and decisions from statev2.sqlite in read-only mode.
 
     Closed leads and ended runs are those with cutoff <= time < until; without `until` there is no upper bound.
+    `threads_error` names live threads whose data could not be decoded, or is None; they are in no other list.
     Only open leads and runs require project data and thread links.
     A missing table used by the requested subsets raises sqlite3.OperationalError
     even when there are no rows.
@@ -630,11 +658,14 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
         last_messages = {}
         other_threads = {}
 
+        unreadable = set(_unreadable_thread_ids(con))
+
         def ingest(rows, dest, want_status):
             for tid, title, cat, uat, pj, wroot in rows:
                 try:
-                    payload = json.loads(pj or "{}")
+                    payload = json.loads(pj or "")
                 except ValueError:
+                    unreadable.add(tid)
                     continue
                 if not is_lead_thread(tid, payload, coordinator_id=coordinator_id, steward_ids=steward_ids):
                     if include_runs and want_status:
@@ -770,6 +801,7 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
 
         return {
             "threads": threads,
+            "threads_error": unreadable_threads_error(sorted(unreadable)),
             "other_threads": other_threads,
             "closed_leads": closed_leads,
             "active_runs": active_runs,

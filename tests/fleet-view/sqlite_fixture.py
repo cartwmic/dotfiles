@@ -99,6 +99,11 @@ def add_thread(con, tid, project_id, title, prov, updated_at, *, created_by="age
         )
 
 
+def set_payload(con, tid, raw):
+    """Replace a thread's stored payload with exactly this text, such as one that does not decode."""
+    con.execute("UPDATE fixture_rows SET data = json_set(data, '$.payload_json', ?) WHERE kind = 'thread' AND data->>'$.thread_id' = ?", (raw, tid))
+
+
 def pr_obj(repo, number, state="open", url=None):
     return {
         "host": "github.com",

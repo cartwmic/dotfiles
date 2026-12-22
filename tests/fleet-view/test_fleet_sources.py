@@ -13,7 +13,7 @@ import sys
 import tempfile
 import unittest
 
-from sqlite_fixture import add_thread, add_wait, add_workflow, make_db, pr_obj
+from sqlite_fixture import add_thread, add_wait, add_workflow, make_db, pr_obj, set_payload
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tests/support"))
@@ -61,6 +61,11 @@ class FleetSourcesPure(unittest.TestCase):
         self.assertEqual([fs.in_window(when, start, NOW) for when in (start - tick, start, NOW - tick, NOW)], [False, True, True, False])
         self.assertTrue(fs.in_window(NOW, start))
         self.assertTrue(fs.in_window(start, until=NOW))
+
+    def test_unreadable_threads_are_counted_and_the_first_three_named(self):
+        self.assertIsNone(fs.unreadable_threads_error([]))
+        self.assertEqual(fs.unreadable_threads_error(["a"]), "statev2.sqlite: 1 thread could not be decoded: a")
+        self.assertEqual(fs.unreadable_threads_error(["a", "b", "c", "d"]), "statev2.sqlite: 4 threads could not be decoded: a, b, c and 1 more")
 
     def test_is_lead_thread_is_purely_structural_and_filters_non_leads(self):
         ok = {"createdBy": "agent", "lineage": {"parentThreadId": None}}
@@ -803,6 +808,44 @@ class EndToEnd(unittest.TestCase):
                 self.assertEqual([(r["counts"]["fyis_read"], r["counts"]["fyis_displayed"]) for r in rows[:2]], [(read, 0), (read, read)])
                 if read:
                     self.assertEqual(printed[2], "Nothing new since 2026-12-20T14:05:00.000000Z.\n")
+
+    UNREADABLE = "statev2.sqlite: 1 thread could not be decoded: bad"
+    UNREADABLE_PAYLOADS = {"open": '{"createdBy": "agent", "settledAt": null', "settled": '{"createdBy": "agent", "settledAt": "%s"' % NOW_ISO, "not an object": "[]"}
+
+    def unreadable_db(self, name):
+        """A database with one bad thread row, beside a readable lead and an archived bad row that nobody needs."""
+        path = self.tmp / ("unreadable-%s-%s.sqlite" % (name, self.id().rsplit(".", 1)[-1]))
+        con = make_db(path)
+        add_thread(con, "good", "p-hq", "Readable lead", "codex", NOW_ISO)
+        for tid in ("bad", "bad-archived"):
+            add_thread(con, tid, "p-hq", "Lost lead", "codex", NOW_ISO)
+            set_payload(con, tid, self.UNREADABLE_PAYLOADS[name])
+        con.execute("UPDATE fixture_rows SET data = json_set(data, '$.archived_at', ?) WHERE data->>'$.thread_id' = 'bad-archived'", (NOW_ISO,))
+        con.commit()
+        con.close()
+        return str(path)
+
+    def test_the_digest_reports_a_thread_it_cannot_decode_instead_of_quiet(self):
+        for name in self.UNREADABLE_PAYLOADS:
+            with self.subTest(name=name):
+                env = dict(self.env, COORDINATOR_DIGEST_DB=self.unreadable_db(name))
+                result = inproc.run_script(DIGEST, "--since", "1m", env=env, isolated=False)
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                self.assertIn(self.UNREADABLE, result.stderr)
+                row = json.loads((self.ops / "decision-cli.jsonl").read_text().splitlines()[-1])
+                self.assertEqual((row["outcome"], row["quiet"], row["source_errors"]), ("cli-error", None, [self.UNREADABLE]))
+
+    def test_fleet_view_says_a_thread_could_not_be_decoded_and_logs_partial(self):
+        for name in self.UNREADABLE_PAYLOADS:
+            env = dict(self.env, FLEET_VIEW_T3_DB=self.unreadable_db(name))
+            for args, code in (([], 0), (["--gate-measures"], 1)):
+                with self.subTest(name=name, args=args):
+                    view = inproc.run_script(FLEET_VIEW, *args, env=env, isolated=False)
+                    self.assertEqual(view.returncode, code, view.stderr)
+                    self.assertIn("(%s. Leads may be missing.)" % self.UNREADABLE, view.stdout)
+                    self.assertEqual("Readable lead" in view.stdout, not args)
+                    row = json.loads((self.ops / "fleet.jsonl").read_text().splitlines()[-1])
+                    self.assertEqual((row["outcome"], row["threads_error"]), ("partial", self.UNREADABLE))
 
     def test_fleet_view_fails_closed_on_missing_default_db(self):
         empty_home = self.tmp / "empty-home"
