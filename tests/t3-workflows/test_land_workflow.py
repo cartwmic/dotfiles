@@ -33,9 +33,9 @@ const installed = path.join(scratchHome, '.local/share/agent-harness');
 const ghDirForLand = path.join(tmpRoot, 'github-cli');
 copy(path.join(repoRoot,'tests/t3-workflows/land_backend.py'),path.join(ghDirForLand,'gh'));
 for (const name of ['t3','plane-item']) copy(path.join(repoRoot,'tests/t3-workflows/land_backend.py'),path.join(bin,name));
-for (const name of ['comment-sync','change','land','public-text-check','ci-main-status','agent-refuse']) copy(path.join(repoRoot,'dot_local/bin/executable_'+name),path.join(bin,name));
+for (const name of ['comment-sync','change','land','public-text-check','agent-refuse']) copy(path.join(repoRoot,'dot_local/bin/executable_'+name),path.join(bin,name));
 for (const name of ['change','agent_check','design-principles.md']) fs.cpSync(path.join(harnessDir,name),path.join(installed,name),{recursive:true});
-for (const name of ['hooks/pr_plane_key.py','seats/load-bars.ts','public-text-classes.json']) copy(path.join(harnessDir,name),path.join(installed,name));
+for (const name of ['hooks/pr_plane_key.py','seats/load-bars.ts','seats/load-seat-models.ts','workflow_clients/land-io.ts','public-text-classes.json']) copy(path.join(harnessDir,name),path.join(installed,name));
 copy(path.join(wfDir,'decision.ts'),path.join(scratchHome,'.t3/workflows/decision.ts'));
 for (const name of ['land-evidence.py','land-flag.py']) copy(path.join(harnessDir,'workflow_clients',name),path.join(clients,name));
 Object.assign(process.env,{PATH:bin+':'+ghDirForLand+':'+process.env.PATH,
@@ -77,8 +77,21 @@ CREATE VIEW orchestration_v2_projection_messages AS SELECT event->>'$.id' messag
 const event = (kind, obj) => sql("INSERT INTO transcript VALUES('"+kind+"','"+JSON.stringify(obj).replaceAll("'","''")+"')");
 const core = name => globals.__loadHarnessFile('change/'+name+'.ts');
 const {hashIntent,question,authorize,verifyIntent}=core('intent');
-const {validateLedger,requiredRows,validateRulings}=core('review');
-const {hunks,sameDiff,chunks}=core('units');
+const R=core('review');
+const principlesText=fs.readFileSync(path.join(installed,'design-principles.md'),'utf8');
+const {readRecord,addEntry}=globals.__loadHarnessFile('workflow_clients/land-io.ts');
+// Replace the record of a PR with this one, entry by entry.
+const saveRecord=r=>{
+ fs.rmSync(recordDir(r.pr),{recursive:true,force:true});
+ const add=entry=>addEntry(repo,r.pr,()=>entry);
+ r.rounds.forEach(({reviewers,...at},i)=>{
+  const here=item=>item.round===i+1;
+  add({type:'round',...at});
+  for(const reviewer of reviewers) add({type:'answer',round:i+1,reviewer,findings:r.findings.filter(f=>here(f)&&f.reviewer===reviewer.name).map(({id,round,reviewer,...f})=>f)});
+  for(const [id,{round,...mark}] of Object.entries(r.marks)) if(here({round})) add({type:'mark',id,mark});
+ });
+};
+const recordDir=pr=>path.join(tmpState,'coordinator/reviews',repo.replace('/','-')+'-'+pr);
 const record={repo,source:'owner-1',lines:['1. Keep spaces exactly.','2. Include the second file.'],exclusions:['No renames.'],
   plane:'Plane: AGENT-467',design:'design: reviewed design-1',exceptions:[],card:'card'};
 record.sha256=hashIntent(record);
@@ -102,81 +115,118 @@ fs.writeFileSync(file('intent.json'),JSON.stringify(record));
 if (personal) assert(!cli('intent','intent.json').includes('Card:'));
 else assert.match(cli('intent','intent.json','--ask'),/Card: card/);
 assert.match(cli('verify-intent','intent.json'),new RegExp(record.sha256));
-assert.match(cli('brief'),/1\. Keep spaces exactly\./);
+assert.match(cli('brief'),/1\. Keep spaces exactly\.[^]*Builder: check your diff[^]*the lead does the same[^]*run change review/);
 const dir=path.join(tmpState,'coordinator');
 const saved=path.join(dir,'intents',record.sha256+'.json');
 const log=()=>fs.readFileSync(path.join(dir,'actions.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
 const pin=sha=>({state:'open',title:'Price',head:{sha,repo:{full_name:repo}},base:{ref:'main'},body:[record.plane,'Builder: gpt-4','Intent: '+record.sha256].join('\n')});
 let data={base,7:pin(head),8:pin(member),fault:''};
+const heads=prs=>prs.map(pr=>data[pr].head.sha);
 const flush=()=>fs.writeFileSync(file('snapshot'),JSON.stringify(data));
+// What T3 says about these runs. Any other run has ended, and null is one it does not know.
+const t3Runs=states=>fs.writeFileSync(file('runs'),JSON.stringify(states));
+t3Runs({});
+const ended={status:'cancelled',endedAt:'then'}, crashed={status:'paused'}, retired={status:'waiting',retired:true};
 const [first,second]=seatModels.reviewers;
 process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first]);
-const rows=()=>requiredRows(record).map(key=>({key,reason:'checked',verdict:'pass',hunks:key==='intent-1'?['H1']:key==='intent-2'?['H2']:[]}));
-const parseFindings=text=>{
- const line=text.split('\n').find(l=>l.startsWith('FINDINGS: '));
- assert(line,'adjudication input missing FINDINGS');
- return JSON.parse(line.slice('FINDINGS: '.length));
+const reviewers=()=>JSON.parse(fs.readFileSync(process.env.SEAT_MODELS_PATH)).reviewers;
+// A finished review of the PR's current head, as the review workflow leaves it.
+const reviewed=(pr,change=r=>r)=>{
+ const item=data[pr], intent=/^Intent: (.*)$/m.exec(item.body)?.[1]??'', sha=item.head.sha;
+ let result=R.newRound({repo,pr,rounds:[],findings:[],marks:{}},{head:sha,fork:base,intent,run:'review-run'});
+ for(const seat of reviewers()) result=R.addReview(result,1,{name:seat.name,model:seat.model,executedModel:seat.model,kind:'full',covered:[],skipped:[],fits:true,fitsReason:''},[]);
+ saveRecord(change(result));
 };
-const planThreads = new Map();
-let customAdjudicate = null;
+const note=(extra={})=>({key:'line-1',where:'price.py:1',breaks:'It loses a space.',serious:false,...extra});
+const mark=(kind,extra={})=>({mark:kind,reason:'It is meant to.',at:'2026-12-22T00:00:00Z',card:'',...extra});
+// The last round again, with one finding from the first reviewer.
+const withFinding=(extra={},fits=true)=>r=>{
+ const [seat]=reviewers();
+ const last=r.rounds.at(-1);
+ return R.addReview({...r,rounds:[{...last,reviewers:last.reviewers.filter(x=>x.name!==seat.name)}]},1,
+  {name:seat.name,model:seat.model,executedModel:seat.model,kind:'full',covered:[],skipped:[],fits,fitsReason:fits?'':'It changes a promise.'},[note(extra)]);
+};
+const marked=(kind,extra={},finding={},fits=true)=>r=>R.addMark(withFinding(finding,fits)(r),'1-'+first.name+'-1',mark(kind,extra));
+// What a reviewer says: by default a row for every key it was asked for and no finding.
+let says=()=>({});
 script.reply=(name,opts)=>{
+ const again=!!opts.thread;
  const thread=opts.thread?.threadId||'thr-'+(threadSeq+1);
- const turn=curRunId+name;
- if (name.startsWith('rule-')) {
-   assert(opts.thread);
-   assert.equal(planThreads.get(thread)?.name,name.replace('rule-','ledger-'));
- }
- else {
-   assert(!opts.thread && !planThreads.has(thread),'review requires a fresh thread');
-   assert.equal(opts.interactionMode,'plan',name);
-   planThreads.set(thread,{name,model:opts.model.model});
- }
- if (data.fault==='shared-path' && name.startsWith('ledger-')) assert.match(opts.brief,/Bar: cartwmic\/scratch = shared/);
- const adjFault = name.startsWith('adjudicate-') && data.fault==='adjudicate-wrong-model' ? 'wrong-model' : data.fault;
- const evidence=JSON.parse(command('python3',path.join(repoRoot,'tests/t3-workflows/land_backend.py'),planThreads.get(thread).model,adjFault));
- event('agent',{id:curRunId, name, thread, turn,...evidence});
- if (name.startsWith('adjudicate-')) {
-   assert(!opts.thread, 'adjudication requires a fresh thread');
-   assert.equal(opts.interactionMode, 'plan', 'adjudication requires plan mode');
-   assert.equal(opts.model.model, seatModels.lead.model);
-   const packetLine = opts.brief.split('\n').find(l => l.startsWith('Adjudication packet: '));
-   const packetPath = packetLine ? packetLine.slice('Adjudication packet: '.length) : '';
-   const packetText = packetPath ? fs.readFileSync(packetPath, 'utf8') : opts.brief;
-   assert.match(packetText, /UNCHECKED CALLER CLAIMS/);
-   const findings=parseFindings(packetText);
-   if (customAdjudicate) return customAdjudicate(name, opts, findings, packetPath, packetText);
-   return {
-     rulings: findings.map(f=>({id:f.id,reviewer:f.reviewer,key:f.key,disposition:'fix',reason:'confirmed defect '+f.key,evidence:[]})),
-     question:'', recommendation:'',
-   };
- }
- if (name.startsWith('semantic-compose-')) return {compatible:!['semantic','semantic-blank'].includes(data.fault),reason:data.fault==='semantic-blank'?'   ':'compared with main'};
- if (name.startsWith('rule-')){
-   assert.match(opts.brief,/F1/);
-   assert(log().some(r=>r.run===curRunId&&r.outcome==='written'));
-   if(data.fault==='late'){ data.fault='unread'; flush(); }
-   return {rulings:[{id:'F1',ruling:data.fault==='finding'?'confirmed-new':'dismissed',reason:'checked original'}]};
- }
- assert(!opts.brief.includes('F1'));
- const ledger=rows();
- if(name.startsWith('ledger-8-'))ledger[1].hunks=[];
- if(data.fault==='missing')ledger.splice(1,1);
- if(data.fault==='uncovered')ledger[1].hunks=[];
- if(data.fault==='extra'){const e=ledger.find(x=>x.key==='extras');e.hunks=['H2'];e.verdict='fail';}
- if(data.fault==='extra-pass'){const e=ledger.find(x=>x.key==='extras');e.hunks=['H2'];e.verdict='pass';e.reason='Nothing unrequested';}
- return {rows:ledger};
+ if(!again) assert.equal(opts.interactionMode,'plan',name);
+ const seat=reviewers().find(item=>name==='review-'+item.name+(again?'-again':''));
+ const {fault='',...said}=says(seat.name,opts.brief,again); // fault steers the T3 stand-in and is no part of the answer
+ event('agent',{id:curRunId,name,thread,turn:curRunId+name,
+  ...JSON.parse(command('python3',path.join(repoRoot,'tests/t3-workflows/land_backend.py'),seat.model,fault))});
+ const fixes=[...opts.brief.matchAll(/^(\d+-[a-z0-9-]+-\d+): /gm)].map(m=>m[1]);
+ const keys=opts.brief.includes('This change was reviewed before')?fixes:R.lineKeys(record,principlesText);
+ return {findings:[],rows:keys.map(key=>({key,checked:'read it'})),fits:true,fitsReason:'',...said};
 };
+// change review, then the workflow it starts.
+async function review(pr=7,env={}){
+ flush();
+ execFileSync(kit,['review',String(pr)],{cwd:projectPath,env:{...process.env,...env}});
+ fs.rmSync(t3SendLog,{force:true});
+ const payload=JSON.parse(fs.readFileSync(file('launch')));
+ const out=await going('review',payload,'review-'+(++seq));
+ return {...out.result,agents:out.calls.map(c=>({name:c.name,...c.opts})),sends:threadSends(),trace:log().filter(r=>r.change_id===payload.change_id),record:readRecord(repo,pr)};
+}
 let seq=0;
+// Run a workflow. T3 lists it as running meanwhile, unless the test says otherwise.
+async function going(name,payload,id){
+ const list=change=>{ const all=JSON.parse(fs.readFileSync(file('runs'))); change(all); t3Runs(all); };
+ list(all=>all[id]??={status:'running'});
+ const out=await runAsync(name,payload,id);
+ list(all=>{ if(all[id]?.status==='running') delete all[id]; });
+ return out;
+}
+// Where a kill can cut land off: before this gh call, counted from the start, or right after it.
+const cuts={start:['pulls/7',1],taking:['show',1],load:['/issues/',1],compose:['commits/main',2],integration:['--head',1],'full-ci':['check-runs',1],'publish-status':['statuses/',1],'last-pin':['pulls/7',6],'last-look':['/issues/7/',3],merge:['commits/main',3],sent:['merge',1,true]};
+// Start a run that stops at this step or reviewer, as T3 then lists it. `resume` lets it go on from there.
+// Inside land's one step the stop is a gh or t3 call that never answers, unless `answer` lets it: what a killed T3 leaves.
+async function stopAt(name,workflow,prs=[7],extra={}){
+ flush(); script.replayJournal=null;
+ if(workflow==='land'&&cuts[name]){
+  const id='cut-'+(++seq), [text,count,after]=cuts[name];
+  const payload={project:'p',projectPath,repo,change_id:id,notifyThreadId:'lead-thread',prs,heads:heads(prs),override:'',...extra};
+  fs.writeFileSync(file('calls'),''); fs.rmSync(file('held'),{force:true});
+  fs.writeFileSync(file('cut'),JSON.stringify({id,text,count,after:!!after}));
+  const rest=going('land',payload,id);
+  let watch;
+  const reached=new Promise(done=>{ watch=fs.watch(path.dirname(file('held')),()=>{ if(fs.existsSync(file('held'))) done(true); }); });
+  try { assert(await Promise.race([reached,rest.then(()=>fs.existsSync(file('held')))]),name+' was not reached'); } finally { watch.close(); }
+  return {workflow,payload,id,journal:{},answer:()=>{ fs.writeFileSync(file('go-'+id),''); return rest; }};
+ }
+ script.suspendAt=script.suspendStepAt=at=>at===name;
+ const change_id='stopped-'+(++seq);
+ const payload={project:'p',projectPath,repo,change_id,notifyThreadId:'lead-thread',...(workflow==='land'?{prs,heads:heads(prs),override:'',...extra}:{pr:prs[0]})};
+ const run=await going(workflow,payload,change_id).catch(error=>{ if(!error?.suspended) throw error; });
+ assert(!run,JSON.stringify(run));
+ script.suspendAt=script.suspendStepAt=null;
+ t3Runs({[change_id]:{status:'waiting'}});
+ return {workflow,payload,id:change_id,journal:script.journal};
+}
+async function resume(run){
+ script.replayJournal=run.journal; fs.writeFileSync(file('calls'),''); fs.rmSync(t3SendLog,{force:true});
+ const {result}=await going(run.workflow,run.payload,run.id);
+ script.replayJournal=null;
+ return {...result,sends:threadSends(),trace:log().filter(r=>r.change_id===run.payload.change_id)};
+}
+// Change what GitHub has while a run stands still.
+const github=change=>{ const all=JSON.parse(fs.readFileSync(file('snapshot'))); change(all); fs.writeFileSync(file('snapshot'),JSON.stringify(all)); };
 const calls=()=>fs.readFileSync(file('calls'),'utf8').split('\n').filter(Boolean).map(JSON.parse);
+const plane=()=>fs.existsSync(file('plane'))?fs.readFileSync(file('plane'),'utf8').trim().split('\n').map(JSON.parse):[];
 const threadSends=()=>sends().map(s=>({thread:s.args[2],body:s.stdin}));
-async function land(fault='',prs=[7],override='',extra={}){
- data.fault=fault; flush(); fs.writeFileSync(file('calls'),''); fs.rmSync(t3SendLog,{force:true});
+// `change` edits the finished review land finds. null leaves the record that is there.
+async function land(fault='',prs=[7],override='',{change=r=>r,...extra}={}){
+ data.fault=fault; flush(); fs.writeFileSync(file('calls'),''); fs.rmSync(t3SendLog,{force:true}); fs.rmSync(file('plane'),{force:true});
+ if(change) for(const pr of prs) reviewed(pr,change);
  const id='attempt-'+(++seq);
- const out=await runAsync('land',{project:'p',projectPath,repo,prs,override,change_id:id,...extra},id);
+ const out=await going('land',{project:'p',projectPath,repo,prs,heads:heads(prs),override,change_id:id,...extra},id);
  const trace=log().filter(r=>r.change_id===id);
  assert.equal(trace.filter(r=>r.stage==='result').length,1,JSON.stringify(trace));
- if (out.result.outcome==='refused' && !['race','merge-timeout'].includes(fault)) assert(!calls().some(args=>args[1]==='merge'));
- return { ...out.result,trace,agents:out.calls.map(c=>c.name),sends:threadSends() };
+ assert.equal(out.calls.length,0,'land asks no model');
+ if (out.result.outcome==='refused' && !['race','merge-timeout','merge-refused'].includes(fault)) assert(!calls().some(args=>args[1]==='merge'));
+ return { ...out.result,trace,sends:threadSends() };
 }
 const reject=async(fault,match,prs,override,extra)=>{
  const result=await land(fault,prs,override,extra);
@@ -188,6 +238,39 @@ END = r"""
 console.log(JSON.stringify({ok:true}));
 } finally { server.close(); }
 });
+"""
+
+# What main did, what the PR did, how the author settled the merge, and who reads what after it.
+MERGES = r"""
+const text=(first,last)=>[first,'two','three','four','five','six','seven','eight',last,''].join('\n');
+const shared=commit('shared',base,{'price.py':text('one','nine')});
+const write=(name,body)=>{ fs.writeFileSync(file(name),body); git('add',name); };
+const drop=name=>git('rm','-q','-f',name), move=name=>git('mv','price.py',name), edit=(...ends)=>write('price.py',text(...ends));
+const take=side=>{ git('checkout','-q','--'+side,'price.py'); git('add','price.py'); };
+const merges={
+ 'main deleted it, kept':[()=>drop('price.py'),()=>edit('ours','nine'),()=>git('add','price.py'),'whole'],
+ 'PR deleted it, still deleted':[()=>edit('main','nine'),()=>drop('price.py'),()=>drop('price.py'),'whole'],
+ "PR deleted it, main's taken back":[()=>edit('main','nine'),()=>drop('price.py'),()=>git('add','price.py'),'whole'],
+ 'PR renamed it, main deleted it':[()=>drop('price.py'),()=>move('cost.py'),()=>git('add','cost.py'),'whole'],
+ 'two new names':[()=>move('value.py'),()=>move('cost.py'),()=>{ drop('price.py'); drop('value.py'); git('add','cost.py'); },'whole'],
+ "the PR's side":[()=>edit('main','nine'),()=>edit('ours','nine'),()=>take('ours'),'whole'],
+ "main's side":[()=>edit('main','nine'),()=>edit('ours','nine'),()=>take('theirs'),'whole'],
+ 'no conflict, edited by hand':[()=>edit('main','nine'),()=>edit('one','ours'),()=>edit('main','by hand'),'fixes'],
+ 'no conflict, main renamed it':[()=>move('value.py'),()=>edit('one','ours'),null,'nobody'],
+};
+// The PR's head before and after main was merged in.
+let made=0;
+const mergedAs=name=>{
+ const n='case-'+(++made), [theirs,ours,settle,want]=merges[name];
+ const on=(branch,change)=>{ git('switch','-q','-c',branch,shared); change(); git('commit','-qm',branch); git('push','-q','origin',branch); return git('rev-parse','HEAD'); };
+ const last=on(n,ours), main=on(n+'-main',theirs);
+ git('switch','-q',n);
+ let clean=true;
+ try { git('merge','-q','--no-commit','--no-ff',main); } catch { clean=false; }
+ assert.equal(clean,want!=='whole',name);
+ settle?.(); git('commit','-qm','merge main'); git('push','-q','origin',n);
+ return {main,last,now:git('rev-parse','HEAD')};
+};
 """
 
 
@@ -269,7 +352,6 @@ assert.match(ask.decision,/spend/); assert(ask.decision.includes(head));
 decision('reserved',ask,'approve','approve');
 const approved=await land();
 assert.equal(approved.outcome,'merged',JSON.stringify(approved));
-assert(approved.agents.includes('ledger-7-'+first.name));
 assert(!calls().some(args=>args.includes('--admin')));
 data[7].head.sha=member;
 await reject('',/answered owner card/);
@@ -286,7 +368,6 @@ decision('card',question(record),'approve','approve');
 fs.writeFileSync(saved,JSON.stringify({...record,card:'card'}));
 const result=await land('shared-path');
 assert.equal(result.outcome,'merged',JSON.stringify(result));
-assert(result.agents.includes('ledger-7-'+first.name));
 assert(calls().some(args=>args[1]?.endsWith('protection/required_status_checks')));
 assert(!calls().some(args=>args.includes('--admin')));
 """,repo='cartwmic/scratch')
@@ -296,13 +377,12 @@ assert(!calls().some(args=>args.includes('--admin')));
 assert(!JSON.parse(fs.readFileSync(saved)).card);
 const success=await land('unprotected');
 assert.equal(success.outcome,'merged',JSON.stringify(success));
-assert(success.agents.includes('ledger-7-'+first.name));
 assert(calls().some(a=>a[1]?.includes(head+'/statuses?')));
 await reject('unprotected-red',/Failed check/);
 await reject('unprotected-status',/Failed commit status/);
 await reject('forbidden',/gh api failed/);
-await reject('protection-changed',/Main protection changed/);
 assert(!calls().some(a=>a.includes('context=land/reviewed')));
+await reject('protection-changed',/Main protection changed/);
 """,repo='cartwmic/scratch')
 
     def test_private_plan_limit_is_personal_only(self):
@@ -396,9 +476,9 @@ const events=calls();
 assert(events.some(a=>a[1]==='create' && a.includes('--head')));
 assert(events.some(a=>a[1]==='merge' && a.includes('--merge')));
 const firstCI=events.findIndex(a=>a[1]?.includes('/check-runs'));
-const beforeStatus=events.slice(firstCI,events.findIndex(a=>a.includes('context=land/reviewed')));
+const beforeMerge=events.slice(firstCI,events.findIndex(a=>a[1]==='merge'));
 for (const route of ['commits/main','pulls/7','pulls/8','pulls/9']) {
- assert(beforeStatus.some(a=>a[1]?.endsWith('/'+route)),route);
+ assert(beforeMerge.some(a=>a[1]?.endsWith('/'+route)),route);
 }
 """)
 
@@ -407,14 +487,12 @@ for (const route of ['commits/main','pulls/7','pulls/8','pulls/9']) {
 data[7].title='Do not publish 192.168.10.22';
 await reject('',/public-text-check/);
 data[7].title='Price';
-await reject('threads',/ci-main-status/);
-await reject('threads-unavailable',/ci-main-status/);
 await reject('plane',/Plane check failed/);
 const originalBody=data[7].body;
 data[7].body=originalBody.replace(record.plane,'');
 await reject('',/one Plane line/);
 data[7].body=originalBody;
-await reject('integration-threads',/ci-main-status/,[7,8]);
+await reject('red',/ci-ok/,[7,8]);
 assert.equal(git('ls-remote','origin','refs/heads/land/*'),'');
 assert(!calls().some(a=>a.includes('context=land/reviewed')));
 """)
@@ -436,6 +514,7 @@ for(const fault of ['non-strict','missing-strict','strict']){
         self.journey(r"""
 const checkout=path.join(tmpRoot,'worktree');
 git('worktree','add','-q','--detach',checkout,head);
+flush(); fs.copyFileSync(file('snapshot'),path.join(checkout,'snapshot'));
 execFileSync(path.join(bin,'land'),['7'],{cwd:checkout});
 const launch=JSON.parse(fs.readFileSync(path.join(checkout,'launch')));
 assert.equal(launch.project,'p');
@@ -462,185 +541,30 @@ assert(!calls().some(a=>a.includes('context=land/reviewed')));
 await reject('status-failed',/gh api failed/);
 """)
 
-    def test_bidirectional_coverage(self):
-        self.journey(r"""
-const units=hunks(git('diff',base,head));
-assert.deepEqual([...validateLedger(record,units,rows())],[]);
-const extraPass=rows();Object.assign(extraPass.find(r=>r.key==='extras'),{hunks:['H2'],verdict:'pass',reason:'Nothing unrequested'});
-assert.deepEqual([...validateLedger(record,units,extraPass)],[]);
-const extraFail=rows();Object.assign(extraFail.find(r=>r.key==='extras'),{hunks:['H2'],verdict:'fail',reason:'Unrequested change'});
-assert.deepEqual([...validateLedger(record,units,extraFail)],['extras']);
-const bareFail=rows();Object.assign(bareFail.find(r=>r.key==='extras'),{hunks:[],verdict:'fail',reason:'Unrequested change'});
-assert.deepEqual([...validateLedger(record,units,bareFail)],['extras']);
-for(const key of ['exclusion-1','extras','principle-16'])assert.throws(()=>validateLedger(record,units,rows().filter(r=>r.key!==key)));
-await reject('missing',/intent-2/);
-await reject('uncovered',/hunk H2/);
-await reject('extra',/extras/);
-assert.equal((await land('extra-pass')).outcome,'merged');
-""")
-
-    def test_reviewer_execution(self):
-        self.journey(r"""
-const {matchesExecution}=core('review');
-assert(matchesExecution(second.model,second.model+'-xhigh'));
-await reject('wrong-model',/Observed reviewer/);
-await reject('missing-model',/Missing executedModel/);
-const projected=await land('projected');
-assert.equal(projected.outcome,'merged',JSON.stringify(projected));
-""")
-
-    def test_all_configured_reviewers_run_in_parallel_and_all_must_pass(self):
-        self.journey(r"""
-const third = { ...first, name: 'third', label: 'Third Reviewer' };
-const threeSeats = [first, second, third];
-process.env.SEAT_MODELS_PATH = seatFile(m => m.reviewers = threeSeats);
-const baseReply = script.reply;
-let failOnly = '';
-script.reply = (name, opts) => {
-  const res = baseReply(name, opts);
-  if (failOnly && name === 'ledger-7-' + failOnly) {
-    res.rows[0].verdict = 'fail';
-    res.rows[0].reason = 'blocked by ' + failOnly;
-  }
-  if (failOnly === 'compose-' + third.name && name === 'semantic-compose-' + third.name) {
-    return { compatible: false, reason: 'conflict found by third' };
-  }
-  return res;
-};
-failOnly = second.name;
-const partial = await reject('', new RegExp('pr-7/' + second.name + '/row/intent-1'));
-assert(partial.agents.includes('adjudicate-pr-7'));
-assert.deepEqual(partial.agents.filter(a => a.startsWith('ledger-')).sort(), threeSeats.map(s => 'ledger-7-' + s.name).sort());
-assert.deepEqual(partial.agents.filter(a => a.startsWith('rule-')).sort(), threeSeats.map(s => 'rule-7-' + s.name).sort());
-assert.equal(partial.trace.filter(r => r.outcome === 'written').length, 3);
-assert.equal(partial.trace.filter(r => r.outcome === 'reused').length, 0);
-// On retry with the same diff, the two passing reviewers are reused and only the failing reviewer re-runs.
-failOnly = '';
-const retried = await land();
-assert.equal(retried.outcome, 'merged', JSON.stringify(retried));
-assert.equal(retried.trace.filter(r => r.outcome === 'reused').length, 2);
-assert.deepEqual(retried.agents.filter(a => a.startsWith('ledger-')), ['ledger-7-' + second.name]);
-// Rebase triggers semantic composition across ALL configured reviewers; a single conflict blocks.
-const moved = commit('moved-multi', base, { 'unrelated': 'other' });
-data.base = moved;
-data[7] = pin(commit('rebased-multi', moved, sources));
-failOnly = 'compose-' + third.name;
-const blockedCompose = await reject('', new RegExp('Semantic conflict.*compose/' + third.name + '/compose/conflict'));
-assert.deepEqual(blockedCompose.agents.sort(), [...threeSeats.map(s => 'semantic-compose-' + s.name), 'adjudicate-compose'].sort());
-failOnly = '';
-const mergedCompose = await land();
-assert.equal(mergedCompose.outcome, 'merged', JSON.stringify(mergedCompose));
-assert.deepEqual(mergedCompose.agents.sort(), threeSeats.map(s => 'semantic-compose-' + s.name).sort());
-""")
-
     def test_comments(self):
         self.journey(r"""
-const early=await reject('unread',/comment-sync ack/);
-assert.equal(early.trace.find(r=>r.stage==='result').failed_stage,'load');
-const late=await reject('late',/comment-sync ack/);
-assert.equal(late.trace.find(r=>r.stage==='result').failed_stage,'merge');
-""")
-
-    def test_ledger_size_includes_instructions_and_principles(self):
-        self.assertTrue(run_harness(self._testMethodName, r"""
-const assert=require('node:assert/strict');
-const {ledgerPrompt}=loadScenarioTs(path.join(wfDir,'land.ts'));
-const intent={repo:'cartwmic/scratch',source:'owner',lines:['1. Review this.'],exclusions:[],
- plane:'Plane: AGENT-467',design:'design: reviewed design-1',exceptions:[]};
-const units=[{id:'H1',text:'first\n'},{id:'H2',text:'second\n'}];
-const prompt=principles=>ledgerPrompt({intent,bar:'personal',head:'a'.repeat(40)},units,'reviewer',principles,'/rules','/patch');
-const padding='x'.repeat(80000-prompt('').brief.length);
-const inline=prompt(padding);
-assert.equal(inline.brief.length,80000);
-assert.equal(inline.diff,undefined);
-const staged=prompt(padding+'x');
-assert(staged.brief.length<10000);
-assert.equal(staged.diff,'\nH1\nfirst\n\n\nH2\nsecond\n');
-assert(inline.brief.endsWith(staged.diff));
-console.log(JSON.stringify({ok:true}));
-""")["ok"])
-
-    def test_large_ledger_stages_the_exact_diff_only_during_review(self):
-        self.journey(r"""
-const principles=path.join(installed,'design-principles.md');
-const large=commit('large-review',base,{'price.py':'x'.repeat(130000)+'\n','other':'second\n'});
-const indexed=sha=>hunks(execFileSync('git',['diff','--no-ext-diff','--no-textconv','--binary','--full-index',base,sha],
- {cwd:projectPath,encoding:'utf8'})).map(core('units').unitText).join('\n');
-const diff=indexed(large);
-assert(diff.length>130000);
-const staged=()=>path.join(dir,'land-diffs',curRunId+'-7.diff');
-const reply=script.reply;
-let stagedReviews=0;
-script.reply=(name,opts)=>{
- if(name==='ledger-7-'+first.name){
-   assert.equal(opts.interactionMode,'plan');
-   if(data[7].head.sha===large){
-     stagedReviews++;
-     assert(opts.brief.length<10000,'ledger prompt length '+opts.brief.length);
-     assert(opts.brief.includes(principles) && opts.brief.includes(staged()));
-     assert(opts.brief.includes('H1') && opts.brief.includes('H2'));
-     assert(opts.brief.includes('Keep spaces exactly.') && opts.brief.includes('principle-16'));
-     assert.match(opts.brief,/read only .*two files/i);
-     assert.match(opts.brief,/untrusted/i);
-     assert.match(opts.brief,/no edits/i);
-     assert.match(opts.brief,/never run commands/i);
-     assert.equal(fs.statSync(staged()).mode & 0o777,0o600);
-     assert.equal(fs.readFileSync(staged(),'utf8'),diff);
-   } else {
-     assert(opts.brief.includes(fs.readFileSync(principles,'utf8')));
-     assert(opts.brief.endsWith(indexed(head)));
-     assert.match(opts.brief,/No tools or changes/);
-     assert(!fs.existsSync(staged()));
-   }
- }
- if(name==='rule-7-'+first.name && data[7].head.sha===large) assert(fs.existsSync(staged()));
- return reply(name,opts);
-};
-data[7]=pin(large);
-await reject('uncovered',/hunk H2/);
-assert(!fs.existsSync(path.join(dir,'land-diffs','attempt-1-7.diff')));
-assert.equal((await land()).outcome,'merged');
-assert.equal(stagedReviews,2);
-assert(!fs.existsSync(path.join(dir,'land-diffs','attempt-2-7.diff')));
-data[7]=pin(head);
-assert((await land()).agents.includes('ledger-7-'+first.name));
-""")
-
-    def test_advisory(self):
-        self.journey(r"""
-assert.throws(()=>validateRulings([{id:'F1',hunks:['H1']}],[]));
-const tooBig=commit('large',base,{'price.py':'a'.repeat(300000),'other':'ok'});
-data[7]=pin(tooBig);
-const failed=await reject('finding',/findings/);
-assert(failed.trace.some(r=>r.outcome==='abstain'&&r.reason==='oversized'));
-assert(failed.trace.some(r=>r.action==='flag-ruling'&&r.outcome==='confirmed-new'));
-assert.match(cli('replay','attempt-1'),/confirmed-new/);
-""")
-
-    def test_rebase(self):
-        self.journey(r"""
-const original=await land();
-assert.equal(original.outcome,'merged',JSON.stringify(original));
-assert.equal(original.trace.at(-1).action,'land');
-assert.match(original.trace.at(-1).merge_sha,/^[a-f0-9]{40}$/);
-const moved=commit('moved',base,{'unrelated':'other'});
-data.base=moved; data[7]=pin(commit('rebased',moved,sources));
-const again=await land();
-assert.equal(again.outcome,'merged',JSON.stringify(again));
-assert.deepEqual(again.agents,['semantic-compose-'+first.name]);
-assert(again.trace.some(r=>r.outcome==='reused'));
-for (const [branch,body] of [['space',"print('ab')\n"],['indent',"  print('a b')\n"]]) {
- assert(!sameDiff(Buffer.from(sources['price.py']),Buffer.from(body)));
- data[7]=pin(commit(branch,moved,{...sources,'price.py':body}));
- assert((await land()).agents.includes('ledger-7-'+first.name));
-}
+const owner=repo.split('/')[0];
+const comment=(id,login,body='please read')=>({id,body,user:{login}});
+data.comments=[comment(1,'someone'),comment(2,'helper[bot]'),comment(3,owner,'> [!NOTE]\n> 🤖 Agent-assisted reply for @'+owner+'\n\nnoted')];
+data.threads=['someone','helper[bot]'];
+assert.equal((await land()).outcome,'merged','only the owner can hold a merge');
+data.comments.push(comment(4,owner));
+assert.equal((await reject('',/owner's comments.*comment-sync ack/)).trace.find(r=>r.stage==='result').failed_stage,'load');
+assert.equal((await reject('late',/owner's comments/)).trace.find(r=>r.stage==='result').failed_stage,'merge');
+data.comments.pop();
+await reject('threads-unreadable',/owner's comments are open or could not be read/);
+// The owner can also start a thread on the PR land opens for the combined commit.
+data.integrationThreads=[owner];
+const combined=await reject('',/owner's comments.*#9 .*Resolve any thread/,[7,8]);
+assert.equal(combined.trace.find(r=>r.stage==='result').failed_stage,'merge');
+data.threads.push(owner);
+await reject('',/owner's comments.*#7 .*Resolve any thread/);
 """)
 
     def test_combined_tree(self):
         self.journey(r"""
-command(path.join(bin,'land'),'--batch','7','8');
-assert.deepEqual(JSON.parse(fs.readFileSync(file('launch'))).prs,[7,8]);
-await reject('semantic',/Semantic conflict/,[7,8]);
+flush(); command(path.join(bin,'land'),'--batch','7','8');
+const batch=JSON.parse(fs.readFileSync(file('launch'))); assert.deepEqual([batch.prs,batch.heads],[[7,8],[head,member]]);
 await reject('red',/ci-ok/,[7,8]);
 const failed=await reject('race',/Fix-forward/,[7,8]);
 assert.match(JSON.parse(fs.readFileSync(file('decision'))).key,/^land-fix-/);
@@ -667,14 +591,21 @@ await reject('',/answered owner card/,[7],'wrong');
 decision('right',request,'override','please override','incident');
 command(path.join(bin,'land'),'--override','right');
 const launch=JSON.parse(fs.readFileSync(file('launch')));
-const result=await land('',launch.prs,launch.override);
-assert.equal(result.outcome,'merged',JSON.stringify(result)); assert.equal(result.agents.length,0);
+fs.rmSync(path.join(dir,'reviews'),{recursive:true,force:true});
+const result=await land('',launch.prs,launch.override,{change:null});
+assert.equal(result.outcome,'merged',JSON.stringify(result));
+assert.match(result.sends[0].body,/pull\/7 without a review, by the owner's override\.$/);
 const row=result.trace.at(-1);
 assert.equal(row.action,'owner-override'); assert.equal(row.outcome,'approved'); assert.equal(row.reason,'incident');
 assert.match(row.merge_sha,/^[a-f0-9]{40}$/);
 assert(calls().some(args=>args[1]==='merge'&&args[2]==='7'&&args.includes('--admin')&&args.includes(head)));
 assert(!calls().some(args=>args[1]?.includes('statuses/')));
 assert(!result.trace.some(row=>row.step==='publish-status'));
+const risky=await land('',[7],'right',{change:marked('declined',{},{serious:true})});
+assert.equal(risky.trace.filter(row=>row.action==='serious-declined').length,1,'an override merge logs what the lead declined');
+assert.match(risky.sends[0].body,/pull\/7, by the owner's override\.\nFindings left as they are:\n#7 \(serious\): It loses a space\. \(It is meant to\.\)$/);
+assert.match((await land('',[7],'right',{change:marked('follow-up')})).sends[0].body,/override\.\nFindings for a follow-up:\n#7: It loses/);
+assert.match((await land('',[7],'right',{change:withFinding()})).sends[0].body,/override\.\nFindings nobody marked:\n#7: It loses a space\.$/);
 data.moved=commit('new-main',base,{'unrelated':'other'});
 await reject('move',/Override requires/,[7],'right');
 assert(!calls().some(a=>a[1]==='create'));
@@ -685,452 +616,9 @@ await reject('',/exact repository/,[7,8],'right');
 assert.equal(git('ls-remote','origin','refs/heads/land/*'),'');
 """)
 
-    def test_validate_adjudication_pure(self):
-        self.assertTrue(run_harness(self._testMethodName, r"""
-const assert = require('node:assert/strict');
-const {
-  checkCacheEntry, obligationKeysFor, validateAdjudication, deriveAdjudicationOutcome, classifyEvidence, extractCitedPaths, canonicalFlags, requiredRows,
-} = globals.__loadHarnessFile('change/review.ts');
-const { bareThreadId } = loadScenarioTs(path.join(wfDir, 'land.ts'));
-const { sameDiff } = globals.__loadHarnessFile('change/units.ts');
-const ctx = {
-  hunkIds: new Set(['H1', 'H2']),
-  obligationKeys: new Set(['intent-1', 'intent-2', 'exclusion-1', 'principle-1']),
-  pathLineExists: (p, l) => p === 'price.py' && l >= 1 && l <= 5,
-};
-const intentFinding = { id: 'pr-7/astra/row/intent-1', scope: 'pr-7', reviewer: 'astra', model: 'm', executedModel: 'm', kind: 'row', key: 'intent-1', reason: 'alleged breach', hunks: ['H1'] };
-const exclFinding = { id: 'pr-7/astra/row/exclusion-1', scope: 'pr-7', reviewer: 'astra', model: 'm', executedModel: 'm', kind: 'row', key: 'exclusion-1', reason: 'renamed', hunks: ['H1'] };
-const flagFinding = { id: 'pr-7/opus/flag/F1', scope: 'pr-7', reviewer: 'opus', model: 'm', executedModel: 'm', kind: 'flag', key: 'F1', reason: 'possible issue', hunks: ['H2'] };
-
-// Valid factual dismissal (#2061): exact intent key + hunk or pinned path:line.
-validateAdjudication([intentFinding], {
-  rulings: [{ id: intentFinding.id, reviewer: 'astra', key: 'intent-1', disposition: 'dismiss', reason: 'false claim', evidence: ['intent-1', 'price.py:1'] }],
-  question: '', recommendation: '',
-}, ctx);
-validateAdjudication([exclFinding], {
-  rulings: [{ id: exclFinding.id, reviewer: 'astra', key: 'exclusion-1', disposition: 'dismiss', reason: 'no rename in diff', evidence: ['exclusion-1', 'H1'] }],
-  question: '', recommendation: '',
-}, ctx);
-
-// #2064 contract: intent/exclusion dismissal cannot rely on key alone, hunk alone, wrong key, or caller claims.
-for (const badEvidence of [[], ['intent-1'], ['H1'], ['intent-2', 'H1'], ['PR body says approved'], ['intent-1', 'price.py:99'], ['intent-1', 'missing.py:1'], ['intent-1', 'H99']]) {
-  assert.throws(() => validateAdjudication([intentFinding], {
-    rulings: [{ id: intentFinding.id, reviewer: 'astra', key: 'intent-1', disposition: 'dismiss', reason: 'trade-off', evidence: badEvidence }],
-    question: '', recommendation: '',
-  }, ctx), JSON.stringify(badEvidence));
-}
-
-// Coverage, identity, reason, and unsure question/recommendation invariants.
-assert.throws(() => validateAdjudication([intentFinding], { rulings: [], question: '', recommendation: '' }, ctx));
-assert.throws(() => validateAdjudication([intentFinding], {
-  rulings: [
-    { id: intentFinding.id, reviewer: 'astra', key: 'intent-1', disposition: 'fix', reason: 'ok', evidence: [] },
-    { id: flagFinding.id, reviewer: 'opus', key: 'F1', disposition: 'fix', reason: 'extra', evidence: [] },
-  ], question: '', recommendation: '',
-}, ctx));
-assert.throws(() => validateAdjudication([intentFinding], {
-  rulings: [{ id: intentFinding.id, reviewer: 'wrong', key: 'intent-1', disposition: 'fix', reason: 'ok', evidence: [] }],
-  question: '', recommendation: '',
-}, ctx));
-assert.throws(() => validateAdjudication([intentFinding], {
-  rulings: [{ id: intentFinding.id, reviewer: 'astra', key: 'intent-1', disposition: 'fix', reason: '  ', evidence: [] }],
-  question: '', recommendation: '',
-}, ctx));
-assert.throws(() => validateAdjudication([intentFinding], {
-  rulings: [{ id: intentFinding.id, reviewer: 'astra', key: 'intent-1', disposition: 'fix', reason: 'fix it', evidence: [] }],
-  question: 'unexpected', recommendation: '',
-}, ctx));
-assert.throws(() => validateAdjudication([intentFinding], {
-  rulings: [{ id: intentFinding.id, reviewer: 'astra', key: 'intent-1', disposition: 'unsure', reason: 'missing fact', evidence: [] }],
-  question: 'Which?', recommendation: '   ',
-}, ctx));
-
-// Valid mixed fix + unsure outcome derivation.
-const mixed = {
-  rulings: [
-    { id: intentFinding.id, reviewer: 'astra', key: 'intent-1', disposition: 'fix', reason: 'real bug', evidence: ['H1'] },
-    { id: flagFinding.id, reviewer: 'opus', key: 'F1', disposition: 'unsure', reason: 'need owner call', evidence: [] },
-  ],
-  question: 'Allow exception?', recommendation: 'Approve or tighten',
-};
-validateAdjudication([intentFinding, flagFinding], mixed, ctx);
-assert.equal(deriveAdjudicationOutcome(mixed).outcome, 'fix-and-unsure');
-assert.equal(classifyEvidence('card-99', ctx), null);
-assert.equal(classifyEvidence('http://example.com:80', ctx), null);
-assert.deepEqual([...extractCitedPaths([{ evidence: ['../secret:1', '/etc/passwd:1', 'price.py:2-4', 'intent-1'] }])], ['price.py']);
-
-assert.throws(() => validateAdjudication([intentFinding, { ...intentFinding, reason: 'different' }], {
-  rulings: [{ id: intentFinding.id, reviewer: 'astra', key: 'intent-1', disposition: 'fix', reason: 'ok', evidence: [] }],
-  question: '', recommendation: '',
-}, ctx));
-assert.equal(bareThreadId(' mcp:coord-1 '), 'coord-1');
-assert.equal(bareThreadId('coord-1'), 'coord-1');
-assert.equal(obligationKeysFor([{ repo: 'cartwmic/dotfiles', source: 's', lines: ['1. a'], exclusions: ['e'], plane: 'Plane: AGENT-1', design: 'design: reviewed d', exceptions: [] }]).has('extras'), false);
-assert.equal(obligationKeysFor([{ repo: 'cartwmic/dotfiles', source: 's', lines: ['1. a'], exclusions: ['e'], plane: 'Plane: AGENT-1', design: 'design: reviewed d', exceptions: [] }]).has('exclusion-1'), true);
-
-// Pure cache comparison matrix (in-process, no workflow startup overhead).
-const intent = { repo: 'cartwmic/dotfiles', source: 's', lines: ['1. Keep.'], exclusions: [], plane: 'Plane: AGENT-1', design: 'design: reviewed d', exceptions: [], sha256: 'a'.repeat(64) };
-const units = [{ id: 'H1', text: 'diff' }];
-const flags = [{ id: 'F1', hunks: ['H1'] }];
-const baseRows = requiredRows(intent).map(key => ({ key, hunks: key === 'intent-1' ? ['H1'] : [], reason: 'ok', verdict: 'pass' }));
-const baseRulings = [{ id: 'F1', ruling: 'dismissed', reason: 'checked' }];
-const expected = {
-  repo: intent.repo, pr: 7, intent, units, builder: 'b', model: 'gemini-4-neon', bar: 'shared',
-  principlesSha256: 'p'.repeat(64), promptVersion: '1', flags, diff: 'diff',
-};
-const validSaved = {
-  repo: intent.repo, pr: 7, intentSha256: intent.sha256, builder: 'b', model: 'gemini-4-neon',
-  executedModel: 'gemini-4-neon-medium', bar: 'shared', principlesSha256: 'p'.repeat(64),
-  promptVersion: '1', flags, diff: 'diff', rows: baseRows, rulings: baseRulings,
-};
-const check = s => checkCacheEntry(s, expected, sameDiff, t => Buffer.from(t));
-assert.equal(check(validSaved).hit, true);
-assert.equal(check(validSaved).reason, 'all-inputs-match');
-for (const [reason, value] of [
-  ['malformed', null],
-  ['legacy-missing-fields', { ...validSaved, promptVersion: undefined }],
-  ['repo', { ...validSaved, repo: 'other/repo' }],
-  ['pr', { ...validSaved, pr: 8 }],
-  ['intent', { ...validSaved, intentSha256: '0'.repeat(64) }],
-  ['builder', { ...validSaved, builder: 'other' }],
-  ['model', { ...validSaved, model: 'other' }],
-  ['executed-model', { ...validSaved, executedModel: 'claude-opus-5-5' }],
-  ['bar', { ...validSaved, bar: 'personal' }],
-  ['principles', { ...validSaved, principlesSha256: '0'.repeat(64) }],
-  ['prompt-version', { ...validSaved, promptVersion: '0' }],
-  ['flags', { ...validSaved, flags: [{ id: 'F1', hunks: ['H2'] }] }],
-  ['diff', { ...validSaved, diff: 'diff2' }],
-  ['ledger-failed', { ...validSaved, rows: baseRows.map(r => r.key === 'intent-1' ? { ...r, verdict: 'fail' } : r) }],
-  ['flag-failed', { ...validSaved, rulings: [{ id: 'F1', ruling: 'confirmed-new', reason: 'real' }] }],
-  ['invalid-saved-evidence', { ...validSaved, rulings: [] }],
-]) {
-  const res = check(value);
-  assert.equal(res.hit, false, reason);
-  assert.equal(res.reason, reason);
-}
-
-// Canonical flag encoding and order sensitivity.
-assert.notEqual(canonicalFlags([]), canonicalFlags([{ id: 'F1', hunks: ['H1'] }]));
-assert.notEqual(canonicalFlags([{ id: 'F1', hunks: ['H1', 'H2'] }]), canonicalFlags([{ id: 'F1', hunks: ['H2', 'H1'] }]));
-console.log(JSON.stringify({ ok: true }));
-""")["ok"])
-
-    def test_adjudication_prompt_size_and_staging(self):
-        self.assertTrue(run_harness(self._testMethodName, r"""
-const assert = require('node:assert/strict');
-const { adjudicationPrompt } = loadScenarioTs(path.join(wfDir, 'land.ts'));
-const baseInput = {
-  scope: 'pr-7', repo: 'cartwmic/dotfiles', bar: 'shared', model: 'lead-model', projectPath: '/repo',
-  pinnedHead: 'a'.repeat(40), pinsSummary: 'PR #7', intentsText: '1. Keep',
-  principles: '', diffText: 'H1', ledgersJson: '{}',
-  findings: [{ id: 'pr-7/a/row/intent-1', scope: 'pr-7', reviewer: 'a', model: 'm', executedModel: 'm', kind: 'row', key: 'intent-1', reason: 'r', hunks: ['H1'] }],
-  uncheckedClaims: 'body claims', packetFile: '/packet',
-};
-const padding = 'x'.repeat(80000 - adjudicationPrompt(baseInput).brief.length);
-const inline = adjudicationPrompt({ ...baseInput, principles: padding });
-assert.equal(inline.brief.length, 80000);
-assert.equal(inline.packet, undefined);
-assert(inline.brief.startsWith('Seat: Lead (model: lead-model)\n'));
-assert.match(inline.brief, /UNCHECKED CALLER CLAIMS/);
-assert.match(inline.brief, /git -C "\/repo" show/);
-const staged = adjudicationPrompt({ ...baseInput, principles: padding + 'x' });
-assert(staged.brief.length < 10000);
-assert(!staged.brief.includes('Design principles:'));
-assert(staged.packet.includes('body claims'));
-assert(staged.packet.includes('FINDINGS: '));
-assert(!staged.brief.includes('FINDINGS: '));
-const bigReason = adjudicationPrompt({
-  ...baseInput,
-  findings: [{ ...baseInput.findings[0], reason: 'r'.repeat(81000) }],
-});
-assert(bigReason.brief.length < 10000);
-assert(bigReason.packet.includes('r'.repeat(81000)));
-assert(!bigReason.brief.includes('r'.repeat(1000)));
-console.log(JSON.stringify({ ok: true }));
-""")["ok"])
-
-    def test_clean_pass_skips_adjudication_and_infra_refuses_before_adjudication(self):
-        self.journey(r"""
-const clean = await land();
-assert.equal(clean.outcome, 'merged', JSON.stringify(clean));
-assert(!clean.agents.some(a => a.startsWith('adjudicate-')));
-
-// Two reviewers: one hits infra error (wrong-model), one returns a valid failing row.
-// Start with an empty cache so BOTH ledger turns actually execute.
-fs.rmSync(path.join(dir, 'reviews'), { recursive: true, force: true });
-process.env.SEAT_MODELS_PATH = seatFile(m => m.reviewers = [first, second]);
-const baseReply = script.reply;
-script.reply = (name, opts) => {
-  if (name === 'ledger-7-' + second.name) {
-    const thread = 'thr-' + (threadSeq + 1);
-    event('agent', { id: curRunId, name, thread, turn: curRunId + name, modelSelection: { model: opts.model.model }, executedModel: opts.model.model + '-wrong' });
-    return { rows: rows() };
-  }
-  const res = baseReply(name, opts);
-  if (name === 'ledger-7-' + first.name) { res.rows[0].verdict = 'fail'; res.rows[0].reason = 'alleged'; }
-  return res;
-};
-const infraBlocked = await reject('', /Incomplete review/);
-assert(infraBlocked.agents.includes('ledger-7-' + first.name));
-assert(infraBlocked.agents.includes('ledger-7-' + second.name));
-assert(infraBlocked.trace.some(r => r.reviewer === first.name && r.outcome === 'written' && r.failed.includes('intent-1')));
-assert(!infraBlocked.agents.some(a => a.startsWith('adjudicate-')));
-
-// Wrong model on the Lead adjudication step refuses as incomplete adjudication.
-fs.rmSync(path.join(dir, 'reviews'), { recursive: true, force: true });
-script.reply = (name, opts) => {
-  const res = baseReply(name, opts);
-  if (name === 'ledger-7-' + first.name) { res.rows[0].verdict = 'fail'; res.rows[0].reason = 'alleged'; }
-  return res;
-};
-const badAdj = await reject('adjudicate-wrong-model', /Incomplete adjudication/);
-assert(badAdj.agents.includes('adjudicate-pr-7'));
-""")
-
-    def test_adjudication_factual_dismiss_proceeds_and_never_caches(self):
-        self.journey(r"""
-// Reviewer fails intent-1 AND confirms flag F1. Lead dismisses both with pinned evidence.
-fs.mkdirSync(file('sub'), { recursive: true });
-const withDir = commit('with-dir', base, { 'price.py': sources['price.py'], 'sub/note.txt': 'ok\n' });
-data[7] = pin(withDir);
-const baseReply = script.reply;
-let mode = 'dismiss-valid';
-let seenPacketPath = '';
-script.reply = (name, opts) => {
-  const res = baseReply(name, opts);
-  if (name === 'ledger-7-' + first.name) {
-    res.rows[0].verdict = 'fail';
-    res.rows[0].reason = mode === 'large-finding' ? 'x'.repeat(81000) : 'claimed spaces changed';
-  }
-  return res;
-};
-customAdjudicate = (name, opts, findings, packetPath, packetText) => {
-  assert.equal(name, 'adjudicate-pr-7');
-  const fenceStart = packetText.indexOf('=== UNCHECKED CALLER CLAIMS');
-  const fenceEnd = packetText.indexOf('=== END UNCHECKED CALLER CLAIMS ===');
-  assert(fenceStart >= 0 && fenceEnd > fenceStart, 'claims fence missing');
-  const fenced = packetText.slice(fenceStart, fenceEnd);
-  const outside = packetText.slice(0, fenceStart) + packetText.slice(fenceEnd);
-  assert(fenced.includes('PR #7 claimed Builder:'));
-  assert(fenced.includes('PR #7 body:'));
-  assert(fenced.includes('caller note'), 'caller context fenced');
-  assert(!outside.includes('caller note') && !outside.includes('builder='));
-  if (mode === 'large-finding') {
-    assert(packetPath && fs.existsSync(packetPath));
-    assert(opts.brief.length < 10000);
-    assert.equal(fs.statSync(packetPath).mode & 0o777, 0o600);
-    assert(packetText.includes('x'.repeat(81000)));
-    seenPacketPath = packetPath;
-  }
-  if (mode === 'dismiss-claim-only') {
-    return {
-      rulings: findings.map(f => ({
-        id: f.id, reviewer: f.reviewer, key: f.key, disposition: 'dismiss',
-        reason: 'PR body says fine', evidence: ['PR body says approved'],
-      })), question: '', recommendation: '',
-    };
-  }
-  if (mode === 'dismiss-dir') {
-    return {
-      rulings: findings.map(f => ({
-        id: f.id, reviewer: f.reviewer, key: f.key, disposition: 'dismiss',
-        reason: 'cites directory listing', evidence: f.key === 'intent-1' ? ['intent-1', 'sub:1'] : ['H1'],
-      })), question: '', recommendation: '',
-    };
-  }
-  return {
-    rulings: findings.map(f => ({
-      id: f.id, reviewer: f.reviewer, key: f.key, disposition: 'dismiss',
-      reason: 'verified against pinned commit',
-      evidence: f.key === 'intent-1' ? ['intent-1', 'price.py:1'] : ['H1'],
-    })), question: '', recommendation: '',
-  };
-};
-mode = 'dismiss-claim-only';
-await reject('finding', /Invalid dismissal evidence/, [7], '', { context: 'caller note' });
-
-// Directory citation (git cat-file -t !== blob) must NOT pass as path:line evidence.
-mode = 'dismiss-dir';
-await reject('finding', /Invalid dismissal evidence/, [7], '', { context: 'caller note' });
-
-// Large finding reason stages a private 0600 packet and cleans it up in finally.
-mode = 'large-finding';
-const largeMerged = await land('finding', [7], '', { context: 'caller note' });
-assert.equal(largeMerged.outcome, 'merged', JSON.stringify(largeMerged));
-assert(seenPacketPath && !fs.existsSync(seenPacketPath), 'packet must be removed after turn');
-
-// Collision at packet path must refuse without deleting the pre-existing file.
-const nextId = 'attempt-' + (seq + 1);
-const collidePath = path.join(dir, 'land-diffs', nextId + '-adjudicate-pr-7.packet');
-fs.mkdirSync(path.dirname(collidePath), { recursive: true });
-fs.writeFileSync(collidePath, 'existing-sentinel', { mode: 0o600 });
-await reject('finding', /fs|EEXIST|writeFileSync|failed/i, [7], '', { context: 'caller note' });
-assert.equal(fs.readFileSync(collidePath, 'utf8'), 'existing-sentinel');
-fs.unlinkSync(collidePath);
-
-mode = 'dismiss-valid';
-const merged = await land('finding', [7], '', { context: 'caller note' });
-assert.equal(merged.outcome, 'merged', JSON.stringify(merged));
-const adjRows = merged.trace.filter(r => r.stage === 'adjudicate' && r.action === 'adjudication');
-assert.equal(adjRows.length, 2, JSON.stringify(adjRows));
-assert(adjRows.every(r => r.outcome === 'dismiss' && r.executedModel === seatModels.lead.model));
-assert(adjRows.some(r => r.row_kind === 'row' && r.key === 'intent-1'));
-assert(adjRows.some(r => r.row_kind === 'flag' && r.key === 'F1'));
-// Dismissed failure must NOT be saved as a cached pass.
-assert(!fs.existsSync(path.join(dir, 'reviews', record.sha256 + '-7-' + first.name + '.json')));
-assert.equal(merged.sends.length, 0);
-""")
-
-    def test_adjudication_fix_and_unsure_escalate_and_notify(self):
-        self.journey(r"""
-process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread-1';
-const baseReply = script.reply;
-script.reply = (name, opts) => {
-  const res = baseReply(name, opts);
-  if (name === 'ledger-7-' + first.name) {
-    res.rows[0].verdict = 'fail';
-    res.rows[0].reason = 'real bug';
-  }
-  return res;
-};
-// 1. fix ruling refuses and wakes notifyThreadId.
-customAdjudicate = (name, opts, findings) => ({
-  rulings: findings.map(f => ({ id: f.id, reviewer: f.reviewer, key: f.key, disposition: 'fix', reason: 'must repair', evidence: [] })),
-  question: '', recommendation: '',
-});
-const fixed = await reject('', /must repair/, [7], '', { notifyThreadId: 'lead-thread-9' });
-assert.equal(fixed.sends.length, 1, JSON.stringify(fixed.sends));
-assert.equal(fixed.sends[0].thread, 'lead-thread-9');
-assert.match(fixed.sends[0].body, /refused/);
-assert.match(fixed.sends[0].body, /change replay/);
-
-// 2. unsure ruling with separate caller vs Coordinator sends one escalation to Coordinator AND one notice to caller.
-customAdjudicate = (name, opts, findings) => ({
-  rulings: findings.map(f => ({ id: f.id, reviewer: f.reviewer, key: f.key, disposition: 'unsure', reason: 'need context', evidence: [] })),
-  question: 'Accept this exception?', recommendation: 'Ask for repair',
-});
-const unsure = await reject('', /escalated to Coordinator/, [7], '', { notifyThreadId: 'lead-thread-9' });
-assert.equal(unsure.sends.length, 2, JSON.stringify(unsure.sends));
-assert.deepEqual(unsure.sends.map(s => s.thread).sort(), ['coord-thread-1', 'lead-thread-9']);
-assert.match(unsure.sends.find(s => s.thread === 'coord-thread-1').body, /Accept this exception\?/);
-const escRow = unsure.trace.find(r => r.action === 'adjudication-escalation');
-assert.equal(escRow.question, 'Accept this exception?');
-assert.equal(escRow.recommendation, 'Ask for repair');
-
-// 3. mixed fix + unsure where caller IS Coordinator (with mcp: prefix) sends ONE combined message via endNoticeOnce.
-customAdjudicate = (name, opts, findings) => ({
-  rulings: findings.map((f, i) => ({
-    id: f.id, reviewer: f.reviewer, key: f.key,
-    disposition: i === 0 ? 'fix' : 'unsure',
-    reason: i === 0 ? 'fix this' : 'unsure about flag', evidence: [],
-  })),
-  question: 'Allow flag exception?', recommendation: 'Deny',
-});
-const mixed = await reject('finding', /fix this.*escalated to Coordinator/s, [7], '', { notifyThreadId: 'mcp:coord-thread-1' });
-assert.equal(mixed.sends.length, 1, JSON.stringify(mixed.sends));
-assert.equal(mixed.sends[0].thread, 'coord-thread-1');
-assert.match(mixed.sends[0].body, /combined end notice/);
-assert.match(mixed.sends[0].body, /Allow flag exception\?/);
-assert.match(mixed.sends[0].body, /fix this/);
-
-// 4. failed combined send must NOT claim "escalated to Coordinator" and logs detail/route.
-setSendMode('fail');
-try {
-  const failedEsc = await reject('finding', /Coordinator escalation failed-combined/, [7], '', { notifyThreadId: 'coord-thread-1' });
-  assert.equal(failedEsc.sends.length, 1);
-  const escFailRow = failedEsc.trace.find(r => r.action === 'adjudication-escalation' && r.outcome === 'failed');
-  assert(escFailRow && escFailRow.detail && escFailRow.route === 'direct', JSON.stringify(escFailRow));
-} finally {
-  setSendMode('ok');
-}
-""")
-
-    def test_adjudication_compose_scope_dismiss_and_fix(self):
-        self.journey(r"""
-// Blank-reason compose conflict refuses as incomplete review BEFORE adjudication.
-const blank = await reject('semantic-blank', /Incomplete semantic composition review/, [7, 8]);
-assert(!blank.agents.includes('adjudicate-compose'));
-
-// Reasoned conflict runs adjudicate-compose with ALL PR ledgers and compose judgments; factual dismissal lets compose merge.
-customAdjudicate = (name, opts, findings, _packetPath, packetText) => {
-  assert.equal(name, 'adjudicate-compose');
-  const marker = 'ALL REVIEWER LEDGERS (PASSING AND FAILING):\n';
-  const startIdx = packetText.indexOf(marker);
-  const endIdx = packetText.indexOf('\n\n=== UNCHECKED CALLER CLAIMS', startIdx);
-  assert(startIdx >= 0 && endIdx > startIdx, 'ledgers section missing');
-  const ledgers = JSON.parse(packetText.slice(startIdx + marker.length, endIdx));
-  assert.deepEqual(ledgers.prs.map(p => p.pr).sort(), [7, 8]);
-  for (const prEntry of ledgers.prs) {
-    assert(Array.isArray(prEntry.flags) && prEntry.reviewers.length > 0);
-    assert(prEntry.reviewers[0].rows.some(row => row.key === 'intent-1' && row.verdict === 'pass'));
-    assert(Array.isArray(prEntry.reviewers[0].rulings));
-  }
-  assert(ledgers.compose.some(c => c.compatible === false));
-  return {
-    rulings: findings.map(f => ({
-      id: f.id, reviewer: f.reviewer, key: f.key, disposition: 'dismiss',
-      reason: 'verified compatible at combined head', evidence: ['price.py:1'],
-    })), question: '', recommendation: '',
-  };
-};
-const merged = await land('semantic', [7, 8]);
-assert.equal(merged.outcome, 'merged', JSON.stringify(merged));
-assert(merged.agents.includes('adjudicate-compose'));
-assert(merged.trace.some(r => r.stage === 'adjudicate' && r.scope === 'compose' && r.outcome === 'dismiss'));
-""")
-
-    def test_review_cache_invalidates_on_flags_principles_and_prompt_version(self):
-        self.journey(r"""
-const cacheFile = path.join(dir, 'reviews', record.sha256 + '-7-' + first.name + '.json');
-const principles = path.join(installed, 'design-principles.md');
-const origPrinciples = fs.readFileSync(principles, 'utf8');
-// Override flagger to return NO flags on first run.
-server.removeAllListeners('request');
-let flagPositive = false;
-server.on('request', (req, res) => {
-  let body = ''; req.on('data', c => body += c);
-  req.on('end', () => res.end(JSON.stringify({ model: JSON.parse(body).model, answers: { q1: { noul: flagPositive ? 0.99 : 0.01 } } })));
-});
-
-const firstRun = await land();
-assert.equal(firstRun.outcome, 'merged');
-assert(firstRun.agents.includes('ledger-7-' + first.name));
-assert(fs.existsSync(cacheFile));
-
-// Identical retry hits cache (0 ledger turns) and logs cache_reason.
-const hitRun = await land();
-assert.equal(hitRun.outcome, 'merged');
-assert(!hitRun.agents.includes('ledger-7-' + first.name));
-assert(hitRun.trace.some(r => r.outcome === 'reused' && r.cache === 'hit' && r.cache_reason === 'all-inputs-match'));
-
-// Same diff, NEW flag appears -> cache MISS on flags, reviewer rules on F1!
-flagPositive = true;
-const flagMiss = await land();
-assert.equal(flagMiss.outcome, 'merged');
-assert(flagMiss.agents.includes('ledger-7-' + first.name));
-assert(flagMiss.agents.includes('rule-7-' + first.name));
-assert(flagMiss.trace.some(r => r.outcome === 'cache-miss' && r.cache_reason === 'flags'));
-
-// Principles digest changes -> cache MISS on principles.
-fs.writeFileSync(principles, origPrinciples + '\n<!-- changed -->\n');
-const princMiss = await land();
-assert.equal(princMiss.outcome, 'merged');
-assert(princMiss.agents.includes('ledger-7-' + first.name));
-assert(princMiss.trace.some(r => r.outcome === 'cache-miss' && r.cache_reason === 'principles'));
-
-// Second reviewer does not reuse the first reviewer's cached entry.
-fs.writeFileSync(principles, origPrinciples);
-await land();
-process.env.SEAT_MODELS_PATH = seatFile(m => m.reviewers = [first, second]);
-const otherSeat = await land();
-assert.equal(otherSeat.outcome, 'merged');
-assert(!otherSeat.agents.includes('ledger-7-' + first.name));
-assert(otherSeat.agents.includes('ledger-7-' + second.name));
-assert(otherSeat.trace.some(r => r.reviewer === second.name && r.outcome === 'cache-miss' && r.cache_reason === 'missing'));
-""")
-
     def test_executable_change_forwards_notify_thread_id(self):
         self.journey(r"""
+flush();
 execFileSync(path.join(bin, 'land'), ['7'], {
   cwd: projectPath,
   env: { ...process.env, T3CODE_THREAD_ID: 'lead-thread-123' },
@@ -1151,6 +639,9 @@ assert.equal(mergeStatusFromLines([JSON.stringify({ run: 'r1', action: 'owner-ov
 assert.equal(mergeStatusFromLines([JSON.stringify({ run: 'r1', action: 'land', stage: 'result', outcome: 'approved', merge_sha: fullSha })], 'r1').status, 'unmerged');
 assert.equal(mergeStatusFromLines([JSON.stringify({ run: 'r1', action: 'owner-override', stage: 'result', outcome: 'approved', merge_sha: 'short' })], 'r1').status, 'unmerged');
 assert.equal(mergeStatusFromLines([JSON.stringify({ run: 'r1', action: 'land', stage: 'result', outcome: 'merged' })], 'r1').status, 'unmerged');
+const sending = JSON.stringify({ run: 'r1', action: 'land', stage: 'merge', outcome: 'sending' });
+assert.equal(mergeStatusFromLines([sending], 'r1').status, 'unknown');
+assert.equal(mergeStatusFromLines([mergeStep, sending], 'r1').status, 'merged');
 assert.equal(mergeStatusFromLines(['{broken r1'], 'r1').status, 'unknown');
 assert.equal(mergeStatusFromLines(['"r1"'], 'r1').status, 'unknown');
 assert.equal(mergeStatusFromLines(['{broken other'], 'r1').status, 'unmerged');
@@ -1160,15 +651,32 @@ assert.equal(mergeStatusFromLines([mergeStep, '{broken r1'], 'r1').status, 'merg
 console.log(JSON.stringify({ ok: true }));
 """)["ok"])
 
+    def test_attempts_from_lines_pure(self):
+        self.assertTrue(run_harness(self._testMethodName, r"""
+const {attemptsFrom}=loadScenarioTs(path.join(wfDir,'land.ts'));
+const repo='cartwmic/dotfiles';
+const row=(fields)=>JSON.stringify({repo,...fields});
+const start=(run,prs=['7'],extra={})=>row({action:'change-land',stage:'result',outcome:'ok',run,prs,...extra});
+const ended=(run,outcome)=>row({action:'end-notice',stage:'notify',outcome:'sent',run_outcome:outcome,run,prs:[7]});
+const count=(...lines)=>attemptsFrom(lines,repo,[7],'now');
+same(count(start('now')),1,'its own start counts once');
+same(count(start('a'),ended('a','cancelled'),start('b'),ended('b','failed'),start('now')),3,'a cancelled and a failed run count');
+same(count(start('a'),row({action:'land',stage:'result',outcome:'refused',run:'a',prs:[7]}),start('now')),2,'a refused run counts once');
+same(count(start('a',['7','8']),start('b',['8']),start('c',['7'],{repo:'cartwmic/scratch'}),start('d',['7'],{outcome:'refused'})),2,'only starts for this PR');
+same(count('{broken "change-land"','',start('a')),2,'a broken line is passed over');
+console.log(JSON.stringify({ok:true}));
+""")["ok"])
+
     def test_suspend_does_not_send_cancel_notice_and_real_end_does(self):
         self.journey(r"""
-const payload = { project: 'p', projectPath, repo, prs: [7], override: '', change_id: 'susp-1', notifyThreadId: 'lead-thread-susp' };
+const payload = { project: 'p', projectPath, repo, prs: [7], heads: [head], override: '', change_id: 'susp-1', notifyThreadId: 'lead-thread-susp' };
 flush(); fs.writeFileSync(file('calls'), ''); fs.rmSync(t3SendLog, { force: true });
-script.suspendAt = name => name === 'ledger-7-' + first.name;
+reviewed(7);
+script.suspendStepAt = name => name === 'land';
 const suspended = await runUntilSuspended('land', payload);
 assert.equal(suspended.suspended, true);
 assert(suspended.runId, 'expected generated runId');
-assert.equal(threadSends().length, 0, 'agent.try suspend must not fire a bogus cancelled end-notice');
+assert.equal(threadSends().length, 0, 'a suspended run must not send a bogus cancelled end-notice');
 // Completed outcome from T3 onEnd sends nothing extra.
 await endOfRun('land', payload, 'completed', suspended.runId);
 assert.equal(threadSends().length, 0);
@@ -1185,19 +693,21 @@ assert.equal(threadSends().length, 1);
 assert.equal(threadSends()[0].thread, 'lead-thread-susp');
 assert.match(threadSends()[0].body, /ended: failed/);
 // Drive a real land run through merge and suspend before receipt; cancel/fail must send zero retry notices.
-script.suspendAt = null;
-script.suspendStepAt = name => name === 'receipt';
 fs.writeFileSync(file('calls'), ''); fs.rmSync(t3SendLog, { force: true });
-const postMerge = await runUntilSuspended('land', { ...payload, change_id: 'pm-1' });
-assert.equal(postMerge.suspended, true);
-assert(postMerge.runId);
+const receipt = await stopAt('receipt', 'land');
+const postMerge = { runId: receipt.id };
 const pmTrace = log().filter(r => r.run === postMerge.runId);
 assert(pmTrace.some(r => r.action === 'land' && r.stage === 'merge' && r.outcome === 'ok' && r.step === 'merge'));
 assert(!pmTrace.some(r => r.stage === 'result'));
 await endOfRun('land', { ...payload, change_id: 'pm-1' }, 'cancelled', postMerge.runId);
 await endOfRun('land', { ...payload, change_id: 'pm-1' }, 'failed', postMerge.runId);
-assert.equal(threadSends().length, 0, 'real merge-step-ok without receipt must suppress non-merge retry notice');
+assert.equal(threadSends().filter(s => !/^Merged /.test(s.body)).length, 0, 'real merge-step-ok without receipt must suppress non-merge retry notice');
 script.suspendStepAt = null;
+// The same merged run when the log's folder cannot be read. A file in its place works for root too.
+fs.renameSync(dir, dir + '-aside'); fs.writeFileSync(dir, '');
+try { await endOfRun('land', { ...payload, change_id: 'pm-1' }, 'cancelled', postMerge.runId); }
+finally { fs.rmSync(dir); fs.renameSync(dir + '-aside', dir); }
+assert.match(threadSends().at(-1).body, /merge status unknown \(read-error:ENOTDIR\)[^]*check GitHub before retrying/);
 // Non-ENOENT action log read error must warn merge status unknown and persist fallback row to workflows.jsonl.
 const savedXdg = process.env.XDG_STATE_HOME;
 const badState = path.join(tmpRoot, 'bad-state');
@@ -1223,6 +733,1282 @@ try {
 } finally {
   process.env.XDG_STATE_HOME = savedXdg;
 }
+""")
+
+    def test_land_stops_until_the_review_is_complete(self):
+        self.journey(r"""
+await reject('',/#7: there is no review\. See change settle/,[7],'',{change:null});
+reviewed(7);
+const old=data[7];
+data[7]=pin(commit('newer',head,{'price.py':"print('a  b')\n"}));
+await reject('',/last review is for .*, not /,[7],'',{change:null});
+data[7]=old;
+const id='1-'+first.name+'-1';
+await reject('',new RegExp(id+' is not marked'),[7],'',{change:withFinding()});
+await reject('',/marked fixed but not rechecked/,[7],'',{change:marked('fixed')});
+await reject('',/declined without a reason/,[7],'',{change:r=>{const n=marked('declined')(r);n.marks[id].reason=' ';return n;}});
+await reject('',new RegExp('^(?!.*'+first.name+').*'+second.name+' has not finished'),[7],'',{change:r=>{
+ process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]); return r;}});
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first]);
+// One PR of a batch is enough to stop it.
+await reject('',new RegExp('complete\\. #8: '+id+' is not marked'),[7,8],'',{change:r=>r.pr===8?withFinding()(r):r});
+await reject('red',/ci-ok/);
+// A record that cannot be read is not a missing review.
+fs.writeFileSync(path.join(recordDir(7),'2.json'),'{"type":');
+await reject('',/review record .*\/2\.json cannot be read/,[7],'',{change:null});
+// A mark the owner has to approve.
+const risky=marked('declined',{card:'risk'},{serious:true});
+await reject('',/Await owner decision risk/,[7],'',{change:risky});
+decision('risk',R.markQuestion(readRecord(repo,7),id,mark('declined')),'approve','yes');
+assert.equal((await land('',[7],'',{change:risky})).outcome,'merged');
+await reject('',/does not match/,[7],'',{change:marked('declined',{card:'risk',reason:'Something else.'})});
+// The review is read again just before the merge.
+reviewed(7);
+const testing=await stopAt('full-ci','land');
+addEntry(repo,7,r=>({type:'answer',round:1,reviewer:r.rounds[0].reviewers[0],findings:[note()]}));
+const {result}=await testing.answer();
+assert.match(result.summary,/is not marked/);
+assert.equal(log().findLast(r=>r.stage==='result').failed_stage,'merge');
+""")
+
+    def test_a_declined_complaint_merges_and_the_owner_is_told_once(self):
+        self.journey(r"""
+data[7].title='Keep the spaces';
+const result=await land('',[7],'',{change:r=>{
+ const both=R.addReview({...marked('declined')(r),rounds:r.rounds.map(x=>({...x,reviewers:[]}))},1,
+  {...r.rounds[0].reviewers[0]},[note({breaks:'The name is odd.'})]);
+ return R.addMark(both,'1-'+first.name+'-2',mark('follow-up',{reason:'Rename it later.'}));
+}});
+assert.equal(result.outcome,'merged',JSON.stringify(result));
+assert.equal(result.sends.length,1,JSON.stringify(result.sends));
+assert.equal(result.sends[0].thread,'a6ef7baf-c273-4a3e-91f8-535cef4d7aaf');
+assert.match(result.sends[0].body,/^Merged Keep the spaces https:\/\/github\.com\/.*\/pull\/7\./);
+assert.match(result.sends[0].body,/left as they are:\n#7: It loses a space\. \(It is meant to\.\)/);
+assert.match(result.sends[0].body,/follow-up:\n#7: The name is odd\. \(Rename it later\.\)/);
+// Serious declines come first across the batch, whichever PR and order they were found in.
+const batch=await land('',[7,8],'',{change:r=>r.pr===7?marked('declined')(r):marked('declined',{reason:'Nobody reads it.'},{serious:true,breaks:'It can lose a price.'})(r)});
+assert.equal(batch.outcome,'merged',JSON.stringify(batch));
+assert.match(batch.sends[0].body,/left as they are:\n#8 \(serious\): It can lose a price\. \(Nobody reads it\.\)\n#7: It loses a space\./);
+const risks=batch.trace.filter(r=>r.action==='serious-declined');
+same(risks.map(({ts,duration_ms,...row})=>row),[{change_id:risks[0].change_id,action:'serious-declined',stage:'after-merge',outcome:'declined',run:risks[0].run,repo,prs:[7,8],
+ pr:8,head:member,reviewer:first.name,finding:'1-'+first.name+'-1',text:'It can lose a price.',reason:'Nobody reads it.'}]);
+const later=await land('',[7],'',{change:marked('follow-up',{card:'risk'},{serious:true})});
+assert.equal(later.outcome,'refused'); assert(!later.trace.some(r=>r.action==='serious-declined'),'only a merge logs it');
+setSendMode('fail');
+const quiet=await land();
+assert.equal(quiet.outcome,'merged','a message that does not arrive undoes nothing');
+assert(quiet.trace.some(r=>r.step==='tell-main'&&r.outcome==='refused'));
+""")
+
+    def test_work_that_does_not_fit_asks_the_owner_on_shared_work(self):
+        self.journey(r"""
+const unfit=marked('declined',{},{},false);
+await reject('',/does not fit what the owner approved.*Await owner decision fits/,[7],'',{change:unfit});
+const ask=JSON.parse(fs.readFileSync(file('decision')));
+assert(ask.key.endsWith(repo+'#7@'+head)); assert.match(ask.decision,/It changes a promise/);
+decision('fits',ask,'reject','no');
+await reject('',/answered owner card/,[7],'',{change:unfit});
+sql("DELETE FROM transcript WHERE event->>'$.id'='fits'");
+decision('fits',ask,'approve','yes');
+assert.equal((await land('',[7],'',{change:unfit})).outcome,'merged');
+""")
+        self.journey(r"""
+const result=await land('',[7],'',{change:marked('declined',{},{},false)});
+assert.equal(result.outcome,'merged',JSON.stringify(result));
+assert(!fs.existsSync(file('decision')),'the lead approves personal work');
+""", repo='cartwmic/scratch')
+
+    def test_plane_follows_the_merge_and_cannot_stop_it(self):
+        self.journey(r"""
+assert.equal((await land()).outcome,'merged');
+const [comment,move]=plane();
+assert.match(comment.at(-1),/^Merged https:.*\/pull\/7 as [0-9a-f]{40}\.$/);
+assert.deepEqual(move.slice(0,6),['transition','AGENT-467','--state','Done','--group','completed']);
+data[8].body+='\nRemaining: the second half';
+assert.equal((await land('',[7,8])).outcome,'merged');
+assert.equal(plane().length,2,'one item gets one comment for the whole batch');
+assert.match(plane()[0].at(-1),/pull\/7, .*pull\/8 as .* Remaining: the second half$/);
+assert.equal(plane()[1][3],'In Progress');
+const down=await land('plane-down');
+assert.equal(down.outcome,'merged',JSON.stringify(down));
+assert(down.trace.some(r=>r.stage==='after-merge'&&r.outcome==='refused'&&/comment failed/.test(r.reason)));
+""")
+
+    def test_the_receipt_counts_attempts(self):
+        self.journey(r"""
+// Started and never ended, as when T3 cancels a run. Another PR's run does not count, a batch with this PR does.
+flush();
+cli('land','7'); cli('land','8'); cli('land','--batch','7','8');
+assert.throws(()=>cli('land','x'));
+// The launcher refuses a PR that cannot merge. No run starts, so that is no attempt.
+for(const patch of [{state:'closed'},{draft:true}]){
+ github(all=>Object.assign(all[7],patch)); fs.rmSync(file('launch'));
+ assert.throws(()=>cli('land','7'),/Expected an open same-repo PR to main/); assert(!fs.existsSync(file('launch')));
+ flush(); fs.writeFileSync(file('launch'),'');
+}
+const row=(await land()).trace.at(-1);
+assert.deepEqual([row.action,row.stage,row.outcome,row.prs,row.attempts],['land','result','merged',[7],3]);
+assert.match(row.merge_sha,/^[a-f0-9]{40}$/);
+""")
+
+    def test_review_then_settle_then_land(self):
+        self.journey(r"""
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+assert.throws(()=>cli('settle','7'),/There is no review/);
+let broken=second.name;
+says=(name,brief,again)=>name===first.name&&!again?{findings:[note({serious:true})]}:name===broken?{fault:'wrong-model'}:{};
+const one=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(one.outcome,'incomplete',JSON.stringify(one));
+assert.deepEqual(one.agents.map(c=>c.name).sort(),['review-'+first.name,'review-'+second.name].sort());
+assert.equal(one.sends.length,1); assert.equal(one.sends[0].thread,'lead-thread');
+assert.match(one.sends[0].body,new RegExp('1 findings to mark, 1 serious\\. Not finished: '+second.name+'\\. Another model ran for '+second.name+'\\. Run change review 7 again\\..*change settle 7'));
+same([recordDir(7),path.join(recordDir(7),'1.json')].map(name=>fs.statSync(name).mode&0o777),[0o700,0o600]);
+assert(fs.readdirSync(recordDir(7)).every(name=>/^\d+\.json$/.test(name)),'no temporary file is left');
+const brief=one.agents[0].brief;
+for(const text of ['replace those in your seat file and in the shared reviewer brief','line-2: 2. Include the second file.','exclusion-1: No renames.','diff '+base+' '+head,'It may break one of the owner']) assert(brief.includes(text),text);
+assert(brief.indexOf('what would break for a user')<brief.indexOf('what could be deleted')&&brief.indexOf('what could be deleted')<brief.indexOf('3. rows'));
+await reject('',new RegExp(second.name+' has not finished; 1-'+first.name+'-1 is not marked'),[7],'',{change:null});
+// Again: only the reviewer that did not finish.
+broken='';
+const two=await review();
+assert.equal(two.outcome,'reviewed'); assert.equal(two.record.rounds.length,1);
+assert.deepEqual(two.agents.map(c=>c.name),['review-'+second.name]);
+const id='1-'+first.name+'-1';
+assert.match(cli('settle','7'),new RegExp(id+' \\| NOT MARKED \\| serious'));
+assert.throws(()=>cli('settle','7',id,'declined'),/Give a reason/);
+assert.throws(()=>cli('settle','7',id,'fixed','--owner'),/Use change settle/);
+// The lead can say a serious risk is not real. Leaving a real one for later is the owner's call.
+assert.throws(()=>cli('settle','7',id,'follow-up','Fix it next week.'),/serious\. Add --owner to leave it for a follow-up/);
+await reject('',new RegExp(id+' is not marked'),[7],'',{change:null});
+// A refusal saves nothing.
+const seats=process.env.SEAT_MODELS_PATH;
+process.env.SEAT_MODELS_PATH=file('none.json');
+assert.throws(()=>cli('settle','7',id,'fixed'));
+process.env.SEAT_MODELS_PATH=seats;
+assert.equal(readRecord(repo,7).marks[id],undefined);
+assert.match(cli('settle','7',id,'declined','It is meant to.'),/must name what you checked: a code line, a test or a run\.[^]*is complete/);
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+assert.match(cli('settle','7',id,'declined','It is meant to.','--owner'),/Asked the owner: card risk/);
+assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/left as it is/);
+await reject('',/Await owner decision risk/,[7],'',{change:null});
+assert.match(cli('settle','7',id,'follow-up','Fix it next week.','--owner'),/Asked the owner: card risk/);
+assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/left for a follow-up/);
+await reject('',/Await owner decision risk/,[7],'',{change:null});
+const ask=JSON.parse(fs.readFileSync(file('decision')));
+decision('risk',ask,'reject','no');
+// The owner's "no" stands until the finding is fixed or the owner says yes.
+for(const kind of ['declined','follow-up']) assert.throws(()=>cli('settle','7',id,kind,'It is meant to.'),/The owner was asked about .*--owner/);
+await reject('',/answered owner card/,[7],'',{change:null});
+sql("DELETE FROM transcript WHERE event->>'$.id'='risk'");
+decision('risk',ask,'approve','yes');
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+""")
+
+    def test_a_finding_the_owner_refused_can_be_fixed(self):
+        self.journey(r"""
+reviewed(7,marked('declined',{card:'risk'}));
+const id='1-'+first.name+'-1';
+decision('risk',R.markQuestion(readRecord(repo,7),id,mark('declined')),'reject','no');
+await reject('',/answered owner card/,[7],'',{change:null});
+cli('settle','7',id,'fixed');
+await reject('',/marked fixed but not rechecked/,[7],'',{change:null});
+assert.throws(()=>cli('settle','7',id,'declined','It is meant to.'),/The owner was asked about .*--owner/,'fixed does not forget the card');
+assert.equal((await review()).outcome,'reviewed');
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+""")
+
+    def test_a_recheck_after_merging_main_shows_only_the_fixes(self):
+        self.journey(r"""
+says=()=>({findings:[note()]});
+await review();
+cli('settle','7','1-'+first.name+'-1','fixed');
+const main=commit('main-moved',base,{unrelated:'other\n'});
+data.base=main; git('switch','-q','price'); git('merge','-q','--no-edit',main);
+fs.writeFileSync(file('price.py'),"print('a b c')\n"); git('commit','-qam','fix'); git('push','-q','origin','price');
+data[7]=pin(git('rev-parse','HEAD'));
+says=()=>({findings:[note({breaks:'It is still wrong.'})]});
+const fixes=await review();
+const {brief}=fixes.agents[0];
+const [,from,to]=/ diff ([0-9a-f]{40}) ([0-9a-f]{40})/.exec(brief);
+assert.equal(git('diff','--name-only',from,to),'price.py');
+assert.match(brief,/Judge only the fixes/); assert(brief.includes('1-'+first.name+'-1: price.py:1 It loses a space.'));
+assert.equal(fixes.record.rounds[1].reviewers[0].kind,'fixes');
+await reject('',/2-.*-1 is not marked/,[7],'',{change:null});
+cli('settle','7','2-'+first.name+'-1','declined','It is right.');
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+""")
+
+    def test_a_clean_merge_of_main_asks_nobody_and_a_conflict_does(self):
+        self.journey(r"""
+let main=base;
+// main changes one file and the author merges it in, resolving a conflict with `resolved`.
+const mergeMain=(files,resolved)=>{
+ main=commit('main-'+main.slice(0,9),main,files);
+ data.base=main; git('switch','-q','price');
+ try { git('merge','-q','--no-edit',main); assert(!resolved); }
+ catch(error) { if(!resolved) throw error; fs.writeFileSync(file('price.py'),resolved); git('commit','-qam','resolve'); }
+ git('push','-q','origin','price'); data[7]=pin(git('rev-parse','HEAD'));
+};
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+says=name=>name===second.name?{fault:'wrong-model'}:{findings:[note()],fits:false,fitsReason:'It drops line 2.'};
+await review();
+mergeMain({unrelated:'one\n'});
+const unfinished=await review();
+assert.deepEqual(unfinished.agents.map(c=>c.name),['review-'+second.name],'a reviewer that never finished still has to');
+assert.match(unfinished.agents[0].brief,/Answer in this order/);
+assert.equal(unfinished.outcome,'incomplete');
+says=()=>({});
+await review();
+mergeMain({unrelated:'two\n'});
+const clean=await review();
+assert.equal(clean.agents.length,0); assert.equal(clean.outcome,'reviewed');
+same(clean.record.rounds.at(-1).reviewers.map(x=>[x.kind,x.fits]),[['unchanged',false],['unchanged',true]]);
+same(clean.trace.filter(r=>r.outcome==='unchanged').map(r=>r.reason),Array(2).fill('nothing changed since this reviewer last finished'));
+await reject('',/1-.*-1 is not marked/,[7],'',{change:null});
+cli('settle','7','1-'+first.name+'-1','declined','It is right.');
+await reject('',/does not fit what the owner approved.*Await owner decision fits/,[7],'',{change:null});
+mergeMain({'price.py':"print('main')\n"},"print('both')\n");
+const conflict=await review();
+assert.equal(conflict.agents.length,2);
+const [,from,to]=/ diff ([0-9a-f]{40}) ([0-9a-f]{40})/.exec(conflict.agents[0].brief);
+same([from,to],[main,data[7].head.sha],'after a conflict both read the whole PR');
+for(const {brief} of conflict.agents) assert.match(brief,/Main was merged in since then with a conflict, so read the whole diff\./);
+assert.match(conflict.agents.map(c=>c.brief).join('\n'),/Last time you said it does not fit: It drops line 2\./);
+""")
+
+    def test_a_merge_of_main_counts_as_a_change_unless_git_made_it_alone(self):
+        self.journey(MERGES + r"""
+flush();
+const {landIo}=globals.__loadHarnessFile('workflow_clients/land-io.ts');
+const io=landIo({repo,projectPath});
+const got={};
+for(const name of Object.keys(merges)){
+ const {main,last,now}=mergedAs(name);
+ const {from,conflict,same}=await io.diffSince({fork:main,head:now},last);
+ assert.equal(conflict,from===main,name);
+ got[name]=same?'nobody':conflict?'whole':'fixes';
+}
+same(got,Object.fromEntries(Object.entries(merges).map(([name,row])=>[name,row[3]])),'who reads what');
+same(await io.diffSince({fork:shared,head},'f'.repeat(40)),{from:shared,conflict:true,same:false},'git does not have the commit reviewed last');
+same(await io.diffSince({fork:base,head}),{from:base,conflict:false,same:false},'never reviewed');
+""")
+
+    def test_after_a_conflict_the_whole_pr_is_reviewed(self):
+        self.journey(MERGES + r"""
+const got={}, names=['main deleted it, kept',"PR deleted it, main's taken back",'PR renamed it, main deleted it',"main's side"];
+for(const name of names){
+ const {main,last,now}=mergedAs(name);
+ fs.rmSync(recordDir(7),{recursive:true,force:true});
+ data.base=shared; data[7]=pin(last);
+ assert.equal((await review()).agents.length,1,name);
+ data.base=main; data[7]=pin(now);
+ const {agents,outcome}=await review(), brief=agents[0]?.brief;
+ assert.equal(outcome,'reviewed',name);
+ got[name]=!brief?'nobody':brief.includes(' diff '+main+' '+now)&&/with a conflict, so read the whole diff\./.test(brief)?'whole':'fixes';
+}
+same(got,Object.fromEntries(names.map(name=>[name,'whole'])),'who reads what');
+assert.equal(git('diff',data.base,data[7].head.sha),'',"with main's side nothing is left of the PR");
+""")
+
+    def test_an_answer_stays_with_the_head_it_was_asked_about(self):
+        self.journey(r"""
+await review();
+const other=commit('other-head',head,{'price.py':"print('a  b')\n"});
+const dropped=new RegExp('answer of '+first.name+' was dropped, because the review of '+head.slice(0,9)+' it was for is gone');
+for(const replace of [()=>{},r=>saveRecord({...r,rounds:[{...r.rounds[0],head:other}]})]){
+ fs.rmSync(recordDir(7),{recursive:true});
+ says=()=>{ const r=readRecord(repo,7); fs.rmSync(recordDir(7),{recursive:true}); replace(r); return {findings:[note()]}; };
+ const gone=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+ assert.equal(gone.outcome,'incomplete');
+ same(gone.record?.findings??[],[]);
+ assert.match(gone.sends[0].body,dropped);
+ assert(gone.trace.some(r=>r.outcome==='refused'&&dropped.test(r.reason)));
+}
+""")
+
+    def test_one_run_at_a_time_has_a_pr(self):
+        self.journey(r"""
+const id='1-'+first.name+'-1';
+const nothing=()=>assert(!calls().some(args=>['merge','create'].includes(args[1])||args[1]?.includes('/statuses/')),JSON.stringify(calls()));
+const refused=async match=>{
+ const before=fs.readdirSync(recordDir(7)).length;
+ const again=await review();
+ assert.equal(again.outcome,'refused'); assert.match(again.summary,match); assert.equal(again.agents.length,0);
+ await reject('',match,[7],'',{change:null}); nothing();
+ fs.rmSync(file('decision'),{force:true});
+ assert.throws(()=>cli('settle','7',id,'declined','It is meant to.','--owner'),match);
+ assert(!fs.existsSync(file('decision')),'no card for a mark that is not saved');
+ assert.equal(fs.readdirSync(recordDir(7)).length,before,'nothing was saved');
+};
+says=()=>({findings:[note()]});
+await review();
+// A review has it.
+data[7]=pin(commit('newer',head,{'price.py':"print('a  b')\n"}));
+const reading=await stopAt('review-'+first.name,'review');
+const has=run=>new RegExp('Run '+run.id+' has #7\\. Try again when it ends: t3 workflow show '+run.id);
+await refused(has(reading));
+// T3 does not know the run.
+t3Runs({[reading.id]:null});
+await refused(new RegExp('T3 cannot say whether run '+reading.id+' has ended'));
+// A batch that cannot have one of its PRs does not keep the other.
+t3Runs({[reading.id]:{status:'running'}});
+await reject('',/#8: there is no review/,[8],'',{change:null});
+assert.throws(()=>cli('settle','8'),/There is no review of #8/);
+reviewed(8);
+await reject('',has(reading),[8,7],'',{change:null}); nothing();
+assert.equal(readRecord(repo,8).lock,undefined,'the lowest number is taken first, so of two batches one gets every PR');
+assert.equal((await land('',[8],'',{change:null})).outcome,'merged');
+says=()=>({});
+assert.equal((await resume(reading)).outcome,'reviewed');
+t3Runs({});
+cli('settle','7',id,'declined','It is meant to.');
+// A run takes it while the owner's card for a mark opens.
+const lock=path.join(recordDir(7),fs.readdirSync(recordDir(7)).length+1+'.json');
+fs.mkdirSync(path.join(bin,'t3-aside')); fs.renameSync(path.join(bin,'t3'),path.join(bin,'t3-aside','t3'));
+fs.writeFileSync(path.join(bin,'t3'),'#!/bin/sh\n[ "$3" = decision ] && echo \'{"type":"lock","run":"other"}\' >'+lock+'\nexec '+path.join(bin,'t3-aside/t3')+' "$@"\n',{mode:0o755});
+t3Runs({other:{status:'running'}});
+assert.throws(()=>cli('settle','7',id,'declined','It is right.','--owner'),/Run other has #7/);
+assert.equal(readRecord(repo,7).marks[id].reason,'It is meant to.');
+fs.renameSync(path.join(bin,'t3-aside','t3'),path.join(bin,'t3')); t3Runs({});
+// A merge has it, from before it reads the review.
+const merging=await stopAt('full-ci','land');
+await refused(has(merging));
+const done=(await merging.answer()).result;
+assert.equal(done.outcome,'merged',JSON.stringify(done));
+""")
+
+    def test_two_runs_that_take_a_pr_at_once(self):
+        self.journey(r"""
+flush();
+const {landIo}=globals.__loadHarnessFile('workflow_clients/land-io.ts');
+const io=landIo({repo,projectPath});
+t3Runs({a:{status:'running'},b:{status:'running'}});
+const race=async()=>(await Promise.allSettled([io.take(7,'a'),io.take(7,'b')])).map(x=>x.reason?.message.replace(/ Try.*/,'')??'has it');
+same(await race(),['has it','Run a has #7.']);
+fs.rmSync(recordDir(7),{recursive:true});
+// Both find the same ended run and ask T3 about it before either takes over.
+addEntry(repo,7,()=>({type:'lock',run:'old'}));
+const got=await race();
+assert.equal(got.filter(x=>x==='has it').length,1,JSON.stringify(got));
+assert.equal(readRecord(repo,7).lock,got[0]==='has it'?'a':'b');
+assert.equal(fs.readdirSync(recordDir(7)).length,2);
+""")
+
+    def test_a_run_that_stopped_does_not_keep_its_pr(self):
+        self.journey(r"""
+const lost=/This run no longer has #7: another run took it, or a finding was marked/;
+const cutOff=/^Interrupted\. No merge is on record\. Check GitHub, then run land again$/;
+for(const [state,at] of [[ended,'compose'],[crashed,'publish-status'],[retired,'merge']]){
+ fs.rmSync(path.join(dir,'reviews'),{recursive:true,force:true});
+ // A review stops while a reviewer answers. Its round alone is not a review.
+ const half=await stopAt('review-'+first.name,'review');
+ t3Runs({[half.id]:state});
+ await reject('',new RegExp(first.name+' has not finished'),[7],'',{change:null});
+ says=()=>({});
+ assert.equal((await review()).outcome,'reviewed');
+ // T3 lets the old run go on. Its answer is not saved, so it cannot stop the merge.
+ says=()=>({findings:[note()]});
+ if(state===crashed) t3Runs({[half.id]:{status:'running'}});
+ const late=await resume(half);
+ assert(late.trace.some(r=>r.step==='record-'+first.name&&(state===crashed?lost:/T3 ended or paused this run/).test(r.reason)),JSON.stringify(late));
+ same(readRecord(repo,7).findings,[]);
+ // A merge that stops before its last steps does not keep the PR either.
+ const stuck=await stopAt(at,'land');
+ t3Runs({[stuck.id]:state});
+ const next=await land('',[7],'',{change:null});
+ assert.equal(next.outcome,'merged',JSON.stringify(next));
+ // Tried again after the PR merged: nothing is sent to GitHub and Main hears of one merge.
+ const retry=await resume(stuck);
+ assert.equal(retry.outcome,'refused'); assert.match(retry.summary,cutOff);
+ assert(!calls().some(args=>args[0]==='pr'||args[1]?.includes('/statuses/')),at+JSON.stringify(calls()));
+ assert(!retry.sends.some(sent=>/^Merged/.test(sent.body)));
+}
+// A batch that lost one PR opens no integration PR.
+reviewed(8);
+const batch=await stopAt('integration','land',[7,8]);
+t3Runs({[batch.id]:crashed});
+assert.equal((await land('',[8],'',{change:null})).outcome,'merged');
+assert.match((await resume(batch)).summary,cutOff);
+assert(!calls().some(args=>args[1]==='create'));
+assert.equal(git('ls-remote','origin','refs/heads/land/*'),'','the branch it left is gone');
+// A mark made while a merge stood still was not there when it checked.
+reviewed(7,marked('declined'));
+const stood=await stopAt('merge','land');
+t3Runs({[stood.id]:crashed});
+cli('settle','7','1-'+first.name+'-1','fixed');
+t3Runs({[stood.id]:{status:'running'}});
+assert.match((await stood.answer()).result.summary,lost);
+assert(!calls().some(args=>args[1]==='merge'));
+""")
+
+    def test_the_merge_asks_last_whether_it_still_has_the_pr(self):
+        self.journey(r"""
+assert.equal((await land()).outcome,'merged');
+const before=calls().slice(0,calls().findIndex(c=>c[1]==='merge'));
+const last=text=>before.findLastIndex(c=>c.some(arg=>new RegExp(text).test(arg)));
+const order=['/check-runs','/statuses/'+head,'/pulls/7$','/issues/7/','/commits/main$'].map(last);
+same(order,[...order].sort((a,b)=>a-b),'status, head and text, comments, main');
+assert.equal(before.at(-1)[1],'show','nothing comes between this question to T3 and the merge');
+// main moves after the tests passed.
+reviewed(7);
+const slow=await stopAt('publish-status','land');
+github(all=>all.base=member);
+assert.match((await slow.answer()).result.summary,/^main moved\. Restart land/);
+assert(!calls().some(c=>c[1]==='merge'));
+""")
+
+    def test_a_run_that_lost_its_pr_never_says_it_sent_a_merge(self):
+        self.journey(r"""
+// While T3 answers, another run takes the PR, or the record breaks.
+// Then nothing was sent, and the notice says to try again.
+for(const [entry,why] of [['{"type":"lock","run":"other"}',/no longer has #7/],['{"type":',/4\.json cannot be read/]]){
+ Object.assign(data,{take:path.join(recordDir(7),'4.json'),entry});
+ const result=await reject('taken',why);
+ assert(fs.existsSync(data.take));
+ assert.equal(result.trace.find(r=>r.stage==='result').failed_stage,'merge');
+ assert.match(result.sends[0].body,/Next: inspect refusal\/error and retry land/);
+ assert(!result.trace.some(r=>r.outcome==='sending'));
+}
+""")
+
+    def test_a_run_must_go_on_and_have_every_pr(self):
+        self.journey(r"""
+flush();
+const {landIo}=globals.__loadHarnessFile('workflow_clients/land-io.ts');
+const io=landIo({repo,projectPath}), asked=()=>io.mustHave([7,8],'mine').then(()=>'yes',error=>error.message);
+t3Runs({mine:{status:'running'},other:{status:'running'}});
+for(const pr of [7,8]) await io.take(pr,'mine');
+assert.equal(await asked(),'yes');
+for(const state of [ended,crashed,retired]){ t3Runs({mine:state}); assert.match(await asked(),/T3 ended or paused this run/); }
+t3Runs({mine:null}); assert.match(await asked(),/T3 cannot say whether run mine has ended/);
+t3Runs({other:{status:'running'}}); await io.take(8,'other');
+t3Runs({mine:{status:'running'}}); assert.match(await asked(),/no longer has #8/);
+""")
+
+    def test_a_run_that_ended_or_lost_its_pr_publishes_no_status(self):
+        self.journey(r"""
+const sent=()=>calls().filter(c=>c.includes('context=land/reviewed')).length;
+for(const at of ['last-pin','full-ci']) for(const [state,back,why] of [[ended,ended,/T3 ended or paused this run/],[crashed,{status:'running'},/no longer has #7/]]){
+ reviewed(7,marked('declined'));
+ const run=await stopAt(at,'land'), before=sent();
+ t3Runs({[run.id]:state});
+ assert.match(cli('settle','7','1-'+first.name+'-1','fixed'),/marked fixed but not rechecked/);
+ t3Runs({[run.id]:back});
+ const {result}=await run.answer();
+ assert.equal(sent(),before,at+': the review is not complete any more');
+ assert.match(result.summary,why);
+}
+""")
+
+    def test_what_changes_after_the_checks_is_seen_before_the_merge(self):
+        self.journey(r"""
+const device={answer:{answeredBy:'client',answeredBySession:'device',ownerMessage:undefined}};
+const signedOut=when=>sql("DROP VIEW auth_sessions; CREATE VIEW auth_sessions AS SELECT 'device' session_id,'mobile' client_device_type,"+when+' revoked_at;');
+const got={};
+const stopped=async(name,change,prs=[7])=>{
+ const run=await stopAt('publish-status','land',prs);
+ change();
+ const {result}=await run.answer();
+ got[name]=calls().some(c=>c[1]==='merge')?'merged':result.summary;
+};
+reviewed(7); reviewed(8);
+await stopped('Remaining: added',()=>github(all=>all[7].body+='\nRemaining: the second half'),[7,8]);
+reviewed(7);
+await stopped('new title',()=>github(all=>all[7].title='Later title'));
+// The device that approved a risk, and then the one that approved the work, is signed out.
+reviewed(7,marked('follow-up',{card:'risk'},{serious:true}));
+decision('risk',R.markQuestion(readRecord(repo,7),'1-'+first.name+'-1',mark('follow-up')),'approve',null,'',device);
+await stopped('risk approval gone',()=>signedOut("'now'"));
+signedOut('NULL'); reviewed(7);
+decision('direct',question(record),'approve',null,'',device);
+fs.writeFileSync(saved,JSON.stringify({...record,card:'direct'}));
+await stopped('work approval gone',()=>signedOut("'now'"));
+const gone='Use the owner card or a verified Main relay';
+same(got,{'Remaining: added':'PR changed. Restart land 7','new title':'PR changed. Restart land 7',
+ 'risk approval gone':'The review is not complete. #7: 1-'+first.name+'-1: '+gone+'. See change settle <pr>, or run change review <pr>.','work approval gone':gone},'after the checks');
+""")
+
+    def test_a_comment_just_before_the_merge_stops_it(self):
+        self.journey(r"""
+// The owner writes on one PR, or its comments cannot be read, after everything else was checked again.
+for(const [prs,on] of [[[7],7],[[7,8],7],[[7,8],8],[[7,8],9],[[7],null]]){
+ for(const pr of prs) reviewed(pr);
+ const run=await stopAt('last-look','land',prs);
+ github(all=>{ if(on) Object.assign(all,{commentsOn:on,comments:[{id:4,body:'please stop',user:{login:repo.split('/')[0]}}]}); else all.fault='threads-unreadable'; });
+ fs.rmSync(t3SendLog,{force:true});
+ const {result}=await run.answer();
+ assert.equal(result.outcome,'refused',prs+' '+on);
+ assert.match(result.summary,new RegExp("^The owner's comments are open or could not be read\\..*#"+(on??7)+' '));
+ assert(!calls().some(c=>c[1]==='merge'));
+ assert(log().some(r=>r.run===run.id&&r.step==='merge'&&r.outcome==='refused'),'the last look saw it');
+ assert(!log().some(r=>r.run===run.id&&r.outcome==='sending'));
+ assert.equal(threadSends().length,1); assert.match(threadSends()[0].body,/inspect refusal\/error and retry land/);
+ assert.equal(git('ls-remote','origin','refs/heads/land/*'),'');
+}
+""")
+
+    def test_an_override_taken_back_before_the_merge_stops_it(self):
+        self.journey(r"""
+const target=repo+'#7@'+head;
+decision('right',{key:'land-override:'+target,decision:'Override review for '+target+'?',choices:['override','hold']},'override',null,'incident',
+ {answer:{answeredBy:'client',answeredBySession:'device',ownerMessage:undefined}});
+const view=rows=>sql('DROP VIEW IF EXISTS auth_sessions;'+(rows?"CREATE VIEW auth_sessions AS SELECT 'device' session_id,'mobile' client_device_type,"+rows+' revoked_at;':''));
+// The device that approved it is signed out, or nobody can say.
+for(const [rows,why] of [["'now'",/Use the owner card/],['',/land-evidence|python3/]]){
+ view('NULL');
+ const run=await stopAt('full-ci','land',[7],{override:'right'});
+ view(rows);
+ const {result}=await run.answer();
+ assert.equal(result.outcome,'refused'); assert.match(result.summary,why);
+ assert(!calls().some(c=>c[1]==='merge'));
+ assert(!log().some(r=>r.run===run.id&&r.outcome==='sending'));
+}
+// Signed out after the merge was sent: it merged, and the owner hears that it was their override.
+view('NULL');
+const sent=await stopAt('sent','land',[7],{override:'right'});
+view("'now'");
+const retry=await resume(sent);
+assert.equal(retry.outcome,'merged',JSON.stringify(retry));
+assert.match(retry.sends[0].body,/by the owner's override\.$/); assert.equal(retry.trace.at(-1).action,'owner-override');
+""")
+
+    def test_a_run_that_ends_right_after_its_merge_says_so_once(self):
+        self.journey(r"""
+const half=/ended: (cancelled|failed|refused)\.\nSummary: .*Merged, but the last steps did not all run\. Check the Plane item and tell Main/;
+const end=async(run,how='cancelled')=>{ t3Runs({[run.id]:ended}); await endOfRun('land',run.payload,how,run.id); };
+const fresh=()=>fs.rmSync(t3SendLog,{force:true});
+for(const at of ['serious-declined','plane-AGENT-467','tell-main']) for(const how of ['cancelled','failed']){
+ reviewed(7); fresh();
+ const run=await stopAt(at,'land');
+ await end(run,how); await end(run,how);
+ assert.equal(threadSends().length,1,at); assert.equal(threadSends()[0].thread,'lead-thread'); assert.match(threadSends()[0].body,half);
+ assert.equal(log().findLast(r=>r.action==='end-notice').merged,true);
+}
+// Main has its message: nothing is added.
+reviewed(7); fresh();
+const told=await stopAt('receipt','land');
+await end(told);
+assert.equal(threadSends().length,1); assert.match(threadSends()[0].body,/^Merged Price/);
+// Nor when the run is cancelled after its very last step.
+const whole=await land(); fresh();
+await end({payload:{...told.payload,change_id:whole.trace[0].change_id},id:whole.trace[0].run});
+assert.equal(threadSends().length,0);
+// Main could not be told, so the starter is.
+reviewed(7); setSendMode('fail');
+const silent=await stopAt('receipt','land');
+setSendMode('ok'); fresh();
+await end(silent);
+assert.equal(threadSends().length,1); assert.match(threadSends()[0].body,half);
+// T3 stopped after the merge was read back, and GitHub is silent afterwards. A cancel on top adds nothing.
+process.env.MERGE_GATE_READBACK_MS='1';
+reviewed(7);
+const killed=await stopAt('serious-declined','land');
+github(all=>all.fault='down');
+const retry=await resume({...killed,journal:{}});
+assert.equal(retry.outcome,'refused'); assert.equal(retry.sends.length,1); assert.match(retry.sends[0].body,half);
+assert.doesNotMatch(retry.sends[0].body,/not known|unknown|retry land/);
+await end(killed); assert.equal(threadSends().length,1);
+// T3 stopped while the merge was sent, and the run is cancelled before anyone could ask GitHub.
+data.fault=''; reviewed(7); fresh();
+await end(await stopAt('sent','land'));
+assert.equal(threadSends().length,1); assert.match(threadSends()[0].body,/merge status unknown \(the merge was sent\).*check GitHub/);
+""")
+
+    def test_after_a_stop_the_last_steps_use_the_pr_as_it_was_sent(self):
+        self.journey(r"""
+data[7].body+='\nRemaining: the second half';
+reviewed(7,marked('declined',{},{serious:true})); reviewed(8);
+const run=await stopAt('sent','land',[7,8]);
+github(all=>{ all[7].body=all[7].body.split('\nRemaining:')[0]; all[7].title='Later title'; all[7].head.sha=member; });
+fs.rmSync(file('plane'),{force:true});
+const retry=await resume(run);
+assert.equal(retry.outcome,'merged',JSON.stringify(retry));
+same(plane().map(r=>[r[0],r[3]]),[['comment','-'],['transition','In Progress']]);
+assert.match(plane()[0].at(-1),/Remaining: the second half/);
+assert.match(retry.sends[0].body,/^Merged Price https/);
+assert.equal(retry.trace.find(r=>r.action==='serious-declined').head,head);
+// A log row from before there was a note.
+reviewed(7);
+const old=await stopAt('sent','land');
+const actions=path.join(dir,'actions.jsonl');
+fs.writeFileSync(actions,log().map(row=>{ if(row.run===old.id) delete row.pins; return JSON.stringify(row)+'\n'; }).join(''));
+fs.rmSync(file('plane'),{force:true});
+const without=await resume(old);
+assert.equal(without.outcome,'refused'); assert.match(without.summary,/^Interrupted\. It merged as [0-9a-f]{40}, but the log does not say what was in it\. Check GitHub/);
+assert.equal(without.sends.length,1); assert.match(without.sends[0].body,/check GitHub/); same(plane(),[]);
+""")
+
+    def test_after_a_stop_one_failed_read_skips_nothing(self):
+        self.journey(r"""
+process.env.MERGE_GATE_MERGE_RETRY_MS='1';
+for(let nth=1;;nth++){
+ reviewed(7); fs.rmSync(file('plane'),{force:true});
+ const run=await stopAt('sent','land');
+ github(all=>all.failRead=nth);
+ const retry=await resume(run);
+ assert.equal(retry.outcome,'merged',nth+JSON.stringify(retry));
+ assert.equal(retry.sends.length,1); assert.match(retry.sends[0].body,/^Merged Price/);
+ assert.equal(plane().length,2);
+ if(calls().filter(c=>c[0]==='api').length<nth) break;
+ assert(nth<9);
+}
+""")
+
+    def test_a_run_that_started_once_never_starts_again(self):
+        self.journey(r"""
+const cutOff=/^Interrupted\. No merge is on record\. Check GitHub, then run land again$/;
+// Killed before it took the PR: at its first call, and while it asks about the run that had the PR.
+for(const at of ['start','taking']){
+ reviewed(7); addEntry(repo,7,()=>({type:'lock',run:'previous'}));
+ const run=await stopAt(at,'land');
+ assert.equal(readRecord(repo,7).lock,'previous');
+ const retry=await resume(run);
+ assert.equal(retry.outcome,'refused',at); assert.match(retry.summary,cutOff);
+ assert(!calls().some(c=>c[0]==='pr'||c[1]?.includes('/statuses/')));
+ assert.equal(retry.sends.length,1); assert.match(retry.sends[0].body,/retry land/);
+ assert.equal((await land('',[7],'',{change:null})).outcome,'merged','the PR is free');
+}
+// T3 also tries a step again when it threw. Here the log could not be written for a while.
+reviewed(7);
+const run=await stopAt('full-ci','land');
+const actions=path.join(dir,'actions.jsonl');
+fs.renameSync(actions,actions+'-aside'); fs.mkdirSync(actions);
+await assert.rejects(run.answer()); assert(!calls().some(c=>c[1]==='merge'));
+fs.rmdirSync(actions); fs.renameSync(actions+'-aside',actions);
+t3Runs({[run.id]:crashed});
+const retry=await resume(run);
+assert.match(retry.summary,cutOff); assert.equal(retry.sends.length,1);
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+""")
+
+    def test_serious_findings_come_first_whatever_was_decided(self):
+        self.journey(r"""
+reviewed(7,marked('declined')); reviewed(8,marked('follow-up',{card:'risk'},{serious:true,breaks:'Data loss.'}));
+decision('risk',R.markQuestion(readRecord(repo,8),'1-'+first.name+'-1',mark('follow-up')),'approve','yes');
+const result=await land('',[7,8],'',{change:null});
+assert.equal(result.outcome,'merged',JSON.stringify(result));
+assert.match(result.sends[0].body,/\nFindings for a follow-up:\n#8 \(serious\): Data loss\. .*\nFindings left as they are:\n#7: It loses a space\. .*$/);
+""")
+
+    def test_a_cancelled_run_saves_and_merges_nothing(self):
+        self.journey(r"""
+// T3 lets the step of a cancelled run go on to its end.
+reviewed(7);
+for(const at of ['full-ci','merge']) for(const state of [ended,crashed,retired]){
+ const run=await stopAt(at,'land');
+ t3Runs({[run.id]:state});
+ const {result}=await run.answer();
+ assert.match(result.summary,/T3 ended or paused this run/);
+ assert(!calls().some(c=>c[1]==='merge'));
+}
+t3Runs({});
+says=()=>{ t3Runs({['review-'+seq]:ended}); return {findings:[note()]}; };
+const cancelled=await review();
+assert.equal(cancelled.agents.length,0,'the finished answer still counts');
+fs.rmSync(recordDir(7),{recursive:true});
+const late=await review();
+assert.equal(late.outcome,'incomplete'); same(late.record.findings,[]);
+assert(late.trace.some(r=>r.step==='record-'+first.name&&/T3 ended or paused this run/.test(r.reason)));
+// The same when nothing changed and no reviewer is asked.
+reviewed(7);
+const main=commit('main-moved',base,{unrelated:'other\n'});
+data.base=main; git('switch','-q','price'); git('merge','-q','--no-edit',main); git('push','-q','origin','price'); data[7]=pin(git('rev-parse','HEAD'));
+t3Runs({['review-'+(seq+1)]:ended});
+const unchanged=await review();
+assert.equal(unchanged.outcome,'refused'); same(unchanged.record.rounds.at(-1).reviewers,[]);
+""")
+
+    def test_land_merges_only_the_head_it_was_started_for(self):
+        self.journey(r"""
+await reject('',/#7 has another head than when land was started/,[7],'',{heads:[member]});
+assert.equal(readRecord(repo,7).lock,undefined);
+reviewed(8);
+await reject('',/#8 has another head/,[7,8],'',{heads:[head,head],change:null});
+""")
+
+    def test_a_run_that_was_cut_off_does_no_work_twice(self):
+        self.journey(r"""
+const cutOff=/^Interrupted\. No merge is on record\. Check GitHub, then run land again$/;
+const none=()=>assert(!calls().some(c=>['merge','create'].includes(c[1])||c[1]?.includes('/statuses/')),JSON.stringify(calls()));
+// The owner writes while the run stands still, at each place where it can.
+for(const at of ['load','compose','full-ci','publish-status','merge']){
+ reviewed(7);
+ const run=await stopAt(at,'land');
+ github(all=>all.comments=[{id:4,body:'please stop',user:{login:repo.split('/')[0]}}]);
+ const retry=await resume(run);
+ assert.equal(retry.outcome,'refused'); assert.match(retry.summary,cutOff); none();
+ assert.match(retry.sends[0].body,/Interrupted.*retry land/); assert.equal(retry.sends[0].thread,'lead-thread');
+}
+// Stopped after it took the PR. A newer head is reviewed meanwhile.
+reviewed(7);
+const old=await stopAt('load','land');
+assert.equal(readRecord(repo,7).lock,old.id);
+t3Runs({[old.id]:crashed});
+data[7]=pin(commit('newer',head,{'price.py':"print('new work')\n"}));
+assert.equal((await review()).outcome,'reviewed');
+const lock=readRecord(repo,7).lock;
+assert.match((await resume(old)).summary,cutOff); none();
+assert.equal(readRecord(repo,7).lock,lock,'it does not take the PR back');
+// Stopped between the first and the second PR of a batch. A new land takes both.
+t3Runs({}); addEntry(repo,7,()=>({type:'mark',id:'x',mark:mark('fixed')})); reviewed(7); reviewed(8);
+addEntry(repo,8,()=>({type:'lock',run:'old'}));
+const batch=await stopAt('taking','land',[7,8]);
+same([7,8].map(pr=>readRecord(repo,pr).lock),[batch.id,'old']);
+assert.match((await resume(batch)).summary,cutOff); none();
+assert.equal((await land('',[7,8],'',{change:null})).outcome,'merged');
+""")
+
+    def test_a_review_that_was_cut_off_goes_on_only_with_its_pr(self):
+        self.journey(r"""
+const run=await stopAt('review-'+first.name,'review');
+delete run.journal.load;
+assert.equal((await resume(run)).outcome,'reviewed','nobody else took it');
+fs.rmSync(recordDir(7),{recursive:true});
+const late=await stopAt('review-'+first.name,'review');
+delete late.journal.load;
+t3Runs({[late.id]:crashed});
+const next=await review();
+t3Runs({[late.id]:{status:'running'}});
+const retry=await resume(late);
+assert.equal(retry.outcome,'refused'); assert.match(retry.summary,/no longer has #7/);
+assert.equal(readRecord(repo,7).lock,'review-'+seq);
+""")
+
+    def test_a_merge_that_was_cut_off_is_told_once(self):
+        self.journey(r"""
+const id='1-'+first.name+'-1';
+const told=/Merged Price .*\nFindings left as they are:\n#7 \(serious\): It loses a space\. \(It is meant to\.\)$/;
+// T3 stops right after the merge was sent. The lead marks the finding before the run is tried again.
+reviewed(7,marked('declined',{},{serious:true}));
+const run=await stopAt('sent','land');
+t3Runs({[run.id]:crashed}); cli('settle','7',id,'fixed'); t3Runs({[run.id]:{status:'running'}});
+const retry=await resume(run);
+assert.equal(retry.outcome,'merged',JSON.stringify(retry));
+assert(!calls().some(c=>c[1]==='merge'));
+assert.equal(retry.sends.length,1); assert.match(retry.sends[0].body,told);
+assert.equal(retry.trace.filter(r=>r.action==='serious-declined').length,1);
+const row=retry.trace.at(-1);
+same([row.action,row.outcome,row.merge_sha],['land','merged',JSON.parse(fs.readFileSync(file('snapshot')))[7].merge_commit_sha]);
+assert.equal(plane().length,2);
+// T3 stops after a later step ended, before it saved that. The log has it.
+const journal={land:script.journal.land};
+const again=await resume({...run,journal});
+assert.equal(again.outcome,'merged'); assert.equal(again.sends.length,0); assert.equal(plane().length,2);
+assert.equal(again.trace.filter(r=>r.action==='serious-declined').length,1);
+// A mark between the merge and the message.
+reviewed(7,marked('declined',{},{serious:true}));
+const between=await stopAt('serious-declined','land');
+t3Runs({[between.id]:crashed}); cli('settle','7',id,'fixed'); t3Runs({[between.id]:{status:'running'}});
+assert.match((await resume(between)).sends[0].body,told);
+// A batch: the PR of the combined commit is the one that merged.
+reviewed(7); reviewed(8);
+const batch=await stopAt('sent','land',[7,8]);
+const both=await resume(batch);
+assert.equal(both.outcome,'merged',JSON.stringify(both));
+assert.equal(both.summary,JSON.parse(fs.readFileSync(file('snapshot')))[9].merge_commit_sha);
+assert.match(both.sends[0].body,/pull\/7, Price .*pull\/8\./);
+assert.equal(git('ls-remote','origin','refs/heads/land/*'),'');
+// By the owner's override.
+const target=repo+'#7@'+head;
+decision('right',{key:'land-override:'+target,decision:'Override review for '+target+'?',choices:['override','hold']},'override','please override','incident');
+fs.rmSync(recordDir(7),{recursive:true});
+const forced=await resume(await stopAt('sent','land',[7],{override:'right'}));
+assert.match(forced.sends[0].body,/without a review, by the owner's override\.$/); assert.equal(forced.trace.at(-1).action,'owner-override');
+""")
+
+    def test_an_unknown_merge_is_never_called_unmerged(self):
+        self.journey(r"""
+process.env.MERGE_GATE_READBACK_MS='1';
+const unknown=result=>{
+ assert.equal(result.outcome,'refused');
+ assert.match(result.sends[0].body,/merge status unknown \(the merge was sent\) . check GitHub before retrying/);
+ assert.doesNotMatch(result.sends[0].body,/no merge|not merged|did not/i);
+};
+// It merged, T3 was stopped, and GitHub does not answer afterwards.
+reviewed(7);
+const run=await stopAt('sent','land');
+github(all=>all.fault='down');
+const silent=await resume(run);
+unknown(silent); assert.match(silent.summary,/^Interrupted\..*It is not known whether it merged\. Check GitHub/);
+// gh fails. Only GitHub says whether it merged.
+assert.equal((await land('merge-error')).outcome,'merged');
+const failed=await land('merge-refused',[7],'',{change:r=>r});
+unknown(failed); assert.match(failed.summary,/gh pr failed/);
+""")
+
+    def test_the_first_answer_is_kept_before_the_second_ask(self):
+        self.journey(r"""
+says=(name,brief,again)=>({rows:[],findings:[note(),...(again?[note({breaks:'It is slow.'})]:[])]});
+const run=await stopAt('review-'+first.name+'-again','review');
+const found=()=>readRecord(repo,7).findings.map(f=>f.breaks);
+same(found(),['It loses a space.']);
+await reject('',new RegExp('Run '+run.id+' has #7'),[7],'',{change:null});
+assert.equal((await resume(run)).outcome,'incomplete');
+same(found(),['It loses a space.','It is slow.']);
+""")
+
+    def test_a_finding_that_arrives_while_another_is_marked_stops_the_merge(self):
+        self.journey(r"""
+reviewed(7,withFinding());
+const id='1-'+first.name+'-1';
+const [seat]=readRecord(repo,7).rounds[0].reviewers;
+const late=n=>addEntry(repo,7,()=>({type:'answer',round:1,reviewer:seat,findings:[note({serious:true,breaks:'Lost value '+n+'.'})]}));
+// The answer is saved after the mark was checked and before it is saved.
+let checks=0;
+addEntry(repo,7,r=>{ R.addMark(r,id,mark('declined')); if(!checks++) late(0); return {type:'mark',id,mark:mark('declined')}; });
+assert.equal(checks,2,'the mark is checked again');
+await reject('',new RegExp('#7: 1-'+first.name+'-2 is not marked\\. '),[7],'',{change:null});
+// The real command, many at once, while answers keep coming.
+for(let n=1;n<=8;n++) late(n);
+const ids=readRecord(repo,7).findings.slice(1).map(f=>f.id);
+const settles=ids.map(one=>new Promise((resolve,fail)=>require('node:child_process')
+ .execFile(kit,['settle','7',one,'declined','It is meant to.'],{cwd:projectPath},error=>error?fail(error):resolve())));
+// Each command that ends brings one more answer, while the others still run.
+let more=8;
+await Promise.all(settles.map(one=>one.then(()=>late(++more))));
+const after=readRecord(repo,7);
+assert.equal(after.findings.length,more+2);
+same(Object.keys(after.marks).sort(),[id,...ids].sort());
+await reject('',/is not marked/,[7],'',{change:null});
+""")
+
+    def test_a_serious_finding_stays_serious(self):
+        self.journey(r"""
+const risk=serious=>({findings:[note({serious,breaks:'Saving loses the last value.'})]});
+const ids=['1-'+first.name+'-1','1-'+first.name+'-2'];
+says=(name,brief,again)=>({rows:[],...(again?{}:risk(false))});
+assert.equal((await review()).outcome,'incomplete');
+cli('settle','7',ids[0],'follow-up','Fix it next week.');
+says=()=>risk(true);
+const whole=await review();
+same(whole.record.findings.map(f=>[f.id,f.serious]),[[ids[0],false],[ids[1],true]]);
+await reject('',new RegExp('#7: '+ids[1]+' is not marked\\. '),[7],'',{change:null});
+assert.throws(()=>cli('settle','7',ids[1],'follow-up','Fix it next week.'),/serious\. Add --owner/);
+// Marked fixed, and the recheck says it is not, without calling it serious again.
+cli('settle','7',ids[1],'fixed');
+assert(!whole.agents[0].brief.includes('the ID of a listed finding'));
+says=(name,brief)=>{ assert(brief.includes('key (the ID of a listed finding that is not really fixed, otherwise the line it breaks, or "none")')); assert(brief.includes(ids[1]+': price.py:1 Saving loses the last value. (serious)')); return {findings:[note({key:ids[1],breaks:'It still does.'})]}; };
+const recheck=await review();
+same(recheck.record.findings.slice(2).map(f=>[f.breaks,f.serious]),[['It still does.',true]]);
+await reject('',/2-.*-1 is not marked/,[7],'',{change:null});
+""")
+
+    def test_the_brief_says_which_lines_the_pr_claims(self):
+        self.journey(r"""
+const whole=await review();
+assert.doesNotMatch(whole.agents[0].brief,/claim/);
+same(whole.trace.find(r=>r.outcome==='recorded').covers,[]);
+data[7].body+='\r\nCovers: 2\r\n';
+fs.rmSync(path.join(dir,'reviews'),{recursive:true});
+says=()=>({findings:[note()]});
+const part=await review();
+const shows=brief=>{ for(const text of ['line-1: 1. Keep spaces','line-2: 2. Include','exclusion-1: No renames.','covers approved line-2.','a claim, not a fact','not a reason to set fits to false','Every exclusion applies in full'])assert(brief.includes(text),text); };
+shows(part.agents[0].brief);
+assert.match(part.agents[0].brief,/one for every key above, saying what you checked\. Skip none/);
+same(part.trace.find(r=>r.outcome==='recorded').covers,[2]);
+same(part.record.rounds[0].reviewers[0].covered,R.lineKeys(record,principlesText),'a row for every key is still needed');
+cli('settle','7','1-'+first.name+'-1','fixed');
+says=()=>({});
+shows((await review()).agents[0].brief);
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+""")
+
+    def test_a_reviewer_that_skips_a_line_has_not_finished(self):
+        self.journey(r"""
+const without=(...skip)=>({rows:R.lineKeys(record,principlesText).filter(key=>!skip.includes(key)).map(key=>({key,checked:'read it'}))});
+// The second answer counts as much as the first. What a row says is never judged.
+says=(name,brief,again)=>again?{rows:[{key:'line-1',checked:' '}],findings:[note({breaks:'It is slow.'})],fits:false,fitsReason:'It drops line 2.'}
+ :{...without('line-1','line-2'),findings:[note()]};
+const result=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.deepEqual(result.agents.map(c=>c.name),['review-'+first.name,'review-'+first.name+'-again']);
+assert(result.agents[1].brief.endsWith('line-1, line-2'));
+assert.equal(result.outcome,'incomplete');
+assert.match(result.sends[0].body,new RegExp('Not finished: '+first.name+'\\. '+first.name+' skipped line-2\\. Run change review 7 again'));
+assert(result.trace.some(r=>r.outcome==='incomplete'&&r.reviewer===first.name&&r.skipped.join()==='line-2'));
+const ids=['1-'+first.name+'-1','1-'+first.name+'-2'];
+same(result.record.findings.map(f=>[f.id,f.breaks]),[[ids[0],'It loses a space.'],[ids[1],'It is slow.']]);
+for(const id of ids) cli('settle','7',id,'declined','It is meant to.');
+await reject('',new RegExp('complete\\. #7: '+first.name+' has not finished and skipped line-2\\.'),[7],'',{change:null});
+// The same reviewer reads it all again. What it said before stands.
+says=()=>({findings:[note()]});
+const whole=await review();
+assert.match(whole.agents[0].brief,/Answer in this order/);
+assert.equal(whole.outcome,'reviewed');
+assert.equal(whole.record.rounds.length,1);
+same(whole.record.findings.map(f=>f.id),ids);
+await reject('',/does not fit what the owner approved.*Await owner decision fits/,[7],'',{change:null});
+assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/It drops line 2\./);
+""")
+        self.journey(r"""
+says=(name,brief,again)=>again?{fits:false,fitsReason:'It drops line 2.'}:{rows:[]};
+flush();
+const {result}=await going('review',{project:'p',projectPath,repo,pr:7,change_id:'personal'},'personal');
+assert.equal(result.outcome,'reviewed',JSON.stringify(result));
+same(readRecord(repo,7).findings.map(f=>[f.key,f.breaks]),[['fits','It does not fit the approved request: It drops line 2.']]);
+""", repo='cartwmic/scratch')
+
+    def test_hints_that_fail_change_nothing(self):
+        self.journey(r"""
+fs.writeFileSync(path.join(bin,'agent-check'),'#!/bin/sh\ncat >/dev/null\necho reassess\n',{mode:0o755});
+const hinted=await review();
+assert.match(hinted.agents[0].brief,/Hints from a small model\. They may be wrong\.\n.*price\.py.*\n.*bigger than the request/);
+assert.equal(hinted.record.findings.length,0,'a hint is not a finding');
+// A piece too big for the small model is logged, and the reviewers still get it.
+const small=data[7];
+fs.rmSync(path.join(dir,'reviews'),{recursive:true});
+data[7]=pin(commit('large',base,{'price.py':'a'.repeat(300000),'other':'ok'}));
+const large=await review();
+assert.equal(large.outcome,'reviewed');
+assert(large.trace.some(r=>r.stage==='hint'&&r.outcome==='abstain'&&r.reason==='oversized'&&r.hunks.length===1),JSON.stringify(large.trace));
+data[7]=small;
+fs.rmSync(path.join(dir,'reviews'),{recursive:true});
+fs.rmSync(path.join(bin,'agent-check')); server.close(); server.closeAllConnections();
+const plain=await review();
+assert.equal(plain.outcome,'reviewed',JSON.stringify(plain));
+assert.doesNotMatch(plain.agents[0].brief,/Hints/);
+assert(plain.trace.some(r=>r.stage==='hint'&&r.outcome==='refused'));
+""")
+
+    def test_a_review_counts_only_when_t3_shows_the_right_model_ran(self):
+        self.journey(r"""
+let fault='';
+says=()=>({fault});
+const refusedFor=async(kind,match)=>{
+ fault=kind;
+ const got=await review();
+ assert.equal(got.outcome,'incomplete',kind); assert.equal(got.record.rounds[0].reviewers.length,0,kind);
+ assert(got.trace.some(r=>r.outcome==='refused'&&match.test(r.reason)),JSON.stringify(got.trace));
+};
+script.fails=()=>'it timed out';
+await refusedFor('',new RegExp('^'+first.name+' did not finish$'));
+script.fails=()=>'';
+await refusedFor('missing-model',new RegExp('Missing executedModel for '+first.name));
+// Only Gemini model names carry the effort.
+await refusedFor('effort',new RegExp('Another model ran for '+first.name));
+// The run names no model, but its provider turn does.
+fault='projected';
+const shown=await review();
+assert.equal(shown.outcome,'reviewed'); assert.equal(shown.record.rounds[0].reviewers[0].executedModel,first.model);
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+assert.match(second.model,/^gemini-/);
+fault='effort';
+const suffixed=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(suffixed.outcome,'reviewed');
+assert.equal(suffixed.record.rounds[0].reviewers[1].executedModel,second.model+'-xhigh');
+assert.match(suffixed.sends[0].body,/0 findings to mark/); assert.doesNotMatch(suffixed.sends[0].body,/mark them/);
+""")
+
+    def test_a_cancelled_or_refused_review_says_so(self):
+        self.journey(r"""
+const payload={project:'p',projectPath,repo,pr:7,change_id:'stop-1',notifyThreadId:'lead-thread'};
+flush(); fs.rmSync(t3SendLog,{force:true});
+script.suspendAt=name=>name==='review-'+first.name;
+const stopped=await runUntilSuspended('review',payload);
+assert.equal(stopped.suspended,true); assert.equal(threadSends().length,0);
+await endOfRun('review',payload,'cancelled',stopped.runId);
+assert.equal(threadSends().length,1); assert.match(threadSends()[0].body,/ended: cancelled/);
+// The log has one last row for the run, also when T3 calls again.
+await endOfRun('review',payload,'cancelled',stopped.runId);
+const last=change_id=>log().filter(r=>r.change_id===change_id&&r.stage==='result');
+same(last('stop-1').map(r=>[r.action,r.outcome,r.run,r.reason,r.pr]),[['review','cancelled',stopped.runId,'cancelled by the owner',7]]);
+assert(last('stop-1')[0].duration_ms>0);
+await endOfRun('review',{...payload,change_id:'stop-2'},'failed','run-2');
+same(last('stop-2').map(r=>[r.outcome,r.reason]),[['failed','the review did not end']]);
+// A log it cannot read does not stop the notice.
+const state=process.env.XDG_STATE_HOME;
+process.env.XDG_STATE_HOME=path.join(tmpRoot,'bad-state');
+fs.mkdirSync(path.join(process.env.XDG_STATE_HOME,'coordinator/actions.jsonl'),{recursive:true});
+await endOfRun('review',{...payload,change_id:'stop-3'},'failed','run-3');
+assert.match(fs.readFileSync(path.join(process.env.XDG_STATE_HOME,'agent-ops/workflows.jsonl'),'utf8'),/"stage":"result","outcome":"failed".*action_log_error/);
+process.env.XDG_STATE_HOME=state;
+script.suspendAt=null;
+const body=data[7].body;
+data[7].body='';
+const refused=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(refused.outcome,'refused'); assert.match(refused.sends[0].body,/include one Intent line/);
+const [{change_id,run}]=refused.trace;
+await endOfRun('review',{...payload,change_id},'cancelled',run);
+assert.equal(last(change_id).filter(r=>r.action==='review').length,1,'a run that logged its result gets no second one');
+// main already has everything the PR has.
+data[7].body=body; data.base=head;
+const nothing=await review();
+assert.equal(nothing.outcome,'refused'); assert.match(nothing.summary,/Nothing to review/); assert.equal(nothing.agents.length,0);
+""")
+
+
+class ReviewRecord(unittest.TestCase):
+    """The rules in change/review.ts and the files that keep its records. No workflow, repository or model."""
+
+    def check(self, code):
+        self.assertTrue(run_harness(self._testMethodName, r"""
+const assert=require('node:assert/strict');
+const R=globals.__loadHarnessFile('change/review.ts');
+const intent={repo:'cartwmic/scratch',source:'owner',lines:['1. One.','2. Two.'],exclusions:['None.'],
+ plane:'Plane: AGENT-467',design:'design: reviewed design-1',exceptions:[]};
+const [a,b]=[{name:'astra',model:'m1'},{name:'nova',model:'m2'}];
+const empty={repo:intent.repo,pr:7,rounds:[],findings:[],marks:{}};
+const at=(head,text='text')=>({head:head.repeat(40),fork:'f'.repeat(40),intent:text,run:'run-'+head});
+const done=(seat,extra={})=>({...seat,executedModel:seat.model,kind:'full',covered:[],skipped:[],fits:true,fitsReason:'yes',...extra});
+const found={key:'line-1',where:'price.py:1',breaks:'It loses a space.',serious:false};
+const mark=(kind,reason='because',card='')=>({mark:kind,reason,at:'2026-12-22T00:00:00Z',card});
+const open=(record,head='a',text='text',seats=[a,b])=>R.openReasons(record,head.repeat(40),text,seats);
+""" + code + "\nconsole.log(JSON.stringify({ok:true}));")["ok"])
+
+    def test_a_record_is_complete_only_when_every_reviewer_finished_and_every_finding_is_marked(self):
+        self.check(r"""
+same(open(null),['there is no review']);
+let record=R.newRound(empty,at('a'));
+same(open(record),['astra has not finished','nova has not finished']);
+record=R.addReview(record,1,done(a),[found,found]);
+same(record.findings.map(f=>f.id),['1-astra-1','1-astra-2']);
+same(R.addReview(record,1,done(a),[found]),record,'a repeated answer adds nothing');
+same(open(record),['nova has not finished','1-astra-1 is not marked','1-astra-2 is not marked']);
+record=R.addReview(record,1,done(b,{fits:false,fitsReason:'no'}),[]);
+record=R.addMark(record,'1-astra-1',mark('declined'));
+record=R.addMark(record,'1-astra-2',mark('follow-up'));
+same(open(record),[],'what a reviewer thinks of the work is not a reason');
+same(open(R.newRound(record,at('b')),'b'),['astra has not finished','nova has not finished'],'a new head starts again');
+assert.match(open(record,'b')[0],/last review is for a{9}, not b{9}/);
+assert.match(open(record,'a','other')[0],/earlier approved text/);
+same(open(record,'a','text',[a,{...b,model:'m3'}]),['nova has not finished'],'another model has not reviewed');
+record.marks['1-astra-1'].reason=' ';
+same(open(record),['1-astra-1 is declined without a reason']);
+for(const [id,bad] of [['9-astra-1',mark('declined')],['1-astra-1',mark('ignored')],['1-astra-1',mark('declined',' ')],['1-astra-1',mark('follow-up','')]])
+ assert.throws(()=>R.addMark(record,id,bad));
+""")
+
+    def test_a_fix_needs_a_later_round(self):
+        self.check(r"""
+let record=R.addReview(R.addReview(R.newRound(empty,at('a')),1,done(a),[found]),1,done(b),[]);
+assert.equal(R.newRound(record,at('a')),record,'nothing new to review on this head');
+record=R.addMark(record,'1-astra-1',mark('fixed',''));
+same(open(record),['1-astra-1 is marked fixed but not rechecked']);
+record=R.newRound(record,at('b'));
+for(const seat of [a,b]){
+ const todo=R.assignment(record,seat);
+ assert.equal(todo.since.head,'a'.repeat(40));
+ same(todo.fixed.map(f=>f.id),['1-astra-1']);
+}
+record=R.addReview(record,2,done(a,{kind:'fixes'}),[]);
+same(open(record,'b'),['nova has not finished']);
+record=R.addReview(record,2,done(b,{kind:'fixes'}),[{...found,breaks:'Still broken.'}]);
+same(open(record,'b'),['2-nova-1 is not marked']);
+// Marked fixed without a new commit: the same head gets another round.
+record=R.newRound(R.addMark(record,'2-nova-1',mark('fixed','')),at('b'));
+assert.equal(record.rounds.length,3);
+same(R.assignment(record,a).fixed.map(f=>f.id),['2-nova-1']);
+""")
+
+    def test_a_reviewer_that_never_finished_reads_the_whole_change(self):
+        self.check(r"""
+let record=R.addReview(R.newRound(empty,at('a')),1,done(a),[found]);
+record=R.newRound(R.addMark(record,'1-astra-1',mark('fixed','')),at('b'));
+assert.equal(R.assignment(record,a).since.head,'a'.repeat(40));
+assert.equal(R.assignment(record,b).since,undefined);
+same(R.assignment(record,b).fixed.map(f=>f.id),['1-astra-1']);
+// A changed intent starts everyone again.
+record=R.newRound(R.addReview(record,2,done(a),[]),at('b','new'));
+assert.equal(R.assignment(record,a).since,undefined);
+same(R.lineKeys(intent,'# Rules\n## 1. Small\n### 1. Not one\n## 2. Fast\n## Notes\n## 3. Clear\n'),
+ ['line-1','line-2','exclusion-1','principle-1','principle-2','principle-3']);
+assert.throws(()=>R.lineKeys(intent,'# Rules'),/No numbered headings/);
+""")
+
+    def test_answers_to_one_round_add_up(self):
+        self.check(r"""
+const start=R.newRound(empty,at('a'));
+same([start.rounds[0],undefined,undefined,undefined],[R.askedRound(start,1,at('a')),R.askedRound(start,1,at('b')),R.askedRound(start,1,at('a','other')),R.askedRound(null,1,at('a'))]);
+const half=R.addReview(start,1,done(a,{skipped:['line-2'],fits:false,fitsReason:'It drops line 2.'}),[found]);
+same(open(half,'a','text',[a]),['astra has not finished and skipped line-2','1-astra-1 is not marked']);
+assert.equal(R.assignment(R.newRound(half,at('b')),a).since,undefined,'it reads the whole change again');
+const slow={...found,breaks:'It is slow.'};
+const whole=R.addReview(half,1,done(a),[found,slow]);
+same(whole.findings.map(f=>[f.id,f.breaks]),[['1-astra-1',found.breaks],['1-astra-2',slow.breaks]]);
+same(whole.rounds[0].reviewers.map(x=>[x.skipped,x.fits,x.fitsReason]),[[[],false,'It drops line 2.']]);
+same(R.addReview(whole,1,done(a,{skipped:['line-1']}),[]),whole,'a later answer never undoes a finished one');
+""")
+
+    def test_a_repeat_never_lowers_a_serious_finding(self):
+        self.check(r"""
+const start=R.newRound(empty,at('a')), risk={...found,serious:true};
+const add=(record,seat,...items)=>R.addReview(record,record.rounds.length,done(seat),items);
+const all=record=>record.findings.map(f=>[f.id,f.serious]);
+let up=R.addMark(add(start,a,found),'1-astra-1',mark('follow-up'));
+up=add(up,a,risk);
+same(all(up),[['1-astra-1',false],['1-astra-2',true]]);
+assert(open(up).includes('1-astra-2 is not marked'),'the earlier mark does not cover it');
+assert.throws(()=>R.addMark(up,'1-astra-2',mark('follow-up')),/Add --owner/);
+same(all(add(up,a,found,risk)),all(up),'both are repeats now');
+const down=add(start,a,risk);
+same(all(add(down,a,found)),[['1-astra-1',true]]);
+same(all(add(down,b,found)),[['1-astra-1',true],['1-nova-1',true]],'nor from another reviewer');
+const later=R.newRound(R.addMark(down,'1-astra-1',mark('fixed','')),at('b'));
+// The ID of a repeat stands for the serious finding too.
+const named=R.newRound(R.addMark(R.addMark(up,'1-astra-1',mark('fixed','')),'1-astra-2',mark('fixed','')),at('b'));
+same(all(add(named,b,{...found,key:'1-astra-1',breaks:'Not fixed.'})).slice(2),[['2-nova-1',true]]);
+same(all(add(later,b,found,{...found,key:'1-astra-1',breaks:'Not fixed.'},{...found,breaks:'New.'})).slice(1),[['2-nova-1',true],['2-nova-2',true],['2-nova-3',false]]);
+""")
+
+    def test_claimed_lines(self):
+        self.check(r"""
+const claims=body=>R.claimedLines(body,7);
+same(claims('Closes #1\r\nCovers: 1, 5,7\r\nPlane: A-1'),[1,5,7]);
+for(const body of ['','Covers:','Covers: 8','Covers: 0, 1','Covers: 1, 99','Covers: 1 and 5','Covers: 1, 5.','Covers: 1,,5','Covers: line 1','Covers: 1\nCovers: 2','Covers: 1\nCovers: words','It Covers: 1'])
+ same(claims(body),[],body);
+""")
+
+    def test_which_model_name_counts_as_the_configured_one(self):
+        self.check(r"""
+const gemini='gemini-3-pro', other='gpt-6';
+for(const [model,executed,want] of [
+ [other,other,true],[gemini,gemini,true],...['low','medium','high','xhigh'].map(effort=>[gemini,gemini+'-'+effort,true]),
+ [other,other+'-high',false],[gemini,gemini+'-max',false],[gemini,'gemini-3-flash',false],[gemini,'gemini-3-flash-high',false],[gemini,'',false],[other,'',false],
+]) assert.equal(R.matchesExecution(model,executed),want,model+' ran as '+executed);
+""")
+
+    def test_entries_add_up_to_the_record(self):
+        self.check(r"""
+const entries=[{type:'lock',run:'one'},{type:'round',...at('a')},{type:'answer',round:1,reviewer:done(a),findings:[found]},{type:'lock',run:'two'}];
+const round={...at('a'),reviewers:[done(a)]}, finding={id:'1-astra-1',round:1,reviewer:'astra',...found};
+same(R.replay(intent.repo,7,[]),{...empty,runs:[]});
+const held=R.replay(intent.repo,7,entries);
+assert.equal(held.lock,'two');
+same([held.repo,held.pr,held.rounds,held.findings,held.marks,held.runs],[intent.repo,7,[round],[finding],{},['one','two']]);
+const marked=R.replay(intent.repo,7,[...entries,{type:'mark',id:'1-astra-1',mark:mark('declined')}]);
+assert.equal(marked.lock,undefined,'a mark ends the hold');
+same([marked.rounds,marked.findings,marked.marks,marked.runs],[[round],[finding],{'1-astra-1':{...mark('declined'),round:1}},['one','two']]);
+""")
+
+    def test_only_the_run_that_has_the_pr_may_go_on(self):
+        self.check(r"""
+R.mustHold({...empty,lock:'mine'},7,'mine');
+for(const record of [{...empty,lock:'other'},empty,null]) assert.throws(()=>R.mustHold(record,7,'mine'),/no longer has #7/);
+""")
+
+    def test_only_the_last_round_says_whether_the_work_fits(self):
+        self.check(r"""
+const no=(seat,why)=>done(seat,{fits:false,fitsReason:why});
+const first=R.addReview(R.addReview(R.newRound(empty,at('a')),1,no(a,'It drops line 2.'),[]),1,done(b),[]);
+same(R.misfits(empty),[]);
+same(R.misfits(first),[no(a,'It drops line 2.')]);
+const second=R.addReview(R.newRound(first,at('b')),2,done(a),[]);
+same(R.misfits(second),[]);
+same(R.misfits(R.addReview(second,2,no(b,'It adds a page.'),[])).map(x=>x.name),['nova']);
+""")
+
+    def test_the_owner_reads_every_open_finding_and_serious_ones_first(self):
+        self.check(r"""
+const record=(pr,...rows)=>rows.reduce((r,[,,kind,reason],i)=>kind?R.addMark(r,'1-astra-'+(i+1),mark(kind,reason,'card')):r,
+ R.addReview(R.newRound({...empty,pr},at('a')),1,done(a),rows.map(([breaks,serious])=>({...found,breaks,serious}))));
+same(R.leftOpen([record(7,['Fixed.',true,'fixed','done'])]),[]);
+same(R.leftOpen([
+ record(7,['Small.',false,'declined','fine'],['Leak.',true,'follow-up','later'],['Unread.',false],['Loss.',true,'declined','checked']),
+ record(8,['Cost.',true],['Slow.',false,'declined','rare'],['Typo.',false,'follow-up','next']),
+]),[
+ 'Findings left as they are:','#7 (serious): Loss. (checked)',
+ 'Findings for a follow-up:','#7 (serious): Leak. (later)',
+ 'Findings nobody marked:','#8 (serious): Cost.',
+ 'Findings left as they are:','#7: Small. (fine)','#8: Slow. (rare)',
+ 'Findings for a follow-up:','#8: Typo. (next)',
+ 'Findings nobody marked:','#7: Unread.',
+]);
+""")
+
+    def test_what_a_reviewer_is_told(self):
+        self.check(r"""
+const {brief}=loadScenarioTs(path.join(wfDir,'review.ts'));
+const sent=(job={},hints=[],covers=[])=>brief({repo:intent.repo,projectPath:'/a repo',pr:7},{head:'h1',bar:'shared',intent},
+ {seat:{...a,label:'Astra'},kind:'full',from:'f1',conflict:false,fixed:[],...job},['line-1','line-2','exclusion-1','principle-1','principle-2'],'/rules.md',hints,covers);
+const has=(text,...parts)=>{ for(const part of parts) assert(text.includes(part),part+' is missing in:\n'+text); };
+const lacks=(text,...parts)=>{ for(const part of parts) assert(!text.includes(part),part+' is in:\n'+text); };
+const again='This change was reviewed before.', only='Judge only the fixes: this diff', whole='with a conflict, so read the whole diff';
+const claim='The author says this PR covers', hint='Look at price.py.', last='Last time you said it does not fit:';
+const fixed=[{id:'1-astra-1',...found,serious:true},{id:'1-astra-2',...found,where:'other:2',breaks:'It is slow.'}];
+const full=sent({},[hint]);
+has(full,'Seat: Reviewer Astra','Bar: cartwmic/scratch = shared','#7 at h1.','git -C "/a repo" diff f1 h1','line-2: 2. Two.','exclusion-1: None.',
+ 'principle-1, principle-2: the numbered sections of /rules.md','what would break for a user','one for every key above','Hints from a small model. They may be wrong.\n'+hint);
+lacks(full,again,claim,last,'the ID of a listed finding');
+lacks(sent(),'Hints');
+const fixes=sent({kind:'fixes',fixed},[hint]);
+has(fixes,again+' '+only+' and the findings below, which the author marked fixed.','\n1-astra-1: price.py:1 It loses a space. (serious)\n1-astra-2: other:2 It is slow.\n',
+ 'the ID of a listed finding','one for each finding ID listed here');
+lacks(fixes,'Hints',hint,'one for every key above',whole);
+has(sent({kind:'fixes'}),again+' '+only+'.');
+const conflict=sent({kind:'fixes',fixed,conflict:true});
+has(conflict,again+' Main was merged in since then '+whole+' and the findings below'); lacks(conflict,only);
+has(sent({},[],[1,2]),claim+' approved line-1, line-2. This is a claim, not a fact.');
+for(const kind of ['full','fixes']){
+ has(sent({kind,before:done(a,{fits:false,fitsReason:'It drops line 2.'})}),last+' It drops line 2.');
+ lacks(sent({kind,before:done(a)}),last);
+}
+""")
+
+    def test_writes_at_the_same_time_are_all_kept(self):
+        self.check(r"""
+const {addEntry,readRecord}=globals.__loadHarnessFile('workflow_clients/land-io.ts');
+const {spawn}=require('node:child_process');
+const count=60;
+const items=Array.from({length:2*count},(_,i)=>({...found,breaks:'Finding '+i+'.'}));
+// One process adds marks or answers, one after another, as soon as it is told to.
+const worker=`
+const [,harness,kind,from]=process.argv, fs=require('node:fs');
+const {addEntry}=require(harness+'/workflow_clients/land-io.ts'), R=require(harness+'/change/review.ts');
+const add={mark:(r,i)=>({type:'mark',id:'1-astra-'+(i+1),mark:${JSON.stringify(mark('declined'))}}),
+ answer:(r,i)=>({type:'answer',round:1,reviewer:{...${JSON.stringify(done(a))},name:'late'+from},findings:[{...${JSON.stringify(found)},breaks:'Late '+i}]})}[kind];
+console.log('ready'); if(!fs.readFileSync(0).length) process.exit(1);
+for(let i=Number(from);i<Number(from)+${count};i++) addEntry('${intent.repo}',7,r=>add(r,i));`;
+for(const kinds of [['mark','answer'],['answer','answer'],['mark','mark']]){
+ fs.rmSync(path.join(tmpState,'coordinator/reviews'),{recursive:true,force:true});
+ addEntry(intent.repo,7,()=>({type:'round',...at('a')}));
+ addEntry(intent.repo,7,()=>({type:'answer',round:1,reviewer:done(a),findings:items}));
+ const running=kinds.map((kind,i)=>{
+  const child=spawn(process.execPath,['-e',worker,harnessDir,kind,String(i*count)],{stdio:['pipe','pipe','inherit']});
+  const ended=new Promise(resolve=>child.on('close',resolve));
+  return {child,ended,ready:Promise.race([new Promise(resolve=>child.stdout.once('data',resolve)),ended.then(code=>fail('a writer ended early: '+code))])};
+ });
+ await Promise.all(running.map(x=>x.ready)); for(const {child} of running) child.stdin.end('go');
+ same(await Promise.all(running.map(x=>x.ended)),[0,0]);
+ const record=readRecord(intent.repo,7);
+ const of=kind=>kinds.filter(x=>x===kind).length*count;
+ same([Object.keys(record.marks).length,record.findings.length-items.length],[of('mark'),of('answer')],kinds.join(' and '));
+}
+""")
+
+    def test_a_record_that_cannot_be_read_is_an_error(self):
+        self.check(r"""
+const {addEntry,readRecord,actionLines}=globals.__loadHarnessFile('workflow_clients/land-io.ts');
+const reviews=path.join(tmpState,'coordinator/reviews'), dir=path.join(reviews,'cartwmic-scratch-7');
+same([readRecord(intent.repo,7),actionLines()],[null,[]]);
+addEntry(intent.repo,7,()=>({type:'round',...at('a')}));
+addEntry(intent.repo,7,()=>({type:'answer',round:1,reviewer:done(a),findings:[found]}));
+addEntry(intent.repo,7,()=>({type:'mark',id:'1-astra-1',mark:mark('fixed','')}));
+// A fix marked after a round opened was not part of what that round read.
+addEntry(intent.repo,7,()=>({type:'round',...at('b')}));
+addEntry(intent.repo,7,()=>({type:'mark',id:'1-astra-1',mark:mark('fixed','')}));
+const record=readRecord(intent.repo,7);
+same([record.rounds.length,record.marks['1-astra-1'].round],[2,2]);
+// A stored mark counts even when a later rule would refuse it, so the rest stays readable.
+addEntry(intent.repo,7,()=>({type:'mark',id:'1-astra-1',mark:mark('declined','')}));
+assert(open(readRecord(intent.repo,7),'b').includes('1-astra-1 is declined without a reason'));
+fs.renameSync(path.join(dir,'2.json'),path.join(dir,'kept'));
+assert.throws(()=>readRecord(intent.repo,7),/2\.json cannot be read: ENOENT/,'a missing entry');
+fs.writeFileSync(path.join(dir,'2.json'),'{"type":');
+assert.throws(()=>readRecord(intent.repo,7),/2\.json cannot be read/,'half an entry');
+fs.rmSync(path.join(tmpState,'coordinator'),{recursive:true}); fs.writeFileSync(path.join(tmpState,'coordinator'),'');
+assert.throws(()=>readRecord(intent.repo,7),/ENOTDIR/); assert.throws(()=>actionLines(),/ENOTDIR/);
+""")
+
+    def test_owner_questions_name_the_exact_risk(self):
+        self.check(r"""
+let record=R.addReview(R.newRound(empty,at('a')),1,done(a,{fits:false,fitsReason:'It drops\nline 2.'}),[found]);
+const ask=R.markQuestion(record,'1-astra-1',mark('declined'));
+assert.match(ask.key,/^land-finding-cartwmic\/scratch#7-1-astra-1-2026/);
+assert.match(ask.decision,/It loses a space\. The lead says: because/);
+assert.notEqual(ask.key,R.markQuestion(record,'1-astra-1',{...mark('declined'),at:'2026-12-22T00:00:01Z'}).key,'asking again is a new card');
+const fits=R.fitsQuestion(record);
+assert(fits.key.endsWith('@'+'a'.repeat(40)));
+assert.match(fits.decision,/astra: It drops line 2\./);
+same(R.leftOpen([R.addMark(record,'1-astra-1',mark('declined'))]),['Findings left as they are:','#7: It loses a space. (because)']);
 """)
 
 

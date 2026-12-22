@@ -24,7 +24,9 @@ import urllib.parse
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import rework_scan as scan  # noqa: E402
+from lead_rule import SEAT_WORDS, Seats  # noqa: E402
 
 HOME = os.path.expanduser("~")
 T3_DB = os.path.join(HOME, ".t3", "userdata", "statev2.sqlite")
@@ -81,24 +83,20 @@ def load_t3():
             except ValueError:
                 mdl = None
             th[tid].setdefault("run_models", []).append((req or "", mdl or ""))
-    c.close()
-    return th, native, runs
+    return th, native, runs, Seats(c)
 
 
 SEAT_RE = re.compile(r"Seat:\s*\**\s*([A-Za-z]+)")
 
 
-def seat_label(inst, head):
-    if inst in ("seat-lead", "seat-builder", "seat-reviewer", "seat-planner"):
-        return inst[5:]
-    if inst == "coordinator":
-        return "coordinator"
-    m = SEAT_RE.search(head or "")
-    if m:
-        w = m.group(1).lower()
-        if w in ("lead", "builder", "reviewer", "review", "planner", "plan", "coordinator", "build", "implementation"):
-            return {"review": "reviewer", "plan": "planner", "build": "builder", "implementation": "builder"}.get(w, w)
-    if inst in ("pi", "pi-lead", "codex"):
+def seat_label(t3_seat, inst, head):
+    """The seat of one session. t3_seat is None when T3 does not know its thread; only then does the session's own Seat: line count."""
+    if t3_seat:
+        return t3_seat
+    m = SEAT_RE.search(head or "") if t3_seat is None else None
+    if m and m.group(1).lower() in SEAT_WORDS:
+        return SEAT_WORDS[m.group(1).lower()]
+    if inst in ("pi", "codex"):
         return inst
     return "unseated"
 

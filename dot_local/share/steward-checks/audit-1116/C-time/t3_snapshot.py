@@ -3,7 +3,17 @@
 No time filter on turn_items or nodes (no index); only by (thread_id, run_id)."""
 import json, sqlite3, sys, os, time, re
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from lead_rule import Seats  # noqa: E402
+
 DB = os.path.expanduser("~/.t3/userdata/statev2.sqlite")
+
+
+def needs_seat(ran, th, start):
+    """Whether a report can name this thread, so the snapshot stores its seat: it ran in the window, has a pull request, or changed since the start.
+    Reading the first message of every thread there is takes minutes."""
+    return bool(ran or th["prs"] or th["updated"] >= start)
 
 
 def snapshot(start, end, out):
@@ -29,7 +39,7 @@ def snapshot(start, end, out):
                                     parent=lin.get("parentThreadId"), rel=lin.get("relationshipToParent"),
                                     root=lin.get("rootThreadId"), createdBy=p.get("createdBy"),
                                     source=p.get("creationSource"), prs=prs,
-                                    branch=p.get("branch"), updated=None)
+                                    branch=p.get("branch"), updated=p.get("updatedAt") or "")
     # runs overlapping the window (end padded 15 min: later rows only used to see what the clamp cut)
     pad_end = end  # clamp to --end exactly; we only keep runs that started by end
     for rid, tid, st, req, comp, pj in con.execute(
@@ -44,6 +54,10 @@ def snapshot(start, end, out):
         snap["runs"].append(dict(rid=rid, tid=tid, ord=p.get("ordinal"), st=st, req=req,
                                  started=p.get("startedAt"), comp=comp, inst=p.get("providerInstanceId"),
                                  model=ms.get("model"), effort=eff, umid=p.get("userMessageId")))
+    seats, ran = Seats(con), {r["tid"] for r in snap["runs"]}
+    for tid, th in snap["threads"].items():
+        if needs_seat(tid in ran, th, start):
+            th["seat"] = seats.seat_of(tid, th["inst"])
     snap["thread_updated"] = {}
     # user messages (text head only)
     for mid, tid, rid, created, cb, cs, head in con.execute(
