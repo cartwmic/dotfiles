@@ -50,6 +50,17 @@ class SeatRules(unittest.TestCase):
         self.need("coordinator", ("“Escalation (native T3)” in `profile-personal.md`",))
         self.need("main", ("`seat-models get main`", "plain English", "without inferring missing permission"))
 
+    def test_main_never_reads_a_batch_reply_as_consent_a_card_must_give(self):
+        self.need("main", ("never bypassing explicit per-card approval rules in `main-inbox`",))
+
+    def test_no_seat_playbook_hardcodes_a_claude_model(self):
+        # models are looked up with `seat-models get`; a name written here goes stale when the table changes
+        playbooks = sorted(SEATS.glob("*.md"))
+        self.assertTrue({"main.md", "coordinator.md"} <= {p.name for p in playbooks}, playbooks)
+        for path in playbooks:
+            with self.subTest(path.name):
+                self.assertNotRegex(path.read_text(encoding="utf-8"), r"(?i)claude-(opus|sonnet|haiku|fable)")
+
     def test_loaded_rule_files_cite_no_bare_rule_id(self):
         # Once the tags leave the loaded files, a bare id like S-LEAD-10 points at nothing the reader has. Name the section or quote the bullet instead.
         for name in rulebook.OUTPUTS:
