@@ -286,6 +286,11 @@ if "POST" in args:
     body = path.read_text()
     event.update(body=body, path=str(path))
     posted.write_text(body)
+    if case == "post-error":
+        event["kind"] = "post"
+        with open(env["TRACE"], "a") as handle:
+            handle.write(json.dumps(event) + "\n")
+        sys.exit("HTTP 502: planted answer")
     if case == "empty-receipt":
         emit("post", {})
     if case == "empty-stdout":
@@ -672,6 +677,13 @@ class Journeys(unittest.TestCase):
                 self.assertIn("DO NOT retry posting", self.stderr)
                 self.assertEqual(self.kinds[-1], "post")
                 self.assertIsNone(result["posted_url"])
+
+    def test_a_failed_post_says_to_look_on_github_first(self):
+        result = self.invoke(*BODY, *THREAD, "--resolve", CASE="post-error", code=2)
+        self.assertEqual((result["outcome"], result["error_code"], result["partial"], result["posted_url"]), ("failed", "post-failed", False, None))
+        self.assertIn("Check GitHub before retrying, the comment may have been posted", self.stderr)
+        self.assertEqual(self.kinds[-1], "post", "it neither posts again nor closes the thread")
+        self.assertNotIn("planted", self.stderr + self.log.read_text())
 
     def test_partial_after_post_never_retries(self):
         for case in ("mutation", "reread", "mismatch", "mismatch-id", "no-url"):

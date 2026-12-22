@@ -8,13 +8,13 @@ usage: comment-sync check --pr OWNER/REPO#N | --shartifact ID
 
 `check` reads pull request conversation comments (issue:<id>) and inline comments (review:<id>) through GitHub REST. It reads submitted reviews
 (reviewsum:<id>) through GraphQL so `updatedAt` tracks edits to review summaries. Both use `gh api`. It also reads comments on a shartifacts page
-(https://shartifacts.internal.cartwmic.com/api/artifacts/<id>/comments). It skips bots, attributed agent replies, drafts and
-empty COMMENTED reviews. Other review states are shown even without text. Unread items appear on stdout (id, author, time, excerpt) and the exit is 1.
+(https://shartifacts.internal.cartwmic.com/api/artifacts/<id>/comments). It skips bots, an agent's comments and thread replies (they start with
+the note of pr-thread-reply and name their own author), drafts and empty COMMENTED reviews. Every other review is shown, also one without text or one that starts with the note. Unread items appear on stdout (id, author, time, excerpt) and the exit is 1.
 None unread: exit 0.
 
 `check` saves all observed items as pending, including read items. On a pull request each token is id@rev, where rev is the update time or, failing that,
 the submission or creation time. Without a timestamp the token is the bare id. A bare seen id does not say which text was
-read: the first check upgrades it to the comment's revision when the comment was never edited, and shows an edited comment once more. Later edits are unread. On a shartifacts page the token is always the bare id, so an edit to a comment already read is not detected.
+read: the first check upgrades it to the comment's revision when GitHub gives the comment one time only, and shows a comment whose update time differs once more. Later edits are unread. On a shartifacts page the token is always the bare id, so an edit to a comment already read is not detected.
 `ack` never fetches. It replaces older seen revisions with the pending tokens from the last check, leaving later edits for the next check.
 With `--ids`, a full token selects that revision unless a newer revision is already seen; a bare id selects its pending revisions, or preserves an existing versioned seen revision, else selects the bare id itself.
 On a pull request `--ids` takes only ids as `check` prints them (issue:123, review:123, reviewsum:123), alone or with @rev, a GitHub time such as 2026-01-31T09:30:00Z. Anything else is refused with exit 2, and nothing is saved.
@@ -94,10 +94,16 @@ class Problem(Exception):
         self.for_log = sentence % tuple(map(log_word, values))
 
 
+class Setting(str):
+    """A path or an address taken from a setting. It can hold any text, also one that looks like a target, so the log never shows it."""
+
+
 def log_word(value):
-    """A value as the log may show it: a number, an exception's type, a target or an API path. Anything else, such as a path from a setting, can hold any text."""
+    """A value as the log may show it: a number, an exception's type, a target or an API path. Anything else can hold any text."""
     if isinstance(value, type):
         return value.__name__
+    if isinstance(value, Setting):
+        return "(not logged)"
     return value if isinstance(value, int) or is_live_key(value) or API_PATH.fullmatch(value) else "(not logged)"
 
 
@@ -126,9 +132,9 @@ def read_saved(path, name, clean):
     except OSError as exc:
         raise Unreadable(name + " unreadable: %s", type(exc))
     except ValueError:
-        raise Unreadable(name + " is not JSON: %s. Move it away to start again", str(path))
+        raise Unreadable(name + " is not JSON: %s. Move it away to start again", Setting(path))
     if not isinstance(data, dict):
-        raise Unreadable(name + " is not a JSON object: %s. Move it away to start again", str(path))
+        raise Unreadable(name + " is not a JSON object: %s. Move it away to start again", Setting(path))
     data, skipped = clean(data)
     if skipped:
         print("comment-sync: skipped %d unusable entries in the %s; the next save leaves them out" % (skipped, name), file=sys.stderr)
@@ -312,9 +318,13 @@ def gh_reviews(owner, repo, number):
         cursors.add(cursor)
 
 
+def times(comment):
+    return comment.get("submitted_at") or comment.get("created_at"), comment.get("updated_at")
+
+
 def was_edited(comment):
     """GitHub also moves `updated_at` for other reasons, by a second on a new inline comment. A longer gap counts as an edit: a needless ack is cheaper than missed words."""
-    posted, updated = comment.get("submitted_at") or comment.get("created_at"), comment.get("updated_at")
+    posted, updated = times(comment)
     if not posted or not updated or posted == updated:
         return False
     try:
@@ -335,9 +345,10 @@ def is_agent_note(comment):
     return bool(login) and (body + "\n").lower().startswith(note.lower())
 
 
-def is_ignored_pr_comment(comment):
-    """An agent's note that was edited is not ignored: it may now hold a person's words."""
-    return is_bot(comment) or (is_agent_note(comment) and not was_edited(comment))
+def is_ignored_pr_comment(kind, comment):
+    """A bot's comment, or an agent's comment or thread reply. A review is never skipped for its note: it can hold a verdict.
+    An agent's comment that was edited is not skipped either: it may now hold a person's words."""
+    return is_bot(comment) or (kind != "reviewsum" and is_agent_note(comment) and not was_edited(comment))
 
 
 def revision_token(base_id, revision):
@@ -345,7 +356,7 @@ def revision_token(base_id, revision):
 
 
 def pr_comment(kind, c):
-    if is_ignored_pr_comment(c):
+    if is_ignored_pr_comment(kind, c):
         return None
     body = str(c.get("body") or "")
     at = c.get("created_at") or ""
@@ -355,9 +366,10 @@ def pr_comment(kind, c):
             return None
         body = "[%s] %s" % (state, body.strip() or "(no text)")
         at = c.get("submitted_at") or c.get("updated_at") or at
+    posted, updated = times(c)
     base_id = "%s:%s" % (kind, c["id"])
     return {"id": base_id, "token": revision_token(base_id, c.get("updated_at") or at),
-            "author": str((c.get("user") or {}).get("login", "?")), "at": str(at), "body": body, "edited": was_edited(c)}
+            "author": str((c.get("user") or {}).get("login", "?")), "at": str(at), "body": body, "one_time": not updated or updated == posted}
 
 
 def pr_comments(ref):
@@ -377,7 +389,7 @@ def pr_comments(ref):
 
 def shartifact_comments(page_id):
     base = os.environ.get("COMMENT_SYNC_SHARTIFACTS_URL") or DEFAULT_SHARTIFACTS
-    url = "%s/%s/comments" % (base.rstrip("/"), urllib.parse.quote(page_id, safe=""))
+    url = Setting("%s/%s/comments" % (base.rstrip("/"), urllib.parse.quote(page_id, safe="")))
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": "application/json"}), timeout=TIMEOUT_SECONDS) as response:
             data = json.loads(response.read())
@@ -456,8 +468,8 @@ def fetch(kind, ref):
 
 
 def decide(state, key, comments):
-    """Save observed tokens as pending and bind bare seen ids to the revisions of comments that were never edited.
-    A bare id does not cover an edited comment: nothing says which text was read."""
+    """Save observed tokens as pending and bind bare seen ids to the revisions of comments that have one time only.
+    A bare id does not cover a comment updated after it was posted, however soon: nothing says which text was read."""
     seen = id_list(state, key)
     observed = sorted({c["token"] for c in comments})
     changed = state.get(PENDING_PREFIX + key) != observed and (bool(observed) or PENDING_PREFIX + key in state)
@@ -466,7 +478,7 @@ def decide(state, key, comments):
             state[PENDING_PREFIX + key] = observed
         else:
             state.pop(PENDING_PREFIX + key, None)
-    covered = {c["id"] for c in comments if c["id"] in seen and not c.get("edited")}
+    covered = {c["id"] for c in comments if c["id"] in seen and c.get("one_time", True)}
     upgrades = {c["token"] for c in comments if c["id"] in covered and c["token"] != c["id"]}
     if upgrades:
         state[key] = sorted((seen - {token_id(key, token) for token in upgrades}) | upgrades)

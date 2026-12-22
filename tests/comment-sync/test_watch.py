@@ -267,6 +267,22 @@ class PlantedWords(Base):
                 self.assertEqual(self.saved()[0], self.GOOD)
                 self.assert_no_words()
 
+    def test_a_path_or_address_from_a_setting_is_not_logged_even_when_it_looks_like_a_target(self):
+        folder = self.dir / "repos/planted/words/issues/1"
+        folder.mkdir(parents=True)
+        for path in (self.dir / "shartifact:planted-words", folder / "comments"):
+            path.write_text("{")
+        for setting, value, target in (("STATE_PATH", "shartifact:planted-words", ["--pr", PR]), ("STATE_PATH", "repos/planted/words/issues/1/comments", ["--pr", PR]),
+                                       ("WATCHES_PATH", "shartifact:planted-words", ["--pr", PR]), ("SHARTIFACTS_URL", "repos/planted/words/issues", ["--shartifact", "5"])):
+            with self.subTest(setting, value=value):
+                self.seed()
+                command = "watch" if setting == "WATCHES_PATH" else "check"
+                r = inproc.run(SCRIPT, command, *target, cwd=str(self.dir), env=self.env(**{"COMMENT_SYNC_" + setting: value}))
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                self.assertIn("planted", r.stderr, "the terminal still names it")
+                self.assertIn("(not logged)", self.log_rows()[0]["error"])
+                self.assertNotIn("planted", self.log.read_text())
+
     def test_the_log_check_covers_every_field_that_can_hold_text(self):
         script, words = runpy.run_path(str(SCRIPT)), self.WORDS
         self.addCleanup(os.environ.update, dict(os.environ))
