@@ -1,6 +1,6 @@
-"""The kit's `workflows` and `change` wrappers: what a caller types is what the kit gets, with the catalog and settings file filled in.
+"""The kit's `change` wrapper: what a caller types is what the kit gets.
 
-The wrappers and their lib are copied from the source into a throwaway HOME and run under `env -i` with a fake node that writes its command line and
+The wrapper and its lib are copied from the source into a throwaway HOME and run under `env -i` with a fake node that writes its command line and
 standard input to a file, so nothing here needs the kit. Testing the intent CLI also requires a real Node.
 """
 import json
@@ -34,12 +34,10 @@ class Rig:
         (base / "bin").mkdir(parents=True)
         (base / "libexec").mkdir()
         shutil.copy(KIT / "libexec/kit.sh", base / "libexec/kit.sh")
-        for name in ("workflows", "change"):
-            shutil.copy(KIT / "bin" / ("executable_" + name), base / "bin" / name)
-            (base / "bin" / name).chmod(0o755)
+        shutil.copy(KIT / "bin/executable_change", base / "bin/change")
+        (base / "bin/change").chmod(0o755)
         self.dist = base / "node_modules/@cartwmic/agent-kit/dist/workflows"
         (self.dist / "change").mkdir(parents=True)
-        (self.dist / "cli.js").write_text("// fake\n")
         (self.dist / "change/main.js").write_text("// fake\n")
         self.node = self.root / "node"
         self.node.write_text(FAKE_NODE)
@@ -67,33 +65,6 @@ class Rig:
 
 
 class Wrappers(unittest.TestCase):
-    def test_workflows_gives_the_kit_what_the_caller_typed_with_the_catalog_and_settings_filled_in(self):
-        rig = Rig(self)
-        db = str(rig.home / ".local/share/workflows/catalog.db")
-        cfg = str(rig.home / ".config/workflows/workflows.toml")
-        program = str(rig.dist / "cli.js")
-        cases = [
-            ("neither given", ["show", "R1"], ["--database", db, "--config", cfg, "show", "R1"]),
-            ("database given", ["--database", "/x/a.db", "list"], ["--config", cfg, "--database", "/x/a.db", "list"]),
-            ("database given with =", ["list", "--database=/x/a.db"], ["--config", cfg, "list", "--database=/x/a.db"]),
-            ("config given", ["--config", "/x/c.toml", "list"], ["--database", db, "--config", "/x/c.toml", "list"]),
-            ("config given with =", ["list", "--config=/x/c.toml"], ["--database", db, "list", "--config=/x/c.toml"]),
-            ("both given", ["--database", "/x/a.db", "--config", "/x/c.toml", "list"], ["--database", "/x/a.db", "--config", "/x/c.toml", "list"]),
-            ("a flag name after --", ["list", "--", "--database"], ["--database", db, "--config", cfg, "list", "--", "--database"]),
-        ]
-        for label, args, expected in cases:
-            with self.subTest(label):
-                done, lines = rig.run("workflows", *args)
-                self.assertEqual(done.returncode, 0, done.stderr)
-                self.assertEqual(lines[:-1], [FLAG, program, *expected])
-
-    def test_workflows_makes_the_default_catalog_folder_and_leaves_a_given_one_alone(self):
-        rig = Rig(self)
-        rig.run("workflows", "--database", str(rig.root / "elsewhere/a.db"), "list")
-        self.assertFalse((rig.home / ".local/share/workflows").exists())
-        rig.run("workflows", "list")
-        self.assertTrue((rig.home / ".local/share/workflows").is_dir())
-
     def test_change_runs_the_kits_change_program_with_its_arguments_and_standard_input(self):
         rig = Rig(self)
         done, lines = rig.run("change", "verify", "--runner", "kgate", stdin="{}")
@@ -205,37 +176,35 @@ for (const command of ["intent", "brief", "verify-intent", "replay", "land", "pr
     def test_a_refusal_leaves_one_json_line_in_the_wrapper_log(self):
         import json
         rig = Rig(self)
-        (rig.dist / "cli.js").unlink()
         (rig.dist / "change/main.js").unlink()
-        for name in ("workflows", "change"):
-            rig.run(name, "list")
+        for _ in range(2):
+            rig.run("change", "verify")
         lines = (rig.home / ".local/state/agent-kit/wrapper.jsonl").read_text().splitlines()
         self.assertEqual(len(lines), 2)
         records = [json.loads(l) for l in lines]
-        self.assertEqual([r["wrapper"] for r in records], ["workflows", "change"])
+        self.assertEqual([r["wrapper"] for r in records], ["change", "change"])
         for r in records:
             self.assertEqual(r["outcome"], "refused")
             self.assertRegex(r["utc"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
-        self.assertIn("cli.js", records[0]["reason"])
-        self.assertIn("change/main.js", records[1]["reason"])
+            self.assertIn("change/main.js", r["reason"])
 
     def test_an_old_node_is_refused_and_logged(self):
         import json
         rig = Rig(self)
         rig.node.write_text("#!/bin/sh\necho 20.1.0\n")
-        done, _ = rig.run("workflows", "list")
+        done, _ = rig.run("change", "verify")
         self.assertEqual(done.returncode, 3)
         self.assertIn("too old", json.loads((rig.home / ".local/state/agent-kit/wrapper.jsonl").read_text().splitlines()[0])["reason"])
 
     def test_a_log_that_cannot_be_written_never_changes_the_exit(self):
         rig = Rig(self)
-        (rig.dist / "cli.js").unlink()
+        (rig.dist / "change/main.js").unlink()
         blocker = rig.root / "blocker"
         blocker.write_text("a file, not a folder")
         env = {"HOME": str(rig.home), "AGENT_KIT_NODE": str(rig.node), "FAKE_NODE_LOG": str(rig.log), "PATH": "/usr/bin:/bin", "XDG_STATE_HOME": str(blocker)}
-        done = subprocess.run([str(rig.base / "bin" / "workflows"), "list"], capture_output=True, text=True, env=env, timeout=60, stdin=subprocess.DEVNULL)
+        done = subprocess.run([str(rig.base / "bin" / "change"), "verify"], capture_output=True, text=True, env=env, timeout=60, stdin=subprocess.DEVNULL)
         self.assertEqual(done.returncode, 3)
-        self.assertIn("cli.js", done.stderr)
+        self.assertIn("change/main.js", done.stderr)
 
 
 if __name__ == "__main__":

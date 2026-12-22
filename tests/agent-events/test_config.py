@@ -1,4 +1,4 @@
-"""The always-on agent-events exporter's chezmoi setting (data agentEvents: enabled, machine, endpoint, engine), the shim that always runs the
+"""The agent-events exporter's chezmoi setting (data agentEvents: enabled, machine, endpoint, engine), the shim that always runs the
 agent-kit port, and the removal of the retired Python collector's deployed files.
 
 Rendered from the real source with a throwaway config (no hooks) and a scratch HOME/destination: the plist, its load script and
@@ -38,6 +38,7 @@ SCRIPT = "70_agent_events_launchd.sh"
 DEFAULT_ENDPOINT = re.search(r'\$endpoint := "([^"]+)"', CONFIG.read_text()).group(1)  # the template's own default: a real internal host, read here so it is not repeated in this public test
 assert re.fullmatch(r"http://[^/]+/v1/metrics", DEFAULT_ENDPOINT), "the template's default endpoint changed shape"
 WORK = "axon-work-computer"
+ON = "agentEvents: {enabled: true}"   # the timer is off by default on every profile (docs/agent-kit-frozen.md)
 
 
 class Chezmoi:
@@ -178,7 +179,8 @@ class SettingTest(unittest.TestCase):
 
     def test_the_setting_template_is_the_one_source_of_the_values(self):
         out = render(CONFIG)[0].stdout
-        self.assertEqual(out, '{"enabled":true,"endpoint":"%s","engine":"ts","machine":"personal"}' % DEFAULT_ENDPOINT)
+        self.assertEqual(out, '{"enabled":false,"endpoint":"%s","engine":"ts","machine":"personal"}' % DEFAULT_ENDPOINT)
+        self.assertEqual(render(CONFIG, data=ON)[0].stdout, '{"enabled":true,"endpoint":"%s","engine":"ts","machine":"personal"}' % DEFAULT_ENDPOINT)
         self.assertEqual(render(CONFIG, WORK)[0].stdout, '{"enabled":false,"endpoint":"%s","machine":"work"}' % DEFAULT_ENDPOINT)
         self.assertEqual(render(CONFIG, "termux")[0].stdout, '{"enabled":false,"endpoint":"%s","machine":""}' % DEFAULT_ENDPOINT)
         self.assertEqual(render(CONFIG, data="agentEvents: {enabled: false}")[0].stdout,
@@ -204,12 +206,12 @@ class ExportTest(unittest.TestCase):
 
     def test_the_json_carries_export_only_when_it_is_false(self):
         self.assertEqual(render(CONFIG, data="agentEvents: {export: false}")[0].stdout,
-                         '{"enabled":true,"endpoint":"%s","engine":"ts","export":false,"machine":"personal"}' % DEFAULT_ENDPOINT)
+                         '{"enabled":false,"endpoint":"%s","engine":"ts","export":false,"machine":"personal"}' % DEFAULT_ENDPOINT)
         self.assertNotIn("export", render(CONFIG)[0].stdout)
 
     def test_the_load_script_says_why_it_sends_nothing(self):
-        self.assertIn("agentEvents.export is false", render(LOADER, data="agentEvents: {export: false}")[0].stdout)
-        self.assertNotIn("agentEvents.export", render(LOADER)[0].stdout)
+        self.assertIn("agentEvents.export is false", render(LOADER, data="agentEvents: {enabled: true, export: false}")[0].stdout)
+        self.assertNotIn("agentEvents.export", render(LOADER, data=ON)[0].stdout)
 
 
 WORK_TS = "agentEvents: {enabled: true, machine: work, endpoint: 'https://collector.example.internal/v1/metrics', engine: ts}\nagentKit: {enabled: true}"
@@ -368,8 +370,16 @@ class GateTest(unittest.TestCase):
         finally:
             c.close()
 
-    def test_personal_default_manages_the_agent(self):
+    def test_personal_default_manages_neither(self):
         m = self.managed()
+        self.assertNotIn(DEST_PLIST, m)
+        self.assertNotIn(SCRIPT, m)
+        m = self.managed(installed=True)
+        self.assertNotIn(DEST_PLIST, m)
+        self.assertIn(SCRIPT, m, "a Mac that still has the plist keeps the script that unloads it")
+
+    def test_personal_enabled_manages_the_agent(self):
+        m = self.managed(data=ON)
         self.assertIn(DEST_PLIST, m)
         self.assertIn(SCRIPT, m)
 
@@ -412,7 +422,7 @@ class GateTest(unittest.TestCase):
             c.close()
 
     def test_apply_writes_the_plist_into_a_scratch_home(self):
-        c = Chezmoi()
+        c = Chezmoi(data=ON)
         try:
             agents = c.home / "Library/LaunchAgents"
             c.run("apply", "--exclude=scripts", str(agents))
@@ -441,7 +451,7 @@ esac
 
 
 class LoaderTest(unittest.TestCase):
-    def run_loader(self, data="", profile="personal", installed=True, loaded=False, **env):
+    def run_loader(self, data=ON, profile="personal", installed=True, loaded=False, **env):
         script = render(LOADER, profile, data)[0].stdout
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -488,11 +498,11 @@ class LoaderTest(unittest.TestCase):
         self.assertTrue(plist_.exists(), "the plist stays, so .chezmoiignore keeps this script and the next apply retries")
 
     def test_the_script_changes_with_the_setting_so_chezmoi_reruns_it(self):
-        outs = {render(LOADER, data=d)[0].stdout for d in ("", "agentEvents: {enabled: false}", "agentEvents: {machine: laptop}",
+        outs = {render(LOADER, data=d)[0].stdout for d in ("", ON, "agentEvents: {machine: laptop}",
                                                           "agentEvents: {endpoint: 'https://collector.example.internal/v1/metrics'}",
                                                           )}
         self.assertEqual(len(outs), 4)
-        s = render(LOADER)[0].stdout
+        s = render(LOADER, data=ON)[0].stdout
         self.assertIn('# setting: {"enabled":true,"endpoint":"%s","engine":"ts","machine":"personal"}\n' % DEFAULT_ENDPOINT, s)
         self.assertIn('# setting: {"enabled":false,"endpoint":"%s","machine":"work"}\n' % DEFAULT_ENDPOINT, render(LOADER, WORK)[0].stdout)
         self.assertRegex(s, r"# plist: [0-9a-f]{64}\n")
