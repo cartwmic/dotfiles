@@ -61,7 +61,7 @@ def flat(text):
 def unmarked(text):
     """Markdown as a reader sees it: the marks around `code`, *emphasis* and __strong__ words dropped, and every other `*` and `_` kept, so api_key.json stays itself."""
     parts = re.split(r"`+([^`\n]+)`+", text)   # odd parts are code, kept as they are
-    for mark in (r"\*\*|__", r"[*_]"):
+    for mark in (r"\*\*\*|___", r"\*\*|__", r"[*_]"):
         parts[::2] = [re.sub(r"(?<![\w*])(%s)(?=[^\s*_])(.+?)(?<=[^\s*_])\1(?![\w*])" % mark, r"\2", part) for part in parts[::2]]
     return "".join(parts)
 

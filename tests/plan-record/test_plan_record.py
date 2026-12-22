@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""plan-record, black box, against a scratch T3 store. Each refusal is one change to a complete record.
+"""plan-record against a scratch T3 store, where each refusal is one change to a complete record, and its page-reading rules on their own.
 
     python3 tests/plan-record/test_plan_record.py
 """
+import importlib.machinery
+import importlib.util
 import json
 import os
 import subprocess
@@ -18,6 +20,46 @@ import plan_record_fixture as fx  # noqa: E402
 
 SCRIPT = REPO / "dot_local/bin/executable_plan-record"
 ALL = {fx.MOVE: "in: the first line", fx.COLOUR: "out: Colours on the dashboard", fx.THANKS: "no ask: a thank you"}
+
+
+def plan_record():
+    """The command as a module, to test its rules on their own."""
+    loader = importlib.machinery.SourceFileLoader("plan_record", str(SCRIPT))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("plan_record", loader))
+    loader.exec_module(module)
+    return module
+
+
+class ReadingThePage(unittest.TestCase):
+    """The pure rules, one case a line: what a reader sees of a page, and when a page has an item."""
+    @classmethod
+    def setUpClass(cls):
+        cls.rules = plan_record()
+
+    def test_markdown_marks_are_dropped_and_other_stars_and_underscores_stay(self):
+        for written, seen in (("`a_b`", "a_b"), ("``*.log``", "*.log"), ("*one* and _two_", "one and two"), ("**one** and __two__", "one and two"), ("***both***", "both"),
+                              ("api_key.json", "api_key.json"), ("*.log and *.txt", "*.log and *.txt"), ("a_b_c", "a_b_c"), ("2 * 3 * 4", "2 * 3 * 4"), ("`*not* marks`", "*not* marks")):
+            with self.subTest(written=written):
+                self.assertEqual(self.rules.unmarked(written), seen)
+
+    def test_a_page_has_an_item_only_whole_and_letter_for_letter(self):
+        for page, item in (("the old job.", "the old job"), ("the old job.", "old\n  job"), ("(api_key.json)", "api_key.json"), ("*.log, more", "*.log"), ("Delete .env.", ".env")):
+            with self.subTest(page=page, has=item):
+                self.assertTrue(self.rules.shows((page,), item))
+        for page, item in (("api_key.json", "key.json"), ("api-key.json", "key.json"), ("apikey.json", "api_key.json"), (".env", "env"), ("*.log", ".log"), ("key.json.bak", "key.json"),
+                           ("a/key.json", "key.json"), ("Old job", "old job"), ("jobs", "job")):
+            with self.subTest(page=page, lacks=item):
+                self.assertFalse(self.rules.shows((page,), item))
+        self.assertTrue(self.rules.shows(("one", "two"), "two"), "either reading of a Markdown page will do")
+
+    def test_an_html_page_reads_as_its_visible_text(self):
+        with tempfile.TemporaryDirectory(prefix="plan-record-") as folder:
+            page = Path(folder) / "plan.html"
+            for written, seen in (("<p>one<br>two</p>", "one two"), ("<b>api</b>_key", "api_key"), ("a &amp; b", "a & b"), ("a<!-- no -->b", "ab"), ("<style>no</style>a", "a"),
+                                  ('<p title="x > y">a</p>', "a"), ("1 < 2 and 3 > 2", "1 < 2 and 3 > 2")):
+                with self.subTest(written=written):
+                    page.write_text(written, encoding="utf-8")
+                    self.assertEqual(self.rules.page_texts(str(page)), (seen,))
 
 
 class PlanRecord(unittest.TestCase):
