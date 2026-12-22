@@ -962,7 +962,7 @@ def out_tables(db, rows, ustat, a, start_s, end_s, st, pi_other, cdx, cdx_files,
         "select b.seat_brief, b.c, round(1000.0*b.c/b.n,2), a.c, round(1000.0*a.c/a.n,2) from (select r.seat_brief, count(*) n, (select count(*) from comp c where c.seat_brief=r.seat_brief and %s) c from req r where %s group by r.seat_brief) b join (select r.seat_brief, count(*) n, (select count(*) from comp c where c.seat_brief=r.seat_brief and %s) c from req r where %s group by r.seat_brief) a on a.seat_brief=b.seat_brief where b.seat_brief in ('lead','builder','coordinator','planner','reviewer') order by a.c desc"
         % (W["baseline-rerun"].replace("ts", "c.ts"), W["baseline-rerun"].replace("ts", "r.ts"), "(substr(c.ts,1,19) >= '%s' and substr(c.ts,1,19) <= '%s')" % (NEW_COHORT_START, E), "(substr(r.ts,1,19) >= '%s' and substr(r.ts,1,19) <= '%s')" % (NEW_COHORT_START, E)),
         ["seat (brief)", "baseline compactions", "per 1000 req", "after compactions", "per 1000 req "], "baseline vs 11-13T07:15:44..end")
-    O.q("q23b", "Seats' model mix after the instances went live (seats of T3 threads only, requests from units started >= #373)", 
+    O.q("q23b", "Seats' model mix after the instances went live (seats of T3 threads only, requests from units started >= #373)",
         "select seat, model, effort, count(*), round(sum(cost),2) from req where seat in ('lead','builder','planner','reviewer','coordinator') and seat_src in ('instance','thread') and substr(unit_start,1,19) >= '%s' and %s group by 1,2,3 order by 1, 5 desc" % (NEW_COHORT_START, W["7d"]),
         ["seat", "model", "effort", "req", "cost"], "7d, units started after #373", money=("cost",))
 
