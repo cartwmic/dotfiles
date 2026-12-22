@@ -1582,6 +1582,24 @@ PUBLIC_COMMENT = (
     "The check names the class and the line of each hit and never prints the text; a false hit passes with PUBLIC_TEXT_SKIP=\"reason\" in front of it, and each use is logged and counted.")
 VISIBILITY_LOOKUP_S = 10  # shorter than DEADLINE_S of refuse_pattern_kill.py, so a slow lookup gets this rule's own answer
 COMMENT_VERBS = (("pr", "comment"), ("issue", "comment"), ("pr", "review"))
+{{- if eq .profile "personal" }}
+# --- agent-header: personal only (begin) ---
+# On personal the gh wrapper refuses an agent's comment without the agent-written header (docs/gh-wrapper.md), so the way out named here is one the wrapper lets through.
+PR_COMMENT = (
+    "`gh pr comment` with text posts it publicly, and nothing has checked it for private details. Write it to a file made by mktemp and post it with "
+    "`pr-thread-reply --repo %s --pr N --body-file F`: it runs `public-text-check --repo %s` on the text, adds the agent-written header and posts it. "
+    "The check never prints the text; a false hit passes with PUBLIC_TEXT_SKIP=\"reason\" in front of the command, and each use is logged and counted.")
+AGENT_HEADER = (
+    " F has to start with the agent-written header, or the gh wrapper refuses it: the line `> [!NOTE]`, the line `> \U0001f916 Agent-assisted reply for @LOGIN` "
+    "(`gh api user --jq .login` prints LOGIN), then a blank line.")
+
+
+def _comment_refusal(gh, repo):
+    if (gh.group, gh.verb) == ("pr", "comment") and not gh.argv.has("edit-last"):  # pr-thread-reply posts new text only
+        return PR_COMMENT % (repo, repo)
+    return PUBLIC_COMMENT % (gh.group, gh.verb, repo, gh.group, gh.verb) + AGENT_HEADER
+# --- agent-header: personal only (end) ---
+{{- end }}
 
 
 def _repo_of(url):
@@ -1622,8 +1640,9 @@ def public_comment_rule(walk, ctx):
             continue
         if body_file not in (None, "-") and inline is None and PUBLIC_FILE + body_file + "\0" + (repo or "").lower() in cmd.gated:
             continue
-        message = Matched(PUBLIC_COMMENT % (gh.group, gh.verb, repo or "OWNER/REPO", gh.group, gh.verb), "gh " + command)
-        message.log = {"reason": "the comment check is written before the comment but the comment does not run on its success" if body_file is not None and (PUBLIC_FILE + body_file + "\0" + (repo or "").lower()) in cmd.seen else "the comment check is missing, or is not in its real form", "command": "gh " + command}
+{{ if eq .profile "personal" }}        message = Matched(_comment_refusal(gh, repo or "OWNER/REPO"), "gh " + command)
+{{ else }}        message = Matched(PUBLIC_COMMENT % (gh.group, gh.verb, repo or "OWNER/REPO", gh.group, gh.verb), "gh " + command)
+{{ end }}        message.log = {"reason": "the comment check is written before the comment but the comment does not run on its success" if body_file is not None and (PUBLIC_FILE + body_file + "\0" + (repo or "").lower()) in cmd.seen else "the comment check is missing, or is not in its real form", "command": "gh " + command}
         return message
     return None
 
