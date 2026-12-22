@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.parse
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -211,6 +212,25 @@ class PlanRecord(unittest.TestCase):
             with self.subTest(who=who):
                 home = fx.store(self.tmp / who, (*fx.TURNS, ("thread-1", "2030-01-01T10:00:00.000Z", who, "Another")))
                 self.refused("two owner messages share the id", home=home)
+
+    def test_a_reply_to_quoted_lines_shows_the_owners_words_in_full_and_the_quotes_but_no_link(self):
+        """T3 keeps a comment on quoted lines inside the quote's link; words typed below a quote are outside it."""
+        def quote(text, **comment):
+            place = {"text": text, "start": 10, "end": 40, "prefix": "words before ", "suffix": " words after"}
+            return "[Assistant quote](t3-citation://v1/environment/thread-1/message%%3A1?%s)" % urllib.parse.urlencode({**place, **comment})
+        line, answer = "Shall the export move first (step 1)? " * 5, "Yes, but keep\nthe old file & its [name] (100%) until Friday. " * 5
+        said = quote(line, comment=answer) + quote("Then the colours?", comment="no") + "\n\n" + quote("Is that all?") + "\nThat is all."
+        home = fx.store(self.tmp / "quotes", [(thread, at, who, said if "export first" in text else text.replace("colour", "colour " + line) if "colour" in text else text) for thread, at, who, text in fx.TURNS])
+        words = " ".join(answer.split())
+        r = self.check(home=home)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('\n- "[on: %s...] %s [on: Then the colours?] no [on: Is that all?] That is all." -> in: the first line\n' % (line[:100], words), r.stdout)
+        self.assertIn('\n- "%s..." -> out: Colours' % ("Also colour " + line)[:100], r.stdout, "a message without quotes still shows its first characters")
+        self.assertNotIn("t3-citation", r.stdout)
+        drafted = self.run_cmd("draft", "--plan", self.tmp / "plan/plan.html", "--threads", "thread-1", "--since", fx.WINDOW["since"], "--until", fx.WINDOW["until"], home=home)
+        text = json.loads(drafted.stdout)["text"][fx.MOVE]
+        self.assertIn("[on: %s] %s" % (line.strip(), answer), text)
+        self.assertNotIn("t3-citation", text)
 
     def test_a_draft_lists_every_owner_message_and_is_refused_until_it_is_filled_in(self):
         page = fx.record(self.tmp / "plan").with_name("plan.html")
