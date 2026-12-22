@@ -20,7 +20,6 @@ import time
 import unittest
 from collections import Counter
 from pathlib import Path
-from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 RUNNER = REPO / "scripts" / "ci-par.py"
@@ -322,57 +321,61 @@ class AvailableCpusTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.cg = self.tmp.name
-        env = mock.patch.dict(os.environ)  # hermetic: kgate's fallback command sets CI_PAR_JOBS
-        env.start()
-        self.addCleanup(env.stop)
-        os.environ.pop("CI_PAR_JOBS", None)
         self.mod = load_runner()
         self.base = min(self.mod.os.cpu_count() or 1, len(os.sched_getaffinity(0)))
 
     def tearDown(self):
         self.tmp.cleanup()
 
+    # The tests pass an empty environment, because kgate's fallback command sets CI_PAR_JOBS.
     def cpu_max(self, text):
         Path(self.cg, "cpu.max").write_text(text)
 
     def test_a_cgroup_v2_quota_below_the_cpu_count_caps_the_pool(self):
         self.cpu_max("100000 100000\n")
-        self.assertEqual(self.mod.available_cpus(self.cg), 1)
+        self.assertEqual(self.mod.available_cpus(self.cg, {}), 1)
 
     def test_a_fractional_quota_rounds_up(self):
         self.cpu_max("150000 100000\n")
-        self.assertEqual(self.mod.available_cpus(self.cg), min(2, self.base))
+        self.assertEqual(self.mod.available_cpus(self.cg, {}), min(2, self.base))
 
     def test_a_quota_above_the_cpu_count_does_not_raise_it(self):
         self.cpu_max("%d 100000\n" % (self.base * 100000 * 4))
-        self.assertEqual(self.mod.available_cpus(self.cg), self.base)
+        self.assertEqual(self.mod.available_cpus(self.cg, {}), self.base)
 
     def test_max_means_no_cap(self):
         self.cpu_max("max 100000\n")
-        self.assertEqual(self.mod.available_cpus(self.cg), self.base)
+        self.assertEqual(self.mod.available_cpus(self.cg, {}), self.base)
 
     def test_cgroup_v1_quota(self):
         (Path(self.cg) / "cpu").mkdir()
         (Path(self.cg) / "cpu/cpu.cfs_quota_us").write_text("100000\n")
         (Path(self.cg) / "cpu/cpu.cfs_period_us").write_text("100000\n")
-        self.assertEqual(self.mod.available_cpus(self.cg), 1)
+        self.assertEqual(self.mod.available_cpus(self.cg, {}), 1)
 
     def test_no_cgroup_files_falls_back_to_the_cpu_count(self):
-        self.assertEqual(self.mod.available_cpus(self.cg), self.base)
+        self.assertEqual(self.mod.available_cpus(self.cg, {}), self.base)
 
     def test_ci_par_jobs_wins_over_the_computed_cap(self):
         self.cpu_max("100000 100000\n")
-        with mock.patch.dict(os.environ, {"CI_PAR_JOBS": "7"}):
-            self.assertEqual(self.mod.available_cpus(self.cg), 7)
+        self.assertEqual(self.mod.available_cpus(self.cg, {"CI_PAR_JOBS": "7"}), 7)
 
     def test_a_bad_ci_par_jobs_is_ignored(self):
         self.cpu_max("100000 100000\n")
         for bad in ("0", "-2", "x", ""):
-            with mock.patch.dict(os.environ, {"CI_PAR_JOBS": bad}):
-                self.assertEqual(self.mod.available_cpus(self.cg), 1, bad)
+            self.assertEqual(self.mod.available_cpus(self.cg, {"CI_PAR_JOBS": bad}), 1, bad)
 
     def test_the_pool_uses_it(self):
         self.assertEqual(self.mod.SUITE_PROCESSES, self.mod.available_cpus())
+
+    def test_ci_par_jobs_in_the_real_environment_sets_the_pool_of_a_run(self):
+        Path(self.cg, "suite").mkdir()
+        Path(self.cg, "suite", "test_s.py").write_text("import unittest\nclass S(unittest.TestCase):\n    def test_s(self): pass\n")
+        jobs = self.base + 1   # more than the computed number can be
+        r = subprocess.run([sys.executable, str(RUNNER), "suite"], cwd=self.cg, env={**os.environ, "CI_PAR_JOBS": str(jobs)},
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"1 suites ({jobs} at a time)", r.stdout)
 
 
 class FormatTaskTimingsTest(unittest.TestCase):
