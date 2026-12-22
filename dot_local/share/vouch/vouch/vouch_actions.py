@@ -105,7 +105,6 @@ class Verdict:
     waive: Optional[Record] = None
     waive_fault: Optional[str] = None
     waive_decision: Optional[str] = None
-    held: List[Record] = field(default_factory=list)
 
 
 def add_file(ports: Ports, path: str, by: str, level: str) -> Added:
@@ -423,23 +422,21 @@ def verify_file(ports: Ports, path: str) -> Verdict:
         level = d.level_of(records, fp)
         if level is None:
             return Verdict(False, d.NOT_PASSED, fp, None, state="failed")
-        held: List[Record] = []
         if level == d.SIGN_OFF_LEVEL:
-            held = holding_replies(stored, path, fp)
             stored = signed_records(ports, path, stored, fp)
             records = d.independent_checks(stored, fp)
         needs = d.needs_of(level)
         missing = d.lacking(records, fp, needs)
         low = d.lowering(records, fp)
         failed = _failed_of(records, fp, missing if low is None else d.checks_run(records, fp))
-        passed = (len(needs) > 0 or low is not None) and len(missing) == 0 and (low is None or len(failed) == 0) and not held
+        passed = (len(needs) > 0 or low is not None) and len(missing) == 0 and (low is None or len(failed) == 0)
         if passed:
             return Verdict(True, d.PASSED, fp, level, missing, failed, low, state="lowered" if low is not None else "passed")
         waive, waive_fault, waive_decision = _waiver(ports, stored, records, fp, level)
         if waive is not None:
             return Verdict(True, d.WAIVED, fp, level, missing, failed, None, state="waived", waive=waive)
         return Verdict(False, d.NOT_PASSED, fp, level, missing, failed, low, state="failed",
-                       waive_fault=waive_fault, waive_decision=waive_decision, held=held)
+                       waive_fault=waive_fault, waive_decision=waive_decision)
     name = d.name_of(path)
     changed = any(r.get("name") == name for r in files)
     return Verdict(False, d.BYTES_CHANGED if changed else d.NOT_RECORDED, fp, None, state="bytes-changed" if changed else "not-recorded")
@@ -449,31 +446,23 @@ def latest_submission(records, path):
     return next((r for r in reversed(records) if r.get("kind") == "mechanical" and r.get("file") == path), None)
 
 
+def counted(review):
+    """A review counts once both its records are there, unless a reviewer did not finish and nobody found anything misleading."""
+    judgments = [r for r in review if r["t"] == "check"]
+    return {"precision", "recall"} <= {r["check"] for r in judgments} and any(not r.get("incomplete") or d.misleading(r) for r in judgments)
+
+
 def review_round(records, path):
-    """How many recorded reviews this path has had since it last signed off, the latest one included.
-    A review cut off between its two records counts for nothing. A clean one held back by a reply is not a sign-off."""
+    """How many counted reviews this path has had since it last signed off, the latest one included."""
     count, signed = 0, False
     for check in [r for r in records if r.get("kind") == "mechanical" and r.get("file") == path]:
-        review = [r for r in records if r.get("submission") == check["submission"] and r["t"] in ("check", "waive") and r is not check]
-        if {"precision", "recall"} <= {r.get("check") for r in review}:
+        places = [i for i, r in enumerate(records) if r.get("submission") == check["submission"] and r["t"] in ("check", "waive") and r is not check]
+        review = [records[i] for i in places]
+        if counted(review):
             count = 1 if signed else count + 1
             signed = any(r["t"] == "waive" for r in review) or (
-                all(r["passed"] for r in review) and not holding_replies(records, path, check.get("fp")))
+                all(r["passed"] for r in review) and not d.standing(records[:places[-1]], check["fp"], check["sources"]))
     return count
-
-
-def unread_replies(records, path):
-    """Replies about this path that could not be counted and that nobody has marked as read. A later review does not clear them."""
-    read = {r["submission"] for r in records if r.get("t") == "read"}
-    return [r for r in records if r.get("t") == "unusable-reply" and r["file"] == path and r["submission"] not in read]
-
-
-def holding_replies(records, path, fp):
-    """Replies that keep this path from signing off, whatever a later review says: one that stopped a review and nobody has read, or one
-    the lead read as misleading while the page still has the bytes it was about."""
-    found = {r["submission"]: r["found"] for r in records if r.get("t") == "read"}
-    return [r for r in records if r.get("t") == "unusable-reply" and r["file"] == path and r["stops"]
-            and (r["submission"] not in found or (found[r["submission"]] == "misleading" and r["fp"] == fp))]
 
 
 def inputs_current(ports, receipt):
@@ -484,11 +473,12 @@ def inputs_current(ports, receipt):
 
 
 def signed_records(ports, path, stored, fp):
-    """Only the most recent submission of this path may sign it. Never mix two rounds."""
+    """Only the most recent submission of this path may sign it, and never over a review that found the same text misleading."""
     review = latest_submission(stored, path)
     other = [r for r in stored if r.get("t") not in ("check", "waive")]
     if not review or review["fp"] != fp:
         return other
     if not inputs_current(ports, review):
         return other + [dict(review, passed=False)]
-    return other + [r for r in stored if r.get("submission") == review["submission"]]
+    # The standing ones come last, so they are the latest word on their check.
+    return other + [r for r in stored if r.get("submission") == review["submission"]] + d.standing(stored, fp, review["sources"])

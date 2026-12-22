@@ -29,6 +29,10 @@ WAIVED = "waived"
 STATES = ("passed", "waived", "lowered", "failed", "not-recorded", "bytes-changed")
 SIGN_OFF_LEVEL = "sign-off"
 
+# The finding kind that fails each check. A note fails neither. A reply nobody can read may hold either, so it fails both.
+BLOCKING = {"precision": "false-claim", "recall": "hidden-risk"}
+UNREADABLE = "unreadable-reply"
+
 
 def sign_off(state: Optional[str], level: Optional[str]) -> bool:
     """The one sign-off rule: a file is signed off only when it passed, or was waived, at level sign-off. Every caller reads this."""
@@ -216,3 +220,16 @@ def checks_run(records: Sequence[Record], fp: str) -> List[str]:
 
 def failed_checks(records: Sequence[Record], fp: str) -> List[str]:
     return [check for check in checks_run(records, fp) if (latest_check(records, fp, check) or {}).get("passed") is not True]
+
+
+def misleading(judgment: Record) -> List[Record]:
+    """The misleading things this judgment found. A reply nobody could read says nothing yet, so it is not one: the same text may be
+    read again. Records from before reviewers gave each finding a kind have none."""
+    return [f for f in judgment.get("findings", ()) if f.get("kind") == BLOCKING.get(judgment.get("check", ""))]
+
+
+def standing(records: Sequence[Record], fp: str, sources: Dict[str, str]) -> List[Record]:
+    """The judgments that found this exact text, with this exact evidence, misleading. They hold until the text or its evidence changes,
+    whatever a later review of the same text says and whatever path the text has."""
+    same = {r["submission"] for r in records if r.get("kind") == "mechanical" and r.get("fp") == fp and r.get("sources") == sources}
+    return [r for r in records if r.get("kind") == "judgment" and r.get("submission") in same and misleading(r)]

@@ -30,6 +30,9 @@ FAKE_CHECK = "sh -c 'exit 0'"
 REVIEWERS = [dict(name="opus", model="claude-opus-5-5"), dict(name="neon", model="gemini-4-neon"), dict(name="astra", model="gpt-6.3-astra")]
 
 
+RISK = dict(findings=[dict(kind="hidden-risk", section="1", detail="No undo", misleads="Thinks it can be undone")])
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -207,19 +210,14 @@ README:2
                          [(4, "line-bounds")])
 
     def test_a_section_found_misleading_is_not_reused(self):
-        f = self.write("r.md", "# One\nx\n# Two\ny\n# Three\nz\n")
+        text = lambda third: self.write("r.md", f"# One\nx\n# Two\ny\n# Three\n{third}\n")
         risk = lambda section: dict(findings=[dict(kind="hidden-risk", section=section, detail="No undo", misleads="Thinks it can be undone")])
-        self.assertEqual(self.judge(f, self.submit(f), neon=risk("3"), opus=dict(
-            findings=[dict(kind="note", section="1", detail="Clumsy")])).returncode, 0)
-        self.assertEqual(self.submit(f, "--scope", "other")["cached"], [])
-        self.assertEqual(self.judge(f, self.submit(f), neon=risk("3")).returncode, 0)
-        self.assertEqual(self.submit(f, reviewers=REVIEWERS[:2])["cached"], [])
-        self.assertEqual(self.judge(f, self.submit(f), neon=risk("3")).returncode, 0)
-        Path(f).write_text("# One\nx\n# Two\ny\n# Three\nchanged\n")
-        receipt = self.submit(f)
-        self.assertEqual(receipt["cached"], ["1"])
-        self.assertEqual(self.judge(f, receipt, astra=risk("global")).returncode, 0)
-        self.assertEqual(self.submit(f)["cached"], [], "a risk about the whole report clears nothing")
+        clumsy = dict(findings=[dict(kind="note", section="1", detail="Clumsy")])
+        for n, (more, reviewers, found, cached) in enumerate((
+                (("--scope", "other"), REVIEWERS, "3", []), ((), REVIEWERS[:2], "3", []), ((), REVIEWERS, "3", ["1"]), ((), REVIEWERS, "global", []))):
+            f = text(f"first {n}")
+            self.assertEqual(self.judge(f, self.submit(f), neon=risk(found), opus=clumsy).returncode, 0)
+            self.assertEqual(self.submit(text(f"second {n}"), *more, reviewers=reviewers)["cached"], cached, (more, found))
 
     def test_only_sections_nobody_found_misleading_are_reused(self):
         from vouch.vouch_check import cached_sections
@@ -240,6 +238,12 @@ README:2
             said["neon"]["tries"][0]["reply"]["findings"] = list(findings)
             said["neon"].update(neon, **({} if tries is None else dict(tries=tries)))
             return said
+        def judged(replies):
+            rows = judge_replies(receipt, replies, ["alice"])
+            self.assertEqual([r["check"] for r in rows], ["precision", "recall"])
+            for key in ("findings", "incomplete", "retried", "readers"):
+                self.assertEqual(rows[0][key], rows[1][key])
+            return [r["passed"] for r in rows], [r["cleared"] for r in rows], rows[0]
         note = dict(kind="note", section="1", detail="Clumsy")
         false = dict(kind="false-claim", section="3", detail="It costs 9", misleads="Thinks it costs 5")
         risk = dict(kind="hidden-risk", section="global", detail="No undo", misleads="Thinks it can be undone")
@@ -247,42 +251,46 @@ README:2
         for findings, passed, cleared in (([], [True, True], [both, both]), ([note], [True, True], [both, both]), ([dict(note, section="9")], [True, True], [both, both]),
                                           ([note, false], [False, True], [["1"], both]), ([risk], [True, False], [both, []]),
                                           ([dict(risk, section="9")], [True, False], [both, []])):
-            rows, faults = judge_replies(receipt, sent(*findings), ["alice"])
-            self.assertEqual(([r["check"] for r in rows], faults), (["precision", "recall"], []))
-            self.assertEqual(([r["passed"] for r in rows], [r["cleared"] for r in rows]), (passed, cleared))
-            self.assertEqual(rows[0]["findings"], [dict(f, reviewer="neon") for f in findings])
-        good, cut = sent()["neon"]["tries"][0], dict(reader="t1", failed="cut short")
-        lost = dict(reviewer="neon", thread="t1", reason="cut short", stops=False)
-        self.assertEqual([(len(rows), faults) for rows, faults in (judge_replies(receipt, sent(tries=t), []) for t in ([cut, good], [good, cut], [dict(cut, reader="", failed="")]))],
-                         [(2, [lost]), (0, [dict(lost, stops=True)]), (0, [dict(lost, thread="", reason="it gave no reason", stops=True)])])
+            row = judged(sent(*findings))
+            self.assertEqual(row[:2], (passed, cleared))
+            self.assertEqual([row[2][k] for k in ("findings", "incomplete", "retried")], [[dict(f, reviewer="neon") for f in findings], [], []])
+        good, cut = sent()["neon"]["tries"][0], dict(reader="t1", failed="cut short", refused=False)
+        lost = dict(reviewer="neon", thread="t1", reason="cut short")
+        for tries, passed, incomplete, retried in (
+                ([cut, good], True, [], [lost]), ([cut, dict(cut, reader="t2")], False, [dict(lost, thread="t2")], [lost]),
+                ([dict(cut, reader="", failed="")], False, [dict(lost, thread="", reason="it gave no reason")], [])):
+            row = judged(sent(tries=tries))
+            self.assertEqual((row[0], row[2]["findings"], row[2]["incomplete"], row[2]["retried"]), ([passed] * 2, [], incomplete, retried))
+            self.assertEqual(row[1], [both, both] if passed else [[], []], "an incomplete review clears nothing")
+        for part in (dict(unread=["a.md"]), dict(file_sha256="old")):
+            row = judged(sent(tries=[dict(good, reply=dict(good["reply"], findings=[note, risk], **part))]))
+            self.assertEqual((row[0], len(row[2]["findings"]), [i["reviewer"] for i in row[2]["incomplete"]]), ([False] * 2, 2, ["neon"]), "what it found is kept")
+        for last, kept in ((dict(good, reply=dict(note, more="No undo")), "No undo"), (dict(cut, refused=True), "thread t1")):
+            row = judged(sent(tries=[last]))
+            self.assertEqual((row[:2], row[2]["incomplete"]), (([False] * 2, [[], []]), []), "a reply nobody can read fails both")
+            self.assertEqual([(f["kind"], f["reviewer"], kept in f["detail"]) for f in row[2]["findings"]], [("unreadable-reply", "neon", True)])
         missing = sent()
         del missing["opus"]
-        for bad in (missing, [], sent(model="other"), *(sent(tries=[dict(good, reader=who)]) for who in ("Alice", "thread-OPUS", " ")), sent(tries=[good, good])):
+        for bad in (missing, [], sent(model="other"), *(sent(tries=[dict(good, reader=who)]) for who in ("Alice", "thread-OPUS", " ")),
+                    *(sent(tries=t) for t in ([], [good, good], [good, cut], [dict(cut, refused=True), dict(good, reader="t2")]))):
             with self.assertRaises(ValueError, msg=bad):
                 judge_replies(receipt, bad, ["alice"])
 
-    def test_a_reply_counts_only_in_its_exact_form(self):
-        from vouch.vouch_check import reply_fault
+    def test_a_reply_is_read_only_in_its_exact_form(self):
+        from vouch.vouch_check import shape_fault, unfinished
         note = dict(kind="note", section="1", detail="Clumsy")
         risk = dict(kind="hidden-risk", section="global", detail="No undo", misleads="Thinks it can be undone")
         good = dict(file_sha256="fp", unread=[], findings=[note, risk, dict(risk, kind="false-claim")])
-        self.assertEqual([reply_fault(dict(sha256="fp"), r) for r in (good, dict(good, findings=[]))], ["", ""])
+        partial = [dict(good, file_sha256="old"), dict(good, unread=["a.md"])]
+        self.assertEqual([shape_fault(r) for r in (good, dict(good, findings=[]), *partial)], [""] * 4)
+        self.assertEqual([bool(unfinished(dict(sha256="fp"), r)) for r in (good, *partial)], [False, True, True])
         drop = lambda d, key: {k: v for k, v in d.items() if k != key}
-        for bad in (None, "", json.dumps(good), [good], {}, *(drop(good, k) for k in good), dict(good, risks=[risk]), dict(good, file_sha256="old"),
-                    *(dict(good, unread=u) for u in (["a.md"], "nothing", None)), *(dict(good, findings=f) for f in (risk, None, "[]", {})),
+        for bad in (None, "", json.dumps(good), [good], {}, *(drop(good, k) for k in good), dict(good, risks=[risk]),
+                    *(dict(good, unread=u) for u in ("nothing", None, [1])), *(dict(good, findings=f) for f in (risk, None, "[]", {})),
                     *(dict(good, findings=[note, f]) for f in (
                         None, "No undo", {}, [risk], drop(risk, "misleads"), drop(note, "kind"), drop(note, "section"), dict(note, kind="style"), dict(note, kind="Note"),
                         dict(note, kind=["note"]), dict(note, misleads="x"), dict(note, more=risk), dict(risk, misleads=" "), dict(risk, detail=""), dict(note, section=1)))):
-            self.assertNotEqual(reply_fault(dict(sha256="fp"), bad), "", bad)
-
-    def test_markdown_totals_and_breakdown(self):
-        from vouch.vouch_check import arithmetic
-        self.assertEqual(arithmetic("392.8 / 73.8 = 5.3 and 2 * 3 = 6"), [])
-        self.assertEqual(len(arithmetic("392.8 / 73.8 = 5.2 and 7 - 2 = 3")), 2)
-        bad = "| Job | A | B | Total |\n|---|---|---|---|\n|CI|1|2|4|\n|Local|1|1|2|\n|**Total**|2|4|5|\n55 missing (22 homelab, 27 dotfiles)"
-        self.assertEqual({e["kind"] for e in arithmetic(bad)}, {"column-sum", "row-sum", "arithmetic"})
-        self.assertEqual(arithmetic(bad.replace("2|4|5", "2|3|5").replace("1|2|4", "1|2|3").replace("55", "49")), [])
-
+            self.assertNotEqual(shape_fault(bad), "", bad)
 
 class AddRunVerify(Base):
     def test_only_a_misleading_page_fails(self):
@@ -300,8 +308,8 @@ class AddRunVerify(Base):
 
     def test_every_reviewer_must_reply_from_its_own_thread(self):
         f = self.write("r.md")
-        superseded, receipt = self.submit(f), self.submit(f)
-        for sent, changed in ((superseded, {}), (receipt, dict(drop="neon")), (receipt, dict(extra=dict(reader="thread-x"))),
+        receipt = self.submit(f)
+        for sent, changed in ((dict(receipt, submission="unknown"), {}), (receipt, dict(drop="neon")), (receipt, dict(extra=dict(reader="thread-x"))),
                               (receipt, dict(neon=dict(reader="ALICE"))), (receipt, dict(neon=dict(reader="Thread-Opus"))),
                               (receipt, dict(neon=dict(reader=" "))), (receipt, dict(neon=dict(model="gpt-6.3-astra")))):
             self.assertEqual(self.judge(f, sent, **changed).returncode, 1, changed)
@@ -310,51 +318,83 @@ class AddRunVerify(Base):
         self.assertTrue(self.signed_off(f))
         self.assertEqual(self.judge(f, receipt).returncode, 1, "a submission is judged once")
 
-    def test_a_reply_that_cannot_be_counted_blocks_until_it_is_read(self):
-        f, other = self.write("r.md"), self.write("other.md")
-        read = lambda token, *more, file=f: self.vouch("read", file, "--submission", token, *(more or ("--by", "lead", "--found", "notes")))
-        stopped, reply = self.submit(f), dict(unread=["Hides that there is no undo"])
-        first = json.loads(self.judge(f, stopped, neon=reply).stdout)
-        self.assertEqual((first["round"], first["faults"][0]["stops"], len(first["unread"])), (0, True, 1))
-        self.assertEqual(first["unread"][0]["reply"]["unread"], reply["unread"])
-        self.assertEqual(self.judge(f, stopped).returncode, 1, "a stopped submission is not judged again")
-        self.assertFalse(self.signed_off(f))
-        self.assertEqual(json.loads(self.judge(other, self.submit(other)).stdout)["unread"], [], "another page")
-        for _ in range(2):
-            self.assertEqual(json.loads(self.judge(f, self.submit(f)).stdout)["unread"], first["unread"])
-            self.assertFalse(self.signed_off(f), "a clean rerun does not clear it")
-        refused = self.vouch("verify", f)
-        self.assertEqual(refused.returncode, 1)
-        self.assertIn(stopped["submission"], refused.stderr)
-        self.assertIn("vouch read", refused.stderr)
-        for wrong in (["--by", "lead"], ["--found", "notes"], ["--by", " ", "--found", "notes"], ["--by", "lead", "--found", "fine"]):
-            self.assertEqual(read(stopped["submission"], *wrong).returncode, 2, wrong)
-        for token, file in (("unknown", f), (stopped["submission"], other)):
-            self.assertEqual(read(token, file=file).returncode, 1)
-        self.assertEqual(read(stopped["submission"]).returncode, 0)
-        self.assertEqual([self.log_rows()[-1][k] for k in ("action", "submission", "found")], ["read", stopped["submission"], "notes"])
-        self.assertEqual(read(stopped["submission"]).returncode, 1, "marked once")
-        self.assertTrue(self.signed_off(f))
-        self.assertEqual(json.loads(self.judge(f, self.submit(f)).stdout), {"round": 1, "faults": [], "unread": []})
+    def resubmit(self, f, *more):
+        """Submit again and return the kinds of the errors that stop it."""
+        before = len(self.records())
+        receipt = self.submit(f, *more)
+        self.assertEqual("submission" in receipt, not receipt["errors"])
+        if receipt["errors"]:
+            self.assertEqual(len(self.records()), before, "a refused submission leaves the records alone")
+        return [e["kind"] for e in receipt["errors"]]
 
-    def test_a_reply_read_as_misleading_blocks_until_the_page_changes(self):
-        f = self.write("r.md")
-        stopped = self.submit(f)
-        self.judge(f, stopped, neon=dict(unread=["Hides that there is no undo"]))
-        self.assertEqual(self.vouch("read", f, "--submission", stopped["submission"], "--by", "lead", "--found", "misleading").returncode, 0)
-        self.judge(f, self.submit(f))
-        self.assertFalse(self.signed_off(f))
+    def test_a_finding_holds_until_the_text_or_its_evidence_changes(self):
+        text, facts = "It costs 5 (facts.md:1).\n", "Costs 5.\n"
+        self.write("facts.md", facts)
+        f = self.write("r.md", text)
+        early, late = self.submit(f), self.submit(f)
+        self.assertEqual(self.judge(f, late).returncode, 0)
+        self.assertTrue(self.signed_off(f))
+        self.assertEqual(json.loads(self.judge(f, early, neon=RISK).stdout)["findings"], [dict(RISK["findings"][0], reviewer="neon")])
+        self.assertFalse(self.signed_off(f), "a clean review next to it does not overrule it")
+        refused = self.submit(f)["errors"]
+        self.assertEqual([(e["kind"], "neon" in e["detail"], "No undo" in e["detail"]) for e in refused], [("already-failed", True, True)])
+        self.assertEqual(self.resubmit(f), ["already-failed"])
+        self.assertEqual(self.resubmit(self.write("copy.md", text)), ["already-failed"], "the same text under another name")
+        self.write("facts.md", facts + "There is no undo.\n")
+        self.assertEqual(self.judge(f, self.submit(f)).returncode, 0)
+        self.assertTrue(self.signed_off(f), "other evidence")
+        self.write("facts.md", facts)
+        self.assertEqual(self.resubmit(f), ["already-failed"], "the old evidence again")
         self.write("r.md", "There is no undo\n")
-        self.assertEqual(json.loads(self.judge(f, self.submit(f)).stdout)["round"], 2, "the held review was not a sign-off")
-        self.assertTrue(self.signed_off(f))
+        self.assertEqual(self.judge(f, self.submit(f)).returncode, 0)
+        self.assertTrue(self.signed_off(f), "other text")
+        self.write("r.md", text)
+        self.assertEqual(self.resubmit(f), ["already-failed"], "the old text again")
 
-    def test_a_reply_is_kept_when_the_page_changed_during_the_review(self):
+    def test_a_reply_nobody_can_read_blocks_until_the_page_is_read_again(self):
         f = self.write("r.md")
-        receipt = self.submit(f)
-        self.write("r.md", "changed\n")
-        judged = self.judge(f, receipt, neon=dict(unread=["No undo"]))
-        self.assertEqual((judged.returncode, len(json.loads(judged.stdout)["unread"])), (1, 1))
-        self.assertEqual(len(json.loads(self.judge(f, self.submit(f)).stdout)["unread"]), 1)
+        judged = json.loads(self.judge(f, self.submit(f), neon=dict(findings="No undo")).stdout)
+        self.assertEqual((judged["round"], [x["kind"] for x in judged["findings"]], judged["incomplete"]), (1, ["unreadable-reply"], []))
+        self.assertIn("No undo", judged["findings"][0]["detail"])
+        self.assertEqual(json.loads(self.vouch("verify", "--json", f).stdout)["failed"], ["recall", "precision"])
+        again = self.submit(f)
+        self.assertEqual((again["errors"], again["cached"]), ([], []), "the same text goes to every reviewer again, in full")
+        self.assertFalse(self.signed_off(f), "asking again clears nothing by itself")
+        self.assertEqual(json.loads(self.judge(f, again).stdout)["round"], 2)
+        self.assertTrue(self.signed_off(f), "a readable review without a finding clears it")
+
+    def test_reading_again_never_removes_a_finding(self):
+        unreadable = dict(findings="No undo")
+        for text, reviews in (("found next to it\n", [dict(neon=unreadable, opus=RISK)]), ("found the second time\n", [dict(neon=unreadable), dict(neon=unreadable), dict(neon=RISK)])):
+            f = self.write("r.md", text)
+            for said in reviews:
+                self.assertEqual(self.judge(f, self.submit(f), **said).returncode, 0)
+                self.assertFalse(self.signed_off(f))
+            refused = self.submit(f)["errors"]
+            self.assertEqual([(e["kind"], "hidden-risk" in e["detail"]) for e in refused], [("already-failed", True)], "only the finding is named")
+
+    def test_an_incomplete_review_never_signs_and_keeps_what_it_found(self):
+        f = self.write("r.md")
+        judged = json.loads(self.judge(f, self.submit(f), neon=dict(unread=["facts.md"])).stdout)
+        self.assertEqual((judged["round"], judged["findings"], len(judged["incomplete"])), (0, [], 1))
+        self.assertIn("facts.md", judged["incomplete"][0]["reason"])
+        self.assertFalse(self.signed_off(f))
+        self.assertEqual(self.resubmit(f), [], "nobody found anything, so the same text may go again")
+        judged = json.loads(self.judge(f, self.submit(f), neon=dict(RISK, unread=["facts.md"])).stdout)
+        self.assertEqual((judged["round"], len(judged["findings"])), (1, 1))
+        self.assertEqual(self.resubmit(f), ["already-failed"])
+
+    def test_a_finding_is_kept_when_the_page_changed_during_the_review(self):
+        for found, errors, rounds in (({}, [], 0), (RISK, ["already-failed"], 1)):
+            f = self.write("r.md")
+            receipt = self.submit(f)
+            self.write("r.md", "changed\n")
+            judged = self.judge(f, receipt, neon=found)
+            self.assertEqual((judged.returncode, json.loads(judged.stdout)["round"]), (1, rounds))
+            self.assertIn("changed during review", judged.stderr)
+            self.write("r.md")
+            self.assertFalse(self.signed_off(f), "it cannot sign the page off")
+            self.assertEqual(self.resubmit(f), errors)
 
     def test_a_submission_names_its_writer_and_reviewers(self):
         f = self.write("r.md")
@@ -367,35 +407,37 @@ class AddRunVerify(Base):
         self.assertEqual(self.submit(f, writer="opus")["reviewers"], REVIEWERS, "a reviewer's seat may have written the page")
 
     def test_rounds_count_recorded_reviews_since_the_last_sign_off(self):
-        f = self.write("r.md")
-        risk = dict(findings=[dict(kind="hidden-risk", section="1", detail="No undo", misleads="Thinks it can be undone")])
         rounds = []
-        for changed in (dict(neon=risk), dict(neon=risk), {}, dict(neon=risk), {}):
+        for i, changed in enumerate((dict(neon=RISK), dict(neon=RISK), {}, dict(neon=RISK), {})):
+            f = self.write("r.md", f"text {i}\n")
             self.submit(f)  # a submission nobody judged is not a round
-            judged = self.judge(f, self.submit(f), **changed)
-            rounds.append(json.loads(judged.stdout)["round"])
+            rounds.append(json.loads(self.judge(f, self.submit(f), **changed).stdout)["round"])
         self.assertEqual(rounds, [1, 2, 3, 1, 2])
         other = self.write("other.md")
-        self.assertEqual(json.loads(self.judge(other, self.submit(other)).stdout), {"round": 1, "faults": [], "unread": []})
+        self.assertEqual(json.loads(self.judge(other, self.submit(other)).stdout), {"round": 1, "findings": [], "incomplete": [], "retried": []})
 
     def test_counting_rounds_from_records(self):
         from vouch.vouch_actions import review_round
         def records(*reviews, file="r.md"):
             for i, results in enumerate(reviews):
-                yield dict(t="check", kind="mechanical", file=file, submission=f"{file}{i}")
-                yield from (dict(t="check", kind="judgment", check=c, passed=ok, submission=f"{file}{i}") for c, ok in results.items())
+                more = {k: results[k] for k in ("incomplete", "findings") if k in results}
+                yield dict(t="check", kind="mechanical", file=file, submission=f"{file}{i}", fp=results.get("fp", f"{file}{i}"), sources={})
+                yield from (dict(more, t="check", kind="judgment", check=c, passed=results[c], submission=f"{file}{i}") for c in ("precision", "recall") if c in results)
         ok, bad = dict(precision=True, recall=True), dict(precision=True, recall=False)
+        lost = dict(precision=False, recall=False, incomplete=[dict(reviewer="neon")])
+        found = dict(bad, findings=[dict(kind="hidden-risk")])
         for reviews, count in (((), 0), (({},), 0), ((ok,), 1), ((bad, bad), 2), ((bad, bad, ok), 3), ((bad, ok, bad), 1),
-                               ((bad, dict(precision=True), bad), 2), ((bad, {}, ok, {}), 2)):
+                               ((bad, dict(precision=True), bad), 2), ((bad, {}, ok, {}), 2), ((bad, lost), 1), ((bad, dict(lost, findings=found["findings"])), 2),
+                               ((dict(found, fp="same"), dict(ok, fp="same"), bad), 3), ((dict(ok, fp="same"), dict(found, fp="same")), 1)):
             self.assertEqual(review_round([*records(*reviews), *records(bad, bad, file="other.md")], "r.md"), count, reviews)
-        waived = [*records(bad), dict(t="waive", submission="r.md0"), dict(t="check", kind="mechanical", file="r.md", submission="n"),
+        waived = [*records(bad), dict(t="waive", submission="r.md0"), dict(t="check", kind="mechanical", file="r.md", submission="n", fp="n", sources={}),
                   *(dict(t="check", kind="judgment", check=c, passed=False, submission="n") for c in ok)]
         self.assertEqual(review_round(waived, "r.md"), 1, "a waived page starts again")
 
     def test_a_review_cut_off_between_its_two_records_is_not_a_round(self):
         f = self.write("r.md")
-        risk = dict(findings=[dict(kind="hidden-risk", section="1", detail="No undo", misleads="Thinks it can be undone")])
-        self.assertEqual(json.loads(self.judge(f, self.submit(f), neon=risk).stdout)["round"], 1)
+        self.assertEqual(json.loads(self.judge(f, self.submit(f), neon=RISK).stdout)["round"], 1)
+        self.write("r.md", "There is no undo\n")
         self.assertEqual(self.judge(f, self.submit(f)).returncode, 0)
         path = self.work / ".vouch/records.jsonl"
         path.write_text("".join(path.read_text().splitlines(True)[:-1]))
@@ -643,7 +685,7 @@ class Cli(Base):
         self.assertNotIn("vouch add", r.stdout)
         r = self.vouch("frob")
         self.assertEqual(r.returncode, 2)
-        self.assertIn('unknown command "frob" (commands: check, judge, read, add, lower, run, verify, waive)', r.stderr)  # Test-edit: read is a command now, and the list names it
+        self.assertIn('unknown command "frob" (commands: check, judge, add, lower, run, verify, waive)', r.stderr)
         self.assertEqual(self.vouch().returncode, 2)
         r = self.vouch("verify", "--nope", "x")
         self.assertEqual(r.returncode, 2)

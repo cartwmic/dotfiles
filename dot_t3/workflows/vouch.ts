@@ -42,8 +42,8 @@ type Receipt = {
   sources: Record<string, string>; cached: string[];
   errors: { line: number; column: number; kind: string; detail: string }[];
 };
-type Fault = { reviewer: string; thread: string; reason: string; stops: boolean; reply?: unknown };
-type Judged = { round: number; faults: Fault[]; unread: (Fault & { submission: string })[] };
+type Try = { reviewer: string; thread: string; reason: string };
+type Judged = { round: number; findings: { kind: string; reviewer: string; section: string; detail: string; misleads?: string }[]; incomplete: Try[]; retried: Try[] };
 const FindingSchema = Schema.Struct({
   kind: Schema.String, reviewer: Schema.optionalKey(Schema.String), section: Schema.String,
   line: Schema.Number, column: Schema.Number, detail: Schema.String, misleads: Schema.optionalKey(Schema.String),
@@ -146,7 +146,7 @@ workflow("vouch", {
     findings.push({ kind: e.kind, section: "", line: e.line, column: e.column, detail: e.detail });
   }
   const seats: Reviewer[] = start.seats ? JSON.parse(start.seats) : [];
-  let judged: Judged = { round: 0, faults: [], unread: [] };
+  let judged: Judged = { round: 0, findings: [], incomplete: [], retried: [] };
   let verifyExit = -1;
   let signed = false;
   if (receipt && !findings.length) {
@@ -159,55 +159,52 @@ workflow("vouch", {
       // A prefix, not a suffix: reviewers named x and x-retry may both be configured.
       return { seat, tries: cutShort(first) ? [first, yield* review("retry-" + seat.name)] : [first] };
     })), { concurrency: "unbounded" });
-    for (const { seat, tries } of sent) {
-      for (const f of tries.flatMap((t: any) => t.outcome === "done" ? t.value.findings : [])) {
-        findings.push({ ...f, reviewer: seat.name, line: Number(f.section) || 0, column: 0 });
-      }
-    }
     const result = yield* step("record", {
       returns: Schema.Struct({ code: Schema.Number, judged: Schema.String, signed: Schema.Boolean, error: Schema.String }),
     }, Effect.gen(function* () {
       const replies = Object.fromEntries(sent.map(({ seat, tries }) => [seat.name, { model: seat.model, tries: tries.map((t: any) => ({
-        reader: t.thread?.threadId ?? "", ...(t.outcome === "done" ? { reply: t.value } : { failed: t.reason ?? "" }),
+        reader: t.thread?.threadId ?? "", ...(t.outcome === "done" ? { reply: t.value }
+          // Its turn ran to the end and T3 took nothing from it, so it may have said something in its thread.
+          : { failed: t.reason ?? "", refused: !cutShort(t) && !!t.thread }),
       })) }]));
       const saved = yield* Effect.promise(() => runCommand(bin, ["judge", file, "--submission", receipt.submission],
         { timeout: 60_000, input: JSON.stringify(replies) }));
       if (saved.code !== 0) return { code: -1, judged: saved.stdout, signed: false, error: saved.stderr || "Cannot record the reviews" };
       const v = yield* Effect.promise(() => vouchVerify(runCommand, bin, file));
       const ok = v.code === 0 && v.json?.file === file && v.json.sha256 === receipt.sha256 && v.json.sign_off === true;
-      const explained = findings.some((f) => f.kind !== "note") || !JSON.parse(saved.stdout).round;
+      const said: Judged = JSON.parse(saved.stdout);
+      const explained = said.incomplete.length > 0 || said.findings.some((f) => f.kind !== "note");
       return { code: v.code ?? -1, judged: saved.stdout, signed: ok, error: ok || explained ? "" : v.detail || "Sign-off refused" };
     }));
     ({ code: verifyExit, signed } = result);
     if (result.judged) judged = JSON.parse(result.judged);
     if (result.error) findings.push(problem(result.error));
-    for (const f of judged.faults.filter((f) => f.stops)) {
-      findings.push({ ...problem("Its reply cannot be counted: " + f.reason, "reviewer-failed"), reviewer: f.reviewer });
+    // When judge refused them outright, what the reviewers said is still shown.
+    const said = result.judged ? judged.findings : sent.flatMap(({ seat, tries }) => tries.flatMap((t: any) =>
+      t.outcome === "done" ? t.value.findings.map((f: any) => ({ ...f, reviewer: seat.name })) : []));
+    findings.unshift(...said.map((f) => ({ ...f, line: Number(f.section) || 0, column: 0 })));
+    for (const f of judged.incomplete) {
+      findings.push({ ...problem("Its review is not complete: " + f.reason + (f.thread ? " (thread " + f.thread + ")" : ""), "reviewer-failed"), reviewer: f.reviewer });
     }
   }
-  // First, because the notice is cut short. A rerun shows these too, until somebody marks them as read. `vouch verify` refuses until then.
-  findings.unshift(...judged.unread.map((r) => ({ ...problem(
-    "Read this, then run: vouch read '" + file.replaceAll("'", "'\\''") + "' --submission " + r.submission + " --by YOU --found misleading|notes|nothing. "
-    + r.reason + ", in thread " + r.thread + (r.reply === undefined ? "" : ": " + JSON.stringify(r.reply)), "unread-reply"), reviewer: r.reviewer })));
-
-  const { round, faults } = judged;
-  const unread = findings.filter((f) => f.kind === "unread-reply");
+  const { round, incomplete, retried } = judged;
   const notes = findings.filter((f) => f.kind === "note");
-  const blocking = findings.filter((f) => !unread.includes(f) && !notes.includes(f));
+  const blocking = findings.filter((f) => !notes.includes(f));
   const passed = signed && !blocking.length;
   const rounds = round ? 1 : 0;
-  const outcome = passed ? "passed" : faults.some((f) => f.stops) ? "reviewer-failed" : rounds ? "blocked" : "check-failed";
+  const outcome = passed ? "passed" : rounds ? "blocked" : incomplete.length ? "reviewer-failed" : "check-failed";
   const show = (f: Finding) => f.kind + (f.reviewer ? " (" + f.reviewer + ")" : "")
     + (f.line ? " at " + f.line + ":" + f.column : "") + " " + f.detail + (f.misleads ? " Misleads: " + f.misleads : "");
-  const summary = [...unread.map(show), passed ? "Signed off " + file : file + ": " + blocking.map(show).join("\n"),
-    ...(notes.length ? ["Notes, which do not block:", ...notes.map(show)] : [])].join("\n");
+  const summary = [passed ? "Signed off " + file : file + ": " + blocking.map(show).join("\n"),
+    ...(notes.length ? ["Notes, which do not block:", ...notes.map(show)] : []),
+    ...retried.map((t) => "Asked again: " + t.reviewer + ", " + t.reason + (t.thread ? " (first thread " + t.thread + ")" : ""))].join("\n");
   const cached = receipt?.cached ?? [];
   yield* step("log", { returns: Schema.Boolean }, Effect.gen(function* () {
     const row = { workflow: "vouch", run: p.name, id: run.id, stage: "end", outcome, rounds, passed,
       duration_ms: Date.now() - start.started, file: path.basename(file), submission: receipt?.submission,
       checks: blocking.map((f) => f.kind), notes: notes.length, cached: cached.length, verify_exit: verifyExit,
       page: createHash("sha256").update(file).digest("hex").slice(0, 12), round, reviewers: seats.length,
-      failures: faults.map(({ reviewer, reason }) => ({ reviewer, reason: reason.slice(0, 500) })), unread: unread.length, error: blocking.find((f) => f.kind === "workflow")?.detail.slice(0, 500) };
+      failures: [...retried, ...incomplete].map(({ reviewer, reason }) => ({ reviewer, reason: reason.slice(0, 500) })), error: blocking.find((f) => f.kind === "workflow")?.detail.slice(0, 500) };
     appendWorkflowRow(row);
     const log = process.env.VOUCH_LOG || path.join(path.dirname(workflowLogPath()), "vouch.jsonl");
     fs.mkdirSync(path.dirname(log), { recursive: true });

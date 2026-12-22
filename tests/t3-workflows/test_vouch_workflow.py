@@ -76,12 +76,17 @@ same(row.page, require('node:crypto').createHash('sha256').update(file).digest('
     def test_one_reviewer_finding_something_misleading_blocks(self):
         self.replay(r"""
 for (const [name, finding, failed] of [['review-astra', risk, 'recall'], ['review-opus', falseClaim, 'precision']]) {
+  fs.writeFileSync(file, report + finding.kind + '.\n');
   script.reply = n => n === name ? pass(finding) : pass(clumsy);
   const {result} = await submit();
   same([result.passed,result.outcome,result.rounds,result.verifyExit], [false,'blocked',1,1], finding.kind);
   same([verify().sign_off,verify().failed], [false,[failed]], 'not signed off');
   if (!result.summary.includes('Misleads: ' + finding.misleads)) fail(result.summary);
   same([logged().checks,logged().notes], [[finding.kind],2], 'logged');
+  script.reply = () => pass();
+  const again = await submit();
+  same([again.calls.length,again.result.outcome,again.result.rounds,logged().checks], [0,'check-failed',0,['already-failed']], 'the same text is not read again');
+  if (!again.result.summary.includes(finding.detail)) fail(again.result.summary);
 }
 """)
 
@@ -94,15 +99,16 @@ for (const reason of ["the agent's turn was stopped: it was not done after 1200s
   const r = await submit();
   same(names(r), ['review-opus','review-neon','retry-neon','review-astra'], 'one fresh thread more');
   same([r.result.passed,verify().sign_off,logged().round,logged().failures], [true,true,1,[{reviewer:'neon',reason}]], 'the retry signs off');
-  same(r.result.findings[0].kind, 'unread-reply', 'the thread that was cut short is named');
+  if (!r.result.summary.includes('Asked again: neon, ' + reason + ' (first thread thr-')) fail('the thread that was cut short is named: ' + r.result.summary);
 }
 fs.appendFileSync(file, 'Edited.\n');
 script.fails = name => name.endsWith('-neon') ? "the agent's turn was cut short: lost" : null;
+const lost = await submit();
+same([lost.result.passed,lost.result.outcome,lost.result.rounds,logged().round,logged().failures.length,verify().sign_off], [false,'reviewer-failed',0,0,2,false], 'cut short twice');
 script.reply = () => pass(risk);
 const {result} = await submit();
-same([result.passed,result.outcome,result.rounds,logged().round,verify().sign_off], [false,'reviewer-failed',0,0,false], 'cut short twice');
-same(result.findings.filter(f => !['note','unread-reply'].includes(f.kind)).map(f => [f.kind,f.reviewer]),
-  [['hidden-risk','opus'],['hidden-risk','astra'],['reviewer-failed','neon']], 'names the reviewer and keeps what the others found');
+same([result.passed,result.outcome,result.rounds,verify().sign_off], [false,'blocked',1,false], 'the others found something');
+same(result.findings.map(f => [f.kind,f.reviewer]), [['hidden-risk','opus'],['hidden-risk','astra'],['reviewer-failed','neon']], 'names the reviewer and keeps what the others found');
 """)
 
     def test_only_a_turn_that_never_ran_to_its_end_is_repeated(self):
@@ -119,49 +125,45 @@ for (const [reply, again] of [[{outcome:'done'}, false], [{outcome:'failed'}, fa
         self.replay(r"""
 const {misleads, ...unexplained} = risk;
 const full = (...findings) => ({...pass(...findings)});
-const refused = {
+// Made afresh for each text, because a reply names the digest of the text it is about.
+const refused = () => ({
   'a risk nested in a note': full({...clumsy, more:risk}), 'a risk outside the list': {...full(clumsy), risks:[risk]},
   'a note that misleads': full({...clumsy, misleads:'Buys runners'}), 'a risk that does not say how it misleads': full(unexplained),
   'a risk of an unknown kind': full({...risk, kind:'omission'}), 'a note with no kind': full({section:'3', detail:'Clumsy'}),
   'a risk that is not in a list': {...full(), findings:risk}, 'a risk with a number as its section': full({...risk, section:3}),
   'no digest': {unread:[], findings:[risk]}, 'JSON inside a string': JSON.stringify(full(risk)), 'a bare list': [risk], 'plain text': 'No undo', 'nothing': null,
-};
-const uncounted = {
-  'the wrong digest': {...full(risk), file_sha256:'x'}, 'a risk under unread': {...full(), unread:['Existing parallelism omitted']},
+});
+const blank = () => ({
   'a blank detail': full({...risk, detail:' '}), 'a blank misleads': full({...risk, misleads:''}), 'a note with a blank section': full({...clumsy, section:''}),
-};
-for (const [shown, replies] of [[false, refused], [true, uncounted]]) for (const [what, reply] of Object.entries(replies)) {
+});
+const partial = () => ({'the wrong digest': {...full(clumsy), file_sha256:'x'}, 'something it could not read': {...full(), unread:['Existing parallelism omitted']}});
+for (const [cases, outcome] of [[refused, 'blocked'], [blank, 'blocked'], [partial, 'reviewer-failed']]) for (const what of Object.keys(cases())) {
+  fs.writeFileSync(file, report + what + '\n');
+  const reply = cases()[what];
   script.reply = name => name === 'review-neon' ? reply : pass(clumsy);
   const {calls, result} = await submit();
-  same([calls.length,result.passed,result.outcome,logged().round,verify().sign_off], [3,false,'reviewer-failed',0,false], what);
-  const kept = result.findings.filter(f => f.kind === 'unread-reply').at(-1);
-  if (!kept.detail.includes(', in thread thr-') || kept.detail.includes(JSON.stringify(reply)) !== shown) fail(what + ': ' + kept.detail);
+  same([calls.length,result.passed,result.outcome,result.rounds,verify().sign_off], [3,false,outcome,outcome === 'blocked' ? 1 : 0,false], what);
+  const [stop, ...more] = result.findings.filter(f => f.kind !== 'note');
+  same([stop.kind,stop.reviewer,more], [outcome === 'blocked' ? 'unreadable-reply' : 'reviewer-failed','neon',[]], what);
+  if (cases === blank) same(JSON.parse(stop.detail.slice(stop.detail.indexOf('): ') + 3)), reply, 'the reply itself');
+  else if (!stop.detail.includes('thread thr-')) fail(what + ': ' + stop.detail);
+  script.reply = () => pass();
+  const again = await submit();
+  same([again.calls.length,again.result.passed,again.result.cached], [3,true,[]], what + ': the same page is read again in full, and this time everything was readable');
 }
 """)
 
-    def test_an_earlier_reply_blocks_a_clean_rerun_until_it_is_read(self):
+    def test_a_finding_outlives_evidence_that_changed_during_the_review(self):
         self.replay(r"""
-const said = 'Existing parallelism omitted';
-script.reply = name => name === 'review-neon' ? {...pass(), unread:[said]} : pass();
-const stopped = await submit();
-same(stopped.result.outcome, 'reviewer-failed', 'stopped');
-script.reply = name => { if (name === 'review-astra') fs.appendFileSync(source, 'more\n'); return name === 'review-opus' ? {...pass(), unread:['No undo']} : pass(); };
-same((await submit()).result.outcome, 'reviewer-failed', 'the evidence changed as well');
-script.reply = () => pass(clumsy);
-const shown = async () => { const {result} = await submit(); return [result, result.findings.filter(f => f.kind === 'unread-reply')]; };
-let [result, unread] = await shown();
-same([result.passed,logged().unread,unread.map(f => f.reviewer)], [false,2,['neon','opus']], 'a clean rerun is blocked by both');
-same([result.outcome,result.rounds,verify().sign_off,result.findings.filter(f => f.kind === 'workflow').length], ['blocked',1,false,1], 'says why');
-if (!result.summary.slice(0, 500).includes('vouch read ') || !unread[0].detail.includes(said) || !unread[1].detail.includes('No undo')) fail(result.summary);
-const read = f => require('node:child_process').execFileSync('sh', ['-c',
-  /vouch (read .*?)\. it /.exec(f.detail)[1].replace(/^/, bin + ' ').replace('YOU', 'lead').replace('misleading|notes|nothing', 'notes')]);
-read(unread[0]);
-[result, unread] = await shown();
-same([result.passed,unread.map(f => f.reviewer)], [false,['opus']], 'the other one still blocks');
-read(unread[0]);
-same(verify().sign_off, true, 'the clean review counts, with no rerun');
-[result, unread] = await shown();
-same([result.passed,logged().unread,unread], [true,0,[]], 'both read');
+const evidence = fs.readFileSync(source, 'utf8');
+script.reply = name => { if (name === 'review-astra') fs.appendFileSync(source, 'more\n'); return name === 'review-opus' ? pass(risk) : pass(); };
+const {result} = await submit();
+same([result.passed,result.outcome,result.rounds,verify().sign_off], [false,'blocked',1,false], 'found, then changed');
+same(result.findings.map(f => f.kind), ['hidden-risk','workflow'], 'says both');
+script.reply = () => pass();
+same((await submit()).result.passed, true, 'new evidence is a new page');
+fs.writeFileSync(source, evidence);
+same([verify().sign_off,(await submit()).calls.length], [false,0], 'the finding holds for the old evidence');
 """)
 
     def test_reviewer_names_cannot_clash_with_a_retry(self):
@@ -209,14 +211,11 @@ same(await signOff.vouchSignOff(runCommand, bin, file), false, 'edited report');
 const contract = fs.readFileSync(path.resolve(wfDir, '../../dot_local/share/vouch/vouch/CONTRACT.md'), 'utf8');
 const measure = /```\n(jq [\s\S]*?)\n```/.exec(contract)[1].replace('~/.local/state/agent-ops/vouch.jsonl', log);
 script.reply = name => name === 'review-neon' ? pass({...clumsy, section:' '}) : pass();
-for (const found of ['notes', 'misleading', '']) {
-  await submit();
-  if (found) require('node:child_process').execFileSync(bin, ['read', file, '--submission', logged().submission, '--by', 'lead', '--found', found]);
-}
+same((await submit()).result.outcome, 'blocked', 'stopped by a reply nobody can read');
 fs.appendFileSync(log, 'torn\n{"action":"workflow","page":"old"}\n' + [['a',1],['b',1],['a',2],['a',1],['c',0]].map(([page,round]) =>
   JSON.stringify({action:'workflow',page,round})).join('\n') + '\n');
 const out = require('node:child_process').execFileSync('sh', ['-c', measure], {encoding:'utf8'});
-same(JSON.parse(out), {pages: 4, average_rounds: 1.75, stopped_by_a_reply: 3, only_notes: 1}, 'pages of 3, 1, 2 and 1 rounds; rows with no review are left out');
+same(JSON.parse(out), {pages: 5, average_rounds: 1.6, only_unreadable: 1}, 'pages of 3, 1, 2, 1 and 1 rounds; rows with no review are left out');
 """)
 
     def test_source_and_scope_invalidate_all_sections(self):

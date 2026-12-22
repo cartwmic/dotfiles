@@ -55,32 +55,37 @@ drafts and do not come here.
    and `findings`. A finding has `kind` (`false-claim`, `hidden-risk` or `note`),
    `section` and `detail`. The two blocking kinds also say in `misleads` what a
    reader would wrongly believe or decide.
-3. A reply counts only in exactly that form: no other field, every text filled,
-   this digest and an empty `unread`. T3 refuses a wrong shape when the reviewer hands
-   it over and asks for a corrected one. `judge` refuses the rest. Nothing is guessed
-   and the reviewer is not asked again, because that could hide what it said: the
-   outcome is `reviewer-failed`, the page is not signed off, and it is not a round.
-   This holds for a reply with nothing but wording notes too. Only a reader that never
-   started or was cut short is asked once more, in a fresh thread.
-4. The workflow passes every try, by reviewer name and with each `model` and
-   `reader` thread ID, to `vouch judge FILE --submission ID` on stdin. This local
+3. A reply is read only in exactly that form: no other field and every text filled. T3
+   refuses a wrong shape when the reviewer hands it over and asks for a corrected one;
+   `judge` checks the rest. Nothing is guessed. A reply nobody can read may hold a risk, so
+   it blocks that review as `unreadable-reply`, with the reply itself or the thread
+   that holds it. The same goes for a reader whose turn ended with nothing T3 accepted.
+4. A readable reply with another digest, or with something in `unread`, leaves the review
+   incomplete, and so does a reader that never started or was cut short twice. (After the
+   first time it is asked once more, in a fresh thread.) An incomplete review never signs
+   the page off. What its readers did find still counts.
+5. A false claim or hidden risk holds for that exact text and evidence until one of them
+   changes or the owner waives it. A new submission of the same text is refused before any reader
+   starts, with the finding, and a later or parallel review of it cannot overrule the
+   finding. This covers a copy under another name whose records are in the same folder.
+   An unreadable reply does not hold: submit the same text again, and every reader reads
+   it again in full. The first readable review decides, so asking again cannot remove a
+   finding. Read the unreadable reply too: a risk only it names is not carried over.
+6. The workflow passes every try, by reviewer name and with each `model` and
+   `reader` thread ID, to `vouch judge FILE --submission ID` on stdin; a try that failed
+   says why in `failed`, and in `refused` whether its thread may hold a reply. This local
    interface trusts the workflow and local record store. It refuses a missing or
-   extra reviewer, another model, a thread that wrote the file or already read it,
-   stale inputs and repeat submissions. It prints `round`, the recorded reviews of
-   this path since it last signed off, this one included (0 when a reply could not be
-   counted; a review cut off before both its records were written does not count),
-   `faults`, the tries that could not be counted, and `unread`.
-5. `unread` holds every such try on this path, from earlier submissions too, with its raw
-   reply, or only its thread ID when T3 refused it. Each result lists them first, as
-   `unread-reply`, until the lead has read them and runs
-   `vouch read FILE --submission ID --by WHO --found misleading|notes|nothing`.
-6. A reply that stopped a review (`stops`) also blocks every later sign-off of this path
-   until then. After `notes` or `nothing` the last clean review counts, with no rerun.
-   After `misleading` the page stays blocked until its text changes. A try that was cut
-   short and then repeated is listed but blocks nothing. An owner waiver still counts.
+   extra reviewer, another model, a thread that wrote the file or already read it, a
+   reader asked again after it replied, and a submission already judged. When the file or
+   its evidence changed during the review it records what was found and exits 1.
+   It prints `findings`, `incomplete` and `retried` (reviewer, thread and reason) and
+   `round`: the counted reviews of this path since it last signed off, this one included.
+   A review counts when every reader finished or one of them found something misleading.
+   `round` is 0 when this one does not count.
 
-The result includes `passed`, `outcome` (`passed`, `blocked`, `reviewer-failed` or
-`check-failed`), `rounds` (one when a review was recorded, else zero), `findings`,
+The result includes `passed`, `outcome` (`passed`; `blocked`, a reader found something
+blocking; `reviewer-failed`, nobody did but the review is incomplete; or `check-failed`),
+`rounds` (one when this review counts, else zero), `findings`,
 `cached`, `summary` and `verifyExit` (-1 when verification did not run). A passed
 run lists its notes in `findings` and `summary`.
 A section with no blocking finding in the preceding submission can be reused. A
@@ -151,7 +156,7 @@ The ledgers are never written. Any read, decode, payload, or log-corroboration f
 `verify --json FILE` prints one JSON object on stdout for every state and exit code; hints go to stderr:
 `{"file","sha256","level","state","failed","lacking","waive","sign_off"}`.
 - `state`: `passed`, `waived`, `lowered`, `failed`, `not-recorded` or `bytes-changed`.
-- `failed`: checks whose latest record for these bytes failed. `lacking`: checks that never ran on these bytes. A name is in at most one list. Both are empty when only an unread reply blocks.
+- `failed`: checks whose latest record for these bytes failed. `lacking`: checks that never ran on these bytes. A name is in at most one list.
 - `waive`: the waive record, or null.
 - `sign_off`: true only for `passed` or `waived` at level `sign-off`. This is the one sign-off rule; every caller reads it and nothing else.
 - Exit 0 for `passed`, `waived` and `lowered`; 1 for the rest.
@@ -162,36 +167,31 @@ The append-only `<dir>/.vouch/records.jsonl` defaults to the report folder.
 Content, command and lowering records retain the kit format. Mechanical checks
 record evidence and scope hashes, section hashes, errors and the submission ID.
 `judge` appends one `precision` record, failed by any false claim, and one `recall`
-record, failed by any hidden risk. Both hold the readers (name, model, thread),
-the cleared sections and every finding, notes included. It also appends an
-`unusable-reply` record for each try that had a thread and could not be counted, and
-`read` appends a `read` record. A torn final line is ignored
+record, failed by any hidden risk. An unreadable reply or an incomplete review fails both.
+Both hold the readers (name, model, thread), the cleared sections, every finding, notes
+included, and the `incomplete` and `retried` reviewers. A torn final line is ignored
 with a warning and removed on append. Other malformed JSON fails closed.
 
 Each command and workflow writes to
 `${XDG_STATE_HOME:-~/.local/state}/agent-ops/vouch.jsonl` (override with
 `VOUCH_LOG`). Workflow rows include elapsed time, document name, `page` (the first
 12 hex digits of the SHA-256 of its absolute path), submission, outcome, blocking
-finding kinds, `notes`, reused section count, `reviewers`, `failures` (each try that
-could not be counted: `reviewer` and `reason`), `unread` (how many replies wait to be
-read), `error` (why the workflow itself stopped)
-and `round` (0 when no review was recorded). They also go to `workflows.jsonl`.
+finding kinds, `notes`, reused section count, `reviewers`, `failures` (`reviewer` and
+`reason` of each try that was repeated or left the review incomplete), `error` (why the workflow itself stopped)
+and `round` (0 when no review counted). They also go to `workflows.jsonl`.
 
 Change course if one misleading page passes, or if checks take more than 2 rounds
-on average over 10 pages. This prints the average, how many runs stopped because a reply
-could not be counted, and how many of those held only wording notes (`--found notes`). A
-page counts once each time it goes through the check, with its last round. Runs without a
+on average over 10 pages. This prints the average and how many runs were blocked by nothing
+but a reply nobody could read; their findings hold the replies. A page counts once each time it goes through the check, with its last round. Runs without a
 review are left out of the average.
 
 ```
 jq -nR '[inputs | fromjson?] as $all
   | [$all[] | select(.action == "workflow" and .round > 0)] as $r
-  | [$all[] | select(.action == "workflow" and .outcome == "reviewer-failed") | .submission] as $stops
   | [range($r | length) as $i | first($r[$i+1:][] | select(.page == $r[$i].page)) // {round: 1}
      | select(.round == 1) | $r[$i].round][-10:]
   | {pages: length, average_rounds: (if length > 0 then add / length else null end),
-     stopped_by_a_reply: ($stops | length),
-     only_notes: [$all[] | select(.action == "read" and .found == "notes" and IN(.submission; $stops[]))] | length}' ~/.local/state/agent-ops/vouch.jsonl
+     only_unreadable: [$r[] | select(.checks // [] | length > 0 and all(. == "unreadable-reply"))] | length}' ~/.local/state/agent-ops/vouch.jsonl
 ```
 
 To undo, revert the merge with `git revert -m 1 MERGE_COMMIT`.
