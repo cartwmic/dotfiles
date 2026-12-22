@@ -6,6 +6,7 @@ the work profile holds nothing of it, and its render does not depend on the pers
 
     python3 tests/antigravity/test_vouch_adapter_hooks.py -v
 """
+import importlib.util
 import json
 import os
 import re
@@ -146,6 +147,38 @@ class AntigravityVouchCalls(unittest.TestCase):
         cls.log = cls.home / "guard.jsonl"
         cls.env = dict(os.environ, HOME=str(cls.home), AGENT_HARNESS_GUARD_LOG=str(cls.log), SHARTIFACT_API_URL=server.url,
                        SHARTIFACT_VOUCH_BIN=str(support.write_fake_vouch(cls.home)), FAKE_VOUCHED=str(vouched))
+
+        spec = importlib.util.spec_from_file_location("_vouch_adapter_agy", cls.hooks / "vouch_adapter.py")
+        cls.adapter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.adapter)
+
+    def test_which_calls_reach_the_gate(self):
+        def parse(name, args):
+            return self.adapter.parse_payload("antigravity", json.dumps({"toolCall": {"name": name, "args": args}, "cwd": "/work"}))
+
+        for name, args, tool, tool_input in (
+            ("run_command", {"CommandLine": "ls"}, "Bash", {"command": "ls"}),
+            ("write_file", {"Path": "a.md"}, "Write", {"file_path": "/work/a.md"}),
+            ("edit_file", {"Path": "/a.md"}, "Edit", {"file_path": "/a.md"}),
+            ("mcp_shartifacts_update_artifact", {"id": "x"}, "mcp__shartifacts__update_artifact", {"id": "x"}),
+            ("call_mcp_tool", {"ServerName": "plane", "ToolName": "page", "Arguments": {"action": "x"}}, "mcp__plane__page", {"action": "x"}),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(parse(name, args), {"tool_name": tool, "tool_input": tool_input, "cwd": "/work"})
+        for name, args in (("read_file", {"Path": "a.md"}), ("mcp_shartifacts_list_artifacts", {}), ("mcp_t3-code_tool_call", {"name": "t3_thread_send"}),
+                           ("open_browser_url", {}), ("manage_task", {})):
+            with self.subTest(name=name):
+                self.assertIsNone(parse(name, args))
+
+    def test_which_unreadable_calls_cannot_publish(self):
+        for name, args, expected in (("read_file", {}, True), ("mcp_github_create_issue", "{", True), ("mcp_shartifacts_create_artifact", "{", False),
+                                     ("call_mcp_tool", {"ToolName": "deploy_app"}, False), ("run_command", {}, False), (" ", {}, False), (7, {}, False)):
+            raw = json.dumps({"toolCall": {"name": name, "args": args}, "lastUserInput": "create_artifact"})
+            with self.subTest(name=name):
+                self.assertIs(self.adapter.cannot_publish("antigravity", raw), expected)
+                self.assertFalse(self.adapter.cannot_publish("cursor", raw))
+        for raw in ("", "{", "[]", "{}", '{"toolCall": null}'):
+            self.assertFalse(self.adapter.cannot_publish("antigravity", raw))
 
     def answer(self, raw):
         done = subprocess.run(["sh", "-c", COMMAND], input=raw, capture_output=True, text=True, timeout=60, env=self.env)

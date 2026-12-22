@@ -141,6 +141,41 @@ class AntigravityBrowseOnly(unittest.TestCase):
             self.assertIn(path, work, path)
             self.assertNotIn(path, personal, path)
 
+    def test_how_each_tool_maps_to_the_shape_the_shared_rules_read(self):
+        page = {"title": "x"}
+        for name, args, tool, tool_input in (
+            ("run_command", {"CommandLine": "ls"}, "Bash", {"command": "ls"}),
+            ("write_file", {"Path": "/a/b", "Content": "x"}, "Write", {"file_path": "/a/b"}),
+            ("edit_file", {"Path": "b", "Edits": []}, "Edit", {"file_path": "/work/b"}),
+            ("read_file", {"Path": "~/b"}, "Read", {"file_path": "~/b"}),
+            ("call_mcp_tool", {"ServerName": "shartifacts", "ToolName": "create_artifact", "Arguments": page}, "mcp__shartifacts__create_artifact", page),
+            ("call_mcp_tool", {"ServerName": "shartifacts", "ToolName": "create_artifact", "Arguments": '{"title": "x"}'}, "mcp__shartifacts__create_artifact", page),
+            ("call_mcp_tool", {"ServerName": "browse", "ToolName": "status"}, "mcp__browse__status", {}),
+            ("mcp_shartifacts_create_artifact", page, "mcp__shartifacts__create_artifact", page),
+            ("mcp_t3-code_tool_search", {"query": "x"}, "mcp__t3-code__tool_search", {"query": "x"}),
+            ("mcp_t3-code_tool_call", {"name": "t3_thread_send", "arguments": page}, "mcp__t3-code__t3_thread_send", page),
+            ("open_browser_url", {"Url": "x"}, "mcp__agy-browser__open_browser_url", {}),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertEqual(self._agy_mod.core_payload(name, args, "/work"), {"tool_name": tool, "tool_input": tool_input})
+        for name in ("manage_task", "search_web", "ask_question", "invoke_subagent"):
+            self.assertIsNone(self._agy_mod.core_payload(name, None))
+        for name, args in (("run_command", {}), ("write_file", {"Path": " "}), ("read_file", None), ("call_mcp_tool", {"ToolName": "x"}), ("mcp_only", {}),
+                           ("mcp_t3-code_tool_call", {"arguments": {}}), ("call_mcp_tool", {"ServerName": "a", "ToolName": "b", "Arguments": "{"})):
+            with self.subTest(name=name, args=args), self.assertRaises(ValueError):
+                self._agy_mod.core_payload(name, args)
+
+    def test_agys_own_browser_tools_are_refused_and_other_names_with_browser_are_not(self):
+        for name in ("open_browser_url", "browser_subagent", "execute_browser_javascript", "browser_click_element"):
+            with self.subTest(name=name):
+                out = self.guard(call_payload(name, {}), force_subprocess=False)
+                self.assertEqual(out.get("decision"), "deny")
+                self.assertIn("Browse", out["reason"])
+        for raw in (call_payload("browser_settings_help", {}), call_payload("list_supported_browsers", {}), file_payload("read_file", "/work/browser_notes.md"),
+                    file_payload("write_file", "/work/open_browser_url.py"), call_payload("mcp_github_search_issues", {"query": "browser_subagent"})):
+            with self.subTest(raw=raw[:120]):
+                self.assertEqual(self.guard(raw, force_subprocess=False), {})
+
     def test_a_call_that_cannot_be_judged_is_not_blocked(self):
         self.assertEqual(self.guard(json.dumps({"toolCall": {"name": "run_command", "args": {}}})), {"decision": "allow"})
         for raw in ("", "not json", "{}", "[]", json.dumps({"toolCall": {"name": "write_file"}}), call_payload("write_file", {"Path": 7}),

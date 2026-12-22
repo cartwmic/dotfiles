@@ -118,6 +118,55 @@ class Core(unittest.TestCase):
         self.assertEqual([(f["harness"], f["item"]) for f in hp.guard_failures(WORK, table)],
                          [("claude", "browse-only")])
 
+    def test_which_guards_an_installed_group_counts_for(self):
+        def group(matcher, *names):
+            return {"enabled": True, "PreToolUse": [{"matcher": matcher, "hooks": [
+                {"command": f'python3 -I "$HOME/.local/share/agent-harness/hooks/{name}"'} for name in names]}]}
+
+        both = ("browse_only_antigravity.py", "vouch_adapter.py")
+        for harness, matcher, installed, enabled, expected in (
+            ("gemini", "*", both, True, {"browse-only", "shartifact-vouch"}),
+            ("gemini", "run_command", both, True, set()),
+            ("gemini", "*", both[:1], True, {"browse-only"}),
+            ("gemini", "*", both, False, set()),
+        ):
+            with self.subTest(matcher=matcher, installed=installed, enabled=enabled):
+                entry = dict(group(matcher, *both), enabled=enabled)
+                self.assertEqual(set(hp.wired_guards(harness, "agent-harness-shell-guard", entry, set(installed))), expected)
+        shell = group("run_command", "antigravity_guard.py")
+        self.assertEqual(len(list(hp.wired_guards("gemini", "agent-harness-shell-guard", shell, {"antigravity_guard.py"}))), 1)
+
+    def test_how_a_codex_trust_answer_is_judged(self):
+        hooks = [dict(key=status, trustStatus=status, enabled=True) for status in ("trusted", "managed", "modified", "untrusted", "new-word")]
+        hooks += [dict(key="disabled", trustStatus="trusted", enabled=False), dict(key="no flag", trustStatus="trusted")]
+        judged = hp.trusted_hooks({"data": [{"hooks": hooks[:3]}, {"hooks": hooks[3:]}]})
+        self.assertEqual({key for key, trusted in judged.items() if trusted}, {"trusted", "managed", "no flag"})
+        self.assertEqual(len(judged), len(hooks))
+        for answer in ({}, {"data": [{}]}, {"data": [{"hooks": [{"key": "no status"}]}]}):
+            with self.assertRaises(KeyError):
+                hp.trusted_hooks(answer)
+
+    def test_how_the_log_names_a_failed_step(self):
+        def record(*steps):
+            try:
+                if not steps:
+                    raise ValueError("hidden-message")
+                with hp.step(*steps[0]):
+                    if steps[1:]:
+                        with hp.step(*steps[1]):
+                            raise OSError("hidden-message")
+                    raise ValueError("hidden-message")
+            except hp.FAULTS as exc:
+                return hp.fault("personal", exc)
+
+        outer, inner = ("check the hooks", "hooks"), ("run the hook installer", "dot_cursor/modify_hooks.json.tmpl")
+        for steps, item, harness, error in (((outer,), *outer, "ValueError"), ((outer, inner), *inner, "OSError"),
+                                            ((), "compare the installation", "installed files", "ValueError")):
+            found = record(*steps)
+            self.assertEqual((found["kind"], found["profile"], found["item"], found["harness"]), ("runtime", "personal", item, harness))
+            self.assertTrue(found["detail"].startswith(error))
+            self.assertNotIn("hidden-", json.dumps(found))
+
     def test_personal_leak_after_work_rule(self):
         self.fixture(WORK)
         self.actual["cursor"] += "Merging and deploying approved work is yours to do.\n"
