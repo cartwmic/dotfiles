@@ -58,18 +58,27 @@ Each personal machine or container has its own table. Chezmoi creates it
 once and leaves it in place. A container can apply the newest tested main
 on restart, so complete these steps **before merging**.
 
-1. Deploy the [fleet view change](https://github.com/cartwmic/dotfiles/pull/2074)
-   so it can find leads on the default instance.
+1. Before moving any rows, make sure the [fleet view change](https://github.com/cartwmic/dotfiles/pull/2074)
+   and the separate change for the two scheduled reports are both live. Both
+   must find leads on the default instance. The reports change is still to come.
 2. On every personal machine or container with a table, use the installed
    `seat-models set` to move `lead`, `builder` and `reviewers.opus` from the
    retired Claude instances to `claudeAgent`. Keep models, efforts and labels
-   unchanged. Leave the scout row alone.
-3. On each one, move running threads off retired instances or let them finish.
-   Verify that `land` reads its reviewers and an existing scheduled job
-   finishes. For jobs on `seat-scout`, also verify its tool restrictions.
+   unchanged. Leave the scout row alone. Start one short test thread on
+   `claudeAgent` on each machine and container. If any thread fails to answer,
+   stop, restore the three rows and do not merge.
+3. On each machine and container, move running threads off retired instances
+   or let them finish. List finished threads on those instances that are
+   neither archived nor settled. Move the ones people still use. Verify that
+   `land` reads its reviewers and an existing scheduled job finishes. For jobs
+   on `seat-scout`, also verify its tool restrictions.
 4. Merge only after every machine and container passes. Apply on each and
    repeat both checks. The settings and picker scripts remove the retired
    IDs listed in `t3_adapter_seats`.
+
+If any check fails before merging, do not merge. Use `seat-models set` to
+restore the three rows to their previous values in each table you changed.
+No other rollback is needed before the merge.
 
 If a check fails or a thread is cut off after the merge, revert the change
 and reapply on each affected machine or container. Grant usage permission
