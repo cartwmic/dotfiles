@@ -66,10 +66,12 @@ command again.
 | `friction` | One line on what slowed the work, or `none` |
 
 The command does not run the tests, and the report says so for each one: `Test
-named, not run`. It checks that the file is on `origin/main` and has the exact
-name in its text, and otherwise refuses with both. A name that is only in a
-comment passes. Whether a test passes is for GitHub's checks, and whether it
-proves its sentence is for the reviewer of its PR.
+named, not run`. It looks for the name as plain text in the file on
+`origin/main`, prints the first line that has it, and refuses with the test's path and name if the file or the
+name is not there. Part of a longer word does not count. A comment does, and so
+does the start of a longer title, so copy the whole name as the file spells it.
+A name cannot contain `::`. Whether a test passes is for GitHub's checks, and
+whether it proves its sentence is for the reviewer of its PR.
 
 The command refuses a checkout of another repository, an unfilled row, a
 changed line or example, a missing field, and a second closeout of the same

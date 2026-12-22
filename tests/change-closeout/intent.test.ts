@@ -11,7 +11,7 @@ const INTENT: Intent = {
 };
 const RECORD: RecordFile = { ...INTENT, sha256: hashIntent(INTENT), card: "" };
 const TESTS = ["test_refund.py::test_text", "test_refund.py::test_date"];
-const onMain = (path: string) => { if (path !== "test_refund.py") throw Error("not on main: " + path); return "def test_text(): pass\ndef test_date_old(): pass\n# test_date, test a (b)\n"; };
+const onMain = (path: string) => { if (path !== "test_refund.py") throw Error("not on main: " + path); return "def test_text(): pass\ndef test_date_old(): pass\n# test_date, test a (b), test_café\n"; };
 
 function filled(): Closeout {
   const out = closeoutTemplate(RECORD);
@@ -45,7 +45,7 @@ test("a full closeout reports every row", () => {
   assert.deepEqual(checkCloseout(RECORD, out, onMain), { notDone: 0, notRun: 2, report: [
     "Done: let me text for a refund\n  Sent a text, got the refund",
     "Done: 1. Refunds by text.\n  Sent a text, got the refund",
-    ...EXAMPLES.map((example, i) => "Done: " + example + "\n  Read the reply\n  Test named, not run: " + TESTS[i]),
+    ...EXAMPLES.map((example, i) => "Done: " + example + "\n  Read the reply\n  Test named, not run: " + TESTS[i] + "\n  Found at line " + ["1: def test_text(): pass", "3: # test_date, test a (b), test_café"][i]),
   ] });
 });
 
@@ -78,10 +78,12 @@ const GAPS: [string, (out: Closeout) => unknown][] = [
   ["path::name", out => { out.examples[0].test = ""; }],
   ["path::name", out => { out.examples[0].test = "test_refund.py"; }],
   ["path::name", out => { out.examples[0].test = "test_refund.py::Dates::test_date"; }],
-  ["The name test_gone is not in test_refund.py on origin/main", out => { out.examples[0].test = "test_refund.py::test_gone"; }],
-  ["The name test_date_ol is not in test_refund.py", out => { out.examples[0].test = "test_refund.py::test_date_ol"; }],
-  ["The name test . (b) is not in test_refund.py", out => { out.examples[0].test = "test_refund.py::test . (b)"; }],
-  ["not on main: test_gone.py", out => { out.examples[0].test = "test_gone.py::test_text"; }],
+  ["test_refund.py::test_gone: that name is not in the file on origin/main. Correct the name", out => { out.examples[0].test = "test_refund.py::test_gone"; }],
+  ["test_refund.py::test_date_ol: that name is not in the file", out => { out.examples[0].test = "test_refund.py::test_date_ol"; }],
+  ["test_refund.py::test . (b): that name is not in the file", out => { out.examples[0].test = "test_refund.py::test . (b)"; }],
+  ["test_refund.py::test_caf: that name is not in the file", out => { out.examples[0].test = "test_refund.py::test_caf"; }],
+  ["Name the test as path::name", out => { out.examples[0].test = "test_refund.py:: "; }],
+  ["test_gone.py::test_text: not on main: test_gone.py", out => { out.examples[0].test = "test_gone.py::test_text"; }],
   ["friction", out => { out.friction = " "; }],
   ["another intent", out => { out.intent = "0".repeat(64); }],
 ];

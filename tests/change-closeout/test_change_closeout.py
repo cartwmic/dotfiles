@@ -11,6 +11,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -39,6 +40,8 @@ class ChangeCloseout(unittest.TestCase):
         cls.git(cls, "init", "-q")
         cls.git(cls, "remote", "add", "origin", "https://github.com/cartwmic/scratch.git")
         (cls.repo / "test_refund.py").write_text("def test_text(): ...\ndef test_date(): ...\n")
+        (cls.repo / "tests").mkdir()
+        (cls.repo / "tests/test_a.py").write_text("")
         cls.git(cls, "add", ".")
         cls.git(cls, "commit", "-qm", "tests")
 
@@ -134,50 +137,79 @@ class ChangeCloseout(unittest.TestCase):
             self.assertIn("already closed out", self.change("closeout", ok=False))
             self.assertEqual(self.friction()[-1], (out["intent"], "closeout", "cartwmic/scratch: the refund sandbox was down"))
         self.assertEqual(len(self.friction()), 2)
-        self.assertEqual(sorted(path.name for path in self.repo.iterdir()), [".git", "intent.json", "test_refund.py"])
+        self.assertEqual(sorted(path.name for path in self.repo.iterdir()), [".git", "intent.json", "test_refund.py", "tests"])
         closed = [row for row in self.rows("coordinator/actions.jsonl") if row["action"] == "change-closeout"]
         self.assertEqual([row["outcome"] for row in closed], ["ok", "ok", "refused"] * 2)
         self.assertEqual(closed[1]["not_done"], 1)
 
     @contextlib.contextmanager
-    def stopped_at(self, log, flags):
-        """One closeout, stopped where it opens this log, because a pipe stands in for the file. Opening our end returns once the closeout is there."""
+    def pipe_for(self, log):
+        """A pipe in place of this log. Opening one end waits for the other, so a closeout that opens it stands still there."""
         path = self.state / log
         path.parent.mkdir(exist_ok=True)
         kept = path.read_bytes() if path.exists() else None
         path.unlink(missing_ok=True)
         os.mkfifo(path)
+        try:
+            yield path
+        finally:
+            path.unlink()
+            if kept is not None:
+                path.write_bytes(kept)
+
+    def start(self):
         first = subprocess.Popen(["change", "closeout"], cwd=self.repo, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(first.kill)
-        def never(*_):
-            raise TimeoutError(f"the closeout never opened {log}")
-        signal.signal(signal.SIGALRM, never)
-        signal.alarm(20)
-        end = os.open(path, flags)
-        signal.alarm(0)
-        yield first
-        path.unlink()
-        if kept is not None:
-            path.write_bytes(kept)
-        os.close(end)
+        return first
 
-    def test_a_closeout_killed_around_its_log_line_can_be_run_again(self):
+    @contextlib.contextmanager
+    def before_its_line(self):
+        """One closeout that holds the lock and reads the feedback log, which does not end until this block does."""
+        def never(*_):
+            raise TimeoutError("the closeout never opened the feedback log")
+        signal.signal(signal.SIGALRM, never)
+        with self.pipe_for("agent-harness/agent-reports.jsonl") as path:
+            first = self.start()
+            signal.alarm(20)
+            end = open(path, "w")
+            self.addCleanup(end.close)
+            signal.alarm(0)
+            yield first
+        end.close()
+
+    def kill(self, first):
+        first.kill()
+        first.communicate(timeout=20)
+        self.assertEqual(first.returncode, -signal.SIGKILL)  # it was still running
+
+    def closed_once(self, out):
+        self.assertIn("already closed out", self.change("closeout", ok=False))
+        self.assertEqual([run for run, *_ in self.friction()].count(out["intent"]), 1)
+
+    def test_a_closeout_killed_before_its_log_line_can_be_run_again(self):
         self.land()
-        for source, log, flags in (("before the line", "agent-harness/agent-reports.jsonl", os.O_WRONLY), ("after the line", "coordinator/actions.jsonl", os.O_RDONLY)):
-            with self.subTest(source):
-                out = self.closed_intent(source)
-                with self.stopped_at(log, flags) as first:
-                    first.kill()
-                    first.communicate()
-                if source == "before the line":
-                    self.assertIn("Not done: 0", self.change("closeout"))
-                self.assertIn("already closed out", self.change("closeout", ok=False))
-                self.assertEqual([run for run, *_ in self.friction()].count(out["intent"]), 1)
+        out = self.closed_intent()
+        with self.before_its_line() as first:
+            self.kill(first)
+        self.assertIn("Not done: 0", self.change("closeout"))
+        self.closed_once(out)
+
+    def test_a_closeout_killed_after_its_log_line_is_closed(self):
+        self.land()
+        out = self.closed_intent()
+        with self.pipe_for("coordinator/actions.jsonl"):  # nobody opens the other end, so the closeout cannot end
+            first = self.start()
+            late = time.monotonic() + 20
+            while not self.friction():
+                self.assertLess(time.monotonic(), late, "the closeout never logged its line")
+                time.sleep(0.01)
+            self.kill(first)
+        self.closed_once(out)
 
     def test_a_second_closeout_at_the_same_moment_is_refused(self):
         self.land()
         self.closed_intent()
-        with self.stopped_at("agent-harness/agent-reports.jsonl", os.O_WRONLY) as first:
+        with self.before_its_line() as first:
             self.assertIn("Another closeout is running", self.change("closeout", ok=False))
         self.assertIn("Not done: 0", first.communicate(timeout=60)[0])
         self.assertEqual(len(self.friction()), 1)
@@ -207,10 +239,12 @@ class ChangeCloseout(unittest.TestCase):
 
     def test_a_named_test_must_be_on_main_and_no_test_is_reported_as_proven(self):
         out = self.closed_intent()
-        self.assertIn("git show failed: fatal: invalid object name 'origin/main'", self.change("closeout", ok=False))
+        self.assertIn("git cat-file failed: fatal: invalid object name 'origin/main'", self.change("closeout", ok=False))
+        self.assertIn("test_refund.py::test_text: git cat-file failed: fatal: invalid object name", self.rows("coordinator/actions.jsonl")[-1]["reason"])
         self.land()
         (self.repo / "later.py").write_text("")  # here, but not on main
-        for test, message in (("later.py::test_text", "path 'later.py' exists on disk, but not in 'origin/main'"), (str(self.repo / "later.py") + "::test_text", "git show failed"), ("test_refund.py::test_removed", "The name test_removed is not in test_refund.py on origin/main")):
+        for test, message in (("later.py::test_text", "later.py::test_text: git cat-file failed: fatal: path 'later.py' exists on disk, but not in 'origin/main'"), (str(self.repo / "later.py") + "::test_text", "::test_text: git cat-file failed"), ("tests::test_a.py", "tests::test_a.py: git cat-file failed"),
+                              ("test_refund.py::test_removed", "test_refund.py::test_removed: that name is not in the file on origin/main")):
             out["examples"][1]["test"] = test
             self.save(self.form(), out)
             self.assertIn(message, self.change("closeout", ok=False))
@@ -221,7 +255,7 @@ class ChangeCloseout(unittest.TestCase):
         out["examples"][1]["test"] = "test_refund.py::test_date"
         self.save(self.form(), out)
         report = self.change("closeout")
-        self.assertIn("Read the reply\n  Test named, not run: test_refund.py::test_date", report)
+        self.assertIn("Read the reply\n  Test named, not run: test_refund.py::test_date\n  Found at line 2: def test_date(): ...", report)
         self.assertEqual(report.splitlines()[-1], "Not done: 0. Tests named, not run: 2")
         self.assertEqual(self.rows("coordinator/actions.jsonl")[-1]["not_run"], 2)
 

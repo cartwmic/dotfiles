@@ -162,14 +162,19 @@ export function checkCloseout(record: RecordFile, input: Closeout, onMain: (path
   input.lines.forEach(row => checkResult(row, row.line));
   sameItems(input.examples, record.examples ?? [], "examples", "example");
   requireText(input.friction, 'friction: one line on what slowed the work, or "none"');
-  for (const row of input.examples) {
+  const found = input.examples.map(row => {
     checkResult(row, row.example, ["test"]);
-    if (!row.proof.trim()) continue;
+    if (!row.proof.trim()) return "";
     const [path, name, extra] = row.test.split("::");
-    if (!path || !name || extra !== undefined) throw Error("Name the test as path::name for: " + row.example);
-    const whole = RegExp("(?<!\\w)" + name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?!\\w)"); // test_old_text is not test_old
-    if (!whole.test(onMain(path))) throw Error("The name " + name + " is not in " + path + " on origin/main");
-  }
+    if (!path || !name?.trim() || extra !== undefined) throw Error("Name the test as path::name for: " + row.example);
+    const whole = RegExp("(?<![\\p{L}\\p{N}_])" + name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?![\\p{L}\\p{N}_])", "u"); // test_old_text is not test_old
+    try {
+      const text = onMain(path).split("\n");
+      const at = text.findIndex(part => whole.test(part));
+      if (at < 0) throw Error("that name is not in the file on origin/main");
+      return "\n  Test named, not run: " + row.test + "\n  Found at line " + (at + 1) + ": " + text[at].trim();
+    } catch (err) { throw Error(row.test + ": " + (err as Error).message + ". Correct the name, or run git fetch if main is behind"); }
+  });
   const line = (text: string, row: Result) => (row.proof.trim() ? "Done: " : "NOT DONE: ") + text + "\n  " + (row.proof.trim() || row.not_done.trim());
   return {
     notDone: [...input.asked, ...input.lines, ...input.examples].filter(row => row.not_done.trim()).length,
@@ -177,7 +182,7 @@ export function checkCloseout(record: RecordFile, input: Closeout, onMain: (path
     report: [
       ...input.asked.map(row => line(row.words, row)),
       ...input.lines.map(row => line(row.line, row)),
-      ...input.examples.map(row => line(row.example, row) + (row.proof.trim() && "\n  Test named, not run: " + row.test)),
+      ...input.examples.map((row, i) => line(row.example, row) + found[i]),
     ],
   };
 }

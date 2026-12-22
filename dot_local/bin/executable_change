@@ -85,7 +85,7 @@ function fillOrClose(record, file) {
     return { template: true, sha256: record.sha256 };
   }
   const input = JSON.parse(fs.readFileSync(file, "utf8"));
-  const { notDone, notRun, report } = checkCloseout(record, input, file => git("show", "origin/main:" + file));
+  const { notDone, notRun, report } = checkCloseout(record, input, file => git("cat-file", "blob", "origin/main:" + file));
   const off = path.join(reports, "agent-report.off");
   if (fs.existsSync(off)) throw Error("The feedback log is switched off, so this is not closed. Remove " + off + " and run this again");
   const { T3CODE_THREAD_ID, CODEX_THREAD_ID, CLAUDE_CODE_SESSION_ID, COORDINATOR_SEAT } = process.env;
