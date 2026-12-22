@@ -231,6 +231,7 @@ class AntigravityVouchCalls(unittest.TestCase):
         self.assertEqual(self.call("mcp_shartifacts_create_artifact", page).get("decision"), "deny")
         for name in ("read_file", "write_file"):
             self.assertEqual(self.call(name, {"Path": "/tmp/notes.md"}), {})
+        self.assertEqual(self.call("run_command", {"CommandLine": "ls"}), {"decision": "allow"})
 
 
 if __name__ == "__main__":
