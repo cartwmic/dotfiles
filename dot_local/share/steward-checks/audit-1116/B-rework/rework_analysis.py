@@ -62,7 +62,7 @@ def run(a, start_s, end_s, dbp):
     S = {}  # summary json
     S["window"] = dict(start=start_s, end=end_s, complete_from=COMPLETE_FROM)
     S["scan_meta"] = dict(db.execute("select k,v from meta").fetchall())
-    th, native, runs = load_t3()
+    th, native, runs, t3_seats = load_t3()
 
     # ------------------------------------------------------------ files, seats, units
     files = {}
@@ -93,7 +93,7 @@ def run(a, start_s, end_s, dbp):
         f["t3model"] = t["model"] if t else None
         inst = t["instance"] if t else None
         head = main_head.get(sid) or f["head"]
-        f["seat"] = seat_label(inst, head)
+        f["seat"] = seat_label(t3_seats.seat_of(tid, inst) if t else None, inst, head)
         f["seat_how"] = "t3" if t else ("brief" if SEAT_RE_OK(head) else "none")
         if not f["title"]:
             f["title"] = (head or "")[:60].replace("\n", " ")
@@ -129,7 +129,7 @@ def run(a, start_s, end_s, dbp):
                 tot[w]["(of which Task-tool subagent files)"].add(v[:5])
     S["totals"] = {w: {k: v.d() for k, v in tot[w].items()} for w in WINDOWS}
     json.dump(S["totals"], open(os.path.join(out, "totals_by_seat.json"), "w"), indent=1)
-    ql.add("tot", "Week totals: de-duplicated Claude Code requests (one per message.id, earliest file wins) by seat; seat from T3 provider instance of the session, else the 'Seat:' line of the first user message; Task-tool subagent files take their parent's seat",
+    ql.add("tot", "Week totals: de-duplicated Claude Code requests (one per message.id, earliest file wins) by seat; seat from the T3 thread of the session, else the 'Seat:' line of the first user message; Task-tool subagent files take their parent's seat",
            "data/totals_by_seat.json", "python3 -I -c \"import json;d=json.load(open('data/totals_by_seat.json'));print(json.dumps(d,indent=1)[:3000])\"; one request per msgid: select * from reqs r where r.rowid=(select r2.rowid from reqs r2 join files f2 on f2.fidx=r2.fidx where r2.msgid=r.msgid order by f2.first_ts,r2.fidx limit 1) (data/scan.sqlite); cost = list rate of the usage on the kept line")
     W = {w: S["totals"][w]["ALL"]["cost"] for w in WINDOWS}
     WT = {w: S["totals"][w]["ALL"]["tokens"] for w in WINDOWS}
@@ -253,12 +253,12 @@ def run(a, start_s, end_s, dbp):
 
     # ------------------------------------------------------------ reviews
     print("stage 2: review logs", flush=True)
-    rev = analyse_reviews(a, start_s, end_s, files, by_session, subs_of, by_agent, th, native, seqs, seqinfo, ql, S, tot)
+    rev = analyse_reviews(a, start_s, end_s, files, by_session, subs_of, by_agent, th, t3_seats, native, seqs, seqinfo, ql, S, tot)
     req_review = rev["req_review"]  # (fidx,seq) -> (item, review_round, log_round)
 
     # ------------------------------------------------------------ session level: redone / rebrief
     print("stage 2: redone work and re-briefs", flush=True)
-    sess = analyse_sessions(a, start_s, end_s, db, files, by_session, subs_of, th, native, runs, seqs, seqinfo, cancel_calls, delegate_calls, launch_calls, send_calls,
+    sess = analyse_sessions(a, start_s, end_s, db, files, by_session, subs_of, th, t3_seats, native, runs, seqs, seqinfo, cancel_calls, delegate_calls, launch_calls, send_calls,
                             interrupt_calls, pr_close, turn_src, ql, S, failed)
 
     # ------------------------------------------------------------ reruns
@@ -389,7 +389,11 @@ def idle_req_cache(idle_turn, tcost, first_req, fidx, seq, db):
 
 
 # ================================================================ reviews
-def analyse_reviews(a, start_s, end_s, files, by_session, subs_of, by_agent, th, native, seqs, seqinfo, ql, S, tot):
+def is_reviewer_thread(tid, t, seat_of):
+    return seat_of(tid, t.get("instance")) == "reviewer" or bool(re.search(r"review|re-?check", t.get("title", "").lower()))
+
+
+def analyse_reviews(a, start_s, end_s, files, by_session, subs_of, by_agent, th, t3_seats, native, seqs, seqinfo, ql, S, tot):
     out = a.out
     items = {}
     for d in sorted(glob.glob(os.path.join(REVIEW_ROOT, "*"))):
@@ -434,7 +438,7 @@ def analyse_reviews(a, start_s, end_s, files, by_session, subs_of, by_agent, th,
             if s.startswith("thread:") or s.startswith("mcp:"):
                 form = "t3-thread-id"
                 t_ = th.get(s) or {}
-                if t_.get("instance") == "seat-reviewer" or re.search(r"review|re-?check", t_.get("title", "").lower()):
+                if is_reviewer_thread(s, t_, t3_seats.seat_of):
                     for nid in t_.get("natives", []):
                         fl += by_session.get(nid, [])
                         for sf in subs_of.get(nid, []):
@@ -617,7 +621,26 @@ def title_tokens(t):
     return {w for w in re.findall(r"[a-z0-9]+", t) if w not in STOP_TITLE and len(w) > 1}
 
 
-def analyse_sessions(a, start_s, end_s, db, files, by_session, subs_of, th, native, runs, seqs, seqinfo, cancel_calls, delegate_calls, launch_calls, send_calls, interrupt_calls,
+def may_be_replaced(t, seat_of, start_s):
+    """A thread another agent started in the window that a later thread can redo. A second review is not redone work. The seat is read last: it is the slow part."""
+    return (t["created"] >= start_s and t["id"].startswith(("thread:delegated-task", "mcp:launch")) and not re.search(r"review", t["title"].lower())
+            and seat_of(t["id"], t["instance"]) != "reviewer")
+
+
+def builder_runs_not_completed(th, runs, seat_of, start_s, end_s):
+    """{(window, status): runs of builder threads that failed or were cancelled or interrupted}. seat_of takes a thread id and the instance that thread runs on."""
+    counts = collections.Counter()
+    for tid, rl in runs.items():
+        bad = [(req, st) for req, _, st, _ in rl if start_s <= (req or "")[:19] <= end_s and st in ("failed", "cancelled", "interrupted")]
+        if bad and seat_of(tid, (th.get(tid) or {}).get("instance")) == "builder":
+            for req, st in bad:
+                counts[("full", st)] += 1
+                if req[:19] >= COMPLETE_FROM:
+                    counts[("complete", st)] += 1
+    return counts
+
+
+def analyse_sessions(a, start_s, end_s, db, files, by_session, subs_of, th, t3_seats, native, runs, seqs, seqinfo, cancel_calls, delegate_calls, launch_calls, send_calls, interrupt_calls,
                      pr_close, turn_src, ql, S, failed):
     out = a.out
     unit_cost = collections.defaultdict(lambda: {w: 0.0 for w in WINDOWS})
@@ -630,8 +653,7 @@ def analyse_sessions(a, start_s, end_s, db, files, by_session, subs_of, th, nati
     def thread_units(t):
         return [n for n in t["natives"] if n in by_session]
     # ---- T3 sibling chains
-    cand = [t for t in th.values() if t["created"] >= start_s and (t["id"].startswith("thread:delegated-task") or t["id"].startswith("mcp:launch")) and t["instance"] != "seat-reviewer"
-            and not re.search(r"review", t["title"].lower())]
+    cand = [t for t in th.values() if may_be_replaced(t, t3_seats.seat_of, start_s)]
     groups = collections.defaultdict(list)
     for t in cand:
         groups[t["parent"]].append(t)
@@ -723,15 +745,7 @@ def analyse_sessions(a, start_s, end_s, db, files, by_session, subs_of, th, nati
                 esc_threads.append(t_["title"][:70])
                 break
     # builder runs that failed or were interrupted/cancelled (T3 status), counted in window
-    bad_builder = collections.Counter()
-    for tid_, rl_ in runs.items():
-        t_ = th.get(tid_) or {}
-        if t_.get("instance") == "seat-builder":
-            for req_, comp_, st_, ri_ in rl_:
-                if start_s <= (req_ or "")[:19] <= end_s and st_ in ("failed", "cancelled", "interrupted"):
-                    bad_builder[("full", st_)] += 1
-                    if req_[:19] >= COMPLETE_FROM:
-                        bad_builder[("complete", st_)] += 1
+    bad_builder = builder_runs_not_completed(th, runs, t3_seats.seat_of, start_s, end_s)
     json.dump(cancels, open(os.path.join(out, "task_cancels.json"), "w"), indent=1)
     # cancelled threads that also relaunched count as redone
     cancelled_units = set()

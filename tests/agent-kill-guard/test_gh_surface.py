@@ -502,8 +502,8 @@ class Skills(unittest.TestCase):
         return blocks + spans
 
     def test_every_gh_command_in_the_skills_is_allowed(self):
-        seen = []
         for name in self.SKILLS:
+            seen = []
             for text in self.commands((ROOT / name).read_text()):
                 for cmd in bash_rules.Walk(text).cmds:
                     if bash_rules._base(cmd.words[0]) == "gh":
@@ -511,9 +511,10 @@ class Skills(unittest.TestCase):
                         with self.subTest(skill=Path(name).parent.name, command=" ".join(cmd.words)[:80]):
                             got = gs.surface(bash_rules.gh_command(cmd.words[1:]))
                             self.assertEqual((got.verdict, got.listed), (gs.ALLOW, True))
-        # not vacuous: the five commands of triaging-automated-review (checks, the thread query, the reply, the resolve, the bot re-run)
-        self.assertGreaterEqual(len(seen), 5, seen)
-        self.assertTrue(any("graphql" in c for c in seen) and any("replies" in c for c in seen) and any("pr comment" in c for c in seen), seen)
+            # Triage reads checks and threads directly. pr-thread-reply owns the writes.
+            if Path(name).parent.name == "triaging-automated-review":
+                self.assertTrue(any(c.startswith("gh pr checks ") for c in seen), seen)
+                self.assertTrue(any(c.startswith("gh api graphql ") and "reviewThreads(" in c for c in seen), seen)
 
 
 def edit_flags_report():
