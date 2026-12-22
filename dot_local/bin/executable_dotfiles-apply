@@ -42,6 +42,9 @@ A chezmoi config may carry one source-read step, the repository's own .install-p
 named by its path inside the source checkout, with no argument and no second step. This command accepts that step and no other (outcome hooks). The step first runs when
 this command reads the source, after the checkout has moved to the tested commit, so the script that runs is the tested one; --dry-run reads no source and runs no step.
 
+Undo. Before it writes anything it has `dotfiles-undo save` keep a copy of the files as they are, so `dotfiles-undo` can put them back. When that copy cannot be
+made it applies nothing (outcome undo-copy); --no-undo-copy goes ahead without one. After the apply it records the files as installed (a failure there only warns).
+
 A stop file holds a run: while ~/.local/state/dotfiles-apply/stop exists (its text is shown), a run stops before it moves or applies anything.
 Create it to hold an apply that a tool is about to make; remove it to let runs go on.
 
@@ -49,7 +52,7 @@ Every run, a refused one too, appends one JSON line to ~/.local/state/dotfiles-a
 asked (the sha it was given or the checkout's base), commit (the tested commit), run (the CI run that tested it, or "kgate receipts of #N, #M" for a curated apply), curated, prs, paths (what was applied), requested (the paths named),
 left (the paths --leave-pending named), open_runs (the ids of the open runs it stopped on), allowed_runs (the ids of open runs overridden with --allow-open-run),
 whole, dry_run, caller (the T3, Codex or Claude session id when the environment gives one) and reason. Outcomes: applied, nothing-to-do, dry-run; wrong usage: usage (exit 2);
-refused: untested, source-not-main, profile, hooks, stopped, source-dirty, source-not-behind, other-pending, open-runs; failed: gate-error, failed, held, still-pending, t3-error. "Was this applied from a tested
+refused: untested, source-not-main, profile, hooks, stopped, source-dirty, source-not-behind, other-pending, open-runs, undo-copy; failed: gate-error, failed, held, still-pending, t3-error. "Was this applied from a tested
 commit" is `grep '"outcome": "applied"'`; applies and refusals per day are counts of that file.
 
 Tests: tests/dotfiles-apply. Environment: DOTFILES_APPLY_CHEZMOI_ARGS adds global chezmoi flags (the tests use it for a scratch source and destination).
@@ -334,10 +337,21 @@ def check_open_runs(allow_ids, argv, record):
         raise Stop("open-runs", format_open_runs_stop(blocked, argv))
 
 
+def undo_copy(*args):
+    """Run `dotfiles-undo save` for the same source and destination; None when it worked, else why not."""
+    env = dict(os.environ, DOTFILES_UNDO_CHEZMOI_ARGS=os.environ.get("DOTFILES_APPLY_CHEZMOI_ARGS", ""))
+    try:
+        code = subprocess.run(["dotfiles-undo", "save", *args], stdin=subprocess.DEVNULL, env=env).returncode
+    except OSError as error:
+        return "cannot run dotfiles-undo: %s" % error
+    return "dotfiles-undo save exited %d (above)" % code if code else None
+
+
 def always_runs(path):
-    """True for a run_after_ or run_before_ script: chezmoi lists it after every apply because it runs on every apply, so it is not a pending change."""
+    """True for a run_after_ or run_before_ script: chezmoi lists it after every apply because it runs on every apply, so it is not a pending change. The script that
+    saves a copy for dotfiles-undo is no change either: chezmoi lists it at every new commit, and this command has saved its own copy."""
     found = chezmoi("source-path", path, check=False)
-    return os.path.basename(found.stdout.strip()).startswith(("run_after_", "run_before_")) if found.returncode == 0 else False
+    return os.path.basename(found.stdout.strip()).startswith(("run_after_", "run_before_", "run_onchange_before_00_save_undo_copy")) if found.returncode == 0 else False
 
 
 def pending():
@@ -436,6 +450,10 @@ def apply(args, record, home, source, argv):
     def guard(dests):   # a workflow file already pending (the checkout was at the tested commit, or it was left pending earlier) is checked too
         if not checked and workflow_paths_from_pending(dests, home):
             check_open_runs(args.allow_open_run, argv, record)
+        problem = None if args.no_undo_copy else undo_copy("--from", here)
+        if problem:
+            raise Stop("undo-copy", "no copy of the present files could be kept for dotfiles-undo, so nothing was applied: %s\n"
+                       "To apply without a way back, run this again with --no-undo-copy." % problem)
 
     applied = apply_whole(entries, guard) if record["whole"] else apply_paths(named, entries, leave, guard)
     record["paths"] = [path.replace(home, "~", 1) if path.startswith(home + os.sep) else path for path in applied]
@@ -446,6 +464,9 @@ def apply(args, record, home, source, argv):
     left = [path for _, path in pending() if record["whole"] or path in applied]
     if left:
         raise Stop("still-pending", "still pending after the apply:\n  %s" % "\n  ".join(left))
+    problem = undo_copy("--applied")
+    if problem:
+        print("dotfiles-apply: the files were not recorded as installed, so an undo cannot say which changed since: %s" % problem)
     record["outcome"] = "applied"
     print("dotfiles-apply: applied %d path(s) from tested commit %s (%s)" % (len(applied), commit[:12], run))
     return 0
@@ -520,6 +541,7 @@ def main(argv):
                         help="a path that may stay pending in this run because a later run of this command applies it (repeatable); nothing else may")
     parser.add_argument("--allow-open-run", action="append", default=[], metavar="RUN_ID",
                         help="go ahead with a workflow-file change although this open change, merge-gate or vouch run is open (repeatable: one per run; the stop names the ids)")
+    parser.add_argument("--no-undo-copy", action="store_true", help="apply although no copy of the present files can be kept for dotfiles-undo")
     parser.add_argument("paths", nargs="*", metavar="PATH", help="destination paths to apply (default: the whole commit)")
     started = time.time()
     record = {"ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "action": "apply", "asked": None, "commit": None, "run": None,

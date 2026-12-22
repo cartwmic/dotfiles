@@ -23,6 +23,7 @@ import old_suite  # noqa: E402
 
 SCRIPT = Path(os.environ.get("DOTFILES_APPLY_SCRIPT") or ROOT / "dot_local/bin/executable_dotfiles-apply")   # a red control runs these tests against another copy (the one before the curated route)
 UPDATE = ROOT / "dot_local/bin/executable_dotfiles-update"
+UNDO = ROOT / "dot_local/bin/executable_dotfiles-undo"
 GIT = ["git", "-c", "user.name=dotfiles-apply tests", "-c", "user.email=dotfiles-apply-tests@localhost"]   # not a placeholder: the pre-push git-author-guard refuses t <t@t>
 _APPLY_CONTRACT_RAN = False
 
@@ -104,7 +105,8 @@ class DotfilesApply(unittest.TestCase):
         bin_dir = work / "bin"
         bin_dir.mkdir()
         for name, text in (("ci-main-status", GATE), ("chezmoi", CHEZMOI_SHIM),
-                           ("dotfiles-update", '#!/bin/sh\nexec python3 "%s" "$@"\n' % UPDATE)):
+                           ("dotfiles-update", '#!/bin/sh\nexec python3 "%s" "$@"\n' % UPDATE),
+                           ("dotfiles-undo", '#!/bin/sh\nexec python3 "%s" "$@"\n' % UNDO)):
             (bin_dir / name).write_text(text)
             (bin_dir / name).chmod(0o755)
         copy = shutil.copytree if old_suite.OLD else gitcopy.copytree
@@ -135,6 +137,9 @@ class DotfilesApply(unittest.TestCase):
         (author / "dot_b").write_text("one\n")
         (author / "run_onchange_after_10_mark.sh").write_text("#!/bin/sh\necho ran >> \"$HOME/script-ran\"\n# v1\n")
         (author / "run_after_20_always.sh").write_text("#!/bin/sh\n: always\n")
+        shutil.copy(ROOT / "run_onchange_before_00_save_undo_copy.sh.tmpl", author)   # pending at every new commit, and never somebody's change
+        (author / "dot_local/bin").mkdir(parents=True)
+        shutil.copy(UNDO, author / "dot_local/bin")
         subprocess.run(["git", "-C", str(author), "add", "-A"], check=True)
         subprocess.run(["git", "-C", str(author), *GIT[1:], "commit", "-qm", "init"], check=True, capture_output=True)
         subprocess.run(["git", "-C", str(author), "push", "-q", "origin", "HEAD:main"], check=True, capture_output=True)
@@ -959,6 +964,44 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
                 r = self.apply("--contains", self.base, "--allow-open-run", value)
                 self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
                 self.assertEqual((self.log()[-1]["outcome"], self.gate_calls()), ("usage", []))
+
+    # --- the way back (dotfiles-undo; its own tests are tests/dotfiles-undo) ------------------------------------------------------------------
+
+    def undo(self, *args):
+        r = subprocess.run([str(self.bin / "dotfiles-undo"), *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=self.env, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+    def test_an_apply_keeps_a_copy_first_and_an_undo_holds_the_next_apply_until_forward(self):
+        for route in ((".a",), ("--whole-commit",)):
+            with self.subTest(route=route):
+                self.setUp()
+                self.write("dot_a", "two\n")
+                change = self.commit("change")
+                self.set_green(change)
+                self.assertEqual(self.apply("--contains", change, *route).returncode, 0)
+                (self.home / ".a").write_text("mine\n")
+                self.assertIn("  ~/.a: ", self.undo())   # changed since the apply recorded it, so it is named
+                self.assertEqual(self.read(".a"), "one\n")
+                self.assertEqual(self.apply("--contains", change, *route).returncode, 1)
+                self.assertEqual((self.log()[-1]["outcome"], self.read(".a")), ("stopped", "one\n"))
+                self.undo("--forward")
+                self.assertEqual(self.read(".a"), "mine\n")
+                self.assertFalse((self.state / "stop").exists())
+                saves = [json.loads(line) for line in (self.home / ".local/state/dotfiles-undo/log.jsonl").read_text().splitlines()]
+                self.assertEqual([(row["left"], row["version"]) for row in saves if row["outcome"] == "saved"][-1], (self.base, change))
+
+    def test_no_copy_means_no_apply_unless_it_is_asked_for(self):
+        self.write("dot_a", "two\n")
+        change = self.commit("change")
+        self.set_green(change)
+        self.install("dotfiles-undo", "#!/bin/sh\nexit 1\n")
+        r = self.apply("--contains", change, ".a")
+        self.assertEqual((r.returncode, self.log()[-1]["outcome"], self.read(".a")), (1, "undo-copy", "one\n"))
+        self.assertIn("--no-undo-copy", r.stdout)
+        r = self.apply("--contains", change, ".a", "--no-undo-copy")
+        self.assertEqual((r.returncode, self.log()[-1]["outcome"], self.read(".a")), (0, "applied", "two\n"))
+        self.assertIn("not recorded as installed", r.stdout)
 
 
 if __name__ == "__main__":

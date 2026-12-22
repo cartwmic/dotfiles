@@ -227,7 +227,8 @@ and only through `dotfiles-apply --contains <merge commit> <paths>`: it asks
 the merge, moves this checkout to that commit, shows the diff, stops on any other
 pending change, and exits 1 unless nothing it applied is still pending. While the
 gate says no, wait for the main run; do not apply early (README, "Applying a
-merged change: `dotfiles-apply`"). Still ask the owner before a one-way door (force-push, history rewrite
+merged change: `dotfiles-apply`"). If a version breaks the machine, `dotfiles-undo`
+puts the last one back (README, "Going back"). Still ask the owner before a one-way door (force-push, history rewrite
 or anything else hard to undo), a purchase (hardware, subscriptions, paid
 services) or removing persistent user state: those stay reserved (playbook
 c04b6a19, 4b79e75c). On `axon-work-computer` and any other

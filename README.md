@@ -841,8 +841,32 @@ not have finished (and may be half of a change). Builders, leads, the Loop Engin
   been green, the wait on main's run is the problem to fix, not the gate.
 - The pod start script that applies at every container start does not call it yet (it lives in the homelab repository). The hook rule that refuses a bare `chezmoi apply` in an agent session is a separate change.
 
+- Before it writes anything it keeps a copy of the present files for `dotfiles-undo` (next section). If it cannot, it applies nothing and stops with outcome `undo-copy`; `--no-undo-copy` goes ahead without a way back.
+
 Tests: `tests/dotfiles-apply` (real chezmoi and git against a scratch source and HOME, and a stub gate that answers like the real one; `test_the_bad_day` is the past case),
 `tests/loop-engine-bump` and `tests/agent-kit-bump` (their apply step goes through the command).
+
+## Going back: `dotfiles-undo`
+
+When a new version of the setup breaks this machine, one command puts the last installed version back. It needs no AI and no network (personal profile only).
+
+    dotfiles-undo              # the version before the installed one
+    dotfiles-undo --forward    # the newer one again
+    dotfiles-undo --list       # the saved versions; --to VERSION goes back to a named one
+    dotfiles-undo --dry-run    # what would change
+
+- It restores every file chezmoi manages, chezmoi's own state and the files the setup scripts write, reads each one back, and says how many files it compared, changed and could not match.
+  It exits 1 and names the file if one is not back; the same command run again finishes the job, also after a crash.
+- It keeps a copy of everything it replaces in `~/.local/state/dotfiles-undo` (private to you: a copy can hold a key). A file you or a program changed since the install is
+  put back too, and named with the path of your version: a token replaced since is the old one again until you copy it back.
+- It leaves alone, and counts apart, an `authorized_keys` that differs (an old copy could take a key away) and files that are yours once they exist.
+- It holds the next `dotfiles-apply` with the stop file until you go forward or remove that file. A pod applies the newest tested version again when it restarts.
+- It does not restore programs (mise, system packages, T3), whether a service is running, `/etc`, or anything on GitHub. Open T3 runs are listed as a warning. An older version puts the
+  older agent guards back too: the output names those files.
+- `dotfiles-apply` and a whole `chezmoi apply` save a copy first; `dotfiles-update` run by hand saves none.
+- Every run is a line in `~/.local/state/dotfiles-undo/log.jsonl`. If the installed command is itself broken, run `/usr/bin/python3 ~/.local/state/dotfiles-undo/dotfiles-undo`.
+
+Tests: `tests/dotfiles-undo`. The rehearsal on two real versions of this repository is `tests/live/dotfiles_undo_rehearsal.py`.
 
 ## Renaming numbered videos (`video-rename`)
 

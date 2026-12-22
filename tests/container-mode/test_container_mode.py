@@ -23,7 +23,7 @@ import source_slice  # noqa: E402
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 from work_data import WORK_DATA  # noqa: E402
 LEAN = {"node", "python", "gh", "jq", "chezmoi", "loop-engine", "bookends-check", "policy-document", "aqua:1password/cli"}
-SCRIPTS = {"05_container_tools.sh", "06_t3_pin_log.sh", "20_apply_harness_config.sh", "47_install-gh-wrapper.sh", "64_retire_rust_lean_change_skill.sh", "65_agent_kit_install.sh", "69_retire_research_mise_install.sh", "76_git_credential_linux.sh", "77_git_identity_linux.sh"}
+SCRIPTS = {"00_save_undo_copy.sh", "05_container_tools.sh", "06_t3_pin_log.sh", "20_apply_harness_config.sh", "47_install-gh-wrapper.sh", "64_retire_rust_lean_change_skill.sh", "65_agent_kit_install.sh", "69_retire_research_mise_install.sh", "76_git_credential_linux.sh", "77_git_identity_linux.sh"}
 URL = "http://cliproxyapi.cliproxyapi.svc.cluster.local"
 KEY_FILE = "/run/secrets/cliproxy/api-key"
 LEFT_OUT = [".codex", ".config/systemd", ".config/hypr", ".config/kitty", ".config/zellij", ".config/nvim", ".local/share/instances", ".ssh", "Library",
@@ -79,11 +79,11 @@ class ContainerHome(Scratch):
         for rel in ("seat_policy.py", "seat_guard.py", "seat_stop.py", "mappers/claude.py", "mappers/cursor.py"):
             self.assertFalse((self.home / ".local/share/agent-harness/seats" / rel).exists(), rel)
 
-    def test_only_the_nine_run_scripts_stay_and_none_runs_on_every_apply(self):   # c6: plain `chezmoi verify` has no always-pending script
+    def test_only_the_ten_run_scripts_stay_and_none_runs_on_every_apply(self):   # c6: plain `chezmoi verify` has no always-pending script
         scripts = {p for p in self.managed if p[:2].isdigit() and p.endswith(".sh") and "/" not in p}
         self.assertEqual(scripts, SCRIPTS)
         for name in SCRIPTS:   # run_onchange or run_once: recorded after the first success, so `chezmoi verify` is clean after it
-            self.assertTrue(list(ROOT.glob("run_o*_after_" + name.removesuffix(".sh") + ".sh*")), name)
+            self.assertTrue(list(ROOT.glob("run_o*_" + name.removesuffix(".sh") + ".sh*")), name)
 
     def test_the_gitea_credential_helper_is_in_the_pod_beside_the_run_scripts(self):   # the pod's git finds `git credential-gitea-op` on PATH; script 76 (kept) names it
         self.assertIn(".local/bin/git-credential-gitea-op", self.managed)
@@ -94,7 +94,7 @@ class ContainerHome(Scratch):
     def test_desktop_systemd_launchd_and_unused_tool_files_are_left_out(self):
         for left in LEFT_OUT:
             self.assertFalse([p for p in self.managed if p == left or p.startswith(left + "/")], left)
-        self.assertNotIn(".local/bin/git-author-guard", self.managed)   # the pre-push author guard is personal Linux only; script 82 is not in the pod's nine
+        self.assertNotIn(".local/bin/git-author-guard", self.managed)   # the pre-push author guard is personal Linux only; script 82 is not in the pod's ten
 
     def test_session_cost_command_and_code_are_in_the_pod_but_not_its_timer(self):   # `session-cost workstreams` collects and reports by hand; the pod has no systemd
         self.assertLessEqual({".local/bin/session-cost", ".local/share/token-efficiency/session_cost.py", ".local/share/token-efficiency/workstreams.py",

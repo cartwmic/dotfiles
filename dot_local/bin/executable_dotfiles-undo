@@ -9,7 +9,7 @@
 What it restores: every file chezmoi manages here, chezmoi's own state, and the files the setup scripts write (the tables in this file name each one and
 its writer). What it does not: programs (mise, system packages, T3), whether a service is enabled or running, files under /etc, GitHub settings.
 
-`save` runs before a new version's files are written: dotfiles-apply calls it, and run_before_00_save_undo_copy.sh for a whole `chezmoi apply`. It keeps the
+`save` runs before a new version's files are written: dotfiles-apply calls it, and run_onchange_before_00_save_undo_copy.sh.tmpl for a whole `chezmoi apply`. It keeps the
 present files as the version that was installed, and does nothing when the source is at the installed version. `--applied` keeps no copy: it records that the
 files on disk are the ones the source's commit installed, which is how an undo knows what was changed since.
 
@@ -23,7 +23,7 @@ Store: ~/.local/state/dotfiles-undo (0700, files 0600; copies can hold keys): co
 dotfiles-undo this command as it was at the last save (run it with /usr/bin/python3 if the installed one is broken or gone). Saves older than 14 days are
 pruned, never the newest 10 and never a copy an undo or a forward made.
 Log: log.jsonl there, one line per run: ts, action (save, undo, forward, list, prune), outcome, exit, reason, left, restored, compared, changed, mismatched,
-paths, edited, left_alone, copy, open_runs, dry_run, caller, duration_ms. Never what is in a file.
+paths, guards (the hook files and hook settings among them), edited, left_alone, copy, open_runs, dry_run, caller, duration_ms. Never what is in a file.
 Exit 0: done, or nothing to do. 1: refused, failed, or a file is not back. 2: wrong usage. Tests: tests/dotfiles-undo.
 """
 import argparse
@@ -64,6 +64,9 @@ SKILLS = (".agents/skills", ".claude/skills", ".codex/skills", ".pi/agent/skills
 SKILL_SOURCES = (HARNESS + "/canonical/skills/", HARNESS + "/external-skills/")
 JSON_KEY = {".claude.json": "mcpServers"}   # Claude keeps live session data in this file, so only this key is saved, compared and put back
 KEYS_FILE = ".ssh/authorized_keys"
+# What limits an agent: the hooks and the settings that switch them on (Pi's hooks are its extensions). An older version puts older limits back, so a run names them.
+GUARDS = (HARNESS + "/hooks/", ".claude/settings.json", ".claude/fleet/", ".codex/hooks.json", ".codex/config.toml", ".codex/rules/", ".cursor/hooks",
+          ".gemini/config/hooks.json", ".pi/agent/settings.json", ".pi/agent/extensions/")
 CONTEXT = '{{ $k := dig "kgate" dict . }}{{ list .chezmoi.destDir .chezmoi.sourceDir .chezmoi.configFile (keys (dig "clusters" dict $k)) (keys (dig "profiles" dict $k)) | toJson }}'
 KEEP_DAYS, KEEP_NEWEST = 14, 10
 ABSENT = ["absent"]
@@ -359,7 +362,8 @@ def save(store, args, record):
         raise Stop("unfinished", "an undo or a forward did not finish; run `dotfiles-undo%s` first" % (" --forward" if state["unfinished"]["action"] == "forward" else ""))
     home, source, config, clusters, profiles = json.loads(chezmoi("execute-template", CONTEXT))
     head = run(["git", "-C", source, "rev-parse", "HEAD"], "git rev-parse").strip()
-    before = state["installed"] or {"version": args.came_from or "unknown", "subject": ""}
+    before = state["installed"] or {"version": args.came_from if args.came_from != head else None, "subject": ""}
+    before["version"] = before["version"] or "unknown"   # the first save of a source that is already at the new version
     record.update(left=before["version"], version=head)
     if before["version"] == head and not args.applied:
         record["outcome"] = "unchanged"
@@ -445,9 +449,12 @@ def go(store, args, record):
 
     def count():
         record.update(compared=len(wanted) - len(left), changed=len([rel for rel in todo if rel not in left]), paths=[shown(rel) for rel in todo if rel not in left],
-                      edited=[shown(rel) for rel in edited], left_alone={shown(rel): why for rel, why in left.items()})
+                      edited=[shown(rel) for rel in edited], left_alone={shown(rel): why for rel, why in left.items()},
+                      guards=[shown(rel) for rel in todo if rel not in left and rel.startswith(GUARDS)])
 
     count()
+    if record["guards"]:
+        print("This changes the agent guards (hooks and their settings) to that version's: " + ", ".join(record["guards"]))
     if args.dry_run:
         record["outcome"] = "dry-run"
         for rel in todo:
