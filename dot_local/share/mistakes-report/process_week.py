@@ -76,21 +76,23 @@ UPKEEP = {"bench", "prepare-rollback", "eval-bridge"}                # not check
 UNNAMED = {"triage": "watchdog-triage"}                              # an action that can leave its rule out -> the rule
 ANSWERS = {"refused", "flagged", "passed", "clean", "sorted"}
 MODES = ("off", "once", "count", "always", "")
-# actions.jsonl: the outcomes of the rows this page counts. Any other one is a row that cannot be read. Reviews were part of land; since #2122 they are an action of their own.
-LANDED = {"land/result": ("merged", "refused"), "owner-override/result": ("approved",), "land/review": ("written", "cache-miss", "reused", "ok", "refused"),
-          "land/flag": ("checked", "abstain", "ok", "refused"), "flag-ruling/review": ("confirmed-new", "duplicate", "dismissed"),
-          "review/review": ("recorded", "incomplete", "unchanged", "ok", "refused"), "review/hint": ("checked", "abstain", "ok", "refused"),
+# actions.jsonl: every row that land (before and since #2122) and the review command write under these actions. Any other row of theirs is one that cannot be read; other actions are not used here.
+STEP = ("ok", "refused")
+LANDED = {"land/load": (*STEP, "started"), "land/flag": (*STEP, "checked", "abstain"), "land/review": (*STEP, "written", "cache-miss", "reused"), "land/adjudication": STEP,
+          "land/compose": (*STEP, "tested"), "land/merge": (*STEP, "sending"), "land/cleanup": (*STEP, "deleted", "failed"), "land/land": STEP, "land/after-merge": STEP,
+          "land/result": ("merged", "refused"), "owner-override/result": ("approved",), "flag-ruling/review": ("confirmed-new", "duplicate", "dismissed"),
+          "review/load": STEP, "review/hint": (*STEP, "checked", "abstain"), "review/review": (*STEP, "recorded", "incomplete", "unchanged"), "review/finish": STEP,
           "review/result": ("reviewed", "incomplete", "refused", "failed", "cancelled")}
 HINTS = (("land/flag", "checked"), ("review/hint", "checked"))       # the rows in which the flagger answered
 
 
 # ---------- cleaning: raw rows to typed ones (pure) ----------
 
-Guard = namedtuple("Guard", "t name action model session")                          # model: agent-check wrote it, so its own log should have it too
+Guard = namedtuple("Guard", "t name kind model session")                            # kind: as in Check. model: agent-check wrote it, so its own log should have it too
 Check = namedtuple("Check", "t name action kind cost off session")                  # kind: a value of OUTCOMES, "sorted", or "mode" (a switch) and "skipped", which are not calls
 Sample = namedtuple("Sample", "t name n rate cost days unmatched errors")
 Public = namedtuple("Public", "t outcome")
-Land = namedtuple("Land", "t kind outcome run repo prs pr begin cost id round positive result")    # result: a final row, for the shared reader; else None
+Land = namedtuple("Land", "t kind outcome run repo prs pr begin cost id round positive result")    # result: a final row, for the shared reader; else ""
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,60}")
 
@@ -126,9 +128,9 @@ def rule_name(name):
 
 
 def pick_guard(r):
-    action = one_of(text(r, "action"), ("refuse", "deny", "override", "allow", "error"))
-    row = Guard(when(r["ts"]), rule_name(text(r, "rule").split(":")[0]), action, text(r, "tool") == "agent-check", text(r, "session"))
-    return None if action == "error" else row          # the guardrail itself broke: not a refusal
+    kind = {"refuse": "refused", "deny": "refused", "override": "passed", "allow": "clean", "error": ""}[text(r, "action")]
+    row = Guard(when(r["ts"]), rule_name(text(r, "rule").split(":")[0]), kind, text(r, "tool") == "agent-check", text(r, "session"))
+    return row if kind else None          # the guardrail itself broke: not a refusal
 
 
 def pick_check(r):
@@ -147,8 +149,7 @@ def pick_check(r):
 
 
 def pick_sample(r):
-    if text(r, "action") != GRADER:
-        return None
+    one_of(text(r, "action"), (GRADER,))
     n, rate = number(r, "sampled", (int,)), number(r, "upheld_rate")
     if n is None or (rate or 0) > 1 or not 0 < (1 if r.get("window_days") is None else r["window_days"]) <= 366:
         raise ValueError("sample")
@@ -162,14 +163,14 @@ def pick_public(r):
 def pick_land(r):
     """README.md, "Two machines", lists the fields a cut-down copy needs. pr says which PR was reviewed. Only the flagger's figures need cost_usd, positive, id and the flag-ruling rows."""
     action, stage, outcome = text(r, "action"), text(r, "stage"), text(r, "outcome")
-    if action not in ("land", "review", "flag-ruling") and (action, stage) != ("owner-override", "result"):
+    if action not in ("land", "review", "flag-ruling", "owner-override"):
         return None
     kind, t, run, repo, pr = "%s/%s" % (action, stage), when(r["ts"]), text(r, "run"), text(r, "repo"), number(r, "pr", (int,))
     prs = [pr] if action == "review" else r.get("prs")
     cost, flag, round_, positive = number(r, "cost_usd"), text(r, "id"), number(r, "round", (int,)), r.get("positive")
     if prs is not None and not (isinstance(prs, list) and all(type(p) is int for p in prs)):
         raise ValueError("prs")
-    if not (stage and run and repo) or outcome not in LANDED.get(kind, (outcome,)) or outcome in ("merged", "approved") and not prs:
+    if not (run and repo) or outcome not in LANDED.get(kind, ()) or outcome in ("merged", "approved", "sending") and not prs:
         raise ValueError("a row that does not say what landed")
     if kind == "review/review" and outcome in ("recorded", "incomplete") and round_ is None:
         raise ValueError("a review that does not say its round")
@@ -177,22 +178,15 @@ def pick_land(r):
         raise ValueError("a flag that does not say where")
     if type(positive) is not bool and (positive is not None or (kind, outcome) == HINTS[1]):
         raise ValueError("an answer that does not say whether it flagged")
-    result = None
+    result = ""
     if stage == "result":
         failed = text(r, "failed_stage")
-        result = {"ts": t.isoformat(), "action": action, "stage": stage, "outcome": outcome, "run": run, "change_id": text(r, "change_id"), "repo": repo, "prs": prs or [],
-                  "failed_stage": failed if failed in STAGES else "other"}
-    return Land(t, kind, outcome, run, repo, tuple(prs or ()), pr, t - timedelta(milliseconds=number(r, "duration_ms") or 0), cost or (None if action == "review" else cost), flag, round_, positive, result)        # the review command writes 0 for a call with no price
+        result = json.dumps({"ts": t.isoformat(), "action": action, "stage": stage, "outcome": outcome, "run": run, "change_id": text(r, "change_id"), "repo": repo, "prs": prs or [],
+                  "failed_stage": failed if failed in STAGES else "other"})
+    return Land(t, kind, outcome, run, repo, tuple(prs or ()), pr if stage == "review" else None, t - timedelta(milliseconds=number(r, "duration_ms") or 0), cost or (None if action == "review" else cost), flag, round_, positive, result)        # the review command writes 0 for a call with no price
 
 
 PICKS = {"land": pick_land, "guard": pick_guard, "models": pick_check, "samples": pick_sample, "public": pick_public}
-
-
-def frozen(v):
-    """A parsed value as one that can be hashed: equal rows are equal whatever the order of their keys."""
-    if isinstance(v, dict):
-        return frozenset((k, frozen(x)) for k, x in v.items())
-    return tuple(map(frozen, v)) if isinstance(v, list) else v
 
 
 # ---------- reading ----------
@@ -252,15 +246,15 @@ class Log:
     """One log on every machine it was read from. rows: each event once. A row that two machines both have is one event; equal rows on one machine are several."""
 
     def __init__(self, source, parts):
-        self.source, self.name, self.parts, self.rows = source, source[1], parts, []
-        seen = Counter()
+        self.source, self.name, self.parts = source, source[1], parts
+        found = {}
         for p in parts:
             mine = Counter()
             for key, row in zip(p.keys, p.rows):
                 mine[key] += 1
-                if mine[key] > seen[key]:
-                    self.rows.append(row)
-            seen |= mine
+                if getattr(found.get((key, mine[key])), "cost", None) is None:         # a copy can lack the price
+                    found[key, mine[key]] = row
+        self.rows = list(found.values())
 
 
 def inside(t, w):
@@ -283,8 +277,8 @@ def parse(lines, pick, part, now):
             row = pick(raw)
             if row and row[0] > now + timedelta(hours=1):
                 raise ValueError("a time that has not come yet")
-            key = raw.get("action_id") and (text(raw, "action_id"), text(raw, "rule"))
-            key = hash(key or frozen(raw))
+            # Landing rows are copied cut down, so what the page uses of one identifies it; every one has a run. The other logs are copied whole.
+            key = hash(row._replace(cost=None) if isinstance(row, Land) else (text(raw, "action_id"), text(raw, "rule")) if raw.get("action_id") else json.dumps(raw, sort_keys=True))
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
             waiting += 1
             continue
@@ -360,7 +354,7 @@ def figure(c, logs, w):
         return c
     doubts = list(dict.fromkeys(d for parts in each for p in parts for d in p.doubts(w)))
     if doubts and c["value"] in (0, "$0.00", "no PR merged"):
-        return cell(gap="nothing found, but " + "; ".join(doubts))
+        return {**c, "value": None, "gap": "nothing found, but " + "; ".join(doubts)}
     late = [min(parts, key=lambda p: p.first) for parts in each if parts]
     notes = [c["note"], "" if all(each) else "%s only" % " and ".join(p.machine for p in late),
              *("since %s, when this log starts%s" % (day(p.first), p.where) for p in late if p.first > w[0]), *doubts]
@@ -394,7 +388,7 @@ def fmt_minutes(minutes):
 
 def changes(land, review, wins):
     """The rows about changes: merges, rounds, time to merge, refusals by stage. -> [(label, definition, {week: cell})]."""
-    final = [json.dumps(r.result) for r in land.rows if r.result]
+    final = [r.result for r in land.rows if r.result]
     results = shared_reader().parse_actions_lines(final) if final else {"merged": [], "refused": []}
     first = merged_prs(results)
     merged = {k: rec["dt"] for k, rec in first.items()}
@@ -426,7 +420,7 @@ def changes(land, review, wins):
 
     def unknown(w):
         lost = len({(repo, p) for (repo, p, _), t in sent.items() if inside(t, w) and (repo, p) not in merged})
-        return "%d more PR%s may have merged, by land or by override: the merge was sent, and the log does not say that it went through" % (lost, "" if lost == 1 else "s") if lost else ""
+        return "for %d more PR%s a merge was sent, by land or by override, and no final row says that it went through" % (lost, "" if lost == 1 else "s") if lost else ""
 
     def left_out(w):
         lost = len(set().union(*(runs for k, runs in unnamed.items() if k in merged and inside(merged[k], w))))
@@ -470,8 +464,8 @@ def total_cost(costs, wins):
             mine = [r.cost for r in rows if inside(r.t, w)]
             c = spent(mine, log, w)
             total += 0 if c["gap"] else sum(x or 0 for x in mine)
-            missing += [c["gap"] or "%s: %s" % (log.name, c["note"])] if c["gap"] or c["note"] else []
-        missing = "; ".join(missing)
+            missing += [c["gap"], c["note"] and "%s: %s" % (log.name, c["note"])]
+        missing = joined(*missing)
         out[name] = cell(gap=missing) if missing and not total else cell(dollars(total), note=missing and "not all of it: " + missing)
     return out
 
@@ -511,23 +505,24 @@ def guardrails(logs, wins):
         key = (r.name, r.t, r.session)
         if not r.model:
             by_rule.setdefault(r.name, []).append(r)
-        elif r.action in ("refuse", "deny") and twins[key]:
+        elif r.kind == "refused" and twins[key]:
             twins[key] -= 1
-        elif r.action in ("refuse", "deny"):
+        elif r.kind == "refused":
             checks.setdefault(r.name, []).append(Check(r.t, r.name, "", "refused", None, False, r.session))
     for name, rows in by_rule.items():
-        add(name, [guard], lambda r, n=name: (False, False) if r.name == n and not r.model else None, [r.t for r in rows if r.action in ("refuse", "deny")],
-            passed=[r.t for r in rows if r.action == "override"] or None)
+        add(name, [guard], lambda r, n=name: (False, False) if r.name == n and not r.model else None, [r.t for r in rows if r.kind == "refused"],
+            passed=[r.t for r in rows if r.kind == "passed"] or None)
     if public.rows:
         add(PUBLIC, [public], lambda r: (False, r.outcome in ("pass", "refused")), [r.t for r in public.rows if r.outcome == "refused"],
             passed=[r.t for r in public.rows if r.outcome == "skipped"])
 
+    held = [{(r.name, r.t, r.session) for r in (*m.rows, *g.rows) if r.kind == "refused"} for m, g in zip(models.parts, guard.parts)]      # which refusals each machine has
     called = [r for r in models.rows if r.kind not in ("mode", "skipped")]
     for name, rows in checks.items():
         stop = any(r.action == "stop" for r in rows)
         mine = [r.cost for r in called if inside(r.t, this) and (r.action == "stop" if stop else r.name == name)]
         add(name, [models, guard], lambda r, n=name: (r.off, r.kind in ANSWERS) if r.name == n else None, *([r.t for r in rows if r.kind == kind] for kind in ("refused", "flagged", "passed")),
-            small=True, sorts="it sorts, it does not refuse" if any(r.kind == "sorted" for r in rows) else "", cost=spent(mine, models, this, "shared by all the reply checks" if stop else ""))
+            small=True, refusals=[[r.t for r in rows if r.kind == "refused" and (r.name, r.t, r.session) in mine] for mine in held], sorts="it sorts, it does not refuse" if any(r.kind == "sorted" for r in rows) else "", cost=spent(mine, models, this, "shared by all the reply checks" if stop else ""))
 
     asked = [r for r in land.rows if (r.kind, r.outcome) in HINTS]
     if asked:                                                          # land wrote a ruling on each flag; the review command writes the flag itself, in its hint row
@@ -544,6 +539,7 @@ def guardrails(logs, wins):
                     got[p.machine] = (key, r, p.where)
         row["right"] = row["right"] or "; ".join(sample_text(r, where) for _, r, where in {x[0]: x for x in got.values()}.values())
         row["samples"] = {m: r for m, (_, r, _) in got.items()}
+        row["catches"] += [r.t for r in samples.rows if r.name == row["name"] and r.n]                  # there was something to sample
     if samples.rows:
         add(GRADER, [samples], lambda r: (False, True), small=True, sorts="it grades, it does not refuse", cost=spent([r.cost for r in samples.rows if inside(r.t, this)], samples, this))
     count = lambda c: c["value"] if isinstance(c["value"], int) else 0  # noqa: E731
@@ -612,12 +608,12 @@ def mostly_wrong(r, samples, now):
     if missing:
         return "", missing
     for i, (p, fault) in enumerate(zip(samples.parts, faults)):
-        if fault:                                      # agent-check writes a refusal to both logs: the fuller one counts
-            n = max(sum(x.name == r["name"] and x.t >= start and (x.kind == "refused" if isinstance(x, Check) else x.action in ("refuse", "deny")) for x in log.parts[i].rows) for log in r["logs"])
+        if fault:
+            n = sum(t >= start for t in r["refusals"][i])
             if n:
                 return "", "no usable sample covers its %d refusal%s since %s: %s" % (n, "" if n == 1 else "s", day(start), fault)
             empty = ". It refused nothing%s since %s, so there was nothing to sample" % (p.where, day(start))
-    if any(s and s.n >= MIN_SAMPLE and s.rate is not None and round(s.n * s.rate) * 2 >= s.n for s in newest):
+    if any(round(s.n * s.rate) * 2 >= s.n for s in good):
         return "", "at least half of the refusals in its newest sample were right"
     return "too few of its sampled refusals were right: %s%s. %s" % ("; ".join(sample_text(s, where) for s, where in good.items()), empty, how_chosen(good)), ""
 
@@ -670,7 +666,7 @@ def clock(name, t, now):
 
 def show(c):
     if c["gap"]:
-        return '<span class="small">not measured: %s</span>' % escape(c["gap"])
+        return '<span class="small">not measured: %s</span>' % escape(joined(c["gap"], c["note"]))
     return "%s%s" % (escape(str(c["value"])), '<br><span class="small">%s</span>' % escape(c["note"]) if c["note"] else "")
 
 

@@ -234,13 +234,34 @@ class NewMergeToolTest(unittest.TestCase):
         done = [*sent(3, "l1", 7), land(at(3, 60), "result", "merged", "l1", 7)]                # one run with both; T3 was down for a while in between
         cut = [*sent(2, "l2", 8), land(at(2, 20), "result", "refused", "l2", 8, failed_stage="merge")]
         gone = sent(1, "l3", 9)                                                                # cancelled: no last row at all
-        note = "%s may have merged, by land or by override: the merge was sent, and the log does not say that it went through"
+        note = "for %s a merge was sent, by land or by override, and no final row says that it went through"
         p, _, minutes = self.rounds_and_time([*done, *cut, *gone])
         self.assertEqual((change(p, "PRs merged by land")["this"], minutes), (pw.cell(1, note=note % "2 more PRs"), "8 min"))
         self.assertEqual(change(p, "PRs merged by land")["last"], pw.cell(0))
         self.assertEqual(change(p, "Tries at landing that were refused")["this"]["value"], 1)
         p = self.rounds_and_time([*done, *cut, *gone, *new_land(0.5, "l4", 8)])[0]                # a later run merged it
         self.assertEqual(change(p, "PRs merged by land")["this"], pw.cell(2, note=note % "1 more PR"))
+
+    def test_the_note_is_true_when_github_confirmed_and_stays_when_a_row_is_cut_off(self):
+        note = "for 1 more PR a merge was sent, by land or by override, and no final row says that it went through"
+        sent = [*self.OLD, land(at(1, 5), "merge", "sending", "l1", 7), land(at(1, 6), "merge", "ok", "l1", 7, step="merge")]      # GitHub confirmed; the run ended before its last row
+        self.assertEqual(change(section({"land": sent})[0], "PRs merged by land")["this"], pw.cell(0, note=note))
+        p, html = section({"land": [*sent, '{"ts": "2026-11-1']})
+        self.assertEqual(change(p, "PRs merged by land")["this"], pw.cell(gap="nothing found, but 1 row of the landing log could not be read", note=note))
+        self.assertIn("could not be read; " + note, html)
+
+    def test_every_row_the_tools_write_is_known_and_any_other_is_skipped(self):
+        """The step rows of land (before and since #2122) and of the review command."""
+        steps = {"load": "started", "flag": "abstain", "review": "reused cache-miss", "adjudication": "", "compose": "tested", "merge": "", "cleanup": "deleted failed", "land": "", "after-merge": ""}
+        known = [land(at(1), stage, outcome, "l1", 7) for stage, more in steps.items() for outcome in ("ok", "refused", *more.split())]
+        known += [review(at(1), outcome, "v1", 7, stage=stage) for stage in ("load", "hint", "review", "finish") for outcome in ("ok", "refused")]
+        self.assertEqual(section({"land": [*self.OLD, *known]})[0]["bad"], [])
+        sent = land(at(1), "merge", "sending", "l1", 7)
+        odd = [{**sent, "prs": None}, {**sent, "prs": []}, {**sent, "outcome": "sendign"}, {**sent, "stage": "marge"}, {**sent, "stage": None}, {**sent, "action": "owner-override"},
+               review(at(1), "okay", "v1", 7), review(at(1), "ok", "v1", 7, stage="made-up")]
+        for row in odd:
+            p = section({"land": [*self.OLD, row, land(at(0.5), "load", "ok", "l2", 8)]})[0]
+            self.assertEqual((p["bad"], change(p, "PRs merged by land")["this"]["gap"]), (["the landing log: 1"], "nothing found, but 1 row of the landing log could not be read"), row)
 
     def test_a_reviewer_that_is_asked_again_is_still_one_round(self):
         """What it said is saved first, so one round gets `incomplete` and then `recorded` from the same reviewer."""
@@ -468,6 +489,42 @@ def evidence():
 
 RESTS_ON = {"guard": {"stash", "quiet"}, "models": {"quiet", "wrong"}, "samples": {"wrong"}, "public": {pw.PUBLIC}}
 CLAIMS = set().union(*RESTS_ON.values())
+
+
+class SampleTest(unittest.TestCase):
+    """What a weekly sample can and cannot say."""
+
+    def quiet_logs(self):
+        """`wrong` with no refusal in any log."""
+        logs = evidence()
+        return {**logs, "models": [r for r in logs["models"] if r["outcome"] != "refused"]}
+
+    def test_a_check_whose_sample_holds_refusals_did_not_catch_nothing(self):
+        for got, reason in ((sample(at(1), "wrong", 40, 0.9), "at least half of the refusals in its newest sample were right"),
+                            (sample(at(1), "wrong", 5, 0.9), "its newest sample holds fewer than 20 refusals"), (sample(at(20), "wrong", 40, 0.9), "it has no sample from the last 2 weeks")):
+            p = section({**self.quiet_logs(), "samples": [got]})[0]
+            self.assertEqual((proposed(p).count("wrong"), why_not(p, "wrong")), (0, reason))
+        for got in (sample(at(1), "wrong", 0, None), sample(at(30), "wrong", 40, 0.9)):                                     # nothing to grade, or too long ago
+            self.assertIn("nothing refused", dict(section({**self.quiet_logs(), "samples": [got]})[0]["proposed"])["wrong"])
+
+    def test_a_row_of_the_sample_log_that_is_no_sample_is_skipped_and_counted(self):
+        newer = {k: v for k, v in sample(at(0, -60), "wrong", 40, 0.9).items() if k != "action"}
+        p = section({**evidence(), "samples": [*evidence()["samples"], newer]})[0]
+        self.assertEqual((p["bad"], why_not(p, "wrong")), (["the weekly sample log: 1"], "1 row of the weekly sample log could not be read"))
+
+    def test_an_old_sample_does_not_stop_a_proposal(self):
+        p = section({**self.quiet_logs(), "samples": [sample(at(30), "wrong", 40, 0.9)]}, copy=evidence())[0]
+        self.assertIn("4 of 40", dict(p["proposed"])["wrong"])
+
+    def test_the_refusals_no_sample_covers_are_those_the_page_counts(self):
+        """One refusal is in both logs, one only in the small-model log and one only in the refusal log."""
+        logs = self.quiet_logs()
+        del logs["samples"]
+        logs["models"] += [check(at(3), "stop", "wrong", "refused"), check(at(4), "stop", "wrong", "refused")]
+        logs["guard"] = [*logs["guard"], *(refuse(at(d), "wrong:1", tool="agent-check") for d in (3, 2))]
+        p = section(logs, copy={**self.quiet_logs(), "samples": evidence()["samples"]})[0]
+        self.assertEqual(rail(p, "wrong")["caught"]["this"], pw.cell(3))
+        self.assertIn("no usable sample covers its 3 refusals", why_not(p, "wrong"))
 
 
 class ProposalTest(unittest.TestCase):
@@ -700,6 +757,22 @@ class TwoMachinesTest(unittest.TestCase):
         twice = [refuse(at(2), "poll")] * 2
         p, _ = section({"guard": twice}, copy={"guard": twice + twice[:1]})
         self.assertEqual(rail(p, "poll")["caught"]["this"]["value"], 3)
+
+    def test_a_landing_row_and_its_cut_down_copy_are_one_event(self):
+        old = [land(at(30), "load", "ok", "r0", 1)]
+        hint = review(at(2), "checked", "v1", 7, stage="hint", cost_usd=0.5, positive=True)
+        flag = land(at(2), "flag", "checked", "r1", 7, pr=7, cost_usd=0.25)
+        full = [*old, hint, flag, flag, land(at(1), "result", "refused", "r1", 7, failed_stage="load")]                              # two equal calls in one file are two
+        cut = [{k: v for k, v in r.items() if k not in ("reason", "model", "step") and (r["stage"] != "flag" or k not in ("pr", "cost_usd"))} for r in full]
+        for pod, copy in ((full, cut), (cut, full)):
+            p = section({"land": pod}, copy={"land": copy})[0]
+            row = rail(p, "land-flagger")
+            self.assertEqual((row["flagged"]["this"], row["cost"], change(p, "Tries at landing that were refused")["this"]), (pw.cell(1), pw.cell("$1.00"), pw.cell(1)))
+
+    def test_two_events_that_look_alike_on_two_machines_are_two(self):
+        """The public-text log has no ids and its time has no fraction: here only a field the page does not use tells the two apart."""
+        logs = [{"public": [public(at(30), "pass"), {**public(at(2), "refused"), "duration_s": n}]} for n in (1, 2)]
+        self.assertEqual(rail(section(logs[0], copy=logs[1])[0], pw.PUBLIC)["caught"]["this"], pw.cell(2))
 
     def test_one_event_in_both_files_is_one_whatever_the_order_of_its_keys(self):
         for key, rows in full_logs().items():
