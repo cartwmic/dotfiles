@@ -1389,7 +1389,12 @@ async function threadLiveState({ sqliteBin, t3Db, t3Bin }: Pick<ReturnType<typeo
                      WHERE s.thread_id = t.thread_id AND s.status = 'running')
           OR EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items i
                      WHERE i.thread_id = t.thread_id AND i.type IN ('command_execution','dynamic_tool','subagent')
-                       AND i.status IN ('pending','running','waiting')) AS bg,
+                       AND i.status IN ('pending','running','waiting'))
+          OR EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_threads w
+                     WHERE w.provider_thread_id = t.active_provider_thread_id
+                       AND json_array_length(w.payload_json, '$.pendingBackgroundTasks') > 0)
+          OR EXISTS (SELECT 1 FROM json_each(t.payload_json, '$.pullRequests') l
+                     WHERE json_type(l.value, '$.watch') = 'object') AS bg,
              EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items i
                      WHERE i.thread_id = t.thread_id AND i.type = 'link_request' AND i.status = 'waiting') AS blocked,
              EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r
