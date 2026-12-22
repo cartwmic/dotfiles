@@ -350,14 +350,27 @@ def fresh_parts(ids, n):
     return first + [ids[k::n] for k in range(n)]
 
 
-def linux_pools(specs):
-    """Deal the slowest-first list once. Each runner computes the same partition."""
-    if len(specs) != len(set(specs)) or specs.count(SHARD_DIR) != 1:
-        raise ValueError("expected unique suite names including " + SHARD_DIR)
-    for leg in (*DEDICATED, *SHARDED, *WORKFLOW_LEGS):   # leg 1 and a leg that does not exist never read these tables
+def deal(ids, held, n, split=fresh_parts):
+    """The ids that are not held, in n parts. Every listed id must be held or in exactly one part."""
+    parts = split([i for i in ids if i not in held], n)
+    if sorted([i for part in parts for i in part] + [i for i in ids if i in held]) != sorted(ids):
+        raise RuntimeError("the parts are not exactly the tests that were found")
+    return parts
+
+
+def linux_pools(specs, flagged=(), dedicated=DEDICATED, sharded=SHARDED, workflow=WORKFLOW_LEGS):
+    """Deal the slowest-first list once. Each runner computes the same partition. `flagged` are the suites given with a flag, which leg 1 runs."""
+    named = [*flagged, *specs]
+    folders = [s.partition(":")[0] for s in named]
+    twice = {s for s in named if named.count(s) > 1 or (s in folders and folders.count(s) > 1)}   # a folder whole, and again whole or in part
+    if twice:
+        raise ValueError(f"given more than once, so its tests would run twice: {', '.join(sorted(twice))}")
+    if SHARD_DIR not in specs:
+        raise ValueError("expected suite names including " + SHARD_DIR)
+    for leg in (*dedicated, *sharded, *workflow):   # leg 1 and a leg that does not exist never read these tables
         if leg not in range(2, LINUX_LEGS + 1):
             raise ValueError(f"DEDICATED, SHARDED and WORKFLOW_LEGS take legs 2 to {LINUX_LEGS}, not {leg}")
-    pools = {n: list(DEDICATED.get(n, ())) for n in range(1, LINUX_LEGS + 1)}
+    pools = {n: list(dedicated.get(n, ())) for n in range(1, LINUX_LEGS + 1)}
     pinned = {s for group in pools.values() for s in group}
     rest = [s for s in specs if s not in pinned and s != SHARD_DIR]
     # Deal the heaviest 48 ordinary suites across 9/10/11 first; leg 6 already carries
@@ -371,12 +384,13 @@ def linux_pools(specs):
         pools[target].append(spec)
     if sorted(s for group in pools.values() for s in group) != sorted(set(specs) - {SHARD_DIR}):
         raise ValueError("Linux pool assignment does not cover the suite list exactly once")
-    for d in {d for _, d, _ in SHARDED.values()}:
-        counts_of = {n for n, dd, _ in SHARDED.values() if dd == d}
-        if len(counts_of) != 1 or sorted(k for _, dd, ks in SHARDED.values() if dd == d for k in ks) != list(range(1, counts_of.pop() + 1)):
-            raise ValueError(f"the Linux legs do not run each part of {d} exactly once")
-        if d not in pinned:
-            raise ValueError(f"{d} is in SHARDED and not in DEDICATED, so another leg would run it whole as well")
+    for d in {d for _, d, _ in sharded.values()}:
+        rows = {leg: (n, ks) for leg, (n, dd, ks) in sharded.items() if dd == d}
+        counts_of = {n for n, _ in rows.values()}
+        if len(counts_of) != 1 or not all(ks for _, ks in rows.values()) or sorted(k for _, ks in rows.values() for k in ks) != list(range(1, counts_of.pop() + 1)):
+            raise ValueError(f"the Linux legs do not run each part of {d} exactly once, or one has no part")
+        if not any(d in dedicated.get(leg, ()) for leg in rows):
+            raise ValueError(f"{d} is in SHARDED, but no leg with a part of it has it in DEDICATED, so a leg would run it whole as well")
     return pools
 
 
@@ -574,6 +588,22 @@ def format_task_timings(results, wall):
     return lines
 
 
+def arg_parser():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--per-test", action="append", default=[], metavar="DIR")
+    ap.add_argument("--split", nargs=2, action="append", default=[], metavar=("N", "DIR"))
+    ap.add_argument("--shards", nargs=2, action="append", default=[], metavar=("N", "DIR"))
+    ap.add_argument("--hold", action="append", default=[], metavar="ID")
+    ap.add_argument("--hold-file", metavar="FILE")
+    ap.add_argument("--change-path", action="append", metavar="DIR", help="run every test in tests/t3-workflows alone")
+    ap.add_argument("suites", nargs="*", metavar="SUITE[:PATTERN]")
+    return ap
+
+
+def flagged_suites(args):
+    return [*args.per_test, *(spec for _, spec in args.split), *(d for _, d in args.shards)]
+
+
 def main():
     # Taken before any child starts, so no child (or nested ci-par run) inherits a shard name. Unsharded runs set none, so they pop nothing.
     pool_shard = os.environ.pop("CI_POOL_SHARD", "")
@@ -583,15 +613,12 @@ def main():
             print("FAILED (--change-shard takes exactly 1/2 or 2/2 and tests/t3-workflows, nothing else)")
             return 2
         return run_change_shard(int(argv[1][0]))
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--per-test", action="append", default=[], metavar="DIR")
-    ap.add_argument("--split", nargs=2, action="append", default=[], metavar=("N", "DIR"))
-    ap.add_argument("--shards", nargs=2, metavar=("N", "DIR"))
-    ap.add_argument("--hold", action="append", default=[], metavar="ID")
-    ap.add_argument("--hold-file", metavar="FILE")
-    ap.add_argument("--change-path", action="append", metavar="DIR", help="run every test in tests/t3-workflows alone")
-    ap.add_argument("suites", nargs="*", metavar="SUITE[:PATTERN]")
+    ap = arg_parser()
     args = ap.parse_args()
+    if len(args.shards) > 1:
+        ap.error(f"--shards takes one folder, not {len(args.shards)}: {' '.join(d for _, d in args.shards)}")
+    flagged = flagged_suites(args)
+    args.shards = args.shards[0] if args.shards else None
     args.parts = None   # with --shards: the parts to run (None: all of them); a Linux leg's SHARDED row sets it
     change = args.change_path is not None
     if change:
@@ -620,7 +647,7 @@ def main():
             ap.error(f"invalid CI_POOL_SHARD: {pool_shard}")
         leg = int(pool_shard.split("/")[0])
         try:
-            args.suites = linux_pools(args.suites)[leg]
+            args.suites = linux_pools(args.suites, flagged)[leg]
         except ValueError as exc:
             print(f"FAIL {SHARD_DIR}: {exc}")
             return 1
@@ -743,12 +770,12 @@ def _run_pool(args, change):
                     raise RuntimeError(f"--hold names tests that {d} does not hold: {[h for h in args.hold if h not in ids]}")
                 if args.parts and d == BROWSER_DIR and PAGE_LOAD_TEST not in ids:
                     raise RuntimeError(f"no test in {d} is named {PAGE_LOAD_TEST}, which runs alone on its own leg: update PAGE_LOAD_TEST in scripts/ci-par.py")
+                parts = deal(ids, args.hold, n)
             except RuntimeError as e:
                 failures.append((d, 0.0, str(e)))
             else:
                 listed = len(ids)
                 ids = [i for i in ids if i not in args.hold]
-                parts = fresh_parts(ids, n)
                 method = "with the page loads isolated" if n > 1 and PAGE_LOAD_TEST in ids else "round-robin"
                 print(f"{d}: {listed} ids, {len(args.hold)} held, the other {len(ids)} dealt {method} to {n} parts: "
                       + ", ".join(str(len(part)) for part in parts) + (f"; this leg runs {', '.join(map(str, args.parts))}" if args.parts else ""), flush=True)

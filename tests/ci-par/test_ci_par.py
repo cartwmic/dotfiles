@@ -188,6 +188,11 @@ class CiParTest(unittest.TestCase):
                 self.assertEqual(rc, 0, out)
                 self.assertEqual([line.split(": ")[1] for line in out.splitlines() if line.startswith("ids run ")], ["test_n.N.test_n"], out)
 
+    def test_a_second_shards_argument_is_refused(self):
+        r = subprocess.run([sys.executable, str(RUNNER), "--shards", "2", "good", "--shards", "2", "many"], cwd=self.root, capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("--shards takes one folder, not 2: good many", r.stderr)
+
     def test_a_folder_in_two_split_arguments_is_refused(self):
         r = subprocess.run([sys.executable, str(RUNNER), "--split", "2", "good", "--split", "3", "good:test_g*.py"], cwd=self.root, capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 2, r.stdout)
@@ -431,22 +436,42 @@ class LinuxPoolsTest(unittest.TestCase):
         mod.linux_pools(names)
         n, d, parts = mod.SHARDED[8]
         _, _, others = mod.SHARDED[3]
+        tables = {"dedicated": mod.DEDICATED, "sharded": mod.SHARDED, "workflow": mod.WORKFLOW_LEGS}
         for name, table, rows in (
-            ("browser part on group 12", mod.SHARDED, {3: (n, d, others[:-1]), 12: (n, d, others[-1:])}),
-            ("browser part on group 1", mod.SHARDED, {3: (n, d, others[:-1]), 1: (n, d, others[-1:])}),
-            ("the same part twice on one group", mod.SHARDED, {8: (n, d, (1, 1))}),
-            ("suite on group 12", mod.DEDICATED, {2: (), 12: mod.DEDICATED[2]}),
-            ("suite on group 1", mod.DEDICATED, {2: (), 1: mod.DEDICATED[2]}),
-            ("workflow half on group 12", mod.WORKFLOW_LEGS, {12: 1}),
-            ("split suite that no group owns", mod.DEDICATED, {5: ("tests/run-and-wake",)}),
-            ("part on no leg", mod.SHARDED, {8: (n, d, ())}),
-            ("part on two legs", mod.SHARDED, {8: (n, d, (1, 2))}),
-            ("legs disagree on the number of parts", mod.SHARDED, {8: (n + 1, d, parts)}),
-            ("suite on two legs", mod.DEDICATED, {4: ("tests/release-skills", "tests/shx")}),
-            ("suite that the list lacks", mod.DEDICATED, {4: ("tests/release-skills", "tests/gone")}),
+            ("browser part on group 12", "sharded", {3: (n, d, others[:-1]), 12: (n, d, others[-1:])}),
+            ("browser part on group 1", "sharded", {3: (n, d, others[:-1]), 1: (n, d, others[-1:])}),
+            ("the same part twice on one group", "sharded", {8: (n, d, (1, 1))}),
+            ("suite on group 12", "dedicated", {2: (), 12: mod.DEDICATED[2]}),
+            ("suite on group 1", "dedicated", {2: (), 1: mod.DEDICATED[2]}),
+            ("workflow half on group 12", "workflow", {12: 1}),
+            ("split suite that no group owns", "dedicated", {5: ("tests/run-and-wake",)}),
+            ("part on no leg", "sharded", {3: (n, d, others[:-1])}),
+            ("group with no part", "sharded", {8: (n, d, ()), 3: (n, d, (1, *others))}),
+            ("split suite pinned to a group with no part of it", "dedicated", {5: ("tests/run-and-wake",), 9: ("tests/agent-check",)}),
+            ("part on two legs", "sharded", {8: (n, d, (1, 2))}),
+            ("legs disagree on the number of parts", "sharded", {8: (n + 1, d, parts)}),
+            ("suite on two legs", "dedicated", {4: ("tests/release-skills", "tests/shx")}),
+            ("suite that the list lacks", "dedicated", {4: ("tests/release-skills", "tests/gone")}),
         ):
-            with self.subTest(name), mock.patch.dict(table, rows), self.assertRaises(ValueError):
-                mod.linux_pools(names)
+            with self.subTest(name), self.assertRaises(ValueError):
+                mod.linux_pools(names, **{**tables, table: {**tables[table], **rows}})
+
+    def test_a_suite_given_twice_is_refused_with_a_flag_or_without(self):
+        mod = load_runner()
+        names = [mod.SHARD_DIR, *[s for suites in mod.DEDICATED.values() for s in suites], "a", "b:test_1.py", "b:test_2.py"]
+        mod.linux_pools(names, ["c", "d"])
+        for flagged, extra in (["tests/rules"], []), (["c", "c"], []), (["b"], []), (["a:test_1.py"], []), ([], ["a"]), ([], ["b"]), ([], ["b:test_1.py"]):
+            with self.subTest(flagged=flagged, extra=extra), self.assertRaisesRegex(ValueError, "given more than once"):
+                mod.linux_pools([*names, *extra], flagged)
+
+    def test_a_split_that_loses_or_repeats_a_test_is_refused(self):
+        mod = load_runner()
+        ids = ["a", "b", "c", "d"]
+        self.assertEqual(mod.deal(ids, ["b"], 2), [["a", "d"], ["c"]])
+        for name, split in (("loses one", lambda ids, n: mod.fresh_parts(ids[:-1], n)), ("repeats one", lambda ids, n: mod.fresh_parts([*ids, ids[0]], n)),
+                            ("runs a held one in place of another", lambda ids, n: mod.fresh_parts(["b", *ids[1:]], n))):
+            with self.subTest(name), self.assertRaises(RuntimeError):
+                mod.deal(ids, ["b"], 2, split)
 
     def test_every_place_that_writes_the_number_of_legs_agrees(self):
         mod = load_runner()
@@ -465,14 +490,16 @@ class LinuxPoolsTest(unittest.TestCase):
     def test_the_package_leg_is_the_one_that_installs_and_checks_them(self):
         mod = load_runner()
         workflow = (REPO / ".github/workflows/ci.yml").read_text()
-        steps = {step.split("\n")[0]: step for step in workflow.split("- name: ")}
-        installs = next(step for step in steps.values() if "apt-get install" in step)
+        steps = workflow.split("\n  tests:\n")[1].split("\n  release-pins:\n")[0].split("\n      - ")
+        where = lambda command: next(i for i, step in enumerate(steps) if re.search(rf"^        run: (.* )?{re.escape(command)}$", step, re.M))
+        put, tests, check = (where(command) for command in ("scripts/ci-package-stand-ins.sh install", "scripts/ci-linux.sh", "scripts/ci-package-stand-ins.sh check"))
+        self.assertTrue(put < tests < check, (put, tests, check))
+        self.assertIn(f"        if: ${{{{ matrix.shard != {mod.PACKAGE_LEG} }}}}\n", steps[put])
+        self.assertIn(f"        if: ${{{{ !cancelled() && matrix.shard != {mod.PACKAGE_LEG} }}}}\n", steps[check])   # after a failed test too
+        installs = next(step for step in steps if "apt-get install" in step)
         self.assertEqual(workflow.count("apt-get install"), 1)
         self.assertIn(f"if: ${{{{ matrix.shard == {mod.PACKAGE_LEG} }}}}\n", installs)
         self.assertLessEqual({"zsh", "lsof", "rsync", "openssh-server", "bubblewrap"}, set(installs.split("apt-get install")[1].split()))
-        for mode in ("install", "check"):
-            step = next(step for step in steps.values() if f"run: scripts/ci-package-stand-ins.sh {mode}\n" in step)
-            self.assertRegex(step, rf"if: .*matrix\.shard != {mod.PACKAGE_LEG} \}}\}}\n")
         needed = re.search(rf"^\s*{mod.PACKAGE_LEG}/\*\)\s*tools=(['\"])(.*?)\1", CI_LINUX.read_text(), re.M).group(2)
         self.assertLessEqual(PACKAGE_COMMANDS, set(needed.split()))
 
@@ -483,22 +510,13 @@ class LinuxPoolsTest(unittest.TestCase):
         runlist = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(runlist)
         text = (repo / "scripts" / "ci-linux.sh").read_text(encoding="utf-8")
-        # Extract the exact positional ordinary suites passed to python3 scripts/ci-par.py (excluding SHARD_DIR and flagged special suites).
         block = re.search(r"python3 scripts/ci-par\.py(.*?)\|\| status=1", runlist.uncommented(text).replace("\\\n", " "), re.S).group(1)
         words = [w.strip("'\"") for w in block.split()]
-        ordinary, i = [], 0
-        while i < len(words):
-            w = words[i]
-            if w in ("--split", "--shards"):
-                i += 3
-            elif w in ("--per-test", "--hold", "--hold-file"):
-                i += 2
-            elif w != mod.SHARD_DIR:
-                ordinary.append(w)
-                i += 1
-            else:
-                i += 1
-        pools = mod.linux_pools([*ordinary, mod.SHARD_DIR])
+        args = mod.arg_parser().parse_args(words)
+        flagged, ordinary = mod.flagged_suites(args), [s for s in args.suites if s != mod.SHARD_DIR]
+        self.assertEqual(len(args.shards), 1)
+        self.assertCountEqual([*flagged, *args.suites], runlist.par_suites(words))
+        pools = mod.linux_pools(args.suites, flagged)
         self.assertCountEqual([s for group in pools.values() for s in group], ordinary)
         self.assertTrue(all(pools[n] for n in pools if n != 1))
         self.assertIn("tests/shx", pools[3])
@@ -677,10 +695,10 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
                 self.assertEqual(report["executed"], [[tid, "ok"] for tid in sorted(ids)])
                 self.assertEqual(self.marks.read_text().splitlines(), ids)
 
-    def leg(self, n):
+    def leg(self, n, **env):
         args = ["--per-test", "sp_pt", "--split", "2", "sp_split", "--shards", "2", "sp_shards",
                 self.mod.SHARD_DIR, "ord1", "ord2", "ord3", "ord4", *self.pinned]
-        return self._run_ci_par(args, {"CI_POOL_SHARD": f"{n}/{self.mod.LINUX_LEGS}", "LEG_TAG": str(n)})
+        return self._run_ci_par(args, {"CI_POOL_SHARD": f"{n}/{self.mod.LINUX_LEGS}", "LEG_TAG": str(n), **env})
 
     def test_matrix_runs_all_test_groups_exactly_once_including_failed_only_reruns(self):
         for n in range(1, self.mod.LINUX_LEGS + 1):
@@ -710,7 +728,7 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         return r.returncode, r.stdout + r.stderr
 
     def test_a_call_to_a_system_package_is_recorded_whatever_the_callers_path_and_fails_the_check(self):
-        """A test that ignores the failure, has its own PATH, or names the command by its full path is still recorded, with its suite and without its arguments."""
+        """A test that would skip without the command, ignores the failure, has its own PATH, or names the command by its full path is still recorded, with its suite and without its arguments."""
         self.assertEqual(self.stand_ins("install", github="")[0], 2)
         self.assertFalse((self.root / "usr").exists())
         self.assertEqual(self.stand_ins("install"), (0, ""))
@@ -719,8 +737,11 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         self.assertEqual(self.stand_ins("check"), (0, ""))
         zsh, calls = self.root / "usr/bin/zsh", self.root / "calls"
         body = f"""\
-            import subprocess, unittest
+            import shutil, subprocess, unittest
+            @unittest.skipUnless((shutil.which("zsh") or "").startswith("{self.root}"), "zsh is not installed")
             class Z(unittest.TestCase):
+                def test_ignores_the_failure(self):
+                    subprocess.run(["zsh", "-c", "secret"], capture_output=True)
                 def test_own_path(self):
                     subprocess.run(["zsh", "-c", "secret"], capture_output=True, cwd="/", env={{"PATH": "{zsh.parent}", "CI_PACKAGE_CALLS": "{calls}"}})
                 def test_full_path(self):
@@ -728,16 +749,17 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         """
         self._write_suite("ord1", "test_pkg.py", body)
         self._write_suite(self.mod.BROWSER_DIR, "test_pkg.py", body)
-        for n in (9, 3):   # an ordinary suite and a split one
-            rc, out = self.leg(n)
-            self.assertEqual(rc, 0, out)
+        for n, suite in ((9, "ord1"), (3, self.mod.BROWSER_DIR)):   # an ordinary suite and a split one
+            rc, out = self.leg(n, PATH=f"{zsh.parent}:{os.environ['PATH']}", CI_PACKAGE_CALLS=str(calls))
+            self.assertEqual(rc, 0, out)   # the tests ran and ignored the failure, so only the check below can fail the group
+            self.assertIn(f"  {suite}: 4 ran, 0 skipped", out)
         subprocess.run([zsh, "-c", "secret"], cwd="/", env={"CI_PACKAGE_CALLS": str(calls)}, capture_output=True)   # outside ci-par, as a Node test is
         rc, out = self.stand_ins("check")
         self.assertEqual(rc, 1, out)
         self.assertIn("FAIL system-packages", out)
-        self.assertRegex(out, r"(?m)^ +2 zsh called by ord1$")
-        self.assertRegex(out, rf"(?m)^ +2 zsh called by {self.mod.BROWSER_DIR}$")
-        self.assertEqual(len(calls.read_text().splitlines()), 5)
+        self.assertRegex(out, r"(?m)^ +3 zsh called by ord1$")
+        self.assertRegex(out, rf"(?m)^ +3 zsh called by {self.mod.BROWSER_DIR}$")
+        self.assertEqual(len(calls.read_text().splitlines()), 7)
         self.assertNotIn("secret", out)
 
     def test_a_page_load_test_that_is_gone_fails_both_legs_that_name_it(self):
