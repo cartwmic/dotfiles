@@ -165,8 +165,8 @@ class Hook(unittest.TestCase):
                         with self.subTest(skill=Path(name).parent.name, command=command[:80]):
                             done = self.hook.run(command)
                             self.assertEqual(done.returncode, 0, "refused: %s\n%s" % (command, done.stderr))
-        self.assertGreaterEqual(len(seen), 5, seen)  # not vacuous: the thread query, the reply, the resolve, the bot re-run, the checks
-        self.assertTrue(any("graphql" in c for c in seen) and any("replies" in c for c in seen) and any("pr comment" in c for c in seen), seen)
+        self.assertGreaterEqual(len(seen), 3, seen)  # not vacuous: the thread query, the wait fallback, and the checks (writes use pr-thread-reply)
+        self.assertTrue(any("graphql" in c for c in seen) and any("pr checks" in c for c in seen) and any("run watch" in c for c in seen), seen)
 
     def test_a_redirect_after_a_read_is_not_a_second_endpoint(self):
         for command in ("gh api repos/o/r/pulls/5 -q .title 2>/dev/null", "gh api repos/o/r/contents/a?ref=x -q .content 2>&1 | base64 -d", "gh api user > /tmp/out.json", "gh api user >/tmp/out.json 2>&1"):

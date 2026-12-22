@@ -545,7 +545,7 @@ await reject('status-failed',/gh api failed/);
         self.journey(r"""
 const owner=repo.split('/')[0];
 const comment=(id,login,body='please read')=>({id,body,user:{login}});
-data.comments=[comment(1,'someone'),comment(2,'helper[bot]'),comment(3,owner,'noted <!-- agent-comment -->')];
+data.comments=[comment(1,'someone'),comment(2,'helper[bot]'),comment(3,owner,'> [!NOTE]\n> 🤖 Agent-assisted reply for @'+owner+'\n\nnoted')];
 data.threads=['someone','helper[bot]'];
 assert.equal((await land()).outcome,'merged','only the owner can hold a merge');
 data.comments.push(comment(4,owner));
