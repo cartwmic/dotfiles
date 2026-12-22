@@ -141,7 +141,9 @@ class VouchVerifyTest(unittest.TestCase):
         (d / "REPORT.md").write_text(fx.report_for(fx.REGISTER, fx.good_verdicts()))
         report = str(d / "REPORT.md")
         reviewer = dict(name="neon", model="gemini-4-neon")
-        receipt = json.loads(subprocess.check_output(["vouch", "check", report, "--json", "--by", "author", "--reviewers", json.dumps([reviewer])], env=env))
+        env["SEAT_MODELS_PATH"] = str(d / "seat-models.json")
+        (d / "seat-models.json").write_text(json.dumps(dict(reviewers=[reviewer])))
+        receipt = json.loads(subprocess.check_output(["vouch", "check", report, "--json", "--by", "author"], env=env))
         answers = {"neon": dict(model=reviewer["model"], tries=[dict(reader="thread", reply=dict(file_sha256=receipt["sha256"], unread=[], findings=[]))])}
         subprocess.run(["vouch", "judge", report, "--submission", receipt["submission"]],
                        input=json.dumps(answers), text=True, env=env, check=True)

@@ -98,7 +98,7 @@ def verify_next(t: Typed) -> str:
 # ---- argument reading ---------------------------------------------------------------------------------------------------------------
 
 OPTIONS = {
-    "check": ("json", "sources", "scope", "root", "by", "reviewers"),
+    "check": ("json", "sources", "scope", "root", "by"),
     "judge": ("submission",),
     "add": ("by", "level", "dir"),
     "lower": ("by", "reason", "dir"),
@@ -109,7 +109,7 @@ OPTIONS = {
 ALL_OPTIONS = ("by", "level", "dir", "reason", "decision")
 BOOLEANS = ("json",)  # a flag that takes no value: `--json` is on, and the word after it is not its value
 USAGE = {
-    "check": "FILE [--sources FILE ...] [--root DIR] [--scope TEXT] [--json] [--by WRITER --reviewers JSON]   mechanical checks. --by starts a sign-off submission that every named reviewer must read",
+    "check": "FILE [--sources FILE ...] [--root DIR] [--scope TEXT] [--json] [--by WRITER]   mechanical checks. --by starts a sign-off submission that every reviewer in the seat table must read",
     "judge": "FILE --submission ID   record every reviewer's structured reply from stdin; print the review round, the findings and the reviewers that did not finish",
     "add": "FILE --by WHO --level LEVEL [--dir DIR]   record the file's exact bytes, who recorded it, when, and its level",
     "lower": "FILE LEVEL --by WHO --reason TEXT [--dir DIR]   record that the file goes out at a lighter level, with a reason; refused if a check ran and found faults",
@@ -229,10 +229,10 @@ def cmd_check(call: Call) -> int:
 
     path = os.path.abspath(_one_file("check", call.positionals))
     writer = call.values.get("by")
-    if (writer is None) != ("reviewers" not in call.values):
-        raise Usage("a sign-off submission needs both --by WRITER and --reviewers JSON")
-    reviewers = [] if writer is None else check.reviewer_list(call.values["reviewers"])
     ports = _ports(call, path)
+    seats = os.environ.get("SEAT_MODELS_PATH") or os.path.expanduser("~/.config/agent-harness/seat-models.json")
+    # Read here, never named by the caller: a page checked by hand needs every configured reviewer too.
+    reviewers = [] if writer is None else check.reviewer_list(ports.files.read(seats))
     root = Path(call.values.get("root") or Path(path).parent).absolute()
     try:
         if not Path(path).is_file():

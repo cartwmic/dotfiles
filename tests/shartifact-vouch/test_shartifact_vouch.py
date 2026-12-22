@@ -347,8 +347,10 @@ class Publisher(Base):
         source.write_text("approved")
         self.doc.write_text('input.txt:1 "approved"')
         reviewer = dict(name="neon", model="gemini-4-neon")
-        receipt = json.loads(subprocess.check_output(
-            [binary, "check", self.doc, "--json", "--by", "author", "--reviewers", json.dumps([reviewer])], env=self.env()))
+        seats = self.home / ".config/agent-harness/seat-models.json"
+        seats.parent.mkdir(parents=True, exist_ok=True)
+        seats.write_text(json.dumps(dict(reviewers=[reviewer])))
+        receipt = json.loads(subprocess.check_output([binary, "check", self.doc, "--json", "--by", "author"], env=self.env()))
         answers = {"neon": dict(model=reviewer["model"], tries=[dict(reader="thread", reply=dict(file_sha256=receipt["sha256"], unread=[], findings=[]))])}
         subprocess.run([binary, "judge", self.doc, "--submission", receipt["submission"]],
                        text=True, input=json.dumps(answers), env=self.env(), check=True)

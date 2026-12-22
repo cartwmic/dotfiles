@@ -46,8 +46,8 @@ omission that would change the reader's decision. Everything else a reviewer
 says is a note. Notes are listed and never block. Designs and plans go out as
 drafts and do not come here.
 
-1. The workflow adds `--by WRITER` and `--reviewers JSON` to the check: the name
-   and model of every reviewer in the seat table, whoever wrote the page.
+1. The workflow adds `--by WRITER` to the check. The check itself takes every
+   reviewer from the seat table, whoever wrote the page; a caller cannot choose them.
    Mechanical errors stop it before any reader starts.
 2. One fresh read-only thread per reviewer runs in parallel. Each answers both
    questions: is anything false, and is a risk, constraint or contrary evidence

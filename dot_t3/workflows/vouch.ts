@@ -125,7 +125,6 @@ workflow("vouch", {
     try {
       const { reviewers } = loadSeatModels();
       const args = ["check", file, "--json", "--by", p.writer,
-        "--reviewers", JSON.stringify(reviewers.map(({ name, model }) => ({ name, model }))),
         "--scope", JSON.stringify([p.project, p.bar, p.scope, p.instructions])];
       if (p.projectPath) args.push("--root", path.resolve(p.projectPath));
       args.push("--sources", ...sources);

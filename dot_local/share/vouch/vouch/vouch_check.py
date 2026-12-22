@@ -8,7 +8,7 @@ from decimal import Decimal
 from html.parser import HTMLParser
 from pathlib import PurePath
 
-from vouch.vouch_rules import BLOCKING, UNREADABLE, Usage, fingerprint, same_person
+from vouch.vouch_rules import BLOCKING, UNREADABLE, VouchError, fingerprint, same_person
 
 CITE = re.compile(r"(?<![\w:/.-])([~\w./@+-]+):(\d+)(?:[-–](\d+))?(?!\w)")
 QUOTE = re.compile(r'"([^"\n]+)"|“([^”\n]+)”')
@@ -266,14 +266,14 @@ def cached_sections(receipt, previous, judgments):
 
 
 def reviewer_list(text):
-    """The reviewers every submission must hear from, as [{name, model}]."""
+    """The reviewers every submission must hear from, as [{name, model}]: all of the seat table's."""
     try:
-        items = [dict(name=r["name"], model=r["model"]) for r in json.loads(text)]
+        items = [dict(name=r["name"], model=r["model"]) for r in json.loads(text)["reviewers"]]
         named = {r["name"].strip() for r in items if r["model"].strip()} - {""}
     except (ValueError, TypeError, KeyError, AttributeError):
         named = items = []
     if not items or len(named) != len(items):
-        raise Usage('--reviewers needs a JSON list of {"name", "model"}, each name once')
+        raise VouchError("The seat table needs reviewers with a name and a model, each name once. Run: seat-models check")
     return items
 
 

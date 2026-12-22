@@ -431,7 +431,10 @@ class T3WaiveAdapterAndCli(unittest.TestCase):
 
         def record_failed_review(target: Path) -> None:
             reviewer = {"name": "neon", "model": "gemini-4-neon"}
-            checked = run_cli("check", str(target), "--by", "alice", "--reviewers", json.dumps([reviewer]), "--json")
+            seats = self.root / ".config/agent-harness/seat-models.json"
+            seats.parent.mkdir(parents=True, exist_ok=True)
+            seats.write_text(json.dumps(dict(reviewers=[reviewer])))
+            checked = run_cli("check", str(target), "--by", "alice", "--json")
             self.assertEqual(checked.returncode, 0, checked.stderr + checked.stdout)
             receipt = json.loads(checked.stdout)
             replies = {"neon": {"model": reviewer["model"], "tries": [{"reader": "r-n", "reply": {"file_sha256": receipt["sha256"], "unread": [], "findings": [

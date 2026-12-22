@@ -59,8 +59,14 @@ class Base(unittest.TestCase):
     def log_rows(self):
         return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines() if line.strip()]
 
+    def seat_table(self, text):
+        path = self.tmp / ".config/agent-harness/seat-models.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
     def submit(self, f, *more, writer="alice", reviewers=REVIEWERS):
-        return json.loads(self.vouch("check", f, "--by", writer, "--reviewers", json.dumps(reviewers), "--json", *more).stdout)
+        self.seat_table(json.dumps(dict(reviewers=reviewers)))
+        return json.loads(self.vouch("check", f, "--by", writer, "--json", *more).stdout)
 
     def reviewed(self, writer="writer"):
         f = self.write("r.md")
@@ -465,22 +471,25 @@ class AddRunVerify(Base):
 
     def test_the_reviewer_list_is_whole_and_names_each_once(self):
         from vouch.vouch_check import reviewer_list
-        from vouch.vouch_rules import Usage
-        self.assertEqual(reviewer_list(json.dumps([dict(REVIEWERS[0], seat="x"), REVIEWERS[1]])), REVIEWERS[:2])
+        from vouch.vouch_rules import VouchError
+        self.assertEqual(reviewer_list(json.dumps(dict(reviewers=[dict(REVIEWERS[0], seat="x"), REVIEWERS[1]]))), REVIEWERS[:2])
         a = dict(name="a", model="one")
-        for bad in ("x", "3", "null", "{}", "[]", '["a"]', *(json.dumps(r) for r in (
+        for bad in ("x", "3", "null", "{}", "[]", *(json.dumps(dict(reviewers=r)) for r in (
+                [], ["a"], None,
                 [dict(name="a")], [dict(model="one")], [dict(a, model=" ")], [dict(a, name=" ")], [dict(a, name=1)], [dict(a, model=None)], [a, a], [a, dict(a, name=" a ")]))):
-            with self.assertRaises(Usage, msg=bad):
+            with self.assertRaises(VouchError, msg=bad):
                 reviewer_list(bad)
 
-    def test_a_submission_names_its_writer_and_reviewers(self):
+    def test_a_submission_needs_every_configured_reviewer_and_a_caller_cannot_name_fewer(self):
         f = self.write("r.md")
-        for args in (["--by", "alice"], ["--reviewers", json.dumps(REVIEWERS)],
-                     *(["--by", "alice", "--reviewers", bad] for bad in
-                       ("[]", "x", "{}", '["opus"]', '[{"name":"a"}]', '[{"name":"a","model":" "}]',
-                        json.dumps(REVIEWERS + REVIEWERS[:1])))):
-            self.assertEqual(self.vouch("check", f, *args).returncode, 2, args)
+        self.assertEqual(self.vouch("check", f, "--by", "alice").returncode, 1, "no seat table")
+        self.seat_table(json.dumps(dict(reviewers=[])))
+        self.assertEqual(self.vouch("check", f, "--by", "alice").returncode, 1, "no reviewer in the seat table")
         self.assertFalse((self.work / ".vouch/records.jsonl").exists())
+        receipt = self.submit(f)
+        self.assertEqual(self.vouch("check", f, "--by", "alice", "--reviewers", json.dumps(REVIEWERS[:1])).returncode, 2)
+        self.assertNotEqual(self.judge(f, dict(receipt, reviewers=REVIEWERS[:1])).returncode, 0, "one reviewer replied, three are configured")
+        self.assertFalse(self.signed_off(f))
         self.assertEqual(self.submit(f, writer="opus")["reviewers"], REVIEWERS, "a reviewer's seat may have written the page")
 
     def test_rounds_count_recorded_reviews_since_the_last_sign_off(self):
