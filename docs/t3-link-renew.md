@@ -62,6 +62,8 @@ Not covered by the config, on purpose: the work Mac's link (the "AM" link). Pair
 
 ## What the watchdog now alerts on
 
+Each of these is one message to the Coordinator thread, headed "this looks stuck". The owner gets a card only for a fault on main: a merge with no record, a red main, or a main that cannot be read. Failure counts and source errors are rows in `workflows.jsonl`.
+
 All three run inside the 10-minute scan (`scanCandidates` in `stewards.ts`), count once per fault, and clear when it clears. State is in `~/.local/state/agent-ops/watchdog-alerted.json`.
 
 - Plane sync: a source (`github`, `ticktick`) whose newest real attempt in `~/.local/state/agent-ops/plane-sync.jsonl` shows `consecutive_failures >= 2` (read directly; no copy), or a log

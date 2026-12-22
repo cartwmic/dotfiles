@@ -79,8 +79,7 @@ same(events().map(r => [r.outcome, r.route, r.anchor, r.notifyFailures]),
         scenario("relay-card-failed", r"""
 fs.writeFileSync(relay, config);
 process.env.RELAY_FAIL = '1';
-fs.writeFileSync(t3ListFile, 'f0e1d2c3b4a5  failed  change  change run\n');
-await runAsync(WD, {});
+await runWithMainFault();
 same(calls(commands), ['send --wait'], 'no local read before or after exit 130');
 same(receipts().map(d => [d.outcome, d.anchor, d.body]), [['not-sent', 'off', '']], 'failed receipt');
 same(events().map(r => [r.outcome, r.route, r.anchor, r.notifyFailures, r.cardNoticeFailures]),

@@ -103,19 +103,14 @@ function scanCandidates(now: number) {
   return scanSystem(now, watchdogPaths(), scanMain);
 }
 
-// A card's own missing receipt is diagnostic. Other missing receipts, failed sends
-// and even below-threshold agent-check errors rule out a timeout-only scan.
-export function onlyLedgerTimeouts(c: Candidates): boolean {
-  return c.sourceErrors >= 1 && (c.ledgerTimeouts ?? 0) === c.sourceErrors &&
-    !c.agentCheckErrors && !c.mainAlerts && !c.notifyFailures &&
-    c.readbackFailures === c.cardReadbackFailures && c.cardNoticeFailures <= c.cardReadbackFailures &&
-    candidateCountOf(c) === c.sourceErrors;
-}
-
 export function alertFingerprint(deterministic: string, details: string[], failureIds: string[] = []): string {
   const evidence = [deterministic, [...details].sort()];
   if (failureIds.length) evidence.push([...failureIds].sort());
   return createHash("sha256").update(JSON.stringify(evidence)).digest("hex");
+}
+
+export function stuckNotice(lines: string[]): string {
+  return ["Watchdog: this looks stuck. Nothing was changed; this only flags it.", ...lines.map((l) => `- ${l}`)].join("\n");
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -205,6 +200,8 @@ workflow(
           candidateCount: Schema.Number,
           details: Schema.String,
           failureIds: Schema.optionalKey(Schema.Array(Schema.String)),
+          // The stuck-work lines. A run journaled before this field had its card open for any signal, and keeps it.
+          stuck: Schema.optionalKey(Schema.Array(Schema.String)),
           // Added with the thread and steward checks; optional so a run journaled before them still replays.
           mainAlerts: Schema.optionalKey(Schema.Number),
           stalledThreads: Schema.optionalKey(Schema.Number),
@@ -237,7 +234,7 @@ workflow(
           // An incomplete approval of the watchdog itself is alerted (once), because no other workflow watches it.
           const own = watchdogApproval.reason === "approval-incomplete" ? scanOwnIncompleteApproval() : undefined;
           if (own && candidateCountOf(own) > 0) {
-            return { enabled: true, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: own.incompleteApprovals, candidateCount: candidateCountOf(own), details: own.details.join("\n") };
+            return { enabled: true, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: own.incompleteApprovals, candidateCount: candidateCountOf(own), details: own.details.join("\n"), stuck: own.stuck };
           }
           return { enabled: false, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, candidateCount: 0, details: "" };
         }
@@ -313,6 +310,7 @@ workflow(
           candidateCount,
           details: found.details.join("\n"),
           failureIds: found.failureIds ?? [],
+          stuck: found.stuck,
           quietItems: found.quietItems,
           gates: gatesTracked,
         };
@@ -409,6 +407,7 @@ workflow(
       cardNoticeFailures: check.cardNoticeFailures ?? 0,
       sourceStatus: check.sourceStatus ?? "ledger=not-read",
       details: check.details ? check.details.split("\n") : [],
+      stuck: [...(check.stuck ?? [])],
     };
     // Recheck the actual signals at the notification boundary. A stale journal total or
     // a standing (already delivered) flag must never trigger triage, an info card or its wake.
@@ -467,10 +466,24 @@ workflow(
       }),
     );
 
-    const noHardSignals = !found.mainAlerts && !found.notifyFailures &&
-      !found.sourceErrors && !found.livenessFlagged && !found.readbackFailures;
-    if (triage.ok && triage.severity === "info" && triage.action === "ack" &&
-        (noHardSignals || onlyLedgerTimeouts(found))) {
+    const coordinatorId = readThreadId().threadId;
+    let flagged = true;
+    if (found.stuck.length > 0) {
+      const flag = yield* step(
+        "flag-stuck-work",
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          const sent = yield* Effect.promise(() => deliverNotice("stuck-work", coordinatorId, stuckNotice(found.stuck)));
+          return { ok: sent.ok === true };
+        }),
+      );
+      flagged = flag.ok;
+    }
+
+    // The owner gets a card only for main: a merge with no record, a red main, or a main that cannot be read. Everything else is a log row, with the triage verdict on it.
+    // Stuck work that could not be sent still opens the card, so it is not lost.
+    const carded = found.mainAlerts > 0 || !flagged || check.stuck === undefined;
+    if (!carded) {
       yield* step(
         "log-info-stop",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
@@ -480,13 +493,14 @@ workflow(
             workflowFailures: check.workflowFailures,
             crashedRuns: check.crashedRuns,
             notifyFailures: check.notifyFailures,
-            triageSeverity: triage.severity,
-            triageAction: triage.action,
+            stuck: found.stuck.length,
+            triageOk: triage.ok,
+            ...(triage.ok ? { triageSeverity: triage.severity, triageAction: triage.action } : { triageError: triage.detail }),
           });
           return { ok: true };
         }),
       );
-      return { outcome: "info-logged", errorsLastHour: check.errorsLastHour, candidateCount: check.candidateCount, triage: "ok" };
+      return { outcome: "info-logged", errorsLastHour: check.errorsLastHour, candidateCount: check.candidateCount, triage: triage.ok ? "ok" : "failed" };
     }
 
     // Both delivery paths use the scan's evidence. Triage only supplies severity and a suggested action.
@@ -499,7 +513,6 @@ workflow(
     const watchdogOwner = { run: "watchdog-hourly", threadId: thread.threadId, threadSource: thread.source };
     // The Coordinator notice for this card goes through deliverNotice, the one notice path (Trust 2.2a, row A3). The card itself opens with notify: false, so there is one send and no second notice.
     // The notice holds the literal "watchdog-alert" and the full title. If it fails, the card title says NOT NOTIFIED, as the card did before.
-    const coordinatorId = readThreadId().threadId;
     // Journal the lookup with the notice so a resumed run cannot mistake its own card for a duplicate.
     const cardNotice = yield* step(
       "notify-coordinator-card",

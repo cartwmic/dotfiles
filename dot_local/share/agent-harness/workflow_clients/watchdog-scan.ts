@@ -35,7 +35,7 @@ export interface Candidates {
   workflowFailures: number;
   failureIds?: string[];
   crashedRuns: number;
-  // Not sent to triage and not part of the candidate count (they are already in workflowFailures): a notice that could not be delivered, or a run with no Coordinator thread to tell. The `[info]` guard never silences these.
+  // Not sent to triage and not part of the candidate count (they are already in workflowFailures): a notice that could not be delivered, or a run with no Coordinator thread to tell. Each is a line in `stuck`.
   notifyFailures: number;
   traceErrors: number;
   // Plane work-item sync: a source (github, ticktick) whose newest attempt shows `consecutive_failures >= 2`, and a log that stopped being written.
@@ -80,10 +80,18 @@ export interface Candidates {
   // Failed sends and failed read-backs of a card's own notice (kind watchdog-alert). A diagnostic on the scan row, never a candidate.
   cardNoticeFailures: number;
   details: string[];
+  // The lines that name one thing that stopped, or is about to, and that nothing else reports: a stalled thread, an orphaned subagent, a missed wake, a refused schedule, a steward that is down,
+  // a board sync that stopped, a T3 link about to expire, a notice nobody got, a thread check that cannot read T3. Each is new in this scan. The Coordinator gets them as one message.
+  stuck: string[];
 }
 
 function emptyCandidates(): Candidates {
-  return { mainAlerts: 0, sourceStatus: "ledger=not-read", livenessSources: 0, livenessItems: 0, livenessFlagged: 0, readbackFailures: 0, cardReadbackFailures: 0, cardNoticeFailures: 0, sourceErrors: 0, agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, stalledThreads: 0, threadCheckFailures: 0, threadCheckStreak: 0, orphanSubagents: 0, stewardFaults: 0, threadsInfo: "", stewardsInfo: "", quietInfo: "", quietThreads: 0, quietToJudge: 0, quietItems: [], quietLeft: [], details: [] };
+  return { mainAlerts: 0, sourceStatus: "ledger=not-read", livenessSources: 0, livenessItems: 0, livenessFlagged: 0, readbackFailures: 0, cardReadbackFailures: 0, cardNoticeFailures: 0, sourceErrors: 0, agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, stalledThreads: 0, threadCheckFailures: 0, threadCheckStreak: 0, orphanSubagents: 0, stewardFaults: 0, threadsInfo: "", stewardsInfo: "", quietInfo: "", quietThreads: 0, quietToJudge: 0, quietItems: [], quietLeft: [], details: [], stuck: [] };
+}
+
+function noteStuck(found: Candidates, ...lines: string[]): void {
+  found.details.push(...lines);
+  found.stuck.push(...lines);
 }
 
 const PLANE_SYNC_SOURCES = ["github", "ticktick"];
@@ -501,7 +509,7 @@ function scanPlaneSync(file: string, now: number, alerted: Alerted, found: Candi
     if (alerted.plane[source] !== undefined) continue;
     alerted.plane[source] = ts || "unknown";
     found.planeSyncFailures += 1;
-    found.details.push(`plane-sync ${source} failed ${streak} times in a row (outcome ${String(entry?.outcome ?? "?")}, error ${String(entry?.error_class ?? "?")}, last ${ts || "?"})`);
+    noteStuck(found, `plane-sync ${source} failed ${streak} times in a row (outcome ${String(entry?.outcome ?? "?")}, error ${String(entry?.error_class ?? "?")}, last ${ts || "?"})`);
   }
   let newest = "";
   for (let i = rows.length - 1; i >= 0 && !newest; i--) if (typeof rows[i].ts === "string" && !Number.isNaN(Date.parse(rows[i].ts as string))) newest = rows[i].ts as string;
@@ -509,7 +517,7 @@ function scanPlaneSync(file: string, now: number, alerted: Alerted, found: Candi
     if (alerted.planeStale !== newest) {
       alerted.planeStale = newest;
       found.planeSyncStale += 1;
-      found.details.push(`plane-sync log is stale: newest row ${newest} (more than 6 hours ago; is plane-sync.timer running?)`);
+      noteStuck(found, `plane-sync log is stale: newest row ${newest} (more than 6 hours ago; is plane-sync.timer running?)`);
     }
   } else {
     alerted.planeStale = "";
@@ -532,7 +540,7 @@ async function scanLinkExpiry(p: ReturnType<typeof watchdogPaths>, now: number, 
     alerted.link[row.environmentId] = row.expiresAt;
     found.linksExpiring += 1;
     const days = ((at - now) / 86_400_000).toFixed(1);
-    found.details.push(`T3 link "${String(row.label ?? row.environmentId)}" (${row.environmentId}) expires ${row.expiresAt} (${days} days left)`);
+    noteStuck(found, `T3 link "${String(row.label ?? row.environmentId)}" (${row.environmentId}) expires ${row.expiresAt} (${days} days left)`);
   }
   for (const env of Object.keys(alerted.link)) if (live[env] !== alerted.link[env]) delete alerted.link[env];
 }
@@ -595,7 +603,7 @@ function scanMissedWakes(now: number, alerted: Alerted, found: Candidates): void
     if (alerted.wake[name] === key) continue;
     alerted.wake[name] = key;
     found.missedWakes += 1;
-    found.details.push(`missed wake: ${name} has not logged since ${lastAt === undefined ? "the watchdog first saw it (no row yet)" : key} (expected every ${period.everyMs ? Math.round(period.everyMs / 60_000) + " minutes" : "day"})`);
+    noteStuck(found, `missed wake: ${name} has not logged since ${lastAt === undefined ? "the watchdog first saw it (no row yet)" : key} (expected every ${period.everyMs ? Math.round(period.everyMs / 60_000) + " minutes" : "day"})`);
   }
 }
 
@@ -606,7 +614,7 @@ function scanIncompleteApprovals(raw: string, host: string, entries: string[], a
     if (alerted.approval[name] !== undefined) continue;
     alerted.approval[name] = "incomplete";
     found.incompleteApprovals += 1;
-    found.details.push(`approval incomplete: ${name} is enabled on ${host} but has no approved_by or approved_at (YYYY-MM-DD) in schedule-approvals.yaml, so it will not run`);
+    noteStuck(found, `approval incomplete: ${name} is enabled on ${host} but has no approved_by or approved_at (YYYY-MM-DD) in schedule-approvals.yaml, so it will not run`);
   }
 }
 
@@ -753,7 +761,7 @@ async function scanThreads(dbPath: string, sqliteBin: string, alerted: Alerted, 
     if (alerted.threads.unavailable === undefined) {
       alerted.threads.unavailable = detail;
       found.threadCheckFailures += 1;
-      found.details.push(detail);
+      noteStuck(found, detail);
     }
     return `unavailable: ${why}`;
   };
@@ -775,7 +783,7 @@ async function scanThreads(dbPath: string, sqliteBin: string, alerted: Alerted, 
     alerted.threadFailStreak = 0; found.threadCheckStreak = 0; // every query above succeeded: a good read ends the streak
     found.stalledThreads += stalledFresh.length;
     found.orphanSubagents += orphanFresh.length;
-    found.details.push(...stalledFresh, ...orphanFresh);
+    noteStuck(found, ...stalledFresh, ...orphanFresh);
     return `ok: ${Number(active.active ?? 0)} active non-workflow runs, oldest silent ${Number(active.oldest_min ?? 0)} min; ${stalled.length} stalled, ${orphans.length} orphaned, ${stale.length} stale (child idle) (limit ${mins} min)`;
   } catch (err) {
     return unavailable(String((err as Error).message ?? err).split("\n")[0].slice(0, 160));
@@ -797,7 +805,7 @@ async function scanStewards(opBin: string, kubectlBin: string, registerPath: str
     if (alerted.stewards.cluster === undefined) {
       alerted.stewards.cluster = detail;
       found.stewardFaults += 1;
-      found.details.push(detail);
+      noteStuck(found, detail);
     }
     return `unreadable: ${why}; ${lines.join("; ")}`;
   };
@@ -842,12 +850,12 @@ async function scanStewards(opBin: string, kubectlBin: string, registerPath: str
       if (alerted.stewards.cluster !== undefined) current.set("cluster", alerted.stewards.cluster);
       const fresh = raiseFaults(alerted.stewards, current);
       found.stewardFaults += fresh.length;
-      found.details.push(...fresh);
+      noteStuck(found, ...fresh);
       return cluster(`kubectl failed for ${unreadNames.join(", ")}`, lines);
     }
     const fresh = raiseFaults(alerted.stewards, current); // `cluster` is not in `current`, so a good read clears it
     found.stewardFaults += fresh.length;
-    found.details.push(...fresh);
+    noteStuck(found, ...fresh);
     return lines.join("; ");
   } catch (err) {
     return cluster(String((err as Error).message ?? err).split("\n")[0].slice(0, 120), unknownLines);
@@ -1271,7 +1279,7 @@ function ledgerItems(rows: unknown[], prior: Record<string, string>, holds: Reco
     if (typeof row !== "object" || row === null) return;
     const w = row as Record<string, unknown>;
     if (str(w.closed_at) || str(w.hidden_at) || str(w.status).toLowerCase() === "done") return;
-    const owner = [w.pane, w.conversation].map(stripT3Prefix).filter(Boolean);
+    const owner = [...new Set([w.pane, w.conversation].map(stripT3Prefix).filter(Boolean))];
     const name = str(w.name);
     const id = `ledger:${name || `row-${index + 1}`}`;
     const parkedAt = Date.parse(str(w.parked_at));
@@ -1372,8 +1380,27 @@ async function ledgerWorkstreamsSource(ledgerBin: string): Promise<{ rows?: unkn
 }
 
 
-// Reads `thread show` for one task: live when it has an active run, background tasks, a blocked thread wait or a pending request. A thread that is gone (the CLI says "is no longer available", as the scratch probe showed) is "missing", which counts toward the flag.
-async function threadLiveState(t3Bin: string, id: string): Promise<"live" | "idle" | "missing" | "timeout"> {
+// Reads T3's database read-only, because `thread show` failed or timed out in many scans and a thread that cannot be read is never flagged. Falls back to `thread show` only when sqlite3 or the database is absent: live when it has an active run, background tasks, a blocked thread wait or a pending request. A thread that is gone (the CLI says "is no longer available", as the scratch probe showed) is "missing", which counts toward the flag.
+async function threadLiveState({ sqliteBin, t3Db, t3Bin }: Pick<ReturnType<typeof watchdogPaths>, "sqliteBin" | "t3Db" | "t3Bin">, id: string): Promise<"live" | "idle" | "missing" | "timeout"> {
+  const bin = findOnPath(sqliteBin);
+  if (bin && fs.existsSync(t3Db)) {
+    const [row] = await sqliteRows(bin, t3Db, `
+      SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents s
+                     WHERE s.thread_id = t.thread_id AND s.status = 'running')
+          OR EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items i
+                     WHERE i.thread_id = t.thread_id AND i.type IN ('command_execution','dynamic_tool','subagent')
+                       AND i.status IN ('pending','running','waiting')) AS bg,
+             EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items i
+                     WHERE i.thread_id = t.thread_id AND i.type = 'link_request' AND i.status = 'waiting') AS blocked,
+             EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r
+                     WHERE r.thread_id = t.thread_id AND ${OPEN_RUN_SQL}) AS active_run,
+             EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests q
+                     WHERE q.thread_id = t.thread_id AND q.status = 'pending') AS pending_req
+      FROM orchestration_v2_projection_threads t
+      WHERE t.thread_id = ${sqlQuote(id)} AND t.deleted_at IS NULL;`);
+    if (!row) return "missing";
+    return row.bg || row.blocked || row.active_run || row.pending_req ? "live" : "idle";
+  }
   const run = await runCommandResult(t3Bin, ["thread", "show", "--messages", "1", "--json", id], { timeout: LEDGER_TIMEOUT_MS });
   if (run.timedOut) return "timeout";
   let parsed: unknown = null;
@@ -1452,7 +1479,7 @@ async function ledgerLiveness(items: LedgerItem[], held: Set<string>, p: ReturnT
     for (const task of item.owner) {
       if (live) break;
       try {
-        const state = await threadLiveState(p.t3Bin, task);
+        const state = await threadLiveState(p, task);
         if (state === "timeout") {
           ledgerTimeouts++;
           readFailed = true;
@@ -1678,7 +1705,7 @@ function anchoredRunner(t3Bin: string, dest: string, attempt: number, readAnchor
 }
 
 // The Watchdog notice kinds whose direct send may be confirmed after a 130 exit. The shared steward reply (coordinator-reply) is not listed and keeps its exit handling unchanged.
-const WATCHDOG_KINDS = new Set(["watchdog-alert", "liveness", "quiet", "main-escalation", "open-items"]);
+const WATCHDOG_KINDS = new Set(["watchdog-alert", "stuck-work", "liveness", "quiet", "main-escalation", "open-items"]);
 
 // Every send is saved (a failed one at once, counted once by sweepDeliveries). `extra.items` names the flags or items the notice is about.
 async function deliverNotice(kind: string, dest: string, text: string, attempt = 1, extra: { items?: string[] } = {}): Promise<SendResult> {
@@ -1978,7 +2005,10 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
         (row) => typeof row.outcome === "string" && isWorkflowFailureOutcome(row.outcome) && !own(row),
         (row) => {
           // Count a lost notice only when its workflow failure survives the same two-hour suppression.
-          if (row.outcome === "notify-thread-failed" || (row.stage === "ask-owner" && row.outcome === "notify-failed")) found.notifyFailures++;
+          if (row.outcome === "notify-thread-failed" || (row.stage === "ask-owner" && row.outcome === "notify-failed")) {
+            found.notifyFailures++;
+            found.stuck.push(`a notice was not delivered, so a run may be waiting unseen: ${row.workflow ?? "?"} run ${row.run ?? "?"} (${row.outcome})`);
+          }
           return `${row.workflow ?? "?"} ${row.stage ? row.stage + " " : ""}${row.outcome}`;
         },
         { alerted, prefix: "failure", repeatKey: failureKey },
@@ -2159,4 +2189,4 @@ async function runTriage(c: Candidates): Promise<{ ok: boolean; severity: string
 }
 
 export function noticeCuts(): number { return scanNoticeCuts; }
-export { candidateCountOf, scanCandidates, scanThreadsProof, judgeQuiet, quietSteps, quietStepOf, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, trackGatesNow, scanOwnIncompleteApproval, summarizeCandidates, runTriage };
+export { candidateCountOf, threadLiveState, scanCandidates, scanThreadsProof, judgeQuiet, quietSteps, quietStepOf, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, trackGatesNow, scanOwnIncompleteApproval, summarizeCandidates, runTriage };
