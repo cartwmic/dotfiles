@@ -808,6 +808,8 @@ if a[:2] == ["get", "nodes"]:   # the cluster's nodes (FAKE_NODES: a space-separ
     sys.exit(0)
 if a[0] == "delete":
     sys.exit(fake_delete(fake, a[1:]))
+if a[:2] == ["get", "pods"] and os.environ.get("FAKE_LIST_EACH"):
+    time.advance(float(os.environ["FAKE_LIST_EACH"]))   # every look at the waiting pods takes that long on the test's virtual clock
 if a[:2] == ["get", "pods"] and os.environ.get("FAKE_PODS_FAIL"):
     sys.stderr.write("Error from server: etcdserver: request timed out\n"); sys.exit(1)
 if a[:2] == ["get", "pods"] and os.environ.get("FAKE_PODS") and os.path.exists(os.environ["FAKE_PODS"]):   # the kgate pods the cluster holds: a file the test writes (and empties when room appears)
@@ -816,7 +818,7 @@ if a[:2] == ["get", "pods"] or a[:2] == ["get", "secrets"]:
     print(json.dumps({"items": []})); sys.exit(0)
 if a[:2] == ["create", "-f"]:
     manifest = json.load(sys.stdin)
-    log({"manifest": manifest})
+    log({"manifest": manifest, "at": time.time()})
     if os.environ.get("FAKE_QUOTA_CPU"):
         # A namespace ResourceQuota of requests.cpu=FAKE_QUOTA_CPU. The file <fake>/quota-full holds the cpu other jobs use of it (none when the file is not there).
         # Like the API server, the List is made item by item: the Secrets that come first go in, then the pod is refused when it does not fit, and a Secret that is
@@ -1046,6 +1048,17 @@ PLAIN_LAUNCH = ("import importlib.machinery, importlib.util, sys\n"
                 "K = importlib.util.module_from_spec(importlib.util.spec_from_loader('kg', loader))\n"
                 "loader.exec_module(K)\n"
                 "sys.exit(K.main(sys.argv[2:]))\n")
+# The client that is stopped at the worst moment: SIGTERM arrives the instant it has shown the line that holds KT_STOP_AT, before it does anything else.
+STOP_LAUNCH = PLAIN_LAUNCH.replace("sys.exit(", """import os, signal
+show, shown = K.Job.emit, b""
+def emit(self, data):
+    global shown
+    show(self, data)
+    before, shown = shown, shown + data
+    if os.environ["KT_STOP_AT"].encode() in shown and os.environ["KT_STOP_AT"].encode() not in before:
+        os.kill(os.getpid(), signal.SIGTERM)
+K.Job.emit = emit
+sys.exit(""")
 
 
 def stub_launcher(tmp, name, text):
@@ -1290,6 +1303,7 @@ class Black(unittest.TestCase):
         self.assertEqual(done.returncode, 69, done.stdout)
         self.assertFalse(marker.exists())
         self.assertRegex(done.stdout, r"tool version differs: tool=sh expected=99.99.99 found=\"sh version 1.2.3\"")
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("kgate: NEVER RAN (neither a pass nor a fail): tool version differs: tool=sh "), done.stdout)
 
     def test_right_tool_version_passes(self):
         self.profile(tools='sh = { version = "1.2.3", cmd = "echo sh version 1.2.3" }\nmissing = "1.0.0"')
@@ -1597,28 +1611,36 @@ class Black(unittest.TestCase):
 
     UNTIL_THE_TEST_IS_OVER = 'while [ -e "$KGATE_OUT" ]; do sleep 0.1; done'   # ends by itself when the test's folder is deleted, so nothing is left behind
 
-    def stopped_after(self, line, *command, env=None):
-        """Start a client, stop it once it has printed `line`, and return all it printed."""
-        proc = self.kgate_popen("--", "sh", "-c", *command, env=env)
+    def stopped_at(self, line, command, env=None):
+        """The output of a client that is stopped the instant it has shown `line` of what the pod prints. The last line must not depend on what the client had still to do then."""
+        self.launcher = lambda: stub_launcher(self.tmp, "stop_launch.py", STOP_LAUNCH)
+        proc = self.kgate_popen("--", "sh", "-c", command, env={"KT_STOP_AT": line, **(env or {})})
         self.addCleanup(lambda: (proc.poll() is None and os.killpg(proc.pid, 9), proc.wait(), proc.stdout.close()))
-        seen = ""
-        for text in proc.stdout:
-            seen += text
-            if line in text:
-                break
-        proc.send_signal(signal.SIGTERM)
-        seen += proc.stdout.read()
+        seen = proc.stdout.read()
         self.assertEqual(proc.wait(timeout=30), 143, seen)
+        self.assertIn(line, seen)
         return seen
 
     def test_a_stop_before_the_start_line_arrived_does_not_say_never_ran(self):
-        seen = self.stopped_after("command is up", "echo command is up; " + self.UNTIL_THE_TEST_IS_OVER, env={"FAKE_LOSE_START": "1"})
+        seen = self.stopped_at("command is up", "echo command is up; " + self.UNTIL_THE_TEST_IS_OVER, env={"FAKE_LOSE_START": "1"})
         self.assertNotIn("]: running", seen, "this test must lose the start line")
         self.assertEqual(seen.splitlines()[-1], "kgate: DID NOT FINISH (neither a pass nor a fail): interrupted (SIGTERM)")
 
-    def test_a_stop_after_the_command_ended_does_not_say_it_did_not_finish(self):
-        seen = self.stopped_after("]: end ", "{ %s; } & exit 0" % self.UNTIL_THE_TEST_IS_OVER)   # the process left behind keeps the client reading after the end line
+    def test_a_stop_at_the_end_line_says_there_is_no_result(self):
+        seen = self.stopped_at("]: end ", "exit 0")
         self.assertEqual(seen.splitlines()[-1], "kgate: NO RESULT (neither a pass nor a fail): interrupted (SIGTERM)")
+
+    def test_a_stop_at_the_line_that_refuses_the_command_says_never_ran(self):
+        marker = self.tmp / "cmd-ran"
+        seen = self.stopped_at("]: hash MISMATCH", "touch %s" % marker, env={"FAKE_TAMPER": str(self.repo / "tracked.txt")})
+        self.assertFalse(marker.exists())
+        self.assertEqual(seen.splitlines()[-1], "kgate: NEVER RAN (neither a pass nor a fail): interrupted (SIGTERM)")
+
+    def test_a_command_that_ended_without_its_start_line_is_not_called_a_lost_pod(self):
+        done = self.kgate("--", "sh", "-c", "exit 3", env={"FAKE_LOSE_START": "1"})
+        self.assertEqual(done.returncode, 69, done.stdout)
+        self.assertEqual(done.stdout.splitlines()[-1], "kgate: NO RESULT (neither a pass nor a fail): CMD ended, but its start line did not arrive whole; its exit code is not trusted")
+        self.assertNotIn("lost the pod", done.stdout)
 
     @pruned
     def test_an_evicted_pod_that_is_already_gone_is_read_from_the_kubelets_event(self):
@@ -3036,7 +3058,6 @@ class KubectlProfile(unittest.TestCase):
             with self.assertRaises(K.Unavailable, msg=bad):
                 K.parse_profile(bad)
 
-    @pruned
     def test_the_real_retry_loop_backs_off_5_10_20_40_60_60_and_never_past_the_deadline(self):
         """Drives Job.start_pod with a fake clock and a cluster that refuses six creates: the sleeps are the loop's own."""
         import argparse
@@ -6800,29 +6821,38 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
         self.assertNotIn("queued", done.stdout)
         self.assertEqual((self.created(), rec["ran"], rec["cleanup"], self.secrets()), (0, False, True, []))
 
+    def markers(self, *lines):
+        m = K.Markers("kgate-1-1")
+        m.feed("".join("kgate[kgate-1-1]: %s\n" % line for line in lines).encode())
+        return m
+
     def test_the_last_line_says_how_far_the_command_got(self):
-        self.assertEqual(K.verdict(False, False, "quota not available\nsecond line"), "NEVER RAN (neither a pass nor a fail): quota not available")
-        self.assertEqual(K.verdict(True, False, "evicted: x"), "DID NOT FINISH (neither a pass nor a fail): evicted: x")
-        self.assertEqual(K.verdict(True, True, "interrupted (SIGTERM)"), "NO RESULT (neither a pass nor a fail): interrupted (SIGTERM)")
+        silent, refused = self.markers(), self.markers("start 1 node=a cpus=1", "hash MISMATCH expected=a found=b")
+        running, ended = self.markers("hash ok a", "running 1"), self.markers("hash ok a", "running 1", "end 2 exit 0")
+        cut_off = self.markers()
+        cut_off.feed(b"kgate[kgate-1-1]: hash MISM")   # the line that would refuse it did not arrive whole
+        for execs, words in (([], "NEVER RAN"), ([refused], "NEVER RAN"), ([refused, refused], "NEVER RAN"),
+                             ([silent], "DID NOT FINISH"), ([cut_off], "DID NOT FINISH"), ([running], "DID NOT FINISH"),
+                             ([running, refused], "DID NOT FINISH"), ([silent, refused], "DID NOT FINISH"),   # the rerun was refused; the first pod may have run it
+                             ([ended], "NO RESULT"), ([self.markers("end 2 exit 0")], "NO RESULT")):
+            with self.subTest([m.seen for m in execs]):
+                self.assertEqual(K.progress(execs), words)
 
-    def test_a_stop_while_the_end_line_is_being_shown_already_counts_as_ended(self):
-        import argparse
-        job = K.Job.__new__(K.Job)
-        job.id = job.pod = "kgate-1-1"
-        job.cmd_started = job.cmd_ended = False
-        job.job_container = lambda: []
-        job.cluster = argparse.Namespace(exec_script=lambda _: "", popen=lambda _, stdin, stdout: subprocess.Popen(
-            ["sh", "-c", "echo 'kgate[kgate-1-1]: end exit=0'"], stdin=stdin, stdout=stdout))
-        shown = []
-
-        def stop(chunk):
-            shown.append(chunk)
-            raise KeyboardInterrupt
-        job.emit = stop
-        with self.assertRaises(KeyboardInterrupt):
-            job.execute(b"")
-        self.assertIn(b"]: end", b"".join(shown))
-        self.assertTrue(job.cmd_ended)
+    def test_an_exit_code_counts_only_when_the_start_the_end_and_the_transport_agree(self):
+        whole = ("hash ok a", "running 1", "end 2 exit 3")
+        self.assertEqual(K.result(self.markers(*whole), 3, False), (3, None))
+        self.assertEqual(K.result(self.markers(*whole), 255, True), (3, None), "a stream kgate cut itself")
+        for lines, transport, kind, words in ((whole, 255, K.Unavailable, "kubectl exited 255 but CMD reported 3; not trusted"),
+                                              (("hash ok a", "running 1"), 255, K.Lost, "lost the pod before CMD finished"),
+                                              ((), 255, K.Lost, "lost the pod before CMD finished"),
+                                              (("hash ok a", "end 2 exit 3"), 3, K.Unavailable, "its start line did not arrive whole"),
+                                              (("hash ok a", "running 1", "end 2 ex"), 3, K.Unavailable, "its end line did not arrive whole"),
+                                              (("hash MISMATCH expected=a found=b",), 70, K.Unavailable, "tree hash differs: expected=a found=b (CMD not run)")):
+            with self.subTest(lines):
+                code, failure = K.result(self.markers(*lines), transport, False)
+                self.assertIsNone(code)
+                self.assertIs(type(failure), kind)
+                self.assertIn(words, str(failure))
 
     def test_only_the_pods_own_word_counts_as_a_command_that_was_not_started(self):
         no_shell = 'exec: "sh": executable file not found in $PATH'
@@ -6838,12 +6868,14 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
 
     def test_the_first_job_in_the_queue_asks_the_quota_again_within_10_seconds(self):
         self.delays = (K.QUOTA_FIRST_DELAY, K.QUOTA_MAX_DELAY)   # the real ones, on the test's clock
-        for slow_delete in ("0", "4"):   # taking out the Secrets of the refused try is part of the 10 seconds
-            with self.subTest(slow_delete):
-                before = self.refused_creates()
-                done = self.kgate("--wait", "100", "--cpu", "4", "--", "true", env={**self.full(used=12), "FAKE_DELETE_EACH": slow_delete})
+        for delete, look in (("0", "0"), ("4", "1.5")):   # taking out the Secrets of the refused try, and the look at the waiting pods before the next, are part of the 10 seconds
+            with self.subTest(delete=delete, look=look):
+                before = len(self.calls())
+                done = self.kgate("--wait", "100", "--cpu", "4", "--", "true", env={**self.full(used=12), "FAKE_DELETE_EACH": delete, "FAKE_LIST_EACH": look})
                 self.assertEqual(done.returncode, 69, done.stdout)
-                self.assertGreaterEqual(self.refused_creates() - before, 10, "asked at 0, 5, 15, 25 ... 95 seconds")
+                asked = [c["at"] for c in self.calls()[before:] if "manifest" in c]
+                self.assertGreaterEqual(len(asked), 10)
+                self.assertLessEqual(max(b - a for a, b in zip(asked, asked[1:])), 10, asked)
 
     def test_a_job_waits_three_hours_by_default(self):
         self.assertEqual(K.parse_args(["--", "true"]).wait, 3 * 3600)
