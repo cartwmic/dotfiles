@@ -1,5 +1,5 @@
 """What the installed Claude Code lists to the model under each personal seat file: the only bundled skill is workflow-authoring, on the seats that have the Workflow tool, and the four roles
-have every tool that a run with no denials has, Artifact included.
+have every tool that a run with no denials has, Artifact included, except Advisor on the three roles whose T3 instance turns it off.
 
 .chezmoitemplates/fleet_seat keeps Claude Code's bundled skills on (with disableBundledSkills true the Workflow tool carries its whole 20K-char
 authoring reference in every request) and turns every bundled skill but workflow-authoring off by name, because skillOverrides has no wildcard.
@@ -22,7 +22,7 @@ import unittest
 from pathlib import Path
 
 from test_fizzy_grove_binary import find_binary
-from test_t3_hub import EVERY_TOOL_SEATS, UNUSED_TOOLS, denies_unused, fleet_env, seats_for
+from test_t3_hub import EVERY_TOOL_SEATS, FIXTURE, UNUSED_TOOLS, LinuxSettingsTest, denies_unused, fleet_env, run_script, seats_for
 
 # A login that exists nowhere, and the name T3 gives its sessions. Claude Code offers Artifact only to a session with both that also reaches Anthropic's own
 # address; an API key, a plain `claude -p` or another base URL never gets it.
@@ -95,9 +95,10 @@ def certificate(folder):
     return cert, context
 
 
-def first_request(binary, settings, login=False):
+def first_request(binary, settings, login=False, extra_env=None):
     """The model request with the most tools (the main one, not a title or quota call) from one `claude -p` under settings (a file or JSON text).
-    With login it runs as a T3 session with the fake login, and the stand-in answers as api.anthropic.com."""
+    With login it runs as a T3 session with the fake login and an advisor model switched on (Claude Code 2.1.355 offers the fake login no Advisor without both; a real login gets it), and the stand-in answers as
+    api.anthropic.com. extra_env is what the role's T3 instance adds to the environment."""
     StandIn.bodies = []
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StandIn)
     threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
@@ -109,8 +110,9 @@ def first_request(binary, settings, login=False):
                 (Path(home) / ".claude").mkdir()
                 (Path(home) / ".claude/.credentials.json").write_text(json.dumps(FAKE_LOGIN))
                 (Path(home) / ".claude.json").write_text(json.dumps(FAKE_ACCOUNT))
+                (Path(home) / ".claude/settings.json").write_text('{"advisorModel": "claude-fable-5-2"}')
                 cert, StandIn.tls = certificate(home)
-                env.update(CLAUDE_CODE_ENTRYPOINT="t3-code", HTTPS_PROXY=url, NODE_EXTRA_CA_CERTS=cert)
+                env.update(CLAUDE_CODE_ENTRYPOINT="t3-code", HTTPS_PROXY=url, NODE_EXTRA_CA_CERTS=cert, CLAUDE_CODE_ENABLE_DEPRECATED_ADVISOR="1", **(extra_env or {}))
             else:
                 env.update(ANTHROPIC_BASE_URL=url, ANTHROPIC_API_KEY="x", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
             subprocess.run([str(binary), "-p", "--model", "claude-haiku-5-5", "--settings", str(settings)], input="hi", env=env, capture_output=True, text=True, timeout=120, cwd=home)
@@ -152,14 +154,19 @@ class BundledSkillsBinaryTest(unittest.TestCase):
         # one tool sent whole and one only named: a denial of either must show, or the comparison below proves nothing
         denied = offered_tools(first_request(binary, '{"permissions": {"deny": ["Artifact", "WebFetch"]}}', login=True))
         self.assertEqual(everything - denied, {"Artifact", "WebFetch"})
+        self.assertIn("advisor", everything, "Claude Code %s offers no Advisor to a run with an advisor model, so this test cannot tell which role lost it" % binary)
+        script, _ = LinuxSettingsTest().render()
+        instances = json.loads(run_script(script, FIXTURE))["providerInstances"]
         env = fleet_env("personal")
         try:
             for seat in sorted(EVERY_TOOL_SEATS):
                 with self.subTest(seat):
                     seat_file = env.home / ("seat-%s.json" % seat)
                     seat_file.write_text(env.render("dot_claude/fleet/seat-%s.json.tmpl" % seat))
-                    offered = offered_tools(first_request(binary, seat_file, login=True))
-                    self.assertEqual(sorted(everything - offered), [], "the %s role lost these tools" % seat)
+                    instance = instances["coordinator" if seat == "coordinator" else "seat-" + seat]
+                    offered = offered_tools(first_request(binary, seat_file, login=True, extra_env={e["name"]: e["value"] for e in instance["environment"]}))
+                    # Advisor stays off for the lead and reviewer (the owner's choice) and for the computer role (for now); any other missing tool fails
+                    self.assertEqual(sorted(everything - offered), [] if seat == "coordinator" else ["advisor"], "the %s role lost other tools than expected" % seat)
         finally:
             env.close()
 

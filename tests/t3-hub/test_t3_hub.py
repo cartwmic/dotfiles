@@ -1649,7 +1649,6 @@ class FleetFilesTest(unittest.TestCase):
     def render(self, env, source):
         return json.loads(env.render("dot_claude/fleet/%s.tmpl" % source))
 
-    @pruned
     def test_every_seat_file_denies_its_tools_trims_skills_and_keeps_only_its_list(self):
         for profile in ("personal", "axon-work-computer"):
             env = fleet_env(profile)
