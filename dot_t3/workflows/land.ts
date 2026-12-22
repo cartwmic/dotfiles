@@ -1,6 +1,5 @@
 // Manual T3 workflow. Every mutation is in a journaled step.
 // It checks that the review is complete for the exact head. It never judges what the reviewers said.
-import * as fs from "node:fs";
 import * as path from "node:path";
 import * as timers from "node:timers/promises";
 import { appendAction } from "../../.local/share/agent-harness/change/actionlog.ts";
@@ -10,7 +9,7 @@ import { fitsQuestion, leftOpen, markQuestion, misfits, openReasons, withMark } 
 import { loadSeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
-import { field, landIo, readRecord, sha, stateDir, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
+import { actionLines, field, landIo, readRecord, sha, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import type { Loaded, Pin } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
 
@@ -291,10 +290,6 @@ export function mergeStatusFromLines(lines: string[], runId: string): MergeLooku
   return corrupt ? { status: "unknown", detail: "corrupt-action-log-line" } : { status: "unmerged" };
 }
 
-function actionLines(): string[] {
-  return fs.readFileSync(path.join(stateDir(), "actions.jsonl"), "utf8").split("\n");
-}
-
 // This run and every other one started for any of these PRs. The launcher logs each start, so a run T3
 // cancelled or failed counts too.
 export function attemptsFrom(lines: string[], repo: string, prs: number[], runId: string): number {
@@ -312,9 +307,7 @@ function mergeStatusForRun(runId: string | undefined): MergeLookup {
   try {
     lines = actionLines();
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code || "unknown";
-    if (code === "ENOENT") return { status: "unmerged" };
-    return { status: "unknown", detail: "read-error:" + code };
+    return { status: "unknown", detail: "read-error:" + ((err as NodeJS.ErrnoException)?.code || "unknown") };
   }
   return mergeStatusFromLines(lines, runId);
 }
@@ -475,13 +468,16 @@ workflow("land", {
       });
     }
     yield* attempt("tell-main", "after-merge", async () => {
-      const records = override ? [] : pins.map((item: Pin) => readRecord(p.repo, item.pr)!);
+      // An override needs no review, but the owner still hears what a review found.
+      const records = pins.flatMap((item: Pin) => readRecord(p.repo, item.pr) ?? []);
       const declined = leftOpen(records, "declined");
       const later = leftOpen(records, "follow-up");
+      const unmarked = leftOpen(records);
       const sent = await sendToThread(ownerRun, await io.evidence("main"), [
-        "Merged " + pins.map((item: Pin) => item.title + " " + link(item)).join(", ") + (override ? " without a review, by the owner's override." : "."),
+        "Merged " + pins.map((item: Pin) => item.title + " " + link(item)).join(", ") + (override ? (records.length ? "" : " without a review") + ", by the owner's override." : "."),
         ...(declined.length ? ["Findings left as they are:", ...declined] : []),
         ...(later.length ? ["Findings for a follow-up:", ...later] : []),
+        ...(unmarked.length ? ["Findings nobody marked:", ...unmarked] : []),
       ].join("\n"));
       if (!sent.ok) throw Error("Main was not told: " + sent.detail);
     });

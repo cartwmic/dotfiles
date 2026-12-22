@@ -46,8 +46,12 @@ undeclared exceptions.
 
 ## Review
 
-Run `change review 42` from the checkout after the tests pass and before
-`land`, on the same machine as `land`. The PR must not be a draft. It
+First the builder checks the diff against each approved line and fixes
+what does not hold. Then the lead does the same. Nothing records or blocks
+on these two checks.
+
+After that, and after the tests pass, run `change review 42` from the
+checkout, on the same machine as `land`. The PR must not be a draft. It
 starts the `review` workflow for that exact head.
 
 1. A small model first looks for lines the change may break, and
@@ -58,10 +62,17 @@ starts the `review` workflow for that exact head.
    in a fresh plan-mode thread. Each answers what would break for a user,
    what could be deleted, what it checked for every line, exclusion and
    numbered design principle, and whether the work fits what the owner
-   approved. A reviewer that skips a key is asked once more. A key it skips
-   again becomes a finding. The model that ran comes from T3's own record.
+   approved. A reviewer that skips a key is asked once more, in the
+   same form, and both answers count. If it skips a key again, it has not
+   finished: its findings are kept, the notice names the reviewer and the
+   keys, and `change review` runs it again. This checks only that there is
+   a row for the key, never what the row says. The model that ran comes
+   from T3's own record.
 3. The answers go in `coordinator/reviews/<owner>-<repo>-<pr>.json` in the
-   state directory. The end notice says how many findings are left to mark.
+   state directory. An answer counts only for the head and approved text it
+   was asked about. If the record no longer has that round, the answer is
+   dropped, and the log and the notice say so. The end notice says how many
+   findings are left to mark.
 
 `change settle 42` lists the findings. Mark each one with
 `change settle 42 <finding-id> fixed`, or with `declined "<reason>"` or
@@ -82,9 +93,10 @@ fix is rechecked.
 After a fix, run `change review 42` again. Reviewers that finished an
 earlier round under the same approved text read only the diff since then
 and the findings marked fixed. A reviewer that has never finished reads
-everything. If the only new thing is a clean merge of main, no reviewer is
-asked: the round is completed with their earlier answers and an
-`unchanged` row is logged. A merge with a resolved conflict is reviewed.
+everything. If nothing changed since a reviewer last finished, as after a
+clean merge of main, that reviewer is not asked: its earlier answer
+completes the round and an `unchanged` row is logged. A merge with a
+resolved conflict is reviewed.
 
 The review is complete when the last round is for the PR's head and its
 approved text, every configured reviewer finished it, every finding is
@@ -129,7 +141,9 @@ no finding.
    or to In Progress when a PR body has a `Remaining: <what is left>` line.
    Send Main one message that names the declined and follow-up findings,
    the ones a reviewer called serious first and marked as serious. Log
-   each declined serious finding as one `serious-declined` row.
+   each declined serious finding as one `serious-declined` row. After an
+   override, the message also names findings nobody marked. It says there
+   was no review only when the PR has no review record.
    A failure here is logged and never changes the merge result.
 
 If a run ends without a merge, one notice goes to the thread that started

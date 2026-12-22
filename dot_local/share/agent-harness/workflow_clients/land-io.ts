@@ -13,8 +13,14 @@ export type Pin = { pr: number; head: string; title: string; body: string };
 export type Loaded = Pin & { intent: RecordFile; bar: "personal" | "shared"; fork: string };
 type Tolerated = "protection" | "workflows" | "conflict";
 
-export function stateDir(): string {
+function stateDir(): string {
   return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "coordinator");
+}
+
+// The change action log. No file yet means no lines.
+export function actionLines(): string[] {
+  const file = path.join(stateDir(), "actions.jsonl");
+  return fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n") : [];
 }
 
 function recordFile(repo: string, pr: number): string {

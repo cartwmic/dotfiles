@@ -64,7 +64,9 @@ if args[0] == "api":
     if args[1] == "--paginate":
         if args[-1] == "graphql":
             nodes = [{"isResolved": False, "comments": {"nodes": [{"databaseId": n, "createdAt": "", "body": "why?", "author": {"login": login}}]}}
-                     for n, login in enumerate(data.get("threads", []))]
+                     for n, login in enumerate(data.get("threads", []) + (data.get("integrationThreads", []) if "pr=9" in args else []))]
+            if data["fault"] == "threads-unreadable":
+                emit({"data": {"repository": None}})
             emit({"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": nodes, "pageInfo": {"hasNextPage": False}}}}}})
         # "late" is a comment that arrives while the checks run.
         if "/issues/" in args[-1] and (data["fault"] != "late" or data.get("reads")):

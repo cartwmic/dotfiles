@@ -9,9 +9,10 @@ export type Mark = { mark: Marking; reason: string; at: string; round: number; c
 export type Finding = {
   id: string; round: number; reviewer: string; key: string; where: string; breaks: string; serious: boolean;
 };
+// `skipped` holds the keys it gave no row for, also after it was asked again. With any, it has not finished.
 export type Reviewed = {
   name: string; model: string; executedModel: string; kind: "full" | "fixes" | "unchanged";
-  covered: string[]; fits: boolean; fitsReason: string;
+  covered: string[]; skipped: string[]; fits: boolean; fitsReason: string;
 };
 export type Round = { head: string; fork: string; intent: string; run: string; reviewers: Reviewed[] };
 export type ReviewRecord = {
@@ -31,7 +32,13 @@ export function lineKeys(intent: Intent, principles: string): string[] {
 }
 
 export function finished(round: Round, seat: Seat): Reviewed | undefined {
-  return round.reviewers.find(item => item.name === seat.name && item.model === seat.model);
+  return round.reviewers.find(item => item.name === seat.name && item.model === seat.model && !item.skipped.length);
+}
+
+// The round an answer was asked for. Undefined when the record no longer has it for that head and approved text.
+export function askedRound(record: ReviewRecord | null, number: number, at: { head: string; intent: string }): Round | undefined {
+  const round = record?.rounds[number - 1];
+  return round?.head === at.head && round.intent === at.intent ? round : undefined;
 }
 
 // Fixes marked since round `from` and before round `to`.
@@ -58,15 +65,20 @@ export function assignment(record: ReviewRecord, seat: Seat): { since?: Round; b
   return { since, before: since && finished(since, seat), fixed: fixesBetween(record, index + 1, count) };
 }
 
+// A reviewer can answer a round more than once. New findings and a "does not fit" add up, and a later
+// answer never undoes a finished one.
 export function addReview(record: ReviewRecord, number: number, result: Reviewed, found: Omit<Finding, "id" | "round" | "reviewer">[]): ReviewRecord {
   const round = record.rounds[number - 1];
-  if (finished(round, result)) return record;
-  const start = record.findings.filter(item => item.round === number && item.reviewer === result.name).length;
+  const before = round.reviewers.find(item => item.name === result.name);
+  const unfit = [before, result].filter(item => item && !item.fits).map(item => item!.fitsReason);
+  const entry = { ...(finished(round, result) ?? result), ...(unfit.length ? { fits: false, fitsReason: [...new Set(unfit)].join(" ") } : {}) };
+  const mine = record.findings.filter(item => item.round === number && item.reviewer === result.name);
+  const added = found.filter(item => !mine.some(old => old.key === item.key && old.where === item.where && old.breaks === item.breaks));
   return {
     ...record,
-    rounds: record.rounds.with(number - 1, { ...round, reviewers: [...round.reviewers.filter(item => item.name !== result.name), result] }),
-    findings: [...record.findings, ...found.map((item, i) => ({
-      id: [number, result.name, start + i + 1].join("-"), round: number, reviewer: result.name, ...item,
+    rounds: record.rounds.with(number - 1, { ...round, reviewers: [...round.reviewers.filter(item => item !== before), entry] }),
+    findings: [...record.findings, ...added.map((item, i) => ({
+      id: [number, result.name, mine.length + i + 1].join("-"), round: number, reviewer: result.name, ...item,
     }))],
   };
 }
@@ -92,7 +104,10 @@ export function openReasons(record: ReviewRecord | null, head: string, intent: s
   const reasons: string[] = [];
   if (last.head !== head) reasons.push("the last review is for " + last.head.slice(0, 9) + ", not " + head.slice(0, 9));
   if (last.intent !== intent) reasons.push("the last review is for an earlier approved text");
-  for (const seat of reviewers) if (!finished(last, seat)) reasons.push(seat.name + " has not finished");
+  for (const seat of reviewers) if (!finished(last, seat)) {
+    const skipped = last.reviewers.find(item => item.name === seat.name)?.skipped ?? [];
+    reasons.push(seat.name + " has not finished" + (skipped.length ? " and skipped " + skipped.join(", ") : ""));
+  }
   for (const { id } of record.findings) {
     const mark = record.marks[id];
     if (!mark) reasons.push(id + " is not marked");
@@ -127,16 +142,16 @@ export function fitsQuestion(record: ReviewRecord) {
     "Approve only if this is still the work you want.");
 }
 
-// The findings the lead gave this mark, with the reason.
-export function withMark({ pr, findings, marks }: ReviewRecord, mark: Marking) {
-  return findings.filter(({ id }) => marks[id]?.mark === mark).map(finding => ({ ...finding, pr, reason: marks[finding.id].reason }));
+// The findings the lead gave this mark, with the reason. Without a mark, the ones nobody marked.
+export function withMark({ pr, findings, marks }: ReviewRecord, mark?: Marking) {
+  return findings.filter(({ id }) => marks[id]?.mark === mark).map(finding => ({ ...finding, pr, reason: marks[finding.id]?.reason }));
 }
 
 // What the owner reads after the merge, serious findings first.
-export function leftOpen(records: ReviewRecord[], mark: Marking): string[] {
+export function leftOpen(records: ReviewRecord[], mark?: Marking): string[] {
   return records.flatMap(record => withMark(record, mark))
     .toSorted((a, b) => Number(b.serious) - Number(a.serious))
-    .map(({ pr, serious, breaks, reason }) => "#" + pr + (serious ? " (serious)" : "") + ": " + breaks + " (" + reason + ")");
+    .map(({ pr, serious, breaks, reason }) => "#" + pr + (serious ? " (serious)" : "") + ": " + breaks + (reason ? " (" + reason + ")" : ""));
 }
 
 // Antigravity reports the selected effort as a suffix on Gemini model IDs.

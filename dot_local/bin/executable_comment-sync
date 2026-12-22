@@ -555,7 +555,7 @@ def check_all(directory, budget):
 
 
 def log(args, started, outcome, seen, unread, error):
-    log_record({"command": args.command, "target": target_key(args), "outcome": outcome, "seen": seen, "unread": unread,
+    log_record({"command": args.command, "target": target_key(args), "from": getattr(args, "login", None), "outcome": outcome, "seen": seen, "unread": unread,
                 "duration_ms": round((time.monotonic() - started) * 1000), "error": error, **LOG_IDS})
 
 

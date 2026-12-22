@@ -170,7 +170,8 @@ function main() {
   if (command === "brief") {
     console.log([...record.lines, "Exclusions", ...record.exclusions, record.design,
       "Run git diff --check and run-and-wake -- kgate -- scripts/test-changed.",
-      "Then run change review <pr>. Mark every finding with change settle <pr> <finding-id> fixed|declined|follow-up, and run change review <pr> again after a fix.",
+      "Builder: check your diff against each approved line above and fix what does not hold. Then the lead does the same.",
+      "Only then run change review <pr>. Mark every finding with change settle <pr> <finding-id> fixed|declined|follow-up, and run change review <pr> again after a fix.",
       "land merges when the review is complete, the owner's comments are answered and the tests pass on the exact combined commit.",
       "Include these lines in the PR body and replace the builder placeholder with your model ID. Add a line 'Remaining: <what is left>' if the Plane item is not finished by this PR.",
       record.plane, "Builder: <model>"].join("\n"));
