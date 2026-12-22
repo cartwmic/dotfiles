@@ -292,7 +292,7 @@ class FleetSourcesPure(unittest.TestCase):
         "retry-next-scan",
         # A check or a steward could not do its job, or a gate is not watched as it should be.
         "unavailable", "judge-error", "precheck-failed", "precheck-unavailable", "config-failed", "turn-failed", "thread-reuse-failed",
-        "incomplete", "deliver-failed", "ack-failed", "threads-file-corrupt", "gate-movers-missing", "gates-untracked",
+        "incomplete", "report-failed", "deliver-failed", "ack-failed", "threads-file-corrupt", "gate-movers-missing", "gates-untracked",
         "gates-table-missing", "gate-duplicate", "gate-track-miss",
     }
 
@@ -303,7 +303,7 @@ class FleetSourcesPure(unittest.TestCase):
                    clients / "watchdog-scan.ts": {"appendWorkflowLog": 1, "log": 0},
                    clients / "stalled-items.ts": {"openRow": 2, "log": 1, "row": 0}, clients / "ask-owner.ts": {"row": 0}}
         # These write under a workflow name of their own, or only define the writer.
-        others = {flows / name for name in ("coordinator-clear.ts", "decision.ts", "land.ts", "vouch.ts")} | {clients / "scheduled-runtime.ts"}
+        others = {flows / name for name in ("coordinator-clear.ts", "decision.ts", "land.ts", "review.ts", "vouch.ts")} | {clients / "scheduled-runtime.ts"}
         calls = re.compile(r"\b(?:appendWorkflowLog|appendWorkflowRow|safeWorkflowRow|makeAskOwner)\(")
         found = {path for folder in (flows, clients) for path in folder.glob("*.ts") if calls.search(path.read_text(encoding="utf-8"))}
         self.assertEqual(found, set(writers) | others, "a file that writes workflow rows is new or gone: add it here")

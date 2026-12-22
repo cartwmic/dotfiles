@@ -222,6 +222,32 @@ class T(unittest.TestCase):
         self.assertFalse((STATE / "standing" / "runs").exists())
 
     # ---- the ledger ----
+    def test_a_damaged_ledger_is_refused_with_the_reason_and_left_as_it_is(self):
+        header = {"window_end": "2030-01-02T00:00:00.000Z", "run_id": "7", "settled_at": "2030-01-03T00:00:00.000Z"}
+        row = {c: f"a {c}" for c in standing.LEDGER_COLUMNS}
+        self.assertEqual(standing.read_ledger(), ({}, []), "no ledger is an empty one")
+        standing.write_ledger(header, [row])
+        self.assertEqual(standing.read_ledger(), (header, [row]))
+        path = STATE / "standing" / "open.tsv"
+        good = path.read_text()
+        head, columns, line = good.splitlines(True)
+        for what, damaged, why in (
+                ("empty", "", "is not a ledger"),
+                ("no first line", columns + line, "is not a ledger"),
+                ("first line alone", head, "is not a ledger"),
+                ("no line of column names", head + line, "is not a ledger"),
+                ("a column renamed", good.replace("\tlast_sent\t", "\tlast_senX\t"), "is not a ledger"),
+                ("a column left out", good.replace("\tpending\t", "\t"), "is not a ledger"),
+                ("a window time that is not one", good.replace(header["window_end"], "x"), "a window time must read"),
+                ("a row with a cell too few", good.replace("\ta evidence\t", "\t"), "line 3: 18 columns, want 19"),
+                ("a row with a cell too many", good.replace("\ta evidence\t", "\ta evidence\tmore\t"), "line 3: 20 columns, want 19")):
+            with self.subTest(what):
+                self.assertNotEqual(damaged, good)
+                path.write_text(damaged)
+                with self.assertRaisesRegex(standing.Refused, why):
+                    standing.read_ledger()
+                self.assertEqual(path.read_text(), damaged)
+
     def test_a_restated_ask_folds_only_on_the_exact_target_text(self):
         w = self.w
         w.cycle(0, new=[("the nightly export job", None)])
