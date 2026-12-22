@@ -1346,7 +1346,7 @@ def denies_unused(seat, profile):
 
 
 # What the scout seat file denies on top of the four tools above: the tools that write files or start or change work (restated from .chezmoitemplates/fleet_seat). Bash stays: searching runs through it.
-SCOUT_DENY = ["Edit", "Write", "NotebookEdit", "EnterWorktree", "ExitWorktree", "CronCreate", "CronDelete", "SendMessage", "TaskStop", "DesignSync", "mcp__t3-code"]
+SCOUT_DENY = ["Edit", "Write", "NotebookEdit", "EnterWorktree", "ExitWorktree", "CronCreate", "CronDelete", "SendMessage", "TaskStop", "DesignSync"]
 # What the work profile's coordinator file denies on top of the four tools above.
 COORDINATOR_DENY = ["AskUserQuestion", "Edit", "Write"]
 # What no coordinator file may deny, on either profile.
@@ -1655,9 +1655,9 @@ class FleetFilesTest(unittest.TestCase):
             try:
                 for seat, keep in seats_for(profile).items():
                     f = self.render(env, "seat-%s.json" % seat)
-                    # the builder seat also carries its Stop hook (tests/stop-running-jobs) and the lead seat its turn-end Stop hook (tests/lead-turn-end); the coordinator seat carries its auto-compact window
+                    # the builder seat also carries its Stop hook (tests/stop-running-jobs); the lead's turn-end Stop hook is in the global settings, not here (tests/lead-turn-end); the coordinator seat carries its auto-compact window
                     # every seat file also names its seat in env (COORDINATOR_SEAT)
-                    self.assertEqual(set(f), {"permissions", "syncClaudeAiSkills", "disableBundledSkills", "skillOverrides", "env"} | ({"hooks"} if seat in ("builder", "computer") else set()) | ({"advisorModel"} if seat == "builder" else set()) | ({"model", "modelSettings"} if seat == "scout" else set())
+                    self.assertEqual(set(f), {"permissions", "syncClaudeAiSkills", "disableBundledSkills", "skillOverrides", "env"} | ({"hooks"} if seat in ("builder", "computer", "scout") else set()) | ({"advisorModel"} if seat == "builder" else set()) | ({"model", "modelSettings"} if seat == "scout" else set())
                                      | ({"claudeMdExcludes"} if seat in WORKER_SEATS else set())
                                      | ({"autoCompactWindow"} if seat == "coordinator" else set()), (profile, seat))
                     if seat == "coordinator":

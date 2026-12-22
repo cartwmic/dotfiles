@@ -8,7 +8,7 @@ import { gateSendsOn, processOpenItems } from "../../.local/share/agent-harness/
 import { scheduleApprovalNow, approvalSkipDetail, stewardHostname, readWatchdogEnv as watchdogEnvFile, isEnvSwitchOff as watchdogCheckOff } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
 import { LOG_PATH, appendWorkflowLog, checkPath, runCommandResult } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
 import type { Candidates } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
-import { candidateCountOf, readJsonlRows, scanCandidates as scanSystem, scanThreadsProof as scanProof, judgeQuiet, quietSteps, quietStepOf, watchdogNow, watchdogPaths as resolvePaths, deliverNotice, pendingAsks, trackGatesNow, scanOwnIncompleteApproval, summarizeCandidates, runTriage, runText, noticeCuts } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
+import { candidateCountOf, dropUntold, noteTold, readJsonlRows, scanCandidates as scanSystem, scanThreadsProof as scanProof, judgeQuiet, quietSteps, quietStepOf, watchdogNow, watchdogPaths as resolvePaths, deliverNotice, pendingAsks, trackGatesNow, scanOwnIncompleteApproval, summarizeCandidates, runTriage, runText, noticeCuts } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
 
 const { workflow, step, every } = T3;
 const SCAN_DETAIL_MAX = 4000;
@@ -103,8 +103,6 @@ function scanCandidates(now: number) {
   return scanSystem(now, watchdogPaths(), scanMain);
 }
 
-// A card's own missing receipt is diagnostic. Other missing receipts, failed sends
-// and even below-threshold agent-check errors rule out a timeout-only scan.
 export function onlyLedgerTimeouts(c: Candidates): boolean {
   return c.sourceErrors >= 1 && (c.ledgerTimeouts ?? 0) === c.sourceErrors &&
     !c.agentCheckErrors && !c.mainAlerts && !c.notifyFailures &&
@@ -116,6 +114,21 @@ export function alertFingerprint(deterministic: string, details: string[], failu
   const evidence = [deterministic, [...details].sort()];
   if (failureIds.length) evidence.push([...failureIds].sort());
   return createHash("sha256").update(JSON.stringify(evidence)).digest("hex");
+}
+
+export function stuckNotice(lines: string[]): string {
+  return ["Watchdog: this looks stuck. Nothing was changed; this only flags it.", ...lines.map((l) => `- ${l}`)].join("\n");
+}
+
+// As many whole lines as fit a card title, and how many were left out.
+export function firstLines(lines: string[], room = 160): string {
+  let text = "";
+  for (const [i, line] of lines.entries()) {
+    const next = text === "" ? line.slice(0, room) : `${text}; ${line}`;
+    if (next.length > room) return `${text}; and ${lines.length - i} more`;
+    text = next;
+  }
+  return text;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -205,6 +218,12 @@ workflow(
           candidateCount: Schema.Number,
           details: Schema.String,
           failureIds: Schema.optionalKey(Schema.Array(Schema.String)),
+          // The stuck-work lines. A run journaled before this field keeps the rule it started with (see oldRunCard).
+          stuck: Schema.optionalKey(Schema.Array(Schema.String)),
+          lostNotices: Schema.optionalKey(Schema.Array(Schema.String)),
+          carriedOver: Schema.optionalKey(Schema.Number),
+          // Set when the scan came from scanOwnIncompleteApproval.
+          ownApproval: Schema.optionalKey(Schema.Boolean),
           // Added with the thread and steward checks; optional so a run journaled before them still replays.
           mainAlerts: Schema.optionalKey(Schema.Number),
           stalledThreads: Schema.optionalKey(Schema.Number),
@@ -216,6 +235,7 @@ workflow(
           proof: Schema.optionalKey(Schema.Boolean),
           // Hard signals are optional so a run journaled before them still replays.
           sourceErrors: Schema.optionalKey(Schema.Number),
+          ongoingSourceErrors: Schema.optionalKey(Schema.Number),
           ledgerTimeouts: Schema.optionalKey(Schema.Number),
           livenessSources: Schema.optionalKey(Schema.Number),
           sourceStatus: Schema.optionalKey(Schema.String),
@@ -235,9 +255,9 @@ workflow(
         if (!watchdogApproval.ok) {
           appendWorkflowLog("watchdog-hourly", "skipped-disabled", approvalSkipDetail(watchdogApproval.reason, stewardHostname()));
           // An incomplete approval of the watchdog itself is alerted (once), because no other workflow watches it.
-          const own = watchdogApproval.reason === "approval-incomplete" ? scanOwnIncompleteApproval() : undefined;
+          const own = watchdogApproval.reason === "approval-incomplete" ? yield* Effect.promise(() => scanOwnIncompleteApproval()) : undefined;
           if (own && candidateCountOf(own) > 0) {
-            return { enabled: true, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: own.incompleteApprovals, candidateCount: candidateCountOf(own), details: own.details.join("\n") };
+            return { enabled: true, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: own.incompleteApprovals, candidateCount: candidateCountOf(own), readbackFailures: own.readbackFailures, details: own.details.join("\n"), mainAlerts: own.mainAlerts, stuck: own.stuck, lostNotices: own.lostNotices, carriedOver: own.carriedOver ?? 0, ownApproval: true };
           }
           return { enabled: false, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, candidateCount: 0, details: "" };
         }
@@ -255,6 +275,7 @@ workflow(
         const measures = {
           mainAlerts: found.mainAlerts,
           sourceErrors: found.sourceErrors,
+          ongoingSourceErrors: found.ongoingSourceErrors ?? 0,
           ledgerTimeouts: found.ledgerTimeouts ?? 0,
           livenessSources: found.livenessSources,
           livenessItems: found.livenessItems,
@@ -264,6 +285,7 @@ workflow(
           cardReadbackFailures: found.cardReadbackFailures,
           cardNoticeFailures: found.cardNoticeFailures,
           noticeCut: noticeCuts(),
+          carriedOver: found.carriedOver ?? 0,
         };
         // Logged here, inside the scan, so a run that later pauses or waits on a question has still left its record. With no candidates the row never says quiet after a failure:
         // a failed read-back gives receipt-unconfirmed (it wins when both counts are set, as in the return below), and a failed send gives notice-unsent. Both totals stay on the row.
@@ -314,6 +336,8 @@ workflow(
           candidateCount,
           details: found.details.join("\n"),
           failureIds: found.failureIds ?? [],
+          stuck: found.stuck,
+          lostNotices: found.lostNotices,
           quietItems: found.quietItems,
           gates: gatesTracked,
         };
@@ -401,6 +425,7 @@ workflow(
       quietLeft: [],
       // The hard-signal counts come from the scan step's own return (Trust 2.2a); spelled out so the Candidates type is complete.
       sourceErrors: check.sourceErrors ?? 0,
+      ongoingSourceErrors: check.ongoingSourceErrors ?? 0,
       ledgerTimeouts: check.ledgerTimeouts ?? 0,
       livenessSources: check.livenessSources ?? 0,
       livenessItems: check.livenessItems ?? 0,
@@ -410,6 +435,9 @@ workflow(
       cardNoticeFailures: check.cardNoticeFailures ?? 0,
       sourceStatus: check.sourceStatus ?? "ledger=not-read",
       details: check.details ? check.details.split("\n") : [],
+      stuck: [...(check.stuck ?? [])],
+      lostNotices: [...(check.lostNotices ?? [])],
+      carriedOver: check.carriedOver ?? 0,
     };
     // Recheck the actual signals at the notification boundary. A stale journal total or
     // a standing (already delivered) flag must never trigger triage, an info card or its wake.
@@ -468,10 +496,32 @@ workflow(
       }),
     );
 
-    const noHardSignals = !found.mainAlerts && !found.notifyFailures &&
-      !found.sourceErrors && !found.livenessFlagged && !found.readbackFailures;
-    if (triage.ok && triage.severity === "info" && triage.action === "ack" &&
-        (noHardSignals || onlyLedgerTimeouts(found))) {
+    const coordinatorId = readThreadId().threadId;
+    let flagged = true;
+    if (found.stuck.length > 0) {
+      const flag = yield* step(
+        "flag-stuck-work",
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          const sent = yield* Effect.promise(() => deliverNotice("stuck-work", coordinatorId, stuckNotice(found.stuck), 1, {
+            items: found.stuck,
+            subject: check.ownApproval ? "approval" : undefined,
+            told: (saved) => dropUntold(saved, { stuck: found.stuck }),
+          }));
+          return { ok: sent.ok === true };
+        }),
+      );
+      flagged = flag.ok;
+    }
+
+    // The owner gets a card only for main: a merge with no record, a red main, or a main that cannot be read. Everything else is a log row, with the triage verdict on it.
+    // Stuck work the Coordinator was not told about still opens the card, so it is not lost.
+    const untold = [...found.lostNotices, ...(flagged ? [] : found.stuck)];
+    // A run journaled before `stuck` was scanned under the older rule, and its card may be open already: only an "info, acknowledge" verdict on soft signals opened none.
+    const soft = !found.mainAlerts && !found.notifyFailures && !found.sourceErrors && !found.livenessFlagged && !found.readbackFailures;
+    const oldRunCard = check.stuck === undefined && !(triage.ok && triage.severity === "info" && triage.action === "ack" && (soft || onlyLedgerTimeouts(found)));
+    const carded = found.mainAlerts > 0 || untold.length > 0 || oldRunCard;
+    if (!carded) {
       yield* step(
         "log-info-stop",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
@@ -481,27 +531,36 @@ workflow(
             workflowFailures: check.workflowFailures,
             crashedRuns: check.crashedRuns,
             notifyFailures: check.notifyFailures,
-            triageSeverity: triage.severity,
-            triageAction: triage.action,
+            stuck: found.stuck.length,
+            triageOk: triage.ok,
+            ...(triage.ok ? { triageSeverity: triage.severity, triageAction: triage.action } : { triageError: triage.detail }),
           });
           return { ok: true };
         }),
       );
-      return { outcome: "info-logged", errorsLastHour: check.errorsLastHour, candidateCount: check.candidateCount, triage: "ok" };
+      return { outcome: "info-logged", errorsLastHour: check.errorsLastHour, candidateCount: check.candidateCount, triage: triage.ok ? "ok" : "failed" };
     }
 
     // Both delivery paths use the scan's evidence. Triage only supplies severity and a suggested action.
-    const title = triage.ok
-      ? `Watchdog [${triage.severity}, suggests ${triage.action}]: ${deterministic}`
-      : `Watchdog (triage unavailable): ${deterministic}`;
+    // The title is cut to fit the card, so what the owner must act on comes first: the fault on main, then the stopped work.
+    const verdict = triage.ok ? `Watchdog [${triage.severity}, suggests ${triage.action}]: ` : "Watchdog (triage unavailable): ";
+    const titleOf = (fault: string, lines: number) => {
+      const named = untold.length > 0 ? `the Coordinator was not told: ${firstLines(untold, lines)}` : "";
+      return verdict + (found.mainAlerts > 0 ? [fault, named] : [named, fault]).filter((part) => part !== "").join(". ");
+    };
+    const title = titleOf(deterministic, 160);
+    // Many faults on main would push the stopped work off the card, so there each gets a share of the room.
+    const cardTitle = found.mainAlerts > 0 && untold.length > 0 && title.length > 260
+      ? titleOf(deterministic.length > 90 ? `${deterministic.slice(0, 89)}…` : deterministic, 80)
+      : title;
     // Equal counts can describe different faults. Keep the full evidence out of the card.
     const fingerprint = alertFingerprint(deterministic, found.details, check.failureIds);
     const thread = yield* watchdogHelpers.resolveThread();
     const watchdogOwner = { run: "watchdog-hourly", threadId: thread.threadId, threadSource: thread.source };
     // The Coordinator notice for this card goes through deliverNotice, the one notice path (Trust 2.2a, row A3). The card itself opens with notify: false, so there is one send and no second notice.
     // The notice holds the literal "watchdog-alert" and the full title. If it fails, the card title says NOT NOTIFIED, as the card did before.
-    const coordinatorId = readThreadId().threadId;
     // Journal the lookup with the notice so a resumed run cannot mistake its own card for a duplicate.
+    const lines = { main: found.details.slice(0, found.mainAlerts), stuck: found.stuck, lostNotices: found.lostNotices };
     const cardNotice = yield* step(
       "notify-coordinator-card",
       { returns: Schema.Struct({ ok: Schema.Boolean, matchedRunId: Schema.optionalKey(Schema.String) }) },
@@ -509,9 +568,11 @@ workflow(
         const matchedRunId = yield* Effect.promise(() => alertWaiting(fingerprint));
         if (matchedRunId) {
           appendWorkflowLog("watchdog-hourly", "deduped", title, { fingerprint, matchedRunId });
+          noteTold(lines);
           return { ok: true, matchedRunId };
         }
         const sent = yield* Effect.promise(() => deliverNotice("watchdog-alert", coordinatorId, `"watchdog-alert" card: ${title}`));
+        noteTold(lines); // the scan is journaled, so this run opens the card even after a stop
         return { ok: sent.ok === true };
       }),
     );
@@ -522,7 +583,7 @@ workflow(
     const choiceOpt = yield* watchdogHelpers.askOwner(
       "watchdog-alert",
       {
-        title: ((cardNotified ? "" : "NOT NOTIFIED: ") + title).slice(0, 280),
+        title: ((cardNotified ? "" : "NOT NOTIFIED: ") + cardTitle).slice(0, 280),
         timeout: "4 hours",
         data: { fingerprint },
         notify: false,

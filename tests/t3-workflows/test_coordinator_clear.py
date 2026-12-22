@@ -104,7 +104,7 @@ runScenario(async () => {
 
   // the briefs: the update names the marker and the cap; the helper names every busy reason, the fresh flag and its request id
   const ub = C.buildUpdateBrief('/x/STATE.md', 't3run-9');
-  same([ub.includes(M), ub.includes('at most 60 lines'), ub.includes('STATE updated')], [true, true, true], 'the update brief carries the marker, the cap and the reply');
+  for (const part of [M, 'at most 60 lines', 'STATE updated', 'under `## Unsent FYIs`']) same(ub.includes(part), true, `the update brief says: ${part}`);
   same(C.buildFreshContextMessage('/x/STATE.md', 't3run-9').includes('seats/coordinator.md'), true, 'the fresh message sends the Coordinator to its playbook');
   const sb = C.buildSendBrief('Haiku 5.5 xhigh (via Claude Code)', CO, 't3run-9', M, fresh);
   for (const word of ['queued', 'preparing', 'starting', 'running', 'waiting', 'activeRunId is not null', 'pendingRequestCount is above 0', 'blockedOnThreadWait is true', 'pendingBackgroundTasks is not empty', 'freshContext true', 'clientRequestId "coordinator-clear-t3run-9"']) same(sb.includes(word), true, `the helper's pre-send check names: ${word}`);
@@ -157,6 +157,15 @@ runScenario(async () => {
       const old = new Date(Date.now() - 3600_000);
       fs.utimesSync(statePath, old, old);
     }
+    const savedPath = `${statePath}.unsent`;
+    if (c.saved !== undefined) fs.writeFileSync(savedPath, c.saved);
+    for (const name of c.folders ?? []) fs.mkdirSync(path.join(dir, name));   // no file can be read or written under this name, for root too
+    process.env.DECISION_CLI_LOG = path.join(dir, 'decision-cli.jsonl');
+    fs.writeFileSync(process.env.DECISION_CLI_LOG, (c.digests ?? []).map((x) => JSON.stringify(x) + '\n').join(''));
+    const turnWrites = () => {
+      if (c.note !== undefined) fs.writeFileSync(statePath, c.note);
+      if (c.breaks) fs.mkdirSync(path.join(dir, c.breaks));
+    };
     fs.writeFileSync(path.join(dir, 't3.js'), fakeSource);
     const bin = path.join(dir, 't3');
     fs.writeFileSync(bin, `#!/bin/sh\nCOORD_FAKE_DIR='${dir}' exec '${process.execPath}' '${path.join(dir, 't3.js')}'\n`, { mode: 0o755 });
@@ -182,19 +191,24 @@ runScenario(async () => {
     if (c.allBusy) setStates([busy(), busy(), busy(), busy()]);
     else setStates([...Array(c.busyReads ?? 0).fill(busy()), snap()]);
 
-    script.fails = (n) => (n === 'update-state' && c.updateFails ? 'the update turn failed on purpose'
-      : n === 'send-fresh-context' && c.sendFails ? 'the helper turn failed on purpose' : null);
-    script.reply = (n, opts) => {
-      if (n === 'update-state') {
-        const marker = opts.brief.match(/\[coordinator-clear:[^\]]+\]/)[0];
-        runs += 1;
-        msgs.push({ role: 'system', runId: `run-${runs}`, text: `${marker} Scheduled context clear: write your hand-over note now, before the clear.` });
-        msgs.push({ role: 'assistant', runId: `run-${runs}`, text: 'STATE updated' });
-        if (c.note !== undefined) fs.writeFileSync(statePath, c.note);
-        if (c.userAfterUpdate) { runs += 1; msgs.push({ role: 'user', runId: `run-${runs}`, text: 'Michael: hello' }); }
-        setStates([snap()]);
-        return 'STATE updated';
+    script.fails = (n) => {
+      if (n === 'update-state' && c.updateFails) {
+        turnWrites();
+        return 'the update turn failed on purpose';
       }
+      return n === 'send-fresh-context' && c.sendFails ? 'the helper turn failed on purpose' : null;
+    };
+    const updateTurn = (marker) => {
+      runs += 1;
+      msgs.push({ role: 'system', runId: `run-${runs}`, text: `${marker} Scheduled context clear: write your hand-over note now, before the clear.` });
+      msgs.push({ role: 'assistant', runId: `run-${runs}`, text: 'STATE updated' });
+      turnWrites();
+      if (c.userAfterUpdate) { runs += 1; msgs.push({ role: 'user', runId: `run-${runs}`, text: 'Michael: hello' }); }
+      setStates([snap()]);
+      return 'STATE updated';
+    };
+    script.reply = (n, opts) => {
+      if (n === 'update-state') return updateTurn(opts.brief.match(/\[coordinator-clear:[^\]]+\]/)[0]);
       if (n === 'send-fresh-context') {
         if (c.helper === 'skipped') return { status: 'skipped', detail: 'new turn or busy during helper startup' };
         if (c.helper === 'sent-not-landed') return { status: 'sent', detail: 'sent' };
@@ -210,10 +224,16 @@ runScenario(async () => {
     const before = logRows().length;
     const payload = c.noThread ? { statePath } : { threadId: CO, statePath };
     Object.assign(payload, c.payload ?? {});
+    script.replayJournal = c.replay ?? null;
+    // The rewrite ended before the code was replaced: its turn is over and T3 hands back the recorded result.
+    if (c.updateDone) script.agentReplay = { 'update-state': { outcome: 'done', value: updateTurn('[coordinator-clear:before]'), thread: { threadId: CO } } };
     const r = await runAsync(WF, payload);
+    script.replayJournal = script.agentReplay = null;
     const rows = logRows().slice(before).filter((x) => x.workflow === WF);
     const reads = JSON.parse(fs.readFileSync(path.join(dir, 'script.json'), 'utf8')).i;
-    return { outcome: r.result.outcome, calls: r.calls, rows, reads, runId: r.runId };
+    const text = (f) => (fs.existsSync(f) && fs.statSync(f).isFile() ? fs.readFileSync(f, 'utf8') : null);
+    const notices = rows.filter((x) => x.action === 'notice-check').map((x) => [x.outcome, x.kept, x.restored, x.unsettled]);
+    return { outcome: r.result.outcome, calls: r.calls, rows: rows.filter((x) => x.action !== 'notice-check'), notices, note: text(statePath), saved: text(savedPath), reads, runId: r.runId, journal: script.journal };
   }
 
   const LINES = (n) => Array.from({ length: n }, (_, i) => `line ${i + 1}`).join('\n') + '\n';
@@ -310,6 +330,119 @@ runScenario(async () => {
   const otherHost = await runCase({ host: 'agent-host', note: NOTE }); cases += 1;
   same([otherHost.outcome, names(otherHost)], ['skipped-disabled', []], 'a host the approval does not list runs nothing');
 
+  // 9. the notices for the owner: they leave the note only after a digest that ran in Main. The heading carries the words the Coordinator really adds.
+  const MAIN = 'a6ef7baf-c273-4a3e-91f8-535cef4d7aaf';
+  const oldNote = '## Unsent FYIs (for next digest)\n- A small update.\n- Another update.\n';
+  const lostOne = '## Unsent FYIs (since the last digest)\n- Another update.\n- A new one.\n## Conversations\n- None.\n';
+  const putBack = lostOne.replace('- A new one.\n', '- A new one.\n- A small update.\n');
+  const both = '\n## Unsent FYIs\n- A small update.\n- Another update.\n';   // STATE.md.unsent
+  const flags = { 'run-3': true };
+  const second = Math.floor(Date.now() / 1000) - 600;
+  const at = (s) => new Date(s * 1000);
+  const C = coordinatorClearMod;
+  // Which digests free a notice: the rule itself, then the same on a database that T3 made (its thread `made-done` stands for Main), then the whole clear.
+  const digest = (over = {}) => ({ cmd: 'coordinator-digest', ts: at(second).toISOString().slice(0, 19) + 'Z', duration_ms: 40_000, outcome: 'ok', thread: MAIN, ...over });
+  const turn = (status, from, to) => ({ status, from: at(second + from).toISOString(), to: to === null ? '' : at(second + to).toISOString() });
+  const ended = [turn('completed', -20, 90)];
+  for (const [name, digests, shown, turns = ended] of [
+    ['a digest that succeeded in Main', [digest()], true],
+    ['a failed digest, and one that succeeded after it', [digest({ outcome: 'cli-error' }), digest()], true],
+    ['no digest', [], false],
+    ['a digest that failed', [digest({ outcome: 'cli-error' })], false],
+    ['a digest that timed out in Main while one succeeded elsewhere', [digest({ outcome: 'timeout' }), digest({ thread: 'mcp:other' })], false],
+    ['a digest whose caller is not known', [digest({ thread: null })], false],
+    ['a digest logged before callers were', [digest({ thread: undefined })], false],
+    ['a digest from before the note was last written', [digest({ ts: at(second - 7200).toISOString() })], false, [turn('completed', -7220, 90)]],
+    ['a digest with no time', [digest({ ts: undefined })], false],
+    ['another tool in Main', [digest({ cmd: 'decision-answer' })], false],
+    ['a digest in the same second as its turn began', [digest()], true, [turn('completed', 0.4, 90)]],
+    ['a digest whose turn was stopped before Main replied', [digest()], false, [turn('cancelled', -20, 5)]],
+    ['a digest whose turn failed', [digest()], false, [turn('failed', -20, 5)]],
+    ['a digest whose turn still runs', [digest()], false, [turn('running', -20, null)]],
+    ['a digest no turn is known for', [digest()], false, []],
+    ['a stopped digest between turns that ran none', [digest()], false, [turn('completed', -90, -30), turn('cancelled', -20, 5), turn('completed', 10, 60)]],
+    ['a stopped digest, and one that Main finished', [digest(), digest({ ts: at(second + 100).toISOString() })], true, [turn('cancelled', -20, 5), turn('completed', 95, 160)]],
+  ]) same(C.digestShown(digests, turns, MAIN, (second - 3600) * 1000), shown, name);
+
+  const noteDir = fs.mkdtempSync(path.join(scenRoot, 'digest-'));
+  const noteFile = path.join(noteDir, 'STATE.md');
+  process.env.DECISION_CLI_LOG = path.join(noteDir, 'decision-cli.jsonl');
+  const saveWith = async (thread, ts, db) => {
+    process.env.COORDINATOR_CLEAR_DB = db;
+    fs.writeFileSync(noteFile, oldNote);
+    fs.utimesSync(noteFile, new Date('2026-12-22T17:00:00Z'), new Date('2026-12-22T17:00:00Z'));
+    fs.writeFileSync(process.env.DECISION_CLI_LOG, JSON.stringify(digest({ thread, ts })) + '\n');
+    return C.saveNotices(noteFile, thread);
+  };
+  const made = t3MadeDb();
+  const two = ['A small update.', 'Another update.'];
+  const doneTurn = { status: 'completed', from: '2026-12-22T17:16:02.380Z', to: '2026-12-22T17:16:05.323Z' };
+  process.env.COORDINATOR_CLEAR_DB = made;
+  same(await C.turnsSince('made-done', Date.parse('2026-12-22T17:00:00Z')), [doneTurn], 'the turn as T3 wrote it');
+  same(await C.saveNotices(noteFile, 'made-done'), { status: 'none', keep: [], shown: [] }, 'no note yet');
+  same(await saveWith('made-done', '2026-12-22T17:16:02Z', made), { status: 'digest-asked', keep: [], shown: two }, 'a digest in a turn that ended frees the notices');
+  same(await saveWith('made-running', '2026-12-22T17:16:05Z', made), { status: 'no-digest', keep: two, shown: [] }, 'a digest in a turn that still runs does not');
+  same(await saveWith('made-done', '2026-12-22T17:16:02Z', path.join(noteDir, 'missing.sqlite')), { status: 'no-digest', keep: two, shown: [] }, 'when T3 cannot be read, every notice is kept');
+  // That last call saved both notices. They stay saved after a later digest: it may have been made from a note without them.
+  same(await saveWith('made-done', '2026-12-22T17:16:02Z', made), { status: 'digest-asked', keep: two, shown: [] }, 'a digest does not free notices an earlier run saved');
+
+  const said = (keep, shown) => C.buildUpdateBrief(noteFile, 't3run-9', keep, shown).split('\n').filter((line) => /^- |^A digest|^No digest/.test(line)).map((line) => line.slice(0, 18));
+  same(said([], two), ['A digest that Main', '- A small update.', '- Another update.'], 'the Coordinator is told what the digest showed');
+  same(said(two, []), ['No digest that Mai', '- A small update.', '- Another update.'], 'and what it must copy');
+  same(said([], []), [], 'and nothing when there are no notices');
+
+  const got = await runCase({ oldNote, digests: [digest()], note: lostOne, flags });
+  same([got.outcome, got.notices, got.note, got.saved], ['coordinator-cleared', [['no-digest', 2, 1, 0]], putBack, null], 'the lost notice is put back');
+  same(got.calls[0].opts.brief.includes('- A small update.\n- Another update.'), true, 'the prompt lists the notices');
+  const noNotices = await runCase({ oldNote: '## Unsent FYIs\n- None.\n', note: NOTE, flags });
+  same([noNotices.outcome, noNotices.notices, noNotices.note, noNotices.saved], ['coordinator-cleared', [['none', 0, 0, 0]], NOTE, null], 'no notices, nothing to keep');
+  const fits = await runCase({ oldNote, note: LINES(60), flags });
+  same([fits.outcome, fits.notices], ['coordinator-cleared', [['no-digest', 2, 2, 0]]], 'the notices put back do not count toward the 60 lines');
+
+  // A clear that stops leaves the note to the Coordinator, which still has its context. The saved copy stays until a note holds every notice.
+  for (const [reason, over, unsettled] of [
+    ['stale', {}, 0],
+    ['empty', { note: '' }, 2],
+    ['too-long', { note: LINES(61) }, 2],
+    ['turn-after-note', { note: lostOne, userAfterUpdate: true }, 1],
+    ['turn-after-note', { note: oldNote, userAfterUpdate: true }, 0],
+    ['dry-run', { note: lostOne, payload: { dryRun: true } }, 1],
+    ['update-turn-failed', { note: lostOne, updateFails: true }, 2],
+    ['update-turn-failed', { updateFails: true }, 2],   // the note still holds both, but the turn may write it later
+  ]) {
+    const got = await runCase({ oldNote, flags, ...over });
+    same([got.outcome, reasonOf(got), names(got), got.note], ['coordinator-clear-skipped', reason, ['update-state'], over.note ?? oldNote], `${reason}: the note is as the turn left it`);
+    same([got.notices, got.saved], [[['no-digest', 2, 0, unsettled]], unsettled ? both : null], `${reason}: the saved copy`);
+  }
+  // The next run keeps the saved notices, whatever the note says now.
+  const next = await runCase({ oldNote: '## Unsent FYIs\n- None.\n', saved: both, note: NOTE, flags });
+  same([next.outcome, next.notices, next.note, next.saved], ['coordinator-cleared', [['none', 2, 2, 0]], NOTE + both.trimStart(), null], 'the next run puts back what an earlier run could not');
+  same(next.calls[0].opts.brief.includes('- A small update.\n- Another update.'), true, 'the prompt lists the saved notices');
+  const firstNote = await runCase({ saved: both, note: NOTE, flags });
+  same([firstNote.outcome, firstNote.notices], ['coordinator-cleared', [['none', 2, 2, 0]]], 'the saved notices outlive the note itself');
+
+  // A clear that was already running when this code arrived goes on with it: it has none of the new steps in its journal.
+  const { journal } = await runCase({ note: NOTE, flags });
+  const upTo = (...steps) => Object.fromEntries(steps.map((name) => [name, journal[name]]));
+  const duringUpdate = await runCase({ oldNote, note: lostOne, flags, replay: upTo('check-approval', 'load-model', 'wait-for-idle') });
+  same([duringUpdate.outcome, duringUpdate.notices, duringUpdate.note], ['coordinator-cleared', [['no-digest', 2, 1, 0]], putBack], 'a clear caught before its update turn protects the notices');
+  const duringSend = await runCase({ oldNote, note: oldNote, flags, updateDone: true, replay: upTo('check-approval', 'load-model', 'wait-for-idle', 'check-state-file') });
+  same(duringSend.calls.map((x) => [x.name, x.replayed === true]), [['update-state', true], ['send-fresh-context', false]], 'the finished rewrite does not run again');
+  same([duringSend.outcome, duringSend.notices, duringSend.note, duringSend.saved], ['coordinator-cleared', [], oldNote, both], 'a clear caught before its send finishes; the copy it saved waits for the next clear');
+
+  // A file that cannot be read or written stops the clear; nothing is lost.
+  for (const [name, over, saved, turns] of [
+    ['the note cannot be read', { oldNote: undefined, folders: ['STATE.md'] }, null, []],
+    ['the notices cannot be saved', { folders: ['STATE.md.unsent.new'] }, null, []],
+    ['the saved copy cannot be read', { folders: ['STATE.md.unsent'] }, null, []],
+    ['the lost notice cannot be put back', { breaks: 'STATE.md.new' }, both, ['update-state']],
+  ]) {
+    const got = await runCase({ oldNote, note: lostOne, flags, ...over });
+    same([got.outcome, reasonOf(got), names(got), got.saved], ['coordinator-clear-skipped', turns.length ? 'notices-not-put-back' : 'notices-not-saved', turns, saved], name);
+    same(typeof got.rows[0].detail, 'string', `${name}: the row says why`);
+    if (!turns.length && over.oldNote !== undefined) same(got.note, oldNote, `${name}: the note is unchanged`);
+  }
+
   script.reply = savedReply;
   script.fails = savedFails;
   process.env.ASK_OWNER_T3_BIN = savedBin;
@@ -344,6 +477,55 @@ runScenario(async () => {
 
 
 class CoordinatorClearTests(unittest.TestCase):
+    def test_unsent_notices_are_read_as_written(self):
+        result = run_harness("clear-notices", r"""
+const {parseUnsentFyis} = coordinatorClearMod;
+for (const [name, note, want] of [
+  ['one line for each bullet', '- outside\n## Unsent FYIs (since 06:16Z digest)\n- A   small\n  update.\n* Another update.\n## More\n- outside', ['A small update.', 'Another update.']],
+  ['no notices', '## Unsent FYIs\n- None.\n2. None\nn/a\n', []],
+  ['a notice counts whatever its bullet', '## Unsent FYIs\nA line with no bullet.\n1. One.\n2) Two.\n', ['A line with no bullet.', 'One.', 'Two.']],
+  ['a line with no bullet is its own notice unless it is indented', '## Unsent FYIs\nFirst.\nSecond\n  notice.\n\nThird.\n- Fourth.\nFifth.\n', ['First.', 'Second notice.', 'Third.', 'Fourth.', 'Fifth.']],
+  ['an indented first line', '## Unsent FYIs\n  First.\n- Second.\n', ['First.', 'Second.']],
+]) same(parseUnsentFyis(note), want, name);
+console.log(JSON.stringify({ok:true}));
+""")
+        self.assertTrue(result["ok"])
+
+    def test_a_notice_is_lost_unless_the_note_holds_it_word_for_word(self):
+        result = run_harness("clear-lost", r"""
+const {lostNotices} = coordinatorClearMod;
+const keep = ['A small update.', 'Another update.'];
+for (const [name, note, want] of [
+  ['both are there, in any order', '## Unsent FYIs (later)\n- Another update.\n- A  small\n  update.\n', []],
+  ['one is gone', '## Unsent FYIs\n- Another update.\n', ['A small update.']],
+  ['one is reworded', '## Unsent FYIs\n- A small update!\n- Another update.\n', ['A small update.']],
+  ['one moved to another section', '## Unsent FYIs\n- Another update.\n## Done\n- A small update.\n', ['A small update.']],
+  ['an empty note', '', keep],
+]) same(lostNotices(note, keep), want, name);
+same(lostNotices('', []), [], 'nothing to keep');
+console.log(JSON.stringify({ok:true}));
+""")
+        self.assertTrue(result["ok"])
+
+    def test_added_notices_go_at_the_end_of_the_section_in_use_and_replace_its_none_line(self):
+        result = run_harness("clear-restore", r"""
+const {addNotices, parseUnsentFyis} = coordinatorClearMod;
+for (const [name, note, want] of [
+  ['a section with words after its heading', '# S\n## Unsent FYIs (for later)\n- B.\n\n## More\n- None.\n', '# S\n## Unsent FYIs (for later)\n- B.\n- A.\n## More\n- None.\n'],
+  ['no section', '# S\n- None.\n', '# S\n- None.\n## Unsent FYIs\n- A.\n'],
+  ['a bulleted None', '## Unsent FYIs\n- None.\n## More\nNone.\n', '## Unsent FYIs\n- A.\n## More\nNone.\n'],
+  ['a numbered None', '## Unsent FYIs\n1. None.\n', '## Unsent FYIs\n- A.\n'],
+  ['a plain None', '## Unsent FYIs\nNone\n', '## Unsent FYIs\n- A.\n'],
+  ['an indented first line', '## Unsent FYIs\n  B.\n', '## Unsent FYIs\n  B.\n- A.\n'],
+  ['a notice that ends in None', '## Unsent FYIs\n- Faults left:\n  None.\n', '## Unsent FYIs\n- Faults left:\n  None.\n- A.\n'],
+]) {
+  same(addNotices(note, ['A.']), want, name);
+  same(parseUnsentFyis(want), [...parseUnsentFyis(note), 'A.'], name + ': the next clear reads each notice as it was');
+}
+console.log(JSON.stringify({ok:true}));
+""")
+        self.assertTrue(result["ok"])
+
     def test_the_checks_that_decide_a_clear(self):
         data = run_harness("coordinator-clear-helpers", HELPERS_JS)
         self.assertTrue(data["ok"])
