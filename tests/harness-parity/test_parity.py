@@ -51,7 +51,7 @@ class Core(unittest.TestCase):
         self.roots["cursor-local"] = {}
         self.skills = hp.Skills(self.targets, self.roots, profile != WORK, profile != WORK, True)
         roster = {"builder": "builder.md", "lead": "lead.md", "homelab-chat": "none"}
-        briefs = {"builder.md": b"build", "lead.md": b"lead"}
+        briefs = {"main.md": b"main", "builder.md": b"build", "lead.md": b"lead"}
         self.seats = hp.Seats(roster, roster.copy(), briefs, briefs.copy())
         self.listings = {"instructions": set(M["instructions"]), "skills": set(M["skill_files"]),
                          "seats": set(briefs), "roster": roster}
@@ -137,6 +137,10 @@ class Core(unittest.TestCase):
     def test_dropped_brief(self):
         del self.seats.installed["lead.md"]
         self.fault("brief", "seats", "lead.md")
+
+    def test_main_brief_is_checked_without_a_fleet_policy(self):
+        self.seats.installed["main.md"] = b"stale"
+        self.fault("brief", "seats", "main.md")
 
     def test_swapped_playbook(self):
         for roster in (self.seats.roster, self.seats.playbooks):
@@ -630,7 +634,7 @@ class Installation(unittest.TestCase):
             self.assertFalse(row["t3_checked"])
             self.assertEqual([f["kind"] for f in row["failures"]], ["t3"] if code else [])
 
-    def test_t3_launch_settings_and_log(self):
+    def t3_home(self):
         fixture = self.scratch_home()
         fixture.install("skills")
         home = fixture.home
@@ -649,6 +653,41 @@ class Installation(unittest.TestCase):
             "mcpServers": {"hindsight": {"headers": {"Authorization": "hidden-header"}}}}))
         external = home / "external settings.json"
         external.write_text(json.dumps({"permissions": {"deny": DENIES}}))
+        return fixture, providers
+
+    def test_removing_builder_and_scout_briefs_keeps_their_model_rows(self):
+        fixture, _ = self.t3_home()
+        fixture.source = self.private_source("reduced-roster")
+        models = json.loads((fixture.home / hp.MODELS).read_bytes())
+        self.assertTrue({"builder", "scout"} <= models.keys())
+        source = fixture.source / hp.SOURCE / "seats"
+        installed = fixture.home / hp.SHARE / "seats"
+        for directory in (source, installed):
+            path = directory / "seats.json"
+            policy = json.loads(path.read_bytes())
+            for role in ("builder", "scout"):
+                policy["seats"].pop(role, None)
+                (directory / f"{role}.md").unlink(missing_ok=True)
+            path.write_text(json.dumps(policy))
+
+        log = fixture.home / "reduced.jsonl"
+        result = fixture.live(log, "--require-t3")
+        row = json.loads(result.stdout)
+        self.assertEqual(result.returncode, 0, row["failures"])
+        self.assertTrue(row["t3_checked"])
+        self.assertEqual(row["failures"], [])
+        (source / "scout.md").touch()
+        stale = fixture.live(log, "--require-t3")
+        self.assertEqual(stale.returncode, 1)
+        self.assertEqual([(f["kind"], f["item"]) for f in json.loads(stale.stdout)["failures"]],
+                         [("undeclared", "seats/scout.md")])
+
+    def test_t3_launch_settings_and_log(self):
+        fixture, providers = self.t3_home()
+        home = fixture.home
+        path = home / hp.PROVIDERS
+        fleet = home / ".claude/fleet"
+        external = home / "external settings.json"
         log = home / "t3.jsonl"
 
         def check(code):

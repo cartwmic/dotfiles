@@ -189,7 +189,9 @@ def failure(kind, profile, harness, item, detail):
 
 
 def brief_names(manifest, roster):
-    return {name + ".md" for name in roster if name not in manifest["exempt_seats"]}
+    # The rulebook publishes Main separately. Only fleet roles have seats.json entries.
+    fleet = {name + ".md" for name in roster if name not in manifest["exempt_seats"]}
+    return fleet | {"main.md"}
 
 
 def check_manifest(manifest, listings):
