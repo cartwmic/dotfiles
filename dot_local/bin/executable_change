@@ -100,7 +100,7 @@ function fillOrClose(record, file) {
   run(path.join(__dirname, "agent-report"), record.sha256, "closeout", process.env.COORDINATOR_SEAT || "lead", record.repo + ": " + input.friction.trim());
   if (!closed(record.sha256)) throw Error("agent-report wrote no line, so this is not closed. Is agent-report.off in the agent-harness state folder? Remove it and run this again");
   console.log([...report, "Not done: " + notDone + ". Not proven, test not run: " + notRun].join("\n"));
-  return { sha256: record.sha256, not_done: notDone };
+  return { sha256: record.sha256, not_done: notDone, not_run: notRun };
 }
 function launch() {
   const repo = run("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner");

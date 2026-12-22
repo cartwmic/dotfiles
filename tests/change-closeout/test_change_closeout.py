@@ -193,6 +193,27 @@ class ChangeCloseout(unittest.TestCase):
         copies = subprocess.run(["git", "worktree", "list"], cwd=self.repo, env=self.env, capture_output=True, text=True).stdout
         self.assertEqual(len(copies.splitlines()), 1, copies)
 
+    def test_a_pytest_or_go_test_is_never_counted_as_proven(self):
+        tests = {"test_pytest.py": "def test_text(): pass\n", "refund_test.go": 'package refund\n\nimport "testing"\n\nfunc TestDate(t *testing.T) {}\n'}
+        for name, source in tests.items():
+            (self.repo / name).write_text(source)
+        self.git("add", *tests)
+        self.git("commit", "-qm", "tests in other runners")
+        self.land()
+        out = self.closed_intent()
+        for row, test in zip(out["examples"], ("test_pytest.py::test_text", "refund_test.go::TestDate")):
+            row["test"] = test
+            self.save(self.form(), out)
+            self.assertIn("ay why in not_run", self.change("closeout", ok=False))
+            row["not_run"] = "the closeout does not start this runner"
+        self.save(self.form(), out)
+        report = self.change("closeout")
+        self.assertEqual(report.splitlines()[-1], "Not done: 0. Not proven, test not run: 2")
+        for example in EXAMPLES:
+            self.assertIn("NOT PROVEN, its test was not run: " + example, report)
+        self.assertNotIn("ran and passed", report)
+        self.assertEqual(self.rows("coordinator/actions.jsonl")[-1]["not_run"], 2)
+
     def test_a_closeout_that_logs_nothing_stays_open(self):
         out = self.closed_intent()
         out["friction"] = "none"
