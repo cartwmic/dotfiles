@@ -2820,9 +2820,9 @@ class Job:
                     chunk = stream.read(65536)
                     if not chunk:
                         break
-                    self.emit(chunk)
                     markers.feed(chunk)
-                    self.cmd_ended = "end" in markers.seen
+                    self.cmd_ended = "end" in markers.seen   # noted before the line is shown: a stop can arrive the moment a reader sees it
+                    self.emit(chunk)
             self.flush()
             markers.close()
             self.cmd_ended = "end" in markers.seen
@@ -3310,7 +3310,7 @@ def test_plan(args):
     path = os.path.abspath(asked)
     path = os.path.realpath(path) if os.path.isdir(path) else os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
     if not os.path.exists(path):
-        raise Refused("there is no %s in %s: type the path of a test file or folder, for example %s" % (asked, os.getcwd(), TEST_FORMS))
+        raise Refused("there is no %s in %s: type the path of a test file or folder" % (asked, os.getcwd()))
     folder = path if os.path.isdir(path) else os.path.dirname(path)
     try:
         root = os.path.realpath(git(folder, "rev-parse", "--show-toplevel").decode().strip())

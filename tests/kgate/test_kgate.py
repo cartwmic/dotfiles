@@ -1595,6 +1595,8 @@ class Black(unittest.TestCase):
         self.assertNotIn("]: running", done.stdout, "this test must lose the start line")
         self.assertTrue(done.stdout.splitlines()[-1].startswith("kgate: DID NOT FINISH (neither a pass nor a fail): evicted: "), done.stdout)
 
+    UNTIL_THE_TEST_IS_OVER = 'while [ -e "$KGATE_OUT" ]; do sleep 0.1; done'   # ends by itself when the test's folder is deleted, so nothing is left behind
+
     def stopped_after(self, line, *command, env=None):
         """Start a client, stop it once it has printed `line`, and return all it printed."""
         proc = self.kgate_popen("--", "sh", "-c", *command, env=env)
@@ -1610,12 +1612,12 @@ class Black(unittest.TestCase):
         return seen
 
     def test_a_stop_before_the_start_line_arrived_does_not_say_never_ran(self):
-        seen = self.stopped_after("command is up", "echo command is up; sleep 20", env={"FAKE_LOSE_START": "1"})
+        seen = self.stopped_after("command is up", "echo command is up; " + self.UNTIL_THE_TEST_IS_OVER, env={"FAKE_LOSE_START": "1"})
         self.assertNotIn("]: running", seen, "this test must lose the start line")
         self.assertEqual(seen.splitlines()[-1], "kgate: DID NOT FINISH (neither a pass nor a fail): interrupted (SIGTERM)")
 
     def test_a_stop_after_the_command_ended_does_not_say_it_did_not_finish(self):
-        seen = self.stopped_after("]: end ", "sleep 20 & exit 0")   # the process left behind keeps the client reading after the end line
+        seen = self.stopped_after("]: end ", "{ %s; } & exit 0" % self.UNTIL_THE_TEST_IS_OVER)   # the process left behind keeps the client reading after the end line
         self.assertEqual(seen.splitlines()[-1], "kgate: NO RESULT (neither a pass nor a fail): interrupted (SIGTERM)")
 
     @pruned
@@ -6802,6 +6804,25 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
         self.assertEqual(K.verdict(False, False, "quota not available\nsecond line"), "NEVER RAN (neither a pass nor a fail): quota not available")
         self.assertEqual(K.verdict(True, False, "evicted: x"), "DID NOT FINISH (neither a pass nor a fail): evicted: x")
         self.assertEqual(K.verdict(True, True, "interrupted (SIGTERM)"), "NO RESULT (neither a pass nor a fail): interrupted (SIGTERM)")
+
+    def test_a_stop_while_the_end_line_is_being_shown_already_counts_as_ended(self):
+        import argparse
+        job = K.Job.__new__(K.Job)
+        job.id = job.pod = "kgate-1-1"
+        job.cmd_started = job.cmd_ended = False
+        job.job_container = lambda: []
+        job.cluster = argparse.Namespace(exec_script=lambda _: "", popen=lambda _, stdin, stdout: subprocess.Popen(
+            ["sh", "-c", "echo 'kgate[kgate-1-1]: end exit=0'"], stdin=stdin, stdout=stdout))
+        shown = []
+
+        def stop(chunk):
+            shown.append(chunk)
+            raise KeyboardInterrupt
+        job.emit = stop
+        with self.assertRaises(KeyboardInterrupt):
+            job.execute(b"")
+        self.assertIn(b"]: end", b"".join(shown))
+        self.assertTrue(job.cmd_ended)
 
     def test_only_the_pods_own_word_counts_as_a_command_that_was_not_started(self):
         no_shell = 'exec: "sh": executable file not found in $PATH'
