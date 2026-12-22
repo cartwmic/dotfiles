@@ -7,6 +7,8 @@ Every test writes its log and state to a temp folder, never to the real ~/.local
     python3 tests/t3-workflows/test_decision_cli.py
 """
 import fcntl
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
@@ -29,6 +31,9 @@ from sqlite_fixture import make_db  # noqa: E402
 ANSWER = REPO / "dot_local/bin/executable_decision-answer"
 OPEN = REPO / "dot_local/bin/executable_decision-open"
 DIGEST = REPO / "dot_local/bin/executable_coordinator-digest"
+_loader = importlib.machinery.SourceFileLoader("decision_open_under_test", str(OPEN))
+OPEN_MODULE = importlib.util.module_from_spec(importlib.util.spec_from_loader(_loader.name, _loader))
+_loader.exec_module(OPEN_MODULE)
 
 # What a fake t3 does: it logs its argv and stdin as one JSON line, then prints FAKE_REPLY (stdout), FAKE_ERR (stderr) and exits FAKE_EXIT.
 FAKE_HEADER = """#!{python}
@@ -364,6 +369,38 @@ class Open(Base):
                 self.assertEqual(r.returncode, 64)
                 self.assertEqual(self.last()["outcome"], "usage-error")
         self.assertEqual(self.t3_calls(), [])
+
+    def test_fix_choices(self):
+        for given, want in (
+            ({"label": "approve", "description": "go"}, {"value": "approve", "description": "go"}),
+            ({"value": "hold", "label": "Hold it"}, {"value": "hold", "label": "Hold it"}),
+            ({"value": " ", "label": "ok"}, {"value": "ok"}),
+            ("no", "no"),
+        ):
+            with self.subTest(given=given):
+                payload = {"choices": [given]}
+                self.assertIsNone(OPEN_MODULE.fix_choices(payload))
+                self.assertEqual(payload["choices"], [want])
+        for bad in ({"description": "go"}, {"value": " "}, {"label": "***"}, "***", 3, None):
+            with self.subTest(bad=bad):
+                self.assertIn("choice 2 has no value", OPEN_MODULE.fix_choices({"choices": ["yes", bad]}))
+        for none in ({}, {"choices": None}, {"choices": []}):
+            self.assertIsNone(OPEN_MODULE.fix_choices(none), "whether there are choices at all is checked elsewhere")
+
+    def test_the_command_starts_the_card_with_fixed_choices_and_refuses_one_with_no_value(self):
+        ok = self.replies(json.dumps({"run": {"id": "run-1", "status": "waiting", "endedAt": None}}))
+        r = self.open(stdin=json.dumps(dict(PAYLOAD, choices=[{"label": "approve"}, "no"])), env=ok)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(self.t3_calls()[0]["argv"][7])["choices"], [{"value": "approve"}, "no"])
+        r = self.open(stdin=json.dumps(dict(PAYLOAD, choices=["yes", {"description": "go"}])), env=ok)
+        self.assertEqual(r.returncode, 64)
+        self.assertIn("choice 2 has no value", r.stderr)
+        self.assertEqual(len(self.t3_calls()), 1, "a refused card never reaches t3")
+
+    def test_a_reply_thread_that_is_not_a_thread_id_is_refused_because_the_answer_would_be_lost(self):
+        r = self.open(stdin=json.dumps(dict(PAYLOAD, replyThreadId="bad id")))
+        self.assertEqual((r.returncode, self.t3_calls()), (64, []))
+        self.assertIn("the answer would be lost", r.stderr)
 
     def test_the_log_line_has_the_key_and_status_but_no_card_text(self):
         self.open(env=self.replies(json.dumps({"run": {"id": "run-1", "status": "waiting", "endedAt": None}})))

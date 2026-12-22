@@ -54,14 +54,15 @@ export function safeWorkflowRow(row: Record<string, unknown>): void {
   }
 }
 
-/** True when workflows.jsonl holds a `plane-run-end` row for this workflow and run id: the run is over, so an item that still names it as holder can be reclaimed. */
-export function planeRunEnded(workflow: string, runId: string): boolean {
+/** The rows of one workflow stage in workflows.jsonl, oldest first. Empty when there is no log yet. */
+export function stageRows(workflow: string, stage: string): Array<Record<string, unknown>> {
+  const rows: Array<Record<string, unknown>> = [];
   try {
     for (const line of fs.readFileSync(workflowLogPath(), "utf8").split("\n")) {
-      if (!line.includes("plane-run-end")) continue;
+      if (!line.includes(`"${stage}"`)) continue;
       try {
         const row = JSON.parse(line) as Record<string, unknown>;
-        if (row.workflow === workflow && row.stage === "plane-run-end" && row.run_id === runId) return true;
+        if (row.workflow === workflow && row.stage === stage) rows.push(row);
       } catch {
         // a half-written line
       }
@@ -69,7 +70,12 @@ export function planeRunEnded(workflow: string, runId: string): boolean {
   } catch {
     // no log yet
   }
-  return false;
+  return rows;
+}
+
+/** True when workflows.jsonl holds a `plane-run-end` row for this workflow and run id: the run is over, so an item that still names it as holder can be reclaimed. */
+export function planeRunEnded(workflow: string, runId: string): boolean {
+  return stageRows(workflow, "plane-run-end").some((row) => row.run_id === runId);
 }
 
 /** The Coordinator thread id: the payload's `notifyThreadId`, else env AGENT_COORDINATOR_THREAD_ID, else the file `agent-ops/coordinator-thread-id`. Empty when none is set. */
@@ -114,6 +120,8 @@ function suggestedThreadId(firstLine: string, threadId: string): string {
 }
 
 const DIRECT_TIMEOUT_MS = 30_000;
+// `t3` ends with this code when it is stopped, as at a time limit.
+const STOPPED_EXIT = 130;
 // The relay send waits for the relay agent's turn, and a send to a busy relay thread queues behind the turns before it: queue time counts against this.
 const RELAY_TIMEOUT_MS = 180_000;
 const RELAY_DETAIL_MAX = 80;
@@ -131,7 +139,7 @@ const RELAY_SCHEMA = JSON.stringify(
 ) + "\n";
 
 /** Strips one leading `mcp:` so a bare id and its `mcp:` form compare equal. */
-function bareId(id: string): string {
+export function bareId(id: string): string {
   return id.trim().replace(/^mcp:/, "");
 }
 
@@ -270,6 +278,54 @@ export function sendToThread(
       }
     } catch (err) {
       return { ok: false, detail: String((err as Error)?.message ?? err).slice(0, 160), route };
+    }
+  })();
+}
+
+/**
+ * What T3's own record says about a message that holds `message` in `threadId`, alone or passed on inside another text: "here", "missing" (also for a thread this machine has no record of), or "unreadable" (the database cannot be read, or the Coordinator is reached through a relay).
+ * It reads the database because `t3 thread show` leaves out a message that waits behind a busy turn. Read-only. The text goes over stdin as hex: it stays off the process list, and sqlite3 cannot change its line ends.
+ */
+export function messageRecord(run: OwnerRunner, threadId: string, message: string): Promise<string> {
+  return (async () => {
+    if (!THREAD_ID_SHAPE.test(threadId) || isRelayTarget(threadId)) return "unreadable";
+    const db = process.env.ASK_OWNER_T3_DB || path.join(os.homedir(), ".t3/userdata/statev2.sqlite");
+    const text = `cast(x'${Buffer.from(message.trim(), "utf8").toString("hex")}' as text)`;
+    const sql = `select case when exists (select 1 from orchestration_v2_projection_messages where thread_id in ('${bareId(threadId)}', 'mcp:${bareId(threadId)}') and role = 'user'
+      and instr(json_extract(payload_json, '$.text'), ${text})) then 'here' else 'missing' end;`;
+    const res = await run("sqlite3", ["-readonly", "-cmd", ".timeout 3000", db], { timeout: 20_000, input: sql });
+    return (res.code === 0 && res.stdout.trim()) || "unreadable";
+  })();
+}
+
+/** What a send that T3 did not confirm came to. `record`: what `messageRecord` says afterwards. `noAnswer`: T3 gave no answer in time, so the message may still arrive. */
+export function failedSendState(record: string, noAnswer: boolean): "delivered" | "absent" | "unknown" {
+  if (record === "here") return "delivered";
+  return record === "missing" && !noAnswer ? "absent" : "unknown";
+}
+
+/**
+ * Sends `message` at most once, and not at all when T3's own record already shows it. For a message that must not arrive twice. Never throws.
+ * `mayBeSent`: an earlier try may have sent it (a restart in the middle of a step). It is then sent only when the record can be read and does not show it.
+ * `state`: "delivered"; "absent" (t3 said the send failed, and it is not in the record); "unknown" (it may be there or still arrive: the record cannot be read, or t3 gave no answer in time).
+ */
+export function deliverToThread(run: OwnerRunner, threadId: string, message: string, mayBeSent = false): Promise<{ state: "delivered" | "absent" | "unknown"; detail: string }> {
+  return (async () => {
+    try {
+      const before = await messageRecord(run, threadId, message);
+      if (before === "here") return { state: "delivered", detail: "" };
+      if (before === "unreadable" && mayBeSent) return { state: "unknown", detail: "a restart cut the first try short, and T3's record cannot be read" };
+      let noAnswer = false; // T3 may still be working on a send that was cut off
+      const watched: OwnerRunner = async (...call) => {
+        const res = await run(...call);
+        if (res.code === null || res.code === STOPPED_EXIT) noAnswer = true;
+        return res;
+      };
+      const { ok, detail } = await sendToThread(watched, threadId, message);
+      if (ok) return { state: "delivered", detail };
+      return { state: failedSendState(await messageRecord(run, threadId, message), noAnswer), detail };
+    } catch (err) {
+      return { state: "unknown", detail: String((err as Error)?.message ?? err).slice(0, 160) };
     }
   })();
 }
