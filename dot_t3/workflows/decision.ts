@@ -11,7 +11,7 @@
 // That post lives INSIDE `log-opened`, not in a step of its own, on purpose: T3 replays a waiting run on the current code, so a new step before the ask would run when an already waiting card is answered.
 // For the same reason the choice ids below must not change for a payload that is already on a card. Fix the input in decision-open instead.
 //
-// Choices: every caller choice becomes a safe id ([a-z0-9-], at most 40 characters; the original text moves to `description`), duplicates and a caller `other` are dropped, and `other` (requireReason) is always last.
+// Choices: every caller choice becomes a safe id ([a-z0-9-], at most 40 characters; the original text moves to `description`), duplicates and a caller `dismissed` or `other` are dropped, and `dismissed` (the owner waves the card away) and `other` (requireReason) are always last.
 // T3 itself refuses a signal at signal time (exit 1, nothing reaches this workflow) when the choice is not on the card or a choice marked requireReason has no reason (proved on T3 0.1.16). The checks here are
 // defence in depth for an answer that gets past that: a choice that is not on the card, is not a string or is missing is recorded as `other` with `choiceValid:false` and the raw text kept, and the reply to
 // the Coordinator says so; a choice that needs a reason (and `other`) with no reason is `reasonMissing:true` and the reply says so. Neither is a failed run: they are flags.
@@ -21,10 +21,10 @@
 // `droppedLinks: n`. Thread ids (`replyThreadId`, `mainThreadId`) must match /^[A-Za-z0-9._:-]{1,200}$/: a bad `replyThreadId` is treated as no reply thread (row `reply-undelivered`, "bad reply thread id"), a bad `mainThreadId` falls back to Main.
 //
 // The way back: `t3 workflow store set decision-inbox '"off"'`. With it set the run sends the question to Main as a chat message (never to the reply thread) and ends: outcome `off`.
-// Rows (workflows.jsonl, stage `decision`, every row has workflow, run and key): `opened` {urgent, mainNotified, and when that is false mainDetail and coordinatorTold (did the warning reach the Coordinator)}; `answered` {choice, choiceValid, reasonMissing, hasReason, dismissed (only when true: `other` with a reason that starts with "dismissed"), waitMs, answeredBy, rawChoice when invalid};
-// `timeout` {waitMs} (a timeout or `t3 workflow withdraw`); `off` {delivered, detail}; `off-notice-undelivered` {detail}; `reply-undelivered` {thread, detail, told} (T3's record does not show the answer in the waiting thread, or there is no thread: `thread` is then "") and `reply-unconfirmed` {thread, detail, told} (sent once, and the record cannot be read), where `told` lists each thread that was warned and whether that arrived. No outcome ends in `-failed` except `card-answer-forward-failed` (the forward-gate step: a forward that did not reach its gate's run, or with `uncertain: true` one that may have had no gate to reach): off, timeout and answered are normal ends.
+// Rows (workflows.jsonl, stage `decision`, every row has workflow, run and key): `opened` {urgent, mainNotified, and when that is false mainDetail and coordinatorTold (did the warning reach the Coordinator)}; `answered` {choice, choiceValid, reasonMissing, hasReason, waitMs, answeredBy, rawChoice when invalid};
+// `timeout` {waitMs} (a timeout or `t3 workflow withdraw`); `off` {delivered, detail}; `off-notice-undelivered` {detail}; `reply-undelivered` {thread, detail, told} (T3's record does not show the answer in the waiting thread, or there is no thread: `thread` is then "") and `reply-unconfirmed` {thread, detail, told} (the record cannot be read, so it may be there), where `told` lists each thread that was warned and whether that arrived. No outcome ends in `-failed` except `card-answer-forward-failed` (the forward-gate step: the forward did not reach the Coordinator, or it is not known which gate the card stood for): off, timeout and answered are normal ends.
 // The `answered` row is written BEFORE the reply is sent, so a failed reply adds a row and loses nothing.
-// One resume per answer: `deliverToThread` sends the answer again only while T3's own record does not show it in the waiting thread. When it gives up, the Coordinator (else Main) gets the answer with the words "look there first".
+// One resume per answer: the answer is sent once, and never again when T3's own record already shows it (`deliverToThread`). When it is not confirmed, one other thread, the Coordinator or else Main, gets the answer with the words "Look there first".
 // Every side effect is inside a journaled step, so a replay (a signal resumes the run) never sends a second message or writes a second row.
 import { URL } from "node:url";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
@@ -76,10 +76,10 @@ export function safeChoiceId(text: string, n: number): string {
   return id === "" ? `choice-${n}` : id;
 }
 
-/** The one choice list used for the card, `data` and answer checks: caller choices as safe ids, no duplicates, no caller `other`, then `other` (requireReason). */
+/** The one choice list used for the card, `data` and answer checks: caller choices as safe ids, no duplicates, then `dismissed` and `other` (requireReason), which no caller can set. */
 export function normaliseChoices(raw: unknown): DecisionChoice[] {
   const out: DecisionChoice[] = [];
-  const seen = new Set<string>(["other"]);
+  const seen = new Set<string>(["dismissed", "other"]);
   const list = Array.isArray(raw) ? raw : [];
   list.forEach((c: any, i: number) => {
     const text = typeof c === "string" ? c : String(c?.value ?? "");
@@ -93,6 +93,7 @@ export function normaliseChoices(raw: unknown): DecisionChoice[] {
     if (typeof c === "object" && c !== null && c.requireReason === true) choice.requireReason = true;
     out.push(choice);
   });
+  out.push({ value: "dismissed", description: "Set the card aside with no answer" });
   out.push({ value: "other", description: "None of these: say what you want", requireReason: true });
   return out;
 }
@@ -150,10 +151,11 @@ export interface ForwardInput {
 /**
  * Forward a folded card's answer to the gate's run, by code (step 3 of gate movers). A card that matches no open owner gate writes nothing (mode `none`).
  * When `reply` already put the answer in the Coordinator's thread, only the routing line follows it (`route`); otherwise the Coordinator gets the routing line and the answer text (`full`).
- * A failure writes `card-answer-forward-failed`, with `thread` when a send was tried, or `uncertain: true` when it is not known that the card stood for a gate. The gate stays on the open list until it is answered. It never throws.
+ * A failure writes `card-answer-forward-failed`, with `thread` when a send was tried. The gate stays on the open list until it is answered. It never throws.
  */
 async function forwardGateAnswer(p: ForwardInput): Promise<{ mode: string }> {
-  const fail = (detail: string, extra: Record<string, unknown> = { uncertain: true }) => {
+  if (p.choice === "dismissed") return { mode: "none" }; // no answer to deliver: the gate keeps waiting and stays on the open list
+  const fail = (detail: string, extra: Record<string, unknown> = {}) => {
     appendWorkflowRow({ workflow: "decision", run: p.runId, stage: "forward-gate", key: p.key, outcome: "card-answer-forward-failed", card: p.runId, detail, ...extra });
     return { mode: "failed" };
   };
@@ -171,11 +173,11 @@ async function forwardGateAnswer(p: ForwardInput): Promise<{ mode: string }> {
     if (typeof found.gate !== "string") return fail("open-items --match printed a gate that is not a key");
     const gate: string = found.gate;
     const at = gate.lastIndexOf(":");
-    if (at <= 0) return fail("gate key has no run id", {});
+    if (at <= 0) return fail("gate key has no run id");
     const gateRun = gate.slice(0, at);
     const name = gate.slice(at + 1);
     const sendLine = `decision-answer send --run ${gateRun} --wait ${name} --id ${p.key}-1 --choice ${p.choice} --reason-stdin`;
-    if (p.coordinatorId === "") return fail("no coordinator thread id", {});
+    if (p.coordinatorId === "") return fail("no coordinator thread id");
     const mode = p.coordinatorHasAnswer ? "route" : "full";
     const message = mode === "route"
       ? `Card ${p.runId} answers gate ${gate} with the answer above; deliver it once with: ${sendLine}`
@@ -212,7 +214,7 @@ export function mainNoticeText(p: { key: string; runId: string; decision: string
     `Choices: ${choicesLine(p.choices)}`,
     ...p.links.map((l) => `Link — ${l.label}: ${l.url}`),
     "",
-    `(For the agent in Main: reply with this decision and its recommendation in one to three plain sentences, then ask which choice. This message is not an answer: never choose, and answer no card until Michael answers in this chat. Then answer the card with the main-inbox skill. If Michael only waves the card away, answer it "other" with a reason that starts with "dismissed". Card ${p.key}, runId ${p.runId}, name decision.)`,
+    `(For the agent in Main: reply with this decision and its recommendation in one to three plain sentences, then ask which choice. This message is not an answer: never choose, and answer no card until Michael answers in this chat. Then answer the card with the main-inbox skill. If Michael only waves the card away, answer it "dismissed". Card ${p.key}, runId ${p.runId}, name decision.)`,
   ].join("\n");
 }
 
@@ -347,10 +349,12 @@ workflow(
     if (payload.timeout) askOpts.timeout = payload.timeout;
     const answer = yield* askOwner("decision", askOpts, owner);
 
+    let justAnswered = false; // still false after a restart: a journaled step does not run again
     const given = yield* step(
       "log-answered",
       { returns: Schema.Struct({ answered: Schema.Boolean, choice: Schema.String, text: Schema.String }) },
       Effect.gen(function* () {
+        justAnswered = true;
         const waitMs = Math.max(0, Date.now() - opened.startedAtMs);
         if (!Option.isSome(answer)) {
           row({ outcome: "timeout", waitMs });
@@ -365,7 +369,6 @@ workflow(
           choiceValid: j.choiceValid,
           reasonMissing: j.reasonMissing,
           hasReason: j.hasReason,
-          ...(j.choice === "other" && /^dismissed\b/i.test(j.ownReason) ? { dismissed: true } : {}),
           waitMs,
           answeredBy,
           ...(j.choiceValid ? {} : { rawChoice: j.rawChoice }),
@@ -379,19 +382,19 @@ workflow(
       "reply",
       { returns: Schema.Struct({ ok: Schema.Boolean }) },
       Effect.gen(function* () {
-        const res = replyThreadId === "" ? { state: "absent", detail: replyBad ? "bad reply thread id" : "no reply thread id" } : yield* Effect.promise(() => deliverToThread(runCommand, replyThreadId, given.text));
+        const res = replyThreadId === "" ? { state: "absent", detail: replyBad ? "bad reply thread id" : "no reply thread id" } : yield* Effect.promise(() => deliverToThread(runCommand, replyThreadId, given.text, !justAnswered));
         if (res.state === "delivered") return { ok: true };
         const warning =
           (replyThreadId === ""
             ? `Decision ${key} is answered, but it has no thread to go to (${res.detail}). Find who is waiting for it and pass it on once`
-            : `Decision ${key} is answered, but T3's record does not show the answer in thread ${replyThreadId}. Look there first. If it is not there, pass it on once`) + `, exactly as it stands below:\n${given.text}`;
-        // The Coordinator hears it, or Main when the Coordinator cannot.
+            : `Decision ${key} is answered, but it was not confirmed in thread ${replyThreadId} (${res.detail}). Look there first. If it is not there, pass it on once`) + `, exactly as it stands below:\n${given.text}`;
+        // The Coordinator hears it, or Main when it surely did not reach the Coordinator: two threads told to pass it on would resume the lead twice.
         const told: Array<{ thread: string; state: string }> = [];
         for (const id of new Set([thread.threadId, mainThreadId])) {
           if (id === "" || bareId(id) === bareId(replyThreadId)) continue;
           const { state } = yield* Effect.promise(() => deliverToThread(runCommand, id, warning));
           told.push({ thread: id, state });
-          if (state === "delivered") break;
+          if (state !== "absent") break;
         }
         row({ outcome: res.state === "absent" ? "reply-undelivered" : "reply-unconfirmed", thread: replyThreadId, detail: res.detail, told });
         return { ok: false };

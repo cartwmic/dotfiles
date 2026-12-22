@@ -16,7 +16,6 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import * as timers from "node:timers/promises";
 
 export interface OwnerRunner {
   (bin: string, args: string[], opts: { timeout: number; input?: string }): Promise<{ code: number | null; stdout: string; stderr: string }>;
@@ -276,56 +275,37 @@ export function sendToThread(
 }
 
 /**
- * What T3's own record says about `message` in `threadId`: "here", "missing", "no-thread" (no such thread), or "unreadable" (the database cannot be read, or the thread is on another machine).
+ * What T3's own record says about `message` in `threadId`: "here", "missing", or "unreadable" (the database cannot be read, or the thread is on another machine).
  * It reads the database because `t3 thread show` leaves out a message that waits behind a busy turn. Read-only. The text goes over stdin as hex: it stays off the process list, and sqlite3 cannot change its line ends.
  */
 async function messageRecord(run: OwnerRunner, threadId: string, message: string): Promise<string> {
   if (!THREAD_ID_SHAPE.test(threadId) || isRelayTarget(threadId)) return "unreadable";
   const db = process.env.ASK_OWNER_T3_DB || path.join(os.homedir(), ".t3/userdata/statev2.sqlite");
-  const ids = `('${bareId(threadId)}', 'mcp:${bareId(threadId)}')`;
   const text = `cast(x'${Buffer.from(message.trim(), "utf8").toString("hex")}' as text)`;
-  const sql = `select case
-    when exists (select 1 from orchestration_v2_projection_messages where thread_id in ${ids} and role = 'user' and substr(json_extract(payload_json, '$.text'), 1, length(${text})) = ${text}) then 'here'
-    when exists (select 1 from orchestration_v2_projection_threads where thread_id in ${ids} and deleted_at is null) then 'missing'
-    else 'no-thread' end;`;
+  const sql = `select case when exists (select 1 from orchestration_v2_projection_messages where thread_id in ('${bareId(threadId)}', 'mcp:${bareId(threadId)}') and role = 'user'
+    and substr(json_extract(payload_json, '$.text'), 1, length(${text})) = ${text}) then 'here' else 'missing' end;`;
   const res = await run("sqlite3", ["-readonly", "-cmd", ".timeout 3000", db], { timeout: 20_000, input: sql });
   return (res.code === 0 && res.stdout.trim()) || "unreadable";
 }
 
-// How long to wait before each new look, about 15 minutes in all: long enough for a restart of T3 or a thread that waits on a question. ASK_OWNER_DELIVERY_WAITS (comma-separated ms) is for tests.
-function deliveryWaits(): number[] {
-  return (process.env.ASK_OWNER_DELIVERY_WAITS || "60000,120000,240000,480000").split(",").map(Number);
-}
-
 /**
- * Sends `message` until T3 confirms it or T3's own record shows it, and never sends it again once it is there. Never throws. For a message that must arrive, and arrive once.
- * It looks before every send, so a step that a restart interrupted does not send twice. A send that timed out cannot arrive after the next one: stopping `t3 thread send` ends its session, and T3 refuses the late request.
- * `state`: "delivered"; "absent" (the record does not show it after the last try, or the thread does not exist); "unknown" (sent once, not confirmed, and the record cannot be read, so it is not sent again).
+ * Sends `message` at most once, and not at all when T3's own record already shows it. For a message that must not arrive twice. Never throws.
+ * `mayBeSent`: an earlier try may have sent it (a restart in the middle of a step). It is then sent only when the record can be read and does not show it.
+ * `state`: "delivered"; "absent" (not confirmed, and not in the record); "unknown" (it may be there: the record cannot be read).
  */
-export function deliverToThread(run: OwnerRunner, threadId: string, message: string): Promise<{ state: "delivered" | "absent" | "unknown"; detail: string }> {
+export function deliverToThread(run: OwnerRunner, threadId: string, message: string, mayBeSent = false): Promise<{ state: "delivered" | "absent" | "unknown"; detail: string }> {
   return (async () => {
-    let detail = "";
-    let sent = false;
     try {
-      for (const wait of [...deliveryWaits(), null]) {
-        const record = await messageRecord(run, threadId, message);
-        if (record === "here") return { state: "delivered", detail };
-        if (wait === null) return { state: record === "unreadable" ? "unknown" : "absent", detail };
-        if (!sent || record !== "unreadable") {
-          sent = true;
-          const res = await sendToThread(run, threadId, message);
-          if (res.ok) return { state: "delivered", detail };
-          detail = res.detail;
-          // The thread is on another machine: no record here will ever show the message, so there is nothing to wait for.
-          if (res.route === "relay") return { state: "unknown", detail };
-          if ((await messageRecord(run, threadId, message)) === "no-thread") return { state: "absent", detail };
-        }
-        await timers.setTimeout(wait);
-      }
+      const before = await messageRecord(run, threadId, message);
+      if (before === "here") return { state: "delivered", detail: "" };
+      if (before === "unreadable" && mayBeSent) return { state: "unknown", detail: "a restart cut the first try short, and T3's record cannot be read" };
+      const { ok, detail } = await sendToThread(run, threadId, message);
+      if (ok) return { state: "delivered", detail };
+      const after = await messageRecord(run, threadId, message);
+      return { state: after === "here" ? "delivered" : after === "missing" ? "absent" : "unknown", detail };
     } catch (err) {
-      detail = String((err as Error)?.message ?? err).slice(0, 160);
+      return { state: "unknown", detail: String((err as Error)?.message ?? err).slice(0, 160) };
     }
-    return { state: "unknown", detail };
   })();
 }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""scripts/decision-measures.py: M1 to M6 of the decision inbox, from fixture files (a workflows.jsonl and a copy of T3's table).
+"""scripts/decision-measures.py: M1 to M9 of the decision inbox, from fixture files (a workflows.jsonl and a copy of T3's table).
 
     python3 tests/t3-workflows/test_decision_measures.py
 """
@@ -9,12 +9,14 @@ import argparse
 import datetime
 import importlib.util
 import json
+import os
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts/decision-measures.py"
@@ -40,14 +42,19 @@ class Measures(unittest.TestCase):
         self.td = tempfile.TemporaryDirectory()
         self.dir = Path(self.td.name)
         self.addCleanup(self.td.cleanup)
+        env = mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.td.name})   # each run writes its own log line: never the real one
+        env.start()
+        self.addCleanup(env.stop)
         self.log = self.dir / "workflows.jsonl"
         self.db = self.dir / "statev2.sqlite"
 
     def write_log(self, rows):
         self.log.write_text("".join(json.dumps(r) + "\n" for r in rows) + "not json\n", encoding="utf-8")
 
-    def write_db(self, messages, table="orchestration_v2_projection_messages"):
+    def write_db(self, messages, table="orchestration_v2_projection_messages", threads=()):
         con = sqlite3.connect(self.db)
+        con.execute("create table orchestration_v2_projection_threads (thread_id text)")
+        con.executemany("insert into orchestration_v2_projection_threads values (?)", [(t,) for t in threads])
         con.execute(f"create table {table} (thread_id text, role text, created_at text, payload_json text)")
         for thread, role, at, text in messages:
             con.execute(f"insert into {table} values (?,?,?,?)", (thread, role, at, json.dumps({"text": text})))
@@ -79,11 +86,11 @@ class Measures(unittest.TestCase):
         self.assertEqual((first2["window"], first2["m3_answered_by"]), (2, {"Main": 1, "Michael": 1}))
 
     def test_only_a_card_the_owner_dismissed_counts_as_dismissed(self):
-        rows = [d(run=f"r{i}", key=f"k{i}", outcome="answered") for i in range(4)] + [d(run="r4", key="k4", outcome="answered", choice="other", dismissed=True)]
+        rows = [d(run=f"r{i}", key=f"k{i}", outcome="answered") for i in range(4)] + [d(run="r4", key="k4", outcome="answered", choice="dismissed")]
         rows += [d(run=r, key=r, outcome="timeout") for r in ("expired", "withdrawn", "replaced")] + [d(run="r1", key="k1", outcome="opened", mainNotified=False), d(run="r2", key="k2", outcome="opened", mainNotified=True)]
-        self.assertEqual(MEASURES.change_course(rows, set(), HOUR_AGO), {"m7_dismissed": ["k4"], "m7_dismissed_share": 0.2, "m8_lost_answers": [], "m8_check": [], "m9_not_shown_in_main": ["k1"], "change_course": False}, "1 in 5 is not above it")
-        self.assertTrue(MEASURES.change_course(rows + [d(run="r5", key="k5", outcome="answered", dismissed=True)], set(), HOUR_AGO)["change_course"], "2 of 6 is")
-        none = MEASURES.change_course([], set(), HOUR_AGO)
+        self.assertEqual(MEASURES.change_course(rows, {}, HOUR_AGO), {"m7_dismissed": ["k4"], "m7_dismissed_share": 0.2, "m8_lost_answers": [], "m8_check": [], "m9_not_shown_in_main": ["k1"], "change_course": False}, "1 in 5 is not above it")
+        self.assertTrue(MEASURES.change_course(rows + [d(run="r5", key="k5", outcome="answered", choice="dismissed")], {}, HOUR_AGO)["change_course"], "2 of 6 is")
+        none = MEASURES.change_course([], {}, HOUR_AGO)
         self.assertEqual((none["m7_dismissed_share"], none["change_course"]), (None, False), "no cards yet")
 
     def test_an_answer_t3_does_not_show_after_an_hour_is_lost(self):
@@ -92,18 +99,17 @@ class Measures(unittest.TestCase):
         unsure = d(run="r1", key="k1", outcome="reply-unconfirmed", thread="t", utc=old)
         absent = {**unsure, "outcome": "reply-undelivered"}
         forward = {**d(run="r1", key="k1", outcome="card-answer-forward-failed", utc=old), "stage": "forward-gate"}
-        for name, rows, arrived, lost, check in (
-            ("it did not arrive", [answered, absent], set(), 1, 0),
-            ("it timed out", [answered, unsure], set(), 1, 0),
-            ("it is in the record: late, or passed on", [answered, unsure], {1}, 0, 0),
-            ("the hour is not over", [answered, {**unsure, "utc": young}], set(), 0, 1),
-            ("no record to read", [answered, absent], None, 0, 1),
-            ("a notice failed, there was no answer", [d(run="r1", key="k1", outcome="off"), absent], set(), 0, 0),
-            ("it never reached its gate", [answered, forward], set(), 1, 0),
-            ("nobody knows if there was a gate", [answered, {**forward, "uncertain": True}], set(), 0, 1),
+        for name, rows, found, lost, check in (
+            ("it did not arrive", [answered, absent], {1: False}, 1, 0),
+            ("it timed out", [answered, unsure], {1: False}, 1, 0),
+            ("it never reached its gate", [answered, forward], {1: False}, 1, 0),
+            ("it is in the thread: late, or passed on", [answered, unsure], {1: True}, 0, 0),
+            ("the hour is not over", [answered, {**unsure, "utc": young}], {1: False}, 0, 1),
+            ("nothing here can tell", [answered, absent], {}, 0, 1),
+            ("a notice failed, there was no answer", [d(run="r1", key="k1", outcome="off"), absent], {1: False}, 0, 0),
         ):
             with self.subTest(name):
-                out = MEASURES.change_course(rows, arrived, HOUR_AGO)
+                out = MEASURES.change_course(rows, found, HOUR_AGO)
                 self.assertEqual((len(out["m8_lost_answers"]), len(out["m8_check"]), out["change_course"]), (lost, check, lost == 1))
 
     def test_a_time_without_a_zone_is_utc(self):
@@ -119,20 +125,21 @@ class Measures(unittest.TestCase):
         self.write_log([
             *failed("old", "reply-undelivered", "lead", "2026-12-01T00:00:00Z"),
             *failed("passed-on", "reply-undelivered", "lead"), *failed("came-late", "reply-unconfirmed", "mcp:lead"), *failed("unseen", "reply-unconfirmed", "lead"),
-            *failed("no-thread", "reply-undelivered", ""), *failed("just-now", "reply-unconfirmed", "lead", now), *failed("gate", "card-answer-forward-failed", "coord"),
+            *failed("no-thread", "reply-undelivered", ""), *failed("just-now", "reply-unconfirmed", "lead", now), *failed("gate", "card-answer-forward-failed", "coord"), *failed("elsewhere", "reply-unconfirmed", "far"),
         ])
         self.write_db([
-            ("mcp:lead", "user", "2026-12-22T10:05:00Z", "Decision passed-on: pick.\n(answered by Main)"),
+            ("mcp:lead", "user", "2026-12-22T10:05:00Z", "Passed on by the Coordinator:\nDecision passed-on: pick.\n(answered by Main)"),
             ("mcp:lead", "user", "2026-12-22T10:05:00Z", "Decision came-late: pick.\n(answered by Main)"),
             ("mcp:lead", "assistant", "2026-12-22T10:05:00Z", "Decision unseen: not a message to the thread"),
             ("other", "user", "2026-12-22T10:05:00Z", "Decision unseen: another thread"),
-            ("other", "user", "2026-12-22T10:05:00Z", "Decision no-thread: pick.\n(answered by Main)"),
             ("coord", "user", "2026-12-22T10:05:00Z", "Card gate answers gate run-9:ask (ask ask):\nx"),
-        ])
+        ], threads=("mcp:lead", "other", "coord"))
         r = run("--log", str(self.log), "--db", str(self.db), "--since", "2026-12-22")
         self.assertEqual(r.returncode, 0, r.stderr)
         out = json.loads(r.stdout)
-        self.assertEqual(([x["key"] for x in out["m8_lost_answers"]], [x["key"] for x in out["m8_check"]], out["change_course"]), (["unseen"], ["just-now"], True))
+        self.assertEqual(([x["key"] for x in out["m8_lost_answers"]], [x["key"] for x in out["m8_check"]], out["change_course"]), (["unseen"], ["no-thread", "just-now", "elsewhere"], True))
+        logged = json.loads((self.dir / "decision-measures/log.jsonl").read_text(encoding="utf-8"))
+        self.assertEqual([logged[k] for k in ("outcome", "since", "answered", "m7_dismissed", "m8_lost_answers", "m8_check")], ["change-course", "2026-12-22T00:00:00", 7, 0, 1, 3])
         self.assertEqual(run("--log", str(self.log), "--since", "yesterday").returncode, 2)
 
     def test_m2_checks_any_20_answers_not_just_the_first_20(self):
@@ -170,7 +177,7 @@ class Measures(unittest.TestCase):
 
 
     def test_proof_rows_are_not_counted(self):
-        # the live proof card (decision-open with a key starting proof-, plan section 4) writes decision rows: M1 to M6 skip them
+        # the live proof card (decision-open with a key starting proof-, plan section 4) writes decision rows: M1 to M9 skip them
         self.write_log([
             d(run="r1", key="k1", outcome="answered", choice="pick", choiceValid=True, answeredBy="Main"),
             d(run="p1", key="proof-cli-20261209-1", outcome="answered", choice="other", choiceValid=True, answeredBy="Main"),

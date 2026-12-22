@@ -401,13 +401,12 @@ await withT3({}, async (calls) => {
 }, relayedReply);
 """)
 
-    def test_a_relayed_message_with_no_confirmation_is_sent_once_and_reported_as_unknown_at_once(self):
-        # The Coordinator is on another machine, so T3's record here cannot show whether it arrived. It is not read, and nothing waits for it: the waits here outlast the test's own time limit.
+    def test_a_relayed_message_with_no_confirmation_is_sent_once_and_reported_as_unknown(self):
+        # The Coordinator is on another machine, so T3's record here cannot show whether it arrived. It is not read.
         scenario("relay-unknown", r"""
 resetAll();
 setRelay(GOOD_RELAY);
 process.env.ASK_OWNER_T3_DB = t3DbFile;
-process.env.ASK_OWNER_DELIVERY_WAITS = '600000,600000,600000';
 for (const [reply, state] of [[{ code: 0, stdout: '' }, { state: 'unknown', detail: 'relay reply empty' }], [relayedReply, { state: 'delivered', detail: '' }]]) {
   await withT3({}, async (calls) => {
     const ran = [];
@@ -415,6 +414,41 @@ for (const [reply, state] of [[{ code: 0, stdout: '' }, { state: 'unknown', deta
     same(await aoMod.deliverToThread(run, 'mcp:coord-thread', 'hello'), state, 'state');
     same([ran.length, ran.includes('sqlite3'), calls().length], [1, false, 1], state.state + ': one send, and the record here is not read');
   }, reply);
+}
+""")
+
+    def test_a_message_that_must_not_arrive_twice_is_sent_at_most_once(self):
+        scenario("deliver-once", r"""
+resetAll();
+for (const [before, mayBeSent, sendOk, after, state, sends] of [
+  ['here', false, true, null, 'delivered', 0],
+  ['here', true, true, null, 'delivered', 0],
+  ['missing', false, true, null, 'delivered', 1],
+  ['missing', true, true, null, 'delivered', 1],
+  ['unreadable', false, true, null, 'delivered', 1],
+  ['unreadable', true, true, null, 'unknown', 0],
+  ['missing', false, false, 'here', 'delivered', 1],
+  ['missing', false, false, 'missing', 'absent', 1],
+  ['missing', false, false, 'unreadable', 'unknown', 1],
+]) {
+  const looks = [before, after];
+  let sent = 0;
+  const run = async (bin) => {
+    if (bin !== 'sqlite3') { sent += 1; return { code: sendOk ? 0 : 1, stdout: '', stderr: 'socket hang up' }; }
+    const look = looks.shift();
+    return look === 'unreadable' ? { code: 1, stdout: '', stderr: 'locked' } : { code: 0, stdout: `${look}\n`, stderr: '' };
+  };
+  const got = await aoMod.deliverToThread(run, 'lead', 'hello', mayBeSent);
+  same([got.state, sent], [state, sends], JSON.stringify([before, mayBeSent, sendOk, after]));
+}
+// T3's record itself, read by the real sqlite3: the same thread under both spellings, a quote and a Windows line end, and only a message someone sent to the thread
+process.env.ASK_OWNER_T3_DB = path.join(tmpRoot, 'deliver.sqlite');
+const text = "it's\r\nso";
+for (const [message, state] of [[{ thread: 'mcp:lead', role: 'user', text }, 'delivered'], [{ thread: 'lead', role: 'user', text: `${text}\nand more` }, 'delivered'], [{ thread: 'lead', role: 'assistant', text }, 'absent'], [{ thread: 'other', role: 'user', text }, 'absent']]) {
+  makeT3Db(process.env.ASK_OWNER_T3_DB, { messages: [{ id: 'm1', at: Date.now(), ...message }] });
+  await withT3({ lead: 'socket hang up' }, async (calls) => {
+    same([(await aoMod.deliverToThread(runCommand, 'lead', text)).state, calls().length], [state, state === 'delivered' ? 0 : 1], JSON.stringify(message));
+  });
 }
 """)
 
