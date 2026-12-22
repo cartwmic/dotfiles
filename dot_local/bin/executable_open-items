@@ -23,7 +23,8 @@
 
     open-items --measures --baseline [--days N] [--json]
         Adds the old figure from workflows.jsonl (ask-owner rows of the last N days, default 8). Asks pair first-in, first-out by (run, ask). An ask is closed by
-        an ask-answered row, or by a run-end row (run-end-notified, notify-failed or notify-skipped that carries runOutcome). A still-open ask is ended only when
+        an ask-answered row, or by a run-end row (run-end-notified, notify-failed, notify-skipped or relay-queued-timeout that carries runOutcome; a later row the
+        watchdog wrote about the same notice, loggedBy "watchdog", closes nothing). A still-open ask is ended only when
         T3's status reads show a run whose title is "<workflow> <run>" that started before the ask (a PR-URL run has no name in its title, so only its run-end row closes it).
 
 The table is GATE_MOVERS_PATH, else ~/.local/share/agent-harness/workflow_clients/gate-movers.json. A missing or malformed table is not a
@@ -532,7 +533,7 @@ def match_mode(call, table):
 
 OVER_H, FLAG_H = 4, 12
 OLD_LIST_NAMES = ("approve-plan", "approve-merge")  # the only names the old open-items listed, by exact name
-RUN_END = ("run-end-notified", "notify-failed", "notify-skipped")  # closes a run only when the row also carries runOutcome
+RUN_END = ("run-end-notified", "notify-failed", "notify-skipped", "relay-queued-timeout")  # closes a run only when the row also carries runOutcome
 WORKFLOWS = "workflows.jsonl"
 
 
@@ -634,7 +635,7 @@ def baseline_measure(table, now, days, ended_rows, ended_failed, path):
                 answered += 1
                 if not queue:
                     del pending[(run, row.get("ask"))]
-        elif outcome in RUN_END and "runOutcome" in row:
+        elif outcome in RUN_END and "runOutcome" in row and row.get("loggedBy") != "watchdog":  # the watchdog settles a notice of an earlier end; a newer run can have the same name
             for key in [k for k in pending if k[0] == run]:
                 ended_log += pending.pop(key)
     open_rows, ended_t3 = [], 0
