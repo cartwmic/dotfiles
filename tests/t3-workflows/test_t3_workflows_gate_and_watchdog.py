@@ -259,8 +259,7 @@ runScenario(async () => {
     ['pending','running','waiting'].map(status => ({thread:type+'-'+status, type, status})));
   const live = [...openRuns, ...activeItems.map(i => i.thread), 'child','link','ask','background','watching'];
   const idle = ['done','finished-running','empty','settled-link','unrelated','background-done','old-session','watch-ended'];
-  const more = {background:{session:'s1'}, 'background-done':{session:'s2'}, 'old-session':{session:'s3'},
-    watching:{payload:{pullRequests:[{number:1},{number:2, watch:{passed:false}}]}},
+  const more = {watching:{payload:{pullRequests:[{number:1},{number:2, watch:{passed:false}}]}},
     'watch-ended':{payload:{pullRequests:[{number:1, watch:null, endedWatch:{passed:true}}]}}};
   makeT3Db(db, {
     threads: [...live.concat(idle).map(id => ({id, ...more[id]})), {id:'gone', deleted:true}],
@@ -271,8 +270,7 @@ runScenario(async () => {
       {id:'gone', thread:'gone', status:'running'},
     ],
     requests: [{thread:'ask', status:'pending'}, {thread:'done', status:'answered'}],
-    sessions: [{id:'s1', thread:'background', tasks:[{taskId:'t1'}]}, {id:'s2', thread:'background-done', tasks:[]},
-      {id:'s3', thread:'old-session', tasks:[]}, {id:'s0', thread:'old-session', tasks:[{taskId:'t0'}]}],
+    sqlFile: 'ledger-live-sessions.sql',
     subagents: [
       {id:'active', thread:'child', status:'running'},
       {id:'inactive', thread:'done', status:'idle'},
