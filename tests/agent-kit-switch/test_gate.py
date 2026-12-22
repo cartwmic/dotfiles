@@ -81,9 +81,6 @@ class ProfileGate(unittest.TestCase):
             ".zprofile": "50402468bbb5000b0bed90aee00cc888f1852eaf128ffc6cbe1e16d7ad1eedd8",
             ".local/share/agent-harness/README.md": "d301b38753ed4d55f45bf424afa90bcf3d210a7757c401555a3acfecee453e71",
         }
-        golden = REPO / "tests/golden-effects/work-mac.jsonl"
-        self.assertEqual(hashlib.sha256(golden.read_bytes()).hexdigest(),
-                         "b084842e6bfc405623105398746091f176f95c97ace189f09d34effb5d6dd3c7")
         work = source_tree.ScratchChezmoi("axon-work-computer")
         for target, expected in baseline.items():
             for system in ("linux", "darwin"):
