@@ -96,7 +96,7 @@ def plist(profile="personal", data=""):
 
 BAD = (
     # machine
-    "agentEvents: {machine: Work}", "agentEvents: {machine: my mac}", "agentEvents: {machine: ''}", "agentEvents: {machine: -x}",
+    "agentEvents: {machine: Work}", "agentEvents: {machine: my mac}", "agentEvents: {enabled: true, machine: ''}", "agentEvents: {machine: -x}",
     "agentEvents: {machine: 1mac}", "agentEvents: {machine: work_mac}", "agentEvents: {machine: mac.local}",
     "agentEvents: {machine: %s}" % ("a" * 33), "agentEvents: {machine: '<x>'}", "agentEvents: {machine: null}",
     # export
