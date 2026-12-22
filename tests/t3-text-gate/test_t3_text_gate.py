@@ -310,6 +310,8 @@ class Retry(Gate):
 
     WORD = "AsiaPacificTimeZones".upper()  # not a key; it is as long as an AWS key id and all capitals
     TITLE, TEXT, OTHER = "Rename " + WORD, "Why " + WORD + " is renamed.", "The description as it is now."
+    LOG = "kgate: step 2 is slow."  # a pattern looks for this at the start of a line
+    PLACE = "b.py line 9\n"
 
     def setUp(self):
         super().setUp()
@@ -384,18 +386,18 @@ class Retry(Gate):
     def test_a_comment_a_thread_reply_and_a_review_go_out_as_one_comment_and_the_rest_passes_without_the_text(self):
         fine = {"path": "a.py", "line": 7, "body": CLEAN}
         blocked = {"path": "b.py", "line": 9, "body": self.TEXT}
-        at_line = "b.py line 9: " + self.TEXT
         for tool, args, text, rest in (
                 ("pull_request_respond", {"body": self.TEXT}, self.TEXT, None),
-                ("pull_request_respond", {"reviewThreadId": "t", "resolved": True, "body": self.TEXT}, at_line, {"reviewThreadId": "t", "resolved": True}),
+                ("pull_request_respond", {"reviewThreadId": "t", "resolved": True, "body": self.TEXT}, self.PLACE + self.TEXT, {"reviewThreadId": "t", "resolved": True}),
                 ("pull_request_review", {"verdict": "approve", "expectedHeadSha": "abc", "body": self.TEXT}, self.TEXT, {"verdict": "approve", "expectedHeadSha": "abc"}),
                 ("pull_request_review", {"verdict": "request-changes", "body": self.TEXT}, self.TEXT, {"verdict": "request-changes", "body": "See my comment."}),
-                ("pull_request_review", {"verdict": "comment", "body": CLEAN, "comments": [fine, blocked]}, at_line, {"verdict": "comment", "body": CLEAN, "comments": [fine]}),
+                ("pull_request_review", {"verdict": "comment", "body": CLEAN, "comments": [fine, blocked]}, self.PLACE + self.TEXT, {"verdict": "comment", "body": CLEAN, "comments": [fine]}),
+                ("pull_request_review", {"verdict": "approve", "comments": [{**blocked, "body": self.LOG}]}, self.PLACE + self.LOG, {"verdict": "approve"}),
                 ("comment_on_issue", {"key": "#5", "body": self.TEXT}, self.TEXT, None)):
             with self.subTest(tool=tool, args=args):
                 kind = "issue" if tool == "comment_on_issue" else "pr"
                 self.assertEqual(self.retry(tool, args, text), [kind, "comment", "5", "--repo", "acme/public", "--body-file", text])
-                self.assertEqual("name its file and line in the text" in self.refusal, kind == "pr")
+                self.assertEqual("put its file and line on a line of their own above the text, which stays as it was" in self.refusal, kind == "pr")
                 if rest:
                     self.assertRegex(self.refusal, "again without the (blocked )?text")
                     self.assertIsNone(self.call("claude", tool, rest)[0])
