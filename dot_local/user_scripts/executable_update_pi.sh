@@ -75,9 +75,10 @@ finish() {
 trap finish EXIT
 trap 'refuse EINTR "the Pi update was stopped before it finished.$(stays)"' HUP INT TERM
 
+free_kb() { df -Pk "$install" 2>/dev/null | awk 'NR == 2 { print $4 }'; }
 # refuse_step CODE "why": for a step that failed. A full disk or a dead network is the reason worth showing, whichever step met it.
 refuse_step() {
-  free=$(df -Pk "$install" 2>/dev/null | awk 'NR == 2 { print $4 }') || free=
+  free=$(free_kb) || free=
   if [ "${free:-1024}" -lt 1024 ] || grep -Eqi 'ENOSPC|no space left' "$log"; then
     refuse ENOSPC "the disk is full, so the new Pi could not be prepared.$(stays)"
   fi
@@ -146,6 +147,15 @@ prepare_trial() {
   printf '{"packages":["https://%s"]}\n' "${helper#git/}" > "$trial_agent/settings.json"
 }
 run prepare_trial || refuse_step EWRITE "could not prepare a trial copy of Pi.$(stays)"
+
+# Look now: npm can fill the disk without an error, and Pi's updater then removes the broken result, so afterwards the disk looks free again.
+# A new Pi is about as large as this one; the half on top is for npm's own cache and the patches' backups (Pi 1.10.0: 169 MB, its cache 27 MB).
+free=$(free_kb) || free=
+size=$(du -sk "$trial_agent/install/releases/$old" 2> /dev/null | awk '{ print $1 }') || size=
+need=$((${size:-0} * 3 / 2))
+if [ "${free:-$need}" -lt "$need" ]; then
+  refuse ENOSPC "the disk is too full: $((free / 1024)) MB free, and a new Pi needs about $((need / 1024)) MB.$(stays)"
+fi
 
 say "downloading the newest Pi into the trial copy"
 download() { cd "$trial" && PI_CODING_AGENT_DIR="$trial_agent" "$trial_agent/bin/pi" update --self; }

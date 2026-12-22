@@ -329,6 +329,15 @@ class UpdatePi(unittest.TestCase):
         with self.subTest("while npm downloads"):
             (self.t / "on-download").write_text('echo "npm error code ENOSPC" >&2; echo "npm error nospc no space left on device" >&2; exit 1\n')
             self.assert_stays("ENOSPC", "failed", "the disk is full")
+        with self.subTest("npm fills it and says nothing"):
+            # What a real full disk did: npm "added 122 packages", Pi's updater found the result broken and removed it, so the disk looked free again.
+            # The script must therefore see before the download that a second release does not fit.
+            (self.t / "on-download").write_text('echo "Error: Managed Pi smoke test returned version ; expected 1.2.0." >&2; exit 1\n')
+            (self.install / f"releases/1.1.0/{PACKAGE}/dist/large.js").write_bytes(bytes(4_000_000))
+            executable(self.bin / "df", "#!/bin/sh\necho 'Filesystem 1024-blocks Used Available Capacity Mounted on'\necho '/dev/small 9000 6000 3000 67% /'\n")
+            r, _ = self.assert_stays("ENOSPC", "failed", "the disk is too full: 2 MB free, and a new Pi needs about ")
+            self.assertNotIn("downloading", r.stdout)
+            (self.bin / "df").unlink()
         with self.subTest("while the trial copy is made"):
             executable(self.bin / "cp", '#!/bin/sh\necho "cp: write error: No space left on device" >&2\nexit 1\n')
             self.assert_stays("ENOSPC", "failed", "the disk is full")
@@ -402,17 +411,19 @@ class UpdatePi(unittest.TestCase):
             executable(self.bin / name, f'#!/bin/sh\nif [ -f "$T/left" ]; then read -r n < "$T/left"; if [ "$n" = 0 ]; then kill -9 0; fi; echo $((n - 1)) > "$T/left"; fi\nexec /bin/{name} "$@"\n')
         fresh = self.t / "fresh"
         shutil.copytree(self.home, fresh, symlinks=True)
-        left, seen = self.t / "left", []
-        for step in range(100):
+        left, seen, killed = self.t / "left", [], True
+        while killed:
+            step = len(seen)
             left.write_text(f"{step}\n")
             attempt = self.start()
             out, err = attempt.communicate(timeout=60)
             left.unlink()
+            killed = attempt.returncode == -signal.SIGKILL
             self.assertIn(self.current(), ("1.1.0", "1.2.0"))
             self.assertEqual(self.unpatched(), [], f"killed at step {step}")
             seen.append(self.current())
-            if attempt.returncode != -signal.SIGKILL:
-                break
+            if not killed:
+                continue
             r = self.script()
             self.assertEqual((r.returncode, self.current(), self.unpatched()), (0, "1.2.0", []), f"after a kill at step {step}: {r.stdout}{r.stderr}")
             # Killed after the switch, the oldest release stays until the next move clears it.
