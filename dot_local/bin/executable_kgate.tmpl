@@ -3368,7 +3368,7 @@ PY_NAME = re.compile(r"(\w+(?:(?:\.|::)\w+)*)(\[.*\])?")   # Class.test_z, Class
 USES_PYTEST = re.compile(r"^\s*(?:import|from)\s+pytest\b", re.M)
 JS_RUNNER = re.compile(r"""(?:from|import|require\()\s*["'](vitest|node:test|bun:test)["']""")
 SUMMARIES = (   # the line each runner ends with: `count` is the number of skipped tests, `words` the text that names it when there are any
-    re.compile(r"^Ran \d+ tests? in .*\n\n(?:OK|FAILED|NO TESTS RAN)(?P<words>.*)$", re.M),                                                   # unittest
+    re.compile(r"^Ran \d+ tests? in .*\n(?:(?!Ran \d+ tests? in ).*\n)*(?:OK|FAILED|NO TESTS RAN)(?P<words>| \(.*\))$", re.M),                # unittest; what the tests printed can stand between its two lines
     re.compile(r"^(?:=+ )?(?P<words>(?:\d+ [a-z]+(?:, )?)+|no tests ran) in [\d.]+s\b", re.M),                                               # pytest
     re.compile(r"^(?:#|\u2139) skipped (?P<count>\d+)$", re.M),                                                                              # node --test
     re.compile(r"^ *Tests  +(?P<words>.*)\(\d+\)$", re.M),                                                                                   # vitest

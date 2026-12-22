@@ -135,6 +135,12 @@ class Skips(unittest.TestCase):
                 (" 3 pass\n 1 skip\n 0 fail\n", 1), (" 3 pass\n 0 fail\n", 0)):
             self.assertEqual(K.skipped_tests(text), want, text)
 
+    def test_what_the_tests_printed_can_stand_between_the_two_lines_of_a_summary(self):
+        # a job writes one stream: what the tests printed comes out when the runner ends, after "Ran" and before its result
+        self.assertEqual(K.skipped_tests("Ran 150 tests in 11.091s\n\n\nrules: 140   lag: 25\n  lag  A-01\nOK (skipped=4)\n"), 4)
+        self.assertEqual(K.skipped_tests("Ran 9 tests in 1.0s\n\nOK\nprinted by a test\nFAILED (failures=1, skipped=9)\n"), 9, "an OK that a test printed is not the result")
+        self.assertIsNone(K.skipped_tests("Ran 9 tests in 1.0s\n\nprinted by a test\nOKAY then\n"), "no result line: unknown")
+
     def test_no_summary_is_unknown_and_never_0(self):
         self.assertIsNone(K.skipped_tests("Traceback: no module\n0 skipped, said a log line\n"))
         self.assertIn("skips unknown", K.test_line("here", 1, "boom\n"))
