@@ -10,6 +10,7 @@ import gzip
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -275,6 +276,20 @@ class CompleteWindowDefault(unittest.TestCase):
             doc = json.loads((out / "instructions" / "compliance.json").read_text())
             # recall's project: tag is a filter, not a retain tag: it is not counted
             self.assertEqual(doc, {"lead": {"hindsight:recall": 1, "hindsight:retain": 3, "hindsight:retain_project_tagged": 2, "hindsight:sync_retain": 1}})
+
+
+class MissingRuleFile(unittest.TestCase):
+    def test_a_missing_rule_file_stops_every_script_and_is_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            alone = Path(tmp) / "share" / "steward-checks" / "audit-1116"
+            shutil.copytree(AUDIT, alone)
+            for script in ("A-spend-map/spend_map.py", "B-rework/rework_run.py", "C-time/time_map.py", "D-instructions/instruction_load.py"):
+                with self.subTest(script=script):
+                    p = subprocess.run([sys.executable, "-I", str(alone / script), "--start", START, "--end", END, "--out", str(Path(tmp) / "none")], env=dict(os.environ, HOME=tmp, PYTHONDONTWRITEBYTECODE="1"),
+                                       cwd=tmp, capture_output=True, text=True, timeout=300)
+                    self.assertNotEqual(p.returncode, 0)
+                    self.assertIn("thread_seats.py is missing", p.stderr)
+                    self.assertNotIn("Traceback", p.stderr)
 
 
 if __name__ == "__main__":

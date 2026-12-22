@@ -88,7 +88,7 @@ Refuse a claim flagged as unsupported by its evidence.
 
 ## Claude seat permissions
 
-The seat policy defines class membership and the seats that deny each class. These proofs check the rendered deny lists.
+The seat policy defines class membership and the settings that deny each class. On personal, only the builder, scout and homelab chat settings deny any. These proofs check the rendered deny lists.
 
 <!-- rule deny-artifacts tier=3 proof=seat.artifact -->
 Deny the built-in artifact tool.
@@ -118,7 +118,7 @@ Deny agent messages and stops.
 Deny design synchronization.
 
 <!-- rule deny-thread-control tier=3 proof=seat.t3_orchestration -->
-Deny thread orchestration.
+Deny every T3 tool but the one that hands back a result.
 
 <!-- rule deny-notifications tier=3 proof=seat.notify -->
 Deny push notifications on the personal scout seat.

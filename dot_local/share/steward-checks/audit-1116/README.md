@@ -2,6 +2,8 @@
 
 Four pieces that measure where tokens, cost and time went over a window of agent work. The weekly steward `steward-retro-token-audit` reruns them for the last 7 days. They only read: transcripts under `~/.claude/projects`, the T3 database `~/.t3/userdata/statev2.sqlite` and the review logs under `~/.local/share/agent-traces/emitted/review`. They depend on nothing in the coordinator checkout.
 
+A thread's seat (lead, builder, reviewer, planner) comes from one rule, shared with the daily check of dropped asks: `thread_seats.py` in the auditing-obligations skill. `lead_rule.py` loads it, and every script stops if it is missing.
+
 Run each script as `python3 <path>` (no `chmod` needed). Python 3 standard library only.
 
 ## Output

@@ -25,7 +25,7 @@ An omission or missing input belongs to the whole report and points to line 1.
   occur in a cited span on that line or, without a local citation, in a declared
   or cited source. A quote without supporting evidence fails.
 - Name every declared input, including excluded ones. Explain exclusions for the
-  recall reader. Use snapshots for web evidence and include scope files as sources.
+  reviewers. Use snapshots for web evidence and include scope files as sources.
 - Equations use multiplication and division before addition and subtraction.
   Mark a count breakdown with a total or repeat the unit in each part.
   For Markdown or HTML table totals use Total, Sum, Grand
@@ -41,37 +41,67 @@ the evidence paths in `sources` and optional `instructions`, `projectPath` (root
 and `notifyThreadId`. Both `scope` and `sources` must be non-empty. Legacy `contextPaths` adds one file per line to the declared sources. Project ID
 syntax is checked locally. T3 resolves the project when starting a reader.
 
-Identify the author with `writer`. Supply `writerModel` for a custom label or to
-name the model that actually wrote the file. Otherwise the workflow looks up
-the writer in all configured seats and reviewers, then checks the label for a
-whole model name such as `opus` in `trust 2.2 planner (opus 5.5)`. A missing or
-ambiguous family stops sign-off before review. Reviewers must have a known
-family outside the families that wrote these bytes.
+A page fails only for something misleading: a false claim, or a hidden risk or
+omission that would change the reader's decision. Everything else a reviewer
+says is a note. Notes are listed and never block. Designs and plans go out as
+drafts and do not come here.
 
-1. The workflow adds `--by WRITER` and `--writer-model MODEL` to the check
-   and supplies the candidate IDs as a JSON list in `--reviewer-models`.
-   The receipt records the writer model and lists eligible reviewer models.
-   Direct callers can omit the writer model when the writer label identifies
-   one family. Both judgments must include the reviewer’s `model` and `reader` ID.
-   Errors stop it before either reader starts.
-2. Two independent read-only threads run in parallel. Precision reads from the
-   report to the evidence, checking claims, attribution, units and headlines.
-   Recall reads from the evidence to the report, looking for missing constraints,
-   counterexamples and contradictions. Each returns the reviewed digest, source
-   paths, cleared section IDs, findings and a verdict.
-3. The workflow excludes the writer’s reviewer name, model and model family. It passes both results, reviewer models and thread IDs to
-   `vouch judge FILE --submission ID` on stdin. This local interface trusts the
-   workflow and local record store. It refuses incomplete passes, conflicting
-   verdicts, duplicate readers, writers, stale inputs and repeat submissions.
-   A recorded failure still needs the author to fix the report and resubmit.
+1. The workflow adds `--by WRITER` to the check. The check itself takes every
+   reviewer from the seat table, whoever wrote the page; a caller cannot choose them.
+   Mechanical errors stop it before any reader starts.
+2. One fresh read-only thread per reviewer runs in parallel. Each answers both
+   questions: is anything false, and is a risk, constraint or contrary evidence
+   hidden or left out? It returns `file_sha256`, `unread` (what it could not read)
+   and `findings`. A finding has `kind` (`false-claim`, `hidden-risk` or `note`),
+   `section` and `detail`. The two blocking kinds also say in `misleads` what a
+   reader would wrongly believe or decide.
+3. A reply is read only in exactly that form: no other field and every text filled. T3
+   refuses a wrong shape when the reviewer hands it over and asks for a corrected one;
+   `judge` checks the rest. Nothing is guessed. A reply nobody can read may hold a risk, so
+   it blocks that review as `unreadable-reply`, with the reply itself or the thread
+   that holds it. The same goes for a reader whose turn ended with nothing T3 accepted.
+4. A readable reply with another digest, or with something in `unread`, leaves the review
+   incomplete, and so does a reader that never started or was cut short twice. (After the
+   first time it is asked once more, in a fresh thread.) What its readers did find still counts.
+   After an incomplete review or an unreadable reply the page's checks count as not run: it can
+   be neither signed off nor waived.
+5. A false claim or hidden risk holds for that exact text and evidence until one of them
+   changes or the owner waives it. A new submission of the same text is refused before any reader
+   starts, with the finding, and a later or parallel review of it cannot overrule the
+   finding. This covers a copy under another name whose records are in the same folder,
+   and the same evidence kept in another place or named by another path. A copy checked in
+   another folder has its own records, so there every reader reads it afresh.
+   An unreadable reply does not hold: submit the same text again, and every reader reads
+   it again in full. The first readable review decides, so asking again cannot remove a
+   finding. Read the unreadable reply too: a risk only it names is not carried over.
+6. The workflow passes every try, by reviewer name and with each `model` and
+   `reader` thread ID, to `vouch judge FILE --submission ID` on stdin; a try that failed
+   says why in `failed`, and in `refused` whether its thread may hold a reply. This local
+   interface trusts the workflow and local record store. It refuses a missing or
+   extra reviewer, another model, a thread that wrote the file or already read it, a
+   reader asked again after it replied, and a submission already judged. When the file or
+   its evidence changed or went missing during the review it records what was found and exits 1.
+   It prints `findings`, `incomplete` and `retried` (reviewer, thread and reason) and
+   `round`: the counted reviews of this path since it last signed off, this one included.
+   A review counts when every reader finished or one of them found something misleading.
+   `round` is 0 when this one does not count. The number is saved with the review: one more
+   than the last number saved for this path, or 1 when that review left the page signed off or
+   the owner has waived it since. Overlapping reviews are numbered in the order they finish.
+   Reading the last number and saving the next one is one step under a lock, so two reviews
+   never share a number. Reviews saved before numbers were stored count as nothing: the
+   first review of a page after that is round 1.
 
-The result includes `passed`, `outcome`, `rounds` (zero or one), `findings`,
-`cached`, `summary` and `verifyExit` (-1 when verification did not run).
-Only sections cleared by both readers in the preceding submission can be reused.
+The result includes `passed`, `outcome` (`passed`; `blocked`, a reader found something
+blocking; `reviewer-failed`, nobody did but the review is incomplete; or `check-failed`),
+`rounds` (one when this review counts, else zero), `findings`,
+`cached`, `summary` and `verifyExit` (-1 when verification did not run). A passed
+run lists its notes in `findings` and `summary`.
+A section with no blocking finding in the preceding submission can be reused. A
+blocking finding about the whole report (`global`) clears no section.
 Section IDs are first line numbers, split at Markdown or HTML headings. The
 start line and section bytes must match. Any change to a cited or declared source
-hash, source inventory, root, writer, writer model, project, bar, scope text or instructions
-invalidates the cache. Both readers still check the report as a whole.
+hash, source inventory, root, writer, reviewers, project, bar, scope text or instructions
+invalidates the cache. Every reader still checks the report as a whole.
 
 ## Delivery
 
@@ -141,18 +171,26 @@ The ledgers are never written. Any read, decode, payload, or log-corroboration f
 
 ## Records and measures
 
-The append-only `<dir>/.vouch/records.jsonl` defaults to the report folder.
+The append-only `<dir>/.vouch/records.jsonl` defaults to the report folder. One command writes to it at a time.
 Content, command and lowering records retain the kit format. Mechanical checks
 record evidence and scope hashes, section hashes, errors and the submission ID.
-Judgment records add cleared sections and findings. A torn final line is ignored
+`judge` appends one `precision` record, failed by any false claim, and one `recall`
+record, failed by any hidden risk. An unreadable reply or an incomplete review fails both.
+Both hold the readers (name, model, thread), the cleared sections, every finding, notes
+included, and the `incomplete` and `retried` reviewers. The second of the two also holds
+`round` and `signed` (the page was signed off once this was saved) when the review counts,
+so a save that is cut off has no number. A torn final line is ignored
 with a warning and removed on append. Other malformed JSON fails closed.
 
 Each command and workflow writes to
 `${XDG_STATE_HOME:-~/.local/state}/agent-ops/vouch.jsonl` (override with
-`VOUCH_LOG`). Workflow rows include elapsed time, document name, submission,
-rounds, outcome, finding types and reused section count. They also go to
-`workflows.jsonl`. Revisit the design if fewer than 90% of at least ten distinct
-documents pass within two submissions, median duration exceeds five minutes,
-or one confirmed false claim or material omission escapes sign-off.
+`VOUCH_LOG`). Workflow rows include elapsed time, document name, `page` (the first
+12 hex digits of the SHA-256 of its absolute path), submission, outcome, blocking
+finding kinds, `notes`, reused section count, `reviewers`, `failures` (`reviewer` and
+`reason` of each try that was repeated or left the review incomplete), `error` (why the workflow itself stopped)
+and `round` (0 when no review counted). They also go to `workflows.jsonl`.
+
+Change course if one misleading page passes, or if checks take more than 2 rounds
+on average over 10 pages.
 
 To undo, revert the merge with `git revert -m 1 MERGE_COMMIT`.

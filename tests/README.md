@@ -81,6 +81,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/coordinator-helper-gate/` | Render dot_pi/private_agent/extensions/coordinator-helper-gate/config.json.tmpl for both desktop profiles with the real chezmoi. |
 | `tests/coordinator-pull-main/` | The daily pull of the work coordinator checkout. |
 | `tests/coordinatord-keeper/` | `coordinatord-keeper`: parks and unparks the coordinatord container on the agent host pod. |
+| `tests/council/` | The council skill’s independent reviews, evidence checks and comparison of ideas. |
 | `tests/cursor/` | Cursor as a harness: `apply_harness_config.sh cursor` (MCP file, except `cursor-exclude.txt`, and skills, on both profiles), parity with the canonical files, the Shell guard, the artifact adapter hooks, the agent-check relay and `cursor-mcp-login`. |
 | `tests/decisions-scan/` | Black-box test for dot_local/bin/executable_decisions-scan with a scripted judge (DECISIONS_SCAN_JUDGE), so no model runs. |
 | `tests/deriving-readable-docs/` | The deriving-readable-docs skill's scripts (`assemble.py`, `slice.py`, `lint_main.py`, `check_citations.py`, `score.py`, `surfaces.py` and the rest), its SKILL.md and the logs they leave. |
@@ -112,6 +113,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/lead-turn-end/` | Where the lead's turn-end Stop hook is registered, and which sessions the script skips. |
 | `tests/leak-guard/` | `leak-guard` and the `gh` wrapper, as processes with a fake `claude` and a fake `gh`: the two layers and the Pi fallback, hidden terms, repo context, the installers, and the wrapper's budget, classification, policy, rewrites, log and PATH order. |
 | `tests/learnings-monitor/` | Proofs for the learnings-monitor Pi extension: core, profile render, UI and source preview. |
+| `tests/leaving-pr-comments/` | The leaving-pr-comments skill’s checks for attribution, duplicate replies and thread resolution. |
 | `tests/lint-timing-waits/` | `scripts/lint-timing-waits`: finds waits in test code that depend on the clock. |
 | `tests/live/` | Manual live proofs (shell scripts) that need a real cluster, a work Mac or a deployed harness; not a test suite. |
 | `tests/log-probe/` | Black-box test for dot_local/share/agent-harness/bin/executable_log-probe. |
@@ -141,6 +143,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/pr-open/` | Black-box test for dot_local/bin/executable_pr-open. |
 | `tests/pr-record/` | The release-bump descriptions carry no agent bookkeeping, `pr-record` fills the PR record, and the reviewer brief reaches both desktop profiles. |
 | `tests/pr-redact/` | Black-box test for dot_local/bin/executable_pr-redact. |
+| `tests/pr-thread-reply/` | `pr-thread-reply` checks, posts and verifies comments and resolves eligible bot threads. |
 | `tests/prior-art-clone/` | Black-box tests for dot_local/bin/executable_prior-art-clone: the folder is deleted on exit, error and signal, the size cap stops a run, and only its own folder is deleted. Red controls cut each protection out of a copy; `mutate.sh` does the same to the real file, in a kgate pod. |
 | `tests/rules/` | Rulebook syntax, render drift and seeded proof failures. |
 | `tests/profiles/` | Profile gating: the work-Mac golden file matches every checkout file its capture copies (digests, exec bits, short plain-text files, deletions, additions under the copied directories, other/ clones, and the applied instances_reconcile.sh copy), every one-profile path has a row in docs/profiles.md, no Python bytecode is managed, the personal profile is decoupled from the coordinator, and the Cursor, formal-verification, shared-text and Windows rows hold. |
