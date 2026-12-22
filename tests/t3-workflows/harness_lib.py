@@ -351,7 +351,7 @@ print(mode)
 `);
 const setStanding = (out) => fs.writeFileSync(standingMode, typeof out === 'string' ? out : JSON.stringify(out));
 const setStandingAck = (m) => fs.writeFileSync(standingAck, m);
-// What settle leaves for the message: the ledger and NEW.tsv, with the column lists of the real standing.py. RUNID stands for the run's id. A row is {id, reason, state?, pending?, ...}; `files` replaces or adds files.
+// What settle leaves for the message: the ledger, with the column list of the real standing.py. RUNID stands for the run's id. A row is {id, state?, pending?, ...}; `files` replaces or adds files.
 const realStanding = fs.readFileSync(path.resolve(path.dirname(process.argv[3]), '../..', 'dot_local/share/agent-harness/canonical/skills/auditing-obligations/scripts/standing.py'), 'utf8');
 const columnsOf = (name) => JSON.parse(new RegExp(`^${name} = (\\[.*\\])$`, 'm').exec(realStanding)[1]);
 const setReport = (rows, files = {}) => {
@@ -359,7 +359,6 @@ const setReport = (rows, files = {}) => {
   const ledger = rows.map((r) => ({ state: 'open', pending: 'RUNID', ...r }));
   fs.writeFileSync(standingReport, JSON.stringify({
     'open.tsv': `# window_end=2030-01-02T00:00:00.000Z run_id=RUNID settled_at=2030-01-03T00:00:00.000Z\n${table(columnsOf('LEDGER_COLUMNS'), ledger)}`,
-    'runs/RUNID/NEW.tsv': table(columnsOf('NEW_COLUMNS'), rows),
     ...files,
   }));
 };

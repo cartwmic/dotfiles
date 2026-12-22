@@ -77,41 +77,31 @@ async function waitForSettle(skill: string, runId: string, until: number): Promi
   }
   return true;
 }
-// The rows of a table the skill's script wrote (tab-separated, one header line), by column name. A line with another number of cells, or a missing column, throws: a damaged table is never guessed at.
-function readTable(lines: string[], file: string, columns: string[]): Record<string, string>[] {
-  const [header, ...rows] = lines.filter((l) => l.trim()).map((l) => l.split("\t"));
-  if (!header || columns.some((c) => !header.includes(c)) || rows.some((r) => r.length !== header.length)) throw new Error(`${file} is damaged`);
-  return rows.map((r) => Object.fromEntries(header.map((c, i) => [c, r[i]])));
+// The message for a settled run, or HEALTHY when it has nothing to send. It comes from one place: the ledger rows whose `pending` is this run, which are exactly the rows the ack clears, so what is sent and what is
+// marked delivered cannot differ. (A finding closed since the settle has no `pending` left.) It throws when the ledger's last settled run is another one, or when the ledger is damaged: it is never guessed at.
+export function reportFromLedger(ledgerText: string, runId: string, checkText: string, notRead: string[], ledgerFile: string): string {
+  const [first = "", header = "", ...lines] = ledgerText.split("\n").filter((l) => l.trim());
+  if (!runId || !first.split(" ").includes(`run_id=${runId}`)) throw new Error(`${ledgerFile} was not last settled by run ${runId}`);
+  const columns = header.split("\t");
+  const cells = lines.map((l) => l.split("\t"));
+  if (["id", "first_seen", "pending", "words", "target", "verdict", "evidence"].some((c) => !columns.includes(c)) || cells.some((r) => r.length !== columns.length)) throw new Error(`${ledgerFile} is damaged`);
+  const send = cells.map((r) => Object.fromEntries(columns.map((c, i) => [c, r[i]]))).filter((r) => r.pending === runId);
+  if (!send.length) return "HEALTHY";
+  const verdicts = [...new Set(send.map((r) => r.verdict))].map((v) => `${send.filter((r) => r.verdict === v).length} ${v}`).join(", ");
+  const cost = Number(/^prev_cost_usd: ([\d.]+)$/m.exec(checkText)?.[1] ?? NaN);
+  const costText = Number.isNaN(cost) ? "not known" : `$${cost.toFixed(2)}${cost > 40 ? ", over $40" : ""}`;
+  return [
+    `Findings: ${send.length} (${verdicts}). List price for everything on this machine during the previous run, an upper bound: ${costText}. Not read: ${notRead.length}. Every open finding: ${ledgerFile}`,
+    ...send.map((r) => `\n${r.id} ${r.verdict}, first seen ${r.first_seen}: ${r.target}\nasked: ${r.words}\nfound: ${r.evidence}`),
+    ...(notRead.length ? [`\nNot read:\n${notRead.join("\n")}`] : []),
+  ].join("\n");
 }
-// The message for a settled run, written from the rows `standing.py settle` saved (NEW.tsv); HEALTHY when there are none. It throws when the ledger's last settled run is another one, when a table is damaged, and
-// when a finding the ack would clear is not in NEW.tsv, or when a finding to send does not say what the ledger says now. A finding closed since the settle is left out, as settle does.
 function settledReport(skill: string, runId: string, checkText: string): string {
   const dir = path.join(skillStateDir(skill), "standing");
   const ledgerFile = path.join(dir, "open.tsv");
-  const [first, ...ledgerLines] = fs.readFileSync(ledgerFile, "utf8").split("\n");
-  if (!first.split(" ").includes(`run_id=${runId}`)) throw new Error(`${ledgerFile} was not last settled by run ${runId}`);
-  const ledger = readTable(ledgerLines, ledgerFile, ["id", "state", "pending", "verdict", "evidence"]);
-  const newFile = path.join(dir, "runs", runId, "NEW.tsv");
-  const found = readTable(fs.readFileSync(newFile, "utf8").split("\n"), newFile, ["id", "reason", "target", "words", "verdict", "evidence"]);
-  const ids = new Set(found.map((r) => r.id));
-  const leftOut = ledger.filter((r) => r.pending === runId && !ids.has(r.id)).map((r) => r.id);
-  if (leftOut.length) throw new Error(`${newFile} leaves out ${leftOut.join(", ")}`);
-  const closed = new Set(ledger.filter((r) => r.state === "declined" || r.state === "false").map((r) => r.id));
-  const send = found.filter((r) => !closed.has(r.id));
-  const current = new Map(ledger.map((r) => [r.id, r]));
-  const outOfDate = send.filter((r) => ["verdict", "evidence"].some((c) => current.get(r.id)?.[c] !== r[c])).map((r) => r.id);
-  if (outOfDate.length) throw new Error(`${newFile} is out of date for ${outOfDate.join(", ")}`);
-  if (!send.length) return "HEALTHY";
-  const reasons = [...new Set(send.map((r) => r.reason))].map((k) => `${send.filter((r) => r.reason === k).length} ${k}`).join(", ");
-  const cost = Number(/^prev_cost_usd: ([\d.]+)$/m.exec(checkText)?.[1] ?? NaN);
-  const costText = Number.isNaN(cost) ? "not known" : `$${cost.toFixed(2)}${cost > 40 ? ", over $40" : ""}`;
   const notReadFile = path.join(dir, "runs", runId, "NOT-READ.txt");
-  const notRead = fs.existsSync(notReadFile) ? fs.readFileSync(notReadFile, "utf8").trim() : "";
-  return [
-    `Findings: ${send.length} (${reasons}). List price for everything on this machine during the previous run, an upper bound: ${costText}. Not read: ${notRead ? notRead.split("\n").length : 0}. All rows: ${newFile}`,
-    ...send.map((r) => `\n${r.id} ${r.reason}, ${r.verdict}: ${r.target}\nasked: ${r.words}\nfound: ${r.evidence}`),
-    ...(notRead ? [`\nNot read:\n${notRead}`] : []),
-  ].join("\n");
+  const notRead = fs.existsSync(notReadFile) ? fs.readFileSync(notReadFile, "utf8").split("\n").filter((l) => l.trim()) : [];
+  return reportFromLedger(fs.readFileSync(ledgerFile, "utf8"), runId, checkText, notRead, ledgerFile);
 }
 // Where a skill's script runs from: the canonical skills folder dotfiles deploys. STEWARD_SKILLS_DIR replaces it (the tests).
 function stewardSkillsDir(): string {
