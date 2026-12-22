@@ -8,7 +8,7 @@ heavy-gate's command line (`--wait SECONDS -- CMD`) plus the profile and a few o
 
     kgate cancel [--wait SECONDS] JOB_ID      stop that one job (kgate's id or the run-and-wake id; exact match only)
     kgate cancel --list                       the jobs that are running now
-    kgate nodes                               read-only: the cluster's schedulable nodes kgate may use, one per line (NEVER/OVERFLOW/PINNED_ONLY left out)
+    kgate nodes [--all]                       read-only: the machines that take ordinary jobs, one per line; --all: every machine, its label, and why it takes none
     kgate cluster-setup NAME --from-context CTX   write a one-context kubeconfig and a cluster-file skeleton (once, for a profile with cluster = "NAME")
     kgate report [--days N] [--repo NAME] [--all] [--json]   read-only: per repo and command, the job log's runs, times, cores, memory and jobs that did not run
     kgate prune [--delete]                    retention for <state>/kgate-<epoch>-<pid>.out/: a dry run unless --delete (docs/kgate.md, "Prune")
@@ -108,12 +108,17 @@ def _default_host():
 
 HOSTS = parse_hosts(os.environ.get("KGATE_SSH")) or parse_hosts(_default_host())
 KEY = os.environ.get("KGATE_SSH_KEY", os.path.expanduser("~/.ssh/homelab"))
-# cartwmic-g14-wsl is schedulable again (2026-11-06). Its clock steps were fixed by homelab#101 (9f6ef66, 2026-11-05). It now follows the Windows clock, which slews up to 8% for ~15 s about every 9 h, and it reads up to ~2 s ahead of other nodes.
-# ubuntu-server-k8s-agent-4 is the GPU node (frigate and the GPU services run there) and a gate bursts to 8 to 16 cores,
-# so it takes kgate jobs only as overflow: eligible, but it scores lowest. 2026-11-08, Michael, ask 742.
-# ubuntu-server-k8s-agent-3 is the GitHub CI runners' node: kgate pods reserved the CPU the runners need and stalled CI (coordinator decision #3311).
-NEVER_NODES = ("ubuntu-server-k8s-master-1", "mac-mini-worker", "ubuntu-server-k8s-agent-3")
-OVERFLOW_NODES = ("ubuntu-server-k8s-agent-4",)
+# Which machines take kgate jobs is the cluster's own setting: this label on a node. No machine is named in this file.
+#   yes     ordinary jobs
+#   last    ordinary jobs, but only when the `yes` machines are full; no job can name it with --node
+#   pinned  only a job that names it with --node
+# A machine without the label, or with another value, takes no kgate job. The pod's own node affinity does the choosing (node_match).
+NODE_LABEL = "homelab.cartwmic.com/kgate"
+ORDINARY = ("yes", "last")
+PINNABLE = ("yes", "pinned")
+# Ordinary jobs are spread over the machines by a soft rule. The scheduler gives the spread the same weight as "prefer `yes`", so at a skew of 1 an empty `last` machine ties with
+# `yes` machines that hold a job each. A higher skew makes the counts matter less: at 3 a `last` machine stays behind, and of two `yes` machines the one with fewer jobs still wins.
+SPREAD_SKEW = 3
 # The homelab pod's PriorityClass (homelab repo `k8s/kgate/priorityclass.yaml`, value -100, preemptionPolicy Never): below every app and system pod, so a pending app pod
 # may preempt a job and a kgate pod never preempts anything. It orders scheduling, preemption and eviction only; it gives a pod no CPU share at run time.
 PRIORITY_CLASS = "kgate"
@@ -121,16 +126,10 @@ PRIORITY_CLASS = "kgate"
 # It never evicts a running job. Opt-in per profile (coordinator decision #2874); the default stays PRIORITY_CLASS.
 # `kgate-main` (homelab#440, value -40, preemptionPolicy Never) sits ahead of both: the coordinator's main run asks for it with KGATE_PRIORITY_CLASS (decision #3034).
 PRIORITY_CLASSES = (PRIORITY_CLASS, "kgate-first", "kgate-main")
-# What a kgate pod's own scheduling rules accept (pod_manifests and pod_can_take share these, so they cannot drift): arch amd64, and a
+# What a kgate pod's own scheduling rules accept (pod_manifests and node_reason share these, so they cannot drift): arch amd64, and a
 # toleration for the homelab's optional taint only.
 POD_ARCH = "amd64"
 POD_TOLERATED_TAINT_KEYS = ("homelab.cartwmic.com/optional",)
-# The G14 takes a job only when the caller pins it by its full name (`--node cartwmic-g14-wsl`). It runs the same gate about twice as fast as the agents, and the coordinator holds a
-# lock around its scored timings (g14-timing.lock): an unpinned job or a kgate-split shard landing there spoiled three timed runs on 2026-12-01. So every unpinned pod carries a required
-# `NotIn` for it (the same rule as NEVER_NODES), and a pinned pod replaces that rule with its pin. The way back is to empty this tuple: the node is then eligible for unpinned jobs again.
-# (Before 2026-12-01 the G14 was preferred instead, with a weight-100 term; Michael, ask 765, 2026-11-08.)
-G14_NODE = "cartwmic-g14-wsl"
-PINNED_ONLY_NODES = (G14_NODE,)
 # image registries that need a pull credential: host -> (user, 1Password reference of the token)
 PULL = {"ghcr.io": ("cartwmic", "op://developer/kgate-github-packages-read/password")}
 # The API server's ResourceQuota admission: `Error from server (Forbidden): ... pods "x" is forbidden: exceeded quota: NAME, requested: ..., used: ..., limited: ...`.
@@ -191,7 +190,7 @@ DOCKER_SIDECAR_COMMAND = ["unshare", "--mount", "--propagation", "private", "sh"
                           'mount --bind "/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)" /sys/fs/cgroup && exec dockerd-entrypoint.sh "$@"', "sh"]
 # The sidecars kgate starts: the container's name -> what the messages call it and the record key for its peak memory.
 SIDECARS = {"mssql": {"label": "SQL Server", "peak": "service_peak_bytes"}, "dind": {"label": "docker", "peak": "docker_peak"}}
-SLOT_CPU = 4                 # the nodes' CPU is split into slots of this many CPUs (homelab ask 1187; the runners' share of it moved to agent-3, which kgate never uses: decision #3311). A homelab pod's CPU request is a whole number of slots
+SLOT_CPU = 4                 # the nodes' CPU is split into slots of this many CPUs (homelab ask 1187). A homelab pod's CPU request is a whole number of slots
 MSSQL_PORT = 1433
 MSSQL_UID = 10001            # the SQL Server image's own user
 SERVICE_READY_S = 300        # how long a sidecar has to pass its startup probe
@@ -348,7 +347,7 @@ def parse_profile(text):
     cluster_name = raw.get("cluster", "homelab")
     if cluster_name != "homelab" and set(services) - set(SERVICES):
         raise Unavailable("profile services %s are not offered: a kubectl cluster takes %s" % (", ".join(sorted(set(services) - set(SERVICES))), ", ".join(SERVICES)))
-    prefer = raw.get("prefer_nodes", True)    # no effect since the G14 became pin-only (PINNED_ONLY_NODES); still read so the profiles that set it (the coordinator's journeys and replay) keep parsing
+    prefer = raw.get("prefer_nodes", True)    # no effect: a node's label says who takes jobs (NODE_LABEL); still read so the profiles that set it (the coordinator's journeys and replay) keep parsing
     if not isinstance(prefer, bool):
         raise Unavailable("profile prefer_nodes must be true or false, got %r" % (prefer,))
     cluster = raw.get("cluster", "homelab")
@@ -621,8 +620,9 @@ def pod_shape(pod):
 def blocks(ahead, mine):
     """True when a pod of shape `ahead` that cannot be placed means `mine` cannot be placed either, and it would be placed first once room appears: it asks no more
     of any resource, it is pinned to no node or to the node `mine` is pinned to, and its priority is at least `mine`'s (a lower one is placed after `mine`).
-    An unpinned pod competes for the nodes that take unpinned pods, and a pin-only node (PINNED_ONLY_NODES) is not one of them: so it does not block a pod pinned to one."""
-    if ahead["pin"] is None and mine["pin"] in PINNED_ONLY_NODES:
+    An unpinned pod competes for the nodes that take unpinned pods, and a node labelled `pinned` is not one of them: so it does not block a pod pinned to one
+    (admit() sets `pin_only` on `mine` from the node's label)."""
+    if ahead["pin"] is None and mine.get("pin_only"):
         return False
     return (ahead["priority"] >= mine["priority"] and ahead["pin"] in (None, mine["pin"])
             and all(ahead[k] <= mine[k] for k in ("cpu", "mem", "disk")))
@@ -807,18 +807,21 @@ def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, mem
     if secret_env:
         container["envFrom"] = [{"secretRef": {"name": job + "-env"}}]
     match = [{"key": "kubernetes.io/arch", "operator": "In", "values": [POD_ARCH]},
-             {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": list(NEVER_NODES + PINNED_ONLY_NODES)}]
+             {"key": NODE_LABEL, "operator": "In", "values": list(PINNABLE if node else ORDINARY)}]
     if node:
-        match = [match[0], {"key": "kubernetes.io/hostname", "operator": "In", "values": [node]}]
+        match.append({"key": "kubernetes.io/hostname", "operator": "In", "values": [node]})
     pod = {"restartPolicy": "Never", "terminationGracePeriodSeconds": 1, "activeDeadlineSeconds": MAX_RUN_S, "priorityClassName": priority_class,
            "affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
                "nodeSelectorTerms": [{"matchExpressions": match}]},
                "preferredDuringSchedulingIgnoredDuringExecution": [{"weight": 100, "preference": {"matchExpressions": [
-                   {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": list(OVERFLOW_NODES)}]}}]}},
+                   {"key": NODE_LABEL, "operator": "In", "values": ["yes"]}]}}]}},
            "tolerations": [{"key": key, "operator": "Exists", "effect": "NoSchedule"} for key in POD_TOLERATED_TAINT_KEYS],
            "volumes": [{"name": "cache", "hostPath": {"path": "/var/lib/kgate/cache", "type": "DirectoryOrCreate"}},
                        {"name": "out", "emptyDir": {}}],
            "containers": [container]}
+    if not node:   # the machines get about as many jobs each; soft, so a job still starts when they cannot
+        pod["topologySpreadConstraints"] = [{"maxSkew": SPREAD_SKEW, "topologyKey": "kubernetes.io/hostname", "whenUnsatisfiable": "ScheduleAnyway",
+                                             "labelSelector": {"matchLabels": {"app": "kgate"}}}]
     for volume, mount in tmpfs_volumes(scratch, tmp, shm):
         pod["volumes"].append(volume)
         container["volumeMounts"].append(mount)
@@ -2366,6 +2369,7 @@ class Job:
         self.kcfg = None
         self.receipt_refused = False
         self.seen = {}              # the marker lines of the last pod's exec
+        self.pin_only = False       # --node names a machine that takes only such jobs (check_nodes)
         self.create_tried = False   # set before the first create: a create that errored may still have made the pod
         self.pod_left = False       # a pod may exist: set with create_tried, cleared only when its delete is confirmed. The registry entry stays while it is set.
         self.t_pod = time.time()
@@ -2497,10 +2501,6 @@ class Job:
         unoffered = sorted(set(prof["services"]) - set(HOMELAB_SERVICES))
         if unoffered and not self.kcfg:     # a kubectl cluster offers SERVICES (checked when the profile is read); the homelab offers HOMELAB_SERVICES
             raise Unavailable("the gate needs %s, which kgate cannot provide; this gate cannot run on kgate" % ", ".join(unoffered))
-        if o.node in NEVER_NODES:
-            raise Unavailable("node %s is excluded from kgate" % o.node)
-        if o.node in OVERFLOW_NODES:
-            raise Unavailable("node %s only takes kgate overflow; it cannot be pinned" % o.node)
         self.rec.update(image=image, cpu=cpu, mem=mem, mem_limit=mem_limit, scratch_tmpfs=prof["scratch_tmpfs"], files_in_memory=prof["files_in_memory"], files_on_disk=prof["files_on_disk"])
         return image, cpu, mem, mem_limit, prof
 
@@ -2579,24 +2579,31 @@ class Job:
         if len(getattr(self.cluster, "hosts", ())) > 1:
             self.note("control plane %s" % self.cluster.host)
 
-    def check_pin(self):
-        """A pinned --node must be a node the cluster has. A pod pinned to a name that matches no node is never scheduled: it sits Pending, holds its CPU in the quota and
-        starves every other job until --sched-wait ends it (two pods pinned to `agent-2`, which is not a node name, did this on 2026-12-01). The names come from the cluster, so a
-        node added later needs no change here. The check runs once the cluster has answered, over the same path the pod is made by: a lookup that fails or lists nothing refuses
-        the job too, because a name that cannot be checked must never make a pod. (A kubectl cluster refuses --node in settings().)"""
-        if not self.o.node:
+    def check_nodes(self):
+        """Homelab: refuse a job no machine can take before its pod is made. A pod that matches no node is never scheduled: it sits Pending, holds its CPU in the quota and
+        starves every other job until --sched-wait ends it (two pods pinned to `agent-2`, which is not a node name, did this on 2026-12-01). The names and labels come from
+        the cluster, so a machine that joins or leaves needs no change here. A pinned job is refused too when the nodes cannot be read, because a name that cannot be checked
+        must never make a pod; an unpinned job then goes on, and its pod's own affinity decides."""
+        if self.cluster.kind == "kubectl":
             return
+        pin = self.o.node
         try:
-            done = self.cluster.run(["get", "nodes", "-o", "name"], timeout=60)
-        except (OSError, subprocess.TimeoutExpired) as e:
-            raise Unavailable("cannot check --node %s: the list of nodes could not be read (%s)" % (self.o.node, e))
-        listed = [line.split("/", 1)[-1] for line in done.stdout.decode(errors="replace").split()]
-        if done.returncode != 0 or not listed:
-            why = (done.stderr.decode(errors="replace").strip().splitlines() or ["no node listed"])[-1]
-            raise Unavailable("cannot check --node %s: the list of nodes could not be read (%s)" % (self.o.node, why))
-        if self.o.node not in listed:
-            ok = [n for n in listed if n not in NEVER_NODES and n not in OVERFLOW_NODES]
-            raise Unavailable("--node %s is not a node of the cluster, and a pod pinned to it would wait for ever; the nodes a pin can name are: %s" % (self.o.node, ", ".join(ok)))
+            nodes = read_nodes(self.cluster)
+        except Unavailable as e:
+            if pin:
+                raise Unavailable("cannot check --node %s: %s" % (pin, e))
+            return
+        labels = {n["metadata"]["name"]: node_label(n) for n in nodes}
+        if not pin:
+            if not set(labels.values()) & set(ORDINARY):
+                raise Unavailable("no machine of the cluster takes kgate jobs: none carries the label %s=yes (or =last); `kgate nodes --all` lists them" % NODE_LABEL)
+            return
+        can = ", ".join(sorted(n for n, label in labels.items() if label in PINNABLE)) or "none"
+        if pin not in labels:
+            raise Unavailable("--node %s is not a node of the cluster, and a pod pinned to it would wait for ever; the nodes a pin can name are: %s" % (pin, can))
+        if labels[pin] not in PINNABLE:
+            raise Unavailable("--node %s cannot be pinned: its label %s is %s, not yes or pinned; the nodes a pin can name are: %s" % (pin, NODE_LABEL, labels[pin] or "not set", can))
+        self.pin_only = labels[pin] == "pinned"
 
     def reap(self):
         try:
@@ -2673,7 +2680,7 @@ class Job:
         waits for (a 12-CPU job waited out its whole --wait behind 4-CPU jobs that retry every 3 s). The `kgate-docker` quota counts only Docker jobs, so a Docker job it refuses holds
         back only later Docker jobs and not the ordinary ones (coordinator decision #5350). The flock is still let go for the sleep, so a job ordered before it
         (a higher priority, or an earlier one) is placed meanwhile, and nobody sleeps holding it."""
-        mine = pod_shape(next(i for i in manifests["items"] if i["kind"] == "Pod"))
+        mine = {**pod_shape(next(i for i in manifests["items"] if i["kind"] == "Pod")), "pin_only": self.pin_only}
         queue = os.path.join(self.state, "queue")
         os.makedirs(queue, exist_ok=True)
         ticket = os.path.join(queue, self.id + ".json")
@@ -3038,7 +3045,7 @@ class Job:
         self.note("%s %s tree %s, %d files, %.1f MB" % (self.rec["repo"], (self.rec["head"] or "no HEAD")[:12], tree[:12], len(files), len(tar_bytes) / 1e6))
         self.wait_for_brake()
         self.reachable()
-        self.check_pin()
+        self.check_nodes()
         self.reap()
         self.sweep()
         secret_env = {k: op_read(ref) for k, ref in prof["secrets"].items()}
@@ -3617,12 +3624,6 @@ def report_command(cmd):
     return shlex.join(words) if words else cmd
 
 
-def report_node_class(node):
-    if node is None:
-        return "unplaced"  # the job never got a node
-    return "g14" if node == G14_NODE else "other"
-
-
 def report_when(rec):
     try:
         return datetime.datetime.strptime(rec["start"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
@@ -3680,7 +3681,7 @@ def report_rows(records, now, days, repo=None):
         when = report_when(rec)
         if when is None or when < since or (repo is not None and rec.get("repo") != repo):
             continue
-        key = (rec.get("repo") or "(no repo)", report_command(rec.get("cmd") or ""), report_node_class(rec.get("node")))
+        key = (rec.get("repo") or "(no repo)", report_command(rec.get("cmd") or ""), rec.get("node") or "unplaced")   # by machine: they differ in speed
         groups.setdefault(key, []).append(rec)
     rows = [report_row(key, recs) for key, recs in groups.items()]
     rows.sort(key=lambda r: (not r["slow"], -(r["total_wall_s"] or 0), r["repo"], r["cmd"], r["node"]))
@@ -3722,7 +3723,7 @@ def report_text(rows, since, days, repo, jobs, bad, path, top=None):
     if len(shown) < len(rows):
         out.append("%d more rows not shown; --all lists every row" % (len(rows) - len(shown)))
     out += ["",
-            "node: g14 = cartwmic-g14-wsl; other = any other node; unplaced = the job never got a node.",
+            "node: the machine the jobs ran on; unplaced = the job never got one.",
             "not run: exit 69 or 75, or killed (137, 143). Timings, CPU and memory use only the jobs that ran.",
             "wall = duration_s - pod_start_s; med = median; p90 = nearest rank (nine runs in ten finish within it); total h = all wall time.",
             "cpu-s and cores use only records that have cpu_usec. cores used = CPU-s / run_s over those jobs; cores asked = median cpu request.",
@@ -4035,52 +4036,70 @@ def prune_main(argv):
     return 0
 
 
-def pod_can_take(node):
-    """True if a kgate pod can be scheduled on this node: Ready, amd64, and no NoSchedule/NoExecute taint the pod does not tolerate.
-    A node the cluster lists but a pod cannot land on (omarchy: arm64, tainted homelab.cartwmic.com/omarchy) is left out of `kgate nodes`."""
-    labels = (node.get("metadata") or {}).get("labels") or {}
-    spec = node.get("spec") or {}
-    ready = any(c.get("type") == "Ready" and c.get("status") == "True" for c in (node.get("status") or {}).get("conditions") or [])
-    if not ready or spec.get("unschedulable") or labels.get("kubernetes.io/arch") != POD_ARCH:
-        return False
-    for taint in spec.get("taints") or []:
-        if taint.get("effect") in ("NoSchedule", "NoExecute") and taint.get("key") not in POD_TOLERATED_TAINT_KEYS:
-            return False
-    return True
-
-
-def nodes_main(argv):
-    """kgate nodes: print the cluster's nodes a kgate pod may run on, one per line. Read-only: it asks the cluster and changes nothing.
-
-    The list is the cluster's own nodes (the same `get nodes` that check_pin reads, as JSON) minus the ones a kgate pod cannot land on
-    (pod_can_take: not Ready, not amd64, unschedulable, or an untolerated NoSchedule/NoExecute taint), NEVER_NODES, OVERFLOW_NODES and
-    PINNED_ONLY_NODES. A failed or empty read exits 69 (UNAVAILABLE), as check_pin refuses."""
-    if argv:
-        print("usage: kgate nodes      (takes no arguments; prints the schedulable nodes, one per line)", file=sys.stderr)
-        return USAGE
-    cluster = Cluster(HOSTS, KEY)
+def read_nodes(cluster):
+    """The cluster's nodes, as `get nodes -o json` lists them. Raises Unavailable when they cannot be read, or when none is listed."""
     try:
         done = cluster.run(["get", "nodes", "-o", "json"], timeout=60)
     except (OSError, subprocess.TimeoutExpired) as e:
-        print("kgate nodes: the list of nodes could not be read (%s)" % e, file=sys.stderr)
-        return UNAVAILABLE
+        raise Unavailable("the list of nodes could not be read (%s)" % e)
     if done.returncode != 0:
-        why = (done.stderr.decode(errors="replace").strip().splitlines() or ["no node listed"])[-1]
-        print("kgate nodes: the list of nodes could not be read (%s)" % why, file=sys.stderr)
-        return UNAVAILABLE
+        raise Unavailable("the list of nodes could not be read (%s)" % (done.stderr.decode(errors="replace").strip().splitlines() or ["no node listed"])[-1])
     try:
-        items = json.loads(done.stdout.decode(errors="replace")).get("items") or []
+        nodes = [n for n in json.loads(done.stdout.decode(errors="replace")).get("items") or [] if (n.get("metadata") or {}).get("name")]
     except (ValueError, AttributeError):
-        print("kgate nodes: the list of nodes could not be read (the cluster's answer is not a node list)", file=sys.stderr)
+        raise Unavailable("the list of nodes could not be read (the cluster's answer is not a node list)")
+    if not nodes:
+        raise Unavailable("the list of nodes could not be read (no node listed)")
+    return nodes
+
+
+def node_label(node):
+    """The node's NODE_LABEL value, or None."""
+    return (node["metadata"].get("labels") or {}).get(NODE_LABEL)
+
+
+def node_reason(node):
+    """The one reason this node takes no ordinary kgate job, or None when it takes them. The label comes first: it is what the owner of the cluster sets."""
+    label, spec = node_label(node), node.get("spec") or {}
+    if label == "pinned":
+        return "takes only a job that names it with --node"
+    if label not in ORDINARY:
+        return "no label" if label is None else "the label is not yes, last or pinned"
+    arch = (node["metadata"].get("labels") or {}).get("kubernetes.io/arch")
+    if arch != POD_ARCH:
+        return "not %s (%s)" % (POD_ARCH, arch)
+    if spec.get("unschedulable"):
+        return "cordoned"
+    if not any(c.get("type") == "Ready" and c.get("status") == "True" for c in (node.get("status") or {}).get("conditions") or []):
+        return "not ready"
+    for taint in spec.get("taints") or []:
+        if taint.get("effect") in ("NoSchedule", "NoExecute") and taint.get("key") not in POD_TOLERATED_TAINT_KEYS:
+            return "taint %s" % taint.get("key")
+    return None
+
+
+def nodes_main(argv):
+    """kgate nodes: print the machines that take ordinary kgate jobs (label `yes`, and no reason against it), one per line. With --all, print every machine, its label and
+    the one reason it takes no ordinary job. Read-only: it asks the cluster and changes nothing. A failed or empty answer exits 69."""
+    if argv not in ([], ["--all"]):
+        print("usage: kgate nodes [--all]      (prints the machines that take ordinary jobs, one per line; --all: every machine, its label, and why it takes none)", file=sys.stderr)
+        return USAGE
+    try:
+        nodes = read_nodes(Cluster(HOSTS, KEY))
+    except Unavailable as e:
+        print("kgate nodes: %s" % e, file=sys.stderr)
         return UNAVAILABLE
-    excluded = set(NEVER_NODES) | set(OVERFLOW_NODES) | set(PINNED_ONLY_NODES)
-    listed = [(item.get("metadata") or {}).get("name") for item in items if pod_can_take(item)]
-    chosen = [name for name in listed if name and name not in excluded]
+    if argv:
+        rows = [(n["metadata"]["name"], node_label(n) or "-", node_reason(n) or ("takes jobs when the others are full" if node_label(n) == "last" else "takes jobs")) for n in nodes]
+        widths = [max(len(row[i]) for row in rows) for i in (0, 1)]
+        for name, label, why in sorted(rows):
+            print("%s  %s  %s" % (name.ljust(widths[0]), label.ljust(widths[1]), why))
+        return 0
+    chosen = [n["metadata"]["name"] for n in nodes if node_label(n) == "yes" and not node_reason(n)]
     if not chosen:
-        print("kgate nodes: the list of nodes could not be read (no node a kgate pod can take)", file=sys.stderr)
+        print("kgate nodes: no machine takes ordinary jobs: none that can take a pod carries the label %s=yes; `kgate nodes --all` says why for each" % NODE_LABEL, file=sys.stderr)
         return UNAVAILABLE
-    for name in chosen:
-        print(name)
+    print("\n".join(chosen))
     return 0
 
 
