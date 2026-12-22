@@ -280,11 +280,12 @@ function clients(p: Payload) {
   return { ...io, admit, protection, ci, compose, integrate, cleanup, premerge, merge, confirm };
 }
 
-// `told` says that Main has the message about the merge.
+// `told` says that everyone who had to hear of the merge has the message.
 export type MergeLookup = { status: "merged" | "unmerged" | "unknown"; detail?: string; told?: boolean };
 
 export function mergeStatusFromLines(lines: string[], runId: string): MergeLookup {
-  let corrupt = false, merged = false, sent = false, told = false;
+  let corrupt = false, merged = false, sent = false;
+  const done = new Set<unknown>();
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i];
     if (!line || !line.includes(runId)) continue;
@@ -300,7 +301,7 @@ export function mergeStatusFromLines(lines: string[], runId: string): MergeLooku
     const row = parsed as Record<string, unknown>;
     if (row.run !== runId) continue;
     sent ||= row.outcome === "sending";
-    told ||= row.step === "tell-main" && row.outcome === "ok";
+    if (row.outcome === "ok") done.add(row.step);
     const validSha = typeof row.merge_sha === "string" && /^[a-f0-9]{40}$/.test(row.merge_sha);
     if (row.action === "land" && row.stage === "merge" && row.outcome === "ok" && row.step === "merge") {
       merged = true;
@@ -312,6 +313,8 @@ export function mergeStatusFromLines(lines: string[], runId: string): MergeLooku
       merged = true;
     }
   }
+  // A run from before the message went to the Coordinator told Main everything, in one step.
+  const told = done.has("tell-main") || done.has("tell-coordinator") && done.has("tell-main-serious");
   if (merged) return { status: "merged", told };
   return corrupt || sent ? { status: "unknown", detail: corrupt ? "corrupt-action-log-line" : "the merge was sent" } : { status: "unmerged" };
 }
@@ -345,7 +348,7 @@ async function notifyNonMerge(p: Payload, runId: string | undefined, outcome: st
     runCommand(bin, args, { ...opts, cwd: p.projectPath });
   const notify = readThreadId(p.notifyThreadId);
   const noticeStart = Date.now();
-  const nextLine = merged ? "Merged, but the last steps did not all run. Check the Plane item and tell Main. Replay: change replay " + p.change_id : mergeState.status === "unknown"
+  const nextLine = merged ? "Merged, but the last steps did not all run. Check the Plane item. Tell the Coordinator what is left open, and Main of each serious finding that was declined or not marked. Replay: change replay " + p.change_id : mergeState.status === "unknown"
     ? "Next: merge status unknown (" + mergeState.detail + ") — check GitHub before retrying land. Replay: change replay " + p.change_id
     : "Next: inspect refusal/error and retry land. Replay: change replay " + p.change_id;
   const summary = [
@@ -511,15 +514,21 @@ workflow("land", {
         if (!noted || !moved.ok) throw Error("Plane " + key + ": comment " + (noted ? "added" : "failed") + ", state " + (moved.ok ? "moved" : moved.detail));
       });
     }
-    yield* once("tell-main", async () => {
-      // An override needs no review, but the owner still hears what a review found.
+    const tell = (name: string, thread: () => Promise<string>, toOwner: boolean) => once(name, async () => {
+      if (mergeStatusForRun(run.id).told) return;
+      // An override needs no review, but the message still says what a review found.
       const records = pins.flatMap(item => readRecord(p.repo, item.pr, run.id) ?? []);
-      const sent = await sendToThread(ownerRun, await io.evidence("main"), [
+      const left = leftOpen(records, toOwner);
+      if (toOwner && !left.length) return;
+      const sent = await sendToThread(ownerRun, await thread(), [
         "Merged " + pins.map(item => item.title + " " + link(item)).join(", ") + (override ? (records.some(record => record.rounds.length) ? "" : " without a review") + ", by the owner's override." : "."),
-        ...leftOpen(records),
+        ...left,
       ].join("\n"));
-      if (!sent.ok) throw Error("Main was not told: " + sent.detail);
+      if (!sent.ok) throw Error("The message was not sent: " + sent.detail);
     });
+    // Without the payload's thread: that can be the lead's own.
+    yield* tell("tell-coordinator", async () => readThreadId().threadId, false);
+    yield* tell("tell-main-serious", () => io.evidence("main"), true);
     yield* step("receipt", { returns: Schema.String }, Effect.gen(function* () {
       return yield* Effect.promise(async () => {
         log("result", override ? "approved" : "merged", start,

@@ -214,6 +214,8 @@ async function resume(run){
 // Change what GitHub has while a run stands still.
 const github=change=>{ const all=JSON.parse(fs.readFileSync(file('snapshot'))); change(all); fs.writeFileSync(file('snapshot'),JSON.stringify(all)); };
 const calls=()=>fs.readFileSync(file('calls'),'utf8').split('\n').filter(Boolean).map(JSON.parse);
+const mainThread='a6ef7baf-c273-4a3e-91f8-535cef4d7aaf';
+const appendRow=row=>fs.appendFileSync(path.join(dir,'actions.jsonl'),JSON.stringify(row)+'\n');
 const plane=()=>fs.existsSync(file('plane'))?fs.readFileSync(file('plane'),'utf8').trim().split('\n').map(JSON.parse):[];
 const threadSends=()=>sends().map(s=>({thread:s.args[2],body:s.stdin}));
 // `change` edits the finished review land finds. null leaves the record that is there.
@@ -604,6 +606,9 @@ assert(!result.trace.some(row=>row.step==='publish-status'));
 const risky=await land('',[7],'right',{change:marked('declined',{},{serious:true})});
 assert.equal(risky.trace.filter(row=>row.action==='serious-declined').length,1,'an override merge logs what the lead declined');
 assert.match(risky.sends[0].body,/pull\/7, by the owner's override\.\nFindings left as they are:\n#7 \(serious\): It loses a space\. \(It is meant to\.\)$/);
+const unmarked=await land('',[7],'right',{change:withFinding({serious:true})});
+same(unmarked.sends.map(s=>s.thread),['coord-thread',mainThread]);
+assert.match(unmarked.sends[1].body,/pull\/7, by the owner's override\.\nFindings nobody marked:\n#7 \(serious\): It loses a space\.$/);
 assert.match((await land('',[7],'right',{change:marked('follow-up')})).sends[0].body,/override\.\nFindings for a follow-up:\n#7: It loses/);
 assert.match((await land('',[7],'right',{change:withFinding()})).sends[0].body,/override\.\nFindings nobody marked:\n#7: It loses a space\.$/);
 data.moved=commit('new-main',base,{'unrelated':'other'});
@@ -698,6 +703,10 @@ assert.equal(mergeStatusFromLines([mergeStep, sending], 'r1').status, 'merged');
 assert.equal(mergeStatusFromLines(['{broken r1'], 'r1').status, 'unknown');
 assert.equal(mergeStatusFromLines(['"r1"'], 'r1').status, 'unknown');
 assert.equal(mergeStatusFromLines(['{broken other'], 'r1').status, 'unmerged');
+// Everyone was told: both steps are done, or the one step of a run from before there were two.
+const told = (...steps) => mergeStatusFromLines([mergeStep, ...steps.map(([step, outcome]) => JSON.stringify({ run: 'r1', action: 'land', stage: 'after-merge', outcome, step }))], 'r1').told;
+same([told(['tell-coordinator', 'ok']), told(['tell-main-serious', 'ok']), told(['tell-coordinator', 'refused'], ['tell-main-serious', 'ok']),
+  told(['tell-coordinator', 'ok'], ['tell-main-serious', 'ok']), told(['tell-main', 'ok'])], [false, false, false, true, true]);
 // Valid merge marker wins over corrupt lines in either line order.
 assert.equal(mergeStatusFromLines(['{broken r1', mergeStep], 'r1').status, 'merged');
 assert.equal(mergeStatusFromLines([mergeStep, '{broken r1'], 'r1').status, 'merged');
@@ -824,7 +833,7 @@ assert.match(result.summary,/is not marked/);
 assert.equal(log().findLast(r=>r.stage==='result').failed_stage,'merge');
 """)
 
-    def test_a_declined_complaint_merges_and_the_owner_is_told_once(self):
+    def test_a_declined_complaint_merges_and_the_coordinator_is_told_once(self):
         self.journey(r"""
 data[7].title='Keep the spaces';
 const result=await land('',[7],'',{change:r=>{
@@ -834,7 +843,7 @@ const result=await land('',[7],'',{change:r=>{
 }});
 assert.equal(result.outcome,'merged',JSON.stringify(result));
 assert.equal(result.sends.length,1,JSON.stringify(result.sends));
-assert.equal(result.sends[0].thread,'a6ef7baf-c273-4a3e-91f8-535cef4d7aaf');
+assert.equal(result.sends[0].thread,'coord-thread');
 assert.match(result.sends[0].body,/^Merged Keep the spaces https:\/\/github\.com\/.*\/pull\/7\./);
 assert.match(result.sends[0].body,/left as they are:\n#7: It loses a space\. \(It is meant to\.\)/);
 assert.match(result.sends[0].body,/follow-up:\n#7: The name is odd\. \(Rename it later\.\)/);
@@ -845,12 +854,24 @@ assert.match(batch.sends[0].body,/left as they are:\n#8 \(serious\): It can lose
 const risks=batch.trace.filter(r=>r.action==='serious-declined');
 same(risks.map(({ts,duration_ms,...row})=>row),[{change_id:risks[0].change_id,action:'serious-declined',stage:'after-merge',outcome:'declined',run:risks[0].run,repo,prs:[7,8],
  pr:8,head:member,reviewer:first.name,finding:'1-'+first.name+'-1',text:'It can lose a price.',reason:'Nobody reads it.'}]);
+// Main hears only of the serious one.
+same(batch.sends.map(s=>s.thread),['coord-thread',mainThread]);
+assert.match(batch.sends[1].body,/^Merged Keep the spaces .*\/pull\/7, Price .*\/pull\/8\.\nFindings left as they are:\n#8 \(serious\): It can lose a price\. \(Nobody reads it\.\)$/);
+// The thread that started the run gets neither.
+same((await land('',[7],'',{notifyThreadId:'lead-thread'})).sends.map(s=>s.thread),['coord-thread']);
 const later=await land('',[7],'',{change:marked('follow-up',{card:'risk'},{serious:true})});
 assert.equal(later.outcome,'refused'); assert(!later.trace.some(r=>r.action==='serious-declined'),'only a merge logs it');
 setSendMode('fail');
 const quiet=await land();
 assert.equal(quiet.outcome,'merged','a message that does not arrive undoes nothing');
-assert(quiet.trace.some(r=>r.step==='tell-main'&&r.outcome==='refused'));
+assert(quiet.trace.some(r=>r.step==='tell-coordinator'&&r.outcome==='refused'));
+// One send that fails does not stop the other.
+for(const [thread,step] of [['coord-thread','tell-coordinator'],[mainThread,'tell-main-serious']]){
+ setSendMode('not '+thread);
+ const half=await land('',[7],'',{change:marked('declined',{},{serious:true})});
+ same(half.sends.map(s=>s.thread),['coord-thread',mainThread]);
+ same(half.trace.filter(r=>/^tell-/.test(r.step)&&r.outcome==='refused').map(r=>r.step),[step]);
+}
 """)
 
     def test_work_that_does_not_fit_asks_the_owner_on_shared_work(self):
@@ -1327,17 +1348,17 @@ assert.match(retry.sends[0].body,/by the owner's override\.$/); assert.equal(ret
 
     def test_a_run_that_ends_right_after_its_merge_says_so_once(self):
         self.journey(r"""
-const half=/ended: (cancelled|failed|refused)\.\nSummary: .*Merged, but the last steps did not all run\. Check the Plane item and tell Main/;
+const half=/ended: (cancelled|failed|refused)\.\nSummary: .*Merged, but the last steps did not all run\. Check the Plane item\. Tell the Coordinator .*, and Main /;
 const end=async(run,how='cancelled')=>{ t3Runs({[run.id]:ended}); await endOfRun('land',run.payload,how,run.id); };
 const fresh=()=>fs.rmSync(t3SendLog,{force:true});
-for(const at of ['serious-declined','plane-AGENT-467','tell-main']) for(const how of ['cancelled','failed']){
+for(const at of ['serious-declined','plane-AGENT-467','tell-coordinator']) for(const how of ['cancelled','failed']){
  reviewed(7); fresh();
  const run=await stopAt(at,'land');
  await end(run,how); await end(run,how);
  assert.equal(threadSends().length,1,at); assert.equal(threadSends()[0].thread,'lead-thread'); assert.match(threadSends()[0].body,half);
  assert.equal(log().findLast(r=>r.action==='end-notice').merged,true);
 }
-// Main has its message: nothing is added.
+// Everyone has the message: nothing is added.
 reviewed(7); fresh();
 const told=await stopAt('receipt','land');
 await end(told);
@@ -1346,11 +1367,18 @@ assert.equal(threadSends().length,1); assert.match(threadSends()[0].body,/^Merge
 const whole=await land(); fresh();
 await end({payload:{...told.payload,change_id:whole.trace[0].change_id},id:whole.trace[0].run});
 assert.equal(threadSends().length,0);
-// Main could not be told, so the starter is.
-reviewed(7); setSendMode('fail');
-const silent=await stopAt('receipt','land');
-setSendMode('ok'); fresh();
-await end(silent);
+// One of them could not be told, so the starter is.
+for(const thread of ['coord-thread',mainThread]){
+ reviewed(7,marked('declined',{},{serious:true})); setSendMode('not '+thread);
+ const silent=await stopAt('receipt','land');
+ setSendMode('ok'); fresh();
+ await end(silent);
+ assert.equal(threadSends().length,1); assert.match(threadSends()[0].body,half);
+}
+// The Coordinator has its message and the one to Main is still to be sent.
+reviewed(7,marked('declined',{},{serious:true}));
+const between=await stopAt('tell-main-serious','land'); fresh();
+await end(between);
 assert.equal(threadSends().length,1); assert.match(threadSends()[0].body,half);
 // T3 stopped after the merge was read back, and GitHub is silent afterwards. A cancel on top adds nothing.
 process.env.MERGE_GATE_READBACK_MS='1';
@@ -1538,7 +1566,7 @@ t3Runs({[run.id]:crashed}); cli('settle','7',id,'fixed'); t3Runs({[run.id]:{stat
 const retry=await resume(run);
 assert.equal(retry.outcome,'merged',JSON.stringify(retry));
 assert(!calls().some(c=>c[1]==='merge'));
-assert.equal(retry.sends.length,1); assert.match(retry.sends[0].body,told);
+same(retry.sends.map(s=>s.thread),['coord-thread',mainThread]); for(const {body} of retry.sends) assert.match(body,told);
 assert.equal(retry.trace.filter(r=>r.action==='serious-declined').length,1);
 const row=retry.trace.at(-1);
 same([row.action,row.outcome,row.merge_sha],['land','merged',JSON.parse(fs.readFileSync(file('snapshot')))[7].merge_commit_sha]);
@@ -1548,6 +1576,15 @@ const journal={land:script.journal.land};
 const again=await resume({...run,journal});
 assert.equal(again.outcome,'merged'); assert.equal(again.sends.length,0); assert.equal(plane().length,2);
 assert.equal(again.trace.filter(r=>r.action==='serious-declined').length,1);
+// One of the two was sent before T3 stopped.
+reviewed(7,marked('declined',{},{serious:true}));
+same((await resume(await stopAt('tell-main-serious','land'))).sends.map(s=>s.thread),[mainThread]); t3Runs({});
+// The run told Main everything, before this message went to the Coordinator.
+const older=await stopAt('tell-coordinator','land');
+appendRow({run:older.id,change_id:older.payload.change_id,action:'land',stage:'after-merge',outcome:'ok',step:'tell-main'});
+const replayed=await resume(older);
+assert.equal(replayed.outcome,'merged'); assert.equal(replayed.sends.length,0);
+await endOfRun('land',older.payload,'cancelled',older.id); assert.equal(threadSends().length,0); t3Runs({});
 // A mark between the merge and the message.
 reviewed(7,marked('declined',{},{serious:true}));
 const between=await stopAt('serious-declined','land');
@@ -2008,15 +2045,17 @@ same(R.misfits(second),[]);
 same(R.misfits(R.addReview(second,2,no(b,'It adds a page.'),[])).map(x=>x.name),['nova']);
 """)
 
-    def test_the_owner_reads_every_open_finding_and_serious_ones_first(self):
+    def test_what_is_read_after_a_merge_has_serious_findings_first(self):
         self.check(r"""
 const record=(pr,...rows)=>rows.reduce((r,[,,kind,reason],i)=>kind?R.addMark(r,'1-astra-'+(i+1),mark(kind,reason,'card')):r,
  R.addReview(R.newRound({...empty,pr},at('a')),1,done(a),rows.map(([breaks,serious])=>({...found,breaks,serious}))));
 same(R.leftOpen([record(7,['Fixed.',true,'fixed','done'])]),[]);
-same(R.leftOpen([
+const both=[
  record(7,['Small.',false,'declined','fine'],['Leak.',true,'follow-up','later'],['Unread.',false],['Loss.',true,'declined','checked']),
  record(8,['Cost.',true],['Slow.',false,'declined','rare'],['Typo.',false,'follow-up','next']),
-]),[
+];
+same(R.leftOpen(both,true),['Findings left as they are:','#7 (serious): Loss. (checked)','Findings nobody marked:','#8 (serious): Cost.']);
+same(R.leftOpen(both),[
  'Findings left as they are:','#7 (serious): Loss. (checked)',
  'Findings for a follow-up:','#7 (serious): Leak. (later)',
  'Findings nobody marked:','#8 (serious): Cost.',
