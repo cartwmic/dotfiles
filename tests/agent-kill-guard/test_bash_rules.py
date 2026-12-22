@@ -1272,7 +1272,7 @@ class PrBodyNamesFileListFlags(unittest.TestCase):
                     self.assertIn(flag, message)
 
     def test_the_wrapper_header_and_readme_name_them_too(self):
-        for path in ("dot_local/bin/executable_pr-body-check.tmpl", "dot_local/share/agent-harness/README.md"):
+        for path in ("dot_local/bin/executable_pr-body-check.tmpl", "dot_local/share/agent-harness/README.md.tmpl"):
             text = (ROOT / path).read_text()
             with self.subTest(path=path):
                 for flag in ("--files-file", "--pr N", "--base REF"):
