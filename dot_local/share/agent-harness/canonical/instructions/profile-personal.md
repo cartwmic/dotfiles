@@ -24,7 +24,7 @@ In Main (the Antigravity chat thread), for any inbox, status or check-in questio
 
 ## Agent seats and models
 
-Each agent seat has a model and a per-seat playbook in `~/.local/share/agent-harness/seats/<seat>.md`.
+Each agent role (main, coordinator, lead, reviewer, computer) has a model and a playbook in `~/.local/share/agent-harness/seats/<seat>.md`. Builder and scout are model settings for helpers: they have a model and no playbook.
 
 The seat models live in `~/.config/agent-harness/seat-models.json`. Read them with `seat-models show` (the table) or `seat-models get <seat>`. Never copy a model id into a rule, a brief or a reply from memory. If the file is missing, ask the lead or coordinator.
 
