@@ -68,8 +68,8 @@ export interface Candidates {
   quietLeft: QuietLeft[];
   sourceErrors: number;
   ledgerTimeouts?: number;
-  // This scan reports that the relay's replies cannot be read (counted in crashedRuns). On the scan row it keeps the next scans from reporting it again.
-  relayUnreadable?: true;
+  // This scan reports that the relay's replies cannot be read (counted in crashedRuns): the notices that were open then. On the scan row it keeps the next scans from reporting it again.
+  relayUnreadable?: string[];
   // Ledger workstreams: sources read, and items in them. Not a liveness flag.
   livenessSources: number;
   // I1 observability: each liveness source's status in this scan (ledger=ok|missing|error), or not-read when the switch is off.
@@ -745,7 +745,7 @@ async function sqliteRows(bin: string, db: string, sql: string): Promise<Record<
 // It only reads. The relay thread is local, and T3 keeps the reply on the run that made it.
 const RELAY_REPLY_WAIT_MS = 30 * 60_000;
 // A read that fails says nothing about the notice, so it is logged as `relay-read-error`, the notice stays open and the next scan reads again, however many failed. The 12th failed read of a notice (about two hours of
-// scans, the time after which an unresolved flag is escalated too, MAIN_ESCALATE_MS) is reported as a fault of the watchdog itself: once for each outage, marked `relayUnreadable` on the scan row.
+// scans, the time after which an unresolved flag is escalated too, MAIN_ESCALATE_MS) is reported as a fault of the watchdog itself. The scan row then names the open notices in `relayUnreadable`, and the fault is not reported again while one of them is open.
 const RELAY_READ_TRIES = 12;
 // Every row the later check writes carries this field. The row has today's time and the name of the workflow that sent the notice, but that workflow did not run or end now: a reader that takes a row for a sign of life
 // skips it (scanMissedWakes, and `open-items --baseline`).
@@ -755,33 +755,30 @@ const isByWatchdog = (row: Record<string, unknown>): boolean => row.loggedBy ===
 interface QueuedRelays {
   /** The open notices by nonce, each with its failed reads so far. */
   open: Map<string, { row: Record<string, unknown>; failedReads: number }>;
-  /** A scan row has reported the read fault, and no notice was settled since. */
-  reported: boolean;
+  /** The notices named by the scan rows that reported the read fault, open or not. */
+  named: Set<string>;
 }
 
-/** What the log's rows say about the queued notices. Only a row of the later check settles one, and that also shows that reading works again. */
+/** What the log's rows say about the queued notices. Only a row of the later check settles one. */
 export function foldQueuedRelays(rows: Record<string, unknown>[]): QueuedRelays {
   const open: QueuedRelays["open"] = new Map();
-  let reported = false;
+  const named = new Set<string>();
   for (const row of rows) {
-    if (row.action === "watchdog-scan" && row.relayUnreadable === true) reported = true;
+    if (row.action === "watchdog-scan" && Array.isArray(row.relayUnreadable)) for (const nonce of row.relayUnreadable) named.add(nonce);
     if (row.stage !== "ask-owner" || typeof row.nonce !== "string") continue;
     const known = open.get(row.nonce);
     if (row.outcome === "relay-queued-timeout") open.set(row.nonce, { row, failedReads: 0 });
     else if (!isByWatchdog(row)) continue;
-    else if (row.outcome === "relay-read-error") {
-      if (known) known.failedReads += 1;
-    } else {
-      open.delete(row.nonce);
-      reported = false; // a read worked
-    }
+    else if (row.outcome !== "relay-read-error") open.delete(row.nonce);
+    else if (known) known.failedReads += 1;
   }
-  return { open, reported };
+  return { open, named };
 }
 
-/** Whether to report that the replies cannot be read. */
-export function relayFaultDue({ open, reported }: QueuedRelays): boolean {
-  return !reported && [...open.values()].some((o) => o.failedReads >= RELAY_READ_TRIES);
+/** Whether to report that the replies cannot be read. A named notice that is settled means nothing, so it does not matter whether a report lands before or after the settlement. */
+export function relayFaultDue({ open, named }: QueuedRelays): boolean {
+  const notices = [...open];
+  return notices.some(([, o]) => o.failedReads >= RELAY_READ_TRIES) && !notices.some(([nonce]) => named.has(nonce));
 }
 
 /** What one read says about an open notice. A failed read never makes it failed. */
@@ -796,9 +793,9 @@ export function queuedRelayVerdict(read: RelayRead, waitMs: number): { state: "r
 
 /**
  * Settles the open notices: `relayed` writes the row a prompt reply would have led to (`run-end-notified` for a run end, `relay-confirmed` for an ask, which already has its `ask-notified` row), an error or no reply in time `notify-failed`.
- * Returns the reason of a read fault to report, or "". It is reported until a scan row says so: a stop between a failed read and that row delays the report, it does not lose it.
+ * Returns the read fault to report, if one is due: its reason and the open notices. When the watchdog stops before the scan row is written, the next scan reports only if the reads still fail then.
  */
-export function settleQueuedRelays(now: number, dbPath: string, sqliteBin: string): Promise<string> {
+export function settleQueuedRelays(now: number, dbPath: string, sqliteBin: string): Promise<{ reason: string; open: string[] } | undefined> {
   const lookAtLog = () => foldQueuedRelays(fs.existsSync(LOG_PATH) ? readJsonlRows(LOG_PATH) : []);
   return (async () => {
     let unreadable = "";
@@ -817,7 +814,8 @@ export function settleQueuedRelays(now: number, dbPath: string, sqliteBin: strin
       const outcome = state === "read-error" ? "relay-read-error" : state === "failed" ? "notify-failed" : runOutcome === undefined ? "relay-confirmed" : "run-end-notified";
       appendWorkflowRow({ workflow, run, stage, outcome, ...(runOutcome === undefined ? { ["ask"]: row["ask"] } : { runOutcome }), route, nonce, waitMs, ...BY_WATCHDOG, ...(detail ? { detail: detail.slice(0, 300) } : {}) });
     }
-    return unreadable && relayFaultDue(lookAtLog()) ? unreadable : "";
+    const queued = lookAtLog();
+    return unreadable && relayFaultDue(queued) ? { reason: unreadable, open: [...queued.open.keys()] } : undefined;
   })();
 }
 
@@ -2052,8 +2050,8 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
   try {
     const unreadable = await settleQueuedRelays(now, p.t3Db, p.sqliteBin);
     if (unreadable) {
-      crash("cannot read the relay's replies", new Error(unreadable));
-      found.relayUnreadable = true;
+      crash("cannot read the relay's replies", new Error(unreadable.reason));
+      found.relayUnreadable = unreadable.open;
     }
   } catch (err) {
     crash("cannot settle the queued relay notices", err);

@@ -737,6 +737,7 @@ class BrokenOnPurpose(unittest.TestCase):
                 copy.write_text(source.replace(text, wrong))
                 test = Measures("test_baseline_ends_a_run_at_its_queued_notice_and_not_when_the_watchdog_settles_it")
                 test.script = copy
+                self.addCleanup(test.doCleanups)  # debug() stops at the failure and leaves them
                 with self.assertRaises(AssertionError) as failed:
                     test.debug()
                 self.assertIn("A's question ended with A; B's stays open", str(failed.exception))

@@ -233,14 +233,16 @@ same([about(asked), about(ended)], [[['relay-confirmed', 'r1', 'approve-x', unde
 
 OUTAGE = r"""
 const failedRead = (nonce) => ({...queued(nonce, 0, RUN_END), outcome: 'relay-read-error', loggedBy: 'watchdog'});
-// One scan that cannot read the replies. Its scan row and cards: [the row's mark, a reason in the details, cards, lost notices]; then the new failed reads of each notice.
+const opened = (nonce, about, failed) => [queued(nonce, 2 * HOUR, about), ...Array(failed).fill(failedRead(nonce))];
+const append = (rows) => fs.appendFileSync(wfLog, rows.map(r => JSON.stringify(r) + '\n').join(''));
+// One scan that cannot read the replies. Its scan row and cards: [the notices it names, crashed runs, a reason in the details, cards, lost notices]; then the new failed reads of each notice.
 const outage = async (nonces) => {
   process.env.WATCHDOG_T3_DB = path.join(tmpRoot, 'no-such.sqlite');
   asks.length = 0;
   const before = logRows().length;
   const row = await scan();
   const fresh = logRows().slice(before).filter(r => r.outcome === 'relay-read-error');
-  return [[row.relayUnreadable === true, /cannot read the relay's replies: \S/.test(row.detail), asks.filter(a => a.opts.title.includes('1 crashed run')).length, row.notifyFailures],
+  return [[[row.relayUnreadable ?? []].flat().sort(), row.crashedRuns, /cannot read the relay's replies: \S/.test(row.detail), asks.filter(a => a.opts.title.includes('1 crashed run')).length, row.notifyFailures],
     nonces.map(n => fresh.filter(r => r.nonce === n).length)];
 };
 """
@@ -264,29 +266,28 @@ same(settling().map(r => r.outcome), ['relay-read-error', 'run-end-notified'], '
     def test_reads_that_keep_failing_alert_once_in_each_outage(self):
         self.scenario("late-unreadable", OUTAGE + r"""
 const [a, b, c, d] = [NONCE, 'n-gate', 'n-later', 'n-last'];
-const opened = (nonce, about, failed) => [queued(nonce, 2 * HOUR, about), ...Array(failed).fill(failedRead(nonce))];
-const none = [[false, false, 0, 0], [1, 1]];
-const alert = [[true, true, 1, 0], [1, 1]];
+const none = [[[], 0, false, 0, 0], [1, 1]];
+const alert = (...nonces) => [[nonces.sort(), 1, true, 1, 0], [1, 1]];
 // The second notice came later, so its own 12th failed read is two scans after the first one's.
 writeJsonl(wfLog, [...opened(a, RUN_END, 10), ...opened(b, GATE, 8)]);
 const first = [];
 for (let i = 11; i <= 15; i += 1) first.push(await outage([a, b]));
-same(first, [none, alert, none, none, none], 'the first outage: one alert at the 12th failed read, no lost notice, and one row for each notice in each scan');
+same(first, [none, alert(a, b), none, none, none], 'the first outage: one alert at the 12th failed read, no lost notice, and one row for each notice in each scan');
 relayRuns([RELAY, REAL], [RELAY, reply({nonce: b})]);
 await scan();
 same([a, b].map(n => settling().filter(r => r.nonce === n && r.outcome !== 'relay-read-error').map(r => r.outcome)), [['run-end-notified'], ['relay-confirmed']], 'the first good read clears both, two hours after the send');
-fs.appendFileSync(wfLog, [...opened(c, RUN_END, 10), ...opened(d, GATE, 8)].map(r => JSON.stringify(r) + '\n').join(''));
+append([...opened(c, RUN_END, 10), ...opened(d, GATE, 8)]);
 const second = [];
 for (let i = 11; i <= 15; i += 1) second.push(await outage([c, d]));
-same(second, [none, alert, none, none, none], 'the second outage alerts again, once');
+same(second, [none, alert(c, d), none, none, none], 'the second outage alerts again, once');
 """)
 
     def test_a_stop_after_the_12th_failed_read_does_not_lose_the_alert(self):
         """The watchdog stopped after it logged the 12th failed read and before its scan row, so nobody was told."""
         self.scenario("late-restart", OUTAGE + r"""
-writeJsonl(wfLog, [queued(NONCE, 2 * HOUR, RUN_END), ...Array(12).fill(failedRead(NONCE))]);
+writeJsonl(wfLog, opened(NONCE, RUN_END, 12));
 const scansAfter = [await outage([NONCE]), await outage([NONCE])];
-same(scansAfter, [[[true, true, 1, 0], [1]], [[false, false, 0, 0], [1]]], 'the scan after the stop alerts, and the one after it does not');
+same(scansAfter, [[[[NONCE], 1, true, 1, 0], [1]], [[[], 0, false, 0, 0], [1]]], 'the scan after the stop alerts, and the one after it does not');
 """)
 
 
@@ -299,6 +300,38 @@ relayRuns([RELAY, REAL]);
 writeJsonl(wfLog, [queued(NONCE, 4 * MIN, RUN_END), queued('n-lost', 31 * MIN, GATE)]);
 await Promise.all([1, 2].map(() => settleQueuedRelays(Date.now(), repliesDb, 'sqlite3')));
 same(settling().map(r => [r.nonce, r.outcome]).sort(), [[NONCE, 'run-end-notified'], ['n-lost', 'notify-failed']], 'one row for each notice');
+""")
+
+
+    def test_a_report_that_lands_late_does_not_silence_the_next_outage(self):
+        """Two real scans. The first cannot read and reports. The second can read and settles the notice. The first one's scan row lands before the settlement, or after it."""
+        self.scenario("late-report-order", OUTAGE + r"""
+const held = heldCommand('t3-held', "echo '[]'"); // `t3 environment list`, which a scan runs after it settled the notices and before it writes its row
+for (const late of [false, true]) {
+  reset();
+  writeJsonl(wfLog, opened(NONCE, RUN_END, 11));
+  process.env.WATCHDOG_T3_DB = path.join(tmpRoot, 'no-such.sqlite');
+  if (late) {
+    process.env.WATCHDOG_T3_BIN = held.bin;
+    delete process.env.WATCHDOG_T3_ENV_LIST_FILE;
+  }
+  const first = runAsync(WD, {});
+  await (late ? held.running() : first);
+  process.env.WATCHDOG_T3_BIN = '/nonexistent/t3';
+  process.env.WATCHDOG_T3_ENV_LIST_FILE = t3EnvListFile;
+  relayRuns([RELAY, REAL]);
+  await runAsync(WD, {});
+  if (late) {
+    seenSteps = new Set(); // the harness keeps the step names of one run, and the first run goes on now
+    held.release();
+  }
+  await first;
+  const order = logRows().map(r => r.relayUnreadable ? 'reported' : r.outcome === 'run-end-notified' ? 'settled' : '').filter(Boolean);
+  same(order, late ? ['settled', 'reported'] : ['reported', 'settled'], 'the order of the rows');
+  append(opened('n-next', GATE, 11));
+  const told = [await outage(['n-next']), await outage(['n-next'])].map(([[named]]) => named.length);
+  same(told, [1, 0], `the next outage is reported, once, with the first report ${late ? 'after' : 'before'} the settlement`);
+}
 """)
 
 
@@ -326,30 +359,30 @@ console.log(JSON.stringify({ok: true}));
     def test_when_a_read_fault_is_due(self):
         self.pure("late-due", r"""
 const {relayFaultDue: due} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
-const open = (...failed) => new Map(failed.map((failedReads, i) => [String(i), {row: {}, failedReads}]));
-for (const [notices, reported, expected, what] of [
-  [open(), false, false, 'no open notice'],
-  [open(11, 3), false, false, 'too few failed reads'],
-  [open(3, 12), false, true, 'the 12th failed read'],
-  [open(40), false, true, 'more than 12, and nobody was told'],
-  [open(12, 40), true, false, 'already reported'],
-]) same(due({open: notices, reported}), expected, what);
+for (const [failed, named, expected, what] of [
+  [{}, [], false, 'no open notice'],
+  [{a: 11, b: 3}, [], false, 'too few failed reads'],
+  [{a: 3, b: 12}, [], true, 'the 12th failed read, none named'],
+  [{a: 40}, [], true, 'more than 12, none named'],
+  [{a: 12}, ['settled'], true, 'only a settled notice was named'],
+  [{a: 12}, ['settled', 'a'], false, 'this notice was named'],
+  [{a: 12, b: 5}, ['b'], false, 'another notice that is still open was named'],
+]) same(due({open: new Map(Object.entries(failed).map(([nonce, failedReads]) => [nonce, {row: {}, failedReads}])), named: new Set(named)}), expected, what);
 console.log(JSON.stringify({ok: true}));
 """)
 
-    def test_what_the_log_says_about_an_earlier_report(self):
-        self.pure("late-reported", r"""
+    def test_which_notices_the_log_says_were_reported(self):
+        self.pure("late-named", r"""
 const {foldQueuedRelays: fold} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
-const told = {action: 'watchdog-scan', relayUnreadable: true};
-const row = (outcome, by = {loggedBy: 'watchdog'}) => ({stage: 'ask-owner', nonce: 'n', outcome, ...by});
+const scanRow = (relayUnreadable) => ({action: 'watchdog-scan', relayUnreadable});
+const settled = {stage: 'ask-owner', nonce: 'a', outcome: 'run-end-notified', loggedBy: 'watchdog'};
 for (const [rows, expected, what] of [
-  [[], false, 'an empty log'],
-  [[told], true, 'a scan that told'],
-  [[{action: 'watchdog-scan'}], false, 'a scan that did not'],
-  [[told, {action: 'watchdog-scan'}, row('relay-read-error'), row('relay-queued-timeout', {}), row('ask-notified', {})], true, 'nothing after it settled a notice'],
-  ...['run-end-notified', 'relay-confirmed', 'notify-failed'].map(o => [[told, row(o)], false, `${o} means a read worked`]),
-  [[told, row('run-end-notified'), told], true, 'told again'],
-]) same(fold(rows).reported, expected, what);
+  [[], [], 'an empty log'],
+  [[scanRow(undefined)], [], 'a scan that did not report'],
+  [[scanRow(['a', 'b']), scanRow(['c'])], ['a', 'b', 'c'], 'two reports'],
+  [[scanRow(['a']), settled], ['a'], 'settled after the report'],
+  [[settled, scanRow(['a'])], ['a'], 'settled before the report'],
+]) same([...fold(rows).named], expected, what);
 console.log(JSON.stringify({ok: true}));
 """)
 
@@ -393,14 +426,16 @@ BREAKS = [
      FailedRead.test_a_failed_read_leaves_the_notice_open_and_a_later_read_clears_it, "its own outcome, although the 30 minutes are over"),
     ("the 13th failed read alerts, not the 12th", SCAN, "RELAY_READ_TRIES = 12", "RELAY_READ_TRIES = 13",
      FailedRead.test_reads_that_keep_failing_alert_once_in_each_outage, FIRST_OUTAGE),
-    ("a fault that was reported is reported again", SCAN, "return !reported && ", "return ",
+    ("a fault that was reported is reported again", SCAN, " && !notices.some(([nonce]) => named.has(nonce))", "",
      FailedRead.test_reads_that_keep_failing_alert_once_in_each_outage, FIRST_OUTAGE),
-    ("the report is not remembered", SCAN, "reported = true;", "reported = false;",
+    ("the report is not remembered", SCAN, "named.add(nonce)", "nonce",
      FailedRead.test_reads_that_keep_failing_alert_once_in_each_outage, FIRST_OUTAGE),
+    ("a report about a settled notice still counts", SCAN, "!notices.some(([nonce]) => named.has(nonce))", "named.size === 0",
+     OverlappingScans.test_a_report_that_lands_late_does_not_silence_the_next_outage, "the next outage is reported, once, with the first report before the settlement"),
     ("the scan row does not carry the report", WATCHDOG, "relayUnreadable: found.relayUnreadable,", "",
      FailedRead.test_reads_that_keep_failing_alert_once_in_each_outage, FIRST_OUTAGE),
-    ("a settled notice does not end the outage", SCAN, "reported = false; // a read worked", "",
-     FailedRead.test_reads_that_keep_failing_alert_once_in_each_outage, "the second outage alerts again, once"),
+    ("the scan row does not count the fault", WATCHDOG, "agentCheckErrors: found.agentCheckErrors,\n          workflowFailures: found.workflowFailures,\n          crashedRuns: found.crashedRuns,", "crashedRuns: 0,",
+     FailedRead.test_reads_that_keep_failing_alert_once_in_each_outage, FIRST_OUTAGE),
     ("only the scan of the 12th failed read can report", SCAN, "o.failedReads >= RELAY_READ_TRIES", "o.failedReads === RELAY_READ_TRIES",
      FailedRead.test_a_stop_after_the_12th_failed_read_does_not_lose_the_alert, "the scan after the stop alerts, and the one after it does not"),
     ("a failed read is no longer logged after the 12th", SCAN, 'if (state === "open") continue;', 'if (state === "open" || (state === "read-error" && (lookAtLog().open.get(nonce)?.failedReads ?? 0) >= RELAY_READ_TRIES)) continue;',
