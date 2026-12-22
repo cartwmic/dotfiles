@@ -299,6 +299,7 @@ const rowsOf = (name) => logRows().filter((r) => r.workflow === name && r.stage 
 const outcomes = () => rowsOf(NAME).map((r) => r.outcome);
 const clearAll = () => { fs.rmSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), { force: true }); fs.rmSync(t3SendLog, { force: true }); fs.rmSync(standingLog, { force: true }); fs.rmSync(settleLog, { force: true }); asks.length = 0; setSendMode('ok'); setStandingAck('ok'); setSettle('ok'); };
 const woke = { wake: true, out: '/tmp/OUT-SENTINEL', text: 'OUT: /tmp/OUT-SENTINEL\nwindow: [a, b)\nprev_cost_usd: 1.5', counts: {} };
+const savedThread = () => JSON.parse(fs.readFileSync(process.env.STEWARD_THREADS_PATH, 'utf8'))[NAME];
 const ackCalls = () => standingCalls().filter((c) => c.startsWith('ack '));
 script.answer = () => 'ack';
 
@@ -318,8 +319,10 @@ clearAll();
 setStanding(woke);
 script.reply = () => 'HEALTHY';
 r = await runAsync(NAME, {});
-same(r.calls.map((c) => c.name), ['run-steward'], 'one steward turn');
+same(r.calls.map((c) => c.name), ['run-steward', 'run-steward-report'], 'one audit turn, then one report turn');
 const c = r.calls[0].opts;
+same(r.calls[1].opts.thread, { threadId: savedThread() }, 'the report turn goes to the thread that ran the audit');
+if (!r.calls[1].opts.brief.includes('OUT: /tmp/OUT-SENTINEL')) fail('the report brief names the run folder too');
 same([c.timeout, c.model], ['120 minutes', modelOf(seatModels.lead)], 'two hours on the lead seat model');
 if (!c.brief.startsWith(`Seat: Lead — ${seatModels.lead.label}\n`)) fail(`brief must open with the lead seat line: ${c.brief.slice(0, 80)}`);
 if (!c.brief.includes('OUT: /tmp/OUT-SENTINEL')) fail('the check text (it names the run folder) must reach the brief');
@@ -399,7 +402,7 @@ setSettle('none');
 script.reply = lateSettle('Audit: 1 new.\nF20300103-2 new: the late job');
 r = await runAsync(NAME, {});
 same(r.calls.map((x) => x.name), ['run-steward', 'run-steward-report'], 'a late settle asks for the report once');
-if (!r.calls[1].opts.thread || !r.calls[1].opts.thread.threadId) fail('the report turn goes to the same thread');
+same(r.calls[1].opts.thread, { threadId: savedThread() }, 'the report turn goes to the same thread');
 same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'a late settle is sent and acked');
 if (!sends()[0].stdin.includes('F20300103-2') || sends()[0].stdin.includes(PROGRESS)) fail(`the report is sent, not the progress note: ${sends()[0].stdin}`);
 clearAll();
@@ -408,14 +411,33 @@ setSettle('none');
 script.reply = lateSettle('HEALTHY');
 r = await runAsync(NAME, {});
 same([r.result.outcome, sends().length, ackCalls().length], ['healthy', 0, 0], 'a late settle with nothing new sends nothing');
-// HEALTHY needs no settle row
-clearAll();
-setStanding(woke);
-setSettle('none');
-script.reply = () => 'HEALTHY';
-r = await runAsync(NAME, {});
-same(r.result.outcome, 'healthy', 'HEALTHY is unchanged by the settle check');
-if (outcomes().includes('incomplete')) fail('HEALTHY must not log incomplete');
+// no first reply counts as an all-clear: an audit that says HEALTHY, or says nothing, and never settles is incomplete
+for (const first of ['HEALTHY', '']) {
+  clearAll();
+  setStanding(woke);
+  setSettle('none');
+  script.reply = () => first;
+  r = await runAsync(NAME, {});
+  incompleteChecks(`no settle row after ${JSON.stringify(first)}`);
+  // the same first reply with a settle: the report is what counts
+  clearAll();
+  setStanding(woke);
+  script.reply = (name) => (name === 'run-steward' ? first : 'Audit: 1 new.\nF20300103-3 new: the quiet job');
+  r = await runAsync(NAME, {});
+  same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], `settled after ${JSON.stringify(first)}: the report is sent`);
+}
+// settled, but the report turn fails or says nothing: one notice, no ack, and a row with the run id, the thread and the reason
+for (const [what, why] of [['fails', /the report turn broke/], ['is empty', /the reply was empty/]]) {
+  clearAll();
+  setStanding(woke);
+  script.reply = (name) => (name === 'run-steward' ? PROGRESS : '');
+  script.fails = (name) => (name === 'run-steward-report' && what === 'fails' ? 'the report turn broke' : null);
+  try { r = await runAsync(NAME, {}); } finally { script.fails = () => null; }
+  same([r.result.outcome, sends().length, ackCalls().length], ['failed', 1, 0], `the report turn ${what}`);
+  if (!why.test(sends()[0].stdin) || sends()[0].stdin.includes(PROGRESS)) fail(`the notice gives the reason when the report ${what}: ${sends()[0].stdin}`);
+  const row = rowsOf(NAME).find((x) => x.outcome === 'turn-failed');
+  if (!row || row.run_id !== runIdOfRun() || row.threadId !== savedThread() || !why.test(row.detail)) fail(`the row says which run, which thread and why: ${JSON.stringify(row)}`);
+}
 script.reply = () => 'Audit: 1 new.\nF20300103-1 new: the nightly export job (unvouched, check live state before acting)';
 
 // the check is journaled: a replay after the settle row is gone still sends once; a replay after a row appears still returns incomplete
@@ -450,10 +472,41 @@ script.reply = () => 'Audit: 1 new.\nF20300103-1 new: the nightly export job (un
   script.replayJournal = journal;
   script.agentReplay = recorded;
   try { r = await runAsync(NAME, {}); } finally { script.replayJournal = null; script.agentReplay = null; }
-  same([r.result.outcome, ackCalls().length], ['incomplete', 0], 'a replay after a settle row appears still returns incomplete');
+  same([r.result.outcome, sends().length, ackCalls().length], ['incomplete', 1, 0], 'a replay after a settle row appears still returns incomplete, and tells the Coordinator no second time');
   same(outcomes().filter((o) => o === 'incomplete').length, 1, 'one incomplete row only');
   script.reply = () => 'Audit: 1 new.\nF20300103-1 new: the nightly export job (unvouched, check live state before acting)';
 }
+
+// a restart during the wait: the progress note is still not the report when the settle row came meanwhile, and the deadline is not started again
+for (const settledMeanwhile of [true, false]) {
+  clearAll();
+  setStanding(woke);
+  setSettle('none');
+  script.reply = (name) => (name === 'run-steward' ? PROGRESS : 'Audit: 1 new.\nF20300103-4 new: found after the restart');
+  r = await runAsync(NAME, {});
+  const journal = JSON.parse(JSON.stringify(script.journal));
+  const recorded = { 'run-steward': JSON.parse(JSON.stringify(script.agentOutcomes['run-steward'])) };
+  const until = journal['settle-deadline'].until;
+  const runId = runIdOfRun();
+  for (const k of Object.keys(journal)) if (!['check-approval', 'run-precheck', 'load-steward-thread', 'save-steward-thread', 'settle-deadline'].includes(k)) delete journal[k];
+  clearAll();
+  setSettle('none');
+  const settleNow = () => {
+    fs.mkdirSync(path.dirname(settleLog), { recursive: true });
+    fs.writeFileSync(settleLog, JSON.stringify({ action: 'standing-settle', outcome: 'ok', run_id: String(runId) }) + '\n');
+  };
+  // Not settled meanwhile: the row comes just after the first look (the replayed steps before it take no event-loop turn). The journaled deadline is over, so the run has ended by then; a wait started again would find it.
+  if (settledMeanwhile) settleNow();
+  else setImmediate(settleNow);
+  process.env.STEWARD_SETTLE_WAIT_MS = '3600000';
+  script.replayJournal = journal;
+  script.agentReplay = recorded;
+  try { r = await runAsync(NAME, {}); } finally { script.replayJournal = null; script.agentReplay = null; process.env.STEWARD_SETTLE_WAIT_MS = '200'; }
+  if (Date.now() < until) fail('the first pass must have waited until its deadline');
+  same([r.result.outcome, sends().length, ackCalls().length], settledMeanwhile ? ['flagged', 1, 1] : ['incomplete', 1, 0], `restart, settled meanwhile: ${settledMeanwhile}`);
+  if (sends()[0].stdin.includes(PROGRESS) || sends()[0].stdin.includes('F20300103-4') !== settledMeanwhile) fail(`after a restart only the report is sent: ${sends()[0].stdin}`);
+}
+script.reply = () => 'Audit: 1 new.\nF20300103-1 new: the nightly export job (unvouched, check live state before acting)';
 
 // a crash between the send and the ack: the replay skips the journaled send and runs only the ack
 {
