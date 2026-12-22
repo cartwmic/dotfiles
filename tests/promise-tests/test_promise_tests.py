@@ -35,6 +35,14 @@ class Skipped(unittest.TestCase):
 class Empty(unittest.TestCase):
     pruned = None
 """
+# Stands for a test runner that is not Python's: one line per test, exit 1 on a failure.
+RUNNER = """import sys
+sys.path.insert(0, ".")
+import gate
+if gate.allowed("bad"):
+    sys.exit("test refuses_bad ... FAILED")
+print("test refuses_bad ... ok")
+"""
 PROMISE = """[[promise]]
 says = "The gate refuses bad text."
 %s
@@ -144,8 +152,8 @@ class PromiseTests(unittest.TestCase):
         self.assert_broken("tests/gone")
 
     def test_another_test_runner_must_exit_0_and_name_each_test(self):
-        self.write(LIST, PROMISE % """command = "python3 -m unittest -v tests/gate/test_gate.py 2>&1"\nexpect = ["test_bad_is_refused (tests.gate.test_gate.Refuses.test_bad_is_refused) ... ok"]""")
-        self.write(TEST, GATE_TEST.replace("import gate\n", "import gate\nsys.path.insert(0, str(Path(__file__).parent))\n"))
+        self.write("tests/gate/run.py", RUNNER)
+        self.write(LIST, PROMISE % 'command = "python3 tests/gate/run.py"\nexpect = ["test refuses_bad ... ok"]')
         self.main()
         self.write("README", "an honest change\n")
         code, out, (outcome,) = self.step()
@@ -153,9 +161,9 @@ class PromiseTests(unittest.TestCase):
         self.write("gate.py", BROKEN)
         self.assert_broken("exited 1")
         self.write("gate.py", GATE)
-        self.write(LIST, PROMISE % 'command = "true"\nexpect = ["test_bad_is_refused"]')
+        self.write(LIST, PROMISE % 'command = "true"\nexpect = ["test refuses_bad ... ok"]')
         self.main()
-        self.assert_broken("did not print: test_bad_is_refused")
+        self.assert_broken("did not print: test refuses_bad ... ok")
 
     def test_main_itself_has_nothing_to_compare(self):
         code, out, outcomes = self.step(commit=False)
