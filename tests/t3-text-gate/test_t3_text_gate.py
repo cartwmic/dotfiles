@@ -451,7 +451,7 @@ class Retry(Gate):
             self.assertEqual(post[:4] + [w for w in post if w.startswith(("body=", "title="))], ["api", "-X", "PATCH", "repos/acme/public/pulls/5", "body=" + body, "title=" + title])
 
     def test_a_body_without_a_plane_line_is_refused_and_the_same_command_passes_once_it_is_added(self):
-        more = "The command can ask for more in the text, such as a `Plane:` line for a pull request: add it and run it again."
+        more = "The command can ask for more in the text, such as a `Plane:` line for a pull request or the agent-written header for a comment: add it and run it again."
         for tool, args, flags in (("pull_request_create", {}, " --base main"), ("pull_request_update", {"number": 5}, "")):
             with self.subTest(tool=tool):
                 command = self.command_for(tool, {**args, "title": self.TITLE, "body": self.TEXT}, self.TEXT, self.TITLE, flags)
@@ -479,6 +479,7 @@ class Retry(Gate):
             with self.subTest(tool=tool, args=args):
                 kind = "issue" if tool == "comment_on_issue" else "pr"
                 self.assertEqual(self.retry(tool, args, text), [kind, "comment", "5", "--repo", "acme/public", "--body-file", text])
+                self.assertIn("the agent-written header for a comment", self.refusal)
                 self.assertEqual("put its file and line on a line of their own above the text, which stays as it was" in self.refusal, kind == "pr")
                 if rest:
                     self.assertRegex(self.refusal, "again without the (blocked )?text")
@@ -486,7 +487,7 @@ class Retry(Gate):
 
     def test_a_skip_in_front_of_gh_itself_is_refused_by_the_shell_hook(self):
         for command in ("gh pr comment 5", "gh issue comment 5", "gh pr review 5 --comment"):
-            self.assertIn("nothing has checked this text", self.shell_refusal('PUBLIC_TEXT_SKIP="reason" %s --repo acme/public --body-file F' % command))
+            self.assertRegex(self.shell_refusal('PUBLIC_TEXT_SKIP="reason" %s --repo acme/public --body-file F' % command), "nothing has checked (this text|it) for private details")
 
     def test_where_no_way_is_logged_the_refusal_says_so_and_what_to_do(self):
         no_way = ' has no logged way past: say it in other words, or ask a person to start the harness with T3_TEXT_LEAK_OFF="reason".'
