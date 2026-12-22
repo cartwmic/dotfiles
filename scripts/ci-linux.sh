@@ -313,8 +313,8 @@ if [ "$is_secondary_pool" -eq 0 ]; then
 fi
 
 # The Pi extension tests that load the Pi SDK from the global node_modules. The two packages go into a throwaway prefix at one version, and NODE_PATH and
-# npm_config_prefix point at it (the tests find the SDK by `require` and by `npm root -g`). 1.6.0 is the version tests/pi-patches/btw_pi_160.test.mjs installs.
-# About 27 CPU seconds and 170 MB, measured on a loaded host. Bump the version here and there together.
+# npm_config_prefix point at it (the tests find the SDK by `require` and by `npm root -g`). tests/pi-patches/btw_pi_versions.test.mjs reads its 1.6.0 from here.
+# About 27 CPU seconds and 170 MB, measured on a loaded host. After a bump here that test installs its 1.6.0 itself.
 pi_sdk_version=1.6.0
 # The installed prefix is kept between runs where a cache folder lasts (a kgate pod's HOME/.cache; GitHub's actions/cache step restores the same folder),
 # in a folder named for the SDK version and node's version, so a bump of either installs fresh. A reused prefix is only read by the tests. A run with no
@@ -395,7 +395,7 @@ node_tests() {
   bun test \
     dot_pi/private_agent/extensions/auto-compact/index.test.ts \
     dot_pi/private_agent/extensions/goal/helpers.test.ts
-  # Two node runners at once. The first gives each test file its own process: the Pi patch tests (each starts the patch scripts it tests, and btw_pi_160 has
+  # Two node runners at once. The first gives each test file its own process: the Pi patch tests (each starts the patch scripts it tests, and btw_pi_versions has
   # top-level hooks), anthropic-stall-retry (top-level hooks that mock the timers, and it swaps process.env), and the guard's own test. The second runs
   # every other extension test file in one process, which saves a node start and the test runner's start per file (about half the CPU of the node tests).
   # scripts/node-test-leak-guard.mjs fails the test after one that leaves the environment, a global, a timer or the like changed, in any order of files.
@@ -405,8 +405,7 @@ node_tests() {
     tests/pi-patches/apply_no_pi.test.mjs \
     tests/pi-patches/patch_failure_chain.test.mjs \
     tests/pi-patches/refresh_and_verify.test.mjs \
-    tests/pi-patches/btw_pi_160.test.mjs \
-    tests/pi-patches/btw_pi_180.test.mjs \
+    tests/pi-patches/btw_pi_versions.test.mjs \
     tests/node-no-leak/leak-guard.test.mjs \
     tests/steward-checks/burn-rate.test.ts \
     tests/steward-checks/burn-check.test.ts \
