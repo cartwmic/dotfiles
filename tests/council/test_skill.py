@@ -28,6 +28,10 @@ class SkillTest(unittest.TestCase):
             self.assertIn(ref, self.body)
         self.assertNotRegex(self.body, r"(?i)\b(?:n|\d+)\s*/\s*10\b|\bscore(?:s|card)?\b")
 
+    def test_missing_seat_models_asks_the_owner(self):
+        # .chezmoiignore keeps seat-models on personal machines, but this skill is installed on work ones too.
+        self.assertRegex(self.body, r"Run `seat-models show` [^.]+\. If `seat-models` is missing, ask the owner which models to use\.")
+
     def test_independent_first_round_and_frozen_inputs(self):
         first = self.body.split("## Round 2", 1)[0]
         for pattern in (

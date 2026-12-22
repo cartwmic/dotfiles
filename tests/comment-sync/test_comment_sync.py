@@ -338,6 +338,8 @@ class CommentSyncTests(unittest.TestCase):
         self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
         self.assertEqual(self.run_script("ack", "--pr", PR, "--ids", "issue:1").returncode, 0)
         self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["issue:1@t1"]})
+        acks = [row["acked_ids"] for row in self.log_rows() if row["command"] == "ack"]
+        self.assertEqual(acks, [["pr:" + PR + ":issue:1@t1"]] * 2)
         self.set_gh(issue=[dict(gh_comment(1, body="edited"), updated_at="t2")])
         result = self.run_script("check", "--pr", PR)
         self.assertEqual(result.returncode, 1, result.stderr)
@@ -349,6 +351,7 @@ class CommentSyncTests(unittest.TestCase):
         self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
         self.assertEqual(self.run_script("ack", "--pr", PR, "--ids", "issue:1@t1").returncode, 0)
         self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["issue:1@t2"]})
+        self.assertEqual(self.log_rows()[-1]["acked_ids"], ["pr:" + PR + ":issue:1@t1"], "the log names the revision the caller acked")
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
 
     def test_stale_pending_cannot_downgrade_newer_seen_revision(self):

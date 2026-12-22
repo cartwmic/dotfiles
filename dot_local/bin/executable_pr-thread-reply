@@ -10,9 +10,10 @@ Use --repo OWNER/REPO --pr N with one of
 FILE may be - for stdin. --dry-run performs the reads and text check without
 posting or resolving. --caller NAME identifies the caller to public-text-check.
 Resolution requires a bot to start the thread and only bots or the viewer to reply.
-Otherwise --resolve refuses before posting, also with --dry-run: get the owner's
-approval of the exact text, then send it without --resolve. If someone else joins
-after the post, the reply stays and the thread is left open.
+Otherwise --resolve and --resolve-only refuse, also with --dry-run. --resolve
+refuses before posting: get the owner's approval of the exact text, then send it
+without --resolve. If someone else joins after the post, the reply stays and the
+thread is left open.
 
 Exit 0 on success (including a posted reply left open), 1 on refusal, 2 on
 failure, 3 after posting if verification or resolution failed. Never repost
@@ -466,6 +467,8 @@ def run(args, record):
             thread, snapshot = find_thread(args)
             record["thread_id"] = thread
             comments = inspect_thread(args, snapshot, record)
+            if args.resolve_only and record["resolve_skipped_reason"]:
+                raise Stop("ineligible", "resolve skipped: " + record["resolve_skipped_reason"], 1)
             if args.resolve and record["resolve_skipped_reason"]:
                 raise Stop("ineligible", f"nothing posted: {record['resolve_skipped_reason']}. Get the "
                            "owner's approval of the exact text, then send it without --resolve", 1)
@@ -483,10 +486,7 @@ def run(args, record):
             inspect_thread(args, read_comments(args, thread), record)
 
     if record["resolve_skipped_reason"]:
-        message = "resolve skipped: " + record["resolve_skipped_reason"]
-        if args.resolve_only:
-            raise Stop("ineligible", message, 1)
-        print("pr-thread-reply: " + message, file=sys.stderr)
+        print("pr-thread-reply: resolve skipped: " + record["resolve_skipped_reason"], file=sys.stderr)
         return "posted-left-open"
     result = graphql("resolve", RESOLVE, thread=thread)
     if result["resolveReviewThread"]["thread"]["isResolved"] is not True:

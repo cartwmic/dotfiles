@@ -6,6 +6,7 @@ description: Use when the owner asks for a multi-seat council on any subject, in
 # Council
 
 Run `seat-models show` to find the configured seats and models.
+If `seat-models` is missing, ask the owner which models to use.
 Start independent delegates in parallel with the same inputs. For reviews,
 use the existing bar in `~/.local/share/agent-harness/finding-triage.md`,
 `reviewing-prs` and `~/.local/share/agent-harness/design-principles.md`.

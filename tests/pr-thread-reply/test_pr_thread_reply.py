@@ -442,9 +442,12 @@ class Journeys(unittest.TestCase):
 
     def test_resolve_only(self):
         for case in ("human", "ghost", "incomplete"):
-            r = self.invoke(*THREAD, "--resolve-only", CASE=case, code=1)
-            self.assertEqual(r["outcome"], "refused")
-            self.assertNotIn("resolve", self.kinds)
+            for dry_run in ([], ["--dry-run"]):
+                with self.subTest(case=case, dry_run=dry_run):
+                    r = self.invoke(*THREAD, "--resolve-only", *dry_run, CASE=case, code=1)
+                    self.assertEqual(r["outcome"], "refused")
+                    self.assertIn("resolve skipped: " + r["resolve_skipped_reason"], self.stderr)
+                    self.assertNotIn("resolve", self.kinds)
         r = self.invoke(*THREAD, "--resolve-only")
         self.assertEqual(r["outcome"], "resolved")
         self.assertEqual(self.kinds, ["read", "resolve"])
@@ -518,7 +521,7 @@ class Journeys(unittest.TestCase):
         self.assertTrue(result["dry_run"])
         self.assertEqual(result["participant_count"], 25)
         self.assertEqual(self.kinds, ["viewer", "check", "threads", "threads"])
-        self.invoke(*THREAD, "--resolve-only", "--dry-run", CASE="human")
+        self.invoke(*THREAD, "--resolve-only", "--dry-run")
         self.assertEqual(self.kinds, ["read"])
 
     def test_help_writes_nothing(self):
