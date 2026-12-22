@@ -1,6 +1,7 @@
 // Tests for the pi-patch-guard pure helpers.
-// Run: node --test dot_pi/agent/extensions/pi-patch-guard/index.test.ts
+// Run: node --test dot_pi/private_agent/extensions/pi-patch-guard/index.test.ts
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -279,4 +280,70 @@ test("catalogStopgap: marker present + id present ⇒ keep (our insert)", () => 
 	const r = checkPatchDrift(ASTRA, { stateDir: dir });
 	assert.equal(r.drift, false);
 	assert.equal(r.upstream, false);
+});
+
+/**
+ * What a session on Pi `version` shows, the way a managed Pi really starts: node runs releases/<version>/node_modules/.bin/pi, a link to
+ * dist/cli.js. The stand-in cli.js loads the guard, fires both events and prints each warning. Own HOME, own process.
+ */
+function warningsOn(version: string, opts: { record?: string; hasUI?: boolean; removed?: boolean; receipts?: Record<string, unknown> } = {}): string[] {
+	const home = tmp();
+	const modules = path.join(home, ".pi/agent/install/releases", version, "node_modules");
+	const pkg = path.join(modules, "@earendil-works/pi-coding-agent");
+	fs.mkdirSync(path.join(pkg, "dist"), { recursive: true });
+	fs.mkdirSync(path.join(modules, ".bin"));
+	fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", version, type: "module" }));
+	fs.writeFileSync(
+		path.join(pkg, "dist/cli.js"),
+		`import * as fs from "node:fs";
+const guard = await import(process.env.GUARD);
+const handlers = {};
+guard.default({ on: (name, run) => (handlers[name] = run) });
+if (process.env.REMOVED) fs.rmSync(process.env.REMOVED, { recursive: true });
+const ctx = { hasUI: ${opts.hasUI ?? true}, ui: { notify: (text) => console.log(text) } };
+await handlers.session_start({}, ctx);
+await handlers.agent_end({}, ctx);
+`,
+	);
+	fs.symlinkSync("../@earendil-works/pi-coding-agent/dist/cli.js", path.join(modules, ".bin/pi"));
+	const state = path.join(home, ".local/state");
+	fs.mkdirSync(path.join(state, "pi-patches"), { recursive: true });
+	fs.mkdirSync(path.join(state, "chezmoi-pi-patches"));
+	if (opts.record !== undefined) fs.writeFileSync(path.join(state, "pi-patches/patched-versions"), opts.record);
+	for (const [name, receipt] of Object.entries(opts.receipts ?? {})) {
+		fs.writeFileSync(path.join(state, "chezmoi-pi-patches", `${name}.json`), JSON.stringify(receipt));
+	}
+	const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, GUARD: new URL("./index.ts", import.meta.url).href };
+	delete env.XDG_STATE_HOME;
+	delete env.NODE_TEST_CONTEXT;
+	if (opts.removed) env.REMOVED = path.join(home, ".pi/agent/install/releases", version);
+	const r = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", path.join(modules, ".bin/pi")], { env, encoding: "utf-8" });
+	fs.rmSync(home, { recursive: true });
+	assert.equal(r.status, 0, r.stderr);
+	return r.stdout.split("\n").filter(Boolean);
+}
+
+test("a session on a Pi that is not in the record of patched versions warns, at the start and after each answer", () => {
+	const shown = warningsOn("1.11.0", { record: "1.9.1 alpha beta\n1.10.0 alpha beta\n" });
+	assert.equal(shown.length, 2, shown.join("\n"));
+	for (const line of shown) assert.match(line, /Pi 1\.11\.0 .*without our patches.*mise run apply-pi-patches/);
+});
+
+test("the new release's receipts do not hide a session on an unpatched Pi", () => {
+	const shown = warningsOn("1.11.0", { record: "1.10.0 alpha\n", receipts: { alpha: { status: "patched", target: "/nowhere" } } });
+	assert.equal(shown.length, 2, shown.join("\n"));
+});
+
+test("a session still on the previous, patched Pi gets no warning after Pi moved on", () => {
+	assert.deepEqual(warningsOn("1.10.0", { record: "1.10.0 alpha beta\n1.11.0 alpha beta\n" }), []);
+});
+
+test("a version is matched whole: 1.1.0 is not 1.1.01 or 11.1.0", () => {
+	assert.equal(warningsOn("1.1.0", { record: "1.1.01 alpha\n11.1.0 alpha\n1.1.0-beta alpha\n" }).length, 2);
+});
+
+test("no record (dotfiles not applied yet), no UI, or a release that is gone from disk: no warning", () => {
+	assert.deepEqual(warningsOn("1.11.0"), []);
+	assert.deepEqual(warningsOn("1.11.0", { record: "1.10.0 alpha\n", hasUI: false }), []);
+	assert.deepEqual(warningsOn("1.8.0", { record: "1.10.0 alpha\n1.11.0 alpha\n", removed: true }), []);
 });

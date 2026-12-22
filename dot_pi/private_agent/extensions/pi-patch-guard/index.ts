@@ -4,16 +4,26 @@
  *
  * Background: runtime patches (e.g. anthropic-idle-watchdog) edit files
  * *inside* the installed `@earendil-works/pi-coding-agent` package. Any reinstall
- * of that package rewrites `dist/` and erases the edit. The re-apply only runs on
- * `chezmoi apply`, so between an out-of-band update and the next apply, the patch
- * is gone — its behavior silently reverts, and
- * fresh `pi` processes (subagents) read the unpatched file.
+ * of that package rewrites `dist/` and erases the edit. Pi's own update command
+ * runs our update_pi.sh, which moves Pi only to a version that has every patch
+ * (off switch: piPatchedUpdate in .chezmoidata.toml). An update that does not
+ * come through it (the switch is off, `npm i -g`, another updater) leaves an
+ * unpatched Pi until the next `chezmoi apply`: the behavior silently reverts,
+ * and fresh `pi` processes (subagents) read the unpatched file.
  *
  * This guard does NOT heal anything. It is a tripwire: at session start and
  * after each agent response it checks whether a patch that the state file says
  * *should* be applied is still present on disk. If not, it emits a UI warning
  * so you know to re-run the patch (`chezmoi apply` or the patch.mjs directly)
  * and reload.
+ *
+ * It also warns when the Pi this session runs in is not in the record of patched
+ * versions, `~/.local/state/pi-patches/patched-versions`, which
+ * apply_pi_patches.sh writes once every patch verified (one line per version:
+ * the version, then its patches). The receipts below cannot show that: they
+ * name the release that was patched last, not the one this session runs in. A
+ * session still on the previous release stays quiet, because that release is in
+ * the record too. No record yet, or a release that is gone from disk: quiet.
  *
  * Scope decisions (intentional, keep it minimal):
  *   - Warn only. No disk writes, no `node` spawns, no subagent protection.
@@ -53,6 +63,8 @@ interface WatchedPatch {
 }
 
 const STATE_DIR = path.join(os.homedir(), ".local", "state", "chezmoi-pi-patches");
+/** Not in STATE_DIR: every *.json there is read as a patch. */
+const PATCHED_VERSIONS = path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"), "pi-patches", "patched-versions");
 
 /**
  * Auto-discover every chezmoi-pi-patch from its state file, instead of a
@@ -215,19 +227,27 @@ export function loadAssumptions(
 
 /**
  * Locate the installed pi package's `dist/` dir without importing it.
- * 1. any argv entry inside a `pi-coding-agent` package (the running cli.js);
+ * 1. any argv entry inside a `pi-coding-agent` package (the running cli.js), with
+ *    links followed: a managed Pi is started as `node_modules/.bin/pi`;
  * 2. `<node>/../../lib/node_modules/@earendil-works/pi-coding-agent/dist`.
  * Returns undefined if neither resolves ⇒ assumption checks are skipped.
  */
 export function resolvePiDistDir(
-	deps: { argv?: string[]; execPath?: string; exists?: (p: string) => boolean } = {},
+	deps: { argv?: string[]; execPath?: string; exists?: (p: string) => boolean; realPath?: (p: string) => string } = {},
 ): string | undefined {
 	const argv = deps.argv ?? process.argv;
 	const execPath = deps.execPath ?? process.execPath;
 	const exists = deps.exists ?? fs.existsSync;
+	const realPath = deps.realPath ?? fs.realpathSync;
 	try {
-		for (const arg of argv) {
-			if (typeof arg !== "string") continue;
+		for (const given of argv) {
+			if (typeof given !== "string") continue;
+			let arg = given;
+			try {
+				arg = realPath(given);
+			} catch {
+				// Not a file: judge the text as it is.
+			}
 			const idx = arg.indexOf(`${path.sep}dist${path.sep}`);
 			if (idx === -1 || !arg.includes("pi-coding-agent")) continue;
 			const dist = arg.slice(0, idx + `${path.sep}dist`.length);
@@ -275,8 +295,37 @@ export function checkAssumption(
 	}
 }
 
+/** The version in the package.json beside `distDir`, when there is a record of patched versions and it does not name that version. */
+export function unpatchedVersion(distDir: string | undefined, record: string = PATCHED_VERSIONS): string | undefined {
+	try {
+		if (!distDir) return undefined;
+		const { version } = JSON.parse(fs.readFileSync(path.join(distDir, "..", "package.json"), "utf-8")) as { version?: string };
+		const patched = fs.readFileSync(record, "utf-8").split("\n").map((line) => line.split(" ")[0]);
+		return version && !patched.includes(version) ? version : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 export default function (pi: ExtensionAPI): void {
 	const cfg = loadConfig(extensionDir());
+	/** Found once, at the start: this session keeps running this release after Pi moves on. */
+	const distDir = resolvePiDistDir();
+
+	/** Warn when this session's Pi is not one that every patch was verified on. */
+	const warnOnUnpatchedPi = (ctx: any): void => {
+		try {
+			if (!cfg.enabled || !ctx?.hasUI) return;
+			const version = unpatchedVersion(distDir);
+			if (!version) return;
+			ctx.ui.notify(
+				`⚠ This session runs on Pi ${version} without our patches (some or all are missing). Run: mise run apply-pi-patches, then restart pi.`,
+				"warning",
+			);
+		} catch {
+			// Never let the guard break a turn.
+		}
+	};
 
 	/** Check every watched patch and warn (once per invocation) for any that drifted. */
 	const warnOnDrift = (ctx: any, opts: { includeUpstream?: boolean } = {}): void => {
@@ -326,9 +375,13 @@ export default function (pi: ExtensionAPI): void {
 
 	// Session open/reload/resume — surface drift before the user types.
 	pi.on("session_start", async (_event: unknown, ctx: any) => {
+		warnOnUnpatchedPi(ctx);
 		warnOnDrift(ctx, { includeUpstream: true });
 		warnOnBrokenAssumptions(ctx);
 	});
 	// After the agent finishes responding — re-check disk so the reminder persists each turn.
-	pi.on("agent_end", async (_event: unknown, ctx: any) => warnOnDrift(ctx));
+	pi.on("agent_end", async (_event: unknown, ctx: any) => {
+		warnOnUnpatchedPi(ctx);
+		warnOnDrift(ctx);
+	});
 }

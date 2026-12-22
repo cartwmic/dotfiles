@@ -9,10 +9,15 @@ Runtime patches (see `~/.local/share/pi-patches/`, e.g.
 `anthropic-idle-watchdog`) edit files *inside* the installed
 `@earendil-works/pi-coding-agent` package. Any reinstall of that package
 (`npm i -g …@latest`, a pi self-update, a node version bump that reinstalls
-globals) rewrites `dist/` and **erases the edit**. The re-apply only runs on
-`chezmoi apply`, so between an out-of-band update and the next apply the patch is
-gone — its behavior silently reverts, and every fresh `pi` process
-(including subagents) reads the unpatched file.
+globals) rewrites `dist/` and **erases the edit**.
+
+Pi's own update command now runs our `update_pi.sh`, which moves Pi only to a
+version that has every patch (off switch: `piPatchedUpdate` in
+`.chezmoidata.toml`; see `~/.local/share/pi-patches/README.md`). This guard is for
+the updates that do not come through it: with the switch off, or by another
+installer. Pi then has no patches until the next `chezmoi apply`: the behavior
+silently reverts, and every fresh `pi` process (including subagents) reads the
+unpatched file.
 
 This bit us once already: pi self-updated `0.79.4 → 0.79.6`, wiped the patch, and
 nothing re-applied it until noticed by hand.
@@ -43,6 +48,15 @@ id, so that comparison cannot tell overlay from upstream.
 that have never run (no state file) are simply not watched. The guard reads no
 `PI_CHEZMOI_PROFILE` itself — the state files already encode the decision.
 
+**The Pi this session runs in.** The state files name the release that was patched
+last, so they cannot tell that a session runs in another one that never got the
+patches. For that the guard reads the record that `apply_pi_patches.sh` keeps,
+`~/.local/state/pi-patches/patched-versions`: one line per installed version that
+has every patch, `<version> <patch> <patch> ...`. When the running version has no
+line, it warns at session start and after each answer. A session still open on the
+previous release stays quiet after Pi moves, because that release keeps its line.
+No record yet (dotfiles not applied), or a release that is gone from disk ⇒ quiet.
+
 **It only warns. It does not heal.** Re-apply yourself with `chezmoi apply`
 (re-runs `run_onchange_after_30_apply_pi_patches`) or run the patch directly:
 
@@ -58,7 +72,7 @@ reload; a fresh process reads the re-patched file).
 
 - Warn only — no disk writes, no `node` spawns.
 - Interactive only (`ctx.hasUI`) — headless / subagent runs stay silent.
-- Warns once per drift episode; re-arms once the marker reappears.
+- Re-checks the disk at session start and after each answer, and warns each time until it is right again.
 - Never throws into a turn (all paths wrapped).
 - No false alarms: any ambiguity (no state file, `status` not intended-on,
   target missing/unreadable, malformed json) ⇒ stays quiet.
@@ -107,5 +121,5 @@ Disabling silences both patch drift and assumption warnings.
 ## Tests
 
 ```sh
-node --test dot_pi/agent/extensions/pi-patch-guard/index.test.ts
+node --test dot_pi/private_agent/extensions/pi-patch-guard/index.test.ts
 ```
