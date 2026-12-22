@@ -355,7 +355,7 @@ class GuardrailTest(unittest.TestCase):
         self.assertEqual(rail(self.p, "unlinked-report")["off"], "switched off")
         self.assertEqual(rail(self.p, "quiet-judge")["caught"]["this"]["value"], "it sorts, it does not refuse")
         flagger = rail(self.p, pw.FLAGGER)
-        self.assertEqual((counts(self.p, pw.FLAGGER), flagger["right"], flagger["cost"]["value"]), ((0, 1, None), "1 of 1 found something the reviewers had not, in its latest 1 PRs", "$0.50"))
+        self.assertEqual((counts(self.p, pw.FLAGGER), flagger["right"], flagger["cost"]["value"]), ((0, 1, None), "not measured", "$0.50"))
         self.assertNotIn("all", [r["name"] for r in self.p["guardrails"]])
 
     def test_every_outcome_the_small_models_log_has_its_own_count(self):
@@ -439,16 +439,14 @@ class CleaningTest(unittest.TestCase):
 
 
 def evidence():
-    """All that the five claims need: quiet and wrong (small models), the public-text check, land-flagger, and stash (code), which is named as silent and never proposed."""
+    """All that the four claims need: quiet and wrong (small models), the public-text check, and stash (code), which is named as silent and never proposed."""
     days = (40, 24, 17, 10, 1)
-    flagged = [land(at(d, i), "flag", "checked", "f%d" % n, n, pr=n, cost_usd=0.01) for d, first, last in ((40, 1, 2), (10, 100, 125), (3, 125, 150)) for i, n in enumerate(range(first, last))]
     return {"guard": [refuse(at(40), "stash"), refuse(at(1), "apply")],
             "models": [check(at(d), "stop", name, "pass") for d in days for name in ("quiet", "wrong")] + [check(at(0, -60), "stop", "wrong", "refused")],
-            "samples": [sample(at(1), "wrong", 40, 0.1)], "public": [public(at(d), "pass") for d in days],
-            "land": flagged + [{**land(at(3), "review", "dismissed", "f130", 130, pr=130, id="F1"), "action": "flag-ruling"}, land(at(1), "load", "ok", "z", 1)]}
+            "samples": [sample(at(1), "wrong", 40, 0.1)], "public": [public(at(d), "pass") for d in days]}
 
 
-RESTS_ON = {"guard": {"stash", "quiet"}, "models": {"quiet", "wrong"}, "samples": {"wrong"}, "public": {pw.PUBLIC}, "land": {pw.FLAGGER}}
+RESTS_ON = {"guard": {"stash", "quiet"}, "models": {"quiet", "wrong"}, "samples": {"wrong"}, "public": {pw.PUBLIC}}
 CLAIMS = set().union(*RESTS_ON.values())
 
 
@@ -476,7 +474,6 @@ class ProposalTest(unittest.TestCase):
         self.assertEqual(sorted(p["proposed"]), [("unverified-assertion",
             "too few of its sampled refusals were right: 10 of 40, from 7 Nov to 14 Nov. They were not picked at random: the weekly check takes every refusal of those days for which it can "
             "find the corrected reply that followed. It could not find one for 2. A small model graded the refused replies, not a person")])
-        self.assertEqual(why_not(p, pw.FLAGGER), "its own rule needs 50 PRs and it has checked 1")
         self.assertIn("Nothing is removed unless you decide it.", html)
 
     def test_the_clock_is_fresh(self):
@@ -496,11 +493,11 @@ class ProposalTest(unittest.TestCase):
             self.stopped(self.changed(key, lambda rows: rows[:1] + ["{broken\n"] + rows[:1] + rows[1:]), (), "")                                            # skipped before the period
         for bad in (["{broken\n"], ['{"ts": "2026-11-1']):
             self.stopped(self.changed("samples", lambda rows: rows + bad), ("wrong",), "no usable sample covers its 1 refusal since 7 Nov: 1 row of the weekly sample log could not be read on omarchy")      # noqa: B023
-        for key, start, names in (("guard", 14, ("stash", "quiet")), ("models", 5, ("quiet", "wrong")), ("public", 5, (pw.PUBLIC,)), ("land", 5, (pw.FLAGGER,))):
+        for key, start, names in (("guard", 14, ("stash", "quiet")), ("models", 5, ("quiet", "wrong")), ("public", 5, (pw.PUBLIC,))):
             late = self.changed(key, lambda rows: [r for r in rows if r.get("ts", r.get("utc")) >= at(start)])                                             # noqa: B023
             first = pw.day(pw.when(late[key][0].get("ts", late[key][0].get("utc"))))
             self.stopped(late, names, "%s starts only on %s on omarchy" % (pw.LOGS[key][1], first))
-        for key, names in (("guard", ("stash", "quiet")), ("models", ("quiet", "wrong")), ("public", (pw.PUBLIC,)), ("land", (pw.FLAGGER,))):
+        for key, names in (("guard", ("stash", "quiet")), ("models", ("quiet", "wrong")), ("public", (pw.PUBLIC,))):
             extra = [refuse(at(3), "apply")] if key == "guard" else []
             old = self.changed(key, lambda rows: [r for r in rows + extra if r.get("ts", r.get("utc")) < at(1, -12 * 60 - 1)])                              # noqa: B023
             last = pw.day(pw.when(old[key][-1].get("ts", old[key][-1].get("utc"))))
@@ -510,7 +507,6 @@ class ProposalTest(unittest.TestCase):
         self.stopped(self.changed("guard", lambda rows: [refuse(at(40), "apply")] + rows[1:]), ("stash",), "it has no record before 18 Oct on omarchy")    # it runs on one machine only
         other = check(at(40), "stop", "b", "pass")
         self.stopped(self.changed("models", lambda rows: [other] + [r for r in rows if r["rule"] != "quiet" or r["utc"] > at(30)]), ("quiet",), "it has no record before 18 Oct on omarchy")
-        self.stopped(self.changed("land", lambda rows: [land(at(40), "load", "ok", "y", 1)] + rows[1:]), (pw.FLAGGER,), "it has no record before 1 Nov on omarchy")
         p, _ = section({"guard": [refuse(at(40), "not a name"), refuse(at(40), "apply"), refuse(at(1), "apply")]})
         self.assertEqual((proposed(p), p["silent"]), ([], []))                                                   # rows with no usable name are never proposed or named
         p, _ = section({**evidence(), "models": [{**r, "rule": "not a name"} for r in evidence()["models"] if r["rule"] == "quiet"]})
@@ -533,7 +529,6 @@ class ProposalTest(unittest.TestCase):
                 failed = {"outcome": "error" if key == "models" else "failed"}
                 self.stopped(self.changed(key, lambda rows: [{**r, **failed} if mine(r) else r for r in rows]), (name,), "it gave no answer from %s on omarchy" % week)      # noqa: B023
         self.stopped(self.changed("models", lambda rows: [r for r in rows if r["utc"] != at(10) or r["rule"] != "wrong"]), ("wrong",), "it gave no answer from 1 Nov to 8 Nov on omarchy")
-        self.stopped(self.changed("land", lambda rows: [r for r in rows if not at(10) <= r["ts"] < at(9)]), (pw.FLAGGER,), "it gave no answer from 1 Nov to 8 Nov on omarchy")
 
     def test_a_sample_is_recent_large_and_says_how_it_was_chosen(self):
         old, new = sample(at(13), "wrong", 40, 0.1), sample(at(1), "wrong", 40, 0.1)
@@ -597,19 +592,11 @@ class ProposalTest(unittest.TestCase):
         for row, key, name in ((refuse(at(3), "stash", "override"), "guard", "stash"), (refuse(at(3), "quiet:1", tool="agent-check"), "guard", "quiet"), (public(at(3), "skipped"), "public", pw.PUBLIC)):
             self.assertNotIn(name, proposed(section(self.changed(key, lambda rows: rows + [row]))[0]))           # noqa: B023
 
-    def test_the_flagger_has_only_its_own_rule_over_its_latest_50_prs(self):
-        new = lambda *prs: [{**land(at(2), "review", "confirmed-new", "f%d" % n, n, pr=n, id="F1"), "action": "flag-ruling"} for n in prs]  # noqa: E731
-        for extra, why in ((new(100, 101), None), (new(1), None), (new(100, 101, 102), "it found something new often enough in its latest 50 PRs")):          # PR 1 is not one of the latest 50
-            p, _ = section(self.changed("land", lambda rows: rows + extra))                                      # noqa: B023
-            self.assertEqual((pw.FLAGGER in proposed(p), why_not(p, pw.FLAGGER)), (not why, why))
-        p, _ = section(self.changed("land", lambda rows: rows + [review(at(2), "checked", "v1", 7, stage="hint")]))
-        self.assertEqual((pw.FLAGGER in proposed(p), why_not(p, pw.FLAGGER)), (False, "the log no longer says whether its flags were new"))
-        few = self.changed("land", lambda rows: rows[:1] + rows[3:])
-        self.assertEqual(why_not(section(few)[0], pw.FLAGGER), "its own rule needs 50 PRs and it has checked 49")
-        self.stopped(self.changed("land", lambda rows: [r for r in rows if r["action"] == "land"]), (pw.FLAGGER,), "the log does not say what the reviewers made of its flags on omarchy")
-        alone = {"land": [r for r in evidence()["land"] if r["action"] == "land"]}
-        self.assertIsNone(rail(section(alone)[0], pw.FLAGGER)["flagged"])                                        # not measured, never 0
-        self.stopped({**evidence(), "land": [land(at(40), "load", "ok", "z", 1), land(at(1), "load", "ok", "z", 1)]}, (pw.FLAGGER,), "the landing log has no land-flagger costs on omarchy")
+    def test_the_flagger_is_never_proposed(self):
+        """No log says whether a flag was right. Here it answered in every week and flagged nothing, in the rows of either tool."""
+        for row in (lambda d: land(at(d), "flag", "checked", "f", 7, pr=7, cost_usd=0.1), lambda d: review(at(d), "checked", "f", 7, stage="hint", cost_usd=0.1)):
+            p, _ = section({**evidence(), "land": [row(d) for d in (40, 24, 17, 10, 1)], "samples": [sample(at(1), pw.FLAGGER, 40, 0.1)]})
+            self.assertEqual((counts(p, pw.FLAGGER), pw.FLAGGER in proposed(p), why_not(p, pw.FLAGGER)), ((0, 0, None), False, "no log says whether its flags were right"))
 
 
 class FormTest(unittest.TestCase):
@@ -624,7 +611,7 @@ class FormTest(unittest.TestCase):
             for label in ("PRs merged by land", "Time to merge", "Tries at landing that were refused"):
                 self.assertEqual(change(p, label)["this"]["gap"], "nothing found, but 1 row of the landing log could not be read", row)
             self.assertEqual(change(p, "PRs merged by land")["last"], pw.cell(0))
-        for row in (land(at(1), "review", "wrote", "r1", 5, pr=5), land(at(1), "flag", "looked", "r1", 5, pr=5), land(at(1), "flag", "checked", "r1", 5, cost_usd=1),
+        for row in (land(at(1), "review", "wrote", "r1", 5, pr=5), land(at(1), "flag", "looked", "r1", 5, pr=5), {**land(at(1), "review", "dismissed", "r1", 5, id="F1"), "action": "flag-ruling"},
                     {**land(at(1), "review", "new", "r1", 5, pr=5, id="F1"), "action": "flag-ruling"}, {**land(at(1), "review", "dismissed", "r1", 5, pr=5), "action": "flag-ruling"}):
             self.assertEqual(section({"land": [*base, row]})[0]["bad"], ["the landing log: 1"], row)
 
@@ -728,7 +715,7 @@ class TwoMachinesTest(unittest.TestCase):
         self.assertNotIn("stash", [n for n, _ in p["proposed"]])              # omarchy may have caught some: no proposal from half the picture
         self.assertIn("omarchy: not read", html)
 
-    def test_a_landing_log_cut_down_to_landings_gives_the_changes_table_and_nothing_about_the_flagger(self):
+    def test_a_landing_log_cut_down_to_landings_gives_the_changes_table_and_says_what_it_has_no_price_for(self):
         keep = ("ts", "action", "repo", "prs", "change_id", "run", "stage", "outcome", "duration_ms", "merge_sha", "failed_stage")
         cut = [{k: r[k] for k in keep if k in r} for r in full_logs()["land"] if r["action"] == "land"]
         whole, _ = section(full_logs())
@@ -736,10 +723,9 @@ class TwoMachinesTest(unittest.TestCase):
         p, html = section(own, copy={**own, "land": cut}, copy_clock=at(0))
         for label in ("PRs merged by land", "PRs merged by the owner's override", "Review rounds per merged PR", "Time to merge", "Tries at landing that were refused", "— " + pw.STAGES["review"]):
             self.assertEqual([change(p, label)[w]["value"] for w in ("this", "last")], [change(whole, label)[w]["value"] for w in ("this", "last")], label)
-        self.assertNotIn(pw.FLAGGER, [r["name"] for r in p["guardrails"]])
-        self.assertIn("the landing log has no land-flagger costs on omarchy", change(p, "Cost of the small models")["this"]["note"])
-        p, _ = section(full_logs(), copy={**full_logs(), "land": cut}, copy_clock=at(0))
-        self.assertEqual((rail(p, pw.FLAGGER)["flagged"]["this"], rail(p, pw.FLAGGER)["cost"]), (pw.cell(1, note="the pod only"), pw.cell("$0.50", note="the pod only")))
+        self.assertEqual((rail(p, pw.FLAGGER)["cost"]["gap"], rail(p, pw.FLAGGER)["flagged"]), ("no price logged for 1 call", None))              # not measured, never $0 and 0
+        p, _ = section(full_logs(), copy={**full_logs(), "land": [{**r, "run": "c" + r["run"]} for r in cut]}, copy_clock=at(0))
+        self.assertEqual((rail(p, pw.FLAGGER)["flagged"], rail(p, pw.FLAGGER)["cost"]), (None, pw.cell("$0.50", note="1 call had no price")))
 
     def test_refusals_with_no_stage_or_another_one_read_plainly(self):
         logs = full_logs()

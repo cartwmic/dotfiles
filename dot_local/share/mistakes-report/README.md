@@ -32,7 +32,7 @@ The landing log has rows of two tools. Up to #2122 `land` also ran the reviews: 
 | Refused | `refuse` and `deny` rows; for the small models the outcome `refused`. `agent-check` writes a refusal to both logs: a row in `guard.jsonl` is left out only when its twin (same rule, time and session) is in `agent-check.jsonl`. |
 | Flags sent for review | `counted`, `churn`, `warn`, `critical`, `reassess` (`OUTCOMES`), and the flags of `land-flagger` (`flag-ruling` rows, or `hint` rows with `positive`): the check raised a flag and did not itself refuse. The flag does not say how the work ended. |
 | Let through | `let-through` rows (a second flag after a refusal), `override` rows in `guard.jsonl`, `skipped` rows of `public-text-check`. A rule that writes no such row shows "not measured". |
-| How many were right | The latest weekly sample (`agent-check utility-sample`) on each machine, with its dates. Samples are never added up. It is not random: it takes every refusal of its 7 days whose corrected reply it can find, and a small model grades them. The page says so beside a removal proposal. For `land-flagger`, the flags a reviewer confirmed as new in its latest 50 PRs; the rows of `change review` do not say it, so with any of those it is "not measured". |
+| How many were right | The latest weekly sample (`agent-check utility-sample`) on each machine, with its dates. Samples are never added up. It is not random: it takes every refusal of its 7 days whose corrected reply it can find, and a small model grades them. The page says so beside a removal proposal. For `land-flagger` it is "not measured": no log says it. |
 | Cost | An estimate. `cost_usd` in the logs: the provider's price, or list price when it gave none. A call with no `cost_usd` is never counted as free: the page says how many had no price. `change review` writes 0 for a call with no price, so a 0 there is read as no price. An amount below one cent shows as "under $0.01". On/off rows and skipped checks are not calls. The reply checks (`stop`) are sent together and the log puts the cost on the first, so they share one figure. |
 
 **Cleaning.** Each raw row goes through one `pick_*` function in `process_week.py`, which checks the type of every field it uses. A row with a wrong type, an unknown action or outcome, or a time that has not come yet is skipped. So is a merge that does not name its repo and PRs. The page says how many were skipped, and each number they could change says so too: a 0 then reads "not measured". A rule name that is not a short identifier (letters, digits, `. _ / : -`) counts as "other". If the section fails all the same, the page says so in one line, the other tables are still made, and `process_error` in `runs.jsonl` holds the error.
@@ -47,20 +47,19 @@ The landing log has rows of two tools. Up to #2122 `land` also ran the reviews: 
   | `land`, `owner-override` | `ts`, `action`, `stage`, `outcome`, `run`, `change_id`, `repo`, `prs`, `duration_ms`, `failed_stage` (without it a refusal counts under "the log does not say where"; `other` is a step the copy does not name), and on `review` rows `pr`: a whole number, the PR that was reviewed | the page counts `result`: `merged`, `refused`, `approved`; `review`: `written`. Any other row only helps to date the first try |
   | `review` | `ts`, `action`, `stage`, `outcome`, `run`, `change_id`, `repo`, `pr`, `duration_ms`, `round`, and on `hint` rows `cost_usd` and `positive` | `review`: `recorded`, `incomplete`, `unchanged`, `ok`, `refused`; `hint`: `checked`, `abstain`, `ok`, `refused`; `load`: `ok`, `refused`; `result`: `reviewed`, `incomplete`, `refused`, `failed`, `cancelled`. The page counts `recorded`, `incomplete` and `checked`; the others date the first review |
 
-  Without `cost_usd`, `id` and the `flag-ruling` rows, `land-flagger` is measured on the pod only for the old rows.
+  The old `land` rows with stage `flag` and outcome `checked` are the small model's calls. A copy keeps them without `cost_usd`, so the page says how many had no price, and shows its flags as "not measured" while such rows are in either week.
 - `agent-ops/workflows.jsonl` gets rows every hour, so the time of its last row is the age of each machine's logs. The page prints it, and warns when it is missing or older than 36 hours. The page also lists the last row of every other log, without a warning: a quiet log is not a broken one.
 - Review records are copied into the pod's own review folder with no mark, so that folder is read once and stands for both machines. If that copy stops, only the age of the newest record shows it.
 
 A number a log cannot give is never 0: the page says "not measured" and why (the log is missing, starts later or stopped earlier). Missing logs are named at the top of the section, with the number of rows skipped. A cut-off last line is a skipped row. An empty week inside a log that goes on is a real 0, except for a check that logs each answer: with no answer in a week it reads "it gave no answer in that time".
 
-**Removal proposals.** The owner decides; nothing is removed by code. A proposal is one of four claims:
+**Removal proposals.** The owner decides; nothing is removed by code. A proposal is one of three claims, and `land-flagger` is never proposed:
 
 | Claim | Period | It rests on |
 |---|---|---|
 | `public-text-check` caught nothing | the last 4 weeks | the public-text log |
 | A small model caught nothing: nothing refused, flagged or let through | the last 4 weeks | the small-model log and the refusal log |
 | Fewer than half of a small model's sampled refusals were right, on every machine with a sample | the days the usable samples cover, up to now | the small-model log, and a usable sample from at least one machine |
-| `land-flagger` found fewer than 3 new problems in the latest 50 PRs it checked (`agent-harness/change/CONTRACT.md`; the claims above are never made about it) | from the first check of those PRs, up to now | the landing log with the flagger's rows |
 
 One test, `lacking()`, asks whether the evidence for the claim is complete for the whole period on **every machine the page reads**. A period is made up to whole weeks. All of this must hold on each machine:
 
@@ -71,13 +70,12 @@ One test, `lacking()`, asks whether the evidence for the claim is complete for t
 | No row in the period was skipped; a cut-off last row is a skipped row | every log above |
 | The check has a record from before the period | every claim |
 | It was on when the period began, and never off in it | small models |
-| It gave an answer in each week of the period (a failed call is no answer). Only the small models, `land-flagger` and `public-text-check` log each check | every claim |
-| A reviewer ruled on at least one of its flags in the period (a copy with no such rows cannot tell "found nothing" from "left out") | `land-flagger` |
+| It gave an answer in each week of the period (a failed call is no answer). Only the small models and `public-text-check` log each check | every claim |
 | Either a usable sample: the newest one, at most 14 days old, at least 20 refusals, and it says its window, how many it could not match and how many it could not grade. Or no refusal by this check since the first day the usable samples cover: then there was nothing to sample | the sample claim |
 
 If anything is missing there is no proposal, and the page says what is missing and on which machine under "Not proposed, and why". The sample log needs no older rows: its newest row says itself which days it covers. The sampler runs on omarchy only. When the check refused something on a machine with no usable sample there is no proposal, and the page says how many refusals no sample covers and where.
 
-A guardrail that by design runs on one machine only is therefore never proposed by a page that reads two: the other machine has no record of it, and the page cannot tell "does not run there" from "the record is lost". The reason shown is "it has no record before ...". The same holds for `land-flagger` while the copied landing log leaves its rows out.
+A guardrail that by design runs on one machine only is therefore never proposed by a page that reads two: the other machine has no record of it, and the page cannot tell "does not run there" from "the record is lost". The reason shown is "it has no record before ...".
 
 A check done by code (every rule in the refusal log that calls no model) logs only what it stops, so a quiet week of it cannot be told from a week in which it did not run. It is never proposed. When it caught nothing in 4 weeks and all the other evidence is complete, one sentence under the proposals names it and says why.
 

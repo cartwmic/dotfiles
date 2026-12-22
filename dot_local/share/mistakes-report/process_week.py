@@ -12,7 +12,7 @@ import os
 import re
 import sys
 from collections import Counter, namedtuple
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from html import escape
 from pathlib import Path
@@ -23,8 +23,7 @@ READER_DIR = Path(__file__).resolve().parent.parent / "agent-harness/workflow_cl
 WEEK = timedelta(days=7)
 QUIET = 4 * WEEK              # a guardrail with no catch for this long can be proposed for removal
 MIN_SAMPLE = 20               # fewer graded refusals than this say nothing
-FLAGGER, FLAGGER_PRS, FLAGGER_NEW = "land-flagger", 50, 3     # land's own rule (agent-harness change/CONTRACT.md): off if under 3 new findings in 50 PRs
-PUBLIC, GRADER = "public-text-check", "utility-sample"
+PUBLIC, GRADER, FLAGGER = "public-text-check", "utility-sample", "land-flagger"
 TOP = 12                      # code guardrails shown before the folded list
 
 # key: (file, its plain name, what it measures). The file sits at the same place under ~/.local/state and under the copy of omarchy's logs, ~/omarchy-state.
@@ -174,7 +173,7 @@ def pick_land(r):
         raise ValueError("a row that does not say what landed")
     if kind == "review/review" and outcome in ("recorded", "incomplete") and round_ is None:
         raise ValueError("a review that does not say its round")
-    if pr is None and (kind == "land/flag" and cost is not None or kind == "flag-ruling/review") or kind == "flag-ruling/review" and not flag:
+    if kind == "flag-ruling/review" and (pr is None or not flag):
         raise ValueError("a flag that does not say where")
     if type(positive) is not bool and (positive is not None or (kind, outcome) == HINTS[1]):
         raise ValueError("an answer that does not say whether it flagged")
@@ -183,9 +182,7 @@ def pick_land(r):
         failed = text(r, "failed_stage")
         result = {"ts": t.isoformat(), "action": action, "stage": stage, "outcome": outcome, "run": run, "change_id": text(r, "change_id"), "repo": repo, "prs": prs or [],
                   "failed_stage": failed if failed in STAGES else "other"}
-    if action == "review":
-        cost = cost or None                            # the review command writes 0 for a call with no price
-    return Land(t, kind, outcome, run, repo, tuple(prs or ()), pr, t - timedelta(milliseconds=number(r, "duration_ms") or 0), cost, flag, round_, positive, result)
+    return Land(t, kind, outcome, run, repo, tuple(prs or ()), pr, t - timedelta(milliseconds=number(r, "duration_ms") or 0), cost or (None if action == "review" else cost), flag, round_, positive, result)        # the review command writes 0 for a call with no price
 
 
 PICKS = {"land": pick_land, "guard": pick_guard, "models": pick_check, "samples": pick_sample, "public": pick_public}
@@ -343,15 +340,6 @@ def shared_reader():
     return fleet_sources
 
 
-def flagger_log(land):
-    """The landing log as the flagger's row sees it. A file cut down to landings has no flagger costs or rulings, and must not read as "it found nothing"."""
-    parts = []
-    for p in land.parts:
-        whole = not p.rows or any(r.kind == "review/hint" or r.kind == "land/flag" and r.cost is not None for r in p.rows)
-        parts.append(p if whole else replace(p, rows=[], keys=[], problem="has no land-flagger costs%s" % p.where))
-    return Log(land.source, parts)
-
-
 # ---------- counting (pure) ----------
 
 def joined(*texts):
@@ -483,8 +471,8 @@ def total_cost(costs, wins):
 
 
 def guardrails(logs, wins):
-    """-> (one row per guardrail and small model that any log names, the cost of all the small models). seen, catches, samples and flags are what verdict() needs."""
-    guard, models, public, samples, flagger = logs["guard"], logs["models"], logs["public"], logs["samples"], flagger_log(logs["land"])
+    """-> (one row per guardrail and small model that any log names, the cost of all the small models). seen, catches, and samples are what verdict() needs."""
+    guard, models, public, samples, land = (logs[key] for key in ("guard", "models", "public", "samples", "land"))
     this, out = wins["this"], []
 
     def add(name, sources, state, caught=(), flagged=None, passed=None, small=False, sorts="", **extra):
@@ -535,22 +523,12 @@ def guardrails(logs, wins):
         add(name, [models, guard], lambda r, n=name: (r.off, r.kind in ANSWERS) if r.name == n else None, *([r.t for r in rows if r.kind == kind] for kind in ("refused", "flagged", "passed")),
             small=True, sorts="it sorts, it does not refuse" if any(r.kind == "sorted" for r in rows) else "", cost=spent(mine, models, this, "shared by all the reply checks" if stop else ""))
 
-    flags, asked = {}, [r for r in flagger.rows if (r.kind, r.outcome) in HINTS]
-    if asked:
-        times = {}                                                     # PR -> its checks by the flagger, while land still logged what became of each flag
-        for r in asked:
-            if r.kind == "land/flag" and r.pr is not None:
-                times.setdefault((r.repo, r.pr), []).append(r.t)
-        latest = sorted(times, key=lambda k: max(times[k]))[-FLAGGER_PRS:]
-        for r in flagger.rows:
-            if r.kind == "flag-ruling/review":
-                flag = flags.setdefault((r.repo, r.pr, r.run, r.id), [r.t, False])
-                flag[1] = flag[1] or r.outcome == "confirmed-new"
-        judged, hints = [new for (repo, pr, _, _), (_, new) in flags.items() if (repo, pr) in latest], [r for r in asked if r.kind == "review/hint"]
-        flagged = [t for t, _ in flags.values()] + [r.t for r in hints if r.positive]
-        add(FLAGGER, [flagger], lambda r: (False, True) if (r.kind, r.outcome) in HINTS else None, flagged=flagged if flagged or hints else None, small=True,
-            cost=spent([r.cost for r in asked if inside(r.t, this)], flagger, this), flags=None if hints or not latest else (sum(judged), len(latest), min(min(times[k]) for k in latest)),
-            right="not measured" if hints or not judged else "%d of %d found something the reviewers had not, in its latest %d PRs" % (sum(judged), len(judged), len(latest)))
+    asked = [r for r in land.rows if (r.kind, r.outcome) in HINTS]
+    if asked:                                                          # land wrote a ruling on each flag; the review command writes the flag itself, in its hint row
+        flags = {(r.repo, r.pr, r.run, r.id): r.t for r in reversed(land.rows) if r.kind == "flag-ruling/review"}
+        cut = any(r.kind == "land/flag" and r.cost is None and wins["last"][0] <= r.t for r in asked)      # a copy without prices has no rulings either
+        add(FLAGGER, [land], lambda r: (False, True) if (r.kind, r.outcome) in HINTS else None, flagged=None if cut else [*flags.values(), *(r.t for r in asked if r.positive)], small=True,
+            cost=spent([r.cost for r in asked if inside(r.t, this)], land, this), right="not measured")
 
     for row in out:
         got = {}                                                       # the newest sample on each machine, chosen before a shared one is counted once
@@ -563,7 +541,7 @@ def guardrails(logs, wins):
     if samples.rows:
         add(GRADER, [samples], lambda r: (False, True), small=True, sorts="it grades, it does not refuse", cost=spent([r.cost for r in samples.rows if inside(r.t, this)], samples, this))
     count = lambda c: c["value"] if isinstance(c["value"], int) else 0  # noqa: E731
-    return sorted(out, key=lambda r: (-count(r["caught"]["this"]), -count(r["caught"]["last"]), r["name"])), total_cost([(models, called), (samples, samples.rows), (flagger, asked)], wins)
+    return sorted(out, key=lambda r: (-count(r["caught"]["this"]), -count(r["caught"]["last"]), r["name"])), total_cost([(models, called), (samples, samples.rows), (land, asked)], wins)
 
 
 def sample_text(r, where=""):
@@ -601,8 +579,6 @@ def lacking(r, start, now, logs):
             yield "it has no record before %s%s" % (day(start), p.where)
         if before[-1] or any(off for t, off, _ in mine if t >= start):
             yield "it was off for some or all of that time" + p.where
-        if r["name"] == FLAGGER and not any(x.kind == "flag-ruling/review" and x.t >= start for x in p.rows):
-            yield "the log does not say what the reviewers made of its flags" + p.where
         answered = {min((t - start) // WEEK, weeks - 1) for t, _, ok in mine if ok and t >= start}
         for n in sorted(set(range(weeks)) - answered) if r["each"] else ():
             yield "it gave no answer from %s to %s%s" % (day(start + n * WEEK), day(start + (n + 1) * WEEK), p.where)
@@ -642,22 +618,12 @@ def mostly_wrong(r, samples, now):
 
 def verdict(r, samples, now):
     """The one place that decides whether a guardrail is proposed for removal. -> (why it is proposed or "", why it is not or "")."""
-    if r["sorts"] or r["name"] == "other":
-        return "", ""
-    if r["name"] == FLAGGER:
-        if not r["flags"]:
-            return "", "the log no longer says whether its flags were new"
-        new, prs, start = r["flags"]
-        if prs < FLAGGER_PRS or new >= FLAGGER_NEW:
-            return "", "its own rule needs %d PRs and it has checked %d" % (FLAGGER_PRS, prs) if prs < FLAGGER_PRS else "it found something new often enough in its latest %d PRs" % prs
-        why, missing = "%d new findings in its latest %d PRs" % (new, prs), lacking(r, start, now, r["logs"])
-    elif not any(t >= now - QUIET for t in r["catches"]):
-        why, missing = "nothing refused, flagged or let through in 4 weeks", lacking(r, now - QUIET, now, r["logs"]) or ("" if r["each"] else SILENT)
-    elif not r["samples"] or not r["small"]:
-        return "", CAUGHT
-    else:
-        return mostly_wrong(r, samples, now)
-    return ("", missing) if missing else (why, "")
+    if r["sorts"] or r["name"] in ("other", FLAGGER):
+        return "", "no log says whether its flags were right" if r["name"] == FLAGGER else ""
+    if any(t >= now - QUIET for t in r["catches"]):
+        return mostly_wrong(r, samples, now) if r["samples"] and r["small"] else ("", CAUGHT)
+    missing = lacking(r, now - QUIET, now, r["logs"]) or ("" if r["each"] else SILENT)
+    return ("", missing) if missing else ("nothing refused, flagged or let through in 4 weeks", "")
 
 
 def build(logs, review, escapes, wins, now):
@@ -744,9 +710,9 @@ def render(p):
     if p["silent"]:
         out.append("<p>Caught nothing in 4 weeks, but not proposed: %s. Their log gets a row only when they stop something, so it cannot show that they ran.</p>" % ", ".join("<code>%s</code>" % h(n) for n in p["silent"]))
     out.append('<p class="small">These are proposals. Nothing is removed unless you decide it. The rule: propose a guardrail that logs each check when it refused, flagged and let through nothing in 4 weeks, '
-               "or when its newest weekly sample holds at least %d refusals and fewer than half were right. <code>%s</code> has its own rule: fewer than %d new findings in its latest %d PRs. "
+               "or when its newest weekly sample holds at least %d refusals and fewer than half were right. "
                "The evidence must be complete on every machine: logs that are up to date, fully readable and start before that time, and an answer in every week with no time off. A machine where the check refused nothing needs no sample. "
-               "A guardrail against a rare but serious mistake can be worth keeping with no catch.</p>" % (MIN_SAMPLE, FLAGGER, FLAGGER_NEW, FLAGGER_PRS))
+               "A guardrail against a rare but serious mistake can be worth keeping with no catch.</p>" % MIN_SAMPLE)
     if p["thin"]:
         out.append('<details><summary>Not proposed, and why</summary><ul class="small">%s</ul></details>' % "".join("<li>%s.</li>" % h(x) for x in p["thin"]))
 
