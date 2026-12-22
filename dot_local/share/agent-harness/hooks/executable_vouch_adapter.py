@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Map Cursor, Antigravity, Pi and Codex calls to the artifact gate and translate its denial.
 
-Antigravity runs this for every tool, the other harnesses only for the tools the gate judges. A call that cannot be judged is refused; in Antigravity
-only when it names a publication tool, so a fault here cannot stop the whole session. Each such fault is a row in guard.jsonl.
+A call that cannot be judged is refused and leaves a row in guard.jsonl. Antigravity runs this for every tool, the other harnesses only for the tools
+the gate judges, so there a named tool that cannot publish is not refused for a fault here.
 """
 import argparse
 import json
@@ -31,14 +31,14 @@ def antigravity_payload(name, args, cwd):
     return scope["core_payload"](name, args, cwd)
 
 
-def may_publish(raw):
-    """Whether an Antigravity call that could not be judged names a publication tool. The hook sees every tool there, so refusing them all would stop the session."""
+def cannot_publish(harness, raw):
+    """Whether this is an Antigravity call to a named tool, other than the shell, that says nothing of a publication tool. Such a call passes when it cannot be judged."""
     try:
-        data = json.loads(raw)
-        raw = json.dumps(data.get("toolCall")) if isinstance(data, dict) else ""
-    except (ValueError, RecursionError):
-        pass  # not JSON: judge the whole text
-    return any(word in raw for word in ("artifact", "deploy_app", "plane"))
+        call = json.loads(raw)["toolCall"]
+        named = isinstance(call["name"], str) and call["name"].strip() not in ("", "run_command")
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return False
+    return harness == "antigravity" and named and not any(word in json.dumps(call) for word in ("artifact", "deploy_app", "plane"))
 
 
 def parse_payload(harness, raw):
@@ -144,7 +144,7 @@ def gate(harness, raw):
         payload = parse_payload(harness, raw)
     except (ValueError, KeyError, RecursionError) as exc:
         log_failure(harness, "could not map the payload (%s)" % type(exc).__name__)
-        if harness == "antigravity" and not may_publish(raw):
+        if cannot_publish(harness, raw):
             return "{}", 0
         return answer_gate(harness, "Vouch check refused the call. Retry with a complete JSON tool call.")
     refusal = run_gate(harness, payload) if payload else None
@@ -164,7 +164,7 @@ def main(argv=None):
     except Exception as exc:
         log_failure(args.harness, "adapter crashed (%s)" % type(exc).__name__)
         text, code = answer_gate(args.harness, "Vouch check failed. Restore vouch_adapter.py from dotfiles and retry.")
-        if args.harness == "antigravity" and not may_publish(raw):
+        if cannot_publish(args.harness, raw):
             text = "{}"
     if text:
         print(text)

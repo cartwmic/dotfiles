@@ -179,12 +179,12 @@ class AntigravityVouchCalls(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(self.call(name, args), {})
 
-    def test_a_call_that_cannot_be_judged_is_refused_only_when_it_could_publish(self):
+    def test_a_call_that_cannot_be_judged_is_refused_unless_it_names_a_tool_that_cannot_publish(self):
         cases = [(json.dumps({"toolCall": {"name": name, "args": args}, "cwd": "/tmp", "lastUserInput": "use create_artifact"}), refused) for name, args, refused in (
             ("call_mcp_tool", {"ServerName": "shartifacts", "ToolName": "create_artifact", "Arguments": "{"}, True),
             ("mcp_shartifacts_update_artifact", [], True), ("call_mcp_tool", {"ToolName": "deploy_app"}, True),
-            ("write_file", {}, False), ("call_mcp_tool", {"ServerName": "github", "ToolName": "create_issue", "Arguments": "{"}, False))]
-        for raw, refused in [*cases, ('{"toolCall": {"name": "mcp_shartifacts_create_artifact", "args": ', True), ("", False), ("{", False), ("[]", False)]:
+            ("run_command", {}, True), ("", {}, True), ("write_file", {}, False), ("call_mcp_tool", {"ServerName": "github", "ToolName": "create_issue", "Arguments": "{"}, False))]
+        for raw, refused in [*cases, ('{"toolCall": {"name": "mcp_shartifacts_create_artifact", "args": ', True), ("", True), ("{", True), ("[]", True), ("{}", True)]:
             with self.subTest(raw=raw):
                 before = self.log.read_text().count("\n") if self.log.exists() else 0
                 self.assertEqual(self.answer(raw).get("decision"), "deny" if refused else None)
@@ -198,7 +198,6 @@ class AntigravityVouchCalls(unittest.TestCase):
         self.assertEqual(self.call("mcp_shartifacts_create_artifact", page).get("decision"), "deny")
         for name in ("read_file", "write_file"):
             self.assertEqual(self.call(name, {"Path": "/tmp/notes.md"}), {})
-        self.assertEqual(self.call("run_command", {"CommandLine": "ls"}), {"decision": "allow"})
 
 
 if __name__ == "__main__":

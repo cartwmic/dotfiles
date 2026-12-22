@@ -9,7 +9,7 @@ Answer, always one JSON object on stdout and exit 0:
   refused                       {"decision": "deny", "reason": <the guard's message>}
   a run_command that passes     {"decision": "allow"}
   anything else that passes     {}: no decision, so agy's own approval rules still apply to a write, a read or an MCP call.
-It fails open, like antigravity_guard.py beside it: garbage input, a missing hook, a timeout or an error here lets the call run.
+Like antigravity_guard.py beside it, it lets a call run that it cannot read: garbage input, a missing hook or an error here.
 
 The mapping covers the tools seen in real sessions (agy 1.6.1): run_command, write_file, edit_file, read_file, call_mcp_tool, and
 mcp_<server>_<tool>, the form of a server that T3 hands to the session. The program also has browser tools of its own; they are not mapped.
