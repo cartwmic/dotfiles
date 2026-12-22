@@ -219,14 +219,19 @@ def normalize_workflow_result(raw_json):
     return result if isinstance(result, dict) else None
 
 
+FYI_SECTION = re.compile(r"^##\s+Unsent\s+FYIs\b[^\n]*(?:\n|\Z)(.*?)(?=^##\s|\Z)", re.MULTILINE | re.DOTALL | re.IGNORECASE)
+
+
 def parse_unsent_fyis(state_md_text):
     """Extract bullet items from `## Unsent FYIs` in STATE.md without mutating it.
+
+    The heading may have words after it, such as `(for next digest)`.
 
     Returns a list of {"id": 8-hex-sha256, "text": normalized-bullet}.
     """
     if not isinstance(state_md_text, str) or not state_md_text.strip():
         return []
-    match = re.search(r"^##\s+Unsent\s+FYIs\s*$\n(.*?)(?=^##\s|\Z)", state_md_text, re.MULTILINE | re.DOTALL | re.IGNORECASE)
+    match = FYI_SECTION.search(state_md_text)
     if not match:
         return []
     items = []
@@ -380,17 +385,17 @@ def state_freshness(state_mtime, cutoff, now):
     return mtime_dt, max(0, int((now - mtime_dt).total_seconds())), mtime_dt < cutoff
 
 
-def digest_is_quiet(cutoff, now, *, landed, refused, closed_leads, decisions, alerts, fyis, state_mtime=None):
-    """Old notes alone never trigger a new digest."""
+def digest_is_quiet(cutoff, now, *, landed, refused, closed_leads, decisions, alerts, fyis, state_mtime=None, heading_found=True):
+    """Old notes alone never trigger a new digest. A missing notes heading always does."""
     _, _, state_older = state_freshness(state_mtime, cutoff, now)
     fresh_notes = fyis and not state_older
-    return not (landed or refused or closed_leads or decisions or alerts or fresh_notes)
+    return not (landed or refused or closed_leads or decisions or alerts or fresh_notes or not heading_found)
 
 
-def format_digest(since_label, cutoff, now, *, landed, refused, closed_leads, decisions, alerts, fyis, state_mtime=None):
+def format_digest(since_label, cutoff, now, *, landed, refused, closed_leads, decisions, alerts, fyis, state_mtime=None, heading_found=True):
     """Format a concise, mobile-friendly deterministic digest. Quiet on zero signal."""
     if digest_is_quiet(cutoff, now, landed=landed, refused=refused, closed_leads=closed_leads, decisions=decisions,
-                       alerts=alerts, fyis=fyis, state_mtime=state_mtime):
+                       alerts=alerts, fyis=fyis, state_mtime=state_mtime, heading_found=heading_found):
         return "Nothing new since %s.\n" % since_label
     header_ts = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     out = ["**Digest since %s** (%s)" % (since_label, header_ts)]
@@ -453,6 +458,9 @@ def format_digest(since_label, cutoff, now, *, landed, refused, closed_leads, de
         out.append("**Coordinator notes (%d%s)**" % (len(fyis), age_note))
         for item in fyis:
             out.append("- `[%s]` %s" % (item["id"], short_line(item["text"], 180)))
+    if not heading_found:
+        out.append("")
+        out.append("**Coordinator notes: not read.** STATE.md has no `## Unsent FYIs` heading.")
     return "\n".join(out) + "\n"
 
 
@@ -797,14 +805,18 @@ def read_workflow_alerts(workflows_path, cutoff=None):
 
 
 def read_state_fyis(state_md_path):
-    """Read `## Unsent FYIs` and mtime from STATE.md strictly read-only."""
+    """Read `## Unsent FYIs` and mtime from STATE.md strictly read-only.
+
+    `heading_found` is False only when the file was read and has no such heading.
+    """
     path = Path(state_md_path)
     try:
         with path.open(encoding="utf-8") as handle:
             stat_res = os.fstat(handle.fileno())
             text = handle.read()
     except FileNotFoundError:
-        return {"fyis": [], "mtime": None, "error": None}
+        return {"fyis": [], "mtime": None, "error": None, "heading_found": True}
     except (OSError, UnicodeDecodeError) as error:
-        return {"fyis": [], "mtime": None, "error": str(error)}
-    return {"fyis": parse_unsent_fyis(text), "mtime": stat_res.st_mtime, "error": None}
+        return {"fyis": [], "mtime": None, "error": str(error), "heading_found": True}
+    return {"fyis": parse_unsent_fyis(text), "mtime": stat_res.st_mtime, "error": None,
+            "heading_found": FYI_SECTION.search(text) is not None}
