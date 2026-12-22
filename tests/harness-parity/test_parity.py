@@ -1085,6 +1085,10 @@ class Installation(unittest.TestCase):
                              [("t3", "antigravity", "config/" + name) for name in items])
 
         check()
+        saved = config.parent.rename(home / "saved")
+        with self.subTest(fault="missing profile"):
+            check(*names)
+        saved.rename(config.parent)
         for name in names:
             link = config / name
             link.unlink()
