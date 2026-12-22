@@ -147,7 +147,8 @@ export function parseUnsentFyis(note: string): string[] {
   return entries.map((text) => text.trim().replace(/\s+/g, " ")).filter((text) => text && !saysNone(text));
 }
 
-function lostNotices(note: string, keep: readonly string[]): string[] {
+// The notices in `keep` that the note does not hold word for word.
+export function lostNotices(note: string, keep: readonly string[]): string[] {
   const present = new Set(parseUnsentFyis(note));
   return keep.filter((text) => !present.has(text));
 }

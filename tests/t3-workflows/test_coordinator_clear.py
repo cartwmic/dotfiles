@@ -198,17 +198,17 @@ runScenario(async () => {
       }
       return n === 'send-fresh-context' && c.sendFails ? 'the helper turn failed on purpose' : null;
     };
+    const updateTurn = (marker) => {
+      runs += 1;
+      msgs.push({ role: 'system', runId: `run-${runs}`, text: `${marker} Scheduled context clear: write your hand-over note now, before the clear.` });
+      msgs.push({ role: 'assistant', runId: `run-${runs}`, text: 'STATE updated' });
+      turnWrites();
+      if (c.userAfterUpdate) { runs += 1; msgs.push({ role: 'user', runId: `run-${runs}`, text: 'Michael: hello' }); }
+      setStates([snap()]);
+      return 'STATE updated';
+    };
     script.reply = (n, opts) => {
-      if (n === 'update-state') {
-        const marker = opts.brief.match(/\[coordinator-clear:[^\]]+\]/)[0];
-        runs += 1;
-        msgs.push({ role: 'system', runId: `run-${runs}`, text: `${marker} Scheduled context clear: write your hand-over note now, before the clear.` });
-        msgs.push({ role: 'assistant', runId: `run-${runs}`, text: 'STATE updated' });
-        turnWrites();
-        if (c.userAfterUpdate) { runs += 1; msgs.push({ role: 'user', runId: `run-${runs}`, text: 'Michael: hello' }); }
-        setStates([snap()]);
-        return 'STATE updated';
-      }
+      if (n === 'update-state') return updateTurn(opts.brief.match(/\[coordinator-clear:[^\]]+\]/)[0]);
       if (n === 'send-fresh-context') {
         if (c.helper === 'skipped') return { status: 'skipped', detail: 'new turn or busy during helper startup' };
         if (c.helper === 'sent-not-landed') return { status: 'sent', detail: 'sent' };
@@ -225,8 +225,10 @@ runScenario(async () => {
     const payload = c.noThread ? { statePath } : { threadId: CO, statePath };
     Object.assign(payload, c.payload ?? {});
     script.replayJournal = c.replay ?? null;
+    // The rewrite ended before the code was replaced: its turn is over and T3 hands back the recorded result.
+    if (c.updateDone) script.agentReplay = { 'update-state': { outcome: 'done', value: updateTurn('[coordinator-clear:before]'), thread: { threadId: CO } } };
     const r = await runAsync(WF, payload);
-    script.replayJournal = null;
+    script.replayJournal = script.agentReplay = null;
     const rows = logRows().slice(before).filter((x) => x.workflow === WF);
     const reads = JSON.parse(fs.readFileSync(path.join(dir, 'script.json'), 'utf8')).i;
     const text = (f) => (fs.existsSync(f) && fs.statSync(f).isFile() ? fs.readFileSync(f, 'utf8') : null);
@@ -385,7 +387,8 @@ runScenario(async () => {
   const upTo = (...steps) => Object.fromEntries(steps.map((name) => [name, journal[name]]));
   const duringUpdate = await runCase({ oldNote, note: lostOne, flags, replay: upTo('check-approval', 'load-model', 'wait-for-idle') });
   same([duringUpdate.outcome, duringUpdate.notices, duringUpdate.note], ['coordinator-cleared', [['no-digest', 2, 1, 0]], putBack], 'a clear caught before its update turn protects the notices');
-  const duringSend = await runCase({ oldNote, note: oldNote, flags, replay: upTo('check-approval', 'load-model', 'wait-for-idle', 'check-state-file') });
+  const duringSend = await runCase({ oldNote, note: oldNote, flags, updateDone: true, replay: upTo('check-approval', 'load-model', 'wait-for-idle', 'check-state-file') });
+  same(duringSend.calls.map((x) => [x.name, x.replayed === true]), [['update-state', true], ['send-fresh-context', false]], 'the finished rewrite does not run again');
   same([duringSend.outcome, duringSend.notices, duringSend.note, duringSend.saved], ['coordinator-cleared', [], oldNote, both], 'a clear caught before its send finishes; the copy it saved waits for the next clear');
 
   // A file that cannot be read or written stops the clear; nothing is lost.
@@ -445,6 +448,22 @@ for (const [name, note, want] of [
   ['a line with no bullet is its own notice unless it is indented', '## Unsent FYIs\nFirst.\nSecond\n  notice.\n\nThird.\n- Fourth.\nFifth.\n', ['First.', 'Second notice.', 'Third.', 'Fourth.', 'Fifth.']],
   ['an indented first line', '## Unsent FYIs\n  First.\n- Second.\n', ['First.', 'Second.']],
 ]) same(parseUnsentFyis(note), want, name);
+console.log(JSON.stringify({ok:true}));
+""")
+        self.assertTrue(result["ok"])
+
+    def test_a_notice_is_lost_unless_the_note_holds_it_word_for_word(self):
+        result = run_harness("clear-lost", r"""
+const {lostNotices} = coordinatorClearMod;
+const keep = ['A small update.', 'Another update.'];
+for (const [name, note, want] of [
+  ['both are there, in any order', '## Unsent FYIs (later)\n- Another update.\n- A  small\n  update.\n', []],
+  ['one is gone', '## Unsent FYIs\n- Another update.\n', ['A small update.']],
+  ['one is reworded', '## Unsent FYIs\n- A small update!\n- Another update.\n', ['A small update.']],
+  ['one moved to another section', '## Unsent FYIs\n- Another update.\n## Done\n- A small update.\n', ['A small update.']],
+  ['an empty note', '', keep],
+]) same(lostNotices(note, keep), want, name);
+same(lostNotices('', []), [], 'nothing to keep');
 console.log(JSON.stringify({ok:true}));
 """)
         self.assertTrue(result["ok"])
