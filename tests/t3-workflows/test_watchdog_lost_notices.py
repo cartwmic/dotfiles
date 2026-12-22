@@ -35,13 +35,13 @@ const scan = async () => {
   await runAsync(WD, {});
   return {cards: asks.slice(cards).map(a => a.opts.title), messages: sends().slice(sent).filter(s => s.args[2] === 'coord-thread').map(s => s.stdin)};
 };
-// The outcome each saved notice about stuck work has while the rest of the scan runs: what a stop there would leave behind.
+// The state file as it is while the scan runs, after the read-back. `stopHalfway` puts it back, as if the last scan had stopped there.
 const midScan = path.join(tmpRoot, 'mid-scan.json');
 const watchMidScan = () => {
   process.env.WATCHDOG_T3_ENV_LIST_FILE = ''; // so the scan asks T3 for its links, which it does after the read-back
   t3(T3_WORKS.replace('  workflow:*)', `  environment:*) cp '${stateFile}' '${midScan}'; echo '[]' ;;\n  workflow:*)`));
 };
-const leftBehind = () => JSON.parse(fs.readFileSync(midScan, 'utf8')).deliveries.filter(d => d.kind === 'stuck-work').map(d => d.outcome);
+const stopHalfway = () => fs.copyFileSync(midScan, stateFile);
 const quiet = async (what, scans = 3) => {
   for (let i = 1; i <= scans; i++) same(await scan(), {cards:[], messages:[]}, `${what}: scan ${i} after it says nothing`);
 };
@@ -159,13 +159,14 @@ failedRun('f0e1d2c3b4a5');
 await scan();
 watchMidScan();
 age();
-await scan();
-same(leftBehind(), ['pending', 'pending'], 'after the second message was sent');
+oneMessage('the repeat', await scan(), 'run change f0e1d2c3 is failed');
+stopHalfway();
+await quiet('a stop after the repeat', 1);
 age();
-oneCard('not confirmed twice', await scan(), 'run change f0e1d2c3 is failed');
-same(leftBehind(), ['readback-failed', 'pending'], 'before the card is sure');
+oneCard('the repeat is not seen', await scan(), 'run change f0e1d2c3 is failed');
+stopHalfway();
+oneCard('a stop before the card', await scan(), 'run change f0e1d2c3 is failed');
 await quiet('after the card');
-same(leftBehind(), ['readback-failed', 'readback-failed'], 'and settled with it');
 """)
 
     def test_a_watchdog_that_may_not_run_still_follows_up_its_own_notice(self):
@@ -230,7 +231,8 @@ same(long.length <= 280, true, 'it fits the card');
     def test_a_card_title_keeps_whole_lines_and_counts_the_rest(self):
         run_harness("first-lines", r"""
 runScenario(async () => {
-  const {firstLines} = watchdogMod;
+  const {firstLines, stuckNotice} = watchdogMod;
+  same(stuckNotice(['one', 'two']).split('\n').slice(1), ['- one', '- two'], 'the message has a line for each stuck thing');
   for (const [lines, want] of [
     [['one', 'two'], 'one; two'],
     [['a'.repeat(100), 'b'.repeat(100), 'c'], 'a'.repeat(100) + '; and 2 more'],
@@ -298,7 +300,7 @@ unreadable('true');
 oneMessage('and fails again', await scan(), 'item-2:');
 """)
 
-    def test_a_scheduled_clear_that_keeps_being_skipped_is_told_once_at_each_later_skip(self):
+    def test_a_scheduled_clear_that_keeps_being_skipped_is_told_again_after_twelve_hours(self):
         scenario("clear-stalled", r"""
 const row = (ago, skips) => ({utc:iso(ago), workflow:'coordinator-clear', run:'r'+skips, outcome:'coordinator-clear-stalled-failed', consecutiveSkips:skips, reason:'busy', detail:`${skips} consecutive coordinator-clear skips without a clear (last reason: busy)`});
 writeJsonl(wfLog, [row(5000, 3)]);
