@@ -27,7 +27,7 @@ from datetime import datetime, timedelta, timezone
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import collect  # noqa: E402
-from analyze import COMPLETE_FROM, fmt, load_files, load_requests, newest_request, parse_ts  # noqa: E402
+from analyze import COMPLETE_FROM, fmt, load_files, load_requests, parse_ts  # noqa: E402
 
 SNAPSHOT_DIR = os.path.expanduser('~/.local/share/token-efficiency-snapshots')
 T3_DB = os.path.expanduser('~/.t3/userdata/statev2.sqlite')
@@ -39,7 +39,6 @@ def default_ledger():
     state = os.environ.get('COORDINATOR_STATE_DIR')
     return os.path.join(state, 'ledger.sqlite') if state else None
 
-STALE_AFTER = timedelta(hours=36)   # the daily timer runs every 24 hours: at this age a run was missed
 PST = timedelta(hours=8)   # the harness counts days in PST (UTC-8), all year
 
 
@@ -50,26 +49,6 @@ def iso(dt):
 
 def short(ts):
     return ts[:16] + 'Z'
-
-
-def stale_line(newest, now):
-    """The STALE line for data whose newest request is at `newest` (None: no requests), or None when it is fresh. The age is the data's own: a copy of the file has a new file time."""
-    if newest is None:
-        return 'STALE: the usage database holds no requests.'
-    age = now - parse_ts(newest)
-    if age < STALE_AFTER:
-        return None
-    hours = age.total_seconds() / 3600
-    return ('STALE: the usage data is %s old (newest request %s; the limit is %d hours). The numbers below miss everything since then.'
-            % ('%d hours' % hours if hours < 72 else '%d days' % (hours // 24), short(newest), STALE_AFTER.total_seconds() // 3600))
-
-
-def print_if_stale(rep, now):
-    """Print the STALE line when the report's data is old; return whether it was."""
-    line = stale_line(rep['newest_request'], now)
-    if line:
-        print(line)
-    return line is not None
 
 
 def pst_day(dt):
@@ -119,8 +98,6 @@ def per_day(reqs):
 
 
 def build_report(db_path, now, days=7, since=None, until=None):
-    """Everything in it comes from one open database, so a new database put in place meanwhile cannot mix in. The file time is read before it is opened: at worst it is older than the data."""
-    collected = datetime.fromtimestamp(os.path.getmtime(db_path), timezone.utc).strftime('%Y-%m-%dT%H:%MZ')
     db = sqlite3.connect(db_path)
     db.row_factory = sqlite3.Row
     files = load_files(db)
@@ -137,9 +114,7 @@ def build_report(db_path, now, days=7, since=None, until=None):
         reqs = load_requests(db, files, cut, hi) if cut < hi else []
         windows.append(window_stats(reqs, name, lo, hi, clipped))
     everything = load_requests(db, files, start_ok, iso(now))
-    newest = newest_request(db)
-    db.close()
-    return dict(generated_at=iso(now), collected=collected, newest_request=newest, pst_day=pst_day(now), complete_from=COMPLETE_FROM,
+    return dict(generated_at=iso(now), pst_day=pst_day(now), complete_from=COMPLETE_FROM,
                 first_complete_pst_day=first_complete_pst_day(COMPLETE_FROM), windows=windows, days=per_day(everything))
 
 
@@ -155,13 +130,14 @@ def change(new, old):
     return '%+.0f%%' % (100 * (new - old) / old)
 
 
-def render(rep):
+def render(rep, db_mtime=None):
     out = ['session-cost: list-price cost per agent seat, from the Claude Code logs on this host.',
            'List price = what the tokens would cost at public per-token rates. It is NOT subscription billing.',
            '$/day = window list $ / days between the first and last request in the window. Avg prompt = input + cache tokens per request.',
            'Logs are complete from %s (first complete PST day: %s). Earlier logs are partial and are not counted.'
            % (short(rep['complete_from']), rep['first_complete_pst_day'])]
-    out.append('Data collected: %s.' % rep['collected'])
+    if db_mtime:
+        out.append('Data collected: %s.' % db_mtime)
     out.append('')
     ws = rep['windows']
     for w in ws:
@@ -235,19 +211,19 @@ def workstreams_main(argv):
     ap.add_argument('--no-collect', action='store_true', help='use the usage database as it is; by default collect.py runs first')
     collect.add_workers_argument(ap)
     a = ap.parse_args(argv)
-    run_id, started, outcome, rep, error, stale = uuid.uuid4().hex[:12], time.time(), 'failed', None, None, None
+    state_dir = os.path.dirname(os.path.abspath(a.db))
+    run_id, started, outcome, rep, error = uuid.uuid4().hex[:12], time.time(), 'failed', None, None
     try:
         if not a.no_collect:
             with contextlib.redirect_stdout(sys.stderr):   # collect prints its own counts; keep stdout for the report
-                collect.main(os.path.dirname(os.path.abspath(a.db)), a.workers)
+                collect.main(state_dir, a.workers)
         for label, path in (('usage database', a.db), ('T3 database', a.t3_db), ('ledger', a.ledger)):
             if path is not None and not os.path.exists(path):
                 sys.exit('session-cost workstreams: %s not found at %s' % (label, path))
         since = when(a.since)
         until = when(a.until) if a.until else iso(datetime.now(timezone.utc))
-        mtime = datetime.fromtimestamp(os.path.getmtime(a.db), timezone.utc).strftime('%Y-%m-%dT%H:%MZ')   # before the database is opened, as in build_report
         rep = workstreams.build(a.db, workstreams.load_t3(a.t3_db), workstreams.load_ledger(a.ledger) if a.ledger else {}, since, until)
-        stale = print_if_stale(rep, datetime.now(timezone.utc))
+        mtime = datetime.fromtimestamp(os.path.getmtime(a.db), timezone.utc).strftime('%Y-%m-%dT%H:%MZ')
         print(workstreams.render(rep, a.db, mtime))
         outcome = 'ok'
     except BaseException as e:   # say why in the log, then let the failure go on as it was
@@ -260,8 +236,8 @@ def workstreams_main(argv):
             record['error'] = error
         if rep:
             record.update(since=rep['since'], until=rep['until'], sessions=rep['sessions'], requests=rep['total']['requests'],
-                          list_usd=round(rep['total']['usd'], 2), unmapped_share=round(workstreams.unmapped_share(rep), 4), stale=stale)
-        collect.log_action(collect.STATE_DIR, record)
+                          list_usd=round(rep['total']['usd'], 2), unmapped_share=round(workstreams.unmapped_share(rep), 4))
+        collect.log_action(state_dir, record)
 
 THREAD_NULL_REASONS = ('provider-not-claude', 'no-thread', 'no-session-file', 'db-unreadable')
 
@@ -423,22 +399,17 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.until and not a.since:
         ap.error('--until needs --since')
-    now, started, outcome, stale, error = parse_ts(a.now) if a.now else datetime.now(timezone.utc), time.time(), 'failed', None, None
-    try:
-        if a.refresh:
-            collect.main(os.path.dirname(os.path.abspath(a.db)), a.workers)
-        if not os.path.exists(a.db):
-            sys.exit('session-cost: no usage database at %s. Run collect.py (the daily timer does), or pass --refresh.' % a.db)
-        rep = build_report(a.db, now, a.days, a.since, a.until)
-        stale = print_if_stale(rep, now)
-        print('wrote ' + write_snapshot(rep, a.snapshot) if a.snapshot else render(rep))
-        outcome = 'ok'
-    except BaseException as e:   # say why in the log, then let the failure go on as it was
-        error = '%s: %s' % (type(e).__name__, e)
-        raise
-    finally:   # in this host's own log, never beside --db: that can be a copy of another host's folder
-        collect.log_action(collect.STATE_DIR, dict(ts=iso(datetime.now(timezone.utc)), run=os.urandom(6).hex(), action='snapshot' if a.snapshot else 'report', db=a.db, outcome=outcome,
-                                                   seconds=round(time.time() - started, 1), stale=stale, **({'error': error} if error else {})))
+    if a.refresh:
+        collect.main(os.path.dirname(os.path.abspath(a.db)), a.workers)
+    if not os.path.exists(a.db):
+        sys.exit('session-cost: no usage database at %s. Run collect.py (the daily timer does), or pass --refresh.' % a.db)
+    now = parse_ts(a.now) if a.now else datetime.now(timezone.utc)
+    rep = build_report(a.db, now, a.days, a.since, a.until)
+    if a.snapshot:
+        print('wrote', write_snapshot(rep, a.snapshot))
+    else:
+        mtime = datetime.fromtimestamp(os.path.getmtime(a.db), timezone.utc).strftime('%Y-%m-%dT%H:%MZ')
+        print(render(rep, mtime))
 
 
 if __name__ == '__main__':

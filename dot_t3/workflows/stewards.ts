@@ -12,7 +12,7 @@ import { appendWorkflowRow, makeAskOwner, readThreadId, sendToThread } from "../
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { scheduleApproval, scheduleApprovalNow, approvalSkipDetail, stewardHostname } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
 import { LOG_PATH, DAY_MS, DAILY_SLACK_MS, appendWorkflowLog, checkPath, runCommandResult, lastLineOf, readLines, rowTime } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
-import { deliverNotice, readJsonlRows } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
+import { deliverNotice } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
 export { scheduleApproval };
 
 const { workflow, step, agent, daily, every } = T3;
@@ -87,72 +87,6 @@ type Precheck =
   // A script of a skill, run as `python3 -I <skills>/<skill>/scripts/<script> <args> --run-id <id>`; its last stdout line is JSON {wake, text, ...} as for a steward-check. A missing script or a non-zero exit is `precheck-failed`.
   | { kind: "skill-script"; skill: string; script: string; args: string[]; timeoutMs: number };
 
-// What the stewards need from the desktop. `steward-inputs-push` there fills ~/omarchy-state/ on this host once a day at about 08:00 UTC and sends a receipt last. Nothing else writes those files, so the receipt says how
-// old each copy is; a file's own time says only when the desktop last changed it, which can be days ago in a good copy.
-const DESKTOP_USAGE = ["token-efficiency/usage.sqlite", "token-efficiency/log.jsonl"];
-const DESKTOP_SESSION_COST = "`session-cost --db ~/omarchy-state/token-efficiency/usage.sqlite`"; // without --db it reads this host's own database, which has only the sessions that ran here
-const STALE_HOURS = 36; // the copy runs every 24 hours: at 36 one was missed
-function desktopPath(name: string): string {
-  return path.join(os.homedir(), "omarchy-state", name);
-}
-function ageReason(time: unknown, now: number): string {
-  const hours = (now - Date.parse(String(time))) / 3_600_000;
-  if (Number.isNaN(hours)) return "no time recorded";
-  return hours < 0 ? "its time is in the future" : hours >= STALE_HOURS ? `${Math.floor(hours)} hours` : "";
-}
-// Why a copy is old, from its receipt row {copied, newest_request?}; "" when it is not. Old data in a new copy (`newest_request`, the usage database only) is old too.
-export function staleReason(row: any, now: number): string {
-  const copy = ageReason(row?.copied, now);
-  if (copy || row.newest_request === undefined) return copy;
-  const data = ageReason(row.newest_request, now);
-  return data && `newest request: ${data}`;
-}
-// Why an input cannot be used; "" when it can. A name with an extension is a file, any other a folder; the wrong kind of thing at that path fails to open or to list.
-function missingReason(name: string): string {
-  try {
-    if (!path.extname(name)) return fs.readdirSync(desktopPath(name)).length ? "" : "empty";
-    const fd = fs.openSync(desktopPath(name), "r");
-    try {
-      return fs.readSync(fd, Buffer.alloc(1), 0, 1, 0) ? "" : "empty";
-    } finally {
-      fs.closeSync(fd);
-    }
-  } catch (err) {
-    return String((err as { code?: string }).code ?? err);
-  }
-}
-// One line per bad input: `inputs missing: <path>` (with the reason, when something is there) or `inputs stale (<age>): <path>`.
-export function inputProblems(names: string[], now: number): { missing: string[]; stale: string[] } {
-  let receipt: any;
-  try {
-    receipt = JSON.parse(fs.readFileSync(desktopPath("steward-inputs-receipt.json"), "utf8"));
-  } catch {
-    // no receipt, or not JSON: every input below has no time recorded
-  }
-  const missing: string[] = [];
-  const stale: string[] = [];
-  for (const name of names) {
-    const why = missingReason(name);
-    const age = why ? "" : staleReason(receipt?.items?.[name], now);
-    if (why) missing.push(`inputs missing: ~/omarchy-state/${name}${why === "ENOENT" ? "" : ` (${why})`}`);
-    if (age) stale.push(`inputs stale (${age}): ~/omarchy-state/${name}`);
-  }
-  return { missing, stale };
-}
-// The PRs that `review-intent` was run on since `since` and did not clear, from the rows of its log: the last run of a PR decides, and only exit 0 is a check. `card` is short and names each PR; `reasons` has the whole
-// reason of each. Both are "" when every PR was checked. A row that names no PR (a run on an intent file) is not a check of one.
-export function uncheckedPrs(rows: Record<string, unknown>[], since: number): { card: string; reasons: string } {
-  const last = new Map<string, Record<string, unknown>>();
-  for (const row of rows) {
-    const pr = String(row.pr ?? "").split("/").pop();
-    if (pr && Date.parse(String(row.ts)) >= Math.floor(since / 1000) * 1000) last.set(pr, row); // the log's times are whole seconds
-  }
-  if (last.size === 0) return { card: "No PR was checked: review-intent logged no run for one.", reasons: "" };
-  const bad = [...last].filter(([, row]) => row.exit !== 0);
-  if (bad.length === 0) return { card: "", reasons: "" };
-  return { card: `Not checked: ${bad.map(([pr]) => pr).join(", ")} (${bad.length} of ${last.size} PRs).`, reasons: bad.map(([pr, row]) => `${pr}: exit ${row.exit}, ${row.reason}`).join("\n") };
-}
-
 interface StewardSpec {
   name: string;
   // The key in steward-threads.json. Schedules of one family share it (one durable thread), so they must fire at different times; a schedule that can fire alongside another gets its own.
@@ -171,13 +105,6 @@ interface StewardSpec {
   // Per-turn timeout string (default "10 minutes"; longer for multi-PR Monday retro jobs).
   timeout?: string;
   precheck?: Precheck;
-  // The desktop's files this steward needs, as paths in ~/omarchy-state/. Checked before the model starts. A problem is logged (`inputs-missing`, `inputs-stale`), told to the model, and put at the top
-  // of the report by this file, so an all-clear cannot hide it. The model still runs: it has other sources.
-  inputs?: string[];
-  // The task runs `review-intent` on PRs. An all-clear is replaced by the list of the PRs that were not checked.
-  checksPrs?: boolean;
-  // One line about where the numbers come from, put at the top of the report by this file whatever the model says.
-  source?: string;
   // `coordinator`: a reply that is not HEALTHY goes to the Coordinator thread as one plain message (`sendToThread`) and opens no card. `deliverHeader` starts the message (default `<name>:`).
   deliver?: "coordinator";
   deliverHeader?: string;
@@ -344,10 +271,9 @@ const STEWARDS: StewardSpec[] = [
     project: SCRATCH_PROJECT,
     // The `burn-daily` run (burn-check.ts --always) wakes the steward with the reading every morning. The reading is added to the brief when it can be had; without it the steward still runs from session-cost.
     precheck: { kind: "steward-check", script: "burn-check.ts", args: ["--always"], schedule: "burn-daily", optional: true, timeoutMs: 300_000 },
-    inputs: DESKTOP_USAGE,
     task:
-      "Audit Claude and model token use and the weekly limit burn rate. Run " + DESKTOP_SESSION_COST + " (list-price $/day per seat, last 7 days against the 7 before) and read ~/omarchy-state/token-efficiency/log.jsonl: both are the desktop's, copied here once a day. " +
-      "Read what is there: never run `session-cost --refresh` or the token-efficiency collect.py (agents are refused them, and they load the host). If the `Data collected:` time in the `session-cost` output is old, or it prints a line that starts with `STALE:`, say how old in your report and report from the data there is. " +
+      "Audit Claude and model token use and the weekly limit burn rate. Run `session-cost` (list-price $/day per seat, last 7 days against the 7 before) and read ~/.local/state/token-efficiency/log.jsonl. " +
+      "Read what is there: never run `session-cost --refresh` or the token-efficiency collect.py (agents are refused them, and they load the host). If the `Data collected:` time in the `session-cost` output is old, say how old in your report and report from the data there is. " +
       "If you start any background command anyway, wait for it in this same turn: note its process id, then run `timeout 550 tail --pid=<pid> -f /dev/null` again and again, each call with a tool timeout of 600000 ms. When a wait ends with exit status 124, the 550 seconds ran out and the process is still running, so wait again; when it ends with exit status 0, the process has ended. You must not end your turn, and must not say you will report later, while a process runs: your reply is the result. " +
       "Report only a seat or model whose spend jumped against the prior window, a cache-read or cache-write ratio that fell, or a weekly-limit burn rate that would use the limit up before the week ends, with the numbers and the seat. " +
       "Read-only: change nothing. Reply HEALTHY if the burn rate is on track and nothing jumped.",
@@ -368,10 +294,9 @@ const STEWARDS: StewardSpec[] = [
     threadKey: "steward-retro",
     trigger: daily("17:30"),
     project: SCRATCH_PROJECT,
-    inputs: ["workflows", "agent-check", "vouch", "decision-cli", "plane-sync"].map((name) => `agent-ops/${name}.jsonl`),
     task:
       "Daily retro of today's agent work: find recurring mistakes and friction (the same correction twice, repeated review findings, failed or stalled runs) " +
-      "from ~/.local/state/agent-ops/*.jsonl (this machine), ~/omarchy-state/agent-ops/*.jsonl (the desktop, copied once a day at about 08:00 UTC) and today's session records, and from the retro repo ~/git/retro when it has anything newer (its entry point is ~/git/retro/src/retro-cli/main.ts). Read-only: change nothing. Name each pattern with evidence and a suggested fix; otherwise reply NONE.",
+      "from ~/.local/state/agent-ops/*.jsonl and today's session records, and from the retro repo ~/git/retro when it has anything newer (its entry point is ~/git/retro/src/retro-cli/main.ts). Read-only: change nothing. Name each pattern with evidence and a suggested fix; otherwise reply NONE.",
     mondayTask:
       "It is Monday: also do the weekly retro over the last 7 days, and say which patterns repeat across days, not only today's. The latest weekly mistakes report URL is in the `steward-retro-mistakes-report` row of ~/.local/state/agent-ops/workflows.jsonl (its detail): read that page too.",
   },
@@ -393,13 +318,10 @@ const STEWARDS: StewardSpec[] = [
     seat: "lead",
     timeout: "20 minutes",
     project: SCRATCH_PROJECT,
-    inputs: DESKTOP_USAGE,
-    source: "These numbers come from `session-cost` on the desktop's usage data, not from the audit scripts.",
     task:
-      "Weekly token audit (Mondays): post a one-page before/after of token use on shartifacts; put the page link in your reply. \"After\" is the 7 days ending now; \"before\" is the 7 days before that. " +
-      "Use " + DESKTOP_SESSION_COST + ", which prints both windows side by side from the desktop's usage data, copied here once a day. Never run `session-cost --refresh`. " +
-      "Do not run the audit-1116 scripts in ~/.local/share/steward-checks/audit-1116/: they read the desktop's transcripts and T3 database, which are not copied here, so on this machine they would leave out most of the use. " +
-      `Say so in the first line of the page, with the \`Data collected:\` time that \`session-cost\` prints. If it prints a line that starts with \`STALE:\`, copy that line to the page and your reply. ${PUBLISH_PAGE_RULE}`,
+      "Weekly token audit rerun (Mondays): rerun the audit-1116 scripts in ~/.local/share/steward-checks/audit-1116/ for the 7 days ending now, and post a one-page before/after on shartifacts; put the page link in your reply. " +
+      "Follow the run order in that folder's README.md, run each script as `python3 <path>`, and set `AUDIT_OUT` to a scratch folder so nothing is written next to the scripts. \"After\" is the 7 days ending now; \"before\" is the 7 days before that, run with the same scripts and a second `AUDIT_OUT`. " +
+      `If the scripts are not on this machine, say so in one line and use \`session-cost\` for the same two windows. ${PUBLISH_PAGE_RULE}`,
   },
   {
     name: "steward-retro-intent-replay",
@@ -409,14 +331,12 @@ const STEWARDS: StewardSpec[] = [
     seat: "lead",
     timeout: "60 minutes",
     project: SCRATCH_PROJECT,
-    inputs: ["coordinator/intents", "agent-ops/change-records", "agent-traces/emitted/review", "agent-ops/workflows.jsonl"],
-    checksPrs: true,
     task:
       "Weekly intent replay (Mondays): pick up to 10 PRs merged in the last 7 days that cite asks or touch leads, briefs or permissions. " +
-      "For each, generate the Owner intent block with `XDG_STATE_HOME=~/omarchy-state AGENT_TRACES_DIR=~/omarchy-state/agent-traces review-intent --pr OWNER/REPO#N` and run one fresh Opus reviewer on its merged head against that block. " +
-      "The two variables are for that command only: they make it read the desktop's approved intents and records, and log where this run looks for your checks. On the personal profile `review-intent` verifies the `land` record cited by the PR's `Intent:` line, or reads the legacy change record for the merged head if that line is absent. On exit 2, skip the PR and list it as unreviewable with the reason. " +
+      "For each, generate the Owner intent block with `review-intent` and run one fresh Opus reviewer on its merged head against that block. " +
+      "On the personal profile `review-intent` verifies the `land` record cited by the PR's `Intent:` line, or reads the legacy change record for the merged head if that line is absent. On exit 2, skip the PR and list it as unreviewable with the reason. " +
       "Publish one page of the departures on shartifacts, each with its PR link, and put the page link in your reply. " +
-      `${PUBLISH_PAGE_RULE} Reply NONE, and publish no page, only if \`review-intent\` exited 0 for every PR and none departs from its intent. Otherwise never reply NONE: list the PRs that were not checked, with their reasons, in your reply.`,
+      `${PUBLISH_PAGE_RULE} Reply NONE, and publish no page, if no PR departs from its intent.`,
   },
   {
     name: "steward-obligations",
@@ -625,27 +545,6 @@ for (const spec of STEWARDS) {
         if (pre.runId) runExtra = { run_id: pre.runId };
       }
 
-      let inputProblem = "";
-      let startedAtMs = 0;
-      if (spec.inputs) {
-        const names = spec.inputs;
-        const checked = yield* step(
-          "check-inputs",
-          { returns: Schema.Struct({ problems: Schema.String, atMs: Schema.Number }) },
-          Effect.gen(function* () {
-            const atMs = Date.now();
-            const withRun = { run_id: atMs, ...runExtra };
-            const { missing, stale } = inputProblems(names, atMs);
-            if (missing.length) appendWorkflowLog(spec.name, "inputs-missing", missing.join("; "), withRun, 2000);
-            if (stale.length) appendWorkflowLog(spec.name, "inputs-stale", stale.join("; "), withRun, 2000);
-            return { problems: [...missing, ...stale].join("\n"), atMs };
-          }),
-        );
-        inputProblem = checked.problems;
-        startedAtMs = checked.atMs;
-        runExtra = { run_id: checked.atMs, ...runExtra }; // a steward with no precheck has no run id yet
-      }
-
       // The scout seat's model comes from ~/.config/agent-harness/seat-models.json, and the steward's saved thread from steward-threads.json, both read in one journaled step.
       // A missing or invalid ~/.config/agent-harness/seat-models.json ends this run only; the other workflows in this file are not affected.
       const loaded = yield* step(
@@ -674,7 +573,7 @@ for (const spec of STEWARDS) {
       // One line that lets the steward report a problem it can work around, then carry on (agent-report writes one line to a log; nobody answers it). RUN and STAGE are single-quoted, a `'` inside escaped.
       const shq = (v: string) => "'" + v.split("'").join("'\\''") + "'";
       const reportLine = `If something blocks or hampers you and you can still go on (a tool fails, this brief is wrong, a limit is too tight, access is missing), run \`agent-report ${shq(spec.name)} 'run-steward' ${spec.seat ?? "scout"} "one line"\`, then keep working. Whatever it prints, carry on; do not stop or ask. Nothing answers it; it is read later.`;
-      const brief = `Seat: ${seatTitle} — ${loaded.label}\n${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}\n\n${reportLine}${inputProblem ? `\n\nInput check, done before you started. These lines are put at the top of your report for you; report from what there is:\n${inputProblem}` : ""}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
+      const brief = `Seat: ${seatTitle} — ${loaded.label}\n${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}\n\n${reportLine}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
       const fresh = { project: spec.project, model: seatModel, title: spec.name, brief, timeout: turnTimeout };
 
       // Continue the saved thread.
@@ -741,31 +640,8 @@ for (const spec of STEWARDS) {
         return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
       }
 
-      const said = String(res?.value ?? "").trim();
-      const allClear = isHealthyReply(said);
-      let unchecked = "";
-      if (spec.checksPrs && allClear) {
-        const prs = yield* step(
-          "check-unchecked-prs",
-          { returns: Schema.Struct({ card: Schema.String }) },
-          Effect.gen(function* () {
-            let rows: Record<string, unknown>[] = [];
-            try {
-              rows = readJsonlRows(desktopPath("review-intent/log.jsonl"));
-            } catch {
-              // no log: no PR was checked
-            }
-            const { card, reasons } = uncheckedPrs(rows, startedAtMs);
-            if (card) appendWorkflowLog(spec.name, "prs-unchecked", reasons || card, runExtra, 20_000);
-            return { card: reasons ? `${card} Reasons: the prs-unchecked row of run_id ${runExtra.run_id} in ~/.local/state/agent-ops/workflows.jsonl.` : card };
-          }),
-        );
-        unchecked = prs.card;
-      }
-      // What this file found comes first; an all-clear below it would contradict it.
-      const found = [unchecked, inputProblem].filter(Boolean).join("\n");
-      const reply = [found, spec.source, found && allClear ? "" : said].filter(Boolean).join("\n");
-      const needsAttention = found.length > 0 || !allClear;
+      const reply = String(res?.value ?? "").trim();
+      const needsAttention = reply.length > 0 && !isHealthyReply(reply);
       if (!needsAttention) {
         yield* step(
           "log-result",
@@ -783,7 +659,7 @@ for (const spec of STEWARDS) {
         "log-flagged",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
-          appendWorkflowLog(spec.name, "flagged", reply, { ...runExtra, ...(!allClear && startsWithAllClear(said) ? { healthyPrefix: true } : {}) });
+          appendWorkflowLog(spec.name, "flagged", reply, { ...runExtra, ...(startsWithAllClear(reply) ? { healthyPrefix: true } : {}) });
           return { ok: true };
         }),
       );
@@ -843,7 +719,7 @@ for (const spec of STEWARDS) {
       const flagOpt = yield* helpers.askOwner(
         "steward-flag",
         {
-          title: `${spec.name}: ${reply.slice(0, Math.max(unchecked.length, 140 + (spec.source?.length ?? 0)))}`,
+          title: `${spec.name}: ${reply.slice(0, 140)}`,
           timeout: "4 hours",
           choices: [
             { value: "ack", description: "Acknowledge" },

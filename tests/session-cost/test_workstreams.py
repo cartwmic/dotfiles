@@ -178,12 +178,6 @@ class WorkstreamsTest(unittest.TestCase):
         self.assertAlmostEqual(rec["list_usd"], 14.30)
         self.assertAlmostEqual(rec["unmapped_share"], 0.60 / 14.30, places=3)
 
-    def test_old_data_prints_exactly_one_stale_line_and_the_log_says_so(self):   # the fixture's requests are from November 2026; this command's clock is the real one
-        r = run([*self.args, "--no-collect"], self.home)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(len([line for line in r.stdout.splitlines() if line.startswith("STALE: ")]), 1)
-        self.assertIs(json.loads((self.home / ".local/state/token-efficiency/log.jsonl").read_text().splitlines()[-1])["stale"], True)
-
     def test_a_missing_database_fails_the_run_and_the_log_says_so(self):
         r = run(self.args[:-2] + ["--ledger", str(self.tmp / "nope.sqlite"), "--no-collect"], self.home)
         self.assertNotEqual(r.returncode, 0)

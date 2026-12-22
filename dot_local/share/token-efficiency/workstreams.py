@@ -108,7 +108,6 @@ def build(db_path, t3, ledger, since, until):
     db.row_factory = sqlite3.Row
     files = analyze.load_files(db)
     reqs = analyze.load_requests(db, files, since, until)
-    newest = analyze.newest_request(db)
     db.close()
     where = attribute(files, t3, ledger)
     groups = defaultdict(lambda: dict(total=blank(), models=defaultdict(blank), details=defaultdict(blank)))
@@ -127,7 +126,7 @@ def build(db_path, t3, ledger, since, until):
     last = max((r['ts'] for r in reqs), default=None)
     used = {r['path'] for r in reqs}
     sessions = {(files[p]['project'], files[p]['parent'] if files[p]['is_sub'] else files[p]['session']) for p in used}
-    return dict(since=since, until=until, newest_request=newest, first_request=first, last_request=last, total=total, groups=groups, sessions=len(sessions))
+    return dict(since=since, until=until, first_request=first, last_request=last, total=total, groups=groups, sessions=len(sessions))
 
 
 def share(usd, total):
