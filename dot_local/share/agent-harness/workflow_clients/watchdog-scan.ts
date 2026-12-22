@@ -45,6 +45,8 @@ export interface Candidates {
   linksExpiring: number;
   // A scheduled workflow approved on this host whose last row in workflows.jsonl is older than its period plus slack.
   missedWakes: number;
+  // A pull request whose latest recheck the review workflow logged as going in circles.
+  churnAlerts: number;
   // A schedule this host would run (`enabled: true`, on the host list) whose approval has no `approved_by` or no `approved_at` date: it is refused, and says so here, not as a silent off switch.
   incompleteApprovals: number;
   // T3's own state: a non-workflow thread whose run is open and silent with nothing explaining the wait, a subagent still "running" whose parent has no open run,
@@ -110,7 +112,7 @@ export function mergeGapLine(facts: MergeFacts, now: number, lastTry: string): s
 }
 
 function emptyCandidates(): Candidates {
-  return { mainAlerts: 0, sourceStatus: "ledger=not-read", livenessSources: 0, livenessItems: 0, livenessFlagged: 0, readbackFailures: 0, cardReadbackFailures: 0, cardNoticeFailures: 0, sourceErrors: 0, agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, stalledThreads: 0, threadCheckFailures: 0, threadCheckStreak: 0, orphanSubagents: 0, stewardFaults: 0, threadsInfo: "", stewardsInfo: "", quietInfo: "", quietThreads: 0, quietToJudge: 0, quietItems: [], quietLeft: [], details: [], stuck: [], lostNotices: [] };
+  return { mainAlerts: 0, sourceStatus: "ledger=not-read", livenessSources: 0, livenessItems: 0, livenessFlagged: 0, readbackFailures: 0, cardReadbackFailures: 0, cardNoticeFailures: 0, sourceErrors: 0, agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, churnAlerts: 0, incompleteApprovals: 0, stalledThreads: 0, threadCheckFailures: 0, threadCheckStreak: 0, orphanSubagents: 0, stewardFaults: 0, threadsInfo: "", stewardsInfo: "", quietInfo: "", quietThreads: 0, quietToJudge: 0, quietItems: [], quietLeft: [], details: [], stuck: [], lostNotices: [] };
 }
 
 function noteStuck(found: Candidates, ...lines: string[]): void {
@@ -135,6 +137,7 @@ const PLANE_SYNC_SOURCES = ["github", "ticktick"];
 const PLANE_SYNC_FAILURE_STREAK = 2;
 const PLANE_SYNC_STALE_MS = 6 * 3_600_000;
 const PLANE_SYNC_TAIL_BYTES = 512 * 1024;
+const ACTION_LOG_TAIL_BYTES = 512 * 1024;
 const LINK_EXPIRY_ALERT_MS = 5 * 86_400_000;
 
 // Gate tracking (gate mover B1): records every open gate in open-items.json and sends nothing. Run inside scan-recent-logs; the result is the optional `gates` field.
@@ -2178,6 +2181,20 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
     crash("cannot read workflows.jsonl", err);
   }
 
+  // Reviews that are going in circles, from the review workflow's own rows in the action log.
+  try {
+    const log = path.join(path.dirname(LOG_PATH), "../coordinator/actions.jsonl");
+    for (const row of fs.existsSync(log) ? readJsonlRows(log, ACTION_LOG_TAIL_BYTES) : []) {
+      const at = Date.parse(String(row.ts));
+      if (row.action !== "review" || row.stage !== "circles" || row.outcome !== "churn" || !(at >= cutoff)) continue;
+      if (!firstSight(alerted, `circles|${row.run}`, at)) continue;
+      found.churnAlerts += 1;
+      noteStuck(found, `going in circles: ${row.repo}#${row.pr}, review round ${row.round}: ${row.reason}`);
+    }
+  } catch (err) {
+    crash("cannot read actions.jsonl", err);
+  }
+
   // 3. live T3 workflow runs: a failed run is stuck and counted here. A paused run is an open item (processOpenItems), not counted here. If the list itself cannot be had, that is a crash.
   try {
     const text = p.t3ListFile ? fs.readFileSync(p.t3ListFile, "utf8") : await runText(p.t3Bin, ["workflow", "list", "--json"], { timeout: 5_000 });
@@ -2297,6 +2314,7 @@ function firedSignals(c: Candidates): [number, string][] {
     [c.planeSyncStale, "stale plane-sync log"],
     [c.linksExpiring, "T3 link within 5 days of expiry", "T3 links within 5 days of expiry"],
     [c.missedWakes, "missed scheduled wake"],
+    [c.churnAlerts, "review going in circles", "reviews going in circles"],
     [c.incompleteApprovals, "incomplete schedule approval"],
     [c.stalledThreads, "stalled T3 thread"],
     [c.threadCheckFailures, "T3 thread check failure"],
@@ -2328,9 +2346,9 @@ async function runTriage(c: Candidates): Promise<{ ok: boolean; severity: string
     const { triageBin } = commonPaths();
     // Only the counters understood by agent-check triage belong in its input.
     const { agentCheckErrors, workflowFailures, crashedRuns, traceErrors, planeSyncFailures, planeSyncStale,
-      linksExpiring, missedWakes, incompleteApprovals, stalledThreads, threadCheckFailures, orphanSubagents, stewardFaults } = c;
+      linksExpiring, missedWakes, churnAlerts, incompleteApprovals, stalledThreads, threadCheckFailures, orphanSubagents, stewardFaults } = c;
     const forTriage = { agentCheckErrors, workflowFailures, crashedRuns, traceErrors, planeSyncFailures, planeSyncStale,
-      linksExpiring, missedWakes, incompleteApprovals, stalledThreads, threadCheckFailures, orphanSubagents, stewardFaults };
+      linksExpiring, missedWakes, churnAlerts, incompleteApprovals, stalledThreads, threadCheckFailures, orphanSubagents, stewardFaults };
     const out = await runText(triageBin, ["triage"], { input: JSON.stringify({ ...forTriage, details: c.details.slice(0, MAX_DETAIL_LINES) }), timeout: 30_000 });
     const verdict = JSON.parse(out);
     if (!TRIAGE_SEVERITIES.includes(verdict?.severity) || !TRIAGE_ACTIONS.includes(verdict?.recommended_action) || typeof verdict?.summary !== "string" || !verdict.summary.trim()) {
