@@ -158,6 +158,34 @@ class SessionCostTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.count("no requests counted"), 2)
 
+    def test_old_data_prints_a_stale_line_and_logs_it_and_fresh_data_does_not(self):
+        # The newest request is 2026-11-16T10:00Z. The file itself was written a moment ago, so its own time would never call it stale.
+        line = "STALE: the usage data is 37 hours old (newest request 2026-11-16T10:00Z; the limit is 36 hours). The numbers below miss everything since then."
+        for now, want in (("2026-11-17T21:59:59Z", []), ("2026-11-17T23:00:00Z", [line])):
+            for action, args in (("report", []), ("snapshot", ["--snapshot", str(self.tmp / "snaps-stale")])):
+                r = run([sys.executable, str(SHARE / "session_cost.py"), "--now", now, *args], self.home)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual([x for x in r.stdout.splitlines() if x.startswith("STALE: ")], want)
+                row = json.loads((self.db.parent / "log.jsonl").read_text().splitlines()[-1])
+                self.assertEqual((row["action"], row["outcome"], row["stale"]), (action, "ok", bool(want)))
+
+    def test_a_failed_report_or_snapshot_is_logged_with_the_reason(self):
+        for action, args in (("report", ["--db", str(self.tmp / "none.sqlite")]), ("snapshot", ["--snapshot", "/dev/null/x"])):
+            r = run([sys.executable, str(SHARE / "session_cost.py"), "--now", NOW, *args], self.home)
+            self.assertNotEqual(r.returncode, 0)
+            row = json.loads((self.db.parent / "log.jsonl").read_text().splitlines()[-1])
+            self.assertEqual((row["action"], row["outcome"]), (action, "failed"))
+            self.assertIn("none.sqlite" if action == "report" else "/dev/null", row["error"])
+
+    def test_a_report_on_a_copied_database_logs_here_and_leaves_the_folder_of_the_copy_alone(self):
+        copy = self.tmp / "copied/usage.sqlite"
+        copy.parent.mkdir()
+        shutil.copy(self.db, copy)
+        r = run([sys.executable, str(SHARE / "session_cost.py"), "--now", NOW, "--db", str(copy)], self.home)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([p.name for p in copy.parent.iterdir()], ["usage.sqlite"])
+        self.assertEqual(json.loads((self.db.parent / "log.jsonl").read_text().splitlines()[-1])["db"], str(copy))
+
     def test_single_window_for_a_baseline(self):
         r = run([sys.executable, str(SHARE / "session_cost.py"), "--since", "2026-11-15T10:00:00Z", "--until", "2026-11-15T11:30:00Z"], self.home)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -225,6 +253,24 @@ class SessionCostTest(unittest.TestCase):
         r = run(["sh", str(COMMAND), "--refresh", "--now", NOW], home)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("$3.65", r.stdout)
+
+
+class StaleLineTest(unittest.TestCase):
+    """The rule on its own: no files, no clock."""
+
+    def setUp(self):
+        sys.path.insert(0, str(SHARE))
+        from analyze import parse_ts
+        from session_cost import stale_line
+        self.line = lambda newest, now: stale_line(newest, parse_ts(now))
+
+    def test_the_limit_is_36_hours_after_the_newest_request(self):
+        self.assertIsNone(self.line("2026-12-20T00:00:00.000Z", "2026-12-21T11:59:59Z"))
+        self.assertIn("36 hours old", self.line("2026-12-20T00:00:00.000Z", "2026-12-21T12:00:00Z"))
+        self.assertIn("13 days old", self.line("2026-12-08T00:00:00.000Z", "2026-12-21T05:00:00Z"))
+
+    def test_a_database_with_no_requests_is_stale(self):
+        self.assertIn("no requests", self.line(None, "2026-12-21T12:00:00Z"))
 
 
 PROBE = """import contextlib, io, runpy, sys

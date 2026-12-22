@@ -112,6 +112,14 @@ delete process.env.WATCHDOG_MAIN_MERGE_AUDIT;
 delete process.env.WATCHDOG_MAIN_MERGE_AUDIT_SINCE;
 delete process.env.COORDINATOR_STATE_FILE;
 fs.mkdirSync(path.join(scratchHome, '.config', 'agent-harness'), { recursive: true });
+// The desktop's files that the stewards check before they wake the model, all there and copied a moment ago, so a scenario that is not about them sees no input problem.
+const desktopFile = (name) => path.join(scratchHome, 'omarchy-state', name);
+const writeDesktop = (name, text = '{}\n') => { fs.mkdirSync(path.dirname(desktopFile(name)), { recursive: true }); fs.writeFileSync(desktopFile(name), text); };
+const DESKTOP_INPUTS = ['token-efficiency/usage.sqlite', 'token-efficiency/log.jsonl', 'coordinator/intents', 'agent-ops/change-records', 'agent-traces/emitted/review', ...['workflows', 'agent-check', 'vouch', 'decision-cli', 'plane-sync'].map((n) => `agent-ops/${n}.jsonl`)];
+const hoursAgo = (h) => new Date(Date.now() - h * 3_600_000).toISOString();
+const writeReceipt = (changed = {}) => writeDesktop('steward-inputs-receipt.json', JSON.stringify({ items: Object.fromEntries(DESKTOP_INPUTS.map((n) => [n, { copied: hoursAgo(1), ...(n.endsWith('.sqlite') ? { newest_request: hoursAgo(1) } : {}), ...changed[n] }])) }));
+for (const n of DESKTOP_INPUTS) writeDesktop(path.extname(n) ? n : `${n}/one.json`);
+writeReceipt();
 
 // watchdog-hourly reads the T3 server, its trace and agent-check, and calls the triage helper. Every scenario gets stand-ins for all of them,
 // so no run touches the real `t3`, the real trace or OpenRouter. A scenario changes a stand-in by setting the env var again.
