@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { runCommand as runIntentCommand } from "../agent_check/intent-check.ts";
-import { appendWorkflowRow, isRelayTarget, readThreadId, relayReplyProblem, sendToThread } from "./ask-owner.ts";
+import { appendWorkflowRow, isRelayTarget, readThreadId, sendToThread } from "./ask-owner.ts";
 import { trackGates } from "./stalled-items.ts";
 import { loadK8sStewards, stewardState } from "./k8s-stewards.ts";
 import type { K8sStewardSpec, StewardState } from "./k8s-stewards.ts";
@@ -1640,38 +1640,6 @@ async function readbackPass(found: Candidates, deliveries: DeliveryRecord[], unr
   }
 }
 
-// Settles each notice whose relay had not replied when ask-owner stopped waiting (its `relay-queued-timeout` row). The relay thread is local, and T3 keeps the reply on the run that made it, so this only reads
-// T3's own database. `relayed`: the notice arrived, and the row a prompt reply would have led to is written (`run-end-notified` for a run end, `relay-confirmed` for an ask, which already has its `ask-notified` row).
-// Any other reply is a real relay error: `notify-failed` at once. No reply 30 minutes after the send: `notify-failed`. Each settling row carries the nonce, so a notice is settled once.
-async function settleQueuedRelays(now: number, dbPath: string, sqliteBin: string): Promise<void> {
-  if (!fs.existsSync(LOG_PATH)) return;
-  const open = new Map<string, Record<string, unknown>>();
-  for (const row of readJsonlRows(LOG_PATH, PENDING_TAIL_BYTES)) {
-    if (row.stage !== "ask-owner" || typeof row.nonce !== "string") continue;
-    if (row.outcome === "relay-queued-timeout") open.set(row.nonce, row);
-    else open.delete(row.nonce);
-  }
-  for (const [nonce, row] of open) {
-    let problem = "no relay reply within 30 minutes";
-    let replied = false;
-    try {
-      const [reply] = await sqliteRows(sqliteBin, dbPath, `SELECT json_extract(payload_json,'$.output.status') AS status, json_extract(payload_json,'$.output.error') AS error FROM orchestration_v2_projection_runs WHERE thread_id = ${sqlQuote(String(row.relayThreadId))} AND json_extract(payload_json,'$.output.nonce') = ${sqlQuote(nonce)} LIMIT 1;`);
-      if (reply) {
-        replied = true;
-        problem = relayReplyProblem(reply);
-      }
-    } catch (err) {
-      problem = `the relay's reply could not be read: ${String((err as Error).message ?? err).split("\n")[0]}`;
-    }
-    const waitMs = now - Date.parse(String(row.sentAt));
-    if (!replied && waitMs < READBACK_WAIT_MS) continue;
-    const { workflow, run, stage, route, runOutcome } = row;
-    const about = runOutcome === undefined ? { ["ask"]: row["ask"] } : { runOutcome };
-    const outcome = problem ? "notify-failed" : runOutcome === undefined ? "relay-confirmed" : "run-end-notified";
-    appendWorkflowRow({ workflow, run, stage, outcome, ...about, route, nonce, waitMs, ...(problem ? { detail: problem.slice(0, 300) } : {}) });
-  }
-}
-
 // Notices cut to the cap, counted by sweepDeliveries at the end of the scan: the scan row's noticeCut. A send made after a scan row (the card and open-items notices) is counted in the next scan.
 let scanNoticeCuts = 0;
 // True from the start of scanCandidates until its sweep (see scanCandidates). A send made in that window is counted by that scan; one made after it counts its failure on its own log row.
@@ -1996,13 +1964,6 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
     }
   } catch (err) {
     crash("cannot read agent-check.jsonl", err);
-  }
-
-  // Before the failures below are read, so a notice that is now known to be lost is counted by this scan.
-  try {
-    await settleQueuedRelays(now, p.t3Db, p.sqliteBin);
-  } catch (err) {
-    crash("cannot settle the queued relay notices", err);
   }
 
   // 2. Failures the workflows logged themselves.

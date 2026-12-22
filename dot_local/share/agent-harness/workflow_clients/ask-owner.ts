@@ -5,10 +5,9 @@
 // On the agent host pod the Coordinator lives in another T3 environment, which `t3 thread send` cannot reach. When `agent-ops/coordinator-relay-thread-id` exists (two lines: the relay thread id, the
 // Coordinator's environment id) a notice for the Coordinator goes to that pod-local relay thread instead, and the relay agent forwards it with the t3-code MCP tool `t3_thread_send`. Rows say `route: relay|direct`.
 // A failed or skipped notice never changes a run's outcome and never blocks an ask: it is logged (`notify-failed`, `notify-skipped`) and the card says NOT NOTIFIED.
-// A relay that has not replied when the wait runs out may still deliver: that is logged `relay-queued-timeout`, and the watchdog settles it later (watchdog-scan.ts `settleQueuedRelays`).
 //
 // The log rows keep the schema every reader depends on: `utc`, `workflow`, `run`, `stage`, `outcome` (stewards.ts rowTime and the failure scan, test_vouch_workflow.py). The wrapper's own
-// rows use stage "ask-owner" and the outcomes ask-notified, ask-answered, notify-skipped, notify-failed, relay-queued-timeout and run-end-notified.
+// rows use stage "ask-owner" and the outcomes ask-notified, ask-answered, notify-skipped, notify-failed and run-end-notified.
 //
 // Written so tests/t3-workflows/ts_loader.js can load it: every export is `export function`, an async export returns a promise from a plain function, and this file imports no other
 // harness file. The things it needs from the workflow (T3, Effect, Schema and an async command runner such as intent-check.ts `runCommand`) are passed to `makeAskOwner`.
@@ -19,7 +18,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 export interface OwnerRunner {
-  (bin: string, args: string[], opts: { timeout: number; input?: string }): Promise<{ code: number | null; stdout: string; stderr: string; timedOut?: boolean }>;
+  (bin: string, args: string[], opts: { timeout: number; input?: string }): Promise<{ code: number | null; stdout: string; stderr: string }>;
 }
 export interface OwnerCtx {
   /** The run's name, written on every row. */
@@ -117,7 +116,7 @@ function suggestedThreadId(firstLine: string, threadId: string): string {
 const DIRECT_TIMEOUT_MS = 30_000;
 // The relay send waits for the relay agent's turn, and a send to a busy relay thread queues behind the turns before it: queue time counts against this.
 const RELAY_TIMEOUT_MS = 180_000;
-const RELAY_DETAIL_MAX = 240;
+const RELAY_DETAIL_MAX = 80;
 const RELAY_BODY_MARK = "----- BODY -----";
 // The reply the relay agent must return (`t3 thread send --output-schema`). Every key is required so strict-schema providers accept it.
 const RELAY_SCHEMA = JSON.stringify(
@@ -217,29 +216,13 @@ function relayReply(stdout: string): { status?: unknown; error?: unknown; nonce?
   return out && typeof out === "object" && !Array.isArray(out) ? out : null;
 }
 
-/** What the relay's structured reply says went wrong, or "" when it says `relayed`. The caller has matched the nonce. */
-export function relayReplyProblem(reply: { status?: unknown; error?: unknown }): string {
-  if (reply.status === "relayed") return "";
-  return `relay reply: ${firstLineOf(String(reply.error ?? ""), RELAY_DETAIL_MAX) || `status ${String(reply.status).slice(0, 20)}`}`;
-}
-
-/** A relay send whose wait ran out: the relay thread holds the message and may still forward it. Its run in that thread carries the reply with this nonce. */
-interface QueuedRelay {
-  nonce: string;
-  sentAt: string;
-  relayThreadId: string;
-}
-
-/** One relay send. Delivered only when the reply says `relayed` and echoes the nonce it was sent. No retry. `queued` is set only when the wait ran out. */
-async function sendViaRelay(run: OwnerRunner, relay: { relayThreadId: string; environmentId: string; coordinatorThreadId: string }, message: string): Promise<{ ok: boolean; detail: string; route: "relay"; queued?: QueuedRelay }> {
+/** One relay send. Delivered only when the reply says `relayed` and echoes the nonce it was sent. No retry. */
+async function sendViaRelay(run: OwnerRunner, relay: { relayThreadId: string; environmentId: string; coordinatorThreadId: string }, message: string): Promise<{ ok: boolean; detail: string; route: "relay" }> {
   const nonce = randomUUID();
-  const sentAt = new Date().toISOString();
   const schema = ensureRelaySchema();
   const args = ["thread", "send", "--wait", "--json", "--output-schema", schema, relay.relayThreadId, "-"];
   const res = await run(t3Bin(), args, { timeout: RELAY_TIMEOUT_MS, input: relayMessage(relay.environmentId, relay.coordinatorThreadId, nonce, message) });
-  const fail = (detail: string) => ({ ok: false, detail: detail.slice(0, 300), route: "relay" as const });
-  // Read before the exit code: t3 catches the timeout's kill and exits 130.
-  if (res.timedOut) return { ...fail(`no relay reply within ${RELAY_TIMEOUT_MS / 1000} s; the notice may still arrive`), queued: { nonce, sentAt, relayThreadId: relay.relayThreadId } };
+  const fail = (detail: string) => ({ ok: false, detail: detail.slice(0, 160), route: "relay" as const });
   if (res.code === null) return fail("could not run t3 (missing binary or timeout)");
   if (res.code !== 0) {
     const line = firstLineOf(res.stderr, RELAY_DETAIL_MAX) || firstLineOf(res.stdout, RELAY_DETAIL_MAX) || "(no output)";
@@ -250,8 +233,8 @@ async function sendViaRelay(run: OwnerRunner, relay: { relayThreadId: string; en
   if (reply === "no-output") return fail("relay reply: no output (relay thread missing the standing instruction?)");
   if (!reply) return fail("relay reply not JSON");
   if (reply.nonce !== nonce) return fail("relay nonce mismatch");
-  const problem = relayReplyProblem(reply);
-  return problem ? fail(problem) : { ok: true, detail: "", route: "relay" };
+  if (reply.status !== "relayed") return fail(`relay reply: ${firstLineOf(String(reply.error ?? ""), RELAY_DETAIL_MAX) || `status ${String(reply.status).slice(0, 20)}`}`);
+  return { ok: true, detail: "", route: "relay" };
 }
 
 /**
@@ -264,7 +247,7 @@ export function sendToThread(
   run: OwnerRunner,
   threadId: string,
   message: string,
-): Promise<{ ok: boolean; detail: string; route: "relay" | "direct"; threadIdUsed?: string; retriedFrom?: string; queued?: QueuedRelay }> {
+): Promise<{ ok: boolean; detail: string; route: "relay" | "direct"; threadIdUsed?: string; retriedFrom?: string }> {
   return (async () => {
     let route: "relay" | "direct" = "direct";
     try {
@@ -296,14 +279,9 @@ function retryFields(res: { route: "relay" | "direct"; threadIdUsed?: string; re
   return res.threadIdUsed ? { route: res.route, threadIdUsed: res.threadIdUsed, retriedFrom: res.retriedFrom } : { route: res.route };
 }
 
-/** The outcome and extra fields of a notice that got no receipt: `relay-queued-timeout` with what the later check needs, or `notify-failed`. */
-function lostNotice(res: { detail: string; queued?: QueuedRelay }): [string, Record<string, unknown>] {
-  return res.queued ? ["relay-queued-timeout", { detail: res.detail, ...res.queued }] : ["notify-failed", { detail: res.detail }];
-}
-
 /**
  * The run-end notice, as a plain promise with no T3 step in it: the body of `notifyRunEnd`'s journaled step, and the one a workflow's `onEnd` calls directly (T3 runs `onEnd` as its own reserved step,
- * outside the run's context, so `T3.step` cannot be called there). Writes the same rows either way (`run-end-notified`, `notify-failed`, `relay-queued-timeout`, `notify-skipped`, with `runOutcome`). Never throws or rejects.
+ * outside the run's context, so `T3.step` cannot be called there). Writes the same rows either way (`run-end-notified`, `notify-failed`, `notify-skipped`, with `runOutcome`). Never throws or rejects.
  */
 export function sendRunEndNotice(run: OwnerRunner, workflow: string, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string }): Promise<{ ok: boolean; route?: "relay" | "direct"; detail?: string }> {
   return (async () => {
@@ -315,10 +293,7 @@ export function sendRunEndNotice(run: OwnerRunner, workflow: string, ctx: OwnerC
     }
     const res = await sendToThread(run, ctx.threadId, runEndNoticeText(workflow, ctx.run, result));
     if (res.ok) row("run-end-notified", { runOutcome: result.outcome, threadId: ctx.threadId, threadIdSource: ctx.threadSource, ...retryFields(res) });
-    else {
-      const [outcome, extra] = lostNotice(res);
-      row(outcome, { ...extra, runOutcome: result.outcome, ...retryFields(res) });
-    }
+    else row("notify-failed", { detail: res.detail, runOutcome: result.outcome, ...retryFields(res) });
     return { ok: res.ok, route: res.route, ...(res.detail ? { detail: res.detail } : {}) };
   })();
 }
@@ -484,9 +459,8 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
             notified = res.ok;
             retried = retryFields(res);
             if (!res.ok) {
-              reason = res.queued ? res.detail : `the notice to the Coordinator thread failed (${res.detail})`;
-              const [outcome, extra] = lostNotice(res);
-              row(ctx, outcome, { ask: name, ...extra, ...retried });
+              reason = `the notice to the Coordinator thread failed (${res.detail})`;
+              row(ctx, "notify-failed", { ask: name, detail: res.detail, ...retried });
             }
           }
           row(ctx, "ask-notified", {
