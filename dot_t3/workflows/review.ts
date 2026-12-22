@@ -200,7 +200,7 @@ workflow("review", {
     return { outcome: waiting.length ? "incomplete" : "reviewed", summary: [
       "Review of " + item.head.slice(0, 9) + ": " + open.length + " findings to mark" + (serious ? ", " + serious + " serious" : "") + ".",
       ...(waiting.length ? ["Not finished: " + waiting.join(", ") + ". Run change review " + p.pr + " again."] : []),
-      "Read and mark them with change settle " + p.pr + ".",
+      ...(open.length ? ["Read and mark them with change settle " + p.pr + "."] : []),
     ].join(" ") };
   });
 }));

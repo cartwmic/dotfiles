@@ -25,7 +25,7 @@ if Path(sys.argv[0]).name == "land_backend.py":
     if fault == "projected":
         turn.update(activeAttemptId="attempt", providerModel=requested)
     elif fault != "missing-model":
-        turn.update(executedModel=requested + "-other" if fault == "wrong-model" else requested)
+        turn.update(executedModel=requested + {"wrong-model": "-other", "effort": "-xhigh"}.get(fault, ""))
     emit(turn)
 
 if Path(sys.argv[0]).name == "t3":

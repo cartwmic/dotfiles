@@ -833,6 +833,32 @@ assert.doesNotMatch(plain.agents[0].brief,/Hints/);
 assert(plain.trace.some(r=>r.stage==='hint'&&r.outcome==='refused'));
 """)
 
+    def test_a_review_counts_only_when_t3_shows_the_right_model_ran(self):
+        self.journey(r"""
+let fault='';
+says=()=>({fault});
+const refusedFor=async(kind,match)=>{
+ fault=kind;
+ const got=await review();
+ assert.equal(got.outcome,'incomplete',kind); assert.equal(got.record.rounds[0].reviewers.length,0,kind);
+ assert(got.trace.some(r=>r.outcome==='refused'&&match.test(r.reason)),JSON.stringify(got.trace));
+};
+await refusedFor('missing-model',new RegExp('Missing executedModel for '+first.name));
+// Only Gemini model names carry the effort.
+await refusedFor('effort',new RegExp('Another model ran for '+first.name));
+// The run names no model, but its provider turn does.
+fault='projected';
+const shown=await review();
+assert.equal(shown.outcome,'reviewed'); assert.equal(shown.record.rounds[0].reviewers[0].executedModel,first.model);
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+assert.match(second.model,/^gemini-/);
+fault='effort';
+const suffixed=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(suffixed.outcome,'reviewed');
+assert.equal(suffixed.record.rounds[0].reviewers[1].executedModel,second.model+'-xhigh');
+assert.match(suffixed.sends[0].body,/0 findings to mark/); assert.doesNotMatch(suffixed.sends[0].body,/mark them/);
+""")
+
     def test_a_cancelled_or_refused_review_says_so(self):
         self.journey(r"""
 const payload={project:'p',projectPath,repo,pr:7,change_id:'stop-1',notifyThreadId:'lead-thread'};
