@@ -1,6 +1,6 @@
 # mistakes-report
 
-One script, run weekly by the coordinator's Retro lead keeper (schedule `mistakes-weekly`; since 2026-11-16 there is no systemd timer), that publishes one page on shartifacts with two tables of repeated mistakes. No new service, no join to T3. The design is the "smallest first step" in the agent-traces audit (shartifacts page 05b4024e55201cca4768a408, section 5; insights 1 and 2).
+One script, run weekly by the coordinator's Retro lead keeper (schedule `mistakes-weekly`; since 2026-11-16 there is no systemd timer), that publishes one page on shartifacts: how the development process did, then the mistakes that repeat. No new service, no join to T3. The design is the "smallest first step" in the agent-traces audit (shartifacts page 05b4024e55201cca4768a408, section 5; insights 1 and 2).
 
 Personal profile, Linux only (`docs/profiles.md`). Nothing is read on the work Mac.
 
@@ -10,9 +10,32 @@ Personal profile, Linux only (`docs/profiles.md`). Nothing is read on the work M
 |---|---|---|
 | reads | `~/.local/share/agent-traces/emitted/review/*/findings.jsonl` | The review log. Contract: `~/.local/share/agent-harness/findings-contract.md`. Blocking findings (`effective: blocking`) and `escape` events. |
 | reads | `~/.claude/projects/**/*.jsonl` | Claude Code session files. Failed `tool_result` blocks (`is_error`). |
+| reads | `~/.local/state/` (`--logs-root`): `coordinator/actions.jsonl`, `agent-harness/guard.jsonl`, `agent-ops/agent-check.jsonl`, `agent-ops/agent-check-utility.jsonl`, `public-text-check/log.jsonl` | For "How the process did", below. Merges and refusals go through `agent-harness/workflow_clients/fleet_sources.py`, the reader `fleet-view` and `coordinator-digest` use. |
 | calls | `claude -p --model claude-haiku-5-5` | Headless, no hooks, no tools, no session saved. One call per 20 items. |
 | writes | `~/.local/state/mistakes-report/` | State, below. |
 | publishes | `https://shartifacts.internal.cartwmic.com` | One html page, created once, updated in place (POST, then GET and PUT with `base_version`; a 409 is retried up to 3 times). |
+
+## How the process did
+
+The first section (`process_week.py`). No model: it counts log rows for the 7 days up to the run beside the 7 days before.
+
+| Number | Meaning |
+|---|---|
+| PRs merged | `land` results `merged`, and owner overrides that merged. Each PR once, at its first merge. Merges made any other way are not in this log. |
+| Review rounds per merged PR | Median. A round is one `land` run in which a reviewer wrote a new review of the PR, or one round for it in the review log, up to the merge. `land` does not write to the review log. |
+| Time to merge | Median. From the start of the first `land` run on the PR to its merge. When the PR was opened is not in these logs. |
+| Tries at landing that were refused | Final `land` refusals, in total and by the stage that refused. |
+| Escaped bugs | `escape` records in the review log, by the time they were written. They are written by hand, so when none was written in the last 4 weeks the page says "not measured" and since when, not 0. |
+| Guardrail table | One row per rule in `guard.jsonl`, per check in `agent-check.jsonl`, plus `public-text-check`, `land-flagger` (the small model inside `land`) and `utility-sample`. Refusals are `refuse` and `deny` rows; for the small models `CATCHES` names the answers that count. A small-model refusal written to both logs counts once. |
+| How many were right | The latest weekly sample (`agent-check utility-sample`) of the last 4 weeks; for `land-flagger`, the flags a reviewer confirmed as new. |
+| Logged ways past it | `override` rows in `guard.jsonl`, `skipped` rows of `public-text-check`. A rule that writes no such row shows "not measured". |
+| Cost | `cost_usd` in the logs. The reply checks (`stop`) are sent together and the log puts the cost on the first, so they share one figure. |
+
+A number a log cannot give is never 0: the page says "not measured" and why (the log is missing, starts later or stopped earlier). Missing logs are named at the top of the section, with a count of lines that could not be read at its end. An empty week inside a log that goes on is a real 0.
+
+**Removal proposals.** The owner decides; nothing is removed by code. A guardrail is proposed when its log covers 4 weeks and it caught nothing in them, or when at least 20 of its refusals were sampled and fewer than half were right. `land-flagger` is proposed under the rule in `agent-harness/change/CONTRACT.md`: fewer than 3 new findings in 50 PRs. Checks that are switched off are not proposed.
+
+Only counts, rule names, dates and file names reach the page: no reason, command or message text. A new rule needs no change here: it appears under its raw name until `WHAT` in `process_week.py` says what it stops.
 
 ## Table 1 and 2: mistake classes
 
@@ -20,7 +43,7 @@ Personal profile, Linux only (`docs/profiles.md`). Nothing is read on the work M
 
 The model sees, per item: kind (finding or escape), item, text (1500 characters), obligation or `found_by` (300). It answers `{"<number>": "<class id>"}`. A reply with a missing number, a number outside the batch or an id outside the list is asked for again once; if items still have no class the run fails, publishes nothing and keeps the answers it has.
 
-Counted: blocking findings by their log time, this week against last; escapes the same, plus "all records" (every escape in the log). Two examples per class: the newest.
+Counted: blocking findings by their log time, this week against last; escapes the same, plus "all records" (every escape in the log). When the review log is missing, or does not cover a week, the totals say "not measured". Two examples per class: the newest.
 
 ## Table 3: failed tool calls
 
@@ -36,8 +59,8 @@ This week is the 7 days up to the run; last week the 7 days before. After each r
 |---|---|
 | `page-id` | The shartifacts page id. Delete it to publish a new page. |
 | `classifications.json` | `{"classes_hash", "labels": {"<item>\|<finding id>": "<class id>"}}`. Escape keys are `<folder>\|escape\|<sha1 of item, head, text>`. |
-| `snapshots/YYYY-MM-DD.json` | `{start, end, classes_hash, findings: {class: n}, escapes: {class: n}, tool_errors: [[tool, key, n]], command_exits}` for the week ending at the run. |
-| `runs.jsonl` | One line per run: run id, UTC time, duration, items classified, calls, tokens, list-price cost, counts, page id and version, where last week came from. |
+| `snapshots/YYYY-MM-DD.json` | `{start, end, classes_hash, findings: {class: n}, escapes: {class: n}, tool_errors: [[tool, key, n]], command_exits, review_gap}` for the week ending at the run. |
+| `runs.jsonl` | One line per run: run id, UTC time, duration, items classified, calls, tokens, list-price cost, counts, page id and version, where last week came from, `logs_missing` and `removal_proposals`. |
 | `page.html` | The last page built. |
 
 ## Run it

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""mistakes-report: one weekly page on shartifacts with two tables of repeated mistakes. Contract and state files: README.md.
+"""mistakes-report: one weekly page on shartifacts: how the development process did, and the mistakes that repeat. Contract and state files: README.md.
 
+First section: review rounds, refusals, time to merge, and what each guardrail caught and cost (process_week.py). No model.
 Table A: blocking review findings and escapes (defects that got past review), each given one class by a small model.
 Table B: failed tool calls in the Claude Code session files, counted by tool and the first line of the error. No model.
 Standard library only. The model call and the page host are arguments, so the tests replace both.
@@ -25,6 +26,10 @@ from html import escape
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))         # the command runs `python3 -I`, which leaves the script's own folder out
+import process_week  # noqa: E402
+
 WEEK = timedelta(days=7)
 CALL_SECONDS = 600    # one model call
 BATCH = 20            # findings per model call
@@ -46,17 +51,20 @@ def stamp(dt):
 # ---------- reading ----------
 
 def read_review_log(review_dir):
-    """Blocking findings and escapes from <review_dir>/*/findings.jsonl -> list of items, each with a stable cache key."""
-    items, seen = [], set()
-    for path in sorted(glob.glob(os.path.join(review_dir, "*", "findings.jsonl"))):
+    """<review_dir>/*/findings.jsonl -> (blocking findings and escapes, each with a stable cache key; the log's rounds and escapes with its coverage)."""
+    items, seen, rows, bad = [], set(), [], 0
+    paths = sorted(glob.glob(os.path.join(review_dir, "*", "findings.jsonl")))
+    for path in paths:
         folder = os.path.basename(os.path.dirname(path))
         with open(path, errors="replace") as fh:
             for line in fh:
                 try:
                     r = json.loads(line)
-                except ValueError:
+                    kind = r.get("event")
+                    rows.append((utc(r["at"]), kind, r.get("item") or folder, r.get("round")))
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    bad += 1
                     continue
-                kind = r.get("event")
                 if kind == "finding" and r.get("effective") == "blocking":
                     key = "%s|%s" % (folder, r["id"])
                     item = {"kind": "finding", "item": folder, "round": r.get("round"), "text": r.get("text") or "",
@@ -68,12 +76,13 @@ def read_review_log(review_dir):
                             "detail": "found by: " + (r.get("found_by") or "")}
                 else:
                     continue
-                if key in seen or not r.get("at"):
+                if key in seen:
                     continue
                 seen.add(key)
                 item.update(key=key, at=utc(r["at"]))
                 items.append(item)
-    return items
+    source = process_week.REVIEW
+    return items, process_week.Log(source, bad=bad, rows=rows) if paths else process_week.Log(source, "is missing on this machine")
 
 
 def first_line(content):
@@ -290,9 +299,12 @@ CSS = """
 --font-code:"JetBrains Mono",ui-monospace,SFMono-Regular,Consolas,monospace;font-family:var(--font-body);color:var(--ink);background:var(--canvas)}
 *{box-sizing:border-box}
 body{margin:0;font:16px/1.55 var(--font-body);color:var(--ink);background:var(--canvas)}
-h1,h2{font-family:var(--font-display);font-weight:400;letter-spacing:-.02em}
+h1,h2,h3{font-family:var(--font-display);font-weight:400;letter-spacing:-.02em}
 h1{font-size:clamp(30px,5vw,52px);line-height:1.05;margin:.2em 0}
 h2{font-size:clamp(24px,3.5vw,34px);line-height:1.1;margin:0 0 .4em}
+h3{font-size:22px;margin:1em 0 .3em}
+section>*+h2{margin-top:1.2em}
+summary{cursor:pointer;color:var(--body)}
 p,li{color:var(--body)}
 code{font-family:var(--font-code);font-size:13px;background:var(--surface-soft);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
 .page{max-width:1100px;margin:auto;padding:48px 16px}
@@ -321,6 +333,7 @@ def render_page(m):
     out.append('<section><p class="eyebrow">Weekly report · made %s UTC</p><h1>%s</h1>' % (m["generated"], h(TITLE)))
     out.append("<p><strong>This week:</strong> %s (UTC). <strong>Last week:</strong> %s. %s</p></section>"
                % (fmt_range(*m["this"]), fmt_range(*m["last"]), h(m["last_source"])))
+    out.append(process_week.render(m["process"]))
     out.append('<section><div class="card"><h2>How to read this</h2><ul>'
                "<li>Your agents keep making some mistakes more than once. This page counts them so you can fix the biggest one at its root (a check or a test) instead of patching each case.</li>"
                "<li><strong>Tables 1 and 2</strong> use the review log. A <em>blocking finding</em> is a reviewer saying a change must not merge as it is. An <em>escape</em> is a defect found after review passed it. "
@@ -333,23 +346,25 @@ def render_page(m):
     def exs(lst):
         return "".join('<p class="ex small"><code>%s</code> round %s: “%s”</p>' % (h(e["item"]), h(str(e["round"])), h(e["quote"])) for e in lst) or "<span class=\"small\">none</span>"
 
-    out.append('<section><h2>1. Blocking review findings, by kind</h2><div class="wrap"><table><tr><th>Kind</th><th>This week</th><th>Last week</th><th>Two examples</th></tr>')
+    def total(table, week):
+        return "not measured (%s)" % h(m["review_gap"][week]) if m["review_gap"][week] else "%d" % sum(c[week] for c in m[table].values())
+
+    out.append('<section><h2>1. Blocking review findings, by kind</h2><p class="small">From the review log. Reviews that run inside <code>land</code> are not in that log.</p><div class="wrap"><table><tr><th>Kind</th><th>This week</th><th>Last week</th><th>Two examples</th></tr>')
     rows = sorted(m["findings"].items(), key=lambda kv: (-(kv[1]["this"] + kv[1]["last"]), kv[0]))
     for cid, c in rows:
         if c["this"] + c["last"] == 0:
             continue
         out.append('<tr><td><strong>%s</strong></td><td class="n">%d</td><td class="n">%d</td><td>%s</td></tr>'
                    % (h(names[cid]["name"]), c["this"], c["last"], exs(m["examples"]["finding"].get(cid, []))))
-    out.append("</table></div><p class=\"small\">%d blocking findings this week, %d last week.</p></section>"
-               % (sum(c["this"] for c in m["findings"].values()), sum(c["last"] for c in m["findings"].values())))
+    out.append('</table></div><p class="small">Blocking findings this week: %s. Last week: %s.</p></section>' % (total("findings", "this"), total("findings", "last")))
 
     out.append('<section><h2>2. Escapes: defects found after review passed the change</h2><div class="wrap"><table>'
                "<tr><th>Kind</th><th>This week</th><th>Last week</th><th>All records</th><th>Two latest examples</th></tr>")
-    total = sum(c["all"] for c in m["escapes"].values())
+    records = sum(c["all"] for c in m["escapes"].values())
     for cid, c in sorted(m["escapes"].items(), key=lambda kv: (-kv[1]["all"], kv[0])):
         out.append('<tr><td><strong>%s</strong></td><td class="n">%d</td><td class="n">%d</td><td class="n">%d of %d</td><td>%s</td></tr>'
-                   % (h(names[cid]["name"]), c["this"], c["last"], c["all"], total, exs(m["examples"]["escape"].get(cid, []))))
-    out.append('</table></div><p class="small">“All records” counts every escape in the review log, not only these two weeks.</p></section>')
+                   % (h(names[cid]["name"]), c["this"], c["last"], c["all"], records, exs(m["examples"]["escape"].get(cid, []))))
+    out.append('</table></div><p class="small">“All records” counts every escape in the review log, not only these two weeks. Escapes this week: %s. Last week: %s.</p></section>' % (total("escapes", "this"), total("escapes", "last")))
 
     out.append('<section><h2>3. Tool calls that fail the same way</h2><div class="wrap"><table>'
                "<tr><th>Tool</th><th>First line of the error</th><th>This week</th><th>Last week</th></tr>")
@@ -441,7 +456,8 @@ def run(a, model_fn=None, now=None):
     chash = classes_hash(config)
     wins = windows(now)
 
-    items = [it for it in read_review_log(a.review_dir) if it["kind"] == "escape" or it["at"] >= wins["last"][0]]
+    items, review = read_review_log(a.review_dir)
+    items = [it for it in items if it["kind"] == "escape" or it["at"] >= wins["last"][0]]
     cache_path = os.path.join(a.state_dir, "classifications.json")
     cache = read_json(cache_path, {})
     labels = cache.get("labels", {}) if cache.get("classes_hash") == chash else {}
@@ -465,6 +481,9 @@ def run(a, model_fn=None, now=None):
         last_findings = {c: v["last"] for c, v in class_counts(items, labels, "finding", {"last": wins["last"]}).items()}
         last_escapes = {c: v["last"] for c, v in class_counts(items, labels, "escape", {"last": wins["last"]}).items()}
 
+    review_gap = {"this": review.gap(wins["this"]), "last": snap[1].get("review_gap", review.gap(wins["last"])) if snap else review.gap(wins["last"])}
+    process = process_week.build(*process_week.read_process(a.logs_root), review, wins, now)
+
     findings = class_counts(items, labels, "finding", {"this": wins["this"]})
     escapes = class_counts(items, labels, "escape", {"this": wins["this"]})
     for table, last in ((findings, last_findings), (escapes, last_escapes)):
@@ -478,7 +497,7 @@ def run(a, model_fn=None, now=None):
              "examples": {"finding": examples(items, labels, "finding", {"t": wins["this"], "l": wins["last"]}),
                           "escape": examples(items, labels, "escape", {})},
              "tools": tool_rows(this_rows, last_rows, failures), "exits": {"this": this_exits, "last": last_exits}, "partial_logs": partial,
-             "usage": usage, "cached": cached, "stats": stats}
+             "usage": usage, "cached": cached, "stats": stats, "review_gap": review_gap, "process": process}
     html = render_page(model)
     Path(a.state_dir).mkdir(parents=True, exist_ok=True)
     Path(a.state_dir, "page.html").write_text(html)
@@ -488,14 +507,15 @@ def run(a, model_fn=None, now=None):
         result.update(page_id=aid, url="%s/view/%s" % (a.shartifacts, aid), version_before=before, version_after=after, created=created)
     snapshot = {"start": stamp(wins["this"][0]), "end": stamp(now), "classes_hash": chash, "findings": {c: v["this"] for c, v in findings.items()},
                 "escapes": {c: v["this"] for c, v in escapes.items()}, "tool_errors": [[t, e, n] for (t, e), n in sorted(this_rows.items())],
-                "command_exits": this_exits}
+                "command_exits": this_exits, "review_gap": review_gap["this"]}
     if not a.no_publish:                       # a preview must not replace the snapshot of a published run
         write_json(os.path.join(a.state_dir, "snapshots", now.strftime("%Y-%m-%d") + ".json"), snapshot)
     record = {"run_id": model["run_id"], "at": stamp(now), "duration_s": round(time.monotonic() - started, 1), "published": not a.no_publish,
               "page_id": result.get("page_id"), "version": result.get("version_after"), "classified": usage["classified"], "calls": usage["calls"],
               "input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"], "cost_usd": round(usage["cost_usd"], 6),
               "blocking_this_week": sum(v["this"] for v in findings.values()), "escapes_all": sum(v["all"] for v in escapes.values()),
-              "tool_results": stats["results"], "tool_failed": stats["failed"], "last_week_from": "snapshot" if snap else "logs"}
+              "tool_results": stats["results"], "tool_failed": stats["failed"], "last_week_from": "snapshot" if snap else "logs",
+              "logs_missing": process["missing"], "removal_proposals": [n for n, _ in process["proposed"]]}
     with open(os.path.join(a.state_dir, "runs.jsonl"), "a") as fh:
         fh.write(json.dumps(record) + "\n")
     result["record"] = record
@@ -508,6 +528,7 @@ def parser():
     p = argparse.ArgumentParser(description="Publish the weekly repeated-mistakes page (README.md).")
     p.add_argument("--review-dir", default=os.path.join(traces, "emitted", "review"))
     p.add_argument("--sessions-dir", default=os.path.expanduser("~/.claude/projects"))
+    p.add_argument("--logs-root", default=state, help="the folder that holds coordinator/, agent-harness/, agent-ops/ and public-text-check/")
     p.add_argument("--state-dir", default=os.path.join(state, "mistakes-report"))
     p.add_argument("--classes", default=str(HERE / "classes.json"))
     p.add_argument("--shartifacts", default=os.environ.get("SHARTIFACTS_URL") or "https://shartifacts.internal.cartwmic.com")

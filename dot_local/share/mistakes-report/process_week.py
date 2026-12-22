@@ -1,0 +1,426 @@
+"""How the development process did: one section of the weekly page, counted from local logs. No model call.
+
+read_process() reads the logs, build() counts them (pure), render() writes the html (pure). README.md, "How the process did", has the definitions.
+Two rules hold everywhere here. A number a log cannot give is a gap (a sentence saying why), never 0. Only counts, rule names and dates leave this file:
+no reason, command or message text from a log is kept.
+"""
+import json
+import sys
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from html import escape
+from pathlib import Path
+from statistics import median
+
+READER_DIR = Path(__file__).resolve().parent.parent / "agent-harness/workflow_clients"   # fleet_sources.py: the shared reader of land's results
+
+QUIET = timedelta(days=28)    # a guardrail with no catch for this long is proposed for removal
+MIN_SAMPLE = 20               # fewer graded refusals than this say nothing
+FLAGGER, FLAGGER_PRS, FLAGGER_NEW = "land-flagger", 50, 3     # land's own rule (agent-harness change/CONTRACT.md): off if under 3 new findings in 50 PRs
+PUBLIC, GRADER = "public-text-check", "utility-sample"
+TOP = 12                      # code guardrails shown before the folded list
+
+# key: (file under the state folder, its plain name, what it measures)
+LOGS = {"land": ("coordinator/actions.jsonl", "the landing log", "what land merged and refused"),
+        "guard": ("agent-harness/guard.jsonl", "the refusal log", "refusals by code guardrails"),
+        "models": ("agent-ops/agent-check.jsonl", "the small-model log", "small-model checks and their cost"),
+        "samples": ("agent-ops/agent-check-utility.jsonl", "the weekly sample log", "which refusals were right"),
+        "public": ("public-text-check/log.jsonl", "the public-text log", "checks of public text")}
+REVIEW = ("agent-traces/emitted/review", "the review log", "review findings and escaped bugs")
+
+STAGES = {"load": "before review: the PR or its description was not ready", "review": "during review: a reviewer failed it or did not finish",
+          "adjudication": "after review: a finding was upheld and must be fixed", "compose": "while testing it together with the latest main",
+          "merge": "at the merge itself"}
+# What each guardrail stops. A rule that is not here still gets its row, under its raw name.
+WHAT = {
+    "apply": "installing dotfiles that were never tested", "bad-ref": "a PR record for something that is not a PR", "comment-sync": "writing to a page or item with unread comments",
+    "credential": "printing files that hold passwords or keys", "disposition-class-left": "marking a finding fixed while the same defect remains elsewhere",
+    "docker": "running containers on the desktop instead of the cluster", "gh-surface-missing": "GitHub commands when the safety wrapper is missing",
+    "head-runs": "a PR whose latest commit has failing or missing checks", "heavy": "heavy test and build jobs outside the queue",
+    "heredoc": "shell text that would run commands by accident", "home_search": "slow searches of the whole home folder",
+    "intent-file-missing": "a review with no readable statement of what was asked", "issue_body": "issues with an unchecked description",
+    "key-malformed": "a PR with a badly written work-item line", "key-missing": "a PR with no work item", "kube": "commands aimed at the wrong cluster",
+    "live_git": "git changes in a checkout that is in use", "merge": "merging without the required checks", "no-body": "checking a PR description that was not given",
+    "no-intent-source": "a review with no record of what was asked", "none-refused": "a PR that claims it needs no work item", "op-shim": "password-manager calls from an agent's shell",
+    "placeholder-author": "pushing commits with a blank or made-up author", "plane-key": "a PR whose work item cannot be found", "plane-page-deny": "publishing pages in the wrong place",
+    "poll": "waiting in a sleep loop", "pr_body": "a PR with an unchecked description", "public_comment": "public comments that were not checked",
+    "raw-claim": "a PR description with an unfilled placeholder", "raw_merge": "merging around land", "rollout": "restarting the agents' own host",
+    "shartifact-vouch": "publishing a sign-off page nobody checked", "stash": "git stash, which can take another session's work", "status_write": "faking a passing check",
+    "shartifact_switch": "old sharing commands that were replaced", "profile-unknown": "a PR check on a machine whose settings are not installed",
+    "ledger-flag-unsupported": "a review option this machine does not support", "import-unsupported": "a PR-record option this machine does not support",
+    "log-unwritable": "a report that could not be saved", "usage": "helper commands called with wrong arguments",
+    "unverified-assertion": "replies that claim something works with no evidence", "quantitative-show-work": "numbers given with no source or arithmetic",
+    "unlinked-report": "reports that do not link what they mention", "unvouched-artifact": "sharing a page nobody checked",
+    "intent-preservation": "changes that drop something the owner asked for", "churn-judge": "review going in circles", "watchdog-triage": "rates how urgent an alert is",
+    "quiet-judge": "sorts silent threads into done, waiting or stuck; it refuses nothing", "pragmatism": "changes bigger than the request needs",
+    PUBLIC: "private names, paths or secrets in public text", FLAGGER: "points reviewers at changes that may break the request", GRADER: "grades a sample of refusals as right or wrong; it refuses nothing"}
+
+# agent-check.jsonl: which outcomes of each action are a catch. An action that only sorts has none. Actions that are upkeep, not checks, are left out.
+CATCHES = {"stop": {"refused"}, "intent": {"refused"}, "churn": {"churn"}, "triage": {"warn", "critical"}, "pragmatism": {"reassess"}, "quiet": None}
+UPKEEP = {"mode", "bench", "prepare-rollback", "eval-bridge"}
+
+
+# ---------- reading ----------
+
+@dataclass
+class Log:
+    """The rows one log gives, as small tuples (time, ...), and what is needed to say whether a week was measured."""
+    source: tuple          # a LOGS entry, or REVIEW
+    problem: str = ""
+    bad: int = 0
+    rows: list = field(default_factory=list)
+
+    def __post_init__(self):
+        self.name = self.source[1]
+        self.first = min((r[0] for r in self.rows), default=None)
+        self.last = max((r[0] for r in self.rows), default=None)
+
+    def gap(self, w):
+        """Why this log cannot say anything about the window, or ""."""
+        if self.problem:
+            return "%s %s" % (self.name, self.problem)
+        if self.first is None:
+            return "%s has no rows for this" % self.name
+        if self.first >= w[1]:
+            return "%s starts on %s" % (self.name, day(self.first))
+        if self.last < w[0]:
+            return "nothing was written to %s after %s" % (self.name, day(self.last))
+        return ""
+
+    def within(self, w):
+        return [r for r in self.rows if w[0] <= r[0] < w[1]]
+
+
+def day(t):
+    return "%d %s" % (t.day, t.strftime("%b"))
+
+
+def when(text):
+    t = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+
+
+def parse_rows(lines, pick):
+    """pick(row) -> a tuple that starts with a time, or None for a row that is not wanted. -> (tuples, lines that could not be read)."""
+    rows, bad = [], 0
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            got = pick(json.loads(line))
+        except (ValueError, TypeError, KeyError, AttributeError):
+            bad += 1
+            continue
+        if got:
+            rows.append(got)
+    return rows, bad
+
+
+def read_log(root, key, pick):
+    source = LOGS[key]
+    try:
+        with open(Path(root) / source[0], errors="replace") as fh:
+            rows, bad = parse_rows(fh, pick)
+    except FileNotFoundError:
+        return Log(source, "is missing on this machine")
+    except OSError as e:
+        return Log(source, "cannot be read (%s)" % type(e).__name__)
+    return Log(source, bad=bad, rows=rows)
+
+
+def pick_guard(r):
+    if r["action"] == "error":          # the guardrail itself broke: not a refusal
+        return None
+    return when(r["ts"]), str(r["rule"]).split(":")[0], r["action"], r.get("tool") == "agent-check"
+
+
+def pick_model(r):
+    if r["action"] in UPKEEP or r.get("rule") == "all":
+        return None
+    return when(r["utc"]), r.get("rule") or r["action"], r["action"], r["outcome"], float(r.get("cost_usd") or 0), r.get("mode") == "off"
+
+
+def pick_sample(r):
+    return when(r["ts"]), r["rule"], int(r["sampled"]), r["upheld_rate"], float(r.get("cost_usd") or 0)
+
+
+def pick_public(r):
+    return when(r["utc"]), r["outcome"]
+
+
+def pick_land(r):
+    """The rows the shared reader leaves out: when each try began, which tries wrote a new review, and the flagger. The results come from the shared reader."""
+    if r.get("action") not in ("land", "flag-ruling"):
+        return None
+    t = when(r["ts"])
+    return (t, "%s/%s" % (r.get("action"), r.get("stage")), r.get("outcome"), str(r.get("run")), str(r.get("repo")), tuple(r.get("prs") or ()), r.get("pr"),
+            t - timedelta(milliseconds=r.get("duration_ms") or 0), float(r.get("cost_usd") or 0), r.get("id"))
+
+
+def read_results(root):
+    """land's merges and refusals through the shared reader (fleet_sources.py). -> (results, problem)."""
+    if str(READER_DIR) not in sys.path:
+        sys.path.append(str(READER_DIR))
+    try:
+        import fleet_sources
+    except ImportError:
+        return {"merged": [], "refused": []}, "cannot be read: the shared reader fleet_sources.py is not installed"
+    try:
+        lines = (Path(root) / LOGS["land"][0]).read_text(errors="replace").split("\n")
+    except OSError:
+        return {"merged": [], "refused": []}, ""        # read_log says why
+    return fleet_sources.parse_actions_lines(lines), ""
+
+
+def read_process(root):
+    results, problem = read_results(root)
+    logs = {"land": read_log(root, "land", pick_land), "guard": read_log(root, "guard", pick_guard), "models": read_log(root, "models", pick_model),
+            "samples": read_log(root, "samples", pick_sample), "public": read_log(root, "public", pick_public)}
+    if problem and not logs["land"].problem:
+        logs["land"] = Log(LOGS["land"], problem)
+    return logs, results
+
+
+# ---------- counting (pure) ----------
+
+def cell(value=None, gap="", note=""):
+    return {"value": value, "gap": gap, "note": note}
+
+
+def merged_prs(results):
+    """{(repo, pr): time of its first merge}. An owner override that merged counts as a merge."""
+    out = {}
+    for rec in sorted(results["merged"], key=lambda r: r["dt"]):
+        for pr in rec["prs"]:
+            out.setdefault((rec["repo"], pr), rec["dt"])
+    return out
+
+
+def median_cell(merged, values, w, unit):
+    """The median over the PRs merged in the window that have a value."""
+    prs = [k for k, t in merged.items() if w[0] <= t < w[1]]
+    known = [values[k] for k in prs if k in values]
+    if not prs:
+        return cell("no PR merged")
+    if not known:
+        return cell(gap="the logs do not have it for any of the %d merged PRs" % len(prs))
+    return cell(unit(median(known)), note="" if len(known) == len(prs) else "%d of %d PRs; the logs do not have the others" % (len(known), len(prs)))
+
+
+def fmt_minutes(minutes):
+    minutes = round(minutes)
+    return "%d min" % minutes if minutes < 60 else "%d h %d min" % divmod(minutes, 60)
+
+
+def changes(land, results, review, wins):
+    """The rows about changes: merges, rounds, time to merge, refusals by stage, escaped bugs. -> [(label, definition, {week: cell})]."""
+    merged = merged_prs(results)
+    started, tries = {}, {}
+    for t, kind, outcome, run, repo, prs, pr, begin, _cost, _id in land.rows:
+        for p in prs:
+            started[repo, p] = min(begin, started.get((repo, p), begin))
+        if kind == "land/review" and outcome == "written" and t <= merged.get((repo, pr), t):
+            tries.setdefault((repo, pr), set()).add(run)
+    for t, kind, item, round_ in review.rows:
+        for repo, pr in merged:
+            if kind == "round" and item == "%s#%s" % (repo.rsplit("/", 1)[-1], pr) and t <= merged[repo, pr]:
+                tries.setdefault((repo, pr), set()).add("log round %s" % round_)
+    rounds = {k: len(v) for k, v in tries.items()}
+    minutes = {k: (t - started[k]).total_seconds() / 60 for k, t in merged.items() if k in started}
+    stages = {name: Counter(r["failed_stage"] or "stage not logged" for r in results["refused"] if w[0] <= r["dt"] < w[1]) for name, w in wins.items()}
+
+    def by_week(count):
+        out = {}
+        for name, w in wins.items():
+            gap = land.gap(w)
+            out[name] = cell(gap=gap) if gap else count(name, w)
+            if not gap and land.first > w[0]:
+                out[name]["note"] = "; ".join(x for x in ("since %s, when this log starts" % day(land.first), out[name]["note"]) if x)
+        return out
+
+    rows = [("PRs merged", "by land, or by the owner's override", by_week(lambda n, w: cell(sum(w[0] <= t < w[1] for t in merged.values())))),
+            ("Review rounds per merged PR", "median; a round is one try at landing in which a reviewer wrote a new review, or one round in the review log",
+             by_week(lambda n, w: median_cell(merged, rounds, w, "{:g}".format))),
+            ("Time to merge", "median; from the start of the first try at landing the PR to its merge. How long the PR was open before that is not in these logs",
+             by_week(lambda n, w: median_cell(merged, minutes, w, fmt_minutes))),
+            ("Tries at landing that were refused", "one PR can be refused several times", by_week(lambda n, w: cell(sum(stages[n].values()))))]
+    for stage in sorted(set().union(*stages.values()), key=lambda s: (-stages["this"][s], -stages["last"][s], s)):
+        rows.append(("— " + stage, STAGES.get(stage, ""), by_week(lambda n, w, s=stage: cell(stages[n][s]))))
+    return rows + [("Escaped bugs", "defects found after a change passed review, each written into the review log by hand", escapes(review, wins))]
+
+
+def escapes(review, wins):
+    """Escapes are written by hand, so a long silence means nobody records them, not that there are none."""
+    times = [t for t, kind, _, _ in review.rows if kind == "escape"]
+    silent = "" if any(t >= wins["this"][1] - QUIET for t in times) else "nobody has recorded one %s" % ("since " + day(max(times)) if times else "in the review log")
+    out = {}
+    for name, w in wins.items():
+        gap = review.gap(w) or silent
+        out[name] = cell(gap=gap) if gap else cell(sum(w[0] <= t < w[1] for t in times))
+    return out
+
+
+def guardrails(logs, results, wins, now):
+    """One row per guardrail and small model that any log names."""
+    guard, models, public, land = logs["guard"], logs["models"], logs["public"], logs["land"]
+    quiet = (now - QUIET, now + timedelta(seconds=1))
+    out = []
+
+    def add(name, log, catches, small, sorts="", **extra):
+        """catches: the times it refused or flagged. sorts: for one that never refuses, what it does instead."""
+        first = extra.pop("first")
+        caught = {}
+        for week, w in wins.items():
+            why = log.gap(w) or ("" if first < w[1] else "no record before %s" % day(first))
+            caught[week] = cell(gap=why) if why else cell(sorts or sum(w[0] <= t < w[1] for t in catches))
+        covered = not log.gap(wins["this"]) and max(first, log.first) <= quiet[0]
+        out.append({"name": name, "what": WHAT.get(name, ""), "small": small, "caught": caught, "covered": covered,
+                    "catches": sum(quiet[0] <= t < quiet[1] for t in catches), "sorts": bool(sorts), "off": False, "right": "", "bypassed": None, "cost": None, **extra})
+
+    stop_cost = sum(r[4] for r in models.within(wins["this"]) if r[2] == "stop")
+    by_rule = {}
+    for r in models.rows:
+        by_rule.setdefault(r[1], []).append(r)
+    for name, rows in by_rule.items():
+        action = rows[-1][2]
+        wanted = CATCHES.get(action, {"refused"})
+        cost = models.gap(wins["this"]) and "not measured" or (
+            "$%.2f shared by all the reply checks" % stop_cost if action == "stop" else "$%.2f" % sum(r[4] for r in rows if wins["this"][0] <= r[0] < wins["this"][1]))
+        add(name, models, [r[0] for r in rows if wanted and r[3] in wanted], True, sorts="" if wanted else "it sorts, it does not refuse",
+            first=min(r[0] for r in rows), off=max(rows, key=lambda r: r[0])[5], cost=cost)
+
+    by_rule = {}
+    for r in guard.rows:
+        if not (r[3] and r[1] in {x["name"] for x in out}):          # agent-check writes its refusals to both logs: count them once
+            by_rule.setdefault(r[1], []).append(r)
+    for name, rows in by_rule.items():
+        ways_past = [r[0] for r in rows if r[2] == "override"]
+        gap = guard.gap(wins["this"])
+        add(name, guard, [r[0] for r in rows if r[2] in ("refuse", "deny")], rows[-1][3], first=min(r[0] for r in rows),
+            bypassed=sum(wins["this"][0] <= t < wins["this"][1] for t in ways_past) if ways_past and not gap else None,
+            cost="not measured" if rows[-1][3] else None)
+
+    if public.rows:
+        gap = public.gap(wins["this"])
+        add(PUBLIC, public, [r[0] for r in public.rows if r[1] == "refused"], False, first=public.first,
+            bypassed=None if gap else sum(r[1] == "skipped" for r in public.within(wins["this"])))
+
+    flag_rows = [r for r in land.rows if r[1] == "land/flag"]
+    if flag_rows:
+        flags = {}
+        for r in land.rows:
+            if r[1] == "flag-ruling/review":
+                seen = flags.setdefault((r[3], r[6], r[9]), [r[0], False])
+                seen[1] = seen[1] or r[2] == "confirmed-new"
+        new, prs = sum(f[1] for f in flags.values()), len({(r[4], r[6]) for r in flag_rows if r[2] == "checked"})
+        add(FLAGGER, land, [f[0] for f in flags.values()], True, first=min(r[0] for r in flag_rows),
+            right="%d of %d found something the reviewers had not" % (new, len(flags)) if flags else "",
+            cost=land.gap(wins["this"]) and "not measured" or "$%.2f" % sum(r[8] for r in flag_rows if wins["this"][0] <= r[0] < wins["this"][1]), prs=prs, new=new)
+
+    samples = logs["samples"]
+    for t, rule, n, rate, _ in sorted(samples.within(quiet), key=lambda r: r[0]):
+        for row in out:
+            if row["name"] == rule and n and rate is not None:         # the latest sample wins
+                row.update(right="%d of %d sampled, %s" % (round(n * rate), n, day(t)), sample=(round(n * rate), n))
+    if samples.rows:
+        add(GRADER, samples, [], True, sorts="it grades, it does not refuse", first=samples.first,
+            cost=samples.gap(wins["this"]) and "not measured" or "$%.2f" % sum(r[4] for r in samples.within(wins["this"])))
+    count = lambda c: c["value"] if isinstance(c["value"], int) else 0  # noqa: E731
+    return sorted(out, key=lambda r: (-count(r["caught"]["this"]), -count(r["caught"]["last"]), r["name"]))
+
+
+def proposals(rows, now):
+    """The removal rule printed on the page. -> (proposed [(name, why)], what there is too little data for [sentence])."""
+    proposed, thin = [], []
+    live = [r for r in rows if not r["off"]]
+    for r in live:
+        right, n = r.get("sample", (0, 0))
+        if n >= MIN_SAMPLE and right * 2 < n:
+            proposed.append((r["name"], "only %d of %d sampled refusals were right" % (right, n)))
+        elif not r["sorts"] and r["covered"] and not r["catches"]:
+            proposed.append((r["name"], "no catch in 4 weeks"))
+        if r["name"] == FLAGGER and r["new"] < FLAGGER_NEW:
+            if r["prs"] >= FLAGGER_PRS:
+                proposed.append((FLAGGER, "%d new findings in %d PRs" % (r["new"], r["prs"])))
+            else:
+                thin.append("%s has checked %d PRs; its own rule needs %d." % (FLAGGER, r["prs"], FLAGGER_PRS))
+    young = [r for r in live if not r["sorts"] and not r["covered"] and not r["catches"]]
+    if young:
+        thin.append("%d with no catch in the last 4 weeks have less than 4 weeks of log behind them, so the no-catch rule does not apply yet: %s."
+                    % (len(young), ", ".join(r["name"] for r in young)))
+    small = [r for r in live if 0 < r.get("sample", (0, 0))[1] < MIN_SAMPLE]
+    if small:
+        thin.append("Too few sampled refusals to judge: %s." % ", ".join(r["name"] for r in small))
+    unsampled = sum(1 for r in live if not r["sorts"] and "sample" not in r and r["name"] != FLAGGER)
+    if unsampled:
+        thin.append("For %d no log says which refusals were right, so only the no-catch rule can propose them." % unsampled)
+    return proposed, thin
+
+
+def build(logs, results, review, wins, now):
+    """review: Log of (time, "round" or "escape", item, round) from the review log."""
+    rows = guardrails(logs, results, wins, now)
+    proposed, thin = proposals(rows, now)
+    sources = [*logs.values(), review]
+    cost = {}
+    for name, w in wins.items():
+        parts = [(logs["models"], 4), (logs["samples"], 4), (logs["land"], 8)]
+        gaps = [log.gap(w) for log, _ in parts if log.gap(w)]
+        total = sum(r[i] for log, i in parts for r in log.within(w))
+        cost[name] = cell(gap="; ".join(gaps)) if len(gaps) == len(parts) else cell("$%.2f" % total, note="not all of it: " + "; ".join(gaps) if gaps else "")
+    return {"changes": changes(logs["land"], results, review, wins) + [("Cost of the small models", "list price of every check they made", cost)],
+            "guardrails": rows, "proposed": proposed, "thin": thin,
+            "missing": ["%s (%s) %s. Not measured: %s." % (log.name.capitalize(), log.source[0], log.problem, log.source[2]) for log in sources if log.problem],
+            "bad": ["%s: %d" % (log.name, log.bad) for log in sources if log.bad]}
+
+
+# ---------- the section (pure) ----------
+
+def show(c):
+    if c["gap"]:
+        return '<span class="small">not measured: %s</span>' % escape(c["gap"])
+    return "%s%s" % (escape(str(c["value"])), '<br><span class="small">%s</span>' % escape(c["note"]) if c["note"] else "")
+
+
+def guard_table(rows):
+    out = ['<div class="wrap"><table><tr><th>Guardrail</th><th>Refused or flagged this week</th><th>Last week</th><th>How many were right</th><th>Logged ways past it this week</th><th>Cost this week</th></tr>']
+    for r in rows:
+        label = "%s<code>%s</code>%s" % ("%s<br>" % escape(r["what"][0].upper() + r["what"][1:]) if r["what"] else "", escape(r["name"][:60]), " · switched off" if r["off"] else "")
+        out.append("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
+                   % (label, show(r["caught"]["this"]), show(r["caught"]["last"]), escape(r["right"] or "no sample"),
+                      "not measured" if r["bypassed"] is None else r["bypassed"], escape(r["cost"] or "no model")))
+    return "".join(out) + "</table></div>"
+
+
+def render(p):
+    h = escape
+    out = ["<section><h2>How the process did</h2>"]
+    if p["missing"]:
+        out.append('<div class="card"><strong>Logs this page could not read</strong><ul>%s</ul></div>' % "".join("<li>%s</li>" % h(m) for m in p["missing"]))
+    out.append('<div class="wrap"><table><tr><th>What</th><th>This week</th><th>Last week</th></tr>')
+    for label, what, weeks in p["changes"]:
+        out.append('<tr><td><strong>%s</strong>%s</td><td>%s</td><td>%s</td></tr>'
+                   % (h(label), '<br><span class="small">%s</span>' % h(what) if what else "", show(weeks["this"]), show(weeks["last"])))
+    out.append("</table></div>")
+
+    out.append("<h2>Guardrails you could remove</h2>")
+    out.append("<ul>%s</ul>" % "".join("<li><code>%s</code> (%s): %s.</li>" % (h(n), h(WHAT.get(n, "no description")), h(why)) for n, why in p["proposed"])
+               if p["proposed"] else "<p>None this week.</p>")
+    out.append('<p class="small">These are proposals. Nothing is removed unless you decide it. The rule: propose a guardrail when it caught nothing in 4 weeks, '
+               "or when at least %d of its refusals were sampled and fewer than half were right. <code>%s</code> has its own rule: fewer than %d new findings in %d PRs. "
+               "A guardrail against a rare but serious mistake can be worth keeping with no catch.</p>" % (MIN_SAMPLE, FLAGGER, FLAGGER_NEW, FLAGGER_PRS))
+    if p["thin"]:
+        out.append('<p class="small">Too little data: %s</p>' % h(" ".join(p["thin"])))
+
+    small, code = [r for r in p["guardrails"] if r["small"]], [r for r in p["guardrails"] if not r["small"]]
+    out.append("<h2>What each guardrail caught and cost</h2><h3>Small models</h3>")
+    out.append(guard_table(small) if small else "<p>Not measured: no log here names one.</p>")
+    out.append("<h3>Checks done by code</h3>")
+    out.append(guard_table(code[:TOP]) if code else "<p>Not measured: no log here names one.</p>")
+    if code[TOP:]:
+        out.append("<details><summary>%d more that refused less</summary>%s</details>" % (len(code) - TOP, guard_table(code[TOP:])))
+    out.append('<p class="small">A guardrail that has never refused anything leaves no record, so it is not listed. “Not measured” under ways past means the guardrail writes no record when someone gets past it. '
+               "Cost is what the model calls cost; the agents' time spent on a refusal is not measured.%s</p></section>"
+               % (" Lines that could not be read: %s." % h(", ".join(p["bad"])) if p["bad"] else ""))
+    return "".join(out)

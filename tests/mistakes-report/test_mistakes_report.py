@@ -108,7 +108,7 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         t = Path(self.tmp.name)
-        self.review, self.sessions, self.state = t / "review", t / "sessions", t / "state"
+        self.review, self.sessions, self.state, self.logs = t / "review", t / "sessions", t / "state", t / "logs"
         review_log(self.review)
         jsonl(self.sessions / "p/s1.jsonl", [])
         Shartifacts.store, Shartifacts.conflicts, Shartifacts.log = {}, 0, []
@@ -121,7 +121,7 @@ class Base(unittest.TestCase):
 
     def args(self, *extra):
         return mr.parser().parse_args(["--review-dir", str(self.review), "--sessions-dir", str(self.sessions), "--state-dir", str(self.state),
-                                       "--shartifacts", self.url, *extra])
+                                       "--logs-root", str(self.logs), "--shartifacts", self.url, *extra])
 
     def run_at(self, now, model=fake_model, *extra):
         return mr.run(self.args(*extra), model_fn=model, now=now)
@@ -210,7 +210,8 @@ class ClassifyTest(Base):
         from unittest import mock
         err = io.StringIO()
         with mock.patch.object(mr, "call_claude", side_effect=RuntimeError("boom")), contextlib.redirect_stderr(err):
-            code = mr.main(["--review-dir", str(self.review), "--sessions-dir", str(self.sessions), "--state-dir", str(self.state), "--shartifacts", self.url])
+            code = mr.main(["--review-dir", str(self.review), "--sessions-dir", str(self.sessions), "--state-dir", str(self.state),
+                            "--logs-root", str(self.logs), "--shartifacts", self.url])
         self.assertEqual(code, 1)
         self.assertEqual(err.getvalue().count("\n"), 1)
         self.assertIn("boom", err.getvalue())
@@ -268,6 +269,27 @@ class WeeklyTest(Base):
         self.assertEqual([r["calls"] for r in rows], [1, 0])
         self.assertEqual(rows[0]["page_id"], "id1")
         self.assertEqual(rows[0]["input_tokens"], 400)
+
+
+class MissingReviewLogTest(Base):
+    def test_a_machine_without_the_review_log_never_shows_zero_findings(self):
+        (self.review / "x#1/findings.jsonl").unlink()
+        html = Path(self.run_at(NOW)["page_html"]).read_text()
+        self.assertIn("Blocking findings this week: not measured (the review log is missing on this machine). Last week: not measured", html)
+        self.assertIn("Escapes this week: not measured (the review log is missing on this machine)", html)
+        self.assertNotIn("Blocking findings this week: 0", html)
+
+    def test_a_blind_week_stays_not_measured_when_it_becomes_last_week(self):
+        log = self.review / "x#1/findings.jsonl"
+        text = log.read_text()
+        log.unlink()
+        self.run_at(NOW)                                      # its snapshot has no findings because the log was missing
+        log.write_text(text)
+        later = NOW + 7 * DAY
+        with open(log, "a") as fh:
+            fh.write(json.dumps(finding("r5.f1", 5, later - DAY, "wrong again")) + "\n")
+        html = Path(self.run_at(later)["page_html"]).read_text()
+        self.assertIn("Blocking findings this week: 1. Last week: not measured (the review log is missing on this machine)", html)
 
 
 class PublishTest(Base):
