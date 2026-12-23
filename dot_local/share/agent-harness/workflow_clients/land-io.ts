@@ -11,7 +11,7 @@ import { mustHold, replay } from "../change/review.ts";
 import type { Entry, ReviewRecord } from "../change/review.ts";
 import { loadBars, normalizeRemote, resolveBarWithPaths } from "../seats/load-bars.ts";
 
-export type Pin = { pr: number; head: string; title: string; body: string };
+export type Pin = { pr: number; head: string; branch: string; title: string; body: string };
 export type Loaded = Pin & { intent: RecordFile; bar: "personal" | "shared"; fork: string };
 type Tolerated = "protection" | "workflows";
 
@@ -76,6 +76,22 @@ export function addEntry(repo: string, pr: number, next: (record: ReviewRecord) 
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     } finally { fs.rmSync(temporary, { force: true }); }
   }
+}
+
+// Copy the fault that a merged repair names into the review log, as an `escape` of the change that brought it in (findings-contract.md).
+// `round` and `head` are those of that change's last review. When no record has them they are left out.
+// A fault that is already there for this repair is not written again.
+export function logEscape(repair: string, cause: string, text: string): void {
+  const [repo, pr] = cause.split("#"), item = cause.slice(cause.indexOf("/") + 1);
+  const file = path.join(process.env.AGENT_TRACES_DIR || path.join(os.homedir(), ".local/share/agent-traces"), "emitted/review", item, "findings.jsonl");
+  const log = unlessMissing(() => fs.readFileSync(file, "utf8"), "");
+  const rows = log.split("\n").flatMap(line => { try { return JSON.parse(line) ?? []; } catch { return []; } });
+  if (rows.some(row => row.event === "escape" && row.found_by === repair)) return;
+  const rounds = readRecord(repo, Number(pr))?.rounds ?? [];
+  const { round, head } = rounds.length ? { round: rounds.length, head: rounds.at(-1)!.head } : rows.findLast(row => row.event === "round") ?? {};
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.appendFileSync(file, (log && !log.endsWith("\n") ? "\n" : "") +
+    JSON.stringify({ event: "escape", at: new Date().toISOString().slice(0, 19) + "Z", item, head, round, found_by: repair, text }) + "\n");
 }
 
 export function sha(text: string): string {
@@ -144,7 +160,7 @@ export function landIo(p: { repo: string; projectPath: string }) {
     if (info.state !== "open" || info.draft || info.base.ref !== "main" || info.head.repo.full_name !== p.repo) {
       throw Error("Expected an open same-repo PR to main");
     }
-    return { pr, head: sha(info.head.sha), title: info.title, body: info.body || "" };
+    return { pr, head: sha(info.head.sha), branch: info.head.ref || "", title: info.title, body: info.body || "" };
   };
   // Pin the PRs and main, and have their commits here.
   const pinAll = async (prs: number[]) => {
