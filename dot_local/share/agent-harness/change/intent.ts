@@ -108,9 +108,12 @@ export function question(intent: Intent) {
 }
 
 export function reservedQuestion(intent: RecordFile, pr: number, head: string) {
+  // The owner's yes to the request covers the work computer: merging puts nothing there.
+  const reserved = intent.exceptions.filter(action => action !== "work-machine");
+  if (!reserved.length) return;
   return {
     key: "land-intent-reserved-" + intent.sha256 + "-" + pr + "-" + head,
-    decision: "Approve " + intent.exceptions.join(", ") + " for " + intent.repo + "#" + pr +
+    decision: "Approve " + reserved.join(", ") + " for " + intent.repo + "#" + pr +
       "@" + head + " under intent " + intent.sha256 + "?",
     recommendation: "Check the reserved actions on this exact head. Independent review still applies.",
     choices: ["approve", "reject"],
