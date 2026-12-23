@@ -99,7 +99,7 @@ class Fixture(ThreadingHTTPServer):
     def __init__(self, latest=2, comments=COMMENTS):
         super().__init__(("127.0.0.1", 0), Handler)
         self.latest, self.comments, self.requests, self.matches = latest, comments, [], []
-        self.spin = None  # n -> bool: whether the n-th request for the artifact's page (1-based) keeps its thread busy once loaded on its own, never painting again. The page spins the first time something asks it for an animation frame, which shx does only after it has recorded the step "waiting for fonts and two painted frames"; it asks for /spinning just before it starts to spin
+        self.spin = None  # n -> bool: whether the artifact's page, in the n-th browser that shx tries (1-based), keeps its thread busy once loaded on its own, never painting again. The page spins the first time something asks it for an animation frame, which shx does only after it has recorded the step "waiting for fonts and two painted frames"; it asks for /spinning just before it starts to spin
         threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
 
     @property
@@ -128,7 +128,7 @@ class Handler(BaseHTTPRequestHandler):
         if parts[0] == "preview" and len(parts) == 2:
             version = int(parse_qs(url.query).get("version", [self.server.latest])[0])
             html = page(version)
-            if self.server.spin and self.server.spin(len([r for r in self.server.requests if r.startswith("/preview/")])):
+            if self.server.spin and self.server.spin(len([r for r in self.server.requests if r.startswith("/view/")])):   # a try asks for /view once; how often it asks for /preview is open: shx can leave /view before the frame there has asked
                 html = html.replace("</body>", "<script>if (top === self) window.requestAnimationFrame = () => { fetch('/spinning'); setTimeout(() => { for (;;); }, 0); return 0; };</script></body>")
             return self.send(html, "text/html")
         if parts == ["spinning"]:
@@ -440,7 +440,7 @@ class CheckTest(RenderTestCase):
         # The page's renderer dies while the render waits for it to paint: the first Chromium is gone, the second one is fine.
         # Before dotfiles#702's fix the run waited out its whole 60 s limit and then said only that it had timed out.
         server = self.serve()
-        server.spin = lambda n: n == 2  # the first try only
+        server.spin = lambda n: n == 1  # the first try only
         out, _ = self.render_with_renderers_killed(server, kills=1)
         self.assertEqual(out["ok"], True, out)
         self.assertEqual(out["results"], [{"id": "s1", "found": True}, {"id": "s2", "found": True}, {"id": "s3", "found": False},

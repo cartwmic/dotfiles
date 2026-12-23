@@ -352,9 +352,10 @@ class ReentryConnect(ReentryBase, ShimCase):
         self.addCleanup(proc.kill)
         runner_armed()  # the runner has put its signal handlers in place
         deadline = time.monotonic() + 60
-        while not (self.tmp / "grandchild.pid").exists() and time.monotonic() < deadline:
+        started = lambda: (self.tmp / "grandchild.pid").exists() and (self.tmp / "grandchild.pid").read_text().endswith("\n")   # the file is there before the id is in it
+        while not started() and time.monotonic() < deadline:
             time.sleep(0.05)
-        self.assertTrue((self.tmp / "grandchild.pid").exists(), "the stand-in never started")
+        self.assertTrue(started(), "the stand-in never started")
         os.killpg(proc.pid, signal.SIGHUP)  # what closing a terminal sends; INT and TERM take the same path in the runner
         _, err = proc.communicate(timeout=60)
         # A shim that waited for the limit would report the cut-off and answer from the service account (exit 0); one that ends on the signal does neither.
