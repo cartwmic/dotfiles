@@ -10,7 +10,8 @@ The command `t3 update` makes no copy and has no trial. After it there is nothin
 ## An update
 
 1. `t3-way-back status`: in how many pieces does the live database lie? T3 copies it on the disk it lies on, and on btrfs the cost of that grows with the
-   pieces. 4.4 million pieces stalled that disk for minutes. Join them first when there are more than a million (`btrfs filesystem defragment`, in parts).
+   pieces. 4.4 million pieces stalled that disk for minutes. Join them first when there are more than a million (`btrfs filesystem defragment`, in parts;
+   it rewrites the database, so ask the owner first).
 2. Press Update in T3. What runs in T3 stops while it restarts.
 3. `t3-way-back status` names the version that is kept.
 

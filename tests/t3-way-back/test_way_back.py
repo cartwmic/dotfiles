@@ -191,6 +191,18 @@ class WayBack(unittest.TestCase):
         self.assertEqual((code, (self.kept / "db/database").stat().st_ino), (0, kept))
         self.assertIn("rolled-back", said)
 
+    def test_a_computer_that_restarts_during_the_update_still_keeps_the_copy(self):
+        self.begins()
+
+        def power_cut():
+            raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.keep(self.copied, lambda: None, power_cut)
+        self.updated()    # T3 goes on by itself after the restart; only the end of the update starts `keep` again
+        self.assertEqual(self.keep()[0], 0)
+        self.assertEqual(self.back()[0], 0)
+        self.assertEqual((self.running(), self.chats()), (OLD, ["before"]))
+
     def test_other_changes_of_the_state_file_do_nothing(self):
         self.update()
         lines = len(self.log())
@@ -236,12 +248,22 @@ class WayBack(unittest.TestCase):
         self.assertEqual(self.back()[0], 0)
         self.assertEqual((self.running(), self.chats()), (OLD, ["before"]))
 
+    def test_a_second_job_beside_a_running_one_does_not_show_an_older_result(self):
+        self.update()
+        self.call(self.tool.back, False)
+        self.program(self.top / "bin/systemd-run", "#!/bin/sh\nexit 1\n")    # what systemd-run does when the job's name is taken
+        code, said = self.call(self.tool.back, True)
+        self.assertEqual(code, 1)
+        self.assertIn("another one still running", said)
+        self.assertNotIn("Would go back", said)
+
     def test_when_t3_cannot_be_stopped_nothing_moves(self):
         self.update()
         (self.top / "stop-fails").touch()
         code, said = self.back()
         self.assertEqual((code, self.running(), self.chats()), (1, NEW, ["before", "after"]), said)
         self.assertIn("Nothing was moved", said)
+        self.assertEqual(list((self.base / "way-back").glob("newer-*")), [])
 
     def test_when_undoing_fails_too_it_says_where_both_databases_are(self):
         self.update()

@@ -37,12 +37,13 @@ if [ ! -f "$unit" ]; then
   t3 service install || { log ERROR "t3 service install failed"; exit 1; }
   fresh=yes
 fi
+# Keeps T3's database from before each update (docs/t3-way-back.md). Without the watcher an update has no way back, so a failure here is
+# retried at the next apply. It comes before the reload, whose failure ends this script for good.
+systemctl --user enable --now t3-way-back.path || { log ERROR "could not start t3-way-back.path"; exit 1; }
 if ! systemctl --user daemon-reload; then
   log WARN "systemctl --user daemon-reload failed; run it by hand (the PATH drop-in is read after it)"
   exit 0
 fi
-# Keeps T3's database from before each update (docs/t3-way-back.md). Without the watcher an update has no way back, so a failure here is retried at the next apply.
-systemctl --user enable --now t3-way-back.path || { log ERROR "could not start t3-way-back.path"; exit 1; }
 if [ "$fresh" = yes ]; then
   systemctl --user restart t3code.service || { log WARN "could not restart t3code.service; run: systemctl --user restart t3code.service (journalctl --user -u t3code)"; exit 0; }
   log INFO "t3code.service installed and restarted with the PATH drop-in"

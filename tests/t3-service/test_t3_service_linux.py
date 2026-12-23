@@ -85,14 +85,14 @@ class T3Service(unittest.TestCase):
         self.unit.write_text("")
         r = self.run_script()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.log(), ["systemctl show-environment", "systemctl daemon-reload", "systemctl enable --now t3-way-back.path"])
+        self.assertEqual(self.log(), ["systemctl show-environment", "systemctl enable --now t3-way-back.path", "systemctl daemon-reload"])
         self.assertIn("a running T3 keeps its old PATH", r.stdout)
 
     def test_a_host_with_t3_and_no_unit_installs_the_service_then_reloads_and_restarts(self):
         self.have_t3()
         r = self.run_script()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.log(), ["systemctl show-environment", "t3 service install", "systemctl daemon-reload", "systemctl enable --now t3-way-back.path", "systemctl restart t3code.service"])
+        self.assertEqual(self.log(), ["systemctl show-environment", "t3 service install", "systemctl enable --now t3-way-back.path", "systemctl daemon-reload", "systemctl restart t3code.service"])
         self.assertTrue(self.unit.exists())
 
     def test_a_host_without_t3_runs_the_installer_first(self):
@@ -100,7 +100,7 @@ class T3Service(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         log = self.log()
         self.assertTrue(log[1].startswith("curl -fsSL https://t3.codes/install.sh -o "), log)
-        self.assertEqual(log[2:], ["t3 service install", "systemctl daemon-reload", "systemctl enable --now t3-way-back.path", "systemctl restart t3code.service"])
+        self.assertEqual(log[2:], ["t3 service install", "systemctl enable --now t3-way-back.path", "systemctl daemon-reload", "systemctl restart t3code.service"])
 
     def test_a_watcher_that_does_not_start_fails_so_the_next_apply_retries(self):
         self.have_t3()
@@ -131,6 +131,7 @@ class T3Service(unittest.TestCase):
         r = self.run_script()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("WARN: systemctl --user daemon-reload failed", r.stdout)
+        self.assertIn("systemctl enable --now t3-way-back.path", self.log())    # an unchanged script does not run again
         self.assertNotIn("systemctl restart t3code.service", self.log())
 
     def test_a_failed_restart_of_a_fresh_install_warns_and_does_not_fail_the_apply(self):

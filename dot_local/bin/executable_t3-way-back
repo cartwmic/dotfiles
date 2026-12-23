@@ -51,17 +51,19 @@ def link_tree(source, target):
     shutil.copytree(source, target, copy_function=os.link, symlinks=True)
 
 
-def kept_update():
-    return json.loads((KEPT / "update.json").read_text()) if (KEPT / "db/database").is_file() else None
+def kept_update(folder=KEPT):
+    return json.loads((folder / "update.json").read_text()) if (folder / "update.json").is_file() else None
 
 
 def keep(pause=time.sleep):
-    """T3 names an update in its state file before it makes the copy, and deletes the copy only after the new version runs."""
-    shutil.rmtree(NEXT, ignore_errors=True)
+    """T3 names an update in its state file before it makes the copy, and deletes the copy only after the new version runs. The computer may restart in
+    the middle of it: what was linked for this update stays, and update.json, written last, says that it is whole."""
     update = state().get("update") or {}
+    if (kept_update(NEXT) or {}).get("id") != update.get("id", ""):
+        shutil.rmtree(NEXT, ignore_errors=True)
     versions = {k: update.get(k) for k in ("fromVersion", "targetVersion")}
     while update.get("status") == "pending":
-        if not NEXT.exists() and (RUNTIME / "db-backup" / update["id"]).is_dir():
+        if not kept_update(NEXT) and (RUNTIME / "db-backup" / update["id"]).is_dir():
             try:
                 NEXT.mkdir(parents=True)
                 link_tree(RUNTIME / "db-backup" / update["id"], NEXT / "db")
@@ -72,7 +74,7 @@ def keep(pause=time.sleep):
                 return finish(1, f"T3's copy could not be kept: {why}. After this update there is no way back.", action="keep", **versions)
         pause(0.2)
         update = state().get("update") or {}
-    if update.get("status") == "committed" and (NEXT / "db/database").is_file():
+    if update.get("status") == "committed" and kept_update(NEXT):
         shutil.rmtree(KEPT, ignore_errors=True)
         NEXT.rename(KEPT)
         return finish(0, f"Kept: the database and version {update['fromVersion']} from before the update.", action="keep", **versions)
@@ -127,14 +129,20 @@ def install(version, pause):
     raise RuntimeError(f"T3 {version} does not answer")
 
 
+def lines():
+    return LOG.read_text().splitlines() if LOG.exists() else []
+
+
 def outside(*args):
     """Run this script as a job of the system: stopping T3 ends everything that runs in T3."""
+    before = lines()
     keep_env = [f"--setenv={k}={os.environ[k]}" for k in ("PATH", "T3CODE_HOME", "XDG_STATE_HOME") if k in os.environ]
     print("Going back. T3 stops now; the result is also the last line of " + str(LOG), flush=True)
     code = subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--wait", "--unit=t3-way-back-now", f"--setenv={OUTSIDE}=1", *keep_env,
                            sys.executable, os.path.abspath(__file__), *args]).returncode
-    print(json.loads(LOG.read_text().splitlines()[-1])["result"] if code in (0, 1, 2) and LOG.exists() else f"The job ended with {code}: journalctl --user -u t3-way-back-now")
-    return code
+    after = [row for row in map(json.loads, lines()[len(before):]) if row["action"] == "back"]
+    print(after[-1]["result"] if after else "The job was not started, or did not end by itself. Is another one still running? See: journalctl --user -u t3-way-back-now")
+    return code or (0 if after else 1)
 
 
 def back(yes, pause=time.sleep):
@@ -153,14 +161,15 @@ def back(yes, pause=time.sleep):
         return outside("back", "--yes")
     if not (versions / old).exists():
         link_tree(KEPT / "runtime", versions / old)
+    aside.mkdir()
     try:
         systemctl("stop")
     except (OSError, subprocess.SubprocessError) as why:
+        aside.rmdir()
         subprocess.run(["systemctl", "--user", "start", UNIT])
         return finish(1, f"T3 could not be stopped ({why}). Nothing was moved.", **row)
     today_is_aside = False    # from then on, whatever lies at the live path is the kept database
     try:
-        aside.mkdir()
         move(DB, aside / DB.name)
         today_is_aside = True
         move(KEPT / "db/database", DB)
