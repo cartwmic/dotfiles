@@ -1,0 +1,9 @@
+# Starts t3-way-back.service when T3 begins an update: T3 names the update in this file before it copies its database (docs/t3-way-back.md).
+[Unit]
+Description=Watch for T3 updates, to keep the database from before them
+
+[Path]
+PathChanged=%h/.t3/runtime/service-state.json
+
+[Install]
+WantedBy=default.target

@@ -3,24 +3,25 @@
 T3's **Update button** copies the database, starts the new version on trial, and puts both back by itself if that fails. After a successful update it
 deletes the copy, and an older version then refuses the changed database. `t3-way-back` keeps that copy, and the old version's program, until the next update.
 
+Nobody has to start it: `t3-way-back.path` (a systemd user unit) sees that T3 begins an update and runs `t3-way-back keep`, outside T3.
+
 The command `t3 update` makes no copy and has no trial. After it there is nothing to go back to, so do not use it for an update.
 
 ## An update
 
 1. `t3-way-back status`: in how many pieces does the live database lie? T3 copies it on the disk it lies on, and on btrfs the cost of that grows with the
    pieces. 4.4 million pieces stalled that disk for minutes. Join them first when there are more than a million (`btrfs filesystem defragment`, in parts).
-2. `run-and-wake -- t3-way-back keep`, and wait for "Ready". It has to run outside T3, because the update restarts T3. What runs in T3 stops then.
-3. Press Update in T3.
-4. `keep` ends with "Kept: ...", or says why nothing was kept.
+2. Press Update in T3. What runs in T3 stops while it restarts.
+3. `t3-way-back status` names the version that is kept.
 
 ## Going back
 
-`t3-way-back back` says what it would do. `run-and-wake -- t3-way-back back --yes` does it:
+`t3-way-back back` says what it would do. `t3-way-back back --yes` does it, as a job of the system, so it also works from a terminal in T3:
 
-- The version and the chats from before the update are back. Nothing is downloaded.
+- The version and the chats from before the update are back. Nothing is downloaded. It counts as done only when that version answers.
 - Chats written after the update are no longer shown. They stay in `~/.t3/way-back/newer-<time>/statev2.sqlite`; nothing merges them back.
-- If a step fails, today's database and version are put back and T3 is started again. The kept copy stays.
-- Exit 2 means T3 is not running and both databases are named in the message.
+- If a step fails, or the old version does not answer within 5 minutes, today's database and version are put back. The kept copy stays.
+- Exit 2 means T3 is not running; the message names where both databases are.
 
 ## What it costs
 
@@ -29,7 +30,8 @@ space they hold grows to at most the size of the database. The next successful u
 
 ## Measures
 
-One line per run in `~/.local/state/agent-ops/t3-way-back.jsonl` (action, versions, pieces, result). Stop updating and look for the cause when an update took
-T3 away for more than 30 minutes, a chat is missing after it, or another user of that disk reports a failure during it.
+One line per run in `~/.local/state/agent-ops/t3-way-back.jsonl`: action, versions, seconds, result, and for `status` the pieces. For `keep` the seconds are
+the length of the update, for `back` how long T3 was away. Stop updating and look for the cause when an update took more than 30 minutes, a chat is missing
+after it, or another user of that disk reports a failure during it.
 
-Way back from this script: revert its commit. It has no service, timer or setting; `~/.t3/way-back` can then be deleted by hand.
+Switch it off: `systemctl --user disable --now t3-way-back.path`. To remove it, do that, revert the commit, and delete `~/.t3/way-back` by hand.

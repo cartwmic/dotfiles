@@ -4,6 +4,8 @@
 # fence: {{ include "dot_config/systemd/user/app-t3code.slice.d/40-agent-fence.conf" | sha256sum }}
 # ceiling-claude: {{ include "dot_config/systemd/user/t3code-claude-.scope.d/90-agent-ceiling.conf" | sha256sum }}
 # ceiling-acp: {{ include "dot_config/systemd/user/t3code-acp-.scope.d/90-agent-ceiling.conf" | sha256sum }}
+# way-back-path: {{ include "dot_config/systemd/user/t3-way-back.path" | sha256sum }}
+# way-back-service: {{ include "dot_config/systemd/user/t3-way-back.service" | sha256sum }}
 # mark-t3: {{ include "dot_config/systemd/user/t3code.service.d/20-memory-mark.conf" | sha256sum }}
 # mark-codex: {{ include "dot_config/systemd/user/t3code-codex-.scope.d/20-memory-mark.conf" | sha256sum }}
 #
@@ -39,6 +41,8 @@ if ! systemctl --user daemon-reload; then
   log WARN "systemctl --user daemon-reload failed; run it by hand (the PATH drop-in is read after it)"
   exit 0
 fi
+# Keeps T3's database from before each update (docs/t3-way-back.md). Without the watcher an update has no way back, so a failure here is retried at the next apply.
+systemctl --user enable --now t3-way-back.path || { log ERROR "could not start t3-way-back.path"; exit 1; }
 if [ "$fresh" = yes ]; then
   systemctl --user restart t3code.service || { log WARN "could not restart t3code.service; run: systemctl --user restart t3code.service (journalctl --user -u t3code)"; exit 0; }
   log INFO "t3code.service installed and restarted with the PATH drop-in"

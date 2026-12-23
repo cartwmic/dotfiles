@@ -1,0 +1,10 @@
+# Keeps T3's own copy of its database from before an update (docs/t3-way-back.md). Started by t3-way-back.path. It is no part of T3's service, because T3
+# restarts during the update. It ends when the update has ended; a long database change may take hours, so there is no time limit.
+[Unit]
+Description=Keep T3's database from before an update
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/t3-way-back keep
+TimeoutStartSec=infinity

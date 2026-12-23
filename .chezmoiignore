@@ -575,8 +575,6 @@ Library/LaunchAgents/local.session-keepalive.plist
 {{- if ne .profile "personal" }}
 # The T3 link renewal renews the personal pod's T3 environment links; the work profile holds none (docs/profiles.md).
 .local/bin/t3-link-renew
-# Going back after a T3 update: it drives the systemd service `t3 service install` makes on the personal desktop (docs/profiles.md).
-.local/bin/t3-way-back
 # The homelab Connect token seed (agents' op reads through the homelab 1Password Connect server): personal only (docs/profiles.md).
 .local/user_scripts/seed_op_connect_token.sh
 .local/user_scripts/configure_rustdesk.sh
@@ -697,6 +695,9 @@ Library/Preferences/pnpm/**
 {{- if or (ne .profile "personal") (ne .chezmoi.os "linux") }}
 # T3 Code as a systemd user service (personal Linux): the PATH drop-in for the unit T3 writes itself, the default memory and CPU limits for the agents' parent slice and the command that shows and changes them (agent-limits), the 6G memory ceiling drop-ins for the per-thread Claude and ACP agent scopes, the drop-in that marks the shared Codex scope for systemd-oomd (the one for T3's server is in t3code.service.d), and the script that installs T3 and that unit.
 .config/systemd/user/t3code.service.d
+.config/systemd/user/t3-way-back.path
+.config/systemd/user/t3-way-back.service
+.local/bin/t3-way-back
 .config/systemd/user/t3code.service.d/**
 .config/systemd/user/app-t3code.slice.d
 .config/systemd/user/app-t3code.slice.d/**
@@ -799,6 +800,7 @@ Library/Preferences/pnpm/**
 .local/bin/browse
 .local/share/agent-harness/canonical/skills/using-browse
 .local/share/agent-harness/canonical/skills/using-browse/**
+.local/bin/t3-way-back
 .local/bin/qmd
 .local/bin/qmd-export
 .local/bin/qmd-refresh

@@ -2,15 +2,16 @@
 """t3-way-back: keep T3's own copy of its database from before an update, and go back to it with one command.
 
 T3's Update button copies the database, tries the new version, and goes back by itself if that fails. If it succeeds, T3 deletes the copy, and an older
-version then refuses the changed database. This keeps that copy, and the old version's program, until the next update. docs/t3-way-back.md has the steps.
+version then refuses the changed database. This keeps that copy, and the old version's program, until the next update. docs/t3-way-back.md has the details.
 
-Usage: t3-way-back keep [--wait MINUTES]   start it BEFORE pressing Update, outside T3 (`run-and-wake -- t3-way-back keep`); it ends when the update has.
-       t3-way-back status                  what is kept, and how many pieces the live database lies in.
-       t3-way-back back [--yes]            go back. Without --yes it only says what it would do. It restarts T3, so run it outside T3 too.
+Usage: t3-way-back status         what is kept, and in how many pieces the live database lies.
+       t3-way-back back [--yes]   go back. Without --yes it only says what it would do. T3 restarts, so what runs in it stops.
+       t3-way-back keep           what t3-way-back.path starts when an update begins; not for people.
 
 keep adds second names (hard links) for the files T3 made, so nothing is copied and T3's deletion only takes its own names away.
-back stops T3, moves today's database to ~/.t3/way-back/newer-<time> (chats written since the update are in there), moves the kept one into its place and
-lets the old version install itself as the service. If a step fails, it puts today's database and version back and starts T3.
+back runs as a job of the system, not of T3. It stops T3, moves today's database to ~/.t3/way-back/newer-<time> (chats written since the update are in
+there), moves the kept one into its place and lets the old version install itself as the service. Unless that version answers, it puts today's database
+and version back.
 Each run adds a line to ~/.local/state/agent-ops/t3-way-back.jsonl. Exit 0 done, 1 not done (T3 is as before), 2 T3 needs a person.
 """
 import argparse
@@ -21,19 +22,23 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 BASE = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3")
 KEPT, NEXT, RUNTIME = BASE / "way-back/kept", BASE / "way-back/next", BASE / "runtime"
 DB, SIDES = BASE / "userdata/statev2.sqlite", ("", "-wal", "-shm")
 LOG = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-ops/t3-way-back.jsonl"
-UNIT = "t3code.service"
+UNIT, OUTSIDE = "t3code.service", "T3_WAY_BACK_OUTSIDE"
+ANSWER_SECONDS = 300    # how long a version may take to answer after its start
+STARTED = time.time()
 
 
 def finish(code, text, **row):
     LOG.parent.mkdir(parents=True, exist_ok=True)
+    utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(STARTED))
     with LOG.open("a") as f:
-        f.write(json.dumps({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "exit": code, "result": text, **row}) + "\n")
+        f.write(json.dumps({"utc": utc, "run": f"{utc}-{os.getpid()}", "seconds": round(time.time() - STARTED, 1), "exit": code, "result": text, **row}) + "\n")
     print(text)
     return code
 
@@ -42,26 +47,20 @@ def state():
     return json.loads((RUNTIME / "service-state.json").read_text())
 
 
-def pieces():
-    out = subprocess.run(["filefrag", str(DB)], capture_output=True, text=True).stdout
-    found = re.search(r": (\d+) extents? found", out)
-    return int(found[1]) if found else None
-
-
 def link_tree(source, target):
     shutil.copytree(source, target, copy_function=os.link, symlinks=True)
 
 
-def keep(minutes):
+def kept_update():
+    return json.loads((KEPT / "update.json").read_text()) if (KEPT / "db/database").is_file() else None
+
+
+def keep(pause=time.sleep):
+    """T3 names an update in its state file before it makes the copy, and deletes the copy only after the new version runs."""
     shutil.rmtree(NEXT, ignore_errors=True)
-    before, start, update = state().get("update") or {}, pieces(), None
-    print(f"Ready: press Update in T3 now. The database lies in {start} pieces.", flush=True)
-    end = time.monotonic() + minutes * 60
-    while time.monotonic() < end:
-        update = state().get("update") or {}
-        if update.get("id") in (None, before.get("id")):
-            time.sleep(0.5)
-            continue
+    update = state().get("update") or {}
+    versions = {k: update.get(k) for k in ("fromVersion", "targetVersion")}
+    while update.get("status") == "pending":
         if not NEXT.exists() and (RUNTIME / "db-backup" / update["id"]).is_dir():
             try:
                 NEXT.mkdir(parents=True)
@@ -70,30 +69,28 @@ def keep(minutes):
                 (NEXT / "update.json").write_text(json.dumps(update))
             except (OSError, shutil.Error) as why:
                 shutil.rmtree(NEXT, ignore_errors=True)
-                return finish(1, f"T3's copy could not be kept: {why}. After this update there is no way back.", action="keep", pieces=start)
-        if update["status"] != "pending":
-            break
-        time.sleep(0.2)
-    versions = {k: (update or {}).get(k) for k in ("fromVersion", "targetVersion")}
-    if (update or {}).get("status") == "committed" and (NEXT / "db/database").is_file():
+                return finish(1, f"T3's copy could not be kept: {why}. After this update there is no way back.", action="keep", **versions)
+        pause(0.2)
+        update = state().get("update") or {}
+    if update.get("status") == "committed" and (NEXT / "db/database").is_file():
         shutil.rmtree(KEPT, ignore_errors=True)
         NEXT.rename(KEPT)
-        return finish(0, f"Kept: the database and version {update['fromVersion']} from before the update.", action="keep", pieces=start, **versions)
+        return finish(0, f"Kept: the database and version {update['fromVersion']} from before the update.", action="keep", **versions)
     shutil.rmtree(NEXT, ignore_errors=True)
-    if (update or {}).get("id") in (None, before.get("id")):
-        return finish(1, "The Update button was not used. Nothing was kept.", action="keep", pieces=start)
-    return finish(1, f"The update ended as \"{update['status']}\" ({update.get('reason')}). Nothing new was kept.", action="keep", pieces=start, **versions)
-
-
-def kept_update():
-    return json.loads((KEPT / "update.json").read_text()) if (KEPT / "db/database").is_file() else None
+    if not update or update["id"] == (kept_update() or {}).get("id"):
+        return 0    # the state file changed for another reason
+    if update["status"] == "committed":
+        return finish(1, f"The update to {update['targetVersion']} was over before its copy could be kept. There is no way back from it.", action="keep", **versions)
+    return finish(0, f"The update ended as \"{update['status']}\" ({update.get('reason')}); T3 went back by itself. Nothing new was kept.", action="keep", **versions)
 
 
 def status():
     u = kept_update()
-    print(f"Kept: version {u['fromVersion']}, from before the update to {u['targetVersion']}." if u else "Nothing is kept.")
-    print(f"Running: {state()['activeVersion']}. The live database lies in {pieces()} pieces.")
-    return 0
+    out = subprocess.run(["filefrag", str(DB)], capture_output=True, text=True).stdout
+    found = re.search(r": (\d+) extents? found", out)
+    pieces = int(found[1]) if found else None
+    kept = f"Kept: version {u['fromVersion']}, from before the update to {u['targetVersion']}." if u else "Nothing is kept."
+    return finish(0, f"{kept}\nRunning: {state()['activeVersion']}. The live database lies in {pieces} pieces.", action="status", pieces=pieces)
 
 
 def move(source, target):
@@ -107,63 +104,91 @@ def systemctl(verb):
     subprocess.run(["systemctl", "--user", verb, UNIT], check=True, timeout=120)
 
 
-def install(version):
+def answers(version):
+    """Whether T3 itself says it is this version: its service counts as active while the server is still opening the database."""
+    try:
+        origin = json.loads((BASE / "userdata/server-runtime.json").read_text())["origin"]
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(origin + "/.well-known/t3/environment", timeout=5) as reply:
+            return json.load(reply)["serverVersion"] == version
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def install(version, pause):
     """The version installs itself as the service and as the `t3` command: T3's own way to go back, without a download."""
     t3 = str(RUNTIME / "versions" / version / "t3")
     env = {k: v for k, v in os.environ.items() if not k.startswith("T3")}
     subprocess.run([t3, "service", "install", "--allow-downgrade", "--base-dir", str(BASE)], check=True, timeout=600, env=env)
     subprocess.run([t3, "install"], check=True, timeout=120, env=env)
-    if state()["activeVersion"] != version or subprocess.run(["systemctl", "--user", "is-active", "-q", UNIT]).returncode:
-        raise RuntimeError(f"T3 {version} is not running")
+    for _ in range(ANSWER_SECONDS):
+        if answers(version):
+            return
+        pause(1)
+    raise RuntimeError(f"T3 {version} does not answer")
 
 
-def back(yes):
+def outside(*args):
+    """Run this script as a job of the system: stopping T3 ends everything that runs in T3."""
+    keep_env = [f"--setenv={k}={os.environ[k]}" for k in ("PATH", "T3CODE_HOME", "XDG_STATE_HOME") if k in os.environ]
+    print("Going back. T3 stops now; the result is also the last line of " + str(LOG), flush=True)
+    code = subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--wait", "--unit=t3-way-back-now", f"--setenv={OUTSIDE}=1", *keep_env,
+                           sys.executable, os.path.abspath(__file__), *args]).returncode
+    print(json.loads(LOG.read_text().splitlines()[-1])["result"] if code in (0, 1, 2) and LOG.exists() else f"The job ended with {code}: journalctl --user -u t3-way-back-now")
+    return code
+
+
+def back(yes, pause=time.sleep):
     u, now = kept_update(), state()["activeVersion"]
     if not u:
         return finish(1, "Nothing is kept, so there is nothing to go back to.", action="back")
     old, versions = u["fromVersion"], RUNTIME / "versions"
+    row = {"action": "back", "fromVersion": now, "toVersion": old}
     if now != u["targetVersion"]:
-        return finish(1, f"T3 runs {now}, but the kept copy is from before {u['targetVersion']}. Nothing was changed.", action="back")
+        return finish(1, f"T3 runs {now}, but the kept copy is from before {u['targetVersion']}. Nothing was changed.", **row)
     aside = BASE / "way-back" / time.strftime("newer-%Y%m%dT%H%M%SZ", time.gmtime())
     if not yes:
-        print(f"Would go back from {now} to {old}. T3 restarts, and what runs in it stops.\n"
-              f"Chats written since the update are then no longer shown. They stay in {aside.parent}/newer-<time>.\nTo do it: t3-way-back back --yes")
-        return 1
+        return finish(1, f"Would go back from {now} to {old}. T3 restarts, and what runs in it stops.\n"
+                         f"Chats written since the update are then no longer shown. They stay in {aside.parent}/newer-<time>.\nTo do it: t3-way-back back --yes", **row)
+    if OUTSIDE not in os.environ:
+        return outside("back", "--yes")
     if not (versions / old).exists():
         link_tree(KEPT / "runtime", versions / old)
-    today_is_aside = False    # from then on, whatever lies at the live path is the kept database
     try:
         systemctl("stop")
+    except (OSError, subprocess.SubprocessError) as why:
+        subprocess.run(["systemctl", "--user", "start", UNIT])
+        return finish(1, f"T3 could not be stopped ({why}). Nothing was moved.", **row)
+    today_is_aside = False    # from then on, whatever lies at the live path is the kept database
+    try:
         aside.mkdir()
         move(DB, aside / DB.name)
         today_is_aside = True
         move(KEPT / "db/database", DB)
-        install(old)
+        install(old, pause)
     except Exception as why:
         try:
-            if aside.exists():    # T3 was stopped, so files may have moved
-                systemctl("stop")
-                if today_is_aside:
-                    move(DB, KEPT / "db/database")
-                move(aside / DB.name, DB)
-                aside.rmdir()
-            install(now)
+            systemctl("stop")
+            if today_is_aside:
+                move(DB, KEPT / "db/database")
+            move(aside / DB.name, DB)
+            aside.rmdir()
+            install(now, pause)
         except Exception as second:
             return finish(2, f"T3 IS NOT RUNNING. Going back failed ({why}), and so did undoing it ({second}). Today's database: {aside} or {DB}. "
-                             f"The kept one: {KEPT / 'db'}.", action="back", fromVersion=now, toVersion=old)
-        return finish(1, f"Going back failed ({why}). T3 runs {now} again with today's chats.", action="back", fromVersion=now, toVersion=old)
+                             f"The kept one: {KEPT / 'db'}.", **row)
+        return finish(1, f"Going back failed ({why}). T3 runs {now} again with today's chats.", **row)
     shutil.rmtree(KEPT)
-    return finish(0, f"T3 runs {old} again, with the chats from before the update. Later chats are in {aside}.", action="back", fromVersion=now, toVersion=old)
+    return finish(0, f"T3 runs {old} again, with the chats from before the update. Later chats are in {aside}.", **row)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="action", required=True)
-    sub.add_parser("keep").add_argument("--wait", type=float, default=360, metavar="MINUTES")
     sub.add_parser("status")
     sub.add_parser("back").add_argument("--yes", action="store_true")
+    sub.add_parser("keep")
     a = p.parse_args()
-    return keep(a.wait) if a.action == "keep" else back(a.yes) if a.action == "back" else status()
+    return back(a.yes) if a.action == "back" else keep() if a.action == "keep" else status()
 
 
 if __name__ == "__main__":
