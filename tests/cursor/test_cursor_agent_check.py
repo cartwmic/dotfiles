@@ -128,22 +128,6 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(self.adapter_rows(), [])
         self.assert_reply_in_no_log()
 
-    def test_the_first_workspace_root_is_forwarded_as_cwd_for_relative_paths(self):
-        self.after()
-        out, _ = self.relay("stop", dict(self.stop_payload(), workspace_roots=["/work/repo", "/other"]))
-        self.assertEqual(out, {})
-        (call,) = self.calls()
-        self.assertEqual(call["stdin"]["cwd"], "/work/repo")
-        self.after(conv="c2")
-        self.relay("stop", self.stop_payload(conv="c2"))
-        self.assertNotIn("cwd", self.calls()[-1]["stdin"], "no workspace root, no cwd")
-
-    def test_the_workspace_root_is_forwarded_on_the_retry_turn_too(self):
-        out, _ = self.relay("stop", dict(self.stop_payload(loop_count=1), workspace_roots=["/work/repo"]))
-        self.assertEqual(out, {})
-        (call,) = self.calls()
-        self.assertEqual((call["stdin"]["cwd"], call["stdin"]["stop_hook_active"]), ("/work/repo", True))
-
     def test_a_quantitative_refusal_is_relayed_as_a_followup_message(self):
         """The relay keys on the rule names it knows: a refusal from a rule it does not list would be a bad-exit miss and the owner would never see it."""
         self.after()

@@ -1,5 +1,5 @@
 {{- /* coordinator_hook_off: "true" when this machine installs none of the coordinator's hooks, "false" when it installs them. Prints a bare word, read with `eq (includeTemplate "coordinator_hook_off" .) "true"`.
-The coordinator's hooks are the T3 hook entries in ~/.claude/settings.json and ~/.cursor/hooks.json, the lead turn-end Stop hook, the door (hooks/door.json) and the two Pi extension configs
+The coordinator's hooks are the T3 hook entries in ~/.claude/settings.json and ~/.cursor/hooks.json, the lead turn-end Stop hook and the two Pi extension configs
 (lead-turn-end, coordinator-helper-gate). Off means each of them is removed or switched off at the next apply, and no coordinator checkout is run while rendering.
   axon-work-computer  on, as before (the work Mac runs its own coordinator).
   personal            OFF by default: the personal profile does not depend on ~/git/coordinator. On when the machine is the agent host pod (container.enabled: the coordinator runs there),

@@ -107,6 +107,7 @@ class CursorShellGuard(unittest.TestCase):
                 self.assertDenied(profile, shell("git commit -m x", cwd=str(live)), "refused in agent sessions")
                 self.assertPasses(profile, shell("git commit -m x", cwd="/tmp"))
 
+    @unittest.skipIf(os.environ.get("HOOKS_RENDER_PROFILE") == "personal", "the door rule is on the work computer only")
     def test_a_command_at_a_door_is_denied_once_with_the_rule_text_and_the_conversation_names_the_run(self):
         # The classifier's door rule asks the coordinator's renderer (a stub here) for the rules at `gh pr create`; Cursor's payload carries conversation_id, which names the run.
         home = Path(tempfile.mkdtemp())
