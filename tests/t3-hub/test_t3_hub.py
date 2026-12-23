@@ -515,7 +515,7 @@ class LinuxSettingsTest(unittest.TestCase):
     def test_a_new_thread_starts_on_opus_5_6_unless_another_model_was_picked_in_t3(self):
         script, _ = self.render()
         self.assertEqual(json.loads(run_script(script, FIXTURE))["defaultModelSelection"], {"instanceId": "claudeAgent", "model": "claude-opus-5-6"})
-        for picked in ({"instanceId": "codex", "model": "gpt-6"}, {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"}, None):
+        for picked in ({"instanceId": "codex", "model": "gpt-6"}, {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"}, {"instanceId": "claude-hub", "model": "claude-opus-5-5"}, None):
             doc = json.loads(FIXTURE)
             doc.pop("defaultModelSelection")
             if picked:

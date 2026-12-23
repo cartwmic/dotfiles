@@ -59,7 +59,6 @@ class ModifyScript(unittest.TestCase):
             with self.subTest(profile=profile):
                 s = self.modify(profile, {})
                 self.assertEqual("%s/%s" % (s["defaultProvider"], s["defaultModel"]), DEFAULT[profile])
-                self.assertEqual(s["defaultProvider"], "claude-compat" if profile == "personal" else "anthropic")
                 self.assertEqual(s["defaultThinkingLevel"], "high")
                 self.assertEqual(s["compaction"], {"enabled": False, "reserveTokens": 100000})
                 self.assertEqual(s["codemode"], {"mode": "only"})

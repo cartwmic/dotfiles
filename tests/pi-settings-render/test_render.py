@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 TEMPLATE = ROOT / ".chezmoitemplates" / "pi_settings_desired"
+MODELS = ROOT / "dot_pi/private_agent/private_models.json.tmpl"
 
 
 # The local data keys the work profile requires (docs/profiles.md, "Local data keys"); placeholder values.
@@ -26,14 +27,14 @@ WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gatew
              "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
 
 
-def render(profile):
+def render(profile, template=TEMPLATE):
     with tempfile.TemporaryDirectory() as home:
         config = Path(home) / "chezmoi.yaml"
         config.write_text("{}\n")  # no hooks from the developer's own config
         result = subprocess.run(
-            ["chezmoi", "--source", str(source_slice.source_for(TEMPLATE.read_text(encoding="utf-8"))), "--config", str(config), "--destination", home,
+            ["chezmoi", "--source", str(source_slice.source_for(template.read_text(encoding="utf-8"))), "--config", str(config), "--destination", home,
              "execute-template", "--override-data", json.dumps({"profile": profile, **(WORK_DATA if profile == "axon-work-computer" else {})})],
-            input=TEMPLATE.read_text(encoding="utf-8"), capture_output=True, text=True, timeout=120,
+            input=template.read_text(encoding="utf-8"), capture_output=True, text=True, timeout=120,
         )
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
@@ -63,6 +64,14 @@ class SettingsRenderTests(unittest.TestCase):
                 reserve = render(profile)["compaction"]["reserveTokens"]
                 self.assertEqual(reserve, 100000)
                 self.assertGreater(int(0.8 * reserve), 13107)  # Pi default cap that was hit
+
+    def test_pi_on_personal_knows_opus_5_6_with_the_size_and_price_of_5_5(self):
+        """Pi's own catalog has no Opus 5.6 for our Claude provider: without this entry Pi would start on a model it does not know."""
+        model = {m["id"]: m for m in render("personal", MODELS)["providers"]["claude-compat"]["models"]}[render("personal")["defaultModel"]]
+        self.assertEqual((model["id"], model["api"]), ("claude-opus-5-6", "claude-compat-messages"))
+        self.assertEqual((model["contextWindow"], model["maxTokens"], model["reasoning"], model["input"]), (1000000, 128000, True, ["text", "image"]))
+        self.assertEqual(model["cost"], {"input": 4, "output": 20, "cacheRead": 0.2, "cacheWrite": 5})
+        self.assertEqual({k for k, v in model["thinkingLevelMap"].items() if v}, {"low", "medium", "high", "xhigh", "max"})
 
     def test_opus_is_medium_and_every_other_model_keeps_its_level(self):
         # Models with no modelThinkingLevels entry (other providers, /model switches, resumes) follow defaultThinkingLevel,
