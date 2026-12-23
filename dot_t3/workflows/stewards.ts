@@ -33,7 +33,7 @@ function ownerGetter(helpers: OwnerHelpers, run: string) {
       return cached;
     });
 }
-// The ends worth telling the Coordinator: a failure the watchdog counts, an audit that never settled, an unanswered flag, a damaged threads file. A routine end (skipped, quiet, healthy, link-renewed, info-logged) sends nothing.
+// The ends worth telling the Coordinator: a failure the watchdog counts, work a steward could not finish, an unanswered flag, a damaged threads file. A routine end (skipped, quiet, healthy, link-renewed, info-logged) sends nothing.
 function isNoticeOutcome(outcome: string): boolean {
   return outcome.endsWith("-failed") || outcome === "failed" || outcome === "incomplete" || outcome === "flag-timeout" || outcome === "threads-file-corrupt";
 }
@@ -68,7 +68,7 @@ function settledThisRun(skill: string, runId: string): boolean {
   }
   return false;
 }
-// How long a run waits for that row once its first turn ended, and how often it looks. STEWARD_SETTLE_WAIT_MS and STEWARD_SETTLE_POLL_MS replace them (the tests).
+// How long a run waits for that row once the audit submitted its result, and how often it looks. STEWARD_SETTLE_WAIT_MS and STEWARD_SETTLE_POLL_MS replace them (the tests).
 const settleWaitMs = () => Number(process.env.STEWARD_SETTLE_WAIT_MS || 120 * 60_000);
 async function waitForSettle(skill: string, runId: string, until: number): Promise<boolean> {
   while (!settledThisRun(skill, runId)) {
@@ -99,9 +99,10 @@ function reasonWords(reason = ""): string {
 function countBy(words: string[]): string {
   return [...new Set(words)].map((w) => `${words.filter((x) => x === w).length} ${w}`).join(", ");
 }
-// The message for the rows a settled run has to send, or HEALTHY when there are none. `first_seen` is the day the finding got its verdict: standing.py moves it when the verdict changes. `notRead` is what the audit could not read; undefined means that is not known, which is not the same as none.
+const ALL_CLEAR = "HEALTHY";
+// The message for the rows a settled run has to send, or ALL_CLEAR when there are none. `first_seen` is the day the finding got its verdict: standing.py moves it when the verdict changes. `notRead` is what the audit could not read; undefined means that is not known, which is not the same as none.
 export function findingsMessage(send: LedgerRow[], notRead: string[] | undefined, ledgerFile: string): string {
-  if (!send.length) return "HEALTHY";
+  if (!send.length) return ALL_CLEAR;
   const counts = `${countBy(send.map((r) => reasonWords(r.reason)))}; ${countBy(send.map((r) => r.verdict))}`;
   return [
     `Findings: ${send.length} (${counts}). Not read: ${notRead?.length ?? "not known"}. Every open finding: ${ledgerFile}`,
@@ -168,10 +169,10 @@ interface StewardSpec {
   minDaysSinceLastRun?: number;
   // Seat from ~/.config/agent-harness/seat-models.json (default "scout"; Monday retro publishing jobs use "lead").
   seat?: "scout" | "lead";
-  // Per-turn timeout string (default "10 minutes"; longer for multi-PR Monday retro jobs).
+  // Time limit of the whole read, longer than QUIET (default DEFAULT_TIMEOUT; longer for a scan, an audit or the Monday retro jobs).
   timeout?: string;
   precheck?: Precheck;
-  // `coordinator`: a reply that is not HEALTHY goes to the Coordinator thread as one plain message (`sendToThread`) and opens no card. `deliverHeader` starts the message (default `<name>:`).
+  // `coordinator`: a finding goes to the Coordinator thread as one plain message (`sendToThread`) and opens no card. `deliverHeader` starts the message (default `<name>:`).
   deliver?: "coordinator";
   deliverHeader?: string;
   // Run once after a delivered message, in its own journaled step: `python3 -I <skills>/<skill>/scripts/<script> <args> --run-id <the precheck's run id>`. A failure logs `ack-failed` and does not fail the run. A message whose text was partly lost is not acked: the next run sends its findings again.
@@ -270,30 +271,17 @@ function saveStewardThread(name: string, threadId: string): boolean {
   }
 }
 
-// Whether a steward's reply is the bare all-clear the prompt asks for. Trim it; strip one matching wrapper around the whole reply (`**`, `*`, `__`, `_` or a backtick) and trim again; strip at most one
-// trailing `.` or `!` (before or after the wrapper); then it must be exactly HEALTHY or NONE, in any case. An empty reply is healthy. Anything else is a report, and extra words after the token
-// ("HEALTHY but X", "HEALTHY - nothing to report") count as one: the prompt says to reply with the bare token, so words after it mean there is something to read.
-function unwrapReply(reply: string): string {
-  const stripEnd = (t: string) => t.replace(/[.!]$/, "").trim();
-  let t = stripEnd(reply.trim());
-  for (const w of ["**", "__", "*", "_", "`"]) {
-    if (t.length > 2 * w.length && t.startsWith(w) && t.endsWith(w)) {
-      t = stripEnd(t.slice(w.length, t.length - w.length).trim());
-      break;
-    }
-  }
-  return t;
-}
-export function isHealthyReply(reply: string): boolean {
-  const t = unwrapReply(reply);
-  return t === "" || /^(HEALTHY|NONE)$/i.test(t);
-}
-// A flagged reply that begins with the all-clear word (`HEALTHY but ...`): the false-flag measure, logged on the `flagged` row.
-export function startsWithAllClear(reply: string): boolean {
-  return /^(HEALTHY|NONE)\b/i.test(unwrapReply(reply));
-}
+// What a steward hands back, as data that T3 checks. `status` alone decides what the run does with it.
+const StewardResult = Schema.Struct({ status: Schema.Literals(["healthy", "finding", "could-not-finish"]), text: Schema.String });
+// A turn can end while a script it started still runs; the script's end starts a new turn, and that one submits the result. `quiet` is T3's own wait for it: how long the thread may stay still after a turn
+// without a result, before T3 asks for the result. The longest gap seen is 644 seconds. T3 ignores `quiet` without `returns`.
+const QUIET = "12 minutes";
+// T3 counts the time limit from the first turn's start, over every later turn and wait. The default ends before the next steward on the same thread starts: board-grooming at 07:00, board-gaps at 07:20.
+const DEFAULT_TIMEOUT = "19 minutes";
 
-const REPLY_RULE = "Reply HEALTHY if there is nothing to report, otherwise report only what needs Michael, with exact names and sources.";
+const RESULT_RULE =
+  "Your result has a `status` and a `text`; the text is your reply, and nothing else you write is read. `healthy`: there is nothing to report. `finding`: the text is the report. `could-not-finish`: you could not do the work; the text says why.";
+const REPLY_RULE = "Report only what needs Michael, with exact names and sources; with nothing to report, the status is `healthy`.";
 // Most tasks are read-only scouts; the Monday intent replay runs on the Lead seat and publishes one shartifacts page. None of them tells a model to run a retired command.
 const SCOUT_RULE = "Read-only: change nothing.";
 // The Monday intent replay publishes exactly one page on shartifacts (as the legacy retro lead did); everything else stays forbidden.
@@ -305,15 +293,15 @@ const STEWARDS: StewardSpec[] = [
     threadKey: "steward-x-list",
     trigger: daily("06:00"),
     project: SCRATCH_PROJECT,
-    // The scan takes about 12 minutes (about 4,000 posts), so the turn needs more than the 10-minute default.
+    // The scan takes about 12 minutes (about 4,000 posts), so the read needs more than the default.
     timeout: "30 minutes",
     task:
       "Daily scan of Michael's X list for bot-phrase candidates: accounts whose recent posts or replies hold the stock bot phrases (repeated phrases, reply-guy templates, crypto or giveaway pitches). " +
       "You have no X tool. Use the x-list tool on this pod, which reads X through a saved login in a headless Chrome. Run it from ~/git/coordinator: `mkdir -p $HOME/tmp/x-scan/$(date +%F) && tools/x-list/x-chrome ensure && XDG_STATE_HOME=$HOME/tmp/x-scan/$(date +%F) node --experimental-strip-types tools/x-list/main.ts scan`. Use a new folder for each day (the date), because the scan never lists an account that is already in an undecided batch in its state folder. " +
-      "Run the `mkdir -p` part by itself first, so the folder exists. Then start the rest of that command (from `tools/x-list/x-chrome ensure` on, with the `XDG_STATE_HOME=$HOME/tmp/x-scan/$(date +%F)` prefix, run from ~/git/coordinator) as a background command in one subshell with its output going to a file in the same state folder: `( cd ~/git/coordinator && ... ) > $HOME/tmp/x-scan/$(date +%F)/scan.out 2>&1 &`, and note the process id (`$!`). Then wait for it in this same turn: run `timeout 550 tail --pid=<pid> -f /dev/null` again and again, each call with a tool timeout of 600000 ms. When a wait ends with exit status 124, the 550 seconds ran out and the process is still running, so wait again; when it ends with exit status 0, the process has ended. The scan takes about 12 minutes, so expect at least two waits. Read scan.out only after a wait returns 0, then take the printed lines from it. You must not end your turn, and must not say you will report later, while the process runs: your reply is the result. It prints `scan: <pass id>`, `result:`, `read:` and `candidates: N`. " +
-      "When N is above 0, read the `scan-candidate` rows for that pass id in $HOME/tmp/x-scan/<today's date>/x-list/log.jsonl, and for each account give the link https://x.com/<handle>, the matched phrases and one line on why. When N is 0, reply with the bare word NONE and nothing else (no scan id, no counts, no explanation: they are in the log). " +
+      "Run the `mkdir -p` part by itself first, so the folder exists. Then start the rest of that command (from `tools/x-list/x-chrome ensure` on, with the `XDG_STATE_HOME=$HOME/tmp/x-scan/$(date +%F)` prefix, run from ~/git/coordinator) as a background command in one subshell with its output going to a file in the same state folder: `( cd ~/git/coordinator && ... ) > $HOME/tmp/x-scan/$(date +%F)/scan.out 2>&1 &`, and note the process id (`$!`). Then wait for it in this same turn: run `timeout 550 tail --pid=<pid> -f /dev/null` again and again, each call with a tool timeout of 600000 ms. When a wait ends with exit status 124, the 550 seconds ran out and the process is still running, so wait again; when it ends with exit status 0, the process has ended. The scan takes about 12 minutes, so expect at least two waits. Read scan.out only after a wait returns 0, then take the printed lines from it. You must not end your turn, and must not say you will report later, while the process runs. It prints `scan: <pass id>`, `result:`, `read:` and `candidates: N`. " +
+      "When N is above 0, read the `scan-candidate` rows for that pass id in $HOME/tmp/x-scan/<today's date>/x-list/log.jsonl, and for each account give the link https://x.com/<handle>, the matched phrases and one line on why. When N is 0, the status is `healthy` (no scan id, no counts, no explanation: they are in the log). " +
       "Run only `x-chrome ensure` and `scan`: never run `pass`, `phrase-block`, `phrase-decline`, `enable-blocking` or `import-session`. Read-only: never post, like, follow, block, mute or message; Michael decides what goes on the blocklist. " +
-      "If the scan does not finish with `result: done` (Chrome does not start, the login has expired, X stopped it), say so in one line with the reason it printed.",
+      "If the scan does not finish with `result: done` (Chrome does not start, the login has expired, X stopped it), the status is `could-not-finish`, with the reason it printed in one line.",
   },
   {
     name: "steward-x-list-audit",
@@ -326,9 +314,9 @@ const STEWARDS: StewardSpec[] = [
     task:
       "Weekly audit of the X blocklist (it runs on Sundays): check that the accounts on it really are AI slop or automated. " +
       "You have no X tool. The blocklist is the `settled` entries with `how` = `blocked` in ~/.local/state/x-list/state.json (each has `handle` and `at`). Pick up to 30 handles with the latest `at` that the last audit did not read (the `audit-read` rows of the last run in ~/.local/state/x-chrome/audit-read.jsonl list what it read), plus 10 older ones at random, and write them one per line to $HOME/tmp/x-audit/names.txt (run `mkdir -p $HOME/tmp/x-audit` first). " +
-      "Then run from ~/git/coordinator: `tools/x-list/x-chrome ensure && node --experimental-strip-types tools/x-list/main.ts audit-read --handles-file $HOME/tmp/x-audit/names.txt --out $HOME/tmp/x-audit/reads.json`. Start that whole command (from `tools/x-list/x-chrome ensure` on, run from ~/git/coordinator) as a background command in one subshell with its output going to a file in the same state folder: `( cd ~/git/coordinator && ... ) > $HOME/tmp/x-audit/audit.out 2>&1 &` (the folder already exists from the `mkdir -p` above), and note the process id (`$!`). Then wait for it in this same turn: run `timeout 550 tail --pid=<pid> -f /dev/null` again and again, each call with a tool timeout of 600000 ms. When a wait ends with exit status 124, the 550 seconds ran out and the process is still running, so wait again; when it ends with exit status 0, the process has ended. 40 profiles take 5 to 12 minutes, so expect one or two waits. Read audit.out only after a wait returns 0, then take the printed lines from it. You must not end your turn, and must not say you will report later, while the process runs: your reply is the result. " +
+      "Then run from ~/git/coordinator: `tools/x-list/x-chrome ensure && node --experimental-strip-types tools/x-list/main.ts audit-read --handles-file $HOME/tmp/x-audit/names.txt --out $HOME/tmp/x-audit/reads.json`. Start that whole command (from `tools/x-list/x-chrome ensure` on, run from ~/git/coordinator) as a background command in one subshell with its output going to a file in the same state folder: `( cd ~/git/coordinator && ... ) > $HOME/tmp/x-audit/audit.out 2>&1 &` (the folder already exists from the `mkdir -p` above), and note the process id (`$!`). Then wait for it in this same turn: run `timeout 550 tail --pid=<pid> -f /dev/null` again and again, each call with a tool timeout of 600000 ms. When a wait ends with exit status 124, the 550 seconds ran out and the process is still running, so wait again; when it ends with exit status 0, the process has ended. 40 profiles take 5 to 12 minutes, so expect one or two waits. Read audit.out only after a wait returns 0, then take the printed lines from it. You must not end your turn, and must not say you will report later, while the process runs. " +
       "Read $HOME/tmp/x-audit/reads.json (bio and up to 5 recent posts per handle; read any `note` and `stop`) and give a verdict per name (correct, doubtful, or wrong) with one line on why. " +
-      `${SCOUT_RULE} The one exception is the files under $HOME/tmp/x-audit. Run only \`x-chrome ensure\` and \`audit-read\`: never run \`pass\`, \`phrase-block\`, \`phrase-decline\`, \`enable-blocking\` or \`import-session\`, and never block, unblock, follow, like or post; Michael decides what changes. If audit-read stops or cannot reach X, say so in one line with the reason. If every name looks right, reply with the bare word HEALTHY and nothing else; otherwise list only the doubtful and wrong ones.`,
+      `${SCOUT_RULE} The one exception is the files under $HOME/tmp/x-audit. Run only \`x-chrome ensure\` and \`audit-read\`: never run \`pass\`, \`phrase-block\`, \`phrase-decline\`, \`enable-blocking\` or \`import-session\`, and never block, unblock, follow, like or post; Michael decides what changes. If audit-read stops or cannot reach X, the status is \`could-not-finish\`, with the reason in one line. If every name looks right, the status is \`healthy\`; otherwise list only the doubtful and wrong ones.`,
   },
   {
     name: "steward-token-efficiency",
@@ -341,8 +329,8 @@ const STEWARDS: StewardSpec[] = [
     task:
       "Daily weekly-limit warning: say whether an account's weekly limit would run out before it resets, at the pace in the reading below. " +
       "The `Check output:` section is the whole evidence: which accounts, how much is used, the pace, when the limit runs out and when it resets. Report only an account that would run out before its reset, with those numbers. " +
-      "If there is no `Check output:` section, or it says that the limits hub or an account could not be read, say plainly that the burn-rate reading is missing (and for which account, if only one) and that today's limits are not checked. Never reply HEALTHY then, and never guess a number. " +
-      `${SCOUT_RULE} Reply HEALTHY only when there is a reading for every account and no limit would run out before its reset.`,
+      "If there is no `Check output:` section, or it says that the limits hub or an account could not be read, say plainly that the burn-rate reading is missing (and for which account, if only one) and that today's limits are not checked. That is a `finding`, never `healthy`; never guess a number. " +
+      `${SCOUT_RULE} The status is \`healthy\` only when there is a reading for every account and no limit would run out before its reset.`,
   },
   {
     name: "steward-token-burn-rate",
@@ -353,7 +341,7 @@ const STEWARDS: StewardSpec[] = [
     precheck: { kind: "steward-check", script: "burn-check.ts", args: [], schedule: "burn-rate", optional: false, timeoutMs: 300_000 },
     task:
       "The weekly-limit burn-rate check found a new gap: at the current pace an account's weekly limit runs out before it resets (the check output below has the numbers). " +
-      `Say which account, when it runs out against when it resets, and which work to cut or defer to close the gap. ${SCOUT_RULE} Reply HEALTHY only if the numbers below show no real gap.`,
+      `Say which account, when it runs out against when it resets, and which work to cut or defer to close the gap. ${SCOUT_RULE} The status is \`healthy\` only if the numbers below show no real gap.`,
   },
   {
     name: "steward-retro",
@@ -362,7 +350,7 @@ const STEWARDS: StewardSpec[] = [
     project: SCRATCH_PROJECT,
     task:
       "Daily retro of today's agent work: find recurring mistakes and friction (the same correction twice, repeated review findings, failed or stalled runs) " +
-      "from ~/.local/state/agent-ops/*.jsonl and today's session records, and from the retro repo ~/git/retro when it has anything newer (its entry point is ~/git/retro/src/retro-cli/main.ts). Read-only: change nothing. Name each pattern with evidence and a suggested fix; otherwise reply NONE.",
+      "from ~/.local/state/agent-ops/*.jsonl and today's session records, and from the retro repo ~/git/retro when it has anything newer (its entry point is ~/git/retro/src/retro-cli/main.ts). Read-only: change nothing. Name each pattern with evidence and a suggested fix; with none, the status is `healthy`.",
     mondayTask:
       "It is Monday: also do the weekly retro over the last 7 days, and say which patterns repeat across days, not only today's. The latest weekly mistakes report URL is in the `steward-retro-mistakes-report` row of ~/.local/state/agent-ops/workflows.jsonl (its detail): read that page too.",
   },
@@ -374,7 +362,7 @@ const STEWARDS: StewardSpec[] = [
     project: SCRATCH_PROJECT,
     // Runs the weekly report and logs the page URL. It never wakes a model, as the legacy mistakes-weekly check never woke the lead; the task is only used if a later change makes the check wake.
     precheck: { kind: "mistakes-report", timeoutMs: 15 * 60_000 },
-    task: `Read the weekly mistakes report named below and report the patterns that repeat. ${SCOUT_RULE} Reply NONE if there is nothing new.`,
+    task: `Read the weekly mistakes report named below and report the patterns that repeat. ${SCOUT_RULE} The status is \`healthy\` if there is nothing new.`,
   },
   {
     name: "steward-retro-intent-replay",
@@ -389,7 +377,7 @@ const STEWARDS: StewardSpec[] = [
       "For each, generate the Owner intent block with `review-intent` and run one fresh Opus reviewer on its merged head against that block. " +
       "On the personal profile `review-intent` verifies the `land` record cited by the PR's `Intent:` line, or reads the legacy change record for the merged head if that line is absent. On exit 2, skip the PR and list it as unreviewable with the reason. " +
       "Publish one page of the departures on shartifacts, each with its PR link, and put the page link in your reply. " +
-      `${PUBLISH_PAGE_RULE} Reply NONE, and publish no page, if no PR departs from its intent.`,
+      `${PUBLISH_PAGE_RULE} If no PR departs from its intent, publish no page: the status is \`healthy\`.`,
   },
   {
     name: "steward-obligations",
@@ -416,7 +404,7 @@ const STEWARDS: StewardSpec[] = [
       "3. Run adapt_inputs.py with the contents of OUT/ADAPT-ARGS.txt plus one flag for each file in OUT/extra/. Extract with read-only Haiku helpers, giving each OUT/OPEN-TARGETS.tsv: a restated ask reuses the exact target text of an open row. Leave each row's `source` as the `file` or the `origin` from SOURCES.tsv. " +
       "4. Merge the extract output AND OUT/carry.tsv together with merge_obligations.py into OUT/OBLIGATIONS.tsv (settle refuses when a carried row is missing), shard it, and probe every shard with read-only helpers into OUT/VERDICTS.tsv. When there is nothing to extract, merge carry.tsv alone; when there is nothing at all, use `settle --empty`. " +
       "5. Run `python3 -I <skill>/scripts/standing.py settle --out OUT`. On a refusal, fix the cause it names and run it again; never edit the ledger by hand. " +
-      "Do not end your turn, and do not reply, until every helper has returned and `standing.py settle` has succeeded: run helpers in the foreground, or wait for every background task; never reply with a progress note. Then reply SETTLED and nothing else: the findings are sent from settle's own output, not from your reply. " +
+      "Do not end your turn, and do not reply, until every helper has returned and `standing.py settle` has succeeded: run helpers in the foreground, or wait for every background task; never reply with a progress note. Then the status is `healthy` and the text SETTLED: the findings are sent from settle's own output, not from your reply. " +
       "Do not vouch or publish a report. Read-only except OUT and the ledger the script keeps: change no repo, thread or Plane item.",
   },
   {
@@ -625,14 +613,14 @@ for (const spec of STEWARDS) {
       }
       const seatModel = JSON.parse(loaded.scoutJson);
       const seatTitle = spec.seat === "lead" ? "Lead" : "Scout";
-      const turnTimeout = spec.timeout ?? "10 minutes";
+      const turnTimeout = spec.timeout ?? DEFAULT_TIMEOUT;
       // One line that lets the steward report a problem it can work around, then carry on (agent-report writes one line to a log; nobody answers it). RUN and STAGE are single-quoted, a `'` inside escaped.
       const shq = (v: string) => "'" + v.split("'").join("'\\''") + "'";
       const reportLine = `If something blocks or hampers you and you can still go on (a tool fails, this brief is wrong, a limit is too tight, access is missing), run \`agent-report ${shq(spec.name)} 'run-steward' ${spec.seat ?? "scout"} "one line"\`, then keep working. Whatever it prints, carry on; do not stop or ask. Nothing answers it; it is read later.`;
       // Scout is a model setting with no role file, so the brief itself carries the standing rules of a daily read.
       const dailyRule = seatTitle === "Scout" ? "This is one thread, continued on every run: read your earlier turns first and report only what changed. Give the source of every number.\n" : "";
-      const brief = `Seat: ${seatTitle} — ${loaded.label}\n${dailyRule}${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}\n\n${reportLine}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
-      const fresh = { project: spec.project, model: seatModel, title: spec.name, brief, timeout: turnTimeout };
+      const brief = `Seat: ${seatTitle} — ${loaded.label}\n${dailyRule}${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}\n\n${RESULT_RULE}\n${reportLine}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
+      const fresh = { project: spec.project, model: seatModel, title: spec.name, brief, returns: StewardResult, quiet: QUIET, timeout: turnTimeout };
 
       // Continue the saved thread.
       // - If the turn failed on a live thread (`reused.thread` is attached, e.g. turn timeout or transient provider error),
@@ -641,7 +629,7 @@ for (const spec of STEWARDS) {
       // - A new thread is saved as soon as it exists, whether or not its first turn worked (`agent.try` hands the thread back on a failed turn), so a failed first turn never leaves
       //   no saved thread and a fresh one on the next run. `thread-saved` is logged inside the journaled save step, once per new thread (a resumed run does not re-run a finished step).
       //   It is not a failure outcome (`isWorkflowFailureOutcome`) and not in `COMPLETED_OUTCOME`, so the watchdog and `completedWithin` ignore it.
-      let res: { value?: unknown; thread?: { threadId?: string } } | undefined;
+      let res: { value: { status: string; text: string }; thread?: { threadId?: string } } | undefined;
       if (loaded.threadId) {
         // A continued thread keeps its old model, so give it today's row first. If that fails, the run goes on: a lost thread is handled below, and the log says the model may be old.
         yield* step(
@@ -653,7 +641,7 @@ for (const spec of STEWARDS) {
             return { ok: set.ok };
           }),
         );
-        const reused = yield* agent.try("run-steward", { thread: { threadId: loaded.threadId }, brief, timeout: turnTimeout });
+        const reused = yield* agent.try("run-steward", { thread: { threadId: loaded.threadId }, brief, returns: StewardResult, quiet: QUIET, timeout: turnTimeout });
         if (reused.outcome === "done") {
           res = reused;
         } else if (reused.thread?.threadId) {
@@ -678,10 +666,11 @@ for (const spec of STEWARDS) {
           );
         }
       }
-      let freshRes: { outcome: string; reason?: unknown; value?: unknown; thread?: { threadId?: string } } | undefined;
+      let freshRes: { outcome: string; reason?: unknown; thread?: { threadId?: string } } | undefined;
       if (!res) {
-        freshRes = yield* agent.try(loaded.threadId ? "run-steward-new-thread" : "run-steward", fresh);
-        if (freshRes.outcome === "done") res = freshRes;
+        const started = yield* agent.try(loaded.threadId ? "run-steward-new-thread" : "run-steward", fresh);
+        freshRes = started;
+        if (started.outcome === "done") res = started;
       }
 
       const threadId = String((res ?? freshRes)?.thread?.threadId ?? "");
@@ -695,8 +684,8 @@ for (const spec of STEWARDS) {
           return { saved };
         }),
       );
-      if (!res && freshRes) {
-        const reason = String(freshRes.reason ?? "turn failed");
+      if (!res) {
+        const reason = String(freshRes?.reason ?? "turn failed");
         yield* step(
           "log-first-turn-failed",
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
@@ -708,8 +697,9 @@ for (const spec of STEWARDS) {
         return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
       }
 
-      let reply = String(res?.value ?? "").trim();
-      // A steward with an ack reports from its settled output only. Its helpers can outlive the first turn, so that turn's reply (a progress note, HEALTHY, nothing) says nothing about the audit: wait for the
+      let status = res.value.status;
+      let reply = res.value.text.trim();
+      // A steward with an ack reports from its settled output only. Its helpers can outlive the first turn, so what it submits, could-not-finish too, says nothing about the audit: wait for the
       // settle row of THIS run, then write the message from the settled rows (settledReport). No model writes it, so what is acked is what was sent. No row in time, or no message: nothing is sent or acked,
       // the Coordinator is told, and the next run's check still sees the unacked findings.
       // The deadline has its own journaled step, so a restart during the wait does not start it again.
@@ -747,9 +737,20 @@ for (const spec of STEWARDS) {
         );
         if (!report.ok) return yield* end({ outcome: "report-failed", summary: report.text });
         reply = report.text;
+        status = reply === ALL_CLEAR ? "healthy" : "finding";
       }
-      const needsAttention = reply.length > 0 && !isHealthyReply(reply);
-      if (!needsAttention) {
+      if (status === "could-not-finish") {
+        yield* step(
+          "log-incomplete",
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            appendWorkflowLog(spec.name, "incomplete", reply, { ...runExtra, threadId });
+            return { ok: true };
+          }),
+        );
+        return yield* end({ outcome: "incomplete", summary: reply.slice(0, 500) });
+      }
+      if (status === "healthy") {
         yield* step(
           "log-result",
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
@@ -766,7 +767,7 @@ for (const spec of STEWARDS) {
         "log-flagged",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
-          appendWorkflowLog(spec.name, "flagged", reply, { ...runExtra, ...(startsWithAllClear(reply) ? { healthyPrefix: true } : {}) });
+          appendWorkflowLog(spec.name, "flagged", reply, runExtra);
           return { ok: true };
         }),
       );

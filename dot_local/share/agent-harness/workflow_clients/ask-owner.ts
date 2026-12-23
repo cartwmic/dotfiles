@@ -9,7 +9,7 @@
 // and the watchdog settles it later (watchdog-scan.ts `settleQueuedRelays`).
 //
 // The log rows keep the schema every reader depends on: `utc`, `workflow`, `run`, `stage`, `outcome` (stewards.ts rowTime and the failure scan, test_vouch_workflow.py). The wrapper's own
-// rows use stage "ask-owner" and the outcomes ask-notified, ask-answered, notify-skipped, notify-failed, relay-queued-timeout and run-end-notified.
+// rows use stage "ask-owner" and the outcomes ask-notified, ask-answered, ask-timeout (nobody answered), notify-skipped, notify-failed, relay-queued-timeout and run-end-notified.
 //
 // Written so tests/t3-workflows/ts_loader.js can load it: every export is `export function`, an async export returns a promise from a plain function, and this file imports no other
 // harness file. The things it needs from the workflow (T3, Effect, Schema and an async command runner such as intent-check.ts `runCommand`) are passed to `makeAskOwner`.
@@ -637,8 +637,9 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
         `log-ask-${name}`,
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
-          const given = answer && answer._tag === "Some" ? String(answer.value?.choice ?? "") : "timeout";
-          row(ctx, "ask-answered", { ask: name, choice: given, waitMs: Math.max(0, Date.now() - notice.startedAtMs) });
+          const waitMs = Math.max(0, Date.now() - notice.startedAtMs);
+          if (answer && answer._tag === "Some") row(ctx, "ask-answered", { ask: name, choice: String(answer.value?.choice ?? ""), waitMs });
+          else row(ctx, "ask-timeout", { ask: name, waitMs });
           return { ok: true };
         }),
       );

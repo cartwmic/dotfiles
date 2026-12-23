@@ -841,7 +841,7 @@ const passReply = (name) => (
 // timeoutAsks: names of asks that nobody answers (the ask comes back as Option.none()); beforeAsk: a hook called with the ask's name before it is answered.
 // `script.journal` holds the value each step of the current run returned, by name. A run started with `script.replayJournal` set to an earlier run's journal skips the body of every step that is in it and
 // takes the journaled value, as T3 does when it resumes a run it suspended on an agent or an ask (a replay never re-runs a step body). This models that rule; it is not T3's own runtime.
-const script = { journal: {}, replayJournal: null, repo: '', reply: passReply, fails: () => null, answer: () => 'approve', reason: () => 'a stated reason', deadThreads: new Set(), timeoutAsks: new Set(), beforeAsk: null, failsWithThread: () => false, store: new Map(), openCards: [], threadTitles: {}, answeredBy: () => (script.threadTitles[process.env.T3CODE_THREAD_ID] ?? 'Decision inbox: test'), hasRawAnswer: false, rawAnswer: undefined,
+const script = { journal: {}, replayJournal: null, repo: '', reply: passReply, fails: () => null, answer: () => 'approve', reason: () => 'a stated reason', deadThreads: new Set(), timeoutAsks: new Set(), beforeAsk: null, failsWithThread: () => false, turns: null, store: new Map(), openCards: [], threadTitles: {}, answeredBy: () => (script.threadTitles[process.env.T3CODE_THREAD_ID] ?? 'Decision inbox: test'), hasRawAnswer: false, rawAnswer: undefined,
   // `agentOutcomes` holds what each agent of the current run returned, by name. A scenario copies it after a run and sets `agentReplay` to the copy for the next one: an agent named in it then returns that
   // recorded outcome (no worktree made, its options not compared, its row marked `replayed`), as T3 does for an agent that already finished when it replays the body. Off (null) unless a scenario sets it:
   // this encodes what real T3 showed in the probe for #1578 (a finished agent is not run again, and its changed options are not refused); it is not T3's own runtime.
@@ -933,6 +933,8 @@ function decodeReply(schema, v, where) {
 // A text with no labelled verdict fills nothing, so it stays text and the decode rejects it: that is the misfit path. A scenario may also script the object itself.
 function textToStruct(returns, text) {
   if (typeof text !== 'string') return text;
+  // A steward's result (`status` and `text`): the scripted word HEALTHY or SETTLED is an all-clear, any other text a finding.
+  if (returns && returns.status && returns.text) return { status: ['HEALTHY', 'SETTLED'].includes(text) ? 'healthy' : 'finding', text };
   const flat = text.replace(/```[\s\S]*?```/g, ' ').replace(/[*_#>`]/g, ' ');
   const found = [...flat.matchAll(/\bverdict\b\s*[:\-\u2013\u2014]?\s*(pass|needs\s+revision|fail|gaps)\b/gi)].map((m) => m[1].toLowerCase().replace(/\s+/g, ' '));
   if (!found.length || !returns || typeof returns !== 'object' || !('verdict' in returns)) return text;
@@ -955,6 +957,28 @@ function textToStruct(returns, text) {
   if (returns.findings && returns.findings._arr) return { verdict: allPass ? 'pass' : 'fail', findings: findingText ? [findingText] : [], notes: '', deferrals };
   return { verdict: allPass ? 'pass' : 'fail', findings: findingText, deferrals };
 }
+
+// `script.turns(name, opts)` gives the turns of one agent step when there is more than one, oldest first: { startedAt, endedAt, said, submitted? }, times in ms. This is T3's own rule, read in the code of
+// 0.1.18-nightly.20261221.6587. Without `returns` the step gives the first turn's last words. With it, it gives what a turn submits; a turn
+// after the first counts only with `quiet`, when it starts within `quiet` of the turn before, and always only up to `timeout` from the first start.
+const spanMs = (text) => { const m = /^(\d+) (second|minute|hour)s?$/.exec(text); if (!m) throw new Error(`not a T3 duration: ${text}`); return m[1] * { second: 1000, minute: 60_000, hour: 3_600_000 }[m[2]]; };
+function settleTurns(turns, opts) {
+  if (opts.returns === undefined) return { value: turns[0].said };
+  const until = opts.timeout === undefined ? Infinity : turns[0].startedAt + spanMs(opts.timeout);
+  for (const [i, turn] of turns.entries()) {
+    if (i > 0 && (opts.quiet === undefined || turn.startedAt - turns[i - 1].endedAt > spanMs(opts.quiet))) break;
+    if (turn.endedAt > until) return { failed: `the agent's turn was stopped: it was not done after ${opts.timeout}: its turn ended without its result, and the agent may still be at work on its thread` };
+    if (turn.submitted !== undefined) return { value: turn.submitted };
+  }
+  return { failed: 'the agent did not return a result: its turn ended with none accepted' };
+}
+
+// The options a steward's read needs so that T3 waits for a later turn's result. 644 seconds is the longest gap seen between the turn that started a script and the turn that reported on it.
+const checkResultOptions = (who, opts) => {
+  same([opts.returns && opts.returns.status && opts.returns.status._lits, opts.returns && opts.returns.text], [['healthy', 'finding', 'could-not-finish'], 'string'], `${who}: the typed result`);
+  if (!(spanMs(opts.quiet) > 644_000)) fail(`${who}: quiet is ${opts.quiet}, not longer than the longest gap seen (644 seconds)`);
+  if (!(spanMs(opts.timeout) > spanMs(opts.quiet))) fail(`${who}: the time limit (${opts.timeout}) must be longer than quiet (${opts.quiet})`);
+};
 
 // What the run gets back: a failed turn on a thread that is gone, a scripted failure, or the scripted reply on a thread (new or continued).
 function runAgent(name, opts) {
@@ -985,7 +1009,9 @@ function runAgent(name, opts) {
   agentCalls[agentCalls.length - 1].worktreePath = worktreePath;
   // The plan file the planner names in the planner's brief (`Plan file: <path>`); '' when the brief has none (before #1581).
   const planFile = ((/^Plan file: (.+)$/m.exec(String(opts.brief || ''))) || [])[1] || '';
-  let value = script.reply(name, opts, { worktreePath, planFile });
+  const settled = script.turns ? settleTurns(script.turns(name, opts), opts) : null;
+  if (settled && settled.failed) return { outcome: 'failed', reason: settled.failed, thread: { threadId: opts.thread ? opts.thread.threadId : `thr-${++threadSeq}` } };
+  let value = settled ? settled.value : script.reply(name, opts, { worktreePath, planFile });
   // The planner's plan lives in the plan file (#1581). Unless a scenario writes it itself (script.manualPlanFile), the harness writes the reply there, as the planner would: a revise reply of 'VERDICT: PASS' becomes a distinct revised plan.
   if (!script.manualPlanFile && planFile && (name === 'explore-and-plan' || name.startsWith('revise-plan-')) && typeof value === 'string') {
     // A revise that answers with the default pass writes its own distinct plan (a summary and a body that names the turn), so the file changes and the revise is not `failed:unchanged`.
@@ -3583,6 +3609,15 @@ fresh12();
   same(Object.keys(itemsAsk()).sort(), ['ask-m:agent-implement', 'ask-p:agent-implement'], 'answered: the run is tracked');
   same(leadSendsAsk('ask-p').length, 1, 'answered: the first sight goes to the lead once');
   same(leadSendsAsk('ask-m').length, 1, 'answered: the other run is not told again');
+
+  // 3. nobody answered in time: the wait is over too, under its own name
+  writeJsonl(wfLog, [askRow('ask-notified', 'plan-blockers-o1')]);
+  setPaused(['ask-t', 'plan-blockers-o1']);
+  await runAsync(WD, {});
+  same(Object.keys(itemsAsk()).includes('ask-t:agent-implement'), false, 'still waiting: left out');
+  writeJsonl(wfLog, [askRow('ask-notified', 'plan-blockers-o1'), askRow('ask-timeout', 'plan-blockers-o1')]);
+  await runAsync(WD, {});
+  same(Object.keys(itemsAsk()).includes('ask-t:agent-implement'), true, 'ended unanswered: the run is tracked');
 }
 
 """

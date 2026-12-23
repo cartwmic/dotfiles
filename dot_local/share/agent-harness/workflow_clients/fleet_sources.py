@@ -28,7 +28,7 @@ ROUTINE_OUTCOMES = frozenset({
     "skipped", "skipped-concurrent", "skipped-disabled", "skipped-interval", "skipped-transient", "skipped-weekday",
     # Found, and followed by a row of its own, an open card or a message to the Coordinator.
     "candidates", "info-logged", "deduped", "judged", "seen", "told", "suppressed", "carded",
-    "ask-notified", "ask-answered", "open-carded",
+    "ask-notified", "ask-answered", "ask-timeout", "open-carded",
     # Over, delivered or saved.
     "cleared", "left", "open-cleared", "sent", "confirmed", "superseded", "delivered", "run-end-notified", "relay-confirmed", "thread-saved",
     # A lookup failed and the step went on without it: the card still opens and the gate is still tracked.

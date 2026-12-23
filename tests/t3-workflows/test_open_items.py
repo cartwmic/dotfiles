@@ -549,6 +549,8 @@ class Measures(unittest.TestCase):
             row(5, run="change-cancelled", outcome="ask-notified", ask="approve-plan", mover="owner"),
             row(5, run="change-answered", outcome="ask-notified", ask="approve-plan", mover="owner"),
             row(4.5, run="change-answered", outcome="ask-answered", ask="approve-plan", choice="approve"),
+            row(5, run="change-unanswered", outcome="ask-notified", ask="approve-plan", mover="owner"),
+            row(1, run="change-unanswered", outcome="ask-timeout", ask="approve-plan"),
             row(5, run="change-ended", outcome="ask-notified", ask="repair-stop-gaps-r1", mover="agent"),
             row(4, run="change-ended", outcome="run-end-notified", runOutcome="completed"),
         ]
@@ -558,7 +560,7 @@ class Measures(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         b = json.loads(r.stdout)["baseline"]
         self.assertEqual(b["answered"], 1)
-        self.assertEqual(b["ended_without_answer"], 2, "change-cancelled (T3 says cancelled) and change-ended's agent ask (its run-end row) are kept apart")
+        self.assertEqual(b["ended_without_answer"], 3, "change-cancelled (T3 says cancelled), change-unanswered (its ask-timeout row) and change-ended's agent ask (its run-end row) are kept apart")
         self.assertEqual(b["owner_open_over_4h"], 3, "change-open and the merge-gate PR ask stay open, not read as ended; so does change-o")
         self.assertEqual(b["omitted_by_old_list"], 1, "only plan-blockers-o1 is not an old-list name")
 
