@@ -16,7 +16,6 @@ import unittest
 import urllib.error
 from contextlib import redirect_stderr
 from pathlib import Path
-from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from apps import EXTENSIONS, FOREVER, HANGS, HOOKS, ROOT, SLOW, LogPipe, Machine, entries  # noqa: E402
@@ -130,19 +129,31 @@ class SlowCheck(LogCase):
     def test_a_slow_check_writes_one_line_and_a_log_that_hangs_does_not_hold_its_answer_back(self):
         """Nobody reads the pipe until the check has ended, so writing to it blocks, as on a disk that hangs."""
         pipe = LogPipe(self.log)
-        self.assertEqual(self.run_check(), (2, "answer\n", "why\n"))
+        self.assertEqual(self.run_check("sum(range(3 * 10**7))"), (2, "answer\n", "why\n"))  # work of some tenths of a second
         self.addCleanup(pipe.open().close)
         note, = pipe.notes(1)
-        self.assertGreaterEqual(note.pop("took_s"), 0)
+        self.assertGreater(note.pop("took_s"), 0)  # counted from `arm`, not from the end
         del note["ts"]
         self.assertEqual(note, {"action": "slow", "rule": "slow-check", "check": "page check", "limit_s": 50})  # no `timed_out_s`: that field counts refusals
 
-    def test_a_quick_check_starts_no_writer_and_writes_nothing(self):
-        with mock.patch.object(subprocess, "Popen") as writer:
-            guard_deadline.note_if_slow("page check", 50, time.monotonic() - guard_deadline.SLOW_S + 5)
-            writer.assert_not_called()
-            guard_deadline.note_if_slow("page check", 50, time.monotonic() - guard_deadline.SLOW_S - 1)
-            writer.assert_called_once()
+    def noted(self, seconds):
+        """(the log lines, the seconds since the start) after a check that began `seconds` ago has ended, and the process that writes the line too."""
+        started = time.monotonic() - seconds
+        guard_deadline.note_if_slow("page check", 50, started)
+        since = time.monotonic() - started
+        try:
+            os.waitpid(-1, 0)
+        except ChildProcessError:  # none was started, or it has ended already
+            pass
+        return self.lines(), since
+
+    def test_the_line_has_the_seconds_the_check_took(self):
+        (note,), since = self.noted(guard_deadline.SLOW_S + 1)
+        self.assertGreaterEqual(note["took_s"], guard_deadline.SLOW_S + 1)
+        self.assertLessEqual(note["took_s"], since + 0.05)  # the line is rounded to a tenth
+
+    def test_a_quick_check_writes_nothing(self):
+        self.assertEqual(self.noted(guard_deadline.SLOW_S - 5)[0], [])
         self.assertEqual(self.run_check(slow_s=guard_deadline.SLOW_S), (2, "answer\n", "why\n"))
         self.assertFalse(self.log.exists())
 
