@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
 import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
+from landing_log_row import with_row  # noqa: E402
 UNITS = {".config/systemd/user/%s.%s" % (n, k) for n in ("landing-log-copy", "agent-events") for k in ("service", "timer")}
 LOADERS = {"77": "run_onchange_after_77_agent_events_systemd.sh.tmpl", "87": "run_onchange_after_87_landing_log_copy_systemd.sh.tmpl"}
 TIMERS = {"77": "agent-events", "87": "landing-log-copy"}
@@ -47,8 +48,9 @@ def template(profile, text, data=None):
 
 
 def loader(profile, key, data=None):
-    # As the desktop: the landing-log-copy loader starts its timer only on a host that its approval row names.
-    r = chezmoi(profile, "execute-template", "--override-data", json.dumps({"chezmoi": {"hostname": HOST}}), data=data, stdin=(REPO / LOADERS[key]).read_text())
+    # As the desktop, with an approved row: the landing-log-copy loader starts its timer only then.
+    text = (REPO / LOADERS[key]).read_text()
+    r = chezmoi(profile, "execute-template", "--override-data", json.dumps({"chezmoi": {"hostname": HOST}}), data=data, stdin=with_row(text) if "$row" in text else text)
     assert r.returncode == 0, r.stderr
     return r.stdout
 

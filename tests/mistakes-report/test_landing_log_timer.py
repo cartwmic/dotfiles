@@ -15,6 +15,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tests/support"))
 import source_tree  # noqa: E402
+from landing_log_row import with_row  # noqa: E402
 
 UNITS = REPO / "dot_config/systemd/user"
 LOADER = REPO / "run_onchange_after_87_landing_log_copy_systemd.sh.tmpl"
@@ -22,13 +23,13 @@ NAMES = ("landing-log-copy.service", "landing-log-copy.timer")
 MANAGED = {*(".config/systemd/user/" + n for n in NAMES), "87_landing_log_copy_systemd.sh"}
 
 
-def render(path, data=None, hostname="omarchy", os_name="linux", profile="personal"):
+def render(path, data=None, hostname="omarchy", os_name="linux", profile="personal", row=None):
     with tempfile.TemporaryDirectory() as tmp:
         config = Path(tmp) / "chezmoi.yaml"
         config.write_text("{}\n")
         run = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(config), "--destination", tmp, "execute-template", "--override-data",
                               json.dumps({**(data or {}), "profile": profile, "chezmoi": {"os": os_name, "hostname": hostname}})],
-                             input=path.read_text(), capture_output=True, text=True, env=source_tree.chezmoi_env(tmp), timeout=120)
+                             input=path.read_text() if row is None else with_row(path.read_text(), **row), capture_output=True, text=True, env=source_tree.chezmoi_env(tmp), timeout=120)
     assert run.returncode == 0, run.stderr
     return run.stdout
 
@@ -65,7 +66,7 @@ class GateTest(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("chezmoi") and sys.platform.startswith("linux"), "the loader is for Linux and needs chezmoi")
 class LoaderTest(unittest.TestCase):
-    def load(self, installed=True, active=True, **kw):
+    def load(self, installed=True, active=True, row={}, **kw):
         with tempfile.TemporaryDirectory() as tmp:
             home, bin_, log = Path(tmp) / "home", Path(tmp) / "bin", Path(tmp) / "calls"
             units = home / ".config/systemd/user"
@@ -75,7 +76,7 @@ class LoaderTest(unittest.TestCase):
                 (units / name).write_text("")
             (bin_ / "systemctl").write_text('#!/bin/sh\necho "$*" >> "%s"\n[ "$2" = is-active ] && [ %s = no ] && exit 3\nexit 0\n' % (log, "yes" if active else "no"))
             (bin_ / "systemctl").chmod(0o755)
-            done = subprocess.run(["sh"], input=render(LOADER, **kw), capture_output=True, text=True, env={"HOME": str(home), "PATH": "%s:/usr/bin:/bin" % bin_})
+            done = subprocess.run(["sh"], input=render(LOADER, row=row, **kw), capture_output=True, text=True, env={"HOME": str(home), "PATH": "%s:/usr/bin:/bin" % bin_})
             return done, [c.removeprefix("--user ") for c in log.read_text().splitlines() if "show-environment" not in c], sorted(p.name for p in units.iterdir())
 
     def test_the_desktop_starts_the_timer_and_does_not_run_the_copy(self):
@@ -90,6 +91,17 @@ class LoaderTest(unittest.TestCase):
     def test_a_host_its_approval_row_does_not_name_keeps_the_timer_stopped(self):
         done, calls, left = self.load(hostname="another-host", active=False)
         self.assertEqual((done.returncode, calls, left), (0, ["disable --now landing-log-copy.timer", "is-active --quiet landing-log-copy.timer"], list(NAMES)), done.stdout)
+
+    def test_the_timer_stays_off_without_a_row_that_is_on_and_says_who_approved_it_and_when(self):
+        for row in ({"enabled": False}, {"approved_by": ""}, {"approved_at": ""}):
+            with self.subTest(**row):
+                self.assertEqual(self.load(row=row, active=False)[1], ["disable --now landing-log-copy.timer", "is-active --quiet landing-log-copy.timer"])
+
+    def test_the_real_row_starts_the_timer_only_when_it_names_an_approval(self):
+        rows = (REPO / "dot_config/private_agent-harness/schedule-approvals.yaml").read_text()
+        block = rows.partition("\n  landing-log-copy:\n")[2].partition("notes:")[0]
+        approved = "enabled: true" in block and 'approved_by: ""' not in block and 'approved_at: ""' not in block
+        self.assertEqual("restart landing-log-copy.timer" in self.load(row=None, active=approved)[1], approved)
 
     def test_the_agent_host_switch_stops_the_timer_and_then_removes_its_units(self):
         done, calls, left = self.load(active=False, data={"agentHost": {"disableTimers": True}})

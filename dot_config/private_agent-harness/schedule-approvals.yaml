@@ -151,11 +151,11 @@ schedules:
   landing-log-copy:
     kind: systemd-user-timer
     schedule: "daily 08:00 UTC"
-    enabled: true
+    enabled: false
     hosts: [omarchy]
-    approved_by: michael
-    approved_at: "2026-12-06"
-    notes: "Daily copy of the cut-down landing log to the agent host (landing-log-copy.timer; mistakes-report/copy_landing_log.py; no model call). The same daily step as before, approved 2026-12-06 as part of the daily cost snapshot timer, now under its own name."
+    approved_by: ""
+    approved_at: ""
+    notes: "Not approved yet, so the timer stays off. Daily copy of the cut-down landing log to the agent host (landing-log-copy.timer; mistakes-report/copy_landing_log.py; no model call). From 2026-12-22 the copy was the last step of the daily cost snapshot, which is retired; a timer of its own is a new schedule and needs the owner's yes. After the yes: fill in approved_by and approved_at, set enabled: true, then dotfiles-apply. enabled: false stops it at the next apply, not at once."
   main-audit:
     kind: systemd-user-timer
     schedule: "daily 09:00 UTC"

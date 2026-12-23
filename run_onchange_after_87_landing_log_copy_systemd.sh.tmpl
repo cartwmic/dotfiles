@@ -1,7 +1,7 @@
-{{- /* The same condition is in .chezmoiignore; keep the two in step. $run: the landing-log-copy row of schedule-approvals.yaml is enabled and names this host. */ -}}
+{{- /* The same condition is in .chezmoiignore; keep the two in step. $run: the landing-log-copy row of schedule-approvals.yaml is enabled, says who approved it and when, and names this host. */ -}}
 {{- $on := and (eq .chezmoi.os "linux") (eq (printf "%v" (dig "profile" "" .)) "personal") (not (includeTemplate "agent_host_config" . | fromJson).disableTimers) -}}
 {{- $row := index (include "dot_config/private_agent-harness/schedule-approvals.yaml" | fromYaml).schedules "landing-log-copy" -}}
-{{- $run := and $on $row.enabled (has .chezmoi.hostname $row.hosts) -}}
+{{- $run := and $on $row.enabled (ne $row.approved_by "") (ne $row.approved_at "") (has .chezmoi.hostname $row.hosts) -}}
 #!/bin/sh
 # Load, reload or unload the landing-log-copy timer (landing-log-copy.timer) when its units or its settings change. Personal Linux only, and not with chezmoi data
 # agentHost.disableTimers (.chezmoiignore). This script never runs the copy itself.
@@ -38,7 +38,7 @@ if systemctl --user is-active --quiet landing-log-copy.timer; then
   exit 1
 fi
 {{-   if $on }}
-log INFO "the landing-log-copy row is not enabled for this host: landing-log-copy.timer is stopped"
+log INFO "the landing-log-copy row is not enabled and approved for this host: landing-log-copy.timer is stopped"
 {{-   else }}
 # agentHost.disableTimers is true: .chezmoiignore leaves the units alone, so this script removes them.
 rm -f "$dir/landing-log-copy.service" "$dir/landing-log-copy.timer"

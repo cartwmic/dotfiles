@@ -1282,8 +1282,8 @@ class T3WorkflowsTests(unittest.TestCase):
         text = APPROVALS.read_text(encoding="utf-8")
         names = re.findall(r"^  ([a-z0-9-]+):\s*$", text, re.M)
         self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS, *EXPECTED_T3_REMINDERS, *OMARCHY_T3_RECURRING)))
-        # every row is on except agent-events, whose timer was retired on 2026-12-22 (docs/agent-kit-frozen.md), and the two x-list schedules, stopped on 2026-12-23
-        off = ("agent-events", "steward-x-list", "steward-x-list-audit")
+        # every row is on except agent-events, whose timer was retired on 2026-12-22 (docs/agent-kit-frozen.md), and the two x-list schedules, stopped on 2026-12-23; landing-log-copy waits for the owner's yes
+        off = ("agent-events", "landing-log-copy", "steward-x-list", "steward-x-list-audit")
         self.assertEqual(text.count("    enabled: false\n"), len(off))
         self.assertEqual(text.count("    enabled: true\n"), len(names) - len(off))
         blocks = {n: re.search(r"^  %s:\n((?:    .*\n)+)" % re.escape(n), text, re.M).group(1) for n in names}
@@ -1292,6 +1292,7 @@ class T3WorkflowsTests(unittest.TestCase):
         for n, b in blocks.items():
             self.assertIn("    enabled: false\n" if n in off else "    enabled: true\n", b, n)
         self.assertIn("Off since 2026-12-22", blocks["agent-events"])
+        self.assertIn('    approved_by: ""\n    approved_at: ""\n    notes: "Not approved yet, so the timer stays off.', blocks["landing-log-copy"])
         self.assertEqual(text.count("    kind: t3-workflow\n"), len(EXPECTED_SCHEDULED))
         self.assertEqual(text.count("    kind: systemd-timer\n"), len(EXPECTED_SYSTEM_TIMERS))
         self.assertEqual(text.count("    kind: systemd-user-timer\n"), len(EXPECTED_USER_TIMERS))
