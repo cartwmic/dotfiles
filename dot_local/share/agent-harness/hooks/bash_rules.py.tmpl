@@ -19,7 +19,7 @@
   gh surface  The merge, pr-body and issue-body rules do not read gh arguments. Each asks `gh_surface.surface()` (gh_surface.py, one allow table) what a gh command does to a pull
               request or an issue, and acts on the verdict: ALLOW, PR_BODY, ISSUE_OPEN, MERGE_GATE or REFUSE. Anything the table does not list is refused, and the refusal names the table.
               A command that writes a commit status is status_write_rule's, on the table's STATUS effect alone.
-  raw_merge   (personal)  Use land <pr> or land --override <card-id> where main requires land/reviewed. LAND_RAW_MERGE=1 forces it on, 0 restores the checks below.
+  raw_merge   (personal)  Use land or land --override <card-id> where main requires land/reviewed. LAND_RAW_MERGE=1 forces it on, 0 restores the checks below.
   merge       (work and personal outside raw_merge)  `gh pr merge` unless BOTH gates, in their real form, are joined to it by `&&` earlier in the same and-list
               (any order; a check counts only when the command runs on its success: not after `!`, not on either side of `||`, not before a
               `;`, `&` or a pipe, not inside brackets): `ci-main-status --merge-gate <repo> [--pr N]` (a bare one or `--tip` is not the gate) and
@@ -1405,7 +1405,7 @@ def raw_merge_rule(walk, ctx):
                 return _merge_timed_out()
             if not required:
                 continue
-        return _merge_refusal("Raw merges are refused in agent sessions. Use land <pr> or land --override <card-id>.", "raw merge outside land")
+        return _merge_refusal("Raw merges are refused in agent sessions. Use land, which merges every change that is ready, or land --override <card-id>.", "raw merge outside land")
     return None
 
 

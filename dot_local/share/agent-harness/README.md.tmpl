@@ -449,10 +449,14 @@ Start with `change intent intent.json`, fill the record and run
 `change intent intent.json {{ if eq .profile "personal" }}--ask`, which refuses a request without a
 `recommendation` or with a first sentence over 120 characters. After approval
 use{{ else }}--ask`. After approval use{{ end }} `change brief intent.json`.
-See the [change contract](change/CONTRACT.md) for the PR fields, `land --batch`,
+See the [change contract](change/CONTRACT.md) for the PR fields,
 exceptions, receipts and rollback.
 
-{{ if eq .profile "personal" }}`change review` shows the owner's unread comments when it starts.
+{{ if eq .profile "personal" }}Run `land`. It merges every open PR that is ready and prints why it leaves out
+each other one. It asks the owner nothing. `land --look` only prints. A PR that
+should wait stays a draft. `land 42`, one PR alone, is for an exception.
+
+`change review` shows the owner's unread comments when it starts.
 {{ end }}`land` checks for unread comments at load and immediately before merge.
 Run `comment-sync check --pr OWNER/REPO#N`, read and answer the comments,
 then run `comment-sync ack --pr OWNER/REPO#N` and retry. Other tools no longer
