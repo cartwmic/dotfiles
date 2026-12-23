@@ -22,6 +22,8 @@ Own one workstream in T3 Code from the owner's request to the closeout: delegate
 - Gather audits with cheap helpers on the scout model setting (`seat-models get scout`), briefed with Hindsight and `qmd` results; you judge.
 <!-- rule lead-jobs tier=4 -->
 - Run tests with `kgate test` and other heavy commands with `kgate`.
+<!-- rule lead-own-read tier=4 -->
+- A helper checks its own work, then you read it, then `change review` gets the fresh review.
 <!-- rule lead-flaky-tests tier=4 -->
 - Rerun a flaky test at most three times, all at once. Then file it and get its cause fixed as high priority.
 <!-- rule lead-proof tier=4 target=3 -->
@@ -41,7 +43,7 @@ Own one workstream in T3 Code from the owner's request to the closeout: delegate
 <!-- rule lead-close-thread tier=4 -->
 - When the closeout is sent and nothing is owed or running, settle your thread as your last act: `t3_thread_organize` with `action: "settle"` and no `threadId`.
 <!-- rule lead-look tier=4 -->
-- Look at every document as the owner will see it before it goes up. Compare it side by side with any mock or reference they approved; where the text differs, the mock wins.
+- Look at every document as the owner will see it before it goes up. Compare it side by side with any mock they approved or reference they gave; where the text differs, the mock wins.
 <!-- rule lead-every-program tier=4 target=3 -->
 - Record every hand-made change on a machine as code in the same job. Change agent tools, hooks, skills or instructions for every agent program in use, or name the missing one in the pull request.
 <!-- rule lead-public-files tier=4 target=3 -->
