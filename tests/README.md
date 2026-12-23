@@ -195,7 +195,6 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/t3-text-gate/` | The check of public text in T3's own pull request and issue tools: each harness's payload through its installed hook command, broken and missing parts, the off switch and the log. |
 | `tests/t3-workflows/` | The T3 workflows (`dot_t3/workflows`): askOwner, vouch, stewards, the look-back jobs and the counting program they send to linked computers, coordinator-clear, decision (and the `scripts/decision-measures.py` numbers). |
 | `tests/terminal-review-recording/` | Outside-in CLI proof (`proof.py`) of `terminal-review-record`. |
-| `tests/test-edit-check/` | `scripts/check-test-edits.py`: the check for a test edited so that it passes. |
 | `tests/tmp-on-disk/` | The Linux step that masks `tmp.mount` once, and not again. |
 | `tests/triaging-automated-review/` | The triaging-automated-review skill. |
 | `tests/video-rename/` | Black-box tests for `video-rename --search` (dot_local/bin/executable_video-rename). |

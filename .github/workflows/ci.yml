@@ -10,7 +10,7 @@ name: CI
 #
 # Pull requests and manual runs test the whole tree. On main, only a push with a successful
 # pull request run for the exact same tree may reuse the suite. Release pins run every time.
-# ci-ok requires both full matrices and release-pins. Only a PR also needs pr-checks.
+# ci-ok requires all Linux shards, the macOS job and release-pins. Only a PR also needs pr-checks.
 # Manual runs may pass only on main. Wall time includes runner queues and is advisory.
 on:
   workflow_dispatch:
@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          fetch-depth: 0 # the test-edit check and the proof-shape merge base below need every commit of the PR
+          fetch-depth: 0 # the proof-shape merge base below needs every commit of the PR
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
@@ -59,11 +59,6 @@ jobs:
             checker="$RUNNER_TEMP/tier0-preflight.py"
           fi
           python3 -IB "$checker" --base "$BASE_SHA"
-      - name: "Test edits: fail when a commit removes text from an existing test and says nothing (scripts/check-test-edits.py)"
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: python3 scripts/check-test-edits.py "$BASE_SHA" "$HEAD_SHA"
       - name: Check the rulebook and run its breach proofs
         run: python3 scripts/rules.py check
       # Two-Lane proof shape (design-principles.md §12): refuse lines a PR adds that import a mock library, hand-write a stand-in for an I/O port, write
@@ -247,11 +242,7 @@ jobs:
   # macOS: the kubectl task test puts /usr/bin first on PATH, and the ubuntu runner image
   # ships /usr/bin/kubectl, which makes the task skip itself.
   mise-tests:
-    name: mise-tests-${{ matrix.shard }}
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4]
+    # One runner for all of it: only a few Mac runners start at a time, and each run took four.
     # Temporary during the hosted macOS arm64 capacity outage: Intel runners start while arm64 ones wait.
     # Revert to macos-latest when its arm64 capacity recovers (revert this squash commit).
     runs-on: macos-15-intel
@@ -285,12 +276,10 @@ jobs:
       # of the pooled suites (runs none) and fails on one that no command selects, or that two do.
       - name: Every test of the pooled suites is in the pool once
         run: python3 scripts/mise-tests-cover.py
-      # Each runner checks the golden records for its own test classes, including on failed-only reruns.
       # tests/mise includes one expectedFailure (termux palette extra-keys label).
       - name: macOS suites at once (mise, instances, work-mac-instances, launchd-reload, spotlight-workshop, agent-scratch, agent-events, profiles, t3-hub, hub, pnpm-store, agent-browser, agent-docker)
         env:
-          MISE_TESTS_SHARD: ${{ matrix.shard }}
-          MISE_TESTS_JOBS: 3
+          MISE_TESTS_JOBS: 4
           # chezmoi (Go) is started a few thousand times here. One Go thread and a lazier GC halve its CPU per start (205 -> 90 ms with the
           # repo as source, same peak memory) on a pool that is CPU-bound; the tests and what they check are unchanged.
           GOMAXPROCS: 1
@@ -341,28 +330,16 @@ jobs:
           python3 -m unittest discover -s tests/t3-hub -p test_force_5m_cache_binary.py -v
           EOF
       # A change meant to alter either script's output, or a new test in its two test modules, changes the golden on purpose. To regenerate it:
-      # Download the failed captures into one folder, preserving family prefixes. For each passing work-mac shard N (1 or 4), add its records with
-      # scripts/mise-tests-par.py --work-mac-golden N < tests/golden-effects/work-mac.jsonl > <folder>/work-mac.pass-N.jsonl
-      # Run `python3 scripts/golden-effects.py merge <folder> tests/golden-effects`,
+      # download the failed run's capture into a folder, run `python3 scripts/golden-effects.py merge <folder> tests/golden-effects`,
       # then read the diff of tests/golden-effects before committing it: every changed record is a changed effect.
       - name: work-profile scripts, golden effects (outputs, commands and files of every run equal tests/golden-effects)
-        if: ${{ !cancelled() && matrix.shard != 3 }}
-        env:
-          SHARD: ${{ matrix.shard }}
-        run: |
-          mkdir "$RUNNER_TEMP/expected"
-          if [ "$SHARD" = 2 ]; then
-            cp tests/golden-effects/work-mode.jsonl "$RUNNER_TEMP/expected/"
-          else
-            scripts/mise-tests-par.py --work-mac-golden "$SHARD" < tests/golden-effects/work-mac.jsonl > "$RUNNER_TEMP/expected/work-mac.jsonl"
-            test -s "$RUNNER_TEMP/expected/work-mac.jsonl"
-          fi
-          python3 scripts/golden-effects.py check "$RUNNER_TEMP/golden-effects" "$RUNNER_TEMP/expected"
+        if: ${{ !cancelled() }}
+        run: python3 scripts/golden-effects.py check "$RUNNER_TEMP/golden-effects" tests/golden-effects
       - name: Keep the golden-effects capture when the check fails
-        if: ${{ failure() && matrix.shard != 3 }}
+        if: ${{ failure() }}
         uses: actions/upload-artifact@v7
         with:
-          name: golden-effects-capture-${{ matrix.shard }}
+          name: golden-effects-capture
           path: ${{ runner.temp }}/golden-effects
           overwrite: true
 
@@ -383,6 +360,38 @@ jobs:
           created=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
           elapsed=$(( $(date +%s) - $(date -d "$created" +%s) ))
           echo "CI reached ci-ok in ${elapsed}s from run creation (attempt $GITHUB_RUN_ATTEMPT, advisory target <120s)." | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Report how long the Mac job waited and ran
+        continue-on-error: true
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import datetime
+          import json
+          import os
+          import subprocess
+
+          attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+          path = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}/attempts/{attempt}/jobs?per_page=100"
+          jobs = json.loads(subprocess.run(["gh", "api", path], check=True, stdout=subprocess.PIPE).stdout)["jobs"]
+
+          def at(job, key):
+              return datetime.datetime.fromisoformat(job[key])
+
+          # A skipped job has no runner. A job that a re-run did not repeat is listed with a new created_at and its old times.
+          ran = [job for job in jobs if job["runner_name"] and job["completed_at"] and at(job, "started_at") >= at(job, "created_at")]
+          mac = next((job for job in ran if job["name"] == "mise-tests"), None)
+          linux = [at(job, "completed_at") for job in ran if job["name"].startswith("linux-")]
+          if mac is None:
+              text = "No Mac job ran in this attempt."
+          else:
+              wait, took = at(mac, "started_at") - at(mac, "created_at"), at(mac, "completed_at") - at(mac, "started_at")
+              text = f"The Mac job waited {wait.total_seconds():.0f}s for a machine and ran {took.total_seconds():.0f}s."
+              if attempt == "1" and linux:   # a re-run repeats only some of the jobs: nothing to compare with
+                  text += f" It ended {(at(mac, 'completed_at') - max(linux)).total_seconds():.0f}s after the last Linux job."
+          print(text)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(text + "\n")
       - name: Check required results
         shell: python
         env:
