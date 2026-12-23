@@ -21,13 +21,13 @@ runScenario(async () => {
 // 1. isScheduleEnabledInText works for every approved schedule (workflows and the plane-sync timer), including the last entry
 const approvalsRaw = fs.readFileSync(approvalsPath, 'utf8');
 const scheduled = JSON.parse(process.argv[6]);
-// where each approved schedule runs: the stewards and the link renewal on the pod, the watchdog on both machines, the systemd timers (no systemd in the pod) on omarchy, the two CronJobs in the homelab cluster
+// where each approved schedule runs: the link renewal and most stewards on the pod, the audit of dropped asks and the three look-back jobs on omarchy, the watchdog on both machines, the systemd timers (no systemd in the pod) on omarchy, the two CronJobs in the homelab cluster
 const userTimers = JSON.parse(process.argv[8]);
 const t3Tasks = JSON.parse(process.argv[9]);
 const omarchySchedules = JSON.parse(process.argv[10]);
-const hostsOf = (n) => (n === 'watchdog-hourly' ? ['omarchy', 'agent-host'] : n === 'coordinator-clear' ? ['omarchy'] : n === 'steward-obligations' ? ['omarchy'] : userTimers.includes(n) ? ['omarchy'] : ['seedbox-sweeper', 'syncthing-watch', 'homelab-steward-renovate'].includes(n) ? ['homelab-cluster'] : n === 'pve-pool01-replicate' ? ['pve'] : omarchySchedules.includes(n) ? ['omarchy'] : t3Tasks.includes(n) ? ['budget-steward'] : ['agent-host']);
-// every row is on except agent-events (retired 2026-12-22, docs/agent-kit-frozen.md) the two x-list schedules (stopped 2026-12-23) and landing-log-copy (waits for the owner's yes)
-const isOn = (n) => !['agent-events', 'landing-log-copy', 'steward-x-list', 'steward-x-list-audit'].includes(n);
+const hostsOf = (n) => (n === 'watchdog-hourly' ? ['omarchy', 'agent-host'] : n === 'coordinator-clear' ? ['omarchy'] : ['steward-obligations', 'steward-retro', 'steward-retro-mistakes-report', 'steward-retro-intent-replay'].includes(n) ? ['omarchy'] : userTimers.includes(n) ? ['omarchy'] : ['seedbox-sweeper', 'syncthing-watch', 'homelab-steward-renovate'].includes(n) ? ['homelab-cluster'] : n === 'pve-pool01-replicate' ? ['pve'] : omarchySchedules.includes(n) ? ['omarchy'] : t3Tasks.includes(n) ? ['budget-steward'] : ['agent-host']);
+// every row is on except agent-events (retired 2026-12-22, docs/agent-kit-frozen.md)
+const isOn = (n) => n !== 'agent-events';
 for (const name of scheduled) {
   const host = hostsOf(name)[0];
   if (stewardsMod.isScheduleEnabledInText(approvalsRaw, name, host) !== isOn(name)) fail(`isScheduleEnabledInText returned ${!isOn(name)} for ${isOn(name) ? 'enabled' : 'disabled'} entry: ${name}`);
@@ -81,7 +81,7 @@ for (const reply of ['HEALTHY but X', 'HEALTHY\nbut X', 'HEALTHY \u2014 nothing 
 }
 same(['HEALTHY but X', 'HEALTHY-ish', 'NONE of the above', '**HEALTHY**'].map(stewardsMod.startsWithAllClear), [true, true, true, true], 'replies that begin with the all-clear word');
 same(['NOT HEALTHY', 'UNHEALTHY', 'pod x is down'].map(stewardsMod.startsWithAllClear), [false, false, false], 'replies that do not');
-// the repo's own approvals file pins every entry: no entry leaves out `hosts:`; each steward and the link renewal runs on the pod only (never on both machines); the systemd timers stay on omarchy; the watchdog is on both
+// the repo's own approvals file pins every entry: no entry leaves out `hosts:`; each steward and the link renewal runs on one machine (never on both); the systemd timers stay on omarchy; the watchdog is on both
 const shippedNames = [...approvalsRaw.matchAll(/^  ([A-Za-z0-9_-]+):\s*$/gm)].map((m) => m[1]);
 const shippedHosts = approvalsRaw.match(/^    hosts: \[[^\]]+\]\s*$/gm) || [];
 if (shippedNames.length < 1 || shippedHosts.length !== shippedNames.length) fail(`every shipped schedule needs a hosts: list: ${shippedHosts.length} of ${shippedNames.length}`);

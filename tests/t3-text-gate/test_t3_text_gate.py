@@ -383,12 +383,12 @@ class Retry(Gate):
         git("update-ref", "refs/remotes/origin/main", "HEAD")
         git("checkout", "-q", "-b", "topic")
         git("commit", "-q", "--allow-empty", "-m", "topic")
-        for name, text in (("gh", POSTING_GH), ("known-limits-check", "#!/bin/sh\nexit 0\n"),
+        for name, text in (("gh", POSTING_GH),
                            ("plane-item", '#!/bin/sh\n[ "$*" = "exists ABC-7" ]\n'),
-                           ("pr-body-check", '#!/bin/sh\npython3 "{0}" gate "$@" && python3 "{0}" degraded "$@"\n'.format(HOOKS / "pr_plane_key.py"))):  # the two steps of the real one
+                           ("pr-body-check", '#!/bin/sh\npython3 "%s" gate "$@"\n' % (HOOKS / "pr_plane_key.py"))):  # the step of the real one that reads a body
             (self.home / "bin" / name).write_text(text)
             (self.home / "bin" / name).chmod(0o755)
-        shutil.copy(ROOT / "dot_local/bin/executable_pr-open", self.home / "bin/pr-open")
+        shutil.copy(bin_render.script("pr-open", "personal"), self.home / "bin/pr-open")
         shutil.copy(bin_render.script("issue-open", "personal"), self.home / "bin/issue-open")
         shutil.copy(self.checker, self.home / "bin/public-text-check")
         self.rules = self.home / "shell-hooks"
@@ -398,7 +398,7 @@ class Retry(Gate):
         (self.home / "coordinator/src/claims").mkdir(parents=True)
         (self.home / "coordinator/src/claims/cli.ts").write_text("")
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_TEXT_", "PUBLIC_TEXT_", "XDG_", "AGENT_HARNESS_", "GH_", "LAND_"))}
-        self.env.update(HOME=str(self.home), PATH="%s:%s" % (self.home / "bin", os.environ["PATH"]), KNOWN_LIMITS_CHECK=str(self.home / "bin/known-limits-check"),
+        self.env.update(HOME=str(self.home), PATH="%s:%s" % (self.home / "bin", os.environ["PATH"]),
                         AGENT_HARNESS_COORDINATOR_REPO=str(self.home / "coordinator"), PR_BODY_CHECK_PLANE_ITEM=str(self.home / "bin/plane-item"))
 
     def shell_refusal(self, command):

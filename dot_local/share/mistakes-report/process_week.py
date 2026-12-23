@@ -1,7 +1,7 @@
 """How the development process did: one section of the weekly page, counted from local logs. No model call.
 
 read_process() reads the logs, build() counts them (pure), render() writes the html (pure). README.md, "How the process did", has the definitions.
-The report runs on the pod, which can also hold a copy of omarchy's logs: every log is read from both and an event in both counts once.
+The report runs on omarchy and reads its logs. On any other machine it also reads a copy of omarchy's logs: every log is read from both and an event in both counts once.
 Every raw row goes through one pick_* function, which checks each field and keeps no free text. A row with a wrong shape is skipped and counted.
 Every number passes through figure(): one a log cannot give is a gap (a sentence saying why), never 0, and one that covers a single machine says which.
 verdict() alone decides what is proposed for removal, and lacking() whether the evidence for it is complete.
@@ -12,7 +12,7 @@ import os
 import re
 import sys
 from collections import Counter, namedtuple
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from html import escape
 from pathlib import Path
@@ -79,11 +79,12 @@ MODES = ("off", "once", "count", "always", "")
 NOTES = {"told", "reseat", "unsourced", "slow", "moved"}                    # guard.jsonl: what the check on agents' briefs notes there (its refusals name a door, not a rule), a safety check that was slow, and a big test run moved to the cluster. None is a refusal
 # actions.jsonl: every row that land (before and since #2122) and the review command write under these actions. Any other row of theirs is one that cannot be read; other actions are not used here.
 STEP = ("ok", "refused")
+REPAIR = "caused-by/after-merge"                                    # what a merged repair says of the fault it repairs
 LANDED = {"land/load": (*STEP, "started"), "land/flag": (*STEP, "checked", "abstain"), "land/review": (*STEP, "written", "cache-miss", "reused"), "land/adjudication": STEP,
           "land/compose": (*STEP, "tested"), "land/merge": (*STEP, "sending"), "land/cleanup": (*STEP, "deleted", "failed"), "land/land": STEP, "land/after-merge": STEP,
           "land/result": ("merged", "refused"), "owner-override/result": ("approved",), "flag-ruling/review": ("confirmed-new", "duplicate", "dismissed"),
-          "review/load": STEP, "review/hint": (*STEP, "checked", "abstain"), "review/review": (*STEP, "recorded", "incomplete", "unchanged"), "review/finish": STEP,
-          "review/result": ("reviewed", "incomplete", "refused", "failed", "cancelled")}
+          "review/load": STEP, "review/hint": (*STEP, "checked", "abstain"), "review/review": (*STEP, "recorded", "incomplete", "unchanged"), "review/finish": STEP, "review/circles": (*STEP, "progress", "churn", "uncertain"),
+          "review/result": ("reviewed", "incomplete", "refused", "failed", "cancelled"), REPAIR: ("fault", "not-recent", "missing")}
 HINTS = (("land/flag", "checked"), ("review/hint", "checked"))       # the rows in which the flagger answered
 
 
@@ -93,9 +94,10 @@ Guard = namedtuple("Guard", "t name kind model session")                        
 Check = namedtuple("Check", "t name action kind cost off session")                  # kind: a value of OUTCOMES, "sorted", or "mode" (a switch) and "skipped", which are not calls
 Sample = namedtuple("Sample", "t name n rate cost days unmatched errors")
 Public = namedtuple("Public", "t outcome")
-Land = namedtuple("Land", "t kind outcome run repo prs pr begin cost id round positive result")    # result: a final row, for the shared reader; else ""
+Land = namedtuple("Land", "t kind outcome run repo prs pr begin cost id round positive result cause named")    # result: a final row, for the shared reader; else "". cause, named: what a repair says of its fault
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,60}")
+CHANGE = re.compile(r"[\w-]+/[\w.-]+#[0-9]+")          # OWNER/REPO#N
 
 
 def when(text):
@@ -173,9 +175,9 @@ def pick_public(r):
 
 
 def pick_land(r):
-    """README.md, "Two machines", lists the fields a cut-down copy needs. pr says which PR was reviewed. Only the flagger's figures need cost_usd, positive, id and the flag-ruling rows."""
+    """README.md, "Two machines", lists the fields the page needs. pr says which PR was reviewed. Only the flagger's figures need cost_usd, positive, id and the flag-ruling rows."""
     action, stage, outcome = text(r, "action"), text(r, "stage"), text(r, "outcome")
-    if action not in ("land", "review", "flag-ruling", "owner-override"):
+    if action not in ("land", "review", "flag-ruling", "owner-override", "caused-by"):
         return None
     kind, t, run, repo, pr = "%s/%s" % (action, stage), when(r["ts"]), text(r, "run"), text(r, "repo"), number(r, "pr", (int,))
     prs = [pr] if action == "review" else r.get("prs")
@@ -192,6 +194,9 @@ def pick_land(r):
         raise ValueError("a flag that does not say where")
     if type(positive) is not bool and (positive is not None or (kind, outcome) == HINTS[1]):
         raise ValueError("an answer that does not say whether it flagged")
+    cause, named = text(r, "cause"), r.get("named")
+    if action == "caused-by" and (pr is None or type(named) not in (bool, type(None)) or bool(cause) != (outcome == "fault") or cause and not CHANGE.fullmatch(cause)):
+        raise ValueError("a repair that does not say which PR it is, or which change caused the fault")
     result = ""
     if stage == "result" and action != "review":
         if not shared_reader().has_evidence(r):          # the shared reader would leave it out without a word
@@ -200,7 +205,7 @@ def pick_land(r):
         result = json.dumps({"ts": t.isoformat(), "action": action, "stage": stage, "outcome": outcome, "run": run, "change_id": text(r, "change_id"), "repo": repo, "prs": prs or [],
                   "merge_sha": text(r, "merge_sha"), "card": text(r, "card"), "reason": "given" if r.get("reason") else "",          # never the text of the reason
                   "failed_stage": failed if failed in STAGES else "other"})
-    return Land(t, kind, outcome, run, repo, tuple(prs or ()), pr if stage == "review" else None, t - timedelta(milliseconds=number(r, "duration_ms")), cost or (None if action == "review" else cost), flag, round_, positive, result)        # no duration is a TypeError: when it began is unknown. The review command writes 0 for a call with no price
+    return Land(t, kind, outcome, run, repo, tuple(prs or ()), pr if stage == "review" or action == "caused-by" else None, t - timedelta(milliseconds=number(r, "duration_ms")), cost or (None if action == "review" else cost), flag, round_, positive, result, cause, named)        # no duration is a TypeError: when it began is unknown. The review command writes 0 for a call with no price
 
 
 PICKS = {"land": pick_land, "guard": pick_guard, "models": pick_check, "samples": pick_sample, "public": pick_public}
@@ -319,7 +324,7 @@ def file_lines(machine, name, tail=None):
 
 
 def file_time(machine, name):
-    """When a file was last written. copy_landing_log.py replaces the whole file on every good run, so for its copy this is when the copy was made."""
+    """When a file was last written. A copied landing log is replaced as a whole, so for it this is when the copy was made."""
     return datetime.fromtimestamp((Path(machine.root) / name).stat().st_mtime, timezone.utc)
 
 
@@ -460,6 +465,28 @@ def changes(land, review, wins):
     for stage in sorted(set().union(*stages.values()), key=lambda s: (-stages["this"][s], -stages["last"][s], s)):
         rows.append(("— " + STAGES[stage], "", by_week(lambda n, w, s=stage: cell(stages[n][s]))))
     return rows
+
+
+def repairs(land, wins):
+    """The rows about faults that got past review, from what land logs of each merged repair. land began to log that later than the rest, and a copy can lack those rows:
+    so they are a log of their own here, which starts at its first row on each machine."""
+    mine = [r for r in land.rows if r.kind == REPAIR]
+    record = Log(land.source, [replace(p, log="the record of repairs", first=min((r.t for r in p.rows if r.kind == REPAIR), default=None)) for p in land.parts])
+
+    def by_week(count):
+        return {name: figure(count([r for r in mine if inside(r.t, w)]), [record], w) for name, w in wins.items()}
+
+    def number(outcome):
+        return by_week(lambda rows: cell(sum(r.outcome == outcome for r in rows)))
+
+    def seen(rows):
+        said = [r.named for r in rows if r.outcome == "fault"]
+        yes, unknown = said.count(True), said.count(None)
+        return cell(gap="not known for %d of %d" % (unknown, len(said))) if unknown and not yes else cell(yes, note="not known for %d of them" % unknown if unknown else "")
+
+    return [("Faults that got past review", "merged repairs that name the change that brought the fault in", number("fault")),
+            ("— a reviewer had named it", "as the repair says", by_week(seen)),
+            ("Repairs that do not say which change caused the fault", "merged fixes with no “Caused by” line in the description, or with one that cannot be read", number("missing"))]
 
 
 def calls(n):
@@ -658,8 +685,8 @@ def verdict(r, samples, now):
     return ("", missing) if missing else ("nothing refused, flagged or let through in 4 weeks", "")
 
 
-def build(logs, review, escapes, wins, now):
-    """review: the Log of the review log. escapes: {week: cell}, the figures of table 2."""
+def build(logs, review, wins, now):
+    """review: the Log of the review log."""
     (rows, cost), proposed, thin = guardrails(logs, wins), [], {}
     for r in rows:
         why, why_not = verdict(r, logs["samples"], now)
@@ -669,7 +696,7 @@ def build(logs, review, escapes, wins, now):
             thin.setdefault(why_not, []).append(r["name"])
     silent = thin.pop(SILENT, [])
     sources = [*logs.values(), review]
-    return {"changes": [*changes(logs["land"], review, wins), ("Escaped bugs", "defects found after a change passed review, each written into the review log by hand", escapes),
+    return {"changes": [*changes(logs["land"], review, wins), *repairs(logs["land"], wins),
                         ("Cost of the small models", "an estimate: the provider's price for each check, or list price when it gave none", cost)],
             "guardrails": rows, "proposed": proposed, "silent": silent, "thin": ["%s: %s" % ("%d guardrails" % len(names) if why == CAUGHT else ", ".join(names), why) for why, names in thin.items()],
             "missing": ["%s %s (%s). Not measured there: %s." % (log.name.capitalize(), p.problem, log.source[0], log.source[2]) for log in sources for p in log.parts if p.problem],

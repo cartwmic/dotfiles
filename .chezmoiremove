@@ -412,3 +412,11 @@ bin/herdr-jump
 .local/share/steward-checks/audit-1116/D-instructions/instruction_load.py
 .local/share/steward-checks/audit-1116/D-instructions/session_start_cost.py
 {{ end -}}
+
+# Retired 2026-12-23: the daily copy of the landing log to the agent host. Nothing reads the copy there any more. The timer was never turned on, so no script has to stop it first.
+# Its run log (~/.local/state/agent-ops/landing-log-copy.jsonl) and the copy on the agent host are data and stay. Prune once every personal machine has applied.
+{{ if eq .profile "personal" -}}
+.config/systemd/user/landing-log-copy.service
+.config/systemd/user/landing-log-copy.timer
+.local/share/mistakes-report/copy_landing_log.py
+{{ end -}}

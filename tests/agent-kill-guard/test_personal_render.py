@@ -1,4 +1,4 @@
-"""bash_rules.py is a template: the personal profile's render leaves out the dead bash-engine rule (a hand-typed `loop-engine` write), every other profile's render keeps it.
+"""bash_rules.py is a template: the personal profile's render leaves out the dead bash-engine rule (a hand-typed `loop-engine` write) and the retired door rule, every other profile's render keeps them.
 
 The work profile's render must stay byte-identical to the file before it became a template (the pull request that made it one shows the comparison).
     python3 tests/agent-kill-guard/test_personal_render.py
@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
 import hooks_render  # noqa: E402
 
-DEAD = re.compile(r"bash_engine_rule|BASH_ENGINE|bash-engine|ENGINE_OVERRIDE|ENGINE_WRITES|ENGINE_FIX|ENGINE_NOT_BUILT|_engine_write|loop-engine")
+DEAD = re.compile(r"bash_engine_rule|BASH_ENGINE|bash-engine|ENGINE_OVERRIDE|ENGINE_WRITES|ENGINE_FIX|ENGINE_NOT_BUILT|_engine_write|loop-engine|door_rule|playbook rule at")
 
 
 def _load_personal_bash_rules():
@@ -59,7 +59,7 @@ class PersonalRender(unittest.TestCase):
             path.write_text(self.personal)
             py_compile.compile(str(path), cfile=str(Path(tmp) / "x.pyc"), doraise=True)
         rules = re.search(r"^RULES = \((.*)\)$", self.personal, re.M).group(1)
-        self.assertEqual(rules.replace("shartifact_switch_rule, ", ""), re.search(r"^RULES = \((.*)\)$", self.work, re.M).group(1).replace("bash_engine_rule, ", "").replace("heavy_rule, ", ""))
+        self.assertEqual(rules.replace("shartifact_switch_rule, ", ""), re.search(r"^RULES = \((.*)\)$", self.work, re.M).group(1).replace("bash_engine_rule, ", "").replace("heavy_rule, ", "").replace(", door_rule", ""))
 
     # The lines the personal render rewords (the template guards on them): personal text -> the work line it has. The work render keeps each work line exactly.
     REWORDED = {
@@ -197,7 +197,7 @@ class PersonalRender(unittest.TestCase):
                 with self.subTest(text=text, container=False):
                     self.assertIsNone(bash_rules.refusal(text, ctx(**kw)))
 
-            active = [rule for rule in bash_rules.RULES if rule not in (bash_rules.shartifacts_link_rule, bash_rules.door_rule)]
+            active = [rule for rule in bash_rules.RULES if rule not in (bash_rules.shartifacts_link_rule,)]
             self.assertEqual(len(active), 17)
             self.assertEqual(refused_by, {rule.__name__.replace("_rule", "") for rule in active})
             self.assertNotIn("ledger", (bash_rules.__doc__ or "").lower())

@@ -89,6 +89,8 @@ Prove a change by driving the same path a user or caller drives, to a completed 
 
 Every test you keep must pass two imagined edits. Break the behaviour it covers (a wrong value, a skipped or doubled effect) and the test fails. Change only the internals and keep every observable result, and the test still passes. A test that survives the first edit proves nothing; one that fails the second is pinned to the implementation.
 
+The code and its tests are the requirements. Maintain no `REQUIREMENTS.md` beside them, in any repository.
+
 A claim of done or passing that comes from an earlier session, another agent or a summary is not proof. Re-prove it on the real path before anything relies on it.
 
 Nothing may stop work unless it can happen in normal use and the owner would lose something they notice; one named lead decides. A blocking review finding must identify the violated obligation, supporting evidence and concrete consequence. Reviewers should also identify machinery that can be removed while preserving required behavior. Preferences remain suggestions. Revalidate affected work and preserve applicable evidence.

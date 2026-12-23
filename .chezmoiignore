@@ -347,9 +347,11 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 {{- end }}
 
 {{- if not (and (eq .chezmoi.os "linux") (eq .profile "personal")) }}
-# 1Password windows in screen shares on the Omarchy box (Hyprland): personal Linux only. The work profile has no Linux desktop.
+# 1Password windows in screen shares on the Omarchy box (Hyprland), and the disk automounter's rule for disk images: personal Linux only. The work profile has no Linux desktop.
 .config/hypr
 .config/hypr/**
+.config/udiskie
+.config/udiskie/**
 {{- end }}
 
 {{- if not (and (eq .chezmoi.os "linux") (eq .profile "personal")) }}
@@ -364,17 +366,6 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 {{- if or (ne .chezmoi.os "linux") (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/session-cost.timer"))) }}
 # Retires the daily session-cost timer (2026-12-22): runs only on a Linux host that still has session-cost.timer; it removes the timer, so later applies skip it.
 86_retire_session_cost_timer.sh
-{{- end }}
-
-{{- $landingLogCopy := and (eq .chezmoi.os "linux") (eq .profile "personal") (not (includeTemplate "agent_host_config" . | fromJson).disableTimers) }}
-{{- if not $landingLogCopy }}
-# landing-log-copy (once a day the desktop sends the agent host a cut-down copy of its landing log, for the weekly mistakes report): the timer units. Personal Linux only, and not
-# with agentHost.disableTimers; container mode leaves them out below. Off: chezmoi leaves the units alone; the load script stops the timer and removes them.
-.config/systemd/user/landing-log-copy.service
-.config/systemd/user/landing-log-copy.timer
-{{- end }}
-{{- if and (not $landingLogCopy) (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/landing-log-copy.timer"))) }}
-87_landing_log_copy_systemd.sh
 {{- end }}
 
 {{- if or (ne .chezmoi.os "linux") (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/schedules-check.timer"))) }}
@@ -768,6 +759,8 @@ Library/Preferences/pnpm/**
 .config/systemd/**
 .config/hypr
 .config/hypr/**
+.config/udiskie
+.config/udiskie/**
 .config/kitty
 .config/kitty/**
 .config/zellij
@@ -790,7 +783,7 @@ Library/Preferences/pnpm/**
 .local/bin/git-author-guard
 .local/share/initramfs-ssh-unlock
 .local/share/initramfs-ssh-unlock/**
-# (mistakes-report stays: steward-retro-mistakes-report runs it on the pod, Mondays 07:30.)
+# (mistakes-report stays installed. steward-retro-mistakes-report ran it in the pod until 2026-12-23 and runs on the desktop since; if its approval row names the pod again, it needs the command here.)
 # No sshd in the pod, and the jump-host aliases need local data the pod does not have.
 .ssh
 .ssh/**

@@ -124,8 +124,9 @@ function putDoubt(record: ReviewRecord, doubt: Finding): ReviewRecord {
 }
 
 // A reviewer can answer a round more than once. New findings and a "does not fit" add up, and a later
-// answer never undoes a finished one. Once anyone called a finding serious, a repeat of it is serious too, and
+// answer never undoes a finished one. Once anyone called a finding serious, or the owner was asked about it, a repeat of it is serious too, and
 // so is a finding that names it, or a repeat of it, as not really fixed. A repeat that is newly serious is a finding of its own.
+// Only a plain `false` makes a finding small, because a small one stops nothing.
 export function addReview(record: ReviewRecord, number: number, result: Reviewed, found: Found[]): ReviewRecord {
   const round = record.rounds[number - 1];
   const before = round.reviewers.find(item => item.name === result.name);
@@ -135,7 +136,7 @@ export function addReview(record: ReviewRecord, number: number, result: Reviewed
   const same = (old: Found, item: Found) => old.key === item.key && old.where === item.where && old.breaks === item.breaks;
   const copy = (old: Found, item: Found) => same(old, item) || record.findings.some(named => named.id === item.key && same(old, named));
   const added = found.filter(item => !madeUp(item))
-    .map(item => ({ ...item, serious: item.serious || record.findings.some(old => old.serious && copy(old, item)) }))
+    .map(item => ({ ...item, serious: item.serious !== false || record.findings.some(old => (old.serious || record.marks[old.id]?.card) && copy(old, item)) }))
     .filter(item => !mine.some(old => same(old, item) && old.serious === item.serious));
   const next = {
     ...record,
@@ -168,6 +169,12 @@ function putMark(record: ReviewRecord, id: string, mark: Omit<Mark, "round">): R
   return { ...record, marks: { ...record.marks, [id]: { ...mark, card: mark.card || record.marks[id]?.card || "", round: record.rounds.length } } };
 }
 
+// A small finding stops nothing. One the owner was asked about is not small, nor is work that does not fit the request:
+// on personal work review.ts calls that not serious, but no reviewer said so.
+export function needsAnswer({ serious, key }: Finding, mark?: Mark): boolean {
+  return serious || key === "fits" || !!mark?.card;
+}
+
 // Every reason the review is not complete for this head. What the reviewers thought of the work is not one.
 export function openReasons(record: ReviewRecord | null, head: string, intent: string, reviewers: Seat[]): string[] {
   const last = record?.rounds.at(-1);
@@ -181,6 +188,7 @@ export function openReasons(record: ReviewRecord | null, head: string, intent: s
   }
   for (const finding of record.findings) {
     const { id, breaks } = finding, mark = record.marks[id];
+    if (!needsAnswer(finding, mark)) continue;
     if (!mark && isDoubt(finding)) reasons.push("one reviewer says #" + record.pr + " does not fit (" + breaks + "). Fix it, or run change settle " +
       record.pr + " " + id + " declined \"<reason>\", then land " + record.pr);
     else if (!mark) reasons.push(id + " is not marked");

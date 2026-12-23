@@ -16,7 +16,7 @@ const { execFileSync, spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const root = path.resolve(__dirname, "../share/agent-harness");
 const { appendAction, validateAction } = require(root + "/change/actionlog.ts");
-const { authorize, checkAsk, checkCloseout, closeoutTemplate, hashIntent, LONGEST, question, verifyIntent } = require(root + "/change/intent.ts");
+const { authorize, checkAsk, checkCloseout, closeoutTemplate, hashIntent, LONGEST, planeLine, question, verifyIntent } = require(root + "/change/intent.ts");
 const started = Date.now();
 const change_id = randomUUID();
 const thread = (process.env.T3CODE_THREAD_ID || "").trim();
@@ -98,8 +98,20 @@ function fillOrClose(record, file) {
   console.log([...report, "Not done: " + notDone + ". Tests named, not run: " + notRun].join("\n"));
   return { sha256: record.sha256, not_done: notDone, not_run: notRun };
 }
-function here() {
-  return run("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner");
+/** `owner/repo` of a repository, given as a name or a URL. Without one, of this checkout. */
+function here(given) {
+  return run("gh", "repo", "view", ...(given ? [given] : []), "--json", "nameWithOwner", "--jq", ".nameWithOwner");
+}
+/** Writes the repository and the Plane item of a request in their one form. The owner's words, the lines and what is left out are for a person to say. */
+function fillIn(record, file) {
+  const repo = String(record.repo ?? "").trim(), was = record.repo + record.plane;
+  if (/^[\w-]+\/[\w.-]+$/.test(repo)) record.repo = repo;
+  else {
+    try { record.repo = here(repo); }
+    catch { throw Error('Put the repository in "repo" in ' + file + (repo ? ": GitHub knows no " + repo : ", or run this from its checkout")); }
+  }
+  record.plane = planeLine(record.plane);
+  if (record.repo + record.plane !== was) console.log("Filled in: " + record.repo + ", " + record.plane);
 }
 /** Where review and land find the request. A stored request is not an approved one: they look at the card's answer. */
 function store(record) {
@@ -161,13 +173,18 @@ async function launch() {
 }
 function review() {
   if (rest.length || !/^[1-9]\d*$/.test(arg)) throw Error("Use change review <pr>");
-  return start("review", here(), { pr: Number(arg) });
+  const repo = here(), target = repo + "#" + arg, from = repo.split("/")[0];
+  // It only shows them. land is the step that waits for an answer.
+  const { status } = spawnSync("comment-sync", ["check", "--pr", target, "--from", from], { stdio: "inherit" });
+  if (status !== 0) console.log("The review starts all the same, but land waits until the owner's comments are read and answered: comment-sync check --pr " +
+    target + " --from " + from + ", then comment-sync ack --pr " + target + " --ids <the IDs you read>.");
+  return start("review", repo, { pr: Number(arg) });
 }
-// List a PR's findings, or say what was done about one.
+// List a PR's findings, or say what was done about one. A small one needs no mark.
 async function settle() {
   const repo = here();
   const { loadSeatModels } = require(root + "/seats/load-seat-models.ts");
-  const { addMark, markQuestion, openReasons } = require(root + "/change/review.ts");
+  const { addMark, markQuestion, needsAnswer, openReasons } = require(root + "/change/review.ts");
   const { landIo, readRecord } = require(root + "/workflow_clients/land-io.ts");
   // Load before anything is saved, so a refusal in the log always means nothing changed.
   const { reviewers } = loadSeatModels();
@@ -196,7 +213,7 @@ async function settle() {
   } else {
     for (const item of record.findings) {
       const given = record.marks[item.id];
-      console.log([item.id, given ? given.mark + (given.reason ? " (" + given.reason + ")" : "") : "NOT MARKED", ...(item.serious ? ["serious"] : []),
+      console.log([item.id, given ? given.mark + (given.reason ? " (" + given.reason + ")" : "") : needsAnswer(item) ? "NOT MARKED" : "no mark needed", ...(item.serious ? ["serious"] : []),
         ...(given?.card ? ["owner card " + given.card] : []), item.key, item.where, item.breaks,
         item.happens && "occurs when: " + item.happens].filter(Boolean).join(" | "));
     }
@@ -228,10 +245,11 @@ function main() {
     if (rest.length && (rest.length !== 1 || rest[0] !== "--ask")) throw Error("Use change intent [file] [--ask]");
     if (!fs.existsSync(file)) {
       write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [], examples: [""], recommendation: "", planRecord: "" });
-      console.log("Fill " + file + " with the verbatim owner lines and, in examples, a few plain sentences on what the owner will be able to do. For --ask, put what you advise in recommendation. Run change intent " + file + " (add --ask for shared work).");
+      console.log("Fill " + file + " with the verbatim owner lines, the key of the Plane item and, in examples, a few plain sentences on what the owner will be able to do. An empty repo becomes the one of the checkout you run this in. For --ask, put what you advise in recommendation. Run change intent " + file + " (add --ask for shared work).");
       return { template: true };
     }
     const record = JSON.parse(fs.readFileSync(file, "utf8"));
+    fillIn(record, file);
     const sha256 = hashIntent(record);
     if (!record.examples && record.sha256 !== sha256) throw Error('Add examples to ' + file + ': a few plain sentences on what the owner will be able to do, each one something a test can check. Sample:\n  "examples": ["You run undo and the last change is gone from every machine.", "You open the page on your phone and see today\'s runs."]');
     if (record.sha256 !== sha256) record.card = "";
@@ -260,11 +278,13 @@ function main() {
     console.log([...examples, ...record.lines, "Exclusions", ...record.exclusions, record.design,
       "Run git diff --check and run-and-wake -- kgate -- scripts/test-changed.",
       "Builder: check your diff against each approved line above and fix what does not hold. Then the lead does the same.",
-      "Only then run change review <pr>. Mark every finding with change settle <pr> <finding-id> fixed|declined|follow-up, and run change review <pr> again after a fix.",
+      "Only then run change review <pr>. Read every finding with change settle <pr>, and mark each one that says NOT MARKED with change settle <pr> <finding-id> fixed|declined|follow-up. A small one needs no mark. Run change review <pr> again after a fix.",
       "land merges when the review is complete, the owner's comments are answered and the tests pass on the exact combined commit.",
-      "Include these lines in the PR body and replace the builder placeholder with your model ID. Add a line 'Remaining: <what is left>' if the Plane item is not finished by this PR, and a line 'Covers: 1, 5, 7' if this PR covers only those approved lines.",
+      "Include these lines in the PR body and replace the builder placeholder with your model ID. pr-open adds '" + record.plane + "' from the request. Add a line 'Remaining: <what is left>' if the Plane item is not finished by this PR, and a line 'Covers: 1, 5, 7' if this PR covers only those approved lines.",
       "Add one more line to the PR body: 'New for you: <one plain sentence of at most " + LONGEST + " characters that says what the owner gets from this change, as a fact; no ids, paths or code>', or 'New for you: nothing new'. Write what the change gives, not 'you can now', because merged is not installed.",
-      record.plane, "Builder: <model>"].join("\n"));
+      "If this change repairs a fault, put one line in the PR body: 'Caused by: #<number>, <what went wrong>. A reviewer had named it: yes|no' with the number of the change that brought it in (OWNER/REPO#N in another repository), or 'Caused by: not a recent change'.",
+      "Give each known limit to pr-open as --limit '<the limit>' --next '<what comes next>', in any words, and it writes the section.",
+      "Builder: <model>"].join("\n"));
   }
   console.log("Intent: " + record.sha256);
   return { sha256: record.sha256, card: record.card || null,
