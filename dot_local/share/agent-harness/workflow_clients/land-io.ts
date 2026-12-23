@@ -11,7 +11,7 @@ import { mustHold, replay } from "../change/review.ts";
 import type { Entry, ReviewRecord } from "../change/review.ts";
 import { loadBars, normalizeRemote, resolveBarWithPaths } from "../seats/load-bars.ts";
 
-export type Pin = { pr: number; head: string; title: string; body: string };
+export type Pin = { pr: number; head: string; branch: string; title: string; body: string };
 export type Loaded = Pin & { intent: RecordFile; bar: "personal" | "shared"; fork: string };
 type Tolerated = "protection" | "workflows";
 
@@ -76,6 +76,45 @@ export function addEntry(repo: string, pr: number, next: (record: ReviewRecord) 
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     } finally { fs.rmSync(temporary, { force: true }); }
   }
+}
+
+// What a merged repair says of the fault it repairs, in one `Caused by:` line of its PR body. It refuses nothing: change/CONTRACT.md, "The fault a repair names".
+export type Caused = {
+  outcome: "fault" | "not-recent" | "missing";
+  // The change that brought the fault in, as OWNER/REPO#N, and the rest of the line as written.
+  cause?: string; text?: string;
+  // Whether a reviewer had named it. Left out when the line does not say.
+  named?: boolean;
+};
+
+// A merge is a repair when its PR body has the line, or when its title or its branch starts with the word fix, repair or revert.
+const REPAIR = /^(?:fix|repair|revert)(?![a-z])/i;
+
+export function causedBy({ title, branch, body }: { title: string; branch: string; body: string }, repo: string): Caused | null {
+  const line = /^Caused by:(.*)$/im.exec(body)?.[1].trim();
+  if (line === undefined) return REPAIR.test(title) || REPAIR.test(branch) ? { outcome: "missing" } : null;
+  if (/^not a recent change(?![\w-])/i.test(line)) return { outcome: "not-recent" };
+  const said = /^([\w-]+\/[\w.-]+)?#([1-9]\d*),? +(.+)$/.exec(line);
+  if (!said) return { outcome: "missing" };
+  const [, other = repo, number, text] = said;
+  const named = /A reviewer had named it: *(yes|no)\.?$/i.exec(text)?.[1].toLowerCase();
+  return { outcome: "fault", cause: other + "#" + number, text, ...(named && { named: named === "yes" }) };
+}
+
+// Copy the fault that a merged repair names into the review log, as an `escape` of the change that brought it in (findings-contract.md).
+// `round` and `head` are those of that change's last review. When no record has them they are left out.
+// A fault that is already there for this repair is not written again.
+export function logEscape(repair: string, cause: string, text: string): void {
+  const [repo, pr] = cause.split("#"), item = cause.slice(cause.indexOf("/") + 1);
+  const file = path.join(process.env.AGENT_TRACES_DIR || path.join(os.homedir(), ".local/share/agent-traces"), "emitted/review", item, "findings.jsonl");
+  const log = unlessMissing(() => fs.readFileSync(file, "utf8"), "");
+  const rows = log.split("\n").flatMap(line => { try { return JSON.parse(line) ?? []; } catch { return []; } });
+  if (rows.some(row => row.event === "escape" && row.found_by === repair)) return;
+  const rounds = readRecord(repo, Number(pr))?.rounds ?? [];
+  const { round, head } = rounds.length ? { round: rounds.length, head: rounds.at(-1)!.head } : rows.findLast(row => row.event === "round") ?? {};
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.appendFileSync(file, (log && !log.endsWith("\n") ? "\n" : "") +
+    JSON.stringify({ event: "escape", at: new Date().toISOString().slice(0, 19) + "Z", item, head, round, found_by: repair, text }) + "\n");
 }
 
 export function sha(text: string): string {
@@ -145,7 +184,7 @@ export function landIo(p: { repo: string; projectPath: string }) {
     if (info.state !== "open" || info.draft || info.base.ref !== "main" || info.head.repo.full_name !== p.repo) {
       throw Error("Expected an open same-repo PR to main");
     }
-    return { pr, head: sha(info.head.sha), title: info.title, body: info.body || "" };
+    return { pr, head: sha(info.head.sha), branch: info.head.ref || "", title: info.title, body: info.body || "" };
   };
   // Pin the PRs and main, and have their commits here.
   const pinAll = async (prs: number[]) => {
