@@ -30,9 +30,11 @@ function clients(p: Payload) {
   const io = landIo(p);
   const { home, harness, run, git, api, evidence, current, pin } = io;
   const gh = (...args: string[]) => run("gh", [...args, "--repo", p.repo]).then(s => s.trim());
+  // The answer goes to the thread that started land. Without one the Coordinator gets it.
+  const starter = readThreadId(p.notifyThreadId);
   const openCard = async (request: Question & object): Promise<string> => {
     const started = JSON.parse(await run("t3", ["workflow", "start", "decision", "--key", request.key,
-      "--json", "--input", JSON.stringify(request)]));
+      "--json", "--input", JSON.stringify({ ...request, ...(starter.source === "payload" ? { replyThreadId: starter.threadId } : {}) })]));
     const id = started.runId ?? started.id ?? started.run?.runId;
     if (!id) throw Error("Could not open the owner decision " + request.key);
     return id;
