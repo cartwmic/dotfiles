@@ -376,13 +376,13 @@ class InstructionProfileTests(unittest.TestCase):
                 work = render(template, "axon-work-computer")
                 self.assertNotIn("Scout", work)
 
-    def test_advisor_is_a_one_call_limit_in_every_render(self):
-        for name, template in TEMPLATES.items():
-            for profile in ("personal", "axon-work-computer"):
+    def test_advisor_is_a_one_call_limit_at_work_and_not_named_on_personal(self):
+        for name, template in {**TEMPLATES, "cursor": CURSOR, "worker": WORKER}.items():
+            for profile, count in (("personal", 0), ("axon-work-computer", 1)):
                 with self.subTest(harness=name, profile=profile):
                     text = render(template, profile)
-                    self.assertEqual(text.count(ADVISOR_LIMIT), 1)
-                    self.assertEqual(text.count("Advisor tool."), 1)
+                    self.assertEqual(text.count(ADVISOR_LIMIT), count)
+                    self.assertEqual(text.lower().count("advisor tool"), count)
 
     def test_work_seat_table_has_the_computer_use_row(self):
         for name, template in TEMPLATES.items():

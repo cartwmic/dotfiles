@@ -463,6 +463,8 @@ def expected_outputs(source, profile, execute, variants):
     """Assemble canonical bytes in declared order. Only take static prose from the wrapper of a requested output."""
     directory = source / SOURCE / "canonical/instructions"
     agents = (directory / "AGENTS.md").read_text()
+    if profile != WORK:  # as .chezmoitemplates/common_instructions does
+        agents = re.sub(r"Advisor tool\. .*\n\n", "", agents)
     guide = (directory / "hindsight-guidance.md").read_text()
     if profile == WORK:
         playbook = execute((directory / "axon-playbook.md.tmpl").read_text())
