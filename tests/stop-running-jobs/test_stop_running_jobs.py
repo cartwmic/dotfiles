@@ -262,37 +262,33 @@ class CrashTest(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi needed")
 class SeatFileTest(unittest.TestCase):
-    """Only the builder's seat file carries this Stop hook (the lead's own, lead_turn_end.py, is in the global settings, tested in tests/lead-turn-end); it runs the script and passes its exit 2 through; it fails open."""
+    """Of the work computer's seat files only the builder's carries this Stop hook (the lead's own, lead_turn_end.py, is in the global settings, tested in tests/lead-turn-end); it runs the script and passes its exit 2 through; it fails open."""
 
     @staticmethod
-    def render(seat, profile):
+    def render(seat):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "chezmoi.yaml"
-            cfg.write_text(json.dumps({"data": {"profile": profile}}))
+            cfg.write_text(json.dumps({"data": {"profile": "axon-work-computer"}}))
             r = subprocess.run(["chezmoi", "--source", str(source_slice.source_for((ROOT / ("dot_claude/fleet/seat-%s.json.tmpl" % seat)).read_text())), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
                                input=(ROOT / ("dot_claude/fleet/seat-%s.json.tmpl" % seat)).read_text(), capture_output=True, text=True, timeout=120,
                                env=dict(os.environ, HOME=tmp))
         assert r.returncode == 0, r.stderr
         return json.loads(r.stdout)
 
-    def test_only_the_builder_seat_has_this_stop_hook_on_both_profiles(self):
-        for profile in ("personal", "axon-work-computer"):
-            seats = ("builder", "lead", "reviewer", "scout", "coordinator")
-            for seat in seats + (("planner",) if profile == "axon-work-computer" else ()):
-                hooks = self.render(seat, profile).get("hooks")
-                if seat == "lead":
-                    self.assertNotIn("stop_running_jobs.py", json.dumps(hooks))   # the lead's own Stop hook, lead_turn_end.py, is in the global settings, not in its seat file
-                elif seat == "builder":
-                    self.assertEqual(list(hooks), ["Stop"], (profile, seat))
-                    self.assertEqual(len(hooks["Stop"]), 1)
-                    self.assertIn("stop_running_jobs.py", hooks["Stop"][0]["hooks"][0]["command"])
-                elif seat == "scout":
-                    self.assertEqual(list(hooks), ["PreToolUse"], (profile, seat))   # blocks the T3 tools it may not call
-                else:
-                    self.assertIsNone(hooks, (profile, seat))
+    def test_only_the_builder_seat_has_this_stop_hook(self):
+        for seat in ("builder", "lead", "reviewer", "scout", "coordinator", "planner"):
+            hooks = self.render(seat).get("hooks")
+            if seat == "builder":
+                self.assertEqual(list(hooks), ["Stop"])
+                self.assertEqual(len(hooks["Stop"]), 1)
+                self.assertIn("stop_running_jobs.py", hooks["Stop"][0]["hooks"][0]["command"])
+            elif seat == "scout":
+                self.assertEqual(list(hooks), ["PreToolUse"])   # blocks the T3 tools it may not call
+            else:
+                self.assertIsNone(hooks, seat)   # the lead's own Stop hook, lead_turn_end.py, is in the global settings, not in its seat file
 
     def test_the_command_passes_exit_2_through_and_fails_open(self):
-        command = self.render("builder", "personal")["hooks"]["Stop"][0]["hooks"][0]["command"]
+        command = self.render("builder")["hooks"]["Stop"][0]["hooks"][0]["command"]
         with tempfile.TemporaryDirectory() as home:
             def run(thread=None):
                 env = {**os.environ, "HOME": home, "RUN_AND_WAKE_STATE": home + "/rw", "KGATE_STATE": home + "/kg"}

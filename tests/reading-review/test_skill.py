@@ -69,8 +69,8 @@ class ReadingReviewSkillTests(unittest.TestCase):
         section = text.split("\n## Who runs it\n")[1].split("\n## ")[0]
         self.assertIn("seat-models get reviewers.NAME", section)
         self.assertIn("seat-models show", section)
-        self.assertIn("`instance` from `seat-models get lead` (normally `seat-lead`)", section)
-        self.assertIn("The reviewer instance has this skill off.", section)
+        self.assertIn("`instance` from `seat-models get lead`. Use the default instance for that harness (`claudeAgent` for Claude Code).", section)
+        self.assertNotIn("The reviewer instance has this skill off.", section)
         self.assertIsNone(re.search(r"claude-(opus|sonnet|haiku|fable)", text, re.I))
         self.assertNotIn("Loop Engine", text)
 

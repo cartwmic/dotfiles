@@ -20,7 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import source_tree  # noqa: E402
 import node_worker  # noqa: E402
-from harness_lib import full_seat, scratch_policy  # noqa: E402
+from harness_lib import full_seat  # noqa: E402
 from harness_lib import APPROVALS, OMARCHY_T3_RECURRING, OMARCHY_STEWARDS, EXPECTED_FILES, EXPECTED_K8S_CRONJOBS, EXPECTED_SCHEDULED, EXPECTED_STEWARDS, EXPECTED_SYSTEMD_TIMERS, EXPECTED_SYSTEM_TIMERS, EXPECTED_T3_REMINDERS, EXPECTED_T3_TASKS, EXPECTED_USER_TIMERS, LINK_RENEW, MODELS, REPO, SEAT_NAMES, WATCHDOG_PLANE_LOG_ONLY, run_harness, workflow_source  # noqa: E402
 
 
@@ -1129,21 +1129,20 @@ class SeatModelsFile(unittest.TestCase):
 
     def test_seats_follow_the_seat_table(self):
         m = self.models
-        self.assertEqual((m["coordinator"]["instanceId"], m["coordinator"]["model"], m["coordinator"]["options"]), ("coordinator", "claude-opus-5-6", [{"id": "effort", "value": "medium"}]))
+        self.assertEqual((m["coordinator"]["instanceId"], m["coordinator"]["model"], m["coordinator"]["options"]), ("claudeAgent", "claude-opus-5-6", [{"id": "effort", "value": "medium"}]))
         self.assertNotIn("planner", m)
         self.assertEqual((m["lead"]["model"], m["lead"]["options"]), ("claude-sonnet-5-5", [{"id": "effort", "value": "high"}]))
         for seat in ("builder", "scout"):
             self.assertEqual((m[seat]["model"], m[seat]["options"]), ("claude-haiku-5-5", [{"id": "effort", "value": "xhigh"}]), seat)
         self.assertNotIn("builder_small", m)
-        self.assertEqual(m["builder"]["instanceId"], "seat-builder")
+        self.assertEqual(m["builder"]["instanceId"], "claudeAgent")
         self.assertEqual((m["main"]["instanceId"], m["main"]["model"], m["main"]["options"]), ("antigravity", "gemini-4-neon", [{"id": "thought_level", "value": "medium"}]))
-        self.assertEqual((m["computer"]["instanceId"], m["computer"]["model"], m["computer"]["options"]), ("seat-computer", "claude-sonnet-5-5", [{"id": "effort", "value": "high"}]))
+        self.assertEqual((m["computer"]["instanceId"], m["computer"]["model"], m["computer"]["options"]), ("claudeAgent", "claude-sonnet-5-5", [{"id": "effort", "value": "high"}]))
         self.assertNotIn("swarm_workers", m)
         self.assertNotIn("swarm_synthesis", m)
 
 
-# AGENT-41 run 3: a steward runs on the scout seat entry of the seat file, and dispatches on whatever instance that entry names.
-# process.argv[6] is the instance the test expects (a <prefix>scout id of an adapter harness).
+# process.argv[6] is the provider selected by the scout row.
 STEWARD_SCOUT_DISPATCH = r"""
 runScenario(async () => {
 const expected = process.argv[6];
@@ -1156,20 +1155,10 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 
-STEWARD_CODEX_REFUSAL = r"""
-runScenario(async () => {
-const run = await runAsync('steward-board-grooming', {});
-same(run.result.outcome, 'config-failed', 'a scout on a dedicated codex route refuses the seat table');
-same(run.calls.length, 0, 'no steward runs when the table is refused');
-console.log(JSON.stringify({ ok: true }));
-});
-"""
-
-
 STEWARD_SCOUT_REFUSAL = r"""
 runScenario(async () => {
 const run = await runAsync('steward-board-grooming', {});
-same(run.result.outcome, 'config-failed', 'a scout on a disabled route refuses the seat table');
+same(run.result.outcome, 'config-failed', 'a scout on a retired instance refuses the seat table');
 same(run.calls.length, 0, 'no steward runs when the table is refused');
 console.log(JSON.stringify({ summary: run.result.summary }));
 });
@@ -1178,43 +1167,29 @@ console.log(JSON.stringify({ summary: run.result.summary }));
 
 class T3WorkflowsTests(unittest.TestCase):
     def test_a_read_only_job_runs_only_in_an_app_with_the_check(self):
-        """It dispatches on an Antigravity scout instance and refuses a Pi one, where hooks/caller_limits.py does not run."""
-        repo = Path(__file__).resolve().parents[2]
-        policy = json.loads((repo / "dot_local/share/agent-harness/seats/seats.json").read_text(encoding="utf-8"))
-        base = json.loads(MODELS.read_text(encoding="utf-8"))
-        for harness in ("antigravity", "pi"):
-            instance = policy["t3_adapters"][harness]["prefix"] + "scout"
-            with self.subTest(harness=harness), tempfile.TemporaryDirectory() as td:
-                models = json.loads(json.dumps(base))
-                models["scout"] = full_seat(models["scout"], instance, harness)
+        """It dispatches on Antigravity and refuses Pi and Codex, where hooks/caller_limits.py does not run."""
+        run_harness("steward-scout-dispatch", STEWARD_SCOUT_DISPATCH, extra=("claudeAgent",))
+        for instance in ("antigravity", "pi", "codex"):
+            with self.subTest(instance=instance), tempfile.TemporaryDirectory() as td:
+                models = json.loads(MODELS.read_text(encoding="utf-8"))
+                models["scout"] = full_seat(models["scout"], instance, instance)
                 path = Path(td) / "seat-models.json"
                 path.write_text(json.dumps(models), encoding="utf-8")
-                # AGENT-41 run 4 (amended.md:104): a route is valid only on an enabled adapter, so the positive runs on a scratch policy with it on.
-                if harness == "antigravity":
-                    run_harness("steward-scout-dispatch", STEWARD_SCOUT_DISPATCH, models=path, extra=(instance,), policy=scratch_policy(td, harness))
+                if instance == "antigravity":
+                    run_harness("steward-scout-dispatch", STEWARD_SCOUT_DISPATCH, models=path, extra=(instance,))
                 else:
-                    refused = run_harness("steward-scout-refusal", STEWARD_SCOUT_REFUSAL, models=path, policy=scratch_policy(td, harness))
+                    refused = run_harness("steward-scout-refusal", STEWARD_SCOUT_REFUSAL, models=path)
                     self.assertIn("nothing keeps a read-only job read-only", refused["summary"])
-                # Single-fault negative: the same valid table on the shipped policy, where this adapter is disabled. The steward's reason is asserted.
-                refused = run_harness("steward-scout-refusal", STEWARD_SCOUT_REFUSAL, models=path)
-                self.assertIn("points to %s, which is not a route" % instance, refused["summary"])
 
-    def test_a_steward_refuses_a_dedicated_codex_route_on_the_scout_seat(self):
-        """A retired Codex instance fails before dispatch even when the old adapter flag is still on."""
-        repo = Path(__file__).resolve().parents[2]
-        policy = json.loads((repo / "dot_local/share/agent-harness/seats/seats.json").read_text(encoding="utf-8"))
-        policy["t3_adapters"]["codex"]["enabled"] = True
-        base = json.loads(MODELS.read_text(encoding="utf-8"))
-        models = json.loads(json.dumps(base))
-        models["scout"]["instanceId"] = "seat-builder-codex"
-        with tempfile.TemporaryDirectory() as td:
-            on = Path(td) / "seats-codex-on.json"
-            on.write_text(json.dumps(policy), encoding="utf-8")
-            path = Path(td) / "seat-models.json"
-            path.write_text(json.dumps(models), encoding="utf-8")
-            for label, policy_path in (("enabled", on), ("disabled", None)):
-                with self.subTest(codex=label):
-                    run_harness("steward-codex-refusal", STEWARD_CODEX_REFUSAL, models=path, policy=policy_path)
+    def test_retired_instances_stop_the_steward_before_dispatch(self):
+        for instance in ("seat-reviewer", "seat-scout", "agy-seat-scout", "pi-seat-scout", "seat-builder-codex"):
+            with self.subTest(instance=instance), tempfile.TemporaryDirectory() as td:
+                models = json.loads(MODELS.read_text(encoding="utf-8"))
+                models["scout"]["instanceId"] = instance
+                path = Path(td) / "seat-models.json"
+                path.write_text(json.dumps(models), encoding="utf-8")
+                refused = run_harness("steward-scout-refusal", STEWARD_SCOUT_REFUSAL, models=path)
+                self.assertIn(f"scout points to {instance}, which is not a known instance", refused["summary"])
 
     def test_stewards_are_the_requested_ones_each_on_a_durable_thread(self):
         data = run_harness("stewards", STEWARDS)

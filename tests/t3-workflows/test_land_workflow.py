@@ -1452,7 +1452,7 @@ assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
     def test_only_the_claude_reviewer_leaves_plan_mode(self):
         self.journey(r"""
 process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
-same([first,second].map(seat=>seat.instanceId),['seat-reviewer','antigravity'],'one Claude reviewer and one other');
+same([first,second].map(seat=>seat.instanceId),['claudeAgent','antigravity'],'one Claude reviewer and one other');
 const {agents}=await review();
 same(agents.map(c=>[c.name,c.interactionMode]).sort(),[['review-'+first.name,'default'],['review-'+second.name,'plan']].sort(),'mode');
 """)
