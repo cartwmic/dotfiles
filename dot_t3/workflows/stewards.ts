@@ -458,6 +458,8 @@ const DEFAULT_TIMEOUT = "19 minutes";
 
 const RESULT_RULE =
   "Your result has a `status` and a `text`; the text is your reply, and nothing else you write is read. `healthy`: there is nothing to report, or only good news (a change for the better, a problem that is gone); the text may say what changed. `finding`: the text is the report. `could-not-finish`: you could not do the work; the text says why.";
+// A text that is only one of these is left out of a finding, so that none reads as an all-clear. It decides nothing: the status does.
+const BARE_ALL_CLEAR = /^\W*(healthy|none|nothing to report)\W*$/i;
 const REPLY_RULE = "Report only what needs Michael, with exact names and sources; with nothing to report, the status is `healthy`.";
 // Most tasks are read-only scouts; the Monday intent replay runs on the Lead seat and publishes one shartifacts page. None of them tells a model to run a retired command.
 const SCOUT_RULE = "Read-only: change nothing.";
@@ -932,8 +934,9 @@ for (const spec of STEWARDS) {
       if (ownReport?.replay) ({ report: ownReport, reply } = withVerdicts(ownReport, reply));
       // This file's own report stands above and below the model's text, and its finding stands when the model found nothing. A PR without a verdict is a finding whatever the model says of its work.
       if (ownReport) {
-        reply = [ownReport.top, reply, ownReport.rest].filter(Boolean).join("\n");
         if (ownReport.finding && (status === "healthy" || ownReport.replay)) status = "finding";
+        const text = status === "finding" && BARE_ALL_CLEAR.test(reply) ? "" : reply;
+        reply = [ownReport.top, text, ownReport.rest].filter(Boolean).join("\n");
       }
       if (status === "could-not-finish") {
         yield* step(

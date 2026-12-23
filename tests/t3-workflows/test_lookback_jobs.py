@@ -284,7 +284,13 @@ const notRead = async (why) => {
   if (!r.cards[0].includes(`spotify-steward (${why})`) || !r.brief.includes(`### spotify-steward\nNot read: ${why}.`)) fail(`the card and the brief say it: ${r.cards[0]}`);
 };
 for (const [why, reply] of Object.entries(wrong)) { answer({ 'read-spotify-steward': reply }); await notRead(why.trim()); }
+// a text that is only an all-clear word is left out of a finding, and nothing else is
+answer({ 'read-spotify-steward': changed(() => ({ status: 'not-read', why: 'x' })) });
+for (const [text, kept] of [['HEALTHY', false], ['**None.**', false], ['Nothing to report.', false], ['', false], ['None of the failures repeat.', true], ['Healthy, and the queue is empty again.', true]]) {
+  for (const status of ['healthy', 'finding']) same((await run({ status, text })).summary.split('\n').slice(1), kept ? [text] : [], `${status}: ${text}`);
+}
 answer({});
+same((await run(allClear('NONE'))).summary, `${ALL_READ}\nNONE`, 'an all-clear keeps its word');
 script.fails = (name) => (name === 'read-spotify-steward' ? 'the agent could not be started: it does not answer' : null);
 await notRead('the agent could not be started: it does not answer');
 same(top(await run('a pattern')), top(r), 'a finding of the model stands below it');
