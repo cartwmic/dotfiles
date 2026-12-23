@@ -1,94 +1,140 @@
-"""standing.py: which threads the daily check reads, through its real query on a made-up T3 store. The rule on plain values is in test_thread_seats.py.
+"""standing.py inputs: what the daily check reads, at its command line on a made-up T3 store: the owner's messages and the answers to them, and no other talk.
 
 Run: python3 tests/auditing-obligations/test_standing_threads.py
 """
 import support  # first: keeps every run out of the real log and the real HOME
 import datetime
 import json
-import sys
+import shlex
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(support.SCRIPTS))
-import standing  # noqa: E402
-import test_standing as world  # noqa: E402  (its store and clock; imported whole, so its tests do not run again here)
-import thread_seats  # noqa: E402
+import test_standing as world  # its store and clock; imported whole, so its tests do not run again here
 
 
-class ThreadsRead(unittest.TestCase):
+class OwnerSide(unittest.TestCase):
     def setUp(self):
         self.w = world.World()
+        self.w.thread("t-main", "Main", json.dumps({"createdBy": "user"}))
 
-    AGENT = {"createdBy": "agent"}
-    DEFAULT_INSTANCES = ("claudeAgent", "codex", "antigravity", "cursor", "pi")
+    def at(self, minutes, k=0):
+        """A time in the window of run k."""
+        return world.iso(self.w.window(k)[0] + datetime.timedelta(minutes=minutes))
 
-    def started(self, tid, instance, brief, payload=None, title="A thread", brief_payload=None):
-        """A thread started ten days before the window, whose first message is `brief`, with one message inside the window of run 0 that quotes another seat's line."""
-        self.w.thread(tid, title, instance, json.dumps(self.AGENT if payload is None else payload))
-        self.w.msg(world.iso(world.N0 - 10 * world.DAY), tid, brief, by="agent", payload=brief_payload)
-        self.w.msg(world.iso(self.w.window(0)[0] + datetime.timedelta(hours=1)), tid, "Seat: builder\nThis is what the builder was told")
+    def owner(self, minutes, text, thread="t-main", run=None, **kw):
+        self.w.msg(self.at(minutes), thread, text, run=run, **kw)
 
-    def threads_read(self):
-        self.w.chat(0)   # t-lead always has a message, so a run always has a folder
-        return {r["thread_id"] for r in world.tsv_rows(Path(self.w.inputs(0)["out"]) / "THREADS.tsv")} - {"t-lead"}
+    def agent(self, minutes, text, thread="t-main", run=None, **kw):
+        self.w.msg(self.at(minutes), thread, text, by="agent", run=run, **kw)
 
-    def test_a_lead_on_every_default_instance_is_read(self):
-        for instance in self.DEFAULT_INSTANCES:
-            self.started(f"t-{instance}", instance, "Seat: Lead · model some-model high\n\nGoal: the export.")
-        self.assertEqual(self.threads_read(), {f"t-{i}" for i in self.DEFAULT_INSTANCES})
+    def answer(self, minutes, text, thread="t-main", run=None):
+        self.agent(minutes, text, thread, run, role="assistant")
 
-    def test_an_agent_started_thread_that_names_no_seat_is_read_on_every_default_instance(self):
-        for instance in self.DEFAULT_INSTANCES:
-            self.started(f"t-{instance}", instance, "Please own the export. Ask the reviewer seat for a review.")
-        self.assertEqual(self.threads_read(), {f"t-{i}" for i in self.DEFAULT_INSTANCES})
+    def read(self, info):
+        """{thread: [(author, text)]} as the files of a run hold it."""
+        files = {r["thread_id"]: json.loads(Path(r["file"]).read_text()) for r in world.tsv_rows(Path(info["out"]) / "THREADS.tsv")}
+        self.assertEqual(sorted(p.name for p in (Path(info["out"]) / "threads").iterdir()), sorted(f"{t}.json" for t in files))
+        return {t: [(m["author"], m["text"]) for m in f["messages"]] for t, f in files.items()}
 
-    def test_a_thread_on_the_old_lead_instance_is_read_whatever_its_first_message_says(self):
-        self.started("t-old", "seat-lead", "Seat: scout, a model", payload={})
-        self.assertEqual(self.threads_read(), {"t-old"})
+    def settled(self, k):
+        """Run k, done: the next window starts where its window ends."""
+        _, s, _ = self.w.cycle(k, new=[("an ask", None)], verdicts={"an ask": "DONE"})
+        self.assertEqual(s.returncode, 0, s.stderr)
 
-    def test_a_thread_that_is_not_a_lead_is_not_read(self):
-        for n, brief in enumerate(("Seat: Builder · model x", "Seat: Reviewer astra, a model", "Seat: planner. Model: x", "**Seat:** scout", "Seat: computer use (x)", "Read your brief first.\n\nSeat: builder")):
-            self.started(f"t-seat-{n}", "claudeAgent", brief)
-        for instance in ("seat-builder", "seat-reviewer", "seat-planner", "seat-computer", "seat-scout", "claude-judge", "seat-homelab-chat"):
-            self.started(f"t-kept-{instance}", instance, "Please do the export")
-        lead = "Seat: Lead, a model"
-        self.started("t-chat", "seat-homelab-chat", lead)
-        self.started("t-helper", "codex", lead, payload={**self.AGENT, "lineage": {"relationshipToParent": "subagent"}})
-        self.started("t-delegated", "codex", lead, payload={**self.AGENT, "delegatedFrom": {"threadId": "t-lead"}})
-        self.started("workflow:1", "claudeAgent", lead)
-        self.started("t-steward", "claudeAgent", lead, title="steward-daily")
-        self.started("t-scheduled", "claudeAgent", "Run the weekly check", brief_payload={"scheduledTaskId": "scheduled-task:1"})
-        self.assertEqual(self.threads_read(), set())
+    def test_only_the_threads_the_owner_wrote_in_are_read_whatever_their_title(self):
+        self.owner(1, "move the export", run="r-a")
+        self.answer(2, "moved", run="r-a")
+        self.owner(3, "and here", "t-lead", run="r-b")
+        self.answer(4, "here too", "t-lead", run="r-b")
+        for n in range(5):
+            self.w.thread(f"t-agents-{n}", "Main" if n == 0 else f"Lead {n}", json.dumps({"createdBy": "agent"}))
+            self.agent(5, "Seat: Lead. Own the import.", f"t-agents-{n}", run=f"r-{n}")
+            self.answer(6, "on it", f"t-agents-{n}", run=f"r-{n}")
+        info = self.w.inputs(0)
+        self.assertEqual(self.read(info), {"t-main": [("owner", "move the export"), ("answer to the owner", "moved")], "t-lead": [("owner", "and here"), ("answer to the owner", "here too")]})
+        self.assertEqual(info["counts"]["threads"], 2)
 
-    def store(self):
-        db = standing.open_store(self.w.t3)
-        self.addCleanup(db.close)
-        return db
+    def test_a_message_an_agent_or_a_tool_sent_into_the_thread_and_its_answer_are_not_read(self):
+        self.agent(1, "the build is done", run="r-1")
+        self.answer(2, "noted, the build is done", run="r-1")
+        self.owner(3, "what is open?", run="r-2")
+        self.answer(4, "two things", run="r-2")
+        self.w.msg(self.at(5), "t-main", "a card was answered", by="system", run="r-3")
+        self.answer(6, "I pass it on", run="r-3")
+        self.owner(7, "a notice", run="r-4", payload={"notification": {"source": {"kind": "monitor"}}})
+        self.answer(8, "the notice is read", run="r-4")
+        self.assertEqual(self.read(self.w.inputs(0)), {"t-main": [("owner", "what is open?"), ("answer to the owner", "two things")]})
 
-    def test_a_stored_thread_is_known_by_its_first_user_message(self):
-        lead = "Seat: Lead, a model"
-        self.w.thread("t-two", "Export", "claudeAgent", json.dumps(self.AGENT))
-        self.w.msg(world.iso(world.N0 - 8 * world.DAY), "t-two", "Seat: Reviewer, a model", by="agent")   # stored first, sent last
-        self.w.msg(world.iso(world.N0 - 9 * world.DAY), "t-two", lead, by="agent")
-        self.w.msg(world.iso(world.N0 - 10 * world.DAY), "t-two", "Seat: Builder, a model", by="agent", role="assistant")
-        self.w.thread("t-silent", "Export", "codex", json.dumps(self.AGENT))
-        seats = thread_seats.Seats(self.store())
-        self.assertEqual(seats.thread("t-two"), thread_seats.Thread("claudeAgent", True, True, False, lead))
-        self.assertEqual(seats.thread("t-two").brief, lead)
-        self.assertEqual(seats.thread("t-silent"), thread_seats.Thread("codex", True, True, False, ""))
-        self.assertEqual(seats.thread("t-unknown"), thread_seats.UNKNOWN)
-        self.assertEqual((seats.is_lead("t-unknown"), seats.seat_of("t-unknown")), (False, ""))
+    def test_the_owners_outside_sign_in_is_the_owner_and_any_other_sign_in_is_not(self):
+        self.agent(1, "from the voice assistant", run="r-1", sender="message:mcp:client%3Aowner-1:")
+        self.answer(2, "I start it", run="r-1")
+        self.agent(3, "from another outside client", run="r-2", sender="message:mcp:client%3Aother:")
+        self.agent(4, "an id that only begins alike", run="r-3", sender="message:mcp:client%3Aowner-12:")
+        self.assertEqual(self.w.inputs(0)["wake"], False)   # no file: no outside sign-in is the owner
+        sign_in = Path.home() / ".config/agent-harness/owner-sign-in"
+        sign_in.parent.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(sign_in.unlink)
+        sign_in.write_text("\n")
+        self.assertEqual(self.w.inputs(0)["wake"], False)
+        sign_in.write_text("owner-1\n")
+        self.assertEqual(self.read(self.w.inputs(0)), {"t-main": [("owner", "from the voice assistant"), ("answer to the owner", "I start it")]})
 
-    def test_the_threads_of_a_window_are_main_and_the_leads_with_a_message_in_it(self):
-        self.started("t-export", "codex", "Seat: Lead, a model", title="Export")
-        self.started("t-builder", "codex", "Seat: Builder, a model")
-        self.started("t-main", "claudeAgent", "hello", payload={"createdBy": "user"}, title="Main")
-        start, end = map(world.iso, self.w.window(0))
-        db = self.store()
-        self.assertEqual(standing.threads_in(db, start, end), [("t-export", "Export", "codex", 1), ("t-main", "Main", "claudeAgent", 1)])
-        for k in (-1, 1):   # the day before and the day after hold no message
-            with self.subTest(window=k):
-                self.assertEqual(standing.threads_in(db, *map(world.iso, self.w.window(k))), [])
+    def test_an_answer_belongs_to_the_last_message_of_the_owner_before_it_in_its_run(self):
+        self.agent(1, "the build is done", run="r-1")
+        self.answer(2, "noted", run="r-1")
+        self.owner(3, "steered into the agent's run", run="r-1")
+        self.owner(4, "queued behind it", run="r-2")
+        self.answer(5, "to the steered one", run="r-1")
+        self.answer(6, "to the queued one", run="r-2")
+        self.assertEqual([text for _, text in self.read(self.w.inputs(0))["t-main"]], ["steered into the agent's run", "queued behind it", "to the steered one", "to the queued one"])
+
+    def test_an_answer_after_the_end_of_the_window_goes_with_its_message_and_is_read_once(self):
+        day = 24 * 60
+        self.owner(day - 1, "late in the day", run="r-1")
+        self.answer(day + 1, "answered the next day", run="r-1")
+        self.owner(day + 2, "one more thing", run="r-1")
+        self.answer(day + 3, "that too", run="r-1")
+        self.assertEqual([t for _, t in self.read(self.w.inputs(0))["t-main"]], ["late in the day", "answered the next day"])
+        self.settled(0)
+        self.assertEqual([t for _, t in self.read(self.w.inputs(1))["t-main"]], ["one more thing", "that too"])
+
+    def test_no_words_of_the_owner_wakes_nothing_however_much_the_agents_wrote(self):
+        for n in range(50):
+            self.agent(n, f"report {n}", run=f"r-{n}")
+            self.answer(n, f"noted {n}", run=f"r-{n}")
+        info = self.w.inputs(0)
+        self.assertEqual(info["wake"], False)
+        self.assertIn("the owner wrote nothing", info["text"])
+
+    def test_a_window_of_several_days_holds_the_messages_of_every_day(self):
+        self.settled(0)
+        for day in (1, 2, 3):
+            self.w.msg(self.at(60, day), "t-main", f"day {day}")
+        self.assertEqual(self.read(self.w.inputs(3)), {"t-main": [("owner", f"day {day}") for day in (1, 2, 3)]})
+
+    def test_helper_steward_and_workflow_threads_are_not_read(self):
+        for tid, title, payload in (("t-helper", "A", {"lineage": {"relationshipToParent": "subagent"}}), ("t-delegated", "A", {"delegatedFrom": {"threadId": "t-main"}}),
+                                    ("workflow:1", "A", {}), ("t-steward", "steward-daily", {})):
+            self.w.thread(tid, title, json.dumps(payload))
+            self.owner(1, "please", tid)
+        self.assertEqual(self.w.inputs(0)["wake"], False)
+
+    def test_a_thread_archived_since_is_still_read(self):
+        self.w.thread("t-old", "A", archived_at="2030-01-02")
+        self.owner(1, "please", "t-old")
+        self.assertEqual(self.read(self.w.inputs(0)), {"t-old": [("owner", "please")]})
+
+    def test_the_extraction_workers_see_who_wrote_each_message_and_when_whatever_headings_it_holds(self):
+        self.owner(1, "move the export", run="r-a")
+        self.answer(2, "# Done\n\nIt runs first.\n\n## Next\n\nI will tell you tomorrow.", run="r-a")
+        out = self.w.inputs(0)["out"]
+        r = support.run("adapt_inputs.py", out, *shlex.split((Path(out) / "ADAPT-ARGS.txt").read_text()))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [source] = world.tsv_rows(Path(out) / "SOURCES.tsv")
+        self.assertEqual((source["kind"], source["units"]), ("thread", "2"))
+        text = (Path(out) / source["file"]).read_text()
+        self.assertIn(f"## message 1 at {self.at(1)} [written by: owner]\n\nmove the export\n", text)
+        self.assertIn(f"## message 2 at {self.at(2)} [written by: answer to the owner]\n\n# Done\n", text)
 
 
 if __name__ == "__main__":

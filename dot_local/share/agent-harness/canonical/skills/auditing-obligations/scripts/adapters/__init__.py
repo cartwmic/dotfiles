@@ -52,6 +52,6 @@ def blocks(text, label):
     return out
 
 
-from . import intent, shartifact, transcript, workitem  # noqa: E402
+from . import intent, shartifact, thread, transcript, workitem  # noqa: E402
 
-ADAPTERS = {m.KIND: m for m in (intent, shartifact, workitem, transcript)}
+ADAPTERS = {m.KIND: m for m in (intent, shartifact, workitem, transcript, thread)}
