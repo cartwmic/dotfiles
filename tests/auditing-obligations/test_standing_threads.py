@@ -112,12 +112,17 @@ class OwnerSide(unittest.TestCase):
             self.w.msg(self.at(60, day), "t-main", f"day {day}")
         self.assertEqual(self.read(self.w.inputs(3)), {"t-main": [("owner", f"day {day}") for day in (1, 2, 3)]})
 
-    def test_helper_steward_workflow_and_archived_threads_are_not_read(self):
+    def test_helper_steward_and_workflow_threads_are_not_read(self):
         for tid, title, payload in (("t-helper", "A", {"lineage": {"relationshipToParent": "subagent"}}), ("t-delegated", "A", {"delegatedFrom": {"threadId": "t-main"}}),
-                                    ("workflow:1", "A", {}), ("t-steward", "steward-daily", {}), ("t-old", "A", {})):
-            self.w.thread(tid, title, json.dumps(payload), archived_at="2030-01-02" if tid == "t-old" else None)
+                                    ("workflow:1", "A", {}), ("t-steward", "steward-daily", {})):
+            self.w.thread(tid, title, json.dumps(payload))
             self.owner(1, "please", tid)
         self.assertEqual(self.w.inputs(0)["wake"], False)
+
+    def test_a_thread_archived_since_is_still_read(self):
+        self.w.thread("t-old", "A", archived_at="2030-01-02")
+        self.owner(1, "please", "t-old")
+        self.assertEqual(self.read(self.w.inputs(0)), {"t-old": [("owner", "please")]})
 
     def test_the_extraction_workers_see_who_wrote_each_message_and_when_whatever_headings_it_holds(self):
         self.owner(1, "move the export", run="r-a")

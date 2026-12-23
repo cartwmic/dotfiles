@@ -47,7 +47,7 @@ REAL = "{a}.streaming = 0 AND json_type({a}.payload_json,'$.notification') IS NU
 # The owner's own outside sign-in (the voice assistant) is `agent` to T3, which writes the sign-in into the message id. :sign_in is null without its file, and then matches nothing.
 OWNER = "{a}.role = 'user' AND (json_extract({a}.payload_json,'$.createdBy') = 'user' OR substr({a}.message_id,1,length(:sign_in)) = :sign_in) AND " + REAL
 THREADS_SQL = """SELECT t.thread_id, substr(t.title,1,80) FROM orchestration_v2_projection_threads t
-  WHERE t.archived_at IS NULL AND t.deleted_at IS NULL AND t.thread_id NOT LIKE 'workflow:%%'
+  WHERE t.deleted_at IS NULL AND t.thread_id NOT LIKE 'workflow:%%'
     AND json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NULL
     AND json_type(t.payload_json,'$.delegatedFrom') IS NULL
     AND t.title NOT LIKE 'steward-%%'
