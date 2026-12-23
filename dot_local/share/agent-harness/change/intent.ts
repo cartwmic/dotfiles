@@ -31,6 +31,12 @@ export function requireText(value: unknown, field: string): asserts value is str
   if (typeof value !== "string" || !value.trim() || /[\r\n]/.test(value)) throw Error("Expected " + field);
 }
 
+/** The `Plane:` line for an item given as its key, that line or its link. Anything else stays as it is, and `intentBody` refuses it. */
+export function planeLine(given: unknown): unknown {
+  const key = /^(?:plane:)?\s*(?:https?:\/\/\S+\/)?([a-z][a-z0-9]*-[1-9]\d*)\/?$/i.exec(String(given).trim())?.[1];
+  return key ? "Plane: " + key.toUpperCase() : given;
+}
+
 export function intentBody(input: Intent): string {
   const { repo, source, lines, exclusions, plane, design, exceptions, examples } = input;
   requireText(repo, "owner/repo");

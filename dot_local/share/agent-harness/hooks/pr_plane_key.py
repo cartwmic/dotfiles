@@ -246,7 +246,8 @@ def gate(args):
             raise Refuse("none-refused", "`Plane: none` is accepted only for a script-made pin or release PR (title, branch and files all matching: Loop Engine pin, Loop Engine release prep), "
                          "and only where the PR exists (`pr-body-check REPO PR`). Name the Plane work item this PR is for: `Plane: PROJ-N`")
         if not keys:
-            raise Refuse("key-missing", "the PR body has no `Plane: PROJ-N` line. Add the Plane work item this PR is for (create one in Plane if there is none), as its own line")
+            raise Refuse("key-missing", "the PR body has no `Plane: PROJ-N` line. Put the `Intent:` line that `change brief` prints in the body, and `pr-open` fills this line in from the approved request. "
+                         "Without a request, add the Plane work item this PR is for (create one in Plane if there is none), as its own line")
     for key in keys:
         plane_exists(key)
     return "ok", {"keys": keys, "defer_keys": check_deferrals(body)}
