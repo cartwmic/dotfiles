@@ -120,6 +120,7 @@ class ChangeCloseout(unittest.TestCase):
     def test_the_repository_and_the_plane_item_are_written_in_their_one_form(self):
         # gh knows the one repository, by name, by URL and as this checkout
         (self.dir / "kit-bin/gh").write_text('#!/bin/sh\n[ "$1 $2" = "repo view" ] || exit 1\ncase $3 in --json|scratch|https://github.com/cartwmic/scratch) echo cartwmic/scratch ;; *) exit 1 ;; esac\n')
+        (self.dir / "kit-bin/gh").chmod(0o755)
         self.intent()
         self.assertNotIn("Filled in", self.change("intent"))
         right = self.read("intent.json")["sha256"]
